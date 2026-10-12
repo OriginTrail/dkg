@@ -171,6 +171,7 @@ import {
   type SyncPageFetchOptions,
   type SyncPageResult,
 } from './sync/requester/page-fetch.js';
+import { describeSyncPeerGraphHold, observeSyncPageFetch, syncPeerGraphHoldsFor } from './sync/requester/peer-graph-holds.js';
 import {
   composeSyncWorkAdmission,
   createSyncFetchSharingIdentity,
@@ -5858,11 +5859,14 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         }
       }
     });
-    sharedFetch.catch(() => {
-      // The shared fetch can reject after every waiter has already detached.
-      // Keep that from becoming unhandled while still propagating failures to
-      // active waiters through the original promise.
-    });
+    // The shared fetch can reject after every waiter has already detached.
+    // Observing it keeps that from becoming unhandled while failures still
+    // reach active waiters through the original promise; a peer that could not
+    // serve a whole-graph durable sync is held for that graph.
+    void observeSyncPageFetch(syncPeerGraphHoldsFor(this), {
+      peerId: remotePeerId, contextGraphId, phase,
+      wholeGraphDurable: !includeSharedMemory && assetUals === undefined && recovery !== true,
+    }, sharedFetch, (hold) => this.log.warn(ctx, describeSyncPeerGraphHold(hold)));
     entry = { promise: sharedFetch, controller, waiters: 0, ownerSource: pageFetchSource };
     if (coalescingKey && fetchSharingIdentity) {
       coalescingLane = inFlight.get(fetchSharingIdentity);
