@@ -171,7 +171,9 @@ import {
   type SyncPageFetchOptions,
   type SyncPageResult,
 } from './sync/requester/page-fetch.js';
-import { describeSyncPeerGraphHold, observeSyncPageFetch, syncPeerGraphHoldsFor } from './sync/requester/peer-graph-holds.js';
+import {
+  describeSyncPeerGraphHold, observeSyncPageFetch, syncPeerGraphHoldScope, syncPeerGraphHoldsFor, SyncPeerGraphHeldError,
+} from './sync/requester/peer-graph-holds.js';
 import {
   composeSyncWorkAdmission,
   createSyncFetchSharingIdentity,
@@ -5685,6 +5687,12 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       maxAcceptedQuads,
       maxAcceptedHeapBytesEstimate,
     } = options;
+    // A whole-graph fetch this peer could not serve is not sent again until its
+    // hold ends. Every caller comes through here, so every caller is covered.
+    const holds = syncPeerGraphHoldsFor(this);
+    const holdScope = syncPeerGraphHoldScope({ includeSharedMemory, phase, assetUals, recovery, sinceBatchId });
+    const held = holdScope === undefined ? undefined : holds.current(remotePeerId, contextGraphId, holdScope);
+    if (held) return Promise.reject(new SyncPeerGraphHeldError(held));
     const effectiveWorkAdmission = workAdmission ?? composeSyncWorkAdmission({
       deadline,
       fetchSharingIdentity: defaultPageFetchSharingIdentity,
@@ -5862,11 +5870,11 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     // The shared fetch can reject after every waiter has already detached.
     // Observing it keeps that from becoming unhandled while failures still
     // reach active waiters through the original promise; a peer that could not
-    // serve a whole-graph durable sync is held for that graph.
-    void observeSyncPageFetch(syncPeerGraphHoldsFor(this), {
-      peerId: remotePeerId, contextGraphId, phase,
-      wholeGraphDurable: !includeSharedMemory && assetUals === undefined && recovery !== true,
-    }, sharedFetch, (hold) => this.log.warn(ctx, describeSyncPeerGraphHold(hold)));
+    // serve a whole-graph durable fetch is held for it.
+    void observeSyncPageFetch(
+      holds, { peerId: remotePeerId, contextGraphId, scope: holdScope }, sharedFetch,
+      (hold) => this.log.warn(ctx, describeSyncPeerGraphHold(hold)),
+    );
     entry = { promise: sharedFetch, controller, waiters: 0, ownerSource: pageFetchSource };
     if (coalescingKey && fetchSharingIdentity) {
       coalescingLane = inFlight.get(fetchSharingIdentity);
