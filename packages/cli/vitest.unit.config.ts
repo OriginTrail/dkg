@@ -422,6 +422,9 @@ export default defineConfig({
           'test/oxigraph-server-native.test.ts',
           // A peer's write with a malformed term, on the pinned real server.
           'test/peer-write-term-validation-oxigraph-server.test.ts',
+          // The sync responder against the same real executable: page cost of
+          // a large metadata graph under the store's own client deadline.
+          'test/sync-large-graph-store-deadline-native.test.ts',
           'test/oxigraph-server-wal.test.ts',
           'test/oxigraph-managed-start-options.test.ts',
           'test/oxigraph-wal-maintenance.test.ts',
