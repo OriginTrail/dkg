@@ -232,8 +232,7 @@ const codeOf = (r: ServeResponse) => (r.ok ? 'ok' : r.code);
 describe('serving between two nodes on Hardhat', () => {
   beforeAll(async () => {
     // The agent package read this file's reconcile timers (see the top of the file).
-    const timers = DKGAgent as unknown as { VM_RECONCILE_SWEEP_INTERVAL_MS: number; VM_RECONCILE_NEGATIVE_BACKOFF_MAX_MS: number };
-    expect([timers.VM_RECONCILE_SWEEP_INTERVAL_MS, timers.VM_RECONCILE_NEGATIVE_BACKOFF_MAX_MS]).toEqual([5_000, 20_000]);
+    expect([DKGAgent.VM_RECONCILE_SWEEP_INTERVAL_MS, DKGAgent.VM_RECONCILE_NEGATIVE_BACKOFF_MAX_MS]).toEqual([5_000, 20_000]);
     snapshot = await takeSnapshot();
     upstream = createServer((req, res) => {
       upstreamCalls++;
