@@ -71,10 +71,12 @@ export interface CatchupPlaneCompletionEvidence {
    * `failedPeers`.
    *
    * Without it, a round of one clean-empty peer plus one incomplete-empty peer
-   * reads as unanimously empty. Pure transport failures are deliberately NOT
-   * counted here: an unreachable stranger is already `failedPeers`, and folding
-   * it in would pin legitimately empty graphs in a retry loop on a lossy
-   * network.
+   * reads as unanimously empty. A peer that failed before it delivered its
+   * first page is deliberately NOT counted here: unreachable, or reached and
+   * silent until the transport gave up, it is already `failedPeers`, and
+   * folding it in would pin legitimately empty graphs in a retry loop on a
+   * lossy network. A peer that delivered a page and then failed answered, so it
+   * is counted here.
    */
   incompleteResponders?: number;
 }
@@ -86,6 +88,13 @@ export interface CatchupPlaneRoundDiagnostics {
   emptyResponses?: number;
   /** Peers that returned `_meta` and no data; durable-only. */
   metaOnlyResponses?: number;
+  /**
+   * Transport failures of peers that never answered. On shared memory, peers
+   * that failed before they delivered their first page: unreachable, or
+   * reached and silent until the transport gave up. One that delivered a page,
+   * or resumed a prefix it delivered earlier, and then failed is a failed or
+   * timed-out phase instead (the agent's `page-fetch.ts`).
+   */
   failedPeers?: number;
   failedPhases?: number;
   timedOutPhases?: number;
@@ -149,10 +158,11 @@ export function catchupPeerPlaneEvidence(
   if (!plane) return none;
   if (!(options.completedWithoutFailure
     ?? catchupPlaneCompletedWithoutFailure(plane, options.complete))) {
-    // The peer answered and its round was not clean. A pure transport failure is
-    // NOT that: we never heard from it, it is already counted in `failedPeers`,
-    // and treating unreachable strangers as unresolved evidence would stop a
-    // genuinely empty graph from ever settling on a lossy network.
+    // The peer answered and its round was not clean. A peer that failed before
+    // its first page is NOT that: unreachable, or reached and silent, it told us
+    // nothing about the graph, it is already counted in `failedPeers`, and
+    // treating it as unresolved evidence would stop a genuinely empty graph from
+    // ever settling on a lossy network.
     const answeredButUnresolved = (plane.failedPeers ?? 0) === 0;
     return answeredButUnresolved ? { ...none, incompleteResponders: 1 } : none;
   }
@@ -329,11 +339,18 @@ export function catchupPlaneProvenByAuthorityHostedEmpty(
  * hosting evidence — there is no per-peer signal that could distinguish the two.
  *
  * Emptiness is therefore a verdict over the whole round: some peer completed
- * cleanly empty, nobody delivered any graph CONTENT, and no peer engaged and
- * then failed part-way. That exact shape — 122,705 data triples fetched and
+ * cleanly empty, nobody delivered any graph CONTENT, and no peer that began to
+ * answer failed part-way. That exact shape — 122,705 data triples fetched and
  * five failed phases, with five unrelated peers answering empty — is what
  * settled issue #2006's run as `done` with 1 KA out of 40, and either clause
  * kills it on its own.
+ *
+ * A peer that failed before it delivered its first page — zero pages, zero rows
+ * — did not begin to answer. Unreachable, or reached and silent until the
+ * transport gave up, it told us nothing about the graph, so it counts as a
+ * transport failure (`failedPeers`), the same as a peer we never reached, and
+ * stands aside from the verdict. A peer that delivered any page and then failed
+ * is a failed phase or an incomplete responder, and voids it.
  *
  * `metaOnlyResponses` also kills it. A non-curator that returned `_meta` and no
  * data is the ambiguous case this rule cannot resolve — the requester itself
@@ -360,23 +377,25 @@ export function catchupPlaneProvenByAuthorityHostedEmpty(
  *
  * Two counters are deliberately NOT consulted:
  *
- * - `failedPeers`. A transport failure to a peer we never heard from, which on a
- *   live testnet can be most of the connected set. An unreachable STRANGER is
- *   evidence of nothing; an unreachable CURATOR is, and has its own signal above.
+ * - `failedPeers`. A peer that failed before it delivered its first page, which
+ *   on a live testnet can be most of the connected set: unreachable, or reached
+ *   and silent until the transport gave up, as a relay-only peer on an older
+ *   build was when it opened every shared-memory fetch and reset it before the
+ *   first page. An unreachable or silent STRANGER is evidence of nothing; an
+ *   unreachable CURATOR is, and has its own signal above. A peer that DID
+ *   deliver a page and then failed shows up in `failedPhases` /
+ *   `timedOutPhases` / `deniedPhases` / `deferredBackpressure` or as an
+ *   incomplete responder, all of which do void the verdict.
  * - `fetchedMetaTriples`. A raw triple count, not a per-peer verdict: a delta
  *   sync legitimately carries the whole metadata phase with nothing newer than
  *   the watermark, and the requester deliberately does NOT flag that as
  *   metadata-only. Voiding on the raw count would make a legitimately empty
  *   public graph permanently unreadable rather than merely unproven.
- * - `failedPeers`. That is a transport failure to a peer we never heard from —
- *   on a live testnet a majority of connected peers can be unreachable — and an
- *   unreachable stranger is evidence of nothing. A peer that DID engage and
- *   then failed shows up in `failedPhases` / `timedOutPhases` / `deniedPhases`
- *   / `deferredBackpressure`, all of which do void the verdict.
  *
  * Residual, unchanged from before this rule existed: if the only host is
  * unreachable while another peer answers cleanly empty, the round still reads
- * as empty. Readiness is re-derived on the next catch-up.
+ * as empty. Whether that verdict may be written down as readiness is
+ * {@link catchupUnanimousEmptyPersistable}'s question.
  */
 export function catchupPlaneProvenByUnanimousEmpty(
   completion: CatchupPlaneCompletionEvidence | undefined,
@@ -416,6 +435,44 @@ export function catchupPlaneProvenByUnanimousEmpty(
     && (diagnostics?.timedOutPhases ?? 0) === 0
     && (diagnostics?.deniedPhases ?? 0) === 0
     && (diagnostics?.deferredBackpressure ?? 0) === 0;
+}
+
+/**
+ * May a round's unanimous-empty verdict ({@link catchupPlaneProvenByUnanimousEmpty})
+ * be written down as sticky readiness, the readiness a node's own writes into
+ * the graph wait for?
+ *
+ * Verified content is written down without this. A written-down empty verdict
+ * is not taken again: later rounds keep it without proving anything, so it
+ * must not rest on a round that left out a peer whose answer could matter.
+ *
+ * DURABLE: only when every attempted peer answered (`failedPeers === 0`). A
+ * hosted empty graph has its curator's own word there (proof mode 1), so the
+ * whole-round mode can wait for a round that heard from everyone; one that did
+ * not is derived again on the next catch-up.
+ *
+ * SHARED MEMORY: also when peers failed before they delivered their first page.
+ * No single peer's emptiness proves this plane, not even the curator's, so the
+ * whole round is the only proof an empty graph has. Requiring every peer to
+ * answer let one unreachable or silent peer keep every new, still-empty public
+ * graph unwritable: on testnet a relay-only peer on an older build opened the
+ * shared-memory fetch on every round and reset it before the first page, 19
+ * rounds out of 19, while 15 peers answered empty, and the joining node refused
+ * its own writes until another member wrote. Such a peer told us nothing about
+ * the graph. What does tell us something voids the verdict before this is
+ * asked: content anywhere in the round, a peer that delivered a page and then
+ * failed, an incomplete or metadata-only answer, and a curator that did not
+ * answer cleanly.
+ *
+ * The cost, stated openly: if only peers we could not hear from hold the
+ * graph's shared memory, the empty verdict is written down without it, and the
+ * node gets that shared memory only once a later sync reaches them.
+ */
+export function catchupUnanimousEmptyPersistable(
+  diagnostics: CatchupPlaneRoundDiagnostics | undefined,
+  options: { plane: 'durable' | 'shared-memory' },
+): boolean {
+  return options.plane === 'shared-memory' || (diagnostics?.failedPeers ?? 0) === 0;
 }
 
 /**
