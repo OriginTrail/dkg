@@ -294,7 +294,7 @@ describe('ApiClient', () => {
       delete process.env.DKG_API_PORT;
       await writeFile(
         join(tempDir, 'config.json'),
-        JSON.stringify({ name: 'remote-bound', apiHost: '100.65.228.120', apiPort: 9200 }),
+        JSON.stringify({ name: 'remote-bound', apiHost: '192.0.2.30', apiPort: 9200 }),
       );
       await writeFile(join(tempDir, 'api.port'), '9317\n', 'utf8');
       await writeFile(join(tempDir, 'auth.token'), 'local-token\n', 'utf8');
@@ -307,7 +307,7 @@ describe('ApiClient', () => {
 
       expect(result).toEqual(body);
       expect(calls).toHaveLength(1);
-      expect(calls[0].url).toBe('http://100.65.228.120:9317/api/status');
+      expect(calls[0].url).toBe('http://192.0.2.30:9317/api/status');
     });
 
     it.each([
@@ -358,7 +358,7 @@ describe('ApiClient', () => {
       delete process.env.DKG_API_PORT;
       await writeFile(
         join(tempDir, 'config.json'),
-        JSON.stringify({ name: 'remote-bound', apiHost: '100.65.228.120', apiPort: 9317 }),
+        JSON.stringify({ name: 'remote-bound', apiHost: '192.0.2.30', apiPort: 9317 }),
       );
       await writeFile(join(tempDir, 'auth.token'), 'local-token\n', 'utf8');
       const body = { name: 'remote-bound', peerId: 'peer1', uptimeMs: 1000, connectedPeers: 2, relayConnected: true, multiaddrs: [] };
@@ -370,7 +370,7 @@ describe('ApiClient', () => {
 
       expect(result).toEqual(body);
       expect(calls).toHaveLength(1);
-      expect(calls[0].url).toBe('http://100.65.228.120:9317/api/status');
+      expect(calls[0].url).toBe('http://192.0.2.30:9317/api/status');
     });
 
     it('connect() can use a yaml-only selected home config for status when control-plane files are missing', async () => {
