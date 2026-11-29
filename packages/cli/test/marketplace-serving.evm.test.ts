@@ -42,7 +42,7 @@ import { createServer, type Server } from 'node:http';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi, type TestContext } from 'vitest';
 import { Contract, Wallet, ethers } from 'ethers';
 import { DKGAgent } from '@origintrail-official/dkg-agent';
 import {
@@ -85,6 +85,19 @@ import { MARKETPLACE_GATEWAY_ROUTES } from '../src/daemon/routes/marketplace-gat
 import type { RequestContext } from '../src/daemon/routes/context.js';
 import { requestAuthentication } from './_helpers/request-authentication.js';
 
+// A node asks again, on its reconcile sweep, for a Knowledge Asset it failed to fetch. When a fetch breaks
+// off (a page that times out on a busy runner) and the node cannot resolve the graph's curator, as the
+// buyer here cannot, the asset is not asked for again until its collection window ends: ten minutes by
+// default, far past this file's waits. So this file's nodes sweep every 5 s with a 20 s window, and that
+// retry lands inside the waits. Set before the agent package loads, which reads them once; `beforeAll`
+// checks that it did.
+const reconcileTimers = vi.hoisted(() => {
+  const timers = { DKG_VM_RECONCILE_INTERVAL_MS: '5000', DKG_VM_RECONCILE_BACKOFF_MAX_MS: '20000' };
+  const before = Object.fromEntries(Object.keys(timers).map((name) => [name, process.env[name]]));
+  Object.assign(process.env, timers);
+  return before;
+});
+
 const MODEL_A = 'urn:test:model:serving-a';
 const MODEL_B = 'urn:test:model:serving-b';
 const A = serviceIdOf(MODEL_A);
@@ -93,6 +106,23 @@ const PRICE = 1_000n;
 const BODY = { messages: [{ role: 'user', content: 'synthetic question' }], max_tokens: 16 };
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const SELLER_WALLET = new Wallet(HARDHAT_KEYS.CORE_OP).address;
+
+/** What later tests build on, each marked by the test that shows it, once that test has. */
+const GROUNDWORK = {
+  listed: "the seller's offers on chain and in its Verifiable Memory",
+  routed: "the buyer's router holding the seller's offers",
+  served: 'a call served over the messenger',
+  key: 'an access key of the buyer node',
+  gatewayServed: 'a call served through the gateway',
+} as const;
+type Groundwork = keyof typeof GROUNDWORK;
+const shown = new Set<Groundwork>();
+
+/** Skip a test that builds on what an earlier test failed to show: that failure is the one to read. */
+function needs(skip: TestContext['skip'], ...groundwork: Groundwork[]): void {
+  const missing = groundwork.filter((g) => !shown.has(g));
+  skip(missing.length > 0, `needs ${missing.map((g) => GROUNDWORK[g]).join(' and ')}, which an earlier test failed to show`);
+}
 
 /** Ask `read` until `done` says yes, for up to a minute; the last answer either way. */
 async function until<T>(read: () => Promise<T>, done: (value: T) => boolean): Promise<T> {
@@ -201,6 +231,9 @@ const codeOf = (r: ServeResponse) => (r.ok ? 'ok' : r.code);
 
 describe('serving between two nodes on Hardhat', () => {
   beforeAll(async () => {
+    // The agent package read this file's reconcile timers (see the top of the file).
+    const timers = DKGAgent as unknown as { VM_RECONCILE_SWEEP_INTERVAL_MS: number; VM_RECONCILE_NEGATIVE_BACKOFF_MAX_MS: number };
+    expect([timers.VM_RECONCILE_SWEEP_INTERVAL_MS, timers.VM_RECONCILE_NEGATIVE_BACKOFF_MAX_MS]).toEqual([5_000, 20_000]);
     snapshot = await takeSnapshot();
     upstream = createServer((req, res) => {
       upstreamCalls++;
@@ -308,6 +341,10 @@ describe('serving between two nodes on Hardhat', () => {
     await new Promise((resolve) => upstream?.close(resolve));
     await revertSnapshot(snapshot);
     for (const dir of dirs) await rm(dir, { recursive: true, force: true });
+    for (const [name, value] of Object.entries(reconcileTimers)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
   }, 60_000);
 
   it('publishes nothing without TRAC, stays unlisted with the reason in Operate, and the buyer routes to no one', async () => {
@@ -339,6 +376,7 @@ describe('serving between two nodes on Hardhat', () => {
       expect((await sellerAgent.assertion.history(contextGraph, `offer-${id}`))?.state).toBe('published');
       expect((await sellerAgent.chain.getKnowledgeAssetUpdateContext!(BigInt(listed[id].kaId))).endEpoch).toBe(BigInt(epoch + TERM_EPOCHS));
     }
+    shown.add('listed');
     // The buyer reads them from its Verifiable Memory, and its gateway's router keeps them.
     const routed = await until(() => gateway.router.offersOf([epoch, epoch + 1]), (offers) => offers.length === 4);
     expect(routed.map((o) => `${o.serviceId}:${o.epoch}`).sort()).toEqual([`${A}:${epoch}`, `${A}:${epoch + 1}`, `${B}:${epoch}`, `${B}:${epoch + 1}`].sort());
@@ -346,6 +384,7 @@ describe('serving between two nodes on Hardhat', () => {
     const rows = await offersInVm(buyerAgent);
     expect(rows.map((o) => o.serviceId).sort()).toEqual([A, B].sort());
     expect(rows.every((o) => serviceOfferSignerOf(domain, o) === SELLER_WALLET)).toBe(true);
+    shown.add('routed');
     // None in shared memory, once the buyer's catalog has caught up. The buyer applies the seller's
     // catalog heads, and the ones from before the publish still name the offers' rows until the next
     // head replaces them; a head whose precommit refuses late (when the chain's finalized snapshot
@@ -358,7 +397,8 @@ describe('serving between two nodes on Hardhat', () => {
     expect(shared.bindings).toEqual([]);
   }, 180_000);
 
-  it('quotes over the messenger, and serves a call with a receipt a Core Node key signed', async () => {
+  it('quotes over the messenger, and serves a call with a receipt a Core Node key signed', async ({ skip }) => {
+    needs(skip, 'listed');
     const quoted = decodeMessage(await buyerAgent.sendMarketplaceMessage(sellerAgent.peerId, 'quote', encodeMessage({ services: [A, B] }), {
       timeoutMs: PEER_LIMITS.quoteTimeoutMs, maxReadBytes: PEER_LIMITS.quoteResponseBytes,
     })) as QuoteResponse;
@@ -377,9 +417,11 @@ describe('serving between two nodes on Hardhat', () => {
     expect(await serve(call, session, 1)).toEqual(answer);
     expect(upstreamCalls).toBe(before);
     expect(codeOf(await serve({ ...call, maxUnits: 999n }))).toBe('NonceUsed');
+    shown.add('served');
   });
 
-  it('refuses crafted requests: the wrong seller, an expired request, a price over the cap, an unknown subscription', async () => {
+  it('refuses crafted requests: the wrong seller, an expired request, a price over the cap, an unknown subscription', async ({ skip }) => {
+    needs(skip, 'listed');
     const before = upstreamCalls;
     expect(codeOf(await serve(await request({ nonce: 10n, seller: sellerIdentity + 1n })))).toBe('BadSignature');
     expect(codeOf(await serve(await request({ nonce: 11n }), Wallet.createRandom()))).toBe('BadSignature');
@@ -391,11 +433,13 @@ describe('serving between two nodes on Hardhat', () => {
     expect(upstreamCalls).toBe(before);
   });
 
-  it('serves a chat completion through the buyer gateway, with an access key, from the routed seller', async () => {
+  it('serves a chat completion through the buyer gateway, with an access key, from the routed seller', async ({ skip }) => {
+    needs(skip, 'routed');
     const minted = await route('POST', '/api/marketplace/keys', { label: 'test-agent', budget: String(10n ** 12n), rps: 100 });
     expect(minted.status).toBe(200);
     expect(minted.body.secret).toMatch(/^dkgmk_/);
     gatewayKey = minted.body.secret;
+    shown.add('key');
     // No key, and the node admin's token, which is not one.
     expect((await route('POST', GATEWAY_CHAT, CHAT, '')).status).toBe(401);
     expect((await route('POST', GATEWAY_CHAT, CHAT)).status).toBe(401);
@@ -411,9 +455,11 @@ describe('serving between two nodes on Hardhat', () => {
     });
     const keys = await route('GET', '/api/marketplace/keys');
     expect(keys.body.keys[0]).toMatchObject({ label: 'test-agent', spent: String(15n * PRICE) });
+    shown.add('gatewayServed');
   });
 
-  it("lands what the seller served, and the buyer's reconciliation matches it to the receipt it holds", async () => {
+  it("lands what the seller served, and the buyer's reconciliation matches it to the receipt it holds", async ({ skip }) => {
+    needs(skip, 'served', 'gatewayServed');
     // The node's first proof of the epoch, as RandomSampling records it: the Hub owner stands in.
     const provider = createProvider();
     const hub = new Contract(getSharedContext().hubAddress, ['function getContractAddress(string) view returns (address)'], provider);
@@ -450,7 +496,8 @@ describe('serving between two nodes on Hardhat', () => {
     }]);
   });
 
-  it('updates the same asset when the next price is set, still one row per seller and service, and the buyer routes by it', async () => {
+  it('updates the same asset when the next price is set, still one row per seller and service, and the buyer routes by it', async ({ skip }) => {
+    needs(skip, 'routed');
     const { epoch } = await buyerChain.getEpochTimes();
     const before = await listings();
     await selling.seller.setNextPrice(A, 2n * PRICE);
@@ -467,7 +514,8 @@ describe('serving between two nodes on Hardhat', () => {
     expect(rows.find((o) => o.serviceId === A)).toMatchObject({ pricePerUnit: PRICE, priceEpoch: epoch, nextPricePerUnit: 2n * PRICE });
   }, 120_000);
 
-  it('sends no transaction after a restart, and the buyer routes as before', async () => {
+  it('sends no transaction after a restart, and the buyer routes as before', async ({ skip }) => {
+    needs(skip, 'routed', 'key');
     const nonce = await createProvider().getTransactionCount(SELLER_WALLET);
     const before = await listings();
     await selling.stop();
@@ -479,7 +527,8 @@ describe('serving between two nodes on Hardhat', () => {
     expect(answer).toMatchObject({ status: 200, body: { marketplace: { seller: Number(sellerIdentity) } } });
   }, 120_000);
 
-  it('withdraws a service its settings no longer name, by an update of its asset, and the buyer drops it', async () => {
+  it('withdraws a service its settings no longer name, by an update of its asset, and the buyer drops it', async ({ skip }) => {
+    needs(skip, 'routed');
     const { epoch } = await buyerChain.getEpochTimes();
     const before = await listings();
     await selling.stop();
@@ -491,7 +540,8 @@ describe('serving between two nodes on Hardhat', () => {
     expect((await offersInVm(buyerAgent)).find((o) => o.serviceId === B)).toMatchObject({ withdrawn: true });
   }, 120_000);
 
-  it('takes a seller whose receipt over-reports out of routing, with a rogue handler on the seller node', async () => {
+  it('takes a seller whose receipt over-reports out of routing, with a rogue handler on the seller node', async ({ skip }) => {
+    needs(skip, 'routed', 'key');
     await selling.stop();
     const honest = selling.seller;
     const rogue = sellerAgent.registerMarketplaceHandlers({
@@ -511,7 +561,8 @@ describe('serving between two nodes on Hardhat', () => {
     }
   });
 
-  it('refuses new calls within the stop-serving window, and quotes itself unavailable', async () => {
+  it('refuses new calls within the stop-serving window, and quotes itself unavailable', async ({ skip }) => {
+    needs(skip, 'listed', 'key');
     const call = await request({ nonce: 20n });
     const { endsAt } = await buyerChain.getEpochTimes();
     const provider = createProvider();
@@ -530,7 +581,8 @@ describe('serving between two nodes on Hardhat', () => {
     expect(Number(gap.headers?.['Retry-After'])).toBeLessThanOrEqual(120);
   });
 
-  it('extends its offer\'s asset on chain when two epochs or fewer are left, and publishes its new last epoch', async () => {
+  it('extends its offer\'s asset on chain when two epochs or fewer are left, and publishes its new last epoch', async ({ skip }) => {
+    needs(skip, 'routed');
     const { epoch, endsAt } = await buyerChain.getEpochTimes();
     const kaId = BigInt((await listings())[A].kaId);
     expect((await sellerAgent.chain.getKnowledgeAssetUpdateContext!(kaId)).endEpoch).toBe(BigInt(epoch + TERM_EPOCHS));
