@@ -448,7 +448,8 @@ describe('dkg rollback hands the marketplace buyer\'s ledger back to a release b
     expect(await linesOf('buyer-nonces.jsonl')).toEqual([{ epoch: 7, subscriptionId: BUYER_SUB, seller: '1', nonce: '0' }]);
     expect((await linesOf('buyer-receipts.jsonl')).map((r) => [r.callId, r.state, 'charge' in r])).toEqual([[`0x${'cc'.repeat(32)}`, 'held', false]]);
     expect(existsSync(marketplaceFile('buyer-ledger.jsonl'))).toBe(false);
-    expect(await readFile(marketplaceFile('buyer-ledger.before-rollback.jsonl'), 'utf8')).toBe(ledger);
+    // Kept as it was, with what the hand-back wrote recorded last.
+    expect((await readFile(marketplaceFile('buyer-ledger.before-rollback.jsonl'), 'utf8')).startsWith(ledger)).toBe(true);
   });
 
   it('writes the journals before an Edge reinstall of 10.1.3', async () => {

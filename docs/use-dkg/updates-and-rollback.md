@@ -92,7 +92,7 @@ them as they are.
   the last nonce each counter took, and the calls whose epoch is not final
   yet. It keeps the ledger as `marketplace/buyer-ledger.before-rollback.jsonl`,
   and the next update reads the journals again.
-- If the journals hold records the ledger does not, `dkg rollback` refuses,
+- If the journals changed after 10.1.4 read them, `dkg rollback` refuses,
   names the files and changes nothing. This happens when an earlier release
   ran on them after the update without `dkg rollback`.
 

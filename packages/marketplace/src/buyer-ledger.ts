@@ -38,13 +38,16 @@
  * A rollback to a release before the ledger hands its state back to those
  * journals, in the shapes that release reads, and keeps the ledger's journal
  * under another name (`handBackBuyerLedger`): the next start with the ledger
- * reads the journals again, with what that release added to them.
+ * reads the journals again, with what that release added to them. So that a
+ * hand-back never overwrites what such a release wrote after the import, the
+ * ledger records each journal's hash as it read it (`journals`).
  */
-import { timingSafeEqual } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { createReadStream } from 'node:fs';
 import { rename, stat } from 'node:fs/promises';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { CallBook, exposureOf, type HeldReceipt, type KeptReceipt, type OpenReceipt, type UnresolvedReceipt } from './gateway-book.js';
-import { Journal, KeyedLock, syncDirectory } from './journal.js';
+import { Journal, KeyedLock, syncDirectory, writeDurably } from './journal.js';
 import type { KeptKey } from './keys.js';
 import type { ReconciledRow } from './reconcile.js';
 
@@ -76,12 +79,18 @@ type KeyEntry = { type: 'key' } & KeyRecord;
 type RevokeEntry = { type: 'revoke'; keyId: string; at: number };
 type NonceRecord = { type: 'nonce'; epoch: number; subscriptionId: string; seller: string; nonce: string };
 type CallRecord = { type: 'call'; charge?: { value: string; at: number } } & HeldReceipt;
+/**
+ * The journals the ledger replaces in a state the ledger knows, each by its file's sha256, or null where there was
+ * none: as its import read them, or as a hand-back was about to write them.
+ */
+type JournalsRecord = { type: 'journals'; as: 'imported' | 'handing-back'; files: Record<string, string | null> };
 type Entry =
   | KeyEntry
   | RevokeEntry
   | NonceRecord
   | CallRecord
-  | { type: 'final'; epoch: number; rows: ReconciledRow[] };
+  | { type: 'final'; epoch: number; rows: ReconciledRow[] }
+  | JournalsRecord;
 
 /** A nonce counter: one per subscription and seller. */
 const counterOf = (n: { subscriptionId: string; seller: string }): string => `${n.subscriptionId}:${n.seller}`;
@@ -357,11 +366,15 @@ export class BuyerLedger {
     await this.lock.run('journal', () => this.journal.append(entry));
   }
 
-  /** The journal's entries; on a node's first start with the ledger, those of the journals it replaces, written as its own first. */
+  /**
+   * The journal's entries; on a node's first start with the ledger, those of the journals it replaces, written as its
+   * own first, after their hashes, taken before they are read: a journal written meanwhile reads as written after.
+   */
   private async entries(): Promise<Entry[]> {
     if (await exists(this.journal.file)) return this.journal.read();
+    const imported: JournalsRecord = { type: 'journals', as: 'imported', files: await journalFiles(this.dir) };
     const entries = await legacyEntries(this.dir);
-    if (entries.length > 0) await this.journal.replace(entries);
+    if (entries.length > 0) await this.journal.replace([imported, ...entries]);
     return entries;
   }
 
@@ -414,18 +427,23 @@ interface Folded {
   nonces: Map<string, NonceRecord>;
   /** Call id => its last record. */
   calls: Map<string, CallRecord>;
+  /** Each state of the journals it replaces that the ledger recorded, which the replay leaves alone. */
+  journals: JournalsRecord[];
 }
 
 /**
  * The one reading of the journal, which the replay restores and the
  * compaction rewrites: each key's and each call's last record, each epoch's
- * last reconciliation, each counter's highest nonce, and each key's last
- * revocation.
+ * last reconciliation, each counter's highest nonce, each key's last
+ * revocation, and the states of the journals it replaces it recorded.
  */
 function fold(entries: readonly Entry[]): Folded {
-  const folded: Folded = { keys: new Map(), revokes: new Map(), finals: new Map(), nonces: new Map(), calls: new Map() };
+  const folded: Folded = { keys: new Map(), revokes: new Map(), finals: new Map(), nonces: new Map(), calls: new Map(), journals: [] };
   for (const e of entries) {
     switch (e.type) {
+      case 'journals':
+        folded.journals.push(e);
+        break;
       case 'key':
         folded.keys.set(e.keyId, e);
         break;
@@ -448,9 +466,13 @@ function fold(entries: readonly Entry[]): Folded {
   return folded;
 }
 
-/** A folded journal written out whole: the keys, each revoked key's revocation, the epochs made final, the nonce counters, then the calls. */
+/**
+ * A folded journal written out whole: the states of the journals it replaces, the keys, each revoked key's revocation,
+ * the epochs made final, the nonce counters, then the calls.
+ */
 function entriesOf(folded: Folded): Entry[] {
   return [
+    ...folded.journals,
     ...folded.keys.values(),
     ...folded.revokes.values(),
     ...[...folded.finals].map(([epoch, rows]) => ({ type: 'final' as const, epoch, rows })),
@@ -562,35 +584,40 @@ export async function planBuyerLedgerHandBack(dir: string): Promise<BuyerLedgerH
 }
 
 /**
- * The ledger in `dir` handed back to the journals it replaces, for a release before it, with the node stopped: each
- * journal written whole, in the shapes those releases read, then the ledger's journal renamed to
- * `BUYER_LEDGER_KEPT_FILE`. Until that rename the ledger's journal is what a release with the ledger reads, so a
- * hand-back that stops part-way changes nothing such a release reads, and runs again whole. `absent` and `refused`
- * change nothing.
+ * The ledger in `dir` handed back to the journals it replaces, for a release before it, with the node stopped: what
+ * it writes recorded in the ledger first, then each journal written whole, in the shapes those releases read, then the
+ * ledger's journal renamed to `BUYER_LEDGER_KEPT_FILE`. Until that rename the ledger's journal is what a release with
+ * the ledger reads, so a hand-back that stops part-way changes nothing such a release reads, and runs again whole,
+ * knowing the journals it wrote. `absent` and `refused` change nothing.
  */
 export async function handBackBuyerLedger(dir: string): Promise<BuyerLedgerHandBack> {
   const { plan, journals } = await handBackOf(dir);
   if (plan.outcome !== 'ready') return plan;
-  for (const [file, entries] of journals) await new Journal<unknown>(file).replace(entries);
+  const writing: JournalsRecord = {
+    type: 'journals', as: 'handing-back', files: Object.fromEntries(journals.map(([file, text]) => [basename(file), sha256Of(text)])),
+  };
+  await new Journal<Entry>(plan.ledger).append(writing);
+  for (const [file, text] of journals) await writeDurably(file, text);
   await rename(plan.ledger, plan.keptAt);
   await syncDirectory(dir);
   return { ...plan, outcome: 'handed-back' };
 }
 
 /**
- * The ledger's state as the journals it replaces hold it, read back by their releases as the ledger reads it: each
- * key as made, with what its calls cost, those not made final too, and its revocation; each nonce counter's highest
- * nonce; each epoch made final; each call not made final as its last record, with no charge, since its key's total
- * holds it. Or why it cannot be handed back: what those journals hold that the ledger does not.
+ * The ledger's state as the journals it replaces hold it, read back by their releases as the ledger reads it, each
+ * journal's whole text: each key as made, with what its calls cost, those not made final too, and its revocation;
+ * each nonce counter's highest nonce; each epoch made final; each call not made final as its last record, with no
+ * charge, since its key's total holds it. Or why it cannot be handed back: what those journals hold that the ledger
+ * does not.
  */
-async function handBackOf(dir: string): Promise<{ plan: BuyerLedgerHandBack; journals: Array<[string, readonly unknown[]]> }> {
+async function handBackOf(dir: string): Promise<{ plan: BuyerLedgerHandBack; journals: Array<[string, string]> }> {
   const ledger = join(dir, BUYER_LEDGER_FILE);
   if (!(await exists(ledger))) return { plan: { outcome: 'absent' }, journals: [] };
   const held = fold(await new Journal<Entry>(ledger).read());
   const keys = chargedKeys(held);
   const files = { keys: join(dir, LEGACY_BUYER_JOURNALS.keys), nonces: join(dir, LEGACY_BUYER_JOURNALS.nonces), receipts: join(dir, LEGACY_BUYER_JOURNALS.receipts) };
   const named = { ledger, journals: [files.keys, files.nonces, files.receipts] };
-  const lacks = lacking(fold(await legacyEntries(dir)), held, keys);
+  const lacks = await lackedBy(dir, held, keys);
   if (lacks.length > 0) return { plan: { outcome: 'refused', ...named, lacks }, journals: [] };
   const keyLog: LegacyKeyEntry[] = [];
   for (const { type: _key, ...k } of keys.values()) {
@@ -603,13 +630,49 @@ async function handBackOf(dir: string): Promise<{ plan: BuyerLedgerHandBack; jou
     ...[...held.finals].map(([epoch, rows]): LegacyFinal => ({ type: 'final', epoch, rows })),
     ...[...held.calls.values()].map(({ type: _call, charge: _charge, ...r }): HeldReceipt => r),
   ];
+  const text = (entries: readonly unknown[]) => entries.map((e) => `${JSON.stringify(e)}\n`).join('');
   return {
     plan: {
       outcome: 'ready', ...named, keptAt: join(dir, BUYER_LEDGER_KEPT_FILE),
       keys: keys.size, nonceCounters: held.nonces.size, calls: held.calls.size, finals: held.finals.size,
     },
-    journals: [[files.keys, keyLog], [files.nonces, nonceLog], [files.receipts, receipts]],
+    journals: [[files.keys, text(keyLog)], [files.nonces, text(nonceLog)], [files.receipts, text(receipts)]],
   };
+}
+
+/**
+ * What the journals the ledger replaces hold that it does not, by the states of them it recorded: a journal in none
+ * of those states, nor gone, was written after the ledger read it, by a release without the ledger, and a hand-back
+ * would overwrite what that release recorded. A ledger made before it recorded them, or with no journals to import,
+ * reads them against itself (`lacking`) instead.
+ */
+async function lackedBy(dir: string, held: Folded, keys: ReadonlyMap<string, KeyEntry>): Promise<string[]> {
+  const now = await journalFiles(dir);
+  const unknown = Object.keys(now).filter((name) => now[name] !== null && !held.journals.some((r) => r.files[name] === now[name]));
+  if (unknown.length === 0) return [];
+  if (held.journals.some((r) => r.as === 'imported')) return unknown.map((name) => `${name}, changed since the ledger read it`);
+  return lacking(fold(await legacyEntries(dir)), held, keys);
+}
+
+/** The journals the ledger replaces as they are in `dir` now: each file's sha256, or null when there is none. */
+async function journalFiles(dir: string): Promise<Record<string, string | null>> {
+  const files: Record<string, string | null> = {};
+  for (const name of Object.values(LEGACY_BUYER_JOURNALS)) files[name] = await fileSha256(join(dir, name));
+  return files;
+}
+
+const sha256Of = (text: string): string => createHash('sha256').update(text).digest('hex');
+
+/** A file's sha256, read a chunk at a time; null when there is no file. */
+async function fileSha256(file: string): Promise<string | null> {
+  const hash = createHash('sha256');
+  try {
+    for await (const chunk of createReadStream(file)) hash.update(chunk as Buffer);
+  } catch (err) {
+    if ((err as { code?: string }).code === 'ENOENT') return null;
+    throw err;
+  }
+  return hash.digest('hex');
 }
 
 /** Each key as the ledger reads it back: what the calls not made final charged it added to its total. */
