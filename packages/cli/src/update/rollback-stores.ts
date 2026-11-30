@@ -8,7 +8,7 @@ import {
   RFC64_INVENTORY_ROLLBACK_FLOOR_USER_VERSION_V1,
   Rfc64InventoryRollbackRefusedErrorV1,
 } from '@origintrail-official/dkg-agent/rfc64/inventory-v1/rollback';
-import type { BuyerLedgerHandBack } from '@origintrail-official/dkg-marketplace';
+import type { BuyerLedgerHandBack, BuyerLedgerHandBackPlan, BuyerLedgerHandBackRefusal } from '@origintrail-official/dkg-marketplace';
 import { DkgHomeFiles, isProcessRunning } from '../config.js';
 import { compareSemver } from './npm-registry.js';
 import { dropReadGraphsForRollback } from './rollback-read-graphs.js';
@@ -97,49 +97,44 @@ export function readsLegacyBuyerJournals(targetVersion: string | null): boolean 
 
 const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
-/**
- * The marketplace buyer's ledger planned, or handed back, for the target:
- * null when the target reads the ledger itself, or the node keeps no
- * marketplace data, in which case the marketplace is not even loaded.
- */
-async function buyerLedgerHandBack(
-  dataDir: string,
-  targetVersion: string | null,
-  step: 'plan' | 'hand back',
-): Promise<BuyerLedgerHandBack | null> {
-  const dir = join(dataDir, 'marketplace');
-  if (!readsLegacyBuyerJournals(targetVersion) || !existsSync(dir)) return null;
-  const { handBackBuyerLedger, planBuyerLedgerHandBack } = await import('@origintrail-official/dkg-marketplace');
-  return step === 'plan' ? planBuyerLedgerHandBack(dir) : handBackBuyerLedger(dir);
-}
+/** The marketplace package, loaded only to plan or run a hand-back of the buyer's ledger. */
+const marketplace = () => import('@origintrail-official/dkg-marketplace');
 
-function buyerLedgerRefusalLines(refusal: Extract<BuyerLedgerHandBack, { outcome: 'refused' }>, target: string): string[] {
-  const shown = refusal.lacks.slice(0, 3).join('; ');
-  const more = refusal.lacks.length > 3 ? `; and ${refusal.lacks.length - 3} more` : '';
+/** What the rollback does with the marketplace buyer's ledger: leave it, hand it back in `dir`, or refuse, saying why. */
+type BuyerLedgerStep =
+  | { readonly step: 'leave' }
+  | { readonly step: 'hand back'; readonly dir: string }
+  | { readonly step: 'refuse'; readonly lines: readonly string[] };
+
+function buyerLedgerRefusalLines(refusal: BuyerLedgerHandBackRefusal, target: string): string[] {
+  const journals = refusal.journals.join(', ');
   return [
-    `Rollback refused: the marketplace buyer's journals ${refusal.journals.join(', ')} hold records that `
-      + `${refusal.ledger} does not (${shown}${more}). A release without that ledger wrote them after the ledger `
-      + `was made, and handing the ledger back to ${target} would overwrite them.`,
-    `To roll back anyway, first move aside the files whose records can be lost: the three journals, for ${target} `
+    refusal.reason === 'changed'
+      ? `Rollback refused: the marketplace buyer's journals ${journals} changed after ${refusal.ledger} read them. `
+        + `A release without the ledger wrote them since, and handing the ledger back to ${target} would overwrite what it wrote.`
+      : `Rollback refused: the marketplace buyer's journals ${journals} hold records, and ${refusal.ledger} has no record `
+        + `of reading them, so it cannot tell whether a release without the ledger wrote them after the update. `
+        + `Handing the ledger back to ${target} would overwrite them.`,
+    `To roll back anyway, first move aside the files whose records can be lost: ${journals}, for ${target} `
       + `to get the ledger's state, or ${refusal.ledger}, for ${target} to read the journals as they are.`,
   ];
 }
 
-/** Whether the buyer's ledger is to be handed back to the target, or why it cannot be. Changes nothing. */
-async function planBuyerLedger(
-  dataDir: string,
-  targetVersion: string | null,
-): Promise<{ readonly refusal: readonly string[] } | { readonly handBack: boolean }> {
-  let plan: BuyerLedgerHandBack | null;
+/**
+ * What the rollback does with the buyer's ledger, changing nothing. A target with the ledger reads it as it is, and a
+ * node without marketplace data rolls back without even loading the marketplace.
+ */
+async function planBuyerLedger(dataDir: string, targetVersion: string | null): Promise<BuyerLedgerStep> {
+  const dir = join(dataDir, 'marketplace');
+  if (!readsLegacyBuyerJournals(targetVersion) || !existsSync(dir)) return { step: 'leave' };
+  let plan: BuyerLedgerHandBackPlan;
   try {
-    plan = await buyerLedgerHandBack(dataDir, targetVersion, 'plan');
+    plan = await (await marketplace()).planBuyerLedgerHandBack(dir);
   } catch (error) {
-    return {
-      refusal: [`Rollback refused: the marketplace buyer's ledger in ${join(dataDir, 'marketplace')} could not be read: ${messageOf(error)}.`],
-    };
+    return { step: 'refuse', lines: [`Rollback refused: the marketplace buyer's ledger in ${dir} could not be read: ${messageOf(error)}.`] };
   }
-  if (plan?.outcome === 'refused') return { refusal: buyerLedgerRefusalLines(plan, targetName(targetVersion)) };
-  return { handBack: plan?.outcome === 'ready' };
+  if (plan.outcome === 'refused') return { step: 'refuse', lines: buyerLedgerRefusalLines(plan, targetName(targetVersion)) };
+  return plan.outcome === 'ready' ? { step: 'hand back', dir } : { step: 'leave' };
 }
 
 /** The process the node's pid file names, while it runs. */
@@ -203,8 +198,8 @@ export async function checkRollbackStores(
     return false;
   }
   const buyerLedger = await planBuyerLedger(dataDir, targetVersion);
-  if (!('refusal' in buyerLedger)) return true;
-  for (const line of [...buyerLedger.refusal, 'Nothing was changed.']) io.error(line);
+  if (buyerLedger.step !== 'refuse') return true;
+  for (const line of [...buyerLedger.lines, 'Nothing was changed.']) io.error(line);
   return false;
 }
 
@@ -226,11 +221,11 @@ export async function prepareRollbackStores(
   // handed back last, under the inventory lease where there is one. A node
   // that runs would go on writing the ledger after it was handed back.
   const buyerLedger = await planBuyerLedger(dataDir, targetVersion);
-  if ('refusal' in buyerLedger) {
-    for (const line of [...buyerLedger.refusal, stoppedState]) io.error(line);
+  if (buyerLedger.step === 'refuse') {
+    for (const line of [...buyerLedger.lines, stoppedState]) io.error(line);
     return null;
   }
-  const runningPid = buyerLedger.handBack ? await runningNodePid(dataDir) : null;
+  const runningPid = buyerLedger.step === 'hand back' ? await runningNodePid(dataDir) : null;
   if (runningPid !== null) {
     io.error(`Rollback refused: the node is running (PID ${runningPid}) and writes the marketplace buyer's ledger.`);
     io.error('Stop the node first. If a service manager restarts it, stop the service, then run "dkg rollback" again. '
@@ -299,7 +294,7 @@ export async function prepareRollbackStores(
   if (typeof dropped === 'number') {
     io.log(`Dropped ${dropped} read-graph partition graph(s) for ${target}; read graphs are rebuilt from the stored data.`);
   }
-  if (buyerLedger.handBack) {
+  if (buyerLedger.step === 'hand back') {
     const stopForHandBack = (lines: readonly string[]): null => {
       prepared.release();
       for (const line of lines) io.error(line);
@@ -307,14 +302,14 @@ export async function prepareRollbackStores(
         + `or "dkg start" to start ${currentVersion} again.`);
       return null;
     };
-    let handedBack: BuyerLedgerHandBack | null;
+    let handedBack: BuyerLedgerHandBack;
     try {
-      handedBack = await buyerLedgerHandBack(dataDir, targetVersion, 'hand back');
+      handedBack = await (await marketplace()).handBackBuyerLedger(buyerLedger.dir);
     } catch (error) {
       return stopForHandBack([`Rollback stopped: the marketplace buyer's ledger could not be handed back: ${messageOf(error)}.`]);
     }
-    if (handedBack?.outcome === 'refused') return stopForHandBack(buyerLedgerRefusalLines(handedBack, target));
-    if (handedBack?.outcome === 'handed-back') {
+    if (handedBack.outcome === 'refused') return stopForHandBack(buyerLedgerRefusalLines(handedBack, target));
+    if (handedBack.outcome === 'handed-back') {
       io.log(`Handed the marketplace buyer's ledger back to the journals ${target} reads: ${handedBack.keys} access key(s), `
         + `${handedBack.nonceCounters} nonce counter(s), ${handedBack.calls} call(s) not made final and ${handedBack.finals} `
         + `epoch(s) made final. The ledger is kept as ${handedBack.keptAt}; the next update reads the journals again.`);

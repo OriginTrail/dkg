@@ -7,10 +7,12 @@
  * that the readers of releases before the ledger (fixtures/legacy-buyer-readers,
  * copied from them) read as the ledger held them; read again by the next start
  * with the ledger; refused, changing nothing, when those journals were
- * written after the ledger read them; and run again whole after a hand-back
- * that stopped part-way.
+ * written after the ledger read them, or hold records a ledger with no record
+ * of reading them may not hold; and run again whole after a hand-back that
+ * stopped part-way.
  */
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { appendFile, cp, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -93,18 +95,35 @@ const filesOf = async () => Object.fromEntries(await Promise.all((await readdir(
 const journalTexts = () => Promise.all(Object.values(LEGACY_BUYER_JOURNALS).map((f) => readFile(join(dir, f), 'utf8')));
 const journalShas = async () => Object.fromEntries(await Promise.all(Object.values(LEGACY_BUYER_JOURNALS)
   .map(async (f) => [f, createHash('sha256').update(await readFile(join(dir, f))).digest('hex')])));
-/** A hand-back of the ledger in `dir`, refused for what the journals hold that the ledger does not. */
-const refusal = (...lacks: string[]) => ({
-  outcome: 'refused', ledger: join(dir, BUYER_LEDGER_FILE),
-  journals: [LEGACY_BUYER_JOURNALS.keys, LEGACY_BUYER_JOURNALS.nonces, LEGACY_BUYER_JOURNALS.receipts].map((f) => join(dir, f)),
-  lacks,
+/** A hand-back of the ledger in `dir`, refused for the journals named: changed since it read them, or with no record of them. */
+const refusal = (reason: 'changed' | 'unrecorded', ...journals: string[]) => ({
+  outcome: 'refused', reason, ledger: join(dir, BUYER_LEDGER_FILE), journals: journals.map((f) => join(dir, f)),
 });
+const JOURNALS = Object.values(LEGACY_BUYER_JOURNALS);
 
-/**
- * A release without the ledger, run on the fixture's journals after the ledger read them: a charge, a key, a nonce,
- * a call, and epoch 3 made final. Returns that call.
- */
-async function laterWrites(): Promise<Omit<HeldReceipt, 'state'>> {
+/** The ledger's journal as a build before the record of the journals it read wrote it: without those records. */
+async function withoutRecord(): Promise<void> {
+  const kept = (await lines(BUYER_LEDGER_FILE)).filter((e) => e.type !== 'journals');
+  await writeFile(join(dir, BUYER_LEDGER_FILE), kept.map((e) => `${JSON.stringify(e)}\n`).join(''));
+}
+
+/** A hand-back whose journal write number `failing` fails, as a full disk fails it. */
+async function failingHandBack(failing: number): Promise<void> {
+  const { writeDurably: write } = await vi.importActual<typeof import('../src/journal.js')>('../src/journal.js');
+  let writes = 0;
+  vi.mocked(writeDurably).mockImplementation(async (file, text) => {
+    if (++writes === failing) throw Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' });
+    return write(file, text);
+  });
+  try {
+    await expect(handBackBuyerLedger(dir)).rejects.toThrow('ENOSPC');
+  } finally {
+    vi.mocked(writeDurably).mockImplementation(write);
+  }
+}
+
+/** A release without the ledger, run on the fixture's journals after the ledger read them: a charge, a key, a nonce, a call, and epoch 3 made final. */
+async function laterWrites(): Promise<void> {
   const later = callOf(3, SUB3, 5, MAIN);
   await appendFile(join(dir, LEGACY_BUYER_JOURNALS.keys), [
     { type: 'use', keyId: MAIN, value: '30', at: ISSUED_AT + 400 },
@@ -113,7 +132,6 @@ async function laterWrites(): Promise<Omit<HeldReceipt, 'state'>> {
   await appendFile(join(dir, LEGACY_BUYER_JOURNALS.nonces), `${JSON.stringify({ epoch: 3, subscriptionId: SUB3, seller: '1', nonce: '5' })}\n`);
   await appendFile(join(dir, LEGACY_BUYER_JOURNALS.receipts), [sent(later), { type: 'final', epoch: 3, rows: [] }]
     .map((e) => `${JSON.stringify(e)}\n`).join(''));
-  return later;
 }
 
 /**
@@ -139,6 +157,17 @@ async function ledgerWithCalls(): Promise<BuyerLedger> {
   // As the gateway charges a call whose cost was not known and whose request landed: its most value, when issued.
   const landed = ledger.callsOf(3).find((r) => r.callId === LANDED_OPEN)!;
   await ledger.finalize(3, SUB3, rows3, [{ keyId: landed.keyId, value: BigInt(landed.request.maxValueWei), at: landed.request.issuedAt }]);
+  return ledger;
+}
+
+/** A node that started buying with the ledger, with no journals before it: a key made, and a call of epoch 4 accepted at 70 wei. */
+async function startedOnLedger(): Promise<BuyerLedger> {
+  await rm(dir, { recursive: true, force: true });
+  const ledger = new BuyerLedger(dir);
+  await ledger.makeKey(NEW);
+  const call = callOf(4, SUB4, Number(await ledger.takeNonce(4, SUB4, 1n)), NEW.keyId);
+  await send(ledger, call);
+  await ledger.recordAccepted(accepted(call, 70n), ISSUED_AT + 200);
   return ledger;
 }
 
@@ -242,19 +271,8 @@ describe('the buyer ledger handed back to the journals it replaces', () => {
   });
 
   it.each([2, 3])('leaves the ledger as what the node reads when writing journal %i of 3 fails, and runs again whole', async (failing) => {
-    const ledger = await ledgerWithCalls();
-    const before = await stateOf(ledger);
-    const { writeDurably: write } = await vi.importActual<typeof import('../src/journal.js')>('../src/journal.js');
-    let writes = 0;
-    vi.mocked(writeDurably).mockImplementation(async (file, text) => {
-      if (++writes === failing) throw Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' });
-      return write(file, text);
-    });
-    try {
-      await expect(handBackBuyerLedger(dir)).rejects.toThrow('ENOSPC');
-    } finally {
-      vi.mocked(writeDurably).mockImplementation(write);
-    }
+    const before = await stateOf(await ledgerWithCalls());
+    await failingHandBack(failing);
     // The journals before the one that failed hold the ledger's state; the rest are as the ledger imported them.
     const fixture = await Promise.all(Object.values(LEGACY_BUYER_JOURNALS).map((f) => readFile(join(FIXTURE, f), 'utf8')));
     expect((await journalTexts()).map((text, i) => text !== fixture[i])).toEqual([0, 1, 2].map((i) => i < failing - 1));
@@ -272,13 +290,7 @@ describe('the buyer ledger handed back to the journals it replaces', () => {
   });
 
   it('writes the journals for a node that started buying with the ledger', async () => {
-    await rm(dir, { recursive: true, force: true });
-    const ledger = new BuyerLedger(dir);
-    await ledger.makeKey(NEW);
-    const call = callOf(4, SUB4, Number(await ledger.takeNonce(4, SUB4, 1n)), NEW.keyId);
-    await send(ledger, call);
-    await ledger.recordAccepted(accepted(call, 70n), ISSUED_AT + 200);
-    const before = await stateOf(ledger);
+    const before = await stateOf(await startedOnLedger());
 
     expect(await handBackBuyerLedger(dir)).toMatchObject({ outcome: 'handed-back', keys: 1, nonceCounters: 1, calls: 1, finals: 0 });
 
@@ -300,14 +312,17 @@ describe('the buyer ledger handed back to the journals it replaces', () => {
     await new BuyerLedger(dir).load();
     await laterWrites();
     const files = await filesOf();
-    const refused = refusal(...Object.values(LEGACY_BUYER_JOURNALS).map((f) => `${f}, changed since the ledger read it`));
+    const refused = refusal('changed', ...JOURNALS);
 
     expect(await planBuyerLedgerHandBack(dir)).toEqual(refused);
     expect(await handBackBuyerLedger(dir)).toEqual(refused);
     expect(await filesOf()).toEqual(files);
   });
 
-  it('is refused for a call such a release wrote in an epoch the ledger then made final, whatever the ledger spent', async () => {
+  it.each([
+    { has: 'a record of the journals as it read them', unrecorded: false, refused: () => refusal('changed', LEGACY_BUYER_JOURNALS.keys, LEGACY_BUYER_JOURNALS.receipts) },
+    { has: 'no record of them', unrecorded: true, refused: () => refusal('unrecorded', ...JOURNALS) },
+  ])('is refused for a call such a release wrote in an epoch the ledger then made final, whatever the ledger spent: a ledger with $has', async ({ unrecorded, refused }) => {
     const ledger = new BuyerLedger(dir);
     await ledger.load();
     // The ledger's own call of epoch 8: 100 wei.
@@ -320,11 +335,11 @@ describe('the buyer ledger handed back to the journals it replaces', () => {
     await appendFile(join(dir, LEGACY_BUYER_JOURNALS.receipts), `${JSON.stringify(accepted(theirs, 40n))}\n`);
     // The ledger, which never read them, makes epoch 8 final.
     await ledger.finalize(8, SUB8, [], []);
+    if (unrecorded) await withoutRecord();
     const files = await filesOf();
-    const refused = refusal(...[LEGACY_BUYER_JOURNALS.keys, LEGACY_BUYER_JOURNALS.receipts].map((f) => `${f}, changed since the ledger read it`));
 
-    expect(await planBuyerLedgerHandBack(dir)).toEqual(refused);
-    expect(await handBackBuyerLedger(dir)).toEqual(refused);
+    expect(await planBuyerLedgerHandBack(dir)).toEqual(refused());
+    expect(await handBackBuyerLedger(dir)).toEqual(refused());
     expect(await filesOf()).toEqual(files);
   });
 
@@ -337,40 +352,49 @@ describe('the buyer ledger handed back to the journals it replaces', () => {
   });
 });
 
-describe('a ledger made before it recorded the journals it read', () => {
-  /** The ledger as a build before the record wrote it: without the journals' states. */
-  async function withoutRecord(): Promise<void> {
-    const kept = (await lines(BUYER_LEDGER_FILE)).filter((e) => e.type !== 'journals');
-    await writeFile(join(dir, BUYER_LEDGER_FILE), kept.map((e) => `${JSON.stringify(e)}\n`).join(''));
-  }
-
-  it('is handed back when the journals hold nothing it does not', async () => {
-    const before = await stateOf(await ledgerWithCalls());
+describe('a ledger with no record of the journals it read: made by a build before that record, or with none to read', () => {
+  it('is refused, changing nothing, while the journals hold records, even as it read them', async () => {
+    await ledgerWithCalls();
     await withoutRecord();
-
-    expect(await handBackBuyerLedger(dir)).toMatchObject({ outcome: 'handed-back', keys: 3, nonceCounters: 1, calls: 2, finals: 2 });
-    expect(await (await legacyNode()).keys.list()).toEqual(before.keys);
-  });
-
-  it('is refused for what the journals hold that it does not: more spent, a key, a nonce, a call, an epoch made final', async () => {
-    await new BuyerLedger(dir).load();
-    await withoutRecord();
-    const later = await laterWrites();
     const files = await filesOf();
-    const refused = refusal(
-      `30 wei more spent by key ${MAIN}`, `key ${NEW.keyId}`, `nonce 5 of seller 1 on subscription ${SUB3}`, `call ${later.callId}`, 'epoch 3 made final',
-    );
+    const refused = refusal('unrecorded', ...JOURNALS);
 
     expect(await planBuyerLedgerHandBack(dir)).toEqual(refused);
     expect(await handBackBuyerLedger(dir)).toEqual(refused);
     expect(await filesOf()).toEqual(files);
   });
 
-  it('is refused for a revocation it lacks', async () => {
-    await new BuyerLedger(dir).load();
+  it('is handed back once the journals it names are moved aside, as the refusal says', async () => {
+    const before = await stateOf(await ledgerWithCalls());
     await withoutRecord();
-    await appendFile(join(dir, LEGACY_BUYER_JOURNALS.keys), `${JSON.stringify({ type: 'revoke', keyId: MAIN, at: ISSUED_AT + 400 })}\n`);
+    for (const name of JOURNALS) await rename(join(dir, name), join(dir, `${name}.moved`));
 
-    expect(await planBuyerLedgerHandBack(dir)).toMatchObject({ outcome: 'refused', lacks: [`the revocation of key ${MAIN}`] });
+    expect(await handBackBuyerLedger(dir)).toMatchObject({ outcome: 'handed-back', keys: 3, nonceCounters: 1, calls: 2, finals: 2 });
+    const { keys, gateway } = await legacyNode();
+    expect(await keys.list()).toEqual(before.keys);
+    expect(gateway.book.callsOf(4)).toEqual(before.calls);
+  });
+
+  it('takes journals that hold no records as nothing to lose', async () => {
+    const before = await stateOf(await startedOnLedger());
+    // An empty journal, and one whose only line charges a key it never made: nothing a release before the ledger reads.
+    await writeFile(join(dir, LEGACY_BUYER_JOURNALS.nonces), '');
+    await writeFile(join(dir, LEGACY_BUYER_JOURNALS.keys), `${JSON.stringify({ type: 'use', keyId: MAIN, value: '30', at: ISSUED_AT })}\n`);
+
+    expect(await handBackBuyerLedger(dir)).toMatchObject({ outcome: 'handed-back', keys: 1, nonceCounters: 1, calls: 1 });
+    expect(await (await legacyNode()).keys.list()).toEqual(before.keys);
+  });
+
+  it.each([2, 3])('runs again whole after a hand-back that failed writing journal %i of 3, knowing the journals it wrote', async (failing) => {
+    const before = await stateOf(await startedOnLedger());
+    await failingHandBack(failing);
+    expect(JOURNALS.map((f) => existsSync(join(dir, f)))).toEqual([0, 1, 2].map((i) => i < failing - 1));
+
+    expect(await planBuyerLedgerHandBack(dir)).toMatchObject({ outcome: 'ready' });
+    expect(await handBackBuyerLedger(dir)).toMatchObject({ outcome: 'handed-back', keys: 1, nonceCounters: 1, calls: 1 });
+    const { keys, gateway } = await legacyNode();
+    expect(await keys.list()).toEqual(before.keys);
+    expect(gateway.book.callsOf(4)).toEqual(before.calls);
+    expect(gateway.nonces).toEqual(new Map([[`${SUB4}:1`, 0n]]));
   });
 });

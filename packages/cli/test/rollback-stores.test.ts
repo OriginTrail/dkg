@@ -386,7 +386,8 @@ const marketplaceDir = () => join(wiring.root, 'marketplace');
 const marketplaceFile = (name: string) => join(marketplaceDir(), name);
 const BUYER_SUB = `0x${'aa'.repeat(32)}`;
 const BUYER_KEY = 'dkgmk_00000000000000aa';
-const JOURNALS = ['access-keys.jsonl', 'buyer-nonces.jsonl', 'buyer-receipts.jsonl'];
+/** A nonce of the buyer's counter on its subscription, as its journal holds it. */
+const nonceLine = (epoch: number, nonce: string) => `${JSON.stringify({ epoch, subscriptionId: BUYER_SUB, seller: '1', nonce })}\n`;
 
 /** A buyer that started on the ledger: a key, and one call of epoch 7 on it, accepted at 40 wei. */
 async function writeBuyerLedger(): Promise<void> {
@@ -419,12 +420,20 @@ describe('dkg rollback hands the marketplace buyer\'s ledger back to a release b
     `Handed the marketplace buyer's ledger back to the journals ${target} reads: 1 access key(s), 1 nonce counter(s), `
       + '1 call(s) not made final and 0 epoch(s) made final. '
       + `The ledger is kept as ${marketplaceFile('buyer-ledger.before-rollback.jsonl')}; the next update reads the journals again.`;
-  const journalsHold = (lacks: string, target: string) => [
-    `Rollback refused: the marketplace buyer's journals ${JOURNALS.map(marketplaceFile).join(', ')} hold records that `
-      + `${marketplaceFile('buyer-ledger.jsonl')} does not (${lacks}). A release without that ledger wrote them after the ledger `
-      + `was made, and handing the ledger back to ${target} would overwrite them.`,
-    `To roll back anyway, first move aside the files whose records can be lost: the three journals, for ${target} `
-      + `to get the ledger's state, or ${marketplaceFile('buyer-ledger.jsonl')}, for ${target} to read the journals as they are.`,
+  const moveAside = (journal: string, target: string) =>
+    `To roll back anyway, first move aside the files whose records can be lost: ${marketplaceFile(journal)}, for ${target} `
+      + `to get the ledger's state, or ${marketplaceFile('buyer-ledger.jsonl')}, for ${target} to read the journals as they are.`;
+  const changedSince = (journal: string, target: string) => [
+    `Rollback refused: the marketplace buyer's journals ${marketplaceFile(journal)} changed after `
+      + `${marketplaceFile('buyer-ledger.jsonl')} read them. A release without the ledger wrote them since, and handing the `
+      + `ledger back to ${target} would overwrite what it wrote.`,
+    moveAside(journal, target),
+  ];
+  const unrecorded = (journal: string, target: string) => [
+    `Rollback refused: the marketplace buyer's journals ${marketplaceFile(journal)} hold records, and `
+      + `${marketplaceFile('buyer-ledger.jsonl')} has no record of reading them, so it cannot tell whether a release without `
+      + `the ledger wrote them after the update. Handing the ledger back to ${target} would overwrite them.`,
+    moveAside(journal, target),
   ];
 
   beforeEach(() => {
@@ -496,22 +505,39 @@ describe('dkg rollback hands the marketplace buyer\'s ledger back to a release b
     expect(output.log.join('\n')).not.toContain('marketplace');
   });
 
-  it('refuses before stopping the node when the journals hold records the ledger does not', async () => {
+  it('refuses before stopping the node when the journals changed after the ledger read them', async () => {
+    // The ledger read the buyer's nonce journal on its first start; a release without the ledger wrote it again since.
+    await mkdir(marketplaceDir(), { recursive: true });
+    await writeFile(marketplaceFile('buyer-nonces.jsonl'), nonceLine(6, '0'));
     await writeBuyerLedger();
-    await appendFile(marketplaceFile('buyer-nonces.jsonl'), `${JSON.stringify({ epoch: 7, subscriptionId: BUYER_SUB, seller: '1', nonce: '3' })}\n`);
+    await appendFile(marketplaceFile('buyer-nonces.jsonl'), nonceLine(7, '3'));
     const files = await marketplaceFiles();
     await writeTargetSlot('10.1.3');
 
     expect(await rollback()).toBe(1);
 
     expect(wiring.calls).toEqual([]);
-    expect(output.error).toEqual([...journalsHold(`nonce 3 of seller 1 on subscription ${BUYER_SUB}`, '10.1.3'), 'Nothing was changed.']);
+    expect(output.error).toEqual([...changedSince('buyer-nonces.jsonl', '10.1.3'), 'Nothing was changed.']);
     expect(await marketplaceFiles()).toEqual(files);
 
     // Readying the stores of a stopped node for that release refuses the same way.
     output.error.length = 0;
     expect(await rollback('--stores-for', '10.1.3')).toBe(1);
-    expect(output.error).toEqual([...journalsHold(`nonce 3 of seller 1 on subscription ${BUYER_SUB}`, '10.1.3'), 'Nothing was changed.']);
+    expect(output.error).toEqual([...changedSince('buyer-nonces.jsonl', '10.1.3'), 'Nothing was changed.']);
+    expect(await marketplaceFiles()).toEqual(files);
+  });
+
+  it('refuses for journals that hold records a ledger with no record of them cannot vouch for', async () => {
+    // A buyer that started on the ledger, with no journals to read; a release without the ledger wrote one since.
+    await writeBuyerLedger();
+    await appendFile(marketplaceFile('buyer-nonces.jsonl'), nonceLine(7, '3'));
+    const files = await marketplaceFiles();
+    await writeTargetSlot('10.1.3');
+
+    expect(await rollback()).toBe(1);
+
+    expect(wiring.calls).toEqual([]);
+    expect(output.error).toEqual([...unrecorded('buyer-nonces.jsonl', '10.1.3'), 'Nothing was changed.']);
     expect(await marketplaceFiles()).toEqual(files);
   });
 
