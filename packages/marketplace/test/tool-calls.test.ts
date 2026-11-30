@@ -164,7 +164,7 @@ describe('access keys', () => {
     // The first two secrets share their first 8 bytes, so their ids would be one; the third draw is another.
     const alike = (tail: number) => Buffer.concat([Buffer.alloc(8, 0xaa), Buffer.alloc(16, tail)]);
     const draws = [alike(1), alike(2), Buffer.alloc(24, 0xbb)];
-    const keys = new AccessKeys(dir, undefined, () => draws.shift()!);
+    const keys = new AccessKeys(dir, () => draws.shift()!);
     const [a, b] = await Promise.all([
       keys.make({ ...SCOPES, label: 'agent-a', budget: 100n }, 0),
       keys.make({ ...SCOPES, label: 'agent-b', budget: 200n }, 0),
