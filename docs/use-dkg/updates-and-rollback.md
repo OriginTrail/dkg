@@ -81,6 +81,21 @@ A release can move a local store to a newer schema that older releases refuse.
 - If neither works, `dkg rollback` refuses, names the database and its schema,
   and changes nothing.
 
+10.1.4 keeps the marketplace buyer's access keys, nonce counters and calls in
+one ledger, `marketplace/buyer-ledger.jsonl`, in place of the three journals
+earlier releases keep there (`access-keys.jsonl`, `buyer-nonces.jsonl` and
+`buyer-receipts.jsonl`). It reads them once, at its first start, and leaves
+them as they are.
+
+- `dkg rollback` to an earlier release writes the ledger's state back to the
+  three journals: each key with what it has spent and whether it is revoked,
+  the last nonce each counter took, and the calls whose epoch is not final
+  yet. It keeps the ledger as `marketplace/buyer-ledger.before-rollback.jsonl`,
+  and the next update reads the journals again.
+- If the journals hold records the ledger does not, `dkg rollback` refuses,
+  names the files and changes nothing. This happens when an earlier release
+  ran on them after the update without `dkg rollback`.
+
 To install an older version by hand, for example with
 `npm install -g @origintrail-official/dkg@<version>` or by switching a git
 checkout, stop the node and ready its stores first:
