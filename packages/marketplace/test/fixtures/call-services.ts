@@ -35,12 +35,12 @@ export function definitionOf(over: { name?: string; sparql?: string; view?: 'ver
 export const INPUTS: CallInputs = { line: 'urn:example:line:A' };
 export const OUTPUT = { bindings: [{ device: 'urn:example:device:001', t: '"21.5"' }, { device: 'urn:example:device:002', t: '"19"' }] };
 
-/** A backend a test steers: the definition it reads, and each run's output, refusal or failure, and how long it takes. */
+/** A backend a test steers: the definition it reads, and each run's output, refusal or failure, and how long it takes; each run kept with the definition it ran. */
 export class FakeCallBackend implements CallBackend {
   definition: CallDefinition | null | Error;
   next: unknown | Error = OUTPUT;
   delayMs = 0;
-  runs: Array<{ inputs: CallInputs; limits: CallRunLimits }> = [];
+  runs: Array<{ definition: CallDefinition; inputs: CallInputs; limits: CallRunLimits }> = [];
   describes = 0;
 
   constructor(definition: CallDefinition | null = definitionOf()) {
@@ -53,8 +53,8 @@ export class FakeCallBackend implements CallBackend {
     return this.definition;
   }
 
-  async run(_definition: CallDefinition, inputs: CallInputs, limits: CallRunLimits): Promise<unknown> {
-    this.runs.push({ inputs, limits });
+  async run(definition: CallDefinition, inputs: CallInputs, limits: CallRunLimits): Promise<unknown> {
+    this.runs.push({ definition, inputs, limits });
     if (this.delayMs > 0) await new Promise((resolve) => setTimeout(resolve, this.delayMs));
     if (this.next instanceof Error) throw this.next;
     return this.next;

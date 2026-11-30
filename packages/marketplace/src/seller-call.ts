@@ -8,7 +8,9 @@
  *   seller loads and at each tick, and every call runs the definition as read
  *   then: a change to what its IRI names never changes what is sold. One that
  *   cannot be sold now (gone, or no longer computing to its IRI) is neither
- *   offered nor served; a read that fails keeps the last.
+ *   offered nor served; a read that fails, or takes longer than a call may,
+ *   keeps the last. The services are read at once, beside landing, which
+ *   never waits for them (seller.ts).
  * - **Its turn.** A service runs `capacity` calls at once. A call beyond them
  *   waits its turn while it can still be served within the time its buyer
  *   waits and before its request expires; past that it is refused.
@@ -160,21 +162,34 @@ export class CallServices {
     this.services = new Map(deps.services.map((s) => [s.serviceId.toLowerCase(), s]));
   }
 
-  /** Read each service's definition again: one whose read fails keeps the last; one for another service id, none. */
+  /**
+   * Read each service's definition again, all at once, each within the time a call of it may run: one whose read
+   * fails or takes longer keeps the last; one for another service id, none.
+   */
   async refresh(): Promise<void> {
-    for (const [serviceId, service] of this.services) {
-      try {
-        const definition = await service.backend.describe();
-        const fits = definition !== null && callServiceIdOf(definition) === serviceId;
-        if (definition !== null && !fits) this.deps.log?.(`[marketplace] the definition read for ${serviceId} is another service's: it is not sold`);
-        const was = this.pinned.get(serviceId);
-        if (was !== undefined && (was === null) !== !fits) {
-          this.deps.log?.(`[marketplace] ${serviceId} ${fits ? 'can be sold again' : 'can no longer be sold, and its offer is withdrawn'}`);
-        }
-        this.pinned.set(serviceId, fits ? definition : null);
-      } catch (err) {
-        this.deps.log?.(`[marketplace] the definition of ${serviceId} was not read; the last stays: ${messageOf(err)}`);
+    await Promise.all([...this.services].map(([serviceId, service]) => this.refreshOne(serviceId, service)));
+  }
+
+  private async refreshOne(serviceId: string, service: SellerCallService): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const definition = await Promise.race([
+        service.backend.describe(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`not read in ${service.timeoutMs} ms`)), service.timeoutMs);
+        }),
+      ]);
+      const fits = definition !== null && callServiceIdOf(definition) === serviceId;
+      if (definition !== null && !fits) this.deps.log?.(`[marketplace] the definition read for ${serviceId} is another service's: it is not sold`);
+      const was = this.pinned.get(serviceId);
+      if (was !== undefined && (was === null) !== !fits) {
+        this.deps.log?.(`[marketplace] ${serviceId} ${fits ? 'can be sold again' : 'can no longer be sold, and its offer is withdrawn'}`);
       }
+      this.pinned.set(serviceId, fits ? definition : null);
+    } catch (err) {
+      this.deps.log?.(`[marketplace] the definition of ${serviceId} was not read; the last stays: ${messageOf(err)}`);
+    } finally {
+      clearTimeout(timer);
     }
   }
 

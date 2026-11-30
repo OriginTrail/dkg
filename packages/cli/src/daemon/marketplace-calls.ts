@@ -17,9 +17,11 @@
  *   alone: the engine's view admits no Working or Shared Working Memory, no
  *   private partition and no other graph, and a `GRAPH` naming one is
  *   refused. A read the graph's access refuses is an error, never an empty
- *   answer that would be signed and billed.
+ *   answer that would be signed and billed. The store reads no more than the
+ *   service's bytes allow, and an output over them is refused as too large,
+ *   not taken as a failure to retry.
  */
-import type { DKGAgent } from '@origintrail-official/dkg-agent';
+import { isQueryResultTooLargeError, type DKGAgent } from '@origintrail-official/dkg-agent';
 import { analyzeSparqlOperation } from '@origintrail-official/dkg-core';
 import { decodeQueryCatalogBindings, prepareQueryCatalogExecution, type QueryCatalogItem } from '@origintrail-official/dkg-core/query-catalog';
 import { CallRefused, isCanonicalDefinition, type CallBackend, type CallDefinition } from '@origintrail-official/dkg-marketplace';
@@ -90,7 +92,8 @@ export function catalogQueryBackend(node: DKGAgent, terms: CatalogQueryTerms): C
           signal: limits.signal,
         });
       } catch (err) {
-        if ((err as { code?: unknown }).code === 'STORE_RESPONSE_TOO_LARGE') {
+        // The agent's public error, or a store's response over the bytes that reached it as it was: retried, it would be again.
+        if (isQueryResultTooLargeError(err) || (err as { code?: unknown }).code === 'STORE_RESPONSE_TOO_LARGE') {
           throw new CallRefused('ResultTooLarge', 'the output is over the bytes the service allows');
         }
         throw err;

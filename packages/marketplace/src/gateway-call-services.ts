@@ -9,6 +9,8 @@
  *
  * `service` is the call service's id, or the IRI it sells (a saved query's).
  * A call goes through the gateway's flow (gateway.ts) as its shape makes it:
+ *   - the key's services are checked first, and then the call takes its
+ *     place in the gateway before anything is read: its offers too;
  *   - its inputs are checked against the definition its offers carry before
  *     anything is signed, since a sent call holds its value until it lands;
  *   - it spends a budget of the query class, one unit at the seller's price;
@@ -29,7 +31,7 @@ import {
   catalogQueryServiceIdOf,
   type CallInputs,
 } from './calls.js';
-import type { CallOptions, CallShape, Gateway, GatewayAnswer, GatewayCaller } from './gateway.js';
+import type { CallOptions, CallShape, Gateway, GatewayAnswer, GatewayCaller, PreparedCall } from './gateway.js';
 import type { CallOffer } from './offers-call.js';
 import { amount } from './views.js';
 import { WireError, callResponseFromWire } from './wire.js';
@@ -80,13 +82,18 @@ export async function runCall(gateway: Gateway, caller: GatewayCaller, raw: unkn
     return fail(400, 'bad_request', 'service is required: a call service id, or the IRI it sells');
   }
   const serviceId = ethers.isHexString(call.service, 32) ? call.service.toLowerCase() : catalogQueryServiceIdOf(call.service);
-  const { epoch } = await gateway.chain.getEpochTimes();
+  const prepared: PreparedCall = { serviceId, prepare: (epoch) => callShapeOf(gateway, serviceId, call.inputs, epoch) };
+  return gateway.paidCall(caller, prepared, options);
+}
+
+/** A call's shape in `epoch`, from the definition the service's offers carry, or the answer that refuses the call. */
+async function callShapeOf(gateway: Gateway, serviceId: string, rawInputs: unknown, epoch: number): Promise<CallShape | GatewayAnswer> {
   const offer = (await gateway.router.callOffersOf([epoch])).find((o) => o.serviceId === serviceId);
   if (!offer) return fail(404, 'unknown_service', 'no seller offers this call service in this epoch', { serviceId });
   const { definition } = offer;
   let inputs: CallInputs;
   try {
-    inputs = callInputsOf(definition, call.inputs);
+    inputs = callInputsOf(definition, rawInputs);
   } catch (err) {
     return fail(400, 'bad_inputs', err instanceof WireError ? err.message : 'the inputs do not fit the query');
   }
@@ -119,5 +126,5 @@ export async function runCall(gateway: Gateway, caller: GatewayCaller, raw: unkn
       },
     }),
   };
-  return gateway.paidCall(caller, shape as CallShape, options);
+  return shape as CallShape;
 }

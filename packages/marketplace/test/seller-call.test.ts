@@ -22,6 +22,7 @@ import {
 } from '@origintrail-official/dkg-chain';
 import {
   CallServices,
+  Lander,
   MARKETPLACE_NS,
   Seller,
   SellerLedger,
@@ -191,11 +192,35 @@ describe('a call service\'s quotes and offers', () => {
     expect((await seller.quote({ services: [CALL] })).offers).toEqual([]);
     expect(logs.some((l) => l.includes("another service's"))).toBe(true);
   });
+
+  it('lands without waiting for a slow definition read, and keeps the last past the time a call may run', async () => {
+    const seller = await ready({ call: { timeoutMs: 200 } });
+    const order: string[] = [];
+    vi.spyOn(Lander.prototype, 'tick').mockImplementation(async () => {
+      order.push('landed');
+      return undefined as never;
+    });
+    const describe = backend.describe.bind(backend);
+    backend.describe = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      order.push('read');
+      return describe();
+    };
+    await seller.tick();
+    expect(order).toEqual(['landed', 'read']);
+    // A read that never answers is given up on once a call would be: the definition pinned stays, and is sold.
+    backend.describe = () => new Promise(() => undefined);
+    await seller.tick();
+    expect(logs.some((l) => l.includes('was not read; the last stays: not read in 200 ms'))).toBe(true);
+    expect((await seller.quote({ services: [CALL] })).offers).toHaveLength(1);
+  });
 });
 
 describe('a call served', () => {
   it('runs the pinned query with the inputs, and signs one unit at the price, committing to definition, inputs and output', async () => {
     const seller = await ready();
+    // The catalog says another query since it was read: until it is read again, the query pinned is the one run.
+    backend.definition = definitionOf({ sparql: 'SELECT ?device WHERE { ?device <urn:example:line> {{line}} . } LIMIT {{limit}}' });
     const request = await requestFor(await fund());
     const answer = await seller.serve(wire(request), 'buyer-peer');
     if (!answer.ok || !('kind' in answer.result)) throw new Error(`not served: ${JSON.stringify(answer)}`);
@@ -205,6 +230,7 @@ describe('a call served', () => {
     expect(receiptSignerOf(domain, receipt, answer.receiptSignature)).toBe(SELLER.address);
     expect(backend.runs).toHaveLength(1);
     expect(backend.runs[0]).toMatchObject({ inputs: INPUTS, limits: { timeoutMs: 30_000, maxRows: 100, maxResultBytes: 65_536 } });
+    expect(backend.runs[0]!.definition).toEqual(DEFINITION);
     const served = seller.ledger.served(receipt.requestDigest)!;
     expect(served.call).toEqual({ kind: 'catalog-query', inputsDigest: inputsDigestOf(INPUTS), outputBytes: JSON.stringify(OUTPUT).length });
     expect(served.result).toBeUndefined();

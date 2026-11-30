@@ -224,6 +224,13 @@ export interface CallShape<R = unknown> {
   answer(result: R, served: ServedForCaller): unknown;
 }
 
+/** A call whose shape needs what its epoch offers: made once the call has its place in the gateway, as its first read. */
+export interface PreparedCall {
+  serviceId: string;
+  /** The call's shape in `epoch`, or the answer that refuses it. */
+  prepare(epoch: number): Promise<CallShape | GatewayAnswer>;
+}
+
 /** A call in its budget's turn: what the checks before it found. */
 interface BudgetCall {
   caller: GatewayCaller;
@@ -425,7 +432,7 @@ export class Gateway {
    * A call of any kind, from the caller's key to the answer: the steps of the module comment, as `shape` makes them
    * for its kind. The key's services first, then a place in the gateway.
    */
-  async paidCall(caller: GatewayCaller, shape: CallShape, options: CallOptions = {}): Promise<GatewayAnswer> {
+  async paidCall(caller: GatewayCaller, shape: CallShape | PreparedCall, options: CallOptions = {}): Promise<GatewayAnswer> {
     const serviceId = shape.serviceId;
     if (caller.key.services && !caller.key.services.includes(serviceId)) {
       return fail(401, 'service_not_allowed', 'the access key may not call this service');
@@ -444,13 +451,15 @@ export class Gateway {
   }
 
   /** A call with its place in the gateway: the epoch, its subscription and budget, then its budget's turn. */
-  private async callOnChain(caller: GatewayCaller, shape: CallShape, signal: AbortSignal | undefined): Promise<GatewayAnswer> {
-    const serviceId = shape.serviceId;
+  private async callOnChain(caller: GatewayCaller, call: CallShape | PreparedCall, signal: AbortSignal | undefined): Promise<GatewayAnswer> {
+    const serviceId = call.serviceId;
     const chain = this.deps.chain;
     const times = await chain.getEpochTimes();
     const readAt = this.clock();
     const stopAt = times.endsAt - (this.deps.stopServingSeconds ?? DEFAULT_STOP_SERVING_SECONDS);
     if (times.now > stopAt - MIN_REQUEST_SECONDS) return epochEnding(times.endsAt, times.now);
+    const shape = 'prepare' in call ? await call.prepare(times.epoch) : call;
+    if ('status' in shape) return shape;
     const subscriptionId = subscriptionIdOf(this.deps.buyerWallet, times.epoch);
     const subscription = await chain.getSubscription(subscriptionId);
     const budgets = subscription ? await chain.getBudgets(subscriptionId) : [];

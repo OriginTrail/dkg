@@ -73,7 +73,7 @@ const model: Connector = { kind: 'openai', complete: async () => ({ content: 'sy
 const body = (a: GatewayAnswer) => a.body as any;
 
 /** A buyer node funding the call service (of `callClass`), a model, and a call service nobody offers; a seller of the first two. */
-async function setUp(options: { callClass?: number; services?: string[] | null } = {}): Promise<void> {
+async function setUp(options: { callClass?: number; services?: string[] | null; turns?: { calls: number; waitingPerKey: number } } = {}): Promise<void> {
   await mock.ensureProfile();
   const buyer = new Buyer({ chain, store: new BuyerStore(join(dir, 'buyer')), config: { enabled: true, buyerWallet: NODE.address, prefundLeadSeconds: 7_200, tickSeconds: 300 } });
   const { epoch } = await chain.getEpochTimes();
@@ -122,6 +122,7 @@ async function setUp(options: { callClass?: number; services?: string[] | null }
       return encodeMessage(tamper ? await tamper(answer) : answer);
     },
     modelOf: async () => MODEL,
+    ...(options.turns ? { turns: options.turns } : {}),
   });
   await gateway.load();
   caller = { key: (await keys.make({ label: 'test-agent', budget: 10n ** 30n, services: options.services ?? null, rps: 1_000, expiresAt: null }, 0)).key };
@@ -220,10 +221,32 @@ describe('a call through the gateway', () => {
     expect(sends).toBe(0);
   });
 
-  it('keeps a key to its services', async () => {
+  it('keeps a key to its services, reading nothing for one it may not call', async () => {
     await setUp({ services: [MODEL_SERVICE] });
+    const read = vi.spyOn(chain, 'getEpochTimes');
     const answer = await run({ service: CALL, inputs: INPUTS });
     expect([answer.status, body(answer).error.code]).toEqual([401, 'service_not_allowed']);
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it('takes its place in the gateway before it reads the chain or the offers, so a call past what it takes reads nothing', async () => {
+    await setUp({ turns: { calls: 1, waitingPerKey: 4 } });
+    const times = chain.getEpochTimes.bind(chain);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const read = vi.spyOn(chain, 'getEpochTimes').mockImplementation(async () => {
+      await held;
+      return times();
+    });
+    const offersRead = vi.spyOn(gateway.router, 'callOffersOf');
+    const first = run({ service: CALL, inputs: INPUTS });
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+    const second = await run({ service: CALL, inputs: INPUTS });
+    expect([second.status, body(second).error.code]).toEqual([503, 'gateway_busy']);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(offersRead).not.toHaveBeenCalled();
+    release();
+    expect((await first).status).toBe(200);
   });
 
   it('keeps budgets of the two classes apart: chat spends no call service\'s, a call no model\'s', async () => {

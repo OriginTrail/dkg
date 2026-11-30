@@ -19,7 +19,7 @@ import {
   type QueryCatalogItem,
 } from '@origintrail-official/dkg-core';
 import { DKGQueryEngine } from '@origintrail-official/dkg-query';
-import type { DKGAgent } from '@origintrail-official/dkg-agent';
+import { QueryResultTooLargeError, type DKGAgent } from '@origintrail-official/dkg-agent';
 import { CallRefused, callServiceIdOf, type CallDefinition, type Gateway } from '@origintrail-official/dkg-marketplace';
 import { callDefinitionOfItem, catalogQueryBackend, graphSellable, isSelectTemplate } from '../src/daemon/marketplace-calls.js';
 import { MARKETPLACE_GATEWAY_ROUTES, isMarketplaceGatewayRoute } from '../src/daemon/routes/marketplace-gateway-paths.js';
@@ -173,15 +173,26 @@ describe('a call service run against the query engine', () => {
     expect(options).toMatchObject({ subGraphName: 'code', view: 'verifiable-memory' });
   });
 
-  it('refuses an output over its bytes as too large, and passes any other failure on', async () => {
+  it("has the store read no more than the service's bytes, refuses an output over them as too large, and passes any other failure on", async () => {
+    // What the agent's query throws for an output over its bytes, whatever the store or engine below it threw.
+    const tooLarge = new QueryResultTooLargeError(4_096, 9_000);
     const node = {
       getDefaultAgentAddress: () => undefined,
-      query: vi.fn().mockRejectedValueOnce(Object.assign(new Error('too large'), { code: 'STORE_RESPONSE_TOO_LARGE' })).mockRejectedValueOnce(new Error('the store is down')),
+      query: vi.fn().mockRejectedValueOnce(tooLarge)
+        .mockRejectedValueOnce(Object.assign(new Error('a store response over its bytes'), { code: 'STORE_RESPONSE_TOO_LARGE' }))
+        .mockRejectedValueOnce(new Error('the store is down')),
     } as unknown as DKGAgent;
     const backend = catalogQueryBackend(node, { contextGraphId: CG, query: 'unused' });
     const definition = definitionOf(`SELECT ?d WHERE { ?d <${LINE}> {{line}} }`);
-    await expect(backend.run(definition, { line: 'urn:example:line:A' }, limits())).rejects.toBeInstanceOf(CallRefused);
+    const small = { ...limits(), maxResultBytes: 4_096 };
+    const refused = await backend.run(definition, { line: 'urn:example:line:A' }, small).catch((err: unknown) => err);
+    expect(refused).toBeInstanceOf(CallRefused);
+    expect(refused).toMatchObject({ code: 'ResultTooLarge' });
+    expect(vi.mocked(node.query).mock.calls[0]![1]).toMatchObject({ maxResponseBytes: 4_096 });
+    // A store's response over the bytes that reached the backend as it was is refused the same way.
+    await expect(backend.run(definition, { line: 'urn:example:line:A' }, small)).rejects.toMatchObject({ code: 'ResultTooLarge' });
     await expect(backend.run(definition, { line: 'urn:example:line:A' }, limits())).rejects.toThrow('the store is down');
+    expect(vi.mocked(node.query).mock.calls[2]![1]).toMatchObject({ maxResponseBytes: 1024 * 1024 });
     expect(vi.mocked(node.query).mock.calls[0]![1]).not.toHaveProperty('callerAgentAddress');
   });
 });
@@ -204,6 +215,8 @@ describe("the gateway's routes for call services", () => {
       },
       buyerWallet: SELF,
       router: { callOffersOf: async () => [] },
+      // As the gateway does with a call's place taken: its shape made in the epoch read.
+      paidCall: async (_caller: unknown, prepared: { prepare(epoch: number): Promise<unknown> }) => prepared.prepare(3),
     } as unknown as Gateway;
     const url = new URL(`http://127.0.0.1${path}`);
     await handleMarketplaceRoutes({

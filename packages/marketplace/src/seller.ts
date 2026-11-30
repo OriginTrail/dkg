@@ -352,21 +352,22 @@ export class Seller {
     this.deps.log?.(`[marketplace] the seller's prices ${file} could not be read; ${where}, and this epoch's prices are frozen again from the settings`);
   }
 
-  /** The gate, the offer job started beside landing, then landing. Returns the seconds to the next tick. */
+  /** The gate, then landing, beside the offer jobs and the call services' definitions read. Returns the seconds to the next tick. */
   async tick(): Promise<number> {
     const started = Date.now();
     await this.readGate();
     const times = await this.deps.chain.getEpochTimes();
     this.lastTimes = { times, at: Date.now() };
     this.forgetSubscriptionsBefore(times.epoch);
-    await this.calls.refresh();
-    // Not awaited: a publish waits for ACKs and a transaction, and landing never waits for it.
+    // Landing never waits for a definition read (each within its service's time), nor for a publish (ACKs, a transaction).
+    const definitionsRead = this.calls.refresh();
     this.offers?.poke();
-    this.callOffers?.poke();
     this.lastLanding = await this.lander.tick(this.open).catch((err: unknown) => {
       this.deps.log?.(`[marketplace] landing failed: ${messageOf(err)}`);
       return undefined;
     });
+    await definitionsRead;
+    this.callOffers?.poke();
     const took = Math.floor((Date.now() - started) / 1_000);
     return Math.max(1, secondsToNextTick(times, this.deps.tickSeconds, this.landing.finalLandingSeconds) - took);
   }
