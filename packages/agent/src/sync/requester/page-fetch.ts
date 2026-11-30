@@ -1251,6 +1251,16 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     }
 
     phaseTelemetry.finish('error', allQuads.length);
+    // A shared-memory phase whose transport broke off after the peer began to
+    // answer it (a page accepted here, or this peer's responder session resumed
+    // past its start) did not fail before its first page. Say so: the requester
+    // then counts a failed phase of a peer that answered, not a peer it never
+    // reached (`shared-memory-sync.ts`), and only the second may stand aside
+    // from a catch-up's empty verdict. Durable phases keep the plain transport
+    // tag, by which a sub-graph lookup asks a peer again.
+    if (includeSharedMemory && (responsePages > 0 || rawResumedFromOffset > 0) && isSyncTransportFailure(err)) {
+      throw toSyncPeerRespondedError(err);
+    }
     throw err;
     }
   }

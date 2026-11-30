@@ -7,6 +7,7 @@ import {
   catchupPlaneProvenBySelectedScope,
   catchupPlaneProvenByUnanimousEmpty,
   catchupPlaneReady,
+  catchupUnanimousEmptyPersistable,
 } from './catchup-proof.js';
 import type { CatchupJobResult } from './catchup-runner.js';
 import {
@@ -49,7 +50,9 @@ interface CatchupPlaneReadinessThisRun {
   /**
    * Whether the evidence is strong enough to PERSIST as sticky readiness
    * provenance. Verified content earns it outright. Unanimous-empty evidence
-   * is persistable only when every attempted peer answered.
+   * is persistable as `catchupUnanimousEmptyPersistable` says: on the durable
+   * plane only when every attempted peer answered, on shared memory also past
+   * peers that failed before their first page.
    */
   persistable: boolean;
 }
@@ -62,7 +65,9 @@ function catchupPlaneReadinessThisRun(input: {
   const diagnostics = input.result.diagnostics?.[input.plane];
   const completion = input.result.cleanPlaneCompletions?.[input.plane];
   const options = { isPrivate: input.isPrivate };
-  const fullyAccounted = (diagnostics?.failedPeers ?? 0) === 0;
+  const emptyVerdictPersistable = catchupUnanimousEmptyPersistable(diagnostics, {
+    plane: input.plane === 'sharedMemory' ? 'shared-memory' : 'durable',
+  });
   if (completion) {
     const provenPositively = catchupPlaneProvenByData(completion)
       || catchupPlaneProvenBySelectedScope(completion)
@@ -71,7 +76,7 @@ function catchupPlaneReadinessThisRun(input: {
     const unanimousEmpty = catchupPlaneProvenByUnanimousEmpty(completion, diagnostics, options);
     return {
       ready: provenPositively || unanimousEmpty,
-      persistable: provenPositively || (unanimousEmpty && fullyAccounted),
+      persistable: provenPositively || (unanimousEmpty && emptyVerdictPersistable),
     };
   }
 
@@ -88,7 +93,7 @@ function catchupPlaneReadinessThisRun(input: {
   const ready = catchupPlaneReady(undefined, diagnostics, options);
   return {
     ready,
-    persistable: ready && fullyAccounted,
+    persistable: ready && emptyVerdictPersistable,
   };
 }
 
