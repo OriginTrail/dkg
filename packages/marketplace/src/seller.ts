@@ -75,7 +75,6 @@ import { readFile } from 'node:fs/promises';
 import { ethers } from 'ethers';
 import {
   QUERY_INFERENCE_RECEIPT_TYPES,
-  hashQueryInferenceReceipt,
   hashServiceRequest,
   recoverSigner,
   type EpochTimes,
@@ -87,13 +86,14 @@ import {
   type Subscription,
 } from '@origintrail-official/dkg-chain';
 import { MarketplaceRefusal } from './buyer.js';
-import { UpstreamError, type Completion, type Connector } from './connector.js';
+import { UpstreamError, type Connector } from './connector.js';
 import { KeyedLock, setAside, writeDurably } from './journal.js';
 import { DEFAULT_LANDING, Lander, nextLandingAt, secondsToNextTick, secondsToRetry, type LandingReport, type LandingSettings } from './landing.js';
 import { SellerLedger, type ServedCall } from './ledger.js';
 import { OfferJob, type OfferAssets } from './offer-job.js';
 import { ServiceBackend } from './seller-backend.js';
 import { inputUnitsBound } from './seller-bounds.js';
+import { answerOf, minBig, pricesFrom, resultOf } from './seller-results.js';
 import {
   PEER_LIMITS,
   WireError,
@@ -106,10 +106,8 @@ import {
   usesTools,
   type InferenceBody,
   type QuoteResponse,
-  type ServeAnswer,
   type ServeRefusal,
   type ServeResponse,
-  type ServeResult,
 } from './wire.js';
 
 /** New calls stop this long before an epoch ends. */
@@ -716,71 +714,5 @@ export class Seller {
   }
 }
 
-function answerOf(call: ServedCall): ServeAnswer {
-  return {
-    ok: true, result: call.result, receipt: call.receipt, receiptSignature: call.receiptSignature, budgetIndex: call.budgetIndex,
-    ...(call.usage ? { usage: call.usage } : {}),
-  };
-}
-
-/** Why a backend stopped before it finished: an answer stopped so is its text alone. */
-const CUT_SHORT: ReadonlySet<string> = new Set(['length', 'content_filter']);
-
-/**
- * A completion as a served call's result, its output cut to `allowed` tokens: text, or the tools the model called.
- * A completion cut short is its text alone, as a tool call cut short is no call: cut here to the units the request
- * pays for, or stopped by its backend before the end (`length`, or `content_filter`), whose reason it keeps. A
- * completion its backend finished (`stop`, `tool_calls`, or no reason) returns its tool calls.
- */
-function resultOf(completion: Completion, allowed: number): ServeResult {
-  if (allowed < completion.completionTokens) {
-    return { content: cutTo(completion.content ?? '', completion.completionTokens, allowed), finish_reason: 'length' };
-  }
-  const reason = completion.finishReason;
-  if (reason && CUT_SHORT.has(reason)) return { content: completion.content ?? '', finish_reason: reason };
-  if (completion.tool_calls) return { content: completion.content, tool_calls: completion.tool_calls, finish_reason: 'tool_calls' };
-  return { content: completion.content };
-}
-
-/** The frozen prices a prices file holds: service id => epoch => wei per unit. `null` when it holds anything else. */
-function pricesFrom(text: string): Record<string, Record<string, string>> | null {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    return null;
-  }
-  const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
-  if (!isRecord(parsed)) return null;
-  for (const byEpoch of Object.values(parsed)) {
-    if (!isRecord(byEpoch)) return null;
-    for (const [epoch, price] of Object.entries(byEpoch)) {
-      if (!/^\d+$/.test(epoch) || typeof price !== 'string' || !/^\d+$/.test(price)) return null;
-    }
-  }
-  return parsed as Record<string, Record<string, string>>;
-}
-
-const minBig = (a: bigint, b: bigint) => (a < b ? a : b);
-
-/**
- * The completion cut to `allowed` of its `counted` output tokens: the same
- * share of its characters, on character boundaries. A backend that kept to the
- * limit is not cut.
- */
-export function cutTo(content: string, counted: number, allowed: number): string {
-  if (allowed >= counted) return content;
-  const chars = Array.from(content);
-  return chars.slice(0, Math.floor((chars.length * allowed) / counted)).join('');
-}
-
-/** Whether a receipt is the one its signer signed for this request domain. Used by buyers. */
-export function receiptSignerOf(domain: MarketplaceDomain, receipt: QueryInferenceReceipt, signature: string): string | null {
-  try {
-    return ethers.recoverAddress(hashQueryInferenceReceipt(domain, receipt), signature);
-  } catch {
-    return null;
-  }
-}
-
+export { cutTo, receiptSignerOf } from './seller-results.js';
 export type { EpochTimes };

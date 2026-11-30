@@ -63,6 +63,7 @@
  */
 import { ethers } from 'ethers';
 import {
+  SERVICE_CLASS_INFERENCE,
   hashServiceRequest,
   signServiceRequest,
   subscriptionIdOf,
@@ -83,7 +84,7 @@ import type { AccessKey, AccessKeys } from './keys.js';
 import { serviceIdOf } from './offers.js';
 import { inputUnitsBound } from './seller-bounds.js';
 import { reconcileSubscription, type ReconciledRow } from './reconcile.js';
-import type { Route, Router } from './router.js';
+import type { Route, RouteNeeds, Router } from './router.js';
 import { receiptSignerOf, DEFAULT_STOP_SERVING_SECONDS } from './seller.js';
 import type { BuyerStore } from './store.js';
 import { amount } from './views.js';
@@ -102,7 +103,8 @@ import {
   type InferenceBody,
   type ReceiptWire,
   type ServeAnswerReceived,
-  type ServeResponseReceived,
+  type ServeRefusal,
+  type ServeResult,
   type ServeUsage,
 } from './wire.js';
 
@@ -188,11 +190,44 @@ export interface CallView {
   problem?: string;
 }
 
+/** A seller's answer read as one kind of call reads it: a refusal, or a result of that kind with its receipt as it came. */
+export type ShapedResponse<R> = ServeRefusal | (Omit<ServeAnswerReceived, 'result'> & { result: R });
+
+/** What a served call is, once its receipt checked and was kept: for the caller's answer. */
+export interface ServedForCaller {
+  callId: string;
+  receipt: QueryInferenceReceipt;
+  usage?: ServeUsage;
+  seller: bigint;
+  /** What the budget has left, less what this node's calls on it may still cost. */
+  budgetLeft: bigint;
+}
+
+/**
+ * What one kind of call brings to the gateway's flow, whose steps are the module comment's: the service and the class
+ * of budget it spends, the most units it may take and what its seller must take, the body its seller reads, how its
+ * answer reads and what its receipt commits to, and the caller's answer. A chat completion is one (`chatCompletion`);
+ * a call to a call service another (gateway-calls.ts).
+ */
+export interface CallShape<R = unknown> {
+  serviceId: string;
+  serviceClass: number;
+  maxUnits: bigint;
+  needs: RouteNeeds;
+  /** The body its seller reads. */
+  body: unknown;
+  /** The seller's answer as it came; throws for one that does not read as an answer, as no answer counts. */
+  read(raw: unknown): ShapedResponse<R>;
+  /** What a receipt must commit to for `result`. */
+  commitmentOf(result: R): string;
+  /** The caller's answer to a served call. */
+  answer(result: R, served: ServedForCaller): unknown;
+}
+
 /** A call in its budget's turn: what the checks before it found. */
 interface BudgetCall {
   caller: GatewayCaller;
-  model: string;
-  body: InferenceBody;
+  shape: CallShape;
   serviceId: string;
   times: EpochTimes;
   /** When `times` was read, by `clock`. */
@@ -383,14 +418,21 @@ export class Gateway {
       return fail(400, 'bad_request', err instanceof WireError ? err.message : 'bad request');
     }
     const serviceId = ethers.isHexString(call.model, 32) ? call.model.toLowerCase() : serviceIdOf(call.model);
+    return this.paidCall(caller, chatShape(serviceId, call.model, body), options);
+  }
+
+  /**
+   * A call of any kind, from the caller's key to the answer: the steps of the module comment, as `shape` makes them
+   * for its kind. The key's services first, then a place in the gateway.
+   */
+  async paidCall(caller: GatewayCaller, shape: CallShape, options: CallOptions = {}): Promise<GatewayAnswer> {
+    const serviceId = shape.serviceId;
     if (caller.key.services && !caller.key.services.includes(serviceId)) {
       return fail(401, 'service_not_allowed', 'the access key may not call this service');
     }
-
-    const model = call.model;
     try {
       // A place in the gateway before the chain is read: a slow chain holds no more calls than the gateway takes.
-      return await this.turns.admit(() => this.callOnChain(caller, model, body, serviceId, options.signal));
+      return await this.turns.admit(() => this.callOnChain(caller, shape, options.signal));
     } catch (err) {
       if (err instanceof CallerGone) return gone();
       if (!(err instanceof TurnsFull)) throw err;
@@ -402,7 +444,8 @@ export class Gateway {
   }
 
   /** A call with its place in the gateway: the epoch, its subscription and budget, then its budget's turn. */
-  private async callOnChain(caller: GatewayCaller, model: string, body: InferenceBody, serviceId: string, signal: AbortSignal | undefined): Promise<GatewayAnswer> {
+  private async callOnChain(caller: GatewayCaller, shape: CallShape, signal: AbortSignal | undefined): Promise<GatewayAnswer> {
+    const serviceId = shape.serviceId;
     const chain = this.deps.chain;
     const times = await chain.getEpochTimes();
     const readAt = this.clock();
@@ -417,7 +460,7 @@ export class Gateway {
     }
     const budgetKey = `${subscriptionId}:${budgetIndex}`;
     const turn: BudgetCall = {
-      caller, model, body, serviceId, times, readAt, stopAt, subscriptionId, subscription,
+      caller, shape, serviceId, times, readAt, stopAt, subscriptionId, subscription,
       budget: budgets[budgetIndex]!, budgetIndex, budgetKey, signal,
     };
     return this.turns.turn(budgetKey, () => this.callInTurn(turn), signal);
@@ -428,14 +471,14 @@ export class Gateway {
     // Its client left while it waited: nothing is done for it.
     if (c.signal?.aborted) return gone();
     const chain = this.deps.chain;
-    const picked = await this.deps.router.pickFor(c.serviceId, c.times.epoch, c.budget.maxPricePerUnit, { tools: usesTools(c.body) });
+    const picked = await this.deps.router.pickFor(c.serviceId, c.times.epoch, c.budget.maxPricePerUnit, c.shape.needs);
     if (!picked.route) {
       return picked.reason === 'tools_unsupported'
         ? fail(400, 'tools_unsupported', 'no seller of this service takes tool calls now', { serviceId: c.serviceId })
         : fail(503, 'no_seller', 'no seller serves this service now', { serviceId: c.serviceId });
     }
     const route = picked.route;
-    const maxUnits = unitsBound(c.body);
+    const maxUnits = c.shape.maxUnits;
     const maxValueWei = maxUnits * route.pricePerUnit;
     const used = c.budget.value - await chain.budgetLeft(c.subscriptionId, c.budgetIndex);
     const held = this.ledger.heldValue(c.budgetKey);
@@ -470,7 +513,7 @@ export class Gateway {
       };
       const callId = hashServiceRequest(domain, request);
       const signature = signServiceRequest(sessionKey.privateKey, domain, request);
-      const message = encodeMessage({ request: requestToWire(request), signature, body: c.body });
+      const message = encodeMessage({ request: requestToWire(request), signature, body: c.shape.body });
       // A message over the seller's cap would be refused before it is read: that is the caller's, not the seller's.
       if (message.length + PEER_LIMITS.envelopeBytes > PEER_LIMITS.serveRequestBytes) {
         return fail(413, 'request_too_large', 'the call is larger than a seller takes');
@@ -505,9 +548,9 @@ export class Gateway {
   ): Promise<GatewayAnswer> {
     const router = this.deps.router;
     const started = Date.now();
-    let answer: ServeResponseReceived;
+    let answer: ShapedResponse<unknown>;
     try {
-      answer = await this.sendServe(route.peerId, message, kept.callId);
+      answer = await this.sendServe(route.peerId, message, kept.callId, c.shape);
     } catch {
       // No answer, or none that reads as one: the seller may have served it, and it counts as such.
       router.unreachable(route.seller);
@@ -522,7 +565,7 @@ export class Gateway {
       await this.keepUnsettled({ ...kept, problem: answer.code });
       return fail(502, 'seller_refused', `the seller refused the call: ${answer.code}`, { sellerCode: answer.code, retry: answer.retry });
     }
-    const checked = await this.checkReceipt(domain, request, kept.callId, c.budgetIndex, answer);
+    const checked = await this.checkReceipt(domain, request, kept.callId, c.budgetIndex, answer, c.shape);
     if (checked.problem) {
       // A receipt that fails a check is kept as its seller sent it, whatever its shape; the call keeps its key's reservation.
       await this.ledger.recordUnresolved({
@@ -535,29 +578,10 @@ export class Gateway {
     // Kept as decoded, its key charged the receipt's value in the same record; the ledger gives back the call's reservation.
     await this.ledger.recordAccepted({ ...kept, receipt: receiptToWire(receipt), receiptSignature: answer.receiptSignature, state: 'held' }, c.times.now);
     const left = c.budget.value - used - this.ledger.heldValue(c.budgetKey);
-    const { content, tool_calls: toolCalls, finish_reason: finish } = answer.result;
-    const split = usageOf(answer.usage, receipt.units);
-    return {
-      status: 200,
-      body: {
-        id: kept.callId,
-        object: 'chat.completion',
-        created: receipt.completedAt,
-        model: c.model,
-        choices: [{
-          index: 0,
-          message: toolCalls ? { role: 'assistant', content, tool_calls: toolCalls } : { role: 'assistant', content },
-          finish_reason: finish ?? (toolCalls ? 'tool_calls' : 'stop'),
-        }],
-        usage: split
-          ? { prompt_tokens: split.promptTokens, completion_tokens: split.completionTokens, total_tokens: Number(receipt.units) }
-          : { total_tokens: Number(receipt.units) },
-        marketplace: {
-          callId: kept.callId, serviceId: c.serviceId, seller: Number(route.seller), units: Number(receipt.units),
-          ...amount('value', receipt.valueWei), ...amount('budgetLeft', left > 0n ? left : 0n),
-        },
-      },
+    const served: ServedForCaller = {
+      callId: kept.callId, receipt, seller: route.seller, budgetLeft: left > 0n ? left : 0n, ...(answer.usage ? { usage: answer.usage } : {}),
     };
+    return { status: 200, body: c.shape.answer(answer.result, served) };
   }
 
   /** The checks of the module comment, of a receipt as it came: decoded first, then `problem` names the first that failed. */
@@ -566,7 +590,8 @@ export class Gateway {
     request: ServiceRequest,
     callId: string,
     budgetIndex: number,
-    answer: ServeAnswerReceived,
+    answer: Exclude<ShapedResponse<unknown>, ServeRefusal>,
+    shape: CallShape,
   ): Promise<{ receipt?: QueryInferenceReceipt; problem?: string }> {
     let receipt: QueryInferenceReceipt;
     try {
@@ -579,7 +604,7 @@ export class Gateway {
     if (receipt.units > request.maxUnits) return { problem: 'units_over_max' };
     if (receipt.valueWei !== receipt.units * request.pricePerUnit || receipt.valueWei > request.maxValueWei) return { problem: 'value_mismatch' };
     if (receipt.completedAt < request.issuedAt || receipt.completedAt > request.expiry) return { problem: 'outside_time' };
-    if (receipt.resultCommitment !== resultCommitmentOf(answer.result)) return { problem: 'result_mismatch' };
+    if (receipt.resultCommitment !== shape.commitmentOf(answer.result)) return { problem: 'result_mismatch' };
     const signer = receiptSignerOf(domain, receipt, answer.receiptSignature);
     if (!signer) return { problem: 'bad_signature' };
     const verdict = await this.deps.chain.verifyACKIdentityDetailed(signer, request.seller);
@@ -590,13 +615,13 @@ export class Gateway {
 
   /**
    * One `serve`, with one retry under a new message id when the messenger lost the first answer. The answer is read
-   * with `serveResponseFromWire`, so one that is not a serve answer throws as no answer does.
+   * as the call's shape reads one, so one that is not a serve answer throws as no answer does.
    */
-  private async sendServe(peerId: string, message: Uint8Array, callId: string): Promise<ServeResponseReceived> {
+  private async sendServe(peerId: string, message: Uint8Array, callId: string, shape: CallShape): Promise<ShapedResponse<unknown>> {
     for (let attempt = 0; ; attempt++) {
       const bytes = await this.deps.send(peerId, message, `${callId}:${attempt}`);
       if (attempt === 0 && new TextDecoder().decode(bytes) === 'RESPONSE_GONE') continue;
-      return serveResponseFromWire(decodeMessage(bytes));
+      return shape.read(decodeMessage(bytes));
     }
   }
 
@@ -675,6 +700,46 @@ export class Gateway {
     this.domain ??= (await this.deps.chain.getMarketplaceContracts()).requestDomain;
     return this.domain;
   }
+}
+
+/**
+ * A chat completion's shape: an inference budget, the units its input and `max_tokens` can take, a seller that takes
+ * tools when it has any, and OpenAI's answer: the text or the tool calls, the finish reason, and the usage, split into
+ * prompt and completion tokens when the seller said how and that adds up to the receipt's units, else the total alone.
+ */
+function chatShape(serviceId: string, model: string, body: InferenceBody): CallShape<ServeResult> {
+  return {
+    serviceId,
+    serviceClass: SERVICE_CLASS_INFERENCE,
+    maxUnits: unitsBound(body),
+    needs: { tools: usesTools(body) },
+    body,
+    read: serveResponseFromWire,
+    commitmentOf: resultCommitmentOf,
+    answer(result, served) {
+      const { content, tool_calls: toolCalls, finish_reason: finish } = result;
+      const { receipt } = served;
+      const split = usageOf(served.usage, receipt.units);
+      return {
+        id: served.callId,
+        object: 'chat.completion',
+        created: receipt.completedAt,
+        model,
+        choices: [{
+          index: 0,
+          message: toolCalls ? { role: 'assistant', content, tool_calls: toolCalls } : { role: 'assistant', content },
+          finish_reason: finish ?? (toolCalls ? 'tool_calls' : 'stop'),
+        }],
+        usage: split
+          ? { prompt_tokens: split.promptTokens, completion_tokens: split.completionTokens, total_tokens: Number(receipt.units) }
+          : { total_tokens: Number(receipt.units) },
+        marketplace: {
+          callId: served.callId, serviceId, seller: Number(served.seller), units: Number(receipt.units),
+          ...amount('value', receipt.valueWei), ...amount('budgetLeft', served.budgetLeft),
+        },
+      };
+    },
+  };
 }
 
 /** The most units a call can take: the most its input can (`inputUnitsBound`, as its seller counts it), and `max_tokens`. */
