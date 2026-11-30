@@ -311,31 +311,38 @@ describe('a repeat once its answer is gone', () => {
     expect(backend.runs).toHaveLength(2);
   });
 
-  it('refuses a repeat with other inputs, and withdraws a receipt whose call answers otherwise', async () => {
+  it('refuses a repeat with other inputs, and one whose call answers otherwise, its receipt standing', async () => {
     const { seller, request, first } = await servedThenRestarted();
     const digest = receiptFromWire((first as { receipt: unknown }).receipt).requestDigest;
     const other = await seller.serve(wire(request, SESSION, { inputs: { line: 'urn:example:line:B' } }), 'buyer-peer');
     expect(other).toMatchObject({ ok: false, code: 'BadRequest', message: expect.stringMatching(/not those of the call served/) });
     expect(codeOf(await seller.serve(wire(request, SESSION, { inputs: { line: 'nope' } }), 'buyer-peer'))).toBe('BadRequest');
     expect(backend.runs).toHaveLength(1);
-    expect(seller.ledger.stateOf(digest)).toBe('served');
     backend.next = { bindings: [] };
-    expect(await seller.serve(wire(request), 'buyer-peer')).toMatchObject({ ok: false, code: 'Unavailable', message: expect.stringMatching(/withdrawn/) });
-    expect(seller.ledger.stateOf(digest)).toBe('refused');
-    expect(logs.some((l) => l.includes('its receipt is withdrawn'))).toBe(true);
-    // Withdrawn once: a later repeat runs nothing.
+    expect(await seller.serve(wire(request), 'buyer-peer')).toMatchObject({ ok: false, code: 'Unavailable', message: expect.stringMatching(/could not be given again/) });
+    // Its buyer may hold the first answer: the receipt is still to be sent to the chain.
+    expect(seller.ledger.stateOf(digest)).toBe('served');
+    expect(logs.some((l) => l.includes('its repeats are refused'))).toBe(true);
+    // Refused once: a later repeat runs nothing, even with the data back as it was.
+    backend.next = OUTPUT;
     expect(codeOf(await seller.serve(wire(request), 'buyer-peer'))).toBe('Unavailable');
     expect(backend.runs).toHaveLength(2);
+    expect(seller.ledger.stateOf(digest)).toBe('served');
   });
 
-  it('withdraws a receipt whose call is refused as asked when run again, and keeps one already sent to the chain', async () => {
+  it('keeps the receipt of a call refused as asked when run again', async () => {
     const { seller, request, first } = await servedThenRestarted();
     const digest = receiptFromWire((first as { receipt: unknown }).receipt).requestDigest;
-    vi.spyOn(seller.ledger, 'stateOf').mockReturnValue('sent');
     backend.next = refused('BadRequest');
-    expect(codeOf(await seller.serve(wire(request), 'buyer-peer'))).toBe('Unavailable');
-    vi.mocked(seller.ledger.stateOf).mockRestore();
+    expect(await seller.serve(wire(request), 'buyer-peer')).toMatchObject({ ok: false, code: 'Unavailable', message: expect.stringMatching(/could not be given again/) });
     expect(seller.ledger.stateOf(digest)).toBe('served');
+  });
+
+  it('runs nothing again for a call whose receipt the chain refused', async () => {
+    const { seller, request, first } = await servedThenRestarted();
+    await seller.ledger.recordRefused(receiptFromWire((first as { receipt: unknown }).receipt).requestDigest, 'OutsideTime');
+    expect(codeOf(await seller.serve(wire(request), 'buyer-peer'))).toBe('Unavailable');
+    expect(backend.runs).toHaveLength(1);
   });
 
   it('lets a run that failed be tried again', async () => {

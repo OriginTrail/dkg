@@ -245,8 +245,8 @@ export interface OfferJobDeps<S extends { serviceId: string } = OfferedService, 
     services(): readonly S[];
     prices(serviceId: string, epoch: number): Promise<{ price: bigint; nextPrice: bigint }>;
   };
-  /** The kind of offer the job keeps: models' by default. */
-  kind?: OfferKind<S, O>;
+  /** The kind of offer the job keeps: `MODEL_OFFERS` for models'. */
+  kind: OfferKind<S, O>;
   log?: (message: string) => void;
 }
 
@@ -265,7 +265,7 @@ export class OfferJob<S extends { serviceId: string } = OfferedService, O extend
   private readonly kind: OfferKind<S, O>;
 
   constructor(private readonly deps: OfferJobDeps<S, O>) {
-    this.kind = deps.kind ?? (MODEL_OFFERS as unknown as OfferKind<S, O>);
+    this.kind = deps.kind;
   }
 
   private get file(): string {

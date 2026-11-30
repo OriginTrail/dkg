@@ -32,7 +32,7 @@ import {
   type CallKind,
 } from './calls.js';
 import type { OfferKind, UnsignedOffer } from './offer-job.js';
-import { MARKETPLACE_NS, scheduledPrice, serviceOfferSubject, type OfferQuad } from './offers.js';
+import { MARKETPLACE_NS, offersFromRows, scheduledPrice, serviceOfferSubject, type OfferQuad } from './offers.js';
 
 const RDF_TYPE = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
 const P = (name: string) => `${MARKETPLACE_NS}${name}`;
@@ -226,50 +226,50 @@ function definitionOf(text: string | undefined): CallDefinition | undefined {
  * router.
  */
 export function callServiceOffersFromBindings(rows: ReadonlyArray<Record<string, unknown>>): CallServiceOffer[] {
-  const offers: CallServiceOffer[] = [];
-  for (const row of rows) {
-    const v = (f: (typeof FIELDS)[number]) => valueOf(row[f]);
-    const [seller, serviceId, digest, target, contextGraphId, peerId, signature] =
-      [v('seller'), v('serviceId'), v('definitionDigest'), v('target'), v('contextGraphId'), v('peerId'), v('signature')];
-    const [maxRows, maxResultBytes, timeoutMs, capacity] = [v('maxRows'), v('maxResultBytes'), v('timeoutMs'), v('capacity')];
-    const [price, priceEpoch, next, validUntil, withdrawn, signedAt] =
-      [v('pricePerUnit'), v('priceEpoch'), v('nextPricePerUnit'), v('validUntilEpoch'), v('withdrawn'), v('signedAt')];
-    if (!seller || !/^[1-9]\d*$/.test(seller) || !serviceId || !ethers.isHexString(serviceId, 32)) continue;
-    if (v('serviceClass') !== 'query' || v('unit') !== 'call' || !digest || !ethers.isHexString(digest, 32)) continue;
-    const definition = definitionOf(v('definition'));
-    if (!definition || definition.kind !== v('kind') || definition.contextGraphId !== contextGraphId || callTargetOf(definition) !== target) continue;
-    if (definitionDigestOf(definition) !== digest.toLowerCase() || callServiceIdOf(definition) !== serviceId.toLowerCase()) continue;
-    if (!isCanonicalDefinition(definition)) continue;
-    if (!isCount(maxRows) || Number(maxRows) < 1 || Number(maxRows) > CALL_LIMITS.maxRows) continue;
-    if (!isCount(maxResultBytes) || Number(maxResultBytes) < 1 || Number(maxResultBytes) > CALL_LIMITS.maxResultBytes) continue;
-    if (!isCount(timeoutMs) || Number(timeoutMs) < 1 || !isCount(capacity) || !peerId) continue;
-    if (!isWei(price) || price === '0' || !isWei(next) || !isCount(priceEpoch) || !isCount(validUntil) || !isCount(signedAt)) continue;
-    if ((withdrawn !== 'true' && withdrawn !== 'false') || !signature || !ethers.isHexString(signature)) continue;
-    offers.push({
-      seller: BigInt(seller),
-      serviceId: serviceId.toLowerCase(),
-      serviceClass: SERVICE_CLASS_QUERY,
-      unit: 'call',
-      kind: definition.kind,
-      contextGraphId: definition.contextGraphId,
-      target: callTargetOf(definition),
-      definitionDigest: digest.toLowerCase(),
-      definition,
-      maxRows: Number(maxRows),
-      maxResultBytes: Number(maxResultBytes),
-      timeoutMs: Number(timeoutMs),
-      capacity: capacity === '0' ? null : Number(capacity),
-      peerId,
-      pricePerUnit: BigInt(price),
-      priceEpoch: Number(priceEpoch),
-      ...(next === '0' ? {} : { nextPricePerUnit: BigInt(next) }),
-      validUntilEpoch: Number(validUntil),
-      withdrawn: withdrawn === 'true',
-      signedAt: Number(signedAt),
-      signature,
-    });
-  }
-  return offers;
+  return offersFromRows(rows, callServiceOfferOf);
+}
+
+function callServiceOfferOf(row: Record<string, unknown>): CallServiceOffer | undefined {
+  const v = (f: (typeof FIELDS)[number]) => valueOf(row[f]);
+  const [seller, serviceId, digest, target, contextGraphId, peerId, signature] =
+    [v('seller'), v('serviceId'), v('definitionDigest'), v('target'), v('contextGraphId'), v('peerId'), v('signature')];
+  const [maxRows, maxResultBytes, timeoutMs, capacity] = [v('maxRows'), v('maxResultBytes'), v('timeoutMs'), v('capacity')];
+  const [price, priceEpoch, next, validUntil, withdrawn, signedAt] =
+    [v('pricePerUnit'), v('priceEpoch'), v('nextPricePerUnit'), v('validUntilEpoch'), v('withdrawn'), v('signedAt')];
+  if (!seller || !/^[1-9]\d*$/.test(seller) || !serviceId || !ethers.isHexString(serviceId, 32)) return undefined;
+  if (v('serviceClass') !== 'query' || v('unit') !== 'call' || !digest || !ethers.isHexString(digest, 32)) return undefined;
+  const definition = definitionOf(v('definition'));
+  if (!definition || definition.kind !== v('kind') || definition.contextGraphId !== contextGraphId || callTargetOf(definition) !== target) return undefined;
+  if (definitionDigestOf(definition) !== digest.toLowerCase() || callServiceIdOf(definition) !== serviceId.toLowerCase()) return undefined;
+  if (!isCanonicalDefinition(definition)) return undefined;
+  if (!isCount(maxRows) || Number(maxRows) < 1 || Number(maxRows) > CALL_LIMITS.maxRows) return undefined;
+  if (!isCount(maxResultBytes) || Number(maxResultBytes) < 1 || Number(maxResultBytes) > CALL_LIMITS.maxResultBytes) return undefined;
+  if (!isCount(timeoutMs) || Number(timeoutMs) < 1 || !isCount(capacity) || !peerId) return undefined;
+  if (!isWei(price) || price === '0' || !isWei(next) || !isCount(priceEpoch) || !isCount(validUntil) || !isCount(signedAt)) return undefined;
+  if ((withdrawn !== 'true' && withdrawn !== 'false') || !signature || !ethers.isHexString(signature)) return undefined;
+  return {
+    seller: BigInt(seller),
+    serviceId: serviceId.toLowerCase(),
+    serviceClass: SERVICE_CLASS_QUERY,
+    unit: 'call',
+    kind: definition.kind,
+    contextGraphId: definition.contextGraphId,
+    target: callTargetOf(definition),
+    definitionDigest: digest.toLowerCase(),
+    definition,
+    maxRows: Number(maxRows),
+    maxResultBytes: Number(maxResultBytes),
+    timeoutMs: Number(timeoutMs),
+    capacity: capacity === '0' ? null : Number(capacity),
+    peerId,
+    pricePerUnit: BigInt(price),
+    priceEpoch: Number(priceEpoch),
+    ...(next === '0' ? {} : { nextPricePerUnit: BigInt(next) }),
+    validUntilEpoch: Number(validUntil),
+    withdrawn: withdrawn === 'true',
+    signedAt: Number(signedAt),
+    signature,
+  };
 }
 
 /** A call service's offer as JSON keeps it: its amounts as decimal strings. */

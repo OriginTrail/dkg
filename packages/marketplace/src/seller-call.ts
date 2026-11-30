@@ -23,8 +23,9 @@
  *   of the call served, and only before its request expires. The call runs
  *   once more, and its answer goes back when it commits to what the receipt
  *   does. When it does not (its data changed, or it reads the clock), the
- *   repeat is refused, and a receipt not sent to the chain yet is withdrawn:
- *   its buyer never got the answer it would pay for.
+ *   repeat is refused, and so is every later one. The receipt stands: the
+ *   seller cannot tell an answer lost on the way from one its buyer holds,
+ *   and a served call is never left unpaid.
  */
 import {
   QUERY_INFERENCE_RECEIPT_TYPES,
@@ -63,6 +64,8 @@ const ANSWERS_KEPT_BYTES = 64 * 1024 * 1024;
 const CALL_TIME_MS = PEER_LIMITS.serveTimeoutMs - 10_000;
 /** The default number of calls a call service runs at once. */
 export const DEFAULT_CALL_CAPACITY = 2;
+/** Served calls run again to another answer, kept so their later repeats run nothing: the newest this many. */
+const GONE_KEPT = 10_000;
 
 /** What runs a call service's calls: the daemon's, over the node's own store. */
 export interface CallBackend {
@@ -150,6 +153,8 @@ export class CallServices {
   private answerBytes = 0;
   /** request digest => a repeat's run of its call again, which other repeats meanwhile wait for. */
   private readonly reruns = new Map<string, Promise<CallServeAnswer | ServeRefusal>>();
+  /** request digest => the refusal of a served call run again to another answer: its later repeats get it at once. */
+  private readonly gone = new Map<string, ServeRefusal>();
 
   constructor(private readonly deps: CallServicesDeps) {
     this.services = new Map(deps.services.map((s) => [s.serviceId.toLowerCase(), s]));
@@ -261,7 +266,9 @@ export class CallServices {
     const kept = this.answers.get(digest);
     if (kept && kept.until > Date.now()) return kept.answer;
     if (chainNow > served.request.expiry) return refusal('Expired', 'the call was served; its answer is no longer kept');
-    // Its receipt withdrawn, or refused on chain: nothing runs for it again.
+    // Run again to another answer before, or its receipt refused on chain: nothing runs for it again.
+    const gone = this.gone.get(digest);
+    if (gone) return gone;
     if (this.deps.ledger.stateOf(digest) === 'refused') return refusal('Unavailable', 'the call was served; its answer is no longer kept');
     const service = this.services.get(served.request.serviceId.toLowerCase());
     const definition = service && this.pinned.get(service.serviceId.toLowerCase());
@@ -281,7 +288,7 @@ export class CallServices {
     return rerun;
   }
 
-  /** A served call run once more, its answer given when it commits to what its receipt does; otherwise its receipt is withdrawn. */
+  /** A served call run once more, its answer given when it commits to what its receipt does; otherwise refused, its receipt standing. */
   private async runAgain(
     service: SellerCallService,
     definition: CallDefinition,
@@ -308,11 +315,13 @@ export class CallServices {
       this.keep(digest, answer, new TextEncoder().encode(JSON.stringify(output)).length, ANSWER_KEPT_MS);
       return answer;
     }
-    if (this.deps.ledger.stateOf(digest) === 'served') {
-      await this.deps.ledger.recordRefused(digest, 'AnswerLost');
-      this.deps.log?.(`[marketplace] a call to ${service.serviceId} gave another answer when run again; its receipt is withdrawn`);
-    }
-    return refusal('Unavailable', 'the answer was lost and could not be given again; its receipt is withdrawn');
+    // Another answer, or none: the seller cannot tell whether its buyer holds the first, so the receipt stands.
+    this.deps.log?.(`[marketplace] a call to ${service.serviceId}, run again, did not give the answer its receipt commits to; its repeats are refused`);
+    const refused = refusal('Unavailable', 'the call was served; its answer is no longer kept and could not be given again');
+    this.gone.delete(digest);
+    this.gone.set(digest, refused);
+    if (this.gone.size > GONE_KEPT) this.gone.delete(this.gone.keys().next().value!);
+    return refused;
   }
 
   /** One run of the backend, within the service's time, its output checked against the service's limits. */

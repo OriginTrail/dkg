@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import {
   MockChainAdapter,
+  QUERY_INFERENCE_RECEIPT_TYPES,
   SERVICE_CLASS_INFERENCE,
   SERVICE_CLASS_QUERY,
   marketplaceChainOf,
@@ -26,11 +27,15 @@ import {
   Gateway,
   Router,
   Seller,
+  callCommitmentOf,
+  callInputsOf,
   callServiceIdOf,
   callServicesView,
   decodeMessage,
   definitionDigestOf,
   encodeMessage,
+  receiptFromWire,
+  receiptToWire,
   runCall,
   serviceIdOf,
   signCallServiceOffer,
@@ -62,7 +67,7 @@ let gateway: Gateway;
 let caller: { key: AccessKey };
 let callOffers: CallServiceOffer[];
 let sends: number;
-let tamper: ((answer: SellerResponse) => unknown) | undefined;
+let tamper: ((answer: SellerResponse) => unknown | Promise<unknown>) | undefined;
 
 const model: Connector = { kind: 'openai', complete: async () => ({ content: 'synthetic answer', promptTokens: 7, completionTokens: 5 }) };
 const body = (a: GatewayAnswer) => a.body as any;
@@ -102,6 +107,8 @@ async function setUp(options: { callClass?: number; services?: string[] | null }
     // An offer a wallet of no seller signed, newer than the seller's own: the router keeps the seller's.
     { ...await signCallServiceOffer({ signTypedDataAs: async (_s, d, t, v) => STRANGER.signTypedData(d, t, v) }, STRANGER.address, domain, { ...callOffer, signedAt: 9, pricePerUnit: 1n }) },
   ];
+  // And a newer one with a field that cannot be hashed, a lone surrogate: it has no signer, so it is not kept either.
+  callOffers.push({ ...callOffers[0]!, peerId: '\ud800', signedAt: 10 });
   const router = new Router({
     chain, offers: async () => [modelOffer], callOffers: async () => callOffers,
     quote: async (_peer, services) => seller.quote({ services }) as Promise<QuoteResponse>,
@@ -112,7 +119,7 @@ async function setUp(options: { callClass?: number; services?: string[] | null }
     send: async (_peer, payload) => {
       sends++;
       const answer = await seller.serve(decodeMessage(payload), 'buyer-peer');
-      return encodeMessage(tamper ? tamper(answer) : answer);
+      return encodeMessage(tamper ? await tamper(answer) : answer);
     },
     modelOf: async () => MODEL,
   });
@@ -121,6 +128,15 @@ async function setUp(options: { callClass?: number; services?: string[] | null }
 }
 
 const run = (raw: unknown) => runCall(gateway, caller, raw);
+
+/** The seller's answer with another output, and a receipt that commits to it, signed as the seller signs its own. */
+async function withOutput(answer: SellerResponse, output: unknown): Promise<unknown> {
+  if (!answer.ok) return answer;
+  const receipt = { ...receiptFromWire(answer.receipt), resultCommitment: callCommitmentOf(DEFINITION, callInputsOf(DEFINITION, INPUTS), output) };
+  const domain = (await chain.getMarketplaceContracts()).requestDomain;
+  const receiptSignature = await chain.signTypedDataAs(NODE.address, domain, QUERY_INFERENCE_RECEIPT_TYPES, { ...receipt });
+  return { ...answer, result: { kind: 'call', output }, receipt: receiptToWire(receipt), receiptSignature };
+}
 
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), 'marketplace-call-services-'));
@@ -229,7 +245,7 @@ describe('a call through the gateway', () => {
       .toEqual([[CALL, false], [UNOFFERED, true]].sort());
   });
 
-  it("passes on the seller's refusal, and refuses a receipt that commits to another output or one not of its kind", async () => {
+  it("passes on the seller's refusal, and refuses a receipt that commits to another output", async () => {
     await setUp();
     backend.next = refused('ResultTooLarge', 'too many rows');
     const tooLarge = await run({ service: CALL, inputs: INPUTS });
@@ -240,9 +256,13 @@ describe('a call through the gateway', () => {
     expect([other.status, body(other).problem]).toEqual([502, 'result_mismatch']);
   });
 
-  it('refuses an output that is not of its kind', async () => {
+  it('refuses an output that is not of its kind, though its receipt commits to it and the seller signed it', async () => {
     await setUp();
-    tamper = (a) => (a.ok ? { ...a, result: { kind: 'call', output: { rows: [] } } } : a);
+    // Another output of its kind, committed to and signed so: taken, as is any receipt that holds together.
+    tamper = (a) => withOutput(a, { bindings: [] });
+    const other = await run({ service: CALL, inputs: INPUTS });
+    expect([other.status, body(other).output]).toEqual([200, { bindings: [] }]);
+    tamper = (a) => withOutput(a, { rows: [] });
     const answer = await run({ service: CALL, inputs: INPUTS });
     expect([answer.status, body(answer).problem]).toEqual([502, 'result_mismatch']);
   });

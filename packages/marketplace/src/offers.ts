@@ -240,43 +240,61 @@ const isCount = (value: string | undefined): value is string =>
 const isWei = (value: string | undefined): value is string => value !== undefined && /^(0|[1-9]\d*)$/.test(value);
 
 /**
+ * The offers `offerOf` reads from a query's rows. A row it drops, or one it cannot read at all (an escape JSON does
+ * not know, text that cannot be hashed), is left out: one row never keeps the others from being read.
+ */
+export function offersFromRows<O>(rows: ReadonlyArray<Record<string, unknown>>, offerOf: (row: Record<string, unknown>) => O | undefined): O[] {
+  const offers: O[] = [];
+  for (const row of rows) {
+    let offer: O | undefined;
+    try {
+      offer = offerOf(row);
+    } catch {
+      offer = undefined;
+    }
+    if (offer !== undefined) offers.push(offer);
+  }
+  return offers;
+}
+
+/**
  * The well-formed offers among a query's rows, each field as it was written;
  * anything else is dropped. Their signatures are checked by the router.
  */
 export function serviceOffersFromBindings(rows: ReadonlyArray<Record<string, unknown>>): ServiceOffer[] {
-  const offers: ServiceOffer[] = [];
-  for (const row of rows) {
-    const v = (f: (typeof FIELDS)[number]) => valueOf(row[f]);
-    const [seller, serviceId, model, capacity, provenance, tokenizerBundle, peerId] =
-      [v('seller'), v('serviceId'), v('model'), v('capacity'), v('provenance'), v('tokenizerBundle'), v('peerId')];
-    const [price, priceEpoch, next, validUntil, withdrawn, signedAt, signature] =
-      [v('pricePerUnit'), v('priceEpoch'), v('nextPricePerUnit'), v('validUntilEpoch'), v('withdrawn'), v('signedAt'), v('signature')];
-    if (!seller || !/^[1-9]\d*$/.test(seller) || !serviceId || !ethers.isHexString(serviceId, 32)) continue;
-    if (!model || serviceIdOf(model) !== serviceId.toLowerCase() || v('serviceClass') !== 'inference' || v('unit') !== 'token') continue;
-    if (provenance !== 'weights-pinned' && provenance !== 'upstream-claimed') continue;
-    if (!isCount(capacity) || tokenizerBundle === undefined || !peerId || !isWei(price) || price === '0' || !isWei(next)) continue;
-    if (!isCount(priceEpoch) || !isCount(validUntil) || (withdrawn !== 'true' && withdrawn !== 'false') || !isCount(signedAt)) continue;
-    if (!signature || !ethers.isHexString(signature)) continue;
-    offers.push({
-      seller: BigInt(seller),
-      serviceId: serviceId.toLowerCase(),
-      serviceClass: SERVICE_CLASS_INFERENCE,
-      unit: 'token',
-      model,
-      provenance,
-      ...(tokenizerBundle ? { tokenizerBundle } : {}),
-      capacity: capacity === '0' ? null : Number(capacity),
-      peerId,
-      pricePerUnit: BigInt(price),
-      priceEpoch: Number(priceEpoch),
-      ...(next === '0' ? {} : { nextPricePerUnit: BigInt(next) }),
-      validUntilEpoch: Number(validUntil),
-      withdrawn: withdrawn === 'true',
-      signedAt: Number(signedAt),
-      signature,
-    });
-  }
-  return offers;
+  return offersFromRows(rows, serviceOfferOf);
+}
+
+function serviceOfferOf(row: Record<string, unknown>): ServiceOffer | undefined {
+  const v = (f: (typeof FIELDS)[number]) => valueOf(row[f]);
+  const [seller, serviceId, model, capacity, provenance, tokenizerBundle, peerId] =
+    [v('seller'), v('serviceId'), v('model'), v('capacity'), v('provenance'), v('tokenizerBundle'), v('peerId')];
+  const [price, priceEpoch, next, validUntil, withdrawn, signedAt, signature] =
+    [v('pricePerUnit'), v('priceEpoch'), v('nextPricePerUnit'), v('validUntilEpoch'), v('withdrawn'), v('signedAt'), v('signature')];
+  if (!seller || !/^[1-9]\d*$/.test(seller) || !serviceId || !ethers.isHexString(serviceId, 32)) return undefined;
+  if (!model || serviceIdOf(model) !== serviceId.toLowerCase() || v('serviceClass') !== 'inference' || v('unit') !== 'token') return undefined;
+  if (provenance !== 'weights-pinned' && provenance !== 'upstream-claimed') return undefined;
+  if (!isCount(capacity) || tokenizerBundle === undefined || !peerId || !isWei(price) || price === '0' || !isWei(next)) return undefined;
+  if (!isCount(priceEpoch) || !isCount(validUntil) || (withdrawn !== 'true' && withdrawn !== 'false') || !isCount(signedAt)) return undefined;
+  if (!signature || !ethers.isHexString(signature)) return undefined;
+  return {
+    seller: BigInt(seller),
+    serviceId: serviceId.toLowerCase(),
+    serviceClass: SERVICE_CLASS_INFERENCE,
+    unit: 'token',
+    model,
+    provenance,
+    ...(tokenizerBundle ? { tokenizerBundle } : {}),
+    capacity: capacity === '0' ? null : Number(capacity),
+    peerId,
+    pricePerUnit: BigInt(price),
+    priceEpoch: Number(priceEpoch),
+    ...(next === '0' ? {} : { nextPricePerUnit: BigInt(next) }),
+    validUntilEpoch: Number(validUntil),
+    withdrawn: withdrawn === 'true',
+    signedAt: Number(signedAt),
+    signature,
+  };
 }
 
 /** An offer as JSON keeps it: its amounts as decimal strings. */

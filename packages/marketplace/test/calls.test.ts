@@ -247,6 +247,22 @@ describe("a call service's offer", () => {
     expect(callServiceOffersFromBindings([{ ...row, peerId: 'seller-peer' }])).toHaveLength(1);
   });
 
+  it('is dropped when its row cannot be read at all, and the rows beside it are still read', async () => {
+    const offer = await signCallServiceOffer(signer, SELLER.address, DOMAIN, unsigned());
+    const row = rowOf(offer);
+    // A name with a lone surrogate reads as JSON and as a definition, but its digest cannot be computed.
+    const loneSurrogate = callDefinitionText(DEFINITION).replace(JSON.stringify(DEFINITION.name), '"\\ud800"');
+    expect(() => definitionDigestOf(callDefinitionFrom(JSON.parse(loneSurrogate)))).toThrow();
+    // An escape JSON does not know cannot be read as a value at all.
+    for (const bad of [{ ...row, definition: JSON.stringify(loneSurrogate) }, { ...row, peerId: '"\\q"' }]) {
+      expect(callServiceOffersFromBindings([bad, row, bad])).toEqual([offer]);
+    }
+    // A lone surrogate where nothing is hashed reads back, and recovers to no signer, rather than throwing there.
+    const [lone] = callServiceOffersFromBindings([{ ...row, peerId: '"\\ud800"' }]);
+    expect(lone!.peerId).toBe('\ud800');
+    expect(callServiceOfferSignerOf(DOMAIN, lone!)).toBeNull();
+  });
+
   it("is kept by the offer job's record only as it reads back, and its terms come from the settings or the offer", async () => {
     const offer = await signCallServiceOffer(signer, SELLER.address, DOMAIN, unsigned());
     const wire = callServiceOfferToWire(offer);

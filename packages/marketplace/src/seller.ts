@@ -91,7 +91,7 @@ import { KeyedLock, setAside, writeDurably } from './journal.js';
 import { DEFAULT_LANDING, Lander, nextLandingAt, secondsToNextTick, secondsToRetry, type LandingReport, type LandingSettings } from './landing.js';
 import { callInputsOf, type CallInputs } from './calls.js';
 import { SellerLedger, type ServedCall } from './ledger.js';
-import { OfferJob, type Listing, type OfferAssets } from './offer-job.js';
+import { MODEL_OFFERS, OfferJob, type Listing, type OfferAssets } from './offer-job.js';
 import { CALL_OFFERS, type CallServiceOffer, type OfferedCall } from './offers-call.js';
 import { ServiceBackend } from './seller-backend.js';
 import { inputUnitsBound } from './seller-bounds.js';
@@ -255,7 +255,9 @@ export class Seller {
       const service = this.serviceOf(serviceId);
       return { price: await this.priceFor(service, epoch, epoch), nextPrice: await this.priceFor(service, epoch + 1, epoch) };
     };
-    this.offers = deps.offers && new OfferJob({ ...job, assets: deps.offers, seller: { gate, services: () => [...this.services.values()], prices } });
+    this.offers = deps.offers && new OfferJob({
+      ...job, assets: deps.offers, kind: MODEL_OFFERS, seller: { gate, services: () => [...this.services.values()], prices },
+    });
     this.callOffers = deps.offers && deps.calls && new OfferJob<OfferedCall, CallServiceOffer>({
       ...job, assets: deps.offers, kind: CALL_OFFERS, seller: { gate, services: () => this.calls.offered(), prices },
     });
