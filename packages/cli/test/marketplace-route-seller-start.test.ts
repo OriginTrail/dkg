@@ -3,8 +3,9 @@
  * The daemon's seller at boot (`startMarketplaceSeller`): a backend time limit
  * that is not a whole number of milliseconds, or longer than buyers wait for an
  * answer, leaves selling off; seller files it cannot read leave selling off,
- * logged, and the boot goes on; and each `serve` reaches the seller with the
- * peer that sent it.
+ * logged, and the boot goes on; a saved query in its settings is sold, pinned
+ * from the catalog; and each `serve` reaches the seller with the peer that
+ * sent it.
  */
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -13,7 +14,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import type { DKGAgent } from '@origintrail-official/dkg-agent';
 import { MockChainAdapter, marketplaceChainOf } from '@origintrail-official/dkg-chain';
-import { MAX_BACKEND_TIMEOUT_MS, Seller, decodeMessage, encodeMessage } from '@origintrail-official/dkg-marketplace';
+import { buildQueryCatalogWrite, encodeQueryCatalogBindings } from '@origintrail-official/dkg-core';
+import { MAX_BACKEND_TIMEOUT_MS, Seller, catalogQueryServiceIdOf, decodeMessage, encodeMessage } from '@origintrail-official/dkg-marketplace';
 import { startMarketplace } from '../src/daemon/marketplace-buyer.js';
 import { startMarketplaceSeller } from '../src/daemon/marketplace-seller.js';
 
@@ -86,6 +88,33 @@ describe("the daemon's seller at boot", () => {
     expect(parts.marketplaceSeller).toBeUndefined();
     await parts.marketplaceGateway!.stop();
     await parts.marketplace!.stop();
+  });
+
+  it('sells a saved query from its settings, pinned from the catalog, and leaves selling off for a call service it cannot use', async () => {
+    const { savedQuery } = buildQueryCatalogWrite({
+      contextGraphId: 'cg-sold', name: 'Devices', sparql: 'SELECT ?d WHERE { ?d <urn:example:line> {{line}} }', subGraph: '__context_graph',
+      catalogSlug: 'devices', catalogName: 'Devices', rank: 1, catalogRank: 0, parameters: [{ name: 'line', type: 'iri' }],
+    });
+    Object.assign(agent, {
+      getContextGraphOnChainPolicy: async () => ({ accessPolicy: 0 }),
+      getDefaultAgentAddress: () => SIGNER.address,
+      query: async (_sparql: string, options: { view?: string }) => ({
+        bindings: options.view === 'verifiable-memory' ? encodeQueryCatalogBindings([savedQuery]) : [],
+      }),
+      store: { query: async () => ({ type: 'bindings', bindings: [] }) },
+    });
+    const call = { kind: 'catalog-query', contextGraphId: 'cg-sold', query: savedQuery.queryIri, pricePerUnit: '50' };
+    const startCalls = (calls: unknown[]) => startMarketplaceSeller({
+      config: { marketplace: { seller: { enabled: true, calls } } }, agent: agent as unknown as DKGAgent, signer: SIGNER.address,
+      wallets: [SIGNER.address], dataDir: dir, log,
+    });
+    const runtime = await startCalls([call]);
+    const serviceId = catalogQueryServiceIdOf(savedQuery.queryIri);
+    expect(runtime!.seller.calls.definitionOf(serviceId)).toMatchObject({ queryIri: savedQuery.queryIri, sparql: savedQuery.sparql });
+    expect(log).toHaveBeenCalledWith(`[marketplace] selling 0 service(s) and 1 call service(s); receipts signed by ${SIGNER.address}`);
+    await runtime!.stop();
+    expect(await startCalls([{ ...call, kind: 'graph-operation' }])).toBeUndefined();
+    expect(log).toHaveBeenLastCalledWith('[marketplace] marketplace.seller.calls[0].kind must be catalog-query: selling stays off');
   });
 
   it('passes each serve the peer that sent it, and answers a payload that is not JSON itself', async () => {
