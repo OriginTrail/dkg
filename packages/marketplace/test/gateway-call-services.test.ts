@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: Apache-2.0
+/**
+ * The gateway's call services against MockChainAdapter, with the real seller
+ * in the same process: what the subscription funds of them, a call paid for
+ * from a query-class budget, its inputs checked before anything is signed, its
+ * receipt checked against the definition, inputs and output, and budgets of
+ * the two classes kept apart.
+ */
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ethers } from 'ethers';
+import {
+  MockChainAdapter,
+  SERVICE_CLASS_INFERENCE,
+  SERVICE_CLASS_QUERY,
+  marketplaceChainOf,
+  type MarketplaceChainAdapter,
+} from '@origintrail-official/dkg-chain';
+import {
+  AccessKeys,
+  Buyer,
+  BuyerStore,
+  DEFAULT_STOP_SERVING_SECONDS,
+  Gateway,
+  Router,
+  Seller,
+  callServiceIdOf,
+  callServicesView,
+  decodeMessage,
+  definitionDigestOf,
+  encodeMessage,
+  runCall,
+  serviceIdOf,
+  signCallServiceOffer,
+  signServiceOffer,
+  type AccessKey,
+  type CallServiceOffer,
+  type Connector,
+  type GatewayAnswer,
+  type QuoteResponse,
+  type SellerResponse,
+} from '../src/index.js';
+import { FakeCallBackend, INPUTS, OUTPUT, definitionOf, refused } from './fixtures/call-services.js';
+
+const NODE = new ethers.Wallet(`0x${'22'.repeat(32)}`);
+const STRANGER = new ethers.Wallet(`0x${'44'.repeat(32)}`);
+const MODEL = 'urn:test:model:call-services';
+const MODEL_SERVICE = serviceIdOf(MODEL);
+const DEFINITION = definitionOf();
+const CALL = callServiceIdOf(DEFINITION);
+const UNOFFERED = callServiceIdOf(definitionOf({ name: 'Not offered' }));
+const PRICE = 50n;
+
+let dir: string;
+let mock: MockChainAdapter;
+let chain: MarketplaceChainAdapter;
+let backend: FakeCallBackend;
+let seller: Seller;
+let gateway: Gateway;
+let caller: { key: AccessKey };
+let callOffers: CallServiceOffer[];
+let sends: number;
+let tamper: ((answer: SellerResponse) => unknown) | undefined;
+
+const model: Connector = { kind: 'openai', complete: async () => ({ content: 'synthetic answer', promptTokens: 7, completionTokens: 5 }) };
+const body = (a: GatewayAnswer) => a.body as any;
+
+/** A buyer node funding the call service (of `callClass`), a model, and a call service nobody offers; a seller of the first two. */
+async function setUp(options: { callClass?: number; services?: string[] | null } = {}): Promise<void> {
+  await mock.ensureProfile();
+  const buyer = new Buyer({ chain, store: new BuyerStore(join(dir, 'buyer')), config: { enabled: true, buyerWallet: NODE.address, prefundLeadSeconds: 7_200, tickSeconds: 300 } });
+  const { epoch } = await chain.getEpochTimes();
+  await buyer.fund({
+    epoch, source: { kind: 'wallet' },
+    services: [
+      { serviceId: CALL, serviceClass: options.callClass ?? SERVICE_CLASS_QUERY, value: 10n ** 6n, maxPricePerUnit: 100n },
+      { serviceId: MODEL_SERVICE, serviceClass: SERVICE_CLASS_INFERENCE, value: 10n ** 6n, maxPricePerUnit: 100n },
+      { serviceId: UNOFFERED, serviceClass: SERVICE_CLASS_QUERY, value: 10n ** 6n, maxPricePerUnit: 100n },
+    ],
+  });
+  seller = new Seller({
+    chain, dir: join(dir, 'seller'), signer: NODE.address, peerId: 'seller-peer', stopServingSeconds: DEFAULT_STOP_SERVING_SECONDS, tickSeconds: 300,
+    services: [{ model: MODEL, serviceId: MODEL_SERVICE, pricePerUnit: 10n, capacity: null, provenance: 'upstream-claimed', connector: model }],
+    calls: [{ serviceId: CALL, pricePerUnit: PRICE, capacity: 2, timeoutMs: 30_000, maxRows: 100, maxResultBytes: 65_536, backend }],
+  });
+  await seller.load();
+  await seller.tick();
+  const domain = (await chain.getMarketplaceContracts()).requestDomain;
+  const terms = { seller: seller.gate.identityId, capacity: 2, peerId: 'seller-peer', priceEpoch: epoch, validUntilEpoch: epoch + 12, withdrawn: false, signedAt: 1 };
+  const modelOffer = await signServiceOffer(chain, NODE.address, domain, {
+    ...terms, serviceId: MODEL_SERVICE, serviceClass: 1, unit: 'token', model: MODEL, provenance: 'upstream-claimed', pricePerUnit: 10n,
+  });
+  const callOffer = {
+    ...terms, serviceId: CALL, serviceClass: SERVICE_CLASS_QUERY, unit: 'call' as const, kind: 'catalog-query' as const, contextGraphId: DEFINITION.contextGraphId,
+    target: DEFINITION.queryIri, definitionDigest: definitionDigestOf(DEFINITION), definition: DEFINITION, maxRows: 100, maxResultBytes: 65_536, timeoutMs: 30_000,
+    pricePerUnit: PRICE,
+  };
+  callOffers = [
+    await signCallServiceOffer(chain, NODE.address, domain, callOffer),
+    // An offer a wallet of no seller signed, newer than the seller's own: the router keeps the seller's.
+    { ...await signCallServiceOffer({ signTypedDataAs: async (_s, d, t, v) => STRANGER.signTypedData(d, t, v) }, STRANGER.address, domain, { ...callOffer, signedAt: 9, pricePerUnit: 1n }) },
+  ];
+  const router = new Router({
+    chain, offers: async () => [modelOffer], callOffers: async () => callOffers,
+    quote: async (_peer, services) => seller.quote({ services }) as Promise<QuoteResponse>,
+  });
+  const keys = new AccessKeys(join(dir, 'buyer'));
+  gateway = new Gateway({
+    chain, buyerWallet: NODE.address, store: buyer.store, router, keys,
+    send: async (_peer, payload) => {
+      sends++;
+      const answer = await seller.serve(decodeMessage(payload), 'buyer-peer');
+      return encodeMessage(tamper ? tamper(answer) : answer);
+    },
+    modelOf: async () => MODEL,
+  });
+  await gateway.load();
+  caller = { key: (await keys.make({ label: 'test-agent', budget: 10n ** 30n, services: options.services ?? null, rps: 1_000, expiresAt: null }, 0)).key };
+}
+
+const run = (raw: unknown) => runCall(gateway, caller, raw);
+
+beforeEach(async () => {
+  dir = await mkdtemp(join(tmpdir(), 'marketplace-call-services-'));
+  mock = new MockChainAdapter('mock:31337', NODE.address);
+  mock.setMockACKSigner(NODE);
+  chain = marketplaceChainOf(mock)!;
+  backend = new FakeCallBackend();
+  sends = 0;
+  tamper = undefined;
+});
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await rm(dir, { recursive: true, force: true });
+});
+
+describe('what the subscription funds', () => {
+  it('lists its call services as their offers say, apart from its models', async () => {
+    await setUp();
+    const listed = body(await callServicesView(gateway));
+    expect(listed.object).toBe('list');
+    expect(listed.data).toEqual(expect.arrayContaining([
+      {
+        id: DEFINITION.queryIri, object: 'call_service', service_id: CALL, kind: 'catalog-query', name: DEFINITION.name, description: DEFINITION.description,
+        contextGraphId: DEFINITION.contextGraphId, parameters: DEFINITION.parameters, sellers: 1, priceMin: '50', priceMinTrac: expect.any(String),
+        priceMax: '50', priceMaxTrac: expect.any(String),
+      },
+      { service_id: UNOFFERED, sellers: 0 },
+    ]));
+    expect(listed.data).toHaveLength(2);
+    expect(body(await gateway.models()).data.map((m: { service_id: string }) => m.service_id)).toEqual([MODEL_SERVICE]);
+  });
+
+  it('lists none without a subscription', async () => {
+    await setUp();
+    vi.spyOn(chain, 'subscriptionExists').mockResolvedValue(false);
+    expect(body(await callServicesView(gateway)).data).toEqual([]);
+  });
+
+  it('gives the price range of its sellers, cheapest first, and a description only when its definition has one', async () => {
+    const bare = { ...DEFINITION, description: undefined };
+    const offer = (seller: bigint, pricePerUnit: bigint) => ({ seller, serviceId: CALL, pricePerUnit, definition: bare });
+    const stub = {
+      chain: {
+        getEpochTimes: async () => ({ epoch: 5 }),
+        subscriptionExists: async () => true,
+        getBudgets: async () => [{ serviceId: CALL, serviceClass: SERVICE_CLASS_QUERY, value: 1n, maxPricePerUnit: 100n }],
+      },
+      buyerWallet: NODE.address,
+      router: { callOffersOf: async () => [offer(1n, 70n), offer(2n, 40n), offer(3n, 40n), offer(4n, 90n)] },
+    } as unknown as Gateway;
+    const [listed] = body(await callServicesView(stub)).data;
+    expect(listed).toMatchObject({ sellers: 4, priceMin: '40', priceMax: '90' });
+    expect('description' in listed).toBe(false);
+  });
+});
+
+describe('a call through the gateway', () => {
+  it('is paid one unit at the seller\'s price and answers the output, named by its service id or the IRI it sells', async () => {
+    await setUp();
+    const answer = await run({ service: CALL, inputs: INPUTS });
+    expect(answer.status).toBe(200);
+    expect(body(answer)).toMatchObject({
+      object: 'call', service: DEFINITION.queryIri, kind: 'catalog-query', output: OUTPUT,
+      marketplace: { serviceId: CALL, units: 1, value: '50', seller: Number(seller.gate.identityId) },
+    });
+    expect(backend.runs[0]!.inputs).toEqual(INPUTS);
+    const byIri = await run({ service: DEFINITION.queryIri, inputs: { ...INPUTS, limit: 2 } });
+    expect(byIri.status).toBe(200);
+    expect(backend.runs[1]!.inputs).toEqual({ ...INPUTS, limit: 2 });
+    const { calls } = await gateway.activity();
+    expect(calls.map((c) => [c.serviceId, c.units, c.state])).toEqual([[CALL, 1, 'held'], [CALL, 1, 'held']]);
+  });
+
+  it('refuses a call it cannot make before anything is signed or sent', async () => {
+    await setUp();
+    expect(body(await run({ inputs: INPUTS })).error.code).toBe('bad_request');
+    expect(body(await run(null)).error.code).toBe('bad_request');
+    const unknown = await run({ service: UNOFFERED, inputs: INPUTS });
+    expect([unknown.status, body(unknown).error.code]).toEqual([404, 'unknown_service']);
+    const bad = await run({ service: CALL, inputs: { line: 'not an iri' } });
+    expect([bad.status, body(bad).error.code]).toEqual([400, 'bad_inputs']);
+    expect(body(await run({ service: CALL, inputs: 'line' })).error.message).toMatch(/object of values/);
+    expect(sends).toBe(0);
+  });
+
+  it('keeps a key to its services', async () => {
+    await setUp({ services: [MODEL_SERVICE] });
+    const answer = await run({ service: CALL, inputs: INPUTS });
+    expect([answer.status, body(answer).error.code]).toEqual([401, 'service_not_allowed']);
+  });
+
+  it('keeps budgets of the two classes apart: chat spends no call service\'s, a call no model\'s', async () => {
+    await setUp();
+    const chat = await gateway.chatCompletion(caller, { model: CALL, messages: [{ role: 'user', content: 'q' }], max_tokens: 5 });
+    expect([chat.status, body(chat).error.code]).toEqual([400, 'wrong_service_class']);
+    expect(body(chat).error.message).toMatch(/calls\/run/);
+    expect(sends).toBe(0);
+  });
+
+  it("refuses a call to a call service funded as a model's budget", async () => {
+    await setUp({ callClass: SERVICE_CLASS_INFERENCE });
+    const answer = await run({ service: CALL, inputs: INPUTS });
+    expect([answer.status, body(answer).error.code]).toEqual([400, 'wrong_service_class']);
+    expect(body(answer).error.message).toMatch(/chat\/completions/);
+    expect(body(await callServicesView(gateway)).data).toEqual([{ service_id: UNOFFERED, sellers: 0 }]);
+  });
+
+  it("passes on the seller's refusal, and refuses a receipt that commits to another output or one not of its kind", async () => {
+    await setUp();
+    backend.next = refused('ResultTooLarge', 'too many rows');
+    const tooLarge = await run({ service: CALL, inputs: INPUTS });
+    expect([tooLarge.status, body(tooLarge).sellerCode]).toEqual([502, 'ResultTooLarge']);
+    backend.next = OUTPUT;
+    tamper = (a) => (a.ok ? { ...a, result: { kind: 'call', output: { bindings: [] } } } : a);
+    const other = await run({ service: CALL, inputs: { ...INPUTS, limit: 3 } });
+    expect([other.status, body(other).problem]).toEqual([502, 'result_mismatch']);
+  });
+
+  it('refuses an output that is not of its kind', async () => {
+    await setUp();
+    tamper = (a) => (a.ok ? { ...a, result: { kind: 'call', output: { rows: [] } } } : a);
+    const answer = await run({ service: CALL, inputs: INPUTS });
+    expect([answer.status, body(answer).problem]).toEqual([502, 'result_mismatch']);
+  });
+});

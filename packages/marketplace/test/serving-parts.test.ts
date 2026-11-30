@@ -318,6 +318,7 @@ describe("the seller's settings", () => {
       contextGraphId: 'cg', stopServingSeconds: 180, tickSeconds: 300, landing: DEFAULT_LANDING,
       // A llama.cpp backend takes no tool calls unless the settings say it does.
       services: [{ model: 'urn:test:model:a', serviceId: serviceIdOf('urn:test:model:a'), pricePerUnit: 1000n, capacity: null, provenance: 'weights-pinned', tools: false, backend: service.backend }],
+      calls: [],
     });
     const landing = { landingIntervalMinutes: 60, finalLandingSeconds: 0, nearLimitShare: 0, baseFeeCeilingGwei: 0.5, lastStretchBaseFeeCeilingGwei: 2 };
     expect(resolveSellerConfig({ seller: { enabled: true, services: [service], landing } })!.landing).toEqual({

@@ -377,13 +377,13 @@ export class Gateway {
     return { epoch: asked, final: asked < times.epoch, rows: await this.rowsOf(asked) };
   }
 
-  /** The services this epoch's subscription funds, as OpenAI models. */
+  /** The models this epoch's subscription funds, as OpenAI models: its inference budgets; call services are listed apart. */
   async models(): Promise<GatewayAnswer> {
     const { epoch } = await this.deps.chain.getEpochTimes();
     const id = subscriptionIdOf(this.deps.buyerWallet, epoch);
     const budgets = (await this.deps.chain.subscriptionExists(id)) ? await this.deps.chain.getBudgets(id) : [];
     const data = [];
-    for (const b of budgets) {
+    for (const b of budgets.filter((budget) => budget.serviceClass === SERVICE_CLASS_INFERENCE)) {
       const serviceId = b.serviceId.toLowerCase();
       data.push({ id: (await this.deps.modelOf?.(serviceId, epoch)) ?? serviceId, object: 'model', owned_by: 'dkg-marketplace', service_id: serviceId });
     }
@@ -457,6 +457,12 @@ export class Gateway {
     const budgetIndex = budgets.findIndex((b) => b.serviceId.toLowerCase() === serviceId);
     if (!subscription || budgetIndex < 0) {
       return fail(402, 'no_subscription', 'no subscription funds this service in this epoch', { serviceId, fork: { fund: true } });
+    }
+    // A model's budget pays for chat, a call service's for its calls: neither spends the other's.
+    if (budgets[budgetIndex]!.serviceClass !== shape.serviceClass) {
+      return fail(400, 'wrong_service_class', shape.serviceClass === SERVICE_CLASS_INFERENCE
+        ? 'this service is sold per call: call it at /api/marketplace/v1/calls/run'
+        : 'this service is a model: call it at /api/marketplace/v1/chat/completions', { serviceId });
     }
     const budgetKey = `${subscriptionId}:${budgetIndex}`;
     const turn: BudgetCall = {

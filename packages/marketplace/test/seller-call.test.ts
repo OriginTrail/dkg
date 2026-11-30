@@ -1,0 +1,470 @@
+// SPDX-License-Identifier: Apache-2.0
+/**
+ * The seller's call services against MockChainAdapter's marketplace, with a
+ * backend the test steers: their quotes and offers as their definitions can
+ * be sold or not, a call's checks, its run in its turn, its one-unit receipt
+ * committing to the definition, inputs and output, the refusals, and a
+ * repeat, from memory or, once that is gone, run once more.
+ */
+import { appendFile, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ethers } from 'ethers';
+import {
+  MockChainAdapter,
+  SERVICE_CLASS_QUERY,
+  marketplaceChainOf,
+  signServiceRequest,
+  type MarketplaceChainAdapter,
+  type MarketplaceDomain,
+  type ServiceRequest,
+} from '@origintrail-official/dkg-chain';
+import {
+  CallServices,
+  MARKETPLACE_NS,
+  Seller,
+  SellerLedger,
+  callCommitmentOf,
+  callServiceIdOf,
+  callServiceOfferSignerOf,
+  callServiceOffersFromBindings,
+  inputsDigestOf,
+  receiptFromWire,
+  receiptSignerOf,
+  requestToWire,
+  sellerStatusView,
+  setNextPriceView,
+  type OfferAssets,
+  type OfferQuad,
+  type SellerCallService,
+  type SellerResponse,
+} from '../src/index.js';
+import { FakeCallBackend, INPUTS, OUTPUT, definitionOf, refused } from './fixtures/call-services.js';
+
+const SELLER = new ethers.Wallet(`0x${'22'.repeat(32)}`);
+const SESSION = new ethers.Wallet(`0x${'33'.repeat(32)}`);
+const SESSION_TWO = new ethers.Wallet(`0x${'34'.repeat(32)}`);
+const BUYER = ethers.getAddress(`0x${'b1'.repeat(20)}`);
+const BUYER_TWO = ethers.getAddress(`0x${'b2'.repeat(20)}`);
+const DEFINITION = definitionOf();
+const CALL = callServiceIdOf(DEFINITION);
+const PRICE = 50n;
+
+let dir: string;
+let mock: MockChainAdapter;
+let chain: MarketplaceChainAdapter;
+let domain: MarketplaceDomain;
+let backend: FakeCallBackend;
+let published: Array<{ name: string; quads: OfferQuad[] }>;
+let kaIds: Map<string, bigint>;
+let logs: string[];
+
+const offers: OfferAssets = {
+  contextGraphId: 'test-marketplace',
+  publish: async (name, quads) => {
+    published.push({ name, quads });
+    let kaId = kaIds.get(name);
+    if (kaId === undefined) {
+      kaIds.set(name, kaId = BigInt(kaIds.size + 1));
+      const { epoch } = await chain.getEpochTimes();
+      mock.__registerKC({ kaId, contextGraphId: 1n, merkleRootHex: ethers.ZeroHash, chunks: [], startEpoch: BigInt(epoch), endEpoch: BigInt(epoch + 12) });
+    }
+    return { kaId };
+  },
+  recover: async () => undefined,
+};
+
+const callService = (over: Partial<SellerCallService> = {}): SellerCallService =>
+  ({ serviceId: CALL, pricePerUnit: PRICE, capacity: 2, timeoutMs: 30_000, maxRows: 100, maxResultBytes: 65_536, backend, ...over });
+
+function sellerWith(over: { call?: Partial<SellerCallService>; offers?: boolean } = {}): Seller {
+  return new Seller({
+    chain, dir, services: [], calls: [callService(over.call)], signer: SELLER.address, peerId: 'seller-peer', stopServingSeconds: 180, tickSeconds: 300,
+    ...(over.offers ? { offers } : {}), log: (m) => logs.push(m),
+  });
+}
+
+async function ready(over: Parameters<typeof sellerWith>[0] = {}): Promise<Seller> {
+  const seller = sellerWith(over);
+  await seller.load();
+  await seller.tick();
+  return seller;
+}
+
+async function fund(buyer = BUYER, session = SESSION, cap = 100n): Promise<string> {
+  const { epoch } = await chain.getEpochTimes();
+  await chain.approveServiceSubscriptionsWallet(10n ** 24n, { from: buyer });
+  const budgets = [{ serviceId: CALL, serviceClass: SERVICE_CLASS_QUERY, value: 10n ** 6n, maxPricePerUnit: cap }];
+  return (await chain.fundFromWallet({ epoch, sessionKey: session.address, planDigest: ethers.ZeroHash, budgets }, { from: buyer })).subscriptionId;
+}
+
+async function requestFor(subscriptionId: string, over: Partial<ServiceRequest> = {}): Promise<ServiceRequest> {
+  const { now } = await chain.getEpochTimes();
+  const s = (await chain.getSubscription(subscriptionId))!;
+  return {
+    subscriptionId, serviceId: CALL, seller: await chain.getIdentityId(), nonce: 0n, pricePerUnit: PRICE, maxUnits: 1n, maxValueWei: PRICE,
+    issuedAt: Math.max(now, s.startsAt), expiry: now + 600, ...over,
+  };
+}
+
+function wire(request: ServiceRequest, key: ethers.Wallet = SESSION, body: unknown = { inputs: INPUTS }) {
+  return { request: requestToWire(request), signature: signServiceRequest(key.privateKey, domain, request), body };
+}
+
+const codeOf = (r: SellerResponse) => (r.ok ? 'ok' : r.code);
+const offerOf = (quads: OfferQuad[]) => {
+  const row: Record<string, string> = { offer: quads[0]!.subject };
+  for (const q of quads) if (q.predicate.startsWith(MARKETPLACE_NS)) row[q.predicate.slice(MARKETPLACE_NS.length)] = q.object;
+  return callServiceOffersFromBindings([row])[0]!;
+};
+
+beforeEach(async () => {
+  dir = await mkdtemp(join(tmpdir(), 'marketplace-seller-call-'));
+  mock = new MockChainAdapter('mock:31337', SELLER.address);
+  mock.setMockACKSigner(SELLER);
+  await mock.ensureProfile();
+  chain = marketplaceChainOf(mock)!;
+  domain = (await chain.getMarketplaceContracts()).requestDomain;
+  backend = new FakeCallBackend();
+  published = [];
+  kaIds = new Map();
+  logs = [];
+});
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await rm(dir, { recursive: true, force: true });
+});
+
+describe('a call service\'s quotes and offers', () => {
+  it('quotes and offers a call service whose definition can be sold, signed, in its own records', async () => {
+    const seller = await ready({ offers: true });
+    await seller.callOffers!.run();
+    const { epoch } = await chain.getEpochTimes();
+    expect(await seller.quote({ services: [CALL] })).toEqual({
+      seller: String(seller.gate.identityId), epoch, offers: [{ serviceId: CALL, pricePerUnit: '50', available: true, capacity: 2 }],
+    });
+    expect(published.map((p) => p.name)).toEqual([`offer-${CALL}`]);
+    const offer = offerOf(published[0]!.quads);
+    expect(offer).toMatchObject({
+      serviceId: CALL, unit: 'call', kind: 'catalog-query', target: DEFINITION.queryIri, definition: DEFINITION, maxRows: 100, maxResultBytes: 65_536,
+      timeoutMs: 30_000, capacity: 2, pricePerUnit: PRICE, priceEpoch: epoch, peerId: 'seller-peer', withdrawn: false,
+    });
+    expect(callServiceOfferSignerOf(domain, offer)).toBe(SELLER.address);
+    expect(JSON.parse(await readFile(join(dir, 'seller-call-offers-by-graph.json'), 'utf8'))['test-marketplace'][CALL].kaId).toBe('1');
+    await expect(readFile(join(dir, 'seller-offers-by-graph.json'), 'utf8')).rejects.toThrow(/ENOENT/);
+    expect(seller.listingOf(CALL, epoch)).toMatchObject({ listed: true, kaId: '1' });
+    expect(seller.listingOf(`0x${'99'.repeat(32)}`, epoch)).toMatchObject({ listed: false });
+    expect(seller.sells(CALL)).toBe(true);
+    expect(seller.sells(`0x${'99'.repeat(32)}`)).toBe(false);
+    // Nothing changed: nothing is published again; asked now, it runs at once.
+    seller.pokeOffers();
+    await seller.callOffers!.run();
+    expect(published).toHaveLength(1);
+    await seller.stop();
+  });
+
+  it('withdraws the offer of one that can no longer be sold, serves it no more, and offers it again once it can', async () => {
+    const seller = await ready({ offers: true });
+    await seller.callOffers!.run();
+    backend.definition = null;
+    await seller.tick();
+    await seller.callOffers!.run();
+    expect(offerOf(published.at(-1)!.quads).withdrawn).toBe(true);
+    expect((await seller.quote({ services: [CALL] })).offers).toEqual([]);
+    expect(codeOf(await seller.serve(wire(await requestFor(await fund())), 'buyer-peer'))).toBe('UnknownService');
+    expect(logs.some((l) => l.includes('can no longer be sold'))).toBe(true);
+    backend.definition = DEFINITION;
+    await seller.tick();
+    expect(logs.some((l) => l.includes('can be sold again'))).toBe(true);
+    expect((await seller.quote({ services: [CALL] })).offers).toHaveLength(1);
+  });
+
+  it('keeps the last definition when a read fails, and sells none that is another service\'s', async () => {
+    const seller = await ready();
+    backend.definition = new Error('the store is busy');
+    await seller.tick();
+    expect((await seller.quote({ services: [CALL] })).offers).toHaveLength(1);
+    expect(logs.some((l) => l.includes('was not read; the last stays: the store is busy'))).toBe(true);
+    backend.definition = definitionOf({ name: 'Another query' });
+    await seller.tick();
+    expect((await seller.quote({ services: [CALL] })).offers).toEqual([]);
+    expect(logs.some((l) => l.includes("another service's"))).toBe(true);
+  });
+});
+
+describe('a call served', () => {
+  it('runs the pinned query with the inputs, and signs one unit at the price, committing to definition, inputs and output', async () => {
+    const seller = await ready();
+    const request = await requestFor(await fund());
+    const answer = await seller.serve(wire(request), 'buyer-peer');
+    if (!answer.ok || !('kind' in answer.result)) throw new Error(`not served: ${JSON.stringify(answer)}`);
+    expect(answer.result).toEqual({ kind: 'call', output: OUTPUT });
+    const receipt = receiptFromWire(answer.receipt);
+    expect(receipt).toMatchObject({ units: 1n, valueWei: PRICE, resultCommitment: callCommitmentOf(DEFINITION, INPUTS, OUTPUT) });
+    expect(receiptSignerOf(domain, receipt, answer.receiptSignature)).toBe(SELLER.address);
+    expect(backend.runs).toHaveLength(1);
+    expect(backend.runs[0]).toMatchObject({ inputs: INPUTS, limits: { timeoutMs: 30_000, maxRows: 100, maxResultBytes: 65_536 } });
+    const served = seller.ledger.served(receipt.requestDigest)!;
+    expect(served.call).toEqual({ kind: 'catalog-query', inputsDigest: inputsDigestOf(INPUTS), outputBytes: JSON.stringify(OUTPUT).length });
+    expect(served.result).toBeUndefined();
+    // A repeat is answered from memory, only to its peer, only under its own signature.
+    expect(await seller.serve(wire(request), 'buyer-peer')).toEqual(answer);
+    expect(backend.runs).toHaveLength(1);
+    expect(codeOf(await seller.serve(wire(request), 'another-peer'))).toBe('NonceUsed');
+    expect(codeOf(await seller.serve(wire(request, SESSION_TWO), 'buyer-peer'))).toBe('BadSignature');
+  });
+
+  it('refuses inputs the query does not take, and a body that is not one, before it reads the chain', async () => {
+    const seller = await ready();
+    const request = await requestFor(await fund());
+    const read = vi.spyOn(chain, 'getSubscription');
+    const bad = await seller.serve(wire(request, SESSION, { inputs: { line: 'not an iri' } }), 'buyer-peer');
+    expect(bad).toMatchObject({ ok: false, code: 'BadRequest', message: expect.stringMatching(/safe absolute IRI/) });
+    expect(codeOf(await seller.serve(wire(request, SESSION, 'inputs'), 'buyer-peer'))).toBe('BadRequest');
+    expect(read).not.toHaveBeenCalled();
+    expect(backend.runs).toHaveLength(0);
+  });
+
+  it.each([
+    ['WrongPrice', { pricePerUnit: 49n }, 100n],
+    ['UnitsTooFew', { maxValueWei: PRICE - 1n }, 100n],
+    ['UnitsTooFew', { maxUnits: 0n }, 100n],
+    ['Expired', 'soon', 100n],
+    ['PriceOverCap', {}, 40n],
+  ] as const)('refuses %s', async (code, over, cap) => {
+    const seller = await ready();
+    const id = await fund(BUYER, SESSION, cap);
+    const request = over === 'soon' ? await requestFor(id, { expiry: (await chain.getEpochTimes()).now + 20 }) : await requestFor(id, over);
+    expect(codeOf(await seller.serve(wire(request), 'buyer-peer'))).toBe(code);
+    expect(backend.runs).toHaveLength(0);
+  });
+
+  it('refuses what its backend refuses as asked, an output over its limits, and a failure, and never runs a call again on a repeat', async () => {
+    const seller = await ready();
+    const id = await fund();
+    const serve = async (nonce: bigint, next: unknown) => {
+      backend.next = next;
+      return seller.serve(wire(await requestFor(id, { nonce })), 'buyer-peer');
+    };
+    expect(await serve(0n, refused('BadRequest', 'no such line'))).toMatchObject({ ok: false, code: 'BadRequest', message: 'no such line' });
+    expect(await seller.serve(wire(await requestFor(id, { nonce: 0n })), 'buyer-peer')).toMatchObject({ code: 'BadRequest', message: 'no such line' });
+    expect(backend.runs).toHaveLength(1);
+    expect(codeOf(await serve(1n, { bindings: Array.from({ length: 101 }, () => ({ device: 'urn:example:device:001' })) }))).toBe('ResultTooLarge');
+    expect(codeOf(await serve(2n, new Error('the store is down')))).toBe('UpstreamError');
+    expect(logs.some((l) => l.includes('failed: the store is down'))).toBe(true);
+    expect(codeOf(await serve(3n, refused('ResultTooLarge')))).toBe('ResultTooLarge');
+    expect(codeOf(await serve(4n, { rows: [] }))).toBe('UpstreamError');
+    // Nothing was signed for any of them: their nonces are still free.
+    expect(seller.ledger.nonceUsed(id, '0')).toBe(false);
+  });
+
+  it('stops a run past its time', async () => {
+    const seller = await ready({ call: { timeoutMs: 50 } });
+    backend.delayMs = 300;
+    expect(codeOf(await seller.serve(wire(await requestFor(await fund())), 'buyer-peer'))).toBe('UpstreamError');
+    expect(backend.runs[0]!.limits.signal.aborted).toBe(true);
+    expect(logs.some((l) => l.includes('no answer in 50 ms'))).toBe(true);
+  });
+
+  it('runs as many calls at once as its capacity, and the rest in their turn', async () => {
+    const seller = await ready({ call: { capacity: 1 } });
+    const [one, two] = [await requestFor(await fund()), await requestFor(await fund(BUYER_TWO, SESSION_TWO))];
+    const starts: number[] = [];
+    const run = backend.run.bind(backend);
+    backend.run = async (...args) => {
+      starts.push(Date.now());
+      return run(...args);
+    };
+    backend.delayMs = 150;
+    const answers = await Promise.all([seller.serve(wire(one), 'buyer-peer'), seller.serve(wire(two, SESSION_TWO), 'buyer-two')]);
+    expect(answers.map(codeOf)).toEqual(['ok', 'ok']);
+    expect(starts[1]! - starts[0]!).toBeGreaterThanOrEqual(140);
+  });
+
+  it('refuses a call that cannot wait its turn within the time its buyer waits', async () => {
+    const seller = await ready({ call: { capacity: 1, timeoutMs: 110_000 } });
+    const [one, two] = [await requestFor(await fund()), await requestFor(await fund(BUYER_TWO, SESSION_TWO))];
+    backend.delayMs = 150;
+    const first = seller.serve(wire(one), 'buyer-peer');
+    await vi.waitFor(() => expect(backend.runs).toHaveLength(1));
+    expect(await seller.serve(wire(two, SESSION_TWO), 'buyer-two')).toMatchObject({ ok: false, code: 'Unavailable', message: expect.stringMatching(/as many calls/) });
+    expect(codeOf(await first)).toBe('ok');
+  });
+});
+
+describe('a repeat once its answer is gone', () => {
+  /** A call served, then the seller restarted: its ledger read back, its memory empty. */
+  async function servedThenRestarted(): Promise<{ seller: Seller; request: ServiceRequest; first: SellerResponse }> {
+    const before = await ready();
+    const request = await requestFor(await fund());
+    const first = await before.serve(wire(request), 'buyer-peer');
+    expect(first.ok).toBe(true);
+    return { seller: await ready(), request, first };
+  }
+
+  it('runs the call once more and answers when it commits to what the receipt does', async () => {
+    const { seller, request, first } = await servedThenRestarted();
+    expect(await seller.serve(wire(request), 'buyer-peer')).toEqual(first);
+    expect(backend.runs).toHaveLength(2);
+    expect(await seller.serve(wire(request), 'buyer-peer')).toEqual(first);
+    expect(backend.runs).toHaveLength(2);
+  });
+
+  it('refuses a repeat with other inputs, and withdraws a receipt whose call answers otherwise', async () => {
+    const { seller, request, first } = await servedThenRestarted();
+    const digest = receiptFromWire((first as { receipt: unknown }).receipt).requestDigest;
+    const other = await seller.serve(wire(request, SESSION, { inputs: { line: 'urn:example:line:B' } }), 'buyer-peer');
+    expect(other).toMatchObject({ ok: false, code: 'BadRequest', message: expect.stringMatching(/not those of the call served/) });
+    expect(codeOf(await seller.serve(wire(request, SESSION, { inputs: { line: 'nope' } }), 'buyer-peer'))).toBe('BadRequest');
+    expect(backend.runs).toHaveLength(1);
+    expect(seller.ledger.stateOf(digest)).toBe('served');
+    backend.next = { bindings: [] };
+    expect(await seller.serve(wire(request), 'buyer-peer')).toMatchObject({ ok: false, code: 'Unavailable', message: expect.stringMatching(/withdrawn/) });
+    expect(seller.ledger.stateOf(digest)).toBe('refused');
+    expect(logs.some((l) => l.includes('its receipt is withdrawn'))).toBe(true);
+    // Withdrawn once: a later repeat runs nothing.
+    expect(codeOf(await seller.serve(wire(request), 'buyer-peer'))).toBe('Unavailable');
+    expect(backend.runs).toHaveLength(2);
+  });
+
+  it('withdraws a receipt whose call is refused as asked when run again, and keeps one already sent to the chain', async () => {
+    const { seller, request, first } = await servedThenRestarted();
+    const digest = receiptFromWire((first as { receipt: unknown }).receipt).requestDigest;
+    vi.spyOn(seller.ledger, 'stateOf').mockReturnValue('sent');
+    backend.next = refused('BadRequest');
+    expect(codeOf(await seller.serve(wire(request), 'buyer-peer'))).toBe('Unavailable');
+    vi.mocked(seller.ledger.stateOf).mockRestore();
+    expect(seller.ledger.stateOf(digest)).toBe('served');
+  });
+
+  it('lets a run that failed be tried again', async () => {
+    const { seller, request, first } = await servedThenRestarted();
+    backend.next = new Error('the store is busy');
+    expect(codeOf(await seller.serve(wire(request), 'buyer-peer'))).toBe('UpstreamError');
+    backend.next = OUTPUT;
+    expect(await seller.serve(wire(request), 'buyer-peer')).toEqual(first);
+  });
+
+  it('refuses a repeat of a service no longer sold', async () => {
+    const { seller, request } = await servedThenRestarted();
+    backend.definition = null;
+    await seller.tick();
+    expect(await seller.serve(wire(request), 'buyer-peer')).toMatchObject({ ok: false, code: 'Unavailable', message: expect.stringMatching(/no longer kept/) });
+  });
+
+  it("refuses a repeat past its request's expiry", async () => {
+    const { seller, request } = await servedThenRestarted();
+    const now = Date.now();
+    vi.spyOn(Date, 'now').mockReturnValue(now + 3_600_000);
+    expect(codeOf(await seller.serve(wire(request), 'buyer-peer'))).toBe('Expired');
+    expect(backend.runs).toHaveLength(1);
+  });
+
+  it('waits for a run already going, rather than running the call twice', async () => {
+    const { seller, request, first } = await servedThenRestarted();
+    backend.delayMs = 100;
+    const both = await Promise.all([seller.serve(wire(request), 'buyer-peer'), seller.serve(wire(request), 'buyer-peer')]);
+    expect(both).toEqual([first, first]);
+    expect(backend.runs).toHaveLength(2);
+  });
+});
+
+describe("a call's answer kept, and its turn", () => {
+  it('keeps an answer only a while, then runs the call once more, and lets go of the answers that are older', async () => {
+    const seller = await ready();
+    const id = await fund();
+    const { now } = await chain.getEpochTimes();
+    const [one, two] = [await requestFor(id, { nonce: 0n, expiry: now + 3_600 }), await requestFor(id, { nonce: 1n, expiry: now + 3_600 })];
+    const first = await seller.serve(wire(one), 'buyer-peer');
+    await seller.serve(wire(two), 'buyer-peer');
+    expect(backend.runs).toHaveLength(2);
+    const at = Date.now();
+    vi.spyOn(Date, 'now').mockReturnValue(at + 700_000);
+    expect(await seller.serve(wire(one), 'buyer-peer')).toEqual(first);
+    expect(backend.runs).toHaveLength(3);
+    // The second's answer is gone too, dropped as the first's was kept again: its repeat runs it once more.
+    expect((await seller.serve(wire(two), 'buyer-peer')).ok).toBe(true);
+    expect(backend.runs).toHaveLength(4);
+  });
+
+  it('refuses a call whose wait for its turn would outlast what its buyer waits', async () => {
+    const seller = await ready({ call: { capacity: 1, timeoutMs: 109_900 } });
+    const [one, two] = [await requestFor(await fund()), await requestFor(await fund(BUYER_TWO, SESSION_TWO))];
+    backend.delayMs = 400;
+    const first = seller.serve(wire(one), 'buyer-peer');
+    await vi.waitFor(() => expect(backend.runs).toHaveLength(1));
+    const started = Date.now();
+    expect(codeOf(await seller.serve(wire(two, SESSION_TWO), 'buyer-two'))).toBe('Unavailable');
+    expect(Date.now() - started).toBeGreaterThanOrEqual(50);
+    expect(codeOf(await first)).toBe('ok');
+  });
+
+  it('refuses a call that is no longer in time, or completes after its expiry, and one whose receipt cannot be signed', async () => {
+    const ledger = new SellerLedger(dir);
+    await ledger.load();
+    const failed: string[] = [];
+    const service = callService();
+    const calls = new CallServices({
+      chain, ledger, signer: SELLER.address, services: [service], log: (m) => logs.push(m),
+      failedOnce: (digest, refusal) => {
+        failed.push(digest);
+        return refusal;
+      },
+    });
+    await calls.refresh();
+    const request = await requestFor(await fund());
+    const at = (digest: string, inTime = true) => ({ requestDigest: digest, signature: '0x01', budgetIndex: 0, epoch: 1, from: 'p', startedAt: Date.now(), inTime: () => inTime });
+    expect(codeOf(await calls.serve(service, DEFINITION, request, INPUTS, at(ethers.id('late'), false), domain))).toBe('Expired');
+    expect(backend.runs).toHaveLength(0);
+    const { now } = await chain.getEpochTimes();
+    expect(codeOf(await calls.serve(service, DEFINITION, { ...request, issuedAt: now - 60, expiry: now - 10 }, INPUTS, at(ethers.id('after')), domain))).toBe('Expired');
+    vi.spyOn(chain, 'signTypedDataAs').mockRejectedValueOnce(new Error('the key is locked'));
+    expect(codeOf(await calls.serve(service, DEFINITION, request, INPUTS, at(ethers.id('unsigned')), domain))).toBe('Unavailable');
+    expect(failed).toEqual([ethers.id('after'), ethers.id('unsigned')]);
+    expect(logs.some((l) => l.includes('could not be served: the key is locked'))).toBe(true);
+  });
+
+  it('refuses a repeat whose call cannot have a turn to run again', async () => {
+    const before = await ready({ call: { capacity: 1, timeoutMs: 110_000 } });
+    const request = await requestFor(await fund());
+    await before.serve(wire(request), 'buyer-peer');
+    const seller = await ready({ call: { capacity: 1, timeoutMs: 110_000 } });
+    backend.delayMs = 300;
+    const busy = seller.serve(wire(await requestFor(await fund(BUYER_TWO, SESSION_TWO)), SESSION_TWO), 'buyer-two');
+    await vi.waitFor(() => expect(backend.runs).toHaveLength(2));
+    expect(await seller.serve(wire(request), 'buyer-peer')).toMatchObject({ ok: false, code: 'Unavailable', message: expect.stringMatching(/as many calls/) });
+    expect(codeOf(await busy)).toBe('ok');
+  });
+});
+
+describe("a call service's ledger and Operate", () => {
+  it('reads a call service\'s call back, and leaves out one that is not shaped as one', async () => {
+    const seller = await ready();
+    const answer = await seller.serve(wire(await requestFor(await fund())), 'buyer-peer');
+    const digest = receiptFromWire((answer as { receipt: unknown }).receipt).requestDigest;
+    const file = join(dir, 'seller-ledger.jsonl');
+    const [line] = (await readFile(file, 'utf8')).trim().split('\n').map((l) => JSON.parse(l));
+    const broken = [
+      { ...line, requestDigest: 'a', result: { content: 'text' } },
+      { ...line, requestDigest: 'b', call: { ...line.call, inputsDigest: '0x12' } },
+      { ...line, requestDigest: 'c', call: { ...line.call, kind: '' } },
+      { ...line, requestDigest: 'd', usage: { promptTokens: 1, completionTokens: 1 } },
+    ];
+    await appendFile(file, `${broken.map((b) => JSON.stringify(b)).join('\n')}\n`);
+    const ledger = new SellerLedger(dir, (m) => logs.push(m));
+    await ledger.load();
+    expect(ledger.served(digest)?.call).toEqual(line.call);
+    for (const d of ['a', 'b', 'c', 'd']) expect(ledger.served(d)).toBeUndefined();
+    expect(logs.some((l) => l.includes('4 entries'))).toBe(true);
+  });
+
+  it('lists a call service among the offerings, and sets its next price', async () => {
+    const seller = await ready({ offers: true });
+    await seller.callOffers!.run();
+    const status = await sellerStatusView(seller);
+    expect(status.offerings).toEqual([expect.objectContaining({ serviceId: CALL, connector: 'up', price: '50', listing: expect.objectContaining({ listed: true }) })]);
+    expect(await setNextPriceView(seller, CALL, 70n)).toMatchObject({ serviceId: CALL, price: '50', nextPrice: '70' });
+    await expect(setNextPriceView(seller, `0x${'99'.repeat(32)}`, 70n)).rejects.toThrow(/ServiceNotFound/);
+  });
+});

@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/**
+ * The gateway's call services (OT-RFC-27, calls.ts), beside its chat
+ * completions: `GET /api/marketplace/v1/calls`, the call services this
+ * epoch's subscription funds and what their offers say of them, and
+ * `POST /api/marketplace/v1/calls/run`, one call, as `{ service, inputs }`.
+ *
+ * `service` is the call service's id, or the IRI it sells (a saved query's).
+ * A call goes through the gateway's flow (gateway.ts) as its shape makes it:
+ *   - its inputs are checked against the definition its offers carry before
+ *     anything is signed, since a sent call holds its value until it lands;
+ *   - it spends a budget of the query class, one unit at the seller's price;
+ *   - it goes only to a seller whose offer of the service is a call offer;
+ *   - its receipt must commit to the definition, the inputs sent and the
+ *     output that came back (`callCommitmentOf`), and the output must be of
+ *     its kind's shape, within the most any offer may state.
+ * The answer is the output, and what the call cost, as a chat completion's is.
+ */
+import { ethers } from 'ethers';
+import { SERVICE_CLASS_QUERY, subscriptionIdOf } from '@origintrail-official/dkg-chain';
+import {
+  CALL_LIMITS,
+  callCommitmentOf,
+  callInputsOf,
+  callTargetOf,
+  catalogQueryOutputOf,
+  catalogQueryServiceIdOf,
+  type CallInputs,
+} from './calls.js';
+import type { CallOptions, CallShape, Gateway, GatewayAnswer, GatewayCaller } from './gateway.js';
+import type { CallOffer } from './offers-call.js';
+import { amount } from './views.js';
+import { WireError, callResponseFromWire } from './wire.js';
+
+const fail = (status: number, code: string, message: string, more: Record<string, unknown> = {}): GatewayAnswer =>
+  ({ status, body: { error: { code, message, type: 'marketplace' }, ...more } });
+
+/** What a call service's offers say of it: what it sells, and its price range among its sellers. */
+function serviceOf(serviceId: string, offers: readonly CallOffer[]) {
+  const own = offers.filter((o) => o.serviceId === serviceId).sort((a, b) => (a.pricePerUnit < b.pricePerUnit ? -1 : a.pricePerUnit > b.pricePerUnit ? 1 : 0));
+  if (own.length === 0) return { service_id: serviceId, sellers: 0 };
+  const { definition } = own[0]!;
+  return {
+    id: callTargetOf(definition),
+    object: 'call_service',
+    service_id: serviceId,
+    kind: definition.kind,
+    name: definition.name,
+    ...(definition.description !== undefined ? { description: definition.description } : {}),
+    contextGraphId: definition.contextGraphId,
+    parameters: definition.parameters,
+    sellers: own.length,
+    ...amount('priceMin', own[0]!.pricePerUnit),
+    ...amount('priceMax', own[own.length - 1]!.pricePerUnit),
+  };
+}
+
+/** The call services this epoch's subscription funds (`GET /api/marketplace/v1/calls`): its query-class budgets. */
+export async function callServicesView(gateway: Gateway): Promise<GatewayAnswer> {
+  const chain = gateway.chain;
+  const { epoch } = await chain.getEpochTimes();
+  const id = subscriptionIdOf(gateway.buyerWallet, epoch);
+  const budgets = (await chain.subscriptionExists(id)) ? await chain.getBudgets(id) : [];
+  const funded = budgets.filter((b) => b.serviceClass === SERVICE_CLASS_QUERY);
+  const offers = funded.length > 0 ? await gateway.router.callOffersOf([epoch]) : [];
+  return { status: 200, body: { object: 'list', data: funded.map((b) => serviceOf(b.serviceId.toLowerCase(), offers)) } };
+}
+
+/** One call to a call service (`POST /api/marketplace/v1/calls/run`): the module comment. */
+export async function runCall(gateway: Gateway, caller: GatewayCaller, raw: unknown, options: CallOptions = {}): Promise<GatewayAnswer> {
+  const call = raw as { service?: unknown; inputs?: unknown } | null;
+  if (typeof call?.service !== 'string' || call.service === '') {
+    return fail(400, 'bad_request', 'service is required: a call service id, or the IRI it sells');
+  }
+  const serviceId = ethers.isHexString(call.service, 32) ? call.service.toLowerCase() : catalogQueryServiceIdOf(call.service);
+  const { epoch } = await gateway.chain.getEpochTimes();
+  const offer = (await gateway.router.callOffersOf([epoch])).find((o) => o.serviceId === serviceId);
+  if (!offer) return fail(404, 'unknown_service', 'no seller offers this call service in this epoch', { serviceId });
+  const { definition } = offer;
+  let inputs: CallInputs;
+  try {
+    inputs = callInputsOf(definition, call.inputs);
+  } catch (err) {
+    return fail(400, 'bad_inputs', err instanceof WireError ? err.message : 'the inputs do not fit the query');
+  }
+  const shape: CallShape<{ kind: 'call'; output: unknown }> = {
+    serviceId,
+    serviceClass: SERVICE_CLASS_QUERY,
+    maxUnits: 1n,
+    needs: { call: true },
+    body: { inputs },
+    read: callResponseFromWire,
+    commitmentOf(result) {
+      // An output not of its kind's shape, or past what any offer may state, commits to nothing a receipt can.
+      try {
+        catalogQueryOutputOf(result.output, CALL_LIMITS);
+      } catch {
+        return '';
+      }
+      return callCommitmentOf(definition, inputs, result.output);
+    },
+    answer: (result, served) => ({
+      id: served.callId,
+      object: 'call',
+      created: served.receipt.completedAt,
+      service: callTargetOf(definition),
+      kind: definition.kind,
+      output: result.output,
+      marketplace: {
+        callId: served.callId, serviceId, seller: Number(served.seller), units: Number(served.receipt.units),
+        ...amount('value', served.receipt.valueWei), ...amount('budgetLeft', served.budgetLeft),
+      },
+    }),
+  };
+  return gateway.paidCall(caller, shape as CallShape, options);
+}
