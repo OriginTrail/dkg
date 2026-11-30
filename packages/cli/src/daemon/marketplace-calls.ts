@@ -24,7 +24,7 @@
 import { isQueryResultTooLargeError, type DKGAgent } from '@origintrail-official/dkg-agent';
 import { analyzeSparqlOperation } from '@origintrail-official/dkg-core';
 import { decodeQueryCatalogBindings, prepareQueryCatalogExecution, type QueryCatalogItem } from '@origintrail-official/dkg-core/query-catalog';
-import { CallRefused, isCanonicalDefinition, type CallBackend, type CallDefinition } from '@origintrail-official/dkg-marketplace';
+import { CallRefused, isCanonicalDefinition, type CallBackend, type CatalogQueryDefinition, type CatalogQueryInputs } from '@origintrail-official/dkg-marketplace';
 import { readContextGraphQueryCatalogBindings } from './query-catalog-service.js';
 
 /** A saved query a call service sells: its graph and its IRI. */
@@ -34,7 +34,7 @@ export interface CatalogQueryTerms {
 }
 
 /** A saved query, as the catalog decodes it, as what a call service sells; `null` for one run on another view. */
-export function callDefinitionOfItem(contextGraphId: string, item: QueryCatalogItem): CallDefinition | null {
+export function callDefinitionOfItem(contextGraphId: string, item: QueryCatalogItem): CatalogQueryDefinition | null {
   if (item.view !== undefined && item.view !== 'verifiable-memory') return null;
   return {
     kind: 'catalog-query', contextGraphId, queryIri: item.queryIri, subGraph: item.subGraph, catalogSlug: item.catalogSlug, name: item.name,
@@ -75,7 +75,8 @@ export function catalogQueryBackend(node: DKGAgent, terms: CatalogQueryTerms): C
       return definition && isCanonicalDefinition(definition) && isSelectTemplate(definition.sparql) ? definition : null;
     },
     async run(definition, inputs, limits) {
-      const execution = prepareQueryCatalogExecution(definition, inputs);
+      if (definition.kind !== 'catalog-query') throw new Error('this backend runs saved queries only');
+      const execution = prepareQueryCatalogExecution(definition, inputs as CatalogQueryInputs);
       const self = node.getDefaultAgentAddress();
       let result;
       try {

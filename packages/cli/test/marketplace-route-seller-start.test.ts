@@ -4,8 +4,8 @@
  * that is not a whole number of milliseconds, or longer than buyers wait for an
  * answer, leaves selling off; seller files it cannot read leave selling off,
  * logged, and the boot goes on; a saved query in its settings is sold, pinned
- * from the catalog; and each `serve` reaches the seller with the peer that
- * sent it.
+ * from the catalog, and an approved operation through the node's Graph
+ * Computer; and each `serve` reaches the seller with the peer that sent it.
  */
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -113,8 +113,28 @@ describe("the daemon's seller at boot", () => {
     expect(runtime!.seller.calls.definitionOf(serviceId)).toMatchObject({ queryIri: savedQuery.queryIri, sparql: savedQuery.sparql });
     expect(log).toHaveBeenCalledWith(`[marketplace] selling 0 service(s) and 1 call service(s); receipts signed by ${SIGNER.address}`);
     await runtime!.stop();
-    expect(await startCalls([{ ...call, kind: 'graph-operation' }])).toBeUndefined();
-    expect(log).toHaveBeenLastCalledWith('[marketplace] marketplace.seller.calls[0].kind must be catalog-query: selling stays off');
+    expect(await startCalls([{ ...call, kind: 'program' }])).toBeUndefined();
+    expect(log).toHaveBeenLastCalledWith('[marketplace] marketplace.seller.calls[0].kind must be catalog-query or graph-operation: selling stays off');
+  });
+
+  it("sells an approved operation through the node's Graph Computer, and none while it is off", async () => {
+    Object.assign(agent, { getLocalAgentMode: () => 'custodial' });
+    const operation = { kind: 'graph-operation', contextGraphId: 'cg-sold', operationIri: 'urn:example:operation:hottest', invokeAs: SIGNER.address, pricePerUnit: '70' };
+    const off = await startMarketplaceSeller({
+      config: { marketplace: { seller: { enabled: true, calls: [operation] } } }, agent: agent as unknown as DKGAgent, signer: SIGNER.address,
+      wallets: [SIGNER.address], dataDir: dir, log,
+    });
+    expect(off!.seller.calls.listed()).toEqual([]);
+    expect(log).toHaveBeenCalledWith('[marketplace] urn:example:operation:hottest cannot be sold: the Graph Computer is off');
+    expect(log).toHaveBeenCalledWith(`[marketplace] selling 0 service(s) and 1 call service(s); receipts signed by ${SIGNER.address}`);
+    await off!.stop();
+    // Through the boot's start-up, the Graph Computer as it is when read: here, with no approval of the operation.
+    const parts = await startMarketplace({
+      config: { marketplace: { seller: { enabled: true, calls: [operation] } } }, agent: agent as unknown as DKGAgent, wallets: [SIGNER.address],
+      dataDir: dir, dashDb: { insertNotification: vi.fn() }, log, graphComputer: { runtime: () => ({}) as never, config: () => ({ programBindings: [] }) },
+    });
+    expect(log).toHaveBeenCalledWith('[marketplace] urn:example:operation:hottest cannot be sold: urn:example:operation:hottest is not approved');
+    await parts.marketplaceSeller!.stop();
   });
 
   it('passes each serve the peer that sent it, and answers a payload that is not JSON itself', async () => {

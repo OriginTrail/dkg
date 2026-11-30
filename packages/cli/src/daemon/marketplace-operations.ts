@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/**
+ * The daemon's operations sold per call (OT-RFC-27): approved Graph Computer
+ * operations (the marketplace package's calls.ts), each run by the node as one
+ * of its own identities, `invokeAs`, with a buyer's inputs. A buyer is never
+ * among an operation's callers: its signed request is what the call is paid
+ * by, and the node calls the operation itself.
+ *
+ * - **The gate.** Read when the seller loads and at each tick (`describe`).
+ *   An operation is sold only when its approval, and each of its child
+ *   operations' approvals in turn:
+ *     - is in force, of a TypeScript program, its children approved as it
+ *       pins them;
+ *     - names one of the node's own identities as its executor, and lets
+ *       `invokeAs`, another, call it;
+ *     - reads only through saved queries that run on Verifiable Memory: no
+ *       SPARQL reads, which take raw SPARQL, and no asset creation, n8n or
+ *       local model;
+ *     - keeps its execution records in its executor's Working Memory;
+ *     - takes at most the time a call has (at most 110 s);
+ *   and each graph it reads may be sold, and its executor can read it.
+ * - **What it runs.** Its definition names its program by its source's hash,
+ *   and its grants: its saved query, its tools, its limits, and its children
+ *   by what they run, not by their approvals' digests. Its executor, callers
+ *   and revision are left out: sellers with the same approval share a service
+ *   id, and a re-approval that changes nothing that runs keeps it. A call runs
+ *   only while the approval runs what was sold.
+ * - **A call** is one invocation, its id a UUID from the call's request
+ *   digest, so a repeated request is the same execution, which the Graph
+ *   Computer answers from its record and never runs twice. A repeat whose
+ *   answer the seller no longer keeps, as after a restart, is answered from
+ *   that record, and nothing runs.
+ */
+import { ethers } from 'ethers';
+import type { DKGAgent } from '@origintrail-official/dkg-agent';
+import { decodeQueryCatalogBindings, type QueryCatalogItem } from '@origintrail-official/dkg-core/query-catalog';
+import { ExecutionReceiptJournal, type SemanticProgramBinding, type SemanticRuntimeConfig } from '@origintrail-official/dkg-semantic-runtime';
+import {
+  CallAnswerGone,
+  CallRefused,
+  callServiceIdOf,
+  graphOperationServiceIdOf,
+  grantsDigestOf,
+  type CallBackend,
+  type OperationChild,
+  type OperationGrants,
+} from '@origintrail-official/dkg-marketplace';
+import { SemanticProgramError, invokeBoundSemanticProgram, loadStoredSemanticProgram, type ConfiguredSemanticRuntimeService } from '../semantic-runtime.js';
+import { programBindingDigest } from '../semantic-runtime-program-bindings.js';
+import { findSavedQuery } from '../semantic-runtime-query-adapter.js';
+import { assertSemanticQueryDefinition } from '../semantic-runtime-query-pins.js';
+import { sourceHashOf } from '../semantic-runtime-values.js';
+import { graphSellable } from './marketplace-calls.js';
+import { readContextGraphQueryCatalogBindings } from './query-catalog-service.js';
+
+/** An operation a call service sells: its graph and IRI, the node's own identity it runs as, and the time a call has. */
+export interface OperationTerms {
+  contextGraphId: string;
+  operationIri: string;
+  invokeAs: string;
+  timeoutMs: number;
+}
+
+/** The node's Graph Computer as it is now: it can stop, and its approvals change. */
+export interface GraphComputerAccess {
+  runtime(): ConfiguredSemanticRuntimeService | null;
+  config(): SemanticRuntimeConfig | undefined;
+}
+
+/** An operation the gate passed: what it runs, and its approval and each of its children's, its own first. */
+export interface GatedOperation {
+  grants: OperationGrants;
+  grantsDigest: string;
+  approvals: SemanticProgramBinding[];
+}
+
+/** Child operations nest at most this deep, as the Graph Computer runs them. */
+const MAX_DEPTH = 8;
+/** The Graph Computer's refusals of a call's inputs: its program failed on them, or they are not a bounded JSON array. */
+const REFUSED_INPUTS: ReadonlySet<string> = new Set(['TYPESCRIPT_EXECUTION_FAILED', 'INVALID_PROGRAM_INPUTS']);
+
+const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+const byCodePoints = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
+/**
+ * The gate on an operation's approval and its children's, as `approvals` hold them (the module comment): what it
+ * runs, or why it cannot be sold. It reads the approvals and the node's own identities only.
+ */
+export function gateOperation(
+  node: { getLocalAgentMode(address: string): unknown },
+  approvals: readonly SemanticProgramBinding[],
+  terms: OperationTerms,
+): GatedOperation | { refused: string } {
+  const own = (address: string) => node.getLocalAgentMode(address) === 'custodial';
+  if (!own(terms.invokeAs)) return { refused: `${terms.invokeAs} is not an identity of this node` };
+  const passed: SemanticProgramBinding[] = [];
+  const gate = (graph: string, operation: string, ancestors: string[]): Omit<GatedOperation, 'approvals'> | string => {
+    // Each approval pins its children by their digests, so no child calls back up: they only nest, as deep as the Graph Computer runs them.
+    const key = `${graph}\0${operation}`;
+    if (ancestors.length >= MAX_DEPTH) return `its child operations nest over ${MAX_DEPTH} deep`;
+    const approval = approvals.find((a) => a.contextGraphId === graph && a.operationIri === operation);
+    if (!approval?.enabled) return `${operation} is not approved`;
+    if (!own(approval.executorAgentAddress)) return `${operation} runs as an identity that is not this node's`;
+    if (!approval.allowedCallerAgentAddresses.some((caller) => same(caller, terms.invokeAs))) return `${operation} does not let ${terms.invokeAs} call it`;
+    if (approval.sparqlRead) return `${operation} may read with SPARQL of its own`;
+    if (approval.assetCreation || approval.n8n || approval.localLlm) return `${operation} may create assets, or call n8n or the local model`;
+    if ((approval.executionLayer ?? 'wm') !== 'wm') return `${operation} keeps its execution records outside Working Memory`;
+    const program = approval.typescript;
+    if (!program) return `${operation} is not a TypeScript program`;
+    if (program.timeoutMs > terms.timeoutMs) return `${operation} may take ${program.timeoutMs} ms, more than the ${terms.timeoutMs} ms a call has`;
+    passed.push(approval);
+    const children: OperationChild[] = [];
+    for (const pin of program.children) {
+      const child = approvals.find((a) => a.contextGraphId === pin.contextGraphId && a.operationIri === pin.operationIri);
+      if (!child || child.program.programIri !== pin.programIri || programBindingDigest(child) !== pin.bindingDigest) {
+        return `${operation} calls ${pin.operationIri}, which is not approved as it pins`;
+      }
+      const gated = gate(pin.contextGraphId, pin.operationIri, [...ancestors, key]);
+      if (typeof gated === 'string') return gated;
+      children.push({ operationIri: pin.operationIri, programIri: child.program.programIri, sourceHash: child.program.sourceHash, grantsDigest: gated.grantsDigest });
+    }
+    const query = approval.query;
+    const grants: OperationGrants = {
+      ...(query ? { query: { selector: query.selector, queryIri: query.queryIri, definitionSha256: query.definitionSha256, outputSchemaSha256: query.outputSchemaSha256 } } : {}),
+      tools: [...(program.requiredTools ?? [])].sort(byCodePoints),
+      maxCalls: program.maxCalls,
+      maxConcurrency: program.maxConcurrency,
+      timeoutMs: program.timeoutMs,
+      children: children.sort((a, b) => byCodePoints(a.operationIri, b.operationIri) || byCodePoints(a.programIri, b.programIri)),
+    };
+    return { grants, grantsDigest: grantsDigestOf(grants) };
+  };
+  const gated = gate(terms.contextGraphId, terms.operationIri, []);
+  return typeof gated === 'string' ? { refused: gated } : { ...gated, approvals: passed };
+}
+
+/** The service id of what an operation the gate passed runs. */
+export function serviceIdOf(gated: GatedOperation, terms: Pick<OperationTerms, 'contextGraphId' | 'operationIri'>): string {
+  const { programIri, sourceHash } = gated.approvals[0]!.program;
+  return graphOperationServiceIdOf({ contextGraphId: terms.contextGraphId, operationIri: terms.operationIri, programIri, sourceHash, grantsDigest: gated.grantsDigest });
+}
+
+/**
+ * Why an operation the gate passed cannot be sold now, or `null`: a graph it reads that the node may not sell or its
+ * executor cannot read, or a saved query that is not the one approved or does not run on Verifiable Memory.
+ */
+async function unsellable(node: DKGAgent, approvals: readonly SemanticProgramBinding[]): Promise<string | null> {
+  for (const approval of approvals) {
+    const { contextGraphId: graph, executorAgentAddress: executor, operationIri, query } = approval;
+    if (!(await graphSellable(node, graph))) return `${graph} is not a graph this node may sell`;
+    for (const read of new Set([graph, approval.program.contextGraphId])) {
+      if (!(await node.canReadContextGraph(read, { callerAgentAddress: executor, allowSubscriptionFallback: false }))) {
+        return `${operationIri} runs as an identity that cannot read ${read}`;
+      }
+    }
+    if (!query) continue;
+    const rows = await readContextGraphQueryCatalogBindings(node, graph, {
+      callerAgentAddress: executor, priority: 'background', source: 'marketplace.call-service.catalog',
+    });
+    let item: QueryCatalogItem | undefined;
+    try {
+      item = findSavedQuery(decodeQueryCatalogBindings(rows, { contextGraphId: graph }), query.selector);
+      if (item) assertSemanticQueryDefinition([query], query.selector, item);
+    } catch {
+      item = undefined;
+    }
+    if (!item) return `${operationIri} may run a saved query that is not the one approved`;
+    if (item.view !== 'verifiable-memory') return `${operationIri} may run a saved query that does not run on Verifiable Memory`;
+  }
+  return null;
+}
+
+/** The approved program's name and description; why it cannot be sold when it is not the one approved. */
+async function programOf(node: DKGAgent, approval: SemanticProgramBinding): Promise<{ name?: string; description?: string } | string> {
+  const { contextGraphId, programIri, programLayer, sourceHash, authorAgentAddress } = approval.program;
+  let program;
+  try {
+    program = await loadStoredSemanticProgram(node, contextGraphId, programIri, programLayer, approval.executorAgentAddress);
+  } catch (err) {
+    if (err instanceof SemanticProgramError) return `its program cannot be read: ${err.code}`;
+    throw err;
+  }
+  const children = new Set(approval.typescript!.children.map((child) => child.programIri));
+  if (program.language !== 'typescript-v1' || sourceHashOf(program) !== sourceHash || !same(program.authorAgentAddress, authorAgentAddress)
+    || program.permittedPrograms.length !== children.size || program.permittedPrograms.some((iri) => !children.has(iri))) {
+    return 'its program is not the one approved';
+  }
+  return { ...(program.label ? { name: program.label } : {}), ...(program.description ? { description: program.description } : {}) };
+}
+
+/** A call's invocation id: a version-8 UUID from its request digest, so a repeated request is the same execution. */
+export function invocationIdOf(requestDigest: string): string {
+  const bytes = ethers.getBytes(ethers.keccak256(ethers.concat([ethers.toUtf8Bytes('dkg-call-invocation:'), requestDigest]))).slice(0, 16);
+  bytes[6] = (bytes[6]! & 0x0f) | 0x80;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = ethers.hexlify(bytes).slice(2);
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+/** A served call's outputs, from its execution record; `CallAnswerGone` when the record holds none. */
+function recordedOutputs(runtime: ConfiguredSemanticRuntimeService, contextGraphId: string, invocationId: string): string[] {
+  const executionIri = `urn:sr:execution:${invocationId}`;
+  const completed = runtime.store.execution(executionIri)?.status === 'completed';
+  const receipt = completed ? new ExecutionReceiptJournal(runtime.store, executionIri).terminal : undefined;
+  if (!receipt || receipt.contextGraphId !== contextGraphId) throw new CallAnswerGone('the call\'s execution record is gone');
+  return receipt.outputs;
+}
+
+/** A call service's backend for an approved operation of the node's Graph Computer (the module comment). */
+export function graphOperationBackend(node: DKGAgent, terms: OperationTerms, graphComputer: GraphComputerAccess, log?: (message: string) => void): CallBackend {
+  let refused: string | undefined;
+  const cannotSell = (why: string): null => {
+    if (why !== refused) log?.(`[marketplace] ${terms.operationIri} cannot be sold: ${why}`);
+    refused = why;
+    return null;
+  };
+  return {
+    async describe() {
+      const config = graphComputer.config();
+      if (!graphComputer.runtime() || !config) return cannotSell('the Graph Computer is off');
+      const gated = gateOperation(node, config.programBindings ?? [], terms);
+      if ('refused' in gated) return cannotSell(gated.refused);
+      const why = await unsellable(node, gated.approvals);
+      if (why) return cannotSell(why);
+      const approval = gated.approvals[0]!;
+      const program = await programOf(node, approval);
+      if (typeof program === 'string') return cannotSell(program);
+      refused = undefined;
+      return {
+        kind: 'graph-operation', contextGraphId: terms.contextGraphId, operationIri: terms.operationIri, programIri: approval.program.programIri,
+        sourceHash: approval.program.sourceHash, grants: gated.grants, grantsDigest: gated.grantsDigest,
+        name: program.name ?? terms.operationIri, ...(program.description ? { description: program.description } : {}),
+      };
+    },
+    async run(definition, inputs, _limits, call) {
+      const [runtime, config] = [graphComputer.runtime(), graphComputer.config()];
+      if (!runtime || !config) throw new Error('the Graph Computer is off');
+      const invocationId = invocationIdOf(call.requestDigest);
+      if (call.repeat) return recordedOutputs(runtime, terms.contextGraphId, invocationId);
+      // The approval as it is now, if it still runs what was sold: whatever else changed in it, the call runs that.
+      const gated = gateOperation(node, config.programBindings ?? [], terms);
+      if ('refused' in gated || serviceIdOf(gated, terms) !== callServiceIdOf(definition)) throw new Error('its approval no longer runs what was sold');
+      const approval = gated.approvals[0]!;
+      try {
+        const result = await invokeBoundSemanticProgram(node, runtime, terms.contextGraphId, terms.operationIri, invocationId, config, terms.invokeAs, {
+          inputs: inputs as unknown[], expectedBindingDigest: programBindingDigest(approval),
+        });
+        return result.outputs ?? [];
+      } catch (err) {
+        if (err instanceof SemanticProgramError && REFUSED_INPUTS.has(err.code)) throw new CallRefused('BadRequest', 'the operation failed on these inputs');
+        throw err;
+      }
+    },
+  };
+}

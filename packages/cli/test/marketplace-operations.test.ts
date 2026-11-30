@@ -1,0 +1,422 @@
+// SPDX-License-Identifier: Apache-2.0
+/**
+ * The daemon's operations sold per call: the gate on an approval and its
+ * children's, what an operation's service id names of its approval (what runs,
+ * not who runs it or may call it), and its backend against a stubbed Graph
+ * Computer: what it describes, a call run as the node's identity under an
+ * invocation id from the request digest, and a repeat answered from the
+ * execution record, running nothing.
+ */
+import { createHash } from 'node:crypto';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { buildQueryCatalogWrite, encodeQueryCatalogBindings } from '@origintrail-official/dkg-core';
+import { decodeQueryCatalogBindings, type QueryCatalogItem } from '@origintrail-official/dkg-core/query-catalog';
+import type { DKGAgent } from '@origintrail-official/dkg-agent';
+import type { SemanticProgramBinding, SemanticQueryOutputSchema, SemanticTypeScriptGrant } from '@origintrail-official/dkg-semantic-runtime';
+import {
+  CallAnswerGone,
+  CallRefused,
+  callServiceIdOf,
+  grantsDigestOf,
+  isCanonicalDefinition,
+  type CallDefinition,
+  type GraphOperationDefinition,
+} from '@origintrail-official/dkg-marketplace';
+import { SemanticProgramError, type ConfiguredSemanticRuntimeService } from '../src/semantic-runtime.js';
+import { programBindingDigest } from '../src/semantic-runtime-program-bindings.js';
+import { createSemanticQueryPin } from '../src/semantic-runtime-query-pins.js';
+import { gateOperation, graphOperationBackend, invocationIdOf, serviceIdOf, type OperationTerms } from '../src/daemon/marketplace-operations.js';
+
+const invoke = vi.hoisted(() => vi.fn());
+const loadProgram = vi.hoisted(() => vi.fn());
+vi.mock('../src/semantic-runtime.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/semantic-runtime.js')>()),
+  invokeBoundSemanticProgram: invoke,
+  loadStoredSemanticProgram: loadProgram,
+}));
+/** The stubbed Graph Computer's execution records: each execution's status, and its journal's receipt. */
+const records = vi.hoisted(() => ({
+  executions: new Map<string, { status: string }>(),
+  receipts: new Map<string, { contextGraphId: string; outputs: string[] }>(),
+}));
+vi.mock('@origintrail-official/dkg-semantic-runtime', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@origintrail-official/dkg-semantic-runtime')>()),
+  ExecutionReceiptJournal: class {
+    readonly terminal: { contextGraphId: string; outputs: string[] } | undefined;
+    constructor(_store: unknown, executionIri: string) {
+      this.terminal = records.receipts.get(executionIri);
+    }
+  },
+}));
+
+const CG = 'cg-sold';
+const SELF = '0x000000000000000000000000000000000000abcd';
+const OTHER_SELF = '0x000000000000000000000000000000000000abce';
+const SOVEREIGN = '0x000000000000000000000000000000000000abcf';
+const STRANGER = '0x0000000000000000000000000000000000000bad';
+const OP = 'urn:example:operation:hottest';
+const PROGRAM = 'urn:example:program:hottest:1';
+const SOURCE = 'export function run(line) { return line; }';
+const TERMS: OperationTerms = { contextGraphId: CG, operationIri: OP, invokeAs: SELF, timeoutMs: 30_000 };
+const DIGEST = `0x${'ab'.repeat(32)}`;
+const sha = (text: string) => createHash('sha256').update(text).digest('hex');
+const SCHEMA: SemanticQueryOutputSchema = {
+  type: 'object', additionalProperties: false, required: ['bindings'], properties: {
+    bindings: { type: 'array', maxItems: 10, items: { type: 'object', additionalProperties: false, required: ['d'], properties: { d: { type: 'string', maxLength: 256 } } } },
+  },
+};
+
+/** A saved query as the catalog writes it, and as it decodes it again. */
+function itemOf(over: { name?: string; view?: 'verifiable-memory' | 'working-memory' } = {}): QueryCatalogItem {
+  const { savedQuery } = buildQueryCatalogWrite({
+    contextGraphId: CG, name: over.name ?? 'Devices', sparql: 'SELECT ?d WHERE { ?d <urn:example:line> {{line}} }', subGraph: '__context_graph',
+    catalogSlug: 'devices', catalogName: 'Devices', rank: 1, catalogRank: 0, parameters: [{ name: 'line', type: 'iri' }],
+    view: (over.view ?? 'verifiable-memory') as 'verifiable-memory',
+  });
+  return decodeQueryCatalogBindings(encodeQueryCatalogBindings([savedQuery]), { contextGraphId: CG })[0]!;
+}
+const ITEM = itemOf();
+const pinOf = (item: QueryCatalogItem) => createSemanticQueryPin(item.queryIri, item, SCHEMA);
+
+/** An approval of `OP`: a TypeScript program run by the node's identity, which it lets call it, reading one saved query. */
+function approval(over: Partial<SemanticProgramBinding> = {}, typescript: Partial<SemanticTypeScriptGrant> = {}): SemanticProgramBinding {
+  const binding: SemanticProgramBinding = {
+    operationIri: OP, contextGraphId: CG, enabled: true, allowedCallerAgentAddresses: [SELF], executorAgentAddress: SELF,
+    program: { contextGraphId: CG, programIri: PROGRAM, programLayer: 'vm', authorAgentAddress: SELF, sourceHash: sha(SOURCE) },
+    query: pinOf(ITEM),
+    typescript: { children: [], requiredTools: ['urn:dkg:tool:query'], maxCalls: 16, maxConcurrency: 2, timeoutMs: 20_000, ...typescript },
+    ...over,
+  };
+  // An approval as the node keeps it holds no field that is not set.
+  for (const key of Object.keys(binding) as Array<keyof SemanticProgramBinding>) if (binding[key] === undefined) delete binding[key];
+  return binding;
+}
+
+/** The `n`th child operation: it reads nothing, and calls the ones given. */
+function childOf(n: number, children: SemanticProgramBinding[] = [], over: Partial<SemanticProgramBinding> = {}): SemanticProgramBinding {
+  return approval({
+    operationIri: `urn:example:operation:child-${n}`, query: undefined,
+    program: { contextGraphId: CG, programIri: `urn:example:program:child-${n}`, programLayer: 'vm', authorAgentAddress: SELF, sourceHash: sha(`child ${n}`) },
+    ...over,
+  }, { requiredTools: [], children: children.map(pinned) });
+}
+const pinned = (child: SemanticProgramBinding) =>
+  ({ contextGraphId: child.contextGraphId, operationIri: child.operationIri, programIri: child.program.programIri, bindingDigest: programBindingDigest(child) });
+const calling = (parent: SemanticProgramBinding, children: SemanticProgramBinding[]): SemanticProgramBinding =>
+  ({ ...parent, typescript: { ...parent.typescript!, children: children.map(pinned) } });
+
+const IDENTITIES = { getLocalAgentMode: (address: string) => ({ [SELF]: 'custodial', [OTHER_SELF]: 'custodial', [SOVEREIGN]: 'self-sovereign' })[address.toLowerCase()] };
+const gate = (approvals: SemanticProgramBinding[], terms: Partial<OperationTerms> = {}) => gateOperation(IDENTITIES, approvals, { ...TERMS, ...terms });
+function idOf(approvals: SemanticProgramBinding[]): string {
+  const gated = gate(approvals);
+  if ('refused' in gated) throw new Error(gated.refused);
+  return serviceIdOf(gated, TERMS);
+}
+
+describe('the gate', () => {
+  it('passes a TypeScript program the node runs and may call, reading through a saved query, and says what it runs', () => {
+    const root = approval();
+    const pin = root.query!;
+    const grants = {
+      query: { selector: pin.selector, queryIri: pin.queryIri, definitionSha256: pin.definitionSha256, outputSchemaSha256: pin.outputSchemaSha256 },
+      tools: ['urn:dkg:tool:query'], maxCalls: 16, maxConcurrency: 2, timeoutMs: 20_000, children: [],
+    };
+    expect(gate([root])).toEqual({ grants, grantsDigest: grantsDigestOf(grants), approvals: [root] });
+    expect('refused' in gate([approval({ executionLayer: 'wm' })])).toBe(false);
+    expect('refused' in gate([approval({}, { timeoutMs: TERMS.timeoutMs })])).toBe(false);
+  });
+
+  it.each([
+    ['invokeAs is not an identity of the node', [approval()], { invokeAs: STRANGER }, /is not an identity of this node/],
+    ['invokeAs is not one it holds the key of', [approval()], { invokeAs: SOVEREIGN }, /is not an identity of this node/],
+    ['it is not approved', [], {}, /is not approved/],
+    ['its approval is not in force', [approval({ enabled: false })], {}, /is not approved/],
+    ['its executor is not the node\'s', [approval({ executorAgentAddress: STRANGER })], {}, /runs as an identity that is not this node's/],
+    ['it does not let invokeAs call it', [approval({ allowedCallerAgentAddresses: [OTHER_SELF] })], {}, /does not let 0x0+abcd call it/],
+    ['it may read with SPARQL of its own', [approval({ sparqlRead: { toolIri: 'urn:example:tool:sparql' } as never })], {}, /SPARQL of its own/],
+    ['it may create assets', [approval({ assetCreation: { toolIri: 'urn:example:tool:create' } })], {}, /create assets/],
+    ['it may call n8n', [approval({ n8n: { toolIri: 'urn:dkg:tool:n8n' } as never })], {}, /n8n/],
+    ['it may call the local model', [approval({ localLlm: { toolIri: 'urn:dkg:tool:safe-llm', configurationSha256: 'aa'.repeat(32) } })], {}, /local model/],
+    ['its records are shared', [approval({ executionLayer: 'swm' })], {}, /outside Working Memory/],
+    ['its records are published', [approval({ executionLayer: 'vm' })], {}, /outside Working Memory/],
+    ['it is not a TypeScript program', [approval({ typescript: undefined })], {}, /not a TypeScript program/],
+    ['it may take longer than a call', [approval({}, { timeoutMs: 30_001 })], {}, /may take 30001 ms, more than the 30000 ms a call has/],
+  ])('refuses one when %s', (_why, approvals, terms, message) => {
+    const gated = gate(approvals as SemanticProgramBinding[], terms);
+    expect('refused' in gated && gated.refused).toMatch(message);
+  });
+
+  it('passes children that pass it in turn, each by what it runs, sorted', () => {
+    const grandchild = childOf(3);
+    const [first, second] = [childOf(1), childOf(2, [grandchild])];
+    const root = calling(approval(), [second, first]);
+    const gated = gate([root, first, second, grandchild]);
+    if ('refused' in gated) throw new Error(gated.refused);
+    const childGate = (child: SemanticProgramBinding, rest: SemanticProgramBinding[]) => {
+      const g = gateOperation(IDENTITIES, [child, ...rest], { ...TERMS, operationIri: child.operationIri });
+      if ('refused' in g) throw new Error(g.refused);
+      return g.grantsDigest;
+    };
+    expect(gated.grants.children).toEqual([
+      { operationIri: first.operationIri, programIri: first.program.programIri, sourceHash: first.program.sourceHash, grantsDigest: childGate(first, []) },
+      { operationIri: second.operationIri, programIri: second.program.programIri, sourceHash: second.program.sourceHash, grantsDigest: childGate(second, [grandchild]) },
+    ]);
+    expect(gated.approvals.map((a) => a.operationIri)).toEqual([OP, second.operationIri, grandchild.operationIri, first.operationIri]);
+  });
+
+  it('refuses one whose children are not approved as pinned, or do not pass it', () => {
+    const child = childOf(1);
+    const refusedWith = (approvals: SemanticProgramBinding[]) => {
+      const gated = gate(approvals);
+      return 'refused' in gated ? gated.refused : 'passed';
+    };
+    const root = calling(approval(), [child]);
+    expect(refusedWith([root])).toMatch(/calls urn:example:operation:child-1, which is not approved as it pins/);
+    expect(refusedWith([root, { ...child, authorizationRevision: 2 }])).toMatch(/not approved as it pins/);
+    const moved = { ...root, typescript: { ...root.typescript!, children: [{ ...pinned(child), programIri: 'urn:example:program:elsewhere' }] } };
+    expect(refusedWith([moved, child])).toMatch(/not approved as it pins/);
+    const reading = childOf(1, [], { sparqlRead: { toolIri: 'urn:example:tool:sparql' } as never });
+    expect(refusedWith([calling(approval(), [reading]), reading])).toMatch(/child-1 may read with SPARQL of its own/);
+    const notCalling = childOf(1, [], { allowedCallerAgentAddresses: [OTHER_SELF] });
+    expect(refusedWith([calling(approval(), [notCalling]), notCalling])).toMatch(/child-1 does not let/);
+  });
+
+  it('refuses children that nest over eight deep, as the Graph Computer runs them', () => {
+    // c1 calls c2, ..., c8 calls c9.
+    let chain: SemanticProgramBinding[] = [childOf(9)];
+    for (let n = 8; n >= 1; n--) chain = [childOf(n, [chain[0]!]), ...chain];
+    expect(gate([calling(approval(), [chain[0]!]), ...chain])).toMatchObject({ refused: 'its child operations nest over 8 deep' });
+    expect('refused' in gate([calling(approval(), [chain[2]!]), ...chain.slice(2)])).toBe(false);
+  });
+});
+
+describe("an operation's service id", () => {
+  it('stays when its executor, callers or revision change, its children\'s too, and with its lists in any order', () => {
+    const base = idOf([approval()]);
+    expect(idOf([approval({ executorAgentAddress: OTHER_SELF })])).toBe(base);
+    expect(idOf([approval({ allowedCallerAgentAddresses: [OTHER_SELF, SELF] })])).toBe(base);
+    expect(idOf([approval({ authorizationRevision: 7 })])).toBe(base);
+    expect(idOf([approval({}, { requiredTools: ['urn:dkg:tool:query', 'urn:example:tool:other'] })]))
+      .toBe(idOf([approval({}, { requiredTools: ['urn:example:tool:other', 'urn:dkg:tool:query'] })]));
+    const child = childOf(1);
+    const withChild = idOf([calling(approval(), [child]), child]);
+    // Re-approved to run as another identity, the child is pinned again by its new digest: what runs is the same.
+    const reapproved = { ...child, executorAgentAddress: OTHER_SELF, allowedCallerAgentAddresses: [SELF, OTHER_SELF], authorizationRevision: 3 };
+    expect(programBindingDigest(reapproved)).not.toBe(programBindingDigest(child));
+    expect(idOf([calling(approval(), [reapproved]), reapproved])).toBe(withChild);
+    const [one, two] = [childOf(1), childOf(2)];
+    expect(idOf([calling(approval(), [one, two]), one, two])).toBe(idOf([calling(approval(), [two, one]), one, two]));
+  });
+
+  it('changes with what runs: its source, a grant, a limit, or a child', () => {
+    const child = childOf(1);
+    const childSource = childOf(1, [], { program: { ...child.program, sourceHash: sha('another child source') } });
+    const childLimit = { ...child, typescript: { ...child.typescript!, maxCalls: 2 } };
+    const program = approval().program;
+    const ids = [
+      idOf([approval()]),
+      idOf([approval({ program: { ...program, sourceHash: sha('another source') } })]),
+      idOf([approval({ program: { ...program, programIri: 'urn:example:program:hottest:2' } })]),
+      idOf([approval({ query: pinOf(itemOf({ name: 'Other devices' })) })]),
+      idOf([approval({ query: undefined })]),
+      idOf([approval({}, { requiredTools: [] })]),
+      idOf([approval({}, { maxCalls: 17 })]),
+      idOf([approval({}, { maxConcurrency: 3 })]),
+      idOf([approval({}, { timeoutMs: 20_001 })]),
+      idOf([calling(approval(), [child]), child]),
+      idOf([calling(approval(), [childSource]), childSource]),
+      idOf([calling(approval(), [childLimit]), childLimit]),
+    ];
+    expect(new Set(ids).size).toBe(ids.length);
+  });
+});
+
+describe('a call\'s invocation id', () => {
+  it('is a version-8 UUID from its request digest, one per request', () => {
+    const id = invocationIdOf(DIGEST);
+    expect(id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    expect(invocationIdOf(DIGEST)).toBe(id);
+    expect(invocationIdOf(`0x${'cd'.repeat(32)}`)).not.toBe(id);
+  });
+});
+
+describe("an operation's backend", () => {
+  const store = { execution: (executionIri: string) => records.executions.get(executionIri) ?? null };
+  let runtime: ConfiguredSemanticRuntimeService | null;
+  let config: { programBindings: SemanticProgramBinding[] } | undefined;
+  let logs: string[];
+  const limits = () => ({ timeoutMs: 30_000, maxRows: 1_000, maxResultBytes: 1024 * 1024, signal: new AbortController().signal });
+  const program = (over: Record<string, unknown> = {}) => ({
+    contextGraphId: CG, programIri: PROGRAM, layer: 'vm', authorAgentAddress: SELF, language: 'typescript-v1', version: '1', source: SOURCE,
+    requiredTools: ['urn:dkg:tool:query'], permittedPrograms: [], label: 'Hottest device', description: 'Called with a line; gives its hottest device', ...over,
+  });
+
+  /** A node whose catalog holds `items` in Verifiable Memory, of a public graph its identities can read. */
+  function nodeWith(items: QueryCatalogItem[] = [ITEM], over: Record<string, unknown> = {}) {
+    return {
+      ...IDENTITIES,
+      getContextGraphOnChainPolicy: vi.fn(async () => ({ accessPolicy: 0 })),
+      getContextGraphOwner: vi.fn(async () => null),
+      getDefaultAgentAddress: vi.fn(() => SELF),
+      canReadContextGraph: vi.fn(async () => true),
+      query: vi.fn(async (_sparql: string, options: { view?: string }) => ({
+        bindings: options.view === 'verifiable-memory' ? encodeQueryCatalogBindings(items) : [],
+      })),
+      store: { query: vi.fn(async () => ({ type: 'bindings', bindings: [] })) },
+      ...over,
+    } as unknown as DKGAgent;
+  }
+  const backendOf = (node = nodeWith()) =>
+    graphOperationBackend(node, TERMS, { runtime: () => runtime, config: () => config as never }, (m) => logs.push(m));
+
+  /** A served call's execution record, as the Graph Computer keeps it: its journal's receipt, and its execution completed. */
+  function record(invocationId: string, outputs: string[], over: { graph?: string; completed?: boolean } = {}) {
+    const executionIri = `urn:sr:execution:${invocationId}`;
+    records.executions.set(executionIri, { status: over.completed === false ? 'active' : 'completed' });
+    records.receipts.set(executionIri, { contextGraphId: over.graph ?? CG, outputs });
+  }
+
+  beforeEach(() => {
+    records.executions.clear();
+    records.receipts.clear();
+    runtime = { store } as unknown as ConfiguredSemanticRuntimeService;
+    config = { programBindings: [approval()] };
+    logs = [];
+    invoke.mockReset();
+    loadProgram.mockReset();
+    loadProgram.mockResolvedValue(program());
+  });
+
+  async function described(): Promise<GraphOperationDefinition> {
+    const definition = await backendOf().describe();
+    if (definition?.kind !== 'graph-operation') throw new Error('not described');
+    return definition;
+  }
+
+  it('describes an operation that passes the gate: its program by its source hash, what it runs, its name and description', async () => {
+    const node = nodeWith();
+    const definition = await backendOf(node).describe() as GraphOperationDefinition;
+    const gated = gate([approval()]);
+    if ('refused' in gated) throw new Error(gated.refused);
+    expect(definition).toEqual({
+      kind: 'graph-operation', contextGraphId: CG, operationIri: OP, programIri: PROGRAM, sourceHash: sha(SOURCE), grants: gated.grants,
+      grantsDigest: gated.grantsDigest, name: 'Hottest device', description: 'Called with a line; gives its hottest device',
+    });
+    expect(isCanonicalDefinition(definition)).toBe(true);
+    expect(callServiceIdOf(definition)).toBe(serviceIdOf(gated, TERMS));
+    expect(loadProgram).toHaveBeenCalledWith(node, CG, PROGRAM, 'vm', SELF);
+    loadProgram.mockResolvedValue(program({ label: undefined, description: undefined }));
+    expect(await backendOf().describe()).toMatchObject({ name: OP });
+    expect('description' in (await backendOf().describe())!).toBe(false);
+  });
+
+  it.each([
+    ['the Graph Computer is off', () => { runtime = null; }, /the Graph Computer is off/],
+    ['it has no settings', () => { config = undefined; }, /the Graph Computer is off/],
+    ['the gate refuses it', () => { config = { programBindings: [approval({ sparqlRead: { toolIri: 'urn:x:y' } as never })] }; }, /SPARQL of its own/],
+    ['a graph it reads may not be sold', (o: Record<string, unknown>) => { o.getContextGraphOnChainPolicy = vi.fn(async () => ({ accessPolicy: 1 })); }, /cg-sold is not a graph this node may sell/],
+    ['its executor cannot read it', (o: Record<string, unknown>) => { o.canReadContextGraph = vi.fn(async () => false); }, /cannot read cg-sold/],
+    ['its saved query is gone', (o: Record<string, unknown>) => { o.items = []; }, /a saved query that is not the one approved/],
+    ['its saved query changed', (o: Record<string, unknown>) => { o.items = [{ ...ITEM, sparql: 'SELECT ?d WHERE { ?d ?p ?o }' }]; }, /not the one approved/],
+    ['its saved query runs on Working Memory', () => {
+      const wm = itemOf({ view: 'working-memory' });
+      config = { programBindings: [approval({ query: pinOf(wm) })] };
+      return { items: [wm] };
+    }, /does not run on Verifiable Memory/],
+    ['its program is another', () => { loadProgram.mockResolvedValue(program({ source: 'export function run() {}' })); }, /its program is not the one approved/],
+    ['its program has another author', () => { loadProgram.mockResolvedValue(program({ authorAgentAddress: STRANGER })); }, /not the one approved/],
+    ['its program calls other programs', () => { loadProgram.mockResolvedValue(program({ permittedPrograms: ['urn:example:program:other'] })); }, /not the one approved/],
+    ['its program is not TypeScript', () => { loadProgram.mockResolvedValue(program({ language: 'sexpr-v1' })); }, /not the one approved/],
+    ['its program cannot be found', () => { loadProgram.mockRejectedValue(new SemanticProgramError('PROGRAM_NOT_FOUND', 'Program not found', 404)); }, /cannot be read: PROGRAM_NOT_FOUND/],
+  ])('describes none when %s, and says why once', async (_why, change, message) => {
+    const over: Record<string, unknown> = {};
+    const items = (change(over) as { items?: QueryCatalogItem[] } | undefined)?.items ?? (over.items as QueryCatalogItem[] | undefined);
+    delete over.items;
+    const backend = backendOf(nodeWith(items ?? [ITEM], over));
+    expect(await backend.describe()).toBeNull();
+    expect(await backend.describe()).toBeNull();
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toMatch(message);
+  });
+
+  it('says again why it cannot be sold once it could be in between', async () => {
+    const backend = backendOf();
+    runtime = null;
+    await backend.describe();
+    runtime = { store } as unknown as ConfiguredSemanticRuntimeService;
+    expect(await backend.describe()).not.toBeNull();
+    runtime = null;
+    await backend.describe();
+    expect(logs).toHaveLength(2);
+  });
+
+  it('throws when a read fails, so the seller keeps what it read last', async () => {
+    loadProgram.mockRejectedValue(new Error('the store is busy'));
+    await expect(backendOf().describe()).rejects.toThrow('the store is busy');
+  });
+
+  it('runs a call as the node\'s identity, its invocation id from the request digest, pinned to the approval as it is', async () => {
+    const definition = await described();
+    invoke.mockResolvedValue({ outputs: ['{"device":"urn:example:device:001"}'] });
+    const inputs = ['urn:example:line:A'];
+    expect(await backendOf().run(definition, inputs, limits(), { requestDigest: DIGEST, repeat: false })).toEqual(['{"device":"urn:example:device:001"}']);
+    expect(invoke).toHaveBeenCalledWith(expect.anything(), runtime, CG, OP, invocationIdOf(DIGEST), config, SELF, {
+      inputs, expectedBindingDigest: programBindingDigest(approval()),
+    });
+    // Re-approved with nothing that runs changed: the call runs that approval.
+    const reapproved = approval({ authorizationRevision: 2, allowedCallerAgentAddresses: [SELF, OTHER_SELF] });
+    config = { programBindings: [reapproved] };
+    invoke.mockResolvedValue({});
+    expect(await backendOf().run(definition, [], limits(), { requestDigest: DIGEST, repeat: false })).toEqual([]);
+    expect(invoke.mock.calls[1]![7]).toEqual({ inputs: [], expectedBindingDigest: programBindingDigest(reapproved) });
+  });
+
+  it.each([
+    ['runs something else', () => { config = { programBindings: [approval({}, { maxCalls: 99 })] }; }],
+    ['no longer passes the gate', () => { config = { programBindings: [approval({ enabled: false })] }; }],
+  ])('runs nothing once its approval %s', async (_why, change) => {
+    const definition = await described();
+    change();
+    await expect(backendOf().run(definition, [], limits(), { requestDigest: DIGEST, repeat: false })).rejects.toThrow(/no longer runs what was sold/);
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it('runs nothing while the Graph Computer is off', async () => {
+    const definition = await described();
+    runtime = null;
+    await expect(backendOf().run(definition, [], limits(), { requestDigest: DIGEST, repeat: false })).rejects.toThrow(/off/);
+    await expect(backendOf().run(definition, [], limits(), { requestDigest: DIGEST, repeat: true })).rejects.toThrow(/off/);
+  });
+
+  it('refuses as asked what the program fails on, saying nothing of how, and passes other failures on', async () => {
+    const definition = await described();
+    const run = () => backendOf().run(definition, ['x'], limits(), { requestDigest: DIGEST, repeat: false });
+    invoke.mockRejectedValue(new SemanticProgramError('TYPESCRIPT_EXECUTION_FAILED', 'private row: 42', 422));
+    const refused = await run().catch((err: unknown) => err);
+    expect(refused).toBeInstanceOf(CallRefused);
+    expect(refused).toMatchObject({ code: 'BadRequest', message: 'the operation failed on these inputs' });
+    invoke.mockRejectedValue(new SemanticProgramError('INVALID_PROGRAM_INPUTS', 'inputs', 400));
+    await expect(run()).rejects.toBeInstanceOf(CallRefused);
+    const changed = new SemanticProgramError('PROGRAM_BINDING_CHANGED', 'changed', 409);
+    invoke.mockRejectedValue(changed);
+    await expect(run()).rejects.toBe(changed);
+  });
+
+  it('answers a repeat from the call\'s execution record, and runs nothing', async () => {
+    const definition = await described();
+    record(invocationIdOf(DIGEST), ['{"device":"urn:example:device:001"}']);
+    expect(await backendOf().run(definition, ['x'], limits(), { requestDigest: DIGEST, repeat: true })).toEqual(['{"device":"urn:example:device:001"}']);
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['there is none', () => undefined],
+    ['its execution did not complete', () => record(invocationIdOf(DIGEST), ['{}'], { completed: false })],
+    ['it is of another graph', () => record(invocationIdOf(DIGEST), ['{}'], { graph: 'cg-other' })],
+  ])('says a repeat\'s answer is gone when its record %s', async (_why, setUpRecord) => {
+    const definition: CallDefinition = await described();
+    setUpRecord();
+    await expect(backendOf().run(definition, [], limits(), { requestDigest: DIGEST, repeat: true })).rejects.toBeInstanceOf(CallAnswerGone);
+    expect(invoke).not.toHaveBeenCalled();
+  });
+});
