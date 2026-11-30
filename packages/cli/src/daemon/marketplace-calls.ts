@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/**
+ * The daemon's call services (OT-RFC-27): saved queries of the node's query
+ * catalogs, each sold per call (the marketplace package's calls.ts), run by
+ * the node on the graph's Verifiable Memory.
+ *
+ * - **What can be sold.** A saved query whose IRI its fields compute to, a
+ *   SELECT, run on Verifiable Memory, of a graph that the chain says is
+ *   public, or that is private and curated by the node's own default
+ *   identity. A graph whose access the chain does not say is not sold.
+ * - **Pinned.** The catalog is read when the seller loads and at each tick
+ *   (`describe`); a call runs the definition read then, whatever the catalog
+ *   holds meanwhile.
+ * - **A call** runs the query with the buyer's values, rendered by type, as
+ *   the node itself, on the graph's (and its subgraph's) Verifiable Memory
+ *   alone: the engine's view admits no Working or Shared Working Memory, no
+ *   private partition and no other graph, and a `GRAPH` naming one is
+ *   refused. A read the graph's access refuses is an error, never an empty
+ *   answer that would be signed and billed.
+ */
+import type { DKGAgent } from '@origintrail-official/dkg-agent';
+import { analyzeSparqlOperation } from '@origintrail-official/dkg-core';
+import { decodeQueryCatalogBindings, prepareQueryCatalogExecution, type QueryCatalogItem } from '@origintrail-official/dkg-core/query-catalog';
+import { CallRefused, isCanonicalDefinition, type CallBackend, type CallDefinition } from '@origintrail-official/dkg-marketplace';
+import { readContextGraphQueryCatalogBindings } from './query-catalog-service.js';
+
+/** A saved query a call service sells: its graph and its IRI. */
+export interface CatalogQueryTerms {
+  contextGraphId: string;
+  query: string;
+}
+
+/** A saved query, as the catalog decodes it, as what a call service sells; `null` for one run on another view. */
+export function callDefinitionOfItem(contextGraphId: string, item: QueryCatalogItem): CallDefinition | null {
+  if (item.view !== undefined && item.view !== 'verifiable-memory') return null;
+  return {
+    kind: 'catalog-query', contextGraphId, queryIri: item.queryIri, subGraph: item.subGraph, catalogSlug: item.catalogSlug, name: item.name,
+    ...(item.description !== undefined ? { description: item.description } : {}), sparql: item.sparql,
+    ...(item.resultColumn !== undefined ? { resultColumn: item.resultColumn } : {}), rank: item.rank, parameters: item.parameters,
+    ...(item.view !== undefined ? { view: 'verifiable-memory' as const } : {}),
+  };
+}
+
+/** Whether a saved query's SPARQL is a SELECT: its placeholders, which stand for terms, read as terms. */
+export function isSelectTemplate(sparql: string): boolean {
+  const operation = analyzeSparqlOperation(sparql.replace(/\{\{[A-Za-z][A-Za-z0-9_]*\}\}/g, (placeholder) => '0'.repeat(placeholder.length))).operation;
+  return operation.kind === 'read' && operation.form === 'SELECT';
+}
+
+/** The node's own address, from an owner's DID or address, lowercased. */
+const addressOf = (owner: string) => (owner.startsWith('did:dkg:agent:') ? owner.slice('did:dkg:agent:'.length) : owner).toLowerCase();
+
+/** Whether the node may sell queries of a graph: a public one, or a private one its own default identity curates. */
+export async function graphSellable(node: DKGAgent, contextGraphId: string): Promise<boolean> {
+  const { accessPolicy } = await node.getContextGraphOnChainPolicy(contextGraphId);
+  if (accessPolicy === 0) return true;
+  if (accessPolicy !== 1) return false;
+  const [owner, self] = [await node.getContextGraphOwner(contextGraphId), node.getDefaultAgentAddress()];
+  return owner !== null && self !== undefined && addressOf(owner) === self.toLowerCase();
+}
+
+/** A call service's backend for a saved query of the node's catalog (the module comment). */
+export function catalogQueryBackend(node: DKGAgent, terms: CatalogQueryTerms): CallBackend {
+  return {
+    async describe() {
+      if (!(await graphSellable(node, terms.contextGraphId))) return null;
+      const rows = await readContextGraphQueryCatalogBindings(node, terms.contextGraphId, {
+        callerAgentAddress: node.getDefaultAgentAddress(), priority: 'background', source: 'marketplace.call-service.catalog',
+      });
+      const item = decodeQueryCatalogBindings(rows, { contextGraphId: terms.contextGraphId }).find((i) => i.queryIri === terms.query);
+      const definition = item ? callDefinitionOfItem(terms.contextGraphId, item) : null;
+      return definition && isCanonicalDefinition(definition) && isSelectTemplate(definition.sparql) ? definition : null;
+    },
+    async run(definition, inputs, limits) {
+      const execution = prepareQueryCatalogExecution(definition, inputs);
+      const self = node.getDefaultAgentAddress();
+      let result;
+      try {
+        result = await node.query(execution.sparql, {
+          contextGraphId: definition.contextGraphId,
+          ...(execution.subGraphName ? { subGraphName: execution.subGraphName } : {}),
+          view: 'verifiable-memory',
+          semantics: 'per-asset',
+          accessDenied: 'error',
+          ...(self ? { callerAgentAddress: self } : {}),
+          maxResponseBytes: limits.maxResultBytes,
+          priority: 'background',
+          source: 'marketplace.call-service',
+          signal: limits.signal,
+        });
+      } catch (err) {
+        if ((err as { code?: unknown }).code === 'STORE_RESPONSE_TOO_LARGE') {
+          throw new CallRefused('ResultTooLarge', 'the output is over the bytes the service allows');
+        }
+        throw err;
+      }
+      return { bindings: result.bindings };
+    },
+  };
+}

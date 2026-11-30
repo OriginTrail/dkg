@@ -25,6 +25,8 @@ import {
   Gateway,
   PEER_LIMITS,
   Router,
+  callServiceOffersFromBindings,
+  callServiceOffersQuery,
   decodeMessage,
   encodeMessage,
   serviceOffersFromBindings,
@@ -137,9 +139,13 @@ export async function startMarketplaceGateway(options: MarketplaceGatewayOptions
   const offers = async () => contextGraphId
     ? serviceOffersFromBindings((await agent.query(serviceOffersQuery(), { contextGraphId, view: 'verifiable-memory' })).bindings as Record<string, unknown>[])
     : [];
+  const callOffers = async () => contextGraphId
+    ? callServiceOffersFromBindings((await agent.query(callServiceOffersQuery(), { contextGraphId, view: 'verifiable-memory' })).bindings as Record<string, unknown>[])
+    : [];
   const router = new Router({
     chain: buyer.chain,
     offers,
+    callOffers,
     // The router reads the answer as a quote.
     quote: async (peerId, services) => decodeMessage(await agent.sendMarketplaceMessage(peerId, 'quote', encodeMessage({ services }), {
       timeoutMs: PEER_LIMITS.quoteTimeoutMs, maxReadBytes: PEER_LIMITS.quoteResponseBytes,

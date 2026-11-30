@@ -6,7 +6,8 @@
  * answers `quote` and `serve` over the messenger, and its job checks the Core
  * Node gate, keeps its offers, signed and naming the node's peer id, in the
  * Marketplace Context Graph's Verifiable Memory, one Knowledge Asset per
- * service, and lands its receipts. Offers are published once the graph admits
+ * service, and lands its receipts. It sells models, and saved queries of the
+ * node's query catalogs per call (marketplace-calls.ts). Offers are published once the graph admits
  * the node, and at once when it does. A setting it cannot use, or seller
  * files it cannot read, leave selling off, logged, and the boot goes on. Each
  * `serve` names the peer that sent it, as its connection authenticated it: a
@@ -26,6 +27,7 @@ import {
   resolveSellerConfig,
   type MarketplaceConfig,
 } from '@origintrail-official/dkg-marketplace';
+import { catalogQueryBackend } from './marketplace-calls.js';
 import { offerAssetsIn, subscribeWhenAdmitted } from './marketplace-context-graph.js';
 
 const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
@@ -79,12 +81,18 @@ export async function startMarketplaceSeller(options: MarketplaceSellerOptions):
     log(`[marketplace] ${messageOf(err)}: selling stays off`);
     return undefined;
   }
+  // Each call service runs its saved query through the node; its offers are kept even when none is named, to withdraw them.
+  const calls = resolved.calls.map((c) => ({
+    serviceId: c.serviceId, pricePerUnit: c.pricePerUnit, capacity: c.capacity, timeoutMs: c.timeoutMs, maxRows: c.maxRows,
+    maxResultBytes: c.maxResultBytes, backend: catalogQueryBackend(agent, { contextGraphId: c.contextGraphId, query: c.query }),
+  }));
   const contextGraphId = resolved.contextGraphId;
   let admitted = false;
   const seller = new Seller({
     chain,
     dir: join(dataDir, 'marketplace'),
     services,
+    calls,
     signer,
     peerId: agent.peerId,
     stopServingSeconds: resolved.stopServingSeconds,
@@ -117,10 +125,10 @@ export async function startMarketplaceSeller(options: MarketplaceSellerOptions):
     log,
     onAdmitted: () => {
       admitted = true;
-      seller.offers?.poke(true);
+      seller.pokeOffers();
     },
   }) : undefined;
-  log(`[marketplace] selling ${services.length} service(s); receipts signed by ${signer}`);
+  log(`[marketplace] selling ${services.length} service(s) and ${calls.length} call service(s); receipts signed by ${signer}`);
   return {
     seller,
     async stop() {
