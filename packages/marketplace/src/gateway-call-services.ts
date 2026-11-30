@@ -2,9 +2,10 @@
 
 /**
  * The gateway's call services (OT-RFC-27, calls.ts), beside its chat
- * completions: `GET /api/marketplace/v1/calls`, the call services this
- * epoch's subscription funds and what their offers say of them, and
- * `POST /api/marketplace/v1/calls/run`, one call, as `{ service, inputs }`.
+ * completions: `GET /api/marketplace/v1/calls`, the call services offered
+ * this epoch and those its subscription funds, each with what its offers say
+ * of it and whether it is funded, and `POST /api/marketplace/v1/calls/run`,
+ * one call, as `{ service, inputs }`.
  *
  * `service` is the call service's id, or the IRI it sells (a saved query's).
  * A call goes through the gateway's flow (gateway.ts) as its shape makes it:
@@ -36,10 +37,10 @@ import { WireError, callResponseFromWire } from './wire.js';
 const fail = (status: number, code: string, message: string, more: Record<string, unknown> = {}): GatewayAnswer =>
   ({ status, body: { error: { code, message, type: 'marketplace' }, ...more } });
 
-/** What a call service's offers say of it: what it sells, and its price range among its sellers. */
-function serviceOf(serviceId: string, offers: readonly CallOffer[]) {
+/** What a call service's offers say of it: what it sells, its price range among its sellers, and whether it is funded. */
+function serviceOf(serviceId: string, offers: readonly CallOffer[], funded: boolean) {
   const own = offers.filter((o) => o.serviceId === serviceId).sort((a, b) => (a.pricePerUnit < b.pricePerUnit ? -1 : a.pricePerUnit > b.pricePerUnit ? 1 : 0));
-  if (own.length === 0) return { service_id: serviceId, sellers: 0 };
+  if (own.length === 0) return { service_id: serviceId, sellers: 0, funded };
   const { definition } = own[0]!;
   return {
     id: callTargetOf(definition),
@@ -53,18 +54,23 @@ function serviceOf(serviceId: string, offers: readonly CallOffer[]) {
     sellers: own.length,
     ...amount('priceMin', own[0]!.pricePerUnit),
     ...amount('priceMax', own[own.length - 1]!.pricePerUnit),
+    funded,
   };
 }
 
-/** The call services this epoch's subscription funds (`GET /api/marketplace/v1/calls`): its query-class budgets. */
+/**
+ * The call services (`GET /api/marketplace/v1/calls`): those offered this epoch, and those its subscription funds
+ * that nobody offers now, by service id. A call service is funded by a query-class budget of this epoch's subscription.
+ */
 export async function callServicesView(gateway: Gateway): Promise<GatewayAnswer> {
   const chain = gateway.chain;
   const { epoch } = await chain.getEpochTimes();
   const id = subscriptionIdOf(gateway.buyerWallet, epoch);
   const budgets = (await chain.subscriptionExists(id)) ? await chain.getBudgets(id) : [];
-  const funded = budgets.filter((b) => b.serviceClass === SERVICE_CLASS_QUERY);
-  const offers = funded.length > 0 ? await gateway.router.callOffersOf([epoch]) : [];
-  return { status: 200, body: { object: 'list', data: funded.map((b) => serviceOf(b.serviceId.toLowerCase(), offers)) } };
+  const funded = new Set(budgets.filter((b) => b.serviceClass === SERVICE_CLASS_QUERY).map((b) => b.serviceId.toLowerCase()));
+  const offers = await gateway.router.callOffersOf([epoch]);
+  const ids = [...new Set([...offers.map((o) => o.serviceId), ...funded])].sort();
+  return { status: 200, body: { object: 'list', data: ids.map((serviceId) => serviceOf(serviceId, offers, funded.has(serviceId))) } };
 }
 
 /** One call to a call service (`POST /api/marketplace/v1/calls/run`): the module comment. */

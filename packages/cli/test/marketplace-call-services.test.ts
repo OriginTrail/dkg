@@ -224,7 +224,7 @@ describe("the gateway's routes for call services", () => {
 
   it('list the call services the subscription funds, and run a call', async () => {
     expect(await call('GET', '/api/marketplace/v1/calls')).toEqual({
-      status: 200, body: { object: 'list', data: [{ service_id: `0x${'aa'.repeat(32)}`, sellers: 0 }] },
+      status: 200, body: { object: 'list', data: [{ service_id: `0x${'aa'.repeat(32)}`, sellers: 0, funded: true }] },
     });
     const run = await call('POST', '/api/marketplace/v1/calls/run', { service: `0x${'aa'.repeat(32)}`, inputs: {} });
     expect(run).toMatchObject({ status: 404, body: { error: { code: 'unknown_service' } } });

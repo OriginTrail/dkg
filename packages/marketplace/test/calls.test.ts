@@ -80,7 +80,7 @@ describe('a definition', () => {
   it('is written as RFC 8785 JSON, which reads back as the same definition with the same digest', () => {
     const text = callDefinitionText(DEFINITION);
     expect(JSON.parse(text)).toEqual(JSON.parse(JSON.stringify(DEFINITION)));
-    expect(Object.keys(JSON.parse(text))).toEqual([...Object.keys(JSON.parse(text))].sort());
+    expect(Object.keys(JSON.parse(text))).toEqual(Object.keys(JSON.parse(text)).sort());
     const read = callDefinitionFrom(JSON.parse(text));
     expect(read).toEqual(DEFINITION);
     expect(definitionDigestOf(read)).toBe(definitionDigestOf(DEFINITION));

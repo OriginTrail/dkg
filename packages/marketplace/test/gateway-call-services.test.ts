@@ -136,27 +136,25 @@ afterEach(async () => {
   await rm(dir, { recursive: true, force: true });
 });
 
-describe('what the subscription funds', () => {
-  it('lists its call services as their offers say, apart from its models', async () => {
+describe('the call services listed', () => {
+  const offered = (funded: boolean) => ({
+    id: DEFINITION.queryIri, object: 'call_service', service_id: CALL, kind: 'catalog-query', name: DEFINITION.name, description: DEFINITION.description,
+    contextGraphId: DEFINITION.contextGraphId, parameters: DEFINITION.parameters, sellers: 1, priceMin: '50', priceMinTrac: expect.any(String),
+    priceMax: '50', priceMaxTrac: expect.any(String), funded,
+  });
+
+  it('are those offered and those funded, as their offers say, apart from the models', async () => {
     await setUp();
     const listed = body(await callServicesView(gateway));
     expect(listed.object).toBe('list');
-    expect(listed.data).toEqual(expect.arrayContaining([
-      {
-        id: DEFINITION.queryIri, object: 'call_service', service_id: CALL, kind: 'catalog-query', name: DEFINITION.name, description: DEFINITION.description,
-        contextGraphId: DEFINITION.contextGraphId, parameters: DEFINITION.parameters, sellers: 1, priceMin: '50', priceMinTrac: expect.any(String),
-        priceMax: '50', priceMaxTrac: expect.any(String),
-      },
-      { service_id: UNOFFERED, sellers: 0 },
-    ]));
-    expect(listed.data).toHaveLength(2);
+    expect(listed.data).toEqual([offered(true), { service_id: UNOFFERED, sellers: 0, funded: true }].sort((a, b) => a.service_id.localeCompare(b.service_id)));
     expect(body(await gateway.models()).data.map((m: { service_id: string }) => m.service_id)).toEqual([MODEL_SERVICE]);
   });
 
-  it('lists none without a subscription', async () => {
+  it('are those offered, none funded, without a subscription', async () => {
     await setUp();
     vi.spyOn(chain, 'subscriptionExists').mockResolvedValue(false);
-    expect(body(await callServicesView(gateway)).data).toEqual([]);
+    expect(body(await callServicesView(gateway)).data).toEqual([offered(false)]);
   });
 
   it('gives the price range of its sellers, cheapest first, and a description only when its definition has one', async () => {
@@ -172,7 +170,7 @@ describe('what the subscription funds', () => {
       router: { callOffersOf: async () => [offer(1n, 70n), offer(2n, 40n), offer(3n, 40n), offer(4n, 90n)] },
     } as unknown as Gateway;
     const [listed] = body(await callServicesView(stub)).data;
-    expect(listed).toMatchObject({ sellers: 4, priceMin: '40', priceMax: '90' });
+    expect(listed).toMatchObject({ sellers: 4, priceMin: '40', priceMax: '90', funded: true });
     expect('description' in listed).toBe(false);
   });
 });
@@ -225,7 +223,10 @@ describe('a call through the gateway', () => {
     const answer = await run({ service: CALL, inputs: INPUTS });
     expect([answer.status, body(answer).error.code]).toEqual([400, 'wrong_service_class']);
     expect(body(answer).error.message).toMatch(/chat\/completions/);
-    expect(body(await callServicesView(gateway)).data).toEqual([{ service_id: UNOFFERED, sellers: 0 }]);
+    // Offered, but funded as a model's budget: not funded as a call service.
+    const listed = body(await callServicesView(gateway)).data;
+    expect(listed.map((s: { service_id: string; funded: boolean }) => [s.service_id, s.funded]).sort())
+      .toEqual([[CALL, false], [UNOFFERED, true]].sort());
   });
 
   it("passes on the seller's refusal, and refuses a receipt that commits to another output or one not of its kind", async () => {
