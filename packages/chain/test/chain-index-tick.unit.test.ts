@@ -902,9 +902,13 @@ describe('independent family filter generations', () => {
     expect(rig.requests.at(-1)?.fromBlock).toBe(96);
   });
 
-  it('restarts only a family whose addresses changed', async () => {
+  it.each([false, true])('restarts only a family whose addresses changed (legacy=%s)', async legacy => {
     const { store, decoderRegistry, index } = await prepared();
     const before = (await store.load(SCOPE))!;
+    if (legacy) await store.commit(SCOPE, before.cursor.revision, {
+      cursor: { ...before.cursor, topicSetVersion: chainEventLogTopicSetVersion(decoderRegistry.topicSet()) },
+      rows: [], coverage: [],
+    });
     decoderRegistry.registerContextGraphAuthority(ROTATED_STORAGE, storageInterface);
     await index.runOnce(signal());
     const after = (await store.load(SCOPE))!;
@@ -913,9 +917,13 @@ describe('independent family filter generations', () => {
     expect(authorityCoverage(after.coverage, ROTATED_STORAGE)?.coveredFromBlock).toBe(96);
   });
 
-  it('restarts only a family whose event signature changed', async () => {
-    const { store, rig, index } = await prepared();
+  it.each([false, true])('restarts only a family whose event signature changed (legacy=%s)', async legacy => {
+    const { store, rig, index, decoderRegistry } = await prepared();
     const before = (await store.load(SCOPE))!;
+    if (legacy) await store.commit(SCOPE, before.cursor.revision, {
+      cursor: { ...before.cursor, topicSetVersion: chainEventLogTopicSetVersion(decoderRegistry.topicSet()) },
+      rows: [], coverage: [],
+    });
     const changedInterface = new ethers.Interface(storageInterface.fragments.map(fragment =>
       fragment.format('full').replace('event ContextGraphCreated(', 'event ContextGraphCreated(bytes32 extra, ')));
     const changed = new ChainEventDecoderRegistry().registerHub(HUB, hubInterface)
