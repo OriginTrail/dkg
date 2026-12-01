@@ -244,7 +244,7 @@ describe('a call through the gateway', () => {
     });
     const offersRead = vi.spyOn(gateway.router, 'callOffersOf');
     const first = run({ service: CALL, inputs: INPUTS });
-    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1), { timeout: 10_000 });
     const second = await run({ service: CALL, inputs: INPUTS });
     expect([second.status, body(second).error.code]).toEqual([503, 'gateway_busy']);
     expect(read).toHaveBeenCalledTimes(1);

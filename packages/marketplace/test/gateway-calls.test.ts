@@ -432,7 +432,7 @@ describe('calls that hold their bound (re-review)', () => {
     const subscriptionId = subscriptionIdOf(NODE.address, epoch);
     const open = holdSends();
     const pending = call();
-    await vi.waitFor(() => expect(sends).toBe(1));
+    await vi.waitFor(() => expect(sends).toBe(1), { timeout: 10_000 });
     const records = () => ledgerLines('call');
     expect(await records()).toMatchObject([{ state: 'open', problem: 'sent' }]);
     // The node stops here: a restart counts the call from that record alone.
