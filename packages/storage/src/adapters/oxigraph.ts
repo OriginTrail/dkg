@@ -7,10 +7,9 @@ import { NON_EMPTY_NAMED_GRAPH_ENUMERATION_QUERY } from './graph-enumeration-que
 import { assertGraphCatalogWithinInternalLimit } from '../graph-catalog-internal-limit.js';
 import { withheldGraphQueryDataset } from './withheld-graph-dataset.js';
 import { existsSync, renameSync } from 'node:fs';
-import { mkdir, open, rename } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { OxigraphSnapshotWriter } from './oxigraph-snapshot-writer.js';
 import { guardEngineForEmbeddedStore } from './oxigraph-engine-guard.js';
-import { loadOxigraphSnapshot, OxigraphSnapshotReadError, serializeOxigraphSnapshot } from './oxigraph-snapshot.js';
+import { loadOxigraphSnapshot, OxigraphSnapshotReadError } from './oxigraph-snapshot.js';
 import { OxigraphStoreReadOnlyError, type OxigraphStoreOptions } from './oxigraph-read-only.js';
 import type {
   TripleStore,
@@ -72,9 +71,6 @@ type OxStore = InstanceType<typeof oxigraph.Store>;
 type OxTerm = oxigraph.Term;
 type OxQuad = oxigraph.Quad;
 
-/** How long after a write the store waits before it writes its snapshot, by default. */
-const DEFAULT_FLUSH_DELAY_MS = 50;
-
 export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
   readonly atomicSparqlModify = true as const;
   readonly writeRevisionCoverage = 'all-writers' as const;
@@ -88,6 +84,7 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
   private store: OxStore;
   private persistPath: string | undefined;
   private readonly readOnly: boolean;
+  private readonly snapshots?: OxigraphSnapshotWriter;
   // #1609: per-graph write generations, bumped on every local mutation (the
   // same choke points the sparql-http adapter pairs with its listGraphs-cache
   // invalidation). Feeds the chain-reconcile negative memo via
@@ -107,10 +104,9 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
     this.store = new oxigraph.Store();
     this.persistPath = persistPath;
     this.readOnly = options.readOnly === true;
-    this.flushDelayMs = typeof options.flushDelayMs === 'number' && Number.isFinite(options.flushDelayMs) && options.flushDelayMs >= 0
-      ? Math.floor(options.flushDelayMs) : DEFAULT_FLUSH_DELAY_MS;
     if (persistPath) {
       this.hydrateSync(persistPath);
+      if (!this.readOnly) this.snapshots = new OxigraphSnapshotWriter(persistPath, () => this.store.match(), options.flushDelayMs);
     }
   }
 
@@ -174,10 +170,6 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
     }
   }
 
-  private flushTimer: ReturnType<typeof setTimeout> | null = null;
-  private flushing = false;
-  private readonly flushDelayMs: number;
-
   /** The native store for a write. A read-only store refuses before anything changes. */
   private get writable(): OxStore {
     if (this.readOnly) throw new OxigraphStoreReadOnlyError(this.persistPath);
@@ -185,106 +177,7 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
   }
 
   private scheduleFlush(): void {
-    if (!this.persistPath || this.flushTimer || this.readOnly) return;
-    this.flushTimer = setTimeout(() => {
-      this.flushTimer = null;
-      // Background flush has no caller to receive errors; log them.
-      // Explicit `flush()`/`close()` callers DO `await` flushNow() and
-      // get the original throw, which is what we want for shutdown
-      // durability — see flushNow()'s docstring.
-      this.flushNow().catch((err) => {
-        // eslint-disable-next-line no-console
-        console.error(
-          `[OxigraphStore] background flush failed for ${this.persistPath}: ${(err as Error).message}. ` +
-            `Next flush will retry; explicit flush() / close() will surface the error.`,
-        );
-      });
-    }, this.flushDelayMs);
-  }
-
-  /**
-   * Dump the in-memory store to disk atomically + durably.
-   *
-   * Sequence:
-   *   1. Write the full N-Quads dump to a sibling tmp file.
-   *   2. fsync the tmp file so the bytes are on stable storage.
-   *   3. Atomic rename(tmp -> persistPath) — POSIX guarantees atomicity, so
-   *      a crash mid-step leaves the old persistPath intact.
-   *   4. fsync the containing directory so the rename itself is durable.
-   *
-   * Previously a single `writeFile(persistPath, dump)` left the store
-   * vulnerable to torn writes on SIGKILL (the file would be partially
-   * rewritten, then hydrateSync would fail-then-swallow on next start).
-   * This is the proximate fix for the catastrophic data-loss mode. See the
-   * current contract in packages/storage/README.md#oxigraph-persistence-contract.
-   *
-   * Error model: this method THROWS on any write/fsync/rename failure
-   * (ENOSPC, EACCES, EROFS, EXDEV, …). The background debounced flush
-   * (via `scheduleFlush`) catches and logs — there's no caller to
-   * propagate to. Explicit `flush()` and `close()` `await` this method
-   * directly, so their callers (e.g. `DKGAgent.stop()`) receive the
-   * error and can fail the shutdown loudly instead of reporting
-   * success while data was lost on disk.
-   *
-   * A read-only store never writes: what it loaded may be older than the file.
-   */
-  private async flushNow(): Promise<void> {
-    if (!this.persistPath || this.flushing || this.readOnly) return;
-    this.flushing = true;
-    const dir = dirname(this.persistPath);
-    const tmpPath = `${this.persistPath}.tmp`;
-    try {
-      await mkdir(dir, { recursive: true });
-      // Capture once before any awaited writes: concurrent mutations cannot mix
-      // two graph/seal generations in this snapshot. The native API returns an
-      // array; it avoids a complete-store string but still uses memory per quad.
-      const quads = this.store.match();
-
-      // 1+2: write to tmp, fsync to commit bytes.
-      const fh = await open(tmpPath, 'w');
-      try {
-        for (const chunk of serializeOxigraphSnapshot(quads)) {
-          await fh.writeFile(chunk, 'utf-8');
-        }
-        await fh.sync();
-      } finally {
-        await fh.close();
-      }
-
-      // 3: atomic rename — POSIX-atomic on the same filesystem.
-      await rename(tmpPath, this.persistPath);
-
-      // 4: fsync the directory so the rename itself survives a power loss.
-      // Best-effort: some filesystems / Node versions don't expose dir-fd
-      // sync; swallow ENOENT/EPERM since the rename itself already
-      // succeeded and the cache will eventually flush. The rename itself
-      // landed bytes on disk; only the directory entry's durability
-      // depends on this step.
-      try {
-        const dirFh = await open(dir, 'r');
-        try {
-          await dirFh.sync();
-        } finally {
-          await dirFh.close();
-        }
-      } catch {
-        // Best-effort dir fsync — see comment above.
-      }
-    } catch (err) {
-      // Log here so we see the failure regardless of the caller — but
-      // re-throw so explicit callers fail loudly. (Background callers
-      // catch + log themselves in scheduleFlush.)
-      // eslint-disable-next-line no-console
-      console.error(
-        `[OxigraphStore] flushNow failed for ${this.persistPath}: ${(err as Error).message}. ` +
-          `Tmp file (${tmpPath}) may need cleanup.`,
-      );
-      throw err instanceof Error
-        ? err
-        : new Error(`OxigraphStore flush failed: ${String(err)}`);
-    } finally {
-      this.flushing = false;
-    }
+    this.snapshots?.schedule();
   }
 
   async insert(quads: DKGQuad[], options?: QueryOptions): Promise<void> {
@@ -672,11 +565,11 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
   /**
    * Force pending writes to disk before resolving. Callers that need a
    * specific insert to survive an immediate process restart must `await`
-   * this after the insert — otherwise only the 50ms debounced flush runs,
+   * this after the insert — otherwise only the adaptive background flush runs,
    * and it can be lost if the daemon dies in that window.
    *
-   * Cancels any pending debounced flush (we'll cover its work) and waits
-   * out any in-flight flushNow() before dumping the current snapshot, so
+   * Cancels any pending background timer and waits
+   * out any in-flight save before dumping the current snapshot, so
    * triples inserted while the previous flush was running aren't dropped.
    *
    * THROWS if the underlying write/fsync/rename fails (ENOSPC, EACCES,
@@ -685,24 +578,12 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
    * returned success even when the data never landed.
    */
   async flush(): Promise<void> {
-    if (!this.persistPath) return;
-    if (this.flushTimer) {
-      clearTimeout(this.flushTimer);
-      this.flushTimer = null;
-    }
-    while (this.flushing) {
-      await new Promise<void>((resolve) => setTimeout(resolve, 5));
-    }
-    await this.flushNow();
+    await this.snapshots?.flush();
   }
 
   /**
-   * Final flush + cleanup. Must drain any in-flight flush BEFORE running
-   * its own — otherwise `flushNow()` short-circuits on `this.flushing`
-   * and silently drops any inserts that landed between the in-flight
-   * dump and the close call. (That's the "lost the last few assertions"
-   * mode closed by the contract in
-   * packages/storage/README.md#oxigraph-persistence-contract.)
+   * Final durability barrier, including writes after an in-flight capture.
+   * See packages/storage/README.md#oxigraph-persistence-contract.
    *
    * THROWS if the final flush fails — see `flush()` for the same error
    * contract. The agent's `stop()` path catches this and logs but does
@@ -711,14 +592,7 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
    * and the daemon would report a clean exit.
    */
   async close(): Promise<void> {
-    if (this.flushTimer) {
-      clearTimeout(this.flushTimer);
-      this.flushTimer = null;
-    }
-    while (this.flushing) {
-      await new Promise<void>((resolve) => setTimeout(resolve, 5));
-    }
-    await this.flushNow();
+    await this.flush();
   }
 }
 

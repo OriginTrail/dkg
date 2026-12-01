@@ -237,4 +237,27 @@ describe('OxigraphStore persistence', () => {
     );
     expect(r.type).toBe('bindings');
   });
+
+  it('automatically saves writes made after an in-flight capture without another mutation', async () => {
+    const path = join(dir, 'overlap.nq');
+    let captured!: () => void;
+    const capture = new Promise<void>(resolve => { captured = resolve; });
+    let release!: () => void;
+    flushBarrier.tmpPath = `${path}.tmp`;
+    flushBarrier.onSnapshotCaptured = captured;
+    flushBarrier.releaseSnapshot = new Promise<void>(resolve => { release = resolve; });
+    const store = new OxigraphStore(path, { flushDelayMs: 10 });
+    try {
+      await store.insert([SAMPLE[0]!]);
+      await capture;
+      await store.insert([SAMPLE[1]!]);
+      // Let the old scheduler's second timer fire while the first save is still in flight.
+      await new Promise(resolve => setTimeout(resolve, 50));
+      release();
+      await vi.waitFor(async () => {
+        const copy = new OxigraphStore(path, { readOnly: true });
+        try { expect(await copy.countQuads()).toBe(2); } finally { await copy.close(); }
+      }, { timeout: 2_000 });
+    } finally { release(); await store.close(); }
+  });
 });
