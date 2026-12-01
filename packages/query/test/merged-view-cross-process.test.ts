@@ -4,7 +4,7 @@ import { expect, it, vi } from 'vitest';
 import { MemoryLayer, readGraphIri, readGraphStateGraphIri, readScope } from '@origintrail-official/dkg-core';
 import {
   BlazegraphStore, OxigraphStore, GraphSetIndexStore, ReadGraphStore, readGraphBackendRuntime,
-  CURRENT_READ_GRAPH_VERSIONS, readGraphStateReset, readGraphStateCompareAndSet, workingMemoryIdentityRule,
+  buildReadGraph, CURRENT_READ_GRAPH_VERSIONS, readGraphStateReset, readGraphStateCompareAndSet, workingMemoryIdentityRule,
   type Quad, type ReadGraphStateRow,
 } from '@origintrail-official/dkg-storage';
 import { DKGQueryEngine } from '../src/dkg-query-engine.js';
@@ -49,7 +49,7 @@ async function fixture() {
     }
     await rawReader.close();
   };
-  return { rawReader, rawWriter, writer, reader, readerLayer, readGraph, graph, add, ask, query, cleanup };
+  return { id, root, rawReader, rawWriter, writer, reader, readerLayer, readGraph, graph, add, ask, query, cleanup };
 }
 
 it.each(['join', 'not-exists'])('retries a %s against fresh membership after an independent writer changes it between discovery and query', async kind => {
@@ -159,5 +159,64 @@ it('never clears a local dirty fence raised while a fresh ready lifecycle is bei
     });
     await f.readerLayer.refreshReadyState(f.readGraph);
     expect(f.readerLayer.runtime.mirror.get(f.readGraph)).toMatchObject({ state: 'dirty', generation: 8 });
+  } finally { await f.cleanup(); }
+}, 60_000);
+
+
+it('reconciles an external subgraph registry before accepting maintained writes after a rebuild', async () => {
+  const f = await fixture();
+  const simple = 'SELECT ?p WHERE { ?p <urn:type> <urn:Product> }';
+  try {
+    await f.ask(simple);
+    // Cache the reader's old registry, as a normal local write does.
+    await f.readerLayer.insert([{ graph: f.graph(1), subject: 'urn:product:1', predicate: 'urn:price', object: '"1"' }]);
+    expect(f.readerLayer.runtime.registries.get(f.id)?.subGraphNames).toEqual([]);
+    const docs = `${f.root}/docs`;
+    await f.writer.insert([
+      { graph: `${f.root}/_meta`, subject: docs, predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type', object: 'http://dkg.io/ontology/SubGraph' },
+      { graph: `${f.root}/_meta`, subject: docs, predicate: 'http://schema.org/name', object: '"docs"' },
+    ]);
+    const key = { scope: readScope(f.id), layer: MemoryLayer.VerifiableMemory };
+    expect((await buildReadGraph({ store: f.writer, batching: { pauseRatio: 0 } }, key)).outcome).toBe('done');
+    // A may have missed maintained writes while B rebuilt under the new registry.
+    // Reconciliation fences that mixed generation until A's normal builder repairs it.
+    await expect(f.ask(simple)).rejects.toBeInstanceOf(ViewNotReadyError);
+    expect(f.readerLayer.runtime.registries.get(f.id)?.subGraphNames).toEqual(['docs']);
+    expect(f.readerLayer.runtime.mirror.get(f.readGraph)?.state).toBe('dirty');
+    expect((await buildReadGraph({ store: f.readerLayer, batching: { pauseRatio: 0 } }, key)).outcome).toBe('done');
+    await f.readerLayer.insert([
+      { graph: `${docs}/_verifiable_memory/0xaa/2`, subject: 'urn:product:2', predicate: 'urn:type', object: 'urn:Product' },
+    ]);
+    expect((await f.ask(simple)).bindings.sort((a, b) => a.p!.localeCompare(b.p!))).toEqual([
+      { p: 'urn:product:1' }, { p: 'urn:product:2' },
+    ]);
+  } finally { await f.cleanup(); }
+}, 60_000);
+
+
+it('does not adopt a generation rebuilt while its registry read was in flight', async () => {
+  const f = await fixture();
+  try {
+    await f.readerLayer.insert([{ graph: f.graph(1), subject: 'urn:product:1', predicate: 'urn:price', object: '"1"' }]);
+    const query = f.rawReader.query.bind(f.rawReader);
+    let changed = false;
+    vi.spyOn(f.rawReader, 'query').mockImplementation(async (sparql, options) => {
+      const result = await query(sparql, options);
+      if (!changed && options?.source === 'storage.readGraphRegistry') {
+        changed = true;
+        await f.writer.insert([
+          { graph: `${f.root}/_meta`, subject: `${f.root}/docs`, predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type', object: 'http://dkg.io/ontology/SubGraph' },
+          { graph: `${f.root}/_meta`, subject: `${f.root}/docs`, predicate: 'http://schema.org/name', object: '"docs"' },
+        ]);
+        await buildReadGraph({ store: f.writer, batching: { pauseRatio: 0 } }, { scope: readScope(f.id), layer: MemoryLayer.VerifiableMemory });
+      }
+      return result;
+    });
+    await f.readerLayer.refreshReadyState(f.readGraph);
+    expect(changed).toBe(true);
+    expect(f.readerLayer.runtime.mirror.get(f.readGraph)?.generation).toBe(7);
+    await expect(f.ask('SELECT ?p WHERE { ?p <urn:type> <urn:Product> }')).rejects.toBeInstanceOf(ViewNotReadyError);
+    expect(f.readerLayer.runtime.mirror.get(f.readGraph)?.state).toBe('dirty');
+    expect(f.readerLayer.runtime.registries.get(f.id)?.subGraphNames).toEqual(['docs']);
   } finally { await f.cleanup(); }
 }, 60_000);

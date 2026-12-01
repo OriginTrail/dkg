@@ -257,7 +257,7 @@ export class ReadGraphStore implements TripleStoreDecorator {
   /** Refresh a stale ready mirror after a merged reader observes an external lifecycle change. */
   refreshReadyState(readGraph: string, options?: QueryOptions): Promise<void> {
     this.syncRecovery();
-    return refreshReadyReadGraphState(this.innerStore, this.runtime, readGraph, options);
+    return refreshReadyReadGraphState(this, readGraph, options);
   }
 
   insert(quads: Quad[], options?: QueryOptions): Promise<void> {
