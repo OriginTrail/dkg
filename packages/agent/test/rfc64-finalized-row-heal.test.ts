@@ -24,6 +24,7 @@ import { startOxigraphSparqlEndpoint } from '../../storage/test/helpers/oxigraph
 
 import {
   FINALIZED_ROW_RESWEEP_INTERVAL_MS_V1,
+  type FinalizedRowRemovalOutcomeV1,
   finalizedRowHealCountsV1,
   healFinalizedSwmInventoryRowsV1,
 } from '../src/internal/finalized-row-heal.js';
@@ -115,6 +116,38 @@ describe('the sweep of rows of finalized assets (GH#3134)', () => {
     expect(inventory.current.rows).toEqual([]);
     expect(finalizedRowHealCountsV1(inventory)).toEqual({ finalizedRowHealPasses: 2, finalizedRowsHealed: 1 });
   });
+  it('does not credit an already-removed row and memoizes the successfully examined head', async () => {
+    const store = new OxigraphStore(), stale = row(1n, '1');
+    await finalize(store, stale, '1');
+    const inventory = fakeInventory([stale]);
+    const input = { ...sweep(store, inventory), removeRow: vi.fn(async (target: Readonly<SwmAuthorInventoryRowV1>) => {
+      await inventory.removeRow(target); // A competing exact removal wins first.
+      return inventory.removeRow(target);
+    }) };
+    try {
+      expect(await healFinalizedSwmInventoryRowsV1(inventory, input)).toBe(0);
+      expect(inventory.current.rows).toEqual([]);
+      expect(await healFinalizedSwmInventoryRowsV1(inventory, input)).toBe(0);
+      expect(input.removeRow).toHaveBeenCalledOnce();
+      expect(finalizedRowHealCountsV1(inventory)).toEqual({ finalizedRowHealPasses: 1, finalizedRowsHealed: 0 });
+    } finally { await store.close(); }
+  });
+
+  it('rejects an invalid runtime removal result without memoizing the head as swept', async () => {
+    const store = new OxigraphStore(), stale = row(1n, '1');
+    await finalize(store, stale, '1');
+    const inventory = fakeInventory([stale]);
+    try {
+      // A runtime callback can violate its TypeScript contract; it must not certify completion.
+      await expect(healFinalizedSwmInventoryRowsV1(inventory, { ...sweep(store, inventory),
+        removeRow: async () => 'invalid' as FinalizedRowRemovalOutcomeV1,
+      })).rejects.toThrow('Unexpected finalized-row removal outcome');
+      expect(inventory.current.rows).toEqual([stale]);
+      expect(await healFinalizedSwmInventoryRowsV1(inventory, sweep(store, inventory))).toBe(1);
+      expect(finalizedRowHealCountsV1(inventory)).toEqual({ finalizedRowHealPasses: 2, finalizedRowsHealed: 1 });
+    } finally { await store.close(); }
+  });
+
   it('bounds concurrent eligibility reads and serializes exact removals in snapshot order', async () => {
     const store = new OxigraphStore();
     const rows = Array.from({ length: 20 }, (_, i) => row(BigInt(i + 1), '1'));

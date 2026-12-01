@@ -159,6 +159,49 @@ describe('a member asset that a curator publishes (GH#3134)', () => {
     expect(infos.filter((line) => /removed 1 row\(s\) of finalized assets/u.test(line))).toHaveLength(1);
   }, 120_000);
 
+  it.each(['failed', 'existing'] as const)('keeps a retired row owed after a %s removal result and retries the unchanged head', async status => {
+    const member = await startAgent(`finalized-twin-heal-${status}`);
+    const asset = await share(member, 1n, 'member-asset-a');
+    const catalog = memberCatalog(member);
+    await writeCuratorPublication(member, asset);
+    await expect(retireTwinOnly(member, asset)).resolves.toBe('retired');
+    const warnings = captured(member, 'warn');
+    const removal = vi.spyOn(member, 'removeRfc64SwmAuthorInventoryRowV1').mockResolvedValue({
+      status, action: 'remove', attempts: 1, headObjectDigest: null, error: status === 'failed' ? 'signer unavailable' : null,
+    });
+    const project = () => member.reconcileRfc64PublicCatalogFromSwmInventoryV1({ contextGraphId: CONTEXT_GRAPH_ID, authorAddress: MEMBER });
+    await expect(project()).rejects.toBeInstanceOf(Error);
+    expect(removal).toHaveBeenCalledOnce();
+    expect(inventoryRows(member)).toEqual([asset.kaUal]);
+    expect(memberCatalog(member)).toEqual(catalog);
+    expect(healCounts(member)).toEqual({ finalizedRowHealPasses: 1, finalizedRowsHealed: 0 });
+    if (status === 'existing') expect(warnings.some(line => line.includes('Unexpected inventory removal status: existing'))).toBe(true);
+    removal.mockRestore();
+    await project();
+    expect(inventoryRows(member)).toEqual([]);
+    expect(memberCatalog(member)).toMatchObject({ inventoryRowCount: '0' });
+    expect(healCounts(member)).toEqual({ finalizedRowHealPasses: 2, finalizedRowsHealed: 1 });
+  }, 120_000);
+
+  it('retries projection after a competing removal wins without crediting an absent row as healed', async () => {
+    const member = await startAgent('finalized-twin-heal-absent');
+    const asset = await share(member, 1n, 'member-asset-a');
+    await writeCuratorPublication(member, asset);
+    await expect(retireTwinOnly(member, asset)).resolves.toBe('retired');
+    const remove = member.removeRfc64SwmAuthorInventoryRowV1.bind(member);
+    const removal = vi.spyOn(member, 'removeRfc64SwmAuthorInventoryRowV1').mockImplementationOnce(async params => {
+      expect((await remove(params)).status).toBe('applied'); // Another caller wins the exact row.
+      const raced = await remove(params);
+      expect(raced.status).toBe('absent');
+      return raced;
+    });
+    await member.reconcileRfc64PublicCatalogFromSwmInventoryV1({ contextGraphId: CONTEXT_GRAPH_ID, authorAddress: MEMBER });
+    expect(removal).toHaveBeenCalledOnce();
+    expect(inventoryRows(member)).toEqual([]);
+    expect(memberCatalog(member)).toMatchObject({ inventoryRowCount: '0' });
+    expect(healCounts(member)).toEqual({ finalizedRowHealPasses: 1, finalizedRowsHealed: 0 });
+  }, 120_000);
+
   it('stalls on a row with no shared-memory copy and no finalized asset, which the sweep keeps, once per head', async () => {
     const member = await startAgent('finalized-twin-heal-unfinalized');
     const a = await share(member, 1n, 'member-asset-a');
