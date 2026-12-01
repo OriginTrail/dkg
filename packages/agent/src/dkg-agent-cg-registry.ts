@@ -573,6 +573,7 @@ export async function readFinalizedContextGraphPolicyV1(
       accessPolicy: 0 | 1;
       publishPolicy: 0 | 1;
       owner: string;
+      nameHash: string;
       served?: ContextGraphAuthorityProjectionServedEvidence;
     }
   | { kind: 'absent' }
@@ -642,6 +643,7 @@ export async function readFinalizedContextGraphPolicyV1(
     accessPolicy: snapshot.accessPolicy,
     publishPolicy: snapshot.publishPolicy,
     owner: snapshot.owner,
+    nameHash: snapshot.nameHash,
     served: read.served,
   };
 }

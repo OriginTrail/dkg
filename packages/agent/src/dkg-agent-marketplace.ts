@@ -11,6 +11,7 @@
 
 import { PROTOCOL_MARKETPLACE_QUOTE, PROTOCOL_MARKETPLACE_SERVE, createOperationContext } from '@origintrail-official/dkg-core';
 import { marketplaceChainOf, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
+import { localContextGraphIdMatchesCommittedNameHash } from './context-graph-binding-state.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import { finalizedPublishPolicyIsFreshV1, readFinalizedContextGraphPolicyV1 } from './dkg-agent-cg-registry.js';
@@ -69,6 +70,12 @@ export class MarketplaceAgentMethods extends DKGAgentBase {
     if (read.kind !== 'policies' || !finalizedPublishPolicyIsFreshV1(read.served, options.maxAgeMs ?? ON_CHAIN_PUBLISH_POLICY_CACHE_TTL_MS)) {
       return undefined;
     }
+    // A name bound to the slot of its own number is still a name, checked against the one the chain committed: only a
+    // bare slot reference goes unchecked (the shared read skips the check whenever the two strings are equal).
+    if (
+      binding.provenance !== 'numeric-id'
+      && !localContextGraphIdMatchesCommittedNameHash(contextGraphId, read.nameHash, (localId) => this.isWireIdKeyedSubscription(localId))
+    ) return undefined;
     return read.owner.toLowerCase();
   }
 
