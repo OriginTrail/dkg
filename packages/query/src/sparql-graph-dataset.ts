@@ -9,6 +9,7 @@ import type { GraphAccessMode } from './sparql-graph-access.js';
 import { hasOuterDefaultGraphPattern, hasTopLevelDefaultGraphPattern } from './sparql-default-graph-pattern.js';
 import {
   bindCallerGraphsBeforeRead,
+  emptyCallerGraphOperands,
   isolateCallerGraphAssignments,
   callerGraphBranchesFit,
   hasCallerGraphAssignments,
@@ -153,7 +154,7 @@ export function withDatasetClauses(
  * graphless per-graph routes have no operand to evaluate, including pure VALUES.
  */
 export function applyEmptyGraphDataset(scope: PreparedSparqlQuery, absentGraph: string): SparqlRewriteResult<PreparedSparqlQuery, 'missing-where'> {
-  let empty = scope;
+  let empty = scope.hasGraphClause ? emptyCallerGraphOperands(scope) : scope;
   if (!scope.hasGraphClause && scope.where) {
     const { openEnd, close } = scope.where;
     // A subselect keeps outer aggregates intact on Oxigraph: an outer constant

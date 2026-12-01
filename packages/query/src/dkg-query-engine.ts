@@ -77,10 +77,7 @@ import {
 import { injectMinTrustFilter } from './sparql-min-trust.js';
 import { ExplicitGraphMembershipCheck, explicitGraphTargets, laneOverNamedGraphs,
   type ExplicitGraphMembershipCounts } from './explicit-graph-membership.js';
-import { needsCallerGraphBinding, prepareCallerGraphAssignments, boundByGraphDataset } from './sparql-graph-dataset.js';
-import {
-  bindCallerGraphsBeforeRead, callerGraphBranchesFit,
-} from './sparql-caller-graph-read.js';
+import { prepareCallerGraphAssignments, boundByGraphDataset } from './sparql-graph-dataset.js';
 import { CallerSparqlRejectedError } from './caller-sparql-error.js';
 import { ScopedContentGraphDiscoveryMemo, type ScopedContentGraphDiscoverySnapshot } from './scoped-content-graph-discovery-memo.js';
 import {
@@ -95,7 +92,7 @@ import {
 import { callerAbortReason, raceAgainstCallerAbort } from './caller-abort.js';
 import {
   assertNoMergedSemanticsWithoutView, isViewDatasetPlanCurrent, mergedViewDatasetPlan, planViewDataset,
-  ViewNotReadyError, withMergedViewDataset, type MergedViewDatasetPlan, type ViewReadGraphs,
+  ViewNotReadyError, withMergedViewDataset, prepareMergedNamedGraphs, type MergedViewDatasetPlan, type ViewReadGraphs,
 } from './view-dataset-plan.js';
 import {
   VIEW_SEMANTICS_DELTA_SOURCE, type ViewSemanticsDeltaSampler, type ViewSemanticsDeltaSummary,
@@ -445,12 +442,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     const { authorized, held: graphs } = await this.resolveViewGraphSet(
       options.view, options.contextGraphId, options, retry ? catalogReads : reads, catalogReads, requiresHeldGraphDataset(scope));
     assertExplicitGraphIrisAllowed(scope, authorized);
-    // Preserve native GRAPH rows within the held dataset; isolate caller assignments where needed.
-    const constrained = prepareCallerGraphAssignments(this.sparqlEngine, requireGraphScopeRewrite(constrainGraphVariablesToAllowedSet(scope, graphs,
-      { boundByDataset: boundByGraphDataset(this.sparqlEngine, scope, graphs), allowDefaultGraphPatterns: true })));
-    const bound = needsCallerGraphBinding(constrained, this.sparqlEngine)
-      && (this.sparqlEngine !== 'oxigraph' || callerGraphBranchesFit(constrained, graphs))
-      ? transitionGraphScope(constrained, bindCallerGraphsBeforeRead(constrained, graphs).source) : constrained;
+    const bound = prepareMergedNamedGraphs(scope, graphs, this.sparqlEngine);
     const result = await this.execAndNormalize(withMergedViewDataset(bound, plan.readGraph, graphs), reads);
     // A new member graph reaches the read graph as it is written, and the named graphs only when
     // they are listed again: the answer stands while the member graphs are those it read.
