@@ -524,7 +524,7 @@ function projectRfc64ResponsibilityAuthorityWithRefreshFenceV1(input: {
   return input.selectionActive && input.selectionMode !== 'legacy'
     && input.authorityProgressState !== 'accepted'
     && !retainsAcceptedAuthorityWhileRefreshing
-    ? projectRfc64CatalogReceiverAuthorityV1(input.authority, { active: false })
+    ? projectRfc64CatalogReceiverAuthorityV1(input.authority, { active: false, suspensionReason: 'authority-refresh' })
     : input.authority;
 }
 
@@ -3512,9 +3512,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     const transport = projectRfc64CatalogTransportStateV1(receiver);
     if (transport === 'legacy') return 'legacy';
     if (transport === 'catalog-blocked') {
-      const awaitingAuthority = receiver.reconciliationLane !== 'disabled'
-        || (this.config.rfc64CatalogExecutionPlan.selectedAuthority[contextGraphId] === undefined
-          && this.readRfc64CatalogResponsibilityV1(contextGraphId).active);
+      const awaitingAuthority = receiver.reconciliationLane !== 'disabled' || receiver.suspensionReason === 'authority-refresh';
       return awaitingAuthority ? 'pending' : 'denied';
     }
 

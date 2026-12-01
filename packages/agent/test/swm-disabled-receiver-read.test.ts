@@ -52,7 +52,7 @@ it('still reports a retryable wait while active responsibility awaits accepted a
   const accepted = node.resolveRfc64CatalogReceiverAuthorityV1(CG);
   // The production refresh fence suspends the receiver without withdrawing responsibility.
   vi.spyOn(node, 'resolveRfc64CatalogReceiverAuthorityV1').mockReturnValue({ ...accepted,
-    active: false, reconciliationLane: 'disabled', track2Enabled: false, authoringAllowed: false });
+    active: false, reconciliationLane: 'disabled', suspensionReason: 'authority-refresh', track2Enabled: false, authoringAllowed: false });
   expect(await node.resolveSharedMemoryReadAdmission(CG)).toMatchObject({ outcome: 'pending' });
   await expect(node.query(COUNT, { contextGraphId: CG, view: 'shared-working-memory' }))
     .rejects.toMatchObject({ code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', retryable: true });
