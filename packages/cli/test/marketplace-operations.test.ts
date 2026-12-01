@@ -454,21 +454,26 @@ describe("an operation's backend", () => {
     expect(most).toBe(1);
   });
 
-  it('describes none when a child it calls is of a graph the node may not sell, though its own graph may be sold', async () => {
-    const childGraph = 'cg-child';
+  /** `OP` calling a child operation of another graph, `cg-child`: both approved, and their programs stored as approved. */
+  function callingAcross(): void {
     const child = childOf(1, [], {
-      contextGraphId: childGraph,
-      program: { contextGraphId: childGraph, programIri: 'urn:example:program:child-1', programLayer: 'vm', authorAgentAddress: SELF, sourceHash: sha('child 1') },
+      contextGraphId: 'cg-child',
+      program: { contextGraphId: 'cg-child', programIri: 'urn:example:program:child-1', programLayer: 'vm', authorAgentAddress: SELF, sourceHash: sha('child 1') },
     });
     config = { programBindings: [calling(approval(), [child]), child] };
     loadProgram.mockImplementation(async (_node: unknown, _graph: string, programIri: string) =>
       (programIri === PROGRAM ? program({ permittedPrograms: [child.program.programIri] }) : childProgram(1)));
+  }
+  /** A node whose `graph` alone is private and not its own, its identities still able to read it. */
+  const sellingAllBut = (graph: string) =>
+    nodeWith([ITEM], { getContextGraphOnChainPolicy: vi.fn(async (g: string) => ({ accessPolicy: g === graph ? 1 : 0 })) });
+
+  it('describes none when a child it calls is of a graph the node may not sell, though its own graph may be sold', async () => {
+    callingAcross();
     // Both graphs may be sold: it is described.
     expect(await backendOf().describe()).toMatchObject({ kind: 'graph-operation', operationIri: OP });
-    // The child's graph alone is private and not the node's own: none, for the child's graph.
-    const policy = vi.fn(async (graph: string) => ({ accessPolicy: graph === childGraph ? 1 : 0 }));
-    expect(await backendOf(nodeWith([ITEM], { getContextGraphOnChainPolicy: policy })).describe()).toBeNull();
-    expect(policy).toHaveBeenCalledWith(CG);
+    // The child's graph alone may not be: none, for the child's graph.
+    expect(await backendOf(sellingAllBut('cg-child')).describe()).toBeNull();
     expect(logs.at(-1)).toMatch(/cg-child is not a graph this node may sell/);
   });
 
@@ -543,6 +548,17 @@ describe("an operation's backend", () => {
     change();
     await expect(backendOf().run(definition, [], limits(), { requestDigest: DIGEST, repeat: false })).rejects.toThrow(/no longer runs what was sold/);
     expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it.each([[CG], ['cg-child']])('runs nothing once %s, a graph it reads, may no longer be sold; a repeat is answered from its record', async (graph) => {
+    callingAcross();
+    const definition = await described();
+    // Its owner or policy changed since it was read, its executor still able to read it.
+    const now = backendOf(sellingAllBut(graph));
+    await expect(now.run(definition, [], limits(), { requestDigest: DIGEST, repeat: false })).rejects.toThrow(`${graph} is no longer a graph this node may sell`);
+    expect(invoke).not.toHaveBeenCalled();
+    record(invocationIdOf(DIGEST), ['{"device":"urn:example:device:001"}']);
+    expect(await now.run(definition, [], limits(), { requestDigest: DIGEST, repeat: true })).toEqual(['{"device":"urn:example:device:001"}']);
   });
 
   it('runs nothing while the Graph Computer is off', async () => {

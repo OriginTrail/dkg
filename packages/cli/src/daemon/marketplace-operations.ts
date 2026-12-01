@@ -298,6 +298,10 @@ export function graphOperationBackend(node: DKGAgent, terms: OperationTerms, gra
       // The approval as it is now, if it still runs what was sold: whatever else changed in it, the call runs that.
       const gated = gateOperation(node, config.programBindings ?? [], terms);
       if ('refused' in gated || serviceIdOf(gated, terms) !== callServiceIdOf(definition)) throw new Error('its approval no longer runs what was sold');
+      // Each graph it reads may still be sold, as when it was read: one whose owner or policy changed since is not.
+      for (const graph of new Set(gated.approvals.map((a) => a.contextGraphId))) {
+        if (!(await graphSellable(node, graph))) throw new Error(`${graph} is no longer a graph this node may sell`);
+      }
       const approval = gated.approvals[0]!;
       try {
         const result = await invokeBoundSemanticProgram(node, runtime, terms.contextGraphId, terms.operationIri, invocationId, config, terms.invokeAs, {
