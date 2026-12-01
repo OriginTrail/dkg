@@ -80,9 +80,10 @@ const offers: OfferAssets = {
 const callService = (over: Partial<SellerCallService> = {}): SellerCallService =>
   ({ serviceId: CALL, pricePerUnit: PRICE, capacity: 2, timeoutMs: 30_000, maxRows: 100, maxResultBytes: 65_536, backend, ...over });
 
-function sellerWith(over: { call?: Partial<SellerCallService>; offers?: boolean } = {}): Seller {
+function sellerWith(over: { call?: Partial<SellerCallService>; offers?: boolean; tickSeconds?: number } = {}): Seller {
   return new Seller({
-    chain, dir, services: [], calls: [callService(over.call)], signer: SELLER.address, peerId: 'seller-peer', stopServingSeconds: 180, tickSeconds: 300,
+    chain, dir, services: [], calls: [callService(over.call)], signer: SELLER.address, peerId: 'seller-peer', stopServingSeconds: 180,
+    tickSeconds: over.tickSeconds ?? 300,
     ...(over.offers ? { offers } : {}), log: (m) => logs.push(m),
   });
 }
@@ -242,6 +243,31 @@ describe('a call service\'s quotes and offers', () => {
     await seller.tick();
     expect(logs.some((l) => l.includes('was not read; the last stays: not read in 200 ms'))).toBe(true);
     expect((await seller.quote({ services: [CALL] })).offers).toHaveLength(1);
+  });
+
+  it('lands at every tick of its job while a slow definition read goes on, starts no other, and stops once it ends', async () => {
+    const seller = await ready({ offers: true, tickSeconds: 1, call: { timeoutMs: 20_000 } });
+    const landed = vi.spyOn(Lander.prototype, 'tick');
+    const poked = vi.spyOn(seller.callOffers!, 'poke');
+    let reads = 0;
+    let answer!: () => void;
+    backend.describe = () => {
+      reads++;
+      return reads > 1 ? Promise.resolve(DEFINITION) : new Promise((resolve) => { answer = () => resolve(DEFINITION); });
+    };
+    seller.start();
+    // The first tick's read does not answer: the ticks after it land all the same, and start no read of their own.
+    await vi.waitFor(() => expect(landed.mock.calls.length).toBeGreaterThanOrEqual(3), { timeout: 5_000 });
+    expect(reads).toBe(1);
+    expect(poked).not.toHaveBeenCalled();
+    // Stopping waits for it, and for the call offers' publish once it answers.
+    let stopped = false;
+    const stopping = seller.stop().then(() => { stopped = true; });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(stopped).toBe(false);
+    answer();
+    await stopping;
+    expect(poked).toHaveBeenCalledTimes(1);
   });
 });
 

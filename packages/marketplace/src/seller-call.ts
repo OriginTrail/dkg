@@ -211,6 +211,8 @@ export class CallServices {
   private readonly reruns = new Map<string, Promise<CallServeAnswer | ServeRefusal>>();
   /** request digest => the refusal of a served call run again to another answer: its later repeats get it at once. */
   private readonly gone = new Map<string, ServeRefusal>();
+  /** The read of every service's definition now going (`refreshing`), which one asked for meanwhile waits for. */
+  private reading: Promise<void> | undefined;
 
   constructor(private readonly deps: CallServicesDeps) {
     this.entries = deps.services.map((setting) => {
@@ -227,6 +229,16 @@ export class CallServices {
    */
   async refresh(): Promise<void> {
     await Promise.all(this.entries.map((entry) => this.refreshOne(entry)));
+  }
+
+  /**
+   * `refresh`, then `after`; or the read still going, whose own `after` then runs once it ends. Never two at once, so
+   * an older read never pins over a newer one.
+   */
+  refreshing(after: () => void): Promise<void> {
+    return (this.reading ??= this.refresh().then(after).finally(() => {
+      this.reading = undefined;
+    }));
   }
 
   private async refreshOne(entry: Entry): Promise<void> {
