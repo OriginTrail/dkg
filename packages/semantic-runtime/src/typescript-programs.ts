@@ -98,17 +98,26 @@ export class TypeScriptProgramHost {
         // Whether a call the Program made failed in this run: what fails after it is then the call's, not its own.
         let callFailed = false;
         const own = (message: string) => (callFailed ? new Error(message) : new TypeScriptProgramFailure(message));
-        const finish = this.lifecycle(child, grant.timeoutMs, error => { done = true; reject(error); }, () => own('TYPESCRIPT_EXECUTION_TIMEOUT'));
-        const pending = new Set<number>(), seen = new Set<number>();
+        // Calls the Program has not yet taken its answer to, calls the host has not yet answered, and every call of this run.
+        const pending = new Set<number>(), answering = new Set<number>(), seen = new Set<number>();
+        // The Program runs from when the worker starts it until it yields, and from each answer it is sent until it
+        // yields again: running out of time then is its own. Before the worker starts it, or while it waits only on
+        // calls the host has not answered, the time ran out on the host's side.
+        let started = false, yielded = false;
+        const timedOut = () => (started && (!yielded || pending.size > answering.size)
+          ? own('TYPESCRIPT_EXECUTION_TIMEOUT') : new Error('TYPESCRIPT_EXECUTION_TIMEOUT'));
+        const finish = this.lifecycle(child, grant.timeoutMs, error => { done = true; reject(error); }, timedOut);
         child.on('message', (message: any) => {
           if (done) return;
           try {
+            if (message.type === 'started') { started = true; return; }
             if (message.type !== 'state' || typeof message.state !== 'string' || Buffer.byteLength(message.state) > 262144) {
               // The worker says which of its errors are the Program's own: its response over the bounds.
               if (message.program === true && typeof message.error === 'string') throw own(message.error);
               throw new Error(message.error ?? 'Invalid TypeScript worker response');
             }
             const state = JSON.parse(message.state);
+            yielded = true;
             if (message.completedId !== undefined) {
               if (!pending.delete(message.completedId)) throw new Error('Unknown completion acknowledgement');
             }
@@ -134,6 +143,7 @@ export class TypeScriptProgramHost {
                 || input === undefined || Buffer.byteLength(JSON.stringify(input)) > 65536) throw own('Invalid Program effect');
               seen.add(effect.id);
               pending.add(effect.id);
+              answering.add(effect.id);
               void Promise.resolve().then(() => {
                 if (done) throw new Error('Execution stopped');
                 return dispatch(effect);
@@ -141,6 +151,7 @@ export class TypeScriptProgramHost {
                 value => ({ ok: true, value }),
                 error => { callFailed = true; return { ok: false, error: String(error).slice(0, 2048) }; },
               ).then(result => {
+                answering.delete(effect.id);
                 if (done || !child.connected) return;
                 const json = JSON.stringify(result);
                 if (Buffer.byteLength(json) > 262144) throw new Error('Child output exceeds 256 KiB');

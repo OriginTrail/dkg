@@ -10,6 +10,8 @@ process.on('message', async message => {
       if (component) throw new Error('Already initialized');
       const { instantiate } = await import(pathToFileURL(join(message.directory, 'component.js')).href);
       component = await instantiate(async filename => WebAssembly.compile(await readFile(join(message.directory, filename))), {});
+      // The host is told before the Program runs, which may never yield: its time is its own from here, not before.
+      await new Promise(resolve => (process.connected && !stopped ? process.send({ type: 'started' }, resolve) : resolve()));
       component.start(message.inputs);
     } else if (message.type === 'settle') component.settle(message.id, message.result);
     else throw new Error('Unknown host request');

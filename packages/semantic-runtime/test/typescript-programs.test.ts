@@ -118,6 +118,28 @@ describe("a Program's own failures", () => {
     expect(await own('export function run() { while (true) {} }', '[]', { ...grant, timeoutMs: 200 })).toContain('TIMEOUT');
   }, 120000);
 
+  it('are its own when its time runs out while it runs, not before its worker starts it or while it waits on the host', async () => {
+    const runtime = host();
+    const artifact = await runtime.compile(`import { invoke_tool } from '${api}';
+      export async function run(then) {
+        if (then === 'none') return 1;
+        await invoke_tool('urn:tool:read', {});
+        if (then === 'loop') while (true) {}
+        return 2;
+      }`);
+    const timedOut = async (then: string, timeoutMs: number, dispatch: () => Promise<unknown>) => {
+      const failure = await failureOf(runtime.execute(artifact, JSON.stringify([then]), { ...grant, timeoutMs }, dispatch));
+      expect(failure.message).toBe('TYPESCRIPT_EXECUTION_TIMEOUT');
+      return failure instanceof TypeScriptProgramFailure;
+    };
+    // Its worker has not started it when its time runs out: the host's.
+    expect(await timedOut('none', 1, async () => 1)).toBe(false);
+    // It waits on a call the host never answers: the host's.
+    expect(await timedOut('wait', 1000, () => new Promise(() => {}))).toBe(false);
+    // It loops once its call is answered: its own.
+    expect(await timedOut('loop', 1000, async () => 1)).toBe(true);
+  }, 60000);
+
   it('are not its own once a call it made failed in its run, whatever it does after', async () => {
     const runtime = host();
     const artifact = await runtime.compile(`import { invoke_tool } from '${api}';
