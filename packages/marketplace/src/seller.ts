@@ -65,10 +65,10 @@
  * - **The end of the epoch.** Within `stopServingSeconds` of it, new calls are
  *   refused: their receipts could not land in time.
  * - **The job.** Ticks every `tickSeconds` from the epoch's start, and once
- *   more `finalLandingSeconds` before its end: the gate, then the offer job
- *   started beside landing, each on its own, so one failing leaves the others.
- *   A tick that fails as a whole is tried again soon, and never past the final
- *   tick.
+ *   more `finalLandingSeconds` before its end: the gate, then the offer jobs
+ *   and a read of the call services' definitions, which the next tick never
+ *   waits for, beside landing, each on its own. A tick that fails as a whole
+ *   is tried again soon, and never past the final tick.
  */
 import { join } from 'node:path';
 import { readFile } from 'node:fs/promises';
@@ -234,6 +234,8 @@ export class Seller {
   private running = false;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private ticking: Promise<void> | undefined;
+  /** The last tick's read of the call services' definitions and the call offers' poke after it, which `stop` waits for. */
+  private read: Promise<void> = Promise.resolve();
 
   constructor(private readonly deps: SellerDeps) {
     this.services = new Map(deps.services.map((s) => [s.serviceId.toLowerCase(), s]));
@@ -354,30 +356,33 @@ export class Seller {
   }
 
   /** The gate, then landing, beside the offer jobs and the call services' definitions read. Returns the seconds to the next tick. */
-  async tick(): Promise<number> {
+  tick(): Promise<number> {
+    return this.landingTick().then(({ seconds, read }) => read.then(() => seconds));
+  }
+
+  /** A tick that ends once it has landed: its `read` of the definitions, and the call offers' poke after it, go on. */
+  private async landingTick(): Promise<{ seconds: number; read: Promise<void> }> {
     const started = Date.now();
     await this.readGate();
     const times = await this.deps.chain.getEpochTimes();
     this.lastTimes = { times, at: Date.now() };
     this.forgetSubscriptionsBefore(times.epoch);
     // Landing never waits for a definition read (each within its service's time), nor for a publish (ACKs, a transaction).
-    const definitionsRead = this.calls.refresh();
+    const read = (this.read = this.calls.refreshing(() => this.callOffers?.poke()));
     this.offers?.poke();
     this.lastLanding = await this.lander.tick(this.open).catch((err: unknown) => {
       this.deps.log?.(`[marketplace] landing failed: ${messageOf(err)}`);
       return undefined;
     });
-    await definitionsRead;
-    this.callOffers?.poke();
     const took = Math.floor((Date.now() - started) / 1_000);
-    return Math.max(1, secondsToNextTick(times, this.deps.tickSeconds, this.landing.finalLandingSeconds) - took);
+    return { seconds: Math.max(1, secondsToNextTick(times, this.deps.tickSeconds, this.landing.finalLandingSeconds) - took), read };
   }
 
   start(): void {
     if (this.running) return;
     this.running = true;
     const run = (): void => {
-      this.ticking = this.tick()
+      this.ticking = this.landingTick().then(({ seconds }) => seconds)
         .catch((err: unknown) => {
           const elapsed = this.lastTimes ? Math.floor((Date.now() - this.lastTimes.at) / 1_000) : 0;
           const seconds = secondsToRetry(this.lastTimes?.times, elapsed, this.deps.tickSeconds, this.landing.finalLandingSeconds);
@@ -399,6 +404,7 @@ export class Seller {
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
     await this.ticking;
+    await this.read;
     await this.offers?.stop();
     await this.callOffers?.stop();
   }
