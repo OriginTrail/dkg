@@ -34,7 +34,7 @@
     "packages/agent/src/dkg-agent.ts": 4355,
     "packages/agent/src/finalization-handler.ts": 2749,
     "packages/agent/src/finalization-recovery-sqlite-store.ts": 898,
-    "packages/agent/src/finalization-recovery.ts": 2360,
+    "packages/agent/src/finalization-recovery.ts": 2343,
     "packages/agent/src/generic-sql-source.ts": 886,
     "packages/agent/src/gossip-publish-handler.ts": 1060,
     "packages/agent/src/p2p/messenger.ts": 1267,

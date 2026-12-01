@@ -38,7 +38,7 @@ export interface FinalizationRecoveryMaterializer<
 export interface FinalizationReplayContext {
   readonly replay: FinalizationRecoveryReplayInput;
   readonly entry: FinalizationRecoveryEntry;
-  readonly candidate: ParsedGraphScopedFinalization;
+  readonly input: FinalizationRecoveryLiveInput;
 }
 
 /** Decisions sharing the exact VM observation captured for one replay attempt. */
@@ -48,8 +48,17 @@ export interface FinalizationReplayMaterializer<Prepared extends FinalizationRec
   findExactVerifiedMemoryCopy(): Promise<ExactVerifiedMemoryCopy | undefined>;
 }
 
-export function replayPreparationInput({ entry, candidate }: FinalizationReplayContext): FinalizationRecoveryLiveInput {
-  const sourcePeerId = entry.trustedPublisherPeerId ?? entry.sourcePeerId;
-  return { rawMessage: entry.rawMessage, contextGraphId: entry.contextGraphId, candidate,
-    ...(sourcePeerId ? { sourcePeerId } : {}) };
+/** One publisher-precedence policy shared by live recovery and bound replay preparation. */
+export function finalizationPreparationInput(
+  input: FinalizationRecoveryLiveInput,
+  entry?: Pick<FinalizationRecoveryEntry, 'trustedPublisherPeerId'>,
+): FinalizationRecoveryLiveInput {
+  return entry?.trustedPublisherPeerId ? { ...input, sourcePeerId: entry.trustedPublisherPeerId } : input;
+}
+
+export function replayMaterializationInput(
+  entry: FinalizationRecoveryEntry, candidate: ParsedGraphScopedFinalization,
+): FinalizationRecoveryLiveInput {
+  return finalizationPreparationInput({ rawMessage: entry.rawMessage, contextGraphId: entry.contextGraphId,
+    candidate, ...(entry.sourcePeerId ? { sourcePeerId: entry.sourcePeerId } : {}) }, entry);
 }

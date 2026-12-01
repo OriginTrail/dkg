@@ -121,7 +121,7 @@ function materializer(
   options: { prepared?: Prepared; apply?: 'applied' | 'deferred' } = {},
 ) {
   return {
-    forReplay({ replay, candidate }: FinalizationReplayContext) {
+    forReplay({ replay, input: { candidate } }: FinalizationReplayContext) {
       return { prepare: this.prepare, recoverVerifiedEvidence: this.recoverVerifiedEvidence,
         findExactVerifiedMemoryCopy: () => this.findExactVerifiedMemoryCopy({
           contextGraphId: replay.contextGraphId, candidate, merkleRoot: ethers.getBytes(replay.merkleRoot),

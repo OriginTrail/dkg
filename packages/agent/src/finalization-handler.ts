@@ -1,4 +1,4 @@
-import { replayPreparationInput, type FinalizationReplayContext } from './finalization-recovery-materializer.js';
+import type { FinalizationReplayContext } from './finalization-recovery-materializer.js';
 import {
   decodeFinalizationMessage,
   contextGraphMetaUri,
@@ -383,12 +383,12 @@ export class FinalizationHandler {
     );
     const materializer: FinalizationRecoveryMaterializer<PreparedGraphScopedMaterialization> = {
       forReplay: (context) => {
-        const { replay, candidate } = context;
+        const { replay, input } = context;
         const observe = createVerifiedMemoryReplayObservation(this.store, {
-          contextGraphId: replay.contextGraphId, candidate, merkleRoot: ethers.getBytes(replay.merkleRoot),
+          contextGraphId: replay.contextGraphId, candidate: input.candidate, merkleRoot: ethers.getBytes(replay.merkleRoot),
         });
         return {
-          prepare: () => this.prepareGraphScopedMaterialization(replayPreparationInput(context), observe),
+          prepare: () => this.prepareGraphScopedMaterialization(input, observe),
           recoverVerifiedEvidence: () => this.recoverVerifiedGraphScopedEvidenceFromConfirmedVm(context, observe),
           findExactVerifiedMemoryCopy: async () => exactVerifiedMemoryCopyOf(await observe()),
         };
@@ -1177,7 +1177,7 @@ export class FinalizationHandler {
   private async recoverVerifiedGraphScopedEvidenceFromConfirmedVm(
     input: FinalizationReplayContext, observe: VerifiedMemoryReplayObservation,
   ): Promise<VerifiedGraphScopedFinalizationEvidence | undefined> {
-    const { replay, candidate } = input;
+    const { replay, input: { candidate } } = input;
     let kaId: bigint;
     let onChainContextGraphId: bigint;
     try {
