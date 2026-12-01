@@ -17,8 +17,8 @@ describe('correlated EXISTS binding declarations', () => {
       FILTER EXISTS { ?s <urn:r> ?deep FILTER(?deep != $inner) }
     } }`);
     const fixed = preserveExistsBindings(scope);
-    expect(fixed.source).toContain('VALUES (?s ?inner ?outside) { (UNDEF UNDEF UNDEF) }');
-    expect(fixed.source).toContain('VALUES (?s ?deep ?inner) { (UNDEF UNDEF UNDEF) }');
+    expect(fixed.source).toContain('VALUES (?inner ?outside) { (UNDEF UNDEF) }');
+    expect(fixed.source).toContain('VALUES (?deep ?inner) { (UNDEF UNDEF) }');
     expect(fixed.queryVariables.map(variable => variable.logicalName).sort())
       .toEqual(scope.queryVariables.map(variable => variable.logicalName).sort());
   });
@@ -32,6 +32,18 @@ describe('correlated EXISTS binding declarations', () => {
     expect(preserveExistsBindings(scope)).toBe(scope);
   });
 
+  it('does not place VALUES before a direct SELECT', () => {
+    const query = prepared('SELECT ?x WHERE { VALUES ?x { 1 } FILTER EXISTS { SELECT ?v WHERE { VALUES ?v { 1 } } } }');
+    expect(preserveExistsBindings(query)).toBe(query);
+  });
+
+  it('declares correlated filter inputs without predeclaring local BIND targets', () => {
+    const query = prepared('SELECT ?x WHERE { VALUES ?x { 1 } FILTER EXISTS { BIND(1 AS ?v) FILTER(?v = ?x) } }');
+    const rewritten = preserveExistsBindings(query).source;
+    expect(rewritten).toContain('VALUES (?x) { (UNDEF) }');
+    expect(rewritten).not.toContain('VALUES (?v');
+  });
+
   it('keeps solution bags, unbound variables and nested scope unchanged on the reference engine', async () => {
     const store = new OxigraphStore();
     const graph = 'urn:exists:reference';
@@ -43,6 +55,12 @@ describe('correlated EXISTS binding declarations', () => {
     const exists = '?s <urn:p> ?other FILTER(?other != ?o)';
     try {
       for (const body of [
+        ...['EXISTS', 'NOT EXISTS'].flatMap(operator => [
+          `VALUES ?x { 1 } FILTER ${operator} { BIND(1 AS ?v) FILTER(?v = ?x) }`,
+          `VALUES ?x { 1 } FILTER ${operator} { SELECT ?y WHERE { VALUES ?y { 1 } } }`,
+          `VALUES ?x { 1 } FILTER ${operator} { SELECT ?y WHERE { VALUES ?y { 1 } FILTER EXISTS { BIND(1 AS ?v) FILTER(?v = ?y) } } }`,
+          `VALUES ?x { 1 } FILTER ${operator} { { BIND(1 AS ?v) FILTER(?v = ?x) } FILTER(?v = ?x) }`,
+        ]),
         `?s <urn:p> ?o FILTER EXISTS { ${exists} }`,
         `?s <urn:p> ?o FILTER NOT EXISTS { ${exists} }`,
         `?s <urn:p> ?o BIND(EXISTS { ${exists} } AS ?has)`,

@@ -485,6 +485,7 @@ describe(`correlated EXISTS on ${endpoint ? 'Blazegraph' : 'Oxigraph'}`, () => {
       quad('urn:turn:single', 'urn:partOf', 'urn:session:one', graph),
       quad('urn:turn:ambiguous', 'urn:partOf', 'urn:session:one', graph),
       quad('urn:turn:ambiguous', 'urn:partOf', 'urn:session:two', graph),
+      quad('urn:exists:seed', 'urn:exists:value', '"1"^^<http://www.w3.org/2001/XMLSchema#integer>', graph),
     ]));
     await store.insert([quad('urn:turn:single', 'urn:partOf', 'urn:outside-session', outside)]);
   });
@@ -506,6 +507,24 @@ describe(`correlated EXISTS on ${endpoint ? 'Blazegraph' : 'Oxigraph'}`, () => {
         const result = await engine.query(`SELECT ${projection} WHERE { ${pattern} }`,
           { contextGraphId, view: 'verifiable-memory' });
         expect(bag(result.bindings)).toEqual(bag([...perGraph, ...perGraph]));
+      }
+    }
+  });
+
+  it.each(['EXISTS', 'NOT EXISTS'] as const)('preserves assignments and direct subqueries inside %s', async operator => {
+    const engine = new DKGQueryEngine(store);
+    for (const inner of [
+      'BIND(1 AS ?v) FILTER(?v = ?x)',
+      'SELECT ?y WHERE { VALUES ?y { 1 } }',
+      'SELECT ?y WHERE { <urn:exists:seed> <urn:exists:value> ?y FILTER EXISTS { BIND(1 AS ?v) FILTER(?v = ?y) } }',
+      '{ BIND(1 AS ?v) FILTER(?v = ?x) } FILTER(?v = ?x)',
+    ]) {
+      const body = `<urn:exists:seed> <urn:exists:value> ?x FILTER ${operator} { ${inner} }`;
+      for (const pattern of [body, `{ SELECT ?x WHERE { ${body} } }`]) {
+        const result = await engine.query(`SELECT ?x WHERE { ${pattern} }`,
+          { contextGraphId, view: 'verifiable-memory' });
+        expect(result.bindings, `${operator}: ${pattern}`).toHaveLength(operator === 'EXISTS' ? members.length : 0);
+        for (const row of result.bindings) expect(integer(row.x)).toBe(1);
       }
     }
   });
