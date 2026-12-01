@@ -1,3 +1,4 @@
+import { asyncAdmissionUsage } from '@origintrail-official/dkg-core';
 import type { PersistedLiftJob } from './lift-job.js';
 import { isHeldForChainProof } from './async-lift-retry-disposition.js';
 import { liftJobCheckedSigner } from './async-lift-publisher-utils.js';
@@ -29,3 +30,9 @@ export function classifyLiftJobOwnershipMode(job: PersistedLiftJob): LiftJobOwne
   }
 }
 
+/** Protect usage accounting for the entire ambiguous write, including reads that begin during it. */
+export async function withLiftWalletProofWrite<T>(job: PersistedLiftJob, atMs: number, write: () => Promise<T>): Promise<T> {
+  if (!job.claim || classifyLiftJobOwnershipMode(job) !== 'proof-bound') return await write();
+  const finish = asyncAdmissionUsage.beginLiftWalletWrite(job.claim.walletId, atMs);
+  try { return await write(); } finally { finish(); }
+}

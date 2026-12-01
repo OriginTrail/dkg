@@ -1,4 +1,4 @@
-import { classifyLiftJobOwnershipMode, type LiftJobOwnershipMode } from './async-lift-ownership-mode.js';
+import { classifyLiftJobOwnershipMode, withLiftWalletProofWrite, type LiftJobOwnershipMode } from './async-lift-ownership-mode.js';
 import type { AsyncLiftJournalCompletion, JournalOperation, JournalSection } from './async-lift-journal-completion.js';
 import { AsyncLiftWalletPersistence, walletLockJobIdFromRef, type WalletLockRecord, type WalletLockSnapshot } from './async-lift-wallet-persistence.js';
 import { completionTrace } from './async-lift-completion-trace.js';
@@ -393,8 +393,7 @@ export class AsyncLiftClaimCoordinator {
     }
     const next = this.renewActiveOwnership(candidate);
     this.dependencies.assertJobMatchesStatus(next);
-    this.recordProofBoundWallet(next);
-    const committed = await this.dependencies.writeJob(section, next, kind);
+    const committed = await withLiftWalletProofWrite(next, this.config.now(), () => this.dependencies.writeJob(section, next, kind));
     // A finish is the entry into a terminal state; repeating an update of a finalized or failed job is not one.
     // It is counted as soon as the write commits: the wallet cleanup below can still reject, and the retry
     // that follows finds the status unchanged and counts nothing.
@@ -752,8 +751,7 @@ export class AsyncLiftClaimCoordinator {
         // Inclusion becomes visible before release so a woken worker never observes an active
         // transaction as claimable. An already-included retry only repeats the release.
         if (before.status !== 'included') {
-          this.recordProofBoundWallet(included);
-          included = await this.dependencies.writeJob(section, included, 'included');
+          included = await withLiftWalletProofWrite(included, this.config.now(), () => this.dependencies.writeJob(section, included, 'included'));
         }
         await this.releaseJobOwnership(before);
         return included;
@@ -924,16 +922,10 @@ export class AsyncLiftClaimCoordinator {
     return decodedLiftJobOrThrow(await this.dependencies.readStatus(jobId));
   }
 
-  /** Fence the metric before proof can commit; a failed write remains conservatively busy until reread. */
-  private recordProofBoundWallet(job: LiftJob): void {
-    if (job.claim && classifyLiftJobOwnershipMode(job) === 'proof-bound') {
-      asyncAdmissionUsage.liftWalletBusy(job.claim.walletId, this.config.now());
-    }
-  }
-
   private async writeWalletLock(lock: WalletLockRecord, mode: LiftJobOwnershipMode): Promise<void> {
-    await this.walletLocks.write(lock);
-    if (lock.status === 'active') asyncAdmissionUsage.liftWalletBusy(lock.walletId, this.config.now(), mode === 'lease-bound' ? lock.expiresAt : undefined);
+    const finish = lock.status === 'active'
+      ? asyncAdmissionUsage.beginLiftWalletWrite(lock.walletId, this.config.now(), mode === 'lease-bound' ? lock.expiresAt : undefined) : () => {};
+    try { await this.walletLocks.write(lock); } finally { finish(); }
     claimTrace.emit('wallet_lock_written', { jobId: lock.jobId, expiresAt: lock.expiresAt, lockStatus: lock.status }, lock.walletId);
   }
 
@@ -946,12 +938,13 @@ export class AsyncLiftClaimCoordinator {
   }
 
   private async hasActiveWalletLock(walletId: string, trace: ClaimLockTrace): Promise<boolean> {
+    const observationVersion = asyncAdmissionUsage.liftWalletObservationVersion(walletId);
     const ownership = await this.walletLocks.readOwnership(walletId);
     const lock = ownership?.lock ?? null;
     const job = ownership?.job ?? null;
     const usableActiveLock = job !== null && lock !== null && this.isUsableActiveLock(lock, job);
     asyncAdmissionUsage.liftWalletObserved(walletId, usableActiveLock, this.config.now(),
-      job && classifyLiftJobOwnershipMode(job) === 'lease-bound' ? lock?.expiresAt : undefined);
+      job && classifyLiftJobOwnershipMode(job) === 'lease-bound' ? lock?.expiresAt : undefined, observationVersion);
     trace.emit('wallet_checked', {
       usableActiveLock, matching: job !== null && lock !== null && this.lockMatchesJob(lock, job),
       ownershipMode: job === null ? 'absent' : classifyLiftJobOwnershipMode(job),

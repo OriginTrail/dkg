@@ -31,7 +31,9 @@ ends at the recorded lease expiry, including when the next observation or stale-
 later. Renewing a live lease extends the same busy interval. A new claim after expiry preserves the
 free gap. Proof-bound ownership remains busy until release; a possibly committed proof write is
 counted conservatively as busy even if later wallet persistence fails. A fresh ownership read can
-reconcile that conservative observation. History before the first observation after process start,
+reconcile that conservative observation. Reads carry the wallet history version from before their
+store lookup; observations overlapping a write or predating a newer write are ignored. This
+prevents delayed lease reads from shortening renewed or proof-bound ownership. History before the first observation after process start,
 or before retained intervals, stays unknown.
 
 ## Backpressure observability

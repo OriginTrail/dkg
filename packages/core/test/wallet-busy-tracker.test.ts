@@ -187,4 +187,32 @@ describe('WalletBusyTracker', () => {
     expect(t.classify(250)).toBe('free');
   });
 
+  it.each([undefined, 400])('rejects an old observation after a newer ownership write with expiry %s', expiry => {
+    const t = tracker(['a']);
+    t.markBusy('a', 100, 200);
+    const observation = t.observationVersion('a');
+    t.markBusy('a', 130, expiry);
+    t.observe('a', true, 140, 200, observation);
+    expect(t.classify(250)).toBe('busy');
+    t.markFree('a', 300);
+    expect(t.classify(250)).toBe('busy');
+    expect(t.classify(300)).toBe('free');
+  });
+
+  it('ignores reads started during an ambiguous proof write, then permits a fresh reconciliation', () => {
+    const t = tracker(['a']);
+    t.markBusy('a', 100, 200);
+    const finish = t.beginOwnershipWrite('a', 130);
+    const during = t.observationVersion('a');
+    t.observe('a', true, 140, 200, during);
+    expect(t.classify(250)).toBe('busy');
+    finish();
+    t.observe('a', true, 150, 200, during);
+    expect(t.classify(250)).toBe('busy');
+    // A later read proves the attempted proof write never replaced the lease.
+    t.observe('a', false, 300, 200, t.observationVersion('a'));
+    expect(t.classify(199)).toBe('busy');
+    expect(t.classify(250)).toBe('free');
+  });
+
 });

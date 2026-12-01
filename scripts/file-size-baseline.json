@@ -127,7 +127,7 @@
     "packages/node-ui/src/ui/views/project/components/subgraph.tsx": 1808,
     "packages/node-ui/src/ui/views/project/helpers.ts": 895,
     "packages/publisher/src/ack-collector.ts": 1204,
-    "packages/publisher/src/async-lift-claim-session.ts": 997,
+    "packages/publisher/src/async-lift-claim-session.ts": 990,
     "packages/publisher/src/async-lift-publisher-impl.ts": 3747,
     "packages/publisher/src/async-lift-publisher-types.ts": 913,
     "packages/publisher/src/async-lift-retry-disposition.ts": 931,

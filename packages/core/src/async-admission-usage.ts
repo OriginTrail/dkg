@@ -253,9 +253,17 @@ export class AsyncAdmissionUsage {
     safely(() => this.wallets.markFree(walletId, atMs));
   }
 
+  liftWalletObservationVersion(walletId: string): number { return this.wallets.observationVersion(walletId); }
+
+  beginLiftWalletWrite(walletId: string, atMs: number, leaseExpiresAtMs?: number): () => void {
+    let finish = () => {};
+    safely(() => { finish = this.wallets.beginOwnershipWrite(walletId, atMs, leaseExpiresAtMs); });
+    return () => safely(finish);
+  }
+
   /** A read of a wallet's lock: `usable` includes proof-bound ownership, which has no time-based expiry. */
-  liftWalletObserved(walletId: string, usable: boolean, atMs: number, leaseExpiresAtMs?: number): void {
-    safely(() => this.wallets.observe(walletId, usable, atMs, leaseExpiresAtMs));
+  liftWalletObserved(walletId: string, usable: boolean, atMs: number, leaseExpiresAtMs?: number, version?: number): void {
+    safely(() => this.wallets.observe(walletId, usable, atMs, leaseExpiresAtMs, version));
   }
 
   /**
