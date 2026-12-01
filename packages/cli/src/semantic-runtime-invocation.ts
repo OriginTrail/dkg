@@ -19,6 +19,12 @@ export interface BoundSemanticInvocationOptions {
   /** Host-created child execution authority; never parsed from a caller payload. */
   composition?: TypeScriptComposition;
   expectedBindingDigest?: string;
+  /**
+   * When its caller waits no longer: the latest time (ms since the epoch) the Program may start, and a signal that
+   * stops it from starting. Checked just before the guest runs, after every admission check, so a slow one starts nothing late.
+   */
+  startBy?: number;
+  signal?: AbortSignal;
 }
 
 /** Invoke-only access to one tenant-approved, immutable Program/query pair. */
@@ -32,7 +38,7 @@ export async function invokeBoundSemanticProgram(
   authenticatedCaller: string | undefined,
   options: BoundSemanticInvocationOptions = {},
 ): Promise<SemanticInvocationResult> {
-  const { inputs, composition, expectedBindingDigest } = options;
+  const { inputs, composition, expectedBindingDigest, startBy, signal } = options;
   const denied = () => new SemanticProgramError('PROGRAM_INVOCATION_FORBIDDEN', 'This operation is not authorized for the caller', 403);
   const bindings = config.programBindings ?? [];
   if (!Array.isArray(bindings)) throw new Error('INVALID_PROGRAM_BINDINGS');
@@ -73,7 +79,7 @@ export async function invokeBoundSemanticProgram(
     };
     try {
       const result = await invokeTypeScriptProgram(agent, runtime, binding, digest, invocationId, config, authenticatedCaller,
-        inputs ?? [], assertAuthorized, composition);
+        inputs ?? [], assertAuthorized, composition, { by: startBy, signal });
       // Every waiter needs a current gate after the shared promise settles.
       await assertDisclosure(result.executionIri, 'completed');
       return { ...result, bindingDigest: digest };

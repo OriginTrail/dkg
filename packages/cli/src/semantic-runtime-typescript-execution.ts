@@ -110,7 +110,8 @@ export async function validateTypeScriptProgram(agent: DKGAgent,
 
 export async function invokeTypeScriptProgram(agent: DKGAgent, runtime: ConfiguredSemanticRuntimeService,
   binding: SemanticProgramBinding, digest: string, invocationId: string, config: SemanticRuntimeConfig,
-  caller: string, inputs: unknown[], authorized: () => Promise<void>, parent?: TypeScriptComposition): Promise<SemanticInvocationResult> {
+  caller: string, inputs: unknown[], authorized: () => Promise<void>, parent?: TypeScriptComposition,
+  start: { by?: number; signal?: AbortSignal } = {}): Promise<SemanticInvocationResult> {
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(invocationId))
     throw new SemanticProgramError('INVALID_INVOCATION_ID', 'invocationId must be a UUID', 400);
   invocationId = invocationId.toLowerCase();
@@ -221,6 +222,9 @@ export async function invokeTypeScriptProgram(agent: DKGAgent, runtime: Configur
     const childExecutions: string[] = [], startedAt = new Date();
     const trace = new ProgramTraceRecorder(runtime.store, executionIri);
     try {
+      // A caller that waits no longer, or whose time now leaves too little for the run, starts nothing.
+      if (start.signal?.aborted || (start.by !== undefined && Date.now() > start.by))
+        throw new SemanticProgramError('PROGRAM_EXECUTION_CANCELLED', 'The caller stopped waiting before the Program started', 409);
       const output = await runtime.typescript!.execute(artifact, inputJson,
         { ...grant, timeoutMs: Math.max(1, Math.min(grant.timeoutMs, budget.deadline - Date.now())) }, async effect => trace.call(
           { id: String(effect.id), kind: effect.kind, target: effect.kind === 'tool' ? effect.tool : effect.program }, async call => {

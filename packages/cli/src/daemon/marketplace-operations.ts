@@ -300,12 +300,12 @@ export function graphOperationBackend(node: DKGAgent, terms: OperationTerms, gra
       }
       const approval = gated.approvals[0]!;
       // Nothing starts once the seller stopped waiting, nor a run that could outlast the call: its own time must be left.
-      if (limits.signal.aborted || Date.now() + approval.typescript!.timeoutMs > deadline) {
-        throw new Error('too little of the call\'s time is left for its run');
-      }
+      // Checked here, and by the Graph Computer again just before the program starts, after its own admission checks.
+      const startBy = deadline - approval.typescript!.timeoutMs;
+      if (limits.signal.aborted || Date.now() > startBy) throw new Error('too little of the call\'s time is left for its run');
       try {
         const result = await invokeBoundSemanticProgram(node, runtime, terms.contextGraphId, terms.operationIri, invocationId, config, terms.invokeAs, {
-          inputs: inputs as unknown[], expectedBindingDigest: programBindingDigest(approval),
+          inputs: inputs as unknown[], expectedBindingDigest: programBindingDigest(approval), startBy, signal: limits.signal,
         });
         return result.outputs ?? [];
       } catch (err) {

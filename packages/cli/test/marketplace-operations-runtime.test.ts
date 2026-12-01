@@ -5,7 +5,9 @@
  * passes it, run once for a call, the same call again answered as the same
  * execution, and its repeat after the node restarts answered from the
  * execution record without running the program again. A program that fails
- * on a call is answered with the paid fixed answer, and so is its repeat.
+ * on a call is answered with the paid fixed answer, and so is its repeat. A
+ * call the seller stopped waiting for while the Graph Computer admitted it
+ * starts no program.
  */
 import { afterEach, expect, it, vi } from 'vitest';
 import { CallAnswerGone, OPERATION_FAILED, callServiceIdOf, type GraphOperationDefinition } from '@origintrail-official/dkg-marketplace';
@@ -61,6 +63,22 @@ it('runs an approved operation once per call, and answers a repeat after a resta
   expect(await backend.run(definition, INPUTS, limits(), { ...call, repeat: true })).toEqual(outputs);
   await expect(backend.run(definition, INPUTS, limits(), { requestDigest: `0x${'cd'.repeat(32)}`, repeat: true })).rejects.toBeInstanceOf(CallAnswerGone);
   expect(executeAfter).not.toHaveBeenCalled();
+});
+
+it('starts no program once the seller stopped waiting, however long the Graph Computer took to admit the call', async () => {
+  const { f, backend } = await sold('export function run(line) { return line; }');
+  const definition = await backend.describe() as GraphOperationDefinition;
+  const execute = vi.spyOn(f.target.runtime!.typescript!, 'execute');
+  const controller = new AbortController();
+  // The Graph Computer's own admission reads who may read the graph: the seller stops waiting while it does.
+  const canRead = f.agent.canReadContextGraph.bind(f.agent);
+  vi.spyOn(f.agent, 'canReadContextGraph').mockImplementation(async (...args: Parameters<typeof canRead>) => {
+    controller.abort();
+    return canRead(...args);
+  });
+  const call = { requestDigest: `0x${'12'.repeat(32)}`, repeat: false };
+  await expect(backend.run(definition, INPUTS, { ...limits(), signal: controller.signal }, call)).rejects.toMatchObject({ code: 'PROGRAM_EXECUTION_CANCELLED' });
+  expect(execute).not.toHaveBeenCalled();
 });
 
 it('answers a call its program fails on with the paid fixed answer, and its repeat after a restart with the same', async () => {

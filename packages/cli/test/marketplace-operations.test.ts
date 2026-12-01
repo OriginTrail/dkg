@@ -532,16 +532,22 @@ describe("an operation's backend", () => {
     const definition = await described();
     invoke.mockResolvedValue({ outputs: ['{"device":"urn:example:device:001"}'] });
     const inputs = ['urn:example:line:A'];
-    expect(await backendOf().run(definition, inputs, limits(), { requestDigest: DIGEST, repeat: false })).toEqual(['{"device":"urn:example:device:001"}']);
+    const of = limits();
+    const asked = Date.now();
+    expect(await backendOf().run(definition, inputs, of, { requestDigest: DIGEST, repeat: false })).toEqual(['{"device":"urn:example:device:001"}']);
     expect(invoke).toHaveBeenCalledWith(expect.anything(), runtime, CG, OP, invocationIdOf(DIGEST), config, SELF, {
-      inputs, expectedBindingDigest: programBindingDigest(approval()),
+      inputs, expectedBindingDigest: programBindingDigest(approval()), startBy: expect.any(Number), signal: of.signal,
     });
+    // Its program, 20 s at most, must start within the first 10 s of the call's 30: the Graph Computer checks so just before.
+    const { startBy } = invoke.mock.calls[0]![7] as { startBy: number };
+    expect(startBy - asked).toBeGreaterThanOrEqual(10_000);
+    expect(startBy - Date.now()).toBeLessThanOrEqual(10_000);
     // Re-approved with nothing that runs changed: the call runs that approval.
     const reapproved = approval({ authorizationRevision: 2, allowedCallerAgentAddresses: [SELF, OTHER_SELF] });
     config = { programBindings: [reapproved] };
     invoke.mockResolvedValue({});
     expect(await backendOf().run(definition, [], limits(), { requestDigest: DIGEST, repeat: false })).toEqual([]);
-    expect(invoke.mock.calls[1]![7]).toEqual({ inputs: [], expectedBindingDigest: programBindingDigest(reapproved) });
+    expect(invoke.mock.calls[1]![7]).toMatchObject({ inputs: [], expectedBindingDigest: programBindingDigest(reapproved) });
   });
 
   it.each([
