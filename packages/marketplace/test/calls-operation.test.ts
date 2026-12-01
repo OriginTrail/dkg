@@ -165,6 +165,10 @@ describe("an operation's call", () => {
   it('gives the one fixed answer that its program failed on the call, and nothing else in its place', () => {
     const limits = { maxRows: 2, maxResultBytes: 1_000 };
     expect(operationOutputOf({ failed: 'the operation failed' }, limits)).toBe(OPERATION_FAILED);
+    // Within the offer's bytes as any output: its RFC 8785 JSON is 33 bytes.
+    expect(new TextEncoder().encode(canonicalizeJson(OPERATION_FAILED as never)).length).toBe(33);
+    expect(operationOutputOf(OPERATION_FAILED, { maxRows: 2, maxResultBytes: 33 })).toBe(OPERATION_FAILED);
+    expect(() => operationOutputOf(OPERATION_FAILED, { maxRows: 2, maxResultBytes: 32 })).toThrow(expect.objectContaining({ code: 'ResultTooLarge' }));
     expect(callOutputOf(OPERATION, OPERATION_FAILED, limits)).toBe(OPERATION_FAILED);
     expect(Object.isFrozen(OPERATION_FAILED)).toBe(true);
     for (const near of [{ failed: 'no such line: A' }, { failed: 'the operation failed', why: 'no such line' }, { failed: true }, {}]) {

@@ -254,6 +254,19 @@ describe('an operation whose program failed on the call', () => {
     expect(backend.executions).toBe(1);
   });
 
+  it('is refused with no receipt when the fixed answer is over the bytes its service states, and paid where they hold it', async () => {
+    // The fixed answer's RFC 8785 JSON is 33 bytes.
+    backend.next = OPERATION_FAILED;
+    const tight = await ready({ call: { maxResultBytes: 32 } });
+    const subscription = await fund();
+    const request = await requestFor(subscription);
+    expect(codeOf(await tight.serve(wire(request), 'buyer-peer'))).toBe('ResultTooLarge');
+    expect(tight.ledger.nonceUsed(request.subscriptionId, '0')).toBe(false);
+    const holding = await ready({ call: { maxResultBytes: 33 } });
+    const paid = await holding.serve(wire(await requestFor(subscription, { nonce: 1n })), 'buyer-peer');
+    expect(paid).toMatchObject({ ok: true, result: { kind: 'call', output: OPERATION_FAILED } });
+  });
+
   it('is refused with no receipt when the seller could not run it, and its request is never answered as a paid failure', async () => {
     const seller = await ready();
     const request = await requestFor(await fund());

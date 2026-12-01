@@ -442,11 +442,15 @@ export function isOperationFailure(raw: unknown): boolean {
 export type OperationOutput = string[] | typeof OPERATION_FAILED;
 
 /**
- * An operation's output, checked: `OPERATION_FAILED`, or its outputs, as the Graph Computer gives them, each text; at
- * most `maxRows` of them and `maxResultBytes` bytes of RFC 8785 JSON. Throws `CallOutputError`.
+ * An operation's output, checked: `OPERATION_FAILED`, or its outputs, as the Graph Computer gives them, each text, at
+ * most `maxRows` of them; either within `maxResultBytes` bytes of RFC 8785 JSON, as the offer states it, so a service
+ * whose limit is below the fixed answer's bytes answers no failure as paid. Throws `CallOutputError`.
  */
 export function operationOutputOf(raw: unknown, limits: { maxRows: number; maxResultBytes: number }): OperationOutput {
-  if (isOperationFailure(raw)) return OPERATION_FAILED;
+  if (isOperationFailure(raw)) {
+    checkBytes(OPERATION_FAILED, limits.maxResultBytes);
+    return OPERATION_FAILED;
+  }
   if (!Array.isArray(raw) || !raw.every((v) => typeof v === 'string')) throw new CallOutputError('Malformed', 'the output must be the operation\'s outputs, as text');
   if (raw.length > limits.maxRows) throw new CallOutputError('ResultTooLarge', `the output has more than ${limits.maxRows} outputs`);
   checkBytes(raw, limits.maxResultBytes);
