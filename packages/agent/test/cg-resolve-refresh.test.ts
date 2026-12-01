@@ -505,6 +505,7 @@ describe('refreshMetaFromCurator', () => {
           completed: true,
         }),
         store: {
+        atomicSparqlModify: true,
           insert: async (quads: Quad[]) => { staged = quads; },
           update: async () => undefined,
           dropGraph: async () => undefined,
@@ -567,6 +568,7 @@ describe('refreshMetaFromCurator', () => {
         completed: true,
       }),
       store: {
+        atomicSparqlModify: true,
         insert: async () => { targetMutated = true; },
         update: async () => { targetMutated = true; },
         dropGraph: async () => { targetMutated = true; },
@@ -679,7 +681,7 @@ describe('refreshMetaFromCurator', () => {
         duringFetch?: () => void;
         /** Sees each write of the staged replacement, in order. */
         onStoreWrite?: (operation: 'insert' | 'update' | 'dropGraph') => void;
-        /** A real store takes the per-subject replacement path instead. */
+        /** A real store executes the staged transaction. */
         store?: OxigraphStore;
       } = {},
     ): Promise<{ refreshed: boolean; mutated: boolean }> {
@@ -710,6 +712,7 @@ describe('refreshMetaFromCurator', () => {
           };
         },
         store: hooks.store ?? {
+          atomicSparqlModify: true,
           insert: async () => { mutated = true; hooks.onStoreWrite?.('insert'); },
           update: async () => { mutated = true; hooks.onStoreWrite?.('update'); },
           dropGraph: async () => { mutated = true; hooks.onStoreWrite?.('dropGraph'); },
@@ -777,6 +780,22 @@ describe('refreshMetaFromCurator', () => {
       expect(result).toEqual({ refreshed: false, mutated: false });
     });
 
+    it('refuses a store without declared atomic modify before any staging or authority mutation', async () => {
+      const store = new OxigraphStore();
+      try {
+        Object.defineProperty(store, 'atomicSparqlModify', { value: undefined });
+        let writes = 0;
+        const insert = store.insert.bind(store);
+        const update = store.update.bind(store);
+        store.insert = async (...args) => { writes += 1; return insert(...args); };
+        store.update = async (...args) => { writes += 1; return update(...args); };
+        const result = await refreshAfterApproval(publicSnapshotWithMember({ includeMember: true }), 'public', { store });
+        expect(result.refreshed).toBe(false);
+        expect(writes).toBe(0);
+        expect(await store.countQuads()).toBe(0);
+      } finally { await store.close(); }
+    });
+
     it('does not activate a staged public snapshot once the public authority stops holding', async () => {
       let publicNow = true;
       const acceptance = await publicAcceptance(() => publicNow);
@@ -817,7 +836,7 @@ describe('refreshMetaFromCurator', () => {
       expect(writes).toEqual(['insert', 'dropGraph']);
     });
 
-    it('leaves the whole projection unchanged when the public authority stops holding before the subject writes', async () => {
+    it('leaves the whole projection unchanged when the public authority stops holding before the atomic projection update', async () => {
       const store = new OxigraphStore();
       try {
         const metaGraph = contextGraphMetaGraphUri(contextGraphId);
@@ -843,10 +862,11 @@ describe('refreshMetaFromCurator', () => {
 
         let publicNow = true;
         const acceptance = await publicAcceptance(() => publicNow);
-        store.query = async (sparql, options) => {
-          // Registered private while the replacement reads the current projection.
-          if (options?.source === 'agent.metaRefresh.readLocalDelegations') publicNow = false;
-          return query(sparql, options);
+        const insert = store.insert.bind(store);
+        store.insert = async (quads, options) => {
+          await insert(quads, options);
+          // Registered private while the new projection was staged.
+          if (options?.source === 'agent.metaRefresh.stage') publicNow = false;
         };
         const replacedSubjects: string[] = [];
         const replaceSubject = store.replaceSubject.bind(store);
@@ -957,6 +977,7 @@ describe('refreshMetaFromCurator', () => {
         };
       },
       store: {
+        atomicSparqlModify: true,
         insert: async (quads: Quad[]) => { staged = quads; },
         update: async (sparql: string) => { replacementUpdate = sparql; },
         dropGraph: async () => undefined,
@@ -1118,6 +1139,7 @@ describe('refreshMetaFromCurator', () => {
         };
       },
       store: {
+        atomicSparqlModify: true,
         insert: async (quads: Quad[]) => {
           storedSnapshots.push(quads.map((quad) => ({ ...quad, graph: metaGraph })));
         },
@@ -1182,6 +1204,7 @@ describe('refreshMetaFromCurator', () => {
         completed: true,
       }),
       store: {
+        atomicSparqlModify: true,
         insert: async () => { targetMutated = true; },
         update: async () => { targetMutated = true; },
         dropGraph: async () => { targetMutated = true; },
@@ -1236,6 +1259,7 @@ describe('refreshMetaFromCurator', () => {
         completed: true,
       }),
       store: {
+        atomicSparqlModify: true,
         insert: async () => undefined,
         update: async () => { targetUpdates += 1; },
         dropGraph: async () => undefined,
@@ -1268,6 +1292,7 @@ describe('refreshMetaFromCurator', () => {
     const freshCurator = 'did:dkg:agent:0x0000000000000000000000000000000000000002';
     const staleAgent = '0x0000000000000000000000000000000000000011';
     const freshAgent = '0x0000000000000000000000000000000000000022';
+    const concurrentRevokedAgent = '0x0000000000000000000000000000000000000044';
     const revokedAgent = '0x0000000000000000000000000000000000000033';
     const staleDelegation = `did:dkg:agent-delegation:${contextGraphId}:${staleAgent}`;
     const freshDelegation = `did:dkg:agent-delegation:${contextGraphId}:${freshAgent}`;
@@ -1297,6 +1322,17 @@ describe('refreshMetaFromCurator', () => {
         { subject: pendingJoinRequest, predicate: 'https://dkg.network/ontology#requestStatus', object: '"pending"', graph: metaGraph },
         { subject: localDraftLifecycle, predicate: 'https://dkg.network/ontology#kaNumber', object: '"42"', graph: metaGraph },
       ]);
+      const insert = store.insert.bind(store);
+      store.insert = async (quads, options) => {
+        await insert(quads, options);
+        if (options?.source === 'agent.metaRefresh.stage') {
+          // Node-local writes after the snapshot was read survive the server-side replacement.
+          await insert([
+            { subject: contextGraphUri, predicate: DKG_ONTOLOGY.DKG_REVOKED_AGENT, object: `"${concurrentRevokedAgent}"`, graph: metaGraph },
+            { subject: 'urn:local:concurrent-ka', predicate: 'urn:local:version', object: '"3"', graph: metaGraph },
+          ]);
+        }
+      };
       const freshSnapshot: Quad[] = [
         { subject: contextGraphUri, predicate: DKG_ONTOLOGY.RDF_TYPE, object: DKG_ONTOLOGY.DKG_CONTEXT_GRAPH, graph: metaGraph },
         { subject: contextGraphUri, predicate: DKG_ONTOLOGY.DKG_ACCESS_POLICY, object: '"private"', graph: metaGraph },
@@ -1367,6 +1403,8 @@ describe('refreshMetaFromCurator', () => {
         p: DKG_ONTOLOGY.DKG_REVOKED_AGENT,
         o: `"${revokedAgent}"`,
       });
+      expect(rows).toContainEqual({ s: contextGraphUri, p: DKG_ONTOLOGY.DKG_REVOKED_AGENT, o: `"${concurrentRevokedAgent}"` });
+      expect(rows).toContainEqual({ s: 'urn:local:concurrent-ka', p: 'urn:local:version', o: '"3"' });
       expect(rows.some((row) => row.o === staleCurator || row.o === `"${staleAgent}"`)).toBe(false);
       expect(rows.some((row) => row.s === staleDelegation)).toBe(false);
       expect(rows.some((row) => row.s === freshDelegation && row.o === '"fresh-peer"')).toBe(true);
@@ -1380,12 +1418,8 @@ describe('refreshMetaFromCurator', () => {
         p: 'https://dkg.network/ontology#kaNumber',
         o: '"42"',
       });
-      expect(replacedSubjects).toEqual([
-        freshDelegation,
-        contextGraphUri,
-        staleDelegation,
-      ]);
-      expect(wholeProjectionUpdates).toBe(0);
+      expect(replacedSubjects).toEqual([]);
+      expect(wholeProjectionUpdates).toBe(1);
       expect(invalidations).toBe(2);
       expect(projectionInvalidations).toBe(2);
       expect(subscription).toEqual({
@@ -1400,27 +1434,25 @@ describe('refreshMetaFromCurator', () => {
 
   it.each([
     {
-      boundary: 'root activation',
-      failedSubject: 'root',
+      boundary: 'before atomic commit',
+      failure: 'before',
       expectedAgent: 'stale',
       rejectedAgent: 'fresh',
     },
     {
-      boundary: 'stale delegation retirement',
-      failedSubject: 'stale',
+      boundary: 'after atomic commit',
+      failure: 'after',
       expectedAgent: 'fresh',
       rejectedAgent: 'stale',
     },
   ] as const)('keeps delegated authorization fail closed across $boundary failure', async ({
-    failedSubject,
+    failure,
     expectedAgent,
     rejectedAgent,
   }) => {
-    const contextGraphId = `private/partial-curator-replacement-${failedSubject}`;
-    const contextGraphUri = contextGraphDataGraphUri(contextGraphId);
+    const contextGraphId = `private/partial-curator-replacement-${failure}`;
     const staleAgent = '0x0000000000000000000000000000000000000011';
     const freshAgent = '0x0000000000000000000000000000000000000022';
-    const staleDelegation = `did:dkg:agent-delegation:${contextGraphId}:${staleAgent}`;
     const stalePeer = '12D3KooWStaleDelegationPeer';
     const freshPeer = '12D3KooWFreshDelegationPeer';
     const nowMs = Date.now();
@@ -1456,15 +1488,10 @@ describe('refreshMetaFromCurator', () => {
         } as never, contextGraphId);
       expect(await readAllowedPeers()).toEqual(new Map([[staleAgent, [stalePeer]]]));
 
-      const originalReplaceSubject = store.replaceSubject.bind(store);
-      store.replaceSubject = async (graph, subject, quads, options) => {
-        if (
-          (failedSubject === 'root' && subject === contextGraphUri)
-          || (failedSubject === 'stale' && subject === staleDelegation)
-        ) {
-          throw new Error(`simulated ${failedSubject} replacement failure`);
-        }
-        return originalReplaceSubject(graph, subject, quads, options);
+      const originalUpdate = store.update.bind(store);
+      store.update = async (sparql, options) => {
+        if (failure === 'after') await originalUpdate(sparql, options);
+        throw new Error(`simulated ${failure}-commit replacement failure`);
       };
       let listInvalidations = 0;
       const agent = {
@@ -1479,7 +1506,7 @@ describe('refreshMetaFromCurator', () => {
         discovery: {},
         fetchSyncPages: async () => ({
           quads: freshSnapshot,
-          checkpointKey: `partial-curator-replacement-${failedSubject}`,
+          checkpointKey: `partial-curator-replacement-${failure}`,
           resumedFromOffset: 0,
           completed: true,
         }),
@@ -1543,6 +1570,7 @@ describe('refreshMetaFromCurator', () => {
         completed: true,
       }),
       store: {
+        atomicSparqlModify: true,
         insert: async () => undefined,
         update: async () => {
           // Model ChangelogStore.update: inner SPARQL committed, then the
@@ -1615,6 +1643,7 @@ describe('refreshMetaFromCurator', () => {
         };
       },
       store: {
+        atomicSparqlModify: true,
         insert: async () => undefined,
         update: async () => { replacements += 1; },
         dropGraph: async () => undefined,
@@ -1690,6 +1719,7 @@ describe('refreshMetaFromCurator', () => {
         };
       },
       store: {
+        atomicSparqlModify: true,
         insert: async () => undefined,
         update: async () => { replacements += 1; },
         dropGraph: async () => undefined,

@@ -323,7 +323,7 @@ describe('automatic chain and curator discovery retain owned binding', () => {
     { initial: undefined, observed: OWNED, refused: true },
     { initial: FOREIGN, observed: OWNED, refused: true },
     { initial: undefined, observed: FOREIGN, refused: false },
-  ])('rechecks curator root activation after a committed delegation initial=$initial observed=$observed', async ({ initial, observed, refused }) => {
+  ])('rechecks curator activation after staging without publishing partial delegations initial=$initial observed=$observed', async ({ initial, observed, refused }) => {
     const f = await curatorFixture(false, false);
     f.state.setContextGraphSubscription(LOCAL, {
       ...f.state.subscribedContextGraphs.get(LOCAL)!,
@@ -342,48 +342,44 @@ describe('automatic chain and curator discovery retain owned binding', () => {
       subject: delegation, predicate: DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_PEER,
       object: '"fixture-peer"', graph: meta,
     });
-    const replace = f.agent.store.replaceSubject!.bind(f.agent.store);
-    const commits: string[] = [];
-    vi.spyOn(f.agent.store, 'replaceSubject').mockImplementation(async (graph, replacedSubject, quads, options) => {
-      const result = await replace(graph, replacedSubject, quads, options);
-      commits.push(replacedSubject);
-      if (replacedSubject === delegation) {
-        // This earlier native subject commit passed its own admission boundary.
+    const insert = f.agent.store.insert.bind(f.agent.store);
+    const update = vi.spyOn(f.agent.store, 'update');
+    vi.spyOn(f.agent.store, 'insert').mockImplementation(async (quads, options) => {
+      await insert(quads, options);
+      if (options?.source === 'agent.metaRefresh.stage') {
         f.state.setContextGraphSubscription(LOCAL, {
           ...f.state.subscribedContextGraphs.get(LOCAL)!,
           onChainId: observed, onChainHash: HASH,
         }, { persist: false });
       }
-      return result;
     });
 
     await expect(f.refresh()).resolves.toBe(!refused);
     if (refused) {
-      expect(commits).toEqual([delegation]);
+      expect(update).not.toHaveBeenCalled();
       expect(await rootRows()).toEqual(before);
     } else {
-      expect(commits).toEqual([delegation, subject]);
+      expect(update).toHaveBeenCalledOnce();
     }
     const retainedDelegation = await f.agent.store.query(
       'ASK WHERE { GRAPH <' + meta + '> { <' + delegation + '> <'
       + DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_PEER + '> "fixture-peer" } }',
     );
-    expect(retainedDelegation).toEqual({ type: 'boolean', value: true });
+    expect(retainedDelegation).toEqual({ type: 'boolean', value: !refused });
     expect(f.state.subscribedContextGraphs.get(LOCAL)?.onChainId).toBe(observed);
   });
 
-  it('rechecks the native binding after awaited projection reads before activation', async () => {
+  it('rechecks the native binding after awaited staging before activation', async () => {
     const f = await curatorFixture(false, false);
-    const query = f.agent.store.query.bind(f.agent.store);
-    vi.spyOn(f.agent.store, 'query').mockImplementation(async (sparql, options) => {
-      const result = await query(sparql, options);
-      if (options?.source === 'agent.metaRefresh.readLocalRevocations') {
+    const insert = f.agent.store.insert.bind(f.agent.store);
+    vi.spyOn(f.agent.store, 'insert').mockImplementation(async (quads, options) => {
+      await insert(quads, options);
+      if (options?.source === 'agent.metaRefresh.stage') {
         f.state.setContextGraphSubscription(LOCAL, {
           ...f.state.subscribedContextGraphs.get(LOCAL)!,
           onChainId: OWNED, onChainHash: HASH,
         }, { persist: false });
       }
-      return result;
     });
     const replace = vi.spyOn(f.agent.store, 'replaceSubject');
     await expect(f.refresh()).resolves.toBe(false);
