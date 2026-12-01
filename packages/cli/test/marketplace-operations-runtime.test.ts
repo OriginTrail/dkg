@@ -92,6 +92,28 @@ it('starts no program once the seller stopped waiting, however long the Graph Co
   expect(execute).not.toHaveBeenCalled();
 });
 
+it('starts no program once the Graph Computer\'s admission left too little of the call\'s time, its seller still waiting', async () => {
+  const { f, backend } = await sold('export function run(line) { return line; }');
+  const definition = await backend.describe() as GraphOperationDefinition;
+  const execute = vi.spyOn(f.target.runtime!.typescript!, 'execute');
+  const now = Date.now.bind(Date);
+  let ahead = 0;
+  const clock = vi.spyOn(Date, 'now').mockImplementation(() => now() + ahead);
+  // Its admission reads who may read the graph: 15 s go by meanwhile, which leaves 25 s of the call's 40 for a 30 s program.
+  const canRead = f.agent.canReadContextGraph.bind(f.agent);
+  vi.spyOn(f.agent, 'canReadContextGraph').mockImplementation(async (...args: Parameters<typeof canRead>) => {
+    ahead = 15_000;
+    return canRead(...args);
+  });
+  try {
+    const call = { requestDigest: `0x${'78'.repeat(32)}`, repeat: false };
+    await expect(backend.run(definition, INPUTS, limits(), call)).rejects.toMatchObject({ code: 'PROGRAM_EXECUTION_CANCELLED' });
+    expect(execute).not.toHaveBeenCalled();
+  } finally {
+    clock.mockRestore();
+  }
+});
+
 it('keeps a sold call\'s execution to the query semantics it pinned: the same invocation under others is refused, after a restart too', async () => {
   const { f, backend } = await sold('export function run(line) { return line; }');
   const definition = await backend.describe() as GraphOperationDefinition;
