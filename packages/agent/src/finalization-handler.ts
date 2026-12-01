@@ -65,7 +65,7 @@ import {
   type FinalizationRecoveryReplayOutcome,
 } from './finalization-recovery.js';
 import { FinalizationRecoveryWorker } from './finalization-recovery-worker.js';
-import { findExactVerifiedMemoryCopy, reportUnmatchedGraphScopedSwmHead } from './finalization-verified-memory-copy.js';
+import { createVerifiedMemoryReplayObservation, exactVerifiedMemoryCopyOf, resolveExactVerifiedMemoryCopy, findExactVerifiedMemoryCopy, reportUnmatchedGraphScopedSwmHead, type VerifiedMemoryReplayObservation } from './finalization-verified-memory-copy.js';
 import type {
   FinalizationRecoveryEntry,
   FinalizationRecoveryStore,
@@ -381,6 +381,14 @@ export class FinalizationHandler {
       options.runtime ?? options.lifecycleLogOptions,
     );
     const materializer: FinalizationRecoveryMaterializer<PreparedGraphScopedMaterialization> = {
+      forReplay: (query) => {
+        const observe = createVerifiedMemoryReplayObservation(this.store, query);
+        return {
+          prepare: (input) => this.prepareGraphScopedMaterialization(input, observe),
+          recoverVerifiedEvidence: (input) => this.recoverVerifiedGraphScopedEvidenceFromConfirmedVm(input, observe),
+          findExactVerifiedMemoryCopy: async () => exactVerifiedMemoryCopyOf(await observe()),
+        };
+      },
       prepare: (input) => this.prepareGraphScopedMaterialization(input),
       apply: (input) => this.applyPreparedGraphScopedMaterialization(input),
       recoverVerifiedEvidence: (input) => (
@@ -723,6 +731,7 @@ export class FinalizationHandler {
   /** Resolve and verify the exact RDF state that a graph-scoped command may apply. */
   private async prepareGraphScopedMaterialization(
     input: FinalizationRecoveryLiveInput,
+    observe?: VerifiedMemoryReplayObservation,
   ): Promise<PreparedGraphScopedMaterialization | undefined> {
     const { candidate: parsed, contextGraphId, sourcePeerId } = input;
     const { msg } = parsed;
@@ -774,7 +783,7 @@ export class FinalizationHandler {
       || (head.privateMerkleRoot?.toLowerCase() ?? undefined)
         !== (privateMerkleRoot ? ethers.hexlify(privateMerkleRoot).toLowerCase() : undefined)
     ) {
-      await reportUnmatchedGraphScopedSwmHead(this.store, this.log, ctx, contextGraphId, parsed);
+      await reportUnmatchedGraphScopedSwmHead(this.store, this.log, ctx, contextGraphId, parsed, observe);
       return undefined;
     }
     const trustedWireAccess = wireAccessPolicy !== undefined
@@ -1174,7 +1183,7 @@ export class FinalizationHandler {
       kaId: string;
     };
     candidate: ParsedGraphScopedFinalization;
-  }): Promise<VerifiedGraphScopedFinalizationEvidence | undefined> {
+  }, observe?: VerifiedMemoryReplayObservation): Promise<VerifiedGraphScopedFinalizationEvidence | undefined> {
     const { replay, candidate } = input;
     let kaId: bigint;
     let onChainContextGraphId: bigint;
@@ -1186,31 +1195,12 @@ export class FinalizationHandler {
       return undefined;
     }
 
-    const resolution = await resolveConfirmedGraphScopedVm(this.store, {
-      contextGraphId: replay.contextGraphId,
-      ual: replay.ual,
-      merkleRoot: ethers.getBytes(replay.merkleRoot),
-      kaId,
-      batchId: candidate.batchId,
-      ...(candidate.msg.subGraphName
-        ? { subGraphName: candidate.msg.subGraphName }
-        : {}),
-    });
-    if (resolution.status !== 'verified') return undefined;
-
+    const observed = await (observe ? observe() : resolveExactVerifiedMemoryCopy(this.store, {
+      contextGraphId: replay.contextGraphId, candidate, merkleRoot: ethers.getBytes(replay.merkleRoot),
+    }));
+    if (observed.kind !== 'receipt-backed') return undefined;
+    const { resolution } = observed;
     const { envelope } = resolution;
-    if (
-      envelope.transactionHash?.toLowerCase() !== candidate.msg.txHash.toLowerCase()
-      || envelope.assertionVersion !== candidate.assertionVersion
-      || envelope.publicTripleCount !== candidate.publicTripleCount
-      || envelope.privateTripleCount !== candidate.privateTripleCount
-      || (envelope.privateMerkleRoot
-        ? ethers.hexlify(envelope.privateMerkleRoot).toLowerCase()
-        : undefined) !== (candidate.privateMerkleRoot
-        ? ethers.hexlify(candidate.privateMerkleRoot).toLowerCase()
-        : undefined)
-      || envelope.batchId !== candidate.batchId
-    ) return undefined;
 
     const recovery = await recoverReceiptBackedGraphScopedEvidence({
       store: this.store,

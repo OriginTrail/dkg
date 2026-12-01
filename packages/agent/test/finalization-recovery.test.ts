@@ -113,6 +113,7 @@ function recoveryChain(overrides: Partial<ChainAdapter> = {}): ChainAdapter {
 
 function recoveryMaterializer() {
   return {
+    forReplay() { return this; },
     prepare: async () => ({
       onChainContextGraphId: '42',
       localTopicOnChainContextGraphId: '42',

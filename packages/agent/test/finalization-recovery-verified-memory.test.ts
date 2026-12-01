@@ -119,6 +119,7 @@ function materializer(
   options: { prepared?: Prepared; apply?: 'applied' | 'deferred' } = {},
 ) {
   return {
+    forReplay() { return this; },
     prepare: vi.fn(async (): Promise<Prepared | undefined> => options.prepared),
     apply: async () => options.apply ?? 'applied',
     recoverVerifiedEvidence: async () => undefined,
