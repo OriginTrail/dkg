@@ -4,6 +4,7 @@ import { afterEach, expect, it } from 'vitest';
 import { NoChainAdapter } from '@origintrail-official/dkg-chain';
 import { createRfc64RolloutAgentHarness, RFC64_ROLLOUT_DEPLOYMENT as DEPLOYMENT } from './_helpers/rfc64-rollout-agent-harness.js';
 import { makeTestKaNumberAllocator } from './_helpers/ka-allocator.js';
+import { allowAllNetworkAdmission, asSyncOnConnectTestAgent } from './_helpers/sync-on-connect-test-fixture.js';
 import type { DKGAgent } from '../src/index.js';
 
 const { startAgent, stopAgent, cleanup } = createRfc64RolloutAgentHarness();
@@ -27,8 +28,7 @@ async function node(name: string, byte: string) {
     syncOnConnectEnabled: true, syncSharedMemoryOnConnect: true, durableSyncEnabled: true,
   } });
   // Peer identity admission is outside this loopback catalog/data recovery test.
-  const admission = Reflect.get(agent, 'networkAdmissionCoordinator');
-  admission.isAcceptedPeer = () => true; admission.isRejectedPeer = () => false; admission.ensureAdmitted = async () => true;
+  allowAllNetworkAdmission(asSyncOnConnectTestAgent(agent));
   return agent;
 }
 async function connect(a: DKGAgent, b: DKGAgent) {
