@@ -416,6 +416,24 @@ describe("an operation's backend", () => {
     expect(logs[0]).toMatch(message);
   });
 
+  it('describes none when a child it calls is of a graph the node may not sell, though its own graph may be sold', async () => {
+    const childGraph = 'cg-child';
+    const child = childOf(1, [], {
+      contextGraphId: childGraph,
+      program: { contextGraphId: childGraph, programIri: 'urn:example:program:child-1', programLayer: 'vm', authorAgentAddress: SELF, sourceHash: sha('child 1') },
+    });
+    config = { programBindings: [calling(approval(), [child]), child] };
+    loadProgram.mockImplementation(async (_node: unknown, _graph: string, programIri: string) =>
+      (programIri === PROGRAM ? program({ permittedPrograms: [child.program.programIri] }) : childProgram(1)));
+    // Both graphs may be sold: it is described.
+    expect(await backendOf().describe()).toMatchObject({ kind: 'graph-operation', operationIri: OP });
+    // The child's graph alone is private and not the node's own: none, for the child's graph.
+    const policy = vi.fn(async (graph: string) => ({ accessPolicy: graph === childGraph ? 1 : 0 }));
+    expect(await backendOf(nodeWith([ITEM], { getContextGraphOnChainPolicy: policy })).describe()).toBeNull();
+    expect(policy).toHaveBeenCalledWith(CG);
+    expect(logs.at(-1)).toMatch(/cg-child is not a graph this node may sell/);
+  });
+
   it('says again why it cannot be sold once it could be in between', async () => {
     const backend = backendOf();
     runtime = null;
