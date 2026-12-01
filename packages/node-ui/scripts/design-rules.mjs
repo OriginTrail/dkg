@@ -270,12 +270,16 @@ export function classify(prop, value) {
     for (const w of others()) if (parseFloat(w) > 0) out.push({ kind: 'spacing', value: w, unit: true });
   } else if (p === 'font') {
     // The shorthand is `[style] [weight] size[/line-height] family`. The size is the term just
-    // before the "/", or with no "/" the first length or function (`var(--fs-*)`, `calc()`).
+    // before the "/". With no "/" it's the first length, else the first function other than
+    // var() (`calc()`), else the first var() (`var(--fs-*)`): a var() before a length can be
+    // the style or the weight (`var(--weight) 15px …`), and a length is never either.
     // Only that term is a type size: a px line height after the "/" is not one.
     const slash = tree.findIndex((n) => n.type === 'div' && n.value === '/');
     const before = (slash === -1 ? tree : tree.slice(0, slash)).filter((n) => n.type !== 'space');
     const size = slash === -1
-      ? before.find((n) => n.type === 'function' || (n.type === 'word' && /^-?\d*\.?\d+[a-z%]+$/i.test(n.value)))
+      ? (before.find((n) => n.type === 'word' && /^-?\d*\.?\d+[a-z%]+$/i.test(n.value))
+        ?? before.find((n) => n.type === 'function' && n.value.toLowerCase() !== 'var')
+        ?? before.find((n) => n.type === 'function'))
       : before[before.length - 1];
     // Checked as font-size would check it: a word, or a function such as calc() or clamp()
     // by the literals inside it (a var() is a token, so it adds nothing).

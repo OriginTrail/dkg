@@ -361,10 +361,15 @@ describe('design check', { timeout: 60_000 }, () => {
     expect(kinds('600 clamp(13px, 2vw, 15px)/1.9 sans-serif')).toEqual(['type size 13px', 'type size 15px', 'type size 2vw', 'line height 1.9']);
     expect(kinds('600 clamp(13px, 2vw, 15px) sans-serif')).toEqual(classify('font-size', 'clamp(13px, 2vw, 15px)').map((h: { kind: string; value: string }) => `${h.kind} ${h.value}`));
     expect(kinds('600 calc(var(--fs-control)) sans-serif')).toEqual([]);
+    // A var() before the size can be the style or weight: the size after it is still checked.
+    expect(kinds('var(--weight) 15px var(--font-sans)')).toEqual(['type size 15px']);
+    expect(kinds('var(--weight) calc(15px) var(--font-sans)')).toEqual(['type size 15px']);
+    expect(kinds('var(--weight) var(--fs-control) var(--font-sans)')).toEqual([]);
     // Through a stylesheet, an off-scale functional size fails.
     const off = (css: string) => checkText(system, css, 'x.css').filter((f: { offScale?: boolean }) => f.offScale).map((f: { kind: string; value: string }) => `${f.kind} ${f.value}`);
     expect(off('.a { font: 600 calc(15px) sans-serif; }')).toEqual(['type size 15px']);
     expect(off('.a { font: 600 var(--fs-control)/var(--lh-body) sans-serif; }')).toEqual([]);
+    expect(off('.a { font: var(--weight) 15px var(--font-sans); }')).toContain('type size 15px');
     expect(kinds('italic 300 13px/1 sans-serif')).toEqual(['type size 13px', 'weight 300']);
     expect(kinds('inherit')).toEqual([]);
   });
