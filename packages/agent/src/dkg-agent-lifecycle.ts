@@ -576,7 +576,7 @@ import {
   type OwedLegacySwmRetirementsV1,
 } from './internal/owed-legacy-swm-retirements.js';
 import {
-  rfc64SharedMemoryAuthorityWaitV1, isRfc64SharedMemoryAuthorityPendingV1,
+  rfc64SharedMemoryAuthorityWaitV1,
   sharedMemoryAuthorityWaitsOf,
   SharedMemorySyncAuthorityCheck,
   type SharedMemoryAuthorityWaitSink,
@@ -9621,14 +9621,13 @@ export class LifecycleSyncMethods extends DKGAgentBase {
   ): Promise<SwmReadAdmission> {
     try {
       opts.signal?.throwIfAborted();
-      const acceptedAuthority = this.resolveAcceptedRfc64SharedMemoryAuthorityV1(contextGraphId, opts);
+      const authority = this.resolveAcceptedRfc64SharedMemoryAuthorityV1(contextGraphId, opts);
       // Capture the wait before an await can accept a policy for this graph.
-      const catalogAuthorityPending = acceptedAuthority === false && isRfc64SharedMemoryAuthorityPendingV1(this, contextGraphId);
-      const authorityWait = catalogAuthorityPending && opts.onAuthorityWait !== undefined
-        ? rfc64SharedMemoryAuthorityWaitV1(this, contextGraphId) : undefined;
+      const authorityWait = opts.onAuthorityWait !== undefined
+        ? rfc64SharedMemoryAuthorityWaitV1(authority, this, contextGraphId) : undefined;
       return await resolveSharedMemoryAdmission({
         signal: opts.signal,
-        acceptedAuthority, catalogAuthorityPending,
+        authority,
         legacyLane: async () => {
           const admission = await this.resolvePrivateRootSwmLegacyLaneV1(contextGraphId, opts);
           opts.signal?.throwIfAborted();

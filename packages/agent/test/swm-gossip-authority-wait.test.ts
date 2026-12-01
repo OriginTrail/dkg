@@ -224,6 +224,16 @@ describe('shared-memory gossip and sync of a graph whose RFC-64 authority is not
     expect(gossipLines('warn')).toEqual([]);
   });
 
+  it('preserves pending, allowed and denied decisions in the canonical authority resolver', () => {
+    expect(agent.resolveAcceptedRfc64SharedMemoryAuthorityV1(CG)).toBe('pending');
+    rfc64.transport = 'catalog-active';
+    expect(agent.resolveAcceptedRfc64SharedMemoryAuthorityV1(CG)).toBe('pending');
+    acceptPublicPolicy();
+    expect(agent.resolveAcceptedRfc64SharedMemoryAuthorityV1(CG)).toBe('allowed');
+    rfc64.accepted = 'private-without-this-node';
+    expect(agent.resolveAcceptedRfc64SharedMemoryAuthorityV1(CG)).toBe('denied');
+  });
+
   it('waits the same way when the transport is governed but no policy is accepted yet', async () => {
     rfc64.transport = 'catalog-active';
     await reconcile();

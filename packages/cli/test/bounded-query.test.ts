@@ -17,8 +17,6 @@ function composedAgent(overrides: Record<string, unknown> = {}) {
     config: {}, log: { info() {}, warn() {}, debug() {}, error() {} },
     store: { query: async () => ({ type: 'bindings', bindings: [] }) },
     subscribedContextGraphs: new Map(), localApprovedAgentByCG: new Map(),
-    isRfc64CatalogTransportAuthorityActiveV1: () => true,
-    readAcceptedRfc64CatalogAccessSnapshotV1: () => ({}),
     ...dependencies,
   });
   Object.defineProperty(agent, 'peerId', { value: peerId, configurable: true });
@@ -349,7 +347,7 @@ it('bounds stalled shared-memory metadata admission and prevents a late caller q
   const agent = composedAgent({
     queryEngine: { query: callerQuery }, log: { info() {} },
     resolveContextGraphReadAuthority: async () => ({ outcome: 'allowed', grantScope: 'public', source: 'registered-chain', reason: 'public' }),
-    resolveAcceptedRfc64SharedMemoryAuthorityV1: () => undefined,
+    resolveAcceptedRfc64SharedMemoryAuthorityV1: () => 'legacy',
     store: { query: metadata }, chain: {}, peerId: 'fixture',
     localApprovedAgentByCG: new Map(), subscribedContextGraphs: new Map(),
     isPrivateContextGraph: async () => false,
@@ -391,7 +389,7 @@ it.each(['unavailable', 'nonmember'] as const)('distinguishes legacy shared-memo
   const execute = vi.fn(async () => ({ bindings: [] }));
   const agent = composedAgent({ queryEngine: { query: execute }, log: { info() {} }, peerId: 'fixture',
     resolveContextGraphReadAuthority: async () => ({ outcome: 'allowed', grantScope: 'caller', source: 'registered-chain', reason: 'private-roster' }),
-    resolveAcceptedRfc64SharedMemoryAuthorityV1: () => false,
+    resolveAcceptedRfc64SharedMemoryAuthorityV1: () => 'denied',
     rfc64PrivateRootLegacyLaneAuthorityIdV1: () => 'test', listLocalAgents: () => [{ agentAddress: member }],
     getCgMeta: async () => meta,
     getOwnCgMetaFacts: async () => {
@@ -421,7 +419,7 @@ it('propagates metadata confirmation outages for both legacy and bounded shared-
   const execute = vi.fn();
   const agent = composedAgent({ queryEngine: { query: execute }, log: { info() {} }, peerId: 'fixture',
     resolveContextGraphReadAuthority: async () => ({ outcome: 'allowed', source: 'system', reason: 'fixture' }),
-    resolveAcceptedRfc64SharedMemoryAuthorityV1: () => undefined,
+    resolveAcceptedRfc64SharedMemoryAuthorityV1: () => 'legacy',
     resolveMetadataConfirmation: async () => { throw failure; },
     subscribedContextGraphs: new Map(),
   });
@@ -564,7 +562,7 @@ it.each(['unknown', 'thrown', 'ontology'] as const)('preserves metadata chain-pr
   const execute = vi.fn(async () => ({ bindings: [] }));
   const agent = composedAgent({ queryEngine: { query: execute }, log: { info() {} }, peerId: 'fixture',
     resolveContextGraphReadAuthority: async () => ({ outcome: 'allowed', grantScope: 'public', source: 'registered-chain', reason: 'fixture' }),
-    resolveAcceptedRfc64SharedMemoryAuthorityV1: () => undefined,
+    resolveAcceptedRfc64SharedMemoryAuthorityV1: () => 'legacy',
     resolveActivePublicContextGraphChainProof: async () => {
       if (proof === 'thrown') throw new Error('RPC unavailable');
       return { state: 'unknown', reason: 'rpc-failure' };
@@ -681,9 +679,7 @@ it('returns a retryable 503 while a locally created graph restores its SWM autho
     queryEngine: { query: execute }, localAgents: new Map([[member, {}]]),
     localContextGraphProvenance: { hasLocalCreate: () => true },
     resolveContextGraphReadAuthority: async () => ({ outcome: 'allowed', grantScope: 'caller', source: 'registered-chain', reason: 'private-roster' }),
-    resolveAcceptedRfc64SharedMemoryAuthorityV1: () => accepted,
-    isRfc64CatalogTransportAuthorityActiveV1: () => accepted,
-    readAcceptedRfc64CatalogAccessSnapshotV1: () => accepted ? {} : null,
+    resolveAcceptedRfc64SharedMemoryAuthorityV1: () => accepted ? 'allowed' : 'pending',
     rfc64CatalogAuthorityRefreshFailureReasonV1: () => null,
     resolvePrivateRootSwmLegacyLaneV1: async () => ({ outcome: 'denied' }),
   });

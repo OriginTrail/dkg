@@ -1,5 +1,7 @@
 import { ContextGraphReadAuthorityUnavailableError, type ContextGraphReadAuthorityDecision } from './context-graph-read-authority.js';
 import type { ContextGraphMetadataConfirmation } from './context-graph-meta-confirmation.js';
+/** One RFC-64 decision, including delegation to the legacy authority lane. */
+export type Rfc64SharedMemoryAuthority = 'allowed' | 'denied' | 'pending' | 'legacy';
 type AdmissionDecision = { outcome: 'allowed' | 'denied' };
 export type PrivateRootLegacyLaneAdmission = AdmissionDecision | {
   outcome: 'unavailable'; source: 'legacy-membership'; error: unknown;
@@ -42,8 +44,7 @@ export function resolvePrivateRootLegacyLaneAdmission(reads: {
 }
 
 export async function resolveSharedMemoryAdmission(reads: {
-  readonly acceptedAuthority: boolean | undefined;
-  readonly catalogAuthorityPending?: boolean;
+  readonly authority: Rfc64SharedMemoryAuthority;
   legacyLane(): Promise<PrivateRootLegacyLaneAdmission>;
   confirmedMetadata(): Promise<ContextGraphMetadataConfirmation>;
   readAuthority(): Promise<ContextGraphReadAuthorityDecision>;
@@ -51,12 +52,12 @@ export async function resolveSharedMemoryAdmission(reads: {
 }): Promise<SwmReadAdmission> {
   reads.signal?.throwIfAborted();
   try {
-    const accepted = reads.acceptedAuthority;
-    if (accepted === true) return { outcome: 'allowed' };
-    if (accepted === false) {
+    const authority = reads.authority;
+    if (authority === 'allowed') return { outcome: 'allowed' };
+    if (authority === 'denied' || authority === 'pending') {
       const legacy = await reads.legacyLane();
       reads.signal?.throwIfAborted();
-      if (legacy.outcome !== 'allowed') return legacy.outcome === 'denied' && reads.catalogAuthorityPending
+      if (legacy.outcome !== 'allowed') return legacy.outcome === 'denied' && authority === 'pending'
         ? { outcome: 'pending', source: 'catalog-authority' } : legacy;
     }
     const confirmation = await reads.confirmedMetadata();
