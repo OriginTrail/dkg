@@ -41,11 +41,16 @@ function itemOf(over: { sparql?: string; view?: 'verifiable-memory' | 'working-m
   return savedQuery;
 }
 
-/** A node whose catalog holds `items` in Verifiable Memory, of a graph whose access is `policy`, curated by `owner`. */
-function nodeWith(items: QueryCatalogItem[], policy: { accessPolicy?: number }, owner: string | null = `did:dkg:agent:${SELF}`) {
+/**
+ * A node whose catalog holds `items` in Verifiable Memory, of a graph whose access is `policy` and that the chain says
+ * `owner` owns now (`null`: the chain cannot tell). Its local metadata names the node itself as the curator whatever
+ * the chain says.
+ */
+function nodeWith(items: QueryCatalogItem[], policy: { accessPolicy?: number }, owner: string | null = SELF.toLowerCase()) {
   return {
     getContextGraphOnChainPolicy: vi.fn(async () => policy),
-    getContextGraphOwner: vi.fn(async () => owner),
+    getContextGraphOnChainOwner: vi.fn(async () => owner ?? undefined),
+    getContextGraphOwner: vi.fn(async () => `did:dkg:agent:${SELF}`),
     getDefaultAgentAddress: vi.fn(() => SELF),
     query: vi.fn(async (_sparql: string, options: { view?: string }) => ({
       bindings: options.view === 'verifiable-memory' ? encodeQueryCatalogBindings(items) : [],
@@ -74,13 +79,23 @@ describe('what a node may sell', () => {
 
   it.each([
     [{ accessPolicy: 0 }, null, true],
-    [{ accessPolicy: 1 }, `did:dkg:agent:${SELF.toUpperCase().replace('0X', '0x')}`, true],
-    [{ accessPolicy: 1 }, SELF, true],
-    [{ accessPolicy: 1 }, 'did:dkg:agent:0x0000000000000000000000000000000000000001', false],
+    [{ accessPolicy: 1 }, SELF.toLowerCase(), true],
+    [{ accessPolicy: 1 }, '0x0000000000000000000000000000000000000001', false],
     [{ accessPolicy: 1 }, null, false],
-    [{}, `did:dkg:agent:${SELF}`, false],
-  ])('sells a graph of access %j curated by %s: %s', async (policy, owner, sellable) => {
+    [{}, SELF.toLowerCase(), false],
+  ])('sells a graph of access %j that the chain says %s owns: %s', async (policy, owner, sellable) => {
     expect(await graphSellable(nodeWith([], policy, owner), CG)).toBe(sellable);
+  });
+
+  it('sells no private graph the chain says another now owns, though its local metadata still names this node, which may still read it', async () => {
+    const item = itemOf();
+    const node = nodeWith([item], { accessPolicy: 1 }, '0x0000000000000000000000000000000000000002');
+    expect(await node.getContextGraphOwner(CG)).toBe(`did:dkg:agent:${SELF}`);
+    const backend = catalogQueryBackend(node, { contextGraphId: CG, query: item.queryIri });
+    expect(await backend.describe()).toBeNull();
+    await expect(backend.run(callDefinitionOfItem(CG, item)!, { line: 'urn:example:line:A' }, limits()))
+      .rejects.toThrow(`${CG} is no longer a graph this node may sell`);
+    expect(node.query).not.toHaveBeenCalled();
   });
 
   it('sells no private graph when the node has no identity of its own', async () => {
@@ -117,7 +132,7 @@ describe("a call service's definition, read from the catalog", () => {
   it('runs nothing on a graph that can no longer be sold, though its definition was read while it could', async () => {
     const item = itemOf();
     const policy: { accessPolicy?: number } = { accessPolicy: 0 };
-    const node = nodeWith([item], policy, 'did:dkg:agent:0x0000000000000000000000000000000000000001');
+    const node = nodeWith([item], policy, '0x0000000000000000000000000000000000000001');
     const backend = catalogQueryBackend(node, { contextGraphId: CG, query: item.queryIri });
     const definition = await backend.describe();
     expect(definition).not.toBeNull();

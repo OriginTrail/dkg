@@ -509,7 +509,7 @@ function selectContextGraphRegistrationRoute(
 }
 
 /** Explicit dependencies of one finalized policy read; prototype-bound test hosts may lack them. */
-interface FinalizedContextGraphPolicyDependencies {
+export interface FinalizedContextGraphPolicyDependencies {
   /** Absent when the adapter (or a partial test host) has no finalized capability. */
   readonly readSnapshot:
     | ((
@@ -533,7 +533,7 @@ interface FinalizedContextGraphPolicyDependencies {
  * (a wall clock that stepped backwards) proves no age at all. The access bit
  * is immutable on chain and never needs this check.
  */
-function finalizedPublishPolicyIsFreshV1(
+export function finalizedPublishPolicyIsFreshV1(
   served: ContextGraphAuthorityProjectionServedEvidence | undefined,
   maxAgeMs: number,
 ): served is ContextGraphAuthorityProjectionServedEvidence {
@@ -561,7 +561,7 @@ function finalizedPublishPolicyIsFreshV1(
  * prototype-bound test host that never composed the resolver mixin) is
  * `unsupported`, exactly as an adapter without the index reader is.
  */
-async function readFinalizedContextGraphPolicyV1(
+export async function readFinalizedContextGraphPolicyV1(
   dependencies: FinalizedContextGraphPolicyDependencies,
   contextGraphId: string,
   onChainId: string,
@@ -572,6 +572,7 @@ async function readFinalizedContextGraphPolicyV1(
       kind: 'policies';
       accessPolicy: 0 | 1;
       publishPolicy: 0 | 1;
+      owner: string;
       served?: ContextGraphAuthorityProjectionServedEvidence;
     }
   | { kind: 'absent' }
@@ -640,6 +641,7 @@ async function readFinalizedContextGraphPolicyV1(
     kind: 'policies',
     accessPolicy: snapshot.accessPolicy,
     publishPolicy: snapshot.publishPolicy,
+    owner: snapshot.owner,
     served: read.served,
   };
 }

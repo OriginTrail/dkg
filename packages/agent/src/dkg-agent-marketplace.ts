@@ -9,9 +9,13 @@
  * durable outbox, since a request that waited would expire anyway.
  */
 
-import { PROTOCOL_MARKETPLACE_QUOTE, PROTOCOL_MARKETPLACE_SERVE } from '@origintrail-official/dkg-core';
+import { PROTOCOL_MARKETPLACE_QUOTE, PROTOCOL_MARKETPLACE_SERVE, createOperationContext } from '@origintrail-official/dkg-core';
 import { marketplaceChainOf, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
+import { isCanonicalPositiveContextGraphId } from './context-graph-binding-state.js';
+import type { DKGAgent } from './dkg-agent.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
+import { finalizedPublishPolicyIsFreshV1, readFinalizedContextGraphPolicyV1 } from './dkg-agent-cg-registry.js';
+import { ON_CHAIN_PUBLISH_POLICY_CACHE_TTL_MS } from './dkg-agent-constants.js';
 
 export type MarketplaceMessage = 'quote' | 'serve';
 
@@ -27,6 +31,48 @@ export class MarketplaceAgentMethods extends DKGAgentBase {
   /** The chain's marketplace, or `null` when the chain has none (no chain configured). */
   marketplaceChain(): MarketplaceChainAdapter | null {
     return marketplaceChainOf(this.chain);
+  }
+
+  /**
+   * The address that owns a context graph now, as the chain's finalized authority index says: from a projection
+   * served fresh, of an active graph bound to this id, never from local metadata, which can lag a transfer.
+   * `undefined` when the index cannot tell (none, a graph not registered, inactive or bound to another name, a stale
+   * or unread projection): a caller deciding what this node may do with the graph fails closed.
+   */
+  async getContextGraphOnChainOwner(
+    this: DKGAgent,
+    contextGraphId: string,
+    options: { signal?: AbortSignal; maxAgeMs?: number } = {},
+  ): Promise<string | undefined> {
+    const { signal } = options;
+    if (
+      this.chain?.contextGraphAuthorityIndexRevisionReader?.readContextGraphAuthorityIndexSnapshots === undefined
+      || typeof this.readFinalizedContextGraphAuthoritySnapshotV1 !== 'function'
+    ) return undefined;
+    let onChainId = contextGraphId.trim();
+    if (!isCanonicalPositiveContextGraphId(contextGraphId)) {
+      const binding = typeof this.resolveContextGraphRegistrationBinding === 'function'
+        ? await this.resolveContextGraphRegistrationBinding(contextGraphId, { signal }).catch(() => null)
+        : null;
+      if (binding?.kind !== 'registered') return undefined;
+      onChainId = binding.onChainId.toString();
+    }
+    const read = await readFinalizedContextGraphPolicyV1(
+      {
+        readSnapshot: (id, readOptions) => this.readFinalizedContextGraphAuthoritySnapshotV1(id, { ...readOptions, signal }),
+        isWireIdKeyedSubscription: (localId) => this.isWireIdKeyedSubscription(localId),
+        warn: (ctx, message) => this.log.warn(ctx, message),
+      },
+      contextGraphId,
+      onChainId,
+      BigInt(onChainId),
+      createOperationContext('resolve'),
+    );
+    // Ownership moves on chain, as the publish bit does: it is taken only from a projection served fresh.
+    if (read.kind !== 'policies' || !finalizedPublishPolicyIsFreshV1(read.served, options.maxAgeMs ?? ON_CHAIN_PUBLISH_POLICY_CACHE_TTL_MS)) {
+      return undefined;
+    }
+    return read.owner.toLowerCase();
   }
 
   /**
