@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import {
   MockChainAdapter,
+  SERVICE_CLASS_INFERENCE,
   SERVICE_CLASS_QUERY,
   marketplaceChainOf,
   signServiceRequest,
@@ -99,10 +100,10 @@ async function ready(over: Parameters<typeof sellerWith>[0] = {}): Promise<Selle
   return seller;
 }
 
-async function fund(buyer = BUYER, session = SESSION, cap = 100n): Promise<string> {
+async function fund(buyer = BUYER, session = SESSION, cap = 100n, serviceClass = SERVICE_CLASS_QUERY): Promise<string> {
   const { epoch } = await chain.getEpochTimes();
   await chain.approveServiceSubscriptionsWallet(10n ** 24n, { from: buyer });
-  const budgets = [{ serviceId: CALL, serviceClass: SERVICE_CLASS_QUERY, value: 10n ** 6n, maxPricePerUnit: cap }];
+  const budgets = [{ serviceId: CALL, serviceClass, value: 10n ** 6n, maxPricePerUnit: cap }];
   return (await chain.fundFromWallet({ epoch, sessionKey: session.address, planDigest: ethers.ZeroHash, budgets }, { from: buyer })).subscriptionId;
 }
 
@@ -341,6 +342,17 @@ describe('a call served', () => {
     expect(codeOf(await serve(4n, { rows: [] }))).toBe('UpstreamError');
     // Nothing was signed for any of them: their nonces are still free.
     expect(seller.ledger.nonceUsed(id, '0')).toBe(false);
+  });
+
+  it("refuses a call paid from a model's budget, though that funds its service id, and runs nothing", async () => {
+    const seller = await ready();
+    const asModel = await requestFor(await fund(BUYER, SESSION, 100n, SERVICE_CLASS_INFERENCE));
+    expect(await seller.serve(wire(asModel), 'buyer-peer'))
+      .toMatchObject({ ok: false, code: 'ServiceNotFunded', message: expect.stringMatching(/query-class budget/) });
+    expect(backend.runs).toHaveLength(0);
+    // The same call from a query-class budget is served.
+    expect(codeOf(await seller.serve(wire(await requestFor(await fund(BUYER_TWO, SESSION_TWO)), SESSION_TWO), 'buyer-two'))).toBe('ok');
+    expect(backend.runs).toHaveLength(1);
   });
 
   it('stops a run past its time', async () => {
