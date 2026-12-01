@@ -75,9 +75,20 @@ export function suggest(scales, hit) {
       if ('pill' in hit) return { kind: hit.kind, value, use: 'var(--radius-pill)', offScale: true };
       if ('unit' in hit) return { kind: hit.kind, value, use: `corners are px tokens (--radius-*): work out ${value} in px and use the nearest, ${ADD}`, offScale: true };
       return { value, ...scaleRule(hit.kind, scales.radius, hit.n) };
-    case 'spacing':
-      if ('unit' in hit) return { kind: hit.kind, value, use: `spacing is px tokens (--space-*): work out ${value} in px and use the nearest, ${ADD}`, offScale: true };
-      return { value, ...scaleRule(hit.kind, scales.space, hit.n, 'px', hit.up) };
+    case 'spacing': {
+      // A negative margin is the step it pulls back by, negated (DESIGN.md · Spacing).
+      const negative = 'unit' in hit ? value.startsWith('-') : hit.n < 0;
+      if ('unit' in hit) {
+        return negative
+          ? { kind: hit.kind, value, use: `a negative margin is calc(-1 * var(--space-*)): work out ${value.slice(1)} in px and use the nearest step, ${ADD}`, offScale: true }
+          : { kind: hit.kind, value, use: `spacing is px tokens (--space-*): work out ${value} in px and use the nearest, ${ADD}`, offScale: true };
+      }
+      if (!negative) return { value, ...scaleRule(hit.kind, scales.space, hit.n, 'px', hit.up) };
+      const step = scales.space.find((t) => t.value === -hit.n);
+      if (step) return { kind: hit.kind, value, use: `calc(-1 * var(${step.name}))`, offScale: true };
+      const near = nearest(scales.space, -hit.n, hit.up);
+      return { kind: hit.kind, value, use: near ? `nearest is calc(-1 * var(${near.name})) (-${near.value}px), ${ADD}` : ADD, offScale: true };
+    }
     case 'type size':
       return 'unit' in hit
         ? { kind: hit.kind, value, use: 'type sizes are px tokens (--fs-*)', offScale: true }

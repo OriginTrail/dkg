@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { buildSystem, checkDeclaration, checkText, inUi, isExempt, parseColour, readTokens, runtimeProps } from '../scripts/design-core.mjs';
 import { classify } from '../scripts/design-rules.mjs';
+import { fails } from '../scripts/design-suggest.mjs';
 import { parseValue, readValue, varRefs } from '../scripts/css-value.mjs';
 import { customPropertyNames } from '../scripts/jsx.mjs';
 import { cssFiles, read, where } from './helpers/source.js';
@@ -330,12 +331,25 @@ describe('design check', { timeout: 60_000 }, () => {
       ['font-size: 0.875rem', ['type size 0.875rem']],
       ['font-size: 120%', ['type size 120%']],
       ['font: 600 1.25rem/1.4 sans-serif', ['type size 1.25rem', 'line height 1.4']], // and its line height, off the scale
+      // A negative margin is written calc(-1 * var(--space-*)), in any unit.
+      ['margin: -0.5em', ['spacing -0.5em']],
+      ['margin: 0 -1.25rem', ['spacing -1.25rem']],
+      ['margin: 0 -20px', ['spacing -20px']],
+      ['margin-top: -2px', ['spacing -2px']],
     ];
     for (const [css, expected] of failing) expect(off(css), css).toEqual(expected);
-    // Documented exceptions: zero, % corners (circles) and spaces (layout), negative margins, 1em type, tokens.
-    for (const css of ['padding: 0rem', 'border-radius: 50%', 'padding-top: 56.25%', 'margin: -0.5em', 'font-size: 1em', 'border-radius: var(--radius-card)', 'gap: var(--space-8)']) {
+    // Documented exceptions: zero, % corners (circles) and spaces (layout), a -1px hairline, 1em type, tokens.
+    for (const css of ['padding: 0rem', 'border-radius: 50%', 'padding-top: 56.25%', 'margin-top: -1px', 'margin: 0 calc(-1 * var(--space-20))', 'font-size: 1em', 'border-radius: var(--radius-card)', 'gap: var(--space-8)']) {
       expect(off(css), css).toEqual([]);
     }
+  });
+
+  it('says how to write a negative margin', () => {
+    expect(use('margin', '0 -20px')).toEqual(['calc(-1 * var(--space-20))']);
+    // Margins round down on a tie, as positive ones do.
+    expect(use('margin-left', '-10px')[0]).toMatch(/^nearest is calc\(-1 \* var\(--space-8\)\) \(-8px\)/);
+    expect(use('margin', '-0.5em')[0]).toMatch(/^a negative margin is calc\(-1 \* var\(--space-\*\)\): work out 0\.5em in px/);
+    expect(use('margin', '-1px')).toEqual([]);
   });
 
   it("fails a token redefined in the UI's own stylesheets, as in a mock-up", () => {
@@ -471,6 +485,22 @@ describe('design check', { timeout: 60_000 }, () => {
     expect(kinds('border-radius', '999px')).toEqual(['corner 999px']);
     expect(kinds('font', '600 15px/1.4 "Inter 10px", sans-serif')).toEqual(['type size 15px', 'line height 1.4']); // text in quotes isn't a size
     expect(classify('gap', 'var(--space-4) 10px')).toEqual(classify('gap', readValue('var(--space-4) 10px')));
+  });
+
+  it('checks the numbers in a variable fallback, as the lengths there', () => {
+    const kinds = (prop: string, value: string) => classify(prop, value).map((h: { kind: string; value: string }) => `${h.kind} ${h.value}`);
+    expect(kinds('font-weight', 'var(--runtime-weight, 900)')).toEqual(['weight 900']);
+    expect(kinds('font-weight', 'var(--runtime-weight, 600)')).toEqual([]);
+    expect(kinds('line-height', 'var(--runtime-leading, 1.7)')).toEqual(['line height 1.7']);
+    expect(kinds('line-height', 'var(--runtime-leading, 1)')).toEqual([]);
+    expect(kinds('z-index', 'var(--runtime-layer, 999)')).toEqual(['layer 999']);
+    expect(kinds('z-index', 'var(--runtime-layer, 2)')).toEqual([]);
+    expect(kinds('gap', 'var(--runtime-gap, 10px)')).toEqual(['spacing 10px']);
+    // A variable the page sets at runtime is known, so only its fallback can fail.
+    const blocking = checkText(system, '.a { font-weight: var(--runtime-weight, 900); line-height: var(--runtime-leading, 1.7); z-index: var(--runtime-layer, 999); }', 'x.css',
+      { known: new Set(['--runtime-weight', '--runtime-leading', '--runtime-layer']) })
+      .filter(fails).map((f: { kind: string; value: string }) => `${f.kind} ${f.value}`);
+    expect(blocking).toEqual(['weight 900', 'line height 1.7', 'layer 999']);
   });
 
   it("skips only the package's own theme, palettes and reference page", () => {

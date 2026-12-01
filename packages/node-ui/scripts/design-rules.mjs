@@ -234,7 +234,7 @@ export function readSource(text, ext) {
  * literals beside them are.
  *
  *   corner       border radius in px (0 aside), a pill (any corner of 100px or more), or one in another unit (% aside)
- *   spacing      padding, margin and gap over 1px (negative margins aside), or one in another unit (% aside)
+ *   spacing      padding, margin and gap over 1px either way (a -1px hairline aside), or one in another unit (% aside)
  *   type size    font-size, and the size in a `font` shorthand, in px or another unit (1em aside)
  *   weight       a numeric weight off WEIGHTS
  *   line height  a unitless line height other than 0 and 1
@@ -265,9 +265,10 @@ export function classify(prop, value) {
     if (px().some((n) => n >= 100)) out.push({ kind: 'corner', value: v, pill: true });
     for (const w of others()) out.push({ kind: 'corner', value: w, unit: true });
   } else if (/^(padding|margin|gap|row-gap|column-gap)(-[a-z]+)*$/.test(p)) {
-    for (const n of px()) if (n > 1) out.push({ kind: 'spacing', value: `${n}px`, n, up: p.startsWith('padding') });
-    // Negative margins pull back by a known amount in any unit, as in px.
-    for (const w of others()) if (parseFloat(w) > 0) out.push({ kind: 'spacing', value: w, unit: true });
+    // A negative margin is a space too, written calc(-1 * var(--space-*)) (DESIGN.md · Spacing),
+    // so a negative literal fails in any unit. -1px stays: a hairline over a border.
+    for (const n of px()) if (Math.abs(n) > 1) out.push({ kind: 'spacing', value: `${n}px`, n, up: p.startsWith('padding') });
+    for (const w of others()) out.push({ kind: 'spacing', value: w, unit: true });
   } else if (p === 'font') {
     // The shorthand is `[style] [weight] size[/line-height] family`. The size is the term just
     // before the "/". With no "/" it's the first length, else the first function other than
@@ -298,13 +299,18 @@ export function classify(prop, value) {
       if ((OTHER_LENGTH.test(w) || w.endsWith('%')) && parseFloat(w) !== 0 && w.toLowerCase() !== '1em') out.push({ kind: 'type size', value: w, unit: true });
     }
   } else if (p === 'font-weight') {
-    if (/^\d+$/.test(v) && !WEIGHTS.includes(v)) out.push({ kind: 'weight', value: v });
+    // Numbers are read from the words too, so a var() fallback (`var(--weight, 900)`) is checked.
+    for (const w of words) if (/^\d+$/.test(w) && !WEIGHTS.includes(w)) out.push({ kind: 'weight', value: w });
   } else if (p === 'line-height') {
-    const n = Number(v);
-    if (v && !Number.isNaN(n) && n !== 1 && n !== 0) out.push({ kind: 'line height', value: v, n });
+    for (const w of words) {
+      const n = Number(w);
+      if (/^\d*\.?\d+$/.test(w) && n !== 1 && n !== 0) out.push({ kind: 'line height', value: w, n });
+    }
   } else if (p === 'z-index') {
-    const n = Number(v);
-    if (n > LAYER_FREE_MAX) out.push({ kind: 'layer', value: v, n });
+    for (const w of words) {
+      const n = Number(w);
+      if (/^-?\d+$/.test(w) && n > LAYER_FREE_MAX) out.push({ kind: 'layer', value: w, n });
+    }
   } else if (/^(height|min-height)$/.test(p)) {
     for (const n of px()) out.push({ kind: 'height', value: `${n}px`, n });
   } else if (/^transition(-duration|-delay)?$/.test(p)) {
