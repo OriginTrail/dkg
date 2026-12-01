@@ -1,4 +1,4 @@
-import { classifyLiftJobOwnershipMode, withLiftWalletProofWrite, type LiftJobOwnershipMode } from './async-lift-ownership-mode.js';
+import { classifyLiftJobOwnershipMode, type LiftJobOwnershipMode } from './async-lift-ownership-mode.js';
 import type { AsyncLiftJournalCompletion, JournalOperation, JournalSection } from './async-lift-journal-completion.js';
 import { AsyncLiftWalletPersistence, walletLockJobIdFromRef, type WalletLockRecord, type WalletLockSnapshot } from './async-lift-wallet-persistence.js';
 import { completionTrace } from './async-lift-completion-trace.js';
@@ -393,7 +393,7 @@ export class AsyncLiftClaimCoordinator {
     }
     const next = this.renewActiveOwnership(candidate);
     this.dependencies.assertJobMatchesStatus(next);
-    const committed = await withLiftWalletProofWrite(next, this.config.now(), () => this.dependencies.writeJob(section, next, kind));
+    const committed = await this.dependencies.writeJob(section, next, kind);
     // A finish is the entry into a terminal state; repeating an update of a finalized or failed job is not one.
     // It is counted as soon as the write commits: the wallet cleanup below can still reject, and the retry
     // that follows finds the status unchanged and counts nothing.
@@ -751,7 +751,7 @@ export class AsyncLiftClaimCoordinator {
         // Inclusion becomes visible before release so a woken worker never observes an active
         // transaction as claimable. An already-included retry only repeats the release.
         if (before.status !== 'included') {
-          included = await withLiftWalletProofWrite(included, this.config.now(), () => this.dependencies.writeJob(section, included, 'included'));
+          included = await this.dependencies.writeJob(section, included, 'included');
         }
         await this.releaseJobOwnership(before);
         return included;
