@@ -22,10 +22,11 @@ export function classifyLiftJobOwnershipMode(job: PersistedLiftJob): LiftJobOwne
       // its signer. It may keep the current claim only by lease; expiry cannot be ignored until
       // durable evidence binds the transaction to this wallet.
       return liftJobCheckedSigner(job) ? 'proof-bound' : 'lease-bound';
-    default: {
-      const exhaustive: never = job;
-      return exhaustive;
-    }
+    default: return unsupportedOwnershipState(job);
   }
 }
 
+
+function unsupportedOwnershipState(_job: never): never {
+  throw new Error('Unsupported lift job ownership state');
+}

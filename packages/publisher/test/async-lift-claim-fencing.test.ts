@@ -9,7 +9,7 @@ import {
   TripleStoreAsyncLiftPublisher,
   type AsyncLiftPublisherConfig,
 } from '../src/index.js';
-import type { LiftJob, LiftJobBroadcast, RawLiftRequest } from '../src/lift-job.js';
+import type { LiftJob, LiftJobBroadcast, PersistedLiftJob, RawLiftRequest } from '../src/lift-job.js';
 import {
   AsyncLiftClaimCoordinator,
   classifyLiftJobOwnershipMode,
@@ -343,6 +343,11 @@ describe('async-lift claim fencing', () => {
     )).toEqual(Object.fromEntries(
       cases.map(([name, , expected]) => [name, expected]),
     ));
+  });
+
+  it('fails closed if a future or corrupt state reaches ownership classification', () => {
+    const malformed = { status: 'future-state' } as unknown as PersistedLiftJob;
+    expect(() => classifyLiftJobOwnershipMode(malformed)).toThrow('Unsupported lift job ownership state');
   });
 
   it('leases a signer-less legacy proof hold only until its claim expires', async () => {
