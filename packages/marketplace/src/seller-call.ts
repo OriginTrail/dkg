@@ -440,21 +440,27 @@ export class CallServices {
     return refused;
   }
 
-  /** One run of the backend, within the service's time, its output checked against the service's limits. */
+  /**
+   * One run of the backend, within the service's time, its output checked against the service's limits. The time is
+   * the clock's as well as the timer's: a backend that holds this thread past it answers before the timer can fire.
+   */
   private async runOnce(service: SellerCallService, definition: CallDefinition, inputs: CallInputs, call: CallRun): Promise<unknown> {
     const controller = new AbortController();
+    const late = () => new Error(`no answer in ${service.timeoutMs} ms`);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
         controller.abort();
-        reject(new Error(`no answer in ${service.timeoutMs} ms`));
+        reject(late());
       }, service.timeoutMs);
     });
+    const started = performance.now();
     try {
       const output = await Promise.race([
         service.backend.run(definition, inputs, { timeoutMs: service.timeoutMs, maxRows: service.maxRows, maxResultBytes: service.maxResultBytes, signal: controller.signal }, call),
         timeout,
       ]);
+      if (performance.now() - started > service.timeoutMs) throw late();
       return callOutputOf(definition, output, service);
     } finally {
       clearTimeout(timer);

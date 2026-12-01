@@ -141,6 +141,14 @@ async function callServicesOver(...services: SellerCallService[]) {
   return { ledger, failed, make };
 }
 
+/** Hold this thread for `ms`, as an embedded store's query holds it: no timer runs meanwhile. */
+function holdThread(ms: number): number {
+  const until = performance.now() + ms;
+  let spins = 0;
+  while (performance.now() < until) spins++;
+  return spins;
+}
+
 /** What a call that passed the seller's checks brings to its run, taken `ago` ms before now. */
 const at = (requestDigest: string, { inTime = true, ago = 0 } = {}) =>
   ({ requestDigest, signature: '0x01', budgetIndex: 0, epoch: 1, from: 'p', startedAt: Date.now() - ago, inTime: () => inTime });
@@ -353,6 +361,21 @@ describe('a call served', () => {
     // The same call from a query-class budget is served.
     expect(codeOf(await seller.serve(wire(await requestFor(await fund(BUYER_TWO, SESSION_TWO)), SESSION_TWO), 'buyer-two'))).toBe('ok');
     expect(backend.runs).toHaveLength(1);
+  });
+
+  it('refuses an answer given past its time by a backend that held the thread, so the timer could not fire, and keeps no receipt', async () => {
+    const service = callService({ timeoutMs: 20 });
+    const { ledger, failed, make } = await callServicesOver(service);
+    const calls = await make();
+    vi.spyOn(backend, 'run').mockImplementation(async () => {
+      holdThread(80);
+      return OUTPUT;
+    });
+    const digest = ethers.id('held');
+    expect(codeOf(await calls.serve(service, DEFINITION, await requestFor(await fund()), INPUTS, at(digest), domain))).toBe('UpstreamError');
+    expect(ledger.served(digest)).toBeUndefined();
+    expect(failed).toEqual([digest]);
+    expect(logs.some((l) => l.includes('no answer in 20 ms'))).toBe(true);
   });
 
   it('stops a run past its time', async () => {
