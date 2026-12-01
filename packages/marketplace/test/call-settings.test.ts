@@ -4,7 +4,7 @@
  * IRI, sold per call, with its defaults and the bounds of each setting.
  */
 import { describe, expect, it } from 'vitest';
-import { CALL_LIMITS, MAX_BACKEND_TIMEOUT_MS, catalogQueryServiceIdOf, resolveSellerConfig, serviceIdOf } from '../src/index.js';
+import { CALL_LIMITS, MAX_BACKEND_TIMEOUT_MS, MAX_CALL_TIMEOUT_MS, catalogQueryServiceIdOf, resolveSellerConfig, serviceIdOf } from '../src/index.js';
 import { SOLD_GRAPH, definitionOf } from './fixtures/call-services.js';
 
 const QUERY = definitionOf().queryIri;
@@ -19,9 +19,14 @@ describe("the seller's call services in its settings", () => {
       capacity: 2, timeoutMs: CALL_LIMITS.timeoutMs, maxRows: CALL_LIMITS.maxRows, maxResultBytes: CALL_LIMITS.maxResultBytes,
     }]);
     expect(resolve({ calls: [call] })!.services).toEqual([]);
-    const both = resolve({ services: [model], calls: [{ ...call, capacity: 4, timeoutMs: MAX_BACKEND_TIMEOUT_MS, maxRows: 10, maxResultBytes: 4096 }] })!;
+    const both = resolve({ services: [model], calls: [{ ...call, capacity: 4, timeoutMs: MAX_CALL_TIMEOUT_MS, maxRows: 10, maxResultBytes: 4096 }] })!;
     expect(both.services.map((s) => s.serviceId)).toEqual([serviceIdOf(model.model)]);
-    expect(both.calls[0]).toMatchObject({ capacity: 4, timeoutMs: MAX_BACKEND_TIMEOUT_MS, maxRows: 10, maxResultBytes: 4096 });
+    expect(both.calls[0]).toMatchObject({ capacity: 4, timeoutMs: MAX_CALL_TIMEOUT_MS, maxRows: 10, maxResultBytes: 4096 });
+  });
+
+  it("give a call's run at most ten seconds less than a model's, for the call's checks before it", () => {
+    expect(MAX_CALL_TIMEOUT_MS).toBe(100_000);
+    expect(MAX_BACKEND_TIMEOUT_MS - MAX_CALL_TIMEOUT_MS).toBe(10_000);
   });
 
   it.each([
@@ -38,7 +43,7 @@ describe("the seller's call services in its settings", () => {
     [{ calls: [{ ...call, pricePerUnit: '0' }] }, /wei per call, above 0/],
     [{ calls: [{ ...call, pricePerUnit: String(1n << 96n) }] }, /wei per call/],
     [{ calls: [{ ...call, capacity: 0 }] }, /capacity must be a whole number from 1/],
-    [{ calls: [{ ...call, timeoutMs: MAX_BACKEND_TIMEOUT_MS + 1 }] }, /timeoutMs/],
+    [{ calls: [{ ...call, timeoutMs: MAX_CALL_TIMEOUT_MS + 1 }] }, /timeoutMs must be a whole number from 1 to 100000/],
     [{ calls: [{ ...call, maxRows: CALL_LIMITS.maxRows + 1 }] }, /maxRows/],
     [{ calls: [{ ...call, maxResultBytes: 1.5 }] }, /maxResultBytes/],
   ])('refuse %j', (seller, message) => {

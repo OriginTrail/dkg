@@ -24,6 +24,7 @@ import {
   CallServices,
   Lander,
   MARKETPLACE_NS,
+  MAX_CALL_TIMEOUT_MS,
   Seller,
   SellerLedger,
   callCommitmentOf,
@@ -118,6 +119,29 @@ function wire(request: ServiceRequest, key: ethers.Wallet = SESSION, body: unkno
 }
 
 const codeOf = (r: SellerResponse) => (r.ok ? 'ok' : r.code);
+
+/** The call services over `services`, made as seller.ts makes them, as often as asked, over one ledger in the test's folder. */
+async function callServicesOver(...services: SellerCallService[]) {
+  const ledger = new SellerLedger(dir);
+  await ledger.load();
+  const failed: string[] = [];
+  const make = async () => {
+    const calls = new CallServices({
+      chain, ledger, signer: SELLER.address, services, log: (m) => logs.push(m),
+      failedOnce: (digest, refusal) => {
+        failed.push(digest);
+        return refusal;
+      },
+    });
+    await calls.refresh();
+    return calls;
+  };
+  return { ledger, failed, make };
+}
+
+/** What a call that passed the seller's checks brings to its run, taken `ago` ms before now. */
+const at = (requestDigest: string, { inTime = true, ago = 0 } = {}) =>
+  ({ requestDigest, signature: '0x01', budgetIndex: 0, epoch: 1, from: 'p', startedAt: Date.now() - ago, inTime: () => inTime });
 const offerOf = (quads: OfferQuad[]) => {
   const row: Record<string, string> = { offer: quads[0]!.subject };
   for (const q of quads) if (q.predicate.startsWith(MARKETPLACE_NS)) row[q.predicate.slice(MARKETPLACE_NS.length)] = q.object;
@@ -316,14 +340,23 @@ describe('a call served', () => {
     expect(starts[1]! - starts[0]!).toBeGreaterThanOrEqual(140);
   });
 
-  it('refuses a call that cannot wait its turn within the time its buyer waits', async () => {
-    const seller = await ready({ call: { capacity: 1, timeoutMs: 110_000 } });
-    const [one, two] = [await requestFor(await fund()), await requestFor(await fund(BUYER_TWO, SESSION_TWO))];
-    backend.delayMs = 150;
-    const first = seller.serve(wire(one), 'buyer-peer');
-    await vi.waitFor(() => expect(backend.runs).toHaveLength(1), { timeout: 10_000 });
-    expect(await seller.serve(wire(two, SESSION_TWO), 'buyer-two')).toMatchObject({ ok: false, code: 'Unavailable', message: expect.stringMatching(/as many calls/) });
-    expect(codeOf(await first)).toBe('ok');
+  it('refuses a call whose checks left too little of its time for its run, though the service is free, and runs nothing', async () => {
+    const seller = await ready({ call: { timeoutMs: 90_000 } });
+    const request = await requestFor(await fund());
+    // Its checks, or the calls before it on its subscription, take 40 s: 90 s more would end past the 110 s it has.
+    const clock = Date.now.bind(Date);
+    let ahead = 0;
+    vi.spyOn(Date, 'now').mockImplementation(() => clock() + ahead);
+    const read = chain.budgetLeft.bind(chain);
+    vi.spyOn(chain, 'budgetLeft').mockImplementationOnce(async (...args) => {
+      ahead += 40_000;
+      return read(...args);
+    });
+    expect(await seller.serve(wire(request), 'buyer-peer')).toMatchObject({ ok: false, code: 'Unavailable', message: expect.stringMatching(/too little/) });
+    expect(backend.runs).toHaveLength(0);
+    // Nothing signed, kept or refused for good: sent again, in its time, the same call runs and is served.
+    expect(codeOf(await seller.serve(wire(request), 'buyer-peer'))).toBe('ok');
+    expect(backend.runs).toHaveLength(1);
   });
 });
 
@@ -467,34 +500,31 @@ describe("a call's answer kept, and its turn", () => {
     expect(backend.runs).toHaveLength(4);
   });
 
-  it('refuses a call whose wait for its turn would outlast what its buyer waits', async () => {
-    const seller = await ready({ call: { capacity: 1, timeoutMs: 109_900 } });
-    const [one, two] = [await requestFor(await fund()), await requestFor(await fund(BUYER_TWO, SESSION_TWO))];
-    backend.delayMs = 400;
-    const first = seller.serve(wire(one), 'buyer-peer');
+  it('waits for its turn only while its whole run still fits its time, then is refused, and runs nothing', async () => {
+    const service = callService({ capacity: 1, timeoutMs: MAX_CALL_TIMEOUT_MS });
+    const calls = await (await callServicesOver(service)).make();
+    const request = await requestFor(await fund());
+    backend.delayMs = 1_000;
+    const first = calls.serve(service, DEFINITION, request, INPUTS, at(ethers.id('first')), domain);
     await vi.waitFor(() => expect(backend.runs).toHaveLength(1), { timeout: 10_000 });
-    const started = Date.now();
-    expect(codeOf(await seller.serve(wire(two, SESSION_TWO), 'buyer-two'))).toBe('Unavailable');
-    expect(Date.now() - started).toBeGreaterThanOrEqual(50);
+    // 9.7 s of the 10 s it may wait are gone: it waits about 0.3 s for the call ahead, which takes a second.
+    const waited = Date.now();
+    expect(await calls.serve(service, DEFINITION, request, INPUTS, at(ethers.id('waits'), { ago: 9_700 }), domain))
+      .toMatchObject({ ok: false, code: 'Unavailable', message: expect.stringMatching(/as many calls/) });
+    expect(Date.now() - waited).toBeGreaterThanOrEqual(200);
+    // All of them gone: refused at once.
+    expect(await calls.serve(service, DEFINITION, request, INPUTS, at(ethers.id('too late'), { ago: 10_500 }), domain))
+      .toMatchObject({ ok: false, code: 'Unavailable', message: expect.stringMatching(/too little/) });
     expect(codeOf(await first)).toBe('ok');
+    expect(backend.runs).toHaveLength(1);
   });
 
   it('refuses a call that is no longer in time, or completes after its expiry, and one whose receipt cannot be signed', async () => {
-    const ledger = new SellerLedger(dir);
-    await ledger.load();
-    const failed: string[] = [];
     const service = callService();
-    const calls = new CallServices({
-      chain, ledger, signer: SELLER.address, services: [service], log: (m) => logs.push(m),
-      failedOnce: (digest, refusal) => {
-        failed.push(digest);
-        return refusal;
-      },
-    });
-    await calls.refresh();
+    const { failed, make } = await callServicesOver(service);
+    const calls = await make();
     const request = await requestFor(await fund());
-    const at = (digest: string, inTime = true) => ({ requestDigest: digest, signature: '0x01', budgetIndex: 0, epoch: 1, from: 'p', startedAt: Date.now(), inTime: () => inTime });
-    expect(codeOf(await calls.serve(service, DEFINITION, request, INPUTS, at(ethers.id('late'), false), domain))).toBe('Expired');
+    expect(codeOf(await calls.serve(service, DEFINITION, request, INPUTS, at(ethers.id('late'), { inTime: false }), domain))).toBe('Expired');
     expect(backend.runs).toHaveLength(0);
     const { now } = await chain.getEpochTimes();
     expect(codeOf(await calls.serve(service, DEFINITION, { ...request, issuedAt: now - 60, expiry: now - 10 }, INPUTS, at(ethers.id('after')), domain))).toBe('Expired');
@@ -504,16 +534,27 @@ describe("a call's answer kept, and its turn", () => {
     expect(logs.some((l) => l.includes('could not be served: the key is locked'))).toBe(true);
   });
 
-  it('refuses a repeat whose call cannot have a turn to run again', async () => {
-    const before = await ready({ call: { capacity: 1, timeoutMs: 110_000 } });
+  it('refuses a repeat whose call has no turn to run again in its time, counted from when the repeat came', async () => {
+    const service = callService({ capacity: 1, timeoutMs: MAX_CALL_TIMEOUT_MS });
+    const { ledger, make } = await callServicesOver(service);
     const request = await requestFor(await fund());
-    await before.serve(wire(request), 'buyer-peer');
-    const seller = await ready({ call: { capacity: 1, timeoutMs: 110_000 } });
-    backend.delayMs = 300;
-    const busy = seller.serve(wire(await requestFor(await fund(BUYER_TWO, SESSION_TWO)), SESSION_TWO), 'buyer-two');
+    expect(codeOf(await (await make()).serve(service, DEFINITION, request, INPUTS, at(ethers.id('served')), domain))).toBe('ok');
+    const served = ledger.served(ethers.id('served'))!;
+    // Restarted, so no answer is kept, and busy for a second.
+    const calls = await make();
+    backend.delayMs = 1_000;
+    const busy = calls.serve(service, DEFINITION, request, INPUTS, at(ethers.id('busy')), domain);
     await vi.waitFor(() => expect(backend.runs).toHaveLength(2), { timeout: 10_000 });
-    expect(await seller.serve(wire(request), 'buyer-peer')).toMatchObject({ ok: false, code: 'Unavailable', message: expect.stringMatching(/as many calls/) });
+    const { now } = await chain.getEpochTimes();
+    expect(await calls.repeat(served, { inputs: INPUTS }, now, Date.now() - 9_700))
+      .toMatchObject({ ok: false, code: 'Unavailable', message: expect.stringMatching(/as many calls/) });
+    expect(await calls.repeat(served, { inputs: INPUTS }, now, Date.now() - 10_500))
+      .toMatchObject({ ok: false, code: 'Unavailable', message: expect.stringMatching(/too little/) });
     expect(codeOf(await busy)).toBe('ok');
+    expect(backend.runs).toHaveLength(2);
+    // With the service free and its time ahead, it runs again and is answered.
+    expect(codeOf(await calls.repeat(served, { inputs: INPUTS }, now, Date.now()))).toBe('ok');
+    expect(backend.runs).toHaveLength(3);
   });
 });
 

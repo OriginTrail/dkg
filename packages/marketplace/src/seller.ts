@@ -121,8 +121,9 @@ export const DEFAULT_STOP_SERVING_SECONDS = 180;
 /** The longest a service's backend takes to answer, when its settings name no time limit. */
 export const DEFAULT_BACKEND_TIMEOUT_MS = 60_000;
 /**
- * The longest time limit a backend may have: ten seconds inside the buyer gateway's wait for an answer
+ * The longest time limit a model's backend may have: ten seconds inside the buyer gateway's wait for an answer
  * (`PEER_LIMITS.serveTimeoutMs`). A slower answer reaches a buyer that has stopped waiting, which still pays for it.
+ * A call service's is `MAX_CALL_TIMEOUT_MS` (seller-call.ts).
  */
 export const MAX_BACKEND_TIMEOUT_MS = PEER_LIMITS.serveTimeoutMs - 10_000;
 /** What a call needs after its backend answers, before its request expires: the chain's time, the receipt signed and stored. */
@@ -474,7 +475,7 @@ export class Seller {
     // The request as this seller would have been named in it: a request for another seller recovers to another key.
     const request: ServiceRequest = { ...call.request, seller: this.identityId };
     const requestDigest = hashServiceRequest(this.domain, request);
-    const repeat = this.repeatOf(requestDigest, call.signature, from, call.body);
+    const repeat = this.repeatOf(requestDigest, call.signature, from, call.body, startedAt);
     if (repeat) return repeat;
 
     const chain = this.deps.chain;
@@ -528,7 +529,7 @@ export class Seller {
     // One call at a time per subscription: its nonces are one set, whatever the budget.
     return this.lock.run(request.subscriptionId, async () => {
       // A repeat that came while the call it repeats was served gets its answer too.
-      const repeated = this.repeatOf(requestDigest, call.signature, from, call.body);
+      const repeated = this.repeatOf(requestDigest, call.signature, from, call.body, startedAt);
       if (repeated) return repeated;
       // 6. A nonce new to the ledger. 7. Budget left, less this seller's receipts not landed, covers the call.
       if (this.ledger.nonceUsed(request.subscriptionId, request.nonce.toString())) return refusal('NonceUsed');
@@ -619,13 +620,13 @@ export class Seller {
    * signature are public once its receipt lands; the stored refusal of one whose backend ran but gave nothing to
    * sign. `undefined` for a call new to the seller.
    */
-  private repeatOf(requestDigest: string, signature: string, from: string, body: unknown): SellerResponse | Promise<SellerResponse> | undefined {
+  private repeatOf(requestDigest: string, signature: string, from: string, body: unknown, startedAt: number): SellerResponse | Promise<SellerResponse> | undefined {
     const served = this.ledger.served(requestDigest);
     if (served) {
       if (served.signature !== signature) return refusal('BadSignature');
       if (served.peerId !== from) return refusal('NonceUsed');
       // A call service's call: its answer kept, or the call run once more (seller-call.ts).
-      if (served.call) return this.calls.repeat(served, body as { inputs: unknown }, this.timesNow()?.now ?? 0);
+      if (served.call) return this.calls.repeat(served, body as { inputs: unknown }, this.timesNow()?.now ?? 0, startedAt);
       return answerOf(served as ServedCall & { result: ServeResult });
     }
     return this.failed.get(requestDigest);
