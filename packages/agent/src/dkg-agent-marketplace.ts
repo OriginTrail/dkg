@@ -11,7 +11,6 @@
 
 import { PROTOCOL_MARKETPLACE_QUOTE, PROTOCOL_MARKETPLACE_SERVE, createOperationContext } from '@origintrail-official/dkg-core';
 import { marketplaceChainOf, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
-import { isCanonicalPositiveContextGraphId } from './context-graph-binding-state.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import { finalizedPublishPolicyIsFreshV1, readFinalizedContextGraphPolicyV1 } from './dkg-agent-cg-registry.js';
@@ -49,14 +48,12 @@ export class MarketplaceAgentMethods extends DKGAgentBase {
       this.chain?.contextGraphAuthorityIndexRevisionReader?.readContextGraphAuthorityIndexSnapshots === undefined
       || typeof this.readFinalizedContextGraphAuthoritySnapshotV1 !== 'function'
     ) return undefined;
-    let onChainId = contextGraphId.trim();
-    if (!isCanonicalPositiveContextGraphId(contextGraphId)) {
-      const binding = typeof this.resolveContextGraphRegistrationBinding === 'function'
-        ? await this.resolveContextGraphRegistrationBinding(contextGraphId, { signal }).catch(() => null)
-        : null;
-      if (binding?.kind !== 'registered') return undefined;
-      onChainId = binding.onChainId.toString();
-    }
+    // Through its registration, a number too: a local graph named "42" may be bound to another slot than 42.
+    const binding = typeof this.resolveContextGraphRegistrationBinding === 'function'
+      ? await this.resolveContextGraphRegistrationBinding(contextGraphId, { signal }).catch(() => null)
+      : null;
+    if (binding?.kind !== 'registered') return undefined;
+    const onChainId = binding.onChainId.toString();
     const read = await readFinalizedContextGraphPolicyV1(
       {
         readSnapshot: (id, readOptions) => this.readFinalizedContextGraphAuthoritySnapshotV1(id, { ...readOptions, signal }),
