@@ -10,7 +10,7 @@ import { queryWithPublicSnapshotTrust } from './public-snapshot-evidence.js';
  * so cross-calls resolve against the composed class.
  */
 
-import { assertSharedMemoryQueryReadiness, sharedMemoryAdmissionError, sharedMemoryAdmissionFailsClosed } from './swm-read-admission.js';
+import { sharedMemoryAdmissionError, sharedMemoryAdmissionFailsClosed } from './swm-read-admission.js';
 import { deniedResult } from './query-denied-result.js';
 import { holdsContextGraphGraphs } from './context-graph-held-graphs.js';
 import { denyUnheldContextGraphRead } from './unheld-context-graph-read.js';
@@ -540,9 +540,7 @@ export class QueryMethods extends DKGAgentBase {
         callerAgentAddress: callerAgentAddressStr, readAuthority: scopedReadAuthority, signal: opts.signal,
       });
       opts.signal?.throwIfAborted();
-      assertSharedMemoryQueryReadiness(opts.contextGraphId, admission, scopedReadAuthority, () =>
-        this.localContextGraphProvenance.hasLocalCreate(opts.contextGraphId!)
-        && (callerAgentAddressStr === undefined || this.localAgents.has(this.resolveLocalAgentAddress(callerAgentAddressStr))));
+      this.assertSharedMemoryQueryReadinessV1(opts.contextGraphId, admission, scopedReadAuthority, callerAgentAddressStr);
       if (admission.outcome === 'unavailable'
         && (!sharedMemoryAdmissionFailsClosed(admission) || opts.accessDenied === 'error')) throw sharedMemoryAdmissionError(opts.contextGraphId, admission);
       if (admission.outcome !== 'allowed') {

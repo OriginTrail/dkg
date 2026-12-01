@@ -1,11 +1,11 @@
 import { withScopedPublicSnapshotTrust } from '../public-snapshot-evidence.js';
-import { assertSharedMemoryQueryReadiness, sharedMemoryAdmissionError, sharedMemoryAdmissionFailsClosed } from '../swm-read-admission.js';
+import { assertSharedMemoryQueryReadiness, sharedMemoryAdmissionError, sharedMemoryAdmissionFailsClosed, type SwmReadAdmission } from '../swm-read-admission.js';
 import { resolveCallerDraftAccess } from '../working-memory-identity.js';
 // SPDX-License-Identifier: Apache-2.0
 
 import type { DKGAgent } from '../dkg-agent.js';
 import { DKGAgentBase } from '../dkg-agent-base.js';
-import { admitContextGraphReadCaller, ContextGraphReadAuthorityUnavailableError } from '../context-graph-read-authority.js';
+import { admitContextGraphReadCaller, ContextGraphReadAuthorityUnavailableError, type ContextGraphReadAuthorityDecision } from '../context-graph-read-authority.js';
 import {
   ReadGraphWorkloadOwnerV1,
   readGraphWorkloadOf,
@@ -21,6 +21,16 @@ export interface ContextGraphPartitionInventoryOptions {
   chainEvidenceMode?: import('../public-snapshot-evidence.js').PublicSnapshotMode;
 }
 export class ContextGraphPartitionQueryMethods extends DKGAgentBase {
+  /** One query-facing policy for readiness; registry/provenance reads stay lazy. */
+  assertSharedMemoryQueryReadinessV1(this: DKGAgent, contextGraphId: string,
+    admission: SwmReadAdmission, authority: ContextGraphReadAuthorityDecision | undefined,
+    callerAgentAddress?: string): void {
+    assertSharedMemoryQueryReadiness(contextGraphId, admission, authority, callerAgentAddress, {
+      hasLocalCreate: () => this.localContextGraphProvenance.hasLocalCreate(contextGraphId),
+      isLocalAgent: address => this.localAgents.has(this.resolveLocalAgentAddress(address)),
+    });
+  }
+
   /**
    * The builder of the read-graph partitions that reads are served from, which the
    * catalog runtime starts and stops with the agent's other background workloads.
@@ -75,9 +85,7 @@ export class ContextGraphPartitionQueryMethods extends DKGAgentBase {
         const shared = await this.resolveSharedMemoryReadAdmission(contextGraphId, {
           callerAgentAddress: options.callerAgentAddress, readAuthority: authority, signal: options.signal,
         });
-        assertSharedMemoryQueryReadiness(contextGraphId, shared, authority, () =>
-          this.localContextGraphProvenance.hasLocalCreate(contextGraphId)
-          && (options.callerAgentAddress === undefined || this.localAgents.has(this.resolveLocalAgentAddress(options.callerAgentAddress))));
+        this.assertSharedMemoryQueryReadinessV1(contextGraphId, shared, authority, options.callerAgentAddress);
         if (shared.outcome === 'unavailable' && !sharedMemoryAdmissionFailsClosed(shared)) throw sharedMemoryAdmissionError(contextGraphId, shared);
         if (shared.outcome !== 'allowed') return [];
       }

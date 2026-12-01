@@ -140,6 +140,44 @@ describe('shared-memory readiness for a local creator after restart', () => {
     expect(query).not.toHaveBeenCalled();
   });
 
+  it.each(['node', 'caller', 'public'] as const)('keeps %s grants distinct for explicit callers and trusted reads', async grantScope => {
+    const { agent, query } = waitingNode();
+    Object.assign(agent, { resolveContextGraphReadAuthority: async () => ({
+      outcome: 'allowed', grantScope, source: 'legacy-local', reason: 'legacy-membership', metadataBootstrap: 'eligible',
+    }) });
+    const readiness = { code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', reason: 'shared-memory-catalog-authority-pending' };
+    const read = agent.query(COUNT, { ...options, callerAgentAddress: OWNER });
+    if (grantScope === 'node') {
+      expect(await read).toEqual(NO_DATA_COUNT);
+      await expect(agent.query(COUNT, { ...options, callerAgentAddress: OWNER, accessDenied: 'error' }))
+        .rejects.toMatchObject({ code: 'QUERY_ACCESS_DENIED' });
+    } else await expect(read).rejects.toMatchObject(readiness);
+    await expect(agent.query(COUNT, options)).rejects.toMatchObject(readiness);
+    expect(query).not.toHaveBeenCalled();
+
+    const execute = vi.fn(async () => []);
+    Object.assign(agent, { queryEngine: { readContextGraphNamedGraphStats: (_cg: string, _options: unknown,
+      gate: import('@origintrail-official/dkg-query').NamedGraphStatsBatchGate) => gate('shared-memory', execute) } });
+    const stats = agent.readContextGraphNamedGraphStats('cg-1', { callerAgentAddress: OWNER });
+    if (grantScope === 'node') expect(await stats).toEqual([]);
+    else await expect(stats).rejects.toMatchObject(readiness);
+    await expect(agent.readContextGraphNamedGraphStats('cg-1')).rejects.toMatchObject(readiness);
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it('does not consult local eligibility for settled admission or node-only caller grants', async () => {
+    const { agent, query } = waitingNode();
+    const provenance = vi.fn(() => { throw new Error('must stay lazy'); });
+    Object.assign(agent, { localContextGraphProvenance: { hasLocalCreate: provenance },
+      resolveContextGraphReadAuthority: async () => ({ outcome: 'allowed', grantScope: 'node',
+        source: 'legacy-local', reason: 'node-member', metadataBootstrap: 'eligible' }) });
+    expect(await agent.query(COUNT, { ...options, callerAgentAddress: OWNER })).toEqual(NO_DATA_COUNT);
+    Object.assign(agent, { resolveSharedMemoryReadAdmission: async () => ({ outcome: 'denied' }) });
+    expect(await agent.query(COUNT, options)).toEqual(NO_DATA_COUNT);
+    expect(provenance).not.toHaveBeenCalled();
+    expect(query).not.toHaveBeenCalled();
+  });
+
   it('does not turn a refusal by an accepted policy into a readiness wait', async () => {
     const { agent, query } = waitingNode();
     Object.assign(agent, { resolveSharedMemoryReadAdmission: async () => ({ outcome: 'denied' }) });

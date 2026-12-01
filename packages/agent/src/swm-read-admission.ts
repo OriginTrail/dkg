@@ -1,4 +1,4 @@
-import { ContextGraphReadAuthorityUnavailableError, type ContextGraphReadAuthorityDecision } from './context-graph-read-authority.js';
+import { admitContextGraphReadCaller, ContextGraphReadAuthorityUnavailableError, type ContextGraphReadAuthorityDecision } from './context-graph-read-authority.js';
 import type { ContextGraphMetadataConfirmation } from './context-graph-meta-confirmation.js';
 /** One RFC-64 decision, including delegation to the legacy authority lane. */
 export type Rfc64SharedMemoryAuthority = 'allowed' | 'denied' | 'pending' | 'legacy';
@@ -96,10 +96,14 @@ export function assertSharedMemoryQueryReadiness(
   contextGraphId: string,
   admission: SwmReadAdmission,
   readAuthority: ContextGraphReadAuthorityDecision | undefined,
-  isLocalCreatorRead: () => boolean,
+  callerAgentAddress: string | undefined,
+  node: { hasLocalCreate(): boolean; isLocalAgent(address: string): boolean },
 ): void {
   if (admission.outcome !== 'pending'
-    || readAuthority?.outcome !== 'allowed' || !isLocalCreatorRead()) return;
+    || readAuthority?.outcome !== 'allowed'
+    || admitContextGraphReadCaller(readAuthority, callerAgentAddress).outcome !== 'admitted'
+    || !node.hasLocalCreate()
+    || (callerAgentAddress !== undefined && !node.isLocalAgent(callerAgentAddress))) return;
   throw new ContextGraphReadAuthorityUnavailableError(contextGraphId, {
     source: readAuthority.source, reason: 'shared-memory-catalog-authority-pending', dependency: 'local-state',
   });
