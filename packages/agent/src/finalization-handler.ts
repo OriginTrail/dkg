@@ -1,3 +1,4 @@
+import { replayPreparationInput, type FinalizationReplayContext } from './finalization-recovery-materializer.js';
 import {
   decodeFinalizationMessage,
   contextGraphMetaUri,
@@ -65,7 +66,7 @@ import {
   type FinalizationRecoveryReplayOutcome,
 } from './finalization-recovery.js';
 import { FinalizationRecoveryWorker } from './finalization-recovery-worker.js';
-import { createVerifiedMemoryReplayObservation, exactVerifiedMemoryCopyOf, resolveExactVerifiedMemoryCopy, findExactVerifiedMemoryCopy, reportUnmatchedGraphScopedSwmHead, type VerifiedMemoryReplayObservation } from './finalization-verified-memory-copy.js';
+import { createVerifiedMemoryReplayObservation, exactVerifiedMemoryCopyOf, reportUnmatchedGraphScopedSwmHead, type VerifiedMemoryReplayObservation } from './finalization-verified-memory-copy.js';
 import type {
   FinalizationRecoveryEntry,
   FinalizationRecoveryStore,
@@ -381,19 +382,19 @@ export class FinalizationHandler {
       options.runtime ?? options.lifecycleLogOptions,
     );
     const materializer: FinalizationRecoveryMaterializer<PreparedGraphScopedMaterialization> = {
-      forReplay: (query) => {
-        const observe = createVerifiedMemoryReplayObservation(this.store, query);
+      forReplay: (context) => {
+        const { replay, candidate } = context;
+        const observe = createVerifiedMemoryReplayObservation(this.store, {
+          contextGraphId: replay.contextGraphId, candidate, merkleRoot: ethers.getBytes(replay.merkleRoot),
+        });
         return {
-          prepare: (input) => this.prepareGraphScopedMaterialization(input, observe),
-          recoverVerifiedEvidence: (input) => this.recoverVerifiedGraphScopedEvidenceFromConfirmedVm(input, observe),
+          prepare: () => this.prepareGraphScopedMaterialization(replayPreparationInput(context), observe),
+          recoverVerifiedEvidence: () => this.recoverVerifiedGraphScopedEvidenceFromConfirmedVm(context, observe),
           findExactVerifiedMemoryCopy: async () => exactVerifiedMemoryCopyOf(await observe()),
         };
       },
       prepare: (input) => this.prepareGraphScopedMaterialization(input),
       apply: (input) => this.applyPreparedGraphScopedMaterialization(input),
-      recoverVerifiedEvidence: (input) => (
-        this.recoverVerifiedGraphScopedEvidenceFromConfirmedVm(input)
-      ),
       replayVerified: ({ replay, candidate, evidence }) => this.reconcileGraphScopedKC({
         contextGraphId: replay.contextGraphId,
         ual: replay.ual,
@@ -409,7 +410,6 @@ export class FinalizationHandler {
         ? createOperationContext('sync', candidate.msg.operationId)
         : createOperationContext('sync')),
       invalidateVerified: (input) => this.invalidateVerifiedGraphScopedFinalization(input),
-      findExactVerifiedMemoryCopy: (query) => findExactVerifiedMemoryCopy(this.store, query),
       isRetryableError: (error) => error instanceof StoreSchedulerBusyError,
     };
     this.recovery = new FinalizationRecovery(
@@ -1174,16 +1174,9 @@ export class FinalizationHandler {
   }
 
   /** Recover canonical receipt evidence from an exact, receipt-backed VM assertion. */
-  private async recoverVerifiedGraphScopedEvidenceFromConfirmedVm(input: {
-    replay: {
-      contextGraphId: string;
-      onChainCgId: string;
-      ual: string;
-      merkleRoot: string;
-      kaId: string;
-    };
-    candidate: ParsedGraphScopedFinalization;
-  }, observe?: VerifiedMemoryReplayObservation): Promise<VerifiedGraphScopedFinalizationEvidence | undefined> {
+  private async recoverVerifiedGraphScopedEvidenceFromConfirmedVm(
+    input: FinalizationReplayContext, observe: VerifiedMemoryReplayObservation,
+  ): Promise<VerifiedGraphScopedFinalizationEvidence | undefined> {
     const { replay, candidate } = input;
     let kaId: bigint;
     let onChainContextGraphId: bigint;
@@ -1195,9 +1188,7 @@ export class FinalizationHandler {
       return undefined;
     }
 
-    const observed = await (observe ? observe() : resolveExactVerifiedMemoryCopy(this.store, {
-      contextGraphId: replay.contextGraphId, candidate, merkleRoot: ethers.getBytes(replay.merkleRoot),
-    }));
+    const observed = await observe();
     if (observed.kind !== 'receipt-backed') return undefined;
     const { resolution } = observed;
     const { envelope } = resolution;

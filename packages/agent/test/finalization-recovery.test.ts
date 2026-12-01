@@ -1,3 +1,5 @@
+import { replayPreparationInput, type FinalizationReplayContext } from '../src/finalization-recovery-materializer.js';
+import type { FinalizationRecoveryLiveInput } from '../src/finalization-recovery.js';
 import { describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -113,8 +115,12 @@ function recoveryChain(overrides: Partial<ChainAdapter> = {}): ChainAdapter {
 
 function recoveryMaterializer() {
   return {
-    forReplay() { return this; },
-    prepare: async () => ({
+    forReplay(context: FinalizationReplayContext) {
+      return { prepare: () => this.prepare(replayPreparationInput(context)),
+        recoverVerifiedEvidence: () => this.recoverVerifiedEvidence(),
+        findExactVerifiedMemoryCopy: () => this.findExactVerifiedMemoryCopy() };
+    },
+    prepare: async (_input: FinalizationRecoveryLiveInput) => ({
       onChainContextGraphId: '42',
       localTopicOnChainContextGraphId: '42',
       publisherPeerId: '12D3KooWPublisher',

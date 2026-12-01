@@ -1,4 +1,4 @@
-import type { FinalizationRecoveryMaterializer } from './finalization-recovery-materializer.js';
+import type { FinalizationRecoveryMaterializer, FinalizationReplayMaterializer } from './finalization-recovery-materializer.js';
 export type { FinalizationRecoveryMaterializer } from './finalization-recovery-materializer.js';
 import type { CanonicalFinalizationReceipt, CanonicalFinalizationReceiptResolution, ChainAdapter, EventFilter } from '@origintrail-official/dkg-chain';
 import { decodeFinalizationMessage, getMetrics, GRAPH_KA_CONTENT_SCOPE_VERSION } from '@origintrail-official/dkg-core';
@@ -934,7 +934,7 @@ export class FinalizationRecovery<
     input: FinalizationRecoveryLiveInput,
     context: FinalizationVerificationContext,
     observedPrepared?: Prepared,
-    materializer: Pick<FinalizationRecoveryMaterializer<Prepared>, 'prepare'> = this.materializer,
+    prepare?: () => Promise<Prepared | undefined>,
   ): Promise<FinalizationRecoveryMaterializationResult> {
     const preparationInput = context.kind === 'recovery'
       && context.entry.trustedPublisherPeerId
@@ -943,7 +943,7 @@ export class FinalizationRecovery<
           sourcePeerId: context.entry.trustedPublisherPeerId,
         }
       : input;
-    const prepared = observedPrepared ?? await materializer.prepare(preparationInput);
+    const prepared = observedPrepared ?? await (prepare ? prepare() : this.materializer.prepare(preparationInput));
     if (!prepared) {
       return {
         outcome: 'deferred',
@@ -1929,10 +1929,8 @@ export class FinalizationRecovery<
         );
       }
 
-      const materializer = this.materializer.forReplay({
-        contextGraphId: input.contextGraphId, candidate, merkleRoot: ethers.getBytes(input.merkleRoot),
-      });
-      const ensured = await this.ensureVerifiedReplayEntry(entry, candidate, input, materializer);
+      const materializer = this.materializer.forReplay({ replay: input, entry, candidate });
+      const ensured = await this.ensureVerifiedReplayEntry(entry, candidate, materializer);
       if (ensured.status === 'invalid') return 'none' as const;
       const replayEntry = ensured.entry;
       activeEntry = replayEntry;
@@ -2008,10 +2006,10 @@ export class FinalizationRecovery<
             candidate,
           },
           { kind: 'recovery', entry: replayEntry },
-          undefined, materializer,
+          undefined, materializer.prepare,
         );
         if (await supersedeEntryHeldInVerifiedMemory({
-          entry: replayEntry, candidate, merkleRoot: input.merkleRoot,
+          entry: replayEntry,
           failureCode: result.outcome === 'deferred' ? result.failureCode : undefined,
           materializer, log: this.log,
           supersede: (reason) => this.transition(replayEntry, 'SUPERSEDED', reason),
@@ -2058,17 +2056,12 @@ export class FinalizationRecovery<
   private async ensureVerifiedReplayEntry(
     entry: FinalizationRecoveryEntry,
     candidate: ParsedGraphScopedFinalization,
-    replay: FinalizationRecoveryReplayInput,
-    materializer: Pick<FinalizationRecoveryMaterializer<Prepared>, 'recoverVerifiedEvidence'>,
+    materializer: FinalizationReplayMaterializer<Prepared>,
   ): Promise<EnsuredVerifiedReplayEntry> {
     const persistedEvidence = entry.state === 'VERIFIED';
     const evidence = persistedEvidence
       ? entry.verifiedEvidence
-      : await materializer.recoverVerifiedEvidence({
-          replay,
-          entry,
-          candidate,
-        });
+      : await materializer.recoverVerifiedEvidence();
     if (!evidence) {
       if (persistedEvidence) {
         this.log.warn(
