@@ -6,14 +6,15 @@
 // A subscription reports `synced` only once a catch-up job has proven its
 // requested planes, and the subscribe route runs exactly one job per call. For
 // such a graph the durable plane does not apply, so only shared memory can be
-// proven, and for an empty graph the only proof is a round in which every
-// asked peer answered empty. A single peer whose round did not complete voids
-// it: a transport failure, or this node revoking its own recovery lease while
-// the round ran (a receiver selection change of the graph does that). Nothing
-// ran the job again, so such a subscription stayed unsynced for good. Shares
-// that arrive later do not change that: root-scope shares of a
-// catalog-authoritative graph come on the catalog lane, and neither that lane
-// nor gossip writes readiness.
+// proven, and for an empty graph the only proof is a round in which every peer
+// that answered answered empty. A single peer that answered and did not
+// complete voids it: one whose transport failed after it delivered a page, or
+// this node revoking its own recovery lease while the round ran (a receiver
+// selection change of the graph does that). A peer that failed before its
+// first page does not (`catchup-proof.ts`). Nothing ran the job again, so such
+// a subscription stayed unsynced for good. Shares that arrive later do not
+// change that: root-scope shares of a catalog-authoritative graph come on the
+// catalog lane, and neither that lane nor gossip writes readiness.
 //
 // So the subscribe route hands every job it starts to one repeat sequence.
 // While the job, and each repeat after it, leaves such a graph unsynced, the
