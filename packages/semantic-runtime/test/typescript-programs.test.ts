@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { TypeScriptProgramHost } from '../src/typescript-programs.js';
+import { TypeScriptProgramFailure, TypeScriptProgramHost } from '../src/typescript-programs.js';
 
 const hosts = new Set<TypeScriptProgramHost>();
 const host = (options = {}) => { const value = new TypeScriptProgramHost(options); hosts.add(value); return value; };
@@ -96,5 +96,54 @@ describe('stored TypeScript Program runtime', () => {
     const runtime = host();
     await expect(runtime.compile('const data = new Uint8Array(70 * 1024 * 1024); export function run() { return data.length; }'))
       .rejects.toThrow('TYPESCRIPT_COMPILATION_FAILED');
+  }, 60000);
+});
+
+describe("a Program's own failures", () => {
+  const failureOf = (promise: Promise<unknown>) => promise.then(() => { throw new Error('it did not fail'); }, (error: unknown) => error as Error);
+
+  it('are its own when it throws, gives a response over the bounds, breaks its call bounds, stalls or runs out of time', async () => {
+    const runtime = host();
+    const own = async (source: string, inputs = '[]', of = grant) => {
+      const failure = await failureOf(runtime.execute(await runtime.compile(source), inputs, of, async () => [1]));
+      expect(failure).toBeInstanceOf(TypeScriptProgramFailure);
+      return failure.message;
+    };
+    expect(await own('export function run(line) { throw new Error(`no such line: ${line}`); }', '["A"]')).toContain('no such line: A');
+    expect(await own(`export function run() { return 'x'.repeat(300 * 1024); }`)).toContain('Program response exceeds 256 KiB');
+    expect(await own(`import { invoke_tool } from '${api}';
+      export async function run() { await invoke_tool('urn:tool:read', {}); return invoke_tool('urn:tool:read', {}); }`, '[]', { ...grant, maxCalls: 1 }))
+      .toContain('BUDGET');
+    expect(await own('export function run() { return new Promise(() => {}); }')).toContain('STALLED');
+    expect(await own('export function run() { while (true) {} }', '[]', { ...grant, timeoutMs: 200 })).toContain('TIMEOUT');
+  }, 120000);
+
+  it('are not its own once a call it made failed in its run, whatever it does after', async () => {
+    const runtime = host();
+    const artifact = await runtime.compile(`import { invoke_tool } from '${api}';
+      export async function run(then) {
+        try { await invoke_tool('urn:tool:read', {}); } catch (error) { if (then === 'rethrow') throw error; }
+        if (then === 'loop') while (true) {}
+        throw new Error('after the call failed');
+      }`);
+    for (const then of ['rethrow', 'throw', 'loop']) {
+      const failure = await failureOf(runtime.execute(artifact, JSON.stringify([then]), { ...grant, timeoutMs: 1000 }, async () => {
+        throw new Error('the store is down');
+      }));
+      expect(failure).not.toBeInstanceOf(TypeScriptProgramFailure);
+    }
+  }, 60000);
+
+  it('are not its own when its memory is exhausted, or its value is not JSON: its engine stops it, as a trap would', async () => {
+    const runtime = host();
+    const failures = new Map<string, Error>();
+    for (const source of ['export function run() { return new Uint8Array(70 * 1024 * 1024).length; }', 'export function run() { return NaN; }']) {
+      failures.set(source, await failureOf(runtime.execute(await runtime.compile(source), '[]', grant, async () => null)));
+    }
+    expect([...failures.values()].map((f) => [f instanceof TypeScriptProgramFailure, f.message]))
+      .toEqual([[false, 'out of memory'], [false, 'RuntimeError: unreachable']]);
+    // What the Program throws itself is its own, whatever it says.
+    const thrown = await failureOf(runtime.execute(await runtime.compile('export function run() { throw new Error("out of memory"); }'), '[]', grant, async () => null));
+    expect(thrown).toBeInstanceOf(TypeScriptProgramFailure);
   }, 60000);
 });

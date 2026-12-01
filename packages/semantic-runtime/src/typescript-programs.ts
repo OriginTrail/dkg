@@ -8,6 +8,16 @@ import type { SemanticTypeScriptGrant } from './program-policy.js';
 export interface CompiledTypeScriptProgram { directory: string; hash: string; manifest: string; source: string }
 type Effect = { id: number } & ({ kind: 'program'; program: string; args: unknown[] } | { kind: 'tool'; tool: string; input: unknown });
 
+/**
+ * A Program's own failure, as its host saw it, when no call it made failed in its run: it threw, gave a response or
+ * result over its bounds, broke its call bounds, stalled, or ran out of its time. Any other failure is its host's or
+ * a call's, and stays a plain error. Its message is the one a plain error would carry.
+ */
+export class TypeScriptProgramFailure extends Error {}
+
+/** What the guest's engine ends a run with when the Program's memory is exhausted: not an error it threw, but its host's. */
+const GUEST_OUT_OF_MEMORY = 'out of memory';
+
 /** Trusted compiler output only. Raw JS/Wasm artifacts are never accepted from callers. */
 export class TypeScriptProgramHost {
   constructor(private readonly options: { compileTimeoutMs?: number } = {}) {}
@@ -85,44 +95,51 @@ export class TypeScriptProgramHost {
       return await new Promise((resolve, reject) => {
         const child = this.child('worker.mjs', 128);
         let done = false;
-        const finish = this.lifecycle(child, grant.timeoutMs, error => { done = true; reject(error); });
+        // Whether a call the Program made failed in this run: what fails after it is then the call's, not its own.
+        let callFailed = false;
+        const own = (message: string) => (callFailed ? new Error(message) : new TypeScriptProgramFailure(message));
+        const finish = this.lifecycle(child, grant.timeoutMs, error => { done = true; reject(error); }, () => own('TYPESCRIPT_EXECUTION_TIMEOUT'));
         const pending = new Set<number>(), seen = new Set<number>();
         child.on('message', (message: any) => {
           if (done) return;
           try {
-            if (message.type !== 'state' || typeof message.state !== 'string' || Buffer.byteLength(message.state) > 262144)
+            if (message.type !== 'state' || typeof message.state !== 'string' || Buffer.byteLength(message.state) > 262144) {
+              // The worker says which of its errors are the Program's own: its response over the bounds.
+              if (message.program === true && typeof message.error === 'string') throw own(message.error);
               throw new Error(message.error ?? 'Invalid TypeScript worker response');
+            }
             const state = JSON.parse(message.state);
             if (message.completedId !== undefined) {
               if (!pending.delete(message.completedId)) throw new Error('Unknown completion acknowledgement');
             }
             if (!Array.isArray(state.effects)) throw new Error('Invalid effect list');
             if (state.terminal) {
-              if (pending.size || state.effects.length) throw new Error('Program returned with unawaited calls');
-              if (!state.terminal.ok) throw new Error(state.terminal.error);
+              if (pending.size || state.effects.length) throw own('Program returned with unawaited calls');
+              if (!state.terminal.ok) throw state.terminal.error === GUEST_OUT_OF_MEMORY ? new Error(state.terminal.error) : own(state.terminal.error);
               const result = JSON.stringify(state.terminal.value);
-              if (result === undefined || Buffer.byteLength(result) > 262144) throw new Error('Program must return bounded JSON');
+              if (result === undefined || Buffer.byteLength(result) > 262144) throw own('Program must return bounded JSON');
               done = true;
               if (finish()) resolve(result);
               return;
             }
             if (pending.size + state.effects.length > grant.maxConcurrency || seen.size + state.effects.length > grant.maxCalls)
-              throw new Error('TYPESCRIPT_CALL_BUDGET_EXCEEDED');
+              throw own('TYPESCRIPT_CALL_BUDGET_EXCEEDED');
             for (const effect of state.effects as Effect[]) {
               if (!Number.isSafeInteger(effect.id) || effect.id < 1 || seen.has(effect.id)
-                || !['program', 'tool'].includes(effect.kind)) throw new Error('Invalid Program effect');
+                || !['program', 'tool'].includes(effect.kind)) throw own('Invalid Program effect');
               const target = effect.kind === 'program' ? effect.program : effect.tool;
               const input = effect.kind === 'program' ? effect.args : effect.input;
               if (typeof target !== 'string' || target.length > 2048 || !/^[a-z][a-z0-9+.-]*:/i.test(target)
                 || (effect.kind === 'program' && !Array.isArray(input))
-                || input === undefined || Buffer.byteLength(JSON.stringify(input)) > 65536) throw new Error('Invalid Program effect');
+                || input === undefined || Buffer.byteLength(JSON.stringify(input)) > 65536) throw own('Invalid Program effect');
               seen.add(effect.id);
               pending.add(effect.id);
               void Promise.resolve().then(() => {
                 if (done) throw new Error('Execution stopped');
                 return dispatch(effect);
               }).then(
-                value => ({ ok: true, value }), error => ({ ok: false, error: String(error).slice(0, 2048) }),
+                value => ({ ok: true, value }),
+                error => { callFailed = true; return { ok: false, error: String(error).slice(0, 2048) }; },
               ).then(result => {
                 if (done || !child.connected) return;
                 const json = JSON.stringify(result);
@@ -130,7 +147,7 @@ export class TypeScriptProgramHost {
                 child.send({ type: 'settle', id: effect.id, result: json });
               }).catch(error => { done = true; if (finish()) reject(error); });
             }
-            if (!pending.size && !state.effects.length) throw new Error('TYPESCRIPT_EXECUTION_STALLED');
+            if (!pending.size && !state.effects.length) throw own('TYPESCRIPT_EXECUTION_STALLED');
           } catch (error) { done = true; if (finish()) reject(error); }
         });
         child.send({ type: 'start', directory: artifact.directory, inputs });
@@ -159,7 +176,8 @@ export class TypeScriptProgramHost {
     });
   }
 
-  private lifecycle(child: ChildProcess, timeout: number, reject: (error: Error) => void): () => boolean {
+  private lifecycle(child: ChildProcess, timeout: number, reject: (error: Error) => void,
+    timedOut: () => Error = () => new Error('TYPESCRIPT_EXECUTION_TIMEOUT')): () => boolean {
     let complete = false;
     const finish = () => {
       if (complete) return false;
@@ -170,7 +188,7 @@ export class TypeScriptProgramHost {
       return true;
     };
     const cancel = () => { if (finish()) reject(new Error('TYPESCRIPT_EXECUTION_STOPPED')); };
-    const timer = setTimeout(() => { if (finish()) reject(new Error('TYPESCRIPT_EXECUTION_TIMEOUT')); }, timeout);
+    const timer = setTimeout(() => { if (finish()) reject(timedOut()); }, timeout);
     this.cancellations.add(cancel);
     child.on('error', error => { if (finish()) reject(error); });
     child.on('exit', code => { if (finish()) reject(new Error(`TYPESCRIPT_WORKER_EXITED: ${code}`)); });

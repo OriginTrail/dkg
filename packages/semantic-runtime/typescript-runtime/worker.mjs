@@ -14,10 +14,11 @@ process.on('message', async message => {
     } else if (message.type === 'settle') component.settle(message.id, message.result);
     else throw new Error('Unknown host request');
     const state = component.inspect();
-    if (Buffer.byteLength(state) > 262144) throw new Error('Program response exceeds 256 KiB');
+    // The Program's own: what it returned or asked for is over the bounds. The host is told so.
+    if (Buffer.byteLength(state) > 262144) throw Object.assign(new Error('Program response exceeds 256 KiB'), { program: true });
     send({ type: 'state', state, ...(message.type === 'settle' ? { completedId: message.id } : {}) });
   } catch (error) {
-    send({ type: 'error', error: String(error).slice(0, 2048) });
+    send({ type: 'error', error: String(error).slice(0, 2048), ...(error?.program === true ? { program: true } : {}) });
     stopped = true;
   }
 });
