@@ -84,7 +84,9 @@ export function typeScriptRunFailure(error: unknown, uncertainEffect?: SemanticP
   return failure;
 }
 
-export async function validateTypeScriptProgram(agent: DKGAgent, runtime: ConfiguredSemanticRuntimeService,
+/** The Graph Computer's checks of a program before a run. Of the runtime, they need only its TypeScript compiler. */
+export async function validateTypeScriptProgram(agent: DKGAgent,
+  runtime: { typescript?: Pick<NonNullable<ConfiguredSemanticRuntimeService['typescript']>, 'compile'> },
   binding: SemanticProgramBinding, check: () => Promise<void>): Promise<StoredSemanticProgram> {
   await check();
   const program = await loadStoredSemanticProgram(agent, binding.program.contextGraphId, binding.program.programIri,

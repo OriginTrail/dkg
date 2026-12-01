@@ -214,21 +214,16 @@ function oneAtATime<T>(work: () => Promise<T>): Promise<T> {
   return turn;
 }
 
-/** `runtime` as a read checks programs with it: its TypeScript compiler taken in turn (`oneAtATime`), and nothing else of it. */
-function compilingInTurn(runtime: ConfiguredSemanticRuntimeService): ConfiguredSemanticRuntimeService {
-  const host = runtime.typescript;
-  if (!host) return runtime;
-  const typescript = { compile: (source: string) => oneAtATime(() => host.compile(source)) } as unknown as typeof host;
-  return Object.assign(Object.create(runtime) as ConfiguredSemanticRuntimeService, { typescript });
-}
-
 /**
  * An approval's program, as the Graph Computer checks it before each run: the one approved, asking for no other tools,
  * and compiled. Why it cannot run, when it cannot; a read or a compiler that fails for its own reasons throws.
  */
 async function programOf(node: DKGAgent, runtime: ConfiguredSemanticRuntimeService, approval: SemanticProgramBinding): Promise<StoredSemanticProgram | string> {
+  const host = runtime.typescript;
+  // Its compiler, taken in turn (`oneAtATime`): the source is read, and checked, beside the others'.
+  const compiler = host ? { typescript: { compile: (source: string) => oneAtATime(() => host.compile(source)) } } : {};
   try {
-    return await validateTypeScriptProgram(node, compilingInTurn(runtime), approval, async () => {});
+    return await validateTypeScriptProgram(node, compiler, approval, async () => {});
   } catch (err) {
     if (!(err instanceof SemanticProgramError)) throw err;
     if (err.code === 'PROGRAM_BINDING_MISMATCH') return 'is not the one approved';
