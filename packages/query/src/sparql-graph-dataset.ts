@@ -147,6 +147,23 @@ export function withDatasetClauses(
   return `${before}${separator}${clauses} ${scope.source.slice(offset)}`;
 }
 
+/** A route whose selected graphs were checked and found absent. FROM keeps the
+ * default dataset bounded and supplies no named graphs. Preserve caller GRAPH
+ * operands so OPTIONAL/UNION/NOT EXISTS retain their surrounding solutions;
+ * graphless per-graph routes have no operand to evaluate, including pure VALUES.
+ */
+export function applyEmptyGraphDataset(scope: PreparedSparqlQuery, absentGraph: string): SparqlRewriteResult<PreparedSparqlQuery, 'missing-where'> {
+  let empty = scope;
+  if (!scope.hasGraphClause && scope.where) {
+    const { openEnd, close } = scope.where;
+    // A subselect keeps outer aggregates intact on Oxigraph: an outer constant
+    // false filter can otherwise be folded above COUNT and lose its zero row.
+    empty = transitionGraphScope(scope, `${scope.source.slice(0, openEnd)} { SELECT * WHERE { FILTER(false) { ${scope.source.slice(openEnd, close)} } } } ${scope.source.slice(close)}`);
+  }
+  const source = withDatasetClauses(empty, [absentGraph], 'FROM');
+  return source === null ? sparqlRewriteUnsupported('missing-where') : sparqlRewriteReady(transitionGraphScope(empty, source));
+}
+
 /**
  * Run a read's graph rewrite and set the dataset its route needs. DESCRIBE must
  * still match WHERE inside individual graphs, while descriptions use the allowed
