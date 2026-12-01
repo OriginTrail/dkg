@@ -2,7 +2,7 @@
 import {
   canonicalGraphScopedAuthorSealFromAssertionSealV1, computeCanonicalGraphScopedAuthorSealDigestV1,
 } from '@origintrail-official/dkg-core';
-import { getAddress } from 'ethers';
+import { assertionLifecycleAuthorCandidates } from './assertion-lifecycle-record.js';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 import { readAssertionPromoteEvidence } from './assertion-promote-evidence.js';
 import type { ShareCompletionEvidence } from './share-completion-evidence.js';
@@ -28,7 +28,7 @@ export interface SwmObservationIdentity {
 export async function readOrdinarySwmObservationIntent(
   store: TripleStore, identity: SwmObservationIdentity,
 ): Promise<'pending' | 'superseded'> {
-  const addresses = [...new Set([identity.authorAddress.toLowerCase(), getAddress(identity.authorAddress)])];
+  const addresses = assertionLifecycleAuthorCandidates(identity.authorAddress);
   const candidates = await Promise.all(addresses.map(async address => {
     const evidence = await readAssertionPromoteEvidence(store, identity.contextGraphId,
       identity.assertionCoordinate, address, identity.subGraphName ?? undefined);
