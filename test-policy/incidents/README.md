@@ -48,6 +48,10 @@ the summaries as `red-report.json` and `green-report.json`, with only checkout
 paths normalized and JSON formatted. Each summary records both the original
 report hash and the retained report's path, hash and normalization.
 
+GH-3475 was refreshed again against `d5e7525f52` after the shared-memory authority
+state change. The selected guard mutation still fails its assertion and the
+restored source passes it on Node 22.23.4 / pnpm 10.28.1.
+
 To refresh a mutation proof, use an isolated checkout with dependencies built,
 apply exactly the receipt's single substitution, and run the recorded command
 with a new report path. Require exactly the named assertion to fail with an
