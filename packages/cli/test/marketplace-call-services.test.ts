@@ -32,10 +32,10 @@ const SELF = '0x000000000000000000000000000000000000abcd';
 const limits = () => ({ timeoutMs: 30_000, maxRows: 1_000, maxResultBytes: 1024 * 1024, signal: new AbortController().signal });
 
 /** A saved query as the catalog writes it, and as it decodes it. */
-function itemOf(over: { sparql?: string; view?: 'verifiable-memory' | 'working-memory'; parameters?: unknown } = {}): QueryCatalogItem {
+function itemOf(over: { sparql?: string; view?: 'verifiable-memory' | 'working-memory'; parameters?: unknown; catalogSlug?: string } = {}): QueryCatalogItem {
   const { savedQuery } = buildQueryCatalogWrite({
     contextGraphId: CG, name: 'Devices', sparql: over.sparql ?? 'SELECT ?d WHERE { ?d <urn:example:line> {{line}} }', subGraph: '__context_graph',
-    catalogSlug: 'devices', catalogName: 'Devices', rank: 1, catalogRank: 0, parameters: over.parameters ?? [{ name: 'line', type: 'iri' }],
+    catalogSlug: over.catalogSlug ?? 'devices', catalogName: 'Devices', rank: 1, catalogRank: 0, parameters: over.parameters ?? [{ name: 'line', type: 'iri' }],
     ...(over.view ? { view: over.view as 'verifiable-memory' } : {}),
   });
   return savedQuery;
@@ -113,6 +113,15 @@ describe("a call service's definition, read from the catalog", () => {
     expect(definition).toEqual(callDefinitionOfItem(CG, item));
     expect(callServiceIdOf(definition!)).toBe(callServiceIdOf(callDefinitionOfItem(CG, item)!));
     expect(node.query.mock.calls[0]![1]).toMatchObject({ callerAgentAddress: SELF, priority: 'background' });
+  });
+
+  it("is the saved query of a catalog whose slug its IRI escapes, read back as written: spaces, '%' and other scripts", async () => {
+    for (const catalogSlug of ['my catalog', '100% sure', 'каталог/ü']) {
+      const item = itemOf({ catalogSlug });
+      const node = nodeWith([item], { accessPolicy: 0 });
+      const definition = await catalogQueryBackend(node, { contextGraphId: CG, query: item.queryIri }).describe();
+      expect(definition, catalogSlug).toMatchObject({ catalogSlug, queryIri: item.queryIri });
+    }
   });
 
   it('is none for a graph it may not sell, a query not in the catalog, one not a SELECT, or one whose IRI its fields do not compute to', async () => {

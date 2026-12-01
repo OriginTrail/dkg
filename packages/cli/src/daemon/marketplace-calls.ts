@@ -35,11 +35,24 @@ export interface CatalogQueryTerms {
   query: string;
 }
 
+/**
+ * A catalog's slug as written, from the form its IRI escapes it in: unescaped once, and only when escaping it again
+ * gives that form back, so a slug read already unescaped stays as it is.
+ */
+function catalogSlugOf(escaped: string): string {
+  try {
+    const slug = decodeURIComponent(escaped);
+    return encodeURIComponent(slug) === escaped ? slug : escaped;
+  } catch {
+    return escaped;
+  }
+}
+
 /** A saved query, as the catalog decodes it, as what a call service sells; `null` for one run on another view. */
 export function callDefinitionOfItem(contextGraphId: string, item: QueryCatalogItem): CatalogQueryDefinition | null {
   if (item.view !== undefined && item.view !== 'verifiable-memory') return null;
   return {
-    kind: 'catalog-query', contextGraphId, queryIri: item.queryIri, subGraph: item.subGraph, catalogSlug: item.catalogSlug, name: item.name,
+    kind: 'catalog-query', contextGraphId, queryIri: item.queryIri, subGraph: item.subGraph, catalogSlug: catalogSlugOf(item.catalogSlug), name: item.name,
     ...(item.description !== undefined ? { description: item.description } : {}), sparql: item.sparql,
     ...(item.resultColumn !== undefined ? { resultColumn: item.resultColumn } : {}), rank: item.rank, parameters: item.parameters,
     ...(item.view !== undefined ? { view: 'verifiable-memory' as const } : {}),

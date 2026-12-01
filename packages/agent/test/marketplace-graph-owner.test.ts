@@ -103,10 +103,27 @@ describe("a context graph's owner as the chain says now", () => {
     expect(await ownerOf(hostWith(read).host, wireId)).toBeUndefined();
   });
 
-  it('reads a numeric id as itself, and takes a tighter bound on age when asked', async () => {
-    const { host, reads } = hostWith(fresh(snapshotOf(), 4_000));
-    expect(await ownerOf(host, '42')).toBe(OWNER.toLowerCase());
-    expect(reads[0]![0]).toBe(42n);
-    expect(await ownerOf(host, '42', { maxAgeMs: 1_000 })).toBeUndefined();
+  it('reads a number through its registration: a local graph named 42 bound to slot 7 reads slot 7, a bare slot its own', async () => {
+    const named = hostWith(
+      fresh(snapshotOf({ contextGraphId: '7', nameHash: contextGraphNameCommitmentOf('42') })),
+      { binding: { kind: 'registered', onChainId: 7n, provenance: 'authoritative' } },
+    );
+    expect(await ownerOf(named.host, '42')).toBe(OWNER.toLowerCase());
+    expect(named.reads[0]![0]).toBe(7n);
+    // Bound to slot 7, the graph must be the one committed under its name: slot 7 holding another is no answer.
+    const other = hostWith(
+      fresh(snapshotOf({ contextGraphId: '7', nameHash: contextGraphNameCommitmentOf('cg-other') })),
+      { binding: { kind: 'registered', onChainId: 7n, provenance: 'authoritative' } },
+    );
+    expect(await ownerOf(other.host, '42')).toBeUndefined();
+    const bare = hostWith(fresh(snapshotOf()), { binding: { kind: 'registered', onChainId: 42n, provenance: 'numeric-id' } });
+    expect(await ownerOf(bare.host, '42')).toBe(OWNER.toLowerCase());
+    expect(bare.reads[0]![0]).toBe(42n);
+  });
+
+  it('takes a tighter bound on age when asked', async () => {
+    const { host } = hostWith(fresh(snapshotOf(), 4_000));
+    expect(await ownerOf(host)).toBe(OWNER.toLowerCase());
+    expect(await ownerOf(host, CG, { maxAgeMs: 1_000 })).toBeUndefined();
   });
 });

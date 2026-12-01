@@ -210,6 +210,15 @@ export interface CallServicesDeps {
 const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
 /** A repeat past its request's expiry: its answer is given no more. */
 const expired = () => refusal('Expired', 'the call was served; its answer is no longer kept');
+/**
+ * Free a call's place once its backend's own run ends, at once when none started: a run past its time, asked to stop,
+ * may go on a while, and the place stays taken till it does, so a service never runs more than its capacity.
+ */
+function freeWhenRun(held: { run?: Promise<unknown> }, release: () => void): void {
+  if (held.run) void held.run.then(release, release);
+  else release();
+}
+
 /** A call that has no turn to run in its time (`CallServices.turn`). */
 const noTurn = (why: 'late' | 'busy') =>
   refusal('Unavailable', why === 'late' ? 'too little of the time its buyer waits is left for its run' : 'the service has as many calls as it runs at once');
@@ -395,11 +404,12 @@ export class CallServices {
   ): Promise<CallServeAnswer | ServeRefusal> {
     const release = await this.turn(service, at.startedAt);
     if (typeof release === 'string') return noTurn(release);
+    const held: { run?: Promise<unknown> } = {};
     try {
       if (!at.inTime()) return refusal('Expired');
       let output: unknown;
       try {
-        output = await this.runOnce(service, definition, inputs, { requestDigest: at.requestDigest, repeat: false });
+        output = await this.runOnce(service, definition, inputs, { requestDigest: at.requestDigest, repeat: false }, held);
       } catch (err) {
         return this.deps.failedOnce(at.requestDigest, this.refusalOf(service, err));
       }
@@ -442,7 +452,7 @@ export class CallServices {
         return this.deps.failedOnce(at.requestDigest, refusal('Unavailable'));
       }
     } finally {
-      release();
+      freeWhenRun(held, release);
     }
   }
 
@@ -502,14 +512,15 @@ export class CallServices {
       return expired();
     }
     let output: unknown;
+    const held: { run?: Promise<unknown> } = {};
     try {
-      output = await this.runOnce(service, definition, inputs, { requestDigest: digest, repeat: true });
+      output = await this.runOnce(service, definition, inputs, { requestDigest: digest, repeat: true }, held);
     } catch (err) {
       // A failure that may pass: a later repeat may find the answer.
       if (!(err instanceof CallRefused || err instanceof CallOutputError || err instanceof CallAnswerGone)) return refusal('UpstreamError');
       output = undefined;
     } finally {
-      release();
+      freeWhenRun(held, release);
     }
     // An operation's receipt commits to the service id it was served under, which its definition read since, if any,
     // may no longer have.
@@ -538,8 +549,15 @@ export class CallServices {
   /**
    * One run of the backend, within the service's time, its output checked against the service's limits. The time is
    * the clock's as well as the timer's: a backend that holds this thread past it answers before the timer can fire.
+   * `held.run` is the backend's own run, which may go on past the answer, asked to stop or not.
    */
-  private async runOnce(service: SellerCallService, definition: CallDefinition | null, inputs: CallInputs, call: CallRun): Promise<unknown> {
+  private async runOnce(
+    service: SellerCallService,
+    definition: CallDefinition | null,
+    inputs: CallInputs,
+    call: CallRun,
+    held: { run?: Promise<unknown> },
+  ): Promise<unknown> {
     // With no definition, an operation's served call whose service sells nothing now: recalled, run nothing.
     const recalled = () => (service.backend.recall ? service.backend.recall(call) : Promise.reject(new CallAnswerGone('its backend keeps no answers')));
     const controller = new AbortController();
@@ -554,7 +572,9 @@ export class CallServices {
     const started = performance.now();
     try {
       const limits = { timeoutMs: service.timeoutMs, maxRows: service.maxRows, maxResultBytes: service.maxResultBytes, signal: controller.signal };
-      const output = await Promise.race([definition ? service.backend.run(definition, inputs, limits, call) : recalled(), timeout]);
+      const run = definition ? service.backend.run(definition, inputs, limits, call) : recalled();
+      held.run = run;
+      const output = await Promise.race([run, timeout]);
       if (performance.now() - started > service.timeoutMs) throw late();
       return definition ? callOutputOf(definition, output, service) : operationOutputOf(output, service);
     } finally {
