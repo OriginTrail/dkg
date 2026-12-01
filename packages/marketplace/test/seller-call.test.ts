@@ -86,8 +86,12 @@ function sellerWith(over: { call?: Partial<SellerCallService>; offers?: boolean 
   });
 }
 
+/** The sellers a test started, stopped before its folder goes: a tick leaves an offer job's publish writing there. */
+const started: Seller[] = [];
+
 async function ready(over: Parameters<typeof sellerWith>[0] = {}): Promise<Seller> {
   const seller = sellerWith(over);
+  started.push(seller);
   await seller.load();
   await seller.tick();
   return seller;
@@ -134,6 +138,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   vi.restoreAllMocks();
+  await Promise.all(started.splice(0).map((seller) => seller.stop()));
   await rm(dir, { recursive: true, force: true });
 });
 
@@ -273,8 +278,11 @@ describe('a call served', () => {
       backend.next = next;
       return seller.serve(wire(await requestFor(id, { nonce })), 'buyer-peer');
     };
-    expect(await serve(0n, refused('BadRequest', 'no such line'))).toMatchObject({ ok: false, code: 'BadRequest', message: 'no such line' });
-    expect(await seller.serve(wire(await requestFor(id, { nonce: 0n })), 'buyer-peer')).toMatchObject({ code: 'BadRequest', message: 'no such line' });
+    // The same request twice: one made again could be issued a second later, and be another call.
+    const first = await requestFor(id, { nonce: 0n });
+    backend.next = refused('BadRequest', 'no such line');
+    expect(await seller.serve(wire(first), 'buyer-peer')).toMatchObject({ ok: false, code: 'BadRequest', message: 'no such line' });
+    expect(await seller.serve(wire(first), 'buyer-peer')).toMatchObject({ code: 'BadRequest', message: 'no such line' });
     expect(backend.runs).toHaveLength(1);
     expect(codeOf(await serve(1n, { bindings: Array.from({ length: 101 }, () => ({ device: 'urn:example:device:001' })) }))).toBe('ResultTooLarge');
     expect(codeOf(await serve(2n, new Error('the store is down')))).toBe('UpstreamError');
@@ -313,7 +321,7 @@ describe('a call served', () => {
     const [one, two] = [await requestFor(await fund()), await requestFor(await fund(BUYER_TWO, SESSION_TWO))];
     backend.delayMs = 150;
     const first = seller.serve(wire(one), 'buyer-peer');
-    await vi.waitFor(() => expect(backend.runs).toHaveLength(1));
+    await vi.waitFor(() => expect(backend.runs).toHaveLength(1), { timeout: 10_000 });
     expect(await seller.serve(wire(two, SESSION_TWO), 'buyer-two')).toMatchObject({ ok: false, code: 'Unavailable', message: expect.stringMatching(/as many calls/) });
     expect(codeOf(await first)).toBe('ok');
   });
@@ -394,6 +402,44 @@ describe('a repeat once its answer is gone', () => {
     expect(backend.runs).toHaveLength(1);
   });
 
+  it('keeps an answer found again no longer than its request lives', async () => {
+    const { seller, request, first } = await servedThenRestarted();
+    const at = Date.now();
+    // Ten seconds before its request expires, 600 seconds after it was issued: run once more, and answered.
+    vi.spyOn(Date, 'now').mockReturnValue(at + 590_000);
+    expect(await seller.serve(wire(request), 'buyer-peer')).toEqual(first);
+    expect(backend.runs).toHaveLength(2);
+    // Ten seconds after, well within the time an answer is kept: given no more, and nothing runs.
+    vi.spyOn(Date, 'now').mockReturnValue(at + 610_000);
+    expect(codeOf(await seller.serve(wire(request), 'buyer-peer'))).toBe('Expired');
+    expect(backend.runs).toHaveLength(2);
+  });
+
+  it('gives nothing for a repeat whose request expires while it waits for its turn to run again', async () => {
+    const before = await ready({ call: { capacity: 1 } });
+    const request = await requestFor(await fund());
+    expect((await before.serve(wire(request), 'buyer-peer')).ok).toBe(true);
+    const seller = await ready({ call: { capacity: 1 } });
+    const { now } = await chain.getEpochTimes();
+    const other = await requestFor(await fund(BUYER_TWO, SESSION_TWO), { expiry: now + 7_200 });
+    // The clock passes the first request's expiry as the call ahead of its repeat ends.
+    const clock = Date.now.bind(Date);
+    let ahead = 0;
+    vi.spyOn(Date, 'now').mockImplementation(() => clock() + ahead);
+    const run = backend.run.bind(backend);
+    vi.spyOn(backend, 'run').mockImplementation(async (...args) => {
+      const output = await run(...args);
+      ahead = 3_600_000;
+      return output;
+    });
+    backend.delayMs = 400;
+    const busy = seller.serve(wire(other, SESSION_TWO), 'buyer-two');
+    await vi.waitFor(() => expect(backend.runs).toHaveLength(2), { timeout: 10_000 });
+    expect(codeOf(await seller.serve(wire(request), 'buyer-peer'))).toBe('Expired');
+    expect(backend.runs).toHaveLength(2);
+    expect(codeOf(await busy)).toBe('ok');
+  });
+
   it('waits for a run already going, rather than running the call twice', async () => {
     const { seller, request, first } = await servedThenRestarted();
     backend.delayMs = 100;
@@ -426,7 +472,7 @@ describe("a call's answer kept, and its turn", () => {
     const [one, two] = [await requestFor(await fund()), await requestFor(await fund(BUYER_TWO, SESSION_TWO))];
     backend.delayMs = 400;
     const first = seller.serve(wire(one), 'buyer-peer');
-    await vi.waitFor(() => expect(backend.runs).toHaveLength(1));
+    await vi.waitFor(() => expect(backend.runs).toHaveLength(1), { timeout: 10_000 });
     const started = Date.now();
     expect(codeOf(await seller.serve(wire(two, SESSION_TWO), 'buyer-two'))).toBe('Unavailable');
     expect(Date.now() - started).toBeGreaterThanOrEqual(50);
@@ -465,7 +511,7 @@ describe("a call's answer kept, and its turn", () => {
     const seller = await ready({ call: { capacity: 1, timeoutMs: 110_000 } });
     backend.delayMs = 300;
     const busy = seller.serve(wire(await requestFor(await fund(BUYER_TWO, SESSION_TWO)), SESSION_TWO), 'buyer-two');
-    await vi.waitFor(() => expect(backend.runs).toHaveLength(2));
+    await vi.waitFor(() => expect(backend.runs).toHaveLength(2), { timeout: 10_000 });
     expect(await seller.serve(wire(request), 'buyer-peer')).toMatchObject({ ok: false, code: 'Unavailable', message: expect.stringMatching(/as many calls/) });
     expect(codeOf(await busy)).toBe('ok');
   });

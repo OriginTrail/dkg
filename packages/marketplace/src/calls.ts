@@ -404,11 +404,14 @@ function checkBytes(output: unknown, maxResultBytes: number): void {
 }
 
 /**
- * A saved query's output, checked: `{ bindings }`, rows of RDF terms as text by variable, at most `maxRows` of them
- * and `maxResultBytes` bytes of RFC 8785 JSON. Throws `CallOutputError`.
+ * A saved query's output, checked: `{ bindings }` and nothing else, rows of RDF terms as text by variable, at most
+ * `maxRows` of them and `maxResultBytes` bytes of RFC 8785 JSON, so the output checked is all of it. Throws
+ * `CallOutputError`.
  */
 export function catalogQueryOutputOf(raw: unknown, limits: { maxRows: number; maxResultBytes: number }): CatalogQueryOutput {
-  if (!isRecord(raw) || !Array.isArray(raw.bindings)) throw new CallOutputError('Malformed', 'the output must be { bindings }');
+  if (!isRecord(raw) || !Array.isArray(raw.bindings) || Object.keys(raw).length !== 1) {
+    throw new CallOutputError('Malformed', 'the output must be { bindings } and nothing else');
+  }
   const rows = raw.bindings;
   if (rows.length > limits.maxRows) throw new CallOutputError('ResultTooLarge', `the output has more than ${limits.maxRows} rows`);
   for (const row of rows) {

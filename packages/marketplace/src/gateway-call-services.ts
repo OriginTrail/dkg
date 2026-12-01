@@ -129,13 +129,14 @@ async function callShapeOf(
     body: { inputs },
     read: callResponseFromWire,
     commitmentOf(result) {
-      // An output not of its kind's shape, or past what any offer may state, commits to nothing a receipt can.
+      // An output not of its kind's shape, with anything else in it, or past what any offer may state, commits to
+      // nothing a receipt can. The output checked is the one hashed, and the one the call answers with; a seller's
+      // output that cannot be hashed is a receipt that fails, never an error.
       try {
-        callOutputOf(definition, result.output, CALL_LIMITS);
+        return callCommitmentOf(definition, inputs, callOutputOf(definition, result.output, CALL_LIMITS));
       } catch {
         return '';
       }
-      return callCommitmentOf(definition, inputs, result.output);
     },
     answer: (result, served) => ({
       id: served.callId,

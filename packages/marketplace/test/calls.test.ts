@@ -136,7 +136,7 @@ describe("a call's inputs", () => {
 });
 
 describe("a call's output and what its receipt commits to", () => {
-  it('is rows of RDF terms as text, within the rows and bytes it may have', () => {
+  it('is rows of RDF terms as text and nothing else, within the rows and bytes it may have', () => {
     expect(catalogQueryOutputOf(OUTPUT, CALL_LIMITS)).toEqual(OUTPUT);
     const bytes = ethers.toUtf8Bytes(JSON.stringify(OUTPUT)).length;
     expect(catalogQueryOutputOf(OUTPUT, { maxRows: 2, maxResultBytes: bytes })).toEqual(OUTPUT);
@@ -149,6 +149,9 @@ describe("a call's output and what its receipt commits to", () => {
       return 'kept';
     };
     expect(refusedAs({ rows: [] })).toBe('Malformed');
+    // Anything beside the rows would be outside the limits measured.
+    expect(refusedAs({ bindings: [], extra: 'x' })).toBe('Malformed');
+    expect(refusedAs({ ...OUTPUT, head: { vars: ['device'] } })).toBe('Malformed');
     expect(refusedAs(null)).toBe('Malformed');
     expect(refusedAs({ bindings: [{ device: 1 }] })).toBe('Malformed');
     expect(refusedAs({ bindings: ['row'] })).toBe('Malformed');
