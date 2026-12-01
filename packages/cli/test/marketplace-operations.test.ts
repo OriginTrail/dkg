@@ -13,7 +13,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildQueryCatalogWrite, encodeQueryCatalogBindings } from '@origintrail-official/dkg-core';
 import { decodeQueryCatalogBindings, type QueryCatalogItem } from '@origintrail-official/dkg-core/query-catalog';
 import type { DKGAgent } from '@origintrail-official/dkg-agent';
-import type { SemanticProgramBinding, SemanticQueryOutputSchema, SemanticTypeScriptGrant } from '@origintrail-official/dkg-semantic-runtime';
+import { TypeScriptCompilationFailure, type SemanticProgramBinding, type SemanticQueryOutputSchema, type SemanticTypeScriptGrant } from '@origintrail-official/dkg-semantic-runtime';
 import {
   CALL_LIMITS,
   CallAnswerGone,
@@ -397,7 +397,7 @@ describe("an operation's backend", () => {
     ['its program is not TypeScript', () => { loadProgram.mockResolvedValue(program({ language: 'sexpr-v1' })); }, /not the one approved/],
     ['its program cannot be found', () => { loadProgram.mockRejectedValue(new SemanticProgramError('PROGRAM_NOT_FOUND', 'Program not found', 404)); }, /its program cannot run: PROGRAM_NOT_FOUND/],
     ['its program asks for other tools than approved', () => { loadProgram.mockResolvedValue(program({ requestedPermissions: undefined })); }, /cannot run: PROGRAM_BINDING_TOOL_FORBIDDEN/],
-    ['its program does not compile', () => { compile.mockRejectedValue(new Error('TYPESCRIPT_COMPILATION_FAILED: unexpected token')); }, /its program cannot run: PROGRAM_COMPILATION_FAILED/],
+    ['its program does not compile', () => { compile.mockRejectedValue(new TypeScriptCompilationFailure('TYPESCRIPT_COMPILATION_FAILED: unexpected token')); }, /its program cannot run: PROGRAM_COMPILATION_FAILED/],
     ['the node runs no TypeScript programs', () => { runtime = { store } as unknown as ConfiguredSemanticRuntimeService; }, /cannot run: TYPESCRIPT_RUNTIME_UNAVAILABLE/],
     ['a program it calls is not the one approved', () => {
       const child = childOf(1);
@@ -518,6 +518,10 @@ describe("an operation's backend", () => {
   it.each([
     ['a read fails', () => { loadProgram.mockRejectedValue(new Error('the store is busy')); }, 'the store is busy'],
     ['the compiler is busy', () => { compile.mockRejectedValue(new Error('TYPESCRIPT_COMPILER_CAPACITY')); }, 'TYPESCRIPT_COMPILER_CAPACITY'],
+    // Its compiler says which failures are the program's own by their type, not their words.
+    ['the compiler fails in the words of a compile failure, but not as one', () => {
+      compile.mockRejectedValue(new Error('TYPESCRIPT_COMPILATION_FAILED: worded so, by a compiler that failed'));
+    }, 'TYPESCRIPT_COMPILATION_FAILED'],
   ])('throws when %s, so the seller keeps what it read last', async (_why, change, message) => {
     change();
     await expect(backendOf().describe()).rejects.toThrow(message);

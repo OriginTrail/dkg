@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { TypeScriptProgramFailure, TypeScriptProgramHost } from '../src/typescript-programs.js';
+import { TypeScriptCompilationFailure, TypeScriptProgramFailure, TypeScriptProgramHost } from '../src/typescript-programs.js';
 
 const hosts = new Set<TypeScriptProgramHost>();
 const host = (options = {}) => { const value = new TypeScriptProgramHost(options); hosts.add(value); return value; };
@@ -164,6 +164,22 @@ describe("a Program's own failures", () => {
       expect(failure.message).toContain(ending);
       expect(failure).not.toBeInstanceOf(TypeScriptProgramFailure);
     }
+  }, 60000);
+
+  it('are its own when its source does not compile or is over the bounds; not when its compiler is busy or stopped', async () => {
+    const runtime = host();
+    expect(await failureOf(runtime.compile('export function run( {'))).toBeInstanceOf(TypeScriptCompilationFailure);
+    const large = await failureOf(runtime.compile('x'.repeat(262145)));
+    expect([large instanceof TypeScriptCompilationFailure, large.message]).toEqual([true, 'TYPESCRIPT_SOURCE_TOO_LARGE']);
+    // Two compiles take the compiler: a third is turned away, not for its own source.
+    const running = [runtime.compile('export function run() { return 1; }'), runtime.compile('export function run() { return 2; }')];
+    const busy = await failureOf(runtime.compile('export function run() { return 3; }'));
+    expect([busy instanceof TypeScriptCompilationFailure, busy.message]).toEqual([false, 'TYPESCRIPT_COMPILER_CAPACITY']);
+    await Promise.all(running);
+    const stopped = host();
+    await stopped.stop();
+    const refused = await failureOf(stopped.compile('export function run() { return 4; }'));
+    expect([refused instanceof TypeScriptCompilationFailure, refused.message]).toEqual([false, 'TYPESCRIPT_HOST_STOPPED']);
   }, 60000);
 
   it('are its own when its memory runs out, as when it throws whatever it says; not when its value is not JSON', async () => {

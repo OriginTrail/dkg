@@ -3,7 +3,7 @@ import { recoverTerminalExecutionReceipt } from './semantic-runtime-terminal-rec
 import { createHash } from 'node:crypto';
 import type { DKGAgent } from '@origintrail-official/dkg-agent';
 import { canonicalizeJson, type CanonicalJsonValue } from '@origintrail-official/dkg-core';
-import { ProgramTraceRecorder, TypeScriptProgramFailure, readProgramTrace, hashCanonicalPlan, type SemanticRuntimeConfig, type SemanticProgramBinding } from '@origintrail-official/dkg-semantic-runtime';
+import { ProgramTraceRecorder, TypeScriptCompilationFailure, TypeScriptProgramFailure, readProgramTrace, hashCanonicalPlan, type SemanticRuntimeConfig, type SemanticProgramBinding } from '@origintrail-official/dkg-semantic-runtime';
 import { canonicalProgramInputs } from './semantic-runtime-bound-invocation.js';
 import { typeScriptInvocationIdentity } from './semantic-runtime-typescript-identity.js';
 import { assertExecutionCapabilityAuthorized } from './semantic-runtime-invocation-policy.js';
@@ -99,7 +99,11 @@ export async function validateTypeScriptProgram(agent: DKGAgent,
   assertRequestedToolPermissions(program, binding);
   if (!runtime.typescript) throw new SemanticProgramError('TYPESCRIPT_RUNTIME_UNAVAILABLE', 'TypeScript execution is unavailable', 409);
   try { await runtime.typescript.compile(program.source); }
-  catch (error) { throw new SemanticProgramError('PROGRAM_COMPILATION_FAILED', safeMessage(error), 422); }
+  catch (error) {
+    const failure = new SemanticProgramError('PROGRAM_COMPILATION_FAILED', safeMessage(error), 422);
+    if (error instanceof TypeScriptCompilationFailure) failure.doesNotCompile = true;
+    throw failure;
+  }
   await check();
   return program;
 }

@@ -94,8 +94,6 @@ export interface GatedOperation {
 
 /** Child operations nest at most this deep, as the Graph Computer runs them. */
 const MAX_DEPTH = 8;
-/** The compiler's failures that are the program's own; any other (busy, stopped, out of time) is read again next tick. */
-const DOES_NOT_COMPILE = /^TYPESCRIPT_(?:COMPILATION_FAILED|SOURCE_TOO_LARGE)\b/;
 
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 const byCodePoints = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
@@ -227,7 +225,8 @@ async function programOf(node: DKGAgent, runtime: ConfiguredSemanticRuntimeServi
   } catch (err) {
     if (!(err instanceof SemanticProgramError)) throw err;
     if (err.code === 'PROGRAM_BINDING_MISMATCH') return 'is not the one approved';
-    if (err.code === 'PROGRAM_COMPILATION_FAILED' && !DOES_NOT_COMPILE.test(err.message)) throw err;
+    // The compiler's failures that are not the program's own (busy, stopped, out of time): read again next tick.
+    if (err.code === 'PROGRAM_COMPILATION_FAILED' && !err.doesNotCompile) throw err;
     return `cannot run: ${err.code}`;
   }
 }

@@ -16,6 +16,12 @@ type Effect = { id: number } & ({ kind: 'program'; program: string; args: unknow
  */
 export class TypeScriptProgramFailure extends Error {}
 
+/**
+ * A Program's own failure to compile: its source does not compile, or is over the compiler's bounds. Any other
+ * failure of a compile (the compiler busy, stopped, or out of its time) is its host's, and stays a plain error.
+ */
+export class TypeScriptCompilationFailure extends Error {}
+
 /** Trusted compiler output only. Raw JS/Wasm artifacts are never accepted from callers. */
 export class TypeScriptProgramHost {
   constructor(private readonly options: { compileTimeoutMs?: number } = {}) {}
@@ -30,7 +36,7 @@ export class TypeScriptProgramHost {
 
   async compile(source: string): Promise<CompiledTypeScriptProgram> {
     if (this.stopped) throw new Error('TYPESCRIPT_HOST_STOPPED');
-    if (typeof source !== 'string' || Buffer.byteLength(source) > 262144) throw new Error('TYPESCRIPT_SOURCE_TOO_LARGE');
+    if (typeof source !== 'string' || Buffer.byteLength(source) > 262144) throw new TypeScriptCompilationFailure('TYPESCRIPT_SOURCE_TOO_LARGE');
     const key = createHash('sha256').update(source).digest('hex');
     const existing = this.cache.get(key);
     if (existing) { this.cache.delete(key); this.cache.set(key, existing); return existing; }
@@ -69,7 +75,7 @@ export class TypeScriptProgramHost {
           if (message.ok === true && typeof message.manifest === 'string' && message.manifest.length < 65536
             && createHash('sha256').update(message.manifest).digest('hex') === message.hash)
             resolve({ directory: artifactDirectory, hash: message.hash, manifest: message.manifest, source });
-          else reject(new Error(`TYPESCRIPT_COMPILATION_FAILED: ${String(message.error).slice(0, 2048)}`));
+          else reject(new TypeScriptCompilationFailure(`TYPESCRIPT_COMPILATION_FAILED: ${String(message.error).slice(0, 2048)}`));
         });
         child.send({ source, directory });
       });

@@ -83,6 +83,11 @@ export class SemanticProgramError extends Error {
    * its bounds or ran out of its time, with no call it made failing in its run. Otherwise its host's or a call's.
    */
   programFailed?: boolean;
+  /**
+   * Whether the Program's own source does not compile (`PROGRAM_COMPILATION_FAILED` only): its compiler says so, when
+   * the source fails to compile or is over its bounds. Otherwise the compiler failed for its own reasons.
+   */
+  doesNotCompile?: boolean;
 
   constructor(
     public readonly code: string,
