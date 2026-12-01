@@ -1,3 +1,4 @@
+import { heldGraphDataset, requiresHeldGraphDataset } from './held-graph-dataset.js';
 import type { ContextGraphPartitionRead, ContextGraphPartitionReadOptions } from './query-types.js';
 import { createScopedContentGraphRoutePolicy, selectScopedRoutePartitions, selectScopedRouteGraphs, selectLegacyScopedRouteGraphs } from './scoped-content-graph-policy.js';
 import { normalizeContextGraphPartitionReadOptions, readPartitionStatistics, type NamedGraphStatsBatchGate } from './named-graph-statistics.js';
@@ -77,9 +78,9 @@ import {
 import { injectMinTrustFilter } from './sparql-min-trust.js';
 import { ExplicitGraphMembershipCheck, explicitGraphTargets, laneOverNamedGraphs,
   type ExplicitGraphMembershipCounts } from './explicit-graph-membership.js';
-import { guardGraphBlocksWithoutTriples, needsCallerGraphBinding, readsNeedGraphList } from './sparql-graph-dataset.js';
+import { needsCallerGraphBinding, prepareCallerGraphAssignments, boundByGraphDataset } from './sparql-graph-dataset.js';
 import {
-  bindCallerGraphsBeforeRead, callerGraphBranchesFit, hasCallerGraphAssignmentsInside, isolateCallerGraphAssignments,
+  bindCallerGraphsBeforeRead, callerGraphBranchesFit,
 } from './sparql-caller-graph-read.js';
 import { CallerSparqlRejectedError } from './caller-sparql-error.js';
 import { ScopedContentGraphDiscoveryMemo, type ScopedContentGraphDiscoverySnapshot } from './scoped-content-graph-discovery-memo.js';
@@ -461,25 +462,6 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     }
   }
 
-  /**
-   * On Oxigraph a graph in the dataset counts as present without triples, so blocks that need
-   * none get a guard. A block that assigns its graph variable first reads its assignment under
-   * another name, so the guard and the block's patterns read the graph the block iterates.
-   */
-  private guardHeldGraphs(scope: PreparedGraphScope): PreparedGraphScope {
-    return this.sparqlEngine === 'oxigraph' ? guardGraphBlocksWithoutTriples(isolateCallerGraphAssignments(scope)) : scope;
-  }
-
-  /**
-   * On Oxigraph the dataset alone bounds a caller's graph variables, unless the read keeps a
-   * graph list: one that needs it, and a constant graph assignment over too many graphs for a
-   * branch per graph.
-   */
-  private boundByDataset(scope: PreparedGraphScope, graphs: readonly string[]): boolean {
-    return this.sparqlEngine === 'oxigraph' && !readsNeedGraphList(scope)
-      && (!hasCallerGraphAssignmentsInside(scope) || callerGraphBranchesFit(scope, graphs));
-  }
-
   /** On Oxigraph a scoped read selects its graphs through its dataset, so a read without one is refused. */
   private requireReadDatasets(reads: QueryStoreReadContext): QueryStoreReadContext {
     return this.sparqlEngine === 'oxigraph' ? requireQueryDataset(reads) : reads;
@@ -521,16 +503,20 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       await this.compareExplicitGraphMembership('legacy route', named, explicitAllowedGraphs, options,
         async listing => [...(await this.discoverLegacyRouteGraphs(plan, listing)), ...privateAllowList]);
     }
+    assertExplicitGraphIrisAllowed(initialGraphScope, explicitAllowedGraphs);
     const variableAllowedGraphs = [...new Set([...explicitAllowedGraphs, ...variableContentGraphs])];
+    const datasetGraphs = this.sparqlEngine === 'oxigraph' && requiresHeldGraphDataset(initialGraphScope)
+      ? await heldGraphDataset(variableAllowedGraphs, new Set([...plan.policy.staticContentGraphs,
+        ...plan.policy.metaAllowList, ...staticPrivateAllowList]), catalogReads, options?.signal) : variableAllowedGraphs;
     // Explicit IRIs retain static route authority; only opted-in variables gain
     // classified same-CG content selected for this caller and sub-graph.
-    assertExplicitGraphIrisAllowed(initialGraphScope, explicitAllowedGraphs);
-    const routedScope = this.guardHeldGraphs(requireGraphScopeRewrite(constrainGraphVariablesToAllowedSet(initialGraphScope,
-      variableAllowedGraphs, { boundByDataset: this.boundByDataset(initialGraphScope, variableAllowedGraphs) })));
+    const routedScope = prepareCallerGraphAssignments(this.sparqlEngine, requireGraphScopeRewrite(constrainGraphVariablesToAllowedSet(initialGraphScope,
+      datasetGraphs, { boundByDataset: boundByGraphDataset(this.sparqlEngine, initialGraphScope, datasetGraphs) })));
     const resolve = (target: { root: string; family: 'data' | 'shared-memory' }) => resolveLegacyRouteScope(
       routedScope, { ...target, discover: prefix => this.discoverGraphsByPrefix(prefix, reads),
-        fallbackPolicy: plan.fallbackPolicy, engine: this.sparqlEngine, authorizedDatasetGraphs: variableAllowedGraphs });
+        fallbackPolicy: plan.fallbackPolicy, engine: this.sparqlEngine, authorizedDatasetGraphs: datasetGraphs, heldGraphs: this.sparqlEngine === 'oxigraph' ? new Set(datasetGraphs) : undefined });
     const route = plan.policy.execution;
+    if (datasetGraphs.length === 0) return emptyResultForSparql(initialGraphScope.source);
     if (route.kind === 'combined') {
       const dataScope = await resolve(route.data);
       const sharedScope = await resolve(route.sharedMemory);
@@ -667,21 +653,20 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     if (scope.operation === 'DESCRIBE' && this.sparqlEngine !== 'oxigraph') {
       throw new ScopedQueryViolationError('DESCRIBE cannot be combined with a GRAPH clause on this store');
     }
-    const graphs = await this.resolveViewGraphSet(
-      options.view, options.contextGraphId, options, retry ? catalogReads : reads, catalogReads);
-    assertExplicitGraphIrisAllowed(scope, graphs);
-    // As on the per-asset route: the graph list where Oxigraph needs one, a guard on GRAPH blocks
-    // without a triple of their own, and constant targets for the portions that need them.
-    const constrained = this.guardHeldGraphs(requireGraphScopeRewrite(constrainGraphVariablesToAllowedSet(scope, graphs,
-      { boundByDataset: this.boundByDataset(scope, graphs), allowDefaultGraphPatterns: true })));
+    const { authorized, held: graphs } = await this.resolveViewGraphSet(
+      options.view, options.contextGraphId, options, retry ? catalogReads : reads, catalogReads, requiresHeldGraphDataset(scope));
+    assertExplicitGraphIrisAllowed(scope, authorized);
+    // Preserve native GRAPH rows within the held dataset; isolate caller assignments where needed.
+    const constrained = prepareCallerGraphAssignments(this.sparqlEngine, requireGraphScopeRewrite(constrainGraphVariablesToAllowedSet(scope, graphs,
+      { boundByDataset: boundByGraphDataset(this.sparqlEngine, scope, graphs), allowDefaultGraphPatterns: true })));
     const bound = needsCallerGraphBinding(constrained, this.sparqlEngine)
       && (this.sparqlEngine !== 'oxigraph' || callerGraphBranchesFit(constrained, graphs))
       ? transitionGraphScope(constrained, bindCallerGraphsBeforeRead(constrained, graphs).source) : constrained;
     const result = await this.execAndNormalize(withMergedViewDataset(bound, plan.readGraph, graphs), reads);
     // A new member graph reaches the read graph as it is written, and the named graphs only when
     // they are listed again: the answer stands while the member graphs are those it read.
-    const after = await this.resolveViewGraphSet(options.view, options.contextGraphId, options, catalogReads, catalogReads);
-    return sameGraphs(graphs, after) ? result : undefined;
+    const after = await this.resolveViewGraphSet(options.view, options.contextGraphId, options, catalogReads, catalogReads, requiresHeldGraphDataset(scope));
+    return sameGraphs(graphs, after.held) ? result : undefined;
   }
 
   /** The graphs a view reads per asset: its families, sub-graph fan-out and per-cgId graphs, without child context graphs. */
@@ -691,9 +676,13 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     options: QueryOptions,
     reads: StoreReadLane,
     catalogReads: StoreReadLane,
-  ): Promise<string[]> {
+    requireHeld: boolean,
+  ): Promise<{ authorized: string[]; held: string[] }> {
     const facts = await this.readViewRoutingFacts(view, contextGraphId, options, catalogReads);
-    return this.collectViewGraphs(view, contextGraphId, options, facts, reads, catalogReads);
+    const fixed = new Set<string>();
+    const authorized = await this.collectViewGraphs(view, contextGraphId, options, facts, reads, catalogReads, fixed);
+    const held = this.sparqlEngine === 'oxigraph' && requireHeld ? await heldGraphDataset(authorized, fixed, catalogReads, options.signal) : authorized;
+    return { authorized, held };
   }
 
   /**
@@ -740,6 +729,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     { fanOut, subGraphs, kaNumber }: ViewRoutingFacts,
     reads: StoreReadLane,
     catalogReads: StoreReadLane,
+    fixedGraphs?: Set<string>,
   ): Promise<string[]> {
     const resolution = resolveViewGraphs(view, contextGraphId, {
       agentAddress: options.agentAddress,
@@ -755,6 +745,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     });
 
     const allGraphs = [...resolution.graphs];
+    for (const graph of resolution.graphs) fixedGraphs?.add(graph);
 
     for (const prefix of resolution.graphPrefixes) {
       const discovered = await this.discoverGraphsByPrefix(prefix, reads);
@@ -790,6 +781,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
           subGraphName: sub,
         });
         allGraphs.push(...subResolution.graphs);
+        for (const graph of subResolution.graphs) fixedGraphs?.add(graph);
         for (const prefix of subResolution.graphPrefixes) {
           allGraphs.push(...(await this.discoverGraphsByPrefix(prefix, reads)));
         }
@@ -832,7 +824,8 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
   ): Promise<QueryResult> {
     const sparql = initialScope.source;
     const facts = await this.readViewRoutingFacts(view, contextGraphId, options, catalogReads);
-    const allGraphs = await this.collectViewGraphs(view, contextGraphId, options, facts, reads, catalogReads);
+    const fixedGraphs = new Set<string>();
+    const allGraphs = await this.collectViewGraphs(view, contextGraphId, options, facts, reads, catalogReads, fixedGraphs);
     const named = explicitGraphTargets(initialScope);
     if (named) {
       // Both sides share the registry facts; each reads the child fence after its own listing.
@@ -854,8 +847,10 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     }
 
     assertExplicitGraphIrisAllowed(initialScope, allGraphs);
+    const datasetGraphs = this.sparqlEngine === 'oxigraph' && requiresHeldGraphDataset(initialScope) ? await heldGraphDataset(allGraphs, fixedGraphs, catalogReads, options.signal) : allGraphs;
+    if (datasetGraphs.length === 0) return emptyResultForSparql(sparql);
     const constrainedScope = requireGraphScopeRewrite(
-      constrainGraphVariablesToAllowedSet(initialScope, allGraphs, { boundByDataset: this.boundByDataset(initialScope, allGraphs) }),
+      constrainGraphVariablesToAllowedSet(initialScope, datasetGraphs, { boundByDataset: boundByGraphDataset(this.sparqlEngine, initialScope, datasetGraphs) }),
     );
 
     // Spec §14 trust-gradient filter — only enforced on verifiable-memory
@@ -896,8 +891,8 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       }
       effectiveScope = transitionGraphScope(constrainedScope, rewritten.value);
     }
-    // The trust rewrite reads the caller's own pattern, so the held-graph guards follow it.
-    effectiveScope = this.guardHeldGraphs(effectiveScope);
+    // Normalize caller graph assignments after the trust rewrite.
+    effectiveScope = prepareCallerGraphAssignments(this.sparqlEngine, effectiveScope);
 
     // A catalog can opt into a single WM dataset so joins may span KAs.
     // Resolution above still selects only this Context Graph and agent's WM.
@@ -908,14 +903,14 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       !effectiveScope.hasGraphClause
     ) {
       return this.execAndNormalize(
-        requireGraphScopeRewrite(mergeDefaultGraphDataset(effectiveScope, allGraphs)),
+        requireGraphScopeRewrite(mergeDefaultGraphDataset(effectiveScope, datasetGraphs)),
         reads,
       );
     }
 
-    if (allGraphs.length === 1) {
+    if (datasetGraphs.length === 1) {
       return this.execAndNormalize(
-        requireGraphScopeRewrite(rewriteSingleGraph(effectiveScope, allGraphs[0], this.sparqlEngine)),
+        requireGraphScopeRewrite(rewriteSingleGraph(effectiveScope, datasetGraphs[0], this.sparqlEngine)),
         reads,
       );
     }
@@ -923,7 +918,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     if (view === 'verifiable-memory') {
       const rewritten = rewriteGraphSet(
         effectiveScope,
-        allGraphs,
+        datasetGraphs,
         'deduplicated-values-union',
         this.sparqlEngine,
       );
@@ -932,7 +927,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       }
     }
 
-    return this.queryMultipleGraphs(effectiveScope, allGraphs, reads);
+    return this.queryMultipleGraphs(effectiveScope, datasetGraphs, reads);
   }
 
   private async queryMultipleGraphs(

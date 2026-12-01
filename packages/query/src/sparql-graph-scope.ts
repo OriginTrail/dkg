@@ -17,7 +17,6 @@ import { applyGraphDataset, withDatasetClauses } from './sparql-graph-dataset.js
 import { graphSubselectLimit } from './sparql-subselect-limit.js';
 import { renderDedupPattern } from './sparql-dedup-pattern-source.js';
 import { analyzeDedupPattern } from './sparql-dedup-pattern.js';
-import { variablesOutsideHeldGraphGuards } from './sparql-held-graph-guard.js';
 import { hasTopLevelDefaultGraphPattern } from './sparql-default-graph-pattern.js';
 import { createGraphAccess, type GraphAccess } from './sparql-graph-access.js';
 import { createBlankNodeRenamer, createVariableAllocator, type VariableAllocator } from './sparql-rewrite-names.js';
@@ -205,7 +204,7 @@ function wrapWithProjectedGraphSubselect(
   if (!built) return unsupported('strategy-rejected');
   const { pattern, distinct, emptyProjection } = built;
 
-  const innerVariables = variablesOutsideHeldGraphGuards(scope);
+  const innerVariables = scope.whereVariables;
   const variables = innerVariables.length ? innerVariables.map(variable => variable.source).join(' ') : emptyProjection;
   if (!variables) return unsupported('no-projected-variables');
   const replacement = `{ SELECT ${distinct ? 'DISTINCT ' : ''}${variables} WHERE { ${pattern} }${graphSubselectLimit(scope)} }`;
@@ -228,7 +227,7 @@ function buildDeduplicatedGraphPattern(
   const movedFilters = filters;
   // Every retained row evaluates each moved FILTER once. Hidden blank-node
   // variables stay private across graph selection and replay.
-  const callerVariables = variablesOutsideHeldGraphGuards(scope).map(variable => variable.source);
+  const callerVariables = scope.whereVariables.map(variable => variable.source);
   // A mapping is read from one graph. The caller's variables are the mapping; blank nodes, like paths, then
   // repeat as often as the chosen graph holds them. Without caller variables the blank nodes are the mapping:
   // a mirrored match is read once, and distinct blank matches each. A collection's list nodes have no private
