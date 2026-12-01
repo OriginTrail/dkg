@@ -24,6 +24,7 @@ import {
 import {
   CallServices,
   Lander,
+  ANSWERS_KEPT_BYTES,
   MARKETPLACE_NS,
   MAX_CALL_TIMEOUT_MS,
   Seller,
@@ -511,19 +512,20 @@ describe('a repeat once its answer is gone', () => {
 
   it('gives nothing for a repeat whose request expires while it waits for its turn to run again', async () => {
     const before = await ready({ call: { capacity: 1 } });
-    const request = await requestFor(await fund());
+    const { now } = await chain.getEpochTimes();
+    const request = await requestFor(await fund(), { expiry: now + 60 });
     expect((await before.serve(wire(request), 'buyer-peer')).ok).toBe(true);
     const seller = await ready({ call: { capacity: 1 } });
-    const { now } = await chain.getEpochTimes();
     const other = await requestFor(await fund(BUYER_TWO, SESSION_TWO), { expiry: now + 7_200 });
-    // The clock passes the first request's expiry as the call ahead of its repeat ends.
+    // As the call ahead of its repeat ends, the clock passes the first request's expiry, 60 s on, but not the end of
+    // the repeat's wait for its turn, 80 s on.
     const clock = Date.now.bind(Date);
     let ahead = 0;
     vi.spyOn(Date, 'now').mockImplementation(() => clock() + ahead);
     const run = backend.run.bind(backend);
     vi.spyOn(backend, 'run').mockImplementation(async (...args) => {
       const output = await run(...args);
-      ahead = 3_600_000;
+      ahead = 70_000;
       return output;
     });
     backend.delayMs = 400;
@@ -593,6 +595,59 @@ describe("a call's answer kept, and its turn", () => {
     expect(codeOf(await calls.serve(service, DEFINITION, request, INPUTS, at(ethers.id('unsigned')), domain))).toBe('Unavailable');
     expect(failed).toEqual([ethers.id('after'), ethers.id('unsigned')]);
     expect(logs.some((l) => l.includes('could not be served: the key is locked'))).toBe(true);
+  });
+
+  it("hands a place freed after a waiting call's time ran out by the clock on to the next, and runs nothing for the late one", async () => {
+    const service = callService({ capacity: 1, timeoutMs: MAX_CALL_TIMEOUT_MS });
+    const calls = await (await callServicesOver(service)).make();
+    const request = await requestFor(await fund());
+    let finish: (() => void) | undefined;
+    const run = backend.run.bind(backend);
+    vi.spyOn(backend, 'run').mockImplementationOnce(async (...args) => {
+      await new Promise<void>((resolve) => { finish = resolve; });
+      return run(...args);
+    });
+    const first = calls.serve(service, DEFINITION, request, INPUTS, at(ethers.id('first')), domain);
+    await vi.waitFor(() => expect(finish).toBeDefined(), { timeout: 10_000 });
+    // It may wait 10 s for its place.
+    const late = calls.serve(service, DEFINITION, request, INPUTS, at(ethers.id('late')), domain);
+    // The thread is held past those 10 s, so its timer has not run when the call ahead frees its place.
+    const clock = Date.now.bind(Date);
+    vi.spyOn(Date, 'now').mockImplementation(() => clock() + 20_000);
+    const next = calls.serve(service, DEFINITION, request, INPUTS, at(ethers.id('next')), domain);
+    finish!();
+    expect(codeOf(await first)).toBe('ok');
+    expect(await late).toMatchObject({ ok: false, code: 'Unavailable', message: expect.stringMatching(/as many calls/) });
+    expect(codeOf(await next)).toBe('ok');
+    expect(backend.runs).toHaveLength(2);
+  });
+
+  it('keeps answers within their bytes, letting the oldest go first, and runs a repeat of one let go once more to its receipt', async () => {
+    expect(ANSWERS_KEPT_BYTES).toBe(64 * 1024 * 1024);
+    // The bytes kept set small, so a few answers of 1 KiB cross them as 1 MiB answers cross the 64 MiB a seller keeps.
+    const keptBytes = 16 * 1024;
+    const service = callService({ capacity: 4 });
+    const ledger = new SellerLedger(dir);
+    await ledger.load();
+    const calls = new CallServices({ chain, ledger, signer: SELLER.address, services: [service], failedOnce: (_digest, refused) => refused, answersKeptBytes: keptBytes });
+    await calls.refresh();
+    const request = await requestFor(await fund());
+    // Answers all kept well within their time: one more than the bytes hold.
+    backend.next = { bindings: [{ d: 'x'.repeat(1_000) }] };
+    const bytes = JSON.stringify(backend.next).length;
+    const count = Math.floor(keptBytes / bytes) + 1;
+    const digests = Array.from({ length: count }, (_, i) => ethers.id(`call ${i}`));
+    for (const digest of digests) expect(codeOf(await calls.serve(service, DEFINITION, request, INPUTS, at(digest), domain))).toBe('ok');
+    expect(backend.runs).toHaveLength(count);
+    const { now } = await chain.getEpochTimes();
+    const repeat = (digest: string) => calls.repeat(ledger.served(digest)!, { inputs: INPUTS }, now, Date.now());
+    // The newest is answered from memory; the oldest, let go, runs once more and is answered with its own receipt.
+    const newest = ledger.served(digests.at(-1)!)!;
+    expect(await repeat(digests.at(-1)!)).toMatchObject({ ok: true, receipt: newest.receipt, receiptSignature: newest.receiptSignature });
+    expect(backend.runs).toHaveLength(count);
+    const oldest = ledger.served(digests[0]!)!;
+    expect(await repeat(digests[0]!)).toMatchObject({ ok: true, receipt: oldest.receipt, receiptSignature: oldest.receiptSignature });
+    expect(backend.runs).toHaveLength(count + 1);
   });
 
   it('refuses a repeat whose call has no turn to run again in its time, counted from when the repeat came', async () => {

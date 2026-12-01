@@ -77,7 +77,7 @@ import {
 /** A call's answer is kept this long at most, for a repeat; never past its request's expiry. */
 export const ANSWER_KEPT_MS = 10 * 60_000;
 /** The answers kept for repeats, at most this many bytes of output; the oldest go first. */
-const ANSWERS_KEPT_BYTES = 64 * 1024 * 1024;
+export const ANSWERS_KEPT_BYTES = 64 * 1024 * 1024;
 /** The longest a call may take from when it comes to when its answer goes: ten seconds inside the buyer's wait. */
 const CALL_TIME_MS = PEER_LIMITS.serveTimeoutMs - 10_000;
 /**
@@ -184,6 +184,8 @@ export interface CallServicesDeps {
   services: readonly SellerCallSetting[];
   /** Keep a call whose backend ran but gave nothing to sign, so a repeat does not run it again (seller.ts). */
   failedOnce(requestDigest: string, refused: ServeRefusal): ServeRefusal;
+  /** The answers kept for repeats, at most this many bytes of output; `ANSWERS_KEPT_BYTES` unless set. */
+  answersKeptBytes?: number;
   log?: (message: string) => void;
 }
 
@@ -207,7 +209,7 @@ export class CallServices {
   readonly services = new Map<string, SellerCallService>();
   private readonly entries: Entry[];
   /** service id => its calls running, and those waiting their turn, oldest first. */
-  private readonly turns = new Map<string, { running: number; waiting: Array<() => void> }>();
+  private readonly turns = new Map<string, { running: number; waiting: Array<() => boolean> }>();
   /** request digest => a served call's answer, while it may be repeated, and its output's size. */
   private readonly answers = new Map<string, { answer: CallServeAnswer; until: number; bytes: number }>();
   private answerBytes = 0;
@@ -527,19 +529,26 @@ export class CallServices {
     const id = service.serviceId.toLowerCase();
     const turns = this.turns.get(id) ?? { running: 0, waiting: [] };
     this.turns.set(id, turns);
+    // A place freed goes to the first waiting call still in its time; with none, it is free.
     const release = () => {
-      const next = turns.waiting.shift();
-      if (next) next();
-      else turns.running--;
+      for (let next = turns.waiting.shift(); next; next = turns.waiting.shift()) if (next()) return;
+      turns.running--;
     };
     if (turns.running < service.capacity) {
       turns.running++;
       return release;
     }
+    const deadline = startedAt + CALL_TIME_MS - service.timeoutMs;
     return new Promise((resolve) => {
-      const granted = () => {
+      // A place that comes once the wait has run out by the clock, as when the thread was held past the timer, is not taken.
+      const granted = (): boolean => {
         clearTimeout(timer);
+        if (Date.now() > deadline) {
+          resolve('busy');
+          return false;
+        }
         resolve(release);
+        return true;
       };
       const timer = setTimeout(() => {
         turns.waiting.splice(turns.waiting.indexOf(granted), 1);
@@ -558,7 +567,7 @@ export class CallServices {
     this.answers.set(digest, { answer, bytes, until: now + Math.min(ms, ANSWER_KEPT_MS) });
     this.answerBytes += bytes;
     for (const [key, kept] of this.answers) {
-      if (key === digest || (kept.until > now && this.answerBytes <= ANSWERS_KEPT_BYTES)) continue;
+      if (key === digest || (kept.until > now && this.answerBytes <= (this.deps.answersKeptBytes ?? ANSWERS_KEPT_BYTES))) continue;
       this.answers.delete(key);
       this.answerBytes -= kept.bytes;
     }
