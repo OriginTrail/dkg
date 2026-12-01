@@ -145,7 +145,7 @@ describe.skipIf(!BLAZEGRAPH_URL)('BlazegraphStore integration (live server)', ()
     const swm = readGraphIri({ scope: readScope(contextGraphId), layer: MemoryLayer.SharedWorkingMemory });
     const code = readGraphIri({ scope: readScope(contextGraphId, 'code'), layer: MemoryLayer.VerifiableMemory });
     const row = (readGraph: string, rowState: ReadGraphState, generation: number): ReadGraphStateRow => ({
-      readGraph, state: rowState, generation, memberRevision: ['initial'], ...CURRENT_READ_GRAPH_VERSIONS,
+      readGraph, state: rowState, generation, ...CURRENT_READ_GRAPH_VERSIONS,
     });
     const ours = async () => {
       const result = await store.query(readGraphStateRowsQuery());

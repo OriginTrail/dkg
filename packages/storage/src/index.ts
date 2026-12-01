@@ -453,6 +453,7 @@ export {
   type ReadGraphState,
   type ReadGraphStateMirror,
   type ReadGraphStateRow,
+  type ReadGraphStoredStateRow,
   type ReadGraphTransition,
   type ReadGraphVersions,
 } from './read-graph/state.js';

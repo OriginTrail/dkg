@@ -93,6 +93,7 @@ import { readGraphBackendIdentity, readGraphBackendRuntime, type ReadGraphBacken
 import { keepsAnyReadGraph, type ReadGraphModes, type ViewSemanticsSettings } from './settings.js';
 import { noteUnstoredReadGraphMark } from './mark-journal.js';
 import { syncReadGraphRuntimeWithRecovery } from './recovery.js';
+import { refreshReadyReadGraphState } from './stored-lifecycle.js';
 import { ReadGraphsUnsupportedError } from './read-graphs-unsupported.js';
 import { nextReadGraphState, readGraphStateMarkDirty, type ReadGraphStateRow } from './state.js';
 import type { ReadGraphTarget } from './statements.js';
@@ -251,6 +252,12 @@ export class ReadGraphStore implements TripleStoreDecorator {
 
   getPressureSnapshot(): StorePressureSnapshot | undefined {
     return this.innerStore.getPressureSnapshot?.();
+  }
+
+  /** Refresh a stale ready mirror after a merged reader observes an external lifecycle change. */
+  refreshReadyState(readGraph: string, options?: QueryOptions): Promise<void> {
+    this.syncRecovery();
+    return refreshReadyReadGraphState(this.innerStore, this.runtime, readGraph, options);
   }
 
   insert(quads: Quad[], options?: QueryOptions): Promise<void> {

@@ -1,4 +1,4 @@
-import { mergedViewMemberRevision, memberInventoryReads } from './merged-view-member-revision.js';
+import { mergedViewMemberRevision } from './merged-view-member-revision.js';
 import type { ContextGraphPartitionRead, ContextGraphPartitionReadOptions } from './query-types.js';
 import { createScopedContentGraphRoutePolicy, selectScopedRoutePartitions, selectScopedRouteGraphs, selectLegacyScopedRouteGraphs } from './scoped-content-graph-policy.js';
 import { normalizeContextGraphPartitionReadOptions, readPartitionStatistics, type NamedGraphStatsBatchGate } from './named-graph-statistics.js';
@@ -593,7 +593,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
   private async queryView(
     scope: PreparedGraphScope,
     options: QueryOptions & { contextGraphId: string; view: GetView },
-    reads: StoreReadLane,
+    reads: QueryStoreReadContext,
     catalogReads: StoreReadLane,
   ): Promise<QueryResult> {
     const { view, contextGraphId } = options;
@@ -608,6 +608,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       // The read graph, or the member graphs its GRAPH portions read, changed while the query ran:
       // its answer is dropped and the query planned once more. A sample's answer is only dropped.
       if (sampled || attempt === 2) throw new ViewNotReadyError();
+      await this.readGraphs?.refreshReadyState?.(plan.readGraph, { signal: options.signal, priority: options.priority });
       plan = planViewDataset(view, contextGraphId, options, this.readGraphs);
     }
     const result = await this.queryWithView(scope, view, contextGraphId, options, reads, catalogReads);
@@ -652,7 +653,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     scope: PreparedGraphScope,
     plan: MergedViewDatasetPlan,
     options: QueryOptions & { contextGraphId: string; view: GetView },
-    reads: StoreReadLane,
+    reads: QueryStoreReadContext,
     catalogReads: StoreReadLane,
   ): Promise<QueryResult | undefined> {
     const revision = this.readGraphs && await mergedViewMemberRevision(plan, this.readGraphs, catalogReads);
@@ -667,7 +668,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       throw new ScopedQueryViolationError('DESCRIBE cannot be combined with a GRAPH clause on this store');
     }
     const graphs = await this.resolveViewGraphSet(
-      options.view, options.contextGraphId, options, memberInventoryReads(catalogReads, plan, revision), catalogReads);
+      options.view, options.contextGraphId, options, reads.withGraphInventoryRevision({ key: plan.readGraph, revision: `${plan.generation}:${revision}` }), catalogReads);
     assertExplicitGraphIrisAllowed(scope, graphs);
     // As on the per-asset route: the graph list where Oxigraph needs one, a guard on GRAPH blocks
     // without a triple of their own, and constant targets for the portions that need them.

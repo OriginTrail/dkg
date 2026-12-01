@@ -61,15 +61,24 @@ export const CURRENT_READ_GRAPH_VERSIONS: ReadGraphVersions = Object.freeze({
   acceptedBuilderVersions: Object.freeze([READ_GRAPH_BUILDER_VERSION]),
 });
 
-/** One stored state row. `readGraph` is the read graph's IRI and the row's subject. */
+/** Lifecycle state owned by the local mirror and transition machinery. */
 export interface ReadGraphStateRow {
   readonly readGraph: string;
   readonly state: ReadGraphState;
   readonly generation: number;
-  /** Sorted unique commit witnesses; concurrent snapshot writers cannot overwrite each other. */
-  readonly memberRevision: readonly string[];
   readonly ruleVersion: number;
   readonly builderVersion: number;
+}
+
+/** A fresh stored snapshot, including evidence that lifecycle mirrors never own. */
+export interface ReadGraphStoredStateRow extends ReadGraphStateRow {
+  readonly memberRevision: readonly string[];
+}
+
+/** Keep storage-only membership evidence out of lifecycle mirrors and transition results. */
+export function readGraphLifecycleState(row: ReadGraphStateRow): ReadGraphStateRow {
+  const { readGraph, state, generation, ruleVersion, builderVersion } = row;
+  return { readGraph, state, generation, ruleVersion, builderVersion };
 }
 
 const ONTOLOGY = 'http://dkg.io/ontology/';
@@ -143,7 +152,6 @@ export function nextReadGraphState(
       readGraph: transition.readGraph,
       state: 'building',
       generation: transition.generation,
-      memberRevision: ['initial'],
       ruleVersion: transition.versions.ruleVersion,
       builderVersion: transition.versions.builderVersion,
     });
@@ -192,8 +200,8 @@ export function servingReadGraphGeneration(
 /**
  * The process-wide lifecycle mirror, shared by the store objects of this process.
  * It records a row before dispatching a lifecycle write, so local queries cannot
- * select a read graph that write will dirty. Membership revisions and witnesses
- * must be read from storage; other processes can advance them without this mirror.
+ * select a read graph that write will dirty. Membership evidence is deliberately
+ * absent here; other processes can advance it independently in storage.
  */
 export interface ReadGraphStateMirror {
   get(readGraph: string): ReadGraphStateRow | undefined;
@@ -326,7 +334,7 @@ function rowsQuery(selection: string): string {
  * instead; {@link readGraphStateReset} replaces such a row.
  */
 export function parseReadGraphStateRows(bindings: readonly Readonly<Record<string, string | undefined>>[]): {
-  rows: ReadGraphStateRow[];
+  rows: ReadGraphStoredStateRow[];
   damaged: string[];
 } {
   const byReadGraph = new Map<string, Readonly<Record<string, string | undefined>>[]>();
@@ -335,7 +343,7 @@ export function parseReadGraphStateRows(bindings: readonly Readonly<Record<strin
     if (readGraph === undefined) continue;
     byReadGraph.set(readGraph, [...(byReadGraph.get(readGraph) ?? []), binding]);
   }
-  const rows: ReadGraphStateRow[] = [];
+  const rows: ReadGraphStoredStateRow[] = [];
   const damaged: string[] = [];
   for (const [readGraph, found] of byReadGraph) {
     const row = parseRow(readGraph, found);
@@ -404,7 +412,7 @@ export function readGraphStateReset(row: ReadGraphStateRow): string {
     + `INSERT DATA { GRAPH <${stateGraph}> { ${rowTriples(checked, ROW_FIELDS)} } }`;
 }
 
-function parseRow(readGraph: string, found: readonly Readonly<Record<string, string | undefined>>[]): ReadGraphStateRow | undefined {
+function parseRow(readGraph: string, found: readonly Readonly<Record<string, string | undefined>>[]): ReadGraphStoredStateRow | undefined {
   if (!parseReadGraphIri(readGraph)) return undefined;
   const stateGraphs = distinct(found.map((binding) => binding.stateGraph));
   if (stateGraphs.length !== 1 || stateGraphs[0] !== stateGraphOf(readGraph)) return undefined;
@@ -419,13 +427,13 @@ function parseRow(readGraph: string, found: readonly Readonly<Record<string, str
     readGraph,
     state: stateValue(one('state')),
     generation: integerValue(one('generation')),
-    memberRevision: (witnesses as string[]).sort(),
+    memberRevision: distinct(witnesses as string[]).sort(),
     ruleVersion: integerValue(one('ruleVersion')),
     builderVersion: integerValue(one('builderVersion')),
   };
   if (!(READ_GRAPH_STATES as readonly (string | undefined)[]).includes(row.state)) return undefined;
   if (row.generation === undefined || row.ruleVersion === undefined || row.builderVersion === undefined) return undefined;
-  return row as ReadGraphStateRow;
+  return row as ReadGraphStoredStateRow;
 }
 
 /**
@@ -464,9 +472,6 @@ function checkedRow(row: ReadGraphStateRow): ReadGraphStateRow {
     throw new ReadGraphTransitionError(`Unknown read-graph state: ${String(row.state)}`);
   }
   checkGeneration(row.generation);
-  if (!row.memberRevision.length || row.memberRevision.some(value => !isWitness(value))) {
-    throw new ReadGraphTransitionError('Invalid read-graph membership witnesses');
-  }
   for (const version of [row.ruleVersion, row.builderVersion]) {
     if (!Number.isSafeInteger(version) || version < 1) throw new ReadGraphTransitionError(`Invalid read-graph version: ${version}`);
   }
@@ -503,7 +508,7 @@ function term(field: RowField, value: string | number): string {
 }
 
 function rowTriples(row: ReadGraphStateRow, fields: readonly RowField[]): string {
-  return fields.flatMap(field => (field === 'memberRevision' ? row[field] : [row[field]])
+  return fields.flatMap(field => (field === 'memberRevision' ? ['initial'] : [row[field]])
     .map(value => `<${row.readGraph}> <${READ_GRAPH_STATE_PREDICATES[field]}> ${term(field, value)} .`)).join(' ');
 }
 

@@ -26,13 +26,15 @@ const STATE = readGraphStateGraphIri(CG);
 const byGraph = (a: ReadGraphStateRow, b: ReadGraphStateRow) => a.readGraph.localeCompare(b.readGraph);
 
 function row(readGraph: string, state: ReadGraphState, generation: number): ReadGraphStateRow {
-  return { readGraph, state, generation, memberRevision: ['initial'], ruleVersion: CURRENT_READ_GRAPH_VERSIONS.ruleVersion,
+  return { readGraph, state, generation, ruleVersion: CURRENT_READ_GRAPH_VERSIONS.ruleVersion,
     builderVersion: CURRENT_READ_GRAPH_VERSIONS.builderVersion };
 }
 
 async function rows(store: TripleStore) {
   const result = await readGraphPartitionMaintenanceStore(store).query(readGraphStateRowsQuery());
-  return parseReadGraphStateRows(result.type === 'bindings' ? result.bindings : []);
+  const parsed = parseReadGraphStateRows(result.type === 'bindings' ? result.bindings : []);
+  for (const row of parsed.rows) expect(row.memberRevision).toEqual(['initial']);
+  return { ...parsed, rows: parsed.rows.map(({ memberRevision: _stamp, ...lifecycle }) => lifecycle) };
 }
 
 async function stateValues(store: TripleStore, graph: string): Promise<string[]> {

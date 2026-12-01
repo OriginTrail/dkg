@@ -329,7 +329,7 @@ describe('POST /api/store/read-graphs/rebuild', () => {
 
   it('reports a read graph its store cannot maintain', async () => {
     const store = wrapReadGraphLayer(undeclared(new OxigraphStore()), { backend: 'oxigraph' });
-    store.runtime.mirror.set({ readGraph: IRI.vm, state: 'ready', memberRevision: ['initial'], generation: 1, ...CURRENT_READ_GRAPH_VERSIONS });
+    store.runtime.mirror.set({ readGraph: IRI.vm, state: 'ready', generation: 1, ...CURRENT_READ_GRAPH_VERSIONS });
     const rebuilt = await call(store, 'POST', `${READ_GRAPHS_PATH}/rebuild`, { body: {}, agent: buildingAgent(store) });
     expect(rebuilt.body).toEqual({ marked: [{ readGraph: IRI.vm, error: expect.stringMatching(/cannot maintain read graphs/) }] });
     expect(store.runtime.mirror.get(IRI.vm)?.state).toBe('ready');

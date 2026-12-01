@@ -69,7 +69,7 @@ class FakeReadGraphs implements ViewReadGraphs {
   }
 
   async set(readGraph: string, state: ReadGraphState, generation: number): Promise<void> {
-    this.rows.set(readGraph, { readGraph, state, generation, memberRevision: ['initial'], ruleVersion: CURRENT_READ_GRAPH_VERSIONS.ruleVersion,
+    this.rows.set(readGraph, { readGraph, state, generation, ruleVersion: CURRENT_READ_GRAPH_VERSIONS.ruleVersion,
       builderVersion: CURRENT_READ_GRAPH_VERSIONS.builderVersion });
     await this.store.update!(readGraphStateReset(this.rows.get(readGraph)!));
   }

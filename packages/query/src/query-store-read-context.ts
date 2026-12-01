@@ -72,7 +72,7 @@ function sharedDiscoveryStoreOptions(
 export interface StoreReadLane {
   /** `withDataset`: the query sets its own dataset (FROM / FROM NAMED); a scoped lane can require it. */
   query(sparql: string, withDataset?: boolean): Promise<StoreQueryResult>;
-  listGraphsByPrefix(prefix: string, revision?: StoreQueryOptions['graphInventoryRevision']): Promise<string[]>;
+  listGraphsByPrefix(prefix: string): Promise<string[]>;
 }
 
 /** Cache envelope: cost is required even for an empty discovery result. */
@@ -94,6 +94,7 @@ export interface QueryStoreReadContext extends StoreReadLane {
   readonly signal: AbortSignal | undefined;
   readonly materializationBudget: QueryMaterializationBudget | undefined;
   readonly catalog: StoreReadLane;
+  withGraphInventoryRevision(revision: NonNullable<StoreQueryOptions['graphInventoryRevision']>): StoreReadLane;
   withWithheldGraphRoots(roots: readonly string[]): StoreReadLane;
   readonly shared: {
     readonly cacheKey: string;
@@ -112,8 +113,8 @@ export function createStoreReadLane(
   };
   return {
     query: (sparql) => measured(() => store.query(sparql, options)),
-    listGraphsByPrefix: async (prefix, revision) => {
-      const graphs = await readGraphInventoryByPrefix(store, prefix, { ...options, graphInventoryRevision: revision });
+    listGraphsByPrefix: async prefix => {
+      const graphs = await readGraphInventoryByPrefix(store, prefix, options);
       meter?.consumeBytes(graphs.materializedBytes);
       return [...graphs.graphs];
     },
@@ -128,8 +129,8 @@ function createInternalReadLane(
 ): StoreReadLane {
   return {
     query: sparql => readWithinCatalogLimit(() => store.query(sparql, options)),
-    listGraphsByPrefix: async (prefix, revision) => {
-      const graphs = await readWithinCatalogLimit(() => readGraphInventoryByPrefix(store, prefix, { ...options, graphInventoryRevision: revision }));
+    listGraphsByPrefix: async prefix => {
+      const graphs = await readWithinCatalogLimit(() => readGraphInventoryByPrefix(store, prefix, options));
       sliceMeter?.consumeBytes(graphs.materializedBytes);
       return [...graphs.graphs];
     },
@@ -178,6 +179,7 @@ export function createQueryStoreReadContext(
     }), options?.signal)],
     signal: options?.signal,
     materializationBudget: budget,
+    withGraphInventoryRevision: revision => createInternalReadLane(store, { ...catalogOptions, graphInventoryRevision: revision }, budget),
     withWithheldGraphRoots: roots => createStoreReadLane(store, { ...options, withheldGraphRoots: [...roots] }, budget),
     catalog,
     shared: {

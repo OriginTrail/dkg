@@ -42,7 +42,7 @@ class ReadyReadGraphs implements ViewReadGraphs {
   readonly identity = workingMemoryIdentityRule({ defaultAgentAddress: '0x' + 'a1'.repeat(20), peerId: '12D3KooWQualification' });
   keeps(): boolean { return true; }
   state(readGraph: string): ReadGraphStateRow | undefined {
-    return readGraph === READ ? { readGraph, state: 'ready', memberRevision: ['initial'], generation: 3, ...CURRENT_READ_GRAPH_VERSIONS } : undefined;
+    return readGraph === READ ? { readGraph, state: 'ready', generation: 3, ...CURRENT_READ_GRAPH_VERSIONS } : undefined;
   }
 }
 

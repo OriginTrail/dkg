@@ -104,7 +104,6 @@ function recreateDirty(readGraph: string, bindings: readonly StateBinding[]): st
     readGraph,
     state: 'dirty',
     generation: newReadGraphGeneration(),
-    memberRevision: ['initial'],
     ruleVersion: CURRENT_READ_GRAPH_VERSIONS.ruleVersion,
     builderVersion: CURRENT_READ_GRAPH_VERSIONS.builderVersion,
   })];

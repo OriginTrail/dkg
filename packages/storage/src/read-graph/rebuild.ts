@@ -60,6 +60,7 @@ import {
   newReadGraphGeneration,
   nextReadGraphState,
   parseReadGraphStateRows,
+  readGraphLifecycleState,
   readGraphStateCompareAndSet,
   readGraphStateReset,
   readGraphStateRowQuery,
@@ -388,7 +389,7 @@ function sameFacts(left: readonly ReadGraphRegistryFact[], right: readonly ReadG
 }
 
 /**
- * The stored row of one read graph, read below the layer. `damaged` when its
+ * The stored lifecycle of one read graph, read below the layer. `damaged` when its
  * row is damaged or misplaced.
  */
 export async function readStoredReadGraphRow(
@@ -401,7 +402,7 @@ export async function readStoredReadGraphRow(
   const bindings = result.bindings.filter((binding) => binding.readGraph === readGraph
     && binding.stateGraph !== undefined && isReadGraphStateGraph(binding.stateGraph));
   const { rows, damaged } = parseReadGraphStateRows(bindings);
-  return { row: rows[0], damaged: damaged.length > 0 };
+  return { row: rows[0] && readGraphLifecycleState(rows[0]), damaged: damaged.length > 0 };
 }
 
 /**
@@ -535,7 +536,6 @@ class ReadGraphJob {
       generation: newReadGraphGeneration(),
       ruleVersion: this.versions.ruleVersion,
       builderVersion: this.versions.builderVersion,
-      memberRevision: ['initial'],
     };
     this.noteMayHoldPartitions();
     this.replacedRow = true;

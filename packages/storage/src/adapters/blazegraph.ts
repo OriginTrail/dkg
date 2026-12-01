@@ -390,7 +390,7 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
       const planned = operationsOf(options);
       const body = planned ? withReadGraphOperations(statements.insertData(quads).update!, options)
         : quads.map(quadToBlazegraphNQuad).join('\n') + '\n';
-      await this.postWriteRequest(body, planned ? 'application/sparql-update' : NQUADS_CONTENT_TYPE, deadline, 'insert');
+      await this.postWriteRequest(body, planned ? SPARQL_UPDATE_CONTENT_TYPE : NQUADS_CONTENT_TYPE, deadline, 'insert');
     });
   }
 

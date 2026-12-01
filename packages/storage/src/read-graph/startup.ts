@@ -198,7 +198,6 @@ async function loadReadGraphs(
       readGraph,
       state: 'dirty',
       generation: newReadGraphGeneration(),
-    memberRevision: ['initial'],
       ruleVersion: versions.ruleVersion,
       builderVersion: versions.builderVersion,
     }));

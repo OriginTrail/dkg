@@ -89,7 +89,7 @@ describe('the agent read-graph workload', () => {
     const owner = new ReadGraphWorkloadOwnerV1(view, { logger: logger(), modes: modes(() => true) });
     const wm = readGraphIri({ scope: readScope(CG), layer: MemoryLayer.WorkingMemory, agentAddress: AGENT });
     const vm = readGraphIri({ scope: readScope(CG), layer: MemoryLayer.VerifiableMemory });
-    const ready = (readGraph: string) => ({ readGraph, state: 'ready' as const, memberRevision: ['initial'], generation: 5, ...CURRENT_READ_GRAPH_VERSIONS });
+    const ready = (readGraph: string) => ({ readGraph, state: 'ready' as const, generation: 5, ...CURRENT_READ_GRAPH_VERSIONS });
     const below = readGraphLayerOf(store)!.innerStore;
     await owner.syncIdentity();
     // The default agent also owns the drafts written under the node's peer ID.

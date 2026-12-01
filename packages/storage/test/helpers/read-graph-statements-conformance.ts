@@ -129,7 +129,7 @@ export function readGraphStatementsConformance(backend: 'oxigraph' | 'blazegraph
         GRAPH <${g(1)}> { <urn:s> <urn:p> <urn:shared> . <urn:s> <urn:p> <urn:only1> . <urn:s> <urn:p> <urn:kept1> }
         GRAPH <${g(2)}> { <urn:s> <urn:p> <urn:shared> . <urn:s> <urn:p> <urn:only2> }
       }`);
-      const building = await setState({ readGraph: R, state: 'building', generation: 41, memberRevision: ['initial'], ruleVersion: 1, builderVersion: 1 });
+      const building = await setState({ readGraph: R, state: 'building', generation: 41, ruleVersion: 1, builderVersion: 1 });
       await update(readGraphBackfillBatch(R, building, [g(1), g(2)]));
       expect(await triples(R)).toEqual([t('kept1'), t('only1'), t('only2'), t('shared')]);
       await setState(nextReadGraphState(building, { kind: 'publish-ready' })!, building);
@@ -510,7 +510,13 @@ export function readGraphStatementsConformance(backend: 'oxigraph' | 'blazegraph
       await update(readGraphStateCompareAndSet({ ...ready, state: 'building' }, { ...ready, state: 'dirty', generation: 4 }));
       const mine = (rows: ReadGraphStateRow[]) => rows.filter((row) => row.readGraph === vm || row.readGraph === swm)
         .sort((a, b) => a.readGraph.localeCompare(b.readGraph));
-      const lookup = async () => parseReadGraphStateRows(await select(readGraphStateRowsQuery()));
+      const lookup = async () => {
+        const parsed = parseReadGraphStateRows(await select(readGraphStateRowsQuery()));
+        return { ...parsed, rows: parsed.rows.map(({ memberRevision, ...row }) => {
+          expect(memberRevision).toEqual(['initial']);
+          return row;
+        }) };
+      };
       expect(mine((await lookup()).rows)).toEqual(mine([ready, { readGraph: swm, state: 'dirty', generation: 12, ...versions() }]));
       // A row that has lost its state is found as damaged, and a create adds nothing beside it.
       const orphan = readGraphIri({ scope: readScope(cg, 'code'), layer: MemoryLayer.VerifiableMemory });
@@ -535,7 +541,13 @@ export function readGraphStatementsConformance(backend: 'oxigraph' | 'blazegraph
       const missing = readGraphIri({ scope: readScope(cg, 'code'), layer: MemoryLayer.VerifiableMemory });
       await setState({ readGraph: vm, state: 'rebuilding', generation: 6, ...versions() });
       await setState({ readGraph: swm, state: 'ready', generation: 9, ...versions() });
-      const lookup = async () => parseReadGraphStateRows(await select(readGraphStateRowsQuery()));
+      const lookup = async () => {
+        const parsed = parseReadGraphStateRows(await select(readGraphStateRowsQuery()));
+        return { ...parsed, rows: parsed.rows.map(({ memberRevision, ...row }) => {
+          expect(memberRevision).toEqual(['initial']);
+          return row;
+        }) };
+      };
       const mine = async () => (await lookup()).rows.filter((row) => row.readGraph === vm || row.readGraph === swm)
         .sort((a, b) => a.readGraph.localeCompare(b.readGraph));
       await update(readGraphStateMarkDirty(vm));
@@ -592,5 +604,5 @@ export function readGraphStatementsConformance(backend: 'oxigraph' | 'blazegraph
 }
 
 function versions() {
-  return { memberRevision: ['initial'], ruleVersion: CURRENT_READ_GRAPH_VERSIONS.ruleVersion, builderVersion: CURRENT_READ_GRAPH_VERSIONS.builderVersion };
+  return { ruleVersion: CURRENT_READ_GRAPH_VERSIONS.ruleVersion, builderVersion: CURRENT_READ_GRAPH_VERSIONS.builderVersion };
 }

@@ -12,8 +12,3 @@ export async function mergedViewMemberRevision(plan: MergedViewDatasetPlan, sour
   return damaged.length === 0 && servingReadGraphGeneration(row, source.versions ?? CURRENT_READ_GRAPH_VERSIONS) === plan.generation
     ? JSON.stringify(row!.memberRevision) : undefined;
 }
-
-export function memberInventoryReads(reads: StoreReadLane, plan: MergedViewDatasetPlan, revision: string): StoreReadLane {
-  return { ...reads, listGraphsByPrefix: prefix => reads.listGraphsByPrefix(prefix,
-    { key: plan.readGraph, revision: `${plan.generation}:${revision}` }) };
-}

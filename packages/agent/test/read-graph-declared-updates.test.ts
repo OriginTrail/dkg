@@ -20,7 +20,7 @@ async function nodeStoreWithReadGraph(): Promise<TripleStore> {
   const layer = readGraphLayerOf(store)!;
   await layer.innerStore.insert([{ ...MEMBER, graph: ASSET }, { ...MEMBER, graph: READ }]);
   layer.runtime.mirror.set({
-    readGraph: READ, state: 'ready', memberRevision: ['initial'], generation: 1,
+    readGraph: READ, state: 'ready', generation: 1,
     ruleVersion: CURRENT_READ_GRAPH_VERSIONS.ruleVersion, builderVersion: CURRENT_READ_GRAPH_VERSIONS.builderVersion,
   });
   // The store refuses an update that declares nothing while the read graph exists.

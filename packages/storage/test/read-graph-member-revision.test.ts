@@ -36,8 +36,10 @@ it.each(['embedded', 'worker', ...(endpoint ? ['blazegraph'] : [])])('changes al
   };
   try {
     await check(false);
-    const first = q('urn:first', '"first"', graph), second = q('urn:second', '"second"', graph);
+    const first = q('urn:first', '"café ☃ 😀"', graph), second = q('urn:second', '"second"', graph);
     await store.insert([first]); await check(true);
+    expect(await adapter.query(`ASK { GRAPH <${graph}> { <${first.subject}> <${first.predicate}> ${first.object} } }`))
+      .toEqual({ type: 'boolean', value: true });
     await store.insert([first, second]); await check(false);
     await store.delete([first]); await check(false);
     await store.replaceGraph!(graph, [first]); await check(false);
@@ -48,7 +50,7 @@ it.each(['embedded', 'worker', ...(endpoint ? ['blazegraph'] : [])])('changes al
     const blank = await adapter.query(`SELECT DISTINCT ?s WHERE { GRAPH <${graph}> { ?s ?p ?o } GRAPH <${other}> { ?s ?p ?o } GRAPH <${affected[0]}> { ?s ?p ?o } }`);
     expect(blank.type === 'bindings' && blank.bindings).toHaveLength(1);
     await store.update!(`DROP SILENT GRAPH <${graph}>; DROP SILENT GRAPH <${other}>`, { writtenGraphs: [graph, other] }); await check(true);
-    // The mirror retains the initial stamp. Lifecycle CAS must preserve the actual stored stamp.
+    // The lifecycle mirror carries no stamp. Lifecycle CAS must preserve the actual stored stamp.
     const beforeCas = await Promise.all(affected.map(revision));
     for (const readGraph of affected) await adapter.update!(readGraphStateCompareAndSet(readyRow(readGraph), { ...readyRow(readGraph), state: 'dirty', generation: 2 }));
     for (const [i, readGraph] of affected.entries()) expect(await revision(readGraph)).toEqual({ ...beforeCas[i], state: 'dirty', generation: 2 });

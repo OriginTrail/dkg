@@ -6,7 +6,7 @@ import {
 } from '@origintrail-official/dkg-core';
 import {
   CURRENT_READ_GRAPH_VERSIONS, servingReadGraphGeneration,
-  type ReadGraphStateRow, type ReadGraphVersions, type WorkingMemoryIdentityRule,
+  type ReadGraphStateRow, type ReadGraphVersions, type WorkingMemoryIdentityRule, type QueryOptions as StoreQueryOptions,
 } from '@origintrail-official/dkg-storage';
 import type { QueryOptions } from './query-engine.js';
 import { ScopedQueryViolationError } from './scoped-query-error.js';
@@ -25,6 +25,8 @@ export interface ViewReadGraphs {
   serves?(key: ReadGraphKey): boolean;
   /** The state row of a read graph in the node's process-wide copy, or `undefined` while it has none. */
   state(readGraph: string): ReadGraphStateRow | undefined;
+  /** Refresh an externally rebuilt ready row under the writer's locks; never clear a local dirty fence. */
+  refreshReadyState?(readGraph: string, options?: StoreQueryOptions): Promise<void>;
   /** Which agent owns the drafts written under a working-memory address. */
   readonly identity: WorkingMemoryIdentityRule;
   /** What a view query without `semantics` gets on a context graph; `per-asset` when absent. */

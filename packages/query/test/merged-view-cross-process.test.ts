@@ -4,7 +4,7 @@ import { expect, it, vi } from 'vitest';
 import { MemoryLayer, readGraphIri, readGraphStateGraphIri, readScope } from '@origintrail-official/dkg-core';
 import {
   BlazegraphStore, OxigraphStore, GraphSetIndexStore, ReadGraphStore, readGraphBackendRuntime,
-  CURRENT_READ_GRAPH_VERSIONS, readGraphStateReset, workingMemoryIdentityRule,
+  CURRENT_READ_GRAPH_VERSIONS, readGraphStateReset, readGraphStateCompareAndSet, workingMemoryIdentityRule,
   type Quad, type ReadGraphStateRow,
 } from '@origintrail-official/dkg-storage';
 import { DKGQueryEngine } from '../src/dkg-query-engine.js';
@@ -21,11 +21,12 @@ async function fixture() {
   const rawWriter = endpoint ? new BlazegraphStore(endpoint) : rawReader;
   const writer = new ReadGraphStore(rawWriter, readGraphBackendRuntime(undefined), endpoint ? 'blazegraph' : 'oxigraph');
   const readerLayer = new ReadGraphStore(rawReader, readGraphBackendRuntime(undefined), endpoint ? 'blazegraph' : 'oxigraph');
-  const row: ReadGraphStateRow = { readGraph, state: 'ready', generation: 7, memberRevision: ['initial'], ...CURRENT_READ_GRAPH_VERSIONS };
+  const row: ReadGraphStateRow = { readGraph, state: 'ready', generation: 7, ...CURRENT_READ_GRAPH_VERSIONS };
   await rawWriter.update!(readGraphStateReset(row));
   for (const layer of [writer, readerLayer]) layer.runtime.mirror.set(row);
   const source: ViewReadGraphs = {
     keeps: () => true, state: graph => readerLayer.runtime.mirror.get(graph),
+    refreshReadyState: (graph, options) => readerLayer.refreshReadyState(graph, options),
     identity: workingMemoryIdentityRule({ defaultAgentAddress: '0x' + 'ab'.repeat(20), peerId: '12D3KooWCrossProcess' }),
   };
   const reader = new GraphSetIndexStore(readerLayer, { revalidateMs: 3_600_000 });
@@ -72,7 +73,7 @@ it.each(['join', 'not-exists'])('retries a %s against fresh membership after an 
     expect((await f.ask(query)).bindings.sort((a, b) => a.p!.localeCompare(b.p!))).toEqual(expected);
     expect(list).not.toHaveBeenCalled();
     expect(read.mock.calls.filter(([sparql]) => sparql.includes('?memberRevision'))).toHaveLength(2);
-    expect(f.readerLayer.runtime.mirror.get(f.readGraph)?.memberRevision).toEqual(['initial']); // Never repaired by sharing the writer's mirror.
+    expect(f.readerLayer.runtime.mirror.get(f.readGraph)).not.toHaveProperty('memberRevision'); // Never repaired by sharing the writer's mirror.
   } finally { await f.cleanup(); }
 }, 60_000);
 
@@ -102,5 +103,61 @@ it('does not substitute a warm stale catalog when the required refresh fails', a
     expect(list).toHaveBeenCalledTimes(2);
     await f.writer.dropGraph(f.graph(2));
     expect((await f.ask()).bindings).toEqual([{ p: 'urn:product:1' }]);
+  } finally { await f.cleanup(); }
+}, 60_000);
+
+
+it.each(['before', 'during'])('rejects an external dirty lifecycle %s execution without GRAPH, then recovers from its rebuild', async timing => {
+  const f = await fixture();
+  const simple = 'SELECT ?p WHERE { ?p <urn:type> <urn:Product> }';
+  try {
+    const initial = f.writer.runtime.mirror.get(f.readGraph)!;
+    const dirty = { ...initial, state: 'dirty' as const, generation: 8 };
+    const markDirty = () => f.rawWriter.update!(readGraphStateCompareAndSet(initial, dirty));
+    let changed = false;
+    if (timing === 'before') await markDirty();
+    else {
+      const query = f.rawReader.query.bind(f.rawReader);
+      vi.spyOn(f.rawReader, 'query').mockImplementation(async (sparql, options) => {
+        const result = await query(sparql, options);
+        if (!changed && sparql.includes(`FROM <${f.readGraph}>`)) { changed = true; await markDirty(); }
+        return result;
+      });
+    }
+    await expect(f.ask(simple)).rejects.toBeInstanceOf(ViewNotReadyError);
+    expect(f.readerLayer.runtime.mirror.get(f.readGraph)).toMatchObject({ state: 'ready', generation: 7 });
+    // The external builder keeps the same membership witnesses and registry.
+    const rebuilt = { ...dirty, state: 'ready' as const, generation: 9 };
+    await f.rawWriter.update!(readGraphStateCompareAndSet(dirty, rebuilt));
+    expect((await f.ask(simple)).bindings).toEqual([{ p: 'urn:product:1' }]);
+    expect(f.readerLayer.runtime.mirror.get(f.readGraph)).toMatchObject({ state: 'ready', generation: 9 });
+  } finally { await f.cleanup(); }
+}, 60_000);
+
+it('rejects an incompatible external ready row and recovers when a compatible builder publishes', async () => {
+  const f = await fixture();
+  try {
+    const initial = f.writer.runtime.mirror.get(f.readGraph)!;
+    const incompatible = { ...initial, generation: 8, builderVersion: 999 };
+    await f.rawWriter.update!(readGraphStateCompareAndSet(initial, incompatible));
+    await expect(f.ask()).rejects.toBeInstanceOf(ViewNotReadyError);
+    expect(f.readerLayer.runtime.mirror.get(f.readGraph)?.generation).toBe(7);
+    await f.rawWriter.update!(readGraphStateCompareAndSet(incompatible, { ...initial, generation: 9 }));
+    expect((await f.ask()).bindings).toEqual([{ p: 'urn:product:1' }]);
+  } finally { await f.cleanup(); }
+}, 60_000);
+
+it('never clears a local dirty fence raised while a fresh ready lifecycle is being read', async () => {
+  const f = await fixture();
+  try {
+    const initial = f.readerLayer.runtime.mirror.get(f.readGraph)!;
+    const query = f.rawReader.query.bind(f.rawReader);
+    vi.spyOn(f.rawReader, 'query').mockImplementation(async (sparql, options) => {
+      const result = await query(sparql, options);
+      f.readerLayer.runtime.mirror.set({ ...initial, state: 'dirty', generation: 8 });
+      return result;
+    });
+    await f.readerLayer.refreshReadyState(f.readGraph);
+    expect(f.readerLayer.runtime.mirror.get(f.readGraph)).toMatchObject({ state: 'dirty', generation: 8 });
   } finally { await f.cleanup(); }
 }, 60_000);

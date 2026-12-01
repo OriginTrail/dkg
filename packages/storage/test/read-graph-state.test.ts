@@ -31,7 +31,7 @@ const V = CURRENT_READ_GRAPH_VERSIONS;
 const MEMBER = 'did:dkg:context-graph:0xabc/proj/_verifiable_memory/0xaa/1';
 
 function row(state: ReadGraphState, generation = 7, readGraph = R): ReadGraphStateRow {
-  return { readGraph, state, generation, memberRevision: ['initial'], ruleVersion: V.ruleVersion, builderVersion: V.builderVersion };
+  return { readGraph, state, generation, ruleVersion: V.ruleVersion, builderVersion: V.builderVersion };
 }
 
 const TRANSITIONS: ReadGraphTransition[] = [
@@ -144,7 +144,9 @@ describe('read-graph state statements on embedded Oxigraph', () => {
   async function storedRows(store: OxigraphStore) {
     const result = await store.query(readGraphStateRowsQuery());
     if (result.type !== 'bindings') throw new Error('expected bindings');
-    return parseReadGraphStateRows(result.bindings);
+    const parsed = parseReadGraphStateRows(result.bindings);
+    for (const row of parsed.rows) expect(row.memberRevision).toEqual(['initial']);
+    return { ...parsed, rows: parsed.rows.map(({ memberRevision: _stamp, ...lifecycle }) => lifecycle) };
   }
 
   it('creates a row once, then moves it only from the exact row it expects', async () => {
@@ -306,8 +308,8 @@ describe('read-graph state statements on embedded Oxigraph', () => {
     const binding = (state: string, generation: string) => ({
       stateGraph: STATE_GRAPH, readGraph: R, state, generation, ruleVersion: '"1"^^<http://www.w3.org/2001/XMLSchema#integer>', builderVersion: String(V.builderVersion), memberRevision: 'initial',
     });
-    expect(parseReadGraphStateRows([binding('"ready"', '"7"^^<http://www.w3.org/2001/XMLSchema#integer>')]).rows).toEqual([row('ready')]);
-    expect(parseReadGraphStateRows([binding('ready', '7')]).rows).toEqual([row('ready')]);
+    expect(parseReadGraphStateRows([binding('"ready"', '"7"^^<http://www.w3.org/2001/XMLSchema#integer>')]).rows).toEqual([{ ...row('ready'), memberRevision: ['initial'] }]);
+    expect(parseReadGraphStateRows([binding('ready', '7')]).rows).toEqual([{ ...row('ready'), memberRevision: ['initial'] }]);
     expect(parseReadGraphStateRows([binding('"ready"', '"07"')]).damaged).toEqual([R]);
     // Only the term forms the statements write and match: no language tag, no string where a number belongs.
     expect(parseReadGraphStateRows([binding('"ready"@en', '7')]).damaged).toEqual([R]);
