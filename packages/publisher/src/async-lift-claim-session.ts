@@ -938,13 +938,13 @@ export class AsyncLiftClaimCoordinator {
   }
 
   private async hasActiveWalletLock(walletId: string, trace: ClaimLockTrace): Promise<boolean> {
-    const observationVersion = asyncAdmissionUsage.liftWalletObservationVersion(walletId);
+    const observed = asyncAdmissionUsage.beginLiftWalletObservation(walletId);
     const ownership = await this.walletLocks.readOwnership(walletId);
     const lock = ownership?.lock ?? null;
     const job = ownership?.job ?? null;
     const usableActiveLock = job !== null && lock !== null && this.isUsableActiveLock(lock, job);
-    asyncAdmissionUsage.liftWalletObserved(walletId, usableActiveLock, this.config.now(),
-      job && classifyLiftJobOwnershipMode(job) === 'lease-bound' ? lock?.expiresAt : undefined, observationVersion);
+    observed(usableActiveLock, this.config.now(),
+      job && classifyLiftJobOwnershipMode(job) === 'lease-bound' ? lock?.expiresAt : undefined);
     trace.emit('wallet_checked', {
       usableActiveLock, matching: job !== null && lock !== null && this.lockMatchesJob(lock, job),
       ownershipMode: job === null ? 'absent' : classifyLiftJobOwnershipMode(job),

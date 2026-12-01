@@ -22,7 +22,7 @@ export class WalletBusyTracker {
   private readonly revisions = new Map<string, number>();
   private readonly ownershipWrites = new Map<string, number>();
 
-  observationVersion(walletId: string): number { return this.revisions.get(walletId) ?? 0; }
+  private observationVersion(walletId: string): number { return this.revisions.get(walletId) ?? 0; }
   private advance(walletId: string): void { this.revisions.set(walletId, this.observationVersion(walletId) + 1); }
 
   /** Ignore reads overlapping a possibly committed ownership write, including its error completion. */
@@ -85,7 +85,12 @@ export class WalletBusyTracker {
    * The state a read of the wallet's lock found: a usable lock means busy, anything else
    * (no lock, or one that expired) means free. This seeds a wallet after a restart.
    */
-  observe(walletId: string, usable: boolean, atMs: number, leaseExpiresAtMs?: number, version = this.observationVersion(walletId)): void {
+  beginObservation(walletId: string): (usable: boolean, atMs: number, leaseExpiresAtMs?: number) => void {
+    const version = this.observationVersion(walletId);
+    return (usable, atMs, leaseExpiresAtMs) => this.observe(walletId, usable, atMs, leaseExpiresAtMs, version);
+  }
+
+  private observe(walletId: string, usable: boolean, atMs: number, leaseExpiresAtMs: number | undefined, version: number): void {
     if (version !== this.observationVersion(walletId) || this.ownershipWrites.has(walletId)) return;
     if (!this.knownSince.has(walletId)) this.knownSince.set(walletId, atMs);
     if (!usable) {

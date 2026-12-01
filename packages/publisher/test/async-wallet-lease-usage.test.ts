@@ -37,6 +37,11 @@ it('includes a job ready after lease expiry before any sweep or lock reread', as
   now = 300_500;
   const next = await publisher.enqueueKnowledgeAssetVmPublish(request(2));
   now = 301_000;
+  // Sample before claimNext can reread the expired lock and repair a missing write hook.
+  asyncAdmissionUsage.recordLiftClaim(300_500, now);
+  expect(asyncAdmissionUsage.take()).toMatchObject({
+    liftPickup: { n: 1, maxMs: 500 }, liftPickupWorkerFree: { n: 1, maxMs: 500 }, liftPickupUnclassified: 0,
+  });
   expect((await publisher.claimNext('wallet'))?.jobId).toBe(next);
   expect(asyncAdmissionUsage.take()).toMatchObject({
     liftPickup: { n: 1, maxMs: 500 }, liftPickupWorkerFree: { n: 1, maxMs: 500 }, liftPickupUnclassified: 0,
