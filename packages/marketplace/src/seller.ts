@@ -405,6 +405,7 @@ export class Seller {
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
     await this.ticking;
+    this.calls.stop();
     await this.read;
     await this.offers?.stop();
     await this.callOffers?.stop();

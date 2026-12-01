@@ -53,21 +53,21 @@ export function isSelectTemplate(sparql: string): boolean {
 }
 
 /** Whether the node may sell queries of a graph: a public one, or a private one the chain says its own default identity owns. */
-export async function graphSellable(node: DKGAgent, contextGraphId: string): Promise<boolean> {
-  const { accessPolicy } = await node.getContextGraphOnChainPolicy(contextGraphId);
+export async function graphSellable(node: DKGAgent, contextGraphId: string, signal?: AbortSignal): Promise<boolean> {
+  const { accessPolicy } = await node.getContextGraphOnChainPolicy(contextGraphId, { signal });
   if (accessPolicy === 0) return true;
   if (accessPolicy !== 1) return false;
-  const [owner, self] = [await node.getContextGraphOnChainOwner(contextGraphId), node.getDefaultAgentAddress()];
+  const [owner, self] = [await node.getContextGraphOnChainOwner(contextGraphId, { signal }), node.getDefaultAgentAddress()];
   return owner !== undefined && self !== undefined && owner === self.toLowerCase();
 }
 
 /** A call service's backend for a saved query of the node's catalog (the module comment). */
 export function catalogQueryBackend(node: DKGAgent, terms: CatalogQueryTerms): CallBackend {
   return {
-    async describe() {
-      if (!(await graphSellable(node, terms.contextGraphId))) return null;
+    async describe(signal) {
+      if (!(await graphSellable(node, terms.contextGraphId, signal))) return null;
       const rows = await readContextGraphQueryCatalogBindings(node, terms.contextGraphId, {
-        callerAgentAddress: node.getDefaultAgentAddress(), priority: 'background', source: 'marketplace.call-service.catalog',
+        callerAgentAddress: node.getDefaultAgentAddress(), priority: 'background', source: 'marketplace.call-service.catalog', signal,
       });
       const item = decodeQueryCatalogBindings(rows, { contextGraphId: terms.contextGraphId }).find((i) => i.queryIri === terms.query);
       const definition = item ? callDefinitionOfItem(terms.contextGraphId, item) : null;
@@ -75,7 +75,7 @@ export function catalogQueryBackend(node: DKGAgent, terms: CatalogQueryTerms): C
     },
     async run(definition, inputs, limits) {
       // The graph may still be sold, as when its definition was read: one whose owner or policy changed since is not.
-      if (!(await graphSellable(node, definition.contextGraphId))) throw new Error(`${definition.contextGraphId} is no longer a graph this node may sell`);
+      if (!(await graphSellable(node, definition.contextGraphId, limits.signal))) throw new Error(`${definition.contextGraphId} is no longer a graph this node may sell`);
       const execution = prepareQueryCatalogExecution(definition, inputs);
       const self = node.getDefaultAgentAddress();
       let result;

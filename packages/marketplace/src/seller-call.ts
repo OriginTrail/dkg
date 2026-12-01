@@ -9,8 +9,10 @@
  *   then: a change to what its IRI names never changes what is sold. One that
  *   cannot be sold now (gone, or no longer computing to its IRI) is neither
  *   offered nor served; a read that fails, or takes longer than a call may,
- *   keeps the last. The services are read at once, beside landing, which
- *   never waits for them (seller.ts).
+ *   keeps the last, and one past that time is stopped. A service's read never
+ *   starts beside one still going, and the seller's stop stops them all. The
+ *   services are read at once, beside landing, which never waits for them
+ *   (seller.ts).
  * - **Its turn.** A call runs only while the whole of its service's time
  *   still fits the time its buyer waits, counted from when the call came, so
  *   its checks and the calls before it count too: at once while the service
@@ -80,8 +82,11 @@ const GONE_KEPT = 10_000;
 
 /** What runs a call service's calls: the daemon's, over the node's own store. */
 export interface CallBackend {
-  /** The definition as it can be sold now; `null` when it cannot. Read when the seller loads and at each tick. */
-  describe(): Promise<CallDefinition | null>;
+  /**
+   * The definition as it can be sold now; `null` when it cannot. Read when the seller loads and at each tick;
+   * `signal` stops a read the seller has given up on, past its time or as the seller stops.
+   */
+  describe(signal?: AbortSignal): Promise<CallDefinition | null>;
   /**
    * Run `definition` with `inputs`, which the seller checked against it, within `limits`. The output is what the
    * backend read; the seller checks it against the limits. Throws `CallRefused` for a call refused as asked; anything
@@ -175,6 +180,8 @@ export class CallServices {
   private readonly gone = new Map<string, ServeRefusal>();
   /** The read of every service's definition now going (`refreshing`), which one asked for meanwhile waits for. */
   private reading: Promise<void> | undefined;
+  /** service id => its definition read still going, and what stops it: one is never started beside it. */
+  private readonly describing = new Map<string, { read: Promise<CallDefinition | null>; stop: AbortController }>();
 
   constructor(private readonly deps: CallServicesDeps) {
     this.services = new Map(deps.services.map((s) => [s.serviceId.toLowerCase(), s]));
@@ -188,6 +195,11 @@ export class CallServices {
     await Promise.all([...this.services].map(([serviceId, service]) => this.refreshOne(serviceId, service)));
   }
 
+  /** Stop every definition read still going: the seller is stopping. */
+  stop(): void {
+    for (const { stop } of this.describing.values()) stop.abort();
+  }
+
   /**
    * `refresh`, then `after`; or the read still going, whose own `after` then runs once it ends. Never two at once, so
    * an older read never pins over a newer one.
@@ -199,12 +211,26 @@ export class CallServices {
   }
 
   private async refreshOne(serviceId: string, service: SellerCallService): Promise<void> {
+    let going = this.describing.get(serviceId);
+    if (!going) {
+      const stop = new AbortController();
+      // A backend that throws at once fails its read as one that rejects does.
+      const read = (async () => service.backend.describe(stop.signal))();
+      going = { read, stop };
+      this.describing.set(serviceId, going);
+      // Kept until it settles, whoever stopped waiting for it, so a read given up on is never run twice at once.
+      void read.catch(() => undefined).finally(() => this.describing.delete(serviceId));
+    }
+    const { read, stop } = going;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const definition = await Promise.race([
-        service.backend.describe(),
+        read,
         new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error(`not read in ${service.timeoutMs} ms`)), service.timeoutMs);
+          timer = setTimeout(() => {
+            stop.abort();
+            reject(new Error(`not read in ${service.timeoutMs} ms`));
+          }, service.timeoutMs);
         }),
       ]);
       const fits = definition !== null && callServiceIdOf(definition) === serviceId;

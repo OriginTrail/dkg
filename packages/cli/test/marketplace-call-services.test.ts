@@ -129,6 +129,18 @@ describe("a call service's definition, read from the catalog", () => {
     expect(await describe([itemOf({ view: 'working-memory' })], itemOf({ view: 'working-memory' }).queryIri)).toBeNull();
   });
 
+  it("reads the graph's access, its owner and the catalog with the signal that stops a definition read", async () => {
+    const item = itemOf();
+    const node = nodeWith([item], { accessPolicy: 1 });
+    const { signal } = new AbortController();
+    expect(await catalogQueryBackend(node, { contextGraphId: CG, query: item.queryIri }).describe(signal)).not.toBeNull();
+    // The very signal, each time: any two signals compare as equal objects.
+    const signalOf = (call: unknown[] | undefined) => (call?.[1] as { signal?: AbortSignal } | undefined)?.signal;
+    expect(signalOf(vi.mocked(node.getContextGraphOnChainPolicy).mock.calls[0])).toBe(signal);
+    expect(signalOf(vi.mocked(node.getContextGraphOnChainOwner).mock.calls[0])).toBe(signal);
+    expect(signalOf(node.query.mock.calls[0])).toBe(signal);
+  });
+
   it('runs nothing on a graph that can no longer be sold, though its definition was read while it could', async () => {
     const item = itemOf();
     const policy: { accessPolicy?: number } = { accessPolicy: 0 };
