@@ -142,16 +142,26 @@ describe("a Program's own failures", () => {
 
   it('are not its own once a call it made failed in its run, whatever it does after', async () => {
     const runtime = host();
+    // Once it has the call's failure, it says so with a call of its own, then does as `then` says.
     const artifact = await runtime.compile(`import { invoke_tool } from '${api}';
       export async function run(then) {
-        try { await invoke_tool('urn:tool:read', {}); } catch (error) { if (then === 'rethrow') throw error; }
+        try { await invoke_tool('urn:tool:read', {}); } catch (error) {
+          if (then === 'rethrow') throw error;
+          await invoke_tool('urn:tool:caught', {});
+        }
         if (then === 'loop') while (true) {}
         throw new Error('after the call failed');
       }`);
-    for (const then of ['rethrow', 'throw', 'loop']) {
-      const failure = await failureOf(runtime.execute(artifact, JSON.stringify([then]), { ...grant, timeoutMs: 1000 }, async () => {
-        throw new Error('the store is down');
+    for (const [then, ending] of [['rethrow', 'the store is down'], ['throw', 'after the call failed'], ['loop', 'TYPESCRIPT_EXECUTION_TIMEOUT']]) {
+      const called: string[] = [];
+      const failure = await failureOf(runtime.execute(artifact, JSON.stringify([then]), { ...grant, timeoutMs: 1000 }, async (effect) => {
+        called.push((effect as { tool?: string }).tool ?? '');
+        if (called.length === 1) throw new Error('the store is down');
+        return null;
       }));
+      // It got the call's failure, and ended as `then` says: not by any failure of the host's.
+      expect(called).toEqual(then === 'rethrow' ? ['urn:tool:read'] : ['urn:tool:read', 'urn:tool:caught']);
+      expect(failure.message).toContain(ending);
       expect(failure).not.toBeInstanceOf(TypeScriptProgramFailure);
     }
   }, 60000);
