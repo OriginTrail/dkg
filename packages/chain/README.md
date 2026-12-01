@@ -48,3 +48,17 @@ not add multi-hash recovery, alter receipt deadlines, or retry unknown outcomes.
 
 - `@origintrail-official/dkg-core` — configuration types, logging
 - `@origintrail-official/dkg-evm-module` — contract ABIs for DKG smart contracts
+
+### Authority history across Hub rotation
+
+Hub events and stale-binding self-healing preserve the deployment-block cache for
+addresses already resolved on the same chain. New addresses are resolved separately;
+explicit configuration/reset invalidation still clears the cache. A higher repeated
+deployment lookup cannot discard an earlier authority-index checkpoint while that
+checkpoint still matches the live chain hash. A rejected checkpoint is rebuilt from
+the current lookup, retaining the existing reset/reorg behavior.
+
+The Hub-rotation devnet probe now captures readable registered graph/node pairs
+before the event and checks those same targets through a three-minute observation
+window. It permits a typed authority wait only during the first 30 seconds and fails
+on lost authority, missing baseline evidence or malformed responses.

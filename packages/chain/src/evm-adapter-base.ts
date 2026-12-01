@@ -1165,7 +1165,7 @@ export class EVMChainAdapterBase {
    * can flush the cache without waiting out the TTL. Tests use this
    * to reset state between cases.
    */
-  invalidatePublishPreflightCache(): void {
+  invalidatePublishPreflightCache(reason: 'configuration' | 'hub-rotation' = 'configuration'): void {
     this.cachedChainId = undefined;
     this.configuredStaticChainIdsByProvider.clear();
     for (const validation of Object.values(
@@ -1175,7 +1175,8 @@ export class EVMChainAdapterBase {
     }
     this.cachedKav10Address = undefined;
     this.cachedMinRequiredSignatures = undefined;
-    this.cachedContractDeployBlocks.clear();
+    // A Hub name can move; an address's deployment on this chain cannot. Explicit resets still clear it.
+    if (reason !== 'hub-rotation') this.cachedContractDeployBlocks.clear();
     this.receiptFinality.clear();
     this.contextGraphNameHashResolver?.invalidateAll();
     // Rotation cannot poison a shared flight — the key carries the contract
@@ -5108,7 +5109,7 @@ export class EVMChainAdapterBase {
   }
 
   protected finalizeKnownHubRotation(): void {
-    this.invalidatePublishPreflightCache();
+    this.invalidatePublishPreflightCache('hub-rotation');
     // #1583 — redundant-but-harmless second flush (the unconditional flush at the
     // top of `applyHubRotationEventName` already cleared the memo for this event).
     // Kept so the memo stays invalidated if `finalizeKnownHubRotation` ever gains
@@ -5148,7 +5149,7 @@ export class EVMChainAdapterBase {
     for (const policy of HUB_BINDING_INVALIDATORS.values()) {
       this.invalidateHubBinding(policy);
     }
-    this.invalidatePublishPreflightCache();
+    this.invalidatePublishPreflightCache('hub-rotation');
     // #1583 — the write-side self-heal cannot tell which name rotated, so drop
     // the entire resolved-address memo along with every bound handle.
     this.resolvedContractAddressCache.invalidateAll();
