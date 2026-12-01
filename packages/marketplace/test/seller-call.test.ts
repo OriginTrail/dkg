@@ -394,6 +394,44 @@ describe('a repeat once its answer is gone', () => {
     expect(backend.runs).toHaveLength(1);
   });
 
+  it('keeps an answer found again no longer than its request lives', async () => {
+    const { seller, request, first } = await servedThenRestarted();
+    const at = Date.now();
+    // Ten seconds before its request expires, 600 seconds after it was issued: run once more, and answered.
+    vi.spyOn(Date, 'now').mockReturnValue(at + 590_000);
+    expect(await seller.serve(wire(request), 'buyer-peer')).toEqual(first);
+    expect(backend.runs).toHaveLength(2);
+    // Ten seconds after, well within the time an answer is kept: given no more, and nothing runs.
+    vi.spyOn(Date, 'now').mockReturnValue(at + 610_000);
+    expect(codeOf(await seller.serve(wire(request), 'buyer-peer'))).toBe('Expired');
+    expect(backend.runs).toHaveLength(2);
+  });
+
+  it('gives nothing for a repeat whose request expires while it waits for its turn to run again', async () => {
+    const before = await ready({ call: { capacity: 1 } });
+    const request = await requestFor(await fund());
+    expect((await before.serve(wire(request), 'buyer-peer')).ok).toBe(true);
+    const seller = await ready({ call: { capacity: 1 } });
+    const { now } = await chain.getEpochTimes();
+    const other = await requestFor(await fund(BUYER_TWO, SESSION_TWO), { expiry: now + 7_200 });
+    // The clock passes the first request's expiry as the call ahead of its repeat ends.
+    const clock = Date.now.bind(Date);
+    let ahead = 0;
+    vi.spyOn(Date, 'now').mockImplementation(() => clock() + ahead);
+    const run = backend.run.bind(backend);
+    vi.spyOn(backend, 'run').mockImplementation(async (...args) => {
+      const output = await run(...args);
+      ahead = 3_600_000;
+      return output;
+    });
+    backend.delayMs = 400;
+    const busy = seller.serve(wire(other, SESSION_TWO), 'buyer-two');
+    await vi.waitFor(() => expect(backend.runs).toHaveLength(2));
+    expect(codeOf(await seller.serve(wire(request), 'buyer-peer'))).toBe('Expired');
+    expect(backend.runs).toHaveLength(2);
+    expect(codeOf(await busy)).toBe('ok');
+  });
+
   it('waits for a run already going, rather than running the call twice', async () => {
     const { seller, request, first } = await servedThenRestarted();
     backend.delayMs = 100;

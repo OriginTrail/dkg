@@ -22,12 +22,13 @@
  *   the output; the answer is kept in memory a while (`ANSWER_KEPT_MS`), so a
  *   repeat is answered from it and nothing runs again.
  * - **A repeat once that is gone**, as after a restart: only with the inputs
- *   of the call served, and only before its request expires. The call runs
- *   once more, and its answer goes back when it commits to what the receipt
- *   does. When it does not (its data changed, or it reads the clock), the
- *   repeat is refused, and so is every later one. The receipt stands: the
- *   seller cannot tell an answer lost on the way from one its buyer holds,
- *   and a served call is never left unpaid.
+ *   of the call served, and only before its request expires, its wait for a
+ *   turn and its run included. The call runs once more, and its answer goes
+ *   back when it commits to what the receipt does, kept no longer than the
+ *   request lives. When it does not (its data changed, or it reads the
+ *   clock), the repeat is refused, and so is every later one. The receipt
+ *   stands: the seller cannot tell an answer lost on the way from one its
+ *   buyer holds, and a served call is never left unpaid.
  */
 import {
   QUERY_INFERENCE_RECEIPT_TYPES,
@@ -143,6 +144,8 @@ export interface CallServicesDeps {
 }
 
 const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
+/** A repeat past its request's expiry: its answer is given no more. */
+const expired = () => refusal('Expired', 'the call was served; its answer is no longer kept');
 
 export class CallServices {
   readonly services: ReadonlyMap<string, SellerCallService>;
@@ -278,9 +281,11 @@ export class CallServices {
    */
   async repeat(served: ServedCall, body: { inputs: unknown }, chainNow: number): Promise<CallServeAnswer | ServeRefusal> {
     const digest = served.requestDigest;
+    // A repeat is answered only before its request expires, from memory or run again: when it does, on this host's clock.
+    if (chainNow > served.request.expiry) return expired();
+    const until = Date.now() + (served.request.expiry - chainNow) * 1_000;
     const kept = this.answers.get(digest);
     if (kept && kept.until > Date.now()) return kept.answer;
-    if (chainNow > served.request.expiry) return refusal('Expired', 'the call was served; its answer is no longer kept');
     // Run again to another answer before, or its receipt refused on chain: nothing runs for it again.
     const gone = this.gone.get(digest);
     if (gone) return gone;
@@ -297,22 +302,31 @@ export class CallServices {
     if (inputsDigestOf(inputs) !== served.call?.inputsDigest) return refusal('BadRequest', 'the inputs are not those of the call served');
     let rerun = this.reruns.get(digest);
     if (!rerun) {
-      rerun = this.runAgain(service, definition, inputs, served).finally(() => this.reruns.delete(digest));
+      rerun = this.runAgain(service, definition, inputs, served, until).finally(() => this.reruns.delete(digest));
       this.reruns.set(digest, rerun);
     }
     return rerun;
   }
 
-  /** A served call run once more, its answer given when it commits to what its receipt does; otherwise refused, its receipt standing. */
+  /**
+   * A served call run once more, its answer given when it commits to what its receipt does, and kept, only before
+   * `until`, when its request expires (this host's clock); otherwise refused, its receipt standing.
+   */
   private async runAgain(
     service: SellerCallService,
     definition: CallDefinition,
     inputs: CallInputs,
     served: ServedCall,
+    until: number,
   ): Promise<CallServeAnswer | ServeRefusal> {
     const digest = served.requestDigest;
     const release = await this.turn(service, { startedAt: Date.now() });
     if (!release) return refusal('Unavailable', 'the service has as many calls as it runs at once');
+    // Its wait for a turn may outlast its request.
+    if (Date.now() > until) {
+      release();
+      return expired();
+    }
     let output: unknown;
     try {
       output = await this.runOnce(service, definition, inputs);
@@ -324,10 +338,12 @@ export class CallServices {
       release();
     }
     if (output !== undefined && callCommitmentOf(definition, inputs, output) === served.receipt.resultCommitment) {
+      // So may its run: the answer then goes back no more.
+      if (Date.now() > until) return expired();
       const answer: CallServeAnswer = {
         ok: true, result: { kind: 'call', output }, receipt: served.receipt, receiptSignature: served.receiptSignature, budgetIndex: served.budgetIndex,
       };
-      this.keep(digest, answer, new TextEncoder().encode(JSON.stringify(output)).length, ANSWER_KEPT_MS);
+      this.keep(digest, answer, new TextEncoder().encode(JSON.stringify(output)).length, until - Date.now());
       return answer;
     }
     // Another answer, or none: the seller cannot tell whether its buyer holds the first, so the receipt stands.

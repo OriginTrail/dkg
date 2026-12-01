@@ -130,10 +130,14 @@ async function setUp(options: { callClass?: number; services?: string[] | null; 
 
 const run = (raw: unknown) => runCall(gateway, caller, raw);
 
-/** The seller's answer with another output, and a receipt that commits to it, signed as the seller signs its own. */
-async function withOutput(answer: SellerResponse, output: unknown): Promise<unknown> {
+/**
+ * The seller's answer with another output, and a receipt that commits to it, or to `commitment` for one that cannot
+ * be hashed, signed as the seller signs its own.
+ */
+async function withOutput(answer: SellerResponse, output: unknown, commitment?: string): Promise<unknown> {
   if (!answer.ok) return answer;
-  const receipt = { ...receiptFromWire(answer.receipt), resultCommitment: callCommitmentOf(DEFINITION, callInputsOf(DEFINITION, INPUTS), output) };
+  const resultCommitment = commitment ?? callCommitmentOf(DEFINITION, callInputsOf(DEFINITION, INPUTS), output);
+  const receipt = { ...receiptFromWire(answer.receipt), resultCommitment };
   const domain = (await chain.getMarketplaceContracts()).requestDomain;
   const receiptSignature = await chain.signTypedDataAs(NODE.address, domain, QUERY_INFERENCE_RECEIPT_TYPES, { ...receipt });
   return { ...answer, result: { kind: 'call', output }, receipt: receiptToWire(receipt), receiptSignature };
@@ -288,5 +292,16 @@ describe('a call through the gateway', () => {
     tamper = (a) => withOutput(a, { rows: [] });
     const answer = await run({ service: CALL, inputs: INPUTS });
     expect([answer.status, body(answer).problem]).toEqual([502, 'result_mismatch']);
+  });
+
+  it.each([
+    ['beside its rows, over every limit', { bindings: [], extra: 'x'.repeat(1_500_000) }, undefined],
+    ['beside its rows, that cannot be hashed', { bindings: [], note: '\ud800' }, ethers.id('a commitment')],
+  ])('refuses an output with a field %s, as a receipt that fails, though the seller signed it', async (_, output, commitment) => {
+    await setUp();
+    tamper = (a) => withOutput(a, output, commitment);
+    const answer = await run({ service: CALL, inputs: INPUTS });
+    expect([answer.status, body(answer).problem]).toEqual([502, 'result_mismatch']);
+    expect(JSON.stringify(body(answer))).not.toContain('xxxx');
   });
 });
