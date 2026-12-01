@@ -202,14 +202,24 @@ async function unsellable(node: DKGAgent, approvals: readonly SemanticProgramBin
 }
 
 /**
- * The checks of the node's sold programs, one at a time across its operations, whose definitions are read all at
- * once: the compiler takes two at once, so a read never finds it busy, and one is left for a call.
+ * The compiles of the node's sold programs, one at a time across its operations, whose definitions are read all at
+ * once: the compiler takes two at once, so a read never finds it busy, and one is left for a call. Only the compile
+ * waits its turn: each program's source is read, and checked, beside the others', so one that is slow to read holds
+ * no other operation back.
  */
-let checking: Promise<void> = Promise.resolve();
+let compiling: Promise<void> = Promise.resolve();
 function oneAtATime<T>(work: () => Promise<T>): Promise<T> {
-  const turn = checking.then(work);
-  checking = turn.then(() => undefined, () => undefined);
+  const turn = compiling.then(work);
+  compiling = turn.then(() => undefined, () => undefined);
   return turn;
+}
+
+/** `runtime` as a read checks programs with it: its TypeScript compiler taken in turn (`oneAtATime`), and nothing else of it. */
+function compilingInTurn(runtime: ConfiguredSemanticRuntimeService): ConfiguredSemanticRuntimeService {
+  const host = runtime.typescript;
+  if (!host) return runtime;
+  const typescript = { compile: (source: string) => oneAtATime(() => host.compile(source)) } as unknown as typeof host;
+  return Object.assign(Object.create(runtime) as ConfiguredSemanticRuntimeService, { typescript });
 }
 
 /**
@@ -218,7 +228,7 @@ function oneAtATime<T>(work: () => Promise<T>): Promise<T> {
  */
 async function programOf(node: DKGAgent, runtime: ConfiguredSemanticRuntimeService, approval: SemanticProgramBinding): Promise<StoredSemanticProgram | string> {
   try {
-    return await oneAtATime(() => validateTypeScriptProgram(node, runtime, approval, async () => {}));
+    return await validateTypeScriptProgram(node, compilingInTurn(runtime), approval, async () => {});
   } catch (err) {
     if (!(err instanceof SemanticProgramError)) throw err;
     if (err.code === 'PROGRAM_BINDING_MISMATCH') return 'is not the one approved';

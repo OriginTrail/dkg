@@ -416,6 +416,44 @@ describe("an operation's backend", () => {
     expect(logs[0]).toMatch(message);
   });
 
+  it('reads programs beside each other, so one slow to read holds no other operation back, and takes compiles in turn', async () => {
+    const other = childOf(2);
+    config = { programBindings: [approval(), other] };
+    const backendFor = (operationIri: string) =>
+      graphOperationBackend(nodeWith(), { ...TERMS, operationIri }, { runtime: () => runtime, config: () => config as never }, (m) => logs.push(m));
+    const soon = <T>(promise: Promise<T>) => Promise.race([promise, new Promise<string>((resolve) => setTimeout(() => resolve('still waiting'), 1_000))]);
+    let release!: () => void, reading!: () => void;
+    const slowRead = new Promise<void>((resolve) => { release = resolve; });
+    const readBegun = new Promise<void>((resolve) => { reading = resolve; });
+    loadProgram.mockImplementation(async (_node: unknown, _graph: string, programIri: string) => {
+      if (programIri !== PROGRAM) return childProgram(2);
+      reading();
+      await slowRead;
+      return program();
+    });
+    const first = backendFor(OP).describe();
+    try {
+      // The first's program is being read, and is not yet: the other's is read, checked and compiled meanwhile.
+      await readBegun;
+      expect(await soon(backendFor(other.operationIri).describe())).toMatchObject({ operationIri: other.operationIri });
+    } finally {
+      release();
+    }
+    expect(await first).toMatchObject({ operationIri: OP });
+    // Read at once, their programs are compiled one after the other: the compiler is never asked for two by the reads.
+    let compiles = 0, most = 0;
+    compile.mockClear();
+    compile.mockImplementation(async () => {
+      most = Math.max(most, ++compiles);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      compiles--;
+      return {};
+    });
+    await Promise.all([backendFor(OP).describe(), backendFor(other.operationIri).describe()]);
+    expect(compile).toHaveBeenCalledTimes(2);
+    expect(most).toBe(1);
+  });
+
   it('describes none when a child it calls is of a graph the node may not sell, though its own graph may be sold', async () => {
     const childGraph = 'cg-child';
     const child = childOf(1, [], {
