@@ -361,10 +361,29 @@ export function rewriteSingleGraph(scope: PreparedGraphScope, graphUri: string, 
   return applyGraphDataset(scope, [graphUri], engine, () => wrapWithGraph(scope, graphUri));
 }
 
+/** A route whose selected graphs were checked and found absent. FROM keeps the
+ * default dataset bounded and supplies no named graphs. Preserve caller GRAPH
+ * operands so OPTIONAL/UNION/NOT EXISTS retain their surrounding solutions;
+ * graphless per-graph routes have no operand to evaluate, including pure VALUES.
+ */
+export function rewriteEmptyGraphSelection(scope: PreparedGraphScope, absentGraph: string): GraphScopeRewriteResult {
+  let empty = scope;
+  if (!scope.hasGraphClause && scope.where) {
+    const { openEnd, close } = scope.where;
+    // A subselect keeps outer aggregates intact on Oxigraph: an outer constant
+    // false filter can otherwise be folded above COUNT and lose its zero row.
+    empty = transitionGraphScope(scope, `${scope.source.slice(0, openEnd)} { SELECT * WHERE { FILTER(false) ${scope.source.slice(openEnd, close)} } } ${scope.source.slice(close)}`);
+  }
+  const source = withDatasetClauses(empty, [absentGraph], 'FROM');
+  return source === null ? unsupported('missing-where') : ready(transitionGraphScope(empty, source));
+}
+
+export type GraphRouteSelection = readonly string[] | { readonly kind: 'empty'; readonly absentGraph: string };
+
 /** Apply a graph-set policy and its single-graph compatibility fallback. */
 export function rewriteGraphRoute(
   scope: PreparedGraphScope,
-  graphUris: readonly string[],
+  graphUris: GraphRouteSelection,
   fallbackGraphUri: string,
   policy: GraphSetRoutingPolicy,
   fallbackPolicy: 'compatibility' | 'preserve-scope' = 'compatibility',
@@ -372,6 +391,10 @@ export function rewriteGraphRoute(
   /** Receives the graphs the rewrite it returns reads: the set, or the fallback graph alone. */
   routed?: (graphs: readonly string[]) => void,
 ): GraphScopeRewriteResult {
+  if ('kind' in graphUris) {
+    routed?.([]);
+    return rewriteEmptyGraphSelection(scope, graphUris.absentGraph);
+  }
   if (graphUris.length > 0) {
     const selected = rewriteGraphSet(scope, graphUris, policy, engine);
     if (selected.kind === 'ready') {

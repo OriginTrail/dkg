@@ -764,6 +764,48 @@ describe.each(OXIGRAPH_STORES)('scoped reads on an Oxigraph store (%s)', (_kind,
     expect(await read('SELECT ?s ?o WHERE { ?s <urn:p> ?o . ?s <urn:p>* ?o }')).toEqual(['urn:mirror:x urn:mirror:y']);
   });
 
+  it('preserves solutions outside missing GRAPH operands in an empty dataset', async () => {
+    const id = 'dataset-empty-optionals';
+    const root = `did:dkg:context-graph:${id}/_shared_memory`;
+    const engine = new DKGQueryEngine(opened.store);
+    for (const options of [{ contextGraphId: id, view: 'shared-working-memory' as const },
+      { contextGraphId: id, graphSuffix: '_shared_memory' }]) {
+      for (const body of [
+        `VALUES ?x { 1 } OPTIONAL { GRAPH <${root}> { BIND(1 AS ?y) } }`,
+        `{ VALUES ?x { 1 } } UNION { GRAPH <${root}> { BIND(2 AS ?x) } }`,
+        `VALUES ?x { 1 } FILTER NOT EXISTS { GRAPH <${root}> {} }`,
+        `VALUES ?x { 1 } OPTIONAL { GRAPH ?g { BIND(1 AS ?y) } }`,
+      ]) {
+        const result = await engine.query(`SELECT ?x WHERE { ${body} }`, options);
+        expect(result.bindings).toHaveLength(1);
+        expect(result.bindings[0]!.x).toMatch(/^"?1"?/);
+      }
+      const aggregate = await engine.query(`SELECT (COUNT(*) AS ?n) WHERE { GRAPH <${root}> {} }`, options);
+      expect(aggregate.bindings[0]!.n).toMatch(/^"?0"?/);
+      expect((await engine.query(`ASK { VALUES ?x { 1 } OPTIONAL { GRAPH <${root}> {} } }`, options)).bindings).toEqual([{ result: 'true' }]);
+    }
+  });
+
+  it('keeps VM members in combined suffix execution and models an empty family', async () => {
+    const id = 'dataset-combined-suffix'; const root = `did:dkg:context-graph:${id}`;
+    const vm = `${root}/_verifiable_memory/author/1`;
+    await opened.store.insert([{ subject: 'urn:combined:vm', predicate: 'urn:p', object: 'urn:o', graph: vm }]);
+    const engine = new DKGQueryEngine(opened.store);
+    const options = { contextGraphId: id, graphSuffix: '_shared_memory', includeSharedMemory: true };
+    expect((await engine.query('SELECT ?s WHERE { ?s <urn:p> ?o }', options)).bindings).toEqual([{ s: 'urn:combined:vm' }]);
+    expect((await engine.query('SELECT ?x WHERE { VALUES ?x { <urn:retained> } }', options)).bindings).toEqual([{ x: 'urn:retained' }]);
+    await expect(engine.query(`SELECT ?s WHERE { GRAPH <${vm}> { ?s <urn:p> ?o } }`, options)).rejects.toThrow();
+  });
+
+  it('does not synthesize a default content route from a metadata-only context graph', async () => {
+    const id = 'dataset-metadata-only'; const root = `did:dkg:context-graph:${id}`;
+    await opened.store.insert([{ subject: 'urn:meta', predicate: 'urn:p', object: 'urn:o', graph: `${root}/_meta` }]);
+    const engine = new DKGQueryEngine(opened.store);
+    expect((await engine.query('SELECT ?x WHERE { VALUES ?x { 1 } }', { contextGraphId: id })).bindings).toEqual([]);
+    const count = await engine.query('SELECT (COUNT(*) AS ?n) WHERE { VALUES ?x { 1 } }', { contextGraphId: id });
+    expect(count.bindings[0]!.n).toMatch(/^"?0"?/);
+  });
+
   it('checks fixed graph presence once per read and sees a newly written root on the next read', async () => {
     const id = 'dataset-fixed-presence';
     const root = `did:dkg:context-graph:${id}/_shared_memory`;
