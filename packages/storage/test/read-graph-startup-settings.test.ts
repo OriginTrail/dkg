@@ -9,7 +9,7 @@ import { CURRENT_READ_GRAPH_VERSIONS, readGraphStateCompareAndSet, type ReadGrap
 const KEPT = 'startup-settings-kept';
 const OTHER = 'startup-settings-other';
 const vm = (contextGraphId: string) => readGraphIri({ scope: readScope(contextGraphId), layer: MemoryLayer.VerifiableMemory });
-const ready = (readGraph: string): ReadGraphStateRow => ({ readGraph, state: 'ready', generation: 3, memberRevision: 1, memberRevisionWitnesses: ['initial'], ...CURRENT_READ_GRAPH_VERSIONS });
+const ready = (readGraph: string): ReadGraphStateRow => ({ readGraph, state: 'ready', generation: 3, memberRevision: ['initial'], ...CURRENT_READ_GRAPH_VERSIONS });
 /** An in-memory engine that declares every planned method, as a maintaining adapter does. */
 const maintaining = () => Object.assign(new OxigraphStore(), { readGraphCapabilities: { methods: READ_GRAPH_PLANNED_METHODS, serialUpdates: true } });
 

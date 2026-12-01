@@ -61,7 +61,7 @@ export type LayerFixture = ReturnType<typeof layerFixture>;
 export const q = (subject: string, object: string, graph: string): Quad => ({ subject, predicate: P, object, graph });
 
 export const readyRow = (readGraph: string, generation = 1): ReadGraphStateRow => ({
-  readGraph, state: 'ready', generation, memberRevision: 1, memberRevisionWitnesses: ['initial'],
+  readGraph, state: 'ready', generation, memberRevision: ['initial'],
   ruleVersion: CURRENT_READ_GRAPH_VERSIONS.ruleVersion, builderVersion: CURRENT_READ_GRAPH_VERSIONS.builderVersion,
 });
 

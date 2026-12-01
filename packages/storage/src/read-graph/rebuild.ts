@@ -535,7 +535,7 @@ class ReadGraphJob {
       generation: newReadGraphGeneration(),
       ruleVersion: this.versions.ruleVersion,
       builderVersion: this.versions.builderVersion,
-      memberRevision: 1, memberRevisionWitnesses: ['initial'],
+      memberRevision: ['initial'],
     };
     this.noteMayHoldPartitions();
     this.replacedRow = true;

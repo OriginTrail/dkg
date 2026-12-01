@@ -21,7 +21,7 @@ async function fixture() {
   const rawWriter = endpoint ? new BlazegraphStore(endpoint) : rawReader;
   const writer = new ReadGraphStore(rawWriter, readGraphBackendRuntime(undefined), endpoint ? 'blazegraph' : 'oxigraph');
   const readerLayer = new ReadGraphStore(rawReader, readGraphBackendRuntime(undefined), endpoint ? 'blazegraph' : 'oxigraph');
-  const row: ReadGraphStateRow = { readGraph, state: 'ready', generation: 7, memberRevision: 1, memberRevisionWitnesses: ['initial'], ...CURRENT_READ_GRAPH_VERSIONS };
+  const row: ReadGraphStateRow = { readGraph, state: 'ready', generation: 7, memberRevision: ['initial'], ...CURRENT_READ_GRAPH_VERSIONS };
   await rawWriter.update!(readGraphStateReset(row));
   for (const layer of [writer, readerLayer]) layer.runtime.mirror.set(row);
   const source: ViewReadGraphs = {
@@ -72,7 +72,7 @@ it.each(['join', 'not-exists'])('retries a %s against fresh membership after an 
     expect((await f.ask(query)).bindings.sort((a, b) => a.p!.localeCompare(b.p!))).toEqual(expected);
     expect(list).not.toHaveBeenCalled();
     expect(read.mock.calls.filter(([sparql]) => sparql.includes('?memberRevision'))).toHaveLength(2);
-    expect(f.readerLayer.runtime.mirror.get(f.readGraph)?.memberRevision).toBe(1); // Never repaired by sharing the writer's mirror.
+    expect(f.readerLayer.runtime.mirror.get(f.readGraph)?.memberRevision).toEqual(['initial']); // Never repaired by sharing the writer's mirror.
   } finally { await f.cleanup(); }
 }, 60_000);
 

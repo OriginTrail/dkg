@@ -129,7 +129,7 @@ export function readGraphStatementsConformance(backend: 'oxigraph' | 'blazegraph
         GRAPH <${g(1)}> { <urn:s> <urn:p> <urn:shared> . <urn:s> <urn:p> <urn:only1> . <urn:s> <urn:p> <urn:kept1> }
         GRAPH <${g(2)}> { <urn:s> <urn:p> <urn:shared> . <urn:s> <urn:p> <urn:only2> }
       }`);
-      const building = await setState({ readGraph: R, state: 'building', generation: 41, memberRevision: 1, memberRevisionWitnesses: ['initial'], ruleVersion: 1, builderVersion: 1 });
+      const building = await setState({ readGraph: R, state: 'building', generation: 41, memberRevision: ['initial'], ruleVersion: 1, builderVersion: 1 });
       await update(readGraphBackfillBatch(R, building, [g(1), g(2)]));
       expect(await triples(R)).toEqual([t('kept1'), t('only1'), t('only2'), t('shared')]);
       await setState(nextReadGraphState(building, { kind: 'publish-ready' })!, building);
@@ -592,5 +592,5 @@ export function readGraphStatementsConformance(backend: 'oxigraph' | 'blazegraph
 }
 
 function versions() {
-  return { memberRevision: 1, memberRevisionWitnesses: ['initial'], ruleVersion: CURRENT_READ_GRAPH_VERSIONS.ruleVersion, builderVersion: CURRENT_READ_GRAPH_VERSIONS.builderVersion };
+  return { memberRevision: ['initial'], ruleVersion: CURRENT_READ_GRAPH_VERSIONS.ruleVersion, builderVersion: CURRENT_READ_GRAPH_VERSIONS.builderVersion };
 }

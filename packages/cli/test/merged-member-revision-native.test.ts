@@ -33,8 +33,7 @@ it.each(['new member', 'recreated member'])('refreshes a warm merged catalog aft
   const [reader, fast, slow] = raw.map(store => new ReadGraphStore(store, readGraphBackendRuntime(undefined), 'sparql-http'));
   const id = 'native-membership';
   const readGraph = readGraphIri({ scope: readScope(id), layer: MemoryLayer.VerifiableMemory });
-  const row: ReadGraphStateRow = { readGraph, state: 'ready', generation: 7, memberRevision: 1,
-    memberRevisionWitnesses: ['initial'], ...CURRENT_READ_GRAPH_VERSIONS };
+  const row: ReadGraphStateRow = { readGraph, state: 'ready', generation: 7, memberRevision: ['initial'], ...CURRENT_READ_GRAPH_VERSIONS };
   const graph = (n: number) => `did:dkg:context-graph:${id}/_verifiable_memory/0xaa/${n}`;
   const quads = (n: number, g = graph(n)) => [
     { graph: g, subject: `urn:product:${n}`, predicate: 'urn:type', object: 'urn:Product' },
@@ -84,15 +83,13 @@ it.each(['new member', 'recreated member'])('refreshes a warm merged catalog aft
       expect(result.type).toBe('bindings');
       return parseReadGraphStateRows(result.type === 'bindings' ? result.bindings : []).rows[0]!;
     };
-    expect((await readRow()).memberRevision).toBe(kind === 'new member' ? 4 : 3);
-    expect((await readRow()).memberRevisionWitnesses).toHaveLength(2);
+    expect((await readRow()).memberRevision).toHaveLength(2);
     expect(await ask()).toEqual(kind === 'new member'
       ? ['urn:product:1', 'urn:product:2', 'urn:product:3', 'urn:product:4'] : ['urn:product:2']);
     expect(await ask()).toEqual(kind === 'new member'
       ? ['urn:product:1', 'urn:product:2', 'urn:product:3', 'urn:product:4'] : ['urn:product:2']);
     await fast!.insert(quads(5));
-    expect((await readRow()).memberRevision).toBe(kind === 'new member' ? 5 : 4);
-    expect((await readRow()).memberRevisionWitnesses).toHaveLength(1);
+    expect((await readRow()).memberRevision).toHaveLength(1);
     expect(await ask()).toEqual(kind === 'new member'
       ? ['urn:product:1', 'urn:product:2', 'urn:product:3', 'urn:product:4', 'urn:product:5'] : ['urn:product:2', 'urn:product:5']);
   } finally {

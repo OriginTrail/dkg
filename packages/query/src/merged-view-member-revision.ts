@@ -10,7 +10,7 @@ export async function mergedViewMemberRevision(plan: MergedViewDatasetPlan, sour
   const { rows, damaged } = parseReadGraphStateRows(result.bindings);
   const row = rows.find(candidate => candidate.readGraph === plan.readGraph);
   return damaged.length === 0 && servingReadGraphGeneration(row, source.versions ?? CURRENT_READ_GRAPH_VERSIONS) === plan.generation
-    ? JSON.stringify([row!.memberRevision, row!.memberRevisionWitnesses]) : undefined;
+    ? JSON.stringify(row!.memberRevision) : undefined;
 }
 
 export function memberInventoryReads(reads: StoreReadLane, plan: MergedViewDatasetPlan, revision: string): StoreReadLane {

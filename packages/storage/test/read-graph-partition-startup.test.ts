@@ -26,7 +26,7 @@ const STATE = readGraphStateGraphIri(CG);
 const byGraph = (a: ReadGraphStateRow, b: ReadGraphStateRow) => a.readGraph.localeCompare(b.readGraph);
 
 function row(readGraph: string, state: ReadGraphState, generation: number): ReadGraphStateRow {
-  return { readGraph, state, generation, memberRevision: 1, memberRevisionWitnesses: ['initial'], ruleVersion: CURRENT_READ_GRAPH_VERSIONS.ruleVersion,
+  return { readGraph, state, generation, memberRevision: ['initial'], ruleVersion: CURRENT_READ_GRAPH_VERSIONS.ruleVersion,
     builderVersion: CURRENT_READ_GRAPH_VERSIONS.builderVersion };
 }
 

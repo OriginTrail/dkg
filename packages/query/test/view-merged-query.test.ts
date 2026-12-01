@@ -69,7 +69,7 @@ class FakeReadGraphs implements ViewReadGraphs {
   }
 
   async set(readGraph: string, state: ReadGraphState, generation: number): Promise<void> {
-    this.rows.set(readGraph, { readGraph, state, generation, memberRevision: 1, memberRevisionWitnesses: ['initial'], ruleVersion: CURRENT_READ_GRAPH_VERSIONS.ruleVersion,
+    this.rows.set(readGraph, { readGraph, state, generation, memberRevision: ['initial'], ruleVersion: CURRENT_READ_GRAPH_VERSIONS.ruleVersion,
       builderVersion: CURRENT_READ_GRAPH_VERSIONS.builderVersion });
     await this.store.update!(readGraphStateReset(this.rows.get(readGraph)!));
   }
@@ -342,7 +342,7 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
       if (!written) {
         written = true;
         await store.insert([...added, ...maintained]);
-        await store.update!(`DELETE WHERE { GRAPH <${readGraphStateGraphIri(id)}> { <${READ}> <${READ_GRAPH_STATE_PREDICATES.memberRevision}> ?r } }; INSERT DATA { GRAPH <${readGraphStateGraphIri(id)}> { <${READ}> <${READ_GRAPH_STATE_PREDICATES.memberRevision}> 2 } }`);
+        await store.update!(`DELETE WHERE { GRAPH <${readGraphStateGraphIri(id)}> { <${READ}> <${READ_GRAPH_STATE_PREDICATES.memberRevision}> ?r } }; INSERT DATA { GRAPH <${readGraphStateGraphIri(id)}> { <${READ}> <${READ_GRAPH_STATE_PREDICATES.memberRevision}> "00000000-0000-0000-0000-000000000002" } }`);
       }
       return listed;
     });

@@ -22,7 +22,7 @@ const VM = readGraphIri({ scope: readScope(CG), layer: MemoryLayer.VerifiableMem
 
 function row(readGraph: string, state: ReadGraphState = 'ready', generation = 7,
   versions: Partial<Pick<ReadGraphStateRow, 'ruleVersion' | 'builderVersion'>> = {}): ReadGraphStateRow {
-  return { readGraph, state, generation, memberRevision: 1, memberRevisionWitnesses: ['initial'], ruleVersion: CURRENT_READ_GRAPH_VERSIONS.ruleVersion,
+  return { readGraph, state, generation, memberRevision: ['initial'], ruleVersion: CURRENT_READ_GRAPH_VERSIONS.ruleVersion,
     builderVersion: CURRENT_READ_GRAPH_VERSIONS.builderVersion, ...versions };
 }
 

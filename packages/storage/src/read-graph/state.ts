@@ -66,10 +66,8 @@ export interface ReadGraphStateRow {
   readonly readGraph: string;
   readonly state: ReadGraphState;
   readonly generation: number;
-  /** Changes atomically when a maintained member graph becomes non-empty or empty. */
-  readonly memberRevision: number;
   /** Sorted unique commit witnesses; concurrent snapshot writers cannot overwrite each other. */
-  readonly memberRevisionWitnesses: readonly string[];
+  readonly memberRevision: readonly string[];
   readonly ruleVersion: number;
   readonly builderVersion: number;
 }
@@ -81,7 +79,6 @@ export const READ_GRAPH_STATE_PREDICATES = Object.freeze({
   state: `${ONTOLOGY}readGraphState`,
   generation: `${ONTOLOGY}readGraphGeneration`,
   memberRevision: `${ONTOLOGY}readGraphMemberRevision`,
-  memberRevisionWitnesses: `${ONTOLOGY}readGraphMemberRevisionWitness`,
   ruleVersion: `${ONTOLOGY}readGraphRuleVersion`,
   builderVersion: `${ONTOLOGY}readGraphBuilderVersion`,
 } as const);
@@ -89,8 +86,8 @@ export const READ_GRAPH_STATE_PREDICATES = Object.freeze({
 type RowField = keyof typeof READ_GRAPH_STATE_PREDICATES;
 const ROW_FIELDS = Object.keys(READ_GRAPH_STATE_PREDICATES) as RowField[];
 // A writer advances membership without changing lifecycle state. A mirror's revision is never a CAS precondition.
-type CasField = Exclude<RowField, 'memberRevision' | 'memberRevisionWitnesses'>;
-const CAS_FIELDS = ROW_FIELDS.filter((field): field is CasField => field !== 'memberRevision' && field !== 'memberRevisionWitnesses');
+type CasField = Exclude<RowField, 'memberRevision'>;
+const CAS_FIELDS = ROW_FIELDS.filter((field): field is CasField => field !== 'memberRevision');
 
 /** Restricts `?stateGraph` to the state graph of some context graph's read-graph partition (`readGraphStateGraphIri`). */
 const IN_STATE_GRAPH = 'FILTER(STRSTARTS(STR(?stateGraph), "did:dkg:context-graph:") && '
@@ -146,7 +143,7 @@ export function nextReadGraphState(
       readGraph: transition.readGraph,
       state: 'building',
       generation: transition.generation,
-      memberRevision: 1, memberRevisionWitnesses: ['initial'],
+      memberRevision: ['initial'],
       ruleVersion: transition.versions.ruleVersion,
       builderVersion: transition.versions.builderVersion,
     });
@@ -309,13 +306,12 @@ export function readGraphStateMarkDirtyAtStart(readGraphs: readonly string[]): s
 function rowsQuery(selection: string): string {
   const p = READ_GRAPH_STATE_PREDICATES;
   const anyField = ROW_FIELDS.map((field) => `{ ?readGraph <${p[field]}> ?readGraphRowField }`).join(' UNION ');
-  return `SELECT DISTINCT ?stateGraph ?readGraph ?state ?generation ?memberRevision ?memberRevisionWitnesses ?ruleVersion ?builderVersion WHERE {
+  return `SELECT DISTINCT ?stateGraph ?readGraph ?state ?generation ?memberRevision ?ruleVersion ?builderVersion WHERE {
   ${selection}GRAPH ?stateGraph {
     ${anyField}
     OPTIONAL { ?readGraph <${p.state}> ?state }
     OPTIONAL { ?readGraph <${p.generation}> ?generation }
     OPTIONAL { ?readGraph <${p.memberRevision}> ?memberRevision }
-    OPTIONAL { ?readGraph <${p.memberRevisionWitnesses}> ?memberRevisionWitnesses }
     OPTIONAL { ?readGraph <${p.ruleVersion}> ?ruleVersion }
     OPTIONAL { ?readGraph <${p.builderVersion}> ?builderVersion }
   }
@@ -417,21 +413,18 @@ function parseRow(readGraph: string, found: readonly Readonly<Record<string, str
     const list = values(name);
     return list.length === 1 && list[0] !== undefined ? list[0] : undefined;
   };
-  const revisions = values('memberRevision').map(integerValue);
-  const witnesses = values('memberRevisionWitnesses').map(stateValue);
-  if (!revisions.length || revisions.some(value => value === undefined)
-    || !witnesses.length || witnesses.some(value => value === undefined || !isWitness(value))) return undefined;
+  const witnesses = values('memberRevision').map(stateValue);
+  if (!witnesses.length || witnesses.some(value => value === undefined || !isWitness(value))) return undefined;
   const row = {
     readGraph,
     state: stateValue(one('state')),
     generation: integerValue(one('generation')),
-    memberRevision: Math.max(...revisions as number[]),
-    memberRevisionWitnesses: (witnesses as string[]).sort(),
+    memberRevision: (witnesses as string[]).sort(),
     ruleVersion: integerValue(one('ruleVersion')),
     builderVersion: integerValue(one('builderVersion')),
   };
   if (!(READ_GRAPH_STATES as readonly (string | undefined)[]).includes(row.state)) return undefined;
-  if (row.memberRevision === undefined || row.generation === undefined || row.ruleVersion === undefined || row.builderVersion === undefined) return undefined;
+  if (row.generation === undefined || row.ruleVersion === undefined || row.builderVersion === undefined) return undefined;
   return row as ReadGraphStateRow;
 }
 
@@ -471,8 +464,7 @@ function checkedRow(row: ReadGraphStateRow): ReadGraphStateRow {
     throw new ReadGraphTransitionError(`Unknown read-graph state: ${String(row.state)}`);
   }
   checkGeneration(row.generation);
-  checkGeneration(row.memberRevision);
-  if (!row.memberRevisionWitnesses.length || row.memberRevisionWitnesses.some(value => !isWitness(value))) {
+  if (!row.memberRevision.length || row.memberRevision.some(value => !isWitness(value))) {
     throw new ReadGraphTransitionError('Invalid read-graph membership witnesses');
   }
   for (const version of [row.ruleVersion, row.builderVersion]) {
@@ -507,11 +499,11 @@ function isWitness(value: string): boolean {
 }
 
 function term(field: RowField, value: string | number): string {
-  return field === 'state' || field === 'memberRevisionWitnesses' ? sparqlString(String(value)) : String(value);
+  return field === 'state' || field === 'memberRevision' ? sparqlString(String(value)) : String(value);
 }
 
 function rowTriples(row: ReadGraphStateRow, fields: readonly RowField[]): string {
-  return fields.flatMap(field => (field === 'memberRevisionWitnesses' ? row[field] : [row[field]])
+  return fields.flatMap(field => (field === 'memberRevision' ? row[field] : [row[field]])
     .map(value => `<${row.readGraph}> <${READ_GRAPH_STATE_PREDICATES[field]}> ${term(field, value)} .`)).join(' ');
 }
 

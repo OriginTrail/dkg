@@ -39,6 +39,7 @@ import {
   readGraphStateCompareAndSet,
   readGraphStateRowsQuery,
   type ReadGraphState,
+  type ReadGraphStateRow,
 } from '../src/read-graph/state.js';
 import { BlazegraphStore } from '../src/adapters/blazegraph.js';
 import { compileRfc64SemanticAuthorCommitV1 } from '../src/rfc64-semantic-author-commit-v1.js';
@@ -143,8 +144,8 @@ describe.skipIf(!BLAZEGRAPH_URL)('BlazegraphStore integration (live server)', ()
     const vm = readGraphIri({ scope: readScope(contextGraphId), layer: MemoryLayer.VerifiableMemory });
     const swm = readGraphIri({ scope: readScope(contextGraphId), layer: MemoryLayer.SharedWorkingMemory });
     const code = readGraphIri({ scope: readScope(contextGraphId, 'code'), layer: MemoryLayer.VerifiableMemory });
-    const row = (readGraph: string, rowState: ReadGraphState, generation: number) => ({
-      readGraph, state: rowState, generation, ...CURRENT_READ_GRAPH_VERSIONS,
+    const row = (readGraph: string, rowState: ReadGraphState, generation: number): ReadGraphStateRow => ({
+      readGraph, state: rowState, generation, memberRevision: ['initial'], ...CURRENT_READ_GRAPH_VERSIONS,
     });
     const ours = async () => {
       const result = await store.query(readGraphStateRowsQuery());

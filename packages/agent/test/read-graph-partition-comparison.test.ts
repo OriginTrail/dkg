@@ -141,7 +141,7 @@ describe('an agent opened on a store that holds read graphs', () => {
       // What a release that maintains read graphs leaves in the default store of a data directory.
       const previous = new OxigraphWorkerStore(join(dataDir, 'store.nq'));
       await previous.insert([...MEMBERS, row(readGraph, 'urn:a')]);
-      await previous.update!(readGraphStateCompareAndSet(undefined, { readGraph, state: 'ready', memberRevision: 1, memberRevisionWitnesses: ['initial'], generation: 5, ...CURRENT_READ_GRAPH_VERSIONS }));
+      await previous.update!(readGraphStateCompareAndSet(undefined, { readGraph, state: 'ready', memberRevision: ['initial'], generation: 5, ...CURRENT_READ_GRAPH_VERSIONS }));
       await previous.flush?.();
       await previous.close();
       const agent = await DKGAgent.create({ name: 'ReadGraphStartBot', dataDir, listenHost: '127.0.0.1' });

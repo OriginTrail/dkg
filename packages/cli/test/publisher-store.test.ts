@@ -63,7 +63,7 @@ describe('the store of a publisher runtime outside the daemon', () => {
 
 const READY: ReadGraphStateRow = {
   readGraph: readGraphIri({ scope: readScope('ledger'), layer: MemoryLayer.VerifiableMemory }),
-  state: 'ready', memberRevision: 1, memberRevisionWitnesses: ['initial'], generation: 1,
+  state: 'ready', memberRevision: ['initial'], generation: 1,
   ruleVersion: CURRENT_READ_GRAPH_VERSIONS.ruleVersion, builderVersion: CURRENT_READ_GRAPH_VERSIONS.builderVersion,
 };
 
@@ -113,7 +113,7 @@ describe('a publisher store opened while the daemon is down', () => {
       // The daemon left the default agent's working-memory read graph ready, with the registry and the identity it was built under.
       const daemonStore = await createTripleStore({ backend: 'oxigraph-worker', options: { path: join(dir, 'store.nq') } });
       await readGraphPartitionMaintenanceStore(daemonStore).update!([
-        readGraphStateCompareAndSet(undefined, { readGraph: wm, state: 'ready', memberRevision: 1, memberRevisionWitnesses: ['initial'], generation: 2, ...CURRENT_READ_GRAPH_VERSIONS }),
+        readGraphStateCompareAndSet(undefined, { readGraph: wm, state: 'ready', memberRevision: ['initial'], generation: 2, ...CURRENT_READ_GRAPH_VERSIONS }),
         readGraphRegistryRecordUpdate({ contextGraphId, subGraphNames: [], childContextGraphRoots: [] }),
       ].join(';\n'));
       await daemonStore.close();

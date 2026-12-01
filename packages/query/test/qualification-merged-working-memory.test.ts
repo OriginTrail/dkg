@@ -44,7 +44,7 @@ class ReadyReadGraphs implements ViewReadGraphs {
   keeps(): boolean { return true; }
   state(graph: string): ReadGraphStateRow | undefined {
     return graph === READ_AGENT || graph === READ_OTHER
-      ? { readGraph: graph, state: 'ready', memberRevision: 1, memberRevisionWitnesses: ['initial'], generation: 2, ...CURRENT_READ_GRAPH_VERSIONS } : undefined;
+      ? { readGraph: graph, state: 'ready', memberRevision: ['initial'], generation: 2, ...CURRENT_READ_GRAPH_VERSIONS } : undefined;
   }
 }
 
