@@ -72,9 +72,11 @@ const offers: OfferAssets = {
   recover: async () => undefined,
 };
 
-/** The operation as the settings name it: no service id, which its approval names. */
-const setting = (over: Partial<SellerCallSetting> = {}): SellerCallSetting =>
-  ({ pricePerUnit: PRICE, capacity: 2, timeoutMs: 30_000, maxRows: 1_000, maxResultBytes: 65_536, backend, ...over });
+/** The operation as the settings name it: by its graph and IRI, with no service id, which its approval names. */
+const setting = (over: Partial<SellerCallSetting> = {}): SellerCallSetting => ({
+  pricePerUnit: PRICE, capacity: 2, timeoutMs: 30_000, maxRows: 1_000, maxResultBytes: 65_536, backend,
+  operation: { contextGraphId: OPERATION.contextGraphId, operationIri: OPERATION.operationIri }, ...over,
+});
 
 /** The sellers a test started: stopped before its folder goes, so no offer job they started still writes in it. */
 const started: Seller[] = [];
@@ -178,6 +180,23 @@ describe('an operation offered', () => {
     expect(seller.calls.listed()).toEqual([OP]);
     expect(seller.calls.definitionOf(NEW)).toBeNull();
     expect(seller.calls.definitionOf(OP)).toEqual(OPERATION);
+  });
+
+  it('recalls the answer of a call served before its approval was withdrawn, after a restart too, and sells it no more', async () => {
+    const before = await ready();
+    const request = await requestFor(await fund([OP]));
+    const first = await before.serve(wire(request), 'buyer-peer');
+    expect(first.ok).toBe(true);
+    // Its approval is withdrawn, and the seller restarts: it sells nothing now, and keeps no answer in memory.
+    backend.definition = null;
+    const after = await ready();
+    expect(after.calls.listed()).toEqual([]);
+    // Its inputs are still checked against the call served, before anything is recalled.
+    expect(codeOf(await after.serve(wire(request, { inputs: ['another'] }), 'buyer-peer'))).toBe('BadRequest');
+    expect(await after.serve(wire(request), 'buyer-peer')).toEqual(first);
+    expect([backend.recalls, backend.executions]).toEqual([[digestOf(first)], 1]);
+    // A new call to it is refused.
+    expect(codeOf(await after.serve(wire({ ...request, nonce: 1n }), 'buyer-peer'))).toBe('UnknownService');
   });
 
   it('answers a repeat of a call served under its old id from its record once its answer is gone, after a restart too', async () => {

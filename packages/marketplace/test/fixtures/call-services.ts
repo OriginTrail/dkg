@@ -118,6 +118,15 @@ export class FakeOperationBackend extends FakeCallBackend {
     this.records.set(call.requestDigest, output);
     return output;
   }
+
+  /** Calls recalled from their records, by request digest. */
+  readonly recalls: string[] = [];
+
+  async recall(call: CallRun): Promise<unknown> {
+    this.recalls.push(call.requestDigest);
+    if (!this.records.has(call.requestDigest)) throw new CallAnswerGone('no execution record');
+    return this.records.get(call.requestDigest);
+  }
 }
 
 export const refused = (code: 'BadRequest' | 'ResultTooLarge', message = 'refused as asked') => new CallRefused(code, message);

@@ -59,6 +59,8 @@ import {
   callServiceIdOf,
   callTargetOf,
   inputsDigestOf,
+  operationInputsOf,
+  operationOutputOf,
   type CallDefinition,
   type CallInputs,
 } from './calls.js';
@@ -102,6 +104,12 @@ export interface CallBackend {
    * `CallRefused` for a call refused as asked; anything else is a failure.
    */
   run(definition: CallDefinition, inputs: CallInputs, limits: CallRunLimits, call: CallRun): Promise<unknown>;
+  /**
+   * A served call's answer from what the backend keeps of it, running nothing and reading no definition: an
+   * operation's, from its execution record; `CallAnswerGone` when it has none. A repeat of a call whose service sells
+   * nothing now, as when an operation's approval is withdrawn, is answered so. A backend that keeps nothing has none.
+   */
+  recall?(call: CallRun): Promise<unknown>;
 }
 
 /** The call a run is for. */
@@ -148,6 +156,11 @@ export interface SellerCallSetting {
   maxRows: number;
   maxResultBytes: number;
   backend: CallBackend;
+  /**
+   * An operation's: the operation it sells, by its graph and IRI, as its settings name it. A repeat of a call served
+   * under an id it has no longer, or while it sells nothing, finds it by this, after a restart too.
+   */
+  operation?: { contextGraphId: string; operationIri: string };
 }
 
 /** A call service a seller sells: a setting under the service id it sells now, or sold before. */
@@ -305,16 +318,23 @@ export class CallServices {
 
   /**
    * The call service a served call is answered again by, and its definition now: the one sold under the id it was
-   * served under; or, an operation's whose service id changed with what it runs, or after a restart, the one that
-   * sells its operation now, as the ledger names it. Its record ties the answer to the receipt either way (`runAgain`).
+   * served under; or, an operation's whose service id changed with what it runs, or after a restart, the one set to
+   * sell its operation, as the ledger names it, with no definition while it sells nothing (its approval withdrawn):
+   * its backend then recalls the answer (`runOnce`). Its record ties the answer to the receipt either way (`runAgain`).
    */
-  private servingAgain(served: ServedCall): { service: SellerCallService; definition: CallDefinition } | undefined {
+  private servingAgain(served: ServedCall): { service: SellerCallService; definition: CallDefinition | null } | undefined {
     const id = served.request.serviceId.toLowerCase();
+    const sold = this.entries.find((e) => e.definition && e.service?.serviceId === id);
+    if (sold) return { service: sold.service!, definition: sold.definition };
     const operation = served.call?.operation;
-    const entry = this.entries.find((e) => e.definition && e.service?.serviceId === id)
-      ?? (operation ? this.entries.find((e) => e.definition?.kind === 'graph-operation'
-        && e.definition.contextGraphId === operation.contextGraphId && e.definition.operationIri === operation.operationIri) : undefined);
-    return entry?.service && entry.definition ? { service: entry.service, definition: entry.definition } : undefined;
+    if (!operation) return undefined;
+    const sells = (e: Entry) => {
+      const o = e.setting.operation ?? (e.definition?.kind === 'graph-operation' ? e.definition : undefined);
+      return o !== undefined && o.contextGraphId === operation.contextGraphId && o.operationIri === operation.operationIri;
+    };
+    const entry = this.entries.find(sells);
+    // Sold under another id now, it runs the repeat as that; sold no more, its backend recalls the answer (`runOnce`).
+    return entry && { service: entry.service ?? { ...entry.setting, serviceId: id }, definition: entry.definition };
   }
 
   /** The service ids its call services are sold under: each one's now, or its last while it cannot be sold. */
@@ -411,11 +431,12 @@ export class CallServices {
     const gone = this.gone.get(digest);
     if (gone) return gone;
     if (this.deps.ledger.stateOf(digest) === 'refused') return refusal('Unavailable', 'the call was served; its answer is no longer kept');
-    const { service, definition } = this.servingAgain(served) ?? {};
-    if (!service || !definition) return refusal('Unavailable', 'the call was served; its answer is no longer kept');
+    const again = this.servingAgain(served);
+    if (!again) return refusal('Unavailable', 'the call was served; its answer is no longer kept');
+    const { service, definition } = again;
     let inputs: CallInputs;
     try {
-      inputs = callInputsOf(definition, body.inputs);
+      inputs = definition ? callInputsOf(definition, body.inputs) : operationInputsOf(body.inputs);
     } catch (err) {
       return refusal('BadRequest', err instanceof WireError ? err.message : undefined);
     }
@@ -435,7 +456,7 @@ export class CallServices {
    */
   private async runAgain(
     service: SellerCallService,
-    definition: CallDefinition,
+    definition: CallDefinition | null,
     inputs: CallInputs,
     served: ServedCall,
     until: number,
@@ -459,10 +480,12 @@ export class CallServices {
     } finally {
       release();
     }
-    // An operation's receipt commits to the service id it was served under, which its definition read since may no longer have.
-    const committed = (value: unknown) => (definition.kind === 'graph-operation'
-      ? callCommitmentFor(definition.kind, callTargetOf(definition), served.request.serviceId.toLowerCase(), inputs, value)
-      : callCommitmentOf(definition, inputs, value));
+    // An operation's receipt commits to the service id it was served under, which its definition read since, if any,
+    // may no longer have.
+    const operationIri = served.call?.operation?.operationIri ?? (definition?.kind === 'graph-operation' ? callTargetOf(definition) : undefined);
+    const committed = (value: unknown) => (operationIri !== undefined
+      ? callCommitmentFor('graph-operation', operationIri, served.request.serviceId.toLowerCase(), inputs, value)
+      : callCommitmentOf(definition!, inputs, value));
     if (output !== undefined && committed(output) === served.receipt.resultCommitment) {
       // So may its run: the answer then goes back no more.
       if (Date.now() > until) return expired();
@@ -485,7 +508,9 @@ export class CallServices {
    * One run of the backend, within the service's time, its output checked against the service's limits. The time is
    * the clock's as well as the timer's: a backend that holds this thread past it answers before the timer can fire.
    */
-  private async runOnce(service: SellerCallService, definition: CallDefinition, inputs: CallInputs, call: CallRun): Promise<unknown> {
+  private async runOnce(service: SellerCallService, definition: CallDefinition | null, inputs: CallInputs, call: CallRun): Promise<unknown> {
+    // With no definition, an operation's served call whose service sells nothing now: recalled, run nothing.
+    const recalled = () => (service.backend.recall ? service.backend.recall(call) : Promise.reject(new CallAnswerGone('its backend keeps no answers')));
     const controller = new AbortController();
     const late = () => new Error(`no answer in ${service.timeoutMs} ms`);
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -497,12 +522,10 @@ export class CallServices {
     });
     const started = performance.now();
     try {
-      const output = await Promise.race([
-        service.backend.run(definition, inputs, { timeoutMs: service.timeoutMs, maxRows: service.maxRows, maxResultBytes: service.maxResultBytes, signal: controller.signal }, call),
-        timeout,
-      ]);
+      const limits = { timeoutMs: service.timeoutMs, maxRows: service.maxRows, maxResultBytes: service.maxResultBytes, signal: controller.signal };
+      const output = await Promise.race([definition ? service.backend.run(definition, inputs, limits, call) : recalled(), timeout]);
       if (performance.now() - started > service.timeoutMs) throw late();
-      return callOutputOf(definition, output, service);
+      return definition ? callOutputOf(definition, output, service) : operationOutputOf(output, service);
     } finally {
       clearTimeout(timer);
     }

@@ -92,7 +92,7 @@ export async function startMarketplaceSeller(options: MarketplaceSellerOptions):
     const limits = { pricePerUnit: c.pricePerUnit, capacity: c.capacity, timeoutMs: c.timeoutMs, maxRows: c.maxRows, maxResultBytes: c.maxResultBytes };
     if (c.kind === 'catalog-query') return { ...limits, serviceId: c.serviceId, backend: catalogQueryBackend(agent, { contextGraphId: c.contextGraphId, query: c.query }) };
     const terms = { contextGraphId: c.contextGraphId, operationIri: c.operationIri, invokeAs: c.invokeAs, timeoutMs: c.timeoutMs };
-    return { ...limits, backend: graphOperationBackend(agent, terms, graphComputer, log) };
+    return { ...limits, operation: { contextGraphId: c.contextGraphId, operationIri: c.operationIri }, backend: graphOperationBackend(agent, terms, graphComputer, log) };
   });
   const contextGraphId = resolved.contextGraphId;
   let admitted = false;

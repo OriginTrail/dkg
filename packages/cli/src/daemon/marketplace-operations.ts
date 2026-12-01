@@ -284,6 +284,12 @@ export function graphOperationBackend(node: DKGAgent, terms: OperationTerms, gra
         name: program!.label ?? terms.operationIri, ...(program!.description ? { description: program!.description } : {}),
       };
     },
+    async recall(call) {
+      // A served call's answer, from its execution record alone: whatever the approval is now, sold or not.
+      const runtime = graphComputer.runtime();
+      if (!runtime) throw new Error('the Graph Computer is off');
+      return recordedAnswer(runtime, terms.contextGraphId, invocationIdOf(call.requestDigest));
+    },
     async run(definition, inputs, limits, call) {
       // The call's time, from when the seller asked: its checks below take of it, and its run must fit what is left.
       const deadline = Date.now() + limits.timeoutMs;

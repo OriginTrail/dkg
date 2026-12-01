@@ -375,8 +375,11 @@ export function callInputsOf(definition: CallDefinition, raw: unknown): CallInpu
   return inputs;
 }
 
-/** An operation's inputs: a JSON array the Graph Computer takes (`canonicalProgramInputs`); none is an empty one. */
-function operationInputsOf(raw: unknown): OperationInputs {
+/**
+ * An operation's inputs: a JSON array the Graph Computer takes (`canonicalProgramInputs`); none is an empty one. What
+ * `callInputsOf` checks of an operation's, which needs nothing of its definition. Throws `WireError`.
+ */
+export function operationInputsOf(raw: unknown): OperationInputs {
   if (raw === undefined || raw === null) return [];
   if (!Array.isArray(raw)) throw new WireError('inputs must be a JSON array of the values the operation is called with');
   try {
