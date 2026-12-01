@@ -4,14 +4,19 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as wait } from 'node:timers/promises';
 import { readListing } from './context-graph-listing.mjs';
+import { parseObservation } from './query-observation.mjs';
 
 const probe = contextGraphId => ({ version: 1, contextGraphId, view: 'verifiable-memory',
-  mode: 'complete', maxRows: 1, timeoutMs: 10_000,
+  mode: 'complete', maxRows: 1,
   sparql: 'SELECT (COUNT(*) AS ?n) WHERE { FILTER(false) }' });
 
-function readable(reply) {
-  return reply.status === 200 && reply.body?.result?.type === 'bindings'
-    && Array.isArray(reply.body.result.bindings) && reply.body.result.bindings.length === 1;
+function observation(reply, settling = false) {
+  const result = parseObservation({ transportExit: 0, httpStatus: reply.status,
+    body: JSON.stringify(reply.body), binding: 'n', settling });
+  // This constant COUNT must be complete, typed, and exactly zero.
+  if (result.outcome === 'PASS' && (reply.status !== 200 || reply.body?.result?.type !== 'bindings'
+    || reply.body?.resultComplete !== true || result.value !== '0')) return { outcome: 'INCONCLUSIVE' };
+  return result;
 }
 
 /** Pin the same registered, readable graphs before rotation; later disappearance is not success. */
@@ -27,7 +32,7 @@ export async function captureAuthorityTargets(request, nodes = [1, 2, 3, 4]) {
     for (const id of ids) {
       const read = await request(node, '/api/query/bounded', probe(id));
       if (read.status === 403 && read.body?.code === 'QUERY_ACCESS_DENIED') continue;
-      if (!readable(read)) throw new Error(`node ${node}: registered graph ${id} has no readable authority before rotation (HTTP ${read.status})`);
+      if (observation(read).outcome !== 'PASS') throw new Error(`node ${node}: registered graph ${id} has no readable authority before rotation (HTTP ${read.status})`);
       targets.push({ node, id });
     }
     if (targets.length === before) throw new Error(`node ${node}: no readable registered graph to verify`);
@@ -48,11 +53,10 @@ export async function observeAuthorityTargets(targets, request, {
     let healthy = true;
     for (const { node, id } of targets) {
       const reply = await request(node, '/api/query/bounded', probe(id));
-      if (readable(reply)) continue;
+      const result = observation(reply, true);
+      if (result.outcome === 'PASS') continue;
       healthy = false;
-      const settling = reply.status === 503 && reply.body?.code === 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE'
-        && reply.body.retryable === true && now() - start < settleMs;
-      if (!settling) throw new Error(`node ${node}: registered graph ${id} lost readable authority after rotation (HTTP ${reply.status})`);
+      if (result.outcome !== 'SETTLING' || now() - start >= settleMs) throw new Error(`node ${node}: registered graph ${id} lost readable authority after rotation (HTTP ${reply.status})`);
     }
     if (now() - start >= durationMs) {
       if (!healthy) throw new Error('Authority never settled before the observation deadline');

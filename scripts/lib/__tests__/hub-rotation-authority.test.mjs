@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { captureAuthorityTargets, observeAuthorityTargets } from '../qa/hub-rotation-authority.mjs';
-const good = { status: 200, body: { result: { type: 'bindings', bindings: [{ n: '0' }] } } };
+const good = { status: 200, body: { resultComplete: true, result: { type: 'bindings', bindings: [{ n: '0' }] } } };
 const unavailable = { status: 503, body: { code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', retryable: true } };
 const denied = { status: 403, body: { code: 'QUERY_ACCESS_DENIED' } };
 const targets = [{ node: 1, id: 'registered' }];
@@ -43,7 +43,10 @@ test('detects authority lost minutes after an initially healthy rotation', async
   assert.equal(timer.now(), 165);
 });
 
-for (const reply of [denied, { status: 200, body: {} }, { status: 503, body: { code: 'OTHER', retryable: true } }]) {
+for (const reply of [denied, { status: 200, body: {} },
+  { status: 200, body: { ...good.body, error: 'bad' } },
+  { status: 200, body: { ...good.body, resultComplete: false } },
+  { status: 200, body: { ...good.body, result: { type: 'bindings', bindings: [{ n: 'garbage' }] } } }, { status: 503, body: { code: 'OTHER', retryable: true } }]) {
   test(`never converts ${reply.status}/${reply.body.code ?? 'malformed'} into a settling or absent graph`, async () => {
     await assert.rejects(observeAuthorityTargets(targets, async () => reply, clock()), /lost readable authority/);
   });

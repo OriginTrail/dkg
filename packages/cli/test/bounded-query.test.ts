@@ -1,3 +1,4 @@
+import { captureAuthorityTargets, observeAuthorityTargets } from '../../../scripts/lib/qa/hub-rotation-authority.mjs';
 import { jsonResponse } from '../src/daemon/http-utils.js';
 import { describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
@@ -668,4 +669,21 @@ it('answers a node-side limit with a retryable 503, not the bounded 422 result-s
   await handleBoundedQueryRoutes(read.ctx);
   expect(read.res.statusCode).toBe(503);
   expect(JSON.parse(read.res.body)).toMatchObject({ code: 'STORE_INTERNAL_LIMIT', retryable: true });
+});
+
+
+it('accepts the Hub-rotation authority probe through the real bounded-query route', async () => {
+  const query = vi.fn(async () => ({ bindings: [{ n: '"0"^^<http://www.w3.org/2001/XMLSchema#integer>' }] }));
+  const request = async (_node: number, route: string, body?: Record<string, unknown>) => {
+    if (route === '/api/context-graph/list') return { status: 200, body: { contextGraphs: [{ id: 'test', onChainId: '1' }] } };
+    const read = context({ query }, body);
+    await handleBoundedQueryRoutes(read.ctx);
+    expect(read.res.statusCode).toBe(200);
+    return { status: read.res.statusCode, body: JSON.parse(read.res.body) };
+  };
+  const targets = await captureAuthorityTargets(request, [1]);
+  expect(targets).toEqual([{ node: 1, id: 'test' }]);
+  await observeAuthorityTargets(targets, request, { durationMs: 0 });
+  expect(query).toHaveBeenCalledTimes(2);
+  expect(query).toHaveBeenCalledWith(expect.stringContaining('FILTER(false)'), expect.objectContaining({ accessDenied: 'error' }));
 });
