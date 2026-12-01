@@ -17,8 +17,9 @@ type Effect = { id: number } & ({ kind: 'program'; program: string; args: unknow
 export class TypeScriptProgramFailure extends Error {}
 
 /**
- * A Program's own failure to compile: its source does not compile, or is over the compiler's bounds. Any other
- * failure of a compile (the compiler busy, stopped, or out of its time) is its host's, and stays a plain error.
+ * A Program's own failure to compile, as its compiler says: its source's bundle cannot be read or built, or it is over
+ * the compiler's bounds. Any other failure of a compile is its host's, and stays a plain error: the compiler busy,
+ * stopped or out of its time, a file it cannot write, or the snapshot of the Program's initialization, which writes too.
  */
 export class TypeScriptCompilationFailure extends Error {}
 
@@ -75,7 +76,11 @@ export class TypeScriptProgramHost {
           if (message.ok === true && typeof message.manifest === 'string' && message.manifest.length < 65536
             && createHash('sha256').update(message.manifest).digest('hex') === message.hash)
             resolve({ directory: artifactDirectory, hash: message.hash, manifest: message.manifest, source });
-          else reject(new TypeScriptCompilationFailure(`TYPESCRIPT_COMPILATION_FAILED: ${String(message.error).slice(0, 2048)}`));
+          else {
+            // The compiler says which failures are its source's own: the rest are its own, files and snapshot included.
+            const failed = `TYPESCRIPT_COMPILATION_FAILED: ${String(message.error).slice(0, 2048)}`;
+            reject(message.source === true ? new TypeScriptCompilationFailure(failed) : new Error(failed));
+          }
         });
         child.send({ source, directory });
       });

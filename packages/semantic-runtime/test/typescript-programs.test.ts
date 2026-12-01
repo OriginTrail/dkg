@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import { afterEach, describe, expect, it } from 'vitest';
 import { TypeScriptCompilationFailure, TypeScriptProgramFailure, TypeScriptProgramHost } from '../src/typescript-programs.js';
 
@@ -180,6 +181,28 @@ describe("a Program's own failures", () => {
     await stopped.stop();
     const refused = await failureOf(stopped.compile('export function run() { return 4; }'));
     expect([refused instanceof TypeScriptCompilationFailure, refused.message]).toEqual([false, 'TYPESCRIPT_HOST_STOPPED']);
+    // Its initialization's snapshot writes files too: a failure there is not marked its source's.
+    const init = await failureOf(runtime.compile('const data = new Uint8Array(70 * 1024 * 1024); export function run() { return data.length; }'));
+    expect([init instanceof TypeScriptCompilationFailure, init.message.startsWith('TYPESCRIPT_COMPILATION_FAILED')]).toEqual([false, true]);
+  }, 60000);
+
+  it('are its own to compile only as its compiler says: a compiler that cannot write its files fails for its own reasons', async () => {
+    const runtime = host();
+    // A compiler that answers as told, in place of the real one.
+    const answering = (reply: Record<string, unknown>) => () => {
+      const child = Object.assign(new EventEmitter(), {
+        connected: true, kill: () => true,
+        send: () => { setImmediate(() => child.emit('message', reply)); return true; },
+      });
+      return child;
+    };
+    const host_ = runtime as unknown as { child: unknown };
+    host_.child = answering({ ok: false, error: 'Error: ENOSPC: no space left on device, write' });
+    const full = await failureOf(runtime.compile('export function run() { return 5; }'));
+    expect([full instanceof TypeScriptCompilationFailure, full.message])
+      .toEqual([false, 'TYPESCRIPT_COMPILATION_FAILED: Error: ENOSPC: no space left on device, write']);
+    host_.child = answering({ ok: false, error: 'Error: Build failed with 1 error', source: true });
+    expect(await failureOf(runtime.compile('export function run() { return 6; }'))).toBeInstanceOf(TypeScriptCompilationFailure);
   }, 60000);
 
   it('are its own when its memory runs out, as when it throws whatever it says; not when its value is not JSON', async () => {
