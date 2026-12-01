@@ -642,12 +642,16 @@ describe("an operation's backend", () => {
   });
 
   it('recalls a served call\'s answer from its execution record with its approval withdrawn, reading nothing else', async () => {
+    const FAILED = `0x${'ef'.repeat(32)}`;
     record(invocationIdOf(DIGEST), ['{"device":"urn:example:device:001"}']);
+    record(invocationIdOf(FAILED), [], { status: 'failed' });
     // Its approval is gone, and nothing is described: the record alone answers.
     config = { programBindings: [] };
     const backend = backendOf();
     expect(await backend.describe()).toBeNull();
     expect(await backend.recall!({ requestDigest: DIGEST, repeat: true })).toEqual(['{"device":"urn:example:device:001"}']);
+    // A call whose program failed is recalled as the fixed answer it was paid as.
+    expect(await backend.recall!({ requestDigest: FAILED, repeat: true })).toBe(OPERATION_FAILED);
     await expect(backend.recall!({ requestDigest: `0x${'cd'.repeat(32)}`, repeat: true })).rejects.toBeInstanceOf(CallAnswerGone);
     runtime = null;
     await expect(backend.recall!({ requestDigest: DIGEST, repeat: true })).rejects.toThrow(/the Graph Computer is off/);
