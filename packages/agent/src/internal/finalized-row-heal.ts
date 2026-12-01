@@ -18,7 +18,7 @@ import {
   readConfirmedGraphKnowledgeAssetMetadataEnvelope,
   resolvePublishedKnowledgeAssetWorkspaceHead,
 } from '@origintrail-official/dkg-publisher';
-import { GraphManager, type TripleStore } from '@origintrail-official/dkg-storage';
+import { GraphManager, storeLaneInflightLimit, type TripleStore } from '@origintrail-official/dkg-storage';
 
 import { mapWithConcurrencyDrained } from '../map-with-concurrency.js';
 
@@ -98,9 +98,14 @@ export async function healFinalizedSwmInventoryRowsV1(
       input.signal?.throwIfAborted();
       return finalized && await sharedCopyRetiredV1(input.store, graphManager, input.contextGraphId, row, input.signal);
     };
+    // Each candidate moves between normal metadata and background workspace reads. Do not
+    // oversubscribe either lane; a small queue must not make every retry overflow itself.
+    const fallback = input.store.getPressureSnapshot?.() ? 1 : ELIGIBILITY_BATCH_SIZE;
+    const concurrency = Math.min(ELIGIBILITY_BATCH_SIZE, storeLaneInflightLimit(input.store) ?? fallback,
+      storeLaneInflightLimit(input.store, 'background') ?? fallback);
     for (let offset = 0; offset < input.snapshot.rows.length; offset += ELIGIBILITY_BATCH_SIZE) {
       const batch = input.snapshot.rows.slice(offset, offset + ELIGIBILITY_BATCH_SIZE);
-      const candidates = await mapWithConcurrencyDrained(batch, ELIGIBILITY_BATCH_SIZE, eligible);
+      const candidates = await mapWithConcurrencyDrained(batch, concurrency, eligible);
       for (const [index, row] of batch.entries()) {
         input.signal?.throwIfAborted();
         // Another removal may wait on a signer or commit. Recheck this candidate's current

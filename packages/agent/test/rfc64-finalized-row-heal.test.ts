@@ -17,8 +17,10 @@ import {
   storeKnowledgeAssetOperationPublicQuads,
   storeKnowledgeAssetWorkspaceHead,
 } from '@origintrail-official/dkg-publisher';
-import { GraphManager, OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
+import { BlazegraphStore, GraphManager, OxigraphStore, StorePriorityScheduler, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 import { describe, expect, it, vi } from 'vitest';
+import { setImmediate } from 'node:timers/promises';
+import { startOxigraphSparqlEndpoint } from '../../storage/test/helpers/oxigraph-sparql-endpoint.js';
 
 import {
   FINALIZED_ROW_RESWEEP_INTERVAL_MS_V1,
@@ -148,30 +150,63 @@ describe('the sweep of rows of finalized assets (GH#3134)', () => {
     } finally { releaseReads(); releaseRemoval(); await result; await store.close(); }
   });
 
+  it('heals eight retired rows through an HTTP scheduler with a one-entry queue', async () => {
+    const endpoint = await startOxigraphSparqlEndpoint();
+    const scheduler = new StorePriorityScheduler({ maxConcurrent: 4, queueLimits: 1 });
+    const store = new BlazegraphStore(endpoint.queryEndpoint, { isolatedScheduler: scheduler });
+    const rows = Array.from({ length: 8 }, (_, i) => row(BigInt(i + 1), '1'));
+    const inventory = fakeInventory(rows);
+    const fetch = globalThis.fetch;
+    let delayed = 0;
+    try {
+      for (const asset of rows) await finalize(store, asset, '1');
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (...args) => {
+        if (String(args[0]) === endpoint.queryEndpoint) {
+          delayed++;
+          await new Promise(resolve => setTimeout(resolve, 15));
+        }
+        return fetch(...args);
+      });
+      expect(store.getPressureSnapshot().backgroundInflightLimit).toBeLessThan(8);
+      await expect(healFinalizedSwmInventoryRowsV1(inventory, sweep(store, inventory))).resolves.toBe(8);
+      expect(delayed).toBeGreaterThan(8);
+      expect(inventory.removed).toEqual(rows.map(asset => asset.kaUal));
+      expect(scheduler.snapshot).toMatchObject({ normalInflight: 0, backgroundInflight: 0, normalQueued: 0, backgroundQueued: 0 });
+    } finally { vi.restoreAllMocks(); await store.close(); await endpoint.close(); }
+  });
+
   it('drains a cancelled eligibility batch without starting more reads or deleting any row', async () => {
     const store = new OxigraphStore();
     const rows = Array.from({ length: 20 }, (_, i) => row(BigInt(i + 1), '1'));
     for (const asset of rows) await finalize(store, asset, '1');
     const inventory = fakeInventory(rows), abort = new AbortController(), reason = new Error('stop sweep');
-    let release!: () => void, reads = 0, active = 0, settled = false;
-    const held = new Promise<void>(resolve => { release = resolve; });
+    let reads = 0, active = 0, settled = false;
+    const releases: Array<() => void> = [];
     const query = store.query.bind(store);
     vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
       reads++; active++;
-      try { await held; return await query(sparql, options); } finally { active--; }
+      try {
+        await new Promise<void>(resolve => { releases.push(resolve); });
+        return await query(sparql, options);
+      } finally { active--; }
     });
     const result = healFinalizedSwmInventoryRowsV1(inventory, { ...sweep(store, inventory), signal: abort.signal })
       .then(value => ({ value }), error => ({ error })).finally(() => { settled = true; });
     try {
       await expect.poll(() => active).toBe(8);
-      abort.abort(reason); expect(settled).toBe(false);
-      release(); expect(await result).toEqual({ error: reason });
+      abort.abort(reason);
+      releases[0]!();
+      await expect.poll(() => active).toBe(7);
+      await setImmediate(); // Let rejection handlers run while the other seven reads stay blocked.
+      expect(settled).toBe(false);
+      for (const release of releases) release();
+      expect(await result).toEqual({ error: reason });
       expect(active).toBe(0); expect(reads).toBe(8); expect(inventory.removed).toEqual([]);
       expect(finalizedRowHealCountsV1(inventory)).toEqual({ finalizedRowHealPasses: 1, finalizedRowsHealed: 0 });
       vi.restoreAllMocks();
       // Cancellation must not memoize the unchanged head as swept.
       expect(await healFinalizedSwmInventoryRowsV1(inventory, sweep(store, inventory))).toBe(20);
-    } finally { release(); await result; await store.close(); }
+    } finally { for (const release of releases) release(); await result; await store.close(); }
   });
 
   it('rechecks a batched candidate whose shared copy returns while an earlier removal waits', async () => {
@@ -202,7 +237,7 @@ function row(kaNumber: bigint, assertionVersion: string): SwmAuthorInventoryRowV
 }
 
 /** The asset's confirmed VM metadata at `version`, as a finalization stores it. */
-async function finalize(store: OxigraphStore, asset: SwmAuthorInventoryRowV1, version: string): Promise<void> {
+async function finalize(store: TripleStore, asset: SwmAuthorInventoryRowV1, version: string): Promise<void> {
   const vmGraph = knowledgeAssetLayerGraphUri(
     CONTEXT_GRAPH_ID,
     MemoryLayer.VerifiableMemory,
@@ -302,7 +337,7 @@ function snapshotOf(rows: readonly SwmAuthorInventoryRowV1[], head: number): Swm
   }) as unknown as SwmAuthorInventorySnapshotV1;
 }
 
-function sweep(store: OxigraphStore, inventory: ReturnType<typeof fakeInventory>) {
+function sweep(store: TripleStore, inventory: ReturnType<typeof fakeInventory>) {
   return {
     store,
     contextGraphId: CONTEXT_GRAPH_ID,
