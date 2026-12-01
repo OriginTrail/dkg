@@ -87,6 +87,24 @@ describe('the read-graph source of merged view queries', () => {
     expect(source.identity).toBe(rule);
   });
 
+  it('adopts an external ready generation through the agent source while retaining a local dirty fence', async () => {
+    const store = layered({ modes: { default: 'serve' } });
+    const readGraph = readGraphIri(vm('external-ready'));
+    try {
+      await seedReady(store, [readGraph]);
+      const external = { ...ready(readGraph), generation: 2 };
+      await store.innerStore.update!(readGraphStateCompareAndSet(ready(readGraph), external));
+      const source = viewReadGraphsOf(store)!;
+      expect(source.state(readGraph)?.generation).toBe(1);
+      await source.refreshReadyState!(readGraph, { source: 'test.agentExternalReady' });
+      expect(source.state(readGraph)).toEqual(external);
+      const dirty = { ...external, generation: 3, state: 'dirty' as const };
+      store.runtime.mirror.set(dirty);
+      await source.refreshReadyState!(readGraph);
+      expect(source.state(readGraph)).toEqual(dirty);
+    } finally { await store.close(); }
+  });
+
   it('installs the node\'s working-memory rule, marking dirty the read graphs whose drafts change owner in the same step', async () => {
     const store = layered({});
     const kept = [wm(AGENT), wm(OTHER), wm(THIRD), readGraphIri(vm('notes'))];

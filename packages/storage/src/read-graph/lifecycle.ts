@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: Apache-2.0
+import type { QueryOptions, TripleStore } from '../triple-store.js';
+import { isReadGraphStateGraph } from '../graph-enumeration-visibility.js';
+import { noteReadGraphBackendPartitions } from '../read-graph-partition-presence.js';
+import { noteReadGraphPartitionsOfRuntime } from './data-directories.js';
+import { syncReadGraphRuntimeWithRecovery } from './recovery.js';
+import { noteUnstoredReadGraphMark } from './mark-journal.js';
+import type { InMemoryReadGraphStateMirror, ReadGraphBackendRuntime } from './runtime.js';
+import { CURRENT_READ_GRAPH_VERSIONS, newReadGraphGeneration, nextReadGraphState, parseReadGraphStateRows,
+  readGraphLifecycleState, readGraphStateCompareAndSet, readGraphStateReset, readGraphStateRowQuery,
+  type ReadGraphStateRow, type ReadGraphTransition, type ReadGraphVersions } from './state.js';
+
+/** Stored lifecycle primitives shared by registry recovery and background jobs. Caller owns the locks. */
+export interface ReadGraphLifecycleContext {
+  readonly store: TripleStore;
+  readonly runtime: ReadGraphBackendRuntime;
+  readonly dataDir?: string;
+  readonly options?: QueryOptions;
+  readonly versions?: ReadGraphVersions;
+}
+
+/** A job cannot proceed on this read graph; it stays out of service. */
+export class ReadGraphJobError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ReadGraphJobError';
+  }
+}
+
+/**
+ * The stored lifecycle of one read graph, read below the layer. `damaged` when its
+ * row is damaged or misplaced.
+ */
+export async function readStoredReadGraphRow(
+  store: TripleStore,
+  readGraph: string,
+  options: QueryOptions = {},
+): Promise<{ readonly row: ReadGraphStateRow | undefined; readonly damaged: boolean }> {
+  const result = await store.query(readGraphStateRowQuery(readGraph), options);
+  if (result.type !== 'bindings') throw new Error('A read-graph state read expected bindings');
+  const bindings = result.bindings.filter((binding) => binding.readGraph === readGraph
+    && binding.stateGraph !== undefined && isReadGraphStateGraph(binding.stateGraph));
+  const { rows, damaged } = parseReadGraphStateRows(bindings);
+  return { row: rows[0] && readGraphLifecycleState(rows[0]), damaged: damaged.length > 0 };
+}
+
+export class ReadGraphLifecycle {
+  readonly runtime: ReadGraphBackendRuntime;
+  readonly maintenance: TripleStore;
+  readonly versions: ReadGraphVersions;
+  protected readonly options: QueryOptions;
+  replacedRow = false;
+
+  constructor(private readonly lifecycleContext: ReadGraphLifecycleContext, readonly readGraph: string) {
+    this.runtime = lifecycleContext.runtime;
+    syncReadGraphRuntimeWithRecovery(lifecycleContext.store, this.runtime);
+    this.maintenance = lifecycleContext.store;
+    if (!this.maintenance.update) throw new ReadGraphJobError('This store cannot build read graphs: it has no update()');
+    this.versions = lifecycleContext.versions ?? CURRENT_READ_GRAPH_VERSIONS;
+    this.options = lifecycleContext.options ?? {};
+  }
+
+  async send(update: string): Promise<void> {
+    this.options.signal?.throwIfAborted();
+    await this.maintenance.update!(update, this.options);
+  }
+
+  stored() {
+    return readStoredReadGraphRow(this.maintenance, this.readGraph, this.options);
+  }
+
+  /**
+   * One checked change of the row, under the lock the caller holds, planned
+   * from the stored row `from`. Returns the stored row read back afterwards,
+   * which the mirror then holds. A request that failed but whose change reads
+   * back counts as done. One that failed and did not land throws; if it would
+   * have taken the read graph out of service, the mirror stays out of service
+   * even where the stored row still says ready: that row shows only that the
+   * change did not land, not that the contents are fit to serve.
+   */
+  async transition(from: ReadGraphStateRow | undefined, change: ReadGraphTransition): Promise<ReadGraphStateRow | undefined> {
+    const to = nextReadGraphState(from, change);
+    if (change.kind !== 'publish-ready') setMirror(this.runtime.mirror, this.readGraph, to);
+    let failure: { readonly error: unknown } | undefined;
+    try {
+      await this.send(readGraphStateCompareAndSet(from, to));
+    } catch (error) {
+      failure = { error };
+    }
+    let stored: Awaited<ReturnType<ReadGraphLifecycle['stored']>>;
+    try {
+      stored = await this.stored();
+    } catch (error) {
+      // Neither the change nor its read landed: the store may still hold the row the change was planned from.
+      if (failure && to?.state !== 'ready' && from !== undefined) noteUnstoredReadGraphMark(this.runtime, this.readGraph, from.generation);
+      throw error;
+    }
+    if (stored.damaged) throw new ReadGraphJobError(`The state row of ${this.readGraph} is damaged`);
+    if (failure && !sameReadGraphRow(stored.row, to)) {
+      if (to?.state === 'ready' || stored.row?.state !== 'ready') setMirror(this.runtime.mirror, this.readGraph, stored.row);
+      else noteUnstoredReadGraphMark(this.runtime, this.readGraph, stored.row!.generation);
+      throw failure.error;
+    }
+    setMirror(this.runtime.mirror, this.readGraph, stored.row);
+    return stored.row;
+  }
+
+  /**
+   * The stored row, made to agree with the mirror, under the lock the caller
+   * holds. A damaged row is replaced by a dirty one at a new generation. A
+   * stored row the mirror does not hold exactly is marked dirty from what is
+   * stored: a write of the row failed or lost, and only a new generation fences
+   * out what it may have left in flight. `follow` false leaves a mirror that
+   * holds no row as it is.
+   */
+  async reconcile(follow = true): Promise<ReadGraphStateRow | undefined> {
+    const stored = await this.stored();
+    if (stored.damaged) return this.reset();
+    const mirrored = this.runtime.mirror.get(this.readGraph);
+    if (stored.row === undefined || sameReadGraphRow(stored.row, mirrored) || (!follow && mirrored === undefined)) return stored.row;
+    return this.transition(stored.row, { kind: 'mark-dirty' });
+  }
+
+  /** Replace whatever is stored with a dirty row at a new generation, under the lock the caller holds. */
+  async reset(): Promise<ReadGraphStateRow | undefined> {
+    const row: ReadGraphStateRow = {
+      readGraph: this.readGraph,
+      state: 'dirty',
+      generation: newReadGraphGeneration(),
+      ruleVersion: this.versions.ruleVersion,
+      builderVersion: this.versions.builderVersion,
+    };
+    this.noteMayHoldPartitions();
+    this.replacedRow = true;
+    this.runtime.mirror.set(row);
+    await this.send(readGraphStateReset(row));
+    const stored = await this.stored();
+    if (stored.damaged) throw new ReadGraphJobError(`The state row of ${this.readGraph} is damaged`);
+    setMirror(this.runtime.mirror, this.readGraph, stored.row);
+    return stored.row;
+  }
+
+  /** Mark the read graph dirty from its stored row, under the lock the caller holds. */
+  async markDirtyHeld(): Promise<ReadGraphStateRow | undefined> {
+    const stored = await this.stored();
+    if (stored.damaged) return this.reset();
+    if (stored.row === undefined) {
+      this.runtime.mirror.remove(this.readGraph);
+      return undefined;
+    }
+    return this.transition(stored.row, { kind: 'mark-dirty' });
+  }
+
+  noteMayHoldPartitions(): void {
+    noteReadGraphPartitionsOfRuntime(this.runtime, this.lifecycleContext.dataDir);
+    noteReadGraphBackendPartitions(this.maintenance, this.runtime);
+  }
+
+}
+
+function setMirror(mirror: InMemoryReadGraphStateMirror, readGraph: string, row: ReadGraphStateRow | undefined): void {
+  if (row) mirror.set(row);
+  else mirror.remove(readGraph);
+}
+
+export function sameReadGraphRow(left: ReadGraphStateRow | undefined, right: ReadGraphStateRow | undefined): boolean {
+  if (left === undefined || right === undefined) return left === right;
+  return left.readGraph === right.readGraph && left.state === right.state && left.generation === right.generation
+    && left.ruleVersion === right.ruleVersion && left.builderVersion === right.builderVersion;
+}

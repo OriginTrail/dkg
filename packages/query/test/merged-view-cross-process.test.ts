@@ -220,3 +220,36 @@ it('does not adopt a generation rebuilt while its registry read was in flight', 
     expect(f.readerLayer.runtime.registries.get(f.id)?.subGraphNames).toEqual(['docs']);
   } finally { await f.cleanup(); }
 }, 60_000);
+
+it('separates catalog scans across a durable membership revision while an older scan is held', async () => {
+  const f = await fixture();
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let captured!: () => void;
+  const capturedOldScan = new Promise<void>(resolve => { captured = resolve; });
+  const drains: Promise<unknown>[] = [];
+  try {
+    const list = f.rawReader.listGraphs.bind(f.rawReader);
+    const scans = vi.spyOn(f.rawReader, 'listGraphs').mockImplementation(async options => {
+      const graphs = await list(options);
+      if (scans.mock.calls.length === 1) { captured(); await gate; }
+      return graphs;
+    });
+    const older = f.ask();
+    drains.push(Promise.allSettled([older]));
+    await capturedOldScan;
+    await f.add(2);
+    const newer = f.ask();
+    drains.push(Promise.allSettled([newer]));
+    // A new revision must not wait for or consume the old captured graph list.
+    await vi.waitFor(() => expect(scans).toHaveBeenCalledTimes(2));
+    const expected = [{ p: 'urn:product:1' }, { p: 'urn:product:2' }];
+    expect((await newer).bindings.sort((a, b) => a.p!.localeCompare(b.p!))).toEqual(expected);
+    release();
+    expect((await older).bindings.sort((a, b) => a.p!.localeCompare(b.p!))).toEqual(expected);
+  } finally {
+    release();
+    await Promise.all(drains);
+    await f.cleanup();
+  }
+}, 60_000);
