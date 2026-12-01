@@ -20,7 +20,11 @@ import {
 } from '@origintrail-official/dkg-publisher';
 import { GraphManager, type TripleStore } from '@origintrail-official/dkg-storage';
 
-import type { Rfc64SwmAuthorInventoryShadowMutationResultV1 } from '../rfc64/swm-inventory-shadow-runtime-v1.js';
+import { mapWithConcurrencyDrained } from '../map-with-concurrency.js';
+
+/** A failed removal remains retryable; cancellation rejects the callback and drains the sweep. */
+export type FinalizedRowRemovalOutcomeV1 = 'removed' | 'missing' | 'failed';
+const ELIGIBILITY_BATCH_SIZE = 8;
 
 /** Since the node started: the sweeps run, and the rows they removed. */
 export interface FinalizedRowHealCountsV1 {
@@ -69,7 +73,7 @@ export async function healFinalizedSwmInventoryRowsV1(
     snapshot: SwmAuthorInventorySnapshotV1;
     signal?: AbortSignal;
     /** One exact removal: the row, if it is still the inventory's, goes in its own successor. */
-    removeRow: (row: Readonly<SwmAuthorInventoryRowV1>) => Promise<Rfc64SwmAuthorInventoryShadowMutationResultV1['status']>;
+    removeRow: (row: Readonly<SwmAuthorInventoryRowV1>) => Promise<FinalizedRowRemovalOutcomeV1>;
     now?: () => number;
   }>,
 ): Promise<number> {
@@ -88,13 +92,32 @@ export async function healFinalizedSwmInventoryRowsV1(
   let removed = 0;
   let failed = false;
   try {
-    for (const row of input.snapshot.rows) {
+    const eligible = async (row: Readonly<SwmAuthorInventoryRowV1>) => {
       input.signal?.throwIfAborted();
-      if (!await finalizedAtOrAboveV1(input.store, input.contextGraphId, row)) continue;
-      if (!await sharedCopyRetiredV1(input.store, graphManager, input.contextGraphId, row, input.signal)) continue;
-      const outcome = await input.removeRow(row);
-      if (outcome === 'applied') removed += 1;
-      else if (outcome === 'failed') failed = true;
+      const finalized = await finalizedAtOrAboveV1(input.store, input.contextGraphId, row);
+      input.signal?.throwIfAborted();
+      return finalized && await sharedCopyRetiredV1(input.store, graphManager, input.contextGraphId, row, input.signal);
+    };
+    for (let offset = 0; offset < input.snapshot.rows.length; offset += ELIGIBILITY_BATCH_SIZE) {
+      const batch = input.snapshot.rows.slice(offset, offset + ELIGIBILITY_BATCH_SIZE);
+      const candidates = await mapWithConcurrencyDrained(batch, ELIGIBILITY_BATCH_SIZE, eligible);
+      for (const [index, row] of batch.entries()) {
+        input.signal?.throwIfAborted();
+        // Another removal may wait on a signer or commit. Recheck this candidate's current
+        // metadata before its exact-row mutation; a shared copy may have returned meanwhile.
+        if (!candidates[index] || !await eligible(row)) continue;
+        input.signal?.throwIfAborted();
+        const outcome = await input.removeRow(row);
+        switch (outcome) {
+          case 'removed': removed += 1; break;
+          case 'missing': break;
+          case 'failed': failed = true; break;
+          default: {
+            const unexpected: never = outcome;
+            throw new Error(`Unexpected finalized-row removal outcome: ${String(unexpected)}`);
+          }
+        }
+      }
     }
   } finally {
     state.rows += removed;
