@@ -9,6 +9,7 @@ import {
 } from '@origintrail-official/dkg-agent';
 import { createIncompleteDurableSyncResult } from '@origintrail-official/dkg-agent/dist/sync/durable-progress.js';
 import { Rfc64SwmRecoveryTargetRevokedErrorV1 } from '@origintrail-official/dkg-agent/dist/dkg-agent-rfc64-swm-recovery-runtime.js';
+import { recordSharedMemoryPhaseFailure } from '@origintrail-official/dkg-agent/dist/sync/shared-memory-diagnostics.js';
 import { catchupReadinessResult, durableDiagnostics, sharedMemoryDiagnostics } from './_helpers/catchup-readiness-fixtures.js';
 import type { CatchupJobResult } from '../src/catchup-runner.js';
 import {
@@ -1333,6 +1334,111 @@ describe('catch-up terminal status through the bridge and worker', () => {
         statePatch: { synced: false, sharedMemorySynced: false },
         readinessPatch: { durableVerified: false, sharedMemoryVerified: false },
       });
+    });
+
+    /**
+     * What the agent returns for a peer whose stream reset before it delivered
+     * its first page: a transport failure of a peer that never answered.
+     */
+    const resetBeforeFirstPage = () => ({
+      kind: 'selected-shared-memory',
+      shared: { ...emptySharedMemorySyncResult(1), backoffWorthyFailures: 1 },
+      scopeComplete: false,
+    });
+
+    it('becomes synced when one peer reset its stream before its first page', async () => {
+      const { agent } = emptyGraphNode(async (peerId) => (
+        peerId === WALK[5] ? resetBeforeFirstPage() : answeredEmpty(peerId)
+      ));
+
+      const result = await runCatchupThroughBridge(agent, { contextGraphId: CG, includeSharedMemory: true });
+
+      expect(result.cleanPlaneCompletions?.sharedMemory).toMatchObject({ emptyPeers: WALK.length - 1 });
+      expect(result.cleanPlaneCompletions?.sharedMemory.incompleteResponders).toBeUndefined();
+      expect(result.diagnostics?.sharedMemory).toMatchObject({ failedPeers: 1, failedPhases: 0, timedOutPhases: 0 });
+      expect(classifyUnregistered(result)).toMatchObject({
+        jobStatus: 'done',
+        statePatch: { synced: true, sharedMemorySynced: true },
+        readinessPatch: { durableVerified: false, sharedMemoryVerified: true },
+      });
+    });
+
+    it.each([
+      ['its transport failed after a delivered page', () => {
+        const shared = emptySharedMemorySyncResult();
+        recordSharedMemoryPhaseFailure(shared, 'transport');
+        shared.backoffWorthyFailures = 1;
+        return { kind: 'selected-shared-memory', shared, scopeComplete: false };
+      }],
+      ['its metadata ran out of time after a delivered page', () => ({
+        kind: 'selected-shared-memory',
+        shared: {
+          ...emptySharedMemorySyncResult(),
+          bytesReceived: 2_048,
+          replayPhaseBytesReceived: 2_048,
+          timedOutPhases: 1,
+          metadataContinuationYields: 1,
+        },
+        scopeComplete: false,
+      })],
+    ])('stays unsynced when that peer instead began to answer and %s', async (_label, brokeOff) => {
+      const { agent } = emptyGraphNode(async (peerId) => (
+        peerId === WALK[5] ? brokeOff() : answeredEmpty(peerId)
+      ));
+
+      const result = await runCatchupThroughBridge(agent, { contextGraphId: CG, includeSharedMemory: true });
+
+      expect(result.cleanPlaneCompletions?.sharedMemory).toMatchObject({
+        emptyPeers: WALK.length - 1,
+        incompleteResponders: 1,
+      });
+      expect(result.diagnostics?.sharedMemory.failedPeers).toBe(0);
+      expect(classifyUnregistered(result)).toMatchObject({
+        jobStatus: 'unreachable',
+        statePatch: { synced: false, sharedMemorySynced: false },
+        readinessPatch: { durableVerified: false, sharedMemoryVerified: false },
+      });
+    });
+  });
+
+  // The testnet job of 10.1.3, on a graph registered on chain: 16 sync-capable
+  // peers, 15 answered empty, and a relay-only peer on an older build reset its
+  // stream before its first page on every round. The job's status describes
+  // the bounded job, and its durable plane is the catalog's, so it stays
+  // `unreachable`; what the node's writes wait for is the subscription's
+  // `synced`, which no round of that graph could set.
+  it('makes a registered empty graph writable past a peer that resets before its first page', async () => {
+    const walk = Array.from({ length: 16 }, (_, index) => `peer-${index}`);
+    const { agent } = nodeAgent({
+      isPrivate: false,
+      legacySyncAllowed: false,
+      selectedLane: { lane: 'selected-public', active: true },
+      durable: async () => createIncompleteDurableSyncResult(),
+      selectedSharedMemory: async (peerId) => (peerId === walk[11]
+        ? {
+          kind: 'selected-shared-memory',
+          shared: { ...emptySharedMemorySyncResult(1), backoffWorthyFailures: 1 },
+          scopeComplete: false,
+        }
+        : {
+          kind: 'selected-shared-memory',
+          shared: { ...emptySharedMemorySyncResult(), emptyResponses: 1, completedPhases: 2 },
+          scopeComplete: false,
+        }),
+      peers: walk,
+    });
+
+    const result = await runCatchupThroughBridge(agent, { contextGraphId: CG, includeSharedMemory: true });
+
+    expect(result).toMatchObject({ peersTried: 16, peersResponded: 15, peersSucceeded: 15 });
+    expect(result.cleanPlaneCompletions?.sharedMemory).toMatchObject({ verifiedDataPeers: 0, emptyPeers: 15 });
+    expect(result.diagnostics?.sharedMemory).toMatchObject({
+      emptyResponses: 15, completedPhases: 30, failedPeers: 1, failedPhases: 0, timedOutPhases: 0,
+    });
+    expect(classify(result, true)).toMatchObject({
+      jobStatus: 'unreachable',
+      statePatch: { synced: true, sharedMemorySynced: true },
+      readinessPatch: { durableVerified: false, sharedMemoryVerified: true },
     });
   });
 

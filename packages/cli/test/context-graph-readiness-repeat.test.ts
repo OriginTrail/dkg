@@ -17,6 +17,8 @@ import {
   emptyAnswer,
   lossyEmptyRound,
   memberEdge,
+  resetAfterFirstPageAnswer,
+  resetBeforeFirstPageAnswer,
   revokedAnswer,
   waitUntil,
   type Authority,
@@ -34,6 +36,7 @@ const {
   cancelContextGraphReadinessRepeats,
 } = await import('../src/daemon/context-graph-readiness-repeat.js');
 const { startContextGraphCatchupJob } = await import('../src/daemon/context-graph-catchup-job.js');
+const { awaitContextGraphWriteReadiness } = await import('../src/daemon/context-graph-write-readiness.js');
 
 interface ArmedTimer {
   readonly callback: () => void;
@@ -183,6 +186,58 @@ describe('a public graph that its subscribe job left unproven is caught up again
     expect(member.readiness()).toMatchObject({ version: 1, sharedMemoryVerified: true });
     // A proven graph arms nothing further.
     expect(armed()).toEqual([]);
+  });
+
+  it('proves an empty graph, and lets its first write through, when one peer resets its stream before its first page', async () => {
+    // Testnet, 10.1.3: a relay-only peer on an older build opened the
+    // shared-memory fetch on every round and reset it before the first page,
+    // while every other peer answered empty. The job ended unproven every time,
+    // the repeats ran, and the node refused its own writes into the new graph
+    // as "still catching it up" until another member wrote.
+    const member = memberEdge();
+    member.node.answer = (peerId) => (
+      peerId === 'peer-8' ? resetBeforeFirstPageAnswer() : emptyAnswer(peerId)
+    );
+    const runner = createCatchupRunner(member.agent);
+    runners.push(runner);
+    daemonState.catchupRunner = runner;
+    const api = await startRoutes(member);
+
+    const job = await api.finished(await api.subscribe());
+
+    // That peer is a transport failure, the same as a peer never reached: it
+    // stands aside from the round instead of voiding it.
+    expect(job.result.cleanPlaneCompletions.sharedMemory).toMatchObject({ verifiedDataPeers: 0, emptyPeers: 7 });
+    expect(job.result.cleanPlaneCompletions.sharedMemory.incompleteResponders).toBeUndefined();
+    expect(job.result.diagnostics.sharedMemory).toMatchObject({ failedPeers: 1, failedPhases: 0, timedOutPhases: 0 });
+    expect(job.status).toBe('done');
+    expect(member.subscription()).toMatchObject({ subscribed: true, synced: true, sharedMemorySynced: true });
+    expect(member.readiness()).toMatchObject({ version: 1, sharedMemoryVerified: true });
+    expect(armed()).toEqual([]);
+    // The write preflight finds the graph writable at once.
+    await expect(awaitContextGraphWriteReadiness(member.agent, CG)).resolves.toBe('ready');
+  });
+
+  it('keeps an empty graph unproven, and repeats its job, when that peer delivered a page before its stream reset', async () => {
+    const member = memberEdge();
+    member.node.answer = (peerId) => (
+      peerId === 'peer-8' ? resetAfterFirstPageAnswer() : emptyAnswer(peerId)
+    );
+    const runner = createCatchupRunner(member.agent);
+    runners.push(runner);
+    daemonState.catchupRunner = runner;
+    const api = await startRoutes(member);
+
+    const job = await api.finished(await api.subscribe());
+
+    // A peer that began to answer and then failed may hold what the others do
+    // not, so "nobody has anything" is not established.
+    expect(job.result.cleanPlaneCompletions.sharedMemory).toMatchObject({ emptyPeers: 7, incompleteResponders: 1 });
+    expect(job.result.diagnostics.sharedMemory).toMatchObject({ failedPeers: 0, failedPhases: 1 });
+    expect(job.status).toBe('unreachable');
+    expect(member.subscription()).toMatchObject({ subscribed: true, synced: false });
+    expect(member.readiness()).toMatchObject({ version: 1, sharedMemoryVerified: false });
+    expect(armed().map((timer) => timer.delayMs)).toEqual([CONTEXT_GRAPH_READINESS_REPEAT_DELAYS_MS[0]]);
   });
 
   it('arms no repeat for a graph the job proved, a private graph, a denial or a job without shared memory', async () => {
