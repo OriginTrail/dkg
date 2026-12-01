@@ -573,6 +573,37 @@ describe('dkg rollback hands the marketplace buyer\'s ledger back to a release b
     expect(existsSync(marketplaceFile('buyer-ledger.jsonl'))).toBe(true);
   });
 
+  it.each<[string, () => Promise<void>]>([
+    ['a Core', () => writeTargetSlot('10.1.3')],
+    ['an Edge', () => { wiring.role = 'edge'; return writeFile(join(wiring.root, 'previous-version'), '10.1.3\n'); }],
+  ])('keeps %s on the current version when the journals are written after the node stopped', async (_node, target) => {
+    const actual = await vi.importActual<typeof import('@origintrail-official/dkg-marketplace')>('@origintrail-official/dkg-marketplace');
+    await writeInventoryV6();
+    await mkdir(marketplaceDir(), { recursive: true });
+    await writeFile(marketplaceFile('buyer-nonces.jsonl'), nonceLine(6, '0'));
+    await writeBuyerLedger();
+    await target();
+    // Planned ready before and after the stop; a release without the ledger writes its nonce journal as the hand-back starts.
+    vi.mocked(handBackBuyerLedger).mockImplementationOnce(async (dir) => {
+      await appendFile(marketplaceFile('buyer-nonces.jsonl'), nonceLine(7, '3'));
+      wiring.calls.push(`hand back:${leaseState()}`);
+      return actual.handBackBuyerLedger(dir);
+    });
+    const files = await marketplaceFiles();
+
+    expect(await rollback()).toBe(1);
+
+    expect(wiring.calls).toEqual(['stop', 'hand back:lease held']);
+    expect(leaseState()).toBe('lease free');
+    expect(output.error).toEqual([
+      ...changedSince('buyer-nonces.jsonl', '10.1.3'),
+      'The version was not switched. Run "dkg rollback" again once the files are moved aside as above, '
+        + 'or "dkg start" to start 10.1.4 again.',
+    ]);
+    // The ledger as it was, the journal with what that release wrote, and nothing handed back.
+    expect(await marketplaceFiles()).toEqual({ ...files, 'buyer-nonces.jsonl': `${files['buyer-nonces.jsonl']}${nonceLine(7, '3')}` });
+  });
+
   it('hands the ledger back last, under the inventory lease, after the inventory is lowered', async () => {
     const actual = await vi.importActual<typeof import('@origintrail-official/dkg-marketplace')>('@origintrail-official/dkg-marketplace');
     await writeInventoryV6();

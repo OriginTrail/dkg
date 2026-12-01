@@ -295,20 +295,23 @@ export async function prepareRollbackStores(
     io.log(`Dropped ${dropped} read-graph partition graph(s) for ${target}; read graphs are rebuilt from the stored data.`);
   }
   if (buyerLedger.step === 'hand back') {
-    const stopForHandBack = (lines: readonly string[]): null => {
+    const stopForHandBack = (lines: readonly string[], until: string): null => {
       prepared.release();
       for (const line of lines) io.error(line);
-      io.error(`The version was not switched. Run "dkg rollback" again once the marketplace buyer's files can be written, `
-        + `or "dkg start" to start ${currentVersion} again.`);
+      io.error(`The version was not switched. Run "dkg rollback" again ${until}, or "dkg start" to start ${currentVersion} again.`);
       return null;
     };
     let handedBack: BuyerLedgerHandBack;
     try {
       handedBack = await (await marketplace()).handBackBuyerLedger(buyerLedger.dir);
     } catch (error) {
-      return stopForHandBack([`Rollback stopped: the marketplace buyer's ledger could not be handed back: ${messageOf(error)}.`]);
+      return stopForHandBack([`Rollback stopped: the marketplace buyer's ledger could not be handed back: ${messageOf(error)}.`],
+        'once the marketplace buyer\'s files can be written');
     }
-    if (handedBack.outcome === 'refused') return stopForHandBack(buyerLedgerRefusalLines(handedBack, target));
+    // Planned ready once the node stopped, yet refused: the journals were written since.
+    if (handedBack.outcome === 'refused') {
+      return stopForHandBack(buyerLedgerRefusalLines(handedBack, target), 'once the files are moved aside as above');
+    }
     if (handedBack.outcome === 'handed-back') {
       io.log(`Handed the marketplace buyer's ledger back to the journals ${target} reads: ${handedBack.keys} access key(s), `
         + `${handedBack.nonceCounters} nonce counter(s), ${handedBack.calls} call(s) not made final and ${handedBack.finals} `
