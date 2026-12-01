@@ -81,9 +81,10 @@ it('starts no program once the seller stopped waiting, however long the Graph Co
   const definition = await backend.describe() as GraphOperationDefinition;
   const execute = vi.spyOn(f.target.runtime!.typescript!, 'execute');
   const controller = new AbortController();
-  // The Graph Computer's own admission reads who may read the graph: the seller stops waiting while it does.
-  const canRead = f.agent.canReadContextGraph.bind(f.agent);
-  vi.spyOn(f.agent, 'canReadContextGraph').mockImplementation(async (...args: Parameters<typeof canRead>) => {
+  // The Graph Computer's own admission reads who may read the graph: the seller stops waiting while it does. The node's
+  // read is a mock: the read itself is its implementation, which the new one calls.
+  const canRead = f.agent.canReadContextGraph.getMockImplementation()!;
+  f.agent.canReadContextGraph.mockImplementation(async (...args: Parameters<typeof canRead>) => {
     controller.abort();
     return canRead(...args);
   });
@@ -100,8 +101,8 @@ it('starts no program once the Graph Computer\'s admission left too little of th
   let ahead = 0;
   const clock = vi.spyOn(Date, 'now').mockImplementation(() => now() + ahead);
   // Its admission reads who may read the graph: 15 s go by meanwhile, which leaves 25 s of the call's 40 for a 30 s program.
-  const canRead = f.agent.canReadContextGraph.bind(f.agent);
-  vi.spyOn(f.agent, 'canReadContextGraph').mockImplementation(async (...args: Parameters<typeof canRead>) => {
+  const canRead = f.agent.canReadContextGraph.getMockImplementation()!;
+  f.agent.canReadContextGraph.mockImplementation(async (...args: Parameters<typeof canRead>) => {
     ahead = 15_000;
     return canRead(...args);
   });
