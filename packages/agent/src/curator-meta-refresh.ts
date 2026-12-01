@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { randomUUID } from 'node:crypto';
 import {
   assertSafeIri,
+  formatSparqlTerm,
   contextGraphDataGraphUri,
   contextGraphMetaGraphUri,
   createOperationContext,
@@ -35,7 +35,7 @@ import { getSyncBackpressureBusyError } from './sync/backpressure.js';
 import { getSyncCheckpointKey, type SyncCheckpointStore } from './sync/checkpoint/state.js';
 import { fetchFreshContextGraphMeta } from './sync/requester/fresh-meta-fetch.js';
 import { watchCuratorSnapshotForApprovedMember } from './internal/context-graph-authority/approved-member-metadata-pending.js';
-import { insertWithOversizeGuard, type OversizeDrop } from './sync/oversize-filter.js';
+import { filterOversizedSyncQuads, type OversizeDrop } from './sync/oversize-filter.js';
 import type {
   SyncPageFetchOptions,
   SyncPageResult,
@@ -555,12 +555,11 @@ async function fetchAuthoritativeMetaSnapshot(
 function replaceCuratorMetaProjectionSparql(
   contextGraphId: string,
   metaGraph: string,
-  stagingGraph: string,
+  freshRows: string,
 ): string {
   const contextGraphUri = assertSafeIri(contextGraphDataGraphUri(contextGraphId));
   const delegationPrefix = `did:dkg:agent-delegation:${contextGraphId}:`;
   assertSafeIri(metaGraph);
-  assertSafeIri(stagingGraph);
   return `DELETE {
     GRAPH <${metaGraph}> { ?staleSubject ?stalePredicate ?staleObject . }
   }
@@ -578,24 +577,27 @@ function replaceCuratorMetaProjectionSparql(
           ) ||
           STRSTARTS(STR(?staleSubject), ${JSON.stringify(delegationPrefix)})
         )
+        FILTER NOT EXISTS {
+          ${freshRows}
+          FILTER(sameTerm(?freshSubject, ?staleSubject) && sameTerm(?freshPredicate, ?stalePredicate) && sameTerm(?freshObject, ?staleObject))
+        }
       }
     }
     UNION
     {
-      GRAPH <${stagingGraph}> { ?freshSubject ?freshPredicate ?freshObject . }
+      ${freshRows}
     }
   }`;
 }
 
 /**
  * Install the root definition and its delegations in one selective transaction.
- * Staging cannot change authority; an activation refusal leaves it unchanged.
+ * The replacement stays in memory until activation: no caller-visible scratch graph.
  */
 async function atomicallyReplaceCuratorMetaSnapshot(
   agent: CuratorMetaRefreshAgent,
   contextGraphId: string,
   authoritative: AuthoritativeMetaSnapshot,
-  ctx: OperationContext,
 ): Promise<boolean> {
   if (!supportsAtomicSparqlModify(agent.store)) {
     throw new Error('Triple store does not declare atomic curator metadata replacement');
@@ -623,56 +625,31 @@ async function atomicallyReplaceCuratorMetaSnapshot(
     agent.invalidateListContextGraphsCache();
   };
 
-  const stagingGraph = `urn:dkg:curator-meta-refresh:${randomUUID()}`;
+  const filtered = filterOversizedSyncQuads(snapshot);
+  if (filtered.dropped.length) {
+    agent.oversizeTombstoneLog.record(filtered.dropped, 'curator-meta-refresh');
+    throw new Error('Refusing partial curator metadata replacement: snapshot contains oversized literals');
+  }
+  // VALUES stays inside the one atomic MODIFY request. Independently committed
+  // scratch graphs can leak unpublished authority through unscoped queries.
+  const freshRows = `VALUES (?freshSubject ?freshPredicate ?freshObject) { ${snapshot.map(quad => (
+    `(${formatSparqlTerm(quad.subject, { position: 'subject' })} ${formatSparqlTerm(quad.predicate, { position: 'predicate' })} ${formatSparqlTerm(quad.object, { position: 'object' })})`
+  )).join('\n')} }`;
+  const update = keepsLocalMemberList
+    ? replaceCuratorMetaDefinitionSparql(contextGraphId, metaGraph, freshRows)
+    : replaceCuratorMetaProjectionSparql(contextGraphId, metaGraph, freshRows);
+  // Preparation performs no writes. Revalidate immediately before activation.
+  if (!(await activationHolds())) return false;
+  invalidateTargetProjections();
   try {
-    const staged = await insertWithOversizeGuard(
-      (kept) => agent.store.insert(
-        kept.map((quad) => ({ ...quad, graph: stagingGraph })),
-        { source: 'agent.metaRefresh.stage' },
-      ),
-      snapshot,
-      { recordDrops: (drops, seam) => agent.oversizeTombstoneLog.record(drops, seam) },
-      'curator-meta-refresh',
-    );
-    if (staged.length !== snapshot.length) {
-      throw new Error(
-        `Refusing partial curator metadata replacement: staged ${staged.length}/${snapshot.length} triples`,
-      );
-    }
-    // Staged rows sit in a scratch graph until the update below activates the
-    // whole projection at once, so the acceptance is asked right before it.
-    if (!(await activationHolds())) return false;
-
-    // A decorated store can commit its inner UPDATE and then throw while
-    // appending a changelog marker. Invalidate before and after the attempt so
-    // no authorization read can retain the previous ACL across that window.
-    invalidateTargetProjections();
-    let replaced = false;
-    try {
-      replaced = await tryUpdateWithTouchedGraphs(
-        agent.store,
-        keepsLocalMemberList
-          ? replaceCuratorMetaDefinitionSparql(contextGraphId, metaGraph, stagingGraph)
-          : replaceCuratorMetaProjectionSparql(contextGraphId, metaGraph, stagingGraph),
-        [metaGraph],
-        { source: 'agent.metaRefresh.replace', writtenGraphs: [metaGraph] },
-      );
-    } finally {
-      invalidateTargetProjections();
-    }
-    if (!replaced) {
+    if (!(await tryUpdateWithTouchedGraphs(agent.store, update, [metaGraph],
+      { source: 'agent.metaRefresh.replace', writtenGraphs: [metaGraph] }))) {
       throw new Error('Triple store does not support atomic curator metadata replacement');
     }
     return true;
   } finally {
-    try {
-      await agent.store.dropGraph(stagingGraph, { source: 'agent.metaRefresh.cleanup' });
-    } catch (cleanupError) {
-      agent.log.warn(
-        ctx,
-        `Failed to clean curator metadata staging graph: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`,
-      );
-    }
+    // A decorated store can commit and then throw while appending its changelog.
+    invalidateTargetProjections();
   }
 }
 
@@ -717,7 +694,7 @@ async function executeCuratorMetaRefresh(
         + `its registration conflicts with owned slot ${agent.subscribedContextGraphs?.get(contextGraphId)?.onChainId}`);
       return false;
     }
-    if (!(await atomicallyReplaceCuratorMetaSnapshot(agent, contextGraphId, snapshot, ctx))) {
+    if (!(await atomicallyReplaceCuratorMetaSnapshot(agent, contextGraphId, snapshot))) {
       if (!preservesCuratorRegistrationBinding(agent, contextGraphId, snapshot.quads)) {
         noteCuratorRegistrationRefusal(agent, contextGraphId, curatorPeerId, refresh);
       }

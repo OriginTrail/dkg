@@ -100,20 +100,17 @@ export async function readLocalMemberListRootRows(
 }
 
 /**
- * Replace the definition in a graph's root `_meta` with the staged one and keep
+ * Replace the definition in a graph's root `_meta` with the supplied VALUES and keep
  * the member list this node holds: the root's member-list rows and the
- * delegations are not touched. A row the staged definition repeats stays in
- * place instead of being deleted and inserted again, so the result does not
- * depend on the order in which a store applies the two halves.
+ * delegations are not touched. DELETE and INSERT execute in one atomic MODIFY.
  */
 export function replaceCuratorMetaDefinitionSparql(
   contextGraphId: string,
   metaGraph: string,
-  stagingGraph: string,
+  freshRows: string,
 ): string {
   const root = assertSafeIri(contextGraphDataGraphUri(contextGraphId));
   assertSafeIri(metaGraph);
-  assertSafeIri(stagingGraph);
   const memberList = MEMBER_LIST_ROOT_PREDICATES.map((predicate) => `<${assertSafeIri(predicate)}>`).join(', ');
   return `DELETE {
     GRAPH <${metaGraph}> { <${root}> ?stalePredicate ?staleObject . }
@@ -126,12 +123,15 @@ export function replaceCuratorMetaDefinitionSparql(
       GRAPH <${metaGraph}> {
         <${root}> ?stalePredicate ?staleObject .
         FILTER (?stalePredicate NOT IN (${memberList}))
-        FILTER NOT EXISTS { GRAPH <${stagingGraph}> { <${root}> ?stalePredicate ?staleObject . } }
+        FILTER NOT EXISTS {
+          ${freshRows}
+          FILTER(sameTerm(?freshSubject, <${root}>) && sameTerm(?freshPredicate, ?stalePredicate) && sameTerm(?freshObject, ?staleObject))
+        }
       }
     }
     UNION
     {
-      GRAPH <${stagingGraph}> { ?freshSubject ?freshPredicate ?freshObject . }
+      ${freshRows}
     }
   }`;
 }
