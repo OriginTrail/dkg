@@ -5,7 +5,8 @@
  * not who runs it or may call it), and its backend against a stubbed Graph
  * Computer: what it describes, a call run as the node's identity under an
  * invocation id from the request digest, and a repeat answered from the
- * execution record, running nothing.
+ * execution record, running nothing. A program's own failure is the paid fixed
+ * answer, and its repeat gets it again; any other failure is passed on.
  */
 import { createHash } from 'node:crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -17,6 +18,7 @@ import {
   CALL_LIMITS,
   CallAnswerGone,
   CallRefused,
+  OPERATION_FAILED,
   callServiceIdOf,
   grantsDigestOf,
   isCanonicalDefinition,
@@ -26,6 +28,7 @@ import {
 import { SemanticProgramError, type ConfiguredSemanticRuntimeService } from '../src/semantic-runtime.js';
 import { programBindingDigest } from '../src/semantic-runtime-program-bindings.js';
 import { createSemanticQueryPin } from '../src/semantic-runtime-query-pins.js';
+import { hashParts } from '../src/semantic-runtime-values.js';
 import { gateOperation, graphOperationBackend, invocationIdOf, serviceIdOf, type OperationTerms } from '../src/daemon/marketplace-operations.js';
 
 const invoke = vi.hoisted(() => vi.fn());
@@ -43,7 +46,7 @@ vi.mock('../src/semantic-runtime-program-source.js', () => ({
 }));
 /** The stubbed Graph Computer's execution records: each execution's status, and its journal's receipt. */
 const records = vi.hoisted(() => ({
-  executions: new Map<string, { status: string }>(),
+  executions: new Map<string, { status: string; partitionId: string }>(),
   receipts: new Map<string, { contextGraphId: string; outputs: string[] }>(),
 }));
 vi.mock('@origintrail-official/dkg-semantic-runtime', async (importOriginal) => ({
@@ -298,11 +301,15 @@ describe("an operation's backend", () => {
   const backendOf = (node = nodeWith()) =>
     graphOperationBackend(node, TERMS, { runtime: () => runtime, config: () => config as never }, (m) => logs.push(m));
 
-  /** A served call's execution record, as the Graph Computer keeps it: its journal's receipt, and its execution completed. */
-  function record(invocationId: string, outputs: string[], over: { graph?: string; completed?: boolean } = {}) {
+  /**
+   * A served call's execution record, as the Graph Computer keeps it: its execution, of its graph, and its journal's
+   * receipt once it completed.
+   */
+  function record(invocationId: string, outputs: string[], over: { graph?: string; status?: 'completed' | 'active' | 'failed' } = {}) {
     const executionIri = `urn:sr:execution:${invocationId}`;
-    records.executions.set(executionIri, { status: over.completed === false ? 'active' : 'completed' });
-    records.receipts.set(executionIri, { contextGraphId: over.graph ?? CG, outputs });
+    const status = over.status ?? 'completed';
+    records.executions.set(executionIri, { status, partitionId: hashParts([over.graph ?? CG]) });
+    if (status === 'completed') records.receipts.set(executionIri, { contextGraphId: over.graph ?? CG, outputs });
   }
 
   beforeEach(() => {
@@ -460,18 +467,25 @@ describe("an operation's backend", () => {
     await expect(backendOf().run(definition, [], limits(), { requestDigest: DIGEST, repeat: true })).rejects.toThrow(/off/);
   });
 
-  it('refuses as asked what the program fails on, saying nothing of how, and passes other failures on', async () => {
+  it('answers that the program itself failed, saying nothing of how; refuses inputs it does not take; passes other failures on', async () => {
     const definition = await described();
     const run = () => backendOf().run(definition, ['x'], limits(), { requestDigest: DIGEST, repeat: false });
-    invoke.mockRejectedValue(new SemanticProgramError('TYPESCRIPT_EXECUTION_FAILED', 'private row: 42', 422));
+    const own = Object.assign(new SemanticProgramError('TYPESCRIPT_EXECUTION_FAILED', 'private row: 42', 422), { programFailed: true });
+    invoke.mockRejectedValue(own);
+    expect(await run()).toBe(OPERATION_FAILED);
+    // Its host's failure, or a call's: the seller's, refused to retry.
+    for (const failure of [
+      new SemanticProgramError('TYPESCRIPT_EXECUTION_FAILED', 'TYPESCRIPT_EXECUTION_CAPACITY', 422),
+      new SemanticProgramError('PROGRAM_BINDING_CHANGED', 'changed', 409),
+      new Error('the store is down'),
+    ]) {
+      invoke.mockRejectedValue(failure);
+      await expect(run()).rejects.toBe(failure);
+    }
+    invoke.mockRejectedValue(new SemanticProgramError('INVALID_PROGRAM_INPUTS', 'inputs', 400));
     const refused = await run().catch((err: unknown) => err);
     expect(refused).toBeInstanceOf(CallRefused);
-    expect(refused).toMatchObject({ code: 'BadRequest', message: 'the operation failed on these inputs' });
-    invoke.mockRejectedValue(new SemanticProgramError('INVALID_PROGRAM_INPUTS', 'inputs', 400));
-    await expect(run()).rejects.toBeInstanceOf(CallRefused);
-    const changed = new SemanticProgramError('PROGRAM_BINDING_CHANGED', 'changed', 409);
-    invoke.mockRejectedValue(changed);
-    await expect(run()).rejects.toBe(changed);
+    expect(refused).toMatchObject({ code: 'BadRequest', message: 'the inputs are not a bounded JSON array' });
   });
 
   it('answers a repeat from the call\'s execution record, and runs nothing', async () => {
@@ -481,10 +495,18 @@ describe("an operation's backend", () => {
     expect(invoke).not.toHaveBeenCalled();
   });
 
+  it('answers a repeat of a call whose program failed with the same fixed answer, from its failed execution, and runs nothing', async () => {
+    const definition = await described();
+    record(invocationIdOf(DIGEST), [], { status: 'failed' });
+    expect(await backendOf().run(definition, ['x'], limits(), { requestDigest: DIGEST, repeat: true })).toBe(OPERATION_FAILED);
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
   it.each([
     ['there is none', () => undefined],
-    ['its execution did not complete', () => record(invocationIdOf(DIGEST), ['{}'], { completed: false })],
+    ['its execution did not complete', () => record(invocationIdOf(DIGEST), ['{}'], { status: 'active' })],
     ['it is of another graph', () => record(invocationIdOf(DIGEST), ['{}'], { graph: 'cg-other' })],
+    ['its execution failed in another graph', () => record(invocationIdOf(DIGEST), [], { status: 'failed', graph: 'cg-other' })],
   ])('says a repeat\'s answer is gone when its record %s', async (_why, setUpRecord) => {
     const definition: CallDefinition = await described();
     setUpRecord();

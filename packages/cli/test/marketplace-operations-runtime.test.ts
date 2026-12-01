@@ -4,10 +4,11 @@
  * compiler, its TypeScript runtime and its journals): described as the gate
  * passes it, run once for a call, the same call again answered as the same
  * execution, and its repeat after the node restarts answered from the
- * execution record without running the program again.
+ * execution record without running the program again. A program that fails
+ * on a call is answered with the paid fixed answer, and so is its repeat.
  */
 import { afterEach, expect, it, vi } from 'vitest';
-import { CallAnswerGone, callServiceIdOf, type GraphOperationDefinition } from '@origintrail-official/dkg-marketplace';
+import { CallAnswerGone, OPERATION_FAILED, callServiceIdOf, type GraphOperationDefinition } from '@origintrail-official/dkg-marketplace';
 import { cleanupRuntimeFixtures, graph, owner, restartNode, toolFixture } from './_helpers/semantic-runtime-api-fixture.js';
 import { graphOperationBackend, invocationIdOf } from '../src/daemon/marketplace-operations.js';
 
@@ -17,10 +18,10 @@ afterEach(cleanupRuntimeFixtures);
 const limits = () => ({ timeoutMs: 40_000, maxRows: 1_000, maxResultBytes: 1024 * 1024, signal: new AbortController().signal });
 const INPUTS = ['urn:example:line:A', { atMost: 3 }];
 
-it('runs an approved operation once per call, and answers a repeat after a restart from its record', async () => {
-  const f = await toolFixture('export function run(line, options) { return { line, atMost: options.atMost }; }', { graphId: graph }, []);
+/** An approved operation of `source`, of a public graph, run as the node's own identity: its backend, and what it logs. */
+async function sold(source: string) {
+  const f = await toolFixture(source, { graphId: graph }, []);
   await f.approve({ allowedCallers: [owner] });
-  // The node's own identity, of a public graph.
   Object.assign(f.agent, {
     getLocalAgentMode: (address: string) => (address.toLowerCase() === owner.toLowerCase() ? 'custodial' : undefined),
     getContextGraphOnChainPolicy: async () => ({ accessPolicy: 0 }),
@@ -30,7 +31,11 @@ it('runs an approved operation once per call, and answers a repeat after a resta
   const logs: string[] = [];
   const terms = { contextGraphId: graph, operationIri: f.operation.operationIri, invokeAs: owner, timeoutMs: 40_000 };
   const backend = graphOperationBackend(f.agent, terms, { runtime: () => f.target.runtime, config: () => f.target.config.semanticRuntime }, (m) => logs.push(m));
+  return { f, backend, logs };
+}
 
+it('runs an approved operation once per call, and answers a repeat after a restart from its record', async () => {
+  const { f, backend, logs } = await sold('export function run(line, options) { return { line, atMost: options.atMost }; }');
   const compile = vi.spyOn(f.target.runtime!.typescript!, 'compile');
   const definition = await backend.describe() as GraphOperationDefinition;
   expect(logs).toEqual([]);
@@ -56,4 +61,14 @@ it('runs an approved operation once per call, and answers a repeat after a resta
   expect(await backend.run(definition, INPUTS, limits(), { ...call, repeat: true })).toEqual(outputs);
   await expect(backend.run(definition, INPUTS, limits(), { requestDigest: `0x${'cd'.repeat(32)}`, repeat: true })).rejects.toBeInstanceOf(CallAnswerGone);
   expect(executeAfter).not.toHaveBeenCalled();
+});
+
+it('answers a call its program fails on with the paid fixed answer, and its repeat after a restart with the same', async () => {
+  const { f, backend } = await sold('export function run(line) { throw new Error(`no such line: ${line}`); }');
+  const definition = await backend.describe() as GraphOperationDefinition;
+  const call = { requestDigest: `0x${'ef'.repeat(32)}`, repeat: false };
+  expect(await backend.run(definition, INPUTS, limits(), call)).toBe(OPERATION_FAILED);
+  expect(f.target.runtime!.store.execution(`urn:sr:execution:${invocationIdOf(call.requestDigest)}`)?.status).toBe('failed');
+  await restartNode(f.target);
+  expect(await backend.run(definition, INPUTS, limits(), { ...call, repeat: true })).toBe(OPERATION_FAILED);
 });

@@ -3,7 +3,7 @@ import { recoverTerminalExecutionReceipt } from './semantic-runtime-terminal-rec
 import { createHash } from 'node:crypto';
 import type { DKGAgent } from '@origintrail-official/dkg-agent';
 import { canonicalizeJson, type CanonicalJsonValue } from '@origintrail-official/dkg-core';
-import { ProgramTraceRecorder, readProgramTrace, hashCanonicalPlan, type SemanticRuntimeConfig, type SemanticProgramBinding } from '@origintrail-official/dkg-semantic-runtime';
+import { ProgramTraceRecorder, TypeScriptProgramFailure, readProgramTrace, hashCanonicalPlan, type SemanticRuntimeConfig, type SemanticProgramBinding } from '@origintrail-official/dkg-semantic-runtime';
 import { canonicalProgramInputs } from './semantic-runtime-bound-invocation.js';
 import { typeScriptInvocationIdentity } from './semantic-runtime-typescript-identity.js';
 import { assertExecutionCapabilityAuthorized } from './semantic-runtime-invocation-policy.js';
@@ -70,6 +70,18 @@ export async function resolveTypeScriptTools(agent: DKGAgent, runtime: Configure
       executingNode: resolved.operatorIri,
       selectedPolicy: { iri: resolved.policyIri, version: resolved.policyVersion, hash: `sha256:${resolved.policyHashHex}` },
       requiredTools: resolved.tools, previousExecutions: [], executable: true } };
+}
+
+/**
+ * A TypeScript run's failure as the Graph Computer reports it: its own error as it was, an effect it cannot vouch
+ * for, or `TYPESCRIPT_EXECUTION_FAILED`, marked `programFailed` when its host says the Program itself failed.
+ */
+export function typeScriptRunFailure(error: unknown, uncertainEffect?: SemanticProgramError): SemanticProgramError {
+  if (error instanceof SemanticProgramError) return error;
+  if (uncertainEffect) return uncertainEffect;
+  const failure = new SemanticProgramError('TYPESCRIPT_EXECUTION_FAILED', safeMessage(error), 422);
+  if (error instanceof TypeScriptProgramFailure) failure.programFailed = true;
+  return failure;
 }
 
 export async function validateTypeScriptProgram(agent: DKGAgent, runtime: ConfiguredSemanticRuntimeService,
@@ -256,8 +268,7 @@ export async function invokeTypeScriptProgram(agent: DKGAgent, runtime: Configur
       return { ...(mayReadTrace ? { trace: trace.trace } : {}), invocationId, executionIri, executionLayer: layer, ...(persistence.ual ? { executionUal: persistence.ual } : {}), outputs: [output], persisted: true };
     } catch (error) {
       trace.finish(error);
-      const failure = error instanceof SemanticProgramError ? error : budget.uncertainEffect
-        ?? new SemanticProgramError('TYPESCRIPT_EXECUTION_FAILED', safeMessage(error), 422);
+      const failure = typeScriptRunFailure(error, budget.uncertainEffect);
       // A revoked grant must not leak earlier successful reads through diagnostics.
       failure.trace = undefined;
       try { await check(); if (mayReadTrace) failure.trace = trace.trace; }

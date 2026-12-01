@@ -78,6 +78,12 @@ export interface SemanticProgramForkResult {
 }
 
 export class SemanticProgramError extends Error {
+  /**
+   * Whether the Program itself failed (`TYPESCRIPT_EXECUTION_FAILED` only): its host says so, when it threw, broke
+   * its bounds or ran out of its time, with no call it made failing in its run. Otherwise its host's or a call's.
+   */
+  programFailed?: boolean;
+
   constructor(
     public readonly code: string,
     message: string,

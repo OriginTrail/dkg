@@ -36,6 +36,13 @@
  *   Computer answers from its record and never runs twice. A repeat whose
  *   answer the seller no longer keeps, as after a restart, is answered from
  *   that record, and nothing runs.
+ * - **A failure.** When the program itself fails on the call (its host says
+ *   so: it threw, broke its bounds or ran out of its time, with no call it
+ *   made failing in its run), the answer is the fixed `OPERATION_FAILED`,
+ *   paid as any other since the program ran, and nothing of how it failed is
+ *   passed on. A repeat gets it again from the execution's failed status.
+ *   Any other failure is the seller's: the call is refused, to retry, and
+ *   nothing is signed.
  */
 import { ethers } from 'ethers';
 import type { DKGAgent } from '@origintrail-official/dkg-agent';
@@ -45,12 +52,14 @@ import {
   CALL_LIMITS,
   CallAnswerGone,
   CallRefused,
+  OPERATION_FAILED,
   callServiceIdOf,
   graphOperationServiceIdOf,
   grantsDigestOf,
   type CallBackend,
   type OperationChild,
   type OperationGrants,
+  type OperationOutput,
 } from '@origintrail-official/dkg-marketplace';
 import { SemanticProgramError, invokeBoundSemanticProgram, type ConfiguredSemanticRuntimeService } from '../semantic-runtime.js';
 import { programBindingDigest } from '../semantic-runtime-program-bindings.js';
@@ -58,6 +67,7 @@ import { findSavedQuery } from '../semantic-runtime-query-adapter.js';
 import { assertSemanticQueryDefinition } from '../semantic-runtime-query-pins.js';
 import { validateTypeScriptProgram } from '../semantic-runtime-typescript-execution.js';
 import type { StoredSemanticProgram } from '../semantic-runtime-types.js';
+import { hashParts } from '../semantic-runtime-values.js';
 import { graphSellable } from './marketplace-calls.js';
 import { readContextGraphQueryCatalogBindings } from './query-catalog-service.js';
 
@@ -84,8 +94,6 @@ export interface GatedOperation {
 
 /** Child operations nest at most this deep, as the Graph Computer runs them. */
 const MAX_DEPTH = 8;
-/** The Graph Computer's refusals of a call's inputs: its program failed on them, or they are not a bounded JSON array. */
-const REFUSED_INPUTS: ReadonlySet<string> = new Set(['TYPESCRIPT_EXECUTION_FAILED', 'INVALID_PROGRAM_INPUTS']);
 /** The compiler's failures that are the program's own; any other (busy, stopped, out of time) is read again next tick. */
 const DOES_NOT_COMPILE = /^TYPESCRIPT_(?:COMPILATION_FAILED|SOURCE_TOO_LARGE)\b/;
 
@@ -219,11 +227,16 @@ export function invocationIdOf(requestDigest: string): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-/** A served call's outputs, from its execution record; `CallAnswerGone` when the record holds none. */
-function recordedOutputs(runtime: ConfiguredSemanticRuntimeService, contextGraphId: string, invocationId: string): string[] {
+/**
+ * A served call's answer, from its execution record: its outputs, or `OPERATION_FAILED` when it failed, since only a
+ * served call is repeated, and one served whose execution failed was paid as that answer. `CallAnswerGone` when the
+ * record holds neither, or is of another graph.
+ */
+function recordedAnswer(runtime: ConfiguredSemanticRuntimeService, contextGraphId: string, invocationId: string): OperationOutput {
   const executionIri = `urn:sr:execution:${invocationId}`;
-  const completed = runtime.store.execution(executionIri)?.status === 'completed';
-  const receipt = completed ? new ExecutionReceiptJournal(runtime.store, executionIri).terminal : undefined;
+  const execution = runtime.store.execution(executionIri);
+  if (execution?.status === 'failed' && execution.partitionId === hashParts([contextGraphId])) return OPERATION_FAILED;
+  const receipt = execution?.status === 'completed' ? new ExecutionReceiptJournal(runtime.store, executionIri).terminal : undefined;
   if (!receipt || receipt.contextGraphId !== contextGraphId) throw new CallAnswerGone('the call\'s execution record is gone');
   return receipt.outputs;
 }
@@ -262,7 +275,7 @@ export function graphOperationBackend(node: DKGAgent, terms: OperationTerms, gra
       const [runtime, config] = [graphComputer.runtime(), graphComputer.config()];
       if (!runtime || !config) throw new Error('the Graph Computer is off');
       const invocationId = invocationIdOf(call.requestDigest);
-      if (call.repeat) return recordedOutputs(runtime, terms.contextGraphId, invocationId);
+      if (call.repeat) return recordedAnswer(runtime, terms.contextGraphId, invocationId);
       // The approval as it is now, if it still runs what was sold: whatever else changed in it, the call runs that.
       const gated = gateOperation(node, config.programBindings ?? [], terms);
       if ('refused' in gated || serviceIdOf(gated, terms) !== callServiceIdOf(definition)) throw new Error('its approval no longer runs what was sold');
@@ -273,7 +286,10 @@ export function graphOperationBackend(node: DKGAgent, terms: OperationTerms, gra
         });
         return result.outputs ?? [];
       } catch (err) {
-        if (err instanceof SemanticProgramError && REFUSED_INPUTS.has(err.code)) throw new CallRefused('BadRequest', 'the operation failed on these inputs');
+        if (!(err instanceof SemanticProgramError)) throw err;
+        // The program itself failed on the call: it ran, so the answer is paid, the same each time, and says nothing of how.
+        if (err.programFailed) return OPERATION_FAILED;
+        if (err.code === 'INVALID_PROGRAM_INPUTS') throw new CallRefused('BadRequest', 'the inputs are not a bounded JSON array');
         throw err;
       }
     },
