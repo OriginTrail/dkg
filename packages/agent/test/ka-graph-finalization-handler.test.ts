@@ -48,6 +48,7 @@ import {
   reportUnmatchedGraphScopedSwmHead,
 } from '../src/finalization-verified-memory-copy.js';
 import { resolveConfirmedGraphScopedVm } from '../src/confirmed-graph-scoped-vm-resolver.js';
+import * as confirmedVm from '../src/confirmed-graph-scoped-vm-resolver.js';
 import { verifyExactGraphContent } from '../src/exact-graph-content-verifier.js';
 import {
   openSqliteFinalizationRecoveryStore,
@@ -3892,6 +3893,46 @@ describe('graph-scoped finalization handler', () => {
         throw error;
       }
     }
+
+    it('reads the confirmed VM content once per receiptless replay, then freshly for reconciliation', async () => {
+      const directory = await mkdtemp(join(tmpdir(), 'dkg-finalization-one-vm-read-'));
+      let inbox: SqliteFinalizationRecoveryStore | undefined;
+      try {
+        const { message } = await holdReceiptlessVmCopyOnly();
+        inbox = await openSqliteFinalizationRecoveryStore(directory);
+        const recoveryHandler = new FinalizationHandler(store, recoveryChain(message), recoveryOptions(inbox));
+        await recoveryHandler.handleFinalizationMessage(encodeFinalizationMessage(message), CG, '12D3KooWPublisher');
+        const resolve = vi.spyOn(confirmedVm, 'resolveConfirmedGraphScopedVm');
+        try {
+          await expect(recoveryHandler.handleExactChainReconciledKC(graphReconcileInput(message),
+            createOperationContext('system'))).resolves.toBe('already-confirmed');
+          // One replay observation shared by receipt recovery, head-miss logging and supersession,
+          // plus the independent chain reconciliation's fresh content check after replay closes.
+          expect(resolve).toHaveBeenCalledTimes(2);
+          expect(resolve.mock.calls.filter(([, input]) => input.assertionVersion === 1n)).toHaveLength(1);
+          expect(await inbox.list()).toMatchObject([{ state: 'SUPERSEDED' }]);
+        } finally { resolve.mockRestore(); }
+      } finally { await closeInbox(inbox); await rm(directory, { recursive: true, force: true }); }
+    });
+
+    it('does not reuse an absent VM observation on a later replay of the same inbox entry', async () => {
+      const directory = await mkdtemp(join(tmpdir(), 'dkg-finalization-fresh-vm-retry-'));
+      let inbox: SqliteFinalizationRecoveryStore | undefined;
+      try {
+        const { message, vmGraph } = await holdReceiptlessVmCopyOnly();
+        const content = await store.query(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${vmGraph}> { ?s ?p ?o } }`);
+        if (content.type !== 'quads') throw new Error('expected VM content');
+        await store.dropGraph(vmGraph);
+        inbox = await openSqliteFinalizationRecoveryStore(directory);
+        const recoveryHandler = new FinalizationHandler(store, recoveryChain(message), recoveryOptions(inbox));
+        await recoveryHandler.handleFinalizationMessage(encodeFinalizationMessage(message), CG, '12D3KooWPublisher');
+        await recoveryHandler.handleExactChainReconciledKC(graphReconcileInput(message), createOperationContext('system'));
+        expect(await inbox.list()).toMatchObject([{ state: 'RECEIVED' }]);
+        await store.insert(content.quads.map(quad => ({ ...quad, graph: vmGraph })));
+        await recoveryHandler.handleExactChainReconciledKC(graphReconcileInput(message), createOperationContext('system'));
+        expect(await inbox.list()).toMatchObject([{ state: 'SUPERSEDED' }]);
+      } finally { await closeInbox(inbox); await rm(directory, { recursive: true, force: true }); }
+    });
 
     it('closes the entry at once when reconciliation already holds the exact assertion in VM', async () => {
       const directory = await mkdtemp(join(tmpdir(), 'dkg-finalization-vm-held-'));

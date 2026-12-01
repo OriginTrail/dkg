@@ -1,3 +1,5 @@
+import type { FinalizationReplayContext } from '../src/finalization-recovery-materializer.js';
+import { ethers } from 'ethers';
 import { describe, expect, it, vi } from 'vitest';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -119,6 +121,12 @@ function materializer(
   options: { prepared?: Prepared; apply?: 'applied' | 'deferred' } = {},
 ) {
   return {
+    forReplay({ replay, input: { candidate } }: FinalizationReplayContext) {
+      return { prepare: this.prepare, recoverVerifiedEvidence: this.recoverVerifiedEvidence,
+        findExactVerifiedMemoryCopy: () => this.findExactVerifiedMemoryCopy({
+          contextGraphId: replay.contextGraphId, candidate, merkleRoot: ethers.getBytes(replay.merkleRoot),
+        }) };
+    },
     prepare: vi.fn(async (): Promise<Prepared | undefined> => options.prepared),
     apply: async () => options.apply ?? 'applied',
     recoverVerifiedEvidence: async () => undefined,
@@ -351,8 +359,6 @@ describe('supersedeEntryHeldInVerifiedMemory', () => {
   function input(overrides: Partial<Parameters<typeof supersedeEntryHeldInVerifiedMemory>[0]> = {}) {
     return {
       entry: entry(),
-      candidate: liveInput().candidate,
-      merkleRoot: ROOT_HEX,
       failureCode: 'workspace-unavailable' as FinalizationRecoveryFailureCode | undefined,
       materializer: {
         findExactVerifiedMemoryCopy: vi.fn(async (): Promise<ExactVerifiedMemoryCopy | undefined> => 'receiptless'),

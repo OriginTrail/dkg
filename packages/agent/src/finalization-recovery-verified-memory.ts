@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { ethers } from 'ethers';
 import type { ParsedGraphScopedFinalization } from './finalization-graph-envelope.js';
 import type {
   FinalizationRecoveryEntry,
@@ -27,15 +26,10 @@ export const VERIFIED_MEMORY_SUPERSESSION_REASON =
 
 export interface VerifiedMemorySupersessionInput {
   readonly entry: FinalizationRecoveryEntry;
-  readonly candidate: ParsedGraphScopedFinalization;
-  /** The chain-current root that replay matched the entry against. */
-  readonly merkleRoot: string;
   /** Why the materialization replay just attempted was deferred; undefined when it was not. */
   readonly failureCode: FinalizationRecoveryFailureCode | undefined;
   readonly materializer: {
-    findExactVerifiedMemoryCopy(
-      query: ExactVerifiedMemoryCopyQuery,
-    ): Promise<ExactVerifiedMemoryCopy | undefined>;
+    findExactVerifiedMemoryCopy(): Promise<ExactVerifiedMemoryCopy | undefined>;
   };
   /** Compare-and-set of the entry's generation to SUPERSEDED. */
   readonly supersede: (reason: string) => Promise<boolean>;
@@ -69,11 +63,7 @@ export async function supersedeEntryHeldInVerifiedMemory(
   }
   let held: boolean;
   try {
-    held = await input.materializer.findExactVerifiedMemoryCopy({
-      contextGraphId: entry.contextGraphId,
-      candidate: input.candidate,
-      merkleRoot: ethers.getBytes(input.merkleRoot),
-    }) === 'receiptless';
+    held = await input.materializer.findExactVerifiedMemoryCopy() === 'receiptless';
   } catch (error) {
     input.log.info(
       `Finalization recovery could not read Verified Memory for ${entry.ual}; keeping the entry: `

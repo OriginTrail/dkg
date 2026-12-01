@@ -3,7 +3,7 @@
 import type { OperationContext } from '@origintrail-official/dkg-core';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
-import { resolveConfirmedGraphScopedVm } from './confirmed-graph-scoped-vm-resolver.js';
+import { resolveConfirmedGraphScopedVm, type ConfirmedGraphScopedVmResolution } from './confirmed-graph-scoped-vm-resolver.js';
 import type { ParsedGraphScopedFinalization } from './finalization-graph-envelope.js';
 import type {
   ExactVerifiedMemoryCopy,
@@ -21,10 +21,15 @@ function optionalHex(value: Uint8Array | undefined): string | undefined {
  * `merkleRoot`. A copy recorded under another transaction is not that
  * assertion; a copy from the receiptless chain-reconcile lane records none.
  */
-export async function findExactVerifiedMemoryCopy(
+export type ExactVerifiedMemoryResolution =
+  | { kind: 'absent' | 'different' }
+  | { kind: ExactVerifiedMemoryCopy; resolution: Extract<ConfirmedGraphScopedVmResolution, { status: 'verified' }> };
+
+/** The single envelope comparison used by logging, supersession and receipt recovery. */
+export async function resolveExactVerifiedMemoryCopy(
   store: TripleStore,
   query: ExactVerifiedMemoryCopyQuery,
-): Promise<ExactVerifiedMemoryCopy | undefined> {
+): Promise<ExactVerifiedMemoryResolution> {
   const { candidate } = query;
   const subGraphName = candidate.msg.subGraphName || undefined;
   const resolution = await resolveConfirmedGraphScopedVm(store, {
@@ -36,18 +41,36 @@ export async function findExactVerifiedMemoryCopy(
     batchId: candidate.batchId,
     ...(subGraphName ? { subGraphName } : {}),
   });
-  if (resolution.status !== 'verified') return undefined;
+  if (resolution.status !== 'verified') return { kind: resolution.status === 'absent' ? 'absent' : 'different' };
   const { envelope } = resolution;
   if (
     envelope.publicTripleCount !== candidate.publicTripleCount
     || envelope.privateTripleCount !== candidate.privateTripleCount
     || optionalHex(envelope.privateMerkleRoot) !== optionalHex(candidate.privateMerkleRoot)
-  ) return undefined;
-  if (envelope.transactionHash === undefined) return 'receiptless';
+  ) return { kind: 'different' };
+  if (envelope.transactionHash === undefined) return { kind: 'receiptless', resolution };
   return envelope.transactionHash.toLowerCase() === candidate.msg.txHash.toLowerCase()
-    ? 'receipt-backed'
-    : undefined;
+    ? { kind: 'receipt-backed', resolution }
+    : { kind: 'different' };
 }
+
+export function exactVerifiedMemoryCopyOf(observed: ExactVerifiedMemoryResolution): ExactVerifiedMemoryCopy | undefined {
+  return observed.kind === 'receiptless' || observed.kind === 'receipt-backed' ? observed.kind : undefined;
+}
+
+export async function findExactVerifiedMemoryCopy(
+  store: TripleStore,
+  query: ExactVerifiedMemoryCopyQuery,
+): Promise<ExactVerifiedMemoryCopy | undefined> {
+  return exactVerifiedMemoryCopyOf(await resolveExactVerifiedMemoryCopy(store, query));
+}
+
+/** One lazy read, including a failed read, owned by exactly one replay attempt. */
+export function createVerifiedMemoryReplayObservation(store: TripleStore, query: ExactVerifiedMemoryCopyQuery) {
+  let observed: Promise<ExactVerifiedMemoryResolution> | undefined;
+  return () => observed ??= resolveExactVerifiedMemoryCopy(store, query);
+}
+export type VerifiedMemoryReplayObservation = ReturnType<typeof createVerifiedMemoryReplayObservation>;
 
 interface FinalizationHeadLog {
   info(ctx: OperationContext, message: string): void;
@@ -67,15 +90,14 @@ export async function reportUnmatchedGraphScopedSwmHead(
   ctx: OperationContext,
   contextGraphId: string,
   candidate: ParsedGraphScopedFinalization,
+  observe?: VerifiedMemoryReplayObservation,
 ): Promise<void> {
   const { ual } = candidate.scope;
   let held = false;
   try {
-    held = await findExactVerifiedMemoryCopy(store, {
-      contextGraphId,
-      candidate,
-      merkleRoot: candidate.msg.kcMerkleRoot,
-    }) !== undefined;
+    held = exactVerifiedMemoryCopyOf(await (observe ? observe() : resolveExactVerifiedMemoryCopy(store, {
+      contextGraphId, candidate, merkleRoot: candidate.msg.kcMerkleRoot,
+    }))) !== undefined;
   } catch {
     // The warning below still names the miss.
   }
