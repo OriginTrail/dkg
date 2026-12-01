@@ -9,7 +9,7 @@ import { typeScriptInvocationIdentity } from './semantic-runtime-typescript-iden
 import { assertExecutionCapabilityAuthorized } from './semantic-runtime-invocation-policy.js';
 import { assertChildApprovalsAuthorized } from './semantic-runtime-child-authority.js';
 import { programBindingDigest } from './semantic-runtime-program-bindings.js';
-import { ConfiguredSemanticRuntimeService, SemanticInvocationResult, SemanticProgramError, StoredSemanticProgram, TypeScriptComposition } from './semantic-runtime-types.js';
+import { BoundInvocationTerms, ConfiguredSemanticRuntimeService, SemanticInvocationResult, SemanticProgramError, StoredSemanticProgram, TypeScriptComposition } from './semantic-runtime-types.js';
 import { SR, hashParts, historyIsAtLayer, literalQuad, safeMessage, sameSet, sourceHashOf } from './semantic-runtime-values.js';
 import { assertBoundQueryDefinition, resolveProgramTools } from './semantic-runtime-resolution.js';
 import { loadStoredSemanticProgram } from './semantic-runtime-program-source.js';
@@ -58,12 +58,14 @@ export function assertRequestedToolPermissions(program: StoredSemanticProgram, b
 }
 
 export async function resolveTypeScriptTools(agent: DKGAgent, runtime: ConfiguredSemanticRuntimeService,
-  binding: SemanticProgramBinding, program: StoredSemanticProgram, config: SemanticRuntimeConfig, check: () => Promise<void>) {
+  binding: SemanticProgramBinding, program: StoredSemanticProgram, config: SemanticRuntimeConfig, check: () => Promise<void>,
+  querySemantics?: BoundInvocationTerms['querySemantics']) {
   const digest = programBindingDigest(binding);
   const resolved = await resolveProgramTools({ agent, contextGraphId: binding.contextGraphId, program, config,
     callerAgentAddress: binding.executorAgentAddress, executingAgentAddress: binding.executorAgentAddress,
     executionLayer: binding.executionLayer ?? 'wm', assertAuthorized: check,
-    bound: { binding, digest, assertAuthorized: check }, assetStore: runtime.store, localLlmProvider: runtime.localLlmProvider });
+    bound: { binding, digest, assertAuthorized: check, ...(querySemantics ? { querySemantics } : {}) },
+    assetStore: runtime.store, localLlmProvider: runtime.localLlmProvider });
   if (resolved.tools.some(tool => !tool.effective)) throw new SemanticProgramError('REQUIRED_TOOL_UNAVAILABLE', 'A requested adapter is unavailable', 409);
   return { registry: resolved.registry, policyHashHex: resolved.policyHashHex, continuationPolicy: resolved.continuationPolicy, effectApprovals: resolved.effectApprovals,
     public: { contextGraphId: binding.contextGraphId, programIri: program.programIri, programLayer: program.layer,
@@ -111,7 +113,9 @@ export async function validateTypeScriptProgram(agent: DKGAgent,
 export async function invokeTypeScriptProgram(agent: DKGAgent, runtime: ConfiguredSemanticRuntimeService,
   binding: SemanticProgramBinding, digest: string, invocationId: string, config: SemanticRuntimeConfig,
   caller: string, inputs: unknown[], authorized: () => Promise<void>, parent?: TypeScriptComposition,
-  start: { by?: number; signal?: AbortSignal } = {}): Promise<SemanticInvocationResult> {
+  terms: BoundInvocationTerms = {}): Promise<SemanticInvocationResult> {
+  // A child's saved queries join as its root's caller pinned them, if it did.
+  const querySemantics = parent?.querySemantics ?? terms.querySemantics;
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(invocationId))
     throw new SemanticProgramError('INVALID_INVOCATION_ID', 'invocationId must be a UUID', 400);
   invocationId = invocationId.toLowerCase();
@@ -181,7 +185,7 @@ export async function invokeTypeScriptProgram(agent: DKGAgent, runtime: Configur
       if (previous.graphRevision !== identity) throw new SemanticProgramError('INVOCATION_LAYER_CONFLICT', 'Invocation already has different inputs or authority', 409);
       if (previous.status !== 'completed') {
         if (['active', 'failed'].includes(previous.status)) {
-          resolved = await resolveTypeScriptTools(agent, runtime, binding, program, config, check);
+          resolved = await resolveTypeScriptTools(agent, runtime, binding, program, config, check, querySemantics);
           continuation = resolved.continuationPolicy?.(executionIri) ?? null;
         }
         if (!continuation) {
@@ -199,7 +203,7 @@ export async function invokeTypeScriptProgram(agent: DKGAgent, runtime: Configur
           ...(mayReadTrace ? { trace: readProgramTrace(runtime.store, executionIri) } : {}) };
       }
     }
-    resolved ??= await resolveTypeScriptTools(agent, runtime, binding, program, config, check);
+    resolved ??= await resolveTypeScriptTools(agent, runtime, binding, program, config, check, querySemantics);
     const artifact = await runtime.typescript!.compile(program.source);
     const manifest = new TextEncoder().encode(artifact.manifest), planId = hashCanonicalPlan(manifest);
     runtime.store.registerStrategyArtifact({ artifactHash: planId, strategyId: program.programIri, version: program.version,
@@ -223,7 +227,7 @@ export async function invokeTypeScriptProgram(agent: DKGAgent, runtime: Configur
     const trace = new ProgramTraceRecorder(runtime.store, executionIri);
     try {
       // A caller that waits no longer, or whose time now leaves too little for the run, starts nothing.
-      if (start.signal?.aborted || (start.by !== undefined && Date.now() > start.by))
+      if (terms.signal?.aborted || (terms.startBy !== undefined && Date.now() > terms.startBy))
         throw new SemanticProgramError('PROGRAM_EXECUTION_CANCELLED', 'The caller stopped waiting before the Program started', 409);
       const output = await runtime.typescript!.execute(artifact, inputJson,
         { ...grant, timeoutMs: Math.max(1, Math.min(grant.timeoutMs, budget.deadline - Date.now())) }, async effect => trace.call(
@@ -253,7 +257,8 @@ export async function invokeTypeScriptProgram(agent: DKGAgent, runtime: Configur
           const hex = hashParts([invocationId, String(effect.id)]);
           const childId = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
           const result = await invokeBoundSemanticProgram(agent, runtime, pin.contextGraphId, pin.operationIri, childId,
-            config, caller, { inputs: effect.args, composition: { ancestors: [...(parent?.ancestors ?? []), operationKey], budget, assertParent: check } });
+            config, caller, { inputs: effect.args, composition: { ancestors: [...(parent?.ancestors ?? []), operationKey], budget, assertParent: check,
+              ...(querySemantics ? { querySemantics } : {}) } });
           await check();
           call.executionIri = result.executionIri;
           childExecutions.push(result.executionIri);

@@ -306,6 +306,9 @@ export function graphOperationBackend(node: DKGAgent, terms: OperationTerms, gra
       try {
         const result = await invokeBoundSemanticProgram(node, runtime, terms.contextGraphId, terms.operationIri, invocationId, config, terms.invokeAs, {
           inputs: inputs as unknown[], expectedBindingDigest: programBindingDigest(approval), startBy, signal: limits.signal,
+          // Its saved queries, and its children's, join per asset, as a sold saved query does, whatever the node's own
+          // setting: one service id, one answer to the same data, from any seller.
+          querySemantics: 'per-asset',
         });
         return result.outputs ?? [];
       } catch (err) {

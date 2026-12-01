@@ -537,6 +537,8 @@ describe("an operation's backend", () => {
     expect(await backendOf().run(definition, inputs, of, { requestDigest: DIGEST, repeat: false })).toEqual(['{"device":"urn:example:device:001"}']);
     expect(invoke).toHaveBeenCalledWith(expect.anything(), runtime, CG, OP, invocationIdOf(DIGEST), config, SELF, {
       inputs, expectedBindingDigest: programBindingDigest(approval()), startBy: expect.any(Number), signal: of.signal,
+      // Its saved queries join per asset, as a sold saved query does, whatever the node's own setting.
+      querySemantics: 'per-asset',
     });
     // Its program, 20 s at most, must start within the first 10 s of the call's 30: the Graph Computer checks so just before.
     const { startBy } = invoke.mock.calls[0]![7] as { startBy: number };

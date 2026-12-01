@@ -1,3 +1,4 @@
+import type { ViewQuerySemantics } from '@origintrail-official/dkg-core';
 import { type LocalLlmProgramProvider } from './semantic-runtime-local-llm-adapter.js';
 import { TypeScriptProgramHost, type ProgramExecutionTrace, RuntimeAdapterRegistry, SemanticRuntimeStore, type EffectProposal, type AdmittedPlanSummary, type SemanticProgramBinding, type SemanticRuntimeHost, type SemanticRuntimeHostOptions } from '@origintrail-official/dkg-semantic-runtime';
 import { SemanticProgramConfiguration } from './semantic-runtime-configuration.js';
@@ -127,12 +128,23 @@ export interface BoundProgramInvocation {
   binding: SemanticProgramBinding;
   digest: string;
   assertAuthorized(): Promise<void>;
+  /** How its saved queries join, when its caller pins it; the node's own setting otherwise. */
+  querySemantics?: ViewQuerySemantics;
 }
 
 export interface TypeScriptComposition {
   ancestors: string[];
   budget: { calls: number; maximum: number; deadline: number; cancelled: boolean; uncertainEffect?: SemanticProgramError };
   assertParent(): Promise<void>;
+  /** How the saved queries of the whole tree join, when its root's caller pinned it. */
+  querySemantics?: ViewQuerySemantics;
+}
+
+/** What a root invocation's caller holds it to: when its program may start, and how its saved queries join. */
+export interface BoundInvocationTerms {
+  startBy?: number;
+  signal?: AbortSignal;
+  querySemantics?: ViewQuerySemantics;
 }
 
 export interface LocalInvocationScope {
