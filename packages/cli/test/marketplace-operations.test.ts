@@ -161,7 +161,7 @@ describe('the gate', () => {
     ['it is not a TypeScript program', [approval({ typescript: undefined })], {}, /not a TypeScript program/],
     ['it leaves a call less than its margin', [approval({}, { timeoutMs: 20_001 })], {},
       /may take 20001 ms, which leaves less than 10000 ms of the 30000 ms a call has: its call service's timeoutMs must be at least 30001$/],
-    ['it leaves no call its margin', [approval({}, { timeoutMs: 100_001 })], { timeoutMs: 110_000 }, /of the 110000 ms a call has: a call may take at most 110000 ms$/],
+    ['it leaves no call its margin', [approval({}, { timeoutMs: 90_001 })], { timeoutMs: 100_000 }, /of the 100000 ms a call has: a call may take at most 100000 ms$/],
     ['a child leaves a call less than its margin', slowTree(), {}, /child-1 may take 25000 ms, which leaves less than 10000 ms of the 30000 ms a call has/],
   ])('refuses one when %s', (_why, approvals, terms, message) => {
     const gated = gate(approvals as SemanticProgramBinding[], terms);

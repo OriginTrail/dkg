@@ -4,9 +4,9 @@
  * in the same process: what the subscription funds of them, a call paid for
  * from a query-class budget, its inputs checked before anything is signed, its
  * receipt checked against the definition, inputs and output, and budgets of
- * the two classes kept apart.
+ * the two classes kept apart, and a call's receipt landed and matched.
  */
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -72,6 +72,13 @@ let tamper: ((answer: SellerResponse) => unknown | Promise<unknown>) | undefined
 const model: Connector = { kind: 'openai', complete: async () => ({ content: 'synthetic answer', promptTokens: 7, completionTokens: 5 }) };
 const body = (a: GatewayAnswer) => a.body as any;
 
+/** The seller of the model and the call service, over its folder: as it starts, and as it starts again. */
+const sellerOf = () => new Seller({
+  chain, dir: join(dir, 'seller'), signer: NODE.address, peerId: 'seller-peer', stopServingSeconds: DEFAULT_STOP_SERVING_SECONDS, tickSeconds: 300,
+  services: [{ model: MODEL, serviceId: MODEL_SERVICE, pricePerUnit: 10n, capacity: null, provenance: 'upstream-claimed', connector: model }],
+  calls: [{ serviceId: CALL, pricePerUnit: PRICE, capacity: 2, timeoutMs: 30_000, maxRows: 100, maxResultBytes: 65_536, backend }],
+});
+
 /** A buyer node funding the call service (of `callClass`), a model, and a call service nobody offers; a seller of the first two. */
 async function setUp(options: { callClass?: number; services?: string[] | null; turns?: { calls: number; waitingPerKey: number } } = {}): Promise<void> {
   await mock.ensureProfile();
@@ -85,11 +92,7 @@ async function setUp(options: { callClass?: number; services?: string[] | null; 
       { serviceId: UNOFFERED, serviceClass: SERVICE_CLASS_QUERY, value: 10n ** 6n, maxPricePerUnit: 100n },
     ],
   });
-  seller = new Seller({
-    chain, dir: join(dir, 'seller'), signer: NODE.address, peerId: 'seller-peer', stopServingSeconds: DEFAULT_STOP_SERVING_SECONDS, tickSeconds: 300,
-    services: [{ model: MODEL, serviceId: MODEL_SERVICE, pricePerUnit: 10n, capacity: null, provenance: 'upstream-claimed', connector: model }],
-    calls: [{ serviceId: CALL, pricePerUnit: PRICE, capacity: 2, timeoutMs: 30_000, maxRows: 100, maxResultBytes: 65_536, backend }],
-  });
+  seller = sellerOf();
   await seller.load();
   await seller.tick();
   const domain = (await chain.getMarketplaceContracts()).requestDomain;
@@ -303,5 +306,47 @@ describe('a call through the gateway', () => {
     const answer = await run({ service: CALL, inputs: INPUTS });
     expect([answer.status, body(answer).problem]).toEqual([502, 'result_mismatch']);
     expect(JSON.stringify(body(answer))).not.toContain('xxxx');
+  });
+});
+
+describe("a call's payment", () => {
+  it('lands once, from the ledger a restarted seller reads back, at its price, and the buyer matches it to the receipt it holds', async () => {
+    await setUp();
+    expect((await run({ service: CALL, inputs: INPUTS })).status).toBe(200);
+    const [row] = (await gateway.reconciliation()).rows.filter((r) => r.serviceId === CALL);
+    expect(row).toMatchObject({ held: { count: 1, value: '50' }, landed: { count: 0 } });
+    const { subscriptionId, budgetIndex } = row!;
+    const identity = Number(seller.gate.identityId);
+    const before = await chain.budgetLeft(subscriptionId, budgetIndex);
+    // The seller keeps the call as a call service's: the digest of its inputs and its output's size, no output or usage.
+    const [kept] = (await readFile(join(dir, 'seller', 'seller-ledger.jsonl'), 'utf8')).trim().split('\n').map((l) => JSON.parse(l));
+    expect(kept.call).toMatchObject({ kind: 'catalog-query', outputBytes: expect.any(Number) });
+    expect(kept).not.toHaveProperty('result');
+    expect(kept).not.toHaveProperty('usage');
+
+    // It starts again: the call is read back from its ledger, with nothing of it in memory.
+    await seller.stop();
+    seller = sellerOf();
+    await seller.load();
+    // The chain's time 31 seconds on, past the seller's margin for receipts just completed.
+    const times = chain.getEpochTimes.bind(chain);
+    vi.spyOn(chain, 'getEpochTimes').mockImplementation(async () => ({ ...await times(), now: (await times()).now + 31 }));
+    seller.lander.landNow();
+    expect(await seller.lander.tick()).toMatchObject({ sent: [{ items: 1, value: PRICE, counted: PRICE }], refused: 0 });
+    expect(await chain.budgetLeft(subscriptionId, budgetIndex)).toBe(before - PRICE);
+    // Once: the next tick finds nothing to send, and the budget stays.
+    seller.lander.landNow();
+    expect(await seller.lander.tick()).toEqual({ stopped: 'nothing-ready' });
+    expect(await chain.budgetLeft(subscriptionId, budgetIndex)).toBe(before - PRICE);
+
+    // The buyer, at its tick, matches what landed to the receipt it holds.
+    await gateway.tick();
+    expect((await gateway.reconciliation()).rows.filter((r) => r.serviceId === CALL)).toEqual([expect.objectContaining({
+      subscriptionId, budgetIndex, seller: identity,
+      held: expect.objectContaining({ count: 0 }),
+      landed: expect.objectContaining({ count: 1, matched: 1, value: '50', counted: '50' }),
+    })]);
+    expect((await gateway.activity()).calls.map((c) => [c.serviceId, c.units, c.value, c.state])).toEqual([[CALL, 1, '50', 'landed']]);
+    await seller.stop();
   });
 });

@@ -69,8 +69,8 @@ export const CALL_LIMITS = Object.freeze({
    * margin a call keeps beyond it (`operationTimeMarginMs`).
    */
   operationTimeoutMs: 40_000,
-  /** And at most: ten seconds inside the time a buyer waits for an answer. */
-  maxTimeoutMs: PEER_LIMITS.serveTimeoutMs - 10_000,
+  /** And at most: a call service's longest time, `MAX_CALL_TIMEOUT_MS` (seller-call.ts), 20 s inside a buyer's wait. */
+  maxTimeoutMs: PEER_LIMITS.serveTimeoutMs - 20_000,
   /**
    * What a call keeps beyond an operation's own time limit, for the Graph Computer's steps around the run: reading
    * its approval and program, starting it, and writing its record. The operation's own limit always runs out first.

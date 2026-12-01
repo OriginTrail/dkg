@@ -16,9 +16,12 @@
  *   runs changes, the service is sold under its new id, and the old one is
  *   withdrawn. Its calls served under the old id are still answered when
  *   repeated while their answers are kept.
- * - **Its turn.** A service runs `capacity` calls at once. A call beyond them
- *   waits its turn while it can still be served within the time its buyer
- *   waits and before its request expires; past that it is refused.
+ * - **Its turn.** A call runs only while the whole of its service's time
+ *   still fits the time its buyer waits, counted from when the call came, so
+ *   its checks and the calls before it count too: at once while the service
+ *   runs fewer than `capacity` calls, else when one ends, if that is soon
+ *   enough and before its request expires. Otherwise it is refused, and
+ *   nothing runs.
  * - **A call** runs with its inputs, within the service's time; its output is
  *   checked against the service's limits, and one over them is refused and
  *   nothing signed. The receipt is one unit at the request's price, committing
@@ -73,6 +76,11 @@ export const ANSWER_KEPT_MS = 10 * 60_000;
 const ANSWERS_KEPT_BYTES = 64 * 1024 * 1024;
 /** The longest a call may take from when it comes to when its answer goes: ten seconds inside the buyer's wait. */
 const CALL_TIME_MS = PEER_LIMITS.serveTimeoutMs - 10_000;
+/**
+ * The longest time a call service may give a call's run: ten seconds inside `CALL_TIME_MS`, for the call's checks
+ * before its run. A call whose checks leave less than its service's time is refused, not run.
+ */
+export const MAX_CALL_TIMEOUT_MS = CALL_TIME_MS - 10_000;
 /** The default number of calls a call service runs at once. */
 export const DEFAULT_CALL_CAPACITY = 2;
 /** Served calls run again to another answer, kept so their later repeats run nothing: the newest this many. */
@@ -178,6 +186,9 @@ export interface CallServicesDeps {
 const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
 /** A repeat past its request's expiry: its answer is given no more. */
 const expired = () => refusal('Expired', 'the call was served; its answer is no longer kept');
+/** A call that has no turn to run in its time (`CallServices.turn`). */
+const noTurn = (why: 'late' | 'busy') =>
+  refusal('Unavailable', why === 'late' ? 'too little of the time its buyer waits is left for its run' : 'the service has as many calls as it runs at once');
 
 /** A call service of the settings, its service as last read, and its definition then: `null` while it cannot be sold. */
 interface Entry {
@@ -284,8 +295,8 @@ export class CallServices {
     at: CallAt,
     domain: MarketplaceDomain,
   ): Promise<CallServeAnswer | ServeRefusal> {
-    const release = await this.turn(service, at);
-    if (!release) return refusal('Unavailable', 'the service has as many calls as it runs at once');
+    const release = await this.turn(service, at.startedAt);
+    if (typeof release === 'string') return noTurn(release);
     try {
       if (!at.inTime()) return refusal('Expired');
       let output: unknown;
@@ -336,9 +347,10 @@ export class CallServices {
 
   /**
    * A repeat of a served call, from the peer it was served to with its own signature (seller.ts checks both): the
-   * answer kept, or, once that is gone, the call run once more (the module comment). `body` is the repeat's own.
+   * answer kept, or, once that is gone, the call run once more (the module comment). `body` is the repeat's own, and
+   * `startedAt` when the seller took it, by this host's clock.
    */
-  async repeat(served: ServedCall, body: { inputs: unknown }, chainNow: number): Promise<CallServeAnswer | ServeRefusal> {
+  async repeat(served: ServedCall, body: { inputs: unknown }, chainNow: number, startedAt: number): Promise<CallServeAnswer | ServeRefusal> {
     const digest = served.requestDigest;
     // A repeat is answered only before its request expires, from memory or run again: when it does, on this host's clock.
     if (chainNow > served.request.expiry) return expired();
@@ -361,15 +373,16 @@ export class CallServices {
     if (inputsDigestOf(inputs) !== served.call?.inputsDigest) return refusal('BadRequest', 'the inputs are not those of the call served');
     let rerun = this.reruns.get(digest);
     if (!rerun) {
-      rerun = this.runAgain(service, definition, inputs, served, until).finally(() => this.reruns.delete(digest));
+      rerun = this.runAgain(service, definition, inputs, served, until, startedAt).finally(() => this.reruns.delete(digest));
       this.reruns.set(digest, rerun);
     }
     return rerun;
   }
 
   /**
-   * A served call answered again by its backend, its answer given when it commits to what its receipt does, and kept,
-   * only before `until`, when its request expires (this host's clock); otherwise refused, its receipt standing.
+   * A served call answered again by its backend, for a repeat taken at `startedAt`, its answer given when it commits
+   * to what its receipt does, and kept, only before `until`, when its request expires (this host's clock); otherwise
+   * refused, its receipt standing.
    */
   private async runAgain(
     service: SellerCallService,
@@ -377,10 +390,11 @@ export class CallServices {
     inputs: CallInputs,
     served: ServedCall,
     until: number,
+    startedAt: number,
   ): Promise<CallServeAnswer | ServeRefusal> {
     const digest = served.requestDigest;
-    const release = await this.turn(service, { startedAt: Date.now() });
-    if (!release) return refusal('Unavailable', 'the service has as many calls as it runs at once');
+    const release = await this.turn(service, startedAt);
+    if (typeof release === 'string') return noTurn(release);
     // Its wait for a turn may outlast its request.
     if (Date.now() > until) {
       release();
@@ -444,10 +458,15 @@ export class CallServices {
   }
 
   /**
-   * A place among the service's running calls: at once while it runs fewer than its capacity, else when one ends, if
-   * that is soon enough for the call's own run within `CALL_TIME_MS` of when it came. `null` when it is not.
+   * A place among the service's running calls, for a call taken at `startedAt` whose run, the whole of the service's
+   * time, still ends within `CALL_TIME_MS` of then: at once while the service runs fewer than its capacity, else when
+   * one ends, if that is soon enough. `'late'` when the run no longer fits, even at once; `'busy'` when no place comes
+   * while it does.
    */
-  private async turn(service: SellerCallService, at: Pick<CallAt, 'startedAt'>): Promise<(() => void) | null> {
+  private async turn(service: SellerCallService, startedAt: number): Promise<(() => void) | 'late' | 'busy'> {
+    // How long the call may wait for its place and still have the whole of its run within its time.
+    const wait = startedAt + CALL_TIME_MS - service.timeoutMs - Date.now();
+    if (wait < 0) return 'late';
     const id = service.serviceId.toLowerCase();
     const turns = this.turns.get(id) ?? { running: 0, waiting: [] };
     this.turns.set(id, turns);
@@ -460,8 +479,6 @@ export class CallServices {
       turns.running++;
       return release;
     }
-    const wait = at.startedAt + CALL_TIME_MS - service.timeoutMs - Date.now();
-    if (wait <= 0) return null;
     return new Promise((resolve) => {
       const granted = () => {
         clearTimeout(timer);
@@ -469,7 +486,7 @@ export class CallServices {
       };
       const timer = setTimeout(() => {
         turns.waiting.splice(turns.waiting.indexOf(granted), 1);
-        resolve(null);
+        resolve('busy');
       }, wait);
       turns.waiting.push(granted);
     });

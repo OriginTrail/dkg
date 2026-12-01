@@ -9,8 +9,8 @@ import { CALL_LIMITS, catalogQueryServiceIdOf } from './calls.js';
 import { MAX_TOKENS_FIELDS, type ConnectorSettings } from './connector.js';
 import { DEFAULT_LANDING, type LandingSettings } from './landing.js';
 import { serviceIdOf } from './offers.js';
-import { DEFAULT_STOP_SERVING_SECONDS, MAX_BACKEND_TIMEOUT_MS } from './seller.js';
-import { DEFAULT_CALL_CAPACITY } from './seller-call.js';
+import { DEFAULT_STOP_SERVING_SECONDS } from './seller.js';
+import { DEFAULT_CALL_CAPACITY, MAX_CALL_TIMEOUT_MS } from './seller-call.js';
 
 export interface MarketplaceConfig {
   /** Off by default: the node funds nothing. */
@@ -337,7 +337,7 @@ function resolveSellerCall(c: SellerCallConfig, at: string, seen: Set<string>): 
     return {
       pricePerUnit: BigInt(c.pricePerUnit),
       capacity: whole('capacity', DEFAULT_CALL_CAPACITY, 1_024),
-      timeoutMs: whole('timeoutMs', c.kind === 'graph-operation' ? CALL_LIMITS.operationTimeoutMs : CALL_LIMITS.timeoutMs, MAX_BACKEND_TIMEOUT_MS),
+      timeoutMs: whole('timeoutMs', c.kind === 'graph-operation' ? CALL_LIMITS.operationTimeoutMs : CALL_LIMITS.timeoutMs, MAX_CALL_TIMEOUT_MS),
       maxRows: whole('maxRows', CALL_LIMITS.maxRows, CALL_LIMITS.maxRows),
       maxResultBytes: whole('maxResultBytes', CALL_LIMITS.maxResultBytes, CALL_LIMITS.maxResultBytes),
     };

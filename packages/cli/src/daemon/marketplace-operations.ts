@@ -20,7 +20,7 @@
  *     - keeps its execution records in its executor's Working Memory;
  *     - takes at most the time a call has, less the margin a call keeps for
  *       the Graph Computer's own steps around the run (calls.ts): so its own
- *       limit always runs out first, and it takes at most 100 s;
+ *       limit always runs out first, and it takes at most 90 s;
  *   and each graph it reads may be sold, its executor can read it, and its
  *   program passes the Graph Computer's own checks before a run: the one
  *   approved, asking for no other tools, and compiled. It is compiled when
