@@ -289,12 +289,32 @@ describe('ApiClient', () => {
       expect(existsSync(join(tempDir, 'daemon.pid'))).toBe(false);
     });
 
+    it('connects with explicit home, credentials and port selection without mutating the environment', async () => {
+      process.env.DKG_HOME = '/unused-home'; process.env.DKG_API_PORT = '7777'; process.env.DKG_AUTH_TOKEN = 'environment-token';
+      const before = { ...process.env };
+      await writeFile(join(tempDir, 'config.json'), JSON.stringify({ name: 'explicit-node', apiHost: '192.0.2.30', apiPort: 9200 }));
+      await writeFile(join(tempDir, 'api.port'), '9317\n');
+      await writeFile(join(tempDir, 'auth.token'), 'home-token\n');
+      const { fetch, calls } = createTrackingFetch({ ok: true, status: 200, body: { state: 'succeeded' } });
+      globalThis.fetch = fetch;
+      const connected = await ApiClient.connect({ connection: { home: tempDir, token: 'explicit-token', port: 'home' } });
+      await connected.knowledgeAssetShareJob({ url: '/api/knowledge-assets/swm/share-jobs/job%201' });
+      expect(calls[0].url).toBe('http://192.0.2.30:9317/api/knowledge-assets/swm/share-jobs/job%201');
+      expect((calls[0].opts.headers as Record<string, string>).Authorization).toBe('Bearer explicit-token');
+      const direct = await ApiClient.connect({ connection: { home: tempDir, token: '', port: 7778 } });
+      await direct.knowledgeAssetShareJob('job-2');
+      expect(calls[1].url).toBe('http://127.0.0.1:7778/api/knowledge-assets/swm/share-jobs/job-2');
+      expect((calls[1].opts.headers as Record<string, string>).Authorization).toBe('Bearer home-token');
+      await expect(connected.knowledgeAssetShareJob({ url: 'https://other.example/job-3' })).rejects.toThrow('Invalid share recovery job URL');
+      expect(process.env).toEqual(before);
+    });
+
     it('connect() respects configured apiHost when using the persisted API port', async () => {
       process.env.DKG_HOME = tempDir;
       delete process.env.DKG_API_PORT;
       await writeFile(
         join(tempDir, 'config.json'),
-        JSON.stringify({ name: 'remote-bound', apiHost: '100.65.228.120', apiPort: 9200 }),
+        JSON.stringify({ name: 'remote-bound', apiHost: '192.0.2.30', apiPort: 9200 }),
       );
       await writeFile(join(tempDir, 'api.port'), '9317\n', 'utf8');
       await writeFile(join(tempDir, 'auth.token'), 'local-token\n', 'utf8');
@@ -307,7 +327,7 @@ describe('ApiClient', () => {
 
       expect(result).toEqual(body);
       expect(calls).toHaveLength(1);
-      expect(calls[0].url).toBe('http://100.65.228.120:9317/api/status');
+      expect(calls[0].url).toBe('http://192.0.2.30:9317/api/status');
     });
 
     it.each([
@@ -358,7 +378,7 @@ describe('ApiClient', () => {
       delete process.env.DKG_API_PORT;
       await writeFile(
         join(tempDir, 'config.json'),
-        JSON.stringify({ name: 'remote-bound', apiHost: '100.65.228.120', apiPort: 9317 }),
+        JSON.stringify({ name: 'remote-bound', apiHost: '192.0.2.30', apiPort: 9317 }),
       );
       await writeFile(join(tempDir, 'auth.token'), 'local-token\n', 'utf8');
       const body = { name: 'remote-bound', peerId: 'peer1', uptimeMs: 1000, connectedPeers: 2, relayConnected: true, multiaddrs: [] };
@@ -370,7 +390,7 @@ describe('ApiClient', () => {
 
       expect(result).toEqual(body);
       expect(calls).toHaveLength(1);
-      expect(calls[0].url).toBe('http://100.65.228.120:9317/api/status');
+      expect(calls[0].url).toBe('http://192.0.2.30:9317/api/status');
     });
 
     it('connect() can use a yaml-only selected home config for status when control-plane files are missing', async () => {
@@ -1883,6 +1903,11 @@ describe('ApiClient per-route timeout classes', () => {
       vi.stubEnv('DKG_API_LONG_TIMEOUT_MS', '');
       await readAll(new ApiClient(PORT, 'test-token'));
       expect(deadlines).toEqual([60_000, 60_000, 60_000, 30_000, 30_000, 240_000]);
+    });
+
+    it('bounds a share-job read by the remaining polling budget', async () => {
+      await new ApiClient(PORT, 'test-token').knowledgeAssetShareJob('job-1', { timeoutMs: 125 });
+      expect(deadlines).toEqual([125]);
     });
 
     it('takes the deadlines from the environment unless explicit options win', async () => {

@@ -61,7 +61,21 @@ test('the Windows Node 22 gate executes the regression launcher and process-tree
   assert.equal(node.with['node-version'], 22);
   const smoke = job.steps.find((step) => step.run === 'pnpm qa:check-regression-launcher');
   assert.ok(smoke); assert.equal(smoke.if, undefined); assert.equal(smoke['continue-on-error'], undefined);
-  assert.ok(job.steps.indexOf(smoke) > job.steps.findIndex((step) => step.run === 'pnpm install --frozen-lockfile'));
+  const install = job.steps.find((step) => step.name === 'Install dependencies');
+  assert.ok(install);
+  assert.ok(job.steps.indexOf(smoke) > job.steps.indexOf(install));
+});
+
+test('the Windows install tries again after a failed prebuilt download, on the frozen lockfile', () => {
+  const install = job.steps.find((step) => step.name === 'Install dependencies');
+  const lines = install.run.trim().split('\n').map((line) => line.trim());
+  assert.equal(lines[0], 'pnpm install --frozen-lockfile');
+  // Each retry runs only after a failure, waits first, and keeps the frozen lockfile.
+  assert.equal(lines.length, 3);
+  for (const retry of lines.slice(1)) {
+    assert.match(retry, /^if \(\$LASTEXITCODE -ne 0\) \{ Start-Sleep -Seconds \d+; pnpm install --frozen-lockfile \}$/);
+  }
+  assert.equal(install.shell, undefined, 'the retries are PowerShell: the job keeps the Windows default shell');
 });
 
 const scripts = JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8')).scripts;

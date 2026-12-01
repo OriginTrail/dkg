@@ -116,6 +116,7 @@ export default defineConfig({
       "test/owner-share-forward.test.ts",
       "test/relayed-swm-share-receive.test.ts",
       "test/shared-memory-sync-fresh-round.test.ts",
+      "test/swm-first-page-transport-failure.test.ts",
       "test/public-swm-data-phase.test.ts",
       "test/dkg-agent-swm-target-executor-composition.test.ts",
       "test/private-swm-recovery-lifecycle-budget.test.ts",
