@@ -292,7 +292,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     const variableAllowedGraphs = [...new Set([...explicitAllowedGraphs, ...variableContentGraphs])];
     const datasetGraphs = this.sparqlEngine === 'oxigraph' && initialGraphScope.hasGraphClause && requiresHeldGraphDataset(initialGraphScope)
       ? await heldGraphSelection(variableAllowedGraphs, new Set([...plan.policy.staticContentGraphs,
-        ...plan.policy.metaAllowList, ...staticPrivateAllowList]), catalogReads, options?.signal) : variableAllowedGraphs;
+        ...plan.policy.metaAllowList, ...privateAllowList]), catalogReads, options?.signal) : variableAllowedGraphs;
     // Explicit IRIs retain static route authority; only opted-in variables gain
     // classified same-CG content selected for this caller and sub-graph.
     const routedScope = 'kind' in datasetGraphs ? initialGraphScope : prepareCallerGraphAssignments(this.sparqlEngine, requireGraphScopeRewrite(constrainGraphVariablesToAllowedSet(initialGraphScope,

@@ -7,7 +7,7 @@ import type { GraphRouteSelection } from './sparql-graph-scope.js';
 import { readStoredGraphs } from './explicit-graph-membership.js';
 import type { StoreReadLane } from './query-store-read-context.js';
 
-/** Prefix listings already prove presence. Probe only fixed route graphs, in
+/** Prefix listings already prove presence. Probe fixed route and metadata-derived graphs, in
  * bounded batches, before putting them in an Oxigraph dataset: FROM NAMED would
  * otherwise synthesize missing empty graphs. Authority is checked separately.
  */
