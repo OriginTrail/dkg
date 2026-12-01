@@ -173,10 +173,10 @@ export function serviceIdOf(gated: GatedOperation, terms: Pick<OperationTerms, '
  * Why an operation the gate passed cannot be sold now, or `null`: a graph it reads that the node may not sell or its
  * executor cannot read, or a saved query that is not the one approved or does not run on Verifiable Memory.
  */
-async function unsellable(node: DKGAgent, approvals: readonly SemanticProgramBinding[]): Promise<string | null> {
+async function unsellable(node: DKGAgent, approvals: readonly SemanticProgramBinding[], signal?: AbortSignal): Promise<string | null> {
   for (const approval of approvals) {
     const { contextGraphId: graph, executorAgentAddress: executor, operationIri, query } = approval;
-    if (!(await graphSellable(node, graph))) return `${graph} is not a graph this node may sell`;
+    if (!(await graphSellable(node, graph, signal))) return `${graph} is not a graph this node may sell`;
     for (const read of new Set([graph, approval.program.contextGraphId])) {
       if (!(await node.canReadContextGraph(read, { callerAgentAddress: executor, allowSubscriptionFallback: false }))) {
         return `${operationIri} runs as an identity that cannot read ${read}`;
@@ -184,7 +184,7 @@ async function unsellable(node: DKGAgent, approvals: readonly SemanticProgramBin
     }
     if (!query) continue;
     const rows = await readContextGraphQueryCatalogBindings(node, graph, {
-      callerAgentAddress: executor, priority: 'background', source: 'marketplace.call-service.catalog',
+      callerAgentAddress: executor, priority: 'background', source: 'marketplace.call-service.catalog', signal,
     });
     let item: QueryCatalogItem | undefined;
     try {
@@ -214,12 +214,22 @@ function oneAtATime<T>(work: () => Promise<T>): Promise<T> {
 
 /**
  * An approval's program, as the Graph Computer checks it before each run: the one approved, asking for no other tools,
- * and compiled. Why it cannot run, when it cannot; a read or a compiler that fails for its own reasons throws.
+ * and compiled. Why it cannot run, when it cannot; a read or a compiler that fails for its own reasons throws, as does
+ * a read the seller stopped (`signal`), whose compile, still waiting its turn, then never starts.
  */
-async function programOf(node: DKGAgent, runtime: ConfiguredSemanticRuntimeService, approval: SemanticProgramBinding): Promise<StoredSemanticProgram | string> {
+async function programOf(
+  node: DKGAgent,
+  runtime: ConfiguredSemanticRuntimeService,
+  approval: SemanticProgramBinding,
+  signal?: AbortSignal,
+): Promise<StoredSemanticProgram | string> {
   const host = runtime.typescript;
   // Its compiler, taken in turn (`oneAtATime`): the source is read, and checked, beside the others'.
-  const compiler = host ? { typescript: { compile: (source: string) => oneAtATime(() => host.compile(source)) } } : {};
+  const compile = (source: string) => oneAtATime(() => {
+    signal?.throwIfAborted();
+    return host!.compile(source);
+  });
+  const compiler = host ? { typescript: { compile } } : {};
   try {
     return await validateTypeScriptProgram(node, compiler, approval, async () => {});
   } catch (err) {
@@ -263,17 +273,17 @@ export function graphOperationBackend(node: DKGAgent, terms: OperationTerms, gra
     return null;
   };
   return {
-    async describe() {
+    async describe(signal) {
       const [runtime, config] = [graphComputer.runtime(), graphComputer.config()];
       if (!runtime || !config) return cannotSell('the Graph Computer is off');
       const gated = gateOperation(node, config.programBindings ?? [], terms);
       if ('refused' in gated) return cannotSell(gated.refused);
-      const why = await unsellable(node, gated.approvals);
+      const why = await unsellable(node, gated.approvals, signal);
       if (why) return cannotSell(why);
       const approval = gated.approvals[0]!;
       let program: StoredSemanticProgram | undefined;
       for (const each of gated.approvals) {
-        const checked = await programOf(node, runtime, each);
+        const checked = await programOf(node, runtime, each, signal);
         if (typeof checked === 'string') return cannotSell(`${each === approval ? 'its program' : `the program of ${each.operationIri}`} ${checked}`);
         program ??= checked;
       }
@@ -302,7 +312,7 @@ export function graphOperationBackend(node: DKGAgent, terms: OperationTerms, gra
       if ('refused' in gated || serviceIdOf(gated, terms) !== callServiceIdOf(definition)) throw new Error('its approval no longer runs what was sold');
       // Each graph it reads may still be sold, as when it was read: one whose owner or policy changed since is not.
       for (const graph of new Set(gated.approvals.map((a) => a.contextGraphId))) {
-        if (!(await graphSellable(node, graph))) throw new Error(`${graph} is no longer a graph this node may sell`);
+        if (!(await graphSellable(node, graph, limits.signal))) throw new Error(`${graph} is no longer a graph this node may sell`);
       }
       const approval = gated.approvals[0]!;
       // Nothing starts once the seller stopped waiting, nor a run that could outlast the call: its own time must be left.

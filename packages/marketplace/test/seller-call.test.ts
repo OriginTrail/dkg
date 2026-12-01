@@ -255,6 +255,37 @@ describe('a call service\'s quotes and offers', () => {
     expect((await seller.quote({ services: [CALL] })).offers).toHaveLength(1);
   });
 
+  it('reads a slow definition once however often its reads time out, stops it past its time, and keeps selling the last', async () => {
+    const seller = await ready({ call: { timeoutMs: 100 } });
+    const signals: AbortSignal[] = [];
+    backend.describe = (signal?: AbortSignal) => {
+      signals.push(signal!);
+      // A read that never settles, whatever stops it.
+      return new Promise(() => undefined);
+    };
+    await seller.tick();
+    await seller.tick();
+    expect(signals).toHaveLength(1);
+    expect(signals[0]!.aborted).toBe(true);
+    expect(logs.filter((l) => l.includes('was not read; the last stays: not read in 100 ms'))).toHaveLength(2);
+    expect((await seller.quote({ services: [CALL] })).offers).toHaveLength(1);
+  });
+
+  it('stops a definition read still in its time as the seller stops, without waiting that time out', async () => {
+    const seller = await ready({ call: { timeoutMs: 20_000 }, tickSeconds: 1 });
+    let read: AbortSignal | undefined;
+    backend.describe = (signal?: AbortSignal) => {
+      read = signal;
+      return new Promise((_, reject) => signal?.addEventListener('abort', () => reject(new Error('stopped'))));
+    };
+    seller.start();
+    await vi.waitFor(() => expect(read).toBeDefined(), { timeout: 5_000 });
+    const before = Date.now();
+    await seller.stop();
+    expect(read!.aborted).toBe(true);
+    expect(Date.now() - before).toBeLessThan(5_000);
+  });
+
   it('lands at every tick of its job while a slow definition read goes on, starts no other, and stops once it ends', async () => {
     const seller = await ready({ offers: true, tickSeconds: 1, call: { timeoutMs: 20_000 } });
     const landed = vi.spyOn(Lander.prototype, 'tick');

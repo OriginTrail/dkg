@@ -516,6 +516,32 @@ describe("an operation's backend", () => {
     expect([compile.mock.calls.length, most]).toEqual([3, 1]);
   });
 
+  it('passes a read\'s signal to its graph checks and catalog reads, and a call\'s to its own; a stopped read never compiles', async () => {
+    const node = nodeWith();
+    const read = new AbortController();
+    const definition = await backendOf(node).describe(read.signal) as GraphOperationDefinition;
+    expect(definition).toMatchObject({ operationIri: OP });
+    expect(node.getContextGraphOnChainPolicy).toHaveBeenCalledWith(CG, { signal: read.signal });
+    expect(node.query).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ signal: read.signal }));
+    const of = limits();
+    invoke.mockResolvedValue({ outputs: [] });
+    await backendOf(node).run(definition, [], of, { requestDigest: DIGEST, repeat: false });
+    expect(node.getContextGraphOnChainPolicy).toHaveBeenLastCalledWith(CG, { signal: of.signal });
+    // A read the seller stops while its compile waits its turn: that compile never starts, and the read fails.
+    compile.mockClear();
+    let release!: () => void;
+    compile.mockImplementationOnce(() => new Promise((resolve) => { release = () => resolve({}); }));
+    const first = backendOf().describe();
+    await vi.waitFor(() => expect(compile).toHaveBeenCalledTimes(1));
+    const stopped = new AbortController();
+    const second = backendOf().describe(stopped.signal);
+    stopped.abort();
+    release();
+    expect(await first).toMatchObject({ operationIri: OP });
+    await expect(second).rejects.toThrow();
+    expect(compile).toHaveBeenCalledTimes(1);
+  });
+
   it.each([
     ['a read fails', () => { loadProgram.mockRejectedValue(new Error('the store is busy')); }, 'the store is busy'],
     ['the compiler is busy', () => { compile.mockRejectedValue(new Error('TYPESCRIPT_COMPILER_CAPACITY')); }, 'TYPESCRIPT_COMPILER_CAPACITY'],

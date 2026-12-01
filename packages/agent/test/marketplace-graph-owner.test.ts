@@ -39,19 +39,25 @@ function snapshotOf(overrides: Partial<ContextGraphAuthoritySnapshot> = {}): Con
 
 const fresh = (snapshot = snapshotOf(), ageMs = 0) => ({ kind: 'snapshot', snapshot, served: { source: 'cache', ageMs } });
 
-/** A host with the finalized index (unless `indexed` is false), whose graph `CG` is registered as 42 and reads as `read`. */
-function hostWith(read: unknown, options: { indexed?: boolean; binding?: unknown } = {}) {
+/**
+ * A host with the finalized index (unless `indexed` is false), whose graph `CG` is registered as 42 (unless the
+ * registry read fails, or answers `binding`) and reads as `read`; it knows `wireIds` by their wire ids.
+ */
+function hostWith(read: unknown, options: { indexed?: boolean; binding?: unknown; bindingFails?: boolean; wireIds?: string[] } = {}) {
   const reads: unknown[][] = [];
   const host = {
     chain: options.indexed === false
       ? {}
       : { contextGraphAuthorityIndexRevisionReader: { readContextGraphAuthorityIndexSnapshots: async () => new Map() } },
-    resolveContextGraphRegistrationBinding: async () => options.binding ?? { kind: 'registered', onChainId: 42n, provenance: 'name-hash' },
+    resolveContextGraphRegistrationBinding: async () => {
+      if (options.bindingFails) throw new Error('the registry could not be read');
+      return options.binding ?? { kind: 'registered', onChainId: 42n, provenance: 'name-hash' };
+    },
     readFinalizedContextGraphAuthoritySnapshotV1: async (...args: unknown[]) => {
       reads.push(args);
       return read;
     },
-    isWireIdKeyedSubscription: () => false,
+    isWireIdKeyedSubscription: (localId: string) => (options.wireIds ?? []).includes(localId),
     log: { warn: () => undefined },
   };
   return { host, reads };
@@ -80,12 +86,21 @@ describe("a context graph's owner as the chain says now", () => {
     expect(await ownerOf(hostWith(read).host)).toBeUndefined();
   });
 
-  it('is unknown, reading nothing, without the finalized index, or for a graph not registered', async () => {
+  it('is unknown, reading nothing, without the finalized index, for a graph not registered, or one whose registration cannot be read', async () => {
     const unindexed = hostWith(fresh(), { indexed: false });
     expect(await ownerOf(unindexed.host)).toBeUndefined();
     const unregistered = hostWith(fresh(), { binding: { kind: 'unavailable', reason: 'finalized-name-absence-unaccepted' } });
     expect(await ownerOf(unregistered.host)).toBeUndefined();
-    expect([...unindexed.reads, ...unregistered.reads]).toEqual([]);
+    const unread = hostWith(fresh(), { bindingFails: true });
+    expect(await ownerOf(unread.host)).toBeUndefined();
+    expect([...unindexed.reads, ...unregistered.reads, ...unread.reads]).toEqual([]);
+  });
+
+  it('binds a graph this node knows by its wire id to the name the chain committed as that id', async () => {
+    const wireId = `0x${'cd'.repeat(32)}`;
+    const read = fresh(snapshotOf({ nameHash: wireId }));
+    expect(await ownerOf(hostWith(read, { wireIds: [wireId] }).host, wireId)).toBe(OWNER.toLowerCase());
+    expect(await ownerOf(hostWith(read).host, wireId)).toBeUndefined();
   });
 
   it('reads a numeric id as itself, and takes a tighter bound on age when asked', async () => {

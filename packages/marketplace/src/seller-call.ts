@@ -9,8 +9,10 @@
  *   then: a change to what its IRI names never changes what is sold. One that
  *   cannot be sold now (gone, or no longer computing to its IRI) is neither
  *   offered nor served; a read that fails, or takes longer than a call may,
- *   keeps the last. The services are read at once, beside landing, which
- *   never waits for them (seller.ts).
+ *   keeps the last, and one past that time is stopped. A service's read never
+ *   starts beside one still going, and the seller's stop stops them all. The
+ *   services are read at once, beside landing, which never waits for them
+ *   (seller.ts).
  * - **Its service id.** A saved query's is fixed by its IRI. An operation's is
  *   its approval's (calls.ts), read with its definition: when what the approval
  *   runs changes, the service is sold under its new id, and the old one is
@@ -94,8 +96,11 @@ const GONE_KEPT = 10_000;
 
 /** What runs a call service's calls: the daemon's, over the node's own store, or through its Graph Computer. */
 export interface CallBackend {
-  /** The definition as it can be sold now; `null` when it cannot. Read when the seller loads and at each tick. */
-  describe(): Promise<CallDefinition | null>;
+  /**
+   * The definition as it can be sold now; `null` when it cannot. Read when the seller loads and at each tick;
+   * `signal` stops a read the seller has given up on, past its time or as the seller stops.
+   */
+  describe(signal?: AbortSignal): Promise<CallDefinition | null>;
   /**
    * Run `definition` with `inputs`, which the seller checked against it, within `limits`, for the call `call`. The
    * output is what the backend read; the seller checks it against the limits. A repeat (`call.repeat`) is of a call
@@ -234,6 +239,11 @@ export class CallServices {
   private reading: Promise<void> | undefined;
   /** The service ids operations' calls in the ledger were served under, read once (`takesInputs`). */
   private servedUnder: Set<string> | undefined;
+  /**
+   * call service => its definition read still going, and what stops it: one is never started beside it. By its
+   * entry, not its service id, which an operation's read may change, or not know yet.
+   */
+  private readonly describing = new Map<Entry, { read: Promise<CallDefinition | null>; stop: AbortController }>();
 
   constructor(private readonly deps: CallServicesDeps) {
     this.entries = deps.services.map((setting) => {
@@ -252,6 +262,11 @@ export class CallServices {
     await Promise.all(this.entries.map((entry) => this.refreshOne(entry)));
   }
 
+  /** Stop every definition read still going: the seller is stopping. */
+  stop(): void {
+    for (const { stop } of this.describing.values()) stop.abort();
+  }
+
   /**
    * `refresh`, then `after`; or the read still going, whose own `after` then runs once it ends. Never two at once, so
    * an older read never pins over a newer one.
@@ -264,13 +279,27 @@ export class CallServices {
 
   private async refreshOne(entry: Entry): Promise<void> {
     const was = entry.service?.serviceId;
+    let going = this.describing.get(entry);
+    if (!going) {
+      const stop = new AbortController();
+      // A backend that throws at once fails its read as one that rejects does.
+      const read = (async () => entry.setting.backend.describe(stop.signal))();
+      going = { read, stop };
+      this.describing.set(entry, going);
+      // Kept until it settles, whoever stopped waiting for it, so a read given up on is never run twice at once.
+      void read.catch(() => undefined).finally(() => this.describing.delete(entry));
+    }
+    const { read, stop } = going;
     let definition: CallDefinition | null;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       definition = await Promise.race([
-        entry.setting.backend.describe(),
+        read,
         new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error(`not read in ${entry.setting.timeoutMs} ms`)), entry.setting.timeoutMs);
+          timer = setTimeout(() => {
+            stop.abort();
+            reject(new Error(`not read in ${entry.setting.timeoutMs} ms`));
+          }, entry.setting.timeoutMs);
         }),
       ]);
     } catch (err) {
