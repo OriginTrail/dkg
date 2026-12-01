@@ -11,7 +11,7 @@ import {
   type ChainIndexTickPorts,
 } from '../src/chain-index/chain-index-tick.js';
 import {
-  chainEventLogCoverageIsComplete,
+  chainEventLogCoverageIsComplete, chainEventLogTopicSetVersion,
   type ChainEventLogCoverage,
 } from '../src/chain-index/chain-event-log.js';
 import { resolveChainIndexAuthorityAnchor } from '../src/chain-index/chain-index-anchor.js';
@@ -336,7 +336,7 @@ describe('ChainIndexTick — one log', () => {
     expect(result.pendingWork).toBe(true);
   });
 
-  it('restarts coverage at the fetched range when the subscribed topic set changes', async () => {
+  it('adds a family without discarding another family\'s walked history', async () => {
     const store = new MemoryChainEventLogStore();
     const rig = harness();
     const decoderRegistry = registry();
@@ -356,8 +356,10 @@ describe('ChainIndexTick — one log', () => {
 
     const fetchedFrom = rig.requests[0]!.fromBlock;
     const after = authorityCoverage((await store.load(SCOPE))!.coverage, STORAGE)!;
-    expect(after.coveredFromBlock).toBe(fetchedFrom);
-    expect(after.coveredFromBlock).toBeGreaterThan(before.coveredFromBlock);
+    expect(after.coveredFromBlock).toBe(before.coveredFromBlock);
+    const ka = (await store.load(SCOPE))!.coverage.find(entry => entry.family === 'context-graph-ka')!;
+    expect(ka.coveredFromBlock).toBe(fetchedFrom);
+    expect(ka.coveredFromBlock).toBeGreaterThan(before.coveredFromBlock);
   });
 
   it('resumes from the existing checkpoint cursor instead of rescanning history', async () => {
@@ -868,5 +870,100 @@ describe('ChainIndexTick — the head stamp dates the head READ, not the commit'
 
     expect(anchorAt(askedAtMs + 17_999).anchor).toBeDefined();
     expect(anchorAt(askedAtMs + 18_001).refusal).toBe('stale-head');
+  });
+});
+
+describe('independent family filter generations', () => {
+  const signal = () => new AbortController().signal;
+  async function prepared(holdback = 5) {
+    const store = new MemoryChainEventLogStore(), rig = harness(), decoderRegistry = registry();
+    rig.blockHashes.set(rig.head.number, rig.head.hash);
+    const index = tick(store, rig.ports, { registry: decoderRegistry, reorgHoldbackBlocks: holdback });
+    await index.runOnce(signal());
+    for (let n = 0; n < 10; n++) await index.backfillOnce(signal());
+    return { store, rig, decoderRegistry, index };
+  }
+
+  it.each([false, true])('migrates the legacy global filter without restarting covered families (new family=%s)', async addFamily => {
+    const { store, rig, decoderRegistry, index } = await prepared();
+    const before = (await store.load(SCOPE))!;
+    await store.commit(SCOPE, before.cursor.revision, {
+      cursor: { ...before.cursor, topicSetVersion: chainEventLogTopicSetVersion(decoderRegistry.topicSet()) },
+      rows: [], coverage: [],
+    });
+    if (addFamily) decoderRegistry.registerContextGraphKnowledgeAssets(STORAGE, storageInterface);
+    await index.runOnce(signal());
+    const after = (await store.load(SCOPE))!;
+    for (const row of before.coverage) {
+      expect(after.coverage.find(entry => entry.family === row.family && entry.address === row.address)).toEqual(row);
+    }
+    if (addFamily) expect(after.coverage.find(entry => entry.family === 'context-graph-ka')?.coveredFromBlock).toBe(96);
+    expect(after.cursor.topicSetVersion).toBe(decoderRegistry.topicSetVersion());
+    expect(rig.requests.at(-1)?.fromBlock).toBe(96);
+  });
+
+  it('restarts only a family whose addresses changed', async () => {
+    const { store, decoderRegistry, index } = await prepared();
+    const before = (await store.load(SCOPE))!;
+    decoderRegistry.registerContextGraphAuthority(ROTATED_STORAGE, storageInterface);
+    await index.runOnce(signal());
+    const after = (await store.load(SCOPE))!;
+    expect(after.coverage.find(entry => entry.family === 'hub')).toEqual(before.coverage.find(entry => entry.family === 'hub'));
+    expect(authorityCoverage(after.coverage, STORAGE)?.coveredFromBlock).toBe(96);
+    expect(authorityCoverage(after.coverage, ROTATED_STORAGE)?.coveredFromBlock).toBe(96);
+  });
+
+  it('restarts only a family whose event signature changed', async () => {
+    const { store, rig, index } = await prepared();
+    const before = (await store.load(SCOPE))!;
+    const changedInterface = new ethers.Interface(storageInterface.fragments.map(fragment =>
+      fragment.format('full').replace('event ContextGraphCreated(', 'event ContextGraphCreated(bytes32 extra, ')));
+    const changed = new ChainEventDecoderRegistry().registerHub(HUB, hubInterface)
+      .registerContextGraphAuthority(STORAGE, changedInterface);
+    await tick(store, rig.ports, { registry: changed }).runOnce(signal());
+    const after = (await store.load(SCOPE))!;
+    expect(after.coverage.find(entry => entry.family === 'hub')).toEqual(before.coverage.find(entry => entry.family === 'hub'));
+    expect(authorityCoverage(after.coverage, STORAGE)?.coveredFromBlock).toBe(96);
+    // The previous runtime cannot backfill the newly committed generation.
+    expect(await index.backfillOnce(signal())).toMatchObject({ outcome: 'idle', pendingWork: true });
+  });
+
+  it('initializes a new family at an unchanged fully settled head', async () => {
+    const { store, rig, decoderRegistry, index } = await prepared(0);
+    const before = (await store.load(SCOPE))!;
+    decoderRegistry.registerContextGraphKnowledgeAssets(STORAGE, storageInterface);
+    const pass = await index.runOnce(signal());
+    expect(pass).toMatchObject({ outcome: 'advanced', pendingWork: true, logRequests: 1 });
+    const after = (await store.load(SCOPE))!;
+    expect(authorityCoverage(after.coverage, STORAGE)).toEqual(authorityCoverage(before.coverage, STORAGE));
+    expect(after.coverage.find(entry => entry.family === 'context-graph-ka')).toMatchObject({ coveredFromBlock: 100, coveredThroughBlock: 100 });
+    expect(rig.requests.at(-1)).toMatchObject({ fromBlock: 100, toBlock: 100 });
+    await index.backfillOnce(signal());
+    expect((await store.load(SCOPE))!.coverage.find(entry => entry.family === 'context-graph-ka')?.coveredFromBlock).toBe(80);
+  });
+
+  it.each(['malformed', 'inconsistent-family-filter'])('restarts coverage instead of trusting an invalid saved version (%s)', async mode => {
+    const { store, index } = await prepared();
+    const before = (await store.load(SCOPE))!;
+    const envelope = JSON.parse(before.cursor.topicSetVersion);
+    // Valid-looking family entries cannot prove coverage if their global scan
+    // filter did not include those addresses and topics.
+    if (mode === 'inconsistent-family-filter') envelope[1] = chainEventLogTopicSetVersion({ addresses: [], topic0: [] });
+    await store.commit(SCOPE, before.cursor.revision, {
+      cursor: { ...before.cursor, topicSetVersion: mode === 'malformed' ? '{broken' : JSON.stringify(envelope) },
+      rows: [], coverage: [],
+    });
+    await index.runOnce(signal());
+    const after = (await store.load(SCOPE))!;
+    expect(after.coverage.every(entry => entry.coveredFromBlock === 96)).toBe(true);
+    expect(after.cursor.topicSetVersion).toBe(before.cursor.topicSetVersion);
+  });
+
+  it('does not advance old coverage under a new registry before the forward pass commits it', async () => {
+    const { store, decoderRegistry, index } = await prepared();
+    const before = (await store.load(SCOPE))!;
+    decoderRegistry.registerContextGraphKnowledgeAssets(STORAGE, storageInterface);
+    expect(await index.backfillOnce(signal())).toMatchObject({ outcome: 'idle', pendingWork: true, logRequests: 0 });
+    expect(await store.load(SCOPE)).toEqual(before);
   });
 });
