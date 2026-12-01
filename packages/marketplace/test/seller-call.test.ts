@@ -412,6 +412,29 @@ describe('a call served', () => {
     expect(backend.runs).toHaveLength(1);
   });
 
+  it("keeps a call's place till its backend's own run ends, though the call past its time is refused at once", async () => {
+    const service = callService({ capacity: 1, timeoutMs: 20 });
+    const calls = await (await callServicesOver(service)).make();
+    const request = await requestFor(await fund());
+    let finish: (() => void) | undefined;
+    const run = backend.run.bind(backend);
+    vi.spyOn(backend, 'run').mockImplementationOnce(async (...args) => {
+      // A run that does not stop when asked: it ends when the test says.
+      await new Promise<void>((resolve) => { finish = resolve; });
+      return run(...args);
+    });
+    expect(codeOf(await calls.serve(service, DEFINITION, request, INPUTS, at(ethers.id('held')), domain))).toBe('UpstreamError');
+    // Its backend still runs, so the place is not free: a call that may wait 0.2 s for it is refused.
+    const spare = MAX_CALL_TIMEOUT_MS + 10_000 - service.timeoutMs;
+    expect(await calls.serve(service, DEFINITION, request, INPUTS, at(ethers.id('waits'), { ago: spare - 200 }), domain))
+      .toMatchObject({ ok: false, code: 'Unavailable', message: expect.stringMatching(/as many calls/) });
+    expect(backend.runs).toHaveLength(0);
+    // Once it ends, the place is free again.
+    finish!();
+    expect(codeOf(await calls.serve(service, DEFINITION, request, INPUTS, at(ethers.id('next')), domain))).toBe('ok');
+    expect(backend.runs).toHaveLength(2);
+  });
+
   it('refuses an answer given past its time by a backend that held the thread, so the timer could not fire, and keeps no receipt', async () => {
     const service = callService({ timeoutMs: 20 });
     const { ledger, failed, make } = await callServicesOver(service);
