@@ -67,7 +67,12 @@ describe('the journals the ledger replaces', () => {
     await ledger.load();
     // The fixture's nonce counter for epoch 3 reached 4: the next request takes 5.
     expect(await ledger.takeNonce(3, '0x90bce2dfb937aa3522f61d7260c286bdf54514237c905ed2bbb09999be9cf38c', 1n)).toBe(5n);
-    expect((await ledgerLines()).map((l) => l.type)).toEqual(['key', 'key', 'revoke', 'final', 'nonce', 'call', 'call', 'call', 'call', 'call', 'nonce']);
+    // First, each journal's hash as the ledger read it, so that a rollback can tell what was written there after.
+    expect((await ledgerLines())[0]).toEqual({
+      type: 'journals', as: 'imported',
+      files: Object.fromEntries(await Promise.all(LEGACY.map(async (f) => [f, createHash('sha256').update(await readFile(join(FIXTURE, f))).digest('hex')]))),
+    });
+    expect((await ledgerLines()).map((l) => l.type)).toEqual(['journals', 'key', 'key', 'revoke', 'final', 'nonce', 'call', 'call', 'call', 'call', 'call', 'nonce']);
     const after = await Promise.all(['buyer-receipts.jsonl', 'buyer-nonces.jsonl', 'access-keys.jsonl'].map((f) => readFile(join(dir, f), 'utf8')));
     expect(after).toEqual(before);
     // What the old journals say once the ledger has its own is not read.
@@ -164,7 +169,7 @@ describe('the journals the ledger replaces', () => {
     await restarted.load();
     expect(await stateOf(restarted)).toEqual(imported);
     expect(await restarted.takeNonce(3, SUB3, 1n)).toBe(6n);
-    expect((await ledgerLines()).map((l) => l.type)).toEqual(['key', 'key', 'revoke', 'final', 'nonce', 'call', 'call', 'call', 'call', 'call', 'nonce', 'nonce']);
+    expect((await ledgerLines()).map((l) => l.type)).toEqual(['journals', 'key', 'key', 'revoke', 'final', 'nonce', 'call', 'call', 'call', 'call', 'call', 'nonce', 'nonce']);
     expect(await legacyFiles()).toEqual(before);
   });
 });
