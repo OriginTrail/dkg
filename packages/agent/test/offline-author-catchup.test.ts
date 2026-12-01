@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { multiaddr } from '@multiformats/multiaddr';
 import { afterEach, expect, it } from 'vitest';
+import type { DKGNodeConfig } from '@origintrail-official/dkg-core';
 import { NoChainAdapter } from '@origintrail-official/dkg-chain';
 import { createRfc64RolloutAgentHarness, RFC64_ROLLOUT_DEPLOYMENT as DEPLOYMENT } from './_helpers/rfc64-rollout-agent-harness.js';
 import { makeTestKaNumberAllocator } from './_helpers/ka-allocator.js';
@@ -21,7 +22,7 @@ function chain() {
   });
 }
 async function node(name: string, byte: string) {
-  const agent = await startAgent({ name, beforeStart: agent => { Reflect.get(agent.node, 'config').enableMdns = false; }, config: {
+  const agent = await startAgent({ name, beforeStart: agent => { (agent.node as unknown as { config: DKGNodeConfig }).config.enableMdns = false; }, config: {
     rfc64CatalogDeploymentProfile: DEPLOYMENT, chainAdapter: chain(), kaNumberAllocator: makeTestKaNumberAllocator(),
     chainConfig: { rpcUrl: 'http://127.0.0.1:1', hubAddress: '0x3333333333333333333333333333333333333333',
       operationalKeys: [`0x${byte.repeat(32)}`] },
