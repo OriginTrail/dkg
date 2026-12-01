@@ -565,6 +565,38 @@ describe("an operation's backend", () => {
     expect(await now.run(definition, [], limits(), { requestDigest: DIGEST, repeat: true })).toEqual(['{"device":"urn:example:device:001"}']);
   });
 
+  it('starts nothing once the seller stopped waiting for the call, its graph\'s policy read after that', async () => {
+    const definition = await described();
+    let answer: ((policy: { accessPolicy: number }) => void) | undefined;
+    const slow = nodeWith([ITEM], { getContextGraphOnChainPolicy: vi.fn(() => new Promise((resolve) => { answer = resolve; })) });
+    const controller = new AbortController();
+    const running = backendOf(slow).run(definition, [], { ...limits(), signal: controller.signal }, { requestDigest: DIGEST, repeat: false });
+    await vi.waitFor(() => expect(answer).toBeDefined());
+    // Its time runs out while the policy is read: the seller stops waiting, and then the graph may be sold.
+    controller.abort();
+    answer!({ accessPolicy: 0 });
+    await expect(running).rejects.toThrow(/too little of the call's time is left for its run/);
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it('starts nothing that could outlast the call, once its checks took more of its time than the run leaves', async () => {
+    const definition = await described();
+    let now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      // Its program may take 20 s of the call's 30 s: a policy read of 15 s leaves too little.
+      const slow = nodeWith([ITEM], { getContextGraphOnChainPolicy: vi.fn(async () => { now += 15_000; return { accessPolicy: 0 }; }) });
+      await expect(backendOf(slow).run(definition, [], limits(), { requestDigest: DIGEST, repeat: false })).rejects.toThrow(/too little of the call's time/);
+      expect(invoke).not.toHaveBeenCalled();
+      // One of 5 s leaves enough: it runs.
+      invoke.mockResolvedValue({ outputs: [] });
+      const quick = nodeWith([ITEM], { getContextGraphOnChainPolicy: vi.fn(async () => { now += 5_000; return { accessPolicy: 0 }; }) });
+      expect(await backendOf(quick).run(definition, [], limits(), { requestDigest: DIGEST, repeat: false })).toEqual([]);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it('runs nothing while the Graph Computer is off', async () => {
     const definition = await described();
     runtime = null;

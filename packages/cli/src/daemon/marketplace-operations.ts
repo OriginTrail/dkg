@@ -284,7 +284,9 @@ export function graphOperationBackend(node: DKGAgent, terms: OperationTerms, gra
         name: program!.label ?? terms.operationIri, ...(program!.description ? { description: program!.description } : {}),
       };
     },
-    async run(definition, inputs, _limits, call) {
+    async run(definition, inputs, limits, call) {
+      // The call's time, from when the seller asked: its checks below take of it, and its run must fit what is left.
+      const deadline = Date.now() + limits.timeoutMs;
       const [runtime, config] = [graphComputer.runtime(), graphComputer.config()];
       if (!runtime || !config) throw new Error('the Graph Computer is off');
       const invocationId = invocationIdOf(call.requestDigest);
@@ -297,6 +299,10 @@ export function graphOperationBackend(node: DKGAgent, terms: OperationTerms, gra
         if (!(await graphSellable(node, graph))) throw new Error(`${graph} is no longer a graph this node may sell`);
       }
       const approval = gated.approvals[0]!;
+      // Nothing starts once the seller stopped waiting, nor a run that could outlast the call: its own time must be left.
+      if (limits.signal.aborted || Date.now() + approval.typescript!.timeoutMs > deadline) {
+        throw new Error('too little of the call\'s time is left for its run');
+      }
       try {
         const result = await invokeBoundSemanticProgram(node, runtime, terms.contextGraphId, terms.operationIri, invocationId, config, terms.invokeAs, {
           inputs: inputs as unknown[], expectedBindingDigest: programBindingDigest(approval),
