@@ -178,12 +178,18 @@ describe("an operation's call", () => {
     expect(callCommitmentOf(OPERATION, OPERATION_INPUTS, OPERATION_FAILED)).not.toBe(callCommitmentOf(OPERATION, OPERATION_INPUTS, OPERATION_OUTPUT));
   });
 
-  it('commits to the definition, the inputs and the outputs, tagged 0xfe', () => {
-    const json = canonicalizeJson(['graph-operation', OPERATION.operationIri, definitionDigestOf(OPERATION), OPERATION_INPUTS, OPERATION_OUTPUT] as never);
+  it('commits to what runs, by its service id, the inputs and the outputs, tagged 0xfe', () => {
+    const json = canonicalizeJson(['graph-operation', OPERATION.operationIri, callServiceIdOf(OPERATION), OPERATION_INPUTS, OPERATION_OUTPUT] as never);
     const commitment = ethers.keccak256(ethers.concat([new Uint8Array([0xfe]), ethers.toUtf8Bytes(json)]));
     expect(callCommitmentOf(OPERATION, OPERATION_INPUTS, OPERATION_OUTPUT)).toBe(commitment);
     expect(callCommitmentOf(OPERATION, [], OPERATION_OUTPUT)).not.toBe(commitment);
     expect(callCommitmentOf(OPERATION, OPERATION_INPUTS, ['{}'])).not.toBe(commitment);
+    // Not to its name or description: its sellers under other names, and a seller after a rename, commit alike.
+    const renamed = { ...OPERATION, name: 'Hottest, renamed', description: 'Another description' };
+    expect(definitionDigestOf(renamed)).not.toBe(definitionDigestOf(OPERATION));
+    expect(callCommitmentOf(renamed, OPERATION_INPUTS, OPERATION_OUTPUT)).toBe(commitment);
+    // What runs is another commitment.
+    expect(callCommitmentOf({ ...OPERATION, sourceHash: 'f'.repeat(64) }, OPERATION_INPUTS, OPERATION_OUTPUT)).not.toBe(commitment);
   });
 });
 

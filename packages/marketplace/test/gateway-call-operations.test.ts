@@ -8,7 +8,9 @@
  * sell it), its inputs checked before anything is signed, its outputs checked
  * against its receipt, a program's failure paid as its fixed answer, a seller
  * that could not run a call left out for thirty seconds, and a repeat that
- * reaches the seller after a restart answered from the record.
+ * reaches the seller after a restart answered from the record. A seller that
+ * names it otherwise than the offer the call was shaped from, or renames it
+ * before a repeat, is answered alike: its receipt commits to what runs.
  */
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -47,6 +49,8 @@ const NODE = new ethers.Wallet(`0x${'22'.repeat(32)}`);
 const OPERATION = operationOf();
 const OP = callServiceIdOf(OPERATION);
 const OTHER_PROGRAM = operationOf({ sourceHash: 'f6'.repeat(32) });
+/** The operation under another name and description: the same service, as another seller, or a rename, says it. */
+const RENAMED: GraphOperationDefinition = { ...OPERATION, name: 'Hottest device, named anew', description: 'Another description' };
 const PRICE = 70n;
 
 let dir: string;
@@ -62,6 +66,8 @@ let sends: number;
 let tamper: ((answer: SellerResponse) => unknown) | undefined;
 /** Whether the next answer is lost on its way back, with the seller restarting before the call comes again. */
 let loseNext: boolean;
+/** What the seller's backend reads once it restarts, if it reads another definition then. */
+let restartAs: GraphOperationDefinition | undefined;
 /** The router's clock: how long it leaves a seller out. */
 let now: number;
 
@@ -106,6 +112,7 @@ async function setUp(definitions: GraphOperationDefinition[] = [OPERATION]): Pro
       if (loseNext) {
         // The answer is lost on its way back, and the seller restarts, its memory empty, before the call comes again.
         loseNext = false;
+        if (restartAs) backend.definition = restartAs;
         seller = await startSeller();
         return new TextEncoder().encode('RESPONSE_GONE');
       }
@@ -128,6 +135,7 @@ beforeEach(async () => {
   sends = 0;
   tamper = undefined;
   loseNext = false;
+  restartAs = undefined;
   now = Date.now();
 });
 afterEach(async () => {
@@ -221,6 +229,25 @@ describe('an operation called through the gateway', () => {
     expect(body(answer).output).toEqual(OPERATION_OUTPUT);
     expect(sends).toBe(2);
     expect(backend.runs.map((r) => r.call.repeat)).toEqual([false, true]);
+    expect(backend.executions).toBe(1);
+  });
+
+  it('is answered by a seller that names it otherwise than the offer the call was shaped from', async () => {
+    // The only offer the gateway holds names it anew; its seller signs as it names it itself: one service, one commitment.
+    await setUp([RENAMED]);
+    expect(callServiceIdOf(RENAMED)).toBe(OP);
+    const answer = await run({ service: OP, inputs: OPERATION_INPUTS });
+    expect([answer.status, body(answer).output]).toEqual([200, OPERATION_OUTPUT]);
+    expect(backend.runs[0]!.definition.name).toBe(OPERATION.name);
+  });
+
+  it('is answered from its execution record when the seller restarts renamed before the repeat', async () => {
+    await setUp();
+    loseNext = true;
+    restartAs = RENAMED;
+    const answer = await run({ service: OP, inputs: OPERATION_INPUTS });
+    expect([answer.status, body(answer).output]).toEqual([200, OPERATION_OUTPUT]);
+    expect(backend.runs.map((r) => [r.call.repeat, r.definition.name])).toEqual([[false, OPERATION.name], [true, RENAMED.name]]);
     expect(backend.executions).toBe(1);
   });
 });

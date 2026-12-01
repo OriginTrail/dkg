@@ -30,7 +30,10 @@
  * id, which is keccak256 of the model's URN.
  *
  * **What a receipt commits to.** keccak256 of `0xfe`, then the UTF-8 of the
- * RFC 8785 JSON of `[kind, IRI, definition digest, inputs, output]`. The
+ * RFC 8785 JSON of `[kind, IRI, what runs, inputs, output]`. What runs is a
+ * saved query's definition digest, which its IRI fixes, or an operation's
+ * service id, which leaves out its name and description: its sellers under
+ * other names, and a seller after a rename, commit to an answer alike. The
  * inputs are not in the signed request, so the commitment is what ties an
  * output to the call's own. `0xfe` is never in UTF-8, nor the `0xff` that
  * starts a model's result with tool calls.
@@ -458,9 +461,13 @@ export function callOutputOf(definition: CallDefinition, raw: unknown, limits: {
 /** The first byte of a call's committed bytes: never in UTF-8, and not a model's tool-call tag (`0xff`). */
 const CALL_RESULT_TAG = 0xfe;
 
-/** What a call's receipt commits to: its definition, its inputs and its output (the module comment). */
+/** What a receipt commits to of what runs (the module comment): a saved query's definition digest, an operation's service id. */
+const whatRunsOf = (definition: CallDefinition): string =>
+  (definition.kind === 'graph-operation' ? graphOperationServiceIdOf(definition) : definitionDigestOf(definition));
+
+/** What a call's receipt commits to: what runs, its inputs and its output (the module comment). */
 export function callCommitmentOf(definition: CallDefinition, inputs: CallInputs, output: unknown): string {
-  const json = canonicalizeJson([definition.kind, callTargetOf(definition), definitionDigestOf(definition), inputs, output] as CanonicalJsonValue);
+  const json = canonicalizeJson([definition.kind, callTargetOf(definition), whatRunsOf(definition), inputs, output] as CanonicalJsonValue);
   const utf8 = ethers.toUtf8Bytes(json);
   const bytes = new Uint8Array(utf8.length + 1);
   bytes[0] = CALL_RESULT_TAG;
