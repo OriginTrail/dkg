@@ -457,6 +457,38 @@ finalized chain state, private graphs require verified current membership, and
 only an operator assertion may mark a provider graph-complete. Broad automatic
 provider trust is not inferred from peer discovery.
 
+## Ordinary share observation recovery
+
+On a persistent node, a new local ordinary share records its exact author, seal digest,
+asset coordinate and immutable share operation before its SWM commit. This reuses the
+node-owned `owed-share-inventory-v1` queue with version-2 records (at most 4 KiB each).
+An immutable promote envelope alone cannot represent an unfinished observation: it
+has no acknowledgement state. Existing bound jobs keep their queue ownership and
+version-1 post-commit markers. Ephemeral nodes retain process-local observation only.
+
+At startup and during bounded background retries, the owner rechecks the exact shared
+workspace head and seal, current signing authority, selected catalog lane, authority
+generation and VM confirmation. An inactive lane retains work for later settlement.
+Reopening WM does not invalidate the previous shared head. A strictly newer head or a
+confirmed public asset excludes the old row; policy exclusion removes its marker.
+A precommit intent with no matching committed head waits for the existing share
+operation to finish; this observer cannot replay a promotion or submit a transaction.
+A discarded or replaced uncommitted intent is retired. Corrupt evidence, permanent
+signer failure and storage errors retain the marker and log bounded-backoff failures
+for inspection. Shutdown drains the running attempt before persistence is closed.
+
+An acknowledged inventory row plus accepted projection scheduling removes the marker.
+If the process stops after the inventory commit but before removal, restart observes
+the existing row and schedules projection without another inventory mutation. Remote
+captures and deliberately legacy/catalog-disabled shares do not create local signing
+obligations. Previously completed shares without a marker are not backfilled by
+scanning stored seals or remote metadata. This cutover applies to new local ordinary
+shares; an existing promote job can acquire ownership when replayed by its own worker.
+Older binaries preserve but cannot consume version-2 files: drain them with this
+version before downgrade. Pending or unreadable files must not be deleted merely
+because they are old; completed and deliberately excluded files are garbage-collected
+by acknowledgement. No chain publication is performed by this recovery owner.
+
 ## Confirmed publication obligations
 
 For catalog-enabled root graphs, a confirmed publication records a version-2

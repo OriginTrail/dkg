@@ -1544,6 +1544,11 @@ export class DKGAgent extends DKGAgentBase {
       // A member writes into a sub-graph the graph's owner registered (#3293).
       resolveUnregisteredSubGraph: async (contextGraphId, subGraphName) =>
         await agentRef?.resolveSubGraphRegistration(contextGraphId, subGraphName) ?? { registered: false },
+      retainPreparedSwmObservation: async identity => {
+        if (resolvedConfig.dataDir === undefined) return;
+        if (!agentRef) throw new Error('Local share observation owner is unavailable');
+        await agentRef.retainPreparedSwmObservationV1(identity);
+      },
       resolveDurableRootPromotionAtomicCompanion: Object.assign((
         input: Readonly<DurableRootPromotionIdentity>,
       ) => {

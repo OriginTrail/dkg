@@ -12,7 +12,9 @@
  */
 
 import { admitDurableSwmInventoryProjectionV1 } from './internal/durable-swm-inventory-execution.js';
-import type { OperationContext } from '@origintrail-official/dkg-core';
+import { computeCanonicalGraphScopedAuthorSealDigestV1, type OperationContext } from '@origintrail-official/dkg-core';
+import { readOrdinarySwmObservationIntent, type PreparedSwmObservation } from '@origintrail-official/dkg-publisher';
+import { assertShareInventorySigningCapability } from './internal/promote/share-inventory-signing-capability.js';
 import { withOwnedRpcRequestContext } from '@origintrail-official/dkg-chain';
 import { withDefaultStoreWorkPriority } from '@origintrail-official/dkg-storage';
 
@@ -101,6 +103,27 @@ export class Rfc64OwedShareInventoryMethods extends DKGAgentBase {
     return true;
   }
 
+  /** Persist ordinary local observation ownership before any external confirmation or SWM commit. */
+  async retainPreparedSwmObservationV1(this: DKGAgent, prepared: PreparedSwmObservation): Promise<void> {
+    if (!this.config.dataDir) return;
+    let required: boolean;
+    try { required = this.requiresRfc64ShareInventoryV1(prepared.contextGraphId, prepared.subGraphName); }
+    catch (cause) { if (!(cause instanceof SwmCatalogAuthorityNotReady)) throw cause; required = true; }
+    if (!required) return;
+    const store = this.rfc64PersistenceV1?.owedShareInventories;
+    if (!store) throw new Error('Start the node before sharing: durable inventory ownership is unavailable');
+    if (prepared.agentAddress.toLowerCase() !== prepared.seal.authorAddress.toLowerCase()) {
+      throw new Error('Local share lifecycle identity differs from its inventory author');
+    }
+    await assertShareInventorySigningCapability(this, prepared.agentAddress);
+    await store.put(snapshotRfc64OwedShareInventoryV1({
+      version: 2, contextGraphId: prepared.contextGraphId, subGraphName: prepared.subGraphName ?? null,
+      authorAddress: prepared.agentAddress.toLowerCase(), assertionCoordinate: prepared.assertionName,
+      sealDigest: computeCanonicalGraphScopedAuthorSealDigestV1(prepared.seal), shareOperationId: prepared.shareOperationId,
+    }));
+    this.requestRfc64OwedShareInventoryDrainV1();
+  }
+
   /** One attempt at an owed row, under the asset's inventory write lock. */
   async drainRfc64OwedShareInventoryV1(
     this: DKGAgent, marker: Readonly<Rfc64OwedShareInventoryV1>, ctx: OperationContext,
@@ -117,13 +140,29 @@ export class Rfc64OwedShareInventoryMethods extends DKGAgentBase {
     }, async (): Promise<OwedShareInventoryDrainOutcomeV1> => {
       let result: SwmInventoryAttemptOutcome;
       try {
-        result = await runtime.runInventoryWriteExclusive(asset, () => this.tryCommitRfc64SwmAuthorInventoryV1(params));
+        const attempt = await runtime.runInventoryWriteExclusive(asset, async () => {
+          const result = await this.tryCommitRfc64SwmAuthorInventoryV1(params);
+          // Exact committed workspace evidence wins over a newer draft's lifecycle.
+          // A write-ahead obligation with no head yet remains pending only while
+          // its immutable promote intent and seal still own the lifecycle.
+          if (result.status === 'uncommitted' && marker.version === 2) {
+            if (await readOrdinarySwmObservationIntent(this.store, marker) === 'pending') return 'pending';
+            // The publisher may have committed and reopened WM between our head
+            // and intent reads. Recheck the committed head before retiring work.
+            const current = await this.tryCommitRfc64SwmAuthorInventoryV1(params);
+            return current.status === 'uncommitted' ? 'superseded' : current;
+          }
+          return result;
+        });
+        if (attempt === 'pending') return 'waiting';
+        if (attempt === 'superseded') return 'superseded';
+        result = attempt;
       } catch (error) {
         const cause = error instanceof SwmInventoryWriteFailure ? error.cause : error;
         if (cause instanceof SwmCatalogAuthorityNotReady) return 'lane-closed';
         throw error;
       }
-      if (result.status === 'superseded') return 'superseded';
+      if (result.status === 'superseded' || result.status === 'uncommitted') return 'superseded';
       if (result.status === 'dormant') {
         if (result.dormantReason === 'inactive-lane') return 'lane-closed';
         return result.dormantReason === 'authority-transition' ? 'waiting' : result.dormantReason;
