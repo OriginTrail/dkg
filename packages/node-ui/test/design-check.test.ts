@@ -4,7 +4,7 @@
 // one. These tests keep its suggestions right, and run it over the UI so a value off the
 // system fails here with that suggestion attached.
 import { execFileSync, spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -667,6 +667,19 @@ describe('design check', { timeout: 60_000 }, () => {
       const found = results.flatMap((r) => r.findings.filter((f) => f.offScale).map((f) => `${r.file}:${f.line} ${f.prop}`));
       expect(found.sort()).toEqual(['src/ui/styles/a.css:2 gap', 'src/ui/styles/b.css:2 padding', 'src/ui/styles/c.css:2 gap', 'src/ui/styles/café.css:1 padding']);
       expect(run.status).toBe(1);
+
+      // The same checkout through a symlink, as macOS's tmpdir is (/var is /private/var):
+      // git reports the real path, and the check still lines the package up with it.
+      const link = `${repo}-link`;
+      symlinkSync(repo, link, 'junction');
+      try {
+        const linked = join(link, 'packages/node-ui');
+        const viaLink = spawnSync(process.execPath, [SCRIPT, '--changed', 'main', '--json'], { cwd: linked, encoding: 'utf8', env: { ...process.env, DESIGN_CHECK_PKG: linked } });
+        expect(JSON.parse(viaLink.stdout)).toEqual(results);
+        expect(viaLink.status).toBe(1);
+      } finally {
+        rmSync(link, { force: true });
+      }
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }

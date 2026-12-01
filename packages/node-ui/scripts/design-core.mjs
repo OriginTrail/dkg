@@ -4,7 +4,7 @@
 // whole file. Typed end to end with the rule, suggestion, CSS and JSX modules, and
 // checked by tsc (tsconfig.type-tests.json), so a change on one side of a contract
 // shows up on the other.
-import { readFileSync, readdirSync } from 'node:fs';
+import { readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { NAMED_COLOURS, parseColour } from './colour.mjs';
@@ -42,8 +42,10 @@ export { declarations, parseColour };
 /** A finding where it is in a file. `written` is the value as written, when a variable was put in; `usedAt` is the line of a use reported at the variable definition that changed it (--changed). @typedef {Finding & { line: number, prop?: string, written?: string, usedAt?: number }} Reported */
 
 // DESIGN_CHECK_PKG points the check at another copy of the package: the tests use it
-// to run --changed against a git repository of their own.
-export const PKG = process.env.DESIGN_CHECK_PKG ? resolve(process.env.DESIGN_CHECK_PKG) : resolve(dirname(fileURLToPath(import.meta.url)), '..');
+// to run --changed against a git repository of their own. The package is used by its
+// real path: git reports the repository's real path, so a package reached through a
+// symlink (macOS's tmpdir: /var is /private/var) would otherwise sit outside it.
+export const PKG = realpathSync(process.env.DESIGN_CHECK_PKG ? resolve(process.env.DESIGN_CHECK_PKG) : resolve(dirname(fileURLToPath(import.meta.url)), '..'));
 export const UI = join(PKG, 'src/ui');
 export const THEME = join(UI, 'styles/00-theme.css');
 
