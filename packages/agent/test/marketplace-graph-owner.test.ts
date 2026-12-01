@@ -121,6 +121,14 @@ describe("a context graph's owner as the chain says now", () => {
     expect(bare.reads[0]![0]).toBe(42n);
   });
 
+  it('checks a local graph named 42 bound to slot 42 against its committed name, as a name and not a bare slot', async () => {
+    const bound = { binding: { kind: 'registered', onChainId: 42n, provenance: 'authoritative' } };
+    // Slot 42 holds another graph now, as after a chain reset: no owner.
+    expect(await ownerOf(hostWith(fresh(snapshotOf({ nameHash: contextGraphNameCommitmentOf('cg-other') })), bound).host, '42')).toBeUndefined();
+    // Slot 42 holds the graph committed under "42": its owner.
+    expect(await ownerOf(hostWith(fresh(snapshotOf({ nameHash: contextGraphNameCommitmentOf('42') })), bound).host, '42')).toBe(OWNER.toLowerCase());
+  });
+
   it('takes a tighter bound on age when asked', async () => {
     const { host } = hostWith(fresh(snapshotOf(), 4_000));
     expect(await ownerOf(host)).toBe(OWNER.toLowerCase());
