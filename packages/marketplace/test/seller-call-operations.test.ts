@@ -76,11 +76,15 @@ const offers: OfferAssets = {
 const setting = (over: Partial<SellerCallSetting> = {}): SellerCallSetting =>
   ({ pricePerUnit: PRICE, capacity: 2, timeoutMs: 30_000, maxRows: 1_000, maxResultBytes: 65_536, backend, ...over });
 
+/** The sellers a test started: stopped before its folder goes, so no offer job they started still writes in it. */
+const started: Seller[] = [];
+
 async function ready(over: { call?: Partial<SellerCallSetting>; offers?: boolean } = {}): Promise<Seller> {
   const seller = new Seller({
     chain, dir, services: [], calls: [setting(over.call)], signer: SELLER.address, peerId: 'seller-peer', stopServingSeconds: 180, tickSeconds: 300,
     ...(over.offers ? { offers } : {}), log: (m) => logs.push(m),
   });
+  started.push(seller);
   await seller.load();
   await seller.tick();
   return seller;
@@ -126,6 +130,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   vi.restoreAllMocks();
+  await Promise.all(started.splice(0).map((seller) => seller.stop()));
   await rm(dir, { recursive: true, force: true });
 });
 
