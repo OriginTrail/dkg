@@ -95,7 +95,7 @@ describe('a definition', () => {
 
   it.each([
     [null, /known kind/],
-    [{ kind: 'graph-operation' }, /known kind/],
+    [{ kind: 'program' }, /known kind/],
     [{ rank: 1.5 }, /rank/],
     [{ view: 'working-memory' }, /view/],
     [{ parameters: [{ name: '1bad', type: 'string' }] }, /parameters/],

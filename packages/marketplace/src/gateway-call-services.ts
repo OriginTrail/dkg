@@ -7,7 +7,9 @@
  * of it and whether it is funded, and `POST /api/marketplace/v1/calls/run`,
  * one call, as `{ service, inputs }`.
  *
- * `service` is the call service's id, or the IRI it sells (a saved query's).
+ * `service` is the call service's id, or a saved query's IRI. An operation is
+ * called by its id, since its IRI names each of its approved programs: one
+ * named by its IRI is refused with the ids its offers sell it under.
  * A call goes through the gateway's flow (gateway.ts) as its shape makes it:
  *   - the key's services are checked first, and then the call takes its
  *     place in the gateway before anything is read: its offers too;
@@ -26,9 +28,10 @@ import {
   CALL_LIMITS,
   callCommitmentOf,
   callInputsOf,
+  callOutputOf,
   callTargetOf,
-  catalogQueryOutputOf,
   catalogQueryServiceIdOf,
+  type CallDefinition,
   type CallInputs,
 } from './calls.js';
 import type { CallOptions, CallShape, Gateway, GatewayAnswer, GatewayCaller, PreparedCall } from './gateway.js';
@@ -38,6 +41,13 @@ import { WireError, callResponseFromWire } from './wire.js';
 
 const fail = (status: number, code: string, message: string, more: Record<string, unknown> = {}): GatewayAnswer =>
   ({ status, body: { error: { code, message, type: 'marketplace' }, ...more } });
+
+/** What a buyer gives a call: a saved query's parameters, or an operation's program, what it may run, and the bounds of its inputs. */
+function takes(definition: CallDefinition) {
+  if (definition.kind === 'catalog-query') return { parameters: definition.parameters };
+  const { programIri, sourceHash, grants } = definition;
+  return { programIri, sourceHash, grants, inputs: { type: 'array', maxBytes: CALL_LIMITS.operationInputBytes, maxDepth: CALL_LIMITS.operationInputDepth } };
+}
 
 /** What a call service's offers say of it: what it sells, its price range among its sellers, and whether it is funded. */
 function serviceOf(serviceId: string, offers: readonly CallOffer[], funded: boolean) {
@@ -52,7 +62,7 @@ function serviceOf(serviceId: string, offers: readonly CallOffer[], funded: bool
     name: definition.name,
     ...(definition.description !== undefined ? { description: definition.description } : {}),
     contextGraphId: definition.contextGraphId,
-    parameters: definition.parameters,
+    ...takes(definition),
     sellers: own.length,
     ...amount('priceMin', own[0]!.pricePerUnit),
     ...amount('priceMax', own[own.length - 1]!.pricePerUnit),
@@ -81,21 +91,35 @@ export async function runCall(gateway: Gateway, caller: GatewayCaller, raw: unkn
   if (typeof call?.service !== 'string' || call.service === '') {
     return fail(400, 'bad_request', 'service is required: a call service id, or the IRI it sells');
   }
-  const serviceId = ethers.isHexString(call.service, 32) ? call.service.toLowerCase() : catalogQueryServiceIdOf(call.service);
-  const prepared: PreparedCall = { serviceId, prepare: (epoch) => callShapeOf(gateway, serviceId, call.inputs, epoch) };
+  const byId = ethers.isHexString(call.service, 32);
+  const serviceId = byId ? call.service.toLowerCase() : catalogQueryServiceIdOf(call.service);
+  const named = byId ? undefined : call.service;
+  const prepared: PreparedCall = { serviceId, prepare: (epoch) => callShapeOf(gateway, serviceId, named, call.inputs, epoch) };
   return gateway.paidCall(caller, prepared, options);
 }
 
-/** A call's shape in `epoch`, from the definition the service's offers carry, or the answer that refuses the call. */
-async function callShapeOf(gateway: Gateway, serviceId: string, rawInputs: unknown, epoch: number): Promise<CallShape | GatewayAnswer> {
-  const offer = (await gateway.router.callOffersOf([epoch])).find((o) => o.serviceId === serviceId);
+/**
+ * A call's shape in `epoch`, from the definition the service's offers carry, or the answer that refuses the call.
+ * `named` is the IRI the call named its service by, if it did: one that only operations sell is refused with their ids.
+ */
+async function callShapeOf(
+  gateway: Gateway, serviceId: string, named: string | undefined, rawInputs: unknown, epoch: number,
+): Promise<CallShape | GatewayAnswer> {
+  const offers = await gateway.router.callOffersOf([epoch]);
+  const offer = offers.find((o) => o.serviceId === serviceId);
+  if (!offer && named !== undefined) {
+    const operations = offers.filter((o) => o.definition.kind === 'graph-operation' && o.target === named).map((o) => o.serviceId);
+    if (operations.length > 0) {
+      return fail(400, 'service_id_required', 'an operation is called by its service id', { serviceIds: [...new Set(operations)].sort() });
+    }
+  }
   if (!offer) return fail(404, 'unknown_service', 'no seller offers this call service in this epoch', { serviceId });
   const { definition } = offer;
   let inputs: CallInputs;
   try {
     inputs = callInputsOf(definition, rawInputs);
   } catch (err) {
-    return fail(400, 'bad_inputs', err instanceof WireError ? err.message : 'the inputs do not fit the query');
+    return fail(400, 'bad_inputs', err instanceof WireError ? err.message : 'the inputs do not fit the call service');
   }
   const shape: CallShape<{ kind: 'call'; output: unknown }> = {
     serviceId,
@@ -107,7 +131,7 @@ async function callShapeOf(gateway: Gateway, serviceId: string, rawInputs: unkno
     commitmentOf(result) {
       // An output not of its kind's shape, or past what any offer may state, commits to nothing a receipt can.
       try {
-        catalogQueryOutputOf(result.output, CALL_LIMITS);
+        callOutputOf(definition, result.output, CALL_LIMITS);
       } catch {
         return '';
       }

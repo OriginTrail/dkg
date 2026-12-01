@@ -95,7 +95,7 @@ import { MODEL_OFFERS, OfferJob, type Listing, type OfferAssets } from './offer-
 import { CALL_OFFERS, type CallServiceOffer, type OfferedCall } from './offers-call.js';
 import { ServiceBackend } from './seller-backend.js';
 import { inputUnitsBound } from './seller-bounds.js';
-import { CallServices, type CallServeAnswer, type SellerCallService } from './seller-call.js';
+import { CallServices, type CallServeAnswer, type SellerCallService, type SellerCallSetting } from './seller-call.js';
 import { answerOf, minBig, pricesFrom, resultOf } from './seller-results.js';
 import {
   PEER_LIMITS,
@@ -171,7 +171,7 @@ export interface SellerDeps {
   dir: string;
   services: SellerService[];
   /** The call services it sells (seller-call.ts). Given, even empty, its call offers are kept: withdrawn once none is named. */
-  calls?: SellerCallService[];
+  calls?: SellerCallSetting[];
   /** The operational wallet that signs receipts and offers. */
   signer: string;
   /** The node's own libp2p peer id: its offers name it, and buyers dial it. */

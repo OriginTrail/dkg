@@ -11,6 +11,11 @@
  *   offered nor served; a read that fails, or takes longer than a call may,
  *   keeps the last. The services are read at once, beside landing, which
  *   never waits for them (seller.ts).
+ * - **Its service id.** A saved query's is fixed by its IRI. An operation's is
+ *   its approval's (calls.ts), read with its definition: when what the approval
+ *   runs changes, the service is sold under its new id, and the old one is
+ *   withdrawn. Its calls served under the old id are still answered when
+ *   repeated while their answers are kept.
  * - **Its turn.** A service runs `capacity` calls at once. A call beyond them
  *   waits its turn while it can still be served within the time its buyer
  *   waits and before its request expires; past that it is refused.
@@ -22,12 +27,14 @@
  *   the output; the answer is kept in memory a while (`ANSWER_KEPT_MS`), so a
  *   repeat is answered from it and nothing runs again.
  * - **A repeat once that is gone**, as after a restart: only with the inputs
- *   of the call served, and only before its request expires. The call runs
- *   once more, and its answer goes back when it commits to what the receipt
- *   does. When it does not (its data changed, or it reads the clock), the
- *   repeat is refused, and so is every later one. The receipt stands: the
- *   seller cannot tell an answer lost on the way from one its buyer holds,
- *   and a served call is never left unpaid.
+ *   of the call served, and only before its request expires. Its backend
+ *   answers it again (`CallRun.repeat`): a saved query runs once more, and an
+ *   operation's answer is read from its execution record, so it never runs
+ *   twice. The answer goes back when it commits to what the receipt does. When
+ *   it does not (its data changed, or it reads the clock), or the backend has
+ *   lost it, the repeat is refused, and so is every later one. The receipt
+ *   stands: the seller cannot tell an answer lost on the way from one its
+ *   buyer holds, and a served call is never left unpaid.
  */
 import {
   QUERY_INFERENCE_RECEIPT_TYPES,
@@ -40,8 +47,8 @@ import {
   CallOutputError,
   callCommitmentOf,
   callInputsOf,
+  callOutputOf,
   callServiceIdOf,
-  catalogQueryOutputOf,
   inputsDigestOf,
   type CallDefinition,
   type CallInputs,
@@ -69,16 +76,26 @@ export const DEFAULT_CALL_CAPACITY = 2;
 /** Served calls run again to another answer, kept so their later repeats run nothing: the newest this many. */
 const GONE_KEPT = 10_000;
 
-/** What runs a call service's calls: the daemon's, over the node's own store. */
+/** What runs a call service's calls: the daemon's, over the node's own store, or through its Graph Computer. */
 export interface CallBackend {
   /** The definition as it can be sold now; `null` when it cannot. Read when the seller loads and at each tick. */
   describe(): Promise<CallDefinition | null>;
   /**
-   * Run `definition` with `inputs`, which the seller checked against it, within `limits`. The output is what the
-   * backend read; the seller checks it against the limits. Throws `CallRefused` for a call refused as asked; anything
-   * else is a failure.
+   * Run `definition` with `inputs`, which the seller checked against it, within `limits`, for the call `call`. The
+   * output is what the backend read; the seller checks it against the limits. A repeat (`call.repeat`) is of a call
+   * served before whose answer the seller no longer keeps: a backend that keeps its runs' answers gives it from there
+   * and runs nothing, and throws `CallAnswerGone` when it has none; one that keeps none runs the call again. Throws
+   * `CallRefused` for a call refused as asked; anything else is a failure.
    */
-  run(definition: CallDefinition, inputs: CallInputs, limits: CallRunLimits): Promise<unknown>;
+  run(definition: CallDefinition, inputs: CallInputs, limits: CallRunLimits, call: CallRun): Promise<unknown>;
+}
+
+/** The call a run is for. */
+export interface CallRun {
+  /** The digest of its request: a backend that keeps its runs keys them by it, so a repeat of the call finds its run. */
+  requestDigest: string;
+  /** Whether it was served before, and runs again for a repeat whose answer the seller no longer keeps. */
+  repeat: boolean;
 }
 
 export interface CallRunLimits {
@@ -96,9 +113,18 @@ export class CallRefused extends Error {
   }
 }
 
-/** A call service a seller sells, from its settings. */
-export interface SellerCallService {
-  serviceId: string;
+/** A repeat its backend cannot answer: what it kept of the call is gone. The repeat is refused, and the receipt stands. */
+export class CallAnswerGone extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CallAnswerGone';
+  }
+}
+
+/** A call service in a seller's settings. */
+export interface SellerCallSetting {
+  /** Its service id, when its settings fix it: a saved query's, by its IRI. An operation's is read with its definition. */
+  serviceId?: string;
   /** Wei per call, for epochs whose price is not frozen yet. */
   pricePerUnit: bigint;
   /** Calls it runs at once. */
@@ -108,6 +134,11 @@ export interface SellerCallService {
   maxRows: number;
   maxResultBytes: number;
   backend: CallBackend;
+}
+
+/** A call service a seller sells: a setting under the service id it sells now, or sold before. */
+export interface SellerCallService extends SellerCallSetting {
+  serviceId: string;
 }
 
 /** A served call to a call service, as it is answered. */
@@ -136,7 +167,7 @@ export interface CallServicesDeps {
   chain: MarketplaceChainAdapter;
   ledger: SellerLedger;
   signer: string;
-  services: readonly SellerCallService[];
+  services: readonly SellerCallSetting[];
   /** Keep a call whose backend ran but gave nothing to sign, so a repeat does not run it again (seller.ts). */
   failedOnce(requestDigest: string, refused: ServeRefusal): ServeRefusal;
   log?: (message: string) => void;
@@ -144,10 +175,18 @@ export interface CallServicesDeps {
 
 const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
+/** A call service of the settings, its service as last read, and its definition then: `null` while it cannot be sold. */
+interface Entry {
+  setting: SellerCallSetting;
+  service?: SellerCallService;
+  definition: CallDefinition | null;
+  read: boolean;
+}
+
 export class CallServices {
-  readonly services: ReadonlyMap<string, SellerCallService>;
-  /** service id => its definition as last read; `null` while it cannot be sold. */
-  private readonly pinned = new Map<string, CallDefinition | null>();
+  /** Every service id its call services were sold under since it started, by service id: a call to one is a call service's. */
+  readonly services = new Map<string, SellerCallService>();
+  private readonly entries: Entry[];
   /** service id => its calls running, and those waiting their turn, oldest first. */
   private readonly turns = new Map<string, { running: number; waiting: Array<() => void> }>();
   /** request digest => a served call's answer, while it may be repeated, and its output's size. */
@@ -159,55 +198,74 @@ export class CallServices {
   private readonly gone = new Map<string, ServeRefusal>();
 
   constructor(private readonly deps: CallServicesDeps) {
-    this.services = new Map(deps.services.map((s) => [s.serviceId.toLowerCase(), s]));
+    this.entries = deps.services.map((setting) => {
+      const service = setting.serviceId === undefined ? undefined : { ...setting, serviceId: setting.serviceId.toLowerCase() };
+      if (service) this.services.set(service.serviceId, service);
+      return { setting, ...(service ? { service } : {}), definition: null, read: false };
+    });
   }
 
   /**
    * Read each service's definition again, all at once, each within the time a call of it may run: one whose read
-   * fails or takes longer keeps the last; one for another service id, none.
+   * fails or takes longer keeps the last; one for another service id than its settings fix, none. An operation is
+   * sold under the id its definition names.
    */
   async refresh(): Promise<void> {
-    await Promise.all([...this.services].map(([serviceId, service]) => this.refreshOne(serviceId, service)));
+    await Promise.all(this.entries.map((entry) => this.refreshOne(entry)));
   }
 
-  private async refreshOne(serviceId: string, service: SellerCallService): Promise<void> {
+  private async refreshOne(entry: Entry): Promise<void> {
+    const was = entry.service?.serviceId;
+    let definition: CallDefinition | null;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const definition = await Promise.race([
-        service.backend.describe(),
+      definition = await Promise.race([
+        entry.setting.backend.describe(),
         new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error(`not read in ${service.timeoutMs} ms`)), service.timeoutMs);
+          timer = setTimeout(() => reject(new Error(`not read in ${entry.setting.timeoutMs} ms`)), entry.setting.timeoutMs);
         }),
       ]);
-      const fits = definition !== null && callServiceIdOf(definition) === serviceId;
-      if (definition !== null && !fits) this.deps.log?.(`[marketplace] the definition read for ${serviceId} is another service's: it is not sold`);
-      const was = this.pinned.get(serviceId);
-      if (was !== undefined && (was === null) !== !fits) {
-        this.deps.log?.(`[marketplace] ${serviceId} ${fits ? 'can be sold again' : 'can no longer be sold, and its offer is withdrawn'}`);
-      }
-      this.pinned.set(serviceId, fits ? definition : null);
     } catch (err) {
-      this.deps.log?.(`[marketplace] the definition of ${serviceId} was not read; the last stays: ${messageOf(err)}`);
+      this.deps.log?.(`[marketplace] the definition of ${was ?? 'a call service'} was not read; the last stays: ${messageOf(err)}`);
+      return;
     } finally {
       clearTimeout(timer);
     }
+    const id = definition && callServiceIdOf(definition);
+    const fixed = entry.setting.serviceId?.toLowerCase();
+    if (id && fixed !== undefined && id !== fixed) {
+      this.deps.log?.(`[marketplace] the definition read for ${fixed} is another service's: it is not sold`);
+      definition = null;
+    } else if (id && id !== was) {
+      entry.service = this.services.get(id) ?? { ...entry.setting, serviceId: id };
+      this.services.set(id, entry.service);
+      if (was) this.deps.log?.(`[marketplace] what ${was} sold changed: it is sold as ${id}, and the offer of ${was} is withdrawn`);
+    }
+    if (entry.read && (entry.definition === null) !== (definition === null)) {
+      this.deps.log?.(`[marketplace] ${entry.service?.serviceId} ${definition ? 'can be sold again' : 'can no longer be sold, and its offer is withdrawn'}`);
+    }
+    entry.definition = definition;
+    entry.read = true;
   }
 
   /** The definition a service sells now; `null` while it sells none, `undefined` for no call service of this seller. */
   definitionOf(serviceId: string): CallDefinition | null | undefined {
     const id = serviceId.toLowerCase();
     if (!this.services.has(id)) return undefined;
-    return this.pinned.get(id) ?? null;
+    return this.entries.find((e) => e.service?.serviceId === id)?.definition ?? null;
+  }
+
+  /** The service ids its call services are sold under: each one's now, or its last while it cannot be sold. */
+  listed(): string[] {
+    return this.entries.flatMap((e) => (e.service ? [e.service.serviceId] : []));
   }
 
   /** What the call services offer now: those whose definition can be sold. */
   offered(): OfferedCall[] {
-    return [...this.services.values()].flatMap((s) => {
-      const definition = this.pinned.get(s.serviceId.toLowerCase());
-      return definition
-        ? [{ serviceId: s.serviceId.toLowerCase(), definition, maxRows: s.maxRows, maxResultBytes: s.maxResultBytes, timeoutMs: s.timeoutMs, capacity: s.capacity }]
-        : [];
-    });
+    return this.entries.flatMap(({ service, definition }) =>
+      service && definition
+        ? [{ serviceId: service.serviceId, definition, maxRows: service.maxRows, maxResultBytes: service.maxResultBytes, timeoutMs: service.timeoutMs, capacity: service.capacity }]
+        : []);
   }
 
   /**
@@ -228,7 +286,7 @@ export class CallServices {
       if (!at.inTime()) return refusal('Expired');
       let output: unknown;
       try {
-        output = await this.runOnce(service, definition, inputs);
+        output = await this.runOnce(service, definition, inputs, { requestDigest: at.requestDigest, repeat: false });
       } catch (err) {
         return this.deps.failedOnce(at.requestDigest, this.refusalOf(service, err));
       }
@@ -286,7 +344,7 @@ export class CallServices {
     if (gone) return gone;
     if (this.deps.ledger.stateOf(digest) === 'refused') return refusal('Unavailable', 'the call was served; its answer is no longer kept');
     const service = this.services.get(served.request.serviceId.toLowerCase());
-    const definition = service && this.pinned.get(service.serviceId.toLowerCase());
+    const definition = service && this.definitionOf(service.serviceId);
     if (!service || !definition) return refusal('Unavailable', 'the call was served; its answer is no longer kept');
     let inputs: CallInputs;
     try {
@@ -303,7 +361,7 @@ export class CallServices {
     return rerun;
   }
 
-  /** A served call run once more, its answer given when it commits to what its receipt does; otherwise refused, its receipt standing. */
+  /** A served call answered again by its backend, its answer given when it commits to what its receipt does; otherwise refused, its receipt standing. */
   private async runAgain(
     service: SellerCallService,
     definition: CallDefinition,
@@ -315,10 +373,10 @@ export class CallServices {
     if (!release) return refusal('Unavailable', 'the service has as many calls as it runs at once');
     let output: unknown;
     try {
-      output = await this.runOnce(service, definition, inputs);
+      output = await this.runOnce(service, definition, inputs, { requestDigest: digest, repeat: true });
     } catch (err) {
       // A failure that may pass: a later repeat may find the answer.
-      if (!(err instanceof CallRefused || err instanceof CallOutputError)) return refusal('UpstreamError');
+      if (!(err instanceof CallRefused || err instanceof CallOutputError || err instanceof CallAnswerGone)) return refusal('UpstreamError');
       output = undefined;
     } finally {
       release();
@@ -340,7 +398,7 @@ export class CallServices {
   }
 
   /** One run of the backend, within the service's time, its output checked against the service's limits. */
-  private async runOnce(service: SellerCallService, definition: CallDefinition, inputs: CallInputs): Promise<unknown> {
+  private async runOnce(service: SellerCallService, definition: CallDefinition, inputs: CallInputs, call: CallRun): Promise<unknown> {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<never>((_, reject) => {
@@ -351,10 +409,10 @@ export class CallServices {
     });
     try {
       const output = await Promise.race([
-        service.backend.run(definition, inputs, { timeoutMs: service.timeoutMs, maxRows: service.maxRows, maxResultBytes: service.maxResultBytes, signal: controller.signal }),
+        service.backend.run(definition, inputs, { timeoutMs: service.timeoutMs, maxRows: service.maxRows, maxResultBytes: service.maxResultBytes, signal: controller.signal }, call),
         timeout,
       ]);
-      return catalogQueryOutputOf(output, service);
+      return callOutputOf(definition, output, service);
     } finally {
       clearTimeout(timer);
     }

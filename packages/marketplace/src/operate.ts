@@ -76,7 +76,7 @@ export async function sellerStatusView(seller: Seller) {
     gateView(chain, identityId),
     proved ? chain.getNodeEpochScore(times.epoch, identityId) : 0n,
     Promise.all(seller.wallets.map(async (address) => ({ address, ...amount('eth', (await chain.getWalletBalances(address)).eth, 'Ether') }))),
-    Promise.all([...seller.services.keys(), ...seller.calls.services.keys()].map((serviceId) => offeringView(seller, serviceId))),
+    Promise.all([...seller.services.keys(), ...seller.calls.listed()].map((serviceId) => offeringView(seller, serviceId))),
     proved ? chain.getNodeEpoch(identityId, times.epoch) : { servedValue: 0n, weightedValue: 0n },
     chain.epochPool(times.epoch),
   ]);
