@@ -786,6 +786,20 @@ describe.each(OXIGRAPH_STORES)('scoped reads on an Oxigraph store (%s)', (_kind,
     }
   });
 
+  it('preserves direct subquery syntax on confirmed-empty views and legacy routes', async () => {
+    const id = 'dataset-empty-direct-subquery';
+    const engine = new DKGQueryEngine(opened.store);
+    for (const options of [{ contextGraphId: id, view: 'shared-working-memory' as const },
+      { contextGraphId: id, graphSuffix: '_shared_memory' }, { contextGraphId: id }]) {
+      for (const inner of ['?s <urn:p> ?o', 'VALUES ?s { <urn:must-not-materialize> }']) {
+        const body = `SELECT ?s WHERE { ${inner} }`;
+        expect((await engine.query(`SELECT ?s WHERE { ${body} }`, options)).bindings).toEqual([]);
+        const count = await engine.query(`SELECT (COUNT(*) AS ?n) WHERE { ${body} }`, options);
+        expect(count.bindings[0]!.n).toMatch(/^"?0"?/);
+      }
+    }
+  });
+
   it('keeps VM members in combined suffix execution and models an empty family', async () => {
     const id = 'dataset-combined-suffix'; const root = `did:dkg:context-graph:${id}`;
     const vm = `${root}/_verifiable_memory/author/1`;

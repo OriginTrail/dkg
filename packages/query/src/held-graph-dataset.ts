@@ -3,6 +3,7 @@ import { isSparqlKeyword, type PreparedSparqlQuery, type SparqlLexicalToken } fr
 import { hasCallerGraphAssignmentsInside } from './sparql-caller-graph-read.js';
 import { hasOwnTriplePattern, isSubqueryGroup } from './sparql-graph-block.js';
 import { raceAgainstCallerAbort } from './caller-abort.js';
+import type { GraphRouteSelection } from './sparql-graph-scope.js';
 import { readStoredGraphs } from './explicit-graph-membership.js';
 import type { StoreReadLane } from './query-store-read-context.js';
 
@@ -16,6 +17,15 @@ export async function heldGraphDataset(
   signal?.throwIfAborted();
   const held = new Set(await raceAgainstCallerAbort(readStoredGraphs(catalog, authorized.filter(graph => fixed.has(graph))), signal));
   return authorized.filter(graph => !fixed.has(graph) || held.has(graph));
+}
+
+/** Confirmed absence is distinct from an unresolved empty list that may use legacy fallback. */
+export async function heldGraphSelection(
+  authorized: readonly string[], fixed: ReadonlySet<string>, catalog: StoreReadLane, signal?: AbortSignal,
+): Promise<GraphRouteSelection> {
+  const held = await heldGraphDataset(authorized, fixed, catalog, signal);
+  const [absentGraph] = authorized;
+  return held.length || absentGraph === undefined ? held : { kind: 'empty', absentGraph };
 }
 
 function isSymbol(token: SparqlLexicalToken | undefined, value: string): boolean {
