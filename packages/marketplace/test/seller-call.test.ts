@@ -271,6 +271,23 @@ describe('a call service\'s quotes and offers', () => {
     expect((await seller.quote({ services: [CALL] })).offers).toHaveLength(1);
   });
 
+  it('keeps its offer when the seller stops a read that then answers that nothing can be sold', async () => {
+    const seller = await ready({ offers: true, call: { timeoutMs: 20_000 }, tickSeconds: 1 });
+    await seller.callOffers!.run();
+    let read: AbortSignal | undefined;
+    backend.describe = (signal?: AbortSignal) => {
+      read = signal;
+      // As the daemon's backend may: its stopped chain reads come back unknown, so nothing can be sold.
+      return new Promise((resolve) => signal?.addEventListener('abort', () => resolve(null)));
+    };
+    seller.start();
+    await vi.waitFor(() => expect(read).toBeDefined(), { timeout: 5_000 });
+    await seller.stop();
+    expect(read!.aborted).toBe(true);
+    expect(logs.some((l) => l.includes('can no longer be sold'))).toBe(false);
+    expect(offerOf(published.at(-1)!.quads).withdrawn).toBe(false);
+  });
+
   it('stops a definition read still in its time as the seller stops, without waiting that time out', async () => {
     const seller = await ready({ call: { timeoutMs: 20_000 }, tickSeconds: 1 });
     let read: AbortSignal | undefined;

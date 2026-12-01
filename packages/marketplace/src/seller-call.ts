@@ -302,6 +302,8 @@ export class CallServices {
           }, entry.setting.timeoutMs);
         }),
       ]);
+      // A read stopped past its time or as the seller stops may answer as if nothing could be sold: it tells nothing.
+      if (stop.signal.aborted) return;
     } catch (err) {
       this.deps.log?.(`[marketplace] the definition of ${was ?? 'a call service'} was not read; the last stays: ${messageOf(err)}`);
       return;
