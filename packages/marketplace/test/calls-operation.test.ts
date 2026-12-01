@@ -28,6 +28,8 @@ import {
   graphOperationServiceIdOf,
   grantsDigestOf,
   isCanonicalDefinition,
+  isOperationFailure,
+  OPERATION_FAILED,
   operationOutputOf,
   signCallServiceOffer,
   type CallServiceOffer,
@@ -158,6 +160,22 @@ describe("an operation's call", () => {
     expect(refusedAs(['a', 'b', 'c'])).toBe('ResultTooLarge');
     expect(refusedAs(['x'.repeat(1_000)])).toBe('ResultTooLarge');
     expect(refusedAs(['\ud800'])).toBe('Malformed');
+  });
+
+  it('gives the one fixed answer that its program failed on the call, and nothing else in its place', () => {
+    const limits = { maxRows: 2, maxResultBytes: 1_000 };
+    expect(operationOutputOf({ failed: 'the operation failed' }, limits)).toBe(OPERATION_FAILED);
+    expect(callOutputOf(OPERATION, OPERATION_FAILED, limits)).toBe(OPERATION_FAILED);
+    expect(Object.isFrozen(OPERATION_FAILED)).toBe(true);
+    for (const near of [{ failed: 'no such line: A' }, { failed: 'the operation failed', why: 'no such line' }, { failed: true }, {}]) {
+      expect(isOperationFailure(near)).toBe(false);
+      expect(() => operationOutputOf(near, limits)).toThrow(CallOutputError);
+    }
+    // A saved query has no such answer.
+    expect(() => callOutputOf(definitionOf(), OPERATION_FAILED, limits)).toThrow(CallOutputError);
+    // Committed to as any output: the same each time, and not the outputs'.
+    expect(callCommitmentOf(OPERATION, OPERATION_INPUTS, { failed: 'the operation failed' })).toBe(callCommitmentOf(OPERATION, OPERATION_INPUTS, OPERATION_FAILED));
+    expect(callCommitmentOf(OPERATION, OPERATION_INPUTS, OPERATION_FAILED)).not.toBe(callCommitmentOf(OPERATION, OPERATION_INPUTS, OPERATION_OUTPUT));
   });
 
   it('commits to the definition, the inputs and the outputs, tagged 0xfe', () => {

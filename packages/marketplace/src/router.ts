@@ -44,6 +44,11 @@ import { quoteResponseFromWire, type QuoteResponse } from './wire.js';
 
 export const QUOTE_TTL_MS = 5 * 60_000;
 export const UNREACHABLE_MS = 10 * 60_000;
+/**
+ * How long a seller that refused a call to a call service, to retry, is left out: it could not run it then (its
+ * sandbox full, a call or a write failing), and its calls are short.
+ */
+export const CALL_RETRY_MS = 30_000;
 /** How long the chain's answer of which identity a wallet signs for is kept. */
 export const SIGNER_TTL_MS = 5 * 60_000;
 const QUOTED_CANDIDATES = 3;
@@ -179,9 +184,13 @@ export class Router {
     return { route: null, reason: needs.tools && toolsUnsupported(outcomes) ? 'tools_unsupported' : 'no_seller' };
   }
 
-  /** A seller that did not answer: left out for ten minutes. */
-  unreachable(seller: bigint): void {
-    this.unreachableUntil.set(seller.toString(), this.clock() + UNREACHABLE_MS);
+  /**
+   * A seller that did not answer, or refused a call to retry: left out for `ms`, ten minutes unless said, and never
+   * for less than it already is.
+   */
+  unreachable(seller: bigint, ms = UNREACHABLE_MS): void {
+    const key = seller.toString();
+    this.unreachableUntil.set(key, Math.max(this.unreachableUntil.get(key) ?? 0, this.clock() + ms));
     this.forget(seller);
   }
 

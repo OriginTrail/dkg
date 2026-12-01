@@ -18,6 +18,9 @@
  *     hash, and what the approval lets it run (`OperationGrants`): its saved
  *     query, its tools, its limits, and the operations it calls, each by what
  *     it runs. Not who runs it or may call it, nor the approval's revision.
+ *     Its output is its outputs, or, when the program itself failed on the
+ *     call, one fixed answer (`OPERATION_FAILED`): paid as any other, since
+ *     the program ran, and the same each time, so a repeat gets it again.
  *
  * **Its service id** is keccak256 of JSON: `["dkg-call", "catalog-query",
  * IRI]`, so every seller of one saved query serves one budget; or
@@ -419,10 +422,25 @@ export function catalogQueryOutputOf(raw: unknown, limits: { maxRows: number; ma
 }
 
 /**
- * An operation's output, checked: its outputs, as the Graph Computer gives them, each text; at most `maxRows` of them
- * and `maxResultBytes` bytes of RFC 8785 JSON. Throws `CallOutputError`.
+ * An operation's answer when its program itself failed on the call (the Graph Computer says so): one fixed text, and
+ * nothing of how it failed. The program ran, so it is paid, and a repeat gets the same answer.
  */
-export function operationOutputOf(raw: unknown, limits: { maxRows: number; maxResultBytes: number }): string[] {
+export const OPERATION_FAILED: Readonly<{ failed: string }> = Object.freeze({ failed: 'the operation failed' });
+
+/** Whether an output is `OPERATION_FAILED`, exactly. */
+export function isOperationFailure(raw: unknown): boolean {
+  return isRecord(raw) && Object.keys(raw).length === 1 && raw.failed === OPERATION_FAILED.failed;
+}
+
+/** An operation's output: its outputs, or the answer that its program failed on the call. */
+export type OperationOutput = string[] | typeof OPERATION_FAILED;
+
+/**
+ * An operation's output, checked: `OPERATION_FAILED`, or its outputs, as the Graph Computer gives them, each text; at
+ * most `maxRows` of them and `maxResultBytes` bytes of RFC 8785 JSON. Throws `CallOutputError`.
+ */
+export function operationOutputOf(raw: unknown, limits: { maxRows: number; maxResultBytes: number }): OperationOutput {
+  if (isOperationFailure(raw)) return OPERATION_FAILED;
   if (!Array.isArray(raw) || !raw.every((v) => typeof v === 'string')) throw new CallOutputError('Malformed', 'the output must be the operation\'s outputs, as text');
   if (raw.length > limits.maxRows) throw new CallOutputError('ResultTooLarge', `the output has more than ${limits.maxRows} outputs`);
   checkBytes(raw, limits.maxResultBytes);

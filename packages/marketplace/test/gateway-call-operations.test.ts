@@ -6,8 +6,9 @@
  * operation listed with its program, what it may run and its inputs' bounds,
  * a call named by its service id (by its IRI, it is refused with the ids that
  * sell it), its inputs checked before anything is signed, its outputs checked
- * against its receipt, and a repeat that reaches the seller after a restart
- * answered from the record.
+ * against its receipt, a program's failure paid as its fixed answer, a seller
+ * that could not run a call left out for thirty seconds, and a repeat that
+ * reaches the seller after a restart answered from the record.
  */
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -20,6 +21,8 @@ import {
   Buyer,
   BuyerStore,
   CALL_LIMITS,
+  CALL_RETRY_MS,
+  OPERATION_FAILED,
   DEFAULT_STOP_SERVING_SECONDS,
   Gateway,
   Router,
@@ -59,6 +62,8 @@ let sends: number;
 let tamper: ((answer: SellerResponse) => unknown) | undefined;
 /** Whether the next answer is lost on its way back, with the seller restarting before the call comes again. */
 let loseNext: boolean;
+/** The router's clock: how long it leaves a seller out. */
+let now: number;
 
 const body = (a: GatewayAnswer) => a.body as any;
 
@@ -90,6 +95,7 @@ async function setUp(definitions: GraphOperationDefinition[] = [OPERATION]): Pro
   const router = new Router({
     chain, offers: async () => [], callOffers: async () => callOffers,
     quote: async (_peer, services) => seller.quote({ services }) as Promise<QuoteResponse>,
+    clock: () => now,
   });
   const keys = new AccessKeys(join(dir, 'buyer'));
   gateway = new Gateway({
@@ -122,6 +128,7 @@ beforeEach(async () => {
   sends = 0;
   tamper = undefined;
   loseNext = false;
+  now = Date.now();
 });
 afterEach(async () => {
   vi.restoreAllMocks();
@@ -182,6 +189,28 @@ describe('an operation called through the gateway', () => {
     tamper = (a) => (a.ok ? { ...a, result: { kind: 'call', output } } : a);
     const answer = await run({ service: OP, inputs: OPERATION_INPUTS });
     expect([answer.status, body(answer).problem]).toEqual([502, 'result_mismatch']);
+  });
+
+  it('is paid one unit when its program failed on the call, and its seller stays in routing', async () => {
+    await setUp();
+    backend.next = OPERATION_FAILED;
+    const failed = await run({ service: OP, inputs: OPERATION_INPUTS });
+    expect(failed.status).toBe(200);
+    expect(body(failed)).toMatchObject({ kind: 'graph-operation', output: OPERATION_FAILED, marketplace: { serviceId: OP, units: 1, value: '70' } });
+    backend.next = OPERATION_OUTPUT;
+    const next = await run({ service: OP, inputs: ['urn:example:line:B'] });
+    expect([next.status, body(next).output]).toEqual([200, OPERATION_OUTPUT]);
+  });
+
+  it('leaves its seller out for thirty seconds, not ten minutes, when the seller could not run it', async () => {
+    await setUp();
+    backend.next = new Error('the sandbox is full');
+    const refusal = await run({ service: OP, inputs: OPERATION_INPUTS });
+    expect([refusal.status, body(refusal).sellerCode, body(refusal).retry]).toEqual([502, 'UpstreamError', true]);
+    backend.next = OPERATION_OUTPUT;
+    expect([(await run({ service: OP, inputs: OPERATION_INPUTS })).status]).toEqual([503]);
+    now += CALL_RETRY_MS;
+    expect((await run({ service: OP, inputs: OPERATION_INPUTS })).status).toBe(200);
   });
 
   it('is answered from its execution record when its answer is lost and the seller restarts before the repeat', async () => {

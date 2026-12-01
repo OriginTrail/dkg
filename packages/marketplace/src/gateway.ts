@@ -84,7 +84,7 @@ import type { AccessKey, AccessKeys } from './keys.js';
 import { serviceIdOf } from './offers.js';
 import { inputUnitsBound } from './seller-bounds.js';
 import { reconcileSubscription, type ReconciledRow } from './reconcile.js';
-import type { Route, RouteNeeds, Router } from './router.js';
+import { CALL_RETRY_MS, type Route, type RouteNeeds, type Router } from './router.js';
 import { receiptSignerOf, DEFAULT_STOP_SERVING_SECONDS } from './seller.js';
 import type { BuyerStore } from './store.js';
 import { amount } from './views.js';
@@ -576,6 +576,8 @@ export class Gateway {
     if (!answer.ok) {
       if (answer.code === 'WrongPrice') router.requote(route.seller);
       else if (!answer.retry) router.demote(route.seller);
+      // A call service's refusal to retry leaves its seller out for a short while; a model's, for ten minutes.
+      else if (answer.code !== 'EpochEnding' && c.shape.needs.call) router.unreachable(route.seller, CALL_RETRY_MS);
       else if (answer.code !== 'EpochEnding') router.unreachable(route.seller);
       await this.keepUnsettled({ ...kept, problem: answer.code });
       return fail(502, 'seller_refused', `the seller refused the call: ${answer.code}`, { sellerCode: answer.code, retry: answer.retry });

@@ -23,6 +23,7 @@ import {
 } from '@origintrail-official/dkg-chain';
 import {
   MARKETPLACE_NS,
+  OPERATION_FAILED,
   Seller,
   callCommitmentOf,
   callServiceIdOf,
@@ -219,15 +220,46 @@ describe('an operation called', () => {
     expect(backend.runs).toHaveLength(0);
   });
 
-  it('refuses what its program refuses, and an output over its limits, and signs nothing', async () => {
+  it('refuses what its backend refuses as asked, and an output over its limits, and signs nothing', async () => {
     const seller = await ready({ call: { maxResultBytes: 40 } });
     const subscription = await fund();
-    backend.next = refused('BadRequest', 'the operation failed on these inputs');
-    expect(await seller.serve(wire(await requestFor(subscription)), 'buyer-peer')).toMatchObject({ ok: false, code: 'BadRequest', message: 'the operation failed on these inputs' });
+    backend.next = refused('BadRequest', 'the inputs are not a bounded JSON array');
+    expect(await seller.serve(wire(await requestFor(subscription)), 'buyer-peer')).toMatchObject({ ok: false, code: 'BadRequest', message: 'the inputs are not a bounded JSON array' });
     backend.next = ['x'.repeat(100)];
     expect(codeOf(await seller.serve(wire(await requestFor(subscription, { nonce: 1n })), 'buyer-peer'))).toBe('ResultTooLarge');
     backend.next = [{ not: 'text' }];
     expect(codeOf(await seller.serve(wire(await requestFor(subscription, { nonce: 2n })), 'buyer-peer'))).toBe('UpstreamError');
+  });
+});
+
+describe('an operation whose program failed on the call', () => {
+  it('is a paid answer of one unit, given again to a repeat, after a restart too, and run once', async () => {
+    backend.next = OPERATION_FAILED;
+    const before = await ready();
+    const request = await requestFor(await fund());
+    const first = await before.serve(wire(request), 'buyer-peer');
+    expect(first).toMatchObject({ ok: true, result: { kind: 'call', output: OPERATION_FAILED } });
+    expect(receiptFromWire((first as { receipt: unknown }).receipt)).toMatchObject({
+      units: 1n, valueWei: PRICE, resultCommitment: callCommitmentOf(OPERATION, OPERATION_INPUTS, OPERATION_FAILED),
+    });
+    expect(await before.serve(wire(request), 'buyer-peer')).toEqual(first);
+    const after = await ready();
+    expect(await after.serve(wire(request), 'buyer-peer')).toEqual(first);
+    expect(backend.runs.map((r) => r.call.repeat)).toEqual([false, true]);
+    expect(backend.executions).toBe(1);
+  });
+
+  it('is refused with no receipt when the seller could not run it, and its request is never answered as a paid failure', async () => {
+    const seller = await ready();
+    const request = await requestFor(await fund());
+    backend.next = new Error('the sandbox is full');
+    const refusal = await seller.serve(wire(request), 'buyer-peer');
+    expect(refusal).toMatchObject({ ok: false, code: 'UpstreamError', retry: true });
+    // Asked again, it is refused as it was: nothing runs again, and nothing is signed.
+    backend.next = OPERATION_FAILED;
+    expect(await seller.serve(wire(request), 'buyer-peer')).toEqual(refusal);
+    expect(backend.runs.map((r) => r.call.repeat)).toEqual([false]);
+    expect(seller.ledger.nonceUsed(request.subscriptionId, '0')).toBe(false);
   });
 });
 
