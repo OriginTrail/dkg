@@ -416,6 +416,7 @@ export default defineConfig({
           'test/daemon-startup-wait.test.ts',
           'test/oxigraph-server.test.ts',
           'test/oxigraph-server-native.test.ts',
+          'test/merged-member-revision-native.test.ts',
           // A peer's write with a malformed term, on the pinned real server.
           'test/peer-write-term-validation-oxigraph-server.test.ts',
           'test/oxigraph-server-wal.test.ts',

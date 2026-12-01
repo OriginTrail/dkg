@@ -26,7 +26,7 @@ const vm = (contextGraphId: string): ReadGraphKey => ({ scope: readScope(context
 const swm = (contextGraphId: string): ReadGraphKey => ({ scope: readScope(contextGraphId), layer: MemoryLayer.SharedWorkingMemory });
 const wm = (agentAddress: string) => readGraphIri({ scope: readScope('notes'), layer: MemoryLayer.WorkingMemory, agentAddress });
 const ready = (readGraph: string) => ({
-  readGraph, state: 'ready' as const, generation: 1,
+  readGraph, state: 'ready' as const, memberRevision: 1, memberRevisionWitnesses: ['initial'], generation: 1,
   ruleVersion: CURRENT_READ_GRAPH_VERSIONS.ruleVersion, builderVersion: CURRENT_READ_GRAPH_VERSIONS.builderVersion,
 });
 
@@ -78,7 +78,7 @@ describe('the read-graph source of merged view queries', () => {
 
     const readGraph = readGraphIri(vm('served'));
     expect(source.state(readGraph)).toBeUndefined();
-    const row = { readGraph, state: 'ready' as const, generation: 1, ruleVersion: 1, builderVersion: 1 };
+    const row = { readGraph, state: 'ready' as const, memberRevision: 1, memberRevisionWitnesses: ['initial'], generation: 1, ruleVersion: 1, builderVersion: 1 };
     store.runtime.mirror.set(row);
     expect(source.state(readGraph)).toEqual(row);
 
@@ -271,6 +271,7 @@ describe('the agent', () => {
       const readGraph = readGraphIri(vm('sampled'));
       await store.innerStore.insert([{ subject: 'urn:sampled:s', predicate: 'urn:sampled:p', object: '"o"', graph: readGraph }]);
       store.runtime.mirror.set(ready(readGraph));
+      await store.innerStore.update!(readGraphStateCompareAndSet(undefined, ready(readGraph)));
       random.mockReturnValue(0);
       await agent.query('SELECT ?s WHERE { ?s ?p ?o }', { contextGraphId: 'sampled', view: 'verifiable-memory' });
       await vi.waitFor(async () => {

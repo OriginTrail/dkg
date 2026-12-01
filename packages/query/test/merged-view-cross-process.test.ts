@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: Apache-2.0
+import { randomUUID } from 'node:crypto';
+import { expect, it, vi } from 'vitest';
+import { MemoryLayer, readGraphIri, readGraphStateGraphIri, readScope } from '@origintrail-official/dkg-core';
+import {
+  BlazegraphStore, OxigraphStore, GraphSetIndexStore, ReadGraphStore, readGraphBackendRuntime,
+  CURRENT_READ_GRAPH_VERSIONS, readGraphStateReset, workingMemoryIdentityRule,
+  type Quad, type ReadGraphStateRow,
+} from '@origintrail-official/dkg-storage';
+import { DKGQueryEngine } from '../src/dkg-query-engine.js';
+import { ViewNotReadyError, type ViewReadGraphs } from '../src/view-dataset-plan.js';
+
+const endpoint = process.env.BLAZEGRAPH_TEST_URL;
+if (process.env.DKG_REQUIRE_BLAZEGRAPH === '1' && !endpoint) throw new Error('Blazegraph endpoint required');
+async function fixture() {
+  const id = `cross-process-${randomUUID()}`;
+  const root = `did:dkg:context-graph:${id}`;
+  const readGraph = readGraphIri({ scope: readScope(id), layer: MemoryLayer.VerifiableMemory });
+  const rawReader = endpoint ? new BlazegraphStore(endpoint) : new OxigraphStore();
+  // On HTTP these are independent connections; embedded tests use one engine with independent runtimes.
+  const rawWriter = endpoint ? new BlazegraphStore(endpoint) : rawReader;
+  const writer = new ReadGraphStore(rawWriter, readGraphBackendRuntime(undefined), endpoint ? 'blazegraph' : 'oxigraph');
+  const readerLayer = new ReadGraphStore(rawReader, readGraphBackendRuntime(undefined), endpoint ? 'blazegraph' : 'oxigraph');
+  const row: ReadGraphStateRow = { readGraph, state: 'ready', generation: 7, memberRevision: 1, memberRevisionWitnesses: ['initial'], ...CURRENT_READ_GRAPH_VERSIONS };
+  await rawWriter.update!(readGraphStateReset(row));
+  for (const layer of [writer, readerLayer]) layer.runtime.mirror.set(row);
+  const source: ViewReadGraphs = {
+    keeps: () => true, state: graph => readerLayer.runtime.mirror.get(graph),
+    identity: workingMemoryIdentityRule({ defaultAgentAddress: '0x' + 'ab'.repeat(20), peerId: '12D3KooWCrossProcess' }),
+  };
+  const reader = new GraphSetIndexStore(readerLayer, { revalidateMs: 3_600_000 });
+  const engine = new DKGQueryEngine(reader, { readGraphs: source });
+  const options = { contextGraphId: id, view: 'verifiable-memory' as const, semantics: 'merged' as const };
+  const graph = (n: number) => `${root}/_verifiable_memory/0xaa/${n}`;
+  const add = (n: number) => writer.insert([
+    { graph: graph(n), subject: `urn:product:${n}`, predicate: 'urn:type', object: 'urn:Product' },
+    { graph: graph(n), subject: `urn:product:${n}`, predicate: 'urn:price', object: `"${n}"` },
+  ] satisfies Quad[]);
+  await add(1);
+  const query = 'SELECT ?p WHERE { ?p <urn:type> <urn:Product> GRAPH ?g { ?p <urn:price> ?price } }';
+  const ask = (sparql = query) => engine.query(sparql, options);
+  const cleanup = async () => {
+    vi.restoreAllMocks();
+    if (endpoint) {
+      const graphs = [readGraph, readGraphStateGraphIri(id), ...(await rawWriter.listGraphs()).filter(g => g.startsWith(root))];
+      await rawWriter.update!(graphs.map(g => `DROP SILENT GRAPH <${g}>`).join('; '));
+      await rawWriter.close();
+    }
+    await rawReader.close();
+  };
+  return { rawReader, rawWriter, writer, reader, readerLayer, readGraph, graph, add, ask, query, cleanup };
+}
+
+it.each(['join', 'not-exists'])('retries a %s against fresh membership after an independent writer changes it between discovery and query', async kind => {
+  const f = await fixture();
+  try {
+    const query = kind === 'join' ? f.query : `SELECT ?p WHERE { ?p <urn:type> <urn:Product> GRAPH ?g { ?p <urn:price> ?price } FILTER NOT EXISTS { GRAPH <${f.graph(1)}> { ?p <urn:price> ?existing } } }`;
+    await f.ask(query); // Warm both the catalog and its durable-revision evidence.
+    const list = vi.spyOn(f.rawReader, 'listGraphs');
+    const original = f.rawReader.query.bind(f.rawReader);
+    let writes = 0;
+    const read = vi.spyOn(f.rawReader, 'query').mockImplementation(async (sparql, options) => {
+      if (!writes && sparql.includes(`FROM <${f.readGraph}>`)) { writes++; await f.add(2); }
+      return original(sparql, options);
+    });
+    const expected = kind === 'join' ? [{ p: 'urn:product:1' }, { p: 'urn:product:2' }] : [{ p: 'urn:product:2' }];
+    expect((await f.ask(query)).bindings.sort((a, b) => a.p!.localeCompare(b.p!))).toEqual(expected);
+    expect(writes).toBe(1);
+    expect(read.mock.calls.filter(([sparql]) => sparql.includes(`FROM <${f.readGraph}>`))).toHaveLength(2);
+    expect(list).toHaveBeenCalledTimes(1); // Only the revision change needs a full listing.
+    list.mockClear(); read.mockClear();
+    expect((await f.ask(query)).bindings.sort((a, b) => a.p!.localeCompare(b.p!))).toEqual(expected);
+    expect(list).not.toHaveBeenCalled();
+    expect(read.mock.calls.filter(([sparql]) => sparql.includes('?memberRevision'))).toHaveLength(2);
+    expect(f.readerLayer.runtime.mirror.get(f.readGraph)?.memberRevision).toBe(1); // Never repaired by sharing the writer's mirror.
+  } finally { await f.cleanup(); }
+}, 60_000);
+
+it('answers not ready when membership changes during both query attempts', async () => {
+  const f = await fixture();
+  try {
+    await f.ask();
+    const query = f.rawReader.query.bind(f.rawReader);
+    let n = 1;
+    vi.spyOn(f.rawReader, 'query').mockImplementation(async (sparql, options) => {
+      if (sparql.includes(`FROM <${f.readGraph}>`)) await f.add(++n);
+      return query(sparql, options);
+    });
+    await expect(f.ask()).rejects.toBeInstanceOf(ViewNotReadyError);
+    expect(n).toBe(3);
+  } finally { await f.cleanup(); }
+}, 60_000);
+
+it('does not substitute a warm stale catalog when the required refresh fails', async () => {
+  const f = await fixture();
+  try {
+    await f.ask();
+    await f.add(2);
+    const list = vi.spyOn(f.rawReader, 'listGraphs').mockRejectedValueOnce(new Error('required refresh unavailable'));
+    await expect(f.ask()).rejects.toThrow('required refresh unavailable');
+    expect((await f.ask()).bindings).toHaveLength(2);
+    expect(list).toHaveBeenCalledTimes(2);
+    await f.writer.dropGraph(f.graph(2));
+    expect((await f.ask()).bindings).toEqual([{ p: 'urn:product:1' }]);
+  } finally { await f.cleanup(); }
+}, 60_000);

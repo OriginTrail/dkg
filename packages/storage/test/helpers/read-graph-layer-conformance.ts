@@ -1,3 +1,4 @@
+import { readGraphStateCompareAndSet } from '../../src/read-graph/state.js';
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import fc from 'fast-check';
@@ -60,7 +61,7 @@ export type LayerFixture = ReturnType<typeof layerFixture>;
 export const q = (subject: string, object: string, graph: string): Quad => ({ subject, predicate: P, object, graph });
 
 export const readyRow = (readGraph: string, generation = 1): ReadGraphStateRow => ({
-  readGraph, state: 'ready', generation,
+  readGraph, state: 'ready', generation, memberRevision: 1, memberRevisionWitnesses: ['initial'],
   ruleVersion: CURRENT_READ_GRAPH_VERSIONS.ruleVersion, builderVersion: CURRENT_READ_GRAPH_VERSIONS.builderVersion,
 });
 
@@ -79,13 +80,14 @@ export function fixtureData(fixture: LayerFixture): Quad[] {
 }
 
 /** A store as `createTripleStore` composes it over `adapter`, with the fixture's data and every read graph built and in the mirror. */
-export async function layeredStore(adapter: TripleStore, config: TripleStoreConfig, fixture: LayerFixture) {
+export async function layeredStore(adapter: TripleStore, config: TripleStoreConfig, fixture: LayerFixture, persistRows = false) {
   const layer = wrapReadGraphLayer(adapter, config);
   const store = guardReadGraphPartition(layer);
   await adapter.insert(fixtureData(fixture));
   for (const key of fixture.keys) {
     const readGraph = readGraphIri(key);
     for (const graph of fixture.graphs) if (isLayerMember(layer, fixture, key, graph)) await adapter.update!(readGraphCopy(readGraph, graph));
+    if (persistRows) await adapter.update!(readGraphStateCompareAndSet(undefined, readyRow(readGraph)));
     layer.runtime.mirror.set(readyRow(readGraph));
   }
   return { layer, store };

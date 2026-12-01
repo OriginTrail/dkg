@@ -17,7 +17,7 @@ import type { Quad, QueryOptions, UpdateOptions } from '../../src/triple-store.j
 export class PlanningOxigraphStore extends OxigraphStore {
   readonly readGraphCapabilities: ReadGraphAdapterCapabilities = Object.freeze({
     methods: Object.freeze([
-      'delete', 'deleteByPattern', 'deleteByPatternWithoutCount', 'deleteBySubjectPrefix', 'dropGraph', 'replaceGraph',
+      'insert', 'delete', 'deleteByPattern', 'deleteByPatternWithoutCount', 'deleteBySubjectPrefix', 'dropGraph', 'replaceGraph',
       'replaceSubject', 'replaceSubjectAndInsert', 'update',
     ] as const),
     serialUpdates: true,
@@ -68,7 +68,7 @@ export class PlanningOxigraphStore extends OxigraphStore {
   }
 
   override async insert(quads: Quad[], options?: QueryOptions): Promise<void> {
-    if ((options as ReadGraphWriteOptions | undefined)?.readGraphPlan) throw new Error('An insert carries no read-graph plan');
+    if ((options as ReadGraphWriteOptions | undefined)?.readGraphPlan) return this.send(this.statements.insertData(quads).update, options);
     return super.insert(quads);
   }
 

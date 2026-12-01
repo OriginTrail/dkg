@@ -31,7 +31,7 @@ const V = CURRENT_READ_GRAPH_VERSIONS;
 const MEMBER = 'did:dkg:context-graph:0xabc/proj/_verifiable_memory/0xaa/1';
 
 function row(state: ReadGraphState, generation = 7, readGraph = R): ReadGraphStateRow {
-  return { readGraph, state, generation, ruleVersion: V.ruleVersion, builderVersion: V.builderVersion };
+  return { readGraph, state, generation, memberRevision: 1, memberRevisionWitnesses: ['initial'], ruleVersion: V.ruleVersion, builderVersion: V.builderVersion };
 }
 
 const TRANSITIONS: ReadGraphTransition[] = [
@@ -250,14 +250,14 @@ describe('read-graph state statements on embedded Oxigraph', () => {
     const ready = nextReadGraphState(row('building', 12), { kind: 'publish-ready' })!;
     await store.update(readGraphStateCompareAndSet(row('building', 12), ready));
     expect(await storedRows(store)).toEqual({ rows: [ready], damaged: [] });
-    expect(await fieldCount()).toBe(4);
+    expect(await fieldCount()).toBe(6);
   });
 
   it('changes nothing for an expected row that differs from the stored one only in a version', async () => {
     const store = new OxigraphStore();
     const stored = { ...row('rebuilding', 9), ruleVersion: 2 };
     await store.update(readGraphStateCompareAndSet(undefined, stored));
-    for (const expected of [{ ...stored, ruleVersion: 1 }, { ...stored, builderVersion: 2 }]) {
+    for (const expected of [{ ...stored, ruleVersion: 1 }, { ...stored, builderVersion: stored.builderVersion + 1 }]) {
       await store.update(readGraphStateCompareAndSet(expected, { ...expected, state: 'ready' }));
       expect((await storedRows(store)).rows).toEqual([stored]);
     }
@@ -304,7 +304,7 @@ describe('read-graph state statements on embedded Oxigraph', () => {
 
   it('reads plain and typed literals in either result form', () => {
     const binding = (state: string, generation: string) => ({
-      stateGraph: STATE_GRAPH, readGraph: R, state, generation, ruleVersion: '"1"^^<http://www.w3.org/2001/XMLSchema#integer>', builderVersion: '1',
+      stateGraph: STATE_GRAPH, readGraph: R, state, generation, ruleVersion: '"1"^^<http://www.w3.org/2001/XMLSchema#integer>', builderVersion: String(V.builderVersion), memberRevision: '1', memberRevisionWitnesses: 'initial',
     });
     expect(parseReadGraphStateRows([binding('"ready"', '"7"^^<http://www.w3.org/2001/XMLSchema#integer>')]).rows).toEqual([row('ready')]);
     expect(parseReadGraphStateRows([binding('ready', '7')]).rows).toEqual([row('ready')]);

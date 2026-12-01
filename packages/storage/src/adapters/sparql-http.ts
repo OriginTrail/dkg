@@ -1178,7 +1178,7 @@ export class SparqlHttpStore implements TripleStore, BoundedQueryResponseCapabil
   }
 
   async listGraphs(options?: QueryOptions): Promise<string[]> {
-    if (!this.managedByDkg) {
+    if (!this.managedByDkg || options?.graphInventoryRevision) {
       return this.listGraphsDirect(options);
     }
     throwIfAborted(options?.signal);

@@ -24,7 +24,7 @@ export type { ReadGraphCapableAdapter } from '../read-graph/adapter-contract.js'
  * running when the next one starts.
  */
 const METHODS: readonly ReadGraphPlannedMethod[] = Object.freeze([
-  'delete', 'deleteByPattern', 'deleteByPatternWithoutCount', 'deleteBySubjectPrefix', 'dropGraph', 'replaceAssetGroup',
+  'insert', 'delete', 'deleteByPattern', 'deleteByPatternWithoutCount', 'deleteBySubjectPrefix', 'dropGraph', 'replaceAssetGroup',
   'replaceGraph', 'replaceGraphAndSubject', 'replaceSubject', 'replaceSubjectAndInsert', 'rfc64AuthorCommitCasV1', 'update',
 ]);
 const ATOMIC_UPDATES: ReadGraphAdapterCapabilities = Object.freeze({ methods: METHODS, serialUpdates: false });
@@ -41,8 +41,8 @@ export function sparqlHttpReadGraphCapabilities(atomicUpdates: boolean): ReadGra
  * `update`) with the plan's operations around it, and the write's scope with
  * the read graphs the plan maintains, so their write revisions move with the
  * request. A plan with operations on an operation the store has not declared
- * is refused before anything is sent: `insert`, whose quads the layer adds to
- * the same call instead, and every write on a best-effort endpoint.
+ * is refused before anything is sent. This includes every write on a
+ * best-effort endpoint.
  */
 export function sparqlHttpWriteRequest(
   write: Readonly<{ update: string; scope: GraphWriteScope; options?: QueryOptions; operation: string }>,

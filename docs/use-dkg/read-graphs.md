@@ -124,7 +124,11 @@ Go on only when the context graph's owner and its callers expect those answers.
 
 ### 5. Set `serve`
 
-**Where another process writes the same store,** for example a standalone `dkg publisher run` against a shared Blazegraph or `oxigraph-server`, keep `serve` off until [#3839](https://github.com/OriginTrail/dkg/issues/3839) is fixed. Until the node's catalog revalidates, merged queries with `GRAPH` parts can miss rows that the other process wrote.
+**Where another process writes the same store,** every writer must use this release's read-graph maintenance layer. Merged reads check the stored membership revision before graph discovery and after query execution. A change forces fresh graph discovery and one retry; another change returns `view_not_ready`. A failed catalog refresh is an error, never a stale successful answer. Direct backend writes that bypass maintenance remain unsupported.
+
+The stored counter advances when a member becomes nonempty or empty, in the same transaction as the data. Unique commit witnesses also fence overlapping snapshot transactions: persistent `oxigraph-server` does not serialize updates, so its witnesses advance on every maintained member write, including writes within an already nonempty graph. This can require more catalog refreshes under continuous writes. Serialized backends only advance them at presence boundaries. Concurrent witnesses are compacted by the next writer that observes them; counters alone are not sufficient for freshness on these backends.
+
+This changes the read-graph builder version. Existing rows without the new fields are rebuilt before they can serve merged queries. Stable queries perform two indexed state-row reads; full graph discovery is needed only when the observed revision/witnesses have changed or the bounded catalog evidence has been evicted.
 
 Change the mode to `serve`, and restart:
 

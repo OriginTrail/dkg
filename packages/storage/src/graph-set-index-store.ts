@@ -1,4 +1,5 @@
 import { boundGraphInventory, filterGraphInventory, measureGraphInventory, readCompleteGraphInventory, readGraphInventory, readGraphInventoryByPrefix, type MeasuredGraphInventory } from './graph-inventory-materialization.js';
+import { GraphCatalogRevisions } from './graph-catalog-revisions.js';
 import { graphCatalogFlightKey } from './graph-catalog-flight-key.js';
 import { assertGraphCatalogWithinInternalLimit, internalCatalogReadOptions, isStoreInternalLimitError, readCompleteGraphCatalog } from './graph-catalog-internal-limit.js';
 import { graphCatalogRefreshKind, recordGraphCatalogSize, timeGraphCatalogRefresh } from './graph-catalog-metrics.js';
@@ -147,6 +148,7 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
   private readonly onDiagnostic?: (event: GraphSetDiagnosticEvent) => void;
 
   private readonly catalog = new GraphSetCatalogState();
+  private readonly listedRevisions = new GraphCatalogRevisions();
   private nextRevalidateAt = 0;
   /** When a current read next revalidates: `revalidateMs` after a refresh, without the cadence. */
   private nextCurrentRevalidateAt = 0;
@@ -607,7 +609,7 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
       } catch (error: unknown) {
         // A warm revalidation over the internal ceiling fails closed, like a cold seed; any
         // other failed warm revalidation keeps the last catalog (below).
-        if (source !== 'revalidate' || isStoreInternalLimitError(error)) throw error;
+        if (options?.graphInventoryRevision || source !== 'revalidate' || isStoreInternalLimitError(error)) throw error;
         // Cold seeds and mutation-dirty rebuilds are strict correctness paths
         // even if another refresh published in parallel.
         if (!this.catalog.initialized || this.pendingFullRefresh) {
@@ -799,7 +801,8 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
 
   private async loadCurrentSortedGraphs(options?: QueryOptions): Promise<MeasuredGraphInventory<SortedGraphCatalog>> {
     for (;;) {
-      const members = await this.ensureGraphSet(options);
+      const members = await this.listedRevisions.read(options, () => this.ensureGraphSet(options),
+        () => raceStoreWorkAgainstAbort(this.refreshIndex('revalidate', options), options?.signal));
       // No async boundary exists between the identity check and projection.
       // If another continuation invalidated/replaced the catalog after
       // ensureGraphSet() resolved, retry instead of manufacturing an empty or

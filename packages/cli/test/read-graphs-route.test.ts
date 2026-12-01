@@ -47,12 +47,12 @@ const KEYS: Readonly<Record<'vm' | 'swm' | 'codeVm' | 'wm' | 'otherVm', ReadGrap
 };
 const IRI = Object.fromEntries(Object.entries(KEYS).map(([name, key]) => [name, readGraphIri(key)])) as Record<keyof typeof KEYS, string>;
 
-/** Embedded Oxigraph that offers no write the read-graph layer would have to plan, so its read graphs are maintained. */
+/** Embedded Oxigraph with only the insert/update methods used by the builder fixture. */
 class InsertOnlyOxigraph extends OxigraphStore {
-  readonly readGraphCapabilities = Object.freeze({ methods: Object.freeze(['update'] as const), serialUpdates: true });
+  readonly readGraphCapabilities = Object.freeze({ methods: Object.freeze(['insert', 'update'] as const), serialUpdates: true });
   constructor() {
     super();
-    for (const method of READ_GRAPH_PLANNED_METHODS.filter((name) => name !== 'update')) {
+    for (const method of READ_GRAPH_PLANNED_METHODS.filter((name) => name !== 'update' && name !== 'insert')) {
       Object.defineProperty(this, method, { value: undefined, configurable: true, writable: true });
     }
   }
@@ -329,7 +329,7 @@ describe('POST /api/store/read-graphs/rebuild', () => {
 
   it('reports a read graph its store cannot maintain', async () => {
     const store = wrapReadGraphLayer(undeclared(new OxigraphStore()), { backend: 'oxigraph' });
-    store.runtime.mirror.set({ readGraph: IRI.vm, state: 'ready', generation: 1, ...CURRENT_READ_GRAPH_VERSIONS });
+    store.runtime.mirror.set({ readGraph: IRI.vm, state: 'ready', memberRevision: 1, memberRevisionWitnesses: ['initial'], generation: 1, ...CURRENT_READ_GRAPH_VERSIONS });
     const rebuilt = await call(store, 'POST', `${READ_GRAPHS_PATH}/rebuild`, { body: {}, agent: buildingAgent(store) });
     expect(rebuilt.body).toEqual({ marked: [{ readGraph: IRI.vm, error: expect.stringMatching(/cannot maintain read graphs/) }] });
     expect(store.runtime.mirror.get(IRI.vm)?.state).toBe('ready');

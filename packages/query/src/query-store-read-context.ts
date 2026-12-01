@@ -72,7 +72,7 @@ function sharedDiscoveryStoreOptions(
 export interface StoreReadLane {
   /** `withDataset`: the query sets its own dataset (FROM / FROM NAMED); a scoped lane can require it. */
   query(sparql: string, withDataset?: boolean): Promise<StoreQueryResult>;
-  listGraphsByPrefix(prefix: string): Promise<string[]>;
+  listGraphsByPrefix(prefix: string, revision?: StoreQueryOptions['graphInventoryRevision']): Promise<string[]>;
 }
 
 /** Cache envelope: cost is required even for an empty discovery result. */
@@ -112,8 +112,8 @@ export function createStoreReadLane(
   };
   return {
     query: (sparql) => measured(() => store.query(sparql, options)),
-    listGraphsByPrefix: async prefix => {
-      const graphs = await readGraphInventoryByPrefix(store, prefix, options);
+    listGraphsByPrefix: async (prefix, revision) => {
+      const graphs = await readGraphInventoryByPrefix(store, prefix, { ...options, graphInventoryRevision: revision });
       meter?.consumeBytes(graphs.materializedBytes);
       return [...graphs.graphs];
     },
@@ -128,8 +128,8 @@ function createInternalReadLane(
 ): StoreReadLane {
   return {
     query: sparql => readWithinCatalogLimit(() => store.query(sparql, options)),
-    listGraphsByPrefix: async prefix => {
-      const graphs = await readWithinCatalogLimit(() => readGraphInventoryByPrefix(store, prefix, options));
+    listGraphsByPrefix: async (prefix, revision) => {
+      const graphs = await readWithinCatalogLimit(() => readGraphInventoryByPrefix(store, prefix, { ...options, graphInventoryRevision: revision }));
       sliceMeter?.consumeBytes(graphs.materializedBytes);
       return [...graphs.graphs];
     },

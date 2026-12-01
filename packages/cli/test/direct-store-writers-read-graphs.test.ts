@@ -82,6 +82,7 @@ async function seed(store: OxigraphStore): Promise<void> {
   await store.update(readGraphStateReset({
     readGraph: READ_GRAPH,
     state: 'ready',
+    memberRevision: 1, memberRevisionWitnesses: ['initial'],
     generation: 1,
     ruleVersion: CURRENT_READ_GRAPH_VERSIONS.ruleVersion,
     builderVersion: CURRENT_READ_GRAPH_VERSIONS.builderVersion,

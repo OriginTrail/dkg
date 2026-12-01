@@ -263,8 +263,13 @@ export class ReadGraphStore implements TripleStoreDecorator {
     const write: ReadGraphWrite = { kind: 'insert', quads };
     refuseRewrittenGraphNames('insert', write);
     return this.withMaintainedReadGraphs('insert', write, options, (maintained) => {
-      const added = this.changeOf('insert', write, maintained).insertQuads;
-      return this.dispatch('insert', maintained, () => this.innerStore.insert(added.length === 0 ? quads : [...quads, ...added], options));
+      if (maintained.length && !this.adapterCapabilities?.methods.includes('insert')) {
+        throw new ReadGraphWriteRefusedError('insert', 'its adapter cannot send read-graph operations with it');
+      }
+      const change = this.changeOf('insert', write, maintained);
+      const plan = { readGraphs: maintained.map(({ target }) => target.readGraph), before: change.before, after: change.after };
+      return this.dispatch('insert', maintained, () => this.innerStore.insert([...quads, ...change.insertQuads],
+        { ...options, readGraphPlan: plan } as ReadGraphWriteOptions));
     }, { kind: 'quads', added: quads, removed: [] });
   }
 
@@ -663,7 +668,7 @@ export class ReadGraphStore implements TripleStoreDecorator {
   private changeOf(method: ReadGraphPlannedMethod | 'insert', write: ReadGraphWrite, maintained: readonly MaintainedReadGraph[]): ReadGraphWriteChange {
     try {
       return joinReadGraphWriteChanges(maintained.map(({ target, members }) =>
-        readGraphWriteChange(write, target, members, this.renderer(method))));
+        readGraphWriteChange(write, target, members, this.renderer(method), this.adapterCapabilities?.serialUpdates === true)));
     } catch (error) {
       if (!(error instanceof SparqlTermValidationError)) throw error;
       throw new ReadGraphWriteRefusedError(storeOperationOf(method), 'it has a term its read-graph operations cannot name');

@@ -1,3 +1,4 @@
+import { mergedViewMemberRevision, memberInventoryReads } from './merged-view-member-revision.js';
 import type { ContextGraphPartitionRead, ContextGraphPartitionReadOptions } from './query-types.js';
 import { createScopedContentGraphRoutePolicy, selectScopedRoutePartitions, selectScopedRouteGraphs, selectLegacyScopedRouteGraphs } from './scoped-content-graph-policy.js';
 import { normalizeContextGraphPartitionReadOptions, readPartitionStatistics, type NamedGraphStatsBatchGate } from './named-graph-statistics.js';
@@ -331,12 +332,6 @@ interface ViewRoutingFacts {
 const SAMPLED_MERGED_PLAN = Symbol('sampled merged plan');
 type SampleReadOptions = QueryOptions & { readonly [SAMPLED_MERGED_PLAN]?: MergedViewDatasetPlan };
 
-/** Whether two lists name the same graphs, whatever their order and repeats. */
-function sameGraphs(left: readonly string[], right: readonly string[]): boolean {
-  const [a, b] = [new Set(left), new Set(right)];
-  return a.size === b.size && [...b].every(graph => a.has(graph));
-}
-
 /**
  * Local-only query engine that executes SPARQL against this node's own
  * triple store. No remote query capability — by design (Spec §1.6 Store
@@ -605,7 +600,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     const sampled = (options as SampleReadOptions)[SAMPLED_MERGED_PLAN];
     let plan = sampled ?? planViewDataset(view, contextGraphId, options, this.readGraphs);
     for (let attempt = 1; plan.kind === 'merged'; attempt += 1) {
-      const result = await this.queryMergedView(scope, plan, options, reads, catalogReads, attempt > 1);
+      const result = await this.queryMergedView(scope, plan, options, reads, catalogReads);
       if (result && this.readGraphs && isViewDatasetPlanCurrent(plan, this.readGraphs)) {
         this.offerViewSemanticsSample(scope, options);
         return { ...result, semantics: 'merged' };
@@ -650,9 +645,8 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
    * A merged view query: the read graph is its default graph. GRAPH portions read the graphs
    * the per-asset route would, as named graphs, with explicit graph IRIs checked and graph
    * variables constrained as there; patterns outside GRAPH may stand beside them. `undefined`
-   * when its member graphs changed while it ran. A request may keep the first listing of a prefix
-   * for its other reads, so the listing after the read, and the one before a retry, go through the
-   * catalog lane, which always reads.
+   * when stored membership evidence changed while it ran. Read that evidence from storage
+   * before discovery and after execution; a changed stamp requires a fresh catalog listing.
    */
   private async queryMergedView(
     scope: PreparedGraphScope,
@@ -660,15 +654,20 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     options: QueryOptions & { contextGraphId: string; view: GetView },
     reads: StoreReadLane,
     catalogReads: StoreReadLane,
-    retry = false,
   ): Promise<QueryResult | undefined> {
-    if (!scope.hasGraphClause) return this.execAndNormalize(withMergedViewDataset(scope, plan.readGraph, []), reads);
+    const revision = this.readGraphs && await mergedViewMemberRevision(plan, this.readGraphs, catalogReads);
+    if (revision === undefined) return undefined;
+    const current = async () => this.readGraphs && await mergedViewMemberRevision(plan, this.readGraphs, catalogReads) === revision;
+    if (!scope.hasGraphClause) {
+      const result = await this.execAndNormalize(withMergedViewDataset(scope, plan.readGraph, []), reads);
+      return await current() ? result : undefined;
+    }
     // As on the per-asset route, a store other than Oxigraph cannot combine DESCRIBE with a GRAPH clause.
     if (scope.operation === 'DESCRIBE' && this.sparqlEngine !== 'oxigraph') {
       throw new ScopedQueryViolationError('DESCRIBE cannot be combined with a GRAPH clause on this store');
     }
     const graphs = await this.resolveViewGraphSet(
-      options.view, options.contextGraphId, options, retry ? catalogReads : reads, catalogReads);
+      options.view, options.contextGraphId, options, memberInventoryReads(catalogReads, plan, revision), catalogReads);
     assertExplicitGraphIrisAllowed(scope, graphs);
     // As on the per-asset route: the graph list where Oxigraph needs one, a guard on GRAPH blocks
     // without a triple of their own, and constant targets for the portions that need them.
@@ -678,10 +677,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       && (this.sparqlEngine !== 'oxigraph' || callerGraphBranchesFit(constrained, graphs))
       ? transitionGraphScope(constrained, bindCallerGraphsBeforeRead(constrained, graphs).source) : constrained;
     const result = await this.execAndNormalize(withMergedViewDataset(bound, plan.readGraph, graphs), reads);
-    // A new member graph reaches the read graph as it is written, and the named graphs only when
-    // they are listed again: the answer stands while the member graphs are those it read.
-    const after = await this.resolveViewGraphSet(options.view, options.contextGraphId, options, catalogReads, catalogReads);
-    return sameGraphs(graphs, after) ? result : undefined;
+    return await current() ? result : undefined;
   }
 
   /** The graphs a view reads per asset: its families, sub-graph fan-out and per-cgId graphs, without child context graphs. */

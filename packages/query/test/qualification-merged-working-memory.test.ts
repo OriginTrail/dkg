@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { MemoryLayer, readGraphIri, readScope } from '@origintrail-official/dkg-core';
 import {
-  BlazegraphStore, CURRENT_READ_GRAPH_VERSIONS, OxigraphStore, workingMemoryIdentityRule,
+  readGraphStateReset, BlazegraphStore, CURRENT_READ_GRAPH_VERSIONS, OxigraphStore, workingMemoryIdentityRule,
   type Quad, type ReadGraphStateRow, type TripleStore,
 } from '@origintrail-official/dkg-storage';
 import { DKGQueryEngine } from '../src/dkg-query-engine.js';
@@ -44,7 +44,7 @@ class ReadyReadGraphs implements ViewReadGraphs {
   keeps(): boolean { return true; }
   state(graph: string): ReadGraphStateRow | undefined {
     return graph === READ_AGENT || graph === READ_OTHER
-      ? { readGraph: graph, state: 'ready', generation: 2, ...CURRENT_READ_GRAPH_VERSIONS } : undefined;
+      ? { readGraph: graph, state: 'ready', memberRevision: 1, memberRevisionWitnesses: ['initial'], generation: 2, ...CURRENT_READ_GRAPH_VERSIONS } : undefined;
   }
 }
 
@@ -59,6 +59,7 @@ describe(`working memory, merged and per asset, on ${endpoint ? 'Blazegraph' : '
   beforeAll(async () => {
     store = endpoint ? new BlazegraphStore(endpoint) : new OxigraphStore();
     await store.insert([...AGENT_DRAFTS, ...OTHER_DRAFTS, ...merge(AGENT_DRAFTS, READ_AGENT), ...merge(OTHER_DRAFTS, READ_OTHER)]);
+    for (const graph of [READ_AGENT, READ_OTHER]) await store.update!(readGraphStateReset(new ReadyReadGraphs().state(graph)!));
     engine = new DKGQueryEngine(store, { readGraphs: new ReadyReadGraphs() });
   }, 60_000);
 

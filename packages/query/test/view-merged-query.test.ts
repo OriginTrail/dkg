@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { MemoryLayer, TrustLevel, readGraphIri, readScope } from '@origintrail-official/dkg-core';
+import { MemoryLayer, TrustLevel, readGraphIri, readScope, readGraphStateGraphIri } from '@origintrail-official/dkg-core';
 import {
-  BlazegraphStore, CURRENT_READ_GRAPH_VERSIONS, OxigraphStore, sparqlEngineOf, workingMemoryIdentityRule,
+  readGraphStateReset, READ_GRAPH_STATE_PREDICATES, BlazegraphStore, CURRENT_READ_GRAPH_VERSIONS, OxigraphStore, sparqlEngineOf, workingMemoryIdentityRule,
   type Quad, type ReadGraphState, type ReadGraphStateRow, type TripleStore,
 } from '@origintrail-official/dkg-storage';
 import { DKGQueryEngine } from '../src/dkg-query-engine.js';
@@ -49,6 +49,7 @@ const READ_GRAPHS = [
 const ELSEWHERE = [quad('urn:p1', 'urn:price', '"999"', OTHER)];
 
 class FakeReadGraphs implements ViewReadGraphs {
+  constructor(private readonly store: TripleStore) {}
   readonly rows = new Map<string, ReadGraphStateRow>();
   readonly identity = workingMemoryIdentityRule({ defaultAgentAddress: DEFAULT_AGENT, peerId: PEER_ID });
   defaultSemantics?: ViewReadGraphs['defaultSemantics'];
@@ -67,9 +68,10 @@ class FakeReadGraphs implements ViewReadGraphs {
     return this.rows.get(readGraph);
   }
 
-  set(readGraph: string, state: ReadGraphState, generation: number): void {
-    this.rows.set(readGraph, { readGraph, state, generation, ruleVersion: CURRENT_READ_GRAPH_VERSIONS.ruleVersion,
+  async set(readGraph: string, state: ReadGraphState, generation: number): Promise<void> {
+    this.rows.set(readGraph, { readGraph, state, generation, memberRevision: 1, memberRevisionWitnesses: ['initial'], ruleVersion: CURRENT_READ_GRAPH_VERSIONS.ruleVersion,
       builderVersion: CURRENT_READ_GRAPH_VERSIONS.builderVersion });
+    await this.store.update!(readGraphStateReset(this.rows.get(readGraph)!));
   }
 }
 
@@ -101,18 +103,18 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
     await store.close();
   }, 60_000);
 
-  const fresh = () => {
-    readGraphs = new FakeReadGraphs();
-    readGraphs.set(READ, 'ready', 7);
-    readGraphs.set(WM_READ, 'ready', 4);
-    readGraphs.set(OTHER_WM_READ, 'ready', 2);
+  const fresh = async () => {
+    readGraphs = new FakeReadGraphs(store);
+    await readGraphs.set(READ, 'ready', 7);
+    await readGraphs.set(WM_READ, 'ready', 4);
+    await readGraphs.set(OTHER_WM_READ, 'ready', 2);
     engine = new DKGQueryEngine(store, { readGraphs });
   };
 
   afterEach(() => { vi.restoreAllMocks(); });
 
   it('joins across assets when merged, and keeps per-asset matching otherwise', async () => {
-    fresh();
+    await fresh();
     const merged = await engine.query(JOIN, MERGED);
     expect(merged.bindings).toEqual([{ p: 'urn:p1', x: '"5"' }]);
     expect(merged.semantics).toBe('merged');
@@ -123,7 +125,7 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
   });
 
   it('sees a pattern in another asset from FILTER NOT EXISTS, and counts a shared triple once', async () => {
-    fresh();
+    await fresh();
     const unpriced = 'SELECT ?p WHERE { ?p a <urn:Product> FILTER NOT EXISTS { ?p <urn:price> ?x } }';
     expect((await engine.query(unpriced, MERGED)).bindings).toEqual([]);
     expect((await engine.query(unpriced, VM)).bindings).toEqual([{ p: 'urn:p1' }]);
@@ -132,7 +134,7 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
   });
 
   it('sets the dataset of every query form', async () => {
-    fresh();
+    await fresh();
     const ask = 'ASK { ?p a <urn:Product> . ?p <urn:price> ?x }';
     expect((await engine.query(ask, MERGED)).bindings).toEqual([{ result: 'true' }]);
     expect((await engine.query(ask, VM)).bindings).toEqual([{ result: 'false' }]);
@@ -144,7 +146,7 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
   });
 
   it('combines DESCRIBE with GRAPH where the per-asset route does, and refuses it where that route does', async () => {
-    fresh();
+    await fresh();
     for (const target of [`<${G1}>`, '?g']) {
       const describe = `DESCRIBE ?s WHERE { GRAPH ${target} { ?s a <urn:Product> } }`;
       if (endpoint) {
@@ -162,18 +164,18 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
   });
 
   it('reads only the read graph for a query without GRAPH', async () => {
-    fresh();
+    await fresh();
     const sent = vi.spyOn(store, 'query');
     await engine.query(JOIN, MERGED);
-    expect(sent).toHaveBeenCalledTimes(1);
-    const sparql = sent.mock.calls[0]![0];
+    expect(sent).toHaveBeenCalledTimes(3); // Stored revision before and after the caller's read.
+    const sparql = sent.mock.calls[1]![0];
     expect(sparql).toContain(`FROM <${READ}>`);
     expect(sparql).not.toContain('FROM NAMED');
     expect(sparql).not.toContain(G1);
   });
 
   it('answers GRAPH portions from the asset graphs, beside patterns outside GRAPH', async () => {
-    fresh();
+    await fresh();
     const sent = vi.spyOn(store, 'query');
     const mixed = await engine.query(MIXED, MERGED);
     expect(mixed.bindings).toEqual([{ g: G2, x: '"5"' }]);
@@ -190,14 +192,14 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
   });
 
   it('keeps the graph of each match of a repeated path inside GRAPH, as per asset', async () => {
-    fresh();
+    await fresh();
     const merged = await engine.query(REPEATED, MERGED);
     expect(sortedRows(merged.bindings)).toEqual(sortedRows(REPEATED_ROWS));
     expect(sortedRows(merged.bindings)).toEqual(sortedRows((await engine.query(REPEATED, VM)).bindings));
   });
 
   it('answers GRAPH portions that assign their graph, or hold no triple pattern of their own, as per asset', async () => {
-    fresh();
+    await fresh();
     // One row per match, in the graph the block names.
     const assigned = [
       `SELECT ?g ?s WHERE { GRAPH ?g { BIND(<${G2}> AS ?g) ?s <urn:in> ?o } }`,
@@ -229,7 +231,7 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
   });
 
   it('never shows the read graph, or another context graph, to a GRAPH portion', async () => {
-    fresh();
+    await fresh();
     const graphs = await engine.query('SELECT DISTINCT ?g WHERE { GRAPH ?g { ?s ?p ?o } }', MERGED);
     expect(graphs.bindings.map(row => row.g).sort()).toEqual([G1, G2].sort());
     for (const graph of [READ, OTHER]) {
@@ -245,7 +247,7 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
       return typeof value === 'function' ? value.bind(target) : value;
     } });
     expect(sparqlEngineOf(facade)).toBeNull();
-    fresh();
+    await fresh();
     const viaFacade = new DKGQueryEngine(facade, { readGraphs });
     const sent = vi.spyOn(store, 'query');
     // The query the store receives bounds the graph variable to the member graphs itself, so a store
@@ -267,7 +269,7 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
   });
 
   it('reads working memory from the read graph of the agent that owns the address', async () => {
-    fresh();
+    await fresh();
     for (const agentAddress of [PEER_ID, DEFAULT_AGENT]) {
       const result = await engine.query('SELECT ?s ?n WHERE { ?s <urn:note> ?n }',
         { contextGraphId: id, view: 'working-memory', agentAddress, semantics: 'merged' });
@@ -280,8 +282,8 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
   });
 
   it('answers 503 for a read graph that is not ready, before it reads the store', async () => {
-    fresh();
-    readGraphs.set(READ, 'dirty', 8);
+    await fresh();
+    await readGraphs.set(READ, 'dirty', 8);
     const sent = vi.spyOn(store, 'query');
     await expect(engine.query(JOIN, MERGED)).rejects.toBeInstanceOf(ViewNotReadyError);
     readGraphs.defaultSemantics = () => 'merged';
@@ -292,18 +294,18 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
   });
 
   it('drops an answer whose read graph changed while it ran, and plans once more', async () => {
-    fresh();
+    await fresh();
     const query = store.query.bind(store);
     const [oldPrice, newPrice] = [quad('urn:p1', 'urn:price', '"5"', READ), quad('urn:p1', 'urn:price', '"6"', READ)];
     let changes = 1;
     const sent = vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
       const result = await query(sparql, options);
-      if (changes > 0) {
+      if (changes > 0 && sparql.includes(`FROM <${READ}>`)) {
         changes -= 1;
         // A rebuild replaces the read graph's contents and moves its generation while the query runs.
         await store.delete([oldPrice]);
         await store.insert([newPrice]);
-        readGraphs.set(READ, 'ready', readGraphs.state(READ)!.generation + 1);
+        await readGraphs.set(READ, 'ready', readGraphs.state(READ)!.generation + 1);
       }
       return result;
     });
@@ -311,11 +313,11 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
       // Only the answer of the generation that is still current is released.
       const result = await engine.query(JOIN, MERGED);
       expect(result).toEqual({ bindings: [{ p: 'urn:p1', x: '"6"' }], semantics: 'merged' });
-      expect(sent).toHaveBeenCalledTimes(2);
+      expect(sent.mock.calls.filter(([sparql]) => sparql.includes(`FROM <${READ}>`))).toHaveLength(2);
       // A read graph that changes again is not ready.
       changes = 2;
       await expect(engine.query(JOIN, MERGED)).rejects.toBeInstanceOf(ViewNotReadyError);
-      expect(sent).toHaveBeenCalledTimes(4);
+      expect(sent.mock.calls.filter(([sparql]) => sparql.includes(`FROM <${READ}>`))).toHaveLength(4);
     } finally {
       sent.mockRestore();
       await store.delete([newPrice]);
@@ -324,7 +326,7 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
   });
 
   it('drops an answer whose member graphs changed after they were listed, and plans once more', async () => {
-    fresh();
+    await fresh();
     const G3 = `${ROOT}/_verifiable_memory/0xaa/3`;
     const added = [quad('urn:p3', RDF_TYPE, 'urn:Product', G3), quad('urn:p3', 'urn:price', '"7"', G3)];
     const maintained = added.map(row => ({ ...row, graph: READ }));
@@ -340,6 +342,7 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
       if (!written) {
         written = true;
         await store.insert([...added, ...maintained]);
+        await store.update!(`DELETE WHERE { GRAPH <${readGraphStateGraphIri(id)}> { <${READ}> <${READ_GRAPH_STATE_PREDICATES.memberRevision}> ?r } }; INSERT DATA { GRAPH <${readGraphStateGraphIri(id)}> { <${READ}> <${READ_GRAPH_STATE_PREDICATES.memberRevision}> 2 } }`);
       }
       return listed;
     });
@@ -354,7 +357,7 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
   });
 
   it('refuses merged where it does not apply, and answers a defaulted request per asset there', async () => {
-    fresh();
+    await fresh();
     const endorsed = { ...VM, minTrust: TrustLevel.Endorsed };
     await expect(engine.query(JOIN, { ...endorsed, semantics: 'merged' })).rejects.toBeInstanceOf(SemanticsUnsupportedError);
     readGraphs.defaultSemantics = () => 'merged';
@@ -364,7 +367,7 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
   });
 
   it('refuses a malformed minTrust before it reads the store', async () => {
-    fresh();
+    await fresh();
     const sent = vi.spyOn(store, 'query');
     await expect(engine.query(JOIN, { ...MERGED, minTrust: 'Endorsed' as never })).rejects.toThrow(/^Invalid minTrust/);
     readGraphs.defaultSemantics = () => 'merged';
@@ -373,7 +376,7 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
   });
 
   it('keeps queries without a view per asset or unscoped, and refuses merged there', async () => {
-    fresh();
+    await fresh();
     await expect(engine.query(JOIN, { contextGraphId: id, semantics: 'merged' })).rejects.toBeInstanceOf(SemanticsUnsupportedError);
     await expect(engine.query('SELECT ?s WHERE { ?s ?p ?o } LIMIT 1', { semantics: 'merged' }))
       .rejects.toBeInstanceOf(SemanticsUnsupportedError);
@@ -382,7 +385,7 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
   });
 
   it('samples view queries that could be answered merged, and runs each both ways once', async () => {
-    fresh();
+    await fresh();
     // Every store read of a sample runs while the read graph's write lock is held.
     const locked: string[] = [];
     let holding = false;
@@ -433,7 +436,7 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
   });
 
   it('samples queries from a read graph that requests are not answered from yet', async () => {
-    fresh();
+    await fresh();
     readGraphs.serving = false;
     const sampler = new ViewSemanticsDeltaSampler({ sampleRate: 1 });
     const sampling = new DKGQueryEngine(store, { readGraphs, viewSemanticsDelta: sampler });
@@ -446,7 +449,7 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
     const changingSampler = new ViewSemanticsDeltaSampler({ sampleRate: 1 });
     const changing = new DKGQueryEngine(store, { readGraphs, viewSemanticsDelta: changingSampler });
     await changing.query(JOIN, VM);
-    readGraphs.set(READ, 'ready', 8);
+    await readGraphs.set(READ, 'ready', 8);
     await changingSampler.idle();
     expect(changing.viewSemanticsDeltaReport([id])).toMatchObject([{ samples: 0, skipped: 1 }]);
   });

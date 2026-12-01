@@ -70,7 +70,7 @@ describe('read-graph locks', () => {
 describe('read-graph state mirror and registry cache', () => {
   it('keeps frozen copies of rows and snapshots', () => {
     const mirror = new InMemoryReadGraphStateMirror();
-    const row = { readGraph: R1, state: 'ready' as const, generation: 4, ruleVersion: 1, builderVersion: 1 };
+    const row = { readGraph: R1, state: 'ready' as const, generation: 4, memberRevision: 1, memberRevisionWitnesses: ['initial'], ruleVersion: 1, builderVersion: 1 };
     mirror.set(row);
     row.generation = 5;
     expect(mirror.get(R1)?.generation).toBe(4);
@@ -140,7 +140,7 @@ describe('read-graph backend runtime', () => {
     expect(readGraphRuntimeOf(below)).toBe(readGraphLayerOf(one)!.runtime);
     expect(readGraphRuntimeOf(new OxigraphStore())).toBeUndefined();
     const { ruleVersion, builderVersion } = CURRENT_READ_GRAPH_VERSIONS;
-    await below.update!(readGraphStateCompareAndSet(undefined, { readGraph: R1, state: 'ready', generation: 3, ruleVersion, builderVersion }));
+    await below.update!(readGraphStateCompareAndSet(undefined, { readGraph: R1, state: 'ready', generation: 3, memberRevision: 1, memberRevisionWitnesses: ['initial'], ruleVersion, builderVersion }));
     expect(storeMayHoldReadGraphPartitions(two)).toBe(false);
     expect(await markReadGraphsDirtyAtStart(one)).toBe(1);
     expect(storeMayHoldReadGraphPartitions(two)).toBe(true);

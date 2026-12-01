@@ -29,7 +29,7 @@ export type { ReadGraphCapableAdapter } from '../read-graph/adapter-contract.js'
  * subjects; one update could not delete exactly what the caller asked for.
  */
 const METHODS: readonly ReadGraphPlannedMethod[] = Object.freeze([
-  'delete', 'deleteByPattern', 'deleteByPatternWithoutCount', 'deleteBySubjectPrefix', 'dropGraph', 'replaceAssetGroup',
+  'insert', 'delete', 'deleteByPattern', 'deleteByPatternWithoutCount', 'deleteBySubjectPrefix', 'dropGraph', 'replaceAssetGroup',
   'replaceGraph', 'replaceGraphAndSubject', 'replaceSubject', 'replaceSubjectAndInsert', 'rfc64AuthorCommitCasV1', 'update',
 ]);
 export const OXIGRAPH_READ_GRAPH_CAPABILITIES: ReadGraphAdapterCapabilities = Object.freeze({
