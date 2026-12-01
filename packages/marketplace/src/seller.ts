@@ -473,7 +473,7 @@ export class Seller {
     try {
       // The body as its service's kind reads it: a call service's inputs, or a model's messages.
       const envelope = serveEnvelopeFromWire(raw);
-      const body = this.calls.services.has(envelope.request.serviceId) ? callBodyFromWire(envelope.body) : inferenceBodyFromWire(envelope.body);
+      const body = this.calls.takesInputs(envelope.request.serviceId) ? callBodyFromWire(envelope.body) : inferenceBodyFromWire(envelope.body);
       call = { ...envelope, body };
     } catch (err) {
       return refusal('BadRequest', err instanceof WireError ? err.message : undefined);

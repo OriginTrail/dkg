@@ -471,7 +471,15 @@ const whatRunsOf = (definition: CallDefinition): string =>
 
 /** What a call's receipt commits to: what runs, its inputs and its output (the module comment). */
 export function callCommitmentOf(definition: CallDefinition, inputs: CallInputs, output: unknown): string {
-  const json = canonicalizeJson([definition.kind, callTargetOf(definition), whatRunsOf(definition), inputs, output] as CanonicalJsonValue);
+  return callCommitmentFor(definition.kind, callTargetOf(definition), whatRunsOf(definition), inputs, output);
+}
+
+/**
+ * `callCommitmentOf`, of a call of `kind` to `target` where `whatRuns` ran: for an operation, the service id it was
+ * served under, which a repeat may know only from its request once what the operation runs has changed.
+ */
+export function callCommitmentFor(kind: CallKind, target: string, whatRuns: string, inputs: CallInputs, output: unknown): string {
+  const json = canonicalizeJson([kind, target, whatRuns, inputs, output] as CanonicalJsonValue);
   const utf8 = ethers.toUtf8Bytes(json);
   const bytes = new Uint8Array(utf8.length + 1);
   bytes[0] = CALL_RESULT_TAG;

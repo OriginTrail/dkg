@@ -180,6 +180,22 @@ describe('an operation offered', () => {
     expect(seller.calls.definitionOf(OP)).toEqual(OPERATION);
   });
 
+  it('answers a repeat of a call served under its old id from its record once its answer is gone, after a restart too', async () => {
+    const before = await ready();
+    const request = await requestFor(await fund([OP, NEW]));
+    const first = await before.serve(wire(request), 'buyer-peer');
+    expect(first.ok).toBe(true);
+    // What its approval runs changes, and the seller restarts: the answer is no longer kept, and it is sold under NEW.
+    backend.definition = CHANGED;
+    const after = await ready();
+    expect(after.calls.listed()).toEqual([NEW]);
+    expect(await after.serve(wire(request), 'buyer-peer')).toEqual(first);
+    expect(backend.runs.map((r) => r.call.repeat)).toEqual([false, true]);
+    expect(backend.executions).toBe(1);
+    // A new call to the old id is refused.
+    expect(codeOf(await after.serve(wire({ ...request, nonce: 1n }), 'buyer-peer'))).toBe('UnknownService');
+  });
+
   it('is not sold while it cannot be, and is again once it can', async () => {
     const seller = await ready();
     backend.definition = null;

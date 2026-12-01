@@ -15,7 +15,9 @@
  *   its approval's (calls.ts), read with its definition: when what the approval
  *   runs changes, the service is sold under its new id, and the old one is
  *   withdrawn. Its calls served under the old id are still answered when
- *   repeated while their answers are kept.
+ *   repeated: from memory while their answers are kept, then by the operation
+ *   as it is sold now, found by the ledger's record of the call, from its
+ *   execution record, as long as that commits to what the receipt does.
  * - **Its turn.** A call runs only while the whole of its service's time
  *   still fits the time its buyer waits, counted from when the call came, so
  *   its checks and the calls before it count too: at once while the service
@@ -50,10 +52,12 @@ import {
 } from '@origintrail-official/dkg-chain';
 import {
   CallOutputError,
+  callCommitmentFor,
   callCommitmentOf,
   callInputsOf,
   callOutputOf,
   callServiceIdOf,
+  callTargetOf,
   inputsDigestOf,
   type CallDefinition,
   type CallInputs,
@@ -213,6 +217,8 @@ export class CallServices {
   private readonly gone = new Map<string, ServeRefusal>();
   /** The read of every service's definition now going (`refreshing`), which one asked for meanwhile waits for. */
   private reading: Promise<void> | undefined;
+  /** The service ids operations' calls in the ledger were served under, read once (`takesInputs`). */
+  private servedUnder: Set<string> | undefined;
 
   constructor(private readonly deps: CallServicesDeps) {
     this.entries = deps.services.map((setting) => {
@@ -282,6 +288,33 @@ export class CallServices {
     return this.entries.find((e) => e.service?.serviceId === id)?.definition ?? null;
   }
 
+  /**
+   * Whether a call to `serviceId` is a call service's, its body read as one: an id its call services are sold under
+   * now or were since it started, or one an operation's call was served under before, as the ledger keeps it, which a
+   * repeat of that call names once the operation is sold under another id, after a restart too.
+   */
+  takesInputs(serviceId: string): boolean {
+    const id = serviceId.toLowerCase();
+    // Read from the ledger once it is loaded, when the first call comes: the ids since are in `services`.
+    this.servedUnder ??= new Set((['served', 'sent', 'landed', 'missed'] as const).flatMap((state) => this.deps.ledger.inState(state))
+      .filter((c) => c.call?.operation).map((c) => c.request.serviceId.toLowerCase()));
+    return this.services.has(id) || this.servedUnder.has(id);
+  }
+
+  /**
+   * The call service a served call is answered again by, and its definition now: the one sold under the id it was
+   * served under; or, an operation's whose service id changed with what it runs, or after a restart, the one that
+   * sells its operation now, as the ledger names it. Its record ties the answer to the receipt either way (`runAgain`).
+   */
+  private servingAgain(served: ServedCall): { service: SellerCallService; definition: CallDefinition } | undefined {
+    const id = served.request.serviceId.toLowerCase();
+    const operation = served.call?.operation;
+    const entry = this.entries.find((e) => e.definition && e.service?.serviceId === id)
+      ?? (operation ? this.entries.find((e) => e.definition?.kind === 'graph-operation'
+        && e.definition.contextGraphId === operation.contextGraphId && e.definition.operationIri === operation.operationIri) : undefined);
+    return entry?.service && entry.definition ? { service: entry.service, definition: entry.definition } : undefined;
+  }
+
   /** The service ids its call services are sold under: each one's now, or its last while it cannot be sold. */
   listed(): string[] {
     return this.entries.flatMap((e) => (e.service ? [e.service.serviceId] : []));
@@ -339,7 +372,10 @@ export class CallServices {
           signature: at.signature,
           receipt: receiptToWire(receipt),
           receiptSignature,
-          call: { kind: definition.kind, inputsDigest: inputsDigestOf(inputs), outputBytes: bytes },
+          call: {
+            kind: definition.kind, inputsDigest: inputsDigestOf(inputs), outputBytes: bytes,
+            ...(definition.kind === 'graph-operation' ? { operation: { contextGraphId: definition.contextGraphId, operationIri: definition.operationIri } } : {}),
+          },
           peerId: at.from,
         };
         await this.deps.ledger.recordServed(served);
@@ -373,8 +409,7 @@ export class CallServices {
     const gone = this.gone.get(digest);
     if (gone) return gone;
     if (this.deps.ledger.stateOf(digest) === 'refused') return refusal('Unavailable', 'the call was served; its answer is no longer kept');
-    const service = this.services.get(served.request.serviceId.toLowerCase());
-    const definition = service && this.definitionOf(service.serviceId);
+    const { service, definition } = this.servingAgain(served) ?? {};
     if (!service || !definition) return refusal('Unavailable', 'the call was served; its answer is no longer kept');
     let inputs: CallInputs;
     try {
@@ -422,7 +457,11 @@ export class CallServices {
     } finally {
       release();
     }
-    if (output !== undefined && callCommitmentOf(definition, inputs, output) === served.receipt.resultCommitment) {
+    // An operation's receipt commits to the service id it was served under, which its definition read since may no longer have.
+    const committed = (value: unknown) => (definition.kind === 'graph-operation'
+      ? callCommitmentFor(definition.kind, callTargetOf(definition), served.request.serviceId.toLowerCase(), inputs, value)
+      : callCommitmentOf(definition, inputs, value));
+    if (output !== undefined && committed(output) === served.receipt.resultCommitment) {
       // So may its run: the answer then goes back no more.
       if (Date.now() > until) return expired();
       const answer: CallServeAnswer = {

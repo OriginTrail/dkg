@@ -33,6 +33,11 @@ export interface CallRecord {
   /** keccak256 of the call's inputs as RFC 8785 JSON (calls.ts). */
   inputsDigest: string;
   outputBytes: number;
+  /**
+   * An operation's call: the operation, by its graph and IRI. Its service id changes with what it runs, so a repeat
+   * finds the operation by this once it is sold under another id, after a restart too.
+   */
+  operation?: { contextGraphId: string; operationIri: string };
 }
 
 /** One served call, as the ledger keeps it: a model's, with its result, or a call service's, with its `call`. */
@@ -397,7 +402,9 @@ const isNonce = (v: unknown) => v === null || isWhole(v);
 
 /** A call service's call as the ledger keeps it (`CallRecord`). */
 const isCallRecord = (c: unknown): boolean => isRecord(c) && isString(c.kind) && c.kind !== ''
-  && isString(c.inputsDigest) && /^0x[0-9a-f]{64}$/.test(c.inputsDigest) && isWhole(c.outputBytes) && c.outputBytes >= 0;
+  && isString(c.inputsDigest) && /^0x[0-9a-f]{64}$/.test(c.inputsDigest) && isWhole(c.outputBytes) && c.outputBytes >= 0
+  && (c.operation === undefined
+    || (isRecord(c.operation) && isString(c.operation.contextGraphId) && isString(c.operation.operationIri)));
 
 /**
  * A served call as landing reads it, or `null`: its request and receipt as the wire takes them; a model's result and
