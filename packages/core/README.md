@@ -24,6 +24,16 @@ const node = new DKGNode(config);
 await node.start();
 ```
 
+## Publisher wallet availability
+
+The worker-free pickup metric uses bounded, process-local wallet history. Lease-bound ownership
+ends at the recorded lease expiry, including when the next observation or stale-lock sweep happens
+later. Renewing a live lease extends the same busy interval. A new claim after expiry preserves the
+free gap. Proof-bound ownership remains busy until release; a possibly committed proof write is
+counted conservatively as busy even if later wallet persistence fails. A fresh ownership read can
+reconcile that conservative observation. History before the first observation after process start,
+or before retained intervals, stays unknown.
+
 ## Backpressure observability
 
 `backpressure-observability.ts` gives the node's in-memory schedulers one pressure model. The operator guide, [Monitor Store and Queue Pressure](../../docs/use-dkg/backpressure-observability.md), covers the states, the diagnostics route, the log lines and the metrics. This section covers how the model is built.

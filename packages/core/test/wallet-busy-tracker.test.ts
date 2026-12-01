@@ -138,4 +138,53 @@ describe('WalletBusyTracker', () => {
     expect(t.classify(55)).toBe('busy');
     expect(t.classify(45)).toBe('free');
   });
+  it('ends a known lease at its expiry without a later read or sweep', () => {
+    const t = tracker(['a']);
+    t.observe('a', false, 0);
+    t.markBusy('a', 100, 200);
+    expect(t.classify(199)).toBe('busy');
+    expect(t.classify(200)).toBe('free');
+    expect(t.classify(250)).toBe('free');
+    t.observe('a', false, 300);
+    expect(t.classify(250)).toBe('free');
+    expect(t.classify(150)).toBe('busy');
+  });
+
+  it('extends a renewed lease without reopening its interval', () => {
+    const t = tracker(['a']);
+    t.markBusy('a', 100, 200);
+    t.observe('a', true, 150, 300);
+    expect(t.classify(125)).toBe('busy');
+    expect(t.classify(250)).toBe('busy');
+    expect(t.classify(300)).toBe('free');
+  });
+
+  it('preserves the free gap before a new claim after lease expiry', () => {
+    const t = tracker(['a']);
+    t.markBusy('a', 100, 200);
+    t.markBusy('a', 300, 400);
+    expect(t.classify(150)).toBe('busy');
+    expect(t.classify(250)).toBe('free');
+    expect(t.classify(350)).toBe('busy');
+  });
+
+  it('keeps proof-bound ownership busy past its former lease until release', () => {
+    const t = tracker(['a']);
+    t.markBusy('a', 100, 200);
+    t.markBusy('a', 150);
+    expect(t.classify(125)).toBe('busy');
+    expect(t.classify(1_000)).toBe('busy');
+    t.markFree('a', 2_000);
+    expect(t.classify(1_000)).toBe('busy');
+    expect(t.classify(2_000)).toBe('free');
+  });
+
+  it('does not infer history before the first observation of an expiring lease', () => {
+    const t = tracker(['a']);
+    t.observe('a', true, 150, 200);
+    expect(t.classify(100)).toBe('unknown');
+    expect(t.classify(175)).toBe('busy');
+    expect(t.classify(250)).toBe('free');
+  });
+
 });
