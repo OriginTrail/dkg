@@ -135,3 +135,67 @@ export function replaceCuratorMetaDefinitionSparql(
     }
   }`;
 }
+
+/**
+ * Replace only the curator-replicated portion of a CG's root `_meta` graph.
+ * `dkg:revokedAgent` is deliberately retained as a node-local tombstone.
+ */
+export function replaceCuratorMetaProjectionSparql(
+  contextGraphId: string,
+  metaGraph: string,
+  freshRows: string,
+): string {
+  const contextGraphUri = assertSafeIri(contextGraphDataGraphUri(contextGraphId));
+  const delegationPrefix = `did:dkg:agent-delegation:${contextGraphId}:`;
+  assertSafeIri(metaGraph);
+  // Discover delegation subjects through their protocol predicates, not a scan
+  // of all KA lifecycle metadata. Even a damaged one-field delegation is found;
+  // all its extension rows are removed with it. An unknown-only orphan cannot
+  // grant access and is outside the authoritative delegation projection.
+  const anchors = [
+    DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_PEER,
+    DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_KEY,
+    DKG_ONTOLOGY.DKG_DELEGATION_ISSUED_AT,
+    DKG_ONTOLOGY.DKG_DELEGATION_EXPIRES_AT,
+    DKG_ONTOLOGY.DKG_DELEGATION_AGENT,
+  ].map(predicate => `<${assertSafeIri(predicate)}>`).join(' ');
+  // Embedded Oxigraph currently loses overlapping delete/insert rows; keep the
+  // exact anti-join until its atomic MODIFY regression passes without it.
+  // sparql-scan-allow: R4 -- subjects are bound to the CG root or indexed delegation-predicate matches; unrelated KA metadata is never enumerated.
+  return `DELETE {
+    GRAPH <${metaGraph}> { ?staleSubject ?stalePredicate ?staleObject . }
+  }
+  INSERT {
+    GRAPH <${metaGraph}> { ?freshSubject ?freshPredicate ?freshObject . }
+  }
+  WHERE {
+    {
+      { SELECT DISTINCT ?staleSubject ?stalePredicate ?staleObject WHERE {
+        {
+          GRAPH <${metaGraph}> {
+            <${contextGraphUri}> ?stalePredicate ?staleObject .
+            FILTER (?stalePredicate != <${DKG_ONTOLOGY.DKG_REVOKED_AGENT}>)
+          }
+          BIND(<${contextGraphUri}> AS ?staleSubject)
+        }
+        UNION
+        {
+          GRAPH <${metaGraph}> {
+            VALUES ?anchor { ${anchors} }
+            ?staleSubject ?anchor ?authorityValue .
+            FILTER(STRSTARTS(STR(?staleSubject), ${JSON.stringify(delegationPrefix)}))
+            ?staleSubject ?stalePredicate ?staleObject .
+          }
+        }
+      } }
+      FILTER NOT EXISTS {
+        ${freshRows}
+        FILTER(sameTerm(?freshSubject, ?staleSubject) && sameTerm(?freshPredicate, ?stalePredicate) && sameTerm(?freshObject, ?staleObject))
+      }
+    }
+    UNION
+    {
+      ${freshRows}
+    }
+  }`;
+}

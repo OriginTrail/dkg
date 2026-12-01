@@ -837,7 +837,7 @@ describe('refreshMetaFromCurator', () => {
         expect((await engine.query(query)).bindings).toEqual([{ g: meta, name: '"Old"' }]);
         expect(await store.query(query)).toMatchObject({ type: 'bindings', bindings: [{ g: meta, name: '"Old"' }] });
         release();
-        expect((await running).refreshed).toBe(accepted);
+        expect((await running).refreshed, JSON.stringify(warnings)).toBe(accepted);
         expect((await engine.query(query)).bindings).toEqual([{ g: meta, name: accepted ? '"New 日本語 č"' : '"Old"' }]);
         expect(await store.query(`ASK { GRAPH <${meta}> { <${root}> <${DKG_ONTOLOGY.RDF_TYPE}> <${DKG_ONTOLOGY.DKG_CONTEXT_GRAPH}> } }`)).toMatchObject({ type: 'boolean', value: true });
         expect((await store.listGraphs()).filter(graph => graph.startsWith(root))).toEqual([meta]);
@@ -1325,6 +1325,19 @@ describe('refreshMetaFromCurator', () => {
         { subject: pendingJoinRequest, predicate: 'https://dkg.network/ontology#requestStatus', object: '"pending"', graph: metaGraph },
         { subject: localDraftLifecycle, predicate: 'https://dkg.network/ontology#kaNumber', object: '"42"', graph: metaGraph },
       ]);
+      const damagedDelegations = [
+        DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_PEER,
+        DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_KEY,
+        DKG_ONTOLOGY.DKG_DELEGATION_ISSUED_AT,
+        DKG_ONTOLOGY.DKG_DELEGATION_EXPIRES_AT,
+        DKG_ONTOLOGY.DKG_DELEGATION_AGENT,
+      ].map((predicate, index) => ({
+        subject: `${staleDelegation}-damaged-${index}`, predicate,
+        object: '"partial"', graph: metaGraph,
+      }));
+      await store.insert(damagedDelegations.flatMap(quad => [quad, {
+        ...quad, predicate: 'urn:delegation:extension', object: '"obsolete"',
+      }]));
       const insert = store.insert.bind(store);
       store.update = async (sparql, options) => {
         wholeProjectionUpdates += 1;
@@ -1411,6 +1424,7 @@ describe('refreshMetaFromCurator', () => {
       expect(rows).toContainEqual({ s: 'urn:local:concurrent-ka', p: 'urn:local:version', o: '"3"' });
       expect(rows.some((row) => row.o === staleCurator || row.o === `"${staleAgent}"`)).toBe(false);
       expect(rows.some((row) => row.s === staleDelegation)).toBe(false);
+      for (const quad of damagedDelegations) expect(rows.some(row => row.s === quad.subject)).toBe(false);
       expect(rows.some((row) => row.s === freshDelegation && row.o === '"fresh-peer"')).toBe(true);
       expect(rows).toContainEqual({
         s: pendingJoinRequest,

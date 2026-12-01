@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import {
-  assertSafeIri,
   formatSparqlTerm,
   contextGraphDataGraphUri,
   contextGraphMetaGraphUri,
@@ -49,6 +48,7 @@ import {
   memberListOf,
   readLocalMemberListRootRows,
   replaceCuratorMetaDefinitionSparql,
+  replaceCuratorMetaProjectionSparql,
   snapshotNamesCurator,
   withoutMemberList,
 } from './curator-meta-member-list.js';
@@ -546,48 +546,6 @@ async function fetchAuthoritativeMetaSnapshot(
     }),
     ...(approvedMember === undefined ? {} : { approvedMember }),
   };
-}
-
-/**
- * Replace only the curator-replicated portion of a CG's root `_meta` graph.
- * `dkg:revokedAgent` is deliberately retained as a node-local tombstone.
- */
-function replaceCuratorMetaProjectionSparql(
-  contextGraphId: string,
-  metaGraph: string,
-  freshRows: string,
-): string {
-  const contextGraphUri = assertSafeIri(contextGraphDataGraphUri(contextGraphId));
-  const delegationPrefix = `did:dkg:agent-delegation:${contextGraphId}:`;
-  assertSafeIri(metaGraph);
-  return `DELETE {
-    GRAPH <${metaGraph}> { ?staleSubject ?stalePredicate ?staleObject . }
-  }
-  INSERT {
-    GRAPH <${metaGraph}> { ?freshSubject ?freshPredicate ?freshObject . }
-  }
-  WHERE {
-    {
-      GRAPH <${metaGraph}> {
-        ?staleSubject ?stalePredicate ?staleObject .
-        FILTER (
-          (
-            ?staleSubject = <${contextGraphUri}> &&
-            ?stalePredicate != <${DKG_ONTOLOGY.DKG_REVOKED_AGENT}>
-          ) ||
-          STRSTARTS(STR(?staleSubject), ${JSON.stringify(delegationPrefix)})
-        )
-        FILTER NOT EXISTS {
-          ${freshRows}
-          FILTER(sameTerm(?freshSubject, ?staleSubject) && sameTerm(?freshPredicate, ?stalePredicate) && sameTerm(?freshObject, ?staleObject))
-        }
-      }
-    }
-    UNION
-    {
-      ${freshRows}
-    }
-  }`;
 }
 
 /**
