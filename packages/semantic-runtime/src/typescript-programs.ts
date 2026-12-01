@@ -10,13 +10,11 @@ type Effect = { id: number } & ({ kind: 'program'; program: string; args: unknow
 
 /**
  * A Program's own failure, as its host saw it, when no call it made failed in its run: it threw, gave a response or
- * result over its bounds, broke its call bounds, stalled, or ran out of its time. Any other failure is its host's or
- * a call's, and stays a plain error. Its message is the one a plain error would carry.
+ * result over its bounds, broke its call bounds, stalled, or ran out of its time while it ran, or of its memory, which
+ * its engine reports as a throw of its own would be. Any other failure is its host's or a call's, and stays a plain
+ * error. Its message is the one a plain error would carry.
  */
 export class TypeScriptProgramFailure extends Error {}
-
-/** What the guest's engine ends a run with when the Program's memory is exhausted: not an error it threw, but its host's. */
-const GUEST_OUT_OF_MEMORY = 'out of memory';
 
 /** Trusted compiler output only. Raw JS/Wasm artifacts are never accepted from callers. */
 export class TypeScriptProgramHost {
@@ -124,7 +122,7 @@ export class TypeScriptProgramHost {
             if (!Array.isArray(state.effects)) throw new Error('Invalid effect list');
             if (state.terminal) {
               if (pending.size || state.effects.length) throw own('Program returned with unawaited calls');
-              if (!state.terminal.ok) throw state.terminal.error === GUEST_OUT_OF_MEMORY ? new Error(state.terminal.error) : own(state.terminal.error);
+              if (!state.terminal.ok) throw own(state.terminal.error);
               const result = JSON.stringify(state.terminal.value);
               if (result === undefined || Buffer.byteLength(result) > 262144) throw own('Program must return bounded JSON');
               done = true;

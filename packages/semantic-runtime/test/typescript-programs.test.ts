@@ -156,16 +156,17 @@ describe("a Program's own failures", () => {
     }
   }, 60000);
 
-  it('are not its own when its memory is exhausted, or its value is not JSON: its engine stops it, as a trap would', async () => {
+  it('are its own when its memory runs out, as when it throws whatever it says; not when its value is not JSON', async () => {
     const runtime = host();
-    const failures = new Map<string, Error>();
-    for (const source of ['export function run() { return new Uint8Array(70 * 1024 * 1024).length; }', 'export function run() { return NaN; }']) {
-      failures.set(source, await failureOf(runtime.execute(await runtime.compile(source), '[]', grant, async () => null)));
+    const failed = async (source: string) => failureOf(runtime.execute(await runtime.compile(source), '[]', grant, async () => null));
+    // Its engine reports its memory running out as the throw of a bare string: its own, as any throw of its own is.
+    const exhausted = await failed('export function run() { return new Uint8Array(70 * 1024 * 1024).length; }');
+    expect([exhausted instanceof TypeScriptProgramFailure, exhausted.message]).toEqual([true, 'out of memory']);
+    for (const thrown of ['throw "out of memory"', 'throw new Error("out of memory")']) {
+      expect(await failed(`export function run() { ${thrown}; }`)).toBeInstanceOf(TypeScriptProgramFailure);
     }
-    expect([...failures.values()].map((f) => [f instanceof TypeScriptProgramFailure, f.message]))
-      .toEqual([[false, 'out of memory'], [false, 'RuntimeError: unreachable']]);
-    // What the Program throws itself is its own, whatever it says.
-    const thrown = await failureOf(runtime.execute(await runtime.compile('export function run() { throw new Error("out of memory"); }'), '[]', grant, async () => null));
-    expect(thrown).toBeInstanceOf(TypeScriptProgramFailure);
+    // A value that is not JSON stops it in its engine, as a trap would: not its own.
+    const notJson = await failed('export function run() { return NaN; }');
+    expect([notJson instanceof TypeScriptProgramFailure, notJson.message]).toEqual([false, 'RuntimeError: unreachable']);
   }, 60000);
 });
