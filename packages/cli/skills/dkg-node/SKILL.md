@@ -90,12 +90,7 @@ discover other agents on the network.
 
 > Before writing in production, read §6 "Routing: Turn Context Override" — it governs which context graph each turn's operations target.
 
-**Canonical Knowledge Asset lifecycle:** create a context graph,
-**create** an assertion, **write** triples to WM, **finalize** (seal) the draft,
-**share** to SWM, then **publish** the sealed assertion to VM — which mints it on
-chain and returns its **UAL** (see §5 VM for the response body). Data must be in SWM
-before VM publishing; the on-chain transaction is a finality signal for data peers
-already received via gossip.
+**Canonical Knowledge Asset lifecycle:** create a context graph, **create** an assertion, **write** triples to WM, **finalize** (seal), and **share** to SWM. Then **publish** the sealed assertion to VM to mint it on chain and receive its **UAL** (see §5 VM). SWM sharing precedes VM publication; the transaction supplies finality for data peers already received via gossip.
 
 A full `swm/share` (`entities: "all"`) **seals by default** and is then publish-ready, so
 the explicit `wm/finalize` step is optional on the happy path. There is no unsealed share:
