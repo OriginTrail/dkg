@@ -41,6 +41,9 @@ import { rfc64SwmInventorySettlementCanConvergeV1 } from './rfc64/swm-inventory-
 
 const ownersV1 = new WeakMap<DKGAgent, Rfc64OwedShareInventoryOwnerV1>();
 
+type InventoryDrainAttempt = Exclude<SwmInventoryAttemptOutcome, { status: 'uncommitted' | 'superseded' }>
+  | { status: 'waiting' | 'superseded' };
+
 export class Rfc64OwedShareInventoryMethods extends DKGAgentBase {
   /** This agent's owner of owed rows, run by the catalog runtime with its other workloads at the projection's retry interval. */
   createRfc64OwedShareInventoryOwnerV1(
@@ -139,31 +142,28 @@ export class Rfc64OwedShareInventoryMethods extends DKGAgentBase {
     return withDefaultStoreWorkPriority('background', () => withOwnedRpcRequestContext({
       requestClass: 'background', signal,
     }, async (): Promise<OwedShareInventoryDrainOutcomeV1> => {
-      let result: SwmInventoryAttemptOutcome;
+      let result: InventoryDrainAttempt;
       try {
-        const attempt = await runtime.runInventoryWriteExclusive(asset, async () => {
+        result = await runtime.runInventoryWriteExclusive(asset, async (): Promise<InventoryDrainAttempt> => {
           const result = await this.tryCommitRfc64SwmAuthorInventoryV1(params);
           // Exact committed workspace evidence wins over a newer draft's lifecycle.
           // A write-ahead obligation with no head yet remains pending only while
           // its immutable promote intent and seal still own the lifecycle.
           if (result.status === 'uncommitted' && marker.version === 2) {
-            if (await readOrdinarySwmObservationIntent(this.store, marker) === 'pending') return 'pending';
+            if (await readOrdinarySwmObservationIntent(this.store, marker) === 'pending') return { status: 'waiting' };
             // The publisher may have committed and reopened WM between our head
             // and intent reads. Recheck the committed head before retiring work.
             const current = await this.tryCommitRfc64SwmAuthorInventoryV1(params);
-            return current.status === 'uncommitted' ? 'superseded' : current;
+            return current.status === 'uncommitted' ? { status: 'superseded' } : current;
           }
-          return result;
+          return result.status === 'uncommitted' ? { status: 'superseded' } : result;
         });
-        if (attempt === 'pending') return 'waiting';
-        if (attempt === 'superseded') return 'superseded';
-        result = attempt;
       } catch (error) {
         const cause = error instanceof SwmInventoryWriteFailure ? error.cause : error;
         if (cause instanceof SwmCatalogAuthorityNotReady) return 'lane-closed';
         throw error;
       }
-      if (result.status === 'superseded' || result.status === 'uncommitted') return 'superseded';
+      if (result.status === 'waiting' || result.status === 'superseded') return result.status;
       if (result.status === 'dormant') {
         if (result.dormantReason === 'inactive-lane') return 'lane-closed';
         return result.dormantReason === 'authority-transition' ? 'waiting' : result.dormantReason;

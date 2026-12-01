@@ -397,7 +397,7 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
               if (prepared.status === 'stale') {
                 staleRows.push(Object.freeze({
                   assertionCoordinate: row.assertionCoordinate,
-                  reason: prepared.reason,
+                  reason: prepared.reason === 'uncommitted' ? 'workspace-mismatch' : prepared.reason,
                 }));
                 continue;
               }
