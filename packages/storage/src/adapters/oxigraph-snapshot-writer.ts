@@ -51,7 +51,8 @@ export class OxigraphSnapshotWriter {
   /** Always capture again, including writes that deliberately deferred background persistence. */
   async flush(): Promise<void> {
     this.cancelTimer();
-    while (this.active) await this.active;
+    // Draining a failed earlier save must not skip this barrier's final recovery attempt.
+    while (this.active) { try { await this.active; } catch { /* The explicit save below owns the result. */ } }
     // Completion of an earlier snapshot may have armed a timer for writes after its capture.
     this.cancelTimer();
     await this.run();
