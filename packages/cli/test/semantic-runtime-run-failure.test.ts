@@ -2,12 +2,15 @@
 /**
  * A TypeScript run's failure as the Graph Computer reports it: marked as the
  * Program's own only when its host says the Program itself failed, and the
- * Graph Computer's own errors kept as they were.
+ * Graph Computer's own errors kept as they were. And a run's identity, which
+ * takes the query semantics its caller pinned.
  */
 import { describe, expect, it } from 'vitest';
 import { TypeScriptProgramFailure } from '@origintrail-official/dkg-semantic-runtime';
 import { typeScriptRunFailure } from '../src/semantic-runtime-typescript-execution.js';
+import { typeScriptInvocationIdentity } from '../src/semantic-runtime-typescript-identity.js';
 import { SemanticProgramError } from '../src/semantic-runtime-types.js';
+import { hashParts } from '../src/semantic-runtime-values.js';
 
 describe("a TypeScript run's failure", () => {
   it("is the Program's own when its host says so, with the message it gave", () => {
@@ -29,5 +32,19 @@ describe("a TypeScript run's failure", () => {
     expect(typeScriptRunFailure(own, uncertain)).toBe(own);
     expect(typeScriptRunFailure(new TypeScriptProgramFailure('no such line: A'), uncertain)).toBe(uncertain);
     expect(own.programFailed).toBeUndefined();
+  });
+});
+
+describe("a TypeScript run's identity", () => {
+  const digest = `0x${'ab'.repeat(32)}`;
+  it('takes the query semantics its caller pinned, so a run under others shares no execution; unpinned, it is as before', () => {
+    const unpinned = typeScriptInvocationIdentity(digest, '0xCALLER', '["A"]');
+    expect(unpinned).toBe(hashParts(['typescript-v1', digest, '0xcaller', '["A"]']));
+    const perAsset = typeScriptInvocationIdentity(digest, '0xCALLER', '["A"]', [], 'per-asset');
+    const merged = typeScriptInvocationIdentity(digest, '0xCALLER', '["A"]', [], 'merged');
+    expect(new Set([unpinned, perAsset, merged]).size).toBe(3);
+    // A child's, under its ancestors, too.
+    expect(typeScriptInvocationIdentity(digest, '0xCALLER', '["A"]', ['cg\0urn:x:parent'], 'per-asset'))
+      .not.toBe(typeScriptInvocationIdentity(digest, '0xCALLER', '["A"]', ['cg\0urn:x:parent']));
   });
 });

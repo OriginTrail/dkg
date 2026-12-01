@@ -154,7 +154,7 @@ export async function invokeTypeScriptProgram(agent: DKGAgent, runtime: Configur
     assertChildApprovalsAuthorized(binding, config, caller);
     checkCapability();
   };
-  const identity = typeScriptInvocationIdentity(digest, caller, inputJson, parent?.ancestors);
+  const identity = typeScriptInvocationIdentity(digest, caller, inputJson, parent?.ancestors, querySemantics);
   const key = `${graph}\0${invocationId}`;
   const existing = runtime.inFlight.get(key);
   if (existing) {
