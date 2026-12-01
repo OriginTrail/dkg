@@ -1,3 +1,4 @@
+import { preserveExistsBindings } from './sparql-exists-bindings.js';
 import type { ContextGraphPartitionRead, ContextGraphPartitionReadOptions } from './query-types.js';
 import { createScopedContentGraphRoutePolicy, selectScopedRoutePartitions, selectScopedRouteGraphs, selectLegacyScopedRouteGraphs } from './scoped-content-graph-policy.js';
 import { normalizeContextGraphPartitionReadOptions, readPartitionStatistics, type NamedGraphStatsBatchGate } from './named-graph-statistics.js';
@@ -1217,7 +1218,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
    * rejected US and stay server faults (PR #2330 review).
    */
   private async execCallerQuery(scope: PreparedGraphScope, reads: StoreReadLane) {
-    const sparql = materializePreparedSparql(scope.prepared);
+    const sparql = materializePreparedSparql((this.sparqlEngine === 'oxigraph' ? scope : preserveExistsBindings(scope)).prepared);
     const endRead = startRoutedRead();
     try {
       return await reads.query(sparql, scope.hasDatasetClause);

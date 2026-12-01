@@ -69,6 +69,23 @@ contributors while excluding the child, and checks that ordinary query results
 remain unchanged. The native CLI integration test runs the same HTTP scenario
 against an isolated daemon, Hardhat chain, and Oxigraph worker.
 
+## Correlated EXISTS on Blazegraph
+
+Queries containing `EXISTS` or `NOT EXISTS` keep outer-variable comparisons
+when a caller or graph route introduces a subquery. At the final caller-query
+boundary, compatibility backends receive a one-row `UNDEF` VALUES declaration
+inside each EXISTS group. This preserves bindings without copying triples,
+expanding the authorized graph set, or exposing new result variables. Native
+Oxigraph execution does not need this workaround.
+
+The live Blazegraph CI lane covers both generated and caller subqueries,
+including ambiguous relationships, nested negation, unbound comparisons and
+out-of-scope data. Run that regression with `BLAZEGRAPH_TEST_URL` set:
+
+```sh
+DKG_REQUIRE_BLAZEGRAPH=1 pnpm --filter @origintrail-official/dkg-query exec vitest run test/graph-set-dedup-backend.test.ts
+```
+
 ## Internal Dependencies
 
 - `@origintrail-official/dkg-core` — configuration, logging, protocol streams
