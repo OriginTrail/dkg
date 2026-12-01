@@ -18,8 +18,13 @@
  *       SPARQL reads, which take raw SPARQL, and no asset creation, n8n or
  *       local model;
  *     - keeps its execution records in its executor's Working Memory;
- *     - takes at most the time a call has (at most 110 s);
- *   and each graph it reads may be sold, and its executor can read it.
+ *     - takes at most the time a call has, less the margin a call keeps for
+ *       the Graph Computer's own steps around the run (calls.ts): so its own
+ *       limit always runs out first, and it takes at most 100 s;
+ *   and each graph it reads may be sold, its executor can read it, and its
+ *   program passes the Graph Computer's own checks before a run: the one
+ *   approved, asking for no other tools, and compiled. It is compiled when
+ *   read, so no call waits for the compiler.
  * - **What it runs.** Its definition names its program by its source's hash,
  *   and its grants: its saved query, its tools, its limits, and its children
  *   by what they run, not by their approvals' digests. Its executor, callers
@@ -37,6 +42,7 @@ import type { DKGAgent } from '@origintrail-official/dkg-agent';
 import { decodeQueryCatalogBindings, type QueryCatalogItem } from '@origintrail-official/dkg-core/query-catalog';
 import { ExecutionReceiptJournal, type SemanticProgramBinding, type SemanticRuntimeConfig } from '@origintrail-official/dkg-semantic-runtime';
 import {
+  CALL_LIMITS,
   CallAnswerGone,
   CallRefused,
   callServiceIdOf,
@@ -46,11 +52,12 @@ import {
   type OperationChild,
   type OperationGrants,
 } from '@origintrail-official/dkg-marketplace';
-import { SemanticProgramError, invokeBoundSemanticProgram, loadStoredSemanticProgram, type ConfiguredSemanticRuntimeService } from '../semantic-runtime.js';
+import { SemanticProgramError, invokeBoundSemanticProgram, type ConfiguredSemanticRuntimeService } from '../semantic-runtime.js';
 import { programBindingDigest } from '../semantic-runtime-program-bindings.js';
 import { findSavedQuery } from '../semantic-runtime-query-adapter.js';
 import { assertSemanticQueryDefinition } from '../semantic-runtime-query-pins.js';
-import { sourceHashOf } from '../semantic-runtime-values.js';
+import { validateTypeScriptProgram } from '../semantic-runtime-typescript-execution.js';
+import type { StoredSemanticProgram } from '../semantic-runtime-types.js';
 import { graphSellable } from './marketplace-calls.js';
 import { readContextGraphQueryCatalogBindings } from './query-catalog-service.js';
 
@@ -79,6 +86,8 @@ export interface GatedOperation {
 const MAX_DEPTH = 8;
 /** The Graph Computer's refusals of a call's inputs: its program failed on them, or they are not a bounded JSON array. */
 const REFUSED_INPUTS: ReadonlySet<string> = new Set(['TYPESCRIPT_EXECUTION_FAILED', 'INVALID_PROGRAM_INPUTS']);
+/** The compiler's failures that are the program's own; any other (busy, stopped, out of time) is read again next tick. */
+const DOES_NOT_COMPILE = /^TYPESCRIPT_(?:COMPILATION_FAILED|SOURCE_TOO_LARGE)\b/;
 
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 const byCodePoints = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
@@ -108,7 +117,11 @@ export function gateOperation(
     if ((approval.executionLayer ?? 'wm') !== 'wm') return `${operation} keeps its execution records outside Working Memory`;
     const program = approval.typescript;
     if (!program) return `${operation} is not a TypeScript program`;
-    if (program.timeoutMs > terms.timeoutMs) return `${operation} may take ${program.timeoutMs} ms, more than the ${terms.timeoutMs} ms a call has`;
+    const [margin, needed] = [CALL_LIMITS.operationTimeMarginMs, program.timeoutMs + CALL_LIMITS.operationTimeMarginMs];
+    if (needed > terms.timeoutMs) {
+      const fix = needed <= CALL_LIMITS.maxTimeoutMs ? `its call service's timeoutMs must be at least ${needed}` : `a call may take at most ${CALL_LIMITS.maxTimeoutMs} ms`;
+      return `${operation} may take ${program.timeoutMs} ms, which leaves less than ${margin} ms of the ${terms.timeoutMs} ms a call has: ${fix}`;
+    }
     passed.push(approval);
     const children: OperationChild[] = [];
     for (const pin of program.children) {
@@ -171,22 +184,30 @@ async function unsellable(node: DKGAgent, approvals: readonly SemanticProgramBin
   return null;
 }
 
-/** The approved program's name and description; why it cannot be sold when it is not the one approved. */
-async function programOf(node: DKGAgent, approval: SemanticProgramBinding): Promise<{ name?: string; description?: string } | string> {
-  const { contextGraphId, programIri, programLayer, sourceHash, authorAgentAddress } = approval.program;
-  let program;
+/**
+ * The checks of the node's sold programs, one at a time across its operations, whose definitions are read all at
+ * once: the compiler takes two at once, so a read never finds it busy, and one is left for a call.
+ */
+let checking: Promise<void> = Promise.resolve();
+function oneAtATime<T>(work: () => Promise<T>): Promise<T> {
+  const turn = checking.then(work);
+  checking = turn.then(() => undefined, () => undefined);
+  return turn;
+}
+
+/**
+ * An approval's program, as the Graph Computer checks it before each run: the one approved, asking for no other tools,
+ * and compiled. Why it cannot run, when it cannot; a read or a compiler that fails for its own reasons throws.
+ */
+async function programOf(node: DKGAgent, runtime: ConfiguredSemanticRuntimeService, approval: SemanticProgramBinding): Promise<StoredSemanticProgram | string> {
   try {
-    program = await loadStoredSemanticProgram(node, contextGraphId, programIri, programLayer, approval.executorAgentAddress);
+    return await oneAtATime(() => validateTypeScriptProgram(node, runtime, approval, async () => {}));
   } catch (err) {
-    if (err instanceof SemanticProgramError) return `its program cannot be read: ${err.code}`;
-    throw err;
+    if (!(err instanceof SemanticProgramError)) throw err;
+    if (err.code === 'PROGRAM_BINDING_MISMATCH') return 'is not the one approved';
+    if (err.code === 'PROGRAM_COMPILATION_FAILED' && !DOES_NOT_COMPILE.test(err.message)) throw err;
+    return `cannot run: ${err.code}`;
   }
-  const children = new Set(approval.typescript!.children.map((child) => child.programIri));
-  if (program.language !== 'typescript-v1' || sourceHashOf(program) !== sourceHash || !same(program.authorAgentAddress, authorAgentAddress)
-    || program.permittedPrograms.length !== children.size || program.permittedPrograms.some((iri) => !children.has(iri))) {
-    return 'its program is not the one approved';
-  }
-  return { ...(program.label ? { name: program.label } : {}), ...(program.description ? { description: program.description } : {}) };
 }
 
 /** A call's invocation id: a version-8 UUID from its request digest, so a repeated request is the same execution. */
@@ -217,20 +238,24 @@ export function graphOperationBackend(node: DKGAgent, terms: OperationTerms, gra
   };
   return {
     async describe() {
-      const config = graphComputer.config();
-      if (!graphComputer.runtime() || !config) return cannotSell('the Graph Computer is off');
+      const [runtime, config] = [graphComputer.runtime(), graphComputer.config()];
+      if (!runtime || !config) return cannotSell('the Graph Computer is off');
       const gated = gateOperation(node, config.programBindings ?? [], terms);
       if ('refused' in gated) return cannotSell(gated.refused);
       const why = await unsellable(node, gated.approvals);
       if (why) return cannotSell(why);
       const approval = gated.approvals[0]!;
-      const program = await programOf(node, approval);
-      if (typeof program === 'string') return cannotSell(program);
+      let program: StoredSemanticProgram | undefined;
+      for (const each of gated.approvals) {
+        const checked = await programOf(node, runtime, each);
+        if (typeof checked === 'string') return cannotSell(`${each === approval ? 'its program' : `the program of ${each.operationIri}`} ${checked}`);
+        program ??= checked;
+      }
       refused = undefined;
       return {
         kind: 'graph-operation', contextGraphId: terms.contextGraphId, operationIri: terms.operationIri, programIri: approval.program.programIri,
         sourceHash: approval.program.sourceHash, grants: gated.grants, grantsDigest: gated.grantsDigest,
-        name: program.name ?? terms.operationIri, ...(program.description ? { description: program.description } : {}),
+        name: program!.label ?? terms.operationIri, ...(program!.description ? { description: program!.description } : {}),
       };
     },
     async run(definition, inputs, _limits, call) {

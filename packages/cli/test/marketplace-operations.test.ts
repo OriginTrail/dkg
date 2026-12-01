@@ -14,6 +14,7 @@ import { decodeQueryCatalogBindings, type QueryCatalogItem } from '@origintrail-
 import type { DKGAgent } from '@origintrail-official/dkg-agent';
 import type { SemanticProgramBinding, SemanticQueryOutputSchema, SemanticTypeScriptGrant } from '@origintrail-official/dkg-semantic-runtime';
 import {
+  CALL_LIMITS,
   CallAnswerGone,
   CallRefused,
   callServiceIdOf,
@@ -32,7 +33,13 @@ const loadProgram = vi.hoisted(() => vi.fn());
 vi.mock('../src/semantic-runtime.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/semantic-runtime.js')>()),
   invokeBoundSemanticProgram: invoke,
+}));
+// Where the Graph Computer's own checks before a run read a program from. Its original imports the module that
+// checks, which imports it back: replaced whole, it is never loaded.
+vi.mock('../src/semantic-runtime-program-source.js', () => ({
   loadStoredSemanticProgram: loadProgram,
+  assertSemanticContextGraphMember: vi.fn(),
+  forkStoredSemanticProgram: vi.fn(),
 }));
 /** The stubbed Graph Computer's execution records: each execution's status, and its journal's receipt. */
 const records = vi.hoisted(() => ({
@@ -104,6 +111,12 @@ const pinned = (child: SemanticProgramBinding) =>
   ({ contextGraphId: child.contextGraphId, operationIri: child.operationIri, programIri: child.program.programIri, bindingDigest: programBindingDigest(child) });
 const calling = (parent: SemanticProgramBinding, children: SemanticProgramBinding[]): SemanticProgramBinding =>
   ({ ...parent, typescript: { ...parent.typescript!, children: children.map(pinned) } });
+/** `OP` calling one child, pinned as approved, whose own limit leaves a call less than its margin. */
+function slowTree(): SemanticProgramBinding[] {
+  const child = childOf(1);
+  const slow = { ...child, typescript: { ...child.typescript!, timeoutMs: 25_000 } };
+  return [calling(approval(), [slow]), slow];
+}
 
 const IDENTITIES = { getLocalAgentMode: (address: string) => ({ [SELF]: 'custodial', [OTHER_SELF]: 'custodial', [SOVEREIGN]: 'self-sovereign' })[address.toLowerCase()] };
 const gate = (approvals: SemanticProgramBinding[], terms: Partial<OperationTerms> = {}) => gateOperation(IDENTITIES, approvals, { ...TERMS, ...terms });
@@ -123,7 +136,10 @@ describe('the gate', () => {
     };
     expect(gate([root])).toEqual({ grants, grantsDigest: grantsDigestOf(grants), approvals: [root] });
     expect('refused' in gate([approval({ executionLayer: 'wm' })])).toBe(false);
-    expect('refused' in gate([approval({}, { timeoutMs: TERMS.timeoutMs })])).toBe(false);
+    // Its own limit leaves a call the margin for the Graph Computer's steps around the run: an approval's default
+    // limit, 30 s, fits the default time of an operation's call.
+    expect('refused' in gate([approval({}, { timeoutMs: 20_000 })], { timeoutMs: 30_000 })).toBe(false);
+    expect('refused' in gate([approval({}, { timeoutMs: 30_000 })], { timeoutMs: CALL_LIMITS.operationTimeoutMs })).toBe(false);
   });
 
   it.each([
@@ -140,7 +156,10 @@ describe('the gate', () => {
     ['its records are shared', [approval({ executionLayer: 'swm' })], {}, /outside Working Memory/],
     ['its records are published', [approval({ executionLayer: 'vm' })], {}, /outside Working Memory/],
     ['it is not a TypeScript program', [approval({ typescript: undefined })], {}, /not a TypeScript program/],
-    ['it may take longer than a call', [approval({}, { timeoutMs: 30_001 })], {}, /may take 30001 ms, more than the 30000 ms a call has/],
+    ['it leaves a call less than its margin', [approval({}, { timeoutMs: 20_001 })], {},
+      /may take 20001 ms, which leaves less than 10000 ms of the 30000 ms a call has: its call service's timeoutMs must be at least 30001$/],
+    ['it leaves no call its margin', [approval({}, { timeoutMs: 100_001 })], { timeoutMs: 110_000 }, /of the 110000 ms a call has: a call may take at most 110000 ms$/],
+    ['a child leaves a call less than its margin', slowTree(), {}, /child-1 may take 25000 ms, which leaves less than 10000 ms of the 30000 ms a call has/],
   ])('refuses one when %s', (_why, approvals, terms, message) => {
     const gated = gate(approvals as SemanticProgramBinding[], terms);
     expect('refused' in gated && gated.refused).toMatch(message);
@@ -222,7 +241,7 @@ describe("an operation's service id", () => {
       idOf([approval({}, { requiredTools: [] })]),
       idOf([approval({}, { maxCalls: 17 })]),
       idOf([approval({}, { maxConcurrency: 3 })]),
-      idOf([approval({}, { timeoutMs: 20_001 })]),
+      idOf([approval({}, { timeoutMs: 19_999 })]),
       idOf([calling(approval(), [child]), child]),
       idOf([calling(approval(), [childSource]), childSource]),
       idOf([calling(approval(), [childLimit]), childLimit]),
@@ -243,12 +262,22 @@ describe('a call\'s invocation id', () => {
 describe("an operation's backend", () => {
   const store = { execution: (executionIri: string) => records.executions.get(executionIri) ?? null };
   let runtime: ConfiguredSemanticRuntimeService | null;
+  let compile: ReturnType<typeof vi.fn>;
   let config: { programBindings: SemanticProgramBinding[] } | undefined;
   let logs: string[];
   const limits = () => ({ timeoutMs: 30_000, maxRows: 1_000, maxResultBytes: 1024 * 1024, signal: new AbortController().signal });
+  /** The Graph Computer, its store and its TypeScript compiler. */
+  const running = () => ({ store, typescript: { compile } }) as unknown as ConfiguredSemanticRuntimeService;
+  /** `OP`'s program as stored: what `approval()` approves, asking for the tool scope its saved query grants. */
   const program = (over: Record<string, unknown> = {}) => ({
     contextGraphId: CG, programIri: PROGRAM, layer: 'vm', authorAgentAddress: SELF, language: 'typescript-v1', version: '1', source: SOURCE,
-    requiredTools: ['urn:dkg:tool:query'], permittedPrograms: [], label: 'Hottest device', description: 'Called with a line; gives its hottest device', ...over,
+    requiredTools: ['urn:dkg:tool:query'], permittedPrograms: [], label: 'Hottest device', description: 'Called with a line; gives its hottest device',
+    requestedPermissions: { graphId: CG, query: { selector: approval().query!.selector, outputSchema: approval().query!.outputSchema } }, ...over,
+  });
+  /** The `n`th child's program as stored, calling the programs `calls` names. */
+  const childProgram = (n: number, calls: string[] = []) => ({
+    ...program({ programIri: `urn:example:program:child-${n}`, source: `child ${n}`, requiredTools: [], permittedPrograms: calls }),
+    requestedPermissions: undefined, label: undefined, description: undefined,
   });
 
   /** A node whose catalog holds `items` in Verifiable Memory, of a public graph its identities can read. */
@@ -279,7 +308,8 @@ describe("an operation's backend", () => {
   beforeEach(() => {
     records.executions.clear();
     records.receipts.clear();
-    runtime = { store } as unknown as ConfiguredSemanticRuntimeService;
+    compile = vi.fn(async () => ({}));
+    runtime = running();
     config = { programBindings: [approval()] };
     logs = [];
     invoke.mockReset();
@@ -305,6 +335,8 @@ describe("an operation's backend", () => {
     expect(isCanonicalDefinition(definition)).toBe(true);
     expect(callServiceIdOf(definition)).toBe(serviceIdOf(gated, TERMS));
     expect(loadProgram).toHaveBeenCalledWith(node, CG, PROGRAM, 'vm', SELF);
+    // Compiled when read: no call waits for the compiler.
+    expect(compile).toHaveBeenCalledWith(SOURCE);
     loadProgram.mockResolvedValue(program({ label: undefined, description: undefined }));
     expect(await backendOf().describe()).toMatchObject({ name: OP });
     expect('description' in (await backendOf().describe())!).toBe(false);
@@ -327,7 +359,16 @@ describe("an operation's backend", () => {
     ['its program has another author', () => { loadProgram.mockResolvedValue(program({ authorAgentAddress: STRANGER })); }, /not the one approved/],
     ['its program calls other programs', () => { loadProgram.mockResolvedValue(program({ permittedPrograms: ['urn:example:program:other'] })); }, /not the one approved/],
     ['its program is not TypeScript', () => { loadProgram.mockResolvedValue(program({ language: 'sexpr-v1' })); }, /not the one approved/],
-    ['its program cannot be found', () => { loadProgram.mockRejectedValue(new SemanticProgramError('PROGRAM_NOT_FOUND', 'Program not found', 404)); }, /cannot be read: PROGRAM_NOT_FOUND/],
+    ['its program cannot be found', () => { loadProgram.mockRejectedValue(new SemanticProgramError('PROGRAM_NOT_FOUND', 'Program not found', 404)); }, /its program cannot run: PROGRAM_NOT_FOUND/],
+    ['its program asks for other tools than approved', () => { loadProgram.mockResolvedValue(program({ requestedPermissions: undefined })); }, /cannot run: PROGRAM_BINDING_TOOL_FORBIDDEN/],
+    ['its program does not compile', () => { compile.mockRejectedValue(new Error('TYPESCRIPT_COMPILATION_FAILED: unexpected token')); }, /its program cannot run: PROGRAM_COMPILATION_FAILED/],
+    ['the node runs no TypeScript programs', () => { runtime = { store } as unknown as ConfiguredSemanticRuntimeService; }, /cannot run: TYPESCRIPT_RUNTIME_UNAVAILABLE/],
+    ['a program it calls is not the one approved', () => {
+      const child = childOf(1);
+      config = { programBindings: [calling(approval(), [child]), child] };
+      loadProgram.mockImplementation(async (_node: unknown, _graph: string, programIri: string) =>
+        (programIri === PROGRAM ? program({ permittedPrograms: [child.program.programIri] }) : { ...childProgram(1), source: 'another child' }));
+    }, /the program of urn:example:operation:child-1 is not the one approved/],
   ])('describes none when %s, and says why once', async (_why, change, message) => {
     const over: Record<string, unknown> = {};
     const items = (change(over) as { items?: QueryCatalogItem[] } | undefined)?.items ?? (over.items as QueryCatalogItem[] | undefined);
@@ -343,16 +384,47 @@ describe("an operation's backend", () => {
     const backend = backendOf();
     runtime = null;
     await backend.describe();
-    runtime = { store } as unknown as ConfiguredSemanticRuntimeService;
+    runtime = running();
     expect(await backend.describe()).not.toBeNull();
     runtime = null;
     await backend.describe();
     expect(logs).toHaveLength(2);
   });
 
-  it('throws when a read fails, so the seller keeps what it read last', async () => {
-    loadProgram.mockRejectedValue(new Error('the store is busy'));
-    await expect(backendOf().describe()).rejects.toThrow('the store is busy');
+  it('checks and compiles each program of the operations it calls when it is read', async () => {
+    const grandchild = childOf(2);
+    const child = childOf(1, [grandchild]);
+    config = { programBindings: [calling(approval(), [child]), child, grandchild] };
+    const stored: Record<string, unknown> = {
+      [PROGRAM]: program({ permittedPrograms: [child.program.programIri] }),
+      [child.program.programIri]: childProgram(1, [grandchild.program.programIri]),
+      [grandchild.program.programIri]: childProgram(2),
+    };
+    loadProgram.mockImplementation(async (_node: unknown, _graph: string, programIri: string) => stored[programIri]);
+    expect(await backendOf().describe()).toMatchObject({ kind: 'graph-operation', name: 'Hottest device' });
+    expect(compile.mock.calls.map(([text]) => text)).toEqual([SOURCE, 'child 1', 'child 2']);
+  });
+
+  it('checks the programs of operations read at once one at a time, so the compiler is never busy for a read', async () => {
+    let [now, most] = [0, 0];
+    compile.mockImplementation(async () => {
+      most = Math.max(most, ++now);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      now -= 1;
+      return {};
+    });
+    const definitions = await Promise.all([backendOf(), backendOf(), backendOf()].map((b) => b.describe()));
+    expect(definitions.every((d) => d?.kind === 'graph-operation')).toBe(true);
+    expect([compile.mock.calls.length, most]).toEqual([3, 1]);
+  });
+
+  it.each([
+    ['a read fails', () => { loadProgram.mockRejectedValue(new Error('the store is busy')); }, 'the store is busy'],
+    ['the compiler is busy', () => { compile.mockRejectedValue(new Error('TYPESCRIPT_COMPILER_CAPACITY')); }, 'TYPESCRIPT_COMPILER_CAPACITY'],
+  ])('throws when %s, so the seller keeps what it read last', async (_why, change, message) => {
+    change();
+    await expect(backendOf().describe()).rejects.toThrow(message);
+    expect(logs).toEqual([]);
   });
 
   it('runs a call as the node\'s identity, its invocation id from the request digest, pinned to the approval as it is', async () => {

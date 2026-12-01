@@ -13,7 +13,8 @@ import { graphOperationBackend, invocationIdOf } from '../src/daemon/marketplace
 
 afterEach(cleanupRuntimeFixtures);
 
-const limits = () => ({ timeoutMs: 30_000, maxRows: 1_000, maxResultBytes: 1024 * 1024, signal: new AbortController().signal });
+// The program may take 30 s: a call has 40 s, keeping the margin for the Graph Computer's steps around the run.
+const limits = () => ({ timeoutMs: 40_000, maxRows: 1_000, maxResultBytes: 1024 * 1024, signal: new AbortController().signal });
 const INPUTS = ['urn:example:line:A', { atMost: 3 }];
 
 it('runs an approved operation once per call, and answers a repeat after a restart from its record', async () => {
@@ -27,11 +28,14 @@ it('runs an approved operation once per call, and answers a repeat after a resta
     getDefaultAgentAddress: () => owner,
   });
   const logs: string[] = [];
-  const terms = { contextGraphId: graph, operationIri: f.operation.operationIri, invokeAs: owner, timeoutMs: 30_000 };
+  const terms = { contextGraphId: graph, operationIri: f.operation.operationIri, invokeAs: owner, timeoutMs: 40_000 };
   const backend = graphOperationBackend(f.agent, terms, { runtime: () => f.target.runtime, config: () => f.target.config.semanticRuntime }, (m) => logs.push(m));
 
+  const compile = vi.spyOn(f.target.runtime!.typescript!, 'compile');
   const definition = await backend.describe() as GraphOperationDefinition;
   expect(logs).toEqual([]);
+  // Compiled when read, as the Graph Computer checks it before a run: no call waits for the compiler.
+  expect(compile).toHaveBeenCalled();
   expect(definition).toMatchObject({
     kind: 'graph-operation', contextGraphId: graph, operationIri: f.operation.operationIri, programIri: f.program.programIri,
     grants: { tools: [], maxCalls: 64, maxConcurrency: 4, timeoutMs: 30_000, children: [] },

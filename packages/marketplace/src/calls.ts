@@ -61,8 +61,18 @@ export const CALL_LIMITS = Object.freeze({
   maxResultBytes: 1024 * 1024,
   /** How long its backend may take, by default. */
   timeoutMs: 30_000,
+  /**
+   * An operation's call, by default: a program approved with the Graph Computer's default limit (30 s), and the
+   * margin a call keeps beyond it (`operationTimeMarginMs`).
+   */
+  operationTimeoutMs: 40_000,
   /** And at most: ten seconds inside the time a buyer waits for an answer. */
   maxTimeoutMs: PEER_LIMITS.serveTimeoutMs - 10_000,
+  /**
+   * What a call keeps beyond an operation's own time limit, for the Graph Computer's steps around the run: reading
+   * its approval and program, starting it, and writing its record. The operation's own limit always runs out first.
+   */
+  operationTimeMarginMs: 10_000,
 });
 
 /**
@@ -306,11 +316,12 @@ export function callDefinitionFrom(raw: unknown): CallDefinition {
 /**
  * Whether a definition is one a seller may sell and a buyer may trust. A saved query: its IRI is the one its fields
  * compute to, so it names this exact query, and it runs on Verifiable Memory. An operation: its grants have the digest
- * it names, and its time limit is within the most a call may take.
+ * it names, and its time limit, with the margin a call keeps beyond it, is within the most a call may take.
  */
 export function isCanonicalDefinition(definition: CallDefinition): boolean {
   if (definition.kind === 'graph-operation') {
-    return grantsDigestOf(definition.grants) === definition.grantsDigest && definition.grants.timeoutMs <= CALL_LIMITS.maxTimeoutMs;
+    return grantsDigestOf(definition.grants) === definition.grantsDigest
+      && definition.grants.timeoutMs + CALL_LIMITS.operationTimeMarginMs <= CALL_LIMITS.maxTimeoutMs;
   }
   if (definition.view !== undefined && definition.view !== 'verifiable-memory') return false;
   try {

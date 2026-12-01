@@ -156,7 +156,10 @@ export interface SellerGraphOperationConfig {
   pricePerUnit: string;
   /** Calls run at once; more wait their turn. Default 2. */
   capacity?: number;
-  /** How long a call may run, in ms. Default 30000. The program's own time limit must be within it. */
+  /**
+   * How long a call may run, in ms. Default 40000: the program's own time limit must leave 10 s of it, for the Graph
+   * Computer's steps around the run, and a program approved with its default limit takes 30 s.
+   */
   timeoutMs?: number;
   /** A call's output: at most this many bytes. The default, 1 MiB, is the most. */
   maxResultBytes?: number;
@@ -334,7 +337,7 @@ function resolveSellerCall(c: SellerCallConfig, at: string, seen: Set<string>): 
     return {
       pricePerUnit: BigInt(c.pricePerUnit),
       capacity: whole('capacity', DEFAULT_CALL_CAPACITY, 1_024),
-      timeoutMs: whole('timeoutMs', CALL_LIMITS.timeoutMs, MAX_BACKEND_TIMEOUT_MS),
+      timeoutMs: whole('timeoutMs', c.kind === 'graph-operation' ? CALL_LIMITS.operationTimeoutMs : CALL_LIMITS.timeoutMs, MAX_BACKEND_TIMEOUT_MS),
       maxRows: whole('maxRows', CALL_LIMITS.maxRows, CALL_LIMITS.maxRows),
       maxResultBytes: whole('maxResultBytes', CALL_LIMITS.maxResultBytes, CALL_LIMITS.maxResultBytes),
     };

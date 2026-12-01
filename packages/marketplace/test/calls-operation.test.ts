@@ -113,11 +113,12 @@ describe("an operation's definition", () => {
     expect(() => callDefinitionFrom(raw)).toThrow(message);
   });
 
-  it('is one a buyer may trust when its grants have their digest, within the time a call may take', () => {
+  it('is one a buyer may trust when its grants have their digest, and its time limit leaves a call its margin', () => {
+    const longest = CALL_LIMITS.maxTimeoutMs - CALL_LIMITS.operationTimeMarginMs;
     expect(isCanonicalDefinition(OPERATION)).toBe(true);
     expect(isCanonicalDefinition({ ...OPERATION, grants: { ...OPERATION.grants, maxCalls: 9 } })).toBe(false);
-    expect(isCanonicalDefinition(operationOf({ grants: { timeoutMs: CALL_LIMITS.maxTimeoutMs } }))).toBe(true);
-    expect(isCanonicalDefinition(operationOf({ grants: { timeoutMs: CALL_LIMITS.maxTimeoutMs + 1 } }))).toBe(false);
+    expect(isCanonicalDefinition(operationOf({ grants: { timeoutMs: longest } }))).toBe(true);
+    expect(isCanonicalDefinition(operationOf({ grants: { timeoutMs: longest + 1 } }))).toBe(false);
   });
 });
 
@@ -188,7 +189,7 @@ describe("an operation's offer", () => {
   it('is dropped when its definition does not compute to what it signs', async () => {
     const lit = (v: string) => JSON.stringify(v);
     const tampered = { ...OPERATION, grants: { ...OPERATION.grants, maxCalls: 200 } };
-    const slow = operationOf({ grants: { timeoutMs: CALL_LIMITS.maxTimeoutMs + 1 } });
+    const slow = operationOf({ grants: { timeoutMs: CALL_LIMITS.maxTimeoutMs - CALL_LIMITS.operationTimeMarginMs + 1 } });
     const row = rowOf(await signCallServiceOffer(signer, SELLER.address, DOMAIN, unsigned()));
     // Grants that are not those its digest names, under the digest of that definition as written.
     expect(callServiceOffersFromBindings([{ ...row, definition: lit(callDefinitionText(tampered)), definitionDigest: lit(definitionDigestOf(tampered)) }])).toEqual([]);

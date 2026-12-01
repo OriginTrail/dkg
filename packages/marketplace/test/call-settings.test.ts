@@ -53,9 +53,11 @@ describe("the seller's operations in its settings", () => {
   const operation = { kind: 'graph-operation' as const, contextGraphId: SOLD_GRAPH, operationIri: 'urn:example:operation:hottest', invokeAs: SELF, pricePerUnit: '70' };
 
   it('sell an approved operation by its graph and IRI, as the identity named, its id read with its approval', () => {
+    // A call of it has 40 s by default: a program approved with the Graph Computer's default limit, 30 s, and the margin.
+    expect(CALL_LIMITS.operationTimeoutMs).toBe(30_000 + CALL_LIMITS.operationTimeMarginMs);
     expect(resolve({ calls: [operation] })!.calls).toEqual([{
       kind: 'graph-operation', contextGraphId: SOLD_GRAPH, operationIri: operation.operationIri, invokeAs: ethers.getAddress(SELF), pricePerUnit: 70n,
-      capacity: 2, timeoutMs: CALL_LIMITS.timeoutMs, maxRows: CALL_LIMITS.maxRows, maxResultBytes: CALL_LIMITS.maxResultBytes,
+      capacity: 2, timeoutMs: CALL_LIMITS.operationTimeoutMs, maxRows: CALL_LIMITS.maxRows, maxResultBytes: CALL_LIMITS.maxResultBytes,
     }]);
     const both = resolve({ calls: [call, { ...operation, capacity: 3, timeoutMs: MAX_BACKEND_TIMEOUT_MS, maxResultBytes: 2048 }] })!;
     expect(both.calls.map((c) => c.kind)).toEqual(['catalog-query', 'graph-operation']);
