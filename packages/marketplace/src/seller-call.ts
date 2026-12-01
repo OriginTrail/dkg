@@ -233,6 +233,8 @@ export class CallServices {
           }, service.timeoutMs);
         }),
       ]);
+      // A read stopped past its time or as the seller stops may answer as if nothing could be sold: it tells nothing.
+      if (stop.signal.aborted) return;
       const fits = definition !== null && callServiceIdOf(definition) === serviceId;
       if (definition !== null && !fits) this.deps.log?.(`[marketplace] the definition read for ${serviceId} is another service's: it is not sold`);
       const was = this.pinned.get(serviceId);
