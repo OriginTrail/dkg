@@ -1,5 +1,5 @@
 import { withScopedPublicSnapshotTrust } from '../public-snapshot-evidence.js';
-import { sharedMemoryAdmissionError, sharedMemoryAdmissionFailsClosed } from '../swm-read-admission.js';
+import { assertSharedMemoryQueryReadiness, sharedMemoryAdmissionError, sharedMemoryAdmissionFailsClosed } from '../swm-read-admission.js';
 import { resolveCallerDraftAccess } from '../working-memory-identity.js';
 // SPDX-License-Identifier: Apache-2.0
 
@@ -75,6 +75,9 @@ export class ContextGraphPartitionQueryMethods extends DKGAgentBase {
         const shared = await this.resolveSharedMemoryReadAdmission(contextGraphId, {
           callerAgentAddress: options.callerAgentAddress, readAuthority: authority, signal: options.signal,
         });
+        assertSharedMemoryQueryReadiness(contextGraphId, shared, authority, () =>
+          this.localContextGraphProvenance.hasLocalCreate(contextGraphId)
+          && (options.callerAgentAddress === undefined || this.localAgents.has(this.resolveLocalAgentAddress(options.callerAgentAddress))));
         if (shared.outcome === 'unavailable' && !sharedMemoryAdmissionFailsClosed(shared)) throw sharedMemoryAdmissionError(contextGraphId, shared);
         if (shared.outcome !== 'allowed') return [];
       }

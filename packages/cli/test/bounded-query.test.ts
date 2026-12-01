@@ -17,6 +17,8 @@ function composedAgent(overrides: Record<string, unknown> = {}) {
     config: {}, log: { info() {}, warn() {}, debug() {}, error() {} },
     store: { query: async () => ({ type: 'bindings', bindings: [] }) },
     subscribedContextGraphs: new Map(), localApprovedAgentByCG: new Map(),
+    isRfc64CatalogTransportAuthorityActiveV1: () => true,
+    readAcceptedRfc64CatalogAccessSnapshotV1: () => ({}),
     ...dependencies,
   });
   Object.defineProperty(agent, 'peerId', { value: peerId, configurable: true });
@@ -30,8 +32,8 @@ function context(agent: Pick<DKGAgent, 'query'> | Record<string, unknown>, paylo
       sparql: 'SELECT ?s WHERE { ?s <urn:p> ?o }', ...payload })),
   });
   const res = Object.assign(new EventEmitter(), {
-    destroyed: false, writableEnded: false, statusCode: 0, body: '',
-    writeHead(status: number) { this.statusCode = status; return this; },
+    destroyed: false, writableEnded: false, statusCode: 0, body: '', headers: {} as Record<string, unknown>,
+    writeHead(status: number, headers?: Record<string, unknown>) { this.statusCode = status; this.headers = headers ?? {}; return this; },
     end(body = '') { this.body = body; this.writableEnded = true; return this; },
   });
   return { ctx: { req, res, agent, path: '/api/query/bounded',
@@ -668,4 +670,33 @@ it('answers a node-side limit with a retryable 503, not the bounded 422 result-s
   await handleBoundedQueryRoutes(read.ctx);
   expect(read.res.statusCode).toBe(503);
   expect(JSON.parse(read.res.body)).toMatchObject({ code: 'STORE_INTERNAL_LIMIT', retryable: true });
+});
+
+
+it('returns a retryable 503 while a locally created graph restores its SWM authority', async () => {
+  const member = '0x1111111111111111111111111111111111111111';
+  const execute = vi.fn(async () => ({ bindings: [{ s: 'urn:restored' }] }));
+  let accepted = false;
+  const agent = composedAgent({
+    queryEngine: { query: execute }, localAgents: new Map([[member, {}]]),
+    localContextGraphProvenance: { hasLocalCreate: () => true },
+    resolveContextGraphReadAuthority: async () => ({ outcome: 'allowed', grantScope: 'caller', source: 'registered-chain', reason: 'private-roster' }),
+    resolveAcceptedRfc64SharedMemoryAuthorityV1: () => accepted,
+    isRfc64CatalogTransportAuthorityActiveV1: () => accepted,
+    readAcceptedRfc64CatalogAccessSnapshotV1: () => accepted ? {} : null,
+    rfc64CatalogAuthorityRefreshFailureReasonV1: () => null,
+    resolvePrivateRootSwmLegacyLaneV1: async () => ({ outcome: 'denied' }),
+  });
+  const read = context(agent, { view: 'shared-working-memory' }, member);
+  await handleBoundedQueryRoutes(read.ctx);
+  expect(read.res.statusCode).toBe(503);
+  expect(read.res.headers['Retry-After']).toBe('3');
+  expect(JSON.parse(read.res.body)).toMatchObject({ code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', retryable: true });
+  expect(JSON.parse(read.res.body)).not.toHaveProperty('result');
+  expect(execute).not.toHaveBeenCalled();
+  accepted = true;
+  const retry = context(agent, { view: 'shared-working-memory' }, member);
+  await handleBoundedQueryRoutes(retry.ctx);
+  expect(retry.res.statusCode).toBe(200);
+  expect(execute).toHaveBeenCalledOnce();
 });

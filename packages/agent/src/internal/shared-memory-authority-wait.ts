@@ -40,6 +40,14 @@ export interface Rfc64SharedMemoryAuthorityReads {
   rfc64CatalogAuthorityRefreshFailureReasonV1(contextGraphId: string): string | null;
 }
 
+/** Whether the catalog has not yet supplied an active policy for this graph. */
+export function isRfc64SharedMemoryAuthorityPendingV1(
+  reads: Rfc64SharedMemoryAuthorityReads, contextGraphId: string,
+): boolean {
+  return !reads.isRfc64CatalogTransportAuthorityActiveV1(contextGraphId)
+    || reads.readAcceptedRfc64CatalogAccessSnapshotV1(contextGraphId) === null;
+}
+
 /**
  * What a "no" from the graph's RFC-64 authority waits for, or undefined when
  * a policy this node has accepted gave it: a refusal. Read it in the turn the
@@ -49,10 +57,7 @@ export function rfc64SharedMemoryAuthorityWaitV1(
   reads: Rfc64SharedMemoryAuthorityReads,
   contextGraphId: string,
 ): SharedMemoryAuthorityWait | undefined {
-  if (
-    reads.isRfc64CatalogTransportAuthorityActiveV1(contextGraphId)
-    && reads.readAcceptedRfc64CatalogAccessSnapshotV1(contextGraphId) !== null
-  ) return undefined;
+  if (!isRfc64SharedMemoryAuthorityPendingV1(reads, contextGraphId)) return undefined;
   const failure = reads.rfc64CatalogAuthorityRefreshFailureReasonV1(contextGraphId);
   return {
     waitingFor: 'the graph\'s RFC-64 authority',

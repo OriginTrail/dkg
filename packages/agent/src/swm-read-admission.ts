@@ -6,6 +6,8 @@ export type PrivateRootLegacyLaneAdmission = AdmissionDecision | {
 };
 /** Shared admission facts; each failure has one explicitly discriminated shape. */
 export type SwmReadAdmission = PrivateRootLegacyLaneAdmission | {
+  outcome: 'pending'; source: 'catalog-authority';
+} | {
   outcome: 'unavailable'; source: 'confirmed-metadata';
   confirmation: Extract<ContextGraphMetadataConfirmation, { outcome: 'unavailable' }>;
 } | { outcome: 'unavailable'; source: 'read-authority';
@@ -41,6 +43,7 @@ export function resolvePrivateRootLegacyLaneAdmission(reads: {
 
 export async function resolveSharedMemoryAdmission(reads: {
   readonly acceptedAuthority: boolean | undefined;
+  readonly catalogAuthorityPending?: boolean;
   legacyLane(): Promise<PrivateRootLegacyLaneAdmission>;
   confirmedMetadata(): Promise<ContextGraphMetadataConfirmation>;
   readAuthority(): Promise<ContextGraphReadAuthorityDecision>;
@@ -53,7 +56,8 @@ export async function resolveSharedMemoryAdmission(reads: {
     if (accepted === false) {
       const legacy = await reads.legacyLane();
       reads.signal?.throwIfAborted();
-      if (legacy.outcome !== 'allowed') return legacy;
+      if (legacy.outcome !== 'allowed') return legacy.outcome === 'denied' && reads.catalogAuthorityPending
+        ? { outcome: 'pending', source: 'catalog-authority' } : legacy;
     }
     const confirmation = await reads.confirmedMetadata();
     reads.signal?.throwIfAborted();
@@ -81,4 +85,21 @@ export function sharedMemoryAdmissionError(contextGraphId: string,
     case 'read-authority': return new ContextGraphReadAuthorityUnavailableError(contextGraphId, admission.decision);
     case 'confirmed-metadata': return new Error('Context Graph metadata chain proof unavailable', { cause: admission.confirmation.proof });
   }
+}
+
+/** A local creator can distinguish a pending catalog from an empty graph.
+ * The fresh caller grant must already exist; this never admits a data read.
+ * Other callers retain the existing denial to avoid exposing graph readiness.
+ */
+export function assertSharedMemoryQueryReadiness(
+  contextGraphId: string,
+  admission: SwmReadAdmission,
+  readAuthority: ContextGraphReadAuthorityDecision | undefined,
+  isLocalCreatorRead: () => boolean,
+): void {
+  if (admission.outcome !== 'pending'
+    || readAuthority?.outcome !== 'allowed' || !isLocalCreatorRead()) return;
+  throw new ContextGraphReadAuthorityUnavailableError(contextGraphId, {
+    source: readAuthority.source, reason: 'shared-memory-catalog-authority-pending', dependency: 'local-state',
+  });
 }

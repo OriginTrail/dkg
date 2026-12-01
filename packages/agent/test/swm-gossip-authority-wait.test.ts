@@ -172,6 +172,17 @@ describe('shared-memory gossip and sync of a graph whose RFC-64 authority is not
     internals.subscribedContextGraphs.delete(CG);
   });
 
+  it('preserves pending catalog evidence without requiring an observation callback', async () => {
+    await expect(agent.resolveSharedMemoryReadAdmission(CG)).resolves.toEqual({
+      outcome: 'pending', source: 'catalog-authority',
+    });
+    await expect(internals.canUseSharedMemoryForContextGraph(CG)).resolves.toBe(false);
+    acceptPublicPolicy();
+    await expect(agent.resolveSharedMemoryReadAdmission(CG)).resolves.toEqual({ outcome: 'allowed' });
+    rfc64.accepted = 'private-without-this-node';
+    await expect(agent.resolveSharedMemoryReadAdmission(CG)).resolves.toEqual({ outcome: 'denied' });
+  });
+
   it('says what the subscription waits for, and once that it is made when the policy is accepted', async () => {
     await reconcile();
     expect(subscribed()).toBe(false);
