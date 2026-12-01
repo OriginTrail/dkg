@@ -3502,20 +3502,21 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     batch.add(contextGraphId);
   }
 
-  /**
-   * Resolve SWM receive admission from the accepted finalized RFC-64 policy.
-   * Distinguish pending authority, policy refusal and delegation to legacy checks.
-   */
+  /** Resolve accepted SWM authority; distinguish restoration from settled receiver refusal. */
   resolveAcceptedRfc64SharedMemoryAuthorityV1(
     this: DKGAgent,
     contextGraphId: string,
     opts: { callerAgentAddress?: string } = {},
   ): Rfc64SharedMemoryAuthority {
-    const transport = projectRfc64CatalogTransportStateV1(
-      this.resolveRfc64CatalogReceiverAuthorityV1(contextGraphId),
-    );
+    const receiver = this.resolveRfc64CatalogReceiverAuthorityV1(contextGraphId);
+    const transport = projectRfc64CatalogTransportStateV1(receiver);
     if (transport === 'legacy') return 'legacy';
-    if (transport === 'catalog-blocked') return 'pending';
+    if (transport === 'catalog-blocked') {
+      const awaitingAuthority = receiver.reconciliationLane !== 'disabled'
+        || (this.config.rfc64CatalogExecutionPlan.selectedAuthority[contextGraphId] === undefined
+          && this.readRfc64CatalogResponsibilityV1(contextGraphId).active);
+      return awaitingAuthority ? 'pending' : 'denied';
+    }
 
     const service = this.rfc64PublicCatalogServiceV1;
     const activeNetworkId = this.config.rfc64CatalogDeploymentProfile?.networkId
