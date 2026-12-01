@@ -464,7 +464,9 @@ asset coordinate and immutable share operation before its SWM commit. This reuse
 node-owned `owed-share-inventory-v1` queue with version-2 records (at most 4 KiB each).
 An immutable promote envelope alone cannot represent an unfinished observation: it
 has no acknowledgement state. Existing bound jobs keep their queue ownership and
-version-1 post-commit markers. Ephemeral nodes retain process-local observation only.
+version-1 post-commit markers. Retained ordinary shares wake that durable owner after
+commit, including when pointer stamping fails; they do not also start a detached
+observer. Ephemeral nodes retain process-local observation only.
 
 At startup and during bounded background retries, the owner rechecks the exact shared
 workspace head and seal, current signing authority, selected catalog lane, authority

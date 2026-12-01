@@ -104,7 +104,7 @@ export class Rfc64OwedShareInventoryMethods extends DKGAgentBase {
   }
 
   /** Persist ordinary local observation ownership before any external confirmation or SWM commit. */
-  async retainPreparedSwmObservationV1(this: DKGAgent, prepared: PreparedSwmObservation): Promise<void> {
+  async retainPreparedSwmObservationV1(this: DKGAgent, prepared: PreparedSwmObservation): Promise<'durable' | undefined> {
     if (!this.config.dataDir) return;
     let required: boolean;
     try { required = this.requiresRfc64ShareInventoryV1(prepared.contextGraphId, prepared.subGraphName); }
@@ -122,6 +122,7 @@ export class Rfc64OwedShareInventoryMethods extends DKGAgentBase {
       sealDigest: computeCanonicalGraphScopedAuthorSealDigestV1(prepared.seal), shareOperationId: prepared.shareOperationId,
     }));
     this.requestRfc64OwedShareInventoryDrainV1();
+    return 'durable';
   }
 
   /** One attempt at an owed row, under the asset's inventory write lock. */

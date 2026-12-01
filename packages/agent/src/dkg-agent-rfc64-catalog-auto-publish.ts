@@ -579,8 +579,8 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
    * (the queue retries it directly), anything else becomes a post-commit
    * failure, and a replay of the same committed operation repairs both. The
    * Bound synchronous jobs await the authorized inventory CAS under the asset
-   * write lock before completion. Other callers retain the detached RFC-64
-   * shadow observer, scheduled even when the pointer stamp fails.
+   * write lock before completion. Retained ordinary shares wake their durable
+   * owner; other callers keep the detached observer, even if stamping fails.
    */
   async afterDurableSwmPromotionV1(
     this: DKGAgent,

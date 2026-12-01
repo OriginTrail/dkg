@@ -457,7 +457,7 @@ export interface DKGPublisherConfig {
    * Optional for mocks; real EVM publishing requires a reserved ID. */
   kaAllocator?: KaIdAllocator;
   /** Trusted node-owned handoff, before an ordinary share can become externally visible. */
-  retainPreparedSwmObservation?: (identity: PreparedSwmObservation) => Promise<void>;
+  retainPreparedSwmObservation?: (identity: PreparedSwmObservation) => Promise<'durable' | void>;
   /**
    * Synchronous root-only resolver for metadata that must share the SWM graph's
    * atomic commit. It runs after validation and durable operation-intent
@@ -8668,9 +8668,8 @@ export class DKGPublisher implements Publisher {
 
     // The callback is configured by the owning node, never accepted from a share
     // request. Bound jobs already own recovery; local captures owe no signed catalog row.
-    if (!opts?.recoveryBinding && !opts?.localOnly && shareEvidence) {
-      await this.retainPreparedSwmObservation?.(shareEvidence);
-    }
+    const swmObservationOwner = !opts?.recoveryBinding && !opts?.localOnly && shareEvidence
+      ? await this.retainPreparedSwmObservation?.(shareEvidence) : undefined;
 
     // Resolve and snapshot the optional root companion before an external
     // confirmer can observe this operation. Its rows are not written yet: the
@@ -8813,6 +8812,7 @@ export class DKGPublisher implements Publisher {
       gossipMessage: gossipPayload?.message,
       promotedAllRoots: true,
       shareOperationId: operationId,
+      ...(swmObservationOwner === 'durable' ? { swmObservationOwner } : {}),
       ...(shareEvidence ? { shareEvidence } : {}),
     };
   }

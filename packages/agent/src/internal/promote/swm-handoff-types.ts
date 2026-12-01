@@ -18,6 +18,7 @@ export type AfterDurableSwmPromotionParamsV1 = BoundDurableSwmPromotionParamsV1
   | (Omit<ObserveRfc64DurableSwmPromotionParamsV1, 'shareOperationId'> & {
     readonly recoveryBinding?: undefined;
     readonly shareOperationId: string | null;
+    readonly swmObservationOwner?: 'durable';
   });
 
 export type ConfirmedInventoryRemovalOutcomeV1 = RemoveRfc64SwmAuthorInventoryResultV1

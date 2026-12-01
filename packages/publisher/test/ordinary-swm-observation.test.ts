@@ -23,7 +23,7 @@ function marker(prepared: PreparedSwmObservation) {
     shareOperationId: prepared.shareOperationId };
 }
 
-async function fixture(retain: (prepared: PreparedSwmObservation) => Promise<void>) {
+async function fixture(retain: (prepared: PreparedSwmObservation) => Promise<'durable' | void>) {
   const store = new OxigraphStore(); stores.push(store);
   const publisher = new DKGPublisher({ store, chain: new MockChainAdapter(),
     eventBus: new TypedEventBus(), keypair: await generateEd25519Keypair(),
@@ -61,6 +61,36 @@ describe('ordinary local observation ownership before SWM commit', () => {
     expect(await f.publisher.hasSwmShareComplete(CG, NAME, AUTHOR)).toBe(false);
     await f.promote();
     expect(retained.mock.calls[1]![0]).toEqual(retained.mock.calls[0]![0]);
+  });
+
+  it.each(['resolve', 'reject'] as const)('does not confirm externally before retention can %s', async outcome => {
+    let release!: () => void;
+    let reject!: (error: Error) => void;
+    const retained = vi.fn(() => new Promise<'durable'>((resolve, fail) => {
+      release = () => resolve('durable'); reject = fail;
+    }));
+    const f = await fixture(retained);
+    const confirm = vi.fn(async () => ({ applied: true }));
+    const promoting = f.publisher.assertionPromote(CG, NAME, AUTHOR, {
+      publisherPeerId: '12D3KooWQz2bQbQueABKRSjV9koF8VYsXk5TdCsUmPf5zAEZg3q6',
+      confirmBeforeCommit: confirm,
+    });
+    // Attach rejection handling before releasing the deliberately blocked callback.
+    const settled = promoting.then(result => ({ result }), error => ({ error }));
+    await vi.waitFor(() => expect(release).toBeTypeOf('function'));
+    expect(confirm).not.toHaveBeenCalled();
+    expect(await f.store.countQuads(f.finalized.sharedGraphUri)).toBe(0);
+    if (outcome === 'reject') {
+      reject(new Error('retention failed'));
+      expect(await settled).toMatchObject({ error: new Error('retention failed') });
+      expect(confirm).not.toHaveBeenCalled();
+      expect(await f.store.countQuads(f.finalized.sharedGraphUri)).toBe(0);
+    } else {
+      release();
+      expect(await settled).toMatchObject({ result: { swmObservationOwner: 'durable' } });
+      expect(confirm).toHaveBeenCalledOnce();
+      expect(await f.store.countQuads(f.finalized.sharedGraphUri)).toBe(1);
+    }
   });
 
   it('leaves local-only captures with no signed-inventory observation obligation', async () => {

@@ -1547,7 +1547,7 @@ export class DKGAgent extends DKGAgentBase {
       retainPreparedSwmObservation: async identity => {
         if (resolvedConfig.dataDir === undefined) return;
         if (!agentRef) throw new Error('Local share observation owner is unavailable');
-        await agentRef.retainPreparedSwmObservationV1(identity);
+        return agentRef.retainPreparedSwmObservationV1(identity);
       },
       resolveDurableRootPromotionAtomicCompanion: Object.assign((
         input: Readonly<DurableRootPromotionIdentity>,

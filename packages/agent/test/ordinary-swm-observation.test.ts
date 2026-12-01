@@ -8,7 +8,7 @@ import {
   createOperationContext, computeSwmAuthorInventoryScopeDigestV1,
 } from '@origintrail-official/dkg-core';
 import { StoreSchedulerBusyError } from '@origintrail-official/dkg-storage';
-import type { DKGAgent } from '../src/index.js';
+import { DKGAgent } from '../src/index.js';
 import { SwmInventoryWriteFailure } from '../src/internal/swm-inventory-write.js';
 import {
   AUTHOR, AUTHOR_WALLET, CONTEXT_GRAPH_ID as CG, NETWORK_ID, PROJECTION_QUADS,
@@ -111,6 +111,40 @@ describe('ordinary SWM observation survives process ownership loss', () => {
       expect(queue(again).list()).toEqual([]);
       expect(again.readRfc64SwmAuthorInventorySnapshotV1(scope)!.head.objectDigest).toBe(recovered.head.objectDigest);
     }, 30_000);
+
+  it.each(['durable', 'ephemeral', 'stamp-failure'] as const)('selects one post-commit owner for %s shares', async mode => {
+    const author = mode === 'ephemeral'
+      ? await DKGAgent.create({ name: 'ephemeral-observation', listenHost: '127.0.0.1', listenPort: 0,
+        bootstrapPeers: [], nodeRole: 'edge',
+        syncSharedMemoryOnConnect: false, syncReconcilerEnabled: false, vmReconcilerEnabled: false,
+        syncOnConnectEnabled: false, durableSyncEnabled: false, agentProfileHeartbeatMs: 0 })
+      : await start(await directory());
+    if (mode === 'ephemeral') { agents.push(author); await author.start(); }
+    const f = await draft(author);
+    // The already-finalized fixture supplies the seal; exercise real publisher and post-commit handoff.
+    vi.spyOn(author as any, 'prepareAtomicAssertionShare').mockResolvedValue(undefined);
+    vi.spyOn(author as any, 'resolveWorkspaceGossipSigningAgent').mockResolvedValue(undefined);
+    vi.spyOn(author as any, 'buildCuratorAckConfirmer').mockResolvedValue(undefined);
+    vi.spyOn(author as any, 'resolveWorkspaceRecipientsGated').mockResolvedValue({ requiresEncryption: false, recipients: [] });
+    vi.spyOn(author as any, 'publishWorkspaceGossip').mockResolvedValue(undefined);
+    const observer = vi.spyOn(author, 'scheduleRfc64SwmInventoryObserverV1').mockImplementation(() => undefined);
+    const wake = vi.spyOn(author, 'requestRfc64OwedShareInventoryDrainV1');
+    const stamp = vi.spyOn(author as any, '_stampSwmPointer');
+    if (mode === 'stamp-failure') stamp.mockRejectedValueOnce(new Error('pointer unavailable'));
+    const promotion = author.assertion.promote(CG, 'ordinary', { agentAddress: AUTHOR_WALLET.address, accessPolicy: 'public' });
+    if (mode === 'stamp-failure') await expect(promotion).rejects.toMatchObject({ code: 'PROMOTE_POST_COMMIT_FAILURE' });
+    else await promotion;
+    expect(stamp).toHaveBeenCalledOnce();
+    expect(await f.publisher.hasSwmShareComplete(CG, 'ordinary', AUTHOR_WALLET.address)).toBe(true);
+    if (mode === 'ephemeral') {
+      expect(observer).toHaveBeenCalledOnce();
+      expect(wake).not.toHaveBeenCalled();
+    } else {
+      expect(observer).not.toHaveBeenCalled();
+      expect(wake).toHaveBeenCalledTimes(2); // retained before commit, promptly woken again afterwards
+      expect(queue(author).list()).toHaveLength(1);
+    }
+  }, 30_000);
 
   it('retains an interrupted precommit intent across restart without signing until the share commits', async () => {
     const dir = await directory(); const author = await start(dir);
