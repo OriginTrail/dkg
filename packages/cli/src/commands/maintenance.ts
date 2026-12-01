@@ -179,7 +179,7 @@ program
 
       // An Edge activates the rollback target by reinstalling it, with the
       // stores readied and held through the reinstall.
-      if (!checkRollbackStores(dkgDir(), targetVersion, currentVersion)) process.exit(1);
+      if (!await checkRollbackStores(dkgDir(), targetVersion, currentVersion)) process.exit(1);
       const activation = await executeRollbackActivation(() => {
         console.log(`Rolling back from ${currentVersion} to ${targetVersion} via NPM...`);
         return performNpmUpdateEdge(targetVersion, currentVersion, (msg) => console.log(msg));
@@ -222,7 +222,7 @@ program
     }
 
     const targetVersion = readSlotVersion(targetDir);
-    if (!checkRollbackStores(dkgDir(), targetVersion, currentVersion)) process.exit(1);
+    if (!await checkRollbackStores(dkgDir(), targetVersion, currentVersion)) process.exit(1);
     // A Core activates the rollback target by switching its blue-green slot.
     if (!await executeRollbackActivation(() => swapSlot(target), {
       stopDaemon: stopDaemonIfRunning,

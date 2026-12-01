@@ -1,114 +1,69 @@
-import { afterEach, expect, it, vi } from 'vitest';
-import { checkpointFixture } from './helpers/public-checkpoint-fixture.js';
+import { beforeEach, expect, it, vi } from 'vitest';
+import { gunzipSync } from 'node:zlib';
+import { verifySnapshotCheckpoint } from '../src/snapshot-checkpoint-verify.js';
+import type { PublicSnapshotEvidence } from '../src/public-snapshot-evidence.js';
+import type { SnapshotCheckpointEntry } from '../src/snapshot-checkpoint-files.js';
+import { buildKnowledgeAssetUalFromOnChainIdV1 } from '@origintrail-official/dkg-core';
 
-const codecs = vi.hoisted(() => ({
-  /** Hold this many compressing lanes, then start their real codecs together. */
-  holdLanes: 0, held: [] as Array<() => void>,
-  refused: 0, gunzipRefusals: 0,
-  compress: undefined as undefined | ((bytes: Uint8Array) => Error | undefined | Promise<Error | undefined>),
-  decompress: undefined as undefined | ((bytes: Uint8Array) => Error | undefined | Promise<Error | undefined>),
+const state = vi.hoisted(() => ({ closed: [] as ReturnType<typeof vi.fn>[],
+  writes: new Map<string, Uint8Array | string>() }));
+vi.mock('node:os', () => ({ availableParallelism: () => 8, freemem: () => 8 * 2 ** 30 }));
+vi.mock('node:fs/promises', () => ({ mkdir: vi.fn(async () => {}) }));
+vi.mock('../src/snapshot-checkpoint-files.js', async original => ({
+  ...await original<typeof import('../src/snapshot-checkpoint-files.js')>(),
+  readPinnedCheckpointFile: async () => Buffer.from('x'),
+  writeCheckpointFile: async (path: string, bytes: Uint8Array | string) => { state.writes.set(path, bytes); },
+  syncCheckpointDirectory: async () => {},
 }));
-vi.mock('node:os', async importOriginal => ({
-  ...await importOriginal<typeof import('node:os')>(), availableParallelism: () => 4, freemem: () => 8 * 2 ** 30,
+vi.mock('../src/sync/wire-compression.js', () => ({
+  decodeNegotiatedExactSyncResponse: async (bytes: Uint8Array) => ({ bytes }),
 }));
-vi.mock('@origintrail-official/dkg-core', async importOriginal => {
-  const actual = await importOriginal<typeof import('@origintrail-official/dkg-core')>();
-  return {
-    ...actual,
-    gzipBounded: async (...args: Parameters<typeof actual.gzipBounded>) => {
-      // Only a verification lane compresses with this ceiling; the supplier's own codec calls pass through.
-      if (args[1].maxOutputBytes !== 16 * 1024 * 1024) return actual.gzipBounded(...args);
-      const failure = await codecs.compress?.(args[0]);
-      if (failure) throw failure;
-      if (codecs.holdLanes > 0) {
-        await new Promise<void>(resolve => {
-          codecs.held.push(resolve);
-          if (codecs.held.length === codecs.holdLanes) {
-            codecs.holdLanes = 0;
-            for (const start of codecs.held.splice(0)) start();
-          }
-        });
-      }
-      try { return await actual.gzipBounded(...args); } catch (error) {
-        if (error instanceof actual.BoundedGzipCapacityError) codecs.refused++;
-        throw error;
-      }
-    },
-    gunzipBounded: async (...args: Parameters<typeof actual.gunzipBounded>) => {
-      const failure = await codecs.decompress?.(args[0]);
-      if (failure) throw failure;
-      if (codecs.gunzipRefusals > 0) { codecs.gunzipRefusals--; throw new actual.BoundedGzipCapacityError(); }
-      return actual.gunzipBounded(...args);
-    },
-  };
-});
-afterEach(() => { Object.assign(codecs, { holdLanes: 0, refused: 0, gunzipRefusals: 0, compress: undefined, decompress: undefined }); codecs.held.length = 0; });
+vi.mock('../src/sync-verify-worker.js', () => ({ SyncVerifyWorker: class {
+  close = vi.fn(async () => {});
+  constructor() { state.closed.push(this.close); }
+  async parseAndFilter() {} async processDurableBatch() {}
+} }));
+vi.mock('../src/sync/requester/asset-payload-verifier.js', () => ({
+  createAssetPayloadVerifier: () => async ({ assetUal }: { assetUal: string }) => ({
+    ual: assetUal, assertionGraph: 'urn:g', metaGraph: 'urn:meta', merkleRootHex: 'a'.repeat(64),
+    assertionVersion: 1n, metadataQuads: [],
+    dataQuads: [{ subject: 'urn:s', predicate: 'urn:p', object: '"verified"', graph: 'urn:g' }],
+  }),
+}));
+beforeEach(() => { state.closed.length = 0; state.writes.clear(); });
 
-it('finishes a job whose lanes all compress at once, more than the process has room for', async () => {
-  const f = await checkpointFixture();
-  codecs.holdLanes = 3;
-  const result = await f.run();
-  expect(result.manifest.assets).toHaveLength(3);
-  expect(codecs.refused).toBeGreaterThan(0);
-}, 30_000);
+function fixture() {
+  const chainId = 'gnosis:100', assetStorage = `0x${'1'.repeat(40)}`;
+  const assets = [1, 2, 3, 4].map(id => ({ id: String(id) }));
+  const entries: SnapshotCheckpointEntry[] = assets.map(({ id }, index) => ({
+    index, ual: buildKnowledgeAssetUalFromOnChainIdV1(chainId, assetStorage, BigInt(id)),
+    encodedBytes: 1, plainBytes: 1, bodySha256: 'a'.repeat(64), metadataSha256: 'b'.repeat(64),
+  }));
+  const evidence = { mode: 'rpc-only', snapshot: { chainId, assetStorage, contextGraphId: 'urn:cg', assets },
+    authenticate: (asset: unknown) => ({ asset }) } as unknown as PublicSnapshotEvidence;
+  return { directory: '/checkpoint', entries, evidence, signal: new AbortController().signal, assertCurrent() {} };
+}
 
-it('waits for capacity to decompress a compressed asset too', async () => {
-  const f = await checkpointFixture({ payloadBytes: [14, 4000, 14] });
-  codecs.gunzipRefusals = 3;
-  const result = await f.run();
-  expect(result.manifest.assets).toHaveLength(3);
-  expect(codecs.gunzipRefusals).toBe(0);
-}, 30_000);
-
-it('ends a wait with the reason the job was cancelled', async () => {
-  const f = await checkpointFixture();
-  const reason = new Error('retired');
-  const { BoundedGzipCapacityError } = await vi.importActual<typeof import('@origintrail-official/dkg-core')>('@origintrail-official/dkg-core');
-  const waiting = new Set<string>();
-  codecs.compress = bytes => {
-    // Cancel once every lane waits, so none is still inside a verification thread that the cancellation closes.
-    waiting.add(Buffer.from(bytes).toString());
-    if (waiting.size === 3) f.abort.abort(reason);
-    return new BoundedGzipCapacityError();
-  };
-  await expect(f.run()).rejects.toBe(reason);
-}, 30_000);
-
-it('still fails the job on any other codec failure', async () => {
-  const f = await checkpointFixture();
-  const failure = new Error('codec failed');
-  const compress = vi.fn(() => failure);
-  codecs.compress = compress;
-  await expect(f.run()).rejects.toBe(failure);
-  expect(compress.mock.calls.length).toBeLessThanOrEqual(3);
-}, 30_000);
-
-it.each(['compress', 'decompress'] as const)('retires a %s capacity wait when another lane fails', async phase => {
-  const f = await checkpointFixture({ payloadBytes: [4000, 4000, 4000] });
-  const { BoundedGzipCapacityError } = await vi.importActual<typeof import('@origintrail-official/dkg-core')>('@origintrail-official/dkg-core');
-  const failure = new Error('sibling codec failed');
-  let waitingKey: string | undefined, attempts = 0, releaseFailure!: () => void;
-  const waiting = new Promise<void>(resolve => { releaseFailure = resolve; });
-  codecs[phase] = async bytes => {
-    const key = Buffer.from(bytes).toString('base64');
-    waitingKey ??= key;
-    if (key !== waitingKey) { await waiting; return failure; }
-    // A second attempt proves the lane has entered its capacity-wait loop before the sibling fails.
-    if (++attempts === 2) releaseFailure();
-    return new BoundedGzipCapacityError();
-  };
-  let settled = false;
-  const result = f.run().then(value => value, error => error).finally(() => { settled = true; });
-  try {
-    await waiting;
-    await expect.poll(() => settled, { timeout: 2_000 }).toBe(true);
-    expect(await result).toBe(failure);
-    expect(f.abort.signal.aborted).toBe(false); // The pool, not the caller/deadline, retired the wait.
-    const finalAttempts = attempts;
-    await new Promise(resolve => setTimeout(resolve, 60));
-    expect(attempts).toBe(finalAttempts);
-  } finally {
-    f.abort.abort(failure);
-    await result;
+// Keep the real pool and native gzip: all fixture I/O/verifier promises resolve
+// immediately, so lanes reach gzip before any native stream can close. On the
+// old four-lane implementation the third reservation exceeds the 96 MiB budget.
+it.each([undefined, 4, 3, 2, 1])('verifies all assets without self-exhausting codec capacity (requested workers %s)', async maxWorkers => {
+  const f = fixture();
+  const result = await verifySnapshotCheckpoint({ ...f, maxWorkers });
+  expect(result.map(asset => asset.ual)).toEqual(f.entries.map(entry => entry.ual));
+  for (let i = 0; i < 4; i++) {
+    const data = state.writes.get(`/checkpoint/load/${String(i).padStart(6, '0')}.verified.nq.gz`);
+    expect(gunzipSync(data as Uint8Array).toString()).toBe('<urn:s> <urn:p> "verified" <urn:g> .\n');
   }
-}, 30_000);
+  expect(state.closed).toHaveLength(maxWorkers === 1 ? 1 : 2);
+  expect(state.closed.every(close => close.mock.calls.length > 0)).toBe(true);
+});
+it.each([0, 5, 1.5, NaN])('still rejects invalid requested worker count %s', async maxWorkers => {
+  await expect(verifySnapshotCheckpoint({ ...fixture(), maxWorkers })).rejects.toThrow('Invalid snapshot verifier count');
+  expect(state.closed).toHaveLength(0); expect(state.writes.size).toBe(0);
+});
+it('does not dispatch codecs or writes for a cancelled checkpoint', async () => {
+  const f = fixture(), abort = new AbortController(), reason = new Error('retired'); abort.abort(reason);
+  await expect(verifySnapshotCheckpoint({ ...f, signal: abort.signal })).rejects.toBe(reason);
+  expect(state.closed).toHaveLength(0); expect(state.writes.size).toBe(0);
+});
