@@ -7,8 +7,9 @@
  *
  * - **What can be sold.** A saved query whose IRI its fields compute to, a
  *   SELECT, run on Verifiable Memory, of a graph that the chain says is
- *   public, or that is private and curated by the node's own default
- *   identity. A graph whose access the chain does not say is not sold.
+ *   public, or that is private and that the chain says the node's own default
+ *   identity owns now: never as local metadata says, which can lag a transfer.
+ *   A graph whose access or owner the chain does not say is not sold.
  * - **Pinned.** The catalog is read when the seller loads and at each tick
  *   (`describe`); a call runs the definition read then, whatever the catalog
  *   holds meanwhile. Whether the graph may be sold is checked again at each
@@ -51,16 +52,13 @@ export function isSelectTemplate(sparql: string): boolean {
   return operation.kind === 'read' && operation.form === 'SELECT';
 }
 
-/** The node's own address, from an owner's DID or address, lowercased. */
-const addressOf = (owner: string) => (owner.startsWith('did:dkg:agent:') ? owner.slice('did:dkg:agent:'.length) : owner).toLowerCase();
-
-/** Whether the node may sell queries of a graph: a public one, or a private one its own default identity curates. */
+/** Whether the node may sell queries of a graph: a public one, or a private one the chain says its own default identity owns. */
 export async function graphSellable(node: DKGAgent, contextGraphId: string): Promise<boolean> {
   const { accessPolicy } = await node.getContextGraphOnChainPolicy(contextGraphId);
   if (accessPolicy === 0) return true;
   if (accessPolicy !== 1) return false;
-  const [owner, self] = [await node.getContextGraphOwner(contextGraphId), node.getDefaultAgentAddress()];
-  return owner !== null && self !== undefined && addressOf(owner) === self.toLowerCase();
+  const [owner, self] = [await node.getContextGraphOnChainOwner(contextGraphId), node.getDefaultAgentAddress()];
+  return owner !== undefined && self !== undefined && owner === self.toLowerCase();
 }
 
 /** A call service's backend for a saved query of the node's catalog (the module comment). */

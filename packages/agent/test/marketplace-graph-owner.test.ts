@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: Apache-2.0
+/**
+ * `DKGAgent.getContextGraphOnChainOwner`: a context graph's owner as the
+ * finalized authority index says now, for a caller deciding what the node may
+ * do with the graph (the marketplace sells a private graph only its own
+ * identity owns). Bound to a minimal stub, as the on-chain policy tests bind
+ * theirs, so it reads only the snapshot it is given.
+ */
+import { describe, expect, it } from 'vitest';
+import { ethers } from 'ethers';
+import type { ContextGraphAuthoritySnapshot } from '@origintrail-official/dkg-chain';
+import { DKGAgent } from '../src/dkg-agent.js';
+import { contextGraphNameCommitmentOf } from '../src/context-graph-name-candidate.js';
+
+const OWNER = ethers.getAddress(`0x${'ab'.repeat(20)}`);
+const CG = 'cg-sold';
+
+function snapshotOf(overrides: Partial<ContextGraphAuthoritySnapshot> = {}): ContextGraphAuthoritySnapshot {
+  return {
+    chainId: '20430',
+    governanceContract: `0x${'11'.repeat(20)}`,
+    contextGraphId: '42',
+    owner: OWNER,
+    active: true,
+    accessPolicy: 1,
+    publishPolicy: 0,
+    publishAuthority: OWNER,
+    publishAuthorityAccountId: '1',
+    participantAgents: [],
+    nameHash: contextGraphNameCommitmentOf(CG),
+    ownershipEra: '1',
+    policyVersion: '1',
+    rosterVersion: '1',
+    sourceBlockNumber: '100',
+    sourceBlockHash: `0x${'33'.repeat(32)}`,
+    ...overrides,
+  };
+}
+
+const fresh = (snapshot = snapshotOf(), ageMs = 0) => ({ kind: 'snapshot', snapshot, served: { source: 'cache', ageMs } });
+
+/** A host with the finalized index (unless `indexed` is false), whose graph `CG` is registered as 42 and reads as `read`. */
+function hostWith(read: unknown, options: { indexed?: boolean; binding?: unknown } = {}) {
+  const reads: unknown[][] = [];
+  const host = {
+    chain: options.indexed === false
+      ? {}
+      : { contextGraphAuthorityIndexRevisionReader: { readContextGraphAuthorityIndexSnapshots: async () => new Map() } },
+    resolveContextGraphRegistrationBinding: async () => options.binding ?? { kind: 'registered', onChainId: 42n, provenance: 'name-hash' },
+    readFinalizedContextGraphAuthoritySnapshotV1: async (...args: unknown[]) => {
+      reads.push(args);
+      return read;
+    },
+    isWireIdKeyedSubscription: () => false,
+    log: { warn: () => undefined },
+  };
+  return { host, reads };
+}
+
+type OwnerRead = (contextGraphId: string, options?: { signal?: AbortSignal; maxAgeMs?: number }) => Promise<string | undefined>;
+const ownerOf = (host: object, contextGraphId = CG, options = {}) =>
+  (DKGAgent.prototype as unknown as { getContextGraphOnChainOwner: OwnerRead }).getContextGraphOnChainOwner.call(host, contextGraphId, options);
+
+describe("a context graph's owner as the chain says now", () => {
+  it('is the owner of a fresh projection of the active graph bound to its name, lowercased', async () => {
+    const { host, reads } = hostWith(fresh(snapshotOf(), 1_000));
+    expect(await ownerOf(host)).toBe(OWNER.toLowerCase());
+    expect(reads).toHaveLength(1);
+    expect(reads[0]![0]).toBe(42n);
+  });
+
+  it.each([
+    ['a projection served stale', { kind: 'snapshot', snapshot: snapshotOf(), served: { source: 'stale-cache', ageMs: 1_000 } }],
+    ['a projection more than a minute old', fresh(snapshotOf(), 61_000)],
+    ['a projection whose provenance is not reported', { kind: 'snapshot', snapshot: snapshotOf() }],
+    ['an inactive graph', fresh(snapshotOf({ active: false }))],
+    ['a graph committed under another name', fresh(snapshotOf({ nameHash: contextGraphNameCommitmentOf('cg-other') }))],
+    ['a graph the index has no row for', { kind: 'absent' }],
+  ])('is unknown for %s', async (_, read) => {
+    expect(await ownerOf(hostWith(read).host)).toBeUndefined();
+  });
+
+  it('is unknown, reading nothing, without the finalized index, or for a graph not registered', async () => {
+    const unindexed = hostWith(fresh(), { indexed: false });
+    expect(await ownerOf(unindexed.host)).toBeUndefined();
+    const unregistered = hostWith(fresh(), { binding: { kind: 'unavailable', reason: 'finalized-name-absence-unaccepted' } });
+    expect(await ownerOf(unregistered.host)).toBeUndefined();
+    expect([...unindexed.reads, ...unregistered.reads]).toEqual([]);
+  });
+
+  it('reads a numeric id as itself, and takes a tighter bound on age when asked', async () => {
+    const { host, reads } = hostWith(fresh(snapshotOf(), 4_000));
+    expect(await ownerOf(host, '42')).toBe(OWNER.toLowerCase());
+    expect(reads[0]![0]).toBe(42n);
+    expect(await ownerOf(host, '42', { maxAgeMs: 1_000 })).toBeUndefined();
+  });
+});

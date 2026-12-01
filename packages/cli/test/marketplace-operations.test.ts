@@ -317,7 +317,8 @@ describe("an operation's backend", () => {
     return {
       ...IDENTITIES,
       getContextGraphOnChainPolicy: vi.fn(async () => ({ accessPolicy: 0 })),
-      getContextGraphOwner: vi.fn(async () => null),
+      // The chain names no owner: a private graph is not one the node may sell.
+      getContextGraphOnChainOwner: vi.fn(async () => undefined),
       getDefaultAgentAddress: vi.fn(() => SELF),
       canReadContextGraph: vi.fn(async () => true),
       query: vi.fn(async (_sparql: string, options: { view?: string }) => ({
