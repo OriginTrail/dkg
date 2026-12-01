@@ -75,6 +75,7 @@ import { readFile } from 'node:fs/promises';
 import { ethers } from 'ethers';
 import {
   QUERY_INFERENCE_RECEIPT_TYPES,
+  SERVICE_CLASS_QUERY,
   hashServiceRequest,
   recoverSigner,
   type EpochTimes,
@@ -524,8 +525,8 @@ export class Seller {
     if (signer !== ethers.getAddress(subscription.sessionKey)) return refusal('BadSignature');
     if (request.issuedAt < subscription.startsAt) return refusal('NotYetValid');
     const budgets = await this.budgetsOf(request.subscriptionId, request.serviceId);
-    const budgetIndex = budgets.findIndex((b) => b.serviceId.toLowerCase() === request.serviceId);
-    if (budgetIndex < 0) return refusal('ServiceNotFunded');
+    const budgetIndex = budgets.findIndex((b) => b.serviceId.toLowerCase() === request.serviceId && (!definition || b.serviceClass === SERVICE_CLASS_QUERY));
+    if (budgetIndex < 0) return refusal('ServiceNotFunded', definition ? 'no query-class budget of the subscription funds this call service' : undefined);
     if (request.pricePerUnit > budgets[budgetIndex]!.maxPricePerUnit) return refusal('PriceOverCap');
     // 5. For an account's subscription, issued while the grant it was funded under lasts.
     if (subscription.accountId !== 0n) {
