@@ -112,10 +112,15 @@ export function gateOperation(
   const own = (address: string) => node.getLocalAgentMode(address) === 'custodial';
   if (!own(terms.invokeAs)) return { refused: `${terms.invokeAs} is not an identity of this node` };
   const passed: SemanticProgramBinding[] = [];
-  const gate = (graph: string, operation: string, ancestors: string[]): Omit<GatedOperation, 'approvals'> | string => {
+  // Each operation the gate passed, and how many levels it nests, itself one: one that many call is gated once.
+  const once = new Map<string, Omit<GatedOperation, 'approvals'> & { levels: number }>();
+  const tooDeep = `its child operations nest over ${MAX_DEPTH} deep`;
+  const gate = (graph: string, operation: string, depth: number): (Omit<GatedOperation, 'approvals'> & { levels: number }) | string => {
     // Each approval pins its children by their digests, so no child calls back up: they only nest, as deep as the Graph Computer runs them.
     const key = `${graph}\0${operation}`;
-    if (ancestors.length >= MAX_DEPTH) return `its child operations nest over ${MAX_DEPTH} deep`;
+    const known = once.get(key);
+    if (known) return depth + known.levels > MAX_DEPTH ? tooDeep : known;
+    if (depth >= MAX_DEPTH) return tooDeep;
     const approval = approvals.find((a) => a.contextGraphId === graph && a.operationIri === operation);
     if (!approval?.enabled) return `${operation} is not approved`;
     if (!own(approval.executorAgentAddress)) return `${operation} runs as an identity that is not this node's`;
@@ -132,13 +137,15 @@ export function gateOperation(
     }
     passed.push(approval);
     const children: OperationChild[] = [];
+    let levels = 1;
     for (const pin of program.children) {
       const child = approvals.find((a) => a.contextGraphId === pin.contextGraphId && a.operationIri === pin.operationIri);
       if (!child || child.program.programIri !== pin.programIri || programBindingDigest(child) !== pin.bindingDigest) {
         return `${operation} calls ${pin.operationIri}, which is not approved as it pins`;
       }
-      const gated = gate(pin.contextGraphId, pin.operationIri, [...ancestors, key]);
+      const gated = gate(pin.contextGraphId, pin.operationIri, depth + 1);
       if (typeof gated === 'string') return gated;
+      levels = Math.max(levels, gated.levels + 1);
       children.push({ operationIri: pin.operationIri, programIri: child.program.programIri, sourceHash: child.program.sourceHash, grantsDigest: gated.grantsDigest });
     }
     const query = approval.query;
@@ -150,10 +157,12 @@ export function gateOperation(
       timeoutMs: program.timeoutMs,
       children: children.sort((a, b) => byCodePoints(a.operationIri, b.operationIri) || byCodePoints(a.programIri, b.programIri)),
     };
-    return { grants, grantsDigest: grantsDigestOf(grants) };
+    const passing = { grants, grantsDigest: grantsDigestOf(grants), levels };
+    once.set(key, passing);
+    return passing;
   };
-  const gated = gate(terms.contextGraphId, terms.operationIri, []);
-  return typeof gated === 'string' ? { refused: gated } : { ...gated, approvals: passed };
+  const gated = gate(terms.contextGraphId, terms.operationIri, 0);
+  return typeof gated === 'string' ? { refused: gated } : { grants: gated.grants, grantsDigest: gated.grantsDigest, approvals: passed };
 }
 
 /** The service id of what an operation the gate passed runs. */

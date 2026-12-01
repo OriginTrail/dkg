@@ -210,6 +210,35 @@ describe('the gate', () => {
     expect(gate([calling(approval(), [chain[0]!]), ...chain])).toMatchObject({ refused: 'its child operations nest over 8 deep' });
     expect('refused' in gate([calling(approval(), [chain[2]!]), ...chain.slice(2)])).toBe(false);
   });
+
+  it('gates each operation once, however many of the operations above it call it', () => {
+    // Seven layers of four operations under OP, each calling all four of the layer below: 4^7 paths through 28 operations.
+    const below: SemanticProgramBinding[] = [];
+    let layer: SemanticProgramBinding[] = [];
+    for (let k = 7; k >= 1; k--) {
+      layer = [1, 2, 3, 4].map((i) => childOf(10 * k + i, layer));
+      below.push(...layer);
+    }
+    let looks = 0;
+    const counted = { getLocalAgentMode: (address: string) => { looks++; return IDENTITIES.getLocalAgentMode(address); } };
+    const gated = gateOperation(counted, [calling(approval(), layer), ...below], TERMS);
+    if ('refused' in gated) throw new Error(gated.refused);
+    // Each approval passed once, OP first; the caller's identity looked up once, and each executor's once per operation.
+    expect(gated.approvals[0]!.operationIri).toBe(OP);
+    expect(new Set(gated.approvals.map((a) => a.operationIri)).size).toBe(gated.approvals.length);
+    expect(gated.approvals).toHaveLength(1 + 28);
+    expect(looks).toBe(1 + gated.approvals.length);
+  });
+
+  it('refuses a shared child that nests over eight deep on any path to it, not only the first gated', () => {
+    // child-1 calls child-2, ..., child-5 calls child-6. OP calls child-1, and also child-21, which calls it through child-22.
+    let chain: SemanticProgramBinding[] = [childOf(6)];
+    for (let n = 5; n >= 1; n--) chain = [childOf(n, [chain[0]!]), ...chain];
+    const via22 = childOf(22, [chain[0]!]);
+    const via21 = childOf(21, [via22]);
+    expect('refused' in gate([calling(approval(), [chain[0]!]), ...chain])).toBe(false);
+    expect(gate([calling(approval(), [chain[0]!, via21]), via21, via22, ...chain])).toMatchObject({ refused: 'its child operations nest over 8 deep' });
+  });
 });
 
 describe("an operation's service id", () => {
