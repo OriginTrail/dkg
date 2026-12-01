@@ -11,7 +11,8 @@
  *   identity. A graph whose access the chain does not say is not sold.
  * - **Pinned.** The catalog is read when the seller loads and at each tick
  *   (`describe`); a call runs the definition read then, whatever the catalog
- *   holds meanwhile.
+ *   holds meanwhile. Whether the graph may be sold is checked again at each
+ *   run, a repeat's too: one whose owner or policy changed since runs nothing.
  * - **A call** runs the query with the buyer's values, rendered by type, as
  *   the node itself, on the graph's (and its subgraph's) Verifiable Memory
  *   alone: the engine's view admits no Working or Shared Working Memory, no
@@ -75,6 +76,8 @@ export function catalogQueryBackend(node: DKGAgent, terms: CatalogQueryTerms): C
       return definition && isCanonicalDefinition(definition) && isSelectTemplate(definition.sparql) ? definition : null;
     },
     async run(definition, inputs, limits) {
+      // The graph may still be sold, as when its definition was read: one whose owner or policy changed since is not.
+      if (!(await graphSellable(node, definition.contextGraphId))) throw new Error(`${definition.contextGraphId} is no longer a graph this node may sell`);
       const execution = prepareQueryCatalogExecution(definition, inputs);
       const self = node.getDefaultAgentAddress();
       let result;

@@ -113,6 +113,20 @@ describe("a call service's definition, read from the catalog", () => {
     expect(await describe([moved], moved.queryIri)).toBeNull();
     expect(await describe([itemOf({ view: 'working-memory' })], itemOf({ view: 'working-memory' }).queryIri)).toBeNull();
   });
+
+  it('runs nothing on a graph that can no longer be sold, though its definition was read while it could', async () => {
+    const item = itemOf();
+    const policy: { accessPolicy?: number } = { accessPolicy: 0 };
+    const node = nodeWith([item], policy, 'did:dkg:agent:0x0000000000000000000000000000000000000001');
+    const backend = catalogQueryBackend(node, { contextGraphId: CG, query: item.queryIri });
+    const definition = await backend.describe();
+    expect(definition).not.toBeNull();
+    // Made private since, and curated by another node: the node may still read it, but sells none of it.
+    policy.accessPolicy = 1;
+    node.query.mockClear();
+    await expect(backend.run(definition!, { line: 'urn:example:line:A' }, limits())).rejects.toThrow(`${CG} is no longer a graph this node may sell`);
+    expect(node.query).not.toHaveBeenCalled();
+  });
 });
 
 describe('a call service run against the query engine', () => {
@@ -135,7 +149,8 @@ describe('a call service run against the query engine', () => {
     ]);
     const engine = new DKGQueryEngine(store);
     const query = vi.fn((sparql: string, options: Record<string, unknown>) => engine.query(sparql, options));
-    return { node: { query, getDefaultAgentAddress: () => SELF } as unknown as DKGAgent, query };
+    const getContextGraphOnChainPolicy = async () => ({ accessPolicy: 0 });
+    return { node: { query, getDefaultAgentAddress: () => SELF, getContextGraphOnChainPolicy } as unknown as DKGAgent, query };
   }
 
   const definitionOf = (sparql: string, subGraph = '__context_graph'): CallDefinition => ({
@@ -178,6 +193,7 @@ describe('a call service run against the query engine', () => {
     const tooLarge = new QueryResultTooLargeError(4_096, 9_000);
     const node = {
       getDefaultAgentAddress: () => undefined,
+      getContextGraphOnChainPolicy: async () => ({ accessPolicy: 0 }),
       query: vi.fn().mockRejectedValueOnce(tooLarge)
         .mockRejectedValueOnce(Object.assign(new Error('a store response over its bytes'), { code: 'STORE_RESPONSE_TOO_LARGE' }))
         .mockRejectedValueOnce(new Error('the store is down')),
