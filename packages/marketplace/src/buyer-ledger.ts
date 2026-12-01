@@ -46,7 +46,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { rename, stat } from 'node:fs/promises';
-import { basename, join } from 'node:path';
+import { join } from 'node:path';
 import { CallBook, exposureOf, type HeldReceipt, type KeptReceipt, type OpenReceipt, type UnresolvedReceipt } from './gateway-book.js';
 import { Journal, KeyedLock, syncDirectory, writeDurably } from './journal.js';
 import type { KeptKey } from './keys.js';
@@ -598,15 +598,16 @@ export type BuyerLedgerHandBackPlan = { outcome: 'absent' } | BuyerLedgerHandBac
 /** What handing back the ledger did: nothing, with no ledger (`absent`) or refused; or wrote (`handed-back`). */
 export type BuyerLedgerHandBack = { outcome: 'absent' } | BuyerLedgerHandBackRefusal | ({ outcome: 'handed-back' } & BuyerLedgerHandBackFiles);
 
-/** A hand-back as the ledger's journal reads: its plan, and once ready, each journal's path and whole text. */
-type HandBackRead = Exclude<BuyerLedgerHandBackPlan, { outcome: 'ready' }> | ({ outcome: 'ready'; writes: Array<[string, string]> } & BuyerLedgerHandBackFiles);
+/**
+ * The ledger as a hand-back reads it, once nothing stops one: its journal's path, its state, and each key as it reads
+ * back, charged what its calls not made final cost. Planning shares it with the hand-back, which alone writes it out.
+ */
+interface ReadyLedger { outcome: 'ready'; ledger: string; held: Folded; keys: Map<string, KeyEntry> }
 
 /** What handing back the ledger in `dir` would do, read as `handBackBuyerLedger` reads it, changing nothing. */
 export async function planBuyerLedgerHandBack(dir: string): Promise<BuyerLedgerHandBackPlan> {
-  const read = await handBackOf(dir);
-  if (read.outcome !== 'ready') return read;
-  const { writes: _writes, ...plan } = read;
-  return plan;
+  const read = await readyLedgerOf(dir);
+  return read.outcome === 'ready' ? { outcome: 'ready', ...handBackFiles(dir, read) } : read;
 }
 
 /**
@@ -617,32 +618,43 @@ export async function planBuyerLedgerHandBack(dir: string): Promise<BuyerLedgerH
  * knowing the journals it wrote. `absent` and `refused` change nothing.
  */
 export async function handBackBuyerLedger(dir: string): Promise<BuyerLedgerHandBack> {
-  const read = await handBackOf(dir);
+  const read = await readyLedgerOf(dir);
   if (read.outcome !== 'ready') return read;
-  const { writes, ...plan } = read;
+  const files = handBackFiles(dir, read);
+  const writes = journalTexts(read);
   const writing: JournalsRecord = {
-    type: 'journals', as: 'handing-back', files: Object.fromEntries(writes.map(([file, text]) => [basename(file), sha256Of(text)])),
+    type: 'journals', as: 'handing-back', files: Object.fromEntries(writes.map(([name, text]) => [name, sha256Of(text)])),
   };
-  await new Journal<Entry>(plan.ledger).append(writing);
-  for (const [file, text] of writes) await writeDurably(file, text);
-  await rename(plan.ledger, plan.keptAt);
+  await new Journal<Entry>(read.ledger).append(writing);
+  for (const [name, text] of writes) await writeDurably(join(dir, name), text);
+  await rename(read.ledger, files.keptAt);
   await syncDirectory(dir);
-  return { ...plan, outcome: 'handed-back' };
+  return { outcome: 'handed-back', ...files };
 }
 
-/**
- * The ledger's state as the journals it replaces hold it, read back by their releases as the ledger reads it, each
- * journal's whole text: each key as made, with what its calls cost, those not made final too, and its revocation;
- * each nonce counter's highest nonce; each epoch made final; each call not made final as its last record, with no
- * charge, since its key's total holds it. Or why it cannot be handed back (`refusalOf`).
- */
-async function handBackOf(dir: string): Promise<HandBackRead> {
+/** The ledger in `dir`, read for a hand-back: `absent`, or why it cannot be handed back (`refusalOf`), or ready. */
+async function readyLedgerOf(dir: string): Promise<{ outcome: 'absent' } | BuyerLedgerHandBackRefusal | ReadyLedger> {
   const ledger = join(dir, BUYER_LEDGER_FILE);
   if (!(await exists(ledger))) return { outcome: 'absent' };
   const held = fold(await new Journal<Entry>(ledger).read());
-  const refusal = await refusalOf(dir, ledger, held);
-  if (refusal) return refusal;
-  const keys = chargedKeys(held);
+  return (await refusalOf(dir, ledger, held)) ?? { outcome: 'ready', ledger, held, keys: chargedKeys(held) };
+}
+
+/** What a hand-back of the ledger writes, by path, and what the journals will hold: counted from its state. */
+function handBackFiles(dir: string, { ledger, held, keys }: ReadyLedger): BuyerLedgerHandBackFiles {
+  return {
+    ledger, journals: Object.values(LEGACY_BUYER_JOURNALS).map((name) => join(dir, name)), keptAt: join(dir, BUYER_LEDGER_KEPT_FILE),
+    keys: keys.size, nonceCounters: held.nonces.size, calls: held.calls.size, finals: held.finals.size,
+  };
+}
+
+/**
+ * The ledger's state as the journals it replaces hold it, read back by their releases as the ledger reads it: each
+ * journal's name and whole text, in the order of `LEGACY_BUYER_JOURNALS`. Each key as made, with what its calls cost,
+ * those not made final too, and its revocation; each nonce counter's highest nonce; each epoch made final; each call
+ * not made final as its last record, with no charge, since its key's total holds it.
+ */
+function journalTexts({ held, keys }: ReadyLedger): Array<[string, string]> {
   const keyLog: LegacyKeyEntry[] = [];
   for (const { type: _key, ...k } of keys.values()) {
     keyLog.push({ type: 'make', ...k });
@@ -655,15 +667,11 @@ async function handBackOf(dir: string): Promise<HandBackRead> {
     ...[...held.calls.values()].map(({ type: _call, charge: _charge, ...r }): HeldReceipt => r),
   ];
   const text = (entries: readonly unknown[]) => entries.map((e) => `${JSON.stringify(e)}\n`).join('');
-  const writes: Array<[string, string]> = [
-    [join(dir, LEGACY_BUYER_JOURNALS.keys), text(keyLog)],
-    [join(dir, LEGACY_BUYER_JOURNALS.nonces), text(nonceLog)],
-    [join(dir, LEGACY_BUYER_JOURNALS.receipts), text(receipts)],
+  return [
+    [LEGACY_BUYER_JOURNALS.keys, text(keyLog)],
+    [LEGACY_BUYER_JOURNALS.nonces, text(nonceLog)],
+    [LEGACY_BUYER_JOURNALS.receipts, text(receipts)],
   ];
-  return {
-    outcome: 'ready', ledger, journals: writes.map(([file]) => file), keptAt: join(dir, BUYER_LEDGER_KEPT_FILE),
-    keys: keys.size, nonceCounters: held.nonces.size, calls: held.calls.size, finals: held.finals.size, writes,
-  };
 }
 
 /**

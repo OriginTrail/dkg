@@ -270,6 +270,19 @@ describe('the buyer ledger handed back to the journals it replaces', () => {
     expect(await journalTexts()).toEqual(first);
   });
 
+  it('is planned from its state without building the journals\' texts, and handed back as planned', async () => {
+    await ledgerWithCalls();
+    // Planning reads and checks the ledger as the hand-back does; only the hand-back writes the journals out.
+    const stringify = vi.spyOn(JSON, 'stringify');
+    const plan = await planBuyerLedgerHandBack(dir);
+    const built = stringify.mock.calls.length;
+    stringify.mockRestore();
+
+    expect(built).toBe(0);
+    expect(plan).toMatchObject({ outcome: 'ready', keys: 3, nonceCounters: 1, calls: 2, finals: 2 });
+    expect(await handBackBuyerLedger(dir)).toEqual({ ...plan, outcome: 'handed-back' });
+  });
+
   it.each([2, 3])('leaves the ledger as what the node reads when writing journal %i of 3 fails, and runs again whole', async (failing) => {
     const before = await stateOf(await ledgerWithCalls());
     await failingHandBack(failing);
