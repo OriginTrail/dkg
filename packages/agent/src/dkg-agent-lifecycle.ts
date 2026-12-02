@@ -3869,13 +3869,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     options: {
       selectedSwmRetry?: boolean;
       rfc64RecoveryPlan?: Readonly<Rfc64AuthorizedSwmRecoveryPlanV1>;
-      /** Accepted RFC-64 authority exposed a scope hidden from the prior pass. */
-      authorityScopeChanged?: boolean;
-      /**
-       * With `authorityScopeChanged`: the graphs whose authority changed. The
-       * pass syncs only these; without it the pass covers the whole scope.
-       */
-      authorityScopeContextGraphIds?: ReadonlySet<string>;
+      /** Accepted authority exposes this scope; null explicitly requests all graphs. */
+      authorityCatchup?: { readonly contextGraphIds: SyncOnConnectGraphScope };
     } = {},
   ): boolean {
     if (!this.peerSyncSession.checkpoint()) return false;
@@ -3889,10 +3884,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     if (!this.networkAdmissionCoordinator.isAcceptedPeer(remotePeer)) {
       return false;
     }
-    const authorityScopeChanged = options.authorityScopeChanged === true;
-    const ordinaryScope: SyncOnConnectGraphScope = authorityScopeChanged
-      ? options.authorityScopeContextGraphIds ?? null
-      : null;
+    const authorityScopeChanged = options.authorityCatchup !== undefined;
+    const ordinaryScope: SyncOnConnectGraphScope = options.authorityCatchup?.contextGraphIds ?? null;
     if (authorityScopeChanged) this.peerSyncSession.clearBackoff(remotePeer);
     const now = Date.now();
     const disconnectBoundary = this.syncOnConnectDisconnectBoundary(remotePeer, now);
@@ -4085,6 +4078,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       signal,
       getPeerProtocols: (peerId) => this.getPeerProtocols(peerId),
       peerCapabilities: this.peerCapabilityRegistry,
+      // Discovery is node-wide. Newly discovered graphs get durable catch-up
+      // immediately, even outside an authority catch-up scope, so the prior
+      // whole-peer freshness window cannot strand their first durable read.
       getSyncContextGraphs: () => this.config.syncContextGraphs ?? [],
       getDurableSyncContextGraphs: () => automaticDurableSyncContextGraphs(
         this.config.syncContextGraphs ?? [],
