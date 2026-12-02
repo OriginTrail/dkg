@@ -13,6 +13,7 @@ import {
   type UnsignedControlEnvelopeV1,
 } from '@origintrail-official/dkg-core';
 import { describe, expect, it, vi } from 'vitest';
+import { Rfc64CatalogReplaySnapshotChangedErrorV1 } from '../src/rfc64/catalog-replay-provider-contract-v1.js';
 
 import { Rfc64CatalogMutationCoordinatorV1 } from
   '../src/rfc64/catalog-mutation-runtime-v1.js';
@@ -33,6 +34,11 @@ const OTHER_CONTEXT_GRAPH_ID = `${AUTHOR}/unrelated`;
 const DELEGATION_DIGEST = `0x${'66'.repeat(32)}` as Digest32V1;
 const APPLIED_INVENTORY_DIGEST = `0x${'99'.repeat(32)}` as Digest32V1;
 const SIGNATURE = `0x${'77'.repeat(65)}`;
+
+async function expectSnapshotInvalidated(replay: Promise<unknown>, message: RegExp): Promise<void> {
+  await expect(replay).rejects.toBeInstanceOf(Rfc64CatalogReplaySnapshotChangedErrorV1);
+  await expect(replay).rejects.toThrow(message);
+}
 
 function catalogScope(
   contextGraphId: string,
@@ -203,7 +209,7 @@ describe('RFC-64 catalog replay snapshot runtime', () => {
     held.release();
     await held.completion;
 
-    await expect(replay).rejects.toThrow(/inventory changed before replay snapshot/u);
+    await expectSnapshotInvalidated(replay, /inventory changed before replay snapshot/u);
     expect(prepare).not.toHaveBeenCalled();
     expect(deliver).not.toHaveBeenCalled();
   });
@@ -213,14 +219,14 @@ describe('RFC-64 catalog replay snapshot runtime', () => {
     const successor = signedHead(catalogScope(CONTEXT_GRAPH_ID), '1');
     const fixture = createReplayFixture([initial]);
 
-    await expect(fixture.runtime.withSnapshot({
+    await expectSnapshotInvalidated(fixture.runtime.withSnapshot({
       selection: Object.freeze({ kind: 'all' }),
       prepare: () => 'prepared',
       deliver: async () => {
         fixture.replaceAppliedHeads([successor]);
         return 'delivered';
       },
-    })).rejects.toThrow(/durable catalog inventory changed during replay/u);
+    }), /durable catalog inventory changed during replay/u);
   });
 
   it('refreshes a scoped replay after its current head advances before lock acquisition', async () => {
@@ -268,7 +274,7 @@ describe('RFC-64 catalog replay snapshot runtime', () => {
     held.release();
     await held.completion;
 
-    await expect(replay).rejects.toMatchObject({ name: 'Rfc64CatalogReplaySnapshotChangedErrorV1', message: expect.stringContaining('scoped catalog inventory changed before replay snapshot') });
+    await expectSnapshotInvalidated(replay, /scoped catalog inventory changed before replay snapshot/u);
     expect(prepare).not.toHaveBeenCalled();
     expect(deliver).not.toHaveBeenCalled();
   });
@@ -279,14 +285,14 @@ describe('RFC-64 catalog replay snapshot runtime', () => {
     const successor = signedHead(scope, '1');
     const fixture = createReplayFixture([initial]);
 
-    await expect(fixture.runtime.withSnapshot({
+    await expectSnapshotInvalidated(fixture.runtime.withSnapshot({
       selection: scopedSelection(),
       prepare: () => 'prepared',
       deliver: async () => {
         fixture.replaceAppliedHeads([successor]);
         return 'delivered';
       },
-    })).rejects.toThrow(/scoped catalog inventory changed during replay/u);
+    }), /scoped catalog inventory changed during replay/u);
   });
 
   it('keeps a scoped replay stable when an unrelated catalog changes during delivery', async () => {
@@ -393,14 +399,14 @@ describe('RFC-64 catalog replay snapshot runtime', () => {
     const fixture = createReplayFixture([requested]);
 
     // Every head that was sent is still current, but the set that was sent is no longer complete.
-    await expect(fixture.runtime.withSnapshot({
+    await expectSnapshotInvalidated(fixture.runtime.withSnapshot({
       selection: scopedSelection(),
       prepare: () => 'prepared',
       deliver: async () => {
         fixture.replaceAppliedHeads([requested, late]);
         return 'delivered';
       },
-    })).rejects.toThrow(/scoped catalog inventory changed during replay/u);
+    }), /scoped catalog inventory changed during replay/u);
   });
 
   it('rejects a scoped replay whose catalog advanced while the final check was reading the index', async () => {
@@ -435,7 +441,7 @@ describe('RFC-64 catalog replay snapshot runtime', () => {
         return digests;
       },
     });
-    const rejected = expect(replay).rejects.toThrow(/scoped catalog inventory changed during replay/u);
+    const rejected = expectSnapshotInvalidated(replay, /scoped catalog inventory changed during replay/u);
 
     await reading;
     // While the final check reads the index, the replayed catalog's next head is committed. The
@@ -510,7 +516,7 @@ describe('RFC-64 catalog replay snapshot runtime', () => {
           return digests;
         },
       });
-      const rejected = expect(replay).rejects.toThrow(message);
+      const rejected = expectSnapshotInvalidated(replay, message);
 
       await delivering;
       // The catalog's next head is committed through its mutation lock while the peer is slow.
