@@ -1,3 +1,5 @@
+import { backpressureRegistry, type SchedulerIntervalStats } from '@origintrail-official/dkg-core';
+
 /**
  * In-process figures a store scheduler keeps beside its OTel metrics. OTel is
  * opt-in and write-only, so the periodic admission log line reads these
@@ -95,7 +97,7 @@ export interface StoreSchedulerRejectionTotal {
 
 const emptyLaneWaits = () => ({ maxMs: 0, buckets: Array.from({ length: STORE_QUEUE_WAIT_BUCKET_UPPER_MS.length + 1 }, () => 0) });
 
-export class StoreSchedulerStats {
+export class StoreSchedulerStats implements SchedulerIntervalStats {
   private readonly laneWaits = new Map<string, ReturnType<typeof emptyLaneWaits>>();
   private readonly rejections = new Map<string, StoreSchedulerRejectionTotal>();
   private readonly families = new Set<string>();
@@ -169,19 +171,9 @@ export interface StoreSchedulerStatsReport {
   rejections: StoreSchedulerRejectionTotal[];
 }
 
-const sources = new Map<string, StoreSchedulerStatsSource>();
-
-/** Make a scheduler's figures visible to `takeStoreSchedulerStatsReports`. */
+/** Compatibility entry point; both diagnostics now share the canonical registration. */
 export function registerStoreSchedulerStats(source: StoreSchedulerStatsSource): () => void {
-  const id = source.backpressureId;
-  const existing = sources.get(id);
-  if (existing && existing !== source) {
-    throw new Error(`Store scheduler stats "${id}" are already registered`);
-  }
-  sources.set(id, source);
-  return () => {
-    if (sources.get(id) === source) sources.delete(id);
-  };
+  return backpressureRegistry.register(source);
 }
 
 /**
@@ -189,11 +181,5 @@ export function registerStoreSchedulerStats(source: StoreSchedulerStatsSource): 
  * interval of its queue waits (the max and the bucket counts), so call it from one place only (the periodic line).
  */
 export function takeStoreSchedulerStatsReports(): StoreSchedulerStatsReport[] {
-  return [...sources.entries()]
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([scheduler, { stats }]) => ({
-      scheduler,
-      queueWaits: stats.takeIntervalQueueWaits(),
-      rejections: stats.rejectionTotals(),
-    }));
+  return backpressureRegistry.takeIntervalStatsReports();
 }

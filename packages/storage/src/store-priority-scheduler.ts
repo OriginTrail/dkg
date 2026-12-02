@@ -30,7 +30,7 @@ import {
   type StoreSchedulerPriority,
   type StoreSchedulerTimeoutDiagnostic,
 } from './store-scheduler-timeout-diagnostics.js';
-import { StoreSchedulerStats, metricOperation, registerStoreSchedulerStats } from './store-scheduler-stats.js';
+import { StoreSchedulerStats, metricOperation } from './store-scheduler-stats.js';
 
 const defaultStoreWorkPriority = new AsyncLocalStorage<StoreWorkPriority>();
 
@@ -354,12 +354,7 @@ export function storeWorkPriorityRank(priority: StoreWorkPriority): number {
 }
 
 export class StorePriorityScheduler extends ObservableScheduler {
-  private readonly queues: Record<StoreWorkPriority, Array<QueueEntry<unknown>>> = {
-    ack: [],
-    health: [],
-    normal: [],
-    background: [],
-  };
+  private readonly queues: Record<StoreWorkPriority, Array<QueueEntry<unknown>>>;
 
   private ackInflight = 0;
   private healthInflight = 0;
@@ -416,7 +411,10 @@ export class StorePriorityScheduler extends ObservableScheduler {
         'DKG_STORE_QUEUE_WAIT_TIMEOUT_MS',
         DEFAULT_STORE_QUEUE_WAIT_TIMEOUT_MS,
       );
+    const queues: Record<StoreWorkPriority, Array<QueueEntry<unknown>>> = { ack: [], health: [], normal: [], background: [] };
+    const stats = new StoreSchedulerStats(options.controlId === undefined ? Object.keys(queues) : ['control']);
     super({
+      intervalStats: stats,
       scheduler: options.controlId ?? 'store',
       now: resolvedNow,
       thresholds: {
@@ -425,7 +423,8 @@ export class StorePriorityScheduler extends ObservableScheduler {
       },
     });
     this.controlId = options.controlId;
-    this.stats = new StoreSchedulerStats(this.controlId === undefined ? Object.keys(this.queues) : ['control']);
+    this.queues = queues;
+    this.stats = stats;
     this.maxConcurrent = options.maxConcurrent ?? resolveMaxConcurrentFromEnv();
     const requestedAckReservedSlots = options.ackReservedSlots
       ?? parsePositiveIntegerEnv('DKG_STORE_ACK_RESERVED_SLOTS', DEFAULT_ACK_RESERVED_SLOTS);
@@ -547,11 +546,11 @@ export class StorePriorityScheduler extends ObservableScheduler {
         operation,
         metadata,
       );
-      this.pressureReject(
+      const family = this.pressureReject(
         { lane, operation },
         error.reason,
       );
-      this.observeRejection(error);
+      this.observeRejection(error, family);
       throw error;
     }
     return new Promise<T>((resolve, reject) => {
@@ -577,7 +576,6 @@ export class StorePriorityScheduler extends ObservableScheduler {
           this.cleanupQueuedEntry(entry as QueueEntry<unknown>);
           timing?.finish('aborted');
           this.pressureCancelQueued(entry.pressureTicket, 'aborted');
-          this.stats.recordQueueWait(entry.lane, this.now() - entry.queuedAt);
           const reason = signal?.reason;
           reject(reason instanceof Error ? reason : new Error(String(reason ?? 'aborted')));
           this.observeDepths();
@@ -602,8 +600,8 @@ export class StorePriorityScheduler extends ObservableScheduler {
           () => activeStoreAdmissionsSnapshot(this.activeAdmissions, this.now()),
         );
         timing?.finish('queue_wait_timeout');
-        this.pressureRejectQueued(entry.pressureTicket, error.reason);
-        this.observeRejection(error, this.now() - entry.queuedAt);
+        const family = this.pressureRejectQueued(entry.pressureTicket, error.reason);
+        this.observeRejection(error, family);
         reject(error);
         this.observeDepths();
         this.drain();
@@ -746,7 +744,6 @@ export class StorePriorityScheduler extends ObservableScheduler {
       priority: entry.lane,
       operation: metricOperation(entry.operation),
     });
-    this.stats.recordQueueWait(entry.lane, waitMs);
     if (entry.priority !== 'ack') return;
     getMetrics().storageAckQueueWaitMs.record(waitMs, {
       operation: metricOperation(entry.operation),
@@ -767,11 +764,11 @@ export class StorePriorityScheduler extends ObservableScheduler {
     });
   }
 
-  private observeRejection(error: StoreSchedulerBusyError, waitMs?: number): void {
+  private observeRejection(error: StoreSchedulerBusyError, family?: string): void {
     getMetrics().storeSchedulerRejectionsTotal.add(1, {
       priority: error.priority,
       reason: error.reason,
-      operation_family: this.stats.recordRejection(error.priority, error.operation, error.reason, waitMs),
+      operation_family: family ?? 'other',
     });
   }
 
@@ -791,7 +788,6 @@ export const externalStorePriorityScheduler = new StorePriorityScheduler({
   timeoutDiagnosticSink: storeTimeoutDiagnosticSink,
 });
 backpressureRegistry.register(externalStorePriorityScheduler);
-registerStoreSchedulerStats(externalStorePriorityScheduler);
 
 export function getExternalStorePrioritySchedulerSnapshot(): StorePrioritySchedulerSnapshot {
   return externalStorePriorityScheduler.snapshot;
