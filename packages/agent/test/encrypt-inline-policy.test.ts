@@ -1727,6 +1727,7 @@ describe('curated inline context per publish attempt', () => {
       ),
       resolveWorkspaceAgentRecipientsForCurrentAuthority: vi.fn(async () => ({ requiresEncryption: true, recipients: host.recipients })),
       writeLocks: new Map(),
+      acquireWorkspaceSenderKeyEpoch: DKGAgent.prototype.acquireWorkspaceSenderKeyEpoch,
       swmSenderKeySendStates: new Map(), prunePendingSenderKeysForEpochRotation: () => 0,
       saveSwmSenderKeyState: async () => undefined,
       // Each epoch has its own key bytes, so a test can tell which one a resolution returned.

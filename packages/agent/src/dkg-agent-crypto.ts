@@ -7,12 +7,13 @@
  * 1:1 move; methods take `this: DKGAgent` so cross-calls resolve against the
  * composed class.
  */
+import { acquireSwmSenderKeyEpoch, type SwmSenderKeyEpochRequest } from './swm-sender-key-epoch-setup.js';
 import { collectProjectedDelegatees } from './internal/workspace-projected-delegatees.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { hasVerifiedEncryptionCustody } from './encryption-key-enrollment.js';
 import { PROTOCOL_SWM_SENDER_KEY, encodeGossipEnvelope, computeGossipSigningPayload, GOSSIP_ENVELOPE_VERSION, GOSSIP_TYPE_WORKSPACE_PUBLISH, redactLogEntry, createOperationContext, logKaLifecycleEvent, WORKSPACE_AGENT_ENCRYPTION_KEY_ALGORITHM_X25519, WORKSPACE_RECIPIENT_ENCRYPTION_KEY_PURPOSE, decodeWorkspaceEncryptionKey, SWM_SENDER_KEY_PACKAGE_ACK_TYPE, SWM_SENDER_KEY_PACKAGE_ACK_RETRYABLE_REASON_CODES, SWM_SENDER_KEY_PACKAGE_VERSION, computeSwmSenderKeyPackageAAD, decodeWorkspacePublishRequest, decodeSwmSenderKeyPackage, decodeSwmSenderKeyPackageAck, decryptSwmSenderKeyMessage, decryptSwmSenderKeyPackage, encodeSwmSenderKeyMessage, encodeSwmSenderKeyPackage, encodeSwmSenderKeyPackageAck, encryptSwmSenderKeyMessage, encryptSwmSenderKeyPackage, generateEd25519Keypair, generateSwmSenderChainKey, generateSwmSenderEpochId, ratchetSwmSenderChainKey, uint64ForProto, SWM_SENDER_KEY_SKIPPED_MESSAGE_CACHE_LIMIT, type OperationContext, type SwmSenderKeyMessageMsg, type SwmSenderKeyPackageAckReasonCode, type SwmSenderKeyPackageMsg, type WorkspaceRecipientEncryptionKey, tryCanonicalPeerIdString } from '@origintrail-official/dkg-core';
 import { createRpcTimeoutError, withRpcRequestContext, type ChainAdapter } from '@origintrail-official/dkg-chain';
-import { withKeyedLocks, resolveWorkspaceAgentRecipients, isWorkspaceAgentEncryptionKeyMissingError, WorkspaceAgentEncryptionKeyMissingError, type WorkspaceAgentRecipient, type WorkspaceAgentRecipientResolution, type WorkspaceAgentRecipientResolverInput, type WorkspaceSenderKeyEncryptInput } from '@origintrail-official/dkg-publisher';
+import { resolveWorkspaceAgentRecipients, isWorkspaceAgentEncryptionKeyMissingError, WorkspaceAgentEncryptionKeyMissingError, type WorkspaceAgentRecipient, type WorkspaceAgentRecipientResolution, type WorkspaceAgentRecipientResolverInput, type WorkspaceSenderKeyEncryptInput } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { resolveActivePublicContextGraphChainProof as resolveStrictActivePublicChainProof, type ActivePublicContextGraphChainProof } from './active-public-context-graph-chain-proof.js';
 import { resolveContextGraphAgentGateAuthorityDecision } from './internal/context-graph-authority/context-graph-agent-gate-authority.js';
@@ -46,7 +47,7 @@ import { SWM_RECIPIENT_KEY_FETCH_WAIT_MS, TIMEOUT_SENTINEL, CHAIN_POLICY_READ_TI
 import { chainAuthorityReadBudgetsOf } from './chain-authority-read-budgets.js';
 import { isBoundedOperationTimeoutError, runBoundedOperation } from './bounded-operation.js';
 import { StaleSenderKeyTargetError, SwmSenderKeySetupRejectionError, type LocalSwmSenderKeySendState, type LocalSwmSenderKeyReceiveState, type PendingSenderKeyEntry } from './dkg-agent-types.js';
-import { swmSenderKeyRecipientHashes, swmSenderKeySetupLockKey, computeSwmSenderKeyRecipientRouteHash, swmSenderStateKey, swmReceiverStateKey, serializeSwmSenderSendState, serializeSwmSenderReceiveState, serializePendingSenderKeyEntry, deserializeSwmSenderSendState, deserializeSwmSenderReceiveState, deserializePendingSenderKeyEntry } from './dkg-agent-swm-state.js';
+import { swmSenderKeyRecipientHashes, computeSwmSenderKeyRecipientRouteHash, swmSenderStateKey, swmReceiverStateKey, serializeSwmSenderSendState, serializeSwmSenderReceiveState, serializePendingSenderKeyEntry, deserializeSwmSenderSendState, deserializeSwmSenderReceiveState, deserializePendingSenderKeyEntry } from './dkg-agent-swm-state.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
 
@@ -1703,47 +1704,9 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
     const { membershipHash, recipientRouteHash } = swmSenderKeyRecipientHashes({
       contextGraphId: input.contextGraphId, subGraphName: input.subGraphName, recipients: resolution.recipients,
     });
-    const stateKey = swmSenderStateKey(input.contextGraphId, input.subGraphName, senderAddress);
-    const state = await withKeyedLocks(this.writeLocks, [swmSenderKeySetupLockKey(stateKey)], async () => {
-      let state = this.swmSenderKeySendStates.get(stateKey);
-      if (
-        !state
-        || state.membershipHash !== membershipHash
-        || state.recipientRouteHash !== recipientRouteHash
-        || state.chainKeyMatchesIndex !== true
-      ) {
-        const pruned = this.prunePendingSenderKeysForEpochRotation({
-          contextGraphId: input.contextGraphId,
-          subGraphName: input.subGraphName,
-          senderAgentAddress: senderAddress,
-        });
-        if (pruned > 0) {
-          this.log.warn(
-            ctx,
-            `SWM sender-key epoch rotation pruned ${pruned} stale pending setup package(s) ` +
-            `for context graph "${input.contextGraphId}${input.subGraphName ? `/${input.subGraphName}` : ''}" sender ${senderAddress}`,
-          );
-          await this.saveSwmSenderKeyState();
-        }
-        state = await this.createAndDistributeSwmSenderKeyEpoch({
-          contextGraphId: input.contextGraphId,
-          subGraphName: input.subGraphName,
-          sender,
-          recipients: resolution.recipients,
-          membershipHash,
-          ctx,
-        });
-        this.swmSenderKeySendStates.set(stateKey, state);
-        await this.saveSwmSenderKeyState();
-      } else {
-        await this.drainPendingSenderKeyForRecipients(resolution.recipients, ctx, {
-          contextGraphId: input.contextGraphId,
-          subGraphName: input.subGraphName,
-          senderAgentAddress: state.senderAgentAddress,
-          epochId: state.epochId,
-        });
-      }
-      return state;
+    const state = await this.acquireWorkspaceSenderKeyEpoch({
+      contextGraphId: input.contextGraphId, subGraphName: input.subGraphName,
+      sender, recipients: resolution.recipients, membershipHash, recipientRouteHash, ctx, purpose: 'share',
     });
 
     // Shares into one graph overlap. Each takes its key and index here, before the next
@@ -1773,6 +1736,16 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
       `ciphertextBytes=${encrypted.message.ciphertext.length}`,
     );
     return encodeSwmSenderKeyMessage(encrypted.message);
+  }
+
+  async acquireWorkspaceSenderKeyEpoch(this: DKGAgent, input: SwmSenderKeyEpochRequest): Promise<LocalSwmSenderKeySendState> {
+    return acquireSwmSenderKeyEpoch({
+      locks: this.writeLocks, states: this.swmSenderKeySendStates, log: this.log,
+      prune: scope => this.prunePendingSenderKeysForEpochRotation(scope),
+      create: request => this.createAndDistributeSwmSenderKeyEpoch(request),
+      save: () => this.saveSwmSenderKeyState(),
+      drain: (recipients, ctx, scope) => this.drainPendingSenderKeyForRecipients(recipients, ctx, scope),
+    }, input);
   }
 
   async createAndDistributeSwmSenderKeyEpoch(this: DKGAgent, input: {

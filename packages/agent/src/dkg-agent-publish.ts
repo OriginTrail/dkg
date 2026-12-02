@@ -6,7 +6,7 @@ import { ConfirmedCatalogObligationErrorV1, type ConfirmedCatalogObligationInput
 // SPDX-License-Identifier: Apache-2.0
 import { repairPublishedDescriptor, type PublishedDescriptorRepairInput } from './published-descriptor-repair.js';
 import { incompleteNamedKaLifecycleOwner } from './incomplete-named-ka-lifecycle.js';
-import { withKeyedLocks, tryWithKeyedLocks, assertionLifecycleWriteLockKey, type PromoteExecutionAuthority } from '@origintrail-official/dkg-publisher';
+import { tryWithKeyedLocks, assertionLifecycleWriteLockKey, type PromoteExecutionAuthority } from '@origintrail-official/dkg-publisher';
 
 import { createPromoteRetryableFailure, rejectUserAuthoredProtocolMetadata } from '@origintrail-official/dkg-publisher';
 import { isTransientInventorySignerFailure } from './internal/promote/share-inventory-signing-capability.js';
@@ -484,8 +484,7 @@ import {
 } from './dkg-agent-helpers.js';
 import { reconcileAndAllocateKaNumber, readMaxKaNumberWithRetry, isTransientChainError } from './allocator.js';
 import {
-  swmSenderKeyRecipientHashes, swmSenderKeySetupLockKey, computeSwmSenderKeyRecipientRouteHash,
-  swmSenderStateKey,
+  swmSenderKeyRecipientHashes, computeSwmSenderKeyRecipientRouteHash,
   swmReceiverStateKey,
   serializeSwmSenderSendState,
   serializeSwmSenderReceiveState,
@@ -4242,56 +4241,9 @@ export class PublishMethods extends DKGAgentBase {
     const { membershipHash, recipientRouteHash } = swmSenderKeyRecipientHashes({
       contextGraphId, subGraphName, recipients: resolution.recipients,
     });
-    const stateKey = swmSenderStateKey(contextGraphId, subGraphName, senderAddress);
-    const state = await withKeyedLocks(this.writeLocks, [swmSenderKeySetupLockKey(stateKey)], async () => {
-      let state = this.swmSenderKeySendStates.get(stateKey);
-      if (
-        !state
-        || state.membershipHash !== membershipHash
-        || state.recipientRouteHash !== recipientRouteHash
-      ) {
-        const reason = !state
-          ? 'no persisted state'
-          : state.membershipHash !== membershipHash
-            ? `membership changed (was=${state.membershipHash} now=${membershipHash})`
-            : `recipient routes changed (was=${state.recipientRouteHash ?? 'legacy-untracked'} now=${recipientRouteHash})`;
-        this.log.info(
-          ctx,
-          `${logPrefix}: bootstrapping/rotating swm-sender-key epoch for curated CG ${contextGraphId} ` +
-          `(sender=${senderAddress}, recipients=${resolution.recipients.length}, reason=${reason})`,
-        );
-        const pruned = this.prunePendingSenderKeysForEpochRotation({
-          contextGraphId,
-          subGraphName,
-          senderAgentAddress: senderAddress,
-        });
-        if (pruned > 0) {
-          this.log.warn(
-            ctx,
-            `${logPrefix}: pruned ${pruned} stale pending SWM sender-key setup package(s) ` +
-            `for curated CG ${contextGraphId}${subGraphName ? `/${subGraphName}` : ''} sender ${senderAddress}`,
-          );
-          await this.saveSwmSenderKeyState();
-        }
-        state = await this.createAndDistributeSwmSenderKeyEpoch({
-          contextGraphId,
-          subGraphName,
-          sender,
-          recipients: resolution.recipients,
-          membershipHash,
-          ctx,
-        });
-        this.swmSenderKeySendStates.set(stateKey, state);
-        await this.saveSwmSenderKeyState();
-      } else {
-        await this.drainPendingSenderKeyForRecipients(resolution.recipients, ctx, {
-          contextGraphId,
-          subGraphName,
-          senderAgentAddress: state.senderAgentAddress,
-          epochId: state.epochId,
-        });
-      }
-      return state;
+    const state = await this.acquireWorkspaceSenderKeyEpoch({
+      contextGraphId, subGraphName, sender, recipients: resolution.recipients,
+      membershipHash, recipientRouteHash, ctx, purpose: 'publication', logPrefix,
     });
 
     // Distribution and the pending drain wait on peers. A member removed or a route

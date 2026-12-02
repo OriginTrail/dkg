@@ -31,11 +31,6 @@ export function swmSenderStateKey(contextGraphId: string, subGraphName: string |
   return `${contextGraphId}\0${subGraphName ?? ''}\0${senderAgentAddress.toLowerCase()}`;
 }
 
-/** Both private publish paths serialize epoch setup under the same graph/sub-graph/sender key. */
-export function swmSenderKeySetupLockKey(stateKey: string): string {
-  return `swm-sender-key-setup\0${stateKey}`;
-}
-
 export function swmSenderKeyRecipientHashes(input: Parameters<typeof computeSwmSenderKeyRecipientRouteHash>[0]): {
   membershipHash: string; recipientRouteHash: string;
 } {
