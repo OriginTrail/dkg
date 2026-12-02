@@ -105,7 +105,7 @@ describe('finalized authority on the SWM host/sync and share paths', () => {
     const contextGraphId = 'finalized-swm-sync';
     const chain = new MockChainAdapter();
     agent = await DKGAgent.create({ name: 'FinalizedSwmSyncGate', chainAdapter: chain });
-    vi.spyOn(agent, 'resolveAcceptedRfc64SharedMemoryAuthorityV1').mockReturnValue(undefined);
+    vi.spyOn(agent, 'resolveAcceptedRfc64SharedMemoryAuthorityV1').mockReturnValue('legacy');
     vi.spyOn(agent, 'resolveMetadataConfirmation').mockResolvedValue({ outcome: 'confirmed' });
     vi.spyOn(agent, 'resolveContextGraphRegistrationBinding')
       .mockResolvedValue(registeredBinding(7n));
@@ -137,7 +137,7 @@ describe('finalized authority on the SWM host/sync and share paths', () => {
     const contextGraphId = 'finalized-swm-sync-fallback';
     const chain = new MockChainAdapter();
     agent = await DKGAgent.create({ name: 'FinalizedSwmSyncFallback', chainAdapter: chain });
-    vi.spyOn(agent, 'resolveAcceptedRfc64SharedMemoryAuthorityV1').mockReturnValue(undefined);
+    vi.spyOn(agent, 'resolveAcceptedRfc64SharedMemoryAuthorityV1').mockReturnValue('legacy');
     vi.spyOn(agent, 'resolveMetadataConfirmation').mockResolvedValue({ outcome: 'confirmed' });
     vi.spyOn(agent, 'resolveContextGraphRegistrationBinding')
       .mockResolvedValue(registeredBinding(7n));
@@ -388,7 +388,7 @@ describe('finalized authority on the SWM host/sync and share paths', () => {
     const REMAINING_MEMBER = '0x0000000000000000000000000000000000000002';
     const chain = new MockChainAdapter();
     agent = await DKGAgent.create({ name: 'FinalizedStaleRosterGates', chainAdapter: chain });
-    vi.spyOn(agent, 'resolveAcceptedRfc64SharedMemoryAuthorityV1').mockReturnValue(undefined);
+    vi.spyOn(agent, 'resolveAcceptedRfc64SharedMemoryAuthorityV1').mockReturnValue('legacy');
     vi.spyOn(agent, 'resolveMetadataConfirmation').mockResolvedValue({ outcome: 'confirmed' });
     vi.spyOn(agent, 'resolveContextGraphRegistrationBinding')
       .mockResolvedValue(registeredBinding(14n));

@@ -132,6 +132,7 @@ async function fixture() {
   let inbox!: (request: any, peer: string) => Promise<any>;
   const allowed = (address?: string) => [owner, foreignExecutor, author, member].includes(address ?? '');
   const agent: any = {
+    assertSharedMemoryQueryReadinessV1: DKGAgent.prototype.assertSharedMemoryQueryReadinessV1,
     peerId: 'peer-runner', log: { info: vi.fn() }, store, queryEngine: engine,
     registerSkill: (_skill: string, handler: typeof inbox) => { inbox = handler; },
     listLocalAgents: () => [executor, foreignExecutor].map((agentAddress) => ({ agentAddress })),
