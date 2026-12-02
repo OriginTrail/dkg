@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { waitForRfc64ScheduledResponsibilityDelayV1 } from './rfc64/abort-v1.js';
 
 /** Bounded background repair; explicit bootstrap calls keep their one-pass result. */
 const RETRY_DELAYS_MS = [30_000, 60_000, 120_000, 240_000, 480_000] as const;
@@ -23,31 +24,27 @@ export function scheduleRfc64MetadataBootstrapRetry(
   if (!running) owners.set(owner, running = new Map());
   if (running.has(contextGraphId)) return;
   const controller = new AbortController();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let attempt = 0;
   const finish = () => {
-    clearTimeout(timer);
     options.stopSignal.removeEventListener('abort', finish);
     if (running.get(contextGraphId) === finish) running.delete(contextGraphId);
     controller.abort(new Error('metadata bootstrap retry retired'));
   };
-  const arm = () => {
-    if (controller.signal.aborted || !options.isLive() || attempt === RETRY_DELAYS_MS.length) {
-      finish(); return;
-    }
-    timer = setTimeout(() => { void retry(); }, RETRY_DELAYS_MS[attempt++]);
-    timer.unref?.();
-  };
-  const retry = async () => {
-    if (controller.signal.aborted || !options.isLive()) { finish(); return; }
-    try {
-      if (!await options.run(controller.signal)) { finish(); return; }
-    } catch (error) {
-      if (!controller.signal.aborted) options.onError(error);
-    }
-    arm();
-  };
   running.set(contextGraphId, finish);
   options.stopSignal.addEventListener('abort', finish, { once: true });
-  arm();
+  void (async () => {
+    try {
+      for (const delayMs of RETRY_DELAYS_MS) {
+        if (controller.signal.aborted || !options.isLive()) return;
+        await waitForRfc64ScheduledResponsibilityDelayV1(controller.signal, delayMs);
+        if (!options.isLive()) return;
+        try {
+          if (!await options.run(controller.signal)) return;
+        } catch (error) {
+          if (!controller.signal.aborted) options.onError(error);
+        }
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) options.onError(error);
+    } finally { finish(); }
+  })();
 }

@@ -60,7 +60,7 @@ import {
   repairChainAttestedPublicMetaProjection,
   type ChainAttestedPublicMetaRepairResult,
 } from './context-graph-public-meta-repair.js';
-import { runCuratorMetaRefreshFromPeer } from './curator-meta-refresh.js';
+import { curatorMetaRefreshCoolingDown, runCuratorMetaRefreshFromPeer } from './curator-meta-refresh.js';
 import { rfc64UnregisteredAuthorityOwnerV1 } from
   './rfc64/unregistered-authority-transport-v1.js';
 
@@ -251,17 +251,19 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
     // same candidate policy the seed fetch uses, scoped to this graph.
     const peerIds = this.resolveRfc64UnregisteredAuthoritySeedPeersV1({ contextGraphId });
     if (peerIds.length === 0) return 'no-connected-peers';
+    if (curatorMetaRefreshCoolingDown(this, contextGraphId, force)) return 'not-found';
 
     for (const peerId of peerIds) {
       signal?.throwIfAborted();
-      // Explicit activation bypasses the auth-probe cooldown; background
-      // retries respect it. `requirePublicDefinition`
+      // Admit the whole bounded fan-out through the graph cooldown once above.
+      // A miss from one peer must not suppress the remaining peers in this pass.
+      // `requirePublicDefinition`
       // rejects any private snapshot outright. `ignoreRegistrationBinding`
       // strips the peer's chain-registration claims and its member list, and
       // skips the subscription binding: an arbitrary connected peer is neither
       // chain truth nor the curator.
       const refreshed = await runCuratorMetaRefreshFromPeer(this, contextGraphId, peerId, {
-        force,
+        force: true,
         requirePublicDefinition: true,
         ignoreRegistrationBinding: true,
         expectedCuratorAddress,

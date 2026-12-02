@@ -956,12 +956,12 @@ function scheduleCuratorMetaRefresh(
   });
 }
 
-function curatorMetaRefreshCoolingDown(
-  agent: CuratorMetaRefreshAgent,
+export function curatorMetaRefreshCoolingDown(
+  agent: object,
   contextGraphId: string,
   force: boolean | undefined,
 ): boolean {
-  const lastRefresh = agent.metaRefreshTimestamps.get(contextGraphId) ?? 0;
+  const lastRefresh = (agent as CuratorMetaRefreshAgent).metaRefreshTimestamps.get(contextGraphId) ?? 0;
   return !force && Date.now() - lastRefresh < META_REFRESH_COOLDOWN_MS;
 }
 
