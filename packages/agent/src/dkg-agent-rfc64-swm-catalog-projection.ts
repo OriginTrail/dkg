@@ -556,12 +556,20 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
         authorAddress: params.authorAddress,
         snapshot,
         ...(params.signal === undefined ? {} : { signal: params.signal }),
-        removeRow: async (row) => (await this.removeRfc64SwmAuthorInventoryRowV1({
-          contextGraphId: params.contextGraphId,
-          scope,
-          expectedRow: { assertionVersion: row.assertionVersion, kaUal: row.kaUal, sealDigest: row.sealDigest },
-          ...(params.signal === undefined ? {} : { signal: params.signal }),
-        })).status,
+        removeRow: async (row) => {
+          const result = await this.removeRfc64SwmAuthorInventoryRowV1({
+            contextGraphId: params.contextGraphId,
+            scope,
+            expectedRow: { assertionVersion: row.assertionVersion, kaUal: row.kaUal, sealDigest: row.sealDigest },
+            ...(params.signal === undefined ? {} : { signal: params.signal }),
+          });
+          switch (result.status) {
+            case 'applied': return 'removed';
+            case 'absent': return 'missing';
+            case 'failed': return 'failed';
+            default: throw new Error(`Unexpected inventory removal status: ${result.status}`);
+          }
+        },
       });
       if (healed > 0) {
         this.log.info(ctx, `RFC-64 SWM inventory of ${params.authorAddress} in ${params.contextGraphId}: `

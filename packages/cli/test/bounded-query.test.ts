@@ -31,8 +31,8 @@ function context(agent: Pick<DKGAgent, 'query'> | Record<string, unknown>, paylo
       sparql: 'SELECT ?s WHERE { ?s <urn:p> ?o }', ...payload })),
   });
   const res = Object.assign(new EventEmitter(), {
-    destroyed: false, writableEnded: false, statusCode: 0, body: '',
-    writeHead(status: number) { this.statusCode = status; return this; },
+    destroyed: false, writableEnded: false, statusCode: 0, body: '', headers: {} as Record<string, unknown>,
+    writeHead(status: number, headers?: Record<string, unknown>) { this.statusCode = status; this.headers = headers ?? {}; return this; },
     end(body = '') { this.body = body; this.writableEnded = true; return this; },
   });
   return { ctx: { req, res, agent, path: '/api/query/bounded',
@@ -348,7 +348,7 @@ it('bounds stalled shared-memory metadata admission and prevents a late caller q
   const agent = composedAgent({
     queryEngine: { query: callerQuery }, log: { info() {} },
     resolveContextGraphReadAuthority: async () => ({ outcome: 'allowed', grantScope: 'public', source: 'registered-chain', reason: 'public' }),
-    resolveAcceptedRfc64SharedMemoryAuthorityV1: () => undefined,
+    resolveAcceptedRfc64SharedMemoryAuthorityV1: () => 'legacy',
     store: { query: metadata }, chain: {}, peerId: 'fixture',
     localApprovedAgentByCG: new Map(), subscribedContextGraphs: new Map(),
     isPrivateContextGraph: async () => false,
@@ -390,7 +390,7 @@ it.each(['unavailable', 'nonmember'] as const)('distinguishes legacy shared-memo
   const execute = vi.fn(async () => ({ bindings: [] }));
   const agent = composedAgent({ queryEngine: { query: execute }, log: { info() {} }, peerId: 'fixture',
     resolveContextGraphReadAuthority: async () => ({ outcome: 'allowed', grantScope: 'caller', source: 'registered-chain', reason: 'private-roster' }),
-    resolveAcceptedRfc64SharedMemoryAuthorityV1: () => false,
+    resolveAcceptedRfc64SharedMemoryAuthorityV1: () => 'denied',
     rfc64PrivateRootLegacyLaneAuthorityIdV1: () => 'test', listLocalAgents: () => [{ agentAddress: member }],
     getCgMeta: async () => meta,
     getOwnCgMetaFacts: async () => {
@@ -420,7 +420,7 @@ it('propagates metadata confirmation outages for both legacy and bounded shared-
   const execute = vi.fn();
   const agent = composedAgent({ queryEngine: { query: execute }, log: { info() {} }, peerId: 'fixture',
     resolveContextGraphReadAuthority: async () => ({ outcome: 'allowed', source: 'system', reason: 'fixture' }),
-    resolveAcceptedRfc64SharedMemoryAuthorityV1: () => undefined,
+    resolveAcceptedRfc64SharedMemoryAuthorityV1: () => 'legacy',
     resolveMetadataConfirmation: async () => { throw failure; },
     subscribedContextGraphs: new Map(),
   });
@@ -563,7 +563,7 @@ it.each(['unknown', 'thrown', 'ontology'] as const)('preserves metadata chain-pr
   const execute = vi.fn(async () => ({ bindings: [] }));
   const agent = composedAgent({ queryEngine: { query: execute }, log: { info() {} }, peerId: 'fixture',
     resolveContextGraphReadAuthority: async () => ({ outcome: 'allowed', grantScope: 'public', source: 'registered-chain', reason: 'fixture' }),
-    resolveAcceptedRfc64SharedMemoryAuthorityV1: () => undefined,
+    resolveAcceptedRfc64SharedMemoryAuthorityV1: () => 'legacy',
     resolveActivePublicContextGraphChainProof: async () => {
       if (proof === 'thrown') throw new Error('RPC unavailable');
       return { state: 'unknown', reason: 'rpc-failure' };
@@ -686,4 +686,30 @@ it('accepts the Hub-rotation authority probe through the real bounded-query rout
   await observeAuthorityTargets(targets, request, { durationMs: 0 });
   expect(query).toHaveBeenCalledTimes(2);
   expect(query).toHaveBeenCalledWith(expect.stringContaining('FILTER(false)'), expect.objectContaining({ accessDenied: 'error' }));
+});
+
+it('returns a retryable 503 while a locally created graph restores its SWM authority', async () => {
+  const member = '0x1111111111111111111111111111111111111111';
+  const execute = vi.fn(async () => ({ bindings: [{ s: 'urn:restored' }] }));
+  let accepted = false;
+  const agent = composedAgent({
+    queryEngine: { query: execute }, localAgents: new Map([[member, {}]]),
+    localContextGraphProvenance: { hasLocalCreate: () => true },
+    resolveContextGraphReadAuthority: async () => ({ outcome: 'allowed', grantScope: 'caller', source: 'registered-chain', reason: 'private-roster' }),
+    resolveAcceptedRfc64SharedMemoryAuthorityV1: () => accepted ? 'allowed' : 'pending',
+    rfc64CatalogAuthorityRefreshFailureReasonV1: () => null,
+    resolvePrivateRootSwmLegacyLaneV1: async () => ({ outcome: 'denied' }),
+  });
+  const read = context(agent, { view: 'shared-working-memory' }, member);
+  await handleBoundedQueryRoutes(read.ctx);
+  expect(read.res.statusCode).toBe(503);
+  expect(read.res.headers['Retry-After']).toBe('3');
+  expect(JSON.parse(read.res.body)).toMatchObject({ code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', retryable: true });
+  expect(JSON.parse(read.res.body)).not.toHaveProperty('result');
+  expect(execute).not.toHaveBeenCalled();
+  accepted = true;
+  const retry = context(agent, { view: 'shared-working-memory' }, member);
+  await handleBoundedQueryRoutes(retry.ctx);
+  expect(retry.res.statusCode).toBe(200);
+  expect(execute).toHaveBeenCalledOnce();
 });
