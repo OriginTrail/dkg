@@ -51,6 +51,7 @@ function publishingAgent(reads: Array<() => Resolution>) {
     getLocalSigningAgentForAddress: vi.fn((agentAddress: string) => ({ agentAddress })),
     resolveWorkspaceAgentRecipientsForCurrentAuthority: resolveRecipients,
     swmSenderKeySendStates: new Map(),
+    writeLocks: new Map(),
     prunePendingSenderKeysForEpochRotation: () => 0,
     saveSwmSenderKeyState: vi.fn(async () => undefined),
     drainPendingSenderKeyForRecipients: vi.fn(async () => 0),

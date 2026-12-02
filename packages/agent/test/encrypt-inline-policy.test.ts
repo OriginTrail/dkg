@@ -1726,6 +1726,7 @@ describe('curated inline context per publish attempt', () => {
         address === sender.address ? { agentAddress: sender.address, privateKey: sender.privateKey } : undefined
       ),
       resolveWorkspaceAgentRecipientsForCurrentAuthority: vi.fn(async () => ({ requiresEncryption: true, recipients: host.recipients })),
+      writeLocks: new Map(),
       swmSenderKeySendStates: new Map(), prunePendingSenderKeysForEpochRotation: () => 0,
       saveSwmSenderKeyState: async () => undefined,
       // Each epoch has its own key bytes, so a test can tell which one a resolution returned.
