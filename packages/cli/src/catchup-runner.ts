@@ -1,15 +1,14 @@
 import { Worker } from 'node:worker_threads';
+export { catchupPeerResponded, catchupPeerSucceeded } from '@origintrail-official/dkg-agent';
 import { readCatchupSharedMemoryRequest } from './catchup-shared-memory-request.js';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
   authoritativeSyncPeerId,
-  classifyDurableProgress,
   normalizeDurableSyncResult,
   normalizeSyncAdmissionSource,
   type DKGAgent,
   type CatchupPassDecisionReason,
-  type DurableProgressClassification,
   type DurableSyncDiagnostics,
   type DurableSyncResult,
   type SharedMemorySyncResult,
@@ -24,7 +23,7 @@ const DURABLE_CATCHUP_PHASE_HEADROOM_MS = 1_000;
 const MIN_DURABLE_CATCHUP_PHASE_BUDGET_MS = 1_000;
 const DURABLE_CATCHUP_SETTLEMENT_GRACE_MS = 30_000;
 
-import type { CatchupPhaseProgress, CatchupPlaneCompletionEvidence } from './catchup-proof.js';
+import type { CatchupPlaneCompletionEvidence } from './catchup-proof.js';
 import {
   SelectedLaneActivationWait,
   legacySharedMemoryLaneAllowed,
@@ -614,63 +613,6 @@ export function classifyDurableCatchupRequest(
         }
         : undefined,
   };
-}
-
-export function catchupPeerSucceeded(
-  durable: CatchupPhaseProgress | null | undefined,
-  shared: CatchupPhaseProgress | null | undefined,
-  peerDenied: boolean,
-  durableComplete?: boolean,
-  sharedCompletion?: {
-    progress: DurableProgressClassification;
-    /** This lane requires an explicit terminal boundary, not just clean I/O. */
-    terminalBoundaryRequired: boolean;
-  },
-): boolean {
-  const durableProgress = classifyDurableProgress(durable, { complete: durableComplete });
-  const sharedProgress = shared
-    ? sharedCompletion?.progress ?? classifyDurableProgress(shared)
-    : null;
-  if (
-    !catchupPeerResponded(durable, shared)
-    || peerDenied
-    || durableProgress.denied
-    || Boolean(sharedProgress?.denied)
-  ) return false;
-  if (durableProgress.deferredByBackpressure || sharedProgress?.deferredByBackpressure) return false;
-  const peerTransportFailed = durableProgress.transportFailed || Boolean(sharedProgress?.transportFailed);
-  if (peerTransportFailed) return false;
-  const peerPhaseFailed = durableProgress.phaseFailed || Boolean(sharedProgress?.phaseFailed);
-  if (peerPhaseFailed) return false;
-  if (durableProgress.integrityRejected || sharedProgress?.integrityRejected) return false;
-  if (sharedCompletion?.terminalBoundaryRequired
-    && !sharedCompletion.progress.completedWithoutFailure) return false;
-  const peerMadeProgress = durableProgress.madeReadinessProgress
-    || Boolean(sharedProgress?.madeReadinessProgress);
-  const peerMetadataOnly = !peerMadeProgress
-    && (durableProgress.hasMetadataEvidence || Boolean(sharedProgress?.hasMetadataEvidence));
-  const peerTimedOut = durableProgress.timedOut || Boolean(sharedProgress?.timedOut);
-  return !peerTimedOut && (peerMadeProgress || !peerMetadataOnly);
-}
-
-export function catchupPeerResponded(
-  durable: CatchupPhaseProgress | null | undefined,
-  shared: CatchupPhaseProgress | null | undefined,
-): boolean {
-  // A plane the walk deliberately skipped (already proven by an earlier peer)
-  // is absent, not silent: it must not be read as this peer having answered.
-  const phaseResponded = (phase: CatchupPhaseProgress | null | undefined): boolean => {
-    if (!phase) return false;
-    const progress = classifyDurableProgress(phase);
-    if (progress.transportFailed) return false;
-    if (!progress.deferredByBackpressure) return true;
-    return (phase.bytesReceived ?? 0) > 0
-      || (phase.completedPhases ?? 0) > 0
-      || (phase.emptyResponses ?? 0) > 0
-      || (phase.insertedMetaTriples ?? 0) > 0
-      || (phase.insertedDataTriples ?? phase.insertedTriples ?? 0) > 0;
-  };
-  return phaseResponded(durable) || phaseResponded(shared);
 }
 
 export interface CatchupRunner {

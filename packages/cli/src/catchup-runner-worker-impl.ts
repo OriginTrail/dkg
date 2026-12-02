@@ -1,6 +1,7 @@
 import { parentPort } from 'node:worker_threads';
 import {
   CATCHUP_MAX_CONCURRENT_PEER_SYNCS,
+  CatchupPeerStates,
   CATCHUP_STOP_ON_PROOF,
   SwmCatchupPassTracker,
   catchupPassNowMs,
@@ -37,7 +38,6 @@ import {
 } from './catchup-proof.js';
 import {
   catchupPeerResponded,
-  catchupPeerSucceeded,
   isCatchupPlaneNotAttempted,
   type CatchupJobResult,
   type CatchupLegacySharedMemoryFallback,
@@ -440,7 +440,7 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
 
   // Isolate per-peer failures: if one peer's sync steps throw, aggregate what we
   // can from the other peers instead of failing the entire subscribe/catch-up.
-  const reservedSharedMemoryPeers = new Set<string>();
+  const peerStates = new CatchupPeerStates();
   const syncPeer = async (peerId: string, pass: CatchupPassContext): Promise<PeerRound> => {
     // A graph-owner bridge peer is only the scheduler entry point. It is not
     // evidence that this peer is the metadata-resolved curator and therefore
@@ -502,9 +502,8 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
       const rpcRequest: CatchupSharedMemoryRequest = {
         peerId,
         contextGraphId: request.contextGraphId,
-        ...admission,
+        ...peerStates.forPeer(peerId).sharedMemoryAdmission(admission),
         selectedScheduling: policy.selectedSchedulingRequested,
-        reservedSlotOnly: admission.reservedSlotOnly ?? reservedSharedMemoryPeers.has(peerId),
       };
       return invoke<CatchupSharedMemoryRpcResult>('syncSharedMemory', rpcRequest)
         .then((result) => (isCatchupPlaneNotAttempted(result)
@@ -572,7 +571,7 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
       syncSharedMemory,
       allowReservedSharedMemoryAfterDurableDeferral: true,
     });
-    if ((round.durable?.deferredBackpressure ?? 0) > 0) reservedSharedMemoryPeers.add(peerId);
+    peerStates.forPeer(peerId).observeDurable(round.durable);
     return {
       peerId,
       fromDurableAuthority,
@@ -718,7 +717,7 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
     // completed with no timeout. Mirrors the inline
     // `syncContextGraphFromConnectedPeers` path so both runners report the
     // same shape.
-    if (!reservedSharedMemoryPeers.has(peerId) && catchupPeerSucceeded(
+    if (peerStates.forPeer(peerId).succeeded(
       durable,
       shared,
       peerDenied,
