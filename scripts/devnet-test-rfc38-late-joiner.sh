@@ -94,7 +94,6 @@ node_agent_token() {
   '
 }
 node_port()   { echo $((API_PORT_BASE + $1 - 1)); }
-node_pidfile(){ echo "$(node_dir "$1")/daemon.pid"; }
 node_log()    { echo "$(node_dir "$1")/daemon.log"; }
 
 api_call() {
@@ -180,32 +179,24 @@ wait_for_node_up() {
 
 kill_node() {
   local node="$1"
-  local pid
-  pid=$(cat "$(node_pidfile "$node")" 2>/dev/null || true)
-  [ -n "$pid" ] || return 0
-  kill "$pid" 2>/dev/null || true
-  # SIGTERM first; SIGKILL after 15s if the daemon hasn't drained.
-  for _ in $(seq 1 30); do
-    if ! kill -0 "$pid" 2>/dev/null; then
-      break
-    fi
-    sleep 0.5
-  done
-  if kill -0 "$pid" 2>/dev/null; then
-    log "  node $node not down after SIGTERM, sending SIGKILL"
-    kill -9 "$pid" 2>/dev/null || true
-  fi
-  wait_for_node_down "$node"
+  # Stop the detached supervisor and its worker together. Killing daemon.pid
+  # alone allows the supervisor to restart the worker during the write window.
+  # Mark restoration before stopping: a failed stop can still have stopped part
+  # of the process tree, and the EXIT trap must recover that node too.
   case "$node" in
     5) CURATOR_NEEDS_RESTART=1 ;;
     6) MEMBER_NEEDS_RESTART=1 ;;
   esac
+  if ! ( cd "$REPO_ROOT" && DEVNET_DIR="$DEVNET_DIR" ./scripts/devnet.sh stop-node "$node" >/dev/null 2>&1 ); then
+    fail "could not stop node $node through its supervisor; outage was not established"
+  fi
+  wait_for_node_down "$node"
 }
 
 restart_node() {
   local node="$1"
   # Startup output can include local auth material. Report only the outcome.
-  ( cd "$REPO_ROOT" && ./scripts/devnet.sh restart-node "$node" >/dev/null 2>&1 )
+  ( cd "$REPO_ROOT" && DEVNET_DIR="$DEVNET_DIR" ./scripts/devnet.sh restart-node "$node" >/dev/null 2>&1 )
   wait_for_node_up "$node"
   case "$node" in
     5) CURATOR_NEEDS_RESTART=0 ;;
@@ -743,10 +734,10 @@ log "✓ manually designated cores retained zero private ciphertext"
 kill_node "$CURATOR_NODE"
 restart_node "$MEMBER_NODE"
 N_D_PRE=$(query_member_count "$CG_D")
-[ "$N_D_PRE" = 1 ] || fail "member gained private history without an authorized peer: count=$N_D_PRE"
+[ "$N_D_PRE" = 1 ] || fail "member gained unexpected history during outage: count=$N_D_PRE; curator peer=$CURATOR_PEER; inspect serving-peer sync logs before attributing custody"
 CATCHUP_D_OFFLINE=$(api_call_agent "$MEMBER_NODE" POST /api/shared-memory/catchup "{\"contextGraphId\":\"$CG_D\"}")
 N_D_OFFLINE=$(query_member_count "$CG_D")
-[ "$N_D_OFFLINE" = 1 ] || fail "cores served private history while curator was offline: count=$N_D_OFFLINE"
+[ "$N_D_OFFLINE" = 1 ] || fail "member catch-up changed history while curator peer=$CURATOR_PEER was offline: count=$N_D_OFFLINE; inspect serving-peer sync logs before attributing custody"
 log "✓ offline member remained at 1 triple with curator unavailable"
 
 restart_node "$CURATOR_NODE"
@@ -763,7 +754,7 @@ for attempt in $(seq 1 6); do
   log "  curator catch-up retry $attempt/6; member has ${N_D_POST:-unknown}/6 triples"
 done
 [ "$N_D_POST" = 6 ] || fail "member did not recover all private history from curator: count=$N_D_POST"
-log "✓ SCENARIO D: member recovered all 6 triples from the authorized curator"
+log "✓ SCENARIO D: member recovered all 6 triples after authorized curator peer=$CURATOR_PEER returned"
 
 # ===========================================================================
 act "SCENARIO E: chain/beacon discovery retains no private ciphertext"
