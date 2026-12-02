@@ -32,7 +32,7 @@ describe('marketplace Overview', () => {
     expect(text(c, 'mkt-ov-next')).toContain('Funded: 5 TRAC from the buyer wallet');
     expect(text(c, 'mkt-ov-renews')).toContain('Each epoch until 670: 25 TRAC still to pay');
     const selling = text(c, 'mkt-ov-selling');
-    expect(selling).toContain('1 of 3 services listed');
+    expect(selling).toContain('4 of 5 services listed');
     expect(selling).toContain('≈ 0.5 TRAC estimated reward this epoch');
     expect(selling).toContain('4% of a 12.5 TRAC pool so far · operator fee 10%, about 0.05 TRAC');
     expect(selling).toContain('412 calls · 0.25 TRAC of receipts');

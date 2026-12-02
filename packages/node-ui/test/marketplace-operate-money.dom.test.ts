@@ -1,0 +1,155 @@
+// @vitest-environment happy-dom
+// Operate › Earnings, Landing and Wallets: how this node is paid (from served
+// to reward, the share in its two parts, who receives it), why receipts earn
+// only once landed in their epoch (with what the last landing came to), and
+// every wallet with its job.
+import React from 'react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { OperateView } from '../src/ui/marketplace/views/OperateView.js';
+import { useSubpages } from '../src/ui/marketplace/subpages.js';
+import { createFixtureNode, fixtureNodeFetch } from '../src/ui/marketplace/api/fixture-node.js';
+import { MISSING_COPY, byTestId, click, render, type, unmountAll, useNode, waitForText } from './helpers/marketplace-render.js';
+
+const operate = () => React.createElement(OperateView);
+const text = (c: HTMLElement, id: string) => byTestId(c, id)?.textContent ?? '';
+const on = (sub: 'earnings' | 'landing' | 'wallets') => useSubpages.setState({ operate: sub });
+
+/** The fixture node with its landing page's last landing as given, and Land now answering `land` when given. */
+function landingNode(lastLanding: unknown, land?: unknown): void {
+  const node = fixtureNodeFetch(createFixtureNode('active'));
+  vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (land !== undefined && String(input) === '/api/marketplace/seller/land') return new Response(JSON.stringify(land), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    const res = await node(input, init);
+    if (String(input) !== '/api/marketplace/seller/landing') return res;
+    return new Response(JSON.stringify({ ...(await res.json()), lastLanding }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  });
+}
+
+describe('marketplace Operate › Earnings', () => {
+  afterEach(async () => { await unmountAll(); useSubpages.setState({ operate: 'services' }); });
+
+  it('goes from served to reward in five steps, with the share as its two parts and who receives it', async () => {
+    useNode('active');
+    on('earnings');
+    const c = await render(operate());
+    await waitForText(c, 'How this node is paid: epoch 664');
+    const flow = text(c, 'mkt-earn-flow');
+    for (const step of ['Served0.25 TRAC412 calls answered', 'Landed0.23 TRAC360 receipts on chain', 'Counted0.2 TRACinside the buyers\' budgets', 'Share of the pool4.0%of 12.5 TRAC funded so far', 'Reward≈ 0.5 TRACgross, before the split']) {
+      expect(flow).toContain(step);
+    }
+    expect(text(c, 'mkt-earn-waiting')).toContain('52 receipts worth 0.0213 TRAC wait to land.');
+    const share = text(c, 'mkt-earn-share');
+    expect(share).toContain('By value landed5.0%');
+    expect(share).toContain('By value landed, weighted by stake3.0%');
+    expect(share).toContain('This node stakes 50,000 TRAC; the nodes that sold average 84,000');
+    expect(share).toContain('Share used for the reward4.0%');
+    expect(text(c, 'mkt-earn-split')).toContain('10.0%: about 0.05 TRAC to this node\'s operator');
+    expect(text(c, 'mkt-earn-split')).toContain('90.0%: about 0.45 TRAC, shared by stake');
+    expect(byTestId(c, 'mkt-earn-ended')?.querySelectorAll('tbody tr')).toHaveLength(3);
+    expect(text(c, 'mkt-earn-ended')).toContain('5.8%');
+    expect(text(c, 'mkt-earn-costs')).toContain('3 batches · 0.0012 ETH of gas from the operational wallet');
+    expect(c.textContent).not.toContain(MISSING_COPY);
+  });
+
+  it('lands what waits from the notice, simulated on the fixture node', async () => {
+    const node = useNode('active');
+    on('earnings');
+    const c = await render(operate());
+    await waitForText(c, 'wait to land');
+    await click(byTestId(c, 'mkt-earn-land'));
+    expect(node.writes.map((w) => `${w.method} ${w.path}`)).toEqual(['POST /api/marketplace/seller/land']);
+  });
+});
+
+describe('marketplace Operate › Landing', () => {
+  afterEach(async () => { await unmountAll(); useSubpages.setState({ operate: 'services' }); });
+
+  it('says what waits to land and by when, what landing depends on, and what would be lost on shutdown', async () => {
+    useNode('active');
+    on('landing');
+    const c = await render(operate());
+    await waitForText(c, '52 receipts wait to land');
+    expect(text(c, 'mkt-landing-proof')).toContain('Proved this epoch');
+    expect(text(c, 'mkt-landing-gas')).toContain('Operational wallet holds 0.042 ETH');
+    expect(text(c, 'mkt-landing-gas')).toContain('Enough for about 100 batches at this epoch\'s gas.');
+    expect(text(c, 'mkt-landing-flow')).toContain('Not counted22 refused on chain · 0 missed');
+    const batches = byTestId(c, 'mkt-landing-batches')!;
+    expect(batches.querySelectorAll('tbody tr')).toHaveLength(4);
+    expect(batches.querySelector('tr[data-reverted="true"]')?.textContent).toContain('Reverted');
+    expect(batches.querySelector('a[href^="https://base-sepolia.blockscout.com/tx/0x"]')).not.toBeNull();
+    expect(text(c, 'mkt-landing-shutdown')).toContain('52 receipts worth 0.0213 TRAC are not landed. They count only if they land before epoch 664 ends.');
+    expect(text(c, 'mkt-land-result')).toBe('Batches landed: 1 · 120 receipts · 0 refused');
+  });
+
+  it('saves the landing settings to the node, from now', async () => {
+    const node = useNode('active');
+    on('landing');
+    const c = await render(operate());
+    await waitForText(c, 'Landing settings');
+    expect(byTestId(c, 'mkt-landing-save')?.hasAttribute('disabled')).toBe(true);
+    await type(byTestId(c, 'mkt-landing-every'), '60');
+    await click(byTestId(c, 'mkt-landing-save'));
+    await waitForText(c, 'They apply from now, in epoch 664.');
+    expect(node.writes).toEqual([{ method: 'PUT', path: '/api/marketplace/seller/landing/settings', body: { everyMinutes: 60, atReceipts: 120, stopServingMinutes: 10 } }]);
+  });
+
+  const tx = `0x${'b1'.repeat(32)}`;
+  const reports: Array<[string, unknown, string]> = [
+    ['stopped', { stopped: 'end-margin' }, 'Nothing landed: too close to the epoch\'s end'],
+    ['waiting', { sent: [], refused: 2, waiting: true }, 'Nothing landed yet: receipts are waiting to be ready · 2 refused'],
+    ['empty', { sent: [], refused: 1, waiting: false }, 'Nothing landed · 1 refused'],
+    ['sent', { sent: [{ txHash: tx, items: 120, value: '1', valueTrac: '0.0', counted: '1', countedTrac: '0.0' }, { txHash: tx, items: 30, value: '1', valueTrac: '0.0', counted: '1', countedTrac: '0.0' }], refused: 3, waiting: false },
+      'Batches landed: 2 · 150 receipts · 3 refused'],
+  ];
+  for (const [what, lastLanding, words] of reports) {
+    it(`words the last landing when it ${what === 'sent' ? 'sent batches' : `was ${what}`}`, async () => {
+      landingNode(lastLanding);
+      on('landing');
+      const c = await render(operate());
+      await waitForText(c, 'wait to land');
+      expect(text(c, 'mkt-land-result')).toBe(words);
+    });
+  }
+
+  const answers: Array<[string, unknown, string]> = [
+    ['stopped', { batches: [], stopped: 'not-due' }, 'Nothing landed: no landing is due yet'],
+    ['waiting', { batches: [], refused: 0, waiting: true }, 'Nothing landed yet: receipts are waiting to be ready · 0 refused'],
+    ['empty', { batches: [], refused: 4, waiting: false }, 'Nothing landed · 4 refused'],
+  ];
+  for (const [what, answer, words] of answers) {
+    it(`words a Land now that was ${what}`, async () => {
+      landingNode(null, answer);
+      on('landing');
+      const c = await render(operate());
+      await waitForText(c, 'wait to land');
+      expect(byTestId(c, 'mkt-land-result')).toBeNull();
+      await click(byTestId(c, 'mkt-landing-land'));
+      await waitForText(c, words);
+      expect(text(c, 'mkt-land-result')).toBe(words);
+    });
+  }
+});
+
+describe('marketplace Operate › Wallets', () => {
+  afterEach(async () => { await unmountAll(); useSubpages.setState({ operate: 'services' }); });
+
+  it('lists every wallet with its job, whether it holds enough for it, and how to add more', async () => {
+    useNode('active');
+    on('wallets');
+    const c = await render(operate());
+    await waitForText(c, 'Each wallet has a job.');
+    expect(byTestId(c, 'mkt-wallet-operational')?.getAttribute('data-state')).toBe('success');
+    expect(byTestId(c, 'mkt-wallet-publishing')?.getAttribute('data-state')).toBe('danger');
+    expect(text(c, 'mkt-wallet-publishing')).toContain('Needs TRAC: publishing or extending an offer costs about 0.4 TRAC.');
+    expect(text(c, 'mkt-wallet-buyer')).toContain('Pays the plan: enough for about 8 more epochs.');
+    expect(byTestId(c, 'mkt-wallets-shared')).toBeNull();
+  });
+
+  it('warns when the buyer wallet is also the publishing wallet', async () => {
+    useNode('ended');
+    on('wallets');
+    const c = await render(operate());
+    await waitForText(c, 'is also the publishing wallet');
+    expect(byTestId(c, 'mkt-wallet-buyer-publishing')).not.toBeNull();
+  });
+});

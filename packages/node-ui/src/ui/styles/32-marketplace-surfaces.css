@@ -105,7 +105,6 @@ button.mkt-sellerlink:hover, button.mkt-sellerchip:hover .mkt-mono { text-decora
 .mkt-field legend { padding: 0; }
 .mkt-krow.revoked { opacity: .6; }
 .mkt-seatcard { border-color: var(--text-warning); }
-.mkt-askedit { display: inline-flex; gap: var(--space-8); align-items: center; }
 /* One line of an error card: long node messages wrap instead of widening the card. */
 .mkt-errcard-line { overflow-wrap: anywhere; }
 
@@ -156,3 +155,13 @@ button.mkt-sellerlink:hover, button.mkt-sellerchip:hover .mkt-mono { text-decora
 .mkt-choice input, .mkt-check input { accent-color: var(--text-primary); }
 .mkt-choice-text { display: grid; gap: var(--space-4); }
 .mkt-check { display: flex; gap: var(--space-8); align-items: center; font-size: var(--fs-control); }
+.mkt-consequence--undo { border-color: var(--border-default); background: var(--bg-elevated); }
+.mkt-choices--row { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+.mkt-choice.off { cursor: default; opacity: var(--opacity-disabled); }
+/* Operate: an editor or offer opened under its row, a share row, a batch's transaction link */
+.mkt-editor { display: grid; gap: var(--space-12); }
+.mkt-notice--ok { border-color: var(--success-border); }
+.mkt-preview-card { max-width: 360px; }
+.mkt-sharerow { display: grid; grid-template-columns: minmax(16ch, 2fr) 6ch 5fr; gap: var(--space-12); align-items: center; padding: var(--space-12) 0; border-top: 1px solid var(--border-subtle); font-size: var(--fs-control); }
+.mkt-sharecol { display: grid; gap: var(--space-4); }
+.mkt-txlink { display: inline-flex; align-items: center; gap: var(--space-4); color: var(--text-link); text-decoration: underline; text-decoration-color: var(--link-underline); }

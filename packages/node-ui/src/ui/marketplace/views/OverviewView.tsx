@@ -7,7 +7,7 @@ import { Badge, Count } from '../../components/ds/Badge.js';
 import { copy } from '../copy.generated.js';
 import { isMarketplaceAbsent, isMarketplaceOff, marketplaceApi, needsNodeAdmin } from '../api/client.js';
 import { pendingApi } from '../api/pending-client.js';
-import type { Alert, Earnings, MarketplaceStatus, PaySchedule } from '../api/pending-types.js';
+import type { Alert, Earnings, MarketplaceStatus, PaySchedule, SellerService } from '../api/pending-types.js';
 import type { CatalogAnswer, Plan, SellerStatus, Subscription } from '../api/types.js';
 import { fmtHex, fmtTrac, modelName, pctOf, sumWei } from '../amounts.js';
 import { ErrorCard, MarketplacePage, OffCard, relAt, useLoad, useMarketplaceNav } from '../shared.js';
@@ -66,8 +66,8 @@ function BuyingCard({ current, next, plan, schedule, calls, keys }: {
   );
 }
 
-function SellingCard({ status, seller, earnings, notSelling }: {
-  status: MarketplaceStatus | null; seller: SellerStatus | null; earnings: Earnings | null; notSelling: boolean;
+function SellingCard({ status, seller, services, earnings, notSelling }: {
+  status: MarketplaceStatus | null; seller: SellerStatus | null; services: SellerService[] | null; earnings: Earnings | null; notSelling: boolean;
 }): React.ReactElement {
   const go = useMarketplaceNav();
   if (notSelling || !seller) {
@@ -80,15 +80,16 @@ function SellingCard({ status, seller, earnings, notSelling }: {
       </div>
     );
   }
-  const offerings = seller.offerings;
-  const listed = offerings.filter((o) => o.listing?.listed).length;
-  const all = listed === offerings.length;
+  // The services as Operate lists them; the seller status's offerings where the node can't list them yet.
+  const listing = services ? services.map((x) => x.listing) : seller.offerings.map((o) => o.listing);
+  const listed = listing.filter((x) => x?.listed).length;
+  const all = listed === listing.length;
   const l = seller.ledger;
   return (
     <div className="ds-card mkt-card" data-testid="mkt-ov-selling" data-state="selling">
       <div className="mkt-cardhead">
         <h2 data-copy="ov.selling">{copy('ov.selling')}</h2>
-        <Badge tone={all ? 'success' : 'warning'} data-copy="ov.selling.listed">{copy('ov.selling.listed', { n: listed, of: offerings.length })}</Badge>
+        <Badge tone={all ? 'success' : 'warning'} data-copy="ov.selling.listed">{copy('ov.selling.listed', { n: listed, of: listing.length })}</Badge>
       </div>
       {earnings ? (
         <>
@@ -170,9 +171,10 @@ export function OverviewView(): React.ReactElement {
   const keys = useLoad(() => marketplaceApi.keys());
   const seller = useLoad(() => marketplaceApi.sellerStatus());
   const earnings = useLoad(() => pendingApi.earnings());
+  const services = useLoad(() => pendingApi.services());
   const alerts = useLoad(() => pendingApi.alerts());
   const cat = useLoad(() => marketplaceApi.catalog());
-  const reloadAll = () => { reloadStatus(); subs.reload(); planned.reload(); schedule.reload(); seller.reload(); earnings.reload(); alerts.reload(); };
+  const reloadAll = () => { reloadStatus(); subs.reload(); planned.reload(); schedule.reload(); seller.reload(); earnings.reload(); services.reload(); alerts.reload(); };
 
   if (isMarketplaceAbsent(statusErr) && isMarketplaceAbsent(subs.err)) return <MarketplacePage page="overview" state="absent"><OffCard absent /></MarketplacePage>;
   if (!status && !statusErr) return <MarketplacePage page="overview" state="loading"><div className="ds-card mkt-card mkt-muted" data-copy="state.loading">{copy('state.loading')}</div></MarketplacePage>;
@@ -198,7 +200,7 @@ export function OverviewView(): React.ReactElement {
       <div className="mkt-ov-grid">
         <BuyingCard current={current} next={next} plan={planned.data} schedule={schedule.data}
           calls={needsNodeAdmin(activity.err) ? null : calls} keys={keyCount} />
-        <SellingCard status={status} seller={sellingOff ? null : seller.data} earnings={earnings.data} notSelling={sellingOff} />
+        <SellingCard status={status} seller={sellingOff ? null : seller.data} services={services.data?.services ?? null} earnings={earnings.data} notSelling={sellingOff} />
       </div>
       <NeedsYou alerts={alerts.data?.alerts ?? null} err={alerts.err} catalog={cat.data} onChanged={alerts.reload} />
       {status && <NodeSettings status={status} onSaved={reloadAll} />}

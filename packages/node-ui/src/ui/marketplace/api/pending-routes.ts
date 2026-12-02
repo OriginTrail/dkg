@@ -30,6 +30,50 @@ export const PENDING_ROUTES = {
     method: 'GET', path: '/alerts', pages: 'Overview',
     does: 'What needs the operator, each raised once per epoch with its cause: a budget at its ceiling, an offer that is not listed, a backend that stopped answering, a renewal the node would refuse, receipts that may not land in time, a wallet running low.',
   },
+  readiness: {
+    method: 'GET', path: '/seller/readiness', pages: 'Operate (Start selling)',
+    does: 'Answers while selling is off: the node role and identity, stake against the minimum, the sharding table, admission to the Marketplace graph, the operational wallet\'s ETH and the batches it covers, the publishing wallet\'s TRAC against what an offer costs, how many services are set up, whether the node proved this epoch, and where stake is added.',
+  },
+  sellable: {
+    method: 'GET', path: '/seller/sellable', pages: 'Operate › Services (Add a service)',
+    does: 'The graphs whose saved queries and approved Graph Computer operations this node could sell: each graph\'s access and whether this node\'s identity owns it, each saved query with its parameters, whether it is a SELECT and the view it runs on, and each operation with its program and the identities of this node its approval lets run it.',
+  },
+  serviceTest: {
+    method: 'POST', path: '/seller/services/test', pages: 'Operate › Services (Add a service)',
+    does: 'Makes one call to a service that is not saved yet, as a buyer\'s would go, and answers what came back. Charges nothing and lists nothing.',
+  },
+  services: {
+    method: 'GET', path: '/seller/services', pages: 'Overview, Operate › Services',
+    does: 'Every service this node sells, models and call services alike: its listing and why it is not listed, paused or not, the backend\'s last check, its limits, this epoch\'s price and the next with whether it stands, the other sellers\' prices, and calls and buyers this epoch.',
+  },
+  serviceAdd: {
+    method: 'POST', path: '/seller/services', pages: 'Operate › Services (Add a service)',
+    does: 'Writes a service to the node config (marketplace.seller.services or marketplace.seller.calls), keeps a pasted backend key in a protected file, and lists the service from the epoch named.',
+  },
+  servicePrice: {
+    method: 'PUT', path: '/seller/services/:serviceId/price', pages: 'Operate › Services',
+    does: 'Sets a price from an epoch on: a standing price that stays until changed, or one for that epoch only, after which the price in the node config applies again.',
+  },
+  serviceEdit: {
+    method: 'PUT', path: '/seller/services/:serviceId', pages: 'Operate › Services',
+    does: 'Changes a service\'s settings in the node config: its backend address, tools, calls at once and limits.',
+  },
+  servicePause: {
+    method: 'POST', path: '/seller/services/:serviceId/pause', pages: 'Operate › Services',
+    does: 'Stops serving the service at once and publishes nothing; its offer stays listed until it expires.',
+  },
+  serviceResume: {
+    method: 'POST', path: '/seller/services/:serviceId/resume', pages: 'Operate › Services',
+    does: 'Serves a paused service again.',
+  },
+  serviceWithdraw: {
+    method: 'POST', path: '/seller/services/:serviceId/withdraw', pages: 'Operate › Services',
+    does: 'Publishes the withdrawal of the service\'s offer, once, and stops serving it.',
+  },
+  servicePublish: {
+    method: 'POST', path: '/seller/services/:serviceId/publish', pages: 'Operate › Services',
+    does: 'Tries to publish the service\'s offer now, instead of at the next retry.',
+  },
   serviceCheck: {
     method: 'POST', path: '/seller/services/:serviceId/check', pages: 'Overview, Operate › Services',
     does: 'Checks a service\'s backend now, as the regular check does, and answers what it found and when the backend last answered.',
@@ -41,6 +85,18 @@ export const PENDING_ROUTES = {
   planChanges: {
     method: 'POST', path: '/plan/changes', pages: 'Plans › This epoch, Plans › Funding',
     does: 'Saves a plan from a named epoch on, never the running one, and adds to the running epoch only when the request names it (addNow). Replaces PUT /plan for the UI: a plan saved from the UI never makes the renewal job pay for the running epoch.',
+  },
+  landing: {
+    method: 'GET', path: '/seller/landing', pages: 'Operate › Landing',
+    does: 'Receipts by state from the seller\'s ledger, without request or answer content: what waits to land and its value, the next landing, whether the node proved this epoch, the gas wallet and the batches it covers, this epoch\'s served, landed, counted, refused and missed, the batches by time with reverted ones kept, the chain explorer, and the landing settings.',
+  },
+  landingSettings: {
+    method: 'PUT', path: '/seller/landing/settings', pages: 'Operate › Landing',
+    does: 'Writes the landing settings to the node config: how often a batch lands, the receipts that land one sooner, and how long before the epoch ends the node stops serving.',
+  },
+  wallets: {
+    method: 'GET', path: '/wallets', pages: 'Operate › Wallets, Operate (Start selling)',
+    does: 'Every wallet of the node with its roles (operational, publishing, buyer, admin) and its TRAC and ETH.',
   },
   earnings: {
     method: 'GET', path: '/seller/earnings', pages: 'Overview, Operate › Earnings',

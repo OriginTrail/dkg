@@ -7,10 +7,14 @@ import {
   FIXTURE_IDS, amount, fixtureWorld, fundedScenario, neverBought, notSelling, tracWei, txHash,
   type FixtureAnswer, type FixtureRequest, type FixtureScenario, type FixtureWorld,
 } from './fixtures.js';
-import type { Plan, PlanRequest, Source, SourceRequest } from './types.js';
+import type { Plan, PlanRequest, SellerStatus, Source, SourceRequest } from './types.js';
 import type {
-  Alert, AlertsAnswer, BackendCheck, Earnings, MarketplaceStatus, PaySchedule, PayStep, PlanChangeAnswer, PlanChangeRequest, SettingsRequest,
+  AddServiceRequest, Alert, AlertsAnswer, BackendCheck, Earnings, LandingSettings, MarketplaceStatus, PaySchedule, PayStep, PlanChangeAnswer,
+  PlanChangeRequest, SellerService, ServicePriceRequest, ServiceSetup, SettingsRequest, TestCallRequest,
 } from './pending-types.js';
+import {
+  addService, freshSellerMemory, landingPage, readiness, sellable, sellerServices, setPrice, testCall, wallets, type SellerMemory,
+} from './fixture-seller.js';
 
 const I = FIXTURE_IDS;
 
@@ -23,9 +27,16 @@ export interface FixtureMemory {
   addedNow: Map<string, bigint>;
   /** Alerts the operator dealt with. */
   resolved: Set<string>;
+  seller: SellerMemory;
+  /** Whether Land now was simulated this epoch. */
+  landed: boolean;
 }
 
-export const freshMemory = (): FixtureMemory => ({ settings: {}, plan: null, addedNow: new Map(), resolved: new Set() });
+export const freshMemory = (): FixtureMemory => ({ settings: {}, plan: null, addedNow: new Map(), resolved: new Set(), seller: freshSellerMemory(), landed: false });
+
+/** Whether the node sells now: as the scenario has it, unless the settings or a first service changed that. */
+const sellingOn = (scenario: FixtureScenario, memory: FixtureMemory): boolean =>
+  scenario !== 'edge' && (memory.settings.selling ?? (!notSelling(scenario) || memory.seller.started));
 
 type Body = Record<string, unknown>;
 interface Ctx { scenario: FixtureScenario; memory: FixtureMemory; world: FixtureWorld; params: Record<string, string>; body: Body; query: URLSearchParams; nowMs: number }
@@ -61,7 +72,7 @@ function status(c: Ctx): MarketplaceStatus {
   const edge = scenario === 'edge';
   return {
     buying: memory.settings.buying ?? scenario !== 'off',
-    selling: memory.settings.selling ?? (scenario !== 'off' && !notSelling(scenario)),
+    selling: scenario !== 'off' && sellingOn(scenario, memory),
     role: edge ? 'edge' : 'core',
     epoch: world.epoch, startsAt: world.startsAt, endsAt: world.endsAt, epochSeconds: 86_400,
     chain: { chainId: 84532, name: 'Base Sepolia' },
@@ -171,19 +182,33 @@ function earnings(c: Ctx): Earnings {
   };
 }
 
+/** Run `then` on the service the route names, or refuse it as unknown. */
+function withService(c: Ctx, then: (s: SellerService) => FixtureAnswer): FixtureAnswer {
+  const id = (c.params.serviceId ?? '').toLowerCase();
+  const svc = sellerServices(c.scenario, c.world, c.memory.seller).find((s) => s.serviceId === id);
+  return svc ? then(svc) : refuse(404, 'ServiceNotFound', [id]);
+}
+
+/** Keep a changed service and answer it. */
+function keep(c: Ctx, s: SellerService): FixtureAnswer {
+  c.memory.seller.services.set(s.serviceId, s);
+  return ok(s);
+}
+
 /** Writes a caller without the node-admin token may not make, and reads the marketplace being off refuses. */
 function gate(id: PendingRouteId, method: string, scenario: FixtureScenario, memory: FixtureMemory): FixtureAnswer | null {
   if (id === 'status') return null;
   const on = memory.settings.buying ?? scenario !== 'off';
   if (!on && id !== 'settings') return refuse(503, 'MarketplaceOff');
   if (scenario === 'viewer' && method !== 'GET') return refuse(403, 'NodeAdminRequired');
-  const selling = memory.settings.selling ?? !notSelling(scenario);
-  if (SELLER_ROUTES.has(id) && !selling) return refuse(503, 'MarketplaceOff');
+  if (SELLER_ROUTES.has(id) && !sellingOn(scenario, memory)) return refuse(503, 'MarketplaceOff');
   return null;
 }
 
-/** The routes of a selling node: refused as off while selling is. */
-const SELLER_ROUTES = new Set<PendingRouteId>(['earnings', 'serviceCheck']);
+/** The routes of a selling node: refused as off while selling is. What selling needs, and adding a first service, are not. */
+const SELLER_ROUTES = new Set<PendingRouteId>([
+  'earnings', 'serviceCheck', 'servicePrice', 'serviceEdit', 'servicePause', 'serviceResume', 'serviceWithdraw', 'servicePublish', 'landing', 'landingSettings',
+]);
 
 const HANDLERS: Record<PendingRouteId, Handler> = {
   status: (c) => ok(status(c)),
@@ -195,18 +220,73 @@ const HANDLERS: Record<PendingRouteId, Handler> = {
     return ok(status(c));
   },
   alerts: (c) => ok(alerts(c)),
-  serviceCheck: (c) => {
-    const id = c.params.serviceId!.toLowerCase();
-    const offering = c.world.sellerStatus.offerings.find((o) => o.serviceId === id);
-    if (!offering) return refuse(404, 'ServiceNotFound', [id]);
+  serviceCheck: (c) => withService(c, (svc) => {
     const now = Math.floor(c.nowMs / 1000);
-    const up = offering.connector === 'up';
-    return ok({ serviceId: id, state: up ? 'up' : 'down', checkedAt: now, lastAnsweredAt: up ? now : c.world.now - 2 * 3_600 } satisfies BackendCheck);
+    const up = svc.backend.state === 'up';
+    const checked = { ...svc, backend: { ...svc.backend, checkedAt: now, ...(up ? { lastAnsweredAt: now } : {}) } };
+    c.memory.seller.services.set(svc.serviceId, checked);
+    return ok({ serviceId: svc.serviceId, state: svc.backend.state, checkedAt: now, lastAnsweredAt: checked.backend.lastAnsweredAt } satisfies BackendCheck);
+  }),
+  readiness: (c) => ok(readiness(c.scenario, c.world, c.memory.seller, sellingOn(c.scenario, c.memory))),
+  sellable: () => ok(sellable()),
+  serviceTest: (c) => {
+    const r = c.body as unknown as TestCallRequest;
+    return r?.setup ? ok(testCall(r)) : refuse(400, 'InvalidRequest');
   },
+  services: (c) => ok({ epoch: c.world.epoch, services: sellerServices(c.scenario, c.world, c.memory.seller) }),
+  serviceAdd: (c) => {
+    if (c.scenario === 'edge') return refuse(409, 'NotCoreNode');
+    const r = c.body as unknown as AddServiceRequest;
+    if (!r?.setup || !Number.isInteger(r.fromEpoch) || r.fromEpoch <= c.world.epoch) return refuse(400, 'InvalidRequest');
+    const setup: ServiceSetup = r.setup.kind === 'model' ? { kind: 'model', config: r.setup.config } : r.setup;
+    // A pasted backend key stays out of the fixture node's memory: only that one was given is kept.
+    return ok(addService(c.scenario, c.world, c.memory.seller, { setup, fromEpoch: r.fromEpoch }));
+  },
+  servicePrice: (c) => withService(c, (svc) => {
+    const r = c.body as unknown as ServicePriceRequest;
+    if (!/^[1-9]\d*$/.test(String(r?.price)) || r.fromEpoch <= c.world.epoch) return refuse(400, 'InvalidRequest');
+    return keep(c, setPrice(c.world, svc, r));
+  }),
+  serviceEdit: (c) => withService(c, (svc) => {
+    const b = c.body as Partial<SellerService> & { baseUrl?: string };
+    const next = { ...svc };
+    if (typeof b.tools === 'boolean') next.tools = b.tools;
+    for (const k of ['capacity', 'timeoutMs', 'maxRows', 'maxResultBytes'] as const) if (typeof b[k] === 'number') next[k] = b[k];
+    if (typeof b.baseUrl === 'string') { try { next.backend = { ...svc.backend, host: new URL(b.baseUrl).host }; } catch { return refuse(400, 'InvalidRequest'); } }
+    return keep(c, next);
+  }),
+  servicePause: (c) => withService(c, (svc) => keep(c, { ...svc, paused: true })),
+  serviceResume: (c) => withService(c, (svc) => keep(c, { ...svc, paused: false })),
+  serviceWithdraw: (c) => withService(c, (svc) => keep(c, { ...svc, paused: true, listing: { listed: false, withdrawn: true, kaId: svc.listing?.kaId, validUntilEpoch: c.world.epoch } })),
+  servicePublish: (c) => withService(c, (svc) => keep(c, svc.listing && !svc.listing.listed && svc.listing.problem
+    ? { ...svc, listing: { ...svc.listing, retryAt: Math.floor(c.nowMs / 1000) + 15 * 60 } }
+    : svc)),
+  landing: (c) => ok(landingPage(c.world, c.memory.seller, c.memory.landed)),
+  landingSettings: (c) => {
+    const b = c.body as Partial<LandingSettings>;
+    const whole = (v: unknown, min: number) => Number.isInteger(v) && (v as number) >= min;
+    if (!whole(b.everyMinutes, 5) || !whole(b.atReceipts, 1) || !whole(b.stopServingMinutes, 1)) return refuse(400, 'InvalidRequest');
+    c.memory.seller.landing = { everyMinutes: b.everyMinutes!, atReceipts: b.atReceipts!, stopServingMinutes: b.stopServingMinutes! };
+    return ok(landingPage(c.world, c.memory.seller, c.memory.landed));
+  },
+  wallets: (c) => ok(wallets(c.scenario, c.world)),
   planSchedule: (c) => ok(schedule(c)),
   planChanges: changePlan,
   earnings: (c) => ok(earnings(c)),
 };
+
+/** The seller status of a node that has just started selling: its services, and nothing served yet. */
+function startedSeller(world: FixtureWorld, memory: FixtureMemory): SellerStatus {
+  const services = sellerServices('starting', world, memory.seller);
+  const zero = amount('heldValue', 0n);
+  return {
+    ...world.sellerStatus, scoredThisEpoch: false,
+    offerings: services.map((s) => ({ serviceId: s.serviceId, connector: s.backend.state, ...amount('price', BigInt(s.price)), ...amount('nextPrice', BigInt(s.nextPrice)), listing: s.listing })),
+    ledger: { served: 0, sent: 0, landed: 0, refused: 0, missed: 0, ...zero, ...amount('landedValue', 0n), ...amount('counted', 0n) },
+    batches: [], lastLanding: null,
+    thisEpoch: { ...amount('servedValue', 0n), ...amount('weightedValue', 0n), poolSoFar: world.sellerStatus.thisEpoch.poolSoFar, poolSoFarTrac: world.sellerStatus.thisEpoch.poolSoFarTrac },
+  };
+}
 
 /**
  * The fixture node's answer to a pending route, or to a route whose answer a
@@ -221,6 +301,10 @@ export function pendingAnswer(scenario: FixtureScenario, memory: FixtureMemory, 
   if (!hit) {
     // What a plan saved from the UI changed in the node's own answers.
     if (method === 'GET' && route === '/plan' && memory.plan && scenario !== 'off') return ok(memory.plan.plan);
+    // Land now, simulated: the landing page shows the batch it landed.
+    if (method === 'POST' && route === '/seller/land' && sellingOn(scenario, memory)) { memory.landed = true; return null; }
+    // A Core node that started selling from the UI: its seller status, with the services it added.
+    if (method === 'GET' && route === '/seller' && notSelling(scenario) && sellingOn(scenario, memory)) return ok(startedSeller(world, memory));
     return null;
   }
   const refused = gate(hit.id, method, scenario, memory);

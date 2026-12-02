@@ -12,7 +12,7 @@ type Vars = Record<string, string | number>;
  * A destructive action in two steps: the button, then its consequence with the
  * button that does it and Cancel. Nothing happens on the first click.
  */
-export function DestructiveAction({ label, consequence, vars = {}, confirm, onConfirm, busy = false, testId }: {
+export function DestructiveAction({ label, consequence, vars = {}, confirm, onConfirm, busy = false, testId, tone = 'danger' }: {
   label: CopyKey;
   consequence: CopyKey;
   vars?: Vars;
@@ -21,21 +21,24 @@ export function DestructiveAction({ label, consequence, vars = {}, confirm, onCo
   onConfirm: () => void;
   busy?: boolean;
   testId: string;
+  /** `secondary` for an action that can be undone, such as a pause: its consequence is still said first. */
+  tone?: 'danger' | 'secondary';
 }): React.ReactElement {
   const [open, setOpen] = useState(false);
+  const cls = tone === 'danger' ? 'ds-btn ds-danger' : 'ds-btn';
   if (!open) {
     return (
-      <button type="button" className="ds-btn ds-danger" data-testid={testId} data-copy={label} disabled={busy} onClick={() => setOpen(true)}>
+      <button type="button" className={cls} data-testid={testId} data-copy={label} disabled={busy} onClick={() => setOpen(true)}>
         {busy ? copy('state.working') : copy(label, vars)}
       </button>
     );
   }
   return (
-    <div className="mkt-consequence" role="group" aria-label={copy(label, vars)} data-testid={`${testId}-confirm`}>
+    <div className={tone === 'danger' ? 'mkt-consequence' : 'mkt-consequence mkt-consequence--undo'} role="group" aria-label={copy(label, vars)} data-testid={`${testId}-confirm`}>
       <p className="mkt-sm" data-copy={consequence}>{copy(consequence, vars)}</p>
       <div className="mkt-fork">
         <button type="button" className="ds-btn" data-copy="ctl.cancel" onClick={() => setOpen(false)}>{copy('ctl.cancel')}</button>
-        <button type="button" className="ds-btn ds-danger" data-testid={`${testId}-yes`} data-copy={confirm}
+        <button type="button" className={cls} data-testid={`${testId}-yes`} data-copy={confirm}
           onClick={() => { setOpen(false); onConfirm(); }}>{copy(confirm, vars)}</button>
       </div>
     </div>

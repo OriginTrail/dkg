@@ -2,7 +2,7 @@
 // in the node's own conventions: amounts are decimal strings of wei, each
 // with a `…Trac` sibling in whole tokens (`…Ether` for ETH); times are chain
 // seconds. The fixture node answers them; a node will once they are built.
-import type { Fx, Plan, PlanRequest, ServiceRequest, Source } from './types.js';
+import type { Fx, LandingReport, Listing, Plan, PlanRequest, Provenance, ServiceRequest, Source } from './types.js';
 
 export type NodeRole = 'core' | 'edge';
 
@@ -144,3 +144,182 @@ export interface Earnings {
     offers: { extended: number; trac: string; tracTrac: string };
   };
 }
+
+// ── selling ─────────────────────────────────────────────────────────────────
+
+/** `GET /seller/readiness`: what selling needs, each as the node stands now. Answers while selling is off. */
+export interface Readiness {
+  epoch: number;
+  role: NodeRole;
+  identityId: number | null;
+  selling: boolean;
+  stake: string;
+  stakeTrac: string;
+  minimumStake: string;
+  minimumStakeTrac: string;
+  shardingTable: boolean;
+  /** The Marketplace graph and whether it admitted this node. */
+  graph: { id: string; admitted: boolean } | null;
+  /** The wallet that pays the gas for landing receipts, and about how many batches it covers. */
+  operational: { address: string; eth: string; ethEther: string; batches: number };
+  /** The wallet that pays for publishing offers, and what an offer costs. */
+  publishing: { address: string; trac: string; tracTrac: string; offerCost: string; offerCostTrac: string };
+  services: number;
+  /** Whether the node has a proof in this epoch: needed to land receipts, not to list. */
+  proved: boolean;
+  /** Where stake is added, when the node knows. */
+  stakingUrl: string | null;
+}
+
+export type SellerServiceKind = 'model' | 'catalog-query' | 'graph-operation';
+
+/** A saved query's parameter, as its catalog defines it. */
+export interface CallParameter { name: string; type: string; label?: string; description?: string; required?: boolean; defaultValue?: string | number | boolean }
+
+/** `GET /seller/services`: one service this node sells, with its listing, backend, price schedule, position and demand. */
+export interface SellerService {
+  serviceId: string;
+  kind: SellerServiceKind;
+  /** The model's name, or the saved query's or program's. */
+  name: string;
+  /** The model's URN, or the IRI the call service sells. */
+  target: string;
+  unit: 'token' | 'call';
+  description?: string;
+  listing: Listing | null;
+  /** Paused: serves nothing, publishes nothing; its offer stays listed until it expires. */
+  paused: boolean;
+  backend: { state: 'up' | 'down'; host: string; checkedAt: number; lastAnsweredAt: number | null };
+  tools?: boolean;
+  provenance?: Provenance;
+  contextGraphId?: string;
+  invokeAs?: string;
+  parameters?: CallParameter[];
+  capacity: number;
+  timeoutMs?: number;
+  maxRows?: number;
+  maxResultBytes?: number;
+  /** This epoch's price, fixed, and the next epoch's. */
+  price: string;
+  priceTrac: string;
+  nextPrice: string;
+  nextPriceTrac: string;
+  /** Whether the next price stays until changed, or holds for the next epoch only. */
+  standing: boolean;
+  /** Other sellers of the same service this epoch, cheapest first. */
+  others: Array<{ seller: number; price: string; priceTrac: string }>;
+  demand: { calls: number; buyers: number };
+  /** The offer as published, for View offer. */
+  offer: { kaId: string | null; validUntilEpoch: number | null; signedAt: number | null } | null;
+}
+
+export interface SellerServicesAnswer { epoch: number; services: SellerService[] }
+
+/** A saved query a graph's catalog holds, and whether this node may sell it. */
+export interface SellableQuery { iri: string; name: string; description?: string; parameters: CallParameter[]; select: boolean; view: string }
+
+/** An approved Graph Computer operation, and the identities of this node its approval lets run it. */
+export interface SellableOperation { iri: string; name: string; description?: string; programIri: string; sourceHash: string; invokeAs: string[]; timeoutMs: number; tools: string[] }
+
+/** `GET /seller/sellable`: the graphs whose saved queries and approved programs this node could sell. */
+export interface SellableAnswer {
+  graphs: Array<{
+    id: string;
+    name: string;
+    access: 'public' | 'private';
+    /** A private graph is sold only while this node's identity owns it. */
+    ownedByThisNode: boolean;
+    queries: SellableQuery[];
+    operations: SellableOperation[];
+  }>;
+}
+
+/** A model service as the node's settings hold it (`marketplace.seller.services[]`). The key is never part of it. */
+export interface ModelServiceConfig {
+  model: string;
+  pricePerUnit: string;
+  capacity?: number;
+  provenance?: 'weights-pinned' | 'upstream-claimed';
+  tools?: boolean;
+  backend: { kind: 'openai' | 'llamacpp'; baseUrl: string; model: string };
+}
+
+/** A saved query sold per call (`marketplace.seller.calls[]`), as the node's settings take it. */
+export interface CatalogQueryCallConfig {
+  kind: 'catalog-query';
+  contextGraphId: string;
+  query: string;
+  pricePerUnit: string;
+  capacity?: number;
+  timeoutMs?: number;
+  maxRows?: number;
+  maxResultBytes?: number;
+}
+
+/** An approved Graph Computer operation sold per call (`marketplace.seller.calls[]`), as the node's settings take it. */
+export interface GraphOperationCallConfig {
+  kind: 'graph-operation';
+  contextGraphId: string;
+  operationIri: string;
+  invokeAs: string;
+  pricePerUnit: string;
+  capacity?: number;
+  timeoutMs?: number;
+  maxResultBytes?: number;
+}
+
+/** What a new service is: a model and its backend, or a call service. */
+export type ServiceSetup =
+  | { kind: 'model'; config: ModelServiceConfig; /** Pasted once; the node keeps it in a protected file. */ backendKey?: string }
+  | { kind: 'catalog-query'; config: CatalogQueryCallConfig }
+  | { kind: 'graph-operation'; config: GraphOperationCallConfig };
+
+/** `POST /seller/services/test`: one call to the backend, as a buyer's would go, with what came back. Nothing is charged or listed. */
+export interface TestCallRequest { setup: ServiceSetup; inputs?: unknown }
+export interface TestCallResult {
+  ok: boolean;
+  latencyMs: number;
+  /** What came back: the model's answer, or a call's rows or output, cut short. */
+  sample: string;
+  /** Tokens, rows or bytes, as the kind counts them. */
+  size: { tokens?: number; rows?: number; bytes?: number };
+  /** Why it failed, in the backend's or the node's words. */
+  problem?: string;
+}
+
+/** `POST /seller/services`: save the service to the node's settings and list it from an epoch on. */
+export interface AddServiceRequest { setup: ServiceSetup; fromEpoch: number }
+
+/** `PUT /seller/services/:serviceId/price`: a price from an epoch on, standing or for that epoch only. */
+export interface ServicePriceRequest { price: string; fromEpoch: number; standing: boolean }
+
+/** `GET /seller/landing`: receipts by state, what landing needs, the batches, and the landing settings. */
+export interface LandingPage {
+  epoch: number;
+  endsAt: number;
+  waiting: { receipts: number; value: string; valueTrac: string };
+  nextLandingAt: number;
+  proved: boolean;
+  gasWallet: { address: string; eth: string; ethEther: string; batches: number };
+  thisEpoch: {
+    served: { receipts: number; value: string; valueTrac: string };
+    landed: { receipts: number; value: string; valueTrac: string; batches: number };
+    counted: { value: string; valueTrac: string };
+    refused: number;
+    missed: number;
+  };
+  batches: Array<{ tx: string; at: number; items: number; value: string; valueTrac: string; counted: string; countedTrac: string; gasUsed: number; reverted: boolean }>;
+  /** The chain's explorer, for a batch's transaction; null when the node knows none. */
+  explorer: string | null;
+  settings: LandingSettings;
+  /** What the last landing came to: the batches it sent, or why it stopped. */
+  lastLanding: LandingReport | null;
+}
+
+export interface LandingSettings { everyMinutes: number; atReceipts: number; stopServingMinutes: number }
+
+export type WalletRole = 'operational' | 'publishing' | 'buyer' | 'admin';
+
+/** `GET /wallets`: every wallet of the node with its roles and balances. */
+export interface NodeWallet { address: string; roles: WalletRole[]; trac: string; tracTrac: string; eth: string; ethEther: string }
+export interface WalletsAnswer { wallets: NodeWallet[] }
