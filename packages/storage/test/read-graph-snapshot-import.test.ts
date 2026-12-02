@@ -8,6 +8,7 @@ import { parseReadGraphStateRows, readGraphStateRowQuery, readGraphStateReset } 
 import { AGENT, layerFixture, layeredStore, q, readyRow, expectLayerUnions } from './helpers/read-graph-layer-conformance.js';
 
 const endpoint = process.env.BLAZEGRAPH_TEST_URL;
+if (process.env.DKG_REQUIRE_BLAZEGRAPH === '1' && !endpoint) throw new Error('Blazegraph endpoint required');
 async function fixture(serial = true, backend: 'embedded' | 'worker' | 'blazegraph' = endpoint ? 'blazegraph' : 'embedded') {
   const live = backend === 'blazegraph';
   const raw = live ? new BlazegraphStore(endpoint!) : backend === 'worker' ? new OxigraphWorkerStore() : new OxigraphStore();
