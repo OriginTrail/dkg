@@ -5,7 +5,7 @@
 // gateway with why each seller was picked, and keys written into an agent.
 import { FIXTURE_IDS, FIXTURE_SECRET, amount, fundedScenario, tracWei, txHash, type FixtureScenario, type FixtureWorld } from './fixtures.js';
 import type { Budget, CatalogAnswer, ChatCompletion, Key, Offer, Plan, Service, ServiceDetail, Storefront, Subscription } from './types.js';
-import type { CallFacts, CallRunAnswer, RouteStep, SellersAnswer } from './pending-types.js';
+import type { CallFacts, CallRunAnswer, RouteStep, SellersAnswer, Statement } from './pending-types.js';
 
 const I = FIXTURE_IDS;
 const GRAPH = 'pharma-drug-interactions';
@@ -83,6 +83,16 @@ export function withKnowledge(s: Subscription): Subscription {
   const value = BigInt(s.value) + BigInt(b.value);
   const cost = BigInt(s.cost) + BigInt(b.value);
   return { ...s, ...amount('value', value), ...amount('cost', cost), budgets: [...s.budgets, b] };
+}
+
+/** The running epoch's statement with the knowledge budget's payment, its counted and held calls. */
+export function statementWithKnowledge(s: Statement): Statement {
+  if (s.lines.some((l) => l.serviceId === I.savedQuery)) return s;
+  const add = (name: 'paid' | 'value' | 'counted' | 'held', trac: string) => amount(name, BigInt(s[name]) + tracWei(trac));
+  return {
+    ...s, ...add('paid', '0.5'), ...add('value', '0.5'), ...add('counted', '0.06'), ...add('held', '0.02'), calls: s.calls + 4,
+    lines: [...s.lines, { serviceId: I.savedQuery, seller: I.sellerA, calls: 4, ...amount('counted', tracWei('0.06')), txs: [txHash(0xa4)] }],
+  };
 }
 
 export function planWithKnowledge(p: Plan): Plan {

@@ -8,7 +8,7 @@ import {
   type FixtureAnswer, type FixtureRequest, type FixtureScenario, type FixtureWorld,
 } from './fixtures.js';
 import {
-  AGENTS, callDetail, catalogWith, chatWithRoute, freshCallMemory, keyFor, keysWith, planWithKnowledge, runCall, sellers, storefrontWith, withKnowledge, type CallMemory,
+  AGENTS, callDetail, catalogWith, chatWithRoute, freshCallMemory, keyFor, keysWith, planWithKnowledge, runCall, sellers, statementWithKnowledge, storefrontWith, withKnowledge, type CallMemory,
 } from './fixture-overlays.js';
 import { askGrant, freshBuyerMemory, fundingWith, giveGrant, grants, statements, walletAccount, walletAccounts, walletGrant, type BuyerMemory } from './fixture-buyer.js';
 import type { ActivityAnswer, Budget, CatalogAnswer, ChatCompletion, Key, Plan, PlanRequest, SellerStatus, ServiceRequest, Source, SourceRequest, Storefront, Subscription } from './types.js';
@@ -338,7 +338,11 @@ const HANDLERS: Record<PendingRouteId, Handler> = {
     const done = walletGrant(c.world, c.memory.buyer, c.params.accountId ?? '', { owner: b.owner, maxCostPerEpoch: String(b.maxCostPerEpoch), expiresAt: b.expiresAt! });
     return done ? ok(done) : refuse(409, 'NotAccountOwner', [c.params.accountId ?? '']);
   },
-  statements: (c) => ok(statements(c.scenario, c.world)),
+  statements: (c) => {
+    const all = statements(c.scenario, c.world);
+    if (!c.memory.extras || !fundedScenario(c.scenario)) return ok(all);
+    return ok({ statements: all.statements.map((x) => (x.epoch === c.world.epoch ? statementWithKnowledge(x) : x)) });
+  },
   sellers: (c) => {
     const base = fixtureAnswer(c.scenario, { method: 'GET', url: '/api/marketplace/catalog' }, c.nowMs);
     return base?.status === 200 ? ok(sellers(c.world, catalogWith(base.body as CatalogAnswer, c.world, coveredOf(c)))) : base!;
