@@ -77,7 +77,13 @@ function findingsAt(revision, filePath, cwd, resolveTestImport) {
 export function computeDiffFindings(baseRevision, headRevision, cwd = process.cwd()) {
   const entries = changedEntries(baseRevision, headRevision, cwd);
   const resolver = (revision) => createTestFixtureImportResolver((file) => {
-    try { return git(['show', `${revision}:${file}`], cwd); } catch { return undefined; }
+    try {
+      const object = `${revision}:${file}`;
+      // `git show` also succeeds for trees, whose listing is not source code.
+      // Reject them so directory imports can continue to their index module.
+      if (git(['cat-file', '-t', object], cwd).trim() !== 'blob') return undefined;
+      return git(['show', object], cwd);
+    } catch { return undefined; }
   });
   const baseImports = resolver(baseRevision);
   const headImports = resolver(headRevision);

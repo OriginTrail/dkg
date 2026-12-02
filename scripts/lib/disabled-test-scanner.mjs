@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import { DIRECT_BASES, FOCUSED_ALIASES, LEGACY_ALIASES, frameworkTestBinding, isTestApiName, isTestFramework } from './test-framework-bindings.mjs';
 
 const require = createRequire(import.meta.url);
 const ts = require('typescript');
@@ -13,11 +14,8 @@ const TEST_EXCLUSION_PATH = /(^|\/)(?:test|tests|__tests__|spec|e2e)(?:\/|$)/i;
 const TEST_EXCLUSION_FILE = /\.(?:test|spec)\.[^/]+$/i;
 const EXCLUDED_TREE = /(^|\/)(?:node_modules|dist|build|out|generated|coverage|\.nyc_output|\.turbo)(?:\/|$)/;
 const D1_ARCHIVE_TREE = /(^|\/)(?:test|tests)\/archive(?:\/|$)/;
-const DIRECT_BASES = new Set(['describe', 'it', 'suite', 'test']);
 const DIRECT_MEMBERS = new Set(['skip', 'todo', 'skipIf', 'runIf', 'fixme']);
 const CONDITIONAL_MEMBERS = new Set(['skipIf', 'runIf']);
-const FOCUSED_ALIASES = new Set(['fit', 'fdescribe', 'ftest']);
-const LEGACY_ALIASES = new Set(['xdescribe', 'xit', 'xtest']);
 const TICKET = /^(?:#\d+|https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/issues\/\d+|[A-Z][A-Z0-9]*-\d+)$/i;
 const AST_PRINTER = ts.createPrinter({ removeComments: true });
 
@@ -328,15 +326,16 @@ export function analyzeTestSource(source, filePath, { now = new Date(), d1 = isD
       if (bindings && ts.isNamedImports(bindings)) for (const item of bindings.elements) importedNames.add(item.name.text);
     }
     if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
-    const framework = ['vitest', '@playwright/test', 'node:test', 'bun:test'].includes(statement.moduleSpecifier.text);
+    const framework = isTestFramework(statement.moduleSpecifier.text);
     const clause = statement.importClause;
     if (clause?.name && statement.moduleSpecifier.text === 'node:test') imports.set(clause.name.text, 'test');
     const bindings = clause?.namedBindings;
     if (framework && bindings && ts.isNamespaceImport(bindings)) namespaces.add(bindings.name.text);
     if (bindings && ts.isNamedImports(bindings)) for (const item of bindings.elements) {
       const original = item.propertyName?.text ?? item.name.text;
-      if (DIRECT_BASES.has(original) || LEGACY_ALIASES.has(original) || FOCUSED_ALIASES.has(original)) {
-        const base = framework ? original : resolveTestImport?.(statement.moduleSpecifier.text, original, normalizedPath(filePath));
+      if (isTestApiName(original)) {
+        const base = frameworkTestBinding(statement.moduleSpecifier.text, original)
+          ?? resolveTestImport?.(statement.moduleSpecifier.text, original, normalizedPath(filePath));
         if (base) imports.set(item.name.text, base);
       }
     }
@@ -354,14 +353,14 @@ export function analyzeTestSource(source, filePath, { now = new Date(), d1 = isD
     if (ts.isIdentifier(node)) {
       if (imports.has(node.text)) return shadowed(node) ? undefined : imports.get(node.text);
       if (importedNames.has(node.text)) return undefined;
-      if ((DIRECT_BASES.has(node.text) || LEGACY_ALIASES.has(node.text) || FOCUSED_ALIASES.has(node.text)) && !shadowed(node)) return node.text;
+      if (isTestApiName(node.text) && !shadowed(node)) return node.text;
       const initializer = staticConstantInitializer(node);
       if (initializer && !seen.has(initializer)) return testBase(initializer, new Set([...seen, initializer]));
       return undefined;
     }
     if (ts.isCallExpression(node)) return testBase(node.expression, seen);
     if (member(node)) {
-      if (ts.isIdentifier(node.expression) && namespaces.has(node.expression.text) && !shadowed(node.expression) && (DIRECT_BASES.has(member(node)) || LEGACY_ALIASES.has(member(node)) || FOCUSED_ALIASES.has(member(node)))) return member(node);
+      if (ts.isIdentifier(node.expression) && namespaces.has(node.expression.text) && !shadowed(node.expression) && isTestApiName(member(node))) return member(node);
       if (member(node) === 'describe' && testBase(node.expression, seen) === 'test') return 'describe';
       if (['concurrent', 'sequential', 'each', 'only'].includes(member(node)) || DIRECT_MEMBERS.has(member(node))) return testBase(node.expression, seen);
     }

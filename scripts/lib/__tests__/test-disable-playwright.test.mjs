@@ -101,7 +101,7 @@ test('local fixtures retain Playwright provenance through extension and re-expor
   }
 });
 
-test('revision-based fixture analysis keeps moves neutral and copied suppressions new', t => {
+test('revision-based fixture analysis keeps directory imports, moves and copies distinct', t => {
   const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'disabled-fixture-history-'));
   t.after(() => fs.rmSync(fixture, { recursive: true, force: true }));
   const git = (...args) => execFileSync('git', args, { cwd: fixture, encoding: 'utf8' }).trim();
@@ -110,18 +110,46 @@ test('revision-based fixture analysis keeps moves neutral and copied suppression
   git('config', 'user.email', 'scanner@example.invalid');
   git('config', 'maintenance.auto', 'false');
   fs.mkdirSync(path.join(fixture, 'test/fixtures'), { recursive: true });
-  const source = "import { test } from './fixtures/base.js'; test.fixme('fixture debt', () => {});\n";
-  fs.writeFileSync(path.join(fixture, 'test/fixtures/base.ts'), "export { test } from '@playwright/test';");
+  const source = "import { test } from './fixtures'; test.fixme('fixture debt', () => {});\n";
+  fs.writeFileSync(path.join(fixture, 'test/fixtures/index.ts'), "export { test } from '@playwright/test';");
   fs.writeFileSync(path.join(fixture, 'test/old.spec.ts'), source);
   git('add', '.'); git('commit', '-qm', 'existing fixture debt');
   const base = git('rev-parse', 'HEAD');
   git('mv', 'test/old.spec.ts', 'test/moved.spec.ts');
+  fs.writeFileSync(path.join(fixture, 'test/moved.spec.ts'), source.replace("'./fixtures'", "'./fixtures/index.js'"));
+  git('add', '.');
   git('commit', '-qm', 'move fixture test');
   const moved = git('rev-parse', 'HEAD');
   assert.deepEqual(computeDiffFindings(base, moved, fixture).results.map(x => x.verdict), ['grandfathered']);
   fs.writeFileSync(path.join(fixture, 'test/copied.spec.ts'), source);
   git('add', '.'); git('commit', '-qm', 'copy fixture test');
   assert.deepEqual(computeDiffFindings(moved, 'HEAD', fixture).results.map(x => x.verdict), ['new']);
+});
+
+test('fixture provenance comes from each compared revision, independent of the working tree', t => {
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'disabled-fixture-provenance-'));
+  t.after(() => fs.rmSync(fixture, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', args, { cwd: fixture, encoding: 'utf8' }).trim();
+  git('init', '-q');
+  git('config', 'user.name', 'scanner test');
+  git('config', 'user.email', 'scanner@example.invalid');
+  git('config', 'maintenance.auto', 'false');
+  fs.mkdirSync(path.join(fixture, 'test/fixtures'), { recursive: true });
+  const helper = path.join(fixture, 'test/fixtures/index.ts');
+  const spec = path.join(fixture, 'test/example.spec.ts');
+  const source = "import { test } from './fixtures'; test.fixme('newly disabled', () => {});\n";
+  fs.writeFileSync(helper, 'export const test = { fixme() {} };');
+  fs.writeFileSync(spec, source);
+  git('add', '.'); git('commit', '-qm', 'ordinary helper');
+  const base = git('rev-parse', 'HEAD');
+  fs.writeFileSync(helper, "export { test } from '@playwright/test';");
+  fs.writeFileSync(spec, source + '// now a Playwright test\n');
+  git('add', '.'); git('commit', '-qm', 'introduce actual test suppression');
+  const head = git('rev-parse', 'HEAD');
+  fs.writeFileSync(helper, 'export const test = { fixme() {} };');
+  fs.writeFileSync(spec, '// unrelated working tree');
+  assert.deepEqual(computeDiffFindings(base, head, fixture).results.map(x => x.verdict), ['new']);
+  assert.deepEqual(computeDiffFindings(head, base, fixture).results, []);
 });
 
 test('the required PR and merge-queue build runs the debt gate on the candidate', () => {

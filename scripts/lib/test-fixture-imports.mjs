@@ -1,9 +1,8 @@
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import { frameworkTestBinding, isTestFramework } from './test-framework-bindings.mjs';
 
 const ts = createRequire(import.meta.url)('typescript');
-const frameworks = new Set(['vitest', '@playwright/test', 'node:test', 'bun:test']);
-const bases = new Set(['test', 'it', 'describe', 'suite', 'xtest', 'xit', 'xdescribe', 'fit', 'fdescribe', 'ftest']);
 
 /** Follow static local fixture exports without executing fixture code. */
 export function createTestFixtureImportResolver(readSource) {
@@ -19,7 +18,7 @@ export function createTestFixtureImportResolver(readSource) {
   const hasExport = (node) => node.modifiers?.some(x => x.kind === ts.SyntaxKind.ExportKeyword);
 
   function resolveImport(module, name, from, seen = new Set()) {
-    if (frameworks.has(module)) return bases.has(name) ? name : undefined;
+    if (isTestFramework(module)) return frameworkTestBinding(module, name);
     if (!module.startsWith('./') && !module.startsWith('../')) return undefined;
     const base = path.posix.normalize(path.posix.join(path.posix.dirname(from), module));
     const sourceBase = base.replace(/\.(m|c)?jsx?$/, (_, kind = '') => `.${kind}ts`);
