@@ -196,12 +196,30 @@ export function hasCallerGraphAssignments(scope: PreparedSparqlQuery): boolean {
   });
 }
 
+/** Fail each missing GRAPH operand, retaining outer OPTIONAL/UNION rows and COUNT's zero row. */
+export function emptyCallerGraphOperands(scope: PreparedSparqlQuery): PreparedSparqlQuery {
+  const { tokens } = scope.prepared;
+  let source = '';
+  let from = 0;
+  for (const target of scope.graphTargets) {
+    const start = tokens[target.keywordTokenIndex].start;
+    if (start < from) continue; // An enclosing GRAPH is already unsatisfied.
+    const closing = scope.structure.braces.matchingTokenIndexes[target.targetTokenIndex + 1] ?? -1;
+    if (closing < 0) throw new ScopedQueryViolationError('unable to constrain an empty GRAPH operand');
+    const end = tokens[closing].end;
+    source += `${scope.source.slice(from, start)}{ SELECT * WHERE { FILTER(false) { ${scope.source.slice(start, end)} } } }`;
+    from = end;
+  }
+  return transitionGraphScope(scope, source + scope.source.slice(from));
+}
+
 /** Keep the graph identity of caller paths on engines that flatten GRAPH ?g. */
 export function bindCallerGraphsBeforeRead(
   scope: PreparedSparqlQuery, graphs: readonly string[],
 ): PreparedSparqlQuery {
   const { tokens } = scope.prepared;
   const allowed = [...new Set(graphs)].map(graph => `<${assertSafeIri(graph)}>`);
+  if (allowed.length === 0) return emptyCallerGraphOperands(scope);
   // Bound the entire expansion, including queries with several GRAPH operands.
   // Larger native plans can overflow even when the textual UNION is balanced.
   if (allowed.length * scope.graphTargets.filter(target => target.kind === 'variable').length > MAX_CALLER_GRAPH_BRANCHES) {

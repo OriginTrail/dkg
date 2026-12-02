@@ -540,6 +540,7 @@ export class QueryMethods extends DKGAgentBase {
         callerAgentAddress: callerAgentAddressStr, readAuthority: scopedReadAuthority, signal: opts.signal,
       });
       opts.signal?.throwIfAborted();
+      this.assertSharedMemoryQueryReadinessV1(opts.contextGraphId, admission, scopedReadAuthority, callerAgentAddressStr);
       if (admission.outcome === 'unavailable'
         && (!sharedMemoryAdmissionFailsClosed(admission) || opts.accessDenied === 'error')) throw sharedMemoryAdmissionError(opts.contextGraphId, admission);
       if (admission.outcome !== 'allowed') {
