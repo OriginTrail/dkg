@@ -274,7 +274,7 @@ import {
 } from './swm/swm-fanout-peer-selection.js';
 import { sharedMemoryFollowersOf, type WorkspaceShareScope } from './swm/shared-memory-followers.js';
 import {
-  chooseHoldingCores, graphOwnerPeersOf, needsHoldingCores, routeShareToGraphOwner, shareHolderRefusalsOf, type GraphOwnerRoutePorts,
+  chooseHoldingCores, graphOwnerPeersOf, needsHoldingCores, routeShareToGraphOwner, shareHolderRefusalsOf, type GraphOwnerRoutePorts, type GraphOwnerConnectionPorts,
 } from './swm/relay-only-share-routes.js';
 import {
   envelopeSignedAtMs, owedPublicSharesOf, owedShareOutcomeOf, peekOwedPublicShares,
@@ -940,6 +940,16 @@ export class PublishMethods extends DKGAgentBase {
   }
 
   graphOwnerRoutePortsV1(this: DKGAgent): GraphOwnerRoutePorts {
+    const connection = this.graphOwnerConnectionPortsV1();
+    return {
+      ...connection,
+      connect: async (peerId, signal) => await connection.connect(peerId, signal)
+        && waitForPeerProtocol(this.node.libp2p.peerStore, { toString: () => peerId }, PROTOCOL_SWM_UPDATE, 20, 250, signal),
+      noteFollower: (contextGraphId, peerId) => sharedMemoryFollowersOf(this).note(contextGraphId, peerId),
+    };
+  }
+
+  graphOwnerConnectionPortsV1(this: DKGAgent): GraphOwnerConnectionPorts {
     const isConnected = (peerId: string): boolean => this.node.libp2p.getPeers().some((peer) => peer.toString() === peerId);
     const owners = graphOwnerPeersOf(this, (contextGraphId, signal) => this.lookUpGraphOwnerPeers(
       contextGraphId,
@@ -950,18 +960,15 @@ export class PublishMethods extends DKGAgentBase {
       ownerPeerIds: (contextGraphId, signal) => owners.of(contextGraphId, signal),
       isConnected,
       connect: async (peerId, signal) => {
-        // A dial that fails is not an error there, and the peer store may still
-        // list the protocol of a peer that is gone: only a live connection counts.
+        // A dial that fails is not an error there: only a live connection counts.
         await this.ensurePeerConnected(peerId, { signal });
-        if (!isConnected(peerId)) return false;
-        return waitForPeerProtocol(this.node.libp2p.peerStore, { toString: () => peerId }, PROTOCOL_SWM_UPDATE, 20, 250, signal);
+        return isConnected(peerId);
       },
       mayConnect: (peerId) => owners.mayConnect(peerId),
       failedRecently: (peerId) => owners.failedRecently(peerId),
       inConnectOrder: (peerIds) => owners.inConnectOrder(peerIds),
       connectFailed: (peerId) => owners.connectFailed(peerId),
       connectSucceeded: (peerId) => owners.connectSucceeded(peerId),
-      noteFollower: (contextGraphId, peerId) => sharedMemoryFollowersOf(this).note(contextGraphId, peerId),
     };
   }
 
