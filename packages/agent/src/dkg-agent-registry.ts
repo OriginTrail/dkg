@@ -429,12 +429,7 @@ export class AgentRegistryMethods extends DKGAgentBase {
     profilePublished: boolean;
     profilePublishError?: string;
   }> {
-    const committed = await withAgentCredentialMutation(this, async () => {
-      const current = this.localAgents.get(this.resolveLocalAgentAddress(agentAddress));
-      const record = current && structuredClone(current);
-      if (!record) {
-        throw new Error(`Unknown local agent ${agentAddress}`);
-      }
+    const committed = await this.mutateExistingAgentCredentials(agentAddress, record => {
       if (record.mode !== 'custodial' || !record.privateKey) {
         throw new Error(
           `Cannot rotate encryption key for non-custodial agent ${record.agentAddress}: ` +
@@ -451,22 +446,13 @@ export class AgentRegistryMethods extends DKGAgentBase {
         retiredKeyId = priorDefaultId;
       }
 
-      await this.saveToKeystore(record, { strict: this.keystorePath() !== null });
-      // Disk is authoritative after saving, including an indeterminate RDF write.
-      // Keep the next mutation from overwriting saved keys with stale memory.
-      Object.assign(current!, record);
-      await this.persistAgentToStore(record);
 
-      const ctx = createOperationContext('system');
-      this.log.info(
-        ctx,
-        `Rotated workspace encryption key for agent ${record.agentAddress}: ` +
-        `new=${newEntry.encryptionKeyId}${retiredKeyId ? ` retired=${retiredKeyId}` : ''}`,
-      );
-
-      return { record, newKeyId: newEntry.encryptionKeyId, retiredKeyId };
+      return { newKeyId: newEntry.encryptionKeyId, retiredKeyId };
     });
-    const { record, newKeyId, retiredKeyId } = committed;
+    const { record, metadata: { newKeyId, retiredKeyId } } = committed;
+    this.log.info(createOperationContext('system'),
+      `Rotated workspace encryption key for agent ${record.agentAddress}: ` +
+      `new=${newKeyId}${retiredKeyId ? ` retired=${retiredKeyId}` : ''}`);
     const outcome = await this.publishProfileAfterKeyChange(record, {
       action: retiredKeyId ? 'rotation (with --retire-old)' : 'rotation', criticalForOtherPeers: !!retiredKeyId,
     });
@@ -491,12 +477,7 @@ export class AgentRegistryMethods extends DKGAgentBase {
     profilePublished: boolean;
     profilePublishError?: string;
   }> {
-    const committed = await withAgentCredentialMutation(this, async () => {
-      const current = this.localAgents.get(this.resolveLocalAgentAddress(agentAddress));
-      const record = current && structuredClone(current);
-      if (!record) {
-        throw new Error(`Unknown local agent ${agentAddress}`);
-      }
+    const committed = await this.mutateExistingAgentCredentials(agentAddress, record => {
       if (record.mode !== 'custodial' || !record.privateKey) {
         throw new Error(
           `Cannot revoke encryption key on non-custodial agent ${record.agentAddress}: ` +
@@ -517,22 +498,34 @@ export class AgentRegistryMethods extends DKGAgentBase {
         }
       }
       const entry = revokeCustodialWorkspaceEncryptionKey(record, keyId);
-      await this.saveToKeystore(record, { strict: this.keystorePath() !== null });
-      // Disk is authoritative after saving, including an indeterminate RDF write.
-      // Keep the next mutation from overwriting saved keys with stale memory.
-      Object.assign(current!, record);
-      await this.persistAgentToStore(record);
 
-      const ctx = createOperationContext('system');
-      this.log.info(ctx, `Revoked encryption key ${keyId} for agent ${record.agentAddress}`);
-
-      return { record, revokedAt: entry.revokedAt! };
+      return { revokedAt: entry.revokedAt! };
     });
+    this.log.info(createOperationContext('system'),
+      `Revoked encryption key ${keyId} for agent ${committed.record.agentAddress}`);
     const outcome = await this.publishProfileAfterKeyChange(committed.record, {
       action: 'revocation', criticalForOtherPeers: true,
     });
-    return { revokedKeyId: keyId, revokedAt: committed.revokedAt,
+    return { revokedKeyId: keyId, revokedAt: committed.metadata.revokedAt,
       profilePublished: outcome.published, profilePublishError: outcome.error };
+  }
+
+  /** Own the disk-authoritative commit sequence; profile publication follows outside the lock. */
+  private mutateExistingAgentCredentials<T>(this: DKGAgent, agentAddress: string,
+    mutate: (candidate: AgentKeyRecord) => T,
+  ): Promise<{ record: AgentKeyRecord; metadata: T }> {
+    return withAgentCredentialMutation(this, async () => {
+      const current = this.localAgents.get(this.resolveLocalAgentAddress(agentAddress));
+      if (!current) throw new Error(`Unknown local agent ${agentAddress}`);
+      const candidate = structuredClone(current);
+      const metadata = mutate(candidate);
+      await this.saveToKeystore(candidate, { strict: this.keystorePath() !== null });
+      // Preserve identity and saved changes even if the following RDF write fails.
+      // A failed save above leaves the current record untouched.
+      Object.assign(current, candidate);
+      await this.persistAgentToStore(candidate);
+      return { record: current, metadata };
+    });
   }
 
   /**
