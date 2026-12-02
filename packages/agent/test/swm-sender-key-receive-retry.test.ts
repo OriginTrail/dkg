@@ -10,6 +10,7 @@ import {
   encryptSwmSenderKeyMessage, generateEd25519Keypair, ratchetSwmSenderChainKey,
   GOSSIP_ENVELOPE_VERSION, GOSSIP_TYPE_WORKSPACE_PUBLISH,
   computeSwmSenderKeyPackageAAD, encryptSwmSenderKeyPackage, generateWorkspaceRecipientEncryptionKey,
+  PROTOCOL_SWM_SHARE_ACK, decodeSwmShareAck,
   type SwmSenderKeyMessageMsg,
 } from '@origintrail-official/dkg-core';
 import { SharedMemoryHandler } from '@origintrail-official/dkg-publisher';
@@ -314,6 +315,49 @@ describe('Sender Key receive acceptance', () => {
     await f.agent.receiveWorkspacePayloadWithSenderKey(message, CG, CTX, accepted);
     expect(f.state().nextMessageIndex).toBe(1);
     expect(await readFile(f.statePath)).not.toEqual(before);
+  });
+
+  it('does not acknowledge applied bytes until receive-state persistence recovers', async () => {
+    const f = await fixture();
+    const receiver = '12D3KooWSenderKeyPersistenceReceiver';
+    const internals = f.agent as unknown as { node: object };
+    Object.defineProperty(internals.node, 'peerId', { value: receiver, configurable: true });
+    const sendToPeer = vi.fn<DKGAgent['messenger']['sendToPeer']>().mockResolvedValue(new Uint8Array());
+    Object.defineProperty(f.agent, 'messenger', { value: { sendToPeer }, configurable: true });
+    vi.spyOn(f.agent, 'getOrCreateSharedMemoryHandler').mockReturnValue(f.handler);
+    const handle = vi.spyOn(f.handler, 'handle'); // Keep real decode, validation and application.
+    const ack = vi.spyOn(f.agent, 'maybeEmitSwmShareAck');
+    const graph = rootlessSharedMemoryGraphFromWire(f.payload);
+    const bytes = await f.wire(await f.message(0));
+    const save = f.agent.saveSwmSenderKeyState.bind(f.agent);
+    let failPersistence = true;
+    vi.spyOn(f.agent, 'saveSwmSenderKeyState').mockImplementation(async receive => {
+      if (receive && failPersistence) {
+        // Fault the real filesystem write only after the payload reached storage.
+        await expect(f.agent.store.hasGraph(graph)).resolves.toBe(true);
+        await rm(f.statePath); await mkdir(f.statePath);
+      }
+      return save(receive);
+    });
+    await expect(f.agent.handleSwmUpdate(bytes, PEER)).resolves.toEqual(new Uint8Array([0x02]));
+    await expect(handle.mock.results[0].value).resolves.toMatchObject({
+      applied: false, retryable: true, cgId: CG, shareOperationId: 'retry-share', publisherPeerId: PEER,
+    });
+    expect(f.state().nextMessageIndex).toBe(0);
+    expect(ack).not.toHaveBeenCalled();
+    expect(sendToPeer).not.toHaveBeenCalled();
+    await expect(f.agent.store.hasGraph(graph)).resolves.toBe(true);
+
+    failPersistence = false;
+    await rm(f.statePath, { recursive: true });
+    await expect(f.agent.handleSwmUpdate(bytes, PEER)).resolves.toEqual(new Uint8Array());
+    await expect(handle.mock.results[1].value).resolves.toMatchObject({ applied: true });
+    expect(f.state().nextMessageIndex).toBe(1);
+    expect(ack).toHaveBeenCalledTimes(1);
+    expect(sendToPeer).toHaveBeenCalledExactlyOnceWith(PEER, PROTOCOL_SWM_SHARE_ACK, expect.any(Uint8Array), expect.any(Object));
+    expect(decodeSwmShareAck(sendToPeer.mock.calls[0][2])).toMatchObject({ shareOperationId: 'retry-share', ackPeerId: receiver });
+    f.reload();
+    await expect(f.agent.receiveWorkspacePayloadWithSenderKey(await f.message(0), CG, CTX, accepted)).rejects.toThrow('replay rejected');
   });
 
   it('restores refused messages after reload and preserves accepted replay protection', async () => {
