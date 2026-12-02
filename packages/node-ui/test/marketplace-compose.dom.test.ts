@@ -3,7 +3,8 @@
 // to save, epoch boundaries, and dry runs that hold the confirmation.
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { useMarketplaceDraftStore } from '../src/ui/marketplace/draftStore.js';
-import { FIXTURE_IDS, fixtureFetch } from '../src/ui/marketplace/api/fixtures.js';
+import { FIXTURE_IDS } from '../src/ui/marketplace/api/fixtures.js';
+import { fixtureFetch } from '../src/ui/marketplace/api/fixture-node.js';
 import { MISSING_COPY, byTestId, click, flush, render, type, unmountAll, useFixtureNode, waitForText } from './helpers/marketplace-render.js';
 import { boundaryNode, editedNode, fundings, holdDryRuns, json, plans, recordWrites, waitUntil, withCaps, type Json } from './helpers/marketplace-nodes.js';
 

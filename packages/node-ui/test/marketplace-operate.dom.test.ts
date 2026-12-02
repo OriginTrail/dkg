@@ -2,7 +2,8 @@
 import React from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OperateView } from '../src/ui/marketplace/views/OperateView.js';
-import { FIXTURE_IDS, fixtureFetch } from '../src/ui/marketplace/api/fixtures.js';
+import { FIXTURE_IDS } from '../src/ui/marketplace/api/fixtures.js';
+import { fixtureFetch } from '../src/ui/marketplace/api/fixture-node.js';
 import { fmtAt } from '../src/ui/marketplace/amounts.js';
 import { MISSING_COPY, byTestId, click, render, type, unmountAll, useFixtureNode, waitForText } from './helpers/marketplace-render.js';
 

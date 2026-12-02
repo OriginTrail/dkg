@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 // Plan saves in confirmation order, run for real with only the node's two
 // plan routes stubbed: PUT /plan (savePlan) and GET /plan (plan).
+import './helpers/on-fixture-node.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MarketplaceError, marketplaceApi } from '../src/ui/marketplace/api/client.js';
 import type { Plan, PlanRequest } from '../src/ui/marketplace/api/types.js';

@@ -1,0 +1,60 @@
+// The fixture node with a memory: the sample answers of fixtures.ts, and on
+// top of them what the pages' simulated actions changed since it started (a
+// service added or paused, a plan changed, a key made). The fixture server
+// (fixture-server.ts) keeps one for the dev server; a test makes its own.
+// Nothing here reaches a node or a chain.
+import { FIXTURE_SCENARIOS, fixtureAnswer, type FixtureAnswer, type FixtureRequest, type FixtureScenario } from './fixtures.js';
+import { pendingAnswer, type FixtureMemory, freshMemory } from './fixture-pending.js';
+
+export interface FixtureWrite { method: string; path: string; body: unknown }
+
+export interface FixtureNode {
+  readonly scenario: FixtureScenario;
+  /** Answer as another scenario from now on; what was simulated is forgotten. */
+  setScenario(scenario: FixtureScenario): void;
+  /** Forget what was simulated. */
+  reset(): void;
+  /** The node's answer to one request under /api/marketplace, or null for any other path. */
+  answer(req: FixtureRequest, nowMs?: number): FixtureAnswer | null;
+  /** Every write it took, in order. */
+  readonly writes: readonly FixtureWrite[];
+}
+
+export const isFixtureScenario = (s: unknown): s is FixtureScenario => (FIXTURE_SCENARIOS as readonly unknown[]).includes(s);
+
+export function createFixtureNode(scenario: FixtureScenario = 'active'): FixtureNode {
+  let current = scenario;
+  let memory: FixtureMemory = freshMemory();
+  const writes: FixtureWrite[] = [];
+  return {
+    get scenario() { return current; },
+    setScenario(s) { current = s; memory = freshMemory(); writes.length = 0; },
+    reset() { memory = freshMemory(); writes.length = 0; },
+    get writes() { return writes; },
+    answer(req, nowMs = Date.now()) {
+      const url = new URL(req.url, 'http://fixture.localhost');
+      if (!url.pathname.startsWith('/api/marketplace')) return null;
+      const method = req.method.toUpperCase();
+      if (method !== 'GET') writes.push({ method, path: url.pathname, body: req.body });
+      return pendingAnswer(current, memory, req, nowMs) ?? fixtureAnswer(current, req, nowMs);
+    },
+  };
+}
+
+/** A `fetch` that answers /api/marketplace from `node`, for tests: the node keeps what each write changed. */
+export function fixtureNodeFetch(node: FixtureNode, nowMs?: number): typeof fetch {
+  return (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const headers: Record<string, string> = {};
+    new Headers(init?.headers).forEach((v, k) => { headers[k] = v; });
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+    const answer = node.answer({ method: init?.method ?? 'GET', url, headers, body }, nowMs);
+    if (!answer) return new Response(JSON.stringify({ error: 'Not found' }), { status: 404 });
+    return new Response(JSON.stringify(answer.body), { status: answer.status, headers: { 'Content-Type': 'application/json', ...answer.headers } });
+  }) as typeof fetch;
+}
+
+/** A `fetch` that answers /api/marketplace from a fresh fixture node in `scenario`, for tests. */
+export function fixtureFetch(scenario: FixtureScenario, nowMs?: number): typeof fetch {
+  return fixtureNodeFetch(createFixtureNode(scenario), nowMs);
+}

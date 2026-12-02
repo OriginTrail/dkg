@@ -1,0 +1,138 @@
+// @vitest-environment happy-dom
+// The fixture node these pages run on in the dev server: it answers every
+// route the node lacks yet (pending-routes.ts), keeps what simulated writes
+// change, and answers every /api request itself. And this build's guard: a
+// write goes only to the fixture node, never to a node.
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { marketplaceApi } from '../src/ui/marketplace/api/client.js';
+import { pendingApi } from '../src/ui/marketplace/api/pending-client.js';
+import { PENDING_ROUTES, matchPending, pendingPath, type PendingRouteId } from '../src/ui/marketplace/api/pending-routes.js';
+import { createFixtureNode, fixtureNodeFetch } from '../src/ui/marketplace/api/fixture-node.js';
+import { fixtureApi, type ServerRequest, type ServerResponse } from '../src/ui/marketplace/api/fixture-server.js';
+import { FIXTURE_IDS, FIXTURE_SCENARIOS, fixtureWorld } from '../src/ui/marketplace/api/fixtures.js';
+
+/** A value for each `:name` a pending route takes, from the fixture world. */
+const PARAMS: Record<string, string> = { serviceId: FIXTURE_IDS.qwen14b, accountId: '7', buyer: FIXTURE_IDS.buyerWallet, keyId: 'dkgmk_1a2b3c4d', epoch: String(FIXTURE_IDS.epoch - 1) };
+
+function paramsOf(id: PendingRouteId): Record<string, string> {
+  return Object.fromEntries([...PENDING_ROUTES[id].path.matchAll(/:([a-zA-Z]+)/g)].map(([, n]) => [n, PARAMS[n!]!]));
+}
+
+describe('the fixture node', () => {
+  afterEach(() => { vi.unstubAllGlobals(); window.__DKG_MARKETPLACE_FIXTURE__ = true; });
+
+  it('answers every route the node lacks yet, and matches each by its own path', () => {
+    const node = createFixtureNode('active');
+    for (const id of Object.keys(PENDING_ROUTES) as PendingRouteId[]) {
+      const route = PENDING_ROUTES[id];
+      const path = pendingPath(id, paramsOf(id));
+      expect(matchPending(route.method, path)?.id, id).toBe(id);
+      const answer = node.answer({ method: route.method, url: `/api/marketplace${path}`, body: {} });
+      expect(answer, id).not.toBeNull();
+      expect(answer!.status, `${id}: ${JSON.stringify(answer!.body)}`).not.toBe(404);
+    }
+  });
+
+  it('answers the status while the marketplace is off, and refuses the rest as off', () => {
+    const node = createFixtureNode('off');
+    const status = node.answer({ method: 'GET', url: '/api/marketplace/status' });
+    expect(status?.status).toBe(200);
+    expect(status?.body).toMatchObject({ buying: false, selling: false, epoch: FIXTURE_IDS.epoch });
+    expect(node.answer({ method: 'GET', url: '/api/marketplace/alerts' })?.status).toBe(503);
+  });
+
+  it('says an Edge node buys but cannot sell, and a Core node that has not started selling is not selling', () => {
+    const edge = createFixtureNode('edge').answer({ method: 'GET', url: '/api/marketplace/status' })?.body;
+    expect(edge).toMatchObject({ role: 'edge', buying: true, selling: false, identityId: null });
+    const starting = createFixtureNode('starting').answer({ method: 'GET', url: '/api/marketplace/status' })?.body;
+    expect(starting).toMatchObject({ role: 'core', buying: true, selling: false });
+    expect(createFixtureNode('edge').answer({ method: 'GET', url: '/api/marketplace/seller' })?.status).toBe(503);
+  });
+
+  it('keeps a plan saved from the UI and its start, and never takes one that starts in the running epoch', async () => {
+    const node = createFixtureNode('active');
+    vi.stubGlobal('fetch', fixtureNodeFetch(node));
+    const world = fixtureWorld();
+    const plan = { services: [{ serviceId: FIXTURE_IDS.qwen7b, serviceClass: 'inference' as const, value: '1000000000000000000', maxPricePerUnit: '400000000000' }], source: { kind: 'wallet' as const }, renew: true, renewUntilEpoch: world.epoch + 3 };
+    await expect(pendingApi.changePlan({ plan, fromEpoch: world.epoch })).rejects.toMatchObject({ code: 'PlanStartsInRunningEpoch' });
+    const changed = await pendingApi.changePlan({ plan, fromEpoch: world.epoch + 1 });
+    expect(changed.addedNow).toBeUndefined();
+    expect((await marketplaceApi.plan())?.services.map((s) => s.serviceId)).toEqual([FIXTURE_IDS.qwen7b]);
+    expect(node.writes.map((w) => `${w.method} ${w.path}`)).toEqual(['POST /api/marketplace/plan/changes', 'POST /api/marketplace/plan/changes']);
+  });
+
+  it('lists the renewal job\'s payments: the next epoch paid, the run it will pay, and nothing after it', async () => {
+    vi.stubGlobal('fetch', fixtureNodeFetch(createFixtureNode('active')));
+    const s = await pendingApi.schedule();
+    expect(s.steps.map((x) => [x.state, x.fromEpoch, x.toEpoch])).toEqual([['paid', 665, 665], ['scheduled', 666, 670], ['none', 671, null]]);
+    expect(s.steps[1]!.totalTrac).toBe('25.0');
+  });
+});
+
+describe('this build sends writes only to the fixture node', () => {
+  afterEach(() => { vi.unstubAllGlobals(); window.__DKG_MARKETPLACE_FIXTURE__ = true; });
+
+  it('refuses a write on any other node before anything is sent, and still reads and asks for dry runs', async () => {
+    window.__DKG_MARKETPLACE_FIXTURE__ = false;
+    const sent: string[] = [];
+    const node = fixtureNodeFetch(createFixtureNode('active'));
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => { sent.push(`${init?.method ?? 'GET'} ${String(input)}`); return node(input, init); });
+    await expect(marketplaceApi.savePlan({ services: [], source: { kind: 'wallet' }, renew: false })).rejects.toMatchObject({ code: 'SimulatedOnly' });
+    await expect(marketplaceApi.landNow()).rejects.toMatchObject({ code: 'SimulatedOnly' });
+    await expect(pendingApi.saveSettings({ buying: false })).rejects.toMatchObject({ code: 'SimulatedOnly' });
+    expect(sent).toEqual([]);
+    await marketplaceApi.catalog();
+    await marketplaceApi.preview({ epoch: 'next', source: { kind: 'wallet' }, services: [] });
+    expect(sent).toEqual(['GET /api/marketplace/catalog', 'POST /api/marketplace/subscriptions/preview']);
+  });
+});
+
+/** A request as Node's server gives it: its body comes in chunks, then ends. */
+function request(method: string, url: string, body?: unknown): ServerRequest {
+  const listeners: Record<string, Array<(chunk?: Uint8Array) => void>> = {};
+  const req: ServerRequest = {
+    method, url, headers: { accept: 'application/json' },
+    on(event: string, listener: (chunk?: Uint8Array) => void) { (listeners[event] ??= []).push(listener); return req; },
+  } as ServerRequest;
+  queueMicrotask(() => {
+    if (body !== undefined) for (const l of listeners.data ?? []) l(new TextEncoder().encode(JSON.stringify(body)));
+    for (const l of listeners.end ?? []) l();
+  });
+  return req;
+}
+
+function response(): ServerResponse & { done: Promise<{ status: number; body: unknown }> } {
+  let finish: (v: { status: number; body: unknown }) => void = () => undefined;
+  const done = new Promise<{ status: number; body: unknown }>((resolve) => { finish = resolve; });
+  const res = {
+    statusCode: 200, done,
+    setHeader: () => res,
+    end(body?: string) { finish({ status: res.statusCode, body: body ? JSON.parse(body) : undefined }); return res; },
+  };
+  return res;
+}
+
+describe('the fixture server', () => {
+  it('answers every /api request itself, and passes only other paths on', async () => {
+    const node = createFixtureNode('active');
+    const lines: string[] = [];
+    const api = fixtureApi(node, (l) => lines.push(l));
+    const passed: string[] = [];
+    const ask = async (method: string, url: string, body?: unknown) => {
+      const res = response();
+      api(request(method, url, body), res, () => passed.push(url));
+      return res.done;
+    };
+    expect((await ask('GET', '/api/status')).body).toMatchObject({ nodeRole: 'core', connectedPeers: 14 });
+    expect((await ask('GET', '/api/marketplace/catalog')).status).toBe(200);
+    expect((await ask('GET', '/api/some/other/read')).status).toBe(200);
+    expect((await ask('POST', '/api/some/other/write', {})).status).toBe(404);
+    expect((await ask('PUT', '/api/marketplace/settings', { buying: false })).body).toMatchObject({ buying: false });
+    expect(lines).toEqual(['[fixture node] simulated PUT /api/marketplace/settings → 200']);
+    const switched = await ask('POST', '/api/__fixture', { scenario: 'edge' });
+    expect(switched.body).toMatchObject({ scenario: 'edge', scenarios: [...FIXTURE_SCENARIOS] });
+    expect(node.scenario).toBe('edge');
+    api(request('GET', '/ui/index.html'), response(), () => passed.push('/ui/index.html'));
+    expect(passed).toEqual(['/ui/index.html']);
+  });
+});

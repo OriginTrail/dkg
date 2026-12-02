@@ -2,7 +2,8 @@
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Treasury } from '../src/ui/marketplace/purchase/Treasury.js';
-import { FIXTURE_IDS, fixtureFetch, fixtureWorld } from '../src/ui/marketplace/api/fixtures.js';
+import { FIXTURE_IDS, fixtureWorld } from '../src/ui/marketplace/api/fixtures.js';
+import { fixtureFetch } from '../src/ui/marketplace/api/fixture-node.js';
 import type { Account, Funding } from '../src/ui/marketplace/api/types.js';
 import { MISSING_COPY, byTestId, click, render, type, unmountAll } from './helpers/marketplace-render.js';
 

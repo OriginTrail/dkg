@@ -4,7 +4,8 @@
 import { act } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { useMarketplaceDraftStore } from '../src/ui/marketplace/draftStore.js';
-import { FIXTURE_IDS, fixtureFetch } from '../src/ui/marketplace/api/fixtures.js';
+import { FIXTURE_IDS } from '../src/ui/marketplace/api/fixtures.js';
+import { fixtureFetch } from '../src/ui/marketplace/api/fixture-node.js';
 import type { Funding } from '../src/ui/marketplace/api/types.js';
 import { MISSING_COPY, buttonWithText, byTestId, click, flush, render, unmountAll, useFixtureNode, waitForText } from './helpers/marketplace-render.js';
 import { failingPlanNode, json, plans, topUpLlama, waitUntil } from './helpers/marketplace-nodes.js';

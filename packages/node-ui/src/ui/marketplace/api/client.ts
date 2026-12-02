@@ -4,6 +4,7 @@
 // else. The gateway refuses a node or agent token, so this module never puts
 // one on a gateway call.
 import { authHeaders } from '../../http.js';
+import { SIMULATED_ONLY, onFixtureNode, onlyReads } from './fixture-mode.js';
 import type {
   AccountsAnswer, ActivityAnswer, BuyerLimits, CatalogAnswer, ChatCompletion, Consent, Contracts, FundedAnswer,
   Funding, FundingRequest, GatewayModels, GatewayRefusalBody, Key, KeyRequest, KeysAnswer, LandNowAnswer, MadeKey,
@@ -117,7 +118,20 @@ async function answerOf<T>(res: Response, { nodeRoute = false }: { nodeRoute?: b
   return body as T;
 }
 
+/** A write this build only simulates: refused before anything is sent, unless the pages run on the fixture node. */
+function simulatedOnly(method: string, path: string): MarketplaceError | null {
+  if (onlyReads(method, path) || onFixtureNode()) return null;
+  return new MarketplaceError({ status: 0, code: SIMULATED_ONLY, message: `${method} ${path} is only simulated in this build`, retryable: false });
+}
+
+/** One request to the node's marketplace routes, with this page's token. The pending client (pending-client.ts) sends through it too. */
+export async function nodeCall<T>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, body?: unknown): Promise<T> {
+  return call<T>(method, path, body);
+}
+
 async function call<T>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, body?: unknown): Promise<T> {
+  const refused = simulatedOnly(method, path);
+  if (refused) throw refused;
   const headers: Record<string, string> = { ...authHeaders() };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   let res: Response;
@@ -183,6 +197,9 @@ export interface ChatRequest { model: string; messages: Array<{ role: 'system' |
 async function gatewayCall<T>(method: 'GET' | 'POST', path: string, secret: string, body?: unknown): Promise<T> {
   // Only an access key goes to the gateway: never the node's token, which it would refuse.
   if (!ACCESS_KEY_RE.test(secret)) throw new MarketplaceError({ status: 0, code: 'missing_key', message: 'an access key is needed', retryable: false });
+  // A call spends a budget: only the fixture node takes one from this build.
+  const refused = simulatedOnly(method, path);
+  if (refused) throw refused;
   const headers: Record<string, string> = { Authorization: `Bearer ${secret}` };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   let res: Response;

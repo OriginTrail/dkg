@@ -1,0 +1,77 @@
+// Two kinds of confirmation every page shares. A destructive action states its
+// consequence before the click that does it. A change that could also apply to
+// the running epoch asks when it starts: from the next epoch, which pays
+// nothing now (chosen to begin with), or now as well, which names what it
+// pays, from where, and that it is not refunded.
+import React, { useState } from 'react';
+import { copy, type CopyKey } from '../copy.generated.js';
+
+type Vars = Record<string, string | number>;
+
+/**
+ * A destructive action in two steps: the button, then its consequence with the
+ * button that does it and Cancel. Nothing happens on the first click.
+ */
+export function DestructiveAction({ label, consequence, vars = {}, confirm, onConfirm, busy = false, testId }: {
+  label: CopyKey;
+  consequence: CopyKey;
+  vars?: Vars;
+  /** The button that does it, under the consequence. */
+  confirm: CopyKey;
+  onConfirm: () => void;
+  busy?: boolean;
+  testId: string;
+}): React.ReactElement {
+  const [open, setOpen] = useState(false);
+  if (!open) {
+    return (
+      <button type="button" className="ds-btn ds-danger" data-testid={testId} data-copy={label} disabled={busy} onClick={() => setOpen(true)}>
+        {busy ? copy('state.working') : copy(label, vars)}
+      </button>
+    );
+  }
+  return (
+    <div className="mkt-consequence" role="group" aria-label={copy(label, vars)} data-testid={`${testId}-confirm`}>
+      <p className="mkt-sm" data-copy={consequence}>{copy(consequence, vars)}</p>
+      <div className="mkt-fork">
+        <button type="button" className="ds-btn" data-copy="ctl.cancel" onClick={() => setOpen(false)}>{copy('ctl.cancel')}</button>
+        <button type="button" className="ds-btn ds-danger" data-testid={`${testId}-yes`} data-copy={confirm}
+          onClick={() => { setOpen(false); onConfirm(); }}>{copy(confirm, vars)}</button>
+      </div>
+    </div>
+  );
+}
+
+export type StartChoice = 'next' | 'now';
+
+/**
+ * When a change starts. `next` pays nothing now and leaves the running epoch as
+ * it is; `now` also changes the running epoch, at the cost it names. `now` is
+ * only offered with its cost, and never chosen for the user.
+ */
+export function StartChoiceField({ value, onChange, running, next, now, testId = 'mkt-start-choice' }: {
+  value: StartChoice;
+  onChange: (c: StartChoice) => void;
+  running: number;
+  next: number;
+  /** What adding it now pays, from where, and for how long; absent when the running epoch can't change. */
+  now?: { cost: string; source: string; left: string } | null;
+  testId?: string;
+}): React.ReactElement {
+  const option = (id: StartChoice, title: CopyKey, body: CopyKey, vars: Vars, amount?: string) => (
+    <label key={id} className={`mkt-choice${value === id ? ' on' : ''}`} data-testid={`${testId}-${id}`}>
+      <input type="radio" name={testId} checked={value === id} onChange={() => onChange(id)} />
+      <span className="mkt-choice-text">
+        <strong data-copy={title}>{copy(title, vars)}</strong>
+        <span className="mkt-muted mkt-xs" data-copy={body}>{copy(body, vars)}</span>
+      </span>
+      {amount ? <span className="mkt-mono mkt-sec" data-copy="start.now.amount">{copy('start.now.amount', { cost: amount })}</span> : null}
+    </label>
+  );
+  return (
+    <div className="mkt-choices" role="radiogroup" aria-label={copy('start.label')} data-testid={testId}>
+      {option('next', 'start.next.title', 'start.next.body', { next, running })}
+      {now ? option('now', 'start.now.title', 'start.now.body', { running, ...now }, now.cost) : null}
+    </div>
+  );
+}

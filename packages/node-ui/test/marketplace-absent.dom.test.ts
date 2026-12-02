@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import React from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { OverviewView } from '../src/ui/marketplace/views/OverviewView.js';
 import { MarketplaceView } from '../src/ui/marketplace/views/MarketplaceView.js';
 import { PlansView } from '../src/ui/marketplace/views/PlansView.js';
 import { AccessView } from '../src/ui/marketplace/views/AccessView.js';
@@ -21,6 +22,7 @@ describe('marketplace on a node without it', () => {
   afterEach(unmountAll);
 
   for (const [name, view, testId] of [
+    ['Overview', OverviewView, 'mkt-overview'],
     ['Browse', MarketplaceView, 'mkt-marketplace'],
     ['Plans', PlansView, 'mkt-plans'],
     ['Access', AccessView, 'mkt-access'],

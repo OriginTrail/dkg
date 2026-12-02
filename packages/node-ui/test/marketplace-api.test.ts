@@ -1,9 +1,11 @@
 // @vitest-environment happy-dom
+import './helpers/on-fixture-node.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ACCESS_KEY_RE, MarketplaceError, errorOf, isMarketplaceAbsent, isMarketplaceOff, marketplaceApi, marketplaceGateway, needsNodeAdmin,
 } from '../src/ui/marketplace/api/client.js';
-import { FIXTURE_IDS, FIXTURE_SECRET, FIXTURE_SCENARIOS, fixtureAnswer, fixtureFetch, fixtureWorld, tracWei } from '../src/ui/marketplace/api/fixtures.js';
+import { FIXTURE_IDS, FIXTURE_SECRET, FIXTURE_SCENARIOS, fixtureAnswer, fixtureWorld, tracWei } from '../src/ui/marketplace/api/fixtures.js';
+import { fixtureFetch } from '../src/ui/marketplace/api/fixture-node.js';
 import { copy } from '../src/ui/marketplace/copy.generated.js';
 import { describeError } from '../src/ui/marketplace/shared.js';
 

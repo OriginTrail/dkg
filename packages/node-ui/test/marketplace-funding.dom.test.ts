@@ -3,7 +3,8 @@ import React from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PlansView } from '../src/ui/marketplace/views/PlansView.js';
 import { useMarketplaceDraftStore } from '../src/ui/marketplace/draftStore.js';
-import { FIXTURE_IDS, fixtureFetch } from '../src/ui/marketplace/api/fixtures.js';
+import { FIXTURE_IDS } from '../src/ui/marketplace/api/fixtures.js';
+import { fixtureFetch } from '../src/ui/marketplace/api/fixture-node.js';
 import { byTestId, click, flush, render, type, unmount, unmountAll, waitForText } from './helpers/marketplace-render.js';
 
 type Json = Record<string, unknown>;

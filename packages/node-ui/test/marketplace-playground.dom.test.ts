@@ -4,7 +4,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MarketplaceView } from '../src/ui/marketplace/views/MarketplaceView.js';
 import { PLAYGROUND_KEY_STORAGE, forgetPlaygroundKey } from '../src/ui/marketplace/views/Playground.js';
 import { marketplaceGateway } from '../src/ui/marketplace/api/client.js';
-import { FIXTURE_IDS, FIXTURE_SECRET, fixtureFetch } from '../src/ui/marketplace/api/fixtures.js';
+import { FIXTURE_IDS, FIXTURE_SECRET } from '../src/ui/marketplace/api/fixtures.js';
+import { fixtureFetch } from '../src/ui/marketplace/api/fixture-node.js';
 import { byTestId, click, flush, render, type, unmountAll, waitForText } from './helpers/marketplace-render.js';
 import { waitUntil } from './helpers/marketplace-nodes.js';
 

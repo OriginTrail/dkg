@@ -8,6 +8,7 @@ import { copy, type CopyKey } from '../copy.generated.js';
 import type { Budget, Call, CatalogAnswer, Plan, Subscription } from '../api/types.js';
 import { fmtCount, fmtMicro, fmtTrac, modelName, pctOf, sumWei, unitsOf } from '../amounts.js';
 import { relAt, sellerName } from '../shared.js';
+import { Fill } from '../parts/Item.js';
 
 const freeOf = (b: Budget): bigint => { const f = BigInt(b.left) - BigInt(b.held); return f > 0n ? f : 0n; };
 /** Calls stop once landed and held value reach the soft ceiling. */
@@ -79,8 +80,8 @@ export function Meters({ subscription: s, catalog, plan, calls, onTopUp, nowMs =
               <span className="mkt-mono mkt-sec" data-copy="chip.left">{copy('chip.left', { pct: leftPct })}</span>
             </div>
             <div className={`mkt-bar${hit ? ' hit' : usedPct + heldPct >= 85 ? ' warn' : ''}`} role="img" aria-label={copy('meter.bar', { landed: Math.round(usedPct), held: Math.round(heldPct) })}>
-              <i style={{ width: `${Math.min(100, usedPct)}%` }} />
-              <i className="held" style={{ width: `${Math.min(100 - Math.min(100, usedPct), heldPct)}%` }} />
+              <Fill pct={usedPct} />
+              <Fill className="held" pct={Math.min(100 - Math.min(100, usedPct), heldPct)} />
               <b className="mark" />
             </div>
             <div className="mkt-muted mkt-xs" data-copy="meter.amounts">

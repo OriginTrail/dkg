@@ -1,9 +1,10 @@
 // Answers in the shapes of the node's marketplace API, for the section's
-// tests, its standalone fixture page and its screenshots: a node with a
+// tests, its fixture node (fixture-node.ts) and its screenshots: a node with a
 // subscription this epoch and the next, a node that never subscribed, one
 // whose plan ended, one with the marketplace off, a caller without the
-// node-admin token, and an epoch that is ending. Addresses, hashes, keys and
-// service ids are synthetic.
+// node-admin token, an epoch that is ending, a Core node that has not started
+// selling, and an Edge node, which buys but cannot sell. Addresses, hashes,
+// keys and service ids are synthetic.
 import type {
   Account, ActivityAnswer, Budget, Call, CatalogAnswer, ChatCompletion, Consent, Contracts, FundedAnswer, Funding,
   FundingRequest, GatewayModels, Key, KeysAnswer, LandNowAnswer, Listing, MadeKey, Offer, Offering, Plan, PlanRequest, Preview,
@@ -11,7 +12,14 @@ import type {
   Subscription, TopUpAnswer,
 } from './types.js';
 
-export const FIXTURE_SCENARIOS = ['active', 'none', 'ended', 'off', 'viewer', 'ending'] as const;
+export const FIXTURE_SCENARIOS = ['active', 'none', 'ended', 'off', 'viewer', 'ending', 'starting', 'edge'] as const;
+
+/** The scenarios whose buyer wallet funds this epoch and the next. */
+export const fundedScenario = (s: FixtureScenario): boolean => s === 'active' || s === 'viewer' || s === 'ending' || s === 'edge';
+/** The scenarios of a node that never bought: no plan, no subscription. */
+export const neverBought = (s: FixtureScenario): boolean => s === 'none' || s === 'starting';
+/** The scenarios of a node that does not sell: an Edge node, or a Core node whose selling is not set up. */
+export const notSelling = (s: FixtureScenario): boolean => s === 'starting' || s === 'edge';
 export type FixtureScenario = (typeof FIXTURE_SCENARIOS)[number];
 
 const HOUR = 3_600;
@@ -23,7 +31,8 @@ export function tracWei(trac: string): bigint {
   const [w, f = ''] = trac.split('.');
   return BigInt(w) * WEI + BigInt(f.padEnd(18, '0'));
 }
-const microWei = (micro: string): bigint => tracWei(micro) / 1_000_000n;
+/** Wei per unit of a price written in µTRAC (`'0.6'`). */
+export const microWei = (micro: string): bigint => tracWei(micro) / 1_000_000n;
 
 /** The `…Trac` sibling as the node writes it: whole tokens, at least one decimal place. */
 function tokens(wei: bigint): string {
@@ -33,11 +42,11 @@ function tokens(wei: bigint): string {
 }
 
 /** `{ [name]: wei, [name + 'Trac']: tokens }`, as the node's views build every amount. */
-function amount<N extends string>(name: N, wei: bigint): Record<N | `${N}Trac`, string> {
+export function amount<N extends string>(name: N, wei: bigint): Record<N | `${N}Trac`, string> {
   return { [name]: wei.toString(), [`${name}Trac`]: tokens(wei) } as Record<N | `${N}Trac`, string>;
 }
 
-const hex = (pair: string, bytes: number) => `0x${pair.repeat(bytes)}`;
+export const hex = (pair: string, bytes: number) => `0x${pair.repeat(bytes)}`;
 
 export const FIXTURE_IDS = {
   qwen14b: hex('14', 32),
@@ -64,7 +73,7 @@ const LABELS: Record<string, string> = {
 
 /** The secret `POST /keys` answers with here: shaped like a real one, good for nothing. */
 export const FIXTURE_SECRET = `dkgmk_${'0123456789abcdef'.repeat(3)}`;
-const txHash = (n: number) => hex(n.toString(16).padStart(2, '0'), 32);
+export const txHash = (n: number) => hex(n.toString(16).padStart(2, '0'), 32);
 
 /** Every sample, its times placed around `nowMs` so countdowns read the same on any day. */
 export function fixtureWorld(nowMs = Date.now()) {
@@ -262,7 +271,7 @@ export function fixtureWorld(nowMs = Date.now()) {
   };
 }
 
-type FixtureWorld = ReturnType<typeof fixtureWorld>;
+export type FixtureWorld = ReturnType<typeof fixtureWorld>;
 
 // ── the fixture node ────────────────────────────────────────────────────────
 
@@ -325,7 +334,7 @@ export function fixtureAnswer(scenario: FixtureScenario, req: FixtureRequest, no
   if (route.startsWith('/v1/')) {
     if (scenario === 'off') return gatewayRefusal(503, 'MarketplaceOff', 'The marketplace is off on this node');
     if (!/^Bearer dkgmk_[0-9a-f]{48}$/.test(auth)) return gatewayRefusal(401, 'unknown_key', 'an access key of this node is needed');
-    const funded = scenario === 'active' || scenario === 'viewer' || scenario === 'ending';
+    const funded = fundedScenario(scenario);
     if (method === 'GET' && route === '/v1/models') return { status: 200, body: funded ? world.models : { object: 'list', data: [] } };
     if (method === 'POST' && route === '/v1/chat/completions') {
       const model = String(body.model ?? '');
@@ -342,10 +351,11 @@ export function fixtureAnswer(scenario: FixtureScenario, req: FixtureRequest, no
   if (scenario === 'off') {
     return flat(503, 'MarketplaceOff', selling ? 'Selling is off on this node' : 'The marketplace is off on this node');
   }
+  if (selling && notSelling(scenario)) return flat(503, 'MarketplaceOff', 'Selling is off on this node');
   if (scenario === 'viewer' && (method !== 'GET' || ADMIN_ONLY_READS.has(route))) {
     return flat(403, 'NodeAdminRequired', 'A node-admin token is required');
   }
-  const funded = scenario === 'active' || scenario === 'viewer' || scenario === 'ending';
+  const funded = fundedScenario(scenario);
   const epochOf = (fallback: number) => (url.searchParams.has('epoch') ? Number(url.searchParams.get('epoch')) : fallback);
 
   if (method === 'GET') {
@@ -359,7 +369,7 @@ export function fixtureAnswer(scenario: FixtureScenario, req: FixtureRequest, no
       const asked = url.searchParams.has('epoch') ? all.filter((s) => s.epoch === epochOf(world.epoch)) : all;
       return { status: 200, body: { subscriptions: asked } };
     }
-    if (route === '/plan') return scenario === 'none' ? flat(404, 'PlanNotFound', 'PlanNotFound()') : { status: 200, body: world.plan(funded) };
+    if (route === '/plan') return neverBought(scenario) ? flat(404, 'PlanNotFound', 'PlanNotFound()') : { status: 200, body: world.plan(funded) };
     if (route === '/funding') return { status: 200, body: world.funding };
     if (route === '/accounts') return { status: 200, body: { accounts: world.accounts } };
     if (route === '/accounts/contracts') return { status: 200, body: world.contracts };
@@ -431,17 +441,4 @@ export function fixtureAnswer(scenario: FixtureScenario, req: FixtureRequest, no
     return { status: 200, body: { ...o, ...amount('nextPrice', BigInt(String(body.price ?? '0'))) } satisfies Offering };
   }
   return { status: 404, body: { error: 'Not found' } };
-}
-
-/** A `fetch` that answers /api/marketplace from the fixture node, for tests. */
-export function fixtureFetch(scenario: FixtureScenario, nowMs?: number): typeof fetch {
-  return (async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-    const headers: Record<string, string> = {};
-    new Headers(init?.headers).forEach((v, k) => { headers[k] = v; });
-    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
-    const answer = fixtureAnswer(scenario, { method: init?.method ?? 'GET', url, headers, body }, nowMs);
-    if (!answer) return new Response(JSON.stringify({ error: 'Not found' }), { status: 404 });
-    return new Response(JSON.stringify(answer.body), { status: answer.status, headers: { 'Content-Type': 'application/json', ...answer.headers } });
-  }) as typeof fetch;
 }
