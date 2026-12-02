@@ -34,6 +34,7 @@ import type { DKGAgent } from '../src/index.js';
 import type { ActivePublicContextGraphChainProof } from '../src/active-public-context-graph-chain-proof.js';
 import { holdsAuthoritativePublicDefinitionV1 } from '../src/context-graph-meta-confirmation.js';
 import { isPublicMetaDurabilityPending } from '../src/context-graph-public-meta-repair.js';
+import { LifecycleSyncMethods } from '../src/dkg-agent-lifecycle.js';
 import { Rfc64MetaBootstrapMethods } from '../src/dkg-agent-rfc64-meta-bootstrap.js';
 
 const OWNER = new ethers.Wallet(`0x${'74'.repeat(32)}`).address.toLowerCase() as EvmAddressV1;
@@ -73,6 +74,7 @@ interface AcceptedPolicyShape {
 interface BootstrapAgentOptions {
   /** What the one connected peer serves for the graph's `_meta`. */
   readonly served?: readonly Quad[];
+  readonly stopSignal?: AbortSignal;
   /** The accepted RFC-64 policy snapshot, `null` until the catalog holds one. */
   readonly accepted?: AcceptedPolicyShape | null;
   /** The connected peers the bootstrap may ask; default the one serving peer. */
@@ -119,6 +121,7 @@ function createBootstrapAgent(store: OxigraphStore, options: BootstrapAgentOptio
       work: () => Promise<T>,
     ): Promise<T> => work(),
     node: {
+      stopSignal: options.stopSignal,
       libp2p: {
         getConnections: () => [{ remotePeer: { toString: () => SERVING_PEER_ID } }],
       },
@@ -488,4 +491,82 @@ describe('RFC-64 metadata bootstrap: the definition from the chain when no peer 
       await store.close();
     }
   });
+});
+
+
+describe('unregistered public definition retry (#3207)', () => {
+  it.each(['disconnected', 'transport failure'] as const)('recovers without another subscribe after %s', async failure => {
+    const store = new OxigraphStore(), stop = new AbortController();
+    const peers: string[] = failure === 'disconnected' ? [] : [SERVING_PEER_ID];
+    const harness = createBootstrapAgent(store, { peers, stopSignal: stop.signal,
+      accepted: { policy: { accessPolicy: 0, source: { kind: 'owner-signed-unregistered', ownerAddress: OWNER } } } });
+    if (failure === 'transport failure') harness.fetchSyncPages.mockRejectedValueOnce(new Error('stream reset'));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      expect(await bootstrap(harness.agent)).toBe(failure === 'disconnected' ? 'no-connected-peers' : 'not-found');
+      expect(await rootMetaRows(store)).toEqual([]);
+      if (!peers.length) peers.push(SERVING_PEER_ID);
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(harness.fetchSyncPages).toHaveBeenCalledTimes(failure === 'disconnected' ? 0 : 1);
+      await vi.advanceTimersByTimeAsync(1);
+      await vi.waitFor(() => expect(harness.refreshMetaSyncedFlags).toHaveBeenCalledWith([contextGraphId]));
+      expect(await holdsAuthoritativePublicDefinitionV1(store, contextGraphId)).toBe(true);
+      expect(harness.resolveActivePublicContextGraphChainProof).not.toHaveBeenCalled();
+      expect(harness.agent.bindSubscriptionOnChainId).not.toHaveBeenCalled();
+      const count = harness.fetchSyncPages.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(3_600_000);
+      expect(harness.fetchSyncPages).toHaveBeenCalledTimes(count);
+    } finally { stop.abort(); vi.useRealTimers(); await store.close(); }
+  });
+
+  it('does not fetch if a definition arrived through another path while waiting', async () => {
+    const store = new OxigraphStore(), stop = new AbortController();
+    const peers: string[] = [];
+    const harness = createBootstrapAgent(store, { peers, stopSignal: stop.signal,
+      accepted: { policy: { accessPolicy: 0, source: { kind: 'owner-signed-unregistered', ownerAddress: OWNER } } } });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      expect(await bootstrap(harness.agent)).toBe('no-connected-peers');
+      await store.insert([...CANONICAL_PUBLIC_DECLARATION]); peers.push(SERVING_PEER_ID);
+      await vi.advanceTimersByTimeAsync(30_000);
+      await vi.waitFor(() => expect(vi.getTimerCount()).toBe(0));
+      expect(harness.fetchSyncPages).not.toHaveBeenCalled();
+    } finally { stop.abort(); vi.useRealTimers(); await store.close(); }
+  });
+
+  it('canonical unsubscribe aborts a pending retry and a new subscription gets fresh work', async () => {
+    const store = new OxigraphStore(), stop = new AbortController();
+    const harness = createBootstrapAgent(store, { stopSignal: stop.signal,
+      accepted: { policy: { accessPolicy: 0, source: { kind: 'owner-signed-unregistered', ownerAddress: OWNER } } } });
+    Object.defineProperties(harness.agent, {
+      config: { value: { rfc64CatalogExecutionPlan: { selectedAuthority: {} } } },
+      forceClearVmReconcileStateForContextGraph: { value: vi.fn() },
+      scheduleRfc64CatalogResponsibilityReconciliationV1: { value: vi.fn() },
+      contextGraphBindingState: { value: { delete: vi.fn() } },
+    });
+    const response = { quads: [...SERVED_DECLARATION], checkpointKey: 'retry', resumedFromOffset: 0, completed: true };
+    let release!: (value: typeof response) => void;
+    harness.fetchSyncPages.mockRejectedValueOnce(new Error('disconnected'))
+      .mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      expect(await bootstrap(harness.agent)).toBe('not-found');
+      await vi.advanceTimersByTimeAsync(30_000);
+      await vi.waitFor(() => expect(harness.fetchSyncPages).toHaveBeenCalledTimes(2));
+      const request = harness.fetchSyncPages.mock.calls[1] as unknown as [...unknown[], { signal: AbortSignal }];
+      const signal = (request[7] as { signal: AbortSignal }).signal;
+      expect(signal.aborted).toBe(false);
+      expect(LifecycleSyncMethods.prototype.deleteContextGraphSubscription.call(harness.agent, contextGraphId)).toBe(true);
+      expect(signal.aborted).toBe(true);
+      release(response);
+      expect(await bootstrap(harness.agent)).toBe('not-subscribed');
+      expect(await rootMetaRows(store)).toEqual([]);
+      const subscriptions = Reflect.get(harness.agent, 'subscribedContextGraphs') as Map<string, { subscribed: boolean }>;
+      subscriptions.set(contextGraphId, { subscribed: true });
+      expect(await bootstrap(harness.agent)).toBe('fetched');
+      expect(await holdsAuthoritativePublicDefinitionV1(store, contextGraphId)).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { release?.(response); stop.abort(); vi.useRealTimers(); await store.close(); }
+  });
+
 });
