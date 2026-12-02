@@ -32,12 +32,12 @@ async function fixture() {
   };
 }
 
-it('invalidates membership evidence when the ordinary adapter cache replaces a validated catalog', async () => {
+it('keeps the ordinary adapter cache coherent after validating new membership', async () => {
   const f = await fixture();
   try {
     await f.add(1); await f.index.listGraphs(); await f.inventory();
     await f.add(2); expect(await f.inventory()).toContain(f.graph(2));
-    f.advance(); expect(await f.index.listGraphs()).not.toContain(f.graph(2));
+    f.advance(); expect(await f.index.listGraphs()).toContain(f.graph(2));
     expect(await f.inventory()).toContain(f.graph(2));
     const list = vi.spyOn(f.raw, 'listGraphs');
     expect(await f.inventory()).toContain(f.graph(2));

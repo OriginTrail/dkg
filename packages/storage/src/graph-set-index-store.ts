@@ -666,7 +666,7 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
       // cannot overwrite a later ACK/normal snapshot that already published.
       if (!this.refreshCoordinator.tryPublish(scan)) {
         // Keep retry ownership beside scan-order fencing. A required revision
-        // cannot certify whichever ordinary cached snapshot won publication.
+        // cannot certify a competing publication with different membership.
         if (options?.graphInventoryRevision) continue;
         return this.catalog.current ?? next;
       }
