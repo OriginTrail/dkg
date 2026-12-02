@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { createGraphMembershipSnapshot } from '../src/sync/graph-membership-snapshot.js';
-import { createResponderFreshSwmMetaPlanMemo, readSwmMetaPage } from '../src/sync/responder/graph-plan.js';
+import { createResponderFreshSwmMetaPlanMemo, readSwmMetaPage, createResponderFreshSwmDataGraphPlanMemo, readSwmDataPage } from '../src/sync/responder/graph-plan.js';
 import { workspaceOpQuads } from './_helpers/sync-responder.js';
 import { createSessionPlanMemo } from '../src/sync/responder/session-plan-memo.js';
 import { createSessionPlanGetter } from '../src/sync/responder/responder-row-page.js';
@@ -150,6 +150,44 @@ it('a replacement SWM metadata page discovers the new operation after an overlap
     expect(result).toHaveLength(older.length + newer.length);
     expect(new Set(result.map(row => row.s))).toEqual(new Set([older[0].subject, newer[0].subject]));
     await expect(readSwmMetaPage({ ...params, offset: 5, refreshRowList: false, refreshGeneration: 'old' }))
+      .rejects.toThrow('expired');
+  } finally { held.resolve(); await Promise.allSettled([old, fresh]); await store.close(); }
+});
+
+
+it('a replacement SWM DATA page discovers new payload after an overlapping older discovery', async () => {
+  const store = new OxigraphStore();
+  const cg = 'data-generation-test';
+  const graph = `did:dkg:context-graph:${cg}/_shared_memory`;
+  const metaGraph = `${graph}_meta`;
+  const timestamp = '2026-12-01T01:00:00.000Z';
+  const oldRow = { graph, subject: 'urn:old', predicate: 'urn:name', object: '"old payload"' };
+  const newRow = { graph, subject: 'urn:new', predicate: 'urn:name', object: '"new payload"' };
+  await store.insert([...workspaceOpQuads(cg, 'old', oldRow.subject, metaGraph, timestamp), oldRow]);
+  const entered = deferred<void>(), held = deferred<void>();
+  const query = store.query.bind(store);
+  let intercepted = false;
+  vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
+    const result = await query(sparql, options);
+    if (!intercepted && sparql.includes('SELECT DISTINCT ?root WHERE') && sparql.includes('publishedAt')) {
+      intercepted = true; entered.resolve(); await held.promise;
+    }
+    return result;
+  });
+  const params = { store, contextGraphId: cg, graphMembership: createGraphMembershipSnapshot([graph, metaGraph]),
+    registeredSubGraphNames: [], cutoffIso: '2026-12-01T00:00:00.000Z', offset: 0, limit: 100,
+    rowListCacheKey: 'peer/data', refreshRowList: true, freshGraphPlanMemo: createResponderFreshSwmDataGraphPlanMemo() };
+  const old = readSwmDataPage({ ...params, refreshGeneration: 'old' });
+  await entered.promise;
+  await store.insert([...workspaceOpQuads(cg, 'new', newRow.subject, metaGraph, timestamp), newRow]);
+  const fresh = readSwmDataPage({ ...params, refreshGeneration: 'new' });
+  held.resolve();
+  try {
+    expect((await old).map(row => row.s)).toEqual([oldRow.subject]);
+    const result = await fresh;
+    expect(new Set(result.map(row => row.s))).toEqual(new Set([oldRow.subject, newRow.subject]));
+    expect(new Set(result.map(row => row.o))).toEqual(new Set([oldRow.object, newRow.object]));
+    await expect(readSwmDataPage({ ...params, offset: 1, refreshRowList: false, refreshGeneration: 'old' }))
       .rejects.toThrow('expired');
   } finally { held.resolve(); await Promise.allSettled([old, fresh]); await store.close(); }
 });
