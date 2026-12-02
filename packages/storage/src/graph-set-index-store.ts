@@ -667,10 +667,10 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
       // shared cache by scan start order so an older, slower background response
       // cannot overwrite a later ACK/normal snapshot that already published.
       if (!this.refreshCoordinator.tryPublish(scan)) {
-        // A revision scan validates only its own snapshot, never the ordinary
-        // catalog that happened to replace it. An unpublished result makes the
-        // caller retry against the current catalog rather than certify it.
-        return options?.graphInventoryRevision ? next : this.catalog.current ?? next;
+        // Keep retry ownership beside scan-order fencing. A required revision
+        // cannot certify whichever ordinary cached snapshot won publication.
+        if (options?.graphInventoryRevision) continue;
+        return this.catalog.current ?? next;
       }
       // This scan reflects every mutation up to `generation` (synchronous from
       // here — no await — so a concurrent write can't slip between the check and
@@ -686,7 +686,7 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
         });
       }
       this.replaceGraphSet(next, sourceForScan, this.now() - scanStarted);
-      this.listedRevisions.replaced(next, options?.graphInventoryRevision !== undefined);
+      this.listedRevisions.replaced(next, options?.graphInventoryRevision);
       return this.catalog.current!;
     }
   }
