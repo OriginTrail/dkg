@@ -169,6 +169,24 @@ export interface BackpressureRegistrySnapshot {
   failures: Array<{ scheduler: string; error: string }>;
 }
 
+/**
+ * Inclusive upper bounds (ms) of the queue-wait buckets; one more bucket counts anything longer.
+ *
+ * They grow by about 10 % per step: `round(1.1 ** k)` for k = 0, 1, 2 ... with duplicates dropped, up to 9412,
+ * then 10000 (the default queue-wait timeout). From 7 ms up a step is at most 15 %, so a bucket upper bound
+ * overstates the true value by that much at most, and "not worse than 25 %" can be judged on two of them;
+ * below 7 ms the whole-millisecond steps are coarser, which is within clock noise there.
+ *
+ * Do not change the list once a release ships it: the testnet test and the mainnet monitoring compare figures
+ * from different builds, which only works when both count in the same buckets.
+ */
+export const SCHEDULER_QUEUE_WAIT_BUCKET_UPPER_MS: readonly number[] = [
+  1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 26, 28, 31, 34, 37, 41, 45,
+  50, 55, 60, 66, 73, 80, 88, 97, 107, 117, 129, 142, 156, 172, 189, 208, 229, 252, 277, 304, 335, 368,
+  405, 446, 490, 539, 593, 653, 718, 790, 869, 956, 1051, 1156, 1272, 1399, 1539, 1693, 1862, 2048, 2253,
+  2479, 2726, 2999, 3299, 3629, 3992, 4391, 4830, 5313, 5844, 6429, 7072, 7779, 8557, 9412, 10000,
+];
+
 /** Optional interval accumulator driven only by tracker lifecycle transitions. */
 export interface SchedulerIntervalStats {
   recordQueueWait(lane: string, waitMs: number): void;
@@ -182,7 +200,7 @@ export interface SchedulerLaneWait {
   maxQueueWaitMs: number;
   /** Waits that ended in the interval (the sum of queueWaitBuckets). */
   queueWaitCount: number;
-  /** Fixed queue-wait buckets in the accumulator's published order, then overflow. */
+  /** Counts in SCHEDULER_QUEUE_WAIT_BUCKET_UPPER_MS order, followed by one overflow bucket. */
   queueWaitBuckets: number[];
 }
 

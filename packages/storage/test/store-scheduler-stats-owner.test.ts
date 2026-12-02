@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { BackpressureRegistry, SchedulerPressureTracker } from '@origintrail-official/dkg-core';
-import { StoreSchedulerStats } from '../src/store-scheduler-stats.js';
+import { BackpressureRegistry, SchedulerPressureTracker, SCHEDULER_QUEUE_WAIT_BUCKET_UPPER_MS } from '@origintrail-official/dkg-core';
+import { StoreSchedulerStats, STORE_QUEUE_WAIT_BUCKET_UPPER_MS } from '../src/store-scheduler-stats.js';
 import { StorePriorityScheduler } from '../src/store-priority-scheduler.js';
 
 describe('tracker-owned store intervals', () => {
@@ -31,6 +31,12 @@ describe('tracker-owned store intervals', () => {
     expect(first.queueWaits.map(x => [x.lane, x.queueWaitCount, x.maxQueueWaitMs])).toEqual([
       ['normal', 1, 10], ['ack', 1, 35], ['background', 1, 5],
     ]);
+    expect(STORE_QUEUE_WAIT_BUCKET_UPPER_MS).toBe(SCHEDULER_QUEUE_WAIT_BUCKET_UPPER_MS);
+    for (const wait of first.queueWaits) {
+      expect(wait.queueWaitBuckets).toHaveLength(SCHEDULER_QUEUE_WAIT_BUCKET_UPPER_MS.length + 1);
+      const bucket = SCHEDULER_QUEUE_WAIT_BUCKET_UPPER_MS.findIndex(bound => bound >= wait.maxQueueWaitMs);
+      expect(wait.queueWaitBuckets[bucket]).toBe(1);
+    }
     expect(first.rejections).toEqual([
       { lane: 'ack', family: 'agent.storageAck', reason: 'queue_wait_timeout', count: 1 },
       { lane: 'normal', family: 'publisher.asyncLift', reason: 'queue_full', count: 1 },
