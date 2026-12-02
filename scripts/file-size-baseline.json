@@ -63,7 +63,7 @@
     "packages/agent/src/sync/responder/graph-plan.ts": 3250,
     "packages/agent/src/sync/responder/sync-handler.ts": 1108,
     "packages/chain/src/chain-adapter.ts": 2707,
-    "packages/chain/src/chain-index/chain-index-tick.ts": 917,
+    "packages/chain/src/chain-index/chain-index-tick.ts": 901,
     "packages/chain/src/chain-index/knowledge-asset-read-model.ts": 804,
     "packages/chain/src/evm-adapter-base.ts": 5216,
     "packages/chain/src/evm-adapter-context-graph.ts": 1805,
