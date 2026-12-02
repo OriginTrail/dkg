@@ -129,6 +129,8 @@ const SNAPSHOT_PAGE_INDEX_CACHE_MAX = 64;
 const SNAPSHOT_FILE_PATTERN = /^([a-f0-9]{64})\.(?:nq|json)$/i;
 const SNAPSHOT_TEMP_FILE_PATTERN = /^([a-f0-9]{64})\.(?:nq|json|retired)\.\d+\.[a-f0-9-]+\.tmp$/i;
 const SNAPSHOT_FILE_STAT_CONCURRENCY = 64;
+const PRESSURE_REFERENCE_PASS_MS = 5_000;
+const PRESSURE_REFERENCE_PASS_CANDIDATES = 32;
 
 interface SnapshotStoreFile {
   path: string;
@@ -187,6 +189,7 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
   readonly lifecycle: WorkspaceSnapshotLifecycle;
   private readonly finalizedCollector: FinalizedSnapshotCollector;
   private readonly isSnapshotReferenced?: (ref: string) => Promise<boolean>;
+  private pressureCollectionCursor?: Pick<SnapshotStoreFileMetadata, 'mtimeMs' | 'path'>;
 
   constructor(
     private readonly directory: string,
@@ -516,40 +519,49 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
         snapshotFiles,
         now - this.gcConfig.minAgeMs,
       );
-      candidates.sort(
-        (left, right) => left.mtimeMs - right.mtimeMs || left.path.localeCompare(right.path),
-      );
-
-      let referenceCheckFailed = false;
-      for (const file of candidates) {
-        if (availableBytesAfter >= targetAvailableBytes || referenceCheckFailed) break;
+      candidates.sort(compareSnapshotAge);
+      const cursor = this.pressureCollectionCursor;
+      const resume = cursor ? candidates.findIndex(file => compareSnapshotAge(file, cursor) > 0) : 0;
+      const ordered = resume > 0 ? [...candidates.slice(resume), ...candidates.slice(0, resume)] : candidates;
+      const deadline = Date.now() + PRESSURE_REFERENCE_PASS_MS;
+      let examined = 0;
+      for (const file of ordered) {
+        if (availableBytesAfter >= targetAvailableBytes) break;
+        if (this.isSnapshotReferenced) {
+          if (examined >= PRESSURE_REFERENCE_PASS_CANDIDATES || Date.now() >= deadline) break;
+          examined += 1;
+          this.pressureCollectionCursor = file;
+        }
         try {
-          const collected = await this.lifecycleGate.tryCollect(file.hash, async () => {
+          const outcome = await this.lifecycleGate.tryCollect(file.hash, async () => {
             // A retirement may have been recorded after the directory scan.
             if (this.gcConfig.finalizedCleanupEnabled
-              && await existingFileSize(this.finalizedCollector.path(file.hash)) !== null) return false;
+              && await existingFileSize(this.finalizedCollector.path(file.hash)) !== null) return 'retained' as const;
             if (this.isSnapshotReferenced) {
               try {
                 if (await checkSnapshotReferenceWithDeadline(this.isSnapshotReferenced, `sha256:${file.hash}`)) {
-                  referencedSnapshots += 1;
-                  return false;
+                  return 'referenced' as const;
                 }
-              } catch (error) {
-                // One failed/timed-out primary read stops this pass, rather than waiting per file.
-                referenceCheckFailed = true;
-                throw error;
+              } catch {
+                return 'reference-failed' as const;
               }
             }
             await unlink(file.path);
+            this.pageIndexCache.delete(file.hash);
+            return 'deleted' as const;
+          });
+          if (outcome === undefined) skippedActiveFiles += 1;
+          else if (outcome === 'referenced') referencedSnapshots += 1;
+          else if (outcome === 'reference-failed') {
+            failedDeletions += 1;
+            break; // A primary read failure ends this pass, including one reported as ENOENT.
+          } else if (outcome === 'deleted') {
             deletedSnapshots += 1;
             deletedSnapshotBytes += file.size;
             availableBytesAfter += file.size;
-            this.pageIndexCache.delete(file.hash);
-            return true;
-          });
-          if (collected === undefined) skippedActiveFiles += 1;
+          }
         } catch (error) {
-          if (referenceCheckFailed || (error as NodeJS.ErrnoException).code !== 'ENOENT') failedDeletions += 1;
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') failedDeletions += 1;
         }
       }
     }
@@ -706,6 +718,13 @@ function parseLegacyJsonSnapshot(raw: string, ref: string): Quad[] | null {
 
 function canonicalSnapshotDigest(ref: string): string {
   return `sha256:${snapshotHash(ref)}`;
+}
+
+function compareSnapshotAge(
+  left: Pick<SnapshotStoreFileMetadata, 'mtimeMs' | 'path'>,
+  right: Pick<SnapshotStoreFileMetadata, 'mtimeMs' | 'path'>,
+): number {
+  return left.mtimeMs - right.mtimeMs || left.path.localeCompare(right.path);
 }
 
 async function filesystemSpace(directory: string): Promise<{

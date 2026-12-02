@@ -26,9 +26,10 @@ async function fixture(check: (ref: string) => Promise<boolean>, cleanup = false
   const store = open();
   await store.putSnapshot({ digest: ref, quads });
   await utimes(snapshotPath(directory, ref), 0, 0);
-  return { store, open, directory, path: snapshotPath(directory, ref), pressure: () => { free = GIB; } };
+  return { store, open, directory, path: snapshotPath(directory, ref), pressure: () => { free = GIB; }, setFree: (bytes: number) => { free = bytes; } };
 }
 afterEach(async () => {
+  vi.useRealTimers();
   for (const store of stores.splice(0)) store.stopGarbageCollection();
   for (const directory of dirs.splice(0)) await rm(directory, { recursive: true, force: true });
 });
@@ -50,8 +51,8 @@ describe('pressure eviction respects live references without a retirement marker
     } finally { await rdf.close(); }
   });
 
-  it('keeps an unmarked file when the reference query fails and refuses a capacity-consuming write', async () => {
-    const check = vi.fn(async () => { throw new Error('primary unavailable'); });
+  it.each(['EIO', 'ENOENT'])('keeps an unmarked file when a reference query fails with %s and refuses a capacity-consuming write', async code => {
+    const check = vi.fn(async () => { throw Object.assign(new Error('primary unavailable'), { code }); });
     const f = await fixture(check);
     const other = makeQuads(2, 'other');
     const otherRef = workspacePublicQuadsDigest(other);
@@ -81,6 +82,43 @@ describe('pressure eviction respects live references without a retirement marker
     expect(await f.store.collectGarbage()).toMatchObject({ deletedSnapshots: 0, referencedSnapshots: 1 });
     referenced = false;
     expect(await f.store.collectGarbage()).toMatchObject({ deletedSnapshots: 1 });
+  });
+
+  it.each([0, 1_000])('bounds a write behind many retained candidates and resumes fairly (%i ms per successful check)', async readMs => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const seen = new Set<string>();
+    const check = vi.fn(async (candidate: string) => {
+      // Model successful remote reads consuming time without making the test sleep.
+      vi.setSystemTime(Date.now() + readMs);
+      seen.add(candidate);
+      return true;
+    });
+    const f = await fixture(check);
+    const refs = [ref];
+    for (let i = 1; i < 100; i++) {
+      const rows = makeQuads(1, `retained-${i}`);
+      const digest = workspacePublicQuadsDigest(rows);
+      refs.push(digest);
+      await f.store.putSnapshot({ digest, quads: rows });
+      await utimes(snapshotPath(f.directory, digest), 0, 0);
+    }
+    f.setFree(10 * GIB); // pressure, but this small write fits above the hard reserve
+    const next = makeQuads(1, 'new-write');
+    const start = Date.now();
+    await f.store.putSnapshot({ digest: workspacePublicQuadsDigest(next), quads: next });
+    expect(Date.now() - start).toBeLessThanOrEqual(7_000);
+    expect(check.mock.calls.length).toBeLessThanOrEqual(32);
+    expect(check.mock.calls.length).toBeGreaterThan(0);
+    // Each pass continues past the retained prefix rather than inspecting it forever.
+    for (let pass = 0; pass < 25 && !refs.every(candidate => seen.has(candidate)); pass++) {
+      check.mockClear();
+      const before = Date.now();
+      expect((await f.store.collectGarbage()).deletedSnapshots).toBe(0);
+      expect(Date.now() - before).toBeLessThanOrEqual(7_000);
+      expect(check.mock.calls.length).toBeLessThanOrEqual(32);
+    }
+    expect(refs.every(candidate => seen.has(candidate))).toBe(true);
+    for (const candidate of refs) await expect(stat(snapshotPath(f.directory, candidate))).resolves.toBeDefined();
   });
 
   it('times out a stuck reference query and ignores its late unreferenced answer', async () => {

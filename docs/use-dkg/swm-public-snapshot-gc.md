@@ -62,6 +62,15 @@ hold shared leases through their metadata commit even when finalized cleanup is
 off. If protected files prevent reclaiming the reserve, new writes receive
 `SNAPSHOT_STORAGE_CAPACITY` instead of deleting those files.
 
+A reference-aware pressure pass examines at most 32 candidates within a
+five-second scheduling budget (an in-flight query can use its remaining
+two-second deadline). The next pass resumes after the last examined age/path,
+so retained files cannot starve later candidates. This cursor is process-local;
+a restarted store begins with the oldest files again. The bound covers candidate
+reference checks; the existing filesystem directory/stat scan is unchanged.
+After the bounded pass, write admission still reads free space again and only
+accepts a write that fits above the hard reserve.
+
 Standalone file-store integrations that omit `isSnapshotReferenced` retain the
 older age-only policy: metadata may still refer to an evicted digest. Such
 integrations should install `snapshotReferenceCheck(store)` or disable pressure
