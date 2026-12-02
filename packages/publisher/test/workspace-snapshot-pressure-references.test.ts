@@ -16,9 +16,10 @@ async function fixture(check: (ref: string) => Promise<boolean>, cleanup = false
   const directory = await mkdtemp(join(tmpdir(), 'snapshot-pressure-refs-'));
   dirs.push(directory);
   let free = 100 * GIB;
+  const logs: string[] = [];
   const open = () => {
     const store = new FileWorkspacePublicSnapshotStore(directory, undefined, {
-      gc: { finalizedCleanupEnabled: cleanup, minAgeMs: 0 },
+      gc: { finalizedCleanupEnabled: cleanup, minAgeMs: 0 }, log: message => { logs.push(message); },
       isSnapshotReferenced: check, getAvailableBytes: async () => free,
     });
     store.stopGarbageCollection(); stores.push(store); return store;
@@ -26,7 +27,7 @@ async function fixture(check: (ref: string) => Promise<boolean>, cleanup = false
   const store = open();
   await store.putSnapshot({ digest: ref, quads });
   await utimes(snapshotPath(directory, ref), 0, 0);
-  return { store, open, directory, path: snapshotPath(directory, ref), pressure: () => { free = GIB; }, setFree: (bytes: number) => { free = bytes; } };
+  return { store, open, directory, logs, path: snapshotPath(directory, ref), pressure: () => { free = GIB; }, setFree: (bytes: number) => { free = bytes; } };
 }
 afterEach(async () => {
   vi.useRealTimers();
@@ -52,7 +53,7 @@ describe('pressure eviction respects live references without a retirement marker
   });
 
   it.each(['EIO', 'ENOENT'])('keeps an unmarked file when a reference query fails with %s and refuses a capacity-consuming write', async code => {
-    const check = vi.fn(async () => { throw Object.assign(new Error('primary unavailable'), { code }); });
+    const check = vi.fn(async (_ref: string) => { throw Object.assign(new Error('primary unavailable'), { code }); });
     const f = await fixture(check);
     const other = makeQuads(2, 'other');
     const otherRef = workspacePublicQuadsDigest(other);
@@ -61,6 +62,7 @@ describe('pressure eviction respects live references without a retirement marker
     f.pressure();
     expect(await f.store.collectGarbage()).toMatchObject({ failedDeletions: 1, deletedSnapshots: 0 });
     expect(check).toHaveBeenCalledTimes(1);
+    expect(f.logs).toEqual([`[SWM-SNAPSHOT-GC] pressure collection reference-failed for ${check.mock.calls[0]![0].slice(7)}: primary unavailable`]);
     await expect(stat(snapshotPath(f.directory, otherRef))).resolves.toBeDefined();
     await expect(stat(f.path)).resolves.toBeDefined();
     const next = makeQuads(2, 'new');
@@ -128,6 +130,7 @@ describe('pressure eviction respects live references without a retirement marker
     f.pressure();
     try {
       expect(await f.store.collectGarbage()).toMatchObject({ failedDeletions: 1, deletedSnapshots: 0 });
+      expect(f.logs).toEqual([`[SWM-SNAPSHOT-GC] pressure collection reference-failed for ${ref.slice(7)}: Snapshot reference check timed out`]);
       release(); await new Promise<void>(resolve => setImmediate(resolve));
       await expect(stat(f.path)).resolves.toBeDefined();
       expect(await f.store.getSnapshot(ref)).toEqual(quads);

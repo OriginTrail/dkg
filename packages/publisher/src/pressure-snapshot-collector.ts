@@ -5,11 +5,14 @@ const REFERENCE_PASS_MS = 5_000;
 const REFERENCE_PASS_CANDIDATES = 32;
 interface PressureCandidate { readonly hash: string; readonly path: string; readonly size: number; readonly mtimeMs: number }
 type Cursor = Pick<PressureCandidate, 'mtimeMs' | 'path'>;
-type CandidateOutcome = 'retained' | 'referenced' | 'reference-failed' | 'deleted' | 'busy' | 'missing' | 'delete-failed';
+type CandidateOutcome =
+  | { kind: 'retained' | 'referenced' | 'deleted' | 'busy' | 'missing' }
+  | { kind: 'reference-failed' | 'delete-failed'; error: unknown };
 interface PressureCollectorOptions {
   readonly isSnapshotReferenced?: (ref: string) => Promise<boolean>;
   readonly isRetired: (hash: string) => Promise<boolean>;
   readonly onDeleted: (hash: string) => void;
+  readonly log?: (message: string) => void;
 }
 function compareAge(left: Cursor, right: Cursor): number {
   return left.mtimeMs - right.mtimeMs || left.path.localeCompare(right.path);
@@ -41,13 +44,13 @@ export class PressureSnapshotCollector {
         this.cursor = { mtimeMs: file.mtimeMs, path: file.path };
       }
       const outcome = await this.examine(file);
-      if (outcome === 'busy') effects.busy += 1;
-      else if (outcome === 'referenced') effects.referenced += 1;
-      else if (outcome === 'reference-failed') {
+      if (outcome.kind === 'busy') effects.busy += 1;
+      else if (outcome.kind === 'referenced') effects.referenced += 1;
+      else if (outcome.kind === 'reference-failed' || outcome.kind === 'delete-failed') {
         effects.failed += 1;
-        break;
-      } else if (outcome === 'delete-failed') effects.failed += 1;
-      else if (outcome === 'deleted') {
+        this.options.log?.(`[SWM-SNAPSHOT-GC] pressure collection ${outcome.kind} for ${file.hash}: ${outcome.error instanceof Error ? outcome.error.message : String(outcome.error)}`);
+        if (outcome.kind === 'reference-failed') break;
+      } else if (outcome.kind === 'deleted') {
         effects.deleted += 1;
         effects.bytes += file.size;
       }
@@ -57,26 +60,26 @@ export class PressureSnapshotCollector {
 
   private async examine(file: PressureCandidate): Promise<CandidateOutcome> {
     try {
-      return await this.lifecycleGate.tryCollect(file.hash, async () => {
+      return await this.lifecycleGate.tryCollect<CandidateOutcome>(file.hash, async () => {
         // A retirement may have been recorded after discovery. Keep it with the finalized collector.
-        if (await this.options.isRetired(file.hash)) return 'retained';
+        if (await this.options.isRetired(file.hash)) return { kind: 'retained' };
         if (this.options.isSnapshotReferenced) {
           try {
             if (await checkSnapshotReferenceWithDeadline(this.options.isSnapshotReferenced, `sha256:${file.hash}`)) {
-              return 'referenced';
+              return { kind: 'referenced' };
             }
-          } catch {
+          } catch (error) {
             // Any primary-reference failure stops the pass, including ENOENT.
-            return 'reference-failed';
+            return { kind: 'reference-failed', error };
           }
         }
         await unlink(file.path);
         this.options.onDeleted(file.hash);
-        return 'deleted';
-      }) ?? 'busy';
+        return { kind: 'deleted' };
+      }) ?? { kind: 'busy' };
     } catch (error) {
       // A filesystem ENOENT only means this candidate vanished; later candidates are still safe to examine.
-      return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'delete-failed';
+      return (error as NodeJS.ErrnoException).code === 'ENOENT' ? { kind: 'missing' } : { kind: 'delete-failed', error };
     }
   }
 }

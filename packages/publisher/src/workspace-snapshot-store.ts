@@ -228,6 +228,7 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
       },
     });
     this.pressureCollector = new PressureSnapshotCollector(this.lifecycleGate, {
+      log: this.log,
       isSnapshotReferenced: options.isSnapshotReferenced,
       isRetired: async hash => this.gcConfig.finalizedCleanupEnabled
         && await existingFileSize(this.finalizedCollector.path(hash)) !== null,
