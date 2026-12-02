@@ -8,8 +8,9 @@
  * - **What can be sold.** A saved query whose IRI its fields compute to, a
  *   SELECT, run on Verifiable Memory, of a graph that the chain says is
  *   public, or that is private and that the chain says the node's own default
- *   identity owns now: never as local metadata says, which can lag a transfer.
- *   A graph whose access or owner the chain does not say is not sold.
+ *   identity owns now: both read from one finalized snapshot of the graph its
+ *   id is registered as, never as local metadata says, which can lag a
+ *   transfer. A graph whose access or owner the chain does not say is not sold.
  * - **Pinned.** The catalog is read when the seller loads and at each tick
  *   (`describe`); a call runs the definition read then, whatever the catalog
  *   holds meanwhile. Whether the graph may be sold is checked again at each
@@ -65,13 +66,16 @@ export function isSelectTemplate(sparql: string): boolean {
   return operation.kind === 'read' && operation.form === 'SELECT';
 }
 
-/** Whether the node may sell queries of a graph: a public one, or a private one the chain says its own default identity owns. */
+/**
+ * Whether the node may sell queries of a graph: a public one, or a private one its own default identity owns now, as
+ * one finalized snapshot of the graph its id is registered as says. Never as the agent's policy cache says: its keys
+ * mix slot numbers with local names, so a local graph named "42" could pass as public slot 42.
+ */
 export async function graphSellable(node: DKGAgent, contextGraphId: string, signal?: AbortSignal): Promise<boolean> {
-  const { accessPolicy } = await node.getContextGraphOnChainPolicy(contextGraphId, { signal });
-  if (accessPolicy === 0) return true;
-  if (accessPolicy !== 1) return false;
-  const [owner, self] = [await node.getContextGraphOnChainOwner(contextGraphId, { signal }), node.getDefaultAgentAddress()];
-  return owner !== undefined && self !== undefined && owner === self.toLowerCase();
+  const access = await node.getContextGraphOnChainAccess(contextGraphId, { signal });
+  if (access?.accessPolicy === 0) return true;
+  const self = node.getDefaultAgentAddress();
+  return access?.accessPolicy === 1 && access.owner !== undefined && self !== undefined && access.owner === self.toLowerCase();
 }
 
 /** A call service's backend for a saved query of the node's catalog (the module comment). */

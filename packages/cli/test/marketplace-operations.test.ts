@@ -316,9 +316,8 @@ describe("an operation's backend", () => {
   function nodeWith(items: QueryCatalogItem[] = [ITEM], over: Record<string, unknown> = {}) {
     return {
       ...IDENTITIES,
-      getContextGraphOnChainPolicy: vi.fn(async () => ({ accessPolicy: 0 })),
-      // The chain names no owner: a private graph is not one the node may sell.
-      getContextGraphOnChainOwner: vi.fn(async () => undefined),
+      // Public, and of no owner the chain names: made private, it is not one the node may sell.
+      getContextGraphOnChainAccess: vi.fn(async () => ({ accessPolicy: 0 })),
       getDefaultAgentAddress: vi.fn(() => SELF),
       canReadContextGraph: vi.fn(async () => true),
       query: vi.fn(async (_sparql: string, options: { view?: string }) => ({
@@ -383,7 +382,7 @@ describe("an operation's backend", () => {
     ['the Graph Computer is off', () => { runtime = null; }, /the Graph Computer is off/],
     ['it has no settings', () => { config = undefined; }, /the Graph Computer is off/],
     ['the gate refuses it', () => { config = { programBindings: [approval({ sparqlRead: { toolIri: 'urn:x:y' } as never })] }; }, /SPARQL of its own/],
-    ['a graph it reads may not be sold', (o: Record<string, unknown>) => { o.getContextGraphOnChainPolicy = vi.fn(async () => ({ accessPolicy: 1 })); }, /cg-sold is not a graph this node may sell/],
+    ['a graph it reads may not be sold', (o: Record<string, unknown>) => { o.getContextGraphOnChainAccess = vi.fn(async () => ({ accessPolicy: 1 })); }, /cg-sold is not a graph this node may sell/],
     ['its executor cannot read it', (o: Record<string, unknown>) => { o.canReadContextGraph = vi.fn(async () => false); }, /cannot read cg-sold/],
     ['its saved query is gone', (o: Record<string, unknown>) => { o.items = []; }, /a saved query that is not the one approved/],
     ['its saved query changed', (o: Record<string, unknown>) => { o.items = [{ ...ITEM, sparql: 'SELECT ?d WHERE { ?d ?p ?o }' }]; }, /not the one approved/],
@@ -467,7 +466,7 @@ describe("an operation's backend", () => {
   }
   /** A node whose `graph` alone is private and not its own, its identities still able to read it. */
   const sellingAllBut = (graph: string) =>
-    nodeWith([ITEM], { getContextGraphOnChainPolicy: vi.fn(async (g: string) => ({ accessPolicy: g === graph ? 1 : 0 })) });
+    nodeWith([ITEM], { getContextGraphOnChainAccess: vi.fn(async (g: string) => ({ accessPolicy: g === graph ? 1 : 0 })) });
 
   it('describes none when a child it calls is of a graph the node may not sell, though its own graph may be sold', async () => {
     callingAcross();
@@ -521,12 +520,12 @@ describe("an operation's backend", () => {
     const read = new AbortController();
     const definition = await backendOf(node).describe(read.signal) as GraphOperationDefinition;
     expect(definition).toMatchObject({ operationIri: OP });
-    expect(node.getContextGraphOnChainPolicy).toHaveBeenCalledWith(CG, { signal: read.signal });
+    expect(node.getContextGraphOnChainAccess).toHaveBeenCalledWith(CG, { signal: read.signal });
     expect(node.query).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ signal: read.signal }));
     const of = limits();
     invoke.mockResolvedValue({ outputs: [] });
     await backendOf(node).run(definition, [], of, { requestDigest: DIGEST, repeat: false });
-    expect(node.getContextGraphOnChainPolicy).toHaveBeenLastCalledWith(CG, { signal: of.signal });
+    expect(node.getContextGraphOnChainAccess).toHaveBeenLastCalledWith(CG, { signal: of.signal });
     // A read the seller stops while its compile waits its turn: that compile never starts, and the read fails.
     compile.mockClear();
     let release!: () => void;
@@ -603,7 +602,7 @@ describe("an operation's backend", () => {
   it('starts nothing once the seller stopped waiting for the call, its graph\'s policy read after that', async () => {
     const definition = await described();
     let answer: ((policy: { accessPolicy: number }) => void) | undefined;
-    const slow = nodeWith([ITEM], { getContextGraphOnChainPolicy: vi.fn(() => new Promise((resolve) => { answer = resolve; })) });
+    const slow = nodeWith([ITEM], { getContextGraphOnChainAccess: vi.fn(() => new Promise((resolve) => { answer = resolve; })) });
     const controller = new AbortController();
     const running = backendOf(slow).run(definition, [], { ...limits(), signal: controller.signal }, { requestDigest: DIGEST, repeat: false });
     await vi.waitFor(() => expect(answer).toBeDefined());
@@ -620,12 +619,12 @@ describe("an operation's backend", () => {
     const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
     try {
       // Its program may take 20 s of the call's 30 s: a policy read of 15 s leaves too little.
-      const slow = nodeWith([ITEM], { getContextGraphOnChainPolicy: vi.fn(async () => { now += 15_000; return { accessPolicy: 0 }; }) });
+      const slow = nodeWith([ITEM], { getContextGraphOnChainAccess: vi.fn(async () => { now += 15_000; return { accessPolicy: 0 }; }) });
       await expect(backendOf(slow).run(definition, [], limits(), { requestDigest: DIGEST, repeat: false })).rejects.toThrow(/too little of the call's time/);
       expect(invoke).not.toHaveBeenCalled();
       // One of 5 s leaves enough: it runs.
       invoke.mockResolvedValue({ outputs: [] });
-      const quick = nodeWith([ITEM], { getContextGraphOnChainPolicy: vi.fn(async () => { now += 5_000; return { accessPolicy: 0 }; }) });
+      const quick = nodeWith([ITEM], { getContextGraphOnChainAccess: vi.fn(async () => { now += 5_000; return { accessPolicy: 0 }; }) });
       expect(await backendOf(quick).run(definition, [], limits(), { requestDigest: DIGEST, repeat: false })).toEqual([]);
     } finally {
       clock.mockRestore();

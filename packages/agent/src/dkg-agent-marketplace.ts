@@ -34,16 +34,20 @@ export class MarketplaceAgentMethods extends DKGAgentBase {
   }
 
   /**
-   * The address that owns a context graph now, as the chain's finalized authority index says: from a projection
-   * served fresh, of an active graph bound to this id, never from local metadata, which can lag a transfer.
-   * `undefined` when the index cannot tell (none, a graph not registered, inactive or bound to another name, a stale
-   * or unread projection): a caller deciding what this node may do with the graph fails closed.
+   * A context graph's access policy and owner now, both from one finalized authority snapshot of the graph this id is
+   * registered as: active, and bound to the name the chain committed. Never from the policy cache, whose keys mix slot
+   * numbers with local names (a local graph named "42" would take slot 42's entry), nor from local metadata, which can
+   * lag a transfer.
+   * - `accessPolicy` (0 public, 1 private) never changes on chain: a projection served stale still says it.
+   * - `owner`, lowercased, moves on chain: only a projection served fresh says it.
+   * `undefined` when the index cannot tell (none, a graph not registered, inactive or bound to another name, an unread
+   * projection): a caller deciding what this node may do with the graph fails closed.
    */
-  async getContextGraphOnChainOwner(
+  async getContextGraphOnChainAccess(
     this: DKGAgent,
     contextGraphId: string,
     options: { signal?: AbortSignal; maxAgeMs?: number } = {},
-  ): Promise<string | undefined> {
+  ): Promise<{ accessPolicy: 0 | 1; owner?: string } | undefined> {
     const { signal } = options;
     if (
       this.chain?.contextGraphAuthorityIndexRevisionReader?.readContextGraphAuthorityIndexSnapshots === undefined
@@ -66,17 +70,16 @@ export class MarketplaceAgentMethods extends DKGAgentBase {
       BigInt(onChainId),
       createOperationContext('resolve'),
     );
-    // Ownership moves on chain, as the publish bit does: it is taken only from a projection served fresh.
-    if (read.kind !== 'policies' || !finalizedPublishPolicyIsFreshV1(read.served, options.maxAgeMs ?? ON_CHAIN_PUBLISH_POLICY_CACHE_TTL_MS)) {
-      return undefined;
-    }
+    if (read.kind !== 'policies') return undefined;
     // A name bound to the slot of its own number is still a name, checked against the one the chain committed: only a
     // bare slot reference goes unchecked (the shared read skips the check whenever the two strings are equal).
     if (
       binding.provenance !== 'numeric-id'
       && !localContextGraphIdMatchesCommittedNameHash(contextGraphId, read.nameHash, (localId) => this.isWireIdKeyedSubscription(localId))
     ) return undefined;
-    return read.owner.toLowerCase();
+    // Ownership moves on chain, as the publish bit does: it is taken only from a projection served fresh.
+    const fresh = finalizedPublishPolicyIsFreshV1(read.served, options.maxAgeMs ?? ON_CHAIN_PUBLISH_POLICY_CACHE_TTL_MS);
+    return { accessPolicy: read.accessPolicy, ...(fresh ? { owner: read.owner.toLowerCase() } : {}) };
   }
 
   /**

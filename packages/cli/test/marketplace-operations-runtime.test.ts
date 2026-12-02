@@ -31,6 +31,7 @@ function sellerOf(f: Fixture, operationIri: string) {
   Object.assign(f.agent, {
     getLocalAgentMode: (address: string) => (address.toLowerCase() === owner.toLowerCase() ? 'custodial' : undefined),
     getContextGraphOnChainPolicy: async () => ({ accessPolicy: 0 }),
+    getContextGraphOnChainAccess: async () => ({ accessPolicy: 0 }),
     getContextGraphOwner: async () => null,
     getDefaultAgentAddress: () => owner,
   });

@@ -96,7 +96,7 @@ describe("the daemon's seller at boot", () => {
       catalogSlug: 'devices', catalogName: 'Devices', rank: 1, catalogRank: 0, parameters: [{ name: 'line', type: 'iri' }],
     });
     Object.assign(agent, {
-      getContextGraphOnChainPolicy: async () => ({ accessPolicy: 0 }),
+      getContextGraphOnChainAccess: async () => ({ accessPolicy: 0 }),
       getDefaultAgentAddress: () => SIGNER.address,
       query: async (_sparql: string, options: { view?: string }) => ({
         bindings: options.view === 'verifiable-memory' ? encodeQueryCatalogBindings([savedQuery]) : [],

@@ -19,7 +19,8 @@ import {
   type QueryCatalogItem,
 } from '@origintrail-official/dkg-core';
 import { DKGQueryEngine } from '@origintrail-official/dkg-query';
-import { QueryResultTooLargeError, type DKGAgent } from '@origintrail-official/dkg-agent';
+import { ethers } from 'ethers';
+import { DKGAgent, QueryResultTooLargeError } from '@origintrail-official/dkg-agent';
 import { CallRefused, callServiceIdOf, type CallDefinition, type Gateway } from '@origintrail-official/dkg-marketplace';
 import { callDefinitionOfItem, catalogQueryBackend, graphSellable, isSelectTemplate } from '../src/daemon/marketplace-calls.js';
 import { MARKETPLACE_GATEWAY_ROUTES, isMarketplaceGatewayRoute } from '../src/daemon/routes/marketplace-gateway-paths.js';
@@ -42,19 +43,53 @@ function itemOf(over: { sparql?: string; view?: 'verifiable-memory' | 'working-m
 }
 
 /**
- * A node whose catalog holds `items` in Verifiable Memory, of a graph whose access is `policy` and that the chain says
- * `owner` owns now (`null`: the chain cannot tell). Its local metadata names the node itself as the curator whatever
- * the chain says.
+ * A node whose catalog holds `items` in Verifiable Memory, of a graph whose access the chain says is `policy` (none:
+ * it cannot tell, and then of its owner neither) and that it says `owner` owns now (`null`: it cannot tell). Its local
+ * metadata names the node itself as the curator whatever the chain says.
  */
 function nodeWith(items: QueryCatalogItem[], policy: { accessPolicy?: number }, owner: string | null = SELF.toLowerCase()) {
   return {
-    getContextGraphOnChainPolicy: vi.fn(async () => policy),
-    getContextGraphOnChainOwner: vi.fn(async () => owner ?? undefined),
+    // Read at each call: a test may change the graph's access between two.
+    getContextGraphOnChainAccess: vi.fn(async () => (policy.accessPolicy === 0 || policy.accessPolicy === 1
+      ? { accessPolicy: policy.accessPolicy, ...(owner !== null ? { owner } : {}) }
+      : undefined)),
     getContextGraphOwner: vi.fn(async () => `did:dkg:agent:${SELF}`),
     getDefaultAgentAddress: vi.fn(() => SELF),
     query: vi.fn(async (_sparql: string, options: { view?: string }) => ({
       bindings: options.view === 'verifiable-memory' ? encodeQueryCatalogBindings(items) : [],
     })),
+    store: { query: vi.fn(async () => ({ type: 'bindings', bindings: [] })) },
+  } as unknown as DKGAgent & { query: ReturnType<typeof vi.fn> };
+}
+
+/**
+ * A node whose sale check runs the agent's own reads over what a daemon's agent can hold: a local graph named "42"
+ * registered as slot 7, whose finalized snapshot says `slot7`; and, in the agent's policy cache, slot 42's public
+ * policy under the key "42", where a read of slot 42 (another graph, registered there) put it.
+ */
+function cachedSlotNode(slot7: { accessPolicy: 0 | 1; owner: string }) {
+  const owner = ethers.getAddress(slot7.owner);
+  const snapshot = {
+    chainId: '20430', governanceContract: `0x${'11'.repeat(20)}`, contextGraphId: '7', owner, active: true, accessPolicy: slot7.accessPolicy,
+    publishPolicy: 0, publishAuthority: owner, publishAuthorityAccountId: '1', participantAgents: [], nameHash: ethers.keccak256(ethers.toUtf8Bytes('42')),
+    ownershipEra: '1', policyVersion: '1', rosterVersion: '1', sourceBlockNumber: '100', sourceBlockHash: `0x${'33'.repeat(32)}`,
+  };
+  return {
+    getContextGraphOnChainPolicy: DKGAgent.prototype.getContextGraphOnChainPolicy,
+    getContextGraphOnChainAccess: DKGAgent.prototype.getContextGraphOnChainAccess,
+    localContextGraphProvenance: { hasLocalCreate: () => false },
+    onChainAccessPolicyCache: new Map([['42', 0]]),
+    onChainPublishPolicyCache: new Map([['42', 0]]),
+    onChainPublishPolicyCacheUpdatedAt: new Map([['42', Date.now()]]),
+    chain: { contextGraphAuthorityIndexRevisionReader: { readContextGraphAuthorityIndexSnapshots: async () => new Map() } },
+    resolveContextGraphRegistrationBinding: async () => ({ kind: 'registered', onChainId: 7n, provenance: 'authoritative' }),
+    readFinalizedContextGraphAuthoritySnapshotV1: async (id: bigint) => (
+      id === 7n ? { kind: 'snapshot', snapshot, served: { source: 'cache', ageMs: 0 } } : { kind: 'absent' }
+    ),
+    isWireIdKeyedSubscription: () => false,
+    log: { warn: () => undefined },
+    getDefaultAgentAddress: () => SELF,
+    query: vi.fn(async () => ({ bindings: [] })),
     store: { query: vi.fn(async () => ({ type: 'bindings', bindings: [] })) },
   } as unknown as DKGAgent & { query: ReturnType<typeof vi.fn> };
 }
@@ -103,6 +138,23 @@ describe('what a node may sell', () => {
     vi.mocked(node.getDefaultAgentAddress).mockReturnValue(undefined);
     expect(await graphSellable(node, CG)).toBe(false);
   });
+
+  it('takes no public policy the agent cached for another graph: a local graph named "42", registered as private slot 7, is not slot 42', async () => {
+    const other = '0x0000000000000000000000000000000000000002';
+    const node = cachedSlotNode({ accessPolicy: 1, owner: other });
+    // The agent's policy read answers "42" from its cache, with slot 42's policy: public.
+    expect(await node.getContextGraphOnChainPolicy('42')).toMatchObject({ accessPolicy: 0 });
+    expect(await graphSellable(node, '42')).toBe(false);
+    const item = itemOf();
+    const backend = catalogQueryBackend(node, { contextGraphId: '42', query: item.queryIri });
+    expect(await backend.describe()).toBeNull();
+    await expect(backend.run(callDefinitionOfItem('42', item)!, { line: 'urn:example:line:A' }, limits()))
+      .rejects.toThrow('42 is no longer a graph this node may sell');
+    expect(node.query).not.toHaveBeenCalled();
+    // Slot 7 owned by the node itself, or public, is sold.
+    expect(await graphSellable(cachedSlotNode({ accessPolicy: 1, owner: SELF }), '42')).toBe(true);
+    expect(await graphSellable(cachedSlotNode({ accessPolicy: 0, owner: other }), '42')).toBe(true);
+  });
 });
 
 describe("a call service's definition, read from the catalog", () => {
@@ -138,15 +190,14 @@ describe("a call service's definition, read from the catalog", () => {
     expect(await describe([itemOf({ view: 'working-memory' })], itemOf({ view: 'working-memory' }).queryIri)).toBeNull();
   });
 
-  it("reads the graph's access, its owner and the catalog with the signal that stops a definition read", async () => {
+  it("reads the graph's access and owner, and the catalog, with the signal that stops a definition read", async () => {
     const item = itemOf();
     const node = nodeWith([item], { accessPolicy: 1 });
     const { signal } = new AbortController();
     expect(await catalogQueryBackend(node, { contextGraphId: CG, query: item.queryIri }).describe(signal)).not.toBeNull();
     // The very signal, each time: any two signals compare as equal objects.
     const signalOf = (call: unknown[] | undefined) => (call?.[1] as { signal?: AbortSignal } | undefined)?.signal;
-    expect(signalOf(vi.mocked(node.getContextGraphOnChainPolicy).mock.calls[0])).toBe(signal);
-    expect(signalOf(vi.mocked(node.getContextGraphOnChainOwner).mock.calls[0])).toBe(signal);
+    expect(signalOf(vi.mocked(node.getContextGraphOnChainAccess).mock.calls[0])).toBe(signal);
     expect(signalOf(node.query.mock.calls[0])).toBe(signal);
   });
 
@@ -185,8 +236,8 @@ describe('a call service run against the query engine', () => {
     ]);
     const engine = new DKGQueryEngine(store);
     const query = vi.fn((sparql: string, options: Record<string, unknown>) => engine.query(sparql, options));
-    const getContextGraphOnChainPolicy = async () => ({ accessPolicy: 0 });
-    return { node: { query, getDefaultAgentAddress: () => SELF, getContextGraphOnChainPolicy } as unknown as DKGAgent, query };
+    const getContextGraphOnChainAccess = async () => ({ accessPolicy: 0 });
+    return { node: { query, getDefaultAgentAddress: () => SELF, getContextGraphOnChainAccess } as unknown as DKGAgent, query };
   }
 
   const definitionOf = (sparql: string, subGraph = '__context_graph'): CallDefinition => ({
@@ -229,7 +280,7 @@ describe('a call service run against the query engine', () => {
     const tooLarge = new QueryResultTooLargeError(4_096, 9_000);
     const node = {
       getDefaultAgentAddress: () => undefined,
-      getContextGraphOnChainPolicy: async () => ({ accessPolicy: 0 }),
+      getContextGraphOnChainAccess: async () => ({ accessPolicy: 0 }),
       query: vi.fn().mockRejectedValueOnce(tooLarge)
         .mockRejectedValueOnce(Object.assign(new Error('a store response over its bytes'), { code: 'STORE_RESPONSE_TOO_LARGE' }))
         .mockRejectedValueOnce(new Error('the store is down')),
