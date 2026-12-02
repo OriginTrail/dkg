@@ -322,7 +322,7 @@ export class ReadGraphStore implements TripleStoreDecorator {
     send: (options: QueryOptions | undefined) => Promise<T>,
   ): Promise<T> {
     this.syncRecovery();
-    if (this.runtime.mirror.size === 0) return this.runtime.writes.track(send(options));
+    if (this.runtime.mirror.size === 0 && !pattern.graph) return this.runtime.writes.track(send(options));
     if (!pattern.graph) return Promise.reject(new ReadGraphWriteRefusedError('deleteByPattern', 'a pattern delete must name its graph'));
     const { subject, predicate, object } = pattern;
     return this.maintain(method, { kind: 'delete-matching', graph: pattern.graph, pattern: { subject, predicate, object } }, options, send,
@@ -331,8 +331,8 @@ export class ReadGraphStore implements TripleStoreDecorator {
 
   private declaredUpdate(options: UpdateOptions | undefined, send: (options: UpdateOptions | undefined) => Promise<void>): Promise<void> {
     this.syncRecovery();
-    if (this.runtime.mirror.size === 0) return this.runtime.writes.track(send(options));
     const written = options?.writtenGraphs;
+    if (this.runtime.mirror.size === 0 && written === undefined) return this.runtime.writes.track(send(options));
     if (written === undefined) {
       return Promise.reject(new ReadGraphWriteRefusedError('update', 'it does not declare the graphs it writes (writtenGraphs)'));
     }

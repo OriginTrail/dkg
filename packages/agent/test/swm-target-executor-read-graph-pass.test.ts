@@ -39,7 +39,7 @@ function retries(rounds: number, error?: Error): void {
 }
 
 const stores: TripleStore[] = [];
-function executor(store: TripleStore = new OxigraphStore()) {
+function executorForStore(store: TripleStore) {
   stores.push(store);
   const requestReadGraphBuild = vi.fn();
   const ports = {
@@ -61,7 +61,9 @@ function executor(store: TripleStore = new OxigraphStore()) {
   };
 }
 
-describe('the read-graph build pass after a private recovery', () => {
+describe.each(['layered', 'unlayered'] as const)('the read-graph build pass on a %s store', kind => {
+  const executor = (store?: TripleStore) => executorForStore(store ?? (kind === 'layered'
+    ? new ReadGraphStore(new OxigraphStore(), readGraphBackendRuntime(undefined), 'oxigraph') : new OxigraphStore()));
   afterEach(async () => {
     vi.mocked(publicSync.runSharedMemorySync).mockReset();
     vi.mocked(recovery.recoverContextGraphSwm).mockReset();
@@ -205,6 +207,38 @@ describe('the read-graph build pass after a private recovery', () => {
     });
     retries(1); await recover();
     expect(requestReadGraphBuild).not.toHaveBeenCalled();
+  });
+
+  it('lets the layered storage scope drain a write started before the round throws', async () => {
+    const raw = new OxigraphStore();
+    const store = new ReadGraphStore(raw, readGraphBackendRuntime(undefined), 'oxigraph');
+    const { requestReadGraphBuild, recover } = executor(store);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let started!: () => void;
+    const sending = new Promise<void>(resolve => { started = resolve; });
+    const insert = raw.insert.bind(raw);
+    vi.spyOn(raw, 'insert').mockImplementation(async (...args) => {
+      started(); await gate; await insert(...args); throw new Error('committed but response failed');
+    });
+    let write: Promise<unknown> | undefined;
+    vi.mocked(recovery.recoverContextGraphSwm).mockImplementationOnce(async options => {
+      write = Promise.allSettled([options.store.insert([{
+        subject: 'urn:pending:s', predicate: 'urn:p', object: '"written"', graph: SNAPSHOT_GRAPH,
+      }])]);
+      await sending;
+      throw new Error('round failed with a pending write');
+    });
+    retries(1);
+    const result = Promise.allSettled([recover()]);
+    try {
+      await sending;
+      expect(requestReadGraphBuild).not.toHaveBeenCalled();
+      release();
+      expect(await result).toMatchObject([{ status: 'rejected', reason: new Error('round failed with a pending write') }]);
+      expect(await raw.countQuads(SNAPSHOT_GRAPH)).toBe(1);
+      expect(requestReadGraphBuild).toHaveBeenCalledOnce();
+    } finally { release(); await result; await write; }
   });
 
   it('is not asked for when the recovery failed before writing', async () => {

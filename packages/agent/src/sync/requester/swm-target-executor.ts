@@ -192,7 +192,7 @@ export class SwmTargetExecutorV1 {
     const ctx = createOperationContext('sync');
     const admission = () => this.#getSubGraphAdmission(target.contextGraphId);
     let snapshotLease: PrivateSwmSnapshotWalkLease | undefined;
-    const snapshots = new SnapshotImportRound();
+    const snapshots = new SnapshotImportRound(this.#ports.store, target.contextGraphId);
     const options: Omit<RecoverContextGraphSwmOptions, 'deadline' | 'workAdmission'> = {
       ctx,
       remotePeerId: target.remotePeerId,
@@ -249,7 +249,7 @@ export class SwmTargetExecutorV1 {
       logWarn: this.#ports.logWarn,
       recoveryGuard: target.recoveryGuard,
     };
-    const result = await snapshots.run(this.#ports.store, target.contextGraphId, () => recoverContextGraphSwmWithProgressRetries({
+    const result = await snapshots.run(() => recoverContextGraphSwmWithProgressRetries({
       window,
       createRoundDeadline: () => this.#ports.createContextGraphSyncDeadline(1),
       onRetry: target.onRetry,
@@ -285,7 +285,7 @@ export class SwmTargetExecutorV1 {
         snapshotRecoveryOrder: 'recent-balanced' as const,
       }
       : { kind: 'ordinary' as const };
-    const snapshots = new SnapshotImportRound();
+    const snapshots = new SnapshotImportRound(this.#ports.store, target.contextGraphId);
     const storeInsert = (quads: Quad[]) => quads.length ? snapshots.observe(async () => {
       // A peer's copy of an operation already held here carries the peer's
       // own publishedAt; the operation keeps one.
@@ -294,7 +294,7 @@ export class SwmTargetExecutorV1 {
       });
       await this.#registerSyncedSubGraphs(target, quads);
     }) : Promise.resolve();
-    return snapshots.run(this.#ports.store, target.contextGraphId, () => runSharedMemorySync({
+    return snapshots.run(() => runSharedMemorySync({
       mode,
       freshSnapshot: target.freshSnapshot,
       ctx: target.ctx,
