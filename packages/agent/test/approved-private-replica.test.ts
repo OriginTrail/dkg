@@ -2471,7 +2471,7 @@ describe('approved private bare-name replica authorization', () => {
     expect(fixture.receiver.resolveActiveAcceptedRfc64PrivateUnregisteredRosterV1(
       CONTEXT_GRAPH_ID,
     )).toBeUndefined();
-    expect(admission(secondMember)).toBeUndefined();
+    expect(admission(secondMember)).toBe('legacy');
     await expect(canUseSharedMemory(secondMember)).resolves.toBe(false);
     await expect(canUseSharedMemory(fixture.memberAddress)).resolves.toBe(true);
 
@@ -2484,7 +2484,7 @@ describe('approved private bare-name replica authorization', () => {
     expect(fixture.receiver.resolveActiveAcceptedRfc64PrivateUnregisteredRosterV1(
       CONTEXT_GRAPH_ID,
     )?.slice().sort()).toEqual([OWNER, fixture.memberAddress, secondMember].sort());
-    expect(admission(secondMember)).toBe(true);
+    expect(admission(secondMember)).toBe('allowed');
   });
 
   it('stops reading through accepted catalog authority once the join request is replaced', async () => {

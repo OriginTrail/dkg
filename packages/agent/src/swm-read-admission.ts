@@ -1,11 +1,15 @@
-import { ContextGraphReadAuthorityUnavailableError, type ContextGraphReadAuthorityDecision } from './context-graph-read-authority.js';
+import { admitContextGraphReadCaller, ContextGraphReadAuthorityUnavailableError, type ContextGraphReadAuthorityDecision } from './context-graph-read-authority.js';
 import type { ContextGraphMetadataConfirmation } from './context-graph-meta-confirmation.js';
+/** One RFC-64 decision, including delegation to the legacy authority lane. */
+export type Rfc64SharedMemoryAuthority = 'allowed' | 'denied' | 'pending' | 'legacy';
 type AdmissionDecision = { outcome: 'allowed' | 'denied' };
 export type PrivateRootLegacyLaneAdmission = AdmissionDecision | {
   outcome: 'unavailable'; source: 'legacy-membership'; error: unknown;
 };
 /** Shared admission facts; each failure has one explicitly discriminated shape. */
 export type SwmReadAdmission = PrivateRootLegacyLaneAdmission | {
+  outcome: 'pending'; source: 'catalog-authority';
+} | {
   outcome: 'unavailable'; source: 'confirmed-metadata';
   confirmation: Extract<ContextGraphMetadataConfirmation, { outcome: 'unavailable' }>;
 } | { outcome: 'unavailable'; source: 'read-authority';
@@ -40,7 +44,7 @@ export function resolvePrivateRootLegacyLaneAdmission(reads: {
 }
 
 export async function resolveSharedMemoryAdmission(reads: {
-  readonly acceptedAuthority: boolean | undefined;
+  readonly authority: Rfc64SharedMemoryAuthority;
   legacyLane(): Promise<PrivateRootLegacyLaneAdmission>;
   confirmedMetadata(): Promise<ContextGraphMetadataConfirmation>;
   readAuthority(): Promise<ContextGraphReadAuthorityDecision>;
@@ -48,12 +52,13 @@ export async function resolveSharedMemoryAdmission(reads: {
 }): Promise<SwmReadAdmission> {
   reads.signal?.throwIfAborted();
   try {
-    const accepted = reads.acceptedAuthority;
-    if (accepted === true) return { outcome: 'allowed' };
-    if (accepted === false) {
+    const authority = reads.authority;
+    if (authority === 'allowed') return { outcome: 'allowed' };
+    if (authority === 'denied' || authority === 'pending') {
       const legacy = await reads.legacyLane();
       reads.signal?.throwIfAborted();
-      if (legacy.outcome !== 'allowed') return legacy;
+      if (legacy.outcome !== 'allowed') return legacy.outcome === 'denied' && authority === 'pending'
+        ? { outcome: 'pending', source: 'catalog-authority' } : legacy;
     }
     const confirmation = await reads.confirmedMetadata();
     reads.signal?.throwIfAborted();
@@ -81,4 +86,25 @@ export function sharedMemoryAdmissionError(contextGraphId: string,
     case 'read-authority': return new ContextGraphReadAuthorityUnavailableError(contextGraphId, admission.decision);
     case 'confirmed-metadata': return new Error('Context Graph metadata chain proof unavailable', { cause: admission.confirmation.proof });
   }
+}
+
+/** A local creator can distinguish a pending catalog from an empty graph.
+ * The fresh caller grant must already exist; this never admits a data read.
+ * Other callers retain the existing denial to avoid exposing graph readiness.
+ */
+export function assertSharedMemoryQueryReadiness(
+  contextGraphId: string,
+  admission: SwmReadAdmission,
+  readAuthority: ContextGraphReadAuthorityDecision | undefined,
+  callerAgentAddress: string | undefined,
+  node: { hasLocalCreate(): boolean; isLocalAgent(address: string): boolean },
+): void {
+  if (admission.outcome !== 'pending'
+    || readAuthority?.outcome !== 'allowed'
+    || admitContextGraphReadCaller(readAuthority, callerAgentAddress).outcome !== 'admitted'
+    || !node.hasLocalCreate()
+    || (callerAgentAddress !== undefined && !node.isLocalAgent(callerAgentAddress))) return;
+  throw new ContextGraphReadAuthorityUnavailableError(contextGraphId, {
+    source: readAuthority.source, reason: 'shared-memory-catalog-authority-pending', dependency: 'local-state',
+  });
 }
