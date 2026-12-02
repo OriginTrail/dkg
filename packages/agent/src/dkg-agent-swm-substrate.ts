@@ -911,6 +911,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
       if (!isRegistered) await this.reconcileSwmHostModeSubscription(contextGraphId);
       return;
     }
+    if (authorityRead.subscriptionWithdrawn()) return;
     authorityRead.logAnswer({ session, canUseSharedMemory, isRegistered, log: this.log, ctx });
     if (!canUseSharedMemory) {
       if (isRegistered) {
