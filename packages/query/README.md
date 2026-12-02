@@ -35,6 +35,14 @@ fields; it cannot range over another context graph or memory view. Local scoped
 queries reject explicit out-of-scope `GRAPH <iri>` targets and `FROM` /
 `FROM NAMED` clauses because those would let caller SPARQL redefine the dataset.
 
+On Oxigraph, scoped `GRAPH` blocks preserve the backend's native row counts and
+unbound graph variables, including `VALUES`, nested `OPTIONAL`, and subquery
+patterns that do not require a triple in the outer graph. Such queries use only
+graphs held by the selected view: fixed roots are checked per read, while member
+graphs come from the scoped inventory. Missing fixed roots do not become empty
+named graphs merely because the route permits them. This behavior applies to
+the embedded, worker, and managed HTTP Oxigraph adapters.
+
 Remote raw SPARQL handled by `QueryHandler` remains stricter: `GRAPH`, `FROM`,
 and `FROM NAMED` clauses are rejected before execution. Structured remote
 lookups such as `ENTITIES_BY_TYPE` and `ENTITY_TRIPLES` continue to build their

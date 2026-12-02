@@ -37,7 +37,6 @@ import {
   ChainIndexTick,
   chainEventLogFloorKey,
   chainEventLogStateReadRefusal,
-  chainEventLogTopicSetVersion,
   chainIndexAuthorityAnchorHolds,
   createChainEventLogSubscription,
   createChainIndexAuthorityPageSource,
@@ -320,7 +319,7 @@ export function createEvmChainIndexRuntime(
   options: EvmChainIndexRuntimeOptions,
 ): EvmChainIndexRuntime {
   const registry = chainIndexRegistry(options);
-  const eventScanTopicSetVersion = chainEventLogTopicSetVersion(registry.topicSet());
+  const eventScanTopicSetVersion = registry.topicSetVersion();
   const readTip = options.readTipProvider;
   const now = options.now ?? (() => Date.now());
 
