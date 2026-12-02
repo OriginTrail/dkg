@@ -267,6 +267,47 @@ describe('automatic join admission when the store is busy (#3366)', () => {
       `Automatic join admission for "${CONTEXT_GRAPH}" could not release its approval reservation: ledger unavailable`);
   });
 
+  it.each([
+    ['policy-mode', 'policy-disabled-before-commit'],
+    ['policy-epoch', 'policy-disabled-before-commit'],
+    ['policy-owner', 'policy-disabled-before-commit'],
+    ['target-error', 'policy-target-invalid-before-commit:authority changed'],
+    ['target-owner', 'policy-owner-changed-before-commit'],
+    ['member-cap', 'member-cap-reached-before-commit'],
+  ] as const)('releases the reservation if %s changes before the membership commit', async (change, reason) => {
+    let reserved = false;
+    const otherOwnerDid = `did:dkg:agent:${AGENT}`;
+    const run = harness([ok], {
+      assertJoinPolicyTarget: async () => {
+        if (reserved && change === 'target-error') throw new Error('authority changed');
+        return { ownerDid: reserved && change === 'target-owner' ? otherOwnerDid : OWNER_DID,
+          ownerAgentAddress: OWNER_ADDRESS, memberCount: 1 };
+      },
+      getActiveMembers: async () => reserved && change === 'member-cap'
+        ? Array.from({ length: POLICY.maxMembers! }, (_, index) => `0x${index.toString(16).padStart(40, '0')}`)
+        : [OWNER_ADDRESS],
+    });
+    run.policyStore.load.mockImplementation(async () => ({
+      ...POLICY,
+      ...(reserved && change === 'policy-mode' ? { mode: 'manual' as const } : {}),
+      ...(reserved && change === 'policy-epoch' ? { updatedAt: POLICY.updatedAt + 1 } : {}),
+      ...(reserved && change === 'policy-owner' ? { ownerDid: otherOwnerDid } : {}),
+    }));
+    run.policyStore.reserveAutomaticApproval.mockImplementation(async () => {
+      reserved = true;
+      return { allowed: true, contextGraphApprovalsLastHour: 1, nodeApprovalsLastHour: 1 };
+    });
+    await expect(run.process()).resolves.toMatchObject({ status: 'pending', autoApproved: false, reason });
+    expect(reserved).toBe(true);
+    expect(run.policyStore.releaseAutomaticApproval).toHaveBeenCalledTimes(1);
+    expect(run.policyStore.releaseAutomaticApproval).toHaveBeenCalledWith(expect.objectContaining({ reason }));
+    expect(run.pendingAudit()).toEqual([expect.objectContaining({ reason,
+      eventType: change === 'member-cap' ? 'join_admission_throttled' : 'join_auto_decision' })]);
+    expect(run.policyStore.markAutomaticApprovalRepairPending).not.toHaveBeenCalled();
+    expect(run.host.commitPreparedJoinRequestApproval).not.toHaveBeenCalled();
+    expect(run.host.markRetryableAdmission).not.toHaveBeenCalled();
+  });
+
   it.each(['prepare', 'repair-record-false', 'repair-record-error'] as const)(
     'releases exactly once when preparation ends at %s', async step => {
       const run = harness([ok], step === 'prepare' ? {
