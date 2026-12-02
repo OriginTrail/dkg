@@ -396,25 +396,15 @@ describe('reserved shared-memory slot (#3251)', () => {
     }
   });
 
-  it('admits a reserved-slot-only pull like any other shared-memory pull where no reserve applies', async () => {
+  it('refuses reserved-only work when the reserve is disabled, leaving general capacity free', async () => {
     process.env[RESERVE_ENV] = '0';
     const policy = oneSlotNoQueue();
-    const messages: string[] = [];
-    const pull = hold({
-      ...safetyNetPull(policy, 'urn:cg:in-use'),
-      logInfo: (_ctx, message) => { messages.push(message); },
-    });
-    try {
-      await Promise.race([pull.started, pull.done]);
-      expect(messages).toEqual([
-        'Sync backpressure running shared-memory:urn:cg:in-use:peer (global inflight=1/1, queued=0/0)',
-      ]);
-      await expect(withGlobalSyncBackpressure(largeTransfer(policy), async () => undefined))
-        .rejects.toMatchObject({ reason: 'queue_full' });
-    } finally {
-      pull.release();
-      await pull.done;
-    }
+    const work = vi.fn(async () => undefined);
+    await expect(withGlobalSyncBackpressure(safetyNetPull(policy, 'urn:cg:in-use'), work))
+      .rejects.toMatchObject({ reason: 'queue_full' });
+    expect(work).not.toHaveBeenCalled();
+    await withGlobalSyncBackpressure(largeTransfer(policy), work);
+    expect(work).toHaveBeenCalledTimes(1);
   });
 
   it('keeps its own queue: shared-memory waiters neither fill the general queue nor are displaced from it', async () => {

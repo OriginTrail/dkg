@@ -103,6 +103,11 @@ export interface CatchupPlaneSourceOverride {
   sourceOverride?: SyncAdmissionSource;
 }
 
+/** Admission for one shared-memory attempt, including every retry. */
+export interface CatchupSharedMemoryContext extends CatchupPlaneContext {
+  reservedSlotOnly?: boolean;
+}
+
 /**
  * The single point of truth for "what source does this catch-up admit under".
  *
@@ -160,7 +165,10 @@ export interface CatchupPlanePolicyOptions<
   /** Durable-first by default; selected graph-complete SWM may lead explicitly. */
   planeOrder?: 'durable-first' | 'shared-first';
   syncDurable: (context: CatchupPlaneContext) => Promise<TDurable>;
-  syncSharedMemory: (context: CatchupPlaneContext) => Promise<TShared>;
+  syncSharedMemory: (context: CatchupSharedMemoryContext) => Promise<TShared>;
+  /** Opt into a shared-memory attempt using only reserved capacity after
+   * durable deferral. Its success cannot prove the deferred durable plane. */
+  allowReservedSharedMemoryAfterDurableDeferral?: boolean;
 }
 
 export interface CatchupPlanePolicyResult<
@@ -359,8 +367,8 @@ export async function runCatchupPlaneWithPolicy<T extends CatchupPlaneResult>(
  * Canonical foreground/background catch-up policy shared by the in-agent and
  * worker-backed runners. Durable-first remains the default. A caller with an
  * independently verified graph-complete SWM authority may request shared-first;
- * whichever plane leads owns the deferral boundary, so the second plane never
- * consumes capacity after the leading plane was locally deferred.
+ * a deferred leading plane suppresses the second plane unless the caller supplies
+ * an independent reserved-only SWM admission after durable deferral.
  */
 export function runCatchupPlanesWithPolicy<
   TDurable extends CatchupPlaneResult,
@@ -391,8 +399,13 @@ export async function runCatchupPlanesWithPolicy<
 >(
   options: CatchupPlanePolicyOptions<TDurable, TShared>,
 ): Promise<CatchupPlanePolicyResult<TDurable, TShared>> {
+  const runShared = (reservedSlotOnly = false) => runCatchupPlaneWithPolicy(
+    options.mode,
+    context => options.syncSharedMemory({ ...context, ...(reservedSlotOnly ? { reservedSlotOnly: true } : {}) }),
+    options,
+  );
   if (options.planeOrder === 'shared-first' && options.includeSharedMemory) {
-    const shared = await runCatchupPlaneWithPolicy(options.mode, options.syncSharedMemory, options);
+    const shared = await runShared();
     if ((shared.deferredBackpressure ?? 0) > 0) {
       return {
         durable: null,
@@ -404,6 +417,11 @@ export async function runCatchupPlanesWithPolicy<
     return { durable, shared, skippedPlanes: {} };
   }
   const durable = await runCatchupPlaneWithPolicy(options.mode, options.syncDurable, options);
+  if (options.includeSharedMemory && (durable.deferredBackpressure ?? 0) > 0
+    && options.allowReservedSharedMemoryAfterDurableDeferral) {
+    const shared = await runShared(true);
+    return { durable, shared, skippedPlanes: {} };
+  }
   if (!options.includeSharedMemory || (durable.deferredBackpressure ?? 0) > 0) {
     return {
       durable,
@@ -414,6 +432,6 @@ export async function runCatchupPlanesWithPolicy<
     };
   }
 
-  const shared = await runCatchupPlaneWithPolicy(options.mode, options.syncSharedMemory, options);
+  const shared = await runShared();
   return { durable, shared, skippedPlanes: {} };
 }

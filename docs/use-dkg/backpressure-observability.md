@@ -171,3 +171,12 @@ Observation never blocks the work it observes:
 - one broken source shows in the registry's `failures` list and does not hide healthy sources;
 - a failing log callback does not stop the monitor;
 - the monitor's timer stops when the daemon shuts down.
+
+### Catch-up after durable admission is deferred
+
+A catch-up whose durable admission remains deferred can still pull shared memory
+through its independent reserved slot. The pull and its continuation passes never
+borrow a general slot, even if one becomes free. A full reserve uses its existing
+bounded queue; disabling the reserve refuses reserved-only work. Ordinary pulls
+may still use general capacity. Durable deferral remains in the result and is not
+converted into a successful Verified Memory completion by shared-memory progress.

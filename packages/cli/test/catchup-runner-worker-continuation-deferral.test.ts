@@ -1,3 +1,4 @@
+import { sharedMemoryRequest } from './helpers/catchup-shared-memory-request.js';
 // A best-effort CONTINUATION pass must never demote a job that already
 // succeeded, and denial must count DISTINCT peers once the walk can repeat.
 //
@@ -74,7 +75,7 @@ describe('#2050 continuation passes must not demote a successful job', () => {
           case 'syncDurable':
             return durableResult();
           case 'syncSharedMemory': {
-            sharedCalls.push(String(args[0]));
+            sharedCalls.push(String(sharedMemoryRequest(args).peerId));
             return sharedCalls.length === 1
               ? partialSharedRound(2, 3)
               : { ...partialSharedRound(2, 3), deferredBackpressure: 1 };
@@ -143,7 +144,7 @@ describe('#2050 continuation passes must not demote a successful job', () => {
           case 'syncDurable':
             return durableResult();
           case 'syncSharedMemory': {
-            sharedCalls.push(String(args[0]));
+            sharedCalls.push(String(sharedMemoryRequest(args).peerId));
             return { ...partialSharedRound(2, 3), deniedPhases: 1 };
           }
           default:

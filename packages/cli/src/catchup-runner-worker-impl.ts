@@ -1,6 +1,7 @@
 import { parentPort } from 'node:worker_threads';
 import {
   CATCHUP_MAX_CONCURRENT_PEER_SYNCS,
+  CatchupPeerStates,
   CATCHUP_STOP_ON_PROOF,
   SwmCatchupPassTracker,
   catchupPassNowMs,
@@ -15,6 +16,7 @@ import {
   runCatchupPlaneWithPolicy,
   runCatchupPlanesWithPolicy,
   type CatchupPlaneContext,
+  type CatchupSharedMemoryContext,
   type DurableProgressClassification,
   type DurableSyncResult,
   type SharedMemorySyncResult,
@@ -24,6 +26,7 @@ import {
 import {
   runSwmCatchupContinuations,
 } from '@origintrail-official/dkg-agent/dist/sync/catchup-pass-policy.js';
+import type { CatchupSharedMemoryRequest } from './catchup-shared-memory-request.js';
 import {
   addCatchupPlaneEvidence,
   catchupPeerPlaneEvidence,
@@ -35,7 +38,6 @@ import {
 } from './catchup-proof.js';
 import {
   catchupPeerResponded,
-  catchupPeerSucceeded,
   isCatchupPlaneNotAttempted,
   type CatchupJobResult,
   type CatchupLegacySharedMemoryFallback,
@@ -438,6 +440,7 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
 
   // Isolate per-peer failures: if one peer's sync steps throw, aggregate what we
   // can from the other peers instead of failing the entire subscribe/catch-up.
+  const peerStates = new CatchupPeerStates();
   const syncPeer = async (peerId: string, pass: CatchupPassContext): Promise<PeerRound> => {
     // A graph-owner bridge peer is only the scheduler entry point. It is not
     // evidence that this peer is the metadata-resolved curator and therefore
@@ -484,9 +487,7 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
             ...rawDurable,
             verifiedPrivateOnlyResponses: rawDurable.verifiedPrivateOnlyResponses ?? 0,
           }));
-    const syncSharedMemory = (
-      { priority, source }: CatchupPlaneContext,
-    ): Promise<CatchupSharedMemoryPlane | NotAttemptedPlane> => {
+    const syncSharedMemory = (admission: CatchupSharedMemoryContext): Promise<CatchupSharedMemoryPlane | NotAttemptedPlane> => {
       // A foreground subscribe job is already scoped to one explicit CG. For
       // public SWM, make RFC-64 selected scheduling and bounded continuation the
       // default on every candidate peer. This does NOT make every candidate an
@@ -498,14 +499,13 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
           && !prepared.isPrivateContextGraph,
         terminalBoundaryRequired: authoritativeSharedMemoryPeerIds.has(peerId),
       };
-      return invoke<CatchupSharedMemoryRpcResult>(
-        'syncSharedMemory',
+      const rpcRequest: CatchupSharedMemoryRequest = {
         peerId,
-        request.contextGraphId,
-        priority,
-        source,
-        policy.selectedSchedulingRequested,
-      )
+        contextGraphId: request.contextGraphId,
+        ...peerStates.forPeer(peerId).sharedMemoryAdmission(admission),
+        selectedScheduling: policy.selectedSchedulingRequested,
+      };
+      return invoke<CatchupSharedMemoryRpcResult>('syncSharedMemory', rpcRequest)
         .then((result) => (isCatchupPlaneNotAttempted(result)
           ? result
           : normalizeCatchupSharedMemoryResult(result, policy)))
@@ -564,16 +564,14 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
     const round = await runCatchupPlanesWithPolicy({
       mode: 'foreground',
       includeSharedMemory: needSharedMemory,
-      // Preserve the durable-before-SWM dependency for ordinary candidates.
-      // Only an explicit graph-complete SWM provider earns the shared-first
-      // optimization; selected scheduling still applies when the SWM plane is
-      // admitted below.
       planeOrder: needSharedMemory && authoritativeSharedMemoryPeerIds.has(peerId)
         ? 'shared-first'
         : 'durable-first',
       syncDurable,
       syncSharedMemory,
+      allowReservedSharedMemoryAfterDurableDeferral: true,
     });
+    peerStates.forPeer(peerId).observeDurable(round.durable);
     return {
       peerId,
       fromDurableAuthority,
@@ -719,7 +717,7 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
     // completed with no timeout. Mirrors the inline
     // `syncContextGraphFromConnectedPeers` path so both runners report the
     // same shape.
-    if (catchupPeerSucceeded(
+    if (peerStates.forPeer(peerId).succeeded(
       durable,
       shared,
       peerDenied,

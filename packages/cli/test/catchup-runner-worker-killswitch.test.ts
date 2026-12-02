@@ -1,3 +1,4 @@
+import { sharedMemoryRequest } from './helpers/catchup-shared-memory-request.js';
 // Pins the operator kill-switch for the issue #2006 progressive walk.
 //
 // `DKG_CATCHUP_STOP_ON_PROOF=0` must restore the PREVIOUS behaviour exactly:
@@ -170,7 +171,7 @@ describe('catch-up progressive walk kill-switch', () => {
           return durableResult();
         }
         case 'syncSharedMemory': {
-          sharedCalls.push(args[0] as string);
+          sharedCalls.push(sharedMemoryRequest(args).peerId as string);
           inFlight += 1;
           peak = Math.max(peak, inFlight);
           await delay(2);
