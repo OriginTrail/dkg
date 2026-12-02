@@ -60,7 +60,8 @@ import {
   repairChainAttestedPublicMetaProjection,
   type ChainAttestedPublicMetaRepairResult,
 } from './context-graph-public-meta-repair.js';
-import { curatorMetaRefreshCoolingDown, runCuratorMetaRefreshFromPeer } from './curator-meta-refresh.js';
+import { runCuratorMetaRefreshFromPeer } from './curator-meta-refresh.js';
+import { curatorMetaRefreshCoolingDown, type CuratorMetaRefreshOwner } from './curator-meta-refresh-policy.js';
 import { rfc64UnregisteredAuthorityOwnerV1 } from
   './rfc64/unregistered-authority-transport-v1.js';
 
@@ -88,6 +89,7 @@ const rfc64MetadataBootstrapsInFlightV1 = new WeakMap<
   Map<string, {
     proofKey?: string;
     signal?: AbortSignal;
+    executionOwner?: CuratorMetaRefreshOwner;
     promise: Promise<Rfc64CatalogMetadataBootstrapOutcomeV1>;
   }>
 >();
@@ -106,26 +108,28 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
     signal?: AbortSignal,
     registeredPublicProof?: Readonly<RegisteredPublicMetadataBootstrapProofV1>,
   ): Promise<Rfc64CatalogMetadataBootstrapOutcomeV1> {
-    const stopSignal = this.node.stopSignal;
+    const workLifetime = this.workLifetime;
+    const generation = workLifetime.generation;
     const subscription = this.subscribedContextGraphs.get(contextGraphId);
     return this.getRfc64CatalogMetadataBootstrapAttemptV1(contextGraphId, signal, registeredPublicProof, true)
       .then(outcome => {
         // Only authenticated, unregistered PUBLIC authority owns these retries.
         // Registered definitions have their separate chain-attested repair path.
-        if (!stopSignal || registeredPublicProof || signal?.aborted
+        if (workLifetime.closed || workLifetime.generation !== generation || registeredPublicProof || signal?.aborted
           || (outcome !== 'not-found' && outcome !== 'no-connected-peers')) return outcome;
         const isLive = () => {
           const current = this.subscribedContextGraphs.get(contextGraphId);
           const accepted = this.readAcceptedRfc64CatalogAccessSnapshotV1(contextGraphId);
-          return current?.subscribed === true
+          return workLifetime.generation === generation && current?.subscribed === true
             && isContextGraphSubscriptionStoredAgain(subscription, current)
             && accepted?.policy.accessPolicy === 0
             && accepted.policy.source.kind === 'owner-signed-unregistered';
         };
         scheduleRfc64MetadataBootstrapRetry(this, contextGraphId, {
-          stopSignal, isLive,
+          workLifetime, isLive,
           run: async retrySignal => {
-            const result = await this.getRfc64CatalogMetadataBootstrapAttemptV1(contextGraphId, retrySignal, undefined, false);
+            const result = await this.getRfc64CatalogMetadataBootstrapAttemptV1(contextGraphId, retrySignal, undefined, false,
+              { signal: retrySignal, isCurrent: isLive });
             return result === 'not-found' || result === 'no-connected-peers';
           },
           onError: error => this.log.warn(createOperationContext('sync'),
@@ -139,6 +143,7 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
     this: DKGAgent, contextGraphId: string, signal: AbortSignal | undefined,
     registeredPublicProof: Readonly<RegisteredPublicMetadataBootstrapProofV1> | undefined,
     force: boolean,
+    executionOwner?: CuratorMetaRefreshOwner,
   ): Promise<Rfc64CatalogMetadataBootstrapOutcomeV1> {
     if (signal?.aborted) return Promise.reject(signal.reason);
     let inFlight = rfc64MetadataBootstrapsInFlightV1.get(this);
@@ -151,22 +156,22 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
       : `${registeredPublicProof.contextGraphId}\0${registeredPublicProof.onChainId}`;
     const existing = inFlight.get(contextGraphId);
     if (existing !== undefined) {
-      if (existing.proofKey === proofKey && !existing.signal?.aborted) return existing.promise;
+      if (existing.proofKey === proofKey && existing.executionOwner === executionOwner && !existing.signal?.aborted) return existing.promise;
       // An activation pull without chain admission may be in flight when an
       // explicit subscribe proves public registration. Run that stronger pull
       // after the first generation settles; never reuse its weaker outcome.
       return existing.promise.catch(() => undefined).then(() =>
         this.getRfc64CatalogMetadataBootstrapAttemptV1(
-          contextGraphId, signal, registeredPublicProof, force,
+          contextGraphId, signal, registeredPublicProof, force, executionOwner,
         ));
     }
     const run = this.runRfc64CatalogContextGraphMetadataBootstrapV1(
-      contextGraphId, signal, registeredPublicProof, force,
+      contextGraphId, signal, registeredPublicProof, force, executionOwner,
     )
       .finally(() => {
         if (inFlight!.get(contextGraphId)?.promise === run) inFlight!.delete(contextGraphId);
       });
-    inFlight.set(contextGraphId, { proofKey, signal, promise: run });
+    inFlight.set(contextGraphId, { proofKey, signal, executionOwner, promise: run });
     return run;
   }
 
@@ -176,6 +181,7 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
     signal: AbortSignal | undefined,
     registeredPublicProof: Readonly<RegisteredPublicMetadataBootstrapProofV1> | undefined,
     force: boolean,
+    executionOwner?: CuratorMetaRefreshOwner,
   ): Promise<Rfc64CatalogMetadataBootstrapOutcomeV1> {
     signal?.throwIfAborted();
     if ((Object.values(SYSTEM_CONTEXT_GRAPHS) as string[]).includes(contextGraphId)) {
@@ -229,7 +235,7 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
     const fromPeers = durabilityPending
       ? 'not-found'
       : await this.pullRfc64PublicDeclarationFromConnectedPeersV1(
-        contextGraphId, expectedCuratorAddress, ctx, signal, force,
+        contextGraphId, expectedCuratorAddress, ctx, signal, force, executionOwner,
       );
     if (fromPeers === 'fetched' || !chainAttestable) return fromPeers;
     return await this.installChainAttestedRfc64PublicDefinitionV1(contextGraphId, ctx, signal)
@@ -244,6 +250,7 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
     ctx: OperationContext,
     signal: AbortSignal | undefined,
     force: boolean,
+    executionOwner?: CuratorMetaRefreshOwner,
   ): Promise<'no-connected-peers' | 'fetched' | 'not-found'> {
     // Connected peers only (deduped, self excluded, rejected peers dropped,
     // configured complete providers first, cores next with slots reserved for
@@ -251,7 +258,7 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
     // same candidate policy the seed fetch uses, scoped to this graph.
     const peerIds = this.resolveRfc64UnregisteredAuthoritySeedPeersV1({ contextGraphId });
     if (peerIds.length === 0) return 'no-connected-peers';
-    if (curatorMetaRefreshCoolingDown(this, contextGraphId, force)) return 'not-found';
+    if (curatorMetaRefreshCoolingDown(this.metaRefreshTimestamps, contextGraphId, force)) return 'not-found';
 
     for (const peerId of peerIds) {
       signal?.throwIfAborted();
@@ -268,6 +275,7 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
         ignoreRegistrationBinding: true,
         expectedCuratorAddress,
         signal,
+        executionOwner,
       });
       if (!refreshed) continue;
       // The same readiness transition every other metadata arrival takes:

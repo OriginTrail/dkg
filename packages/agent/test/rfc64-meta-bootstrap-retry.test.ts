@@ -1,18 +1,43 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cancelRfc64MetadataBootstrapRetry, scheduleRfc64MetadataBootstrapRetry } from '../src/rfc64-meta-bootstrap-retry.js';
+import { AgentWorkLifetime } from '../src/agent-work-lifetime.js';
 
 const delays = [30_000, 60_000, 120_000, 240_000, 480_000];
 afterEach(() => vi.useRealTimers());
 function fixture() {
   vi.useFakeTimers();
-  const owner = {}, stop = new AbortController();
-  const options = { stopSignal: stop.signal, isLive: vi.fn(() => true),
+  const owner = {}, workLifetime = new AgentWorkLifetime();
+  const stop = { abort: () => workLifetime.close() };
+  const options = { workLifetime, isLive: vi.fn(() => true),
     run: vi.fn(async (_signal: AbortSignal) => true), onError: vi.fn() };
   const start = () => scheduleRfc64MetadataBootstrapRetry(owner, 'cg', options);
   return { owner, stop, options, start };
 }
 
 describe('public metadata retry ownership', () => {
+  it('drains physical retry work through the agent lifetime before retirement', async () => {
+    const f = fixture();
+    let release!: (retry: boolean) => void;
+    f.options.run.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    f.start(); f.start();
+    const lifetime = f.options.workLifetime;
+    expect(lifetime.physicalRuns.size).toBe(1);
+    await vi.advanceTimersByTimeAsync(30_000);
+    f.stop.abort();
+    let retired = false;
+    const drained = lifetime.drain().then(() => { retired = true; });
+    await Promise.resolve();
+    expect(retired).toBe(false);
+    expect(f.options.run.mock.calls[0][0].aborted).toBe(true);
+    release(true); await drained;
+    expect(lifetime.physicalRuns.size).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+    lifetime.open(); f.options.run.mockResolvedValue(false); f.start();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(f.options.run).toHaveBeenCalledTimes(2);
+    await lifetime.drain();
+  });
+
   it('coalesces duplicate requests and stops after five backoff attempts', async () => {
     const f = fixture(); f.start(); f.start();
     for (let i = 0; i < delays.length; i++) {
