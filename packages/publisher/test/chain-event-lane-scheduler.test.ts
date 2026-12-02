@@ -601,7 +601,7 @@ describe('ChainEventPoller scheduler', () => {
     const poll = runner.poll();
     await laneTwoValidationStarted;
     try {
-      expect(laneOneHolds).toBe(3);
+      expect(laneOneHolds).toBe(2);
       expect(saved).toEqual(['contextGraphDiscovery']);
     } finally {
       laneOneCurrent = false;
@@ -609,8 +609,8 @@ describe('ChainEventPoller scheduler', () => {
       await poll;
     }
 
-    expect(laneOneHolds).toBe(3);
-    expect(laneTwoHolds).toBe(3);
+    expect(laneOneHolds).toBe(2);
+    expect(laneTwoHolds).toBe(2);
     expect(saved).toEqual(['contextGraphDiscovery', 'vmReconcile']);
   });
 
@@ -700,7 +700,7 @@ describe('ChainEventPoller scheduler', () => {
       chainId: 'mock:0',
       acquireEventScanHorizonLease: async () => scanLease(100, async () => {
         holds += 1;
-        return holds < 3;
+        return holds < (kind === 'legacy' ? 3 : 2);
       }),
       listenForEvents: async function* (): AsyncIterable<ChainEvent> {
         // no rows
@@ -730,7 +730,7 @@ describe('ChainEventPoller scheduler', () => {
 
     await runner.poll();
 
-    expect(holds).toBe(3);
+    expect(holds).toBe(kind === 'legacy' ? 3 : 2);
     expect(saved).toEqual([]);
   });
 
