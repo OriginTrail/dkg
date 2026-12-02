@@ -1,3 +1,4 @@
+export { withReadGraphSnapshotImport } from './read-graph/snapshot-import.js';
 export { asQueryReadAdmissionCapability, type QueryReadAdmissionCapability } from './query-read-admission-capability.js';
 export {
   sparqlEngineOf, storeDefaultGraphIsGraphUnion, storeRestrictsQueryDataset, type SparqlEngineFamily,

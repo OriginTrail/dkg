@@ -51,6 +51,7 @@ import { matchesGraphNameTest, readGraphMembership, type GraphNameTest } from '.
 import { readGraphLayerOf } from './read-graph-store.js';
 import { noteUnstoredReadGraphMark } from './mark-journal.js';
 import { isHeldReadGraph } from './working-memory-hold.js';
+import { isReadGraphSnapshotImportHeld } from './snapshot-import-state.js';
 import { invalidateReadGraphRuntime, readGraphRecoveryGeneration, syncReadGraphRuntimeWithRecovery } from './recovery.js';
 import { ReadGraphLocks, type ReadGraphBackendRuntime } from './runtime.js';
 import {
@@ -169,6 +170,7 @@ function refuseHeld(job: ReadGraphJob, key: ReadGraphKey): void {
 async function build(job: ReadGraphJob, key: ReadGraphKey): Promise<ReadGraphJobResult> {
   await job.refreshRegistry(key.scope.contextGraphId);
   const begun = await job.locked(async (): Promise<Begun<{ readonly membership: GraphNameTest }>> => {
+    if (isReadGraphSnapshotImportHeld(job.runtime, job.readGraph)) return { ended: 'lost', row: job.runtime.mirror.get(job.readGraph) };
     const stored = await job.reconcile();
     if (stored?.state === 'ready' && isReadGraphRowAccepted(stored, job.versions)) return { ended: 'current', row: stored };
     let started: ReadGraphStateRow | undefined;
@@ -215,6 +217,7 @@ export async function repairReadGraph(
 
 async function repair(job: ReadGraphJob, input: ReadGraphRepairInput): Promise<ReadGraphJobResult> {
   const begun = await job.locked(async (): Promise<Begun> => {
+    if (isReadGraphSnapshotImportHeld(job.runtime, job.readGraph)) return { ended: 'lost', row: job.runtime.mirror.get(job.readGraph) };
     const stored = await job.reconcile();
     // A row that had to be replaced says nothing about the contents: they need a full build.
     if (job.replacedRow || stored?.state !== 'dirty' || !isReadGraphRowAccepted(stored, job.versions)) return { ended: 'lost', row: stored };

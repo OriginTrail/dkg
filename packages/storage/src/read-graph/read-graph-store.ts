@@ -94,6 +94,7 @@ import { keepsAnyReadGraph, type ReadGraphModes, type ViewSemanticsSettings } fr
 import { noteUnstoredReadGraphMark } from './mark-journal.js';
 import { syncReadGraphRuntimeWithRecovery } from './recovery.js';
 import { refreshReadyReadGraphState } from './stored-lifecycle.js';
+import { withReadGraphImportWrite, type ReadGraphImportWrite } from './snapshot-import-state.js';
 import { ReadGraphsUnsupportedError } from './read-graphs-unsupported.js';
 import { nextReadGraphState, readGraphStateMarkDirty, type ReadGraphStateRow } from './state.js';
 import type { ReadGraphTarget } from './statements.js';
@@ -350,7 +351,11 @@ export class ReadGraphStore implements TripleStoreDecorator {
     registry?: ReadGraphRegistryWrite,
   ): Promise<T> {
     this.syncRecovery();
-    return this.runtime.writes.track(this.sendMaintained(method, write, options, send, registry));
+    return this.runtime.writes.track(withReadGraphImportWrite(this.runtime, write, importWrite =>
+      this.sendMaintained(method, write, options, (sent, inserted) => {
+        importWrite?.dispatched();
+        return send(sent, inserted);
+      }, registry, importWrite)));
   }
 
   /** A backend that restarted from a snapshot since the last look leaves nothing of the mirror to trust (`./recovery.ts`). */
@@ -364,8 +369,11 @@ export class ReadGraphStore implements TripleStoreDecorator {
     options: O | undefined,
     send: (options: O | undefined, inserted: readonly Quad[]) => Promise<T>,
     registry?: ReadGraphRegistryWrite,
+    importWrite?: ReadGraphImportWrite,
   ): Promise<T> {
-    if (this.runtime.mirror.size === 0) return send(options, []);
+    const bulk = importWrite?.bulk && this.adapterCapabilities?.serialUpdates === true
+      && this.adapterCapabilities.methods.includes(method) ? importWrite : undefined;
+    if (this.runtime.mirror.size === 0 && !bulk) return send(options, []);
     refuseRewrittenGraphNames(method, write);
     return this.withMaintainedReadGraphs(storeOperationOf(method), write, options, async (maintained) => {
       if (maintained.length > 0 && this.adapterCapabilities?.plansBlankNodeDeletes === false && namesBlankNode(write)) {
@@ -374,18 +382,20 @@ export class ReadGraphStore implements TripleStoreDecorator {
         await this.markDirtyStrict(maintained.map(({ target }) => target.readGraph), storeOperationOf(method));
         return send(options, []);
       }
-      const change = this.changeOf(method, write, maintained);
-      if (change.before.length + change.after.length === 0) return send(options, []);
+      const fences = bulk?.markDirty() ?? [];
+      const change = this.changeOf(method, write, bulk
+        ? maintained.filter(({ target }) => !bulk.readGraphs.includes(target.readGraph)) : maintained);
+      if (fences.length + change.before.length + change.after.length === 0) return send(options, []);
       if (!this.adapterCapabilities?.methods.includes(method)) {
         throw new ReadGraphWriteRefusedError(storeOperationOf(method), 'its adapter cannot send read-graph operations with it');
       }
       const plan: ReadGraphWritePlan = {
-        readGraphs: maintained.map(({ target }) => target.readGraph),
-        before: change.before,
+        readGraphs: [...new Set([...maintained.map(({ target }) => target.readGraph), ...(bulk?.readGraphs ?? [])])],
+        before: [...fences, ...change.before],
         after: change.after,
       };
       return this.dispatch(method, maintained, () => send({ ...options, readGraphPlan: plan } as O & ReadGraphWriteOptions, change.insertQuads));
-    }, registry);
+    }, registry, bulk?.readGraphs);
   }
 
   /**
@@ -401,6 +411,7 @@ export class ReadGraphStore implements TripleStoreDecorator {
     options: QueryOptions | undefined,
     work: (maintained: readonly MaintainedReadGraph[]) => Promise<T>,
     registry?: ReadGraphRegistryWrite,
+    additionalLocks: readonly string[] = [],
   ): Promise<T> {
     const graphs = readGraphWriteGraphs(write);
     const registryGraphs = registry ? registryGraphsOfWrite(registry) : [];
@@ -410,7 +421,7 @@ export class ReadGraphStore implements TripleStoreDecorator {
       const outcome = await this.runtime.locks.withLocks(locked, async (): Promise<{ readonly missing: readonly string[] } | { readonly done: T }> => {
         const maintained = this.maintainedReadGraphs(graphs);
         const owners = this.registryOwnersWithRows(registryGraphs);
-        const missing = [...maintained.map(({ target }) => target.readGraph), ...owners.flatMap((owner) => this.readGraphsOf(owner))]
+        const missing = [...additionalLocks, ...maintained.map(({ target }) => target.readGraph), ...owners.flatMap((owner) => this.readGraphsOf(owner))]
           .filter((readGraph) => !locked.has(readGraph));
         if (missing.length > 0) return { missing };
         const run = () => work(maintained);
