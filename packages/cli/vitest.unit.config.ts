@@ -64,6 +64,7 @@ export default defineConfig({
           'test/async-admission-usage-retention.test.ts',
           // #1828 — durable-admission recovery lookup route (pure handler, no hardhat).
           'test/publisher-job-by-intent-route.test.ts',
+          'test/publisher-job-failure-routes.test.ts',
           'test/publisher-journal-route.test.ts',
           'test/publisher-clear-job-route.test.ts',
           'test/clear-job-cli.test.ts',

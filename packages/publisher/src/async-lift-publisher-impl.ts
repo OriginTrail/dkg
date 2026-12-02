@@ -1,3 +1,4 @@
+import { prepareLiftJobFailure, type LiftJobFailureDecision } from './lift-job-failure-decision.js';
 import { atLiftValidationStage } from './lift-validation-error.js';
 import { createAsyncLiftClaimControl } from './async-lift-claim-gate.js';
 import type { WorkerLiftJobClaimSession } from './lift-job-transition-scope.js';
@@ -29,11 +30,9 @@ import {
 import type { PhaseCallback, PreBroadcastRecord, PublishResult } from './publisher.js';
 import { resolveEffectiveAsyncLiftRetryTuning } from './async-lift-retry-tuning.js';
 import {
-  createLiftJobFailureMetadata,
   type LiftJob,
   type LiftJobCompatibility,
   type PersistedLiftJob,
-  type LiftJobFailureMetadata,
   type LiftJobAccepted,
   type LiftJobBroadcast,
   type LiftJobBroadcastMetadata,
@@ -116,11 +115,11 @@ import { isSafeJobId } from './job-id.js';
 import { persistLiftJobRecord } from './job-record-atomic-write.js';
 import {
   isDefinitivePreAcceptanceSendFailure,
-  mapPublishExceptionToLiftJobFailure,
+  decidePublishExceptionFailure,
   mapPublishResultToLiftJobSuccess,
   type AsyncLiftPublishFailureInput,
 } from './async-lift-publish-result.js';
-import { isKnowledgeAssetPublishPreconditionFailure, mapExecutionFailure } from './async-lift-execution-failure.js';
+import { isKnowledgeAssetPublishPreconditionFailure, decideExecutionFailure } from './async-lift-execution-failure.js';
 import { AsyncLiftWalletFunding } from './async-lift-wallet-funding.js';
 import { isInheritedTxHashAccounted } from './lift-job-tx-hash-accounting.js';
 import { prepareAsyncPublishPayload, type AsyncPreparedPublishPayload, type LiftResolvedPublishSlice } from './async-lift-publish-options.js';
@@ -1715,8 +1714,7 @@ export class TripleStoreAsyncLiftPublisher
       // the failed-job lane.
       const timedOut = job as LiftJobBroadcast | LiftJobIncluded;
       if (!this.hasInconclusiveRecoveryTimedOut(timedOut)) return false;
-      const failed = this.failKnowledgeAssetInconclusiveRecovery(timedOut);
-      await scope.commit(failed, 'failed');
+      await this.commitFailure(timedOut, scope, this.failKnowledgeAssetInconclusiveRecovery(timedOut), false);
       return true;
     }
 
@@ -1745,8 +1743,7 @@ export class TripleStoreAsyncLiftPublisher
       return true;
     }
     if (this.hasInconclusiveRecoveryTimedOut(recoverable)) {
-      const failed = this.failInconclusiveRecovery(recoverable);
-      await scope.commit(failed, 'failed');
+      await this.commitFailure(recoverable, scope, this.failInconclusiveRecovery(recoverable), false);
       return true;
     }
     return false;
@@ -1813,7 +1810,7 @@ export class TripleStoreAsyncLiftPublisher
       // owns this record's interpretation from here.
       this.executorProofHints.delete(job.jobId);
       if (resolution.status === 'reverted') {
-        const failure = createLiftJobFailureMetadata({
+        const failure = prepareLiftJobFailure({
           failedFromState: recoverable.status,
           code: 'tx_reverted',
           message:
@@ -1822,7 +1819,7 @@ export class TripleStoreAsyncLiftPublisher
           errorPayloadRef: `urn:dkg:publisher:error:${recoverable.jobId}:chain-proof-reverted`,
         });
         await scope.commitProofFailure(
-          this.buildTransitionJob(recoverable, 'failed', { failure }),
+          this.buildTransitionJob(recoverable, 'failed', { failure: failure.metadata }), failure.detail,
         );
         return true;
       }
@@ -1863,8 +1860,7 @@ export class TripleStoreAsyncLiftPublisher
     if (outcome === 'unsupported') {
       // A chain resolver without the named-lifecycle finalizer cannot safely claim local recovery.
       // Preserve the explicit terminal diagnosis rather than silently marking the job finalized.
-      const failed = this.failKnowledgeAssetInconclusiveRecovery(recoverable);
-      await scope.commit(failed, 'failed');
+      await this.commitFailure(recoverable, scope, this.failKnowledgeAssetInconclusiveRecovery(recoverable), false);
       return true;
     }
 
@@ -2157,18 +2153,20 @@ export class TripleStoreAsyncLiftPublisher
     scope: LiftJobTransitionScope,
     failure: AsyncLiftPublishFailureInput,
   ): Promise<LiftJob> {
-    return await this.commitFailure(current, scope, mapPublishExceptionToLiftJobFailure(failure));
+    return await this.commitFailure(current, scope, decidePublishExceptionFailure(failure));
   }
 
   /** Persist an already-decided failure: schedule its retry when it is eligible, then commit. */
   private async commitFailure(
     current: LiftJob,
     scope: LiftJobTransitionScope,
-    failure: LiftJobFailureMetadata,
+    failure: LiftJobFailureDecision,
+    scheduleRetry = true,
   ): Promise<LiftJob> {
-    const failed = this.scheduleRetryIfEligible(this.buildTransitionJob(current, 'failed', { failure }));
+    const next = this.buildTransitionJob(current, 'failed', { failure: failure.metadata });
+    const failed = scheduleRetry ? this.scheduleRetryIfEligible(next) : next;
     this.assertJobMatchesStatus(failed);
-    return await scope.commit(failed, 'failed');
+    return await scope.commit(failed, 'failed', failure.detail);
   }
 
   async recover(): Promise<number> {
@@ -2708,10 +2706,7 @@ export class TripleStoreAsyncLiftPublisher
         return finalized ? 1 : 0;
       }
       case 'refail_reverted': {
-        const failed = this.failProvenRevertedJob(job, disposition.failedFromState);
-        if (failed === null) return 0;
-        await scope.commitProofFailure(failed);
-        return 1;
+        return await this.commitProvenRevertedJob(job, disposition.failedFromState, scope) ? 1 : 0;
       }
       case 'reset': {
         // The job may re-run, on the SAME jobId, through the one reset builder — which carries the
@@ -3114,9 +3109,9 @@ export class TripleStoreAsyncLiftPublisher
     error: unknown,
     evidence?: ExecutionFailureEvidence,
   ): Promise<LiftJob> {
-    // What failed and how it is recorded is decided by the pure `mapExecutionFailure`; this method only
+    // What failed and how it is recorded is decided by the pure `decideExecutionFailure`; this method only
     // reads the persisted record (under the transition lock) and persists the answer.
-    const failure = mapExecutionFailure({
+    const failure = decideExecutionFailure({
       jobId: current.jobId,
       currentStatus: current.status,
       requestedOrigin: failedFromState,
@@ -3125,7 +3120,7 @@ export class TripleStoreAsyncLiftPublisher
       now: () => this.now(),
     });
     // #3591 — the wallet that was refused leaves the claim rotation before the commit releases it.
-    if (failure.code === 'insufficient_funds' && current.claim) this.walletFunding.recordRefusal(current.claim.walletId, error);
+    if (failure.metadata.code === 'insufficient_funds' && current.claim) this.walletFunding.recordRefusal(current.claim.walletId, error);
     return await this.commitFailure(current, scope, failure);
   }
 
@@ -3512,8 +3507,8 @@ export class TripleStoreAsyncLiftPublisher
     return this.now() - startedAt >= this.recoveryLookupTimeoutMs;
   }
 
-  private failInconclusiveRecovery(job: LiftJobBroadcast | LiftJobIncluded): LiftJob {
-    const failure = createLiftJobFailureMetadata({
+  private failInconclusiveRecovery(job: LiftJobBroadcast | LiftJobIncluded): LiftJobFailureDecision {
+    return prepareLiftJobFailure({
       failedFromState: job.status,
       code: 'recovery_lookup_timeout',
       message: `Chain recovery remained inconclusive for ${this.recoveryLookupTimeoutMs}ms after ${job.status}`,
@@ -3524,8 +3519,6 @@ export class TripleStoreAsyncLiftPublisher
         handling: 'retry_recovery',
       },
     });
-
-    return this.buildTransitionJob(job, 'failed', { failure });
   }
 
   /**
@@ -3578,11 +3571,12 @@ export class TripleStoreAsyncLiftPublisher
    * No retry is scheduled: a revert is terminal by registry policy, and re-running it would spend
    * gas to revert again.
    */
-  private failProvenRevertedJob(
+  private async commitProvenRevertedJob(
     job: PersistedFailedJob,
     failedFromState: 'broadcast' | 'included',
-  ): LiftJob | null {
-    const failure = createLiftJobFailureMetadata({
+    scope: LiftJobRecoveryTransitionScope,
+  ): Promise<boolean> {
+    const failure = prepareLiftJobFailure({
       failedFromState,
       code: 'tx_reverted',
       message:
@@ -3591,11 +3585,14 @@ export class TripleStoreAsyncLiftPublisher
         + 'The transaction published nothing, so this job no longer holds its lifecycle subject.',
       errorPayloadRef: `urn:dkg:publisher:error:${job.jobId}:chain-proof-reverted`,
     });
-    return buildCanonicalRevertedLiftJobFailure(job, failure, this.now());
+    const failed = buildCanonicalRevertedLiftJobFailure(job, failure.metadata, this.now());
+    if (failed === null) return false;
+    await scope.commitProofFailure(failed, failure.detail);
+    return true;
   }
 
-  private failKnowledgeAssetInconclusiveRecovery(job: LiftJobBroadcast | LiftJobIncluded): LiftJob {
-    const failure = createLiftJobFailureMetadata({
+  private failKnowledgeAssetInconclusiveRecovery(job: LiftJobBroadcast | LiftJobIncluded): LiftJobFailureDecision {
+    return prepareLiftJobFailure({
       failedFromState: job.status,
       code: 'recovery_state_inconsistent',
       message:
@@ -3606,8 +3603,6 @@ export class TripleStoreAsyncLiftPublisher
         `this job's retryState says what recovery is waiting for.`,
       errorPayloadRef: `urn:dkg:publisher:error:${job.jobId}:ka-recovery-inconclusive`,
     });
-
-    return this.buildTransitionJob(job, 'failed', { failure });
   }
 
   private async finalizeNoopPublish(session: WorkerLiftJobClaimSession): Promise<LiftJob> {
