@@ -394,17 +394,7 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
     if (first instanceof Map) {
       return mapBoundedSelectResult(
         result as Map<string, OxTerm>[],
-        (row) => {
-          const obj: Record<string, string> = {};
-          for (const [key, term] of row.entries()) {
-            // Match the HTTP decoder: a legal variable must not invoke the inherited setter.
-            if (key === '__proto__') Object.defineProperty(obj, key, {
-              value: termToString(term), writable: true, enumerable: true, configurable: true,
-            });
-            else obj[key] = termToString(term);
-          }
-          return obj;
-        },
+        (row) => Object.fromEntries(Array.from(row, ([key, term]) => [key, termToString(term)])),
         options?.maxResponseBytes,
       );
     }
