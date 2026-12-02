@@ -40,3 +40,19 @@ it('refuses an unterminated payload before dispatch rather than guessing whether
     expect(update).not.toHaveBeenCalled();
   } finally { vi.restoreAllMocks(); await raw.close(); }
 });
+
+
+it('rejects escaped reserved targets without any unescaped IRI trigger, through update and query', async () => {
+  const raw = new OxigraphStore(); const log = new ChangelogStore(raw);
+  const update = vi.spyOn(raw, 'update');
+  try {
+    for (const target of ['urn:dkg:change\\u006cog', 'urn:dkg:change\\U0000006Cog']) {
+      const request = `INSERT DATA { GRAPH <${target}> { <urn:s> <urn:p> "bad" } }`;
+      expect(request).not.toContain('<urn:dkg:changelog>');
+      await expect(log.update(request)).rejects.toThrow(/reserved/i);
+      await expect(log.query(request)).rejects.toThrow(/reserved/i);
+    }
+    expect(update).not.toHaveBeenCalled();
+    expect(await log.headSeq()).toBe(0);
+  } finally { vi.restoreAllMocks(); await raw.close(); }
+});

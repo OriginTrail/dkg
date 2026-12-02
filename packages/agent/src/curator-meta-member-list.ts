@@ -110,32 +110,15 @@ export function replaceCuratorMetaDefinitionSparql(
   metaGraph: string,
   snapshot: readonly Quad[],
 ): string {
-  const freshRows = replacementValues(snapshot);
   const root = assertSafeIri(contextGraphDataGraphUri(contextGraphId));
-  assertSafeIri(metaGraph);
   const memberList = MEMBER_LIST_ROOT_PREDICATES.map((predicate) => `<${assertSafeIri(predicate)}>`).join(', ');
-  return `DELETE {
-    GRAPH <${metaGraph}> { <${root}> ?stalePredicate ?staleObject . }
-  }
-  INSERT {
-    GRAPH <${metaGraph}> { ?freshSubject ?freshPredicate ?freshObject . }
-  }
-  WHERE {
-    {
-      GRAPH <${metaGraph}> {
-        <${root}> ?stalePredicate ?staleObject .
-        FILTER (?stalePredicate NOT IN (${memberList}))
-        FILTER NOT EXISTS {
-          ${freshRows}
-          FILTER(sameTerm(?freshSubject, <${root}>) && sameTerm(?freshPredicate, ?stalePredicate) && sameTerm(?freshObject, ?staleObject))
-        }
-      }
+  return selectiveReplacement(metaGraph, snapshot, `
+    GRAPH <${assertSafeIri(metaGraph)}> {
+      <${root}> ?stalePredicate ?staleObject .
+      FILTER (?stalePredicate NOT IN (${memberList}))
     }
-    UNION
-    {
-      ${freshRows}
-    }
-  }`;
+    BIND(<${root}> AS ?staleSubject)
+  `);
 }
 
 /**
@@ -147,7 +130,6 @@ export function replaceCuratorMetaProjectionSparql(
   metaGraph: string,
   snapshot: readonly Quad[],
 ): string {
-  const freshRows = replacementValues(snapshot);
   const contextGraphUri = assertSafeIri(contextGraphDataGraphUri(contextGraphId));
   const delegationPrefix = `did:dkg:agent-delegation:${contextGraphId}:`;
   assertSafeIri(metaGraph);
@@ -162,17 +144,8 @@ export function replaceCuratorMetaProjectionSparql(
     DKG_ONTOLOGY.DKG_DELEGATION_EXPIRES_AT,
     DKG_ONTOLOGY.DKG_DELEGATION_AGENT,
   ].map(predicate => `<${assertSafeIri(predicate)}>`).join(' ');
-  // Embedded Oxigraph currently loses overlapping delete/insert rows; keep the
-  // exact anti-join until its atomic MODIFY regression passes without it.
   // sparql-scan-allow: R4 -- subjects are bound to the CG root or indexed delegation-predicate matches; unrelated KA metadata is never enumerated.
-  return `DELETE {
-    GRAPH <${metaGraph}> { ?staleSubject ?stalePredicate ?staleObject . }
-  }
-  INSERT {
-    GRAPH <${metaGraph}> { ?freshSubject ?freshPredicate ?freshObject . }
-  }
-  WHERE {
-    {
+  return selectiveReplacement(metaGraph, snapshot, `
       { SELECT DISTINCT ?staleSubject ?stalePredicate ?staleObject WHERE {
         {
           GRAPH <${metaGraph}> {
@@ -191,6 +164,24 @@ export function replaceCuratorMetaProjectionSparql(
           }
         }
       } }
+  `);
+}
+
+/** One atomic replacement envelope; selection policies stay in their builders. */
+function selectiveReplacement(metaGraph: string, snapshot: readonly Quad[], staleRows: string): string {
+  const freshRows = replacementValues(snapshot);
+  assertSafeIri(metaGraph);
+  // Embedded Oxigraph currently loses overlapping delete/insert rows; keep
+  // exact overlap exclusion in one place until its regression passes without it.
+  return `DELETE {
+    GRAPH <${metaGraph}> { ?staleSubject ?stalePredicate ?staleObject . }
+  }
+  INSERT {
+    GRAPH <${metaGraph}> { ?freshSubject ?freshPredicate ?freshObject . }
+  }
+  WHERE {
+    {
+      ${staleRows}
       FILTER NOT EXISTS {
         ${freshRows}
         FILTER(sameTerm(?freshSubject, ?staleSubject) && sameTerm(?freshPredicate, ?stalePredicate) && sameTerm(?freshObject, ?staleObject))

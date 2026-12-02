@@ -28,7 +28,8 @@ afterAll(async () => {
   if (handles) await manager.disposeAll(handles);
 });
 
-it.each([false, true])('atomically replaces curator ACLs on native Blazegraph with changelog=%s', async logged => {
+it.each([false, true].flatMap(logged => [false, true].map(acceptMemberList => ({ logged, acceptMemberList }))))(
+  'atomically replaces native curator metadata with changelog=$logged, memberList=$acceptMemberList', async ({ logged, acceptMemberList }) => {
   const oldMember = '0x' + '11'.repeat(20);
   const newMember = '0x' + '22'.repeat(20);
   const delegation = (member: string) => `did:dkg:agent-delegation:${id}:${member}`;
@@ -39,11 +40,12 @@ it.each([false, true])('atomically replaces curator ACLs on native Blazegraph wi
   ];
   const local = [quad(root, DKG_ONTOLOGY.DKG_REVOKED_AGENT, '"local-revocation"'), quad('urn:local:asset', 'urn:local:version', '"4"')];
   await raw.dropGraph(meta);
-  await raw.insert([...definition, ...local,
+  const oldMembers = [
     quad(root, DKG_ONTOLOGY.DKG_ALLOWED_AGENT, JSON.stringify(oldMember)),
     quad(delegation(oldMember), DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_PEER, '"obsolete-peer"'),
     quad(delegation(oldMember), 'urn:delegation:extension', '"obsolete-extension"'),
-  ]);
+  ];
+  await raw.insert([...definition, ...local, ...oldMembers]);
   const snapshot = [...definition,
     quad(root, DKG_ONTOLOGY.DKG_ALLOWED_AGENT, JSON.stringify(newMember)),
     quad(delegation(newMember), DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_PEER, JSON.stringify(peer)),
@@ -60,14 +62,15 @@ it.each([false, true])('atomically replaces curator ACLs on native Blazegraph wi
     subscribedContextGraphs: new Map([[id, {}]]), syncCheckpoints: new Map<string, number>(), log: { warn: warnings, info: () => {} },
   };
   const accepted = await runCuratorMetaRefreshFromPeer(agent, id, peer, {
-    force: true, requirePublicDefinition: true, ignoreRegistrationBinding: true, expectedCuratorAddress: owner, acceptMemberList: true,
+    force: true, requirePublicDefinition: true, ignoreRegistrationBinding: true, expectedCuratorAddress: owner, acceptMemberList,
   });
   expect(accepted, JSON.stringify(warnings.mock.calls)).toBe(true);
   const result = await raw.query(`SELECT ?s ?p ?o WHERE { GRAPH <${meta}> { ?s ?p ?o } }`);
   expect(result.type).toBe('bindings');
   if (result.type !== 'bindings') throw new Error('expected metadata bindings');
   const actual = result.bindings.map(row => JSON.stringify([row.s, row.p, row.o])).sort();
-  const expected = [...snapshot, ...local].map(row => JSON.stringify([row.subject, row.predicate, row.object])).sort();
+  const expectedRows = acceptMemberList ? snapshot : [...definition, snapshot.at(-1)!, ...oldMembers];
+  const expected = [...expectedRows, ...local].map(row => JSON.stringify([row.subject, row.predicate, row.object])).sort();
   expect(actual).toEqual(expected);
   if (store instanceof ChangelogStore) expect(await store.headSeq()).toBeGreaterThan(0);
 });
