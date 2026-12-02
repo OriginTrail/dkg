@@ -4,6 +4,7 @@
  */
 import type { Quad as DKGQuad } from '../triple-store.js';
 import type { SparqlTermRenderer } from './sparql-term-policy.js';
+import { assembleDeleteData } from './delete-statement-assembly.js';
 
 /** True when an N-Quads term string denotes an RDF blank node (`_:label`). */
 export function isBlankNodeTerm(term: string): boolean {
@@ -97,11 +98,10 @@ export function renderBlankNodeSafeDelete(
   const statements: string[] = [];
 
   if (ground.length > 0) {
-    const body = ground.map((q) => {
-      const g = q.graph ? `GRAPH ${render.iri(q.graph, 'graph')} ` : '';
-      return `${g}{ ${render.rdf(q.subject, 'subject', 'reject')} ${render.iri(q.predicate, 'predicate')} ${render.rdf(q.object, 'object', 'reject')} . }`;
-    }).join('\n');
-    statements.push(`DELETE DATA {\n${body}\n}`);
+    statements.push(assembleDeleteData(ground.map(q => ({
+      graph: q.graph ? render.iri(q.graph, 'graph') : '',
+      triples: [`${render.rdf(q.subject, 'subject', 'reject')} ${render.iri(q.predicate, 'predicate')} ${render.rdf(q.object, 'object', 'reject')} .`],
+    })), 'per-quad'));
   }
 
   if (bnode.length > 0) {

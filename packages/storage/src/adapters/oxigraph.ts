@@ -27,7 +27,7 @@ import {
   parseRdfLiteralTerm,
 } from '@origintrail-official/dkg-rdf-utils';
 import { registerTripleStoreAdapter } from '../triple-store.js';
-import { GraphWriteGenTracker } from '../graph-write-gen.js';
+import { GraphWriteGenTracker, type GraphWriteScope } from '../graph-write-gen.js';
 import { buildAtomicSubjectAndInsertUpdate } from '../atomic-subject-insert.js';
 import {
   buildAtomicGraphAndSubjectReplaceUpdate,
@@ -313,21 +313,17 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
     // first, so a malformed one fails the whole batch before anything loads.
     statements.checkIris.insert(quads);
     const nquads = `${quadsToNQuads(quads)}\n`;
-    this.writable.load(nquads, { format: 'application/n-quads' });
-    this.scheduleFlush();
-    this.writeGen.recordWrite({
-      kind: 'graphs',
-      graphs: [...new Set(quads.map((q) => q.graph || ''))],
+    this.commitWrite({ kind: 'graphs', graphs: [...new Set(quads.map(q => q.graph || ''))] }, undefined, () => {
+      this.writable.load(nquads, { format: 'application/n-quads' });
+      return true;
     });
   }
 
   async delete(quads: DKGQuad[], options?: QueryOptions): Promise<void> {
-    deleteQuads(() => this.writable, quads, options, toOxQuad);
-    this.scheduleFlush();
-    this.writeGen.recordWrite(withReadGraphs({
-      kind: 'graphs',
-      graphs: [...new Set(quads.map((q) => q.graph || ''))],
-    }, options));
+    this.commitWrite({ kind: 'graphs', graphs: [...new Set(quads.map(q => q.graph || ''))] }, options, () => {
+      deleteQuads(() => this.writable, quads, options, toOxQuad);
+      return true;
+    });
   }
 
   async deleteByPattern(pattern: Partial<DKGQuad>, options?: QueryOptions): Promise<number> {
@@ -338,10 +334,8 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
       pattern.graph ? oxigraph.namedNode(pattern.graph) : null,
     ] as const;
     const matches = this.store.match(...terms);
-    if (deleteMatching(() => this.writable, terms, matches, options)) this.scheduleFlush();
-    this.writeGen.recordWrite(withReadGraphs(pattern.graph
-      ? { kind: 'graphs', graphs: [pattern.graph] }
-      : { kind: 'all' }, options));
+    this.commitWrite(pattern.graph ? { kind: 'graphs', graphs: [pattern.graph] } : { kind: 'all' },
+      options, () => deleteMatching(() => this.writable, terms, matches, options));
     return matches.length;
   }
 
@@ -437,11 +431,22 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
     return this.writeGen.getWriteRevision(graphPrefix);
   }
 
+  /** One completion boundary for ordinary writes; receipt-dependent CAS stays explicit. */
+  private commitWrite(scope: GraphWriteScope, options: QueryOptions | undefined, write: () => boolean): void {
+    if (write()) this.scheduleFlush();
+    this.writeGen.recordWrite(withReadGraphs(scope, options));
+  }
+
+  private executePlannedUpdate(update: string, scope: GraphWriteScope, options?: QueryOptions): void {
+    this.commitWrite(scope, options, () => {
+      this.writable.update(withReadGraphOperations(update, options));
+      return true;
+    });
+  }
+
   async dropGraph(graphUri: string, options?: QueryOptions): Promise<void> {
     const plan = statements.dropGraph(graphUri);
-    this.writable.update(withReadGraphOperations(plan.update, options));
-    this.scheduleFlush();
-    this.writeGen.recordWrite(withReadGraphs(plan.scope, options));
+    this.executePlannedUpdate(plan.update, plan.scope, options);
   }
 
   async replaceGraph(graphUri: string, quads: DKGQuad[], options?: QueryOptions): Promise<void> {
@@ -456,31 +461,30 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
     }
     const plan = buildAtomicGraphReplaceUpdate(graphUri, quads);
     statements.checkIris.replaceGraph(graphUri, quads);
-    try {
-      this.writable.update(withReadGraphOperations(plan.update, options));
-    } catch (error) {
-      if (plan.cleanup) {
-        try {
-          this.writable.update(plan.cleanup);
-        } catch {
-          // Keep the replacement error. Internal staging graphs are hidden
-          // from enumeration and can be reaped independently.
+    this.commitWrite({ kind: 'graphs', graphs: [graphUri] }, options, () => {
+      try {
+        this.writable.update(withReadGraphOperations(plan.update, options));
+      } catch (error) {
+        if (plan.cleanup) {
+          try {
+            this.writable.update(plan.cleanup);
+          } catch {
+            // Keep the replacement error. Internal staging graphs are hidden
+            // from enumeration and can be reaped independently.
+          }
+          this.scheduleFlush();
         }
-        this.scheduleFlush();
+        throw error;
       }
-      throw error;
-    }
-    this.scheduleFlush();
-    this.writeGen.recordWrite(withReadGraphs({ kind: 'graphs', graphs: [graphUri] }, options));
+      return true;
+    });
   }
 
   async replaceAssetGroup(assets: readonly AtomicAssetReplacement[], options?: QueryOptions): Promise<void> {
     const plan = buildAtomicAssetGroupUpdate(assets);
     statements.checkIris.replaceAssetGroup(assets);
     options?.signal?.throwIfAborted();
-    this.writable.update(withReadGraphOperations(plan.update, options));
-    this.scheduleFlush();
-    this.writeGen.recordWrite(withReadGraphs({ kind: 'graphs', graphs: plan.graphs }, options));
+    this.executePlannedUpdate(plan.update, { kind: 'graphs', graphs: plan.graphs }, options);
   }
 
   async replaceGraphAndSubject(
@@ -509,19 +513,20 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
       metadataSubject,
       metadataQuads,
     );
-    try {
-      this.writable.update(withReadGraphOperations(plan.update, options));
-    } catch (error) {
+    this.commitWrite({ kind: 'graphs', graphs: [graphUri, metaGraphUri] }, options, () => {
       try {
-        this.writable.update(plan.cleanup);
-      } catch {
-        // Preserve the compound replacement failure.
+        this.writable.update(withReadGraphOperations(plan.update, options));
+      } catch (error) {
+        try {
+          this.writable.update(plan.cleanup);
+        } catch {
+          // Preserve the compound replacement failure.
+        }
+        this.scheduleFlush();
+        throw error;
       }
-      this.scheduleFlush();
-      throw error;
-    }
-    this.scheduleFlush();
-    this.writeGen.recordWrite(withReadGraphs({ kind: 'graphs', graphs: [graphUri, metaGraphUri] }, options));
+      return true;
+    });
   }
 
   async replaceSubject(graphUri: string, subject: string, quads: DKGQuad[], options?: QueryOptions): Promise<void> {
@@ -540,9 +545,7 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
     // rolls the whole thing back.
     const update = buildAtomicSubjectReplaceUpdate(graphUri, subject, quads);
     statements.checkIris.replaceSubject(graphUri, subject, quads);
-    this.writable.update(withReadGraphOperations(update, options));
-    this.scheduleFlush();
-    this.writeGen.recordWrite(withReadGraphs({ kind: 'graphs', graphs: [graphUri] }, options));
+    this.executePlannedUpdate(update, { kind: 'graphs', graphs: [graphUri] }, options);
   }
 
   async replaceSubjectAndInsert(
@@ -560,9 +563,7 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
     }
     const update = buildAtomicSubjectAndInsertUpdate(graphUri, subject, replacementQuads, insertQuads);
     statements.checkIris.replaceSubjectAndInsert(graphUri, subject, quads);
-    this.writable.update(withReadGraphOperations(update, options));
-    this.scheduleFlush();
-    this.writeGen.recordWrite(withReadGraphs({ kind: 'graphs', graphs: [graphUri] }, options));
+    this.executePlannedUpdate(update, { kind: 'graphs', graphs: [graphUri] }, options);
   }
 
   async rfc64AuthorCommitCasV1(
@@ -635,9 +636,11 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
   async deleteBySubjectPrefix(graphUri: string, prefix: string, options?: QueryOptions): Promise<number> {
     const plan = statements.deleteBySubjectPrefix(graphUri, prefix);
     const update = withReadGraphOperations(plan.update, options);
-    const removed = quadsRemoved(this.store, graphUri, options, () => this.writable.update(update));
-    if (removed > 0) this.scheduleFlush();
-    this.writeGen.recordWrite(withReadGraphs(plan.scope, options));
+    let removed = 0;
+    this.commitWrite(plan.scope, options, () => {
+      removed = quadsRemoved(this.store, graphUri, options, () => this.writable.update(update));
+      return removed > 0;
+    });
     return removed;
   }
 
@@ -650,11 +653,12 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
     // In-process oxigraph is never wrapped by a graph-set index, so the
     // `touchedGraphs` hint is inapplicable here — accepted for a uniform
     // update contract, ignored.
-    this.writable.update(withReadGraphOperationsAroundCallerUpdate(sparql, options));
-    this.scheduleFlush();
     // A raw UPDATE's write scope is not derivable at the call site
     // (`touchedGraphs` hints only membership changes) — unscoped bump.
-    this.writeGen.recordWrite({ kind: 'all' });
+    this.commitWrite({ kind: 'all' }, options, () => {
+      this.writable.update(withReadGraphOperationsAroundCallerUpdate(sparql, options));
+      return true;
+    });
   }
 
   async countQuads(graphUri?: string): Promise<number> {

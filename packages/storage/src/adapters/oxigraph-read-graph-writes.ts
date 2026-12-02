@@ -8,6 +8,7 @@ import type { Quad, QueryOptions } from '../triple-store.js';
 import { isBlankNodeTerm } from './blank-node-safe-delete.js';
 import { operationsOf, withReadGraphOperations } from './read-graph-request.js';
 import { sparqlStatements } from './sparql-statements.js';
+import { assembleDeleteData, assemblePatternDelete } from './delete-statement-assembly.js';
 
 export type { ReadGraphCapableAdapter } from '../read-graph/adapter-contract.js';
 
@@ -58,8 +59,7 @@ function deleteDataUpdate(quads: readonly oxigraph.Quad[]): string {
     if (!triples) byGraph.set(graph, triples = []);
     triples.push(`${String(quad.subject)} ${String(quad.predicate)} ${String(quad.object)} .`);
   }
-  const blocks = [...byGraph].map(([graph, triples]) => (graph ? `GRAPH ${graph} { ${triples.join(' ')} }` : triples.join(' ')));
-  return `DELETE DATA { ${blocks.join(' ')} }`;
+  return assembleDeleteData([...byGraph].map(([graph, triples]) => ({ graph, triples })), 'grouped');
 }
 
 /**
@@ -116,7 +116,7 @@ export function deleteMatching(
   }
   const [subject, predicate, object, graph] = pattern.map((term, i) => (term ? String(term) : ['?s', '?p', '?o', '?g'][i]));
   const triple = `${subject} ${predicate} ${object}`;
-  writable().update(withReadGraphOperations(`DELETE { GRAPH ${graph} { ${triple} } } WHERE { GRAPH ${graph} { ${triple} } }`, options));
+  writable().update(withReadGraphOperations(assemblePatternDelete(graph!, triple), options));
   return true;
 }
 
