@@ -46,10 +46,12 @@ describe('production durable resolver diagnostic stages', () => {
       const query = store.query.bind(store);
       let injected = false;
       const spy = vi.spyOn(store, 'query').mockImplementation((sparql, options) => {
-        const target = stage === 'workspace_head' ? options?.source === 'publisher.workspaceHead.acquire'
-          : stage === 'public_snapshot' ? sparql.includes('SELECT ?scopeVersion ?kaUal ?assertionVersion ?snapshotRef')
-          : stage === 'vm_metadata' ? sparql.includes('SELECT ?predicate ?object') && sparql.includes(`<${seal.kaUal}>`)
-          : options?.source === 'agent.rfc64.swmInventory.catalogReconcile.vmProjection';
+        const target = options?.source === {
+          workspace_head: 'publisher.workspaceHead.acquire',
+          public_snapshot: 'publisher.workspaceSnapshot.read',
+          vm_metadata: 'publisher.graphMetadata.read',
+          vm_projection: 'agent.rfc64.swmInventory.catalogReconcile.vmProjection',
+        }[stage];
         if (target && !injected) { injected = true; return Promise.reject(cause); }
         return query(sparql, options);
       });
