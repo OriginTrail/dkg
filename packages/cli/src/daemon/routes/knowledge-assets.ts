@@ -84,6 +84,7 @@ import {
 import { deriveStatus } from "@origintrail-official/dkg-publisher";
 import { validateAssertionName, contextGraphAssertionUri } from "@origintrail-official/dkg-core";
 import { admissionStep } from "../async-admission-trace.js";
+import { KNOWLEDGE_ASSETS_PREFIX, parseKnowledgeAssetPath } from "../knowledge-asset-path.js";
 import {
   formatFinalizedPublishOptionError,
   parseHttpFinalizedPublishOptions,
@@ -105,7 +106,7 @@ import {
 
 import { confirmedCatalogObligationResponse, handleConfirmedCatalogObligationRecovery } from './confirmed-catalog-obligation.js';
 
-const PREFIX = "/api/knowledge-assets";
+const PREFIX = KNOWLEDGE_ASSETS_PREFIX;
 
 type FinalizedPublishResult = Awaited<
   ReturnType<RequestContext["agent"]["publishFromFinalizedAssertion"]>
@@ -586,7 +587,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
   // ── Collection-level import-artifact + semantic-enrichment routes ──
   // Keyed by `assertionUri` in the body (no `:name` segment). Ported from
   // the legacy `/api/assertion/*` routes. Matched here, BEFORE the generic
-  // `segs` parsing below, so `import-artifact/resolve` isn't mis-split into
+  // path parsing below, so `import-artifact/resolve` isn't mis-split into
   // name="import-artifact". The exact-match `POST /api/knowledge-assets`
   // create handler (`path === PREFIX`) is unaffected — these paths all carry
   // a trailing segment.
@@ -1014,11 +1015,9 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
   }
 
   // ── /api/knowledge-assets/:name[/{wm,swm,vm}[/verb]] ──
-  const segs = path.slice(`${PREFIX}/`.length).split("/").filter(Boolean).map(decodeURIComponent);
-  if (segs.length === 0) return;
-  const name = segs[0];
-  const layer = segs[1]; // wm | swm | vm | undefined
-  const verb = segs[2];
+  const parsedPath = parseKnowledgeAssetPath(path);
+  if (parsedPath === null) return;
+  const { name, layer, verb, segmentCount } = parsedPath;
 
   if (method === 'POST' && layer === 'vm' && verb === 'repair-descriptor') return handlePublishedDescriptorRepair(ctx, name, writePreflightContextGraphOpts);
   // Shared GET preflight: decode/validate the :identifier, require + normalize
@@ -1047,7 +1046,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
 
   // GET /api/knowledge-assets/:identifier — KA metadata / lifecycle state.
   // `:identifier` is a plain name OR a B3 kaId (did:dkg UAL / `0x<addr>:<n>`).
-  if (method === "GET" && segs.length === 1) {
+  if (method === "GET" && segmentCount === 1) {
     const p = await readGetParams();
     if (!p) return;
     const hist = p.descriptor;
@@ -1188,7 +1187,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
       if (verb === "finalize" || verb === "finalize-guarded") {
         let guard: FinalizeGuard | undefined;
         if (verb === "finalize-guarded") {
-          if (segs.length !== 3) return jsonResponse(res, 404, { error: 'Unknown knowledge asset operation' });
+          if (segmentCount !== 3) return jsonResponse(res, 404, { error: 'Unknown knowledge asset operation' });
           try { guard = parseFinalizeGuard(parsed); }
           catch { return jsonResponse(res, 400, { error: 'Invalid finalize preconditions' }); }
           if (!authorizeAgentScopedAuthorClaim(res, writePreflightCallerAgentAddress, guard.expectedAuthorAddress, "expectedAuthorAddress")) return;

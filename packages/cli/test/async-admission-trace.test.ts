@@ -42,6 +42,8 @@ describe('matchAsyncAdmissionRoute', () => {
     ['POST', '/api/knowledge-assets/albums/swm/share-async/', 'share_async'], // trailing slash
     ['POST', '/api/knowledge-assets//albums//vm//publish-async', 'publish_async'], // empty segments
     ['POST', '/api/knowledge-assets/my%20albums/vm/publish-async', 'publish_async'], // encoded name
+    ['POST', '/api/knowledge-assets/albums%2Fone/%73wm/%73hare-async', 'share_async'], // split before decoding
+    ['POST', '/api/knowledge-assets/albums/%76m/%70ublish-async', 'publish_async'], // encoded layer and verb
     ['POST', '/api/knowledge-assets/albums/vm/publish-async/extra/segments', 'publish_async'], // the route ignores extras
   ] as const)('matches %s %s', (method, pathname, route) => {
     expect(matchAsyncAdmissionRoute(method, pathname)).toBe(route);
@@ -64,6 +66,8 @@ describe('matchAsyncAdmissionRoute', () => {
     ['POST', '/api/knowledge-assetsX/albums/vm/publish-async'],
     ['POST', '/api/assertion/albums/promote-async'],
     ['POST', '/api/knowledge-assets/%E0%A4%A/vm/publish-async'], // malformed percent-encoding
+    ['POST', '/api/knowledge-assets/albums/vm/publish-async/%E0%A4%A'], // ignored extras still must decode
+    ['POST', '/api/knowledge-assets/albums/%/publish-async'],
   ] as const)('does not match %s %s', (method, pathname) => {
     expect(matchAsyncAdmissionRoute(method, pathname)).toBeNull();
   });
