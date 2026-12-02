@@ -1,4 +1,4 @@
-import { usesLegacyPromoteStorageLane } from './async-promote-format.js';
+import { hasPromoteStorageLaneFormat } from './async-promote-format.js';
 import { isRetiredBoundRejection } from './promote-no-effect-rejection.js';
 import type { QueryOptions, TripleStore } from '@origintrail-official/dkg-storage';
 import type { PromoteJob } from './async-promote-queue-types.js';
@@ -29,7 +29,7 @@ export function hasUnfinishedBoundObligation(job: Omit<PromoteJob, 'state'> & { 
 }
 export function storedPromoteLaneScope(job: PromoteJob) {
   return promoteLaneConflictScope(job.request, {
-    missingAgentAddressMatchesAnyLane: usesLegacyPromoteStorageLane(job.formatVersion) && job.request.agentAddress === undefined,
+    missingAgentAddressMatchesAnyLane: !hasPromoteStorageLaneFormat(job.formatVersion) && job.request.agentAddress === undefined,
   });
 }
 export function promoteOwnershipLookup(request: PromoteUniquenessInput, missingLaneMatchesAnyLane = false) {

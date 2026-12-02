@@ -1,4 +1,4 @@
-import { isSupportedPromoteFormat, hasPromoteCommitMarkerFormat, isPreCommitMarkerPromoteFormat, usesLegacyPromoteStorageLane } from './async-promote-format.js';
+import { isSupportedPromoteFormat, hasPromoteCommitMarkerFormat, isPreCommitMarkerPromoteFormat, hasPromoteStorageLaneFormat } from './async-promote-format.js';
 import { retireFailedPromote, type PromoteRetirementApproval } from './promote-job-retirement.js';
 import type { PromoteLockOperation } from './promote-lock-timing.js';
 import { bindUnstartedPromoteJob } from './bind-promote-recovery.js';
@@ -795,7 +795,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
   }
 
   private conflictLookupForStoredJob(job: PromoteJob): PromoteConflictLookup {
-    return this.buildConflictLookup(job.request, this.usesLegacyWildcardLane(job));
+    return this.buildConflictLookup(job.request, this.usesWildcardLane(job));
   }
 
   private buildConflictLookup(request: PromoteUniquenessInput, missingLaneMatchesAnyLane: boolean): PromoteConflictLookup {
@@ -806,8 +806,8 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
     return storedPromoteLaneScope(job);
   }
 
-  private usesLegacyWildcardLane(job: PromoteJob): boolean {
-    return usesLegacyPromoteStorageLane(job.formatVersion) && job.request.agentAddress === undefined;
+  private usesWildcardLane(job: PromoteJob): boolean {
+    return !hasPromoteStorageLaneFormat(job.formatVersion) && job.request.agentAddress === undefined;
   }
 
 

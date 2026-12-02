@@ -19,6 +19,11 @@ export function isPreCommitMarkerPromoteFormat(format: unknown): boolean {
   return isSupportedPromoteFormat(format) && (format ?? 0) < PROMOTE_COMMIT_MARKER_FORMAT;
 }
 
+/** Only a known lane-aware format proves that a missing address is the exact default lane. */
+export function hasPromoteStorageLaneFormat(format: unknown): boolean {
+  return isSupportedPromoteFormat(format) && (format ?? 0) >= PROMOTE_STORAGE_LANE_FORMAT;
+}
+
 export function usesLegacyPromoteStorageLane(format: unknown): boolean {
   return isSupportedPromoteFormat(format) && (format ?? 0) < PROMOTE_STORAGE_LANE_FORMAT;
 }
