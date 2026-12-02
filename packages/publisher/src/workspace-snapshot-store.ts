@@ -1,3 +1,4 @@
+import { PressureSnapshotCollector } from './pressure-snapshot-collector.js';
 import { resolveSnapshotGarbageCollectionConfig, snapshotGarbageCollectionWatermarks, DEFAULT_SNAPSHOT_GC_REFERENCE_FILESYSTEM_BYTES, type ResolvedSnapshotGarbageCollectionConfig } from './workspace-snapshot-gc-config.js';
 import { InvalidWorkspaceSnapshotError } from './workspace-snapshot-error.js';
 import { FinalizedSnapshotCollector, SNAPSHOT_RETIREMENT_PATTERN } from './finalized-snapshot-collector.js';
@@ -17,7 +18,7 @@ import { StringDecoder } from 'node:string_decoder';
 import type { Quad } from '@origintrail-official/dkg-storage';
 import { withSnapshotSource, readSnapshotSource, readSnapshotFileIdentity, sameSnapshotSource, sameSnapshotFileIdentity, snapshotPath, SnapshotSourceChangedError, type OpenedSnapshotSource, type SnapshotFileSource, type SnapshotFileIdentity, type SnapshotFileReader } from './workspace-snapshot-source.js';
 import { BoundedLruCache } from '@origintrail-official/dkg-core';
-import { snapshotHash, snapshotLifecycleGate, checkSnapshotReferenceWithDeadline, type WorkspaceSnapshotLifecycle } from './workspace-snapshot-lifecycle.js';
+import { snapshotHash, snapshotLifecycleGate, type WorkspaceSnapshotLifecycle } from './workspace-snapshot-lifecycle.js';
 export interface SharedMemoryPublicSnapshotStorageConfig {
   enabled?: boolean;
   directory?: string;
@@ -129,8 +130,6 @@ const SNAPSHOT_PAGE_INDEX_CACHE_MAX = 64;
 const SNAPSHOT_FILE_PATTERN = /^([a-f0-9]{64})\.(?:nq|json)$/i;
 const SNAPSHOT_TEMP_FILE_PATTERN = /^([a-f0-9]{64})\.(?:nq|json|retired)\.\d+\.[a-f0-9-]+\.tmp$/i;
 const SNAPSHOT_FILE_STAT_CONCURRENCY = 64;
-const PRESSURE_REFERENCE_PASS_MS = 5_000;
-const PRESSURE_REFERENCE_PASS_CANDIDATES = 32;
 
 interface SnapshotStoreFile {
   path: string;
@@ -188,8 +187,7 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
   private readonly lifecycleGate: ReturnType<typeof snapshotLifecycleGate>;
   readonly lifecycle: WorkspaceSnapshotLifecycle;
   private readonly finalizedCollector: FinalizedSnapshotCollector;
-  private readonly isSnapshotReferenced?: (ref: string) => Promise<boolean>;
-  private pressureCollectionCursor?: Pick<SnapshotStoreFileMetadata, 'mtimeMs' | 'path'>;
+  private readonly pressureCollector: PressureSnapshotCollector;
 
   constructor(
     private readonly directory: string,
@@ -199,7 +197,6 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
     this.lifecycleGate = snapshotLifecycleGate(directory);
     this.gcConfig = resolveSnapshotGarbageCollectionConfig(options.gc);
     this.log = options.log;
-    this.isSnapshotReferenced = options.isSnapshotReferenced;
     const getAvailableBytes = options.getAvailableBytes;
     this.getFilesystemSpace = options.getFilesystemSpace
       ?? (getAvailableBytes
@@ -230,6 +227,12 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
         await this.pageIndexStore?.delete?.(`sha256:${hash}`);
       },
     });
+    this.pressureCollector = new PressureSnapshotCollector(this.lifecycleGate, {
+      isSnapshotReferenced: options.isSnapshotReferenced,
+      isRetired: async hash => this.gcConfig.finalizedCleanupEnabled
+        && await existingFileSize(this.finalizedCollector.path(hash)) !== null,
+      onDeleted: hash => { this.pageIndexCache.delete(hash); },
+    });
     this.lifecycle = {
       // A reference-aware collector must also protect the gap before operation metadata commits.
       // Standalone stores without a checker keep their earlier pressure policy.
@@ -239,7 +242,7 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
           operationLease: (ref: string) => this.lifecycleGate.acquire(snapshotHash(ref)),
         }
         : { finalizedCleanupEnabled: false as const,
-          ...(this.gcConfig.enabled && this.isSnapshotReferenced
+          ...(this.gcConfig.enabled && options.isSnapshotReferenced
             ? { operationLease: (ref: string) => this.lifecycleGate.acquire(snapshotHash(ref)) } : {}),
         }),
       // `false` means the file is absent (ENOENT for every payload format) and nothing else does: any
@@ -519,51 +522,13 @@ export class FileWorkspacePublicSnapshotStore implements WorkspacePublicSnapshot
         snapshotFiles,
         now - this.gcConfig.minAgeMs,
       );
-      candidates.sort(compareSnapshotAge);
-      const cursor = this.pressureCollectionCursor;
-      const resume = cursor ? candidates.findIndex(file => compareSnapshotAge(file, cursor) > 0) : 0;
-      const ordered = resume > 0 ? [...candidates.slice(resume), ...candidates.slice(0, resume)] : candidates;
-      const deadline = Date.now() + PRESSURE_REFERENCE_PASS_MS;
-      let examined = 0;
-      for (const file of ordered) {
-        if (availableBytesAfter >= targetAvailableBytes) break;
-        if (this.isSnapshotReferenced) {
-          if (examined >= PRESSURE_REFERENCE_PASS_CANDIDATES || Date.now() >= deadline) break;
-          examined += 1;
-          this.pressureCollectionCursor = file;
-        }
-        try {
-          const outcome = await this.lifecycleGate.tryCollect(file.hash, async () => {
-            // A retirement may have been recorded after the directory scan.
-            if (this.gcConfig.finalizedCleanupEnabled
-              && await existingFileSize(this.finalizedCollector.path(file.hash)) !== null) return 'retained' as const;
-            if (this.isSnapshotReferenced) {
-              try {
-                if (await checkSnapshotReferenceWithDeadline(this.isSnapshotReferenced, `sha256:${file.hash}`)) {
-                  return 'referenced' as const;
-                }
-              } catch {
-                return 'reference-failed' as const;
-              }
-            }
-            await unlink(file.path);
-            this.pageIndexCache.delete(file.hash);
-            return 'deleted' as const;
-          });
-          if (outcome === undefined) skippedActiveFiles += 1;
-          else if (outcome === 'referenced') referencedSnapshots += 1;
-          else if (outcome === 'reference-failed') {
-            failedDeletions += 1;
-            break; // A primary read failure ends this pass, including one reported as ENOENT.
-          } else if (outcome === 'deleted') {
-            deletedSnapshots += 1;
-            deletedSnapshotBytes += file.size;
-            availableBytesAfter += file.size;
-          }
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') failedDeletions += 1;
-        }
-      }
+      const pressure = await this.pressureCollector.collect(candidates, targetAvailableBytes - availableBytesAfter);
+      deletedSnapshots += pressure.deleted;
+      deletedSnapshotBytes += pressure.bytes;
+      availableBytesAfter += pressure.bytes;
+      skippedActiveFiles += pressure.busy;
+      referencedSnapshots += pressure.referenced;
+      failedDeletions += pressure.failed;
     }
 
     return {
@@ -720,12 +685,6 @@ function canonicalSnapshotDigest(ref: string): string {
   return `sha256:${snapshotHash(ref)}`;
 }
 
-function compareSnapshotAge(
-  left: Pick<SnapshotStoreFileMetadata, 'mtimeMs' | 'path'>,
-  right: Pick<SnapshotStoreFileMetadata, 'mtimeMs' | 'path'>,
-): number {
-  return left.mtimeMs - right.mtimeMs || left.path.localeCompare(right.path);
-}
 
 async function filesystemSpace(directory: string): Promise<{
   readonly availableBytes: number;
