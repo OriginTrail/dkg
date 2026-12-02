@@ -69,7 +69,6 @@ export class SharedAdapterInitialization {
 
   /** Resolves once the adapter is initialized, by a run this caller shares. */
   async ensure(): Promise<void> {
-    this.assertAlive();
     while (!this.host.isInitialized()) {
       this.assertAlive();
       const starter = activeRpcRequestContext();
