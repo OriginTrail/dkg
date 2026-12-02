@@ -5,6 +5,7 @@ import {
   ASSERTION_SEAL_PREDICATES,
   buildAssertionSealQuads,
   type AssertionSeal,
+  type AssertionSealBuildArgs,
 } from './assertion-seal.js';
 import {
   assertAssertionCoordinateV1,
@@ -195,25 +196,9 @@ export function projectCanonicalGraphScopedAuthorSealRowsV1(
   // Freeze equivalence with the mandatory deployed builder while returning the
   // RFC's independently specified exact lexical projection.
   const builderRows = buildAssertionSealQuads({
+    ...graphScopedSealFieldsFromCanonicalPayload(payload),
     assertionUri: placement.subject,
     metaGraph: placement.metaGraph,
-    merkleRoot: hex32ToBytes(payload.assertionMerkleRoot),
-    authorAddress: payload.authorAddress,
-    authorAttestationR: hex32ToBytes(payload.authorAttestationR),
-    authorAttestationVS: hex32ToBytes(payload.authorAttestationVS),
-    authorSchemeVersion: 1,
-    chainId: BigInt(payload.assertedAtChainId),
-    kav10Address: payload.assertedAtKav10Address,
-    reservedKaId: BigInt(payload.reservedKaId),
-    finalizedAtIso: payload.assertionFinalizedAt,
-    contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
-    kaUal: payload.kaUal,
-    assertionVersion: payload.assertionVersion,
-    publicTripleCount: Number(payload.publicTripleCount),
-    privateTripleCount: Number(payload.privateTripleCount),
-    ...(payload.privateMerkleRoot === null
-      ? {}
-      : { privateMerkleRoot: hex32ToBytes(payload.privateMerkleRoot) }),
   });
   if (!sameOrderedRows(exactRows, builderRows)) {
     fail(
@@ -481,8 +466,15 @@ export function decodeCanonicalGraphScopedAuthorSealRenderedRowsV1(
   return decodeCanonicalGraphScopedAuthorSealRowsV1(typedRows, coordinate);
 }
 
-/** The inverse of canonicalGraphScopedAuthorSealFromAssertionSealV1 for a validated payload. */
-function assertionSealFromCanonicalPayload(payload: CanonicalGraphScopedAuthorSealV1): AssertionSeal {
+type CanonicalGraphScopedSealFields = Omit<
+  Extract<AssertionSealBuildArgs, { contentScopeVersion: typeof GRAPH_KA_CONTENT_SCOPE_VERSION }>,
+  'assertionUri' | 'metaGraph'
+> & { assertionVersion: string };
+
+/** Shared representation conversion; placement and root-entity policy belong to each caller. */
+function graphScopedSealFieldsFromCanonicalPayload(
+  payload: CanonicalGraphScopedAuthorSealV1,
+): CanonicalGraphScopedSealFields {
   return {
     merkleRoot: hex32ToBytes(payload.assertionMerkleRoot),
     authorAddress: payload.authorAddress,
@@ -499,7 +491,6 @@ function assertionSealFromCanonicalPayload(payload: CanonicalGraphScopedAuthorSe
     publicTripleCount: Number(payload.publicTripleCount),
     privateTripleCount: Number(payload.privateTripleCount),
     ...(payload.privateMerkleRoot === null ? {} : { privateMerkleRoot: hex32ToBytes(payload.privateMerkleRoot) }),
-    rootEntities: [],
   };
 }
 
@@ -552,7 +543,10 @@ export function classifyCanonicalGraphScopedAuthorSealRowsV1(
   coordinate: CanonicalGraphScopedAuthorSealCoordinateV1,
 ): ClassifiedCanonicalGraphScopedAuthorSealRowsV1 {
   const decoded = decodeCanonicalGraphScopedAuthorSealRowsV1(rows, coordinate);
-  const seal = assertionSealFromCanonicalPayload(decoded.payload);
+  const seal: AssertionSeal = {
+    ...graphScopedSealFieldsFromCanonicalPayload(decoded.payload),
+    rootEntities: [],
+  };
   const candidate = hasGraphScopedSealAuthorIdentity(seal)
     ? bindGraphScopedSealAuthorCoordinate(seal, decoded.placement.subject) : undefined;
   if (!candidate) {
