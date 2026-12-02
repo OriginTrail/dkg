@@ -5,8 +5,15 @@ import { frameworkTestBinding, isTestFramework } from './test-framework-bindings
 const ts = createRequire(import.meta.url)('typescript');
 
 /** Follow static local fixture exports without executing fixture code. */
-export function createTestFixtureImportResolver(readSource) {
+export function createTestFixtureImportResolver(readSource, { maxResolutionSteps = 10_000 } = {}) {
+  if (!Number.isSafeInteger(maxResolutionSteps) || maxResolutionSteps < 1) throw new Error('Invalid fixture resolution budget');
   const files = new Map();
+  const exports = new Map();
+  let remaining = 0;
+  let cycleGeneration = 0;
+  const step = () => {
+    if (--remaining < 0) throw new Error(`Test fixture export resolution exceeds ${maxResolutionSteps} steps`);
+  };
   const parseFile = (file) => {
     if (!files.has(file)) {
       const source = readSource(file);
@@ -14,10 +21,16 @@ export function createTestFixtureImportResolver(readSource) {
     }
     return files.get(file);
   };
-  const enter = (key, seen) => seen.has(key) || seen.size >= 64 ? null : new Set([...seen, key]);
+  const enter = (key, seen) => {
+    step();
+    if (seen.has(key)) { cycleGeneration++; return null; }
+    if (seen.size >= 64) throw new Error('Test fixture export resolution exceeds the depth limit');
+    return new Set([...seen, key]);
+  };
   const hasExport = (node) => node.modifiers?.some(x => x.kind === ts.SyntaxKind.ExportKeyword);
 
   function resolveImport(module, name, from, seen = new Set()) {
+    step();
     if (isTestFramework(module)) return frameworkTestBinding(module, name);
     if (!module.startsWith('./') && !module.startsWith('../')) return undefined;
     const base = path.posix.normalize(path.posix.join(path.posix.dirname(from), module));
@@ -33,8 +46,19 @@ export function createTestFixtureImportResolver(readSource) {
   }
 
   function resolveExport(ast, name, seen) {
-    const next = enter(`${ast.fileName}:export:${name}`, seen);
+    const key = `${ast.fileName}:export:${name}`;
+    if (exports.has(key)) return exports.get(key);
+    const generation = cycleGeneration;
+    const next = enter(key, seen);
     if (!next) return undefined;
+    const result = resolveExportBody(ast, name, next);
+    // A cycle's provisional miss is path-dependent; do not cache it. Positive
+    // provenance and completed acyclic misses can be reused by every barrel.
+    if (result !== undefined || generation === cycleGeneration) exports.set(key, result);
+    return result;
+  }
+
+  function resolveExportBody(ast, name, next) {
     for (const statement of ast.statements) {
       if (ts.isExportDeclaration(statement)) {
         const module = statement.moduleSpecifier?.text;
@@ -87,5 +111,8 @@ export function createTestFixtureImportResolver(readSource) {
     }
     return undefined;
   }
-  return resolveImport;
+  return (module, name, from) => {
+    remaining = maxResolutionSteps;
+    return resolveImport(module, name, from);
+  };
 }

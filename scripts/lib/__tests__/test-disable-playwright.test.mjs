@@ -126,6 +126,43 @@ test('revision-based fixture analysis keeps directory imports, moves and copies 
   assert.deepEqual(computeDiffFindings(moved, 'HEAD', fixture).results.map(x => x.verdict), ['new']);
 });
 
+test('shared barrel diamonds have bounded work and cyclic misses cannot poison provenance', () => {
+  const files = new Map();
+  const layers = 24;
+  for (let n = 0; n < layers; n++) {
+    for (const side of ['a', 'b']) files.set(`fixtures/${side}${n}.ts`, n === layers - 1
+      ? 'export const test = { fixme() {} };'
+      : `export * from './a${n + 1}.js'; export * from './b${n + 1}.js';`);
+  }
+  files.set('fixtures/cycle-a.ts', "export * from './cycle-b.js'; export { test } from '@playwright/test';");
+  files.set('fixtures/cycle-b.ts', "export * from './cycle-a.js';");
+  const resolve = createTestFixtureImportResolver(file => files.get(file), { maxResolutionSteps: layers * 12 });
+  assert.equal(resolve('./fixtures/a0.js', 'test', 'example.spec.ts'), undefined);
+  assert.equal(resolve('./fixtures/b0.js', 'test', 'example.spec.ts'), undefined);
+  assert.equal(resolve('./fixtures/cycle-a.js', 'test', 'example.spec.ts'), 'test');
+  assert.equal(resolve('./fixtures/cycle-b.js', 'test', 'example.spec.ts'), 'test');
+  const limited = createTestFixtureImportResolver(file => files.get(file), { maxResolutionSteps: 3 });
+  assert.throws(() => limited('./fixtures/a0.js', 'test', 'example.spec.ts'), /exceeds 3 steps/);
+});
+
+test('changing only a fixture reports the new suppression in its unchanged importing spec', t => {
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'disabled-fixture-only-'));
+  t.after(() => fs.rmSync(fixture, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', args, { cwd: fixture, encoding: 'utf8' }).trim();
+  git('init', '-q'); git('config', 'user.name', 'scanner test'); git('config', 'user.email', 'scanner@example.invalid');
+  git('config', 'maintenance.auto', 'false');
+  fs.mkdirSync(path.join(fixture, 'test/fixtures'), { recursive: true });
+  const helper = path.join(fixture, 'test/fixtures/index.ts');
+  fs.writeFileSync(helper, 'export const test = { fixme() {} };');
+  fs.writeFileSync(path.join(fixture, 'test/example.spec.ts'), "import { test } from './fixtures'; test.fixme('fixture-only change', () => {});");
+  git('add', '.'); git('commit', '-qm', 'ordinary fixture');
+  const base = git('rev-parse', 'HEAD');
+  fs.writeFileSync(helper, "export { test } from '@playwright/test';");
+  git('add', '.'); git('commit', '-qm', 'change fixture only');
+  fs.writeFileSync(helper, '// working tree is unrelated');
+  assert.deepEqual(computeDiffFindings(base, 'HEAD', fixture).results.map(x => [x.filePath, x.verdict]), [['test/example.spec.ts', 'new']]);
+});
+
 test('fixture provenance comes from each compared revision, independent of the working tree', t => {
   const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'disabled-fixture-provenance-'));
   t.after(() => fs.rmSync(fixture, { recursive: true, force: true }));
