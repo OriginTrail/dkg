@@ -535,7 +535,7 @@ describe('ChainEventPoller scheduler', () => {
     expect(saved).toEqual([100]);
   });
 
-  it('rechecks each lease at its own cursor save after another lane blocks validation', async () => {
+  it('persists a finished lane before another lane can block validation', async () => {
     let laneOneCurrent = true;
     let laneOneHolds = 0;
     let laneTwoHolds = 0;
@@ -600,14 +600,18 @@ describe('ChainEventPoller scheduler', () => {
 
     const poll = runner.poll();
     await laneTwoValidationStarted;
-    expect(laneOneHolds).toBe(2);
-    laneOneCurrent = false;
-    releaseLaneTwoValidation();
-    await poll;
+    try {
+      expect(laneOneHolds).toBe(3);
+      expect(saved).toEqual(['contextGraphDiscovery']);
+    } finally {
+      laneOneCurrent = false;
+      releaseLaneTwoValidation();
+      await poll;
+    }
 
     expect(laneOneHolds).toBe(3);
     expect(laneTwoHolds).toBe(3);
-    expect(saved).toEqual(['vmReconcile']);
+    expect(saved).toEqual(['contextGraphDiscovery', 'vmReconcile']);
   });
 
   describe('legacy aggregate cursor opt-out', () => {
@@ -689,7 +693,7 @@ describe('ChainEventPoller scheduler', () => {
     });
   });
 
-  it('rechecks a lease at the legacy aggregate save boundary', async () => {
+  it.each(['legacy', 'lane'] as const)('rechecks a lease at the %s save boundary', async kind => {
     let holds = 0;
     const saved: number[] = [];
     const adapter = {
@@ -715,9 +719,12 @@ describe('ChainEventPoller scheduler', () => {
       maxRange: 9_000,
       clock: () => 0,
       log: { info() {}, warn() {}, error() {} } as any,
-      cursorPersistence: {
+      cursorPersistence: kind === 'legacy' ? {
         async load() { return undefined; },
         async save(block) { saved.push(block); },
+      } : {
+        async loadLane() { return undefined; },
+        async saveLane(_lane, block) { saved.push(block); },
       },
     });
 
