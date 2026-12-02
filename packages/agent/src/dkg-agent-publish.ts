@@ -280,7 +280,7 @@ import {
   envelopeSignedAtMs, owedPublicSharesOf, owedShareOutcomeOf, peekOwedPublicShares,
   type OwedPublicShare, type OwedPublicShares, type OwedShareSendOutcome,
 } from './swm/owed-public-shares.js';
-import { PublicShareFallbackDelivery } from './swm/public-share-fallback-delivery.js';
+import { publicShareFallbackAfterFanout, type PublicShareFallbackObligation } from './swm/public-share-fallback-delivery.js';
 import { SwmHostModeStore, type SwmHostModeStoreLimits } from './swm/host-mode-store.js';
 import { ownerTieOffersOf } from './swm/owner-tie-offer.js';
 import {
@@ -1384,14 +1384,9 @@ export class PublishMethods extends DKGAgentBase {
       ? plan.substrateMembers
       : [...new Set([...plan.substrateMembers, ...directPeers])];
 
-    const fallback = new PublicShareFallbackDelivery({
-      publicShare, holders: holderCores, recipients: sendMembers,
-      enumeratedCount: plan.enumeratedCount, holderWanted: holders.wanted,
-      ownerRouted: ownerPeers.length > 0,
-      retain: obligation => this.oweUnreachedPublicShareV1(ctx, {
-        contextGraphId, subGraphName, shareOperationId, message, wire: wireMessage,
-        signer: resolvedSigner, ...obligation,
-      }),
+    const retainFallback = (obligation: PublicShareFallbackObligation) => this.oweUnreachedPublicShareV1(ctx, {
+      contextGraphId, subGraphName, shareOperationId, message, wire: wireMessage,
+      signer: resolvedSigner, ...obligation,
     });
 
     // rc.9 PR-D codex follow-up #D5 (rebased onto PR-G's G2
@@ -1515,7 +1510,6 @@ export class PublishMethods extends DKGAgentBase {
             substrate: this.messenger,
             bookkeeper: {
               recordOutcome: (cgId, record) => {
-                fallback.recordOutcome(record);
                 if (trackedQuorum && shareOperationId) {
                   if (record.outcome === 'delivered') {
                     trackedQuorum.onAck(shareOperationId, record.peerId);
@@ -1588,7 +1582,9 @@ export class PublishMethods extends DKGAgentBase {
             + (directFollowers.length > 0 ? ` followers=${directFollowers.length}` : '')
             + (holderCores.size > 0 ? ` cores=${holderCores.size}` : ''),
           );
-          fallback.afterFanout();
+          const obligation = publicShareFallbackAfterFanout({ publicShare, holders: holderCores,
+            recipients: sendMembers, enumeratedCount: plan.enumeratedCount, ownerRouted: ownerPeers.length > 0 }, substrateResult);
+          if (obligation !== undefined) retainFallback(obligation);
           // PR-J per-peer detail. Logged at WARN so it surfaces in
           // operator dashboards that filter by level (the aggregate
           // INFO line is the steady-state observability; this is the
@@ -1626,7 +1622,10 @@ export class PublishMethods extends DKGAgentBase {
     if (plan.useGossip) {
       await this.publishViaGossip(contextGraphId, topic, wireMessage, ctx);
     }
-    fallback.afterGossip();
+    if (publicShare) retainFallback({
+      reachedNobody: sendMembers.length === 0 && plan.enumeratedCount === 0,
+      holderWanted: holders.wanted, ownerRouted: ownerPeers.length > 0,
+    });
 
     if (!plan.useSubstrate && plan.enumerationSource === 'topic-subscribers' && plan.enumeratedCount > this.swmSubstrateMaxMembers) {
       // Public CG above the threshold: gossip-only. Surface the
