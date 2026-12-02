@@ -44,6 +44,25 @@ describe('correlated EXISTS binding declarations', () => {
     expect(rewritten).not.toContain('VALUES (?v');
   });
 
+  it.each(['empty', 'filter-bearing'])('processes 20,000 %s nested groups with linear assignment work', variant => {
+    const depth = 20_000;
+    const opening = variant === 'empty' ? '{' : '{ FILTER(?owner = 1)';
+    const scope = prepared(`ASK WHERE { FILTER EXISTS { ${opening.repeat(depth)}${'}'.repeat(depth)} BIND(1 AS ?owner) } }`);
+    // Count ownership-set visits instead of asserting wall time. Stop a
+    // quadratic regression early rather than blocking the test runner.
+    const iterate = Set.prototype[Symbol.iterator];
+    let visits = 0;
+    Set.prototype[Symbol.iterator] = function () {
+      if (++visits > depth * 8) throw new Error('Assignment traversal exceeded its linear work budget');
+      return iterate.call(this);
+    };
+    try {
+      expect(preserveExistsBindings(scope)).toBe(scope);
+    } finally {
+      Set.prototype[Symbol.iterator] = iterate;
+    }
+  });
+
   it.each([
     '{ FILTER(!BOUND(?v)) } BIND(1 AS ?v)',
     'SELECT (1 AS ?v) WHERE { FILTER(!BOUND(?v)) }',

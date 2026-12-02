@@ -13,7 +13,7 @@ import { transitionGraphScope } from './sparql-query-transition.js';
 export function preserveExistsBindings(scope: PreparedSparqlQuery): PreparedSparqlQuery {
   const { tokens } = scope.prepared;
   type Group = { end: number; opening: number; offset: number; directSelect: boolean;
-    variables: Set<string>; assigned: Set<string>; parent?: Group; boundary: boolean };
+    variables: Set<string>; assigned: Set<string>; boundary: boolean };
   const groups: Group[] = [], active: Group[] = [];
   const filters: Array<{ end: number; group: Group }> = [];
   const symbol = (index: number, value: string) => tokens[index]?.kind === 'symbol' && tokens[index].logicalValue === value;
@@ -24,7 +24,7 @@ export function preserveExistsBindings(scope: PreparedSparqlQuery): PreparedSpar
       const end = scope.structure.braces.matchingTokenIndexes[index];
       if (end !== undefined && end > index) {
         const group: Group = { end, opening: index, offset: tokens[index].end,
-          directSelect: isSubqueryGroup(scope, index), variables: new Set(), assigned: new Set(), parent: active.at(-1),
+          directSelect: isSubqueryGroup(scope, index), variables: new Set(), assigned: new Set(),
           boundary: isSubqueryGroup(scope, index) || isSparqlKeyword(tokens, index - 1, 'EXISTS') || isSparqlKeyword(tokens, index - 1, 'MINUS') };
         groups.push(group); active.push(group);
       }
@@ -42,15 +42,25 @@ export function preserveExistsBindings(scope: PreparedSparqlQuery): PreparedSpar
     if (token.kind === 'variable' && filters.at(-1)?.group === group) group.variables.add(token.logicalValue.slice(1));
   }
   let source = '', cursor = 0;
+  const owners: Array<{ group: Group; counts: Map<string, number> }> = [];
   for (const group of groups) {
-    const assigned = new Set<string>();
     // VALUES in a nested pattern contributes scope to enclosing BINDs and to
     // its SELECT projection. EXISTS/MINUS and subqueries stop that propagation.
-    for (let owner: Group | undefined = group; owner; owner = owner.parent) {
-      for (const name of owner.assigned) assigned.add(name);
-      if (owner.boundary) break;
+    // Enter/leave each owner once, sharing counts within a scope instead of
+    // walking or copying every ancestor for every nested group.
+    while (owners.length && owners.at(-1)!.group.end < group.opening) {
+      const owner = owners.pop()!;
+      for (const name of owner.group.assigned) {
+        const count = owner.counts.get(name)! - 1;
+        if (count === 0) owner.counts.delete(name);
+        else owner.counts.set(name, count);
+      }
     }
-    const variables = [...group.variables].filter(name => !assigned.has(name));
+    const counts = group.boundary ? new Map<string, number>() : owners.at(-1)!.counts;
+    for (const name of group.assigned) counts.set(name, (counts.get(name) ?? 0) + 1);
+    owners.push({ group, counts });
+    if (!group.variables.size) continue;
+    const variables = [...group.variables].filter(name => !counts.has(name));
     if (!variables.length) continue;
     source += scope.source.slice(cursor, group.offset)
       + ` VALUES (${variables.map(name => `?${name}`).join(' ')}) { (${variables.map(() => 'UNDEF').join(' ')}) } `;
