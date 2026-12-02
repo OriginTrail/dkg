@@ -1,3 +1,4 @@
+import { settleWorkspaceSenderKeyReceive, type WorkspaceSenderKeyDecryptor, type WorkspaceSenderKeyDecryption, type WorkspaceGossipDecodeResult } from './workspace-sender-key-receive.js';
 import type { TripleStore, Quad } from '@origintrail-official/dkg-storage';
 import {
   deleteByPatternWithoutCount,
@@ -29,7 +30,7 @@ import {
   GOSSIP_TYPE_WORKSPACE_PUBLISH_CHUNKED,
   SWM_SENDER_KEY_MESSAGE_TYPE,
 } from '@origintrail-official/dkg-core';
-import type { EncryptedWorkspacePayloadMsg, GossipEnvelopeMsg, OperationContext, SwmSenderKeyMessageMsg, WorkspaceCASConditionMsg, WorkspacePublishRequestMsg, WorkspaceRecipientEncryptionKey } from '@origintrail-official/dkg-core';
+import type { EncryptedWorkspacePayloadMsg, GossipEnvelopeMsg, OperationContext, SwmSenderKeyMessageMsg, WorkspaceCASConditionMsg, WorkspaceRecipientEncryptionKey } from '@origintrail-official/dkg-core';
 import { ethers } from 'ethers';
 import { validateCanonicalGraphScopedKnowledgeAssetPayload } from './validation.js';
 import { assertNoReceivedProtocolMetadata } from './protocol-metadata.js';
@@ -58,21 +59,6 @@ import {
   CONTEXT_GRAPH_AUTHORITY_RPC_SITES as CG_AUTH_RPC_SITES,
   withRpcUsageSite,
 } from '@origintrail-official/dkg-chain';
-
-interface WorkspaceGossipDecodeResult {
-  request?: WorkspacePublishRequestMsg;
-  envelope?: GossipEnvelopeMsg;
-  signedPayload: Uint8Array;
-  encryptedPayload?: EncryptedWorkspacePayloadMsg;
-  senderKeyMessage?: SwmSenderKeyMessageMsg;
-  encrypted: boolean;
-}
-
-export type WorkspaceSenderKeyDecryptor = (
-  message: SwmSenderKeyMessageMsg,
-  contextGraphId: string,
-  ctx: OperationContext,
-) => Promise<Uint8Array>;
 
 type SharedMemoryLifecycleValue = string | number | bigint | (() => string | number | bigint | undefined);
 
@@ -1032,6 +1018,21 @@ export class SharedMemoryHandler {
     onPhase?: PhaseCallback,
     options?: { trustedReplay?: boolean },
   ): Promise<SharedMemoryApplyOutcome> {
+    return settleWorkspaceSenderKeyReceive(
+      register => this.handleWithSenderKeySettlement(data, fromPeerId, onPhase, options, register),
+      error => {
+        const reason = error instanceof Error ? error.message : String(error);
+        this.log.error(createOperationContext('share'), `SWM Sender Key settlement failed: ${reason}`);
+        return { applied: false, retryable: true, reason };
+      },
+    );
+  }
+
+  private async handleWithSenderKeySettlement(
+    data: Uint8Array, fromPeerId: string, onPhase: PhaseCallback | undefined,
+    options: { trustedReplay?: boolean } | undefined,
+    register: (decryption: WorkspaceSenderKeyDecryption) => Uint8Array,
+  ): Promise<SharedMemoryApplyOutcome> {
     const trustedReplay = options?.trustedReplay === true;
     let ctx = createOperationContext('share');
     // PR-C codex R5 (dropped review comment): protobuf decode
@@ -1248,7 +1249,7 @@ export class SharedMemoryHandler {
         // That throw falls through to the outer catch below and
         // is classified as `retryable: true` — once the sender
         // key package arrives, the same wire bytes apply cleanly.
-        const plaintext = await this.workspaceSenderKeyDecryptor(decoded.senderKeyMessage, contextGraphId, ctx);
+        const plaintext = register(await this.workspaceSenderKeyDecryptor(decoded.senderKeyMessage, contextGraphId, ctx));
         request = decodeWorkspacePublishRequest(plaintext);
         if (request.contextGraphId !== contextGraphId) {
           const reason = `Sender Key decrypted payload contextGraphId "${request.contextGraphId}" does not match envelope "${contextGraphId}"`;

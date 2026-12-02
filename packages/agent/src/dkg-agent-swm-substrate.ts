@@ -1363,7 +1363,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
         beaconCuratorOracle: (cgId: string) => this.resolveBeaconPinnedCuratorEoa(cgId),
         workspaceRecipientPrivateKeys: () => this.getLocalWorkspaceRecipientPrivateKeys(),
         workspaceSenderKeyDecryptor: (message: SwmSenderKeyMessageMsg, contextGraphId: string, ctx: OperationContext) =>
-          this.decryptWorkspacePayloadWithSenderKey(message, contextGraphId, ctx),
+          this.prepareWorkspacePayloadWithSenderKey(message, contextGraphId, ctx),
         lifecycleLogOptions: {
           localPeerId: () => this.peerId,
           localNodeIdentityId: () => this.identityId.toString(),

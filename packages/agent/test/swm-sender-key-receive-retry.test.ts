@@ -1,0 +1,229 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { mkdtemp, readFile, rm, mkdir } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { ethers } from 'ethers';
+import { MockChainAdapter } from '@origintrail-official/dkg-chain';
+import {
+  DKG_ONTOLOGY, TypedEventBus, computeGossipSigningPayload, contextGraphDataUri,
+  contextGraphMetaUri, encodeGossipEnvelope, encodeSwmSenderKeyMessage,
+  encryptSwmSenderKeyMessage, generateEd25519Keypair, ratchetSwmSenderChainKey,
+  GOSSIP_ENVELOPE_VERSION, GOSSIP_TYPE_WORKSPACE_PUBLISH,
+  type SwmSenderKeyMessageMsg,
+} from '@origintrail-official/dkg-core';
+import { SharedMemoryHandler } from '@origintrail-official/dkg-publisher';
+import { encodeRootlessWorkspaceRequest, rootlessSharedMemoryGraphFromWire } from '../../publisher/test/_helpers/rootless-workspace.js';
+import { DKGAgent } from '../src/index.js';
+import { swmReceiverStateKey } from '../src/dkg-agent-swm-state.js';
+import type { LocalSwmSenderKeyReceiveState } from '../src/dkg-agent-types.js';
+
+const CG = 'sender-key-retry';
+const PEER = '12D3KooWSenderKeyReceiveRetry';
+const CTX = { operationId: 'sender-key-retry', operationName: 'share' as const };
+
+describe('Sender Key receive acceptance', () => {
+  const agents: DKGAgent[] = [];
+  const dirs: string[] = [];
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    for (const agent of agents.splice(0)) await agent.store.close();
+    for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true });
+  });
+
+  async function fixture() {
+    const dataDir = await mkdtemp(join(tmpdir(), 'sender-key-retry-'));
+    dirs.push(dataDir);
+    const agent = await DKGAgent.create({ name: 'sender-key-retry', dataDir, chainAdapter: new MockChainAdapter() });
+    agents.push(agent);
+    const wallet = ethers.Wallet.createRandom();
+    const signing = await generateEd25519Keypair();
+    const chainKey = new Uint8Array(32).fill(37);
+    const internals = agent as unknown as {
+      swmSenderKeyStateLoaded: boolean;
+      swmSenderKeyReceiveStates: Map<string, LocalSwmSenderKeyReceiveState>;
+      node: object;
+    };
+    internals.swmSenderKeyStateLoaded = true;
+    Object.defineProperty(internals.node, 'peerId', { value: { toString: () => PEER }, configurable: true });
+    vi.spyOn(agent, 'resolveKaLifecycleAssetUalFromWorkspacePlaintext').mockResolvedValue(undefined);
+    const key = swmReceiverStateKey(CG, undefined, wallet.address, 'epoch-retry');
+    internals.swmSenderKeyReceiveStates.set(key, {
+      contextGraphId: CG, senderAgentAddress: wallet.address, epochId: 'epoch-retry',
+      membershipHash: 'sha256:retry-members', chainKey, nextMessageIndex: 0,
+      senderSigningPublicKey: signing.publicKey, createdAtMs: Date.now(), skippedChainKeys: new Map(),
+    });
+    await agent.saveSwmSenderKeyState();
+    await agent.store.insert([{
+      subject: contextGraphDataUri(CG), predicate: DKG_ONTOLOGY.DKG_ALLOWED_AGENT,
+      object: `"${wallet.address}"`, graph: contextGraphMetaUri(CG),
+    }]);
+    const payload = encodeRootlessWorkspaceRequest({
+      contextGraphId: CG, publisherPeerId: PEER, timestampMs: Date.now(), shareOperationId: 'retry-share',
+      nquads: new TextEncoder().encode(`<urn:retry:asset> <http://schema.org/name> "retry secret" <${contextGraphDataUri(CG)}> .`),
+    });
+    const message = async (index: number, plaintext = payload) => {
+      let at = chainKey;
+      for (let i = 0; i < index; i++) at = ratchetSwmSenderChainKey(at);
+      return (await encryptSwmSenderKeyMessage({
+        chainKey: at, plaintext, senderSigningSecretKey: signing.secretKey,
+        contextGraphId: CG, senderAgentAddress: wallet.address, epochId: 'epoch-retry',
+        membershipHash: 'sha256:retry-members', messageIndex: index,
+      })).message;
+    };
+    const wire = async (message: SwmSenderKeyMessageMsg) => {
+      const payload = encodeSwmSenderKeyMessage(message);
+      const timestamp = new Date().toISOString();
+      return encodeGossipEnvelope({
+        version: GOSSIP_ENVELOPE_VERSION, type: GOSSIP_TYPE_WORKSPACE_PUBLISH,
+        contextGraphId: CG, payload, timestamp, agentAddress: wallet.address,
+        signature: ethers.getBytes(await wallet.signMessage(computeGossipSigningPayload(
+          GOSSIP_TYPE_WORKSPACE_PUBLISH, CG, timestamp, payload,
+        ))),
+      });
+    };
+    let refuseWrite = false;
+    const handler = new SharedMemoryHandler(agent.store, new TypedEventBus(), {
+      localAgentAddresses: () => [wallet.address],
+      workspaceSenderKeyDecryptor: (msg, cg, ctx) => agent.prepareWorkspacePayloadWithSenderKey(msg, cg, ctx),
+      resolveDurableRootAtomicCompanion: () => {
+        if (refuseWrite) throw new Error('RFC-64 legacy SWM boundary retirement is in progress; retry promotion');
+        return undefined;
+      },
+    });
+    return {
+      agent, message, wire, handler, payload,
+      refuse: (value: boolean) => { refuseWrite = value; },
+      state: () => internals.swmSenderKeyReceiveStates.get(key)!,
+      statePath: agent.swmSenderKeyStatePath()!,
+      reload: () => { internals.swmSenderKeyReceiveStates.clear(); internals.swmSenderKeyStateLoaded = false; },
+    };
+  }
+
+  it('retries the same encrypted bytes after a temporary store refusal, then rejects replay', async () => {
+    const f = await fixture();
+    const bytes = await f.wire(await f.message(5));
+    f.refuse(true);
+    const before = await readFile(f.statePath, 'utf8');
+    const graph = rootlessSharedMemoryGraphFromWire(f.payload);
+    await expect(f.handler.handle(bytes, PEER)).resolves.toMatchObject({ applied: false, retryable: true });
+    expect(f.state().nextMessageIndex).toBe(0);
+    expect(f.state().skippedChainKeys.size).toBe(0);
+    expect(await readFile(f.statePath, 'utf8')).toBe(before);
+    await expect(f.agent.store.hasGraph(graph)).resolves.toBe(false);
+    f.refuse(false);
+    await expect(f.handler.handle(bytes, PEER)).resolves.toMatchObject({ applied: true });
+    await expect(f.agent.store.hasGraph(graph)).resolves.toBe(true);
+    expect(f.state().nextMessageIndex).toBe(6);
+    await expect(f.handler.handle(bytes, PEER)).resolves.toMatchObject({
+      applied: false, reason: expect.stringContaining('replay rejected'),
+    });
+  });
+
+  it.each([0, 4])('invalid authentication at index %i cannot consume or derive live keys', async index => {
+    const f = await fixture();
+    const valid = await f.message(index);
+    const invalid = { ...valid, ciphertext: new Uint8Array(valid.ciphertext) };
+    invalid.ciphertext[0] ^= 1;
+    const before = await readFile(f.statePath, 'utf8');
+    await expect(f.agent.prepareWorkspacePayloadWithSenderKey(invalid, CG, CTX)).rejects.toThrow();
+    expect(f.state().nextMessageIndex).toBe(0);
+    expect(f.state().skippedChainKeys.size).toBe(0);
+    expect(await readFile(f.statePath, 'utf8')).toBe(before);
+    const receipt = await f.agent.prepareWorkspacePayloadWithSenderKey(valid, CG, CTX);
+    expect([...receipt.plaintext]).toEqual([...f.payload]);
+    await receipt.settle(true);
+    expect(f.state().nextMessageIndex).toBe(index + 1);
+  });
+
+  it('invalid authentication cannot burn an out-of-order key', async () => {
+    const f = await fixture();
+    await f.agent.decryptWorkspacePayloadWithSenderKey(await f.message(3), CG, CTX);
+    const first = await f.message(1);
+    const invalid = { ...first, ciphertext: new Uint8Array(first.ciphertext) };
+    invalid.ciphertext[0] ^= 1;
+    await expect(f.agent.prepareWorkspacePayloadWithSenderKey(invalid, CG, CTX)).rejects.toThrow();
+    expect(f.state().skippedChainKeys.has(1)).toBe(true);
+    const rejected = await f.agent.prepareWorkspacePayloadWithSenderKey(first, CG, CTX);
+    await rejected.settle(false);
+    expect(f.state().skippedChainKeys.has(1)).toBe(true);
+    const accepted = await f.agent.prepareWorkspacePayloadWithSenderKey(first, CG, CTX);
+    await accepted.settle(true);
+    expect(f.state().skippedChainKeys.has(1)).toBe(false);
+    expect(f.state().nextMessageIndex).toBe(4);
+  });
+
+  it('serializes overlapping receives until the first apply settles without rewinding the epoch', async () => {
+    const f = await fixture();
+    const high = await f.agent.prepareWorkspacePayloadWithSenderKey(await f.message(3), CG, CTX);
+    const lowMessage = await f.message(1);
+    let delivered = false;
+    const lowPending = f.agent.prepareWorkspacePayloadWithSenderKey(lowMessage, CG, CTX).then(receipt => {
+      delivered = true; return receipt;
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    expect(delivered).toBe(false);
+    await high.settle(true);
+    const low = await lowPending;
+    await low.settle(true);
+    expect(f.state().nextMessageIndex).toBe(4);
+    expect([...f.state().skippedChainKeys.keys()]).toEqual([0, 2]);
+  });
+
+  it('keeps a message retryable when saving its accepted position fails', async () => {
+    const f = await fixture();
+    const message = await f.message(0);
+    const receipt = await f.agent.prepareWorkspacePayloadWithSenderKey(message, CG, CTX);
+    const before = await readFile(f.statePath);
+    await rm(f.statePath);
+    await mkdir(f.statePath);
+    await expect(receipt.settle(true)).rejects.toThrow();
+    expect(f.state().nextMessageIndex).toBe(0);
+    await rm(f.statePath, { recursive: true });
+    const retry = await f.agent.prepareWorkspacePayloadWithSenderKey(message, CG, CTX);
+    await retry.settle(true);
+    expect(f.state().nextMessageIndex).toBe(1);
+    expect(await readFile(f.statePath)).not.toEqual(before);
+  });
+
+  it('restores refused messages after reload and preserves accepted replay protection', async () => {
+    const f = await fixture();
+    const message = await f.message(2);
+    const refused = await f.agent.prepareWorkspacePayloadWithSenderKey(message, CG, CTX);
+    await refused.settle(false);
+    f.reload();
+    const retry = await f.agent.prepareWorkspacePayloadWithSenderKey(message, CG, CTX);
+    await retry.settle(true);
+    // Settlement is idempotent; a second caller cannot rewind its decision.
+    await retry.settle(false);
+    f.reload();
+    await expect(f.agent.prepareWorkspacePayloadWithSenderKey(message, CG, CTX)).rejects.toThrow('replay rejected');
+    expect(f.state().nextMessageIndex).toBe(3);
+  });
+
+  it('lets a queued duplicate retry when the owner declines its message', async () => {
+    const f = await fixture();
+    const message = await f.message(0);
+    const first = await f.agent.prepareWorkspacePayloadWithSenderKey(message, CG, CTX);
+    const waiting = f.agent.prepareWorkspacePayloadWithSenderKey(message, CG, CTX);
+    await first.settle(false);
+    const retry = await waiting;
+    await retry.settle(true);
+    expect(f.state().nextMessageIndex).toBe(1);
+  });
+
+  it('preserves the 64-message gap bound and releases ownership after a refusal', async () => {
+    const f = await fixture();
+    await expect(f.agent.prepareWorkspacePayloadWithSenderKey(await f.message(65), CG, CTX))
+      .rejects.toThrow('exceeds skipped-message cache limit');
+    expect(f.state().nextMessageIndex).toBe(0);
+    const receipt = await f.agent.prepareWorkspacePayloadWithSenderKey(await f.message(64), CG, CTX);
+    await receipt.settle(true);
+    expect(f.state().nextMessageIndex).toBe(65);
+    expect(f.state().skippedChainKeys.size).toBe(64);
+    const later = await f.agent.prepareWorkspacePayloadWithSenderKey(await f.message(128), CG, CTX);
+    await later.settle(true);
+    expect(f.state().skippedChainKeys.size).toBe(64);
+    expect(f.state().skippedChainKeys.has(0)).toBe(false);
+    expect(f.state().skippedChainKeys.has(127)).toBe(true);
+  });
+});

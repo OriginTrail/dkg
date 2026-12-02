@@ -781,9 +781,9 @@ describe('approved private bare-name replica authorization', () => {
       Reflect.get(curator, 'messenger'),
       'sendReliable',
     );
-    const decryptWorkspacePayloadWithSenderKey = vi.spyOn(
+    const prepareWorkspacePayloadWithSenderKey = vi.spyOn(
       member,
-      'decryptWorkspacePayloadWithSenderKey',
+      'prepareWorkspacePayloadWithSenderKey',
     );
     const secret = 'legacy adapter private payload';
     const subject = 'urn:test:legacy-private-join';
@@ -864,9 +864,9 @@ describe('approved private bare-name replica authorization', () => {
     });
     expect(Buffer.from(envelope.payload).toString('utf8')).not.toContain(secret);
 
-    expect(decryptWorkspacePayloadWithSenderKey).toHaveBeenCalledOnce();
-    const decrypted = await decryptWorkspacePayloadWithSenderKey.mock.results[0]!.value;
-    const request = decodeWorkspacePublishRequest(decrypted);
+    expect(prepareWorkspacePayloadWithSenderKey).toHaveBeenCalledOnce();
+    const decrypted = await prepareWorkspacePayloadWithSenderKey.mock.results[0]!.value;
+    const request = decodeWorkspacePublishRequest(decrypted.plaintext);
     expect(new TextDecoder().decode(request.nquads)).toContain(secret);
     const updateResult = await sendReliable.mock.results[updateCallIndex]!.value;
     expect(updateResult).toMatchObject({
