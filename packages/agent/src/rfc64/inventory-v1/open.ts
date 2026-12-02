@@ -6,6 +6,14 @@ import { prepareSecureDirectory, createSecureEmptyFile, tightenOwnedFileMode,
   rejectSymlink, assertOwnedRegularFile, assertOwnedDirectory, assertSameFilesystem, fsyncRegularFile,
   pathEntryExists, fsyncDirectory, assertTargetJournalModeCoherence, recoveryMarkerPath } from './owned-files.js';
 import { readValidSqliteHeaderIdentity } from './sqlite-header.js';
+// Preserve the published opener subpath while implementations stay internal.
+export { acquireInventoryLease, releaseInventoryLease, type InventoryV1Lease } from './lease.js';
+export { readIdentity, schemaMatches, isBusySqliteError,
+  type DatabaseIdentityV1, type DatabaseSyncV1, type SqliteModuleV1 } from './database-identity.js';
+export { prepareSecureDirectory, assertOwnedUnitOwners, rejectOwnedFileSymlinks,
+  rejectOrphanedSqliteSidecars, assertOwnedRegularFile, fsyncRegularFile, pathEntryExists,
+  recoveryMarkerPath, fsyncDirectory, assertTargetJournalModeCoherence } from './owned-files.js';
+export { readValidSqliteHeaderIdentity, type SqliteHeaderIdentityV1 } from './sqlite-header.js';
 import { INVENTORY_SCHEMA_MIGRATIONS_V1, type InventorySchemaMigrationV1 } from './schema-migrations.js';
 import { finishInventoryV1PreMigrationCopy, keepInventoryV1PreMigrationCopy } from './pre-migration-copy.js';
 import { InventoryV1OpenError } from './open-error.js';
