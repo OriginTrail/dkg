@@ -8,7 +8,7 @@ import {
 import { startOxigraphSparqlEndpoint } from '../../storage/test/helpers/oxigraph-sparql-endpoint.js';
 import { DKGQueryEngine } from '../src/dkg-query-engine.js';
 
-it.each(['after', 'during'] as const)('does not retain revision evidence when an ordinary stale catalog replaces it %s a forced refresh', async when => {
+it.each(['after', 'during'] as const)('keeps ordinary and forced catalogs coherent %s a forced refresh', async when => {
   const endpoint = await startOxigraphSparqlEndpoint();
   let now = 100;
   const raw = createManagedOxigraphSparqlStoreV1({ ...endpoint, now: () => now });
@@ -57,7 +57,7 @@ it.each(['after', 'during'] as const)('does not retain revision evidence when an
       await waiting;
     }
     now += 1001;
-    expect(await index.listGraphs()).not.toContain(graph(2)); // A different ordinary snapshot really published.
+    expect(await index.listGraphs()).toContain(graph(2)); // Ordinary readers share the refreshed adapter catalog.
     release();
     await Promise.all(drains);
     if (pending) expect((await pending).bindings).toEqual(expected);
@@ -68,6 +68,7 @@ it.each(['after', 'during'] as const)('does not retain revision evidence when an
     writer.runtime.mirror.set(anotherRow); readerLayer.runtime.mirror.set(anotherRow);
     await writer.insert([{ graph: `did:dkg:context-graph:${anotherId}/_verifiable_memory/0xaa/1`, subject: 'urn:other', predicate: 'urn:p', object: '"value"' }]);
     expect((await ask(anotherId)).bindings).toEqual([{ s: 'urn:other' }]);
+    expect((await ask()).bindings).toEqual(expected); // Certify the first view against the changed global catalog.
     const scans = vi.spyOn(raw, 'listGraphs'); scans.mockClear();
     expect((await ask()).bindings).toEqual(expected);
     expect((await ask(anotherId)).bindings).toEqual([{ s: 'urn:other' }]);

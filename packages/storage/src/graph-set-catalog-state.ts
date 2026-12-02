@@ -49,10 +49,9 @@ export class GraphSetCatalogState {
     const added = [...next].filter((graph) => !previous.has(graph)).sort();
     const removed = [...previous].filter((graph) => !next.has(graph)).sort();
     this.members = next;
-    // Only a forced full scan preserves earlier certified revisions. An
-    // ordinary adapter-cache publication may be older and loses all evidence.
-    if (!stamp) this.revisions.clear();
-    else {
+    // Evidence describes membership, independent of which scan published it.
+    if (added.length > 0 || removed.length > 0) this.revisions.clear();
+    if (stamp) {
       this.revisions.delete(stamp.key);
       this.revisions.set(stamp.key, stamp.revision);
       if (this.revisions.size > 128) this.revisions.delete(this.revisions.keys().next().value!);
@@ -81,7 +80,10 @@ export class GraphSetCatalogState {
         removed.push(graph);
       }
     }
-    if (added.length > 0 || removed.length > 0) this.measuredBytes = null;
+    if (added.length > 0 || removed.length > 0) {
+      this.measuredBytes = null;
+      this.revisions.clear();
+    }
     if (this.ordered) {
       const mutationCount = added.length + removed.length;
       if (mutationCount === 1) {

@@ -167,16 +167,28 @@ it('clears catalog members, their projection and revision evidence together', ()
   expect(state.hasRevision(stamp)).toBe(false);
 });
 
-it('retains bounded certifications only across forced full scans and invalidates them on ordinary publication', () => {
+it('retains bounded certifications for unchanged membership and invalidates them on replacement', () => {
   const state = new GraphSetCatalogState();
   for (let i = 0; i < 129; i++) state.replace(new Set(['urn:a']), { key: `cg-${i}`, revision: 'r1' });
   expect(state.hasRevision({ key: 'cg-0', revision: 'r1' })).toBe(false);
   expect(state.hasRevision({ key: 'cg-1', revision: 'r1' })).toBe(true);
   expect(state.hasRevision({ key: 'cg-128', revision: 'r1' })).toBe(true);
-  state.replace(new Set(['urn:a', 'urn:b']), { key: 'cg-1', revision: 'r2' });
+  state.replace(new Set(['urn:a']), { key: 'cg-1', revision: 'r2' });
   expect(state.hasRevision({ key: 'cg-1', revision: 'r1' })).toBe(false);
   expect(state.hasRevision({ key: 'cg-1', revision: 'r2' })).toBe(true);
   state.replace(new Set(['urn:a']));
+  expect(state.hasRevision({ key: 'cg-1', revision: 'r2' })).toBe(true);
+  state.replace(new Set(['urn:a', 'urn:b']));
   expect(state.hasRevision({ key: 'cg-1', revision: 'r2' })).toBe(false);
   expect(state.hasRevision({ key: 'cg-128', revision: 'r1' })).toBe(false);
+});
+
+it.each([true, false])('invalidates certification on incremental membership change, adding=%s', present => {
+  const state = new GraphSetCatalogState();
+  const stamp = { key: 'cg', revision: 'r2' };
+  state.replace(new Set(present ? [] : ['urn:g']), stamp);
+  state.reconcile([{ graph: 'urn:g', present: !present }]);
+  expect(state.hasRevision(stamp)).toBe(true);
+  state.reconcile([{ graph: 'urn:g', present }]);
+  expect(state.hasRevision(stamp)).toBe(false);
 });

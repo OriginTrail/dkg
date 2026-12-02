@@ -92,6 +92,27 @@ it('answers not ready when membership changes during both query attempts', async
   } finally { await f.cleanup(); }
 }, 60_000);
 
+it('refreshes after a delayed local drop removes membership certified after an independent recreation', async () => {
+  const f = await fixture();
+  let release!: () => void; const gate = new Promise<void>(resolve => { release = resolve; });
+  let committed!: () => void; const dropped = new Promise<void>(resolve => { committed = resolve; });
+  let pending: Promise<void> | undefined;
+  try {
+    expect((await f.ask()).bindings).toEqual([{ p: 'urn:product:1' }]);
+    const drop = f.readerLayer.dropGraph.bind(f.readerLayer);
+    vi.spyOn(f.readerLayer, 'dropGraph').mockImplementation(async (...args) => {
+      await drop(...args); committed(); await gate;
+    });
+    pending = f.reader.dropGraph(f.graph(1));
+    await dropped;
+    await f.add(1);
+    expect((await f.ask()).bindings).toEqual([{ p: 'urn:product:1' }]);
+    release(); await pending;
+    // The delayed response must not certify its stale removal as the recreated revision.
+    expect((await f.ask()).bindings).toEqual([{ p: 'urn:product:1' }]);
+  } finally { release(); if (pending) await Promise.allSettled([pending]); await f.cleanup(); }
+}, 60_000);
+
 it('does not substitute a warm stale catalog when the required refresh fails', async () => {
   const f = await fixture();
   try {
