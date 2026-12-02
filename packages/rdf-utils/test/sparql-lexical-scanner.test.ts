@@ -117,6 +117,15 @@ describe('canonical SPARQL lexical scanner', () => {
     expect(prepared.tokens.some(token => token.kind === 'iri' && token.logicalValue.includes('?rank'))).toBe(false);
   });
 
+  it.each(['https://example.org/#x', String.raw`https://example.org/\u0023x`])('keeps fragment IRI spans opaque while finding later references: %s', fragment => {
+    const targets = new Set(['urn:protected']);
+    const prefix = `VALUES (?a ?b ?g) { (<urn:first> <${fragment}>`;
+    expect(findPreparedSparqlIriReference(validPrepared(`SELECT * { ${prefix} <urn:protected>) } }`), targets))
+      .toBe('urn:protected');
+    expect(findPreparedSparqlIriReference(validPrepared(`SELECT * { ${prefix} "<urn:protected>") } } # <urn:protected>`), targets))
+      .toBeUndefined();
+  });
+
   it('finds explicit collection IRIs and ignores quoted and commented descriptions', () => {
     const iri = 'urn:protected'; const targets = new Set([iri]);
     expect(findPreparedSparqlIriReference(validPrepared('INSERT DATA { <urn:s> <urn:p> (<urn:first> <urn:protected>) }'), targets)).toBe(iri);

@@ -83,22 +83,19 @@ export type PreparedSparql =
 export type ValidPreparedSparql = Extract<PreparedSparql, { readonly status: 'valid' }>;
 
 /**
- * Conservative explicit-IRI check for write guards. The expression lexer may
- * classify `<` as a comparison inside parentheses (also used for VALUES rows
- * and RDF collections). Recheck those active token positions with the same
- * IRIREF scanner; strings and comments remain opaque and are never searched.
+ * Conservative explicit-IRI check for write guards. Reuse the canonical lexer
+ * with IRIREF priority at ambiguous `<` positions. A recovered IRI must remain
+ * opaque throughout scanning, including `#` that would otherwise hide later
+ * VALUES columns as a comment. This does not change expression tokenization.
  */
 export function findPreparedSparqlIriReference(
   prepared: ValidPreparedSparql,
   targets: ReadonlySet<string>,
 ): string | undefined {
-  for (const token of prepared.tokens) {
-    const iri = token.kind === 'iri' ? token.logicalValue
-      : token.kind === 'symbol' && token.logicalValue === '<'
-        ? scanSparqlIriRef(prepared.source, token.start)?.logicalValue : undefined;
-    if (iri !== undefined && targets.has(iri)) return iri;
-  }
-  return undefined;
+  const scan = scanSparql(prepared.source, 'explicit-references');
+  if (!scan || scan.unterminated) throw new Error('Cannot inspect explicit IRI references in malformed SPARQL');
+  return scan.tokens.find((token): token is Extract<SparqlLexicalToken, { kind: 'iri' }> =>
+    token.kind === 'iri' && targets.has(token.logicalValue))?.logicalValue;
 }
 
 interface ScannedSparql {
@@ -358,7 +355,7 @@ function scanPrologue(tokens: readonly SparqlLexicalToken[]): PreparedSparql['pr
  * higher-level policy checks. It is deliberately not a parser: it owns only
  * lexical regions, PN_PREFIX-aware names, source offsets, and masking.
  */
-function scanSparql(value: string): ScannedSparql | null {
+function scanSparql(value: string, iriPolicy: 'expression-context' | 'explicit-references' = 'expression-context'): ScannedSparql | null {
   const masked = value.split('');
   const materialized: string[] = [];
   const tokens: SparqlLexicalToken[] = [];
@@ -419,7 +416,7 @@ function scanSparql(value: string): ScannedSparql | null {
 
     if (
       logical.codePoint === 0x3c
-      && lessThanStartsIriRef(tokens, openExpressionGroups)
+      && (iriPolicy === 'explicit-references' || lessThanStartsIriRef(tokens, openExpressionGroups))
     ) {
       const iriScan = scanSparqlIriRef(value, index);
       if (iriScan !== null) {

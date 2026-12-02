@@ -21,6 +21,25 @@ it.each(['<urn:unused>', '42', 'true', '"unused"', 'UNDEF', '"unused"^^<urn:type
   } finally { vi.restoreAllMocks(); await raw.close(); }
 });
 
+it.each(['https://example.org/#x', String.raw`https://example.org/\u0023x`])('rejects a reserved column hidden after a fragment IRI %s', async fragment => {
+  const raw = new OxigraphStore(); const log = new ChangelogStore(raw);
+  try {
+    await log.insert([{ graph: 'urn:public', subject: 'urn:s', predicate: 'urn:p', object: '"existing"' }]);
+    const readRows = 'SELECT ?s ?p ?o WHERE { GRAPH <urn:dkg:changelog> { ?s ?p ?o } } ORDER BY ?s ?p ?o';
+    const before = await raw.query(readRows);
+    const update = vi.spyOn(raw, 'update'); const query = vi.spyOn(raw, 'query');
+    for (const target of ['urn:dkg:changelog', String.raw`urn:dkg:change\u006cog`]) {
+      const request = `DELETE { GRAPH ?g { ?s ?p ?o } } WHERE { VALUES (?a ?b ?g) { (<urn:first> <${fragment}> <${target}>) } GRAPH ?g { ?s ?p ?o } }`;
+      await expect(log.update(request)).rejects.toThrow(/reserved/i);
+      await expect(log.query(request)).rejects.toThrow(/reserved/i);
+    }
+    expect(update).not.toHaveBeenCalled(); expect(query).not.toHaveBeenCalled();
+    vi.restoreAllMocks();
+    expect(await raw.query(readRows)).toEqual(before);
+    expect(await log.headSeq()).toBe(1);
+  } finally { vi.restoreAllMocks(); await raw.close(); }
+});
+
 it.each([
   '"See <urn:dkg:changelog>"',
   "'See <urn:dkg:changelog>'",
