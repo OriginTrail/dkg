@@ -4,7 +4,7 @@ import {
   MemoryLayer, compareCodePoint, contextGraphDataGraphUri, readGraphIri, readScope, validateSubGraphName,
 } from '@origintrail-official/dkg-core';
 import { endReadGraphFences } from './registry-fences.js';
-import type { ReadGraphBackendRuntime } from './runtime.js';
+import { ReadGraphWriteTracker, type ReadGraphBackendRuntime } from './runtime.js';
 import { nextReadGraphState, readGraphStateMarkDirty } from './state.js';
 import { readGraphWriteGraphs, type ReadGraphWrite } from './write-plan.js';
 
@@ -13,7 +13,7 @@ export const READ_GRAPH_IMPORT_INCREMENTAL_WRITES = 16;
 interface ImportScope {
   readonly runtime: ReadGraphBackendRuntime;
   readonly contextGraphId: string;
-  readonly pending: Set<Promise<unknown>>;
+  readonly pending: ReadGraphWriteTracker;
   readonly held: Set<string>;
   active: boolean;
   writes: number;
@@ -31,14 +31,14 @@ export async function runReadGraphSnapshotImport<T>(runtime: ReadGraphBackendRun
   work: () => Promise<T>, onWritesSettled: () => void): Promise<T> {
   const parents = SCOPES.getStore() ?? [];
   if (parents.some(scope => scope.active && scope.runtime === runtime && scope.contextGraphId === contextGraphId)) return work();
-  const scope: ImportScope = { runtime, contextGraphId, pending: new Set(), held: new Set(), active: true, writes: 0, dispatched: false };
+  const scope: ImportScope = { runtime, contextGraphId, pending: new ReadGraphWriteTracker(), held: new Set(), active: true, writes: 0, dispatched: false };
   try {
     return await SCOPES.run([scope, ...parents], work);
   } finally {
     scope.active = false;
     // A caller may throw while writes it started are still settling. Never lift
     // a build hold before those mutations (including indeterminate ones) drain.
-    await Promise.allSettled(scope.pending);
+    await scope.pending.settled();
     const counts = HELD.get(runtime);
     for (const graph of scope.held) {
       const left = (counts?.get(graph) ?? 1) - 1;
@@ -86,9 +86,7 @@ export function withReadGraphImportWrite<T>(runtime: ReadGraphBackendRuntime, wr
         return readGraphs.map(readGraphStateMarkDirty);
       },
     });
-    scope.pending.add(operation);
-    void operation.then(() => scope.pending.delete(operation), () => scope.pending.delete(operation));
-    return operation;
+    return scope.pending.track(operation);
   }
   return work();
 }
