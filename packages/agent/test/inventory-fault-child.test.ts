@@ -24,6 +24,8 @@ function expectReaped(child: ChildProcessWithoutNullStreams, closed: boolean) {
   expect(child.stderr.destroyed).toBe(true);
   expect(child.listenerCount('error')).toBe(0);
   expect(child.listenerCount('exit')).toBe(0);
+  expect(child.stdout.listenerCount('data')).toBe(0);
+  expect(child.stderr.listenerCount('data')).toBe(0);
   if (child.pid !== undefined) expect(() => process.kill(child.pid!, 0)).toThrow();
 }
 
@@ -33,7 +35,7 @@ describe('inventory fault-child ownership', () => {
     let closed = false;
     child.once('close', () => { closed = true; });
     await expect(runInventoryChildAtBoundary(child, 'never', undefined, 100))
-      .rejects.toThrow('child did not reach never');
+      .rejects.toThrow('Inventory child waiting for never timed out');
     expect(child.signalCode).toBe('SIGKILL');
     expectReaped(child, closed);
   });
@@ -59,7 +61,7 @@ describe('inventory fault-child ownership', () => {
     const child = start('process.stderr.write("early failure"); process.exitCode = 7');
     let closed = false;
     child.once('close', () => { closed = true; });
-    await expect(runInventoryChildAtBoundary(child, 'missing')).rejects.toThrow(/code=7.*early failure/u);
+    await expect(runInventoryChildAtBoundary(child, 'missing')).rejects.toThrow(/code 7[\s\S]*early failure/u);
     expectReaped(child, closed);
   });
 
