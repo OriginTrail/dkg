@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-import { ethers } from 'ethers';
 import { agentKeyWallet } from './author-signer.js';
 import {
-  computeWorkspaceAgentEncryptionKeyRevocationPayload, decodeWorkspaceEncryptionKey,
+  decodeWorkspaceEncryptionKey,
   encodeWorkspaceEncryptionKey, deriveWorkspaceEncryptionPublicKey, workspaceAgentEncryptionKeyId,
 } from '@origintrail-official/dkg-core';
 import {
   createCustodialAgentRecord, ensureWorkspaceEncryptionKey, migrateLegacyWorkspaceEncryptionFields,
-  refreshDefaultEncryptionKeyView, verifyWorkspaceEncryptionKeyBinding,
+  refreshDefaultEncryptionKeyView, verifyWorkspaceEncryptionKeyBinding, attachRevocationToWorkspaceEncryptionKey,
   type AgentKeyRecord, type KeystoreEntry,
 } from './agent-keystore.js';
 
@@ -62,12 +61,7 @@ export function agentFromPreservedKeystore(
       seen.add(key.encryptionKeyId);
       if (key.revokedAt !== undefined || key.revocationProof !== undefined) {
         if (!key.revokedAt || !key.revocationProof) throw invalid();
-        // Re-verify historical revocations rather than reviving or discarding them.
-        const payload = computeWorkspaceAgentEncryptionKeyRevocationPayload({
-          agentAddress: record.agentAddress, encryptionKeyAlgorithm: key.encryptionKeyAlgorithm,
-          publicKeyBytes: decodeWorkspaceEncryptionKey(key.publicEncryptionKey), revokedAt: key.revokedAt,
-        });
-        if (ethers.verifyMessage(payload, key.revocationProof).toLowerCase() !== record.agentAddress.toLowerCase()) throw invalid();
+        attachRevocationToWorkspaceEncryptionKey(record, key.encryptionKeyId, key.revokedAt, key.revocationProof);
       }
       const publicBytes = decodeWorkspaceEncryptionKey(key.publicEncryptionKey);
       if (key.encryptionKeyId !== workspaceAgentEncryptionKeyId(record.agentAddress, publicBytes)) throw invalid();
