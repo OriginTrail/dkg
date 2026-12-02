@@ -183,6 +183,30 @@ describe('the read-graph build pass after a private recovery', () => {
     expect(requestReadGraphBuild).toHaveBeenCalledOnce();
   });
 
+  it.each(['insert', 'deleteByPattern', 'deleteBySubjectPrefix'] as const)('observes a private %s mutation even when recovery reports no replacement graphs', async method => {
+    const { store, requestReadGraphBuild, recover } = executor();
+    const quad = { subject: 'urn:cleanup:s', predicate: 'urn:snapshot:p', object: '"held"', graph: SNAPSHOT_GRAPH };
+    if (method !== 'insert') await store.insert([quad]);
+    vi.mocked(recovery.recoverContextGraphSwm).mockImplementationOnce(async options => {
+      if (method === 'insert') await options.store.insert([quad]);
+      else if (method === 'deleteByPattern') await options.store.deleteByPattern({ graph: SNAPSHOT_GRAPH, subject: quad.subject });
+      else await options.store.deleteBySubjectPrefix(SNAPSHOT_GRAPH, 'urn:cleanup:');
+      return round(0);
+    });
+    retries(1); await recover();
+    expect(await store.countQuads(SNAPSHOT_GRAPH)).toBe(method === 'insert' ? 1 : 0);
+    expect(requestReadGraphBuild).toHaveBeenCalledOnce();
+  });
+
+  it('does not wake for an empty private insert', async () => {
+    const { requestReadGraphBuild, recover } = executor();
+    vi.mocked(recovery.recoverContextGraphSwm).mockImplementationOnce(async options => {
+      await options.store.insert([]); return round(0);
+    });
+    retries(1); await recover();
+    expect(requestReadGraphBuild).not.toHaveBeenCalled();
+  });
+
   it('is not asked for when the recovery failed before writing', async () => {
     const { requestReadGraphBuild, recover } = executor();
     retries(0, new Error('peer went away'));
