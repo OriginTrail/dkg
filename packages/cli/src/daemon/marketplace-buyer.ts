@@ -40,6 +40,7 @@ import {
 import type { DashboardDB } from '@origintrail-official/dkg-node-ui';
 import type { DkgConfig } from '../config.js';
 import { subscribeWhenAdmitted } from './marketplace-context-graph.js';
+import type { GraphComputerAccess } from './marketplace-operations.js';
 import { startMarketplaceSeller, type MarketplaceSellerRuntime } from './marketplace-seller.js';
 import { withNetworkMarketplaceContextGraph } from './marketplace-network-default.js';
 
@@ -204,6 +205,8 @@ export interface MarketplaceStartOptions {
   dataDir: string;
   dashDb: Pick<DashboardDB, 'insertNotification'>;
   log: (message: string) => void;
+  /** The node's Graph Computer, as it is when each is read: the seller runs the operations it sells through it. */
+  graphComputer?: GraphComputerAccess;
 }
 
 /** What runs of the marketplace: each part `undefined` while it is off. */
@@ -242,7 +245,7 @@ export async function startMarketplace(options: MarketplaceStartOptions): Promis
   }
   let marketplaceSeller: MarketplaceSellerRuntime | undefined;
   try {
-    marketplaceSeller = await startMarketplaceSeller({ config, agent, signer: wallets[0], wallets, dataDir, log });
+    marketplaceSeller = await startMarketplaceSeller({ config, agent, signer: wallets[0], wallets, dataDir, log, graphComputer: options.graphComputer });
   } catch (err) {
     log(`[marketplace] selling could not start and stays off: ${messageOf(err)}`);
   }

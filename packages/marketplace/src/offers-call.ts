@@ -9,11 +9,13 @@
  * what is sold: the kind of call, its graph, the IRI it names, the digest of
  * its definition, and the limits of a call (its rows, bytes and time). The
  * asset also holds the definition itself, as RFC 8785 JSON: a saved query's
- * name, description, parameters and SPARQL. A buyer keeps an offer only when
- * that definition has the signed digest, computes to the IRI the offer names
- * (calls.ts), and its service id is the IRI's. An operational wallet of the
- * seller signs it, as a model's offer is signed, and a buyer keeps the newest
- * such offer of each seller (router.ts).
+ * name, description, parameters and SPARQL, or an operation's program, by its
+ * source's hash, and what it may run. A buyer keeps an offer only when that
+ * definition has the signed digest, computes to what the offer names (a saved
+ * query's IRI, an operation's grants digest: calls.ts), and has the service id
+ * the offer names. An operational wallet of the seller signs it, as a model's
+ * offer is signed, and a buyer keeps the newest such offer of each seller
+ * (router.ts).
  *
  * A model's offer and its quads are as they were: a buyer that reads only
  * those finds no call service's offer, which has its own type.
@@ -45,7 +47,7 @@ export interface CallServiceOffer {
   unit: 'call';
   kind: CallKind;
   contextGraphId: string;
-  /** The IRI the definition names: a saved query's. */
+  /** The IRI the definition names: a saved query's, or an operation's. */
   target: string;
   /** keccak256 of the definition's RFC 8785 JSON. */
   definitionDigest: string;

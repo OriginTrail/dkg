@@ -96,7 +96,7 @@ import { MODEL_OFFERS, OfferJob, type Listing, type OfferAssets } from './offer-
 import { CALL_OFFERS, type CallServiceOffer, type OfferedCall } from './offers-call.js';
 import { ServiceBackend } from './seller-backend.js';
 import { inputUnitsBound } from './seller-bounds.js';
-import { CallServices, type CallServeAnswer, type SellerCallService } from './seller-call.js';
+import { CallServices, type CallServeAnswer, type SellerCallService, type SellerCallSetting } from './seller-call.js';
 import { answerOf, minBig, pricesFrom, resultOf } from './seller-results.js';
 import {
   PEER_LIMITS,
@@ -173,7 +173,7 @@ export interface SellerDeps {
   dir: string;
   services: SellerService[];
   /** The call services it sells (seller-call.ts). Given, even empty, its call offers are kept: withdrawn once none is named. */
-  calls?: SellerCallService[];
+  calls?: SellerCallSetting[];
   /** The operational wallet that signs receipts and offers. */
   signer: string;
   /** The node's own libp2p peer id: its offers name it, and buyers dial it. */
@@ -474,7 +474,7 @@ export class Seller {
     try {
       // The body as its service's kind reads it: a call service's inputs, or a model's messages.
       const envelope = serveEnvelopeFromWire(raw);
-      const body = this.calls.services.has(envelope.request.serviceId) ? callBodyFromWire(envelope.body) : inferenceBodyFromWire(envelope.body);
+      const body = this.calls.takesInputs(envelope.request.serviceId) ? callBodyFromWire(envelope.body) : inferenceBodyFromWire(envelope.body);
       call = { ...envelope, body };
     } catch (err) {
       return refusal('BadRequest', err instanceof WireError ? err.message : undefined);

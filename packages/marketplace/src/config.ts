@@ -65,7 +65,7 @@ export function resolveFx(config: MarketplaceConfig | undefined): Fx {
 export interface SellerConfig {
   enabled?: boolean;
   services?: SellerServiceConfig[];
-  /** Call services: saved queries of query catalogs, each sold per call (calls.ts). */
+  /** Call services: saved queries of query catalogs, and approved Graph Computer operations, each sold per call (calls.ts). */
   calls?: SellerCallConfig[];
   /** New calls stop this long before an epoch ends. Default 180. */
   stopServingSeconds?: number;
@@ -116,11 +116,14 @@ export interface SellerServiceConfig {
   backend: ConnectorSettings;
 }
 
+/** A call service in the settings: a saved query, or an approved Graph Computer operation. */
+export type SellerCallConfig = SellerCatalogQueryConfig | SellerGraphOperationConfig;
+
 /**
- * A call service in the settings: a saved query of a context graph's query catalog, sold per call. It runs on the
- * graph's Verifiable Memory, with the values a buyer gives its parameters.
+ * A saved query of a context graph's query catalog, sold per call. It runs on the graph's Verifiable Memory, with the
+ * values a buyer gives its parameters.
  */
-export interface SellerCallConfig {
+export interface SellerCatalogQueryConfig {
   kind: 'catalog-query';
   /** The context graph whose catalog holds the query, and whose Verifiable Memory it reads. */
   contextGraphId: string;
@@ -137,17 +140,56 @@ export interface SellerCallConfig {
   maxResultBytes?: number;
 }
 
-export interface ResolvedSellerCall {
-  kind: 'catalog-query';
+/**
+ * An approved Graph Computer operation, sold per call: the node runs it as `invokeAs`, with the inputs a buyer gives
+ * it. Its service id is its approval's, read at each tick (calls.ts).
+ */
+export interface SellerGraphOperationConfig {
+  kind: 'graph-operation';
+  /** The context graph the operation is approved in. */
   contextGraphId: string;
-  query: string;
-  serviceId: string;
+  /** The operation's IRI, as its approval names it. */
+  operationIri: string;
+  /** The node's own identity it runs as: one the approval lets call it. */
+  invokeAs: string;
+  /** Wei per call, for epochs whose price is not frozen yet. */
+  pricePerUnit: string;
+  /** Calls run at once; more wait their turn. Default 2. */
+  capacity?: number;
+  /**
+   * How long a call may run, in ms. Default 40000: the program's own time limit must leave 10 s of it, for the Graph
+   * Computer's steps around the run, and a program approved with its default limit takes 30 s.
+   */
+  timeoutMs?: number;
+  /** A call's output: at most this many bytes. The default, 1 MiB, is the most. */
+  maxResultBytes?: number;
+}
+
+/** What every call service's settings resolve to. */
+interface ResolvedCallLimits {
   pricePerUnit: bigint;
   capacity: number;
   timeoutMs: number;
   maxRows: number;
   maxResultBytes: number;
 }
+
+export interface ResolvedCatalogQueryCall extends ResolvedCallLimits {
+  kind: 'catalog-query';
+  contextGraphId: string;
+  query: string;
+  serviceId: string;
+}
+
+export interface ResolvedGraphOperationCall extends ResolvedCallLimits {
+  kind: 'graph-operation';
+  contextGraphId: string;
+  operationIri: string;
+  /** Checksummed. */
+  invokeAs: string;
+}
+
+export type ResolvedSellerCall = ResolvedCatalogQueryCall | ResolvedGraphOperationCall;
 
 export interface ResolvedSellerService extends Omit<SellerServiceConfig, 'pricePerUnit' | 'capacity' | 'provenance' | 'tools'> {
   serviceId: string;
@@ -211,8 +253,9 @@ const UINT96_MAX = (1n << 96n) - 1n;
  * The seller's settings with their defaults, or `null` while selling is off.
  * Every service needs a model URN, a price in wei per token, and a backend:
  * an OpenAI-compatible upstream, or llama.cpp on loopback. Every call service
- * needs its saved query's graph and IRI, and a price in wei per call. It sells
- * at least one of either.
+ * needs its saved query's graph and IRI, or its operation's and the node's own
+ * identity it runs as, and a price in wei per call. It sells at least one of
+ * either.
  */
 export function resolveSellerConfig(config: MarketplaceConfig | undefined): ResolvedSellerConfig | null {
   const seller = config?.seller;
@@ -271,36 +314,48 @@ export function resolveSellerConfig(config: MarketplaceConfig | undefined): Reso
   return { contextGraphId: config?.contextGraphId, services, calls, stopServingSeconds: stop, tickSeconds: tick, landing: resolveLanding(seller.landing) };
 }
 
-/** A call service's settings with their defaults; its service id is new to `seen`, and is added to it. */
+/**
+ * A call service's settings with their defaults. What it sells is new to `seen`, and is added to it: a saved query's
+ * service id, or an operation's graph and IRI, whose service id is read with its approval.
+ */
 function resolveSellerCall(c: SellerCallConfig, at: string, seen: Set<string>): ResolvedSellerCall {
-  if (c?.kind !== 'catalog-query') throw new Error(`${at}.kind must be catalog-query`);
-  if (typeof c.contextGraphId !== 'string' || c.contextGraphId === '') throw new Error(`${at}.contextGraphId must name the query's context graph`);
+  if (c?.kind !== 'catalog-query' && c?.kind !== 'graph-operation') throw new Error(`${at}.kind must be catalog-query or graph-operation`);
+  if (typeof c.contextGraphId !== 'string' || c.contextGraphId === '') throw new Error(`${at}.contextGraphId must name the context graph it is of`);
+  const once = (key: string, what: string) => {
+    if (seen.has(key)) throw new Error(`${at}: ${what} is listed twice`);
+    seen.add(key);
+  };
+  const limits = (): ResolvedCallLimits => {
+    if (typeof c.pricePerUnit !== 'string' || !/^[1-9]\d*$/.test(c.pricePerUnit) || BigInt(c.pricePerUnit) > UINT96_MAX) {
+      throw new Error(`${at}.pricePerUnit must be a decimal string of wei per call, above 0`);
+    }
+    const whole = (name: 'capacity' | 'timeoutMs' | 'maxRows' | 'maxResultBytes', fallback: number, most: number): number => {
+      const value = (c as Partial<Record<typeof name, number>>)[name] ?? fallback;
+      if (!Number.isSafeInteger(value) || value < 1 || value > most) throw new Error(`${at}.${name} must be a whole number from 1 to ${most}`);
+      return value;
+    };
+    return {
+      pricePerUnit: BigInt(c.pricePerUnit),
+      capacity: whole('capacity', DEFAULT_CALL_CAPACITY, 1_024),
+      timeoutMs: whole('timeoutMs', c.kind === 'graph-operation' ? CALL_LIMITS.operationTimeoutMs : CALL_LIMITS.timeoutMs, MAX_CALL_TIMEOUT_MS),
+      maxRows: whole('maxRows', CALL_LIMITS.maxRows, CALL_LIMITS.maxRows),
+      maxResultBytes: whole('maxResultBytes', CALL_LIMITS.maxResultBytes, CALL_LIMITS.maxResultBytes),
+    };
+  };
+  if (c.kind === 'graph-operation') {
+    if (typeof c.operationIri !== 'string' || !/^[a-z][a-z0-9+.-]*:\S+$/i.test(c.operationIri)) throw new Error(`${at}.operationIri must be the operation's IRI`);
+    if (typeof c.invokeAs !== 'string' || !ethers.isAddress(c.invokeAs)) throw new Error(`${at}.invokeAs must be the address of this node's identity it runs as`);
+    if ((c as { maxRows?: unknown }).maxRows !== undefined) throw new Error(`${at}.maxRows is a saved query's: an operation's output is its outputs`);
+    once(`graph-operation\0${c.contextGraphId}\0${c.operationIri}`, c.operationIri);
+    return { kind: 'graph-operation', contextGraphId: c.contextGraphId, operationIri: c.operationIri, invokeAs: ethers.getAddress(c.invokeAs), ...limits() };
+  }
   const prefix = `urn:dkg:profile:${encodeURIComponent(c.contextGraphId)}:query:`;
   if (typeof c.query !== 'string' || !c.query.startsWith(prefix) || c.query.length === prefix.length) {
     throw new Error(`${at}.query must be the IRI of a saved query of ${c.contextGraphId}'s catalog`);
   }
   const serviceId = catalogQueryServiceIdOf(c.query);
-  if (seen.has(serviceId)) throw new Error(`${at}: ${c.query} is listed twice`);
-  seen.add(serviceId);
-  if (typeof c.pricePerUnit !== 'string' || !/^[1-9]\d*$/.test(c.pricePerUnit) || BigInt(c.pricePerUnit) > UINT96_MAX) {
-    throw new Error(`${at}.pricePerUnit must be a decimal string of wei per call, above 0`);
-  }
-  const whole = (name: 'capacity' | 'timeoutMs' | 'maxRows' | 'maxResultBytes', fallback: number, most: number): number => {
-    const value = c[name] ?? fallback;
-    if (!Number.isSafeInteger(value) || value < 1 || value > most) throw new Error(`${at}.${name} must be a whole number from 1 to ${most}`);
-    return value;
-  };
-  return {
-    kind: 'catalog-query',
-    contextGraphId: c.contextGraphId,
-    query: c.query,
-    serviceId,
-    pricePerUnit: BigInt(c.pricePerUnit),
-    capacity: whole('capacity', DEFAULT_CALL_CAPACITY, 1_024),
-    timeoutMs: whole('timeoutMs', CALL_LIMITS.timeoutMs, MAX_CALL_TIMEOUT_MS),
-    maxRows: whole('maxRows', CALL_LIMITS.maxRows, CALL_LIMITS.maxRows),
-    maxResultBytes: whole('maxResultBytes', CALL_LIMITS.maxResultBytes, CALL_LIMITS.maxResultBytes),
-  };
+  once(serviceId, c.query);
+  return { kind: 'catalog-query', contextGraphId: c.contextGraphId, query: c.query, serviceId, ...limits() };
 }
 
 type WholeLandingSetting = Exclude<keyof LandingConfig & keyof LandingSettings, 'nearLimitShare'>;
