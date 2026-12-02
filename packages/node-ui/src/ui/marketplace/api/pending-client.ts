@@ -9,8 +9,9 @@ import type {
   AddServiceRequest, AlertsAnswer, BackendCheck, Earnings, LandingPage, LandingSettings, MarketplaceStatus, PaySchedule,
   PlanChangeAnswer, PlanChangeRequest, Readiness, SellableAnswer, SellerService, SellerServicesAnswer, ServicePriceRequest,
   SettingsRequest, StatementsAnswer, TestCallRequest, TestCallResult, WalletAccountsAnswer, WalletGrantAnswer, WalletGrantRequest, WalletsAnswer,
-  GrantsAnswer,
+  GrantsAnswer, SellersAnswer, AgentsAnswer,
 } from './pending-types.js';
+import type { Key } from './types.js';
 
 function pending<T>(id: PendingRouteId, params: Record<string, string | number> = {}, body?: unknown): Promise<T> {
   return nodeCall<T>(PENDING_ROUTES[id].method, pendingPath(id, params), body);
@@ -44,4 +45,7 @@ export const pendingApi = {
   walletAccounts: (owner: string) => pending<WalletAccountsAnswer>('walletAccounts', { owner }),
   walletGrant: (accountId: string, request: WalletGrantRequest) => pending<WalletGrantAnswer>('walletGrant', { accountId }, request),
   statements: () => pending<StatementsAnswer>('statements'),
+  sellers: () => pending<SellersAnswer>('sellers'),
+  agents: () => pending<AgentsAnswer>('agents'),
+  renewKey: (keyId: string, renewsWithPlan: boolean) => pending<Key>('keyRenew', { keyId }, { renewsWithPlan }),
 };

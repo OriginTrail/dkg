@@ -7,8 +7,11 @@ import {
   FIXTURE_IDS, amount, fixtureAnswer, fixtureWorld, fundedScenario, neverBought, notSelling, tracWei, txHash,
   type FixtureAnswer, type FixtureRequest, type FixtureScenario, type FixtureWorld,
 } from './fixtures.js';
+import {
+  AGENTS, callDetail, catalogWith, chatWithRoute, freshCallMemory, keyFor, keysWith, planWithKnowledge, runCall, sellers, storefrontWith, withKnowledge, type CallMemory,
+} from './fixture-overlays.js';
 import { askGrant, freshBuyerMemory, fundingWith, giveGrant, grants, statements, walletAccount, walletAccounts, walletGrant, type BuyerMemory } from './fixture-buyer.js';
-import type { Plan, PlanRequest, SellerStatus, Source, SourceRequest } from './types.js';
+import type { ActivityAnswer, Budget, CatalogAnswer, ChatCompletion, Key, Plan, PlanRequest, SellerStatus, ServiceRequest, Source, SourceRequest, Storefront, Subscription } from './types.js';
 import type {
   AddServiceRequest, Alert, AlertsAnswer, BackendCheck, Earnings, LandingSettings, MarketplaceStatus, PaySchedule, PayStep, PlanChangeAnswer,
   PlanChangeRequest, SellerService, ServicePriceRequest, ServiceSetup, SettingsRequest, TestCallRequest,
@@ -24,24 +27,29 @@ export interface FixtureMemory {
   settings: SettingsRequest;
   /** The plan saved from the UI, and the epoch it starts with. */
   plan: { plan: Plan; fromEpoch: number } | null;
-  /** Value added to the running epoch's budgets by a plan change, by service. */
-  addedNow: Map<string, bigint>;
+  /** What a plan change added to the running epoch's budgets, by service. */
+  addedNow: Map<string, ServiceRequest>;
   /** Alerts the operator dealt with. */
   resolved: Set<string>;
   seller: SellerMemory;
   buyer: BuyerMemory;
+  calls: CallMemory;
+  /** The click-through's own sample: a knowledge budget in the running epoch and the plan. Tests start without it. */
+  extras: boolean;
   /** Whether Land now was simulated this epoch. */
   landed: boolean;
 }
 
-export const freshMemory = (): FixtureMemory => ({ settings: {}, plan: null, addedNow: new Map(), resolved: new Set(), seller: freshSellerMemory(), buyer: freshBuyerMemory(), landed: false });
+export const freshMemory = (extras = false): FixtureMemory => ({
+  settings: {}, plan: null, addedNow: new Map(), resolved: new Set(), seller: freshSellerMemory(), buyer: freshBuyerMemory(), calls: freshCallMemory(), landed: false, extras,
+});
 
 /** Whether the node sells now: as the scenario has it, unless the settings or a first service changed that. */
 const sellingOn = (scenario: FixtureScenario, memory: FixtureMemory): boolean =>
   scenario !== 'edge' && (memory.settings.selling ?? (!notSelling(scenario) || memory.seller.started));
 
 type Body = Record<string, unknown>;
-interface Ctx { scenario: FixtureScenario; memory: FixtureMemory; world: FixtureWorld; params: Record<string, string>; body: Body; query: URLSearchParams; nowMs: number }
+interface Ctx { scenario: FixtureScenario; memory: FixtureMemory; world: FixtureWorld; params: Record<string, string>; body: Body; query: URLSearchParams; nowMs: number; auth: string }
 type Handler = (c: Ctx) => FixtureAnswer;
 
 const ok = (body: unknown): FixtureAnswer => ({ status: 200, body });
@@ -66,7 +74,51 @@ function planOf(world: FixtureWorld, r: PlanRequest): Plan {
 /** The plan the node holds now: the one saved from the UI, else the sample's. Null for a node that never bought. */
 export function currentPlan(c: Pick<Ctx, 'scenario' | 'memory' | 'world'>): Plan | null {
   if (c.memory.plan) return c.memory.plan.plan;
-  return neverBought(c.scenario) ? null : c.world.plan(fundedScenario(c.scenario));
+  if (neverBought(c.scenario)) return null;
+  const plan = c.world.plan(fundedScenario(c.scenario));
+  return c.memory.extras && fundedScenario(c.scenario) ? planWithKnowledge(plan) : plan;
+}
+
+/** A budget of the running epoch, raised by what a plan change added now, or added. */
+function addToBudgets(s: Subscription, add: ServiceRequest): Subscription {
+  const more = BigInt(add.value);
+  const has = s.budgets.find((b) => b.serviceId === add.serviceId);
+  const budgets: Budget[] = has
+    ? s.budgets.map((b) => (b !== has ? b : { ...b, ...amount('value', BigInt(b.value) + more), ...amount('left', BigInt(b.left) + more), ...amount('softCeiling', ((BigInt(b.value) + more) * 95n) / 100n) }))
+    : [...s.budgets, {
+      budgetIndex: s.budgets.length, serviceId: add.serviceId, serviceClass: add.serviceClass, ...amount('value', more), ...amount('maxPricePerUnit', BigInt(add.maxPricePerUnit)),
+      ...amount('used', 0n), ...amount('held', 0n), ...amount('left', more), ...amount('softCeiling', (more * 95n) / 100n),
+    }];
+  return { ...s, ...amount('value', BigInt(s.value) + more), ...amount('cost', BigInt(s.cost) + more), budgets };
+}
+
+/** The subscriptions as the node reads them now: after top-ups, a plan change that added to this epoch, and the click-through's knowledge budget. */
+function subscriptionsNow(c: Pick<Ctx, 'scenario' | 'memory' | 'world'>, base: Subscription[]): Subscription[] {
+  return base.map((s) => {
+    let x = c.memory.calls.subscriptions.get(s.subscriptionId) ?? s;
+    if (s.epoch !== c.world.epoch) return x;
+    if (c.memory.extras) x = withKnowledge(x);
+    for (const add of c.memory.addedNow.values()) x = addToBudgets(x, add);
+    return x;
+  });
+}
+
+/** This epoch's budgets as the node holds them now. */
+function budgetsNow(c: Pick<Ctx, 'scenario' | 'memory' | 'world' | 'nowMs'>): Budget[] {
+  const base = fixtureAnswer(c.scenario, { method: 'GET', url: '/api/marketplace/subscriptions' }, c.nowMs);
+  const all = base?.status === 200 ? (base.body as { subscriptions: Subscription[] }).subscriptions : [];
+  return subscriptionsNow(c, all).find((s) => s.epoch === c.world.epoch)?.budgets ?? [];
+}
+
+/** What this epoch's subscription has left for a service, less what the node holds: the catalog's `covered`. */
+function coveredOf(c: Pick<Ctx, 'scenario' | 'memory' | 'world' | 'nowMs'>): (serviceId: string) => { left: string; leftTrac: string } | undefined {
+  const budgets = budgetsNow(c);
+  return (serviceId) => {
+    const b = budgets.find((x) => x.serviceId === serviceId);
+    if (!b) return undefined;
+    const left = BigInt(b.left) - BigInt(b.held);
+    return amount('left', left > 0n ? left : 0n);
+  };
 }
 
 function status(c: Ctx): MarketplaceStatus {
@@ -133,7 +185,8 @@ function changePlan(c: Ctx): FixtureAnswer {
   if (r.addNow) {
     let cost = 0n;
     for (const s of r.addNow.services) {
-      c.memory.addedNow.set(s.serviceId, (c.memory.addedNow.get(s.serviceId) ?? 0n) + BigInt(s.value));
+      const before = c.memory.addedNow.get(s.serviceId);
+      c.memory.addedNow.set(s.serviceId, { ...s, value: (BigInt(before?.value ?? '0') + BigInt(s.value)).toString() });
       cost += BigInt(s.value);
     }
     addedNow = { epoch: r.addNow.epoch, txHash: txHash(0xe1), ...amount('cost', cost) };
@@ -200,6 +253,8 @@ function keep(c: Ctx, s: SellerService): FixtureAnswer {
 /** Writes a caller without the node-admin token may not make, and reads the marketplace being off refuses. */
 function gate(id: PendingRouteId, method: string, scenario: FixtureScenario, memory: FixtureMemory): FixtureAnswer | null {
   if (id === 'status') return null;
+  // The gateway checks its caller's access key itself, as the node's gateway does.
+  if (id === 'callsRun') return scenario === 'off' ? { status: 503, body: { error: { code: 'MarketplaceOff', message: 'The marketplace is off on this node', type: 'marketplace' } } } : null;
   const on = memory.settings.buying ?? scenario !== 'off';
   if (!on && id !== 'settings') return refuse(503, 'MarketplaceOff');
   if (scenario === 'viewer' && method !== 'GET') return refuse(403, 'NodeAdminRequired');
@@ -281,10 +336,97 @@ const HANDLERS: Record<PendingRouteId, Handler> = {
     return done ? ok(done) : refuse(409, 'NotAccountOwner', [c.params.accountId ?? '']);
   },
   statements: (c) => ok(statements(c.scenario, c.world)),
+  sellers: (c) => {
+    const base = fixtureAnswer(c.scenario, { method: 'GET', url: '/api/marketplace/catalog' }, c.nowMs);
+    return base?.status === 200 ? ok(sellers(c.world, catalogWith(base.body as CatalogAnswer, c.world, coveredOf(c)))) : base!;
+  },
+  agents: () => ok({ agents: AGENTS }),
+  keyRenew: (c) => {
+    const id = c.params.keyId ?? '';
+    const base = fixtureAnswer(c.scenario, { method: 'GET', url: '/api/marketplace/keys' }, c.nowMs);
+    const key = keysWith(base?.status === 200 ? (base.body as { keys: Key[] }).keys : [], c.memory.calls).find((k) => k.keyId === id);
+    if (!key) return refuse(404, 'KeyNotFound', [id]);
+    const renew = (c.body as { renewsWithPlan?: unknown }).renewsWithPlan === true;
+    c.memory.calls.renew.set(id, renew);
+    return ok({ ...key, renewsWithPlan: renew });
+  },
+  callsRun: (c) => {
+    if (!/^Bearer dkgmk_[0-9a-f]{48}$/.test(c.auth)) return { status: 401, body: { error: { code: 'unknown_key', message: 'an access key of this node is needed', type: 'marketplace' } } };
+    return runCall(c.world, c.scenario, budgetsNow(c), c.body as Record<string, unknown>);
+  },
   planSchedule: (c) => ok(schedule(c)),
   planChanges: changePlan,
   earnings: (c) => ok(earnings(c)),
 };
+
+/**
+ * What browsing and calling add to the node's own answers: the catalog's knowledge services and units, sellers'
+ * names and fees, the subscriptions after top-ups and changes, calls through the gateway with their route, and keys
+ * written into an agent. Null where the sample answer stands.
+ */
+function callOverlay(c: Pick<Ctx, 'scenario' | 'memory' | 'world' | 'nowMs'>, req: FixtureRequest, method: string, route: string): FixtureAnswer | null {
+  const { scenario, memory, world, nowMs } = c;
+  if (scenario === 'off') return null;
+  const base = () => fixtureAnswer(scenario, req, nowMs);
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  if (method === 'GET' && route === '/catalog') {
+    const b = base();
+    return b?.status === 200 ? ok(catalogWith(b.body as CatalogAnswer, world, coveredOf(c))) : b;
+  }
+  const service = /^\/services\/(0x[0-9a-f]{64})$/.exec(route);
+  if (method === 'GET' && service) {
+    const detail = callDetail(world, service[1]!, world.storefront, coveredOf(c));
+    if (detail) return ok(detail);
+    const b = base();
+    if (b?.status !== 200) return b;
+    const d = b.body as import('./types.js').ServiceDetail;
+    const covered = coveredOf(c)(d.serviceId);
+    return ok({ ...d, unit: 'token', sellers: d.sellers.map((x) => storefrontWith(x, world)), ...(covered ? { covered } : {}) });
+  }
+  if (method === 'GET' && /^\/sellers\/\d+$/.test(route)) {
+    const b = base();
+    return b?.status === 200 ? ok(storefrontWith(b.body as Storefront, world)) : b;
+  }
+  if (method === 'GET' && route === '/subscriptions') {
+    const b = base();
+    return b?.status === 200 ? ok({ subscriptions: subscriptionsNow(c, (b.body as { subscriptions: Subscription[] }).subscriptions) }) : b;
+  }
+  if (method === 'POST' && /^\/subscriptions\/0x[0-9a-f]{64}\/top-up$/.test(route)) {
+    const b = base();
+    const s = (b?.body as { subscription?: Subscription } | undefined)?.subscription;
+    if (b?.status === 200 && s) memory.calls.subscriptions.set(s.subscriptionId, s);
+    return b;
+  }
+  if (method === 'GET' && route === '/activity' && memory.extras && fundedScenario(scenario)) {
+    const b = base();
+    if (b?.status !== 200) return b;
+    const a = b.body as ActivityAnswer;
+    return ok({ calls: [{ callId: txHash(0x6f), at: world.now - 8 * 60, serviceId: I.savedQuery, seller: I.sellerA, keyId: 'dkgmk_1a2b3c4d', units: 1, ...amount('value', tracWei('0.02')), state: 'held' as const }, ...a.calls] });
+  }
+  if (route === '/keys' && method === 'GET') {
+    const b = base();
+    return b?.status === 200 ? ok({ keys: keysWith((b.body as { keys: Key[] }).keys, memory.calls) }) : b;
+  }
+  if (route === '/keys' && method === 'POST' && scenario !== 'viewer' && (body.agentId !== undefined || body.renewsWithPlan !== undefined)) {
+    const made = keyFor(body);
+    memory.calls.keys.unshift(made);
+    return ok(made);
+  }
+  const revoke = /^\/keys\/([^/]+)\/revoke$/.exec(route);
+  if (method === 'POST' && revoke && scenario !== 'viewer') {
+    const id = decodeURIComponent(revoke[1]!);
+    const made = memory.calls.keys.find((k) => k.keyId === id);
+    memory.calls.revoked.add(id);
+    return made ? ok({ ...made, revoked: true }) : null;
+  }
+  if (method === 'POST' && route === '/v1/chat/completions') {
+    const b = base();
+    if (b?.status !== 200) return b;
+    const pinned = (body.marketplace as { seller?: unknown } | undefined)?.seller;
+    return ok(chatWithRoute(b.body as ChatCompletion, world, typeof pinned === 'number' ? pinned : undefined, budgetsNow(c)));
+  }
+  return null;
+}
 
 /**
  * What the buyer's simulated writes change in the node's own answers: the account a browser wallet
@@ -340,15 +482,19 @@ export function pendingAnswer(scenario: FixtureScenario, memory: FixtureMemory, 
   const hit = matchPending(method, route);
   const world = fixtureWorld(nowMs);
   if (!hit) {
-    // What a plan saved from the UI changed in the node's own answers.
-    if (method === 'GET' && route === '/plan' && memory.plan && scenario !== 'off') return ok(memory.plan.plan);
+    // What a plan saved from the UI changed in the node's own answers, and the click-through's knowledge budget in its plan.
+    if (method === 'GET' && route === '/plan' && scenario !== 'off' && (memory.plan || (memory.extras && fundedScenario(scenario)))) {
+      const plan = currentPlan({ scenario, memory, world });
+      if (plan) return ok(plan);
+    }
     // Land now, simulated: the landing page shows the batch it landed.
     if (method === 'POST' && route === '/seller/land' && sellingOn(scenario, memory)) { memory.landed = true; return null; }
     // A Core node that started selling from the UI: its seller status, with the services it added.
     if (method === 'GET' && route === '/seller' && notSelling(scenario) && sellingOn(scenario, memory)) return ok(startedSeller(world, memory));
-    return buyerOverlay(scenario, memory, world, req, method, route, nowMs);
+    return callOverlay({ scenario, memory, world, nowMs }, req, method, route) ?? buyerOverlay(scenario, memory, world, req, method, route, nowMs);
   }
   const refused = gate(hit.id, method, scenario, memory);
   if (refused) return refused;
-  return HANDLERS[hit.id]({ scenario, memory, world, params: hit.params, body: (req.body ?? {}) as Body, query: url.searchParams, nowMs });
+  const auth = Object.entries(req.headers ?? {}).find(([k]) => k.toLowerCase() === 'authorization')?.[1] ?? '';
+  return HANDLERS[hit.id]({ scenario, memory, world, params: hit.params, body: (req.body ?? {}) as Body, query: url.searchParams, nowMs, auth });
 }

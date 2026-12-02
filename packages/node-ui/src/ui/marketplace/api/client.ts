@@ -11,6 +11,7 @@ import type {
   Offering, Plan, PlanRequest, Preview, ReconciliationAnswer, SellerStatus, ServiceDetail, ServiceRequest,
   Storefront, SubscriptionsAnswer, TopUpAnswer, TopUpRequest, Tx,
 } from './types.js';
+import type { CallRunAnswer, CallRunRequest } from './pending-types.js';
 
 const MARKETPLACE_BASE = '/api/marketplace';
 export const GATEWAY_BASE = `${MARKETPLACE_BASE}/v1`;
@@ -192,9 +193,13 @@ export const marketplaceApi = {
   setNextPrice: (serviceId: string, price: string) => call<Offering>('PUT', `/seller/offerings/${serviceId}/price`, { price }),
 };
 
-export interface ChatRequest { model: string; messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>; max_tokens?: number }
+export interface ChatRequest {
+  model: string; messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>; max_tokens?: number;
+  /** Not taken by the gateway yet (pending-routes.ts): a seller to send this call to, in place of the cheapest that answers. */
+  marketplace?: { seller?: number };
+}
 
-async function gatewayCall<T>(method: 'GET' | 'POST', path: string, secret: string, body?: unknown): Promise<T> {
+async function gatewayCall<T>(method: 'GET' | 'POST', path: string, secret: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   // Only an access key goes to the gateway: never the node's token, which it would refuse.
   if (!ACCESS_KEY_RE.test(secret)) throw new MarketplaceError({ status: 0, code: 'missing_key', message: 'an access key is needed', retryable: false });
   // A call spends a budget: only the fixture node takes one from this build.
@@ -204,7 +209,7 @@ async function gatewayCall<T>(method: 'GET' | 'POST', path: string, secret: stri
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   let res: Response;
   try {
-    res = await fetch(`${GATEWAY_BASE}${path}`, { method, headers, credentials: 'omit', ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+    res = await fetch(`${GATEWAY_BASE}${path}`, { method, headers, credentials: 'omit', ...(signal ? { signal } : {}), ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
   } catch (err) {
     throw offline(err);
   }
@@ -214,5 +219,7 @@ async function gatewayCall<T>(method: 'GET' | 'POST', path: string, secret: stri
 /** The gateway, OpenAI-compatible: the services this epoch's subscription funds, and a chat call. */
 export const marketplaceGateway = {
   models: (secret: string) => gatewayCall<GatewayModels>('GET', '/models', secret),
-  chat: (secret: string, request: ChatRequest) => gatewayCall<ChatCompletion>('POST', '/chat/completions', secret, request),
+  chat: (secret: string, request: ChatRequest, signal?: AbortSignal) => gatewayCall<ChatCompletion>('POST', '/chat/completions', secret, request, signal),
+  /** A paid call to a call service (a saved query or a program): not in testnet-canary's gateway yet (pending-routes.ts). */
+  runCall: (secret: string, request: CallRunRequest, signal?: AbortSignal) => gatewayCall<CallRunAnswer>('POST', '/calls/run', secret, request, signal),
 };

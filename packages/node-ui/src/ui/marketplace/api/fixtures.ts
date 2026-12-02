@@ -61,8 +61,8 @@ export const FIXTURE_IDS = {
   sellerA: 12,
   sellerB: 31,
   /** Call services: a saved query and an approved program of the pharma graph. */
-  savedQuery: hex('51', 32),
-  program: hex('52', 32),
+  savedQuery: hex('6c', 32),
+  program: hex('6d', 32),
   epoch: 664,
 } as const;
 const I = FIXTURE_IDS;

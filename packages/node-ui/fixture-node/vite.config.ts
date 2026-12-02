@@ -18,7 +18,7 @@ import { fixtureApi } from '../src/ui/marketplace/api/fixture-server.js';
 const scenario = process.env.FIXTURE_SCENARIO ?? 'active';
 if (!isFixtureScenario(scenario)) throw new Error(`FIXTURE_SCENARIO=${scenario} is not a fixture scenario`);
 
-const node = createFixtureNode(scenario);
+const node = createFixtureNode(scenario, { extras: true });
 
 export default defineConfig({
   plugins: [

@@ -384,3 +384,54 @@ export interface Statement {
 
 /** `GET /statements`: a statement per epoch this node funded, newest first. */
 export interface StatementsAnswer { statements: Statement[] }
+
+// ── browsing and calling ────────────────────────────────────────────────────
+
+/** What a call service sells, as the catalog's knowledge services carry it (from its offers' definition). */
+export interface CallFacts {
+  kind: 'catalog-query' | 'graph-operation';
+  name: string;
+  description?: string;
+  contextGraphId: string;
+  /** The IRI it sells: a saved query's, or an operation's. */
+  target: string;
+  /** A saved query's parameters; a program takes a JSON list of inputs. */
+  parameters?: CallParameter[];
+  programIri?: string;
+  limits: { maxRows?: number; maxResultBytes: number; timeoutMs: number };
+}
+
+/** `GET /sellers`: the sellers in the catalog this epoch, with what now matters about them. */
+export interface SellerSummary {
+  identityId: number;
+  /** The seller's own name, from its profile; names are the sellers' own. */
+  name: string | null;
+  thisNode: boolean;
+  available: boolean | null;
+  services: number;
+  stake: string;
+  stakeTrac: string;
+  operatorFeeBps: number;
+  /** What it landed in the last ended epoch. */
+  landedLastEpoch: string;
+  landedLastEpochTrac: string;
+}
+export interface SellersAnswer { epoch: number; sellers: SellerSummary[] }
+
+/** Why the buyer's node picked or skipped each seller for a call: beside a chat answer's or a call's cost. */
+export interface RouteStep { seller: number; picked: boolean; reason: 'cheapest' | 'pinned' | 'over-cap' | 'not-answering' | 'dearer' | 'not-pinned'; price: string }
+
+/** `POST /v1/calls/run`: one paid call to a call service, by its id, with its inputs. */
+export interface CallRunRequest { service: string; inputs: unknown; seller?: number }
+export interface CallRunAnswer {
+  id: string;
+  object: 'call';
+  service: string;
+  kind: 'catalog-query' | 'graph-operation';
+  output: unknown;
+  marketplace: import('./types.js').Served & { route?: RouteStep[] };
+}
+
+/** An agent this node can write a key into: a local integration. */
+export interface KeyAgent { id: string; name: string }
+export interface AgentsAnswer { agents: KeyAgent[] }

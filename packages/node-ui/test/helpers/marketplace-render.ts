@@ -23,9 +23,12 @@ export function useFixtureNode(scenario: FixtureScenario): void {
   vi.stubGlobal('fetch', fixtureFetch(scenario));
 }
 
-/** Answer the section's API calls from a fixture node in `scenario` that keeps what each write changed; the node, to read its writes. */
-export function useNode(scenario: FixtureScenario): FixtureNode {
-  const node = createFixtureNode(scenario);
+/**
+ * Answer the section's API calls from a fixture node in `scenario` that keeps what each write changed; the node, to read its writes.
+ * With `extras`, the running epoch also funds a knowledge budget, as the click-through's sample node does.
+ */
+export function useNode(scenario: FixtureScenario, options: { extras?: boolean } = {}): FixtureNode {
+  const node = createFixtureNode(scenario, options);
   vi.stubGlobal('fetch', fixtureNodeFetch(node));
   return node;
 }

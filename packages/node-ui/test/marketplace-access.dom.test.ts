@@ -5,7 +5,7 @@ import { AccessView } from '../src/ui/marketplace/views/AccessView.js';
 import { FIXTURE_IDS, FIXTURE_SECRET } from '../src/ui/marketplace/api/fixtures.js';
 import { fixtureFetch } from '../src/ui/marketplace/api/fixture-node.js';
 import type { KeysAnswer } from '../src/ui/marketplace/api/types.js';
-import { MISSING_COPY, byTestId, click, flush, render, type, unmountAll, useFixtureNode, waitForText } from './helpers/marketplace-render.js';
+import { MISSING_COPY, byTestId, click, flush, render, type, unmountAll, useFixtureNode, useNode, waitForText } from './helpers/marketplace-render.js';
 
 const access = () => React.createElement(AccessView);
 
@@ -123,7 +123,11 @@ describe('marketplace Access', () => {
     await waitForText(c, 'ci-bot');
     const row = () => byTestId(c, `mkt-key-${CI_KEY}`);
     expect(row()?.getAttribute('data-revoked')).toBe('false');
+    // The first click only says what revoking stops.
     await click(byTestId(c, `mkt-revoke-${CI_KEY}`));
+    expect(byTestId(c, `mkt-revoke-${CI_KEY}-confirm`)?.textContent).toContain('Calls with ci-bot are refused from their next one. This cannot be undone');
+    expect(writes).toEqual([]);
+    await click(byTestId(c, `mkt-revoke-${CI_KEY}-yes`));
     await waitUntil(() => row()?.getAttribute('data-revoked') === 'true', 'the row to show the key revoked');
     expect(writes).toEqual([{ method: 'POST', url: `/api/marketplace/keys/${CI_KEY}/revoke`, body: {} }]);
     expect(row()?.textContent).toContain('Revoked — stops at the next call');
@@ -138,6 +142,7 @@ describe('marketplace Access', () => {
     const c = await render(access());
     await waitForText(c, 'ci-bot');
     await click(byTestId(c, `mkt-revoke-${CI_KEY}`));
+    await click(byTestId(c, `mkt-revoke-${CI_KEY}-yes`));
     await waitForText(c, 'Couldn\'t revoke the key');
     const row = byTestId(c, `mkt-key-${CI_KEY}`);
     const cards = c.querySelectorAll('[data-testid="mkt-error-card"]');
@@ -149,6 +154,54 @@ describe('marketplace Access', () => {
     expect(row?.textContent).not.toContain('Revoked — stops at the next call');
     expect((byTestId(c, `mkt-revoke-${CI_KEY}`) as HTMLButtonElement).disabled).toBe(false);
     expect(writes.map((w) => `${w.method} ${w.url}`)).toEqual([`POST /api/marketplace/keys/${CI_KEY}/revoke`]);
+  });
+
+  it('gives each agent one key, and says when its budget will not last as long as the plan, then renews it with the plan', async () => {
+    const node = useNode('active');
+    const c = await render(access());
+    await waitForText(c, 'Keys for agents');
+    const agent = () => byTestId(c, 'mkt-agent-openclaw');
+    expect(agent()?.getAttribute('data-state')).toBe('not-renewing');
+    expect(agent()?.textContent).toContain('Its 2 TRAC budget covers epoch 664 only, but the plan pays until epoch 670: once it is spent, Fixture agent is refused in epochs that are paid.');
+    expect(agent()?.textContent).toContain('does not renew');
+    expect(agent()?.textContent).toContain('Written into Fixture agent\'s settings by this node');
+    await click(byTestId(c, 'mkt-renew-dkgmk_1a2b3c4d'));
+    await waitForText(c, 'The budget starts again each epoch the plan pays for, until epoch 670.');
+    expect(agent()?.getAttribute('data-state')).toBe('active');
+    expect(node.writes).toEqual([{ method: 'PUT', path: '/api/marketplace/keys/dkgmk_1a2b3c4d', body: { renewsWithPlan: true } }]);
+    expect(c.textContent).not.toContain(MISSING_COPY);
+  });
+
+  it('makes a key for an agent that has none and writes it into its settings, never showing its secret', async () => {
+    const node = useNode('active');
+    const c = await render(access());
+    await waitForText(c, 'Research agent');
+    expect(byTestId(c, 'mkt-agent-research')?.textContent).toContain('Research agent cannot call the services in your plan until the node writes it a key.');
+    await click(byTestId(c, 'mkt-agent-make-research'));
+    expect((byTestId(c, 'mkt-mint-agent') as HTMLSelectElement).value).toBe('research');
+    expect((byTestId(c, 'mkt-mint-label') as HTMLInputElement).value).toBe('Research agent');
+    expect((byTestId(c, 'mkt-mint-renews') as HTMLInputElement).checked).toBe(true);
+    expect(byTestId(c, 'mkt-mint')?.textContent).toBe('Make the key and write it into Research agent');
+    await click(byTestId(c, 'mkt-mint'));
+    await waitForText(c, 'The key is written into Research agent\'s settings. Its secret is not shown here.');
+    expect(node.writes).toHaveLength(1);
+    expect(node.writes[0]).toMatchObject({ method: 'POST', path: '/api/marketplace/keys', body: { label: 'Research agent', agentId: 'research', renewsWithPlan: true } });
+    expect(byTestId(c, 'mkt-key-plaintext')).toBeNull();
+    expect(c.textContent).not.toContain(FIXTURE_SECRET);
+    await waitUntil(() => byTestId(c, 'mkt-agent-research')?.getAttribute('data-state') === 'active', 'the agent to have its key');
+  });
+
+  it('says what revoking an agent\'s key stops before it does it', async () => {
+    const node = useNode('active');
+    const c = await render(access());
+    await waitForText(c, 'Fixture agent');
+    await click(byTestId(c, 'mkt-revoke-dkgmk_1a2b3c4d'));
+    expect(byTestId(c, 'mkt-revoke-dkgmk_1a2b3c4d-confirm')?.textContent).toContain('Fixture agent is refused from its next call until the node writes it a new key. This cannot be undone.');
+    expect(node.writes).toEqual([]);
+    await click(byTestId(c, 'mkt-revoke-dkgmk_1a2b3c4d-yes'));
+    await waitUntil(() => byTestId(c, 'mkt-key-dkgmk_1a2b3c4d')?.getAttribute('data-revoked') === 'true', 'the agent key to be revoked');
+    expect(node.writes).toEqual([{ method: 'POST', path: '/api/marketplace/keys/dkgmk_1a2b3c4d/revoke', body: {} }]);
+    expect(byTestId(c, 'mkt-agent-make-openclaw')).not.toBeNull();
   });
 
   it('needs the node-admin token', async () => {

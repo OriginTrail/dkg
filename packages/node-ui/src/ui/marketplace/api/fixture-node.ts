@@ -22,14 +22,18 @@ export interface FixtureNode {
 
 export const isFixtureScenario = (s: unknown): s is FixtureScenario => (FIXTURE_SCENARIOS as readonly unknown[]).includes(s);
 
-export function createFixtureNode(scenario: FixtureScenario = 'active'): FixtureNode {
+/**
+ * A fixture node in `scenario`. With `extras`, as the dev server runs it, the running epoch also holds a
+ * knowledge budget (a saved query), so the click-through shows one; tests start from the bare sample.
+ */
+export function createFixtureNode(scenario: FixtureScenario = 'active', { extras = false }: { extras?: boolean } = {}): FixtureNode {
   let current = scenario;
-  let memory: FixtureMemory = freshMemory();
+  let memory: FixtureMemory = freshMemory(extras);
   const writes: FixtureWrite[] = [];
   return {
     get scenario() { return current; },
-    setScenario(s) { current = s; memory = freshMemory(); writes.length = 0; },
-    reset() { memory = freshMemory(); writes.length = 0; },
+    setScenario(s) { current = s; memory = freshMemory(extras); writes.length = 0; },
+    reset() { memory = freshMemory(extras); writes.length = 0; },
     get writes() { return writes; },
     answer(req, nowMs = Date.now()) {
       const url = new URL(req.url, 'http://fixture.localhost');

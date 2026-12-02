@@ -86,11 +86,8 @@
 /* a key's secret, shown once */
 .mkt-once { background: var(--bg-elevated); }
 /* catalog degraded rows */
-.mkt-sellerstrip { padding: var(--space-12) var(--space-16); gap: var(--space-8); }
-.mkt-sellerchip { display: inline-flex; gap: var(--space-8); align-items: center; font-size: var(--fs-label); }
-button.mkt-sellerchip, button.mkt-sellerlink { background: none; border: 0; padding: 0; color: inherit; font: inherit; cursor: pointer; }
-button.mkt-sellerchip { font-size: var(--fs-label); }
-button.mkt-sellerlink:hover, button.mkt-sellerchip:hover .mkt-mono { text-decoration: underline; }
+button.mkt-sellerlink { background: none; border: 0; padding: 0; color: inherit; font: inherit; cursor: pointer; text-align: left; }
+button.mkt-sellerlink:hover { text-decoration: underline; }
 .mkt-mcard.off { opacity: .6; }
 .mkt-mcard:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: var(--space-4); }
 .mkt-prow { border-top: 1px solid var(--border-subtle); padding-top: var(--space-12); }
@@ -175,7 +172,22 @@ button.mkt-sellerlink:hover, button.mkt-sellerchip:hover .mkt-mono { text-decora
 .mkt-pick { accent-color: var(--text-primary); margin: 0; }
 .mkt-walletgrant { display: grid; gap: var(--space-8); padding-top: var(--space-12); border-top: 1px solid var(--border-subtle); }
 .mkt-nowrap { flex-wrap: nowrap; }
+/* Browse: the way back up, the search and filter bar, sections, and a knowledge call's answer */
+.mkt-crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-6); font-size: var(--fs-control); color: var(--text-tertiary); }
+.mkt-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-8) var(--space-12); }
+.mkt-search { flex: 1 1 240px; max-width: 360px; }
+.mkt-sort { margin-left: auto; width: auto; }
+.mkt-section { display: grid; gap: var(--space-12); }
+.mkt-sectionhead { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-12); }
+.mkt-wrapall { overflow-wrap: anywhere; }
+.mkt-sellers-table td { white-space: nowrap; }
+.mkt-callpanel { display: grid; gap: var(--space-12); }
+.mkt-callrun { display: grid; gap: var(--space-8); }
+.mkt-json { margin: 0; padding: var(--pad-nested-sm); border-radius: var(--radius-nested); background: var(--bg-elevated); font-family: var(--font-mono); font-size: var(--fs-label); overflow-x: auto; white-space: pre; }
+.mkt-field--stack { grid-template-columns: 1fr; }
+.mkt-playopts { justify-content: space-between; }
 @media (max-width: 600px) {
   .mkt-payrow { grid-template-columns: 1fr; }
+  .mkt-sort { margin-left: 0; }
   .mkt-payrow-end { justify-content: flex-start; }
 }

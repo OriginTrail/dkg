@@ -114,6 +114,22 @@ export const PENDING_ROUTES = {
     method: 'GET', path: '/statements', pages: 'Plans › History',
     does: 'A statement per epoch this node funded, built from its receipts and the chain: what the plan paid into the pool and from where, the budgets\' value, what landed and counted, what is still held, what stayed unused, the calls, and per service and seller the counted value with the batch transactions.',
   },
+  sellers: {
+    method: 'GET', path: '/sellers', pages: 'Browse',
+    does: 'The sellers in the catalog this epoch, each with its own name, whether it is answering, how many services it sells, its stake, its operator fee and what it landed in the last ended epoch. The catalog and service answers also carry, per service, its unit (token or call), whether it takes tool calls, and for a call service the definition its offers carry; a seller\'s answer carries its name and operator fee. Needs the catalog to list call services\' offers, as the gateway does.',
+  },
+  agents: {
+    method: 'GET', path: '/agents', pages: 'Access',
+    does: 'The agents this node can write a key into: its local integrations. POST /keys then takes agentId and renewsWithPlan: it writes the key into that agent\'s settings instead of answering its secret, and with renewsWithPlan its budget is per epoch and starts again each epoch the plan pays for. GET /keys answers each key\'s agent and renewsWithPlan; PUT /keys/:keyId changes renewsWithPlan.',
+  },
+  keyRenew: {
+    method: 'PUT', path: '/keys/:keyId', pages: 'Access',
+    does: 'Changes whether a key\'s budget renews with the plan, each epoch the plan pays for.',
+  },
+  callsRun: {
+    method: 'POST', path: '/v1/calls/run', pages: 'Browse › Playground',
+    does: 'The gateway\'s paid call to a call service, with an access key: answered by nodes that sell saved queries and programs, not yet by testnet-canary. The playground also sends a seller to pin (seller) and reads why each seller was picked or skipped (marketplace.route), on chat answers as on calls.',
+  },
   earnings: {
     method: 'GET', path: '/seller/earnings', pages: 'Overview, Operate › Earnings',
     does: 'How this node is paid: served, landed and counted value, the pool so far, the share by value and by value weighted by stake, the estimated reward with the operator fee and the delegators\' part, receipts waiting, and per ended epoch the pool, landed value, share, reward, fee and landing gas. Needs the reads for stake, network totals, the operator fee and rewards.',

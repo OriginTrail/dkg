@@ -18,7 +18,8 @@ export interface Offer {
   /** The seller's identity id. */
   seller: number;
   epoch: number;
-  unit: 'token';
+  /** A model's offer is per token; a call service's (a saved query or a program) per call. */
+  unit: 'token' | 'call';
   pricePerUnit: string;
   pricePerUnitTrac: string;
   /** The same seller's price for the next epoch, once it has one. */
@@ -44,6 +45,10 @@ export interface Service {
   priceMaxTrac: string;
   /** Present when this epoch's subscription funds the service: its budget's value left, less what the node holds. */
   covered?: { left: string; leftTrac: string };
+  /** Not in the node's answer yet (pending-routes.ts): per token or per call, whether it takes tool calls, and what a call service sells. */
+  unit?: 'token' | 'call';
+  tools?: boolean;
+  call?: import('./pending-types.js').CallFacts;
 }
 
 export interface CatalogAnswer { epoch: number; fx: Fx; services: Service[] }
@@ -69,6 +74,9 @@ export interface SellerEpoch {
 /** One seller's storefront. */
 export interface Storefront {
   identityId: number;
+  /** Not in the node's answer yet (pending-routes.ts): the seller's own name and its operator fee. */
+  name?: string | null;
+  operatorFeeBps?: number;
   gate: Gate;
   stakeFactor18: string;
   available: boolean | null;
@@ -289,6 +297,9 @@ export interface Key {
   expiresAt: number | null;
   revoked: boolean;
   lastUsedAt: number | null;
+  /** Not in the node's answer yet (pending-routes.ts): the agent the node wrote it into, and whether its budget renews with the plan. */
+  agent?: { id: string; name: string } | null;
+  renewsWithPlan?: boolean;
 }
 
 export interface KeysAnswer { keys: Key[] }
@@ -414,13 +425,14 @@ export interface Served {
 }
 
 export interface ChatCompletion {
+  /** Not in the gateway's answer yet (pending-routes.ts): why each seller was picked or skipped, in `marketplace.route`. */
   id: string;
   object: 'chat.completion';
   created: number;
   model: string;
   choices: Array<{ index: number; message: { role: string; content: string }; finish_reason: string }>;
   usage: { total_tokens: number };
-  marketplace: Served;
+  marketplace: Served & { route?: import('./pending-types.js').RouteStep[] };
 }
 
 /** The gateway's refusal body. */
@@ -465,6 +477,10 @@ export interface TopUpRequest { services: ServiceRequest[]; idempotencyKey: stri
 
 export interface PlanRequest { services: ServiceRequest[]; source: SourceRequest; renew: boolean; renewUntilEpoch?: number }
 
-export interface KeyRequest { label: string; budget: string; services?: string[] | null; rps?: number; expiresAt?: number | null }
+export interface KeyRequest {
+  label: string; budget: string; services?: string[] | null; rps?: number; expiresAt?: number | null;
+  /** Not taken by the node yet (pending-routes.ts): write the key into this agent's settings, and renew its budget with the plan. */
+  agentId?: string; renewsWithPlan?: boolean;
+}
 
 export interface BuyerLimits { maxCostPerEpoch: string; expiresAt: number }
