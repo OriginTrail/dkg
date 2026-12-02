@@ -11,7 +11,7 @@ import { stripSparqlLiteralValue } from './query-binding.js';
 import { readScopedContentGraphCatalog, readRegisteredViewSubGraphs, readChildContextGraphAuthority } from './scoped-content-graph-catalog.js';
 import { resolveLegacyRouteScope } from './legacy-route-scope.js';
 import { resolveQueryReadPlan, type QueryReadPlan } from './query-read-plan.js';
-import { classifyMeteredQuery, meterQueryScope, reportRoutedGraphs, startRoutedRead } from './query-scope-meters.js';
+import { classifyMeteredQuery, meterQueryScope, reportRoutedGraphs, reportGraphScopeRewrite, startRoutedRead } from './query-scope-meters.js';
 import { storeOptions } from './query-store-options.js';
 import {
   asGraphWriteRevisionSource, asQueryReadAdmissionCapability,
@@ -434,7 +434,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     catalogReads: StoreReadLane,
     retry = false,
   ): Promise<QueryResult | undefined> {
-    if (!scope.hasGraphClause) return this.execAndNormalize(withMergedViewDataset(scope, plan.readGraph, []), reads);
+    if (!scope.hasGraphClause) return this.execAndNormalize(reportGraphScopeRewrite(withMergedViewDataset(scope, plan.readGraph, [])), reads);
     // As on the per-asset route, a store other than Oxigraph cannot combine DESCRIBE with a GRAPH clause.
     if (scope.operation === 'DESCRIBE' && this.sparqlEngine !== 'oxigraph') {
       throw new ScopedQueryViolationError('DESCRIBE cannot be combined with a GRAPH clause on this store');
@@ -443,7 +443,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       options.view, options.contextGraphId, options, retry ? catalogReads : reads, catalogReads, requiresHeldGraphDataset(scope));
     assertExplicitGraphIrisAllowed(scope, authorized);
     const bound = prepareMergedNamedGraphs(scope, graphs, this.sparqlEngine);
-    const result = await this.execAndNormalize(withMergedViewDataset(bound, plan.readGraph, graphs), reads);
+    const result = await this.execAndNormalize(reportGraphScopeRewrite(withMergedViewDataset(bound, plan.readGraph, graphs)), reads);
     // A new member graph reaches the read graph as it is written, and the named graphs only when
     // they are listed again: the answer stands while the member graphs are those it read.
     const after = await this.resolveViewGraphSet(options.view, options.contextGraphId, options, catalogReads, catalogReads, requiresHeldGraphDataset(scope));
@@ -613,9 +613,8 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
         async (listing, catalog) => (await this.collectViewGraphs(view, contextGraphId, options, facts, listing, catalog)).authorized);
     }
 
-    // The scope meter counts the graphs this view routes per asset.
-    reportRoutedGraphs(allGraphs);
     if (allGraphs.length === 0) {
+      reportRoutedGraphs([]);
       // PR #239 / r17-2: a zero-graph resolution (e.g. a `verifiable-memory`
       // query with `minTrust=Endorsed` on a context graph that has not
       // been populated with any `/_verifiable_memory/*` sub-graphs yet) must
@@ -674,7 +673,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     effectiveScope = prepareCallerGraphAssignments(this.sparqlEngine, effectiveScope);
 
     if ('kind' in datasetGraphs) {
-      return this.execAndNormalize(requireGraphScopeRewrite(rewriteGraphSet(effectiveScope, datasetGraphs, 'union-only', this.sparqlEngine)), reads);
+      return this.execAndNormalize(reportGraphScopeRewrite(rewriteGraphSet(effectiveScope, datasetGraphs, 'union-only', this.sparqlEngine)), reads);
     }
 
     // A catalog can opt into a single WM dataset so joins may span KAs.
@@ -686,14 +685,14 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       !effectiveScope.hasGraphClause
     ) {
       return this.execAndNormalize(
-        requireGraphScopeRewrite(mergeDefaultGraphDataset(effectiveScope, datasetGraphs)),
+        reportGraphScopeRewrite(mergeDefaultGraphDataset(effectiveScope, datasetGraphs)),
         reads,
       );
     }
 
     if (datasetGraphs.length === 1) {
       return this.execAndNormalize(
-        requireGraphScopeRewrite(rewriteSingleGraph(effectiveScope, datasetGraphs[0], this.sparqlEngine)),
+        reportGraphScopeRewrite(rewriteSingleGraph(effectiveScope, datasetGraphs[0], this.sparqlEngine)),
         reads,
       );
     }
@@ -706,7 +705,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
         this.sparqlEngine,
       );
       if (rewritten.kind === 'ready') {
-        return this.execAndNormalize(rewritten.value, reads);
+        return this.execAndNormalize(reportGraphScopeRewrite(rewritten), reads);
       }
     }
 
@@ -720,7 +719,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
   ): Promise<QueryResult> {
     const sparql = scope.source;
     if (graphs.length === 0) return { bindings: [] };
-    const oneGraph = (graph: string) => requireGraphScopeRewrite(rewriteSingleGraph(scope, graph, this.sparqlEngine));
+    const oneGraph = (graph: string) => reportGraphScopeRewrite(rewriteSingleGraph(scope, graph, this.sparqlEngine));
     if (graphs.length === 1) {
       return this.execAndNormalize(oneGraph(graphs[0]), reads);
     }
@@ -735,7 +734,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     // around the injected block.
     const graphSetRewrite = rewriteGraphSet(scope, graphs, 'values-union', this.sparqlEngine);
     if (graphSetRewrite.kind === 'ready') {
-      return this.execAndNormalize(graphSetRewrite.value, reads);
+      return this.execAndNormalize(reportGraphScopeRewrite(graphSetRewrite), reads);
     }
     // Residual shapes the graph-set policy declines (an inner top-level
     // UNION or no locatable WHERE block) keep
