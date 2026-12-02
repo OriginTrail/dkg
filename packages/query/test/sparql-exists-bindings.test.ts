@@ -44,6 +44,22 @@ describe('correlated EXISTS binding declarations', () => {
     expect(rewritten).not.toContain('VALUES (?v');
   });
 
+  it.each([
+    '{ FILTER(!BOUND(?v)) } BIND(1 AS ?v)',
+    'SELECT (1 AS ?v) WHERE { FILTER(!BOUND(?v)) }',
+    'SELECT (1 AS ?v) WHERE { { FILTER(!BOUND(?v)) } }',
+    '{ OPTIONAL { FILTER(!BOUND(?v)) } } BIND(1 AS ?v)',
+  ])('preserves enclosing assignment ownership: %s', async inner => {
+    const store = new OxigraphStore();
+    const source = `ASK WHERE { FILTER EXISTS { ${inner} } }`;
+    try {
+      const expected = await store.query(source);
+      expect(expected).toEqual({ type: 'boolean', value: true });
+      expect(await store.query(materializePreparedSparql(preserveExistsBindings(prepared(source)).prepared)))
+        .toEqual(expected);
+    } finally { await store.close(); }
+  });
+
   it('keeps solution bags, unbound variables and nested scope unchanged on the reference engine', async () => {
     const store = new OxigraphStore();
     const graph = 'urn:exists:reference';

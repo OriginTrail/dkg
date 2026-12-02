@@ -485,6 +485,7 @@ describe(`correlated EXISTS on ${endpoint ? 'Blazegraph' : 'Oxigraph'}`, () => {
       quad('urn:turn:single', 'urn:partOf', 'urn:session:one', graph),
       quad('urn:turn:ambiguous', 'urn:partOf', 'urn:session:one', graph),
       quad('urn:turn:ambiguous', 'urn:partOf', 'urn:session:two', graph),
+      quad('urn:turn:ambiguous', 'urn:absent', 'urn:session:one', graph),
       quad('urn:exists:seed', 'urn:exists:value', '"1"^^<http://www.w3.org/2001/XMLSchema#integer>', graph),
     ]));
     await store.insert([quad('urn:turn:single', 'urn:partOf', 'urn:outside-session', outside)]);
@@ -518,6 +519,9 @@ describe(`correlated EXISTS on ${endpoint ? 'Blazegraph' : 'Oxigraph'}`, () => {
       'SELECT ?y WHERE { VALUES ?y { 1 } }',
       'SELECT ?y WHERE { <urn:exists:seed> <urn:exists:value> ?y FILTER EXISTS { BIND(1 AS ?v) FILTER(?v = ?y) } }',
       '{ BIND(1 AS ?v) FILTER(?v = ?x) } FILTER(?v = ?x)',
+      '{ FILTER(!BOUND(?v)) } BIND(1 AS ?v)',
+      'SELECT (1 AS ?v) WHERE { FILTER(!BOUND(?v)) }',
+      'SELECT (1 AS ?v) WHERE { { FILTER(!BOUND(?v)) } }',
     ]) {
       const body = `<urn:exists:seed> <urn:exists:value> ?x FILTER ${operator} { ${inner} }`;
       for (const pattern of [body, `{ SELECT ?x WHERE { ${body} } }`]) {
@@ -537,7 +541,10 @@ describe(`correlated EXISTS on ${endpoint ? 'Blazegraph' : 'Oxigraph'}`, () => {
       FILTER NOT EXISTS { ?turn <urn:absent> ?absent FILTER(?absent != ?session) }
     }`;
     const selected = await engine.query(`SELECT ?turn ?session WHERE { { SELECT ?turn ?session WHERE { ${body} } } }`, options);
-    expect(bag(selected.bindings)).toEqual(bag(members.map(() => ({ turn: 'urn:turn:single', session: 'urn:session:one' }))));
+    expect(bag(selected.bindings)).toEqual(bag(members.flatMap(() => [
+      { turn: 'urn:turn:single', session: 'urn:session:one' },
+      { turn: 'urn:turn:ambiguous', session: 'urn:session:two' },
+    ])));
     const unbound = await engine.query(`SELECT ?turn ?session WHERE { { SELECT ?turn ?session WHERE {
       ?turn <urn:partOf> ?session FILTER NOT EXISTS { ?turn <urn:partOf> ?other FILTER(?other != ?missing) }
     } } }`, options);
