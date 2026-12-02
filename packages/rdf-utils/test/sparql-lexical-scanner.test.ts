@@ -111,10 +111,48 @@ describe('canonical SPARQL lexical scanner', () => {
       FILTER(?n<100&&?rank>0)
     }`);
     for (const iri of ['urn:second', 'urn:third', 'urn:fourth', 'urn:fifth']) {
+      expect(prepared.tokens).toContainEqual(expect.objectContaining({ kind: 'iri', logicalValue: iri }));
       expect(findPreparedSparqlIriReference(prepared, new Set([iri]))).toBe(iri);
     }
     expect(prepared.tokens).toContainEqual(expect.objectContaining({ kind: 'variable', logicalValue: '?rank' }));
     expect(prepared.tokens.some(token => token.kind === 'iri' && token.logicalValue.includes('?rank'))).toBe(false);
+  });
+
+  it('keeps comparison comments opaque and sees the reserved IRI on the following line', () => {
+    const source = `DELETE { GRAPH ?g { ?s ?p ?o } } WHERE {
+      FILTER(0<1#>"
+      )
+      VALUES ?g { <urn:protected> }
+      GRAPH ?g { ?s ?p ?o }
+      # "
+    }`;
+    const prepared = validPrepared(source);
+    expect(prepared.unterminated).toBe(false);
+    expect(findPreparedSparqlIriReference(prepared, new Set(['urn:protected']))).toBe('urn:protected');
+  });
+
+  it.each([
+    'SELECT * { FILTER(?n<100&&?rank>0) }',
+    'SELECT * { FILTER <urn:f>(?n<100&&?rank>0) }',
+    'SELECT (<urn:f>(?n<100&&?rank>0) AS ?x) {}',
+    'SELECT * {} ORDER BY <urn:f>(?n<100&&?rank>0)',
+    'SELECT * {} ORDER BY ?a <urn:f>(?n<100&&?rank>0)',
+    'SELECT * {} GROUP BY <urn:f>(?n<100&&?rank>0)',
+    'SELECT * { BIND((?n<100&&?rank>0) AS ?x) }',
+  ])('retains compact expression variables: %s', source => {
+    const prepared = validPrepared(source);
+    expect(prepared.tokens).toContainEqual(expect.objectContaining({ kind: 'variable', logicalValue: '?rank' }));
+    expect(prepared.tokens.some(token => token.kind === 'iri' && token.logicalValue.includes('?rank'))).toBe(false);
+  });
+
+  it.each([
+    '<urn:s> <urn:p>(<urn:first> <https://example.org/#x> <urn:protected>)',
+    '<urn:s> a (<urn:first> (<https://example.org/#x> <urn:protected>))',
+    '(<urn:first> <https://example.org/#x> <urn:protected>) <urn:p> <urn:o>',
+    '<urn:s> <urn:p> [ <urn:q> (<urn:first> <https://example.org/#x> <urn:protected>) ]',
+  ])('recognizes collection IRI boundaries in canonical tokens: %s', triples => {
+    const prepared = validPrepared(`INSERT DATA { ${triples} }`);
+    expect(prepared.tokens).toContainEqual(expect.objectContaining({ kind: 'iri', logicalValue: 'urn:protected' }));
   });
 
   it.each(['https://example.org/#x', String.raw`https://example.org/\u0023x`])('keeps fragment IRI spans opaque while finding later references: %s', fragment => {

@@ -82,19 +82,13 @@ export type PreparedSparql =
 /** A canonical lexical artifact whose UCHAR preprocessing succeeded. */
 export type ValidPreparedSparql = Extract<PreparedSparql, { readonly status: 'valid' }>;
 
-/**
- * Conservative explicit-IRI check for write guards. Reuse the canonical lexer
- * with IRIREF priority at ambiguous `<` positions. A recovered IRI must remain
- * opaque throughout scanning, including `#` that would otherwise hide later
- * VALUES columns as a comment. This does not change expression tokenization.
- */
+/** Explicit IRI references, using the same opaque boundaries as every token consumer. */
 export function findPreparedSparqlIriReference(
   prepared: ValidPreparedSparql,
   targets: ReadonlySet<string>,
 ): string | undefined {
-  const scan = scanSparql(prepared.source, 'explicit-references');
-  if (!scan || scan.unterminated) throw new Error('Cannot inspect explicit IRI references in malformed SPARQL');
-  return scan.tokens.find((token): token is Extract<SparqlLexicalToken, { kind: 'iri' }> =>
+  if (prepared.unterminated) throw new Error('Cannot inspect explicit IRI references in malformed SPARQL');
+  return prepared.tokens.find((token): token is Extract<SparqlLexicalToken, { kind: 'iri' }> =>
     token.kind === 'iri' && targets.has(token.logicalValue))?.logicalValue;
 }
 
@@ -303,26 +297,48 @@ function tokenCanEndExpression(token: SparqlLexicalToken | undefined): boolean {
   return token.logicalValue === ')';
 }
 
+interface OpenSparqlGroup {
+  readonly symbol: '(' | '{' | '[';
+  readonly mode: 'pattern' | 'expression' | 'terms';
+  expressionClause: boolean;
+}
+
 function lessThanStartsIriRef(
   tokens: readonly SparqlLexicalToken[],
-  openExpressionGroups: readonly ('(' | '{')[],
+  groups: readonly OpenSparqlGroup[],
 ): boolean {
   return !(
-    openExpressionGroups[openExpressionGroups.length - 1] === '('
+    groups[groups.length - 1].mode === 'expression'
     && tokenCanEndExpression(tokens[tokens.length - 1])
   );
 }
 
-function updateOpenExpressionGroups(
-  stack: Array<'(' | '{'>,
-  symbol: string,
-): void {
-  if (symbol === '(' || symbol === '{') {
-    stack.push(symbol);
+/** Keep term lists (VALUES rows/headers and RDF collections) distinct from expressions. */
+function updateOpenGroups(stack: OpenSparqlGroup[], tokens: readonly SparqlLexicalToken[]): void {
+  const token = tokens[tokens.length - 1];
+  const parent = stack[stack.length - 1];
+  if (token.kind === 'word' && parent.mode === 'pattern' && !isSparqlWordPayload(tokens, tokens.length - 1)) {
+    // Projection and solution modifiers can contain successive function calls
+    // with no outer parentheses. A WHERE/VALUES body returns to term syntax.
+    if (['SELECT', 'GROUP', 'ORDER', 'HAVING'].includes(token.upper)) parent.expressionClause = true;
+    else if (token.upper === 'WHERE' || token.upper === 'VALUES') parent.expressionClause = false;
     return;
   }
-  const expected = symbol === ')' ? '(' : symbol === '}' ? '{' : undefined;
-  if (expected !== undefined && stack[stack.length - 1] === expected) stack.pop();
+  if (token.kind !== 'symbol') return;
+  const symbol = token.logicalValue;
+  if (symbol === '(') {
+    const previous = tokens[tokens.length - 2];
+    const expression = parent.mode !== 'terms' && (parent.mode === 'expression' || parent.expressionClause
+      || (previous?.kind === 'word' && !['VALUES', 'UNDEF', 'TRUE', 'FALSE', 'A'].includes(previous.upper))
+      || ((previous?.kind === 'iri' || previous?.kind === 'prefixed-name')
+        && isSparqlKeyword(tokens, tokens.length - 3, 'FILTER')));
+    stack.push({ symbol, mode: expression ? 'expression' : 'terms', expressionClause: false });
+  } else if (symbol === '{' || symbol === '[') {
+    stack.push({ symbol, mode: symbol === '{' ? 'pattern' : 'terms', expressionClause: false });
+  } else {
+    const expected = symbol === ')' ? '(' : symbol === '}' ? '{' : symbol === ']' ? '[' : undefined;
+    if (expected !== undefined && stack.length > 1 && parent.symbol === expected) stack.pop();
+  }
 }
 
 function scanPrologue(tokens: readonly SparqlLexicalToken[]): PreparedSparql['prologue'] {
@@ -355,14 +371,14 @@ function scanPrologue(tokens: readonly SparqlLexicalToken[]): PreparedSparql['pr
  * higher-level policy checks. It is deliberately not a parser: it owns only
  * lexical regions, PN_PREFIX-aware names, source offsets, and masking.
  */
-function scanSparql(value: string, iriPolicy: 'expression-context' | 'explicit-references' = 'expression-context'): ScannedSparql | null {
+function scanSparql(value: string): ScannedSparql | null {
   const masked = value.split('');
   const materialized: string[] = [];
   const tokens: SparqlLexicalToken[] = [];
   // Maintain expression context during the scan. Looking backwards through
   // all prior tokens for every IRI candidate makes long PREFIX lists
   // quadratic; this stack keeps the same nearest-group decision O(1).
-  const openExpressionGroups: Array<'(' | '{'> = [];
+  const groups: OpenSparqlGroup[] = [{ symbol: '{', mode: 'pattern', expressionClause: false }];
   let unterminated = false;
   let index = 0;
 
@@ -416,7 +432,7 @@ function scanSparql(value: string, iriPolicy: 'expression-context' | 'explicit-r
 
     if (
       logical.codePoint === 0x3c
-      && (iriPolicy === 'explicit-references' || lessThanStartsIriRef(tokens, openExpressionGroups))
+      && lessThanStartsIriRef(tokens, groups)
     ) {
       const iriScan = scanSparqlIriRef(value, index);
       if (iriScan !== null) {
@@ -490,6 +506,7 @@ function scanSparql(value: string, iriPolicy: 'expression-context' | 'explicit-r
       if (!token) return null;
       tokens.push(token);
       materialized.push(token.logicalValue);
+      updateOpenGroups(groups, tokens);
       continue;
     }
 
@@ -505,7 +522,7 @@ function scanSparql(value: string, iriPolicy: 'expression-context' | 'explicit-r
     if (!token) return null;
     tokens.push(token);
     materialized.push(token.logicalValue);
-    updateOpenExpressionGroups(openExpressionGroups, token.logicalValue);
+    updateOpenGroups(groups, tokens);
   }
 
   const maskedValue = masked.join('');
