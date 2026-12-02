@@ -3110,7 +3110,7 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
     }
     senderAgentAddress = ethers.getAddress(message.senderAgentAddress);
     const key = swmReceiverStateKey(contextGraphId, message.subGraphName, senderAgentAddress, message.epochId);
-    return receiveSwmSenderKey(this, key, async () => {
+    return receiveSwmSenderKey(this, key, messageIndex, SWM_SENDER_KEY_SKIPPED_MESSAGE_CACHE_LIMIT, async () => {
       const previous = this.swmSenderKeyReceiveStates.get(key);
       // Derivation and authentication mutate only an isolated candidate.
       const state = previous && { ...previous, skippedChainKeys: new Map(previous.skippedChainKeys) };
@@ -3165,7 +3165,7 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
         membershipHash: message.membershipHash,
         messageIndex,
       });
-      return { plaintext: decrypted.plaintext, state: { key, previous: previous!, next: state }, retainForRetry: decrypted.retainForRetry };
+      return { plaintext: decrypted.plaintext, state: { key, previous: previous!, next: state } };
     }, apply, transition => this.saveSwmSenderKeyState(transition));
   }
 
