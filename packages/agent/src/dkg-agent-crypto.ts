@@ -7,12 +7,11 @@
  * 1:1 move; methods take `this: DKGAgent` so cross-calls resolve against the
  * composed class.
  */
-import { decryptSwmSenderKeyCandidate, receiveSwmSenderKey, withSwmSenderKeyReceiveLock } from './internal/swm-sender-key-receive.js';
-import type { SharedMemoryApplyOutcome } from '@origintrail-official/dkg-publisher';
+import { withSwmSenderKeyReceiveLock } from './internal/swm-sender-key-receive.js';
 import { collectProjectedDelegatees } from './internal/workspace-projected-delegatees.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { hasVerifiedEncryptionCustody } from './encryption-key-enrollment.js';
-import { PROTOCOL_SWM_SENDER_KEY, encodeGossipEnvelope, computeGossipSigningPayload, GOSSIP_ENVELOPE_VERSION, GOSSIP_TYPE_WORKSPACE_PUBLISH, redactLogEntry, createOperationContext, logKaLifecycleEvent, WORKSPACE_AGENT_ENCRYPTION_KEY_ALGORITHM_X25519, WORKSPACE_RECIPIENT_ENCRYPTION_KEY_PURPOSE, decodeWorkspaceEncryptionKey, SWM_SENDER_KEY_PACKAGE_ACK_TYPE, SWM_SENDER_KEY_PACKAGE_ACK_RETRYABLE_REASON_CODES, SWM_SENDER_KEY_PACKAGE_VERSION, computeSwmSenderKeyMembershipHash, computeSwmSenderKeyPackageAAD, decodeWorkspacePublishRequest, decodeSwmSenderKeyPackage, decodeSwmSenderKeyPackageAck, decryptSwmSenderKeyPackage, encodeSwmSenderKeyMessage, encodeSwmSenderKeyPackage, encodeSwmSenderKeyPackageAck, encryptSwmSenderKeyMessage, encryptSwmSenderKeyPackage, generateEd25519Keypair, generateSwmSenderChainKey, generateSwmSenderEpochId, ratchetSwmSenderChainKey, uint64ForProto, SWM_SENDER_KEY_SKIPPED_MESSAGE_CACHE_LIMIT, type OperationContext, type SwmSenderKeyMessageMsg, type SwmSenderKeyPackageAckReasonCode, type SwmSenderKeyPackageMsg, type WorkspaceRecipientEncryptionKey, tryCanonicalPeerIdString } from '@origintrail-official/dkg-core';
+import { PROTOCOL_SWM_SENDER_KEY, encodeGossipEnvelope, computeGossipSigningPayload, GOSSIP_ENVELOPE_VERSION, GOSSIP_TYPE_WORKSPACE_PUBLISH, redactLogEntry, createOperationContext, logKaLifecycleEvent, WORKSPACE_AGENT_ENCRYPTION_KEY_ALGORITHM_X25519, WORKSPACE_RECIPIENT_ENCRYPTION_KEY_PURPOSE, decodeWorkspaceEncryptionKey, SWM_SENDER_KEY_PACKAGE_ACK_TYPE, SWM_SENDER_KEY_PACKAGE_ACK_RETRYABLE_REASON_CODES, SWM_SENDER_KEY_PACKAGE_VERSION, computeSwmSenderKeyMembershipHash, computeSwmSenderKeyPackageAAD, decodeWorkspacePublishRequest, decodeSwmSenderKeyPackage, decodeSwmSenderKeyPackageAck, decryptSwmSenderKeyPackage, encodeSwmSenderKeyMessage, encodeSwmSenderKeyPackage, encodeSwmSenderKeyPackageAck, encryptSwmSenderKeyMessage, encryptSwmSenderKeyPackage, generateEd25519Keypair, generateSwmSenderChainKey, generateSwmSenderEpochId, ratchetSwmSenderChainKey, uint64ForProto, type OperationContext, type SwmSenderKeyMessageMsg, type SwmSenderKeyPackageAckReasonCode, type SwmSenderKeyPackageMsg, type WorkspaceRecipientEncryptionKey, tryCanonicalPeerIdString } from '@origintrail-official/dkg-core';
 import { createRpcTimeoutError, withRpcRequestContext, type ChainAdapter } from '@origintrail-official/dkg-chain';
 import { resolveWorkspaceAgentRecipients, isWorkspaceAgentEncryptionKeyMissingError, WorkspaceAgentEncryptionKeyMissingError, type WorkspaceAgentRecipient, type WorkspaceAgentRecipientResolution, type WorkspaceAgentRecipientResolverInput, type WorkspaceSenderKeyEncryptInput } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
@@ -3093,80 +3092,6 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
       plaintext = bytes; return { applied: true };
     });
     return plaintext;
-  }
-
-  async receiveWorkspacePayloadWithSenderKey(this: DKGAgent,
-    message: SwmSenderKeyMessageMsg,
-    contextGraphId: string,
-    ctx: OperationContext,
-    apply: (plaintext: Uint8Array) => Promise<SharedMemoryApplyOutcome>,
-  ): Promise<SharedMemoryApplyOutcome> {
-    await this.loadSwmSenderKeyState();
-    const messageIndex = uint64ForProto(message.messageIndex);
-    let senderAgentAddress = message.senderAgentAddress;
-    if (message.contextGraphId !== contextGraphId) {
-      const reason = `Sender Key message contextGraphId "${message.contextGraphId}" does not match envelope "${contextGraphId}"`;
-      throw new Error(reason);
-    }
-    senderAgentAddress = ethers.getAddress(message.senderAgentAddress);
-    const key = swmReceiverStateKey(contextGraphId, message.subGraphName, senderAgentAddress, message.epochId);
-    return receiveSwmSenderKey(this, key, messageIndex, SWM_SENDER_KEY_SKIPPED_MESSAGE_CACHE_LIMIT, async () => {
-      const previous = this.swmSenderKeyReceiveStates.get(key);
-      // Derivation and authentication mutate only an isolated candidate.
-      const state = previous && { ...previous, skippedChainKeys: new Map(previous.skippedChainKeys) };
-      if (!state) {
-        const reason = `No local Sender Key state for ${senderAgentAddress} epoch ${message.epochId}`;
-        this.log.warn(
-          ctx,
-          `SWM sender-key broadcast receive denied: reason=no-state senderAgent=${senderAgentAddress} ` +
-          `contextGraph=${contextGraphId}${message.subGraphName ? `/${message.subGraphName}` : ''} ` +
-          `epoch=${message.epochId} messageIndex=${messageIndex} membershipHash=${message.membershipHash}`,
-        );
-        throw new Error(reason);
-      }
-      if (state.membershipHash !== message.membershipHash) {
-        const reason = `Sender Key membership hash mismatch for ${senderAgentAddress} epoch ${message.epochId}`;
-        throw new Error(reason);
-      }
-
-      const decrypted = await decryptSwmSenderKeyCandidate(message, state, SWM_SENDER_KEY_SKIPPED_MESSAGE_CACHE_LIMIT);
-
-      const assetUal = await this.resolveKaLifecycleAssetUalFromWorkspacePlaintext(decrypted.plaintext, ctx);
-      if (assetUal) {
-        logKaLifecycleEvent(this.log, ctx, {
-          assetUal,
-          stage: 'sender_key',
-          event: 'sender_key_payload_decrypted',
-          role: 'receiver',
-          localPeerId: this.peerId,
-          localNodeIdentityId: this.identityId.toString(),
-          metadata: {
-            contextGraphId,
-            subGraphName: message.subGraphName,
-            senderAgentAddress,
-            epochId: message.epochId,
-            messageIndex,
-            membershipHash: message.membershipHash,
-          },
-        });
-      }
-
-      this.log.info(
-        ctx,
-        `SWM sender-key broadcast receive success: senderAgent=${senderAgentAddress} ` +
-        `contextGraph=${contextGraphId}${message.subGraphName ? `/${message.subGraphName}` : ''} ` +
-        `epoch=${message.epochId} messageIndex=${messageIndex} membershipHash=${message.membershipHash}`,
-      );
-      this.logSwmSenderKeyDebugPlainPayload(ctx, 'plain-after-decrypt', decrypted.plaintext, {
-        senderAgentAddress,
-        contextGraphId,
-        subGraphName: message.subGraphName,
-        epochId: message.epochId,
-        membershipHash: message.membershipHash,
-        messageIndex,
-      });
-      return { plaintext: decrypted.plaintext, state: { key, previous: previous!, next: state } };
-    }, apply, transition => this.saveSwmSenderKeyState(transition));
   }
 
   async resolveKaLifecycleAssetUalFromWorkspacePlaintext(this: DKGAgent, plaintext: Uint8Array, ctx?: OperationContext): Promise<string | undefined> {
