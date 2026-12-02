@@ -13,6 +13,7 @@ import { readTip } from './rpc-tip-read.js';
  */
 
 
+import { BATCHABLE_CONTRACT_VIEWS, type ContractViewDescriptor } from './evm-contract-view.js';
 import { decodeConvictionCostCovered } from './conviction-cost-covered.js';
 export { decodeConvictionCostCovered } from './conviction-cost-covered.js';
 import { JsonRpcProvider, Wallet, Contract, ethers } from 'ethers';
@@ -1758,16 +1759,20 @@ export class EVMChainAdapterBase {
     args: readonly unknown[],
     opts?: ReadOpts,
   ): Promise<T> {
+    return this.readContractView({ contract, label, method, batchable: false }, args, opts);
+  }
+
+  /** Execute one declared view, keeping its captured contract through batching and fallback. */
+  protected readContractView<T = any>(
+    view: ContractViewDescriptor,
+    args: readonly unknown[],
+    opts?: ReadOpts,
+  ): Promise<T> {
+    const { contract, label, method } = view;
     const direct = (): Promise<T> => this.rpcFailover.readContract(
-      rpcReadDescriptor(label, opts),
-      contract,
-      (c) => c[method](...args),
-      opts,
+      rpcReadDescriptor(label, opts), contract, (c) => c[method](...args), opts,
     );
-    // A background read of a batchable view leaves with the others waiting
-    // for the request budget. Anything else is issued as it always was.
-    return this.backgroundReadBatching.tryRead<T>({ contract, label, method, args, opts, direct })
-      ?? direct();
+    return this.backgroundReadBatching.tryRead<T>({ view, args, opts, direct }) ?? direct();
   }
 
   /** Canonical KAS update-context ABI read shared by storage and publish mixins. */
@@ -1776,10 +1781,8 @@ export class EVMChainAdapterBase {
     kaId: bigint,
     options: ChainReadOptions = {},
   ): Promise<KnowledgeAssetUpdateContext> {
-    const rawContext = await this.readContractWithOptions(
-      contract,
-      'kas.getKnowledgeAssetUpdateContext',
-      'getKnowledgeAssetUpdateContext',
+    const rawContext = await this.readContractView(
+      { contract, ...BATCHABLE_CONTRACT_VIEWS.getKnowledgeAssetUpdateContext },
       [kaId],
       { signal: options.signal },
     );
