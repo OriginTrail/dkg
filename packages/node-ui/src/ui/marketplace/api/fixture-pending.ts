@@ -96,6 +96,8 @@ function addToBudgets(s: Subscription, add: ServiceRequest): Subscription {
 function subscriptionsNow(c: Pick<Ctx, 'scenario' | 'memory' | 'world'>, base: Subscription[]): Subscription[] {
   return base.map((s) => {
     let x = c.memory.calls.subscriptions.get(s.subscriptionId) ?? s;
+    // The click-through's plan carries the saved query, so the next epoch, already funded from it, does too.
+    if (c.memory.extras && s.epoch === c.world.epoch + 1) return withKnowledge(x);
     if (s.epoch !== c.world.epoch) return x;
     if (c.memory.extras) x = withKnowledge(x);
     for (const add of c.memory.addedNow.values()) x = addToBudgets(x, add);
@@ -163,7 +165,8 @@ function schedule(c: Ctx): PaySchedule {
   const funded = fundedScenario(c.scenario);
   const steps: PayStep[] = [];
   const after = (e: number) => world.endsAt + (e - next) * 86_400;
-  if (funded) steps.push({ fromEpoch: next, toEpoch: next, state: 'paid', at: world.endsAt, ...amount('each', BigInt(world.next.cost)), budgets: world.next.budgets.length, source: world.next.source });
+  const nextSub = c.memory.extras ? withKnowledge(world.next) : world.next;
+  if (funded) steps.push({ fromEpoch: next, toEpoch: next, state: 'paid', at: world.endsAt, ...amount('each', BigInt(nextSub.cost)), budgets: nextSub.budgets.length, source: nextSub.source });
   const first = funded ? next + 1 : next;
   const last = plan.renew ? plan.renewUntilEpoch ?? first : first - 1;
   if (last >= first) {

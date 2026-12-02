@@ -14,6 +14,7 @@ import { ErrorCard, refusalKey, relAt, sellerName } from '../shared.js';
 import { StartChoiceField, type StartChoice } from '../parts/Confirm.js';
 import { priceText } from '../parts/price.js';
 import type { AddNow, Confirming } from './model.js';
+import { serviceName } from '../parts/names.js';
 
 /**
  * What a plan change would add to the running epoch, were the user to choose so: each service the
@@ -47,7 +48,7 @@ export function ConfirmGate({ catalog, funding, confirming, busy, err, onConfirm
 }): React.ReactElement {
   const [start, setStart] = useState<StartChoice>(confirming.kind === 'plan' && confirming.addNow ? 'now' : 'next');
   const service = (id: string) => catalog.services.find((s) => s.serviceId === id);
-  const label = (id: string) => modelName(service(id)?.label ?? id);
+  const label = (id: string) => serviceName(service(id), modelName(id));
   const unitOf = (id: string) => (service(id)?.serviceClass === 'query' ? 'call' as const : 'token' as const);
   const { plan } = confirming;
   // A funding comes with the node's dry run of it; the plan alone has none.

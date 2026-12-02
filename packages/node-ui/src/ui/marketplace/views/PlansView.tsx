@@ -12,7 +12,7 @@ import { copy } from '../copy.generated.js';
 import { isMarketplaceAbsent, isMarketplaceOff, marketplaceApi } from '../api/client.js';
 import { pendingApi } from '../api/pending-client.js';
 import type { CatalogAnswer, Plan, Subscription } from '../api/types.js';
-import { editOfPrice, fmtTrac, modelName, sumWei } from '../amounts.js';
+import { editOfPrice, fmtTrac, sumWei } from '../amounts.js';
 import { ErrorCard, MarketplacePage, OffCard, relAt, sellerName, useLoad } from '../shared.js';
 import { useMarketplaceDraftStore } from '../draftStore.js';
 import { FundFlow, WaitingConfirmation } from '../purchase/FundFlow.js';
@@ -31,6 +31,7 @@ import { useSubpages } from '../subpages.js';
 import { PayNext } from './plans/PayNext.js';
 import { HistoryPanel } from './plans/History.js';
 import { GrantsPanel, WalletGrant } from './plans/Grants.js';
+import { serviceName } from '../parts/names.js';
 
 /** How often the funding is read again while the node is still reading the account list. */
 const ACCOUNTS_PENDING_RELOAD_MS = 10_000;
@@ -85,7 +86,7 @@ function NotOnPlan({ catalog, current, onPlan, onAdd }: { catalog: CatalogAnswer
       {missing.map((s) => (
         <div key={s.serviceId} className="mkt-mhead mkt-prow" data-testid={`mkt-addon-row-${s.serviceId}`}>
           <span>
-            <strong title={s.label} data-copy="_data">{modelName(s.label)}</strong>{' '}
+            <strong title={s.label} data-copy="_data">{serviceName(s)}</strong>{' '}
             <span className="mkt-muted mkt-xs" data-copy="catalog.via">{copy('catalog.via', { sellers: [...new Set(s.offers.map((o) => o.seller))].map(sellerName).join(' · ') })}</span>{' '}
             <span className="mkt-mono mkt-sec" data-copy="_data">{priceText(s.priceMin, s.serviceClass === 'query' ? 'call' : 'token')}</span>
           </span>

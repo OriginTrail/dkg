@@ -323,6 +323,7 @@ export const COPY = {
   "recon.note": "Receipts the sellers landed on chain, against those this node holds; final once the epoch has ended.",
   "activity.units": "{n} tokens · {trac} TRAC",
   "activity.units.calls": "{n} calls · {trac} TRAC",
+  "activity.units.call": "1 call · {trac} TRAC",
   "activity.state.held": "held",
   "activity.state.landed": "landed",
   "activity.state.missed": "missed",

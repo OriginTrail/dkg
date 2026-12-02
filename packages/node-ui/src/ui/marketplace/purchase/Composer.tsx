@@ -8,9 +8,10 @@ import React from 'react';
 import { copy } from '../copy.generated.js';
 import { needsNodeAdmin } from '../api/client.js';
 import type { CatalogAnswer, Funding, FundingRequest, Fx, Offer, Preview, Service, ServiceRequest, SourceRequest } from '../api/types.js';
-import { editOfPrice, fmtCount, fmtHex, fmtTrac, modelName, unitsOf, usdOf, weiOfPrice, weiOfTrac, type PriceUnit } from '../amounts.js';
+import { editOfPrice, fmtCount, fmtHex, fmtTrac, unitsOf, usdOf, weiOfPrice, weiOfTrac, type PriceUnit } from '../amounts.js';
 import { priceText, priceUnitText } from '../parts/price.js';
 import { ErrorCard, refusalKey, relAt, sellerName } from '../shared.js';
+import { serviceName } from '../parts/names.js';
 
 /**
  * One service of the plan. Its class goes with it, so a service the catalog lacks this epoch is saved back as it was.
@@ -162,7 +163,7 @@ export function Composer({ catalog, funding, draft, onChange, fundsEpoch, endsAt
             <label className="mkt-orow-main">
               <input type="checkbox" checked={!!line} data-testid={`mkt-pick-${s.serviceId}`}
                 onChange={(e) => set({ lines: e.target.checked ? [...draft.lines, lineFor(s, draft.epoch)] : draft.lines.filter((l) => l.serviceId !== s.serviceId) })} />
-              <span data-copy="_data"><strong title={s.label}>{modelName(s.label)}</strong></span>
+              <span data-copy="_data"><strong title={s.label}>{serviceName(s)}</strong></span>
               <span className="mkt-muted mkt-xs" data-copy="_data">
                 {s.priceMin === s.priceMax ? priceText(s.priceMin, lineUnit(s)) : `${priceText(s.priceMin, lineUnit(s))}–${priceText(s.priceMax, lineUnit(s))}`}
                 {' · '}{copy('catalog.via', { sellers: [...new Set(s.offers.map((o) => o.seller))].map(sellerName).join(' · ') })}

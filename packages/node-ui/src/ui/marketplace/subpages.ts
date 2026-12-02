@@ -1,5 +1,5 @@
-// The sub-pages of Browse, Plans and Operate: tabs inside the page, kept for
-// the session so a page opens where it was left, and set by a link from
+// The sub-pages of Browse, Plans and Operate: tabs inside the page, kept in
+// memory so a page opens where it was left, and set by a link from
 // another page (Overview's "Add TRAC" opens Operate on Wallets).
 import { create } from 'zustand';
 

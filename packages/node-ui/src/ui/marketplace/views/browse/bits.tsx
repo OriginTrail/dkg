@@ -7,7 +7,7 @@ import { ChevronRight, Cloud, ShieldCheck } from 'lucide-react';
 import { Badge } from '../../../components/ds/Badge.js';
 import { copy } from '../../copy.generated.js';
 import type { Fx, Offer, Service } from '../../api/types.js';
-import { fmtMicro, fmtPrice, modelName, usdOf, usdPerMillion, type PriceUnit } from '../../amounts.js';
+import { fmtMicro, fmtPrice, usdOf, usdPerMillion, type PriceUnit } from '../../amounts.js';
 import { sellerName, useMarketplaceNav } from '../../shared.js';
 import { useMarketplaceDraftStore } from '../../draftStore.js';
 
@@ -56,8 +56,7 @@ export function ProvBadge({ offers }: { offers: Offer[] }): React.ReactElement {
 /** A seller as its own name and its number, `hermes-core #31`, since names are the sellers' own; `seller 31` without one. */
 export const sellerLabel = (identityId: number, name?: string | null): string => (name ? copy('seller.named', { name, id: identityId }) : sellerName(identityId));
 
-/** A service's name: a call service's own, a model's from its URN. */
-export const serviceName = (s: Pick<Service, 'label' | 'call'> | undefined, fallback = ''): string => (s ? s.call?.name ?? modelName(s.label) : fallback);
+export { serviceName } from '../../parts/names.js';
 
 export const unitOf = (s: Pick<Service, 'unit' | 'call'>): PriceUnit => (s.unit ?? (s.call ? 'call' : 'token'));
 

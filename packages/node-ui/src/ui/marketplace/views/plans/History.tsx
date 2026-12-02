@@ -9,17 +9,18 @@ import { copy } from '../../copy.generated.js';
 import { pendingApi } from '../../api/pending-client.js';
 import type { Statement } from '../../api/pending-types.js';
 import type { CatalogAnswer } from '../../api/types.js';
-import { fmtHex, fmtTrac, modelName } from '../../amounts.js';
+import { fmtHex, fmtTrac } from '../../amounts.js';
 import { ErrorCard, sellerName, useLoad } from '../../shared.js';
 import { csvOf, downloadCsv } from '../../parts/exportCsv.js';
 import { Reconciliation } from '../../purchase/Ledger.js';
+import { nameIn } from '../../parts/names.js';
 
 const sourceName = (s: Statement['source']) => (s?.kind === 'account' ? copy('source.account', { id: s.accountId }) : copy('source.wallet'));
 
 export function HistoryPanel({ catalog }: { catalog: CatalogAnswer }): React.ReactElement {
   const st = useLoad(() => pendingApi.statements());
   const [open, setOpen] = useState<number | null>(null);
-  const label = (id: string) => modelName(catalog.services.find((s) => s.serviceId === id)?.label ?? fmtHex(id));
+  const label = (id: string) => nameIn(catalog.services, id, fmtHex(id));
   const list = st.data?.statements ?? [];
   const exportAll = () => downloadCsv('plan-statements.csv', csvOf(
     ['epoch', 'final', 'source', 'paid_trac', 'value_trac', 'counted_trac', 'held_trac', 'unused_trac', 'calls'],

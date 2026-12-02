@@ -9,13 +9,14 @@ import { isMarketplaceAbsent, isMarketplaceOff, marketplaceApi, needsNodeAdmin }
 import { pendingApi } from '../api/pending-client.js';
 import type { Alert, Earnings, MarketplaceStatus, PaySchedule, SellerService } from '../api/pending-types.js';
 import type { CatalogAnswer, Plan, SellerStatus, Subscription } from '../api/types.js';
-import { fmtHex, fmtTrac, modelName, pctOf, sumWei } from '../amounts.js';
+import { fmtHex, fmtTrac, pctOf, sumWei } from '../amounts.js';
 import { ErrorCard, MarketplacePage, OffCard, relAt, useLoad, useMarketplaceNav } from '../shared.js';
 import { useMarketplaceDraftStore } from '../draftStore.js';
 import { Facts, Fill, ItemRow, ShareBar } from '../parts/Item.js';
 import { useMarketplaceStatus } from '../parts/status.js';
 import { fmtTime } from '../amounts.js';
 import { NodeSettings } from './overview/NodeSettings.js';
+import { nameIn } from '../parts/names.js';
 
 const pct = (bps: number) => (bps / 100).toLocaleString('en-US', { maximumFractionDigits: 1 });
 
@@ -114,7 +115,7 @@ function NeedsYou({ alerts, err, catalog, onChanged }: { alerts: Alert[] | null;
   const [checked, setChecked] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState<string | null>(null);
   const [actionErr, setActionErr] = useState<unknown>(null);
-  const name = (id?: string) => (id ? modelName(catalog?.services.find((s) => s.serviceId === id)?.label ?? fmtHex(id)) : '');
+  const name = (id?: string) => (id ? nameIn(catalog?.services, id, fmtHex(id)) : '');
   const check = (a: Alert) => {
     if (!a.serviceId || busy) return;
     setBusy(a.id); setActionErr(null);

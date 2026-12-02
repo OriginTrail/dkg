@@ -22,6 +22,7 @@ import { ErrorCard } from '../shared.js';
 import { PreviewLine, lineFor } from './Composer.js';
 import { topUpAttempts, type Outcome } from './topUpAttempts.js';
 import { usePreview } from './usePreview.js';
+import { nameIn, serviceName } from '../parts/names.js';
 
 /** What a top-up's dry run is asked about: the subscription, and what to add. */
 interface Addition { subscriptionId: string; service: ServiceRequest }
@@ -38,7 +39,7 @@ export function WaitingTopUp({ catalog, subscription, serviceId, onOpen }: {
 }): React.ReactElement | null {
   const held = useSyncExternalStore(topUpAttempts.subscribe, () => topUpAttempts.held(subscription.subscriptionId, serviceId));
   if (!held) return null;
-  const name = modelName(catalog.services.find((s) => s.serviceId === serviceId)?.label ?? serviceId);
+  const name = nameIn(catalog.services, serviceId);
   return (
     <div className="mkt-notice" role="status" data-testid={`mkt-topup-waiting-${serviceId}`} data-phase={held.kind === 'reserving' ? 'sending' : held.kind}>
       <span data-copy="topup.waiting">{copy('topup.waiting', { name, n: subscription.epoch, trac: fmtTrac(held.attempt.service.value) })}</span>{' '}
@@ -88,7 +89,7 @@ export function TopUp({ catalog, subscription, serviceId, onDone, onCancel }: {
     ? { subscriptionId, service: { serviceId, serviceClass, value: value.toString(), maxPricePerUnit: capWei } }
     : null;
   const dryRun = usePreview(addition, (r) => marketplaceApi.topUpPreview(r.subscriptionId, [r.service]), { retain: 'none', round });
-  const name = modelName(service?.label ?? serviceId);
+  const name = serviceName(service, modelName(serviceId));
   const source = subscription.source.kind === 'account' ? copy('source.account', { id: subscription.source.accountId }) : copy('source.wallet');
   // Only the dry run of exactly this top-up lets it go, and what goes is the request that dry run answered.
   const ready = !held && !!dryRun.current && !dryRun.current.preview.refusal;

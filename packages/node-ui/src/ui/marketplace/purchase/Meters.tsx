@@ -6,10 +6,11 @@
 import React, { useMemo } from 'react';
 import { copy, type CopyKey } from '../copy.generated.js';
 import type { Budget, Call, CatalogAnswer, Plan, Subscription } from '../api/types.js';
-import { fmtCount, fmtTrac, modelName, pctOf, sumWei, unitsOf } from '../amounts.js';
+import { fmtCount, fmtTrac, pctOf, sumWei, unitsOf } from '../amounts.js';
 import { priceText } from '../parts/price.js';
 import { relAt, sellerName } from '../shared.js';
 import { Fill } from '../parts/Item.js';
+import { nameIn } from '../parts/names.js';
 
 const freeOf = (b: Budget): bigint => { const f = BigInt(b.left) - BigInt(b.held); return f > 0n ? f : 0n; };
 /** A knowledge budget, of the query class: its calls are priced per call. */
@@ -42,7 +43,7 @@ function pace(b: Budget, s: Subscription, nowMs: number): { tone: 'warn' | 'quie
 export function Meters({ subscription: s, catalog, plan, calls, onTopUp, nowMs = Date.now() }: {
   subscription: Subscription; catalog: CatalogAnswer; plan: Plan | null; calls: Call[]; onTopUp: (serviceId: string) => void; nowMs?: number;
 }): React.ReactElement {
-  const label = (id: string) => modelName(catalog.services.find((x) => x.serviceId === id)?.label ?? id);
+  const label = (id: string) => nameIn(catalog.services, id);
   const value = sumWei(s.budgets.map((b) => b.value));
   const landed = pctOf(sumWei(s.budgets.map((b) => b.used)), value);
   const held = pctOf(sumWei(s.budgets.map((b) => b.held)), value);
