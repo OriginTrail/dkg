@@ -26,3 +26,6 @@ export function onlyReads(method: string, path: string): boolean {
 
 /** The error code of a write this build refused to send. */
 export const SIMULATED_ONLY = 'SimulatedOnly';
+
+/** The browser wallet the fixture node lets a page connect, which owns a sample account. Never a real wallet. */
+export const SAMPLE_OWNER = `0x${'c7'.repeat(20)}`;

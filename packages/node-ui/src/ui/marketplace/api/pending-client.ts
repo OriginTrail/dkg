@@ -8,7 +8,8 @@ import { PENDING_ROUTES, pendingPath, type PendingRouteId } from './pending-rout
 import type {
   AddServiceRequest, AlertsAnswer, BackendCheck, Earnings, LandingPage, LandingSettings, MarketplaceStatus, PaySchedule,
   PlanChangeAnswer, PlanChangeRequest, Readiness, SellableAnswer, SellerService, SellerServicesAnswer, ServicePriceRequest,
-  SettingsRequest, TestCallRequest, TestCallResult, WalletsAnswer,
+  SettingsRequest, StatementsAnswer, TestCallRequest, TestCallResult, WalletAccountsAnswer, WalletGrantAnswer, WalletGrantRequest, WalletsAnswer,
+  GrantsAnswer,
 } from './pending-types.js';
 
 function pending<T>(id: PendingRouteId, params: Record<string, string | number> = {}, body?: unknown): Promise<T> {
@@ -39,4 +40,8 @@ export const pendingApi = {
   saveLanding: (settings: LandingSettings) => pending<LandingPage>('landingSettings', {}, settings),
   wallets: () => pending<WalletsAnswer>('wallets'),
   earnings: () => pending<Earnings>('earnings'),
+  grants: () => pending<GrantsAnswer>('grants'),
+  walletAccounts: (owner: string) => pending<WalletAccountsAnswer>('walletAccounts', { owner }),
+  walletGrant: (accountId: string, request: WalletGrantRequest) => pending<WalletGrantAnswer>('walletGrant', { accountId }, request),
+  statements: () => pending<StatementsAnswer>('statements'),
 };

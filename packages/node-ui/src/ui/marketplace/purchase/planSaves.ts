@@ -11,6 +11,8 @@
 // cannot be read, the save stays unsettled, and no older save goes until a
 // read settles it.
 import { isMarketplaceError, marketplaceApi } from '../api/client.js';
+import { pendingApi } from '../api/pending-client.js';
+import type { AddNow } from './model.js';
 import type { Plan, PlanRequest } from '../api/types.js';
 
 let confirmations = 0;
@@ -78,11 +80,12 @@ export function confirmationTicket(): number {
  * and leaves the line free for the next; so does an older save while a newer
  * one cannot be settled.
  */
-export function savePlanFor(ticket: number, plan: PlanRequest): Promise<'saved' | 'superseded'> {
+export function savePlanFor(ticket: number, plan: PlanRequest, fromEpoch: number, addNow?: AddNow): Promise<'saved' | 'superseded'> {
   const save = line.then(async () => {
     if (ticket < newestSaved || (await newerStands(ticket))) return 'superseded' as const;
     try {
-      await marketplaceApi.savePlan(plan);
+      // A plan from a named epoch on: the node pays nothing for the running epoch unless `addNow` names it.
+      await pendingApi.changePlan({ plan, fromEpoch, ...(addNow ? { addNow: { epoch: addNow.epoch, services: addNow.services } } : {}) });
     } catch (e) {
       if (!mayHaveLanded(e)) throw e;
       let shown: Plan | null;

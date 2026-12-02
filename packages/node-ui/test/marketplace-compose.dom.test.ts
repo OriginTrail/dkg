@@ -24,7 +24,9 @@ function planWithUnlisted(): { writes: Array<{ method: string; url: string; body
   return { writes, reads };
 }
 
-const savedPlans = (writes: Array<{ method: string; url: string; body: unknown }>) => writes.filter((w) => w.method === 'PUT' && w.url === '/api/marketplace/plan');
+/** The plans saved, each from its start epoch on: POST /plan/changes, never PUT /plan. */
+const savedPlans = (writes: Array<{ method: string; url: string; body: unknown }>) => writes.filter((w) => w.method === 'POST' && w.url === '/api/marketplace/plan/changes');
+const planOf = (w: { body: unknown }) => (w.body as { plan: { services: Json[] } }).plan;
 
 describe('marketplace plan composition and funding', () => {
   afterEach(async () => {
@@ -35,7 +37,7 @@ describe('marketplace plan composition and funding', () => {
   it('saves an edit to one line of the plan with every other cap unchanged to the wei', async () => {
     const writes = editedNode('active', withCaps({ [FIXTURE_IDS.qwen14b]: '123456000000', [FIXTURE_IDS.qwen7b]: '10' }));
     const c = await render(plans());
-    await waitForText(c, 'Epoch 665 is funded');
+    await waitForText(c, 'Epoch 665 starts, already funded');
     await click(byTestId(c, 'mkt-change-plan'));
     expect((byTestId(c, `mkt-cap-${FIXTURE_IDS.qwen14b}`) as HTMLInputElement).value).toBe('0.123456');
     expect((byTestId(c, `mkt-cap-${FIXTURE_IDS.qwen7b}`) as HTMLInputElement).value).toBe('0.00000000001');
@@ -43,9 +45,11 @@ describe('marketplace plan composition and funding', () => {
     await click(byTestId(c, 'mkt-compose-continue'));
     await click(byTestId(c, 'mkt-gate-confirm'));
     await flush(50);
-    const saved = writes.filter((w) => w.method === 'PUT' && w.url === '/api/marketplace/plan');
+    const saved = savedPlans(writes);
     expect(saved).toHaveLength(1);
-    const services = (saved[0].body as { services: Array<{ serviceId: string; value: string; maxPricePerUnit: string }> }).services;
+    expect(saved[0].body).toMatchObject({ fromEpoch: 665 });
+    expect(writes.some((w) => w.method === 'PUT' && w.url === '/api/marketplace/plan')).toBe(false);
+    const services = planOf(saved[0]).services as Array<{ serviceId: string; value: string; maxPricePerUnit: string }>;
     expect(Object.fromEntries(services.map((s) => [s.serviceId, s.maxPricePerUnit]))).toEqual({
       [FIXTURE_IDS.qwen14b]: '123456000000', [FIXTURE_IDS.qwen7b]: '10', [FIXTURE_IDS.llama8b]: '1200000000000',
     });
@@ -55,7 +59,7 @@ describe('marketplace plan composition and funding', () => {
   it('saves an edit to the plan with a query service the catalog lacks this epoch as it was, its class included', async () => {
     const { writes } = planWithUnlisted();
     const c = await render(plans());
-    await waitForText(c, 'Epoch 665 is funded');
+    await waitForText(c, 'Epoch 665 starts, already funded');
     await click(byTestId(c, 'mkt-change-plan'));
     // No seller offers it this epoch: the composer shows it as unavailable, with its saved terms.
     expect(byTestId(c, `mkt-line-${UNLISTED}`)?.textContent).toContain('Unavailable: no seller offers it this epoch');
@@ -65,7 +69,7 @@ describe('marketplace plan composition and funding', () => {
     await flush(50);
     const saved = savedPlans(writes);
     expect(saved).toHaveLength(1);
-    const services = (saved[0].body as { services: Json[] }).services;
+    const services = planOf(saved[0]).services;
     expect(services.find((s) => s.serviceId === UNLISTED)).toEqual({
       serviceId: UNLISTED, serviceClass: 'query', value: '400000000000000000', maxPricePerUnit: '2000000000000', pinnedSeller: FIXTURE_IDS.sellerB,
     });
@@ -75,13 +79,14 @@ describe('marketplace plan composition and funding', () => {
   it('removes a service the catalog lacks this epoch from the plan, saving every other term as it was read', async () => {
     const { writes, reads } = planWithUnlisted();
     const c = await render(plans());
-    await waitForText(c, 'Epoch 665 is funded');
+    await waitForText(c, 'Epoch 665 starts, already funded');
     await click(byTestId(c, 'mkt-change-plan'));
     const row = byTestId(c, `mkt-line-${UNLISTED}`);
     expect(row?.textContent).toContain('Unavailable: no seller offers it this epoch');
     expect(row?.textContent).toContain('Pinned to seller 31');
     expect((byTestId(c, `mkt-value-${UNLISTED}`) as HTMLInputElement).value).toBe('0.4');
-    expect((byTestId(c, `mkt-cap-${UNLISTED}`) as HTMLInputElement).value).toBe('2');
+    // A knowledge budget's cap is per call, in TRAC.
+    expect((byTestId(c, `mkt-cap-${UNLISTED}`) as HTMLInputElement).value).toBe('0.000002');
     await click(byTestId(c, `mkt-remove-${UNLISTED}`));
     expect(byTestId(c, `mkt-line-${UNLISTED}`)).toBeNull();
     await click(byTestId(c, 'mkt-compose-continue'));
@@ -91,7 +96,8 @@ describe('marketplace plan composition and funding', () => {
     expect(saved).toHaveLength(1);
     const read = reads[0] as unknown as { services: Json[]; source: Json; renew: boolean; renewUntilEpoch?: number };
     expect(read.services.map((s) => s.serviceId)).toContain(UNLISTED);
-    expect(saved[0].body).toEqual({
+    expect(saved[0].body).toMatchObject({ fromEpoch: 665 });
+    expect(planOf(saved[0])).toEqual({
       services: read.services.filter((s) => s.serviceId !== UNLISTED).map((s) => ({
         serviceId: s.serviceId, serviceClass: s.serviceClass, value: s.value, maxPricePerUnit: s.maxPricePerUnit, ...(s.pinnedSeller !== undefined ? { pinnedSeller: s.pinnedSeller } : {}),
       })),
@@ -105,16 +111,16 @@ describe('marketplace plan composition and funding', () => {
   it('saves edits to the budget and cap of a service the catalog lacks this epoch, its class and seller as they were', async () => {
     const { writes } = planWithUnlisted();
     const c = await render(plans());
-    await waitForText(c, 'Epoch 665 is funded');
+    await waitForText(c, 'Epoch 665 starts, already funded');
     await click(byTestId(c, 'mkt-change-plan'));
     await type(byTestId(c, `mkt-value-${UNLISTED}`), '0.25');
-    await type(byTestId(c, `mkt-cap-${UNLISTED}`), '3');
+    await type(byTestId(c, `mkt-cap-${UNLISTED}`), '0.000003');
     await click(byTestId(c, 'mkt-compose-continue'));
     await click(byTestId(c, 'mkt-gate-confirm'));
     await flush(50);
     const saved = savedPlans(writes);
     expect(saved).toHaveLength(1);
-    const services = (saved[0].body as { services: Json[] }).services;
+    const services = planOf(saved[0]).services;
     expect(services).toHaveLength(4);
     expect(services.find((s) => s.serviceId === UNLISTED)).toEqual({
       serviceId: UNLISTED, serviceClass: 'query', value: '250000000000000000', maxPricePerUnit: '3000000000000', pinnedSeller: FIXTURE_IDS.sellerB,
@@ -128,7 +134,11 @@ describe('marketplace plan composition and funding', () => {
     expect(byTestId(c, 'mkt-treasury')).toBeTruthy();
     expect(byTestId(c, 'mkt-progress-steps')?.getAttribute('data-step')).toBe('2');
     await click(byTestId(c, `mkt-pick-${FIXTURE_IDS.qwen14b}`));
-    expect(byTestId(c, `mkt-units-${FIXTURE_IDS.qwen14b}`)?.textContent).toBe('≈ 1.7M tokens at 0.6 µTRAC, the best price under the cap');
+    // Which epoch it pays for is the user's to choose: nothing is asked of the node until then.
+    expect(writes).toEqual([]);
+    expect((byTestId(c, 'mkt-compose-continue') as HTMLButtonElement).disabled).toBe(true);
+    await click(byTestId(c, 'mkt-epoch-current'));
+    expect(byTestId(c, `mkt-units-${FIXTURE_IDS.qwen14b}`)?.textContent).toBe('≈ 1.7M tokens at 0.6 µTRAC/tok, the best price under the cap');
     await type(byTestId(c, `mkt-value-${FIXTURE_IDS.qwen14b}`), '2');
     await click(byTestId(c, 'mkt-source-7'));
     await flush(300);
@@ -142,10 +152,11 @@ describe('marketplace plan composition and funding', () => {
     await waitForText(c, '/api/marketplace/v1');
     expect(byTestId(c, 'mkt-key-plaintext')?.textContent).toContain('dkgmk_0123456789abcdef');
     expect(writes.map((w) => `${w.method} ${w.url}`)).toEqual([
-      'POST /api/marketplace/subscriptions/preview', 'POST /api/marketplace/subscriptions', 'PUT /api/marketplace/plan', 'POST /api/marketplace/keys',
+      'POST /api/marketplace/subscriptions/preview', 'POST /api/marketplace/subscriptions', 'POST /api/marketplace/plan/changes', 'POST /api/marketplace/keys',
     ]);
     expect(writes[1].body).toEqual({ epoch: 664, source: { kind: 'account', accountId: '7' }, services: [{ serviceId: FIXTURE_IDS.qwen14b, serviceClass: 'inference', value: '2000000000000000000', maxPricePerUnit: '700000000000' }] });
-    expect(writes[2].body).toMatchObject({ renew: true, renewUntilEpoch: 670 });
+    // The plan renews from the epoch after the one funded: it never pays for the running epoch again.
+    expect(writes[2].body).toMatchObject({ plan: { renew: true, renewUntilEpoch: 670 }, fromEpoch: 665 });
     expect(c.textContent).not.toContain(MISSING_COPY);
   });
 
@@ -156,7 +167,7 @@ describe('marketplace plan composition and funding', () => {
     vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
       const method = init?.method ?? 'GET';
       if (method !== 'GET') sent.push(`${method} ${String(input)}`);
-      if (method === 'PUT' && failPlan) {
+      if (method === 'POST' && String(input).endsWith('/plan/changes') && failPlan) {
         failPlan = false;
         return new Response(JSON.stringify({ error: 'disk full', code: 'Error', retryable: false }), { status: 500 });
       }
@@ -165,6 +176,7 @@ describe('marketplace plan composition and funding', () => {
     const c = await render(plans());
     await waitForText(c, 'Compose your plan');
     await click(byTestId(c, `mkt-pick-${FIXTURE_IDS.qwen14b}`));
+    await click(byTestId(c, 'mkt-epoch-current'));
     await flush(300);
     await waitForText(c, 'Costs 1 TRAC from the buyer wallet for epoch 664');
     await click(byTestId(c, 'mkt-compose-continue'));
@@ -175,7 +187,7 @@ describe('marketplace plan composition and funding', () => {
     await flush(50);
     expect(byTestId(c, 'mkt-plan-unsaved')).toBeNull();
     expect(sent.filter((x) => x === 'POST /api/marketplace/subscriptions')).toHaveLength(1);
-    expect(sent.filter((x) => x === 'PUT /api/marketplace/plan')).toHaveLength(2);
+    expect(sent.filter((x) => x === 'POST /api/marketplace/plan/changes')).toHaveLength(2);
   });
 
   it('saves a changed plan alone: a failed save stays on the confirmation, and nothing is funded', async () => {
@@ -185,25 +197,25 @@ describe('marketplace plan composition and funding', () => {
     vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
       const method = init?.method ?? 'GET';
       if (method !== 'GET') sent.push(`${method} ${String(input)}`);
-      if (method === 'PUT' && failPlan) {
+      if (method === 'POST' && String(input).endsWith('/plan/changes') && failPlan) {
         failPlan = false;
         return json({ error: 'disk full', code: 'Error', retryable: false }, 500);
       }
       return node(input, init);
     });
     const c = await render(plans());
-    await waitForText(c, 'Epoch 665 is funded');
+    await waitForText(c, 'Epoch 665 starts, already funded');
     await click(byTestId(c, 'mkt-change-plan'));
     // A changed plan: read back after the failed save, the node still holds the one before.
     await type(byTestId(c, `mkt-value-${FIXTURE_IDS.llama8b}`), '0.75');
     await click(byTestId(c, 'mkt-compose-continue'));
-    expect(byTestId(c, 'mkt-confirm-gate')?.textContent).toContain('One confirmation — the plan');
+    expect(byTestId(c, 'mkt-confirm-gate')?.textContent).toContain('One confirmation: the plan from epoch 665');
     await click(byTestId(c, 'mkt-gate-confirm'));
     await waitForText(c, 'Something went wrong');
     expect(byTestId(c, 'mkt-fund-flow')?.getAttribute('data-phase')).toBe('confirm');
     await click(byTestId(c, 'mkt-gate-confirm'));
     await waitUntil(() => byTestId(c, 'mkt-fund-flow') === null, 'the plan flow to close');
-    expect(sent).toEqual(['PUT /api/marketplace/plan', 'PUT /api/marketplace/plan']);
+    expect(sent).toEqual(['POST /api/marketplace/plan/changes', 'POST /api/marketplace/plan/changes']);
   });
 
   it('funds the epoch its dry run answered for when the next epoch starts before Confirm', async () => {
@@ -221,7 +233,8 @@ describe('marketplace plan composition and funding', () => {
     await click(byTestId(c, 'mkt-gate-confirm'));
     await waitForText(c, 'Epoch 665 is funded with 1 TRAC');
     expect(fundings(node.writes).map((w) => (w.body as { epoch: unknown }).epoch)).toEqual([665]);
-    expect(node.writes.filter((w) => w.method === 'PUT' && w.url === '/api/marketplace/plan')).toHaveLength(1);
+    expect(savedPlans(node.writes)).toHaveLength(1);
+    expect(savedPlans(node.writes)[0].body).toMatchObject({ fromEpoch: 666 });
   });
 
   it('sends nothing more when the epoch a confirmation shows has ended, and funds the open one after a fresh dry run', async () => {
@@ -229,6 +242,7 @@ describe('marketplace plan composition and funding', () => {
     const c = await render(plans());
     await waitForText(c, 'Compose your plan');
     await click(byTestId(c, `mkt-pick-${FIXTURE_IDS.qwen14b}`));
+    await click(byTestId(c, 'mkt-epoch-current'));
     await flush(300);
     await waitForText(c, 'Costs 1 TRAC from the buyer wallet for epoch 664');
     await click(byTestId(c, 'mkt-compose-continue'));
@@ -240,7 +254,7 @@ describe('marketplace plan composition and funding', () => {
     expect(byTestId(c, 'mkt-error-card')?.getAttribute('data-code')).toBe('InvalidFundingRequest');
     expect(byTestId(c, 'mkt-funded')).toBeNull();
     expect(fundings(node.writes).map((w) => (w.body as { epoch: unknown }).epoch)).toEqual([664]);
-    expect(node.writes.some((w) => w.method === 'PUT')).toBe(false);
+    expect(savedPlans(node.writes)).toEqual([]);
 
     await click(byTestId(c, 'mkt-gate-cancel'));
     await flush(300);
@@ -256,6 +270,7 @@ describe('marketplace plan composition and funding', () => {
     const c = await render(plans());
     await waitForText(c, 'Compose your plan');
     await click(byTestId(c, `mkt-pick-${FIXTURE_IDS.qwen14b}`));
+    await click(byTestId(c, 'mkt-epoch-current'));
     await click(byTestId(c, 'mkt-source-7'));
     await flush(300);
     await waitForText(c, 'Costs 0.9 TRAC from account 7 for epoch 664: 1 TRAC of service, 10% off');
@@ -297,6 +312,7 @@ describe('marketplace plan composition and funding', () => {
     const c = await render(plans());
     await waitForText(c, 'Compose your plan');
     await click(byTestId(c, `mkt-pick-${FIXTURE_IDS.qwen14b}`));
+    await click(byTestId(c, 'mkt-epoch-current'));
     await flush(300);
     await waitForText(c, 'Costs 1 TRAC from the buyer wallet for epoch 664');
     node.hold = true;
@@ -324,6 +340,7 @@ describe('marketplace plan composition and funding', () => {
     await waitForText(c, 'Compose your plan');
     node.hold = true;
     await click(byTestId(c, `mkt-pick-${FIXTURE_IDS.qwen14b}`));
+    await click(byTestId(c, 'mkt-epoch-current'));
     await flush(300);
     await type(byTestId(c, `mkt-value-${FIXTURE_IDS.qwen14b}`), '2');
     await flush(300);
@@ -346,6 +363,7 @@ describe('marketplace plan composition and funding', () => {
     const c = await render(plans());
     await waitForText(c, 'Compose your plan');
     await click(byTestId(c, `mkt-pick-${FIXTURE_IDS.qwen7b}`));
+    await click(byTestId(c, 'mkt-epoch-current'));
     await type(byTestId(c, `mkt-value-${FIXTURE_IDS.qwen7b}`), '50');
     await flush(300);
     await waitForText(c, 'The buyer wallet does not hold enough TRAC');

@@ -74,6 +74,7 @@ export function Activity({ catalog, calls, err }: { catalog: CatalogAnswer; call
   const all = calls ?? [];
   const keys = [...new Set(all.map((c) => c.keyId))];
   const shown = all.filter((c) => !keyFilter || c.keyId === keyFilter);
+  const isCall = (id: string) => catalog.services.find((x) => x.serviceId === id)?.serviceClass === 'query';
   return (
     <div className="ds-card mkt-card" data-testid="mkt-activity">
       <div className="mkt-mhead">
@@ -92,7 +93,7 @@ export function Activity({ catalog, calls, err }: { catalog: CatalogAnswer; call
               <td className="mkt-mono" data-copy="_data">{fmtTime(c.at)}</td>
               <td data-copy="_data">{label(c.serviceId)}</td>
               <td className="mkt-muted" data-copy="_data">{sellerName(c.seller)}</td>
-              <td data-copy="activity.units">{copy('activity.units', { n: c.units.toLocaleString('en-US'), trac: fmtTrac(c.value) })}</td>
+              <td data-copy="activity.units">{copy(isCall(c.serviceId) ? 'activity.units.calls' : 'activity.units', { n: c.units.toLocaleString('en-US'), trac: fmtTrac(c.value) })}</td>
               <td data-copy={`activity.state.${c.state}`}><Badge tone={c.state === 'missed' ? 'danger' : c.state === 'held' ? 'warning' : 'success'}>{copy(`activity.state.${c.state}`)}</Badge></td>
               <td className="mkt-muted mkt-mono" data-copy="_data">{c.keyId}</td>
             </tr>

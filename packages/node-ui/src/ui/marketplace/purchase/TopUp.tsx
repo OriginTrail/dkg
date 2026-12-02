@@ -16,7 +16,8 @@ import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { copy } from '../copy.generated.js';
 import { marketplaceApi } from '../api/client.js';
 import type { CatalogAnswer, ServiceRequest, Subscription, TopUpAnswer } from '../api/types.js';
-import { fmtHex, fmtTrac, microOfWei, modelName, tracOfWei, usdOf, weiOfMicro, weiOfTrac } from '../amounts.js';
+import { editOfPrice, fmtHex, fmtTrac, modelName, tracOfWei, usdOf, weiOfPrice, weiOfTrac, type PriceUnit } from '../amounts.js';
+import { priceUnitText } from '../parts/price.js';
 import { ErrorCard } from '../shared.js';
 import { PreviewLine, lineFor } from './Composer.js';
 import { topUpAttempts, type Outcome } from './topUpAttempts.js';
@@ -57,8 +58,10 @@ export function TopUp({ catalog, subscription, serviceId, onDone, onCancel }: {
   const terms = held?.attempt.service ?? null;
   const [amount, setAmount] = useState(() => (terms ? tracOfWei(terms.value) : '1'));
   // A budget the subscription has keeps its cap: shown exactly, and sent back as the node stores it, in wei.
-  const [cap, setCap] = useState(() => (terms ? microOfWei(terms.maxPricePerUnit)
-    : budget ? microOfWei(budget.maxPricePerUnit) : service ? lineFor(service, 'current').capMicro : ''));
+  // A knowledge budget's cap is per call, in TRAC; a model's per token, in µTRAC.
+  const unit: PriceUnit = (budget?.serviceClass ?? service?.serviceClass) === 'query' ? 'call' : 'token';
+  const [cap, setCap] = useState(() => (terms ? editOfPrice(terms.maxPricePerUnit, unit)
+    : budget ? editOfPrice(budget.maxPricePerUnit, unit) : service ? lineFor(service, 'current').capMicro : ''));
   // What this form's last send came to: the node's answer, or why nothing was added.
   const [answer, setAnswer] = useState<TopUpAnswer | null>(null);
   const [err, setErr] = useState<unknown>(null);
@@ -78,7 +81,7 @@ export function TopUp({ catalog, subscription, serviceId, onDone, onCancel }: {
   const fixed = held?.kind === 'unknown' || (held?.kind === 'sending' && held.retry);
   const sending = held?.kind === 'reserving' || held?.kind === 'sending';
   const value = weiOfTrac(amount);
-  const capWei = budget ? budget.maxPricePerUnit : weiOfMicro(cap)?.toString() ?? null;
+  const capWei = budget ? budget.maxPricePerUnit : weiOfPrice(cap, unit)?.toString() ?? null;
   // A top-up repeats the class the chain stores for the budget, where the node names it; otherwise the catalog's. Never a guess.
   const serviceClass = budget?.serviceClass ?? service?.serviceClass ?? null;
   const addition: Addition | null = value && capWei && serviceClass && !fixed
@@ -129,15 +132,15 @@ export function TopUp({ catalog, subscription, serviceId, onDone, onCancel }: {
   return (
     <div className="ds-card mkt-card mkt-gate" data-testid="mkt-topup" data-phase={held ? (held.kind === 'reserving' ? 'sending' : held.kind) : 'compose'}>
       <h2 data-copy={budget ? 'topup.title' : 'topup.title.new'}>{copy(budget ? 'topup.title' : 'topup.title.new', { name, n: subscription.epoch })}</h2>
-      <p className="mkt-muted mkt-xs" data-copy="topup.body">{copy('topup.body', { source })}</p>
+      <p className="mkt-muted mkt-xs" data-copy="topup.body">{copy('topup.body', { source, n: subscription.epoch })}</p>
       <div className="mkt-alloc">
         <label className="mkt-xs"><span data-copy="topup.amount">{copy('topup.amount')}</span>{' '}
           <input type="text" className="ds-input ds-sm mkt-input" inputMode="decimal" value={shownAmount} onChange={(e) => setAmount(e.target.value)} disabled={!!held} data-testid="mkt-topup-amount" aria-label={copy('topup.amount')} />{' '}
           <span data-copy="composer.budget.trac">{copy('composer.budget.trac')}</span></label>
         <span className="mkt-muted mkt-xs" data-copy="catalog.fx.reference.short">{shownValue ? usdOf(shownValue, catalog.fx.tracUsd) ?? '' : copy('composer.budget.zero')}</span>
         <label className="mkt-xs"><span data-copy="composer.cap">{copy('composer.cap')}</span>{' '}
-          <input type="text" className="ds-input ds-sm mkt-input" inputMode="decimal" value={terms ? microOfWei(terms.maxPricePerUnit) : cap} onChange={(e) => setCap(e.target.value)} disabled={!!budget || !!held} data-testid="mkt-topup-cap" aria-label={copy('composer.cap')} />{' '}
-          <span data-copy="composer.cap.unit">{copy('composer.cap.unit')}</span></label>
+          <input type="text" className="ds-input ds-sm mkt-input" inputMode="decimal" value={terms ? editOfPrice(terms.maxPricePerUnit, unit) : cap} onChange={(e) => setCap(e.target.value)} disabled={!!budget || !!held} data-testid="mkt-topup-cap" aria-label={copy('composer.cap')} />{' '}
+          <span data-copy="_data">{priceUnitText(unit)}</span></label>
       </div>
       {budget && <div className="mkt-muted mkt-xs" data-copy="topup.after">{copy('topup.after', { trac: fmtTrac(BigInt(budget.value) + (shownValue ?? 0n)) })}</div>}
       {!held && !serviceClass && <div className="mkt-xs mkt-errline" data-testid="mkt-topup-class" data-copy="topup.class.unknown">{copy('topup.class.unknown')}</div>}

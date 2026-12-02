@@ -4,9 +4,10 @@
 // memory: nothing reaches a node or a chain.
 import { matchPending, type PendingRouteId } from './pending-routes.js';
 import {
-  FIXTURE_IDS, amount, fixtureWorld, fundedScenario, neverBought, notSelling, tracWei, txHash,
+  FIXTURE_IDS, amount, fixtureAnswer, fixtureWorld, fundedScenario, neverBought, notSelling, tracWei, txHash,
   type FixtureAnswer, type FixtureRequest, type FixtureScenario, type FixtureWorld,
 } from './fixtures.js';
+import { askGrant, freshBuyerMemory, fundingWith, giveGrant, grants, statements, walletAccount, walletAccounts, walletGrant, type BuyerMemory } from './fixture-buyer.js';
 import type { Plan, PlanRequest, SellerStatus, Source, SourceRequest } from './types.js';
 import type {
   AddServiceRequest, Alert, AlertsAnswer, BackendCheck, Earnings, LandingSettings, MarketplaceStatus, PaySchedule, PayStep, PlanChangeAnswer,
@@ -28,11 +29,12 @@ export interface FixtureMemory {
   /** Alerts the operator dealt with. */
   resolved: Set<string>;
   seller: SellerMemory;
+  buyer: BuyerMemory;
   /** Whether Land now was simulated this epoch. */
   landed: boolean;
 }
 
-export const freshMemory = (): FixtureMemory => ({ settings: {}, plan: null, addedNow: new Map(), resolved: new Set(), seller: freshSellerMemory(), landed: false });
+export const freshMemory = (): FixtureMemory => ({ settings: {}, plan: null, addedNow: new Map(), resolved: new Set(), seller: freshSellerMemory(), buyer: freshBuyerMemory(), landed: false });
 
 /** Whether the node sells now: as the scenario has it, unless the settings or a first service changed that. */
 const sellingOn = (scenario: FixtureScenario, memory: FixtureMemory): boolean =>
@@ -270,10 +272,49 @@ const HANDLERS: Record<PendingRouteId, Handler> = {
     return ok(landingPage(c.world, c.memory.seller, c.memory.landed));
   },
   wallets: (c) => ok(wallets(c.scenario, c.world)),
+  grants: (c) => ok(grants(c.world, c.memory.buyer)),
+  walletAccounts: (c) => ok(walletAccounts(c.params.owner ?? '')),
+  walletGrant: (c) => {
+    const b = c.body as Partial<import('./pending-types.js').WalletGrantRequest>;
+    if (typeof b.owner !== 'string' || !/^[1-9]\d*$/.test(String(b.maxCostPerEpoch)) || !Number.isInteger(b.expiresAt)) return refuse(400, 'InvalidRequest');
+    const done = walletGrant(c.world, c.memory.buyer, c.params.accountId ?? '', { owner: b.owner, maxCostPerEpoch: String(b.maxCostPerEpoch), expiresAt: b.expiresAt! });
+    return done ? ok(done) : refuse(409, 'NotAccountOwner', [c.params.accountId ?? '']);
+  },
+  statements: (c) => ok(statements(c.scenario, c.world)),
   planSchedule: (c) => ok(schedule(c)),
   planChanges: changePlan,
   earnings: (c) => ok(earnings(c)),
 };
+
+/**
+ * What the buyer's simulated writes change in the node's own answers: the account a browser wallet
+ * added it to, in the funding and account reads; and grants and consents, kept for Access you give and
+ * Access you asked for. The node's own answer to each write stands (null).
+ */
+function buyerOverlay(scenario: FixtureScenario, memory: FixtureMemory, world: FixtureWorld, req: FixtureRequest, method: string, route: string, nowMs: number): FixtureAnswer | null {
+  const added = walletAccount(memory.buyer);
+  if (method === 'GET' && added && (route === '/funding' || route === '/accounts')) {
+    const base = fixtureAnswer(scenario, req, nowMs);
+    if (base?.status !== 200) return base;
+    const body = base.body as import('./types.js').Funding;
+    return ok(route === '/funding' ? fundingWith(body, added) : { ...body, accounts: [...body.accounts, added] });
+  }
+  if (scenario === 'viewer' || scenario === 'off') return null;
+  const b = (req.body ?? {}) as Record<string, unknown>;
+  const add = /^\/accounts\/(\d+)\/buyers$/.exec(route);
+  if (method === 'POST' && add && typeof b.buyer === 'string' && b.buyer.toLowerCase() !== I.buyerWallet) {
+    giveGrant(world, memory.buyer, add[1]!, b.buyer, { maxCostPerEpoch: String(b.maxCostPerEpoch ?? '0'), expiresAt: Number(b.expiresAt ?? 0) });
+  }
+  const limits = /^\/accounts\/(\d+)\/buyers\/(0x[0-9a-fA-F]{40})\/limits$/.exec(route);
+  if (method === 'POST' && limits && limits[2]!.toLowerCase() !== I.buyerWallet) {
+    giveGrant(world, memory.buyer, limits[1]!, limits[2]!, { maxCostPerEpoch: String(b.maxCostPerEpoch ?? '0'), expiresAt: Number(b.expiresAt ?? 0) });
+  }
+  const remove = /^\/accounts\/(\d+)\/buyers\/(0x[0-9a-fA-F]{40})$/.exec(route);
+  if (method === 'DELETE' && remove && remove[2]!.toLowerCase() !== I.buyerWallet) giveGrant(world, memory.buyer, remove[1]!, remove[2]!, null);
+  const consent = /^\/accounts\/(\d+)\/buyer-consent$/.exec(route);
+  if (method === 'POST' && consent) askGrant(world, memory.buyer, world.consent(consent[1]!, String(b.maxCostPerEpoch ?? '0'), Number(b.expiresAt ?? 0)));
+  return null;
+}
 
 /** The seller status of a node that has just started selling: its services, and nothing served yet. */
 function startedSeller(world: FixtureWorld, memory: FixtureMemory): SellerStatus {
@@ -305,7 +346,7 @@ export function pendingAnswer(scenario: FixtureScenario, memory: FixtureMemory, 
     if (method === 'POST' && route === '/seller/land' && sellingOn(scenario, memory)) { memory.landed = true; return null; }
     // A Core node that started selling from the UI: its seller status, with the services it added.
     if (method === 'GET' && route === '/seller' && notSelling(scenario) && sellingOn(scenario, memory)) return ok(startedSeller(world, memory));
-    return null;
+    return buyerOverlay(scenario, memory, world, req, method, route, nowMs);
   }
   const refused = gate(hit.id, method, scenario, memory);
   if (refused) return refused;

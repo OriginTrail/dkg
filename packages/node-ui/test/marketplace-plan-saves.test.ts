@@ -1,9 +1,12 @@
 // @vitest-environment happy-dom
 // Plan saves in confirmation order, run for real with only the node's two
-// plan routes stubbed: PUT /plan (savePlan) and GET /plan (plan).
+// plan routes stubbed: POST /plan/changes (changePlan), which saves a plan
+// from a named epoch on, and GET /plan (plan).
 import './helpers/on-fixture-node.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MarketplaceError, marketplaceApi } from '../src/ui/marketplace/api/client.js';
+import { pendingApi } from '../src/ui/marketplace/api/pending-client.js';
+import type { PlanChangeAnswer, PlanChangeRequest } from '../src/ui/marketplace/api/pending-types.js';
 import type { Plan, PlanRequest } from '../src/ui/marketplace/api/types.js';
 import { confirmationTicket, forgetPlanSaves, savePlanFor } from '../src/ui/marketplace/purchase/planSaves.js';
 
@@ -22,17 +25,18 @@ const offline = () => new MarketplaceError({ status: 0, code: 'Offline', message
 const refused = () => new MarketplaceError({ status: 400, code: 'InvalidRequest', message: 'bad plan', retryable: false });
 
 /**
- * The node's plan routes: each PUT waits for `settle(i)` (the i-th PUT) unless
+ * The node's plan routes: each save waits for `settle(i)` (the i-th PUT) unless
  * `answerAtOnce`; `failReads` GETs fail first. `plan` is what the node holds.
  */
 function planNode() {
-  const node = { plan: null as PlanRequest | null, puts: [] as PlanRequest[], failReads: 0, answerAtOnce: true };
+  const node = { plan: null as PlanRequest | null, puts: [] as PlanRequest[], from: [] as number[], failReads: 0, answerAtOnce: true };
   const pending: Array<{ resolve: () => void; reject: (e: unknown) => void }> = [];
-  vi.spyOn(marketplaceApi, 'savePlan').mockImplementation((p: PlanRequest) => {
+  vi.spyOn(pendingApi, 'changePlan').mockImplementation(({ plan: p, fromEpoch }: PlanChangeRequest) => {
     node.puts.push(p);
-    const land = () => { node.plan = p; return asNode(p); };
+    node.from.push(fromEpoch);
+    const land = (): PlanChangeAnswer => { node.plan = p; return { plan: asNode(p), fromEpoch, schedule: { epoch: 664, renew: p.renew, renewUntilEpoch: p.renewUntilEpoch ?? null, steps: [], sourceHolds: null } }; };
     if (node.answerAtOnce) return Promise.resolve(land());
-    return new Promise<Plan>((resolve, reject) => {
+    return new Promise<PlanChangeAnswer>((resolve, reject) => {
       pending.push({ resolve: () => resolve(land()), reject });
     });
   });
@@ -68,8 +72,8 @@ describe('marketplace plan saves', () => {
     node.answerAtOnce = false;
     const a = planOf('1000000000000000000');
     const b = planOf('2000000000000000000', { kind: 'account', accountId: '7' });
-    const first = savePlanFor(confirmationTicket(), a);
-    const second = savePlanFor(confirmationTicket(), b);
+    const first = savePlanFor(confirmationTicket(), a, 665);
+    const second = savePlanFor(confirmationTicket(), b, 665);
     await tick();
     // A's PUT is out and held: B's waits in line behind it.
     expect(node.puts).toEqual([a]);
@@ -87,8 +91,8 @@ describe('marketplace plan saves', () => {
     node.answerAtOnce = false;
     const a = planOf('1000000000000000000');
     const b = planOf('2000000000000000000');
-    const first = savePlanFor(confirmationTicket(), a);
-    const second = savePlanFor(confirmationTicket(), b);
+    const first = savePlanFor(confirmationTicket(), a, 665);
+    const second = savePlanFor(confirmationTicket(), b, 665);
     await tick();
     settle(0, refused());
     await expect(first).rejects.toMatchObject({ code: 'InvalidRequest' });
@@ -103,8 +107,8 @@ describe('marketplace plan saves', () => {
     const { node } = planNode();
     const older = confirmationTicket();
     const newer = confirmationTicket();
-    await expect(savePlanFor(newer, planOf('2000000000000000000'))).resolves.toBe('saved');
-    await expect(savePlanFor(older, planOf('1000000000000000000'))).resolves.toBe('superseded');
+    await expect(savePlanFor(newer, planOf('2000000000000000000'), 665)).resolves.toBe('saved');
+    await expect(savePlanFor(older, planOf('1000000000000000000'), 665)).resolves.toBe('superseded');
     expect(node.puts).toHaveLength(1);
     expect(node.plan?.services[0].value).toBe('2000000000000000000');
   });
@@ -115,12 +119,12 @@ describe('marketplace plan saves', () => {
     const older = confirmationTicket();
     const newer = confirmationTicket();
     const b = planOf('2000000000000000000', { kind: 'wallet' }, false);
-    const save = savePlanFor(newer, b);
+    const save = savePlanFor(newer, b, 665);
     await tick();
     settle(0, offline(), true);
     await expect(save).resolves.toBe('saved');
     node.answerAtOnce = true;
-    await expect(savePlanFor(older, planOf('1000000000000000000'))).resolves.toBe('superseded');
+    await expect(savePlanFor(older, planOf('1000000000000000000'), 665)).resolves.toBe('superseded');
     expect(node.puts).toEqual([b]);
     expect(node.plan).toEqual(b);
   });
@@ -131,7 +135,7 @@ describe('marketplace plan saves', () => {
     const older = confirmationTicket();
     const newer = confirmationTicket();
     const b = planOf('2000000000000000000', { kind: 'wallet' }, false);
-    const save = savePlanFor(newer, b);
+    const save = savePlanFor(newer, b, 665);
     await tick();
     // B lands, but neither its answer nor a read of the plan comes back.
     node.failReads = 1;
@@ -140,10 +144,10 @@ describe('marketplace plan saves', () => {
     // A's save comes, and the plan still cannot be read: A does not go.
     node.failReads = 1;
     node.answerAtOnce = true;
-    await expect(savePlanFor(older, planOf('1000000000000000000'))).rejects.toMatchObject({ code: 'Offline' });
+    await expect(savePlanFor(older, planOf('1000000000000000000'), 665)).rejects.toMatchObject({ code: 'Offline' });
     expect(node.puts).toEqual([b]);
     // Asked again once the plan can be read, it sees B on the node and goes no further.
-    await expect(savePlanFor(older, planOf('1000000000000000000'))).resolves.toBe('superseded');
+    await expect(savePlanFor(older, planOf('1000000000000000000'), 665)).resolves.toBe('superseded');
     expect(node.puts).toEqual([b]);
     expect(node.plan).toEqual(b);
   });
@@ -153,14 +157,14 @@ describe('marketplace plan saves', () => {
     node.answerAtOnce = false;
     const older = confirmationTicket();
     const newer = confirmationTicket();
-    const save = savePlanFor(newer, planOf('2000000000000000000'));
+    const save = savePlanFor(newer, planOf('2000000000000000000'), 665);
     await tick();
     node.failReads = 1;
     settle(0, offline());
     await expect(save).rejects.toMatchObject({ code: 'Offline' });
     node.answerAtOnce = true;
     const a = planOf('1000000000000000000');
-    await expect(savePlanFor(older, a)).resolves.toBe('saved');
+    await expect(savePlanFor(older, a), 665).resolves.toBe('saved');
     expect(node.plan).toEqual(a);
   });
 });

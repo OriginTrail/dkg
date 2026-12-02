@@ -93,7 +93,7 @@ async function savePlan(id: number, confirming: Confirming, funded: Funded | nul
   const gen = generation;
   put(id, { kind: 'plan', confirming, funded, save: 'saving', err: null });
   try {
-    await savePlanFor(id, confirming.plan);
+    await savePlanFor(id, confirming.plan, confirming.fromEpoch, confirming.kind === 'plan' ? confirming.addNow : undefined);
   } catch (e) {
     if (gen === generation) put(id, { kind: 'plan', confirming, funded, save: 'failed', err: e });
     return;

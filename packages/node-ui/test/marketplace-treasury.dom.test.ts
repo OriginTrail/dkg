@@ -174,6 +174,10 @@ describe('marketplace Treasury', () => {
     const onChanged = vi.fn();
     const c = await render(React.createElement(Treasury, { funding: fundingWith([owned]), onChanged }));
     await click(byTestId(c, 'mkt-remove-buyer-7'));
+    // What removing stops is said before the click that does it, and nothing is sent until then.
+    expect(byTestId(c, 'mkt-remove-buyer-7-confirm')?.textContent).toContain('stops the plan paying from that account at once');
+    expect(writes(sent)).toEqual([]);
+    await click(byTestId(c, 'mkt-remove-buyer-7-yes'));
     expect(writes(sent)).toEqual([{ method: 'DELETE', url: `/api/marketplace/accounts/7/buyers/${grant.buyer}`, body: undefined }]);
     expect(onChanged).toHaveBeenCalledTimes(1);
     expect(row(c, '7').textContent).toContain('Sent · tx 0xd2d2…d2d2');

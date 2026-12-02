@@ -6,11 +6,14 @@
 import React, { useMemo } from 'react';
 import { copy, type CopyKey } from '../copy.generated.js';
 import type { Budget, Call, CatalogAnswer, Plan, Subscription } from '../api/types.js';
-import { fmtCount, fmtMicro, fmtTrac, modelName, pctOf, sumWei, unitsOf } from '../amounts.js';
+import { fmtCount, fmtTrac, modelName, pctOf, sumWei, unitsOf } from '../amounts.js';
+import { priceText } from '../parts/price.js';
 import { relAt, sellerName } from '../shared.js';
 import { Fill } from '../parts/Item.js';
 
 const freeOf = (b: Budget): bigint => { const f = BigInt(b.left) - BigInt(b.held); return f > 0n ? f : 0n; };
+/** A knowledge budget, of the query class: its calls are priced per call. */
+const callsOf = (b: Budget): boolean => b.serviceClass === 'query';
 /** Calls stop once landed and held value reach the soft ceiling. */
 const atCeiling = (b: Budget): boolean => BigInt(b.used) + BigInt(b.held) >= BigInt(b.softCeiling);
 
@@ -60,7 +63,7 @@ export function Meters({ subscription: s, catalog, plan, calls, onTopUp, nowMs =
         <h2 data-copy="meter.summary">{copy('meter.summary', { n: s.epoch, pct: Math.round(landed), held: Math.round(held) })}</h2>
         <span className="mkt-sec" data-copy="meter.resets">{copy('meter.resets', { t: relAt(s.endsAt, nowMs) })}</span>
       </div>
-      <p className="mkt-muted mkt-xs" data-copy="meter.summary.note">{copy('meter.summary.note', { value: fmtTrac(value), cost: fmtTrac(s.cost) })}</p>
+      <p className="mkt-muted mkt-xs" data-copy="meter.summary.note">{copy('meter.summary.note', { value: fmtTrac(value), cost: fmtTrac(s.cost), source: s.source.kind === 'account' ? copy('source.account', { id: s.source.accountId }) : copy('source.wallet') })}</p>
       {s.budgets.map((b) => {
         const usedPct = pctOf(b.used, b.value);
         const heldPct = pctOf(b.held, b.value);
@@ -86,11 +89,12 @@ export function Meters({ subscription: s, catalog, plan, calls, onTopUp, nowMs =
             </div>
             <div className="mkt-muted mkt-xs" data-copy="meter.amounts">
               {copy('meter.amounts', { used: fmtTrac(b.used), held: fmtTrac(b.held), left: fmtTrac(freeOf(b)), value: fmtTrac(b.value) })}
-              {' · '}{copy('meter.units', { n: fmtCount(unitsOf(freeOf(b), b.maxPricePerUnit)), price: fmtMicro(b.maxPricePerUnit) })}
+              {' · '}{copy(callsOf(b) ? 'meter.units.calls' : 'meter.units', { n: fmtCount(unitsOf(freeOf(b), b.maxPricePerUnit)), price: priceText(b.maxPricePerUnit, callsOf(b) ? 'call' : 'token') })}
             </div>
             {hit ? (
               <div className="mkt-fork">
                 <div className="mkt-xs" data-copy="meter.hit.title">{copy('meter.hit.title')}</div>
+                <div className="mkt-muted mkt-xs" data-copy="meter.hit.why">{copy('meter.hit.why')}</div>
                 <button type="button" className="ds-btn ds-primary" data-testid={`mkt-topup-${b.serviceId}`} data-copy="fork.topup" onClick={() => onTopUp(b.serviceId)}>{copy('fork.topup')}</button>
                 <span className="mkt-sec mkt-sm" data-copy="meter.hit.wait">
                   {copy('meter.hit.wait', { t: relAt(s.endsAt, nowMs) })}{others.length ? ` ${copy('meter.hit.switch', { alt: label(others[0].serviceId), pct: Math.round(100 - pctOf(BigInt(others[0].used) + BigInt(others[0].held), others[0].value)) })}` : ''}
@@ -105,6 +109,7 @@ export function Meters({ subscription: s, catalog, plan, calls, onTopUp, nowMs =
           </div>
         );
       })}
+      <p className="mkt-muted mkt-xs" data-copy="meter.held.note">{copy('meter.held.note')}</p>
     </div>
   );
 }

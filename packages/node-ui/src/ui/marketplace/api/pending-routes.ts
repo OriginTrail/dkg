@@ -98,6 +98,22 @@ export const PENDING_ROUTES = {
     method: 'GET', path: '/wallets', pages: 'Operate › Wallets, Operate (Start selling)',
     does: 'Every wallet of the node with its roles (operational, publishing, buyer, admin) and its TRAC and ETH.',
   },
+  grants: {
+    method: 'GET', path: '/accounts/grants', pages: 'Plans › Funding',
+    does: 'The access this node gives: other nodes\' buyer wallets on accounts it owns, with their limits, expiry, buyer names and what each used this epoch; and the access it asked for: the consents it signed for other owners\' accounts, and whether each owner has added it.',
+  },
+  walletAccounts: {
+    method: 'GET', path: '/accounts/of/:owner', pages: 'Plans › Funding (Use an account from my wallet)',
+    does: 'The Conviction Accounts a browser wallet owns, read on chain, with whether each can pay for services and its discount.',
+  },
+  walletGrant: {
+    method: 'POST', path: '/accounts/:accountId/wallet-grant', pages: 'Plans › Funding (Use an account from my wallet)',
+    does: 'Prepares the transaction an account\'s owner signs in a browser wallet to add this node\'s buyer wallet with a limit per epoch and an expiry, and reads the result once it lands. The node never holds the owner\'s key.',
+  },
+  statements: {
+    method: 'GET', path: '/statements', pages: 'Plans › History',
+    does: 'A statement per epoch this node funded, built from its receipts and the chain: what the plan paid into the pool and from where, the budgets\' value, what landed and counted, what is still held, what stayed unused, the calls, and per service and seller the counted value with the batch transactions.',
+  },
   earnings: {
     method: 'GET', path: '/seller/earnings', pages: 'Overview, Operate › Earnings',
     does: 'How this node is paid: served, landed and counted value, the pool so far, the share by value and by value weighted by stake, the estimated reward with the operator fee and the delegators\' part, receipts waiting, and per ended epoch the pool, landed value, share, reward, fee and landing gas. Needs the reads for stake, network totals, the operator fee and rewards.',
