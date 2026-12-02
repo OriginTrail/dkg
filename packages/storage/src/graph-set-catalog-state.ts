@@ -1,3 +1,4 @@
+import type { QueryOptions } from './triple-store.js';
 import type { MeasuredGraphInventory } from './graph-inventory-materialization.js';
 import { measureGraphCatalogBytes } from './graph-catalog-response-limit.js';
 import { assertMeasuredGraphCatalogWithinInternalLimit } from './graph-catalog-internal-limit.js';
@@ -17,6 +18,12 @@ export class GraphSetCatalogState {
   private members: Set<string> | null = null;
   private measuredBytes: number | null = null;
   private ordered: SortedGraphCatalog | null = null;
+  private readonly revisions = new Map<string, string>();
+
+  /** Evidence belongs to the current membership and is released with it. */
+  hasRevision(stamp: NonNullable<QueryOptions['graphInventoryRevision']>): boolean {
+    return this.members !== null && this.revisions.get(stamp.key) === stamp.revision;
+  }
 
   get initialized(): boolean {
     return this.members !== null;
@@ -34,13 +41,22 @@ export class GraphSetCatalogState {
     this.members = null;
     this.ordered = null;
     this.measuredBytes = null;
+    this.revisions.clear();
   }
 
-  replace(next: Set<string>): { added: string[]; removed: string[] } {
+  replace(next: Set<string>, stamp?: QueryOptions['graphInventoryRevision']): { added: string[]; removed: string[] } {
     const previous = this.members ?? new Set<string>();
     const added = [...next].filter((graph) => !previous.has(graph)).sort();
     const removed = [...previous].filter((graph) => !next.has(graph)).sort();
     this.members = next;
+    // Only a forced full scan preserves earlier certified revisions. An
+    // ordinary adapter-cache publication may be older and loses all evidence.
+    if (!stamp) this.revisions.clear();
+    else {
+      this.revisions.delete(stamp.key);
+      this.revisions.set(stamp.key, stamp.revision);
+      if (this.revisions.size > 128) this.revisions.delete(this.revisions.keys().next().value!);
+    }
     if (added.length > 0 || removed.length > 0) { this.ordered = null; this.measuredBytes = null; }
     return { added, removed };
   }

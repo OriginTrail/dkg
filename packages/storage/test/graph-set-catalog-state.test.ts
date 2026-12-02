@@ -149,3 +149,34 @@ it('charges a projection for the graphs it keeps, through filtering, copies, sor
     expect(replay.materializedBytes).toBe(visible.materializedBytes);
   }
 });
+
+
+it('clears catalog members, their projection and revision evidence together', () => {
+  const state = new GraphSetCatalogState();
+  const stamp = { key: 'cg-a', revision: 'revision-1' };
+  const members = new Set(['urn:a']);
+  state.replace(members, stamp);
+  expect(state.measuredFor(members)?.graphs).toEqual(['urn:a']);
+  expect(state.hasRevision(stamp)).toBe(true);
+  state.clear();
+  expect(state.current).toBeNull();
+  expect(state.initialized).toBe(false);
+  expect(state.hasRevision(stamp)).toBe(false);
+  expect(state.measuredFor(members)).toBeNull();
+  state.replace(new Set(['urn:a']));
+  expect(state.hasRevision(stamp)).toBe(false);
+});
+
+it('retains bounded certifications only across forced full scans and invalidates them on ordinary publication', () => {
+  const state = new GraphSetCatalogState();
+  for (let i = 0; i < 129; i++) state.replace(new Set(['urn:a']), { key: `cg-${i}`, revision: 'r1' });
+  expect(state.hasRevision({ key: 'cg-0', revision: 'r1' })).toBe(false);
+  expect(state.hasRevision({ key: 'cg-1', revision: 'r1' })).toBe(true);
+  expect(state.hasRevision({ key: 'cg-128', revision: 'r1' })).toBe(true);
+  state.replace(new Set(['urn:a', 'urn:b']), { key: 'cg-1', revision: 'r2' });
+  expect(state.hasRevision({ key: 'cg-1', revision: 'r1' })).toBe(false);
+  expect(state.hasRevision({ key: 'cg-1', revision: 'r2' })).toBe(true);
+  state.replace(new Set(['urn:a']));
+  expect(state.hasRevision({ key: 'cg-1', revision: 'r2' })).toBe(false);
+  expect(state.hasRevision({ key: 'cg-128', revision: 'r1' })).toBe(false);
+});
