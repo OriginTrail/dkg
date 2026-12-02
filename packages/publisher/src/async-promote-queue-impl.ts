@@ -1,3 +1,4 @@
+import { isSupportedPromoteFormat, hasPromoteCommitMarkerFormat, isPreCommitMarkerPromoteFormat, usesLegacyPromoteStorageLane } from './async-promote-format.js';
 import { retireFailedPromote, type PromoteRetirementApproval } from './promote-job-retirement.js';
 import type { PromoteLockOperation } from './promote-lock-timing.js';
 import { bindUnstartedPromoteJob } from './bind-promote-recovery.js';
@@ -343,7 +344,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
         'publisher.asyncPromote.claimNext.candidates',
       );
       const candidates = jobs.filter((j) => {
-        if ((j.formatVersion ?? 0) > ASYNC_PROMOTE_QUEUE_FORMAT_VERSION) return false;
+        if (!isSupportedPromoteFormat(j.formatVersion)) return false;
         if (j.state === 'queued') return true;
         if (j.state === 'failed_retrying' && (j.attempt.nextRetryAt ?? 0) <= now) return true;
         return false;
@@ -502,9 +503,8 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
       // Pre-v2 workers could enter promotion without recording a marker.
       // Never infer absence of effects from a missing legacy marker.
       const formatVersion = job.formatVersion ?? 0;
-      const hasRecoverableCommitMarker = formatVersion >= ASYNC_PROMOTE_QUEUE_MIN_AUTO_RECOVERABLE_FORMAT_VERSION;
-      if (isBoundPromoteJob(job) || (formatVersion <= ASYNC_PROMOTE_QUEUE_FORMAT_VERSION
-        && hasRecoverableCommitMarker && swmInserted === false && promoteStarted !== true)) {
+      const hasRecoverableCommitMarker = hasPromoteCommitMarkerFormat(job.formatVersion);
+      if (isBoundPromoteJob(job) || (hasRecoverableCommitMarker && swmInserted === false && promoteStarted !== true)) {
         const reclaimedJob: PromoteJob = {
           ...recordUnstartedPromoteAttempt(job),
           request: this.snapshotRequest(job.request),
@@ -529,10 +529,10 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
       // write but before our outer swmInserted marker. Without a stronger
       // store-side proof, expired running jobs past promoteStarted are not
       // safe to re-run automatically.
-      const legacyReason = !hasRecoverableCommitMarker
+      const legacyReason = isPreCommitMarkerPromoteFormat(job.formatVersion)
         ? `legacy promote job (formatVersion=${formatVersion}); needs operator inspection — recovery refuses to reclaim pre-v${ASYNC_PROMOTE_QUEUE_MIN_AUTO_RECOVERABLE_FORMAT_VERSION} rows that may have started promote without writing a marker`
         : null;
-      const legacyMessage = !hasRecoverableCommitMarker
+      const legacyMessage = isPreCommitMarkerPromoteFormat(job.formatVersion)
         ? `Legacy promote job (formatVersion=${formatVersion}) found in recovery; daemon refuses automatic reclaim because pre-v${ASYNC_PROMOTE_QUEUE_MIN_AUTO_RECOVERABLE_FORMAT_VERSION} workers may have entered assertionPromote without recording promoteStarted`
         : null;
       await this.abandonForManualInspection(
@@ -807,7 +807,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
   }
 
   private usesLegacyWildcardLane(job: PromoteJob): boolean {
-    return (job.formatVersion ?? 0) < 3 && job.request.agentAddress === undefined;
+    return usesLegacyPromoteStorageLane(job.formatVersion) && job.request.agentAddress === undefined;
   }
 
 
