@@ -418,6 +418,12 @@ export {
   type SparqlTermPosition,
 } from './sparql-terms.js';
 export {
+  classifySparqlTermIri,
+  inspectWritableSparqlTerm,
+  type InspectedWritableSparqlTerm,
+  type SparqlTermIriFailure,
+} from './writable-sparql-term.js';
+export {
   JAVA_WRITE_UTF_MAX_BYTES,
   DKG_RDF_LITERAL_SAFE_MUTF8_BYTES,
   OVERSIZED_RDF_LITERAL_ERROR_CODE,
