@@ -13,7 +13,6 @@ import {
   delegatedHeldJobSettlement,
   localHeldJobSettlement,
   resolveHeldJobSettlementCapability,
-  isBulkClearableTerminalLiftJob,
   isClearableTerminalLiftJob,
   isHeldForChainProof,
   isTargetedClearableLiftJob,
@@ -295,8 +294,8 @@ describe('GH#2270 failed-job retry disposition', () => {
     const failed = await failAfterRecordedTxHash(publisher);
     const held = { ...failed, admission: { byAgentAddress: OWNER } } as PersistedFailedJob;
     expect([isHeldForChainProof(held), held.failure.resolution === 'retry_recovery']).toEqual([true, false]);
-    expect([needsPendingTransactionOverride(held), isClearableTerminalLiftJob(held), isBulkClearableTerminalLiftJob(held)])
-      .toEqual([true, false, false]);
+    expect([needsPendingTransactionOverride(held), isClearableTerminalLiftJob(held)])
+      .toEqual([true, false]);
     expect(isTargetedClearableLiftJob(held)).toBe(false);
     expect(isTargetedClearableLiftJob(held, { pendingTransactionOverride: { kind: 'agent', agentAddress: OTHER } })).toBe(false);
     expect(isTargetedClearableLiftJob(held, { pendingTransactionOverride: { kind: 'agent', agentAddress: OWNER } })).toBe(true);
@@ -312,7 +311,7 @@ describe('GH#2270 failed-job retry disposition', () => {
     }));
     const recovery = { ...reverted, failure: { ...reverted.failure, resolution: 'retry_recovery' } } as PersistedFailedJob;
     for (const job of [held, reverted, quorum, recovery]) {
-      expect([job.jobId, isTargetedClearableLiftJob(job)]).toEqual([job.jobId, isBulkClearableTerminalLiftJob(job)]);
+      expect([job.jobId, isTargetedClearableLiftJob(job)]).toEqual([job.jobId, isClearableTerminalLiftJob(job)]);
       expect([job.jobId, needsPendingTransactionOverride(job)]).toEqual([job.jobId, job === held || job === recovery]);
     }
   });
