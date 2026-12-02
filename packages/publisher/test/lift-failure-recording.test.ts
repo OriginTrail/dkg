@@ -74,6 +74,7 @@ describe('failure diagnostics follow the committed record', () => {
     await publisher.recover();
     const failed = await publisher.getStatus(jobId);
     expect(failed).toMatchObject({ status: 'failed', failure: { code: 'recovery_state_inconsistent' } });
+    expect(failed?.timestamps.nextRetryAt).toBeUndefined();
     expect(lines).toHaveLength(1);
     expect(lines[0]).toContain(`LiftJob ${jobId} failed (recovery_state_inconsistent)`);
     expect(lines[0]).toContain('recovery is waiting for.');

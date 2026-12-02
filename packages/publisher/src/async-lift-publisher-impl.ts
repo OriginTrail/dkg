@@ -1714,7 +1714,7 @@ export class TripleStoreAsyncLiftPublisher
       // the failed-job lane.
       const timedOut = job as LiftJobBroadcast | LiftJobIncluded;
       if (!this.hasInconclusiveRecoveryTimedOut(timedOut)) return false;
-      await this.commitFailure(timedOut, scope, this.failKnowledgeAssetInconclusiveRecovery(timedOut), false);
+      await this.commitFailure(timedOut, scope, this.failKnowledgeAssetInconclusiveRecovery(timedOut));
       return true;
     }
 
@@ -1743,7 +1743,7 @@ export class TripleStoreAsyncLiftPublisher
       return true;
     }
     if (this.hasInconclusiveRecoveryTimedOut(recoverable)) {
-      await this.commitFailure(recoverable, scope, this.failInconclusiveRecovery(recoverable), false);
+      await this.commitFailure(recoverable, scope, this.failInconclusiveRecovery(recoverable));
       return true;
     }
     return false;
@@ -1860,7 +1860,7 @@ export class TripleStoreAsyncLiftPublisher
     if (outcome === 'unsupported') {
       // A chain resolver without the named-lifecycle finalizer cannot safely claim local recovery.
       // Preserve the explicit terminal diagnosis rather than silently marking the job finalized.
-      await this.commitFailure(recoverable, scope, this.failKnowledgeAssetInconclusiveRecovery(recoverable), false);
+      await this.commitFailure(recoverable, scope, this.failKnowledgeAssetInconclusiveRecovery(recoverable));
       return true;
     }
 
@@ -2161,10 +2161,9 @@ export class TripleStoreAsyncLiftPublisher
     current: LiftJob,
     scope: LiftJobTransitionScope,
     failure: LiftJobFailureDecision,
-    scheduleRetry = true,
   ): Promise<LiftJob> {
     const next = this.buildTransitionJob(current, 'failed', { failure: failure.metadata });
-    const failed = scheduleRetry ? this.scheduleRetryIfEligible(next) : next;
+    const failed = this.scheduleRetryIfEligible(next);
     this.assertJobMatchesStatus(failed);
     return await scope.commit(failed, 'failed', failure.detail);
   }
