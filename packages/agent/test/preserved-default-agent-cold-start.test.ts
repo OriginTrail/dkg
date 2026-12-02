@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import * as fs from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -10,9 +11,15 @@ import {
   revokeCustodialWorkspaceEncryptionKey,
 } from '../src/index.js';
 
+vi.mock('node:fs/promises', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return { ...actual, writeFile: vi.fn(actual.writeFile) };
+});
+
 const dirs: string[] = [];
 const agents: DKGAgent[] = [];
 afterEach(async () => {
+  vi.restoreAllMocks();
   await Promise.all(agents.splice(0).map(agent => agent.store.close()));
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
@@ -310,6 +317,7 @@ describe('cold default-agent registration with an existing keystore', () => {
       dirs.push(dir);
       const wallet = ethers.Wallet.createRandom();
       const original = agentFromPrivateKey(wallet.privateKey, 'owner');
+      if (defect === 'partial revocation' || defect === 'forged revocation') appendCustodialWorkspaceEncryptionKey(original);
       const entry: any = { authToken: original.authToken, privateKey: wallet.privateKey,
         workspaceEncryptionKeys: structuredClone(original.workspaceEncryptionKeys) };
       if (defect === 'empty token') entry.authToken = ' ';
@@ -380,11 +388,61 @@ describe('cold default-agent registration with an existing keystore', () => {
     dirs.push(dir);
     const agent = await coldAgent(ethers.Wallet.createRandom().privateKey, dir);
     const persist = vi.spyOn(agent, 'persistAgentToStore');
-    vi.spyOn(agent, 'saveToKeystore').mockRejectedValueOnce(new Error('disk write failed'));
+    vi.spyOn(fs, 'writeFile').mockRejectedValueOnce(new Error('disk write failed'));
     await expect(agent.autoRegisterDefaultAgent()).rejects.toThrow('disk write failed');
     expect(persist).not.toHaveBeenCalled();
     expect((agent as any).localAgents.size).toBe(0);
     expect((agent as any).agentTokenIndex.size).toBe(0);
+  });
+
+  it.each(['register', 'rotate', 'revoke'] as const)('%s refuses invalid or unwritable storage before changing RDF or active credentials', async operation => {
+    const dir = await mkdtemp(join(tmpdir(), 'dkg-credential-mutation-'));
+    dirs.push(dir);
+    const agent = await coldAgent(ethers.Wallet.createRandom().privateKey, dir);
+    const original = operation === 'register' ? undefined : await agent.registerAgent('writer');
+    if (operation === 'revoke') await agent.rotateWorkspaceEncryptionKey(original!.agentAddress);
+    const path = join(dir, 'agent-keystore.json');
+    const saved = original ? await readFile(path, 'utf8') : '{}';
+    const memory = JSON.stringify([...(agent as any).localAgents]);
+    const tokenIndex = JSON.stringify([...(agent as any).agentTokenIndex]);
+    const persist = vi.spyOn(agent, 'persistAgentToStore');
+    const publish = vi.spyOn(agent, 'publishProfileAfterKeyChange');
+    const mutate = () => operation === 'register' ? agent.registerAgent('writer')
+      : operation === 'rotate' ? agent.rotateWorkspaceEncryptionKey(original!.agentAddress, { retireOld: true })
+      : agent.revokeWorkspaceEncryptionKey(original!.agentAddress, original!.workspaceEncryptionKeys[0].encryptionKeyId);
+    await writeFile(path, '{damaged');
+    await expect(mutate()).rejects.toThrow('keystore: syntax failure');
+    expect(JSON.stringify([...(agent as any).localAgents])).toBe(memory);
+    expect(JSON.stringify([...(agent as any).agentTokenIndex])).toBe(tokenIndex);
+    expect(await readFile(path, 'utf8')).toBe('{damaged');
+    expect(persist).not.toHaveBeenCalled();
+    expect(publish).not.toHaveBeenCalled();
+
+    await writeFile(path, saved);
+    const write = vi.spyOn(fs, 'writeFile').mockRejectedValueOnce(new Error('disk full'));
+    await expect(mutate()).rejects.toThrow('disk full');
+    write.mockRestore();
+    expect(JSON.stringify([...(agent as any).localAgents])).toBe(memory);
+    expect(JSON.stringify([...(agent as any).agentTokenIndex])).toBe(tokenIndex);
+    expect(await readFile(path, 'utf8')).toBe(saved);
+    expect(persist).not.toHaveBeenCalled();
+    expect(publish).not.toHaveBeenCalled();
+    await expect(mutate()).resolves.toBeDefined();
+    expect(persist).toHaveBeenCalledOnce();
+  });
+
+  it('keeps names unique across overlapping persistent registrations and preserves concurrent rotations', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dkg-concurrent-credential-'));
+    dirs.push(dir);
+    const agent = await coldAgent(ethers.Wallet.createRandom().privateKey, dir);
+    const registrations = await Promise.allSettled([agent.registerAgent('writer'), agent.registerAgent('writer')]);
+    expect(registrations.filter(r => r.status === 'fulfilled')).toHaveLength(1);
+    expect(registrations.filter(r => r.status === 'rejected')).toHaveLength(1);
+    const record = [...(agent as any).localAgents.values()][0] as any;
+    await Promise.all([agent.rotateWorkspaceEncryptionKey(record.agentAddress), agent.rotateWorkspaceEncryptionKey(record.agentAddress)]);
+    expect(record.workspaceEncryptionKeys).toHaveLength(3);
+    const saved = JSON.parse(await readFile(join(dir, 'agent-keystore.json'), 'utf8'));
+    expect(saved[record.agentAddress.toLowerCase()].workspaceEncryptionKeys).toEqual(record.workspaceEncryptionKeys);
   });
 
   it('still creates an agent on genuinely fresh first boot', async () => {

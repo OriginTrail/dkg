@@ -27,7 +27,7 @@ import {
   workspaceAgentEncryptionKeyId,
 } from '@origintrail-official/dkg-core';
 import { agentKeyWallet } from './author-signer.js';
-import { readAgentKeystoreFile, keystoreEntries, AgentKeystoreReadError } from './agent-keystore-file.js';
+import { readAgentKeystoreFile, AgentKeystoreReadError } from './agent-keystore-file.js';
 
 /**
  * One workspace X25519 encryption key registered to a DKG agent.
@@ -120,7 +120,7 @@ export function agentKeystorePath(dataDir: string): string {
 
 /** Missing files are empty; unreadable or malformed preserved files fail closed. */
 export async function readAgentKeystore(path: string): Promise<Record<string, KeystoreEntry>> {
-  return keystoreEntries(await readAgentKeystoreFile(path));
+  return readAgentKeystoreFile(path);
 }
 
 /**
@@ -172,6 +172,14 @@ export function writeKeystoreEntry(path: string, address: string, entry: Keystor
     await writeFile(path, JSON.stringify(existing, null, 2), { mode: 0o600 });
     await chmod(path, 0o600);
   });
+}
+
+const credentialMutations = new WeakMap<object, Map<string, Promise<void>>>();
+/** Serialize preparation through activation, independently of the short file-write lock. */
+export function withAgentCredentialMutation<T>(owner: object, mutate: () => Promise<T>): Promise<T> {
+  let locks = credentialMutations.get(owner);
+  if (!locks) { locks = new Map(); credentialMutations.set(owner, locks); }
+  return withKeyedLocks(locks, ['credentials'], mutate);
 }
 
 /** Persist the complete record through the same strict file parser used by recovery. */

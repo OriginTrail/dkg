@@ -5,7 +5,7 @@
  * the next one. The file system is replaced so that a read can be held open.
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { readAgentKeystore, writeKeystoreEntry } from '../src/agent-keystore.js';
+import { readAgentKeystore, writeKeystoreEntry, generateCustodialAgent } from '../src/agent-keystore.js';
 
 const disk = vi.hoisted(() => ({
   files: new Map<string, string>(),
@@ -112,6 +112,27 @@ describe('keystore writes', () => {
     await writeKeystoreEntry(path, '0xa1', { authToken: 'updated' });
     expect(entriesOf(path)).toEqual({ '0xa1': { authToken: 'updated' }, '0xb1': { authToken: 'other' } });
   });
+
+  it.each(['version', 'enrollmentId', 'agentAddress', 'targetPeerId', 'encryptionKeyAlgorithm', 'encryptionKeyId', 'publicEncryptionKey', 'expiresAt'])(
+    'rejects a custody enrollment without %s at the parser boundary', async field => {
+      const key = generateCustodialAgent('fixture').workspaceEncryptionKeys[0];
+      const enrollment: Record<string, unknown> = {
+        version: 1, enrollmentId: 'id', agentAddress: 'address', targetPeerId: 'peer',
+        encryptionKeyAlgorithm: 'X25519', encryptionKeyId: key.encryptionKeyId,
+        publicEncryptionKey: key.publicEncryptionKey, expiresAt: Date.now(),
+      };
+      const entry = { workspaceEncryptionKeys: [{ ...key, custodyAuthorization: { enrollment, custodyProof: 'proof' } }] };
+      const path = '/keystores/enrollment.json';
+      disk.files.set(path, JSON.stringify({ '0xa1': entry }));
+      await expect(readAgentKeystore(path)).resolves.toHaveProperty('0xa1');
+      delete enrollment[field];
+      const invalid = JSON.stringify({ '0xa1': entry });
+      disk.files.set(path, invalid);
+      await expect(readAgentKeystore(path)).rejects.toMatchObject({ reason: 'shape' });
+      await expect(writeKeystoreEntry(path, '0xa2', {})).rejects.toMatchObject({ reason: 'shape' });
+      expect(disk.files.get(path)).toBe(invalid);
+    },
+  );
 
   it('lets the next write to a file run after one fails', async () => {
     disk.failingWrites.add('/keystores/a.json');

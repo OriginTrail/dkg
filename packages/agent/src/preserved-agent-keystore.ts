@@ -3,7 +3,7 @@ import { ethers } from 'ethers';
 import { agentKeyWallet } from './author-signer.js';
 import {
   computeWorkspaceAgentEncryptionKeyRevocationPayload, decodeWorkspaceEncryptionKey,
-  encodeWorkspaceEncryptionKey, generateWorkspaceRecipientEncryptionKey, workspaceAgentEncryptionKeyId,
+  encodeWorkspaceEncryptionKey, deriveWorkspaceEncryptionPublicKey, workspaceAgentEncryptionKeyId,
 } from '@origintrail-official/dkg-core';
 import {
   createCustodialAgentRecord, ensureWorkspaceEncryptionKey, migrateLegacyWorkspaceEncryptionFields,
@@ -74,11 +74,8 @@ export function agentFromPreservedKeystore(
       if (key.privateEncryptionKey !== undefined) {
         if (typeof key.privateEncryptionKey !== 'string') throw invalid();
         const privateBytes = decodeWorkspaceEncryptionKey(key.privateEncryptionKey);
-        const derived = generateWorkspaceRecipientEncryptionKey(
-          `did:dkg:agent:${record.agentAddress}`, key.encryptionKeyId,
-          () => privateBytes,
-        );
-        if (encodeWorkspaceEncryptionKey(derived.publicKeyBytes!) !== key.publicEncryptionKey) throw invalid();
+        const publicKeyBytes = deriveWorkspaceEncryptionPublicKey(privateBytes);
+        if (encodeWorkspaceEncryptionKey(publicKeyBytes) !== key.publicEncryptionKey) throw invalid();
         if (!key.revokedAt) activePrivateKeys++;
       }
     }

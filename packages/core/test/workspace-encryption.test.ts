@@ -13,6 +13,7 @@ import {
   encodeWorkspaceEncryptionKey,
   encryptWorkspacePayload,
   generateWorkspaceRecipientEncryptionKey,
+  deriveWorkspaceEncryptionPublicKey,
   type EncryptWorkspacePayloadInput,
   type WorkspaceRecipientEncryptionKey,
 } from '../src/index.js';
@@ -245,4 +246,12 @@ describe('workspace encrypted payload helpers', () => {
       /refusing to decode 0x-prefixed hex form/,
     );
   });
+});
+
+it('derives a stored X25519 public key and rejects incorrect private-key lengths', () => {
+  const key = recipientKey('recipient', 'key', 41);
+  expect(deriveWorkspaceEncryptionPublicKey(key.privateKeyBytes!)).toEqual(key.publicKeyBytes);
+  for (const size of [0, 31, 33]) {
+    expect(() => deriveWorkspaceEncryptionPublicKey(new Uint8Array(size))).toThrow();
+  }
 });
