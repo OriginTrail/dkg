@@ -14,7 +14,7 @@ const TEST_EXCLUSION_FILE = /\.(?:test|spec)\.[^/]+$/i;
 const EXCLUDED_TREE = /(^|\/)(?:node_modules|dist|build|out|generated|coverage|\.nyc_output|\.turbo)(?:\/|$)/;
 const D1_ARCHIVE_TREE = /(^|\/)(?:test|tests)\/archive(?:\/|$)/;
 const DIRECT_BASES = new Set(['describe', 'it', 'suite', 'test']);
-const DIRECT_MEMBERS = new Set(['skip', 'todo', 'skipIf', 'runIf']);
+const DIRECT_MEMBERS = new Set(['skip', 'todo', 'skipIf', 'runIf', 'fixme']);
 const CONDITIONAL_MEMBERS = new Set(['skipIf', 'runIf']);
 const FOCUSED_ALIASES = new Set(['fit', 'fdescribe', 'ftest']);
 const LEGACY_ALIASES = new Set(['xdescribe', 'xit', 'xtest']);
@@ -214,8 +214,28 @@ function resolvedExclusionEntries(element, sourceFile, arrayInitializer) {
 }
 
 function isTestTargetingExclusion(value) {
-  const candidate = value.replaceAll('\\', '/');
-  return TEST_EXCLUSION_PATH.test(candidate) || TEST_EXCLUSION_FILE.test(candidate);
+  const pending = [value.replaceAll('\\', '/')];
+  // Inspect brace alternatives without materializing their Cartesian product.
+  // Complex/range patterns remain explicit debt instead of silently bypassing
+  // the gate or allowing a configuration to exhaust the scanner's resources.
+  let inspected = 0;
+  while (pending.length > 0) {
+    if (++inspected > 128) return true;
+    const candidate = pending.pop();
+    if (TEST_EXCLUSION_PATH.test(candidate) || TEST_EXCLUSION_FILE.test(candidate)) return true;
+    const brace = /\{([^{}]*)\}/.exec(candidate);
+    if (!brace) continue;
+    const alternatives = brace[1].split(',');
+    if (alternatives.length === 1) {
+      if (brace[1].includes('..')) return true;
+      continue;
+    }
+    if (pending.length + alternatives.length > 128) return true;
+    for (const alternative of alternatives) {
+      pending.push(candidate.slice(0, brace.index) + alternative + candidate.slice(brace.index + brace[0].length));
+    }
+  }
+  return false;
 }
 
 function sourceComments(source, sourceFile) {
@@ -288,7 +308,7 @@ export function isScannableFile(filePath) {
   return isD1ScannableFile(filePath) || isD2ScannableFile(filePath);
 }
 
-export function analyzeTestSource(source, filePath, { now = new Date(), d1 = isD1ScannableFile(filePath), d2 = isD2ScannableFile(filePath), applyWaivers = true } = {}) {
+export function analyzeTestSource(source, filePath, { now = new Date(), d1 = isD1ScannableFile(filePath), d2 = isD2ScannableFile(filePath), applyWaivers = true, resolveTestImport } = {}) {
   const sourceFile = ts.createSourceFile(
     filePath,
     source,
@@ -307,15 +327,18 @@ export function analyzeTestSource(source, filePath, { now = new Date(), d1 = isD
       if (bindings && ts.isNamespaceImport(bindings)) importedNames.add(bindings.name.text);
       if (bindings && ts.isNamedImports(bindings)) for (const item of bindings.elements) importedNames.add(item.name.text);
     }
-    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier) ||
-      !['vitest', '@playwright/test', 'node:test', 'bun:test'].includes(statement.moduleSpecifier.text)) continue;
+    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
+    const framework = ['vitest', '@playwright/test', 'node:test', 'bun:test'].includes(statement.moduleSpecifier.text);
     const clause = statement.importClause;
     if (clause?.name && statement.moduleSpecifier.text === 'node:test') imports.set(clause.name.text, 'test');
     const bindings = clause?.namedBindings;
-    if (bindings && ts.isNamespaceImport(bindings)) namespaces.add(bindings.name.text);
+    if (framework && bindings && ts.isNamespaceImport(bindings)) namespaces.add(bindings.name.text);
     if (bindings && ts.isNamedImports(bindings)) for (const item of bindings.elements) {
       const original = item.propertyName?.text ?? item.name.text;
-      if (DIRECT_BASES.has(original) || LEGACY_ALIASES.has(original) || FOCUSED_ALIASES.has(original)) imports.set(item.name.text, original);
+      if (DIRECT_BASES.has(original) || LEGACY_ALIASES.has(original) || FOCUSED_ALIASES.has(original)) {
+        const base = framework ? original : resolveTestImport?.(statement.moduleSpecifier.text, original, normalizedPath(filePath));
+        if (base) imports.set(item.name.text, base);
+      }
     }
   }
   const member = (node) => ts.isPropertyAccessExpression(node) ? node.name.text
@@ -339,7 +362,8 @@ export function analyzeTestSource(source, filePath, { now = new Date(), d1 = isD
     if (ts.isCallExpression(node)) return testBase(node.expression, seen);
     if (member(node)) {
       if (ts.isIdentifier(node.expression) && namespaces.has(node.expression.text) && !shadowed(node.expression) && (DIRECT_BASES.has(member(node)) || LEGACY_ALIASES.has(member(node)) || FOCUSED_ALIASES.has(member(node)))) return member(node);
-      if (['concurrent', 'sequential', 'each', 'only', 'skip', 'todo', 'skipIf', 'runIf'].includes(member(node))) return testBase(node.expression, seen);
+      if (member(node) === 'describe' && testBase(node.expression, seen) === 'test') return 'describe';
+      if (['concurrent', 'sequential', 'each', 'only'].includes(member(node)) || DIRECT_MEMBERS.has(member(node))) return testBase(node.expression, seen);
     }
     return undefined;
   };

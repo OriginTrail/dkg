@@ -1,10 +1,17 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { analyzeTestSource, analyzeD1Source, analyzeD2Source, isD1ScannableFile, isD2ScannableFile, isScannableFile } from './disabled-test-scanner.mjs';
+import { analyzeTestSource, isScannableFile } from './disabled-test-scanner.mjs';
+import { createTestFixtureImportResolver } from './test-fixture-imports.mjs';
 
 export function auditTestFiles(filePaths, options) {
+  const resolveTestImport = createTestFixtureImportResolver((file) => {
+    try { return readFileSync(file, 'utf8'); } catch (error) {
+      if (error.code === 'ENOENT' || error.code === 'ENOTDIR' || error.code === 'EISDIR') return undefined;
+      throw error;
+    }
+  });
   return filePaths.filter(isScannableFile).map((filePath) => ({
-    filePath, ...analyzeTestSource(readFileSync(filePath, 'utf8'), filePath, options),
+    filePath, ...analyzeTestSource(readFileSync(filePath, 'utf8'), filePath, { resolveTestImport, ...options }),
   }));
 }
 
@@ -61,25 +68,27 @@ function changedEntries(baseRevision, headRevision, cwd) {
   return entries;
 }
 
-function findingsAt(revision, filePath, cwd) {
+function findingsAt(revision, filePath, cwd, resolveTestImport) {
   if (!filePath) return [];
   const source = git(['show', `${revision}:${filePath}`], cwd);
-  return [
-    ...(isD1ScannableFile(filePath) ? analyzeD1Source(source, filePath) : []),
-    ...(isD2ScannableFile(filePath) ? analyzeD2Source(source, filePath) : []),
-  ];
+  return analyzeTestSource(source, filePath, { resolveTestImport }).disabled;
 }
 
 export function computeDiffFindings(baseRevision, headRevision, cwd = process.cwd()) {
   const entries = changedEntries(baseRevision, headRevision, cwd);
+  const resolver = (revision) => createTestFixtureImportResolver((file) => {
+    try { return git(['show', `${revision}:${file}`], cwd); } catch { return undefined; }
+  });
+  const baseImports = resolver(baseRevision);
+  const headImports = resolver(headRevision);
   const baseline = new Map();
   for (const entry of entries) {
-    for (const finding of findingsAt(baseRevision, entry.basePath, cwd)) {
+    for (const finding of findingsAt(baseRevision, entry.basePath, cwd, baseImports)) {
       baseline.set(finding.fingerprint, (baseline.get(finding.fingerprint) ?? 0) + 1);
     }
   }
 
-  const results = entries.flatMap((entry) => findingsAt(headRevision, entry.headPath, cwd))
+  const results = entries.flatMap((entry) => findingsAt(headRevision, entry.headPath, cwd, headImports))
     .map((finding) => {
       const remaining = baseline.get(finding.fingerprint) ?? 0;
       if (remaining === 0) return { ...finding, verdict: 'new' };
