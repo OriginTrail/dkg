@@ -147,6 +147,52 @@ describe('Sender Key receive acceptance', () => {
     return { promise, resolve };
   }
 
+  it.each([
+    ['context', 'does not match envelope'],
+    ['epoch', 'No local Sender Key state'],
+    ['membership', 'membership hash mismatch'],
+    ['address', 'invalid address'],
+  ] as const)('rejects invalid %s before application or persistent state mutation', async (mode, reason) => {
+    const f = await fixture();
+    const message = await f.message(0);
+    if (mode === 'context') message.contextGraphId = 'other-context';
+    if (mode === 'epoch') message.epochId = 'unknown-epoch';
+    if (mode === 'membership') message.membershipHash = 'sha256:other-members';
+    if (mode === 'address') message.senderAgentAddress = 'not-an-address';
+    const before = await readFile(f.statePath, 'utf8');
+    const state = f.state();
+    const apply = vi.fn(accepted);
+    await expect(f.agent.receiveWorkspacePayloadWithSenderKey(message, CG, CTX, apply)).rejects.toThrow(reason);
+    expect(apply).not.toHaveBeenCalled();
+    expect(f.state()).toBe(state);
+    expect(f.state().nextMessageIndex).toBe(0);
+    expect(f.state().skippedChainKeys.size).toBe(0);
+    expect(await readFile(f.statePath, 'utf8')).toBe(before);
+    // Failure releases the keyed owner; a valid retry still applies and persists.
+    await f.agent.receiveWorkspacePayloadWithSenderKey(await f.message(0), CG, CTX, apply);
+    expect(apply).toHaveBeenCalledTimes(1);
+    f.reload();
+    await expect(f.agent.receiveWorkspacePayloadWithSenderKey(await f.message(0), CG, CTX, accepted)).rejects.toThrow('replay rejected');
+  });
+
+  it('rejects a stale persistence candidate without overwriting accepted replay protection', async () => {
+    const f = await fixture();
+    const previous = f.state();
+    await f.agent.receiveWorkspacePayloadWithSenderKey(await f.message(0), CG, CTX, accepted);
+    const before = await readFile(f.statePath, 'utf8');
+    const current = f.state();
+    await expect(f.agent.saveSwmSenderKeyState({
+      key: swmReceiverStateKey(CG, undefined, f.wallet.address, 'epoch-retry'),
+      previous, next: { ...previous, skippedChainKeys: new Map(previous.skippedChainKeys) },
+    })).rejects.toThrow('Sender Key receive state changed before acceptance');
+    expect(f.state()).toBe(current);
+    expect(await readFile(f.statePath, 'utf8')).toBe(before);
+    await f.agent.receiveWorkspacePayloadWithSenderKey(await f.message(1), CG, CTX, accepted);
+    f.reload();
+    await expect(f.agent.receiveWorkspacePayloadWithSenderKey(await f.message(0), CG, CTX, accepted)).rejects.toThrow('replay rejected');
+    expect(f.state().nextMessageIndex).toBe(2);
+  });
+
   it('serializes a valid package installation behind payload application and persistence', async () => {
     const f = await fixture();
     const recipient = ethers.Wallet.createRandom();
