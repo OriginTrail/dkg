@@ -9,6 +9,7 @@ import {
   contextGraphMetaUri, encodeGossipEnvelope, encodeSwmSenderKeyMessage,
   encryptSwmSenderKeyMessage, generateEd25519Keypair, ratchetSwmSenderChainKey,
   GOSSIP_ENVELOPE_VERSION, GOSSIP_TYPE_WORKSPACE_PUBLISH,
+  computeSwmSenderKeyPackageAAD, encryptSwmSenderKeyPackage, generateWorkspaceRecipientEncryptionKey,
   type SwmSenderKeyMessageMsg,
 } from '@origintrail-official/dkg-core';
 import { SharedMemoryHandler } from '@origintrail-official/dkg-publisher';
@@ -16,6 +17,7 @@ import { encodeRootlessWorkspaceRequest, rootlessSharedMemoryGraphFromWire } fro
 import { DKGAgent } from '../src/index.js';
 import { swmReceiverStateKey } from '../src/dkg-agent-swm-state.js';
 import type { LocalSwmSenderKeyReceiveState } from '../src/dkg-agent-types.js';
+import * as receiveOwnership from '../src/internal/swm-sender-key-receive.js';
 
 const CG = 'sender-key-retry';
 const PEER = '12D3KooWSenderKeyReceiveRetry';
@@ -92,7 +94,7 @@ describe('Sender Key receive acceptance', () => {
     };
     const handler = new SharedMemoryHandler(agent.store, new TypedEventBus(), handlerOptions);
     return {
-      agent, message, wire, handler, payload, handlerOptions,
+      agent, message, wire, handler, payload, handlerOptions, wallet, signing,
       refuse: (value: boolean) => { refuseWrite = value; },
       state: () => internals.swmSenderKeyReceiveStates.get(key)!,
       statePath: agent.swmSenderKeyStatePath()!,
@@ -144,6 +146,67 @@ describe('Sender Key receive acceptance', () => {
     const promise = new Promise<void>(done => { resolve = done; });
     return { promise, resolve };
   }
+
+  it('serializes a valid package installation behind payload application and persistence', async () => {
+    const f = await fixture();
+    const recipient = ethers.Wallet.createRandom();
+    const recipientKey = generateWorkspaceRecipientEncryptionKey(`did:dkg:agent:${recipient.address}`, 'recipient-key');
+    vi.spyOn(f.agent, 'hasLocalAgent').mockReturnValue(true);
+    vi.spyOn(f.agent, 'getLocalWorkspaceRecipientPrivateKeys').mockReturnValue([recipientKey]);
+    vi.spyOn(f.agent, 'resolveContextGraphAgentGateAuthority').mockResolvedValue({
+      kind: 'available', agentAddresses: [f.wallet.address, recipient.address],
+    });
+    vi.spyOn(f.agent, 'resolveSwmAllowedPeersForCurrentAuthority').mockResolvedValue(null);
+    const pkg = await encryptSwmSenderKeyPackage({
+      contextGraphId: CG, senderAgentAddress: f.wallet.address, epochId: 'epoch-retry',
+      membershipHash: 'sha256:retry-members', recipientAgentAddress: recipient.address,
+      recipientKeyId: recipientKey.recipientKeyId, createdAtMs: Date.now(), initialMessageIndex: 1,
+      chainKey: ratchetSwmSenderChainKey(f.state().chainKey), senderSigningPublicKey: f.signing.publicKey,
+      recipientPublicKey: recipientKey.publicKeyBytes!,
+    });
+    pkg.signature = ethers.getBytes(await f.wallet.signMessage(computeSwmSenderKeyPackageAAD(pkg)));
+    const entered = deferred(), release = deferred(), packageQueued = deferred();
+    const order: string[] = [];
+    const save = f.agent.saveSwmSenderKeyState.bind(f.agent);
+    vi.spyOn(f.agent, 'saveSwmSenderKeyState').mockImplementation(async (...args) => {
+      await save(...args);
+      order.push(args[0] ? 'payload persisted' : 'package persisted');
+    });
+    const message = await f.message(0);
+    const receive = f.agent.receiveWorkspacePayloadWithSenderKey(message, CG, CTX, async () => {
+      entered.resolve(); await release.promise; order.push('payload applied'); return { applied: true };
+    });
+    await entered.promise;
+    // Observe entry to the real lock without replacing its ownership or queue.
+    const lock = receiveOwnership.withSwmSenderKeyReceiveLock;
+    vi.spyOn(receiveOwnership, 'withSwmSenderKeyReceiveLock').mockImplementation((...args) => {
+      const pending = lock(...args); packageQueued.resolve(); return pending;
+    });
+    const before = await readFile(f.statePath, 'utf8');
+    const install = f.agent.acceptSwmSenderKeyPackage(pkg, PEER, CTX);
+    try {
+      await Promise.race([
+        packageQueued.promise,
+        install.then(() => { throw new Error('package replaced receive state before ownership released'); }),
+      ]);
+      expect(order).toEqual([]);
+      expect(f.state().nextMessageIndex).toBe(0);
+      expect(await readFile(f.statePath, 'utf8')).toBe(before);
+    } finally {
+      release.resolve();
+      await Promise.all([receive, install]);
+    }
+    expect(order).toEqual(['payload applied', 'payload persisted', 'package persisted']);
+    f.reload();
+    await expect(f.agent.receiveWorkspacePayloadWithSenderKey(message, CG, CTX, accepted)).rejects.toThrow('replay rejected');
+    expect(f.state().nextMessageIndex).toBe(1);
+    expect([...f.state().chainKey]).toEqual([...ratchetSwmSenderChainKey(new Uint8Array(32).fill(37))]);
+    await expect(f.agent.receiveWorkspacePayloadWithSenderKey(await f.message(1), CG, CTX, accepted))
+      .resolves.toMatchObject({ applied: true });
+    f.reload();
+    await expect(f.agent.receiveWorkspacePayloadWithSenderKey(await f.message(1), CG, CTX, accepted)).rejects.toThrow('replay rejected');
+    expect(f.state().nextMessageIndex).toBe(2);
+  });
 
   it.each([0, 4])('invalid authentication at index %i cannot consume or derive live keys', async index => {
     const f = await fixture();
