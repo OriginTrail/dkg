@@ -135,3 +135,54 @@ export function replaceCuratorMetaDefinitionSparql(
     }
   }`;
 }
+
+/**
+ * Replace only the curator-replicated portion of a CG's root `_meta` graph.
+ * `dkg:revokedAgent` is deliberately retained as a node-local tombstone.
+ */
+export function replaceCuratorMetaProjectionSparql(
+  contextGraphId: string,
+  metaGraph: string,
+  stagingGraph: string,
+): string {
+  const contextGraphUri = assertSafeIri(contextGraphDataGraphUri(contextGraphId));
+  const delegationPrefix = `did:dkg:agent-delegation:${contextGraphId}:`;
+  assertSafeIri(metaGraph);
+  assertSafeIri(stagingGraph);
+  // sparql-scan-allow: R4 -- exact CG root plus subjects selected by the three delegation predicates;
+  // no per-KA metadata walk. The INSERT side reads only this validated control snapshot's scratch graph.
+  return `DELETE {
+    GRAPH <${metaGraph}> { ?staleSubject ?stalePredicate ?staleObject . }
+  }
+  INSERT {
+    GRAPH <${metaGraph}> { ?freshSubject ?freshPredicate ?freshObject . }
+  }
+  WHERE {
+    {
+      GRAPH <${metaGraph}> {
+        {
+          <${contextGraphUri}> ?stalePredicate ?staleObject .
+          FILTER (?stalePredicate != <${DKG_ONTOLOGY.DKG_REVOKED_AGENT}>)
+          BIND (<${contextGraphUri}> AS ?staleSubject)
+        }
+        UNION
+        {
+          VALUES ?delegationPredicate {
+            <${DKG_ONTOLOGY.DKG_DELEGATION_AGENT}>
+            <${DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_PEER}>
+            <${DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_KEY}>
+          }
+          ?staleSubject ?delegationPredicate ?delegationValue ; ?stalePredicate ?staleObject .
+          FILTER (STRSTARTS(STR(?staleSubject), ${JSON.stringify(delegationPrefix)}))
+        }
+      }
+      FILTER NOT EXISTS {
+        GRAPH <${stagingGraph}> { ?staleSubject ?stalePredicate ?staleObject . }
+      }
+    }
+    UNION
+    {
+      GRAPH <${stagingGraph}> { ?freshSubject ?freshPredicate ?freshObject . }
+    }
+  }`;
+}
