@@ -267,6 +267,39 @@ describe('automatic join admission when the store is busy (#3366)', () => {
       `Automatic join admission for "${CONTEXT_GRAPH}" could not release its approval reservation: ledger unavailable`);
   });
 
+  it.each(['prepare', 'repair-record-false', 'repair-record-error'] as const)(
+    'releases exactly once when preparation ends at %s', async step => {
+      const run = harness([ok], step === 'prepare' ? {
+        prepareJoinRequestApproval: async () => { throw new Error('preparation failed'); },
+      } : {});
+      if (step === 'repair-record-false') run.policyStore.markAutomaticApprovalRepairPending.mockResolvedValueOnce(false);
+      if (step === 'repair-record-error') run.policyStore.markAutomaticApprovalRepairPending.mockRejectedValueOnce(new Error('ledger unavailable'));
+      await expect(run.process()).resolves.toMatchObject({ status: 'pending', autoApproved: false });
+      expect(run.policyStore.releaseAutomaticApproval).toHaveBeenCalledTimes(1);
+      expect(run.pendingAudit()).toHaveLength(1);
+      expect(run.host.commitPreparedJoinRequestApproval).not.toHaveBeenCalled();
+      expect(run.host.markRetryableAdmission).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['membership', 'audit', 'profile', 'notice'] as const)(
+    'retains the repair reservation after a %s commit failure', async step => {
+      const fail = () => { throw new Error('commit interrupted'); };
+      const run = harness([ok], {
+        ...(step === 'membership' ? { commitPreparedJoinRequestApproval: async () => fail() } : {}),
+        ...(step === 'profile' ? { publishApprovalAuthorityProfile: async () => fail() } : {}),
+        ...(step === 'notice' ? { notifyJoinApproval: fail } : {}),
+      });
+      if (step === 'audit') run.policyStore.commitAutomaticApproval.mockResolvedValueOnce(false);
+      await expect(run.process()).rejects.toMatchObject({ name: 'RetryableJoinAdmissionError' });
+      expect(run.policyStore.markAutomaticApprovalRepairPending).toHaveBeenCalledTimes(1);
+      expect(run.policyStore.releaseAutomaticApproval).not.toHaveBeenCalled();
+      expect(run.host.markRetryableAdmission).toHaveBeenCalledWith(CONTEXT_GRAPH, run.signed, POLICY.updatedAt);
+      expect(run.pendingAudit()).toEqual([]);
+      expect(run.host.emitPendingJoinRequest).not.toHaveBeenCalled();
+    },
+  );
+
   it('logs no warning for a request a manual policy keeps pending', async () => {
     const { policyStore, process, log, pendingAudit } = harness([ok]);
     policyStore.load.mockResolvedValue({ ...POLICY, mode: 'manual' });

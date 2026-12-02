@@ -129,6 +129,44 @@ describe('POST /api/knowledge-assets/:name/vm/publish — a briefly unavailable 
     expect(event).not.toHaveProperty('causeSite');
   });
 
+  it.each([42, { endpoint: 'https://rpc.internal.example/secret' }, null, undefined])(
+    'accepts a serialized marker with a non-string message (%j)', async message => {
+      const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+      await startWithPublishFailure({
+        code: 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE', reason: 'chain-access-policy-timeout',
+        message, site: { privateDiagnostic: 'do not serialize' },
+      });
+      const res = await postPublish();
+      expect(res).toEqual({ status: 503, retryAfter: '1', body: {
+        code: 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE',
+        error: 'Context graph authority is temporarily unavailable', retryable: true,
+      } });
+      const [event] = daemonEvents(stderr).filter(logged => logged.event === 'knowledge_asset_publish_authority_unavailable');
+      expect(event).not.toHaveProperty('causeSite');
+    },
+  );
+
+  it('ignores unreadable optional diagnostics on an otherwise valid authority marker', async () => {
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const marker = { code: 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE', reason: 'chain-access-policy-timeout' };
+    for (const field of ['message', 'site']) Object.defineProperty(marker, field, {
+      get() { throw new Error('unreadable diagnostic'); },
+    });
+    await startWithPublishFailure(marker);
+    const res = await postPublish();
+    expect(res.status).toBe(503);
+    expect(res.body).toEqual({ code: marker.code, error: 'Context graph authority is temporarily unavailable', retryable: true });
+  });
+
+  it('uses the typed authority reason even when its text resembles a publish precondition', async () => {
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    await startWithPublishFailure({ code: 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE',
+      reason: 'chain-access-policy-timeout', message: 'Authority is not finalized yet', site: 'revision-moved' });
+    const res = await postPublish();
+    expect(res.status).toBe(503);
+    expect(res.body).toMatchObject({ code: 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE', retryable: true });
+  });
+
   it('keeps an authority failure that needs a change a server error', async () => {
     await startWithPublishFailure(createContextGraphAuthorityError(
       `Context graph "${CG_ID}" participant authority is invalid`,
