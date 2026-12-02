@@ -47,6 +47,7 @@ import { ethers } from 'ethers';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { DKGAgent } from '../src/index.js';
+import { AgentWorkLifetime } from '../src/agent-work-lifetime.js';
 import { toSyncTransportFailureError } from '../src/sync/error-tags.js';
 import { ContextGraphRegistryMethods } from '../src/dkg-agent-cg-registry.js';
 import { Rfc64MetaBootstrapMethods } from '../src/dkg-agent-rfc64-meta-bootstrap.js';
@@ -236,6 +237,7 @@ function memberNode(peers: ReadonlyMap<string, PeerNode>, options: MemberOptions
   const log = { warn: vi.fn(), info: vi.fn(), debug: vi.fn() };
   const owner = 'owner' in options ? options.owner : OWNER_PEER_ID;
   const surface = {
+    workLifetime: new AgentWorkLifetime(),
     store,
     log,
     peerId: MEMBER_PEER_ID,
