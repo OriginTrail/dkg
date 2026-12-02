@@ -42,7 +42,7 @@ import { parseRegisterPcaAgentResult, type RegisterPcaAgentResult } from './pca-
 import { CPU_PROFILE_PATH, cpuProfileRequestTimeoutMs, type CpuProfileResult } from './cpu-profile-wire.js';
 import { DaemonOutcomeUnknownError } from './daemon-outcome-unknown-error.js';
 import { longRequestDispatcher } from './daemon/local-agent-channel-fetch.js';
-import { READ_GRAPHS_PATH, READ_GRAPHS_REQUEST_TIMEOUT_MS, readGraphsStatusPath, type ReadGraphsAction, type ReadGraphsRequest } from './read-graphs-wire.js';
+import { READ_GRAPHS_PATH, READ_GRAPHS_REQUEST_TIMEOUT_MS, readGraphsStatusPath, type ReadGraphsAction, type ReadGraphsRequest, type ReadGraphsAnswer } from './read-graphs-wire.js';
 import {
   serializeStatusQuery,
   type StatusQueryOptions,
@@ -2400,10 +2400,14 @@ export class ApiClient {
    * Node-admin token only: the node's read graphs (`dkg store read-graphs`).
    * `status` lists them; `check`, `rebuild` and `drop` act on them.
    */
-  async readGraphs<T>(action: ReadGraphsAction, request: ReadGraphsRequest = {}): Promise<T> {
-    if (action === 'status') return this.get<T>(readGraphsStatusPath(request));
+  readGraphs(action: 'status', request?: ReadGraphsRequest<'status'>): Promise<ReadGraphsAnswer<'status'>>;
+  readGraphs(action: 'check', request?: ReadGraphsRequest<'check'>): Promise<ReadGraphsAnswer<'check'>>;
+  readGraphs(action: 'rebuild', request?: ReadGraphsRequest<'rebuild'>): Promise<ReadGraphsAnswer<'rebuild'>>;
+  readGraphs(action: 'drop', request?: ReadGraphsRequest<'drop'>): Promise<ReadGraphsAnswer<'drop'>>;
+  async readGraphs(action: ReadGraphsAction, request: ReadGraphsRequest = {}): Promise<ReadGraphsAnswer> {
+    if (action === 'status') return this.get<ReadGraphsAnswer<'status'>>(readGraphsStatusPath(request));
     const timeoutMs = READ_GRAPHS_REQUEST_TIMEOUT_MS;
-    return this.post<T>(`${READ_GRAPHS_PATH}/${action}`, request, { timeoutMs, dispatcher: longRequestDispatcher(timeoutMs) });
+    return this.post<ReadGraphsAnswer>(`${READ_GRAPHS_PATH}/${action}`, request, { timeoutMs, dispatcher: longRequestDispatcher(timeoutMs) });
   }
 
   async shutdown(): Promise<void> {
