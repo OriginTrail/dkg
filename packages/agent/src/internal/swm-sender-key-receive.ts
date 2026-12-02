@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { decryptSwmSenderKeyMessage, ratchetSwmSenderChainKey, uint64ForProto, type SwmSenderKeyMessageMsg } from '@origintrail-official/dkg-core';
 import type { LocalSwmSenderKeyReceiveState } from '../dkg-agent-types.js';
-import { withKeyedLocks, type WorkspaceSenderKeyReceiveReceipt } from '@origintrail-official/dkg-publisher';
+import { withKeyedLocks, type SharedMemoryApplyOutcome } from '@origintrail-official/dkg-publisher';
 
 const receiveLocks = new WeakMap<object, Map<string, Promise<void>>>();
 export function withSwmSenderKeyReceiveLock<T>(owner: object, key: string, run: () => Promise<T>): Promise<T> {
@@ -10,25 +10,20 @@ export function withSwmSenderKeyReceiveLock<T>(owner: object, key: string, run: 
   return withKeyedLocks(locks, [key], run);
 }
 
-/** Hold only this epoch until its authenticated message is accepted or refused. */
-export function prepareSwmSenderKeyReceive<T>(
+/** Keep receive ownership lexical through authentication, application and persistence. */
+export function receiveSwmSenderKey<T>(
   owner: object, key: string,
   prepare: () => Promise<{ plaintext: Uint8Array; state: T }>,
+  apply: (plaintext: Uint8Array) => Promise<SharedMemoryApplyOutcome>,
   commit: (state: T) => Promise<void>,
-): Promise<WorkspaceSenderKeyReceiveReceipt> {
-  return new Promise((resolve, reject) => {
-    let decide!: (accepted: boolean) => void;
-    const decision = new Promise<boolean>(accept => { decide = accept; });
-    const completion = withSwmSenderKeyReceiveLock(owner, key, async () => {
-      const prepared = await prepare();
-      resolve({
-        plaintext: prepared.plaintext,
-        settle: accepted => { decide(accepted); return completion; },
-      });
-      if (await decision) await commit(prepared.state);
-    });
-    // Before delivery this rejects prepare; after delivery settle observes it.
-    void completion.catch(reject);
+): Promise<SharedMemoryApplyOutcome> {
+  return withSwmSenderKeyReceiveLock(owner, key, async () => {
+    const prepared = await prepare();
+    const outcome = await apply(prepared.plaintext);
+    // Authenticated terminal rejections consume their index too. Rolling them
+    // back forever would strand this epoch once the sender moves >64 ahead.
+    if (outcome.applied || !outcome.retryable) await commit(prepared.state);
+    return outcome;
   });
 }
 

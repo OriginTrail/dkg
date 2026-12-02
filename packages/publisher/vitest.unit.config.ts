@@ -4,7 +4,6 @@ export default defineConfig({
   test: {
     include: [
       'test/workspace-operation-timestamp.test.ts',
-      'test/workspace-sender-key-receive.test.ts',
       'test/read-graph-declared-updates.test.ts',
       'test/access-client-bounds.test.ts',
       'test/assertion-lifecycle-candidates.test.ts',

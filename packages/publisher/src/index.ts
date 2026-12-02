@@ -531,7 +531,8 @@ export {
   createKnowledgeAssetVmPublishSnapshotRequest,
 } from './async-lift-publisher-utils.js';
 export { SharedMemoryHandler, WorkspaceHandler } from './workspace-handler.js';
-export type { WorkspaceSenderKeyReceiveReceipt } from './workspace-sender-key-receive.js';
+export type { SharedMemoryApplyOutcome } from './workspace-handler.js';
+export type { WorkspaceSenderKeyReceiver } from './workspace-sender-key-receive.js';
 export type { SwmAgentGateRefreshOracle, SwmAgentGateRefreshResult } from './swm-write-gate-refresh.js';
 export {
   FileWorkspacePublicSnapshotStore,

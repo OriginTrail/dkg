@@ -84,7 +84,7 @@ describe('Sender Key receive acceptance', () => {
     let refuseWrite = false;
     const handler = new SharedMemoryHandler(agent.store, new TypedEventBus(), {
       localAgentAddresses: () => [wallet.address],
-      workspaceSenderKeyDecryptor: (msg, cg, ctx) => agent.prepareWorkspacePayloadWithSenderKey(msg, cg, ctx),
+      workspaceSenderKeyReceiver: (msg, cg, ctx, apply) => agent.receiveWorkspacePayloadWithSenderKey(msg, cg, ctx, apply),
       resolveDurableRootAtomicCompanion: () => {
         if (refuseWrite) throw new Error('RFC-64 legacy SWM boundary retirement is in progress; retry promotion');
         return undefined;
@@ -119,19 +119,28 @@ describe('Sender Key receive acceptance', () => {
     });
   });
 
+
+  const accepted = async () => ({ applied: true as const });
+  const transient = async () => ({ applied: false as const, retryable: true, reason: 'try later' });
+  function deferred() {
+    let resolve!: () => void;
+    const promise = new Promise<void>(done => { resolve = done; });
+    return { promise, resolve };
+  }
+
   it.each([0, 4])('invalid authentication at index %i cannot consume or derive live keys', async index => {
     const f = await fixture();
     const valid = await f.message(index);
     const invalid = { ...valid, ciphertext: new Uint8Array(valid.ciphertext) };
     invalid.ciphertext[0] ^= 1;
     const before = await readFile(f.statePath, 'utf8');
-    await expect(f.agent.prepareWorkspacePayloadWithSenderKey(invalid, CG, CTX)).rejects.toThrow();
+    const apply = vi.fn(accepted);
+    await expect(f.agent.receiveWorkspacePayloadWithSenderKey(invalid, CG, CTX, apply)).rejects.toThrow();
+    expect(apply).not.toHaveBeenCalled();
     expect(f.state().nextMessageIndex).toBe(0);
     expect(f.state().skippedChainKeys.size).toBe(0);
     expect(await readFile(f.statePath, 'utf8')).toBe(before);
-    const receipt = await f.agent.prepareWorkspacePayloadWithSenderKey(valid, CG, CTX);
-    expect([...receipt.plaintext]).toEqual([...f.payload]);
-    await receipt.settle(true);
+    expect([...await f.agent.decryptWorkspacePayloadWithSenderKey(valid, CG, CTX)]).toEqual([...f.payload]);
     expect(f.state().nextMessageIndex).toBe(index + 1);
   });
 
@@ -141,30 +150,28 @@ describe('Sender Key receive acceptance', () => {
     const first = await f.message(1);
     const invalid = { ...first, ciphertext: new Uint8Array(first.ciphertext) };
     invalid.ciphertext[0] ^= 1;
-    await expect(f.agent.prepareWorkspacePayloadWithSenderKey(invalid, CG, CTX)).rejects.toThrow();
+    await expect(f.agent.receiveWorkspacePayloadWithSenderKey(invalid, CG, CTX, accepted)).rejects.toThrow();
     expect(f.state().skippedChainKeys.has(1)).toBe(true);
-    const rejected = await f.agent.prepareWorkspacePayloadWithSenderKey(first, CG, CTX);
-    await rejected.settle(false);
+    await f.agent.receiveWorkspacePayloadWithSenderKey(first, CG, CTX, transient);
     expect(f.state().skippedChainKeys.has(1)).toBe(true);
-    const accepted = await f.agent.prepareWorkspacePayloadWithSenderKey(first, CG, CTX);
-    await accepted.settle(true);
+    await f.agent.receiveWorkspacePayloadWithSenderKey(first, CG, CTX, accepted);
     expect(f.state().skippedChainKeys.has(1)).toBe(false);
     expect(f.state().nextMessageIndex).toBe(4);
   });
 
-  it('serializes overlapping receives until the first apply settles without rewinding the epoch', async () => {
+  it('serializes overlapping receives through application without rewinding the epoch', async () => {
     const f = await fixture();
-    const high = await f.agent.prepareWorkspacePayloadWithSenderKey(await f.message(3), CG, CTX);
-    const lowMessage = await f.message(1);
-    let delivered = false;
-    const lowPending = f.agent.prepareWorkspacePayloadWithSenderKey(lowMessage, CG, CTX).then(receipt => {
-      delivered = true; return receipt;
+    const entered = deferred(), release = deferred();
+    const high = f.agent.receiveWorkspacePayloadWithSenderKey(await f.message(3), CG, CTX, async () => {
+      entered.resolve(); await release.promise; return accepted();
     });
-    await new Promise(resolve => setImmediate(resolve));
-    expect(delivered).toBe(false);
-    await high.settle(true);
-    const low = await lowPending;
-    await low.settle(true);
+    await entered.promise;
+    const applyLow = vi.fn(accepted);
+    const low = f.agent.receiveWorkspacePayloadWithSenderKey(await f.message(1), CG, CTX, applyLow);
+    try {
+      await new Promise(resolve => setImmediate(resolve));
+      expect(applyLow).not.toHaveBeenCalled();
+    } finally { release.resolve(); await Promise.all([high, low]); }
     expect(f.state().nextMessageIndex).toBe(4);
     expect([...f.state().skippedChainKeys.keys()]).toEqual([0, 2]);
   });
@@ -172,15 +179,13 @@ describe('Sender Key receive acceptance', () => {
   it('keeps a message retryable when saving its accepted position fails', async () => {
     const f = await fixture();
     const message = await f.message(0);
-    const receipt = await f.agent.prepareWorkspacePayloadWithSenderKey(message, CG, CTX);
     const before = await readFile(f.statePath);
-    await rm(f.statePath);
-    await mkdir(f.statePath);
-    await expect(receipt.settle(true)).rejects.toThrow();
+    await expect(f.agent.receiveWorkspacePayloadWithSenderKey(message, CG, CTX, async () => {
+      await rm(f.statePath); await mkdir(f.statePath); return accepted();
+    })).rejects.toThrow();
     expect(f.state().nextMessageIndex).toBe(0);
     await rm(f.statePath, { recursive: true });
-    const retry = await f.agent.prepareWorkspacePayloadWithSenderKey(message, CG, CTX);
-    await retry.settle(true);
+    await f.agent.receiveWorkspacePayloadWithSenderKey(message, CG, CTX, accepted);
     expect(f.state().nextMessageIndex).toBe(1);
     expect(await readFile(f.statePath)).not.toEqual(before);
   });
@@ -188,42 +193,57 @@ describe('Sender Key receive acceptance', () => {
   it('restores refused messages after reload and preserves accepted replay protection', async () => {
     const f = await fixture();
     const message = await f.message(2);
-    const refused = await f.agent.prepareWorkspacePayloadWithSenderKey(message, CG, CTX);
-    await refused.settle(false);
+    await f.agent.receiveWorkspacePayloadWithSenderKey(message, CG, CTX, transient);
     f.reload();
-    const retry = await f.agent.prepareWorkspacePayloadWithSenderKey(message, CG, CTX);
-    await retry.settle(true);
-    // Settlement is idempotent; a second caller cannot rewind its decision.
-    await retry.settle(false);
+    await f.agent.receiveWorkspacePayloadWithSenderKey(message, CG, CTX, accepted);
     f.reload();
-    await expect(f.agent.prepareWorkspacePayloadWithSenderKey(message, CG, CTX)).rejects.toThrow('replay rejected');
+    await expect(f.agent.receiveWorkspacePayloadWithSenderKey(message, CG, CTX, accepted)).rejects.toThrow('replay rejected');
     expect(f.state().nextMessageIndex).toBe(3);
   });
 
-  it('lets a queued duplicate retry when the owner declines its message', async () => {
+  it('lets a queued duplicate retry when its owner throws while applying', async () => {
     const f = await fixture();
     const message = await f.message(0);
-    const first = await f.agent.prepareWorkspacePayloadWithSenderKey(message, CG, CTX);
-    const waiting = f.agent.prepareWorkspacePayloadWithSenderKey(message, CG, CTX);
-    await first.settle(false);
-    const retry = await waiting;
-    await retry.settle(true);
+    const entered = deferred(), release = deferred();
+    const first = f.agent.receiveWorkspacePayloadWithSenderKey(message, CG, CTX, async () => {
+      entered.resolve(); await release.promise; throw new Error('apply interrupted');
+    }).catch(error => error);
+    await entered.promise;
+    const waiting = f.agent.receiveWorkspacePayloadWithSenderKey(message, CG, CTX, accepted);
+    release.resolve();
+    expect((await first).message).toBe('apply interrupted');
+    expect(await waiting).toMatchObject({ applied: true });
     expect(f.state().nextMessageIndex).toBe(1);
   });
 
   it('preserves the 64-message gap bound and releases ownership after a refusal', async () => {
     const f = await fixture();
-    await expect(f.agent.prepareWorkspacePayloadWithSenderKey(await f.message(65), CG, CTX))
+    await expect(f.agent.receiveWorkspacePayloadWithSenderKey(await f.message(65), CG, CTX, accepted))
       .rejects.toThrow('exceeds skipped-message cache limit');
     expect(f.state().nextMessageIndex).toBe(0);
-    const receipt = await f.agent.prepareWorkspacePayloadWithSenderKey(await f.message(64), CG, CTX);
-    await receipt.settle(true);
+    await f.agent.receiveWorkspacePayloadWithSenderKey(await f.message(64), CG, CTX, accepted);
     expect(f.state().nextMessageIndex).toBe(65);
     expect(f.state().skippedChainKeys.size).toBe(64);
-    const later = await f.agent.prepareWorkspacePayloadWithSenderKey(await f.message(128), CG, CTX);
-    await later.settle(true);
+    await f.agent.receiveWorkspacePayloadWithSenderKey(await f.message(128), CG, CTX, accepted);
     expect(f.state().skippedChainKeys.size).toBe(64);
     expect(f.state().skippedChainKeys.has(0)).toBe(false);
     expect(f.state().skippedChainKeys.has(127)).toBe(true);
+  });
+
+  it('advances past more than 64 authenticated terminal payload rejections', async () => {
+    const f = await fixture();
+    const invalidPayload = encodeRootlessWorkspaceRequest({
+      contextGraphId: 'different-graph', publisherPeerId: PEER, timestampMs: Date.now(),
+      shareOperationId: 'terminal-rejection', nquads: new Uint8Array(),
+    });
+    for (let index = 0; index < 65; index++) {
+      const bytes = await f.wire(await f.message(index, invalidPayload));
+      await expect(f.handler.handle(bytes, PEER)).resolves.toMatchObject({ applied: false, retryable: false,
+        reason: expect.stringContaining('does not match envelope') });
+    }
+    expect(f.state().nextMessageIndex).toBe(65);
+    f.reload();
+    await expect(f.handler.handle(await f.wire(await f.message(65)), PEER)).resolves.toMatchObject({ applied: true });
+    expect(f.state().nextMessageIndex).toBe(66);
   });
 });

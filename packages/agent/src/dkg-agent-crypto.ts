@@ -7,8 +7,8 @@
  * 1:1 move; methods take `this: DKGAgent` so cross-calls resolve against the
  * composed class.
  */
-import { decryptSwmSenderKeyCandidate, prepareSwmSenderKeyReceive, withSwmSenderKeyReceiveLock } from './internal/swm-sender-key-receive.js';
-import type { WorkspaceSenderKeyReceiveReceipt } from '@origintrail-official/dkg-publisher';
+import { decryptSwmSenderKeyCandidate, receiveSwmSenderKey, withSwmSenderKeyReceiveLock } from './internal/swm-sender-key-receive.js';
+import type { SharedMemoryApplyOutcome } from '@origintrail-official/dkg-publisher';
 import { collectProjectedDelegatees } from './internal/workspace-projected-delegatees.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { hasVerifiedEncryptionCustody } from './encryption-key-enrollment.js';
@@ -3088,16 +3088,19 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
   async decryptWorkspacePayloadWithSenderKey(this: DKGAgent,
     message: SwmSenderKeyMessageMsg, contextGraphId: string, ctx: OperationContext,
   ): Promise<Uint8Array> {
-    const receipt = await this.prepareWorkspacePayloadWithSenderKey(message, contextGraphId, ctx);
-    await receipt.settle(true);
-    return receipt.plaintext;
+    let plaintext!: Uint8Array;
+    await this.receiveWorkspacePayloadWithSenderKey(message, contextGraphId, ctx, async bytes => {
+      plaintext = bytes; return { applied: true };
+    });
+    return plaintext;
   }
 
-  async prepareWorkspacePayloadWithSenderKey(this: DKGAgent,
+  async receiveWorkspacePayloadWithSenderKey(this: DKGAgent,
     message: SwmSenderKeyMessageMsg,
     contextGraphId: string,
     ctx: OperationContext,
-  ): Promise<WorkspaceSenderKeyReceiveReceipt> {
+    apply: (plaintext: Uint8Array) => Promise<SharedMemoryApplyOutcome>,
+  ): Promise<SharedMemoryApplyOutcome> {
     await this.loadSwmSenderKeyState();
     const messageIndex = uint64ForProto(message.messageIndex);
     let senderAgentAddress = message.senderAgentAddress;
@@ -3107,7 +3110,7 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
     }
     senderAgentAddress = ethers.getAddress(message.senderAgentAddress);
     const key = swmReceiverStateKey(contextGraphId, message.subGraphName, senderAgentAddress, message.epochId);
-    return prepareSwmSenderKeyReceive(this, key, async () => {
+    return receiveSwmSenderKey(this, key, async () => {
       const previous = this.swmSenderKeyReceiveStates.get(key);
       // Derivation and authentication mutate only an isolated candidate.
       const state = previous && { ...previous, skippedChainKeys: new Map(previous.skippedChainKeys) };
@@ -3163,7 +3166,7 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
         messageIndex,
       });
       return { plaintext: decrypted.plaintext, state: { key, previous: previous!, next: state } };
-    }, transition => this.saveSwmSenderKeyState(transition));
+    }, apply, transition => this.saveSwmSenderKeyState(transition));
   }
 
   async resolveKaLifecycleAssetUalFromWorkspacePlaintext(this: DKGAgent, plaintext: Uint8Array, ctx?: OperationContext): Promise<string | undefined> {
