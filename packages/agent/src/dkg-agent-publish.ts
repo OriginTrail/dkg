@@ -280,6 +280,7 @@ import {
   envelopeSignedAtMs, owedPublicSharesOf, owedShareOutcomeOf, peekOwedPublicShares,
   type OwedPublicShare, type OwedPublicShares, type OwedShareSendOutcome,
 } from './swm/owed-public-shares.js';
+import { PublicShareFallbackDelivery } from './swm/public-share-fallback-delivery.js';
 import { SwmHostModeStore, type SwmHostModeStoreLimits } from './swm/host-mode-store.js';
 import { ownerTieOffersOf } from './swm/owner-tie-offer.js';
 import {
@@ -1031,6 +1032,7 @@ export class PublishMethods extends DKGAgentBase {
     readonly ownerRouted: boolean;
     /** It went only to connected Cores, and every one refused it. */
     readonly refusedByEveryCore?: boolean;
+    readonly unconfirmedByEveryCore?: boolean;
   }): void {
     const shareOperationId = this.started ? share.shareOperationId : undefined;
     if (share.reachedNobody) {
@@ -1038,7 +1040,7 @@ export class PublishMethods extends DKGAgentBase {
         ctx,
         `SWM share into "${share.contextGraphId}"${share.subGraphName === null ? '' : ` sub-graph "${share.subGraphName}"`} `
           + `op=${share.shareOperationId ?? 'none'} `
-          + (share.refusedByEveryCore ? 'refused by every connected Core it went to, its only recipients' : 'reached no peer (no subscriber, follower, owner or connected Core)')
+          + (share.refusedByEveryCore ? 'refused by every connected Core it went to, its only recipients' : share.unconfirmedByEveryCore ? 'not confirmed by any connected Core it went to, its only recipients' : 'reached no peer (no subscriber, follower, owner or connected Core)')
           + (shareOperationId === undefined ? '' : '; kept for 30 min'),
       );
     }
@@ -1382,6 +1384,16 @@ export class PublishMethods extends DKGAgentBase {
       ? plan.substrateMembers
       : [...new Set([...plan.substrateMembers, ...directPeers])];
 
+    const fallback = new PublicShareFallbackDelivery({
+      publicShare, holders: holderCores, recipients: sendMembers,
+      enumeratedCount: plan.enumeratedCount, holderWanted: holders.wanted,
+      ownerRouted: ownerPeers.length > 0,
+      retain: obligation => this.oweUnreachedPublicShareV1(ctx, {
+        contextGraphId, subGraphName, shareOperationId, message, wire: wireMessage,
+        signer: resolvedSigner, ...obligation,
+      }),
+    });
+
     // rc.9 PR-D codex follow-up #D5 (rebased onto PR-G's G2
     // detach): register the SwmAckQuorum tracker BEFORE
     // substrate + gossip fire so a fast receiver's
@@ -1492,7 +1504,6 @@ export class PublishMethods extends DKGAgentBase {
       // operators see WHICH peer is failing rather than just an
       // aggregate "queued=4" with no way to attribute it.
       const perPeerDetail: { peerId: string; outcome: string; error: string }[] = [];
-      const refusedHolders = new Set<string>();
       const substratePromise: Promise<void> = (async () => {
         try {
           const substrateResult = await executeSubstrateFanOut({
@@ -1504,6 +1515,7 @@ export class PublishMethods extends DKGAgentBase {
             substrate: this.messenger,
             bookkeeper: {
               recordOutcome: (cgId, record) => {
+                fallback.recordOutcome(record);
                 if (trackedQuorum && shareOperationId) {
                   if (record.outcome === 'delivered') {
                     trackedQuorum.onAck(shareOperationId, record.peerId);
@@ -1526,7 +1538,6 @@ export class PublishMethods extends DKGAgentBase {
                 if (record.outcome === 'rejected' && holderCores.has(record.peerId)) {
                   if (trackedQuorum && shareOperationId) trackedQuorum.dropPeer(shareOperationId, record.peerId);
                   shareHolderRefusalsOf(this).noteRefused(contextGraphId, subGraphName, record.peerId);
-                  refusedHolders.add(record.peerId);
                 }
                 // #1227 regression fix: only feed TERMINAL initial-fanout
                 // outcomes (delivered→good, failed/rejected→failed/
@@ -1577,13 +1588,7 @@ export class PublishMethods extends DKGAgentBase {
             + (directFollowers.length > 0 ? ` followers=${directFollowers.length}` : '')
             + (holderCores.size > 0 ? ` cores=${holderCores.size}` : ''),
           );
-          // Refused by every Core, its only recipients: it reached nobody after all.
-          if (refusedHolders.size > 0 && refusedHolders.size === sendMembers.length && plan.enumeratedCount === 0) {
-            this.oweUnreachedPublicShareV1(ctx, {
-              contextGraphId, subGraphName, shareOperationId, message, wire: wireMessage, signer: resolvedSigner,
-              reachedNobody: true, holderWanted: true, ownerRouted: ownerPeers.length > 0, refusedByEveryCore: true,
-            });
-          }
+          fallback.afterFanout();
           // PR-J per-peer detail. Logged at WARN so it surfaces in
           // operator dashboards that filter by level (the aggregate
           // INFO line is the steady-state observability; this is the
@@ -1621,14 +1626,7 @@ export class PublishMethods extends DKGAgentBase {
     if (plan.useGossip) {
       await this.publishViaGossip(contextGraphId, topic, wireMessage, ctx);
     }
-    if (publicShare) {
-      this.oweUnreachedPublicShareV1(ctx, {
-        contextGraphId, subGraphName, shareOperationId, message, wire: wireMessage, signer: resolvedSigner,
-        reachedNobody: sendMembers.length === 0 && plan.enumeratedCount === 0,
-        holderWanted: holders.wanted,
-        ownerRouted: ownerPeers.length > 0,
-      });
-    }
+    fallback.afterGossip();
 
     if (!plan.useSubstrate && plan.enumerationSource === 'topic-subscribers' && plan.enumeratedCount > this.swmSubstrateMaxMembers) {
       // Public CG above the threshold: gossip-only. Surface the
