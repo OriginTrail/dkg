@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { QueryOptions, TripleStore } from '../triple-store.js';
-import { isReadGraphStateGraph } from '../graph-enumeration-visibility.js';
+import { readStoredReadGraphSnapshot } from './stored-snapshot.js';
 import { noteReadGraphBackendPartitions } from '../read-graph-partition-presence.js';
 import { noteReadGraphPartitionsOfRuntime } from './data-directories.js';
 import { syncReadGraphRuntimeWithRecovery } from './recovery.js';
 import { noteUnstoredReadGraphMark } from './mark-journal.js';
 import type { InMemoryReadGraphStateMirror, ReadGraphBackendRuntime } from './runtime.js';
-import { CURRENT_READ_GRAPH_VERSIONS, newReadGraphGeneration, nextReadGraphState, parseReadGraphStateRows,
-  readGraphLifecycleState, readGraphStateCompareAndSet, readGraphStateReset, readGraphStateRowQuery,
+import { CURRENT_READ_GRAPH_VERSIONS, newReadGraphGeneration, nextReadGraphState,
+  readGraphLifecycleState, readGraphStateCompareAndSet, readGraphStateReset,
   type ReadGraphStateRow, type ReadGraphTransition, type ReadGraphVersions } from './state.js';
 
 /** Stored lifecycle primitives shared by registry recovery and background jobs. Caller owns the locks. */
@@ -36,12 +36,9 @@ export async function readStoredReadGraphRow(
   readGraph: string,
   options: QueryOptions = {},
 ): Promise<{ readonly row: ReadGraphStateRow | undefined; readonly damaged: boolean }> {
-  const result = await store.query(readGraphStateRowQuery(readGraph), options);
-  if (result.type !== 'bindings') throw new Error('A read-graph state read expected bindings');
-  const bindings = result.bindings.filter((binding) => binding.readGraph === readGraph
-    && binding.stateGraph !== undefined && isReadGraphStateGraph(binding.stateGraph));
-  const { rows, damaged } = parseReadGraphStateRows(bindings);
-  return { row: rows[0] && readGraphLifecycleState(rows[0]), damaged: damaged.length > 0 };
+  const stored = await readStoredReadGraphSnapshot(readGraph, sparql => store.query(sparql, options));
+  if (!stored) throw new Error('A read-graph state read expected bindings');
+  return { row: stored.row && readGraphLifecycleState(stored.row), damaged: stored.damaged };
 }
 
 export class ReadGraphLifecycle {
