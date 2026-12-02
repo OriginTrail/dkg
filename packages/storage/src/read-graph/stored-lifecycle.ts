@@ -3,7 +3,8 @@ import { parseReadGraphIri } from '@origintrail-official/dkg-core';
 import type { QueryOptions, TripleStore } from '../triple-store.js';
 import type { ReadGraphStore } from './read-graph-store.js';
 import { reconcileReadGraphRegistry } from './registry-reconciliation.js';
-import { parseReadGraphStateRows, readGraphStateRowQuery, servingReadGraphGeneration } from './state.js';
+import { servingReadGraphGeneration } from './state.js';
+import { readStoredReadGraphSnapshot } from './stored-snapshot.js';
 
 /** Adopt another process's ready generation without undoing this process's dirty/building fences. */
 export async function refreshReadyReadGraphState(
@@ -30,10 +31,7 @@ export async function refreshReadyReadGraphState(
 }
 
 async function storedReadyRow(store: TripleStore, readGraph: string, options?: QueryOptions) {
-  const result = await store.query(readGraphStateRowQuery(readGraph), options);
+  const snapshot = await readStoredReadGraphSnapshot(readGraph, sparql => store.query(sparql, options));
   options?.signal?.throwIfAborted();
-  if (result.type !== 'bindings') return undefined;
-  const { rows, damaged } = parseReadGraphStateRows(result.bindings);
-  const stored = rows.find(row => row.readGraph === readGraph);
-  return damaged.length || servingReadGraphGeneration(stored) === undefined ? undefined : stored;
+  return !snapshot || snapshot.damaged || servingReadGraphGeneration(snapshot.row) === undefined ? undefined : snapshot.row;
 }
