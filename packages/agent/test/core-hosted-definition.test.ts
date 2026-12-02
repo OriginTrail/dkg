@@ -62,6 +62,7 @@ import { OWNER_TIE_CHECKS_PER_MINUTE, OWNER_TIE_PENDING_MAX } from '../src/core-
 import { isMemberListQuad } from '../src/curator-meta-member-list.js';
 import { ContextGraphRegistryMethods } from '../src/dkg-agent-cg-registry.js';
 import { Rfc64MetaBootstrapMethods } from '../src/dkg-agent-rfc64-meta-bootstrap.js';
+import { AgentWorkLifetime } from '../src/agent-work-lifetime.js';
 import { Rfc64SeedFetchMethods } from '../src/dkg-agent-rfc64-seed-fetch.js';
 import {
   PEER_SUB_GRAPH_REGISTRATION_LIMIT,
@@ -319,6 +320,7 @@ function memberNode(peers: Peers, options: MemberOptions = {}) {
   const owner = 'owner' in options ? options.owner : OWNER_PEER_ID;
   const surface = {
     ...base,
+    workLifetime: new AgentWorkLifetime(),
     localContextGraphProvenance: { hasLocalCreate: () => false },
     subscribedContextGraphs: new Map([[contextGraphId, { subscribed: true }]]),
     readAcceptedRfc64CatalogAccessSnapshotV1: () => null,
