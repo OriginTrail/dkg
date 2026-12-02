@@ -174,7 +174,9 @@ export class DurableRecoveryRunner {
   }): Promise<DurableRecoveryExecution> {
     const { contextGraphId, dependencies } = input;
     const retry: DurableRecoveryRetry = {
-      run: () => {
+      run: () => queueMicrotask(() => {
+        // Ownership is already released. A microtask bounds the stack when skipped graphs
+        // immediately hand their turn to the next waiter, without a macrotask delay.
         // An unsubscribed graph is not retried: its turn ends here and it leaves the line.
         if (dependencies.inRecoveryScope?.() === false) {
           this.turns.roundEnded(contextGraphId);
@@ -183,7 +185,7 @@ export class DurableRecoveryRunner {
         this.run(input).catch((error: unknown) => dependencies.logWarn(
           `Durable recovery retry for "${contextGraphId}" failed: ${error instanceof Error ? error.message : String(error)}`,
         ));
-      },
+      }),
       admissible: () => dependencies.admissionAvailable?.() ?? true,
     };
     if (this.turns.isDeferred(contextGraphId)) {
