@@ -161,18 +161,18 @@ export class SchedulerPressureTracker {
     ));
   }
 
-  reject(work: SchedulerPressureWork, reason: string): string | undefined {
+  reject(work: SchedulerPressureWork, reason: string): void {
     const lane = normalizeBackpressureLabel(work.lane, 'default');
     this.recordRejection(lane, reason);
-    return this.safeMetric(() => this.intervalStats?.recordRejection(lane, work.operation, reason));
+    this.safeMetric(() => this.intervalStats?.recordRejection(lane, work.operation, reason));
   }
 
-  rejectQueued(ticket: SchedulerPressureTicket, reason: string): string | undefined {
+  rejectQueued(ticket: SchedulerPressureTicket, reason: string): void {
     const record = this.queued.get(ticket.id);
     if (!record) return;
     this.queued.delete(ticket.id);
     this.recordRejection(record.lane, reason);
-    return this.safeMetric(() => this.intervalStats?.recordRejection(
+    this.safeMetric(() => this.intervalStats?.recordRejection(
       record.lane, record.operation, reason, Math.max(0, this.now() - record.queuedAt),
     ));
   }
@@ -431,9 +431,9 @@ export class SchedulerPressureTracker {
     return lanes.reduce((sum, lane) => sum + (lane[field] ?? 0), 0);
   }
 
-  private safeMetric<T>(record: () => T): T | undefined {
+  private safeMetric(record: () => void): void {
     try {
-      return record();
+      record();
     } catch {
       // Metrics are strictly fail-open.
     }
@@ -472,12 +472,12 @@ export abstract class ObservableScheduler implements BackpressureSource {
     this.pressure.start(ticket);
   }
 
-  protected pressureReject(work: SchedulerPressureWork, reason: string): string | undefined {
-    return this.pressure.reject(work, reason);
+  protected pressureReject(work: SchedulerPressureWork, reason: string): void {
+    this.pressure.reject(work, reason);
   }
 
-  protected pressureRejectQueued(ticket: SchedulerPressureTicket, reason: string): string | undefined {
-    return this.pressure.rejectQueued(ticket, reason);
+  protected pressureRejectQueued(ticket: SchedulerPressureTicket, reason: string): void {
+    this.pressure.rejectQueued(ticket, reason);
   }
 
   protected pressureCancelQueued(ticket: SchedulerPressureTicket, reason?: string): void {

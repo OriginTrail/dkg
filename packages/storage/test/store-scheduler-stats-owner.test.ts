@@ -17,13 +17,13 @@ describe('tracker-owned store intervals', () => {
     tracker.cancelQueued(started);
     const expired = tracker.enqueue({ lane: 'ack', operation: 'agent.storageAck.read' });
     now = 45;
-    expect(tracker.rejectQueued(expired, 'queue_wait_timeout')).toBe('agent.storageAck');
-    expect(tracker.rejectQueued(expired, 'queue_wait_timeout')).toBeUndefined();
+    tracker.rejectQueued(expired, 'queue_wait_timeout');
+    tracker.rejectQueued(expired, 'queue_wait_timeout');
     const cancelled = tracker.enqueue({ lane: 'background', operation: 'test.cancel' });
     now = 50;
     tracker.cancelQueued(cancelled);
     tracker.cancelQueued(cancelled);
-    expect(tracker.reject({ lane: 'normal', operation: 'publisher.asyncLift.list' }, 'queue_full')).toBe('publisher.asyncLift');
+    tracker.reject({ lane: 'normal', operation: 'publisher.asyncLift.list' }, 'queue_full');
     tracker.finish(started, 'completed');
     expect(registry.capture().schedulers[0].totals).toMatchObject({ queued: 0, inflight: 0, rejectedTotal: 2 });
     registry.capture();

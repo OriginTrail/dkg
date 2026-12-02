@@ -1,4 +1,11 @@
-import { backpressureRegistry, type SchedulerIntervalStats } from '@origintrail-official/dkg-core';
+import {
+  backpressureRegistry,
+  getMetrics,
+  type SchedulerIntervalStats,
+  type SchedulerLaneWait as StoreSchedulerLaneWait,
+  type SchedulerRejectionTotal as StoreSchedulerRejectionTotal,
+  type SchedulerIntervalStatsReport as StoreSchedulerStatsReport,
+} from '@origintrail-official/dkg-core';
 
 /**
  * In-process figures a store scheduler keeps beside its OTel metrics. OTel is
@@ -79,21 +86,8 @@ export function estimateQueueWaitPercentileMs(buckets: readonly number[], percen
   return overflowMs;
 }
 
-export interface StoreSchedulerLaneWait {
-  lane: string;
-  maxQueueWaitMs: number;
-  /** Waits that ended in the interval (the sum of `queueWaitBuckets`). */
-  queueWaitCount: number;
-  /** Waits per bucket: `STORE_QUEUE_WAIT_BUCKET_UPPER_MS` in order, then the overflow bucket. */
-  queueWaitBuckets: number[];
-}
-
-export interface StoreSchedulerRejectionTotal {
-  lane: string;
-  family: string;
-  reason: string;
-  count: number;
-}
+/** Existing storage names alias the canonical interval boundary in core. */
+export type { StoreSchedulerLaneWait, StoreSchedulerRejectionTotal, StoreSchedulerStatsReport };
 
 const emptyLaneWaits = () => ({ maxMs: 0, buckets: Array.from({ length: STORE_QUEUE_WAIT_BUCKET_UPPER_MS.length + 1 }, () => 0) });
 
@@ -165,10 +159,13 @@ export interface StoreSchedulerStatsSource {
   readonly stats: StoreSchedulerStats;
 }
 
-export interface StoreSchedulerStatsReport {
-  scheduler: string;
-  queueWaits: StoreSchedulerLaneWait[];
-  rejections: StoreSchedulerRejectionTotal[];
+/** Storage owns both the bounded family and the metric emitted for its rejection. */
+export class StoreSchedulerObserver extends StoreSchedulerStats {
+  override recordRejection(lane: string, operation: string, reason: string, waitMs?: number): string {
+    const family = super.recordRejection(lane, operation, reason, waitMs);
+    getMetrics().storeSchedulerRejectionsTotal.add(1, { priority: lane, reason, operation_family: family });
+    return family;
+  }
 }
 
 /** Compatibility entry point; both diagnostics now share the canonical registration. */

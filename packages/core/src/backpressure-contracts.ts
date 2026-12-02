@@ -172,7 +172,7 @@ export interface BackpressureRegistrySnapshot {
 /** Optional interval accumulator driven only by tracker lifecycle transitions. */
 export interface SchedulerIntervalStats {
   recordQueueWait(lane: string, waitMs: number): void;
-  recordRejection(lane: string, operation: string, reason: string, waitMs?: number): string;
+  recordRejection(lane: string, operation: string, reason: string, waitMs?: number): void;
   takeIntervalQueueWaits(): SchedulerLaneWait[];
   rejectionTotals(): SchedulerRejectionTotal[];
 }
@@ -180,7 +180,9 @@ export interface SchedulerIntervalStats {
 export interface SchedulerLaneWait {
   lane: string;
   maxQueueWaitMs: number;
+  /** Waits that ended in the interval (the sum of queueWaitBuckets). */
   queueWaitCount: number;
+  /** Fixed queue-wait buckets in the accumulator's published order, then overflow. */
   queueWaitBuckets: number[];
 }
 

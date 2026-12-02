@@ -30,7 +30,7 @@ import {
   type StoreSchedulerPriority,
   type StoreSchedulerTimeoutDiagnostic,
 } from './store-scheduler-timeout-diagnostics.js';
-import { StoreSchedulerStats, metricOperation } from './store-scheduler-stats.js';
+import { StoreSchedulerObserver, metricOperation, type StoreSchedulerStats } from './store-scheduler-stats.js';
 
 const defaultStoreWorkPriority = new AsyncLocalStorage<StoreWorkPriority>();
 
@@ -412,7 +412,7 @@ export class StorePriorityScheduler extends ObservableScheduler {
         DEFAULT_STORE_QUEUE_WAIT_TIMEOUT_MS,
       );
     const queues: Record<StoreWorkPriority, Array<QueueEntry<unknown>>> = { ack: [], health: [], normal: [], background: [] };
-    const stats = new StoreSchedulerStats(options.controlId === undefined ? Object.keys(queues) : ['control']);
+    const stats = new StoreSchedulerObserver(options.controlId === undefined ? Object.keys(queues) : ['control']);
     super({
       intervalStats: stats,
       scheduler: options.controlId ?? 'store',
@@ -546,11 +546,10 @@ export class StorePriorityScheduler extends ObservableScheduler {
         operation,
         metadata,
       );
-      const family = this.pressureReject(
+      this.pressureReject(
         { lane, operation },
         error.reason,
       );
-      this.observeRejection(error, family);
       throw error;
     }
     return new Promise<T>((resolve, reject) => {
@@ -600,8 +599,7 @@ export class StorePriorityScheduler extends ObservableScheduler {
           () => activeStoreAdmissionsSnapshot(this.activeAdmissions, this.now()),
         );
         timing?.finish('queue_wait_timeout');
-        const family = this.pressureRejectQueued(entry.pressureTicket, error.reason);
-        this.observeRejection(error, family);
+        this.pressureRejectQueued(entry.pressureTicket, error.reason);
         reject(error);
         this.observeDepths();
         this.drain();
@@ -761,14 +759,6 @@ export class StorePriorityScheduler extends ObservableScheduler {
     getMetrics().storageAckStoreOpDurationMs.record(durationMs, {
       operation: metricOperation(entry.operation),
       outcome,
-    });
-  }
-
-  private observeRejection(error: StoreSchedulerBusyError, family?: string): void {
-    getMetrics().storeSchedulerRejectionsTotal.add(1, {
-      priority: error.priority,
-      reason: error.reason,
-      operation_family: family ?? 'other',
     });
   }
 
