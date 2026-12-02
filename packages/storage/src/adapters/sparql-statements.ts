@@ -24,7 +24,7 @@ import type { GraphWriteScope } from '../graph-write-gen.js';
 import type { Rfc64AuthorCommitCasUpdateV1 } from '../rfc64-author-commit-cas.js';
 import type { Quad } from '../triple-store.js';
 import { renderBlankNodeSafeDelete } from './blank-node-safe-delete.js';
-import { assemblePatternDelete } from './delete-statement-assembly.js';
+import { assemblePatternDelete } from './pattern-delete-statement.js';
 import { reportInvalidSparqlTerm } from './sparql-term-observer.js';
 import {
   ADAPTER_SPARQL_TERM_POLICIES,
