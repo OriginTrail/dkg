@@ -1,4 +1,4 @@
-import { prepareSparql } from '@origintrail-official/dkg-rdf-utils/sparql';
+import { findPreparedSparqlIriReference, prepareSparql } from '@origintrail-official/dkg-rdf-utils/sparql';
 import type { Quad } from './triple-store.js';
 import { isAtomicGraphReplaceStagingGraph } from './atomic-graph-replace.js';
 
@@ -39,13 +39,12 @@ export class ChangelogReservedGraphs {
     }
     // String payloads and comments are opaque: a metadata description naming
     // "<urn:dkg:changelog>" is not a reference to the graph itself.
-    for (const token of prepared.tokens) {
-      if (token.kind === 'iri' && this.reserved.has(token.logicalValue)) {
-        throw new Error(
-          `ChangelogStore: ${op} references the reserved changelog graph <${token.logicalValue}>, ` +
-            `which is not writable through the public store API.`,
-        );
-      }
+    const referenced = findPreparedSparqlIriReference(prepared, this.reserved);
+    if (referenced !== undefined) {
+      throw new Error(
+        `ChangelogStore: ${op} references the reserved changelog graph <${referenced}>, ` +
+          `which is not writable through the public store API.`,
+      );
     }
   }
 

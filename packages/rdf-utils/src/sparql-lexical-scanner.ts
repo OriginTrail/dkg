@@ -82,6 +82,25 @@ export type PreparedSparql =
 /** A canonical lexical artifact whose UCHAR preprocessing succeeded. */
 export type ValidPreparedSparql = Extract<PreparedSparql, { readonly status: 'valid' }>;
 
+/**
+ * Conservative explicit-IRI check for write guards. The expression lexer may
+ * classify `<` as a comparison inside parentheses (also used for VALUES rows
+ * and RDF collections). Recheck those active token positions with the same
+ * IRIREF scanner; strings and comments remain opaque and are never searched.
+ */
+export function findPreparedSparqlIriReference(
+  prepared: ValidPreparedSparql,
+  targets: ReadonlySet<string>,
+): string | undefined {
+  for (const token of prepared.tokens) {
+    const iri = token.kind === 'iri' ? token.logicalValue
+      : token.kind === 'symbol' && token.logicalValue === '<'
+        ? scanSparqlIriRef(prepared.source, token.start)?.logicalValue : undefined;
+    if (iri !== undefined && targets.has(iri)) return iri;
+  }
+  return undefined;
+}
+
 interface ScannedSparql {
   readonly masked: string;
   readonly materialized: string;

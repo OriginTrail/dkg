@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   materializePreparedSparql,
+  findPreparedSparqlIriReference,
   prepareSparql,
   type PreparedSparql,
   type ValidPreparedSparql,
@@ -102,6 +103,25 @@ describe('canonical SPARQL lexical scanner', () => {
     expect(prepared.tokens.some((token) => (
       token.kind === 'iri' && token.logicalValue.includes('__dkgDedupRank')
     ))).toBe(false);
+  });
+
+  it.each(['<urn:first>', '42', 'true', '"text"', 'UNDEF', '"typed"^^<urn:type>'])('finds explicit references in every VALUES column after %s without changing comparison scanning', first => {
+    const prepared = validPrepared(`SELECT ?g WHERE {
+      { SELECT ?g WHERE { VALUES (?unused ?g ?last) { (${first} <urn:second> <urn:third>) (${first} <urn:fourth> <urn:fifth>) } } }
+      FILTER(?n<100&&?rank>0)
+    }`);
+    for (const iri of ['urn:second', 'urn:third', 'urn:fourth', 'urn:fifth']) {
+      expect(findPreparedSparqlIriReference(prepared, new Set([iri]))).toBe(iri);
+    }
+    expect(prepared.tokens).toContainEqual(expect.objectContaining({ kind: 'variable', logicalValue: '?rank' }));
+    expect(prepared.tokens.some(token => token.kind === 'iri' && token.logicalValue.includes('?rank'))).toBe(false);
+  });
+
+  it('finds explicit collection IRIs and ignores quoted and commented descriptions', () => {
+    const iri = 'urn:protected'; const targets = new Set([iri]);
+    expect(findPreparedSparqlIriReference(validPrepared('INSERT DATA { <urn:s> <urn:p> (<urn:first> <urn:protected>) }'), targets)).toBe(iri);
+    expect(findPreparedSparqlIriReference(validPrepared('INSERT DATA { <urn:s> <urn:p> "<urn:protected>" } # <urn:protected>'), targets)).toBeUndefined();
+    expect(findPreparedSparqlIriReference(validPrepared('SELECT ?x { FILTER(?x<100&&?rank>0) }'), targets)).toBeUndefined();
   });
 
   it('preprocesses UCHAR escapes while preserving raw token offsets', () => {
