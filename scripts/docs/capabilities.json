@@ -166,5 +166,19 @@
       "packages/agent/src/dkg-agent-rfc64-owed-share-inventory.ts",
       "packages/publisher/src/ordinary-swm-observation.ts"
     ]
+  },
+  {
+    "name": "Shared-memory restart readiness",
+    "page": "docs/use-dkg/publish-and-query.md",
+    "availability": "source only",
+    "baseline": "",
+    "owner": "DKG maintainers",
+    "reviewedOn": "2026-12-01",
+    "validation": "Regression tests cover pending authority, local-caller grants, policy denials and query retry; installed-node restart smoke pending",
+    "sources": [
+      "packages/agent/src/swm-read-admission.ts",
+      "packages/agent/test/query-refused-aggregate.test.ts",
+      "packages/cli/test/bounded-query.test.ts"
+    ]
   }
 ]
