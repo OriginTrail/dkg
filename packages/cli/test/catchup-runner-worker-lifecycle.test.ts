@@ -275,6 +275,16 @@ describe('WorkerCatchupRunner agent bridge', () => {
     expect(posted.result.authoritativePeerId).toBeUndefined();
   });
 
+  it.each([false, true])('carries reserved-only admission through the bridge, selected=%s', async selected => {
+    const { agent, calls } = bridgeAgent();
+    await invokeThroughBridge(agent, 'syncSharedMemory', ['peer-a', 'cg-x', 2000, 'catchup-foreground', selected, true]);
+    const invoked = selected ? calls.selectedShared : calls.shared;
+    expect(invoked).toHaveLength(1);
+    expect(invoked[0]!.at(-1)).toMatchObject({ reservedSlotOnly: true, priority: 2000, source: 'catchup-foreground' });
+    await invokeThroughBridge(agent, 'syncSharedMemory', ['peer-a', 'cg-x', 2000, 'catchup-foreground', selected, 'true']);
+    expect(invoked[1]!.at(-1)).not.toHaveProperty('reservedSlotOnly');
+  });
+
   it('clamps an unbounded RPC source at the untrusted edge', async () => {
     // A worker RPC argument crossed a structured-clone boundary, so its
     // compile-time type guaranteed nothing. If an identifier-bearing value
@@ -644,13 +654,13 @@ describe('WorkerCatchupRunner agent bridge', () => {
       rfc64PrivateRootSwmOnLegacyLaneV1: privateMember,
     });
     const member = await invokeThroughBridge(agent, 'syncSharedMemory',
-      ['peer-curator', 'cg-private-member', 2000, 'catchup-foreground', true]);
+      ['peer-curator', 'cg-private-member', 2000, 'catchup-foreground', true, true]);
     expect(member.result).toEqual({ kind: 'legacy-shared-memory-fallback', shared: {} });
     expect(calls.shared).toHaveLength(1);
     expect(calls.selectedShared).toEqual([]);
 
     const outsider = await invokeThroughBridge(agent, 'syncSharedMemory',
-      ['peer-curator', 'cg-outsider', 2000, 'catchup-foreground', true]);
+      ['peer-curator', 'cg-outsider', 2000, 'catchup-foreground', true, true]);
     expect(outsider.result).toEqual({ kind: 'catchup-plane-not-attempted', reason: 'selected-lane-refused' });
     expect(calls.shared).toHaveLength(1);
     expect(privateMember).toHaveBeenCalledWith('cg-private-member');

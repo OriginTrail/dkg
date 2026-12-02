@@ -1955,14 +1955,14 @@ describe('catchup-runner-worker-impl bounded fan-out (sync-storm mitigation C-1)
     expect(callOrder).toEqual(['durable-1', 'durable-2', 'shared']);
   });
 
-  it('returns deferred after the wall-clock durable retry budget and never starts dependent SWM', async () => {
+  it('returns deferred after the wall-clock durable retry budget and admits SWM only in its independent reserve', async () => {
     let durableCalls = 0;
     let sharedCalls = 0;
     const finalizeCalls: unknown[][] = [];
 
     const result = await runWorkerCatchup(
       { contextGraphId: 'cg-persistently-deferred', includeSharedMemory: true },
-      async (method) => {
+      async (method, args) => {
         switch (method) {
           case 'prepareCatchup':
             return { preferredPeerId: undefined, isPrivateContextGraph: false, peerIds: ['peer-1'], connectedPeers: 1 };
@@ -1981,6 +1981,7 @@ describe('catchup-runner-worker-impl bounded fan-out (sync-storm mitigation C-1)
             };
           case 'syncSharedMemory':
             sharedCalls += 1;
+            expect(args[5]).toBe(true);
             return sharedResult();
           case 'finalizeCatchup':
             finalizeCalls.push([]);
@@ -1997,9 +1998,9 @@ describe('catchup-runner-worker-impl bounded fan-out (sync-storm mitigation C-1)
     // deadline arithmetic — that attempts are governed by the clock, not by a
     // fixed attempt count — is pinned in packages/agent/test/catchup-policy.test.ts.
     expect(durableCalls).toBeGreaterThanOrEqual(2);
-    expect(sharedCalls).toBe(0);
+    expect(sharedCalls).toBe(1);
     expect(result.deferredBackpressure).toBe(1);
-    expect(result.peersResponded).toBe(0);
+    expect(result.peersResponded).toBe(1);
     expect(result.peersSucceeded).toBe(0);
     expect(finalizeCalls).toEqual([]);
   });

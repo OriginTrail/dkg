@@ -438,6 +438,7 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
 
   // Isolate per-peer failures: if one peer's sync steps throw, aggregate what we
   // can from the other peers instead of failing the entire subscribe/catch-up.
+  const reservedSharedMemoryPeers = new Set<string>();
   const syncPeer = async (peerId: string, pass: CatchupPassContext): Promise<PeerRound> => {
     // A graph-owner bridge peer is only the scheduler entry point. It is not
     // evidence that this peer is the metadata-resolved curator and therefore
@@ -485,7 +486,7 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
             verifiedPrivateOnlyResponses: rawDurable.verifiedPrivateOnlyResponses ?? 0,
           }));
     const syncSharedMemory = (
-      { priority, source }: CatchupPlaneContext,
+      { priority, source }: CatchupPlaneContext, reservedSlotOnly = reservedSharedMemoryPeers.has(peerId),
     ): Promise<CatchupSharedMemoryPlane | NotAttemptedPlane> => {
       // A foreground subscribe job is already scoped to one explicit CG. For
       // public SWM, make RFC-64 selected scheduling and bounded continuation the
@@ -505,6 +506,7 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
         priority,
         source,
         policy.selectedSchedulingRequested,
+        ...(reservedSlotOnly ? [true] : []),
       )
         .then((result) => (isCatchupPlaneNotAttempted(result)
           ? result
@@ -564,16 +566,14 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
     const round = await runCatchupPlanesWithPolicy({
       mode: 'foreground',
       includeSharedMemory: needSharedMemory,
-      // Preserve the durable-before-SWM dependency for ordinary candidates.
-      // Only an explicit graph-complete SWM provider earns the shared-first
-      // optimization; selected scheduling still applies when the SWM plane is
-      // admitted below.
       planeOrder: needSharedMemory && authoritativeSharedMemoryPeerIds.has(peerId)
         ? 'shared-first'
         : 'durable-first',
       syncDurable,
       syncSharedMemory,
+      syncReservedSharedMemory: (context) => syncSharedMemory(context, true),
     });
+    if ((round.durable?.deferredBackpressure ?? 0) > 0) reservedSharedMemoryPeers.add(peerId);
     return {
       peerId,
       fromDurableAuthority,

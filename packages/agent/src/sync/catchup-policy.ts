@@ -161,6 +161,9 @@ export interface CatchupPlanePolicyOptions<
   planeOrder?: 'durable-first' | 'shared-first';
   syncDurable: (context: CatchupPlaneContext) => Promise<TDurable>;
   syncSharedMemory: (context: CatchupPlaneContext) => Promise<TShared>;
+  /** Optional independent admission that MUST use only the SWM reserve.
+   * A durable deferral remains in the result; successful SWM cannot prove VM. */
+  syncReservedSharedMemory?: (context: CatchupPlaneContext) => Promise<TShared>;
 }
 
 export interface CatchupPlanePolicyResult<
@@ -359,8 +362,8 @@ export async function runCatchupPlaneWithPolicy<T extends CatchupPlaneResult>(
  * Canonical foreground/background catch-up policy shared by the in-agent and
  * worker-backed runners. Durable-first remains the default. A caller with an
  * independently verified graph-complete SWM authority may request shared-first;
- * whichever plane leads owns the deferral boundary, so the second plane never
- * consumes capacity after the leading plane was locally deferred.
+ * a deferred leading plane suppresses the second plane unless the caller supplies
+ * an independent reserved-only SWM admission after durable deferral.
  */
 export function runCatchupPlanesWithPolicy<
   TDurable extends CatchupPlaneResult,
@@ -404,6 +407,11 @@ export async function runCatchupPlanesWithPolicy<
     return { durable, shared, skippedPlanes: {} };
   }
   const durable = await runCatchupPlaneWithPolicy(options.mode, options.syncDurable, options);
+  if (options.includeSharedMemory && (durable.deferredBackpressure ?? 0) > 0
+    && options.syncReservedSharedMemory) {
+    const shared = await runCatchupPlaneWithPolicy(options.mode, options.syncReservedSharedMemory, options);
+    return { durable, shared, skippedPlanes: {} };
+  }
   if (!options.includeSharedMemory || (durable.deferredBackpressure ?? 0) > 0) {
     return {
       durable,

@@ -533,7 +533,7 @@ function syncAdmissionTerms(
         limit,
         automaticBackgroundLimit: automaticBackgroundLimits.get(policy) ?? limit,
         reserve,
-        reservedOnly: reserve !== undefined && options.reservedSlotOnly === true,
+        reservedOnly: options.reservedSlotOnly === true,
         label: options.label,
         contextGraphId: options.contextGraphId,
         source: normalizedSource,
@@ -546,7 +546,7 @@ function syncAdmissionTerms(
       priority: options.priority ?? 0,
       priorityClass: options.priorityClass ?? 'default',
       agingThresholdMs: options.agingThresholdMs ?? DEFAULT_SYNC_PRIORITY_AGING_MS,
-      queueLimit: ownQueue?.limit ?? queueLimit,
+      queueLimit: options.reservedSlotOnly && !reserve ? 0 : ownQueue?.limit ?? queueLimit,
     },
   };
 }
@@ -829,7 +829,7 @@ export function syncAdmissionWouldBeRefused(
   policy: SyncGlobalBackpressurePolicy,
   options: SyncAdmissionOptions = {},
 ): boolean {
-  if (policy.limit === undefined) return false;
+  if (policy.limit === undefined) return options.reservedSlotOnly === true;
   return queue.wouldRefuse(syncAdmissionTerms(policy, { ...options, label: 'probe' }).queued);
 }
 
@@ -854,6 +854,9 @@ export async function withGlobalSyncBackpressure<T>(
         ? options.signal.reason
         : new Error(String(options.signal.reason ?? 'Sync admission aborted'));
     }
+    if (options.reservedSlotOnly) throw new SyncBackpressureBusyError(
+      `Sync backpressure rejected ${options.label}: reserved-only admission requires an enabled reserve`, 'queue_full',
+    );
     return work();
   }
   let admission: PriorityAdmission<GlobalQueuePayload>;

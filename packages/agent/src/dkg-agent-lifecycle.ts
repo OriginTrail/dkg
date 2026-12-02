@@ -6948,15 +6948,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     const coordinatedRecovery = (this.config.syncContextGraphs ?? []).includes(contextGraphId);
     let catchupPeers = syncCapable;
 
-    // Run per-peer syncs in parallel. Without parallelism a curated CG
-    // denial walks the whole peer set sequentially with 30s+ timeouts
-    // each, causing the /api/subscribe catchup job to take minutes to
-    // report denial and the UI to give up. We feed per-peer results into
-    // v10-rc's new diagnostics shape (bytesReceived / resumedPhases /
-    // deniedPhases, from `runDurableSync`), then translate `deniedPhases`
-    // into HEAD's `accessDeniedPeers` counter so the existing daemon
-    // catchup-status endpoint and UI keep working — see
-    // `cli/src/daemon.ts` subscribe job and `catchup-runner.ts`.
+    // Bounded peer parallelism prevents serial denial timeouts from stalling a
+    // subscribe job. Preserve each plane's diagnostics and distinct denied peers.
     const emptyShared = (): SharedMemorySyncResult =>
       emptySharedMemorySyncResult(1);
     // Bounded fan-out: at most CATCHUP_MAX_CONCURRENT_PEER_SYNCS peer syncs run
@@ -6967,6 +6960,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     // reads then dead-aired behind them). Every selected peer is still synced
     // and the result array is unchanged (input order, one entry per peer) — the
     // load is just staggered into waves.
+    const reservedSharedMemoryPeers = new Set<string>();
     let results: Array<{
       durable: DurableSyncResult;
       shared: SharedMemorySyncResult | null;
@@ -7027,10 +7021,11 @@ export class LifecycleSyncMethods extends DKGAgentBase {
               undefined,
               { ...(priority === undefined ? {} : { priority }), source },
             ).catch(() => createFailedPeerDurableSyncResult()),
-            syncSharedMemory: ({ priority, source }) => this.syncSharedMemoryFromPeerDetailed(
-              remotePeerId,
-              [contextGraphId],
-              { ...(priority === undefined ? {} : { priority }), source },
+            syncSharedMemory: (admission) => this.syncSharedMemoryFromPeerDetailed(
+              remotePeerId, [contextGraphId], admission,
+            ).catch(emptyShared),
+            syncReservedSharedMemory: (admission) => this.syncSharedMemoryFromPeerDetailed(
+              remotePeerId, [contextGraphId], { ...admission, reservedSlotOnly: true },
             ).catch(emptyShared),
           });
         },
@@ -7071,6 +7066,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       const durablePhaseFailed = durableProgress.phaseFailed;
       const sharedPhaseFailed = Boolean(sharedProgress?.phaseFailed);
       const durableDeferred = durableProgress.deferredByBackpressure;
+      if (durableDeferred) reservedSharedMemoryPeers.add(remotePeerId);
       const sharedDeferred = Boolean(sharedProgress?.deferredByBackpressure);
       const peerDeferred = durableDeferred || sharedDeferred;
       const peerDeniedRound = durableProgress.denied || Boolean(sharedProgress?.denied);
@@ -7254,7 +7250,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
                   ({ priority, source }) => this.syncSharedMemoryFromPeerDetailed(
                     remotePeerId,
                     [contextGraphId],
-                    { ...(priority === undefined ? {} : { priority }), source },
+                    { priority, source, reservedSlotOnly: reservedSharedMemoryPeers.has(remotePeerId) },
                   ).catch(emptyShared),
                   { sourceOverride: stats?.sourceOverride },
                 );
