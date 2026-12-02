@@ -78,6 +78,42 @@ describe('sync plan generation ownership', () => {
     await expect(old(1, undefined)).rejects.toThrow('expired');
     expect(await fresh(1, undefined)).toBe('new');
   });
+
+  it('retries a cancelled replacement without refresh while the older load is still pending', async () => {
+    const memo = createSessionPlanMemo<string>(60_000, 2);
+    const held = deferred<string>();
+    const old = memo.get('scope', () => held.promise, { refreshGeneration: 'old' });
+    const abort = new AbortController();
+    const cancelledLoader = vi.fn(async () => 'cancelled');
+    const cancelled = memo.get('scope', cancelledLoader, {
+      refresh: true, refreshGeneration: 'new', signal: abort.signal,
+    }).catch(error => error);
+    abort.abort(new Error('cancel replacement'));
+    expect((await cancelled).message).toBe('cancel replacement');
+    const retryLoader = vi.fn(async () => 'new');
+    const retry = memo.get('scope', retryLoader, { refresh: false, refreshGeneration: 'new' });
+    expect(retryLoader).not.toHaveBeenCalled();
+    held.resolve('old');
+    expect(await old).toBe('old');
+    expect(await retry).toBe('new');
+    expect(cancelledLoader).not.toHaveBeenCalled();
+    expect(retryLoader).toHaveBeenCalledOnce();
+    expect(await memo.get('scope', retryLoader, { requireExisting: true, refreshGeneration: 'new' })).toBe('new');
+    expect(retryLoader).toHaveBeenCalledOnce();
+  });
+
+  it('retries a failed refresh without refresh instead of reusing the older cached plan', async () => {
+    const memo = createSessionPlanMemo<string>(60_000, 2);
+    await memo.get('scope', async () => 'old', { refreshGeneration: 'old' });
+    await expect(memo.get('scope', async () => { throw new Error('refresh failed'); }, {
+      refresh: true, refreshGeneration: 'new',
+    })).rejects.toThrow('refresh failed');
+    const retryLoader = vi.fn(async () => 'new');
+    expect(await memo.get('scope', retryLoader, { refresh: false, refreshGeneration: 'new' })).toBe('new');
+    expect(retryLoader).toHaveBeenCalledOnce();
+    expect(await memo.get('scope', retryLoader, { requireExisting: true, refreshGeneration: 'new' })).toBe('new');
+    expect(retryLoader).toHaveBeenCalledOnce();
+  });
 });
 
 
