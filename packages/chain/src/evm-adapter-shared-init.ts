@@ -62,10 +62,16 @@ export class SharedAdapterInitialization {
     return this.#observers.size;
   }
 
+  /** Shared lifetime check for initialization and lazy binding owners. */
+  assertAlive(): void {
+    if (this.#destroyed) throw new Error('chain adapter was destroyed and is not initialized again');
+  }
+
   /** Resolves once the adapter is initialized, by a run this caller shares. */
   async ensure(): Promise<void> {
+    this.assertAlive();
     while (!this.host.isInitialized()) {
-      if (this.#destroyed) throw new Error('chain adapter was destroyed and is not initialized again');
+      this.assertAlive();
       const starter = activeRpcRequestContext();
       const observer = starter.onProgress === undefined
         ? undefined
