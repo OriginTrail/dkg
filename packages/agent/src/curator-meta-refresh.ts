@@ -41,6 +41,7 @@ import type {
   SyncPageResult,
 } from './sync/requester/page-fetch.js';
 import type { SyncPhase } from './sync/auth/request-build.js';
+import { curatorMetaRefreshSourceKey } from './curator-meta-refresh-source.js';
 import { stripLiteral } from './dkg-agent-utils.js';
 import { isCanonicalAuthoritativeContextGraphId } from
   './context-graph-binding-state.js';
@@ -578,6 +579,9 @@ function replaceCuratorMetaProjectionSparql(
           ) ||
           STRSTARTS(STR(?staleSubject), ${JSON.stringify(delegationPrefix)})
         )
+        FILTER NOT EXISTS {
+          GRAPH <${stagingGraph}> { ?staleSubject ?stalePredicate ?staleObject . }
+        }
       }
     }
     UNION
@@ -861,21 +865,6 @@ async function executeCuratorMetaRefresh(
   } finally {
     agent.metaRefreshTimestamps.set(contextGraphId, Date.now());
   }
-}
-
-/**
- * Generation identity for result sharing. A relayed (binding-stripped) run and
- * an authenticated curator run against the same peer are different contracts:
- * neither may be satisfied by the other's result, though both still serialize
- * on the target graph.
- */
-function curatorMetaRefreshSourceKey(
-  curatorPeerId: string,
-  options: CuratorMetaRefreshOptions,
-): string {
-  return options.ignoreRegistrationBinding === true
-    ? `${curatorPeerId}\u0000relayed`
-    : curatorPeerId;
 }
 
 function scheduleCuratorMetaRefresh(

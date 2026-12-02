@@ -171,6 +171,54 @@ const keysOf = (rows: readonly Quad[]) => [...new Set(rows.map(key))].sort();
 const projectionOf = async (store: TripleStore) => keysOf(await metaRows(store));
 
 describe.each(['subject replacement', 'staged update'] as const)('a node\'s member list through the %s', (path) => {
+  it.each([false, true])('does not share a definition-only queued refresh with an owner-tied member update (force=%s)', async force => {
+    const store = await holding([...HELD_DEFINITION, ...HELD_MEMBER_LIST]);
+    const agent = refreshAgent(asSeenThrough(store, path), served(OWNER));
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const fetch = agent.fetchSyncPages;
+    let calls = 0;
+    agent.fetchSyncPages = async () => { if (++calls === 1) await held; return fetch(); };
+    const initial = runCuratorMetaRefreshFromPeer(agent, contextGraphId, SERVING_PEER_ID, RELAYED);
+    const requests = [initial];
+    try {
+      await vi.waitFor(() => expect(calls).toBe(1));
+      requests.push(runCuratorMetaRefreshFromPeer(agent, contextGraphId, SERVING_PEER_ID, RELAYED));
+      requests.push(runCuratorMetaRefreshFromPeer(agent, contextGraphId, SERVING_PEER_ID,
+        { ...RELAYED, force, acceptMemberList: true }));
+      // Identical callers still share the one pending authoritative refresh.
+      requests.push(runCuratorMetaRefreshFromPeer(agent, contextGraphId, SERVING_PEER_ID,
+        { ...RELAYED, force, acceptMemberList: true }));
+      release();
+      expect(await Promise.all(requests)).toEqual([true, true, true, true]);
+      expect(calls).toBe(3);
+      expect(await projectionOf(store)).toEqual(keysOf([...served(OWNER), LOCAL_REVOCATION]));
+    } finally { release(); await Promise.allSettled(requests); }
+  });
+
+  it.each([
+    { expectedCuratorAddress: SERVED_MEMBER },
+    { memberProof: { approvedAgentAddress: SERVED_MEMBER, expectedDelegateePeerId: SERVING_PEER_ID } },
+  ])('runs the queued caller\'s own authority validation: %j', async validation => {
+    const store = await holding([...HELD_DEFINITION, ...HELD_MEMBER_LIST]);
+    const agent = refreshAgent(asSeenThrough(store, path), served(OWNER));
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const fetch = agent.fetchSyncPages;
+    let calls = 0;
+    agent.fetchSyncPages = async () => { if (++calls === 1) await held; return fetch(); };
+    const requests = [runCuratorMetaRefreshFromPeer(agent, contextGraphId, SERVING_PEER_ID, RELAYED)];
+    try {
+      await vi.waitFor(() => expect(calls).toBe(1));
+      requests.push(runCuratorMetaRefreshFromPeer(agent, contextGraphId, SERVING_PEER_ID, RELAYED));
+      requests.push(runCuratorMetaRefreshFromPeer(agent, contextGraphId, SERVING_PEER_ID, { ...RELAYED, ...validation }));
+      release();
+      expect(await Promise.all(requests)).toEqual([true, true, false]);
+      expect(calls).toBe(3);
+      expect(await projectionOf(store)).toEqual(keysOf([...servedDefinition(OWNER), ...HELD_MEMBER_LIST]));
+    } finally { release(); await Promise.allSettled(requests); }
+  });
+
   it('stays as it is when a peer the caller did not tie to the curator serves the definition', async () => {
     const store = await holding([...HELD_DEFINITION, ...HELD_MEMBER_LIST]);
     const agent = refreshAgent(asSeenThrough(store, path), served(OWNER));
