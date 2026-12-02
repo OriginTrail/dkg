@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import {
-  formatSparqlTerm,
   contextGraphDataGraphUri,
   contextGraphMetaGraphUri,
   createOperationContext,
@@ -588,14 +587,9 @@ async function atomicallyReplaceCuratorMetaSnapshot(
     agent.oversizeTombstoneLog.record(filtered.dropped, 'curator-meta-refresh');
     throw new Error('Refusing partial curator metadata replacement: snapshot contains oversized literals');
   }
-  // VALUES stays inside the one atomic MODIFY request. Independently committed
-  // scratch graphs can leak unpublished authority through unscoped queries.
-  const freshRows = `VALUES (?freshSubject ?freshPredicate ?freshObject) { ${snapshot.map(quad => (
-    `(${formatSparqlTerm(quad.subject, { position: 'subject' })} ${formatSparqlTerm(quad.predicate, { position: 'predicate' })} ${formatSparqlTerm(quad.object, { position: 'object' })})`
-  )).join('\n')} }`;
   const update = keepsLocalMemberList
-    ? replaceCuratorMetaDefinitionSparql(contextGraphId, metaGraph, freshRows)
-    : replaceCuratorMetaProjectionSparql(contextGraphId, metaGraph, freshRows);
+    ? replaceCuratorMetaDefinitionSparql(contextGraphId, metaGraph, snapshot)
+    : replaceCuratorMetaProjectionSparql(contextGraphId, metaGraph, snapshot);
   // Preparation performs no writes. Revalidate immediately before activation.
   if (!(await activationHolds())) return false;
   invalidateTargetProjections();

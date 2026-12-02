@@ -18,7 +18,7 @@ import {
   type EvmAddressV1,
   type OperationContext,
 } from '@origintrail-official/dkg-core';
-import { OxigraphStore, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
+import { ChangelogStore, OxigraphStore, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -165,6 +165,17 @@ async function metaRows(store: TripleStore): Promise<Quad[]> {
   if (result.type !== 'bindings') throw new Error('expected _meta bindings');
   return result.bindings.map((row) => ({ subject: row['s']!, predicate: row['p']!, object: row['o']!, graph: metaGraph }));
 }
+
+it('refreshes literal descriptions naming reserved IRIs through an enabled changelog and records the mutation', async () => {
+  const raw = await holding([...HELD_DEFINITION, ...HELD_MEMBER_LIST]);
+  const store = new ChangelogStore(raw);
+  const description = rootRow('https://schema.org/description', literal('See <urn:dkg:changelog> and <urn:dkg:graph-sync-index>; "quoted" 日本語'));
+  const agent = refreshAgent(store, [...served(OWNER), description]);
+  await expect(runCuratorMetaRefreshFromPeer(agent, contextGraphId, SERVING_PEER_ID, RELAYED)).resolves.toBe(true);
+  expect(await metaRows(raw)).toContainEqual(description);
+  expect(await store.headSeq()).toBeGreaterThan(0);
+  await expect(store.update('INSERT DATA { GRAPH <urn:dkg:changelog> { <urn:s> <urn:p> "bad" } }')).rejects.toThrow(/reserved/i);
+});
 
 const key = (quad: Quad) => `${quad.subject} ${quad.predicate} ${quad.object}`;
 const keysOf = (rows: readonly Quad[]) => [...new Set(rows.map(key))].sort();

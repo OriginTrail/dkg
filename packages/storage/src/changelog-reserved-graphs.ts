@@ -1,3 +1,4 @@
+import { prepareSparql } from '@origintrail-official/dkg-rdf-utils/sparql';
 import type { Quad } from './triple-store.js';
 import { isAtomicGraphReplaceStagingGraph } from './atomic-graph-replace.js';
 
@@ -30,10 +31,18 @@ export class ChangelogReservedGraphs {
    * reserved plane's integrity ultimately rests on it being reconcile-derived.
    */
   assertNoReservedRef(sparql: string, op: string): void {
-    for (const g of this.reserved) {
-      if (sparql.includes(`<${g}>`)) {
+    // Most writes cannot mention this plane; avoid tokenizing their RDF payload.
+    if (![...this.reserved].some(graph => sparql.includes(`<${graph}>`)) && !/\\[uU]/.test(sparql)) return;
+    const prepared = prepareSparql(sparql);
+    if (prepared.status !== 'valid' || prepared.unterminated) {
+      throw new Error(`ChangelogStore: ${op} cannot validate reserved graph references in malformed SPARQL`);
+    }
+    // String payloads and comments are opaque: a metadata description naming
+    // "<urn:dkg:changelog>" is not a reference to the graph itself.
+    for (const token of prepared.tokens) {
+      if (token.kind === 'iri' && this.reserved.has(token.logicalValue)) {
         throw new Error(
-          `ChangelogStore: ${op} references the reserved changelog graph <${g}>, ` +
+          `ChangelogStore: ${op} references the reserved changelog graph <${token.logicalValue}>, ` +
             `which is not writable through the public store API.`,
         );
       }

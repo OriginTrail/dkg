@@ -17,6 +17,7 @@
 
 import {
   assertSafeIri,
+  formatSparqlTerm,
   contextGraphDataGraphUri,
   DKG_ONTOLOGY,
 } from '@origintrail-official/dkg-core';
@@ -107,8 +108,9 @@ export async function readLocalMemberListRootRows(
 export function replaceCuratorMetaDefinitionSparql(
   contextGraphId: string,
   metaGraph: string,
-  freshRows: string,
+  snapshot: readonly Quad[],
 ): string {
+  const freshRows = replacementValues(snapshot);
   const root = assertSafeIri(contextGraphDataGraphUri(contextGraphId));
   assertSafeIri(metaGraph);
   const memberList = MEMBER_LIST_ROOT_PREDICATES.map((predicate) => `<${assertSafeIri(predicate)}>`).join(', ');
@@ -143,8 +145,9 @@ export function replaceCuratorMetaDefinitionSparql(
 export function replaceCuratorMetaProjectionSparql(
   contextGraphId: string,
   metaGraph: string,
-  freshRows: string,
+  snapshot: readonly Quad[],
 ): string {
+  const freshRows = replacementValues(snapshot);
   const contextGraphUri = assertSafeIri(contextGraphDataGraphUri(contextGraphId));
   const delegationPrefix = `did:dkg:agent-delegation:${contextGraphId}:`;
   assertSafeIri(metaGraph);
@@ -198,4 +201,11 @@ export function replaceCuratorMetaProjectionSparql(
       ${freshRows}
     }
   }`;
+}
+
+/** Keep the VALUES columns and template variables under one owner. */
+function replacementValues(snapshot: readonly Quad[]): string {
+  return `VALUES (?freshSubject ?freshPredicate ?freshObject) { ${snapshot.map(quad => (
+    `(${formatSparqlTerm(quad.subject, { position: 'subject' })} ${formatSparqlTerm(quad.predicate, { position: 'predicate' })} ${formatSparqlTerm(quad.object, { position: 'object' })})`
+  )).join('\n')} }`;
 }

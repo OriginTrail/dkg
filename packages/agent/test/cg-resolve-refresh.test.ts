@@ -799,8 +799,14 @@ describe('refreshMetaFromCurator', () => {
       } finally { await store.close(); }
     });
 
-    it.each(['embedded', 'worker', 'http', 'blazegraph'].flatMap(backend => [true, false].map(accepted => ({ backend, accepted }))))(
-      'keeps prepared metadata invisible while activation waits on $backend, accepted=$accepted', async ({ backend, accepted }) => {
+    // HTTP adapters use the hermetic Oxigraph endpoint unless explicitly pointed
+    // at a native engine. Required native Blazegraph qualification lives in test-live.
+    it.each(['embedded', 'worker', 'http', 'blazegraph'].flatMap(backend => [true, false].map(accepted => ({
+      backend, accepted,
+      engine: backend === 'blazegraph' && process.env.BLAZEGRAPH_TEST_URL ? 'native Blazegraph'
+        : backend === 'http' && process.env.CURATOR_META_NATIVE_QUERY_URL ? 'native Oxigraph' : 'embedded Oxigraph',
+    }))))(
+      'keeps prepared metadata invisible with $backend adapter over $engine while activation waits, accepted=$accepted', async ({ backend, accepted }) => {
       const endpoint = backend === 'http' || backend === 'blazegraph' ? await startOxigraphSparqlEndpoint() : undefined;
       const store = backend === 'embedded' ? new OxigraphStore() : backend === 'worker' ? new OxigraphWorkerStore()
         : backend === 'blazegraph' ? new BlazegraphStore(process.env.BLAZEGRAPH_TEST_URL ?? endpoint!.queryEndpoint)
