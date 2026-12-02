@@ -1,3 +1,4 @@
+import type { PromoteExecutionAuthority } from './assertion-promote-types.js';
 import type { ShareReconciliationInput, ShareReconciliationResult } from './share-reconciliation.js';
 import type { ShareCompletionEvidence } from './share-completion-evidence.js';
 import type { PromoteNoEffectProof } from './promote-no-effect-rejection.js';
@@ -308,6 +309,8 @@ export interface AsyncPromoteQueue {
   // Worker-side surface — used by the in-process worker loop (PR #3); never
   // exposed via HTTP. Each worker passes its own opaque `workerId` (typically
   // the daemon process id + a slot index).
+  /** Ephemeral, process-local execution authority using this queue's lease clock; never HTTP supplied. */
+  createExecutionAuthority(jobId: string, claimToken: string, assertRunning: () => void): PromoteExecutionAuthority;
   claimNext(workerId: string): Promise<PromoteJob | null>;
   heartbeat(jobId: string, claimToken: string): Promise<void>;
   recordCommitMarker(jobId: string, claimToken: string, step: PromoteCommitMarkerStep): Promise<void>;
