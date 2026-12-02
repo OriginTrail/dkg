@@ -958,6 +958,30 @@ describe('OnDemandAgentsPhonebookFetcher.ensureWallets for a peer to route to', 
     expect(h.syncCalls).toHaveLength(2);
   });
 
+  it('does not suppress peer discovery because only the other outstanding key need is missing', async () => {
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const wallet = OWNER.toLowerCase();
+    const h = createHarness({ sync: async () => {
+      await held;
+      h.phonebook.add(wallet);
+      return complete(75_141);
+    } });
+    const requests = [h.fetcher.ensureWallets([OWNER], undefined, 'peer')];
+    try {
+      await vi.waitFor(() => expect(h.syncCalls).toHaveLength(1));
+      requests.push(h.fetcher.ensureWallets([wallet], undefined, 'key'));
+      await new Promise<void>(resolve => setImmediate(resolve));
+      release();
+      expect((await Promise.all(requests)).map(known => [...known])).toEqual([[wallet], []]);
+      expect(h.info.at(-1)).toContain('recipientsResolved=0/1');
+      h.phonebook.delete(wallet);
+      h.advance(AGENTS_PHONEBOOK_FETCH_COOLDOWN_MS + 1);
+      expect([...(await h.fetcher.ensureWallets([OWNER], undefined, 'peer'))]).toEqual([wallet]);
+      expect(h.syncCalls).toHaveLength(2);
+    } finally { release(); await Promise.allSettled(requests); await h.fetcher.close(); }
+  });
+
   it('keeps asking when no complete Core phonebook answered: the Core may have been overloaded', async () => {
     const h = createHarness({ syncAddsWallets: [], sync: async () => ({ fetchedTriples: 10, insertedTriples: 10, complete: false }) });
     await h.fetcher.ensureWallets([OWNER], undefined, 'peer');
