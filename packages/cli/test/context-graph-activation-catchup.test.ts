@@ -473,7 +473,7 @@ describe('a subscription restored unsynced is caught up', () => {
     expect(runs).toEqual([]);
   });
 
-  it.each([true, false])('fences migration writes when activation stops during confirmation (confirmed: %s)', async confirmed => {
+  it.each([true, false])('fences migration reads and writes when activation stops during confirmation (confirmed: %s)', async confirmed => {
     const member = memberEdge();
     const runs = runner([cleanEmptyRound]);
     const { stop } = start(member);
@@ -485,11 +485,13 @@ describe('a subscription restored unsynced is caught up', () => {
     vi.spyOn(member.agent, 'hasConfirmedMetaState').mockImplementation(async () => {
       entered(); await held; return confirmed;
     });
+    const reads = vi.spyOn(member.store as ContextGraphReadinessStore, 'getContextGraphReadinessProvenance');
     const writes = vi.spyOn(member.store, 'setContextGraphReadinessProvenance');
     const marks = vi.spyOn(member.agent, 'markContextGraphSubscriptionState');
     member.agent.eventBus.emit(DKGEvent.CONTEXT_GRAPH_SUBSCRIPTION_ACTIVATED, { contextGraphId: CG });
-    try { await waiting; stop(); } finally { release(); }
+    try { await waiting; reads.mockClear(); stop(); } finally { release(); }
     await new Promise(resolve => setImmediate(resolve));
+    expect(reads).not.toHaveBeenCalled();
     expect(writes).not.toHaveBeenCalled();
     expect(marks).not.toHaveBeenCalled();
     expect(member.subscription()).toBe(legacy);
