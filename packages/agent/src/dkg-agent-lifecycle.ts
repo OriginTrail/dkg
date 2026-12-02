@@ -7195,7 +7195,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         ));
       if (responded) peersResponded.add(remotePeerId);
       if (
-        !progress.transportFailed
+        !reservedSharedMemoryPeers.has(remotePeerId) && !progress.transportFailed
         && !progress.phaseFailed
         && !progress.denied
         && !progress.deferredByBackpressure

@@ -127,6 +127,23 @@ it('carries reserved-only admission into inline catch-up continuations without e
   const result = await agent.runCatchupOverPeers(cg, true, [{ toString: () => peer }], { swmCatchupPassConfig: { budgetMs: 60_000, maxPasses: 2 } });
   expect(admissions).toHaveLength(2);
   for (const admission of admissions) expect(admission).toMatchObject({ reservedSlotOnly: true, source: 'catchup-background' });
-  expect(result).toMatchObject({ deferredBackpressure: 1, dataSynced: 0, sharedMemoryCompletedCleanly: true });
+  expect(result).toMatchObject({ peersSucceeded: 0, deferredBackpressure: 1, dataSynced: 0, sharedMemoryCompletedCleanly: true });
   expect(result.diagnostics.durable.deferredBackpressure).toBe(1);
+  // Feed the actual accumulator result into the post-approval caller. Even a
+  // confirmed member definition must not turn deferred VM work into success.
+  const broadcast = vi.fn(async () => undefined);
+  const catchup = vi.fn(async () => result);
+  const postApproval = Object.assign(Object.create(agent), {
+    resolveApprovedMemberAcceptance: async () => ({ proof: {}, accessPolicy: 'public' }),
+    networkAdmissionCoordinator: { ensureAdmitted: async () => true },
+    ensurePeerConnected: async () => undefined,
+    node: { libp2p: { getConnections: () => [{ remotePeer: { toString: () => peer } }] } },
+    refreshMetaFromCurator: async () => true,
+    hasConfirmedApprovedMemberMetaState: async () => true,
+    runCatchupOverPeers: catchup,
+    syncContextGraphFromConnectedPeers: broadcast,
+  });
+  await postApproval.runImmediatePostApprovalSync(cg, peer);
+  expect(catchup).toHaveBeenCalledOnce();
+  expect(broadcast).toHaveBeenCalledWith(cg, { includeSharedMemory: true });
 });

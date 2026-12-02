@@ -2414,6 +2414,30 @@ describe('#2050 continuation loop — a failed-but-productive pass earns another
     expect(result.peersNotAttempted).toBe(0);
   });
 
+  it('does not count successful SWM continuation as success for a durably deferred peer', async () => {
+    let sharedCalls = 0;
+    const result = await runWorkerCatchup({ contextGraphId: CG, includeSharedMemory: true }, async (method, args) => {
+      switch (method) {
+        case 'prepareCatchup': return { isPrivateContextGraph: false, peerIds: [PEER], connectedPeers: 1 };
+        case 'waitForSyncProtocol': return true;
+        case 'syncDurable': return { ...durableResult(), insertedDataTriples: 0, insertedTriples: 0,
+          completedPhases: 0, deferredBackpressure: 1 };
+        case 'syncSharedMemory': {
+          sharedCalls++;
+          expect(sharedMemoryRequest(args).reservedSlotOnly).toBe(true);
+          const complete = sharedCalls === 2;
+          return { ...partialSharedRound(complete ? 2 : 1, 2), failedPhases: complete ? 0 : 1 };
+        }
+        default: return null;
+      }
+    });
+    expect(sharedCalls).toBe(2);
+    expect(result).toMatchObject({ peersSucceeded: 0, deferredBackpressure: 1, dataSynced: 0 });
+    expect(result.sharedMemorySynced).toBeGreaterThan(0);
+    expect(result.diagnostics?.sharedMemory?.swmCoverage).toMatchObject({ snapshotsResolved: 2, missingCount: 0 });
+    expect(result.diagnostics?.durable?.deferredBackpressure).toBe(1);
+  });
+
   it('still runs a selected SWM continuation after authority proof', async () => {
     const CURATOR = 'peer-curator-0001';
     const OTHER = 'peer-capable-0002';

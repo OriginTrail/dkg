@@ -718,7 +718,7 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
     // completed with no timeout. Mirrors the inline
     // `syncContextGraphFromConnectedPeers` path so both runners report the
     // same shape.
-    if (catchupPeerSucceeded(
+    if (!reservedSharedMemoryPeers.has(peerId) && catchupPeerSucceeded(
       durable,
       shared,
       peerDenied,
