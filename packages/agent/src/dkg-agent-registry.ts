@@ -9,6 +9,8 @@
  */
 
 
+import { agentKeyWallet } from './author-signer.js';
+import { agentFromPreservedKeystore } from './preserved-agent-keystore.js';
 import { EncryptionKeyEnrollments } from './encryption-key-enrollment.js';
 import { PROTOCOL_MESSAGE, SYSTEM_CONTEXT_GRAPHS, createOperationContext, escapeSparqlLiteral, WORKSPACE_AGENT_ENCRYPTION_KEY_ALGORITHM_X25519, computeWorkspaceAgentEncryptionKeyProofPayload, computeWorkspaceAgentEncryptionKeyRevocationPayload, decodeWorkspaceEncryptionKey, workspaceAgentEncryptionKeyId, type OperationContext, type ProtocolOutboxMetadata, type ProtocolOutboxEntry } from '@origintrail-official/dkg-core';
 import { type Quad } from '@origintrail-official/dkg-storage';
@@ -21,7 +23,7 @@ import { advertisedRelayAddress, collectPublishableMultiaddrs, type AgentProfile
 import { connectToMultiaddr } from './p2p/peer-connect.js';
 import { NetworkAdmissionRejectedError, NetworkAdmissionInvalidPeerIdError, type NetworkAdmissionAttemptOptions } from './p2p/network-admission-coordinator.js';
 import { MultiaddrPeerTargetParseError, parseExplicitConnectTarget as parseMultiaddrExplicitConnectTarget } from './p2p/multiaddr-peer-target.js';
-import { assertAgentNameFree, generateCustodialAgent, registerSelfSovereignAgent, agentFromPrivateKey, writeKeystoreEntry, agentKeystorePath, readAgentKeystore, assertKeystoreHoldsNoPayerKey, ensureWorkspaceEncryptionKey, hashAgentToken, activeWorkspaceEncryptionKeys, appendCustodialWorkspaceEncryptionKey, revokeCustodialWorkspaceEncryptionKey, migrateLegacyWorkspaceEncryptionFields, refreshDefaultEncryptionKeyView, type AgentKeyRecord, type KeystoreEntry, type WorkspaceEncryptionKeyEntry } from './agent-keystore.js';
+import { assertAgentNameFree, generateCustodialAgent, registerSelfSovereignAgent, agentFromPrivateKey, saveAgentRecord, agentKeystorePath, readAgentKeystore, assertKeystoreHoldsNoPayerKey, ensureWorkspaceEncryptionKey, hashAgentToken, activeWorkspaceEncryptionKeys, appendCustodialWorkspaceEncryptionKey, revokeCustodialWorkspaceEncryptionKey, migrateLegacyWorkspaceEncryptionFields, refreshDefaultEncryptionKeyView, type AgentKeyRecord, type KeystoreEntry, type WorkspaceEncryptionKeyEntry } from './agent-keystore.js';
 import { externalSignerAgentPublicKey, signsThroughExternalSigner } from './external-author-signing.js';
 import { externalSignerDefaultAgent } from './default-agent.js';
 // rc.9 PR-10: JoinApprovalRetryQueue removed — substrate outbox
@@ -1083,14 +1085,26 @@ export class AgentRegistryMethods extends DKGAgentBase {
     }
     if (!opKey) return;
 
-    const record = agentFromPrivateKey(opKey, this.config.name ?? 'owner', this.config.framework);
+    const path = this.keystorePath();
+    const preserved = path ? await readAgentKeystore(path) : {};
+    const address = agentKeyWallet(opKey).address.toLowerCase();
+    const entry = preserved[address];
+    if (!entry && Object.keys(preserved).length > 0) {
+      throw new Error('Preserved default-agent keystore does not match operational wallet');
+    }
+    const restored = entry
+      ? agentFromPreservedKeystore(opKey, this.config.name ?? 'owner', this.config.framework, entry)
+      : undefined;
+    const record = restored?.record ?? agentFromPrivateKey(opKey, this.config.name ?? 'owner', this.config.framework);
+    // Save newly generated credentials before publishing their RDF identity.
+    // Valid preserved v1/v2 files retain their original bytes.
+    if (!entry || restored?.needsKeystoreWrite) await this.saveToKeystore(record, { strict: path !== null });
 
     this.localAgents.set(record.agentAddress, record);
     this.agentTokenIndex.set(record.authToken, record.agentAddress);
     this.defaultAgentAddress = record.agentAddress;
     await this.persistAgentToStore(record);
     await this.markDefaultAgent(record.agentAddress);
-    await this.saveToKeystore(record);
 
     const ctx = createOperationContext('system');
     this.log.info(ctx, `Auto-registered default agent "${record.name}" → ${record.agentAddress}`);
@@ -1134,28 +1148,7 @@ export class AgentRegistryMethods extends DKGAgentBase {
    * crashing, while the v2 daemon reads the array verbatim.
    */
   async saveToKeystore(this: DKGAgent, record: AgentKeyRecord, options: { strict?: boolean } = {}): Promise<void> {
-    const ksPath = this.keystorePath();
-    if (!ksPath) {
-      if (options.strict) throw new Error('Durable keystore is required');
-      return;
-    }
-    try {
-      const defaultActive = activeWorkspaceEncryptionKeys(record)[0];
-      await writeKeystoreEntry(ksPath, record.agentAddress, {
-        authToken: record.authToken,
-        ...(record.privateKey ? { privateKey: record.privateKey } : {}),
-        ...(record.workspaceEncryptionKeys.length
-          ? { workspaceEncryptionKeys: record.workspaceEncryptionKeys.map((k) => ({ ...k })) }
-          : {}),
-        ...(defaultActive?.encryptionKeyAlgorithm ? { encryptionKeyAlgorithm: defaultActive.encryptionKeyAlgorithm } : {}),
-        ...(defaultActive?.publicEncryptionKey ? { publicEncryptionKey: defaultActive.publicEncryptionKey } : {}),
-        ...(defaultActive?.privateEncryptionKey ? { privateEncryptionKey: defaultActive.privateEncryptionKey } : {}),
-        ...(defaultActive?.encryptionKeyProof ? { encryptionKeyProof: defaultActive.encryptionKeyProof } : {}),
-      });
-    } catch (error) {
-      if (options.strict) throw error;
-      // Non-fatal — agent still works, just won't survive restart
-    }
+    await saveAgentRecord(this.keystorePath(), record, options);
   }
 
   /**

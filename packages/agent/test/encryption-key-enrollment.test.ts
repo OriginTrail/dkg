@@ -127,7 +127,7 @@ describe('encryption-only node custody for external agents', () => {
     await writeFile(blocker, 'blocked');
     const write = vi.spyOn(agent as any, 'keystorePath').mockReturnValue(join(blocker, 'agent-keystore.json'));
     const input = await signed(challenge, wallet);
-    await expect(agent.activateEncryptionKeyEnrollment(input)).rejects.toThrow(/EEXIST|ENOTDIR|not a directory/i);
+    await expect(agent.activateEncryptionKeyEnrollment(input)).rejects.toMatchObject({ name: 'AgentKeystoreReadError', reason: 'read' });
     expect(persist).not.toHaveBeenCalled();
     expect(agent.hasLocalAgent(wallet.address)).toBe(false);
     write.mockRestore();

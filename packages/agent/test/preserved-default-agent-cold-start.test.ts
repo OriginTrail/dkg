@@ -1,0 +1,401 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { ethers } from 'ethers';
+import { MockChainAdapter } from '@origintrail-official/dkg-chain';
+import {
+  DKGAgent, agentFromPrivateKey, appendCustodialWorkspaceEncryptionKey,
+  revokeCustodialWorkspaceEncryptionKey,
+} from '../src/index.js';
+
+const dirs: string[] = [];
+const agents: DKGAgent[] = [];
+afterEach(async () => {
+  await Promise.all(agents.splice(0).map(agent => agent.store.close()));
+  await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
+async function coldAgent(privateKey: string, dataDir: string): Promise<DKGAgent> {
+  const agent = await DKGAgent.create({
+    name: 'preserved-owner',
+    dataDir,
+    chainAdapter: new MockChainAdapter(),
+    chainConfig: {
+      rpcUrl: 'http://127.0.0.1:8545',
+      hubAddress: ethers.ZeroAddress,
+      operationalKeys: [privateKey],
+    },
+  });
+  agents.push(agent);
+  return agent;
+}
+
+function digest(value: string | Buffer): string {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+describe('cold default-agent registration with an existing keystore', () => {
+  it('keeps the existing agent token and workspace encryption key byte-for-byte', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dkg-preserved-agent-'));
+    dirs.push(dir);
+    const wallet = ethers.Wallet.createRandom();
+    const original = agentFromPrivateKey(wallet.privateKey, 'preserved-owner');
+    const path = join(dir, 'agent-keystore.json');
+    const before = JSON.stringify({
+      [wallet.address.toLowerCase()]: {
+        authToken: original.authToken,
+        privateKey: wallet.privateKey,
+        workspaceEncryptionKeys: original.workspaceEncryptionKeys,
+        encryptionKeyAlgorithm: original.encryptionKeyAlgorithm,
+        publicEncryptionKey: original.publicEncryptionKey,
+        privateEncryptionKey: original.privateEncryptionKey,
+        encryptionKeyProof: original.encryptionKeyProof,
+      },
+    }, null, 2);
+    await writeFile(path, before);
+
+    const agent = await coldAgent(wallet.privateKey, dir);
+    await agent.autoRegisterDefaultAgent();
+
+    const digest = (value: string) => createHash('sha256').update(value).digest('hex');
+    expect(digest(await readFile(path, 'utf8'))).toBe(digest(before));
+    const registered = (agent as any).localAgents.get(wallet.address);
+    expect(registered.authToken).toBe(original.authToken);
+    expect(registered.workspaceEncryptionKeys).toEqual(original.workspaceEncryptionKeys);
+  });
+
+  it.each(['lowercase', 'checksum'])('upgrades a %s legacy entry without changing its identity', async addressCase => {
+    const dir = await mkdtemp(join(tmpdir(), 'dkg-legacy-agent-'));
+    dirs.push(dir);
+    const wallet = ethers.Wallet.createRandom();
+    const original = agentFromPrivateKey(wallet.privateKey, 'preserved-owner');
+    const path = join(dir, 'agent-keystore.json');
+    await writeFile(path, JSON.stringify({
+      [addressCase === 'checksum' ? wallet.address : wallet.address.toLowerCase()]: {
+        authToken: original.authToken,
+        privateKey: wallet.privateKey,
+      },
+    }));
+    const agent = await coldAgent(wallet.privateKey, dir);
+    const persist = vi.spyOn(agent, 'persistAgentToStore');
+
+    await agent.autoRegisterDefaultAgent();
+
+    const registered = (agent as any).localAgents.get(wallet.address);
+    const contents = JSON.parse(await readFile(path, 'utf8'));
+    expect(Object.keys(contents)).toEqual([wallet.address.toLowerCase()]);
+    const upgraded = contents[wallet.address.toLowerCase()];
+    expect(registered.agentAddress).toBe(wallet.address);
+    expect(registered.authToken).toBe(original.authToken);
+    expect(upgraded.authToken).toBe(original.authToken);
+    expect(upgraded.workspaceEncryptionKeys).toHaveLength(1);
+    expect(upgraded.workspaceEncryptionKeys[0].privateEncryptionKey).toBeTruthy();
+    expect(persist).toHaveBeenCalledOnce();
+  });
+
+  it('restores a v1 singular workspace key without replacing it', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dkg-v1-agent-'));
+    dirs.push(dir);
+    const wallet = ethers.Wallet.createRandom();
+    const original = agentFromPrivateKey(wallet.privateKey, 'preserved-owner');
+    const path = join(dir, 'agent-keystore.json');
+    const before = JSON.stringify({
+      [wallet.address.toLowerCase()]: {
+        authToken: original.authToken,
+        privateKey: wallet.privateKey,
+        encryptionKeyAlgorithm: original.encryptionKeyAlgorithm,
+        publicEncryptionKey: original.publicEncryptionKey,
+        privateEncryptionKey: original.privateEncryptionKey,
+        encryptionKeyProof: original.encryptionKeyProof,
+      },
+    });
+    await writeFile(path, before);
+    const agent = await coldAgent(wallet.privateKey, dir);
+
+    await agent.autoRegisterDefaultAgent();
+
+    const registered = (agent as any).localAgents.get(wallet.address);
+    expect(registered.authToken).toBe(original.authToken);
+    expect(registered.workspaceEncryptionKeys[0].publicEncryptionKey)
+      .toBe(original.publicEncryptionKey);
+    expect(registered.workspaceEncryptionKeys[0].privateEncryptionKey)
+      .toBe(original.privateEncryptionKey);
+    expect(digest(await readFile(path))).toBe(digest(before));
+  });
+
+  it('restores mixed public-only and owned active keys when one key is locally owned', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dkg-mixed-agent-'));
+    dirs.push(dir);
+    const wallet = ethers.Wallet.createRandom();
+    const original = agentFromPrivateKey(wallet.privateKey, 'preserved-owner');
+    const owned = agentFromPrivateKey(wallet.privateKey, 'second-key');
+    const path = join(dir, 'agent-keystore.json');
+    const before = JSON.stringify({
+      [wallet.address.toLowerCase()]: {
+        authToken: original.authToken,
+        privateKey: wallet.privateKey,
+        workspaceEncryptionKeys: [
+          { ...original.workspaceEncryptionKeys[0], privateEncryptionKey: undefined },
+          owned.workspaceEncryptionKeys[0],
+        ],
+      },
+    });
+    await writeFile(path, before);
+    const agent = await coldAgent(wallet.privateKey, dir);
+
+    await agent.autoRegisterDefaultAgent();
+
+    const registered = (agent as any).localAgents.get(wallet.address);
+    expect(registered.authToken).toBe(original.authToken);
+    expect(registered.workspaceEncryptionKeys).toHaveLength(2);
+    expect(registered.workspaceEncryptionKeys[0].privateEncryptionKey).toBeUndefined();
+    expect(registered.workspaceEncryptionKeys[1].privateEncryptionKey)
+      .toBe(owned.workspaceEncryptionKeys[0].privateEncryptionKey);
+    expect(digest(await readFile(path))).toBe(digest(before));
+  });
+
+  it('restores a rotated key while retaining a revoked historical key', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dkg-rotated-agent-'));
+    dirs.push(dir);
+    const wallet = ethers.Wallet.createRandom();
+    const original = agentFromPrivateKey(wallet.privateKey, 'preserved-owner');
+    const oldId = original.workspaceEncryptionKeys[0].encryptionKeyId;
+    appendCustodialWorkspaceEncryptionKey(original);
+    revokeCustodialWorkspaceEncryptionKey(original, oldId);
+    const path = join(dir, 'agent-keystore.json');
+    const before = JSON.stringify({
+      [wallet.address.toLowerCase()]: {
+        authToken: original.authToken,
+        privateKey: wallet.privateKey,
+        workspaceEncryptionKeys: original.workspaceEncryptionKeys,
+        encryptionKeyAlgorithm: original.encryptionKeyAlgorithm,
+        publicEncryptionKey: original.publicEncryptionKey,
+        privateEncryptionKey: original.privateEncryptionKey,
+        encryptionKeyProof: original.encryptionKeyProof,
+      },
+    });
+    await writeFile(path, before);
+    const agent = await coldAgent(wallet.privateKey, dir);
+
+    await agent.autoRegisterDefaultAgent();
+
+    const registered = (agent as any).localAgents.get(wallet.address);
+    expect(registered.workspaceEncryptionKeys).toEqual(original.workspaceEncryptionKeys);
+    expect(registered.authToken).toBe(original.authToken);
+    expect(digest(await readFile(path))).toBe(digest(before));
+  });
+
+  it.each(['private encryption key', 'wallet proof'])(
+    'rejects a structurally complete keystore with a mismatched %s before RDF writes',
+    async (field) => {
+      const dir = await mkdtemp(join(tmpdir(), 'dkg-tampered-agent-'));
+      dirs.push(dir);
+      const wallet = ethers.Wallet.createRandom();
+      const original = agentFromPrivateKey(wallet.privateKey, 'preserved-owner');
+      const other = agentFromPrivateKey(wallet.privateKey, 'other-key');
+      const active = { ...original.workspaceEncryptionKeys[0] };
+      if (field === 'private encryption key') {
+        active.privateEncryptionKey = other.workspaceEncryptionKeys[0].privateEncryptionKey;
+      } else {
+        active.encryptionKeyProof = other.workspaceEncryptionKeys[0].encryptionKeyProof;
+      }
+      const path = join(dir, 'agent-keystore.json');
+      const before = JSON.stringify({
+        [wallet.address.toLowerCase()]: {
+          authToken: original.authToken,
+          privateKey: wallet.privateKey,
+          workspaceEncryptionKeys: [active],
+        },
+      });
+      await writeFile(path, before);
+      const agent = await coldAgent(wallet.privateKey, dir);
+      const persist = vi.spyOn(agent, 'persistAgentToStore');
+
+      await expect(agent.autoRegisterDefaultAgent()).rejects.toThrow('keystore is invalid');
+      expect(persist).not.toHaveBeenCalled();
+      expect(digest(await readFile(path))).toBe(digest(before));
+    },
+  );
+
+  it('refuses an unrelated wallet keystore before writing an agent record', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dkg-wrong-agent-'));
+    dirs.push(dir);
+    const operational = ethers.Wallet.createRandom();
+    const other = ethers.Wallet.createRandom();
+    const existing = agentFromPrivateKey(other.privateKey, 'other');
+    const path = join(dir, 'agent-keystore.json');
+    const before = JSON.stringify({
+      [other.address.toLowerCase()]: {
+        authToken: existing.authToken,
+        privateKey: other.privateKey,
+        workspaceEncryptionKeys: existing.workspaceEncryptionKeys,
+      },
+    });
+    await writeFile(path, before);
+    const agent = await coldAgent(operational.privateKey, dir);
+    const persist = vi.spyOn(agent, 'persistAgentToStore');
+
+    await expect(agent.autoRegisterDefaultAgent()).rejects.toThrow('does not match operational wallet');
+    expect(persist).not.toHaveBeenCalled();
+    expect(createHash('sha256').update(await readFile(path)).digest('hex'))
+      .toBe(createHash('sha256').update(before).digest('hex'));
+  });
+
+  it('refuses a corrupt keystore before writing an agent record', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dkg-corrupt-agent-'));
+    dirs.push(dir);
+    await writeFile(join(dir, 'agent-keystore.json'), '{broken');
+    const agent = await coldAgent(ethers.Wallet.createRandom().privateKey, dir);
+    const persist = vi.spyOn(agent, 'persistAgentToStore');
+
+    await expect(agent.autoRegisterDefaultAgent()).rejects.toThrow(/keystore/i);
+    expect(persist).not.toHaveBeenCalled();
+  });
+
+  it('refuses a matching-address entry whose encryption key is not owned locally', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dkg-unowned-agent-'));
+    dirs.push(dir);
+    const wallet = ethers.Wallet.createRandom();
+    const existing = agentFromPrivateKey(wallet.privateKey, 'preserved-owner');
+    const path = join(dir, 'agent-keystore.json');
+    const before = JSON.stringify({
+      [wallet.address.toLowerCase()]: {
+        authToken: existing.authToken,
+        privateKey: wallet.privateKey,
+        workspaceEncryptionKeys: existing.workspaceEncryptionKeys.map((key) => ({
+          ...key,
+          privateEncryptionKey: undefined,
+        })),
+      },
+    });
+    await writeFile(path, before);
+    const agent = await coldAgent(wallet.privateKey, dir);
+    const persist = vi.spyOn(agent, 'persistAgentToStore');
+
+    await expect(agent.autoRegisterDefaultAgent()).rejects.toThrow('keystore is invalid');
+    expect(persist).not.toHaveBeenCalled();
+    expect(createHash('sha256').update(await readFile(path)).digest('hex'))
+      .toBe(createHash('sha256').update(before).digest('hex'));
+  });
+
+  it('refuses a matching-address entry with a different signing key', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dkg-wrong-key-'));
+    dirs.push(dir);
+    const wallet = ethers.Wallet.createRandom();
+    const other = ethers.Wallet.createRandom();
+    const existing = agentFromPrivateKey(wallet.privateKey, 'preserved-owner');
+    const path = join(dir, 'agent-keystore.json');
+    const before = JSON.stringify({
+      [wallet.address.toLowerCase()]: {
+        authToken: existing.authToken,
+        privateKey: other.privateKey,
+        workspaceEncryptionKeys: existing.workspaceEncryptionKeys,
+      },
+    });
+    await writeFile(path, before);
+    const agent = await coldAgent(wallet.privateKey, dir);
+    const persist = vi.spyOn(agent, 'persistAgentToStore');
+
+    await expect(agent.autoRegisterDefaultAgent()).rejects.toThrow('keystore is invalid');
+    expect(persist).not.toHaveBeenCalled();
+    expect(createHash('sha256').update(await readFile(path)).digest('hex'))
+      .toBe(createHash('sha256').update(before).digest('hex'));
+  });
+
+  it.each(['empty token', 'duplicate key', 'wrong key id', 'partial revocation', 'forged revocation', 'inconsistent default', 'partial legacy'])(
+    'refuses %s without replacing keys or publishing an identity', async defect => {
+      const dir = await mkdtemp(join(tmpdir(), 'dkg-invalid-agent-'));
+      dirs.push(dir);
+      const wallet = ethers.Wallet.createRandom();
+      const original = agentFromPrivateKey(wallet.privateKey, 'owner');
+      const entry: any = { authToken: original.authToken, privateKey: wallet.privateKey,
+        workspaceEncryptionKeys: structuredClone(original.workspaceEncryptionKeys) };
+      if (defect === 'empty token') entry.authToken = ' ';
+      if (defect === 'duplicate key') entry.workspaceEncryptionKeys.push(structuredClone(entry.workspaceEncryptionKeys[0]));
+      if (defect === 'wrong key id') entry.workspaceEncryptionKeys[0].encryptionKeyId += '-wrong';
+      if (defect === 'partial revocation' || defect === 'forged revocation') {
+        entry.workspaceEncryptionKeys[0].revokedAt = '2026-12-01T00:00:00.000Z';
+        if (defect === 'forged revocation') entry.workspaceEncryptionKeys[0].revocationProof = original.encryptionKeyProof;
+      }
+      if (defect === 'inconsistent default') entry.publicEncryptionKey = 'different';
+      if (defect === 'partial legacy') {
+        delete entry.workspaceEncryptionKeys;
+        entry.privateEncryptionKey = original.privateEncryptionKey;
+      }
+      const path = join(dir, 'agent-keystore.json');
+      const before = JSON.stringify({ [wallet.address.toLowerCase()]: entry });
+      await writeFile(path, before);
+      const agent = await coldAgent(wallet.privateKey, dir);
+      const persist = vi.spyOn(agent, 'persistAgentToStore');
+      await expect(agent.autoRegisterDefaultAgent()).rejects.toThrow('keystore is invalid');
+      expect(persist).not.toHaveBeenCalled();
+      expect((agent as any).localAgents.size).toBe(0);
+      expect(await readFile(path, 'utf8')).toBe(before);
+    },
+  );
+
+  it('loads a checksum-address entry but refuses ambiguous case variants', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dkg-case-agent-'));
+    dirs.push(dir);
+    const wallet = ethers.Wallet.createRandom();
+    const record = agentFromPrivateKey(wallet.privateKey, 'owner');
+    const entry = { authToken: record.authToken, privateKey: wallet.privateKey,
+      workspaceEncryptionKeys: record.workspaceEncryptionKeys };
+    const path = join(dir, 'agent-keystore.json');
+    const before = JSON.stringify({ [wallet.address]: entry });
+    await writeFile(path, before);
+    const agent = await coldAgent(wallet.privateKey, dir);
+    await agent.autoRegisterDefaultAgent();
+    expect((agent as any).localAgents.get(wallet.address).authToken).toBe(record.authToken);
+    expect(await readFile(path, 'utf8')).toBe(before);
+    await agent.store.close();
+    agents.splice(agents.indexOf(agent), 1);
+
+    const ambiguous = JSON.stringify({ [wallet.address.toLowerCase()]: entry, [wallet.address.toUpperCase()]: entry });
+    await writeFile(path, ambiguous);
+    const next = await coldAgent(wallet.privateKey, dir);
+    const persist = vi.spyOn(next, 'persistAgentToStore');
+    await expect(next.autoRegisterDefaultAgent()).rejects.toThrow('keystore: shape failure');
+    expect(persist).not.toHaveBeenCalled();
+    expect(await readFile(path, 'utf8')).toBe(ambiguous);
+  });
+
+  it('refuses unreadable preserved storage from load, ordinary save and cold recovery', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dkg-unreadable-agent-'));
+    dirs.push(dir);
+    await mkdir(join(dir, 'agent-keystore.json'));
+    const wallet = ethers.Wallet.createRandom();
+    const agent = await coldAgent(wallet.privateKey, dir);
+    const persist = vi.spyOn(agent, 'persistAgentToStore');
+    await expect(agent.loadKeystore()).rejects.toThrow('keystore: read failure');
+    await expect(agent.saveToKeystore(agentFromPrivateKey(wallet.privateKey, 'owner'))).rejects.toThrow('keystore: read failure');
+    await expect(agent.autoRegisterDefaultAgent()).rejects.toThrow('keystore: read failure');
+    expect(persist).not.toHaveBeenCalled();
+  });
+
+  it('does not publish or activate a fresh identity if its durable credential save fails', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dkg-failed-save-agent-'));
+    dirs.push(dir);
+    const agent = await coldAgent(ethers.Wallet.createRandom().privateKey, dir);
+    const persist = vi.spyOn(agent, 'persistAgentToStore');
+    vi.spyOn(agent, 'saveToKeystore').mockRejectedValueOnce(new Error('disk write failed'));
+    await expect(agent.autoRegisterDefaultAgent()).rejects.toThrow('disk write failed');
+    expect(persist).not.toHaveBeenCalled();
+    expect((agent as any).localAgents.size).toBe(0);
+    expect((agent as any).agentTokenIndex.size).toBe(0);
+  });
+
+  it('still creates an agent on genuinely fresh first boot', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dkg-new-agent-'));
+    dirs.push(dir);
+    const wallet = ethers.Wallet.createRandom();
+    const agent = await coldAgent(wallet.privateKey, dir);
+
+    await agent.autoRegisterDefaultAgent();
+    const keystore = JSON.parse(await readFile(join(dir, 'agent-keystore.json'), 'utf8'));
+    expect(keystore[wallet.address.toLowerCase()].authToken).toMatch(/^dkg_at_/);
+    expect(keystore[wallet.address.toLowerCase()].workspaceEncryptionKeys).toHaveLength(1);
+  });
+});
