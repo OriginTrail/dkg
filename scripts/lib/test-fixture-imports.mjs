@@ -58,23 +58,38 @@ export function createTestFixtureImportResolver(readSource, { maxResolutionSteps
     return result;
   }
 
+  function declaresName(binding, name) {
+    if (ts.isIdentifier(binding)) return binding.text === name;
+    return binding.elements.some(element => ts.isBindingElement(element) && declaresName(element.name, name));
+  }
+
   function resolveExportBody(ast, name, next) {
+    // Explicit runtime exports shadow every star export, regardless of order.
     for (const statement of ast.statements) {
-      if (ts.isExportDeclaration(statement)) {
+      if (ts.isExportDeclaration(statement) && !statement.isTypeOnly) {
         const module = statement.moduleSpecifier?.text;
         if (statement.exportClause && ts.isNamedExports(statement.exportClause)) {
-          const binding = statement.exportClause.elements.find(x => x.name.text === name);
+          const binding = statement.exportClause.elements.find(x => !x.isTypeOnly && x.name.text === name);
           if (binding) return module
             ? resolveImport(module, binding.propertyName?.text ?? name, ast.fileName, next)
             : resolveLocal(ast, binding.propertyName?.text ?? name, next);
-        } else if (!statement.exportClause && module) {
-          const result = resolveImport(module, name, ast.fileName, next);
-          if (result) return result;
+        } else if (statement.exportClause && ts.isNamespaceExport(statement.exportClause)
+          && statement.exportClause.name.text === name) return undefined;
+      }
+      if (hasExport(statement) && !statement.modifiers?.some(x => x.kind === ts.SyntaxKind.DefaultKeyword)) {
+        if (ts.isVariableStatement(statement)) {
+          const binding = statement.declarationList.declarations.find(x => declaresName(x.name, name));
+          if (binding) return ts.isIdentifier(binding.name) ? resolveExpression(ast, binding.initializer, next) : undefined;
+        } else if ((ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)
+          || ts.isEnumDeclaration(statement) || ts.isModuleDeclaration(statement)) && statement.name?.text === name) {
+          return undefined;
         }
       }
-      if (ts.isVariableStatement(statement) && hasExport(statement)) {
-        const binding = statement.declarationList.declarations.find(x => ts.isIdentifier(x.name) && x.name.text === name);
-        if (binding) return resolveExpression(ast, binding.initializer, next);
+    }
+    for (const statement of ast.statements) {
+      if (ts.isExportDeclaration(statement) && !statement.isTypeOnly && !statement.exportClause && statement.moduleSpecifier) {
+        const result = resolveImport(statement.moduleSpecifier.text, name, ast.fileName, next);
+        if (result) return result;
       }
     }
     return undefined;

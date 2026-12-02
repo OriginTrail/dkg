@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { analyzeTestSource, isScannableFile } from './disabled-test-scanner.mjs';
 import { createTestFixtureImportResolver } from './test-fixture-imports.mjs';
+import { readGitBlobs } from './git-blobs.mjs';
 
 export function auditTestFiles(filePaths, options) {
   const resolveTestImport = createTestFixtureImportResolver((file) => {
@@ -79,29 +80,15 @@ function revisionSources(revision, cwd, contents) {
   const read = (file) => {
     const oid = blobs.get(file);
     if (!oid) return undefined;
-    if (!contents.has(oid)) contents.set(oid, git(['cat-file', 'blob', oid], cwd));
+    if (!contents.has(oid)) preload([file]);
     return contents.get(oid);
   };
   // An unchanged test can gain a suppression through a changed fixture. Read
   // candidates in bounded batches instead of spawning Git once per test file.
   const preload = (files) => {
     const ids = [...new Set(files.map(file => blobs.get(file)).filter(oid => oid && !contents.has(oid)))];
-    for (let start = 0; start < ids.length; start += 128) {
-      const bytes = execFileSync('git', ['cat-file', '--batch'], {
-        cwd, input: ids.slice(start, start + 128).join('\n') + '\n', maxBuffer: 64 * 1024 * 1024,
-        stdio: ['pipe', 'pipe', 'pipe'],
-      });
-      let offset = 0;
-      while (offset < bytes.length) {
-        const end = bytes.indexOf(10, offset);
-        const [oid, type, length] = bytes.subarray(offset, end).toString('utf8').split(' ');
-        const size = Number(length);
-        if (end < 0 || type !== 'blob' || !Number.isSafeInteger(size) || size < 0 || bytes[end + 1 + size] !== 10) {
-          throw new Error('Invalid Git source blob response');
-        }
-        contents.set(oid, bytes.subarray(end + 1, end + 1 + size).toString('utf8'));
-        offset = end + size + 2;
-      }
+    for (const { objectId, contents: bytes } of readGitBlobs(ids, { repoRoot: cwd })) {
+      contents.set(objectId, bytes.toString('utf8'));
     }
   };
   return { blobs, read, preload };

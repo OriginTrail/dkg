@@ -101,6 +101,37 @@ test('local fixtures retain Playwright provenance through extension and re-expor
   }
 });
 
+test('explicit ordinary exports override framework stars in either declaration order', () => {
+  for (const explicit of [
+    'export const test = { fixme() {}, skip() {} };',
+    'const helper = { fixme() {}, skip() {} }; export { helper as test };',
+    "export { test } from './ordinary.js';",
+    'export function test() {}',
+    'export const { test } = { test: { fixme() {}, skip() {} } };',
+    'export class test {}',
+    "export * as test from './ordinary.js';",
+  ]) {
+    for (const statements of [
+      ["export * from '@playwright/test';", explicit],
+      [explicit, "export * from '@playwright/test';"],
+    ]) {
+      const source = statements.join('\n');
+      const files = new Map([
+        ['fixture.ts', source],
+        ['ordinary.ts', 'export const test = { fixme() {}, skip() {} };'],
+        ['framework.ts', "export * from '@playwright/test';"],
+      ]);
+      const resolveTestImport = createTestFixtureImportResolver(file => files.get(file));
+      assert.equal(resolveTestImport('./fixture.js', 'test', 'example.spec.ts'), undefined, source);
+      for (const api of ['fixme', 'skip']) {
+        assert.deepEqual(analyzeTestSource(`import { test } from './fixture.js'; test.${api}('ordinary helper');`,
+          'example.spec.ts', { resolveTestImport }).disabled, [], source);
+      }
+      assert.equal(resolveTestImport('./framework.js', 'test', 'example.spec.ts'), 'test');
+    }
+  }
+});
+
 test('revision-based fixture analysis keeps directory imports, moves and copies distinct', t => {
   const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'disabled-fixture-history-'));
   t.after(() => fs.rmSync(fixture, { recursive: true, force: true }));

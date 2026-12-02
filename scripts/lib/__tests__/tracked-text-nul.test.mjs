@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
+import { readGitBlobs } from '../git-blobs.mjs';
 import { fileURLToPath } from 'node:url';
 import {
   findTrackedFilesWithNul,
@@ -195,4 +196,22 @@ test('the CLI keeps the last repeated --repo value', (t) => {
   );
   assert.equal(brokenLast.status, 1);
   assert.match(brokenLast.stderr, /source\.mjs/);
+});
+
+test('shared Git blob transport rejects wrong objects and malformed byte frames', () => {
+  const oid = 'a'.repeat(40);
+  const content = Buffer.from([0x61, 0, 0x62, 10]);
+  const valid = Buffer.concat([Buffer.from(`${oid} blob ${content.length}\n`), content, Buffer.from('\n')]);
+  const read = output => [...readGitBlobs([oid], { spawnProcess: (_command, args) => ({
+    status: 0, stderr: Buffer.alloc(0),
+    stdout: args[1] === '--batch-check' ? Buffer.from(`${oid} blob ${content.length}\n`) : output,
+  }) })];
+  assert.deepEqual(read(valid), [{ objectId: oid, contents: content }]);
+  for (const output of [
+    Buffer.from(`${'b'.repeat(40)} blob 4\na\0b\n\n`),
+    Buffer.from(`${oid} tree 4\na\0b\n\n`),
+    valid.subarray(0, valid.length - 1),
+    Buffer.concat([valid, Buffer.from('unexpected')]),
+    Buffer.from('incomplete header'),
+  ]) assert.throws(() => read(output), /invalid metadata|truncated|unexpected trailing/);
 });
