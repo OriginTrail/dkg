@@ -136,11 +136,10 @@ function runOwnedRpcRequestContext<T>(
   input: RpcRequestContextInput,
   attemptProgress: RpcAttemptProgress | undefined,
   fn: () => T,
-  activityOwnership: 'owner' | 'caller' = 'owner',
 ): T {
   const parent = activeRpcRequestContext();
   const admissionPriority = input.admissionPriority ?? parent.admissionPriority;
-  const observer = activityOwnership === 'caller' ? captureRpcActivityObserver() : input.onProgress ?? undefined;
+  const observer = input.onProgress ?? undefined;
   return withRpcActivityObserver(observer, () => rpcRequestContext.run({
     requestClass: input.requestClass ?? parent.requestClass,
     ...(admissionPriority === undefined ? {} : { admissionPriority }),
@@ -247,7 +246,8 @@ export async function withRpcRequestTimeout<T>(
   try {
     const attempt = Promise.resolve(runOwnedRpcRequestContext({
       signal,
-    }, progress, fn, 'caller'));
+      onProgress: captureRpcActivityObserver(),
+    }, progress, fn));
     return await Promise.race([attempt, aborted]);
   } finally {
     clearTimeout(timer);
