@@ -82,22 +82,39 @@ describe('Sender Key receive acceptance', () => {
       });
     };
     let refuseWrite = false;
-    const handler = new SharedMemoryHandler(agent.store, new TypedEventBus(), {
+    const handlerOptions: NonNullable<ConstructorParameters<typeof SharedMemoryHandler>[2]> = {
       localAgentAddresses: () => [wallet.address],
       workspaceSenderKeyReceiver: (msg, cg, ctx, apply) => agent.receiveWorkspacePayloadWithSenderKey(msg, cg, ctx, apply),
       resolveDurableRootAtomicCompanion: () => {
         if (refuseWrite) throw new Error('RFC-64 legacy SWM boundary retirement is in progress; retry promotion');
         return undefined;
       },
-    });
+    };
+    const handler = new SharedMemoryHandler(agent.store, new TypedEventBus(), handlerOptions);
     return {
-      agent, message, wire, handler, payload,
+      agent, message, wire, handler, payload, handlerOptions,
       refuse: (value: boolean) => { refuseWrite = value; },
       state: () => internals.swmSenderKeyReceiveStates.get(key)!,
       statePath: agent.swmSenderKeyStatePath()!,
       reload: () => { internals.swmSenderKeyReceiveStates.clear(); internals.swmSenderKeyStateLoaded = false; },
     };
   }
+
+  it.each(['legacy', 'receiver-precedence', 'missing'] as const)('preserves the %s provider configuration', async mode => {
+    const f = await fixture();
+    const legacy = vi.fn((message, contextGraphId, ctx) => f.agent.decryptWorkspacePayloadWithSenderKey(message, contextGraphId, ctx));
+    const options = { ...f.handlerOptions,
+      workspaceSenderKeyReceiver: mode === 'receiver-precedence' ? f.handlerOptions.workspaceSenderKeyReceiver : undefined,
+      workspaceSenderKeyDecryptor: mode === 'missing' ? undefined : legacy,
+    };
+    const handler = new SharedMemoryHandler(f.agent.store, new TypedEventBus(), options);
+    const outcome = await handler.handle(await f.wire(await f.message(0)), PEER);
+    if (mode === 'missing') {
+      expect(outcome).toMatchObject({ applied: false, retryable: true, reason: expect.stringContaining('no local Sender Key') });
+      expect(f.state().nextMessageIndex).toBe(0);
+    } else expect(outcome).toMatchObject({ applied: true });
+    expect(legacy).toHaveBeenCalledTimes(mode === 'legacy' ? 1 : 0);
+  });
 
   it('retries the same encrypted bytes after a temporary store refusal, then rejects replay', async () => {
     const f = await fixture();
@@ -106,9 +123,9 @@ describe('Sender Key receive acceptance', () => {
     const before = await readFile(f.statePath, 'utf8');
     const graph = rootlessSharedMemoryGraphFromWire(f.payload);
     await expect(f.handler.handle(bytes, PEER)).resolves.toMatchObject({ applied: false, retryable: true });
-    expect(f.state().nextMessageIndex).toBe(0);
-    expect(f.state().skippedChainKeys.size).toBe(0);
-    expect(await readFile(f.statePath, 'utf8')).toBe(before);
+    expect(f.state().nextMessageIndex).toBe(6);
+    expect([...f.state().skippedChainKeys.keys()]).toEqual([0, 1, 2, 3, 4, 5]);
+    expect(await readFile(f.statePath, 'utf8')).not.toBe(before);
     await expect(f.agent.store.hasGraph(graph)).resolves.toBe(false);
     f.refuse(false);
     await expect(f.handler.handle(bytes, PEER)).resolves.toMatchObject({ applied: true });
@@ -246,4 +263,30 @@ describe('Sender Key receive acceptance', () => {
     await expect(f.handler.handle(await f.wire(await f.message(65)), PEER)).resolves.toMatchObject({ applied: true });
     expect(f.state().nextMessageIndex).toBe(66);
   });
+
+  it('recovers after more than 64 transient refusals with a bounded persisted retry window', async () => {
+    const f = await fixture();
+    f.refuse(true);
+    for (let index = 0; index < 129; index++) {
+      await expect(f.handler.handle(await f.wire(await f.message(index)), PEER))
+        .resolves.toMatchObject({ applied: false, retryable: true, reason: expect.stringContaining('legacy SWM boundary retirement') });
+    }
+    expect(f.state().nextMessageIndex).toBe(129);
+    expect(f.state().skippedChainKeys.size).toBe(64);
+    expect(f.state().skippedChainKeys.has(0)).toBe(false);
+    f.reload(); f.refuse(false);
+    await expect(f.handler.handle(await f.wire(await f.message(129)), PEER)).resolves.toMatchObject({ applied: true });
+    expect(f.state().nextMessageIndex).toBe(130);
+    const retained = await f.message(128);
+    const invalid = { ...retained, ciphertext: new Uint8Array(retained.ciphertext) };
+    invalid.ciphertext[0] ^= 1;
+    await expect(f.agent.receiveWorkspacePayloadWithSenderKey(invalid, CG, CTX, accepted)).rejects.toThrow();
+    expect(f.state().skippedChainKeys.has(128)).toBe(true);
+    await expect(f.handler.handle(await f.wire(retained), PEER)).resolves.toMatchObject({ applied: true });
+    expect(f.state().skippedChainKeys.has(128)).toBe(false);
+    f.reload();
+    await expect(f.agent.receiveWorkspacePayloadWithSenderKey(retained, CG, CTX, accepted)).rejects.toThrow('replay rejected');
+    await expect(f.agent.receiveWorkspacePayloadWithSenderKey(await f.message(0), CG, CTX, accepted)).rejects.toThrow('replay rejected');
+  });
+
 });

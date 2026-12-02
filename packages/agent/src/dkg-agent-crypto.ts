@@ -3165,7 +3165,7 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
         membershipHash: message.membershipHash,
         messageIndex,
       });
-      return { plaintext: decrypted.plaintext, state: { key, previous: previous!, next: state } };
+      return { plaintext: decrypted.plaintext, state: { key, previous: previous!, next: state }, retainForRetry: decrypted.retainForRetry };
     }, apply, transition => this.saveSwmSenderKeyState(transition));
   }
 

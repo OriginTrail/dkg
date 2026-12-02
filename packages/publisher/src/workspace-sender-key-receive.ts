@@ -21,3 +21,15 @@ export interface WorkspaceGossipDecodeResult {
   encrypted: boolean;
 }
 
+/** Transport and policy evidence captured before applying a decoded request. */
+export interface WorkspaceRequestApplyContext {
+  readonly contextGraphId: string;
+  readonly encodedSubGraphName: string | null;
+  readonly fromPeerId: string;
+  readonly ctx: OperationContext;
+  readonly onPhase?: import('./publisher.js').PhaseCallback;
+  readonly envelope?: GossipEnvelopeMsg;
+  readonly signedPayload: Uint8Array;
+  readonly allowedPeers: string[] | null;
+  readonly trustedReplay: boolean;
+}

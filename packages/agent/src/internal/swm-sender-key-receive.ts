@@ -13,16 +13,23 @@ export function withSwmSenderKeyReceiveLock<T>(owner: object, key: string, run: 
 /** Keep receive ownership lexical through authentication, application and persistence. */
 export function receiveSwmSenderKey<T>(
   owner: object, key: string,
-  prepare: () => Promise<{ plaintext: Uint8Array; state: T }>,
+  prepare: () => Promise<{ plaintext: Uint8Array; state: T; retainForRetry: () => void }>,
   apply: (plaintext: Uint8Array) => Promise<SharedMemoryApplyOutcome>,
   commit: (state: T) => Promise<void>,
 ): Promise<SharedMemoryApplyOutcome> {
   return withSwmSenderKeyReceiveLock(owner, key, async () => {
     const prepared = await prepare();
-    const outcome = await apply(prepared.plaintext);
-    // Authenticated terminal rejections consume their index too. Rolling them
-    // back forever would strand this epoch once the sender moves >64 ahead.
-    if (outcome.applied || !outcome.retryable) await commit(prepared.state);
+    let outcome: SharedMemoryApplyOutcome;
+    try { outcome = await apply(prepared.plaintext); }
+    catch (error) {
+      prepared.retainForRetry();
+      await commit(prepared.state);
+      throw error;
+    }
+    // Authentication advances the chain even during a long application outage.
+    // Keep this message's key in the bounded skipped/retry window until accepted.
+    if (!outcome.applied && outcome.retryable) prepared.retainForRetry();
+    await commit(prepared.state);
     return outcome;
   });
 }
@@ -30,7 +37,7 @@ export function receiveSwmSenderKey<T>(
 /** Mutates only the caller's isolated candidate, never the live receive state. */
 export async function decryptSwmSenderKeyCandidate(
   message: SwmSenderKeyMessageMsg, state: LocalSwmSenderKeyReceiveState, cacheLimit: number,
-): Promise<Awaited<ReturnType<typeof decryptSwmSenderKeyMessage>>> {
+): Promise<Awaited<ReturnType<typeof decryptSwmSenderKeyMessage>> & { retainForRetry: () => void }> {
   const messageIndex = uint64ForProto(message.messageIndex);
   let chainKey = state.skippedChainKeys.get(messageIndex);
   let usedSkippedKey = false;
@@ -62,9 +69,15 @@ export async function decryptSwmSenderKeyCandidate(
     state.chainKey = decrypted.nextChainKey;
     state.nextMessageIndex = messageIndex + 1;
   }
-  while (state.skippedChainKeys.size > cacheLimit) {
-    const oldest = [...state.skippedChainKeys.keys()].sort((a, b) => a - b)[0];
-    state.skippedChainKeys.delete(oldest);
-  }
-  return decrypted;
+  const prune = () => {
+    while (state.skippedChainKeys.size > cacheLimit) {
+      const oldest = [...state.skippedChainKeys.keys()].sort((a, b) => a - b)[0];
+      state.skippedChainKeys.delete(oldest);
+    }
+  };
+  prune();
+  return { ...decrypted, retainForRetry: () => {
+    state.skippedChainKeys.set(messageIndex, chainKey);
+    prune();
+  } };
 }
