@@ -192,14 +192,10 @@ export interface CuratorMetaRefreshAgent {
 }
 
 interface CuratorMetaRefreshState {
-  active: Promise<boolean>;
-  /** Source of the newest scheduled replacement in `active`. */
-  activeSource: string;
-  activeOwner?: CuratorMetaRefreshOwner;
-  /** Exactly one fresh run queued behind `active`; forced followers share it. */
-  queued?: Promise<boolean>;
-  queuedSource?: string;
-  queuedOwner?: CuratorMetaRefreshOwner;
+  readonly promise: Promise<boolean>;
+  readonly source: string;
+  readonly owner?: CuratorMetaRefreshOwner;
+  phase: 'queued' | 'running';
 }
 
 interface AuthoritativeMetaSnapshot {
@@ -904,69 +900,24 @@ function scheduleCuratorMetaRefresh(
   };
   const wait = (run: Promise<boolean>) => options.executionOwner ? run : waitForSharedRefresh(run, options.signal);
 
-  if (existingState) {
-    // Explicit post-approval/credential events queue one fresh generation;
-    // concurrent followers share it. Different curator sources also serialize
-    // by target graph so two snapshot replacements can never race.
-    if (!options.force && existingState.activeSource === source && existingState.activeOwner === options.executionOwner) {
-      return wait(existingState.active);
-    }
-    if (
-      options.force
-      && existingState.queued
-      && existingState.queuedSource === source
-      && existingState.queuedOwner === options.executionOwner
-    ) {
-      return wait(existingState.queued);
-    }
+  if (existingState?.source === source && existingState.owner === options.executionOwner
+    && (!options.force || existingState.phase === 'queued')) return wait(existingState.promise);
 
-    const predecessor = existingState.active;
-    let queued!: Promise<boolean>;
-    const startFreshGeneration = () => {
-      if (existingState.queued === queued) {
-        existingState.queued = undefined;
-        existingState.queuedSource = undefined;
-        existingState.queuedOwner = undefined;
-      }
-      // Shared mutation-triggered work outlives any individual waiting caller.
-      return execute({ ...options, signal: options.executionOwner?.signal, force: true });
-    };
-    queued = predecessor.then(startFreshGeneration, startFreshGeneration);
-    existingState.active = queued;
-    existingState.activeSource = source;
-    existingState.activeOwner = options.executionOwner;
-    existingState.queued = queued;
-    existingState.queuedSource = source;
-    existingState.queuedOwner = options.executionOwner;
-    const cleanup = () => {
-      if (
-        refreshes.get(contextGraphId) === existingState
-        && existingState.active === queued
-        && !existingState.queued
-      ) {
-        refreshes.delete(contextGraphId);
-      }
-    };
-    queued.then(cleanup, cleanup);
-    return wait(queued);
-  }
-
-  const refresh = execute(options);
-  const state: CuratorMetaRefreshState = {
-    active: refresh,
-    activeSource: source,
-    activeOwner: options.executionOwner,
+  // One record represents the newest generation, whether queued or running.
+  // Different sources/owners serialize; matching forced followers share only
+  // a generation that has not started yet.
+  let generation!: CuratorMetaRefreshState;
+  const start = () => {
+    generation.phase = 'running';
+    // Shared mutation-triggered work outlives an individual waiting caller.
+    return execute({ ...options, signal: options.executionOwner?.signal, force: true });
   };
-  refreshes.set(contextGraphId, state);
-  return refresh.finally(() => {
-    if (
-      refreshes.get(contextGraphId) === state
-      && state.active === refresh
-      && !state.queued
-    ) {
-      refreshes.delete(contextGraphId);
-    }
-  });
+  const promise = existingState ? existingState.promise.then(start, start) : execute(options);
+  generation = { promise, source, owner: options.executionOwner, phase: existingState ? 'queued' : 'running' };
+  refreshes.set(contextGraphId, generation);
+  const cleanup = () => { if (refreshes.get(contextGraphId) === generation) refreshes.delete(contextGraphId); };
+  promise.then(cleanup, cleanup);
+  return wait(promise);
 }
 
 function runResolvedCuratorMetaRefresh(
