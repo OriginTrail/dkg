@@ -1,8 +1,9 @@
+import type { ContextGraphReadinessStore } from '../src/context-graph-readiness.js';
 // A persisted subscription that the agent restores unsynced gets a catch-up
 // job (issue #3251: a member's subscription to an older public graph came back
 // unsynced after a restart and stayed so, because restoring a subscription
 // installs its persisted flags and starts no job).
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DKGEvent } from '@origintrail-official/dkg-core';
 import type { CatchupJobResult, CatchupRunner } from '../src/catchup-runner.js';
 import {
@@ -447,6 +448,53 @@ describe('a subscription restored unsynced is caught up', () => {
 
     expect(logs).toContain(`[catchup] could not catch up "${CG}" after its activation: readiness store busy`);
     expect(runs).toEqual([second]);
+    expect(armed()).toEqual([]);
+  });
+
+  it('migrates only the newly activated row, without reading or changing another row', async () => {
+    const member = memberEdge();
+    const runs = runner([cleanEmptyRound]);
+    start(member);
+    const other = `${CG}-other`;
+    const legacy = { ...RESTORED_UNSYNCED, synced: true, sharedMemorySynced: true };
+    member.restore(legacy);
+    member.restore(legacy, other);
+    const reads = vi.spyOn(member.store as ContextGraphReadinessStore, 'getContextGraphReadinessProvenance');
+    const writes = vi.spyOn(member.store, 'setContextGraphReadinessProvenance');
+    const marks = vi.spyOn(member.agent, 'markContextGraphSubscriptionState');
+    member.agent.eventBus.emit(DKGEvent.CONTEXT_GRAPH_SUBSCRIPTION_ACTIVATED, { contextGraphId: CG });
+    await waitUntil(() => member.readiness() ? true : undefined, 'the activated row migration');
+    await new Promise(resolve => setImmediate(resolve));
+    expect(reads.mock.calls.every(args => args[0] === CG)).toBe(true);
+    expect(writes).toHaveBeenCalledTimes(1);
+    expect(writes.mock.calls[0][0]).toBe(CG);
+    expect(marks).not.toHaveBeenCalled();
+    expect(member.agent.getSubscribedContextGraphs().get(other)).toBe(legacy);
+    expect(runs).toEqual([]);
+  });
+
+  it.each([true, false])('fences migration writes when activation stops during confirmation (confirmed: %s)', async confirmed => {
+    const member = memberEdge();
+    const runs = runner([cleanEmptyRound]);
+    const { stop } = start(member);
+    const legacy = { ...RESTORED_UNSYNCED, synced: true, sharedMemorySynced: true };
+    member.restore(legacy);
+    let release!: () => void, entered!: () => void;
+    const waiting = new Promise<void>(done => { entered = done; });
+    const held = new Promise<void>(done => { release = done; });
+    vi.spyOn(member.agent, 'hasConfirmedMetaState').mockImplementation(async () => {
+      entered(); await held; return confirmed;
+    });
+    const writes = vi.spyOn(member.store, 'setContextGraphReadinessProvenance');
+    const marks = vi.spyOn(member.agent, 'markContextGraphSubscriptionState');
+    member.agent.eventBus.emit(DKGEvent.CONTEXT_GRAPH_SUBSCRIPTION_ACTIVATED, { contextGraphId: CG });
+    try { await waiting; stop(); } finally { release(); }
+    await new Promise(resolve => setImmediate(resolve));
+    expect(writes).not.toHaveBeenCalled();
+    expect(marks).not.toHaveBeenCalled();
+    expect(member.subscription()).toBe(legacy);
+    expect(member.readiness()).toBeUndefined();
+    expect(runs).toEqual([]);
     expect(armed()).toEqual([]);
   });
 
