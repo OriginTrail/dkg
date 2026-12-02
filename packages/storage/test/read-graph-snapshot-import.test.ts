@@ -58,7 +58,7 @@ it('marks bulk writes dirty atomically and rebuilds their exact union once after
       expect((await f.state())?.state).toBe('dirty');
       expect((await f.state(f.readGraphs.wholeVm))?.state).toBe('ready');
       expect(isReadGraphSnapshotImportHeld(f.layer.runtime, f.readGraphs.wholeSwm)).toBe(true);
-      expect((await f.rebuild()).outcome).toBe('lost');
+      expect((await f.rebuild()).outcome).toBe('deferred');
       const rows = await f.raw.query(`SELECT ?s WHERE { GRAPH <${f.readGraphs.wholeSwm}> { ?s ?p ?o } FILTER(?s = <urn:bulk:17>) }`);
       expect(rows.type === 'bindings' && rows.bindings).toEqual([]);
     }, wake);
@@ -197,7 +197,7 @@ it('retains the hold until both independent imports of one graph have drained', 
     await Promise.all(entered);
     releases[0]!(); await running[0];
     expect(isReadGraphSnapshotImportHeld(f.layer.runtime, f.readGraphs.wholeSwm)).toBe(true);
-    expect((await f.rebuild()).outcome).toBe('lost');
+    expect((await f.rebuild()).outcome).toBe('deferred');
     releases[1]!(); await running[1];
     expect(isReadGraphSnapshotImportHeld(f.layer.runtime, f.readGraphs.wholeSwm)).toBe(false);
     expect(wake).toHaveBeenCalledTimes(2);
@@ -261,7 +261,7 @@ it('keeps background jobs and repair out of a held import, then builds immediate
       await f.fill(20);
       builder.request(); await builder.whenIdle();
       expect(builder.status()).toMatchObject({ pending: 0, retrying: [], lastJob: undefined });
-      expect((await repairReadGraph({ store: f.store }, key, { joined: [], leaving: [], membership: readGraphMembership(key, f.registry, f.layer.runtime.workingMemoryIdentity) })).outcome).toBe('lost');
+      expect((await repairReadGraph({ store: f.store }, key, { joined: [], leaving: [], membership: readGraphMembership(key, f.registry, f.layer.runtime.workingMemoryIdentity) })).outcome).toBe('deferred');
       expect((await f.state())?.state).toBe('dirty');
     }, () => builder.request());
     await builder.whenIdle();

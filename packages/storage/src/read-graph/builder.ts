@@ -146,7 +146,7 @@ export class ReadGraphBuilder {
       try {
         const result = await withDefaultStoreWorkPriority('background', () => buildReadGraph(context, key));
         this.#lastJob = result;
-        if (result.outcome === 'lost' && !isReadGraphSnapshotImportHeld(runtime, readGraph)) this.#retry(readGraph);
+        if (result.outcome === 'lost') this.#retry(readGraph);
         else this.#retries.delete(readGraph);
         if (result.outcome === 'done') await this.#report(result, signal);
       } catch (error) {

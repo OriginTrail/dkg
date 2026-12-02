@@ -116,9 +116,10 @@ export interface ReadGraphJobResult {
   /**
    * `done`: the stored row reads back as the job left it. `current`: there was
    * nothing to do. `lost`: a newer change of the row overtook the job, which
-   * ended there; plan again from the stored row.
+   * ended there; plan again from the stored row. `deferred`: a temporary import
+   * hold prevented admission; its completion wake retries without backoff.
    */
-  readonly outcome: 'done' | 'current' | 'lost';
+  readonly outcome: 'done' | 'current' | 'lost' | 'deferred';
   /** The stored row when the job ended. */
   readonly row: ReadGraphStateRow | undefined;
   readonly batches: number;
@@ -138,7 +139,7 @@ export interface ReadGraphRepairInput {
 /** How a job's first step under the lock ended: the job goes on from `started`, or ends there. */
 type Begun<Extra = object> =
   | ({ readonly ended?: undefined; readonly started: ReadGraphStateRow } & Extra)
-  | { readonly ended: 'current' | 'lost'; readonly row: ReadGraphStateRow | undefined };
+  | { readonly ended: 'current' | 'lost' | 'deferred'; readonly row: ReadGraphStateRow | undefined };
 
 const SOURCE = 'storage.readGraphBuild';
 /** Drop batches between two reads of the stored row, which a drop under a stale fence would never end without. */
@@ -170,7 +171,7 @@ function refuseHeld(job: ReadGraphJob, key: ReadGraphKey): void {
 async function build(job: ReadGraphJob, key: ReadGraphKey): Promise<ReadGraphJobResult> {
   await job.refreshRegistry(key.scope.contextGraphId);
   const begun = await job.locked(async (): Promise<Begun<{ readonly membership: GraphNameTest }>> => {
-    if (isReadGraphSnapshotImportHeld(job.runtime, job.readGraph)) return { ended: 'lost', row: job.runtime.mirror.get(job.readGraph) };
+    if (isReadGraphSnapshotImportHeld(job.runtime, job.readGraph)) return { ended: 'deferred', row: job.runtime.mirror.get(job.readGraph) };
     const stored = await job.reconcile();
     if (stored?.state === 'ready' && isReadGraphRowAccepted(stored, job.versions)) return { ended: 'current', row: stored };
     let started: ReadGraphStateRow | undefined;
@@ -217,7 +218,7 @@ export async function repairReadGraph(
 
 async function repair(job: ReadGraphJob, input: ReadGraphRepairInput): Promise<ReadGraphJobResult> {
   const begun = await job.locked(async (): Promise<Begun> => {
-    if (isReadGraphSnapshotImportHeld(job.runtime, job.readGraph)) return { ended: 'lost', row: job.runtime.mirror.get(job.readGraph) };
+    if (isReadGraphSnapshotImportHeld(job.runtime, job.readGraph)) return { ended: 'deferred', row: job.runtime.mirror.get(job.readGraph) };
     const stored = await job.reconcile();
     // A row that had to be replaced says nothing about the contents: they need a full build.
     if (job.replacedRow || stored?.state !== 'dirty' || !isReadGraphRowAccepted(stored, job.versions)) return { ended: 'lost', row: stored };

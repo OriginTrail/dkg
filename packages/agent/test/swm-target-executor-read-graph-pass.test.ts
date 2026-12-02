@@ -158,7 +158,7 @@ describe.each(['layered', 'unlayered'] as const)('the read-graph build pass on a
       expect(await raw.countQuads(readGraph)).toBe(16);
       expect((await buildReadGraph({ store, batching: { pauseRatio: 0 } }, {
         scope: readScope(CG), layer: MemoryLayer.SharedWorkingMemory,
-      })).outcome).toBe('lost');
+      })).outcome).toBe('deferred');
       expect(requestReadGraphBuild).not.toHaveBeenCalled();
       return round(20);
     });
