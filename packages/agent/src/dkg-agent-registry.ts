@@ -322,10 +322,9 @@ export class AgentRegistryMethods extends DKGAgentBase {
       encryptionKeyProof?: string;
     },
   ): Promise<AgentKeyRecord> {
+    assertAgentNameFree(this.localAgents.values(), name);
+    const publicKey = opts?.address === undefined ? opts?.publicKey : await externalSignerAgentPublicKey(this.config?.authorSigners, opts.address, name, opts.publicKey);
     return withAgentCredentialMutation(this, async () => {
-      assertAgentNameFree(this.localAgents.values(), name);
-      const publicKey = opts?.address === undefined ? opts?.publicKey : await externalSignerAgentPublicKey(this.config?.authorSigners, opts.address, name, opts.publicKey);
-      // Again after the signer answered: a concurrent registration may have taken the name meanwhile.
       assertAgentNameFree(this.localAgents.values(), name);
       if (publicKey && (opts?.publicEncryptionKey || opts?.encryptionKeyProof) && !(opts.publicEncryptionKey && opts.encryptionKeyProof)) {
         throw new Error('Self-sovereign agents must provide both publicEncryptionKey and encryptionKeyProof');
@@ -347,9 +346,9 @@ export class AgentRegistryMethods extends DKGAgentBase {
         : generateCustodialAgent(name, opts?.framework);
 
       await this.saveToKeystore(record, { strict: this.keystorePath() !== null });
-      await this.persistAgentToStore(record);
       this.localAgents.set(record.agentAddress, record);
       this.agentTokenIndex.set(record.authToken, record.agentAddress);
+      await this.persistAgentToStore(record);
 
       const ctx = createOperationContext('system');
       this.log.info(ctx, `Registered agent "${name}" (${record.mode}) → ${record.agentAddress}`);
@@ -382,8 +381,8 @@ export class AgentRegistryMethods extends DKGAgentBase {
       // Never advertise a key whose private half has not been saved. A failed RDF
       // write leaves the pending challenge retryable, including after restart.
       await this.saveToKeystore(record, { strict: true });
-      await this.persistAgentToStore(record);
       this.localAgents.set(record.agentAddress, record);
+      await this.persistAgentToStore(record);
       this.log.info(createOperationContext('system'),
         `Activated agent-approved encryption custody: agent=${record.agentAddress} peer=${this.peerId} key=${key.encryptionKeyId}`);
       return {
@@ -430,7 +429,7 @@ export class AgentRegistryMethods extends DKGAgentBase {
     profilePublished: boolean;
     profilePublishError?: string;
   }> {
-    return withAgentCredentialMutation(this, async () => {
+    const committed = await withAgentCredentialMutation(this, async () => {
       const current = this.localAgents.get(this.resolveLocalAgentAddress(agentAddress));
       const record = current && structuredClone(current);
       if (!record) {
@@ -453,8 +452,10 @@ export class AgentRegistryMethods extends DKGAgentBase {
       }
 
       await this.saveToKeystore(record, { strict: this.keystorePath() !== null });
-      await this.persistAgentToStore(record);
+      // Disk is authoritative after saving, including an indeterminate RDF write.
+      // Keep the next mutation from overwriting saved keys with stale memory.
       Object.assign(current!, record);
+      await this.persistAgentToStore(record);
 
       const ctx = createOperationContext('system');
       this.log.info(
@@ -463,18 +464,13 @@ export class AgentRegistryMethods extends DKGAgentBase {
         `new=${newEntry.encryptionKeyId}${retiredKeyId ? ` retired=${retiredKeyId}` : ''}`,
       );
 
-      const publishOutcome = await this.publishProfileAfterKeyChange(record, {
-        action: retiredKeyId ? 'rotation (with --retire-old)' : 'rotation',
-        criticalForOtherPeers: !!retiredKeyId,
-      });
-
-      return {
-        newKeyId: newEntry.encryptionKeyId,
-        retiredKeyId,
-        profilePublished: publishOutcome.published,
-        profilePublishError: publishOutcome.error,
-      };
+      return { record, newKeyId: newEntry.encryptionKeyId, retiredKeyId };
     });
+    const { record, newKeyId, retiredKeyId } = committed;
+    const outcome = await this.publishProfileAfterKeyChange(record, {
+      action: retiredKeyId ? 'rotation (with --retire-old)' : 'rotation', criticalForOtherPeers: !!retiredKeyId,
+    });
+    return { newKeyId, retiredKeyId, profilePublished: outcome.published, profilePublishError: outcome.error };
   }
 
   /**
@@ -495,7 +491,7 @@ export class AgentRegistryMethods extends DKGAgentBase {
     profilePublished: boolean;
     profilePublishError?: string;
   }> {
-    return withAgentCredentialMutation(this, async () => {
+    const committed = await withAgentCredentialMutation(this, async () => {
       const current = this.localAgents.get(this.resolveLocalAgentAddress(agentAddress));
       const record = current && structuredClone(current);
       if (!record) {
@@ -522,26 +518,21 @@ export class AgentRegistryMethods extends DKGAgentBase {
       }
       const entry = revokeCustodialWorkspaceEncryptionKey(record, keyId);
       await this.saveToKeystore(record, { strict: this.keystorePath() !== null });
-      await this.persistAgentToStore(record);
+      // Disk is authoritative after saving, including an indeterminate RDF write.
+      // Keep the next mutation from overwriting saved keys with stale memory.
       Object.assign(current!, record);
+      await this.persistAgentToStore(record);
 
       const ctx = createOperationContext('system');
       this.log.info(ctx, `Revoked encryption key ${keyId} for agent ${record.agentAddress}`);
 
-      const publishOutcome = await this.publishProfileAfterKeyChange(record, {
-        action: 'revocation',
-        // Revocation always matters for other peers: without the updated profile
-        // they'll keep encrypting to the supposedly retired key.
-        criticalForOtherPeers: true,
-      });
-
-      return {
-        revokedKeyId: keyId,
-        revokedAt: entry.revokedAt!,
-        profilePublished: publishOutcome.published,
-        profilePublishError: publishOutcome.error,
-      };
+      return { record, revokedAt: entry.revokedAt! };
     });
+    const outcome = await this.publishProfileAfterKeyChange(committed.record, {
+      action: 'revocation', criticalForOtherPeers: true,
+    });
+    return { revokedKeyId: keyId, revokedAt: committed.revokedAt,
+      profilePublished: outcome.published, profilePublishError: outcome.error };
   }
 
   /**

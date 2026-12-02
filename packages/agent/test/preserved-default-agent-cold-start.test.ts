@@ -445,6 +445,90 @@ describe('cold default-agent registration with an existing keystore', () => {
     expect(saved[record.agentAddress.toLowerCase()].workspaceEncryptionKeys).toEqual(record.workspaceEncryptionKeys);
   });
 
+  it.each(['before RDF commit', 'after RDF commit'] as const)('retains saved rotation keys and revocations after a failure %s', async failure => {
+    const dir = await mkdtemp(join(tmpdir(), 'dkg-rotation-rdf-failure-')); dirs.push(dir);
+    const agent = await coldAgent(ethers.Wallet.createRandom().privateKey, dir);
+    const record = await agent.registerAgent('writer');
+    const originalKey = record.workspaceEncryptionKeys[0].encryptionKeyId;
+    const persist = agent.persistAgentToStore.bind(agent);
+    vi.spyOn(agent, 'persistAgentToStore').mockImplementationOnce(async candidate => {
+      if (failure === 'after RDF commit') await persist(candidate);
+      throw new Error('RDF acknowledgement lost');
+    });
+    await expect(agent.rotateWorkspaceEncryptionKey(record.agentAddress, { retireOld: true }))
+      .rejects.toThrow('RDF acknowledgement lost');
+    const path = join(dir, 'agent-keystore.json');
+    const saved = JSON.parse(await readFile(path, 'utf8'))[record.agentAddress.toLowerCase()];
+    const retainedKey = saved.workspaceEncryptionKeys.find((k: any) => k.encryptionKeyId !== originalKey);
+    expect(retainedKey.privateEncryptionKey).toBeTruthy();
+    expect(saved.workspaceEncryptionKeys.find((k: any) => k.encryptionKeyId === originalKey).revocationProof).toBeTruthy();
+    await agent.rotateWorkspaceEncryptionKey(record.agentAddress);
+    const after = JSON.parse(await readFile(path, 'utf8'))[record.agentAddress.toLowerCase()];
+    expect(after.workspaceEncryptionKeys).toHaveLength(3);
+    for (const key of saved.workspaceEncryptionKeys) expect(after.workspaceEncryptionKeys).toContainEqual(key);
+    expect(record.workspaceEncryptionKeys).toEqual(after.workspaceEncryptionKeys);
+    const advertised = await agent.store.query(`SELECT ?key WHERE { GRAPH ?g {
+      <did:dkg:agent:${record.agentAddress}> <https://dkg.network/ontology#publicEncryptionKey> ?key } }`);
+    expect(JSON.stringify(advertised)).toContain(retainedKey.publicEncryptionKey);
+  });
+
+  it.each(['before RDF commit', 'after RDF commit'] as const)('does not undo a saved revocation after a failure %s', async failure => {
+    const dir = await mkdtemp(join(tmpdir(), 'dkg-revocation-rdf-failure-')); dirs.push(dir);
+    const agent = await coldAgent(ethers.Wallet.createRandom().privateKey, dir);
+    const record = await agent.registerAgent('writer');
+    await agent.rotateWorkspaceEncryptionKey(record.agentAddress);
+    const keyId = record.workspaceEncryptionKeys[0].encryptionKeyId;
+    const persist = agent.persistAgentToStore.bind(agent);
+    vi.spyOn(agent, 'persistAgentToStore').mockImplementationOnce(async candidate => {
+      if (failure === 'after RDF commit') await persist(candidate);
+      throw new Error('RDF acknowledgement lost');
+    });
+    await expect(agent.revokeWorkspaceEncryptionKey(record.agentAddress, keyId)).rejects.toThrow('RDF acknowledgement lost');
+    const path = join(dir, 'agent-keystore.json');
+    const saved = JSON.parse(await readFile(path, 'utf8'))[record.agentAddress.toLowerCase()];
+    await agent.rotateWorkspaceEncryptionKey(record.agentAddress);
+    const after = JSON.parse(await readFile(path, 'utf8'))[record.agentAddress.toLowerCase()];
+    for (const key of saved.workspaceEncryptionKeys) expect(after.workspaceEncryptionKeys).toContainEqual(key);
+    expect(record.workspaceEncryptionKeys.find(k => k.encryptionKeyId === keyId)?.revocationProof).toBeTruthy();
+  });
+
+  it('retains the registered identity and name after an acknowledged-lost RDF write', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dkg-registration-rdf-failure-')); dirs.push(dir);
+    const agent = await coldAgent(ethers.Wallet.createRandom().privateKey, dir);
+    const persist = agent.persistAgentToStore.bind(agent);
+    vi.spyOn(agent, 'persistAgentToStore').mockImplementationOnce(async candidate => {
+      await persist(candidate); throw new Error('RDF acknowledgement lost');
+    });
+    await expect(agent.registerAgent('writer')).rejects.toThrow('RDF acknowledgement lost');
+    await expect(agent.registerAgent('writer')).rejects.toThrow(/already/);
+    const [record] = agent.listLocalAgents();
+    expect(record.name).toBe('writer');
+    expect(agent.resolveAgentByToken(record.authToken)).toBe(record.agentAddress);
+    const saved = JSON.parse(await readFile(join(dir, 'agent-keystore.json'), 'utf8'));
+    expect(saved[record.agentAddress.toLowerCase()].authToken).toBe(record.authToken);
+  });
+
+  it.each(['rotate', 'revoke'] as const)('%s releases the credential lock before profile publication', async operation => {
+    const dir = await mkdtemp(join(tmpdir(), 'dkg-key-publication-lock-')); dirs.push(dir);
+    const agent = await coldAgent(ethers.Wallet.createRandom().privateKey, dir);
+    const record = await agent.registerAgent('writer');
+    if (operation === 'revoke') await agent.rotateWorkspaceEncryptionKey(record.agentAddress);
+    let release!: () => void;
+    let entered!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const publishing = new Promise<void>(resolve => { entered = resolve; });
+    vi.spyOn(agent, 'publishProfileAfterKeyChange').mockImplementationOnce(async () => {
+      entered(); await held; return { published: true };
+    });
+    const change = operation === 'rotate' ? agent.rotateWorkspaceEncryptionKey(record.agentAddress)
+      : agent.revokeWorkspaceEncryptionKey(record.agentAddress, record.workspaceEncryptionKeys[0].encryptionKeyId);
+    await publishing;
+    let registered = false;
+    const registration = agent.registerAgent('unrelated').then(() => { registered = true; });
+    try { await vi.waitFor(() => expect(registered).toBe(true)); }
+    finally { release(); await Promise.all([change, registration]); }
+  });
+
   it('still creates an agent on genuinely fresh first boot', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'dkg-new-agent-'));
     dirs.push(dir);
