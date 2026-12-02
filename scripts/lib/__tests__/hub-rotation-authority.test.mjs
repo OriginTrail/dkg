@@ -59,3 +59,42 @@ test('retains each baseline target even when a later listing would omit it', asy
   }, clock());
   assert.ok(requested.every(([route, id]) => route === '/api/query/bounded' && id === 'registered'));
 });
+
+for (const mode of ['capture', 'observe']) {
+  test(`${mode} overlaps independent nodes, bounds concurrency, and keeps every graph`, async () => {
+    const nodes = [1, 2, 3, 4, 5, 6];
+    const baseline = nodes.flatMap(node => [{ node, id: 'a' }, { node, id: 'b' }]);
+    let active = 0; let peak = 0;
+    const started = [];
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    const request = async (node, _route, body) => {
+      active++; peak = Math.max(peak, active); started.push({ node, id: body?.contextGraphId });
+      if (started.length <= 4) await gate;
+      active--;
+      return body ? good : { status: 200, body: { contextGraphs: [
+        { id: 'a', onChainId: '1' }, { id: 'b', onChainId: '2' },
+      ] } };
+    };
+    const run = mode === 'capture' ? captureAuthorityTargets(request, nodes)
+      : observeAuthorityTargets(baseline, request, { now: () => 0, durationMs: 0 });
+    try {
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(started.map(({ node }) => node), [1, 2, 3, 4]);
+      assert.equal(active, 4);
+    } finally { release(); }
+    const result = await run;
+    if (mode === 'capture') assert.deepEqual(result, baseline);
+    assert.equal(peak, 4);
+    assert.deepEqual(started.filter(target => target.id).sort((a, b) => a.node - b.node), baseline);
+  });
+}
+
+test('classifies each concurrent response against the shared settling deadline', async () => {
+  let time = 0;
+  await assert.rejects(observeAuthorityTargets([{ node: 1, id: 'a' }, { node: 2, id: 'b' }],
+    async node => {
+      if (node === 1) { await new Promise(resolve => setImmediate(resolve)); time = 30; return unavailable; }
+      return good;
+    }, { now: () => time, durationMs: 40, settleMs: 30 }), /node 1.*lost readable authority/);
+});

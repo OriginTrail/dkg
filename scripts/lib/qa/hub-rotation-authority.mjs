@@ -19,25 +19,38 @@ function observation(reply, settling = false) {
   return result;
 }
 
+/** A node owns its serial requests; up to four independent nodes progress together. */
+async function mapNodes(nodes, check) {
+  const results = [];
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(4, nodes.length) }, async () => {
+    for (;;) {
+      const index = next++;
+      if (index >= nodes.length) return;
+      results[index] = await check(nodes[index]);
+    }
+  }));
+  return results;
+}
+
 /** Pin the same registered, readable graphs before rotation; later disappearance is not success. */
 export async function captureAuthorityTargets(request, nodes = [1, 2, 3, 4]) {
-  const targets = [];
-  for (const node of nodes) {
+  return (await mapNodes(nodes, async node => {
+    const targets = [];
     const reply = await request(node, '/api/context-graph/list');
     const listing = readListing(reply.status, JSON.stringify(reply.body));
     if (!listing.ok) throw new Error(`node ${node}: cannot establish registered graphs (${listing.reason})`);
     const ids = [...new Set(listing.graphs.filter(graph => /^[1-9][0-9]*$/.test(String(graph.onChainId ?? ''))
       && graph.nameKnown !== false).map(graph => graph.id))];
-    const before = targets.length;
     for (const id of ids) {
       const read = await request(node, '/api/query/bounded', probe(id));
       if (read.status === 403 && read.body?.code === 'QUERY_ACCESS_DENIED') continue;
       if (observation(read).outcome !== 'PASS') throw new Error(`node ${node}: registered graph ${id} has no readable authority before rotation (HTTP ${read.status})`);
       targets.push({ node, id });
     }
-    if (targets.length === before) throw new Error(`node ${node}: no readable registered graph to verify`);
-  }
-  return targets;
+    if (targets.length === 0) throw new Error(`node ${node}: no readable registered graph to verify`);
+    return targets;
+  })).flat();
 }
 
 /** Check through the delayed-failure window. Only a brief, typed authority wait may settle. */
@@ -48,16 +61,26 @@ export async function observeAuthorityTargets(targets, request, {
     || targets.some(target => !Number.isInteger(target.node) || target.node < 1 || typeof target.id !== 'string')) {
     throw new Error('Missing or invalid pre-rotation authority targets');
   }
+  const byNode = new Map();
+  for (const target of targets) {
+    const group = byNode.get(target.node) ?? [];
+    group.push(target); byNode.set(target.node, group);
+  }
   const start = now();
   for (;;) {
-    let healthy = true;
-    for (const { node, id } of targets) {
-      const reply = await request(node, '/api/query/bounded', probe(id));
-      const result = observation(reply, true);
-      if (result.outcome === 'PASS') continue;
-      healthy = false;
-      if (result.outcome !== 'SETTLING' || now() - start >= settleMs) throw new Error(`node ${node}: registered graph ${id} lost readable authority after rotation (HTTP ${reply.status})`);
-    }
+    const outcomes = (await mapNodes([...byNode.values()], async group => {
+      const results = [];
+      for (const { node, id } of group) {
+        const reply = await request(node, '/api/query/bounded', probe(id));
+        const result = observation(reply, true);
+        if (result.outcome !== 'PASS' && (result.outcome !== 'SETTLING' || now() - start >= settleMs)) {
+          throw new Error(`node ${node}: registered graph ${id} lost readable authority after rotation (HTTP ${reply.status})`);
+        }
+        results.push(result);
+      }
+      return results;
+    })).flat();
+    const healthy = outcomes.every(result => result.outcome === 'PASS');
     if (now() - start >= durationMs) {
       if (!healthy) throw new Error('Authority never settled before the observation deadline');
       return;

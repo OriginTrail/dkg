@@ -99,7 +99,7 @@ describe('owned SWM inventory snapshots', () => {
     expect(() => codec.snapshotSwmAuthorInventoryRowsV1(rows)).toThrowError(
       expect.objectContaining({ code: 'swm-inventory-too-large' }),
     );
-  });
+  }, 30_000); // The full 8 MiB boundary fixture includes 25,000 row encodings under CI coverage.
 
   it('does not turn caller proxies into trusted identities', () => {
     const { proxy, revoke } = Proxy.revocable(Object.freeze(row()), {});
