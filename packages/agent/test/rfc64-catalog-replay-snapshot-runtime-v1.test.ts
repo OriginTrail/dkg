@@ -268,7 +268,7 @@ describe('RFC-64 catalog replay snapshot runtime', () => {
     held.release();
     await held.completion;
 
-    await expect(replay).rejects.toThrow(/scoped catalog inventory changed before replay snapshot/u);
+    await expect(replay).rejects.toMatchObject({ name: 'Rfc64CatalogReplaySnapshotChangedErrorV1', message: expect.stringContaining('scoped catalog inventory changed before replay snapshot') });
     expect(prepare).not.toHaveBeenCalled();
     expect(deliver).not.toHaveBeenCalled();
   });
