@@ -269,6 +269,37 @@ describe('recoverPostCommitFailures()', () => {
   });
 });
 
+describe('recover(): persisted format authority', () => {
+  for (const agentAddress of [null, ROW_AGENT]) {
+    it.each([null, -1, 3.5, '4', 5, { version: 4 }])(
+      `does not upgrade unsupported format %j with storage lane ${agentAddress ?? 'absent'}`, async format => {
+        const store = new OxigraphStore();
+        try {
+          const original = await seedRawFormat(store, { id: 'unknown', state: 'failed', agentAddress,
+            authorAgentAddress: ROW_AGENT }, format);
+          const { queue } = queueOver(store);
+          await expect(queue.recover(original.jobId)).rejects.toThrow(/unsupported persistence format/);
+          expect(await queue.getStatus(original.jobId)).toEqual(original);
+          expect(await queue.claimNext('new-worker')).toBeNull();
+        } finally { await store.close(); }
+      },
+    );
+  }
+
+  it.each([3, 4])('retains explicit recovery of known format %s author-only default lanes', async format => {
+    const store = new OxigraphStore();
+    try {
+      await seedRawFormat(store, { id: 'known', state: 'failed', agentAddress: null, authorAgentAddress: ROW_AGENT }, format);
+      const { queue } = queueOver(store);
+      await queue.recover('known');
+      const claimed = await queue.claimNext('new-worker');
+      expect(claimed?.jobId).toBe('known');
+      expect(claimed?.request.agentAddress).toBeUndefined();
+      expect(claimed?.request.authorAgentAddress).toBe(ROW_AGENT);
+    } finally { await store.close(); }
+  });
+});
+
 describe('claimNext(): the complete active set, ready-time order and the lane-conflict guard', () => {
   async function drain(queue: TripleStoreAsyncPromoteQueue, workers = 'w'): Promise<string[]> {
     const order: string[] = [];

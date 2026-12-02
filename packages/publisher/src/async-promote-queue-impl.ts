@@ -294,6 +294,9 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
           `Cannot recover job in state '${job.state}'. Only 'failed' jobs can be recovered.`,
         );
       }
+      if (!isSupportedPromoteFormat(job.formatVersion)) {
+        throw new Error(`Cannot recover job ${jobId}: unsupported persistence format; operator inspection required`);
+      }
       if (isRetiredBoundRejection(job)) throw new Error('Cannot recover a retired no-effect rejection; clear it and share a corrected asset');
       const now = this.now();
       if (await this.abandonIfMissingStorageLane(job, now)) {
@@ -312,7 +315,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
         enqueuedAt: job.enqueuedAt,
         updatedAt: now,
         attempt: { count: 0, maxRetries: job.attempt.maxRetries },
-        // Explicit operator recovery is the right place to upgrade a
+        // Explicit operator recovery may upgrade a recognized
         // legacy row to the current persistence format: the operator
         // has already inspected the job and decided it's safe to
         // requeue, so subsequent failures will be reclaimable per the
