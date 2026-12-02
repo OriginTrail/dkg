@@ -22,7 +22,8 @@ it.each([false, true])('runs reserved-only worker SWM after durable refusal, pri
     }
   });
   expect(calls).toHaveLength(2);
-  for (const args of calls) expect(args).toEqual(['peer-a', 'reserved-cg', 2000, 'catchup-foreground', !isPrivateContextGraph, true]);
+  for (const args of calls) expect(args).toEqual([{ peerId: 'peer-a', contextGraphId: 'reserved-cg', priority: 2000,
+    source: 'catchup-foreground', selectedScheduling: !isPrivateContextGraph, reservedSlotOnly: true }]);
   expect(result.deferredBackpressure).toBe(1);
   expect(result.diagnostics?.durable.deferredBackpressure).toBe(1);
   expect(result.sharedMemorySynced).toBe(1);

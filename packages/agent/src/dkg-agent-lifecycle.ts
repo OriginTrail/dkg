@@ -7024,9 +7024,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             syncSharedMemory: (admission) => this.syncSharedMemoryFromPeerDetailed(
               remotePeerId, [contextGraphId], admission,
             ).catch(emptyShared),
-            syncReservedSharedMemory: (admission) => this.syncSharedMemoryFromPeerDetailed(
-              remotePeerId, [contextGraphId], { ...admission, reservedSlotOnly: true },
-            ).catch(emptyShared),
+            allowReservedSharedMemoryAfterDurableDeferral: true,
           });
         },
       );

@@ -1,3 +1,5 @@
+import { SyncBackpressureBusyError, reservedSyncAdmissionUnavailable } from './sync-backpressure-error.js';
+export { SyncBackpressureBusyError, getSyncBackpressureBusyError, type SyncBackpressureBusyReason } from './sync-backpressure-error.js';
 import { performance } from 'node:perf_hooks';
 import {
   getMetrics,
@@ -427,33 +429,6 @@ function configureResolvedSyncGlobalPolicy(
 const automaticBackgroundLimits = new WeakMap<object, number>();
 const selectedRecoveryScopeIds = new WeakMap<object, ReadonlySet<string>>();
 
-export type SyncBackpressureBusyReason = 'queue_full' | 'queue_timeout' | 'displaced';
-
-export class SyncBackpressureBusyError extends Error {
-  readonly reason: SyncBackpressureBusyReason;
-
-  /** `state`: slots and queue when an admission was refused at once (`queue_full`), for its reporter. */
-  constructor(message: string, reason: SyncBackpressureBusyReason = 'queue_full', readonly state?: string) {
-    super(message);
-    this.name = 'SyncBackpressureBusyError';
-    this.reason = reason;
-  }
-}
-
-/** Return local admission pressure through the standard Error.cause chain. */
-export function getSyncBackpressureBusyError(
-  error: unknown,
-): SyncBackpressureBusyError | undefined {
-  const seen = new Set<Error>();
-  let current = error;
-  while (current instanceof Error && !seen.has(current)) {
-    if (current instanceof SyncBackpressureBusyError) return current;
-    seen.add(current);
-    current = current.cause;
-  }
-  return undefined;
-}
-
 /** Options shared by both the admission and its read-only refusal probe. */
 export interface SyncAdmissionOptions {
   contextGraphId?: string;
@@ -464,7 +439,7 @@ export interface SyncAdmissionOptions {
   selectedSwmPriority?: boolean;
   /**
    * A shared-memory pull that may run only in a reserved shared-memory slot,
-   * never in a general one. Ignored where no reserve applies.
+   * never in a general one. Refused immediately where no reserve applies.
    */
   reservedSlotOnly?: boolean;
   agingThresholdMs?: number;
@@ -525,6 +500,7 @@ function syncAdmissionTerms(
     ?? controlPlaneReserveFor(policy, normalizedSource);
   const ownQueue = reserve?.queue && { pool: reserve.pool, ...reserve.queue };
   return {
+    missingReserve: options.reservedSlotOnly === true && reserve === undefined,
     queueTimeoutMs: ownQueue?.timeoutMs ?? queueTimeoutMs,
     queued: {
       payload: {
@@ -546,7 +522,7 @@ function syncAdmissionTerms(
       priority: options.priority ?? 0,
       priorityClass: options.priorityClass ?? 'default',
       agingThresholdMs: options.agingThresholdMs ?? DEFAULT_SYNC_PRIORITY_AGING_MS,
-      queueLimit: options.reservedSlotOnly && !reserve ? 0 : ownQueue?.limit ?? queueLimit,
+      queueLimit: ownQueue?.limit ?? queueLimit,
     },
   };
 }
@@ -566,6 +542,7 @@ function acquire(
   lastQueueLimit = queueLimit;
   const queuedBefore = queue.length;
   const { reserve } = terms.queued.payload;
+  if (terms.missingReserve) throw reservedSyncAdmissionUnavailable(options.label);
   return queue.acquire({
     ...terms.queued,
     signal: options.signal,
@@ -830,7 +807,8 @@ export function syncAdmissionWouldBeRefused(
   options: SyncAdmissionOptions = {},
 ): boolean {
   if (policy.limit === undefined) return options.reservedSlotOnly === true;
-  return queue.wouldRefuse(syncAdmissionTerms(policy, { ...options, label: 'probe' }).queued);
+  const terms = syncAdmissionTerms(policy, { ...options, label: 'probe' });
+  return terms.missingReserve || queue.wouldRefuse(terms.queued);
 }
 
 export async function withGlobalSyncBackpressure<T>(
@@ -854,9 +832,7 @@ export async function withGlobalSyncBackpressure<T>(
         ? options.signal.reason
         : new Error(String(options.signal.reason ?? 'Sync admission aborted'));
     }
-    if (options.reservedSlotOnly) throw new SyncBackpressureBusyError(
-      `Sync backpressure rejected ${options.label}: reserved-only admission requires an enabled reserve`, 'queue_full',
-    );
+    if (options.reservedSlotOnly) throw reservedSyncAdmissionUnavailable(options.label);
     return work();
   }
   let admission: PriorityAdmission<GlobalQueuePayload>;

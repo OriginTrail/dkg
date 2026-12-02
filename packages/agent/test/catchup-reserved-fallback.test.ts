@@ -15,21 +15,19 @@ it.each(['shared_memory', 'swm_recovery'] as const)('runs %s only in its reserve
   const ready = new Promise<void>(resolve => { started = resolve; });
   const occupied = withGlobalSyncBackpressure({ policy, ctx, lane: 'durable', label: 'large-transfer' }, () => new Promise<void>(resolve => { release = resolve; started(); }));
   await ready;
-  const ordinary = vi.fn(async () => ({ deferredBackpressure: 0 }));
   const logs: string[] = [];
   try {
     const durable = { deferredBackpressure: 1 };
     const result = await runCatchupPlanesWithPolicy({
       mode: 'background', includeSharedMemory: true,
       syncDurable: async () => durable,
-      syncSharedMemory: ordinary,
-      syncReservedSharedMemory: admission => withGlobalSyncBackpressure({
-        policy, ctx, lane, label: 'small-pull', ...admission, reservedSlotOnly: true,
+      allowReservedSharedMemoryAfterDurableDeferral: true,
+      syncSharedMemory: admission => withGlobalSyncBackpressure({
+        policy, ctx, lane, label: 'small-pull', ...admission,
         logInfo: (_ctx, message) => { logs.push(message); },
       }, async () => ({ deferredBackpressure: 0 })),
     });
     expect(result).toEqual({ durable, shared: { deferredBackpressure: 0 }, skippedPlanes: {} });
-    expect(ordinary).not.toHaveBeenCalled();
     expect(logs).toContainEqual(expect.stringContaining('in a reserved shared-memory slot (global inflight=1/1'));
     await expect(withGlobalSyncBackpressure({ policy, ctx, lane: 'durable', label: 'another-durable' }, async () => undefined)).rejects.toMatchObject({ reason: 'queue_full' });
   } finally { release(); await occupied; }
@@ -47,12 +45,62 @@ it.each([0, 1])('refuses reserved-only work without a reserve, general limit=%s'
   expect(work).toHaveBeenCalledTimes(1);
 });
 
+it('refuses a reserve-less priority request without displacing an ordinary waiter', async () => {
+  vi.stubEnv('DKG_SYNC_SHARED_MEMORY_RESERVED_INFLIGHT', '0');
+  const policy = resolveSyncGlobalBackpressure({ syncGlobalMaxInflight: 1, syncGlobalQueueLimit: 1 });
+  const ctx = createOperationContext('sync');
+  let release!: () => void;
+  let started!: () => void;
+  const ready = new Promise<void>(resolve => { started = resolve; });
+  const occupied = withGlobalSyncBackpressure({ policy, ctx, label: 'occupied' }, () => new Promise<void>(resolve => { release = resolve; started(); }));
+  await ready;
+  const waiterWork = vi.fn(async () => 'ordinary-completed');
+  const waiter = withGlobalSyncBackpressure({ policy, ctx, label: 'ordinary-waiter', priority: 0 }, waiterWork);
+  // Observe rejection immediately even on the broken displacement path.
+  const waiterOutcome = Promise.allSettled([waiter]);
+  const abort = new AbortController();
+  let reserved: Promise<unknown> | undefined;
+  try {
+    const terms = { lane: 'shared_memory' as const, reservedSlotOnly: true, priority: 2000 };
+    expect(syncAdmissionWouldBeRefused(policy, terms)).toBe(true);
+    const work = vi.fn(async () => undefined);
+    reserved = withGlobalSyncBackpressure({ policy, ctx, label: 'reserve-off', signal: abort.signal, ...terms }, work);
+    await expect(reserved).rejects.toMatchObject({ reason: 'queue_full' });
+    expect(waiterWork).not.toHaveBeenCalled();
+    expect(work).not.toHaveBeenCalled();
+    release();
+    expect(await waiterOutcome).toEqual([{ status: 'fulfilled', value: 'ordinary-completed' }]);
+    expect(waiterWork).toHaveBeenCalledOnce();
+  } finally {
+    abort.abort(); release();
+    await Promise.allSettled([occupied, waiter, ...(reserved ? [reserved] : [])]);
+  }
+});
+
 it.each([false, true])('keeps ordinary and reserved admissions separate when shared memory requested=%s', async includeSharedMemory => {
-  const reserved = vi.fn(async () => ({ deferredBackpressure: 0 }));
-  const ordinary = vi.fn(async () => ({ deferredBackpressure: 0 }));
-  await runCatchupPlanesWithPolicy({ mode: 'background', includeSharedMemory, syncDurable: async () => ({ deferredBackpressure: 0 }), syncSharedMemory: ordinary, syncReservedSharedMemory: reserved });
+  const ordinary = vi.fn(async (_admission: unknown) => ({ deferredBackpressure: 0 }));
+  await runCatchupPlanesWithPolicy({ mode: 'background', includeSharedMemory, syncDurable: async () => ({ deferredBackpressure: 0 }), syncSharedMemory: ordinary, allowReservedSharedMemoryAfterDurableDeferral: true });
   expect(ordinary).toHaveBeenCalledTimes(includeSharedMemory ? 1 : 0);
-  expect(reserved).not.toHaveBeenCalled();
+  if (includeSharedMemory) expect(ordinary.mock.calls[0]?.[0]).not.toHaveProperty('reservedSlotOnly');
+});
+
+it('keeps reserved-only admission on every foreground fallback retry', async () => {
+  let now = 0;
+  const admissions: unknown[] = [];
+  const result = await runCatchupPlanesWithPolicy({
+    mode: 'foreground', includeSharedMemory: true,
+    allowReservedSharedMemoryAfterDurableDeferral: true,
+    retry: { maxWaitMs: 2, baseDelayMs: 1, jitterRatio: 0 }, now: () => now,
+    wait: async delay => { now += delay; },
+    syncDurable: async () => ({ deferredBackpressure: 1 }),
+    syncSharedMemory: async admission => {
+      admissions.push(admission);
+      return { deferredBackpressure: admissions.length === 1 ? 1 : 0 };
+    },
+  });
+  expect(admissions).toHaveLength(2);
+  for (const admission of admissions) expect(admission).toMatchObject({ reservedSlotOnly: true, priority: 2000, source: 'catchup-foreground' });
+  expect(result).toMatchObject({ durable: { deferredBackpressure: 1 }, shared: { deferredBackpressure: 0 } });
 });
 
 it('carries reserved-only admission into inline catch-up continuations without erasing durable deferral', async () => {

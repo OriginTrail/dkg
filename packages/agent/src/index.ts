@@ -601,6 +601,7 @@ export {
   type CatchupBackpressureRetryPolicy,
   type CatchupMode,
   type CatchupPlaneContext,
+  type CatchupSharedMemoryContext,
   type CatchupPlanePolicyClock,
   type CatchupPlanePolicyOptions,
   type CatchupPlanePolicyResult,

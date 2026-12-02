@@ -1,4 +1,5 @@
 import { Worker } from 'node:worker_threads';
+import { readCatchupSharedMemoryRequest } from './catchup-shared-memory-request.js';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
@@ -934,16 +935,8 @@ class WorkerCatchupRunner implements CatchupRunner {
         return recovery.result;
       }
       case 'syncSharedMemory': {
-        const [peerId, contextGraphId, priority, source, selected, reservedOnly] = args as [
-          string, string, number | undefined, unknown, unknown, unknown,
-        ];
-        const admission = {
-          ...(reservedOnly === true ? { reservedSlotOnly: true } : {}),
-          ...(priority === undefined ? {} : { priority }),
-          source: normalizeSyncAdmissionSource(
-            typeof source === 'string' ? source : undefined,
-          ),
-        };
+        if (args.length !== 1) throw new TypeError('Invalid shared-memory RPC: expected one request');
+        const { peerId, contextGraphId, selectedScheduling, ...admission } = readCatchupSharedMemoryRequest(args[0]);
         const runLegacyFallback = async (): Promise<CatchupLegacySharedMemoryFallback> => ({
           kind: 'legacy-shared-memory-fallback',
           shared: await agent.syncSharedMemoryFromPeerDetailed(
@@ -953,7 +946,7 @@ class WorkerCatchupRunner implements CatchupRunner {
           ),
         });
         // Only literal true crosses either admission flag from the Worker.
-        if (selected === true) {
+        if (selectedScheduling) {
           // Checked on every call, never once per job: a first subscribe
           // commits the graph's RFC-64 authority in the background while the
           // job is still preparing, and a later peer's call must then run.

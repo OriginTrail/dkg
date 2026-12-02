@@ -277,12 +277,27 @@ describe('WorkerCatchupRunner agent bridge', () => {
 
   it.each([false, true])('carries reserved-only admission through the bridge, selected=%s', async selected => {
     const { agent, calls } = bridgeAgent();
-    await invokeThroughBridge(agent, 'syncSharedMemory', ['peer-a', 'cg-x', 2000, 'catchup-foreground', selected, true]);
+    await invokeThroughBridge(agent, 'syncSharedMemory', [{ peerId: 'peer-a', contextGraphId: 'cg-x', priority: 2000, source: 'catchup-foreground', selectedScheduling: selected, reservedSlotOnly: true }]);
     const invoked = selected ? calls.selectedShared : calls.shared;
     expect(invoked).toHaveLength(1);
     expect(invoked[0]!.at(-1)).toMatchObject({ reservedSlotOnly: true, priority: 2000, source: 'catchup-foreground' });
-    await invokeThroughBridge(agent, 'syncSharedMemory', ['peer-a', 'cg-x', 2000, 'catchup-foreground', selected, 'true']);
+    await invokeThroughBridge(agent, 'syncSharedMemory', [{ peerId: 'peer-a', contextGraphId: 'cg-x', priority: 2000, source: 'catchup-foreground', selectedScheduling: selected, reservedSlotOnly: 'true' }]);
     expect(invoked[1]!.at(-1)).not.toHaveProperty('reservedSlotOnly');
+  });
+
+  it.each([
+    [], ['peer-a', 'cg-x'], [null], [[]], [{}],
+    [{ peerId: 12, contextGraphId: 'cg-x' }],
+    [{ peerId: 'peer-a', contextGraphId: ' ' }],
+    [{ peerId: 'peer-a', contextGraphId: 'cg-x', priority: '2000' }],
+    [{ peerId: 'peer-a', contextGraphId: 'cg-x', priority: Number.NaN }],
+    [{ peerId: 'peer-a', contextGraphId: 'cg-x', priority: Number.POSITIVE_INFINITY }],
+  ].map(args => ({ args })))('rejects malformed shared-memory requests before dispatch: $args', async ({ args }) => {
+    const { agent, calls } = bridgeAgent();
+    const posted = await invokeThroughBridge(agent, 'syncSharedMemory', args);
+    expect(posted.error).toMatch(/Invalid shared-memory/);
+    expect(calls.shared).toEqual([]);
+    expect(calls.selectedShared).toEqual([]);
   });
 
   it('clamps an unbounded RPC source at the untrusted edge', async () => {
@@ -294,11 +309,11 @@ describe('WorkerCatchupRunner agent bridge', () => {
     const { agent, calls } = bridgeAgent();
 
     await invokeThroughBridge(agent, 'syncDurable', ['peer-a', 'cg-x', 2000, 'durable:urn:cg:private:abc']);
-    await invokeThroughBridge(agent, 'syncSharedMemory', ['peer-a', 'cg-x', 2000, { not: 'a string' }]);
+    await invokeThroughBridge(agent, 'syncSharedMemory', [{ peerId: 'peer-a', contextGraphId: 'cg-x', priority: 2000, source: { not: 'a string' } }]);
     await invokeThroughBridge(
       agent,
       'syncSharedMemory',
-      ['peer-swm', 'cg-x', 2000, 'durable:urn:cg:private:abc', true],
+      [{ peerId: 'peer-swm', contextGraphId: 'cg-x', priority: 2000, source: 'durable:urn:cg:private:abc', selectedScheduling: true }],
     );
 
     expect(calls.durable[0]!.at(-1)).toMatchObject({ source: 'unspecified' });
@@ -514,7 +529,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
     const { agent, calls } = bridgeAgent();
 
     await invokeThroughBridge(agent, 'syncDurable', ['peer-a', 'cg-x', 2000, 'catchup-foreground']);
-    await invokeThroughBridge(agent, 'syncSharedMemory', ['peer-a', 'cg-x', 2000, 'catchup-foreground']);
+    await invokeThroughBridge(agent, 'syncSharedMemory', [{ peerId: 'peer-a', contextGraphId: 'cg-x', priority: 2000, source: 'catchup-foreground' }]);
 
     expect(calls.durable).toHaveLength(1);
     expect(calls.durable[0]!.at(-1)).toMatchObject({
@@ -547,7 +562,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
     const posted = await invokeThroughBridge(
       agent,
       'syncSharedMemory',
-      ['peer-swm', 'cg-x', 2000, 'catchup-foreground', true],
+      [{ peerId: 'peer-swm', contextGraphId: 'cg-x', priority: 2000, source: 'catchup-foreground', selectedScheduling: true }],
     );
 
     expect(calls.shared).toEqual([]);
@@ -582,7 +597,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
       const posted = await invokeThroughBridge(
         agent,
         'syncSharedMemory',
-        ['peer-a', 'cg-lane', 2000, 'catchup-foreground', true],
+        [{ peerId: 'peer-a', contextGraphId: 'cg-lane', priority: 2000, source: 'catchup-foreground', selectedScheduling: true }],
       );
       if (calls.selectedShared.length === 0) expect(posted.result).toEqual(notAttempted);
       return calls.selectedShared.length === 1;
@@ -600,7 +615,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
     await invokeThroughBridge(
       privateAgent,
       'syncSharedMemory',
-      ['peer-a', 'cg-private', 2000, 'catchup-foreground'],
+      [{ peerId: 'peer-a', contextGraphId: 'cg-private', priority: 2000, source: 'catchup-foreground' }],
     );
     expect(privateCalls.shared).toHaveLength(1);
 
@@ -609,7 +624,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
     await invokeThroughBridge(
       withoutResolver,
       'syncSharedMemory',
-      ['peer-a', 'cg-lane', 2000, 'catchup-foreground', true],
+      [{ peerId: 'peer-a', contextGraphId: 'cg-lane', priority: 2000, source: 'catchup-foreground', selectedScheduling: true }],
     );
     expect(withoutResolverCalls.selectedShared).toHaveLength(1);
   });
@@ -629,7 +644,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
     const posted = await invokeThroughBridge(
       agent,
       'syncSharedMemory',
-      ['peer-curator', 'cg-public-legacy', 2000, 'catchup-foreground', true],
+      [{ peerId: 'peer-curator', contextGraphId: 'cg-public-legacy', priority: 2000, source: 'catchup-foreground', selectedScheduling: true }],
     );
 
     expect(posted.error).toBeUndefined();
@@ -654,13 +669,13 @@ describe('WorkerCatchupRunner agent bridge', () => {
       rfc64PrivateRootSwmOnLegacyLaneV1: privateMember,
     });
     const member = await invokeThroughBridge(agent, 'syncSharedMemory',
-      ['peer-curator', 'cg-private-member', 2000, 'catchup-foreground', true, true]);
+      [{ peerId: 'peer-curator', contextGraphId: 'cg-private-member', priority: 2000, source: 'catchup-foreground', selectedScheduling: true, reservedSlotOnly: true }]);
     expect(member.result).toEqual({ kind: 'legacy-shared-memory-fallback', shared: {} });
     expect(calls.shared).toHaveLength(1);
     expect(calls.selectedShared).toEqual([]);
 
     const outsider = await invokeThroughBridge(agent, 'syncSharedMemory',
-      ['peer-curator', 'cg-outsider', 2000, 'catchup-foreground', true, true]);
+      [{ peerId: 'peer-curator', contextGraphId: 'cg-outsider', priority: 2000, source: 'catchup-foreground', selectedScheduling: true, reservedSlotOnly: true }]);
     expect(outsider.result).toEqual({ kind: 'catchup-plane-not-attempted', reason: 'selected-lane-refused' });
     expect(calls.shared).toHaveLength(1);
     expect(privateMember).toHaveBeenCalledWith('cg-private-member');
@@ -681,7 +696,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
     const posted = await invokeThroughBridge(
       agent,
       'syncSharedMemory',
-      ['peer-curator', 'cg-catalog-only', 2000, 'catchup-foreground', true],
+      [{ peerId: 'peer-curator', contextGraphId: 'cg-catalog-only', priority: 2000, source: 'catchup-foreground', selectedScheduling: true }],
     );
 
     expect(posted.result).toEqual({
@@ -731,9 +746,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
     expect((await answered(1)).get(1)?.error).toBeUndefined();
     const peers = ['peer-a', 'peer-b', 'peer-c', 'peer-d'];
     for (const [index, peerId] of peers.entries()) {
-      post(10 + index, 'syncSharedMemory', [
-        peerId, 'cg-first-subscribe', 2000, 'catchup-foreground', true,
-      ]);
+      post(10 + index, 'syncSharedMemory', [{ peerId: peerId, contextGraphId: 'cg-first-subscribe', priority: 2000, source: 'catchup-foreground', selectedScheduling: true }]);
     }
     // The whole walk is under way before the authority is there. No call has
     // answered, and no peer has been asked.
@@ -766,7 +779,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
     const { agent, calls } = bridgeAgent({
       resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => authority,
     });
-    const args = ['peer-a', 'cg-commits', 2000, 'catchup-foreground', true];
+    const args = [{ peerId: 'peer-a', contextGraphId: 'cg-commits', priority: 2000, source: 'catchup-foreground', selectedScheduling: true }];
 
     const first = await invokeThroughBridge(agent, 'syncSharedMemory', args);
     expect(first.result).toEqual({
@@ -794,7 +807,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
     const posted = await invokeThroughBridge(
       agent,
       'syncSharedMemory',
-      ['peer-a', 'cg-refused', 2000, 'catchup-foreground', true],
+      [{ peerId: 'peer-a', contextGraphId: 'cg-refused', priority: 2000, source: 'catchup-foreground', selectedScheduling: true }],
     );
 
     expect(calls.selectedShared).toHaveLength(1);
@@ -827,7 +840,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
     const posted = await invokeThroughBridge(
       agent,
       'syncSharedMemory',
-      ['peer-a', 'cg-transition', 2000, 'catchup-foreground', true],
+      [{ peerId: 'peer-a', contextGraphId: 'cg-transition', priority: 2000, source: 'catchup-foreground', selectedScheduling: true }],
     );
 
     expect(posted.error).toBeUndefined();
@@ -855,7 +868,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
     const posted = await invokeThroughBridge(
       agent,
       'syncSharedMemory',
-      ['peer-a', 'cg-refreshed', 2000, 'catchup-foreground', true],
+      [{ peerId: 'peer-a', contextGraphId: 'cg-refreshed', priority: 2000, source: 'catchup-foreground', selectedScheduling: true }],
     );
 
     expect(posted.result).toEqual({
@@ -879,7 +892,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
     const posted = await invokeThroughBridge(
       agent,
       'syncSharedMemory',
-      ['peer-a', 'cg-transport', 2000, 'catchup-foreground', true],
+      [{ peerId: 'peer-a', contextGraphId: 'cg-transport', priority: 2000, source: 'catchup-foreground', selectedScheduling: true }],
     );
 
     expect(posted.result).toBeUndefined();

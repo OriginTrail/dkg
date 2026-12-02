@@ -15,6 +15,7 @@ import {
   runCatchupPlaneWithPolicy,
   runCatchupPlanesWithPolicy,
   type CatchupPlaneContext,
+  type CatchupSharedMemoryContext,
   type DurableProgressClassification,
   type DurableSyncResult,
   type SharedMemorySyncResult,
@@ -24,6 +25,7 @@ import {
 import {
   runSwmCatchupContinuations,
 } from '@origintrail-official/dkg-agent/dist/sync/catchup-pass-policy.js';
+import type { CatchupSharedMemoryRequest } from './catchup-shared-memory-request.js';
 import {
   addCatchupPlaneEvidence,
   catchupPeerPlaneEvidence,
@@ -485,9 +487,7 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
             ...rawDurable,
             verifiedPrivateOnlyResponses: rawDurable.verifiedPrivateOnlyResponses ?? 0,
           }));
-    const syncSharedMemory = (
-      { priority, source }: CatchupPlaneContext, reservedSlotOnly = reservedSharedMemoryPeers.has(peerId),
-    ): Promise<CatchupSharedMemoryPlane | NotAttemptedPlane> => {
+    const syncSharedMemory = (admission: CatchupSharedMemoryContext): Promise<CatchupSharedMemoryPlane | NotAttemptedPlane> => {
       // A foreground subscribe job is already scoped to one explicit CG. For
       // public SWM, make RFC-64 selected scheduling and bounded continuation the
       // default on every candidate peer. This does NOT make every candidate an
@@ -499,15 +499,14 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
           && !prepared.isPrivateContextGraph,
         terminalBoundaryRequired: authoritativeSharedMemoryPeerIds.has(peerId),
       };
-      return invoke<CatchupSharedMemoryRpcResult>(
-        'syncSharedMemory',
+      const rpcRequest: CatchupSharedMemoryRequest = {
         peerId,
-        request.contextGraphId,
-        priority,
-        source,
-        policy.selectedSchedulingRequested,
-        ...(reservedSlotOnly ? [true] : []),
-      )
+        contextGraphId: request.contextGraphId,
+        ...admission,
+        selectedScheduling: policy.selectedSchedulingRequested,
+        reservedSlotOnly: admission.reservedSlotOnly ?? reservedSharedMemoryPeers.has(peerId),
+      };
+      return invoke<CatchupSharedMemoryRpcResult>('syncSharedMemory', rpcRequest)
         .then((result) => (isCatchupPlaneNotAttempted(result)
           ? result
           : normalizeCatchupSharedMemoryResult(result, policy)))
@@ -571,7 +570,7 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
         : 'durable-first',
       syncDurable,
       syncSharedMemory,
-      syncReservedSharedMemory: (context) => syncSharedMemory(context, true),
+      allowReservedSharedMemoryAfterDurableDeferral: true,
     });
     if ((round.durable?.deferredBackpressure ?? 0) > 0) reservedSharedMemoryPeers.add(peerId);
     return {
