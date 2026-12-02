@@ -12,7 +12,6 @@ import { startOxigraphSparqlEndpoint } from '../../storage/test/helpers/oxigraph
 import {
   hasNestedSelect,
   hasRepeatedPath,
-  guardGraphBlocksWithoutTriples,
   planGraphDataset,
   readsNeedGraphList,
   withDatasetClauses,
@@ -117,29 +116,28 @@ describe('planGraphDataset', () => {
   it.each([
     ['SELECT ?s WHERE { ?s ?p ?o }', expected('named', named), expected('values', both)],
     ['SELECT ?s WHERE { ?s <urn:p>+ ?o }', expected('named', named), expected('dataset', both)],
-    ['SELECT ?s WHERE { { SELECT ?s WHERE { ?s ?p ?o } } }', expected('dataset', named), expected('dataset', both)],
+    ['SELECT ?s WHERE { { SELECT ?s WHERE { ?s ?p ?o } } }', expected('named', named), expected('dataset', both)],
     ['ASK { ?s <urn:p>* ?o }', expected('named', named), expected('dataset', both)],
-    ['CONSTRUCT { ?s ?p ?o } WHERE { { SELECT ?s ?p ?o WHERE { ?s ?p ?o } } }', expected('dataset', named), expected('dataset', both)],
+    ['CONSTRUCT { ?s ?p ?o } WHERE { { SELECT ?s ?p ?o WHERE { ?s ?p ?o } } }', expected('named', named), expected('dataset', both)],
     ['DESCRIBE ?s WHERE { ?s ?p ?o }', expected('named', both), expected('dataset', both, { wrapDescriptionPattern: true })],
     ['DESCRIBE <urn:s>', expected('named', ['FROM'], { preservePattern: true }), expected('dataset', ['FROM'], { preservePattern: true })],
-    ['DESCRIBE ?s WHERE { { SELECT ?s WHERE { ?s ?p ?o } } }', expected('dataset', both), expected('dataset', both, { wrapDescriptionPattern: true })],
+    ['DESCRIBE ?s WHERE { { SELECT ?s WHERE { ?s ?p ?o } } }', expected('named', both), expected('dataset', both, { wrapDescriptionPattern: true })],
     ['SELECT ?s WITH { SELECT ?s { ?s ?p ?o } } AS %x { INCLUDE %x }', expected('named', both, { preservePattern: true }), expected('dataset', both, { preservePattern: true })],
     ['SELECT * WHERE { GRAPH ?g { ?s (<urn:a>|<urn:b>)+ ?o } }', expected('named', named), expected('dataset', both, { bindCallerGraphs: true })],
     ['SELECT * WHERE { GRAPH ?g { ?s <urn:p>+ ?o } }', expected('named', named), expected('dataset', both)],
     ['SELECT * WHERE { GRAPH ?g { BIND(<urn:g> AS ?g) ?s <urn:p>+ ?o } }', expected('named', named), expected('dataset', both, { bindCallerGraphs: true })],
     ['SELECT ?s (EXISTS { ?s <urn:f> ?f } AS ?x) WHERE { ?s ?p ?o }', expected('named', both), expected('values', both)],
     ['SELECT ?s WHERE { GRAPH <urn:g:1> { ?s ?p ?o } ?s <urn:f> ?f }', expected('named', both), expected('values', both)],
-    // On Oxigraph a GRAPH block without a triple pattern of its own that holds a subquery,
-    // a nested GRAPH or a VALUES keeps the graph list beside its dataset.
-    ['SELECT ?g ?s WHERE { GRAPH ?g { { SELECT ?s WHERE { ?s ?p ?o } } } }', expected('dataset', named), expected('dataset', both)],
-    ['SELECT ?g ?s WHERE { GRAPH ?g { GRAPH <urn:g:1> { ?s ?p ?o } } }', expected('values', named), expected('values', both)],
-    ['SELECT ?x WHERE { VALUES ?x { <urn:x:1> <urn:x:2> } }', expected('values', named), expected('values', both)],
-    ['SELECT ?x WHERE { VALUES ?x { "a" } FILTER regex(?x, "a") }', expected('values', named), expected('values', both)],
+    // A GRAPH block without a triple of its own keeps the backend's native dataset semantics.
+    ['SELECT ?g ?s WHERE { GRAPH ?g { { SELECT ?s WHERE { ?s ?p ?o } } } }', expected('named', named), expected('dataset', both)],
+    ['SELECT ?g ?s WHERE { GRAPH ?g { GRAPH <urn:g:1> { ?s ?p ?o } } }', expected('named', named), expected('values', both)],
+    ['SELECT ?x WHERE { VALUES ?x { <urn:x:1> <urn:x:2> } }', expected('named', named), expected('values', both)],
+    ['SELECT ?x WHERE { VALUES ?x { "a" } FILTER regex(?x, "a") }', expected('named', named), expected('values', both)],
     ['SELECT ?g ?k WHERE { GRAPH ?g { VALUES ?k { <urn:k> } ?s ?p ?o } }', expected('named', named), expected('values', both)],
     ['SELECT ?s WHERE { ?s ?p ?o { SELECT ?t WHERE { ?t ?q ?u } } }', expected('named', named), expected('dataset', both)],
     ['SELECT ?g WHERE { GRAPH ?g { BIND(<urn:x> AS ?x) } }', expected('named', named), expected('values', both)],
-    // A subquery that fills the GRAPH block keeps the list too.
-    ['SELECT ?g ?s WHERE { GRAPH ?g { SELECT ?s WHERE { ?s ?p ?o } } }', expected('dataset', named), expected('dataset', both)],
+    // The same applies when a subquery fills the GRAPH block.
+    ['SELECT ?g ?s WHERE { GRAPH ?g { SELECT ?s WHERE { ?s ?p ?o } } }', expected('named', named), expected('dataset', both)],
     // On Oxigraph a block that assigns its graph variable reads the assignment under another name
     // (isolateCallerGraphAssignments); one with a subquery reads one constant branch per graph.
     ['SELECT ?g ?s WHERE { GRAPH ?g { BIND(<urn:g:1> AS ?g) ?s ?p ?o } }', expected('named', named), expected('values', both)],
@@ -191,58 +189,6 @@ describe('planGraphDataset', () => {
     }
   });
 
-  it('guards a GRAPH block that needs no triple of its own, and only such a block', () => {
-    expect(guardGraphBlocksWithoutTriples(scope('ASK { GRAPH <urn:g:1> {} }')).source)
-      .toMatch(/GRAPH <urn:g:1> \{\s+FILTER EXISTS \{ \?__dkgHeldS \?__dkgHeldP \?__dkgHeldO \}/);
-    expect(guardGraphBlocksWithoutTriples(scope('SELECT ?x WHERE { BIND(1 AS ?x) }')).source).toContain('FILTER EXISTS');
-    const triples = scope('SELECT * WHERE { GRAPH ?g { ?s ?p ?o } }');
-    expect(guardGraphBlocksWithoutTriples(triples)).toBe(triples);
-    // A FILTER on a function named by an IRI or a prefixed name is no triple; a path in brackets after a subject is one.
-    for (const query of [
-      'ASK { GRAPH <urn:g:1> { FILTER <http://www.w3.org/2001/XMLSchema#boolean>(1) } }',
-      'PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> ASK { GRAPH <urn:g:1> { FILTER xsd:boolean(1) } }',
-    ]) expect(guardGraphBlocksWithoutTriples(scope(query)).source, query).toContain('FILTER EXISTS');
-    const path = scope('SELECT * WHERE { GRAPH ?g { <urn:s> (<urn:p>|<urn:q>) ?o } }');
-    expect(guardGraphBlocksWithoutTriples(path)).toBe(path);
-    // A path with * or ? matches its endpoints without a triple; one with + needs one.
-    for (const query of [
-      'ASK { GRAPH <urn:g:1> { <urn:x> <urn:p>* <urn:x> } }',
-      'SELECT ?o WHERE { GRAPH <urn:g:1> { <urn:x> <urn:p>? ?o } }',
-      'SELECT ?o WHERE { GRAPH <urn:g:1> { <urn:x> (<urn:p>/<urn:q>)* ?o } }',
-    ]) expect(guardGraphBlocksWithoutTriples(scope(query)).source, query).toContain('FILTER EXISTS');
-    const oneOrMore = scope('SELECT ?o WHERE { GRAPH <urn:g:1> { <urn:x> <urn:p>+ ?o } }');
-    expect(guardGraphBlocksWithoutTriples(oneOrMore)).toBe(oneOrMore);
-    // A nested group, or every branch of a UNION, that reads a triple of the graph needs no guard.
-    for (const query of [
-      'SELECT * WHERE { GRAPH ?g { { ?s ?p ?o } } }',
-      'SELECT * WHERE { GRAPH ?g { { ?b ?p ?o } UNION { ?s ?p ?b } FILTER(isBlank(?b)) } }',
-      'SELECT * WHERE { GRAPH ?g { { { ?b ?p ?o } UNION { ?s ?p ?b } UNION { ?b ?p ?b } } FILTER(isBlank(?b)) } }',
-      'SELECT * WHERE { GRAPH ?g { BIND(1 AS ?x) { ?s ?p ?o } } }',
-      'SELECT ?s WHERE { { ?s ?p ?o } UNION { ?o ?p ?s } }',
-    ]) {
-      const read = scope(query);
-      expect(guardGraphBlocksWithoutTriples(read), query).toBe(read);
-    }
-    // A UNION branch that may read none, OPTIONAL, MINUS, EXISTS, a nested GRAPH or a subquery proves nothing.
-    for (const query of [
-      'SELECT * WHERE { GRAPH ?g { { ?s ?p ?o } UNION { BIND(1 AS ?x) } } }',
-      'SELECT * WHERE { GRAPH ?g { { ?s <urn:p>* ?o } UNION { ?s ?p ?o } } }',
-      'SELECT * WHERE { GRAPH ?g { OPTIONAL { ?s ?p ?o } } }',
-      'SELECT * WHERE { GRAPH ?g { MINUS { ?s ?p ?o } } }',
-      'SELECT * WHERE { GRAPH ?g { FILTER EXISTS { ?s ?p ?o } } }',
-      'SELECT * WHERE { GRAPH ?g { GRAPH ?h { ?s ?p ?o } } }',
-      'SELECT * WHERE { GRAPH ?g { VALUES ?x { 1 } { SELECT ?s WHERE { ?s ?p ?o } } } }',
-      'SELECT * WHERE { GRAPH ?g { VALUES (?x) { (1) } } }',
-    ]) expect(guardGraphBlocksWithoutTriples(scope(query)).source, query).toContain('FILTER EXISTS { ?__dkgHeld');
-    // A subquery that fills its group moves into a group of its own, which the guard follows.
-    const subquery = guardGraphBlocksWithoutTriples(scope('SELECT ?g ?s WHERE { GRAPH ?g { SELECT ?s WHERE { ?s ?p ?o } } }'));
-    expect(subquery.source).toMatch(/GRAPH \?g \{ \{ SELECT \?s WHERE \{ \?s \?p \?o \}\s+\} FILTER EXISTS \{ [^}]+ \} \}/);
-    expect(() => scope(subquery.source)).not.toThrow();
-    const whole = guardGraphBlocksWithoutTriples(scope('SELECT ?s WHERE { SELECT ?s WHERE { ?s ?p ?o } }'));
-    expect(whole.source).toMatch(/WHERE \{ \{ SELECT \?s WHERE \{ \?s \?p \?o \}\s+\} FILTER EXISTS/);
-    expect(() => scope(whole.source)).not.toThrow();
-  });
-
   it('keeps the graph list for a constant graph assignment over more graphs than the branches allow', () => {
     const query = scope('SELECT ?s WHERE { VALUES ?g { <urn:wide:1> } GRAPH ?g { ?s <urn:p> ?o { SELECT (<urn:wide:1> AS ?g) WHERE {} } } }');
     const fits = Array.from({ length: 128 }, (_, i) => `urn:wide:${i + 1}`);
@@ -255,10 +201,10 @@ describe('planGraphDataset', () => {
     expect(kept).toContain('FROM NAMED <urn:wide:129>');
   });
 
-  it('writes the graph list beside the dataset for a read that keeps one', () => {
+  it('leaves tripleless patterns to the native named dataset', () => {
     const text = ready(rewriteGraphSet(scope('SELECT ?x WHERE { VALUES ?x { <urn:x:1> <urn:x:2> } }'), graphs, 'values-union', 'oxigraph'));
     expect(text).toContain(NAMED);
-    expect(text).toMatch(LISTED);
+    expect(text).not.toMatch(LISTED);
     expect(readsNeedGraphList(scope('SELECT ?s WHERE { VALUES ?x { 1 } ?s ?p ?x }'))).toBe(false);
     expect(readsNeedGraphList(scope('SELECT ?g WHERE { GRAPH ?g { ?s ?p ?o } GRAPH <urn:g:1> { VALUES ?x { 1 } } }'))).toBe(false);
   });
@@ -673,42 +619,41 @@ describe.each(OXIGRAPH_STORES)('scoped reads on an Oxigraph store (%s)', (_kind,
     }
   });
 
-  it('keeps a graph variable bound around a subquery, and per-graph rows for VALUES', async () => {
+  it('preserves native unbound graph variables around subqueries and VALUES', async () => {
     const engine = new DKGQueryEngine(opened.store);
     const view: QueryOptions = { contextGraphId: ID, view: 'verifiable-memory' };
     const around = await engine.query('SELECT ?g ?s WHERE { GRAPH ?g { { SELECT ?s WHERE { ?s <urn:label> ?l } } } }', view);
-    // Oxigraph reads a subquery in a GRAPH ?g block over the whole dataset, so each graph's rows are
-    // the subquery's rows over the view's graphs: every row as the read with the graph list gives it.
+    // Oxigraph leaves ?g unbound around this subquery. Scoping must not invent a binding or repeats.
     const perGraph = (bindings: readonly Record<string, string>[]) => bindings.map(row => `${row.g} ${row.s}`).sort();
-    const listedRows = async (where: string) => {
+    const datasetRows = async (where: string) => {
       const named = DATA.map(graph => `FROM NAMED <${graph}>`).join(' ');
-      const listed = await opened.store.query(`SELECT ?g ?s ${named} WHERE { VALUES ?g { ${DATA.map(graph => `<${graph}>`).join(' ')} } ${where} }`);
+      const listed = await opened.store.query(`SELECT ?g ?s ${named} WHERE { ${where} }`);
       return perGraph(listed.type === 'bindings' ? listed.bindings : []);
     };
     expect(around.bindings.length).toBeGreaterThan(0);
-    expect(perGraph(around.bindings)).toEqual(await listedRows('GRAPH ?g { { SELECT ?s WHERE { ?s <urn:label> ?l } } }'));
+    expect(perGraph(around.bindings)).toEqual(await datasetRows('GRAPH ?g { { SELECT ?s WHERE { ?s <urn:label> ?l } } }'));
     // With a triple pattern of its own, the block reads graph by graph.
     const labelled = quadsOf(DATA).filter(quad => quad.predicate === 'urn:label');
     const rows = (result: QueryResult) => result.bindings.map(row => JSON.stringify(Object.entries(row).sort())).sort();
     expect(rows(await engine.query('SELECT ?g ?s ?k WHERE { GRAPH ?g { VALUES ?k { <urn:k> } ?s <urn:label> ?l } }', view)))
       .toEqual(labelled.map(quad => JSON.stringify(Object.entries({ g: quad.graph, k: 'urn:k', s: quad.subject }).sort())).sort());
-    // A pattern of VALUES alone repeats once for every graph of the view's list, as with the list alone.
+    // Pure VALUES retain their native rows; absent fixed roots add no graph to the dataset.
     const values = '{ VALUES ?x { <urn:x:1> <urn:x:2> } }';
     const once = await engine.query(`SELECT ?x WHERE ${values}`, { contextGraphId: ID, view: 'shared-working-memory' });
-    const listed = [`${ROOT}/_shared_memory`, ...SHARED].map(graph => `<${graph}>`).join(' ');
-    const asListed = await opened.store.query(`SELECT ?x WHERE { VALUES ?v { ${listed} } GRAPH ?v ${values} }`);
+    const named = SHARED.map(graph => `FROM NAMED <${graph}>`).join(' ');
+    const asListed = await opened.store.query(`SELECT ?x ${named} WHERE { GRAPH ?v ${values} }`);
     expect(once.bindings).toHaveLength(asListed.type === 'bindings' ? asListed.bindings.length : -1);
   });
 
-  it('keeps the graph binding and the rows of a subquery that fills its GRAPH block, and of a block that assigns its graph', async () => {
+  it('preserves native graph bindings for subqueries and caller assignments', async () => {
     const engine = new DKGQueryEngine(opened.store);
     const view: QueryOptions = { contextGraphId: ID, view: 'verifiable-memory' };
     const direct = await engine.query('SELECT ?g ?s WHERE { GRAPH ?g { SELECT ?s WHERE { ?s <urn:label> ?l } } FILTER(BOUND(?g)) }', view);
-    // As the read with the graph list gives it, every row and each as often (see the test above).
+    // FILTER(BOUND(?g)) sees the native unbound graph variable.
     const named = DATA.map(graph => `FROM NAMED <${graph}>`).join(' ');
-    const listed = await opened.store.query(`SELECT ?g ?s ${named} WHERE { VALUES ?g { ${DATA.map(graph => `<${graph}>`).join(' ')} } GRAPH ?g { SELECT ?s WHERE { ?s <urn:label> ?l } } FILTER(BOUND(?g)) }`);
+    const listed = await opened.store.query(`SELECT ?g ?s ${named} WHERE { GRAPH ?g { SELECT ?s WHERE { ?s <urn:label> ?l } } FILTER(BOUND(?g)) }`);
     const perGraph = (bindings: readonly Record<string, string>[]) => bindings.map(row => `${row.g} ${row.s}`).sort();
-    expect(direct.bindings.length).toBeGreaterThan(0);
+    expect(direct.bindings).toEqual([]);
     expect(perGraph(direct.bindings)).toEqual(perGraph(listed.type === 'bindings' ? listed.bindings : []));
     // A block that assigns its graph variable gives one row per match in the graph it names, inside the view only.
     const shared: QueryOptions = { contextGraphId: ID, view: 'shared-working-memory' };
@@ -819,6 +764,83 @@ describe.each(OXIGRAPH_STORES)('scoped reads on an Oxigraph store (%s)', (_kind,
     expect(await read('SELECT ?s ?o WHERE { ?s <urn:p> ?o . ?s <urn:p>* ?o }')).toEqual(['urn:mirror:x urn:mirror:y']);
   });
 
+  it('preserves solutions outside missing GRAPH operands in an empty dataset', async () => {
+    const id = 'dataset-empty-optionals';
+    const root = `did:dkg:context-graph:${id}/_shared_memory`;
+    const engine = new DKGQueryEngine(opened.store);
+    for (const options of [{ contextGraphId: id, view: 'shared-working-memory' as const },
+      { contextGraphId: id, graphSuffix: '_shared_memory' }]) {
+      for (const body of [
+        `VALUES ?x { 1 } OPTIONAL { GRAPH <${root}> { BIND(1 AS ?y) } }`,
+        `{ VALUES ?x { 1 } } UNION { GRAPH <${root}> { BIND(2 AS ?x) } }`,
+        `VALUES ?x { 1 } FILTER NOT EXISTS { GRAPH <${root}> {} }`,
+        `VALUES ?x { 1 } OPTIONAL { GRAPH ?g { BIND(1 AS ?y) } }`,
+      ]) {
+        const result = await engine.query(`SELECT ?x WHERE { ${body} }`, options);
+        expect(result.bindings).toHaveLength(1);
+        expect(result.bindings[0]!.x).toMatch(/^"?1"?/);
+      }
+      const aggregate = await engine.query(`SELECT (COUNT(*) AS ?n) WHERE { GRAPH <${root}> {} }`, options);
+      expect(aggregate.bindings[0]!.n).toMatch(/^"?0"?/);
+      expect((await engine.query(`ASK { VALUES ?x { 1 } OPTIONAL { GRAPH <${root}> {} } }`, options)).bindings).toEqual([{ result: 'true' }]);
+    }
+  });
+
+  it('preserves direct subquery syntax on confirmed-empty views and legacy routes', async () => {
+    const id = 'dataset-empty-direct-subquery';
+    const engine = new DKGQueryEngine(opened.store);
+    for (const options of [{ contextGraphId: id, view: 'shared-working-memory' as const },
+      { contextGraphId: id, graphSuffix: '_shared_memory' }, { contextGraphId: id }]) {
+      for (const inner of ['?s <urn:p> ?o', 'VALUES ?s { <urn:must-not-materialize> }']) {
+        const body = `SELECT ?s WHERE { ${inner} }`;
+        expect((await engine.query(`SELECT ?s WHERE { ${body} }`, options)).bindings).toEqual([]);
+        const count = await engine.query(`SELECT (COUNT(*) AS ?n) WHERE { ${body} }`, options);
+        expect(count.bindings[0]!.n).toMatch(/^"?0"?/);
+      }
+    }
+  });
+
+  it('keeps VM members in combined suffix execution and models an empty family', async () => {
+    const id = 'dataset-combined-suffix'; const root = `did:dkg:context-graph:${id}`;
+    const vm = `${root}/_verifiable_memory/author/1`;
+    await opened.store.insert([{ subject: 'urn:combined:vm', predicate: 'urn:p', object: 'urn:o', graph: vm }]);
+    const engine = new DKGQueryEngine(opened.store);
+    const options = { contextGraphId: id, graphSuffix: '_shared_memory', includeSharedMemory: true };
+    expect((await engine.query('SELECT ?s WHERE { ?s <urn:p> ?o }', options)).bindings).toEqual([{ s: 'urn:combined:vm' }]);
+    expect((await engine.query('SELECT ?x WHERE { VALUES ?x { <urn:retained> } }', options)).bindings).toEqual([{ x: 'urn:retained' }]);
+    await expect(engine.query(`SELECT ?s WHERE { GRAPH <${vm}> { ?s <urn:p> ?o } }`, options)).rejects.toThrow();
+  });
+
+  it('does not synthesize a default content route from a metadata-only context graph', async () => {
+    const id = 'dataset-metadata-only'; const root = `did:dkg:context-graph:${id}`;
+    await opened.store.insert([{ subject: 'urn:meta', predicate: 'urn:p', object: 'urn:o', graph: `${root}/_meta` }]);
+    const engine = new DKGQueryEngine(opened.store);
+    expect((await engine.query('SELECT ?x WHERE { VALUES ?x { 1 } }', { contextGraphId: id })).bindings).toEqual([]);
+    const count = await engine.query('SELECT (COUNT(*) AS ?n) WHERE { VALUES ?x { 1 } }', { contextGraphId: id });
+    expect(count.bindings[0]!.n).toMatch(/^"?0"?/);
+  });
+
+  it('checks fixed graph presence once per read and sees a newly written root on the next read', async () => {
+    const id = 'dataset-fixed-presence';
+    const root = `did:dkg:context-graph:${id}/_shared_memory`;
+    const member = `${root}/0xa/1`;
+    await opened.store.insert([{ subject: 'urn:fixed:member', predicate: 'urn:p', object: 'urn:o', graph: member }]);
+    const query = vi.spyOn(opened.store, 'query');
+    const engine = new DKGQueryEngine(opened.store);
+    const options: QueryOptions = { contextGraphId: id, view: 'shared-working-memory' };
+    const read = () => engine.query('SELECT ?g WHERE { GRAPH ?g {} }', options);
+    const lookups = () => query.mock.calls.map(([text]) => text).filter(text => text.startsWith('SELECT ?graph WHERE { VALUES ?graph'));
+    try {
+      expect((await read()).bindings.map(row => row.g)).toEqual([member]);
+      expect(lookups()).toHaveLength(1);
+      expect(lookups()[0]).toContain(`<${root}>`);
+      expect(lookups()[0]).not.toContain(`<${member}>`);
+      await opened.store.insert([{ subject: 'urn:fixed:root', predicate: 'urn:p', object: 'urn:o', graph: root }]);
+      expect((await read()).bindings.map(row => row.g).sort()).toEqual([root, member].sort());
+      expect(lookups()).toHaveLength(2);
+    } finally { query.mockRestore(); }
+  });
+
   it('answers as a store that holds only the view\'s graphs: an assignment beside a nested GRAPH, a volatile OPTIONAL binding', async () => {
     const only = new OxigraphStore();
     try {
@@ -829,6 +851,10 @@ describe.each(OXIGRAPH_STORES)('scoped reads on an Oxigraph store (%s)', (_kind,
       for (const query of [
         `SELECT ?g ?s WHERE { GRAPH ?g { GRAPH <${DATA[1]}> { ?s <urn:label> ?l } BIND(<${DATA[2]}> AS ?g) } }`,
         'SELECT (COUNT(DISTINCT ?x) AS ?n) WHERE { GRAPH ?g { ?s ?p ?o OPTIONAL { BIND(UUID() AS ?x) } } }',
+        'SELECT ?g ?x WHERE { GRAPH ?g { VALUES ?x { 1 2 } OPTIONAL { OPTIONAL { ?s <urn:p> ?x } } } }',
+        'SELECT ?g ?x WHERE { GRAPH ?g { VALUES ?x { 1 2 } } }',
+        `SELECT ?g ?s WHERE { GRAPH ?g { GRAPH <${DATA[1]}> { ?s <urn:label> ?l } } }`,
+        'SELECT ?g ?s WHERE { GRAPH ?g { { SELECT ?s WHERE { ?s <urn:label> ?l } } } }',
       ]) {
         const reference = await only.query(query);
         const answer = rows(reference.type === 'bindings' ? reference.bindings : []);
@@ -937,8 +963,8 @@ describe.each(OXIGRAPH_STORES)('scoped reads on an Oxigraph store (%s)', (_kind,
       const result = await engine.query(`SELECT ?s WHERE { ${body} }`, view);
       sent = query.mock.calls.map(([text]) => text).filter(text => text.includes(`<${members[0]}> AS ?g`));
       expect(sent).toHaveLength(1);
-      // The view's graphs, known apart from what the engine sends: its root and every member.
-      const viewGraphs = [wideRoot, ...members].map(graph => `<${graph}>`);
+      // Only held member graphs: the absent fixed root contributes no branch.
+      const viewGraphs = members.map(graph => `<${graph}>`);
       const listed = /VALUES \?g \{([^}]*)\}/.exec(sent[0]!)?.[1]?.trim().split(/\s+/) ?? [];
       expect([...listed].sort()).toEqual([...viewGraphs].sort());
       const named = viewGraphs.map(graph => `FROM NAMED ${graph}`).join(' ');

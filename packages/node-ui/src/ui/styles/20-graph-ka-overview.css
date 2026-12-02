@@ -17,7 +17,7 @@
 .v10-graph-overlay .v10-swm-legend,
 .v10-graph-overlay .v10-vm-legend {
   box-shadow: var(--shadow-lift);
-  backdrop-filter: blur(6px);
+  backdrop-filter: blur(var(--blur-md));
 }
 .v10-graph-rail {
   flex: 0 0 230px;
@@ -381,7 +381,7 @@ body.light .v10-ka-graph-shell .v10-graph-canvas {
   display: inline-flex; align-items: center; gap: var(--space-4);
   height: var(--h-badge-sm); padding: 0 var(--space-6);
   border-radius: var(--radius-pill);
-  box-shadow: inset 0 0 0 1px var(--border-default);
+  box-shadow: var(--ring-default);
   color: var(--text-secondary);
   font-size: var(--fs-micro); font-weight: 600;
 }
@@ -399,7 +399,7 @@ body.light .v10-ka-graph-shell .v10-graph-canvas {
 
 /* ── Knowledge Asset detail ── */
 .v10-ka-verify-hint.v10-ka-verify-hint-gap { margin-top: var(--space-6); }
-.v10-content-tabs.v10-ka-tabs-flush { margin: 0 -20px; padding: 0 var(--space-20); background: transparent; }
+.v10-content-tabs.v10-ka-tabs-flush { margin: 0 calc(-1 * var(--space-20)); padding: 0 var(--space-20); background: transparent; }
 .v10-ka-table-wrap { margin-top: var(--space-8); overflow-x: auto; border: 1px solid var(--border-default); border-radius: var(--radius-control); }
 .v10-ka-table-note { font-size: var(--fs-micro); color: var(--text-tertiary); font-family: var(--font-mono); padding: var(--space-6) var(--space-8); }
 .v10-ka-meta-line { margin-top: var(--space-16); padding: var(--space-12) var(--space-12); border-radius: var(--radius-control); background: var(--bg-surface); border: 1px solid var(--border-subtle); }
