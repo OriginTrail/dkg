@@ -1020,34 +1020,33 @@ export class PublishMethods extends DKGAgentBase {
    * sent again (`swm/owed-public-shares.ts`) on a running node, when the
    * caller tracks it by an operation id. Never throws.
    */
-  oweUnreachedPublicShareV1(this: DKGAgent, ctx: OperationContext, share: {
+  oweUnreachedPublicShareV1(this: DKGAgent, ctx: OperationContext, share: PublicShareFallbackObligation & {
     readonly contextGraphId: string;
     readonly subGraphName: string | null;
     readonly shareOperationId: string | undefined;
     readonly message: Uint8Array;
     readonly wire: Uint8Array;
     readonly signer: WorkspaceGossipSigner | null | undefined;
-    readonly reachedNobody: boolean;
-    readonly holderWanted: boolean;
-    readonly ownerRouted: boolean;
-    /** It went only to connected Cores, and every one refused it. */
-    readonly refusedByEveryCore?: boolean;
-    readonly unconfirmedByEveryCore?: boolean;
   }): void {
     const shareOperationId = this.started ? share.shareOperationId : undefined;
-    if (share.reachedNobody) {
+    const reachedNobody = share.reason !== undefined;
+    if (share.reason !== undefined) {
       this.log.warn(
         ctx,
         `SWM share into "${share.contextGraphId}"${share.subGraphName === null ? '' : ` sub-graph "${share.subGraphName}"`} `
           + `op=${share.shareOperationId ?? 'none'} `
-          + (share.refusedByEveryCore ? 'refused by every connected Core it went to, its only recipients' : share.unconfirmedByEveryCore ? 'not confirmed by any connected Core it went to, its only recipients' : 'reached no peer (no subscriber, follower, owner or connected Core)')
+          + ({
+            'all-refused': 'refused by every connected Core it went to, its only recipients',
+            'unconfirmed': 'not confirmed by any connected Core it went to, its only recipients',
+            'no-recipient': 'reached no peer (no subscriber, follower, owner or connected Core)',
+          }[share.reason])
           + (shareOperationId === undefined ? '' : '; kept for 30 min'),
       );
     }
     const ownerWallet = deriveCuratorDidFromCgId(share.contextGraphId)?.slice('did:dkg:agent:'.length).toLowerCase();
     const owner = !share.ownerRouted && ownerWallet !== undefined
       && ![...this.localAgents.keys()].some((address) => address.toLowerCase() === ownerWallet);
-    if (shareOperationId === undefined || (!share.reachedNobody && !owner)) return;
+    if (shareOperationId === undefined || (!reachedNobody && !owner)) return;
     this.owedPublicSharesV1().owe({
       shareOperationId,
       contextGraphId: share.contextGraphId,
@@ -1056,7 +1055,7 @@ export class PublishMethods extends DKGAgentBase {
       wire: share.wire,
       signedAt: envelopeSignedAtMs(share.wire, Date.now()),
       signer: share.signer,
-      holder: share.reachedNobody && share.holderWanted,
+      holder: reachedNobody && share.holderWanted,
       owner,
     });
   }
@@ -1623,7 +1622,7 @@ export class PublishMethods extends DKGAgentBase {
       await this.publishViaGossip(contextGraphId, topic, wireMessage, ctx);
     }
     if (publicShare) retainFallback({
-      reachedNobody: sendMembers.length === 0 && plan.enumeratedCount === 0,
+      reason: sendMembers.length === 0 && plan.enumeratedCount === 0 ? 'no-recipient' : undefined,
       holderWanted: holders.wanted, ownerRouted: ownerPeers.length > 0,
     });
 

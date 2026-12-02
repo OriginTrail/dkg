@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { ExecuteSubstrateFanOutResult } from './substrate-fanout.js';
 
+export type PublicShareFallbackReason = 'no-recipient' | 'all-refused' | 'unconfirmed';
+
 export interface PublicShareFallbackObligation {
-  readonly reachedNobody: boolean;
+  readonly reason?: PublicShareFallbackReason;
   readonly holderWanted: boolean;
   readonly ownerRouted: boolean;
-  readonly refusedByEveryCore?: boolean;
-  readonly unconfirmedByEveryCore?: boolean;
 }
 
 /** Decide retention once from the completed fan-out; no second outcome accumulator. */
@@ -26,7 +26,9 @@ export function publicShareFallbackAfterFanout(
   // Only holder Cores were reachable, and none confirmed application. An
   // outbox/ACK retry may still succeed, but neither preserves a fresh signed
   // envelope for the full retention window. Owed sends never enqueue again.
-  const refusedByEveryCore = result.rejected === result.attempted;
-  return { reachedNobody: true, holderWanted: true, ownerRouted: roles.ownerRouted,
-    refusedByEveryCore, unconfirmedByEveryCore: !refusedByEveryCore };
+  return {
+    reason: result.rejected === result.attempted ? 'all-refused' : 'unconfirmed',
+    holderWanted: true,
+    ownerRouted: roles.ownerRouted,
+  };
 }
