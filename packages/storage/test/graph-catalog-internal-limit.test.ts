@@ -14,6 +14,7 @@ import {
   loadSortedGraphCatalog,
   readGraphInventory,
   readGraphInventoryByPrefix,
+  readStoreInternalLimit,
   resolveSharedMemoryReadGraphs,
   storeGraphCatalogMaxBytes,
   type QueryOptions,
@@ -45,6 +46,23 @@ function thrown(run: () => unknown): unknown {
 }
 
 describe('the internal graph catalog ceiling', () => {
+  it('normalizes complete and serialized partial limits without exposing unsafe diagnostic fields', () => {
+    expect(readStoreInternalLimit(new StoreInternalLimitError('CATALOG_LIMIT', 10, 20)))
+      .toEqual({ limitName: 'CATALOG_LIMIT', limitBytes: 10, actualBytes: 20 });
+    expect(readStoreInternalLimit({ code: 'STORE_INTERNAL_LIMIT' })).toEqual({ limitName: 'unknown' });
+    expect(readStoreInternalLimit({ code: 'STORE_INTERNAL_LIMIT', limitName: 'secret\nvalue', limitBytes: -1, actualBytes: Infinity }))
+      .toEqual({ limitName: 'unknown' });
+    expect(readStoreInternalLimit({ code: 'STORE_BUSY', limitName: 'CATALOG_LIMIT' })).toBeNull();
+    expect(readStoreInternalLimit(null)).toBeNull();
+  });
+
+  it('contains hostile error getters while preserving independently readable fields', () => {
+    expect(readStoreInternalLimit(new Proxy({}, { get: () => { throw new Error('unreadable'); } }))).toBeNull();
+    expect(readStoreInternalLimit({ code: 'STORE_INTERNAL_LIMIT',
+      get limitName() { throw new Error('private detail'); }, limitBytes: 123, actualBytes: 456,
+    })).toEqual({ limitName: 'unknown', limitBytes: 123, actualBytes: 456 });
+  });
+
   it('defaults to 256 MiB and takes a positive integer from the environment', () => {
     expect(storeGraphCatalogMaxBytes()).toBe(256 * 1024 * 1024);
     setCeiling(4096);
