@@ -1,3 +1,4 @@
+import { sharedMemoryAuthorityRecheckOf } from './gossip-session.js';
 import type { PublicFinalizeOptions, PublicFinalizeResult, WithFinalizeGuard, WithFinalizeOutcome } from './assertion-finalize-types.js';
 import { queryAssertionHistory } from './assertion-history-query.js';
 import { PublicSnapshotSessionMethods } from './public-snapshot-session.js';
@@ -2703,6 +2704,8 @@ export class DKGAgent extends DKGAgentBase {
 
   async stop(): Promise<void> {
     if (!this.started) return;
+    sharedMemoryAuthorityRecheckOf(this.gossipSession).close();
+    this.graphScopedStoreClosed = true;
     this.endLegacySwmShareAdmissionWaits();
     // Fence ACK routes, retries, and self sends before shutdown awaits.
     const storageACKDrain = this.storageACKRegistrationRuntime.closeAndDrain();
@@ -2750,7 +2753,6 @@ export class DKGAgent extends DKGAgentBase {
     // A poll can be inside the KACG nudge's self-prime lookup; aborting the
     // lifecycle first lets that lookup's bounded race release poller shutdown.
     this.vmReconcileRuntimeReady = false;
-    this.graphScopedStoreClosed = true;
     this.workLifetime?.close();
     this.closeVmReconcileRotationState();
     const chainPoller = this.chainPoller;
