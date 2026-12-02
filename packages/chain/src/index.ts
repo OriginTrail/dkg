@@ -441,3 +441,5 @@ export {
 export { normalizeKnowledgeAssetUpdateIdentity, type KnowledgeAssetUpdateIdentity, type KnowledgeAssetUpdateMetadata } from './knowledge-asset-update-identity.js';
 
 export { isPublicGraphSnapshotScope } from './public-graph-snapshot-scope.js';
+
+export { captureRpcActivityObserver, withRpcActivityObserver, notifyRpcActivity, type RpcActivityObserver } from './rpc-activity-observer.js';
