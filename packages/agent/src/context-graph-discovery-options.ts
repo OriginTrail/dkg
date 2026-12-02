@@ -1,4 +1,5 @@
 import type {
+  ChainAdapter,
   ContextGraphChainScanOptions,
   ContextGraphRegistryScanOptions,
 } from '@origintrail-official/dkg-chain';
@@ -132,4 +133,27 @@ export function legacyChainListScanOptions(
         ...(scan.pageBudget !== undefined ? { pageBudget: scan.pageBudget } : {}),
       };
   }
+}
+
+
+type DiscoveryScanner =
+  | { kind: 'list'; options?: ContextGraphChainScanOptions }
+  | { kind: 'pages'; scan: Exclude<NormalizedContextGraphDiscoveryScan, { mode: 'listAll' }> }
+  | { kind: 'unsupported'; method: 'listContextGraphsFromChain' | 'scanContextGraphRegistryPages' };
+
+/** Never degrade live-tail or repair modes to an unbounded legacy list. */
+export function selectContextGraphDiscoveryScanner(
+  scan: NormalizedContextGraphDiscoveryScan,
+  chain: Pick<ChainAdapter, 'listContextGraphsFromChain' | 'scanContextGraphRegistryPages'>,
+): DiscoveryScanner {
+  if (scan.mode === 'listAll') {
+    return chain.listContextGraphsFromChain
+      ? { kind: 'list' }
+      : { kind: 'unsupported', method: 'listContextGraphsFromChain' };
+  }
+  if (chain.scanContextGraphRegistryPages) return { kind: 'pages', scan };
+  const options = legacyChainListScanOptions(scan);
+  return options && chain.listContextGraphsFromChain
+    ? { kind: 'list', options }
+    : { kind: 'unsupported', method: 'scanContextGraphRegistryPages' };
 }

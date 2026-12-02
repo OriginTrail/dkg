@@ -3015,6 +3015,14 @@ describe('discoverContextGraphsFromChain', () => {
       yield {
         contextGraphs: [revealed],
         ack: async () => {
+          // Acknowledgement must observe the binding, not merely see it later.
+          const binding = await agent!.store.query(`ASK WHERE {
+            GRAPH <${contextGraphDataGraphUri(SYSTEM_CONTEXT_GRAPHS.ONTOLOGY)}> {
+              <${contextGraphDataGraphUri(revealed.name!)}>
+                <${DKG_ONTOLOGY.DKG_CONTEXT_GRAPH}OnChainId> "${contextGraphId}" .
+            }
+          }`);
+          expect(binding).toMatchObject({ type: 'boolean', value: true });
           acked += 1;
         },
       };
