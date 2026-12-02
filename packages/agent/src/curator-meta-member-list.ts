@@ -41,6 +41,15 @@ export const ACCESS_ROW_ROOT_PREDICATES: ReadonlySet<string> = new Set([
   DKG_ONTOLOGY.DKG_PARTICIPANT_IDENTITY_ID,
 ]);
 
+/** A partial delegation may contain only timestamps; both replacement paths discover it. */
+export const DELEGATION_SUBJECT_PREDICATES: readonly string[] = Object.freeze([
+  DKG_ONTOLOGY.DKG_DELEGATION_AGENT,
+  DKG_ONTOLOGY.DKG_DELEGATION_ISSUED_AT,
+  DKG_ONTOLOGY.DKG_DELEGATION_EXPIRES_AT,
+  DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_PEER,
+  DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_KEY,
+]);
+
 /** The subject prefix of a graph's agent delegations. */
 export function memberDelegationPrefix(contextGraphId: string): string {
   return `did:dkg:agent-delegation:${contextGraphId}:`;
@@ -149,7 +158,7 @@ export function replaceCuratorMetaProjectionSparql(
   const delegationPrefix = `did:dkg:agent-delegation:${contextGraphId}:`;
   assertSafeIri(metaGraph);
   assertSafeIri(stagingGraph);
-  // sparql-scan-allow: R4 -- exact CG root plus subjects selected by the three delegation predicates;
+  // sparql-scan-allow: R4 -- exact CG root plus subjects selected by the shared delegation predicate policy;
   // no per-KA metadata walk. The INSERT side reads only this validated control snapshot's scratch graph.
   return `DELETE {
     GRAPH <${metaGraph}> { ?staleSubject ?stalePredicate ?staleObject . }
@@ -168,9 +177,7 @@ export function replaceCuratorMetaProjectionSparql(
         UNION
         {
           VALUES ?delegationPredicate {
-            <${DKG_ONTOLOGY.DKG_DELEGATION_AGENT}>
-            <${DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_PEER}>
-            <${DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_KEY}>
+            ${DELEGATION_SUBJECT_PREDICATES.map(predicate => `<${predicate}>`).join(' ')}
           }
           ?staleSubject ?delegationPredicate ?delegationValue ; ?stalePredicate ?staleObject .
           FILTER (STRSTARTS(STR(?staleSubject), ${JSON.stringify(delegationPrefix)}))

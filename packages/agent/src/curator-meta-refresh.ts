@@ -47,6 +47,7 @@ import { isCanonicalAuthoritativeContextGraphId } from
   './context-graph-binding-state.js';
 import { ensureCuratorConnected } from './curator-peer-connection.js';
 import {
+  DELEGATION_SUBJECT_PREDICATES,
   memberListOf,
   readLocalMemberListRootRows,
   replaceCuratorMetaDefinitionSparql,
@@ -606,11 +607,7 @@ async function atomicallyReplaceCuratorMetaSnapshot(
         SELECT DISTINCT ?s WHERE {
           GRAPH <${assertSafeIri(metaGraph)}> {
             ?s (
-              <${DKG_ONTOLOGY.DKG_DELEGATION_AGENT}> |
-              <${DKG_ONTOLOGY.DKG_DELEGATION_ISSUED_AT}> |
-              <${DKG_ONTOLOGY.DKG_DELEGATION_EXPIRES_AT}> |
-              <${DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_PEER}> |
-              <${DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_KEY}>
+              ${DELEGATION_SUBJECT_PREDICATES.map(predicate => `<${predicate}>`).join(' | ')}
             ) ?delegationValue .
           }
           FILTER(STRSTARTS(STR(?s), ${JSON.stringify(delegationPrefix)}))
