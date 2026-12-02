@@ -8,6 +8,7 @@ import {
   assertCanonicalGraphScopedAuthorSealCoordinateV1,
   assertCanonicalGraphScopedAuthorSealV1,
   canonicalizeCanonicalGraphScopedAuthorSealBytesV1,
+  canonicalGraphScopedAuthorSealFromAssertionSealV1,
   canonicalizeCanonicalGraphScopedAuthorSealV1,
   canonicalizeAuthorSealStoreRoundTripRowV1,
   classifyCanonicalGraphScopedAuthorSealRowsV1,
@@ -216,8 +217,26 @@ describe('CanonicalGraphScopedAuthorSealV1 typed store inverse', () => {
     const rows = projectCanonicalGraphScopedAuthorSealRowsV1(payload, coordinate);
     const deployed = parseGraphScopedAssertionSealCandidate(rows, rows[0].subject);
     expect(deployed).toBeDefined();
+    expect(canonicalGraphScopedAuthorSealFromAssertionSealV1(deployed!.seal)).toStrictEqual(payload);
     expect(classifyCanonicalGraphScopedAuthorSealRowsV1(toStoreRows(rows), coordinate).candidate)
       .toStrictEqual(deployed);
+  });
+
+  it('refuses incomplete deployed seals and malformed fixed-width signature fields', () => {
+    const rows = projectCanonicalGraphScopedAuthorSealRowsV1(PAYLOAD, COORDINATE);
+    const seal = classifyCanonicalGraphScopedAuthorSealRowsV1(toStoreRows(rows), COORDINATE).candidate.seal;
+    for (const field of ['reservedKaId', 'kaUal', 'assertionVersion', 'publicTripleCount', 'privateTripleCount'] as const) {
+      expect(() => canonicalGraphScopedAuthorSealFromAssertionSealV1({ ...seal, [field]: undefined }))
+        .toThrow(/canonical-seal-schema/);
+    }
+    expect(() => canonicalGraphScopedAuthorSealFromAssertionSealV1({ ...seal, contentScopeVersion: 1 }))
+      .toThrow(/canonical-seal-schema/);
+    expect(() => canonicalGraphScopedAuthorSealFromAssertionSealV1({ ...seal, authorSchemeVersion: 2 }))
+      .toThrow(/canonical-seal-schema/);
+    for (const field of ['merkleRoot', 'authorAttestationR', 'authorAttestationVS', 'privateMerkleRoot'] as const) {
+      expect(() => canonicalGraphScopedAuthorSealFromAssertionSealV1({ ...seal, [field]: new Uint8Array(31) }))
+        .toThrow(/canonical-seal-scalar/);
+    }
   });
 
   it('canonicalizes EIP-55 checksummed store addresses to the lowercase seal', () => {
@@ -522,6 +541,9 @@ describe('CanonicalGraphScopedAuthorSealV1 hostile payload rejection', () => {
     )).toThrow(/canonical-seal-schema/);
     expect(() => parseCanonicalGraphScopedAuthorSealV1(
       '{'.padEnd(MAX_CANONICAL_GRAPH_SCOPED_AUTHOR_SEAL_BYTES_V1 + 1, 'x'),
+    )).toThrow(/canonical-seal-too-large/);
+    expect(() => parseCanonicalGraphScopedAuthorSealV1(
+      new Uint8Array(MAX_CANONICAL_GRAPH_SCOPED_AUTHOR_SEAL_BYTES_V1 + 1),
     )).toThrow(/canonical-seal-too-large/);
     expectInvalid({
       kaUal: `did:dkg:${'n'.repeat(MAX_CANONICAL_GRAPH_SCOPED_AUTHOR_SEAL_BYTES_V1)}/${AUTHOR}/7`,
