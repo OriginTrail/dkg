@@ -568,6 +568,25 @@ describe('a repeat once its answer is gone', () => {
     expect(backend.runs).toHaveLength(1);
   });
 
+  it("runs nothing for a repeat before the seller has read the chain's time, as after a restart whose first read of it failed", async () => {
+    const request = await requestFor(await fund());
+    expect((await (await ready()).serve(wire(request), 'buyer-peer')).ok).toBe(true);
+    // An hour on, past the request's expiry, the seller restarts: its gate is read, the chain's time is not.
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 3_600_000);
+    const times = vi.spyOn(chain, 'getEpochTimes').mockRejectedValue(new Error('the chain did not answer'));
+    const seller = sellerWith();
+    started.push(seller);
+    await seller.load();
+    await expect(seller.tick()).rejects.toThrow('the chain did not answer');
+    expect(codeOf(await seller.serve(wire(request), 'buyer-peer'))).toBe('NotServing');
+    expect(backend.runs).toHaveLength(1);
+    // Read at the next tick: the repeat is known to have expired, and still nothing runs.
+    times.mockRestore();
+    await seller.tick();
+    expect(codeOf(await seller.serve(wire(request), 'buyer-peer'))).toBe('Expired');
+    expect(backend.runs).toHaveLength(1);
+  });
+
   it('keeps an answer found again no longer than its request lives', async () => {
     const { seller, request, first } = await servedThenRestarted();
     const at = Date.now();

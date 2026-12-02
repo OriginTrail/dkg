@@ -634,7 +634,7 @@ export class Seller {
       if (served.signature !== signature) return refusal('BadSignature');
       if (served.peerId !== from) return refusal('NonceUsed');
       // A call service's call: its answer kept, or the call run once more (seller-call.ts).
-      if (served.call) return this.calls.repeat(served, body as { inputs: unknown }, this.timesNow()?.now ?? 0, startedAt);
+      if (served.call) return this.calls.repeat(served, body as { inputs: unknown }, this.timesNow()?.now, startedAt);
       return answerOf(served as ServedCall & { result: ServeResult });
     }
     return this.failed.get(requestDigest);

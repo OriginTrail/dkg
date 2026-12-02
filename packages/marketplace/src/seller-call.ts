@@ -458,11 +458,15 @@ export class CallServices {
 
   /**
    * A repeat of a served call, from the peer it was served to with its own signature (seller.ts checks both): the
-   * answer kept, or, once that is gone, the call run once more (the module comment). `body` is the repeat's own, and
-   * `startedAt` when the seller took it, by this host's clock.
+   * answer kept, or, once that is gone, the call run once more (the module comment). `body` is the repeat's own,
+   * `chainNow` the chain's time as the seller has it (`undefined` before it has read it), and `startedAt` when the
+   * seller took it, by this host's clock.
    */
-  async repeat(served: ServedCall, body: { inputs: unknown }, chainNow: number, startedAt: number): Promise<CallServeAnswer | ServeRefusal> {
+  async repeat(served: ServedCall, body: { inputs: unknown }, chainNow: number | undefined, startedAt: number): Promise<CallServeAnswer | ServeRefusal> {
     const digest = served.requestDigest;
+    // Not before the seller has read the chain's time, as a new call is not: until then, a request that expired can't
+    // be told from one in its time, as after a restart whose first read of it failed.
+    if (chainNow === undefined) return refusal('NotServing');
     // A repeat is answered only before its request expires, from memory or run again: when it does, on this host's clock.
     if (chainNow > served.request.expiry) return expired();
     const until = Date.now() + (served.request.expiry - chainNow) * 1_000;
