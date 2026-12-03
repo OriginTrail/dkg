@@ -3476,7 +3476,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
   private scheduleRfc64AuthorityAcceptedPeerCatchupV1(this: DKGAgent, contextGraphId: string): void {
     let batch = rfc64AuthorityAcceptedCatchupBatchesV1.get(this);
     if (batch === undefined) {
-      batch = new AuthorityAcceptedCatchupBatch(3_000, (authorityScopeContextGraphIds) => {
+      batch = new AuthorityAcceptedCatchupBatch(3_000, (contextGraphIds) => {
         // The node can be stopped or restarting while the agent still reports
         // started, and reading libp2p then throws from this timer, outside any
         // caller that could catch it.
@@ -3493,7 +3493,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
               );
             },
             0,
-            { authorityScopeChanged: true, authorityScopeContextGraphIds },
+            { authorityCatchup: { contextGraphIds } },
           );
         }
       });
