@@ -23,6 +23,7 @@ import { TERM_EPOCHS, type Listing } from './offer-job.js';
 import { serviceIdOf, serviceOfferQuads, type ServiceOffer } from './offers.js';
 import { batchView, gateView, landingView } from './operate.js';
 import { DEFAULT_BACKEND_TIMEOUT_MS, type Seller, type SellerService } from './seller.js';
+import type { ServiceEdit } from './settings.js';
 import { amount } from './views.js';
 
 /** How many batches the landing page lists, newest first. */
@@ -131,6 +132,10 @@ export interface OfferingDetail {
   demand: { calls: number; buyers: number };
   /** The offer as last published; `null` before one is. */
   offer: { kaId: string | null; validUntilEpoch: number | null; signedAt: number | null } | null;
+  /** Its settings as saved to the node config, where they differ from those it runs with: applied once the node restarts. */
+  pendingSettings?: ServiceEdit;
+  /** On the answer to a write: whether the node config holds changes the running node applies only once it restarts. */
+  restartNeeded?: boolean;
 }
 
 export interface SellerServicesAnswer {
@@ -196,6 +201,10 @@ export interface LandingPage {
   /** The chain's explorer, for a batch's transaction; `null` when the node knows none. */
   explorer: string | null;
   settings: LandingSettingsView;
+  /** The landing settings as saved to the node config, where they differ from those the seller runs with: applied once the node restarts. */
+  pendingSettings?: LandingSettingsView;
+  /** On the answer to a write: whether the node config holds changes the running node applies only once it restarts. */
+  restartNeeded?: boolean;
   lastLanding: LandingTickView | null;
 }
 
