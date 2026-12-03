@@ -162,6 +162,8 @@ function refusalLines(
     lines.push(
       'Stop the node first. If a service manager restarts it, stop the service, then run "dkg rollback" again.',
     );
+  } else if (refusal.reason === 'incompatible-inventory-head') {
+    lines.push('Keep the complete inventory and run the release that wrote it or a qualified compatible reader.');
   } else if (refusal.reason === 'pending-rebuild') {
     lines.push(
       `Start ${currentVersion} once so it finishes rebuilding the database, stop it, then run "dkg rollback" again.`,

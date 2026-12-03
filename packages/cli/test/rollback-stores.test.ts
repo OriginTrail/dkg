@@ -182,6 +182,25 @@ afterEach(async () => {
 });
 
 describe('dkg rollback readies the local stores for the target version', () => {
+  it('refuses a persisted V2 signed inventory before stopping or preparing stores for an old binary', async () => {
+    await writeInventoryV6();
+    const database = new DatabaseSync(inventoryPath());
+    try {
+      database.prepare(`INSERT INTO rfc64_swm_author_inventory_heads_v1 VALUES (
+        zeroblob(32), randomblob(20), zeroblob(32), zeroblob(8), zeroblob(8), zeroblob(32),
+        ?, NULL, 'upsert', 'fixture'
+      )`).run(Buffer.from(JSON.stringify({ objectType: 'SwmAuthorInventoryHeadV2' })));
+    } finally { database.close(); }
+    await writeTargetSlot('10.1.3');
+    expect(await rollback()).toBe(1);
+    expect(await rollback('--stores-for', '10.1.3')).toBe(1);
+    expect(wiring.calls).toEqual([]);
+    expect(output.error.join(' ')).toContain('persisted local V2');
+    expect(output.error.join(' ')).not.toContain('move');
+    expect(output.log.join(' ')).not.toContain('stores are ready');
+    expect(inventoryUserVersion()).toBe(6);
+  });
+
   it('lowers the inventory for a Core slot of 10.0.25 and holds it until the slot is switched', async () => {
     await writeInventoryV6();
     await writeTargetSlot('10.0.25');
