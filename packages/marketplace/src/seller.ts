@@ -404,7 +404,7 @@ export class Seller {
       const s = this.services.get(id);
       if (!s) continue;
       offers.push({
-        serviceId: s.serviceId, pricePerUnit: (await this.priceFor(s, times.epoch, times.epoch)).toString(), available, capacity: s.capacity,
+        serviceId: s.serviceId, pricePerUnit: (await this.priceFor(s, times.epoch, times.epoch)).toString(), available: available && this.offers?.states.serves(id) !== false, capacity: s.capacity,
         ...(this.backendFor(s).takesTools ? { tools: true as const } : {}),
       });
     }
@@ -446,6 +446,7 @@ export class Seller {
     // again when the call was issued after the time this seller has.
     const times = await this.timesFor(request.issuedAt, from);
     if (!times) return refusal('NotServing');
+    if (this.offers?.states.serves(request.serviceId) === false) return refusal('UnknownService', 'the seller has paused or withdrawn this service');
     const readAt = Date.now();
     // 1. Not too near the epoch's end, at this epoch's price.
     if (times.endsAt - times.now <= this.deps.stopServingSeconds) return refusal('EpochEnding');

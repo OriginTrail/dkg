@@ -221,6 +221,16 @@ export function registerMarketplaceCommand(program: Command): void {
     .description("This epoch's receipts by state, the gas for landing, the batches and the landing settings")
     .action(() => call('GET', '/seller/landing'));
   cmd.command('wallets').description("Every wallet of the node with its roles and funds").action(() => call('GET', '/wallets'));
+  const actions: Array<[string, string]> = [
+    ['pause', 'Stop serving a service; its offer stays listed'],
+    ['resume', 'Serve a paused or withdrawn service again'],
+    ['withdraw', "Withdraw a service's offer and stop serving it"],
+    ['publish', "Publish a service's offer now, instead of at its next retry"],
+    ['check', "Check whether a service's backend answers now, spending no tokens"],
+  ];
+  for (const [action, description] of actions) {
+    sell.command(`${action} <serviceId>`).description(description).action((serviceId: string) => call('POST', `/seller/offerings/${id(serviceId)}/${action}`));
+  }
   sell
     .command('price <serviceId> <wei>')
     .description("Set a service's price for the next epoch, in wei per unit; this epoch's stays as it is")

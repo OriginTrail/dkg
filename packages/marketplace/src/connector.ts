@@ -47,6 +47,12 @@ export interface Connector {
   /** The backend's host and port, from its base URL: never its path, query or credentials. */
   readonly host?: string;
   complete(call: CompletionCall): Promise<Completion>;
+  /**
+   * Whether the backend answers, at no cost: its model list (`GET <baseUrl>/models`), which spends no tokens, with the
+   * key its calls send. Throws `UpstreamError`, with the backend's own words, when it does not answer, or answers with
+   * an error.
+   */
+  probe?(): Promise<void>;
 }
 
 export interface ConnectorSettings {
@@ -127,6 +133,9 @@ export class UpstreamError extends Error {
 
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 
+/** The longest a backend's check waits for its model list. */
+export const PROBE_TIMEOUT_MS = 10_000;
+
 /** Drops trailing slashes in one pass; a regular expression for this is slow on a long run of slashes. */
 function withoutTrailingSlashes(url: string): string {
   let end = url.length;
@@ -165,6 +174,23 @@ export function connectorOf(settings: ConnectorSettings, options: { apiKey?: str
   return {
     kind: settings.kind,
     host: base.host,
+    async probe() {
+      const key = await keyOf();
+      let res: Response;
+      try {
+        res = await fetch(`${withoutTrailingSlashes(settings.baseUrl)}/models`, {
+          headers: key ? { authorization: `Bearer ${key}` } : {},
+          signal: AbortSignal.timeout(Math.min(settings.timeoutMs ?? 60_000, PROBE_TIMEOUT_MS)),
+        });
+      } catch (err) {
+        throw new UpstreamError(`the backend did not answer: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (!res.ok) {
+        const said = backendMessageOf(await res.json().catch(() => null), key);
+        throw new UpstreamError(`the backend answered ${res.status}${said ? `: ${said}` : ''}`, res.status);
+      }
+      await res.body?.cancel().catch(() => undefined);
+    },
     async complete({ messages, maxTokens, tools, tool_choice, parallel_tool_calls }) {
       const key = await keyOf();
       let res: Response;
