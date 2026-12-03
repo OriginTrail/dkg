@@ -115,6 +115,7 @@ export const COPY = {
   "access.error.rps": "Enter a whole rate from 1 to 1000",
   "access.error.models": "Pick at least one service or allow all",
   "operate.error": "Couldn't load the seller status from this node",
+  "operate.older": "This node does not report what selling needs, its services, earnings, landing or wallets yet: that needs a newer node.",
   "operate.price.invalid": "Enter a price above zero",
   "plans.addon.section": "Not on your plan yet",
   "plans.addon.section.note": "Add a service to the plan from epoch {next} on, or to epoch {n} alone: a budget added to epoch {n} ends with it, {t}",

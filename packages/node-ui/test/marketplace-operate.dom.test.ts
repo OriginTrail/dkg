@@ -4,10 +4,11 @@
 // backend's state, its price from epoch to epoch, and the actions that change
 // it, each saying what it does before it does it.
 import React from 'react';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OperateView } from '../src/ui/marketplace/views/OperateView.js';
 import { useSubpages } from '../src/ui/marketplace/subpages.js';
 import { FIXTURE_IDS } from '../src/ui/marketplace/api/fixtures.js';
+import { fixtureFetch } from '../src/ui/marketplace/api/fixture-node.js';
 import { MISSING_COPY, byTestId, click, reloadPage, render, type, unmountAll, useFixtureNode, useNode, waitForText } from './helpers/marketplace-render.js';
 import { editedNode } from './helpers/marketplace-nodes.js';
 
@@ -52,6 +53,17 @@ describe('marketplace Operate: what selling needs', () => {
     expect(byTestId(c, 'mkt-start-core')).toBeNull();
     await click(byTestId(c, 'mkt-start-toggle'));
     expect(byTestId(c, 'mkt-start-trac')?.getAttribute('data-state')).toBe('open');
+  });
+
+  it('says a node without the start-selling checklist needs a newer version, not that it has no marketplace', async () => {
+    const node = fixtureFetch('active');
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => (String(input) === '/api/marketplace/seller/readiness'
+      ? Promise.resolve(new Response(JSON.stringify({ error: 'Not found' }), { status: 404 }))
+      : node(input, init)));
+    const c = await render(operate());
+    await waitForText(c, 'This node does not report what selling needs, its services, earnings, landing or wallets yet: that needs a newer node.');
+    expect(byTestId(c, 'mkt-operate')?.getAttribute('data-state')).toBe('older-node');
+    expect(c.textContent).not.toContain('isn\'t available on this node');
   });
 
   it('says what selling needs when the marketplace is off', async () => {

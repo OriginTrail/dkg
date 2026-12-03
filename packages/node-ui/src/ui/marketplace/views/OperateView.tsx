@@ -2,10 +2,11 @@
 // folded once the node sells), then the sub-pages: Services (with Add a
 // service), Earnings, Landing and Wallets. An Edge node is told it can buy but
 // not sell; a Core node that does not sell yet gets the checklist and the way
-// to add its first service.
+// to add its first service. A node without the checklist route is told that
+// these need a newer node, unless it has no marketplace routes at all.
 import React, { useState } from 'react';
 import { copy } from '../copy.generated.js';
-import { isMarketplaceAbsent, isMarketplaceOff } from '../api/client.js';
+import { isMarketplaceAbsent, isMarketplaceOff, marketplaceApi } from '../api/client.js';
 import { pendingApi } from '../api/pending-client.js';
 import { ErrorCard, MarketplacePage, OffCard, useLoad } from '../shared.js';
 import { rereadStatus, useMarketplaceStatus } from '../parts/status.js';
@@ -25,6 +26,19 @@ const TABS = [
   { id: 'wallets', key: 'operate.tab.wallets' },
 ] as const;
 
+/** Operate on a node without the start-selling checklist route: its seller status says whether it has the marketplace at all. */
+function WithoutChecklist(): React.ReactElement {
+  const seller = useLoad(() => marketplaceApi.sellerStatus());
+  if (isMarketplaceAbsent(seller.err)) return <MarketplacePage page="operate" state="absent"><OffCard absent /></MarketplacePage>;
+  if (isMarketplaceOff(seller.err)) return <MarketplacePage page="operate" state="inactive" clock="clock.note.operate"><OffCard selling testId="mkt-operate-inactive" /></MarketplacePage>;
+  if (!seller.data && !seller.err) return <MarketplacePage page="operate" state="loading" clock="clock.note.operate"><div className="ds-card mkt-card mkt-muted" data-copy="state.loading">{copy('state.loading')}</div></MarketplacePage>;
+  return (
+    <MarketplacePage page="operate" state="older-node" clock="clock.note.operate">
+      <div className="ds-card mkt-card mkt-muted" data-testid="mkt-operate-older" data-copy="operate.older">{copy('operate.older')}</div>
+    </MarketplacePage>
+  );
+}
+
 export function OperateView(): React.ReactElement {
   const { status } = useMarketplaceStatus();
   const ready = useLoad(() => pendingApi.readiness());
@@ -34,7 +48,7 @@ export function OperateView(): React.ReactElement {
   const r = ready.data;
 
   if (isMarketplaceOff(ready.err)) return <MarketplacePage page="operate" state="inactive" clock="clock.note.operate"><OffCard selling testId="mkt-operate-inactive" /></MarketplacePage>;
-  if (isMarketplaceAbsent(ready.err)) return <MarketplacePage page="operate" state="absent"><OffCard absent /></MarketplacePage>;
+  if (isMarketplaceAbsent(ready.err)) return <WithoutChecklist />;
   if (ready.err && !r) {
     return (
       <MarketplacePage page="operate" state="error" clock="clock.note.operate">
