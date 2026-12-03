@@ -184,6 +184,13 @@ export interface Grant {
   expiresAt: number;
   revokedAt: number;
   live: boolean;
+  /**
+   * Not in the node's answer yet (pending-routes.ts): what the buyer's subscription took from the account this
+   * epoch, and the buyer node's own name, for which the node has no source yet.
+   */
+  usedThisEpoch?: string;
+  usedThisEpochTrac?: string;
+  buyerName?: string | null;
 }
 
 export interface Account {
@@ -207,10 +214,25 @@ export interface Account {
 }
 
 /**
+ * A consent this node signed for another owner's account: waiting for the owner, added once the account's grant
+ * carries its nonce, or stale once the account's grant nonce moved past it without it, so the owner can no longer add it.
+ */
+export interface ConsentSigned {
+  accountId: string;
+  at: number;
+  maxCostPerEpoch: string;
+  maxCostPerEpochTrac: string;
+  expiresAt: number;
+  state: 'waiting' | 'added' | 'stale';
+  consent: Consent;
+}
+
+/**
  * `accountsPending`: the node was still reading the account list, and `accounts` is the list it read last.
  * `accountsError`: why the last read that finished failed, when it did and none has succeeded since.
+ * `consents`: not in the node's answer yet (pending-routes.ts): the consents this node signed, which it does not keep today.
  */
-export interface AccountsAnswer { accounts: Account[]; accountsPending?: boolean; accountsError?: string }
+export interface AccountsAnswer { accounts: Account[]; accountsPending?: boolean; accountsError?: string; consents?: ConsentSigned[] }
 
 export interface Funding {
   buyerWallet: {

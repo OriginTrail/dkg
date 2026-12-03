@@ -11,7 +11,7 @@ import { useSubpages } from '../src/ui/marketplace/subpages.js';
 import { useMarketplaceDraftStore } from '../src/ui/marketplace/draftStore.js';
 import { FIXTURE_IDS } from '../src/ui/marketplace/api/fixtures.js';
 import { MISSING_COPY, byTestId, click, flush, render, type, unmountAll, useNode, waitForText } from './helpers/marketplace-render.js';
-import { waitUntil } from './helpers/marketplace-nodes.js';
+import { editedNode, waitUntil, type Json } from './helpers/marketplace-nodes.js';
 
 const plans = () => React.createElement(PlansView);
 const text = (c: HTMLElement, id: string) => byTestId(c, id)?.textContent ?? '';
@@ -152,6 +152,32 @@ describe('marketplace Plans › Funding', () => {
     await waitForText(c, 'Account 12 can pay for this node\'s plan from epoch 665.');
     await waitUntil(() => byTestId(c, 'mkt-account-12') !== null, 'account 12 among the sources');
     expect(node.writes.map((w) => `${w.method} ${w.path}`)).toEqual(['POST /api/marketplace/accounts/12/wallet-grant']);
+  });
+
+  it('says a request the owner can no longer add is out of date, and signs it again', async () => {
+    const node = useNode('active');
+    useSubpages.setState({ plans: 'funding' });
+    const c = await render(plans());
+    await waitForText(c, 'Access you asked for');
+    expect(byTestId(c, 'mkt-asked-11')?.getAttribute('data-state')).toBe('stale');
+    expect(text(c, 'mkt-asked-11')).toContain('the account\'s grants changed after this node signed, so the owner can no longer add it');
+    await click(byTestId(c, 'mkt-asked-again-11'));
+    await waitUntil(() => byTestId(c, 'mkt-asked-11')?.getAttribute('data-state') === 'waiting', 'a new request for account 11');
+    expect(node.writes).toEqual([{ method: 'POST', path: '/api/marketplace/accounts/11/buyer-consent', body: expect.objectContaining({ maxCostPerEpoch: '4000000000000000000' }) }]);
+  });
+
+  it('reads the access given and asked for from the account read, and says when the node keeps no requests', async () => {
+    // A node that predates them answers the accounts without the requests it signed, and without each grant's use.
+    editedNode('active', (method, url, body) => {
+      if (method !== 'GET' || url !== '/api/marketplace/accounts') return;
+      delete body.consents;
+      for (const a of body.accounts as Json[]) for (const g of a.buyerWallets as Json[]) { delete g.usedThisEpoch; delete g.usedThisEpochTrac; }
+    });
+    useSubpages.setState({ plans: 'funding' });
+    const c = await render(plans());
+    await waitForText(c, 'This node does not keep the requests it signed. That needs a newer node.');
+    await waitForText(c, 'edge-lab-2');
+    expect(text(c, `mkt-grant-${EDGE_LAB}`)).toContain('not known');
   });
 });
 

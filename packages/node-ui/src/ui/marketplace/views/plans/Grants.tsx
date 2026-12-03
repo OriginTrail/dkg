@@ -1,14 +1,17 @@
 // Plans › Funding, beside the sources: the access this node gives (other
-// nodes that may pay for their plans from accounts it owns), the access it
-// asked for (consents it signed for other owners' accounts), and the way to
-// use an account a browser wallet owns, where the wallet signs and the node
-// never holds its key. Removing a buyer says what it stops before the click.
+// nodes that may pay for their plans from accounts it owns) and the access it
+// asked for (consents it signed for other owners' accounts), both from the
+// node's account read, and the way to use an account a browser wallet owns,
+// where the wallet signs and the node never holds its key. Removing a buyer
+// says what it stops before the click; a request the owner can no longer add
+// is said to be out of date, and can be signed again.
 import React, { useState } from 'react';
 import { Badge } from '../../../components/ds/Badge.js';
 import { copy } from '../../copy.generated.js';
 import { marketplaceApi } from '../../api/client.js';
 import { pendingApi } from '../../api/pending-client.js';
-import type { GrantGiven, WalletAccountsAnswer } from '../../api/pending-types.js';
+import type { ConsentSigned, Grant } from '../../api/types.js';
+import type { WalletAccountsAnswer } from '../../api/pending-types.js';
 import { fmtAt, fmtHex, fmtTrac, weiOfTrac } from '../../amounts.js';
 import { ErrorCard, useLoad } from '../../shared.js';
 import { DestructiveAction } from '../../parts/Confirm.js';
@@ -16,6 +19,9 @@ import { CopyButton } from '../../parts/CopyButton.js';
 import { SAMPLE_OWNER, onFixtureNode } from '../../api/fixture-mode.js';
 
 const DAY = 86_400;
+
+/** A grant this node gave from one of its accounts, with that account. */
+type Given = Grant & { accountId: string };
 
 /** The limit and expiry of a grant, as typed: TRAC per epoch and days from now. */
 function LimitFields({ limit, days, setLimit, setDays }: { limit: string; days: string; setLimit: (v: string) => void; setDays: (v: string) => void }): React.ReactElement {
@@ -34,7 +40,7 @@ function LimitFields({ limit, days, setLimit, setDays }: { limit: string; days: 
 function GrantForm({ accounts, initial, onDone, onCancel }: {
   accounts: string[];
   /** A grant to change; absent: a new buyer. */
-  initial?: GrantGiven;
+  initial?: Given;
   onDone: () => void; onCancel: () => void;
 }): React.ReactElement {
   const [accountId, setAccountId] = useState(initial?.accountId ?? accounts[0] ?? '');
@@ -79,16 +85,27 @@ function GrantForm({ accounts, initial, onDone, onCancel }: {
   );
 }
 
-export function GrantsPanel({ ownedAccounts }: { ownedAccounts: string[] }): React.ReactElement {
-  const g = useLoad(() => pendingApi.grants());
-  const [form, setForm] = useState<{ edit?: GrantGiven } | null>(null);
+export function GrantsPanel({ ownedAccounts, epoch }: { ownedAccounts: string[]; epoch: number }): React.ReactElement {
+  const a = useLoad(() => marketplaceApi.accounts());
+  const [form, setForm] = useState<{ edit?: Given } | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<unknown>(null);
-  const remove = (x: GrantGiven) => {
+  // The grants on accounts this node owns, but for the one to its own buyer wallet.
+  const given: Given[] = (a.data?.accounts ?? []).filter((x) => x.ownedByNode)
+    .flatMap((x) => x.buyerWallets.filter((g) => g.live && g.buyer.toLowerCase() !== x.grant?.buyer.toLowerCase()).map((g) => ({ ...g, accountId: x.accountId })));
+  // A node that keeps no consents it signed answers without them.
+  const asked = a.data?.consents;
+  const remove = (x: Given) => {
     if (busy) return;
     setBusy(`${x.accountId}:${x.buyer}`); setErr(null);
-    marketplaceApi.removeBuyer(x.accountId, x.buyer).then(() => g.reload()).catch(setErr).finally(() => setBusy(null));
+    marketplaceApi.removeBuyer(x.accountId, x.buyer).then(() => a.reload()).catch(setErr).finally(() => setBusy(null));
   };
+  const signAgain = (x: ConsentSigned) => {
+    if (busy) return;
+    setBusy(`ask:${x.accountId}`); setErr(null);
+    marketplaceApi.buyerConsent(x.accountId, { maxCostPerEpoch: x.maxCostPerEpoch, expiresAt: x.expiresAt }).then(() => a.reload()).catch(setErr).finally(() => setBusy(null));
+  };
+  const askedKey = (x: ConsentSigned) => (x.state === 'added' ? 'grants.asked.added' : x.state === 'stale' ? 'grants.asked.stale' : 'grants.asked.waiting');
   return (
     <>
       <div className="ds-card mkt-card" data-testid="mkt-grants-given">
@@ -97,24 +114,24 @@ export function GrantsPanel({ ownedAccounts }: { ownedAccounts: string[] }): Rea
           {ownedAccounts.length > 0 && !form && <button type="button" className="ds-btn" data-testid="mkt-grant-add" data-copy="grants.add" onClick={() => setForm({})}>{copy('grants.add')}</button>}
         </div>
         <p className="mkt-muted mkt-xs" data-copy="grants.given.intro">{copy('grants.given.intro')}</p>
-        {form && <GrantForm accounts={ownedAccounts} initial={form.edit} onCancel={() => setForm(null)} onDone={() => { setForm(null); g.reload(); }} />}
-        {g.err && !g.data ? <ErrorCard err={g.err} onRetry={g.reload} /> : null}
-        {g.data && g.data.given.length === 0 && <div className="mkt-muted mkt-sm" data-copy="grants.given.none">{copy('grants.given.none')}</div>}
-        {g.data && g.data.given.length > 0 && (
+        {form && <GrantForm accounts={ownedAccounts} initial={form.edit} onCancel={() => setForm(null)} onDone={() => { setForm(null); a.reload(); }} />}
+        {a.err && !a.data ? <ErrorCard err={a.err} onRetry={a.reload} /> : null}
+        {a.data && given.length === 0 && <div className="mkt-muted mkt-sm" data-copy="grants.given.none">{copy('grants.given.none')}</div>}
+        {a.data && given.length > 0 && (
           <div className="ds-table-scroll">
             <table className="data-table">
               <thead><tr>
-                {(['grants.col.buyer', 'grants.col.account', 'grants.col.limit', 'grants.col.until', 'grants.col.used'] as const).map((k) => <th key={k} className={k === 'grants.col.limit' || k === 'grants.col.used' ? 'ds-num' : undefined} data-copy={k}>{copy(k, { n: g.data!.epoch })}</th>)}
+                {(['grants.col.buyer', 'grants.col.account', 'grants.col.limit', 'grants.col.until', 'grants.col.used'] as const).map((k) => <th key={k} className={k === 'grants.col.limit' || k === 'grants.col.used' ? 'ds-num' : undefined} data-copy={k}>{copy(k, { n: epoch })}</th>)}
                 <th><span className="v10-sr-only" data-copy="grants.col.actions">{copy('grants.col.actions')}</span></th>
               </tr></thead>
               <tbody>
-                {g.data.given.map((x) => (
+                {given.map((x) => (
                   <tr key={`${x.accountId}:${x.buyer}`} data-testid={`mkt-grant-${x.buyer}`}>
                     <td>{x.buyerName ? <>{x.buyerName} </> : null}<span className="mkt-mono mkt-muted" title={x.buyer}>{fmtHex(x.buyer)}</span></td>
                     <td className="mkt-mono">{x.accountId}</td>
                     <td className="ds-num">{copy('ov.trac', { trac: fmtTrac(x.maxCostPerEpoch) })}</td>
                     <td>{fmtAt(x.expiresAt)}</td>
-                    <td className="ds-num">{copy('ov.trac', { trac: fmtTrac(x.usedThisEpoch) })}</td>
+                    <td className="ds-num">{x.usedThisEpoch !== undefined ? copy('ov.trac', { trac: fmtTrac(x.usedThisEpoch) }) : <span className="mkt-muted" data-copy="grants.used.unknown">{copy('grants.used.unknown')}</span>}</td>
                     <td>
                       <span className="mkt-fork mkt-nowrap">
                         <button type="button" className="ds-btn ds-sm" data-testid={`mkt-grant-change-${x.buyer}`} data-copy="grants.change" onClick={() => setForm({ edit: x })}>{copy('grants.change')}</button>
@@ -134,18 +151,26 @@ export function GrantsPanel({ ownedAccounts }: { ownedAccounts: string[] }): Rea
 
       <div className="ds-card mkt-card" data-testid="mkt-grants-asked">
         <h2 data-copy="grants.asked">{copy('grants.asked')}</h2>
-        {g.data && g.data.asked.length === 0 && <div className="mkt-muted mkt-sm" data-copy="grants.asked.none">{copy('grants.asked.none')}</div>}
-        {g.data?.asked.map((x) => (
+        {a.data && !asked && <div className="mkt-muted mkt-sm" data-testid="mkt-asked-absent" data-copy="grants.asked.absent">{copy('grants.asked.absent')}</div>}
+        {asked && asked.length === 0 && <div className="mkt-muted mkt-sm" data-copy="grants.asked.none">{copy('grants.asked.none')}</div>}
+        {asked?.map((x) => (
           <div key={`${x.accountId}:${x.at}`} className="mkt-payrow" data-testid={`mkt-asked-${x.accountId}`} data-state={x.state}>
             <span className="mkt-mono mkt-muted">{fmtAt(x.at)}</span>
             <span className="mkt-payrow-main">
               <strong data-copy="treasury.account">{copy('treasury.account', { id: x.accountId })}</strong>
-              <span className="mkt-muted mkt-xs" data-copy={x.state === 'added' ? 'grants.asked.added' : 'grants.asked.waiting'}>
-                {copy(x.state === 'added' ? 'grants.asked.added' : 'grants.asked.waiting', { limit: fmtTrac(x.maxCostPerEpoch), t: fmtAt(x.expiresAt) })}
-              </span>
+              <span className="mkt-muted mkt-xs" data-copy={askedKey(x)}>{copy(askedKey(x), { limit: fmtTrac(x.maxCostPerEpoch), t: fmtAt(x.expiresAt) })}</span>
             </span>
             <span className="mkt-payrow-end">
-              {x.state === 'added' ? <Badge tone="success" data-copy="grants.asked.added.tag">{copy('grants.asked.added.tag')}</Badge> : <CopyButton value={JSON.stringify(x.consent)} label="treasury.consent.copy" testId={`mkt-asked-copy-${x.accountId}`} />}
+              {x.state === 'added' && <Badge tone="success" data-copy="grants.asked.added.tag">{copy('grants.asked.added.tag')}</Badge>}
+              {x.state === 'waiting' && <CopyButton value={JSON.stringify(x.consent)} label="treasury.consent.copy" testId={`mkt-asked-copy-${x.accountId}`} />}
+              {x.state === 'stale' && (
+                <>
+                  <Badge tone="warning" data-copy="grants.asked.stale.tag">{copy('grants.asked.stale.tag')}</Badge>
+                  <button type="button" className="ds-btn ds-sm" data-testid={`mkt-asked-again-${x.accountId}`} data-copy="grants.asked.again" disabled={busy === `ask:${x.accountId}`} onClick={() => signAgain(x)}>
+                    {busy === `ask:${x.accountId}` ? copy('state.working') : copy('grants.asked.again')}
+                  </button>
+                </>
+              )}
             </span>
           </div>
         ))}

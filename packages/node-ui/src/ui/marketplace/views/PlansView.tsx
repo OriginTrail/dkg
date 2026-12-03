@@ -210,7 +210,7 @@ export function PlansView(): React.ReactElement {
   const fundingTab = (
     <>
       {treasury}
-      <GrantsPanel ownedAccounts={ownedAccounts} />
+      <GrantsPanel ownedAccounts={ownedAccounts} epoch={catalog.epoch} />
     </>
   );
   const planErr = planRead.state === 'failed' ? <PlanUnread err={planRead.err} onRetry={planned.reload} /> : null;

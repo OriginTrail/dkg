@@ -2,7 +2,7 @@
 // in the node's own conventions: amounts are decimal strings of wei, each
 // with a `…Trac` sibling in whole tokens (`…Ether` for ETH); times are chain
 // seconds. The fixture node answers them; a node will once they are built.
-import type { Consent, Fx, LandingReport, Listing, Plan, PlanRequest, Provenance, ServiceRequest, Source } from './types.js';
+import type { Fx, LandingReport, Listing, Plan, PlanRequest, Provenance, ServiceRequest, Source } from './types.js';
 
 export type NodeRole = 'core' | 'edge';
 
@@ -322,34 +322,6 @@ export interface NodeWallet { address: string; roles: WalletRole[]; trac: string
 export interface WalletsAnswer { wallets: NodeWallet[] }
 
 // ── buying ──────────────────────────────────────────────────────────────────
-
-/** Access this node gives: another node that may pay for its plans from an account this node owns. */
-export interface GrantGiven {
-  accountId: string;
-  buyer: string;
-  /** The buyer node's own name, when its profile gives one. */
-  buyerName: string | null;
-  maxCostPerEpoch: string;
-  maxCostPerEpochTrac: string;
-  expiresAt: number;
-  /** What the buyer's plan took from the account this epoch. */
-  usedThisEpoch: string;
-  usedThisEpochTrac: string;
-}
-
-/** Access this node asked for: the consent it signed for another owner's account, and whether the owner has added it. */
-export interface GrantAsked {
-  accountId: string;
-  at: number;
-  maxCostPerEpoch: string;
-  maxCostPerEpochTrac: string;
-  expiresAt: number;
-  state: 'waiting' | 'added';
-  consent: Consent;
-}
-
-/** `GET /accounts/grants`: the access this node gives from its accounts, and the access it asked for. */
-export interface GrantsAnswer { epoch: number; given: GrantGiven[]; asked: GrantAsked[] }
 
 /** `GET /accounts/of/:owner`: the accounts a browser wallet owns, as this node reads them on chain. */
 export interface WalletAccountsAnswer { owner: string; accounts: Array<{ accountId: string; discountBps: number; serviceCapable: boolean; baseRemaining: string; baseRemainingTrac: string }> }

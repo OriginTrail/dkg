@@ -94,10 +94,6 @@ export const PENDING_ROUTES = {
     method: 'GET', path: '/wallets', pages: 'Operate › Wallets, Operate (Start selling)',
     does: 'Every wallet of the node with its roles (operational, publishing, buyer, admin) and its TRAC and ETH.',
   },
-  grants: {
-    method: 'GET', path: '/accounts/grants', pages: 'Plans › Funding',
-    does: 'The access this node gives: other nodes\' buyer wallets on accounts it owns, with their limits, expiry, buyer names and what each used this epoch; and the access it asked for: the consents it signed for other owners\' accounts, and whether each owner has added it.',
-  },
   walletAccounts: {
     method: 'GET', path: '/accounts/of/:owner', pages: 'Plans › Funding (Use an account from my wallet)',
     does: 'The Conviction Accounts a browser wallet owns, read on chain, with whether each can pay for services and its discount.',

@@ -10,7 +10,7 @@ import {
 import {
   AGENTS, callDetail, catalogWith, chatWithRoute, freshCallMemory, keyFor, keysWith, planWithKnowledge, runCall, sellers, statementWithKnowledge, storefrontWith, withKnowledge, type CallMemory,
 } from './fixture-overlays.js';
-import { askGrant, freshBuyerMemory, fundingWith, giveGrant, grants, statements, walletAccount, walletAccounts, walletGrant, type BuyerMemory } from './fixture-buyer.js';
+import { accountsAnswerWith, accountsWith, askGrant, freshBuyerMemory, fundingWith, giveGrant, statements, walletAccount, walletAccounts, walletGrant, type BuyerMemory } from './fixture-buyer.js';
 import type { ActivityAnswer, Budget, CatalogAnswer, ChatCompletion, Key, Plan, PlanRequest, SellerStatus, ServiceRequest, Source, SourceRequest, Storefront, Subscription } from './types.js';
 import type {
   AddServiceRequest, Alert, AlertsAnswer, BackendCheck, Earnings, LandingSettings, MarketplaceStatus, PaySchedule, PayStep, PlanChangeAnswer,
@@ -325,7 +325,6 @@ const HANDLERS: Record<PendingRouteId, Handler> = {
     return ok(landingPage(c.world, c.memory.seller, c.memory.landed));
   },
   wallets: (c) => ok(wallets(c.scenario, c.world)),
-  grants: (c) => ok(grants(c.world, c.memory.buyer)),
   walletAccounts: (c) => ok(walletAccounts(c.params.owner ?? '')),
   walletGrant: (c) => {
     const b = c.body as Partial<import('./pending-types.js').WalletGrantRequest>;
@@ -431,17 +430,21 @@ function callOverlay(c: Pick<Ctx, 'scenario' | 'memory' | 'world' | 'nowMs'>, re
 }
 
 /**
- * What the buyer's simulated writes change in the node's own answers: the account a browser wallet
- * added it to, in the funding and account reads; and grants and consents, kept for Access you give and
- * Access you asked for. The node's own answer to each write stands (null).
+ * What the buyer's simulated writes change in the node's own answers: the grants this node gave and the
+ * consents it signed, which its account read carries, and the account a browser wallet added it to, in
+ * the funding and account reads. The node's own answer to each write stands (null).
  */
 function buyerOverlay(scenario: FixtureScenario, memory: FixtureMemory, world: FixtureWorld, req: FixtureRequest, method: string, route: string, nowMs: number): FixtureAnswer | null {
-  const added = walletAccount(memory.buyer);
-  if (method === 'GET' && added && (route === '/funding' || route === '/accounts')) {
+  if (method === 'GET' && (route === '/funding' || route === '/accounts')) {
     const base = fixtureAnswer(scenario, req, nowMs);
     if (base?.status !== 200) return base;
-    const body = base.body as import('./types.js').Funding;
-    return ok(route === '/funding' ? fundingWith(body, added) : { ...body, accounts: [...body.accounts, added] });
+    const added = walletAccount(memory.buyer);
+    if (route === '/funding') {
+      const body = base.body as import('./types.js').Funding;
+      return ok(fundingWith({ ...body, accounts: accountsWith(world, memory.buyer, body.accounts) }, added));
+    }
+    const body = accountsAnswerWith(world, memory.buyer, base.body as import('./types.js').AccountsAnswer);
+    return ok(added ? { ...body, accounts: [...body.accounts, added] } : body);
   }
   if (scenario === 'viewer' || scenario === 'off') return null;
   const b = (req.body ?? {}) as Record<string, unknown>;

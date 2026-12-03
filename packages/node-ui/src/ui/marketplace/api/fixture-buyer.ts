@@ -1,43 +1,78 @@
 // The fixture node as a buyer, beyond the sample answers of fixtures.ts: the
-// access it gives from its accounts and the access it asked for, the account
-// a browser wallet adds it to, and a statement per epoch. Simulated changes
-// live in the buyer part of the fixture node's memory.
+// access it gives from its accounts and the access it asked for, as its
+// account reads carry them, the account a browser wallet adds it to, and a
+// statement per epoch. Simulated changes live in the buyer part of the
+// fixture node's memory.
 import { FIXTURE_IDS, amount, fundedScenario, hex, tracWei, txHash, type FixtureScenario, type FixtureWorld } from './fixtures.js';
-import type { Account, Consent, Funding } from './types.js';
-import type { GrantAsked, GrantGiven, GrantsAnswer, Statement, StatementsAnswer, WalletAccountsAnswer, WalletGrantRequest } from './pending-types.js';
+import type { Account, AccountsAnswer, Consent, ConsentSigned, Funding, Grant } from './types.js';
+import type { Statement, StatementsAnswer, WalletAccountsAnswer, WalletGrantRequest } from './pending-types.js';
 
 const I = FIXTURE_IDS;
 import { SAMPLE_OWNER } from './fixture-mode.js';
 const WALLET_ACCOUNT = '12';
 
+/** A grant this node gave from one of its accounts to another node's buyer wallet. */
+interface GivenGrant {
+  accountId: string;
+  buyer: string;
+  buyerName: string | null;
+  maxCostPerEpoch: string;
+  expiresAt: number;
+  usedThisEpoch: string;
+}
+
 export interface BuyerMemory {
   /** Grants this node gave, as changed: by account and buyer. Absent: the sample's. */
-  given: GrantGiven[] | null;
+  given: GivenGrant[] | null;
   /** Consents this node signed for other owners' accounts. */
-  asked: GrantAsked[];
+  asked: ConsentSigned[];
   /** The account a browser wallet added this node to, and its terms. */
   walletGrant: { accountId: string; maxCostPerEpoch: string; expiresAt: number } | null;
 }
 
 export const freshBuyerMemory = (): BuyerMemory => ({ given: null, asked: [], walletGrant: null });
 
-function sampleGiven(world: FixtureWorld): GrantGiven[] {
-  const g = (buyer: string, buyerName: string, limit: string, days: number, used: string): GrantGiven => ({
-    accountId: '7', buyer, buyerName, ...amount('maxCostPerEpoch', tracWei(limit)), expiresAt: world.now + days * 86_400, ...amount('usedThisEpoch', tracWei(used)),
+function sampleGiven(world: FixtureWorld): GivenGrant[] {
+  const g = (buyer: string, buyerName: string, limit: string, days: number, used: string): GivenGrant => ({
+    accountId: '7', buyer, buyerName, maxCostPerEpoch: tracWei(limit).toString(), expiresAt: world.now + days * 86_400, usedThisEpoch: tracWei(used).toString(),
   });
   return [g(hex('d1', 20), 'edge-lab-2', '5', 28, '1.2'), g(hex('d2', 20), 'agent-runner', '2', 12, '0')];
 }
 
-function sampleAsked(world: FixtureWorld): GrantAsked[] {
-  const consent: Consent = {
-    terms: { accountId: '9', buyer: I.buyerWallet, maxCostPerEpoch: tracWei('10').toString(), expiresAt: world.now + 60 * 86_400, nonce: '0' },
-    digest: hex('9a', 32), buyerSignature: hex('9b', 64),
+function sampleAsked(world: FixtureWorld): ConsentSigned[] {
+  const asked = (accountId: string, limit: string, ageDays: number, state: ConsentSigned['state'], nonce: string): ConsentSigned => {
+    const consent: Consent = {
+      terms: { accountId, buyer: I.buyerWallet, maxCostPerEpoch: tracWei(limit).toString(), expiresAt: world.now + 60 * 86_400, nonce },
+      digest: hex(`9${accountId.slice(-1)}`, 32), buyerSignature: hex('9b', 64),
+    };
+    return { accountId, at: world.now - ageDays * 86_400, ...amount('maxCostPerEpoch', tracWei(limit)), expiresAt: world.now + 60 * 86_400, state, consent };
   };
-  return [{ accountId: '9', at: world.now - 2 * 86_400, ...amount('maxCostPerEpoch', tracWei('10')), expiresAt: world.now + 60 * 86_400, state: 'waiting', consent }];
+  // Account 11's owner changed its grants after this node signed, so that consent can no longer be added.
+  return [asked('9', '10', 2, 'waiting', '0'), asked('11', '4', 6, 'stale', '2')];
 }
 
-export function grants(world: FixtureWorld, memory: BuyerMemory): GrantsAnswer {
-  return { epoch: world.epoch, given: memory.given ?? sampleGiven(world), asked: [...memory.asked, ...sampleAsked(world)] };
+/** A grant this node gave, as the account read lists it among the account's buyer wallets. */
+function grantOf(g: GivenGrant, now: number): Grant {
+  return {
+    buyer: g.buyer, ...amount('maxCostPerEpoch', BigInt(g.maxCostPerEpoch)), expiresAt: g.expiresAt, revokedAt: 0, live: g.expiresAt > now,
+    ...amount('usedThisEpoch', BigInt(g.usedThisEpoch)), buyerName: g.buyerName,
+  };
+}
+
+/** The accounts as the node reads them: those it owns list the grants it gave to other nodes, with their use this epoch. */
+export function accountsWith(world: FixtureWorld, memory: BuyerMemory, accounts: Account[]): Account[] {
+  const given = memory.given ?? sampleGiven(world);
+  return accounts.map((a) => {
+    if (!a.ownedByNode) return a;
+    // This node's own grant: its plan pays from the wallet this epoch, so it took nothing from the account.
+    const own = a.buyerWallets.filter((g) => g.buyer.toLowerCase() === I.buyerWallet).map((g) => ({ ...g, ...amount('usedThisEpoch', 0n), buyerName: null }));
+    return { ...a, buyerWallets: [...own, ...given.filter((g) => g.accountId === a.accountId).map((g) => grantOf(g, world.now))] };
+  });
+}
+
+/** The account read, with the grants this node gave and the consents it signed. */
+export function accountsAnswerWith(world: FixtureWorld, memory: BuyerMemory, answer: AccountsAnswer): AccountsAnswer {
+  return { ...answer, accounts: accountsWith(world, memory, answer.accounts), consents: [...memory.asked, ...sampleAsked(world).filter((s) => !memory.asked.some((m) => m.accountId === s.accountId))] };
 }
 
 /** A grant to another buyer added, changed or removed through the node's own account routes. */
@@ -46,8 +81,8 @@ export function giveGrant(world: FixtureWorld, memory: BuyerMemory, accountId: s
   if (terms) {
     const before = (memory.given ?? sampleGiven(world)).find((g) => g.accountId === accountId && g.buyer.toLowerCase() === buyer.toLowerCase());
     list.push({
-      accountId, buyer, buyerName: before?.buyerName ?? null, ...amount('maxCostPerEpoch', BigInt(terms.maxCostPerEpoch ?? before?.maxCostPerEpoch ?? '0')),
-      expiresAt: terms.expiresAt ?? before?.expiresAt ?? world.now, ...amount('usedThisEpoch', BigInt(before?.usedThisEpoch ?? '0')),
+      accountId, buyer, buyerName: before?.buyerName ?? null, maxCostPerEpoch: BigInt(terms.maxCostPerEpoch ?? before?.maxCostPerEpoch ?? '0').toString(),
+      expiresAt: terms.expiresAt ?? before?.expiresAt ?? world.now, usedThisEpoch: before?.usedThisEpoch ?? '0',
     });
   }
   memory.given = list;

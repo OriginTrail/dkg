@@ -9,7 +9,7 @@ import type {
   AddServiceRequest, AlertsAnswer, BackendCheck, Earnings, LandingPage, LandingSettings, MarketplaceStatus, PaySchedule,
   PlanChangeAnswer, PlanChangeRequest, Readiness, SellableAnswer, SellerService, SellerServicesAnswer,
   SettingsRequest, StatementsAnswer, TestCallRequest, TestCallResult, WalletAccountsAnswer, WalletGrantAnswer, WalletGrantRequest, WalletsAnswer,
-  GrantsAnswer, SellersAnswer, AgentsAnswer,
+  SellersAnswer, AgentsAnswer,
 } from './pending-types.js';
 import type { Key } from './types.js';
 
@@ -40,7 +40,6 @@ export const pendingApi = {
   saveLanding: (settings: LandingSettings) => pending<LandingPage>('landingSettings', {}, settings),
   wallets: () => pending<WalletsAnswer>('wallets'),
   earnings: () => pending<Earnings>('earnings'),
-  grants: () => pending<GrantsAnswer>('grants'),
   walletAccounts: (owner: string) => pending<WalletAccountsAnswer>('walletAccounts', { owner }),
   walletGrant: (accountId: string, request: WalletGrantRequest) => pending<WalletGrantAnswer>('walletGrant', { accountId }, request),
   statements: () => pending<StatementsAnswer>('statements'),
