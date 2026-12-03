@@ -302,7 +302,7 @@ const HANDLERS: Record<PendingRouteId, Handler> = {
   settings: (c) => {
     // Saved to the node config: the running node applies it when it restarts.
     const b = c.body as SettingsRequest;
-    const saved: SettingsRequest = { ...(c.memory.savedSettings ?? {}) };
+    const saved: SettingsRequest = { ...c.memory.savedSettings };
     if (typeof b.buying === 'boolean') saved.buying = b.buying;
     if (typeof b.selling === 'boolean') saved.selling = b.selling;
     if (b.tracUsd === null || typeof b.tracUsd === 'number') saved.tracUsd = b.tracUsd;
@@ -337,7 +337,7 @@ const HANDLERS: Record<PendingRouteId, Handler> = {
   },
   serviceEdit: (c) => withService(c, (svc) => {
     const b = c.body as ServiceEdit;
-    const edit: ServiceEdit = { ...(c.memory.seller.edits.get(svc.serviceId) ?? {}) };
+    const edit: ServiceEdit = { ...c.memory.seller.edits.get(svc.serviceId) };
     if (typeof b.tools === 'boolean') edit.tools = b.tools;
     for (const k of ['capacity', 'timeoutMs', 'maxRows', 'maxResultBytes'] as const) if (typeof b[k] === 'number') edit[k] = b[k];
     if (typeof b.baseUrl === 'string') { try { new URL(b.baseUrl); edit.baseUrl = b.baseUrl; } catch { return refuse(400, 'InvalidRequest'); } }
