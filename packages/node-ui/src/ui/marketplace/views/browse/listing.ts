@@ -54,6 +54,7 @@ export function listing(catalog: CatalogAnswer, o: { q: string; filter: Filter; 
   const keep = catalog.services.filter((s) => {
     if (!matches(s, o.q.trim(), o.names)) return false;
     if (o.filter === 'plan') return o.onPlan.has(s.serviceId) || !!s.covered;
+    // Only models a seller's quote says take tool calls: one whose support is not known yet is left out.
     if (o.filter === 'tools') return !isKnowledge(s) && s.tools === true;
     if (o.filter === 'verified') return !isKnowledge(s) && s.offers.length > 0 && s.offers.every((x) => x.provenance === 'weights-pinned');
     return true;

@@ -45,9 +45,13 @@ export interface Service {
   priceMaxTrac: string;
   /** Present when this epoch's subscription funds the service: its budget's value left, less what the node holds. */
   covered?: { left: string; leftTrac: string };
-  /** Not in the node's answer yet (pending-routes.ts): per token or per call, whether it takes tool calls, and what a call service sells. */
+  /**
+   * Not in the node's answer yet (pending-routes.ts): per token or per call, whether it takes tool calls, and what a
+   * call service sells. Tool support appears only in a seller's quote, so it is null, not known, until one is quoted;
+   * a node that does not answer it leaves it unknown too.
+   */
   unit?: 'token' | 'call';
-  tools?: boolean;
+  tools?: boolean | null;
   call?: import('./pending-types.js').CallFacts;
 }
 

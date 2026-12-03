@@ -41,8 +41,11 @@ export const CALL_FACTS: Record<string, CallFacts> = {
   },
 };
 
-/** The models that take tool calls, as their sellers' quotes say. */
-const TOOLS = new Set<string>([I.qwen14b, I.qwen7b]);
+/** Whether each model takes tool calls, as its sellers' quotes say: unknown for one no seller has been quoted on yet. */
+const TOOLS: Record<string, boolean | null> = { [I.qwen14b]: true, [I.qwen7b]: true, [I.mistral24b]: false, [I.llama8b]: null };
+
+/** Whether a model takes tool calls, as the catalog and its page say. */
+export const toolsOf = (serviceId: string): boolean | null => TOOLS[serviceId] ?? null;
 
 function callOffer(world: FixtureWorld, serviceId: string, seller: number, trac: string): Offer {
   return {
@@ -105,7 +108,7 @@ export function planWithKnowledge(p: Plan): Plan {
 
 /** The catalog with its models' units and tools, and the knowledge services. */
 export function catalogWith(c: CatalogAnswer, world: FixtureWorld, coveredOf: (serviceId: string) => { left: string; leftTrac: string } | undefined): CatalogAnswer {
-  const models = c.services.map((s) => ({ ...s, unit: 'token' as const, tools: TOOLS.has(s.serviceId), ...(coveredOf(s.serviceId) ? { covered: coveredOf(s.serviceId) } : {}) }));
+  const models = c.services.map((s) => ({ ...s, unit: 'token' as const, tools: toolsOf(s.serviceId), ...(coveredOf(s.serviceId) ? { covered: coveredOf(s.serviceId) } : {}) }));
   return { ...c, services: [...models, ...callServices(world, coveredOf)] };
 }
 

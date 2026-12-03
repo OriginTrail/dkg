@@ -32,7 +32,7 @@ export function ServiceCard({ service: s, fx, budget, onPlan, onOpen, onAdd }: {
       <h3 title={knowledge ? s.call?.target ?? s.label : s.label} data-copy="_data">{serviceName(s)}</h3>
       <div className="mkt-mhead">
         <span className="mkt-sec mkt-sm" data-copy={kind}>
-          {[copy(kind), ...(s.tools ? [copy('browse.tools')] : []), ...(knowledge && s.call ? [s.call.contextGraphId] : []), sellersText(n)].join(' · ')}
+          {[copy(kind), ...(knowledge ? [] : s.tools === true ? [copy('browse.tools')] : s.tools === false ? [] : [copy('browse.tools.unknown')]), ...(knowledge && s.call ? [s.call.contextGraphId] : []), sellersText(n)].join(' · ')}
         </span>
         {!knowledge && <ProvBadge offers={s.offers} />}
       </div>

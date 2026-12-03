@@ -8,7 +8,7 @@ import {
   type FixtureAnswer, type FixtureRequest, type FixtureScenario, type FixtureWorld,
 } from './fixtures.js';
 import {
-  callDetail, catalogWith, chatWithRoute, freshCallMemory, keyFor, keysWith, planWithKnowledge, runCall, sellers, statementWithKnowledge, storefrontWith, withKnowledge, type CallMemory,
+  callDetail, catalogWith, chatWithRoute, toolsOf, freshCallMemory, keyFor, keysWith, planWithKnowledge, runCall, sellers, statementWithKnowledge, storefrontWith, withKnowledge, type CallMemory,
 } from './fixture-overlays.js';
 import {
   accountsAnswerWith, accountsWith, askGrant, freshBuyerMemory, fundingWith, giveGrant, prepareWalletGrant, statements, walletAccounts, walletAccountsAdded, type BuyerMemory,
@@ -394,7 +394,7 @@ function callOverlay(c: Pick<Ctx, 'scenario' | 'memory' | 'world' | 'nowMs'>, re
     if (b?.status !== 200) return b;
     const d = b.body as import('./types.js').ServiceDetail;
     const covered = coveredOf(c)(d.serviceId);
-    return ok({ ...d, unit: 'token', sellers: d.sellers.map((x) => storefrontWith(x, world)), ...(covered ? { covered } : {}) });
+    return ok({ ...d, unit: 'token', tools: toolsOf(d.serviceId), sellers: d.sellers.map((x) => storefrontWith(x, world)), ...(covered ? { covered } : {}) });
   }
   if (method === 'GET' && /^\/sellers\/\d+$/.test(route)) {
     const b = base();

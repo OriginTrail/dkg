@@ -62,7 +62,9 @@ export function ServicePage({ service, catalog, budget, onPlan, onSeller, onAdd,
   const knowledge = isKnowledge(s);
   const unit = unitOf(s);
   const ceiling = budget ? atCeiling(budget) : false;
-  const kindKey: CopyKey = knowledge ? (s.call?.kind === 'graph-operation' ? 'browse.kind.program.long' : 'browse.kind.query.long') : s.tools ? 'browse.kind.model.tools' : 'browse.kind.model';
+  // Tool support is known only from a seller's quote: until one is quoted, the page says it is not known.
+  const kindKey: CopyKey = knowledge ? (s.call?.kind === 'graph-operation' ? 'browse.kind.program.long' : 'browse.kind.query.long')
+    : s.tools === true ? 'browse.kind.model.tools' : s.tools === false ? 'browse.kind.model' : 'browse.kind.model.unknown';
   const budgetText = covered && ceiling ? copy('browse.budget.ceiling', { n: catalog.epoch + 1 })
     : covered ? copy('catalog.covered', { trac: fmtTrac(covered.left) })
       : onPlan ? copy('browse.budget.onplan', { n: catalog.epoch + 1 }) : copy('browse.budget.none');

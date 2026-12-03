@@ -36,6 +36,9 @@ describe('marketplace Browse: services, sellers, service and seller pages', () =
     expect(cards(c, 'mkt-knowledge')).toEqual([I.savedQuery, I.program]);
     const qwen = text(c, `mkt-card-${I.qwen14b}`);
     expect(qwen).toContain('text · tools · 2 sellers');
+    // Tool support is known from a seller's quote: no seller of this one has been quoted yet.
+    expect(text(c, `mkt-card-${I.llama8b}`)).toContain('text · tools not known yet · 1 seller');
+    expect(text(c, `mkt-card-${I.mistral24b}`)).not.toContain('tools');
     expect(qwen).toContain('from 0.6 µTRAC/tok');
     expect(qwen).toContain('~$0.17/1M');
     expect(qwen).toContain('2.16 TRAC left this epoch');
@@ -107,6 +110,7 @@ describe('marketplace Browse: services, sellers, service and seller pages', () =
     expect(text(c, 'mkt-provider-12')).toContain('cheapest of 2');
     expect(text(c, 'mkt-provider-31')).toContain('over the cheapest');
     expect(text(c, 'mkt-provider-31')).toContain('latency: no data yet');
+    expect(c.textContent).toContain('Model, text with tool calls, paid per token');
     expect(c.textContent).toContain('your subscription covers this');
     // The mark is an icon, not a character.
     expect(c.querySelector('[data-copy="model.covered"] svg.lucide-check')).toBeTruthy();
