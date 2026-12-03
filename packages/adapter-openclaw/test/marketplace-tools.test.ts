@@ -55,6 +55,22 @@ describe('the marketplace tools', () => {
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
+  it('never claim the running epoch was asked, and pass the cap and running-epoch refusals through', async () => {
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(reply(200, { quoteId: QUOTE_ID, epoch: 7, running: true, sellers: [], agentSpending: {}, refusal: { code: 'RunningEpochNotAsked', detail: 'epoch 7 is running now; buy the next epoch (8)' } }))
+      .mockResolvedValueOnce(reply(400, { error: 'epoch 7 is running now; buy the next epoch (8)', code: 'RunningEpochNotAsked' }))
+      .mockResolvedValueOnce(reply(403, { error: 'agents may spend 15.0 TRAC on epoch 8; buy at most 5.0 TRAC', code: 'AgentSpendCapReached' }));
+    const buy = tools(fetcher as unknown as typeof fetch).get('dkg_marketplace_buy')!;
+    const quoted = await buy.execute('t1', { service: SERVICE, valueTrac: '5', epoch: 'current', userAskedForRunningEpoch: 'yes' });
+    expect(JSON.parse(String((fetcher.mock.calls[0]![1] as RequestInit).body))).toMatchObject({ epoch: 'current', userAskedForRunningEpoch: false });
+    expect(quoted.content[0]!.text).toContain('The node would refuse this purchase now: RunningEpochNotAsked: epoch 7 is running now; buy the next epoch (8)');
+    const running = await buy.execute('t2', { service: SERVICE, valueTrac: '5', epoch: 'current', quoteId: QUOTE_ID });
+    expect(JSON.parse(running.content[0]!.text)).toEqual({ error: 'RunningEpochNotAsked: epoch 7 is running now; buy the next epoch (8)' });
+    const over = await buy.execute('t3', { service: SERVICE, valueTrac: '10', quoteId: QUOTE_ID });
+    expect(JSON.parse(over.content[0]!.text)).toEqual({ error: 'AgentSpendCapReached: agents may spend 15.0 TRAC on epoch 8; buy at most 5.0 TRAC' });
+    expect(over.details).toMatchObject({ status: 403 });
+  });
+
   it("call a model through the node, and say what the gateway refused", async () => {
     const fetcher = vi.fn()
       .mockResolvedValueOnce(reply(200, {

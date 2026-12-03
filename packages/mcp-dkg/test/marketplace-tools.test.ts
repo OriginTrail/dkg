@@ -67,6 +67,22 @@ describe('the marketplace tools', () => {
     expect(await server.call('dkg_marketplace_budget')).toEqual({ content: [{ type: 'text', text: 'fetch failed' }], isError: true });
   });
 
+  it('never claim the running epoch was asked, and pass the cap and running-epoch refusals through', async () => {
+    node.mockResolvedValueOnce({ ...quote, epoch: 7, running: true, refusal: { code: 'RunningEpochNotAsked', detail: 'epoch 7 is running now; buy the next epoch (8)' } });
+    const quoted = await server.call('dkg_marketplace_buy', { service: SERVICE, valueTrac: '5', epoch: 'current' });
+    expect(node).toHaveBeenLastCalledWith('POST', '/purchases/preview', { service: SERVICE, valueTrac: '5', epoch: 'current', userAskedForRunningEpoch: false });
+    expect(quoted.content[0]!.text).toContain('The node would refuse this purchase now: RunningEpochNotAsked: epoch 7 is running now; buy the next epoch (8)');
+    expect(quoted.content[0]!.text).not.toContain('To buy:');
+    node.mockRejectedValueOnce(new DkgHttpError(400, { error: 'epoch 7 is running now; buy the next epoch (8)', code: 'RunningEpochNotAsked' }, 'POST → 400'));
+    expect(await server.call('dkg_marketplace_buy', { service: SERVICE, valueTrac: '5', epoch: 'current', quoteId: QUOTE_ID })).toEqual({
+      content: [{ type: 'text', text: 'RunningEpochNotAsked: epoch 7 is running now; buy the next epoch (8)' }], isError: true,
+    });
+    node.mockRejectedValueOnce(new DkgHttpError(403, { error: 'agents may spend 15.0 TRAC on epoch 8; buy at most 5.0 TRAC', code: 'AgentSpendCapReached' }, 'POST → 403'));
+    expect(await server.call('dkg_marketplace_buy', { service: SERVICE, valueTrac: '10', quoteId: QUOTE_ID })).toEqual({
+      content: [{ type: 'text', text: 'AgentSpendCapReached: agents may spend 15.0 TRAC on epoch 8; buy at most 5.0 TRAC' }], isError: true,
+    });
+  });
+
   it('call a model through the node, and say what the gateway refused', async () => {
     node.mockResolvedValueOnce({
       choices: [{ message: { role: 'assistant', content: 'A synthetic answer.' } }],
