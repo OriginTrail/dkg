@@ -149,15 +149,25 @@ describe('RFC-64 SWM author inventory producer', () => {
     const added = await maintainRfc64SwmAuthorInventoryV1(reopened, { ...input(ROW_B), signer });
     expect(added.snapshot.head.payload.previousHeadDigest).toBe(crossing.snapshot.head.objectDigest);
 
+    await verifyControlEnvelopeIssuerSignatureV1(added.snapshot.head);
+    const revised = await maintainRfc64SwmAuthorInventoryV1(reopened, { ...input(ROW_A_V2), signer });
+    expect(revised.snapshot.head.payload.previousHeadDigest).toBe(added.snapshot.head.objectDigest);
+    assertLocalSwmInventoryBinding(revised.snapshot);
+    await verifyControlEnvelopeIssuerSignatureV1(revised.snapshot.head);
+
     const remove = (row: SwmAuthorInventoryRowV1) => removeRfc64SwmAuthorInventoryRowV1(reopened, {
       scope: SCOPE, expectedRow: exactRemovalIdentity(row), issuedAt: input(row).issuedAt, signer,
     });
-    const removed = await remove(ROW_A);
+    const stale = await remove(ROW_A);
+    expect(stale.status).toBe('absent');
+    expect(stale.snapshot!.head.objectDigest).toBe(revised.snapshot.head.objectDigest);
+    const removed = await remove(ROW_A_V2);
     expect(removed.status).toBe('applied');
     expect(removed.snapshot!.head.objectType).toBe(LOCAL_SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V2);
-    expect(removed.snapshot!.head.payload.previousHeadDigest).toBe(added.snapshot.head.objectDigest);
+    expect(removed.snapshot!.head.payload.previousHeadDigest).toBe(revised.snapshot.head.objectDigest);
+    await verifyControlEnvelopeIssuerSignatureV1(removed.snapshot!.head);
     assertLocalSwmInventoryBinding(removed.snapshot!);
-    const duplicate = await remove(ROW_A);
+    const duplicate = await remove(ROW_A_V2);
     expect(duplicate.status).toBe('absent');
     expect(duplicate.snapshot!.head.objectDigest).toBe(removed.snapshot!.head.objectDigest);
 
@@ -167,7 +177,7 @@ describe('RFC-64 SWM author inventory producer', () => {
     expect(below.snapshot!.rows).toEqual(initial.snapshot.rows);
     assertLocalSwmInventoryBinding(below.snapshot!);
     await verifyControlEnvelopeIssuerSignatureV1(below.snapshot!.head);
-    expect(signer.signDigest).toHaveBeenCalledTimes(5);
+    expect(signer.signDigest).toHaveBeenCalledTimes(6);
   }, 120_000);
 
   it('retains the signed predecessor when an individually valid batch exceeds the local capacity after merge', async () => {
