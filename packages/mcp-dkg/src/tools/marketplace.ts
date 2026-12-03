@@ -58,7 +58,7 @@ export function registerMarketplaceTools(server: McpServer, client: DkgClient, _
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       inputSchema: { match: z.string().trim().max(200).optional().describe(P.match) },
     },
-    async ({ match }): Promise<ToolResult> => ask(client, servicesRequest({ ...(match ? { match } : {}) }), describeServices),
+    async ({ match }): Promise<ToolResult> => ask(client, servicesRequest(match ? { match } : {}), describeServices),
   );
 
   server.registerTool(
