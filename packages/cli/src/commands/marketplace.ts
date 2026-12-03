@@ -172,6 +172,10 @@ export function registerMarketplaceCommand(program: Command): void {
     .command('status', { isDefault: true })
     .description('The gate, the offerings and their prices, the ledger, the next landing and recent batches')
     .action(() => call('GET', '/seller'));
+  sell
+    .command('earnings')
+    .description('How the node is paid as a seller: this epoch as an estimate, its share of the pool and the split, the ended epochs and what selling cost')
+    .action(() => call('GET', '/seller/earnings'));
   sell.command('land').description('Land the receipts that are ready, due or not').action(() => call('POST', '/seller/land'));
   sell
     .command('price <serviceId> <wei>')
