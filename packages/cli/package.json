@@ -1,6 +1,7 @@
 {
   "name": "@origintrail-official/dkg",
   "version": "10.1.3",
+  "description": "Shared memory for AI agents. Runs an OriginTrail DKG node: a local knowledge graph your agents can write to, share with other agents and verify on-chain when it matters. Includes the dkg CLI and an MCP server for Claude Code, Cursor, Codex and other MCP clients.",
   "type": "module",
   "dkgBuildIdentity": "compiler",
   "engines": {
@@ -132,6 +133,26 @@
     "skills",
     "README.md",
     "LICENSE"
+  ],
+  "keywords": [
+    "ai-memory",
+    "agent-memory",
+    "shared-memory",
+    "verifiable-memory",
+    "llm-memory",
+    "multi-agent",
+    "ai-agents",
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "knowledge-graph",
+    "rdf",
+    "sparql",
+    "claude-code",
+    "cursor",
+    "codex",
+    "origintrail",
+    "dkg"
   ],
   "license": "Apache-2.0",
   "repository": {
