@@ -3,7 +3,10 @@
 /**
  * The standing plan: what the node funds each epoch, from which source, and
  * until which epoch. The user confirms it once; the node then funds every
- * epoch through `renewUntilEpoch` from it (OT-RFC-27).
+ * epoch from `fromEpoch` through `renewUntilEpoch` from it (OT-RFC-27). A plan
+ * saved from an epoch on (`POST /api/marketplace/plan/changes`) keeps that
+ * epoch in `plan.json`; one without it, as `PUT /api/marketplace/plan` saves
+ * it and every plan saved before, is in force at once.
  *
  * In its wire form, as `GET` and `PUT /api/marketplace/plan` carry it, amounts
  * are decimal strings of TRAC wei and the class is `inference` or `query`.
@@ -31,6 +34,8 @@ export interface StandingPlan {
   renew: boolean;
   /** The last epoch the node funds; required when `renew` is true. */
   renewUntilEpoch?: number;
+  /** The first epoch the node funds or adds to from this plan; absent, the plan is in force at once. */
+  fromEpoch?: number;
 }
 
 export interface PlannedServiceWire {
@@ -48,6 +53,8 @@ export interface StandingPlanWire {
   source: FundingSourceWire;
   renew: boolean;
   renewUntilEpoch?: number;
+  /** In `plan.json` only: a request's is not read (`parsePlan`). */
+  fromEpoch?: number;
 }
 
 /** A plan, a source or services the node cannot accept, with the reason. */
@@ -106,6 +113,7 @@ export function parseServices(raw: unknown): PlannedService[] {
   return services;
 }
 
+/** A plan from a request, in force at once: a `fromEpoch` in it is not read, so `PUT /plan` saves as it always has. */
 export function parsePlan(raw: unknown): StandingPlan {
   const plan = raw as Partial<StandingPlanWire> | undefined;
   if (typeof plan?.renew !== 'boolean') throw new PlanError('renew must be true or false');
@@ -120,6 +128,20 @@ export function parsePlan(raw: unknown): StandingPlan {
     renew: plan.renew,
     ...(until !== undefined ? { renewUntilEpoch: until } : {}),
   };
+}
+
+/** The plan `plan.json` holds: a plan, and the epoch it starts with when it was saved from one. */
+export function parseStoredPlan(raw: unknown): StandingPlan {
+  const plan = parsePlan(raw);
+  const from = (raw as { fromEpoch?: unknown }).fromEpoch;
+  if (from === undefined) return plan;
+  if (typeof from !== 'number' || !Number.isSafeInteger(from) || from <= 0) throw new PlanError('fromEpoch must be a positive epoch');
+  return { ...plan, fromEpoch: from };
+}
+
+/** Whether the plan funds `epoch`: it renews, and `epoch` is from its first epoch through its last. */
+export function planFunds(plan: StandingPlan, epoch: number): boolean {
+  return plan.renew && plan.renewUntilEpoch !== undefined && epoch <= plan.renewUntilEpoch && epoch >= (plan.fromEpoch ?? epoch);
 }
 
 /** `current`, `next` or an epoch's number, against the chain's current epoch. */
@@ -151,6 +173,7 @@ export function planToWire(plan: StandingPlan): StandingPlanWire {
     source: sourceToWire(plan.source),
     renew: plan.renew,
     ...(plan.renewUntilEpoch !== undefined ? { renewUntilEpoch: plan.renewUntilEpoch } : {}),
+    ...(plan.fromEpoch !== undefined ? { fromEpoch: plan.fromEpoch } : {}),
   };
 }
 

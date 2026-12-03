@@ -58,6 +58,7 @@ import {
 } from '@origintrail-official/dkg-marketplace';
 import { isHubBindingNotFoundError, type BuyerLimits } from '@origintrail-official/dkg-chain';
 import { handleMarketplaceStatus } from './marketplace-status.js';
+import { planRouteAnswer } from './marketplace-plan.js';
 import { canAdministerNode } from '../../auth.js';
 import { jsonResponse, readBody, respondIfChainRpcTransportError, sanitizeRpcMessage, SMALL_BODY_BYTES } from '../http-utils.js';
 import type { RequestContext } from './context.js';
@@ -99,6 +100,7 @@ const REFUSAL_STATUS: Readonly<Record<string, number>> = {
   QueryInferencePaused: 503,
   QueryInferenceNotActive: 503,
   MarketplaceOff: 503,
+  PlanNotSaved: 503,
   TopUpOutcomeUnknown: 503,
 };
 
@@ -237,6 +239,8 @@ async function answer(buyer: Buyer, method: string, route: string, ctx: RequestC
     if (!plan) throw new MarketplaceRefusal('PlanNotFound');
     return planView(buyer, plan);
   }
+  const planned = await planRouteAnswer(buyer, method, route, () => bodyOf(req));
+  if (planned !== undefined) return planned;
   // The catalog, from the offers in the Marketplace Context Graph, and the gateway's calls.
   if (method === 'GET' && route === '/catalog') return catalogView(gatewayOf(ctx));
   const service = /^\/services\/(0x[0-9a-fA-F]{64})$/.exec(route);
