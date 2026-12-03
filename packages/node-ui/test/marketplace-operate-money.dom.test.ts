@@ -9,6 +9,7 @@ import { OperateView } from '../src/ui/marketplace/views/OperateView.js';
 import { useSubpages } from '../src/ui/marketplace/subpages.js';
 import { createFixtureNode, fixtureNodeFetch } from '../src/ui/marketplace/api/fixture-node.js';
 import { FIXTURE_IDS } from '../src/ui/marketplace/api/fixtures.js';
+import { editedNode } from './helpers/marketplace-nodes.js';
 import { MISSING_COPY, byTestId, click, render, type, unmountAll, useNode, waitForText } from './helpers/marketplace-render.js';
 
 const operate = () => React.createElement(OperateView);
@@ -41,8 +42,11 @@ describe('marketplace Operate › Earnings', () => {
     expect(text(c, 'mkt-earn-waiting')).toContain('52 receipts worth 0.0213 TRAC wait to land.');
     const share = text(c, 'mkt-earn-share');
     expect(share).toContain('By value landed5.0%');
-    expect(share).toContain('By value landed, weighted by stake3.0%');
-    expect(share).toContain('This node stakes 50,000 TRAC; the nodes that sold average 84,000');
+    expect(share).toContain('By value at the stake factor3.0%');
+    expect(share).toContain('0.12 of the 4 TRAC counted across the network, each node\'s value at its stake factor');
+    expect(share).toContain('The chain blends the two by the epoch\'s λ of 0.5: 50.0% by value, 50.0% at the stake factor.');
+    expect(share).not.toContain('average');
+    expect(byTestId(c, 'mkt-earn-noproof')).toBeNull();
     expect(share).toContain('Share used for the reward4.0%');
     expect(text(c, 'mkt-earn-split')).toContain('10.0%: about 0.05 TRAC to this node\'s operator');
     expect(text(c, 'mkt-earn-split')).toContain('90.0%: about 0.45 TRAC, shared by stake');
@@ -50,6 +54,14 @@ describe('marketplace Operate › Earnings', () => {
     expect(text(c, 'mkt-earn-ended')).toContain('5.8%');
     expect(text(c, 'mkt-earn-costs')).toContain('3 batches · 0.0012 ETH of gas from the operational wallet');
     expect(c.textContent).not.toContain(MISSING_COPY);
+  });
+
+  it('says the chain pays no reward without a proof in the epoch', async () => {
+    editedNode('active', (method, url, body) => { if (method === 'GET' && url === '/api/marketplace/seller/earnings') body.proved = false; });
+    on('earnings');
+    const c = await render(operate());
+    await waitForText(c, 'How this node is paid: epoch 664');
+    expect(text(c, 'mkt-earn-noproof')).toContain('This node has no proof in epoch 664 yet. Without one, the chain pays it no reward for the epoch.');
   });
 
   it('lands what waits from the notice, simulated on the fixture node', async () => {

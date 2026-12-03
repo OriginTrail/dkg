@@ -106,25 +106,31 @@ export interface Earnings {
   counted: { value: string; valueTrac: string };
   /** What buyers funded the epoch's pool with so far. */
   pool: { value: string; valueTrac: string };
+  /**
+   * This node's share of the pool, as the chain computes it (QueryInferenceSettlement.queryInferenceGross): its counted
+   * value R against every node's ΣR, and its value at its stake factor (QueryInferenceScore) against every node's,
+   * blended by the epoch's λ: (1 − λ) · R/ΣR + λ · QIS/ΣQIS. With no value at a stake factor on the network, the
+   * second part takes the first's share.
+   */
   share: {
-    /** This node's part of the value counted across the network. */
-    byValueBps: number;
-    /** The same, weighted by stake. */
-    byStakeBps: number;
-    /** The share the reward uses: the two blended by the network's weights. */
-    blendedBps: number;
-    valueWeightBps: number;
+    /** λ in basis points: the epoch takes it when its first value counts, and keeps it. */
+    lambdaBps: number;
     counted: string;
     countedTrac: string;
     networkCounted: string;
     networkCountedTrac: string;
-    stake: string;
-    stakeTrac: string;
-    averageStake: string;
-    averageStakeTrac: string;
+    weighted: string;
+    weightedTrac: string;
+    networkWeighted: string;
+    networkWeightedTrac: string;
+    byValueBps: number;
+    byWeightedBps: number;
+    blendedBps: number;
   };
   /** The estimated reward, gross, and its split. */
   reward: { value: string; valueTrac: string };
+  /** Whether this node has a proof score in the epoch: without one, the chain pays it no reward for the epoch. */
+  proved: boolean;
   operatorFeeBps: number;
   operator: { value: string; valueTrac: string };
   delegators: { value: string; valueTrac: string };

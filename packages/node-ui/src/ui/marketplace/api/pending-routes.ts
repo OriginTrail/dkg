@@ -120,7 +120,7 @@ export const PENDING_ROUTES = {
   },
   earnings: {
     method: 'GET', path: '/seller/earnings', pages: 'Overview, Operate › Earnings',
-    does: 'How this node is paid: served, landed and counted value, the pool so far, the share by value and by value weighted by stake, the estimated reward with the operator fee and the delegators\' part, receipts waiting, and per ended epoch the pool, landed value, share, reward, fee and landing gas. Needs the reads for stake, network totals, the operator fee and rewards.',
+    does: 'How this node is paid, as the chain computes it: served, landed and counted value, the pool so far, the share by value (R against the network\'s) and by value at the stake factor (QueryInferenceScore against the network\'s), blended by the epoch\'s λ, whether the node has the proof score without which the chain pays no reward, the estimated reward with the operator fee and the delegators\' part, receipts waiting, and per ended epoch the pool, landed value, share, reward, fee and landing gas. Needs the reads for the operator fee and net rewards.',
   },
 } as const satisfies Record<string, PendingRoute>;
 

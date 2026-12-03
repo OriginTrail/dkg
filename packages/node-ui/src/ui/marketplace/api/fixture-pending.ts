@@ -207,12 +207,13 @@ function earnings(c: Ctx): Earnings {
   const s = world.sellerStatus;
   const counted = BigInt(s.ledger.counted);
   const networkCounted = tracWei('4');
-  const stake = tracWei('50000');
-  const averageStake = tracWei('84000');
+  // This node's counted value at its stake factor, and every node's: the chain's QueryInferenceScore.
+  const weighted = tracWei('0.12');
+  const networkWeighted = tracWei('4');
+  const lambdaBps = 5_000;
   const byValueBps = bps(counted, networkCounted);
-  // By value weighted by stake: this node's 50,000 against the 84,000 the nodes that sold average, about 3.0%.
-  const byStakeBps = 300;
-  const blendedBps = Math.round((byValueBps + byStakeBps) / 2);
+  const byWeightedBps = networkWeighted > 0n ? bps(weighted, networkWeighted) : byValueBps;
+  const blendedBps = Math.round(((10_000 - lambdaBps) * byValueBps + lambdaBps * byWeightedBps) / 10_000);
   const pool = BigInt(s.thisEpoch.poolSoFar);
   const reward = (pool * BigInt(blendedBps)) / 10_000n;
   const feeBps = 1_000;
@@ -227,10 +228,11 @@ function earnings(c: Ctx): Earnings {
     counted: amount('value', counted),
     pool: amount('value', pool),
     share: {
-      byValueBps, byStakeBps, blendedBps, valueWeightBps: 5_000,
-      ...amount('counted', counted), ...amount('networkCounted', networkCounted), ...amount('stake', stake), ...amount('averageStake', averageStake),
+      lambdaBps, byValueBps, byWeightedBps, blendedBps,
+      ...amount('counted', counted), ...amount('networkCounted', networkCounted), ...amount('weighted', weighted), ...amount('networkWeighted', networkWeighted),
     },
     reward: amount('value', reward),
+    proved: s.scoredThisEpoch,
     operatorFeeBps: feeBps,
     operator: amount('value', operator),
     delegators: amount('value', reward - operator),

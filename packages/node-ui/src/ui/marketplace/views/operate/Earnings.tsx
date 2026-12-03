@@ -1,14 +1,16 @@
 // Operate › Earnings: how this node is paid. Buyers pay the network's pool,
 // not this node; when the epoch ends the pool is shared between the nodes that
-// sold, by what each landed on chain and by stake. Five steps from served to
-// reward, the share as its two parts and their blend, who receives the reward,
-// the ended epochs, and what selling cost this epoch.
+// sold, as the chain computes it: by what each landed and counted, and by
+// that value at each node's stake factor, blended by the epoch's λ. Five steps
+// from served to reward, the share as its two parts and their blend, the
+// proof without which the chain pays nothing, who receives the reward, the
+// ended epochs, and what selling cost this epoch.
 import React, { useState } from 'react';
 import { copy } from '../../copy.generated.js';
 import { marketplaceApi } from '../../api/client.js';
 import { pendingApi } from '../../api/pending-client.js';
 import type { Earnings } from '../../api/pending-types.js';
-import { fmtTrac, fmtTracGrouped } from '../../amounts.js';
+import { fmtTrac } from '../../amounts.js';
 import { ErrorCard, relAt, useLoad } from '../../shared.js';
 import { Facts, ShareBar, StepFlow } from '../../parts/Item.js';
 import { csvOf, downloadCsv } from '../../parts/exportCsv.js';
@@ -58,6 +60,7 @@ export function EarningsPanel({ stakingUrl }: { stakingUrl: string | null }): Re
           { key: 'earn.share', value: copy('earn.pct', { pct: pct(d.share.blendedBps) }), sub: copy('earn.share.sub', { pool: fmtTrac(d.pool.value) }) },
           { key: 'earn.reward', value: copy('ov.trac.about', { trac: fmtTrac(d.reward.value) }), sub: copy('earn.reward.sub'), tone: 'strong' },
         ]} />
+        {!d.proved && <div className="mkt-notice" role="note" data-testid="mkt-earn-noproof" data-copy="earn.noproof">{copy('earn.noproof', { n: d.epoch })}</div>}
         <LandNotice receipts={d.waiting.receipts} value={d.waiting.value} onLanded={e.reload} />
       </div>
 
@@ -69,13 +72,13 @@ export function EarningsPanel({ stakingUrl }: { stakingUrl: string | null }): Re
             <span className="mkt-muted mkt-xs" data-copy="earn.byvalue.sub">{copy('earn.byvalue.sub', { counted: fmtTrac(d.share.counted), network: fmtTrac(d.share.networkCounted) })}</span></span>
         </div>
         <div className="mkt-sharerow">
-          <span data-copy="earn.bystake">{copy('earn.bystake')}</span><span className="mkt-mono">{copy('earn.pct', { pct: pct(d.share.byStakeBps) })}</span>
-          <span className="mkt-sharecol"><ShareBar pct={d.share.byStakeBps / 10} label={copy('earn.pct', { pct: pct(d.share.byStakeBps) })} />
-            <span className="mkt-muted mkt-xs" data-copy="earn.bystake.sub">{copy('earn.bystake.sub', { stake: fmtTracGrouped(d.share.stake), avg: fmtTracGrouped(d.share.averageStake) })}</span></span>
+          <span data-copy="earn.byweighted">{copy('earn.byweighted')}</span><span className="mkt-mono">{copy('earn.pct', { pct: pct(d.share.byWeightedBps) })}</span>
+          <span className="mkt-sharecol"><ShareBar pct={d.share.byWeightedBps / 10} label={copy('earn.pct', { pct: pct(d.share.byWeightedBps) })} />
+            <span className="mkt-muted mkt-xs" data-copy="earn.byweighted.sub">{copy('earn.byweighted.sub', { weighted: fmtTrac(d.share.weighted), network: fmtTrac(d.share.networkWeighted) })}</span></span>
         </div>
         <div className="mkt-sharerow">
           <strong data-copy="earn.used">{copy('earn.used')}</strong><span className="mkt-mono">{copy('earn.pct', { pct: pct(d.share.blendedBps) })}</span>
-          <span className="mkt-muted mkt-xs" data-copy="earn.used.sub">{copy('earn.used.sub', { pct: pct(d.share.valueWeightBps) })}</span>
+          <span className="mkt-muted mkt-xs" data-copy="earn.used.sub">{copy('earn.used.sub', { lambda: (d.share.lambdaBps / 10_000).toLocaleString('en-US', { maximumFractionDigits: 4 }), value: pct(10_000 - d.share.lambdaBps), weighted: pct(d.share.lambdaBps) })}</span>
         </div>
         <p className="mkt-muted mkt-xs" data-copy="earn.share.note">{copy('earn.share.note')}</p>
       </div>
