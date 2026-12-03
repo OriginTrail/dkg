@@ -634,6 +634,10 @@ export function canonicalizeSignedSwmAuthorInventoryHeadEnvelopeBytesV1(
   envelope: SignedSwmAuthorInventoryHeadEnvelopeV1,
 ): Uint8Array {
   assertSignedSwmAuthorInventoryHeadEnvelopeV1(envelope);
+  return encodeBoundedInventoryHead(envelope);
+}
+
+function encodeBoundedInventoryHead(envelope: SignedLocalSwmInventoryHead): Uint8Array {
   const bytes = canonicalizeSignedControlEnvelopeBytes(envelope);
   if (bytes.length > MAX_SWM_AUTHOR_INVENTORY_HEAD_BYTES_V1) {
     fail('swm-inventory-too-large', 'signed head exceeds the v1 byte limit');
@@ -664,7 +668,7 @@ export function computeLocalSwmInventoryHeadDigest(envelope: UnsignedLocalSwmInv
 
 export function encodeSignedLocalSwmInventoryHead(envelope: unknown): Uint8Array {
   assertSignedInventoryHead(envelope, true);
-  return canonicalizeSignedControlEnvelopeBytes(envelope);
+  return encodeBoundedInventoryHead(envelope);
 }
 
 export function parseSignedLocalSwmInventoryHead(input: string | Uint8Array): SignedLocalSwmInventoryHead {
