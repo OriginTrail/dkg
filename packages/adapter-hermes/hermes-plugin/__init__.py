@@ -1049,7 +1049,7 @@ DKG_MARKETPLACE_BUY_SCHEMA = {
         "properties": {
             "service": {"type": "string", "description": MARKETPLACE_SERVICE_DESCRIPTION},
             "value_trac": {"type": "string", "description": "The budget to buy for the epoch, in TRAC, such as \"5\" or \"2.5\": the amount the user agreed to."},
-            "epoch": {"type": ["string", "integer"], "description": "The one epoch to buy: \"next\" (the default), \"current\" for the epoch running now, or an epoch number."},
+            "epoch": {"type": "string", "description": "The one epoch to buy: \"next\" (the default), \"current\" for the epoch running now, or an epoch number, such as \"691\"."},
             "user_asked_for_running_epoch": {"type": "boolean", "description": "True only when the user asked, in this conversation, to pay for the epoch running now."},
             "quote_id": {"type": "string", "description": "The id of the quote the user said yes to. Without it, the tool only quotes, and pays nothing."},
         },

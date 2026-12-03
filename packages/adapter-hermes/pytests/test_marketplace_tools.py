@@ -40,6 +40,7 @@ def test_the_tools_are_offered_and_say_how_to_buy(provider):
         assert name in schemas
     buy = schemas["dkg_marketplace_buy"]
     assert buy["parameters"]["required"] == ["service", "value_trac"]
+    assert buy["parameters"]["properties"]["epoch"]["type"] == "string"
     assert "the node returns a quote and pays nothing" in buy["description"]
     assert "not refunded" in buy["description"]
     assert "Never set user_asked_for_running_epoch" in buy["description"]
@@ -76,6 +77,27 @@ def test_buy_quotes_without_a_quote_id_and_pays_only_with_one(provider):
     for args in ({"service": SERVICE}, {"service": SERVICE, "value_trac": True}, {"value_trac": "1"}):
         assert "service and value_trac are required" in provider.handle_tool_call("dkg_marketplace_buy", args)
     assert len(provider._client.calls) == 2
+
+
+def test_the_running_epoch_is_never_claimed_and_the_cap_refusal_passes_through(provider):
+    provider._client = _FakeClient(
+        {"quoteId": QUOTE_ID, "epoch": 7, "running": True, "refusal": {"code": "RunningEpochNotAsked", "detail": "epoch 7 is running now; buy the next epoch (8)"}},
+        {"success": False, "status": 400, "code": "RunningEpochNotAsked", "error": "epoch 7 is running now; buy the next epoch (8)"},
+        {"success": False, "status": 403, "code": "AgentSpendCapReached", "error": "agents may spend 15.0 TRAC on epoch 8; buy at most 5.0 TRAC"},
+    )
+    quoted = json.loads(provider.handle_tool_call("dkg_marketplace_buy", {"service": SERVICE, "value_trac": "5", "epoch": "current"}))
+    assert provider._client.calls[0][2]["userAskedForRunningEpoch"] is False
+    assert quoted["next_step"] == "The node would refuse this purchase now: RunningEpochNotAsked: epoch 7 is running now; buy the next epoch (8)"
+    # Only a true boolean says the user asked; "yes" does not.
+    running = {"service": SERVICE, "value_trac": "5", "epoch": "current", "quote_id": QUOTE_ID, "user_asked_for_running_epoch": "yes"}
+    assert json.loads(provider.handle_tool_call("dkg_marketplace_buy", running)) == {
+        "error": "RunningEpochNotAsked: epoch 7 is running now; buy the next epoch (8)",
+    }
+    assert provider._client.calls[1][2]["userAskedForRunningEpoch"] is False
+    over = {"service": SERVICE, "value_trac": "10", "quote_id": QUOTE_ID}
+    assert json.loads(provider.handle_tool_call("dkg_marketplace_buy", over)) == {
+        "error": "AgentSpendCapReached: agents may spend 15.0 TRAC on epoch 8; buy at most 5.0 TRAC",
+    }
 
 
 def test_a_quote_the_node_would_refuse_says_so(provider):
