@@ -210,7 +210,8 @@ describe('a purchase', () => {
     expect(await purchases.buy(gateway, ON, { ...ask(), quoteId: quote.quoteId })).toMatchObject({ kind: 'top-up', repeated: false });
     expect(topUp).toHaveBeenCalledTimes(1);
     expect((await chain.getBudgets(subscriptionIdOf(NODE.address, epoch + 1))).map((b) => b.serviceId).sort()).toEqual([A, B].sort());
-    expect(await readFile(join(dir, 'top-ups.jsonl'), 'utf8')).toContain(`"key":"agent:${quote.quoteId}"`);
+    // A key the node API's callers cannot name: theirs start with a letter or a digit.
+    expect(await readFile(join(dir, 'top-ups.jsonl'), 'utf8')).toContain(`"key":"_agent:${quote.quoteId}"`);
   });
 
   it('is refused while buying is off, and sends nothing', async () => {

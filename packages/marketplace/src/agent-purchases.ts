@@ -327,8 +327,9 @@ export class AgentPurchases {
           const funded = await this.buyer.fund({ epoch: quote.epoch, source, services: [service] });
           done = { txHash: funded.hash, blockNumber: funded.blockNumber };
         } else {
-          // Its own key in the buyer's top-up journal, apart from the keys the node API's callers name.
-          done = await this.buyer.topUpOnce(quote.subscriptionId, [service], `agent:${key}`);
+          // Its own key in the buyer's top-up journal: one the node API's callers cannot name, as theirs start with a
+          // letter or a digit.
+          done = await this.buyer.topUpOnce(quote.subscriptionId, [service], `_agent:${key}`);
         }
       } catch (err) {
         if (sentNothing(err)) await this.record(keys, { type: 'refused', key });
