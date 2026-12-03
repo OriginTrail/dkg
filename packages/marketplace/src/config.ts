@@ -34,6 +34,23 @@ export interface MarketplaceConfig {
   seller?: SellerConfig;
   /** A reference rate the catalog shows USD by; none by default. */
   fx?: { tracUsd?: number; source?: string; asOf?: number };
+  /** What the node's agents may do with the marketplace (agent-purchases.ts); nothing by default. */
+  agents?: AgentsConfig;
+}
+
+/** What the node's agents may do: buy services for the node within a cap, and call them through the node. */
+export interface AgentsConfig {
+  /** Whether agents may buy services for the node. Off by default. */
+  buying?: boolean;
+  /**
+   * The most agents may spend on any one epoch's subscription, in TRAC wei, as paid (an account's discount applied).
+   * Required while `buying` is on.
+   */
+  maxSpendPerEpoch?: string;
+  /** Where agents' purchases pay from: the buyer wallet by default, or an account that granted it. */
+  source?: { kind: 'wallet' } | { kind: 'account'; accountId: string };
+  /** The id of the access key that agents' calls through the node are charged to; unset, agents cannot call. */
+  callKey?: string;
 }
 
 /** The catalog's reference rate (`Fx`): USD per TRAC, where it comes from and when it was read; a null rate hides USD. */
