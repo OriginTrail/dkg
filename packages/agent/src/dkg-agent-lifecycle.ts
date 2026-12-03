@@ -9610,13 +9610,13 @@ export class LifecycleSyncMethods extends DKGAgentBase {
   ): Promise<SwmReadAdmission> {
     try {
       opts.signal?.throwIfAborted();
-      const acceptedAuthority = this.resolveAcceptedRfc64SharedMemoryAuthorityV1(contextGraphId, opts);
+      const authority = this.resolveAcceptedRfc64SharedMemoryAuthorityV1(contextGraphId, opts);
       // Capture the wait before an await can accept a policy for this graph.
-      const authorityWait = acceptedAuthority === false && opts.onAuthorityWait !== undefined
-        ? rfc64SharedMemoryAuthorityWaitV1(this, contextGraphId) : undefined;
+      const authorityWait = opts.onAuthorityWait !== undefined
+        ? rfc64SharedMemoryAuthorityWaitV1(authority, this, contextGraphId) : undefined;
       return await resolveSharedMemoryAdmission({
         signal: opts.signal,
-        acceptedAuthority,
+        authority,
         legacyLane: async () => {
           const admission = await this.resolvePrivateRootSwmLegacyLaneV1(contextGraphId, opts);
           opts.signal?.throwIfAborted();

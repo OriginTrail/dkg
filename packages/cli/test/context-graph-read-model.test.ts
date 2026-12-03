@@ -23,7 +23,7 @@ describe('context-graph exact stats read model', () => {
       ]);
       const queryEngine = new DKGQueryEngine(store);
       const sharedGate = vi.fn(async () => ({ outcome: allowed ? 'allowed' : 'denied' }));
-      const agent = { store, log: { info() {} }, queryEngine,
+      const agent = { assertSharedMemoryQueryReadinessV1: ContextGraphPartitionQueryMethods.prototype.assertSharedMemoryQueryReadinessV1, store, log: { info() {} }, queryEngine,
         resolveContextGraphReadAuthority: async () => authorityDecision(true),
         resolveSharedMemoryReadAdmission: sharedGate };
       const stats = await ContextGraphPartitionQueryMethods.prototype.readContextGraphNamedGraphStats.call(agent as never, CG,

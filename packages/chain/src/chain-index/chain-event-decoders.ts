@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { ethers } from 'ethers';
+import { chainEventLogRegistryVersion } from './chain-event-log-family-coverage.js';
 
 import type { RawContextGraphAuthorityIndexEvent } from
   '../context-graph-authority-index-reducer.js';
@@ -269,6 +270,15 @@ export class ChainEventDecoderRegistry {
       addresses: Object.freeze([...addresses].sort()),
       topic0: Object.freeze([...topic0].sort()),
     });
+  }
+
+  /** Version each family's filter independently while retaining the global scan filter. */
+  topicSetVersion(): string {
+    return chainEventLogRegistryVersion(this.topicSet(), CHAIN_EVENT_LOG_FAMILIES.map(family => {
+      const addresses = [...new Set(this.addressesFor(family))];
+      const topic0 = [...new Set(addresses.flatMap(address => this.topic0For(family, address)))];
+      return [family, { addresses, topic0 }] as const;
+    }));
   }
 
   /**
