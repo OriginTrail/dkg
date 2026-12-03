@@ -34,7 +34,11 @@ import type { DKGAgent } from '../src/index.js';
 import type { ActivePublicContextGraphChainProof } from '../src/active-public-context-graph-chain-proof.js';
 import { holdsAuthoritativePublicDefinitionV1 } from '../src/context-graph-meta-confirmation.js';
 import { isPublicMetaDurabilityPending } from '../src/context-graph-public-meta-repair.js';
+import { LifecycleSyncMethods } from '../src/dkg-agent-lifecycle.js';
 import { Rfc64MetaBootstrapMethods } from '../src/dkg-agent-rfc64-meta-bootstrap.js';
+import { Rfc64CatalogMethods } from '../src/dkg-agent-rfc64-catalog.js';
+import { AgentWorkLifetime } from '../src/agent-work-lifetime.js';
+import { runCuratorMetaRefreshFromPeer } from '../src/curator-meta-refresh.js';
 
 const OWNER = new ethers.Wallet(`0x${'74'.repeat(32)}`).address.toLowerCase() as EvmAddressV1;
 const SERVING_PEER_ID = '12D3KooWSmU3owJvB9sFw8uApDgKrv2VBMecsGGvgAc4Gq6hB57M';
@@ -73,6 +77,7 @@ interface AcceptedPolicyShape {
 interface BootstrapAgentOptions {
   /** What the one connected peer serves for the graph's `_meta`. */
   readonly served?: readonly Quad[];
+  readonly stopSignal?: AbortSignal;
   /** The accepted RFC-64 policy snapshot, `null` until the catalog holds one. */
   readonly accepted?: AcceptedPolicyShape | null;
   /** The connected peers the bootstrap may ask; default the one serving peer. */
@@ -82,7 +87,10 @@ interface BootstrapAgentOptions {
 }
 
 function createBootstrapAgent(store: OxigraphStore, options: BootstrapAgentOptions = {}) {
-  const fetchSyncPages = vi.fn(async () => ({
+  const workLifetime = new AgentWorkLifetime();
+  if (!options.stopSignal || options.stopSignal.aborted) workLifetime.close();
+  else options.stopSignal.addEventListener('abort', () => workLifetime.close(), { once: true });
+  const fetchSyncPages = vi.fn<DKGAgent['fetchSyncPages']>(async () => ({
     quads: [...(options.served ?? SERVED_DECLARATION)],
     checkpointKey: 'registered-public-checkpoint',
     resumedFromOffset: 0,
@@ -99,6 +107,7 @@ function createBootstrapAgent(store: OxigraphStore, options: BootstrapAgentOptio
   const log = { warn: vi.fn(), info: vi.fn() };
   const surface = {
     store,
+    workLifetime,
     log,
     peerId: 'local-peer',
     localContextGraphProvenance: { hasLocalCreate: () => false },
@@ -106,7 +115,7 @@ function createBootstrapAgent(store: OxigraphStore, options: BootstrapAgentOptio
     readAcceptedRfc64CatalogAccessSnapshotV1: () => options.accepted ?? null,
     // Readable by chain proof: the answer that used to end the pull.
     hasConfirmedMetaState: vi.fn(async () => true),
-    resolveRfc64UnregisteredAuthoritySeedPeersV1: () => [...(options.peers ?? [SERVING_PEER_ID])],
+    resolveRfc64UnregisteredAuthoritySeedPeersV1: vi.fn(() => [...(options.peers ?? [SERVING_PEER_ID])]),
     resolveActivePublicContextGraphChainProof,
     refreshMetaSyncedFlags,
     // The curator refresh's surface (as in rfc64-meta-bootstrap-binding-guard.test.ts).
@@ -119,8 +128,10 @@ function createBootstrapAgent(store: OxigraphStore, options: BootstrapAgentOptio
       work: () => Promise<T>,
     ): Promise<T> => work(),
     node: {
+      stopSignal: options.stopSignal,
       libp2p: {
-        getConnections: () => [{ remotePeer: { toString: () => SERVING_PEER_ID } }],
+        getConnections: () => (options.peers ?? [SERVING_PEER_ID])
+          .map(peerId => ({ remotePeer: { toString: () => peerId } })),
       },
     },
     discovery: {},
@@ -141,6 +152,8 @@ function createBootstrapAgent(store: OxigraphStore, options: BootstrapAgentOptio
   ) as unknown as DKGAgent;
   return {
     agent,
+    workLifetime,
+    resolveSeedPeers: surface.resolveRfc64UnregisteredAuthoritySeedPeersV1,
     fetchSyncPages,
     refreshMetaSyncedFlags,
     resolveActivePublicContextGraphChainProof,
@@ -148,6 +161,20 @@ function createBootstrapAgent(store: OxigraphStore, options: BootstrapAgentOptio
     markDirty,
     log,
   };
+}
+
+function installSubscriptionLifecycle(agent: DKGAgent) {
+  Object.defineProperties(agent, {
+      config: { value: { rfc64CatalogExecutionPlan: { selectedAuthority: {} } } },
+      forceClearVmReconcileStateForContextGraph: { value: vi.fn() },
+      scheduleRfc64CatalogResponsibilityReconciliationV1: { value: vi.fn() },
+      contextGraphBindingState: { value: { delete: vi.fn(), applySubscriptionTransition: () => ({ admitted: true }) } },
+      resolveWireOnlyContextGraphSubscription: { value: () => null },
+      contextGraphNameCommitment: { value: () => `0x${'12'.repeat(32)}` },
+      contextGraphWireId: { value: (hash: string) => hash },
+      wireIdToLocalCgId: { value: new Map() },
+      contextGraphSubscriptionActivations: { value: { updateReadiness: () => false } },
+    });
 }
 
 function bootstrap(agent: DKGAgent, proof?: typeof registeredProof, signal?: AbortSignal) {
@@ -488,4 +515,275 @@ describe('RFC-64 metadata bootstrap: the definition from the chain when no peer 
       await store.close();
     }
   });
+});
+
+
+describe('unregistered public definition retry (#3207)', () => {
+  it('does not schedule an old initial miss into a reopened agent lifetime', async () => {
+    const store = new OxigraphStore(), stop = new AbortController();
+    const harness = createBootstrapAgent(store, { stopSignal: stop.signal,
+      accepted: { policy: { accessPolicy: 0, source: { kind: 'owner-signed-unregistered', ownerAddress: OWNER } } } });
+    const empty = { quads: [] as Quad[], checkpointKey: 'old-lifetime', resumedFromOffset: 0, completed: true };
+    let release!: (value: typeof empty) => void;
+    harness.fetchSyncPages.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      const initial = bootstrap(harness.agent);
+      await vi.waitFor(() => expect(harness.fetchSyncPages).toHaveBeenCalledOnce());
+      harness.workLifetime.close(); harness.workLifetime.open();
+      release(empty);
+      expect(await initial).toBe('not-found');
+      expect(harness.workLifetime.physicalRuns.size).toBe(0);
+      await vi.advanceTimersByTimeAsync(3_600_000);
+      expect(harness.fetchSyncPages).toHaveBeenCalledOnce();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { release?.(empty); stop.abort(); await harness.workLifetime.drain(); vi.useRealTimers(); await store.close(); }
+  });
+
+  it.each(['delete', 'unsubscribe', 'stop'] as const)('%s cancels a retry queued behind an independent curator refresh', async method => {
+    const store = new OxigraphStore(), stop = new AbortController();
+    const harness = createBootstrapAgent(store, { stopSignal: stop.signal,
+      accepted: { policy: { accessPolicy: 0, source: { kind: 'owner-signed-unregistered', ownerAddress: OWNER } } } });
+    installSubscriptionLifecycle(harness.agent);
+    const empty = { quads: [] as Quad[], checkpointKey: 'independent', resumedFromOffset: 0, completed: true };
+    let release!: (value: typeof empty) => void;
+    harness.fetchSyncPages.mockRejectedValueOnce(new Error('initial miss'))
+      .mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      expect(await bootstrap(harness.agent)).toBe('not-found');
+      const independent = runCuratorMetaRefreshFromPeer(harness.agent, contextGraphId, SERVING_PEER_ID,
+        { force: true, requirePublicDefinition: true, ignoreRegistrationBinding: true, expectedCuratorAddress: OWNER });
+      await vi.waitFor(() => expect(harness.fetchSyncPages).toHaveBeenCalledTimes(2));
+      await vi.advanceTimersByTimeAsync(30_000);
+      await vi.waitFor(() => expect(harness.resolveSeedPeers).toHaveBeenCalledTimes(2));
+      expect(harness.fetchSyncPages).toHaveBeenCalledTimes(2);
+      if (method === 'delete') LifecycleSyncMethods.prototype.deleteContextGraphSubscription.call(harness.agent, contextGraphId);
+      else if (method === 'unsubscribe') LifecycleSyncMethods.prototype.writeContextGraphSubscription.call(harness.agent,
+        contextGraphId, { subscribed: false, syncMode: 'always-on', synced: false }, { persist: false });
+      else stop.abort();
+      // The canonical lifetime retains physical ownership until the predecessor settles.
+      expect(harness.workLifetime.physicalRuns.size).toBe(1);
+      release(empty);
+      await expect(independent).resolves.toBe(false);
+      await harness.workLifetime.drain();
+      await vi.advanceTimersByTimeAsync(3_600_000);
+      expect(harness.fetchSyncPages).toHaveBeenCalledTimes(2);
+      expect(await rootMetaRows(store)).toEqual([]);
+      expect(harness.refreshMetaSyncedFlags).not.toHaveBeenCalled();
+    } finally { release?.(empty); stop.abort(); await harness.workLifetime.drain(); vi.useRealTimers(); await store.close(); }
+  });
+
+  it('rechecks accepted public authority before activating a fetched retry snapshot', async () => {
+    const store = new OxigraphStore(), stop = new AbortController();
+    const policy = { accessPolicy: 0 as 0 | 1, source: { kind: 'owner-signed-unregistered', ownerAddress: OWNER } };
+    const harness = createBootstrapAgent(store, { stopSignal: stop.signal, accepted: { policy } });
+    harness.fetchSyncPages.mockRejectedValueOnce(new Error('initial miss')).mockImplementationOnce(async () => {
+      policy.accessPolicy = 1;
+      return { quads: [...SERVED_DECLARATION], checkpointKey: 'stale-authority', resumedFromOffset: 0, completed: true };
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      expect(await bootstrap(harness.agent)).toBe('not-found');
+      await vi.advanceTimersByTimeAsync(30_000);
+      await harness.workLifetime.drain();
+      expect(harness.fetchSyncPages).toHaveBeenCalledTimes(2);
+      expect(await rootMetaRows(store)).toEqual([]);
+      expect(harness.refreshMetaSyncedFlags).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { stop.abort(); await harness.workLifetime.drain(); vi.useRealTimers(); await store.close(); }
+  });
+
+  it.each((['subject', 'staged'] as const).flatMap(path =>
+    (['authority', 'unsubscribe', 'delete', 'stop'] as const).map(cancellation => [path, cancellation] as const),
+  ))('cancels queued %s activation on %s', async (path, cancellation) => {
+    const store = new OxigraphStore(), stop = new AbortController();
+    const policy = { accessPolicy: 0 as 0 | 1, source: { kind: 'owner-signed-unregistered', ownerAddress: OWNER } };
+    const harness = createBootstrapAgent(store, { stopSignal: stop.signal, accepted: { policy } });
+    installSubscriptionLifecycle(harness.agent);
+    const service = {
+      acceptedPolicySnapshot: () => ({ policyDigest: 'old' }),
+      acceptPolicySnapshot: (input: { policyDigest: string }) => { policy.accessPolicy = 1; return { ...input, policy }; },
+      deactivateReceiverContextGraph: vi.fn(),
+    };
+    Object.defineProperties(harness.agent, {
+      requireRfc64PublicCatalogServiceV1: { value: () => service },
+      clearRfc64CatalogOperationalTargetsV1: { value: Rfc64CatalogMethods.prototype.clearRfc64CatalogOperationalTargetsV1 },
+      rfc64CatalogReplayRecoveryRuntimeV1: { value: () => ({ clear: vi.fn() }) },
+    });
+    let release!: () => void, held = false;
+    const barrier = new Promise<void>(resolve => { release = resolve; });
+    const activate = async (signal: AbortSignal | undefined) => {
+      held = true;
+      await barrier;
+      signal?.throwIfAborted();
+    };
+    if (path === 'subject') {
+      const replace = store.replaceSubject.bind(store);
+      vi.spyOn(store, 'replaceSubject').mockImplementation(async (graph, subject, rows, options) => {
+        if (subject === contextGraphUri) await activate(options?.signal);
+        return replace(graph, subject, rows, options);
+      });
+    } else {
+      Object.defineProperty(store, 'replaceSubject', { value: undefined });
+      const update = store.update.bind(store);
+      vi.spyOn(store, 'update').mockImplementation(async (query, options) => {
+        if (options?.source === 'agent.metaRefresh.replace') await activate(options.signal);
+        return update(query, options);
+      });
+    }
+    harness.fetchSyncPages.mockRejectedValueOnce(new Error('initial miss'));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      expect(await bootstrap(harness.agent)).toBe('not-found');
+      await vi.advanceTimersByTimeAsync(30_000);
+      await vi.waitFor(() => expect(held).toBe(true));
+      if (path === 'staged') expect((await store.listGraphs()).some(g => g.startsWith('urn:dkg:curator-meta-refresh:'))).toBe(true);
+      if (cancellation === 'authority') {
+        Rfc64CatalogMethods.prototype.acceptRfc64CatalogAccessSnapshotV1.call(harness.agent, {
+          policy: { ...policy, contextGraphId, networkId: 'test' }, policyDigest: 'replacement',
+        } as unknown as Parameters<DKGAgent['acceptRfc64CatalogAccessSnapshotV1']>[0]);
+      } else if (cancellation === 'unsubscribe') {
+        LifecycleSyncMethods.prototype.writeContextGraphSubscription.call(harness.agent,
+          contextGraphId, { subscribed: false, syncMode: 'always-on', synced: false }, { persist: false });
+      } else if (cancellation === 'delete') LifecycleSyncMethods.prototype.deleteContextGraphSubscription.call(harness.agent, contextGraphId);
+      else stop.abort();
+      release();
+      await harness.workLifetime.drain();
+      expect(await rootMetaRows(store)).toEqual([]);
+      expect(harness.refreshMetaSyncedFlags).not.toHaveBeenCalled();
+      expect((await store.listGraphs()).filter(g => g.startsWith('urn:dkg:curator-meta-refresh:'))).toEqual([]);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { release(); stop.abort(); await harness.workLifetime.drain(); vi.useRealTimers(); await store.close(); }
+  });
+
+  it('coalesces matching queued owners and serializes a different owner behind that generation', async () => {
+    const store = new OxigraphStore();
+    const harness = createBootstrapAgent(store);
+    const empty = { quads: [] as Quad[], checkpointKey: 'empty', resumedFromOffset: 0, completed: true };
+    const releases: Array<() => void> = [];
+    harness.fetchSyncPages.mockImplementation(() => new Promise(resolve => releases.push(() => resolve(empty))));
+    const owner = () => ({ signal: new AbortController().signal, isCurrent: () => true });
+    const options = { force: true, requirePublicDefinition: true, ignoreRegistrationBinding: true, expectedCuratorAddress: OWNER };
+    try {
+      const a = runCuratorMetaRefreshFromPeer(harness.agent, contextGraphId, SERVING_PEER_ID, options);
+      await vi.waitFor(() => expect(releases).toHaveLength(1));
+      const bOptions = { ...options, executionOwner: owner() };
+      const b = runCuratorMetaRefreshFromPeer(harness.agent, contextGraphId, SERVING_PEER_ID, bOptions);
+      expect(runCuratorMetaRefreshFromPeer(harness.agent, contextGraphId, SERVING_PEER_ID, bOptions)).toBe(b);
+      const c = runCuratorMetaRefreshFromPeer(harness.agent, contextGraphId, SERVING_PEER_ID, { ...options, executionOwner: owner() });
+      expect(releases).toHaveLength(1);
+      releases[0]!(); await a;
+      await vi.waitFor(() => expect(releases).toHaveLength(2));
+      releases[1]!(); await b;
+      await vi.waitFor(() => expect(releases).toHaveLength(3));
+      releases[2]!(); await c;
+      expect(harness.fetchSyncPages).toHaveBeenCalledTimes(3);
+    } finally { for (const release of releases) release(); await store.close(); }
+  });
+
+  it('tries later connected peers after the first peer misses during a background retry', async () => {
+    const store = new OxigraphStore(), stop = new AbortController();
+    const emptyPeer = '12D3KooWNBE8KjvhrwgYHqXqoLiSk7cHz2KkhuAyhdHjwCibhzeA';
+    const harness = createBootstrapAgent(store, { peers: [emptyPeer, SERVING_PEER_ID], stopSignal: stop.signal,
+      accepted: { policy: { accessPolicy: 0, source: { kind: 'owner-signed-unregistered', ownerAddress: OWNER } } } });
+    let available = false;
+    harness.fetchSyncPages.mockImplementation(async (_ctx, peerId) => ({
+      quads: available && peerId === SERVING_PEER_ID ? [...SERVED_DECLARATION] : [],
+      checkpointKey: 'two-peer-retry', resumedFromOffset: 0, completed: true,
+    }));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      expect(await bootstrap(harness.agent)).toBe('not-found');
+      expect(harness.fetchSyncPages.mock.calls.map(call => call[1])).toEqual([emptyPeer, SERVING_PEER_ID]);
+      available = true;
+      await vi.advanceTimersByTimeAsync(30_000);
+      await vi.waitFor(() => expect(harness.refreshMetaSyncedFlags).toHaveBeenCalledWith([contextGraphId]));
+      expect(harness.fetchSyncPages.mock.calls.map(call => call[1])).toEqual([
+        emptyPeer, SERVING_PEER_ID, emptyPeer, SERVING_PEER_ID,
+      ]);
+      expect(await holdsAuthoritativePublicDefinitionV1(store, contextGraphId)).toBe(true);
+      expect(harness.resolveActivePublicContextGraphChainProof).not.toHaveBeenCalled();
+      expect(harness.agent.bindSubscriptionOnChainId).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(3_600_000);
+      expect(harness.fetchSyncPages).toHaveBeenCalledTimes(4);
+    } finally { stop.abort(); vi.useRealTimers(); await store.close(); }
+  });
+
+  it.each(['disconnected', 'transport failure'] as const)('recovers without another subscribe after %s', async failure => {
+    const store = new OxigraphStore(), stop = new AbortController();
+    const peers: string[] = failure === 'disconnected' ? [] : [SERVING_PEER_ID];
+    const harness = createBootstrapAgent(store, { peers, stopSignal: stop.signal,
+      accepted: { policy: { accessPolicy: 0, source: { kind: 'owner-signed-unregistered', ownerAddress: OWNER } } } });
+    if (failure === 'transport failure') harness.fetchSyncPages.mockRejectedValueOnce(new Error('stream reset'));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      expect(await bootstrap(harness.agent)).toBe(failure === 'disconnected' ? 'no-connected-peers' : 'not-found');
+      expect(await rootMetaRows(store)).toEqual([]);
+      if (!peers.length) peers.push(SERVING_PEER_ID);
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(harness.fetchSyncPages).toHaveBeenCalledTimes(failure === 'disconnected' ? 0 : 1);
+      await vi.advanceTimersByTimeAsync(1);
+      await vi.waitFor(() => expect(harness.refreshMetaSyncedFlags).toHaveBeenCalledWith([contextGraphId]));
+      expect(await holdsAuthoritativePublicDefinitionV1(store, contextGraphId)).toBe(true);
+      expect(harness.resolveActivePublicContextGraphChainProof).not.toHaveBeenCalled();
+      expect(harness.agent.bindSubscriptionOnChainId).not.toHaveBeenCalled();
+      const count = harness.fetchSyncPages.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(3_600_000);
+      expect(harness.fetchSyncPages).toHaveBeenCalledTimes(count);
+    } finally { stop.abort(); vi.useRealTimers(); await store.close(); }
+  });
+
+  it('does not fetch if a definition arrived through another path while waiting', async () => {
+    const store = new OxigraphStore(), stop = new AbortController();
+    const peers: string[] = [];
+    const harness = createBootstrapAgent(store, { peers, stopSignal: stop.signal,
+      accepted: { policy: { accessPolicy: 0, source: { kind: 'owner-signed-unregistered', ownerAddress: OWNER } } } });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      expect(await bootstrap(harness.agent)).toBe('no-connected-peers');
+      await store.insert([...CANONICAL_PUBLIC_DECLARATION]); peers.push(SERVING_PEER_ID);
+      await vi.advanceTimersByTimeAsync(30_000);
+      await vi.waitFor(() => expect(vi.getTimerCount()).toBe(0));
+      expect(harness.fetchSyncPages).not.toHaveBeenCalled();
+    } finally { stop.abort(); vi.useRealTimers(); await store.close(); }
+  });
+
+  it.each(['delete', 'set unsubscribed'] as const)('%s aborts a pending retry and a new subscription gets fresh work', async method => {
+    const store = new OxigraphStore(), stop = new AbortController();
+    const harness = createBootstrapAgent(store, { stopSignal: stop.signal,
+      accepted: { policy: { accessPolicy: 0, source: { kind: 'owner-signed-unregistered', ownerAddress: OWNER } } } });
+    installSubscriptionLifecycle(harness.agent);
+    const response = { quads: [...SERVED_DECLARATION], checkpointKey: 'retry', resumedFromOffset: 0, completed: true };
+    let release!: (value: typeof response) => void;
+    harness.fetchSyncPages.mockRejectedValueOnce(new Error('disconnected'))
+      .mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      expect(await bootstrap(harness.agent)).toBe('not-found');
+      await vi.advanceTimersByTimeAsync(30_000);
+      await vi.waitFor(() => expect(harness.fetchSyncPages).toHaveBeenCalledTimes(2));
+      const request = harness.fetchSyncPages.mock.calls[1] as unknown as [...unknown[], { signal: AbortSignal }];
+      const signal = (request[7] as { signal: AbortSignal }).signal;
+      expect(signal.aborted).toBe(false);
+      if (method === 'delete') {
+        expect(LifecycleSyncMethods.prototype.deleteContextGraphSubscription.call(harness.agent, contextGraphId)).toBe(true);
+      } else {
+        const result = LifecycleSyncMethods.prototype.writeContextGraphSubscription.call(harness.agent,
+          contextGraphId, { subscribed: false, syncMode: 'always-on', synced: false }, { persist: false });
+        expect(result.subscription.subscribed).toBe(false);
+        expect(Reflect.get(harness.agent, 'subscribedContextGraphs').get(contextGraphId)).toBe(result.subscription);
+      }
+      expect(signal.aborted).toBe(true);
+      release(response);
+      expect(await bootstrap(harness.agent)).toBe('not-subscribed');
+      expect(await rootMetaRows(store)).toEqual([]);
+      const subscriptions = Reflect.get(harness.agent, 'subscribedContextGraphs') as Map<string, { subscribed: boolean }>;
+      subscriptions.set(contextGraphId, { subscribed: true });
+      expect(await bootstrap(harness.agent)).toBe('fetched');
+      expect(await holdsAuthoritativePublicDefinitionV1(store, contextGraphId)).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { release?.(response); stop.abort(); vi.useRealTimers(); await store.close(); }
+  });
+
 });

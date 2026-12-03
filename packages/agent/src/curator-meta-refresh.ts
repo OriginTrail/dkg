@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { randomUUID } from 'node:crypto';
+import { curatorMetaRefreshCoolingDown, refreshOwnerCurrent, type CuratorMetaRefreshOwner } from './curator-meta-refresh-policy.js';
 import {
   assertSafeIri,
   contextGraphDataGraphUri,
@@ -18,7 +19,6 @@ import {
   type TripleStore,
 } from '@origintrail-official/dkg-storage';
 import {
-  META_REFRESH_COOLDOWN_MS,
   SYNC_TOTAL_TIMEOUT_MS,
 } from './dkg-agent-constants.js';
 import { hasAuthoritativePrivateMetaDefinition } from './context-graph-private-meta-proof.js';
@@ -65,6 +65,8 @@ import {
 
 export interface CuratorMetaRefreshOptions {
   signal?: AbortSignal;
+  /** Operation-owned repair must retain cancellation through queueing and activation. */
+  executionOwner?: CuratorMetaRefreshOwner;
   /**
    * A curator peer whose authority was already established by the caller.
    * The join-approved path uses the authenticated notification sender so
@@ -190,15 +192,14 @@ export interface CuratorMetaRefreshAgent {
 }
 
 interface CuratorMetaRefreshState {
-  active: Promise<boolean>;
-  /** Source of the newest scheduled replacement in `active`. */
-  activeSource: string;
-  /** Exactly one fresh run queued behind `active`; forced followers share it. */
-  queued?: Promise<boolean>;
-  queuedSource?: string;
+  readonly promise: Promise<boolean>;
+  readonly source: string;
+  readonly owner?: CuratorMetaRefreshOwner;
+  phase: 'queued' | 'running';
 }
 
 interface AuthoritativeMetaSnapshot {
+  executionOwner?: CuratorMetaRefreshOwner;
   checkpointKey: string;
   quads: Quad[];
   /** The sub-graph registrations the peer's `_meta` held, registered with the definition (#3293). */
@@ -533,6 +534,7 @@ async function fetchAuthoritativeMetaSnapshot(
     ? stripRelayedRegistrationBindingQuads(contextGraphId, controlMetaQuads)
     : controlMetaQuads;
   return {
+    executionOwner: options.executionOwner,
     checkpointKey: result.checkpointKey,
     ...(memberListFromCurator
       ? { quads: unbound }
@@ -614,6 +616,7 @@ async function atomicallyReplaceCuratorMetaSnapshot(
     : [...authoritative.quads, ...(authoritative.relayedMemberList ?? [])];
   const activationHolds = async (): Promise<boolean> => (
     (authoritative.approvedMember === undefined || await authoritative.approvedMember.stillHolds())
+    && refreshOwnerCurrent(authoritative.executionOwner)
     && preservesCuratorRegistrationBinding(agent, contextGraphId, snapshot)
   );
   const metaGraph = contextGraphMetaGraphUri(contextGraphId);
@@ -708,7 +711,7 @@ async function atomicallyReplaceCuratorMetaSnapshot(
           metaGraph,
           subject,
           quads,
-          { source: 'agent.metaRefresh.replaceSubject' },
+          { source: 'agent.metaRefresh.replaceSubject', signal: authoritative.executionOwner?.signal },
         );
         if (!replaced) {
           throw new Error('Triple store lost atomic subject-replacement capability');
@@ -729,12 +732,13 @@ async function atomicallyReplaceCuratorMetaSnapshot(
     return true;
   }
 
+  if (!(await activationHolds())) return false;
   const stagingGraph = `urn:dkg:curator-meta-refresh:${randomUUID()}`;
   try {
     const staged = await insertWithOversizeGuard(
       (kept) => agent.store.insert(
         kept.map((quad) => ({ ...quad, graph: stagingGraph })),
-        { source: 'agent.metaRefresh.stage' },
+        { source: 'agent.metaRefresh.stage', signal: authoritative.executionOwner?.signal },
       ),
       snapshot,
       { recordDrops: (drops, seam) => agent.oversizeTombstoneLog.record(drops, seam) },
@@ -761,7 +765,7 @@ async function atomicallyReplaceCuratorMetaSnapshot(
           ? replaceCuratorMetaDefinitionSparql(contextGraphId, metaGraph, stagingGraph)
           : replaceCuratorMetaProjectionSparql(contextGraphId, metaGraph, stagingGraph),
         [metaGraph],
-        { source: 'agent.metaRefresh.replace', writtenGraphs: [metaGraph] },
+        { source: 'agent.metaRefresh.replace', writtenGraphs: [metaGraph], signal: authoritative.executionOwner?.signal },
       );
     } finally {
       invalidateTargetProjections();
@@ -888,81 +892,32 @@ function scheduleCuratorMetaRefresh(
   const refreshes = inFlightCuratorMetaRefreshesFor(agent);
   const existingState = refreshes.get(contextGraphId);
   const source = curatorMetaRefreshSourceKey(curatorPeerId, options);
-  const execute = (runOptions: CuratorMetaRefreshOptions) => executeCuratorMetaRefresh(
-    agent,
-    contextGraphId,
-    curatorPeerId,
-    runOptions,
-    ctx,
-  );
-
-  if (existingState) {
-    // Explicit post-approval/credential events queue one fresh generation;
-    // concurrent followers share it. Different curator sources also serialize
-    // by target graph so two snapshot replacements can never race.
-    if (!options.force && existingState.activeSource === source) {
-      return waitForSharedRefresh(existingState.active, options.signal);
-    }
-    if (
-      options.force
-      && existingState.queued
-      && existingState.queuedSource === source
-    ) {
-      return waitForSharedRefresh(existingState.queued, options.signal);
-    }
-
-    const predecessor = existingState.active;
-    let queued!: Promise<boolean>;
-    const startFreshGeneration = () => {
-      if (existingState.queued === queued) {
-        existingState.queued = undefined;
-        existingState.queuedSource = undefined;
-      }
-      // Shared mutation-triggered work outlives any individual waiting caller.
-      return execute({ ...options, signal: undefined, force: true });
-    };
-    queued = predecessor.then(startFreshGeneration, startFreshGeneration);
-    existingState.active = queued;
-    existingState.activeSource = source;
-    existingState.queued = queued;
-    existingState.queuedSource = source;
-    const cleanup = () => {
-      if (
-        refreshes.get(contextGraphId) === existingState
-        && existingState.active === queued
-        && !existingState.queued
-      ) {
-        refreshes.delete(contextGraphId);
-      }
-    };
-    queued.then(cleanup, cleanup);
-    return waitForSharedRefresh(queued, options.signal);
-  }
-
-  const refresh = execute(options);
-  const state: CuratorMetaRefreshState = {
-    active: refresh,
-    activeSource: source,
+  const execute = (runOptions: CuratorMetaRefreshOptions) => {
+    throwIfCuratorMetaRefreshAborted(runOptions.signal);
+    if (!refreshOwnerCurrent(runOptions.executionOwner)) return Promise.resolve(false);
+    return executeCuratorMetaRefresh(agent, contextGraphId, curatorPeerId,
+      { ...runOptions, signal: runOptions.executionOwner?.signal ?? runOptions.signal }, ctx);
   };
-  refreshes.set(contextGraphId, state);
-  return refresh.finally(() => {
-    if (
-      refreshes.get(contextGraphId) === state
-      && state.active === refresh
-      && !state.queued
-    ) {
-      refreshes.delete(contextGraphId);
-    }
-  });
-}
+  const wait = (run: Promise<boolean>) => options.executionOwner ? run : waitForSharedRefresh(run, options.signal);
 
-function curatorMetaRefreshCoolingDown(
-  agent: CuratorMetaRefreshAgent,
-  contextGraphId: string,
-  force: boolean | undefined,
-): boolean {
-  const lastRefresh = agent.metaRefreshTimestamps.get(contextGraphId) ?? 0;
-  return !force && Date.now() - lastRefresh < META_REFRESH_COOLDOWN_MS;
+  if (existingState?.source === source && existingState.owner === options.executionOwner
+    && (!options.force || existingState.phase === 'queued')) return wait(existingState.promise);
+
+  // One record represents the newest generation, whether queued or running.
+  // Different sources/owners serialize; matching forced followers share only
+  // a generation that has not started yet.
+  let generation!: CuratorMetaRefreshState;
+  const start = () => {
+    generation.phase = 'running';
+    // Shared mutation-triggered work outlives an individual waiting caller.
+    return execute({ ...options, signal: options.executionOwner?.signal, force: true });
+  };
+  const promise = existingState ? existingState.promise.then(start, start) : execute(options);
+  generation = { promise, source, owner: options.executionOwner, phase: existingState ? 'queued' : 'running' };
+  refreshes.set(contextGraphId, generation);
+  const cleanup = () => { if (refreshes.get(contextGraphId) === generation) refreshes.delete(contextGraphId); };
+  promise.then(cleanup, cleanup);
+  return wait(promise);
 }
 
 function runResolvedCuratorMetaRefresh(
@@ -991,7 +946,7 @@ export function runCuratorMetaRefreshFromPeer(
 ): Promise<boolean> {
   const refreshAgent = agent as CuratorMetaRefreshAgent;
   throwIfCuratorMetaRefreshAborted(options.signal);
-  if (curatorMetaRefreshCoolingDown(refreshAgent, contextGraphId, options.force)) {
+  if (curatorMetaRefreshCoolingDown(refreshAgent.metaRefreshTimestamps, contextGraphId, options.force)) {
     return Promise.resolve(false);
   }
   return runResolvedCuratorMetaRefresh(
@@ -1013,7 +968,7 @@ export async function runCuratorMetaRefresh(
 ): Promise<boolean> {
   const refreshAgent = agent as CuratorMetaRefreshAgent;
   throwIfCuratorMetaRefreshAborted(options.signal);
-  if (curatorMetaRefreshCoolingDown(refreshAgent, contextGraphId, options.force)) {
+  if (curatorMetaRefreshCoolingDown(refreshAgent.metaRefreshTimestamps, contextGraphId, options.force)) {
     return false;
   }
 

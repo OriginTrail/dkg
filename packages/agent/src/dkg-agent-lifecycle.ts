@@ -1,3 +1,4 @@
+import { cancelRfc64MetadataBootstrapRetry } from './rfc64-meta-bootstrap-retry.js';
 import { exactRecoveryActionOutcome } from './sync/durable-recovery-action.js';
 import { runGraphOwnedDurableRecovery, type AgentGraphOwnedRecoveryRequest } from './durable-recovery-owned-round.js';
 import { installReadGraphWorkingMemoryIdentity } from './read-graph-view-source.js';
@@ -7888,6 +7889,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     if (previousWireId !== nextWireId && this.wireIdToLocalCgId.get(previousWireId) === contextGraphId)
       this.wireIdToLocalCgId.delete(previousWireId);
     this.subscribedContextGraphs.set(contextGraphId, canonicalNext);
+    if (!canonicalNext.subscribed) cancelRfc64MetadataBootstrapRetry(this, contextGraphId);
     const wireOwnerId = this.wireIdToLocalCgId.get(nextWireId);
     const wireOwner = wireOwnerId === undefined ? undefined : this.subscribedContextGraphs.get(wireOwnerId);
     const preserveWireOwner = options?.deferWireAdoption === true || (
@@ -8060,6 +8062,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
   }
 
   deleteContextGraphSubscription(this: DKGAgent, contextGraphId: string): boolean {
+    cancelRfc64MetadataBootstrapRetry(this, contextGraphId);
     this.invalidateListContextGraphsCache();
     this.forceClearVmReconcileStateForContextGraph(contextGraphId);
     const previous = this.subscribedContextGraphs.get(contextGraphId);
