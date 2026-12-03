@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Command } from 'commander';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { INVENTORY_V1_DOWNGRADE_V7_TO_V6_SQL, openInventoryV1 } from '@origintrail-official/dkg-agent/dist/rfc64/inventory-v1/index.js';
+import { INVENTORY_V1_DOWNGRADE_V7_TO_V6_SQL, INVENTORY_V1_USER_VERSION, openInventoryV1 } from '@origintrail-official/dkg-agent/dist/rfc64/inventory-v1/index.js';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 
 const wiring = vi.hoisted(() => ({
@@ -392,7 +392,7 @@ describe('dkg rollback readies the local stores for the target version', () => {
       running.close();
     }
 
-    expect(inventoryUserVersion()).toBe(6);
+    expect(inventoryUserVersion()).toBe(INVENTORY_V1_USER_VERSION);
     expect(output.error).toEqual([
       `Rollback refused: RFC-64 inventory database ${inventoryPath()} is in use by another process.`,
       'Stop the node first. If a service manager restarts it, stop the service, then run "dkg rollback" again.',
