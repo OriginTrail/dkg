@@ -135,4 +135,20 @@ describe('the fixture server', () => {
     api(request('GET', '/ui/index.html'), response(), () => passed.push('/ui/index.html'));
     expect(passed).toEqual(['/ui/index.html']);
   });
+
+  it('carries out the sample browser wallet\'s transactions on the fixture\'s chain', async () => {
+    const lines: string[] = [];
+    const api = fixtureApi(createFixtureNode('active'), (l) => lines.push(l));
+    const ask = async (method: string, url: string, body?: unknown) => {
+      const res = response();
+      api(request(method, url, body), res, () => undefined);
+      return res.done;
+    };
+    const owner = `0x${'c7'.repeat(20)}`;
+    expect((await ask('POST', '/api/marketplace/accounts/12/wallet-grant', { owner, maxCostPerEpoch: '1000', expiresAt: 4_000_000_000 })).status).toBe(200);
+    expect((await ask('POST', '/api/__fixture', { walletSend: { accountId: '12', purpose: 'add-buyer' } })).body).toMatchObject({ walletSend: { landed: true } });
+    const read = (await ask('GET', `/api/marketplace/accounts/of/${owner}`)).body as { accounts: Array<{ accountId: string; grantNonce: string; grant: unknown }> };
+    expect(read.accounts.find((a) => a.accountId === '12')).toMatchObject({ grantNonce: '1', grant: { maxCostPerEpoch: '1000', live: true } });
+    expect(lines).toContain('[fixture node] sample wallet sent add-buyer for account 12 → landed');
+  });
 });

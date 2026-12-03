@@ -86,6 +86,7 @@ const CODE_COPY: Record<string, CopyKey> = {
   // A single route the node lacks; a surface whose loads all meet it shows the absent state instead.
   MarketplaceAbsent: 'err.notfound',
   NodeAdminRequired: 'err.admin',
+  NoBrowserWallet: 'wallet.unavailable',
   Offline: 'err.offline',
   UnreadableAnswer: 'err.unreadable',
   NotFound: 'err.notfound',

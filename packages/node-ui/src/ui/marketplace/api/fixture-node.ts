@@ -5,6 +5,8 @@
 // Nothing here reaches a node or a chain.
 import { FIXTURE_SCENARIOS, fixtureAnswer, type FixtureAnswer, type FixtureRequest, type FixtureScenario } from './fixtures.js';
 import { pendingAnswer, type FixtureMemory, freshMemory } from './fixture-pending.js';
+import { sampleWalletSend } from './fixture-buyer.js';
+import type { SampleWalletSend } from './pending-types.js';
 
 export interface FixtureWrite { method: string; path: string; body: unknown }
 
@@ -16,6 +18,8 @@ export interface FixtureNode {
   reset(): void;
   /** The node's answer to one request under /api/marketplace, or null for any other path. */
   answer(req: FixtureRequest, nowMs?: number): FixtureAnswer | null;
+  /** A transaction the sample browser wallet sends, carried out on the fixture's chain; null for an account it does not own. */
+  walletSend(send: SampleWalletSend): { txHash: string; landed: boolean } | null;
   /** Every write it took, in order. */
   readonly writes: readonly FixtureWrite[];
 }
@@ -35,6 +39,7 @@ export function createFixtureNode(scenario: FixtureScenario = 'active', { extras
     setScenario(s) { current = s; memory = freshMemory(extras); writes.length = 0; },
     reset() { memory = freshMemory(extras); writes.length = 0; },
     get writes() { return writes; },
+    walletSend(send) { return sampleWalletSend(memory.buyer, send); },
     answer(req, nowMs = Date.now()) {
       const url = new URL(req.url, 'http://fixture.localhost');
       if (!url.pathname.startsWith('/api/marketplace')) return null;
@@ -52,6 +57,10 @@ export function fixtureNodeFetch(node: FixtureNode, nowMs?: number): typeof fetc
     const headers: Record<string, string> = {};
     new Headers(init?.headers).forEach((v, k) => { headers[k] = v; });
     const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+    // The sample browser wallet's transactions, as the dev server's /api/__fixture takes them.
+    if (new URL(url, 'http://fixture.localhost').pathname === '/api/__fixture' && body?.walletSend) {
+      return new Response(JSON.stringify({ walletSend: node.walletSend(body.walletSend as SampleWalletSend) }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
     const answer = node.answer({ method: init?.method ?? 'GET', url, headers, body }, nowMs);
     if (!answer) return new Response(JSON.stringify({ error: 'Not found' }), { status: 404 });
     return new Response(JSON.stringify(answer.body), { status: answer.status, headers: { 'Content-Type': 'application/json', ...answer.headers } });

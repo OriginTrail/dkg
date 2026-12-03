@@ -323,12 +323,51 @@ export interface WalletsAnswer { wallets: NodeWallet[] }
 
 // ── buying ──────────────────────────────────────────────────────────────────
 
-/** `GET /accounts/of/:owner`: the accounts a browser wallet owns, as this node reads them on chain. */
-export interface WalletAccountsAnswer { owner: string; accounts: Array<{ accountId: string; discountBps: number; serviceCapable: boolean; baseRemaining: string; baseRemainingTrac: string }> }
+/**
+ * `GET /accounts/of/:owner`: the accounts a browser wallet owns, as this node reads them on chain, with what adding
+ * this node's buyer wallet takes: service spending on, a consent at the account's grant nonce now, and, once the
+ * owner's wallet sent it, the grant to this node's buyer wallet.
+ */
+export interface WalletAccountsAnswer {
+  owner: string;
+  accounts: Array<{
+    accountId: string;
+    discountBps: number;
+    serviceCapable: boolean;
+    /** Off: the owner's wallet turns it on first, in a transaction of its own. */
+    serviceSpending: boolean;
+    baseRemaining: string;
+    baseRemainingTrac: string;
+    /** The account's grant nonce: a consent signed at another one can no longer be added. */
+    grantNonce: string;
+    /** The grant to this node's buyer wallet; null until the owner adds it. */
+    grant: { maxCostPerEpoch: string; maxCostPerEpochTrac: string; expiresAt: number; live: boolean } | null;
+  }>;
+}
 
-/** `POST /accounts/:accountId/wallet-grant`: the grant the owner's browser wallet signs, adding this node's buyer wallet. */
+/** `POST /accounts/:accountId/wallet-grant`: prepare what the owner's browser wallet sends to add this node's buyer wallet, with this limit and expiry. */
 export interface WalletGrantRequest { owner: string; maxCostPerEpoch: string; expiresAt: number }
-export interface WalletGrantAnswer { accountId: string; txHash: string; fromEpoch: number }
+
+/** One transaction for the owner's wallet to send: turning the account's service spending on, or adding this node's buyer wallet. */
+export interface WalletTx { purpose: 'service-spending' | 'add-buyer'; to: string; data: string; value: string }
+
+/**
+ * What the owner's wallet sends, in order, and the consent the grant carries, signed by this node's buyer wallet at
+ * the account's grant nonce when prepared. The node sends nothing and never holds the owner's key; once the grant
+ * lands, `GET /accounts/of/:owner` shows it. A consent whose nonce the account has moved past is stale: prepare again.
+ */
+export interface WalletGrantPrepared {
+  accountId: string;
+  owner: string;
+  chainId: number;
+  consent: import('./types.js').Consent;
+  transactions: WalletTx[];
+  /** The first epoch a plan can pay from the account once the grant lands. */
+  fromEpoch: number;
+}
+
+/** A transaction the fixture node's sample browser wallet sends: never a real wallet's. */
+export interface SampleWalletSend { accountId: string; purpose: WalletTx['purpose'] }
 
 /** One epoch's statement: what the plan paid into the pool, what landed and counted, and what stayed unused. */
 export interface Statement {

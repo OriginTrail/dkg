@@ -148,10 +148,67 @@ describe('marketplace Plans › Funding', () => {
     await click(byTestId(c, 'mkt-wallet-grant-open'));
     await click(byTestId(c, 'mkt-wallet-connect'));
     await waitForText(c, 'Account 12: 15% off, 300 TRAC left in its window');
+    // The node prepares what the wallet sends, and sends nothing itself.
+    await click(byTestId(c, 'mkt-wallet-prepare'));
+    await waitForText(c, 'Your wallet sends one transaction:');
+    expect(text(c, 'mkt-wallet-txs')).toContain('Add this node\'s buyer wallet to account 12, up to 10 TRAC per epoch until');
     await click(byTestId(c, 'mkt-wallet-sign'));
     await waitForText(c, 'Account 12 can pay for this node\'s plan from epoch 665.');
     await waitUntil(() => byTestId(c, 'mkt-account-12') !== null, 'account 12 among the sources');
     expect(node.writes.map((w) => `${w.method} ${w.path}`)).toEqual(['POST /api/marketplace/accounts/12/wallet-grant']);
+  });
+
+  it('turns an account\'s service spending on first, in a transaction of its own, then adds the buyer wallet', async () => {
+    useNode('active');
+    useSubpages.setState({ plans: 'funding' });
+    const c = await render(plans());
+    await waitForText(c, 'Use an account from my wallet');
+    await click(byTestId(c, 'mkt-wallet-grant-open'));
+    await click(byTestId(c, 'mkt-wallet-connect'));
+    await waitForText(c, 'Account 13: 10% off, 120 TRAC left in its window, service spending off');
+    await type(byTestId(c, 'mkt-wallet-account'), '13');
+    await click(byTestId(c, 'mkt-wallet-prepare'));
+    await waitForText(c, 'Your wallet sends 2 transactions, in this order:');
+    expect(text(c, 'mkt-wallet-txs')).toContain('1Turn service spending on for account 13');
+    await click(byTestId(c, 'mkt-wallet-sign'));
+    await waitForText(c, 'Account 13 can pay for this node\'s plan from epoch 665.');
+  });
+
+  it('sends nothing for a consent the account has moved past, and prepares it again', async () => {
+    const node = useNode('active');
+    useSubpages.setState({ plans: 'funding' });
+    const c = await render(plans());
+    await waitForText(c, 'Use an account from my wallet');
+    await click(byTestId(c, 'mkt-wallet-grant-open'));
+    await click(byTestId(c, 'mkt-wallet-connect'));
+    await waitForText(c, 'Account 14: 20% off');
+    await type(byTestId(c, 'mkt-wallet-account'), '14');
+    await click(byTestId(c, 'mkt-wallet-prepare'));
+    await waitForText(c, 'Your wallet sends one transaction:');
+    // Its owner changed the account's grants elsewhere after this was prepared.
+    await click(byTestId(c, 'mkt-wallet-sign'));
+    await waitForText(c, 'Account 14\'s grants changed after this was prepared, so the contract would refuse it. Nothing was sent for it.');
+    await click(byTestId(c, 'mkt-wallet-prepare-again'));
+    await waitForText(c, 'Your wallet sends one transaction:');
+    await click(byTestId(c, 'mkt-wallet-sign'));
+    await waitForText(c, 'Account 14 can pay for this node\'s plan from epoch 665.');
+    expect(node.writes.map((w) => `${w.method} ${w.path}`)).toEqual(['POST /api/marketplace/accounts/14/wallet-grant', 'POST /api/marketplace/accounts/14/wallet-grant']);
+  });
+
+  it('connects no wallet away from the sample node, and sends nothing', async () => {
+    window.__DKG_MARKETPLACE_FIXTURE__ = false;
+    try {
+      const node = useNode('active');
+      useSubpages.setState({ plans: 'funding' });
+      const c = await render(plans());
+      await waitForText(c, 'Use an account from my wallet');
+      await click(byTestId(c, 'mkt-wallet-grant-open'));
+      await click(byTestId(c, 'mkt-wallet-connect'));
+      await waitForText(c, 'No browser wallet is available on this page');
+      expect(node.writes).toEqual([]);
+    } finally {
+      window.__DKG_MARKETPLACE_FIXTURE__ = true;
+    }
   });
 
   it('says a request the owner can no longer add is out of date, and signs it again', async () => {

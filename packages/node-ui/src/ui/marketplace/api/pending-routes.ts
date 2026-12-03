@@ -96,11 +96,11 @@ export const PENDING_ROUTES = {
   },
   walletAccounts: {
     method: 'GET', path: '/accounts/of/:owner', pages: 'Plans › Funding (Use an account from my wallet)',
-    does: 'The Conviction Accounts a browser wallet owns, read on chain, with whether each can pay for services and its discount.',
+    does: 'The Conviction Accounts a browser wallet owns, read on chain: each one\'s discount, whether its service spending is on, its grant nonce, and the grant to this node\'s buyer wallet once the owner added it, which is how the page reads the result of the wallet\'s transaction.',
   },
   walletGrant: {
     method: 'POST', path: '/accounts/:accountId/wallet-grant', pages: 'Plans › Funding (Use an account from my wallet)',
-    does: 'Prepares the transaction an account\'s owner signs in a browser wallet to add this node\'s buyer wallet with a limit per epoch and an expiry, and reads the result once it lands. The node never holds the owner\'s key.',
+    does: 'Prepares what an account\'s owner sends from a browser wallet to add this node\'s buyer wallet with a limit per epoch and an expiry: a transaction that turns service spending on when it is off, then the grant with this node\'s consent at the account\'s grant nonce. Sends nothing; the node never holds the owner\'s key.',
   },
   statements: {
     method: 'GET', path: '/statements', pages: 'Plans › History',

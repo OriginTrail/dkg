@@ -1,22 +1,19 @@
 // Plans › Funding, beside the sources: the access this node gives (other
 // nodes that may pay for their plans from accounts it owns) and the access it
 // asked for (consents it signed for other owners' accounts), both from the
-// node's account read, and the way to use an account a browser wallet owns,
-// where the wallet signs and the node never holds its key. Removing a buyer
-// says what it stops before the click; a request the owner can no longer add
-// is said to be out of date, and can be signed again.
+// node's account read. Removing a buyer says what it stops before the
+// click; a request the owner can no longer add is said to be out of date,
+// and can be signed again. Using an account a browser wallet owns is in
+// WalletGrant.tsx.
 import React, { useState } from 'react';
 import { Badge } from '../../../components/ds/Badge.js';
 import { copy } from '../../copy.generated.js';
 import { marketplaceApi } from '../../api/client.js';
-import { pendingApi } from '../../api/pending-client.js';
 import type { ConsentSigned, Grant } from '../../api/types.js';
-import type { WalletAccountsAnswer } from '../../api/pending-types.js';
 import { fmtAt, fmtHex, fmtTrac, weiOfTrac } from '../../amounts.js';
 import { ErrorCard, useLoad } from '../../shared.js';
 import { DestructiveAction } from '../../parts/Confirm.js';
 import { CopyButton } from '../../parts/CopyButton.js';
-import { SAMPLE_OWNER, onFixtureNode } from '../../api/fixture-mode.js';
 
 const DAY = 86_400;
 
@@ -24,7 +21,7 @@ const DAY = 86_400;
 type Given = Grant & { accountId: string };
 
 /** The limit and expiry of a grant, as typed: TRAC per epoch and days from now. */
-function LimitFields({ limit, days, setLimit, setDays }: { limit: string; days: string; setLimit: (v: string) => void; setDays: (v: string) => void }): React.ReactElement {
+export function LimitFields({ limit, days, setLimit, setDays }: { limit: string; days: string; setLimit: (v: string) => void; setDays: (v: string) => void }): React.ReactElement {
   return (
     <span className="mkt-fork">
       <label className="mkt-xs"><span data-copy="treasury.limit">{copy('treasury.limit')}</span>{' '}
@@ -176,77 +173,5 @@ export function GrantsPanel({ ownedAccounts, epoch }: { ownedAccounts: string[];
         ))}
       </div>
     </>
-  );
-}
-
-/**
- * Use an account a browser wallet owns: connect the wallet, pick its account,
- * set the limit, and sign in the wallet. On the fixture node the wallet is a
- * sample one, and the signing is simulated.
- */
-export function WalletGrant({ onAdded }: { onAdded: () => void }): React.ReactElement {
-  const [open, setOpen] = useState(false);
-  const [owner, setOwner] = useState<string | null>(null);
-  const [accounts, setAccounts] = useState<WalletAccountsAnswer['accounts'] | null>(null);
-  const [accountId, setAccountId] = useState('');
-  const [limit, setLimit] = useState('10');
-  const [days, setDays] = useState('30');
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState<unknown>(null);
-  const [done, setDone] = useState<{ accountId: string; fromEpoch: number } | null>(null);
-  const connect = () => {
-    // Only the fixture node has a wallet to connect in this build: its sample owner.
-    const address = onFixtureNode() ? SAMPLE_OWNER : null;
-    if (!address) { setErr(new Error(copy('wallet.unavailable'))); return; }
-    setBusy(true); setErr(null);
-    pendingApi.walletAccounts(address).then((r) => { setOwner(address); setAccounts(r.accounts); setAccountId(r.accounts[0]?.accountId ?? ''); })
-      .catch(setErr).finally(() => setBusy(false));
-  };
-  const wei = weiOfTrac(limit);
-  const d = Number(days);
-  const sign = () => {
-    if (!owner || !wei || !Number.isInteger(d) || d <= 0 || busy) return;
-    setBusy(true); setErr(null);
-    pendingApi.walletGrant(accountId, { owner, maxCostPerEpoch: wei.toString(), expiresAt: Math.floor(Date.now() / 1000) + d * DAY })
-      .then((r) => { setDone(r); setOpen(false); onAdded(); }).catch(setErr).finally(() => setBusy(false));
-  };
-  return (
-    <div className="mkt-walletgrant" data-testid="mkt-wallet-grant">
-      <div className="mkt-fork">
-        <button type="button" className="ds-btn" data-testid="mkt-wallet-grant-open" data-copy="wallet.use" aria-expanded={open} onClick={() => setOpen((o) => !o)}>{copy('wallet.use')}</button>
-        <span className="mkt-muted mkt-xs" data-copy="wallet.use.note">{copy('wallet.use.note')}</span>
-      </div>
-      {done && <div className="mkt-yours" role="status" data-testid="mkt-wallet-grant-done" data-copy="wallet.done">{copy('wallet.done', { id: done.accountId, n: done.fromEpoch })}</div>}
-      {open && (
-        <div className="ds-card-nested mkt-form" data-testid="mkt-wallet-grant-form">
-          {!owner ? (
-            <div className="mkt-fork">
-              <button type="button" className="ds-btn" data-testid="mkt-wallet-connect" data-copy="wallet.connect" disabled={busy} onClick={connect}>{busy ? copy('state.working') : copy('wallet.connect')}</button>
-              {onFixtureNode() && <span className="mkt-muted mkt-xs" data-copy="wallet.sample">{copy('wallet.sample')}</span>}
-            </div>
-          ) : (
-            <>
-              <div className="mkt-sm" data-copy="wallet.connected">{copy('wallet.connected', { wallet: fmtHex(owner) })}</div>
-              {accounts && accounts.length === 0 && <div className="mkt-muted mkt-xs" data-copy="wallet.none">{copy('wallet.none')}</div>}
-              {accounts && accounts.length > 0 && (
-                <>
-                  <label className="mkt-field"><span data-copy="grants.account">{copy('grants.account')}</span>
-                    <select className="ds-input mkt-input" value={accountId} data-testid="mkt-wallet-account" onChange={(e) => setAccountId(e.target.value)}>
-                      {accounts.map((a) => <option key={a.accountId} value={a.accountId}>{copy('wallet.account', { id: a.accountId, pct: a.discountBps / 100, left: fmtTrac(a.baseRemaining) })}</option>)}
-                    </select></label>
-                  <LimitFields limit={limit} days={days} setLimit={setLimit} setDays={setDays} />
-                  <div className="mkt-muted mkt-xs" data-copy="wallet.sign.note">{copy('wallet.sign.note')}</div>
-                  <div className="mkt-fork mkt-gate-actions">
-                    <button type="button" className="ds-btn" data-copy="ctl.cancel" onClick={() => setOpen(false)}>{copy('ctl.cancel')}</button>
-                    <button type="button" className="ds-btn ds-primary" data-testid="mkt-wallet-sign" data-copy="wallet.sign" disabled={!wei || busy} onClick={sign}>{busy ? copy('state.working') : copy('wallet.sign')}</button>
-                  </div>
-                </>
-              )}
-            </>
-          )}
-          {err ? <ErrorCard err={err} /> : null}
-        </div>
-      )}
-    </div>
   );
 }

@@ -10,7 +10,9 @@ import {
 import {
   AGENTS, callDetail, catalogWith, chatWithRoute, freshCallMemory, keyFor, keysWith, planWithKnowledge, runCall, sellers, statementWithKnowledge, storefrontWith, withKnowledge, type CallMemory,
 } from './fixture-overlays.js';
-import { accountsAnswerWith, accountsWith, askGrant, freshBuyerMemory, fundingWith, giveGrant, statements, walletAccount, walletAccounts, walletGrant, type BuyerMemory } from './fixture-buyer.js';
+import {
+  accountsAnswerWith, accountsWith, askGrant, freshBuyerMemory, fundingWith, giveGrant, prepareWalletGrant, statements, walletAccounts, walletAccountsAdded, type BuyerMemory,
+} from './fixture-buyer.js';
 import type { ActivityAnswer, Budget, CatalogAnswer, ChatCompletion, Key, Plan, PlanRequest, SellerStatus, ServiceRequest, Source, SourceRequest, Storefront, Subscription } from './types.js';
 import type {
   AddServiceRequest, Alert, AlertsAnswer, BackendCheck, Earnings, LandingSettings, MarketplaceStatus, PaySchedule, PayStep, PlanChangeAnswer,
@@ -325,12 +327,12 @@ const HANDLERS: Record<PendingRouteId, Handler> = {
     return ok(landingPage(c.world, c.memory.seller, c.memory.landed));
   },
   wallets: (c) => ok(wallets(c.scenario, c.world)),
-  walletAccounts: (c) => ok(walletAccounts(c.params.owner ?? '')),
+  walletAccounts: (c) => ok(walletAccounts(c.world, c.memory.buyer, c.params.owner ?? '')),
   walletGrant: (c) => {
     const b = c.body as Partial<import('./pending-types.js').WalletGrantRequest>;
     if (typeof b.owner !== 'string' || !/^[1-9]\d*$/.test(String(b.maxCostPerEpoch)) || !Number.isInteger(b.expiresAt)) return refuse(400, 'InvalidRequest');
-    const done = walletGrant(c.world, c.memory.buyer, c.params.accountId ?? '', { owner: b.owner, maxCostPerEpoch: String(b.maxCostPerEpoch), expiresAt: b.expiresAt! });
-    return done ? ok(done) : refuse(409, 'NotAccountOwner', [c.params.accountId ?? '']);
+    const prepared = prepareWalletGrant(c.world, c.memory.buyer, c.params.accountId ?? '', { owner: b.owner, maxCostPerEpoch: String(b.maxCostPerEpoch), expiresAt: b.expiresAt! });
+    return prepared ? ok(prepared) : refuse(409, 'NotAccountOwner', [c.params.accountId ?? '']);
   },
   statements: (c) => {
     const all = statements(c.scenario, c.world);
@@ -438,13 +440,13 @@ function buyerOverlay(scenario: FixtureScenario, memory: FixtureMemory, world: F
   if (method === 'GET' && (route === '/funding' || route === '/accounts')) {
     const base = fixtureAnswer(scenario, req, nowMs);
     if (base?.status !== 200) return base;
-    const added = walletAccount(memory.buyer);
+    const added = walletAccountsAdded(memory.buyer);
     if (route === '/funding') {
       const body = base.body as import('./types.js').Funding;
       return ok(fundingWith({ ...body, accounts: accountsWith(world, memory.buyer, body.accounts) }, added));
     }
     const body = accountsAnswerWith(world, memory.buyer, base.body as import('./types.js').AccountsAnswer);
-    return ok(added ? { ...body, accounts: [...body.accounts, added] } : body);
+    return ok({ ...body, accounts: [...body.accounts, ...added] });
   }
   if (scenario === 'viewer' || scenario === 'off') return null;
   const b = (req.body ?? {}) as Record<string, unknown>;

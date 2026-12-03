@@ -30,7 +30,8 @@ import { priceText } from '../parts/price.js';
 import { useSubpages } from '../subpages.js';
 import { PayNext } from './plans/PayNext.js';
 import { HistoryPanel } from './plans/History.js';
-import { GrantsPanel, WalletGrant } from './plans/Grants.js';
+import { GrantsPanel } from './plans/Grants.js';
+import { WalletGrant } from './plans/WalletGrant.js';
 import { serviceName } from '../parts/names.js';
 
 /** How often the funding is read again while the node is still reading the account list. */

@@ -5,11 +5,10 @@
 // fixture node's memory.
 import { FIXTURE_IDS, amount, fundedScenario, hex, tracWei, txHash, type FixtureScenario, type FixtureWorld } from './fixtures.js';
 import type { Account, AccountsAnswer, Consent, ConsentSigned, Funding, Grant } from './types.js';
-import type { Statement, StatementsAnswer, WalletAccountsAnswer, WalletGrantRequest } from './pending-types.js';
+import type { SampleWalletSend, Statement, StatementsAnswer, WalletAccountsAnswer, WalletGrantPrepared, WalletGrantRequest, WalletTx } from './pending-types.js';
 
 const I = FIXTURE_IDS;
 import { SAMPLE_OWNER } from './fixture-mode.js';
-const WALLET_ACCOUNT = '12';
 
 /** A grant this node gave from one of its accounts to another node's buyer wallet. */
 interface GivenGrant {
@@ -26,11 +25,34 @@ export interface BuyerMemory {
   given: GivenGrant[] | null;
   /** Consents this node signed for other owners' accounts. */
   asked: ConsentSigned[];
-  /** The account a browser wallet added this node to, and its terms. */
-  walletGrant: { accountId: string; maxCostPerEpoch: string; expiresAt: number } | null;
+  /** The sample browser wallet's accounts, as the fixture's chain holds them. */
+  walletChain: Map<string, WalletAccount>;
 }
 
-export const freshBuyerMemory = (): BuyerMemory => ({ given: null, asked: [], walletGrant: null });
+/**
+ * One account the sample browser wallet owns: its terms, whether its service spending is on, its grant nonce (which a
+ * consent is signed at), the grant to this node's buyer wallet once the owner added it, and the consent prepared last.
+ */
+interface WalletAccount {
+  discountBps: number;
+  baseRemaining: string;
+  serviceSpending: boolean;
+  nonce: number;
+  grant: { maxCostPerEpoch: string; expiresAt: number } | null;
+  prepared: { nonce: number; maxCostPerEpoch: string; expiresAt: number } | null;
+  /** Its owner changes the account's grants elsewhere once, right after the first consent is prepared. */
+  movesOnce: boolean;
+}
+
+/** The sample wallet's accounts: one ready, one whose service spending is off, one whose grants change while it signs. */
+function sampleWalletChain(): Map<string, WalletAccount> {
+  const a = (discountBps: number, trac: string, serviceSpending: boolean, nonce: number, movesOnce = false): WalletAccount => ({
+    discountBps, baseRemaining: tracWei(trac).toString(), serviceSpending, nonce, grant: null, prepared: null, movesOnce,
+  });
+  return new Map([['12', a(1_500, '300', true, 0)], ['13', a(1_000, '120', false, 3)], ['14', a(2_000, '80', true, 1, true)]]);
+}
+
+export const freshBuyerMemory = (): BuyerMemory => ({ given: null, asked: [], walletChain: sampleWalletChain() });
 
 function sampleGiven(world: FixtureWorld): GivenGrant[] {
   const g = (buyer: string, buyerName: string, limit: string, days: number, used: string): GivenGrant => ({
@@ -95,32 +117,74 @@ export function askGrant(world: FixtureWorld, memory: BuyerMemory, consent: Cons
   }, ...memory.asked.filter((a) => a.accountId !== consent.terms.accountId)];
 }
 
-export function walletAccounts(owner: string): WalletAccountsAnswer {
+/** The accounts a browser wallet owns, as the node reads them on chain: none but the sample wallet's. */
+export function walletAccounts(world: FixtureWorld, memory: BuyerMemory, owner: string): WalletAccountsAnswer {
   if (owner.toLowerCase() !== SAMPLE_OWNER) return { owner, accounts: [] };
-  return { owner, accounts: [{ accountId: WALLET_ACCOUNT, discountBps: 1_500, serviceCapable: true, ...amount('baseRemaining', tracWei('300')) }] };
-}
-
-export function walletGrant(world: FixtureWorld, memory: BuyerMemory, accountId: string, r: WalletGrantRequest): { accountId: string; txHash: string; fromEpoch: number } | null {
-  if (accountId !== WALLET_ACCOUNT || r.owner.toLowerCase() !== SAMPLE_OWNER) return null;
-  memory.walletGrant = { accountId, maxCostPerEpoch: r.maxCostPerEpoch, expiresAt: r.expiresAt };
-  return { accountId, txHash: txHash(0xd7), fromEpoch: world.epoch + 1 };
-}
-
-/** The account a browser wallet added this node to, as the funding and account reads list it. */
-export function walletAccount(memory: BuyerMemory): Account | null {
-  const g = memory.walletGrant;
-  if (!g) return null;
-  const grant = { buyer: I.buyerWallet, ...amount('maxCostPerEpoch', BigInt(g.maxCostPerEpoch)), expiresAt: g.expiresAt, revokedAt: 0, live: true };
   return {
-    accountId: g.accountId, ownedByNode: false, serviceCapable: true, discountBps: 1_500,
-    window: { index: 2, ...amount('baseRemaining', tracWei('300')), ...amount('topUpBuffer', tracWei('50')), expired: false },
-    grant, buyerWallets: [grant], publisherWallets: [SAMPLE_OWNER],
+    owner,
+    accounts: [...memory.walletChain].map(([accountId, a]) => ({
+      accountId, discountBps: a.discountBps, serviceCapable: a.serviceSpending, serviceSpending: a.serviceSpending, ...amount('baseRemaining', BigInt(a.baseRemaining)),
+      grantNonce: String(a.nonce),
+      grant: a.grant ? { ...amount('maxCostPerEpoch', BigInt(a.grant.maxCostPerEpoch)), expiresAt: a.grant.expiresAt, live: a.grant.expiresAt > world.now } : null,
+    })),
   };
 }
 
-/** The funding read with the account a browser wallet added. */
-export function fundingWith(f: Funding, account: Account | null): Funding {
-  return account ? { ...f, accounts: [...f.accounts, account] } : f;
+/**
+ * What the owner's wallet sends to add this node's buyer wallet: service spending turned on first when it is off,
+ * then the grant with this node's consent, signed at the account's grant nonce now. Nothing is sent here.
+ */
+export function prepareWalletGrant(world: FixtureWorld, memory: BuyerMemory, accountId: string, r: WalletGrantRequest): WalletGrantPrepared | null {
+  const a = memory.walletChain.get(accountId);
+  if (!a || r.owner.toLowerCase() !== SAMPLE_OWNER) return null;
+  const consent = world.consent(accountId, r.maxCostPerEpoch, r.expiresAt);
+  consent.terms.nonce = String(a.nonce);
+  a.prepared = { nonce: a.nonce, maxCostPerEpoch: r.maxCostPerEpoch, expiresAt: r.expiresAt };
+  if (a.movesOnce) { a.nonce += 1; a.movesOnce = false; }
+  const tx = (purpose: WalletTx['purpose'], to: string, data: string): WalletTx => ({ purpose, to, data, value: '0' });
+  return {
+    accountId, owner: r.owner, chainId: world.contracts.chainId, consent, fromEpoch: world.epoch + 1,
+    transactions: [
+      ...(a.serviceSpending ? [] : [tx('service-spending', world.contracts.addresses.DKGPublishingConvictionNFT, hex('5e', 36))]),
+      tx('add-buyer', world.contracts.grantDomain.verifyingContract, hex('ad', 164)),
+    ],
+  };
+}
+
+/**
+ * A transaction the sample browser wallet sends, carried out on the fixture's chain: service spending turned on, or the
+ * grant added, which the contract refuses when the account's grant nonce has moved past the consent's.
+ */
+export function sampleWalletSend(memory: BuyerMemory, send: SampleWalletSend): { txHash: string; landed: boolean } | null {
+  const a = memory.walletChain.get(send.accountId);
+  if (!a) return null;
+  if (send.purpose === 'service-spending') {
+    a.serviceSpending = true;
+    return { txHash: txHash(0xd6), landed: true };
+  }
+  const p = a.prepared;
+  if (!p || p.nonce !== a.nonce) return { txHash: txHash(0xd8), landed: false };
+  a.grant = { maxCostPerEpoch: p.maxCostPerEpoch, expiresAt: p.expiresAt };
+  a.nonce += 1;
+  a.prepared = null;
+  return { txHash: txHash(0xd7), landed: true };
+}
+
+/** The accounts a browser wallet added this node to, as the funding and account reads list them. */
+export function walletAccountsAdded(memory: BuyerMemory): Account[] {
+  return [...memory.walletChain].filter(([, a]) => a.grant).map(([accountId, a]) => {
+    const grant = { buyer: I.buyerWallet, ...amount('maxCostPerEpoch', BigInt(a.grant!.maxCostPerEpoch)), expiresAt: a.grant!.expiresAt, revokedAt: 0, live: true };
+    return {
+      accountId, ownedByNode: false, serviceCapable: a.serviceSpending, discountBps: a.discountBps,
+      window: { index: 2, ...amount('baseRemaining', BigInt(a.baseRemaining)), ...amount('topUpBuffer', tracWei('50')), expired: false },
+      grant, buyerWallets: [grant], publisherWallets: [SAMPLE_OWNER],
+    };
+  });
+}
+
+/** The funding read with the accounts a browser wallet added. */
+export function fundingWith(f: Funding, added: Account[]): Funding {
+  return added.length ? { ...f, accounts: [...f.accounts, ...added] } : f;
 }
 
 export function statements(scenario: FixtureScenario, world: FixtureWorld): StatementsAnswer {

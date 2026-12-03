@@ -8,7 +8,7 @@ import { PENDING_ROUTES, pendingPath, type PendingRouteId } from './pending-rout
 import type {
   AddServiceRequest, AlertsAnswer, BackendCheck, Earnings, LandingPage, LandingSettings, MarketplaceStatus, PaySchedule,
   PlanChangeAnswer, PlanChangeRequest, Readiness, SellableAnswer, SellerService, SellerServicesAnswer,
-  SettingsRequest, StatementsAnswer, TestCallRequest, TestCallResult, WalletAccountsAnswer, WalletGrantAnswer, WalletGrantRequest, WalletsAnswer,
+  SettingsRequest, StatementsAnswer, TestCallRequest, TestCallResult, WalletAccountsAnswer, WalletGrantPrepared, WalletGrantRequest, WalletsAnswer,
   SellersAnswer, AgentsAnswer,
 } from './pending-types.js';
 import type { Key } from './types.js';
@@ -41,7 +41,8 @@ export const pendingApi = {
   wallets: () => pending<WalletsAnswer>('wallets'),
   earnings: () => pending<Earnings>('earnings'),
   walletAccounts: (owner: string) => pending<WalletAccountsAnswer>('walletAccounts', { owner }),
-  walletGrant: (accountId: string, request: WalletGrantRequest) => pending<WalletGrantAnswer>('walletGrant', { accountId }, request),
+  /** Prepares what the owner's browser wallet sends; the node sends nothing. */
+  walletGrant: (accountId: string, request: WalletGrantRequest) => pending<WalletGrantPrepared>('walletGrant', { accountId }, request),
   statements: () => pending<StatementsAnswer>('statements'),
   sellers: () => pending<SellersAnswer>('sellers'),
   agents: () => pending<AgentsAnswer>('agents'),
