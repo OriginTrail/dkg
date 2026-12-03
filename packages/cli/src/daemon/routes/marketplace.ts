@@ -63,6 +63,7 @@ import { jsonResponse, readBody, respondIfChainRpcTransportError, sanitizeRpcMes
 import type { RequestContext } from './context.js';
 import { handleMarketplaceGatewayRoutes } from './marketplace-gateway.js';
 import { isMarketplaceGatewayRoute } from './marketplace-gateway-paths.js';
+import { handleMarketplaceSellerActions } from './marketplace-seller-actions.js';
 import { handleMarketplaceSellerReads } from './marketplace-seller-reads.js';
 
 const PREFIX = '/api/marketplace';
@@ -308,6 +309,8 @@ export async function handleMarketplaceRoutes(ctx: RequestContext): Promise<void
   if (path !== PREFIX && !path.startsWith(`${PREFIX}/`)) return;
   // The gateway checks its own callers, before anything else.
   if (isMarketplaceGatewayRoute(req.method, path)) return handleMarketplaceGatewayRoutes(ctx);
+  // The seller's actions on an offering: pause, resume, withdraw, publish and check (marketplace-seller-actions.ts).
+  if (await handleMarketplaceSellerActions(ctx)) return;
   // The seller's reads check what each needs themselves: what selling needs and the wallets answer with both off.
   if (await handleMarketplaceSellerReads(ctx)) return;
   const selling = path === `${PREFIX}/seller` || path.startsWith(`${PREFIX}/seller/`);
