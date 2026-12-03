@@ -5,11 +5,12 @@
 // plan is paid from; the access this node gives and asked for; an account a
 // browser wallet adds it to; and a statement per epoch.
 import React from 'react';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PlansView } from '../src/ui/marketplace/views/PlansView.js';
 import { useSubpages } from '../src/ui/marketplace/subpages.js';
 import { useMarketplaceDraftStore } from '../src/ui/marketplace/draftStore.js';
 import { FIXTURE_IDS } from '../src/ui/marketplace/api/fixtures.js';
+import { fixtureFetch } from '../src/ui/marketplace/api/fixture-node.js';
 import { MISSING_COPY, byTestId, click, flush, render, type, unmountAll, useNode, waitForText } from './helpers/marketplace-render.js';
 import { editedNode, waitUntil, type Json } from './helpers/marketplace-nodes.js';
 
@@ -240,6 +241,17 @@ describe('marketplace Plans › Funding', () => {
 
 describe('marketplace Plans › History', () => {
   afterEach(async () => { await unmountAll(); useSubpages.setState({ plans: 'epoch' }); });
+
+  it('says plainly when the node keeps no statements yet, and still shows the reconciliation', async () => {
+    const node = fixtureFetch('active');
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => (String(input) === '/api/marketplace/statements'
+      ? Promise.resolve(new Response(JSON.stringify({ error: 'Not found' }), { status: 404 }))
+      : node(input, init)));
+    useSubpages.setState({ plans: 'history' });
+    const c = await render(plans());
+    await waitForText(c, 'This node does not keep statements yet: that needs a newer node.');
+    expect(byTestId(c, 'mkt-history')?.querySelector('[data-testid="mkt-error-card"]')).toBeNull();
+  });
 
   it('gives a statement per epoch: paid, landed and counted, unused, by service, with an export', async () => {
     useNode('active');

@@ -7,6 +7,7 @@ import React, { useState } from 'react';
 import { Badge } from '../../../components/ds/Badge.js';
 import { copy } from '../../copy.generated.js';
 import { pendingApi } from '../../api/pending-client.js';
+import { isMarketplaceAbsent } from '../../api/client.js';
 import type { Statement } from '../../api/pending-types.js';
 import type { CatalogAnswer } from '../../api/types.js';
 import { fmtHex, fmtTrac } from '../../amounts.js';
@@ -34,7 +35,9 @@ export function HistoryPanel({ catalog }: { catalog: CatalogAnswer }): React.Rea
           {list.length > 0 && <button type="button" className="ds-btn" data-testid="mkt-history-export" data-copy="ctl.export" onClick={exportAll}>{copy('ctl.export')}</button>}
         </div>
         <p className="mkt-muted mkt-xs" data-copy="history.intro">{copy('history.intro')}</p>
-        {st.err && !st.data ? <ErrorCard err={st.err} onRetry={st.reload} /> : null}
+        {/* A node without statements says so plainly; the reconciliation below still answers. */}
+        {st.err && !st.data && isMarketplaceAbsent(st.err) ? <div className="mkt-muted mkt-sm" data-testid="mkt-history-absent" data-copy="history.absent">{copy('history.absent')}</div> : null}
+        {st.err && !st.data && !isMarketplaceAbsent(st.err) ? <ErrorCard err={st.err} onRetry={st.reload} /> : null}
         {!st.data && !st.err && <div className="mkt-muted" data-copy="state.loading">{copy('state.loading')}</div>}
         {st.data && list.length === 0 && <div className="mkt-muted mkt-sm" data-copy="history.none">{copy('history.none')}</div>}
         {list.map((x) => (

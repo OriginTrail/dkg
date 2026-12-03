@@ -873,6 +873,7 @@ export const COPY = {
   "history.title": "Statements",
   "history.intro": "One statement per epoch, from this node's receipts and the chain: what the plan paid into the pool, what landed and counted, and what stayed unused.",
   "history.none": "No epoch funded yet.",
+  "history.absent": "This node does not keep statements yet: that needs a newer node. The reconciliation below covers this epoch and the last.",
   "history.epoch": "Epoch {n}",
   "history.final": "Final",
   "history.open": "So far",
