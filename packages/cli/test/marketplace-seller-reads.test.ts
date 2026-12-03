@@ -147,13 +147,15 @@ describe('what selling needs', () => {
 });
 
 describe("the seller's services and landing", () => {
-  it('need selling on', async () => {
-    for (const path of ['/api/marketplace/seller/offerings', '/api/marketplace/seller/landing']) {
-      expect(await api('GET', path)).toEqual({
-        status: 503,
-        body: { error: 'Selling is off on this node: it needs marketplace.seller.enabled and a chain with the marketplace contracts', code: 'MarketplaceOff', retryable: true },
-      });
-    }
+  it('answer with selling off: no services, and landing refused', async () => {
+    const { epoch } = await chain!.getEpochTimes();
+    expect(await api('GET', '/api/marketplace/seller/offerings', agentToken)).toEqual({ status: 200, body: { epoch, services: [] } });
+    expect(await api('GET', '/api/marketplace/seller/landing')).toEqual({
+      status: 503,
+      body: { error: 'Selling is off on this node: it needs marketplace.seller.enabled and a chain with the marketplace contracts', code: 'MarketplaceOff', retryable: true },
+    });
+    chain = null;
+    expect(await api('GET', '/api/marketplace/seller/offerings')).toMatchObject({ status: 503, body: { code: 'MarketplaceOff' } });
   });
 
   it("list the services, with the other sellers' prices while buying is on", async () => {
