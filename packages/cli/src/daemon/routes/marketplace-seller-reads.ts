@@ -4,9 +4,10 @@
 // (GET /seller/readiness), the services the node sells (GET /seller/offerings),
 // landing (GET /seller/landing), and every wallet of the node with its roles
 // (GET /wallets). `handleMarketplaceRoutes` asks this module before its on/off
-// check, so each read checks what it needs itself: what selling needs and the
-// wallets answer while buying and selling are off, from the node's chain; the
-// services and landing need selling on. Landing and the wallets show the
+// check, so each read checks what it needs itself: what selling needs, the
+// services and the wallets answer while buying and selling are off, from the
+// node's chain, with no services while selling is off; landing needs selling
+// on. Landing and the wallets show the
 // node's money, so they take the node-admin token, as the access keys and
 // their calls do; the others take any valid token. `packages/marketplace`
 // builds each answer (seller-reads.ts). A refusal is
@@ -131,7 +132,10 @@ const readiness: SellerRead = (ctx) => readinessView({
   peerId: ctx.agent.peerId,
 });
 
-const offerings: SellerRead = (ctx) => sellerServicesView(sellerOf(ctx), ctx.marketplaceGateway);
+// With selling off, the node sells no service yet: none is listed.
+const offerings: SellerRead = async (ctx) => (ctx.marketplaceSeller
+  ? sellerServicesView(ctx.marketplaceSeller, ctx.marketplaceGateway)
+  : { epoch: (await chainOf(ctx).getEpochTimes()).epoch, services: [] });
 
 /** How long before an epoch ends the seller stops taking new calls, as the settings it started with say. */
 function stopServingSecondsOf(marketplace: unknown): number {
