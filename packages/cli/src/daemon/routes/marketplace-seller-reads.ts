@@ -16,12 +16,14 @@
 import type { ServerResponse } from 'node:http';
 import { isHubBindingNotFoundError, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
 import {
+  DEFAULT_STOP_SERVING_SECONDS,
   PlanError,
   landingPageView,
   readinessView,
   refusalOf,
   sellerServicesView,
   walletsView,
+  type LandingPageInput,
   type MarketplaceConfig,
   type Seller,
 } from '@origintrail-official/dkg-marketplace';
@@ -137,6 +139,17 @@ export function explorerOf(ctx: RequestContext): string | null {
   return ctx.config.blockExplorerUrl ?? deriveBlockExplorerUrl(resolveChainConfig(ctx.config, ctx.network)?.chainId) ?? null;
 }
 
+/** How long before an epoch ends the seller stops taking new calls, as the settings it started with say. */
+function stopServingSecondsOf(marketplace: unknown): number {
+  const seconds = (marketplace as MarketplaceConfig | undefined)?.seller?.stopServingSeconds;
+  return typeof seconds === 'number' ? seconds : DEFAULT_STOP_SERVING_SECONDS;
+}
+
+/** What the landing page shows beside the seller: the chain's explorer, and when new calls stop, as the seller runs. */
+export function landingInputOf(ctx: RequestContext): LandingPageInput {
+  return { explorer: explorerOf(ctx), stopServingSeconds: stopServingSecondsOf(runningMarketplaceBlock(ctx.config)) };
+}
+
 // The services and landing carry the settings saved for them since the node started, which it applies once it restarts.
 const offerings: SellerRead = async (ctx) => {
   const answer = await sellerServicesView(sellerOf(ctx), ctx.marketplaceGateway);
@@ -145,7 +158,7 @@ const offerings: SellerRead = async (ctx) => {
 
 const landing: SellerRead = async (ctx) => {
   adminOnly(ctx);
-  return withPendingLanding(ctx.config, await landingPageView(sellerOf(ctx), explorerOf(ctx)));
+  return withPendingLanding(ctx.config, await landingPageView(sellerOf(ctx), landingInputOf(ctx)));
 };
 
 const wallets: SellerRead = async (ctx) => {

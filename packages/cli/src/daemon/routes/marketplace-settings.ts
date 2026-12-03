@@ -29,7 +29,7 @@ import {
 import { readBody, SMALL_BODY_BYTES } from '../http-utils.js';
 import { marketplaceRestartNeeded, saveMarketplaceBlock, withPendingLanding, withPendingService } from '../marketplace-saved-config.js';
 import type { RequestContext } from './context.js';
-import { SellerRouteRefusal, adminOnly, answerSellerRoute, explorerOf, sellerOf } from './marketplace-seller-reads.js';
+import { SellerRouteRefusal, adminOnly, answerSellerRoute, landingInputOf, sellerOf } from './marketplace-seller-reads.js';
 import { marketplaceStatusAnswer } from './marketplace-status.js';
 
 const PREFIX = '/api/marketplace';
@@ -83,7 +83,7 @@ async function landingSettings(ctx: RequestContext) {
     checkMarketplaceSettings(next, walletsOf(ctx));
     return next;
   });
-  return { ...withPendingLanding(ctx.config, await landingPageView(seller, explorerOf(ctx))), restartNeeded: marketplaceRestartNeeded(ctx.config) };
+  return { ...withPendingLanding(ctx.config, await landingPageView(seller, landingInputOf(ctx))), restartNeeded: marketplaceRestartNeeded(ctx.config) };
 }
 
 /** Answer the request when it is a settings write: `true` once answered, `false` for any other request. */

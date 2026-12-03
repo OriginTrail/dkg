@@ -191,7 +191,7 @@ export class Seller {
   readonly offers: OfferJob | undefined;
   /** What the last tick's landing did. */
   lastLanding: LandingReport | undefined;
-  private readonly landing: LandingSettings;
+  readonly landing: LandingSettings;
   private readonly lock = new KeyedLock();
   private prices: Record<string, Record<string, string>> = {};
   private identityId = 0n;
@@ -256,11 +256,6 @@ export class Seller {
   /** The node's operational wallets. */
   get wallets(): readonly string[] {
     return this.deps.wallets ?? [this.deps.signer];
-  }
-
-  /** The settings it runs with, as it was made: its landing loop's, and how long before an epoch ends new calls stop. */
-  get settings(): { landing: LandingSettings; stopServingSeconds: number } {
-    return { landing: this.landing, stopServingSeconds: this.deps.stopServingSeconds };
   }
 
   /** Whether a service's backend answered its last call: `up` until one fails. */

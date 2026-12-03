@@ -182,6 +182,9 @@ describe("the seller's services and landing", () => {
     // The explorer the node config names, or the one its chain id has.
     config = { nodeRole: 'core', blockExplorerUrl: 'https://explorer.example' };
     expect((await api('GET', '/api/marketplace/seller/landing')).body).toMatchObject({ explorer: 'https://explorer.example', settings: { stopServingSeconds: 180 } });
+    // When new calls stop, as the settings the seller started with say.
+    config = { nodeRole: 'core', marketplace: { seller: { enabled: true, stopServingSeconds: 240 } } };
+    expect((await api('GET', '/api/marketplace/seller/landing')).body.settings).toEqual({ landingIntervalMinutes: 120, nearLimitShare: 0.5, stopServingSeconds: 240 });
     config = { nodeRole: 'core', chain: { type: 'evm', rpcUrl: 'http://127.0.0.1:8545', hubAddress: OTHER, chainId: 'base:84532' } };
     expect((await api('GET', '/api/marketplace/seller/landing')).body.explorer).toBe('https://sepolia.basescan.org');
     config = { nodeRole: 'core' };
