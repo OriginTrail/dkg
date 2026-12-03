@@ -109,6 +109,8 @@ export interface SellerServiceConfig {
    * llama.cpp, whose server takes tools only when it runs with a tool-calling chat template.
    */
   tools?: boolean;
+  /** For a service added from an epoch on: its offer is first published in that epoch, never before. */
+  listFromEpoch?: number;
   backend: ConnectorSettings;
 }
 
@@ -199,7 +201,11 @@ export function resolveSellerConfig(config: MarketplaceConfig | undefined): Reso
     if (b.apiKeyEnv !== undefined && !/^[A-Z_][A-Z0-9_]*$/.test(b.apiKeyEnv)) {
       throw new Error(`${at}.backend.apiKeyEnv must name an environment variable`);
     }
+    if (b.apiKeyFile !== undefined && (typeof b.apiKeyFile !== 'string' || b.apiKeyFile === '' || b.apiKeyEnv !== undefined)) {
+      throw new Error(`${at}.backend.apiKeyFile must name a file, and the backend's key comes from it or from apiKeyEnv, not both`);
+    }
     if (s.tools !== undefined && typeof s.tools !== 'boolean') throw new Error(`${at}.tools must be true or false`);
+    if (s.listFromEpoch !== undefined && (!Number.isSafeInteger(s.listFromEpoch) || s.listFromEpoch < 1)) throw new Error(`${at}.listFromEpoch must be an epoch`);
     if (b.maxTokensField !== undefined && !MAX_TOKENS_FIELDS.includes(b.maxTokensField)) {
       throw new Error(`${at}.backend.maxTokensField must be max_tokens or max_completion_tokens`);
     }
@@ -217,6 +223,7 @@ export function resolveSellerConfig(config: MarketplaceConfig | undefined): Reso
       provenance: s.provenance ?? (b.kind === 'llamacpp' ? 'weights-pinned' : 'upstream-claimed'),
       tools: s.tools ?? b.kind === 'openai',
       ...(s.tokenizerBundle ? { tokenizerBundle: s.tokenizerBundle } : {}),
+      ...(s.listFromEpoch !== undefined ? { listFromEpoch: s.listFromEpoch } : {}),
       backend: b,
     };
   });

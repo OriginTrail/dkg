@@ -288,6 +288,8 @@ export class OfferJob {
       }
       const failure = this.failures.get(serviceId);
       if (failure && times.now < failure.retryAt) continue;
+      // A service added from an epoch on (its settings' `listFromEpoch`) is first published in that epoch, never before.
+      if (service !== undefined && !this.records[serviceId] && ((service as { listFromEpoch?: number }).listFromEpoch ?? 0) > times.epoch) continue;
       try {
         await this.keep(serviceId, service, { identityId: gate.identityId, domain: gate.domain }, times);
         this.failures.delete(serviceId);

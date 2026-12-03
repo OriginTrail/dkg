@@ -22,6 +22,7 @@
  * words for why in the error and the seller's log, cut short, the key never,
  * and the error carries the HTTP status it answered (`UpstreamError.status`).
  */
+import { readFile } from 'node:fs/promises';
 import { WireError, answerFromWire, type Answer, type FinishReason, type InferenceBody } from './wire.js';
 
 /**
@@ -56,6 +57,8 @@ export interface ConnectorSettings {
   model: string;
   /** The environment variable that holds the upstream's key, if it needs one. */
   apiKeyEnv?: string;
+  /** Or the file that holds it, which only the node's user reads: where a key pasted on the node's pages is kept. */
+  apiKeyFile?: string;
   timeoutMs?: number;
   /** The field the output limit goes in. By default `max_completion_tokens` for api.openai.com, `max_tokens` elsewhere. */
   maxTokensField?: MaxTokensField;
@@ -131,19 +134,39 @@ function withoutTrailingSlashes(url: string): string {
   return url.slice(0, end);
 }
 
-export function connectorOf(settings: ConnectorSettings): Connector {
+/**
+ * A backend's connector. `options.apiKey` is a key given for this connector alone, as a test call's pasted key is:
+ * kept nowhere else, and taken before the settings' file or environment variable.
+ */
+export function connectorOf(settings: ConnectorSettings, options: { apiKey?: string } = {}): Connector {
   const base = new URL(settings.baseUrl);
   if (settings.kind === 'llamacpp' && !LOOPBACK.has(base.hostname)) {
     throw new Error(`a llama.cpp backend is served on loopback only, not ${base.hostname}`);
   }
   const endpoint = `${withoutTrailingSlashes(settings.baseUrl)}/chat/completions`;
   const shape = requestShapeOf(settings);
+  /** The upstream's key: the one given, the file's, or the environment variable's, read at each call; refused when the settings name one that is missing. */
+  const keyOf = async (): Promise<string | undefined> => {
+    if (options.apiKey !== undefined) return options.apiKey;
+    if (settings.apiKeyFile) {
+      let key = '';
+      try {
+        key = (await readFile(settings.apiKeyFile, 'utf8')).trim();
+      } catch {
+        // Refused below, without the file's name or contents.
+      }
+      if (!key) throw new UpstreamError("the backend's key file cannot be read");
+      return key;
+    }
+    const key = settings.apiKeyEnv ? process.env[settings.apiKeyEnv] : undefined;
+    if (settings.apiKeyEnv && !key) throw new UpstreamError(`${settings.apiKeyEnv} is not set`);
+    return key;
+  };
   return {
     kind: settings.kind,
     host: base.host,
     async complete({ messages, maxTokens, tools, tool_choice, parallel_tool_calls }) {
-      const key = settings.apiKeyEnv ? process.env[settings.apiKeyEnv] : undefined;
-      if (settings.apiKeyEnv && !key) throw new UpstreamError(`${settings.apiKeyEnv} is not set`);
+      const key = await keyOf();
       let res: Response;
       try {
         res = await fetch(endpoint, {

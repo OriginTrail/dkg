@@ -19,6 +19,7 @@ export * from './status.js';
 export * from './wire.js';
 export * from './journal.js';
 export * from './connector.js';
+export * from './service-setup.js';
 export * from './offers.js';
 export * from './offer-job.js';
 export * from './ledger.js';
