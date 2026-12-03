@@ -1,3 +1,4 @@
+import { paddedInventoryRows } from '../../../scripts/testing/swm-inventory-capacity.js';
 import { InventoryV1OpenError } from '../src/rfc64/inventory-v1/open-error.js';
 import { DatabaseSync } from 'node:sqlite';
 import { planRfc64InventoryRollbackV1, prepareRfc64InventoryForRollbackV1 } from '../src/rfc64/inventory-v1/rollback.js';
@@ -11,6 +12,7 @@ import { ethers } from 'ethers';
 
 import {
   SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1,
+  MAX_LOCAL_SWM_AUTHOR_INVENTORY_BYTES,
   LOCAL_SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V2,
   assertLocalSwmInventoryBinding,
   computeSwmAuthorInventoryHeadObjectDigestV1,
@@ -124,6 +126,26 @@ describe('RFC-64 SWM author inventory producer', () => {
     expect(replay.snapshot.head.objectDigest).toBe(second.snapshot.head.objectDigest);
     expect(sign).toHaveBeenCalledTimes(1);
   }, 120000);
+
+  it('retains the signed predecessor when an individually valid batch exceeds the local capacity after merge', async () => {
+    const writer = await createInventory();
+    const signer = vi.fn((digest: `0x${string}`) => wallet.signMessage(digest));
+    const before = await mergeRfc64SwmAuthorInventoryRowsV1(writer, exactMergeInput([ROW_A], signer));
+    const incoming = paddedInventoryRows(ROW_A, MAX_LOCAL_SWM_AUTHOR_INVENTORY_BYTES - 1);
+    await expect(mergeRfc64SwmAuthorInventoryRowsV1(writer, exactMergeInput(incoming, signer)))
+      .rejects.toMatchObject({
+        code: 'swm-inventory-producer-input',
+        cause: { code: 'swm-inventory-too-large' },
+      });
+    expect(signer).toHaveBeenCalledTimes(1);
+    writer.close();
+    const reopened = await openInventoryV1(directories[0]!);
+    foundations.push(reopened);
+    const persisted = reopened.readSwmAuthorInventorySnapshotV1(SCOPE_DIGEST, AUTHOR)!;
+    expect(persisted).toEqual(before.snapshot);
+    assertLocalSwmInventoryBinding(persisted);
+    await verifyControlEnvelopeIssuerSignatureV1(persisted.head);
+  }, 120_000);
 
   it('initializes a multi-row inventory with one signature and replays idempotently', async () => {
     const inventory = await createInventory();

@@ -1,7 +1,12 @@
+import { createHash } from 'node:crypto';
+import { paddedInventoryRows } from '../../../scripts/testing/swm-inventory-capacity.js';
 import { describe, expect, expectTypeOf, it, vi } from 'vitest';
 
 import {
   MAX_SWM_AUTHOR_INVENTORY_ROWS_V1,
+  MAX_LOCAL_SWM_AUTHOR_INVENTORY_BYTES,
+  SWM_AUTHOR_INVENTORY_ROWS_DIGEST_DOMAIN_V1,
+  detachSwmAuthorInventoryRowsV1,
   LOCAL_SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V2,
   localSwmInventoryCommitment,
   snapshotLocalSwmInventoryRows,
@@ -119,6 +124,38 @@ describe('SWM author inventory v1', () => {
     expect(() => assertLocalSwmInventoryBinding({ head, rows })).not.toThrow();
   });
 
+  it('matches independent canonical bytes and SHA-256 across several streaming batches', () => {
+    const input = Array.from({ length: 800 }, (_, index) => ({
+      ...ROW_A, assertionCoordinate: `draft-${index}`, shareOperationId: `share-é-${index}`,
+      kaUal: `did:dkg:otp:20430/${AUTHOR}/${index + 1}`,
+    })) as SwmAuthorInventoryRowV1[];
+    const canonical = Buffer.from(JSON.stringify(input, Object.keys(ROW_A).sort()));
+    expect(canonical.byteLength).toBeGreaterThan(3 * 64 * 1024);
+    const independent = '0x' + createHash('sha256')
+      .update(SWM_AUTHOR_INVENTORY_ROWS_DIGEST_DOMAIN_V1).update(canonical).digest('hex');
+    expect(computeSwmAuthorInventoryRowsDigestV1(input)).toBe(independent);
+    for (const snapshot of [snapshotLocalSwmInventoryRows(input), snapshotSwmAuthorInventoryRowsV1(input)]) {
+      expect(localSwmInventoryCommitment(snapshot).digest).toBe(independent);
+      expect(computeSwmAuthorInventoryRowsDigestV1(snapshot)).toBe(independent);
+      expect(Buffer.from(canonicalizeSwmAuthorInventoryRowsBytesV1(snapshot)).equals(canonical)).toBe(true);
+    }
+  });
+
+  it('accepts exactly 64 MiB and refuses a single additional byte', () => {
+    const input = paddedInventoryRows(ROW_A, MAX_LOCAL_SWM_AUTHOR_INVENTORY_BYTES);
+    expect(input.length).toBeLessThan(MAX_SWM_AUTHOR_INVENTORY_ROWS_V1);
+    expect(input.reduce((size, row) => size + Buffer.byteLength(JSON.stringify(row)) + 1, 1))
+      .toBe(MAX_LOCAL_SWM_AUTHOR_INVENTORY_BYTES);
+    const rows = snapshotLocalSwmInventoryRows(input);
+    expect(localSwmInventoryCommitment(rows).objectType).toBe(LOCAL_SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V2);
+    for (const wire of [snapshotSwmAuthorInventoryRowsV1, detachSwmAuthorInventoryRowsV1, computeSwmAuthorInventoryRowsDigestV1]) {
+      expect(() => wire(rows)).toThrow(/v1 byte limit/);
+    }
+    const longer = { ...rows.at(-1)!, shareOperationId: (rows.at(-1)!.shareOperationId + 's') as SwmAuthorInventoryShareOperationIdV1 };
+    expect(() => snapshotLocalSwmInventoryRows([...rows.slice(0, -1), longer]))
+      .toThrow(expect.objectContaining({ code: 'swm-inventory-too-large' }));
+  }, 120_000);
+
   it('binds every row past the wire limit and keeps the larger signed head distinct from v1', () => {
     const rows = snapshotLocalSwmInventoryRows(Array.from({ length: 21000 }, (_, index) => ({
       ...ROW_A, kaUal: `did:dkg:otp:20430/${AUTHOR}/${index + 1}`,
@@ -138,9 +175,18 @@ describe('SWM author inventory v1', () => {
     expect(() => assertLocalSwmInventoryBinding({ head: parsed, rows })).not.toThrow();
     expect(() => parseCanonicalSignedSwmAuthorInventoryHeadEnvelopeV1(encodeSignedLocalSwmInventoryHead(head))).toThrow();
     expect(() => canonicalizeSwmAuthorInventoryRowsBytesV1(rows)).toThrow(/byte limit/);
-    expect(() => assertLocalSwmInventoryBinding({ head: parsed, rows: [
-      ...rows.slice(0, -1), { ...rows.at(-1)!, shareOperationId: 'changed-final-operation' as SwmAuthorInventoryShareOperationIdV1 },
-    ] })).toThrow(/rowsDigest/);
+    // Find the first row whose complete UTF-8 encoding crosses the first 64 KiB chunk.
+    let bytes = 1;
+    const boundary = rows.findIndex((row, index) => {
+      bytes += Buffer.byteLength(JSON.stringify(row)) + (index === 0 ? 0 : 1);
+      return bytes > 64 * 1024;
+    });
+    expect(boundary).toBeGreaterThan(1);
+    for (const index of [0, boundary - 1, boundary, rows.length - 1]) {
+      const changed = [...rows];
+      changed[index] = { ...rows[index]!, shareOperationId: 'changed-operation' as SwmAuthorInventoryShareOperationIdV1 };
+      expect(() => assertLocalSwmInventoryBinding({ head: parsed, rows: changed })).toThrow(/rowsDigest/);
+    }
   }, 60000);
 
   it('rechecks every head binding when reusing owned rows', () => {
