@@ -83,8 +83,10 @@ export interface BackendStatus {
   host: string;
   /** When its state was last read: its last buyer's call, or the node's start before any. */
   checkedAt: number;
-  /** When it last answered a buyer's call since the node started; `null` before it has. */
+  /** When it last answered a buyer's call or a check since the node started; `null` before it has. */
   lastAnsweredAt: number | null;
+  /** Why its last call or check failed, in the backend's or the node's words; absent while the last answered. */
+  problem?: string;
 }
 
 /** Another seller's price for the same service this epoch. */
@@ -105,7 +107,7 @@ export interface OfferingDetail {
   unit: 'token' | 'call';
   /** Its offer in the catalog; `null` while the node runs without the job that publishes offers. */
   listing: Listing | null;
-  /** The node cannot pause a service yet. */
+  /** Paused or withdrawn by the operator: it serves no new calls (seller-actions.ts). */
   paused: boolean;
   backend: BackendStatus;
   /** Whether it takes tool calls now: its settings say so, and its backend has not refused them since the node started. */
@@ -363,12 +365,13 @@ async function offeringDetail(
     target: service.model,
     unit: 'token',
     listing: seller.offers ? seller.offers.listingOf(id, epoch) : null,
-    paused: false,
+    paused: seller.offers?.states.serves(id) === false,
     backend: {
       state: backend.state,
       host: service.connector.host ?? '',
       checkedAt: secondsOf(backend.checkedAt),
       lastAnsweredAt: backend.lastAnsweredAt === null ? null : secondsOf(backend.lastAnsweredAt),
+      ...(backend.problem ? { problem: backend.problem } : {}),
     },
     tools: backend.takesTools,
     provenance: service.provenance,
