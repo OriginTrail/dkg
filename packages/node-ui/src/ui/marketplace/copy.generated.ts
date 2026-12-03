@@ -433,7 +433,7 @@ export const COPY = {
   "start.now.title": "Also add it to epoch {running} now",
   "start.now.body": "Pays {cost} TRAC from {source} for the {left} left. It is not refunded.",
   "start.now.amount": "{cost} TRAC",
-  "err.simulated": "This build only simulates this action, so nothing was sent to the node",
+  "err.newer": "This change needs a newer node, so nothing was sent to it",
   "err.plan.running": "A plan change can't start in the running epoch: it starts with the next one",
   "ov.buying": "Buying",
   "ov.buying.none": "Not buying yet",

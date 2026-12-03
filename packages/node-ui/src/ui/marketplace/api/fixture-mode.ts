@@ -1,8 +1,8 @@
 // Whether these pages run on the fixture node (fixture-node/vite.config.ts),
-// which answers every request from sample data. This build of the
-// marketplace pages only simulates what would spend, sign, publish or
-// change the node's settings: such a request is sent only to the fixture
-// node, and refused here, before anything is sent, on any other node.
+// which answers every request from sample data and takes every write. On a
+// node, the client sends what the node takes today (client.ts): reads, dry
+// runs, writes to the routes it has and the gateway's calls; a write to a
+// route it does not have yet waits for the PR that adds that route.
 
 declare global {
   interface Window {
@@ -23,9 +23,6 @@ export function onFixtureNode(): boolean {
 export function onlyReads(method: string, path: string): boolean {
   return method.toUpperCase() === 'GET' || (path.split('?')[0] ?? '').endsWith('/preview');
 }
-
-/** The error code of a write this build refused to send. */
-export const SIMULATED_ONLY = 'SimulatedOnly';
 
 /** The browser wallet the fixture node lets a page connect, which owns a sample account. Never a real wallet. */
 export const SAMPLE_OWNER = `0x${'c7'.repeat(20)}`;

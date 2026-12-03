@@ -4,11 +4,12 @@
 // else. The gateway refuses a node or agent token, so this module never puts
 // one on a gateway call.
 import { authHeaders } from '../../http.js';
-import { SIMULATED_ONLY, onFixtureNode, onlyReads } from './fixture-mode.js';
+import { onFixtureNode, onlyReads } from './fixture-mode.js';
+import { matchPending } from './pending-routes.js';
 import type {
   AccountsAnswer, ActivityAnswer, BuyerLimits, CatalogAnswer, ChatCompletion, Consent, Contracts, FundedAnswer,
   Funding, FundingRequest, GatewayModels, GatewayRefusalBody, Key, KeyRequest, KeysAnswer, LandNowAnswer, MadeKey,
-  KeyAgent, NextPriceRequest, Offering, Plan, PlanRequest, Preview, ReconciliationAnswer, SellerStatus, ServiceDetail, ServiceRequest,
+  KeyAgent, NextPriceRequest, Offering, Plan, Preview, ReconciliationAnswer, SellerStatus, ServiceDetail, ServiceRequest,
   Storefront, SubscriptionsAnswer, TopUpAnswer, TopUpRequest, Tx,
 } from './types.js';
 import type { CallRunAnswer, CallRunRequest } from './pending-types.js';
@@ -119,10 +120,22 @@ async function answerOf<T>(res: Response, { nodeRoute = false }: { nodeRoute?: b
   return body as T;
 }
 
-/** A write this build only simulates: refused before anything is sent, unless the pages run on the fixture node. */
-function simulatedOnly(method: string, path: string): MarketplaceError | null {
-  if (onlyReads(method, path) || onFixtureNode()) return null;
-  return new MarketplaceError({ status: 0, code: SIMULATED_ONLY, message: `${method} ${path} is only simulated in this build`, retryable: false });
+/** The code of a write to a route the node does not have yet, refused before it is sent. */
+export const NEEDS_NEWER_NODE = 'NeedsNewerNode';
+
+/**
+ * A request these pages do not send. `PUT /plan`, never: a node that takes it can pay for the running epoch, and the
+ * pages save a plan from the next epoch through `POST /plan/changes`. And, away from the fixture node, a write to a
+ * route the node does not have yet (pending-routes.ts), until the PR that adds the route takes it off that list. Reads,
+ * dry runs and the writes to the routes the node has are sent, as are the gateway's calls.
+ */
+function notSent(method: string, path: string): MarketplaceError | null {
+  const route = path.split('?')[0] ?? path;
+  if (method === 'PUT' && route === '/plan') {
+    return new MarketplaceError({ status: 0, code: 'PlanStartsInRunningEpoch', message: 'PUT /plan is never sent: a plan is saved from the next epoch', retryable: false });
+  }
+  if (onlyReads(method, path) || onFixtureNode() || !matchPending(method, route)) return null;
+  return new MarketplaceError({ status: 0, code: NEEDS_NEWER_NODE, message: `${method} ${route} needs a newer node`, retryable: false });
 }
 
 /** One request to the node's marketplace routes, with this page's token. The pending client (pending-client.ts) sends through it too. */
@@ -131,7 +144,7 @@ export async function nodeCall<T>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', pat
 }
 
 async function call<T>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, body?: unknown): Promise<T> {
-  const refused = simulatedOnly(method, path);
+  const refused = notSent(method, path);
   if (refused) throw refused;
   const headers: Record<string, string> = { ...authHeaders() };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
@@ -173,7 +186,6 @@ export const marketplaceApi = {
       throw err;
     }
   },
-  savePlan: (plan: PlanRequest) => call<Plan>('PUT', '/plan', plan),
   funding: () => call<Funding>('GET', '/funding'),
   accounts: () => call<AccountsAnswer>('GET', '/accounts'),
   contracts: () => call<Contracts>('GET', '/accounts/contracts'),
@@ -221,9 +233,6 @@ export interface ChatRequest {
 async function gatewayCall<T>(method: 'GET' | 'POST', path: string, secret: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   // Only an access key goes to the gateway: never the node's token, which it would refuse.
   if (!ACCESS_KEY_RE.test(secret)) throw new MarketplaceError({ status: 0, code: 'missing_key', message: 'an access key is needed', retryable: false });
-  // A call spends a budget: only the fixture node takes one from this build.
-  const refused = simulatedOnly(method, path);
-  if (refused) throw refused;
   const headers: Record<string, string> = { Authorization: `Bearer ${secret}` };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   let res: Response;

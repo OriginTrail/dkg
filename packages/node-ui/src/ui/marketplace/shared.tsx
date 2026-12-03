@@ -83,7 +83,7 @@ export function MarketplacePage({ page, state, clock, children }: { page: keyof 
 /** A refusal's code → its plain words. The codes are the node's, so any string; the words are the table's. */
 const CODE_COPY: Record<string, CopyKey> = {
   MarketplaceOff: 'err.off',
-  SimulatedOnly: 'err.simulated',
+  NeedsNewerNode: 'err.newer',
   PlanStartsInRunningEpoch: 'err.plan.running',
   // A single route the node lacks; a surface whose loads all meet it shows the absent state instead.
   MarketplaceAbsent: 'err.notfound',
