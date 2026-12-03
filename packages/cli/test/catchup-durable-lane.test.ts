@@ -1,0 +1,103 @@
+// Who carries a catch-up job's durable (VM) plane: the agent's legacy durable
+// lane, or the graph's RFC-64 catalog receiver (`catchup-durable-lane.ts`).
+// The bridge and worker wiring is covered end to end by the catch-up
+// readiness suites; these pin the decisions themselves.
+import { describe, expect, it, vi } from 'vitest';
+import {
+  CatchupDurableRequests,
+  catalogOwnsDurablePlane,
+  legacyDurableSyncAllowed,
+} from '../src/catchup-durable-lane.js';
+
+const refused = { kind: 'catchup-plane-not-attempted', reason: 'catalog-authoritative' } as const;
+
+describe('catalogOwnsDurablePlane', () => {
+  it('says the catalog owns the VM only while its authority governs the graph and the legacy lane is refused', async () => {
+    // The agent refuses the legacy lane for the first two graphs. Only the
+    // first one's catalog governs its transport: the second's authority is
+    // still resolving (a first subscribe), so nothing delivers its VM yet. The
+    // third is a catalog graph that still allows the legacy lane.
+    const transportActive = new Map([['cg-catalog', true], ['cg-resolving', false], ['cg-compatible', true]]);
+    const transport = vi.fn((id: string) => transportActive.get(id) === true);
+    const admission = vi.fn(async (id: string) => id === 'cg-compatible');
+    const agent = {
+      isRfc64CatalogTransportAuthorityActiveV1: transport,
+      canUseLegacyDurableSyncForContextGraphV1: admission,
+    };
+
+    expect(await catalogOwnsDurablePlane(agent, 'cg-catalog')).toBe(true);
+    expect(await catalogOwnsDurablePlane(agent, 'cg-resolving')).toBe(false);
+    expect(await catalogOwnsDurablePlane(agent, 'cg-compatible')).toBe(false);
+    expect(transport.mock.calls).toEqual([['cg-catalog'], ['cg-resolving'], ['cg-compatible']]);
+    // An inactive catalog settles it without asking about the legacy lane.
+    expect(admission.mock.calls).toEqual([['cg-catalog'], ['cg-compatible']]);
+  });
+
+  it('keeps the VM plane required on an agent that cannot say whether the catalog governs the graph', async () => {
+    const agent = { canUseLegacyDurableSyncForContextGraphV1: async () => false };
+
+    expect(await catalogOwnsDurablePlane(agent, 'cg-catalog')).toBe(false);
+  });
+
+  it('decides the legacy lane the way the host bridge does for its sync calls', async () => {
+    // An older agent without the canonical decision: its receiver authority
+    // decides, and an approved private member keeps the legacy member lane.
+    const privateMember = vi.fn(async (id: string) => id === 'cg-private-member');
+    const agent = {
+      isRfc64CatalogTransportAuthorityActiveV1: () => true,
+      resolveRfc64CatalogReceiverAuthorityV1: (id: string) => ({ legacySyncAllowed: id === 'cg-legacy' }),
+      rfc64PrivateRootSwmOnLegacyLaneV1: privateMember,
+    };
+
+    expect(await legacyDurableSyncAllowed(agent, 'cg-legacy')).toBe(true);
+    expect(await legacyDurableSyncAllowed(agent, 'cg-private-member')).toBe(true);
+    expect(await legacyDurableSyncAllowed(agent, 'cg-catalog')).toBe(false);
+    expect(await catalogOwnsDurablePlane(agent, 'cg-catalog')).toBe(true);
+    expect(await catalogOwnsDurablePlane(agent, 'cg-private-member')).toBe(false);
+  });
+});
+
+describe('CatchupDurableRequests', () => {
+  it('passes a refusal through and gives a peer result its private-only count', () => {
+    const requests = new CatchupDurableRequests();
+
+    expect(requests.record(refused)).toBe(refused);
+    expect(requests.record({ insertedTriples: 2 })).toEqual({ insertedTriples: 2, verifiedPrivateOnlyResponses: 0 });
+    expect(requests.record({ insertedTriples: 1, verifiedPrivateOnlyResponses: 3 }))
+      .toEqual({ insertedTriples: 1, verifiedPrivateOnlyResponses: 3 });
+  });
+
+  it('reports the plane as the catalog\'s only after refusals alone, and asks once', async () => {
+    const requests = new CatchupDurableRequests();
+    requests.record(refused);
+    requests.record(refused);
+    const catalogOwns = vi.fn(async () => true);
+
+    expect(await requests.report(catalogOwns)).toEqual({ planesNotAttempted: { durable: 'catalog-owned' } });
+    expect(catalogOwns).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['no durable request was made', [] as unknown[]],
+    ['a peer ran the plane', [refused, { insertedTriples: 0 }]],
+    ['the only refusal was for another reason', [{ kind: 'catchup-plane-not-attempted', reason: 'selected-lane-refused' }]],
+  ])('reports nothing and asks nothing when %s', async (_label, answers) => {
+    const requests = new CatchupDurableRequests();
+    for (const answer of answers) requests.record(answer as typeof refused);
+    const catalogOwns = vi.fn(async () => true);
+
+    expect(await requests.report(catalogOwns)).toEqual({});
+    expect(catalogOwns).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['says no', async () => false],
+    ['answers something other than true', async () => 'yes'],
+    ['cannot answer', async () => { throw new Error('Unknown catch-up worker invoke method'); }],
+  ])('reports nothing when the host %s', async (_label, catalogOwns) => {
+    const requests = new CatchupDurableRequests();
+    requests.record(refused);
+
+    expect(await requests.report(catalogOwns)).toEqual({});
+  });
+});

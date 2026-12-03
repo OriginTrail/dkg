@@ -58,7 +58,7 @@ interface DurableResultAnswer {
 }
 
 /** The host's refusal of a durable request (`isCatchupPlaneNotAttempted`). */
-function isRefusal(answer: CatchupPlaneNotAttempted | DurableResultAnswer): answer is CatchupPlaneNotAttempted {
+function isRefusal(answer: object): answer is CatchupPlaneNotAttempted {
   return (answer as { kind?: unknown }).kind === 'catchup-plane-not-attempted';
 }
 
@@ -78,7 +78,7 @@ export class CatchupDurableRequests {
    * its `verifiedPrivateOnlyResponses` as a number, so accumulation never has
    * to guard it.
    */
-  record<R extends DurableResultAnswer>(
+  record<R extends object>(
     answer: R | CatchupPlaneNotAttempted,
   ): (R & { verifiedPrivateOnlyResponses: number }) | CatchupPlaneNotAttempted {
     if (isRefusal(answer)) {
@@ -86,7 +86,8 @@ export class CatchupDurableRequests {
       return answer;
     }
     this.#attempted += 1;
-    return { ...answer, verifiedPrivateOnlyResponses: answer.verifiedPrivateOnlyResponses ?? 0 };
+    const { verifiedPrivateOnlyResponses } = answer as DurableResultAnswer;
+    return { ...answer, verifiedPrivateOnlyResponses: verifiedPrivateOnlyResponses ?? 0 };
   }
 
   /**
