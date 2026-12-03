@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Command } from 'commander';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { openInventoryV1 } from '@origintrail-official/dkg-agent/dist/rfc64/inventory-v1/index.js';
+import { INVENTORY_V1_DOWNGRADE_V7_TO_V6_SQL, openInventoryV1 } from '@origintrail-official/dkg-agent/dist/rfc64/inventory-v1/index.js';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 
 const wiring = vi.hoisted(() => ({
@@ -113,6 +113,7 @@ function inventoryUserVersion(): number {
 /** A node home whose inventory 10.0.26 created or migrated: schema v6. */
 async function writeInventoryV6(): Promise<void> {
   (await openInventoryV1(wiring.root)).close();
+  changeInventory(INVENTORY_V1_DOWNGRADE_V7_TO_V6_SQL);
 }
 
 function changeInventory(sql: string): void {
@@ -318,7 +319,7 @@ describe('dkg rollback readies the local stores for the target version', () => {
     ]);
   });
 
-  it('restores the pre-migration copy when the database is not exactly schema v6, and says where the replaced one is', async () => {
+  it('restores the pre-migration copy when the database is not exactly the current schema, and says where the replaced one is', async () => {
     await writeInventoryV6();
     changeInventory('DROP TABLE rfc64_private_placement_failures_v1; PRAGMA user_version = 5');
     (await openInventoryV1(wiring.root)).close();
@@ -329,7 +330,7 @@ describe('dkg rollback readies the local stores for the target version', () => {
     expect(inventoryUserVersion()).toBe(5);
     expect(output.log).toContain(
       'Restored the RFC-64 inventory database from its schema v5 pre-migration copy for 10.0.25; the replaced '
-        + `schema v6 database is kept at ${join(wiring.root, 'rfc64-sync', 'inventory-v1.schema-v6.before-rollback.sqlite3')}.`,
+        + `schema v7 database is kept at ${join(wiring.root, 'rfc64-sync', 'inventory-v1.schema-v7.before-rollback.sqlite3')}.`,
     );
   });
 

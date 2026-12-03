@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import {
   assertCanonicalDeterministicUalV1,
+  compareSwmAuthorInventoryRowsV1,
+  MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1,
   canonicalizeSwmAuthorInventoryRowsBytesV1,
   snapshotSwmAuthorInventoryRowV1,
   type SwmAuthorInventoryRowV1,
@@ -124,6 +126,24 @@ export function verifyPagedInventoryProof(
   if (position !== proof.pages.length) fail('unused proof pages');
   return found;
 }
+/** Verify the complete bounded catalog set against the authenticated root in traversal order. */
+export function verifyPagedCatalogRows(namespace: string, root: Root, pages: readonly string[]): readonly SwmAuthorInventoryRowV1[] {
+  const count = root?.count ?? 0;
+  if (count > MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1 || !Array.isArray(pages)
+    || pages.length > Math.max(0, 2 * count - 1)) fail('invalid catalog proof size');
+  let position = 0;
+  const rows: SwmAuthorInventoryRowV1[] = [];
+  const visit = (ref: PagedInventoryRoot): void => {
+    checkRef(ref);
+    const page = decode(namespace, ref, pages[position++]!);
+    if (page.kind === 'leaf') rows.push(page.row);
+    else page.children.forEach(visit);
+  };
+  if (root) visit(root);
+  if (position !== pages.length || rows.length !== count) fail('incomplete catalog projection');
+  return Object.freeze(rows.sort(compareSwmAuthorInventoryRowsV1));
+}
+
 function transactionActive(db: DatabaseSync): boolean {
   if (typeof db.isTransaction === 'boolean') return db.isTransaction;
   // Node 22.13–22.15 lacks the SQLite autocommit getter. SQLite itself
@@ -215,6 +235,18 @@ export class PagedInventoryIndex {
     const found = this.walk(root, keyFor(kaUal));
     if (found.row) sameKey(found.row, kaUal);
     return Object.freeze({ pages: Object.freeze(found.pages) });
+  }
+  /** Catalogs can project at most one bucket. Oversized roots need no page reads. */
+  catalogPages(root: Root): readonly string[] {
+    if (!root || root.count > MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1) return [];
+    const pages: string[] = [];
+    const visit = (ref: PagedInventoryRoot): void => {
+      const { text, page } = this.load(ref);
+      pages.push(text);
+      if (page.kind === 'branch') page.children.forEach(visit);
+    };
+    visit(root);
+    return pages;
   }
   plan(before: Root, input: SwmAuthorInventoryMutationV1): PagedInventoryPatch {
     const mutation = snapshotSwmAuthorInventoryMutationV1(input);

@@ -22,6 +22,7 @@ import {
   parseSignedLocalSwmInventoryHead,
   snapshotLocalSwmInventoryRows,
   type AuthorCatalogScopeV1,
+  type Digest32V1,
   type SwmAuthorInventoryRowV1,
   type SwmAuthorInventoryScopeV1,
   type LocalSwmInventorySnapshot,
@@ -34,6 +35,10 @@ import {
   assertExactFieldSetV1,
   snapshotPlainDataRecordV1,
 } from './inventory-v1/exact-record.js';
+
+import type { PagedCatalogEvidence } from './inventory-v1/paged-inventory-authority.js';
+import { verifyPagedInventoryHead } from './inventory-v1/paged-inventory-head.js';
+import { verifyPagedCatalogRows } from './inventory-v1/paged-inventory.js';
 
 export const RFC64_SWM_INVENTORY_CATALOG_TARGET_MAX_ROWS_V1 =
   MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1;
@@ -67,7 +72,7 @@ export class Rfc64SwmInventoryCatalogReconcilerErrorV1 extends Error {
 }
 
 export interface PrepareRfc64SwmInventoryCatalogTargetInputV1 {
-  readonly snapshot: LocalSwmInventorySnapshot;
+  readonly snapshot: LocalSwmInventorySnapshot | PagedCatalogEvidence;
   readonly signal?: AbortSignal;
   /**
    * Most rows resolved at once, at most 8 (the default). A caller whose
@@ -98,35 +103,16 @@ export interface PreparedRfc64SwmInventoryCatalogTargetV1 {
 export async function prepareRfc64SwmInventoryCatalogTargetV1(
   input: PrepareRfc64SwmInventoryCatalogTargetInputV1,
 ): Promise<PreparedRfc64SwmInventoryCatalogTargetV1> {
-  const snapshot = snapshotInventory(input?.snapshot);
-  if (snapshot.rows.length > RFC64_SWM_INVENTORY_CATALOG_TARGET_MAX_ROWS_V1) {
-    fail(
-      'swm-catalog-reconcile-capacity',
-      `bounded R1.1 catalog target exceeds ${RFC64_SWM_INVENTORY_CATALOG_TARGET_MAX_ROWS_V1} rows`,
-    );
-  }
+  const { rows, inventoryScope, inventoryHeadObjectDigest } = await authenticateCatalogSnapshot(input?.snapshot);
   if (typeof input?.resolveAsset !== 'function') {
     fail('swm-catalog-reconcile-input', 'resolveAsset must be a function');
   }
-  try {
-    await verifyControlEnvelopeIssuerSignatureV1(snapshot.head);
-  } catch (cause) {
-    fail(
-      'swm-catalog-reconcile-signature',
-      'SWM inventory head issuer signature is invalid',
-      cause,
-    );
-  }
-
-  const inventoryScope = Object.freeze(
-    deriveSwmAuthorInventoryScopeFromHeadV1(snapshot.head.payload),
-  );
   const catalogScope = Object.freeze({
     ...inventoryScope,
     bucketCount: '1',
   }) as AuthorCatalogScopeV1;
   const assets = await resolveCatalogAssetsWithDrainV1(
-    snapshot.rows,
+    rows,
     async (row, signal): Promise<Rfc64PublicCatalogSuccessorAssetInputV1> => {
       let resolved: Rfc64PublicCatalogSuccessorAssetInputV1;
       try {
@@ -149,7 +135,7 @@ export async function prepareRfc64SwmInventoryCatalogTargetV1(
   );
 
   return Object.freeze({
-    inventoryHeadObjectDigest: snapshot.head.objectDigest,
+    inventoryHeadObjectDigest,
     inventoryScope,
     catalogScope,
     assets: Object.freeze(assets),
@@ -195,6 +181,38 @@ async function resolveCatalogAssetsWithDrainV1<T>(
   }
   if (failed) throw failure;
   return results;
+}
+
+function checkCatalogCapacity(count: number): void {
+  if (count > RFC64_SWM_INVENTORY_CATALOG_TARGET_MAX_ROWS_V1) {
+    fail('swm-catalog-reconcile-capacity',
+      `bounded R1.1 catalog target exceeds ${RFC64_SWM_INVENTORY_CATALOG_TARGET_MAX_ROWS_V1} rows`);
+  }
+}
+
+async function authenticateCatalogSnapshot(source: PrepareRfc64SwmInventoryCatalogTargetInputV1['snapshot']) {
+  if (source && typeof source === 'object' && 'pages' in source) {
+    const { head, pages } = source;
+    verifyPagedInventoryHead(head, head.payload.namespace as Digest32V1, head.issuer);
+    checkCatalogCapacity(head.payload.root?.count ?? 0);
+    return {
+      rows: verifyPagedCatalogRows(head.payload.namespace, head.payload.root, pages),
+      inventoryScope: Object.freeze({ ...head.payload.scope }),
+      inventoryHeadObjectDigest: head.objectDigest,
+    };
+  }
+  const { head, rows } = snapshotInventory(source);
+  checkCatalogCapacity(rows.length);
+  try {
+    await verifyControlEnvelopeIssuerSignatureV1(head);
+  } catch (cause) {
+    fail('swm-catalog-reconcile-signature', 'SWM inventory head issuer signature is invalid', cause);
+  }
+  return {
+    rows,
+    inventoryScope: Object.freeze(deriveSwmAuthorInventoryScopeFromHeadV1(head.payload)),
+    inventoryHeadObjectDigest: head.objectDigest,
+  };
 }
 
 function snapshotInventory(input: unknown): LocalSwmInventorySnapshot {

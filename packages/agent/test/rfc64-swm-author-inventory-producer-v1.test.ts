@@ -92,10 +92,10 @@ describe('RFC-64 SWM author inventory producer', () => {
     const first = await maintainRfc64SwmAuthorInventoryV1(inventory, input(ROW_A));
     expect(first.snapshot.head.objectType).toBe(SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1);
     const home = directories[0]!;
-    expect(planRfc64InventoryRollbackV1(home, 6).action).toBe('none');
+    expect(planRfc64InventoryRollbackV1(home, 6).action).toBe('downgrade');
     inventory.close();
     const legacyReady = await prepareRfc64InventoryForRollbackV1(home, 6);
-    expect(legacyReady.outcome).toBe('compatible');
+    expect(legacyReady.outcome).toBe('downgraded');
     legacyReady.release();
     const writer = await openInventoryV1(home);
     foundations.push(writer);

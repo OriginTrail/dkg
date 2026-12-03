@@ -226,7 +226,10 @@ function assertRollbackHeadCompatibility(
   if (!sqlite) throw new InventoryV1OpenError('sqlite-unavailable', 'cannot check signed inventory heads');
   const database = new sqlite.DatabaseSync(databasePath, { readOnly: true });
   try {
-    assertPagedRollbackCompatible(database, databasePath, userVersion, maxUserVersion);
+    // The main-file version can lag a committed WAL migration. Inspect the
+    // paged tables and their version through the same SQLite connection.
+    const logicalVersion = Number(database.prepare('PRAGMA user_version').get()?.user_version);
+    assertPagedRollbackCompatible(database, databasePath, logicalVersion, maxUserVersion);
     const table = database.prepare(
       "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'rfc64_swm_author_inventory_heads_v1'",
     ).get();
@@ -605,6 +608,8 @@ export async function prepareRfc64InventoryForRollbackV1(
     if (copy === undefined) throw unrecognizedSchema(databasePath, userVersion, maxUserVersion);
     assertRollbackHeadCompatibility(copy.path, copy.userVersion, maxUserVersion);
     await beforeChange();
+    assertRollbackHeadCompatibility(databasePath, userVersion, maxUserVersion);
+    readUserVersionFoldingLog(sqlite, databasePath);
     const keptPath = restorePreMigrationCopy(databasePath, userVersion, copy);
     const removedFromCopy = changeForTarget(sqlite, databasePath, [], removePlacements) ?? [];
     return prepared('restored', copy.userVersion, removedFromCopy, keptPath);

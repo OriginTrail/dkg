@@ -20,6 +20,7 @@ import type {
 
 import {
   INVENTORY_V1_APPLICATION_ID,
+  INVENTORY_V1_DOWNGRADE_V7_TO_V6_SQL,
   INVENTORY_V1_MIGRATE_V4_TO_V5_SQL,
   INVENTORY_V1_MIGRATE_V5_TO_V6_SQL,
   INVENTORY_V1_USER_OBJECTS,
@@ -152,11 +153,15 @@ async function writeV6(dataDir: string): Promise<void> {
   foundation.putFinalizedPrivatePlacementRepair(repair);
   foundation.writeFinalizedPrivatePlacementFailures([{ repair, state: failure }]);
   close(foundation);
+  const database = new DatabaseSync(databasePath(dataDir));
+  database.exec(INVENTORY_V1_DOWNGRADE_V7_TO_V6_SQL);
+  database.close();
 }
 
 /** Return a database to the v5 schema the way 10.0.25 left it, by hand. */
 function lowerByHand(dataDir: string): void {
   const database = new DatabaseSync(databasePath(dataDir));
+  database.exec(INVENTORY_V1_DOWNGRADE_V7_TO_V6_SQL);
   database.exec('DROP TABLE rfc64_private_placement_failures_v1; PRAGMA user_version = 5');
   database.close();
 }
@@ -329,7 +334,7 @@ async function refusalOf(operation: Promise<unknown> | (() => unknown)): Promise
 }
 
 describe('RFC-64 inventory pre-migration copy', () => {
-  it('keeps one copy of the v5 database before migrating it to v6, and only once', async () => {
+  it('keeps one copy of the v5 database before migrating it to the current schema, and only once', async () => {
     const dataDir = dataDirectory();
     await writeV5(dataDir);
 
@@ -337,7 +342,7 @@ describe('RFC-64 inventory pre-migration copy', () => {
 
     const copy = copyPath(dataDir, 5);
     expect(inventoryEntries(dataDir).filter((name) => name.includes('.pre-migration.'))).toEqual([
-      'inventory-v1.schema-v5-to-v6.pre-migration.sqlite3',
+      'inventory-v1.schema-v5-to-v7.pre-migration.sqlite3',
     ]);
     expect(headerUserVersion(copy)).toBe(5);
     // A rollback-journal database, which a read-only check leaves as it is.
@@ -359,7 +364,7 @@ describe('RFC-64 inventory pre-migration copy', () => {
     const directory = join(dataDir, 'rfc64-sync');
     // A copy from an earlier, finished migration and a torn temporary file.
     fs.writeFileSync(join(directory, 'inventory-v1.schema-v4-to-v5.pre-migration.sqlite3'), 'older copy');
-    fs.writeFileSync(join(directory, 'inventory-v1.schema-v5-to-v6.pre-migration.pending.sqlite3.tmp-0123456789abcdef'), 'torn');
+    fs.writeFileSync(join(directory, 'inventory-v1.schema-v5-to-v7.pre-migration.pending.sqlite3.tmp-0123456789abcdef'), 'torn');
 
     const foundation = await open(dataDir);
     foundation.putFinalizedPrivatePlacementRepair(laterRepair);
@@ -368,7 +373,7 @@ describe('RFC-64 inventory pre-migration copy', () => {
     close(await open(dataDir));
 
     expect(inventoryEntries(dataDir).filter((name) => name.includes('.pre-migration.'))).toEqual([
-      'inventory-v1.schema-v5-to-v6.pre-migration.sqlite3',
+      'inventory-v1.schema-v5-to-v7.pre-migration.sqlite3',
     ]);
     expect(repairCount(copyPath(dataDir, 5))).toBe(2);
   });
@@ -391,7 +396,7 @@ describe('RFC-64 inventory pre-migration copy', () => {
 
     // The migration completed, so its first copy is kept and no longer pending.
     expect(inventoryEntries(dataDir).filter((name) => name.includes('.pre-migration.'))).toEqual([
-      'inventory-v1.schema-v4-to-v6.pre-migration.sqlite3',
+      'inventory-v1.schema-v4-to-v7.pre-migration.sqlite3',
     ]);
     expect(headerUserVersion(copyPath(dataDir, 4))).toBe(4);
     const prepared = await prepareRfc64InventoryForRollbackV1(dataDir, 4);
@@ -442,7 +447,7 @@ describe('RFC-64 inventory pre-migration copy', () => {
     await expect(open(dataDir)).rejects.toSatisfy((error: unknown) =>
       error instanceof InventoryV1OpenError
       && error.code === 'database-io'
-      && /not enough free disk space to keep inventory-v1\.schema-v5-to-v6\.pre-migration\.pending\.sqlite3/.test(error.message));
+      && /not enough free disk space to keep inventory-v1\.schema-v5-to-v7\.pre-migration\.pending\.sqlite3/.test(error.message));
 
     expect(headerUserVersion(databasePath(dataDir))).toBe(5);
     expect(inventoryEntries(dataDir).filter((name) => name.includes('.pre-migration.'))).toEqual([]);
@@ -467,7 +472,7 @@ describe('RFC-64 inventory pre-migration copy', () => {
 
     expect(copiesAtCheck).toEqual([]);
     expect(inventoryEntries(dataDir).filter((name) => name.includes('.pre-migration.'))).toEqual([
-      'inventory-v1.schema-v5-to-v6.pre-migration.sqlite3',
+      'inventory-v1.schema-v5-to-v7.pre-migration.sqlite3',
     ]);
   });
 
@@ -499,7 +504,7 @@ describe('RFC-64 inventory pre-migration copy', () => {
 
     await expect(open(dataDir)).rejects.toSatisfy((error: unknown) =>
       error instanceof InventoryV1OpenError
-      && /failed to keep inventory-v1\.schema-v5-to-v6\.pre-migration\.pending\.sqlite3/.test(error.message));
+      && /failed to keep inventory-v1\.schema-v5-to-v7\.pre-migration\.pending\.sqlite3/.test(error.message));
     vi.mocked(fs.renameSync).mockImplementation(renameSync);
 
     expect(headerUserVersion(databasePath(dataDir))).toBe(5);
@@ -526,7 +531,7 @@ describe('RFC-64 inventory pre-migration copy', () => {
     close(await open(dataDir));
 
     expect(inventoryEntries(dataDir).filter((name) => name.includes('.pre-migration.'))).toEqual([
-      'inventory-v1.schema-v5-to-v6.pre-migration.sqlite3',
+      'inventory-v1.schema-v5-to-v7.pre-migration.sqlite3',
     ]);
     expect(repairCount(copyPath(dataDir, 5))).toBe(1);
   });
@@ -577,13 +582,13 @@ describe('RFC-64 inventory rollback', () => {
     expect(repairVersionsAndFailures(databasePath(dataDir))).toEqual({ versions: [1, 2], failures: 2 });
 
     const prepared = await prepareRfc64InventoryForRollbackV1(
-      dataDir, INVENTORY_V1_USER_VERSION, { removeConfirmedCatalogPlacements: true },
+      dataDir, INVENTORY_V1_V6_USER_VERSION, { removeConfirmedCatalogPlacements: true },
     );
     prepared.release();
 
     expect(prepared).toMatchObject({ outcome: 'compatible', removedConfirmedCatalogPlacements: [confirmedUal] });
     expect(repairVersionsAndFailures(databasePath(dataDir))).toEqual({ versions: [1], failures: 1 });
-    expect(headerUserVersion(databasePath(dataDir))).toBe(INVENTORY_V1_USER_VERSION);
+    expect(headerUserVersion(databasePath(dataDir))).toBe(INVENTORY_V1_V6_USER_VERSION);
     const reopened = await open(dataDir);
     expect(reopened.listFinalizedPrivatePlacementRepairs()).toEqual([repair]);
     close(reopened);
@@ -618,7 +623,7 @@ describe('RFC-64 inventory rollback', () => {
     expect(error).toBe(failure);
     expect(seen).toEqual([{ leased: true, rows: { versions: [1, 2], failures: 2 } }]);
     expect(repairVersionsAndFailures(databasePath(dataDir))).toEqual({ versions: [1, 2], failures: 2 });
-    expect(headerUserVersion(databasePath(dataDir))).toBe(INVENTORY_V1_USER_VERSION);
+    expect(headerUserVersion(databasePath(dataDir))).toBe(INVENTORY_V1_V6_USER_VERSION);
     expect(leaseHeld(dataDir)).toBe(false);
 
     let runs = 0;
@@ -691,7 +696,7 @@ describe('RFC-64 inventory rollback', () => {
     const dataDir = dataDirectory();
     await writeV6(dataDir);
     addConfirmedPlacement(databasePath(dataDir));
-    const downMigration = INVENTORY_SCHEMA_DOWNGRADES_V1[0]!.sql;
+    const downMigration = INVENTORY_SCHEMA_DOWNGRADES_V1.find((step) => step.fromVersion === 6)!.sql;
     const { exec } = DatabaseSync.prototype;
     const failing = vi.spyOn(DatabaseSync.prototype, 'exec').mockImplementation(function (this: DatabaseSync, sql) {
       if (sql === downMigration) throw new Error('disk I/O error');
@@ -750,7 +755,7 @@ describe('RFC-64 inventory rollback', () => {
 
     expect(refusal).toMatchObject({ reason: 'in-use', databasePath: databasePath(dataDir), maxUserVersion: 5 });
     expect(refusal.message).toContain('is in use by another process');
-    expect(headerUserVersion(databasePath(dataDir))).toBe(6);
+    expect(headerUserVersion(databasePath(dataDir))).toBe(INVENTORY_V1_USER_VERSION);
   });
 
   it('refuses, changing nothing, while another process writes the database', async () => {
@@ -780,8 +785,8 @@ describe('RFC-64 inventory rollback', () => {
     const prepared = await prepareRfc64InventoryForRollbackV1(dataDir, 5);
     prepared.release();
 
-    const kept = join(dataDir, 'rfc64-sync', 'inventory-v1.schema-v6.before-rollback.sqlite3');
-    expect(prepared).toMatchObject({ outcome: 'restored', fromVersion: 6, toVersion: 5, keptPath: kept });
+    const kept = join(dataDir, 'rfc64-sync', 'inventory-v1.schema-v7.before-rollback.sqlite3');
+    expect(prepared).toMatchObject({ outcome: 'restored', fromVersion: INVENTORY_V1_USER_VERSION, toVersion: 5, keptPath: kept });
     expectOpensAsV5(databasePath(dataDir));
     // Rows written after the migration live only in the kept file.
     expect(repairCount(databasePath(dataDir))).toBe(1);
@@ -903,7 +908,7 @@ describe('RFC-64 inventory rollback', () => {
     const prepared = await prepareRfc64InventoryForRollbackV1(dataDir, 4);
     prepared.release();
 
-    expect(prepared).toMatchObject({ outcome: 'restored', fromVersion: 6, toVersion: 4 });
+    expect(prepared).toMatchObject({ outcome: 'restored', fromVersion: INVENTORY_V1_USER_VERSION, toVersion: 4 });
     expect(headerUserVersion(databasePath(dataDir))).toBe(4);
   });
 
@@ -968,7 +973,7 @@ describe('RFC-64 inventory rollback', () => {
     expect(refusal.reason).toBe('unsafe-database');
     expect(refusal.message).toContain('still has SQLite sidecar files');
     expect(fs.existsSync(copyPath(dataDir, 5))).toBe(true);
-    expect(headerUserVersion(databasePath(dataDir))).toBe(6);
+    expect(headerUserVersion(databasePath(dataDir))).toBe(INVENTORY_V1_USER_VERSION);
   });
 
   it('refuses while an interrupted rebuild is pending', async () => {
@@ -1005,7 +1010,7 @@ describe('RFC-64 inventory rollback', () => {
     const prepared = await prepareRfc64InventoryForRollbackV1(older, 5);
     prepared.release();
     expect(prepared).toMatchObject({ outcome: 'compatible', fromVersion: 5, toVersion: 5 });
-    expect(headerUserVersion(databasePath(current))).toBe(INVENTORY_V1_USER_VERSION);
+    expect(headerUserVersion(databasePath(current))).toBe(INVENTORY_V1_V6_USER_VERSION);
   });
 
   it('lowers to v5 at most without losing a row', () => {
@@ -1034,16 +1039,35 @@ describe('RFC-64 inventory rollback', () => {
     expect(headerUserVersion(path)).toBe(7);
   });
 
-  it('removes only the three empty additions when returning a pristine schema to v6', async () => {
-    const dataDir=dataDirectory();
+  it('checks paged custody again inside the downgrade transaction', async () => {
+    const dataDir = dataDirectory();
     close(await open(dataDir));
-    const result=await prepareRfc64InventoryForRollbackV1(dataDir, 6);
+    const path = databasePath(dataDir);
+    const beforeChange = () => {
+      const writer = new DatabaseSync(path);
+      try {
+        writer.exec("INSERT INTO rfc64_swm_paged_migrations VALUES('private','legacy',1,'{}')");
+      } finally {
+        writer.close();
+      }
+    };
+    await expect(prepareRfc64InventoryForRollbackV1(dataDir, 6, { beforeChange }))
+      .rejects.toMatchObject({ reason: 'incompatible-inventory-head' });
+    expect(headerUserVersion(path)).toBe(INVENTORY_V1_USER_VERSION);
+  });
+
+  it('removes only the three empty additions when returning a pristine schema to v6', async () => {
+    const dataDir = dataDirectory();
+    close(await open(dataDir));
+    const result = await prepareRfc64InventoryForRollbackV1(dataDir, 6);
     result.release();
-    expect(result).toMatchObject({outcome:'downgraded',fromVersion:7,toVersion:6});
-    const reopened=new DatabaseSync(databasePath(dataDir), {readOnly:true});
+    expect(result).toMatchObject({ outcome: 'downgraded', fromVersion: 7, toVersion: 6 });
+    const reopened = new DatabaseSync(databasePath(dataDir), { readOnly: true });
     try {
       expect(reopened.prepare("SELECT name FROM sqlite_schema WHERE name GLOB 'rfc64_swm_paged_*'").all()).toEqual([]);
-    } finally { reopened.close(); }
+    } finally {
+      reopened.close();
+    }
   });
 
   it('lists published schemas only and drops only additions in each down-migration', () => {

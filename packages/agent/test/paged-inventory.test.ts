@@ -6,7 +6,7 @@ import {
   snapshotSwmAuthorInventoryRowV1,
   type SwmAuthorInventoryRowV1,
 } from '@origintrail-official/dkg-core';
-import { PagedInventoryIndex, verifyPagedInventoryProof, type PagedInventoryRoot } from '../src/rfc64/inventory-v1/paged-inventory.js';
+import { PagedInventoryIndex, verifyPagedCatalogRows, verifyPagedInventoryProof, type PagedInventoryRoot } from '../src/rfc64/inventory-v1/paged-inventory.js';
 import { PAGED_INVENTORY_OBJECT_SQL } from '../src/rfc64/inventory-v1/paged-inventory-sql.js';
 import type { SwmAuthorInventoryMutationV1 } from '../src/rfc64/inventory-v1/swm-author-inventory-contracts.js';
 
@@ -95,6 +95,20 @@ describe('private incremental SWM inventory', () => {
         if ([100,50,5,2,1,0].includes(current.size)) expect(f.root).toEqual(reference([...current.values()]));
       }
       expect(f.db.prepare('SELECT COUNT(*) AS n FROM rfc64_swm_paged_nodes').get()?.n).toBe(0);
+    } finally { f.db.close(); }
+  });
+  it('authenticates an exact bounded catalog in canonical order and reads no pages for larger roots', () => {
+    const f = fixture();
+    try {
+      const rows = [row(9), row(10), row(100)];
+      for (const item of rows.slice().reverse()) f.change({ kind: 'upsert', row: item });
+      const pages = f.index.catalogPages(f.root);
+      expect(verifyPagedCatalogRows(namespace, f.root, pages)).toEqual(rows);
+      expect(() => verifyPagedCatalogRows(namespace, f.root, pages.slice(1))).toThrow();
+      expect(() => verifyPagedCatalogRows(namespace, f.root, [...pages, pages[0]!])).toThrow();
+      f.index.resetMetrics();
+      expect(f.index.catalogPages({ ...f.root!, count: 1025 })).toEqual([]);
+      expect(f.index.metrics.pagesRead).toBe(0);
     } finally { f.db.close(); }
   });
   it('authenticates only the named leaf, proves missing keys and rejects altered paths', () => {

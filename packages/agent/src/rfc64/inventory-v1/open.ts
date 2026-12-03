@@ -510,6 +510,10 @@ class InventoryV1Foundation implements Rfc64InventoryV1Foundation {
   removePagedSwmAuthorInventory(input: Parameters<Rfc64InventoryV1CandidateApi['removePagedSwmAuthorInventory']>[0]) {
     this.requireOpen(); return this.#candidate.removePagedSwmAuthorInventory(input);
   }
+  readPagedCatalogEvidence(...input: Parameters<Rfc64InventoryV1CandidateApi['readPagedCatalogEvidence']>) {
+    this.requireOpen();
+    return this.#candidate.readPagedCatalogEvidence(...input);
+  }
   readPagedSwmAuthorInventoryProof(input: Parameters<Rfc64InventoryV1CandidateApi['readPagedSwmAuthorInventoryProof']>[0]) {
     this.requireOpen(); return this.#candidate.readPagedSwmAuthorInventoryProof(input);
   }

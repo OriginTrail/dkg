@@ -2,7 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import {
   assertCanonicalDeterministicUalV1, assertLocalSwmInventoryBinding, computeSwmAuthorInventoryScopeDigestV1,
   deriveSwmAuthorInventoryScopeFromHeadV1, snapshotSwmAuthorInventoryRowV1, type Digest32V1,
-  type EvmAddressV1, type LocalSwmInventorySnapshot, type SwmAuthorInventoryRowV1,
+  type EvmAddressV1, type TimestampMsV1, type LocalSwmInventorySnapshot, type SwmAuthorInventoryRowV1,
 } from '@origintrail-official/dkg-core';
 import { verifyControlEnvelopeIssuerSignatureV1 } from '@origintrail-official/dkg-chain';
 import { prepareInput, prepareRemovalInput, type MaintainRfc64SwmAuthorInventoryInputV1, type RemoveRfc64SwmAuthorInventoryInputV1 } from '../swm-author-inventory-producer-v1.js';
@@ -12,6 +12,7 @@ import { pagedInventoryNamespace, signPagedInventoryHead, verifyPagedInventoryHe
 type Input = MaintainRfc64SwmAuthorInventoryInputV1 | RemoveRfc64SwmAuthorInventoryInputV1;
 type Root = PagedInventoryRoot | null;
 export interface PagedLookup { inventoryScopeDigest: Digest32V1; authorAddress: EvmAddressV1; kaUal: string }
+export interface PagedCatalogEvidence { head: SignedPagedInventoryHead; pages: readonly string[] }
 export interface PagedEvidence { head: SignedPagedInventoryHead; proof: PagedInventoryProof }
 export interface PagedMutationResult {
   status: 'applied' | 'existing' | 'absent';
@@ -21,6 +22,7 @@ export interface PagedMutationResult {
 export interface PagedAuthorityOperations {
   maintainPagedSwmAuthorInventory(input: MaintainRfc64SwmAuthorInventoryInputV1): Promise<PagedMutationResult>;
   removePagedSwmAuthorInventory(input: RemoveRfc64SwmAuthorInventoryInputV1): Promise<PagedMutationResult>;
+  readPagedCatalogEvidence(namespace: Digest32V1, author: EvmAddressV1): PagedCatalogEvidence | null;
   readPagedSwmAuthorInventoryProof(input: PagedLookup): PagedEvidence | null;
 }
 
@@ -32,20 +34,29 @@ export interface PagedAuthorityHost {
   legacyDigest(scope: Digest32V1, author: EvmAddressV1): Digest32V1 | null;
 }
 
+function latestTime(first: TimestampMsV1, ...times: Array<TimestampMsV1 | undefined>): TimestampMsV1 {
+  return times.reduce<TimestampMsV1>((latest, time) => time !== undefined && BigInt(time) > BigInt(latest) ? time : latest, first);
+}
+
 function sameRow(a: SwmAuthorInventoryRowV1, b: SwmAuthorInventoryRowV1): boolean {
   return (Object.keys(a) as (keyof SwmAuthorInventoryRowV1)[]).every(key => a[key] === b[key]);
 }
 
 export class PagedInventoryAuthority {
-  private cache?: { db: DatabaseSync; namespace: string; index: PagedInventoryIndex; raw?: string; head?: SignedPagedInventoryHead };
+  private cache?: { db: DatabaseSync; namespace: string; index?: PagedInventoryIndex; raw?: string; head?: SignedPagedInventoryHead };
   constructor(private readonly host: PagedAuthorityHost) {}
 
   private store(namespace: string) {
     const db = this.host.db();
     if (this.cache?.db !== db || this.cache.namespace !== namespace) {
-      this.cache = { db, namespace, index: new PagedInventoryIndex(db, namespace) };
+      this.cache = { db, namespace };
     }
     return this.cache;
+  }
+
+  private index(namespace: Digest32V1) {
+    const store = this.store(namespace);
+    return store.index ??= new PagedInventoryIndex(store.db, namespace);
   }
 
   private head(namespace: Digest32V1, issuer: EvmAddressV1) {
@@ -80,11 +91,19 @@ export class PagedInventoryAuthority {
     });
   }
 
+  catalog(namespace: Digest32V1, issuer: EvmAddressV1): PagedCatalogEvidence | null {
+    return this.host.read(() => {
+      const head = this.head(namespace, issuer);
+      if (!head) return null;
+      return { head: structuredClone(head), pages: this.index(namespace).catalogPages(head.payload.root) };
+    });
+  }
+
   proof(input: PagedLookup): PagedEvidence | null {
     return this.host.read(() => {
       const head = this.head(input.inventoryScopeDigest, input.authorAddress);
       if (!head) return null;
-      const proof = this.store(input.inventoryScopeDigest).index.prove(head.payload.root, input.kaUal);
+      const proof = this.index(input.inventoryScopeDigest).prove(head.payload.root, input.kaUal);
       // Return an independent envelope. Callers cannot modify the verified cache.
       return { head: structuredClone(head), proof };
     });
@@ -112,7 +131,7 @@ export class PagedInventoryAuthority {
           continue;
         }
       }
-      const index = this.store(namespace).index;
+      const index = this.index(namespace);
       const plan = this.host.read(() => {
         if (this.head(namespace, issuer)?.objectDigest !== head?.objectDigest) return 'retry' as const;
         const root = head?.payload.root ?? null;
@@ -130,7 +149,7 @@ export class PagedInventoryAuthority {
       if (plan === null) return { status: 'absent', attempts, headObjectDigest: head?.objectDigest ?? null };
       if (plan.status !== 'applied') return { status: plan.status, attempts, headObjectDigest: head?.objectDigest ?? null };
       const signed = await signPagedInventoryHead({ namespace, scope: input.scope, issuer, root: plan.after, signer: input.signer,
-        issuedAt: input.issuedAt, previous: head && { version: head.payload.version, objectDigest: head.objectDigest } });
+        issuedAt: latestTime(input.issuedAt, head?.payload.issuedAt as TimestampMsV1 | undefined, row?.sharedAt), previous: head && { version: head.payload.version, objectDigest: head.objectDigest } });
       const applied = this.host.write('commit signed paged inventory', () => {
         if (this.head(namespace, issuer)?.objectDigest !== head?.objectDigest) return false;
         if (!head && this.host.legacyDigest(namespace, issuer) !== null) return false;
@@ -156,7 +175,7 @@ export class PagedInventoryAuthority {
     assertLocalSwmInventoryBinding(legacy);
     await verifyControlEnvelopeIssuerSignatureV1(legacy.head);
     const source = legacy.head.objectDigest;
-    const index = this.store(namespace).index;
+    const index = this.index(namespace);
     let root: Root = null;
     for (;;) {
       const cursor = this.host.write('stage verified legacy inventory page batch', () => {
@@ -198,7 +217,7 @@ export class PagedInventoryAuthority {
       if (alreadyActive) return;
       await new Promise<void>(resolve => setImmediate(resolve));
     }
-    const signed = await signPagedInventoryHead({ namespace, scope: input.scope, issuer, root, issuedAt: input.issuedAt,
+    const signed = await signPagedInventoryHead({ namespace, scope: input.scope, issuer, root, issuedAt: latestTime(input.issuedAt, legacy.head.payload.issuedAt),
       signer: input.signer, previous: { version: legacy.head.payload.version, objectDigest: source } });
     this.host.write('activate paged private inventory', () => {
       if (this.head(namespace, issuer)) return;

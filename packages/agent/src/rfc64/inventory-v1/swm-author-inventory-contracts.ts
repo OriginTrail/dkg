@@ -118,6 +118,12 @@ export function createRfc64SwmAuthorInventoryOperationsViewV1(
   requireOwnerOpen: () => void,
 ): Rfc64SwmAuthorInventoryOperationsV1 {
   return Object.freeze({
+    ...(inventory.readPagedCatalogEvidence && {
+      readPagedCatalogEvidence: (namespace: Digest32V1, author: EvmAddressV1) => {
+        requireOwnerOpen();
+        return inventory.readPagedCatalogEvidence!(namespace, author);
+      },
+    }),
     ...(inventory.maintainPagedSwmAuthorInventory && inventory.removePagedSwmAuthorInventory && inventory.readPagedSwmAuthorInventoryProof ? {
       maintainPagedSwmAuthorInventory: (input: Parameters<PagedAuthorityOperations['maintainPagedSwmAuthorInventory']>[0]) => {
         requireOwnerOpen(); return inventory.maintainPagedSwmAuthorInventory!(input);

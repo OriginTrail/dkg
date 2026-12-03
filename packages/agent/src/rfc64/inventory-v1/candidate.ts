@@ -339,6 +339,7 @@ export interface Rfc64InventoryV1CandidateApi
     Rfc64UnregisteredAuthoritySeedOperationsV1 {
   maintainPagedSwmAuthorInventory: PagedAuthorityOperations['maintainPagedSwmAuthorInventory'];
   removePagedSwmAuthorInventory: PagedAuthorityOperations['removePagedSwmAuthorInventory'];
+  readPagedCatalogEvidence: PagedAuthorityOperations['readPagedCatalogEvidence'];
   readPagedSwmAuthorInventoryProof: PagedAuthorityOperations['readPagedSwmAuthorInventoryProof'];
   purgeNextStartupStaleCandidateBatch(): CandidateSessionGcBatchResultV1;
   createCandidateSession(): CandidateSessionV1;
@@ -669,6 +670,9 @@ export class CandidateInventoryV1 implements Rfc64InventoryV1CandidateApi {
   }
   removePagedSwmAuthorInventory(input: Parameters<PagedAuthorityOperations['removePagedSwmAuthorInventory']>[0]) {
     return this.#paged.mutate(input);
+  }
+  readPagedCatalogEvidence(namespace: Digest32V1, author: EvmAddressV1) {
+    return this.#paged.catalog(namespace, author);
   }
   readPagedSwmAuthorInventoryProof(input: Parameters<PagedAuthorityOperations['readPagedSwmAuthorInventoryProof']>[0]) {
     return this.#paged.proof(input);
