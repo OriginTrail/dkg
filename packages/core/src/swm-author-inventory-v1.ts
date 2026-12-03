@@ -2,13 +2,11 @@ import { sha256 } from '@noble/hashes/sha2.js';
 
 import {
   assertAssertionCoordinateV1,
-  type AssertionCoordinateV1,
 } from './author-catalog-codec.js';
 import {
   AUTHOR_LANE_SCOPE_KEYS_V1,
   assertAuthorLaneScopeV1,
   snapshotAuthorLaneScopeV1,
-  type AuthorLaneScopeV1,
 } from './author-lane-scope-v1.js';
 import {
   MAX_SEAL_TRIPLE_COUNT_V1,
@@ -22,7 +20,6 @@ import {
 } from './canonical-json.js';
 import {
   assertCanonicalDeterministicUalV1,
-  type CanonicalDeterministicUalV1,
 } from './ka-content-scope.js';
 import {
   assertUnsignedControlEnvelope,
@@ -38,36 +35,37 @@ import {
   assertCanonicalDigest,
   assertCanonicalTimestampMs,
   parseCanonicalDecimalU64,
-  type CountV1,
-  type DecimalU64V1,
   type Digest32V1,
-  type TimestampMsV1,
 } from './sync-wire-scalars.js';
 import {
   assertExactKeys, isPlainRecord, snapshotDenseDataArray, snapshotExactDataRecord,
 } from './sync-wire-objects.js';
 
-export const SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1 =
-  'SwmAuthorInventoryHeadV1' as const;
-// A larger local row set is stored as individual SQL records. It must never be
-// advertised as a v1 wire blob, including to a reader opened after a downgrade.
-export const LOCAL_SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V2 = 'SwmAuthorInventoryHeadV2' as const;
-export const MAX_LOCAL_SWM_AUTHOR_INVENTORY_BYTES = 64 * 1024 * 1024;
-export const SWM_AUTHOR_INVENTORY_SCOPE_DIGEST_DOMAIN_V1 =
-  'dkg-swm-author-inventory-scope-v1\n' as const;
-export const SWM_AUTHOR_INVENTORY_ROWS_DIGEST_DOMAIN_V1 =
-  'dkg-swm-author-inventory-rows-v1\n' as const;
-export const MAX_SWM_AUTHOR_INVENTORY_HEAD_BYTES_V1 = 4 * 1024;
-export const MAX_SWM_AUTHOR_INVENTORY_ROWS_BYTES_V1 = 8 * 1024 * 1024;
-export const MAX_SWM_AUTHOR_INVENTORY_ROWS_V1 = 100_000;
-export const MAX_SWM_AUTHOR_INVENTORY_SHARE_OPERATION_ID_BYTES_V1 = 256;
+import {
+  SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1,
+  LOCAL_SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V2,
+  MAX_LOCAL_SWM_AUTHOR_INVENTORY_BYTES,
+  SWM_AUTHOR_INVENTORY_SCOPE_DIGEST_DOMAIN_V1,
+  SWM_AUTHOR_INVENTORY_ROWS_DIGEST_DOMAIN_V1,
+  MAX_SWM_AUTHOR_INVENTORY_HEAD_BYTES_V1,
+  MAX_SWM_AUTHOR_INVENTORY_ROWS_BYTES_V1,
+  MAX_SWM_AUTHOR_INVENTORY_ROWS_V1,
+  MAX_SWM_AUTHOR_INVENTORY_SHARE_OPERATION_ID_BYTES_V1,
+  type SwmAuthorInventoryShareOperationIdV1,
+  type SwmAuthorInventoryScopeV1,
+  type SwmAuthorInventoryRowV1,
+  type SwmAuthorInventoryHeadV1,
+  type UnsignedSwmAuthorInventoryHeadEnvelopeV1,
+  type SignedSwmAuthorInventoryHeadEnvelopeV1,
+  type SwmAuthorInventorySnapshotV1,
+  type UnsignedLocalSwmInventoryHead,
+  type SignedLocalSwmInventoryHead,
+  type LocalSwmInventorySnapshot,
+  type SwmAuthorInventoryCodecErrorCodeV1,
+  SwmAuthorInventoryCodecErrorV1,
+} from './swm-author-inventory-types.js';
 
-declare const SWM_AUTHOR_INVENTORY_SHARE_OPERATION_ID_V1_BRAND: unique symbol;
-
-/** Canonical publisher-minted operation identity committed by an SWM inventory row. */
-export type SwmAuthorInventoryShareOperationIdV1 = string & {
-  readonly [SWM_AUTHOR_INVENTORY_SHARE_OPERATION_ID_V1_BRAND]: true;
-};
+export * from './swm-author-inventory-types.js';
 
 const ROW_KEYS = [
   'assertionCoordinate',
@@ -113,91 +111,12 @@ const SWM_AUTHOR_INVENTORY_HEAD_KEYS = Object.freeze([
   ...SWM_AUTHOR_INVENTORY_HEAD_ONLY_KEYS,
 ] as const);
 
-/**
- * Exact public-CG lane whose active, author-sealed SWM-only set is attested.
- * The separate object type and digest domain deliberately prevent this
- * pre-finalization claim from being mistaken for a finalized-VM catalog.
- */
-export interface SwmAuthorInventoryScopeV1 extends AuthorLaneScopeV1 {}
-
-/** One active, completely committed SWM assertion. */
-export interface SwmAuthorInventoryRowV1 {
-  readonly assertionCoordinate: AssertionCoordinateV1;
-  readonly assertionVersion: DecimalU64V1;
-  readonly kaUal: CanonicalDeterministicUalV1;
-  readonly shareOperationId: SwmAuthorInventoryShareOperationIdV1;
-  readonly projectionDigest: Digest32V1;
-  readonly publicTripleCount: CountV1;
-  readonly privateTripleCount: CountV1;
-  readonly sealDigest: Digest32V1;
-  readonly sharedAt: TimestampMsV1;
-  readonly expiresAt: TimestampMsV1 | null;
-}
-
 // A signed head may validate and digest the same parsed row set several times.
 // Keep the derived bytes private: callers still receive an independent buffer.
 const MAX_CACHED_ROWS_BYTES_V1 = 2 * MAX_SWM_AUTHOR_INVENTORY_ROWS_BYTES_V1;
 let immutableRowsBytesV1 = new WeakMap<readonly SwmAuthorInventoryRowV1[], Uint8Array>();
 let allocatedRowsBytesV1 = 0;
 let immutableRowsDigestsV1 = new WeakMap<readonly SwmAuthorInventoryRowV1[], Digest32V1>();
-
-/** Constant-size signed exact-set commitment. The rows remain a separate blob. */
-export interface SwmAuthorInventoryHeadV1 extends SwmAuthorInventoryScopeV1 {
-  readonly version: DecimalU64V1;
-  readonly previousHeadDigest: Digest32V1 | null;
-  readonly totalRows: CountV1;
-  readonly rowsDigest: Digest32V1;
-  readonly issuedAt: TimestampMsV1;
-}
-
-export type UnsignedSwmAuthorInventoryHeadEnvelopeV1 = UnsignedControlEnvelopeV1 & {
-  readonly objectType: typeof SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1;
-  readonly payload: SwmAuthorInventoryHeadV1;
-};
-
-export type SignedSwmAuthorInventoryHeadEnvelopeV1 = SignedControlEnvelopeV1 & {
-  readonly objectType: typeof SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1;
-  readonly payload: SwmAuthorInventoryHeadV1;
-};
-
-export interface SwmAuthorInventorySnapshotV1 {
-  readonly head: SignedSwmAuthorInventoryHeadEnvelopeV1;
-  readonly rows: readonly SwmAuthorInventoryRowV1[];
-}
-
-type LocalInventoryObjectType = typeof SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1
-  | typeof LOCAL_SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V2;
-export type UnsignedLocalSwmInventoryHead = UnsignedControlEnvelopeV1 & {
-  readonly objectType: LocalInventoryObjectType;
-  readonly payload: SwmAuthorInventoryHeadV1;
-};
-export type SignedLocalSwmInventoryHead = SignedControlEnvelopeV1 & {
-  readonly objectType: LocalInventoryObjectType;
-  readonly payload: SwmAuthorInventoryHeadV1;
-};
-export interface LocalSwmInventorySnapshot {
-  readonly head: SignedLocalSwmInventoryHead;
-  readonly rows: readonly SwmAuthorInventoryRowV1[];
-}
-
-export type SwmAuthorInventoryCodecErrorCodeV1 =
-  | 'swm-inventory-schema'
-  | 'swm-inventory-scalar'
-  | 'swm-inventory-order'
-  | 'swm-inventory-duplicate'
-  | 'swm-inventory-binding'
-  | 'swm-inventory-too-large';
-
-export class SwmAuthorInventoryCodecErrorV1 extends Error {
-  constructor(
-    readonly code: SwmAuthorInventoryCodecErrorCodeV1,
-    message: string,
-    options: ErrorOptions = {},
-  ) {
-    super(`[${code}] ${message}`, options);
-    this.name = 'SwmAuthorInventoryCodecErrorV1';
-  }
-}
 
 export function assertSwmAuthorInventoryScopeV1(
   value: unknown,
@@ -393,7 +312,7 @@ function ownValidatedInventoryRows(input: unknown): readonly SwmAuthorInventoryR
 }
 
 interface LocalRowsCommitment {
-  readonly objectType: LocalInventoryObjectType;
+  readonly objectType: UnsignedLocalSwmInventoryHead['objectType'];
   readonly digest: Digest32V1;
 }
 
