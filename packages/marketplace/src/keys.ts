@@ -18,12 +18,17 @@
  *     A call whose cost is not known yet (one its seller refused or never
  *     answered) keeps its reservation until the gateway knows. A key shows
  *     what its calls hold so (`reserved`) beside what they cost (`spent`).
+ *   - A key may be made for one of the node's local agents, and its budget
+ *     may renew with the plan: it then holds for each epoch, against what the
+ *     key's calls of that epoch cost, and `spent` shows the epoch's. Both are
+ *     kept apart from the ledger (key-settings.ts).
  * Kept in the buyer's ledger (buyer-ledger.ts), with the gateway's calls: the
  * keys as made and revoked, and what each call charged, in the call's own
  * record. The ledger is read once, and keeps the keys in memory.
  */
 import { createHash, randomBytes } from 'node:crypto';
 import { BuyerLedger } from './buyer-ledger.js';
+import { KeySettings, type KeyAgent, type KeySetting } from './key-settings.js';
 
 const PREFIX = 'dkgmk_';
 /** Hex digits of a key's id after its prefix: 64 bits. 10.1.0 made ids of 8. */
@@ -40,6 +45,10 @@ export interface AccessKeyScopes {
   rps: number;
   /** Chain seconds; `null` for no expiry. */
   expiresAt: number | null;
+  /** The local agent integration it is for. */
+  agent?: KeyAgent;
+  /** Its budget holds for each epoch, starting again each epoch the plan pays for. */
+  renewsWithPlan?: boolean;
 }
 
 /** A key as the node API shows it (`Key`), never with its secret. */
@@ -58,10 +67,14 @@ export interface AccessKey {
   expiresAt: number | null;
   revoked: boolean;
   lastUsedAt: number | null;
+  /** The local agent integration it was made for; null for none. */
+  agent: KeyAgent | null;
+  /** Its budget holds for each epoch, and `spent` is the epoch's: what its calls of the epoch cost. */
+  renewsWithPlan: boolean;
 }
 
-/** A key as the ledger holds it: what it shows but `reserved`, which is read each time it is shown. */
-export type KeptKey = Omit<AccessKey, 'reserved'>;
+/** A key as the ledger holds it: what it shows but `reserved`, read each time it is shown, and what its settings add. */
+export type KeptKey = Omit<AccessKey, 'reserved' | 'agent' | 'renewsWithPlan'>;
 
 export type KeyCheck =
   | { ok: true; key: AccessKey }
@@ -72,6 +85,8 @@ const hashOf = (secret: string) => createHash('sha256').update(secret).digest();
 export class AccessKeys {
   /** Where the keys are kept, with the gateway's calls. */
   readonly ledger: BuyerLedger;
+  /** What each key is for: its agent, and whether its budget renews with the plan. */
+  readonly settings: KeySettings;
   /** keyId => when its recent calls were let in, for the rate. */
   private readonly recent = new Map<string, number[]>();
 
@@ -82,14 +97,21 @@ export class AccessKeys {
     private readonly random: (size: number) => Buffer = randomBytes,
   ) {
     this.ledger = typeof dirOrLedger === 'string' ? new BuyerLedger(dirOrLedger) : dirOrLedger;
+    this.settings = new KeySettings(this.ledger.dir);
+    // Read at once, so a key a call presents shows what it is for: a read that fails is tried again at the next use.
+    void this.settings.load().catch(() => undefined);
   }
 
   /**
    * Make a key. Its secret is returned this once and never kept. Its id is checked against every key's under the
-   * ledger's lock (`BuyerLedger.makeKey`), so two makes at once never share one.
+   * ledger's lock (`BuyerLedger.makeKey`), so two makes at once never share one. Its agent and renewal are kept once
+   * the key is made; a key whose settings cannot be kept is revoked, and the make fails.
    */
   async make(scopes: AccessKeyScopes, now: number): Promise<{ secret: string; key: AccessKey }> {
     if (!Number.isSafeInteger(scopes.rps) || scopes.rps < 1) throw new Error('rps must be a positive integer');
+    const setting: KeySetting | undefined = scopes.agent || scopes.renewsWithPlan
+      ? { ...(scopes.agent ? { agent: { id: scopes.agent.id, name: scopes.agent.name } } : {}), renewsWithPlan: scopes.renewsWithPlan === true }
+      : undefined;
     for (let attempt = 0; attempt < MAKE_ATTEMPTS; attempt++) {
       const secret = `${PREFIX}${this.random(24).toString('hex')}`;
       const keyId = secret.slice(0, PREFIX.length + KEY_ID_HEX);
@@ -97,18 +119,40 @@ export class AccessKeys {
         keyId, hash: hashOf(secret).toString('hex'), label: scopes.label, budget: scopes.budget.toString(),
         services: scopes.services, rps: scopes.rps, expiresAt: scopes.expiresAt, at: now,
       });
-      if (key) return { secret, key: this.shown(key) };
+      if (!key) continue;
+      if (setting) {
+        try {
+          await this.settings.set(keyId, setting);
+        } catch (err) {
+          await this.ledger.revokeKey(keyId, now).catch(() => undefined);
+          throw err;
+        }
+      }
+      await this.settings.load();
+      return { secret, key: this.shown(key) };
     }
     throw new Error(`no key id of its own after ${MAKE_ATTEMPTS} secrets`);
   }
 
   async revoke(keyId: string, now: number): Promise<AccessKey | null> {
     const key = await this.ledger.revokeKey(keyId, now);
+    await this.settings.load();
     return key ? this.shown(key) : null;
   }
 
-  async list(): Promise<AccessKey[]> {
-    return (await this.ledger.keyList()).map((k) => this.shown(k));
+  /** The keys; a key whose budget renews with the plan shows what its calls of `epoch` cost, when it is given. */
+  async list(epoch?: number): Promise<AccessKey[]> {
+    await this.settings.load();
+    return (await this.ledger.keyList()).map((k) => this.shown(k, epoch));
+  }
+
+  /** Whether a key's budget renews with the plan from now on: the key as it stands then, or `null` for no such key. */
+  async setRenewal(keyId: string, renewsWithPlan: boolean, epoch?: number): Promise<AccessKey | null> {
+    const key = (await this.ledger.keyList()).find((k) => k.keyId === keyId);
+    if (!key) return null;
+    const settings = await this.settings.load();
+    await this.settings.set(keyId, { ...settings.get(keyId), renewsWithPlan });
+    return this.shown(key, epoch);
   }
 
   /**
@@ -130,12 +174,14 @@ export class AccessKeys {
   }
 
   /**
-   * Reserve `value` of the key's budget for a call about to be sent: false,
-   * reserving nothing, when what its calls cost, what is reserved and `value`
-   * would pass its budget.
+   * Reserve `value` of the key's budget for a call of `epoch` about to be sent:
+   * false, reserving nothing, when what its calls cost, what is reserved and
+   * `value` would pass its budget. A key whose budget renews with the plan
+   * counts what its calls of `epoch` cost; another, what all of them did.
    */
-  reserve(keyId: string, value: bigint): Promise<boolean> {
-    return this.ledger.reserve(keyId, value);
+  async reserve(keyId: string, value: bigint, epoch?: number): Promise<boolean> {
+    const renews = (await this.settings.load()).get(keyId)?.renewsWithPlan === true;
+    return this.ledger.reserve(keyId, value, renews ? epoch : undefined);
   }
 
   /** Reserve `value` whatever the key has left: a call whose cost is not known yet, read back at load. */
@@ -152,8 +198,20 @@ export class AccessKeys {
     return this.ledger.reservedOf(keyId);
   }
 
-  /** A key as the node API shows it, from the ledger's copy, with what its calls not yet settled hold now. */
-  private shown(key: KeptKey): AccessKey {
-    return { ...key, reserved: this.reservedOf(key.keyId).toString() };
+  /**
+   * A key as the node API shows it, from the ledger's copy, with what its calls not yet settled hold now, and what it
+   * is for, as the settings read so far say. A key whose budget renews with the plan shows what its calls of `epoch`
+   * cost, when it is given.
+   */
+  private shown(key: KeptKey, epoch?: number): AccessKey {
+    const setting = this.settings.read().get(key.keyId);
+    const renews = setting?.renewsWithPlan === true;
+    return {
+      ...key,
+      ...(renews && epoch !== undefined ? { spent: this.ledger.spentIn(key.keyId, epoch).toString() } : {}),
+      reserved: this.reservedOf(key.keyId).toString(),
+      agent: setting?.agent ?? null,
+      renewsWithPlan: renews,
+    };
   }
 }

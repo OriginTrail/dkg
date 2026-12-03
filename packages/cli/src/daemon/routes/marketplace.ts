@@ -49,7 +49,6 @@ import {
   subscriptionView,
   subscriptionsView,
   txView,
-  type AccessKeyScopes,
   type Buyer,
   type FundingRequest,
   type Gateway,
@@ -59,6 +58,7 @@ import {
 import { isHubBindingNotFoundError, type BuyerLimits } from '@origintrail-official/dkg-chain';
 import { canAdministerNode } from '../../auth.js';
 import { jsonResponse, readBody, respondIfChainRpcTransportError, sanitizeRpcMessage, SMALL_BODY_BYTES } from '../http-utils.js';
+import { keysRouteAnswer } from './marketplace-keys.js';
 import type { RequestContext } from './context.js';
 import { handleMarketplaceGatewayRoutes } from './marketplace-gateway.js';
 import { isMarketplaceGatewayRoute } from './marketplace-gateway-paths.js';
@@ -149,28 +149,6 @@ function idempotencyKeyOf(raw: unknown): string | undefined {
   return raw;
 }
 
-/** An access key's scopes from a request: a label, a budget in wei, and its services, rate and expiry if it limits them. */
-function scopesOf(body: Record<string, unknown>): AccessKeyScopes {
-  if (typeof body.label !== 'string' || body.label === '' || body.label.length > 100) throw new PlanError('label must be a short text');
-  const services = body.services ?? null;
-  if (services !== null && (!Array.isArray(services) || !services.every((s) => typeof s === 'string' && ethers.isHexString(s, 32)))) {
-    throw new PlanError('services must be a list of service ids');
-  }
-  const rps = body.rps ?? 5;
-  if (typeof rps !== 'number' || !Number.isSafeInteger(rps) || rps < 1 || rps > 1_000) throw new PlanError('rps must be a whole number from 1 to 1000');
-  const expiresAt = body.expiresAt ?? null;
-  if (expiresAt !== null && (typeof expiresAt !== 'number' || !Number.isSafeInteger(expiresAt) || expiresAt <= 0)) {
-    throw new PlanError('expiresAt must be a time in seconds');
-  }
-  return {
-    label: body.label,
-    budget: parseWei(body.budget, 'budget'),
-    services: services === null ? null : (services as string[]).map((s) => s.toLowerCase()),
-    rps,
-    expiresAt,
-  };
-}
-
 function gatewayOf(ctx: RequestContext): Gateway {
   if (!ctx.marketplaceGateway) throw new MarketplaceRefusal('MarketplaceOff');
   return ctx.marketplaceGateway;
@@ -258,15 +236,9 @@ async function answer(buyer: Buyer, method: string, route: string, ctx: RequestC
   if (method === 'GET' && route === '/accounts') return withRedactedAccountsError(await accountsView(buyer));
   if (method === 'GET' && route === '/accounts/contracts') return contractsView(buyer);
 
-  // GET, POST /keys and POST /keys/{keyId}/revoke: the gateway's access keys, the node admin's alone.
-  if (route === '/keys' && method === 'GET') {
-    if (!canAdministerNode(ctx.actor.authentication)) throw new MarketplaceRefusal('NodeAdminRequired');
-    return { keys: await gatewayOf(ctx).keys.list() };
-  }
-  if (route === '/keys' && method === 'POST') {
-    const { secret, key } = await gatewayOf(ctx).keys.make(scopesOf(await bodyOf(req)), Math.floor(Date.now() / 1000));
-    return { ...key, secret };
-  }
+  // GET, POST /keys, PUT /keys/{keyId} and POST /keys/{keyId}/revoke: the gateway's access keys, the node admin's alone.
+  const keyed = await keysRouteAnswer(method, route, ctx, () => bodyOf(req));
+  if (keyed !== undefined) return keyed;
   const revoke = /^\/keys\/([^/]+)\/revoke$/.exec(route);
   if (revoke && method === 'POST') {
     const key = await gatewayOf(ctx).keys.revoke(revoke[1]!, Math.floor(Date.now() / 1000));

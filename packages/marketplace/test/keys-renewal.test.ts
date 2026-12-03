@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: Apache-2.0
+/**
+ * Access keys made for an agent, and keys whose budget renews with the plan:
+ * what each is for is kept apart from the ledger's journal, read back after a
+ * restart, and changed by itself; a renewing key's budget holds for each
+ * epoch, against what its calls of that epoch cost, while another key's holds
+ * for its lifetime; and a key whose settings cannot be kept is revoked.
+ */
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AccessKeys, BUYER_LEDGER_FILE, KEY_SETTINGS_FILE, KeySettings, type KeptReceipt } from '../src/index.js';
+
+const SUBSCRIPTION = `0x${'0a'.repeat(32)}`;
+const AGENT = { id: 'hermes', name: 'Hermes' };
+const scopes = (budget: bigint, extra: object = {}) => ({ label: 'agent key', budget, services: null, rps: 1_000, expiresAt: null, ...extra });
+
+let dir: string;
+let calls = 0;
+
+/** A call of `epoch` accepted with a receipt worth `value`, as the gateway records it. */
+const accepted = (keyId: string, value: bigint, epoch: number): KeptReceipt => {
+  const nonce = String(calls++);
+  return {
+    callId: `0x${nonce.padStart(64, '0')}`, epoch, subscriptionId: SUBSCRIPTION, budgetIndex: 0, seller: '1', keyId,
+    request: { subscriptionId: SUBSCRIPTION, serviceId: SUBSCRIPTION, seller: '1', nonce, pricePerUnit: '1', maxUnits: '1000', maxValueWei: '1000', issuedAt: 1, expiry: 2 },
+    signature: '0x', receipt: { requestDigest: SUBSCRIPTION, resultCommitment: SUBSCRIPTION, units: String(value), valueWei: String(value), completedAt: 2 },
+    receiptSignature: '0x', state: 'held',
+  };
+};
+const ledgerTypes = async () => (await readFile(join(dir, BUYER_LEDGER_FILE), 'utf8')).trim().split('\n').map((l) => JSON.parse(l).type);
+
+beforeEach(async () => {
+  dir = await mkdtemp(join(tmpdir(), 'marketplace-keys-renewal-'));
+});
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await rm(dir, { recursive: true, force: true });
+});
+
+describe('a key made for an agent, renewing with the plan', () => {
+  it('shows what it is for, kept apart from the ledger and read back after a restart', async () => {
+    const keys = new AccessKeys(dir);
+    const { key, secret } = await keys.make(scopes(100n, { agent: AGENT, renewsWithPlan: true }), 1);
+    expect(key).toMatchObject({ agent: AGENT, renewsWithPlan: true, spent: '0', reserved: '0' });
+    const plain = (await keys.make(scopes(100n), 1)).key;
+    expect(plain).toMatchObject({ agent: null, renewsWithPlan: false });
+    expect(await keys.check(secret, 2)).toMatchObject({ ok: true, key: { agent: AGENT, renewsWithPlan: true } });
+    // The ledger's journal holds keys as before; the settings are a file of their own, the node's user's alone.
+    expect(await ledgerTypes()).toEqual(['key', 'key']);
+    expect(JSON.parse(await readFile(join(dir, KEY_SETTINGS_FILE), 'utf8'))).toEqual({ [key.keyId]: { agent: AGENT, renewsWithPlan: true } });
+    expect((await stat(join(dir, KEY_SETTINGS_FILE))).mode & 0o777).toBe(0o600);
+    expect(await new AccessKeys(dir).list()).toEqual(await keys.list());
+    // A key made for an agent alone does not renew.
+    expect((await keys.make(scopes(5n, { agent: AGENT }), 1)).key).toMatchObject({ agent: AGENT, renewsWithPlan: false });
+  });
+
+  it("holds its budget for each epoch, against what that epoch's calls cost, where another key's holds for its lifetime", async () => {
+    const keys = new AccessKeys(dir);
+    const renewing = (await keys.make(scopes(100n, { renewsWithPlan: true }), 1)).key;
+    const lifetime = (await keys.make(scopes(100n), 1)).key;
+    for (const k of [renewing, lifetime]) {
+      expect(await keys.reserve(k.keyId, 80n, 3)).toBe(true);
+      await keys.ledger.recordAccepted(accepted(k.keyId, 70n, 3), 5);
+      keys.release(k.keyId, 80n);
+    }
+    // Epoch 3: both have 30 left.
+    expect(await keys.reserve(renewing.keyId, 31n, 3)).toBe(false);
+    expect(await keys.reserve(lifetime.keyId, 31n, 3)).toBe(false);
+    // Epoch 4: the renewing key starts again; the other has what its lifetime left.
+    expect(await keys.reserve(renewing.keyId, 90n, 4)).toBe(true);
+    expect(await keys.reserve(lifetime.keyId, 31n, 4)).toBe(false);
+    keys.release(renewing.keyId, 90n);
+    const shown = async (epoch?: number) => Object.fromEntries((await keys.list(epoch)).map((k) => [k.keyId, k.spent]));
+    expect(await shown(3)).toEqual({ [renewing.keyId]: '70', [lifetime.keyId]: '70' });
+    expect(await shown(4)).toEqual({ [renewing.keyId]: '0', [lifetime.keyId]: '70' });
+    // Without an epoch, a key shows what all its calls cost, and its budget holds as a lifetime's.
+    expect(await shown()).toEqual({ [renewing.keyId]: '70', [lifetime.keyId]: '70' });
+    expect(await keys.reserve(renewing.keyId, 31n)).toBe(false);
+  });
+
+  it('changes whether it renews by itself, and finds no key it does not hold', async () => {
+    const keys = new AccessKeys(dir);
+    const { key } = await keys.make(scopes(100n, { agent: AGENT }), 1);
+    await keys.ledger.recordAccepted(accepted(key.keyId, 60n, 7), 5);
+    expect(await keys.setRenewal(key.keyId, true, 8)).toMatchObject({ agent: AGENT, renewsWithPlan: true, spent: '0' });
+    expect(await keys.reserve(key.keyId, 100n, 8)).toBe(true);
+    keys.release(key.keyId, 100n);
+    expect(await keys.setRenewal(key.keyId, false, 8)).toMatchObject({ agent: AGENT, renewsWithPlan: false, spent: '60' });
+    expect(await keys.reserve(key.keyId, 41n, 8)).toBe(false);
+    expect(await keys.setRenewal('dkgmk_none', true)).toBeNull();
+  });
+
+  it('is revoked when what it is for cannot be kept, and the make fails', async () => {
+    const keys = new AccessKeys(dir);
+    vi.spyOn(keys.settings, 'set').mockRejectedValueOnce(new Error('ENOSPC: no space left on device'));
+    await expect(keys.make(scopes(100n, { renewsWithPlan: true }), 1)).rejects.toThrow('ENOSPC');
+    expect(await keys.list()).toEqual([expect.objectContaining({ revoked: true, renewsWithPlan: false })]);
+  });
+});
+
+describe('the key settings file', () => {
+  it('is read again after a read that failed, and keeps one write at a time', async () => {
+    await writeFile(join(dir, KEY_SETTINGS_FILE), 'not json');
+    const settings = new KeySettings(dir);
+    await expect(settings.load()).rejects.toThrow();
+    await writeFile(join(dir, KEY_SETTINGS_FILE), JSON.stringify({ dkgmk_a: { renewsWithPlan: true } }));
+    expect([...(await settings.load())]).toEqual([['dkgmk_a', { renewsWithPlan: true }]]);
+    await Promise.all([settings.set('dkgmk_b', { renewsWithPlan: false }), settings.set('dkgmk_c', { agent: AGENT, renewsWithPlan: true })]);
+    expect(Object.keys(JSON.parse(await readFile(join(dir, KEY_SETTINGS_FILE), 'utf8')))).toEqual(['dkgmk_a', 'dkgmk_b', 'dkgmk_c']);
+  });
+
+  it('fails to read where it cannot be read, and so does the key list', async () => {
+    await mkdir(join(dir, KEY_SETTINGS_FILE));
+    await expect(new KeySettings(dir).load()).rejects.toMatchObject({ code: 'EISDIR' });
+    await expect(new AccessKeys(dir).list()).rejects.toMatchObject({ code: 'EISDIR' });
+  });
+});

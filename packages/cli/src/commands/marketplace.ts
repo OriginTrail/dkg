@@ -130,13 +130,28 @@ export function registerMarketplaceCommand(program: Command): void {
     .option('--service <serviceId...>', 'the services it may call; all by default')
     .option('--rps <n>', 'calls per second', '5')
     .option('--expires-at <seconds>', 'when it stops working')
-    .action((opts: { label: string; budget: string; service?: string[]; rps: string; expiresAt?: string }) => call('POST', '/keys', () => ({
-      label: opts.label,
-      budget: ethers.parseEther(opts.budget).toString(),
-      rps: Number(opts.rps),
-      ...(opts.service ? { services: opts.service } : {}),
-      ...(opts.expiresAt ? { expiresAt: Number(opts.expiresAt) } : {}),
-    })));
+    .option('--agent <id>', "the node's local agent integration it is for; its secret is shown here, to paste into the agent's settings")
+    .option('--renews-with-plan', 'its budget holds for each epoch the plan pays for, not for its lifetime')
+    .action((opts: { label: string; budget: string; service?: string[]; rps: string; expiresAt?: string; agent?: string; renewsWithPlan?: boolean }) =>
+      call('POST', '/keys', () => ({
+        label: opts.label,
+        budget: ethers.parseEther(opts.budget).toString(),
+        rps: Number(opts.rps),
+        ...(opts.service ? { services: opts.service } : {}),
+        ...(opts.expiresAt ? { expiresAt: Number(opts.expiresAt) } : {}),
+        ...(opts.agent ? { agentId: opts.agent } : {}),
+        ...(opts.renewsWithPlan ? { renewsWithPlan: true } : {}),
+      })));
+  keys
+    .command('renew <keyId> <state>')
+    .description("Whether a key's budget renews with the plan (on), holding for each epoch, or holds for its lifetime (off)")
+    .action((keyId: string, state: string) => {
+      if (state !== 'on' && state !== 'off') {
+        console.error('state must be on or off');
+        process.exit(1);
+      }
+      return call('PUT', `/keys/${id(keyId)}`, () => ({ renewsWithPlan: state === 'on' }));
+    });
   keys
     .command('revoke <keyId>')
     .description('Revoke an access key; it stops working at its next call')
