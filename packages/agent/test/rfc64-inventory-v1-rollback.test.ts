@@ -26,6 +26,7 @@ import {
   INVENTORY_V1_USER_VERSION,
   INVENTORY_V1_V4_USER_OBJECTS,
   INVENTORY_V1_V5_USER_OBJECTS,
+  INVENTORY_V1_V6_USER_VERSION,
   InventoryV1OpenError,
   normalizeInventoryV1SchemaSql,
   openInventoryV1,
@@ -1011,8 +1012,42 @@ describe('RFC-64 inventory rollback', () => {
     expect(RFC64_INVENTORY_ROLLBACK_FLOOR_USER_VERSION_V1).toBe(5);
   });
 
-  it('lists a release for the current schema and drops only additions in each down-migration', () => {
-    expect(INVENTORY_SCHEMA_FIRST_RELEASES_V1.at(-1)?.userVersion).toBe(INVENTORY_V1_USER_VERSION);
+  it.each([
+    ["INSERT INTO rfc64_swm_paged_heads VALUES('private','{}')"],
+    ["INSERT INTO rfc64_swm_paged_nodes VALUES('private','',x'01',NULL,NULL)"],
+    ["INSERT INTO rfc64_swm_paged_migrations VALUES('private','legacy',1,'{}')"],
+  ])('never restores stale v6 backups over active or in-progress paged custody: %s', async (insert) => {
+    const dataDir = dataDirectory();
+    await writeV5(dataDir);
+    close(await open(dataDir));
+    const path = databasePath(dataDir);
+    const db = new DatabaseSync(path);
+    db.exec(insert);
+    db.close();
+    for (const target of [6, 5, 4, 0]) {
+      expect(() => planRfc64InventoryRollbackV1(dataDir, target)).toThrow(/paged inventory/);
+      const beforeChange = vi.fn();
+      await expect(prepareRfc64InventoryForRollbackV1(dataDir, target, { beforeChange }))
+        .rejects.toMatchObject({ reason: 'incompatible-inventory-head' });
+      expect(beforeChange).not.toHaveBeenCalled();
+    }
+    expect(headerUserVersion(path)).toBe(7);
+  });
+
+  it('removes only the three empty additions when returning a pristine schema to v6', async () => {
+    const dataDir=dataDirectory();
+    close(await open(dataDir));
+    const result=await prepareRfc64InventoryForRollbackV1(dataDir, 6);
+    result.release();
+    expect(result).toMatchObject({outcome:'downgraded',fromVersion:7,toVersion:6});
+    const reopened=new DatabaseSync(databasePath(dataDir), {readOnly:true});
+    try {
+      expect(reopened.prepare("SELECT name FROM sqlite_schema WHERE name GLOB 'rfc64_swm_paged_*'").all()).toEqual([]);
+    } finally { reopened.close(); }
+  });
+
+  it('lists published schemas only and drops only additions in each down-migration', () => {
+    expect(INVENTORY_SCHEMA_FIRST_RELEASES_V1.at(-1)?.userVersion).toBe(INVENTORY_V1_V6_USER_VERSION);
     expect(INVENTORY_SCHEMA_DOWNGRADES_V1[0]?.fromObjects).toBe(INVENTORY_V1_USER_OBJECTS);
     for (const step of INVENTORY_SCHEMA_DOWNGRADES_V1) {
       const dropped = Object.keys(step.fromObjects).filter((name) => !(name in step.toObjects));

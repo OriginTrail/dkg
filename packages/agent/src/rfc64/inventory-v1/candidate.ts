@@ -1,3 +1,5 @@
+import { verifyPagedInventoryProof } from './paged-inventory.js';
+import { PagedInventoryAuthority, type PagedAuthorityOperations } from './paged-inventory-authority.js';
 import { FinalizedPrivateRepairPersistenceV1 } from './finalized-private-repair-persistence.js';
 import { inventoryPersistenceFailure, inheritInventoryPersistenceFailure } from '../inventory-persistence-failure.js';
 import { type Rfc64SwmAuthorInventoryOperationsV1 } from './swm-author-inventory-contracts.js';
@@ -30,7 +32,9 @@ import {
   computeAuthorCatalogKeyDigestV1,
   computeAuthorCatalogRowDigestV1,
   computeAuthorCatalogScopeDigestV1,
+  computeSwmAuthorInventoryScopeDigestV1,
   deriveAuthorCatalogScopeFromHeadV1,
+  deriveSwmAuthorInventoryScopeFromHeadV1,
   parseCanonicalSignedAuthorCatalogHeadEnvelopeV1,
   parseCanonicalDecimalU64,
   readVerifiedAuthorCatalogBucketDescriptorV1,
@@ -333,6 +337,9 @@ export interface Rfc64InventoryV1CandidateApi
   extends Rfc64SwmAuthorInventoryOperationsV1,
     Rfc64FinalizedPrivatePlacementRepairOperationsV1,
     Rfc64UnregisteredAuthoritySeedOperationsV1 {
+  maintainPagedSwmAuthorInventory: PagedAuthorityOperations['maintainPagedSwmAuthorInventory'];
+  removePagedSwmAuthorInventory: PagedAuthorityOperations['removePagedSwmAuthorInventory'];
+  readPagedSwmAuthorInventoryProof: PagedAuthorityOperations['readPagedSwmAuthorInventoryProof'];
   purgeNextStartupStaleCandidateBatch(): CandidateSessionGcBatchResultV1;
   createCandidateSession(): CandidateSessionV1;
   putVerifiedCandidateBucket(load: VerifiedCandidateBucketLoadV1): CandidateBucketPutResultV1;
@@ -650,6 +657,22 @@ export class CandidateInventoryV1 implements Rfc64InventoryV1CandidateApi {
     statement: operation => this.statement(operation),
     error: swmAuthorInventoryErrorV1,
   });
+  readonly #paged = new PagedInventoryAuthority({
+    db: () => { this.assertOpen(); return this.database; },
+    read: operation => this.readTransaction(operation),
+    write: (label, operation) => this.writeTransaction(label, operation),
+    legacy: (scope, author) => this.readTransaction(() => this.#swmAuthorInventory.read(encodeSwmAuthorInventoryKeyV1(scope, author, swmAuthorInventoryErrorV1))),
+    legacyDigest: (scope, author) => this.#swmAuthorInventory.readHeadDigest(encodeSwmAuthorInventoryKeyV1(scope, author, swmAuthorInventoryErrorV1)),
+  });
+  maintainPagedSwmAuthorInventory(input: Parameters<PagedAuthorityOperations['maintainPagedSwmAuthorInventory']>[0]) {
+    return this.#paged.mutate(input);
+  }
+  removePagedSwmAuthorInventory(input: Parameters<PagedAuthorityOperations['removePagedSwmAuthorInventory']>[0]) {
+    return this.#paged.mutate(input);
+  }
+  readPagedSwmAuthorInventoryProof(input: Parameters<PagedAuthorityOperations['readPagedSwmAuthorInventoryProof']>[0]) {
+    return this.#paged.proof(input);
+  }
   #startupPurgeDone = false;
   #committedOverruns = 0;
   #available = true;
@@ -858,7 +881,11 @@ export class CandidateInventoryV1 implements Rfc64InventoryV1CandidateApi {
 
   listSwmAuthorInventoryScopesV1(): ReturnType<Rfc64SwmAuthorInventoryOperationsV1['listSwmAuthorInventoryScopesV1']> {
     this.assertOpen();
-    return this.readTransaction(() => this.#swmAuthorInventory.listScopes());
+    return this.readTransaction(() => {
+      const scopes = new Map(this.#swmAuthorInventory.listScopes().map(scope => [computeSwmAuthorInventoryScopeDigestV1(scope), scope]));
+      for (const scope of this.#paged.scopes()) scopes.set(computeSwmAuthorInventoryScopeDigestV1(scope), scope);
+      return Object.freeze([...scopes.values()]);
+    });
   }
 
   readSwmAuthorInventoryHeadDigestV1(
@@ -870,7 +897,7 @@ export class CandidateInventoryV1 implements Rfc64InventoryV1CandidateApi {
     const key = encodeSwmAuthorInventoryKeyV1(
       inventoryScopeDigest, authorAddress, swmAuthorInventoryErrorV1,
     );
-    return this.readTransaction(() => persistence.readHeadDigest(key));
+    return this.readTransaction(() => this.#paged.activeDigest(inventoryScopeDigest, authorAddress) ?? persistence.readHeadDigest(key));
   }
 
   readSwmAuthorInventoryRowV1(
@@ -883,6 +910,8 @@ export class CandidateInventoryV1 implements Rfc64InventoryV1CandidateApi {
     const key = encodeSwmAuthorInventoryKeyV1(
       inventoryScopeDigest, authorAddress, swmAuthorInventoryErrorV1,
     );
+    const paged = this.#paged.proof({ inventoryScopeDigest, authorAddress, kaUal });
+    if (paged) return verifyPagedInventoryProof(inventoryScopeDigest, paged.head.payload.root, kaUal, paged.proof);
     return this.readTransaction(() => persistence.readRow(key, kaUal));
   }
 
@@ -897,7 +926,10 @@ export class CandidateInventoryV1 implements Rfc64InventoryV1CandidateApi {
       authorAddress,
       swmAuthorInventoryErrorV1,
     );
-    return this.readTransaction(() => persistence.read(key));
+    return this.readTransaction(() => {
+      if (this.#paged.activeDigest(inventoryScopeDigest, authorAddress)) throw new Error('Paged inventory requires a bounded proof');
+      return persistence.read(key);
+    });
   }
 
   deleteSwmAuthorInventoryV1(input: DeleteSwmAuthorInventoryInputV1): void {
@@ -910,6 +942,7 @@ export class CandidateInventoryV1 implements Rfc64InventoryV1CandidateApi {
     );
     const expectedHead = digest32ToSqlBlobV1(input.expectedCurrentHeadDigest);
     const deleteExact = (): void => {
+      this.#paged.assertLegacyWritable(input.inventoryScopeDigest);
       const current = persistence.read(key);
       if (current === null) return;
       if (current.head.objectDigest !== input.expectedCurrentHeadDigest) {
@@ -955,10 +988,10 @@ export class CandidateInventoryV1 implements Rfc64InventoryV1CandidateApi {
     try {
       return this.writeTransaction(
         'compare-and-swap SWM author inventory',
-        () => persistence.apply(prepared),
+        () => { this.#paged.assertLegacyWritable(computeSwmAuthorInventoryScopeDigestV1(deriveSwmAuthorInventoryScopeFromHeadV1(input.snapshot.head.payload))); return persistence.apply(prepared); },
         {
           resolve: () => persistence.resolve(prepared),
-          retry: () => persistence.apply(prepared),
+          retry: () => { this.#paged.assertLegacyWritable(computeSwmAuthorInventoryScopeDigestV1(deriveSwmAuthorInventoryScopeFromHeadV1(input.snapshot.head.payload))); return persistence.apply(prepared); },
           resolvedCommittedResult: () => Object.freeze({
             status: 'applied' as const,
             snapshot: prepared.snapshot,
@@ -987,10 +1020,10 @@ export class CandidateInventoryV1 implements Rfc64InventoryV1CandidateApi {
     try {
       return this.writeTransaction(
         'compare-and-swap exact-merge SWM author inventory',
-        () => persistence.applyExactMerge(prepared),
+        () => { this.#paged.assertLegacyWritable(computeSwmAuthorInventoryScopeDigestV1(deriveSwmAuthorInventoryScopeFromHeadV1(input.snapshot.head.payload))); return persistence.applyExactMerge(prepared); },
         {
           resolve: () => persistence.resolveExactMerge(prepared),
-          retry: () => persistence.applyExactMerge(prepared),
+          retry: () => { this.#paged.assertLegacyWritable(computeSwmAuthorInventoryScopeDigestV1(deriveSwmAuthorInventoryScopeFromHeadV1(input.snapshot.head.payload))); return persistence.applyExactMerge(prepared); },
           resolvedCommittedResult: () => Object.freeze({
             status: 'applied' as const,
             snapshot: prepared.snapshot,

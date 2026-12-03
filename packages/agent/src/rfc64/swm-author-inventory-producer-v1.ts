@@ -417,7 +417,7 @@ function clampSuccessorIssuedAtV1(
   return issuedAt.toString() as TimestampMsV1;
 }
 
-function prepareInput(input: MaintainRfc64SwmAuthorInventoryInputV1): Readonly<{
+export function prepareInput(input: MaintainRfc64SwmAuthorInventoryInputV1): Readonly<{
   scope: Readonly<SwmAuthorInventoryScopeV1>;
   row: Readonly<SwmAuthorInventoryRowV1>;
   issuedAt: TimestampMsV1;
@@ -502,7 +502,7 @@ function prepareMergeInput(input: MergeRfc64SwmAuthorInventoryRowsInputV1): Read
   }
 }
 
-function prepareRemovalInput(input: RemoveRfc64SwmAuthorInventoryInputV1): Readonly<{
+export function prepareRemovalInput(input: RemoveRfc64SwmAuthorInventoryInputV1): Readonly<{
   scope: Readonly<SwmAuthorInventoryScopeV1>;
   expectedRow: Readonly<Rfc64ConfirmedSwmAuthorInventoryRowIdentityV1>;
   issuedAt: TimestampMsV1;

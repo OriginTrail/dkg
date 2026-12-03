@@ -504,6 +504,16 @@ class InventoryV1Foundation implements Rfc64InventoryV1Foundation {
     return this.#candidate.compareAndSwapAppliedCatalogHeadV1(input);
   }
 
+  maintainPagedSwmAuthorInventory(input: Parameters<Rfc64InventoryV1CandidateApi['maintainPagedSwmAuthorInventory']>[0]) {
+    this.requireOpen(); return this.#candidate.maintainPagedSwmAuthorInventory(input);
+  }
+  removePagedSwmAuthorInventory(input: Parameters<Rfc64InventoryV1CandidateApi['removePagedSwmAuthorInventory']>[0]) {
+    this.requireOpen(); return this.#candidate.removePagedSwmAuthorInventory(input);
+  }
+  readPagedSwmAuthorInventoryProof(input: Parameters<Rfc64InventoryV1CandidateApi['readPagedSwmAuthorInventoryProof']>[0]) {
+    this.requireOpen(); return this.#candidate.readPagedSwmAuthorInventoryProof(input);
+  }
+
   listSwmAuthorInventoryScopesV1(): ReturnType<Rfc64SwmAuthorInventoryOperationsV1['listSwmAuthorInventoryScopesV1']> {
     this.requireOpen();
     return this.#candidate.listSwmAuthorInventoryScopesV1();

@@ -18,6 +18,11 @@
       "import": "./dist/rfc64/public-catalog-activation-config-v1.js",
       "default": "./dist/rfc64/public-catalog-activation-config-v1.js"
     },
+    "./rfc64/inventory-v1/paged-membership": {
+      "types": "./dist/rfc64/inventory-v1/paged-membership.d.ts",
+      "import": "./dist/rfc64/inventory-v1/paged-membership.js",
+      "default": "./dist/rfc64/inventory-v1/paged-membership.js"
+    },
     "./rfc64/inventory-v1/rollback": {
       "types": "./dist/rfc64/inventory-v1/rollback.d.ts",
       "import": "./dist/rfc64/inventory-v1/rollback.js",

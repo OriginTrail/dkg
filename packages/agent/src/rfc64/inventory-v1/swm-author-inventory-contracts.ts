@@ -1,3 +1,4 @@
+import type { PagedAuthorityOperations } from './paged-inventory-authority.js';
 import type {
   Digest32V1,
   EvmAddressV1,
@@ -84,7 +85,7 @@ export interface DeleteSwmAuthorInventoryInputV1 {
   readonly expectedCurrentHeadDigest: Digest32V1;
 }
 
-export interface Rfc64SwmAuthorInventoryOperationsV1 {
+export interface Rfc64SwmAuthorInventoryOperationsV1 extends Partial<PagedAuthorityOperations> {
   /** Durable discovery includes empty heads and authors not registered locally. */
   listSwmAuthorInventoryScopesV1(): readonly SwmAuthorInventoryScopeV1[];
   readSwmAuthorInventoryHeadDigestV1(
@@ -117,6 +118,17 @@ export function createRfc64SwmAuthorInventoryOperationsViewV1(
   requireOwnerOpen: () => void,
 ): Rfc64SwmAuthorInventoryOperationsV1 {
   return Object.freeze({
+    ...(inventory.maintainPagedSwmAuthorInventory && inventory.removePagedSwmAuthorInventory && inventory.readPagedSwmAuthorInventoryProof ? {
+      maintainPagedSwmAuthorInventory: (input: Parameters<PagedAuthorityOperations['maintainPagedSwmAuthorInventory']>[0]) => {
+        requireOwnerOpen(); return inventory.maintainPagedSwmAuthorInventory!(input);
+      },
+      removePagedSwmAuthorInventory: (input: Parameters<PagedAuthorityOperations['removePagedSwmAuthorInventory']>[0]) => {
+        requireOwnerOpen(); return inventory.removePagedSwmAuthorInventory!(input);
+      },
+      readPagedSwmAuthorInventoryProof: (input: Parameters<PagedAuthorityOperations['readPagedSwmAuthorInventoryProof']>[0]) => {
+        requireOwnerOpen(); return inventory.readPagedSwmAuthorInventoryProof!(input);
+      },
+    } : {}),
     listSwmAuthorInventoryScopesV1: () => {
       requireOwnerOpen();
       return inventory.listSwmAuthorInventoryScopesV1();
