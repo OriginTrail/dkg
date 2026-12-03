@@ -49,6 +49,10 @@ This discovery map is derived from the [maintained Node Skill](https://github.co
 | `dkg_send_message` | `POST /api/chat` |
 | `dkg_read_messages` | `GET /api/messages` |
 | `dkg_invoke_skill` | `POST /api/invoke-skill` |
+| `dkg_marketplace_services` | `GET /api/marketplace/agent/services` |
+| `dkg_marketplace_buy` | `POST /api/marketplace/agent/purchases/preview` + `POST /api/marketplace/agent/purchases` |
+| `dkg_marketplace_call` | `POST /api/marketplace/agent/chat` |
+| `dkg_marketplace_budget` | `GET /api/marketplace/agent` |
 <!-- END GENERATED: tool-routes -->
 
 For complete inputs, response handling, authentication, and async recovery, use [the HTTP application guide](../build/http-application.md), [API reference](api.md), and [Node Skill](node-skill.md). The mapping is generated from documentation, not inferred from executable routes; release smoke tests remain necessary.
