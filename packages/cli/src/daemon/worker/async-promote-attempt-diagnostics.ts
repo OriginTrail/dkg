@@ -4,6 +4,7 @@ import type {
 } from '@origintrail-official/dkg-agent';
 import { jobFailureText, type PromoteJob } from '@origintrail-official/dkg-publisher';
 import { isStoreOperationTimeoutError, isStoreSchedulerBusyError } from '@origintrail-official/dkg-storage';
+import { SHARE_INVENTORY_SIZE_DIAGNOSTIC } from '../share-inventory-limit.js';
 import { diagnosticPromoteStage } from '../promote-stage-diagnostics.js';
 import {
   safePromoteErrorIdentity,
@@ -178,7 +179,8 @@ export function logPromoteAttemptFailure(input: {
         maxAttempts: input.job.attempt.maxRetries,
         promoteStartedMarkerPersisted: input.promoteStarted,
         swmCommitObserved: false,
-        stage: diagnosticPromoteStage(input.message),
+        stage: input.classified.diagnostic?.code === SHARE_INVENTORY_SIZE_DIAGNOSTIC.code
+          ? SHARE_INVENTORY_SIZE_DIAGNOSTIC.stage : diagnosticPromoteStage(input.message),
         classification: input.classified.classification,
         retryable: input.classified.retryable,
         errorName: input.classified.diagnostic?.name
