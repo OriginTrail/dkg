@@ -30,6 +30,7 @@ import { dkgDir, resolveChainConfig } from '../../config.js';
 import { loadPublisherWallets } from '../../publisher-wallets.js';
 import { deriveBlockExplorerUrl, jsonResponse, respondIfChainRpcTransportError, sanitizeRpcMessage } from '../http-utils.js';
 import { withNetworkMarketplaceContextGraph } from '../marketplace-network-default.js';
+import { runningMarketplaceBlock, withPendingLanding, withPendingService } from '../marketplace-saved-config.js';
 import type { RequestContext } from './context.js';
 
 const PREFIX = '/api/marketplace';
@@ -97,7 +98,8 @@ export function adminOnly(ctx: RequestContext, what = "read landing and the node
  * own record of it.
  */
 function graphOf(ctx: RequestContext): { id: string; admitted: boolean } | null {
-  const id = (withNetworkMarketplaceContextGraph({ marketplace: ctx.config.marketplace ?? {} }, ctx.network).marketplace as MarketplaceConfig).contextGraphId;
+  const running = runningMarketplaceBlock(ctx.config) ?? {};
+  const id = (withNetworkMarketplaceContextGraph({ marketplace: running }, ctx.network).marketplace as MarketplaceConfig).contextGraphId;
   if (typeof id !== 'string' || id.trim() === '') return null;
   return { id, admitted: ctx.agent.getSubscribedContextGraphs().get(id)?.subscribed === true };
 }
@@ -130,12 +132,20 @@ const readiness: SellerRead = (ctx) => readinessView({
   peerId: ctx.agent.peerId,
 });
 
-const offerings: SellerRead = (ctx) => sellerServicesView(sellerOf(ctx), ctx.marketplaceGateway);
+/** The chain's explorer, for a batch's transaction: the node config's, or the one its chain id has; `null` for none. */
+export function explorerOf(ctx: RequestContext): string | null {
+  return ctx.config.blockExplorerUrl ?? deriveBlockExplorerUrl(resolveChainConfig(ctx.config, ctx.network)?.chainId) ?? null;
+}
 
-const landing: SellerRead = (ctx) => {
+// The services and landing carry the settings saved for them since the node started, which it applies once it restarts.
+const offerings: SellerRead = async (ctx) => {
+  const answer = await sellerServicesView(sellerOf(ctx), ctx.marketplaceGateway);
+  return { ...answer, services: answer.services.map((s) => withPendingService(ctx.config, s)) };
+};
+
+const landing: SellerRead = async (ctx) => {
   adminOnly(ctx);
-  const explorer = ctx.config.blockExplorerUrl ?? deriveBlockExplorerUrl(resolveChainConfig(ctx.config, ctx.network)?.chainId) ?? null;
-  return landingPageView(sellerOf(ctx), explorer);
+  return withPendingLanding(ctx.config, await landingPageView(sellerOf(ctx), explorerOf(ctx)));
 };
 
 const wallets: SellerRead = async (ctx) => {

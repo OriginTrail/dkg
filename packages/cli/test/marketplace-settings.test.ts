@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: Apache-2.0
+/**
+ * The marketplace's settings routes against MockChainAdapter: PUT /settings,
+ * PUT /seller/offerings/:serviceId and PUT /seller/landing/settings write the
+ * node config's `marketplace` block, checked as the node checks it when it
+ * starts, for the node-admin token alone; the running node keeps the block it
+ * started with, so each answer, GET /status, the services and landing carry
+ * what was saved beside what runs, and `restartNeeded`, until it restarts; a
+ * check or a save that fails changes nothing; and the `dkg marketplace`
+ * commands for each.
+ */
+import { EventEmitter } from 'node:events';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Command } from 'commander';
+import { ethers } from 'ethers';
+import { MockChainAdapter, marketplaceChainOf, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
+import { Seller, serviceIdOf } from '@origintrail-official/dkg-marketplace';
+import { ApiClient } from '../src/api-client.js';
+import { registerMarketplaceCommand } from '../src/commands/marketplace.js';
+import type { DkgConfig } from '../src/config.js';
+import { saveMarketplaceBlock } from '../src/daemon/marketplace-saved-config.js';
+import { handleMarketplaceRoutes } from '../src/daemon/routes/marketplace.js';
+import type { RequestContext } from '../src/daemon/routes/context.js';
+import { requestAuthentication } from './_helpers/request-authentication.js';
+
+const SIGNER = new ethers.Wallet(`0x${'22'.repeat(32)}`);
+const SECOND = ethers.getAddress(`0x${'0d'.repeat(20)}`);
+const AGENT = ethers.getAddress(`0x${'0c'.repeat(20)}`);
+const MODEL = 'urn:test:model:settings';
+const A = serviceIdOf(MODEL);
+const nodeAdmin = requestAuthentication({ kind: 'nodeOperator' });
+const agentToken = requestAuthentication({ kind: 'agent', agentAddress: AGENT });
+const SERVICE = { model: MODEL, pricePerUnit: '10', backend: { kind: 'llamacpp', baseUrl: 'http://127.0.0.1:8080/v1', model: 'local-model' } };
+
+let dir: string;
+let home: string;
+let homeBefore: string | undefined;
+let mock: MockChainAdapter;
+let chain: MarketplaceChainAdapter | null;
+let config: DkgConfig;
+let seller: Seller | undefined;
+
+async function api(method: string, path: string, body?: unknown, authentication = nodeAdmin): Promise<{ status: number; body: any }> {
+  const res: any = Object.assign(new EventEmitter(), { statusCode: 0, body: '', writableEnded: false });
+  res.writeHead = (status: number) => { res.statusCode = status; };
+  res.setHeader = () => undefined;
+  res.end = (text: string) => { res.body = text; res.writableEnded = true; };
+  const req: any = Object.assign(new EventEmitter(), { method, url: path });
+  if (body !== undefined) req.__dkgPrebufferedBody = Buffer.from(typeof body === 'string' ? body : JSON.stringify(body));
+  const url = new URL(`http://127.0.0.1${path}`);
+  await handleMarketplaceRoutes({
+    req, res, url, path: url.pathname, config, network: { chain: { chainId: 'base:84532' } }, actor: { authentication },
+    agent: { marketplaceChain: () => chain, getSubscribedContextGraphs: () => new Map(), peerId: 'node-peer' },
+    opWallets: { wallets: [{ address: SIGNER.address }, { address: SECOND }] },
+    marketplaceSeller: seller,
+  } as unknown as RequestContext);
+  return { status: res.statusCode, body: res.body ? JSON.parse(res.body) : undefined };
+}
+
+const saved = async () => JSON.parse(await readFile(join(home, 'config.json'), 'utf8')) as DkgConfig;
+
+async function startedSeller(): Promise<Seller> {
+  const s = new Seller({
+    chain: chain!, dir, signer: SIGNER.address, peerId: 'node-peer', stopServingSeconds: 180, tickSeconds: 300,
+    services: [{
+      model: MODEL, serviceId: A, pricePerUnit: 10n, capacity: null, provenance: 'weights-pinned', backendTimeoutMs: 60_000,
+      connector: { kind: 'llamacpp', host: '127.0.0.1:8080', complete: async () => ({ content: 'synthetic answer', promptTokens: 1, completionTokens: 1 }) },
+    }],
+  });
+  await s.load();
+  await s.tick();
+  return s;
+}
+
+beforeEach(async () => {
+  dir = await mkdtemp(join(tmpdir(), 'marketplace-settings-'));
+  home = await mkdtemp(join(tmpdir(), 'marketplace-settings-home-'));
+  homeBefore = process.env.DKG_HOME;
+  process.env.DKG_HOME = home;
+  mock = new MockChainAdapter('mock:31337', SIGNER.address);
+  mock.setMockACKSigner(SIGNER);
+  await mock.ensureProfile();
+  chain = marketplaceChainOf(mock)!;
+  config = { nodeRole: 'core', marketplace: { enabled: false } } as unknown as DkgConfig;
+  seller = undefined;
+});
+afterEach(async () => {
+  vi.restoreAllMocks();
+  if (homeBefore === undefined) delete process.env.DKG_HOME;
+  else process.env.DKG_HOME = homeBefore;
+  await rm(dir, { recursive: true, force: true });
+  await rm(home, { recursive: true, force: true });
+});
+
+describe('PUT /settings', () => {
+  it('saves the settings while buying and selling are off, and answers the status that runs with the settings saved beside it', async () => {
+    const answer = await api('PUT', '/api/marketplace/settings', { buying: true, buyerWallet: SECOND, tracUsd: 0.4 });
+    expect(answer.status).toBe(200);
+    expect(answer.body).toMatchObject({
+      buying: false, selling: false, buyerWallet: SIGNER.address, fx: { tracUsd: null },
+      restartNeeded: true, pendingSettings: { buying: true, selling: false, buyerWallet: SECOND, tracUsd: 0.4 },
+    });
+    expect((await saved()).marketplace).toEqual({ enabled: true, buyerWallet: SECOND, fx: { tracUsd: 0.4, source: 'operator', asOf: expect.any(Number) } });
+    // GET /status carries them until the node restarts, for any valid token.
+    expect((await api('GET', '/api/marketplace/status', undefined, agentToken)).body).toMatchObject({ buying: false, restartNeeded: true, pendingSettings: { buying: true } });
+  });
+
+  it('answers what was saved back as the node runs as no change', async () => {
+    await api('PUT', '/api/marketplace/settings', { tracUsd: 0.4 });
+    const answer = await api('PUT', '/api/marketplace/settings', { tracUsd: null });
+    expect(answer.body.restartNeeded).toBe(false);
+    expect(answer.body.pendingSettings).toBeUndefined();
+    expect((await saved()).marketplace).toEqual({ enabled: false });
+  });
+
+  it('refuses a caller without the node-admin token, a setting the node would not start with, and a node without a chain, saving nothing', async () => {
+    expect(await api('PUT', '/api/marketplace/settings', { buying: true }, agentToken)).toMatchObject({ status: 403, body: { code: 'NodeAdminRequired' } });
+    expect(await api('PUT', '/api/marketplace/settings', { buyerWallet: AGENT })).toMatchObject({ status: 400, body: { code: 'InvalidRequest', error: expect.stringMatching(/not one of this node's operational wallets/) } });
+    expect(await api('PUT', '/api/marketplace/settings', { selling: true })).toMatchObject({ status: 400, body: { error: expect.stringMatching(/must list at least one service/) } });
+    expect(await api('PUT', '/api/marketplace/settings', 'not json')).toMatchObject({ status: 400, body: { code: 'InvalidRequest', error: 'the body must be a JSON object' } });
+    expect(await api('PUT', '/api/marketplace/settings', { enabled: true })).toMatchObject({ status: 400 });
+    chain = null;
+    expect(await api('PUT', '/api/marketplace/settings', { buying: true })).toMatchObject({ status: 503, body: { code: 'MarketplaceOff' } });
+    await expect(readFile(join(home, 'config.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(config.marketplace).toEqual({ enabled: false });
+  });
+
+  it('turns selling on once a service is listed', async () => {
+    config.marketplace = { enabled: false, seller: { enabled: false, services: [SERVICE] } } as DkgConfig['marketplace'];
+    const answer = await api('PUT', '/api/marketplace/settings', { selling: true });
+    expect(answer.body).toMatchObject({ selling: false, restartNeeded: true, pendingSettings: { selling: true } });
+    expect((await saved()).marketplace).toMatchObject({ seller: { enabled: true, services: [SERVICE] } });
+  });
+});
+
+describe("a service's settings", () => {
+  it('need selling on, the node-admin token, and a service the node sells', async () => {
+    expect(await api('PUT', `/api/marketplace/seller/offerings/${A}`, { tools: true })).toMatchObject({ status: 503, body: { code: 'MarketplaceOff' } });
+    seller = await startedSeller();
+    expect(await api('PUT', `/api/marketplace/seller/offerings/${A}`, { tools: true }, agentToken)).toMatchObject({ status: 403 });
+    expect(await api('PUT', `/api/marketplace/seller/offerings/0x${'99'.repeat(32)}`, { tools: true })).toMatchObject({ status: 404, body: { code: 'ServiceNotFound' } });
+    // A service the node sells that its config no longer lists.
+    config.marketplace = { enabled: false, seller: { enabled: true, services: [] } } as DkgConfig['marketplace'];
+    expect(await api('PUT', `/api/marketplace/seller/offerings/${A}`, { tools: true })).toMatchObject({ status: 404, body: { code: 'ServiceNotFound', args: [A] } });
+  });
+
+  it("save a service's settings, answered and listed beside those it runs with until the node restarts", async () => {
+    config.marketplace = { enabled: false, seller: { enabled: true, services: [SERVICE] } } as DkgConfig['marketplace'];
+    seller = await startedSeller();
+    const answer = await api('PUT', `/api/marketplace/seller/offerings/${A.toUpperCase().replace('0X', '0x')}`, { baseUrl: 'http://127.0.0.1:9090/v1', capacity: 3, timeoutMs: 20_000 });
+    expect(answer.status).toBe(200);
+    expect(answer.body).toMatchObject({
+      serviceId: A, capacity: null, timeoutMs: 60_000, backend: { host: '127.0.0.1:8080' },
+      pendingSettings: { baseUrl: 'http://127.0.0.1:9090/v1', capacity: 3, timeoutMs: 20_000 }, restartNeeded: true,
+    });
+    expect((await saved()).marketplace).toMatchObject({ seller: { services: [{ ...SERVICE, capacity: 3, backend: { ...SERVICE.backend, baseUrl: 'http://127.0.0.1:9090/v1', timeoutMs: 20_000 } }] } });
+    expect((await api('GET', '/api/marketplace/seller/offerings', undefined, agentToken)).body.services[0]).toMatchObject({ pendingSettings: { capacity: 3 } });
+    expect((await api('GET', '/api/marketplace/status')).body).toMatchObject({ restartNeeded: true });
+    expect((await api('GET', '/api/marketplace/status')).body.pendingSettings).toBeUndefined();
+  });
+
+  it("refuse a call service's limits and a backend the node would not start, saving nothing", async () => {
+    config.marketplace = { enabled: false, seller: { enabled: true, services: [SERVICE] } } as DkgConfig['marketplace'];
+    seller = await startedSeller();
+    expect(await api('PUT', `/api/marketplace/seller/offerings/${A}`, { maxRows: 100 })).toMatchObject({ status: 400 });
+    expect(await api('PUT', `/api/marketplace/seller/offerings/${A}`, { baseUrl: 'http://gpu-2.example/v1' })).toMatchObject({ status: 400, body: { error: expect.stringMatching(/loopback/) } });
+    await expect(readFile(join(home, 'config.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+    // The price route is the price route's.
+    expect(await api('PUT', `/api/marketplace/seller/offerings/${A}/price`, { price: '25' })).toMatchObject({ status: 200, body: { nextPrice: '25' } });
+  });
+});
+
+describe('the landing settings', () => {
+  it('need selling on and all three settings', async () => {
+    expect(await api('PUT', '/api/marketplace/seller/landing/settings', { landingIntervalMinutes: 60, nearLimitShare: 0.5, stopServingSeconds: 180 }))
+      .toMatchObject({ status: 503, body: { code: 'MarketplaceOff' } });
+    seller = await startedSeller();
+    expect(await api('PUT', '/api/marketplace/seller/landing/settings', { landingIntervalMinutes: 60 })).toMatchObject({ status: 400 });
+  });
+
+  it('save them, answered and shown on landing beside those the seller runs with until the node restarts', async () => {
+    config.marketplace = { enabled: false, seller: { enabled: true, services: [SERVICE] } } as DkgConfig['marketplace'];
+    seller = await startedSeller();
+    const answer = await api('PUT', '/api/marketplace/seller/landing/settings', { landingIntervalMinutes: 60, nearLimitShare: 0.25, stopServingSeconds: 240 });
+    expect(answer.body).toMatchObject({
+      settings: { landingIntervalMinutes: 120, nearLimitShare: 0.5, stopServingSeconds: 180 },
+      pendingSettings: { landingIntervalMinutes: 60, nearLimitShare: 0.25, stopServingSeconds: 240 },
+      restartNeeded: true,
+    });
+    expect((await saved()).marketplace).toMatchObject({ seller: { stopServingSeconds: 240, landing: { landingIntervalMinutes: 60, nearLimitShare: 0.25 } } });
+    expect((await api('GET', '/api/marketplace/seller/landing')).body.pendingSettings).toEqual({ landingIntervalMinutes: 60, nearLimitShare: 0.25, stopServingSeconds: 240 });
+    // Saved back as the seller runs, landing waits for nothing.
+    const back = await api('PUT', '/api/marketplace/seller/landing/settings', { landingIntervalMinutes: 120, nearLimitShare: 0.5, stopServingSeconds: 180 });
+    expect(back.body.pendingSettings).toBeUndefined();
+    expect(back.body.restartNeeded).toBe(true);
+  });
+});
+
+describe('saving the block', () => {
+  it('takes turns, and a save that fails leaves the config as it was', async () => {
+    const writes: unknown[] = [];
+    const save = async (c: DkgConfig) => { writes.push(structuredClone(c.marketplace)); };
+    await Promise.all([
+      saveMarketplaceBlock(config, (b) => ({ ...(b as object), first: 1 }), save),
+      saveMarketplaceBlock(config, (b) => ({ ...(b as object), second: 2 }), save),
+    ]);
+    expect(writes).toEqual([{ enabled: false, first: 1 }, { enabled: false, first: 1, second: 2 }]);
+    await expect(saveMarketplaceBlock(config, () => ({ third: 3 }), async () => { throw new Error('disk full'); })).rejects.toThrow('disk full');
+    expect(config.marketplace).toEqual({ enabled: false, first: 1, second: 2 });
+    // A change that throws saves nothing, and the next save still runs.
+    await expect(saveMarketplaceBlock(config, () => { throw new Error('refused'); }, save)).rejects.toThrow('refused');
+    await saveMarketplaceBlock(config, (b) => ({ ...(b as object), fourth: 4 }), save);
+    expect(writes).toHaveLength(3);
+  });
+});
+
+describe('dkg marketplace', () => {
+  it('sends each settings command to its route', async () => {
+    const calls: unknown[][] = [];
+    vi.spyOn(ApiClient, 'connect').mockResolvedValue({
+      marketplace: async (...args: unknown[]) => { calls.push(args); return { ok: true }; },
+    } as unknown as ApiClient);
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const run = async (...argv: string[]) => {
+      const program = new Command();
+      program.exitOverride();
+      registerMarketplaceCommand(program);
+      await program.parseAsync(['node', 'dkg', 'marketplace', ...argv]);
+    };
+    await run('settings', '--buying', 'on', '--selling', 'off', '--buyer-wallet', SECOND, '--trac-usd', '0.4');
+    await run('settings', '--trac-usd', 'none');
+    await run('seller', 'service-settings', A, '--base-url', 'http://127.0.0.1:9090/v1', '--tools', 'off', '--capacity', 'none', '--timeout-ms', '20000');
+    await run('seller', 'service-settings', A, '--capacity', '3');
+    await run('seller', 'landing-settings', '--interval-minutes', '60', '--near-limit-share', '0.25', '--stop-serving-seconds', '240');
+    expect(calls).toEqual([
+      ['PUT', '/settings', { buying: true, selling: false, buyerWallet: SECOND, tracUsd: 0.4 }],
+      ['PUT', '/settings', { tracUsd: null }],
+      ['PUT', `/seller/offerings/${A}`, { baseUrl: 'http://127.0.0.1:9090/v1', tools: false, capacity: null, timeoutMs: 20_000 }],
+      ['PUT', `/seller/offerings/${A}`, { capacity: 3 }],
+      ['PUT', '/seller/landing/settings', { landingIntervalMinutes: 60, nearLimitShare: 0.25, stopServingSeconds: 240 }],
+    ]);
+  });
+
+  it('refuses a state that is not on or off before it connects', async () => {
+    const connect = vi.spyOn(ApiClient, 'connect');
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    vi.spyOn(process, 'exit').mockImplementation(((code: number) => { throw new Error(`exit ${code}`); }) as typeof process.exit);
+    const program = new Command();
+    program.exitOverride();
+    registerMarketplaceCommand(program);
+    await expect(program.parseAsync(['node', 'dkg', 'marketplace', 'settings', '--buying', 'yes'])).rejects.toThrow('exit 1');
+    expect(errors).toHaveBeenCalledWith('--buying must be on or off');
+    expect(connect).not.toHaveBeenCalled();
+  });
+});
