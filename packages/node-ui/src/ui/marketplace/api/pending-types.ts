@@ -176,7 +176,7 @@ export type SellerServiceKind = 'model' | 'catalog-query' | 'graph-operation';
 /** A saved query's parameter, as its catalog defines it. */
 export interface CallParameter { name: string; type: string; label?: string; description?: string; required?: boolean; defaultValue?: string | number | boolean }
 
-/** `GET /seller/services`: one service this node sells, with its listing, backend, price schedule, position and demand. */
+/** `GET /seller/offerings`: one service this node sells, with its listing, backend, price schedule, position and demand. */
 export interface SellerService {
   serviceId: string;
   kind: SellerServiceKind;
@@ -274,7 +274,7 @@ export type ServiceSetup =
   | { kind: 'catalog-query'; config: CatalogQueryCallConfig }
   | { kind: 'graph-operation'; config: GraphOperationCallConfig };
 
-/** `POST /seller/services/test`: one call to the backend, as a buyer's would go, with what came back. Nothing is charged or listed. */
+/** `POST /seller/offerings/test`: one call to the backend, as a buyer's would go, with what came back. Nothing is charged or listed. */
 export interface TestCallRequest { setup: ServiceSetup; inputs?: unknown }
 export interface TestCallResult {
   ok: boolean;
@@ -287,11 +287,8 @@ export interface TestCallResult {
   problem?: string;
 }
 
-/** `POST /seller/services`: save the service to the node's settings and list it from an epoch on. */
+/** `POST /seller/offerings`: save the service to the node's settings and list it from an epoch on. */
 export interface AddServiceRequest { setup: ServiceSetup; fromEpoch: number }
-
-/** `PUT /seller/services/:serviceId/price`: a price from an epoch on, standing or for that epoch only. */
-export interface ServicePriceRequest { price: string; fromEpoch: number; standing: boolean }
 
 /** `GET /seller/landing`: receipts by state, what landing needs, the batches, and the landing settings. */
 export interface LandingPage {

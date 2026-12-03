@@ -5,9 +5,10 @@
 // synthetic.
 import { FIXTURE_IDS, amount, hex, microWei, notSelling, tracWei, txHash, type FixtureScenario, type FixtureWorld } from './fixtures.js';
 import type {
-  AddServiceRequest, LandingPage, LandingSettings, NodeWallet, Readiness, SellableAnswer, SellerService, ServicePriceRequest,
+  AddServiceRequest, LandingPage, LandingSettings, NodeWallet, Readiness, SellableAnswer, SellerService,
   ServiceSetup, TestCallRequest, TestCallResult, WalletsAnswer,
 } from './pending-types.js';
+import type { NextPriceRequest, Offering } from './types.js';
 
 const I = FIXTURE_IDS;
 const GRAPH = 'pharma-drug-interactions';
@@ -186,9 +187,16 @@ function nameOfIri(iri: string): string {
   return slug ? slug[0]!.toUpperCase() + slug.slice(1) : iri;
 }
 
-export function setPrice(world: FixtureWorld, s: SellerService, r: ServicePriceRequest): SellerService {
-  void world;
-  return { ...s, ...amount('nextPrice', BigInt(r.price)), standing: r.standing };
+/** The next epoch's price, kept for every epoch after it too when it stands. */
+export function setPrice(s: SellerService, r: NextPriceRequest): SellerService {
+  return { ...s, ...amount('nextPrice', BigInt(r.price)), standing: r.standing === true };
+}
+
+/** A service as the price route answers it: the node's offering, with whether its next price stands. */
+export function offeringOf(s: SellerService): Offering {
+  return {
+    serviceId: s.serviceId, connector: s.backend.state, ...amount('price', BigInt(s.price)), ...amount('nextPrice', BigInt(s.nextPrice)), listing: s.listing, standing: s.standing,
+  };
 }
 
 export function landingPage(world: FixtureWorld, memory: SellerMemory, landedNow: boolean): LandingPage {

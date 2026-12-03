@@ -8,7 +8,7 @@ import { SIMULATED_ONLY, onFixtureNode, onlyReads } from './fixture-mode.js';
 import type {
   AccountsAnswer, ActivityAnswer, BuyerLimits, CatalogAnswer, ChatCompletion, Consent, Contracts, FundedAnswer,
   Funding, FundingRequest, GatewayModels, GatewayRefusalBody, Key, KeyRequest, KeysAnswer, LandNowAnswer, MadeKey,
-  Offering, Plan, PlanRequest, Preview, ReconciliationAnswer, SellerStatus, ServiceDetail, ServiceRequest,
+  NextPriceRequest, Offering, Plan, PlanRequest, Preview, ReconciliationAnswer, SellerStatus, ServiceDetail, ServiceRequest,
   Storefront, SubscriptionsAnswer, TopUpAnswer, TopUpRequest, Tx,
 } from './types.js';
 import type { CallRunAnswer, CallRunRequest } from './pending-types.js';
@@ -190,7 +190,8 @@ export const marketplaceApi = {
   revokeKey: (keyId: string) => call<Key>('POST', `/keys/${encodeURIComponent(keyId)}/revoke`, {}),
   sellerStatus: () => call<SellerStatus>('GET', '/seller'),
   landNow: () => call<LandNowAnswer>('POST', '/seller/land', {}),
-  setNextPrice: (serviceId: string, price: string) => call<Offering>('PUT', `/seller/offerings/${serviceId}/price`, { price }),
+  /** The next epoch's price; `standing` keeps it for every epoch after that too. A node that predates it ignores `standing`. */
+  setNextPrice: (serviceId: string, request: NextPriceRequest) => call<Offering>('PUT', `/seller/offerings/${serviceId}/price`, request),
 };
 
 export interface ChatRequest {

@@ -9,6 +9,7 @@ import { OperateView } from '../src/ui/marketplace/views/OperateView.js';
 import { useSubpages } from '../src/ui/marketplace/subpages.js';
 import { FIXTURE_IDS } from '../src/ui/marketplace/api/fixtures.js';
 import { MISSING_COPY, byTestId, click, render, type, unmountAll, useFixtureNode, useNode, waitForText } from './helpers/marketplace-render.js';
+import { editedNode } from './helpers/marketplace-nodes.js';
 
 const operate = () => React.createElement(OperateView);
 const text = (c: HTMLElement, id: string) => byTestId(c, id)?.textContent ?? '';
@@ -96,7 +97,7 @@ describe('marketplace Operate › Services', () => {
     await type(byTestId(c, 'mkt-editor-price'), '0.55');
     await click(byTestId(c, 'mkt-editor-save'));
     await waitForText(c, 'Saved. qwen2.5-14b-instruct costs 0.55 µTRAC/tok from epoch 665 on.');
-    expect(node.writes).toEqual([{ method: 'PUT', path: `/api/marketplace/seller/services/${FIXTURE_IDS.qwen14b}/price`, body: { price: '550000000000', fromEpoch: 665, standing: true } }]);
+    expect(node.writes).toEqual([{ method: 'PUT', path: `/api/marketplace/seller/offerings/${FIXTURE_IDS.qwen14b}/price`, body: { price: '550000000000', standing: true } }]);
     expect(text(c, `mkt-svc-price-${FIXTURE_IDS.qwen14b}`)).toContain('0.6 µTRAC/tok → 0.55 µTRAC/tok from epoch 665');
 
     await click(byTestId(c, `mkt-svc-edit-${FIXTURE_IDS.savedQuery}`));
@@ -104,7 +105,19 @@ describe('marketplace Operate › Services', () => {
     await type(byTestId(c, 'mkt-editor-price'), '0.03');
     await click(byTestId(c, 'mkt-editor-save'));
     await waitForText(c, 'Saved. Interactions by compound costs 0.03 TRAC/call in epoch 665 only.');
-    expect(node.writes[1]).toEqual({ method: 'PUT', path: `/api/marketplace/seller/services/${FIXTURE_IDS.savedQuery}/price`, body: { price: '30000000000000000', fromEpoch: 665, standing: false } });
+    expect(node.writes[1]).toEqual({ method: 'PUT', path: `/api/marketplace/seller/offerings/${FIXTURE_IDS.savedQuery}/price`, body: { price: '30000000000000000', standing: false } });
+  });
+
+  it('says a price holds for the next epoch only when the node answers without a standing price', async () => {
+    // A node that predates standing prices ignores the field and answers without it.
+    const writes = editedNode('active', (method, url, body) => { if (method === 'PUT' && url.endsWith('/price')) delete body.standing; });
+    const c = await render(operate());
+    await waitForText(c, 'qwen2.5-14b-instruct');
+    await click(byTestId(c, `mkt-svc-edit-${FIXTURE_IDS.qwen14b}`));
+    await type(byTestId(c, 'mkt-editor-price'), '0.55');
+    await click(byTestId(c, 'mkt-editor-save'));
+    await waitForText(c, 'Saved. qwen2.5-14b-instruct costs 0.55 µTRAC/tok in epoch 665. This node keeps no standing price yet');
+    expect(writes.map((w) => w.body)).toEqual([{ price: '550000000000', standing: true }]);
   });
 
   it('says what pausing and withdrawing do before they are done, and sends nothing until confirmed', async () => {
@@ -124,8 +137,8 @@ describe('marketplace Operate › Services', () => {
     await waitForText(c, 'mistral-small-24b-instruct is withdrawn');
     expect(byTestId(c, `mkt-svc-${FIXTURE_IDS.mistral24b}`)?.getAttribute('data-state')).toBe('withdrawn');
     expect(node.writes.map((w) => `${w.method} ${w.path}`)).toEqual([
-      `POST /api/marketplace/seller/services/${FIXTURE_IDS.qwen14b}/pause`,
-      `POST /api/marketplace/seller/services/${FIXTURE_IDS.mistral24b}/withdraw`,
+      `POST /api/marketplace/seller/offerings/${FIXTURE_IDS.qwen14b}/pause`,
+      `POST /api/marketplace/seller/offerings/${FIXTURE_IDS.mistral24b}/withdraw`,
     ]);
   });
 

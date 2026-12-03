@@ -340,7 +340,15 @@ export interface Offering {
   nextPriceTrac: string;
   /** Null when the node runs without the module that publishes offers. */
   listing: Listing | null;
+  /**
+   * Not in the node's answer yet (pending-routes.ts): whether the next price stands for every later epoch. A node
+   * without it keeps a new price for the next epoch only, whatever was asked.
+   */
+  standing?: boolean;
 }
+
+/** `PUT /seller/offerings/:serviceId/price`: the next epoch's price; with `standing`, the price for every epoch after it too, until changed. */
+export interface NextPriceRequest { price: string; standing?: boolean }
 
 export interface Batch {
   tx: string;

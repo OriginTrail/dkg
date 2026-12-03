@@ -49,10 +49,10 @@ describe('marketplace Operate › Add a service', () => {
     await waitForText(c, 'Saved. qwen2.5-32b-instruct is not listed yet');
 
     const [test, add] = node.writes;
-    expect(test!.path).toBe('/api/marketplace/seller/services/test');
+    expect(test!.path).toBe('/api/marketplace/seller/offerings/test');
     expect(JSON.stringify(test!.body)).not.toContain('sk-test-only');
     expect(add).toEqual({
-      method: 'POST', path: '/api/marketplace/seller/services',
+      method: 'POST', path: '/api/marketplace/seller/offerings',
       body: {
         fromEpoch: 665,
         setup: {

@@ -613,6 +613,7 @@ export const COPY = {
   "services.added.unlisted": "Saved. {name} is not listed yet: its row says why.",
   "services.saved": "Saved. {name} costs {price} from epoch {n} on.",
   "services.saved.once": "Saved. {name} costs {price} in epoch {n} only.",
+  "services.saved.nextonly": "Saved. {name} costs {price} in epoch {n}. This node keeps no standing price yet, so later epochs go back to the price in its settings.",
   "services.saved.settings": "Saved to the node's settings.",
   "editor.title": "Edit {name}",
   "editor.price.token": "Price per token",

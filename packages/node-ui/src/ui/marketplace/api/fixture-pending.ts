@@ -14,10 +14,10 @@ import { askGrant, freshBuyerMemory, fundingWith, giveGrant, grants, statements,
 import type { ActivityAnswer, Budget, CatalogAnswer, ChatCompletion, Key, Plan, PlanRequest, SellerStatus, ServiceRequest, Source, SourceRequest, Storefront, Subscription } from './types.js';
 import type {
   AddServiceRequest, Alert, AlertsAnswer, BackendCheck, Earnings, LandingSettings, MarketplaceStatus, PaySchedule, PayStep, PlanChangeAnswer,
-  PlanChangeRequest, SellerService, ServicePriceRequest, ServiceSetup, SettingsRequest, TestCallRequest,
+  PlanChangeRequest, SellerService, ServiceSetup, SettingsRequest, TestCallRequest,
 } from './pending-types.js';
 import {
-  addService, freshSellerMemory, landingPage, readiness, sellable, sellerServices, setPrice, testCall, wallets, type SellerMemory,
+  addService, freshSellerMemory, landingPage, offeringOf, readiness, sellable, sellerServices, setPrice, testCall, wallets, type SellerMemory,
 } from './fixture-seller.js';
 
 const I = FIXTURE_IDS;
@@ -267,7 +267,7 @@ function gate(id: PendingRouteId, method: string, scenario: FixtureScenario, mem
 
 /** The routes of a selling node: refused as off while selling is. What selling needs, and adding a first service, are not. */
 const SELLER_ROUTES = new Set<PendingRouteId>([
-  'earnings', 'serviceCheck', 'servicePrice', 'serviceEdit', 'servicePause', 'serviceResume', 'serviceWithdraw', 'servicePublish', 'landing', 'landingSettings',
+  'earnings', 'serviceCheck', 'serviceEdit', 'servicePause', 'serviceResume', 'serviceWithdraw', 'servicePublish', 'landing', 'landingSettings',
 ]);
 
 const HANDLERS: Record<PendingRouteId, Handler> = {
@@ -302,11 +302,6 @@ const HANDLERS: Record<PendingRouteId, Handler> = {
     // A pasted backend key stays out of the fixture node's memory: only that one was given is kept.
     return ok(addService(c.scenario, c.world, c.memory.seller, { setup, fromEpoch: r.fromEpoch }));
   },
-  servicePrice: (c) => withService(c, (svc) => {
-    const r = c.body as unknown as ServicePriceRequest;
-    if (!/^[1-9]\d*$/.test(String(r?.price)) || r.fromEpoch <= c.world.epoch) return refuse(400, 'InvalidRequest');
-    return keep(c, setPrice(c.world, svc, r));
-  }),
   serviceEdit: (c) => withService(c, (svc) => {
     const b = c.body as Partial<SellerService> & { baseUrl?: string };
     const next = { ...svc };
@@ -496,6 +491,17 @@ export function pendingAnswer(scenario: FixtureScenario, memory: FixtureMemory, 
     }
     // Land now, simulated: the landing page shows the batch it landed.
     if (method === 'POST' && route === '/seller/land' && sellingOn(scenario, memory)) { memory.landed = true; return null; }
+    // The next epoch's price, on every service the node sells, and whether it stands.
+    const price = /^\/seller\/offerings\/(0x[0-9a-f]{64})\/price$/.exec(route);
+    if (method === 'PUT' && price && scenario !== 'viewer' && scenario !== 'off' && sellingOn(scenario, memory)) {
+      const svc = sellerServices(scenario, world, memory.seller).find((s) => s.serviceId === price[1]);
+      const b = (req.body ?? {}) as { price?: unknown; standing?: unknown };
+      if (!svc) return refuse(404, 'ServiceNotFound', [price[1]!]);
+      if (!/^[1-9]\d*$/.test(String(b.price))) return refuse(400, 'InvalidRequest');
+      const next = setPrice(svc, { price: String(b.price), standing: b.standing === true });
+      memory.seller.services.set(svc.serviceId, next);
+      return ok(offeringOf(next));
+    }
     // A Core node that started selling from the UI: its seller status, with the services it added.
     if (method === 'GET' && route === '/seller' && notSelling(scenario) && sellingOn(scenario, memory)) return ok(startedSeller(world, memory));
     return callOverlay({ scenario, memory, world, nowMs }, req, method, route) ?? buyerOverlay(scenario, memory, world, req, method, route, nowMs);

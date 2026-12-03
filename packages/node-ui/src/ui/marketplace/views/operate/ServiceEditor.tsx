@@ -5,6 +5,7 @@
 // since a buyer's node sends each call to the cheapest seller that answers.
 import React, { useState } from 'react';
 import { copy } from '../../copy.generated.js';
+import { marketplaceApi } from '../../api/client.js';
 import { pendingApi } from '../../api/pending-client.js';
 import type { MarketplaceStatus, SellerService } from '../../api/pending-types.js';
 import { editOfPrice, usdOf, weiOfPrice } from '../../amounts.js';
@@ -12,7 +13,7 @@ import { ErrorCard } from '../../shared.js';
 import { priceText, priceUnitText } from '../../parts/price.js';
 import { Facts } from '../../parts/Item.js';
 
-type SavedKey = 'services.saved' | 'services.saved.once' | 'services.saved.settings';
+type SavedKey = 'services.saved' | 'services.saved.once' | 'services.saved.nextonly' | 'services.saved.settings';
 
 export function ServiceEditor({ service: s, status, onClose, onSaved }: {
   service: SellerService; status: MarketplaceStatus | null; onClose: () => void;
@@ -35,8 +36,10 @@ export function ServiceEditor({ service: s, status, onClose, onSaved }: {
     setBusy(true); setErr(null);
     try {
       if (settingsChanged) await pendingApi.editService(s.serviceId, { capacity: cap, ...(s.kind === 'model' ? { tools } : {}) });
-      if (priceChanged) await pendingApi.setPrice(s.serviceId, { price: wei.toString(), fromEpoch: next, standing });
-      onSaved(priceChanged ? (standing ? 'services.saved' : 'services.saved.once') : 'services.saved.settings', { name: s.name, n: next, price: priceText(wei, s.unit) });
+      // The node's price route sets the next epoch's price; a node that keeps no standing price answers without `standing`.
+      const kept = priceChanged ? await marketplaceApi.setNextPrice(s.serviceId, { price: wei.toString(), standing }) : null;
+      const key: SavedKey = !kept ? 'services.saved.settings' : !standing ? 'services.saved.once' : kept.standing === true ? 'services.saved' : 'services.saved.nextonly';
+      onSaved(key, { name: s.name, n: next, price: priceText(wei, s.unit) });
     } catch (e) {
       setErr(e);
     } finally {

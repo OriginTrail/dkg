@@ -39,43 +39,39 @@ export const PENDING_ROUTES = {
     does: 'The graphs whose saved queries and approved Graph Computer operations this node could sell: each graph\'s access and whether this node\'s identity owns it, each saved query with its parameters, whether it is a SELECT and the view it runs on, and each operation with its program and the identities of this node its approval lets run it.',
   },
   serviceTest: {
-    method: 'POST', path: '/seller/services/test', pages: 'Operate › Services (Add a service)',
+    method: 'POST', path: '/seller/offerings/test', pages: 'Operate › Services (Add a service)',
     does: 'Makes one call to a service that is not saved yet, as a buyer\'s would go, and answers what came back. Charges nothing and lists nothing.',
   },
   services: {
-    method: 'GET', path: '/seller/services', pages: 'Overview, Operate › Services',
+    method: 'GET', path: '/seller/offerings', pages: 'Overview, Operate › Services',
     does: 'Every service this node sells, models and call services alike: its listing and why it is not listed, paused or not, the backend\'s last check, its limits, this epoch\'s price and the next with whether it stands, the other sellers\' prices, and calls and buyers this epoch.',
   },
   serviceAdd: {
-    method: 'POST', path: '/seller/services', pages: 'Operate › Services (Add a service)',
+    method: 'POST', path: '/seller/offerings', pages: 'Operate › Services (Add a service)',
     does: 'Writes a service to the node config (marketplace.seller.services or marketplace.seller.calls), keeps a pasted backend key in a protected file, and lists the service from the epoch named.',
   },
-  servicePrice: {
-    method: 'PUT', path: '/seller/services/:serviceId/price', pages: 'Operate › Services',
-    does: 'Sets a price from an epoch on: a standing price that stays until changed, or one for that epoch only, after which the price in the node config applies again.',
-  },
   serviceEdit: {
-    method: 'PUT', path: '/seller/services/:serviceId', pages: 'Operate › Services',
+    method: 'PUT', path: '/seller/offerings/:serviceId', pages: 'Operate › Services',
     does: 'Changes a service\'s settings in the node config: its backend address, tools, calls at once and limits.',
   },
   servicePause: {
-    method: 'POST', path: '/seller/services/:serviceId/pause', pages: 'Operate › Services',
+    method: 'POST', path: '/seller/offerings/:serviceId/pause', pages: 'Operate › Services',
     does: 'Stops serving the service at once and publishes nothing; its offer stays listed until it expires.',
   },
   serviceResume: {
-    method: 'POST', path: '/seller/services/:serviceId/resume', pages: 'Operate › Services',
+    method: 'POST', path: '/seller/offerings/:serviceId/resume', pages: 'Operate › Services',
     does: 'Serves a paused service again.',
   },
   serviceWithdraw: {
-    method: 'POST', path: '/seller/services/:serviceId/withdraw', pages: 'Operate › Services',
+    method: 'POST', path: '/seller/offerings/:serviceId/withdraw', pages: 'Operate › Services',
     does: 'Publishes the withdrawal of the service\'s offer, once, and stops serving it.',
   },
   servicePublish: {
-    method: 'POST', path: '/seller/services/:serviceId/publish', pages: 'Operate › Services',
+    method: 'POST', path: '/seller/offerings/:serviceId/publish', pages: 'Operate › Services',
     does: 'Tries to publish the service\'s offer now, instead of at the next retry.',
   },
   serviceCheck: {
-    method: 'POST', path: '/seller/services/:serviceId/check', pages: 'Overview, Operate › Services',
+    method: 'POST', path: '/seller/offerings/:serviceId/check', pages: 'Overview, Operate › Services',
     does: 'Checks a service\'s backend now, as the regular check does, and answers what it found and when the backend last answered.',
   },
   planSchedule: {
