@@ -4,6 +4,7 @@
 // legacy durable lane, or the graph's RFC-64 catalog receiver. The host bridge
 // asks the agent; the worker keeps the answers of one run.
 
+import type { DurableSyncResult } from '@origintrail-official/dkg-agent';
 import type { CatchupPlaneNotAttempted } from './catchup-runner.js';
 
 /**
@@ -52,14 +53,12 @@ export async function catalogOwnsDurablePlane(agent: any, contextGraphId: string
     && !(await legacyDurableSyncAllowed(agent, contextGraphId));
 }
 
-/** A peer's durable result as it crosses the Worker RPC. */
-interface DurableResultAnswer {
-  readonly verifiedPrivateOnlyResponses?: number;
-}
+/** One durable answer across the Worker RPC: a peer's result, or the host's refusal. */
+type DurableAnswer = DurableSyncResult | CatchupPlaneNotAttempted;
 
 /** The host's refusal of a durable request (`isCatchupPlaneNotAttempted`). */
-function isRefusal(answer: object): answer is CatchupPlaneNotAttempted {
-  return (answer as { kind?: unknown }).kind === 'catchup-plane-not-attempted';
+function isRefusal(answer: DurableAnswer): answer is CatchupPlaneNotAttempted {
+  return 'kind' in answer && answer.kind === 'catchup-plane-not-attempted';
 }
 
 /**
@@ -74,20 +73,18 @@ export class CatchupDurableRequests {
   #attempted = 0;
 
   /**
-   * Count one answer. A refusal is returned as it came; a peer's result gets
-   * its `verifiedPrivateOnlyResponses` as a number, so accumulation never has
-   * to guard it.
+   * Count one answer. A refusal is returned as it came. A peer's result may
+   * arrive without `verifiedPrivateOnlyResponses` (the RPC is structured-cloned
+   * from the host, which proves nothing about the shape), so it is set to a
+   * number here and accumulation never has to guard it.
    */
-  record<R extends object>(
-    answer: R | CatchupPlaneNotAttempted,
-  ): (R & { verifiedPrivateOnlyResponses: number }) | CatchupPlaneNotAttempted {
+  record(answer: DurableAnswer): DurableAnswer {
     if (isRefusal(answer)) {
       if (answer.reason === 'catalog-authoritative') this.#refusedAsCatalogAuthoritative += 1;
       return answer;
     }
     this.#attempted += 1;
-    const { verifiedPrivateOnlyResponses } = answer as DurableResultAnswer;
-    return { ...answer, verifiedPrivateOnlyResponses: verifiedPrivateOnlyResponses ?? 0 };
+    return { ...answer, verifiedPrivateOnlyResponses: answer.verifiedPrivateOnlyResponses ?? 0 };
   }
 
   /**

@@ -3,11 +3,14 @@
 // The bridge and worker wiring is covered end to end by the catch-up
 // readiness suites; these pin the decisions themselves.
 import { describe, expect, it, vi } from 'vitest';
+import { createFailedPeerDurableSyncResult, type DurableSyncResult } from '@origintrail-official/dkg-agent';
+import { createIncompleteDurableSyncResult } from '@origintrail-official/dkg-agent/dist/sync/durable-progress.js';
 import {
   CatchupDurableRequests,
   catalogOwnsDurablePlane,
   legacyDurableSyncAllowed,
 } from '../src/catchup-durable-lane.js';
+import type { CatchupPlaneNotAttempted } from '../src/catchup-runner.js';
 
 const refused = { kind: 'catchup-plane-not-attempted', reason: 'catalog-authoritative' } as const;
 
@@ -60,11 +63,15 @@ describe('catalogOwnsDurablePlane', () => {
 describe('CatchupDurableRequests', () => {
   it('passes a refusal through and gives a peer result its private-only count', () => {
     const requests = new CatchupDurableRequests();
+    // A host's result crosses a structured clone, so the count can be missing.
+    const withoutCount: Partial<DurableSyncResult> = { ...createIncompleteDurableSyncResult(), insertedTriples: 2 };
+    delete withoutCount.verifiedPrivateOnlyResponses;
+    const withCount = { ...createIncompleteDurableSyncResult(), verifiedPrivateOnlyResponses: 3 };
 
     expect(requests.record(refused)).toBe(refused);
-    expect(requests.record({ insertedTriples: 2 })).toEqual({ insertedTriples: 2, verifiedPrivateOnlyResponses: 0 });
-    expect(requests.record({ insertedTriples: 1, verifiedPrivateOnlyResponses: 3 }))
-      .toEqual({ insertedTriples: 1, verifiedPrivateOnlyResponses: 3 });
+    expect(requests.record(withoutCount as DurableSyncResult))
+      .toEqual({ ...withoutCount, verifiedPrivateOnlyResponses: 0 });
+    expect(requests.record(withCount)).toEqual(withCount);
   });
 
   it('reports the plane as the catalog\'s only after refusals alone, and asks once', async () => {
@@ -78,12 +85,13 @@ describe('CatchupDurableRequests', () => {
   });
 
   it.each([
-    ['no durable request was made', [] as unknown[]],
-    ['a peer ran the plane', [refused, { insertedTriples: 0 }]],
+    ['no durable request was made', []],
+    ['a peer ran the plane', [refused, createIncompleteDurableSyncResult()]],
+    ['a peer failed in transport', [refused, createFailedPeerDurableSyncResult()]],
     ['the only refusal was for another reason', [{ kind: 'catchup-plane-not-attempted', reason: 'selected-lane-refused' }]],
-  ])('reports nothing and asks nothing when %s', async (_label, answers) => {
+  ] as Array<[string, Array<DurableSyncResult | CatchupPlaneNotAttempted>]>)('reports nothing and asks nothing when %s', async (_label, answers) => {
     const requests = new CatchupDurableRequests();
-    for (const answer of answers) requests.record(answer as typeof refused);
+    for (const answer of answers) requests.record(answer);
     const catalogOwns = vi.fn(async () => true);
 
     expect(await requests.report(catalogOwns)).toEqual({});
