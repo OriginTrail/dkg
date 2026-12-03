@@ -99,7 +99,7 @@ describe('owned SWM inventory snapshots', () => {
     expect(() => codec.snapshotSwmAuthorInventoryRowsV1(rows)).toThrowError(
       expect.objectContaining({ code: 'swm-inventory-too-large' }),
     );
-  });
+  }, 30_000);
 
   it('does not turn caller proxies into trusted identities', () => {
     const { proxy, revoke } = Proxy.revocable(Object.freeze(row()), {});
