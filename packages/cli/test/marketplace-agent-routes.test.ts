@@ -6,13 +6,14 @@
  * operator named. The purchase rules themselves are tested in packages/marketplace (agent-purchases.test.ts).
  */
 import { EventEmitter } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { MockChainAdapter, SERVICE_CLASS_INFERENCE, marketplaceChainOf, subscriptionIdOf, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
 import { AccessKeys, Buyer, BuyerStore, Gateway, Router, hashServiceOffer, serviceIdOf, type ServiceOffer } from '@origintrail-official/dkg-marketplace';
+import { DkgHomeFiles } from '../src/config.js';
 import { handleMarketplaceRoutes } from '../src/daemon/routes/marketplace.js';
 import type { RequestContext } from '../src/daemon/routes/context.js';
 import { requestAuthentication } from './_helpers/request-authentication.js';
@@ -36,7 +37,7 @@ let gateway: Gateway;
 let epoch: number;
 let settings: Record<string, unknown>;
 
-async function api(method: string, path: string, body?: unknown, authentication = agent) {
+async function api(method: string, path: string, body?: unknown, authentication = agent, config?: object) {
   const res: any = Object.assign(new EventEmitter(), { statusCode: 0, body: '', writableEnded: false });
   res.writeHead = (status: number, headers?: Record<string, string>) => { res.statusCode = status; res.headers = headers; };
   res.setHeader = () => undefined;
@@ -46,7 +47,7 @@ async function api(method: string, path: string, body?: unknown, authentication 
   const url = new URL(`http://127.0.0.1${path}`);
   await handleMarketplaceRoutes({
     req, res, url, path: url.pathname, marketplace: buyer, marketplaceGateway: gateway, actor: { authentication },
-    config: { marketplace: { enabled: true, agents: settings } },
+    config: config ?? { marketplace: { enabled: true, agents: settings } },
   } as unknown as RequestContext);
   return { status: res.statusCode as number, body: res.body ? JSON.parse(res.body) : undefined, text: res.body as string, headers: res.headers };
 }
@@ -96,6 +97,16 @@ describe("the agents' routes", () => {
       .toMatchObject({ status: 403, body: { code: 'NodeAdminRequired' } });
     buyer = undefined;
     expect(await api('GET', '/api/marketplace/agent')).toMatchObject({ status: 503, body: { code: 'MarketplaceOff' } });
+  });
+
+  it("read marketplace.agents from the node's config file, as the daemon loads it", async () => {
+    await writeFile(join(dir, 'config.json'), JSON.stringify({
+      marketplace: { enabled: true, agents: { buying: true, maxSpendPerEpoch: String(7n * TRAC), callKey: 'dkgmk_00000000000000aa' } },
+    }));
+    const config = await new DkgHomeFiles(dir).loadConfig();
+    const status = await api('GET', '/api/marketplace/agent', undefined, agent, config);
+    expect(status.body.buying).toMatchObject({ enabled: true, maxSpendPerEpoch: String(7n * TRAC), source: { kind: 'wallet' } });
+    expect(status.body.calls).toMatchObject({ enabled: false, keyId: 'dkgmk_00000000000000aa' });
   });
 
   it('quote the next epoch, buy it once, and never touch the plan', async () => {
