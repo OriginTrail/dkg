@@ -4,7 +4,7 @@
 // (fixture-server.ts) keeps one for the dev server; a test makes its own.
 // Nothing here reaches a node or a chain.
 import { FIXTURE_SCENARIOS, fixtureAnswer, type FixtureAnswer, type FixtureRequest, type FixtureScenario } from './fixtures.js';
-import { pendingAnswer, type FixtureMemory, freshMemory } from './fixture-pending.js';
+import { pendingAnswer, restartNode, type FixtureMemory, freshMemory } from './fixture-pending.js';
 import { sampleWalletSend } from './fixture-buyer.js';
 import { LOCAL_INTEGRATIONS } from './fixture-overlays.js';
 import type { SampleWalletSend } from './pending-types.js';
@@ -21,6 +21,8 @@ export interface FixtureNode {
   answer(req: FixtureRequest, nowMs?: number): FixtureAnswer | null;
   /** A transaction the sample browser wallet sends, carried out on the fixture's chain; null for an account it does not own. */
   walletSend(send: SampleWalletSend): { txHash: string; landed: boolean } | null;
+  /** Restart, simulated: what writes saved to the node config applies, as a node reads its config when it starts. */
+  restart(nowMs?: number): void;
   /** Every write it took, in order. */
   readonly writes: readonly FixtureWrite[];
 }
@@ -41,6 +43,7 @@ export function createFixtureNode(scenario: FixtureScenario = 'active', { extras
     reset() { memory = freshMemory(extras); writes.length = 0; },
     get writes() { return writes; },
     walletSend(send) { return sampleWalletSend(memory.buyer, send); },
+    restart(nowMs = Date.now()) { restartNode(current, memory, nowMs); },
     answer(req, nowMs = Date.now()) {
       const url = new URL(req.url, 'http://fixture.localhost');
       if (!url.pathname.startsWith('/api/marketplace')) return null;
@@ -62,9 +65,13 @@ export function fixtureNodeFetch(node: FixtureNode, nowMs?: number): typeof fetc
     if (new URL(url, 'http://fixture.localhost').pathname === '/api/local-agent-integrations') {
       return new Response(JSON.stringify({ integrations: LOCAL_INTEGRATIONS }), { status: 200, headers: { 'Content-Type': 'application/json' } });
     }
-    // The sample browser wallet's transactions, as the dev server's /api/__fixture takes them.
+    // The sample browser wallet's transactions, and a restart, as the dev server's /api/__fixture takes them.
     if (new URL(url, 'http://fixture.localhost').pathname === '/api/__fixture' && body?.walletSend) {
       return new Response(JSON.stringify({ walletSend: node.walletSend(body.walletSend as SampleWalletSend) }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (new URL(url, 'http://fixture.localhost').pathname === '/api/__fixture' && body?.restart === true) {
+      node.restart(nowMs);
+      return new Response(JSON.stringify({ restarted: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
     }
     const answer = node.answer({ method: init?.method ?? 'GET', url, headers, body }, nowMs);
     if (!answer) return new Response(JSON.stringify({ error: 'Not found' }), { status: 404 });

@@ -17,17 +17,19 @@ import type { ActivityAnswer, Budget, CatalogAnswer, ChatCompletion, Key, Plan, 
 import { receiptsOf, waitingOf } from './pending-types.js';
 import type {
   AddServiceRequest, Alert, AlertsAnswer, BackendCheck, Earnings, LandingSettings, MarketplaceStatus, PaySchedule, PayStep, PlanChangeAnswer,
-  PlanChangeRequest, SellerService, ServiceSetup, SettingsRequest, TestCallRequest,
+  PlanChangeRequest, SellerService, ServiceEdit, ServiceSetup, SettingsRequest, TestCallRequest,
 } from './pending-types.js';
 import {
-  addService, freshSellerMemory, landingPage, offeringOf, readiness, sellable, sellerServices, setPrice, testCall, wallets, type SellerMemory,
+  freshSellerMemory, landingPage, newService, offeringOf, offeringsListed, readiness, restartSeller, sellable, sellerRestartNeeded, sellerServices, setPrice, testCall, wallets, type SellerMemory,
 } from './fixture-seller.js';
 
 const I = FIXTURE_IDS;
 
 /** What the pages' simulated writes changed since the fixture node started. */
 export interface FixtureMemory {
+  /** The marketplace settings the node runs with, and those saved to its config that apply when it restarts. */
   settings: SettingsRequest;
+  savedSettings: SettingsRequest | null;
   /** The plan saved from the UI, and the epoch it starts with. */
   plan: { plan: Plan; fromEpoch: number } | null;
   /** What a plan change added to the running epoch's budgets, by service. */
@@ -44,7 +46,7 @@ export interface FixtureMemory {
 }
 
 export const freshMemory = (extras = false): FixtureMemory => ({
-  settings: {}, plan: null, addedNow: new Map(), resolved: new Set(), seller: freshSellerMemory(), buyer: freshBuyerMemory(), calls: freshCallMemory(), landed: false, extras,
+  settings: {}, savedSettings: null, plan: null, addedNow: new Map(), resolved: new Set(), seller: freshSellerMemory(), buyer: freshBuyerMemory(), calls: freshCallMemory(), landed: false, extras,
 });
 
 /** Whether the node sells now: as the scenario has it, unless the settings or a first service changed that. */
@@ -144,7 +146,22 @@ function status(c: Ctx): MarketplaceStatus {
     identityId: edge ? null : I.sellerA,
     graph: edge ? null : { id: 'testnet-marketplace', admitted: true },
     fx: memory.settings.tracUsd !== undefined ? { ...world.fx, tracUsd: memory.settings.tracUsd, asOf: Math.floor(c.nowMs / 1000) } : world.fx,
+    ...(restartNeeded(memory) ? { restartNeeded: true } : {}),
+    ...(memory.savedSettings ? { pendingSettings: memory.savedSettings } : {}),
   };
+}
+
+/** Whether the node config holds changes the running node applies only once it restarts. */
+const restartNeeded = (memory: FixtureMemory): boolean => memory.savedSettings !== null || sellerRestartNeeded(memory.seller);
+
+/**
+ * A restart of the fixture node: it applies what was saved to its config, as a node reads its marketplace config
+ * when it starts. What a node keeps in memory only, such as a backend's last check, would start again; the sample's stay.
+ */
+export function restartNode(scenario: FixtureScenario, memory: FixtureMemory, nowMs: number): void {
+  if (memory.savedSettings) memory.settings = { ...memory.settings, ...memory.savedSettings };
+  memory.savedSettings = null;
+  restartSeller(memory.seller, scenario, fixtureWorld(nowMs));
 }
 
 function alerts(c: Ctx): AlertsAnswer {
@@ -283,11 +300,14 @@ const SELLER_ROUTES = new Set<PendingRouteId>([
 const HANDLERS: Record<PendingRouteId, Handler> = {
   status: (c) => ok(status(c)),
   settings: (c) => {
+    // Saved to the node config: the running node applies it when it restarts.
     const b = c.body as SettingsRequest;
-    if (typeof b.buying === 'boolean') c.memory.settings.buying = b.buying;
-    if (typeof b.selling === 'boolean') c.memory.settings.selling = b.selling;
-    if (b.tracUsd === null || typeof b.tracUsd === 'number') c.memory.settings.tracUsd = b.tracUsd;
-    return ok(status(c));
+    const saved: SettingsRequest = { ...(c.memory.savedSettings ?? {}) };
+    if (typeof b.buying === 'boolean') saved.buying = b.buying;
+    if (typeof b.selling === 'boolean') saved.selling = b.selling;
+    if (b.tracUsd === null || typeof b.tracUsd === 'number') saved.tracUsd = b.tracUsd;
+    c.memory.savedSettings = saved;
+    return ok({ ...status(c), restartNeeded: true });
   },
   alerts: (c) => ok(alerts(c)),
   serviceCheck: (c) => withService(c, (svc) => {
@@ -303,22 +323,27 @@ const HANDLERS: Record<PendingRouteId, Handler> = {
     const r = c.body as unknown as TestCallRequest;
     return r?.setup ? ok(testCall(r)) : refuse(400, 'InvalidRequest');
   },
-  services: (c) => ok({ epoch: c.world.epoch, services: sellerServices(c.scenario, c.world, c.memory.seller) }),
+  services: (c) => ok({ epoch: c.world.epoch, services: offeringsListed(c.scenario, c.world, c.memory.seller) }),
   serviceAdd: (c) => {
     if (c.scenario === 'edge') return refuse(409, 'NotCoreNode');
     const r = c.body as unknown as AddServiceRequest;
     if (!r?.setup || !Number.isInteger(r.fromEpoch) || r.fromEpoch <= c.world.epoch) return refuse(400, 'InvalidRequest');
     const setup: ServiceSetup = r.setup.kind === 'model' ? { kind: 'model', config: r.setup.config } : r.setup;
     // A pasted backend key stays out of the fixture node's memory: only that one was given is kept.
-    return ok(addService(c.scenario, c.world, c.memory.seller, { setup, fromEpoch: r.fromEpoch }));
+    // Saved to the node config: the node serves it, and lists it, once it restarts.
+    const added = newService(c.scenario, c.world, c.memory.seller, { setup, fromEpoch: r.fromEpoch });
+    c.memory.seller.saved.push(added);
+    return ok({ ...added, listing: null, waitsForRestart: true, restartNeeded: true });
   },
   serviceEdit: (c) => withService(c, (svc) => {
-    const b = c.body as Partial<SellerService> & { baseUrl?: string };
-    const next = { ...svc };
-    if (typeof b.tools === 'boolean') next.tools = b.tools;
-    for (const k of ['capacity', 'timeoutMs', 'maxRows', 'maxResultBytes'] as const) if (typeof b[k] === 'number') next[k] = b[k];
-    if (typeof b.baseUrl === 'string') { try { next.backend = { ...svc.backend, host: new URL(b.baseUrl).host }; } catch { return refuse(400, 'InvalidRequest'); } }
-    return keep(c, next);
+    const b = c.body as ServiceEdit;
+    const edit: ServiceEdit = { ...(c.memory.seller.edits.get(svc.serviceId) ?? {}) };
+    if (typeof b.tools === 'boolean') edit.tools = b.tools;
+    for (const k of ['capacity', 'timeoutMs', 'maxRows', 'maxResultBytes'] as const) if (typeof b[k] === 'number') edit[k] = b[k];
+    if (typeof b.baseUrl === 'string') { try { new URL(b.baseUrl); edit.baseUrl = b.baseUrl; } catch { return refuse(400, 'InvalidRequest'); } }
+    // Saved to the node config: the running node applies it when it restarts.
+    c.memory.seller.edits.set(svc.serviceId, edit);
+    return ok({ ...svc, pendingSettings: edit, restartNeeded: true });
   }),
   servicePause: (c) => withService(c, (svc) => keep(c, { ...svc, paused: true })),
   serviceResume: (c) => withService(c, (svc) => keep(c, { ...svc, paused: false })),
@@ -333,8 +358,9 @@ const HANDLERS: Record<PendingRouteId, Handler> = {
     const whole = (v: unknown, min: number) => Number.isInteger(v) && (v as number) >= min;
     const share = typeof b.nearLimitShare === 'number' && b.nearLimitShare >= 0 && b.nearLimitShare <= 1;
     if (!whole(b.landingIntervalMinutes, 1) || !share || !whole(b.stopServingSeconds, 0)) return refuse(400, 'InvalidRequest');
-    c.memory.seller.landing = { landingIntervalMinutes: b.landingIntervalMinutes!, nearLimitShare: b.nearLimitShare!, stopServingSeconds: b.stopServingSeconds! };
-    return ok(landingPage(c.world, c.memory.seller, c.memory.landed));
+    // Saved to the node config: the running node applies it when it restarts.
+    c.memory.seller.savedLanding = { landingIntervalMinutes: b.landingIntervalMinutes!, nearLimitShare: b.nearLimitShare!, stopServingSeconds: b.stopServingSeconds! };
+    return ok({ ...landingPage(c.world, c.memory.seller, c.memory.landed), restartNeeded: true });
   },
   wallets: (c) => ok(wallets(c.scenario, c.world)),
   walletAccounts: (c) => ok(walletAccounts(c.world, c.memory.buyer, c.params.owner ?? '')),

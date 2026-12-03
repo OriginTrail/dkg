@@ -127,7 +127,8 @@ describe('the fixture server', () => {
     expect((await ask('GET', '/api/marketplace/catalog')).status).toBe(200);
     expect((await ask('GET', '/api/some/other/read')).status).toBe(200);
     expect((await ask('POST', '/api/some/other/write', {})).status).toBe(404);
-    expect((await ask('PUT', '/api/marketplace/settings', { buying: false })).body).toMatchObject({ buying: false });
+    // Saved to the node config: the node runs as before until it restarts.
+    expect((await ask('PUT', '/api/marketplace/settings', { buying: false })).body).toMatchObject({ buying: true, restartNeeded: true, pendingSettings: { buying: false } });
     expect(lines).toEqual(['[fixture node] simulated PUT /api/marketplace/settings → 200']);
     const switched = await ask('POST', '/api/__fixture', { scenario: 'edge' });
     expect(switched.body).toMatchObject({ scenario: 'edge', scenarios: [...FIXTURE_SCENARIOS] });

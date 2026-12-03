@@ -14,6 +14,7 @@ import type { LandNowAnswer, LandingReport, LandingStop } from '../../api/types.
 import type { CopyKey } from '../../copy.generated.js';
 import { fmtAt, fmtHex, fmtTrac } from '../../amounts.js';
 import { ErrorCard, relAt, useLoad, useMarketplaceNav } from '../../shared.js';
+import { rereadStatus } from '../../parts/status.js';
 import { ItemRow, StepFlow } from '../../parts/Item.js';
 import { ExternalMark } from '../../../components/ds/ExternalMark.js';
 
@@ -32,21 +33,21 @@ function landedLine(r: Landed): { key: CopyKey; vars: Record<string, string | nu
 /** A share of 1 as a whole percent, as the form shows it. */
 const pctOfShare = (share: number) => String(Math.round(share * 100));
 
-function SettingsForm({ settings, epoch, onSaved }: { settings: LandingSettings; epoch: number; onSaved: () => void }): React.ReactElement {
+function SettingsForm({ settings, pending, epoch, onSaved }: { settings: LandingSettings; pending: boolean; epoch: number; onSaved: () => void }): React.ReactElement {
   const [every, setEvery] = useState(String(settings.landingIntervalMinutes));
   const [share, setShare] = useState(pctOfShare(settings.nearLimitShare));
   const [stop, setStop] = useState(String(settings.stopServingSeconds));
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<unknown>(null);
-  const [saved, setSaved] = useState(false);
+  const [saved, setSaved] = useState<'now' | 'restart' | null>(null);
   const n = (s: string, min: number, max = Infinity) => { const v = Number(s); return s.trim() !== '' && Number.isInteger(v) && v >= min && v <= max ? v : null; };
   const [e, p, st] = [n(every, 1), n(share, 0, 100), n(stop, 0)];
   const next: LandingSettings | null = e !== null && p !== null && st !== null ? { landingIntervalMinutes: e, nearLimitShare: p / 100, stopServingSeconds: st } : null;
   const changed = !!next && (next.landingIntervalMinutes !== settings.landingIntervalMinutes || pctOfShare(next.nearLimitShare) !== pctOfShare(settings.nearLimitShare) || next.stopServingSeconds !== settings.stopServingSeconds);
   const save = () => {
     if (!next || busy) return;
-    setBusy(true); setErr(null); setSaved(false);
-    pendingApi.saveLanding(next).then(() => { setSaved(true); onSaved(); }).catch(setErr).finally(() => setBusy(false));
+    setBusy(true); setErr(null); setSaved(null);
+    pendingApi.saveLanding(next).then((l) => { setSaved(l.restartNeeded ? 'restart' : 'now'); rereadStatus(); onSaved(); }).catch(setErr).finally(() => setBusy(false));
   };
   const field = (value: string, set: (v: string) => void, label: string, testId: string) => (
     <input className="ds-input mkt-input mkt-input--short mkt-mono" inputMode="numeric" value={value} aria-label={label} aria-invalid={value !== '' && Number.isNaN(Number(value))} data-testid={testId} onChange={(e) => set(e.target.value)} />
@@ -61,7 +62,8 @@ function SettingsForm({ settings, epoch, onSaved }: { settings: LandingSettings;
       <div className="mkt-field"><span data-copy="landing.stop">{copy('landing.stop')}</span>
         <span className="mkt-fork mkt-sm">{field(stop, setStop, copy('landing.stop.label'), 'mkt-landing-stop')} {copy('landing.stop.rest')}</span></div>
       {!next && <div className="mkt-errline mkt-xs" data-copy="landing.invalid">{copy('landing.invalid')}</div>}
-      {saved && <div className="mkt-yours" role="status" data-testid="mkt-landing-saved" data-copy="settings.saved">{copy('settings.saved', { n: epoch })}</div>}
+      {saved && <div className="mkt-yours" role="status" data-testid="mkt-landing-saved" data-copy={saved === 'restart' ? 'settings.saved.restart' : 'settings.saved'}>{copy(saved === 'restart' ? 'settings.saved.restart' : 'settings.saved', { n: epoch })}</div>}
+      {!saved && pending && <div className="mkt-muted mkt-xs" data-testid="mkt-landing-pending" data-copy="landing.pending">{copy('landing.pending')}</div>}
       {err ? <ErrorCard err={err} onRetry={save} /> : null}
       <div className="mkt-fork mkt-gate-actions">
         <button type="button" className="ds-btn" data-testid="mkt-landing-save" data-copy="landing.save" disabled={!changed || busy} onClick={save}>{busy ? copy('state.working') : copy('landing.save')}</button>
@@ -156,7 +158,8 @@ export function LandingPanel(): React.ReactElement {
         {d.batches.some((b) => b.reverted) && <p className="mkt-muted mkt-xs" data-copy="landing.reverted.note">{copy('landing.reverted.note')}</p>}
       </div>
 
-      <SettingsForm settings={d.settings} epoch={d.epoch} onSaved={l.reload} />
+      {/* The form starts from what is saved to the node config, which applies when the node restarts. */}
+      <SettingsForm settings={d.pendingSettings ?? d.settings} pending={!!d.pendingSettings} epoch={d.epoch} onSaved={l.reload} />
 
       {d.waiting.receipts > 0 && (
         <div className="mkt-notice" role="note" data-testid="mkt-landing-shutdown">

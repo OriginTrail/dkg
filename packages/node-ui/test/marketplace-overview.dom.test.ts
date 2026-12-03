@@ -8,7 +8,7 @@ import { OverviewView } from '../src/ui/marketplace/views/OverviewView.js';
 import { useMarketplaceDraftStore } from '../src/ui/marketplace/draftStore.js';
 import { useSubpages } from '../src/ui/marketplace/subpages.js';
 import { FIXTURE_IDS } from '../src/ui/marketplace/api/fixtures.js';
-import { MISSING_COPY, byTestId, click, render, type, unmountAll, useNode, waitForText } from './helpers/marketplace-render.js';
+import { MISSING_COPY, byTestId, click, reloadPage, render, type, unmountAll, useNode, waitForText } from './helpers/marketplace-render.js';
 
 const overview = () => React.createElement(OverviewView);
 const text = (c: HTMLElement, id: string) => byTestId(c, id)?.textContent ?? '';
@@ -61,21 +61,32 @@ describe('marketplace Overview', () => {
     await waitForText(c, 'Still not answering: checked just now.');
   });
 
-  it('saves the node\'s settings, saying first what turning buying off stops, and the epoch they apply from', async () => {
+  it('saves the node\'s settings, saying first what turning buying off stops, and that they apply when the node restarts', async () => {
     const node = useNode('active');
-    const c = await render(overview());
+    let c = await render(overview());
     await waitForText(c, 'Marketplace on this node');
     expect(text(c, 'mkt-ov-node-facts')).toContain('On: Core node, identity 12');
     expect(text(c, 'mkt-ov-node-facts')).toContain('Base Sepolia · Marketplace graph testnet-marketplace, admitted');
     await click(byTestId(c, 'mkt-ov-settings'));
     await click(byTestId(c, 'mkt-settings-buying'));
-    expect(text(c, 'mkt-ov-settings-form')).toContain('Turning buying off refuses calls through this node\'s gateway at once. Epoch 664 stays paid, and nothing is refunded.');
+    expect(text(c, 'mkt-ov-settings-form')).toContain('Turning buying off refuses calls through this node\'s gateway once it applies.');
     await type(byTestId(c, 'mkt-settings-rate'), '0.3');
     await click(byTestId(c, 'mkt-settings-save'));
-    await waitForText(c, 'The NS Marketplace is off on this node');
+    // The node reads its marketplace config when it starts: until it restarts, it runs as before.
+    await waitForText(c, 'Saved to the node config. It applies when the node restarts.');
+    await waitForText(c, 'Changes saved to this node\'s marketplace config apply when the node restarts.');
     expect(node.writes).toEqual([{ method: 'PUT', path: '/api/marketplace/settings', body: { buying: false, selling: true, tracUsd: 0.3 } }]);
+    expect(byTestId(c, 'mkt-overview')?.getAttribute('data-state')).toBe('ok');
+    await click(byTestId(c, 'mkt-ov-settings'));
+    expect((byTestId(c, 'mkt-settings-buying') as HTMLInputElement).checked).toBe(false);
+
+    node.restart();
+    await reloadPage();
+    c = await render(overview());
+    await waitForText(c, 'The NS Marketplace is off on this node');
     expect(byTestId(c, 'mkt-overview')?.getAttribute('data-state')).toBe('off');
     expect(text(c, 'mkt-ov-node-facts')).toContain('1 TRAC ≈ $0.3');
+    expect(byTestId(c, 'mkt-restart-needed')).toBeNull();
   });
 
   it('offers a node that never bought a start, and tells an Edge node it buys but cannot sell', async () => {

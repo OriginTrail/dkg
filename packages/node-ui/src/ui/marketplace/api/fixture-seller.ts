@@ -5,7 +5,7 @@
 // synthetic.
 import { FIXTURE_IDS, amount, hex, microWei, notSelling, tracWei, txHash, type FixtureScenario, type FixtureWorld } from './fixtures.js';
 import type {
-  AddServiceRequest, LandingPage, LandingSettings, NodeWallet, OperationalWallet, Readiness, ReceiptStates, SellableAnswer, SellerService,
+  AddServiceRequest, LandingPage, LandingSettings, NodeWallet, OperationalWallet, Readiness, ReceiptStates, SellableAnswer, SellerService, ServiceEdit,
   ServiceSetup, TestCallRequest, TestCallResult, WalletsAnswer,
 } from './pending-types.js';
 import { waitingOf } from './pending-types.js';
@@ -28,9 +28,39 @@ export interface SellerMemory {
   landing: LandingSettings | null;
   /** Selling turned on by adding a first service. */
   started: boolean;
+  /**
+   * What writes saved to the node config that the running node applies only once it restarts: services added, the
+   * settings of services, and the landing settings.
+   */
+  saved: SellerService[];
+  edits: Map<string, ServiceEdit>;
+  savedLanding: LandingSettings | null;
 }
 
-export const freshSellerMemory = (): SellerMemory => ({ services: new Map(), added: [], landing: null, started: false });
+export const freshSellerMemory = (): SellerMemory => ({ services: new Map(), added: [], landing: null, started: false, saved: [], edits: new Map(), savedLanding: null });
+
+/** Whether the seller's config holds changes the running node has not applied. */
+export const sellerRestartNeeded = (m: SellerMemory): boolean => m.saved.length > 0 || m.edits.size > 0 || m.savedLanding !== null;
+
+/** A service's settings with a saved edit applied, as the node holds them once it restarts. */
+export function withEdit(s: SellerService, e: ServiceEdit): SellerService {
+  const { pendingSettings: _saved, ...next } = s;
+  if (typeof e.tools === 'boolean') next.tools = e.tools;
+  for (const k of ['capacity', 'timeoutMs', 'maxRows', 'maxResultBytes'] as const) if (typeof e[k] === 'number') next[k] = e[k];
+  if (typeof e.baseUrl === 'string') next.backend = { ...s.backend, host: hostOf(e.baseUrl) };
+  return next;
+}
+
+/** The seller's side of a restart: what was saved to the config, applied. */
+export function restartSeller(memory: SellerMemory, scenario: FixtureScenario, world: FixtureWorld): void {
+  for (const [id, e] of memory.edits) {
+    const s = sellerServices(scenario, world, memory).find((x) => x.serviceId === id);
+    if (s) memory.services.set(id, withEdit(s, e));
+  }
+  for (const s of memory.saved) keepService(memory, s);
+  if (memory.savedLanding) memory.landing = memory.savedLanding;
+  memory.saved = []; memory.edits = new Map(); memory.savedLanding = null;
+}
 
 /** What one offer costs to publish or extend, from an operational wallet that holds it. */
 const OFFER_COST = tracWei('0.4');
@@ -104,6 +134,12 @@ export function sellerServices(scenario: FixtureScenario, world: FixtureWorld, m
   return all;
 }
 
+/** The services as `GET /seller/offerings` lists them: those served, with their saved settings, and those saved to serve after a restart. */
+export function offeringsListed(scenario: FixtureScenario, world: FixtureWorld, memory: SellerMemory): SellerService[] {
+  const served = sellerServices(scenario, world, memory).map((s) => (memory.edits.has(s.serviceId) ? { ...s, pendingSettings: memory.edits.get(s.serviceId) } : s));
+  return [...served, ...memory.saved.map((s) => ({ ...s, listing: null, waitsForRestart: true }))];
+}
+
 export function readiness(scenario: FixtureScenario, world: FixtureWorld, memory: SellerMemory, sellingOn: boolean): Readiness {
   const edge = scenario === 'edge';
   return {
@@ -112,7 +148,7 @@ export function readiness(scenario: FixtureScenario, world: FixtureWorld, memory
     shardingTable: !edge, graph: edge ? null : { id: 'testnet-marketplace', admitted: true },
     operational: { wallets: operationalWallets(scenario), batches: BATCHES },
     ...amount('offerCost', OFFER_COST),
-    services: sellerServices(scenario, world, memory).length,
+    services: sellerServices(scenario, world, memory).length + memory.saved.length,
     proved: !notSelling(scenario),
     stakingUrl: null,
   };
@@ -163,12 +199,13 @@ export function testCall(r: TestCallRequest): TestCallResult {
 
 let nextId = 0x60;
 
-export function addService(scenario: FixtureScenario, world: FixtureWorld, memory: SellerMemory, r: AddServiceRequest): SellerService {
+/** The service a request adds, as the node will hold it once it applies the config: nothing is kept here. */
+export function newService(scenario: FixtureScenario, world: FixtureWorld, memory: SellerMemory, r: AddServiceRequest): SellerService {
   const s: ServiceSetup = r.setup;
   const serviceId = hex((nextId++ % 0xff).toString(16).padStart(2, '0'), 32);
   const funded = canPayOffer(operationalWallets(scenario), OFFER_COST);
   const listing = funded
-    ? { listed: true, kaId: String(100 + memory.added.length), validUntilEpoch: r.fromEpoch + 1, withdrawn: false }
+    ? { listed: true, kaId: String(100 + memory.added.length + memory.saved.length), validUntilEpoch: r.fromEpoch + 1, withdrawn: false }
     : { listed: false, problem: 'no-trac' as const, retryAt: world.now + 15 * 60, message: 'No operational wallet has enough funds to publish to Verifiable Memory' };
   const base = { serviceId, listing, price: s.config.pricePerUnit, nextPrice: s.config.pricePerUnit, demand: { calls: 0, buyers: 0 } };
   const added = s.kind === 'model'
@@ -185,10 +222,14 @@ export function addService(scenario: FixtureScenario, world: FixtureWorld, memor
       capacity: s.config.capacity ?? 2, timeoutMs: s.config.timeoutMs ?? (s.kind === 'graph-operation' ? 40_000 : 30_000), maxResultBytes: s.config.maxResultBytes ?? 1_048_576,
       backend: { state: 'up', host: 'this node', checkedAt: world.now, lastAnsweredAt: world.now },
     });
-  memory.services.set(serviceId, added);
-  memory.added.push(serviceId);
-  memory.started = true;
   return added;
+}
+
+/** A service the node now serves: kept, and selling started with it. */
+export function keepService(memory: SellerMemory, added: SellerService): void {
+  memory.services.set(added.serviceId, added);
+  memory.added.push(added.serviceId);
+  memory.started = true;
 }
 
 const hostOf = (url: string) => { try { return new URL(url).host; } catch { return url; } };
@@ -233,6 +274,7 @@ export function landingPage(world: FixtureWorld, memory: SellerMemory, landedNow
     },
     batches, explorer: 'https://base-sepolia.blockscout.com',
     settings: memory.landing ?? DEFAULT_LANDING,
+    ...(memory.savedLanding ? { pendingSettings: memory.savedLanding } : {}),
     lastLanding: landedNow
       ? { sent: world.landNow.batches.map((b) => ({ txHash: b.tx, items: b.items, value: b.value, valueTrac: b.valueTrac, counted: b.counted, countedTrac: b.countedTrac })), refused: 0, waiting: false }
       : st.lastLanding,

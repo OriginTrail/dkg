@@ -8,7 +8,7 @@ import { PENDING_ROUTES, pendingPath, type PendingRouteId } from './pending-rout
 import type {
   AddServiceRequest, AlertsAnswer, BackendCheck, Earnings, LandingPage, LandingSettings, MarketplaceStatus, PaySchedule,
   PlanChangeAnswer, PlanChangeRequest, Readiness, SellableAnswer, SellerService, SellerServicesAnswer,
-  SettingsRequest, StatementsAnswer, TestCallRequest, TestCallResult, WalletAccountsAnswer, WalletGrantPrepared, WalletGrantRequest, WalletsAnswer,
+  ServiceEdit, SettingsRequest, StatementsAnswer, TestCallRequest, TestCallResult, WalletAccountsAnswer, WalletGrantPrepared, WalletGrantRequest, WalletsAnswer,
   SellersAnswer,
 } from './pending-types.js';
 import type { Key } from './types.js';
@@ -26,8 +26,7 @@ export const pendingApi = {
   testService: (request: TestCallRequest) => pending<TestCallResult>('serviceTest', {}, request),
   services: () => pending<SellerServicesAnswer>('services'),
   addService: (request: AddServiceRequest) => pending<SellerService>('serviceAdd', {}, request),
-  editService: (serviceId: string, changes: Partial<Pick<SellerService, 'tools' | 'capacity' | 'timeoutMs' | 'maxRows' | 'maxResultBytes'>> & { baseUrl?: string }) =>
-    pending<SellerService>('serviceEdit', { serviceId }, changes),
+  editService: (serviceId: string, changes: ServiceEdit) => pending<SellerService>('serviceEdit', { serviceId }, changes),
   pauseService: (serviceId: string) => pending<SellerService>('servicePause', { serviceId }, {}),
   resumeService: (serviceId: string) => pending<SellerService>('serviceResume', { serviceId }, {}),
   withdrawService: (serviceId: string) => pending<SellerService>('serviceWithdraw', { serviceId }, {}),

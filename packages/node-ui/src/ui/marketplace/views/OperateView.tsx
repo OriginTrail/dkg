@@ -8,7 +8,7 @@ import { copy } from '../copy.generated.js';
 import { isMarketplaceAbsent, isMarketplaceOff } from '../api/client.js';
 import { pendingApi } from '../api/pending-client.js';
 import { ErrorCard, MarketplacePage, OffCard, useLoad } from '../shared.js';
-import { useMarketplaceStatus } from '../parts/status.js';
+import { rereadStatus, useMarketplaceStatus } from '../parts/status.js';
 import { SubTabs } from '../parts/SubTabs.js';
 import { useSubpages } from '../subpages.js';
 import { StartSelling } from './operate/StartSelling.js';
@@ -50,7 +50,7 @@ export function OperateView(): React.ReactElement {
     return (
       <MarketplacePage page="operate" state="not-selling" clock="clock.note.operate">
         {startSelling}
-        {addOpen && <AddService status={status} onClose={() => setAddOpen(false)} onAdded={() => { setAddOpen(false); ready.reload(); }} />}
+        {addOpen && <AddService status={status} onClose={() => setAddOpen(false)} onAdded={() => { setAddOpen(false); ready.reload(); rereadStatus(); }} />}
       </MarketplacePage>
     );
   }

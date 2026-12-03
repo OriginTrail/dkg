@@ -112,7 +112,7 @@ describe('marketplace Operate › Landing', () => {
     await type(byTestId(c, 'mkt-landing-share'), '25');
     await type(byTestId(c, 'mkt-landing-every'), '60');
     await click(byTestId(c, 'mkt-landing-save'));
-    await waitForText(c, 'They apply from now, in epoch 664.');
+    await waitForText(c, 'Saved to the node config. It applies when the node restarts.');
     expect(node.writes).toEqual([{ method: 'PUT', path: '/api/marketplace/seller/landing/settings', body: { landingIntervalMinutes: 60, nearLimitShare: 0.25, stopServingSeconds: 180 } }]);
   });
 

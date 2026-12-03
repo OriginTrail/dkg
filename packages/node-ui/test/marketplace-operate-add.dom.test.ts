@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { OperateView } from '../src/ui/marketplace/views/OperateView.js';
 import { useSubpages } from '../src/ui/marketplace/subpages.js';
 import { FIXTURE_IDS } from '../src/ui/marketplace/api/fixtures.js';
-import { MISSING_COPY, byTestId, click, render, type, unmountAll, useNode, waitForText } from './helpers/marketplace-render.js';
+import { MISSING_COPY, byTestId, click, reloadPage, render, type, unmountAll, useNode, waitForText } from './helpers/marketplace-render.js';
 
 const operate = () => React.createElement(OperateView);
 const text = (c: HTMLElement, id: string) => byTestId(c, id)?.textContent ?? '';
@@ -46,7 +46,8 @@ describe('marketplace Operate › Add a service', () => {
     expect(text(c, 'mkt-add-list')).toContain('List qwen2.5-32b-instruct from epoch 665');
     expect(text(c, 'mkt-add-short')).toContain('No operational wallet holds the 0.4 TRAC an offer costs: the best-funded holds 0.1 TRAC.');
     await click(byTestId(c, 'mkt-add-list-cta'));
-    await waitForText(c, 'Saved. qwen2.5-32b-instruct is not listed yet');
+    await waitForText(c, 'Saved to the node config. qwen2.5-32b-instruct is served, and listed from epoch 665, once the node restarts.');
+    expect(text(c, 'mkt-services')).toContain('Starts after a restart');
 
     const [test, add] = node.writes;
     expect(test!.path).toBe('/api/marketplace/seller/offerings/test');
@@ -91,7 +92,7 @@ describe('marketplace Operate › Add a service', () => {
     expect(text(c, 'mkt-add-preview')).toContain('Saved query · pharma-drug-interactions · 1 seller');
     await next(c);
     await click(byTestId(c, 'mkt-add-list-cta'));
-    await waitForText(c, 'Saved. Compounds by class is not listed yet');
+    await waitForText(c, 'Saved to the node config. Compounds by class is served, and listed from epoch 665, once the node restarts.');
     expect(node.writes[0]!.body).toMatchObject({ inputs: { class: 'anticoagulant' } });
     expect(node.writes[1]!.body).toEqual({
       fromEpoch: 665,
@@ -120,15 +121,15 @@ describe('marketplace Operate › Add a service', () => {
     await next(c);
     await next(c);
     await click(byTestId(c, 'mkt-add-list-cta'));
-    await waitForText(c, 'Saved. Batch screen is not listed yet');
+    await waitForText(c, 'Saved to the node config. Batch screen is served, and listed from epoch 665, once the node restarts.');
     expect(node.writes[1]!.body).toEqual({
       fromEpoch: 665,
       setup: { kind: 'graph-operation', config: { kind: 'graph-operation', contextGraphId: 'pharma-drug-interactions', operationIri: batch, invokeAs: FIXTURE_IDS.nodeWallet, pricePerUnit: '50000000000000000', capacity: 2, timeoutMs: 40_000, maxResultBytes: 1_048_576 } },
     });
   });
 
-  it('starts selling on a Core node with its first service', async () => {
-    useNode('starting');
+  it('starts selling on a Core node with its first service, once the node restarts', async () => {
+    const node = useNode('starting');
     const c = await render(operate());
     await waitForText(c, '2 steps left');
     await click(byTestId(c, 'mkt-start-add'));
@@ -144,8 +145,15 @@ describe('marketplace Operate › Add a service', () => {
     await next(c);
     await next(c);
     await click(byTestId(c, 'mkt-add-list-cta'));
-    await waitForText(c, 'Compounds by class');
-    expect(byTestId(c, 'mkt-operate')?.getAttribute('data-state')).toBe('active');
-    expect(byTestId(c, 'mkt-operate-tabs')).not.toBeNull();
+    // Saved to the node config: selling starts once the node restarts.
+    await waitForText(c, 'Changes saved to this node\'s marketplace config apply when the node restarts.');
+    expect(byTestId(c, 'mkt-operate')?.getAttribute('data-state')).toBe('not-selling');
+    expect(byTestId(c, 'mkt-start-service')?.getAttribute('data-state')).toBe('done');
+    node.restart();
+    await reloadPage();
+    const after = await render(operate());
+    await waitForText(after, 'Compounds by class');
+    expect(byTestId(after, 'mkt-operate')?.getAttribute('data-state')).toBe('active');
+    expect(byTestId(after, 'mkt-operate-tabs')).not.toBeNull();
   });
 });

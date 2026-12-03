@@ -24,7 +24,7 @@ export const PENDING_ROUTES = {
   },
   settings: {
     method: 'PUT', path: '/settings', pages: 'Overview',
-    does: 'Writes the marketplace settings to the node config: buying on or off, selling on or off, the buyer wallet, the reference rate. Answers the new status.',
+    does: 'Writes the marketplace settings to the node config: buying on or off, selling on or off, the buyer wallet, the reference rate. Answers the status, with restartNeeded when they apply only once the node restarts; GET /status then carries restartNeeded and the saved settings until it does.',
   },
   alerts: {
     method: 'GET', path: '/alerts', pages: 'Overview',
@@ -48,11 +48,11 @@ export const PENDING_ROUTES = {
   },
   serviceAdd: {
     method: 'POST', path: '/seller/offerings', pages: 'Operate › Services (Add a service)',
-    does: 'Writes a service to the node config (marketplace.seller.services or marketplace.seller.calls), keeps a pasted backend key in a protected file, and lists the service from the epoch named.',
+    does: 'Writes a service to the node config (marketplace.seller.services or marketplace.seller.calls), keeps a pasted backend key in a protected file, and lists the service from the epoch named. Answers restartNeeded when the service is served only once the node restarts, and GET /seller/offerings lists it as waiting for that.',
   },
   serviceEdit: {
     method: 'PUT', path: '/seller/offerings/:serviceId', pages: 'Operate › Services',
-    does: 'Changes a service\'s settings in the node config: its backend address, tools, calls at once and limits.',
+    does: 'Changes a service\'s settings in the node config: its backend address, tools, calls at once and limits. Answers restartNeeded when they apply only once the node restarts, and the service then carries the saved settings until it does.',
   },
   servicePause: {
     method: 'POST', path: '/seller/offerings/:serviceId/pause', pages: 'Operate › Services',
@@ -88,7 +88,7 @@ export const PENDING_ROUTES = {
   },
   landingSettings: {
     method: 'PUT', path: '/seller/landing/settings', pages: 'Operate › Landing',
-    does: 'Writes the landing settings to the node config, in its own names: landingIntervalMinutes, nearLimitShare (a batch lands sooner once a budget\'s unlanded value reaches that share of what it has left; 0 turns it off) and stopServingSeconds.',
+    does: 'Writes the landing settings to the node config, in its own names: landingIntervalMinutes, nearLimitShare (a batch lands sooner once a budget\'s unlanded value reaches that share of what it has left; 0 turns it off) and stopServingSeconds. Answers restartNeeded when they apply only once the node restarts, and GET /seller/landing then carries the saved settings until it does.',
   },
   wallets: {
     method: 'GET', path: '/wallets', pages: 'Operate › Wallets, Operate (Start selling)',

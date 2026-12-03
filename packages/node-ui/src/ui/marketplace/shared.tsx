@@ -13,6 +13,7 @@ import { chooseTab } from '../lib/shellNavigation.js';
 import { PageHeader } from '../components/ds/PageHeader.js';
 import { EpochClock } from './parts/EpochClock.js';
 import { FixtureBanner } from './parts/FixtureBanner.js';
+import { RestartNotice } from './parts/Restart.js';
 
 export { relAt } from './time.js';
 
@@ -73,6 +74,7 @@ export function MarketplacePage({ page, state, clock, children }: { page: keyof 
       <FixtureBanner />
       <PageHeader title={p.tab.label} description={copy(p.desc)} />
       <EpochClock note={clock} />
+      <RestartNotice />
       {children}
     </div>
   );

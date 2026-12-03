@@ -78,7 +78,7 @@ export function fixtureApi(node: FixtureNode, log: (line: string) => void = () =
     }
     void readBody(req).then((body) => {
       if (path === '/api/__fixture') {
-        const asked = (body ?? {}) as { scenario?: unknown; reset?: unknown; walletSend?: { accountId?: unknown; purpose?: unknown } };
+        const asked = (body ?? {}) as { scenario?: unknown; reset?: unknown; restart?: unknown; walletSend?: { accountId?: unknown; purpose?: unknown } };
         const tx = asked.walletSend;
         if (method === 'POST' && tx && typeof tx.accountId === 'string' && (tx.purpose === 'service-spending' || tx.purpose === 'add-buyer')) {
           const sent = node.walletSend({ accountId: tx.accountId, purpose: tx.purpose });
@@ -86,6 +86,7 @@ export function fixtureApi(node: FixtureNode, log: (line: string) => void = () =
           send(res, 200, { walletSend: sent });
           return;
         }
+        if (method === 'POST' && asked.restart === true) { node.restart(); log('[fixture node] restarted: saved settings applied'); }
         if (method === 'POST' && isFixtureScenario(asked.scenario)) { node.setScenario(asked.scenario); log(`[fixture node] scenario ${asked.scenario}`); }
         if (method === 'POST' && asked.reset === true) { node.reset(); log('[fixture node] forgot what was simulated'); }
         send(res, 200, { scenario: node.scenario, scenarios: FIXTURE_SCENARIOS, writes: node.writes.length });

@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { OperateView } from '../src/ui/marketplace/views/OperateView.js';
 import { useSubpages } from '../src/ui/marketplace/subpages.js';
 import { FIXTURE_IDS } from '../src/ui/marketplace/api/fixtures.js';
-import { MISSING_COPY, byTestId, click, render, type, unmountAll, useFixtureNode, useNode, waitForText } from './helpers/marketplace-render.js';
+import { MISSING_COPY, byTestId, click, reloadPage, render, type, unmountAll, useFixtureNode, useNode, waitForText } from './helpers/marketplace-render.js';
 import { editedNode } from './helpers/marketplace-nodes.js';
 
 const operate = () => React.createElement(OperateView);
@@ -107,6 +107,35 @@ describe('marketplace Operate › Services', () => {
     await click(byTestId(c, 'mkt-editor-save'));
     await waitForText(c, 'Saved. Interactions by compound costs 0.03 TRAC/call in epoch 665 only.');
     expect(node.writes[1]).toEqual({ method: 'PUT', path: `/api/marketplace/seller/offerings/${FIXTURE_IDS.savedQuery}/price`, body: { price: '30000000000000000', standing: false } });
+  });
+
+  it('saves a service\'s settings to the node config, applied when the node restarts, beside a new price', async () => {
+    const node = useNode('active');
+    let c = await render(operate());
+    await waitForText(c, 'qwen2.5-14b-instruct');
+    await click(byTestId(c, `mkt-svc-edit-${FIXTURE_IDS.qwen14b}`));
+    await type(byTestId(c, 'mkt-editor-capacity'), '8');
+    await type(byTestId(c, 'mkt-editor-price'), '0.55');
+    await click(byTestId(c, 'mkt-editor-save'));
+    await waitForText(c, 'qwen2.5-14b-instruct\'s settings are saved to the node config and apply when the node restarts.');
+    expect(text(c, 'mkt-services-notice')).toContain('Saved. qwen2.5-14b-instruct costs 0.55 µTRAC/tok from epoch 665 on.');
+    expect(text(c, `mkt-svc-pending-${FIXTURE_IDS.qwen14b}`)).toContain('Saved changes to its settings apply when the node restarts.');
+    expect(text(c, `mkt-svc-${FIXTURE_IDS.qwen14b}`)).toContain('up to 4 calls at once');
+    expect(node.writes.map((w) => `${w.method} ${w.path}`)).toEqual([`PUT /api/marketplace/seller/offerings/${FIXTURE_IDS.qwen14b}`, `PUT /api/marketplace/seller/offerings/${FIXTURE_IDS.qwen14b}/price`]);
+    node.restart();
+    await reloadPage();
+    c = await render(operate());
+    await waitForText(c, 'up to 8 calls at once');
+    expect(byTestId(c, `mkt-svc-pending-${FIXTURE_IDS.qwen14b}`)).toBeNull();
+  });
+
+  it('says other sellers\' prices are not known while the node does not buy, which is where it reads them', async () => {
+    editedNode('active', (method, url, body) => {
+      if (method === 'GET' && url === '/api/marketplace/seller/offerings') for (const s of body.services as Array<Record<string, unknown>>) s.others = null;
+    });
+    const c = await render(operate());
+    await waitForText(c, 'qwen2.5-14b-instruct');
+    expect(text(c, `mkt-svc-price-${FIXTURE_IDS.qwen14b}`)).toContain('other sellers\' prices not known while buying is off');
   });
 
   it('says a price holds for the next epoch only when the node answers without a standing price', async () => {

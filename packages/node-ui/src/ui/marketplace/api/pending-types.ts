@@ -23,10 +23,20 @@ export interface MarketplaceStatus {
   /** The Marketplace graph, where offers are published, and whether it admitted this node. */
   graph: { id: string; admitted: boolean } | null;
   fx: Fx;
+  /**
+   * Whether the node config holds marketplace changes the running node has not applied: the node reads its
+   * marketplace config when it starts, so they apply when it restarts. `pendingSettings` are those of the settings
+   * `PUT /settings` writes, as saved. A write that changes the config answers `restartNeeded` too.
+   */
+  restartNeeded?: boolean;
+  pendingSettings?: SettingsRequest;
 }
 
-/** `PUT /settings`: the marketplace settings in the node config. Only what is named changes. */
+/** `PUT /settings`: the marketplace settings in the node config. Only what is named changes. It answers the status. */
 export interface SettingsRequest { buying?: boolean; selling?: boolean; tracUsd?: number | null }
+
+/** `PUT /seller/offerings/:serviceId`: a service's settings in the node config. Only what is named changes. */
+export type ServiceEdit = Partial<Pick<SellerService, 'tools' | 'capacity' | 'timeoutMs' | 'maxRows' | 'maxResultBytes'>> & { baseUrl?: string };
 
 export type AlertKind = 'budget-ceiling' | 'offer-unlisted' | 'backend-down' | 'renewal-refused' | 'receipts-at-risk' | 'wallet-low';
 
@@ -219,11 +229,17 @@ export interface SellerService {
   nextPriceTrac: string;
   /** Whether the next price stays until changed, or holds for the next epoch only. */
   standing: boolean;
-  /** Other sellers of the same service this epoch, cheapest first. */
-  others: Array<{ seller: number; price: string; priceTrac: string }>;
+  /** Other sellers of the same service this epoch, cheapest first; null while buying is off, since only the buyer side reads them. */
+  others: Array<{ seller: number; price: string; priceTrac: string }> | null;
   demand: { calls: number; buyers: number };
   /** The offer as published, for View offer. */
   offer: { kaId: string | null; validUntilEpoch: number | null; signedAt: number | null } | null;
+  /** Saved to the node config by `POST /seller/offerings`, and served and listed only once the node restarts. */
+  waitsForRestart?: boolean;
+  /** Its settings as saved to the node config, which the running node applies when it restarts. */
+  pendingSettings?: ServiceEdit;
+  /** On the answer to a write: whether what it saved applies only once the node restarts. */
+  restartNeeded?: boolean;
 }
 
 export interface SellerServicesAnswer { epoch: number; services: SellerService[] }
@@ -331,6 +347,10 @@ export interface LandingPage {
   /** The chain's explorer, for a batch's transaction; null when the node knows none. */
   explorer: string | null;
   settings: LandingSettings;
+  /** The landing settings as saved to the node config, which the running node applies when it restarts. */
+  pendingSettings?: LandingSettings;
+  /** On the answer to a write: whether what it saved applies only once the node restarts. */
+  restartNeeded?: boolean;
   /** What the last landing came to: the batches it sent, or why it stopped. */
   lastLanding: LandingReport | null;
 }

@@ -51,6 +51,11 @@ export function useMarketplaceStatus(): { status: MarketplaceStatus | null; err:
   return { status, err, reload: read };
 }
 
+/** Read the status again now: after a write that may have changed it, such as one the node applies when it restarts. */
+export function rereadStatus(): void {
+  useStatusStore.getState().read();
+}
+
 /** The running epoch's number, once the status is read. */
 export function useEpoch(): number | null {
   return useStatusStore((s) => s.status?.epoch ?? null);

@@ -13,42 +13,52 @@ import { ErrorCard } from '../../shared.js';
 import { priceText, priceUnitText } from '../../parts/price.js';
 import { Facts } from '../../parts/Item.js';
 
-type SavedKey = 'services.saved' | 'services.saved.once' | 'services.saved.nextonly' | 'services.saved.settings';
+type SavedKey = 'services.saved' | 'services.saved.once' | 'services.saved.nextonly' | 'services.saved.settings' | 'services.saved.restart';
+
+/** One line of what a save did. */
+export interface SavedLine { key: SavedKey; vars: Record<string, string | number> }
 
 export function ServiceEditor({ service: s, status, onClose, onSaved }: {
   service: SellerService; status: MarketplaceStatus | null; onClose: () => void;
-  onSaved: (key: SavedKey, vars: Record<string, string | number>) => void;
+  onSaved: (lines: SavedLine[]) => void;
 }): React.ReactElement {
   const next = (status?.epoch ?? 0) + 1;
+  // Its settings as saved to the node config, which may apply only once the node restarts.
+  const kept = { capacity: s.pendingSettings?.capacity ?? s.capacity, tools: s.pendingSettings?.tools ?? s.tools };
   const [price, setPrice] = useState(editOfPrice(s.nextPrice, s.unit));
   const [standing, setStanding] = useState(true);
-  const [capacity, setCapacity] = useState(String(s.capacity));
-  const [tools, setTools] = useState(!!s.tools);
+  const [capacity, setCapacity] = useState(String(kept.capacity));
+  const [tools, setTools] = useState(!!kept.tools);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<unknown>(null);
   const wei = weiOfPrice(price, s.unit);
   const cap = Number(capacity);
   const capOk = Number.isInteger(cap) && cap >= 1 && cap <= 1_024;
   const priceChanged = !!wei && (wei !== BigInt(s.nextPrice) || standing !== s.standing);
-  const settingsChanged = capOk && (cap !== s.capacity || (s.kind === 'model' && tools !== !!s.tools));
+  const settingsChanged = capOk && (cap !== kept.capacity || (s.kind === 'model' && tools !== !!kept.tools));
   const save = async () => {
     if (!wei || !capOk || busy) return;
     setBusy(true); setErr(null);
     try {
-      if (settingsChanged) await pendingApi.editService(s.serviceId, { capacity: cap, ...(s.kind === 'model' ? { tools } : {}) });
+      const vars = { name: s.name, n: next, price: priceText(wei, s.unit) };
+      const lines: SavedLine[] = [];
+      // Its settings go to the node config, which the node may apply only once it restarts.
+      const edited = settingsChanged ? await pendingApi.editService(s.serviceId, { capacity: cap, ...(s.kind === 'model' ? { tools } : {}) }) : null;
       // The node's price route sets the next epoch's price; a node that keeps no standing price answers without `standing`.
-      const kept = priceChanged ? await marketplaceApi.setNextPrice(s.serviceId, { price: wei.toString(), standing }) : null;
-      const key: SavedKey = !kept ? 'services.saved.settings' : !standing ? 'services.saved.once' : kept.standing === true ? 'services.saved' : 'services.saved.nextonly';
-      onSaved(key, { name: s.name, n: next, price: priceText(wei, s.unit) });
+      const priced = priceChanged ? await marketplaceApi.setNextPrice(s.serviceId, { price: wei.toString(), standing }) : null;
+      if (priced) lines.push({ key: !standing ? 'services.saved.once' : priced.standing === true ? 'services.saved' : 'services.saved.nextonly', vars });
+      if (edited) lines.push({ key: edited.restartNeeded ? 'services.saved.restart' : 'services.saved.settings', vars });
+      onSaved(lines);
     } catch (e) {
       setErr(e);
     } finally {
       setBusy(false);
     }
   };
-  const others = s.others.length
-    ? copy('editor.others', { list: s.others.map((o) => copy('editor.other', { seller: o.seller, price: priceText(o.price, s.unit) })).join(' · ') })
-    : copy('editor.others.none');
+  const others = s.others === null ? copy('services.position.unknown')
+    : s.others.length
+      ? copy('editor.others', { list: s.others.map((o) => copy('editor.other', { seller: o.seller, price: priceText(o.price, s.unit) })).join(' · ') })
+      : copy('editor.others.none');
   return (
     <div className="ds-card-nested mkt-form mkt-editor" data-testid={`mkt-svc-editor-${s.serviceId}`}>
       <h3 data-copy="editor.title">{copy('editor.title', { name: s.name })}</h3>
