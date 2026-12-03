@@ -39,7 +39,9 @@ describe('marketplace on a node without it', () => {
       expect(c.textContent).not.toMatch(/Not found|HTTP 404|no such route/);
       expect(c.textContent).not.toContain(MISSING_COPY);
       expect(asked.length).toBeGreaterThan(0);
-      expect(asked.every((u) => u.startsWith('/api/marketplace/'))).toBe(true);
+      // Access also lists the node's local agents, which it reads outside the marketplace routes.
+      const outside = name === 'Access' ? ['/api/local-agent-integrations'] : [];
+      expect(asked.every((u) => u.startsWith('/api/marketplace/') || outside.includes(u))).toBe(true);
     });
   }
 });
