@@ -71,8 +71,7 @@ import {
   ratchetSwmSenderChainKey,
   uint64ForProto,
   SWM_SENDER_KEY_SKIPPED_MESSAGE_CACHE_LIMIT,
-  type DKGNodeConfig, type OperationContext, type GetView, type AssertionDescriptor, type AssertionEvent, type AssertionState,
-  type SwmSenderKeyMessageMsg,
+  type DKGNodeConfig, type GetView, type AssertionDescriptor, type AssertionEvent, type AssertionState,
   type SwmSenderKeyPackageAckReasonCode,
   type SwmSenderKeyPackageMsg,
   type WorkspaceRecipientEncryptionKey,
@@ -1362,8 +1361,8 @@ export class SwmSubstrateMethods extends DKGAgentBase {
         // safe. See `resolveBeaconPinnedCuratorEoa`.
         beaconCuratorOracle: (cgId: string) => this.resolveBeaconPinnedCuratorEoa(cgId),
         workspaceRecipientPrivateKeys: () => this.getLocalWorkspaceRecipientPrivateKeys(),
-        workspaceSenderKeyDecryptor: (message: SwmSenderKeyMessageMsg, contextGraphId: string, ctx: OperationContext) =>
-          this.decryptWorkspacePayloadWithSenderKey(message, contextGraphId, ctx),
+        workspaceSenderKeyReceiver: (message, contextGraphId, ctx, apply) =>
+          this.receiveWorkspacePayloadWithSenderKey(message, contextGraphId, ctx, apply),
         lifecycleLogOptions: {
           localPeerId: () => this.peerId,
           localNodeIdentityId: () => this.identityId.toString(),

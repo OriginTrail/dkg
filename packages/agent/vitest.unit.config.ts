@@ -567,6 +567,7 @@ export default defineConfig({
       "test/approved-private-replica.test.ts",
       "test/swm-sender-key-peer-routes.test.ts",
       "test/swm-sender-key-overlapping-shares.test.ts",
+      "test/swm-sender-key-receive-retry.test.ts",
       "test/swm-shares-through-relay.test.ts",
       "test/public-allowlist-peers.test.ts",
       "test/swm-share-holder-cores.test.ts",

@@ -1,3 +1,4 @@
+import type { SharedMemoryApplyOutcome, WorkspaceSenderKeyReceiver, WorkspaceSenderKeyDecryptor } from './workspace-sender-key-receive.js';
 import type { TripleStore, Quad } from '@origintrail-official/dkg-storage';
 import {
   deleteByPatternWithoutCount,
@@ -29,7 +30,7 @@ import {
   GOSSIP_TYPE_WORKSPACE_PUBLISH_CHUNKED,
   SWM_SENDER_KEY_MESSAGE_TYPE,
 } from '@origintrail-official/dkg-core';
-import type { EncryptedWorkspacePayloadMsg, GossipEnvelopeMsg, OperationContext, SwmSenderKeyMessageMsg, WorkspaceCASConditionMsg, WorkspacePublishRequestMsg, WorkspaceRecipientEncryptionKey } from '@origintrail-official/dkg-core';
+import type { EncryptedWorkspacePayloadMsg, GossipEnvelopeMsg, OperationContext, SwmSenderKeyMessageMsg, WorkspacePublishRequestMsg, WorkspaceCASConditionMsg, WorkspaceRecipientEncryptionKey } from '@origintrail-official/dkg-core';
 import { ethers } from 'ethers';
 import { validateCanonicalGraphScopedKnowledgeAssetPayload } from './validation.js';
 import { assertNoReceivedProtocolMetadata } from './protocol-metadata.js';
@@ -68,11 +69,18 @@ interface WorkspaceGossipDecodeResult {
   encrypted: boolean;
 }
 
-export type WorkspaceSenderKeyDecryptor = (
-  message: SwmSenderKeyMessageMsg,
-  contextGraphId: string,
-  ctx: OperationContext,
-) => Promise<Uint8Array>;
+/** Transport and policy evidence captured before applying a decoded request. */
+interface WorkspaceRequestApplyContext {
+  readonly contextGraphId: string;
+  readonly encodedSubGraphName: string | null;
+  readonly fromPeerId: string;
+  readonly ctx: OperationContext;
+  readonly onPhase?: PhaseCallback;
+  readonly envelope?: GossipEnvelopeMsg;
+  readonly signedPayload: Uint8Array;
+  readonly allowedPeers: string[] | null;
+  readonly trustedReplay: boolean;
+}
 
 type SharedMemoryLifecycleValue = string | number | bigint | (() => string | number | bigint | undefined);
 
@@ -157,101 +165,7 @@ export interface ContextGraphMetaOracleRecord {
 
 type ContextGraphMetaOracleRead = () => Promise<ContextGraphMetaOracleRecord | null>;
 
-/**
- * Outcome of one `SharedMemoryHandler.handle()` invocation. Added
- * in rc.9 PR-C (codex R3) so the new substrate fan-out receiver
- * (`PROTOCOL_SWM_UPDATE`) can distinguish "share applied
- * locally" from "receiver dropped the share for a stated reason"
- * — without it, the substrate ACKs every delivery as successful
- * even when the receiver silently `return;`-rejected (sender key
- * package hasn't arrived yet, peer not in allowlist, etc.) and
- * the sender's `sendReliable` records a `delivered` count that
- * misrepresents end-to-end success.
- *
- * The `retryable` flag tells the substrate caller whether the
- * rejection is something a future delivery attempt could
- * resolve:
- *
- *   - `retryable: false` — permanent rejection. Bad signature,
- *     peer not in allowlist, CAS conditions don't hold, payload
- *     malformed. A retry with the SAME payload won't apply
- *     either; the sender should NOT queue the share for retry
- *     (drop it). The pre-PR-C gossip behaviour was identical:
- *     drop silently, rely on sync-on-reconnect as the safety
- *     net.
- *   - `retryable: true` — transient rejection. Most commonly
- *     this is an UNEXPECTED throw caught by the outer try/catch
- *     in `handle()` (sender key state for the current epoch
- *     hasn't arrived yet, decryptor temporarily unavailable,
- *     triple-store hiccup). A retry once the local state has
- *     converged would likely succeed; the substrate caller
- *     SHOULD keep the share queued so it gets re-attempted.
- *
- * Gossip callers consume the `applied: true` variant — rc.9 PR-D
- * (SWM ack-quorum overlay) reads `cgId`, `shareOperationId` and
- * `publisherPeerId` to address the `PROTOCOL_SWM_SHARE_ACK`
- * message back to the original publisher. Substrate callers
- * consume `applied + retryable` to decide whether to ACK / throw /
- * return the rejection sentinel. The substrate path DOES NOT
- * emit a PROTOCOL_SWM_SHARE_ACK — the substrate response is
- * itself the ack signal at the substrate layer; the metadata
- * fields are populated regardless so a future receiver
- * (e.g. a sync-emitted apply) could choose its own ack policy.
- *
- * The metadata fields are optional because two early-return paths
- * (missing contextGraphId / pre-decode of the publish request)
- * applied successfully in a prior shape can't surface them
- * reliably; if a caller can't extract them from the outcome it
- * MUST fall back to NOT emitting an ack (silent best-effort, same
- * as pre-PR-D gossip behaviour).
- */
-export type SharedMemoryApplyOutcome =
-  | {
-      applied: true;
-      assetUal?: string;
-      /** Context graph the share applied into. Set on the apply path. */
-      cgId?: string;
-      /**
-       * Publisher-minted unique ID for the original share. Same
-       * value the sender keyed its `SwmAckQuorum` record on.
-       * Optional only because legacy callers shouldn't be forced
-       * to consume it; the apply path always sets it when known.
-       */
-      shareOperationId?: string;
-      /**
-       * libp2p peerId of the publisher (`request.publisherPeerId`,
-       * which the apply path enforces equals `fromPeerId`).
-       * Caller addresses the PROTOCOL_SWM_SHARE_ACK to this peer.
-       */
-      publisherPeerId?: string;
-      /** Named sub-graph the share applied into; undefined for the context graph's root. */
-      subGraphName?: string;
-      /**
-       * Number of N-Quads that were inserted into the SWM graph
-       * by this apply (i.e., `quads.length` after decode + decrypt).
-       *
-       * Distinct from "envelope was applied" (the boolean
-       * `applied` flag): one envelope can carry many quads, so
-       * callers aggregating per-triple counts (e.g. the LU-6
-       * host-catchup endpoint that reports `totalInsertedTriples`)
-       * MUST consume this field rather than counting `applied`
-       * booleans. Codex PR #610 R2 caught the undercount when
-       * `hostCatchup.appliedTotal` was being summed from envelope
-       * counts. Optional only because the false variant cannot
-       * carry it; the true variant always sets it from the same
-       * `quads.length` used in the success-path log line.
-       */
-      insertedTriples?: number;
-    }
-  | {
-      applied: false;
-      reason: string;
-      retryable: boolean;
-      assetUal?: string;
-      cgId?: string;
-      shareOperationId?: string;
-      publisherPeerId?: string;
-    };
+export type { SharedMemoryApplyOutcome } from './workspace-sender-key-receive.js';
 
 /**
  * Structured rejection code for {@link SharedMemoryHandler.verifyHostModeEnvelopeAuthority}.
@@ -401,7 +315,7 @@ export class SharedMemoryHandler {
   private readonly workspaceRecipientPrivateKeys?: (
     contextGraphId: string,
   ) => readonly WorkspaceRecipientEncryptionKey[] | Promise<readonly WorkspaceRecipientEncryptionKey[]>;
-  private readonly workspaceSenderKeyDecryptor?: WorkspaceSenderKeyDecryptor;
+  private readonly workspaceSenderKeyReceiver?: WorkspaceSenderKeyReceiver;
   private readonly lifecycleLogOptions?: SharedMemoryLifecycleLogOptions;
   private readonly now: () => number;
   private readonly publicSnapshotStore?: WorkspacePublicSnapshotStore;
@@ -523,6 +437,7 @@ export class SharedMemoryHandler {
         contextGraphId: string,
       ) => readonly WorkspaceRecipientEncryptionKey[] | Promise<readonly WorkspaceRecipientEncryptionKey[]>;
       workspaceSenderKeyDecryptor?: WorkspaceSenderKeyDecryptor;
+      workspaceSenderKeyReceiver?: WorkspaceSenderKeyReceiver;
       lifecycleLogOptions?: SharedMemoryLifecycleLogOptions;
       now?: () => number;
       publicSnapshotStore?: WorkspacePublicSnapshotStore;
@@ -569,7 +484,10 @@ export class SharedMemoryHandler {
     this.chainAgentGateOracle = options?.chainAgentGateOracle;
     this.beaconCuratorOracle = options?.beaconCuratorOracle;
     this.workspaceRecipientPrivateKeys = options?.workspaceRecipientPrivateKeys;
-    this.workspaceSenderKeyDecryptor = options?.workspaceSenderKeyDecryptor;
+    const legacySenderKeyDecryptor = options?.workspaceSenderKeyDecryptor;
+    this.workspaceSenderKeyReceiver = options?.workspaceSenderKeyReceiver ?? (legacySenderKeyDecryptor
+      ? async (message, contextGraphId, ctx, apply) => apply(await legacySenderKeyDecryptor(message, contextGraphId, ctx))
+      : undefined);
     this.lifecycleLogOptions = options?.lifecycleLogOptions;
     this.now = options?.now ?? (() => Date.now());
     this.publicSnapshotStore = options?.publicSnapshotStore;
@@ -1033,17 +951,9 @@ export class SharedMemoryHandler {
     options?: { trustedReplay?: boolean },
   ): Promise<SharedMemoryApplyOutcome> {
     const trustedReplay = options?.trustedReplay === true;
-    let ctx = createOperationContext('share');
-    // PR-C codex R5 (dropped review comment): protobuf decode
-    // failures are DETERMINISTIC — retrying the same wire bytes
-    // can't make a malformed envelope parse. Short-circuit
-    // decode errors as `retryable: false` so the substrate
-    // outbox drops them on the first attempt instead of burning
-    // the retry budget on log noise. The remaining body of
-    // `handle()` runs under the inner try whose catch defaults
-    // to `retryable: true` (dominated by I/O paths — sender
-    // key decryptor throws, store hiccups — see the catch
-    // block for details).
+    const ctx = createOperationContext('share');
+    // Malformed envelope bytes are terminal: retransmission cannot make them
+    // decodable. I/O failures in later authentication/application remain retryable.
     let decoded: WorkspaceGossipDecodeResult;
     try {
       onPhase?.('decode', 'start');
@@ -1053,28 +963,11 @@ export class SharedMemoryHandler {
       this.log.warn(ctx, `SWM write rejected: protobuf decode failed: ${reason}`);
       return { applied: false, reason: `protobuf decode failed: ${reason}`, retryable: false };
     }
-    // PR-C codex R4 (dropped review comment): inside the inner
-    // try, `withWriteLocks` returns false for TWO distinct
-    // reasons — validation rejection (deterministic, payload
-    // can never apply) and CAS-not-met (TRANSIENT when SWM
-    // writes arrive out of order). The locked closure RETURNS its
-    // decision as data — applied, or rejected with a kind — so the
-    // impossible state "returned false with no rejection kind" is
-    // unrepresentable, and the kind -> retryability policy is one
-    // switch after the lock.
-    type SwmWriteDecision =
-      | { readonly applied: true }
-      | { readonly applied: false; readonly kind: 'validation' | 'cas' | 'corrupt-head' | 'authority'; readonly reason?: string };
-    const swmWriteApplied: SwmWriteDecision = { applied: true };
-    const rejectWithinLocks = (
-      kind: 'validation' | 'cas' | 'corrupt-head' | 'authority',
-      reason?: string,
-    ): SwmWriteDecision => ({ applied: false, kind, ...(reason === undefined ? {} : { reason }) });
-    let verifiedLifecycleFields: SharedMemoryLifecycleFields | undefined;
+    let applicationOutcome: SharedMemoryApplyOutcome | undefined;
     try {
       const { envelope, signedPayload } = decoded;
       let request = decoded.request;
-      let contextGraphId = request?.contextGraphId ?? decoded.senderKeyMessage?.contextGraphId ?? envelope?.contextGraphId;
+      const contextGraphId = request?.contextGraphId ?? decoded.senderKeyMessage?.contextGraphId ?? envelope?.contextGraphId;
       if (!contextGraphId) {
         const reason = 'missing context graph id';
         this.log.warn(ctx, `SWM write rejected: ${reason}`);
@@ -1097,19 +990,11 @@ export class SharedMemoryHandler {
         ?? decoded.senderKeyMessage?.subGraphName
         ?? decoded.encryptedPayload?.subGraphName
         ?? null;
-      const declineNonAuthoritativeLegacyApply = (
-        subGraphName: string | null,
-      ): SharedMemoryApplyOutcome => {
-        const scope = subGraphName === null ? 'root scope' : `subgraph "${subGraphName}"`;
-        const reason = `legacy SWM apply is not authoritative for ${scope} of context graph "${contextGraphId}"`;
-        this.log.debug(ctx, `SWM write declined: ${reason}`);
-        return { applied: false, reason, retryable: false };
-      };
       if (
         this.legacyApplyAllowedOracle !== undefined
         && !await this.legacyApplyAllowedOracle(contextGraphId, encodedSubGraphName)
       ) {
-        return declineNonAuthoritativeLegacyApply(encodedSubGraphName);
+        return this.declineNonAuthoritativeLegacyApply(contextGraphId, encodedSubGraphName, ctx);
       }
 
       // One inbound envelope must be judged from one projected metadata read.
@@ -1222,13 +1107,17 @@ export class SharedMemoryHandler {
         return { applied: false, reason, retryable: false };
       }
 
+      const applyContext: WorkspaceRequestApplyContext = {
+        contextGraphId, encodedSubGraphName, fromPeerId, ctx, onPhase,
+        envelope, signedPayload, allowedPeers, trustedReplay,
+      };
       if (decoded.senderKeyMessage) {
         if (!supportsEncryptedPayload) {
           const reason = `Sender Key payload is only supported for private or agent-gated context graph "${contextGraphId}"`;
           this.log.warn(ctx, `SWM write rejected: ${reason}`);
           return { applied: false, reason, retryable: false };
         }
-        if (!this.workspaceSenderKeyDecryptor) {
+        if (!this.workspaceSenderKeyReceiver) {
           const reason = `no local Sender Key state decryptor for context graph "${contextGraphId}"`;
           this.log.warn(ctx, `SWM write rejected: ${reason}`);
           // Receiver-side init order: this branch fires when the
@@ -1243,19 +1132,22 @@ export class SharedMemoryHandler {
           this.log.warn(ctx, `SWM write rejected: ${reason}`);
           return { applied: false, reason, retryable: false };
         }
-        // workspaceSenderKeyDecryptor THROWS when the sender key
-        // package hasn't arrived yet (or epoch state is missing).
-        // That throw falls through to the outer catch below and
-        // is classified as `retryable: true` — once the sender
-        // key package arrives, the same wire bytes apply cleanly.
-        const plaintext = await this.workspaceSenderKeyDecryptor(decoded.senderKeyMessage, contextGraphId, ctx);
-        request = decodeWorkspacePublishRequest(plaintext);
-        if (request.contextGraphId !== contextGraphId) {
-          const reason = `Sender Key decrypted payload contextGraphId "${request.contextGraphId}" does not match envelope "${contextGraphId}"`;
-          this.log.warn(ctx, `SWM write rejected: ${reason}`);
-          return { applied: false, reason, retryable: false };
-        }
-      } else if (decoded.encryptedPayload) {
+        return await this.workspaceSenderKeyReceiver(decoded.senderKeyMessage, contextGraphId, ctx, async plaintext => {
+          let decodedRequest: WorkspacePublishRequestMsg;
+          try { decodedRequest = decodeWorkspacePublishRequest(plaintext); }
+          catch (error) {
+            return { applied: false, retryable: false, reason: `Sender Key payload decode failed: ${error instanceof Error ? error.message : String(error)}` };
+          }
+          if (decodedRequest.contextGraphId !== contextGraphId) {
+            const reason = `Sender Key decrypted payload contextGraphId "${decodedRequest.contextGraphId}" does not match envelope "${contextGraphId}"`;
+            this.log.warn(ctx, `SWM write rejected: ${reason}`);
+            return { applied: false, reason, retryable: false };
+          }
+          applicationOutcome = await this.applyWorkspaceRequest(decodedRequest, applyContext);
+          return applicationOutcome;
+        });
+      }
+      if (decoded.encryptedPayload) {
         // Same must-vs-may split as the Sender-Key branch above: acceptance is
         // governed by whether the CG is gated at all, not by whether the local
         // chain probe currently proves it public.
@@ -1264,7 +1156,7 @@ export class SharedMemoryHandler {
           this.log.warn(ctx, `SWM write rejected: ${reason}`);
           return { applied: false, reason, retryable: false };
         }
-        if (this.workspaceSenderKeyDecryptor) {
+        if (this.workspaceSenderKeyReceiver) {
           const reason = `legacy encrypted workspace payload is not accepted for Sender Key protected context graph "${contextGraphId}"`;
           this.log.warn(ctx, `SWM write rejected: ${reason}`);
           return { applied: false, reason, retryable: false };
@@ -1289,13 +1181,57 @@ export class SharedMemoryHandler {
         return { applied: false, reason, retryable: false };
       }
 
+      return await this.applyWorkspaceRequest(request, applyContext);
+    } catch (err) {
+      return this.failedWorkspaceApply(ctx, err, applicationOutcome && {
+        assetUal: applicationOutcome.assetUal, contextGraphId: applicationOutcome.cgId,
+        shareOperationId: applicationOutcome.shareOperationId, publisherPeerId: applicationOutcome.publisherPeerId,
+      });
+    }
+  }
+
+  private declineNonAuthoritativeLegacyApply(contextGraphId: string, subGraphName: string | null,
+    ctx: OperationContext,
+  ): SharedMemoryApplyOutcome {
+    const scope = subGraphName === null ? 'root scope' : `subgraph "${subGraphName}"`;
+    const reason = `legacy SWM apply is not authoritative for ${scope} of context graph "${contextGraphId}"`;
+    this.log.debug(ctx, `SWM write declined: ${reason}`);
+    return { applied: false, reason, retryable: false };
+  }
+
+  private failedWorkspaceApply(ctx: OperationContext, err: unknown,
+    fields?: SharedMemoryLifecycleFields,
+  ): SharedMemoryApplyOutcome {
+    const reason = err instanceof Error ? err.message : String(err);
+    this.log.error(ctx, `SWM handle failed: ${reason}`);
+    return isSparqlTermValidationError(err)
+      ? rejectedSharedMemoryOutcome(fields, reason, false, true)
+      : failedSharedMemoryOutcome(fields, reason);
+  }
+
+  private async applyWorkspaceRequest(request: WorkspacePublishRequestMsg,
+    context: WorkspaceRequestApplyContext,
+  ): Promise<SharedMemoryApplyOutcome> {
+    const { contextGraphId, encodedSubGraphName, fromPeerId, onPhase, envelope, signedPayload,
+      allowedPeers, trustedReplay } = context;
+    let ctx = context.ctx;
+    let verifiedLifecycleFields: SharedMemoryLifecycleFields | undefined;
+    type SwmWriteDecision =
+      | { readonly applied: true }
+      | { readonly applied: false; readonly kind: 'validation' | 'cas' | 'corrupt-head' | 'authority'; readonly reason?: string };
+    const swmWriteApplied: SwmWriteDecision = { applied: true };
+    const rejectWithinLocks = (
+      kind: 'validation' | 'cas' | 'corrupt-head' | 'authority',
+      reason?: string,
+    ): SwmWriteDecision => ({ applied: false, kind, ...(reason === undefined ? {} : { reason }) });
+    try {
       const requestSubGraphName = request.subGraphName ?? null;
       if (
         requestSubGraphName !== encodedSubGraphName
         && this.legacyApplyAllowedOracle !== undefined
         && !await this.legacyApplyAllowedOracle(contextGraphId, requestSubGraphName)
       ) {
-        return declineNonAuthoritativeLegacyApply(requestSubGraphName);
+        return this.declineNonAuthoritativeLegacyApply(contextGraphId, requestSubGraphName, ctx);
       }
 
       if (request.operationId) {
@@ -1873,20 +1809,7 @@ export class SharedMemoryHandler {
           return unreachable;
         }
       }
-    } catch (err) {
-      // PR-C codex R3: the catch path is retryable. The dominant production
-      // case is `workspaceSenderKeyDecryptor` rejecting because the sender key
-      // package for the epoch hasn't arrived yet; once it does, the same wire
-      // bytes apply cleanly. Store hiccups (worker timeouts, transient backend
-      // errors) recover on retry too. A term the store refuses is permanent:
-      // the same bytes are refused again. Other permanent throws (malformed
-      // protobuf inside the try, etc.) exhaust the substrate outbox's budget.
-      const reason = err instanceof Error ? err.message : String(err);
-      this.log.error(ctx, `SWM handle failed: ${reason}`);
-      return isSparqlTermValidationError(err)
-        ? rejectedSharedMemoryOutcome(verifiedLifecycleFields, reason, false, true)
-        : failedSharedMemoryOutcome(verifiedLifecycleFields, reason);
-    }
+    } catch (err) { return this.failedWorkspaceApply(ctx, err, verifiedLifecycleFields); }
   }
 
   private decodeWorkspaceGossipMessage(data: Uint8Array): WorkspaceGossipDecodeResult {

@@ -7,10 +7,11 @@
  * 1:1 move; methods take `this: DKGAgent` so cross-calls resolve against the
  * composed class.
  */
+import { withSwmSenderKeyReceiveLock } from './internal/swm-sender-key-receive.js';
 import { collectProjectedDelegatees } from './internal/workspace-projected-delegatees.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { hasVerifiedEncryptionCustody } from './encryption-key-enrollment.js';
-import { PROTOCOL_SWM_SENDER_KEY, encodeGossipEnvelope, computeGossipSigningPayload, GOSSIP_ENVELOPE_VERSION, GOSSIP_TYPE_WORKSPACE_PUBLISH, redactLogEntry, createOperationContext, logKaLifecycleEvent, WORKSPACE_AGENT_ENCRYPTION_KEY_ALGORITHM_X25519, WORKSPACE_RECIPIENT_ENCRYPTION_KEY_PURPOSE, decodeWorkspaceEncryptionKey, SWM_SENDER_KEY_PACKAGE_ACK_TYPE, SWM_SENDER_KEY_PACKAGE_ACK_RETRYABLE_REASON_CODES, SWM_SENDER_KEY_PACKAGE_VERSION, computeSwmSenderKeyMembershipHash, computeSwmSenderKeyPackageAAD, decodeWorkspacePublishRequest, decodeSwmSenderKeyPackage, decodeSwmSenderKeyPackageAck, decryptSwmSenderKeyMessage, decryptSwmSenderKeyPackage, encodeSwmSenderKeyMessage, encodeSwmSenderKeyPackage, encodeSwmSenderKeyPackageAck, encryptSwmSenderKeyMessage, encryptSwmSenderKeyPackage, generateEd25519Keypair, generateSwmSenderChainKey, generateSwmSenderEpochId, ratchetSwmSenderChainKey, uint64ForProto, SWM_SENDER_KEY_SKIPPED_MESSAGE_CACHE_LIMIT, type OperationContext, type SwmSenderKeyMessageMsg, type SwmSenderKeyPackageAckReasonCode, type SwmSenderKeyPackageMsg, type WorkspaceRecipientEncryptionKey, tryCanonicalPeerIdString } from '@origintrail-official/dkg-core';
+import { PROTOCOL_SWM_SENDER_KEY, encodeGossipEnvelope, computeGossipSigningPayload, GOSSIP_ENVELOPE_VERSION, GOSSIP_TYPE_WORKSPACE_PUBLISH, redactLogEntry, createOperationContext, logKaLifecycleEvent, WORKSPACE_AGENT_ENCRYPTION_KEY_ALGORITHM_X25519, WORKSPACE_RECIPIENT_ENCRYPTION_KEY_PURPOSE, decodeWorkspaceEncryptionKey, SWM_SENDER_KEY_PACKAGE_ACK_TYPE, SWM_SENDER_KEY_PACKAGE_ACK_RETRYABLE_REASON_CODES, SWM_SENDER_KEY_PACKAGE_VERSION, computeSwmSenderKeyMembershipHash, computeSwmSenderKeyPackageAAD, decodeWorkspacePublishRequest, decodeSwmSenderKeyPackage, decodeSwmSenderKeyPackageAck, decryptSwmSenderKeyPackage, encodeSwmSenderKeyMessage, encodeSwmSenderKeyPackage, encodeSwmSenderKeyPackageAck, encryptSwmSenderKeyMessage, encryptSwmSenderKeyPackage, generateEd25519Keypair, generateSwmSenderChainKey, generateSwmSenderEpochId, ratchetSwmSenderChainKey, uint64ForProto, type OperationContext, type SwmSenderKeyMessageMsg, type SwmSenderKeyPackageAckReasonCode, type SwmSenderKeyPackageMsg, type WorkspaceRecipientEncryptionKey, tryCanonicalPeerIdString } from '@origintrail-official/dkg-core';
 import { createRpcTimeoutError, withRpcRequestContext, type ChainAdapter } from '@origintrail-official/dkg-chain';
 import { resolveWorkspaceAgentRecipients, isWorkspaceAgentEncryptionKeyMissingError, WorkspaceAgentEncryptionKeyMissingError, type WorkspaceAgentRecipient, type WorkspaceAgentRecipientResolution, type WorkspaceAgentRecipientResolverInput, type WorkspaceSenderKeyEncryptInput } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
@@ -3069,11 +3070,11 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
       createdAtMs: uint64ForProto(secret.createdAtMs),
       skippedChainKeys: new Map(),
     };
-    this.swmSenderKeyReceiveStates.set(
-      swmReceiverStateKey(state.contextGraphId, state.subGraphName, state.senderAgentAddress, state.epochId),
-      state,
-    );
-    await this.saveSwmSenderKeyState();
+    const receiveKey = swmReceiverStateKey(state.contextGraphId, state.subGraphName, state.senderAgentAddress, state.epochId);
+    await withSwmSenderKeyReceiveLock(this, receiveKey, async () => {
+      this.swmSenderKeyReceiveStates.set(receiveKey, state);
+      await this.saveSwmSenderKeyState();
+    });
 
     this.log.info(
       ctx,
@@ -3084,114 +3085,13 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
   }
 
   async decryptWorkspacePayloadWithSenderKey(this: DKGAgent,
-    message: SwmSenderKeyMessageMsg,
-    contextGraphId: string,
-    ctx: OperationContext,
+    message: SwmSenderKeyMessageMsg, contextGraphId: string, ctx: OperationContext,
   ): Promise<Uint8Array> {
-    await this.loadSwmSenderKeyState();
-    const messageIndex = uint64ForProto(message.messageIndex);
-    let senderAgentAddress = message.senderAgentAddress;
-    if (message.contextGraphId !== contextGraphId) {
-      const reason = `Sender Key message contextGraphId "${message.contextGraphId}" does not match envelope "${contextGraphId}"`;
-      throw new Error(reason);
-    }
-    senderAgentAddress = ethers.getAddress(message.senderAgentAddress);
-    const state = this.swmSenderKeyReceiveStates.get(
-      swmReceiverStateKey(contextGraphId, message.subGraphName, senderAgentAddress, message.epochId),
-    );
-    if (!state) {
-      const reason = `No local Sender Key state for ${senderAgentAddress} epoch ${message.epochId}`;
-      this.log.warn(
-        ctx,
-        `SWM sender-key broadcast receive denied: reason=no-state senderAgent=${senderAgentAddress} ` +
-        `contextGraph=${contextGraphId}${message.subGraphName ? `/${message.subGraphName}` : ''} ` +
-        `epoch=${message.epochId} messageIndex=${messageIndex} membershipHash=${message.membershipHash}`,
-      );
-      throw new Error(reason);
-    }
-    if (state.membershipHash !== message.membershipHash) {
-      const reason = `Sender Key membership hash mismatch for ${senderAgentAddress} epoch ${message.epochId}`;
-      throw new Error(reason);
-    }
-
-    let chainKey = state.skippedChainKeys.get(messageIndex);
-    let usedSkippedKey = false;
-    if (chainKey) {
-      usedSkippedKey = true;
-      state.skippedChainKeys.delete(messageIndex);
-    } else {
-      if (messageIndex < state.nextMessageIndex) {
-        const reason = `Sender Key replay rejected for index ${messageIndex}`;
-        throw new Error(reason);
-      }
-      const gap = messageIndex - state.nextMessageIndex;
-      if (gap > SWM_SENDER_KEY_SKIPPED_MESSAGE_CACHE_LIMIT) {
-        const reason = `Sender Key message gap ${gap} exceeds skipped-message cache limit`;
-        throw new Error(reason);
-      }
-      chainKey = state.chainKey;
-      for (let index = state.nextMessageIndex; index < messageIndex; index++) {
-        state.skippedChainKeys.set(index, chainKey);
-        chainKey = ratchetSwmSenderChainKey(chainKey);
-      }
-    }
-
-    let decrypted: Awaited<ReturnType<typeof decryptSwmSenderKeyMessage>>;
-    try {
-      decrypted = await decryptSwmSenderKeyMessage({
-        chainKey,
-        message,
-        senderSigningPublicKey: state.senderSigningPublicKey,
-      });
-    } catch (err) {
-      throw err;
-    }
-
-    if (!usedSkippedKey) {
-      state.chainKey = decrypted.nextChainKey;
-      state.nextMessageIndex = messageIndex + 1;
-    }
-    while (state.skippedChainKeys.size > SWM_SENDER_KEY_SKIPPED_MESSAGE_CACHE_LIMIT) {
-      const oldest = [...state.skippedChainKeys.keys()].sort((a, b) => a - b)[0];
-      state.skippedChainKeys.delete(oldest);
-    }
-    await this.saveSwmSenderKeyState();
-
-    const assetUal = await this.resolveKaLifecycleAssetUalFromWorkspacePlaintext(decrypted.plaintext, ctx);
-    if (assetUal) {
-      logKaLifecycleEvent(this.log, ctx, {
-        assetUal,
-        stage: 'sender_key',
-        event: 'sender_key_payload_decrypted',
-        role: 'receiver',
-        localPeerId: this.peerId,
-        localNodeIdentityId: this.identityId.toString(),
-        metadata: {
-          contextGraphId,
-          subGraphName: message.subGraphName,
-          senderAgentAddress,
-          epochId: message.epochId,
-          messageIndex,
-          membershipHash: message.membershipHash,
-        },
-      });
-    }
-
-    this.log.info(
-      ctx,
-      `SWM sender-key broadcast receive success: senderAgent=${senderAgentAddress} ` +
-      `contextGraph=${contextGraphId}${message.subGraphName ? `/${message.subGraphName}` : ''} ` +
-      `epoch=${message.epochId} messageIndex=${messageIndex} membershipHash=${message.membershipHash}`,
-    );
-    this.logSwmSenderKeyDebugPlainPayload(ctx, 'plain-after-decrypt', decrypted.plaintext, {
-      senderAgentAddress,
-      contextGraphId,
-      subGraphName: message.subGraphName,
-      epochId: message.epochId,
-      membershipHash: message.membershipHash,
-      messageIndex,
+    let plaintext!: Uint8Array;
+    await this.receiveWorkspacePayloadWithSenderKey(message, contextGraphId, ctx, async bytes => {
+      plaintext = bytes; return { applied: true };
     });
-    return decrypted.plaintext;
+    return plaintext;
   }
 
   async resolveKaLifecycleAssetUalFromWorkspacePlaintext(this: DKGAgent, plaintext: Uint8Array, ctx?: OperationContext): Promise<string | undefined> {
@@ -3372,10 +3272,18 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
     }
   }
 
-  async saveSwmSenderKeyState(this: DKGAgent): Promise<void> {
+  async saveSwmSenderKeyState(this: DKGAgent, receive?: {
+    key: string; previous: LocalSwmSenderKeyReceiveState; next: LocalSwmSenderKeyReceiveState;
+  }): Promise<void> {
     const path = this.swmSenderKeyStatePath();
-    if (!path) return;
     const save = this.swmSenderKeyStateSaveQueue.then(async () => {
+      if (receive && this.swmSenderKeyReceiveStates.get(receive.key) !== receive.previous) {
+        throw new Error('Sender Key receive state changed before acceptance');
+      }
+      if (!path) {
+        if (receive) this.swmSenderKeyReceiveStates.set(receive.key, receive.next);
+        return;
+      }
       const { mkdir, writeFile, chmod } = await import('node:fs/promises');
       const { dirname } = await import('node:path');
       await mkdir(dirname(path), { recursive: true });
@@ -3385,11 +3293,14 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
       const payload = {
         version: 1,
         send: [...this.swmSenderKeySendStates.values()].map(serializeSwmSenderSendState),
-        receive: [...this.swmSenderKeyReceiveStates.values()].map(serializeSwmSenderReceiveState),
+        receive: [...this.swmSenderKeyReceiveStates.entries()].map(([key, state]) =>
+          serializeSwmSenderReceiveState(receive?.key === key ? receive.next : state)),
         pending: [...this.pendingSenderKeyByAgent.values()]
           .flatMap((queue) => queue.map(serializePendingSenderKeyEntry)),
       };
       await writeFile(path, JSON.stringify(payload, null, 2), { mode: 0o600 });
+      // Publish the candidate inside the save queue, after durable success.
+      if (receive) this.swmSenderKeyReceiveStates.set(receive.key, receive.next);
       try {
         await chmod(path, 0o600);
       } catch {
