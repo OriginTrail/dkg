@@ -16,6 +16,7 @@
 import type { ServerResponse } from 'node:http';
 import { isHubBindingNotFoundError, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
 import {
+  DEFAULT_STOP_SERVING_SECONDS,
   PlanError,
   landingPageView,
   readinessView,
@@ -132,10 +133,16 @@ const readiness: SellerRead = (ctx) => readinessView({
 
 const offerings: SellerRead = (ctx) => sellerServicesView(sellerOf(ctx), ctx.marketplaceGateway);
 
+/** How long before an epoch ends the seller stops taking new calls, as the settings it started with say. */
+function stopServingSecondsOf(marketplace: unknown): number {
+  const seconds = (marketplace as MarketplaceConfig | undefined)?.seller?.stopServingSeconds;
+  return typeof seconds === 'number' ? seconds : DEFAULT_STOP_SERVING_SECONDS;
+}
+
 const landing: SellerRead = (ctx) => {
   adminOnly(ctx);
   const explorer = ctx.config.blockExplorerUrl ?? deriveBlockExplorerUrl(resolveChainConfig(ctx.config, ctx.network)?.chainId) ?? null;
-  return landingPageView(sellerOf(ctx), explorer);
+  return landingPageView(sellerOf(ctx), { explorer, stopServingSeconds: stopServingSecondsOf(ctx.config.marketplace) });
 };
 
 const wallets: SellerRead = async (ctx) => {

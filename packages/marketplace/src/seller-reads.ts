@@ -281,7 +281,7 @@ export async function readinessView(input: ReadinessInput): Promise<Readiness> {
     gateView(chain, identityId),
     identityId > 0n ? chain.getNodeEpochScore(times.epoch, identityId) : 0n,
     fundsOf(chain, input.wallets),
-    gasPriceOf(chain, (seller?.settings.landing ?? DEFAULT_LANDING).baseFeeCeiling),
+    gasPriceOf(chain, (seller?.landing ?? DEFAULT_LANDING).baseFeeCeiling),
     published
       ? chain.getKnowledgeAssetUpdateContext(BigInt(published.kaId)).then((c) => c.byteSize)
       : offerBytes(offerLike(longest, identityId, input.peerId, times)),
@@ -393,11 +393,18 @@ export async function sellerServicesView(seller: Seller, gateway?: Gateway): Pro
   return { epoch, services };
 }
 
-/** Landing, as the seller runs it; `explorer` is the chain's, for a batch's transaction. */
-export async function landingPageView(seller: Seller, explorer: string | null): Promise<LandingPage> {
+/** What the landing page shows beside the seller: the chain's explorer, and when new calls stop, from the settings the seller runs with. */
+export interface LandingPageInput {
+  explorer: string | null;
+  stopServingSeconds: number;
+}
+
+/** Landing, as the seller runs it. */
+export async function landingPageView(seller: Seller, input: LandingPageInput): Promise<LandingPage> {
   const chain = seller.chain;
   const [times, identityId] = await Promise.all([chain.getEpochTimes(), chain.getIdentityId()]);
-  const { landing, stopServingSeconds } = seller.settings;
+  const { landing } = seller;
+  const { explorer, stopServingSeconds } = input;
   const [score, funds, gasPrice] = await Promise.all([
     identityId > 0n ? chain.getNodeEpochScore(times.epoch, identityId) : 0n,
     fundsOf(chain, seller.wallets),

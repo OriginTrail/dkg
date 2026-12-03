@@ -314,7 +314,7 @@ describe('the services the node sells', () => {
 describe('landing', () => {
   it("shows this epoch's receipts by state, the gas, the batches with reverted ones, and the settings the seller runs with", async () => {
     const seller = await started();
-    let page = await landingPageView(seller, 'https://explorer.example');
+    let page = await landingPageView(seller, { explorer: 'https://explorer.example', stopServingSeconds: 240 });
     const times = await chain.getEpochTimes();
     expect(page).toEqual({
       epoch: times.epoch,
@@ -351,7 +351,7 @@ describe('landing', () => {
     const landed = await seller.landNow();
     if (!('sent' in landed)) throw new Error(`nothing landed: ${landed.stopped}`);
     expect(landed.sent.map((b) => b.items)).toEqual([2]);
-    page = await landingPageView(seller, null);
+    page = await landingPageView(seller, { explorer: null, stopServingSeconds: 240 });
     const value = (n: number) => String(n * 200);
     expect(page).toMatchObject({
       waiting: { receipts: 1, value: value(1) },
@@ -380,7 +380,7 @@ describe('landing', () => {
       services: [{ model: MODEL, serviceId: A, pricePerUnit: PRICE, capacity: null, provenance: 'upstream-claimed', connector: backend }],
     });
     await seller.load();
-    expect(await landingPageView(seller, null)).toMatchObject({
+    expect(await landingPageView(seller, { explorer: null, stopServingSeconds: 180 })).toMatchObject({
       proved: false, lastLanding: null, gas: { wallets: 1 }, settings: { landingIntervalMinutes: 120, nearLimitShare: 0.5, stopServingSeconds: 180 },
     });
   });
