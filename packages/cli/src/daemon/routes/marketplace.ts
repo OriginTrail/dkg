@@ -58,6 +58,7 @@ import {
   type Seller,
 } from '@origintrail-official/dkg-marketplace';
 import { isHubBindingNotFoundError, type BuyerLimits } from '@origintrail-official/dkg-chain';
+import { handleMarketplaceStatus } from './marketplace-status.js';
 import { canAdministerNode } from '../../auth.js';
 import { jsonResponse, readBody, respondIfChainRpcTransportError, sanitizeRpcMessage, SMALL_BODY_BYTES } from '../http-utils.js';
 import type { RequestContext } from './context.js';
@@ -306,6 +307,8 @@ async function answer(buyer: Buyer, method: string, route: string, ctx: RequestC
 export async function handleMarketplaceRoutes(ctx: RequestContext): Promise<void> {
   const { req, res, path } = ctx;
   if (path !== PREFIX && !path.startsWith(`${PREFIX}/`)) return;
+  // The status answers while buying and selling are off: every page's epoch clock reads it.
+  if (req.method === 'GET' && path === `${PREFIX}/status`) return handleMarketplaceStatus(ctx);
   // The gateway checks its own callers, before anything else.
   if (isMarketplaceGatewayRoute(req.method, path)) return handleMarketplaceGatewayRoutes(ctx);
   // The seller's reads check what each needs themselves: what selling needs and the wallets answer with both off.
