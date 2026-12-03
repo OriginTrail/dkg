@@ -108,6 +108,11 @@ function subscriptionsNow(c: Pick<Ctx, 'scenario' | 'memory' | 'world'>, base: S
   });
 }
 
+/** The plan's preferred seller for a service, which the router tries before price decides. */
+function preferredOf(c: Pick<Ctx, 'scenario' | 'memory' | 'world'>, serviceId: string): number | undefined {
+  return currentPlan(c)?.services.find((s) => s.serviceId === serviceId)?.pinnedSeller;
+}
+
 /** This epoch's budgets as the node holds them now. */
 function budgetsNow(c: Pick<Ctx, 'scenario' | 'memory' | 'world' | 'nowMs'>): Budget[] {
   const base = fixtureAnswer(c.scenario, { method: 'GET', url: '/api/marketplace/subscriptions' }, c.nowMs);
@@ -359,7 +364,8 @@ const HANDLERS: Record<PendingRouteId, Handler> = {
   },
   callsRun: (c) => {
     if (!/^Bearer dkgmk_[0-9a-f]{48}$/.test(c.auth)) return { status: 401, body: { error: { code: 'unknown_key', message: 'an access key of this node is needed', type: 'marketplace' } } };
-    return runCall(c.world, c.scenario, budgetsNow(c), c.body as Record<string, unknown>);
+    const serviceId = String((c.body as { service?: unknown }).service ?? '').toLowerCase();
+    return runCall(c.world, c.scenario, budgetsNow(c), c.body as Record<string, unknown>, { preferred: preferredOf(c, serviceId) }, c.memory.calls);
   },
   planSchedule: (c) => ok(schedule(c)),
   planChanges: changePlan,
@@ -431,8 +437,9 @@ function callOverlay(c: Pick<Ctx, 'scenario' | 'memory' | 'world' | 'nowMs'>, re
   if (method === 'POST' && route === '/v1/chat/completions') {
     const b = base();
     if (b?.status !== 200) return b;
-    const pinned = (body.marketplace as { seller?: unknown } | undefined)?.seller;
-    return ok(chatWithRoute(b.body as ChatCompletion, world, typeof pinned === 'number' ? pinned : undefined, budgetsNow(c)));
+    const named = (body.marketplace as { seller?: unknown } | undefined)?.seller;
+    const serviceId = (b.body as ChatCompletion).marketplace.serviceId;
+    return ok(chatWithRoute(b.body as ChatCompletion, world, { named: typeof named === 'number' ? named : undefined, preferred: preferredOf(c, serviceId) }, budgetsNow(c), memory.calls));
   }
   return null;
 }

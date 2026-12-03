@@ -116,7 +116,7 @@ export const PENDING_ROUTES = {
   },
   callsRun: {
     method: 'POST', path: '/v1/calls/run', pages: 'Browse › Playground',
-    does: 'The gateway\'s paid call to a call service, with an access key: answered by nodes that sell saved queries and programs, not yet by testnet-canary. The playground also sends a seller to pin (seller) and reads why each seller was picked or skipped (marketplace.route), on chat answers as on calls.',
+    does: 'The gateway\'s paid call to a call service, with an access key: answered by nodes that sell saved queries and programs, not yet by testnet-canary. The playground names a seller to call in marketplace.seller, on calls as on chat, and reads the router\'s own reason for each seller in marketplace.route, on chat answers as on calls.',
   },
   earnings: {
     method: 'GET', path: '/seller/earnings', pages: 'Overview, Operate › Earnings',

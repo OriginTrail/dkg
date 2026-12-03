@@ -2,7 +2,7 @@
 // epoch and cannot change inside one: from the next epoch on, where it stays
 // until changed, or for the next epoch only, after which the price in the
 // node's settings applies again. It sits next to what the other sellers ask,
-// since a buyer's node sends each call to the cheapest seller that answers.
+// since price is one of the ways a buyer's node ranks its sellers.
 import React, { useState } from 'react';
 import { copy } from '../../copy.generated.js';
 import { marketplaceApi } from '../../api/client.js';

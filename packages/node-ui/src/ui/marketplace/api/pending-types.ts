@@ -461,11 +461,24 @@ export interface SellerSummary {
 }
 export interface SellersAnswer { epoch: number; sellers: SellerSummary[] }
 
-/** Why the buyer's node picked or skipped each seller for a call: beside a chat answer's or a call's cost. */
-export interface RouteStep { seller: number; picked: boolean; reason: 'cheapest' | 'pinned' | 'over-cap' | 'not-answering' | 'dearer' | 'not-pinned'; price: string }
+/**
+ * Why the buyer's node picked a seller for a call, or passed over another, in its router's own order
+ * (packages/marketplace/src/router.ts): it leaves out sellers over the price cap, failed this epoch, held out after
+ * not answering, or outside the sharding table; ranks the rest, demoted ones last, then the seller already in use,
+ * the plan's preferred seller, price and latency; and takes the first whose quote says it serves (and takes tool
+ * calls, when the call has them). A call that names a seller (`marketplace.seller`) goes to that seller alone.
+ * A picked seller's reason is what ranked it first.
+ */
+export type RouteReason =
+  | 'named' | 'in-use' | 'preferred' | 'cheapest' | 'faster' | 'only'
+  | 'over-cap' | 'failed-this-epoch' | 'not-answering' | 'not-in-sharding-table'
+  | 'not-serving' | 'no-tools' | 'demoted' | 'ranked-lower' | 'not-read' | 'not-named';
 
-/** `POST /v1/calls/run`: one paid call to a call service, by its id, with its inputs. */
-export interface CallRunRequest { service: string; inputs: unknown; seller?: number }
+/** One seller of a call's service, as the router saw it: beside a chat answer's or a call's cost, in `marketplace.route`. */
+export interface RouteStep { seller: number; picked: boolean; reason: RouteReason; price: string }
+
+/** `POST /v1/calls/run`: one paid call to a call service, by its id, with its inputs; `marketplace.seller` names the seller to call, as on chat. */
+export interface CallRunRequest { service: string; inputs: unknown; marketplace?: { seller?: number } }
 export interface CallRunAnswer {
   id: string;
   object: 'call';

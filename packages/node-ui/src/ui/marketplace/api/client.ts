@@ -214,7 +214,7 @@ export async function localAgents(): Promise<KeyAgent[]> {
 
 export interface ChatRequest {
   model: string; messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>; max_tokens?: number;
-  /** Not taken by the gateway yet (pending-routes.ts): a seller to send this call to, in place of the cheapest that answers. */
+  /** Not taken by the gateway yet (pending-routes.ts): the seller to send this call to, in place of the one the node's router would pick. */
   marketplace?: { seller?: number };
 }
 

@@ -1,6 +1,7 @@
-// Two lines under a Playground answer: why the node picked one seller and
-// skipped the others, and a failed call in plain words (refused before any
-// seller was called, too busy now, stopped, or of an outcome left open).
+// Two lines under a Playground answer: why the node's router picked one seller
+// and passed over the others, in its own reasons, and a failed call in plain
+// words (refused before any seller was called, too busy now, stopped, or of
+// an outcome left open).
 import React from 'react';
 import { copy, type CopyKey } from '../../copy.generated.js';
 import type { RouteStep } from '../../api/pending-types.js';
@@ -10,12 +11,22 @@ import { sellerLabel } from '../browse/bits.js';
 import type { SendError } from './pageKey.js';
 
 const WHY: Record<RouteStep['reason'], CopyKey> = {
+  named: 'play.route.named',
+  'in-use': 'play.route.inuse',
+  preferred: 'play.route.preferred',
   cheapest: 'play.route.cheapest',
-  pinned: 'play.route.pinned',
-  dearer: 'play.route.dearer',
+  faster: 'play.route.faster',
+  only: 'play.route.only',
   'over-cap': 'play.route.overcap',
+  'failed-this-epoch': 'play.route.failed',
   'not-answering': 'play.route.down',
-  'not-pinned': 'play.route.notpinned',
+  'not-in-sharding-table': 'play.route.table',
+  'not-serving': 'play.route.notserving',
+  'no-tools': 'play.route.notools',
+  demoted: 'play.route.demoted',
+  'ranked-lower': 'play.route.lower',
+  'not-read': 'play.route.notread',
+  'not-named': 'play.route.notnamed',
 };
 
 export function RouteLine({ route, unit, names }: { route: RouteStep[] | undefined; unit: PriceUnit; names: ReadonlyMap<number, string | null> }): React.ReactElement | null {

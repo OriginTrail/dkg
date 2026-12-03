@@ -2,10 +2,11 @@
 // through the node's gateway, with the page's own access key (pageKey.ts).
 // A model is a chat, with a system prompt and a Stop button; a knowledge
 // service (a saved query or a program) takes its inputs and answers rows. A
-// call can go to a chosen seller; otherwise the node picks the cheapest that
-// answers under the cap, and a line under each answer says why it picked
-// that seller and skipped the others. Under each answer, what it cost; at
-// the soft ceiling, the fork inline: top up, or wait for the next epoch.
+// call can name its seller (marketplace.seller, on chat and calls alike);
+// otherwise the node's router picks one, and a line under each answer gives
+// its own reasons for that seller and for the others. Under each answer, what
+// it cost; at the soft ceiling, the fork inline: top up, or wait for the next
+// epoch.
 import React, { useEffect, useRef, useState } from 'react';
 import { copy } from '../copy.generated.js';
 import { isMarketplaceError, marketplaceApi, marketplaceGateway, needsNodeAdmin, type ChatRequest } from '../api/client.js';
@@ -149,7 +150,7 @@ export function Playground({ catalog, names = new Map() }: { catalog: CatalogAns
     const controller = new AbortController();
     stop.current = controller;
     const track = { called: false };
-    const request = { service: selected.serviceId, inputs, ...(pin !== null ? { seller: pin } : {}) };
+    const request = { service: selected.serviceId, inputs, ...(pin !== null ? { marketplace: { seller: pin } } : {}) };
     try {
       const answer = await callWithPageKey(valueNow, (secret) => marketplaceGateway.runCall(secret, request, controller.signal), onKey, track);
       setLeft((l) => ({ ...l, [answer.marketplace.serviceId]: answer.marketplace.budgetLeft }));

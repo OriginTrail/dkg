@@ -6,7 +6,7 @@
 // node's local agent integrations those agents are.
 import { FIXTURE_IDS, FIXTURE_SECRET, amount, fundedScenario, tracWei, txHash, type FixtureScenario, type FixtureWorld } from './fixtures.js';
 import type { Budget, CatalogAnswer, ChatCompletion, Key, Offer, Plan, Service, ServiceDetail, Storefront, Subscription } from './types.js';
-import type { CallFacts, CallRunAnswer, RouteStep, SellersAnswer, Statement } from './pending-types.js';
+import type { CallFacts, CallRunAnswer, RouteReason, RouteStep, SellersAnswer, Statement } from './pending-types.js';
 
 const I = FIXTURE_IDS;
 const GRAPH = 'pharma-drug-interactions';
@@ -21,9 +21,11 @@ export interface CallMemory {
   keys: Key[];
   renew: Map<string, boolean>;
   revoked: Set<string>;
+  /** The seller each service's calls went to last: the router keeps calling it while it serves. */
+  inUse: Map<string, number>;
 }
 
-export const freshCallMemory = (): CallMemory => ({ subscriptions: new Map(), keys: [], renew: new Map(), revoked: new Set() });
+export const freshCallMemory = (): CallMemory => ({ subscriptions: new Map(), keys: [], renew: new Map(), revoked: new Set(), inUse: new Map() });
 
 /** The knowledge services the catalog lists: what each sells, as its offers' definition says. */
 export const CALL_FACTS: Record<string, CallFacts> = {
@@ -135,34 +137,58 @@ export function callDetail(world: FixtureWorld, serviceId: string, storefront: (
   return { ...svc, fx: world.fx, sellers: [...new Set(svc.offers.map((o) => o.seller))].map((id) => storefrontWith(storefront(id), world)) };
 }
 
-/** Why the node picked one seller of a service and skipped the others: the cheapest that answers under the cap, or the one pinned. */
-function routeOf(offers: Offer[], cap: bigint | null, pinned: number | undefined): { seller: number; route: RouteStep[] } | null {
-  const sorted = [...offers].sort((a, b) => (BigInt(a.pricePerUnit) < BigInt(b.pricePerUnit) ? -1 : 1));
-  const ok = (o: Offer) => o.available !== false && (cap === null || BigInt(o.pricePerUnit) <= cap);
-  const pick = pinned !== undefined ? sorted.find((o) => o.seller === pinned && ok(o)) : sorted.find(ok);
+/** How a call is routed: the seller it names, the one its service's calls went to last, and the plan's preferred seller. */
+export interface RouteAsk { named?: number; inUse?: number; preferred?: number }
+
+/**
+ * The seller the node's router picks for a call, and its reasons for each seller, in the router's own order
+ * (packages/marketplace/src/router.ts): sellers over the cap or not answering are left out; a call that names a
+ * seller goes to that one alone; otherwise the rest rank by the seller already in use, the plan's preferred seller,
+ * price and latency, and the first is picked, as every sample seller serves once asked.
+ */
+function routeOf(offers: Offer[], cap: bigint | null, ask: RouteAsk): { seller: number; route: RouteStep[] } | null {
+  const leftOut = (o: Offer): RouteReason | null => (cap !== null && BigInt(o.pricePerUnit) > cap ? 'over-cap' : o.available === false ? 'not-answering' : null);
+  const key = (o: Offer) => [o.seller === ask.inUse ? 0 : 1, o.seller === ask.preferred ? 0 : 1];
+  const ranked = offers.filter((o) => leftOut(o) === null).sort((a, b) => {
+    const [ka, kb] = [key(a), key(b)];
+    for (let i = 0; i < ka.length; i++) if (ka[i] !== kb[i]) return ka[i]! - kb[i]!;
+    if (a.pricePerUnit !== b.pricePerUnit) return BigInt(a.pricePerUnit) < BigInt(b.pricePerUnit) ? -1 : 1;
+    return (a.measured.latencyMs ?? Infinity) - (b.measured.latencyMs ?? Infinity);
+  });
+  const pick = ask.named !== undefined ? ranked.find((o) => o.seller === ask.named) : ranked[0];
   if (!pick) return null;
+  // What ranked the pick first: the first of the router's keys on which it beats the next seller.
+  const why = (): RouteReason => {
+    if (ask.named !== undefined) return 'named';
+    const next = ranked[1];
+    if (!next) return 'only';
+    const [kp, kn] = [key(pick), key(next)];
+    if (kp[0] !== kn[0]) return 'in-use';
+    if (kp[1] !== kn[1]) return 'preferred';
+    if (BigInt(pick.pricePerUnit) < BigInt(next.pricePerUnit)) return 'cheapest';
+    return (pick.measured.latencyMs ?? Infinity) < (next.measured.latencyMs ?? Infinity) ? 'faster' : 'cheapest';
+  };
+  const step = (o: Offer, picked: boolean, reason: RouteReason): RouteStep => ({ seller: o.seller, price: o.pricePerUnit, picked, reason });
   return {
     seller: pick.seller,
-    route: sorted.map((o) => ({
-      seller: o.seller, price: o.pricePerUnit, picked: o === pick,
-      reason: o === pick ? (pinned !== undefined ? 'pinned' : 'cheapest') : o.available === false ? 'not-answering' : cap !== null && BigInt(o.pricePerUnit) > cap ? 'over-cap' : pinned !== undefined ? 'not-pinned' : 'dearer',
-    })),
+    route: [step(pick, true, why()), ...offers.filter((o) => o !== pick).map((o) => step(o, false, leftOut(o) ?? (ask.named !== undefined ? 'not-named' : 'ranked-lower')))],
   };
 }
 
-/** A chat answer as the gateway sends it, with the seller pinned when asked, and why each seller was picked or skipped. */
-export function chatWithRoute(answer: ChatCompletion, world: FixtureWorld, pinned: number | undefined, budgets: Budget[]): ChatCompletion {
+/** A chat answer as the gateway sends it, from the seller the router picks, with its reasons for each seller; the pick is kept as in use. */
+export function chatWithRoute(answer: ChatCompletion, world: FixtureWorld, ask: RouteAsk, budgets: Budget[], memory: CallMemory): ChatCompletion {
   const serviceId = answer.marketplace.serviceId;
   const cap = budgets.find((b) => b.serviceId === serviceId)?.maxPricePerUnit;
-  const routed = routeOf(world.offers[serviceId] ?? [], cap ? BigInt(cap) : null, pinned);
+  const routed = routeOf(world.offers[serviceId] ?? [], cap ? BigInt(cap) : null, { ...ask, inUse: memory.inUse.get(serviceId) });
   if (!routed) return answer;
+  memory.inUse.set(serviceId, routed.seller);
   const offer = world.offers[serviceId]!.find((o) => o.seller === routed.seller)!;
   const value = BigInt(offer.pricePerUnit) * BigInt(answer.marketplace.units);
   return { ...answer, marketplace: { ...answer.marketplace, seller: routed.seller, ...amount('value', value), route: routed.route } };
 }
 
 /** A call to a knowledge service, as the gateway answers it, or the refusal it meets. */
-export function runCall(world: FixtureWorld, scenario: FixtureScenario, budgets: Budget[], body: { service?: unknown; inputs?: unknown; seller?: unknown }): { status: number; body: unknown } {
+export function runCall(world: FixtureWorld, scenario: FixtureScenario, budgets: Budget[], body: { service?: unknown; inputs?: unknown; marketplace?: unknown }, ask: RouteAsk, memory: CallMemory): { status: number; body: unknown } {
   const serviceId = typeof body.service === 'string' ? body.service.toLowerCase() : '';
   const facts = CALL_FACTS[serviceId];
   const refuse = (status: number, code: string, message: string, more: Record<string, unknown> = {}) => ({ status, body: { error: { code, message, type: 'marketplace' }, ...more } });
@@ -175,8 +201,10 @@ export function runCall(world: FixtureWorld, scenario: FixtureScenario, budgets:
   }
   if (facts.kind === 'graph-operation' && !Array.isArray(body.inputs)) return refuse(400, 'bad_inputs', 'an operation takes a JSON list of inputs');
   const offers = callServices(world, () => undefined).find((s) => s.serviceId === serviceId)!.offers;
-  const routed = routeOf(offers, BigInt(budget.maxPricePerUnit), typeof body.seller === 'number' ? body.seller : undefined);
+  const named = (body.marketplace as { seller?: unknown } | undefined)?.seller;
+  const routed = routeOf(offers, BigInt(budget.maxPricePerUnit), { ...ask, named: typeof named === 'number' ? named : undefined, inUse: memory.inUse.get(serviceId) });
   if (!routed) return refuse(503, 'no_seller', 'no seller serves this service under the cap right now');
+  memory.inUse.set(serviceId, routed.seller);
   const price = BigInt(offers.find((o) => o.seller === routed.seller)!.pricePerUnit);
   const left = BigInt(budget.left) - BigInt(budget.held) - price;
   const compound = String((body.inputs as Record<string, unknown>)?.compound ?? '');

@@ -194,12 +194,12 @@ describe('marketplace Playground', () => {
     await waitForText(c, 'A knowledge graph links facts');
     expect(byTestId(c, 'mkt-served')?.textContent).toBe('via seller 12 · 412 tokens · 0.0002 TRAC · 2.1597 TRAC left in this budget');
     expect(text(c, 'mkt-route')).toContain('Picked fixture-core-1 #12: the cheapest answering under your cap, at 0.6 µTRAC/tok');
-    expect(text(c, 'mkt-route')).toContain('skipped hermes-core #31: dearer, at 0.7 µTRAC/tok');
+    expect(text(c, 'mkt-route')).toContain('skipped hermes-core #31: ranked after the seller picked, at 0.7 µTRAC/tok');
     expect(byTestId(c, 'mkt-play-key')?.textContent).toContain('dkgmk_01234567');
     expect(c.textContent).not.toContain(MISSING_COPY);
   });
 
-  it('calls the seller chosen on a service\'s page, and says it was picked because it was chosen', async () => {
+  it('calls the seller chosen on a service\'s page, says it was picked because the call named it, then keeps it as the seller in use', async () => {
     const node = useNode('active');
     const c = await render(browse());
     await waitForText(c, 'qwen2.5-7b-instruct');
@@ -211,11 +211,17 @@ describe('marketplace Playground', () => {
     expect((byTestId(c, 'mkt-play-seller') as HTMLSelectElement).value).toBe('31');
     await type(byTestId(c, 'mkt-play-input') as HTMLInputElement, 'hello');
     await click(byTestId(c, 'mkt-play-send'));
-    await waitForText(c, 'Picked hermes-core #31: the seller you chose');
-    expect(text(c, 'mkt-route')).toContain('skipped fixture-core-1 #12: not the seller you chose');
+    await waitForText(c, 'Picked hermes-core #31: the seller this call named');
+    expect(text(c, 'mkt-route')).toContain('skipped fixture-core-1 #12: not the seller this call named');
     expect(byTestId(c, 'mkt-served')?.textContent).toContain('via seller 31');
     const chat = node.writes.find((w) => w.path === '/api/marketplace/v1/chat/completions');
     expect(chat?.body).toMatchObject({ model: I.qwen7b, marketplace: { seller: 31 } });
+    // The router keeps calling the seller in use, though another is cheaper.
+    await type(byTestId(c, 'mkt-play-seller'), '');
+    await type(byTestId(c, 'mkt-play-input') as HTMLInputElement, 'again');
+    await click(byTestId(c, 'mkt-play-send'));
+    await waitForText(c, 'Picked hermes-core #31: the seller already in use for this service');
+    expect(node.writes.filter((w) => w.path === '/api/marketplace/v1/chat/completions')[1]?.body).not.toHaveProperty('marketplace');
   });
 
   it('sends the system prompt before the conversation', async () => {
@@ -267,9 +273,16 @@ describe('marketplace Playground', () => {
     await waitForText(c, 'warfarin');
     expect(byTestId(c, 'mkt-call-rows')?.querySelectorAll('tbody tr')).toHaveLength(3);
     expect(text(c, 'mkt-call-served')).toBe('via seller 12 · 1 call · 0.02 TRAC · 0.4 TRAC left in this budget');
-    expect(text(c, 'mkt-route')).toContain('Picked fixture-core-1 #12: the cheapest answering under your cap, at 0.02 TRAC/call');
+    // The saved query has one seller: nothing else ranked it first.
+    expect(text(c, 'mkt-route')).toContain('Picked fixture-core-1 #12: the only seller left to call, at 0.02 TRAC/call');
     const run = node.writes.find((w) => w.path === '/api/marketplace/v1/calls/run');
     expect(run?.body).toEqual({ service: I.savedQuery, inputs: { compound: 'aspirin' } });
+    // A call names its seller as a chat does: in marketplace.seller.
+    await type(byTestId(c, 'mkt-play-seller'), '12');
+    await click(byTestId(c, 'mkt-call-run'));
+    await waitUntil(() => node.writes.filter((w) => w.path === '/api/marketplace/v1/calls/run').length === 2, 'the second call');
+    expect(node.writes.filter((w) => w.path === '/api/marketplace/v1/calls/run')[1]?.body).toEqual({ service: I.savedQuery, inputs: { compound: 'aspirin' }, marketplace: { seller: 12 } });
+    await waitForText(c, 'Picked fixture-core-1 #12: the seller this call named');
     expect(c.textContent).not.toContain(MISSING_COPY);
   });
 
