@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// The seller's reads (OT-RFC-27), under /api/marketplace: what selling needs
+// (GET /seller/readiness), the services the node sells (GET /seller/offerings),
+// landing (GET /seller/landing), and every wallet of the node with its roles
+// (GET /wallets). `handleMarketplaceRoutes` asks this module before its on/off
+// check, so each read checks what it needs itself: what selling needs and the
+// wallets answer while buying and selling are off, from the node's chain; the
+// services and landing need selling on. Landing and the wallets show the
+// node's money, so they take the node-admin token, as the access keys and
+// their calls do; the others take any valid token. `packages/marketplace`
+// builds each answer (seller-reads.ts). A refusal is
+// { error, code, args?, retryable }, as on the other marketplace routes; the
+// seller's other routes answer and refuse through `answerSellerRoute` too.
+
+import type { ServerResponse } from 'node:http';
+import { isHubBindingNotFoundError, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
+import {
+  PlanError,
+  landingPageView,
+  readinessView,
+  refusalOf,
+  sellerServicesView,
+  walletsView,
+  type MarketplaceConfig,
+  type Seller,
+} from '@origintrail-official/dkg-marketplace';
+import { canAdministerNode } from '../../auth.js';
+import { dkgDir, resolveChainConfig } from '../../config.js';
+import { loadPublisherWallets } from '../../publisher-wallets.js';
+import { deriveBlockExplorerUrl, jsonResponse, respondIfChainRpcTransportError, sanitizeRpcMessage } from '../http-utils.js';
+import { withNetworkMarketplaceContextGraph } from '../marketplace-network-default.js';
+import type { RequestContext } from './context.js';
+
+const PREFIX = '/api/marketplace';
+
+type SellerRead = (ctx: RequestContext) => Promise<unknown>;
+
+/** A seller's route refused, with its HTTP status: 503 while what it needs is off, to try again later. */
+export class SellerRouteRefusal extends Error {
+  constructor(readonly status: number, readonly code: string, message: string) {
+    super(message);
+  }
+}
+
+/** The status of a refusal the marketplace package throws, by its kind; any other is a conflict with the state now. */
+const REFUSAL_STATUS: Readonly<Record<string, number>> = { InvalidRequest: 400, NodeAdminRequired: 403, ServiceNotFound: 404, MarketplaceOff: 503 };
+
+/** Refuse as the other marketplace routes do: `{ error, code, args?, retryable }`, with the words a chain's error may carry stripped of its RPC URLs. */
+function refuse(res: ServerResponse, err: unknown): void {
+  if (err instanceof SellerRouteRefusal) return jsonResponse(res, err.status, { error: err.message, code: err.code, retryable: err.status === 503 });
+  if (err instanceof PlanError) return jsonResponse(res, 400, { error: err.message, code: 'InvalidRequest', retryable: false });
+  const refusal = refusalOf(err);
+  if (refusal) {
+    const status = REFUSAL_STATUS[refusal.code] ?? 409;
+    return jsonResponse(res, status, {
+      error: `${refusal.code}(${refusal.args.join(', ')})`, code: refusal.code, ...(refusal.args.length ? { args: refusal.args } : {}), retryable: status === 503,
+    });
+  }
+  if (isHubBindingNotFoundError(err)) return jsonResponse(res, 503, { error: 'The chain has no marketplace contracts', code: 'MarketplaceOff', retryable: true });
+  if (respondIfChainRpcTransportError(res, err, { retryable: true })) return;
+  jsonResponse(res, 500, { error: sanitizeRpcMessage(err instanceof Error ? err.message : String(err)), code: 'Error', retryable: false });
+}
+
+/** Answer what `produce` comes to with 200, or its refusal. */
+export async function answerSellerRoute(res: ServerResponse, produce: () => Promise<unknown>): Promise<void> {
+  try {
+    jsonResponse(res, 200, await produce());
+  } catch (err) {
+    refuse(res, err);
+  }
+}
+
+/** The node's chain with the marketplace, which reads with buying and selling off. */
+function chainOf(ctx: RequestContext): MarketplaceChainAdapter {
+  const chain = ctx.agent.marketplaceChain();
+  if (!chain) throw new SellerRouteRefusal(503, 'MarketplaceOff', 'The node has no chain with the marketplace');
+  return chain;
+}
+
+/** The running seller; refused while selling is off. */
+export function sellerOf(ctx: RequestContext): Seller {
+  if (!ctx.marketplaceSeller) {
+    throw new SellerRouteRefusal(503, 'MarketplaceOff', 'Selling is off on this node: it needs marketplace.seller.enabled and a chain with the marketplace contracts');
+  }
+  return ctx.marketplaceSeller;
+}
+
+/** Refused to a caller without the node-admin token, for `what` it would do. */
+export function adminOnly(ctx: RequestContext, what = "read landing and the node's wallets"): void {
+  if (!canAdministerNode(ctx.actor.authentication)) throw new SellerRouteRefusal(403, 'NodeAdminRequired', `A node-admin token is required to ${what}`);
+}
+
+/**
+ * The Marketplace Context Graph, the node config's or else its network's, named as the seller and the buyer's gateway
+ * name it, and whether it admitted this node: they subscribe to it only once it does, so a subscription is the node's
+ * own record of it.
+ */
+function graphOf(ctx: RequestContext): { id: string; admitted: boolean } | null {
+  const id = (withNetworkMarketplaceContextGraph({ marketplace: ctx.config.marketplace ?? {} }, ctx.network).marketplace as MarketplaceConfig).contextGraphId;
+  if (typeof id !== 'string' || id.trim() === '') return null;
+  return { id, admitted: ctx.agent.getSubscribedContextGraphs().get(id)?.subscribed === true };
+}
+
+/** The models the node config lists to sell, read as the settings hold them: what selling would sell once on. */
+function configuredModels(ctx: RequestContext): string[] {
+  const services = (ctx.config.marketplace as MarketplaceConfig | undefined)?.seller?.services;
+  return Array.isArray(services) ? services.flatMap((s) => (typeof s?.model === 'string' ? [s.model] : [])) : [];
+}
+
+/**
+ * The addresses of the node's publisher keys; none when their file cannot be read. Its error is never passed on,
+ * since a line of the file it quotes may hold a key.
+ */
+async function publisherAddresses(): Promise<string[]> {
+  try {
+    return (await loadPublisherWallets(dkgDir())).wallets.map((w) => w.address);
+  } catch {
+    return [];
+  }
+}
+
+const readiness: SellerRead = (ctx) => readinessView({
+  chain: chainOf(ctx),
+  role: ctx.config.nodeRole === 'core' ? 'core' : 'edge',
+  wallets: ctx.opWallets.wallets.map((w) => w.address),
+  ...(ctx.marketplaceSeller ? { seller: ctx.marketplaceSeller } : {}),
+  models: ctx.marketplaceSeller ? [] : configuredModels(ctx),
+  graph: graphOf(ctx),
+  peerId: ctx.agent.peerId,
+});
+
+const offerings: SellerRead = (ctx) => sellerServicesView(sellerOf(ctx), ctx.marketplaceGateway);
+
+const landing: SellerRead = (ctx) => {
+  adminOnly(ctx);
+  const explorer = ctx.config.blockExplorerUrl ?? deriveBlockExplorerUrl(resolveChainConfig(ctx.config, ctx.network)?.chainId) ?? null;
+  return landingPageView(sellerOf(ctx), explorer);
+};
+
+const wallets: SellerRead = async (ctx) => {
+  adminOnly(ctx);
+  return walletsView({
+    chain: chainOf(ctx),
+    operational: ctx.opWallets.wallets.map((w) => w.address),
+    ...(ctx.marketplace ? { buyer: ctx.marketplace.buyerWallet } : {}),
+    ...(ctx.opWallets.adminWallet ? { admin: ctx.opWallets.adminWallet.address } : {}),
+    publishers: await publisherAddresses(),
+  });
+};
+
+const SELLER_READS: Readonly<Record<string, SellerRead>> = {
+  '/seller/readiness': readiness,
+  '/seller/offerings': offerings,
+  '/seller/landing': landing,
+  '/wallets': wallets,
+};
+
+/** The seller's read a request under /api/marketplace is for, by its route after the prefix; `undefined` for any other. */
+function sellerReadOf(method: string, route: string): SellerRead | undefined {
+  return method === 'GET' && Object.hasOwn(SELLER_READS, route) ? SELLER_READS[route] : undefined;
+}
+
+/** Answer the request when it is one of the seller's reads: `true` once answered, `false` for any other request. */
+export async function handleMarketplaceSellerReads(ctx: RequestContext): Promise<boolean> {
+  const read = sellerReadOf(ctx.req.method ?? 'GET', ctx.path.slice(PREFIX.length));
+  if (!read) return false;
+  await answerSellerRoute(ctx.res, () => read(ctx));
+  return true;
+}

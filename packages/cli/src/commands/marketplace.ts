@@ -5,8 +5,9 @@
 // A command for each route under /api/marketplace: subscriptions, dry runs,
 // fundings and top-ups, the standing plan, the buyer wallet's funding,
 // accounts, an owner's actions on an account the node owns, the gateway's
-// access keys, the reconciliation, and the seller's Operate, landing and
-// prices. Each prints the daemon's answer as JSON. Amounts on the command
+// access keys, the reconciliation, the seller's Operate, what selling needs,
+// its services, landing and prices, and the node's wallets. Each prints the
+// daemon's answer as JSON. Amounts on the command
 // line are in TRAC but prices per unit, which are in wei; times are chain
 // seconds. Requests with services take a JSON file.
 
@@ -173,6 +174,19 @@ export function registerMarketplaceCommand(program: Command): void {
     .description('The gate, the offerings and their prices, the ledger, the next landing and recent batches')
     .action(() => call('GET', '/seller'));
   sell.command('land').description('Land the receipts that are ready, due or not').action(() => call('POST', '/seller/land'));
+  sell
+    .command('readiness')
+    .description('What selling needs, as the node stands now: role, stake, sharding table, graph, wallets, offer cost')
+    .action(() => call('GET', '/seller/readiness'));
+  sell
+    .command('offerings')
+    .description('Each service the node sells: listing, backend, prices, other sellers\' prices and this epoch\'s demand')
+    .action(() => call('GET', '/seller/offerings'));
+  sell
+    .command('landing')
+    .description("This epoch's receipts by state, the gas for landing, the batches and the landing settings")
+    .action(() => call('GET', '/seller/landing'));
+  cmd.command('wallets').description("Every wallet of the node with its roles and funds").action(() => call('GET', '/wallets'));
   sell
     .command('price <serviceId> <wei>')
     .description("Set a service's price for the next epoch, in wei per unit; this epoch's stays as it is")
