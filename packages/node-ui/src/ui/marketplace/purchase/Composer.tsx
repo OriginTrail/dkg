@@ -9,7 +9,7 @@ import { copy } from '../copy.generated.js';
 import { needsNodeAdmin } from '../api/client.js';
 import type { CatalogAnswer, Funding, FundingRequest, Fx, Offer, Preview, Service, ServiceRequest, SourceRequest } from '../api/types.js';
 import { fmtCount, fmtHex, fmtMicro, fmtTrac, microOfWei, modelName, unitsOf, usdOf, weiOfMicro, weiOfTrac } from '../amounts.js';
-import { ErrorCard, refusalKey, relAt, sellerName } from '../shared.js';
+import { ErrorCard, refusalKey, relAt, sellerName, sellerNames, sellersLine } from '../shared.js';
 
 /** One service of the plan. Its class goes with it, so a service the catalog lacks this epoch is saved back as it was. */
 export interface Line { serviceId: string; serviceClass: Service['serviceClass']; valueTrac: string; capMicro: string; pinned: number | null }
@@ -156,7 +156,7 @@ export function Composer({ catalog, funding, draft, onChange, fundsEpoch, endsAt
               <span data-copy="_data"><strong title={s.label}>{modelName(s.label)}</strong></span>
               <span className="mkt-muted mkt-xs" data-copy="catalog.price.micro">
                 {copy('catalog.price.micro', { micro: fmtMicro(s.priceMin) === fmtMicro(s.priceMax) ? fmtMicro(s.priceMin) : `${fmtMicro(s.priceMin)}–${fmtMicro(s.priceMax)}`, unit: 'tok' })}
-                {' · '}{copy('catalog.via', { sellers: [...new Set(s.offers.map((o) => o.seller))].map(sellerName).join(' · ') })}
+                {' · '}{copy('catalog.via', { sellers: sellersLine(s.offers) })}
               </span>
             </label>
             {line && (
@@ -167,7 +167,7 @@ export function Composer({ catalog, funding, draft, onChange, fundsEpoch, endsAt
                   <select className="ds-input ds-sm mkt-input" value={line.pinned ?? ''} data-testid={`mkt-pin-${s.serviceId}`} aria-label={copy('composer.pin')}
                     onChange={(e) => setLine({ ...line, pinned: e.target.value === '' ? null : Number(e.target.value) })}>
                     <option value="">{copy('composer.pin.any')}</option>
-                    {[...new Set(s.offers.map((o) => o.seller))].map((id) => <option key={id} value={id}>{sellerName(id)}</option>)}
+                    {[...sellerNames(s.offers)].map(([id, name]) => <option key={id} value={id}>{sellerName(id, name)}</option>)}
                   </select>
                 </label>
                 <span className="mkt-sec mkt-xs" data-testid={`mkt-units-${s.serviceId}`} data-copy={best && value ? 'composer.units' : 'composer.units.none'}>

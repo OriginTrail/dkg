@@ -227,7 +227,7 @@ export const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-
 /** Open the top-up of the budget at its soft ceiling, for 0.5 TRAC, once its dry run is in. */
 export async function topUpLlama(): Promise<HTMLElement> {
   const c = await render(plans());
-  await waitForText(c, 'This budget is at its soft ceiling');
+  await waitForText(c, 'This model has used 95% of its budget');
   await click(byTestId(c, `mkt-topup-${FIXTURE_IDS.llama8b}`));
   await type(byTestId(c, 'mkt-topup-amount'), '0.5');
   await flush(300);

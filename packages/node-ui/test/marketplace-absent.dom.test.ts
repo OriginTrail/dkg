@@ -4,7 +4,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MarketplaceView } from '../src/ui/marketplace/views/MarketplaceView.js';
 import { PlansView } from '../src/ui/marketplace/views/PlansView.js';
 import { AccessView } from '../src/ui/marketplace/views/AccessView.js';
-import { OperateView } from '../src/ui/marketplace/views/OperateView.js';
+import { ServicesView } from '../src/ui/marketplace/views/ServicesView.js';
+import { EarningsView } from '../src/ui/marketplace/views/EarningsView.js';
+import { OverviewView } from '../src/ui/marketplace/views/OverviewView.js';
 import { MISSING_COPY, byTestId, render, unmountAll, waitForText } from './helpers/marketplace-render.js';
 
 /** A node without the marketplace routes: every one of them answers 404, naming nothing. */
@@ -22,9 +24,11 @@ describe('marketplace on a node without it', () => {
 
   for (const [name, view, testId] of [
     ['Browse', MarketplaceView, 'mkt-marketplace'],
-    ['Plans', PlansView, 'mkt-plans'],
-    ['Access', AccessView, 'mkt-access'],
-    ['Operate', OperateView, 'mkt-operate'],
+    ['My plan', PlansView, 'mkt-plans'],
+    ['Access keys', AccessView, 'mkt-access'],
+    ['My services', ServicesView, 'mkt-services'],
+    ['Earnings', EarningsView, 'mkt-earnings'],
+    ['Overview', OverviewView, 'mkt-overview'],
   ] as const) {
     it(`says so plainly on ${name}, with no error`, async () => {
       const asked = nodeWithoutMarketplace();

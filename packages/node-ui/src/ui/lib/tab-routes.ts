@@ -6,7 +6,7 @@
  * Anything else round-trips through `/open/<encoded tab id>`.
  */
 import { PLACES, decodeTabId, type PlaceId } from './tab-target.js';
-import { MARKETPLACE_TABS, marketplaceEnabled } from '../marketplace/tabs.js';
+import { MARKETPLACE_PATH_ALIASES, MARKETPLACE_RENAMED_TAB_IDS, MARKETPLACE_TABS, marketplaceEnabled } from '../marketplace/tabs.js';
 
 export interface TabRoute { id: string; label: string }
 
@@ -41,7 +41,8 @@ export function pathToTab(pathname: string): TabRoute | null {
   const path = pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname;
   const place = PLACE_BY_PATH.get(path) ?? ALIASES[path];
   if (place) return { id: place, label: PLACES[place].label };
-  const market = MARKETPLACE_BY_PATH.get(path);
+  const alias = MARKETPLACE_PATH_ALIASES[path];
+  const market = MARKETPLACE_BY_PATH.get(path) ?? (alias ? MARKETPLACE_TABS[alias] : undefined);
   if (market) return marketplaceEnabled() ? { id: market.id, label: market.label } : null;
   let m = /^\/graph\/([^/]+)$/.exec(path);
   if (m) { const cg = dec(m[1]); return { id: `project:${cg}`, label: cg.slice(0, 16) }; }
@@ -50,6 +51,11 @@ export function pathToTab(pathname: string): TabRoute | null {
   m = /^\/agent\/([^/]+)\/([^/]+)$/.exec(path);
   if (m) { const slug = dec(m[2]); return { id: `agent:${dec(m[1])}|${slug}`, label: `@ ${slug.slice(0, 16)}` }; }
   m = /^\/open\/(.+)$/.exec(path);
-  if (m) { const id = dec(m[1]); return { id, label: id.split(/[:|]/).pop()?.slice(0, 24) || id }; }
+  if (m) {
+    const id = MARKETPLACE_RENAMED_TAB_IDS[dec(m[1])] ?? dec(m[1]);
+    const renamed = MARKETPLACE_BY_ID.get(id);
+    if (renamed) return marketplaceEnabled() ? { id: renamed.id, label: renamed.label } : null;
+    return { id, label: id.split(/[:|]/).pop()?.slice(0, 24) || id };
+  }
   return null;
 }

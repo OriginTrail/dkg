@@ -67,6 +67,13 @@ describe('tab store', () => {
       .toMatchObject({ tabs: [DASHBOARD_TAB, { id: 'x' }], activeTabId: 'dashboard' });
   });
 
+  it('reopens a saved marketplace tab under the page that took its place, with the page\'s name now', () => {
+    expect(decodePersistedTab({ id: 'marketplace-operate', label: 'Operate' })).toEqual({ id: 'marketplace-services', label: 'My services', closable: true });
+    expect(decodePersistedTab({ id: 'marketplace-plans', label: 'Plans' })).toEqual({ id: 'marketplace-plans', label: 'My plan', closable: true });
+    expect(loadPersistedTabs({ getItem: () => JSON.stringify({ tabs: [{ id: 'marketplace-operate', label: 'Operate' }], activeTabId: 'marketplace-operate' }) }))
+      .toMatchObject({ tabs: [DASHBOARD_TAB, { id: 'marketplace-services', label: 'My services' }], activeTabId: 'marketplace-services' });
+  });
+
   it('decodes every saved record into a complete tab, the same way for open and recently closed', () => {
     // The reviewer's record: no closable flag, an object icon.
     expect(decodePersistedTab({ id: 'settings', label: 'Settings', icon: {} })).toEqual({ id: 'settings', label: 'Settings', closable: true });

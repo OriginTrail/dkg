@@ -281,7 +281,7 @@ describe('marketplace funding whose answer is lost or comes late', () => {
     expect(fundings(node.writes)).toHaveLength(1);
     // Done closes the flow; the page reads the node again and shows the subscription there is.
     await click(byTestId(c, 'mkt-funding-done'));
-    await waitForText(c, 'Epoch 664: 0% of its value landed');
+    await waitForText(c, 'Epoch 664: 0 of 2 TRAC used');
     expect(byTestId(c, 'mkt-plans')?.getAttribute('data-state')).toBe('active');
   });
 

@@ -39,6 +39,7 @@ import {
   useConversation,
 } from '../../../stores/agentConversations.js';
 import { useLayoutStore } from '../../../stores/layout.js';
+import { useAgentAskStore } from '../../../stores/agentAsk.js';
 import { Maximize2, Minimize2 } from 'lucide-react';
 
 export function PanelRight() {
@@ -118,6 +119,25 @@ export function PanelRight() {
   const scrollLocalChatToBottom = useCallback(() => {
     localChatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, []);
+
+  // A question a page handed over ("Ask the agent"): the Agents view comes forward and the question goes into
+  // the composer of the agent on show, after any text already there. Nothing is sent: the person sends it.
+  // With no agent to chat with, the question waits and a note says so.
+  const pendingAsk = useAgentAskStore((s) => s.ask);
+  const takeAgentAsk = useAgentAskStore((s) => s.takeAgentAsk);
+  const canTakeAsk = selectedConversationKey !== null && selectedIntegration?.persistentChat === true;
+  useEffect(() => {
+    if (!pendingAsk) return;
+    setMode('agents');
+    if (!canTakeAsk || selectedConversationKey === null) return;
+    const ask = takeAgentAsk();
+    if (!ask) return;
+    // A draft that already holds the question stays as the person left it.
+    const draft = localInput.trimEnd();
+    if (draft.includes(ask.text)) return;
+    conversationActions.setInput(selectedConversationKey, draft ? `${draft}\n\n${ask.text}` : ask.text);
+  }, [pendingAsk, canTakeAsk, selectedConversationKey, takeAgentAsk, localInput]);
+  const askNotice = pendingAsk && !canTakeAsk ? `Open a chat with a connected agent, or connect one, to ask about ${pendingAsk.about}. Your question is kept until then.` : null;
 
   useEffect(scrollLocalChatToBottom, [selectedConversationKey, selectedLocalMessages, scrollLocalChatToBottom]);
 
@@ -483,7 +503,7 @@ export function PanelRight() {
           connectBusyId={connectBusyId}
           refreshBusyId={refreshBusyId}
           clearBusyId={clearBusyId}
-          connectNotice={connectNotice}
+          connectNotice={connectNotice ?? askNotice}
           connectError={connectError}
           localMessages={selectedLocalMessages}
           localHistoryLoaded={selectedLocalHistoryLoaded}

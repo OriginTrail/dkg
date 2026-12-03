@@ -84,7 +84,7 @@ describe('marketplace Browse: catalog, service page, storefront, playground', ()
     await click(byTestId(c, `mkt-chip-${FIXTURE_IDS.llama8b}`));
     await type(byTestId(c, 'mkt-play-input') as HTMLInputElement, 'hello');
     await click(byTestId(c, 'mkt-play-send'));
-    await waitForText(c, 'This budget is at its soft ceiling — nothing was charged');
+    await waitForText(c, 'This model has used 95% of its budget — nothing was charged');
     expect(byTestId(c, 'mkt-fork-topup')).toBeTruthy();
     expect(byTestId(c, 'mkt-fork-ceiling')?.textContent).toContain('or wait for the next epoch, in 15 h');
   });
