@@ -148,6 +148,11 @@ export function registerMarketplaceCommand(program: Command): void {
     .option('--epoch <epoch>', 'current or an epoch number')
     .action((opts: { epoch?: string }) => call('GET', `/reconciliation${opts.epoch ? `?epoch=${id(opts.epoch)}` : ''}`));
 
+  cmd
+    .command('statements')
+    .description('A statement per epoch the node funded, newest first: what it paid and from where, what landed and counted, held and stayed unused')
+    .action(() => call('GET', '/statements'));
+
   cmd.command('catalog').description("This epoch's services, with their sellers' offers and prices").action(() => call('GET', '/catalog'));
   cmd
     .command('service <serviceId>')
