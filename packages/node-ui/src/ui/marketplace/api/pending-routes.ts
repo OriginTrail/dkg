@@ -84,11 +84,11 @@ export const PENDING_ROUTES = {
   },
   landing: {
     method: 'GET', path: '/seller/landing', pages: 'Operate › Landing',
-    does: 'Receipts by state from the seller\'s ledger, without request or answer content: what waits to land and its value, the next landing, whether the node proved this epoch, the gas wallet and the batches it covers, this epoch\'s served, landed, counted, refused and missed, the batches by time with reverted ones kept, the chain explorer, and the landing settings.',
+    does: 'This epoch\'s receipts by the state each is in now (served and not sent, sent, landed, refused, missed), as the seller\'s ledger counts them, without request or answer content: what waits to land and its value, the next landing, whether the node proved this epoch, the gas for landing and the batches it covers, the value landed and counted, the batches by time with reverted ones kept, the chain explorer, and the landing settings.',
   },
   landingSettings: {
     method: 'PUT', path: '/seller/landing/settings', pages: 'Operate › Landing',
-    does: 'Writes the landing settings to the node config: how often a batch lands, the receipts that land one sooner, and how long before the epoch ends the node stops serving.',
+    does: 'Writes the landing settings to the node config, in its own names: landingIntervalMinutes, nearLimitShare (a batch lands sooner once a budget\'s unlanded value reaches that share of what it has left; 0 turns it off) and stopServingSeconds.',
   },
   wallets: {
     method: 'GET', path: '/wallets', pages: 'Operate › Wallets, Operate (Start selling)',

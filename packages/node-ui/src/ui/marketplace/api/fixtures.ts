@@ -241,7 +241,7 @@ export function fixtureWorld(nowMs = Date.now()) {
     wallets: [{ address: I.sellerWallet, eth: '42000000000000000', ethEther: '0.042' }],
     offerings: [offering(I.qwen14b, 'up', '0.6', '0.6', listings[I.qwen14b]), offering(I.qwen7b, 'up', '0.3', '0.32', listings[I.qwen7b]), offering(I.mistral24b, 'down', '3.3', '3.0', listings[I.mistral24b])],
     ledger: {
-      served: 412, sent: 380, landed: 360, refused: 2, missed: 0,
+      served: 32, sent: 20, landed: 360, refused: 2, missed: 0,
       ...amount('heldValue', tracWei('0.0213')), ...amount('landedValue', tracWei('0.23')), ...amount('counted', tracWei('0.2')),
     },
     nextLandingAt: now + 20 * 60,

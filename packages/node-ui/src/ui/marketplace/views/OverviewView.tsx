@@ -7,7 +7,7 @@ import { Badge, Count } from '../../components/ds/Badge.js';
 import { copy } from '../copy.generated.js';
 import { isMarketplaceAbsent, isMarketplaceOff, marketplaceApi, needsNodeAdmin } from '../api/client.js';
 import { pendingApi } from '../api/pending-client.js';
-import type { Alert, Earnings, MarketplaceStatus, PaySchedule, SellerService } from '../api/pending-types.js';
+import { receiptsOf, waitingOf, type Alert, type Earnings, type MarketplaceStatus, type PaySchedule, type SellerService } from '../api/pending-types.js';
 import type { CatalogAnswer, Plan, SellerStatus, Subscription } from '../api/types.js';
 import { fmtHex, fmtTrac, pctOf, sumWei } from '../amounts.js';
 import { ErrorCard, MarketplacePage, OffCard, relAt, useLoad, useMarketplaceNav } from '../shared.js';
@@ -100,8 +100,9 @@ function SellingCard({ status, seller, services, earnings, notSelling }: {
         </>
       ) : <div className="mkt-muted mkt-xs" data-copy="ov.selling.reward.none">{copy('ov.selling.reward.none')}</div>}
       <Facts testId="mkt-ov-selling-facts" rows={[
-        { key: 'ov.served', value: copy('ov.served.value', { n: l.served, trac: fmtTrac(seller.thisEpoch.servedValue) }) },
-        { key: 'ov.landed', value: copy('ov.landed.value', { n: l.landed, waiting: Math.max(0, l.served - l.landed) }) },
+        // The ledger counts each receipt by the state it is in now: every state together is every call served.
+        { key: 'ov.served', value: copy('ov.served.value', { n: receiptsOf(l), trac: fmtTrac(seller.thisEpoch.servedValue) }) },
+        { key: 'ov.landed', value: copy('ov.landed.value', { n: l.landed, waiting: waitingOf(l) }) },
         { key: 'ov.landing', value: relAt(seller.nextLandingAt) },
       ]} />
       <div className="mkt-fork"><button type="button" className="ds-btn" data-testid="mkt-ov-open-operate" data-copy="ov.open.operate" onClick={() => go('operate', 'services')}>{copy('ov.open.operate')}</button></div>

@@ -14,6 +14,7 @@ import {
   accountsAnswerWith, accountsWith, askGrant, freshBuyerMemory, fundingWith, giveGrant, prepareWalletGrant, statements, walletAccounts, walletAccountsAdded, type BuyerMemory,
 } from './fixture-buyer.js';
 import type { ActivityAnswer, Budget, CatalogAnswer, ChatCompletion, Key, Plan, PlanRequest, SellerStatus, ServiceRequest, Source, SourceRequest, Storefront, Subscription } from './types.js';
+import { receiptsOf, waitingOf } from './pending-types.js';
 import type {
   AddServiceRequest, Alert, AlertsAnswer, BackendCheck, Earnings, LandingSettings, MarketplaceStatus, PaySchedule, PayStep, PlanChangeAnswer,
   PlanChangeRequest, SellerService, ServiceSetup, SettingsRequest, TestCallRequest,
@@ -221,7 +222,7 @@ function earnings(c: Ctx): Earnings {
   ] as const;
   return {
     epoch: world.epoch, endsAt: world.endsAt,
-    served: { calls: s.ledger.served, ...amount('value', BigInt(s.thisEpoch.servedValue)) },
+    served: { calls: receiptsOf(s.ledger), ...amount('value', BigInt(s.thisEpoch.servedValue)) },
     landed: { receipts: s.ledger.landed, ...amount('value', BigInt(s.ledger.landedValue)) },
     counted: amount('value', counted),
     pool: amount('value', pool),
@@ -233,7 +234,7 @@ function earnings(c: Ctx): Earnings {
     operatorFeeBps: feeBps,
     operator: amount('value', operator),
     delegators: amount('value', reward - operator),
-    waiting: { receipts: s.ledger.served - s.ledger.landed, ...amount('value', BigInt(s.ledger.heldValue)) },
+    waiting: { receipts: waitingOf(s.ledger), ...amount('value', BigInt(s.ledger.heldValue)) },
     ended: ended.map(([e, p, l, share, r, f, g]) => ({
       epoch: Number(e), ...amount('pool', tracWei(p)), ...amount('landed', tracWei(l)), shareBps: share,
       ...amount('reward', tracWei(r)), ...amount('operatorFee', tracWei(f)), gas: tracWei(g).toString(), gasEther: g,
@@ -321,9 +322,11 @@ const HANDLERS: Record<PendingRouteId, Handler> = {
   landing: (c) => ok(landingPage(c.world, c.memory.seller, c.memory.landed)),
   landingSettings: (c) => {
     const b = c.body as Partial<LandingSettings>;
+    // As the node's config check takes them (packages/marketplace/src/config.ts).
     const whole = (v: unknown, min: number) => Number.isInteger(v) && (v as number) >= min;
-    if (!whole(b.everyMinutes, 5) || !whole(b.atReceipts, 1) || !whole(b.stopServingMinutes, 1)) return refuse(400, 'InvalidRequest');
-    c.memory.seller.landing = { everyMinutes: b.everyMinutes!, atReceipts: b.atReceipts!, stopServingMinutes: b.stopServingMinutes! };
+    const share = typeof b.nearLimitShare === 'number' && b.nearLimitShare >= 0 && b.nearLimitShare <= 1;
+    if (!whole(b.landingIntervalMinutes, 1) || !share || !whole(b.stopServingSeconds, 0)) return refuse(400, 'InvalidRequest');
+    c.memory.seller.landing = { landingIntervalMinutes: b.landingIntervalMinutes!, nearLimitShare: b.nearLimitShare!, stopServingSeconds: b.stopServingSeconds! };
     return ok(landingPage(c.world, c.memory.seller, c.memory.landed));
   },
   wallets: (c) => ok(wallets(c.scenario, c.world)),

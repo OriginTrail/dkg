@@ -34,7 +34,7 @@ describe('marketplace Operate › Earnings', () => {
     const c = await render(operate());
     await waitForText(c, 'How this node is paid: epoch 664');
     const flow = text(c, 'mkt-earn-flow');
-    for (const step of ['Served0.25 TRAC412 calls answered', 'Landed0.23 TRAC360 receipts on chain', 'Counted0.2 TRACinside the buyers\' budgets', 'Share of the pool4.0%of 12.5 TRAC funded so far', 'Reward≈ 0.5 TRACgross, before the split']) {
+    for (const step of ['Served0.25 TRAC414 calls answered', 'Landed0.23 TRAC360 receipts on chain', 'Counted0.2 TRACinside the buyers\' budgets', 'Share of the pool4.0%of 12.5 TRAC funded so far', 'Reward≈ 0.5 TRACgross, before the split']) {
       expect(flow).toContain(step);
     }
     expect(text(c, 'mkt-earn-waiting')).toContain('52 receipts worth 0.0213 TRAC wait to land.');
@@ -72,7 +72,10 @@ describe('marketplace Operate › Landing', () => {
     expect(text(c, 'mkt-landing-proof')).toContain('Proved this epoch');
     expect(text(c, 'mkt-landing-gas')).toContain('Operational wallet holds 0.042 ETH');
     expect(text(c, 'mkt-landing-gas')).toContain('Enough for about 100 batches at this epoch\'s gas.');
-    expect(text(c, 'mkt-landing-flow')).toContain('Not counted22 refused on chain · 0 missed');
+    const flow = text(c, 'mkt-landing-flow');
+    // Each receipt in the state it is in now: not running totals.
+    for (const step of ['Waiting to be sent32served, in no batch yet', 'On their way20in a batch sent, not landed yet', 'Landed3600.23 TRAC · 3 batches', 'Not counted22 refused on chain · 0 missed']) expect(flow).toContain(step);
+    expect(text(c, 'mkt-landing-epoch')).toContain('Each of this epoch\'s 414 receipts is counted once, in the state it is in now.');
     const batches = byTestId(c, 'mkt-landing-batches')!;
     expect(batches.querySelectorAll('tbody tr')).toHaveLength(4);
     expect(batches.querySelector('tr[data-reverted="true"]')?.textContent).toContain('Reverted');
@@ -87,10 +90,17 @@ describe('marketplace Operate › Landing', () => {
     const c = await render(operate());
     await waitForText(c, 'Landing settings');
     expect(byTestId(c, 'mkt-landing-save')?.hasAttribute('disabled')).toBe(true);
+    // The node's own defaults, in its config's terms: every 120 minutes, sooner at half of what a budget has left, stop 180 s before the end.
+    expect((byTestId(c, 'mkt-landing-every') as HTMLInputElement).value).toBe('120');
+    expect((byTestId(c, 'mkt-landing-share') as HTMLInputElement).value).toBe('50');
+    expect((byTestId(c, 'mkt-landing-stop') as HTMLInputElement).value).toBe('180');
+    await type(byTestId(c, 'mkt-landing-share'), '101');
+    expect(text(c, 'mkt-landing-settings')).toContain('a share from 0 to 100%');
+    await type(byTestId(c, 'mkt-landing-share'), '25');
     await type(byTestId(c, 'mkt-landing-every'), '60');
     await click(byTestId(c, 'mkt-landing-save'));
     await waitForText(c, 'They apply from now, in epoch 664.');
-    expect(node.writes).toEqual([{ method: 'PUT', path: '/api/marketplace/seller/landing/settings', body: { everyMinutes: 60, atReceipts: 120, stopServingMinutes: 10 } }]);
+    expect(node.writes).toEqual([{ method: 'PUT', path: '/api/marketplace/seller/landing/settings', body: { landingIntervalMinutes: 60, nearLimitShare: 0.25, stopServingSeconds: 180 } }]);
   });
 
   const tx = `0x${'b1'.repeat(32)}`;

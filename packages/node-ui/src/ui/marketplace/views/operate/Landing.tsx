@@ -1,14 +1,15 @@
 // Operate › Landing: receipts earn only if they land in time. What waits to
 // land and what it is worth, the two things landing depends on (a proof in the
-// epoch and gas in the operational wallet), this epoch from served to counted,
-// the batches with their transactions, the landing settings, and what would be
-// lost if the node shut down now.
+// epoch and gas in the operational wallets), this epoch's receipts by the state
+// each is in now, as the node's ledger counts them, the batches with their
+// transactions, the landing settings in the node config's own terms, and what
+// would be lost if the node shut down now.
 import React, { useState } from 'react';
 import { Badge } from '../../../components/ds/Badge.js';
 import { copy } from '../../copy.generated.js';
 import { marketplaceApi } from '../../api/client.js';
 import { pendingApi } from '../../api/pending-client.js';
-import type { LandingPage, LandingSettings } from '../../api/pending-types.js';
+import { receiptsOf, type LandingPage, type LandingSettings } from '../../api/pending-types.js';
 import type { LandNowAnswer, LandingReport, LandingStop } from '../../api/types.js';
 import type { CopyKey } from '../../copy.generated.js';
 import { fmtAt, fmtHex, fmtTrac } from '../../amounts.js';
@@ -28,16 +29,20 @@ function landedLine(r: Landed): { key: CopyKey; vars: Record<string, string | nu
   return { key: 'operate.land.sent', vars: { n: r.batches.length, items: r.batches.reduce((s, b) => s + b.items, 0), refused: r.refused } };
 }
 
+/** A share of 1 as a whole percent, as the form shows it. */
+const pctOfShare = (share: number) => String(Math.round(share * 100));
+
 function SettingsForm({ settings, epoch, onSaved }: { settings: LandingSettings; epoch: number; onSaved: () => void }): React.ReactElement {
-  const [every, setEvery] = useState(String(settings.everyMinutes));
-  const [at, setAt] = useState(String(settings.atReceipts));
-  const [stop, setStop] = useState(String(settings.stopServingMinutes));
+  const [every, setEvery] = useState(String(settings.landingIntervalMinutes));
+  const [share, setShare] = useState(pctOfShare(settings.nearLimitShare));
+  const [stop, setStop] = useState(String(settings.stopServingSeconds));
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<unknown>(null);
   const [saved, setSaved] = useState(false);
-  const n = (s: string, min: number) => { const v = Number(s); return Number.isInteger(v) && v >= min ? v : null; };
-  const next: LandingSettings | null = n(every, 5) !== null && n(at, 1) !== null && n(stop, 1) !== null ? { everyMinutes: n(every, 5)!, atReceipts: n(at, 1)!, stopServingMinutes: n(stop, 1)! } : null;
-  const changed = !!next && (next.everyMinutes !== settings.everyMinutes || next.atReceipts !== settings.atReceipts || next.stopServingMinutes !== settings.stopServingMinutes);
+  const n = (s: string, min: number, max = Infinity) => { const v = Number(s); return s.trim() !== '' && Number.isInteger(v) && v >= min && v <= max ? v : null; };
+  const [e, p, st] = [n(every, 1), n(share, 0, 100), n(stop, 0)];
+  const next: LandingSettings | null = e !== null && p !== null && st !== null ? { landingIntervalMinutes: e, nearLimitShare: p / 100, stopServingSeconds: st } : null;
+  const changed = !!next && (next.landingIntervalMinutes !== settings.landingIntervalMinutes || pctOfShare(next.nearLimitShare) !== pctOfShare(settings.nearLimitShare) || next.stopServingSeconds !== settings.stopServingSeconds);
   const save = () => {
     if (!next || busy) return;
     setBusy(true); setErr(null); setSaved(false);
@@ -50,7 +55,9 @@ function SettingsForm({ settings, epoch, onSaved }: { settings: LandingSettings;
     <div className="ds-card mkt-card" data-testid="mkt-landing-settings">
       <h2 data-copy="landing.settings">{copy('landing.settings')}</h2>
       <div className="mkt-field"><span data-copy="landing.batch">{copy('landing.batch')}</span>
-        <span className="mkt-fork mkt-sm">{copy('landing.every')} {field(every, setEvery, copy('landing.every.label'), 'mkt-landing-every')} {copy('landing.sooner')} {field(at, setAt, copy('landing.sooner.label'), 'mkt-landing-at')} {copy('landing.receipts')}</span></div>
+        <span className="mkt-fork mkt-sm">{copy('landing.every')} {field(every, setEvery, copy('landing.every.label'), 'mkt-landing-every')} {copy('landing.every.rest')}</span></div>
+      <div className="mkt-field"><span data-copy="landing.sooner">{copy('landing.sooner')}</span>
+        <span className="mkt-fork mkt-sm">{copy('landing.share')} {field(share, setShare, copy('landing.share.label'), 'mkt-landing-share')} {copy('landing.share.rest')}</span></div>
       <div className="mkt-field"><span data-copy="landing.stop">{copy('landing.stop')}</span>
         <span className="mkt-fork mkt-sm">{field(stop, setStop, copy('landing.stop.label'), 'mkt-landing-stop')} {copy('landing.stop.rest')}</span></div>
       {!next && <div className="mkt-errline mkt-xs" data-copy="landing.invalid">{copy('landing.invalid')}</div>}
@@ -113,11 +120,13 @@ export function LandingPanel(): React.ReactElement {
       <div className="ds-card mkt-card" data-testid="mkt-landing-epoch">
         <h2 data-copy="operate.epoch.title">{copy('operate.epoch.title')}</h2>
         <StepFlow testId="mkt-landing-flow" steps={[
-          { key: 'landing.served', value: t.served.receipts.toLocaleString('en-US'), sub: copy('ov.trac', { trac: fmtTrac(t.served.value) }) },
-          { key: 'landing.landed', value: t.landed.receipts.toLocaleString('en-US'), sub: copy('landing.landed.sub', { trac: fmtTrac(t.landed.value), n: t.landed.batches }) },
+          { key: 'landing.served', value: t.receipts.served.toLocaleString('en-US'), sub: copy('landing.served.sub') },
+          { key: 'landing.sent', value: t.receipts.sent.toLocaleString('en-US'), sub: copy('landing.sent.sub') },
+          { key: 'landing.landed', value: t.receipts.landed.toLocaleString('en-US'), sub: copy('landing.landed.sub', { trac: fmtTrac(t.landed.value), n: t.landed.batches }) },
           { key: 'landing.counted', value: copy('ov.trac', { trac: fmtTrac(t.counted.value) }), sub: copy('earn.counted.sub') },
-          { key: 'landing.notcounted', value: String(t.refused + t.missed), sub: copy('landing.notcounted.sub', { refused: t.refused, missed: t.missed }) },
+          { key: 'landing.notcounted', value: String(t.receipts.refused + t.receipts.missed), sub: copy('landing.notcounted.sub', { refused: t.receipts.refused, missed: t.receipts.missed }) },
         ]} />
+        <p className="mkt-muted mkt-xs" data-copy="landing.states.note">{copy('landing.states.note', { n: receiptsOf(t.receipts).toLocaleString('en-US') })}</p>
         <p className="mkt-muted mkt-xs" data-copy="landing.counted.note">{copy('landing.counted.note')}</p>
       </div>
 

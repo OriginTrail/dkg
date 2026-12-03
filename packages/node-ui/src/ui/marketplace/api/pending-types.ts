@@ -290,20 +290,28 @@ export interface TestCallResult {
 /** `POST /seller/offerings`: save the service to the node's settings and list it from an epoch on. */
 export interface AddServiceRequest { setup: ServiceSetup; fromEpoch: number }
 
+/** This epoch's receipts by the state each is in now, as the seller's ledger counts them: one state at a time. */
+export interface ReceiptStates { served: number; sent: number; landed: number; refused: number; missed: number }
+
+/** The receipts that have not landed yet: served and not sent, or sent in a batch that has not landed. */
+export const waitingOf = (r: Pick<ReceiptStates, 'served' | 'sent'>): number => r.served + r.sent;
+
+/** Every receipt of the epoch, in whatever state: one per call served. */
+export const receiptsOf = (r: ReceiptStates): number => r.served + r.sent + r.landed + r.refused + r.missed;
+
 /** `GET /seller/landing`: receipts by state, what landing needs, the batches, and the landing settings. */
 export interface LandingPage {
   epoch: number;
   endsAt: number;
+  /** The receipts not landed yet, and what they are worth: what the node holds. */
   waiting: { receipts: number; value: string; valueTrac: string };
   nextLandingAt: number;
   proved: boolean;
   gasWallet: { address: string; eth: string; ethEther: string; batches: number };
   thisEpoch: {
-    served: { receipts: number; value: string; valueTrac: string };
-    landed: { receipts: number; value: string; valueTrac: string; batches: number };
+    receipts: ReceiptStates;
+    landed: { value: string; valueTrac: string; batches: number };
     counted: { value: string; valueTrac: string };
-    refused: number;
-    missed: number;
   };
   batches: Array<{ tx: string; at: number; items: number; value: string; valueTrac: string; counted: string; countedTrac: string; gasUsed: number; reverted: boolean }>;
   /** The chain's explorer, for a batch's transaction; null when the node knows none. */
@@ -313,7 +321,15 @@ export interface LandingPage {
   lastLanding: LandingReport | null;
 }
 
-export interface LandingSettings { everyMinutes: number; atReceipts: number; stopServingMinutes: number }
+/** The landing settings the page changes, in the node config's own names (`marketplace.seller`). */
+export interface LandingSettings {
+  /** A batch lands this often, from the epoch's start (`landing.landingIntervalMinutes`, 120 by default). */
+  landingIntervalMinutes: number;
+  /** And sooner, once a budget's unlanded value reaches this share of what it has left; 0 turns it off (`landing.nearLimitShare`, 0.5). */
+  nearLimitShare: number;
+  /** New calls stop this long before the epoch ends, to land what is left (`stopServingSeconds`, 180). */
+  stopServingSeconds: number;
+}
 
 export type WalletRole = 'operational' | 'publishing' | 'buyer' | 'admin';
 

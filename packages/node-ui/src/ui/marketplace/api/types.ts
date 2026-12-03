@@ -404,6 +404,11 @@ export interface SellerStatus {
   scoredThisEpoch: boolean;
   wallets: Array<{ address: string; eth: string; ethEther: string }>;
   offerings: Offering[];
+  /**
+   * This epoch's receipts by the state each is in now, as the seller's ledger counts them: served and not sent yet,
+   * sent in a batch that has not landed, landed, refused on chain, or missed. A receipt is in one state at a time, so
+   * these are not running totals; `heldValue` is what the served and sent ones are worth.
+   */
   ledger: {
     served: number;
     sent: number;

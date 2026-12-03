@@ -35,7 +35,7 @@ describe('marketplace Overview', () => {
     expect(selling).toContain('4 of 5 services listed');
     expect(selling).toContain('≈ 0.5 TRAC estimated reward this epoch');
     expect(selling).toContain('4% of a 12.5 TRAC pool so far · operator fee 10%, about 0.05 TRAC');
-    expect(selling).toContain('412 calls · 0.25 TRAC of receipts');
+    expect(selling).toContain('414 calls · 0.25 TRAC of receipts');
     expect(selling).toContain('360 receipts · 52 waiting');
     expect(c.textContent).not.toContain(MISSING_COPY);
   });

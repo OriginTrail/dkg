@@ -5,10 +5,14 @@
 // synthetic.
 import { FIXTURE_IDS, amount, hex, microWei, notSelling, tracWei, txHash, type FixtureScenario, type FixtureWorld } from './fixtures.js';
 import type {
-  AddServiceRequest, LandingPage, LandingSettings, NodeWallet, Readiness, SellableAnswer, SellerService,
+  AddServiceRequest, LandingPage, LandingSettings, NodeWallet, Readiness, ReceiptStates, SellableAnswer, SellerService,
   ServiceSetup, TestCallRequest, TestCallResult, WalletsAnswer,
 } from './pending-types.js';
+import { waitingOf } from './pending-types.js';
 import type { NextPriceRequest, Offering } from './types.js';
+
+/** The node's own landing defaults (packages/marketplace: landing.ts, seller.ts). */
+const DEFAULT_LANDING: LandingSettings = { landingIntervalMinutes: 120, nearLimitShare: 0.5, stopServingSeconds: 180 };
 
 const I = FIXTURE_IDS;
 const GRAPH = 'pharma-drug-interactions';
@@ -204,20 +208,24 @@ export function landingPage(world: FixtureWorld, memory: SellerMemory, landedNow
   const batches = st.batches.map((b) => ({ ...b, reverted: false }));
   batches.push({ tx: txHash(0xbe), at: world.now - 400 * 60, items: 96, ...amount('value', tracWei('0.05')), ...amount('counted', 0n), gasUsed: 61_000, reverted: true });
   if (landedNow) batches.unshift({ ...world.landNow.batches[0]!, reverted: false });
-  const waiting = landedNow ? 0 : st.ledger.served - st.ledger.landed;
+  const l = st.ledger;
+  // Land now, simulated, lands every receipt that waits: those not sent yet and those on their way.
+  const waiting = landedNow ? 0 : waitingOf(l);
+  const receipts: ReceiptStates = landedNow
+    ? { served: 0, sent: 0, landed: l.landed + waitingOf(l), refused: l.refused, missed: l.missed }
+    : { served: l.served, sent: l.sent, landed: l.landed, refused: l.refused, missed: l.missed };
   return {
     epoch: world.epoch, endsAt: world.endsAt,
-    waiting: { receipts: waiting, ...amount('value', landedNow ? 0n : BigInt(st.ledger.heldValue)) },
+    waiting: { receipts: waiting, ...amount('value', landedNow ? 0n : BigInt(l.heldValue)) },
     nextLandingAt: st.nextLandingAt, proved: st.scoredThisEpoch,
     gasWallet: { address: I.sellerWallet, ...amount('eth', tracWei('0.042')), ethEther: '0.042', batches: 100 },
     thisEpoch: {
-      served: { receipts: st.ledger.served, ...amount('value', BigInt(st.thisEpoch.servedValue)) },
-      landed: { receipts: st.ledger.landed + (landedNow ? waiting : 0), ...amount('value', BigInt(st.ledger.landedValue)), batches: st.batches.length + (landedNow ? 1 : 0) },
-      counted: amount('value', BigInt(st.ledger.counted)),
-      refused: st.ledger.refused, missed: st.ledger.missed,
+      receipts,
+      landed: { ...amount('value', BigInt(l.landedValue)), batches: st.batches.length + (landedNow ? 1 : 0) },
+      counted: amount('value', BigInt(l.counted)),
     },
     batches, explorer: 'https://base-sepolia.blockscout.com',
-    settings: memory.landing ?? { everyMinutes: 120, atReceipts: 120, stopServingMinutes: 10 },
+    settings: memory.landing ?? DEFAULT_LANDING,
     lastLanding: landedNow
       ? { sent: world.landNow.batches.map((b) => ({ txHash: b.tx, items: b.items, value: b.value, valueTrac: b.valueTrac, counted: b.counted, countedTrac: b.countedTrac })), refused: 0, waiting: false }
       : st.lastLanding,
