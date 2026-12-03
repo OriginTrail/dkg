@@ -47,6 +47,11 @@ export function registerMarketplaceCommand(program: Command): void {
     .description('Marketplace: the buyer\'s subscriptions, plan, funding and accounts, and the seller\'s Operate (OT-RFC-27)');
 
   cmd
+    .command('status')
+    .description('The running epoch and its times, the chain, whether buying and selling run, the node\'s role, identity and Marketplace graph')
+    .action(() => call('GET', '/status'));
+
+  cmd
     .command('subscriptions')
     .description("The buyer's subscriptions and their budgets: this epoch's and the next one's by default")
     .option('--epoch <epoch>', 'current, next or an epoch number')
