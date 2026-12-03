@@ -155,6 +155,9 @@ describe("the backend's key", () => {
     const backend = connectorOf({ kind: 'openai', baseUrl: 'https://gpu-1.example/v1', model: 'm', apiKeyFile: file });
     await backend.complete({ messages: [{ role: 'user', content: 'synthetic question' }], maxTokens: 4 });
     expect((fetch.mock.calls[0] as unknown as [string, RequestInit])[1].headers).toMatchObject({ authorization: `Bearer ${KEY}` });
+    // The check of the backend sends the same key as its calls.
+    await backend.probe!();
+    expect((fetch.mock.calls[1] as unknown as [string, RequestInit])[1].headers).toEqual({ authorization: `Bearer ${KEY}` });
     await writeFile(file, '\n');
     await expect(backend.complete({ messages: [], maxTokens: 1 })).rejects.toThrow("the backend's key file cannot be read");
     await rm(file);
