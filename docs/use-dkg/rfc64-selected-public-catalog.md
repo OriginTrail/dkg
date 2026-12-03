@@ -540,11 +540,14 @@ node reports it as described below.
   graph on the legacy member lane and does not run this check, and the
   graph's authors are not affected. Keep private on-chain graphs that such
   nodes verify below this size, or split their content across graphs.
-- **One author's shared-asset inventory per graph: 8 MiB, about 19,500 rows.**
-  The author's node keeps a signed record of what the author has shared into a
-  graph, and the author's catalog is projected from it. Its rows are capped at
-  8 MiB in their canonical form (and at 100,000 rows), which is about 19,500
-  rows at the usual row size. A share past that is still made, but it is not
-  recorded: the node logs a warning whose cause is `swm-inventory-too-large`,
-  and the share-time projection does not place the asset. With one bucket per
-  catalog, the 1,024-row limit above is reached first.
+- **An author's local signed inventory holds up to 100,000 rows and 64 MiB of
+  canonical row data per graph and author lane.** The node stores each row
+  individually and authenticates the complete ordered set. Inventories up to
+  8 MiB retain the original v1 head and wire encoding. Above that boundary,
+  the node signs a local v2 head linked to the previous head and hashes the
+  rows incrementally. Catalog objects sent to peers retain their existing
+  limits, including the 1,024-row catalog bucket. A v1-only node cannot open
+  the larger local head. Plan downgrades before the first such write.
+  A share job with a mandatory inventory handoff can reach Shared Working
+  Memory before a capacity error. Preserve the original job and verify its
+  handoff before treating it as successfully shared.

@@ -2,6 +2,13 @@ import { describe, expect, expectTypeOf, it, vi } from 'vitest';
 
 import {
   MAX_SWM_AUTHOR_INVENTORY_ROWS_V1,
+  LOCAL_SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V2,
+  localSwmInventoryCommitment,
+  snapshotLocalSwmInventoryRows,
+  assertLocalSwmInventoryBinding,
+  encodeSignedLocalSwmInventoryHead,
+  parseSignedLocalSwmInventoryHead,
+  computeLocalSwmInventoryHeadDigest,
   SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1,
   SwmAuthorInventoryCodecErrorV1,
   assertSignedSwmAuthorInventoryHeadEnvelopeV1,
@@ -102,6 +109,40 @@ function signedHead(
 }
 
 describe('SWM author inventory v1', () => {
+  it('preserves the exact v1 signed head for ordinary local inventories', () => {
+    const rows = snapshotLocalSwmInventoryRows([ROW_A, ROW_B]);
+    const head = signedHead(rows);
+    expect(localSwmInventoryCommitment(rows)).toEqual({
+      objectType: head.objectType, digest: computeSwmAuthorInventoryRowsDigestV1([ROW_A, ROW_B]),
+    });
+    expect(encodeSignedLocalSwmInventoryHead(head)).toEqual(canonicalizeSignedSwmAuthorInventoryHeadEnvelopeBytesV1(head));
+    expect(() => assertLocalSwmInventoryBinding({ head, rows })).not.toThrow();
+  });
+
+  it('binds every row past the wire limit and keeps the larger signed head distinct from v1', () => {
+    const rows = snapshotLocalSwmInventoryRows(Array.from({ length: 21000 }, (_, index) => ({
+      ...ROW_A, kaUal: `did:dkg:otp:20430/${AUTHOR}/${index + 1}`,
+      assertionCoordinate: `draft-${index}`, shareOperationId: `share-${index}`,
+    })));
+    const commitment = localSwmInventoryCommitment(rows);
+    expect(commitment.objectType).toBe(LOCAL_SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V2);
+    const predecessor = signedHead([ROW_A]);
+    const unsigned = {
+      issuer: AUTHOR, objectType: commitment.objectType,
+      signatureSuite: predecessor.signatureSuite, signatureEvidence: predecessor.signatureEvidence,
+      payload: { ...predecessor.payload, version: '1', previousHeadDigest: predecessor.objectDigest,
+        totalRows: String(rows.length), rowsDigest: commitment.digest },
+    } as Parameters<typeof computeLocalSwmInventoryHeadDigest>[0];
+    const head = { ...unsigned, objectDigest: computeLocalSwmInventoryHeadDigest(unsigned), signature: SIGNATURE };
+    const parsed = parseSignedLocalSwmInventoryHead(encodeSignedLocalSwmInventoryHead(head));
+    expect(() => assertLocalSwmInventoryBinding({ head: parsed, rows })).not.toThrow();
+    expect(() => parseCanonicalSignedSwmAuthorInventoryHeadEnvelopeV1(encodeSignedLocalSwmInventoryHead(head))).toThrow();
+    expect(() => canonicalizeSwmAuthorInventoryRowsBytesV1(rows)).toThrow(/byte limit/);
+    expect(() => assertLocalSwmInventoryBinding({ head: parsed, rows: [
+      ...rows.slice(0, -1), { ...rows.at(-1)!, shareOperationId: 'changed-final-operation' as SwmAuthorInventoryShareOperationIdV1 },
+    ] })).toThrow(/rowsDigest/);
+  }, 60000);
+
   it('rechecks every head binding when reusing owned rows', () => {
     const rows = snapshotSwmAuthorInventoryRowsV1([ROW_A, ROW_B]);
     expect(() => assertSwmAuthorInventorySnapshotBindingV1({ head: signedHead(rows), rows }))
