@@ -13,6 +13,7 @@ import { ethers } from 'ethers';
 import {
   SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1,
   MAX_LOCAL_SWM_AUTHOR_INVENTORY_BYTES,
+  MAX_SWM_AUTHOR_INVENTORY_ROWS_BYTES_V1,
   LOCAL_SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V2,
   assertLocalSwmInventoryBinding,
   computeSwmAuthorInventoryHeadObjectDigestV1,
@@ -126,6 +127,48 @@ describe('RFC-64 SWM author inventory producer', () => {
     expect(replay.snapshot.head.objectDigest).toBe(second.snapshot.head.objectDigest);
     expect(sign).toHaveBeenCalledTimes(1);
   }, 120000);
+
+  it('crosses the wire limit by single upsert and binds VM-confirmed removals after reopening', async () => {
+    const writer = await createInventory();
+    const signer = { issuer: AUTHOR, signDigest: vi.fn((digest: `0x${string}`) => wallet.signMessage(digest)) };
+    const rows = paddedInventoryRows(ROW_A, MAX_SWM_AUTHOR_INVENTORY_ROWS_BYTES_V1 - 1, 10_000);
+    const initial = await mergeRfc64SwmAuthorInventoryRowsV1(writer, exactMergeInput(rows, signer.signDigest));
+    expect(initial.snapshot.head.objectType).toBe(SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1);
+    const crossing = await maintainRfc64SwmAuthorInventoryV1(writer, { ...input(ROW_A), signer });
+    expect(crossing.status).toBe('applied');
+    expect(crossing.snapshot.head.objectType).toBe(LOCAL_SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V2);
+    expect(crossing.snapshot.head.payload.previousHeadDigest).toBe(initial.snapshot.head.objectDigest);
+    await verifyControlEnvelopeIssuerSignatureV1(crossing.snapshot.head);
+    writer.close();
+
+    const reopened = await openInventoryV1(directories[0]!);
+    foundations.push(reopened);
+    const replay = await maintainRfc64SwmAuthorInventoryV1(reopened, { ...input(ROW_A), signer });
+    expect(replay.status).toBe('existing');
+    expect(replay.snapshot.head.objectDigest).toBe(crossing.snapshot.head.objectDigest);
+    const added = await maintainRfc64SwmAuthorInventoryV1(reopened, { ...input(ROW_B), signer });
+    expect(added.snapshot.head.payload.previousHeadDigest).toBe(crossing.snapshot.head.objectDigest);
+
+    const remove = (row: SwmAuthorInventoryRowV1) => removeRfc64SwmAuthorInventoryRowV1(reopened, {
+      scope: SCOPE, expectedRow: exactRemovalIdentity(row), issuedAt: input(row).issuedAt, signer,
+    });
+    const removed = await remove(ROW_A);
+    expect(removed.status).toBe('applied');
+    expect(removed.snapshot!.head.objectType).toBe(LOCAL_SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V2);
+    expect(removed.snapshot!.head.payload.previousHeadDigest).toBe(added.snapshot.head.objectDigest);
+    assertLocalSwmInventoryBinding(removed.snapshot!);
+    const duplicate = await remove(ROW_A);
+    expect(duplicate.status).toBe('absent');
+    expect(duplicate.snapshot!.head.objectDigest).toBe(removed.snapshot!.head.objectDigest);
+
+    const below = await remove(ROW_B);
+    expect(below.snapshot!.head.objectType).toBe(SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1);
+    expect(below.snapshot!.head.payload.previousHeadDigest).toBe(removed.snapshot!.head.objectDigest);
+    expect(below.snapshot!.rows).toEqual(initial.snapshot.rows);
+    assertLocalSwmInventoryBinding(below.snapshot!);
+    await verifyControlEnvelopeIssuerSignatureV1(below.snapshot!.head);
+    expect(signer.signDigest).toHaveBeenCalledTimes(5);
+  }, 120_000);
 
   it('retains the signed predecessor when an individually valid batch exceeds the local capacity after merge', async () => {
     const writer = await createInventory();

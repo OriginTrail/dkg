@@ -1,4 +1,4 @@
-import { SHARE_INVENTORY_SIZE_DIAGNOSTIC } from '../share-inventory-limit.js';
+import { stageForPromoteDiagnostic, type PromoteDiagnosticStage } from '../promote-stage-diagnostics.js';
 import { jobFailureReason, type PromoteJob, type PromoteJobState } from '@origintrail-official/dkg-publisher';
 
 // ── Async-promote wire schema (RFC §3.2 + §3.3) ──────────────────────────────
@@ -19,7 +19,7 @@ import { jobFailureReason, type PromoteJob, type PromoteJobState } from '@origin
 export interface PromoteJobErrorView {
   code: string;
   diagnosticCode?: string;
-  stage?: typeof SHARE_INVENTORY_SIZE_DIAGNOSTIC.stage;
+  stage?: PromoteDiagnosticStage;
   /** Which authority prerequisite a retryable attempt waited for (a closed-set token). */
   authorityReason?: string;
   /**
@@ -84,13 +84,13 @@ export function promoteJobToView(job: PromoteJob): PromoteJobView {
       isoFromEpochMs(job.attempt.lastError?.recordedAt) ?? isoFromEpochMs(job.updatedAt);
   }
 
+  const stage = stageForPromoteDiagnostic(job.attempt.lastError?.diagnosticCode);
   const lastError: PromoteJobErrorView | undefined = job.attempt.lastError
     ? {
         code: job.attempt.lastError.classification,
         message: jobFailureReason(job.attempt.lastError.message),
         retryable: job.attempt.lastError.retryable,
-        ...(job.attempt.lastError.diagnosticCode === SHARE_INVENTORY_SIZE_DIAGNOSTIC.code
-          ? { stage: SHARE_INVENTORY_SIZE_DIAGNOSTIC.stage } : {}),
+        ...(stage ? { stage } : {}),
         ...(job.attempt.lastError.diagnosticCode ? { diagnosticCode: job.attempt.lastError.diagnosticCode } : {}),
         ...(job.attempt.lastError.authorityReason ? { authorityReason: job.attempt.lastError.authorityReason } : {}),
       }

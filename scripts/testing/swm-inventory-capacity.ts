@@ -3,8 +3,7 @@ export function paddedInventoryRows<Row extends {
   readonly kaUal: string;
   readonly assertionCoordinate: string;
   readonly shareOperationId: string;
-}>(example: Row, byteLength: number): Row[] {
-  const count = 80_000;
+}>(example: Row, byteLength: number, count = 80_000): Row[] {
   const prefix = example.kaUal.slice(0, example.kaUal.lastIndexOf('/') + 1);
   // One starting bracket, then each record and either a comma or the closing bracket.
   const perRow = Math.floor((byteLength - 1) / count);
