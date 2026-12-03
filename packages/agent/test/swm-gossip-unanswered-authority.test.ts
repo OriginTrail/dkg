@@ -318,6 +318,41 @@ describe('shared-memory gossip reconcile whose authority check gets no answer', 
     }
   });
 
+  it.each([false, true])('does not reinstall a withdrawn subscription after a late positive authority answer (previously wired: %s)', async previouslyWired => {
+    let entered!: () => void, release!: () => void;
+    const waiting = new Promise<void>(done => { entered = done; });
+    const held = new Promise<void>(done => { release = done; });
+    const latePublic: LiveAuthorityRead = async () => { entered(); await held; return publicGraph(); };
+    const host = await subscribedHost(previouslyWired ? [publicGraph, latePublic, publicGraph] : [latePublic, publicGraph]);
+    let reconcile: Promise<void> | undefined;
+    try {
+      if (previouslyWired) await host.reconcile();
+      reconcile = host.reconcile();
+      await waiting;
+      host.h.agent.unsubscribeFromContextGraph(localCgId, { persist: false });
+      host.manager.subscribe.mockClear();
+      host.manager.onMessage.mockClear();
+      release();
+      await reconcile;
+      expect(host.subscribed()).toBe(false);
+      expect(host.manager.subscribe).not.toHaveBeenCalled();
+      expect(host.manager.onMessage).not.toHaveBeenCalled();
+      expect(host.waiting()).toBe(0);
+      // A later explicit subscription still wires its own fresh authority result.
+      host.internals.subscribedContextGraphs.set(localCgId, {
+        ...host.internals.subscribedContextGraphs.get(localCgId), subscribed: true,
+      });
+      await host.reconcile();
+      expect(host.subscribed()).toBe(true);
+      expect(host.manager.subscribe).toHaveBeenCalledTimes(1);
+      expect(host.manager.onMessage).toHaveBeenCalledTimes(1);
+    } finally {
+      release();
+      await reconcile;
+      await host.close();
+    }
+  });
+
   it('does not ask again, or subscribe, a graph whose subscription was withdrawn before its turn', async () => {
     const host = await subscribedHost([publicGraph, notAdmitted, publicGraph]);
     const { authorityReads, manager, h } = host;

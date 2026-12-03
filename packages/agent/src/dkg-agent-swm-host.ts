@@ -4291,6 +4291,8 @@ export class SwmHostModeMethods extends DKGAgentBase {
       && !lifecycleSignal?.aborted
       && this.workLifetime.generation === lifecycleGeneration;
     if (!isLifecycleCurrent()) throw new VmReconcileQueueClosedError();
+    const stillReconciled = () => isLifecycleCurrent()
+      && this.isVmReconcileTargetSelected(localCgId);
     // Retired name-hash id: it names no local graph any more, the answer target
     // resolution would give without a chain read (see supersedingContextGraphIdFor).
     if (this.supersedingContextGraphIdFor?.(localCgId)) throw new ContextGraphNotFoundError(localCgId);
@@ -4318,7 +4320,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         automatic: source !== 'manual',
         defer: () => this.vmReconcileScheduling?.deferForLocalRpcRefusal(localCgId, {
           signal: lifecycleSignal,
-          isCurrent,
+          isCurrent: () => isCurrent() && stillReconciled(),
           canAdmit: () => this.vmRecoverySyncAdmissionAvailable(localCgId),
         }),
         log: (level, message) => this.log[level](createOperationContext('system'), message),
@@ -4344,7 +4346,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
           ? undefined
           : this.vmReconcileScheduling?.deferForReadAuthority(localCgId, {
               signal: lifecycleSignal,
-              isCurrent: isLifecycleCurrent,
+              isCurrent: stillReconciled,
               canAdmit: () => this.vmRecoverySyncAdmissionAvailable(localCgId),
             });
         if (waiting === undefined) throw new ContextGraphNotFoundError(localCgId);
@@ -4523,8 +4525,6 @@ export class SwmHostModeMethods extends DKGAgentBase {
       // shortly, it gets a pass on the row as it is now; left as a failed pass
       // it lost its live nudges until its turn in the periodic sweep. Only a
       // graph the sweep would still select is asked again.
-      const stillReconciled = () => isLifecycleCurrent()
-        && this.isVmReconcileTargetSelected(localCgId);
       const overtaken = askVmReconcileAgainAfterOvertakenPass({
         contextGraphId: localCgId,
         error: err,
