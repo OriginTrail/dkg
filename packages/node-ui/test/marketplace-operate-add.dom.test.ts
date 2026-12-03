@@ -44,7 +44,7 @@ describe('marketplace Operate › Add a service', () => {
     expect(text(c, 'mkt-add-preview')).toContain('from 0.5 µTRAC/tok');
     await next(c);
     expect(text(c, 'mkt-add-list')).toContain('List qwen2.5-32b-instruct from epoch 665');
-    expect(text(c, 'mkt-add-short')).toContain('The publishing wallet holds 0.1 TRAC, less than the 0.4 TRAC an offer costs.');
+    expect(text(c, 'mkt-add-short')).toContain('No operational wallet holds the 0.4 TRAC an offer costs: the best-funded holds 0.1 TRAC.');
     await click(byTestId(c, 'mkt-add-list-cta'));
     await waitForText(c, 'Saved. qwen2.5-32b-instruct is not listed yet');
 

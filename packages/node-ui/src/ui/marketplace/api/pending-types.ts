@@ -147,6 +147,12 @@ export interface Earnings {
 
 // ── selling ─────────────────────────────────────────────────────────────────
 
+/**
+ * An operational wallet. The node has no fixed wallet for gas or for offers: it sends each landing, offer and extension
+ * from an operational wallet that has what that send needs.
+ */
+export interface OperationalWallet { address: string; eth: string; ethEther: string; trac: string; tracTrac: string }
+
 /** `GET /seller/readiness`: what selling needs, each as the node stands now. Answers while selling is off. */
 export interface Readiness {
   epoch: number;
@@ -160,10 +166,11 @@ export interface Readiness {
   shardingTable: boolean;
   /** The Marketplace graph and whether it admitted this node. */
   graph: { id: string; admitted: boolean } | null;
-  /** The wallet that pays the gas for landing receipts, and about how many batches it covers. */
-  operational: { address: string; eth: string; ethEther: string; batches: number };
-  /** The wallet that pays for publishing offers, and what an offer costs. */
-  publishing: { address: string; trac: string; tracTrac: string; offerCost: string; offerCostTrac: string };
+  /** The operational wallets, and about how many landing batches their ETH covers at this epoch's gas. */
+  operational: { wallets: OperationalWallet[]; batches: number };
+  /** What publishing or extending an offer costs: paid from an operational wallet that holds it, with gas. */
+  offerCost: string;
+  offerCostTrac: string;
   services: number;
   /** Whether the node has a proof in this epoch: needed to land receipts, not to list. */
   proved: boolean;
@@ -307,7 +314,8 @@ export interface LandingPage {
   waiting: { receipts: number; value: string; valueTrac: string };
   nextLandingAt: number;
   proved: boolean;
-  gasWallet: { address: string; eth: string; ethEther: string; batches: number };
+  /** The gas for landing: the ETH of the operational wallets together, and about how many batches it covers. */
+  gas: { wallets: number; eth: string; ethEther: string; batches: number };
   thisEpoch: {
     receipts: ReceiptStates;
     landed: { value: string; valueTrac: string; batches: number };
@@ -331,7 +339,12 @@ export interface LandingSettings {
   stopServingSeconds: number;
 }
 
-export type WalletRole = 'operational' | 'publishing' | 'buyer' | 'admin';
+/**
+ * What a wallet of the node is for: operational (landings, offers and extensions, each sent from one that has the
+ * funds), the buyer wallet (plans), the admin wallet (the node's identity), or a publisher key (this node's knowledge
+ * publishing, which the marketplace does not use).
+ */
+export type WalletRole = 'operational' | 'buyer' | 'admin' | 'publisher';
 
 /** `GET /wallets`: every wallet of the node with its roles and balances. */
 export interface NodeWallet { address: string; roles: WalletRole[]; trac: string; tracTrac: string; eth: string; ethEther: string }

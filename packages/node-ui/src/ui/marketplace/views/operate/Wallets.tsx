@@ -1,7 +1,9 @@
-// Operate › Wallets: every wallet of the node with its role, its TRAC and ETH,
-// whether that is enough for its job, and how to add more. A buyer wallet that
-// is also the publishing wallet is warned about: a renewal can spend what
-// offers need, and the other way round.
+// Operate › Wallets: every wallet of the node with its roles, its TRAC and
+// ETH, what that lets it pay for, and how to add more. The node has no fixed
+// wallet for gas or for offers: it sends each landing, offer and extension
+// from an operational wallet that has the funds. A buyer wallet that is also
+// an operational wallet is warned about: landings and offers can spend what
+// the plan needs, and the other way round.
 import React from 'react';
 import { Badge } from '../../../components/ds/Badge.js';
 import { copy, type CopyKey } from '../../copy.generated.js';
@@ -13,19 +15,22 @@ import { ItemRow, type Tone } from '../../parts/Item.js';
 import { CopyButton } from '../../parts/CopyButton.js';
 
 const ROLE_KEY: Record<WalletRole, CopyKey> = {
-  operational: 'wallets.role.operational', publishing: 'wallets.role.publishing', buyer: 'wallets.role.buyer', admin: 'wallets.role.admin',
+  operational: 'wallets.role.operational', buyer: 'wallets.role.buyer', admin: 'wallets.role.admin', publisher: 'wallets.role.publisher',
 };
 
-/** Whether a wallet holds enough for each of its jobs, and the reason when it doesn't. */
+/** What a wallet can pay for of its jobs, and the reason when it falls short. */
 function verdict(w: NodeWallet, offerCost: bigint, perEpoch: bigint | null): { tone: Tone; key: CopyKey; vars: Record<string, string | number> } {
   const trac = BigInt(w.trac);
   const eth = BigInt(w.eth);
-  if (w.roles.includes('publishing') && trac < offerCost) return { tone: 'danger', key: 'wallets.publishing.short', vars: { cost: fmtTrac(offerCost) } };
   if (w.roles.includes('operational') && eth === 0n) return { tone: 'danger', key: 'wallets.operational.empty', vars: {} };
   if (w.roles.includes('buyer') && perEpoch && trac < perEpoch) return { tone: 'warning', key: 'wallets.buyer.short', vars: { cost: fmtTrac(perEpoch) } };
-  if (w.roles.includes('operational')) return { tone: 'success', key: 'wallets.operational.ok', vars: {} };
+  if (w.roles.includes('operational')) {
+    return trac >= offerCost && offerCost > 0n
+      ? { tone: 'success', key: 'wallets.operational.ok', vars: { n: (trac / offerCost).toString() } }
+      : { tone: 'success', key: 'wallets.operational.gasonly', vars: { cost: fmtTrac(offerCost) } };
+  }
   if (w.roles.includes('buyer')) return { tone: 'success', key: perEpoch ? 'wallets.buyer.ok' : 'wallets.buyer.idle', vars: { n: perEpoch && perEpoch > 0n ? (trac / perEpoch).toString() : '0' } };
-  if (w.roles.includes('publishing')) return { tone: 'success', key: 'wallets.publishing.ok', vars: { n: offerCost > 0n ? (trac / offerCost).toString() : '0' } };
+  if (w.roles.includes('publisher')) return { tone: 'neutral', key: 'wallets.publisher.ok', vars: {} };
   return { tone: 'success', key: 'wallets.admin.ok', vars: {} };
 }
 
@@ -36,10 +41,13 @@ export function WalletsPanel(): React.ReactElement {
   const go = useMarketplaceNav();
   if (w.err && !w.data) return <div className="ds-card mkt-card"><ErrorCard err={w.err} onRetry={w.reload} /></div>;
   if (!w.data) return <div className="ds-card mkt-card mkt-muted" data-copy="state.loading">{copy('state.loading')}</div>;
-  const offerCost = BigInt(r.data?.publishing.offerCost ?? '0');
+  const offerCost = BigInt(r.data?.offerCost ?? '0');
   const each = s.data?.steps.find((x) => x.state === 'scheduled')?.each;
   const perEpoch = each ? BigInt(each) : null;
-  const shared = w.data.wallets.find((x) => x.roles.includes('buyer') && x.roles.includes('publishing'));
+  const shared = w.data.wallets.find((x) => x.roles.includes('buyer') && x.roles.includes('operational'));
+  // An offer is paid from one operational wallet that holds both its TRAC and gas: none may.
+  const operational = w.data.wallets.filter((x) => x.roles.includes('operational'));
+  const offersBlocked = offerCost > 0n && operational.length > 0 && !operational.some((x) => BigInt(x.eth) > 0n && BigInt(x.trac) >= offerCost);
   return (
     <div className="ds-card mkt-card" data-testid="mkt-wallets">
       <h2 data-copy="op.wallets">{copy('op.wallets')}</h2>
@@ -47,10 +55,13 @@ export function WalletsPanel(): React.ReactElement {
       {shared && (
         <div className="mkt-notice" role="note" data-testid="mkt-wallets-shared" data-copy="wallets.shared">{copy('wallets.shared', { wallet: fmtHex(shared.address) })}</div>
       )}
+      {offersBlocked && (
+        <div className="mkt-notice" role="note" data-testid="mkt-wallets-offers" data-copy="wallets.offers.none">{copy('wallets.offers.none', { cost: fmtTrac(offerCost) })}</div>
+      )}
       {w.data.wallets.map((x) => {
         const v = verdict(x, offerCost, perEpoch);
         return (
-          <ItemRow key={x.address} tone={v.tone} testId={`mkt-wallet-${x.roles.join('-')}`} state={v.tone}
+          <ItemRow key={x.address} tone={v.tone} testId={`mkt-wallet-${x.address}`} state={v.tone}
             title={<span className="mkt-mono" title={x.address}>{fmtHex(x.address)}</span>}
             status={x.roles.map((role) => <Badge key={role} tone="neutral" size="sm" data-copy={ROLE_KEY[role]}>{copy(ROLE_KEY[role])}</Badge>)}
             reason={<span data-copy={v.key}>{copy(v.key, v.vars)}</span>}

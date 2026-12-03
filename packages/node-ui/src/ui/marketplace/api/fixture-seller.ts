@@ -5,10 +5,11 @@
 // synthetic.
 import { FIXTURE_IDS, amount, hex, microWei, notSelling, tracWei, txHash, type FixtureScenario, type FixtureWorld } from './fixtures.js';
 import type {
-  AddServiceRequest, LandingPage, LandingSettings, NodeWallet, Readiness, ReceiptStates, SellableAnswer, SellerService,
+  AddServiceRequest, LandingPage, LandingSettings, NodeWallet, OperationalWallet, Readiness, ReceiptStates, SellableAnswer, SellerService,
   ServiceSetup, TestCallRequest, TestCallResult, WalletsAnswer,
 } from './pending-types.js';
 import { waitingOf } from './pending-types.js';
+import { canPayOffer } from '../parts/wallets.js';
 import type { NextPriceRequest, Offering } from './types.js';
 
 /** The node's own landing defaults (packages/marketplace: landing.ts, seller.ts). */
@@ -31,11 +32,17 @@ export interface SellerMemory {
 
 export const freshSellerMemory = (): SellerMemory => ({ services: new Map(), added: [], landing: null, started: false });
 
-/** What one offer costs to publish or extend, from the publishing wallet. */
+/** What one offer costs to publish or extend, from an operational wallet that holds it. */
 const OFFER_COST = tracWei('0.4');
 
-/** The publishing wallet's TRAC: a little in most scenarios, none for a node that does not sell yet. */
-const publishingTrac = (scenario: FixtureScenario) => (scenario === 'starting' ? 0n : tracWei('0.1'));
+/** The operational wallets: the best-funded holds a little TRAC in most scenarios, none for a node that does not sell yet. */
+function operationalWallets(scenario: FixtureScenario): OperationalWallet[] {
+  const w = (address: string, eth: string, trac: bigint): OperationalWallet => ({ address, ...amount('eth', tracWei(eth)), ethEther: eth, ...amount('trac', trac) });
+  return [w(I.sellerWallet, '0.042', scenario === 'starting' ? 0n : tracWei('0.1')), w(I.nodeWallet, '0.006', 0n)];
+}
+
+/** About how many landing batches the operational wallets' ETH covers at this epoch's gas. */
+const BATCHES = 114;
 
 function service(world: FixtureWorld, s: Partial<SellerService> & Pick<SellerService, 'serviceId' | 'kind' | 'name' | 'target' | 'unit' | 'price' | 'nextPrice'>): SellerService {
   return {
@@ -59,7 +66,7 @@ function sampleServices(world: FixtureWorld): SellerService[] {
     }),
     service(world, {
       serviceId: I.qwen7b, kind: 'model', name: 'qwen2.5-7b-instruct', target: world.labels[I.qwen7b]!, unit: 'token',
-      listing: { listed: false, problem: 'no-trac', retryAt: world.now + 15 * 60, message: 'No publisher wallet holds enough TRAC to publish to Verifiable Memory' },
+      listing: { listed: false, problem: 'no-trac', retryAt: world.now + 15 * 60, message: 'No operational wallet has enough funds to publish to Verifiable Memory' },
       tools: true, provenance: 'weights-pinned', price: microWei('0.3').toString(), nextPrice: microWei('0.32').toString(),
       others: [{ seller: I.sellerB, ...amount('price', microWei('0.35')) }],
     }),
@@ -103,8 +110,8 @@ export function readiness(scenario: FixtureScenario, world: FixtureWorld, memory
     epoch: world.epoch, role: edge ? 'edge' : 'core', identityId: edge ? null : I.sellerA, selling: sellingOn,
     ...amount('stake', edge ? 0n : tracWei('50000')), ...amount('minimumStake', tracWei('50000')),
     shardingTable: !edge, graph: edge ? null : { id: 'testnet-marketplace', admitted: true },
-    operational: { address: I.sellerWallet, ...amount('eth', tracWei('0.042')), ethEther: '0.042', batches: 100 },
-    publishing: { address: I.publisherWallet, ...amount('trac', publishingTrac(scenario)), ...amount('offerCost', OFFER_COST) },
+    operational: { wallets: operationalWallets(scenario), batches: BATCHES },
+    ...amount('offerCost', OFFER_COST),
     services: sellerServices(scenario, world, memory).length,
     proved: !notSelling(scenario),
     stakingUrl: null,
@@ -159,10 +166,10 @@ let nextId = 0x60;
 export function addService(scenario: FixtureScenario, world: FixtureWorld, memory: SellerMemory, r: AddServiceRequest): SellerService {
   const s: ServiceSetup = r.setup;
   const serviceId = hex((nextId++ % 0xff).toString(16).padStart(2, '0'), 32);
-  const funded = publishingTrac(scenario) >= OFFER_COST;
+  const funded = canPayOffer(operationalWallets(scenario), OFFER_COST);
   const listing = funded
     ? { listed: true, kaId: String(100 + memory.added.length), validUntilEpoch: r.fromEpoch + 1, withdrawn: false }
-    : { listed: false, problem: 'no-trac' as const, retryAt: world.now + 15 * 60, message: 'No publisher wallet holds enough TRAC to publish to Verifiable Memory' };
+    : { listed: false, problem: 'no-trac' as const, retryAt: world.now + 15 * 60, message: 'No operational wallet has enough funds to publish to Verifiable Memory' };
   const base = { serviceId, listing, price: s.config.pricePerUnit, nextPrice: s.config.pricePerUnit, demand: { calls: 0, buyers: 0 } };
   const added = s.kind === 'model'
     ? service(world, {
@@ -218,7 +225,7 @@ export function landingPage(world: FixtureWorld, memory: SellerMemory, landedNow
     epoch: world.epoch, endsAt: world.endsAt,
     waiting: { receipts: waiting, ...amount('value', landedNow ? 0n : BigInt(l.heldValue)) },
     nextLandingAt: st.nextLandingAt, proved: st.scoredThisEpoch,
-    gasWallet: { address: I.sellerWallet, ...amount('eth', tracWei('0.042')), ethEther: '0.042', batches: 100 },
+    gas: { wallets: 2, ...amount('eth', tracWei('0.048')), ethEther: '0.048', batches: BATCHES },
     thisEpoch: {
       receipts,
       landed: { ...amount('value', BigInt(l.landedValue)), batches: st.batches.length + (landedNow ? 1 : 0) },
@@ -236,17 +243,9 @@ export function wallets(scenario: FixtureScenario, world: FixtureWorld): Wallets
   const w = (address: string, roles: NodeWallet['roles'], trac: bigint, eth: string): NodeWallet => ({ address, roles, ...amount('trac', trac), ...amount('eth', tracWei(eth)), ethEther: eth });
   const buyer = w(I.buyerWallet, ['buyer'], BigInt(world.funding.buyerWallet.trac), world.funding.buyerWallet.ethEther);
   if (scenario === 'edge') return { wallets: [buyer, w(I.ownerWallet, ['admin'], 0n, '0.01')] };
-  // A node whose plan ended buys and publishes from one wallet, which the page warns about.
-  if (scenario === 'ended') {
-    return { wallets: [w(I.sellerWallet, ['operational'], 0n, '0.042'), { ...buyer, roles: ['buyer', 'publishing'] }, w(I.ownerWallet, ['admin'], 0n, '0.01')] };
-  }
-  return {
-    wallets: [
-      w(I.sellerWallet, ['operational'], 0n, '0.042'),
-      w(I.publisherWallet, ['publishing'], publishingTrac(scenario), '0.004'),
-      buyer,
-      w(I.ownerWallet, ['admin'], 0n, '0.01'),
-    ],
-  };
+  const operational = operationalWallets(scenario).map((o) => w(o.address, ['operational'], BigInt(o.trac), o.ethEther));
+  // A node whose plan ended pays its plan from one of its operational wallets, which the page warns about.
+  if (scenario === 'ended') return { wallets: [operational[0]!, { ...buyer, roles: ['buyer', 'operational'] }, w(I.ownerWallet, ['admin'], 0n, '0.01')] };
+  return { wallets: [...operational, buyer, w(I.ownerWallet, ['admin'], 0n, '0.01'), w(I.publisherWallet, ['publisher'], 0n, '0.004')] };
 }
 

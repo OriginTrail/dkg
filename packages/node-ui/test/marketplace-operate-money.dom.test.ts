@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OperateView } from '../src/ui/marketplace/views/OperateView.js';
 import { useSubpages } from '../src/ui/marketplace/subpages.js';
 import { createFixtureNode, fixtureNodeFetch } from '../src/ui/marketplace/api/fixture-node.js';
+import { FIXTURE_IDS } from '../src/ui/marketplace/api/fixtures.js';
 import { MISSING_COPY, byTestId, click, render, type, unmountAll, useNode, waitForText } from './helpers/marketplace-render.js';
 
 const operate = () => React.createElement(OperateView);
@@ -70,8 +71,8 @@ describe('marketplace Operate › Landing', () => {
     const c = await render(operate());
     await waitForText(c, '52 receipts wait to land');
     expect(text(c, 'mkt-landing-proof')).toContain('Proved this epoch');
-    expect(text(c, 'mkt-landing-gas')).toContain('Operational wallet holds 0.042 ETH');
-    expect(text(c, 'mkt-landing-gas')).toContain('Enough for about 100 batches at this epoch\'s gas.');
+    expect(text(c, 'mkt-landing-gas')).toContain('The 2 operational wallets hold 0.048 ETH');
+    expect(text(c, 'mkt-landing-gas')).toContain('Enough for about 114 batches at this epoch\'s gas. Each batch is sent from one that has gas.');
     const flow = text(c, 'mkt-landing-flow');
     // Each receipt in the state it is in now: not running totals.
     for (const step of ['Waiting to be sent32served, in no batch yet', 'On their way20in a batch sent, not landed yet', 'Landed3600.23 TRAC · 3 batches', 'Not counted22 refused on chain · 0 missed']) expect(flow).toContain(step);
@@ -143,23 +144,27 @@ describe('marketplace Operate › Landing', () => {
 describe('marketplace Operate › Wallets', () => {
   afterEach(async () => { await unmountAll(); useSubpages.setState({ operate: 'services' }); });
 
-  it('lists every wallet with its job, whether it holds enough for it, and how to add more', async () => {
+  it('lists every wallet with its roles and what it can pay for, with no wallet fixed for gas or offers', async () => {
     useNode('active');
     on('wallets');
     const c = await render(operate());
-    await waitForText(c, 'Each wallet has a job.');
-    expect(byTestId(c, 'mkt-wallet-operational')?.getAttribute('data-state')).toBe('success');
-    expect(byTestId(c, 'mkt-wallet-publishing')?.getAttribute('data-state')).toBe('danger');
-    expect(text(c, 'mkt-wallet-publishing')).toContain('Needs TRAC: publishing or extending an offer costs about 0.4 TRAC.');
-    expect(text(c, 'mkt-wallet-buyer')).toContain('Pays the plan: enough for about 8 more epochs.');
+    await waitForText(c, 'No wallet is fixed for gas or for offers');
+    const row = (address: string) => byTestId(c, `mkt-wallet-${address}`);
+    expect(row(FIXTURE_IDS.sellerWallet)?.textContent).toContain('Operational');
+    expect(row(FIXTURE_IDS.sellerWallet)?.textContent).toContain('Can pay the gas for landings, not offers: an offer costs about 0.4 TRAC.');
+    expect(row(FIXTURE_IDS.nodeWallet)?.textContent).toContain('Operational');
+    expect(row(FIXTURE_IDS.buyerWallet)?.textContent).toContain('Pays the plan: enough for about 8 more epochs.');
+    expect(row(FIXTURE_IDS.publisherWallet)?.textContent).toContain('Publishes this node\'s knowledge. The marketplace does not use it.');
+    // An offer needs one wallet with both its TRAC and gas: none has the TRAC.
+    expect(text(c, 'mkt-wallets-offers')).toContain('No operational wallet holds the 0.4 TRAC an offer costs');
     expect(byTestId(c, 'mkt-wallets-shared')).toBeNull();
   });
 
-  it('warns when the buyer wallet is also the publishing wallet', async () => {
+  it('warns when the buyer wallet is also an operational wallet', async () => {
     useNode('ended');
     on('wallets');
     const c = await render(operate());
-    await waitForText(c, 'is also the publishing wallet');
-    expect(byTestId(c, 'mkt-wallet-buyer-publishing')).not.toBeNull();
+    await waitForText(c, 'is also an operational wallet');
+    expect(byTestId(c, `mkt-wallet-${FIXTURE_IDS.buyerWallet}`)?.textContent).toContain('Operational');
   });
 });

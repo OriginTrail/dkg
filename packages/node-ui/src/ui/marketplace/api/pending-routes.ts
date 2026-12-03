@@ -32,7 +32,7 @@ export const PENDING_ROUTES = {
   },
   readiness: {
     method: 'GET', path: '/seller/readiness', pages: 'Operate (Start selling)',
-    does: 'Answers while selling is off: the node role and identity, stake against the minimum, the sharding table, admission to the Marketplace graph, the operational wallet\'s ETH and the batches it covers, the publishing wallet\'s TRAC against what an offer costs, how many services are set up, whether the node proved this epoch, and where stake is added.',
+    does: 'Answers while selling is off: the node role and identity, stake against the minimum, the sharding table, admission to the Marketplace graph, the operational wallets with their ETH and TRAC and the batches their ETH covers, what an offer costs (paid from an operational wallet that holds it), how many services are set up, whether the node proved this epoch, and where stake is added.',
   },
   sellable: {
     method: 'GET', path: '/seller/sellable', pages: 'Operate › Services (Add a service)',
@@ -92,7 +92,7 @@ export const PENDING_ROUTES = {
   },
   wallets: {
     method: 'GET', path: '/wallets', pages: 'Operate › Wallets, Operate (Start selling)',
-    does: 'Every wallet of the node with its roles (operational, publishing, buyer, admin) and its TRAC and ETH.',
+    does: 'Every wallet of the node with its roles (operational, buyer, admin, publisher) and its TRAC and ETH, outside the buyer routes, so it answers while buying is off.',
   },
   walletAccounts: {
     method: 'GET', path: '/accounts/of/:owner', pages: 'Plans › Funding (Use an account from my wallet)',

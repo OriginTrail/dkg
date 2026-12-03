@@ -1,12 +1,14 @@
 // What a node needs before it can sell, each with the node's real state and
 // the action for an open one: a Core node, stake at the minimum, a place in
 // the sharding table, admission to the Marketplace graph, gas to land
-// receipts, TRAC to publish offers, and a first service. The proof stands
-// apart: a node lists without it, and needs it only to land receipts.
+// receipts and TRAC to publish offers (both from the operational wallets,
+// each send from one that has what it needs), and a first service. The proof
+// stands apart: a node lists without it, and needs it only to land receipts.
 import React, { useState } from 'react';
 import { copy, type CopyKey } from '../../copy.generated.js';
 import type { Readiness } from '../../api/pending-types.js';
 import { fmtTrac, fmtTracGrouped } from '../../amounts.js';
+import { anyGas, bestTrac, canPayOffer, ethTogether } from '../../parts/wallets.js';
 import { ItemRow, type Tone } from '../../parts/Item.js';
 import { CopyButton } from '../../parts/CopyButton.js';
 import { ExternalMark } from '../../../components/ds/ExternalMark.js';
@@ -19,8 +21,11 @@ export function stepsLeft(r: Readiness): number {
 
 function stepsOf(r: Readiness, onAdd: () => void, onRecheck: () => void, checking: boolean): Step[] {
   const stakeOk = BigInt(r.stake) >= BigInt(r.minimumStake);
-  const gasOk = BigInt(r.operational.eth) > 0n;
-  const tracOk = BigInt(r.publishing.trac) >= BigInt(r.publishing.offerCost);
+  const wallets = r.operational.wallets;
+  const gasOk = anyGas(wallets);
+  const tracOk = canPayOffer(wallets, r.offerCost);
+  // Funds go to any operational wallet: the first is the one to copy.
+  const first = wallets[0]?.address;
   return [
     { id: 'core', done: r.role === 'core', title: copy('start.core'), body: copy('start.core.body', { id: r.identityId ?? '—' }) },
     {
@@ -33,12 +38,12 @@ function stepsOf(r: Readiness, onAdd: () => void, onRecheck: () => void, checkin
       actions: <button type="button" className="ds-btn" data-testid="mkt-start-recheck" data-copy="start.recheck" disabled={checking} onClick={onRecheck}>{checking ? copy('state.working') : copy('start.recheck')}</button>,
     },
     {
-      id: 'gas', done: gasOk, title: copy('start.gas', { eth: r.operational.ethEther }), body: copy('start.gas.body', { n: r.operational.batches }),
-      actions: <CopyButton value={r.operational.address} testId="mkt-start-copy-gas" />,
+      id: 'gas', done: gasOk, title: copy('start.gas', { eth: ethTogether(wallets), n: wallets.length }), body: copy('start.gas.body', { n: r.operational.batches }),
+      actions: first ? <CopyButton value={first} testId="mkt-start-copy-gas" /> : undefined,
     },
     {
-      id: 'publishing', done: tracOk, title: copy('start.publishing', { trac: fmtTrac(r.publishing.trac) }), body: copy('start.publishing.body', { cost: fmtTrac(r.publishing.offerCost) }),
-      actions: <CopyButton value={r.publishing.address} testId="mkt-start-copy-publishing" />,
+      id: 'trac', done: tracOk, title: copy('start.trac', { trac: fmtTrac(bestTrac(wallets)) }), body: copy('start.trac.body', { cost: fmtTrac(r.offerCost) }),
+      actions: first ? <CopyButton value={first} testId="mkt-start-copy-trac" /> : undefined,
     },
     {
       id: 'service', done: r.services > 0 ? true : null, title: copy('start.service'), body: copy('start.service.body'),

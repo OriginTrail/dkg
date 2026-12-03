@@ -110,10 +110,10 @@ export function LandingPanel(): React.ReactElement {
           title={<span data-copy={d.proved ? 'start.proved' : 'start.proof'}>{copy(d.proved ? 'start.proved' : 'start.proof', { n: d.epoch })}</span>}>
           <span className="mkt-muted mkt-xs" data-copy="landing.proof.body">{copy('landing.proof.body')}</span>
         </ItemRow>
-        <ItemRow tone={BigInt(d.gasWallet.eth) > 0n ? 'success' : 'danger'} testId="mkt-landing-gas"
-          title={<span data-copy="landing.gas">{copy('landing.gas', { eth: d.gasWallet.ethEther })}</span>}
+        <ItemRow tone={BigInt(d.gas.eth) > 0n ? 'success' : 'danger'} testId="mkt-landing-gas"
+          title={<span data-copy="landing.gas">{copy('landing.gas', { eth: d.gas.ethEther, n: d.gas.wallets })}</span>}
           actions={<button type="button" className="ds-btn" data-testid="mkt-landing-wallets" data-copy="op.wallets" onClick={() => go('operate', 'wallets')}>{copy('op.wallets')}</button>}>
-          <span className="mkt-muted mkt-xs" data-copy="landing.gas.body">{copy('landing.gas.body', { n: d.gasWallet.batches })}</span>
+          <span className="mkt-muted mkt-xs" data-copy="landing.gas.body">{copy('landing.gas.body', { n: d.gas.batches })}</span>
         </ItemRow>
       </div>
 

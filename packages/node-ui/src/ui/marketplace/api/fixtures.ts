@@ -231,7 +231,7 @@ export function fixtureWorld(nowMs = Date.now()) {
     [I.qwen14b]: { listed: true, kaId: '81', validUntilEpoch: epoch + 2, withdrawn: false },
     [I.qwen7b]: {
       listed: false, problem: 'no-trac', retryAt: now + 15 * 60,
-      message: 'No publisher wallet holds enough TRAC to publish to Verifiable Memory',
+      message: 'No operational wallet has enough funds to publish to Verifiable Memory',
     },
     [I.mistral24b]: { listed: false, kaId: '83', validUntilEpoch: epoch, withdrawn: true },
   };

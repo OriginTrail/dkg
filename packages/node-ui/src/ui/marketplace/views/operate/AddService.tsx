@@ -12,6 +12,7 @@ import { marketplaceApi } from '../../api/client.js';
 import { pendingApi } from '../../api/pending-client.js';
 import type { MarketplaceStatus, SellableOperation, SellableQuery, SellerService, ServiceSetup, TestCallResult } from '../../api/pending-types.js';
 import { fmtTrac, modelName, weiOfPrice } from '../../amounts.js';
+import { bestTrac, canPayOffer } from '../../parts/wallets.js';
 import { ErrorCard, useLoad } from '../../shared.js';
 import { Facts } from '../../parts/Item.js';
 import { priceText } from '../../parts/price.js';
@@ -93,7 +94,7 @@ export function AddService({ status, onClose, onAdded }: { status: MarketplaceSt
     pendingApi.addService({ setup, fromEpoch: next }).then(onAdded).catch(setErr).finally(() => setBusy(false));
   };
   const r = readiness.data;
-  const short = r ? BigInt(r.publishing.trac) < BigInt(r.publishing.offerCost) : false;
+  const short = r ? !canPayOffer(r.operational.wallets, r.offerCost) : false;
   return (
     <div className="ds-card mkt-card mkt-gate" data-testid="mkt-add-service" data-step={step}>
       <h2 data-copy="add.title">{copy('add.title')}</h2>
@@ -121,11 +122,11 @@ export function AddService({ status, onClose, onAdded }: { status: MarketplaceSt
           <Facts rows={[
             { key: 'add.list.price', value: priceText(setup.config.pricePerUnit, unitOf(d.kind)) },
             { key: 'add.list.saves', value: copy(d.kind === 'model' ? 'add.list.saves.model' : 'add.list.saves.call') },
-            { key: 'add.list.offer', value: r ? copy('add.list.offer.value', { cost: fmtTrac(r.publishing.offerCost), trac: fmtTrac(r.publishing.trac) }) : '—' },
+            { key: 'add.list.offer', value: r ? copy('add.list.offer.value', { cost: fmtTrac(r.offerCost), trac: fmtTrac(bestTrac(r.operational.wallets)) }) : '—' },
             { key: 'add.list.from', value: copy('add.list.from.value', { n: next }) },
           ]} />
           {d.kind === 'model' && d.key ? <p className="mkt-muted mkt-xs" data-copy="add.list.key">{copy('add.list.key')}</p> : null}
-          {short && <div className="mkt-notice" role="note" data-testid="mkt-add-short" data-copy="add.list.short">{copy('add.list.short', { trac: fmtTrac(r!.publishing.trac), cost: fmtTrac(r!.publishing.offerCost) })}</div>}
+          {short && <div className="mkt-notice" role="note" data-testid="mkt-add-short" data-copy="add.list.short">{copy('add.list.short', { trac: fmtTrac(bestTrac(r!.operational.wallets)), cost: fmtTrac(r!.offerCost) })}</div>}
         </div>
       )}
       {err ? <ErrorCard err={err} /> : null}

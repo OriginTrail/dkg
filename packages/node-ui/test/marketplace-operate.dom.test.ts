@@ -26,8 +26,9 @@ describe('marketplace Operate: what selling needs', () => {
     expect(text(c, 'mkt-start-selling')).toContain('2 steps left');
     expect(byTestId(c, 'mkt-start-core')?.getAttribute('data-state')).toBe('done');
     expect(text(c, 'mkt-start-stake')).toContain('Stake: 50,000 of 50,000 TRAC minimum');
-    expect(byTestId(c, 'mkt-start-publishing')?.getAttribute('data-state')).toBe('open');
-    expect(text(c, 'mkt-start-publishing')).toContain('Listing an offer costs about 0.4 TRAC, and so does extending it.');
+    expect(byTestId(c, 'mkt-start-trac')?.getAttribute('data-state')).toBe('open');
+    expect(text(c, 'mkt-start-trac')).toContain('Listing an offer costs about 0.4 TRAC, and so does extending it. The node pays it from an operational wallet that holds it');
+    expect(text(c, 'mkt-start-gas')).toContain('Gas: 0.048 ETH across 2 operational wallets');
     expect(byTestId(c, 'mkt-start-service')?.getAttribute('data-state')).toBe('open');
     // The proof stands apart: needed to land receipts, not to list.
     expect(text(c, 'mkt-start-proof')).toContain('No proof yet in epoch 664');
@@ -50,7 +51,7 @@ describe('marketplace Operate: what selling needs', () => {
     await waitForText(c, '1 step left');
     expect(byTestId(c, 'mkt-start-core')).toBeNull();
     await click(byTestId(c, 'mkt-start-toggle'));
-    expect(byTestId(c, 'mkt-start-publishing')?.getAttribute('data-state')).toBe('open');
+    expect(byTestId(c, 'mkt-start-trac')?.getAttribute('data-state')).toBe('open');
   });
 
   it('says what selling needs when the marketplace is off', async () => {
@@ -73,7 +74,7 @@ describe('marketplace Operate › Services', () => {
     expect(row(FIXTURE_IDS.qwen14b)?.textContent).toContain('Listed until epoch 666');
     expect(text(c, `mkt-svc-price-${FIXTURE_IDS.qwen14b}`)).toBe('0.6 µTRAC/tok · cheapest of 2 sellers · 268 calls from 3 buyers this epoch');
     expect(row(FIXTURE_IDS.qwen7b)?.getAttribute('data-state')).toBe('not-listed');
-    expect(row(FIXTURE_IDS.qwen7b)?.textContent).toContain('The publishing wallet needs TRAC to publish this offer. The node tries again at');
+    expect(row(FIXTURE_IDS.qwen7b)?.textContent).toContain('No operational wallet holds the TRAC to publish this offer. The node tries again at');
     expect(text(c, `mkt-svc-price-${FIXTURE_IDS.qwen7b}`)).toContain('0.3 µTRAC/tok → 0.32 µTRAC/tok from epoch 665');
     expect(row(FIXTURE_IDS.mistral24b)?.getAttribute('data-state')).toBe('paused');
     expect(row(FIXTURE_IDS.mistral24b)?.textContent).toContain('Its offer stays listed until epoch 665 and costs nothing more while paused.');
@@ -142,7 +143,7 @@ describe('marketplace Operate › Services', () => {
     ]);
   });
 
-  it('opens the publishing wallet from a service that needs TRAC, and shows a listed offer', async () => {
+  it('opens the wallets from a service that needs TRAC, and shows a listed offer', async () => {
     useNode('active');
     const c = await render(operate());
     await waitForText(c, 'qwen2.5-14b-instruct');
