@@ -64,6 +64,8 @@ export interface BatchRecord {
   txHash?: string;
   blockNumber?: number;
   gasUsed?: string;
+  /** What each unit of its gas cost, in wei, where its receipt said: its execution gas is gasUsed × gasPrice. */
+  gasPrice?: string;
   value?: string;
   counted?: string;
 }
@@ -83,13 +85,14 @@ export interface LandedTx {
   hash: string;
   blockNumber: number;
   gasUsed: bigint;
+  gasPrice?: bigint;
 }
 
 type Entry =
   | ({ type: 'served' } & ServedCall)
   | { type: 'sent'; batchId: string; epoch: number; at: number; hash: string; wallet: string; nonce: number | null; digests: string[]; signedTx?: string }
   | { type: 'speedup'; batchId: string; hash: string }
-  | { type: 'landed'; batchId: string | null; tx: { hash: string; blockNumber: number; gasUsed: string } | null; digests: string[]; counted: Record<string, string> }
+  | { type: 'landed'; batchId: string | null; tx: { hash: string; blockNumber: number; gasUsed: string; gasPrice?: string } | null; digests: string[]; counted: Record<string, string> }
   | { type: 'reverted'; batchId: string }
   | { type: 'refused'; digest: string; fault: string }
   | { type: 'missed'; digests: string[] }
@@ -245,7 +248,7 @@ export class SellerLedger {
    */
   async recordLanded(batchId: string | null, tx: LandedTx | null, digests: string[], counted: Record<string, string> = {}): Promise<void> {
     if (digests.length === 0 && !batchId) return;
-    const landedTx = tx ? { hash: tx.hash, blockNumber: tx.blockNumber, gasUsed: tx.gasUsed.toString() } : null;
+    const landedTx = tx ? { hash: tx.hash, blockNumber: tx.blockNumber, gasUsed: tx.gasUsed.toString(), ...(tx.gasPrice === undefined ? {} : { gasPrice: tx.gasPrice.toString() }) } : null;
     await this.write({ type: 'landed', batchId, tx: landedTx, digests, counted });
   }
 
@@ -332,6 +335,9 @@ export class SellerLedger {
           if (entry.tx) Object.assign(batch, { txHash: entry.tx.hash, blockNumber: entry.tx.blockNumber, gasUsed: entry.tx.gasUsed });
           batch.value = batch.digests.reduce((v, d) => v + BigInt(this.calls.get(d)?.call.receipt.valueWei ?? '0'), 0n).toString();
           batch.counted = Object.values(entry.counted).reduce((v, c) => v + BigInt(c), 0n).toString();
+          // Earlier releases kept no gas price: a batch without one has its execution gas unknown.
+          const gasPrice = entry.tx?.gasPrice;
+          if (gasPrice !== undefined && /^\d+$/.test(gasPrice)) batch.gasPrice = gasPrice;
         }
         for (const d of entry.digests) {
           const counted = entry.counted[d];

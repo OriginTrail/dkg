@@ -56,6 +56,7 @@ import {
   type ServiceOffer,
   type ServiceOfferWire,
 } from './offers.js';
+import { keepOfferExtension, offerExtensionsIn } from './offer-extensions.js';
 
 /** The epochs a new offer asset is stored for, and an extension adds. */
 export const TERM_EPOCHS = 12;
@@ -269,6 +270,11 @@ export class OfferJob {
     return this.lock.run('run', () => this.runNow());
   }
 
+  /** The extensions of offers' assets the job paid for in `epoch`: how many, and the TRAC they paid. */
+  extensionsIn(epoch: number): Promise<{ extended: number; trac: bigint }> {
+    return offerExtensionsIn(this.deps.dir, epoch);
+  }
+
   private async runNow(): Promise<void> {
     const gate = this.deps.seller.gate();
     const times = await this.deps.chain.getEpochTimes();
@@ -317,8 +323,13 @@ export class OfferJob {
         throw Object.assign(new Error(`the asset of ${serviceId}'s offer expired after epoch ${validUntilEpoch}`), { code: 'OFFER_EXPIRED' });
       }
       if (service && validUntilEpoch - times.epoch <= EXTEND_WITHIN_EPOCHS) {
-        validUntilEpoch = (await this.deps.chain.extendKnowledgeAssetLifetime(kaId, TERM_EPOCHS)).endEpoch;
+        const extension = await this.deps.chain.extendKnowledgeAssetLifetime(kaId, TERM_EPOCHS);
+        validUntilEpoch = extension.endEpoch;
         this.deps.log?.(`[marketplace] the asset of ${serviceId}'s offer is stored through epoch ${validUntilEpoch}`);
+        // What it paid, for the earnings: a record that cannot be kept is logged, and the run goes on.
+        await keepOfferExtension(this.deps.dir, {
+          epoch: times.epoch, serviceId, kaId: record.kaId, tokenAmount: extension.tokenAmount.toString(), endEpoch: extension.endEpoch, txHash: extension.hash,
+        }).catch((err: unknown) => this.deps.log?.(`[marketplace] what extending ${serviceId}'s offer paid was not kept: ${err instanceof Error ? err.message : String(err)}`));
       }
     }
     // A withdrawal keeps the schedule published; otherwise it is kept while it prices this epoch and the next as the seller does.
