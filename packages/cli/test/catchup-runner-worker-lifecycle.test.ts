@@ -956,6 +956,38 @@ describe('WorkerCatchupRunner agent bridge', () => {
     expect(admission).toHaveBeenCalledTimes(4);
   });
 
+  it('says the catalog owns the VM only while its authority governs the graph and the legacy lane is refused', async () => {
+    // The agent refuses the legacy lane in every one of these; only the first
+    // graph's catalog governs its transport. The second's authority is still
+    // resolving (a first subscribe), so nothing delivers its VM yet. The third
+    // is a catalog graph that still allows the legacy lane.
+    const transportActive = new Map([['cg-catalog', true], ['cg-resolving', false], ['cg-compatible', true]]);
+    const transport = vi.fn((id: string) => transportActive.get(id) === true);
+    const { agent, calls } = bridgeAgent({
+      canUseLegacyDurableSyncForContextGraphV1: async (id: string) => id === 'cg-compatible',
+      isRfc64CatalogTransportAuthorityActiveV1: transport,
+    });
+    const owned = async (id: string) => (
+      await invokeThroughBridge(agent, 'catalogOwnsDurablePlane', [id])
+    ).result;
+
+    expect(await owned('cg-catalog')).toBe(true);
+    expect(await owned('cg-resolving')).toBe(false);
+    expect(await owned('cg-compatible')).toBe(false);
+    expect(transport.mock.calls).toEqual([['cg-catalog'], ['cg-resolving'], ['cg-compatible']]);
+    // A question, never a sync.
+    expect(calls.durable).toEqual([]);
+  });
+
+  it('keeps the VM plane required on an agent that cannot say whether the catalog governs the graph', async () => {
+    const { agent } = bridgeAgent({ canUseLegacyDurableSyncForContextGraphV1: async () => false });
+
+    const posted = await invokeThroughBridge(agent, 'catalogOwnsDurablePlane', ['cg-catalog']);
+
+    expect(posted).toMatchObject({ result: false });
+    expect(posted.error).toBeUndefined();
+  });
+
   it('emits worker pass diagnostics through the parent logger bridge', async () => {
     const info = vi.fn();
     const { agent } = bridgeAgent({ log: { info } });

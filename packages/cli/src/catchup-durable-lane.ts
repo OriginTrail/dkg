@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Who carries a catch-up job's durable (VM) plane for a graph: the agent's
+// legacy durable lane, or the graph's RFC-64 catalog receiver. The host bridge
+// asks the agent; the worker keeps the answers of one run.
+
+import type { CatchupPlaneNotAttempted } from './catchup-runner.js';
+
+/**
+ * A requested plane that no peer was asked for, because this node does not
+ * run it through catch-up. Absent for a plane that ran, or that the walk
+ * skipped as already proven.
+ *
+ * `durable: 'catalog-owned'`: the graph's active RFC-64 catalog receiver owns
+ * its VM here, so the agent refused the legacy durable lane on every request
+ * of the run and no peer ran it. The catalog delivers the VM on its own. The
+ * run holds no evidence about the VM either way, and nothing marks the plane
+ * verified from it.
+ */
+export interface CatchupPlanesNotAttempted {
+  readonly durable?: 'catalog-owned';
+}
+
+/**
+ * Ask the agent for its canonical durable-lane decision. The compatibility
+ * fallback below is only for an older agent that does not expose this method.
+ */
+export async function legacyDurableSyncAllowed(agent: any, contextGraphId: string): Promise<boolean> {
+  if (typeof agent.canUseLegacyDurableSyncForContextGraphV1 === 'function') {
+    return agent.canUseLegacyDurableSyncForContextGraphV1(contextGraphId);
+  }
+  if (typeof agent.resolveRfc64CatalogReceiverAuthorityV1 !== 'function'
+    || agent.resolveRfc64CatalogReceiverAuthorityV1(contextGraphId).legacySyncAllowed) return true;
+  // An approved private member can use the legacy member lane for root SWM
+  // while RFC-64 has no private receiver authority. Its finalized VM must be
+  // allowed through the same member proof; otherwise catch-up permanently
+  // leaves the durable plane unverified even when the curator can serve it.
+  return typeof agent.rfc64PrivateRootSwmOnLegacyLaneV1 === 'function'
+    && await agent.rfc64PrivateRootSwmOnLegacyLaneV1(contextGraphId) === true;
+}
+
+/**
+ * Whether the graph's VM belongs to its RFC-64 catalog receiver on this node
+ * now: the agent refuses the legacy durable lane for it, and catalog authority
+ * governs its transport (`isRfc64CatalogTransportAuthorityActiveV1`). The lane
+ * is also refused while that authority is still resolving, blocked or
+ * inactive, and then nothing delivers the VM; that is not this.
+ */
+export async function catalogOwnsDurablePlane(agent: any, contextGraphId: string): Promise<boolean> {
+  return typeof agent.isRfc64CatalogTransportAuthorityActiveV1 === 'function'
+    && agent.isRfc64CatalogTransportAuthorityActiveV1(contextGraphId) === true
+    && !(await legacyDurableSyncAllowed(agent, contextGraphId));
+}
+
+/** A peer's durable result as it crosses the Worker RPC. */
+interface DurableResultAnswer {
+  readonly verifiedPrivateOnlyResponses?: number;
+}
+
+/** The host's refusal of a durable request (`isCatchupPlaneNotAttempted`). */
+function isRefusal(answer: CatchupPlaneNotAttempted | DurableResultAnswer): answer is CatchupPlaneNotAttempted {
+  return (answer as { kind?: unknown }).kind === 'catchup-plane-not-attempted';
+}
+
+/**
+ * The host's answers to one run's durable requests. The run reports its VM
+ * plane as the catalog's only when no peer ran the plane (a failed attempt
+ * ran it), the host refused its durable requests as catalog-authoritative,
+ * and the host confirms ownership once the walk is over.
+ */
+export class CatchupDurableRequests {
+  #refusedAsCatalogAuthoritative = 0;
+
+  #attempted = 0;
+
+  /**
+   * Count one answer. A refusal is returned as it came; a peer's result gets
+   * its `verifiedPrivateOnlyResponses` as a number, so accumulation never has
+   * to guard it.
+   */
+  record<R extends DurableResultAnswer>(
+    answer: R | CatchupPlaneNotAttempted,
+  ): (R & { verifiedPrivateOnlyResponses: number }) | CatchupPlaneNotAttempted {
+    if (isRefusal(answer)) {
+      if (answer.reason === 'catalog-authoritative') this.#refusedAsCatalogAuthoritative += 1;
+      return answer;
+    }
+    this.#attempted += 1;
+    return { ...answer, verifiedPrivateOnlyResponses: answer.verifiedPrivateOnlyResponses ?? 0 };
+  }
+
+  /**
+   * The run's `planesNotAttempted`, as properties to spread into its result.
+   * `catalogOwns` is asked once, after the walk, and only for such a run: on
+   * a first subscribe the refusal can come before the graph's RFC-64
+   * authority is in place. A host that cannot answer leaves the plane
+   * required.
+   */
+  async report(
+    catalogOwns: () => Promise<unknown>,
+  ): Promise<{ planesNotAttempted?: CatchupPlanesNotAttempted }> {
+    if (this.#refusedAsCatalogAuthoritative === 0 || this.#attempted > 0) return {};
+    const owned = await catalogOwns().then((answer) => answer === true, () => false);
+    return owned ? { planesNotAttempted: { durable: 'catalog-owned' } } : {};
+  }
+}
