@@ -1001,6 +1001,120 @@ DKG_JOIN_REQUEST_REJECT_SCHEMA = {
     },
 }
 
+# Marketplace tools: thin over the node's /api/marketplace/agent routes, which
+# hold every request to what the node operator allows (whether agents may buy,
+# how much they may spend per epoch, the access key calls are charged to). The
+# same tools, by name and meaning, as the MCP server's and OpenClaw's.
+
+MARKETPLACE_SERVICE_DESCRIPTION = (
+    "The service: its id (0x and 64 hex digits) or its model's URN, as "
+    "dkg_marketplace_services lists it."
+)
+
+DKG_MARKETPLACE_SERVICES_SCHEMA = {
+    "name": "dkg_marketplace_services",
+    "description": (
+        "Find services on the DKG marketplace that this node can buy: each one's model, "
+        "its class (inference: a model to call; query: a knowledge query), its price per "
+        "token and its sellers, and what this node already holds of it: funded this "
+        "epoch and what is left, funded for the next epoch, in the standing plan. "
+        "Reading costs nothing."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "match": {"type": "string", "description": "Words of a model's name or a service id to look for; every service on offer when left out."},
+        },
+        "required": [],
+    },
+}
+
+DKG_MARKETPLACE_BUY_SCHEMA = {
+    "name": "dkg_marketplace_buy",
+    "description": (
+        "Buy a marketplace service for this node, for one epoch: the next epoch unless "
+        "the user asked for the running one. Two calls of this tool: (1) without "
+        "quote_id, the node returns a quote and pays nothing; show the user its notice "
+        "as it is (the cost, the epoch, and that the money goes to that epoch's service "
+        "pool and is not refunded) and ask for a yes. (2) Only after the user's yes, "
+        "call it again with the same service, value_trac and epoch, and the quote's "
+        "quote_id: the node pays once; a repeat with that quote_id gets the first answer "
+        "and never pays twice. Never set user_asked_for_running_epoch unless the user "
+        "asked in this conversation to pay for the running epoch. The node operator "
+        "decides whether agents may buy and caps what they spend per epoch; a refusal "
+        "says what would change it. This never changes the node's standing plan."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "service": {"type": "string", "description": MARKETPLACE_SERVICE_DESCRIPTION},
+            "value_trac": {"type": "string", "description": "The budget to buy for the epoch, in TRAC, such as \"5\" or \"2.5\": the amount the user agreed to."},
+            "epoch": {"type": ["string", "integer"], "description": "The one epoch to buy: \"next\" (the default), \"current\" for the epoch running now, or an epoch number."},
+            "user_asked_for_running_epoch": {"type": "boolean", "description": "True only when the user asked, in this conversation, to pay for the epoch running now."},
+            "quote_id": {"type": "string", "description": "The id of the quote the user said yes to. Without it, the tool only quotes, and pays nothing."},
+        },
+        "required": ["service", "value_trac"],
+    },
+}
+
+DKG_MARKETPLACE_CALL_SCHEMA = {
+    "name": "dkg_marketplace_call",
+    "description": (
+        "Call a model service on the DKG marketplace through this node: a chat "
+        "completion, paid from this node's budget for the service in the running epoch. "
+        "The node calls with its own access key; you never handle one. Buy the service "
+        "first (dkg_marketplace_buy) when the running epoch has no budget for it. "
+        "Returns the model's answer, what the call cost, and what the budget has left."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "service": {"type": "string", "description": MARKETPLACE_SERVICE_DESCRIPTION},
+            "prompt": {"type": "string", "description": "The question for the model, sent as a user message."},
+            "messages": {
+                "type": "array",
+                "description": "The conversation for the model, as chat messages { role, content }, in place of or before prompt.",
+                "items": {
+                    "type": "object",
+                    "properties": {"role": {"type": "string"}, "content": {"type": "string"}},
+                    "required": ["role", "content"],
+                },
+            },
+            "system": {"type": "string", "description": "A system message to put first."},
+            "max_tokens": {"type": "integer", "description": "The most tokens the answer may take, 512 by default."},
+        },
+        "required": ["service"],
+    },
+}
+
+DKG_MARKETPLACE_BUDGET_SCHEMA = {
+    "name": "dkg_marketplace_budget",
+    "description": (
+        "Show what this node's marketplace budgets have used and have left: for the "
+        "running epoch, and the next one when it is funded, each service's budget, what "
+        "it used, what calls in flight hold, what is left, and where calls stop; what "
+        "agents may still spend on purchases; and what the access key for calls through "
+        "the node has left. Reading costs nothing."
+    ),
+    "parameters": {"type": "object", "properties": {}, "required": []},
+}
+
+MARKETPLACE_SCHEMAS = [
+    DKG_MARKETPLACE_SERVICES_SCHEMA,
+    DKG_MARKETPLACE_BUY_SCHEMA,
+    DKG_MARKETPLACE_CALL_SCHEMA,
+    DKG_MARKETPLACE_BUDGET_SCHEMA,
+]
+
+# What the gateway's refusal of a call means for the agent.
+_MARKETPLACE_CALL_HINTS = {
+    "no_subscription": "No budget funds this service in the running epoch; buy it first (dkg_marketplace_buy), or check dkg_marketplace_budget.",
+    "soft_ceiling": "This epoch's budget for the service is used up; buy more, or wait for the next epoch.",
+    "key_budget": "The access key the node charges calls to has spent its budget; the node operator can name a new key in marketplace.agents.callKey.",
+    "epoch_ending": "The epoch is ending; calls resume when the next one starts.",
+    "no_seller": "No seller serves this service now; try again later.",
+}
+
 
 # ---------------------------------------------------------------------------
 # Provider
@@ -1109,7 +1223,8 @@ class DKGMemoryProvider(MemoryProvider):
                 "memory_search or dkg_query to search, and the dkg_knowledge_asset_* "
                 "lifecycle (create -> write -> finalize -> share) to share named knowledge "
                 "assets with the team. Verifiable Memory publish and context-graph "
-                "collaboration tools are available."
+                "collaboration tools are available, and dkg_marketplace_* finds, buys "
+                "and calls marketplace services."
             )
 
         memory_facts = [f for f in facts if f.get("target") == "memory"]
@@ -1176,6 +1291,12 @@ class DKGMemoryProvider(MemoryProvider):
             "  dkg_read_messages — Read messages from other agents\n"
             "  dkg_invoke_skill — Call a remote agent's skill\n"
             "\n"
+            "MARKETPLACE:\n"
+            "  dkg_marketplace_services — Find services to buy: models, prices, sellers, and what this node holds\n"
+            "  dkg_marketplace_buy — Buy a service for one epoch: quote first, show the user its notice, buy only with their yes\n"
+            "  dkg_marketplace_call — Call a model service this node has bought, through the node\n"
+            "  dkg_marketplace_budget — What the budgets used and have left\n"
+            "\n"
             "PROJECT MANAGEMENT:\n"
             "  dkg_list_context_graphs — List caller-created/joined projects by default; pass scope='all' for every known graph\n"
             "  dkg_context_graph_create — Create a new project/knowledge space\n"
@@ -1231,6 +1352,7 @@ class DKGMemoryProvider(MemoryProvider):
             DKG_ASSERTION_HISTORY_SCHEMA,
             DKG_SUB_GRAPH_CREATE_SCHEMA,
             DKG_SUB_GRAPH_LIST_SCHEMA,
+            *MARKETPLACE_SCHEMAS,
         ]
         if self._direct_publish_allowed():
             publish_index = schemas.index(DKG_STATUS_SCHEMA)
@@ -1284,6 +1406,10 @@ class DKGMemoryProvider(MemoryProvider):
             "dkg_knowledge_asset_history": self._handle_assertion_history,
             "dkg_sub_graph_create": self._handle_sub_graph_create,
             "dkg_sub_graph_list": self._handle_sub_graph_list,
+            "dkg_marketplace_services": self._handle_marketplace_services,
+            "dkg_marketplace_buy": self._handle_marketplace_buy,
+            "dkg_marketplace_call": self._handle_marketplace_call,
+            "dkg_marketplace_budget": self._handle_marketplace_budget,
         }
         handler = handlers.get(tool_name)
         if handler:
@@ -2289,6 +2415,87 @@ class DKGMemoryProvider(MemoryProvider):
             return tool_error("context_graph_id is required.")
         return json.dumps(self._client.list_sub_graphs(cg))
 
+    # -- Handlers: marketplace ---------------------------------------------------
+
+    def _marketplace_answer(self, method: str, route: str, data: Optional[Dict[str, Any]] = None) -> str:
+        """Ask the node's agent routes: its answer, or its refusal as the node says it."""
+        if self._offline:
+            return tool_error("DKG daemon is offline.")
+        answer = self._client.marketplace_agent(method, route, data)
+        if answer.get("success") is False:
+            return tool_error(_marketplace_refusal(answer))
+        return json.dumps(answer)
+
+    def _handle_marketplace_services(self, args: Dict[str, Any]) -> str:
+        match = _first_text(args, "match")
+        return self._marketplace_answer("GET", f"/services?match={urllib.parse.quote(match)}" if match else "/services")
+
+    def _handle_marketplace_buy(self, args: Dict[str, Any]) -> str:
+        if self._offline:
+            return tool_error("DKG daemon is offline.")
+        service = _first_text(args, "service")
+        value = args.get("value_trac")
+        value_trac = str(value).strip() if isinstance(value, (str, int, float)) and not isinstance(value, bool) else ""
+        if not service or not value_trac:
+            return tool_error("service and value_trac are required.")
+        body: Dict[str, Any] = {
+            "service": service,
+            "valueTrac": value_trac,
+            "epoch": args.get("epoch") if args.get("epoch") not in (None, "") else "next",
+            "userAskedForRunningEpoch": args.get("user_asked_for_running_epoch") is True,
+        }
+        quote_id = _first_text(args, "quote_id")
+        if quote_id:
+            return self._marketplace_answer("POST", "/purchases", {**body, "quoteId": quote_id})
+        answer = self._client.marketplace_agent("POST", "/purchases/preview", body)
+        if answer.get("success") is False:
+            return tool_error(_marketplace_refusal(answer))
+        refusal = answer.get("refusal")
+        next_step = (
+            f"The node would refuse this purchase now: {refusal.get('code')}: {refusal.get('detail')}"
+            if isinstance(refusal, dict)
+            else "Nothing is paid yet. Show the user the notice and ask for a yes; with it, call dkg_marketplace_buy "
+            f"again with the same service, value_trac and epoch, and quote_id \"{answer.get('quoteId')}\"."
+        )
+        return json.dumps({**answer, "next_step": next_step})
+
+    def _handle_marketplace_call(self, args: Dict[str, Any]) -> str:
+        if self._offline:
+            return tool_error("DKG daemon is offline.")
+        service = _first_text(args, "service")
+        if not service:
+            return tool_error("service is required.")
+        messages: List[Dict[str, str]] = []
+        system = _first_text(args, "system")
+        if system:
+            messages.append({"role": "system", "content": system})
+        for message in args.get("messages") or []:
+            if isinstance(message, dict) and isinstance(message.get("role"), str) and isinstance(message.get("content"), str):
+                messages.append({"role": message["role"], "content": message["content"]})
+        prompt = _first_text(args, "prompt")
+        if prompt:
+            messages.append({"role": "user", "content": prompt})
+        if not any(m["role"] == "user" for m in messages):
+            return tool_error("give the model a prompt, or messages with a user message.")
+        body: Dict[str, Any] = {"model": service, "messages": messages}
+        max_tokens = args.get("max_tokens")
+        if isinstance(max_tokens, int) and not isinstance(max_tokens, bool) and max_tokens > 0:
+            body["max_tokens"] = max_tokens
+        answer = self._client.marketplace_agent("POST", "/chat", body)
+        if answer.get("success") is False:
+            return tool_error(_marketplace_refusal(answer))
+        choices = answer.get("choices") or [{}]
+        message = (choices[0] or {}).get("message") or {}
+        return json.dumps({
+            "answer": message.get("content"),
+            **({"tool_calls": message["tool_calls"]} if message.get("tool_calls") else {}),
+            "usage": answer.get("usage"),
+            "marketplace": answer.get("marketplace"),
+        })
+
+    def _handle_marketplace_budget(self, args: Dict[str, Any]) -> str:
+        return self._marketplace_answer("GET", "")
+
     # -- Internal: backlog import ----------------------------------------------
 
     def _backlog_import_if_needed(self, hermes_home: str) -> None:
@@ -2552,6 +2759,21 @@ def _client_result_failed(result: Any) -> bool:
     if not isinstance(result, dict):
         return False
     return result.get("success") is False or result.get("ok") is False or bool(result.get("error"))
+
+
+def _marketplace_refusal(answer: Dict[str, Any]) -> str:
+    """The node's refusal as the node says it: its code and the sentence that says
+    what would change it, with the new quote when it carries one; or the gateway's
+    refusal of a call, with a hint."""
+    error = answer.get("error")
+    if isinstance(error, dict):
+        code = error.get("code")
+        hint = _MARKETPLACE_CALL_HINTS.get(str(code))
+        return f"{code}: {error.get('message')}" + (f". {hint}" if hint else "")
+    code = answer.get("code")
+    text = f"{code}: {error}" if code else str(error or f"the node answered {answer.get('status')}")
+    quote = answer.get("quote")
+    return text + (f"\nThe quote as it stands now: {json.dumps(quote)}" if isinstance(quote, dict) else "")
 
 
 def _first_text(args: Dict[str, Any], *keys: str) -> str:
