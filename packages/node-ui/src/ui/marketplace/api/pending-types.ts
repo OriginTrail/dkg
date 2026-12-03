@@ -439,7 +439,3 @@ export interface CallRunAnswer {
   output: unknown;
   marketplace: import('./types.js').Served & { route?: RouteStep[] };
 }
-
-/** An agent this node can write a key into: a local integration. */
-export interface KeyAgent { id: string; name: string }
-export interface AgentsAnswer { agents: KeyAgent[] }

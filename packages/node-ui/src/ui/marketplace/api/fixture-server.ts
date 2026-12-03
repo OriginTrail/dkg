@@ -6,6 +6,7 @@
 // request is passed on: nothing here reaches a node, a chain or the network.
 import { FIXTURE_SCENARIOS } from './fixtures.js';
 import { isFixtureScenario, type FixtureNode } from './fixture-node.js';
+import { LOCAL_INTEGRATIONS } from './fixture-overlays.js';
 
 /** The parts of Node's request and response this uses. */
 export interface ServerRequest {
@@ -57,7 +58,7 @@ function shellAnswer(path: string, node: FixtureNode): unknown {
   if (path === '/api/agent/identity') {
     return { agentAddress: '0xa0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0', agentDid: 'did:dkg:agent:0xa0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0', name: 'Fixture agent', peerId: 'fixture-node', nodeIdentityId: edge ? undefined : '12' };
   }
-  if (path === '/api/local-agent-integrations') return { integrations: [] };
+  if (path === '/api/local-agent-integrations') return { integrations: LOCAL_INTEGRATIONS };
   return SHELL_EMPTY;
 }
 

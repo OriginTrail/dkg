@@ -1,12 +1,11 @@
-// Making a key: for an agent, which the node writes into that agent's
-// settings (its secret is never shown), or for an app or script, whose secret
-// is shown once. A key's budget can renew with the plan, each epoch the plan
-// pays for, so an agent is not refused in an epoch that is paid.
+// Making a key, for an agent or for an app or script: its secret is shown
+// once, to paste into the agent's or the app's settings. A key's budget can
+// renew with the plan, each epoch the plan pays for, so an agent is not
+// refused in an epoch that is paid.
 import React, { useState } from 'react';
 import { copy } from '../../copy.generated.js';
 import { marketplaceApi } from '../../api/client.js';
-import type { Fx, KeyRequest, MadeKey } from '../../api/types.js';
-import type { KeyAgent } from '../../api/pending-types.js';
+import type { Fx, KeyAgent, KeyRequest, MadeKey } from '../../api/types.js';
 import { usdOf, weiOfTrac } from '../../amounts.js';
 import { ErrorCard } from '../../shared.js';
 

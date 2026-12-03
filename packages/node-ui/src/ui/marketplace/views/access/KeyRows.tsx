@@ -6,8 +6,7 @@
 import React from 'react';
 import { Badge } from '../../../components/ds/Badge.js';
 import { copy } from '../../copy.generated.js';
-import type { Key, Plan } from '../../api/types.js';
-import type { KeyAgent } from '../../api/pending-types.js';
+import type { Key, KeyAgent, Plan } from '../../api/types.js';
 import { fmtTrac, pctOf } from '../../amounts.js';
 import { ErrorCard, relAt } from '../../shared.js';
 import { ItemRow, type Tone } from '../../parts/Item.js';
@@ -90,7 +89,7 @@ export function AppKeyRow({ k, mix, busy, revokeErr, onRevoke, onMake }: KeyRowP
   );
 }
 
-/** An agent: the key the node wrote into its settings, or none yet, and whether that key's budget renews with the plan. */
+/** An agent: its key, or none yet, and whether that key's budget renews with the plan. */
 export function AgentRow({ agent, k, mix, plan, epoch, busy, revokeErr, onRevoke, onMake, onRenew, renewErr }: Omit<KeyRowProps, 'k'> & {
   agent: KeyAgent;
   k: Key | null;
@@ -139,7 +138,6 @@ export function AgentRow({ agent, k, mix, plan, epoch, busy, revokeErr, onRevoke
           </>
         )}>
         <KeyLines k={k} mix={mix} />
-        <div className="mkt-muted mkt-xs" data-copy="access.agent.written">{copy('access.agent.written', { agent: agent.name })}</div>
         {revokeErr?.keyId === k.keyId ? <ErrorCard err={revokeErr.err} onRetry={() => onRevoke(k.keyId)}><span className="mkt-muted mkt-xs" data-copy="access.error.revoke">{copy('access.error.revoke')}</span></ErrorCard> : null}
         {renewErr?.keyId === k.keyId ? <ErrorCard err={renewErr.err} onRetry={() => onRenew(k.keyId)} /> : null}
       </ItemRow>

@@ -1,16 +1,16 @@
 // Access: the keys that let agents and apps call the services in the plan.
-// One key per agent, written by the node into that agent's settings, with a
-// budget that renews with the plan; each agent's row says whether its key
-// will last as long as the plan, and fixes it when it will not. Then the keys
-// for apps and scripts, whose secret is shown once. Every row has its status,
-// why, and the action that changes it; revoking says what it stops first.
-// Keys are the node admin's alone.
+// One key per agent (the node's local agent integrations), with a budget that
+// renews with the plan; each agent's row says whether its key will last as
+// long as the plan, and fixes it when it will not. Then the keys for apps and
+// scripts. A new key's secret is shown once, to paste into the agent's or the
+// app's settings: the node does not write it into an agent yet. Every row has
+// its status, why, and the action that changes it; revoking says what it
+// stops first. Keys are the node admin's alone.
 import React, { useMemo, useState } from 'react';
 import { copy } from '../copy.generated.js';
-import { isMarketplaceAbsent, isMarketplaceOff, marketplaceApi, needsNodeAdmin } from '../api/client.js';
+import { isMarketplaceAbsent, isMarketplaceOff, localAgents, marketplaceApi, needsNodeAdmin } from '../api/client.js';
 import { pendingApi } from '../api/pending-client.js';
-import type { Key, MadeKey } from '../api/types.js';
-import type { KeyAgent } from '../api/pending-types.js';
+import type { Key, KeyAgent, MadeKey } from '../api/types.js';
 import { pctOf } from '../amounts.js';
 import { AdminCard, ErrorCard, MarketplacePage, OffCard, useLoad } from '../shared.js';
 import { KeyOnce } from '../purchase/KeyStep.js';
@@ -24,9 +24,8 @@ export function AccessView(): React.ReactElement {
   const subs = useLoad(() => marketplaceApi.subscriptions());
   const activity = useLoad(() => marketplaceApi.activity());
   const plan = useLoad(() => marketplaceApi.plan());
-  const agents = useLoad(() => pendingApi.agents());
-  const [made, setMade] = useState<MadeKey | null>(null);
-  const [written, setWritten] = useState<KeyAgent | null>(null);
+  const agents = useLoad(() => localAgents());
+  const [made, setMade] = useState<{ key: MadeKey; agent: KeyAgent | null } | null>(null);
   const [revokeErr, setRevokeErr] = useState<{ keyId: string; err: unknown } | null>(null);
   const [renewErr, setRenewErr] = useState<{ keyId: string; err: unknown } | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -62,7 +61,7 @@ export function AccessView(): React.ReactElement {
   };
   const onMade = (k: MadeKey, agent: KeyAgent | null) => {
     setForm(null);
-    if (agent) { setWritten(agent); setMade(null); } else { setMade(k); setWritten(null); }
+    setMade({ key: k, agent });
     keys.reload();
   };
 
@@ -78,7 +77,8 @@ export function AccessView(): React.ReactElement {
   }
   if (!keys.data) return <MarketplacePage page="access" state="loading" clock="clock.note.access"><div className="ds-card mkt-card mkt-muted" data-copy="state.loading">{copy('state.loading')}</div></MarketplacePage>;
 
-  const agentList = agents.data?.agents ?? [];
+  // An older node, or one whose list cannot be read, shows no agents: every key is listed as an app's.
+  const agentList = agents.data ?? [];
   const agentIds = new Set(agentList.map((a) => a.id));
   // An agent's key is its newest one that is not revoked, or its newest one.
   const keyOf = (a: KeyAgent): Key | null => {
@@ -95,10 +95,7 @@ export function AccessView(): React.ReactElement {
         <MintForm agents={agentList} funded={funded} label={label} fx={cat.data?.fx ?? null} agentId={form.agentId}
           onMade={onMade} onCancel={() => setForm(null)} />
       )}
-      {made && <KeyOnce made={made} onDone={() => setMade(null)} />}
-      {written && (
-        <div className="mkt-yours" role="status" data-testid="mkt-key-written" data-copy="access.written">{copy('access.written', { agent: written.name })}</div>
-      )}
+      {made && <KeyOnce made={made.key} agent={made.agent} onDone={() => setMade(null)} />}
 
       {agentList.length > 0 && (
         <div className="ds-card mkt-card" data-testid="mkt-agent-keys">

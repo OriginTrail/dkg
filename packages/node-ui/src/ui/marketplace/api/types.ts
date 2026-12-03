@@ -319,8 +319,8 @@ export interface Key {
   expiresAt: number | null;
   revoked: boolean;
   lastUsedAt: number | null;
-  /** Not in the node's answer yet (pending-routes.ts): the agent the node wrote it into, and whether its budget renews with the plan. */
-  agent?: { id: string; name: string } | null;
+  /** Not in the node's answer yet (pending-routes.ts): the agent it is for, and whether its budget renews with the plan. */
+  agent?: KeyAgent | null;
   renewsWithPlan?: boolean;
 }
 
@@ -509,8 +509,14 @@ export interface PlanRequest { services: ServiceRequest[]; source: SourceRequest
 
 export interface KeyRequest {
   label: string; budget: string; services?: string[] | null; rps?: number; expiresAt?: number | null;
-  /** Not taken by the node yet (pending-routes.ts): write the key into this agent's settings, and renew its budget with the plan. */
+  /**
+   * Not taken by the node yet (pending-routes.ts): the agent the key is for, and whether its budget renews with the
+   * plan. The secret is answered either way, to paste into the agent's settings.
+   */
   agentId?: string; renewsWithPlan?: boolean;
 }
+
+/** An agent a key can be made for: one of the node's local agent integrations (`GET /api/local-agent-integrations`). */
+export interface KeyAgent { id: string; name: string }
 
 export interface BuyerLimits { maxCostPerEpoch: string; expiresAt: number }

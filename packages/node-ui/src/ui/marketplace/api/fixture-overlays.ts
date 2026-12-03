@@ -2,7 +2,8 @@
 // knowledge services (a saved query and a program) in the catalog, sellers'
 // names and fees, a knowledge budget in the click-through's running epoch,
 // top-ups and "add it now" that stay, calls to knowledge services through the
-// gateway with why each seller was picked, and keys written into an agent.
+// gateway with why each seller was picked, keys made for an agent, and the
+// node's local agent integrations those agents are.
 import { FIXTURE_IDS, FIXTURE_SECRET, amount, fundedScenario, tracWei, txHash, type FixtureScenario, type FixtureWorld } from './fixtures.js';
 import type { Budget, CatalogAnswer, ChatCompletion, Key, Offer, Plan, Service, ServiceDetail, Storefront, Subscription } from './types.js';
 import type { CallFacts, CallRunAnswer, RouteStep, SellersAnswer, Statement } from './pending-types.js';
@@ -196,7 +197,7 @@ export function runCall(world: FixtureWorld, scenario: FixtureScenario, budgets:
 /** The keys as the node holds them: the sample's with their changes, and those made with an agent. */
 export function keysWith(keys: Key[], memory: CallMemory): Key[] {
   const sample = keys.map((k) => ({
-    ...k, agent: k.label === 'my-agent' ? { id: 'openclaw', name: 'Fixture agent' } : null,
+    ...k, agent: k.label === 'my-agent' ? { id: 'openclaw', name: 'OpenClaw' } : null,
     // The agent's key was made during onboarding for one epoch's budget: it does not renew with the plan until changed.
     renewsWithPlan: memory.renew.get(k.keyId) ?? false,
     revoked: k.revoked || memory.revoked.has(k.keyId),
@@ -206,17 +207,23 @@ export function keysWith(keys: Key[], memory: CallMemory): Key[] {
 
 let keyN = 0;
 
-/** A key made with an agent named: written into its settings, so its secret is not answered. */
-export function keyFor(body: Record<string, unknown>): Key & { secret?: string } {
+/** A key made with an agent or a renewal named: its secret is answered as for any key, to paste into the agent's settings. */
+export function keyFor(body: Record<string, unknown>): Key & { secret: string } {
   keyN += 1;
   const keyId = `dkgmk_${(0xa0 + keyN).toString(16)}${'0'.repeat(14)}`.slice(0, 22);
   return {
     keyId, label: String(body.label ?? 'key'), budget: String(body.budget ?? '0'), spent: '0', reserved: '0',
     services: (body.services as string[] | null | undefined) ?? null, rps: Number(body.rps ?? 5), expiresAt: (body.expiresAt as number | null | undefined) ?? null,
-    revoked: false, lastUsedAt: null, agent: AGENTS.find((a) => a.id === body.agentId) ?? null, renewsWithPlan: body.renewsWithPlan === true,
-    ...(body.agentId ? {} : { secret: FIXTURE_SECRET }),
+    revoked: false, lastUsedAt: null, renewsWithPlan: body.renewsWithPlan === true, secret: FIXTURE_SECRET,
+    agent: LOCAL_INTEGRATIONS.filter((i) => i.id === body.agentId).map((i) => ({ id: i.id, name: i.name }))[0] ?? null,
   };
 }
 
-/** The agents this node can write a key into. */
-export const AGENTS = [{ id: 'openclaw', name: 'Fixture agent' }, { id: 'research', name: 'Research agent' }];
+/**
+ * The node's local agent integrations, as `GET /api/local-agent-integrations` lists them: two agents set up on this
+ * node, which a key can be made for. Neither offers chat here, so the shell reads nothing more of them.
+ */
+export const LOCAL_INTEGRATIONS = [
+  { id: 'openclaw', name: 'OpenClaw', description: 'Connect a local OpenClaw agent through the DKG node.', enabled: true, capabilities: { localChat: false, connectFromUi: false }, runtime: { status: 'configured' } },
+  { id: 'hermes', name: 'Hermes', description: 'Connect a local Hermes agent through the DKG node.', enabled: true, capabilities: { localChat: false, connectFromUi: false }, runtime: { status: 'configured' } },
+];

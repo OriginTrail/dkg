@@ -6,6 +6,7 @@
 import { FIXTURE_SCENARIOS, fixtureAnswer, type FixtureAnswer, type FixtureRequest, type FixtureScenario } from './fixtures.js';
 import { pendingAnswer, type FixtureMemory, freshMemory } from './fixture-pending.js';
 import { sampleWalletSend } from './fixture-buyer.js';
+import { LOCAL_INTEGRATIONS } from './fixture-overlays.js';
 import type { SampleWalletSend } from './pending-types.js';
 
 export interface FixtureWrite { method: string; path: string; body: unknown }
@@ -57,6 +58,10 @@ export function fixtureNodeFetch(node: FixtureNode, nowMs?: number): typeof fetc
     const headers: Record<string, string> = {};
     new Headers(init?.headers).forEach((v, k) => { headers[k] = v; });
     const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+    // The node's local agent integrations, as the dev server answers them.
+    if (new URL(url, 'http://fixture.localhost').pathname === '/api/local-agent-integrations') {
+      return new Response(JSON.stringify({ integrations: LOCAL_INTEGRATIONS }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
     // The sample browser wallet's transactions, as the dev server's /api/__fixture takes them.
     if (new URL(url, 'http://fixture.localhost').pathname === '/api/__fixture' && body?.walletSend) {
       return new Response(JSON.stringify({ walletSend: node.walletSend(body.walletSend as SampleWalletSend) }), { status: 200, headers: { 'Content-Type': 'application/json' } });

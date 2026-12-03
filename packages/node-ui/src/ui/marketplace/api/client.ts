@@ -8,7 +8,7 @@ import { SIMULATED_ONLY, onFixtureNode, onlyReads } from './fixture-mode.js';
 import type {
   AccountsAnswer, ActivityAnswer, BuyerLimits, CatalogAnswer, ChatCompletion, Consent, Contracts, FundedAnswer,
   Funding, FundingRequest, GatewayModels, GatewayRefusalBody, Key, KeyRequest, KeysAnswer, LandNowAnswer, MadeKey,
-  NextPriceRequest, Offering, Plan, PlanRequest, Preview, ReconciliationAnswer, SellerStatus, ServiceDetail, ServiceRequest,
+  KeyAgent, NextPriceRequest, Offering, Plan, PlanRequest, Preview, ReconciliationAnswer, SellerStatus, ServiceDetail, ServiceRequest,
   Storefront, SubscriptionsAnswer, TopUpAnswer, TopUpRequest, Tx,
 } from './types.js';
 import type { CallRunAnswer, CallRunRequest } from './pending-types.js';
@@ -193,6 +193,24 @@ export const marketplaceApi = {
   /** The next epoch's price; `standing` keeps it for every epoch after that too. A node that predates it ignores `standing`. */
   setNextPrice: (serviceId: string, request: NextPriceRequest) => call<Offering>('PUT', `/seller/offerings/${serviceId}/price`, request),
 };
+
+/** A local agent integration as `GET /api/local-agent-integrations` lists it: the fields read here. */
+interface LocalIntegration { id: string; name: string; enabled?: boolean }
+
+/** The integration of the node's own local model chat, which calls no gateway, so takes no key. */
+const OWN_CHAT = 'local-llm';
+
+/** The agents a key can be made for: the node's local agent integrations that are set up, but its own local model chat. */
+export async function localAgents(): Promise<KeyAgent[]> {
+  let res: Response;
+  try {
+    res = await fetch('/api/local-agent-integrations', { headers: { ...authHeaders() } });
+  } catch (err) {
+    throw offline(err);
+  }
+  const body = await answerOf<{ integrations?: LocalIntegration[] }>(res);
+  return (body.integrations ?? []).filter((i) => i.enabled === true && i.id !== OWN_CHAT).map((i) => ({ id: i.id, name: i.name }));
+}
 
 export interface ChatRequest {
   model: string; messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>; max_tokens?: number;

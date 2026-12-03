@@ -110,13 +110,9 @@ export const PENDING_ROUTES = {
     method: 'GET', path: '/sellers', pages: 'Browse',
     does: 'The sellers in the catalog this epoch, each with its own name, whether it is answering, how many services it sells, its stake, its operator fee and what it landed in the last ended epoch. The catalog and service answers also carry, per service, its unit (token or call), whether it takes tool calls, and for a call service the definition its offers carry; a seller\'s answer carries its name and operator fee. Needs the catalog to list call services\' offers, as the gateway does.',
   },
-  agents: {
-    method: 'GET', path: '/agents', pages: 'Access',
-    does: 'The agents this node can write a key into: its local integrations. POST /keys then takes agentId and renewsWithPlan: it writes the key into that agent\'s settings instead of answering its secret, and with renewsWithPlan its budget is per epoch and starts again each epoch the plan pays for. GET /keys answers each key\'s agent and renewsWithPlan; PUT /keys/:keyId changes renewsWithPlan.',
-  },
   keyRenew: {
     method: 'PUT', path: '/keys/:keyId', pages: 'Access',
-    does: 'Changes whether a key\'s budget renews with the plan, each epoch the plan pays for.',
+    does: 'Changes whether a key\'s budget renews with the plan, each epoch the plan pays for. POST /keys also takes agentId, the local agent integration a key is for, and renewsWithPlan, which makes its budget per epoch, starting again each epoch the plan pays for; GET /keys answers both. The secret is answered as for any key, to paste into the agent\'s settings.',
   },
   callsRun: {
     method: 'POST', path: '/v1/calls/run', pages: 'Browse › Playground',

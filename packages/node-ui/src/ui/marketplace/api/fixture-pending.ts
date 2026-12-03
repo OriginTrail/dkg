@@ -8,7 +8,7 @@ import {
   type FixtureAnswer, type FixtureRequest, type FixtureScenario, type FixtureWorld,
 } from './fixtures.js';
 import {
-  AGENTS, callDetail, catalogWith, chatWithRoute, freshCallMemory, keyFor, keysWith, planWithKnowledge, runCall, sellers, statementWithKnowledge, storefrontWith, withKnowledge, type CallMemory,
+  callDetail, catalogWith, chatWithRoute, freshCallMemory, keyFor, keysWith, planWithKnowledge, runCall, sellers, statementWithKnowledge, storefrontWith, withKnowledge, type CallMemory,
 } from './fixture-overlays.js';
 import {
   accountsAnswerWith, accountsWith, askGrant, freshBuyerMemory, fundingWith, giveGrant, prepareWalletGrant, statements, walletAccounts, walletAccountsAdded, type BuyerMemory,
@@ -343,7 +343,6 @@ const HANDLERS: Record<PendingRouteId, Handler> = {
     const base = fixtureAnswer(c.scenario, { method: 'GET', url: '/api/marketplace/catalog' }, c.nowMs);
     return base?.status === 200 ? ok(sellers(c.world, catalogWith(base.body as CatalogAnswer, c.world, coveredOf(c)))) : base!;
   },
-  agents: () => ok({ agents: AGENTS }),
   keyRenew: (c) => {
     const id = c.params.keyId ?? '';
     const base = fixtureAnswer(c.scenario, { method: 'GET', url: '/api/marketplace/keys' }, c.nowMs);
@@ -412,7 +411,9 @@ function callOverlay(c: Pick<Ctx, 'scenario' | 'memory' | 'world' | 'nowMs'>, re
   }
   if (route === '/keys' && method === 'POST' && scenario !== 'viewer' && (body.agentId !== undefined || body.renewsWithPlan !== undefined)) {
     const made = keyFor(body);
-    memory.calls.keys.unshift(made);
+    // The node keeps a key without its secret: only this answer carries it.
+    const { secret: _secret, ...kept } = made;
+    memory.calls.keys.unshift(kept);
     return ok(made);
   }
   const revoke = /^\/keys\/([^/]+)\/revoke$/.exec(route);
