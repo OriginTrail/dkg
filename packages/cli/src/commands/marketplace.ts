@@ -38,6 +38,15 @@ async function jsonFile(file: string): Promise<unknown> {
 
 const id = (value: string) => encodeURIComponent(value);
 
+/** A request with the backend's key from this shell's environment variable `name`, when one is named, as its setup's `backendKey`. */
+function withBackendKey(body: unknown, name: string | undefined): unknown {
+  if (name === undefined) return body;
+  const key = process.env[name];
+  if (!key) throw new Error(`${name} is not set`);
+  const request = body as { setup?: Record<string, unknown> };
+  return { ...request, setup: { ...request.setup, backendKey: key } };
+}
+
 /** `on` or `off`, as a command line says it. */
 function onOff(value: string, option: string): boolean {
   if (value !== 'on' && value !== 'off') throw new Error(`${option} must be on or off`);
@@ -238,6 +247,16 @@ export function registerMarketplaceCommand(program: Command): void {
     .action((opts: { intervalMinutes: string; nearLimitShare: string; stopServingSeconds: string }) => call('PUT', '/seller/landing/settings', () => ({
       landingIntervalMinutes: Number(opts.intervalMinutes), nearLimitShare: Number(opts.nearLimitShare), stopServingSeconds: Number(opts.stopServingSeconds),
     })));
+  sell
+    .command('test-service <file>')
+    .description("Make one call to a model's backend before adding it, from a JSON file of its setup and inputs; nothing is saved")
+    .option('--backend-key-env <name>', "an environment variable of this shell holding the backend's key, sent for this call alone")
+    .action((file: string, opts: { backendKeyEnv?: string }) => call('POST', '/seller/offerings/test', async () => withBackendKey(await jsonFile(file), opts.backendKeyEnv)));
+  sell
+    .command('add-service <file>')
+    .description('Add a model service from a JSON file of its setup and the epoch it is listed from; the node serves it once it restarts')
+    .option('--backend-key-env <name>', "an environment variable of this shell holding the backend's key, which the node keeps in a file only it reads")
+    .action((file: string, opts: { backendKeyEnv?: string }) => call('POST', '/seller/offerings', async () => withBackendKey(await jsonFile(file), opts.backendKeyEnv)));
 
   cmd
     .command('remove-buyer <accountId> <buyer>')

@@ -23,6 +23,7 @@ import {
   readinessView,
   refusalOf,
   sellerServicesView,
+  waitingServicesOf,
   walletsView,
   type LandingPageInput,
   type MarketplaceConfig,
@@ -152,11 +153,12 @@ export function landingInputOf(ctx: RequestContext): LandingPageInput {
 }
 
 // The services and landing carry the settings saved for them since the node started, which it applies once it restarts.
+// The services saved since the node started, which it serves once it restarts, are listed after those it serves.
 const offerings: SellerRead = async (ctx) => {
-  // With selling off, the node sells no service yet: none is listed.
-  if (!ctx.marketplaceSeller) return { epoch: (await chainOf(ctx).getEpochTimes()).epoch, services: [] };
+  const waiting = () => waitingServicesOf(runningMarketplaceBlock(ctx.config), ctx.config.marketplace, Math.floor(Date.now() / 1_000));
+  if (!ctx.marketplaceSeller) return { epoch: (await chainOf(ctx).getEpochTimes()).epoch, services: waiting() };
   const answer = await sellerServicesView(ctx.marketplaceSeller, ctx.marketplaceGateway);
-  return { ...answer, services: answer.services.map((s) => withPendingService(ctx.config, s)) };
+  return { ...answer, services: [...answer.services.map((s) => withPendingService(ctx.config, s)), ...waiting()] };
 };
 
 const landing: SellerRead = async (ctx) => {

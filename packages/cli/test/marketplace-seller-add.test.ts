@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: Apache-2.0
+/**
+ * Adding a service under /api/marketplace against MockChainAdapter: a test
+ * call and a service to add take the node-admin token and answer while
+ * selling is off; a model alone, an epoch after the running one, a Core node;
+ * a pasted key goes to a file only the node's user reads, never into an
+ * answer or the config; the first service starts selling once the node
+ * restarts, which the answer says, and the services read lists it as waiting
+ * for that; a save that fails keeps no key; and the `dkg marketplace seller`
+ * commands for each, with the key from the shell's environment.
+ */
+import { EventEmitter } from 'node:events';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Command } from 'commander';
+import { ethers } from 'ethers';
+import { MockChainAdapter, marketplaceChainOf, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
+import { serviceIdOf } from '@origintrail-official/dkg-marketplace';
+import { ApiClient } from '../src/api-client.js';
+import { registerMarketplaceCommand } from '../src/commands/marketplace.js';
+import type { DkgConfig } from '../src/config.js';
+import { handleMarketplaceRoutes } from '../src/daemon/routes/marketplace.js';
+import type { RequestContext } from '../src/daemon/routes/context.js';
+import { requestAuthentication } from './_helpers/request-authentication.js';
+
+const SIGNER = new ethers.Wallet(`0x${'22'.repeat(32)}`);
+const AGENT = ethers.getAddress(`0x${'0c'.repeat(20)}`);
+const MODEL = 'urn:test:model:added';
+const A = serviceIdOf(MODEL);
+const KEY = ['synthetic', 'pasted', 'value', '42'].join('-');
+const nodeAdmin = requestAuthentication({ kind: 'nodeOperator' });
+const agentToken = requestAuthentication({ kind: 'agent', agentAddress: AGENT });
+const SETUP = { kind: 'model', config: { model: MODEL, pricePerUnit: '10', backend: { kind: 'openai', baseUrl: 'https://gpu-1.example/v1', model: 'backend-model' } } };
+
+let home: string;
+let homeBefore: string | undefined;
+let chain: MarketplaceChainAdapter | null;
+let config: DkgConfig;
+let epoch: number;
+
+async function api(method: string, path: string, body?: unknown, authentication = nodeAdmin): Promise<{ status: number; body: any }> {
+  const res: any = Object.assign(new EventEmitter(), { statusCode: 0, body: '', writableEnded: false });
+  res.writeHead = (status: number) => { res.statusCode = status; };
+  res.setHeader = () => undefined;
+  res.end = (text: string) => { res.body = text; res.writableEnded = true; };
+  const req: any = Object.assign(new EventEmitter(), { method, url: path });
+  if (body !== undefined) req.__dkgPrebufferedBody = Buffer.from(typeof body === 'string' ? body : JSON.stringify(body));
+  const url = new URL(`http://127.0.0.1${path}`);
+  await handleMarketplaceRoutes({
+    req, res, url, path: url.pathname, config, network: null, actor: { authentication },
+    agent: { marketplaceChain: () => chain, getSubscribedContextGraphs: () => new Map(), peerId: 'node-peer' },
+    opWallets: { wallets: [{ address: SIGNER.address }] },
+  } as unknown as RequestContext);
+  return { status: res.statusCode, body: res.body ? JSON.parse(res.body) : undefined };
+}
+
+beforeEach(async () => {
+  home = await mkdtemp(join(tmpdir(), 'marketplace-seller-add-home-'));
+  homeBefore = process.env.DKG_HOME;
+  process.env.DKG_HOME = home;
+  const mock = new MockChainAdapter('mock:31337', SIGNER.address);
+  await mock.ensureProfile();
+  chain = marketplaceChainOf(mock)!;
+  epoch = (await chain.getEpochTimes()).epoch;
+  config = { nodeRole: 'core', marketplace: { enabled: false } } as unknown as DkgConfig;
+});
+afterEach(async () => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  if (homeBefore === undefined) delete process.env.DKG_HOME;
+  else process.env.DKG_HOME = homeBefore;
+  await rm(home, { recursive: true, force: true });
+});
+
+describe('a test call', () => {
+  it('needs the node-admin token, answers while selling is off, and saves nothing', async () => {
+    expect(await api('POST', '/api/marketplace/seller/offerings/test', { setup: SETUP }, agentToken)).toMatchObject({ status: 403, body: { code: 'NodeAdminRequired' } });
+    const fetch = vi.fn(async () => new Response(JSON.stringify({ choices: [{ message: { content: 'synthetic answer' } }], usage: { prompt_tokens: 3, completion_tokens: 2 } }), { status: 200 }));
+    vi.stubGlobal('fetch', fetch);
+    const answer = await api('POST', '/api/marketplace/seller/offerings/test', { setup: { ...SETUP, backendKey: KEY }, inputs: 'synthetic question' });
+    expect(answer).toMatchObject({ status: 200, body: { ok: true, sample: 'synthetic answer', size: { tokens: 2 } } });
+    expect(JSON.stringify(answer.body)).not.toContain(KEY);
+    expect(await api('POST', '/api/marketplace/seller/offerings/test', { setup: { kind: 'catalog-query' } })).toMatchObject({ status: 400, body: { code: 'InvalidRequest' } });
+    expect(await api('POST', '/api/marketplace/seller/offerings/test', 'not json')).toMatchObject({ status: 400, body: { error: 'the body must be a JSON object' } });
+    await expect(stat(join(home, 'config.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(stat(join(home, 'marketplace'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+});
+
+describe('adding a service', () => {
+  it('saves it with its key in a file only the node reads, starts selling once the node restarts, and lists it as waiting till then', async () => {
+    const answer = await api('POST', '/api/marketplace/seller/offerings', { setup: { ...SETUP, backendKey: KEY }, fromEpoch: epoch + 1 });
+    expect(answer.status).toBe(200);
+    expect(answer.body).toMatchObject({ serviceId: A, kind: 'model', listing: null, waitsForRestart: true, restartNeeded: true, backend: { host: 'gpu-1.example' } });
+    expect(JSON.stringify(answer.body)).not.toContain(KEY);
+    const keyFile = join(home, 'marketplace', 'backend-keys', `${A}.key`);
+    expect(await readFile(keyFile, 'utf8')).toBe(`${KEY}\n`);
+    expect((await stat(keyFile)).mode & 0o777).toBe(0o600);
+    const saved = JSON.parse(await readFile(join(home, 'config.json'), 'utf8')) as DkgConfig;
+    expect(saved.marketplace).toEqual({
+      enabled: false,
+      seller: { enabled: true, services: [{ ...SETUP.config, listFromEpoch: epoch + 1, backend: { ...SETUP.config.backend, apiKeyFile: keyFile } }] },
+    });
+    expect(JSON.stringify(saved)).not.toContain(KEY);
+    // Selling is off until the node restarts: the services read lists the service as waiting, and the status says so.
+    expect(await api('GET', '/api/marketplace/seller/offerings', undefined, agentToken)).toMatchObject({ status: 200, body: { epoch, services: [{ serviceId: A, waitsForRestart: true }] } });
+    expect((await api('GET', '/api/marketplace/status')).body).toMatchObject({ selling: false, restartNeeded: true, pendingSettings: { selling: true } });
+    // The same model again is refused as the node's settings check refuses it.
+    expect(await api('POST', '/api/marketplace/seller/offerings', { setup: SETUP, fromEpoch: epoch + 1 })).toMatchObject({ status: 400, body: { error: expect.stringMatching(/listed twice/) } });
+  });
+
+  it('refuses a caller without the node-admin token, an Edge node, an epoch not after the running one, a node without a chain, and other kinds', async () => {
+    expect(await api('POST', '/api/marketplace/seller/offerings', { setup: SETUP, fromEpoch: epoch + 1 }, agentToken)).toMatchObject({ status: 403 });
+    expect(await api('POST', '/api/marketplace/seller/offerings', { setup: SETUP, fromEpoch: epoch })).toMatchObject({ status: 400, body: { error: expect.stringMatching(/after the running one/) } });
+    expect(await api('POST', '/api/marketplace/seller/offerings', { setup: { kind: 'graph-operation', config: {} }, fromEpoch: epoch + 1 })).toMatchObject({ status: 400 });
+    expect(await api('POST', '/api/marketplace/seller/offerings', { setup: { ...SETUP, config: { ...SETUP.config, pricePerUnit: '0' } }, fromEpoch: epoch + 1 })).toMatchObject({ status: 400, body: { error: expect.stringMatching(/pricePerUnit/) } });
+    config = { nodeRole: 'edge', marketplace: { enabled: false } } as unknown as DkgConfig;
+    expect(await api('POST', '/api/marketplace/seller/offerings', { setup: SETUP, fromEpoch: epoch + 1 })).toMatchObject({ status: 409, body: { code: 'NotCoreNode' } });
+    config = { nodeRole: 'core', marketplace: { enabled: false } } as unknown as DkgConfig;
+    chain = null;
+    expect(await api('POST', '/api/marketplace/seller/offerings', { setup: SETUP, fromEpoch: epoch + 1 })).toMatchObject({ status: 503, body: { code: 'MarketplaceOff' } });
+    await expect(stat(join(home, 'config.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('keeps no key when the config is not saved', async () => {
+    // The config's file cannot be written: its place is a folder.
+    await rm(home, { recursive: true, force: true });
+    await import('node:fs/promises').then((fs) => fs.mkdir(join(home, 'config.json'), { recursive: true }));
+    const answer = await api('POST', '/api/marketplace/seller/offerings', { setup: { ...SETUP, backendKey: KEY }, fromEpoch: epoch + 1 });
+    expect(answer.status).toBe(500);
+    expect(JSON.stringify(answer.body)).not.toContain(KEY);
+    await expect(stat(join(home, 'marketplace', 'backend-keys', `${A}.key`))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(config.marketplace).toEqual({ enabled: false });
+  });
+});
+
+describe('dkg marketplace seller', () => {
+  it('sends a test call and a service to add from a file, with the key from the shell', async () => {
+    const calls: unknown[][] = [];
+    vi.spyOn(ApiClient, 'connect').mockResolvedValue({
+      marketplace: async (...args: unknown[]) => { calls.push(args); return { ok: true }; },
+    } as unknown as ApiClient);
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const file = join(home, 'service.json');
+    await writeFile(file, JSON.stringify({ setup: SETUP, fromEpoch: 9 }));
+    process.env.TEST_SELLER_ADD_KEY = KEY;
+    const run = async (...argv: string[]) => {
+      const program = new Command();
+      program.exitOverride();
+      registerMarketplaceCommand(program);
+      await program.parseAsync(['node', 'dkg', 'marketplace', 'seller', ...argv]);
+    };
+    await run('test-service', file);
+    await run('add-service', file, '--backend-key-env', 'TEST_SELLER_ADD_KEY');
+    delete process.env.TEST_SELLER_ADD_KEY;
+    expect(calls).toEqual([
+      ['POST', '/seller/offerings/test', { setup: SETUP, fromEpoch: 9 }],
+      ['POST', '/seller/offerings', { setup: { ...SETUP, backendKey: KEY }, fromEpoch: 9 }],
+    ]);
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    vi.spyOn(process, 'exit').mockImplementation(((code: number) => { throw new Error(`exit ${code}`); }) as typeof process.exit);
+    await expect(run('add-service', file, '--backend-key-env', 'TEST_SELLER_ADD_KEY')).rejects.toThrow('exit 1');
+    expect(errors).toHaveBeenCalledWith('TEST_SELLER_ADD_KEY is not set');
+  });
+});
