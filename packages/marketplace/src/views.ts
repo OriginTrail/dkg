@@ -214,10 +214,12 @@ function refreshAccountIds(buyer: Buyer): { refresh: AccountListRefresh; running
   if (refresh.running) return { refresh, running: refresh.running };
   const owner = refresh;
   const running = Promise.all([
-    buyer.chain.listNodePublishingConvictionAccounts(),
+    buyer.chain.listPublishingConvictionAccountsForWallets([...buyer.nodeWallets]),
     buyer.chain.listBuyerAccounts(buyer.buyerWallet),
-  ]).then(([owned, granted]) => {
-    const ids = [...new Set([...owned.map((a) => a.accountId), ...granted])].sort((a, b) => (a < b ? -1 : 1));
+  ]).then(([related, granted]) => {
+    // The accounts one of the node's wallets owns, not those it only publishes for.
+    const owned = related.filter((a) => a.relation !== 'agent').map((a) => a.accountId);
+    const ids = [...new Set([...owned, ...granted])].sort((a, b) => (a < b ? -1 : 1));
     owner.last = ids;
     return ids;
   });
@@ -252,7 +254,7 @@ async function accountIdsOf(buyer: Buyer, waitMs: number): Promise<{ ids: bigint
 }
 
 /**
- * The accounts the node's primary wallet owns, as `/api/pca` lists them, and those that granted the buyer wallet.
+ * The accounts any of the node's wallets owns, and those that granted the buyer wallet.
  * `accountsPending` is true when the list was still being read after `waitMs`: `accounts` is then the list read last,
  * and `accountsError` says why the last read that finished failed, when it did and no read has succeeded since.
  */

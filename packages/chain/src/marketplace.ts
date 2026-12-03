@@ -444,6 +444,7 @@ export interface MarketplaceChainAdapter extends MarketplaceChain {
   getConvictionAccountLockDurationEpochs: AdapterMethod<'getConvictionAccountLockDurationEpochs'>;
   getPublishingConvictionAgents: AdapterMethod<'getPublishingConvictionAgents'>;
   listNodePublishingConvictionAccounts: AdapterMethod<'listNodePublishingConvictionAccounts'>;
+  listPublishingConvictionAccountsForWallets: AdapterMethod<'listPublishingConvictionAccountsForWallets'>;
   getPublishingConvictionContracts: AdapterMethod<'getPublishingConvictionContracts'>;
   getIdentityId: AdapterMethod<'getIdentityId'>;
   getIdentityIdForAddress: AdapterMethod<'getIdentityIdForAddress'>;
