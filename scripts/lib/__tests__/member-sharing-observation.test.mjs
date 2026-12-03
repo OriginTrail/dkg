@@ -141,20 +141,25 @@ const reply = (status, json) => ({ status, json, text: JSON.stringify(json), ret
 /**
  * A node API for one asset: it is created, each share is answered with the
  * next of `shares`, and each read of a job with the next of `views` (the last
- * one again once they run out). `sent` keeps every request.
+ * one again once they run out). `sent` keeps every request, and `shareTimes`
+ * when each share was sent.
  */
 function shareApi(shares, views) {
   const sent = [];
+  const shareTimes = [];
   let read = 0;
   const api = async (node, method, path, body) => {
     sent.push(`${method} ${path}`);
     if (path === '/api/knowledge-assets') return reply(201, { created: body.name });
-    if (path.endsWith('/swm/share-async')) return shares.shift();
+    if (path.endsWith('/swm/share-async')) {
+      shareTimes.push(Date.now());
+      return shares.shift();
+    }
     if (path.startsWith('/api/knowledge-assets/swm/share-jobs/')) return views[Math.min(read++, views.length - 1)];
     if (path === '/api/context-graph/list') return reply(200, { contextGraphs: [] });
     throw new Error(`unexpected ${method} ${path}`);
   };
-  return { api, sent, shares: () => sent.filter(request => request.endsWith('/swm/share-async')), jobReads: () => sent.filter(request => request.includes('/share-jobs/')) };
+  return { api, sent, shareTimes, shares: () => sent.filter(request => request.endsWith('/swm/share-async')), jobReads: () => sent.filter(request => request.includes('/share-jobs/')) };
 }
 const config = { boundMs: 60_000, definitionMs: 20, syncedMs: 20, stamp: 'S', predicate: LABEL };
 const owner = { number: 7, role: 'owner', label: 'node7 (owner)', member: false };
@@ -209,6 +214,17 @@ test('a share the node did not admit is sent again after its Retry-After, while 
   assert.equal(node.shares().length, 2);
   // The first resend waits 1 s (the node asked for none longer).
   assert.ok(Date.now() - started >= 950, `${Date.now() - started} ms`);
+  // A node that asks for longer than the 1 s back-off gets its wait: the share goes again only after 2 s.
+  const patient = shareApi([{ ...notAdmitted, retryAfter: '2' }, reply(200, { jobId: 'job-42' })], [reply(200, { state: 'succeeded' })]);
+  const waited = await createObservation({ api: patient.api }, config).createAndShare(owner, asset, { createTimeoutMs: 1_000, jobTimeoutMs: 5_000, pollMs: 10 });
+  assert.equal(waited.error, undefined, waited.error);
+  assert.equal(patient.shareTimes.length, 2);
+  assert.ok(patient.shareTimes[1] - patient.shareTimes[0] >= 1_950, `${patient.shareTimes[1] - patient.shareTimes[0]} ms between the shares`);
+  // A wait the node asks for that does not fit in the time left ends there, although the 1 s back-off would fit.
+  const tooLong = shareApi([{ ...notAdmitted, retryAfter: '3' }, reply(200, { jobId: 'job-43' })], [reply(200, { state: 'succeeded' })]);
+  const stands = await createObservation({ api: tooLong.api }, config).createAndShare(owner, asset, { createTimeoutMs: 1_000, jobTimeoutMs: 2_000, pollMs: 10 });
+  assert.match(stands.error, /^the share was not accepted: HTTP 503 \{"code":"PROMOTE_ADMISSION_UNAVAILABLE"/);
+  assert.equal(tooLong.shareTimes.length, 1);
   // With no time left for the wait, the answer stands: nothing is sent again.
   const short = shareApi([notAdmitted, reply(200, { jobId: 'job-41' })], [reply(200, { state: 'succeeded' })]);
   const refused = await createObservation({ api: short.api }, config).createAndShare(owner, asset, { createTimeoutMs: 1_000, jobTimeoutMs: 500, pollMs: 10 });
