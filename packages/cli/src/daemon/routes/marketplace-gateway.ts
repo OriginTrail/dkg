@@ -27,7 +27,7 @@ const refuse = (code: string, message: string) => ({ error: { code, message, typ
  * A signal aborted when the client goes away before the answer is written, and the listeners to remove after. A
  * request or response that takes no listeners (a stand-in for one) is never seen going away.
  */
-function clientSignal(req: IncomingMessage, res: ServerResponse): { signal: AbortSignal; dispose(): void } {
+export function clientSignal(req: IncomingMessage, res: ServerResponse): { signal: AbortSignal; dispose(): void } {
   const controller = new AbortController();
   const left = () => {
     if (!res.writableEnded) controller.abort();

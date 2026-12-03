@@ -23,6 +23,7 @@ import {
   PlanError,
   Router,
   agentPurchasesOf,
+  agentRefusalOf,
   hashServiceOffer,
   parseAgentOrder,
   parseAgentPurchase,
@@ -319,6 +320,20 @@ describe('a purchase', () => {
     const quote = await agentPurchasesOf(buyer).quote(gateway, { ...ON, source: { kind: 'account', accountId: 7n } }, ask());
     expect(quote.refusal?.code).toBe('AgentSourceMismatch');
     expect(quote.refusal?.detail).toMatch(/marketplace.agents.source/);
+  });
+
+  it("says what a refusal of the buyer's checks means, and keeps the quote a refused purchase carries", async () => {
+    expect(agentRefusalOf(new MarketplaceRefusal('ERC20InsufficientBalance', [NODE.address, String(TRAC), String(3n * TRAC)]))).toEqual({
+      code: 'ERC20InsufficientBalance', args: [NODE.address, String(TRAC), String(3n * TRAC)],
+      detail: `the buyer wallet ${NODE.address} holds 1.0 TRAC and the purchase needs 3.0 TRAC; send TRAC to the buyer wallet, or buy less`,
+    });
+    expect(agentRefusalOf(new MarketplaceRefusal('SubscriptionAlreadyFunded', ['0x']))?.detail).toBe("the epoch's subscription was funded meanwhile; ask for a new quote");
+    expect(agentRefusalOf(new MarketplaceRefusal('SomethingElse', ['1']))?.detail).toBe('the chain would refuse it: SomethingElse(1)');
+    expect(agentRefusalOf(new Error('socket hang up'))).toBeNull();
+    const purchases = agentPurchasesOf(buyer);
+    const quote = await purchases.quote(gateway, OFF, ask());
+    const off = await purchases.buy(gateway, { ...ON, maxSpendPerEpoch: TRAC }, { ...ask(), quoteId: quote.quoteId }).catch((e: unknown) => e);
+    expect(agentRefusalOf(off)).toMatchObject({ code: 'AgentSpendCapReached', quote: { serviceId: A, refusal: { code: 'AgentSpendCapReached' } } });
   });
 
   it('drops the records of an epoch that ended', async () => {

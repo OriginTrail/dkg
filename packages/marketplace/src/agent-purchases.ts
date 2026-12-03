@@ -26,7 +26,7 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { ethers } from 'ethers';
 import { SERVICE_CLASS_QUERY, enrichEvmError, subscriptionIdOf, type Subscription } from '@origintrail-official/dkg-chain';
-import { MarketplaceRefusal, RENEWAL_MIN_SECONDS, type Buyer, type KeyedTopUp } from './buyer.js';
+import { MarketplaceRefusal, RENEWAL_MIN_SECONDS, refusalOf, type Buyer, type KeyedTopUp } from './buyer.js';
 import { liveOffers } from './catalog.js';
 import type { MarketplaceConfig } from './config.js';
 import { MIN_REQUEST_SECONDS, type Gateway } from './gateway.js';
@@ -252,20 +252,31 @@ function sentNothing(err: unknown): boolean {
 }
 
 /** A refusal from the buyer's checks, said so an agent can tell the user what would change it. */
-function explained(refusal: { code: string; args: string[] }, epoch: number): AgentRefusalView {
+function explained(refusal: { code: string; args: string[] }, epoch?: number): AgentRefusalView {
   const [a = '', b = '', c = ''] = refusal.args;
+  const its = epoch === undefined ? "the epoch's subscription" : `epoch ${epoch}'s subscription`;
   const say: Record<string, () => string> = {
     ERC20InsufficientBalance: () => `the buyer wallet ${a} holds ${trac(BigInt(b || '0'))} TRAC and the purchase needs ${trac(BigInt(c || '0'))} TRAC; send TRAC to the buyer wallet, or buy less`,
-    SubscriptionAlreadyFunded: () => `epoch ${epoch}'s subscription was funded meanwhile; ask for a new quote`,
-    SubscriptionEnded: () => `epoch ${epoch}'s subscription has ended; buy the next epoch`,
+    SubscriptionAlreadyFunded: () => `${its} was funded meanwhile; ask for a new quote`,
+    SubscriptionEnded: () => `${its} has ended; buy the next epoch`,
     QueryInferencePaused: () => 'the marketplace contracts are paused; try again later',
     QueryInferenceNotActive: () => `the marketplace is active on this chain from epoch ${a} on`,
-    InvalidFundingRequest: () => (a === 'budgetCount' ? `epoch ${epoch}'s subscription holds as many services as it can` : 'the chain does not take this funding'),
+    InvalidFundingRequest: () => (a === 'budgetCount' ? `${its} holds as many services as it can` : 'the chain does not take this funding'),
     LimitExceeded: () => `the account's grant to the buyer wallet allows ${trac(BigInt(b || '0'))} TRAC per epoch, and this would bring it to ${trac(BigInt(c || '0'))} TRAC; buy less, or the account's owner raises the limit`,
     InsufficientAllowance: () => `the account has ${trac(BigInt(refusal.args[3] ?? '0'))} TRAC left to spend in this window; buy less`,
   };
   const detail = say[refusal.code]?.() ?? `the chain would refuse it: ${refusal.code}(${refusal.args.join(', ')})`;
   return { code: refusal.code, args: refusal.args, detail };
+}
+
+/**
+ * The refusal an agent's request met, with a sentence that says what to change, and the quote as it stands when
+ * one was made: an `AgentRefusal`, or a refusal of the buyer's checks or the contracts; `null` for any other error.
+ */
+export function agentRefusalOf(err: unknown): (AgentRefusalView & { quote?: AgentQuote }) | null {
+  if (err instanceof AgentRefusal) return { code: err.code, args: [...err.args], detail: err.detail, ...(err.quote ? { quote: err.quote } : {}) };
+  const refusal = refusalOf(err);
+  return refusal ? explained(refusal) : null;
 }
 
 /** The purchases of the node's agents: their quotes, and each purchase sent at most once for its key. */
