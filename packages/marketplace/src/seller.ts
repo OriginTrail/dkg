@@ -197,8 +197,8 @@ export class Seller {
   private identityId = 0n;
   private open = false;
   private domain: MarketplaceDomain | undefined;
-  /** service id => its backend: whether the last call answered, and what it has shown of tools. */
-  private readonly backends: ReadonlyMap<string, ServiceBackend>;
+  /** service id => its backend: whether the last call answered and when, and what it has shown of tools. */
+  readonly backends: ReadonlyMap<string, ServiceBackend>;
   /** The chain's time as the last tick read it, and when, by this host's clock. */
   private lastTimes: { times: EpochTimes; at: number } | undefined;
   /** request digest => the refusal of a call whose backend ran but gave nothing to sign, oldest first. */
@@ -256,6 +256,11 @@ export class Seller {
   /** The node's operational wallets. */
   get wallets(): readonly string[] {
     return this.deps.wallets ?? [this.deps.signer];
+  }
+
+  /** The settings it runs with, as it was made: its landing loop's, and how long before an epoch ends new calls stop. */
+  get settings(): { landing: LandingSettings; stopServingSeconds: number } {
+    return { landing: this.landing, stopServingSeconds: this.deps.stopServingSeconds };
   }
 
   /** Whether a service's backend answered its last call: `up` until one fails. */
