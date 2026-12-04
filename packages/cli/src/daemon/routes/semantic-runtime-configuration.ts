@@ -151,7 +151,16 @@ export async function handleSemanticRuntimeConfigurationRoutes(ctx: RequestConte
     if (!runtime || !ctx.config.semanticRuntime) throw new SemanticProgramError('SEMANTIC_RUNTIME_DISABLED', 'Programs are off on this node: set semanticRuntime.enabled to true in its config to use them', 409);
     const configuration = runtime.configuration;
     if (method === 'GET') {
-      const entry = operation ? configuration.inspect(kind, graph, operation) : configuration.list(kind, graph);
+      const paged = kind === 'binding' && ctx.url.searchParams.get('page') === 'true';
+      if (paged && operation) badRequest('Use either an exact operation or a catalog page');
+      const entry = operation ? configuration.inspect(kind, graph, operation) : paged
+        ? configuration.page(graph, {
+          limit: ctx.url.searchParams.has('limit') ? Number(ctx.url.searchParams.get('limit')) : undefined,
+          cursor: ctx.url.searchParams.get('cursor') ?? undefined,
+          search: ctx.url.searchParams.get('search') ?? undefined,
+          excludeProgramPrefixes: ctx.url.searchParams.getAll('excludeProgramPrefix').map(operationIri),
+          caller: auth.principal.kind === 'agent' ? auth.principal.agentAddress.toLowerCase() : 'node-operator',
+        }) : configuration.list(kind, graph);
       await assertManager(ctx, kind, graph);
       jsonResponse(ctx.res, entry ? 200 : 404, entry ?? { code: 'PROGRAM_CONFIGURATION_NOT_FOUND' });
       return true;

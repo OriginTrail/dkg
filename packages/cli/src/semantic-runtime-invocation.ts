@@ -5,7 +5,7 @@ import type { DKGAgent } from '@origintrail-official/dkg-agent';
 import type { LlmConfig } from '@origintrail-official/dkg-node-ui';
 import { RuntimeEffectBroker, admittedPlanAuthority, encodeCapabilityMetadata, type ComponentToolDispatcher, type SemanticRuntimeConfig, type ExecutionCapabilityDescriptor } from '@origintrail-official/dkg-semantic-runtime';
 import { assertSparqlReadOutput } from './semantic-runtime-sparql-adapter.js';
-import { programBindingDigest, validateProgramBindings } from './semantic-runtime-program-bindings.js';
+import { programBindingDigest, validateEffectiveProgramBindings } from './semantic-runtime-program-bindings.js';
 import { assertSemanticQueryOutput } from './semantic-runtime-query-pins.js';
 import { BoundInvocationTerms, BoundProgramInvocation, ConfiguredSemanticRuntimeService, InternalResolution, LocalInvocationScope, PersistenceEvidence, SemanticInvocationResult, SemanticMemoryLayer, SemanticProgramChildInvoker, SemanticProgramError, TypeScriptComposition } from './semantic-runtime-types.js';
 import { invokeTypeScriptProgram } from './semantic-runtime-typescript-execution.js';
@@ -43,7 +43,7 @@ export async function invokeBoundSemanticProgram(
   const bindings = config.programBindings ?? [];
   if (!Array.isArray(bindings)) throw new Error('INVALID_PROGRAM_BINDINGS');
   const scopedBindings = bindings.filter((item) => item?.contextGraphId === contextGraphId);
-  validateProgramBindings(scopedBindings);
+  validateEffectiveProgramBindings(scopedBindings);
   const selected = scopedBindings.find((item) =>
     item.contextGraphId === contextGraphId && item.operationIri === operationIri);
   if (!authenticatedCaller || !selected?.enabled
