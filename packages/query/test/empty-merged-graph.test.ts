@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { afterEach, expect, it } from 'vitest';
 import { MemoryLayer, readGraphIri, readScope } from '@origintrail-official/dkg-core';
-import { CURRENT_READ_GRAPH_VERSIONS, OxigraphStore, workingMemoryIdentityRule } from '@origintrail-official/dkg-storage';
+import { CURRENT_READ_GRAPH_VERSIONS, OxigraphStore, readGraphStateReset, workingMemoryIdentityRule } from '@origintrail-official/dkg-storage';
 import { DKGQueryEngine } from '../src/dkg-query-engine.js';
 import type { ViewReadGraphs } from '../src/view-dataset-plan.js';
 
@@ -14,9 +14,11 @@ it('preserves empty GRAPH failure and outer rows in a merged Oxigraph view', asy
   const emptyRoot = `did:dkg:context-graph:${emptyId}`;
   const emptyRead = readGraphIri({ scope: readScope(emptyId), layer: MemoryLayer.VerifiableMemory });
   store = new OxigraphStore();
+  const row = { readGraph: emptyRead, state: 'ready' as const, generation: 1, ...CURRENT_READ_GRAPH_VERSIONS };
+  await store.update(readGraphStateReset(row));
   const readGraphs: ViewReadGraphs = {
     keeps: () => true, identity: workingMemoryIdentityRule({}),
-    state: graph => graph === emptyRead ? { readGraph: graph, state: 'ready', generation: 1, ...CURRENT_READ_GRAPH_VERSIONS } : undefined,
+    state: graph => graph === emptyRead ? row : undefined,
   };
   const engine = new DKGQueryEngine(store, { readGraphs });
   const options = { contextGraphId: emptyId, view: 'verifiable-memory', semantics: 'merged' } as const;

@@ -607,7 +607,7 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
       } catch (error: unknown) {
         // A warm revalidation over the internal ceiling fails closed, like a cold seed; any
         // other failed warm revalidation keeps the last catalog (below).
-        if (source !== 'revalidate' || isStoreInternalLimitError(error)) throw error;
+        if (options?.graphInventoryRevision || source !== 'revalidate' || isStoreInternalLimitError(error)) throw error;
         // Cold seeds and mutation-dirty rebuilds are strict correctness paths
         // even if another refresh published in parallel.
         if (!this.catalog.initialized || this.pendingFullRefresh) {
@@ -665,6 +665,9 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
       // shared cache by scan start order so an older, slower background response
       // cannot overwrite a later ACK/normal snapshot that already published.
       if (!this.refreshCoordinator.tryPublish(scan)) {
+        // Keep retry ownership beside scan-order fencing. A required revision
+        // cannot certify a competing publication with different membership.
+        if (options?.graphInventoryRevision) continue;
         return this.catalog.current ?? next;
       }
       // This scan reflects every mutation up to `generation` (synchronous from
@@ -680,7 +683,7 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
           graphCount: next.size,
         });
       }
-      this.replaceGraphSet(next, sourceForScan, this.now() - scanStarted);
+      this.replaceGraphSet(next, sourceForScan, this.now() - scanStarted, options?.graphInventoryRevision);
       return this.catalog.current!;
     }
   }
@@ -735,8 +738,8 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
     this.resetRevalidationSchedule();
   }
 
-  private replaceGraphSet(next: Set<string>, source: GraphSetRefreshSource, refreshMs: number): void {
-    const { added, removed } = this.catalog.replace(next);
+  private replaceGraphSet(next: Set<string>, source: GraphSetRefreshSource, refreshMs: number, stamp?: QueryOptions['graphInventoryRevision']): void {
+    const { added, removed } = this.catalog.replace(next, stamp);
     this.backgroundRevalidation.notePublished();
     recordGraphCatalogSize(this.catalog.measure());
     this.revalidateFailureCount = 0;
@@ -799,7 +802,11 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
 
   private async loadCurrentSortedGraphs(options?: QueryOptions): Promise<MeasuredGraphInventory<SortedGraphCatalog>> {
     for (;;) {
-      const members = await this.ensureGraphSet(options);
+      const stamp = options?.graphInventoryRevision;
+      const members = stamp && !this.catalog.hasRevision(stamp)
+        ? await raceStoreWorkAgainstAbort(this.refreshIndex('revalidate', options), options?.signal)
+        : await this.ensureGraphSet(options);
+      if (stamp && !this.catalog.hasRevision(stamp)) { throwIfAborted(options?.signal); continue; }
       // No async boundary exists between the identity check and projection.
       // If another continuation invalidated/replaced the catalog after
       // ensureGraphSet() resolved, retry instead of manufacturing an empty or

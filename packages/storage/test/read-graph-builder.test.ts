@@ -1706,6 +1706,32 @@ describe('read-graph start-up', () => {
     expect(partitions(earlier.second)).toEqual([true]);
   });
 
+  it('upgrades a literal version-1 ready row without a membership witness through startup and rebuilding', async () => {
+    const { adapter, fixture, layer, store, context } = await open();
+    const { wholeVm } = fixture.readGraphs;
+    // Persist the previous release's actual four-field shape, not a current row helper.
+    await adapter.update!(`INSERT DATA { GRAPH <${fixture.root}/_~read/state> {
+      <${wholeVm}> <http://dkg.io/ontology/readGraphState> "ready" ;
+        <http://dkg.io/ontology/readGraphGeneration> 7 ;
+        <http://dkg.io/ontology/readGraphRuleVersion> 1 ;
+        <http://dkg.io/ontology/readGraphBuilderVersion> 1 .
+    } }`);
+    await adapter.insert([q('urn:stale:legacy', '"must disappear"', wholeVm)]);
+    expect((await readStoredReadGraphRow(adapter, wholeVm)).damaged).toBe(true);
+    expect(await startReadGraphs(store, { dataDir: context.dataDir, maintains: () => true })).toEqual({ marked: 1, maintained: 1 });
+    expect(layer.runtime.mirror.get(wholeVm)?.state).toBe('dirty');
+    expect(servingReadGraphGeneration(layer.runtime.mirror.get(wholeVm))).toBeUndefined();
+    expect((await buildReadGraph(context, fixture.keys[0]!)).outcome).toBe('done');
+    const result = await adapter.query(readGraphStateRowQuery(wholeVm));
+    const parsed = parseReadGraphStateRows(result.type === 'bindings' ? result.bindings : []);
+    expect(parsed.damaged).toEqual([]);
+    expect(parsed.rows).toHaveLength(1);
+    expect(parsed.rows[0]).toMatchObject({ state: 'ready', builderVersion: CURRENT_READ_GRAPH_VERSIONS.builderVersion });
+    expect(parsed.rows[0]!.memberRevision.length).toBeGreaterThan(0);
+    expect(servingReadGraphGeneration(layer.runtime.mirror.get(wholeVm))).toBeDefined();
+    await expectUnion(adapter, layer, fixture, fixture.keys[0]!);
+  });
+
   it('replaces damaged rows and rows whose generation cannot grow, and notes nothing without rows', async () => {
     const empty = await open();
     expect(await startReadGraphs(empty.store, { dataDir: empty.dataDir, maintains: () => true })).toEqual({ marked: 0, maintained: 0 });

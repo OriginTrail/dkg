@@ -206,6 +206,7 @@ export function internalCatalogReadOptions(options?: QueryOptions): QueryOptions
     ...(options?.priority === undefined ? {} : { priority: options.priority }),
     ...(options?.controlQueue === undefined ? {} : { controlQueue: options.controlQueue }),
     ...(options?.source === undefined ? {} : { source: options.source }),
+    ...(options?.graphInventoryRevision === undefined ? {} : { graphInventoryRevision: options.graphInventoryRevision }),
     maxResponseBytes: ceiling,
     maxLiteralHydrationBytes: ceiling,
   };

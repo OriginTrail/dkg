@@ -31,6 +31,7 @@
     "test/cpu-profile-real.test.ts",
     "test/cpu-profile-live.test.ts",
     "test/read-graphs-route.test.ts",
+    "test/merged-member-revision-native.test.ts",
     "test/read-graphs-command.test.ts",
     "test/fixtures/cpu-profile-real.fixture.ts"
   ]

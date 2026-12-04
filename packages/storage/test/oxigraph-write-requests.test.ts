@@ -63,8 +63,8 @@ const planned = (plan: ReadGraphWritePlan): ReadGraphWriteOptions => ({ readGrap
 
 /** An engine `update` call with the plan's operations around `own`. */
 const carrying = (own: string, plan: ReadGraphWritePlan = PLAN) => `update\n${[...plan.before, own, ...plan.after].join('\n;\n')}`;
-// insert refuses operations, and so does a delete of a quad with a blank node (below).
-const plannedCases = OXIGRAPH_WRITE_CASES.filter((c) => c.name !== 'insert' && c.name !== 'delete with a blank node');
+// A delete naming a stored blank node cannot carry a plan (below).
+const plannedCases = OXIGRAPH_WRITE_CASES.filter((c) => c.name !== 'delete with a blank node');
 const plannedMethods = (cases: readonly OxigraphWriteCase[]) => [...new Set(cases.map((c) => c.name.split(' ')[0]!))].sort();
 
 /**
@@ -73,6 +73,7 @@ const plannedMethods = (cases: readonly OxigraphWriteCase[]) => [...new Set(case
  * carries the operations.
  */
 const ONE_UPDATE: Readonly<Record<string, string>> = {
+  'insert': `INSERT DATA {\n  GRAPH <${G}> {\n    <${S}> <${P}> "one" .\n    <${S}> <${P}> "two" .\n  }\n}`,
   'delete': `DELETE DATA { GRAPH <${G}> { <${S}> <${P}> "one" . } }`,
   'deleteByPattern': `DELETE { GRAPH <${G}> { <${S}> ?p ?o } } WHERE { GRAPH <${G}> { <${S}> ?p ?o } }`,
   'deleteByPatternWithoutCount': `DELETE { GRAPH <${G}> { ?s <${P}> ?o } } WHERE { GRAPH <${G}> { ?s <${P}> ?o } }`,
@@ -110,12 +111,6 @@ describe('OxigraphStore engine calls with read-graph operations', () => {
     expect(requests).toEqual([]);
   });
 
-  it('insert refuses operations before it changes anything', async () => {
-    const insert = OXIGRAPH_WRITE_CASES.find((c) => c.name === 'insert')!;
-    const { requests, error } = await recordOxigraphWrite((store) => insert.run(store, planned(PLAN)));
-    expect(String(error)).toMatch(/OxigraphStore\.insert cannot send read-graph operations in its request/);
-    expect(requests).toEqual([]);
-  });
 
   it('a caller update that opens with a prologue keeps it at the start', async () => {
     const sparql = `PREFIX ex: <urn:test:ex:> INSERT DATA { GRAPH <${G}> { ex:s ex:p "o" } } ;`;
@@ -135,7 +130,7 @@ describe('OxigraphStore engine calls with read-graph operations', () => {
 });
 
 describe('OxigraphWorkerStore worker messages with read-graph operations', () => {
-  const workerPlannedCases = WORKER_CASES.filter((c) => c.name !== 'insert' && c.name !== 'delete with a blank node');
+  const workerPlannedCases = WORKER_CASES.filter((c) => c.name !== 'delete with a blank node');
 
   it.each(workerPlannedCases)('$name posts the plan with its write, and nothing else changes', async (writeCase) => {
     const { requests, error } = await recordOxigraphWorkerWrite((store) => writeCase.run(store, planned(PLAN)));
@@ -162,12 +157,6 @@ describe('OxigraphWorkerStore worker messages with read-graph operations', () =>
     expect(requests).toEqual([`delete\n${JSON.stringify([...JSON.parse(message!.slice('delete\n'.length)) as unknown[], { readGraphPlan: PLAN }])}`]);
   });
 
-  it('insert refuses operations before it posts anything', async () => {
-    const insert = WORKER_CASES.find((c) => c.name === 'insert')!;
-    const { requests, error } = await recordOxigraphWorkerWrite((store) => insert.run(store, planned(PLAN)));
-    expect(String(error)).toMatch(/OxigraphWorkerStore\.insert cannot send read-graph operations in its request/);
-    expect(requests).toEqual([]);
-  });
 
   it('declares every planned method it has, and that its worker runs one update at a time', async () => {
     const store = new OxigraphWorkerStore();
