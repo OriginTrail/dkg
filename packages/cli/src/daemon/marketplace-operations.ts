@@ -62,11 +62,11 @@ import {
   type OperationOutput,
 } from '@origintrail-official/dkg-marketplace';
 import { SemanticProgramError, invokeBoundSemanticProgram, type ConfiguredSemanticRuntimeService } from '../semantic-runtime.js';
+import { validateTypeScriptProgramInBackground } from '../semantic-runtime-background-compiles.js';
 import { MAX_PROGRAM_COMPOSITION_DEPTH, walkPinnedApprovals } from '../semantic-runtime-child-authority.js';
 import { programBindingDigest } from '../semantic-runtime-program-bindings.js';
 import { findSavedQuery } from '../semantic-runtime-query-adapter.js';
 import { assertSemanticQueryDefinition } from '../semantic-runtime-query-pins.js';
-import { validateTypeScriptProgram } from '../semantic-runtime-typescript-execution.js';
 import type { StoredSemanticProgram } from '../semantic-runtime-types.js';
 import { hashParts } from '../semantic-runtime-values.js';
 import { graphSellable } from './marketplace-calls.js';
@@ -196,22 +196,11 @@ async function unsellable(node: DKGAgent, approvals: readonly SemanticProgramBin
 }
 
 /**
- * The compiles of the node's sold programs, one at a time across its operations, whose definitions are read all at
- * once: the compiler takes two at once, so a read never finds it busy, and one is left for a call. Only the compile
- * waits its turn: each program's source is read, and checked, beside the others', so one that is slow to read holds
- * no other operation back.
- */
-let compiling: Promise<void> = Promise.resolve();
-function oneAtATime<T>(work: () => Promise<T>): Promise<T> {
-  const turn = compiling.then(work);
-  compiling = turn.then(() => undefined, () => undefined);
-  return turn;
-}
-
-/**
  * An approval's program, as the Graph Computer checks it before each run: the one approved, asking for no other tools,
- * and compiled. Why it cannot run, when it cannot; a read or a compiler that fails for its own reasons throws, as does
- * a read the seller stopped (`signal`), whose compile, still waiting its turn, then never starts.
+ * and compiled. The node's sold programs are read all at once, and their compiles take turns on the Graph Computer's
+ * compiler (`validateTypeScriptProgramInBackground`), so a read never finds it busy. Why it cannot run, when it
+ * cannot; a read or a compiler that fails for its own reasons throws, as does a read the seller stopped (`signal`),
+ * whose compile, still waiting its turn, then never starts.
  */
 async function programOf(
   node: DKGAgent,
@@ -219,15 +208,8 @@ async function programOf(
   approval: SemanticProgramBinding,
   signal?: AbortSignal,
 ): Promise<StoredSemanticProgram | string> {
-  const host = runtime.typescript;
-  // Its compiler, taken in turn (`oneAtATime`): the source is read, and checked, beside the others'.
-  const compile = (source: string) => oneAtATime(() => {
-    signal?.throwIfAborted();
-    return host!.compile(source);
-  });
-  const compiler = host ? { typescript: { compile } } : {};
   try {
-    return await validateTypeScriptProgram(node, compiler, approval, async () => {});
+    return await validateTypeScriptProgramInBackground(node, runtime, approval, signal);
   } catch (err) {
     if (!(err instanceof SemanticProgramError)) throw err;
     if (err.code === 'PROGRAM_BINDING_MISMATCH') return 'is not the one approved';
