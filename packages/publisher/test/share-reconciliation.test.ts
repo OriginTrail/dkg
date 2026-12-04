@@ -153,6 +153,84 @@ describe('retained share reconciliation', () => {
       inventory: { complete: false }, mutationRetryAllowed: false });
     expect(changed).toBe(true);
   });
+  it.each(['later batch', 'oversized last job', 'snapshot', 'expired budget'] as const)(
+    'discards a hydrated match after a failure at %s', async location => {
+      const id = await complete(), original = (await queue.getStatus(id))!;
+      await store.insert(Array.from({ length: 256 }, (_, i) => serializeJobRecord({ ...original,
+        jobId: `other-${i}`, request: { ...request, assertionName: `other-${i}` }, result: undefined,
+      }, DEFAULT_PROMOTE_CONTROL_GRAPH_URI).jobQuads).flat());
+      const query = store.query.bind(store);
+      const budget = new AbortController();
+      const timer = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(budget.signal);
+      let hydratedMatch = false;
+      try {
+        vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
+          if (sparql.includes('VALUES ?job') && hydratedMatch) {
+            if (location === 'later batch') throw new Error('store unavailable');
+            if (location === 'oversized last job') throw new StoreResponseTooLargeError(512, 600);
+          }
+          if (sparql.includes('SELECT ?job ?fingerprint')) {
+            if (location === 'snapshot') throw new Error('snapshot unavailable');
+            if (location === 'expired budget') budget.abort();
+          }
+          const result = await query(sparql, options);
+          if (result.type === 'bindings' && sparql.startsWith('SELECT DISTINCT ?job WHERE')) {
+            // Put the known original in the first payload batch on every backend.
+            result.bindings.sort((a, b) => Number(b.job === jobSubject(id)) - Number(a.job === jobSubject(id)));
+          }
+          if (result.type === 'bindings' && sparql.includes('VALUES ?job')) {
+            hydratedMatch ||= result.bindings.some(row => row.job === jobSubject(id));
+          }
+          return result;
+        });
+        expect(await queue.reconcileShare(input)).toMatchObject({ outcome: 'unproven',
+          reason: location === 'oversized last job' ? 'incomplete_inventory' : 'unavailable',
+          mutationRetryAllowed: false, inventory: { complete: false } });
+        expect(hydratedMatch).toBe(true);
+      } finally { timer.mockRestore(); }
+    });
+
+  it('waits for a fallback replacement before the final large-inventory snapshot', async () => {
+    const id = await complete(), original = (await queue.getStatus(id))!;
+    await store.insert(Array.from({ length: 256 }, (_, i) => serializeJobRecord({ ...original,
+      jobId: `other-${i}`, request: { ...request, assertionName: `other-${i}` }, result: undefined,
+    }, DEFAULT_PROMOTE_CONTROL_GRAPH_URI).jobQuads).flat());
+    let pause!: () => void, release!: () => void;
+    const paused = new Promise<void>(resolve => { pause = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let armed = false;
+    const writer = new TripleStoreAsyncPromoteQueue(new Proxy(store, { get(target, prop) {
+      if (prop === 'replaceSubject') return undefined;
+      if (prop === 'insert') return async (...args: Parameters<OxigraphStore['insert']>) => {
+        if (armed) { pause(); await gate; }
+        return target.insert(...args);
+      };
+      const value = Reflect.get(target, prop);
+      return typeof value === 'function' ? value.bind(target) : value;
+    } }));
+    await writer.enqueue({ ...request, assertionName: 'unrelated-writer' });
+    const query = store.query.bind(store);
+    let batches = 0, snapshots = 0;
+    let claim: ReturnType<typeof writer.claimNext> | undefined;
+    vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
+      if (sparql.includes('SELECT ?job ?fingerprint')) snapshots++;
+      const result = await query(sparql, options);
+      if (sparql.includes('VALUES ?job') && ++batches === 2) {
+        armed = true;
+        claim = writer.claimNext('overlapping-worker');
+        await paused;
+      }
+      return result;
+    });
+    const observation = queue.reconcileShare(input);
+    await paused;
+    try {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(snapshots).toBe(0);
+    } finally { release(); await claim; }
+    expect(await observation).toMatchObject({ outcome: 'unproven', reason: 'incomplete_inventory', mutationRetryAllowed: false });
+    expect(snapshots).toBe(1);
+  });
   it('shrinks oversized payload batches and still certifies the entire inventory', async () => {
     const id = await complete();
     const job = (await queue.getStatus(id))!;
