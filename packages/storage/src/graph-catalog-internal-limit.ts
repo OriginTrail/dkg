@@ -73,6 +73,25 @@ export interface StoreInternalLimitErrorLike {
   readonly message: string;
 }
 
+/** Safe diagnostic fields at HTTP/P2P boundaries, including serialized partial errors. */
+export interface StoreInternalLimitFields {
+  readonly limitName: string;
+  readonly limitBytes?: number;
+  readonly actualBytes?: number;
+}
+
+export function readStoreInternalLimit(error: unknown): StoreInternalLimitFields | null {
+  if ((typeof error !== 'object' && typeof error !== 'function') || error === null) return null;
+  const read = (key: string): unknown => { try { return Reflect.get(error, key); } catch { return undefined; } };
+  if (read('code') !== STORE_INTERNAL_LIMIT) return null;
+  const name = read('limitName'), limitBytes = read('limitBytes'), actualBytes = read('actualBytes');
+  return {
+    limitName: typeof name === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(name) ? name : 'unknown',
+    ...(isByteCount(limitBytes) ? { limitBytes } : {}),
+    ...(isByteCount(actualBytes) ? { actualBytes } : {}),
+  };
+}
+
 /**
  * The node's own state passed one of its internal limits. It never describes the
  * caller's request, so it must not be answered as a request-size error; the
@@ -206,6 +225,7 @@ export function internalCatalogReadOptions(options?: QueryOptions): QueryOptions
     ...(options?.priority === undefined ? {} : { priority: options.priority }),
     ...(options?.controlQueue === undefined ? {} : { controlQueue: options.controlQueue }),
     ...(options?.source === undefined ? {} : { source: options.source }),
+    ...(options?.currentCatalog === undefined ? {} : { currentCatalog: options.currentCatalog }),
     maxResponseBytes: ceiling,
     maxLiteralHydrationBytes: ceiling,
   };

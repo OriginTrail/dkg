@@ -42,7 +42,7 @@ import {
 import { isStoreOperationNotStarted } from './store-operation-outcome.js';
 import { raceStoreWorkAgainstAbort } from './abortable-store-work-lifecycle.js';
 import { assertGraphCatalogWithinResponseLimit } from './graph-catalog-response-limit.js';
-import { BackgroundGraphSetRevalidation, graphSetRevalidationDelayMs, readsCurrentGraphCatalog, type GraphSetRevalidation } from './graph-set-refresh.js';
+import { graphSetRevalidationDelayMs, type GraphSetRevalidation } from './graph-set-refresh.js';
 
 export const DEFAULT_GRAPH_SET_REVALIDATE_MS = 30_000;
 export const DEFAULT_GRAPH_SET_REVALIDATE_FAILURE_MAX_BACKOFF_MS = 5 * 60_000;
@@ -139,7 +139,6 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
   private readonly enabled: boolean;
   private readonly revalidateMs: number;
   private readonly revalidate: GraphSetRevalidation;
-  private readonly backgroundRevalidation = new BackgroundGraphSetRevalidation();
   private readonly revalidateFailureBackoffMs: number;
   private readonly revalidateFailureMaxBackoffMs: number;
   private readonly now: () => number;
@@ -568,7 +567,7 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
   private async ensureGraphSet(options?: QueryOptions): Promise<ReadonlySet<string>> {
     throwIfAborted(options?.signal);
     if (this.catalog.initialized && !this.pendingFullRefresh && this.revalidateMs > 0) {
-      const current = readsCurrentGraphCatalog(options);
+      const current = options?.currentCatalog === true;
       const due = this.now() >= (current ? this.nextCurrentRevalidateAt : this.nextRevalidateAt);
       const warm = this.revalidate === 'background' && !current;
       if (due && warm) this.revalidateInBackground();
@@ -585,7 +584,7 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
 
   /** One background flight; past the internal limit it drops the catalog unless a newer one was published meanwhile, so the next read seeds cold and fails as a seed does. */
   private revalidateInBackground(): void {
-    this.backgroundRevalidation.start(() => this.refreshIndex('revalidate', BACKGROUND_REVALIDATION), (error) => {
+    void this.refreshCoordinator.runInBackground(() => this.refreshIndex('revalidate', BACKGROUND_REVALIDATION), (error) => {
       if (isStoreInternalLimitError(error)) this.clearIndex();
     });
   }
@@ -737,7 +736,6 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
 
   private replaceGraphSet(next: Set<string>, source: GraphSetRefreshSource, refreshMs: number): void {
     const { added, removed } = this.catalog.replace(next);
-    this.backgroundRevalidation.notePublished();
     recordGraphCatalogSize(this.catalog.measure());
     this.revalidateFailureCount = 0;
     this.nextRevalidateAt = this.now() + graphSetRevalidationDelayMs(this.revalidateMs, refreshMs);
