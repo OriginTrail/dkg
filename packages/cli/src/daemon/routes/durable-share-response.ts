@@ -33,7 +33,7 @@ export function synchronousShareFailureDecision(error: unknown, context: Promote
   let failure: AssertionFailureResponse;
   if (isShareInventorySizeFailure(cause)) {
     failure = { status: 500, body: {
-      code: SHARE_INVENTORY_SIZE_DIAGNOSTIC.code, stage: SHARE_INVENTORY_SIZE_DIAGNOSTIC.stage,
+      code: SHARE_INVENTORY_SIZE_DIAGNOSTIC.code,
       error: 'The node exceeded its signed share inventory size limit', retryable: false,
     } };
   } else if (cause instanceof PromoteStaleAdmissionError) {

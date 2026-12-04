@@ -542,12 +542,13 @@ node reports it as described below.
   nodes verify below this size, or split their content across graphs.
 - **An author's local signed inventory holds up to 100,000 rows and 64 MiB of
   canonical row data per graph and author lane.** The node stores each row
-  individually and authenticates the complete ordered set. Inventories up to
-  8 MiB retain the original v1 head and wire encoding. Above that boundary,
-  the node signs a local v2 head linked to the previous head and hashes the
-  rows incrementally. Catalog objects sent to peers retain their existing
-  limits, including the 1,024-row catalog bucket. A v1-only node cannot open
-  the larger local head. Plan downgrades before the first such write.
-  A share job with a mandatory inventory handoff can reach Shared Working
-  Memory before a capacity error. Preserve the original job and verify its
-  handoff before treating it as successfully shared.
+  individually and signs a head over the complete ordered set. Inventories up
+  to 8 MiB keep the original v1 head and wire encoding. Above that size, the
+  node signs a local v2 head linked to the previous head. Every share reads and
+  hashes the author's complete set, so it takes longer as the set grows.
+  Catalog objects sent to peers keep their existing limits, including the
+  1,024-row catalog bucket. A v1-only node cannot open the larger local head,
+  so plan downgrades before the first such write. A share job with a mandatory
+  inventory handoff can reach Shared Working Memory before a capacity error
+  (`SWM_INVENTORY_TOO_LARGE`). Keep the original job and verify its handoff
+  before treating it as successfully shared.
