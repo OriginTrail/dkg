@@ -1,3 +1,4 @@
+import { programBindingFor } from './semantic-runtime-configuration.js';
 import { ExecutionReceiptJournal } from '@origintrail-official/dkg-semantic-runtime';
 import { recoverTerminalExecutionReceipt } from './semantic-runtime-terminal-receipt.js';
 import { createHash } from 'node:crypto';
@@ -5,7 +6,7 @@ import type { DKGAgent } from '@origintrail-official/dkg-agent';
 import type { LlmConfig } from '@origintrail-official/dkg-node-ui';
 import { RuntimeEffectBroker, admittedPlanAuthority, encodeCapabilityMetadata, type ComponentToolDispatcher, type SemanticRuntimeConfig, type ExecutionCapabilityDescriptor } from '@origintrail-official/dkg-semantic-runtime';
 import { assertSparqlReadOutput } from './semantic-runtime-sparql-adapter.js';
-import { programBindingDigest, validateEffectiveProgramBindings } from './semantic-runtime-program-bindings.js';
+import { programBindingDigest } from './semantic-runtime-program-bindings.js';
 import { assertSemanticQueryOutput } from './semantic-runtime-query-pins.js';
 import { BoundInvocationTerms, BoundProgramInvocation, ConfiguredSemanticRuntimeService, InternalResolution, LocalInvocationScope, PersistenceEvidence, SemanticInvocationResult, SemanticMemoryLayer, SemanticProgramChildInvoker, SemanticProgramError, TypeScriptComposition } from './semantic-runtime-types.js';
 import { invokeTypeScriptProgram } from './semantic-runtime-typescript-execution.js';
@@ -40,12 +41,7 @@ export async function invokeBoundSemanticProgram(
 ): Promise<SemanticInvocationResult> {
   const { inputs, composition, expectedBindingDigest, startBy, signal, querySemantics } = options;
   const denied = () => new SemanticProgramError('PROGRAM_INVOCATION_FORBIDDEN', 'This operation is not authorized for the caller', 403);
-  const bindings = config.programBindings ?? [];
-  if (!Array.isArray(bindings)) throw new Error('INVALID_PROGRAM_BINDINGS');
-  const scopedBindings = bindings.filter((item) => item?.contextGraphId === contextGraphId);
-  validateEffectiveProgramBindings(scopedBindings);
-  const selected = scopedBindings.find((item) =>
-    item.contextGraphId === contextGraphId && item.operationIri === operationIri);
+  const selected = programBindingFor(config, contextGraphId, operationIri, true);
   if (!authenticatedCaller || !selected?.enabled
     || !selected.allowedCallerAgentAddresses.some((address) => address.toLowerCase() === authenticatedCaller.toLowerCase())) {
     throw denied();
@@ -58,8 +54,7 @@ export async function invokeBoundSemanticProgram(
   const assertAuthorized = async () => {
     await composition?.assertParent();
     const checkGrant = () => {
-      const current = config.programBindings?.find((item) =>
-        item.contextGraphId === contextGraphId && item.operationIri === operationIri);
+      const current = programBindingFor(config, contextGraphId, operationIri);
       if (!current?.enabled || programBindingDigest(current) !== digest) throw denied();
     };
     checkGrant();

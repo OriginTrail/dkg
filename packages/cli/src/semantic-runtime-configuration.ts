@@ -1,37 +1,59 @@
 import { canonicalizeJson, type CanonicalJsonValue } from '@origintrail-official/dkg-core';
 import type { ProgramConfigurationRecord, SemanticProgramBinding, SemanticRuntimeConfig, SemanticRuntimeStore } from '@origintrail-official/dkg-semantic-runtime';
 
-import { programBindingDigest, validateProgramBindings, validateEffectiveProgramConfiguration, validateProgramRoutes } from './semantic-runtime-program-bindings.js';
+import { programBindingDigest, validateEffectiveProgramBindings, validateProgramBindings, validateEffectiveProgramConfiguration, validateProgramRoutes } from './semantic-runtime-program-bindings.js';
 import { programPage, type ProgramPageOptions } from './semantic-runtime-program-page.js';
 
 type Route = NonNullable<SemanticRuntimeConfig['programRoutes']>[number];
 type Kind = ProgramConfigurationRecord['kind'];
 const key = (graph: string, operation: string) => JSON.stringify([graph, operation]);
+type CatalogSnapshot = {
+  bindings: SemanticProgramBinding[];
+  routes: Route[];
+  recordIndex: Map<string, ProgramConfigurationRecord>;
+  bindingIndex: Map<string, SemanticProgramBinding>;
+  routeIndex: Map<string, Route>;
+  bindingPositions: Map<string, number>;
+  operationIndex: Map<string, string[]>;
+};
+
+// Managed configurations publish authority synchronously after each durable commit.
+const configurations = new WeakMap<SemanticRuntimeConfig, SemanticProgramConfiguration>();
+export function programBindingFor(config: SemanticRuntimeConfig, graph: string, operation: string, validateUnmanaged = false) {
+  const managed = configurations.get(config);
+  if (managed) return managed.bindingFor(graph, operation);
+  const bindings = config.programBindings ?? [];
+  if (!Array.isArray(bindings)) throw new Error('INVALID_PROGRAM_BINDINGS');
+  if (validateUnmanaged) validateEffectiveProgramBindings(bindings.filter(binding => binding?.contextGraphId === graph));
+  return bindings.find(binding => binding?.contextGraphId === graph && binding.operationIri === operation);
+}
 
 /** File entries are defaults. Durable API entries (including revocations) win. */
 export class SemanticProgramConfiguration {
   private readonly fileBindings: SemanticProgramBinding[];
   private readonly fileRoutes: Route[];
-  private records: ProgramConfigurationRecord[];
-  private recordIndex = new Map<string, ProgramConfigurationRecord>();
-  private bindingIndex = new Map<string, SemanticProgramBinding>();
-  private routeIndex = new Map<string, Route>();
-  private operationIndex = new Map<string, string[]>();
+  private readonly catalog: CatalogSnapshot;
 
   constructor(private readonly store: SemanticRuntimeStore, private readonly config: SemanticRuntimeConfig) {
     this.fileBindings = config.programBindings ?? [];
     this.fileRoutes = config.programRoutes ?? [];
     validateProgramBindings(this.fileBindings);
     validateProgramRoutes(this.fileRoutes);
-    this.records = store.programConfigurationRecords();
-    this.publish(this.merge(this.records));
+    this.catalog = this.merge(store.programConfigurationRecords());
+    this.config.programBindings = this.catalog.bindings;
+    this.config.programRoutes = this.catalog.routes;
+    configurations.set(config, this);
+  }
+
+  bindingFor(graph: string, operation: string) {
+    return this.catalog.bindingIndex.get(key(graph, operation));
   }
 
   inspect(kind: Kind, graph: string, operation: string) {
-    const record = this.recordIndex.get(JSON.stringify([kind, graph, operation]));
+    const record = this.catalog.recordIndex.get(JSON.stringify([kind, graph, operation]));
     const value = kind === 'binding'
-      ? this.bindingIndex.get(key(graph, operation))
-      : this.routeIndex.get(key(graph, operation));
+      ? this.catalog.bindingIndex.get(key(graph, operation))
+      : this.catalog.routeIndex.get(key(graph, operation));
     if (!record && !value) return undefined;
     return {
       contextGraphId: graph, operationIri: operation, origin: record ? 'api' : 'configuration-file',
@@ -45,12 +67,12 @@ export class SemanticProgramConfiguration {
   }
 
   list(kind: Kind, graph: string) {
-    return (this.operationIndex.get(key(kind, graph)) ?? []).map(operation => this.inspect(kind, graph, operation)!);
+    return (this.catalog.operationIndex.get(key(kind, graph)) ?? []).map(operation => this.inspect(kind, graph, operation)!);
   }
 
   page(graph: string, options: ProgramPageOptions = {}) {
-    const page = programPage(graph, this.operationIndex.get(key('binding', graph)) ?? [],
-      operationIri => ({ operationIri, binding: this.bindingIndex.get(key(graph, operationIri)) }), options);
+    const page = programPage(graph, this.catalog.operationIndex.get(key('binding', graph)) ?? [],
+      operationIri => ({ operationIri, binding: this.catalog.bindingIndex.get(key(graph, operationIri)) }), options);
     return { items: page.items.map(item => this.inspect('binding', graph, item.operationIri)!), nextCursor: page.nextCursor };
   }
 
@@ -63,16 +85,46 @@ export class SemanticProgramConfiguration {
       payload: effective === null ? null : canonicalizeJson(effective as unknown as CanonicalJsonValue, { maxBytes: 262_144 }),
       updatedBy, updatedAt: Date.now(),
     };
-    const next = this.records.filter((item) => !(item.kind === kind && item.contextGraphId === graph && item.operationIri === operation));
-    next.push(record);
-    const merged = this.merge(next); // Validate the complete effective authority before the commit.
+    // Validate only the changed authority and its overlapping route/binding. The
+    // complete configuration was validated at startup; unrelated grants are immutable.
+    const selected = record.payload === null ? null : JSON.parse(record.payload);
+    if (selected && (selected.contextGraphId !== graph || selected.operationIri !== operation))
+      throw new Error('PROGRAM_CONFIGURATION_ID_MISMATCH');
+    const id = key(graph, operation);
+    if (kind === 'binding') {
+      if (!selected) throw new Error('PROGRAM_CONFIGURATION_REVISION_MISMATCH');
+      validateProgramBindings([selected]);
+      if (this.catalog.routeIndex.has(id)) throw new Error('AMBIGUOUS_PROGRAM_ROUTE');
+    } else if (selected) {
+      validateProgramRoutes([selected]);
+      if (this.catalog.bindingIndex.has(id)) throw new Error('AMBIGUOUS_PROGRAM_ROUTE');
+      // Existing route quotas are independent of the unlimited approval catalog.
+      const routes = [...this.catalog.routeIndex.values()].filter(route => route.contextGraphId === graph && route.operationIri !== operation);
+      validateProgramRoutes([...routes, selected]);
+    }
     this.store.writeProgramConfiguration(record, expectedRevision);
-    this.records = next;
-    this.publish(merged); // No await between durable commit and the runtime's authority change.
+    // No await between durable commit and publication of the new authority.
+    this.catalog.recordIndex.set(JSON.stringify([kind, graph, operation]), record);
+    if (kind === 'binding') {
+      const position = this.catalog.bindingPositions.get(id) ?? this.catalog.bindings.length;
+      this.catalog.bindings[position] = selected;
+      this.catalog.bindingPositions.set(id, position);
+      this.catalog.bindingIndex.set(id, selected);
+    } else {
+      if (selected) this.catalog.routeIndex.set(id, selected);
+      else this.catalog.routeIndex.delete(id);
+      this.catalog.routes = [...this.catalog.routeIndex.values()];
+      this.config.programRoutes = this.catalog.routes;
+    }
+    const operations = this.catalog.operationIndex.get(key(kind, graph)) ?? [];
+    let lo = 0, hi = operations.length;
+    while (lo < hi) { const mid = (lo + hi) >>> 1; if (operations[mid] < operation) lo = mid + 1; else hi = mid; }
+    if (operations[lo] !== operation) operations.splice(lo, 0, operation);
+    this.catalog.operationIndex.set(key(kind, graph), operations);
     return this.inspect(kind, graph, operation)!;
   }
 
-  private merge(records: ProgramConfigurationRecord[]) {
+  private merge(records: ProgramConfigurationRecord[]): CatalogSnapshot {
     const bindings = new Map(this.fileBindings.map((entry) => [key(entry.contextGraphId, entry.operationIri), entry]));
     const routes = new Map(this.fileRoutes.map((entry) => [key(entry.contextGraphId, entry.operationIri), entry]));
     for (const record of records) {
@@ -87,24 +139,20 @@ export class SemanticProgramConfiguration {
     }
     const result = { bindings: [...bindings.values()], routes: [...routes.values()] };
     validateEffectiveProgramConfiguration(result.bindings, result.routes);
-    return result;
-  }
-
-  private publish(value: { bindings: SemanticProgramBinding[]; routes: Route[] }) {
-    this.config.programBindings = value.bindings;
-    this.config.programRoutes = value.routes;
-    this.recordIndex = new Map(this.records.map(record => [JSON.stringify([record.kind, record.contextGraphId, record.operationIri]), record]));
-    this.bindingIndex = new Map(value.bindings.map(binding => [key(binding.contextGraphId, binding.operationIri), binding]));
-    this.routeIndex = new Map(value.routes.map(route => [key(route.contextGraphId, route.operationIri), route]));
     const operations = new Map<string, Set<string>>();
     const add = (kind: Kind, graph: string, operation: string) => {
       const id = key(kind, graph);
       if (!operations.has(id)) operations.set(id, new Set());
       operations.get(id)!.add(operation);
     };
-    for (const binding of value.bindings) add('binding', binding.contextGraphId, binding.operationIri);
-    for (const route of value.routes) add('route', route.contextGraphId, route.operationIri);
-    for (const record of this.records) add(record.kind, record.contextGraphId, record.operationIri);
-    this.operationIndex = new Map([...operations].map(([id, keys]) => [id, [...keys].sort()]));
+    for (const binding of bindings.values()) add('binding', binding.contextGraphId, binding.operationIri);
+    for (const route of routes.values()) add('route', route.contextGraphId, route.operationIri);
+    for (const record of records) add(record.kind, record.contextGraphId, record.operationIri);
+    return {
+      ...result, bindingIndex: bindings, routeIndex: routes,
+      bindingPositions: new Map(result.bindings.map((binding, index) => [key(binding.contextGraphId, binding.operationIri), index])),
+      recordIndex: new Map(records.map(record => [JSON.stringify([record.kind, record.contextGraphId, record.operationIri]), record])),
+      operationIndex: new Map([...operations].map(([id, keys]) => [id, [...keys].sort()])),
+    };
   }
 }

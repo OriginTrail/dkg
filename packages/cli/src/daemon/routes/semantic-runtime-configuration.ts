@@ -1,3 +1,4 @@
+import { programBindingFor } from '../../semantic-runtime-configuration.js';
 import { isExplicitNodeOperator } from '../../auth.js';
 import { createHash } from 'node:crypto';
 
@@ -109,7 +110,7 @@ async function prepareBinding(ctx: RequestContext, raw: Record<string, unknown>)
       closed(child, ['contextGraphId', 'operationIri', 'programIri', 'bindingDigest']);
       const childGraph = canonicalProgramGraphId(child.contextGraphId), operation = operationIri(child.operationIri);
       await assertManager(ctx, 'binding', childGraph);
-      const selected = ctx.config.semanticRuntime?.programBindings?.find(item => item.contextGraphId === childGraph && item.operationIri === operation);
+      const selected = ctx.config.semanticRuntime ? programBindingFor(ctx.config.semanticRuntime, childGraph, operation) : undefined;
       if (!selected?.enabled) throw new SemanticProgramError('PROGRAM_CHILD_UNAVAILABLE', 'Each child must have an enabled local approval', 409);
       return { contextGraphId: childGraph, operationIri: operation,
         programIri: pin(child.programIri, selected.program.programIri, 'child programIri'),
