@@ -162,7 +162,7 @@ test('a number another suite took while the feeder was replaced is left to that 
   for (const node of edges.nodes) await edges.start(node);
   await edges.prepareLargeGraphAuthor(2, async () => {});
   assert.equal(await edges.prepareLargeGraphAuthor(3, async () => {}), edges.owner);
-  assert.ok(!edges.started.includes(edges.feeder) && !edges.feederRunning && !edges.feederUp);
+  assert.ok(!edges.claims(edges.feeder) && !edges.feederRunning && !edges.feederUp);
   assert.equal(edges.largeAuthor, edges.owner);
   // Nor does the cleanup take a folder for this run's that lost its claim some other way (removed from outside, and taken).
   rmSync(devnet.nodeDir(9), { recursive: true, force: true });
@@ -172,7 +172,7 @@ test('a number another suite took while the feeder was replaced is left to that 
   assert.ok(untouched(devnet, 10) && untouched(devnet, 9));
   assert.deepEqual(devnet.calls.slice(before), ['stop-node 7', 'stop-node 7', 'stop-node 8', 'stop-node 8']);
   assert.ok(!existsSync(devnet.nodeDir(7)) && !existsSync(devnet.nodeDir(8)));
-  assert.deepEqual(says, ['node9 is not this run\'s any more; it is left as it is']);
+  assert.deepEqual(says, []); // Unclaimed allocated nodes never enter the cleanup set.
 });
 
 test('a node another suite took after it was picked is left untouched, and the cleanup removes only nodes this run added', async t => {
@@ -198,7 +198,7 @@ test('a node another suite created while addnode ran is left untouched: a refuse
   await edges.start(edges.owner);
   await edges.start(edges.member1);
   await assert.rejects(edges.start(edges.member2), /temporary node 9 could not be added \(its folder, if any, is left as it is\): \[devnet\] node9 already exists/);
-  assert.deepEqual(edges.started.map(node => node.number), [7, 8]);
+  assert.deepEqual(edges.claimedNodes.map(node => node.number), [7, 8]);
   // The next run's reclaim of its own leftovers does not take it for one either.
   edges.reclaimLeftovers();
   edges.cleanup({ keep: false, failed: false });
@@ -227,7 +227,7 @@ test('a start interrupted while the node comes up is cancelled, and the cleanup 
   assert.ok(!existsSync(devnet.nodeDir(9)) && !existsSync(devnet.nodeDir(7)) && !existsSync(devnet.nodeDir(8)));
   assert.ok(untouched(devnet, 10));
   assert.ok(!devnet.calls.includes('stop-node 10'), devnet.calls.join(', '));
-  await assert.rejects(starting, /temporary node 9 could not be added \(it is removed at the cleanup\)/);
+  await assert.rejects(starting, /temporary node 9 could not be added \(its folder, if any, is left as it is\)/);
 });
 
 test('a node whose start failed after addnode created it is removed; a later run reclaims one a killed run left starting', async t => {
@@ -236,7 +236,7 @@ test('a node whose start failed after addnode created it is removed; a later run
   edges.allocate({ relay1: 'r1', relay2: 'r2' });
   await edges.start(edges.owner);
   await assert.rejects(edges.start(edges.member1), /temporary node 8 could not be added \(it is removed at the cleanup\): \[devnet\] node8 did not become ready/);
-  assert.deepEqual(edges.started.map(node => node.number), [7, 8]);
+  assert.deepEqual(edges.claimedNodes.map(node => node.number), [7, 8]);
   edges.cleanup({ keep: false, failed: false });
   assert.ok(!existsSync(devnet.nodeDir(7)) && !existsSync(devnet.nodeDir(8)));
   // A run killed outright (no cleanup) left node 9 in its starting state, next to another suite's node 10.

@@ -86,8 +86,8 @@ export class OneGraphEdges extends TemporaryEdges {
   get nodes() { return [this.curator, this.edgeA, this.edgeB, this.late].filter(Boolean); }
   /** The Edges that are not the curator. */
   get members() { return [this.edgeA, this.edgeB, this.late].filter(Boolean); }
-  /** The Edges this run has started so far. */
-  get running() { return this.nodes.filter(node => this.started.includes(node)); }
+  /** The Edges whose folders this run currently owns. */
+  get running() { return this.claimedNodes; }
 
   /**
    * The four Edges: the first four free numbers of 7, 8, 9, 10, or the four of
@@ -146,7 +146,7 @@ export class OneGraphEdges extends TemporaryEdges {
   keepLogs(offsets) {
     const kept = join(this.devnet.dir, 'one-graph-promotion', this.stamp);
     const ensure = () => mkdirSync(kept, { recursive: true });
-    for (const node of this.started) {
+    for (const node of this.claimedNodes) {
       if (!existsSync(this.devnet.logFile(node))) continue;
       ensure();
       copyFileSync(this.devnet.logFile(node), join(kept, `node${node.number}-${node.role}.daemon.log`));
