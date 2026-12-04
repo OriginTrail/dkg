@@ -230,7 +230,8 @@ describe('the on-chain policy of a context graph whose id is a number', () => {
 });
 
 describe('the StorageACK curation of a slot id', () => {
-  function ackHost(rows: Record<string, { onChainId?: string }>) {
+  type AckRows = Record<string, { onChainId?: string }>;
+  function ackHost(rows: AckRows, binding: object = {}) {
     const localPrivate = recorder(async (_id: string) => true);
     const chainRead = recorder(async (id: bigint) => (id === 42n ? 0 : 1));
     const host = {
@@ -239,6 +240,7 @@ describe('the StorageACK curation of a slot id', () => {
       isPrivateContextGraph: localPrivate,
       chain: { getContextGraphAccessPolicy: chainRead },
       log: { warn: () => undefined },
+      ...binding,
     };
     return { host, localPrivate, chainRead };
   }
@@ -247,6 +249,25 @@ describe('the StorageACK curation of a slot id', () => {
 
   it('is read from the chain, not from a private local graph named 42 that is registered as slot 7', async () => {
     const f = ackHost({ '42': { onChainId: '7' } });
+    expect(await curationOf(f.host, '42')).toBe(false);
+    expect(f.localPrivate.calls).toEqual([]);
+    expect(f.chainRead.calls).toEqual([[42n]]);
+    expect(f.host.onChainAccessPolicyCache.get('42')).toBe(0);
+  });
+
+  /** The reads an agent would answer for a graph named 42 bound to slot 7 only in its own metadata. */
+  const boundToSevenInMetadata = {
+    getContextGraphOnChainId: async () => '7',
+    resolveContextGraphOnChainIdBinding: async () => ({ onChainId: '7', provenance: 'ontology' }),
+    provenOnChainIdsFor: () => ['7'],
+  };
+
+  it.each<[string, AckRows, object]>([
+    ['has no subscription row', {}, {}],
+    ['has a row with no slot yet', { '42': {} }, {}],
+    ['is bound to slot 7 only in its metadata', {}, boundToSevenInMetadata],
+  ])('is read from the chain when a private local graph named 42 %s', async (_case, rows, binding) => {
+    const f = ackHost(rows, binding);
     expect(await curationOf(f.host, '42')).toBe(false);
     expect(f.localPrivate.calls).toEqual([]);
     expect(f.chainRead.calls).toEqual([[42n]]);

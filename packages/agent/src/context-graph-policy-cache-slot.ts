@@ -66,11 +66,13 @@ export async function contextGraphPolicyCacheKeyOf(
 }
 
 /**
- * Whether the local graph whose id is this slot id may answer for the slot: not
- * when its subscription row is bound to another slot. A local graph named "42"
- * registered as slot 7 says nothing about slot 42.
+ * Whether the local graph whose id is this slot id may answer for the slot:
+ * only when its subscription row is bound to that very slot. A graph merely
+ * named the number says nothing about the slot, whether it has no row, a row
+ * with no slot yet, a binding recorded only in its metadata, or a binding to
+ * another slot: a local graph named "42" may be slot 7, or not registered at
+ * all. The caller then reads the slot itself.
  */
 export function localGraphSpeaksForSlot(agentObject: object, slotId: string): boolean {
-  const boundTo = (agentObject as ContextGraphPolicyCacheSlotHost).subscribedContextGraphs?.get(slotId)?.onChainId;
-  return !boundTo || boundTo === slotId;
+  return (agentObject as ContextGraphPolicyCacheSlotHost).subscribedContextGraphs?.get(slotId)?.onChainId === slotId;
 }

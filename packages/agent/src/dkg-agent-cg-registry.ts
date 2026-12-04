@@ -1737,7 +1737,7 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
    *
    * Resolution order is ACK-specific and intentional:
    *   1. An immutable chain-event cache hit is authoritative (public or curated).
-   *   2. On cache miss, a local projection not bound to another slot may shortcut to curated.
+   *   2. On cache miss, a local projection bound to this very slot may shortcut to curated.
    *   3. Otherwise, lazily read the numeric target id from chain and cache a
    *      valid public/curated enum for subsequent ACKs.
    *
