@@ -17,6 +17,7 @@ async function readGraphKnowledgeAssetMetadataRows(
     `SELECT ?predicate ?object WHERE {
       GRAPH <${metaGraph}> { <${ual}> ?predicate ?object }
     }`,
+    { source: 'publisher.graphMetadata.read' },
   );
   if (result.type !== 'bindings') {
     throw new Error('Graph-scoped metadata SELECT expected a bindings result');
