@@ -18,6 +18,12 @@ const plans = () => React.createElement(PlansView);
 const text = (c: HTMLElement, id: string) => byTestId(c, id)?.textContent ?? '';
 const EDGE_LAB = `0x${'d1'.repeat(20)}`;
 const AGENT_RUNNER = `0x${'d2'.repeat(20)}`;
+const NEW_BUYER = `0x${'d3'.repeat(20)}`;
+/** A request a buyer's node signed for `accountId`, as that node copies it; its digest and signature are placeholders. */
+const signedRequest = (accountId: string, expiresAt = Math.floor(Date.now() / 1000) + 30 * 86_400) => ({
+  terms: { accountId, buyer: NEW_BUYER, maxCostPerEpoch: '3000000000000000000', expiresAt, nonce: '4' },
+  digest: `0x${'9a'.repeat(32)}`, buyerSignature: `0x${'9b'.repeat(65)}`,
+});
 
 describe('marketplace Plans › This epoch', () => {
   afterEach(async () => {
@@ -131,13 +137,43 @@ describe('marketplace Plans › Funding', () => {
     await waitUntil(() => byTestId(c, `mkt-grant-${EDGE_LAB}`) === null, 'the buyer to go');
     expect(node.writes[0]).toMatchObject({ method: 'DELETE', path: `/api/marketplace/accounts/7/buyers/${EDGE_LAB}` });
 
-    const buyer = `0x${'d3'.repeat(20)}`;
+    // Another node's buyer comes with the request that buyer's node signed, and is added on exactly its terms.
+    const signed = signedRequest('7');
     await click(byTestId(c, 'mkt-grant-add'));
-    await type(byTestId(c, 'mkt-grant-buyer'), buyer);
-    await type(byTestId(c, 'mkt-grant-limit'), '3');
+    await type(byTestId(c, 'mkt-grant-consent'), JSON.stringify(signed));
+    expect(text(c, 'mkt-grant-terms')).toContain(NEW_BUYER);
+    expect(text(c, 'mkt-grant-terms')).toContain('3 TRAC');
+    expect(byTestId(c, 'mkt-grant-limit')).toBeNull();
     await click(byTestId(c, 'mkt-grant-send'));
-    await waitUntil(() => byTestId(c, `mkt-grant-${buyer}`) !== null, 'the new buyer');
-    expect(node.writes[1]).toMatchObject({ method: 'POST', path: '/api/marketplace/accounts/7/buyers', body: { buyer, maxCostPerEpoch: '3000000000000000000' } });
+    await waitUntil(() => byTestId(c, `mkt-grant-${NEW_BUYER}`) !== null, 'the new buyer');
+    expect(node.writes[1]).toEqual({
+      method: 'POST', path: '/api/marketplace/accounts/7/buyers',
+      body: { buyer: NEW_BUYER, maxCostPerEpoch: '3000000000000000000', expiresAt: signed.terms.expiresAt, buyerSignature: signed.buyerSignature },
+    });
+  });
+
+  it('adds no buyer from a request that is not a signed one, is for an account this node does not own, or has expired', async () => {
+    const node = useNode('active');
+    useSubpages.setState({ plans: 'funding' });
+    const c = await render(plans());
+    await waitForText(c, 'Access you give');
+    await click(byTestId(c, 'mkt-grant-add'));
+    const send = () => byTestId(c, 'mkt-grant-send') as HTMLButtonElement;
+    expect(send().disabled).toBe(true);
+    await type(byTestId(c, 'mkt-grant-consent'), '{"terms":');
+    expect(text(c, 'mkt-grant-consent-problem')).toBe('This is not a request signed by a buyer\'s node. Paste it exactly as that node copied it.');
+    expect(send().disabled).toBe(true);
+    await type(byTestId(c, 'mkt-grant-consent'), JSON.stringify({ ...signedRequest('7'), buyerSignature: 'signed' }));
+    expect(text(c, 'mkt-grant-consent-problem')).toContain('This is not a request signed by a buyer\'s node');
+    await type(byTestId(c, 'mkt-grant-consent'), JSON.stringify(signedRequest('9')));
+    expect(text(c, 'mkt-grant-consent-problem')).toBe('This request is for account 9, which this node does not own.');
+    expect(byTestId(c, 'mkt-grant-terms')).toBeNull();
+    expect(send().disabled).toBe(true);
+    await type(byTestId(c, 'mkt-grant-consent'), JSON.stringify(signedRequest('7', Math.floor(Date.now() / 1000) - 60)));
+    expect(text(c, 'mkt-grant-consent-problem')).toContain('This request expired');
+    expect(send().disabled).toBe(true);
+    await click(send());
+    expect(node.writes).toEqual([]);
   });
 
   it('changes the grant of the row picked last, when Change is clicked on another row with the form open', async () => {

@@ -1,19 +1,21 @@
 // Plans › Funding, beside the sources: the access this node gives (other
 // nodes that may pay for their plans from accounts it owns) and the access it
 // asked for (consents it signed for other owners' accounts), both from the
-// node's account read. Removing a buyer says what it stops before the
-// click; a request the owner can no longer add is said to be out of date,
-// and can be signed again. Using an account a browser wallet owns is in
-// WalletGrant.tsx.
+// node's account read. Another node's buyer is added with the request that
+// buyer's node signed, on exactly its terms. Removing a buyer says what it
+// stops before the click; a request the owner can no longer add is said to
+// be out of date, and can be signed again. Using an account a browser wallet
+// owns is in WalletGrant.tsx.
 import React, { useState } from 'react';
 import { Badge } from '../../../components/ds/Badge.js';
-import { copy } from '../../copy.generated.js';
+import { copy, type CopyKey } from '../../copy.generated.js';
 import { marketplaceApi } from '../../api/client.js';
-import type { ConsentSigned, Grant } from '../../api/types.js';
-import { fmtAt, fmtHex, fmtTrac, weiOfTrac } from '../../amounts.js';
+import type { Consent, ConsentSigned, Grant } from '../../api/types.js';
+import { fmtAt, fmtHex, fmtTrac, tracOfWei, weiOfTrac } from '../../amounts.js';
 import { ErrorCard, useLoad } from '../../shared.js';
 import { DestructiveAction } from '../../parts/Confirm.js';
 import { CopyButton } from '../../parts/CopyButton.js';
+import { Facts } from '../../parts/Item.js';
 
 const DAY = 86_400;
 
@@ -34,42 +36,100 @@ export function LimitFields({ limit, days, setLimit, setDays }: { limit: string;
   );
 }
 
+const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+const isDecimal = (v: unknown): v is string => typeof v === 'string' && /^\d+$/.test(v);
+
+function parsed(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A buyer's signed request, as its node gives it to copy (Plans › Funding):
+ * the terms the buyer signed (account, buyer wallet, limit per epoch, expiry
+ * and the account's grant nonce), their digest and the buyer's signature.
+ * Null for anything else.
+ */
+export function consentOf(text: string): Consent | null {
+  const v = parsed(text);
+  if (!isRecord(v) || !isRecord(v.terms)) return null;
+  const t = v.terms;
+  const valid = isDecimal(t.accountId) && typeof t.buyer === 'string' && /^0x[0-9a-fA-F]{40}$/.test(t.buyer) && isDecimal(t.maxCostPerEpoch)
+    && Number.isSafeInteger(t.expiresAt) && isDecimal(t.nonce)
+    && typeof v.digest === 'string' && /^0x[0-9a-fA-F]{64}$/.test(v.digest)
+    && typeof v.buyerSignature === 'string' && /^0x(?:[0-9a-fA-F]{2})+$/.test(v.buyerSignature);
+  if (!valid) return null;
+  const terms = { accountId: t.accountId, buyer: t.buyer, maxCostPerEpoch: t.maxCostPerEpoch, expiresAt: t.expiresAt, nonce: t.nonce } as Consent['terms'];
+  return { terms, digest: v.digest as string, buyerSignature: v.buyerSignature as string };
+}
+
+/** Why a pasted request cannot be added: not a buyer's signed request, for an account this node does not own, or expired. */
+function consentProblem(consent: Consent | null, accounts: string[], now: number): CopyKey | null {
+  if (!consent) return 'grants.consent.invalid';
+  if (!accounts.includes(consent.terms.accountId)) return 'grants.consent.account';
+  return consent.terms.expiresAt <= now ? 'grants.consent.expired' : null;
+}
+
+/** Adding another node's buyer from the request it signed, or (`initial`) changing a grant's limit and expiry. */
 function GrantForm({ accounts, initial, onDone, onCancel }: {
+  /** The accounts this node owns. */
   accounts: string[];
   /** A grant to change; absent: a new buyer. */
   initial?: Given;
   onDone: () => void; onCancel: () => void;
 }): React.ReactElement {
-  const [accountId, setAccountId] = useState(initial?.accountId ?? accounts[0] ?? '');
-  const [buyer, setBuyer] = useState(initial?.buyer ?? '');
+  const [pasted, setPasted] = useState('');
   const [limit, setLimit] = useState(initial ? initial.maxCostPerEpochTrac.replace(/\.0$/, '') : '5');
   const [days, setDays] = useState('30');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<unknown>(null);
+  const now = Math.floor(Date.now() / 1000);
   const wei = weiOfTrac(limit);
   const d = Number(days);
-  const addressOk = /^0x[0-9a-fA-F]{40}$/.test(buyer);
-  const ok = !!wei && Number.isInteger(d) && d > 0 && addressOk && accountId !== '';
+  // Held in this form only: a request is never written anywhere else.
+  const consent = initial || pasted.trim() === '' ? null : consentOf(pasted.trim());
+  const problem = initial || pasted.trim() === '' ? null : consentProblem(consent, accounts, now);
+  const ok = initial ? !!wei && Number.isInteger(d) && d > 0 : !!consent && problem === null;
   const send = () => {
     if (!ok || busy) return;
-    const limits = { maxCostPerEpoch: wei!.toString(), expiresAt: Math.floor(Date.now() / 1000) + d * DAY };
     setBusy(true); setErr(null);
-    (initial ? marketplaceApi.setBuyerLimits(accountId, buyer, limits) : marketplaceApi.addBuyer(accountId, { ...limits, buyer }))
-      .then(onDone).catch(setErr).finally(() => setBusy(false));
+    const sent = initial
+      ? marketplaceApi.setBuyerLimits(initial.accountId, initial.buyer, { maxCostPerEpoch: wei!.toString(), expiresAt: now + d * DAY })
+      // The terms as the buyer signed them, with its signature: the contract adds the buyer only if they match.
+      : marketplaceApi.addBuyer(consent!.terms.accountId, {
+        buyer: consent!.terms.buyer, maxCostPerEpoch: consent!.terms.maxCostPerEpoch, expiresAt: consent!.terms.expiresAt, buyerSignature: consent!.buyerSignature,
+      });
+    sent.then(onDone).catch(setErr).finally(() => setBusy(false));
   };
   return (
     <div className="ds-card-nested mkt-form" data-testid="mkt-grant-form">
-      {!initial && (
+      {initial ? <LimitFields limit={limit} days={days} setLimit={setLimit} setDays={setDays} /> : (
         <>
-          <label className="mkt-field"><span data-copy="grants.account">{copy('grants.account')}</span>
-            <select className="ds-input mkt-input" value={accountId} data-testid="mkt-grant-account" onChange={(e) => setAccountId(e.target.value)}>
-              {accounts.map((a) => <option key={a} value={a}>{copy('treasury.account', { id: a })}</option>)}
-            </select></label>
-          <label className="mkt-field"><span data-copy="grants.buyer">{copy('grants.buyer')}</span>
-            <input className="ds-input mkt-input mkt-mono" value={buyer} placeholder="0x…" aria-invalid={buyer !== '' && !addressOk} data-testid="mkt-grant-buyer" onChange={(e) => setBuyer(e.target.value.trim())} /></label>
+          <label className="mkt-field mkt-field--stack"><span data-copy="grants.consent">{copy('grants.consent')}</span>
+            <textarea className="ds-input mkt-input mkt-mono" rows={4} value={pasted} spellCheck={false} autoComplete="off" aria-invalid={problem !== null}
+              data-testid="mkt-grant-consent" onChange={(e) => setPasted(e.target.value)} /></label>
+          <p className="mkt-muted mkt-xs" data-copy="grants.consent.help">{copy('grants.consent.help')}</p>
+          {problem && (
+            <div className="mkt-xs" role="alert" data-testid="mkt-grant-consent-problem" data-copy={problem}>
+              {copy(problem, { id: consent?.terms.accountId ?? '', t: consent ? fmtAt(consent.terms.expiresAt) : '' })}
+            </div>
+          )}
+          {consent && !problem && (
+            <>
+              <Facts testId="mkt-grant-terms" rows={[
+                { key: 'grants.account', value: <span className="mkt-mono">{consent.terms.accountId}</span> },
+                { key: 'grants.buyer', value: <span className="mkt-mono">{consent.terms.buyer}</span> },
+                { key: 'grants.col.limit', value: copy('ov.trac', { trac: tracOfWei(consent.terms.maxCostPerEpoch) }) },
+                { key: 'grants.col.until', value: fmtAt(consent.terms.expiresAt) },
+              ]} />
+              <p className="mkt-muted mkt-xs" data-copy="grants.consent.terms">{copy('grants.consent.terms')}</p>
+            </>
+          )}
         </>
       )}
-      <LimitFields limit={limit} days={days} setLimit={setLimit} setDays={setDays} />
       <div className="mkt-muted mkt-xs" data-copy="treasury.tx.note">{copy('treasury.tx.note')}</div>
       {err ? <ErrorCard err={err} onRetry={send} /> : null}
       <div className="mkt-fork mkt-gate-actions">

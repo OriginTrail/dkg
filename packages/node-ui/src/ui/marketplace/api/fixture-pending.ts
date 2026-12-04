@@ -491,6 +491,8 @@ function buyerOverlay(scenario: FixtureScenario, memory: FixtureMemory, world: F
   const b = (req.body ?? {}) as Record<string, unknown>;
   const add = /^\/accounts\/(\d+)\/buyers$/.exec(route);
   if (method === 'POST' && add && typeof b.buyer === 'string' && b.buyer.toLowerCase() !== I.buyerWallet) {
+    // As the node: another node's buyer is added only with the consent it signed. The grant keeps its terms, not the signature.
+    if (typeof b.buyerSignature !== 'string') return refuse(400, 'ConsentMissing', [b.buyer]);
     giveGrant(world, memory.buyer, add[1]!, b.buyer, { maxCostPerEpoch: String(b.maxCostPerEpoch ?? '0'), expiresAt: Number(b.expiresAt ?? 0) });
   }
   const limits = /^\/accounts\/(\d+)\/buyers\/(0x[0-9a-fA-F]{40})\/limits$/.exec(route);

@@ -67,6 +67,13 @@ describe('the fixture node', () => {
     expect(s.steps.map((x) => [x.state, x.fromEpoch, x.toEpoch])).toEqual([['paid', 665, 665], ['scheduled', 666, 670], ['none', 671, null]]);
     expect(s.steps[1]!.totalTrac).toBe('25.0');
   });
+
+  it('adds another node\'s buyer only with the consent that buyer signed, as a node does', async () => {
+    vi.stubGlobal('fetch', fixtureNodeFetch(createFixtureNode('active')));
+    const terms = { buyer: `0x${'d3'.repeat(20)}`, maxCostPerEpoch: '3000000000000000000', expiresAt: fixtureWorld().now + 30 * 86_400 };
+    await expect(marketplaceApi.addBuyer('7', terms)).rejects.toMatchObject({ code: 'ConsentMissing' });
+    await expect(marketplaceApi.addBuyer('7', { ...terms, buyerSignature: `0x${'9b'.repeat(65)}` })).resolves.toMatchObject({ txHash: expect.any(String) });
+  });
 });
 
 describe('what the pages send to a node', () => {
