@@ -241,6 +241,7 @@
     "@opentelemetry/sdk-metrics": "^2.8.0",
     "@types/js-yaml": "^4.0.9",
     "@vitest/coverage-v8": "^4.0.18",
+    "main-event": "1.0.5",
     "vitest": "^4.0.18"
   },
   "publishConfig": {
