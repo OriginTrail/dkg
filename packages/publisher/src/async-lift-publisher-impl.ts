@@ -10,9 +10,10 @@ import { createLiftRetentionAccess, type LiftRetentionAccess } from './async-lif
 import { lifecycleKeyOfJob } from './lift-job-store-selectors.js';
 import { AsyncLiftQueueScheduler } from './async-lift-queue-scheduler.js';
 import { LiftJobChainObservations } from './lift-job-chain-observations.js';
+import { classifyLiftJobOwnershipMode } from './async-lift-ownership-mode.js';
 import { committedLiftJob, type CommittedLiftJob } from './lift-job-committed.js';
 import { bestEffortNotify } from './best-effort-notify.js';
-import { createOperationContext, resolveWithinAbort } from '@origintrail-official/dkg-core';
+import { asyncAdmissionUsage, createOperationContext, resolveWithinAbort } from '@origintrail-official/dkg-core';
 import { isPendingPublishTransactionStatus } from '@origintrail-official/dkg-chain';
 import {
   ChainProofRetrySchedule,
@@ -2934,7 +2935,10 @@ export class TripleStoreAsyncLiftPublisher
     // only where canonical evidence is observed: a finalized write is local completion.
     if (validated.status === 'included') this.chainObservations.receipt(job.jobId, validated.broadcast.txHash, validated.timestamps.includedAt ?? this.now());
     const canonical = committedLiftJob(this.chainObservations.project(validated), job);
-    await this.persistJobRecord(canonical);
+    // Every proof-bearing write fences observations, including recovery and ambiguous commits.
+    const finish = canonical.claim && classifyLiftJobOwnershipMode(canonical) === 'proof-bound'
+      ? asyncAdmissionUsage.beginLiftWalletWrite(canonical.claim.walletId, this.now()) : undefined;
+    try { await this.persistJobRecord(canonical); } finally { finish?.(); }
     const { status, jobId } = canonical;
     if (status === 'accepted') completionTrace.acceptedPrimaryCommitted(jobId);
     if (status === 'finalized') {

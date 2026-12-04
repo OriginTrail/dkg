@@ -245,17 +245,24 @@ export class AsyncAdmissionUsage {
     safely(() => getMetrics().asyncLiftConfiguredWallets.record(this.wallets.configuredCount));
   }
 
-  liftWalletBusy(walletId: string, atMs: number): void {
-    safely(() => this.wallets.markBusy(walletId, atMs));
+  liftWalletBusy(walletId: string, atMs: number, leaseExpiresAtMs?: number): void {
+    safely(() => this.wallets.markBusy(walletId, atMs, leaseExpiresAtMs));
   }
 
   liftWalletFree(walletId: string, atMs: number): void {
     safely(() => this.wallets.markFree(walletId, atMs));
   }
 
-  /** A read of a wallet's lock: `usable` is true while an unexpired active lock is held. */
-  liftWalletObserved(walletId: string, usable: boolean, atMs: number): void {
-    safely(() => this.wallets.observe(walletId, usable, atMs));
+  beginLiftWalletWrite(walletId: string, atMs: number, leaseExpiresAtMs?: number): () => void {
+    let finish = () => {};
+    safely(() => { finish = this.wallets.beginOwnershipWrite(walletId, atMs, leaseExpiresAtMs); });
+    return () => safely(finish);
+  }
+
+  /** A read of a wallet's lock: `usable` includes proof-bound ownership, which has no time-based expiry. */
+  beginLiftWalletObservation(walletId: string): (usable: boolean, atMs: number, leaseExpiresAtMs?: number) => void {
+    const observed = this.wallets.beginObservation(walletId);
+    return (usable, atMs, leaseExpiresAtMs) => safely(() => observed(usable, atMs, leaseExpiresAtMs));
   }
 
   /**

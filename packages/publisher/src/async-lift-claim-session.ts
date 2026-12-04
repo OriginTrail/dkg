@@ -1,3 +1,4 @@
+import { classifyLiftJobOwnershipMode, type LiftJobOwnershipMode } from './async-lift-ownership-mode.js';
 import type { AsyncLiftJournalCompletion, JournalOperation, JournalSection } from './async-lift-journal-completion.js';
 import { AsyncLiftWalletPersistence, walletLockJobIdFromRef, type WalletLockRecord, type WalletLockSnapshot } from './async-lift-wallet-persistence.js';
 import { completionTrace } from './async-lift-completion-trace.js';
@@ -21,7 +22,6 @@ import type {
   ExecutionFailureEvidence,
 } from './async-lift-publisher-types.js';
 import { StaleLiftJobClaimError } from './async-lift-publisher-types.js';
-import { isHeldForChainProof } from './async-lift-retry-disposition.js';
 import { assertLiftJobTransition } from './lift-job-states.js';
 import { withKeyedLocks } from './keyed-lock.js';
 import { requireActiveLiftJobClaim, type CommittedLiftJob } from './lift-job-committed.js';
@@ -156,32 +156,7 @@ type AsyncLiftClaimProcessingDecision =
   | Exclude<AsyncLiftClaimProcessingOutcome, { readonly kind: 'recovered' }>
   | { readonly kind: 'recover'; readonly claim: ActiveLiftJobClaim };
 
-export type LiftJobOwnershipMode = 'released' | 'lease-bound' | 'proof-bound';
-
-/** The single lifecycle policy for whether and how a job owns its signing wallet. */
-export function classifyLiftJobOwnershipMode(job: PersistedLiftJob): LiftJobOwnershipMode {
-  switch (job.status) {
-    case 'accepted':
-    case 'finalized':
-      return 'released';
-    case 'claimed':
-    case 'validated':
-      return 'lease-bound';
-    case 'broadcast':
-    case 'included':
-      return 'proof-bound';
-    case 'failed':
-      if (!isHeldForChainProof(job)) return 'released';
-      // A legacy/incomplete held failure can prove that some transaction existed without naming
-      // its signer. It may keep the current claim only by lease; expiry cannot be ignored until
-      // durable evidence binds the transaction to this wallet.
-      return liftJobCheckedSigner(job) ? 'proof-bound' : 'lease-bound';
-    default: {
-      const exhaustive: never = job;
-      return exhaustive;
-    }
-  }
-}
+export { classifyLiftJobOwnershipMode, type LiftJobOwnershipMode } from './async-lift-ownership-mode.js';
 
 export interface AsyncLiftClaimCoordinatorDependencies {
   readonly journalCompletion: AsyncLiftJournalCompletion;
@@ -297,7 +272,7 @@ export class AsyncLiftClaimCoordinator {
           status: 'active',
           claimToken,
           lastHeartbeatAt: now,
-        });
+        }, 'lease-bound');
         asyncAdmissionUsage.recordLiftClaim(Math.max(current.timestamps.acceptedAt, current.timestamps.lastRetriedAt ?? 0, current.timestamps.lastRecoveredAt ?? 0), now);
         return committed;
       });
@@ -504,7 +479,7 @@ export class AsyncLiftClaimCoordinator {
         status: 'active',
         claimToken: job.claim?.claimToken,
         lastHeartbeatAt: this.config.now(),
-      });
+      }, classifyLiftJobOwnershipMode(job));
       return;
     }
 
@@ -947,9 +922,10 @@ export class AsyncLiftClaimCoordinator {
     return decodedLiftJobOrThrow(await this.dependencies.readStatus(jobId));
   }
 
-  private async writeWalletLock(lock: WalletLockRecord): Promise<void> {
-    await this.walletLocks.write(lock);
-    if (lock.status === 'active') asyncAdmissionUsage.liftWalletBusy(lock.walletId, this.config.now());
+  private async writeWalletLock(lock: WalletLockRecord, mode: LiftJobOwnershipMode): Promise<void> {
+    const finish = lock.status === 'active'
+      ? asyncAdmissionUsage.beginLiftWalletWrite(lock.walletId, this.config.now(), mode === 'lease-bound' ? lock.expiresAt : undefined) : () => {};
+    try { await this.walletLocks.write(lock); } finally { finish(); }
     claimTrace.emit('wallet_lock_written', { jobId: lock.jobId, expiresAt: lock.expiresAt, lockStatus: lock.status }, lock.walletId);
   }
 
@@ -962,11 +938,13 @@ export class AsyncLiftClaimCoordinator {
   }
 
   private async hasActiveWalletLock(walletId: string, trace: ClaimLockTrace): Promise<boolean> {
+    const observed = asyncAdmissionUsage.beginLiftWalletObservation(walletId);
     const ownership = await this.walletLocks.readOwnership(walletId);
     const lock = ownership?.lock ?? null;
     const job = ownership?.job ?? null;
     const usableActiveLock = job !== null && lock !== null && this.isUsableActiveLock(lock, job);
-    asyncAdmissionUsage.liftWalletObserved(walletId, usableActiveLock, this.config.now());
+    observed(usableActiveLock, this.config.now(),
+      job && classifyLiftJobOwnershipMode(job) === 'lease-bound' ? lock?.expiresAt : undefined);
     trace.emit('wallet_checked', {
       usableActiveLock, matching: job !== null && lock !== null && this.lockMatchesJob(lock, job),
       ownershipMode: job === null ? 'absent' : classifyLiftJobOwnershipMode(job),
