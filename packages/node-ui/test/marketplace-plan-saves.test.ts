@@ -32,6 +32,8 @@ function planNode() {
   const node = { plan: null as PlanRequest | null, puts: [] as PlanRequest[], from: [] as number[], failReads: 0, answerAtOnce: true };
   const pending: Array<{ resolve: () => void; reject: (e: unknown) => void }> = [];
   vi.spyOn(pendingApi, 'changePlan').mockImplementation(({ plan: p, fromEpoch }: PlanChangeRequest) => {
+    // As the route: a plan saved without the epoch it starts from is refused.
+    if (!Number.isInteger(fromEpoch)) return Promise.reject(new MarketplaceError({ status: 400, code: 'InvalidRequest', message: 'fromEpoch is required', retryable: false }));
     node.puts.push(p);
     node.from.push(fromEpoch);
     const land = (): PlanChangeAnswer => { node.plan = p; return { plan: asNode(p), fromEpoch, schedule: { epoch: 664, renew: p.renew, renewUntilEpoch: p.renewUntilEpoch ?? null, steps: [], sourceHolds: null } }; };
@@ -164,7 +166,9 @@ describe('marketplace plan saves', () => {
     await expect(save).rejects.toMatchObject({ code: 'Offline' });
     node.answerAtOnce = true;
     const a = planOf('1000000000000000000');
-    await expect(savePlanFor(older, a), 665).resolves.toBe('saved');
+    await expect(savePlanFor(older, a, 665)).resolves.toBe('saved');
     expect(node.plan).toEqual(a);
+    // The older save goes out from the epoch its confirmation named.
+    expect(node.from).toEqual([665, 665]);
   });
 });
