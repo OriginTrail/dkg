@@ -111,7 +111,9 @@ export function GrantsPanel({ ownedAccounts, epoch }: { ownedAccounts: string[];
           {ownedAccounts.length > 0 && !form && <button type="button" className="ds-btn" data-testid="mkt-grant-add" data-copy="grants.add" onClick={() => setForm({})}>{copy('grants.add')}</button>}
         </div>
         <p className="mkt-muted mkt-xs" data-copy="grants.given.intro">{copy('grants.given.intro')}</p>
-        {form && <GrantForm accounts={ownedAccounts} initial={form.edit} onCancel={() => setForm(null)} onDone={() => { setForm(null); a.reload(); }} />}
+        {/* One form per grant: Change on another row opens that row's grant, not the last one's terms. */}
+        {form && <GrantForm key={form.edit ? `${form.edit.accountId}:${form.edit.buyer}` : 'new'} accounts={ownedAccounts} initial={form.edit}
+          onCancel={() => setForm(null)} onDone={() => { setForm(null); a.reload(); }} />}
         {a.err && !a.data ? <ErrorCard err={a.err} onRetry={a.reload} /> : null}
         {a.data && given.length === 0 && <div className="mkt-muted mkt-sm" data-copy="grants.given.none">{copy('grants.given.none')}</div>}
         {a.data && given.length > 0 && (

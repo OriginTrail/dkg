@@ -17,6 +17,7 @@ import { editedNode, waitUntil, type Json } from './helpers/marketplace-nodes.js
 const plans = () => React.createElement(PlansView);
 const text = (c: HTMLElement, id: string) => byTestId(c, id)?.textContent ?? '';
 const EDGE_LAB = `0x${'d1'.repeat(20)}`;
+const AGENT_RUNNER = `0x${'d2'.repeat(20)}`;
 
 describe('marketplace Plans › This epoch', () => {
   afterEach(async () => {
@@ -137,6 +138,22 @@ describe('marketplace Plans › Funding', () => {
     await click(byTestId(c, 'mkt-grant-send'));
     await waitUntil(() => byTestId(c, `mkt-grant-${buyer}`) !== null, 'the new buyer');
     expect(node.writes[1]).toMatchObject({ method: 'POST', path: '/api/marketplace/accounts/7/buyers', body: { buyer, maxCostPerEpoch: '3000000000000000000' } });
+  });
+
+  it('changes the grant of the row picked last, when Change is clicked on another row with the form open', async () => {
+    const node = useNode('active');
+    useSubpages.setState({ plans: 'funding' });
+    const c = await render(plans());
+    await waitForText(c, 'agent-runner');
+    await click(byTestId(c, `mkt-grant-change-${EDGE_LAB}`));
+    expect((byTestId(c, 'mkt-grant-limit') as HTMLInputElement).value).toBe('5');
+    await click(byTestId(c, `mkt-grant-change-${AGENT_RUNNER}`));
+    // The form holds the second row's grant now, not the first's terms.
+    expect((byTestId(c, 'mkt-grant-limit') as HTMLInputElement).value).toBe('2');
+    await type(byTestId(c, 'mkt-grant-limit'), '4');
+    await click(byTestId(c, 'mkt-grant-send'));
+    await waitUntil(() => node.writes.length === 1, 'the new limits to be sent');
+    expect(node.writes[0]).toMatchObject({ method: 'POST', path: `/api/marketplace/accounts/7/buyers/${AGENT_RUNNER}/limits`, body: { maxCostPerEpoch: '4000000000000000000' } });
   });
 
   it('shows the access this node asked for, and uses an account a browser wallet owns, signed in the wallet', async () => {
