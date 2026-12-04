@@ -488,5 +488,54 @@
     "api": "vitest.exclude",
     "count": 1,
     "reason": "Existing reviewed routing from testnet-canary f2cacb9c6 / PR #2473: evm-adapter remains required in the dedicated EVM scope. Real manifest/discovery tests enforce that execution route."
+  },
+  {
+    "key": "packages/node-ui/e2e/specs/publishing-conviction.spec.ts:D1:7784ad2c286f9030f659de2711a2e6cae8f6098c",
+    "path": "packages/node-ui/e2e/specs/publishing-conviction.spec.ts",
+    "api": "test.fixme",
+    "count": 1,
+    "reason": "#3462: pre-existing on canary cc4506c847; newly visible through Playwright fixture imports. Deferred UI scenarios and network availability guards require separate execution triage."
+  },
+  {
+    "key": "packages/node-ui/e2e/specs/publishing-conviction.spec.ts:D1:9ac63b70d6c44db21344704943c305a7b9154f03",
+    "path": "packages/node-ui/e2e/specs/publishing-conviction.spec.ts",
+    "api": "test.fixme",
+    "count": 1,
+    "reason": "#3462: pre-existing on canary cc4506c847; newly visible through Playwright fixture imports. Deferred UI scenarios and network availability guards require separate execution triage."
+  },
+  {
+    "key": "packages/node-ui/e2e/specs/publishing-conviction.spec.ts:D1:c72b8d4fb7be96cc85d0d75aa95f2de2e133c997",
+    "path": "packages/node-ui/e2e/specs/publishing-conviction.spec.ts",
+    "api": "test.fixme",
+    "count": 1,
+    "reason": "#3462: pre-existing on canary cc4506c847; newly visible through Playwright fixture imports. Deferred UI scenarios and network availability guards require separate execution triage."
+  },
+  {
+    "key": "packages/node-ui/e2e/specs/publishing-conviction.spec.ts:D1:e817a3a8fb0ec2d3a532aaa0fa6ac95e0fb66a6f",
+    "path": "packages/node-ui/e2e/specs/publishing-conviction.spec.ts",
+    "api": "test.fixme",
+    "count": 1,
+    "reason": "#3462: pre-existing on canary cc4506c847; newly visible through Playwright fixture imports. Deferred UI scenarios and network availability guards require separate execution triage."
+  },
+  {
+    "key": "packages/node-ui/e2e/specs/publishing-conviction.spec.ts:D1:98fb7410520e110ea34d7e0380d290639a2cd3b7",
+    "path": "packages/node-ui/e2e/specs/publishing-conviction.spec.ts",
+    "api": "test.skip",
+    "count": 1,
+    "reason": "#3462: pre-existing on canary cc4506c847; newly visible through Playwright fixture imports. Deferred UI scenarios and network availability guards require separate execution triage."
+  },
+  {
+    "key": "packages/node-ui/e2e/specs/publishing-conviction.spec.ts:D1:232ebcb2ac5bb43c76cb45f5206603852d0ccd7d",
+    "path": "packages/node-ui/e2e/specs/publishing-conviction.spec.ts",
+    "api": "test.fixme",
+    "count": 1,
+    "reason": "#3462: pre-existing on canary cc4506c847; newly visible through Playwright fixture imports. Deferred UI scenarios and network availability guards require separate execution triage."
+  },
+  {
+    "key": "packages/node-ui/e2e/specs/devnet/wm-swm-vm-ui-cycle.devnet.spec.ts:D1:cb67fcef66af591be251a6f2f09b2df4cef36465",
+    "path": "packages/node-ui/e2e/specs/devnet/wm-swm-vm-ui-cycle.devnet.spec.ts",
+    "api": "test.fixme",
+    "count": 1,
+    "reason": "#3462: pre-existing on canary cc4506c847; newly visible through Playwright fixture imports. Deferred UI scenarios and network availability guards require separate execution triage."
   }
 ]
