@@ -1,3 +1,4 @@
+import { hasImmutablePromoteRecoveryFormat } from './async-promote-format.js';
 import { isBoundPromoteRequest } from './bound-promote-request.js';
 /**
  * Async Promote Queue — utils.
@@ -332,7 +333,7 @@ export function classifyJobPayload(binding: string | undefined): PromoteJobParse
     // state), so — like every other malformed field — it is `malformed`, never `unknown`.
     if (typeof parsed['state'] !== 'string' || parsed['state'].length === 0) return { kind: 'malformed' };
     if (!isPromoteRequest(parsed['request'])) return { kind: 'malformed' };
-    if (parsed['request'].recoveryBinding !== undefined && parsed['formatVersion'] !== 4) return { kind: 'malformed' };
+    if (parsed['request'].recoveryBinding !== undefined && !hasImmutablePromoteRecoveryFormat(parsed['formatVersion'])) return { kind: 'malformed' };
     if (!isFiniteNumber(parsed['enqueuedAt']) || !isFiniteNumber(parsed['updatedAt'])) return { kind: 'malformed' };
     if (!isRecord(parsed['attempt'])) return { kind: 'malformed' };
     if (!isFiniteNumber(parsed['attempt']['count']) || !isFiniteNumber(parsed['attempt']['maxRetries'])) {
