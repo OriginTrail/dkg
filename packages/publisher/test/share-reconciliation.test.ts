@@ -129,7 +129,7 @@ describe('retained share reconciliation', () => {
     await store.insert(serializeJobRecord({ ...job, jobId: 'zz-last-competing-job' }, DEFAULT_PROMOTE_CONTROL_GRAPH_URI).jobQuads);
     expect(await queue.reconcileShare(input)).toMatchObject({ outcome: 'unproven', reason: 'ambiguous' });
   });
-  it.each(['replacement', 'new competitor', 'context-only change', 'pruned job'] as const)('refuses an external %s between hydration and certification', async change => {
+  it.each(['replacement', 'new competitor', 'context-only change', 'context term type', 'payload term type', 'pruned job'] as const)('refuses an external %s between hydration and certification', async change => {
     const id = await complete();
     const original = (await queue.getStatus(id))!;
     await store.insert(Array.from({ length: 300 }, (_, i) => serializeJobRecord({ ...original,
@@ -144,10 +144,11 @@ describe('retained share reconciliation', () => {
           await store.insert(serializeJobRecord({ ...original, result: undefined }, DEFAULT_PROMOTE_CONTROL_GRAPH_URI).jobQuads);
         } else if (change === 'new competitor') {
           await store.insert(serializeJobRecord({ ...original, jobId: 'late-competitor' }, DEFAULT_PROMOTE_CONTROL_GRAPH_URI).jobQuads);
-        } else if (change === 'context-only change') {
-          const index = { graph: DEFAULT_PROMOTE_CONTROL_GRAPH_URI, subject: jobSubject(id), predicate: PROMOTE_CONTEXT_GRAPH_ID };
-          await store.deleteByPattern(index);
-          await store.insert([{ ...index, object: literal('other-context') }]);
+        } else if (change === 'context-only change' || change === 'context term type' || change === 'payload term type') {
+          const predicate = change === 'payload term type' ? PROMOTE_PAYLOAD : PROMOTE_CONTEXT_GRAPH_ID;
+          const term = serializeJobRecord(original, DEFAULT_PROMOTE_CONTROL_GRAPH_URI).jobQuads.find(q => q.predicate === predicate)!;
+          await store.deleteByPattern({ graph: term.graph, subject: term.subject, predicate });
+          await store.insert([{ ...term, object: change === 'context-only change' ? literal('other-context') : term.object + '@en' }]);
         } else {
           await store.deleteByPattern({ graph: DEFAULT_PROMOTE_CONTROL_GRAPH_URI, subject: jobSubject(id) });
         }
