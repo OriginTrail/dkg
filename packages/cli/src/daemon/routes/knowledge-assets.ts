@@ -1548,6 +1548,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         try {
           pub = await agent.publishFromFinalizedAssertion(contextGraphId, name, { subGraphName, ...opts, ...publishStorageLane });
         } catch (firstErr: any) {
+          if (respondRetryablePublishAuthorityError(res, firstErr, { contextGraphId, name, subGraphName })) return;
           // #1116 (review B): code-first, message fallback. The publisher now
           // stamps `code: 'CG_NOT_REGISTERED'` on this throw; match on it and
           // keep the message regex for back-compat (older publisher builds /
@@ -1592,6 +1593,8 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
       } catch (e: any) {
         const obligation = confirmedCatalogObligationResponse(e);
         if (obligation !== null) return jsonResponse(res, 207, obligation);
+        // Classify the serialized authority marker before reading optional error text.
+        if (respondRetryablePublishAuthorityError(res, e, { contextGraphId, name, subGraphName })) return;
         const msg = e?.message ?? String(e);
         // A vm/publish on a KA that hasn't been finalized, or hasn't been
         // shared to SWM, is a caller precondition error (4xx), not a
@@ -1635,7 +1638,6 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
           return jsonResponse(res, 400, noFundedPublisherWalletBody(msg));
         }
         if (respondIfPcaFundingUnknown(res, e)) return;
-        if (respondRetryablePublishAuthorityError(res, e, { contextGraphId, name, subGraphName })) return;
         // A transient chain-RPC transport failure (all endpoints exhausted /
         // receipt lookup failed / timeout) is retryable -> 503/504, matching
         // /api/context-graph/register. Keyed strictly on err.code, so an

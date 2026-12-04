@@ -40,11 +40,13 @@ const PUBLISH_AUTHORITY_RETRY_AFTER_SECONDS = '1';
  */
 export function respondRetryablePublishAuthorityError(
   res: RequestContext["res"],
-  e: any,
+  e: unknown,
   context: { contextGraphId: string; name: string; subGraphName?: string },
 ): boolean {
   if (!isRetryableContextGraphAuthorityUnavailableError(e)) return false;
-  const site = typeof e.site === 'string' && RECIPIENT_AUTHORITY_SITES.has(e.site) ? e.site : undefined;
+  const rawSite = optionalErrorString(e, 'site');
+  const site = rawSite && RECIPIENT_AUTHORITY_SITES.has(rawSite) ? rawSite : undefined;
+  const message = optionalErrorString(e, 'message') ?? 'Context graph authority is temporarily unavailable';
   process.stderr.write(`[DKG-Daemon] ${JSON.stringify({
     event: 'knowledge_asset_publish_authority_unavailable',
     code: e.code,
@@ -52,9 +54,19 @@ export function respondRetryablePublishAuthorityError(
     ...(site ? { causeSite: site } : {}),
     ...context,
   })}\n`);
-  jsonResponse(res, 503, { code: e.code, error: sanitizeRpcMessage(e.message ?? String(e)), retryable: true },
+  jsonResponse(res, 503, { code: e.code, error: sanitizeRpcMessage(message), retryable: true },
     undefined, { 'Retry-After': PUBLISH_AUTHORITY_RETRY_AFTER_SECONDS });
   return true;
+}
+
+/** Serialized markers may carry malformed or unreadable optional diagnostics. */
+function optionalErrorString(error: object, field: 'site' | 'message'): string | undefined {
+  try {
+    const value: unknown = Reflect.get(error, field);
+    return typeof value === 'string' ? value : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
