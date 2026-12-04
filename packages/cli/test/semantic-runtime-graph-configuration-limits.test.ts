@@ -168,6 +168,38 @@ describe('graph-scoped durable Program configuration', () => {
     expect(() => new SemanticProgramConfiguration(store as any, {})).toThrow('PROGRAM_CONFIGURATION_REVISION_MISMATCH');
   });
 
+  it('publishes only committed detached updates and preserves file defaults and route conflicts', () => {
+    const store = open(), original = binding(0);
+    const config: SemanticRuntimeConfig = { programBindings: [original], programRoutes: [route(0)] };
+    const manager = new SemanticProgramConfiguration(store, config);
+    const update = { ...original, enabled: false };
+    manager.write('binding', original.contextGraphId, original.operationIri, update, 0, owner);
+    update.enabled = true;
+    expect(manager.bindingFor(original.contextGraphId, original.operationIri)?.enabled).toBe(false);
+    const fail = vi.spyOn(store, 'writeProgramConfiguration').mockImplementationOnce(() => { throw Error('disk unavailable'); });
+    expect(() => manager.write('binding', original.contextGraphId, original.operationIri, original, 1, owner)).toThrow('disk unavailable');
+    expect(manager.inspect('binding', original.contextGraphId, original.operationIri)?.revision).toBe(1);
+    expect(manager.bindingFor(original.contextGraphId, original.operationIri)?.enabled).toBe(false);
+    fail.mockRestore();
+    expect(() => manager.write('binding', original.contextGraphId, original.operationIri,
+      { ...original, operationIri: 'urn:wrong' }, 1, owner)).toThrow('PROGRAM_CONFIGURATION_ID_MISMATCH');
+    expect(() => manager.write('binding', original.contextGraphId, route(0).operationIri,
+      { ...original, operationIri: route(0).operationIri }, 0, owner)).toThrow('AMBIGUOUS_PROGRAM_ROUTE');
+    manager.write('route', original.contextGraphId, route(0).operationIri, null, 0, owner);
+    expect(config.programRoutes).toEqual([]);
+    manager.write('binding', original.contextGraphId, route(0).operationIri,
+      { ...original, operationIri: route(0).operationIri }, 0, owner);
+    expect(manager.inspect('binding', original.contextGraphId, route(0).operationIri)?.revision).toBe(1);
+    const restored = new SemanticProgramConfiguration(store, { programBindings: [original], programRoutes: [route(0)] });
+    for (const kind of ['binding', 'route'] as const) {
+      expect(restored.list(kind, original.contextGraphId)).toEqual(manager.list(kind, original.contextGraphId));
+      for (const item of manager.list(kind, original.contextGraphId))
+        expect(manager.inspect(kind, original.contextGraphId, item.operationIri)).toEqual(item);
+    }
+    expect(restored.page(original.contextGraphId)).toEqual(manager.page(original.contextGraphId));
+    expect(manager.page(original.contextGraphId).items.map(item => item.operationIri)).toEqual([route(0).operationIri]);
+  });
+
   it('checks invocation authority in its own bounded graph after independent approvals exceed 256', async () => {
     const effective = [...bindings(256, 'tenant-one'), binding(0, 'tenant-two')];
     const query = vi.fn(); const agent = { query };

@@ -1,3 +1,4 @@
+import { programBindingFor } from './semantic-runtime-configuration.js';
 import type { SemanticProgramBinding, SemanticRuntimeConfig } from '@origintrail-official/dkg-semantic-runtime';
 import { programBindingDigest } from './semantic-runtime-program-bindings.js';
 import { SemanticProgramError } from './semantic-runtime-types.js';
@@ -42,7 +43,7 @@ export interface PinnedApprovalVisitor<N, R> {
  * approval pins one above it; how deep the tree may nest is the visitor's to check.
  */
 export function walkPinnedApprovals<N, R>(
-  bindings: readonly SemanticProgramBinding[] | undefined,
+  bindings: readonly SemanticProgramBinding[] | ((graph: string, operation: string) => SemanticProgramBinding | undefined) | undefined,
   root: SemanticProgramBinding,
   visitor: PinnedApprovalVisitor<N, R>,
 ): { result: N } | { refused: R } {
@@ -53,7 +54,9 @@ export function walkPinnedApprovals<N, R>(
     const children: Array<{ pin: PinnedChild; approval: SemanticProgramBinding; result: N }> = [];
     for (const pin of approval.typescript?.children ?? []) {
       const key = keyOf(pin.contextGraphId, pin.operationIri);
-      const child = bindings?.find(item => item.contextGraphId === pin.contextGraphId && item.operationIri === pin.operationIri);
+      const child = typeof bindings === 'function'
+        ? bindings(pin.contextGraphId, pin.operationIri)
+        : bindings?.find(item => item.contextGraphId === pin.contextGraphId && item.operationIri === pin.operationIri);
       let isPinned: boolean | undefined;
       const pinned = () => (isPinned ??= child !== undefined && programBindingDigest(child) === pin.bindingDigest);
       const before = walked.has(key) ? { result: walked.get(key) as N } : undefined;
@@ -76,7 +79,7 @@ export function walkPinnedApprovals<N, R>(
  * complete pinned approval tree, including children that are only declared.
  */
 export function assertChildApprovalsAuthorized(binding: SemanticProgramBinding, config: SemanticRuntimeConfig, caller: string): void {
-  walkPinnedApprovals<void, never>(config.programBindings, binding, {
+  walkPinnedApprovals<void, never>((graph, operation) => programBindingFor(config, graph, operation), binding, {
     reach({ pin, approval: child, pinned, ancestors }) {
       if (ancestors.includes(keyOf(pin.contextGraphId, pin.operationIri)) || ancestors.length >= MAX_PROGRAM_COMPOSITION_DEPTH)
         throw new SemanticProgramError('PROGRAM_COMPOSITION_LIMIT', 'Program grants are cyclic or too deep', 403);
