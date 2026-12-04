@@ -72,11 +72,11 @@ export const GRAPH_OWNER_RETRY_AFTER_MS = 60_000;
 export const GRAPH_OWNER_FAILURE_MEMORY_MS = 10 * 60_000;
 
 /** What the owner route uses of the agent. */
-export interface GraphOwnerRoutePorts {
+export interface GraphOwnerConnectionPorts {
   /** The peers of the graph's owner, newest first; empty when this node owns the graph or none is current. */
   ownerPeerIds(contextGraphId: string, signal: AbortSignal): Promise<readonly string[]>;
   isConnected(peerId: string): boolean;
-  /** Connect to the peer, through a relay when that is the only route; true once it takes shares. */
+  /** Connect to the peer, through a relay when that is the only route; true once connected. */
   connect(peerId: string, signal: AbortSignal): Promise<boolean>;
   /** False while the peer is not to be tried again after a failed connection. */
   mayConnect(peerId: string): boolean;
@@ -86,6 +86,11 @@ export interface GraphOwnerRoutePorts {
   inConnectOrder(peerIds: readonly string[]): readonly string[];
   connectFailed(peerId: string): void;
   connectSucceeded(peerId: string): void;
+}
+
+export interface GraphOwnerRoutePorts extends GraphOwnerConnectionPorts {
+  /** A share route additionally waits for the share protocol before returning true. */
+  connect(peerId: string, signal: AbortSignal): Promise<boolean>;
   /** Make the peer a follower of the graph, so that the share's fan-out sends to it. */
   noteFollower(contextGraphId: string, peerId: string): void;
 }
@@ -102,6 +107,17 @@ export interface GraphOwnerRoutePorts {
  */
 export async function routeShareToGraphOwner(
   ports: GraphOwnerRoutePorts,
+  contextGraphId: string,
+  options: { readonly timeoutMs?: number; readonly attempts?: number } = {},
+): Promise<readonly string[]> {
+  const routed = await connectToGraphOwner(ports, contextGraphId, options);
+  for (const peerId of routed) ports.noteFollower(contextGraphId, peerId);
+  return routed;
+}
+
+/** Bounded owner discovery and connection shared by pulls and share routing. Never throws. */
+export async function connectToGraphOwner(
+  ports: GraphOwnerConnectionPorts,
   contextGraphId: string,
   options: { readonly timeoutMs?: number; readonly attempts?: number } = {},
 ): Promise<readonly string[]> {
@@ -127,7 +143,6 @@ export async function routeShareToGraphOwner(
       ports.connectFailed(peerId);
     }
   }
-  for (const peerId of routed) ports.noteFollower(contextGraphId, peerId);
   return routed;
 }
 
