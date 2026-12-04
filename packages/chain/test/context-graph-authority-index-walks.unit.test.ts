@@ -21,7 +21,7 @@ import type { ContextGraphAuthorityIndexId } from '../src/chain-adapter.js';
 import type { RawContextGraphAuthorityIndexEvent } from
   '../src/context-graph-authority-index-reducer.js';
 import { RpcRequestGovernor } from '../src/rpc-request-governor.js';
-import { MemoryAuthorityIndexStore } from './helpers/context-graph-authority-index.js';
+import { MemoryAuthorityIndexStore, ScopedAuthorityIndexStore } from './helpers/context-graph-authority-index.js';
 
 const OWNER = `0x${'11'.repeat(20)}`;
 const AUTHORITY = `0x${'33'.repeat(20)}`;
@@ -338,6 +338,41 @@ describe('durable authority-index walks under a throttled RPC budget', () => {
     expect(view.has('42' as ContextGraphAuthorityIndexId)).toBe(true);
     expect((store.record!.value as { cursor: { deploymentBlockNumber: number } }).cursor)
       .toMatchObject({ deploymentBlockNumber: 0 });
+  });
+
+  it('keeps earlier indexed graphs when a repeated pinned lookup advances the deployment block', async () => {
+    const store = new ScopedAuthorityIndexStore();
+    await new ContextGraphAuthorityIndex(store).view(directRead(5_000));
+    const restarted = new ContextGraphAuthorityIndex(store);
+    const later = { blockNumber: 4_500, pinned: true };
+    expect(await restarted.deploymentCoverageFromBlockNumber(SCOPE, later)).toBe(DEPLOY_BLOCK);
+    const pages: Array<readonly [number, number]> = [];
+    const view = await restarted.view({ ...directRead(5_100), deploymentBlockNumber: later.blockNumber,
+      deploymentBlockPinned: true, readPage: async (from, to) => {
+        pages.push([from, to]); return EVENTS.filter(event => event.blockNumber >= from && event.blockNumber <= to);
+      } });
+    expect(view.has('1' as ContextGraphAuthorityIndexId)).toBe(true);
+    expect(store.invalidate).not.toHaveBeenCalled();
+    expect(pages[0]?.[0]).toBe(5_000 - HOLDBACK + 1);
+    expect((store.records.get(SCOPE)!.value as { cursor: { deploymentBlockNumber: number } }).cursor.deploymentBlockNumber).toBe(DEPLOY_BLOCK);
+    expect(await restarted.deploymentCoverageFromBlockNumber('another-contract', later)).toBe(later.blockNumber);
+  });
+
+  it('still rebuilds a rejected old checkpoint at a later deployment after a chain reset', async () => {
+    const store = new MemoryAuthorityIndexStore();
+    await new ContextGraphAuthorityIndex(store).view(directRead(5_000));
+    const resetHash = (block: number) => `0x${(block + 0xabcdef).toString(16).padStart(64, '0')}`;
+    const replacement = { ...creation(42n, 4_600), blockHash: resetHash(4_600) };
+    const pages: number[] = [];
+    const view = await new ContextGraphAuthorityIndex(store).view({ ...directRead(5_100),
+      deploymentBlockNumber: 4_500, deploymentBlockPinned: true,
+      finalized: { number: 5_100, hash: resetHash(5_100) }, readBlockHash: async block => resetHash(block),
+      readPage: async (from, to) => { pages.push(from); return from <= 4_600 && to >= 4_600 ? [replacement] : []; },
+    });
+    expect(store.invalidations).toHaveLength(1);
+    expect(pages[0]).toBe(4_500);
+    expect(view.has('1' as ContextGraphAuthorityIndexId)).toBe(false);
+    expect(view.has('42' as ContextGraphAuthorityIndexId)).toBe(true);
   });
 
   it('resumes from the stored deployment block while admission keeps its checkpoint', async () => {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { checkpointDeploymentBound } from './context-graph-authority-deployment-bound.js';
 import {
   type ContextGraphAuthorityIndexCheckpoint,
   type ContextGraphAuthorityIndexStore,
@@ -253,21 +254,21 @@ export class ContextGraphAuthorityIndex {
   }
 
   /**
-   * The first block a scan of `scope` resumes from for this deployment lookup:
-   * the looked-up block, or, for a lookup that could not pin it, the block the
-   * stored checkpoint was reduced from (see `deploymentBlockPinned`). A chain
-   * event log anchor must cover the history from here.
+   * Conservative coverage floor for this scoped address. A higher repeated
+   * lookup cannot hide an earlier checkpoint; an unpinned lookup may resume
+   * its stored floor. The scan still admits that checkpoint against live hashes.
+   * A chain event log anchor must cover the history from here.
    */
   async deploymentCoverageFromBlockNumber(
     scope: string,
     lookup: ContextGraphAuthorityIndexDeploymentLookup,
   ): Promise<number> {
-    if (lookup.pinned || this.#closed) return lookup.blockNumber;
+    if (this.#closed) return lookup.blockNumber;
     for (const key of this.bootstrap === undefined ? [scope]
       : [`${scope}:trusted-bootstrap:${this.bootstrap.trustDomain}`, scope]) {
       const record = await this.#repository.forScope(key).load();
       if (record.kind === 'checkpoint') {
-        return Math.max(lookup.blockNumber, record.checkpoint.cursor.deploymentBlockNumber);
+        return checkpointDeploymentBound(lookup, record.checkpoint.cursor.deploymentBlockNumber);
       }
     }
     return lookup.blockNumber;
@@ -578,9 +579,9 @@ export class ContextGraphAuthorityIndex {
       return admitted;
     };
     // Starts this scan on the repository under `key`, with bounds fixed there.
-    // An unpinned lookup resumes the stored checkpoint from the block it was
-    // reduced from, if that block is on this side of the anchor and admission
-    // keeps the history; otherwise the scan starts from the lookup's block.
+    // Preserve earlier indexed history against a later lookup, or resume a
+    // stored floor on an unpinned lookup. Live hash admission must keep that
+    // checkpoint; a reset/reorg rebuilds from the requested lookup as before.
     const startRepositoryScan = async (key: string): Promise<Readonly<{
       repositoryScan: RepositoryScan;
       durable: ContextGraphAuthorityIndexRepositoryRecord;
@@ -588,9 +589,9 @@ export class ContextGraphAuthorityIndex {
       const repository = this.#repository.forScope(key);
       const initial = await repository.load();
       let bound = requestedDeploymentBlockNumber;
-      if (input.deploymentBlockPinned === false && initial.kind === 'checkpoint') {
+      if (initial.kind === 'checkpoint') {
         const stored = initial.checkpoint.cursor.deploymentBlockNumber;
-        if (stored > bound && stored <= finalizedNumber) bound = stored;
+        if (stored <= finalizedNumber) bound = checkpointDeploymentBound({ blockNumber: bound, pinned: input.deploymentBlockPinned !== false }, stored);
       }
       const durable = await admit({ key, repository }, initial, bound);
       const deploymentBlockNumber = durable.kind === 'checkpoint' ? bound : requestedDeploymentBlockNumber;

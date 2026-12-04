@@ -9,7 +9,8 @@
 #   2. all nodes survive a Hub `setContractAddress` event without dropping
 #      the chain connection (`hub-rotation: reloaded`-style log lines);
 #   3. /api/status keeps returning the same chainId after the rotation
-#      (proves the adapter swapped contracts in-place rather than dying).
+#      (proves the adapter swapped contracts in-place rather than dying);
+#   4. the same readable registered graphs retain authority through a 180s window.
 #
 # This does NOT exhaustively test the rotation behavior (that's the
 # evm-adapter-hub-rotation.e2e.test.ts unit suite). It's a runtime
@@ -23,6 +24,9 @@ HARDHAT_PORT="${HARDHAT_PORT:-8545}"
 API_PORT_BASE="${API_PORT_BASE:-9201}"
 AUTH_TOKEN=$(grep -v '^#' "$DEVNET_DIR/node1/auth.token" 2>/dev/null | head -1 || echo "")
 AUTH_HEADER="Authorization: Bearer $AUTH_TOKEN"
+AUTHORITY_STATE=$(mktemp "${TMPDIR:-/tmp}/dkg-hub-authority.XXXXXX") || exit 1
+trap 'rm -f "$AUTHORITY_STATE"' EXIT
+AUTHORITY_PROBE="$REPO_ROOT/scripts/lib/qa/hub-rotation-authority.mjs"
 
 PASS=0
 FAIL=0
@@ -69,6 +73,14 @@ else
     PRE_CHAIN[n]="$cid"
   done
 
+  AUTHORITY_CAPTURED=false
+  if node "$AUTHORITY_PROBE" capture "$DEVNET_DIR" "$API_PORT_BASE" "$AUTHORITY_STATE"; then
+    AUTHORITY_CAPTURED=true
+    ok "registered graph authority captured before rotation"
+  else
+    fail "could not establish pre-rotation registered authority"
+  fi
+
   # Read current Hub admin (Hardhat deployer = account 0) and call
   # setContractAddress with the EXISTING address — a no-op that still
   # emits ContractAddressSet, exercising the listener without breaking
@@ -114,6 +126,13 @@ else
       fail "node $n: chainId drift after rotation (pre=${PRE_CHAIN[n]}, post=$cid)"
     fi
   done
+  if [ "$AUTHORITY_CAPTURED" = true ]; then
+    if node "$AUTHORITY_PROBE" observe "$DEVNET_DIR" "$API_PORT_BASE" "$AUTHORITY_STATE"; then
+      ok "registered graph authority survived the delayed rotation window"
+    else
+      fail "registered graph authority was lost after Hub rotation"
+    fi
+  fi
 fi
 
 # --- 3. Rotation log signal (best-effort, never fails) ---

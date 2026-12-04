@@ -153,6 +153,20 @@ describe('resolveContractDeployBlockNumber: the immutable deploy block needs no 
       .toEqual({ blockNumber: 0, pinned: false });
   });
 
+  it.each(['event', 'self-heal'])('keeps address deployment evidence across Hub %s invalidation', async mode => {
+    const primary = archiveProvider();
+    const a = makeAdapter([primary]);
+    expect(await a.resolveContractDeployBlockNumber(CONTRACT, 'unit', 'Contract')).toBe(DEPLOY_BLOCK);
+    const reads = primary.getCode.calls.length;
+    if (mode === 'event') a.applyHubRotationEventName('Token');
+    else a.invalidateAllBoundContracts();
+    expect(await a.resolveContractDeployBlockNumber(MIXED_CASE_CONTRACT, 'unit', 'Contract')).toBe(DEPLOY_BLOCK);
+    expect(primary.getCode.calls).toHaveLength(reads);
+    // New addresses still need their own search; a preserved old key cannot authorize them.
+    await a.resolveContractDeployBlockNumber('0x00000000000000000000000000000000000000bb', 'unit', 'Contract');
+    expect(primary.getCode.calls.length).toBeGreaterThan(reads);
+  });
+
   it('invalidatePublishPreflightCache drops the cached deploy block, so the next call re-resolves', async () => {
     const primary = archiveProvider();
     const a = makeAdapter([primary]);
