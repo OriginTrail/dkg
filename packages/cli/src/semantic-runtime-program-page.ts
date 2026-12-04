@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 export interface ProgramPageOptions {
   limit?: number;
   cursor?: string;
@@ -15,7 +17,8 @@ export function programPage<T extends { operationIri: string; binding?: { enable
   if (!Number.isInteger(limit) || limit < 1 || limit > 256) throw new Error('INVALID_PROGRAM_PAGE');
   const search = options.search ?? '';
   const prefixes = [...new Set(options.excludeProgramPrefixes ?? [])].sort();
-  const scope = JSON.stringify([graph, options.caller ?? '', search, prefixes]);
+  // Requests repeat their filters; bind the cursor without duplicating unbounded filter text.
+  const scope = createHash('sha256').update(JSON.stringify([graph, options.caller ?? '', search, prefixes])).digest('base64url');
   let after = '';
   if (options.cursor) {
     try {
