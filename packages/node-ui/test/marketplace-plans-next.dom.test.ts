@@ -177,6 +177,8 @@ describe('marketplace Plans › Funding', () => {
 
   it('sends nothing for a consent the account has moved past, and prepares it again', async () => {
     const node = useNode('active');
+    // The wallet's transactions go to the sample chain, not to the node's routes: watch them there.
+    const walletSend = vi.spyOn(node, 'walletSend');
     useSubpages.setState({ plans: 'funding' });
     const c = await render(plans());
     await waitForText(c, 'Use an account from my wallet');
@@ -189,10 +191,13 @@ describe('marketplace Plans › Funding', () => {
     // Its owner changed the account's grants elsewhere after this was prepared.
     await click(byTestId(c, 'mkt-wallet-sign'));
     await waitForText(c, 'Account 14\'s grants changed after this was prepared, so the contract would refuse it. Nothing was sent for it.');
+    expect(walletSend).not.toHaveBeenCalled();
     await click(byTestId(c, 'mkt-wallet-prepare-again'));
     await waitForText(c, 'Your wallet sends one transaction:');
     await click(byTestId(c, 'mkt-wallet-sign'));
     await waitForText(c, 'Account 14 can pay for this node\'s plan from epoch 665.');
+    expect(walletSend).toHaveBeenCalledTimes(1);
+    expect(walletSend.mock.results[0]?.value).toMatchObject({ landed: true });
     expect(node.writes.map((w) => `${w.method} ${w.path}`)).toEqual(['POST /api/marketplace/accounts/14/wallet-grant', 'POST /api/marketplace/accounts/14/wallet-grant']);
   });
 
