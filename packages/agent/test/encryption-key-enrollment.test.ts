@@ -15,7 +15,7 @@ afterEach(async () => {
   for (const directory of directories.splice(0)) await rm(directory, { recursive: true, force: true });
 });
 async function directory() { const dir = await mkdtemp(join(tmpdir(), 'dkg-enrollment-')); directories.push(dir); return dir; }
-async function signed(challenge: EncryptionKeyEnrollment, wallet: ethers.HDNodeWallet) {
+async function signed(challenge: EncryptionKeyEnrollment, wallet: ethers.HDNodeWallet | ethers.Wallet) {
   return {
     agentAddress: wallet.address, enrollmentId: challenge.enrollmentId,
     ...signWorkspaceEncryptionKey(wallet.address, wallet.privateKey, challenge.publicEncryptionKey),
@@ -127,11 +127,52 @@ describe('encryption-only node custody for external agents', () => {
     await writeFile(blocker, 'blocked');
     const write = vi.spyOn(agent as any, 'keystorePath').mockReturnValue(join(blocker, 'agent-keystore.json'));
     const input = await signed(challenge, wallet);
-    await expect(agent.activateEncryptionKeyEnrollment(input)).rejects.toThrow(/EEXIST|ENOTDIR|not a directory/i);
+    await expect(agent.activateEncryptionKeyEnrollment(input)).rejects.toMatchObject({ name: 'AgentKeystoreReadError', reason: 'read' });
     expect(persist).not.toHaveBeenCalled();
     expect(agent.hasLocalAgent(wallet.address)).toBe(false);
     write.mockRestore();
     await expect(agent.activateEncryptionKeyEnrollment(input)).resolves.toMatchObject({ agentAddress: wallet.address });
+  });
+
+  it('serializes enrollment activation with rotation and preserves both keys and revocation', async () => {
+    const dataDir = await directory();
+    const agent = await DKGAgent.create({ name: 'overlap', dataDir, listenHost: '127.0.0.1', listenPort: 0, chainAdapter: new MockChainAdapter() });
+    agents.push(agent); await agent.start();
+    const original = await agent.registerAgent('custody-owner');
+    const oldKeyId = original.workspaceEncryptionKeys[0].encryptionKeyId;
+    const challenge = await agent.prepareEncryptionKeyEnrollment(original.agentAddress);
+    const input = await signed(challenge, new ethers.Wallet(original.privateKey!));
+    let entered!: () => void, release!: () => void;
+    const saving = new Promise<void>(resolve => { entered = resolve; });
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const save = agent.saveToKeystore.bind(agent);
+    let blocked = false;
+    const writes = vi.spyOn(agent, 'saveToKeystore').mockImplementation(async (record, options) => {
+      if (!blocked && record.workspaceEncryptionKeys.some(key => key.encryptionKeyId === challenge.encryptionKeyId)) {
+        blocked = true; entered(); await held;
+      }
+      return save(record, options);
+    });
+    const activation = agent.activateEncryptionKeyEnrollment(input);
+    await saving;
+    const rotation = agent.rotateWorkspaceEncryptionKey(original.agentAddress, { retireOld: true });
+    let writesBeforeRelease: number;
+    try { await new Promise(resolve => setImmediate(resolve)); writesBeforeRelease = writes.mock.calls.length; }
+    finally { release(); }
+    const [activated, rotated] = await Promise.all([activation, rotation]);
+    expect(writesBeforeRelease).toBe(1);
+    const current = agent.listLocalAgents().find(record => record.agentAddress === original.agentAddress)!;
+    const disk = JSON.parse(await readFile(join(dataDir, 'agent-keystore.json'), 'utf8'))[original.agentAddress.toLowerCase()];
+    const expected = new Set([oldKeyId, activated.encryptionKeyId, rotated.newKeyId]);
+    for (const record of [current, disk]) {
+      expect(new Set(record.workspaceEncryptionKeys.map((key: { encryptionKeyId: string }) => key.encryptionKeyId))).toEqual(expected);
+      expect(record.workspaceEncryptionKeys.find((key: { encryptionKeyId: string }) => key.encryptionKeyId === oldKeyId))
+        .toMatchObject({ revokedAt: expect.any(String), revocationProof: expect.any(String) });
+      expect(record.workspaceEncryptionKeys.find((key: { encryptionKeyId: string }) => key.encryptionKeyId === activated.encryptionKeyId))
+        .toMatchObject({ privateEncryptionKey: expect.any(String) });
+    }
+    expect(rotated.retiredKeyId).toBe(oldKeyId);
+    writes.mockRestore();
   });
 
   it('restores encryption custody with no signing key, token, default identity or graph grants', async () => {
