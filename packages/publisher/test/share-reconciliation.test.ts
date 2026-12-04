@@ -1,7 +1,7 @@
 import { computeCanonicalGraphScopedAuthorSealDigestV1 } from '@origintrail-official/dkg-core';
 import { shareEvidenceMatchesRequest } from '../src/share-completion-evidence.js';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { OxigraphStore } from '@origintrail-official/dkg-storage';
+import { OxigraphStore, StoreResponseTooLargeError } from '@origintrail-official/dkg-storage';
 import { TripleStoreAsyncPromoteQueue } from '../src/async-promote-queue-impl.js';
 import { validateShareReconciliationInput } from '../src/share-reconciliation.js';
 import { DEFAULT_PROMOTE_CONTROL_GRAPH_URI, PROMOTE_PAYLOAD, PROMOTE_CONTEXT_GRAPH_ID, jobSubject, literal, serializeJobRecord } from '../src/async-promote-queue-utils.js';
@@ -148,6 +148,24 @@ describe('retained share reconciliation', () => {
     expect(await queue.reconcileShare(input)).toMatchObject({ outcome: 'unproven', reason: 'incomplete_inventory',
       inventory: { complete: false }, mutationRetryAllowed: false });
     expect(changed).toBe(true);
+  });
+  it('shrinks oversized payload batches and still certifies the entire inventory', async () => {
+    const id = await complete();
+    const job = (await queue.getStatus(id))!;
+    await store.insert(serializeJobRecord({ ...job, jobId: 'second', request: { ...request, assertionName: 'second' },
+      result: undefined }, DEFAULT_PROMOTE_CONTROL_GRAPH_URI).jobQuads);
+    const query = store.query.bind(store);
+    let split = false;
+    vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
+      if (sparql.includes('SELECT DISTINCT ?job ?payload ?ctx')) throw new StoreResponseTooLargeError(512, 600);
+      if (sparql.includes('VALUES ?job') && !split) {
+        split = true;
+        throw new StoreResponseTooLargeError(512, 600);
+      }
+      return query(sparql, options);
+    });
+    expect(await queue.reconcileShare(input)).toMatchObject({ outcome: 'proven', jobId: id, mutationRetryAllowed: false });
+    expect(split).toBe(true);
   });
   it('waits for a competing fallback replacement instead of proving a temporarily incomplete inventory', async () => {
     await complete();

@@ -1,10 +1,13 @@
 import { createHash } from 'node:crypto';
-import { controlStoreOptions, type TripleStore } from '@origintrail-official/dkg-storage';
+import { controlStoreOptions, isStoreResponseTooLargeError, type TripleStore } from '@origintrail-official/dkg-storage';
 import { PROMOTE_CONTEXT_GRAPH_ID, PROMOTE_PAYLOAD, jobSubject, parseJobPayload, parseLiteral } from './async-promote-queue-utils.js';
 import type { PromoteJob } from './async-promote-queue-types.js';
 import { isSafeJobId } from './job-id.js';
 
 export const RECONCILIATION_BATCH_SIZE = 256;
+// Full payloads and compact (subject, digest) directories have different wire costs.
+const BODY_RESPONSE_BYTES = 16 * 1024 * 1024;
+const DIRECTORY_RESPONSE_BYTES = 64 * 1024 * 1024;
 type Failure = 'incomplete_inventory' | 'conflicting_evidence' | 'unavailable';
 type Locked = <T>(read: () => Promise<T>) => Promise<T>;
 const stringType = '<http://www.w3.org/2001/XMLSchema#string>';
@@ -24,6 +27,8 @@ export async function readReconciliationInventory(
 ): Promise<Failure | undefined> {
   const signal = AbortSignal.timeout(10_000);
   const options = { ...controlStoreOptions('share', 'publisher.asyncPromote.reconcile'), signal };
+  const bodyOptions = { ...options, maxResponseBytes: BODY_RESPONSE_BYTES };
+  const directoryOptions = { ...options, maxResponseBytes: DIRECTORY_RESPONSE_BYTES };
   const subjects = `SELECT DISTINCT ?job WHERE { GRAPH <${graph}> { ?job ?p ?o } }`;
   const fingerprints = new Map<string, string>();
   function inspect(row: Record<string, string>, certify: boolean): Failure | undefined {
@@ -43,9 +48,12 @@ export async function readReconciliationInventory(
       ?job ?p ?o .
       OPTIONAL { ?job <${PROMOTE_PAYLOAD}> ?payload }
       OPTIONAL { ?job <${PROMOTE_CONTEXT_GRAPH_ID}> ?ctx }
-    } } LIMIT ${RECONCILIATION_BATCH_SIZE + 1}`, options));
-    if (small.type !== 'bindings') return 'incomplete_inventory';
-    if (small.bindings.length <= RECONCILIATION_BATCH_SIZE) {
+    } } LIMIT ${RECONCILIATION_BATCH_SIZE + 1}`, bodyOptions)).catch(error => {
+      if (isStoreResponseTooLargeError(error)) return undefined;
+      throw error;
+    });
+    if (small && small.type !== 'bindings') return 'incomplete_inventory';
+    if (small && small.bindings.length <= RECONCILIATION_BATCH_SIZE) {
       for (const row of small.bindings) {
         const failure = inspect(row, false);
         if (failure) return failure;
@@ -54,19 +62,24 @@ export async function readReconciliationInventory(
     }
 
     // This first directory only schedules work. It carries no proof authority.
-    const directory = await locked(() => store.query(subjects, options));
+    const directory = await locked(() => store.query(subjects, directoryOptions));
     if (directory.type !== 'bindings') return 'incomplete_inventory';
     const prefix = jobSubject('');
     const keys = directory.bindings.map(row => row.job);
     if (keys.some(key => !key?.startsWith(prefix) || !isSafeJobId(key.slice(prefix.length)))) return 'incomplete_inventory';
 
-    for (let offset = 0; offset < keys.length; offset += RECONCILIATION_BATCH_SIZE) {
+    let batchSize = RECONCILIATION_BATCH_SIZE;
+    for (let offset = 0; offset < keys.length;) {
       signal.throwIfAborted();
-      const batch = keys.slice(offset, offset + RECONCILIATION_BATCH_SIZE);
+      const batch = keys.slice(offset, offset + batchSize);
       const result = await store.query(`SELECT ?job ?payload ?ctx WHERE {
         VALUES ?job { ${batch.map(key => `<${key}>`).join(' ')} }
         GRAPH <${graph}> { ?job <${PROMOTE_PAYLOAD}> ?payload ; <${PROMOTE_CONTEXT_GRAPH_ID}> ?ctx }
-      } LIMIT ${batch.length + 1}`, options);
+      } LIMIT ${batch.length + 1}`, bodyOptions).catch(error => {
+        if (isStoreResponseTooLargeError(error) && batch.length > 1) return undefined;
+        throw error;
+      });
+      if (!result) { batchSize = Math.ceil(batch.length / 2); continue; }
       if (result.type !== 'bindings') return 'incomplete_inventory';
       const pending = new Set(batch);
       for (const row of result.bindings) {
@@ -75,6 +88,7 @@ export async function readReconciliationInventory(
         if (!pending.delete(row.job)) return 'incomplete_inventory';
       }
       if (pending.size) return 'incomplete_inventory';
+      offset += batch.length;
     }
 
     return await locked(async () => {
@@ -87,7 +101,7 @@ export async function readReconciliationInventory(
         OPTIONAL { GRAPH <${graph}> { ?job <${PROMOTE_CONTEXT_GRAPH_ID}> ?ctx } }
         BIND(IF(isIRI(?job) && DATATYPE(?payload) = ${stringType} && DATATYPE(?ctx) = ${stringType},
           SHA256(CONCAT(SHA256(STR(?ctx)), STR(?payload))), "") AS ?fingerprint)
-      } LIMIT ${fingerprints.size + 1}`, options);
+      } LIMIT ${fingerprints.size + 1}`, directoryOptions);
       if (snapshot.type !== 'bindings' || snapshot.bindings.length !== fingerprints.size) return 'incomplete_inventory';
       for (const { job, fingerprint } of snapshot.bindings) {
         const expected = fingerprints.get(job);
@@ -97,5 +111,5 @@ export async function readReconciliationInventory(
       signal.throwIfAborted();
       return fingerprints.size ? 'incomplete_inventory' : undefined;
     });
-  } catch { return 'unavailable'; }
+  } catch (error) { return isStoreResponseTooLargeError(error) ? 'incomplete_inventory' : 'unavailable'; }
 }
