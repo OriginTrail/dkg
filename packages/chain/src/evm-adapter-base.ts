@@ -1,5 +1,7 @@
-import { readTip } from './rpc-tip-read.js';
 // SPDX-License-Identifier: Apache-2.0
+
+import { captureRpcActivityObserver, withRpcActivityObserver } from './rpc-activity-observer.js';
+import { readTip } from './rpc-tip-read.js';
 
 /**
  * Shared base class for the EVMChainAdapter mixin split. Holds ALL instance
@@ -1269,9 +1271,9 @@ export class EVMChainAdapterBase {
     caller.signal?.throwIfAborted();
     const identityId = await this.identityIdCache.getOrLoad(address, (checksum, onProgress) =>
       withDetachedRpcRequestContext(caller.requestClass, () => withRpcRequestContext(
-        { onProgress, admissionPriority: caller.admissionPriority },
-        () => this.readIdentityIdFromStorage(checksum),
-      )), caller);
+        { admissionPriority: caller.admissionPriority },
+        () => withRpcActivityObserver(onProgress, () => this.readIdentityIdFromStorage(checksum)),
+      )), { signal: caller.signal, onProgress: captureRpcActivityObserver() });
     caller.signal?.throwIfAborted();
     return identityId;
   }
