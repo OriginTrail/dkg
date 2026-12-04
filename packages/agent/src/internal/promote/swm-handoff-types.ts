@@ -2,7 +2,6 @@ import type { ConfirmedVmIdentityAndTimingV1 } from '../confirmed-catalog-handof
 import type { OperationContext } from '@origintrail-official/dkg-core';
 import type { PromoteRecoveryBinding } from '@origintrail-official/dkg-publisher';
 import type { RecordRfc64SwmAuthorInventoryShadowParamsV1 } from '../../dkg-agent-rfc64-catalog-auto-publish.js';
-import type { RemoveRfc64SwmAuthorInventoryResultV1 } from '../../rfc64/swm-author-inventory-producer-v1.js';
 
 export interface ObserveRfc64DurableSwmPromotionParamsV1
   extends RecordRfc64SwmAuthorInventoryShadowParamsV1 {
@@ -20,7 +19,7 @@ export type AfterDurableSwmPromotionParamsV1 = BoundDurableSwmPromotionParamsV1
     readonly shareOperationId: string | null;
   });
 
-export type ConfirmedInventoryRemovalOutcomeV1 = RemoveRfc64SwmAuthorInventoryResultV1
+export type ConfirmedInventoryRemovalOutcomeV1 =
   | Readonly<{ status: 'applied' | 'absent'; attempts: number; headObjectDigest: string | null }>
   | Readonly<{ status: 'inactive' }>;
 

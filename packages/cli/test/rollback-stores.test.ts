@@ -800,8 +800,8 @@ describe('rollback store helpers', () => {
   it('maps release versions to the newest inventory schema they open, as update selection orders them', () => {
     expect([
       '10.0.9', '10.0.10', 'v10.0.14', '10.0.16', '10.0.17', '10.0.25', '10.0.26-rc.1',
-      '10.0.26', ' 10.0.27+build.5 ', '10.1.0', '11.0.0', 'latest', '10.0',
-    ].map(inventoryUserVersionForRelease)).toEqual([0, 2, 3, 4, 5, 5, 5, 6, 6, 6, 6, null, null]);
+      '10.0.26', ' 10.0.27+build.5 ', '10.1.0', '10.1.4-rc.1', '10.1.4', '11.0.0', 'latest', '10.0',
+    ].map(inventoryUserVersionForRelease)).toEqual([0, 2, 3, 4, 5, 5, 5, 6, 6, 6, 6, 7, 7, null, null]);
   });
 
   it('treats releases before 10.0.27, and versions it cannot read, as reading only version 1 placement repairs', () => {

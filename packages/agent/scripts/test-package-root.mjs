@@ -25,7 +25,6 @@ const publicCatalogActivation = await import(
 const chainAuthorityReadBudgets = await import(
   '@origintrail-official/dkg-agent/chain-authority-read-budgets'
 );
-const pagedMembership = await import('@origintrail-official/dkg-agent/rfc64/inventory-v1/paged-membership');
 const inventoryRollback = await import('@origintrail-official/dkg-agent/rfc64/inventory-v1/rollback');
 const registeredAuthorityContract = await import(
   '@origintrail-official/dkg-agent/dist/registered-context-graph-authority.js'
@@ -246,10 +245,6 @@ if (
 if (typeof publicCatalogActivation.resolveRfc64PublicCatalogControlsV1 !== 'function') {
   throw new Error('public RFC-64 activation subpath did not expose catalog-control normalization');
 }
-if (Object.keys(pagedMembership).join(',') !== 'verifyPrivateInventoryMembership'
-  || typeof pagedMembership.verifyPrivateInventoryMembership !== 'function') {
-  throw new Error('private membership subpath must expose only its proof verifier');
-}
 if (
   typeof inventoryRollback.planRfc64InventoryRollbackV1 !== 'function'
   || typeof inventoryRollback.prepareRfc64InventoryForRollbackV1 !== 'function'
@@ -291,11 +286,13 @@ const blockedRfc64Modules = [
   'private-placement-failure-state-v1.js',
   'inventory-v1/finalized-private-repair-persistence.js',
   'inventory-v1/schema-migrations.js',
+  'inventory-v1/candidate-swm-author-inventory.js',
   'inventory-v1/paged-inventory-authority.js',
   'inventory-v1/paged-inventory-head.js',
   'inventory-v1/paged-inventory-sql.js',
   'inventory-v1/paged-inventory.js',
-  'inventory-v1/paged-membership.js',
+  'swm-author-inventory-input-v1.js',
+  'swm-inventory-lane-writer-v1.js',
   'inventory-v1/pre-migration-copy.js',
   'inventory-v1/rollback.js',
   'catalog-projection-discovery-v1.js',

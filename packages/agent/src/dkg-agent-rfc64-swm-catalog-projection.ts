@@ -443,7 +443,7 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
       const snapshot = await rfc64SwmInventoryShadowRuntimeV1(this).runScopeExclusive(
         inventoryScopeKey,
         () => Promise.resolve(
-          persistence.swmAuthorInventory.readPagedCatalogEvidence?.(inventoryScopeDigest, params.authorAddress)
+          persistence.swmAuthorInventory.pagedInventory?.catalogEvidence(inventoryScopeDigest, params.authorAddress)
           ?? persistence.swmAuthorInventory.readSwmAuthorInventorySnapshotV1(
             inventoryScopeDigest,
             params.authorAddress,

@@ -1017,36 +1017,61 @@ describe('RFC-64 inventory rollback', () => {
     expect(RFC64_INVENTORY_ROLLBACK_FLOOR_USER_VERSION_V1).toBe(5);
   });
 
-  it.each([
-    ["INSERT INTO rfc64_swm_paged_heads VALUES('private','{}')"],
-    ["INSERT INTO rfc64_swm_paged_nodes VALUES('private','',x'01',NULL,NULL)"],
-    ["INSERT INTO rfc64_swm_paged_migrations VALUES('private','legacy',1,'{}')"],
-  ])('never restores stale v6 backups over active or in-progress paged custody: %s', async (insert) => {
+  it('never lowers or restores a database that holds a paged private inventory', async () => {
     const dataDir = dataDirectory();
     await writeV5(dataDir);
     close(await open(dataDir));
     const path = databasePath(dataDir);
     const db = new DatabaseSync(path);
-    db.exec(insert);
+    db.exec("INSERT INTO rfc64_swm_paged_heads VALUES('private','{}')");
     db.close();
     for (const target of [6, 5, 4, 0]) {
-      expect(() => planRfc64InventoryRollbackV1(dataDir, target)).toThrow(/paged inventory/);
+      expect(() => planRfc64InventoryRollbackV1(dataDir, target)).toThrow(/paged private inventory/);
       const beforeChange = vi.fn();
       await expect(prepareRfc64InventoryForRollbackV1(dataDir, target, { beforeChange }))
         .rejects.toMatchObject({ reason: 'incompatible-inventory-head' });
       expect(beforeChange).not.toHaveBeenCalled();
     }
-    expect(headerUserVersion(path)).toBe(7);
+    expect(headerUserVersion(path)).toBe(INVENTORY_V1_USER_VERSION);
+    // A target that reads schema v7 keeps it as it is.
+    expect(planRfc64InventoryRollbackV1(dataDir, INVENTORY_V1_USER_VERSION).action).toBe('none');
+    const kept = await prepareRfc64InventoryForRollbackV1(dataDir, INVENTORY_V1_USER_VERSION);
+    kept.release();
+    expect(kept).toMatchObject({ outcome: 'compatible', fromVersion: INVENTORY_V1_USER_VERSION });
   });
 
-  it('checks paged custody again inside the downgrade transaction', async () => {
+  it.each([
+    ["INSERT INTO rfc64_swm_paged_nodes VALUES('private','',x'01',NULL,NULL)"],
+    ["INSERT INTO rfc64_swm_paged_migrations VALUES('private','legacy',1,'{}')"],
+  ])('drops a staged conversion on the way down, since the flat inventory still rules: %s', async (insert) => {
+    for (const target of [INVENTORY_V1_V6_USER_VERSION, 5]) {
+      const dataDir = dataDirectory();
+      await writeV5(dataDir);
+      close(await open(dataDir));
+      const db = new DatabaseSync(databasePath(dataDir));
+      db.exec(insert);
+      db.close();
+      expect(planRfc64InventoryRollbackV1(dataDir, target).action).toBe('downgrade');
+      const lowered = await prepareRfc64InventoryForRollbackV1(dataDir, target);
+      lowered.release();
+      expect(lowered).toMatchObject({ outcome: 'downgraded', fromVersion: INVENTORY_V1_USER_VERSION, toVersion: target });
+      const reopened = new DatabaseSync(databasePath(dataDir), { readOnly: true });
+      try {
+        expect(reopened.prepare("SELECT name FROM sqlite_schema WHERE name GLOB 'rfc64_swm_paged_*'").all()).toEqual([]);
+      } finally {
+        reopened.close();
+      }
+    }
+  });
+
+  it('checks for a paged inventory again inside the downgrade transaction', async () => {
     const dataDir = dataDirectory();
     close(await open(dataDir));
     const path = databasePath(dataDir);
     const beforeChange = () => {
       const writer = new DatabaseSync(path);
       try {
-        writer.exec("INSERT INTO rfc64_swm_paged_migrations VALUES('private','legacy',1,'{}')");
+        writer.exec("INSERT INTO rfc64_swm_paged_heads VALUES('private','{}')");
       } finally {
         writer.close();
       }
@@ -1070,8 +1095,8 @@ describe('RFC-64 inventory rollback', () => {
     }
   });
 
-  it('lists published schemas only and drops only additions in each down-migration', () => {
-    expect(INVENTORY_SCHEMA_FIRST_RELEASES_V1.at(-1)?.userVersion).toBe(INVENTORY_V1_V6_USER_VERSION);
+  it('lists a release for the current schema and drops only additions in each down-migration', () => {
+    expect(INVENTORY_SCHEMA_FIRST_RELEASES_V1.at(-1)).toEqual({ userVersion: INVENTORY_V1_USER_VERSION, release: '10.1.4' });
     expect(INVENTORY_SCHEMA_DOWNGRADES_V1[0]?.fromObjects).toBe(INVENTORY_V1_USER_OBJECTS);
     for (const step of INVENTORY_SCHEMA_DOWNGRADES_V1) {
       const dropped = Object.keys(step.fromObjects).filter((name) => !(name in step.toObjects));

@@ -34,7 +34,14 @@ const MAX_PATH = 65;
 const utf8 = new TextDecoder('utf-8', { fatal: true });
 const hex = /^[0-9a-f]*$/u;
 
-function fail(message: string): never { throw new Error('private SWM inventory: ' + message); }
+/** A page, proof or stored identity index that does not match its authenticated commitment. */
+export class PagedInventoryIntegrityError extends Error {
+  constructor(message: string) {
+    super('private SWM inventory: ' + message);
+    this.name = 'PagedInventoryIntegrityError';
+  }
+}
+function fail(message: string): never { throw new PagedInventoryIntegrityError(message); }
 function checkNamespace(namespace: string): void {
   if (typeof namespace !== 'string' || namespace.length === 0 || namespace.length > 512
     || /[^!-~]/u.test(namespace)) fail('invalid namespace');

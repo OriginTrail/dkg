@@ -12,6 +12,7 @@ import {
 } from '@origintrail-official/dkg-core';
 import { verifyEip191ControlEnvelopeIssuerSignatureV1 } from '@origintrail-official/dkg-chain';
 import { signAndVerifyRfc64ControlEnvelopeV1, type Rfc64ControlEnvelopeEip191SignerV1 } from '../control-envelope-signer-v1.js';
+import { swmInventorySignerFailureV1 } from '../swm-author-inventory-input-v1.js';
 import type { PagedInventoryRoot } from './paged-inventory.js';
 
 /** A local-only object type; peer v1 control objects retain their original validator. */
@@ -77,6 +78,11 @@ export async function signPagedInventoryHead(input: {
   const unsigned = { objectType, issuer: input.issuer, signatureSuite: 'eip191-personal-sign-digest-v1',
     signatureEvidence: { kind: 'none' }, payload } as const;
   const digest = computeControlObjectDigestHex(unsigned) as Digest32V1;
-  const { envelope } = await signAndVerifyRfc64ControlEnvelopeV1(unsigned, digest, input.signer);
-  return envelope as SignedPagedInventoryHead;
+  try {
+    const { envelope } = await signAndVerifyRfc64ControlEnvelopeV1(unsigned, digest, input.signer);
+    return envelope as SignedPagedInventoryHead;
+  } catch (cause) {
+    // The flat writer's signer contract: a transient signer outage stays retryable.
+    throw swmInventorySignerFailureV1(cause);
+  }
 }

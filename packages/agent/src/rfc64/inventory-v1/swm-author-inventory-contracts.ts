@@ -1,4 +1,4 @@
-import type { PagedAuthorityOperations } from './paged-inventory-authority.js';
+import { guardPagedSwmInventoryCapabilityV1, type PagedSwmInventoryCapabilityV1 } from './paged-inventory-authority.js';
 import type {
   Digest32V1,
   EvmAddressV1,
@@ -12,7 +12,9 @@ import type { VerifiedControlEnvelopeIssuerSignatureV1 } from '@origintrail-offi
 export type SwmAuthorInventoryErrorCodeV1 =
   | 'swm-inventory-input'
   | 'swm-inventory-cas-conflict'
-  | 'swm-inventory-database-corrupt';
+  | 'swm-inventory-database-corrupt'
+  /** The scope's inventory is converting or converted to pages; flat writes go to the paged writer instead. */
+  | 'swm-inventory-paged-authority';
 
 export type SwmAuthorInventoryErrorFactoryV1 = (
   code: SwmAuthorInventoryErrorCodeV1,
@@ -24,6 +26,7 @@ const SWM_AUTHOR_INVENTORY_ERROR_CODES_V1 = new Set<SwmAuthorInventoryErrorCodeV
   'swm-inventory-input',
   'swm-inventory-cas-conflict',
   'swm-inventory-database-corrupt',
+  'swm-inventory-paged-authority',
 ]);
 
 export function isSwmAuthorInventoryErrorCodeV1(
@@ -85,7 +88,9 @@ export interface DeleteSwmAuthorInventoryInputV1 {
   readonly expectedCurrentHeadDigest: Digest32V1;
 }
 
-export interface Rfc64SwmAuthorInventoryOperationsV1 extends Partial<PagedAuthorityOperations> {
+export interface Rfc64SwmAuthorInventoryOperationsV1 {
+  /** Registered private inventories that outgrew the flat head. Absent where the store has no paged tables. */
+  readonly pagedInventory?: PagedSwmInventoryCapabilityV1;
   /** Durable discovery includes empty heads and authors not registered locally. */
   listSwmAuthorInventoryScopesV1(): readonly SwmAuthorInventoryScopeV1[];
   readSwmAuthorInventoryHeadDigestV1(
@@ -118,23 +123,9 @@ export function createRfc64SwmAuthorInventoryOperationsViewV1(
   requireOwnerOpen: () => void,
 ): Rfc64SwmAuthorInventoryOperationsV1 {
   return Object.freeze({
-    ...(inventory.readPagedCatalogEvidence && {
-      readPagedCatalogEvidence: (namespace: Digest32V1, author: EvmAddressV1) => {
-        requireOwnerOpen();
-        return inventory.readPagedCatalogEvidence!(namespace, author);
-      },
+    ...(inventory.pagedInventory && {
+      pagedInventory: guardPagedSwmInventoryCapabilityV1(inventory.pagedInventory, requireOwnerOpen),
     }),
-    ...(inventory.maintainPagedSwmAuthorInventory && inventory.removePagedSwmAuthorInventory && inventory.readPagedSwmAuthorInventoryProof ? {
-      maintainPagedSwmAuthorInventory: (input: Parameters<PagedAuthorityOperations['maintainPagedSwmAuthorInventory']>[0]) => {
-        requireOwnerOpen(); return inventory.maintainPagedSwmAuthorInventory!(input);
-      },
-      removePagedSwmAuthorInventory: (input: Parameters<PagedAuthorityOperations['removePagedSwmAuthorInventory']>[0]) => {
-        requireOwnerOpen(); return inventory.removePagedSwmAuthorInventory!(input);
-      },
-      readPagedSwmAuthorInventoryProof: (input: Parameters<PagedAuthorityOperations['readPagedSwmAuthorInventoryProof']>[0]) => {
-        requireOwnerOpen(); return inventory.readPagedSwmAuthorInventoryProof!(input);
-      },
-    } : {}),
     listSwmAuthorInventoryScopesV1: () => {
       requireOwnerOpen();
       return inventory.listSwmAuthorInventoryScopesV1();

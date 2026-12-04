@@ -109,7 +109,7 @@ export const INVENTORY_SCHEMA_DOWNGRADES_V1: readonly InventorySchemaMigrationV1
   }),
 ]);
 
-/** Published releases only. Development schema v7 has no released semver yet. Older binaries refuse its header. */
+/** The first release that writes each schema; older releases refuse it. */
 export const INVENTORY_SCHEMA_FIRST_RELEASES_V1: readonly Readonly<{
   userVersion: number;
   release: string;
@@ -119,4 +119,5 @@ export const INVENTORY_SCHEMA_FIRST_RELEASES_V1: readonly Readonly<{
   Object.freeze({ userVersion: INVENTORY_V1_V4_USER_VERSION, release: '10.0.15' }),
   Object.freeze({ userVersion: INVENTORY_V1_V5_USER_VERSION, release: '10.0.17' }),
   Object.freeze({ userVersion: INVENTORY_V1_V6_USER_VERSION, release: '10.0.26' }),
+  Object.freeze({ userVersion: INVENTORY_V1_USER_VERSION, release: '10.1.4' }),
 ]);

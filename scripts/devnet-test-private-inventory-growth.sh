@@ -1,0 +1,187 @@
+#!/usr/bin/env bash
+#
+# private-inventory-growth — an author's share inventory in a registered
+# private context graph only grows: its assets never leave it. Once the
+# inventory would pass the flat head's size, the node moves it to pages. Shares
+# must keep working, at about the same cost, across a restart, and a rollback
+# to a release that cannot read pages must be refused.
+#
+# Against a running devnet, on one node (PRIVATE_INVENTORY_NODE, default 2):
+#
+#   1. restarts the node with DKG_RFC64_PAGED_INVENTORY_FROM_BYTES set to
+#      PRIVATE_INVENTORY_FROM_BYTES (default 4096), so a few shares cross it;
+#   2. creates and registers a private context graph that only the node's own
+#      agent reads;
+#   3. shares PRIVATE_INVENTORY_SHARES assets (default 30) into it, one at a
+#      time, and expects every share to succeed and the node's inventory
+#      database to hold one more paged inventory than before;
+#   4. restarts the node and shares PRIVATE_INVENTORY_AFTER_RESTART more
+#      assets (default 5);
+#   5. runs the read-only rollback check on the node's home: a target older
+#      than inventory schema v7 must be refused, schema v7 must not.
+#
+# It prints the time of every share, so a run can be compared with an earlier
+# one. It always restarts the node with its normal settings at the end. The
+# context graph stays, like any other test context graph.
+#
+# Exit codes (a run that exercised nothing never looks like a pass):
+#   0 = PASS, 3 = SKIP (a precondition was unmet), other non-zero = FAIL.
+#
+# Env knobs: DEVNET_DIR, API_PORT_BASE, PRIVATE_INVENTORY_NODE,
+#   PRIVATE_INVENTORY_FROM_BYTES, PRIVATE_INVENTORY_SHARES,
+#   PRIVATE_INVENTORY_AFTER_RESTART.
+#
+# Run standalone, against a running devnet: scripts/devnet-test-private-inventory-growth.sh
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+DEVNET_DIR="${DEVNET_DIR:-$REPO_ROOT/.devnet}"
+API_PORT_BASE="${API_PORT_BASE:-9201}"
+TARGET="${PRIVATE_INVENTORY_NODE:-2}"
+FROM_BYTES="${PRIVATE_INVENTORY_FROM_BYTES:-4096}"
+SHARES="${PRIVATE_INVENTORY_SHARES:-30}"
+AFTER_RESTART="${PRIVATE_INVENTORY_AFTER_RESTART:-5}"
+THRESHOLD_ENV="DKG_RFC64_PAGED_INVENTORY_FROM_BYTES"
+RUN_ID="$(date +%s)"
+CG_ID="private-inventory-growth-${RUN_ID}"
+SKIP_EXIT=3
+
+say()  { echo "[private-inventory] $*"; }
+skip() { echo "[private-inventory] SKIP: $*"; exit "$SKIP_EXIT"; }
+fail() { echo "[private-inventory] FAIL: $*" >&2; exit 1; }
+
+[ -d "$DEVNET_DIR" ] || skip "no devnet at $DEVNET_DIR (start one first: ./scripts/devnet.sh start 6)"
+command -v curl >/dev/null 2>&1 || skip "curl not available"
+cd "$REPO_ROOT"
+ROLLBACK_MODULE="$REPO_ROOT/packages/agent/dist/rfc64/inventory-v1/rollback.js"
+[ -f "$ROLLBACK_MODULE" ] || skip "the agent package is not built"
+# shellcheck source=devnet-lib.sh
+. "$REPO_ROOT/scripts/devnet-lib.sh" || skip "cannot source scripts/devnet-lib.sh"
+[ -d "$DEVNET_DIR/node${TARGET}" ] || skip "no node${TARGET} in $DEVNET_DIR"
+node_up "$TARGET" || skip "node${TARGET} API not responding on $(node_port "$TARGET")"
+
+NODE_HOME="$DEVNET_DIR/node${TARGET}"
+INVENTORY_DB="$NODE_HOME/rfc64-sync/inventory-v1.sqlite3"
+SQLITE=(node --experimental-sqlite --no-warnings=ExperimentalWarning)
+
+# paged_inventories: how many inventories on the node are paged ("0" before the schema has the table).
+paged_inventories() {
+  [ -f "$INVENTORY_DB" ] || { echo 0; return; }
+  "${SQLITE[@]}" -e '
+    const { DatabaseSync } = require("node:sqlite");
+    const db = new DatabaseSync(process.argv[1], { readOnly: true });
+    try {
+      const table = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = ? AND name = ?").get("table", "rfc64_swm_paged_heads");
+      process.stdout.write(table ? String(db.prepare("SELECT COUNT(*) AS n FROM rfc64_swm_paged_heads").get().n) : "0");
+    } finally { db.close(); }
+  ' "$INVENTORY_DB"
+}
+
+# restart_node [threshold]: bounce the node, with the threshold set or with the variable unset.
+restart_node() {
+  local attempt
+  if [ -n "${1:-}" ]; then
+    env "$THRESHOLD_ENV=$1" "$REPO_ROOT/scripts/devnet.sh" restart-node "$TARGET" >/dev/null 2>&1 || true
+  else
+    env -u "$THRESHOLD_ENV" "$REPO_ROOT/scripts/devnet.sh" restart-node "$TARGET" >/dev/null 2>&1 || true
+  fi
+  for attempt in $(seq 1 90); do node_up "$TARGET" && return 0; sleep 2; done
+  return 1
+}
+
+lowered=0
+cleanup() {
+  local status=$?
+  trap - EXIT
+  trap '' INT TERM
+  if [ "$lowered" = 1 ]; then
+    say "restarting node${TARGET} with its normal settings"
+    restart_node || { echo "[private-inventory] FAIL: node${TARGET} did not come back" >&2; status=1; }
+  fi
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+
+SHARE_TIMES=()
+# share <n>: create, write and share one asset; records the share's time in ms.
+share() {
+  local n="$1" name="growth-${RUN_ID}-$1" created written tmp result code seconds
+  created="$(api "$TARGET" POST /api/knowledge-assets "{\"contextGraphId\":\"$CG_ID\",\"name\":\"$name\"}")"
+  case "$(code_of "$created")" in 200|201) ;; *) fail "asset $n: create answered $(code_of "$created"): $(body_of "$created" | head -c 300)" ;; esac
+  written="$(api "$TARGET" POST "/api/knowledge-assets/$name/wm/write" "{\"contextGraphId\":\"$CG_ID\",\"quads\":[
+    {\"subject\":\"urn:private-inventory:${RUN_ID}:$n\",\"predicate\":\"http://schema.org/name\",\"object\":\"\\\"Private inventory asset $n\\\"\",\"graph\":\"\"},
+    {\"subject\":\"urn:private-inventory:${RUN_ID}:$n\",\"predicate\":\"http://www.w3.org/1999/02/22-rdf-syntax-ns#type\",\"object\":\"http://schema.org/Thing\",\"graph\":\"\"}]}")"
+  case "$(code_of "$written")" in 200|201) ;; *) fail "asset $n: write answered $(code_of "$written"): $(body_of "$written" | head -c 300)" ;; esac
+  tmp="$(mktemp "${TMPDIR:-/tmp}/private-inventory-XXXXXX")"
+  result="$(curl -sS --max-time 300 --connect-timeout 5 -o "$tmp" -w '%{http_code} %{time_total}' -X POST \
+    -H "Authorization: Bearer $(node_token "$TARGET")" -H 'Content-Type: application/json' \
+    --data "{\"contextGraphId\":\"$CG_ID\"}" \
+    "http://127.0.0.1:$(node_port "$TARGET")/api/knowledge-assets/$name/swm/share" 2>/dev/null || echo "000 0")"
+  code="${result%% *}"; seconds="${result#* }"
+  if [ "$code" != 200 ] || [ "$(field "$(cat "$tmp")" promotedCount)" = "" ] || [ "$(field "$(cat "$tmp")" promotedCount)" = 0 ]; then
+    local body; body="$(head -c 400 "$tmp")"; rm -f "$tmp"
+    fail "asset $n: share answered $code: $body"
+  fi
+  rm -f "$tmp"
+  SHARE_TIMES+=("$(awk -v s="$seconds" 'BEGIN { printf "%d", s * 1000 }')")
+}
+
+# summary <label> <first index>: share times from that index on.
+summary() {
+  local label="$1" from="$2"
+  printf '%s\n' "${SHARE_TIMES[@]:$from}" | sort -n | awk -v label="$label" '
+    { t[NR] = $1 } END { if (NR) printf "[private-inventory] %s: %d shares, p50 %d ms, max %d ms\n", label, NR, t[int((NR + 1) / 2)], t[NR] }'
+}
+
+say "node${TARGET}: restarting with ${THRESHOLD_ENV}=${FROM_BYTES}"
+lowered=1
+restart_node "$FROM_BYTES" || fail "node${TARGET} did not come up with the lowered threshold"
+before="$(paged_inventories)"
+
+identity="$(api "$TARGET" GET /api/agent/identity)"
+agent="$(field "$(body_of "$identity")" agentAddress)"
+[ -n "$agent" ] || fail "node${TARGET} reported no agent address: $(body_of "$identity" | head -c 300)"
+body="$(CG="$CG_ID" AGENT="$agent" node -e '
+  process.stdout.write(JSON.stringify({
+    id: process.env.CG, name: "Private inventory growth", accessPolicy: 1, publishPolicy: 1,
+    allowedAgents: [process.env.AGENT], participantAgents: [], register: true,
+  }));
+')"
+created="$(api "$TARGET" POST /api/context-graph/create "$body")"
+on_chain_id="$(field "$(body_of "$created")" onChainId)"
+[ -n "$on_chain_id" ] && [ "$on_chain_id" != null ] || fail "could not create and register ${CG_ID}: $(body_of "$created" | head -c 300)"
+say "registered private context graph ${CG_ID} (on-chain id ${on_chain_id})"
+
+say "step 1: sharing ${SHARES} assets"
+for n in $(seq 1 "$SHARES"); do share "$n"; done
+summary "before the restart" 0
+after="$(paged_inventories)"
+[ "$after" -gt "$before" ] || fail "no inventory was moved to pages (paged inventories: ${before} before, ${after} after)"
+say "the node moved the inventory to pages (paged inventories: ${before} before, ${after} after)"
+
+say "step 2: restarting node${TARGET} and sharing ${AFTER_RESTART} more"
+restart_node "$FROM_BYTES" || fail "node${TARGET} did not come back after the restart"
+for n in $(seq $((SHARES + 1)) $((SHARES + AFTER_RESTART))); do share "$n"; done
+summary "after the restart" "$SHARES"
+[ "$(paged_inventories)" = "$after" ] || fail "the paged inventories changed across the restart"
+
+say "step 3: the read-only rollback check"
+HOME_DIR="$NODE_HOME" MODULE="$ROLLBACK_MODULE" node --no-warnings=ExperimentalWarning --input-type=module -e '
+  const { planRfc64InventoryRollbackV1 } = await import(process.env.MODULE);
+  let refused = null;
+  try { planRfc64InventoryRollbackV1(process.env.HOME_DIR, 6); } catch (error) { refused = error; }
+  if (!refused || !/paged private inventory/.test(String(refused.message))) {
+    console.error(`a rollback to schema v6 was not refused for the paged inventory: ${refused?.message ?? "planned"}`);
+    process.exit(1);
+  }
+  const current = planRfc64InventoryRollbackV1(process.env.HOME_DIR, 7);
+  if (current.action !== "none") {
+    console.error(`a rollback to schema v7 planned "${current.action}"`);
+    process.exit(1);
+  }
+' || fail "the rollback check did not answer as expected"
+say "a rollback to a release without pages is refused; one to schema v7 is not"
+
+say "PASS"

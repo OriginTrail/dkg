@@ -65,12 +65,8 @@ import {
   InventoryV1CandidateError,
   type AppliedCatalogHeadSnapshotV1,
 } from './rfc64/inventory-v1/index.js';
-import {
-  maintainRfc64SwmAuthorInventoryV1,
-  mergeRfc64SwmAuthorInventoryRowsV1,
-  removeRfc64SwmAuthorInventoryRowV1,
-  type Rfc64ConfirmedSwmAuthorInventoryRowIdentityV1,
-} from './rfc64/swm-author-inventory-producer-v1.js';
+import { mergeRfc64SwmAuthorInventoryRowsV1, type Rfc64ConfirmedSwmAuthorInventoryRowIdentityV1 } from './rfc64/swm-author-inventory-producer-v1.js';
+import { maintainLaneSwmInventoryV1, removeLaneSwmInventoryV1 } from './rfc64/swm-inventory-lane-writer-v1.js';
 import {
   rfc64SwmInventoryAssetKeyV1,
   rfc64SwmInventoryShadowRuntimeV1,
@@ -689,10 +685,6 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
       () => this.publishRfc64FinalizedPrivateCatalogPlacementV1(repair, placement));
   }
 
-  readPagedSwmAuthorInventoryProof(this: DKGAgent, input: import('./rfc64/inventory-v1/paged-inventory-authority.js').PagedLookup) {
-    return this.rfc64PersistenceV1?.swmAuthorInventory.readPagedSwmAuthorInventoryProof?.(input) ?? null;
-  }
-
   readRfc64SwmAuthorInventorySnapshotV1(this: DKGAgent,
     params: Readonly<{ inventoryScopeDigest: Digest32V1; authorAddress: EvmAddressV1 }>,
   ): LocalSwmInventorySnapshot | null {
@@ -875,18 +867,10 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
           const currentScope = Object.freeze({ ...currentLane.scopeBase, authorAddress: prepared.scope.authorAddress }) as SwmAuthorInventoryScopeV1;
           if (computeSwmAuthorInventoryScopeDigestV1(currentScope) !== inventoryScopeDigest) throw new Rfc64SwmInventoryAuthorityTransitionV1();
           phase = 'inventory-maintenance';
-          const input = {
+          return maintainLaneSwmInventoryV1(persistence.swmAuthorInventory, currentLane, {
             scope: currentScope, row: prepared.row, issuedAt: prepared.issuedAt,
             signer: Object.freeze({ issuer: signer.address as EvmAddressV1, signDigest: signer.signMessage }),
-          };
-          const store = persistence.swmAuthorInventory;
-          if (currentLane.kind === 'private' && currentLane.policySourceKind === 'finalized-chain' && store.maintainPagedSwmAuthorInventory) {
-            const result = await store.maintainPagedSwmAuthorInventory(input);
-            if (result.status === 'absent' || !result.headObjectDigest) throw new Error('Invalid paged inventory upsert outcome');
-            return { status: result.status, attempts: result.attempts, headObjectDigest: result.headObjectDigest };
-          }
-          const result = await maintainRfc64SwmAuthorInventoryV1(store, input);
-          return { status: result.status, attempts: result.attempts, headObjectDigest: result.snapshot.head.objectDigest };
+          });
         });
       return { ...maintained, kaUal };
     } catch (cause) {
@@ -955,7 +939,7 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
     removed: ConfirmedInventoryRemovalOutcomeV1): Rfc64SwmAuthorInventoryShadowMutationResultV1 {
     return this.recordRfc64SwmAuthorInventoryShadowStatsV1(removed.status === 'inactive'
       ? shadowResult('dormant', 'remove', 0, null, null, 'inactive-lane')
-      : shadowResult(removed.status, 'remove', removed.attempts, 'headObjectDigest' in removed ? removed.headObjectDigest : removed.snapshot?.head.objectDigest ?? null, null),
+      : shadowResult(removed.status, 'remove', removed.attempts, removed.headObjectDigest, null),
     params.contextGraphId, removed.status === 'inactive' ? null : params.seal.kaUal ?? null);
   }
 
@@ -991,7 +975,7 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
     params: Parameters<DKGAgent['removeRfc64SwmAuthorInventoryConfirmedRowV1']>[0] & { readonly contextGraphId: string }): Promise<Rfc64SwmAuthorInventoryShadowMutationResultV1> {
     const removed = await this.removeRfc64SwmAuthorInventoryConfirmedRowV1(params);
     return this.recordRfc64SwmAuthorInventoryShadowStatsV1(
-      shadowResult(removed.status, 'remove', removed.attempts, 'headObjectDigest' in removed ? removed.headObjectDigest : removed.snapshot?.head.objectDigest ?? null, null),
+      shadowResult(removed.status, 'remove', removed.attempts, removed.headObjectDigest, null),
       params.contextGraphId, params.expectedRow.kaUal);
   }
 
@@ -1025,26 +1009,19 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
         if (computeSwmAuthorInventoryScopeDigestV1(currentScope) !== inventoryScopeDigest) {
           throw new Error('RFC-64 SWM inventory scope changed before removal');
         }
-        const input = {
-            scope: currentScope,
-            expectedRow: params.expectedRow,
-            issuedAt: Date.now().toString() as TimestampMsV1,
-            signer: Object.freeze({
-              issuer: signer.address as EvmAddressV1,
-              signDigest: async (digest: Uint8Array) => {
-                const signature = await signer.signMessage(digest);
-                throwIfAbortedV1(params.signal);
-                return signature;
-              },
-            }),
-        };
-        const store = persistence.swmAuthorInventory;
-        if (currentLane.kind === 'private' && currentLane.policySourceKind === 'finalized-chain' && store.removePagedSwmAuthorInventory) {
-          const result = await store.removePagedSwmAuthorInventory(input);
-          if (result.status === 'existing') throw new Error('Invalid paged inventory removal outcome');
-          return { status: result.status, attempts: result.attempts, headObjectDigest: result.headObjectDigest };
-        }
-        return removeRfc64SwmAuthorInventoryRowV1(store, input);
+        return removeLaneSwmInventoryV1(persistence.swmAuthorInventory, currentLane, {
+          scope: currentScope,
+          expectedRow: params.expectedRow,
+          issuedAt: Date.now().toString() as TimestampMsV1,
+          signer: Object.freeze({
+            issuer: signer.address as EvmAddressV1,
+            signDigest: async (digest: Uint8Array) => {
+              const signature = await signer.signMessage(digest);
+              throwIfAbortedV1(params.signal);
+              return signature;
+            },
+          }),
+        });
       },
       params.signal,
     );

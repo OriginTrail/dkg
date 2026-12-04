@@ -611,7 +611,7 @@ export const INVENTORY_V1_MIGRATE_V6_TO_V7_SQL = `
 ${Object.values(PAGED_SCHEMA_OBJECTS).join(';\n')};
 PRAGMA user_version = ${INVENTORY_V1_USER_VERSION};`;
 
-/** Checked under the writer lease and transaction before dropping these empty tables. */
+/** Checked under the writer lease and transaction: no paged head remains, only staged conversion scratch. */
 export const INVENTORY_V1_DOWNGRADE_V7_TO_V6_SQL = `
 ${[...PAGED_INVENTORY_TABLE_NAMES].reverse().map((name) => `DROP TABLE ${name};`).join('\n')}
 PRAGMA user_version = ${INVENTORY_V1_V6_USER_VERSION};`;

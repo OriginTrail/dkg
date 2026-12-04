@@ -18,11 +18,6 @@
       "import": "./dist/rfc64/public-catalog-activation-config-v1.js",
       "default": "./dist/rfc64/public-catalog-activation-config-v1.js"
     },
-    "./rfc64/inventory-v1/paged-membership": {
-      "types": "./dist/rfc64/inventory-v1/paged-membership.d.ts",
-      "import": "./dist/rfc64/inventory-v1/paged-membership.js",
-      "default": "./dist/rfc64/inventory-v1/paged-membership.js"
-    },
     "./rfc64/inventory-v1/rollback": {
       "types": "./dist/rfc64/inventory-v1/rollback.d.ts",
       "import": "./dist/rfc64/inventory-v1/rollback.js",
@@ -197,11 +192,13 @@
     "./dist/rfc64/private-read-roster-v1.js": null,
     "./dist/rfc64/inventory-v1/finalized-private-repair-persistence.js": null,
     "./dist/rfc64/inventory-v1/schema-migrations.js": null,
+    "./dist/rfc64/inventory-v1/candidate-swm-author-inventory.js": null,
     "./dist/rfc64/inventory-v1/paged-inventory-authority.js": null,
     "./dist/rfc64/inventory-v1/paged-inventory-head.js": null,
     "./dist/rfc64/inventory-v1/paged-inventory-sql.js": null,
     "./dist/rfc64/inventory-v1/paged-inventory.js": null,
-    "./dist/rfc64/inventory-v1/paged-membership.js": null,
+    "./dist/rfc64/swm-author-inventory-input-v1.js": null,
+    "./dist/rfc64/swm-inventory-lane-writer-v1.js": null,
     "./dist/rfc64/inventory-v1/pre-migration-copy.js": null,
     "./dist/rfc64/inventory-v1/rollback.js": null,
     "./context-graph-list-budget-error": {

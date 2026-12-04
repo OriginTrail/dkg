@@ -1,0 +1,191 @@
+import { createHash } from 'node:crypto';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ethers } from 'ethers';
+
+import { paddedInventoryRows } from '../../../scripts/testing/swm-inventory-capacity.js';
+import {
+  MAX_SWM_AUTHOR_INVENTORY_ROWS_BYTES_V1,
+  canonicalizeSwmAuthorInventoryRowsBytesV1,
+  computeSwmAuthorInventoryScopeDigestV1,
+  type EvmAddressV1,
+  type SwmAuthorInventoryRowV1,
+  type SwmAuthorInventoryScopeV1,
+  type TimestampMsV1,
+} from '@origintrail-official/dkg-core';
+
+import { openInventoryV1, type Rfc64InventoryV1Foundation } from '../src/rfc64/inventory-v1/index.js';
+import { PagedInventoryIndex } from '../src/rfc64/inventory-v1/paged-inventory.js';
+import { mergeRfc64SwmAuthorInventoryRowsV1 } from '../src/rfc64/swm-author-inventory-producer-v1.js';
+import { maintainLaneSwmInventoryV1 } from '../src/rfc64/swm-inventory-lane-writer-v1.js';
+
+/**
+ * What one share costs on a registered private graph whose inventory outgrew
+ * the flat head. Small by default; scale it up locally, for example:
+ *
+ *   DKG_TEST_PAGED_INVENTORY_ROWS=100000 DKG_TEST_PAGED_SHARES=200 \
+ *     pnpm --filter @origintrail-official/dkg-agent exec vitest run test/paged-inventory-scale.test.ts
+ */
+const ROWS = positive(process.env.DKG_TEST_PAGED_INVENTORY_ROWS, 2_000);
+const SHARES = positive(process.env.DKG_TEST_PAGED_SHARES, 25);
+/** The longest the event loop may wait on one inventory step. */
+const MAX_STALL_MS = positive(process.env.DKG_TEST_PAGED_MAX_STALL_MS, 2_000);
+/** A share rewrites its leaf and the pages on its path, never the inventory. */
+const MAX_PAGES_PER_SHARE = 66;
+
+const wallet = new ethers.Wallet(`0x${'31'.repeat(32)}`);
+const AUTHOR = wallet.address.toLowerCase() as EvmAddressV1;
+const SCOPE = Object.freeze({
+  networkId: 'otp:20430',
+  contextGraphId: 'registered-private-scale-fixture',
+  governanceChainId: '20430',
+  governanceContractAddress: '0x2222222222222222222222222222222222222222',
+  ownershipTransitionDigest: null,
+  subGraphName: null,
+  authorAddress: AUTHOR,
+  era: '0',
+}) as SwmAuthorInventoryScopeV1;
+const SCOPE_DIGEST = computeSwmAuthorInventoryScopeDigestV1(SCOPE);
+const PRIVATE_LANE = Object.freeze({ kind: 'private', policySourceKind: 'finalized-chain' } as const);
+const ISSUED_AT = '1700000000200' as TimestampMsV1;
+
+const directories: string[] = [];
+const foundations: Rfc64InventoryV1Foundation[] = [];
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  for (const foundation of foundations.splice(0)) foundation.close();
+  for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
+});
+
+describe('share cost on a large registered private inventory', () => {
+  it('crosses the 8 MiB flat limit with one conversion and no long stall', async () => {
+    const store = await createInventory();
+    const rows = paddedInventoryRows(row(0), MAX_SWM_AUTHOR_INVENTORY_ROWS_BYTES_V1 - 1, 10_000);
+    const seeded = await mergeRfc64SwmAuthorInventoryRowsV1(store, mergeInput(rows));
+    expect(canonicalizeSwmAuthorInventoryRowsBytesV1(seeded.snapshot.rows).byteLength).toBe(MAX_SWM_AUTHOR_INVENTORY_ROWS_BYTES_V1 - 1);
+
+    const crossing = await measured(() => maintainLaneSwmInventoryV1(store, PRIVATE_LANE, upsert(row(50_000))));
+    report('crossing 8 MiB (10,000 rows)', crossing);
+    expect(crossing.value.status).toBe('applied');
+    expect(store.pagedInventory!.state(SCOPE_DIGEST, AUTHOR)).toBe('active');
+    expect(crossing.maxGapMs).toBeLessThan(MAX_STALL_MS);
+
+    const pages = pagesPerApply();
+    const shares = await measured(async () => {
+      for (let n = 1; n <= 10; n += 1) await maintainLaneSwmInventoryV1(store, PRIVATE_LANE, upsert(row(50_000 + n)));
+    });
+    report('10 shares after crossing', shares);
+    expect(pages()).toHaveLength(10);
+    expect(Math.max(...pages())).toBeLessThanOrEqual(MAX_PAGES_PER_SHARE);
+    expect(shares.maxGapMs).toBeLessThan(MAX_STALL_MS);
+    for (const probe of [rows[0]!, rows[9_999]!, row(50_010)]) {
+      expect(store.readSwmAuthorInventoryRowV1(SCOPE_DIGEST, AUTHOR, probe.kaUal)).toEqual(probe);
+    }
+  }, 300_000);
+
+  it(`keeps each share's writes on its own path with ${ROWS} rows`, async () => {
+    const store = await createInventory();
+    await mergeRfc64SwmAuthorInventoryRowsV1(store, mergeInput(Array.from({ length: ROWS }, (_, n) => row(n))));
+    // Any further share moves this inventory to pages.
+    vi.stubEnv('DKG_RFC64_PAGED_INVENTORY_FROM_BYTES', '1');
+    const conversion = await measured(() => maintainLaneSwmInventoryV1(store, PRIVATE_LANE, upsert(row(ROWS))));
+    report(`conversion of ${ROWS} rows`, conversion);
+    expect(store.pagedInventory!.state(SCOPE_DIGEST, AUTHOR)).toBe('active');
+    expect(conversion.maxGapMs).toBeLessThan(MAX_STALL_MS);
+
+    const pages = pagesPerApply();
+    const latencies: number[] = [];
+    const shares = await measured(async () => {
+      for (let n = 1; n <= SHARES; n += 1) {
+        const started = performance.now();
+        expect((await maintainLaneSwmInventoryV1(store, PRIVATE_LANE, upsert(row(ROWS + n)))).status).toBe('applied');
+        latencies.push(performance.now() - started);
+      }
+    });
+    latencies.sort((a, b) => a - b);
+    report(`${SHARES} shares at ${ROWS} rows`, shares,
+      `p50 ${latencies[Math.floor(latencies.length / 2)]!.toFixed(1)} ms, max ${latencies.at(-1)!.toFixed(1)} ms,`
+      + ` pages per share max ${Math.max(...pages())}`);
+    expect(pages()).toHaveLength(SHARES);
+    // A sixteen-way trie: the path grows with the logarithm of the row count.
+    expect(Math.max(...pages())).toBeLessThanOrEqual(Math.min(MAX_PAGES_PER_SHARE, Math.ceil(Math.log(ROWS) / Math.log(16)) + 5));
+    expect(shares.maxGapMs).toBeLessThan(MAX_STALL_MS);
+  }, 120_000 + ROWS * 5);
+});
+
+function positive(raw: string | undefined, fallback: number): number {
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value > 0 ? value : fallback;
+}
+
+function row(n: number): SwmAuthorInventoryRowV1 {
+  const hex = (label: string) => createHash('sha256').update(`${label}\0${n}`).digest('hex');
+  return Object.freeze({
+    assertionCoordinate: `scale-asset-${n}`,
+    assertionVersion: '1',
+    kaUal: `did:dkg:otp:20430/${AUTHOR}/${100 + n}`,
+    shareOperationId: `scale-share-${n}`,
+    projectionDigest: `0x${hex('projection')}`,
+    publicTripleCount: '17',
+    privateTripleCount: '4',
+    sealDigest: `0x${hex('seal')}`,
+    sharedAt: '1700000000000',
+    expiresAt: null,
+  }) as SwmAuthorInventoryRowV1;
+}
+
+function upsert(value: SwmAuthorInventoryRowV1) {
+  return { scope: SCOPE, row: value, issuedAt: ISSUED_AT, signer: { issuer: AUTHOR, signDigest: (digest: `0x${string}`) => wallet.signMessage(digest) } };
+}
+
+function mergeInput(rows: readonly SwmAuthorInventoryRowV1[]) {
+  return { scope: SCOPE, rows, issuedAt: ISSUED_AT, signer: { issuer: AUTHOR, signDigest: (digest: `0x${string}`) => wallet.signMessage(digest) } };
+}
+
+async function createInventory(): Promise<Rfc64InventoryV1Foundation> {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'dkg-paged-scale-')));
+  directories.push(home);
+  const store = await openInventoryV1(home);
+  foundations.push(store);
+  return store;
+}
+
+/** Wall time of `work` and the longest the event loop waited meanwhile. */
+async function measured<T>(work: () => Promise<T>): Promise<{ value: T; ms: number; maxGapMs: number }> {
+  let last = performance.now();
+  let maxGapMs = 0;
+  const timer = setInterval(() => {
+    const now = performance.now();
+    maxGapMs = Math.max(maxGapMs, now - last);
+    last = now;
+  }, 5);
+  const started = performance.now();
+  try {
+    const value = await work();
+    const ended = performance.now();
+    return { value, ms: ended - started, maxGapMs: Math.max(maxGapMs, ended - last) };
+  } finally {
+    clearInterval(timer);
+  }
+}
+
+/** Pages each applied paged mutation wrote. */
+function pagesPerApply(): () => number[] {
+  const apply = PagedInventoryIndex.prototype.apply;
+  const written: number[] = [];
+  vi.spyOn(PagedInventoryIndex.prototype, 'apply').mockImplementation(function (this: PagedInventoryIndex, patch) {
+    const before = this.metrics.pagesWritten;
+    apply.call(this, patch);
+    written.push(this.metrics.pagesWritten - before);
+  });
+  return () => written;
+}
+
+function report(label: string, run: { ms: number; maxGapMs: number }, extra = ''): void {
+  console.info(`[paged inventory] ${label}: ${run.ms.toFixed(0)} ms, longest event-loop wait ${run.maxGapMs.toFixed(0)} ms${extra ? `; ${extra}` : ''}`);
+}
