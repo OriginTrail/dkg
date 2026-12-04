@@ -1,0 +1,481 @@
+import { createHash } from 'node:crypto';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ethers } from 'ethers';
+
+import {
+  SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1,
+  SwmAuthorInventoryCodecErrorV1,
+  canonicalizeSwmAuthorInventoryRowsBytesV1,
+  computeSwmAuthorInventoryScopeDigestV1,
+  type EvmAddressV1,
+  type SwmAuthorInventoryRowV1,
+  type SwmAuthorInventoryScopeV1,
+  type TimestampMsV1,
+} from '@origintrail-official/dkg-core';
+
+import { isInventoryPersistenceFailure } from '../src/rfc64/inventory-persistence-failure.js';
+import { openInventoryV1, type Rfc64InventoryV1Foundation } from '../src/rfc64/inventory-v1/index.js';
+import { MAX_PAGED_SWM_INVENTORY_ROWS_V1 } from '../src/rfc64/inventory-v1/paged-inventory-authority.js';
+import { PagedInventoryIndex, verifyPagedCatalogRows } from '../src/rfc64/inventory-v1/paged-inventory.js';
+import type { SignedPagedInventoryHead } from '../src/rfc64/inventory-v1/paged-inventory-head.js';
+import { planRfc64InventoryRollbackV1, prepareRfc64InventoryForRollbackV1 } from '../src/rfc64/inventory-v1/rollback.js';
+import { resolveRfc64InventoryDatabasePathV1 } from '../src/rfc64/persistence-layout-v1.js';
+import {
+  maintainRfc64SwmAuthorInventoryV1,
+  mergeRfc64SwmAuthorInventoryRowsV1,
+} from '../src/rfc64/swm-author-inventory-producer-v1.js';
+import type {
+  MaintainRfc64SwmAuthorInventoryInputV1,
+  RemoveRfc64SwmAuthorInventoryInputV1,
+} from '../src/rfc64/swm-author-inventory-input-v1.js';
+import {
+  maintainLaneSwmInventoryV1,
+  removeLaneSwmInventoryV1,
+  resolvePagedInventoryFromBytesV1,
+} from '../src/rfc64/swm-inventory-lane-writer-v1.js';
+
+const wallet = new ethers.Wallet(`0x${'31'.repeat(32)}`);
+const AUTHOR = wallet.address.toLowerCase() as EvmAddressV1;
+const OTHER_AUTHOR = new ethers.Wallet(`0x${'32'.repeat(32)}`).address.toLowerCase() as EvmAddressV1;
+const SCOPE = scope('registered-private-paged-fixture');
+const SCOPE_DIGEST = computeSwmAuthorInventoryScopeDigestV1(SCOPE);
+const PUBLIC_SCOPE = scope('registered-public-flat-fixture');
+const PRIVATE_LANE = Object.freeze({ kind: 'private', policySourceKind: 'finalized-chain' } as const);
+const PUBLIC_LANE = Object.freeze({ kind: 'public', policySourceKind: 'finalized-chain' } as const);
+const THRESHOLD = 'DKG_RFC64_PAGED_INVENTORY_FROM_BYTES';
+
+const directories: string[] = [];
+const foundations: Rfc64InventoryV1Foundation[] = [];
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  for (const foundation of foundations.splice(0)) {
+    try { foundation.close(); } catch { /* closed by the test */ }
+  }
+  for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
+});
+
+describe('registered private SWM inventories that outgrow the flat head', () => {
+  it('reads the paging threshold from the environment, at most the flat limit', () => {
+    expect(resolvePagedInventoryFromBytesV1(undefined)).toBe(8 * 1024 * 1024);
+    expect(resolvePagedInventoryFromBytesV1('4096')).toBe(4096);
+    for (const raw of ['', '0', '-1', '1.5', 'x', String(8 * 1024 * 1024 + 1)]) {
+      expect(resolvePagedInventoryFromBytesV1(raw)).toBe(8 * 1024 * 1024);
+    }
+  });
+
+  it('stays flat up to the threshold, then moves to pages once and drops the flat copy', async () => {
+    const { home, store } = await createInventory();
+    for (const n of [0, 1, 2]) await maintainLaneSwmInventoryV1(store, PRIVATE_LANE, upsert(row(n)));
+    const flat = store.readSwmAuthorInventorySnapshotV1(SCOPE_DIGEST, AUTHOR)!;
+    expect(flat.head.objectType).toBe(SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1);
+    vi.stubEnv(THRESHOLD, String(canonicalizeSwmAuthorInventoryRowsBytesV1(flat.rows).byteLength));
+    expect(await maintainLaneSwmInventoryV1(store, PRIVATE_LANE, upsert(row(1)))).toMatchObject({ status: 'existing' });
+    expect(store.pagedInventory!.state(SCOPE_DIGEST, AUTHOR)).toBe('none');
+
+    const signDigest = signer();
+    const crossed = await maintainLaneSwmInventoryV1(store, PRIVATE_LANE, upsert(row(3), { signDigest }));
+    expect(crossed.status).toBe('applied');
+    // One conversion head over the flat history, then the share itself.
+    expect(signDigest).toHaveBeenCalledTimes(2);
+    expect(store.pagedInventory!.state(SCOPE_DIGEST, AUTHOR)).toBe('active');
+    expect(store.readSwmAuthorInventoryHeadDigestV1(SCOPE_DIGEST, AUTHOR)).toBe(crossed.headObjectDigest);
+    expect(thrown(() => store.readSwmAuthorInventorySnapshotV1(SCOPE_DIGEST, AUTHOR)))
+      .toMatchObject({ code: 'swm-inventory-paged-authority' });
+    for (const n of [0, 1, 2, 3]) expect(store.readSwmAuthorInventoryRowV1(SCOPE_DIGEST, AUTHOR, row(n).kaUal)).toEqual(row(n));
+    expect(store.listSwmAuthorInventoryScopesV1()
+      .filter(listed => computeSwmAuthorInventoryScopeDigestV1(listed) === SCOPE_DIGEST)).toHaveLength(1);
+
+    const evidence = store.pagedInventory!.catalogEvidence(SCOPE_DIGEST, AUTHOR)!;
+    expect(evidence.head.objectDigest).toBe(crossed.headObjectDigest);
+    expect(evidence.head.payload.version).toBe(String(BigInt(flat.head.payload.version) + 2n));
+    const catalog = verifyPagedCatalogRows(evidence.head.payload.namespace, evidence.head.payload.root, evidence.pages);
+    expect(catalog).toHaveLength(4);
+    expect(catalog).toEqual(expect.arrayContaining([0, 1, 2, 3].map(n => row(n))));
+
+    const replay = signer();
+    expect(await maintainLaneSwmInventoryV1(store, PRIVATE_LANE, upsert(row(3), { signDigest: replay })))
+      .toEqual({ status: 'existing', attempts: 1, headObjectDigest: crossed.headObjectDigest });
+    expect(replay).not.toHaveBeenCalled();
+
+    // Public graphs retire their rows and never page.
+    for (const n of [0, 1, 2, 3]) {
+      await maintainLaneSwmInventoryV1(store, PUBLIC_LANE, upsert(row(n), { scope: PUBLIC_SCOPE }));
+    }
+    const publicDigest = computeSwmAuthorInventoryScopeDigestV1(PUBLIC_SCOPE);
+    expect(store.pagedInventory!.state(publicDigest, AUTHOR)).toBe('none');
+    expect(store.readSwmAuthorInventorySnapshotV1(publicDigest, AUTHOR)?.rows).toHaveLength(4);
+
+    store.close();
+    expect(countRows(home, 'SELECT COUNT(*) AS n FROM rfc64_swm_author_inventory_heads_v1 WHERE signed_head_envelope IS NOT NULL'))
+      .toBe(1);
+    expect(countRows(home, 'SELECT COUNT(*) AS n FROM rfc64_swm_paged_heads')).toBe(1);
+    expect(countRows(home, 'SELECT COUNT(*) AS n FROM rfc64_swm_paged_migrations')).toBe(0);
+  });
+
+  it('removes exactly the confirmed row from the pages and keeps a newer one', async () => {
+    const { store } = await pagedInventory([0, 1, 2]);
+    const removed = await removeLaneSwmInventoryV1(store, PRIVATE_LANE, removal(row(1)));
+    expect(removed.status).toBe('applied');
+    expect(store.readSwmAuthorInventoryHeadDigestV1(SCOPE_DIGEST, AUTHOR)).toBe(removed.headObjectDigest);
+    expect(store.readSwmAuthorInventoryRowV1(SCOPE_DIGEST, AUTHOR, row(1).kaUal)).toBeNull();
+    expect(await removeLaneSwmInventoryV1(store, PRIVATE_LANE, removal(row(1))))
+      .toEqual({ status: 'absent', attempts: 1, headObjectDigest: removed.headObjectDigest });
+
+    const newer = row(2, '2');
+    await maintainLaneSwmInventoryV1(store, PRIVATE_LANE, upsert(newer));
+    expect(await removeLaneSwmInventoryV1(store, PRIVATE_LANE, removal(row(2)))).toMatchObject({ status: 'absent' });
+    expect(store.readSwmAuthorInventoryRowV1(SCOPE_DIGEST, AUTHOR, newer.kaUal)).toEqual(newer);
+  });
+
+  it('resumes an interrupted conversion from its checkpoint after a restart, chained to the flat head', async () => {
+    const { home, store } = await createInventory();
+    const rows = Array.from({ length: 300 }, (_, n) => row(n));
+    const flat = await mergeRfc64SwmAuthorInventoryRowsV1(store, { scope: SCOPE, rows, issuedAt: ISSUED_AT, signer: { issuer: AUTHOR, signDigest: signer() } });
+    pageAboveCurrent(store);
+
+    const prepare = DatabaseSync.prototype.prepare;
+    let checkpoints = 0;
+    vi.spyOn(DatabaseSync.prototype, 'prepare').mockImplementation(function (this: DatabaseSync, sql: string) {
+      if (sql.startsWith('INSERT INTO rfc64_swm_paged_migrations') && ++checkpoints === 2) throw new Error('injected crash');
+      return prepare.call(this, sql);
+    });
+    const failure = await maintainLaneSwmInventoryV1(store, PRIVATE_LANE, upsert(row(300))).catch((error: unknown) => error);
+    expect(isInventoryPersistenceFailure(failure)).toBe(true);
+    vi.mocked(DatabaseSync.prototype.prepare).mockRestore();
+    store.close();
+
+    // The node comes back with only the first batch staged: the flat inventory still rules.
+    const restarted = await reopen(home);
+    expect(restarted.pagedInventory!.state(SCOPE_DIGEST, AUTHOR)).toBe('converting');
+    expect(restarted.readSwmAuthorInventorySnapshotV1(SCOPE_DIGEST, AUTHOR)?.rows).toHaveLength(300);
+    expect(restarted.readSwmAuthorInventoryRowV1(SCOPE_DIGEST, AUTHOR, row(300).kaUal)).toBeNull();
+    await expect(maintainRfc64SwmAuthorInventoryV1(restarted, upsert(row(300))))
+      .rejects.toMatchObject({ code: 'swm-inventory-paged-authority' });
+
+    // The signer signs the conversion head, then goes offline before the share's head.
+    const applied = countApplies();
+    let signatures = 0;
+    const signsOnce = vi.fn(async (digest: `0x${string}`) => {
+      signatures += 1;
+      if (signatures > 1) throw new Error('signer offline');
+      return wallet.signMessage(digest);
+    });
+    await expect(maintainLaneSwmInventoryV1(restarted, PRIVATE_LANE, upsert(row(300), { signDigest: signsOnce })))
+      .rejects.toMatchObject({ code: 'swm-inventory-producer-signer' });
+    // The second batch onwards: the first batch is not staged twice.
+    expect(applied()).toBe(300 - 128);
+    expect(restarted.pagedInventory!.state(SCOPE_DIGEST, AUTHOR)).toBe('active');
+    const conversion = restarted.pagedInventory!.catalogEvidence(SCOPE_DIGEST, AUTHOR)!.head;
+    expect(conversion.payload.previousHeadDigest).toBe(flat.snapshot.head.objectDigest);
+    expect(conversion.payload.version).toBe(String(BigInt(flat.snapshot.head.payload.version) + 1n));
+    expect(conversion.payload.root?.count).toBe(300);
+
+    expect(await maintainLaneSwmInventoryV1(restarted, PRIVATE_LANE, upsert(row(300)))).toMatchObject({ status: 'applied' });
+    expect(applied()).toBe(300 - 128 + 1);
+    for (const n of [0, 127, 128, 299, 300]) expect(restarted.readSwmAuthorInventoryRowV1(SCOPE_DIGEST, AUTHOR, row(n).kaUal)).toEqual(row(n));
+  });
+
+  it.each([
+    ['an altered root', (head: SignedPagedInventoryHead) => ({ ...head, payload: { ...head.payload, root: { ...head.payload.root!, count: head.payload.root!.count + 1 } } })],
+    ['another author as issuer', (head: SignedPagedInventoryHead) => ({ ...head, issuer: OTHER_AUTHOR })],
+    ['a damaged signature', (head: SignedPagedInventoryHead) => ({ ...head, signature: `${head.signature.slice(0, 10)}${head.signature[10] === '0' ? '1' : '0'}${head.signature.slice(11)}` })],
+  ] as const)('serves nothing from a stored paged head with %s and writes nothing over it', async (_, tamper) => {
+    const { home, store } = await pagedInventory([0, 1, 2]);
+    store.close();
+    const database = new DatabaseSync(resolveRfc64InventoryDatabasePathV1(home));
+    let tampered: string;
+    try {
+      const stored = database.prepare('SELECT head_json FROM rfc64_swm_paged_heads WHERE namespace=?').get(SCOPE_DIGEST)!;
+      tampered = JSON.stringify(tamper(JSON.parse(String(stored.head_json)) as SignedPagedInventoryHead));
+      database.prepare('UPDATE rfc64_swm_paged_heads SET head_json=? WHERE namespace=?').run(tampered, SCOPE_DIGEST);
+    } finally { database.close(); }
+
+    const reopened = await reopen(home);
+    expect(thrown(() => reopened.pagedInventory!.catalogEvidence(SCOPE_DIGEST, AUTHOR)))
+      .toMatchObject({ code: 'swm-inventory-database-corrupt' });
+    const failure = await maintainLaneSwmInventoryV1(reopened, PRIVATE_LANE, upsert(row(3))).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(Error);
+    reopened.close();
+    const check = new DatabaseSync(resolveRfc64InventoryDatabasePathV1(home), { readOnly: true });
+    try {
+      expect(String(check.prepare('SELECT head_json FROM rfc64_swm_paged_heads WHERE namespace=?').get(SCOPE_DIGEST)?.head_json)).toBe(tampered);
+    } finally { check.close(); }
+  });
+
+  it.each([
+    ['a checkpoint that does not match its staged root', (legacy: string) => [legacy, 5, JSON.stringify({ id: 'ab', digest: 'cd'.repeat(32), count: 4 })]],
+    ['a checkpoint for another flat inventory', (_legacy: string) => [`0x${'ee'.repeat(32)}`, 0, 'null']],
+  ] as const)('starts the conversion once more from the signed flat inventory after %s', async (_, checkpoint) => {
+    const { home, store } = await createInventory();
+    const rows = Array.from({ length: 10 }, (_, n) => row(n));
+    const flat = await mergeRfc64SwmAuthorInventoryRowsV1(store, { scope: SCOPE, rows, issuedAt: ISSUED_AT, signer: { issuer: AUTHOR, signDigest: signer() } });
+    store.close();
+    const database = new DatabaseSync(resolveRfc64InventoryDatabasePathV1(home));
+    try {
+      database.prepare('INSERT INTO rfc64_swm_paged_migrations VALUES(?,?,?,?)')
+        .run(SCOPE_DIGEST, ...checkpoint(flat.snapshot.head.objectDigest));
+    } finally { database.close(); }
+    const reopened = await reopen(home);
+    expect(reopened.pagedInventory!.state(SCOPE_DIGEST, AUTHOR)).toBe('converting');
+
+    expect(await maintainLaneSwmInventoryV1(reopened, PRIVATE_LANE, upsert(row(10)))).toMatchObject({ status: 'applied' });
+    expect(reopened.pagedInventory!.state(SCOPE_DIGEST, AUTHOR)).toBe('active');
+    for (const n of [0, 9, 10]) expect(reopened.readSwmAuthorInventoryRowV1(SCOPE_DIGEST, AUTHOR, row(n).kaUal)).toEqual(row(n));
+  });
+
+  it('keeps a signer outage retryable before and after the conversion, and changes nothing', async () => {
+    const { store } = await createInventory();
+    for (const n of [0, 1, 2, 3, 4]) await maintainLaneSwmInventoryV1(store, PRIVATE_LANE, upsert(row(n)));
+    pageAboveCurrent(store);
+    const offline = vi.fn(async (_digest: `0x${string}`): Promise<string> => { throw new Error('signer offline'); });
+
+    await expect(maintainLaneSwmInventoryV1(store, PRIVATE_LANE, upsert(row(5), { signDigest: offline })))
+      .rejects.toMatchObject({ code: 'swm-inventory-producer-signer', message: expect.stringContaining('signer callback failed') });
+    expect(store.pagedInventory!.state(SCOPE_DIGEST, AUTHOR)).toBe('converting');
+    expect(store.readSwmAuthorInventorySnapshotV1(SCOPE_DIGEST, AUTHOR)?.rows).toHaveLength(5);
+
+    const applied = countApplies();
+    const converted = await maintainLaneSwmInventoryV1(store, PRIVATE_LANE, upsert(row(5)));
+    expect(converted.status).toBe('applied');
+    // Every flat row was already staged; only the share is written.
+    expect(applied()).toBe(1);
+
+    await expect(maintainLaneSwmInventoryV1(store, PRIVATE_LANE, upsert(row(6), { signDigest: offline })))
+      .rejects.toMatchObject({ code: 'swm-inventory-producer-signer' });
+    expect(store.readSwmAuthorInventoryHeadDigestV1(SCOPE_DIGEST, AUTHOR)).toBe(converted.headObjectDigest);
+    expect(store.readSwmAuthorInventoryRowV1(SCOPE_DIGEST, AUTHOR, row(6).kaUal)).toBeNull();
+    expect(await maintainLaneSwmInventoryV1(store, PRIVATE_LANE, upsert(row(6)))).toMatchObject({ status: 'applied' });
+  });
+
+  it.each(['lost-commit-ack', 'commit-refused'] as const)('settles an unknown COMMIT from the stored head: %s', async (fault) => {
+    const { store } = await pagedInventory([0, 1, 2]);
+    const signDigest = signer();
+    const fired = armCommitFault(fault);
+    const result = await maintainLaneSwmInventoryV1(store, PRIVATE_LANE, upsert(row(3), { signDigest }));
+    expect(fired()).toBe(true);
+    expect(result.status).toBe('applied');
+    expect(signDigest).toHaveBeenCalledOnce();
+    expect(store.readSwmAuthorInventoryHeadDigestV1(SCOPE_DIGEST, AUTHOR)).toBe(result.headObjectDigest);
+    expect(store.readSwmAuthorInventoryRowV1(SCOPE_DIGEST, AUTHOR, row(3).kaUal)).toEqual(row(3));
+    expect(await maintainLaneSwmInventoryV1(store, PRIVATE_LANE, upsert(row(3)))).toMatchObject({ status: 'existing' });
+  });
+
+  it('re-plans on the reopened store when the connection is replaced while signing', async () => {
+    const { store } = await pagedInventory([0, 1, 2]);
+    const close = vi.spyOn(DatabaseSync.prototype, 'close');
+    const signDigest = vi.fn(async (digest: `0x${string}`) => {
+      // Another scope's write loses its COMMIT acknowledgement, so the store reopens mid-signature.
+      const fired = armCommitFault('lost-commit-ack');
+      await maintainRfc64SwmAuthorInventoryV1(store, upsert(row(40), { scope: PUBLIC_SCOPE }));
+      expect(fired()).toBe(true);
+      vi.mocked(DatabaseSync.prototype.exec).mockRestore();
+      return wallet.signMessage(digest);
+    });
+    const result = await maintainLaneSwmInventoryV1(store, PRIVATE_LANE, upsert(row(3), { signDigest }));
+    expect(close).toHaveBeenCalled();
+    expect(result.status).toBe('applied');
+    expect(store.readSwmAuthorInventoryHeadDigestV1(SCOPE_DIGEST, AUTHOR)).toBe(result.headObjectDigest);
+    for (const n of [0, 1, 2, 3]) expect(store.readSwmAuthorInventoryRowV1(SCOPE_DIGEST, AUTHOR, row(n).kaUal)).toEqual(row(n));
+  });
+
+  it('gives up as a retryable persistence failure when the head keeps moving', async () => {
+    const { store } = await pagedInventory([0, 1, 2]);
+    let competing = 20;
+    const signDigest = vi.fn(async (digest: `0x${string}`) => {
+      await store.pagedInventory!.maintain(upsert(row(competing++)));
+      return wallet.signMessage(digest);
+    });
+    const failure = await maintainLaneSwmInventoryV1(store, PRIVATE_LANE, upsert(row(3), { signDigest, maxCasAttempts: 2 }))
+      .catch((error: unknown) => error);
+    expect(failure).toMatchObject({ code: 'swm-inventory-producer-conflict' });
+    expect(isInventoryPersistenceFailure(failure)).toBe(true);
+    expect(signDigest).toHaveBeenCalledTimes(2);
+    expect(store.readSwmAuthorInventoryRowV1(SCOPE_DIGEST, AUTHOR, row(3).kaUal)).toBeNull();
+    for (const n of [20, 21]) expect(store.readSwmAuthorInventoryRowV1(SCOPE_DIGEST, AUTHOR, row(n).kaUal)).toEqual(row(n));
+  });
+
+  it(`refuses a share past ${MAX_PAGED_SWM_INVENTORY_ROWS_V1} rows as an inventory-size failure`, async () => {
+    const { store } = await pagedInventory([0, 1, 2]);
+    const before = store.readSwmAuthorInventoryHeadDigestV1(SCOPE_DIGEST, AUTHOR);
+    const plan = PagedInventoryIndex.prototype.plan;
+    vi.spyOn(PagedInventoryIndex.prototype, 'plan').mockImplementation(function (this: PagedInventoryIndex, root, mutation) {
+      const patch = plan.call(this, root, mutation);
+      return patch.after === null ? patch : { ...patch, after: { ...patch.after, count: MAX_PAGED_SWM_INVENTORY_ROWS_V1 + 1 } };
+    });
+    const signDigest = signer();
+    const failure = await maintainLaneSwmInventoryV1(store, PRIVATE_LANE, upsert(row(3), { signDigest })).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(SwmAuthorInventoryCodecErrorV1);
+    expect(failure).toMatchObject({ code: 'swm-inventory-too-large' });
+    expect(signDigest).not.toHaveBeenCalled();
+    expect(store.readSwmAuthorInventoryHeadDigestV1(SCOPE_DIGEST, AUTHOR)).toBe(before);
+  });
+
+  it('refuses to roll a paged inventory back to a release without pages, and drops a staged one', async () => {
+    const paged = await pagedInventory([0, 1, 2]);
+    paged.store.close();
+    expect(() => planRfc64InventoryRollbackV1(paged.home, 6)).toThrow(/paged private inventory/);
+    await expect(prepareRfc64InventoryForRollbackV1(paged.home, 6)).rejects.toMatchObject({ reason: 'incompatible-inventory-head' });
+    expect(planRfc64InventoryRollbackV1(paged.home, 7).action).toBe('none');
+
+    const { home, store } = await createInventory();
+    for (const n of [0, 1, 2]) await maintainLaneSwmInventoryV1(store, PRIVATE_LANE, upsert(row(n)));
+    pageAboveCurrent(store);
+    const offline = async (): Promise<string> => { throw new Error('signer offline'); };
+    await expect(maintainLaneSwmInventoryV1(store, PRIVATE_LANE, upsert(row(3), { signDigest: offline }))).rejects.toThrow();
+    expect(store.pagedInventory!.state(SCOPE_DIGEST, AUTHOR)).toBe('converting');
+    store.close();
+    expect(planRfc64InventoryRollbackV1(home, 6).action).toBe('downgrade');
+    const lowered = await prepareRfc64InventoryForRollbackV1(home, 6);
+    lowered.release();
+    expect(lowered).toMatchObject({ outcome: 'downgraded', toVersion: 6 });
+
+    // Forward again: the flat inventory is whole, and converts from the start.
+    const reopened = await reopen(home);
+    expect(reopened.readSwmAuthorInventorySnapshotV1(SCOPE_DIGEST, AUTHOR)?.rows).toHaveLength(3);
+    expect(reopened.pagedInventory!.state(SCOPE_DIGEST, AUTHOR)).toBe('none');
+    expect(await maintainLaneSwmInventoryV1(reopened, PRIVATE_LANE, upsert(row(3)))).toMatchObject({ status: 'applied' });
+    expect(reopened.pagedInventory!.state(SCOPE_DIGEST, AUTHOR)).toBe('active');
+  });
+});
+
+const ISSUED_AT = '1700000000200' as TimestampMsV1;
+
+function scope(contextGraphId: string): SwmAuthorInventoryScopeV1 {
+  return Object.freeze({
+    networkId: 'otp:20430',
+    contextGraphId,
+    governanceChainId: '20430',
+    governanceContractAddress: '0x2222222222222222222222222222222222222222',
+    ownershipTransitionDigest: null,
+    subGraphName: null,
+    authorAddress: AUTHOR,
+    era: '0',
+  }) as SwmAuthorInventoryScopeV1;
+}
+
+function hex(...parts: Array<string | number>): string {
+  return createHash('sha256').update(parts.join('\0')).digest('hex');
+}
+
+function row(n: number, version = '1'): SwmAuthorInventoryRowV1 {
+  return Object.freeze({
+    assertionCoordinate: `paged-asset-${n}-v${version}`,
+    assertionVersion: version,
+    kaUal: `did:dkg:otp:20430/${AUTHOR}/${100 + n}`,
+    shareOperationId: `share-${n}-v${version}`,
+    projectionDigest: `0x${hex('projection', n, version)}`,
+    publicTripleCount: '17',
+    privateTripleCount: '4',
+    sealDigest: `0x${hex('seal', n, version)}`,
+    sharedAt: '1700000000000',
+    expiresAt: null,
+  }) as SwmAuthorInventoryRowV1;
+}
+
+function signer() {
+  return vi.fn((digest: `0x${string}`) => wallet.signMessage(digest));
+}
+
+function upsert(
+  value: SwmAuthorInventoryRowV1,
+  options: { signDigest?: (digest: `0x${string}`) => Promise<string>; scope?: SwmAuthorInventoryScopeV1; maxCasAttempts?: number } = {},
+): MaintainRfc64SwmAuthorInventoryInputV1 {
+  return {
+    scope: options.scope ?? SCOPE,
+    row: value,
+    issuedAt: ISSUED_AT,
+    signer: { issuer: AUTHOR, signDigest: options.signDigest ?? ((digest) => wallet.signMessage(digest)) },
+    ...(options.maxCasAttempts === undefined ? {} : { maxCasAttempts: options.maxCasAttempts }),
+  };
+}
+
+function removal(value: SwmAuthorInventoryRowV1): RemoveRfc64SwmAuthorInventoryInputV1 {
+  return {
+    scope: SCOPE,
+    expectedRow: { kaUal: value.kaUal, assertionVersion: value.assertionVersion, sealDigest: value.sealDigest },
+    issuedAt: ISSUED_AT,
+    signer: { issuer: AUTHOR, signDigest: (digest) => wallet.signMessage(digest) },
+  };
+}
+
+async function createInventory(): Promise<{ home: string; store: Rfc64InventoryV1Foundation }> {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'dkg-paged-inventory-')));
+  directories.push(home);
+  return { home, store: await reopen(home) };
+}
+
+async function reopen(home: string): Promise<Rfc64InventoryV1Foundation> {
+  const store = await openInventoryV1(home);
+  foundations.push(store);
+  return store;
+}
+
+/** The next share of this scope crosses the threshold. */
+function pageAboveCurrent(store: Rfc64InventoryV1Foundation): void {
+  const flat = store.readSwmAuthorInventorySnapshotV1(SCOPE_DIGEST, AUTHOR)!;
+  vi.stubEnv(THRESHOLD, String(canonicalizeSwmAuthorInventoryRowsBytesV1(flat.rows).byteLength));
+}
+
+/** An active paged inventory holding `rows`. */
+async function pagedInventory(rows: readonly number[]) {
+  const created = await createInventory();
+  for (const n of rows.slice(0, -1)) await maintainLaneSwmInventoryV1(created.store, PRIVATE_LANE, upsert(row(n)));
+  pageAboveCurrent(created.store);
+  await maintainLaneSwmInventoryV1(created.store, PRIVATE_LANE, upsert(row(rows.at(-1)!)));
+  expect(created.store.pagedInventory!.state(SCOPE_DIGEST, AUTHOR)).toBe('active');
+  vi.unstubAllEnvs();
+  return created;
+}
+
+function countApplies(): () => number {
+  const apply = PagedInventoryIndex.prototype.apply;
+  let count = 0;
+  vi.spyOn(PagedInventoryIndex.prototype, 'apply').mockImplementation(function (this: PagedInventoryIndex, patch) {
+    count += 1;
+    return apply.call(this, patch);
+  });
+  return () => count;
+}
+
+/** The next write transaction's COMMIT fails: after it committed, or instead of committing. */
+function armCommitFault(fault: 'lost-commit-ack' | 'commit-refused'): () => boolean {
+  const exec = DatabaseSync.prototype.exec;
+  let armed = true;
+  let writeStarted = false;
+  vi.spyOn(DatabaseSync.prototype, 'exec').mockImplementation(function (this: DatabaseSync, sql: string) {
+    const statement = sql.trim().toUpperCase();
+    if (armed && writeStarted && statement === 'COMMIT') {
+      armed = false;
+      if (fault === 'commit-refused') throw new Error('injected refused SQLite commit');
+      exec.call(this, sql);
+      throw new Error('injected lost SQLite commit acknowledgement');
+    }
+    const result = exec.call(this, sql);
+    if (statement === 'BEGIN IMMEDIATE') writeStarted = true;
+    return result;
+  });
+  return () => !armed;
+}
+
+function thrown(operation: () => unknown): unknown {
+  try {
+    operation();
+  } catch (error) {
+    return error;
+  }
+  throw new Error('expected the operation to throw');
+}
+
+function countRows(home: string, sql: string): number {
+  const database = new DatabaseSync(resolveRfc64InventoryDatabasePathV1(home), { readOnly: true });
+  try {
+    return Number(database.prepare(sql).get()?.n);
+  } finally { database.close(); }
+}

@@ -367,7 +367,10 @@ describe('DKGAgent RFC-64 inventory lifecycle', () => {
       expect(() => (operation as (...arguments_: unknown[]) => unknown)())
         .toThrow('RFC-64 persistence owner is closed');
     }
-    for (const operation of Object.values(persistence.swmAuthorInventory)) {
+    // Paged private inventories are one capability next to the flat operations.
+    const { pagedInventory, ...swmOperations } = persistence.swmAuthorInventory;
+    expect(pagedInventory).toBeDefined();
+    for (const operation of [...Object.values(swmOperations), ...Object.values(pagedInventory ?? {})]) {
       expect(() => (operation as (...arguments_: unknown[]) => unknown)())
         .toThrow('RFC-64 persistence owner is closed');
     }

@@ -33,7 +33,7 @@ import {
 import { InventoryV1OpenError } from './open-error.js';
 import { INVENTORY_V1_OBJECTS_BY_USER_VERSION, listInventoryV1PreMigrationCopies } from './pre-migration-copy.js';
 import { INVENTORY_SCHEMA_DOWNGRADES_V1, type InventorySchemaMigrationV1 } from './schema-migrations.js';
-import { INVENTORY_V1_APPLICATION_ID, INVENTORY_V1_USER_VERSION } from './sql.js';
+import { INVENTORY_V1_APPLICATION_ID, INVENTORY_V1_USER_VERSION, PAGED_INVENTORY_TABLE_NAMES } from './sql.js';
 
 export { INVENTORY_SCHEMA_FIRST_RELEASES_V1 } from './schema-migrations.js';
 
@@ -188,10 +188,38 @@ function unrecognizedSchema(
 }
 
 /**
+ * A target older than schema v7 cannot read pages. Only a signed paged head
+ * makes pages the authority for a scope: a staged conversion is scratch next to
+ * the flat inventory that still rules, and the down-migration drops it.
+ */
+function assertPagedRollbackCompatible(
+  database: DatabaseSyncV1, path: string, userVersion: number | null, maxUserVersion: number,
+): void {
+  if (maxUserVersion >= INVENTORY_V1_USER_VERSION) return;
+  for (const name of PAGED_INVENTORY_TABLE_NAMES) {
+    const object = database.prepare('SELECT type FROM sqlite_schema WHERE name=?').get(name);
+    if (!object) {
+      if (userVersion === INVENTORY_V1_USER_VERSION) throw unrecognizedSchema(path, userVersion, maxUserVersion);
+      continue;
+    }
+    if (object.type !== 'table' || userVersion !== INVENTORY_V1_USER_VERSION) {
+      throw unrecognizedSchema(path, userVersion, maxUserVersion);
+    }
+  }
+  if (userVersion === INVENTORY_V1_USER_VERSION && database.prepare('SELECT 1 FROM rfc64_swm_paged_heads LIMIT 1').get()) {
+    throw new Rfc64InventoryRollbackRefusedErrorV1(
+      'incompatible-inventory-head', path, userVersion, maxUserVersion,
+      'RFC-64 inventory contains a paged private inventory; the rollback target cannot read it',
+    );
+  }
+}
+
+/**
  * The SQL schema is identical for v1 and larger local heads. Look only at
  * the bounded envelope per author and scope. In particular, an old
  * pre-migration copy cannot justify dropping a newer signed handoff.
- * All currently qualified rollback targets consume v1 heads only.
+ * Targets older than schema v7 read v1 heads only; v7 targets also read the
+ * larger local v2 heads.
  */
 function assertRollbackHeadCompatibility(
   databasePath: string, userVersion: number | null, maxUserVersion: number,
@@ -202,6 +230,10 @@ function assertRollbackHeadCompatibility(
   if (!sqlite) throw new InventoryV1OpenError('sqlite-unavailable', 'cannot check signed inventory heads');
   const database = new sqlite.DatabaseSync(databasePath, { readOnly: true });
   try {
+    // The main-file version can lag a committed WAL migration. Inspect the
+    // paged tables and their version through the same SQLite connection.
+    const logicalVersion = Number(database.prepare('PRAGMA user_version').get()?.user_version);
+    assertPagedRollbackCompatible(database, databasePath, logicalVersion, maxUserVersion);
     const table = database.prepare(
       "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'rfc64_swm_author_inventory_heads_v1'",
     ).get();
@@ -211,8 +243,11 @@ function assertRollbackHeadCompatibility(
         SELECT CASE WHEN json_valid(CAST(signed_head_envelope AS TEXT))
                THEN json_extract(CAST(signed_head_envelope AS TEXT), '$.objectType') END AS head_type
         FROM rfc64_swm_author_inventory_heads_v1
-      ) WHERE head_type IS NOT ? LIMIT 1
-    `).get(SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1);
+      ) WHERE head_type IS NULL OR head_type NOT IN (?, ?) LIMIT 1
+    `).get(
+      SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1,
+      maxUserVersion >= INVENTORY_V1_USER_VERSION ? LOCAL_SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V2 : SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1,
+    );
     if (incompatible) {
       const details = incompatible.head_type === LOCAL_SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V2
         ? 'a persisted local V2 signed author inventory head'
@@ -343,6 +378,9 @@ function changeForTarget(
     }
     database.exec('BEGIN IMMEDIATE');
     transactionOpen = true;
+    if (first !== undefined && last !== undefined) {
+      assertPagedRollbackCompatible(database, databasePath, first.fromVersion, last.toVersion);
+    }
     if (removePlacements) removed = deleteConfirmedCatalogPlacements(database);
     for (const step of chain) database.exec(step.sql);
     if (last !== undefined) {
@@ -577,6 +615,8 @@ export async function prepareRfc64InventoryForRollbackV1(
     if (copy === undefined) throw unrecognizedSchema(databasePath, userVersion, maxUserVersion);
     assertRollbackHeadCompatibility(copy.path, copy.userVersion, maxUserVersion);
     await beforeChange();
+    assertRollbackHeadCompatibility(databasePath, userVersion, maxUserVersion);
+    readUserVersionFoldingLog(sqlite, databasePath);
     const keptPath = restorePreMigrationCopy(databasePath, userVersion, copy);
     const removedFromCopy = changeForTarget(sqlite, databasePath, [], removePlacements) ?? [];
     return prepared('restored', copy.userVersion, removedFromCopy, keptPath);
