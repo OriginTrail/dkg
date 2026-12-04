@@ -4,6 +4,7 @@ import { describe, expect, expectTypeOf, it, vi } from 'vitest';
 
 import {
   MAX_SWM_AUTHOR_INVENTORY_ROWS_V1,
+  MAX_SWM_AUTHOR_INVENTORY_ROWS_BYTES_V1,
   MAX_LOCAL_SWM_AUTHOR_INVENTORY_BYTES,
   SWM_AUTHOR_INVENTORY_ROWS_DIGEST_DOMAIN_V1,
   detachSwmAuthorInventoryRowsV1,
@@ -155,6 +156,20 @@ describe('SWM author inventory v1', () => {
     expect(() => snapshotLocalSwmInventoryRows([...rows.slice(0, -1), longer]))
       .toThrow(expect.objectContaining({ code: 'swm-inventory-too-large' }));
   }, 120_000);
+
+  it('keeps exactly 8 MiB on the v1 head and signs one more byte as a local head', () => {
+    const rows = snapshotLocalSwmInventoryRows(
+      paddedInventoryRows(ROW_A, MAX_SWM_AUTHOR_INVENTORY_ROWS_BYTES_V1, 10_000));
+    expect(canonicalizeSwmAuthorInventoryRowsBytesV1(rows).byteLength).toBe(MAX_SWM_AUTHOR_INVENTORY_ROWS_BYTES_V1);
+    expect(localSwmInventoryCommitment(rows).objectType).toBe(SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1);
+    expect(snapshotSwmAuthorInventoryRowsV1(rows)).toBe(rows);
+    const last = rows.at(-1)!;
+    expect(Buffer.byteLength(last.shareOperationId)).toBeLessThan(256);
+    const over = snapshotLocalSwmInventoryRows([...rows.slice(0, -1),
+      { ...last, shareOperationId: (last.shareOperationId + 's') as SwmAuthorInventoryShareOperationIdV1 }]);
+    expect(localSwmInventoryCommitment(over).objectType).toBe(LOCAL_SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V2);
+    expect(() => snapshotSwmAuthorInventoryRowsV1(over)).toThrow(/v1 byte limit/);
+  }, 60_000);
 
   it('binds every row past the wire limit and keeps the larger signed head distinct from v1', () => {
     const rows = snapshotLocalSwmInventoryRows(Array.from({ length: 21000 }, (_, index) => ({

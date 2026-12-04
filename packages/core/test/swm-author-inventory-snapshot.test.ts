@@ -88,7 +88,7 @@ describe('owned SWM inventory snapshots', () => {
     expect(() => codec.snapshotSwmAuthorInventoryRowsV1(oversized)).toThrowError(
       expect.objectContaining({
         code: 'swm-inventory-too-large',
-        message: '[swm-inventory-too-large] row set exceeds the v1 row limit',
+        message: '[swm-inventory-too-large] row set exceeds the 100,000-row limit',
       }),
     );
     expect(inspections).toBe(0);

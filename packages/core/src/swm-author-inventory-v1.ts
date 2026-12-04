@@ -302,7 +302,7 @@ export function snapshotSwmAuthorInventoryRowsV1(
 
 function ownValidatedInventoryRows(input: unknown): readonly SwmAuthorInventoryRowV1[] {
   if (!Array.isArray(input) || input.length > MAX_SWM_AUTHOR_INVENTORY_ROWS_V1) {
-    fail('swm-inventory-too-large', 'row set exceeds the v1 row limit');
+    fail('swm-inventory-too-large', 'row set exceeds the 100,000-row limit');
   }
   const rows = Object.freeze(snapshotDenseDataArray(input, 'SWM inventory rows')
     .map((row) => snapshotSwmAuthorInventoryRowV1(row)));
@@ -648,7 +648,7 @@ function assertSwmAuthorInventoryRowsV1(
   if (isOwnedRowSet(value)) return;
   if (!Array.isArray(value)) fail('swm-inventory-schema', 'rows must be an array');
   if (value.length > MAX_SWM_AUTHOR_INVENTORY_ROWS_V1) {
-    fail('swm-inventory-too-large', 'row set exceeds the v1 row limit');
+    fail('swm-inventory-too-large', 'row set exceeds the 100,000-row limit');
   }
   let previous: SwmAuthorInventoryRowV1 | undefined;
   const coordinates = new Set<string>();
