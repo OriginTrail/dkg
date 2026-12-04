@@ -10,7 +10,8 @@
  *   or adds to it, the service's class and price cap, the value and what it costs, where it pays from, what agents
  *   may still spend on that epoch, and that the money goes to that epoch's service pool when it is sent and is not
  *   refunded. Its id commits to all of it and to what the subscription holds of the service now. A purchase names
- *   the quote it buys, and is refused when that quote no longer holds.
+ *   the quote it buys, and is refused when that quote no longer holds: as it comes in, and again in the buyer's
+ *   queue just before it is sent, since its epoch can start or come close to its end while it waits there.
  * - **One epoch, the next by default.** A purchase funds, or adds to, the subscription of the one epoch it names:
  *   the running one only when the user asked for it, and while at least `RENEWAL_MIN_SECONDS` of it are left, as
  *   the renewal job needs. It never writes the plan, so it never sets the renewal job to pay for anything.
@@ -310,29 +311,30 @@ export class AgentPurchases {
       const kept = keys.get(key);
       if (kept) return this.repeat(keys, key, kept, request);
       if (!settings.buying) throw new AgentRefusal('AgentBuyingOff', [], BUYING_OFF);
-      const { quote, service, source } = await this.priced(gateway, settings, order);
-      if (quote.refusal) throw new AgentRefusal(quote.refusal.code, quote.refusal.args, quote.refusal.detail, quote);
-      if (quote.quoteId !== order.quoteId) {
-        throw new AgentRefusal('QuoteChanged', [order.quoteId, quote.quoteId],
-          'what this purchase would send or cost changed since its quote; show the user the new quote, and buy it only with their yes', quote);
-      }
+      const { quote, service, source } = await this.holding(gateway, settings, order);
       const sent: SentRecord = {
         type: 'sent', key, request, epoch: quote.epoch, kind: quote.kind, subscriptionId: quote.subscriptionId,
         serviceId: quote.serviceId, before: quote.budgetBefore, value: quote.value, cost: quote.cost,
       };
-      await this.record(keys, sent);
+      // Checked again in the buyer's queue once nothing but the send is left, and recorded only then: while it waited
+      // there behind the buyer's other writes, its epoch may have started or come close to its end.
+      const beforeSend = async () => {
+        await this.holding(gateway, settings, order);
+        await this.record(keys, sent);
+      };
       let done: KeyedTopUp;
       try {
         if (quote.kind === 'fund') {
-          const funded = await this.buyer.fund({ epoch: quote.epoch, source, services: [service] });
+          const funded = await this.buyer.fund({ epoch: quote.epoch, source, services: [service] }, beforeSend);
           done = { txHash: funded.hash, blockNumber: funded.blockNumber };
         } else {
           // Its own key in the buyer's top-up journal: one the node API's callers cannot name, as theirs start with a
           // letter or a digit.
-          done = await this.buyer.topUpOnce(quote.subscriptionId, [service], `_agent:${key}`);
+          done = await this.buyer.topUpOnce(quote.subscriptionId, [service], `_agent:${key}`, beforeSend);
         }
       } catch (err) {
-        if (sentNothing(err)) await this.record(keys, { type: 'refused', key });
+        // A refusal before its record sent nothing and left nothing to free.
+        if (keys.has(key) && sentNothing(err)) await this.record(keys, { type: 'refused', key });
         throw err;
       }
       await this.record(keys, { type: 'done', key, ...done });
@@ -353,6 +355,18 @@ export class AgentPurchases {
     const done = { txHash: null, blockNumber: null };
     await this.record(keys, { type: 'done', key, ...done });
     return answerOf(key, kept.sent, done, true);
+  }
+
+  /** The quote of `order` now, refused unless nothing refuses it and it is the quote the order buys. */
+  private async holding(gateway: Gateway, settings: AgentSettings, order: AgentPurchaseOrder): Promise<Priced> {
+    const priced = await this.priced(gateway, settings, order);
+    const { quote } = priced;
+    if (quote.refusal) throw new AgentRefusal(quote.refusal.code, quote.refusal.args, quote.refusal.detail, quote);
+    if (quote.quoteId !== order.quoteId) {
+      throw new AgentRefusal('QuoteChanged', [order.quoteId, quote.quoteId],
+        'what this purchase would send or cost changed since its quote; show the user the new quote, and buy it only with their yes', quote);
+    }
+    return priced;
   }
 
   /** Whether the chain shows a purchase sent: the subscription's budget for its service at least what it held, plus its value. */

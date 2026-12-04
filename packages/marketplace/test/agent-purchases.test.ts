@@ -10,7 +10,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
-import { MockChainAdapter, SERVICE_CLASS_INFERENCE, marketplaceChainOf, subscriptionIdOf, type MarketplaceChainAdapter, type MarketplaceDomain } from '@origintrail-official/dkg-chain';
+import {
+  MockChainAdapter, SERVICE_CLASS_INFERENCE, marketplaceChainOf, subscriptionIdOf, type EpochTimes, type MarketplaceChainAdapter, type MarketplaceDomain,
+} from '@origintrail-official/dkg-chain';
 import {
   AGENT_PURCHASES_FILE,
   AccessKeys,
@@ -292,18 +294,21 @@ describe('a purchase', () => {
   });
 
   it('keeps a purchase whose outcome is not known against the cap, and frees one refused before it went', async () => {
+    const send = chain.fundFromWallet.bind(chain);
     const purchases = agentPurchasesOf(buyer);
     const { quoteId } = await purchases.quote(gateway, ON, ask());
-    vi.spyOn(chain, 'fundFromWallet').mockRejectedValueOnce(new Error('socket hang up'));
+    const sends = vi.spyOn(chain, 'fundFromWallet').mockRejectedValueOnce(new Error('socket hang up'));
     await expect(purchases.buy(gateway, ON, { ...ask(), quoteId })).rejects.toThrow('socket hang up');
     const unknown = await refused(purchases.buy(gateway, ON, { ...ask(), quoteId }));
     expect(unknown.code).toBe('PurchaseOutcomeUnknown');
     expect(unknown.detail).toMatch(/never sent again under this key/);
     expect(await purchases.spentOn(epoch + 1)).toBe(10n * TRAC);
 
+    // The contract refuses the funding it is sent: a revert, which adds nothing.
     const b = await purchases.quote(gateway, ON, ask({ serviceId: B }));
-    vi.spyOn(buyer, 'fund').mockRejectedValueOnce(new MarketplaceRefusal('SubscriptionAlreadyFunded', ['0x']));
-    expect((await purchases.buy(gateway, ON, { ...ask({ serviceId: B }), quoteId: b.quoteId }).catch((e: MarketplaceRefusal) => e)).code).toBe('SubscriptionAlreadyFunded');
+    sends.mockImplementationOnce((funding, opts) => send({ ...funding, budgets: [] }, opts));
+    const reverted = await purchases.buy(gateway, ON, { ...ask({ serviceId: B }), quoteId: b.quoteId }).catch((e: unknown) => e);
+    expect(agentRefusalOf(reverted)?.code).toBe('InvalidFundingRequest');
     expect(await purchases.spentOn(epoch + 1)).toBe(10n * TRAC);
     // Its key is free again.
     expect(await purchases.buy(gateway, ON, { ...ask({ serviceId: B }), quoteId: b.quoteId })).toMatchObject({ repeated: false, serviceId: B });
@@ -346,5 +351,75 @@ describe('a purchase', () => {
     vi.spyOn(chain, 'getEpochTimes').mockResolvedValue({ ...times, epoch: epoch + 2 });
     expect(await new AgentPurchases(buyer).spentOn(epoch + 1)).toBe(0n);
     expect(await readFile(join(dir, AGENT_PURCHASES_FILE), 'utf8')).toBe('');
+  });
+});
+
+describe("a purchase waiting in the buyer's queue", () => {
+  /** The next epoch's times, a minute after it started. */
+  const turned = (t: EpochTimes): EpochTimes => ({ epoch: t.epoch + 1, startsAt: t.endsAt, endsAt: 2 * t.endsAt - t.startsAt, now: t.endsAt + 60 });
+
+  /**
+   * What `buy` answers when the operator's funding of the running epoch holds the buyer's queue as the purchase gets
+   * there with `write`, and the chain's times become `meanwhile` before the queue moves on; and the fundings sent,
+   * the operator's included.
+   */
+  async function afterWaiting(write: 'fund' | 'topUpOnce', buy: () => Promise<unknown>, meanwhile: (t: EpochTimes) => EpochTimes) {
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => { open = resolve; });
+    const fundings = vi.spyOn(chain, 'fundFromWallet').mockImplementationOnce(async () => {
+      await gate;
+      throw new Error('the operator stopped it');
+    });
+    const held = operatorFunds(epoch, B).catch(() => undefined);
+    const waiting = vi.spyOn(buyer, write);
+    const answer = buy().catch((e: unknown) => e);
+    await vi.waitFor(() => expect(waiting).toHaveBeenCalled());
+    const times = await chain.getEpochTimes();
+    vi.spyOn(chain, 'getEpochTimes').mockResolvedValue(meanwhile(times));
+    open();
+    await held;
+    return { answer: await answer, fundings: fundings.mock.calls.length };
+  }
+
+  it('is checked again there, just before it is sent: the epoch it buys may have started meanwhile', async () => {
+    const purchases = agentPurchasesOf(buyer);
+    const order = ask({ epoch: epoch + 1 });
+    const quote = await purchases.quote(gateway, ON, order);
+    expect(quote).toMatchObject({ kind: 'fund', running: false });
+    expect(quote.refusal).toBeUndefined();
+    const { answer, fundings } = await afterWaiting('fund', () => purchases.buy(gateway, ON, { ...order, quoteId: quote.quoteId }), turned);
+    expect(answer).toBeInstanceOf(AgentRefusal);
+    expect((answer as AgentRefusal).code).toBe('RunningEpochNotAsked');
+    // Only the operator's funding went; the purchase left no record, and counts for nothing.
+    expect(fundings).toBe(1);
+    expect(await chain.subscriptionExists(subscriptionIdOf(NODE.address, epoch + 1))).toBe(false);
+    expect(await purchases.spentOn(epoch + 1)).toBe(0n);
+    expect(await readFile(join(dir, AGENT_PURCHASES_FILE), 'utf8').catch(() => '')).toBe('');
+  });
+
+  it('is refused when the running epoch it pays for came close to its end meanwhile', async () => {
+    const purchases = agentPurchasesOf(buyer);
+    const order = ask({ epoch: 'current', userAskedForRunningEpoch: true });
+    const quote = await purchases.quote(gateway, ON, order);
+    expect(quote.refusal).toBeUndefined();
+    const { answer, fundings } = await afterWaiting('fund', () => purchases.buy(gateway, ON, { ...order, quoteId: quote.quoteId }), (t) => ({ ...t, now: t.endsAt - 600 }));
+    expect((answer as AgentRefusal).code).toBe('EpochEnding');
+    expect(fundings).toBe(1);
+    expect(await purchases.spentOn(epoch)).toBe(0n);
+  });
+
+  it("adds to a subscription after the same checks, and leaves no key in the buyer's top-up journal when they refuse it", async () => {
+    await operatorFunds(epoch + 1, B);
+    const purchases = agentPurchasesOf(buyer);
+    const quote = await purchases.quote(gateway, ON, ask());
+    expect(quote).toMatchObject({ kind: 'top-up', epoch: epoch + 1 });
+    const topUps = vi.spyOn(chain, 'topUpFromWallet');
+    const { answer } = await afterWaiting('topUpOnce', () => purchases.buy(gateway, ON, { ...ask(), quoteId: quote.quoteId }), turned);
+    // The next epoch is another one now: a new quote, to show the user.
+    expect((answer as AgentRefusal).code).toBe('QuoteChanged');
+    expect((answer as AgentRefusal).quote).toMatchObject({ epoch: epoch + 2, kind: 'fund' });
+    expect(topUps).not.toHaveBeenCalled();
+    expect(await purchases.spentOn(epoch + 1)).toBe(0n);
+    expect(await readFile(join(dir, 'top-ups.jsonl'), 'utf8').catch(() => '')).not.toContain('_agent:');
   });
 });
