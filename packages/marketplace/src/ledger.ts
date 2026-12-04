@@ -24,7 +24,23 @@ import { join } from 'node:path';
 import { Journal, KeyedLock, setAside } from './journal.js';
 import { receiptFromWire, requestFromWire, serveResultFromWire, serveUsageFromWire, type ReceiptWire, type ServeResult, type ServeUsage, type ServiceRequestWire } from './wire.js';
 
-/** One served call, as the ledger keeps it. */
+/**
+ * What the ledger keeps of a call to a call service: its kind, the digest of its inputs, and its output's size, not
+ * the output, which can be large. A repeat of the call is answered from the seller's memory, or by its backend again.
+ */
+export interface CallRecord {
+  kind: string;
+  /** keccak256 of the call's inputs as RFC 8785 JSON (calls.ts). */
+  inputsDigest: string;
+  outputBytes: number;
+  /**
+   * An operation's call: the operation, by its graph and IRI. Its service id changes with what it runs, so a repeat
+   * finds the operation by this once it is sold under another id, after a restart too.
+   */
+  operation?: { contextGraphId: string; operationIri: string };
+}
+
+/** One served call, as the ledger keeps it: a model's, with its result, or a call service's, with its `call`. */
 export interface ServedCall {
   requestDigest: string;
   subscriptionId: string;
@@ -36,8 +52,10 @@ export interface ServedCall {
   signature: string;
   receipt: ReceiptWire;
   receiptSignature: string;
-  /** Text, or tool calls with text or none: what the receipt commits to. */
-  result: ServeResult;
+  /** A model's call: text, or tool calls with text or none, what the receipt commits to. */
+  result?: ServeResult;
+  /** A call service's call. */
+  call?: CallRecord;
   /** How its units split; absent from calls served before it was kept. */
   usage?: ServeUsage;
   /** The peer that sent the call, as its connection authenticated it: the only one its answer goes to again. */
@@ -382,25 +400,33 @@ const isDecimal = (v: unknown): v is string => typeof v === 'string' && /^\d+$/.
 const isStrings = (v: unknown): v is string[] => Array.isArray(v) && v.every(isString);
 const isNonce = (v: unknown) => v === null || isWhole(v);
 
+/** A call service's call as the ledger keeps it (`CallRecord`). */
+const isCallRecord = (c: unknown): boolean => isRecord(c) && isString(c.kind) && c.kind !== ''
+  && isString(c.inputsDigest) && /^0x[0-9a-f]{64}$/.test(c.inputsDigest) && isWhole(c.outputBytes) && c.outputBytes >= 0
+  && (c.operation === undefined
+    || (isRecord(c.operation) && isString(c.operation.contextGraphId) && isString(c.operation.operationIri)));
+
 /**
- * A served call as landing reads it, or `null`: its request and receipt as the wire takes them, and its result and
- * usage as the wire decodes them, in their places, so a well-formed line written again is the same line.
+ * A served call as landing reads it, or `null`: its request and receipt as the wire takes them; a model's result and
+ * usage as the wire decodes them, in their places, so a well-formed line written again is the same line; or a call
+ * service's call, without result or usage.
  */
 function servedCallFrom(e: Record<string, unknown>): Entry | null {
-  let result: ServeResult;
+  let result: ServeResult | undefined;
   try {
     requestFromWire(e.request);
     receiptFromWire(e.receipt);
-    result = serveResultFromWire(e.result);
+    if (e.call === undefined) result = serveResultFromWire(e.result);
   } catch {
     return null;
   }
+  if (e.call !== undefined && (!isCallRecord(e.call) || e.result !== undefined || e.usage !== undefined)) return null;
   const usage = e.usage === undefined ? undefined : serveUsageFromWire(e.usage);
   const ok = isString(e.requestDigest) && isString(e.subscriptionId) && isWhole(e.budgetIndex) && isWhole(e.epoch)
     && isString(e.signature) && isString(e.receiptSignature)
     && (e.usage === undefined || usage !== undefined)
     && (e.peerId === undefined || isString(e.peerId));
-  return ok ? ({ ...e, result, ...(usage ? { usage } : {}) } as Entry) : null;
+  return ok ? ({ ...e, ...(result ? { result } : {}), ...(usage ? { usage } : {}) } as Entry) : null;
 }
 
 function isBatchRecord(b: unknown): boolean {
