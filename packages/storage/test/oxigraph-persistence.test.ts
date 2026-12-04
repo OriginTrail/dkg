@@ -27,6 +27,7 @@ const flushBarrier = vi.hoisted(() => ({
   onSnapshotCaptured: null as (() => void) | null,
   releaseSnapshot: null as Promise<void> | null,
   onSnapshotCommitted: null as (() => void) | null,
+  failNextSnapshot: null as Error | null,
 }));
 
 vi.mock('node:fs/promises', async (importOriginal) => {
@@ -36,7 +37,12 @@ vi.mock('node:fs/promises', async (importOriginal) => {
     open: async (...args: unknown[]) => {
       if (flushBarrier.tmpPath && String(args[0]) === flushBarrier.tmpPath && args[1] === 'w') {
         flushBarrier.onSnapshotCaptured?.();
-        if (flushBarrier.releaseSnapshot) await flushBarrier.releaseSnapshot;
+        const held = flushBarrier.releaseSnapshot;
+        flushBarrier.releaseSnapshot = null;
+        if (held) await held;
+        const failure = flushBarrier.failNextSnapshot;
+        flushBarrier.failNextSnapshot = null;
+        if (failure) throw failure;
       }
       return Reflect.apply(actual.open, undefined, args);
     },
@@ -77,6 +83,7 @@ describe('OxigraphStore persistence', () => {
     flushBarrier.onSnapshotCaptured = null;
     flushBarrier.releaseSnapshot = null;
     flushBarrier.onSnapshotCommitted = null;
+    flushBarrier.failNextSnapshot = null;
     try { rmSync(dir, { recursive: true, force: true }); } catch { /* */ }
   });
 
@@ -214,6 +221,44 @@ describe('OxigraphStore persistence', () => {
     await second.close();
   });
 
+  it.each(['flush', 'close'] as const)('%s retries a failed background save and preserves the final-save result', async barrier => {
+    for (const failFinal of [false, true]) {
+      const path = join(dir, `${barrier}-${failFinal}.nq`);
+      const first = new OxigraphStore(path, { flushDelayMs: 10 });
+      await first.flush(); // A known empty durable baseline.
+      let captured!: () => void;
+      const capture = new Promise<void>(resolve => { captured = resolve; });
+      let rejectBackground!: (error: Error) => void;
+      const held = new Promise<void>((_resolve, reject) => { rejectBackground = reject; });
+      let attempts = 0;
+      flushBarrier.tmpPath = `${path}.tmp`;
+      flushBarrier.onSnapshotCaptured = () => { attempts += 1; captured(); };
+      flushBarrier.releaseSnapshot = held;
+      try {
+        await first.insert(SAMPLE);
+        await capture;
+        await first.insert([{ subject: 'urn:after-capture', predicate: 'urn:value', object: '"sentinel"', graph: 'urn:graph' }]);
+        const pending = first[barrier]();
+        const checked = failFinal ? expect(pending).rejects.toThrow('final EIO') : expect(pending).resolves.toBeUndefined();
+        if (failFinal) flushBarrier.failNextSnapshot = new Error('final EIO');
+        rejectBackground(new Error('background EIO'));
+        await checked;
+        expect(attempts).toBe(2);
+        // Read before cleanup gets a chance to save: the explicit barrier owns durability.
+        const reopened = new OxigraphStore(path, { readOnly: true });
+        try {
+          expect(await reopened.countQuads()).toBe(failFinal ? 0 : SAMPLE.length + 1);
+          expect(await reopened.query('ASK { GRAPH <urn:graph> { <urn:after-capture> <urn:value> "sentinel" } }'))
+            .toEqual({ type: 'boolean', value: !failFinal });
+        } finally { await reopened.close(); }
+      } finally {
+        rejectBackground(new Error('test cleanup'));
+        flushBarrier.tmpPath = null; flushBarrier.failNextSnapshot = null;
+        await first.close();
+      }
+    }
+  });
+
   it('mkdir-style errors during flush surface through close()', async () => {
     // Pointing persistPath at a sibling of an existing FILE (so the
     // ancestor `mkdir(dir, {recursive: true})` will work) is hard to
@@ -236,5 +281,28 @@ describe('OxigraphStore persistence', () => {
       'SELECT (COUNT(*) AS ?n) WHERE { GRAPH ?g { ?s ?p ?o } }',
     );
     expect(r.type).toBe('bindings');
+  });
+
+  it('automatically saves writes made after an in-flight capture without another mutation', async () => {
+    const path = join(dir, 'overlap.nq');
+    let captured!: () => void;
+    const capture = new Promise<void>(resolve => { captured = resolve; });
+    let release!: () => void;
+    flushBarrier.tmpPath = `${path}.tmp`;
+    flushBarrier.onSnapshotCaptured = captured;
+    flushBarrier.releaseSnapshot = new Promise<void>(resolve => { release = resolve; });
+    const store = new OxigraphStore(path, { flushDelayMs: 10 });
+    try {
+      await store.insert([SAMPLE[0]!]);
+      await capture;
+      await store.insert([SAMPLE[1]!]);
+      // Let the old scheduler's second timer fire while the first save is still in flight.
+      await new Promise(resolve => setTimeout(resolve, 50));
+      release();
+      await vi.waitFor(async () => {
+        const copy = new OxigraphStore(path, { readOnly: true });
+        try { expect(await copy.countQuads()).toBe(2); } finally { await copy.close(); }
+      }, { timeout: 2_000 });
+    } finally { release(); await store.close(); }
   });
 });

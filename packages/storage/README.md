@@ -42,11 +42,21 @@ are in-memory stores and provide no restart durability.
 
 ### Mutation and flush semantics
 
-- Mutations update the in-memory store immediately and schedule a full N-Quads
-  snapshot after a 50 ms debounce. A successful mutation does not by itself
-  mean the snapshot has reached disk.
+- Mutations update the in-memory store immediately. Background N-Quads snapshots
+  wait four times the duration of the previous snapshot, clamped to 50–5,000 ms
+  (the first waits 50 ms). A burst shares one timer; later writes do not postpone
+  it. This targets a 20% snapshot duty cycle until the five-second cap takes
+  precedence. A snapshot still costs work proportional to the whole store.
+- When idle, the first dirty write waits at most five seconds **before a save
+  starts**, plus event-loop delay. A write after an in-flight snapshot's capture
+  waits for that save to finish, then at most five seconds for the next save to
+  start. Durability also requires that next snapshot's capture, serialization,
+  disk writes and sync to finish. There is no wall-clock durability guarantee
+  if the worker or disk cannot make progress. A successful mutation alone does
+  not mean its snapshot has reached disk; a crash can lose that pending window.
+  `flushDelayMs` explicitly overrides the adaptive delay with a fixed interval.
 - Callers that require an operation to survive an immediate restart must await
-  `flush()`. It cancels a pending debounce, waits for an in-flight snapshot,
+  `flush()`. It cancels a pending timer, waits for an in-flight snapshot,
   and then writes the current state.
 - A snapshot is written to a sibling temporary file, the file is synced, and
   then atomically renamed over the persistence file. The containing directory
@@ -76,7 +86,7 @@ are in-memory stores and provide no restart durability.
 
 ### Graceful shutdown
 
-- `close()` cancels the debounce, waits for any in-flight snapshot, and runs a
+- `close()` cancels the timer, waits for any in-flight snapshot, and runs a
   final flush. For `oxigraph-worker`, the close request delegates to that same
   final flush and is not subject to the read-operation timeout; the worker is
   terminated only after the request settles.
