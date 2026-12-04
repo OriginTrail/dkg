@@ -2,6 +2,7 @@ import { canonicalizeJson, type CanonicalJsonValue } from '@origintrail-official
 import type { ProgramConfigurationRecord, SemanticProgramBinding, SemanticRuntimeConfig, SemanticRuntimeStore } from '@origintrail-official/dkg-semantic-runtime';
 
 import { programBindingDigest, validateProgramBindings, validateEffectiveProgramConfiguration, validateProgramRoutes } from './semantic-runtime-program-bindings.js';
+import { programPage, type ProgramPageOptions } from './semantic-runtime-program-page.js';
 
 type Route = NonNullable<SemanticRuntimeConfig['programRoutes']>[number];
 type Kind = ProgramConfigurationRecord['kind'];
@@ -12,6 +13,10 @@ export class SemanticProgramConfiguration {
   private readonly fileBindings: SemanticProgramBinding[];
   private readonly fileRoutes: Route[];
   private records: ProgramConfigurationRecord[];
+  private recordIndex = new Map<string, ProgramConfigurationRecord>();
+  private bindingIndex = new Map<string, SemanticProgramBinding>();
+  private routeIndex = new Map<string, Route>();
+  private operationIndex = new Map<string, string[]>();
 
   constructor(private readonly store: SemanticRuntimeStore, private readonly config: SemanticRuntimeConfig) {
     this.fileBindings = config.programBindings ?? [];
@@ -23,10 +28,10 @@ export class SemanticProgramConfiguration {
   }
 
   inspect(kind: Kind, graph: string, operation: string) {
-    const record = this.records.find((item) => item.kind === kind && item.contextGraphId === graph && item.operationIri === operation);
+    const record = this.recordIndex.get(JSON.stringify([kind, graph, operation]));
     const value = kind === 'binding'
-      ? this.config.programBindings?.find((item) => item.contextGraphId === graph && item.operationIri === operation)
-      : this.config.programRoutes?.find((item) => item.contextGraphId === graph && item.operationIri === operation);
+      ? this.bindingIndex.get(key(graph, operation))
+      : this.routeIndex.get(key(graph, operation));
     if (!record && !value) return undefined;
     return {
       contextGraphId: graph, operationIri: operation, origin: record ? 'api' : 'configuration-file',
@@ -40,12 +45,13 @@ export class SemanticProgramConfiguration {
   }
 
   list(kind: Kind, graph: string) {
-    const values = kind === 'binding' ? this.config.programBindings : this.config.programRoutes;
-    const operations = new Set([
-      ...(values ?? []).filter((entry) => entry.contextGraphId === graph).map((entry) => entry.operationIri),
-      ...this.records.filter((entry) => entry.kind === kind && entry.contextGraphId === graph).map((entry) => entry.operationIri),
-    ]);
-    return [...operations].sort().map((operation) => this.inspect(kind, graph, operation)!);
+    return (this.operationIndex.get(key(kind, graph)) ?? []).map(operation => this.inspect(kind, graph, operation)!);
+  }
+
+  page(graph: string, options: ProgramPageOptions = {}) {
+    const page = programPage(graph, this.operationIndex.get(key('binding', graph)) ?? [],
+      operationIri => ({ operationIri, binding: this.bindingIndex.get(key(graph, operationIri)) }), options);
+    return { items: page.items.map(item => this.inspect('binding', graph, item.operationIri)!), nextCursor: page.nextCursor };
   }
 
   write(kind: Kind, graph: string, operation: string, value: SemanticProgramBinding | Route | null, expectedRevision: number, updatedBy: string) {
@@ -87,5 +93,18 @@ export class SemanticProgramConfiguration {
   private publish(value: { bindings: SemanticProgramBinding[]; routes: Route[] }) {
     this.config.programBindings = value.bindings;
     this.config.programRoutes = value.routes;
+    this.recordIndex = new Map(this.records.map(record => [JSON.stringify([record.kind, record.contextGraphId, record.operationIri]), record]));
+    this.bindingIndex = new Map(value.bindings.map(binding => [key(binding.contextGraphId, binding.operationIri), binding]));
+    this.routeIndex = new Map(value.routes.map(route => [key(route.contextGraphId, route.operationIri), route]));
+    const operations = new Map<string, Set<string>>();
+    const add = (kind: Kind, graph: string, operation: string) => {
+      const id = key(kind, graph);
+      if (!operations.has(id)) operations.set(id, new Set());
+      operations.get(id)!.add(operation);
+    };
+    for (const binding of value.bindings) add('binding', binding.contextGraphId, binding.operationIri);
+    for (const route of value.routes) add('route', route.contextGraphId, route.operationIri);
+    for (const record of this.records) add(record.kind, record.contextGraphId, record.operationIri);
+    this.operationIndex = new Map([...operations].map(([id, keys]) => [id, [...keys].sort()]));
   }
 }

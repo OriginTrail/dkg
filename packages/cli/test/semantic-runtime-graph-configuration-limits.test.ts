@@ -36,6 +36,38 @@ const bindings = (count: number, graph: string) => Array.from({ length: count },
 const route = (index: number, graph = 'tenant-one') => ({ contextGraphId: graph, operationIri: `urn:example:route:${index}`, targetPeerId: 'peer-one' });
 
 describe('graph-scoped durable Program configuration', () => {
+  it('restores and pages 131072 durable approvals in one graph without a quota', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'program-capacity-')); dirs.push(dir);
+    const file = join(dir, 'runtime.sqlite'); let store = open(file);
+    // Batch the durable-store fixture, not the production approval API: this
+    // proves storage/restart/catalog capacity, not 131072 source uploads/invocations.
+    const started = performance.now();
+    (store as any).db.transaction(() => {
+      for (let i = 0; i < 131_072; i++) {
+        const item = { ...binding(i), authorizationRevision: 1 };
+        store.writeProgramConfiguration({ kind: 'binding', contextGraphId: item.contextGraphId,
+          operationIri: item.operationIri, payload: JSON.stringify(item), updatedBy: owner, updatedAt: 1 }, 0);
+      }
+    })();
+    store.close(); store = open(file);
+    const config: SemanticRuntimeConfig = {};
+    const manager = new SemanticProgramConfiguration(store as any, config);
+    expect(config.programBindings).toHaveLength(131_072);
+    const keys = new Set<string>(); let cursor: string | undefined;
+    do {
+      const page = manager.page('tenant-one', { limit: 256, cursor });
+      for (const entry of page.items) { expect(keys.has(entry.operationIri)).toBe(false); keys.add(entry.operationIri); }
+      cursor = page.nextCursor ?? undefined;
+    } while (cursor);
+    expect(keys.size).toBe(131_072);
+    expect(manager.page('another-tenant').items).toEqual([]);
+    const extra = binding(131_072);
+    expect(manager.write('binding', extra.contextGraphId, extra.operationIri, extra, 0, owner).revision).toBe(1);
+    expect(store.programConfigurationRecords()).toHaveLength(131_073);
+    console.info(JSON.stringify({ programCatalogCapacity: 131_072, persistedAfterExtra: 131_073,
+      restoreAndFullTraversalMs: Math.round(performance.now() - started), rssBytes: process.memoryUsage().rss }));
+  }, 120_000);
+
   it('retains the 256-entry trusted file input limits', () => {
     expect(() => validateProgramBindings(bindings(257, 'tenant-one'))).toThrow('INVALID_PROGRAM_BINDINGS');
     const acrossGraphs = [...bindings(256, 'tenant-one'), binding(0, 'tenant-two')];
@@ -44,11 +76,11 @@ describe('graph-scoped durable Program configuration', () => {
     expect(() => new SemanticProgramConfiguration(open(), { programBindings: acrossGraphs })).toThrow('INVALID_PROGRAM_BINDINGS');
   });
 
-  it('allows independent effective graph quotas and rejects a 257th operation in one graph', () => {
+  it('allows more than 256 durable approvals in one graph', () => {
     const effective = [...bindings(256, 'tenant-one'), ...bindings(256, 'tenant-two')];
     expect(() => validateEffectiveProgramConfiguration(effective, [])).not.toThrow();
     expect(() => validateSemanticRuntimeConfig({ programBindings: effective })).not.toThrow();
-    expect(() => validateEffectiveProgramConfiguration([...effective, binding(256)], [])).toThrow('INVALID_PROGRAM_BINDINGS');
+    expect(() => validateEffectiveProgramConfiguration([...effective, binding(256)], [])).not.toThrow();
     expect(() => validateProgramConfiguration(effective, [])).toThrow('INVALID_PROGRAM_BINDINGS');
   });
 
@@ -87,7 +119,7 @@ describe('graph-scoped durable Program configuration', () => {
     expect(before.bindingDigest).toBe(programBindingDigest(before.binding!));
   });
 
-  it('retains revocation CAS slots at the exact per-graph cap and rejects overflow before commit', () => {
+  it('retains revocation CAS slots while accepting approvals beyond 256', () => {
     const store = open(); const config: SemanticRuntimeConfig = {};
     const manager = new SemanticProgramConfiguration(store as any, config);
     for (const item of bindings(256, 'tenant-one')) manager.write('binding', item.contextGraphId, item.operationIri, item, 0, owner);
@@ -96,9 +128,9 @@ describe('graph-scoped durable Program configuration', () => {
     expect(revoked.revision).toBe(2); expect(revoked.binding!.enabled).toBe(false);
     expect(() => manager.write('binding', first.contextGraphId, first.operationIri, first, 1, owner)).toThrow('PROGRAM_CONFIGURATION_CONFLICT');
     const overflow = binding(256);
-    expect(() => manager.write('binding', overflow.contextGraphId, overflow.operationIri, overflow, 0, owner)).toThrow('INVALID_PROGRAM_BINDINGS');
-    expect(store.programConfigurationRecords()).toHaveLength(256);
-    expect(manager.inspect('binding', overflow.contextGraphId, overflow.operationIri)).toBeUndefined();
+    expect(() => manager.write('binding', overflow.contextGraphId, overflow.operationIri, overflow, 0, owner)).not.toThrow();
+    expect(store.programConfigurationRecords()).toHaveLength(257);
+    expect(manager.inspect('binding', overflow.contextGraphId, overflow.operationIri)?.binding?.enabled).toBe(true);
     const another = binding(0, 'tenant-two');
     expect(() => manager.write('binding', another.contextGraphId, another.operationIri, another, 0, owner)).not.toThrow();
   });
@@ -143,7 +175,7 @@ describe('graph-scoped durable Program configuration', () => {
       '123e4567-e89b-42d3-a456-426614174099', { programBindings: effective }, undefined)).rejects.toMatchObject({ code: 'PROGRAM_INVOCATION_FORBIDDEN' });
     expect(query).not.toHaveBeenCalled();
     await expect(invokeBoundSemanticProgram(agent as any, {} as any, 'tenant-one', binding(0).operationIri,
-      '123e4567-e89b-42d3-a456-426614174099', { programBindings: [...effective, binding(256)] }, undefined)).rejects.toThrow('INVALID_PROGRAM_BINDINGS');
+      '123e4567-e89b-42d3-a456-426614174099', { programBindings: [...effective, binding(256)] }, undefined)).rejects.toMatchObject({ code: 'PROGRAM_INVOCATION_FORBIDDEN' });
     await expect(invokeBoundSemanticProgram(agent as any, {} as any, 'tenant-two', binding(0).operationIri,
       '123e4567-e89b-42d3-a456-426614174099', { programBindings: [...effective, { ...binding(1, 'tenant-two'), executorAgentAddress: 'bad' }] }, owner)).rejects.toThrow('INVALID_PROGRAM_BINDING');
   });

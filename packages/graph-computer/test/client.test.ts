@@ -161,6 +161,22 @@ describe('Program client', () => {
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 
+  it('signs approval page filters and decodes the cursor response', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async (url, init) => {
+      const u = new URL(String(url)); verifyHttp(u, init!);
+      expect(u.searchParams.get('page')).toBe('true');
+      expect(u.searchParams.get('limit')).toBe('50');
+      expect(u.searchParams.get('search')).toBe('urn:example:');
+      expect(u.searchParams.getAll('excludeProgramPrefix')).toEqual(['urn:internal:']);
+      return json({ items: [{ ...entry, binding: {}, bindingDigest: 'a'.repeat(64) }], nextCursor: 'next' });
+    });
+    const c = client(fetch);
+    const page = await c.programs.listApprovalsPage({ graphId: operation.graphId, limit: 50, search: 'urn:example:', excludeProgramPrefixes: ['urn:internal:'] });
+    expect(page.items).toHaveLength(1); expect(page.nextCursor).toBe('next');
+    await expect(c.programs.listApprovalsPage({ graphId: operation.graphId, limit: 257 })).rejects.toThrow('Page size');
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
   it('signs exact encoded GET paths and sends explicit revisions for updates/revocations', async () => {
     const calls: Array<{ method: string; path: string; body: any }> = [];
     const fetch = vi.fn<typeof globalThis.fetch>(async (url, init) => {
