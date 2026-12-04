@@ -41,4 +41,18 @@ describe('Program approval pages', () => {
     expect(programPage('graph', ['a', 'b', 'c', 'd'], read, { search: 'PROGRAM:D' }).items.map(x => x.operationIri)).toEqual(['d']);
     expect(programPage('graph', ['a', 'b', 'c', 'd'], read, { limit: 1, excludeProgramPrefixes: ['urn:internal:'], cursor: page.nextCursor! }).nextCursor).toBeNull();
   });
+  it('keeps cursor size independent of filter length while binding the canonical filter scope', () => {
+    const prefixes = Array.from({ length: 4 }, (_, i) => `urn:excluded:${i}:` + 'x'.repeat(2000));
+    const options = { limit: 1, search: 'urn:', excludeProgramPrefixes: prefixes };
+    const cursor = programPage('graph', operations, inspect, options).nextCursor!;
+    const short = programPage('graph', operations, inspect, { limit: 1 }).nextCursor!;
+    expect(cursor.length).toBe(short.length);
+    const next = programPage('graph', operations, inspect, {
+      ...options, cursor, excludeProgramPrefixes: [...prefixes].reverse().concat(prefixes[0]!),
+    });
+    expect(next.items.map(item => item.operationIri)).toEqual([operations[1]]);
+    expect(() => programPage('graph', operations, inspect, {
+      ...options, cursor, excludeProgramPrefixes: [...prefixes, 'urn:another:'],
+    })).toThrow('INVALID_PROGRAM_PAGE_CURSOR');
+  });
 });
