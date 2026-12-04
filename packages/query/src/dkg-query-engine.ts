@@ -1,3 +1,4 @@
+import { preserveExistsBindings } from './sparql-exists-bindings.js';
 import { resolveViewGraphs } from './view-graph-resolution.js';
 export { resolveViewGraphs, type ViewResolution } from './view-graph-resolution.js';
 import { heldGraphDataset, heldGraphSelection, requiresHeldGraphDataset } from './held-graph-dataset.js';
@@ -995,7 +996,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
    * rejected US and stay server faults (PR #2330 review).
    */
   private async execCallerQuery(scope: PreparedGraphScope, reads: StoreReadLane) {
-    const sparql = materializePreparedSparql(scope.prepared);
+    const sparql = materializePreparedSparql((this.sparqlEngine === 'oxigraph' ? scope : preserveExistsBindings(scope)).prepared);
     const endRead = startRoutedRead();
     try {
       return await reads.query(sparql, scope.hasDatasetClause);
