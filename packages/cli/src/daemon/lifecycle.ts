@@ -2347,6 +2347,7 @@ async function runDaemonInnerWithStartupOwnership(
   // the seller. A part that fails to start is logged and stays off; the node boots on.
   const { marketplace, marketplaceGateway, marketplaceSeller } = await startMarketplace({
     config, network, agent, wallets: evmSigning.addresses.wallets.map((w) => w.address), dataDir: dkgDir(), dashDb, log,
+    graphComputer: { runtime: () => semanticRuntimeHost, config: () => config.semanticRuntime },
   });
 
   // Classify configured graphs before migrating legacy readiness. Explicit
