@@ -154,7 +154,7 @@ describe('registry recognition in the read-graph layer', () => {
     expect(states()).toEqual({ wholeVm: 'dirty@2', wholeSwm: 'dirty@2', codeVm: 'ready@1', agentWm: 'dirty@2' });
     const stored = await adapter.query(readGraphStateRowsQuery());
     expect(parseReadGraphStateRows(stored.type === 'bindings' ? stored.bindings : []).rows)
-      .toEqual([{ ...readyRow(fixture.readGraphs.wholeVm, 2), state: 'dirty' }]);
+      .toEqual([{ ...readyRow(fixture.readGraphs.wholeVm, 2), state: 'dirty', memberRevision: ['initial'] }]);
     expect(layer.runtime.registries.get(fixture.contextGraphId)?.subGraphNames).toEqual(['code', 'docs']);
   });
 
@@ -179,12 +179,12 @@ describe('registry recognition in the read-graph layer', () => {
     const held = await adapter.query(`ASK { GRAPH <${meta}> { <${fixture.root}/docs> <${R.name}> "docs" } }`);
     expect(held.type === 'boolean' && held.value).toBe(false);
     expect(states()).toEqual({ wholeVm: 'dirty@2', wholeSwm: 'dirty@2', codeVm: 'ready@1', agentWm: 'dirty@2' });
-    expect(await storedRows()).toEqual([readyRow(wholeVm)]);
+    expect(await storedRows()).toEqual([{ ...readyRow(wholeVm), memberRevision: ['initial'] }]);
     expect(layer.runtime.registries.get(fixture.contextGraphId)?.subGraphNames).toEqual(['code']);
     // The mirror already says dirty, yet the next attempt sends the mark again before the write.
     unreachable = false;
     await store.insert(registration);
-    expect(await storedRows()).toEqual([{ ...readyRow(wholeVm, 2), state: 'dirty' }]);
+    expect(await storedRows()).toEqual([{ ...readyRow(wholeVm, 2), state: 'dirty', memberRevision: ['initial'] }]);
     expect(states()).toEqual({ wholeVm: 'dirty@2', wholeSwm: 'dirty@2', codeVm: 'ready@1', agentWm: 'dirty@2' });
     expect(layer.runtime.registries.get(fixture.contextGraphId)?.subGraphNames).toEqual(['code', 'docs']);
   });

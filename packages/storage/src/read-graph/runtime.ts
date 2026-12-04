@@ -21,7 +21,7 @@ import type { TripleStoreConfig } from '../triple-store-composition.js';
 import { workingMemoryIdentityRule, type ReadGraphRegistrySnapshot, type WorkingMemoryIdentityRule } from './membership.js';
 import type { ReadGraphModes, ViewSemanticsSettings } from './settings.js';
 import type { ReadGraphRegistryFact } from './registry-recognition.js';
-import type { ReadGraphStateMirror, ReadGraphStateRow } from './state.js';
+import { readGraphLifecycleState, type ReadGraphStateMirror, type ReadGraphStateRow } from './state.js';
 
 /**
  * Locks per read graph. A caller takes the locks of every read graph it works
@@ -91,7 +91,7 @@ export class InMemoryReadGraphStateMirror implements ReadGraphStateMirror {
 
   set(row: ReadGraphStateRow): void {
     if (!this.byReadGraph.has(row.readGraph)) this.count(row.readGraph, 1);
-    this.byReadGraph.set(row.readGraph, Object.freeze({ ...row }));
+    this.byReadGraph.set(row.readGraph, Object.freeze(readGraphLifecycleState(row)));
   }
 
   remove(readGraph: string): void {

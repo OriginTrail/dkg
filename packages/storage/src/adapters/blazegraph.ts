@@ -51,7 +51,7 @@ import {
 import { readResponseTextBounded } from '../http-response-limit.js';
 import { parseBlazegraphConstructNQuads } from './blazegraph-construct-nquads.js';
 import { readCompleteGraphCatalog } from '../graph-catalog-internal-limit.js';
-import { refuseReadGraphOperations, withReadGraphOperations, withReadGraphOperationsAroundCallerUpdate } from './read-graph-request.js';
+import { operationsOf, withReadGraphOperations, withReadGraphOperationsAroundCallerUpdate } from './read-graph-request.js';
 import type { ReadGraphAdapterCapabilities, ReadGraphCapableAdapter } from '../read-graph/adapter-contract.js';
 import { BLAZEGRAPH_GRAPH_LIST_QUERY, decodeBlazegraphGraphList, GRAPH_LIST_ACCEPT } from './blazegraph-graph-list.js';
 import { StoreOperationTimeoutError } from '../store-operation-timeout.js';
@@ -72,7 +72,7 @@ export const DEFAULT_BLAZEGRAPH_OPERATION_TIMEOUT_MS = 30_000;
 /** Every planned write sends its read-graph operations in one request; the engine runs one update at a time. */
 const READ_GRAPH_CAPABILITIES: ReadGraphAdapterCapabilities = Object.freeze({
   methods: Object.freeze([
-    'delete', 'deleteByPattern', 'deleteByPatternWithoutCount', 'deleteBySubjectPrefix', 'dropGraph', 'replaceAssetGroup',
+    'insert', 'delete', 'deleteByPattern', 'deleteByPatternWithoutCount', 'deleteBySubjectPrefix', 'dropGraph', 'replaceAssetGroup',
     'replaceGraph', 'replaceGraphAndSubject', 'replaceSubject', 'replaceSubjectAndInsert', 'rfc64AuthorCommitCasV1', 'update',
   ] as const),
   serialUpdates: true,
@@ -372,9 +372,6 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
   // -------------------------------------------------------------------
 
   async insert(quads: DKGQuad[], options?: QueryOptions): Promise<void> {
-    // An N-Quads body cannot carry SPARQL operations. The read-graph layer adds
-    // its quads to the same call, or sends a write that needs operations as one update.
-    refuseReadGraphOperations(options, 'BlazegraphStore.insert');
     if (quads.length === 0) return;
     // The N-Quads body bypasses the SPARQL builders, and Blazegraph stores an
     // RFC 3987-invalid IRI verbatim: every term is checked before admission.
@@ -390,8 +387,10 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
       // Serialize only after scheduler admission. A blocked store therefore
       // retains the caller's quad array, not an additional potentially-large
       // N-Quads copy for every waiting insert.
-      const nquads = quads.map(quadToBlazegraphNQuad).join('\n') + '\n';
-      await this.postWriteRequest(nquads, NQUADS_CONTENT_TYPE, deadline, 'insert');
+      const planned = operationsOf(options);
+      const body = planned ? withReadGraphOperations(statements.insertData(quads).update!, options)
+        : quads.map(quadToBlazegraphNQuad).join('\n') + '\n';
+      await this.postWriteRequest(body, planned ? SPARQL_UPDATE_CONTENT_TYPE : NQUADS_CONTENT_TYPE, deadline, 'insert');
     });
   }
 

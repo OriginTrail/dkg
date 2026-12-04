@@ -48,6 +48,14 @@ Read graphs are off by default. This page switches the verifiable memory of one 
 
 - **Plan for the space.** A read graph holds one copy of each distinct triple of its layer. The store grows by up to the size of that layer.
 
+## Shared-memory snapshot catch-up
+
+Large snapshot imports temporarily take the affected shared working memory read graphs out of service. On embedded Oxigraph, its worker, and Blazegraph, the first 16 member-graph writes of a sync round use normal maintenance. Later writes atomically mark the affected read graphs dirty and skip their incremental union updates. Verified memory and unrelated context graphs keep their normal behavior.
+
+While the import is active, merged queries for those read graphs answer `view_not_ready`; per-asset queries remain available. The local builder waits until the import's writes have settled, then rebuilds and checks the union. A failed import still requests a builder pass. A process crash leaves the durable dirty state for startup recovery, so the unfinished union is not served as ready.
+
+The optimization requires serialized atomic write plans. Managed native Oxigraph and other snapshot-isolated HTTP endpoints keep normal incremental maintenance. All writers sharing a backend must use the read-graph layer; direct backend writes do not participate in these safeguards.
+
 ## Switch a context graph's verifiable memory
 
 The examples use the context graph `my-project`.
@@ -124,7 +132,11 @@ Go on only when the context graph's owner and its callers expect those answers.
 
 ### 5. Set `serve`
 
-**Where another process writes the same store,** for example a standalone `dkg publisher run` against a shared Blazegraph or `oxigraph-server`, keep `serve` off until [#3839](https://github.com/OriginTrail/dkg/issues/3839) is fixed. Until the node's catalog revalidates, merged queries with `GRAPH` parts can miss rows that the other process wrote.
+**Where another process writes the same store,** every writer must use this release's read-graph maintenance layer. Merged reads check the stored membership revision before graph discovery and after query execution. A change forces fresh graph discovery and one retry; another change returns `view_not_ready`. A failed catalog refresh is an error, never a stale successful answer. Direct backend writes that bypass maintenance remain unsupported.
+
+The stored revision is a sorted set of unique commit witnesses. Serialized backends replace it when a member becomes nonempty or empty, in the same transaction as the data. Persistent `oxigraph-server` permits overlapping snapshot transactions, so it replaces witnesses on every maintained member write: a concurrent deletion can invalidate an insert's assumption that its graph was already nonempty. This can require more catalog refreshes under continuous writes. A writer removes only witnesses visible to its transaction, so concurrent witnesses survive until a later writer observes and compacts them. The revision cannot lose an overlapping commit as a numeric counter could.
+
+This changes the read-graph builder version. Existing rows without the new fields are rebuilt before they can serve merged queries. Stable queries perform two indexed state-row reads; full graph discovery is needed only when the observed revision/witnesses have changed or the bounded catalog evidence has been evicted.
 
 Change the mode to `serve`, and restart:
 

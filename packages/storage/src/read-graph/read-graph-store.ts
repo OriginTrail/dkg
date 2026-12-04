@@ -93,6 +93,8 @@ import { readGraphBackendIdentity, readGraphBackendRuntime, type ReadGraphBacken
 import { keepsAnyReadGraph, type ReadGraphModes, type ViewSemanticsSettings } from './settings.js';
 import { noteUnstoredReadGraphMark } from './mark-journal.js';
 import { syncReadGraphRuntimeWithRecovery } from './recovery.js';
+import { refreshReadyReadGraphState } from './stored-lifecycle.js';
+import { withReadGraphImportWrite, type ReadGraphImportWrite } from './snapshot-import-state.js';
 import { ReadGraphsUnsupportedError } from './read-graphs-unsupported.js';
 import { nextReadGraphState, readGraphStateMarkDirty, type ReadGraphStateRow } from './state.js';
 import type { ReadGraphTarget } from './statements.js';
@@ -253,19 +255,16 @@ export class ReadGraphStore implements TripleStoreDecorator {
     return this.innerStore.getPressureSnapshot?.();
   }
 
-  insert(quads: Quad[], options?: QueryOptions): Promise<void> {
+  /** Refresh a stale ready mirror after a merged reader observes an external lifecycle change. */
+  refreshReadyState(readGraph: string, options?: QueryOptions): Promise<void> {
     this.syncRecovery();
-    return this.runtime.writes.track(this.maintainInsert(quads, options));
+    return refreshReadyReadGraphState(this, readGraph, options);
   }
 
-  private async maintainInsert(quads: Quad[], options: QueryOptions | undefined): Promise<void> {
-    if (this.runtime.mirror.size === 0) return this.innerStore.insert(quads, options);
-    const write: ReadGraphWrite = { kind: 'insert', quads };
-    refuseRewrittenGraphNames('insert', write);
-    return this.withMaintainedReadGraphs('insert', write, options, (maintained) => {
-      const added = this.changeOf('insert', write, maintained).insertQuads;
-      return this.dispatch('insert', maintained, () => this.innerStore.insert(added.length === 0 ? quads : [...quads, ...added], options));
-    }, { kind: 'quads', added: quads, removed: [] });
+  insert(quads: Quad[], options?: QueryOptions): Promise<void> {
+    return this.maintain('insert', { kind: 'insert', quads }, options,
+      (sent, inserted) => this.innerStore.insert([...quads, ...inserted], sent),
+      { kind: 'quads', added: quads, removed: [] });
   }
 
   delete(quads: Quad[], options?: QueryOptions): Promise<void> {
@@ -323,7 +322,7 @@ export class ReadGraphStore implements TripleStoreDecorator {
     send: (options: QueryOptions | undefined) => Promise<T>,
   ): Promise<T> {
     this.syncRecovery();
-    if (this.runtime.mirror.size === 0) return this.runtime.writes.track(send(options));
+    if (this.runtime.mirror.size === 0 && !pattern.graph) return this.runtime.writes.track(send(options));
     if (!pattern.graph) return Promise.reject(new ReadGraphWriteRefusedError('deleteByPattern', 'a pattern delete must name its graph'));
     const { subject, predicate, object } = pattern;
     return this.maintain(method, { kind: 'delete-matching', graph: pattern.graph, pattern: { subject, predicate, object } }, options, send,
@@ -332,8 +331,8 @@ export class ReadGraphStore implements TripleStoreDecorator {
 
   private declaredUpdate(options: UpdateOptions | undefined, send: (options: UpdateOptions | undefined) => Promise<void>): Promise<void> {
     this.syncRecovery();
-    if (this.runtime.mirror.size === 0) return this.runtime.writes.track(send(options));
     const written = options?.writtenGraphs;
+    if (this.runtime.mirror.size === 0 && written === undefined) return this.runtime.writes.track(send(options));
     if (written === undefined) {
       return Promise.reject(new ReadGraphWriteRefusedError('update', 'it does not declare the graphs it writes (writtenGraphs)'));
     }
@@ -348,11 +347,15 @@ export class ReadGraphStore implements TripleStoreDecorator {
     method: ReadGraphPlannedMethod,
     write: ReadGraphWrite,
     options: O | undefined,
-    send: (options: O | undefined) => Promise<T>,
+    send: (options: O | undefined, inserted: readonly Quad[]) => Promise<T>,
     registry?: ReadGraphRegistryWrite,
   ): Promise<T> {
     this.syncRecovery();
-    return this.runtime.writes.track(this.sendMaintained(method, write, options, send, registry));
+    return this.runtime.writes.track(withReadGraphImportWrite(this.runtime, write, importWrite =>
+      this.sendMaintained(method, write, options, (sent, inserted) => {
+        importWrite?.dispatched();
+        return send(sent, inserted);
+      }, registry, importWrite)));
   }
 
   /** A backend that restarted from a snapshot since the last look leaves nothing of the mirror to trust (`./recovery.ts`). */
@@ -364,30 +367,35 @@ export class ReadGraphStore implements TripleStoreDecorator {
     method: ReadGraphPlannedMethod,
     write: ReadGraphWrite,
     options: O | undefined,
-    send: (options: O | undefined) => Promise<T>,
+    send: (options: O | undefined, inserted: readonly Quad[]) => Promise<T>,
     registry?: ReadGraphRegistryWrite,
+    importWrite?: ReadGraphImportWrite,
   ): Promise<T> {
-    if (this.runtime.mirror.size === 0) return send(options);
+    const bulk = importWrite?.bulk && this.adapterCapabilities?.serialUpdates === true
+      && this.adapterCapabilities.methods.includes(method) ? importWrite : undefined;
+    if (this.runtime.mirror.size === 0 && !bulk) return send(options, []);
     refuseRewrittenGraphNames(method, write);
     return this.withMaintainedReadGraphs(storeOperationOf(method), write, options, async (maintained) => {
       if (maintained.length > 0 && this.adapterCapabilities?.plansBlankNodeDeletes === false && namesBlankNode(write)) {
         // The adapter deletes a stored blank node by its identity, which no read-graph operation can name: the
         // read graphs are marked dirty first, and the delete goes without a plan, with its own exact semantics.
         await this.markDirtyStrict(maintained.map(({ target }) => target.readGraph), storeOperationOf(method));
-        return send(options);
+        return send(options, []);
       }
-      const change = this.changeOf(method, write, maintained);
-      if (change.before.length + change.after.length === 0) return send(options);
+      const fences = bulk?.markDirty() ?? [];
+      const change = this.changeOf(method, write, bulk
+        ? maintained.filter(({ target }) => !bulk.readGraphs.includes(target.readGraph)) : maintained);
+      if (fences.length + change.before.length + change.after.length === 0) return send(options, []);
       if (!this.adapterCapabilities?.methods.includes(method)) {
         throw new ReadGraphWriteRefusedError(storeOperationOf(method), 'its adapter cannot send read-graph operations with it');
       }
       const plan: ReadGraphWritePlan = {
-        readGraphs: maintained.map(({ target }) => target.readGraph),
-        before: change.before,
+        readGraphs: [...new Set([...maintained.map(({ target }) => target.readGraph), ...(bulk?.readGraphs ?? [])])],
+        before: [...fences, ...change.before],
         after: change.after,
       };
-      return this.dispatch(method, maintained, () => send({ ...options, readGraphPlan: plan } as O & ReadGraphWriteOptions));
-    }, registry);
+      return this.dispatch(method, maintained, () => send({ ...options, readGraphPlan: plan } as O & ReadGraphWriteOptions, change.insertQuads));
+    }, registry, bulk?.readGraphs);
   }
 
   /**
@@ -403,6 +411,7 @@ export class ReadGraphStore implements TripleStoreDecorator {
     options: QueryOptions | undefined,
     work: (maintained: readonly MaintainedReadGraph[]) => Promise<T>,
     registry?: ReadGraphRegistryWrite,
+    additionalLocks: readonly string[] = [],
   ): Promise<T> {
     const graphs = readGraphWriteGraphs(write);
     const registryGraphs = registry ? registryGraphsOfWrite(registry) : [];
@@ -412,7 +421,7 @@ export class ReadGraphStore implements TripleStoreDecorator {
       const outcome = await this.runtime.locks.withLocks(locked, async (): Promise<{ readonly missing: readonly string[] } | { readonly done: T }> => {
         const maintained = this.maintainedReadGraphs(graphs);
         const owners = this.registryOwnersWithRows(registryGraphs);
-        const missing = [...maintained.map(({ target }) => target.readGraph), ...owners.flatMap((owner) => this.readGraphsOf(owner))]
+        const missing = [...additionalLocks, ...maintained.map(({ target }) => target.readGraph), ...owners.flatMap((owner) => this.readGraphsOf(owner))]
           .filter((readGraph) => !locked.has(readGraph));
         if (missing.length > 0) return { missing };
         const run = () => work(maintained);
@@ -633,7 +642,7 @@ export class ReadGraphStore implements TripleStoreDecorator {
    * running; on an engine that may run it beside a later request, its read
    * graphs are marked dirty.
    */
-  private async dispatch<T>(method: ReadGraphPlannedMethod | 'insert', maintained: readonly MaintainedReadGraph[], send: () => Promise<T>): Promise<T> {
+  private async dispatch<T>(method: ReadGraphPlannedMethod, maintained: readonly MaintainedReadGraph[], send: () => Promise<T>): Promise<T> {
     try {
       return await send();
     } catch (error) {
@@ -660,17 +669,17 @@ export class ReadGraphStore implements TripleStoreDecorator {
   }
 
   /** The read-graph operations of a write. A term they cannot name refuses the write before anything is sent. */
-  private changeOf(method: ReadGraphPlannedMethod | 'insert', write: ReadGraphWrite, maintained: readonly MaintainedReadGraph[]): ReadGraphWriteChange {
+  private changeOf(method: ReadGraphPlannedMethod, write: ReadGraphWrite, maintained: readonly MaintainedReadGraph[]): ReadGraphWriteChange {
     try {
       return joinReadGraphWriteChanges(maintained.map(({ target, members }) =>
-        readGraphWriteChange(write, target, members, this.renderer(method))));
+        readGraphWriteChange(write, target, members, this.renderer(method), this.adapterCapabilities?.serialUpdates === true)));
     } catch (error) {
       if (!(error instanceof SparqlTermValidationError)) throw error;
       throw new ReadGraphWriteRefusedError(storeOperationOf(method), 'it has a term its read-graph operations cannot name');
     }
   }
 
-  private renderer(method: ReadGraphPlannedMethod | 'insert'): SparqlTermRenderer {
+  private renderer(method: ReadGraphPlannedMethod): SparqlTermRenderer {
     // The adapter reports an invalid term for its own statement; the same term here is not reported twice.
     return READ_GRAPH_TERM_POLICY.renderer({ adapter: this.termSite, operation: storeOperationOf(method) }, () => {});
   }
@@ -728,7 +737,7 @@ function termSiteOf(backend: TripleStoreConfig['backend']): SparqlTermSite['adap
  * them. No read graph would know the graph it writes as a member, so the write
  * would skip maintenance.
  */
-function refuseRewrittenGraphNames(method: ReadGraphPlannedMethod | 'insert', write: ReadGraphWrite): void {
+function refuseRewrittenGraphNames(method: ReadGraphPlannedMethod, write: ReadGraphWrite): void {
   if (readGraphWriteGraphs(write).some((graph) => legacyStrippedIriValue(graph) !== graph)) {
     throw new ReadGraphWriteRefusedError(storeOperationOf(method), 'a graph name must be an IRI its adapter writes as given');
   }
@@ -742,7 +751,7 @@ function namesBlankNode(write: ReadGraphWrite): boolean {
   return false;
 }
 
-function storeOperationOf(method: ReadGraphPlannedMethod | 'insert'): StoreOperation {
+function storeOperationOf(method: ReadGraphPlannedMethod): StoreOperation {
   return method === 'deleteByPatternWithoutCount' ? 'deleteByPattern' : method;
 }
 

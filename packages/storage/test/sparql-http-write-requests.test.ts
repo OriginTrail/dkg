@@ -50,8 +50,7 @@ function carrying(request: string, plan: ReadGraphWritePlan = PLAN): string {
 }
 
 describe('SparqlHttpStore write requests with read-graph operations', () => {
-  // The layer adds an insert's read-graph quads to the same call; insert refuses operations (below).
-  const plannedCases = SPARQL_HTTP_WRITE_CASES.filter((c) => c.name !== 'insert');
+  const plannedCases = SPARQL_HTTP_WRITE_CASES;
   const plannedMethods = [...new Set(plannedCases.map((c) => c.name.split(' ')[0]!))].sort();
 
   it.each(plannedCases)('$name sends them in the request that changes the data, and every other request as before',
@@ -77,12 +76,6 @@ describe('SparqlHttpStore write requests with read-graph operations', () => {
     expect(requests).toEqual(TODAY[writeCase.name]);
   });
 
-  it('insert refuses operations before it sends anything', async () => {
-    const insert = SPARQL_HTTP_WRITE_CASES.find((c) => c.name === 'insert')!;
-    const { requests, error } = await recordSparqlHttpWrite((store) => insert.run(store, planned(PLAN)));
-    expect(String(error)).toMatch(/SparqlHttpStore\.insert cannot send read-graph operations in its request/);
-    expect(requests).toEqual([]);
-  });
 
   it('replaceGraph sends its cleanup after a failed update without the operations', async () => {
     const replaceGraph = SPARQL_HTTP_WRITE_CASES.find((c) => c.name === 'replaceGraph')!;

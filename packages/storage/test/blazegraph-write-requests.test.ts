@@ -1,3 +1,4 @@
+import { G, P, S } from './helpers/write-request-recording.js';
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { BlazegraphStore } from '../src/adapters/blazegraph.js';
@@ -50,14 +51,15 @@ function carrying(request: string, plan: ReadGraphWritePlan = PLAN): string {
 }
 
 describe('BlazegraphStore write requests with read-graph operations', () => {
-  // An N-Quads insert cannot carry operations; it refuses them (below).
-  const plannedCases = BLAZEGRAPH_WRITE_CASES.filter((c) => c.name !== 'insert');
+  const plannedCases = BLAZEGRAPH_WRITE_CASES;
 
   it.each(plannedCases)('$name sends them in the request that changes the data, and every other request as before',
     async (writeCase) => {
       const { requests, error } = await recordBlazegraphWrite((store) => writeCase.run(store, planned(PLAN)));
       expect(error).toBeUndefined();
-      expect(requests).toEqual(TODAY[writeCase.name]!.map((request, index) =>
+      const own = writeCase.name === 'insert'
+        ? [`application/sparql-update\nINSERT DATA {\n  GRAPH <${G}> {\n    <${S}> <${P}> "one" .\n    <${S}> <${P}> "two" .\n  }\n}`] : TODAY[writeCase.name]!;
+      expect(requests).toEqual(own.map((request, index) =>
         index === writeCase.dataRequest ? carrying(request) : request));
     });
 
@@ -76,12 +78,10 @@ describe('BlazegraphStore write requests with read-graph operations', () => {
     expect(requests).toEqual(TODAY[writeCase.name]);
   });
 
-  it('insert refuses operations before it sends anything, also for no quads', async () => {
-    for (const quads of [[{ subject: 'urn:test:s', predicate: 'urn:test:p', object: '"o"', graph: 'urn:test:g' }], []]) {
-      const { requests, error } = await recordBlazegraphWrite((store) => store.insert(quads, planned(PLAN)));
-      expect(String(error)).toMatch(/BlazegraphStore\.insert cannot send read-graph operations in its request/);
-      expect(requests).toEqual([]);
-    }
+  it('an empty insert sends nothing even with a plan', async () => {
+    const { requests, error } = await recordBlazegraphWrite(store => store.insert([], planned(PLAN)));
+    expect(error).toBeUndefined();
+    expect(requests).toEqual([]);
   });
 
   it('replaceGraph sends its cleanup after a failed update without the operations', async () => {
