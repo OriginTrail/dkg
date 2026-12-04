@@ -257,19 +257,23 @@ describe('reserved control-plane slot (#3280)', () => {
 
     for (const contextGraphId of ['urn:cg:second', 'urn:cg:third', 'urn:cg:second']) {
       await expect(withGlobalSyncBackpressure(reported(metadataRefresh(policy, contextGraphId)), async () => undefined))
-        .rejects.toMatchObject({ reason: 'queue_full', state: 'global inflight=1/1, queued=0/0, reserved control-plane inflight=1/1' });
+        .rejects.toMatchObject({ reason: 'queue_full', reported: 'summary', state: 'global inflight=1/1, queued=0/0, reserved control-plane inflight=1/1' });
     }
     // A durable sync refused for the same lack of a slot is counted under its source.
     await expect(withGlobalSyncBackpressure(reported(longTransfer(policy, 'urn:cg:second-large')), async () => undefined))
-      .rejects.toMatchObject({ reason: 'queue_full', state: 'global inflight=1/1, queued=0/0' });
+      .rejects.toMatchObject({ reason: 'queue_full', reported: 'summary', state: 'global inflight=1/1, queued=0/0' });
     // Work of another lane keeps its own line.
     const changelog: Admission = {
       policy, ctx, contextGraphId: 'urn:cg:changelog', label: 'changelog:urn:cg:changelog:peer', lane: 'changelog', source: 'on-connect',
     };
-    await expect(withGlobalSyncBackpressure(reported(changelog), async () => undefined)).rejects.toMatchObject({ reason: 'queue_full' });
+    await expect(withGlobalSyncBackpressure(reported(changelog), async () => undefined)).rejects.toMatchObject({ reason: 'queue_full', reported: 'logged' });
     // Without a reporter the admission logs every refusal itself.
     await expect(withGlobalSyncBackpressure({ ...metadataRefresh(policy, 'urn:cg:fourth'), logInfo }, async () => undefined))
-      .rejects.toMatchObject({ reason: 'queue_full' });
+      .rejects.toMatchObject({ reason: 'queue_full', reported: 'logged' });
+
+    // Diagnostics alone do not claim that an admission with no reporter was logged.
+    await expect(withGlobalSyncBackpressure(metadataRefresh(policy, 'urn:cg:unreported'), async () => undefined))
+      .rejects.toMatchObject({ reason: 'queue_full', reported: 'not-reported', state: expect.any(String) });
 
     expect(messages).toEqual([
       'Sync backpressure rejected changelog:urn:cg:changelog:peer (global inflight=1/1, queued=0/0)',
