@@ -1,4 +1,3 @@
-import { createPromoteExecutionAuthority } from './promote-execution-authority.js';
 import { executePromoteRequest } from './execute-promote-request.js';
 /**
  * Durable queue worker: claim, prepare immutable recovery, execute, persist outcome.
@@ -378,7 +377,7 @@ export async function runPromoteJob<T extends { promotedCount: number; shareEvid
     let completedResult: T | undefined;
     if (args.prepareJob) {
       try {
-        const prepared = await args.prepareJob(job, createPromoteExecutionAuthority(queue, job.jobId, claimToken, now, throwIfShutdownInterrupted));
+        const prepared = await args.prepareJob(job, queue.createExecutionAuthority(job.jobId, claimToken, throwIfShutdownInterrupted));
         job = prepared.job;
         completedResult = prepared.completedResult;
         throwIfShutdownInterrupted();
@@ -408,7 +407,7 @@ export async function runPromoteJob<T extends { promotedCount: number; shareEvid
     let result: T;
     try {
       result = completedResult ?? await runPromote(job.request, job.request.recoveryBinding
-        ? createPromoteExecutionAuthority(queue, job.jobId, claimToken, now, throwIfShutdownInterrupted) : undefined);
+        ? queue.createExecutionAuthority(job.jobId, claimToken, throwIfShutdownInterrupted) : undefined);
     } catch (err: unknown) {
       return await recordPromotionFailure(err, true);
     }

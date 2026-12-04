@@ -10,7 +10,6 @@ import { finalizeRootlessAssertionForTest } from '../../publisher/test/_helpers/
 import { readAssertionPromoteEvidence } from '../../publisher/src/assertion-promote-evidence.js';
 import { ensureSubGraphRegistration } from '../../publisher/src/sub-graph-registration.js';
 import { createPromoteWorkerSupervisor, runPromoteJob } from '../src/daemon/worker/async-promote-worker.js';
-import { createPromoteExecutionAuthority } from '../src/daemon/worker/promote-execution-authority.js';
 import { executePromoteRequest } from '../src/daemon/worker/execute-promote-request.js';
 
 const SIGNER = ethers.Wallet.createRandom();
@@ -37,7 +36,7 @@ async function setup(subGraphName?: string, oversized = false, mutable = false) 
   const run = (job: any, overrides: any = {}) => runPromoteJob({ job, queue, workerId: 'worker', now: () => time,
     heartbeatIntervalMs: 0, log: () => {}, prepareJob: (j, authority) => agent.assertion.prepareQueuedShare(j, authority),
     runPromote: (request, executionAuthority) => executePromoteRequest(agent, request, { executionAuthority }), ...overrides });
-  const prepare = (job: any) => agent.assertion.prepareQueuedShare(job, createPromoteExecutionAuthority(queue, job.jobId, job.lease.claimToken, () => time, () => {}));
+  const prepare = (job: any) => agent.assertion.prepareQueuedShare(job, queue.createExecutionAuthority(job.jobId, job.lease.claimToken, () => {}));
   return { agent, publisher, queue, store, finalized, jobId, claim, run, prepare, expire: () => { time += 1001; } };
 }
 
@@ -559,7 +558,7 @@ describe('async shares acquire durable replay authority before promotion', () =>
     const child = assertionScopedGraphUri(root, 'urn:child');
     await f.store.insert([{ subject: 'urn:child', predicate: 'urn:value', object: '"child"', graph: child }]);
     const job = await f.claim();
-    const authority = createPromoteExecutionAuthority(f.queue, job.jobId, job.lease.claimToken, () => job.lease.expiresAt - 1, () => {});
+    const authority = f.queue.createExecutionAuthority(job.jobId, job.lease.claimToken, () => {});
     const revoke = async () => { f.expire(); await f.queue.recoverOnStartup(); await f.queue.cancel(job.jobId); };
     if (stage === 'enumeration') {
       const list = f.store.listGraphs.bind(f.store);

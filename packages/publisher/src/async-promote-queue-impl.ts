@@ -1,3 +1,4 @@
+import { createPromoteExecutionAuthority } from './promote-execution-authority.js';
 import { retireFailedPromote, type PromoteRetirementApproval } from './promote-job-retirement.js';
 import type { PromoteLockOperation } from './promote-lock-timing.js';
 import { bindUnstartedPromoteJob } from './bind-promote-recovery.js';
@@ -199,6 +200,16 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
       try { await this.writeJob(bound); }
       catch (cause) { throw new PromoteAdmissionUncertainError(jobId, cause); }
       return bound;
+    });
+  }
+
+  createExecutionAuthority(jobId: string, claimToken: string, assertRunning: () => void) {
+    return createPromoteExecutionAuthority(jobId, async () => {
+      assertRunning();
+      const current = await this.getStatus(jobId);
+      assertRunning();
+      if (!current) throw new PromoteJobLeaseError(jobId, 'execution authority no longer held');
+      this.assertLeaseHeld(current, claimToken);
     });
   }
 
