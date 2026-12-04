@@ -107,7 +107,8 @@ describe('read-graph settings on an adapter that cannot keep read graphs', () =>
       expect((error as ReadGraphsUnsupportedError).code).toBe('READ_GRAPHS_UNSUPPORTED');
       expect((error as ReadGraphsUnsupportedError).missingMethods).toContain('delete');
     }
-    expect(closed).toBe(true);
+    // Wrapping a caller-owned adapter reports refusal; construction owns cleanup.
+    expect(closed).toBe(false);
     // Settings that keep none are accepted, and the same adapter with every method declared keeps them.
     const off = wrapReadGraphLayer(new OxigraphStore(), { ...config, readGraphs: { modes: { default: 'off' }, viewSemantics: { default: 'merged' } } });
     expect(off.runtime.modes).toEqual({ default: 'off' });

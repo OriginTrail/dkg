@@ -698,7 +698,14 @@ export async function createTripleStore(
   const constructionAuthority = getManagedOxigraphRuntimeConstructionAuthorityV1(config);
   // The read-graph layer sits directly above the adapter and under the partition guard.
   const adapter = await factory(resolveAdapterOptions(config), constructionAuthority);
-  const store = guardReadGraphPartition(wrapReadGraphLayer(adapter, config));
+  let store: TripleStore;
+  try {
+    store = guardReadGraphPartition(wrapReadGraphLayer(adapter, config));
+  } catch (error) {
+    // Construction owns the adapter until it can return a usable store.
+    try { await adapter.close(); } catch { /* preserve the construction refusal */ }
+    throw error;
+  }
   const largeLiteralStorage = resolveLargeLiteralStorageOptions(config);
   const withLargeLiteralStorage = largeLiteralStorage
     ? new SharedMemoryLiteralBlobStore(store, largeLiteralStorage)
