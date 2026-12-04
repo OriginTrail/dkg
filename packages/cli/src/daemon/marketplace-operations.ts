@@ -62,6 +62,7 @@ import {
   type OperationOutput,
 } from '@origintrail-official/dkg-marketplace';
 import { SemanticProgramError, invokeBoundSemanticProgram, type ConfiguredSemanticRuntimeService } from '../semantic-runtime.js';
+import { MAX_PROGRAM_COMPOSITION_DEPTH, walkPinnedApprovals } from '../semantic-runtime-child-authority.js';
 import { programBindingDigest } from '../semantic-runtime-program-bindings.js';
 import { findSavedQuery } from '../semantic-runtime-query-adapter.js';
 import { assertSemanticQueryDefinition } from '../semantic-runtime-query-pins.js';
@@ -92,15 +93,13 @@ export interface GatedOperation {
   approvals: SemanticProgramBinding[];
 }
 
-/** Child operations nest at most this deep, as the Graph Computer runs them. */
-const MAX_DEPTH = 8;
-
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 const byCodePoints = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
 /**
  * The gate on an operation's approval and its children's, as `approvals` hold them (the module comment): what it
- * runs, or why it cannot be sold. It reads the approvals and the node's own identities only.
+ * runs, or why it cannot be sold. It reads the approvals and the node's own identities only. The tree is walked as the
+ * Graph Computer walks it (`walkPinnedApprovals`): the checks here are the marketplace's.
  */
 export function gateOperation(
   node: { getLocalAgentMode(address: string): unknown },
@@ -109,58 +108,55 @@ export function gateOperation(
 ): GatedOperation | { refused: string } {
   const own = (address: string) => node.getLocalAgentMode(address) === 'custodial';
   if (!own(terms.invokeAs)) return { refused: `${terms.invokeAs} is not an identity of this node` };
+  const root = approvals.find((a) => a.contextGraphId === terms.contextGraphId && a.operationIri === terms.operationIri);
+  if (!root) return { refused: `${terms.operationIri} is not approved` };
   const passed: SemanticProgramBinding[] = [];
-  // Each operation the gate passed, and how many levels it nests, itself one: one that many call is gated once.
-  const once = new Map<string, Omit<GatedOperation, 'approvals'> & { levels: number }>();
-  const tooDeep = `its child operations nest over ${MAX_DEPTH} deep`;
-  const gate = (graph: string, operation: string, depth: number): (Omit<GatedOperation, 'approvals'> & { levels: number }) | string => {
-    // Each approval pins its children by their digests, so no child calls back up: they only nest, as deep as the Graph Computer runs them.
-    const key = `${graph}\0${operation}`;
-    const known = once.get(key);
-    if (known) return depth + known.levels > MAX_DEPTH ? tooDeep : known;
-    if (depth >= MAX_DEPTH) return tooDeep;
-    const approval = approvals.find((a) => a.contextGraphId === graph && a.operationIri === operation);
-    if (!approval?.enabled) return `${operation} is not approved`;
-    if (!own(approval.executorAgentAddress)) return `${operation} runs as an identity that is not this node's`;
-    if (!approval.allowedCallerAgentAddresses.some((caller) => same(caller, terms.invokeAs))) return `${operation} does not let ${terms.invokeAs} call it`;
-    if (approval.sparqlRead) return `${operation} may read with SPARQL of its own`;
-    if (approval.assetCreation || approval.n8n || approval.localLlm) return `${operation} may create assets, or call n8n or the local model`;
-    if ((approval.executionLayer ?? 'wm') !== 'wm') return `${operation} keeps its execution records outside Working Memory`;
-    const program = approval.typescript;
-    if (!program) return `${operation} is not a TypeScript program`;
-    const [margin, needed] = [CALL_LIMITS.operationTimeMarginMs, program.timeoutMs + CALL_LIMITS.operationTimeMarginMs];
-    if (needed > terms.timeoutMs) {
-      const fix = needed <= CALL_LIMITS.maxTimeoutMs ? `its call service's timeoutMs must be at least ${needed}` : `a call may take at most ${CALL_LIMITS.maxTimeoutMs} ms`;
-      return `${operation} may take ${program.timeoutMs} ms, which leaves less than ${margin} ms of the ${terms.timeoutMs} ms a call has: ${fix}`;
-    }
-    passed.push(approval);
-    const children: OperationChild[] = [];
-    let levels = 1;
-    for (const pin of program.children) {
-      const child = approvals.find((a) => a.contextGraphId === pin.contextGraphId && a.operationIri === pin.operationIri);
-      if (!child || child.program.programIri !== pin.programIri || programBindingDigest(child) !== pin.bindingDigest) {
-        return `${operation} calls ${pin.operationIri}, which is not approved as it pins`;
+  const tooDeep = `its child operations nest over ${MAX_PROGRAM_COMPOSITION_DEPTH} deep`;
+  // Each operation the gate passes gives what it runs, and how many levels it nests, itself one: one that many call is gated once.
+  const walk = walkPinnedApprovals<Omit<GatedOperation, 'approvals'> & { levels: number }, string>(approvals, root, {
+    enter(approval) {
+      const operation = approval.operationIri;
+      if (!approval.enabled) return `${operation} is not approved`;
+      if (!own(approval.executorAgentAddress)) return `${operation} runs as an identity that is not this node's`;
+      if (!approval.allowedCallerAgentAddresses.some((caller) => same(caller, terms.invokeAs))) return `${operation} does not let ${terms.invokeAs} call it`;
+      if (approval.sparqlRead) return `${operation} may read with SPARQL of its own`;
+      if (approval.assetCreation || approval.n8n || approval.localLlm) return `${operation} may create assets, or call n8n or the local model`;
+      if ((approval.executionLayer ?? 'wm') !== 'wm') return `${operation} keeps its execution records outside Working Memory`;
+      const program = approval.typescript;
+      if (!program) return `${operation} is not a TypeScript program`;
+      const [margin, needed] = [CALL_LIMITS.operationTimeMarginMs, program.timeoutMs + CALL_LIMITS.operationTimeMarginMs];
+      if (needed > terms.timeoutMs) {
+        const fix = needed <= CALL_LIMITS.maxTimeoutMs ? `its call service's timeoutMs must be at least ${needed}` : `a call may take at most ${CALL_LIMITS.maxTimeoutMs} ms`;
+        return `${operation} may take ${program.timeoutMs} ms, which leaves less than ${margin} ms of the ${terms.timeoutMs} ms a call has: ${fix}`;
       }
-      const gated = gate(pin.contextGraphId, pin.operationIri, depth + 1);
-      if (typeof gated === 'string') return gated;
-      levels = Math.max(levels, gated.levels + 1);
-      children.push({ operationIri: pin.operationIri, programIri: child.program.programIri, sourceHash: child.program.sourceHash, grantsDigest: gated.grantsDigest });
-    }
-    const query = approval.query;
-    const grants: OperationGrants = {
-      ...(query ? { query: { selector: query.selector, queryIri: query.queryIri, definitionSha256: query.definitionSha256, outputSchemaSha256: query.outputSchemaSha256 } } : {}),
-      tools: [...(program.requiredTools ?? [])].sort(byCodePoints),
-      maxCalls: program.maxCalls,
-      maxConcurrency: program.maxConcurrency,
-      timeoutMs: program.timeoutMs,
-      children: children.sort((a, b) => byCodePoints(a.operationIri, b.operationIri) || byCodePoints(a.programIri, b.programIri)),
-    };
-    const passing = { grants, grantsDigest: grantsDigestOf(grants), levels };
-    once.set(key, passing);
-    return passing;
-  };
-  const gated = gate(terms.contextGraphId, terms.operationIri, 0);
-  return typeof gated === 'string' ? { refused: gated } : { grants: gated.grants, grantsDigest: gated.grantsDigest, approvals: passed };
+      passed.push(approval);
+      return undefined;
+    },
+    reach({ parent, pin, approval: child, pinned, ancestors, walked }) {
+      if (!child || child.program.programIri !== pin.programIri || !pinned()) return `${parent.operationIri} calls ${pin.operationIri}, which is not approved as it pins`;
+      // Each approval pins its children by their digests, so no child calls back up: they only nest, as deep as the Graph Computer runs them.
+      const depth = ancestors.length;
+      if (walked) return depth + walked.result.levels > MAX_PROGRAM_COMPOSITION_DEPTH ? tooDeep : undefined;
+      return depth >= MAX_PROGRAM_COMPOSITION_DEPTH ? tooDeep : undefined;
+    },
+    leave(approval, gatedChildren) {
+      const program = approval.typescript!;
+      const children: OperationChild[] = gatedChildren.map(({ pin, approval: child, result }) =>
+        ({ operationIri: pin.operationIri, programIri: child.program.programIri, sourceHash: child.program.sourceHash, grantsDigest: result.grantsDigest }));
+      const query = approval.query;
+      const grants: OperationGrants = {
+        ...(query ? { query: { selector: query.selector, queryIri: query.queryIri, definitionSha256: query.definitionSha256, outputSchemaSha256: query.outputSchemaSha256 } } : {}),
+        tools: [...(program.requiredTools ?? [])].sort(byCodePoints),
+        maxCalls: program.maxCalls,
+        maxConcurrency: program.maxConcurrency,
+        timeoutMs: program.timeoutMs,
+        children: children.sort((a, b) => byCodePoints(a.operationIri, b.operationIri) || byCodePoints(a.programIri, b.programIri)),
+      };
+      const levels = gatedChildren.reduce((most, { result }) => Math.max(most, result.levels + 1), 1);
+      return { grants, grantsDigest: grantsDigestOf(grants), levels };
+    },
+  });
+  return 'refused' in walk ? { refused: walk.refused } : { grants: walk.result.grants, grantsDigest: walk.result.grantsDigest, approvals: passed };
 }
 
 /** The service id of what an operation the gate passed runs. */
