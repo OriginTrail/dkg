@@ -148,7 +148,7 @@ export async function callWithPageKey<T>(value: () => Promise<string>, call: (se
 /** A failed call in plain words: refused before any seller was called, too busy now, or of an outcome left open. */
 export function sendErrorOf(err: unknown, called: boolean): SendError {
   const d = describeError(err);
-  const uncharged = !called || (isMarketplaceError(err) && REFUSED_BEFORE_CALL.has(err.code));
+  const uncharged = !called || (isMarketplaceError(err) && (err.unsent || REFUSED_BEFORE_CALL.has(err.code)));
   const outcome = isMarketplaceError(err) && TRY_AGAIN.has(err.code) ? 'busy' : uncharged ? 'uncharged' : 'unknown';
   return { copyKey: d.copyKey, code: d.code ?? 'Error', outcome, retryAfter: d.retryAfter };
 }

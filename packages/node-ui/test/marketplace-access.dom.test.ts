@@ -191,6 +191,31 @@ describe('marketplace Access', () => {
     expect(c.textContent).not.toContain(FIXTURE_SECRET);
   });
 
+  it('makes an agent a key with one budget for its whole life on a node that does not take renewing or agent keys yet', async () => {
+    window.__DKG_MARKETPLACE_FIXTURE__ = false;
+    try {
+      const node = useNode('active');
+      const c = await render(access());
+      await waitForText(c, 'Hermes');
+      await click(byTestId(c, 'mkt-agent-make-hermes'));
+      const renews = byTestId(c, 'mkt-mint-renews') as HTMLInputElement;
+      expect(renews.checked).toBe(false);
+      expect(renews.disabled).toBe(true);
+      expect(byTestId(c, 'mkt-mint-renews-newer')?.textContent).toBe('A budget that renews with the plan needs a newer node. On this one, the key\'s budget is for its whole life.');
+      expect(c.querySelector('[data-copy="access.budget"]')).not.toBeNull();
+      expect(c.querySelector('[data-copy="access.budget.epoch"]')).toBeNull();
+      expect(byTestId(c, 'mkt-mint-agent-newer')?.textContent).toContain('so it lists the key with the apps');
+      await click(byTestId(c, 'mkt-mint'));
+      await waitForText(c, 'Paste these two lines into Hermes\'s settings');
+      expect(node.writes).toHaveLength(1);
+      expect(node.writes[0]).toMatchObject({ method: 'POST', path: '/api/marketplace/keys', body: { label: 'Hermes' } });
+      expect(node.writes[0]!.body).not.toHaveProperty('renewsWithPlan');
+      expect(node.writes[0]!.body).not.toHaveProperty('agentId');
+    } finally {
+      window.__DKG_MARKETPLACE_FIXTURE__ = true;
+    }
+  });
+
   it('says what revoking an agent\'s key stops before it does it', async () => {
     const node = useNode('active');
     const c = await render(access());

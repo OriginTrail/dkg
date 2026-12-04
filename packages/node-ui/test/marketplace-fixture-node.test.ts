@@ -98,6 +98,27 @@ describe('what the pages send to a node', () => {
     ]);
   });
 
+  it('sends no field the node would ignore: the seller to call, or a key that renews or is for an agent', async () => {
+    window.__DKG_MARKETPLACE_FIXTURE__ = false;
+    const sent: Array<{ what: string; body: unknown }> = [];
+    const node = fixtureNodeFetch(createFixtureNode('active'));
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+      sent.push({ what: `${init?.method ?? 'GET'} ${String(input)}`, body: typeof init?.body === 'string' ? JSON.parse(init.body) : undefined });
+      return node(input, init);
+    });
+    const chat = { model: FIXTURE_IDS.qwen14b, messages: [{ role: 'user' as const, content: 'hello' }] };
+    const key = { label: 'claude-code', budget: '1000000000000000000', services: null, rps: 5, expiresAt: null };
+    await expect(marketplaceGateway.chat(FIXTURE_SECRET, { ...chat, marketplace: { seller: 31 } })).rejects.toMatchObject({ code: 'NeedsNewerNode', unsent: true });
+    await expect(marketplaceApi.makeKey({ ...key, renewsWithPlan: true })).rejects.toMatchObject({ code: 'NeedsNewerNode', unsent: true });
+    await expect(marketplaceApi.makeKey({ ...key, agentId: 'claude-code' })).rejects.toMatchObject({ code: 'NeedsNewerNode', unsent: true });
+    expect(sent).toEqual([]);
+    // Without them the same requests go: the router picks the seller, and the key has one budget for its whole life.
+    await marketplaceGateway.chat(FIXTURE_SECRET, chat);
+    await marketplaceApi.makeKey({ ...key, renewsWithPlan: false });
+    expect(sent.map((r) => r.what)).toEqual(['POST /api/marketplace/v1/chat/completions', 'POST /api/marketplace/keys']);
+    expect(sent[0]!.body).not.toHaveProperty('marketplace');
+  });
+
   it('never sends PUT /plan, on the fixture node either', async () => {
     const sent: string[] = [];
     const node = fixtureNodeFetch(createFixtureNode('active'));

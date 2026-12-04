@@ -5,7 +5,7 @@
 // one on a gateway call.
 import { authHeaders } from '../../http.js';
 import { onFixtureNode, onlyReads } from './fixture-mode.js';
-import { matchPending } from './pending-routes.js';
+import { PENDING_FIELDS, matchPending, pendingFieldIn, type PendingFieldId } from './pending-routes.js';
 import type {
   AccountsAnswer, ActivityAnswer, BuyerLimits, CatalogAnswer, ChatCompletion, Consent, Contracts, FundedAnswer,
   Funding, FundingRequest, GatewayModels, GatewayRefusalBody, Key, KeyRequest, KeysAnswer, LandNowAnswer, MadeKey,
@@ -126,19 +126,36 @@ async function answerOf<T>(res: Response, { nodeRoute = false }: { nodeRoute?: b
 /** The code of a write to a route the node does not have yet, refused before it is sent. */
 export const NEEDS_NEWER_NODE = 'NeedsNewerNode';
 
+/** Whether the node takes a field still on the pending list (pending-routes.ts): only the fixture node does. */
+export function nodeTakes(field: PendingFieldId): boolean {
+  return !(field in PENDING_FIELDS) || onFixtureNode();
+}
+
+const needsNewer = (what: string): MarketplaceError =>
+  new MarketplaceError({ status: 0, code: NEEDS_NEWER_NODE, message: `${what} needs a newer node`, retryable: false, unsent: true });
+
+/** Away from the fixture node, a request that sets a field the node does not take yet: refused, since the node would ignore it. */
+function fieldNotTaken(method: string, route: string, body: unknown): MarketplaceError | null {
+  if (onFixtureNode()) return null;
+  const field = pendingFieldIn(method, route, body);
+  return field ? needsNewer(`${method} ${route} with ${PENDING_FIELDS[field].field}`) : null;
+}
+
 /**
  * A request these pages do not send. `PUT /plan`, never: a node that takes it can pay for the running epoch, and the
  * pages save a plan from the next epoch through `POST /plan/changes`. And, away from the fixture node, a write to a
- * route the node does not have yet (pending-routes.ts), until the PR that adds the route takes it off that list. Reads,
- * dry runs and the writes to the routes the node has are sent, as are the gateway's calls.
+ * route the node does not have yet, or one that sets a field it does not take yet (pending-routes.ts), until the PR
+ * that adds it takes it off that list. Reads, dry runs and the writes to the routes the node has are sent.
  */
-function notSent(method: string, path: string): MarketplaceError | null {
+function notSent(method: string, path: string, body: unknown): MarketplaceError | null {
   const route = path.split('?')[0] ?? path;
   if (method === 'PUT' && route === '/plan') {
     return new MarketplaceError({ status: 0, code: 'PlanStartsInRunningEpoch', message: 'PUT /plan is never sent: a plan is saved from the next epoch', retryable: false, unsent: true });
   }
+  const field = fieldNotTaken(method, route, body);
+  if (field) return field;
   if (onlyReads(method, path) || onFixtureNode() || !matchPending(method, route)) return null;
-  return new MarketplaceError({ status: 0, code: NEEDS_NEWER_NODE, message: `${method} ${route} needs a newer node`, retryable: false, unsent: true });
+  return needsNewer(`${method} ${route}`);
 }
 
 /** One request to the node's marketplace routes, with this page's token. The pending client (pending-client.ts) sends through it too. */
@@ -147,7 +164,7 @@ export async function nodeCall<T>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', pat
 }
 
 async function call<T>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, body?: unknown): Promise<T> {
-  const refused = notSent(method, path);
+  const refused = notSent(method, path, body);
   if (refused) throw refused;
   const headers: Record<string, string> = { ...authHeaders() };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
@@ -229,13 +246,16 @@ export async function localAgents(): Promise<KeyAgent[]> {
 
 export interface ChatRequest {
   model: string; messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>; max_tokens?: number;
-  /** Not taken by the gateway yet (pending-routes.ts): the seller to send this call to, in place of the one the node's router would pick. */
+  /** Not taken by the gateway yet (PENDING_FIELDS): the seller to send this call to, in place of the one the node's router would pick. */
   marketplace?: { seller?: number };
 }
 
 async function gatewayCall<T>(method: 'GET' | 'POST', path: string, secret: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   // Only an access key goes to the gateway: never the node's token, which it would refuse.
   if (!ACCESS_KEY_RE.test(secret)) throw new MarketplaceError({ status: 0, code: 'missing_key', message: 'an access key is needed', retryable: false, unsent: true });
+  // The gateway's calls go to any node, but not with a field it would ignore, such as the seller to call.
+  const refused = fieldNotTaken(method, `/v1${path}`, body);
+  if (refused) throw refused;
   const headers: Record<string, string> = { Authorization: `Bearer ${secret}` };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   let res: Response;

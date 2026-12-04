@@ -1,15 +1,16 @@
 // The Playground: calls to a service this epoch's subscription funds,
 // through the node's gateway, with the page's own access key (pageKey.ts).
 // A model is a chat, with a system prompt and a Stop button; a knowledge
-// service (a saved query or a program) takes its inputs and answers rows. A
-// call can name its seller (marketplace.seller, on chat and calls alike);
-// otherwise the node's router picks one, and a line under each answer gives
-// its own reasons for that seller and for the others. Under each answer, what
+// service (a saved query or a program) takes its inputs and answers rows. On
+// a node that takes it (PENDING_FIELDS), a call can name its seller
+// (marketplace.seller, on chat and calls alike); otherwise the node's router
+// picks one, and a line under each answer gives its own reasons for that
+// seller and for the others. Under each answer, what
 // it cost; at the soft ceiling, the fork inline: top up, or wait for the next
 // epoch.
 import React, { useEffect, useRef, useState } from 'react';
 import { copy } from '../copy.generated.js';
-import { isMarketplaceError, marketplaceApi, marketplaceGateway, needsNodeAdmin, type ChatRequest } from '../api/client.js';
+import { isMarketplaceError, marketplaceApi, marketplaceGateway, needsNodeAdmin, nodeTakes, type ChatRequest } from '../api/client.js';
 import type { Budget, CatalogAnswer, Served } from '../api/types.js';
 import type { RouteStep } from '../api/pending-types.js';
 import { fmtCount, fmtTrac, pctOf } from '../amounts.js';
@@ -63,11 +64,13 @@ export function Playground({ catalog, names = new Map() }: { catalog: CatalogAns
   const svcOf = (id: string) => catalog.services.find((s) => s.serviceId === id);
   const label = (id: string) => serviceName(svcOf(id), id);
 
-  // A service or seller page asked for a call: open on that service, from that seller.
+  // A node that does not take the seller to call yet sends every call to the seller its router picks.
+  const sellerChoice = nodeTakes('callSeller');
+  // A service or seller page asked for a call: open on that service, from that seller where the node takes it.
   useEffect(() => {
     const ask = takePlay();
-    if (ask) { setServiceId(ask.serviceId); setPin(ask.seller ?? null); }
-  }, [takePlay]);
+    if (ask) { setServiceId(ask.serviceId); setPin(sellerChoice ? ask.seller ?? null : null); }
+  }, [takePlay, sellerChoice]);
 
   const selected = budgets.find((b) => b.serviceId === serviceId) ?? budgets.find((b) => freeOf(b) > 0n) ?? budgets[0];
   const asked = serviceId && !budgets.some((b) => b.serviceId === serviceId) ? serviceId : null;
@@ -251,7 +254,7 @@ export function Playground({ catalog, names = new Map() }: { catalog: CatalogAns
       <div className="mkt-fork mkt-playopts">
         <label className="mkt-fork mkt-sm">
           <span className="mkt-sec" data-copy="play.seller">{copy('play.seller')}</span>
-          <select className="ds-input ds-sm" value={pin === null ? '' : String(pin)} onChange={(e) => setPin(e.target.value ? Number(e.target.value) : null)} data-testid="mkt-play-seller">
+          <select className="ds-input ds-sm" value={pin === null ? '' : String(pin)} disabled={!sellerChoice} onChange={(e) => setPin(e.target.value ? Number(e.target.value) : null)} data-testid="mkt-play-seller">
             <option value="">{copy('play.seller.any')}</option>
             {offers.map((o) => (
               <option key={o.seller} value={String(o.seller)} disabled={o.available === false}>
@@ -260,6 +263,7 @@ export function Playground({ catalog, names = new Map() }: { catalog: CatalogAns
             ))}
           </select>
         </label>
+        {!sellerChoice && <span className="mkt-muted mkt-xs" data-testid="mkt-play-seller-newer" data-copy="play.seller.newer">{copy('play.seller.newer')}</span>}
         {!knowledge && (
           <button type="button" className="ds-btn ds-ghost ds-sm" aria-expanded={systemOpen} data-testid="mkt-play-system-open" data-copy="play.system"
             onClick={() => setSystemOpen((o) => !o)}>{copy(system.trim() ? 'play.system.set' : 'play.system')}</button>

@@ -228,6 +228,33 @@ describe('marketplace Playground', () => {
     expect(node.writes.filter((w) => w.path === '/api/marketplace/v1/chat/completions')[1]?.body).not.toHaveProperty('marketplace');
   });
 
+  it('lets the router pick each call\'s seller on a node that does not take the seller to call yet, and says so', async () => {
+    window.__DKG_MARKETPLACE_FIXTURE__ = false;
+    try {
+      const node = useNode('active');
+      const c = await render(browse());
+      await waitForText(c, 'qwen2.5-7b-instruct');
+      await click(byTestId(c, `mkt-card-${I.qwen7b}`));
+      await waitForText(c, 'Try in Playground');
+      // No seller of its own to call: the node would send the call to the seller its router picks.
+      expect(byTestId(c, 'mkt-try-31')).toBeNull();
+      await click(byTestId(c, 'mkt-try'));
+      await waitForText(c, 'qwen2.5-7b-instruct ·');
+      const seller = byTestId(c, 'mkt-play-seller') as HTMLSelectElement;
+      expect(seller.disabled).toBe(true);
+      expect(seller.value).toBe('');
+      expect(text(c, 'mkt-play-seller-newer')).toBe('Choosing the seller needs a newer node. This one sends each call to the seller its router picks.');
+      await type(byTestId(c, 'mkt-play-input') as HTMLInputElement, 'hello');
+      await click(byTestId(c, 'mkt-play-send'));
+      await waitUntil(() => byTestId(c, 'mkt-served') !== null, 'the answer');
+      const chat = node.writes.find((w) => w.path === '/api/marketplace/v1/chat/completions');
+      expect(chat?.body).toMatchObject({ model: I.qwen7b });
+      expect(chat?.body).not.toHaveProperty('marketplace');
+    } finally {
+      window.__DKG_MARKETPLACE_FIXTURE__ = true;
+    }
+  });
+
   it('sends the system prompt before the conversation', async () => {
     const node = useNode('active');
     const c = await render(browse());

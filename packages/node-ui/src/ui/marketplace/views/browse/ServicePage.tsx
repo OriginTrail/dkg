@@ -8,7 +8,7 @@ import React from 'react';
 import { Check } from 'lucide-react';
 import { Badge } from '../../../components/ds/Badge.js';
 import { copy, type CopyKey } from '../../copy.generated.js';
-import { marketplaceApi } from '../../api/client.js';
+import { marketplaceApi, nodeTakes } from '../../api/client.js';
 import type { Budget, CatalogAnswer, Service } from '../../api/types.js';
 import type { CallFacts } from '../../api/pending-types.js';
 import { fmtTrac } from '../../amounts.js';
@@ -60,6 +60,8 @@ export function ServicePage({ service, catalog, budget, onPlan, onSeller, onAdd,
   const covered = s.covered;
   const fx = detail?.fx ?? catalog.fx;
   const knowledge = isKnowledge(s);
+  // A call to one seller in particular, where the node takes the seller to call (PENDING_FIELDS).
+  const sellerChoice = nodeTakes('callSeller');
   const unit = unitOf(s);
   const ceiling = budget ? atCeiling(budget) : false;
   // Tool support is known only from a seller's quote: until one is quoted, the page says it is not known.
@@ -123,7 +125,7 @@ export function ServicePage({ service, catalog, budget, onPlan, onSeller, onAdd,
                 </span>
               </span>
               <span className="mkt-item-actions">
-                <button type="button" className="ds-btn ds-sm" data-testid={`mkt-try-${store.identityId}`} data-copy="browse.try.seller" disabled={off} onClick={() => onTry(store.identityId)}>{copy('browse.try.seller')}</button>
+                {sellerChoice && <button type="button" className="ds-btn ds-sm" data-testid={`mkt-try-${store.identityId}`} data-copy="browse.try.seller" disabled={off} onClick={() => onTry(store.identityId)}>{copy('browse.try.seller')}</button>}
                 {covered
                   ? <span className="mkt-yours" data-copy="model.covered">{copy('model.covered')} <Check size={12} aria-hidden /></span>
                   : !onPlan && <button type="button" className="ds-btn ds-sm" data-testid={`mkt-add-${store.identityId}`} data-copy="catalog.add" onClick={onAdd}>{copy('catalog.add')}</button>}

@@ -519,7 +519,7 @@ export interface PlanRequest { services: ServiceRequest[]; source: SourceRequest
 export interface KeyRequest {
   label: string; budget: string; services?: string[] | null; rps?: number; expiresAt?: number | null;
   /**
-   * Not taken by the node yet (pending-routes.ts): the agent the key is for, and whether its budget renews with the
+   * Not taken by the node yet (PENDING_FIELDS): the agent the key is for, and whether its budget renews with the
    * plan. The secret is answered either way, to paste into the agent's settings.
    */
   agentId?: string; renewsWithPlan?: boolean;

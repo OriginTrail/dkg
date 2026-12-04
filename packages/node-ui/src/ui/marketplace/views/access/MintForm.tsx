@@ -1,10 +1,12 @@
 // Making a key, for an agent or for an app or script: its secret is shown
-// once, to paste into the agent's or the app's settings. A key's budget can
-// renew with the plan, each epoch the plan pays for, so an agent is not
-// refused in an epoch that is paid.
+// once, to paste into the agent's or the app's settings. On a node that takes
+// it (PENDING_FIELDS), a key's budget can renew with the plan, each epoch the
+// plan pays for, so an agent is not refused in an epoch that is paid, and the
+// node keeps the agent a key is for. On any other node a key has one budget
+// for its whole life and is listed with the apps, and the form says so.
 import React, { useState } from 'react';
 import { copy } from '../../copy.generated.js';
-import { marketplaceApi } from '../../api/client.js';
+import { marketplaceApi, nodeTakes } from '../../api/client.js';
 import type { Fx, KeyAgent, KeyRequest, MadeKey } from '../../api/types.js';
 import { usdOf, weiOfTrac } from '../../amounts.js';
 import { ErrorCard } from '../../shared.js';
@@ -23,10 +25,12 @@ export function MintForm({ agents, funded, label: labelOf, fx, agentId: startAge
   onMade: (made: MadeKey, agent: KeyAgent | null) => void;
   onCancel: () => void;
 }): React.ReactElement {
+  const renewable = nodeTakes('keyRenewal');
+  const keepsAgent = nodeTakes('keyAgent');
   const [agentId, setAgentId] = useState(startAgent);
   const agent = agents.find((a) => a.id === agentId) ?? null;
   const [label, setLabel] = useState(agent ? agent.name : 'my-agent');
-  const [renews, setRenews] = useState(!!agent);
+  const [renews, setRenews] = useState(!!agent && renewable);
   const [budget, setBudget] = useState('1');
   const [expiry, setExpiry] = useState<Expiry>('never');
   const [allServices, setAllServices] = useState(true);
@@ -44,7 +48,7 @@ export function MintForm({ agents, funded, label: labelOf, fx, agentId: startAge
     const next = agents.find((a) => a.id === id) ?? null;
     if (next && (label === (agent?.name ?? 'my-agent') || !label.trim())) setLabel(next.name);
     setAgentId(id);
-    setRenews(!!next);
+    setRenews(!!next && renewable);
   };
   const mint = () => {
     if (blockedKey || busy) return;
@@ -52,8 +56,8 @@ export function MintForm({ agents, funded, label: labelOf, fx, agentId: startAge
     const request: KeyRequest = {
       label: label.trim(), budget: wei!.toString(), services: allServices ? null : services, rps: rpsNum,
       expiresAt: expiry === 'never' ? null : Math.floor(Date.now() / 1000) + Number(expiry) * DAY,
-      // Only what the plain request lacks is added, so a key for an app is asked for as before.
-      ...(agent ? { agentId: agent.id } : {}), ...(renews ? { renewsWithPlan: true } : {}),
+      // Only what the plain request lacks is added, and only where the node takes it: a key is what the node makes.
+      ...(agent && keepsAgent ? { agentId: agent.id } : {}), ...(renews && renewable ? { renewsWithPlan: true } : {}),
     };
     marketplaceApi.makeKey(request).then((k) => onMade(k, agent)).catch(setErr).finally(() => setBusy(false));
   };
@@ -73,9 +77,10 @@ export function MintForm({ agents, funded, label: labelOf, fx, agentId: startAge
         <span><input className="ds-input mkt-input mkt-mono" data-testid="mkt-mint-budget" inputMode="decimal" value={budget} onChange={(e) => setBudget(e.target.value)} />{' '}<span data-copy="composer.budget.trac">{copy('composer.budget.trac')}</span>
           {' '}<span className="mkt-muted mkt-xs" data-copy="catalog.fx.reference.short">{wei && fx?.tracUsd != null ? `${usdOf(wei, fx.tracUsd)} · ${copy('catalog.fx.reference.short')}` : ''}</span></span></label>
       <label className="mkt-check" data-testid="mkt-mint-renews-row">
-        <input type="checkbox" checked={renews} onChange={(e) => setRenews(e.target.checked)} data-testid="mkt-mint-renews" />
+        <input type="checkbox" checked={renews} disabled={!renewable} onChange={(e) => setRenews(e.target.checked)} data-testid="mkt-mint-renews" />
         <span data-copy="access.renews">{copy('access.renews')}</span>
       </label>
+      {!renewable && <p className="mkt-muted mkt-xs" data-testid="mkt-mint-renews-newer" data-copy="access.renews.newer">{copy('access.renews.newer')}</p>}
       <label className="mkt-field"><span data-copy="access.expiry">{copy('access.expiry')}</span>
         <select className="ds-input mkt-input" data-testid="mkt-mint-expiry" value={expiry} onChange={(e) => setExpiry(e.target.value as Expiry)}>
           <option value="never">{copy('access.expiry.never')}</option>
@@ -94,6 +99,7 @@ export function MintForm({ agents, funded, label: labelOf, fx, agentId: startAge
       </fieldset>
       <label className="mkt-field"><span data-copy="access.rps">{copy('access.rps')}</span><input className="ds-input mkt-input mkt-mono" data-testid="mkt-mint-rps" inputMode="numeric" value={rps} onChange={(e) => setRps(e.target.value)} /></label>
       <p className="mkt-muted mkt-xs" data-copy={agent ? 'access.mint.agent.note' : 'access.mint.app.note'}>{copy(agent ? 'access.mint.agent.note' : 'access.mint.app.note', { agent: agent?.name ?? '' })}</p>
+      {agent && !keepsAgent && <p className="mkt-muted mkt-xs" data-testid="mkt-mint-agent-newer" data-copy="access.agent.newer">{copy('access.agent.newer', { agent: agent.name })}</p>}
       {err ? <ErrorCard err={err} onRetry={mint}><span data-copy="access.error.mint" className="mkt-muted mkt-xs">{copy('access.error.mint')}</span></ErrorCard> : null}
       <div className="mkt-fork">
         <button type="button" className="ds-btn ds-primary" data-testid="mkt-mint" data-copy={agent ? 'access.mint.agent' : 'access.mint.cta'} onClick={mint} disabled={!!blockedKey || busy} title={blockedKey ? copy(blockedKey) : undefined}>

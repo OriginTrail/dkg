@@ -126,6 +126,56 @@ export const PENDING_ROUTES = {
 
 export type PendingRouteId = keyof typeof PENDING_ROUTES;
 
+/**
+ * A field that a route the node has does not take yet. A node without it
+ * ignores it, so the request would do less than the page says: away from the
+ * fixture node no request carrying one is sent (client.ts), and the control
+ * that sets it says it needs a newer node. Each backend PR that adds one takes
+ * it off this list.
+ */
+export interface PendingField {
+  method: PendingMethod;
+  /** The routes that will take it, under /api/marketplace. */
+  paths: readonly string[];
+  /** Where it sits in the request's body, dotted. */
+  field: string;
+  /** What the node does with it. */
+  does: string;
+  /** The pages that set it. */
+  pages: string;
+}
+
+export const PENDING_FIELDS = {
+  callSeller: {
+    method: 'POST', paths: ['/v1/chat/completions', '/v1/calls/run'], field: 'marketplace.seller', pages: 'Browse › Playground, Browse (a service\'s sellers)',
+    does: 'Sends the call to the named seller in place of the one the node\'s router would pick, and refuses it when that seller cannot take it now.',
+  },
+  keyRenewal: {
+    method: 'POST', paths: ['/keys'], field: 'renewsWithPlan', pages: 'Access',
+    does: 'Makes a key whose budget renews each epoch the plan pays for, in place of one budget for the key\'s whole life.',
+  },
+  keyAgent: {
+    method: 'POST', paths: ['/keys'], field: 'agentId', pages: 'Access',
+    does: 'Keeps the local agent integration a key is for, and answers it with the key in GET /keys.',
+  },
+} as const satisfies Record<string, PendingField>;
+
+export type PendingFieldId = keyof typeof PENDING_FIELDS;
+
+const valueAt = (body: unknown, field: string): unknown =>
+  field.split('.').reduce<unknown>((v, k) => (v && typeof v === 'object' ? (v as Record<string, unknown>)[k] : undefined), body);
+
+/** The pending field a request sets (to anything but nothing or false), if any. */
+export function pendingFieldIn(method: string, path: string, body: unknown): PendingFieldId | null {
+  const upper = method.toUpperCase();
+  for (const [id, f] of Object.entries(PENDING_FIELDS) as Array<[PendingFieldId, PendingField]>) {
+    if (f.method !== upper || !f.paths.includes(path)) continue;
+    const v = valueAt(body, f.field);
+    if (v !== undefined && v !== null && v !== false) return id;
+  }
+  return null;
+}
+
 /** The route's path with its `:name` parts filled in. */
 export function pendingPath(id: PendingRouteId, params: Record<string, string | number> = {}): string {
   return PENDING_ROUTES[id].path.replace(/:([a-zA-Z]+)/g, (_, name: string) => {
