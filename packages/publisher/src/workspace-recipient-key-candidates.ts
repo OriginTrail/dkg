@@ -3,7 +3,6 @@ import {
   decodeWorkspaceEncryptionKey, encodeWorkspaceEncryptionKey, workspaceAgentEncryptionKeyId,
 } from '@origintrail-official/dkg-core';
 import type { WorkspaceAgentRecipient } from './workspace-agent-recipients.js';
-import { verifyAgentEncryptionKeyProof } from './workspace-recipient-key-verification.js';
 
 import { RECIPIENT_KEY_CANDIDATE_LIMIT } from './workspace-recipient-key-policy.js';
 export {
@@ -32,10 +31,6 @@ export function candidateRecipient(candidate: PublicKeyCandidate, checksum: stri
     recipientKeyId: candidate.recipientKeyId, encryptionKeyAlgorithm: WORKSPACE_AGENT_ENCRYPTION_KEY_ALGORITHM_X25519,
     publicKeyBytes: candidate.publicKeyBytes, agentAddress: checksum,
   };
-}
-
-export function candidateHasProof(candidate: PublicKeyCandidate, checksum: string, proof: string): boolean {
-  return verifyAgentEncryptionKeyProof(checksum, candidate.publicKeyBytes, proof);
 }
 
 /** Shared peer provenance, peerless suppression and live-route budget for both retrieval strategies. */
