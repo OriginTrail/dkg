@@ -119,12 +119,35 @@ describe('retained share reconciliation', () => {
     expect(await queue.reconcileShare(input)).toMatchObject({ outcome: 'unproven', reason: 'absent_or_pruned', mutationRetryAllowed: false });
     expect(write).not.toHaveBeenCalled();
   });
-  it('fetches an overflow record from a real 1001-record context inventory', async () => {
+  it('proves the original across a real 1001-record inventory and detects a later conflicting job', async () => {
     const id = await complete(), job = (await queue.getStatus(id))!;
     await store.insert(Array.from({ length: 1000 }, (_, i) => serializeJobRecord({ ...job,
       jobId: `retained-${i}`, request: { ...request, assertionName: `other-${i}` }, result: undefined,
     }, DEFAULT_PROMOTE_CONTROL_GRAPH_URI).jobQuads).flat());
-    expect(await queue.reconcileShare(input)).toMatchObject({ outcome: 'unproven', reason: 'incomplete_inventory', inventory: { complete: false } });
+    expect(await queue.reconcileShare(input)).toMatchObject({ outcome: 'proven', jobId: id,
+      mutationRetryAllowed: false, inventory: { complete: true } });
+    await store.insert(serializeJobRecord({ ...job, jobId: 'zz-last-competing-job' }, DEFAULT_PROMOTE_CONTROL_GRAPH_URI).jobQuads);
+    expect(await queue.reconcileShare(input)).toMatchObject({ outcome: 'unproven', reason: 'ambiguous' });
+  });
+  it('refuses an external body replacement after hydration and before snapshot certification', async () => {
+    const id = await complete();
+    const original = (await queue.getStatus(id))!;
+    await store.insert(Array.from({ length: 300 }, (_, i) => serializeJobRecord({ ...original,
+      jobId: `other-${i}`, request: { ...request, assertionName: `other-${i}` }, result: undefined,
+    }, DEFAULT_PROMOTE_CONTROL_GRAPH_URI).jobQuads).flat());
+    const query = store.query.bind(store);
+    let changed = false;
+    vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
+      if (sparql.includes('SELECT ?job ?fingerprint')) {
+        await store.deleteByPattern({ graph: DEFAULT_PROMOTE_CONTROL_GRAPH_URI, subject: jobSubject(id) });
+        await store.insert(serializeJobRecord({ ...original, result: undefined }, DEFAULT_PROMOTE_CONTROL_GRAPH_URI).jobQuads);
+        changed = true;
+      }
+      return query(sparql, options);
+    });
+    expect(await queue.reconcileShare(input)).toMatchObject({ outcome: 'unproven', reason: 'incomplete_inventory',
+      inventory: { complete: false }, mutationRetryAllowed: false });
+    expect(changed).toBe(true);
   });
   it('waits for a competing fallback replacement instead of proving a temporarily incomplete inventory', async () => {
     await complete();
