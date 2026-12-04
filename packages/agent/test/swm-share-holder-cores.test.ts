@@ -67,6 +67,54 @@ describe('a share into a public graph that no recipient holds for others', () =>
     expect(await share('reports')).toEqual([...chosen].sort());
   });
 
+  it.each(['failed', 'queued', 'inFlight', 'retryable', 'mixed-refusal'] as const)(
+    'keeps a share with only %s holder sends for the bounded retry pass', async outcome => {
+      const target = await withCores({ cores: ['core-1', 'core-2'] });
+      const messenger = target.host.messenger as {
+        sendReliable(peerId: string): Promise<unknown>;
+        sendRequestOwned?: (peerId: string) => Promise<unknown>;
+      };
+      messenger.sendReliable = async peerId => {
+        if (outcome === 'retryable') return RETRY_LATER;
+        if (outcome === 'mixed-refusal' && peerId === 'core-1') return REFUSED;
+        if (outcome === 'failed' || outcome === 'mixed-refusal') throw new Error('request timed out');
+        return { delivered: false, [outcome]: true, error: 'request timed out', attempts: 1, messageId: 'm' };
+      };
+      const retried: string[] = [];
+      messenger.sendRequestOwned = async peerId => { retried.push(peerId); return DELIVERED; };
+      target.coreHost.started = true;
+      try {
+        await target.share('reports');
+        const owed = peekOwedPublicShares(target.agent)!;
+        expect(owed.snapshot()).toMatchObject([{ shareOperationId: 'share-1', holder: true, owner: false }]);
+        expect(shareHolderRefusalsOf(target.agent).refused(GRAPH, 'reports', 'core-2')).toBe(false);
+        await owed.tick();
+        expect(retried.length).toBeGreaterThan(0);
+        expect(owed.size).toBe(0);
+      } finally {
+        target.agent.stopOwedPublicSharesV1();
+        target.coreHost.started = false;
+      }
+    },
+  );
+
+  it.each(['delivered-core', 'follower', 'subscriber'] as const)(
+    'does not add a holder obligation when a %s supplies another delivery path', async path => {
+      const target = await withCores({ cores: ['core-1', 'core-2'],
+        followers: path === 'follower' ? [PEER_A] : [],
+        subscribers: path === 'subscriber' ? [PEER_A] : [],
+        answer: peer => path === 'delivered-core' && peer === 'core-1' ? DELIVERED : RETRY_LATER });
+      target.coreHost.started = true;
+      try {
+        await target.share('reports');
+        expect(peekOwedPublicShares(target.agent)?.size ?? 0).toBe(0);
+      } finally {
+        target.agent.stopOwedPublicSharesV1();
+        target.coreHost.started = false;
+      }
+    },
+  );
+
   it('goes to the Cores beside a follower, and to no extra Core when a Core subscribes', async () => {
     const withFollower = await withCores({ cores: ['core-1'], followers: [PEER_B] });
     expect(await withFollower.share('reports')).toEqual([PEER_B, 'core-1'].sort());
