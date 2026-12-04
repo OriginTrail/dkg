@@ -34,6 +34,7 @@
  * existing registration is left as it is.
  */
 
+import { registerLearnedSubGraph } from './learned-sub-graph-registration.js';
 import {
   contextGraphDataGraphUri,
   contextGraphMetaGraphUri,
@@ -43,12 +44,11 @@ import {
   type OperationContext,
 } from '@origintrail-official/dkg-core';
 import {
-  ensureSubGraphRegistration,
   hasSubGraphRegistration,
   withKeyedLocks,
   type UnregisteredSubGraphResolution,
 } from '@origintrail-official/dkg-publisher';
-import { GraphManager, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
+import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 import { setTimeout as delay } from 'node:timers/promises';
 import { rememberBounded } from './bounded-map.js';
 import { isBoundedOperationTimeoutError, runBoundedOperation, throwIfOperationAborted } from './bounded-operation.js';
@@ -58,7 +58,7 @@ import { runSyncSingleFlight, syncSingleFlightKey } from './sync-single-flight.j
 import { isKnownRetryableSyncTransportInterruption } from './sync/error-tags.js';
 import { fetchFreshContextGraphMeta, type FreshMetaFetchAgent } from './sync/requester/fresh-meta-fetch.js';
 import { isSyncResponderSessionInvalidError } from './sync/requester/page-fetch.js';
-import { isKnownContextGraphUri } from './sync/requester/swm-target-executor.js';
+import { isKnownContextGraphUri } from './context-graph-classification.js';
 
 /** The most sub-graph registrations taken from one peer's `_meta`. */
 export const PEER_SUB_GRAPH_REGISTRATION_LIMIT = 256;
@@ -203,20 +203,16 @@ export async function registerPeerSubGraphs(
 ): Promise<string[]> {
   const registered: string[] = [];
   for (const subGraph of found) {
-    const key = `${contextGraphId}\0${subGraph.name}\0sub-graph-registration`;
-    const made = await withKeyedLocks(ports.writeLocks, [key], async () => {
-      const childUri = `${contextGraphDataGraphUri(contextGraphId)}/${subGraph.name}`;
-      if (await isKnownContextGraphUri(ports.store, childUri)) return false;
-      const outcome = await ensureSubGraphRegistration(ports.store, {
-        contextGraphId,
-        subGraphName: subGraph.name,
-        createdBy: subGraph.createdBy,
-        timestamp: subGraph.createdAt ?? new Date(),
-        ...(subGraph.description === undefined ? {} : { description: subGraph.description }),
-      }, { source: 'agent.peerSubGraphRegistration' });
-      if (outcome.registered) await new GraphManager(ports.store).ensureSubGraph(contextGraphId, subGraph.name);
-      return outcome.registered;
-    });
+    const made = await registerLearnedSubGraph({
+      store: ports.store, writeLocks: ports.writeLocks,
+      isKnownChildContextGraph: (id, name) => isKnownContextGraphUri(ports.store, `${contextGraphDataGraphUri(id)}/${name}`),
+    }, {
+      contextGraphId,
+      subGraphName: subGraph.name,
+      createdBy: subGraph.createdBy,
+      timestamp: subGraph.createdAt ?? new Date(),
+      ...(subGraph.description === undefined ? {} : { description: subGraph.description }),
+    }, 'agent.peerSubGraphRegistration');
     if (made) registered.push(subGraph.name);
   }
   if (registered.length > 0) {
