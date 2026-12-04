@@ -1,14 +1,13 @@
 import type { Quad } from '@origintrail-official/dkg-storage';
 import {
   assertSafeRdfTerm,
-  formatSparqlTerm,
+  inspectWritableSparqlTerm,
   isSafeIri,
   SparqlTermValidationError,
-  unwrapIri,
   type SparqlTermContext,
   type SparqlTermKind,
 } from '@origintrail-official/dkg-core';
-import { isAbsoluteRfc3987IriV1, parseRdfLiteralLexicalTerm } from '@origintrail-official/dkg-rdf-utils';
+import { isAbsoluteRfc3987IriV1 } from '@origintrail-official/dkg-rdf-utils';
 import type { KAManifestEntry } from './publisher.js';
 import { isBlankNode, isSkolemizedUri, rootEntityFromSkolemized } from './skolemize.js';
 import {
@@ -53,15 +52,11 @@ export interface MalformedQuadTerm {
  */
 function isWritableTerm(term: string, context: SparqlTermContext): boolean {
   try {
-    formatSparqlTerm(term, context);
+    return inspectWritableSparqlTerm(term, context).iriFailure === null;
   } catch (error) {
     if (error instanceof SparqlTermValidationError) return false;
     throw error;
   }
-  if (term.startsWith('_:')) return true;
-  if (!term.startsWith('"')) return isAbsoluteRfc3987IriV1(unwrapIri(term));
-  const suffix = parseRdfLiteralLexicalTerm(term)?.suffix;
-  return suffix?.kind !== 'datatype' || isAbsoluteRfc3987IriV1(suffix.datatype);
 }
 
 /**
