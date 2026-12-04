@@ -1,13 +1,15 @@
 // @vitest-environment happy-dom
-// Plan saves in confirmation order, run for real with only the node's two
-// plan routes stubbed: POST /plan/changes (changePlan), which saves a plan
-// from a named epoch on, and GET /plan (plan).
+// Plan saves in confirmation order, run for real with only the node's routes
+// stubbed: POST /plan/changes (changePlan), which saves a plan from a named
+// epoch on and may add to the running epoch; GET /plan (plan); and the
+// running epoch's subscription (subscriptions).
 import './helpers/on-fixture-node.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MarketplaceError, marketplaceApi } from '../src/ui/marketplace/api/client.js';
 import { pendingApi } from '../src/ui/marketplace/api/pending-client.js';
 import type { PlanChangeAnswer, PlanChangeRequest } from '../src/ui/marketplace/api/pending-types.js';
-import type { Plan, PlanRequest } from '../src/ui/marketplace/api/types.js';
+import type { Plan, PlanRequest, SubscriptionsAnswer } from '../src/ui/marketplace/api/types.js';
+import type { AddNow } from '../src/ui/marketplace/purchase/model.js';
 import { confirmationTicket, forgetPlanSaves, savePlanFor } from '../src/ui/marketplace/purchase/planSaves.js';
 
 const SERVICE = `0x${'14'.repeat(32)}`;
@@ -24,38 +26,67 @@ const asNode = (p: PlanRequest): Plan => ({
 const offline = () => new MarketplaceError({ status: 0, code: 'Offline', message: 'Failed to fetch', retryable: true });
 const refused = () => new MarketplaceError({ status: 400, code: 'InvalidRequest', message: 'bad plan', retryable: false });
 
+const TRAC = 1_000_000_000_000_000_000n;
+const RUNNING = 664;
+/** What a plan of 2 TRAC adds to a running epoch that holds 1 TRAC of the service. */
+const addOne = (): AddNow => ({
+  epoch: RUNNING, services: [{ serviceId: SERVICE, serviceClass: 'inference', value: TRAC.toString(), maxPricePerUnit: '700000000000' }], cost: TRAC.toString(),
+});
+
 /**
- * The node's plan routes: each save waits for `settle(i)` (the i-th PUT) unless
- * `answerAtOnce`; `failReads` GETs fail first. `plan` is what the node holds.
+ * The node's plan routes and the running epoch's subscription: each save
+ * waits for `settle(i)` (the i-th request) unless `answerAtOnce`; `failReads`
+ * reads fail first. `plan` is what the node holds; `running`, the running
+ * epoch's budget for the service, which an addition raises.
  */
 function planNode() {
-  const node = { plan: null as PlanRequest | null, puts: [] as PlanRequest[], from: [] as number[], failReads: 0, answerAtOnce: true };
+  const node = {
+    plan: null as PlanRequest | null, running: 0n, puts: [] as PlanRequest[], from: [] as number[], adds: [] as Array<PlanChangeRequest['addNow']>,
+    failReads: 0, answerAtOnce: true,
+  };
+  const requests: PlanChangeRequest[] = [];
   const pending: Array<{ resolve: () => void; reject: (e: unknown) => void }> = [];
-  vi.spyOn(pendingApi, 'changePlan').mockImplementation(({ plan: p, fromEpoch }: PlanChangeRequest) => {
-    // As the route: a plan saved without the epoch it starts from is refused.
-    if (!Number.isInteger(fromEpoch)) return Promise.reject(new MarketplaceError({ status: 400, code: 'InvalidRequest', message: 'fromEpoch is required', retryable: false }));
-    node.puts.push(p);
-    node.from.push(fromEpoch);
-    const land = (): PlanChangeAnswer => { node.plan = p; return { plan: asNode(p), fromEpoch, schedule: { epoch: 664, renew: p.renew, renewUntilEpoch: p.renewUntilEpoch ?? null, steps: [], sourceHolds: null } }; };
-    if (node.answerAtOnce) return Promise.resolve(land());
-    return new Promise<PlanChangeAnswer>((resolve, reject) => {
-      pending.push({ resolve: () => resolve(land()), reject });
-    });
-  });
-  vi.spyOn(marketplaceApi, 'plan').mockImplementation(async () => {
+  const land = (r: PlanChangeRequest) => {
+    node.plan = r.plan;
+    for (const s of r.addNow?.services ?? []) node.running += BigInt(s.value);
+  };
+  const read = () => {
     if (node.failReads > 0) {
       node.failReads -= 1;
       throw offline();
     }
+  };
+  vi.spyOn(pendingApi, 'changePlan').mockImplementation((r: PlanChangeRequest) => {
+    // As the route: a plan saved without the epoch it starts from is refused.
+    if (!Number.isInteger(r.fromEpoch)) return Promise.reject(new MarketplaceError({ status: 400, code: 'InvalidRequest', message: 'fromEpoch is required', retryable: false }));
+    requests.push(r);
+    node.puts.push(r.plan);
+    node.from.push(r.fromEpoch);
+    node.adds.push(r.addNow);
+    const answer = (): PlanChangeAnswer => {
+      land(r);
+      return { plan: asNode(r.plan), fromEpoch: r.fromEpoch, schedule: { epoch: RUNNING, renew: r.plan.renew, renewUntilEpoch: r.plan.renewUntilEpoch ?? null, steps: [], sourceHolds: null } };
+    };
+    if (node.answerAtOnce) return Promise.resolve(answer());
+    return new Promise<PlanChangeAnswer>((resolve, reject) => {
+      pending.push({ resolve: () => resolve(answer()), reject });
+    });
+  });
+  vi.spyOn(marketplaceApi, 'plan').mockImplementation(async () => {
+    read();
     return node.plan && asNode(node.plan);
+  });
+  vi.spyOn(marketplaceApi, 'subscriptions').mockImplementation(async () => {
+    read();
+    return { subscriptions: [{ epoch: RUNNING, budgets: [{ serviceId: SERVICE, value: node.running.toString() }] }] } as unknown as SubscriptionsAnswer;
   });
   return {
     node,
-    /** Answer the i-th PUT: it lands; or, with `err`, it fails, landing first when `lands`. */
+    /** Answer the i-th request: it lands; or, with `err`, it fails, landing first when `lands`. */
     settle(i: number, err?: unknown, lands = false) {
-      const p = pending[i];
+      const p = pending[i]!;
       if (!err) { p.resolve(); return; }
-      if (lands) node.plan = node.puts[i];
+      if (lands) land(requests[i]!);
       p.reject(err);
     },
   };
@@ -170,5 +201,62 @@ describe('marketplace plan saves', () => {
     expect(node.plan).toEqual(a);
     // The older save goes out from the epoch its confirmation named.
     expect(node.from).toEqual([665, 665]);
+  });
+
+  it('fails a save refused before it was sent, though the node already holds that plan', async () => {
+    const { node } = planNode();
+    const p = planOf((2n * TRAC).toString());
+    node.plan = p;
+    node.running = TRAC;
+    // Away from the sample node, the client refuses a write to a route the node does not have, before sending it.
+    vi.mocked(pendingApi.changePlan).mockRestore();
+    window.__DKG_MARKETPLACE_FIXTURE__ = false;
+    try {
+      await expect(savePlanFor(confirmationTicket(), p, 665, addOne())).rejects.toMatchObject({ code: 'NeedsNewerNode', unsent: true });
+    } finally {
+      window.__DKG_MARKETPLACE_FIXTURE__ = true;
+    }
+    expect(marketplaceApi.plan).not.toHaveBeenCalled();
+    expect(node.running).toBe(TRAC);
+  });
+
+  it('counts a lost answer with an addition as saved only when the running epoch shows the addition too', async () => {
+    const { node, settle } = planNode();
+    node.answerAtOnce = false;
+    // The plan asks for 2 TRAC already, and the running epoch holds 1: the save adds 1 TRAC to it now.
+    const p = planOf((2n * TRAC).toString());
+    node.plan = p;
+    node.running = TRAC;
+    const ticket = confirmationTicket();
+    const first = savePlanFor(ticket, p, 665, addOne());
+    await tick();
+    // Nothing landed and no answer came: the node shows the same plan, but not the addition.
+    settle(0, offline());
+    await expect(first).rejects.toMatchObject({ code: 'Offline' });
+    expect(node.running).toBe(TRAC);
+    // Tried again, the running epoch still lacks it, so it is added, once.
+    node.answerAtOnce = true;
+    await expect(savePlanFor(ticket, p, 665, addOne())).resolves.toBe('saved');
+    expect(node.adds.map((a) => a?.services[0]?.value)).toEqual([TRAC.toString(), TRAC.toString()]);
+    expect(node.running).toBe(2n * TRAC);
+  });
+
+  it('sends no addition again once the running epoch shows that a try whose answer was lost added it', async () => {
+    const { node, settle } = planNode();
+    node.answerAtOnce = false;
+    const p = planOf((2n * TRAC).toString());
+    node.running = TRAC;
+    const ticket = confirmationTicket();
+    const first = savePlanFor(ticket, p, 665, addOne());
+    await tick();
+    // The plan and the addition land, but neither the answer nor a read comes back.
+    node.failReads = 1;
+    settle(0, offline(), true);
+    await expect(first).rejects.toMatchObject({ code: 'Offline' });
+    // The next try reads the running epoch first: it shows the addition, so only the plan goes out.
+    node.answerAtOnce = true;
+    await expect(savePlanFor(ticket, p, 665, addOne())).resolves.toBe('saved');
+    expect(node.adds).toEqual([expect.objectContaining({ epoch: RUNNING }), undefined]);
+    expect(node.running).toBe(2n * TRAC);
   });
 });

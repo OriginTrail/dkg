@@ -33,7 +33,9 @@ export class MarketplaceError extends Error {
   /** The gateway's fields beside its error: the service, what is left, the fork, the seller's code. */
   readonly extra: GatewayExtra;
   readonly body: unknown;
-  constructor(init: { status: number; code: string; message: string; args?: string[]; retryable: boolean; retryAfter?: number | null; extra?: GatewayExtra; body?: unknown }) {
+  /** Refused by these pages before the request went out: nothing it asked for was done. */
+  readonly unsent: boolean;
+  constructor(init: { status: number; code: string; message: string; args?: string[]; retryable: boolean; retryAfter?: number | null; extra?: GatewayExtra; body?: unknown; unsent?: boolean }) {
     super(init.message);
     this.name = 'MarketplaceError';
     this.status = init.status;
@@ -43,6 +45,7 @@ export class MarketplaceError extends Error {
     this.retryAfter = init.retryAfter ?? null;
     this.extra = init.extra ?? {};
     this.body = init.body;
+    this.unsent = init.unsent ?? false;
   }
 }
 
@@ -132,10 +135,10 @@ export const NEEDS_NEWER_NODE = 'NeedsNewerNode';
 function notSent(method: string, path: string): MarketplaceError | null {
   const route = path.split('?')[0] ?? path;
   if (method === 'PUT' && route === '/plan') {
-    return new MarketplaceError({ status: 0, code: 'PlanStartsInRunningEpoch', message: 'PUT /plan is never sent: a plan is saved from the next epoch', retryable: false });
+    return new MarketplaceError({ status: 0, code: 'PlanStartsInRunningEpoch', message: 'PUT /plan is never sent: a plan is saved from the next epoch', retryable: false, unsent: true });
   }
   if (onlyReads(method, path) || onFixtureNode() || !matchPending(method, route)) return null;
-  return new MarketplaceError({ status: 0, code: NEEDS_NEWER_NODE, message: `${method} ${route} needs a newer node`, retryable: false });
+  return new MarketplaceError({ status: 0, code: NEEDS_NEWER_NODE, message: `${method} ${route} needs a newer node`, retryable: false, unsent: true });
 }
 
 /** One request to the node's marketplace routes, with this page's token. The pending client (pending-client.ts) sends through it too. */
@@ -232,7 +235,7 @@ export interface ChatRequest {
 
 async function gatewayCall<T>(method: 'GET' | 'POST', path: string, secret: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   // Only an access key goes to the gateway: never the node's token, which it would refuse.
-  if (!ACCESS_KEY_RE.test(secret)) throw new MarketplaceError({ status: 0, code: 'missing_key', message: 'an access key is needed', retryable: false });
+  if (!ACCESS_KEY_RE.test(secret)) throw new MarketplaceError({ status: 0, code: 'missing_key', message: 'an access key is needed', retryable: false, unsent: true });
   const headers: Record<string, string> = { Authorization: `Bearer ${secret}` };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   let res: Response;
