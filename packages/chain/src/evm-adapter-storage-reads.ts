@@ -9,6 +9,7 @@
  * via applyMixins(); see evm-adapter.ts for the assembly.
  */
 
+import { BATCHABLE_CONTRACT_VIEWS } from './evm-contract-view.js';
 import { numericChainIdOf } from './configured-chain-id.js';
 import { EVMChainAdapterBase } from './evm-adapter-base.js';
 import { Contract, ethers, type JsonRpcProvider } from 'ethers';
@@ -55,10 +56,8 @@ export class StorageReadMethods extends EVMChainAdapterBase {
   async getLatestMerkleRoot(kaId: bigint, options: ChainReadOptions = {}): Promise<Uint8Array> {
     await this.init();
     const kas = this.requireKCStorage();
-    const rootHex: string = await this.readContractWithOptions(
-      kas,
-      'kas.getLatestMerkleRoot',
-      'getLatestMerkleRoot',
+    const rootHex: string = await this.readContractView(
+      { contract: kas, ...BATCHABLE_CONTRACT_VIEWS.getLatestMerkleRoot },
       [kaId],
       { signal: options.signal },
     );
@@ -77,10 +76,8 @@ export class StorageReadMethods extends EVMChainAdapterBase {
   async getMerkleRootCount(kaId: bigint, options: ChainReadOptions = {}): Promise<bigint> {
     await this.init();
     const kas = this.requireKCStorage();
-    const context = await this.readContractWithOptions(
-      kas,
-      'kas.getKnowledgeAssetUpdateContext',
-      'getKnowledgeAssetUpdateContext',
+    const context = await this.readContractView(
+      { contract: kas, ...BATCHABLE_CONTRACT_VIEWS.getKnowledgeAssetUpdateContext },
       [kaId],
       { signal: options.signal },
     );
@@ -326,10 +323,8 @@ export class StorageReadMethods extends EVMChainAdapterBase {
   ): Promise<string> {
     await this.init();
     const kas = this.requireKCStorage();
-    const publisher: string = await this.readContractWithOptions(
-      kas,
-      'kas.getLatestMerkleRootPublisher',
-      'getLatestMerkleRootPublisher',
+    const publisher: string = await this.readContractView(
+      { contract: kas, ...BATCHABLE_CONTRACT_VIEWS.getLatestMerkleRootPublisher },
       [kaId],
       { signal: options.signal },
     );
@@ -339,8 +334,9 @@ export class StorageReadMethods extends EVMChainAdapterBase {
   async getLatestMerkleRootAuthor(kaId: bigint): Promise<string> {
     await this.init();
     const kas = this.requireKCStorage();
-    const author: string = await this.readContract(
-      kas, 'kas.getLatestMerkleRootAuthor', 'getLatestMerkleRootAuthor', kaId,
+    const author: string = await this.readContractView(
+      { contract: kas, ...BATCHABLE_CONTRACT_VIEWS.getLatestMerkleRootAuthor },
+      [kaId],
     );
     return author;
   }

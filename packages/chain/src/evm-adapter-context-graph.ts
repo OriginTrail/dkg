@@ -9,6 +9,7 @@
  * via applyMixins(); see evm-adapter.ts for the assembly.
  */
 
+import { BATCHABLE_CONTRACT_VIEWS } from './evm-contract-view.js';
 import {
   EVMChainAdapterBase,
   CG_REGISTRY_MAX_SCAN_PAGES,
@@ -1175,10 +1176,8 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
       && this.chainEventLogBindingIsCurrent(knowledgeAssetsFromLog.binding)) {
       return logged.contextGraphId;
     }
-    const cgId: bigint = await this.readContractWithOptions(
-      cgs,
-      'cgStorage.kaToContextGraph',
-      'kaToContextGraph',
+    const cgId: bigint = await this.readContractView(
+      { contract: cgs, ...BATCHABLE_CONTRACT_VIEWS.kaToContextGraph },
       [kaId],
       { signal: options.signal },
     );
@@ -1191,8 +1190,9 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
     // observed head, while this unpinned call must include a registration that
     // lands immediately afterwards. Keep the live call for that distinction.
     const cgs = this.requireContextGraphStorage();
-    const count: bigint = await this.readContract(
-      cgs, 'cgStorage.getContextGraphKaCount', 'getContextGraphKaCount', contextGraphId,
+    const count: bigint = await this.readContractView(
+      { contract: cgs, ...BATCHABLE_CONTRACT_VIEWS.getContextGraphKaCount },
+      [contextGraphId],
     );
     return BigInt(count);
   }
@@ -1218,8 +1218,9 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
       && this.chainEventLogBindingIsCurrent(knowledgeAssetsFromLog.binding)) {
       return logged.kaId;
     }
-    const kaId: bigint = await this.readContract(
-      cgs, 'cgStorage.getContextGraphKaAt', 'getContextGraphKaAt', contextGraphId, index,
+    const kaId: bigint = await this.readContractView(
+      { contract: cgs, ...BATCHABLE_CONTRACT_VIEWS.getContextGraphKaAt },
+      [contextGraphId, index],
     );
     return BigInt(kaId);
   }
