@@ -3,6 +3,7 @@ import { defineConfig } from 'vitest/config';
 export default defineConfig({
   test: {
     include: [
+      'test/ordinary-swm-observation.test.ts',
       'test/workspace-operation-timestamp.test.ts',
       'test/read-graph-declared-updates.test.ts',
       'test/access-client-bounds.test.ts',

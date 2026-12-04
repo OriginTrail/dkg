@@ -135,3 +135,27 @@ Durable synchronous sharing requires an available share worker and a store suppo
 | `dkg ka history <name> -c <cg>` | Read lifecycle descriptor |
 
 `dkg assertion ...` remains as compatibility for older document import/query/promote flows. New docs and agents should prefer `dkg ka ...`.
+
+## Ordinary share observation recovery
+
+Persistent nodes retain unfinished local SWM inventory observation before a new
+ordinary catalog-enabled share commits. After restart, the existing owner rechecks
+the exact committed share and current authority before writing its signed inventory
+row. An inactive lane waits; a newer shared head or confirmed public version excludes
+the obsolete row. Reopening a WM draft preserves recovery of the previous shared head.
+A crash after inventory commit is replayed idempotently. Projection still runs
+asynchronously, and this observer never submits a chain transaction.
+
+Preserve the node data directory. Inspect retained recovery warnings for signing,
+authority or storage failures instead of creating a replacement Knowledge Asset.
+An interrupted promotion must finish through its existing share operation before
+inventory observation can proceed. Corrupt or permanently failing evidence is kept
+for inspection. Completed and deliberately excluded markers are removed automatically.
+
+This source change applies to new local ordinary shares. It does not infer signing
+ownership from remote captures, legacy records or already completed shares without
+an observation marker. The queue accepts old version-1 records; new write-ahead
+records use version 2. Drain pending version-2 records with this version before
+downgrading, because older binaries preserve but cannot consume them. Ephemeral
+nodes have no restart guarantee. Local persistent-agent regressions cover these
+windows; live-network release validation is separate.

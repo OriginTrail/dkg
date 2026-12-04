@@ -25,7 +25,7 @@ export class SwmInventoryWriteFailure extends Error {
 export type SwmInventoryAttemptOutcome = SwmInventoryWriteOutcome | {
   status: 'superseded';
   reason: 'missing-seal' | 'workspace-mismatch';
-};
+} | { status: 'uncommitted' };
 
 /** Local readiness only: accepted policy and catalog service may arrive after startup. */
 export class SwmCatalogAuthorityNotReady extends Error {

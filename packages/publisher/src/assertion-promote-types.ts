@@ -46,6 +46,8 @@ export type AssertionPromoteResult = {
   promotedAllRoots: boolean;
   shareOperationId?: string;
   shareEvidence?: ShareCompletionEvidence;
+  /** Trusted node-owned handoff receipt; never accepted from a share request. */
+  swmObservationOwner?: 'durable';
 };
 
 /** Snapshot caller-owned collections before waiting on the lifecycle lock. */

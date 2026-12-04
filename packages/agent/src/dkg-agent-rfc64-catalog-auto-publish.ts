@@ -1,3 +1,4 @@
+import { inventoryWorkspaceState } from './internal/swm-inventory-workspace.js';
 import type { ObserveRfc64ConfirmedVmParamsV1 } from './internal/confirmed-publication-types.js';
 export type { ObserveRfc64ConfirmedVmParamsV1 } from './internal/confirmed-publication-types.js';
 import { rfc64CatalogLaneAcceptsWorkspaceHeadV1 } from './internal/catalog-workspace-policy.js';
@@ -51,7 +52,6 @@ import {
   readConfirmedGraphKnowledgeAssetMetadataEnvelope,
   resolveKnowledgeAssetOperationPublicQuads,
   resolvePublishedKnowledgeAssetWorkspaceHead,
-  workspaceHeadIncludesShareOperationId,
 } from '@origintrail-official/dkg-publisher';
 import { observeConfirmedCatalogObligationV1, selectConfirmedCatalogObligationForAgentV1 } from './internal/confirmed-catalog-obligation.js';
 import { captureConfirmedCatalogRecoveryFenceV1, recoverRetainedCatalogObligationV1 } from './internal/confirmed-catalog-obligation-recovery.js';
@@ -109,7 +109,7 @@ type PreparedRfc64SwmAuthorInventoryRowV1 = Readonly<{
   issuedAt: TimestampMsV1;
 }> | Readonly<{
   status: 'stale';
-  reason: 'vm-confirmed' | 'missing-seal' | 'workspace-mismatch' | 'policy-mismatch';
+  reason: 'vm-confirmed' | 'missing-seal' | 'workspace-mismatch' | 'policy-mismatch' | 'uncommitted';
 }>;
 
 function rfc64PromotionInventoryRowIdentityV1(row: SwmAuthorInventoryRowV1): string {
@@ -397,7 +397,7 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
               if (prepared.status === 'stale') {
                 staleRows.push(Object.freeze({
                   assertionCoordinate: row.assertionCoordinate,
-                  reason: prepared.reason,
+                  reason: prepared.reason === 'uncommitted' ? 'workspace-mismatch' : prepared.reason,
                 }));
                 continue;
               }
@@ -579,8 +579,8 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
    * (the queue retries it directly), anything else becomes a post-commit
    * failure, and a replay of the same committed operation repairs both. The
    * Bound synchronous jobs await the authorized inventory CAS under the asset
-   * write lock before completion. Other callers retain the detached RFC-64
-   * shadow observer, scheduled even when the pointer stamp fails.
+   * write lock before completion. Retained ordinary shares wake their durable
+   * owner; other callers keep the detached observer, even if stamping fails.
    */
   async afterDurableSwmPromotionV1(
     this: DKGAgent,
@@ -786,15 +786,9 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
       kaUal: canonicalSeal.kaUal,
       subGraphName: params.subGraphName ?? undefined,
     });
-    if (
-      head === undefined
-      || !workspaceHeadIncludesShareOperationId(head, shareOperationId)
-      || head.assertionVersion !== canonicalSeal.assertionVersion
-      || head.publicTripleCount !== Number(canonicalSeal.publicTripleCount)
-      || head.privateTripleCount !== Number(canonicalSeal.privateTripleCount)
-    ) {
-      return Object.freeze({ status: 'stale', reason: 'workspace-mismatch' });
-    }
+    const workspace = inventoryWorkspaceState(head, canonicalSeal, shareOperationId);
+    if (workspace !== 'live') return Object.freeze({ status: 'stale', reason: workspace });
+    if (!head) throw new Error('Live SWM inventory requires a workspace head');
     if (!rfc64CatalogLaneAcceptsWorkspaceHeadV1(lane, head.access.accessPolicy)) {
       return Object.freeze({ status: 'stale', reason: 'policy-mismatch' });
     }
@@ -838,8 +832,8 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
     this: DKGAgent, params: RecordRfc64SwmAuthorInventoryShadowParamsV1,
   ): Promise<SwmInventoryWriteOutcome> {
     const result = await this.tryCommitRfc64SwmAuthorInventoryV1(params);
-    if (result.status !== 'superseded') return result;
-    throw new SwmInventoryWriteFailure('preparation-read', null, new Error(result.reason === 'missing-seal'
+    if (result.status !== 'superseded' && result.status !== 'uncommitted') return result;
+    throw new SwmInventoryWriteFailure('preparation-read', null, new Error(result.status === 'superseded' && result.reason === 'missing-seal'
       ? 'durable SWM assertion has no strict graph-scoped author seal'
       : 'durable SWM head does not match the committed share and author seal'));
   }
@@ -856,6 +850,7 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
       if (this.resolveRfc64CatalogAuthoringLaneV1(params.contextGraphId, params.subGraphName) === null) return dormant('inactive-lane');
       phase = 'preparation-read';
       const prepared = await this.prepareRfc64SwmAuthorInventoryRowV1(params);
+      if (prepared.status === 'stale' && prepared.reason === 'uncommitted') return { status: 'uncommitted' };
       if (prepared.status === 'stale' && (prepared.reason === 'missing-seal' || prepared.reason === 'workspace-mismatch')) return { status: 'superseded', reason: prepared.reason };
       if (prepared.status === 'stale') return dormant(prepared.reason === 'policy-mismatch' ? 'policy-mismatch' : 'vm-confirmed');
       kaUal = prepared.row.kaUal;
