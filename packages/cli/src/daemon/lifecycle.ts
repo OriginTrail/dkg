@@ -11,10 +11,7 @@ import { buildCoreChainCacheConfig } from './core-chain-cache-config.js';
 // imported here purely so `createServer` can wire it up.
 
 import { resolveDaemonPromoteQueueConfig } from './promote-queue-config.js';
-import {
-  createServer,
-  type IncomingMessage,
-} from "node:http";
+import { createServer, type IncomingMessage } from "node:http";
 import { createHash, randomUUID } from "node:crypto";
 import {
   buildContextGraphDeclarationsSparql,
