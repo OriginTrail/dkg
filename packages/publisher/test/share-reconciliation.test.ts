@@ -129,7 +129,7 @@ describe('retained share reconciliation', () => {
     await store.insert(serializeJobRecord({ ...job, jobId: 'zz-last-competing-job' }, DEFAULT_PROMOTE_CONTROL_GRAPH_URI).jobQuads);
     expect(await queue.reconcileShare(input)).toMatchObject({ outcome: 'unproven', reason: 'ambiguous' });
   });
-  it('refuses an external body replacement after hydration and before snapshot certification', async () => {
+  it.each(['replacement', 'new competitor'] as const)('refuses an external %s between hydration and certification', async change => {
     const id = await complete();
     const original = (await queue.getStatus(id))!;
     await store.insert(Array.from({ length: 300 }, (_, i) => serializeJobRecord({ ...original,
@@ -139,8 +139,12 @@ describe('retained share reconciliation', () => {
     let changed = false;
     vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
       if (sparql.includes('SELECT ?job ?fingerprint')) {
-        await store.deleteByPattern({ graph: DEFAULT_PROMOTE_CONTROL_GRAPH_URI, subject: jobSubject(id) });
-        await store.insert(serializeJobRecord({ ...original, result: undefined }, DEFAULT_PROMOTE_CONTROL_GRAPH_URI).jobQuads);
+        if (change === 'replacement') {
+          await store.deleteByPattern({ graph: DEFAULT_PROMOTE_CONTROL_GRAPH_URI, subject: jobSubject(id) });
+          await store.insert(serializeJobRecord({ ...original, result: undefined }, DEFAULT_PROMOTE_CONTROL_GRAPH_URI).jobQuads);
+        } else {
+          await store.insert(serializeJobRecord({ ...original, jobId: 'late-competitor' }, DEFAULT_PROMOTE_CONTROL_GRAPH_URI).jobQuads);
+        }
         changed = true;
       }
       return query(sparql, options);
@@ -155,17 +159,25 @@ describe('retained share reconciliation', () => {
     await store.insert(serializeJobRecord({ ...job, jobId: 'second', request: { ...request, assertionName: 'second' },
       result: undefined }, DEFAULT_PROMOTE_CONTROL_GRAPH_URI).jobQuads);
     const query = store.query.bind(store);
-    let split = false;
+    const hydrated: string[] = [];
+    let oversized = 0;
     vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
       if (sparql.includes('SELECT DISTINCT ?job ?payload ?ctx')) throw new StoreResponseTooLargeError(512, 600);
-      if (sparql.includes('VALUES ?job') && !split) {
-        split = true;
-        throw new StoreResponseTooLargeError(512, 600);
+      const values = /VALUES \?job \{([^}]*)\}/.exec(sparql);
+      if (values) {
+        const keys = Array.from(values[1].matchAll(/<([^>]+)>/g), match => match[1]);
+        if (keys.length > 1) {
+          // Fail a non-shrinking implementation promptly even under a synchronous store.
+          expect(++oversized).toBe(1);
+          throw new StoreResponseTooLargeError(512, 600);
+        }
+        hydrated.push(...keys);
       }
       return query(sparql, options);
     });
     expect(await queue.reconcileShare(input)).toMatchObject({ outcome: 'proven', jobId: id, mutationRetryAllowed: false });
-    expect(split).toBe(true);
+    expect(oversized).toBe(1);
+    expect(hydrated.sort()).toEqual([jobSubject(id), jobSubject('second')].sort());
   });
   it('waits for a competing fallback replacement instead of proving a temporarily incomplete inventory', async () => {
     await complete();
