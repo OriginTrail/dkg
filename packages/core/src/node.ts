@@ -37,7 +37,7 @@ import { gossipsub, type GossipSub } from '@libp2p/gossipsub';
 import { mdns } from '@libp2p/mdns';
 import { identify, identifyPush } from '@libp2p/identify';
 import { ping, type Ping } from '@libp2p/ping';
-import { circuitRelayServer } from '@libp2p/circuit-relay-v2';
+import { buildRelayServer } from './relay-server.js';
 import { dcutr } from '@libp2p/dcutr';
 import { autoNAT } from '@libp2p/autonat';
 import type { ConnectionGater } from '@libp2p/interface';
@@ -49,7 +49,6 @@ import { DKG_GOSSIP_MAX_RPC_BYTES, dhtProtocolForNetwork, gossipMaxTopicBytesPer
 import { POOLED_MESSAGE_PROTOCOL } from './message-stream-pool.js';
 import { RelayMetricsAdapter, RELAY_V2_STOP_CODEC } from './libp2p-metrics-adapter.js';
 import { readRelayReservations, readConnectionStreams } from './relay-internal-shapes.js';
-import { repairRelayReservationTimers } from './relay-reservation-timers.js';
 import { connectionMonitorOptions, connectionMonitorPingService } from './connection-monitor-policy.js';
 import { RelayFlapGuard, buildRelayFlapConnectionGater } from './relay-flap-guard.js';
 import { buildActiveRelayNetworkPolicy } from './relay-network-policy.js';
@@ -893,7 +892,7 @@ export class DKGNode {
       // bytes on a node that isn't relaying. The adapter is passed
       // into createLibp2p() below.
       this.relayMetrics = new RelayMetricsAdapter();
-      services.relay = circuitRelayServer({
+      services.relay = buildRelayServer({
         // Bumped from the libp2p default (no cap → unlimited but
         // bottlenecked by maxOutboundStopStreams=300) to the derived
         // capacity-scaled value so a Core Node can actually serve N
@@ -1034,7 +1033,6 @@ export class DKGNode {
     } as any);
     this.stopAbortController = startStopAbortController;
     this.networkPeerDialPolicy = networkPeerDialPolicy;
-    if (services.relay) repairRelayReservationTimers(this.node.services.relay);
 
     this.setupConnectionObservability();
 
