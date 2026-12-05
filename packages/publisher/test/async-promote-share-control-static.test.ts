@@ -44,7 +44,6 @@ const GRAPH_REFERENCE_FILES: Readonly<Record<string, string>> = {
   [`${SRC}async-promote-queue-utils.ts`]: 'defines the graph constant',
   [`${SRC}async-promote-queue-impl.ts`]: 'queue store sites (the mutex)',
   [`${SRC}async-promote-ownership.ts`]: 'the conflict read, and the lock-free reader',
-  [`${SRC}share-reconciliation.ts`]: 'the retained-share reconcile read (in the mutex)',
   [`${SRC}async-queue-depth.ts`]: 'the monitoring COUNT (background)',
   [`${SRC}async-promote-retention.ts`]: 'the retention sweep: verify and delete in the mutex (control), the graph its holds lock',
 };
@@ -56,7 +55,7 @@ const GRAPH_REFERENCE_FILES: Readonly<Record<string, string>> = {
 const SITE_FILES: Readonly<Record<string, readonly OptionsClass[]>> = {
   [`${SRC}async-promote-queue-impl.ts`]: ['control'],
   [`${SRC}bound-promote-job.ts`]: ['control'],
-  [`${SRC}share-reconciliation.ts`]: ['control'],
+  [`${SRC}share-reconciliation-inventory.ts`]: ['control'],
   [`${SRC}promote-job-retirement.ts`]: ['control'],
   [`${SRC}promote-job-page.ts`]: ['control'],
   [`${SRC}promote-job-listing.ts`]: ['control'],
