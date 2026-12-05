@@ -158,6 +158,7 @@ export {
   parseEncodedWorkspaceGossipPayload,
   type ConfirmWorkspaceGossipBeforeCommit,
   type EncodedWorkspaceGossipPayload,
+  type WorkspaceGossipScope,
   type PrepareWorkspaceGossip,
 } from './workspace-gossip-payload.js';
 export {
