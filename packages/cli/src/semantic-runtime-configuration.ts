@@ -19,6 +19,11 @@ type CatalogSnapshot = {
 
 // Managed configurations publish authority synchronously after each durable commit.
 const configurations = new WeakMap<SemanticRuntimeConfig, SemanticProgramConfiguration>();
+/** Persist file defaults, never the runtime's merged durable authority. */
+export function programConfigurationForFile<T extends SemanticRuntimeConfig>(config: T): T {
+  const managed = configurations.get(config);
+  return managed ? { ...config, ...managed.fileDefaults() } : config;
+}
 export function programBindingFor(config: SemanticRuntimeConfig, graph: string, operation: string, validateUnmanaged = false) {
   const managed = configurations.get(config);
   if (managed) return managed.bindingFor(graph, operation);
@@ -47,6 +52,10 @@ export class SemanticProgramConfiguration {
 
   bindingFor(graph: string, operation: string) {
     return this.catalog.bindingIndex.get(key(graph, operation));
+  }
+
+  fileDefaults() {
+    return { programBindings: this.fileBindings, programRoutes: this.fileRoutes };
   }
 
   inspect(kind: Kind, graph: string, operation: string) {
