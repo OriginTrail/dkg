@@ -369,7 +369,7 @@ CREATE TABLE rfc64_swm_author_inventory_heads_v1 (
 
 /**
  * Current exact SWM-only row set committed by the corresponding signed head.
- * P3.3 mutates one KA per publication and permits up to 100k rows / 8 MiB, so
+ * P3.3 mutates one KA per publication and permits up to 100k rows / 64 MiB, so
  * relational rows deliberately avoid rewriting the full inventory each time.
  */
 export const INVENTORY_V1_SWM_AUTHOR_ROWS_TABLE_SQL = `
