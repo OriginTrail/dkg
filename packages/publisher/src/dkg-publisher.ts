@@ -1828,8 +1828,9 @@ export class DKGPublisher implements Publisher {
     },
     resolveRecipients = this.workspaceAgentRecipientResolver,
   ): Promise<EncodedWorkspaceGossipPayload> {
+    const scope = { kind: 'known' as const, subGraphName: options.subGraphName ?? null };
     if (options.localOnly || !resolveRecipients) {
-      return createResolveCurrentWorkspaceGossipPayload(plaintext);
+      return createResolveCurrentWorkspaceGossipPayload(plaintext, scope);
     }
 
     const resolution = parseWorkspaceAgentRecipientResolution(
@@ -1840,7 +1841,7 @@ export class DKGPublisher implements Publisher {
       contextGraphId,
     );
     if (!resolution.requiresEncryption) {
-      return createResolveCurrentWorkspaceGossipPayload(plaintext);
+      return createResolveCurrentWorkspaceGossipPayload(plaintext, scope);
     }
     if (!options.senderAgentAddress) {
       throw new Error(`Context graph "${contextGraphId}" requires a DKG agent sender identity for encrypted SWM gossip`);
@@ -1865,6 +1866,7 @@ export class DKGPublisher implements Publisher {
           resolution,
         }),
         gossipFanoutSnapshot,
+        scope,
       );
     }
 
@@ -1881,6 +1883,7 @@ export class DKGPublisher implements Publisher {
         recipients: resolution.recipients,
       })),
       gossipFanoutSnapshot,
+      scope,
     );
   }
 
