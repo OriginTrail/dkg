@@ -15,23 +15,38 @@ describe('marketplace Plans', () => {
     useMarketplaceDraftStore.setState({ ask: null });
   });
 
-  it('shows this epoch\'s budgets as landed, held and left, with the soft ceiling\'s fork', async () => {
+  it('shows this epoch\'s budgets as used and left, failed calls set aside, and the soft ceiling\'s fork', async () => {
     useFixtureNode('active');
     const c = await render(plans());
-    await waitForText(c, 'Epoch 664: 27% of its value landed, 3% held');
+    await waitForText(c, 'Epoch 664: 1.5236 of 5 TRAC used');
     expect(byTestId(c, 'mkt-plans')?.getAttribute('data-state')).toBe('active');
     const qwen = byTestId(c, `mkt-meter-${FIXTURE_IDS.qwen14b}`);
-    expect(qwen?.textContent).toContain('0.72 landed · 0.12 held · 2.16 left of 3 TRAC');
+    // Used is what landed and the answers waiting for their sellers; the call seller 31 refused is set aside, apart.
+    expect(qwen?.textContent).toContain('Budget: 3 TRAC per epoch');
+    expect(qwen?.textContent).toContain('2.16 TRAC left');
+    expect(qwen?.textContent).toContain('0.8386 of 3 TRAC used.');
+    expect(byTestId(qwen!, 'mkt-aside')?.textContent).toBe('0.0014 TRAC of the budget is set aside by a call that failed. A failed call counts at the most it could have cost until the node sees it settled or the epoch is closed.');
     expect(qwen?.querySelectorAll('.mkt-bar i').length).toBe(2);
+    expect(byTestId(c, `mkt-meter-${FIXTURE_IDS.qwen7b}`)?.querySelectorAll('.mkt-bar i').length).toBe(1);
+    expect(c.textContent).not.toMatch(/\blanded\b|\bheld\b/);
     expect(byTestId(c, `mkt-meter-${FIXTURE_IDS.llama8b}`)?.getAttribute('data-state')).toBe('ceiling');
     expect(byTestId(c, `mkt-topup-${FIXTURE_IDS.llama8b}`)).toBeTruthy();
     expect(byTestId(c, 'mkt-next-epoch')?.textContent).toContain('Epoch 665 is funded');
     expect(byTestId(c, `mkt-addon-row-${FIXTURE_IDS.mistral24b}`)).toBeTruthy();
+    // The chain's bookkeeping is one line, with the reconciliation behind On-chain detail.
+    expect(byTestId(c, 'mkt-onchain')?.textContent).toContain('Sellers have put 1.37 TRAC of your calls on chain, and 0.1536 TRAC is waiting for them.');
+    expect(byTestId(c, 'mkt-reconciliation')).toBeNull();
+    await click(byTestId(c, 'mkt-onchain-toggle'));
     await waitForText(c, 'So far: this node holds 19 receipts · 200 landed, 199 matched');
     await click(byTestId(c, 'mkt-recon-663'));
     await waitForText(c, 'Final: 200 receipts landed, 199 matched this node\'s · 0 held');
     expect(byTestId(c, 'mkt-reconciliation')?.getAttribute('data-epoch')).toBe('663');
+    const failed = byTestId(c, 'mkt-activity')?.querySelector('[data-result="activity.result.refused"]');
+    expect(failed?.textContent).toContain('Failed: refused by the seller');
     expect(byTestId(c, 'mkt-activity')?.textContent).toContain('dkgmk_1a2b3c4d');
+    // The funding behind the plan has its own tab.
+    expect(byTestId(c, 'mkt-treasury')).toBeNull();
+    await click(byTestId(c, 'mkt-plans-tab-funding'));
     expect(byTestId(c, 'mkt-treasury')?.textContent).toContain('This node may spend up to 20 TRAC per epoch');
     expect(c.textContent).not.toContain(MISSING_COPY);
   });
@@ -131,6 +146,8 @@ describe('marketplace Plans', () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
     try {
       const c = await render(plans());
+      await waitUntil(() => !!byTestId(c, 'mkt-plans-tab-funding'), 'the plan tabs');
+      await click(byTestId(c, 'mkt-plans-tab-funding'));
       const treasury = () => byTestId(c, 'mkt-treasury');
       await waitUntil(() => !!treasury()?.querySelector('[data-copy="treasury.accounts.pending"]'), 'the pending note');
       expect(treasury()?.querySelector('[data-copy="treasury.accounts.none"]')).toBeNull();
@@ -174,6 +191,8 @@ describe('marketplace Plans', () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
     try {
       const c = await render(plans());
+      await waitUntil(() => !!byTestId(c, 'mkt-plans-tab-funding'), 'the plan tabs');
+      await click(byTestId(c, 'mkt-plans-tab-funding'));
       await waitUntil(() => !!byTestId(c, 'mkt-treasury')?.querySelector('[data-copy="treasury.accounts.pending"]'), 'the pending note');
 
       await act(async () => { vi.advanceTimersByTime(10_000); });

@@ -108,3 +108,15 @@ button.mkt-sellerlink:hover, button.mkt-sellerchip:hover .mkt-mono { text-decora
 .mkt-askedit { display: inline-flex; gap: var(--space-8); align-items: center; }
 /* One line of an error card: long node messages wrap instead of widening the card. */
 .mkt-errcard-line { overflow-wrap: anywhere; }
+/* Revised pages: "Ask the agent" at the end of a page's title row, the large figure of an overview card, two cards side by side,
+   table headers, the 95% mark on a budget bar, and the part of a budget that failed calls set aside. */
+.mkt-ask { margin-left: auto; }
+.mkt-big { font-size: var(--fs-display); font-weight: 600; line-height: var(--lh-tight); font-variant-numeric: tabular-nums; }
+.mkt-two { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: var(--space-20); align-items: start; }
+.mkt-act th { padding: var(--space-8) var(--space-12); text-align: left; }
+.mkt-bar b.mark { left: 95%; }
+.mkt-bar i.aside { background: var(--accent-amber); }
+.mkt-pre { white-space: pre-wrap; }
+/* A tab's body that stays mounted while another tab is on show: its cards keep the page's grid. */
+.mkt-tabbody { display: contents; }
+.mkt-tabbody[hidden] { display: none; }

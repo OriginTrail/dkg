@@ -2,13 +2,14 @@
 // reveal deeper), the section's off and admin-needed states, one loader hook,
 // relative times, seller names, and the hop to another marketplace tab.
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Check, X } from 'lucide-react';
+import { Check, MessageCircle, X } from 'lucide-react';
 import { copy, type CopyKey } from './copy.generated.js';
 import { isMarketplaceError } from './api/client.js';
 import { fmtTracGrouped, spanOf } from './amounts.js';
-import { MARKETPLACE_TABS } from './tabs.js';
+import { MARKETPLACE_TABS, type MarketplaceTabKey } from './tabs.js';
 import { chooseTab } from '../lib/shellNavigation.js';
 import { PageHeader } from '../components/ds/PageHeader.js';
+import { useAgentAskStore } from '../stores/agentAsk.js';
 
 /** Whether a check passed, as an icon named for screen readers. */
 export function CheckMark({ ok }: { ok: boolean }): React.ReactElement {
@@ -47,21 +48,41 @@ export function CoreNodeChecks({ items }: { items: CoreNodeCheck[] }): React.Rea
 
 /** Each Marketplace page: its tab (for the title) and its one-line purpose. */
 const PAGES = {
+  overview: { testId: 'mkt-overview', tab: MARKETPLACE_TABS.overview, desc: 'page.overview.desc', ask: 'Overview' },
   browse: { testId: 'mkt-marketplace', tab: MARKETPLACE_TABS.browse, desc: 'page.browse.desc' },
   plans: { testId: 'mkt-plans', tab: MARKETPLACE_TABS.plans, desc: 'page.plans.desc' },
   access: { testId: 'mkt-access', tab: MARKETPLACE_TABS.access, desc: 'page.access.desc' },
-  operate: { testId: 'mkt-operate', tab: MARKETPLACE_TABS.operate, desc: 'page.operate.desc' },
-} as const satisfies Record<string, { testId: string; tab: { label: string }; desc: CopyKey }>;
+  services: { testId: 'mkt-services', tab: MARKETPLACE_TABS.services, desc: 'page.services.desc' },
+  earnings: { testId: 'mkt-earnings', tab: MARKETPLACE_TABS.earnings, desc: 'page.earnings.desc' },
+} as const satisfies Record<string, { testId: string; tab: { label: string }; desc: CopyKey; ask?: string }>;
+
+/**
+ * "Ask the agent": opens the agent panel with a question about this page in its composer. Nothing is
+ * sent until the person sends it; the question names the page and the epoch, so every agent gets them.
+ */
+export function AskAgentButton({ page, epoch }: { page: string; epoch?: number | null }): React.ReactElement {
+  const askAgent = useAgentAskStore((s) => s.askAgent);
+  const text = epoch != null ? copy('ask.question.epoch', { page, n: epoch }) : copy('ask.question', { page });
+  return (
+    <button type="button" className="ds-btn ds-sm mkt-ask" data-testid="mkt-ask-agent" data-copy="ask.cta"
+      onClick={() => askAgent({ text, about: page })}>
+      <MessageCircle size={12} aria-hidden="true" />{copy('ask.cta')}
+    </button>
+  );
+}
 
 /**
  * A Marketplace page: its frame and its page title, whatever state it is in. The state
  * (loading, off, an error, the page itself) only supplies the body and `data-state`.
+ * Every page has "Ask the agent" beside its title; `epoch`, when known, goes into the question.
  */
-export function MarketplacePage({ page, state, children }: { page: keyof typeof PAGES; state: string; children: React.ReactNode }): React.ReactElement {
+export function MarketplacePage({ page, state, epoch, children }: {
+  page: keyof typeof PAGES; state: string; epoch?: number | null; children: React.ReactNode;
+}): React.ReactElement {
   const p = PAGES[page];
   return (
     <div className="mkt-frame" data-testid={p.testId} data-state={state}>
-      <PageHeader title={p.tab.label} description={copy(p.desc)} />
+      <PageHeader title={p.tab.label} description={copy(p.desc)} badge={<AskAgentButton page={'ask' in p ? p.ask : p.tab.label} epoch={epoch} />} />
       {children}
     </div>
   );
@@ -251,11 +272,26 @@ export function relAt(at: number | null | undefined, nowMs = Date.now()): string
   return copy(`time.${s.past ? 'ago' : 'in'}.${s.unit}`, { n: s.n });
 }
 
-/** A seller as the buyer sees it: by its identity on chain. */
-export const sellerName = (identityId: number): string => copy('seller.name', { id: identityId });
+/**
+ * A seller as the buyer sees it: by its identity on chain, and by its node's name beside the number where the node
+ * returns one (`hermes-core #31`). The number always shows, since any seller can call itself anything.
+ */
+export const sellerName = (identityId: number, name?: string | null): string =>
+  name ? copy('seller.named', { name, id: identityId }) : copy('seller.name', { id: identityId });
+
+/** The name a node gave a seller in any of these offers, by identity. */
+export function sellerNames(offers: ReadonlyArray<{ seller: number; sellerName?: string | null }>): Map<number, string | null> {
+  const out = new Map<number, string | null>();
+  for (const o of offers) if (!out.get(o.seller)) out.set(o.seller, o.sellerName ?? null);
+  return out;
+}
+
+/** The sellers of these offers, each once, named where the node names them: `hermes-core #31 · seller 12`. */
+export const sellersLine = (offers: ReadonlyArray<{ seller: number; sellerName?: string | null }>): string =>
+  [...sellerNames(offers)].map(([id, name]) => sellerName(id, name)).join(' · ');
 
 /** Open another marketplace tab in the centre panel. */
-export function useMarketplaceNav(): (tab: keyof typeof MARKETPLACE_TABS) => void {
+export function useMarketplaceNav(): (tab: MarketplaceTabKey) => void {
   return (tab) => {
     const t = MARKETPLACE_TABS[tab];
     chooseTab({ id: t.id, label: t.label, closable: true });

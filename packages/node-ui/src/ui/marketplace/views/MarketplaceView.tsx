@@ -5,13 +5,16 @@
 // "Add to plan" hands the service to Plans.
 import { Badge } from '../../components/ds/Badge.js';
 import React, { useMemo, useState } from 'react';
-import { Check, Cloud, ShieldCheck } from 'lucide-react';
+import { Check, Cloud, Copy, ShieldCheck } from 'lucide-react';
 import { PageHeader } from '../../components/ds/PageHeader.js';
+import { Breadcrumbs } from '../../components/ds/Breadcrumbs.js';
 import { copy } from '../copy.generated.js';
 import { isMarketplaceAbsent, isMarketplaceOff, marketplaceApi } from '../api/client.js';
 import type { CatalogAnswer, Fx, Offer, Service, Storefront } from '../api/types.js';
 import { fmtMicro, fmtTrac, modelName, usdPerMillion } from '../amounts.js';
-import { CoreNodeChecks, ErrorCard, MarketplacePage, OffCard, coreNodeBasics, sellerName, useLoad, useMarketplaceNav } from '../shared.js';
+import { AskAgentButton, CoreNodeChecks, ErrorCard, MarketplacePage, OffCard, coreNodeBasics, sellerName, sellerNames, sellersLine, useLoad, useMarketplaceNav } from '../shared.js';
+import { GATEWAY_BASE } from '../api/client.js';
+import { copyText } from '../../components/common/copyText.js';
 import { useMarketplaceDraftStore } from '../draftStore.js';
 import { Playground } from './Playground.js';
 
@@ -45,8 +48,6 @@ export function ProvBadge({ offers }: { offers: Offer[] }): React.ReactElement {
   );
 }
 
-const sellersOf = (offers: Offer[]): number[] => [...new Set(offers.map((o) => o.seller))];
-
 /** The next epoch's price, where it differs from this one's: every offer names one, the same when the price stays. */
 function NextPrice({ offer }: { offer: Offer }): React.ReactElement | null {
   const next = offer.nextPricePerUnit;
@@ -60,6 +61,13 @@ function useAddToPlan(): (serviceId: string) => void {
   return (serviceId) => { askPlans({ kind: 'compose', serviceId }); go('plans'); };
 }
 
+/** Prefer a seller for a service: My plan opens its plan change with that seller picked, to confirm there. */
+function usePrefer(): (serviceId: string, seller: number) => void {
+  const askPlans = useMarketplaceDraftStore((s) => s.askPlans);
+  const go = useMarketplaceNav();
+  return (serviceId, seller) => { askPlans({ kind: 'prefer', serviceId, seller }); go('plans'); };
+}
+
 // ── a seller's storefront ───────────────────────────────────────────────────
 
 function StorefrontPage({ identityId, catalog, onBack }: { identityId: number; catalog: CatalogAnswer; onBack: () => void }): React.ReactElement {
@@ -68,7 +76,7 @@ function StorefrontPage({ identityId, catalog, onBack }: { identityId: number; c
   return (
     <div className="mkt-frame" data-testid="mkt-storefront" data-seller={identityId}>
       <button type="button" className="ds-btn ds-ghost ds-sm" data-copy="catalog.back" onClick={onBack}>{copy('catalog.back')}</button>
-      {s.data && <PageHeader title={sellerName(s.data.identityId)} badge={<SellerChip available={s.data.available} />} />}
+      {s.data && <PageHeader title={sellerName(s.data.identityId, s.data.name)} badge={<><SellerChip available={s.data.available} /><AskAgentButton page={sellerName(s.data.identityId, s.data.name)} epoch={catalog.epoch} /></>} />}
       <div className="ds-card mkt-card">
         {s.err && !s.data ? <ErrorCard err={s.err} onRetry={s.reload} /> : null}
         {!s.data && !s.err && <div className="mkt-muted" data-copy="state.loading">{copy('state.loading')}</div>}
@@ -119,18 +127,53 @@ function StorefrontBody({ store, fx, label }: { store: Storefront; fx: Fx; label
 
 // ── a service's page ────────────────────────────────────────────────────────
 
+/** How to call a service through this node's gateway: a request any OpenAI-compatible client makes, with a copy button. */
+function HowToCall({ service }: { service: Service }): React.ReactElement {
+  const [copied, setCopied] = useState(false);
+  const example = [
+    `curl ${window.location.origin}${GATEWAY_BASE}/chat/completions \\`,
+    '  -H "Authorization: Bearer $DKG_MARKETPLACE_KEY" \\',
+    '  -H "Content-Type: application/json" \\',
+    `  -d '{"model": "${service.label}", "messages": [{"role": "user", "content": "Hello"}]}'`,
+  ].join('\n');
+  const copyIt = () => { copyText(example).then(() => setCopied(true)).catch(() => setCopied(false)); };
+  return (
+    <div className="ds-card mkt-card" data-testid="mkt-how-to-call">
+      <h2 data-copy="model.call.title">{copy('model.call.title')}</h2>
+      <div className="mkt-snippet mkt-pre" data-testid="mkt-call-example" data-copy="_data">{example}</div>
+      <div className="mkt-fork">
+        <button type="button" className="ds-btn ds-sm" data-copy="model.call.copy" onClick={copyIt}><Copy size={12} aria-hidden="true" />{copy('model.call.copy')}</button>
+        <span className="mkt-muted mkt-xs" aria-live="polite" data-copy={copied ? 'model.call.copied' : 'model.call.note'}>{copy(copied ? 'model.call.copied' : 'model.call.note')}</span>
+      </div>
+    </div>
+  );
+}
+
 function ServicePage({ service, catalog, onBack, onSeller }: { service: Service; catalog: CatalogAnswer; onBack: () => void; onSeller: (id: number) => void }): React.ReactElement {
   const d = useLoad(() => marketplaceApi.service(service.serviceId));
+  const planned = useLoad(() => marketplaceApi.plan());
   const addToPlan = useAddToPlan();
+  const prefer = usePrefer();
   const detail = d.data;
   const covered = (detail ?? service).covered;
   const fx = detail?.fx ?? catalog.fx;
+  const about = detail ?? service;
+  const preferred = planned.data?.services.find((x) => x.serviceId === service.serviceId)?.pinnedSeller;
+  const onPlan = !!planned.data?.services.some((x) => x.serviceId === service.serviceId);
   return (
     <div className="mkt-frame" data-testid="mkt-model-page" data-service={service.serviceId}>
-      <button type="button" className="ds-btn ds-ghost ds-sm" data-copy="catalog.back" onClick={onBack}>{copy('catalog.back')}</button>
-      <PageHeader title={modelName(service.label)}
-        badge={covered && <Badge tone="success" data-copy="catalog.covered">{copy('catalog.covered', { trac: fmtTrac(covered.left) })}</Badge>} />
-      <div className="ds-card mkt-card">
+      <Breadcrumbs items={[{ label: copy('catalog.crumb'), onClick: onBack }, { label: modelName(service.label) }]} />
+      <PageHeader title={modelName(service.label)} description={about.description ?? undefined}
+        badge={<>
+          {covered && <Badge tone="success" data-copy="catalog.covered">{copy('catalog.covered', { trac: fmtTrac(covered.left) })}</Badge>}
+          <AskAgentButton page={modelName(service.label)} epoch={catalog.epoch} />
+        </>} />
+      {about.tags && about.tags.length > 0 && (
+        <span className="mkt-fchips mkt-wrap" data-testid="mkt-model-tags">{about.tags.map((t) => <Badge key={t} size="sm" data-copy="_data">{t}</Badge>)}</span>
+      )}
+      <HowToCall service={service} />
+      <div className="ds-card mkt-card" data-testid="mkt-who-sells">
+        <h2 data-copy="model.sellers.title">{copy('model.sellers.title')}</h2>
         <p className="mkt-muted mkt-xs mkt-mono" data-copy="_data">{service.label}</p>
         {d.err && !detail ? <ErrorCard err={d.err} onRetry={d.reload} /> : null}
         {!detail && !d.err && <div className="mkt-muted" data-copy="state.loading">{copy('state.loading')}</div>}
@@ -138,11 +181,12 @@ function ServicePage({ service, catalog, onBack, onSeller }: { service: Service;
           const o = store.offers.find((x) => x.serviceId === service.serviceId) ?? detail.offers.find((x) => x.seller === store.identityId);
           const last = store.recent.find((r) => r.epoch < catalog.epoch) ?? store.recent[0];
           const off = o?.available === false;
+          const isPreferred = preferred === store.identityId;
           return (
             <div key={store.identityId} className={`mkt-mhead mkt-prow${off ? ' off' : ''}`} data-testid={`mkt-provider-${store.identityId}`} data-available={o?.available ?? 'unknown'}>
               <span>
                 <button type="button" className="mkt-sellerlink mkt-mono" data-testid={`mkt-open-seller-${store.identityId}`} data-copy="_data" onClick={() => onSeller(store.identityId)}>
-                  <strong>{sellerName(store.identityId)}</strong>
+                  <strong>{sellerName(store.identityId, store.name ?? o?.sellerName)}</strong>
                 </button>{' '}<SellerChip available={o?.available ?? store.available} />{' '}
                 {o && <PriceLine min={o.pricePerUnit} fx={fx} />}
                 {o && <NextPrice offer={o} />}
@@ -155,9 +199,16 @@ function ServicePage({ service, catalog, onBack, onSeller }: { service: Service;
                   {last ? ` · ${copy('model.served.last', { trac: fmtTrac(last.servedValue), epoch: last.epoch })}` : ''}
                 </div>
               </span>
-              {covered
-                ? <span className="mkt-yours" data-copy="model.covered">{copy('model.covered')} <Check size={12} aria-hidden /></span>
-                : <button type="button" className="ds-btn ds-sm" data-testid={`mkt-add-${store.identityId}`} data-copy="catalog.add" onClick={() => addToPlan(service.serviceId)}>{copy('catalog.add')}</button>}
+              <span className="mkt-fork">
+                {isPreferred && <Badge tone="muted" data-testid={`mkt-preferred-${store.identityId}`} data-copy="model.preferred">{copy('model.preferred')}</Badge>}
+                {!isPreferred && planned.status.state === 'resolved' && (
+                  <button type="button" className="ds-btn ds-sm" data-testid={`mkt-prefer-${store.identityId}`} data-copy="model.prefer"
+                    onClick={() => prefer(service.serviceId, store.identityId)}>{copy('model.prefer')}</button>
+                )}
+                {!covered && !onPlan && <button type="button" className="ds-btn ds-sm" data-testid={`mkt-add-${store.identityId}`} data-copy="catalog.add" onClick={() => addToPlan(service.serviceId)}>{copy('catalog.add')}</button>}
+                {covered && !isPreferred && <span className="mkt-yours" data-copy="model.covered">{copy('model.covered')} <Check size={12} aria-hidden /></span>}
+                {!covered && onPlan && !isPreferred && <span className="mkt-muted mkt-xs" data-copy="model.onplan">{copy('model.onplan')}</span>}
+              </span>
             </div>
           );
         })}
@@ -185,6 +236,7 @@ export function MarketplaceView(): React.ReactElement {
     }
     return [...out.entries()].sort((a, b) => a[0] - b[0]);
   }, [catalog]);
+  const names = useMemo(() => sellerNames((catalog?.services ?? []).flatMap((s) => s.offers)), [catalog]);
 
   if (isMarketplaceOff(cat.err)) return <MarketplacePage page="browse" state="off"><OffCard /></MarketplacePage>;
   if (isMarketplaceAbsent(cat.err)) return <MarketplacePage page="browse" state="absent"><OffCard absent /></MarketplacePage>;
@@ -211,7 +263,7 @@ export function MarketplaceView(): React.ReactElement {
           {sellers.length === 0 && <span className="mkt-muted mkt-xs" data-copy="catalog.empty.sellers">{copy('catalog.empty.sellers')}</span>}
           {sellers.map(([id, available]) => (
             <button type="button" key={id} className="mkt-sellerchip" data-testid={`mkt-seller-${id}`} data-state={available === true ? 'ok' : available === false ? 'unreachable' : 'unquoted'} onClick={() => setSeller(id)}>
-              <span className="mkt-mono" data-copy="_data">{sellerName(id)}</span>{' '}<SellerChip available={available} />
+              <span className="mkt-mono" data-copy="_data">{sellerName(id, names.get(id))}</span>{' '}<SellerChip available={available} />
             </button>
           ))}
         </span>
@@ -250,7 +302,7 @@ export function MarketplaceView(): React.ReactElement {
                   <h3 title={s.label} data-copy="_data">{modelName(s.label)}</h3>
                   <div className="mkt-mhead">
                     <span className="mkt-sec mkt-sm" data-copy="catalog.via">
-                      {copy(s.serviceClass === 'query' ? 'catalog.cardtype.query' : 'catalog.cardtype.text')} · {copy('catalog.via', { sellers: sellersOf(s.offers).map(sellerName).join(' · ') })}
+                      {copy(s.serviceClass === 'query' ? 'catalog.cardtype.query' : 'catalog.cardtype.text')} · {copy('catalog.via', { sellers: sellersLine(s.offers) })}
                     </span>
                     <ProvBadge offers={s.offers} />
                   </div>

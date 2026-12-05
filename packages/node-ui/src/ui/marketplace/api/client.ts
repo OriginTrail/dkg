@@ -6,7 +6,7 @@
 import { authHeaders } from '../../http.js';
 import type {
   AccountsAnswer, ActivityAnswer, BuyerLimits, CatalogAnswer, ChatCompletion, Consent, Contracts, FundedAnswer,
-  Funding, FundingRequest, GatewayModels, GatewayRefusalBody, Key, KeyRequest, KeysAnswer, LandNowAnswer, MadeKey,
+  Funding, FundingRequest, GatewayModels, GatewayRefusalBody, Key, KeyRequest, KeysAnswer, LandNowAnswer, MadeKey, SellerActivityAnswer,
   Offering, Plan, PlanRequest, Preview, ReconciliationAnswer, SellerStatus, ServiceDetail, ServiceRequest,
   Storefront, SubscriptionsAnswer, TopUpAnswer, TopUpRequest, Tx,
 } from './types.js';
@@ -174,6 +174,8 @@ export const marketplaceApi = {
   makeKey: (request: KeyRequest) => call<MadeKey>('POST', '/keys', request),
   revokeKey: (keyId: string) => call<Key>('POST', `/keys/${encodeURIComponent(keyId)}/revoke`, {}),
   sellerStatus: () => call<SellerStatus>('GET', '/seller'),
+  /** The calls this node served; a node without the route (OriginTrail/dkg#4034) answers it as absent. */
+  sellerActivity: (q: { epoch?: number } = {}) => call<SellerActivityAnswer>('GET', `/seller/activity${queryOf(q)}`),
   landNow: () => call<LandNowAnswer>('POST', '/seller/land', {}),
   setNextPrice: (serviceId: string, price: string) => call<Offering>('PUT', `/seller/offerings/${serviceId}/price`, { price }),
 };

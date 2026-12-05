@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { MARKETPLACE_RENAMED_TAB_IDS, marketplaceTabLabel } from '../marketplace/tabs.js';
 
 /**
  * Centre tabs — the things you're working on (DESIGN.md · Navigation).
@@ -53,9 +54,12 @@ const RETIRED_TAB_IDS = new Set(['agent-hub']);
  */
 export function decodePersistedTab(value: unknown): CenterTab | null {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
-  const { id, label, icon } = value as Record<string, unknown>;
+  const { id: saved, label, icon } = value as Record<string, unknown>;
+  // A marketplace page that was split or renamed opens the page that took its place.
+  const id = typeof saved === 'string' ? MARKETPLACE_RENAMED_TAB_IDS[saved] ?? saved : saved;
   if (typeof id !== 'string' || id === '' || id === DASHBOARD_TAB.id || RETIRED_TAB_IDS.has(id) || typeof label !== 'string') return null;
-  return { id, label, closable: true, ...(typeof icon === 'string' && icon !== '' ? { icon } : {}) };
+  // A marketplace page keeps the name it has now, whatever name it was saved under.
+  return { id, label: marketplaceTabLabel(id) ?? label, closable: true, ...(typeof icon === 'string' && icon !== '' ? { icon } : {}) };
 }
 
 /** Decode a saved list: valid records in order, each id once, ids in `seen` skipped (and added). */
@@ -83,7 +87,7 @@ export function loadPersistedTabs(storage: Pick<Storage, 'getItem'> | null = saf
     const record = parsed as Record<string, unknown>;
     const seen = new Set<string>([DASHBOARD_TAB.id]);
     const tabs = [DASHBOARD_TAB, ...decodeTabList(record.tabs, seen)];
-    const active = record.activeTabId;
+    const active = typeof record.activeTabId === 'string' ? MARKETPLACE_RENAMED_TAB_IDS[record.activeTabId] ?? record.activeTabId : record.activeTabId;
     const activeTabId = typeof active === 'string' && tabs.some((t) => t.id === active) ? active : DASHBOARD_TAB.id;
     // A recently closed tab that is open again (or listed twice) is dropped.
     const recentlyClosed = decodeTabList(record.recentlyClosed, seen, RECENT_LIMIT);

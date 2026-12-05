@@ -8,7 +8,9 @@ import { FIXTURE_SCENARIOS } from '../src/ui/marketplace/api/fixtures.js';
 import { MarketplaceView } from '../src/ui/marketplace/views/MarketplaceView.js';
 import { PlansView } from '../src/ui/marketplace/views/PlansView.js';
 import { AccessView } from '../src/ui/marketplace/views/AccessView.js';
-import { OperateView } from '../src/ui/marketplace/views/OperateView.js';
+import { ServicesView } from '../src/ui/marketplace/views/ServicesView.js';
+import { EarningsView } from '../src/ui/marketplace/views/EarningsView.js';
+import { OverviewView } from '../src/ui/marketplace/views/OverviewView.js';
 import { MARKETPLACE_TABS } from '../src/ui/marketplace/tabs.js';
 import { flush, render, unmountAll, useFixtureNode } from './helpers/marketplace-render.js';
 
@@ -16,7 +18,9 @@ const PAGES = [
   { view: MarketplaceView, testId: 'mkt-marketplace', title: MARKETPLACE_TABS.browse.label },
   { view: PlansView, testId: 'mkt-plans', title: MARKETPLACE_TABS.plans.label },
   { view: AccessView, testId: 'mkt-access', title: MARKETPLACE_TABS.access.label },
-  { view: OperateView, testId: 'mkt-operate', title: MARKETPLACE_TABS.operate.label },
+  { view: ServicesView, testId: 'mkt-services', title: MARKETPLACE_TABS.services.label },
+  { view: EarningsView, testId: 'mkt-earnings', title: MARKETPLACE_TABS.earnings.label },
+  { view: OverviewView, testId: 'mkt-overview', title: MARKETPLACE_TABS.overview.label },
 ];
 
 function headings(c: HTMLElement) {

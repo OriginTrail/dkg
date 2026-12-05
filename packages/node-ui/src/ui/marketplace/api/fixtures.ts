@@ -189,6 +189,12 @@ export function fixtureWorld(nowMs = Date.now()) {
       keyId: keyId as string, units: units as number, ...amount('value', price * BigInt(units as number)), state: state as Call['state'],
     };
   });
+  // A call the seller refused, as a 10.1.3 node lists it: no receipt, kept at its request's most, with the seller's code.
+  calls.push({
+    callId: txHash(0x6f), at: now - 33 * 60, serviceId: I.qwen14b, seller: I.sellerB, keyId: KEY_B, units: 2_000,
+    ...amount('value', BigInt(offers[I.qwen14b].find((o) => o.seller === I.sellerB)!.pricePerUnit) * 2_000n), state: 'held', problem: 'UpstreamError',
+  });
+  calls.sort((a, b) => b.at - a.at);
   const activity: ActivityAnswer = { calls };
   const reconciliation = (e: number, final: boolean): ReconciliationAnswer => ({
     epoch: e, final, rows: [
@@ -229,7 +235,8 @@ export function fixtureWorld(nowMs = Date.now()) {
     wallets: [{ address: I.sellerWallet, eth: '42000000000000000', ethEther: '0.042' }],
     offerings: [offering(I.qwen14b, 'up', '0.6', '0.6', listings[I.qwen14b]), offering(I.qwen7b, 'up', '0.3', '0.32', listings[I.qwen7b]), offering(I.mistral24b, 'down', '3.3', '3.0', listings[I.mistral24b])],
     ledger: {
-      served: 412, sent: 380, landed: 360, refused: 2, missed: 0,
+      // By state, as the ledger counts them: each call once, where it is now (414 answered, 52 of them waiting to land).
+      served: 30, sent: 22, landed: 360, refused: 2, missed: 0,
       ...amount('heldValue', tracWei('0.0213')), ...amount('landedValue', tracWei('0.23')), ...amount('counted', tracWei('0.2')),
     },
     nextLandingAt: now + 20 * 60,

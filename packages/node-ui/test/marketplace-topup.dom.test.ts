@@ -18,7 +18,7 @@ describe('marketplace top-ups', () => {
   it('tops up a budget from the subscription\'s own source after the node\'s dry run', async () => {
     const writes = recordWrites('active');
     const c = await render(plans());
-    await waitForText(c, 'This budget is at its soft ceiling');
+    await waitForText(c, 'This model has used 95% of its budget');
     await click(byTestId(c, `mkt-topup-${FIXTURE_IDS.llama8b}`));
     expect(byTestId(c, 'mkt-topup')?.textContent).toContain('Top up llama-3.1-8b-instruct for epoch 664');
     await type(byTestId(c, 'mkt-topup-amount'), '50');
@@ -42,7 +42,7 @@ describe('marketplace top-ups', () => {
     it(`tops up a budget with its own cap to the wei (${cap} wei per token)`, async () => {
       const writes = editedNode('active', withCaps({ [FIXTURE_IDS.llama8b]: cap }));
       const c = await render(plans());
-      await waitForText(c, 'This budget is at its soft ceiling');
+      await waitForText(c, 'This model has used 95% of its budget');
       await click(byTestId(c, `mkt-topup-${FIXTURE_IDS.llama8b}`));
       const capInput = byTestId(c, 'mkt-topup-cap') as HTMLInputElement;
       expect(capInput.disabled).toBe(true);
@@ -106,7 +106,7 @@ describe('marketplace top-ups', () => {
     await reloadPage();
 
     c = await render(plans());
-    await waitForText(c, 'This budget is at its soft ceiling');
+    await waitForText(c, 'This model has used 95% of its budget');
     await click(byTestId(c, `mkt-topup-${FIXTURE_IDS.llama8b}`));
     await waitForText(c, 'The budget holds 0.5 TRAC: it does not show the top-up');
     expect(byTestId(c, 'mkt-topup-confirm')).toBeNull();
@@ -137,7 +137,7 @@ describe('marketplace top-ups', () => {
       const node = topUpNode();
       node.first.push('lose');
       let c = await render(plans());
-      await waitForText(c, 'This budget is at its soft ceiling');
+      await waitForText(c, 'This model has used 95% of its budget');
       await openForm(c);
       await flush(300);
       await waitForText(c, 'Costs');
@@ -273,12 +273,12 @@ describe('marketplace top-ups', () => {
     await waitForText(c, 'Costs 0.7 TRAC from the buyer wallet for epoch 664');
     expect(byTestId(c, `mkt-topup-waiting-${FIXTURE_IDS.llama8b}`)).toBeTruthy();
     expect(meter()?.getAttribute('data-state')).toBe('ceiling');
-    expect(meter()?.textContent).toContain('left of 0.5 TRAC');
+    expect(meter()?.textContent).toContain('Budget: 0.5 TRAC per epoch');
     const asked = node.requests.length;
     await node.land();
     // The answer reaches no form: the budget shows what it added, and offers no other top-up.
     await waitUntil(() => meter()?.getAttribute('data-state') === 'active', 'the budget to show the top-up');
-    expect(meter()?.textContent).toContain('left of 1 TRAC');
+    expect(meter()?.textContent).toContain('Budget: 1 TRAC per epoch');
     expect(byTestId(c, `mkt-topup-${FIXTURE_IDS.llama8b}`)).toBeNull();
     expect(byTestId(c, `mkt-topup-waiting-${FIXTURE_IDS.llama8b}`)).toBeNull();
     const reads = node.requests.slice(asked).filter((r) => r.method === 'GET').map((r) => r.url);
@@ -306,7 +306,7 @@ describe('marketplace top-ups', () => {
     await waitForText(c, 'mistral-small-24b-instruct topped up');
     // Before Done: the service leaves the add-on list, and its budget shows.
     await waitUntil(() => !byTestId(c, `mkt-addon-row-${FIXTURE_IDS.mistral24b}`), 'the service to leave the add-on list');
-    expect(byTestId(c, `mkt-meter-${FIXTURE_IDS.mistral24b}`)?.textContent).toContain('left of 1 TRAC');
+    expect(byTestId(c, `mkt-meter-${FIXTURE_IDS.mistral24b}`)?.textContent).toContain('Budget: 1 TRAC per epoch');
     expect(byTestId(c, 'mkt-topup-sent')).toBeTruthy();
     expect(node.landings).toBe(1);
   });

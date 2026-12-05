@@ -66,12 +66,13 @@ describe('marketplace Treasury', () => {
     recordNode();
     const c = await render(React.createElement(Treasury, { funding: fundingWith([owned, ownedWithoutGrant, other, otherWithGrant]), onChanged: () => undefined }));
     const buttons = (id: string) => [...row(c, id).querySelectorAll('button')].map((b) => b.getAttribute('data-copy'));
-    expect(buttons('7')).toEqual(['treasury.limits', 'treasury.remove', 'treasury.spending.off']);
-    expect(buttons('8')).toEqual(['treasury.add', 'treasury.spending.off']);
-    expect(buttons('9')).toEqual(['treasury.consent']);
-    expect(buttons('11')).toEqual([]);
-    expect(row(c, '7').textContent).toContain('owned by this node');
-    expect(row(c, '9').textContent).toContain('owned elsewhere');
+    // Every account has its own page under Publisher Conviction, whoever owns it.
+    expect(buttons('7')).toEqual(['treasury.limits', 'treasury.remove', 'treasury.spending.off', 'treasury.open.account']);
+    expect(buttons('8')).toEqual(['treasury.add', 'treasury.spending.off', 'treasury.open.account']);
+    expect(buttons('9')).toEqual(['treasury.consent', 'treasury.open.account']);
+    expect(buttons('11')).toEqual(['treasury.open.account']);
+    expect(row(c, '7').textContent).toContain("owned by this node's wallet");
+    expect(row(c, '9').textContent).toContain('owned by another wallet');
     expect(c.textContent).not.toContain(MISSING_COPY);
   });
 
