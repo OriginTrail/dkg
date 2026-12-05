@@ -1,36 +1,79 @@
 // One confirmation: every number on this card is the node's dry run of the
 // request it lists (its epoch, source, value, cost and discount), beside the
 // budgets and caps of that request, the buyer wallet that sends the funding
-// and its ETH for gas, and how the plan renews. The plan alone shows its
-// budgets and caps and how it renews. Cancel, or Confirm, which sends that
-// same request.
-import React from 'react';
+// and its ETH for gas, and how the plan renews. It names the pool, the amount
+// and the epoch it pays, and says nothing is refunded. A plan change starts
+// with the next epoch and pays nothing now, unless the user also adds it to
+// the running epoch, at the cost it names. Cancel, or Confirm, which sends
+// that same request.
+import React, { useState } from 'react';
 import { copy } from '../copy.generated.js';
-import type { CatalogAnswer, Funding } from '../api/types.js';
-import { fmtHex, fmtMicro, fmtTrac, modelName, usdOf } from '../amounts.js';
-import { ErrorCard, refusalKey, sellerName } from '../shared.js';
-import type { Confirming } from './model.js';
+import type { CatalogAnswer, Funding, ServiceRequest, Subscription } from '../api/types.js';
+import { fmtHex, fmtTrac, modelName, sumWei, usdOf } from '../amounts.js';
+import { ErrorCard, refusalKey, relAt, sellerName } from '../shared.js';
+import { StartChoiceField, type StartChoice } from '../parts/Confirm.js';
+import { priceText } from '../parts/price.js';
+import type { AddNow, Confirming } from './model.js';
+import { serviceName } from '../parts/names.js';
 
-export function ConfirmGate({ catalog, funding, confirming, busy, err, onConfirm, onCancel }: {
+/**
+ * What a plan change would add to the running epoch, were the user to choose so: each service the
+ * plan adds, at its value, and each budget it raises, by the rise. Lowered or dropped budgets
+ * change nothing now: what an epoch holds is not refunded.
+ */
+export function addNowOf(services: ServiceRequest[], current: Subscription | null): ServiceRequest[] {
+  if (!current) return [];
+  const out: ServiceRequest[] = [];
+  for (const s of services) {
+    const b = current.budgets.find((x) => x.serviceId.toLowerCase() === s.serviceId.toLowerCase());
+    const more = BigInt(s.value) - BigInt(b?.value ?? '0');
+    if (more > 0n) out.push({ ...s, value: more.toString(), ...(b ? { maxPricePerUnit: b.maxPricePerUnit } : {}) });
+  }
+  return out;
+}
+
+export function ConfirmGate({ catalog, funding, confirming, busy, err, onConfirm, onCancel, current = null, endsAt = null }: {
   catalog: CatalogAnswer;
   funding: Funding | null;
   /** What Confirm sends, as Continue fixed it: a funding with its dry run and the plan it saves, or the plan alone. */
   confirming: Confirming;
   busy: boolean;
   err: unknown;
-  onConfirm: () => void;
+  /** Confirm, with what it sends: a plan change carries what it adds now, when the user chose so. */
+  onConfirm: (confirming: Confirming) => void;
   onCancel: () => void;
+  /** The running epoch's subscription, which a plan change may also add to. */
+  current?: Subscription | null;
+  endsAt?: number | null;
 }): React.ReactElement {
-  const label = (id: string) => modelName(catalog.services.find((s) => s.serviceId === id)?.label ?? id);
+  const [start, setStart] = useState<StartChoice>(confirming.kind === 'plan' && confirming.addNow ? 'now' : 'next');
+  const service = (id: string) => catalog.services.find((s) => s.serviceId === id);
+  const label = (id: string) => serviceName(service(id), modelName(id));
+  const unitOf = (id: string) => (service(id)?.serviceClass === 'query' ? 'call' as const : 'token' as const);
   const { plan } = confirming;
   // A funding comes with the node's dry run of it; the plan alone has none.
   const preview = confirming.kind === 'fund' ? confirming.preview : null;
   const refusal = preview?.refusal ?? null;
   const source = preview?.source.kind === 'account' ? copy('source.account', { id: preview.source.accountId }) : copy('source.wallet');
+  const planSource = plan.source.kind === 'account' ? copy('source.account', { id: plan.source.accountId }) : copy('source.wallet');
+  // What a plan change could add now, at its value: an account's discount applies when the node sends it.
+  const now = confirming.kind === 'plan' ? addNowOf(plan.services, current) : [];
+  const nowCost = sumWei(now.map((s) => s.value));
+  const nowOffer = confirming.kind === 'plan' && current && now.length > 0
+    ? { cost: fmtTrac(nowCost), source: planSource, left: relAt(endsAt ?? current.endsAt).replace(/^in /, '') }
+    : null;
   const canConfirm = !busy && !refusal;
+  const confirm = () => {
+    if (confirming.kind === 'plan' && start === 'now' && current && now.length > 0) {
+      const addNow: AddNow = { epoch: current.epoch, services: now, cost: nowCost.toString() };
+      onConfirm({ ...confirming, addNow });
+      return;
+    }
+    onConfirm(confirming.kind === 'plan' ? { kind: 'plan', plan: confirming.plan, fromEpoch: confirming.fromEpoch } : confirming);
+  };
   return (
     <div className="ds-card mkt-card mkt-gate" data-testid="mkt-confirm-gate">
-      <h2 data-copy={preview ? 'gate.title' : 'gate.title.plan'}>{copy(preview ? 'gate.title' : 'gate.title.plan')}</h2>
+      <h2 data-copy={preview ? 'gate.title' : 'gate.title.plan'}>{preview ? copy('gate.title', { n: preview.epoch }) : copy('gate.title.plan', { n: confirming.fromEpoch })}</h2>
       {preview && (
         <div className="mkt-wallet" data-testid="mkt-gate-source">
           <strong data-copy="gate.epoch">{copy('gate.epoch', { n: preview.epoch, source })}</strong><br />
@@ -45,7 +88,7 @@ export function ConfirmGate({ catalog, funding, confirming, busy, err, onConfirm
             <tr key={s.serviceId}>
               <td data-copy="_data"><strong>{label(s.serviceId)}</strong></td>
               <td className="mkt-mono" data-copy="gate.line.value">{copy('gate.line.value', { trac: fmtTrac(s.value) })}</td>
-              <td className="mkt-muted" data-copy="gate.line.cap">{copy('gate.line.cap', { price: fmtMicro(s.maxPricePerUnit) })}</td>
+              <td className="mkt-muted" data-copy="gate.line.cap">{copy('gate.line.cap', { price: priceText(s.maxPricePerUnit, unitOf(s.serviceId)) })}</td>
               <td className="mkt-muted" data-copy={s.pinnedSeller !== undefined ? 'gate.line.pinned' : 'gate.line.any'}>
                 {s.pinnedSeller !== undefined ? copy('gate.line.pinned', { seller: sellerName(s.pinnedSeller) }) : copy('gate.line.any')}
               </td>
@@ -55,19 +98,25 @@ export function ConfirmGate({ catalog, funding, confirming, busy, err, onConfirm
       </table>
       </div>
       {preview && (
-        <div className="mkt-sec" data-testid="mkt-gate-total" data-copy="gate.total">
-          {copy('gate.total', { value: fmtTrac(preview.value), cost: fmtTrac(preview.cost), usd: usdOf(preview.cost, catalog.fx.tracUsd) ?? '' })}
-          {preview.discountBps > 0 && <span className="mkt-muted mkt-xs" data-copy="gate.discount"> · {copy('gate.discount', { pct: preview.discountBps / 100 })}</span>}
-        </div>
+        <>
+          <div className="mkt-sec" data-testid="mkt-gate-total" data-copy="gate.total">
+            {copy('gate.total', { value: fmtTrac(preview.value), cost: fmtTrac(preview.cost), usd: usdOf(preview.cost, catalog.fx.tracUsd) ?? '' })}
+            {preview.discountBps > 0 && <span className="mkt-muted mkt-xs" data-copy="gate.discount"> · {copy('gate.discount', { pct: preview.discountBps / 100 })}</span>}
+          </div>
+          <div className="mkt-sm" data-testid="mkt-gate-pool" data-copy="gate.pool">{copy('gate.pool', { cost: fmtTrac(preview.cost), n: preview.epoch, source })}</div>
+        </>
+      )}
+      {confirming.kind === 'plan' && current && (
+        <StartChoiceField value={nowOffer ? start : 'next'} onChange={setStart} running={current.epoch} next={confirming.fromEpoch} now={nowOffer} testId="mkt-gate-start" />
       )}
       {refusal && <div className="mkt-xs mkt-errline" data-copy={refusalKey(refusal.code)}>{copy(refusalKey(refusal.code))}</div>}
-      <div className="mkt-muted mkt-xs" data-copy={plan.renew ? 'gate.renew' : 'gate.renew.off'}>{plan.renew ? copy('gate.renew', { n: plan.renewUntilEpoch ?? '—' }) : copy('gate.renew.off')}</div>
+      <div className="mkt-muted mkt-xs" data-copy={plan.renew ? 'gate.renew' : 'gate.renew.off'}>{plan.renew ? copy('gate.renew', { n: plan.renewUntilEpoch ?? '—', from: confirming.fromEpoch }) : copy('gate.renew.off')}</div>
       <p className="mkt-muted mkt-xs" data-copy="gate.note">{copy('gate.note')}</p>
-      {err ? <ErrorCard err={err} onRetry={onConfirm} /> : null}
+      {err ? <ErrorCard err={err} onRetry={confirm} /> : null}
       <div className="mkt-fork mkt-gate-actions">
         <button type="button" className="ds-btn" data-copy="gate.cancel" data-testid="mkt-gate-cancel" onClick={onCancel} disabled={busy}>{copy('gate.cancel')}</button>
-        <button type="button" className="ds-btn ds-primary" data-testid="mkt-gate-confirm" data-copy={preview ? 'gate.confirm' : 'gate.confirm.plan'} onClick={onConfirm} disabled={!canConfirm}>
-          {busy ? copy('state.working') : copy(preview ? 'gate.confirm' : 'gate.confirm.plan')}
+        <button type="button" className="ds-btn ds-primary" data-testid="mkt-gate-confirm" data-copy={preview ? 'gate.confirm' : 'gate.confirm.plan'} onClick={confirm} disabled={!canConfirm}>
+          {busy ? copy('state.working') : preview ? copy('gate.confirm', { cost: fmtTrac(preview.cost) }) : start === 'now' && nowOffer ? copy('gate.confirm.plan.now', { cost: nowOffer.cost }) : copy('gate.confirm.plan')}
         </button>
       </div>
     </div>

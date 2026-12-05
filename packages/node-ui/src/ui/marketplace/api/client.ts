@@ -4,12 +4,15 @@
 // else. The gateway refuses a node or agent token, so this module never puts
 // one on a gateway call.
 import { authHeaders } from '../../http.js';
+import { onFixtureNode, onlyReads } from './fixture-mode.js';
+import { PENDING_FIELDS, matchPending, pendingFieldIn, type PendingFieldId } from './pending-routes.js';
 import type {
   AccountsAnswer, ActivityAnswer, BuyerLimits, CatalogAnswer, ChatCompletion, Consent, Contracts, FundedAnswer,
   Funding, FundingRequest, GatewayModels, GatewayRefusalBody, Key, KeyRequest, KeysAnswer, LandNowAnswer, MadeKey,
-  Offering, Plan, PlanRequest, Preview, ReconciliationAnswer, SellerStatus, ServiceDetail, ServiceRequest,
+  KeyAgent, NextPriceRequest, Offering, Plan, Preview, ReconciliationAnswer, SellerStatus, ServiceDetail, ServiceRequest,
   Storefront, SubscriptionsAnswer, TopUpAnswer, TopUpRequest, Tx,
 } from './types.js';
+import type { CallRunAnswer, CallRunRequest } from './pending-types.js';
 
 const MARKETPLACE_BASE = '/api/marketplace';
 export const GATEWAY_BASE = `${MARKETPLACE_BASE}/v1`;
@@ -30,7 +33,9 @@ export class MarketplaceError extends Error {
   /** The gateway's fields beside its error: the service, what is left, the fork, the seller's code. */
   readonly extra: GatewayExtra;
   readonly body: unknown;
-  constructor(init: { status: number; code: string; message: string; args?: string[]; retryable: boolean; retryAfter?: number | null; extra?: GatewayExtra; body?: unknown }) {
+  /** Refused by these pages before the request went out: nothing it asked for was done. */
+  readonly unsent: boolean;
+  constructor(init: { status: number; code: string; message: string; args?: string[]; retryable: boolean; retryAfter?: number | null; extra?: GatewayExtra; body?: unknown; unsent?: boolean }) {
     super(init.message);
     this.name = 'MarketplaceError';
     this.status = init.status;
@@ -40,6 +45,7 @@ export class MarketplaceError extends Error {
     this.retryAfter = init.retryAfter ?? null;
     this.extra = init.extra ?? {};
     this.body = init.body;
+    this.unsent = init.unsent ?? false;
   }
 }
 
@@ -117,7 +123,49 @@ async function answerOf<T>(res: Response, { nodeRoute = false }: { nodeRoute?: b
   return body as T;
 }
 
+/** The code of a write to a route the node does not have yet, refused before it is sent. */
+export const NEEDS_NEWER_NODE = 'NeedsNewerNode';
+
+/** Whether the node takes a field still on the pending list (pending-routes.ts): only the fixture node does. */
+export function nodeTakes(field: PendingFieldId): boolean {
+  return !(field in PENDING_FIELDS) || onFixtureNode();
+}
+
+const needsNewer = (what: string): MarketplaceError =>
+  new MarketplaceError({ status: 0, code: NEEDS_NEWER_NODE, message: `${what} needs a newer node`, retryable: false, unsent: true });
+
+/** Away from the fixture node, a request that sets a field the node does not take yet: refused, since the node would ignore it. */
+function fieldNotTaken(method: string, route: string, body: unknown): MarketplaceError | null {
+  if (onFixtureNode()) return null;
+  const field = pendingFieldIn(method, route, body);
+  return field ? needsNewer(`${method} ${route} with ${PENDING_FIELDS[field].field}`) : null;
+}
+
+/**
+ * A request these pages do not send. `PUT /plan`, never: a node that takes it can pay for the running epoch, and the
+ * pages save a plan from the next epoch through `POST /plan/changes`. And, away from the fixture node, a write to a
+ * route the node does not have yet, or one that sets a field it does not take yet (pending-routes.ts), until the PR
+ * that adds it takes it off that list. Reads, dry runs and the writes to the routes the node has are sent.
+ */
+function notSent(method: string, path: string, body: unknown): MarketplaceError | null {
+  const route = path.split('?')[0] ?? path;
+  if (method === 'PUT' && route === '/plan') {
+    return new MarketplaceError({ status: 0, code: 'PlanStartsInRunningEpoch', message: 'PUT /plan is never sent: a plan is saved from the next epoch', retryable: false, unsent: true });
+  }
+  const field = fieldNotTaken(method, route, body);
+  if (field) return field;
+  if (onlyReads(method, path) || onFixtureNode() || !matchPending(method, route)) return null;
+  return needsNewer(`${method} ${route}`);
+}
+
+/** One request to the node's marketplace routes, with this page's token. The pending client (pending-client.ts) sends through it too. */
+export async function nodeCall<T>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, body?: unknown): Promise<T> {
+  return call<T>(method, path, body);
+}
+
 async function call<T>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, body?: unknown): Promise<T> {
+  const refused = notSent(method, path, body);
+  if (refused) throw refused;
   const headers: Record<string, string> = { ...authHeaders() };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   let res: Response;
@@ -158,7 +206,6 @@ export const marketplaceApi = {
       throw err;
     }
   },
-  savePlan: (plan: PlanRequest) => call<Plan>('PUT', '/plan', plan),
   funding: () => call<Funding>('GET', '/funding'),
   accounts: () => call<AccountsAnswer>('GET', '/accounts'),
   contracts: () => call<Contracts>('GET', '/accounts/contracts'),
@@ -175,19 +222,45 @@ export const marketplaceApi = {
   revokeKey: (keyId: string) => call<Key>('POST', `/keys/${encodeURIComponent(keyId)}/revoke`, {}),
   sellerStatus: () => call<SellerStatus>('GET', '/seller'),
   landNow: () => call<LandNowAnswer>('POST', '/seller/land', {}),
-  setNextPrice: (serviceId: string, price: string) => call<Offering>('PUT', `/seller/offerings/${serviceId}/price`, { price }),
+  /** The next epoch's price; `standing` keeps it for every epoch after that too. A node that predates it ignores `standing`. */
+  setNextPrice: (serviceId: string, request: NextPriceRequest) => call<Offering>('PUT', `/seller/offerings/${serviceId}/price`, request),
 };
 
-export interface ChatRequest { model: string; messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>; max_tokens?: number }
+/** A local agent integration as `GET /api/local-agent-integrations` lists it: the fields read here. */
+interface LocalIntegration { id: string; name: string; enabled?: boolean }
 
-async function gatewayCall<T>(method: 'GET' | 'POST', path: string, secret: string, body?: unknown): Promise<T> {
+/** The integration of the node's own local model chat, which calls no gateway, so takes no key. */
+const OWN_CHAT = 'local-llm';
+
+/** The agents a key can be made for: the node's local agent integrations that are set up, but its own local model chat. */
+export async function localAgents(): Promise<KeyAgent[]> {
+  let res: Response;
+  try {
+    res = await fetch('/api/local-agent-integrations', { headers: { ...authHeaders() } });
+  } catch (err) {
+    throw offline(err);
+  }
+  const body = await answerOf<{ integrations?: LocalIntegration[] }>(res);
+  return (body.integrations ?? []).filter((i) => i.enabled === true && i.id !== OWN_CHAT).map((i) => ({ id: i.id, name: i.name }));
+}
+
+export interface ChatRequest {
+  model: string; messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>; max_tokens?: number;
+  /** Not taken by the gateway yet (PENDING_FIELDS): the seller to send this call to, in place of the one the node's router would pick. */
+  marketplace?: { seller?: number };
+}
+
+async function gatewayCall<T>(method: 'GET' | 'POST', path: string, secret: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   // Only an access key goes to the gateway: never the node's token, which it would refuse.
-  if (!ACCESS_KEY_RE.test(secret)) throw new MarketplaceError({ status: 0, code: 'missing_key', message: 'an access key is needed', retryable: false });
+  if (!ACCESS_KEY_RE.test(secret)) throw new MarketplaceError({ status: 0, code: 'missing_key', message: 'an access key is needed', retryable: false, unsent: true });
+  // The gateway's calls go to any node, but not with a field it would ignore, such as the seller to call.
+  const refused = fieldNotTaken(method, `/v1${path}`, body);
+  if (refused) throw refused;
   const headers: Record<string, string> = { Authorization: `Bearer ${secret}` };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   let res: Response;
   try {
-    res = await fetch(`${GATEWAY_BASE}${path}`, { method, headers, credentials: 'omit', ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+    res = await fetch(`${GATEWAY_BASE}${path}`, { method, headers, credentials: 'omit', ...(signal ? { signal } : {}), ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
   } catch (err) {
     throw offline(err);
   }
@@ -197,5 +270,7 @@ async function gatewayCall<T>(method: 'GET' | 'POST', path: string, secret: stri
 /** The gateway, OpenAI-compatible: the services this epoch's subscription funds, and a chat call. */
 export const marketplaceGateway = {
   models: (secret: string) => gatewayCall<GatewayModels>('GET', '/models', secret),
-  chat: (secret: string, request: ChatRequest) => gatewayCall<ChatCompletion>('POST', '/chat/completions', secret, request),
+  chat: (secret: string, request: ChatRequest, signal?: AbortSignal) => gatewayCall<ChatCompletion>('POST', '/chat/completions', secret, request, signal),
+  /** A paid call to a call service (a saved query or a program): not in testnet-canary's gateway yet (pending-routes.ts). */
+  runCall: (secret: string, request: CallRunRequest, signal?: AbortSignal) => gatewayCall<CallRunAnswer>('POST', '/calls/run', secret, request, signal),
 };
