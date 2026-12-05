@@ -9,7 +9,7 @@ import { describe, expect, it } from 'vitest';
 import { ChainEventPoller, type OnCollectionUpdated } from '../src/chain-event-poller.js';
 import { makeChain, makeHandler } from './helpers/chain-event-lane-fixture.js';
 
-const CADENCE_MS = 12_000;
+const CADENCE_MS = 60_000;
 
 function update(blockNumber: number, blockHash = `0xblock${blockNumber}`): ChainEvent {
   return {
@@ -185,7 +185,7 @@ describe('ChainEventPoller collection updates across an expired scan lease', () 
     });
 
     await poll();
-    now = CADENCE_MS;
+    now = 59_999;
     await poll();
     expect(filters).toHaveLength(1);
     expect(seen).toEqual([]);
