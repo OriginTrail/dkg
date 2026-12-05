@@ -11,6 +11,7 @@ import { CONTROLLER_POLICY_FILES, validateTrustedControllerPins } from '../../ci
 import { fetchPinnedController } from '../../ci/fetch-trusted-controller.mjs';
 import { EXPECTED_NODE26_ASSERTIONS, REPO_ROOT, TRUSTED_CI_CONTROLLER_SHA, change, gateNeeds, node26Evidence, pullRequestPlan, succeeded } from './ci-plan-fixtures.mjs';
 import { workspaceClosure } from './ci-execution-graph.mjs';
+import { packageImports } from './load-graph.mjs';
 
 const read = (file) => fs.readFileSync(path.join(REPO_ROOT, file), 'utf8');
 const workflow = parse(read('.github/workflows/ci.yml'));
@@ -70,7 +71,7 @@ test('the Node 26 runner builds every workspace package the lane loads, since th
     'packages/chain/vitest.node26.config.ts',
     'packages/chain/test/helpers/local-tls.ts',
     'packages/chain/test/helpers/chain-rpc-fetch-child.mjs',
-  ].flatMap((file) => [...read(file).matchAll(/from ['"](@origintrail-official\/[^'"/]+)/g)].map((match) => match[1]));
+  ].flatMap((file) => packageImports(read(file)));
   const built = NODE26_WORKSPACE_BUILDS.map((workspace) => JSON.parse(read(`${workspace}/package.json`)).name);
   assert.deepEqual([...new Set(loaded)].sort(), [...built].sort());
 });

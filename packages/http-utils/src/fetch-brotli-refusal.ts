@@ -282,21 +282,25 @@ class ModernBrotliRefusingHandler {
  * Accept-Encoding without `br`, and a Brotli-encoded response failed with a
  * BrotliResponseRefusedError before anything decodes it.
  */
-export function refuseBrotliResponses(dispatch: DispatchFunction): DispatchFunction {
-  return (options, handler) => {
+export function refuseBrotliResponses<D extends (options: never, handler: never) => boolean>(dispatch: D): D {
+  // Adapt only inside the transport boundary. Callers keep the dispatch
+  // options and handler types of their own undici version.
+  const next = dispatch as unknown as DispatchFunction;
+  const refusing: DispatchFunction = (options, handler) => {
     if (typeof options !== 'object' || options === null || typeof handler !== 'object' || handler === null) {
-      return dispatch(options, handler);
+      return next(options, handler);
     }
     const host = originHost(options.origin);
     const refusing = typeof (handler as ModernHandler).onRequestStart === 'function'
       ? new ModernBrotliRefusingHandler(handler as ModernHandler, host)
       : new LegacyBrotliRefusingHandler(handler as LegacyHandler, host);
-    return dispatch(withoutBrotliAcceptEncoding(options), refusing);
+    return next(withoutBrotliAcceptEncoding(options), refusing);
   };
+  return refusing as unknown as D;
 }
 
 /** The Brotli-refusing view of each dispatcher seen so far, so its connections are reused. */
-const refusingViews = new WeakMap<object, ComposableDispatcher>();
+const refusingViews = new WeakMap<object, object>();
 const refusingDispatchers = new WeakSet<object>();
 
 export function isBrotliRefusing(dispatcher: unknown): boolean {
@@ -308,7 +312,9 @@ export function isBrotliRefusing(dispatcher: unknown): boolean {
  * proxy and TLS settings: the same view for the same dispatcher, and a
  * dispatcher that already refuses Brotli as it is.
  */
-export function withBrotliRefusal(dispatcher: ComposableDispatcher): ComposableDispatcher {
+export function withBrotliRefusal<T extends {
+  compose(interceptor: typeof refuseBrotliResponses): object;
+}>(dispatcher: T): T {
   if (refusingDispatchers.has(dispatcher)) return dispatcher;
   let refusing = refusingViews.get(dispatcher);
   if (!refusing) {
@@ -316,7 +322,9 @@ export function withBrotliRefusal(dispatcher: ComposableDispatcher): ComposableD
     refusingViews.set(dispatcher, refusing);
     refusingDispatchers.add(refusing);
   }
-  return refusing;
+  // compose preserves the dispatcher's lifecycle and protocol surface; the
+  // cached view belongs to this exact dispatcher, never a different subtype.
+  return refusing as T;
 }
 
 export function isComposableDispatcher(dispatcher: unknown): dispatcher is ComposableDispatcher {
