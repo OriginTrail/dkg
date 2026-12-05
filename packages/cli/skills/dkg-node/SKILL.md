@@ -226,6 +226,10 @@ Drop to HTTP when the operation isn't in the table — participant self-service 
 | `dkg_send_message` | `POST /api/chat` | Send a direct message (best-effort P2P). Body: `{ to: "<peerId>", text: "...", contextGraphId? }` (`peerId`/`message` are accepted as aliases for `to`/`text`) |
 | `dkg_read_messages` | `GET /api/messages` | Read inbound messages |
 | `dkg_invoke_skill` | `POST /api/invoke-skill` | Call another agent's skill (best-effort P2P) |
+| `dkg_marketplace_services` | `GET /api/marketplace/agent/services` | Find marketplace services to buy: model, class, price per token, sellers, and what this node's plan and subscriptions hold of each |
+| `dkg_marketplace_buy` | `POST /api/marketplace/agent/purchases/preview` + `POST /api/marketplace/agent/purchases` | Buy a service for this node for one epoch, the next unless the user asked for the running one: a quote first, which pays nothing and whose notice the user must see (the money goes to that epoch's service pool and is not refunded), then, only with the user's yes, the purchase of that quote, paid once. Off until the node operator turns it on with a per-epoch cap (`marketplace.agents`); never changes the plan |
+| `dkg_marketplace_call` | `POST /api/marketplace/agent/chat` | Call a model service through the node, charged to the access key the node operator named; the agent never holds a key |
+| `dkg_marketplace_budget` | `GET /api/marketplace/agent` | What each budget of the running and the next epoch used and has left, what agents may still spend, and the calls' key |
 
 P2P tools fail gracefully when the peer is offline. **Publishing to Verifiable Memory has exactly one
 agent tool:** `dkg_knowledge_asset_publish` (`/vm/publish`) — it publishes one sealed assertion by name, takes
