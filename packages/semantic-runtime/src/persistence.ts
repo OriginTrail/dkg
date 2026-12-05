@@ -47,11 +47,13 @@ export class SemanticRuntimeStore {
       const row = this.db.prepare('SELECT revision FROM program_configuration WHERE kind=? AND context_graph_id=? AND operation_iri=?')
         .get(record.kind, record.contextGraphId, record.operationIri) as { revision: bigint } | undefined;
       if (Number(row?.revision ?? 0) !== expectedRevision) throw new Error('PROGRAM_CONFIGURATION_CONFLICT');
-      // Independent context-graph owners have independent configuration quotas.
-      // Disabled grants/tombstones still occupy their graph's durable CAS slot.
-      const count = this.db.prepare('SELECT COUNT(*) AS n FROM program_configuration WHERE kind=? AND context_graph_id=?')
-        .get(record.kind, record.contextGraphId) as { n: bigint };
-      if (!row && count.n >= 256n) throw new Error('PROGRAM_CONFIGURATION_LIMIT');
+      // Route tombstones retain their existing quota. Durable approvals have no
+      // count quota; revocations still retain their revision/CAS slot.
+      if (record.kind === 'route' && !row) {
+        const count = this.db.prepare('SELECT COUNT(*) AS n FROM program_configuration WHERE kind=? AND context_graph_id=?')
+          .get(record.kind, record.contextGraphId) as { n: bigint };
+        if (count.n >= 256n) throw new Error('PROGRAM_CONFIGURATION_LIMIT');
+      }
       const revision = expectedRevision + 1;
       this.db.prepare(`INSERT INTO program_configuration(kind, context_graph_id, operation_iri, revision, payload, updated_by, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(kind, context_graph_id, operation_iri) DO UPDATE SET

@@ -161,6 +161,30 @@ describe('Program client', () => {
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 
+  it('signs page filters and follows the returned cursor to distinct terminal results', async () => {
+    const first = { ...entry, binding: {}, bindingDigest: 'a'.repeat(64) };
+    const second = { ...first, operationIri: 'urn:example:second-operation' };
+    let requests = 0;
+    const fetch = vi.fn<typeof globalThis.fetch>(async (url, init) => {
+      const u = new URL(String(url)); verifyHttp(u, init!);
+      expect(u.searchParams.get('contextGraphId')).toBe(operation.graphId);
+      expect(u.searchParams.get('page')).toBe('true');
+      expect(u.searchParams.get('limit')).toBe('50');
+      expect(u.searchParams.get('search')).toBe('urn:example:');
+      expect(u.searchParams.getAll('excludeProgramPrefix')).toEqual(['urn:internal:']);
+      expect(u.searchParams.get('cursor')).toBe(requests++ === 0 ? null : 'next');
+      return json(requests === 1 ? { items: [first], nextCursor: 'next' } : { items: [second], nextCursor: null });
+    });
+    const c = client(fetch);
+    const filters = { graphId: operation.graphId, limit: 50, search: 'urn:example:', excludeProgramPrefixes: ['urn:internal:'] };
+    const page = await c.programs.listApprovalsPage(filters);
+    expect(page.items).toEqual([first]); expect(page.nextCursor).toBe('next');
+    const last = await c.programs.listApprovalsPage({ ...filters, cursor: page.nextCursor! });
+    expect(last.items).toEqual([second]); expect(last.nextCursor).toBeNull();
+    await expect(c.programs.listApprovalsPage({ graphId: operation.graphId, limit: 257 })).rejects.toThrow('Page size');
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
   it('signs exact encoded GET paths and sends explicit revisions for updates/revocations', async () => {
     const calls: Array<{ method: string; path: string; body: any }> = [];
     const fetch = vi.fn<typeof globalThis.fetch>(async (url, init) => {

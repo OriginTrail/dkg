@@ -322,6 +322,8 @@ const BLAZEGRAPH_ARM64_PATTERNS = [
 // scripts/lib/__tests__/ci-delta-routing.test.mjs derives that set from the
 // suite's imports and fails when a file it loads is missing here.
 const IDENTITY_WALLET_EVM_PATTERNS = [
+  // Saving CLI config preserves file defaults through the managed Program catalog.
+  /^packages\/cli\/src\/semantic-runtime-(?:configuration|n8n-contract|program-bindings|program-page|query-pins|sparql-adapter)\.ts$/,
   /^packages\/node-ui\/src\/rdf-literal\.ts$/,
   /^packages\/node-ui\/src\/ui\/web3\//,
   /^packages\/node-ui\/src\/ui\/pages\/identity-wallets\//,

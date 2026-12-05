@@ -22,6 +22,20 @@ import { cleanupRuntimeFixtures, ownerWallet, owner, executor, foreignExecutor, 
 
 afterEach(cleanupRuntimeFixtures);
 
+it('pages approvals only for the authenticated graph manager and keeps exact/legacy reads compatible', async () => {
+  const f = await fixture(); await f.activate();
+  const path = '/api/programs/bindings?contextGraphId=' + encodeURIComponent(graph);
+  const page = await request(f.target, 'owner', 'GET', path + '&page=true&limit=50');
+  expect(page.status).toBe(200);
+  expect(page.body.items).toHaveLength(1);
+  expect(page.body.nextCursor).toBeNull();
+  expect((await request(f.target, 'member', 'GET', path + '&page=true')).status).toBe(403);
+  expect((await request(f.target, 'owner', 'GET', path + '&page=true&limit=257')).status).toBe(400);
+  expect((await request(f.target, 'owner', 'GET', path + '&page=true&cursor=invalid')).status).toBe(400);
+  expect(Array.isArray((await request(f.target, 'owner', 'GET', path)).body)).toBe(true);
+  expect((await request(f.target, 'owner', 'GET', inspect)).body.bindingDigest).toBe(page.body.items[0].bindingDigest);
+});
+
 type ReceiptLayer = 'wm' | 'swm' | 'vm';
 const receiptStages = (layer: ReceiptLayer) => ['create', 'write', 'finalize',
   ...(layer === 'wm' ? [] : ['promote']), ...(layer === 'vm' ? ['publish'] : [])];
