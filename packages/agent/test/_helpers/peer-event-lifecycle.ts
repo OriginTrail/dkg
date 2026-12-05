@@ -1,4 +1,6 @@
 import { vi } from 'vitest';
+import { TypedEventEmitter } from 'main-event';
+import { multiaddr } from '@multiformats/multiaddr';
 import { peerIdFromString } from '@libp2p/peer-id';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { PROTOCOL_SYNC, type OperationContext } from '@origintrail-official/dkg-core';
@@ -26,35 +28,49 @@ interface PeerEventState {
   log: { warn(ctx: OperationContext, message: string): void };
 }
 
-/**
- * The `connection:open` listeners the agent adds once its libp2p node first
- * runs. The `node.start` spy removes itself on that start, so a test can still
- * spy on `node.start` for a restart of its own.
- */
-function captureAgentConnectionOpenListeners(agent: DKGAgent) {
-  const captured = { transport: undefined as unknown, listeners: [] as Array<(event: CustomEvent) => void> };
-  const startNode = agent.node.start.bind(agent.node);
-  const start = vi.spyOn(agent.node, 'start').mockImplementation(async () => {
-    start.mockRestore();
-    await startNode();
-    const transport = agent.node.libp2p;
-    const addEventListener = transport.addEventListener.bind(transport);
-    vi.spyOn(transport, 'addEventListener').mockImplementation((type, listener, options) => {
-      if (type === 'connection:open' && typeof listener === 'function') {
-        captured.listeners.push(listener as (event: CustomEvent) => void);
-      }
-      addEventListener(type, listener, options);
-    });
-    captured.transport = transport;
+type FixtureConnection = ReturnType<DKGAgent['node']['libp2p']['getConnections']>[number];
+type ConnectionOptions = Partial<Pick<FixtureConnection, 'id' | 'limits' | 'status' | 'remotePeer' | 'remoteAddr' | 'direction'>>;
+
+/** libp2p forwards component events to public listeners; public dispatch alone bypasses the manager. */
+function connectionEvents(transport: DKGAgent['node']['libp2p']) {
+  return (transport as unknown as {
+    components: { events: Pick<DKGAgent['node']['libp2p'], 'dispatchEvent'> };
+  }).components.events;
+}
+
+/** A real EventTarget with the teardown and stream surface libp2p's manager consumes. */
+function createFixtureConnection(
+  transport: DKGAgent['node']['libp2p'], peer: FixtureConnection['remotePeer'],
+  id: string, options: ConnectionOptions,
+): FixtureConnection {
+  const events = new TypedEventEmitter<{
+    close: Event & { local?: boolean; error?: Error };
+    remoteCloseWrite: Event;
+    idle: Event;
+  }>();
+  const finish = (error?: Error): void => {
+    connection.status = 'closed';
+    connection.timeline.close = Date.now();
+    events.dispatchEvent(Object.assign(new Event('close'), { local: true, error }));
+    connectionEvents(transport).dispatchEvent(new CustomEvent('connection:close', { detail: connection }));
+  };
+  const connection: FixtureConnection = Object.assign(events, {
+    id, remotePeer: peer, remoteAddr: multiaddr('/ip4/127.0.0.1/tcp/1234'),
+    direction: 'inbound' as const, status: 'open' as const,
+    timeline: { open: Date.now() }, streams: [], direct: options.limits === undefined,
+    log: transport.logger.forComponent('test:peer-event-connection'),
+    newStream: vi.fn(async (): Promise<never> => { throw new Error('fixture has no remote protocol service'); }),
+    close: vi.fn(async (): Promise<void> => finish()),
+    abort: vi.fn((error: Error): void => finish(error)),
+    ...options,
   });
-  return captured;
+  return connection;
 }
 
 export async function createPeerEventFixture() {
   const agent = await DKGAgent.create({
     name: 'PeerEventLifecycle', listenHost: '127.0.0.1', chainAdapter: new MockChainAdapter(),
   });
-  const connectionOpen = captureAgentConnectionOpenListeners(agent);
   await agent.start();
   const state = agent as unknown as PeerEventState;
   const transport = agent.node.libp2p;
@@ -63,8 +79,11 @@ export async function createPeerEventFixture() {
   // peer:update events in this fixture come from a live connection.
   vi.spyOn(transport, 'getPeers').mockReturnValue([peer]);
   const session = new PeerSyncSessionTestDriver(() => state.peerSyncSession);
+  let nextConnectionId = 0;
+  const connection = (options: ConnectionOptions = {}) =>
+    createFixtureConnection(agent.node.libp2p, peer, `fixture-${++nextConnectionId}`, options);
   return {
-    agent, peer, peerId,
+    agent, peer, peerId, connection,
     get state() {
       return {
         session,
@@ -76,22 +95,10 @@ export async function createPeerEventFixture() {
     dispatchUpdate(protocols: readonly string[] = [PROTOCOL_SYNC]) {
       transport.dispatchEvent(new CustomEvent('peer:update', { detail: { peer: { id: peer, protocols } } }));
     },
-    dispatchOpen() {
-      transport.dispatchEvent(new CustomEvent('connection:open', {
-        detail: { remotePeer: peer, direction: 'inbound' },
-      }));
-    },
-    /**
-     * Hand an open connection to the agent's own `connection:open` listeners
-     * only. Dispatched on the running node, it would also reach libp2p's
-     * connection manager, which keeps an open connection and closes it at stop.
-     */
-    openConnection(connection: object) {
-      if (transport !== connectionOpen.transport || agent.node.libp2p !== transport) {
-        throw new Error('openConnection serves the first node lifetime of the fixture only');
-      }
-      const event = new CustomEvent('connection:open', { detail: connection });
-      for (const listener of connectionOpen.listeners) listener(event);
+    /** Dispatch through the current node lifetime, including its connection manager. */
+    openConnection(opened: FixtureConnection = connection()) {
+      connectionEvents(agent.node.libp2p).dispatchEvent(new CustomEvent('connection:open', { detail: opened }));
+      return opened;
     },
     dispatchClose() {
       transport.dispatchEvent(new CustomEvent('connection:close', {
