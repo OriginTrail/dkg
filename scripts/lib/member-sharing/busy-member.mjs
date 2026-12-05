@@ -179,7 +179,7 @@ async function busyAttempt(ctx, pub, big, { attempt, attempts }) {
       // A receipt counts only when the trace shows the transfer still holding the slot at or after it.
       if (verdict.late.includes(i)) {
         report.fail(6, `${describe(pair.record)} at ${member2.label}: held ${seconds(receipts[i] - pair.from)} s after the share, after the last trace line that shows the large transfer holding the slot (${busy.reason ?? 'no trace'}): not exercised`);
-      } else report.reportPair(pair, { boundMs, definitionSeen: io.definitionSeen(pair.record.author, pair.record.graph) });
+      } else report.reportPair(pair, { boundMs });
     }
   };
   // Another attempt can prove a write that arrived after the transfer gave up the slot; it cannot change a write

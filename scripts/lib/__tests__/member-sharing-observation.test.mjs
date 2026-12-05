@@ -82,40 +82,30 @@ const writesApi = accepts => async (node, method, path, body) => {
   throw new Error(`unexpected ${method} ${path}`);
 };
 
-test('the observation layer keeps each member\'s history with the definition; a refused write fails whatever that history', async () => {
-  // Neither member is seen holding the definition while its subscription is observed. Member 1 then obtains it:
-  // the node accepts its root write. It loses it again before its sub-graph write, which is refused as a write to
-  // an unknown graph. Member 2 never obtains it: both of its writes are refused. Member 3's subscription was never
-  // observed, and its write is refused.
+test('refused writes retain the same report without another listing read', async () => {
   const owner = { number: 7, role: 'owner', label: 'node7 (owner)', member: false };
-  const member1 = { number: 8, role: 'member1', label: 'node8 (member1)', member: true };
-  const member2 = { number: 9, role: 'member2', label: 'node9 (member2)', member: true };
-  const member3 = { number: 10, role: 'member3', label: 'node10 (member3)', member: true };
+  const member = { number: 8, role: 'member1', label: 'node8 (member1)', member: true };
   const graph = { key: 'registered', id: 'g', resolved: 'g', registered: true, private: false };
-  const accepts = (node, sub) => node.number === 8 && sub === null;
-  const io = createObservation({ api: writesApi(accepts) }, { boundMs: 60_000, definitionMs: 20, syncedMs: 20, stamp: 'S', predicate: LABEL });
-  for (const member of [member1, member2]) {
-    const observed = await io.observeSubscription(member, graph, Date.now()).done;
-    assert.equal(observed.definedAt, null);
-    assert.equal(io.definitionSeen(member, graph), false);
-  }
-  assert.equal(io.definitionSeen(member3, graph), undefined);
-  const records = [];
-  for (const [author, sub] of [[member1, null], [member1, 's'], [member2, null], [member2, 's'], [member3, null]]) {
-    records.push(await io.write(author, graph, sub, `${author.role} live ${sub ? 'sub-graph' : 'root'}`));
-  }
-  assert.equal(io.definitionSeen(member1, graph), true);
-  assert.equal(io.definitionSeen(member2, graph), false);
-  // The report judges each write on a snapshot of its author's history taken when it judges it.
+  const calls = [];
+  const api = writesApi((_node, sub) => sub === null);
+  const io = createObservation({ api: (...args) => { calls.push(args); return api(...args); } },
+    { boundMs: 60_000, definitionMs: 20, syncedMs: 20, stamp: 'S', predicate: LABEL });
+  // Subscription deadlines still use the listing, independently of writes.
+  const observed = await io.observeSubscription(member, graph, Date.now()).done;
+  assert.equal(observed.definedAt, null);
+  assert.equal(observed.done, true);
+  const listingsBeforeWrites = calls.filter(([, , path]) => path === '/api/context-graph/list').length;
+  assert.ok(listingsBeforeWrites > 0);
+  const accepted = await io.write(member, graph, null, 'member1 live root');
+  const refused = await io.write(member, graph, 's', 'member1 live sub-graph');
+  assert.equal(calls.filter(([, , path]) => path === '/api/context-graph/list').length, listingsBeforeWrites);
+  assert.equal(refused.errorCode, 'CONTEXT_GRAPH_NOT_FOUND');
   const lines = [];
   const report = createReport({ 7: 'registered' }, { print: line => lines.push(line) });
-  for (const record of records) {
+  for (const record of [accepted, refused]) {
     report.reportPair({ caseId: 7, record, node: owner, from: 0, progress: { view: 1_000, partitions: 1_000 }, last: {} },
-      { boundMs: 60_000, definitionSeen: io.definitionSeen(record.author, record.graph) });
+      { boundMs: 60_000 });
   }
-  const verdict = text => lines.find(line => line.includes(text))?.match(/^ {2}\[(\w+)\]/)?.[1];
-  assert.equal(verdict('"member1 live root (1)"'), 'PASS', lines.join('\n'));
-  for (const write of ['"member1 live sub-graph (2)"', '"member2 live root (3)"', '"member2 live sub-graph (4)"', '"member3 live root (5)"']) {
-    assert.equal(verdict(write), 'FAIL', lines.join('\n'));
-  }
+  assert.ok(lines.includes('  [PASS] case 7: "member1 live root (1)" by node8 (member1) in registered root at node7 (owner): held 1 s after the share'), lines.join('\n'));
+  assert.ok(lines.includes(`  [FAIL] case 7: "member1 live sub-graph (2)" by node8 (member1) in registered/s at node7 (owner): not written, ${refused.error}`), lines.join('\n'));
 });
