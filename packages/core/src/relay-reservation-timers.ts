@@ -72,11 +72,11 @@ export interface RelayReservationTimerRepairOptions {
 }
 
 const repairedStores = new WeakSet<object>();
-const repairedSignals = new WeakSet<AbortSignal>();
 
 /**
- * Install the reservation timer repair on a running relay server
- * (`libp2p.services.relay`). Safe to call more than once.
+ * Install on a newly constructed relay server before it starts. An occupied
+ * store cannot be repaired safely because circuits may already hold its signals.
+ * Safe to call more than once on a repaired store.
  */
 export function repairRelayReservationTimers(
   relayService: unknown,
@@ -97,24 +97,14 @@ export function repairRelayReservationTimers(
     return 'unavailable';
   }
   if (repairedStores.has(store)) return 'repaired';
+  const ttlMs = store.reservationTtl;
+  let occupied = false;
+  store.reservations.forEach(() => { occupied = true; });
+  if (occupied || typeof ttlMs !== 'number' || !Number.isFinite(ttlMs) || ttlMs <= 0) {
+    warn('Relay reservation timers: repair requires an empty store with a valid reservation lifetime before startup');
+    return 'unavailable';
+  }
   repairedStores.add(store);
-
-  const ttlMs = typeof store.reservationTtl === 'number' && store.reservationTtl > 0
-    ? store.reservationTtl
-    : undefined;
-  const adopt = (peer: unknown, reservation: ServerReservationLike): void => {
-    const remainingMs = (reservation.expiry?.getTime() ?? 0) - Date.now();
-    const lifetimeMs = remainingMs > 0 ? remainingMs : ttlMs;
-    if (lifetimeMs === undefined) return;
-    // A signal that was never reset still detaches its only timer on clear().
-    reservation.signal.clear?.();
-    reservation.signal = createReservationSignal(lifetimeMs, () => {
-      if (store.reservations.get(peer) === reservation) store.reservations.delete(peer);
-    });
-  };
-  store.reservations.forEach((reservation, peer) => {
-    if (!repairedSignals.has(reservation.signal)) adopt(peer, reservation);
-  });
 
   const reserve = store.reserve.bind(store);
   const removeReservation = store.removeReservation.bind(store);
@@ -123,8 +113,12 @@ export function repairRelayReservationTimers(
     const before = store.reservations.get(peer);
     const result = reserve(peer, ...rest);
     const after = store.reservations.get(peer);
-    if (after !== undefined && (after !== before || !repairedSignals.has(after.signal))) {
-      adopt(peer, after);
+    if (after !== undefined && after !== before) {
+      // The original signal is new: clear its only timer before anyone can retain it.
+      after.signal.clear?.();
+      after.signal = createReservationSignal(ttlMs, () => {
+        if (store.reservations.get(peer) === after) store.reservations.delete(peer);
+      });
     } else if (after !== undefined && typeof result?.expire === 'number') {
       // The reply carries the refreshed expiry (seconds); the store keeps the old one.
       after.expiry = new Date(result.expire * 1000);
@@ -170,7 +164,6 @@ export function createReservationSignal(ms: number, onExpire: () => void): Reser
     timer = undefined;
   };
   arm(ms);
-  repairedSignals.add(signal);
   return signal;
 }
 
