@@ -13,7 +13,7 @@ import {
   type SparqlRewriteResult,
 } from './sparql-rewrite-result.js';
 import { ScopedQueryViolationError } from './scoped-query-error.js';
-import { applyGraphDataset, applyEmptyGraphDataset, withDatasetClauses } from './sparql-graph-dataset.js';
+import { applyGraphDataset, applyEmptyGraphDataset, withDatasetClauses, graphDatasetRewriteReady, type GraphDatasetRewriteResult } from './sparql-graph-dataset.js';
 import { graphSubselectLimit } from './sparql-subselect-limit.js';
 import { renderDedupPattern } from './sparql-dedup-pattern-source.js';
 import { analyzeDedupPattern } from './sparql-dedup-pattern.js';
@@ -124,14 +124,14 @@ export function assertExplicitGraphIrisAllowed(
 export function mergeDefaultGraphDataset(
   scope: PreparedGraphScope,
   graphUris: readonly string[],
-): GraphScopeRewriteResult {
+): GraphDatasetRewriteResult<GraphScopeUnsupportedReason> {
   if (scope.hasGraphClause || scope.hasDatasetClause || graphUris.length === 0) {
-    return unsupported('strategy-rejected');
+    return sparqlRewriteUnsupported('strategy-rejected');
   }
   const source = withDatasetClauses(scope, graphUris, 'FROM');
   return source === null
-    ? unsupported('missing-where')
-    : ready(transitionGraphScope(scope, source));
+    ? sparqlRewriteUnsupported('missing-where')
+    : graphDatasetRewriteReady(transitionGraphScope(scope, source), graphUris);
 }
 export function wrapWithGraph(
   scope: PreparedGraphScope,
@@ -335,7 +335,7 @@ export function rewriteGraphSet(
   graphUris: GraphRouteSelection,
   policy: GraphSetRoutingPolicy,
   engine: SparqlEngineFamily | null = null,
-): GraphScopeRewriteResult {
+): GraphDatasetRewriteResult<GraphScopeUnsupportedReason> {
   if ('kind' in graphUris) return applyEmptyGraphDataset(scope, graphUris.absentGraph);
   return applyGraphDataset(scope, graphUris, engine, (graphAccess) => {
     const allocate = createVariableAllocator(scope);
@@ -358,7 +358,7 @@ export function rewriteGraphSet(
 }
 
 /** Scope a read to one graph on a store with this engine. */
-export function rewriteSingleGraph(scope: PreparedGraphScope, graphUri: string, engine: SparqlEngineFamily | null): GraphScopeRewriteResult {
+export function rewriteSingleGraph(scope: PreparedGraphScope, graphUri: string, engine: SparqlEngineFamily | null): GraphDatasetRewriteResult<GraphScopeUnsupportedReason> {
   return applyGraphDataset(scope, [graphUri], engine, () => wrapWithGraph(scope, graphUri));
 }
 
@@ -372,24 +372,16 @@ export function rewriteGraphRoute(
   policy: GraphSetRoutingPolicy,
   fallbackPolicy: 'compatibility' | 'preserve-scope' = 'compatibility',
   engine: SparqlEngineFamily | null = null,
-  /** Receives the graphs the rewrite it returns reads: the set, or the fallback graph alone. */
-  routed?: (graphs: readonly string[]) => void,
-): GraphScopeRewriteResult {
+): GraphDatasetRewriteResult<GraphScopeUnsupportedReason> {
   if ('kind' in graphUris) {
-    routed?.([]);
     return rewriteGraphSet(scope, graphUris, policy, engine);
   }
   if (graphUris.length > 0) {
     const selected = rewriteGraphSet(scope, graphUris, policy, engine);
-    if (selected.kind === 'ready') {
-      routed?.(graphUris);
-      return selected;
-    }
+    if (selected.kind === 'ready') return selected;
     if (fallbackPolicy === 'preserve-scope' && graphUris.some(graph => graph !== fallbackGraphUri)) return selected;
   }
-  const single = rewriteSingleGraph(scope, fallbackGraphUri, engine);
-  if (single.kind === 'ready') routed?.([fallbackGraphUri]);
-  return single;
+  return rewriteSingleGraph(scope, fallbackGraphUri, engine);
 }
 
 /**
