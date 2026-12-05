@@ -982,5 +982,8 @@
     "test/write-preflight-content-demand.test.ts": 25,
     "test/write-preflight-generation.test.ts": 844,
     "test/write-preflight-identity-agent.test.ts": 991
+  },
+  "estimatedBodyWeightsMs": {
+    "test/rfc64-swm-author-inventory-capacity-v1.test.ts": 190000
   }
 }

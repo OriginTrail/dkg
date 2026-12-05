@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // The marketplace gateway (OT-RFC-27): `GET /api/marketplace/v1/models` and
-// `POST /api/marketplace/v1/chat/completions`, OpenAI-compatible. They pass the
-// daemon's token guard and check their caller here, before the body is read:
+// `POST /api/marketplace/v1/chat/completions`, OpenAI-compatible, and the call
+// services: `GET /api/marketplace/v1/calls` and `POST /api/marketplace/v1/calls/run`.
+// They pass the daemon's token guard and check their caller here, before the body is read:
 // an access key of this node. Anyone else gets 401, loopback included; a node
 // or agent token is not a key. Keys are made under /api/marketplace/keys,
 // with the node-admin token, the UI's playground's included.
@@ -13,7 +14,7 @@
 
 import type { EventEmitter } from 'node:events';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { PEER_LIMITS } from '@origintrail-official/dkg-marketplace';
+import { PEER_LIMITS, callServicesView, runCall } from '@origintrail-official/dkg-marketplace';
 import { jsonResponse, readBody } from '../http-utils.js';
 import { MARKETPLACE_GATEWAY_ROUTES, isMarketplaceGatewayRoute } from './marketplace-gateway-paths.js';
 import type { RequestContext } from './context.js';
@@ -44,7 +45,7 @@ function clientSignal(req: IncomingMessage, res: ServerResponse): { signal: Abor
   };
 }
 
-/** Answer the gateway's two routes; any other request is left to the other routes. */
+/** Answer the gateway's routes; any other request is left to the other routes. */
 export async function handleMarketplaceGatewayRoutes(ctx: RequestContext): Promise<void> {
   const { req, res, path } = ctx;
   if (!isMarketplaceGatewayRoute(req.method, path)) return;
@@ -52,8 +53,8 @@ export async function handleMarketplaceGatewayRoutes(ctx: RequestContext): Promi
   if (!gateway) return jsonResponse(res, 503, refuse('MarketplaceOff', 'The marketplace is off on this node'));
   const checked = await gateway.callerOf(ctx.actor.authentication.presentedToken);
   if ('answer' in checked) return jsonResponse(res, checked.answer.status, checked.answer.body);
-  if (path === MARKETPLACE_GATEWAY_ROUTES.models.path) {
-    const answer = await gateway.models();
+  if (path === MARKETPLACE_GATEWAY_ROUTES.models.path || path === MARKETPLACE_GATEWAY_ROUTES.calls.path) {
+    const answer = path === MARKETPLACE_GATEWAY_ROUTES.models.path ? await gateway.models() : await callServicesView(gateway);
     return jsonResponse(res, answer.status, answer.body);
   }
   let body: unknown;
@@ -64,7 +65,9 @@ export async function handleMarketplaceGatewayRoutes(ctx: RequestContext): Promi
   }
   const client = clientSignal(req, res);
   try {
-    const answer = await gateway.chatCompletion(checked.caller, body, { signal: client.signal });
+    const answer = path === MARKETPLACE_GATEWAY_ROUTES.runCall.path
+      ? await runCall(gateway, checked.caller, body, { signal: client.signal })
+      : await gateway.chatCompletion(checked.caller, body, { signal: client.signal });
     // Nobody is left to read it.
     if (client.signal.aborted || res.destroyed) return;
     return jsonResponse(res, answer.status, answer.body, undefined, answer.headers);
