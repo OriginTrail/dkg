@@ -299,41 +299,46 @@ describe('SyncSharedProjectionStoreV1', () => {
     await vi.waitFor(() => expect(returned).toBe(true));
   });
 
-  it('enforces the deadline on a non-cooperative iterator read and closes it', async () => {
+  it.each([false, true])('closes a non-cooperative read at its deadline and preserves timeout when cleanup throws=%s', async throws => {
+    const started = Promise.withResolvers<void>();
+    const deadline = new AbortController();
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(100);
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => deadline.signal);
     let returned = false;
-    const source: AsyncIterable<Uint8Array> = {
-      [Symbol.asyncIterator]() {
-        return {
-          next: () => new Promise<IteratorResult<Uint8Array>>(() => undefined),
-          async return() {
-            returned = true;
-            return { done: true, value: undefined };
-          },
-        };
-      },
-    };
-    const result = await new SyncSharedProjectionStoreV1(
-      fakeStore(async () => source),
-    ).open(REQUEST, {
-      operatorByteCeiling: 4096,
-      timeoutMs: 5,
-    });
-
-    await expect(collect(result.bytes)).rejects.toMatchObject({ name: 'TimeoutError' });
-    expect(returned).toBe(true);
-  });
-
-  it('preserves a timeout when synchronous iterator cleanup throws', async () => {
-    const result = await new SyncSharedProjectionStoreV1(
-      fakeStore(async () => sourceWithThrowingReturn(
-        () => new Promise<IteratorResult<Uint8Array>>(() => undefined),
-      )),
-    ).open(REQUEST, {
-      operatorByteCeiling: 4096,
-      timeoutMs: 5,
-    });
-
-    await expect(collect(result.bytes)).rejects.toMatchObject({ name: 'TimeoutError' });
+    try {
+      const source: AsyncIterable<Uint8Array> = {
+        [Symbol.asyncIterator]() {
+          return {
+            next: () => {
+              started.resolve();
+              return new Promise<IteratorResult<Uint8Array>>(() => undefined);
+            },
+            return() {
+              returned = true;
+              if (throws) throw new Error('iterator cleanup failed');
+              return Promise.resolve({ done: true as const, value: undefined });
+            },
+          };
+        },
+      };
+      const result = await new SyncSharedProjectionStoreV1(
+        fakeStore(async () => source),
+      ).open(REQUEST, {
+        operatorByteCeiling: 4096,
+        timeoutMs: 5,
+      });
+      const completed = expect(collect(result.bytes)).rejects.toMatchObject({ name: 'TimeoutError' });
+      await started.promise;
+      expect(timeout).toHaveBeenCalledExactlyOnceWith(5);
+      expect(returned).toBe(false);
+      clock.mockReturnValue(105);
+      deadline.abort(new DOMException('read deadline exceeded', 'TimeoutError'));
+      await completed;
+      expect(returned).toBe(true);
+    } finally {
+      timeout.mockRestore();
+      clock.mockRestore();
+    }
   });
 
   it('forwards an independent caller cancellation during a pending adapter open', async () => {
