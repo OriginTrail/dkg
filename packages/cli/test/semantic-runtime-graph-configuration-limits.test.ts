@@ -11,7 +11,9 @@ import {
   programBindingDigest, validateEffectiveProgramConfiguration, validateProgramBindings,
   validateProgramConfiguration, validateProgramRoutes,
 } from '../src/semantic-runtime-program-bindings.js';
-import { invokeBoundSemanticProgram, validateSemanticRuntimeConfig } from '../src/semantic-runtime.js';
+import { invokeBoundSemanticProgram, startConfiguredSemanticRuntime, validateSemanticRuntimeConfig } from '../src/semantic-runtime.js';
+
+import { DkgHomeFiles, DEFAULT_CONFIG } from '../src/config.js';
 
 const owner = '0x1111111111111111111111111111111111111111';
 const stores: SemanticRuntimeStore[] = [];
@@ -67,6 +69,36 @@ describe('graph-scoped durable Program configuration', () => {
     console.info(JSON.stringify({ programCatalogCapacity: 131_072, persistedAfterExtra: 131_073,
       restoreAndFullTraversalMs: Math.round(performance.now() - started), rssBytes: process.memoryUsage().rss }));
   }, 120_000);
+
+  it('saves file defaults and restarts with 257 durable approvals after an unrelated config change', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'program-config-save-')); dirs.push(dir);
+    const files = new DkgHomeFiles(dir);
+    const original = binding(0);
+    const config = { ...DEFAULT_CONFIG, semanticRuntime: { enabled: true, programBindings: [original], programRoutes: [route(0)] } };
+    let runtime = (await startConfiguredSemanticRuntime(config.semanticRuntime, { dataDirectory: dir, log: () => {} }))!;
+    try {
+      for (let i = 0; i < 257; i++) {
+        const item = binding(i);
+        runtime.configuration.write('binding', item.contextGraphId, item.operationIri, item, 0, owner);
+      }
+      runtime.configuration.write('binding', original.contextGraphId, original.operationIri, { ...original, enabled: false }, 1, owner);
+      runtime.configuration.write('route', original.contextGraphId, route(0).operationIri, null, 0, owner);
+      config.name = 'unrelated-name-change';
+      await files.saveConfig(config);
+      const saved = await files.loadConfig();
+      expect(saved.name).toBe('unrelated-name-change');
+      expect(saved.semanticRuntime?.programBindings).toEqual([original]);
+      expect(saved.semanticRuntime?.programRoutes).toEqual([route(0)]);
+      expect(config.semanticRuntime.programBindings).toHaveLength(257);
+      expect(config.semanticRuntime.programBindings[0].enabled).toBe(false);
+      await runtime.stop();
+      runtime = (await startConfiguredSemanticRuntime(saved.semanticRuntime, { dataDirectory: dir, log: () => {} }))!;
+      expect(runtime.configuration.list('binding', original.contextGraphId)).toHaveLength(257);
+      expect(runtime.configuration.bindingFor(original.contextGraphId, original.operationIri)?.enabled).toBe(false);
+      expect(runtime.configuration.inspect('route', original.contextGraphId, route(0).operationIri)?.route).toBeNull();
+      expect(runtime.configuration.page(original.contextGraphId).items).toHaveLength(50);
+    } finally { await runtime.stop(); }
+  });
 
   it('retains the 256-entry trusted file input limits', () => {
     expect(() => validateProgramBindings(bindings(257, 'tenant-one'))).toThrow('INVALID_PROGRAM_BINDINGS');

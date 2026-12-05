@@ -1,4 +1,5 @@
 import { normalizeOxigraphMemoryLimits, oxigraphMemorySupportError } from './oxigraph-memory-limits.js';
+import { programConfigurationForFile } from './semantic-runtime-configuration.js';
 import { resolveBooleanEnvOverride } from './boolean-env-override.js';
 import { readFile, writeFile, mkdir, symlink, rename, unlink, readlink } from 'node:fs/promises';
 import { resolveAsyncLiftRetryTuning, type AsyncLiftRetryTuning, type SharedMemoryPublicSnapshotStorageConfig } from '@origintrail-official/dkg-publisher';
@@ -2438,7 +2439,8 @@ export class DkgHomeFiles {
 
   async saveConfig(config: DkgConfig): Promise<void> {
     await mkdir(this.home, { recursive: true });
-    await writeFile(this.configPath, JSON.stringify(config, null, 2) + '\n');
+    const persisted = config.semanticRuntime ? { ...config, semanticRuntime: programConfigurationForFile(config.semanticRuntime) } : config;
+    await writeFile(this.configPath, JSON.stringify(persisted, null, 2) + '\n');
   }
 
   readPid(): Promise<number | null> { return this.readControlNumber(this.pidPath); }
