@@ -43,14 +43,14 @@ export class TemporaryEdges {
     this.member1 = null;
     this.member2 = null;
     this.feeder = null;
-    // Every node this run added: the cleanup stops and removes these only.
-    this.started = [];
     // The starts still running, each with what cancels it.
     this.pending = new Map();
   }
 
   get nodes() { return [this.owner, this.member1, this.member2]; }
   get members() { return [this.member1, this.member2]; }
+  /** Allocated nodes whose folders still belong to this run, including a failed or pending start. */
+  get claimedNodes() { return [...this.nodes, this.feeder].filter(node => node && this.claims(node)); }
   /** The node that writes case 6's next large graph: the feeder while it runs, else the owner. */
   get largeAuthor() { return this.#feederState === 'ready' ? this.feeder : this.owner; }
   get feederUp() { return this.#feederState === 'ready'; }
@@ -241,10 +241,8 @@ export class TemporaryEdges {
       if (problem) { this.#feederState = 'needs-stop'; throw new Error(problem); }
     }
     // Without its folder the number is free again: another suite may take it
-    // before the new feeder's addnode does, and the cleanup must not remove
-    // that suite's node. start() records the new feeder once its addnode has
-    // claimed the folder.
-    this.started = this.started.filter(node => node !== feeder);
+    // before the new feeder's addnode does. Cleanup derives ownership from
+    // the current folder claim, so it cannot remove that suite's node.
     feeder.peerId = null;
     feeder.agentAddress = null;
     await this.#startFeeder();
@@ -296,9 +294,8 @@ export class TemporaryEdges {
     } finally {
       this.pending.delete(node);
     }
-    if (this.claims(node) && !this.started.includes(node)) this.started.push(node);
     if (added.status !== 0) {
-      throw new Error(`temporary node ${node.number} could not be added (${this.started.includes(node) ? 'it is removed at the cleanup' : 'its folder, if any, is left as it is'}): ${lastLines(added.output)}`);
+      throw new Error(`temporary node ${node.number} could not be added (${this.claims(node) ? 'it is removed at the cleanup' : 'its folder, if any, is left as it is'}): ${lastLines(added.output)}`);
     }
     writeFileSync(this.ownMark(node.number), `${this.stamp} ${node.role} started\n`);
     await this.identify(node);
@@ -387,17 +384,15 @@ export class TemporaryEdges {
   cleanup({ keep, failed }) {
     // A start still running (the run is being interrupted): it is cancelled,
     // and its node is this run's when addnode got as far as marking its folder.
-    for (const [node, pending] of this.pending) {
-      pending.abort();
-      if (this.claims(node) && !this.started.includes(node)) this.started.push(node);
-    }
+    for (const pending of this.pending.values()) pending.abort();
     this.pending.clear();
+    const claimed = this.claimedNodes;
     if (keep) {
-      if (this.started.length) this.log.say(`MEMBER_SHARING_KEEP_NODES=1: node(s) ${this.started.map(node => node.number).join(', ')} left running`);
+      if (claimed.length) this.log.say(`MEMBER_SHARING_KEEP_NODES=1: node(s) ${claimed.map(node => node.number).join(', ')} left running`);
       return;
     }
     const kept = join(this.devnet.dir, 'issue-3251-member-sharing', this.stamp);
-    for (const node of this.started) {
+    for (const node of claimed) {
       // Only a folder that still carries this run's claim is stopped and
       // removed: a number whose folder this run gave up (a feeder it replaced)
       // may be another suite's by now, and one without a folder has nothing to
