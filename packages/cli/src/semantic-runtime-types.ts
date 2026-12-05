@@ -1,3 +1,4 @@
+import type { ViewQuerySemantics } from '@origintrail-official/dkg-core';
 import { type LocalLlmProgramProvider } from './semantic-runtime-local-llm-adapter.js';
 import { TypeScriptProgramHost, type ProgramExecutionTrace, RuntimeAdapterRegistry, SemanticRuntimeStore, type EffectProposal, type AdmittedPlanSummary, type SemanticProgramBinding, type SemanticRuntimeHost, type SemanticRuntimeHostOptions } from '@origintrail-official/dkg-semantic-runtime';
 import { SemanticProgramConfiguration } from './semantic-runtime-configuration.js';
@@ -78,6 +79,17 @@ export interface SemanticProgramForkResult {
 }
 
 export class SemanticProgramError extends Error {
+  /**
+   * Whether the Program itself failed (`TYPESCRIPT_EXECUTION_FAILED` only): its host says so, when it threw, broke
+   * its bounds or ran out of its time, with no call it made failing in its run. Otherwise its host's or a call's.
+   */
+  programFailed?: boolean;
+  /**
+   * Whether the Program's own source does not compile (`PROGRAM_COMPILATION_FAILED` only): its compiler says so, when
+   * the source fails to compile or is over its bounds. Otherwise the compiler failed for its own reasons.
+   */
+  doesNotCompile?: boolean;
+
   constructor(
     public readonly code: string,
     message: string,
@@ -116,12 +128,23 @@ export interface BoundProgramInvocation {
   binding: SemanticProgramBinding;
   digest: string;
   assertAuthorized(): Promise<void>;
+  /** How its saved queries join, when its caller pins it; the node's own setting otherwise. */
+  querySemantics?: ViewQuerySemantics;
 }
 
 export interface TypeScriptComposition {
   ancestors: string[];
   budget: { calls: number; maximum: number; deadline: number; cancelled: boolean; uncertainEffect?: SemanticProgramError };
   assertParent(): Promise<void>;
+  /** How the saved queries of the whole tree join, when its root's caller pinned it. */
+  querySemantics?: ViewQuerySemantics;
+}
+
+/** What a root invocation's caller holds it to: when its program may start, and how its saved queries join. */
+export interface BoundInvocationTerms {
+  startBy?: number;
+  signal?: AbortSignal;
+  querySemantics?: ViewQuerySemantics;
 }
 
 export interface LocalInvocationScope {
