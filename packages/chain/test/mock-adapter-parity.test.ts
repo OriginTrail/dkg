@@ -329,6 +329,7 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   // pad parity for no behavioural reason.
   'invalidatePublishPreflightCache',
   'ensureConfiguredStaticChainIdValidated',
+  'validatedRpcEndpoint',
   // #820 (RFC-39 ciphertext/immutable ACK binding): EVM-only surfaces.
   //  - `computeV10UpdateAckDigest` mirrors the on-chain
   //    `KnowledgeAssetsLifecycle._executeUpdateCore` ACK-digest packing for

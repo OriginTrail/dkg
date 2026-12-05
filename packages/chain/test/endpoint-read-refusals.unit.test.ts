@@ -1,3 +1,4 @@
+import { ValidatedRpcEndpoint } from '../src/validated-rpc-endpoint.js';
 // SPDX-License-Identifier: Apache-2.0
 
 /**
@@ -492,16 +493,19 @@ describe('RpcFailoverClient with an endpoint that refuses receipt lookups', () =
     const primary = {};
     const backup = {};
     const validateEndpoint = vi.fn(async (_endpoint: RpcEndpoint) => undefined);
+    const endpoints = [
+      new ValidatedRpcEndpoint(primary as RpcEndpoint['provider'], PRIMARY),
+      new ValidatedRpcEndpoint(backup as RpcEndpoint['provider'], REFUSER),
+    ];
+    if (withValidation) {
+      for (const endpoint of endpoints) endpoint.validate = async () => { await validateEndpoint(endpoint); return 0n; };
+    }
     const client = new RpcFailoverClient(
-      () => [
-        { rpcUrl: PRIMARY, provider: primary as RpcEndpoint['provider'] },
-        { rpcUrl: REFUSER, provider: backup as RpcEndpoint['provider'] },
-      ],
+      () => endpoints,
       () => 'evm:31337',
       {
         prepareForSigning: NEVER_PREPARE,
         stickiness: { enabled: true, ttlMs: 30_000, now: () => clock },
-        ...(withValidation ? { validateEndpoint } : {}),
       },
     );
     await expect(client.read('warm backup', async provider => {

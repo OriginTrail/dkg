@@ -1,3 +1,4 @@
+import { ValidatedRpcEndpoint } from '../src/validated-rpc-endpoint.js';
 // SPDX-License-Identifier: Apache-2.0
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -90,15 +91,11 @@ describe('receipt deadline orchestration', () => {
     const lookup = vi.fn(async () => null);
     const validate = vi.fn(async () => {
       await new Promise<void>(resolve => setTimeout(resolve, 1_100));
+      return 31337n;
     });
-    const client = new RpcFailoverClient(
-      () => [{
-        provider: { getTransactionReceipt: lookup } as any,
-        rpcUrl: 'https://rpc.example',
-      }],
-      () => 'evm:31337',
-      { validateEndpoint: validate },
-    );
+    const endpoint = new ValidatedRpcEndpoint({ getTransactionReceipt: lookup } as never, 'https://rpc.example');
+    endpoint.validate = validate;
+    const client = new RpcFailoverClient(() => [endpoint], () => 'evm:31337');
 
     const outcome = client.getReceipt('0xshared-budget', {
       deadlineMs: 1_000,
@@ -127,15 +124,11 @@ describe('receipt deadline orchestration', () => {
     const getTransactionReceipt = vi.fn(async () => null);
     const validateEndpoint = vi.fn(async () => {
       await new Promise<void>(resolve => setTimeout(resolve, 1_100));
+      return 31337n;
     });
-    const client = new RpcFailoverClient(
-      () => [{
-        provider: { getTransactionReceipt } as any,
-        rpcUrl: 'https://rpc.example',
-      }],
-      () => 'evm:31337',
-      { validateEndpoint },
-    );
+    const endpoint = new ValidatedRpcEndpoint({ getTransactionReceipt } as never, 'https://rpc.example');
+    endpoint.validate = validateEndpoint;
+    const client = new RpcFailoverClient(() => [endpoint], () => 'evm:31337');
 
     const outcome = waitForReceiptWithDeadline({
       txHash: '0xvalidation-timeout',

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import type { ValidatedRpcEndpoint } from './validated-rpc-endpoint.js';
 
 /**
  * Shared chain-snapshot and provider-consensus fences for Context Graph
@@ -69,9 +70,7 @@ export interface EvmContextGraphNameHashFenceDependencies {
   readonly requireContextGraphStorage: () => Contract;
   readonly providers: () => readonly JsonRpcProvider[];
   readonly rpcUrls: () => readonly string[];
-  readonly ensureConfiguredStaticChainIdValidated: (
-    provider: JsonRpcProvider,
-  ) => Promise<bigint>;
+  readonly endpointFor: (provider: JsonRpcProvider) => ValidatedRpcEndpoint;
   readonly rebindContract: (
     contract: Contract,
     provider: JsonRpcProvider,
@@ -898,12 +897,12 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     lane: 'current' | 'historical',
     blockTag?: number,
   ): Promise<bigint> {
-    await withRpcRequestTimeout(
+    const validated = await withRpcRequestTimeout(
       CONTEXT_GRAPH_NAME_HASH_GOVERNED_READ_TIMEOUT_MS,
       `resolveContextGraphIdByNameHash ${lane} high-water chainId validation`,
-      () => this.dependencies.ensureConfiguredStaticChainIdValidated(provider),
+      () => this.dependencies.endpointFor(provider).providerForRequest(),
     );
-    const connected = this.dependencies.rebindContract(contextGraphStorage, provider);
+    const connected = this.dependencies.rebindContract(contextGraphStorage, validated);
     const raw = await withRpcRequestTimeout(
       CONTEXT_GRAPH_NAME_HASH_GOVERNED_READ_TIMEOUT_MS,
       `resolveContextGraphIdByNameHash ${lane} high-water read`,

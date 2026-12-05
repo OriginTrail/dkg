@@ -650,7 +650,9 @@ describe('HubRotationPoller', () => {
 
     try {
       poller.start(hubContract(iface), HUB_ADDRESS);
-      await flushAsyncWork();
+      // Let the endpoint validation and initial-head promise chain settle before advancing the head.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(provider.getBlockNumber).toHaveBeenCalledTimes(1);
       // The host slept for ~5.5 hours of 2-second blocks.
       head = 11_000;
       await poller.pollOnce();
