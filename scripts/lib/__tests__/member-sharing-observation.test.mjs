@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createObservation } from '../member-sharing/observation.mjs';
-import { createReport } from '../member-sharing/report.mjs';
+import { createReport, createPairSettler } from '../member-sharing/report.mjs';
 
 const LABEL = 'urn:issue3251:label';
 const answer = rows => {
@@ -88,7 +88,13 @@ test('refused writes retain the same report without another listing read', async
   const graph = { key: 'registered', id: 'g', resolved: 'g', registered: true, private: false };
   const calls = [];
   const api = writesApi((_node, sub) => sub === null);
-  const io = createObservation({ api: (...args) => { calls.push(args); return api(...args); } },
+  const io = createObservation({ api: (...args) => {
+    calls.push(args);
+    if (args[2] === '/api/query') return answer([
+      { p: LABEL, o: '"member1 live root (1)"', g: 'did:dkg:context-graph:g/_shared_memory/0xauthor/1' },
+    ]);
+    return api(...args);
+  } },
     { boundMs: 60_000, definitionMs: 20, syncedMs: 20, stamp: 'S', predicate: LABEL });
   // Subscription deadlines still use the listing, independently of writes.
   const observed = await io.observeSubscription(member, graph, Date.now()).done;
@@ -102,10 +108,10 @@ test('refused writes retain the same report without another listing read', async
   assert.equal(refused.errorCode, 'CONTEXT_GRAPH_NOT_FOUND');
   const lines = [];
   const report = createReport({ 7: 'registered' }, { print: line => lines.push(line) });
-  for (const record of [accepted, refused]) {
-    report.reportPair({ caseId: 7, record, node: owner, from: 0, progress: { view: 1_000, partitions: 1_000 }, last: {} },
-      { boundMs: 60_000 });
-  }
-  assert.ok(lines.includes('  [PASS] case 7: "member1 live root (1)" by node8 (member1) in registered root at node7 (owner): held 1 s after the share'), lines.join('\n'));
+  // Use the exact settlement factory wired by the main runner, with real
+  // observation watches and mocked devnet I/O, including a refused write.
+  const settle = createPairSettler(report, { boundMs: 60_000 });
+  await settle([io.watch([accepted, refused].map(record => ({ caseId: 7, record, node: owner })))]);
+  assert.ok(lines.includes('  [PASS] case 7: "member1 live root (1)" by node8 (member1) in registered root at node7 (owner): held 0 s after the share'), lines.join('\n'));
   assert.ok(lines.includes(`  [FAIL] case 7: "member1 live sub-graph (2)" by node8 (member1) in registered/s at node7 (owner): not written, ${refused.error}`), lines.join('\n'));
 });
