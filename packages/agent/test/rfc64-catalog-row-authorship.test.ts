@@ -698,6 +698,50 @@ describe('RFC-64 bucket row authorship verification (#2812)', () => {
   });
 });
 
+describe('authorship input snapshot classification', () => {
+  it('preserves missing-dependency versus invalid-input precedence for row and bucket verification', async () => {
+    const { input } = await buildFixture({ mode: 'direct' });
+    const getter = vi.fn(() => { throw new Error('must not execute'); });
+    const verifyRow = (value: unknown) => verifyAuthorCatalogRowAuthorshipV1(value as VerifyAuthorCatalogRowAuthorshipInputV1);
+    const verifyBucket = (value: unknown) => verifyAuthorCatalogBucketRowAuthorshipsV1(
+      value as Parameters<typeof verifyAuthorCatalogBucketRowAuthorshipsV1>[0]);
+    for (const [base, verify] of [[input, verifyRow], [bucketInput(input), verifyBucket]] as const) {
+      const withoutHead: Record<string, unknown> = { ...base };
+      delete withoutHead.catalogHead;
+      expectCode(() => verify(withoutHead), 'AUTHORSHIP_DEPENDENCY_MISSING');
+      expectCode(() => verify({ ...withoutHead, extra: 1 }), 'AUTHORSHIP_INPUT_INVALID');
+      expectCode(() => verify({ ...withoutHead, [Symbol('extra')]: 1 }), 'AUTHORSHIP_INPUT_INVALID');
+      expectCode(() => verify({ ...base, catalogHead: undefined }), 'AUTHORSHIP_DEPENDENCY_MISSING');
+      const accessor = Object.defineProperty({ ...base, catalogHead: null }, 'catalogBucket', { enumerable: true, get: getter });
+      expectCode(() => verify(accessor), 'AUTHORSHIP_INPUT_INVALID');
+      const hidden = Object.defineProperty({ ...base }, 'catalogHead', { value: base.catalogHead, enumerable: false });
+      expectCode(() => verify(hidden), 'AUTHORSHIP_INPUT_INVALID');
+      // Missing keys are refused before descriptor checks, as before the shared snapshot.
+      const missingAndAccessor = Object.defineProperty(withoutHead, 'catalogBucket', { enumerable: true, get: getter });
+      expectCode(() => verify(missingAndAccessor), 'AUTHORSHIP_DEPENDENCY_MISSING');
+      expectCode(() => verify(Object.create(base)), 'AUTHORSHIP_INPUT_INVALID');
+      expect(() => verify(Object.assign(Object.create(null), base))).not.toThrow();
+    }
+    const missingTarget: Record<string, unknown> = { ...input };
+    delete missingTarget.targetKaId;
+    expectCode(() => verifyRow(missingTarget), 'AUTHORSHIP_INPUT_INVALID');
+    delete missingTarget.catalogHead;
+    expectCode(() => verifyRow(missingTarget), 'AUTHORSHIP_INPUT_INVALID');
+    expect(getter).not.toHaveBeenCalled();
+  });
+
+  it('observes each top-level descriptor once and keeps the direct-author null evidence valid', async () => {
+    const { input } = await buildFixture({ mode: 'direct' });
+    const ownKeys = vi.fn(Reflect.ownKeys);
+    const descriptor = vi.fn(Object.getOwnPropertyDescriptor);
+    const proxied = new Proxy(input, { ownKeys, getOwnPropertyDescriptor: descriptor });
+    expect(input.parentAuthorAgentEvidence).toBeNull();
+    expect(() => verifyAuthorCatalogRowAuthorshipV1(proxied)).not.toThrow();
+    expect(ownKeys).toHaveBeenCalledOnce();
+    expect(descriptor.mock.calls.map(([, key]) => key).sort()).toEqual(Object.keys(input).sort());
+  });
+});
+
 async function buildFixture(options: FixtureOptions = {}): Promise<Fixture> {
   const mode = options.mode ?? 'delegated';
   const contextGraphId = options.contextGraphId ?? CONTEXT_GRAPH_ID;
