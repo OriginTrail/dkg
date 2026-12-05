@@ -9,6 +9,7 @@ import { ethers } from 'ethers';
 import { paddedInventoryRows } from '../../../scripts/testing/swm-inventory-capacity.js';
 import {
   MAX_SWM_AUTHOR_INVENTORY_ROWS_BYTES_V1,
+  assertLocalSwmInventoryBinding,
   canonicalizeSwmAuthorInventoryRowsBytesV1,
   computeSwmAuthorInventoryScopeDigestV1,
   type EvmAddressV1,
@@ -31,7 +32,11 @@ import { maintainLaneSwmInventoryV1 } from '../src/rfc64/swm-inventory-lane-writ
  */
 const ROWS = positive(process.env.DKG_TEST_PAGED_INVENTORY_ROWS, 2_000);
 const SHARES = positive(process.env.DKG_TEST_PAGED_SHARES, 25);
-/** The longest the event loop may wait on one inventory step. */
+/**
+ * The longest the event loop may wait on one inventory step, at least. The
+ * bound each case checks also grows with what one read of the flat inventory
+ * costs on this machine (see `stallBound`).
+ */
 const MAX_STALL_MS = positive(process.env.DKG_TEST_PAGED_MAX_STALL_MS, 2_000);
 /** A share rewrites its leaf and the pages on its path, never the inventory. */
 const MAX_PAGES_PER_SHARE = 66;
@@ -68,21 +73,25 @@ describe('share cost on a large registered private inventory', () => {
     const rows = paddedInventoryRows(row(0), MAX_SWM_AUTHOR_INVENTORY_ROWS_BYTES_V1 - 1, 10_000);
     const seeded = await mergeRfc64SwmAuthorInventoryRowsV1(store, mergeInput(rows));
     expect(canonicalizeSwmAuthorInventoryRowsBytesV1(seeded.snapshot.rows).byteLength).toBe(MAX_SWM_AUTHOR_INVENTORY_ROWS_BYTES_V1 - 1);
+    const bound = stallBound(store);
 
     const crossing = await measured(() => maintainLaneSwmInventoryV1(store, PRIVATE_LANE, upsert(row(50_000))));
-    report('crossing 8 MiB (10,000 rows)', crossing);
+    report('crossing 8 MiB (10,000 rows)', crossing, `stall bound ${bound.toFixed(0)} ms`);
     expect(crossing.value.status).toBe('applied');
     expect(store.pagedInventory!.state(SCOPE_DIGEST, AUTHOR)).toBe('active');
-    expect(crossing.maxGapMs).toBeLessThan(MAX_STALL_MS);
+    expect(crossing.maxGapMs).toBeLessThan(bound);
 
     const pages = pagesPerApply();
     const shares = await measured(async () => {
-      for (let n = 1; n <= 10; n += 1) await maintainLaneSwmInventoryV1(store, PRIVATE_LANE, upsert(row(50_000 + n)));
+      for (let n = 1; n <= 10; n += 1) {
+        await maintainLaneSwmInventoryV1(store, PRIVATE_LANE, upsert(row(50_000 + n)));
+        await nextTask();
+      }
     });
     report('10 shares after crossing', shares);
     expect(pages()).toHaveLength(10);
     expect(Math.max(...pages())).toBeLessThanOrEqual(MAX_PAGES_PER_SHARE);
-    expect(shares.maxGapMs).toBeLessThan(MAX_STALL_MS);
+    expect(shares.maxGapMs).toBeLessThan(bound);
     for (const probe of [rows[0]!, rows[9_999]!, row(50_010)]) {
       expect(store.readSwmAuthorInventoryRowV1(SCOPE_DIGEST, AUTHOR, probe.kaUal)).toEqual(probe);
     }
@@ -91,12 +100,13 @@ describe('share cost on a large registered private inventory', () => {
   it(`keeps each share's writes on its own path with ${ROWS} rows`, async () => {
     const store = await createInventory();
     await mergeRfc64SwmAuthorInventoryRowsV1(store, mergeInput(Array.from({ length: ROWS }, (_, n) => row(n))));
+    const bound = stallBound(store);
     // Any further share moves this inventory to pages.
     vi.stubEnv('DKG_RFC64_PAGED_INVENTORY_FROM_BYTES', '1');
     const conversion = await measured(() => maintainLaneSwmInventoryV1(store, PRIVATE_LANE, upsert(row(ROWS))));
-    report(`conversion of ${ROWS} rows`, conversion);
+    report(`conversion of ${ROWS} rows`, conversion, `stall bound ${bound.toFixed(0)} ms`);
     expect(store.pagedInventory!.state(SCOPE_DIGEST, AUTHOR)).toBe('active');
-    expect(conversion.maxGapMs).toBeLessThan(MAX_STALL_MS);
+    expect(conversion.maxGapMs).toBeLessThan(bound);
 
     const pages = pagesPerApply();
     const latencies: number[] = [];
@@ -105,6 +115,7 @@ describe('share cost on a large registered private inventory', () => {
         const started = performance.now();
         expect((await maintainLaneSwmInventoryV1(store, PRIVATE_LANE, upsert(row(ROWS + n)))).status).toBe('applied');
         latencies.push(performance.now() - started);
+        await nextTask();
       }
     });
     latencies.sort((a, b) => a - b);
@@ -114,9 +125,30 @@ describe('share cost on a large registered private inventory', () => {
     expect(pages()).toHaveLength(SHARES);
     // A sixteen-way trie: the path grows with the logarithm of the row count.
     expect(Math.max(...pages())).toBeLessThanOrEqual(Math.min(MAX_PAGES_PER_SHARE, Math.ceil(Math.log(ROWS) / Math.log(16)) + 5));
-    expect(shares.maxGapMs).toBeLessThan(MAX_STALL_MS);
+    expect(shares.maxGapMs).toBeLessThan(bound);
   }, 120_000 + ROWS * 5);
 });
+
+/**
+ * The stall bound for a flat inventory about to be paged. Its first paged
+ * share has to read and check the whole flat inventory in one step, which
+ * takes about twice the read and check timed here, so the bound is five times
+ * that time, and never below MAX_STALL_MS. Coverage runs on CI do this work
+ * many times slower than a developer machine. A conversion that skipped its
+ * yields would stall for about twelve such reads.
+ */
+function stallBound(store: Rfc64InventoryV1Foundation): number {
+  const started = performance.now();
+  const flat = store.readSwmAuthorInventorySnapshotV1(SCOPE_DIGEST, AUTHOR);
+  expect(flat).toBeTruthy();
+  assertLocalSwmInventoryBinding(flat!);
+  return Math.max(MAX_STALL_MS, 5 * (performance.now() - started));
+}
+
+/** Separate requests run as separate tasks: measure one share's stall, not the whole loop's. */
+function nextTask(): Promise<void> {
+  return new Promise(resolve => setImmediate(resolve));
+}
 
 function positive(raw: string | undefined, fallback: number): number {
   const value = Number(raw);
