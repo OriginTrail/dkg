@@ -103,9 +103,9 @@ describe('EVMChainAdapter KA scalar update context', () => {
     expect(calls[0]?.[4]).toEqual({ signal: controller.signal });
   });
 
-  it('uses the same canonical tuple read for update token sizing', async () => {
+  it.each([0n, 99n])('sizes marginal growth from current token amount %s', async (currentTokenAmount) => {
     const response = Object.assign(
-      [3n, 41n, 100n, 10n, 99n, false, 77n],
+      [3n, 41n, 100n, 10n, currentTokenAmount, false, 77n],
       {
         merkleRootsCount: 999n,
         byteSize: false,
@@ -144,8 +144,8 @@ describe('EVMChainAdapter KA scalar update context', () => {
     await expect(adapter.computeUpdateNewTokenAmount({
       kaId: 42n,
       newByteSize: 101n,
-      currentTokenAmount: 99n,
-    })).resolves.toBe(104n);
+      currentTokenAmount,
+    })).resolves.toBe(currentTokenAmount + 5n);
     expect(calls).toEqual([
       'kas.getKnowledgeAssetUpdateContext',
       'chronos.getCurrentEpoch',
@@ -153,8 +153,8 @@ describe('EVMChainAdapter KA scalar update context', () => {
     ]);
   });
 
-  it('does not read Chronos when an update does not grow the byte size', async () => {
-    const response = [3n, 41n, 100n, 10n, 99n, false, 77n];
+  it.each([0n, 99n])('carries token amount %s without a Chronos read for metadata-only updates', async (currentTokenAmount) => {
+    const response = [3n, 41n, 100n, 10n, currentTokenAmount, false, 77n];
     const { adapter, storage } = adapterWithUpdateContext(response);
     const calls: string[] = [];
     const mutable = adapter as unknown as {
@@ -178,9 +178,15 @@ describe('EVMChainAdapter KA scalar update context', () => {
     await expect(adapter.computeUpdateNewTokenAmount({
       kaId: 42n,
       newByteSize: 100n,
-      currentTokenAmount: 99n,
-    })).resolves.toBe(99n);
+      currentTokenAmount,
+    })).resolves.toBe(currentTokenAmount);
     expect(calls).toEqual(['kas.getKnowledgeAssetUpdateContext']);
+  });
+
+  it.each([-1n, 1n << 256n])('rejects an out-of-range cumulative update amount %s', async (currentTokenAmount) => {
+    const { adapter } = adapterWithUpdateContext([1n, 1n, 100n, 10n, 0n, false, 1n]);
+    await expect(adapter.computeUpdateNewTokenAmount({ kaId: 1n, newByteSize: 100n, currentTokenAmount }))
+      .rejects.toThrow('tokenAmount must fit in uint256');
   });
 
   it('rejects boolean values in uint tuple positions', async () => {

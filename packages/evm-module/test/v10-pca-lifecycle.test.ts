@@ -2022,6 +2022,77 @@ describe('@integration V10 PCA lifecycle (DKGPublishingConvictionNFT)', function
   // ownership would slip through. `newTokenAmount == current` keeps delta at
   // zero so the update charges nothing (no PCA / approval plumbing needed).
 
+  // A fresh V10 publish cannot create this state. Model an imported legacy
+  // zero-cost asset via the storage contract's authorized migration surface.
+  for (const finalEpoch of [false, true]) {
+    it(`update: legacy zero-cost metadata is free (final epoch: ${finalEpoch})`, async () => {
+      const setup = await setupRegisteredAgentPublish();
+      const p = await buildBasePublishParams(setup, `legacy-zero-${finalEpoch}`);
+      await KAV10.connect(setup.creator).publish(p);
+      const kaId = BigInt(p.reservedKaId);
+      await DKGKnowledgeAssets.setTokenAmount(kaId, 0n);
+      const currentEpoch = await Chronos.getCurrentEpoch();
+      if (finalEpoch) await DKGKnowledgeAssets.setEndEpoch(kaId, currentEpoch);
+      const args = {
+        chainId: DEFAULT_CHAIN_ID, kav10Address: await KAV10.getAddress(),
+        receivingNodes: setup.receivingNodes, publisherIdentityId: setup.publisherIdentityId,
+        receiverIdentityIds: setup.receiverIdentityIds, contextGraphId: setup.cgId,
+        id: kaId, preUpdateMerkleRootCount: 1n,
+        newMerkleRoot: ethers.keccak256(ethers.toUtf8Bytes('legacy-zero-updated')),
+        newByteSize: 1000n, newTokenAmount: 0n, mintKnowledgeAssetsAmount: 0n,
+        knowledgeAssetsToBurn: [], updateOperationId: 'legacy-zero-update', author: setup.creator,
+      };
+      if (finalEpoch) {
+        // The removed 1-wei clamp really would reject this otherwise free update.
+        const charged = await buildUpdateParams({ ...args, newTokenAmount: 1n });
+        await expect(KAV10.connect(setup.creator).update(charged))
+          .to.be.revertedWithCustomError(KAV10, 'NoRemainingLifetimeForDelta');
+        const growth = await buildUpdateParams({ ...args, newByteSize: 1001n });
+        await expect(KAV10.connect(setup.creator).update(growth))
+          .to.be.revertedWithCustomError(KAV10, 'NoRemainingLifetimeForDelta');
+      }
+      const walletBefore = await Token.balanceOf(setup.creator.address);
+      const pcaBefore = await NFT.getAccountInfo(setup.accountId);
+      await KAV10.connect(setup.creator).update(await buildUpdateParams(args));
+      expect(await DKGKnowledgeAssets.getTokenAmount(kaId)).to.equal(0n);
+      expect(await DKGKnowledgeAssets.getLatestMerkleRoot(kaId)).to.equal(args.newMerkleRoot);
+      expect(await Token.balanceOf(setup.creator.address)).to.equal(walletBefore);
+      expect(await NFT.getAccountInfo(setup.accountId)).to.deep.equal(pcaBefore);
+    });
+  }
+
+  it('update: a legacy zero-cost asset still pays the marginal byte-growth cost', async () => {
+    const setup = await setupRegisteredAgentPublish();
+    const p = await buildBasePublishParams(setup, 'legacy-zero-growth');
+    await KAV10.connect(setup.creator).publish(p);
+    const kaId = BigInt(p.reservedKaId);
+    await DKGKnowledgeAssets.setTokenAmount(kaId, 0n);
+    const ask = await hre.ethers.getContract('AskStorage');
+    await ask.setTotalActiveStake(1n);
+    await ask.setWeightedActiveAskSum(1024n);
+    const remaining = (await DKGKnowledgeAssets.getEndEpoch(kaId)) - (await Chronos.getCurrentEpoch());
+    const required = remaining; // 1024 * 1 byte of growth * remaining / 1024
+    expect(required).to.be.greaterThan(1n);
+    const args = {
+      chainId: DEFAULT_CHAIN_ID, kav10Address: await KAV10.getAddress(),
+      receivingNodes: setup.receivingNodes, publisherIdentityId: setup.publisherIdentityId,
+      receiverIdentityIds: setup.receiverIdentityIds, contextGraphId: setup.cgId,
+      id: kaId, preUpdateMerkleRootCount: 1n,
+      newMerkleRoot: ethers.keccak256(ethers.toUtf8Bytes('legacy-zero-grown')),
+      newByteSize: 1001n, mintKnowledgeAssetsAmount: 0n, knowledgeAssetsToBurn: [],
+      updateOperationId: 'legacy-zero-growth-update', author: setup.creator,
+    };
+    for (const underpaid of [0n, required - 1n]) {
+      const up = await buildUpdateParams({ ...args, newTokenAmount: underpaid });
+      await expect(KAV10.connect(setup.creator).update(up))
+        .to.be.revertedWithCustomError(KAV10, 'InvalidTokenAmount')
+        .withArgs(underpaid === 0n ? 1n : required, underpaid);
+    }
+    await KAV10.connect(setup.creator).update(await buildUpdateParams({ ...args, newTokenAmount: required }));
+    expect(await DKGKnowledgeAssets.getTokenAmount(kaId)).to.equal(required);
+    expect(await DKGKnowledgeAssets.getByteSize(kaId)).to.equal(1001n);
+  });
+
   it('update: metadata-only update keeps kaId + owner stable and appends to the merkle-root history', async () => {
     const setup = await setupRegisteredAgentPublish();
 
