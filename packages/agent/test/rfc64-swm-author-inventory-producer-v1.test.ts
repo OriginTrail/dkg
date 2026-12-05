@@ -1,5 +1,7 @@
+import { paddedInventoryRows } from '../../../scripts/testing/swm-inventory-capacity.js';
 import { InventoryV1OpenError } from '../src/rfc64/inventory-v1/open-error.js';
 import { DatabaseSync } from 'node:sqlite';
+import { planRfc64InventoryRollbackV1, prepareRfc64InventoryForRollbackV1 } from '../src/rfc64/inventory-v1/rollback.js';
 import { isInventoryPersistenceFailure } from '../src/rfc64/inventory-persistence-failure.js';
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -10,6 +12,10 @@ import { ethers } from 'ethers';
 
 import {
   SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1,
+  MAX_LOCAL_SWM_AUTHOR_INVENTORY_BYTES,
+  MAX_SWM_AUTHOR_INVENTORY_ROWS_BYTES_V1,
+  LOCAL_SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V2,
+  assertLocalSwmInventoryBinding,
   computeSwmAuthorInventoryHeadObjectDigestV1,
   computeSwmAuthorInventoryRowsDigestV1,
   computeSwmAuthorInventoryScopeDigestV1,
@@ -81,6 +87,119 @@ afterEach(() => {
 });
 
 describe('RFC-64 SWM author inventory producer', () => {
+  it('reopens a larger signed inventory and replays the original mutation without signing twice', async () => {
+    const inventory = await createInventory();
+    const first = await maintainRfc64SwmAuthorInventoryV1(inventory, input(ROW_A));
+    expect(first.snapshot.head.objectType).toBe(SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1);
+    const home = directories[0]!;
+    expect(planRfc64InventoryRollbackV1(home, 6).action).toBe('none');
+    inventory.close();
+    const legacyReady = await prepareRfc64InventoryForRollbackV1(home, 6);
+    expect(legacyReady.outcome).toBe('compatible');
+    legacyReady.release();
+    const writer = await openInventoryV1(home);
+    foundations.push(writer);
+    const rows = Array.from({ length: 21000 }, (_, i) =>
+      row(String(100 + i), `draft-${i}`, `share-${i}`, '33', '44'));
+    const sign = vi.fn((digest: `0x${string}`) => wallet.signMessage(digest));
+    const second = await mergeRfc64SwmAuthorInventoryRowsV1(writer, exactMergeInput(rows, sign));
+    expect(second.snapshot.head.objectType).toBe(LOCAL_SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V2);
+    expect(second.snapshot.head.payload.previousHeadDigest).toBe(first.snapshot.head.objectDigest);
+    expect(second.snapshot.head.payload.totalRows).toBe('21001');
+    await verifyControlEnvelopeIssuerSignatureV1(second.snapshot.head);
+    expect(() => planRfc64InventoryRollbackV1(home, 6)).toThrow('persisted local V2');
+    writer.close();
+    const beforeChange = vi.fn();
+    for (const target of [6, 5, 0]) {
+      await expect(prepareRfc64InventoryForRollbackV1(home, target, { beforeChange }))
+        .rejects.toMatchObject({ reason: 'incompatible-inventory-head' });
+    }
+    expect(beforeChange).not.toHaveBeenCalled();
+    const reopened = await openInventoryV1(home);
+    foundations.push(reopened);
+    const persisted = reopened.readSwmAuthorInventorySnapshotV1(SCOPE_DIGEST, AUTHOR)!;
+    expect(persisted.head.objectDigest).toBe(second.snapshot.head.objectDigest);
+    assertLocalSwmInventoryBinding(persisted);
+    expect(persisted.rows[0]).toEqual(ROW_A);
+    expect(persisted.rows.at(-1)).toEqual(rows.at(-1));
+    const replay = await mergeRfc64SwmAuthorInventoryRowsV1(reopened, exactMergeInput([rows.at(-1)!], sign));
+    expect(replay.status).toBe('existing');
+    expect(replay.snapshot.head.objectDigest).toBe(second.snapshot.head.objectDigest);
+    expect(sign).toHaveBeenCalledTimes(1);
+  }, 120000);
+
+  it('crosses the wire limit by single upsert and binds VM-confirmed removals after reopening', async () => {
+    const writer = await createInventory();
+    const signer = { issuer: AUTHOR, signDigest: vi.fn((digest: `0x${string}`) => wallet.signMessage(digest)) };
+    const rows = paddedInventoryRows(ROW_A, MAX_SWM_AUTHOR_INVENTORY_ROWS_BYTES_V1 - 1, 10_000);
+    const initial = await mergeRfc64SwmAuthorInventoryRowsV1(writer, exactMergeInput(rows, signer.signDigest));
+    expect(initial.snapshot.head.objectType).toBe(SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1);
+    const crossing = await maintainRfc64SwmAuthorInventoryV1(writer, { ...input(ROW_A), signer });
+    expect(crossing.status).toBe('applied');
+    expect(crossing.snapshot.head.objectType).toBe(LOCAL_SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V2);
+    expect(crossing.snapshot.head.payload.previousHeadDigest).toBe(initial.snapshot.head.objectDigest);
+    await verifyControlEnvelopeIssuerSignatureV1(crossing.snapshot.head);
+    writer.close();
+
+    const reopened = await openInventoryV1(directories[0]!);
+    foundations.push(reopened);
+    const replay = await maintainRfc64SwmAuthorInventoryV1(reopened, { ...input(ROW_A), signer });
+    expect(replay.status).toBe('existing');
+    expect(replay.snapshot.head.objectDigest).toBe(crossing.snapshot.head.objectDigest);
+    const added = await maintainRfc64SwmAuthorInventoryV1(reopened, { ...input(ROW_B), signer });
+    expect(added.snapshot.head.payload.previousHeadDigest).toBe(crossing.snapshot.head.objectDigest);
+
+    await verifyControlEnvelopeIssuerSignatureV1(added.snapshot.head);
+    const revised = await maintainRfc64SwmAuthorInventoryV1(reopened, { ...input(ROW_A_V2), signer });
+    expect(revised.snapshot.head.payload.previousHeadDigest).toBe(added.snapshot.head.objectDigest);
+    assertLocalSwmInventoryBinding(revised.snapshot);
+    await verifyControlEnvelopeIssuerSignatureV1(revised.snapshot.head);
+
+    const remove = (row: SwmAuthorInventoryRowV1) => removeRfc64SwmAuthorInventoryRowV1(reopened, {
+      scope: SCOPE, expectedRow: exactRemovalIdentity(row), issuedAt: input(row).issuedAt, signer,
+    });
+    const stale = await remove(ROW_A);
+    expect(stale.status).toBe('absent');
+    expect(stale.snapshot!.head.objectDigest).toBe(revised.snapshot.head.objectDigest);
+    const removed = await remove(ROW_A_V2);
+    expect(removed.status).toBe('applied');
+    expect(removed.snapshot!.head.objectType).toBe(LOCAL_SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V2);
+    expect(removed.snapshot!.head.payload.previousHeadDigest).toBe(revised.snapshot.head.objectDigest);
+    await verifyControlEnvelopeIssuerSignatureV1(removed.snapshot!.head);
+    assertLocalSwmInventoryBinding(removed.snapshot!);
+    const duplicate = await remove(ROW_A_V2);
+    expect(duplicate.status).toBe('absent');
+    expect(duplicate.snapshot!.head.objectDigest).toBe(removed.snapshot!.head.objectDigest);
+
+    const below = await remove(ROW_B);
+    expect(below.snapshot!.head.objectType).toBe(SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1);
+    expect(below.snapshot!.head.payload.previousHeadDigest).toBe(removed.snapshot!.head.objectDigest);
+    expect(below.snapshot!.rows).toEqual(initial.snapshot.rows);
+    assertLocalSwmInventoryBinding(below.snapshot!);
+    await verifyControlEnvelopeIssuerSignatureV1(below.snapshot!.head);
+    expect(signer.signDigest).toHaveBeenCalledTimes(6);
+  }, 120_000);
+
+  it('retains the signed predecessor when an individually valid batch exceeds the local capacity after merge', async () => {
+    const writer = await createInventory();
+    const signer = vi.fn((digest: `0x${string}`) => wallet.signMessage(digest));
+    const before = await mergeRfc64SwmAuthorInventoryRowsV1(writer, exactMergeInput([ROW_A], signer));
+    const incoming = paddedInventoryRows(ROW_A, MAX_LOCAL_SWM_AUTHOR_INVENTORY_BYTES - 1);
+    await expect(mergeRfc64SwmAuthorInventoryRowsV1(writer, exactMergeInput(incoming, signer)))
+      .rejects.toMatchObject({
+        code: 'swm-inventory-producer-input',
+        cause: { code: 'swm-inventory-too-large' },
+      });
+    expect(signer).toHaveBeenCalledTimes(1);
+    writer.close();
+    const reopened = await openInventoryV1(directories[0]!);
+    foundations.push(reopened);
+    const persisted = reopened.readSwmAuthorInventorySnapshotV1(SCOPE_DIGEST, AUTHOR)!;
+    expect(persisted).toEqual(before.snapshot);
+    assertLocalSwmInventoryBinding(persisted);
+    await verifyControlEnvelopeIssuerSignatureV1(persisted.head);
+  }, 120_000);
+
   it('initializes a multi-row inventory with one signature and replays idempotently', async () => {
     const inventory = await createInventory();
     const signDigest = vi.fn((digest: `0x${string}`) => wallet.signMessage(digest));
