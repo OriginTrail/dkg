@@ -24,6 +24,7 @@ const MIN_DURABLE_CATCHUP_PHASE_BUDGET_MS = 1_000;
 const DURABLE_CATCHUP_SETTLEMENT_GRACE_MS = 30_000;
 
 import type { CatchupPhaseProgress, CatchupPlaneCompletionEvidence } from './catchup-proof.js';
+import { catalogOwnsDurablePlane, legacyDurableSyncAllowed, type CatchupPlanesNotAttempted } from './catchup-durable-lane.js';
 import {
   SelectedLaneActivationWait,
   legacySharedMemoryLaneAllowed,
@@ -86,6 +87,8 @@ export interface CatchupJobResult {
     durable: CatchupPlaneCompletionEvidence & { verifiedPrivateOnlyPeers: number };
     sharedMemory: CatchupPlaneCompletionEvidence;
   };
+  /** Requested planes no peer was asked for; see `CatchupPlanesNotAttempted`. */
+  planesNotAttempted?: CatchupPlanesNotAttempted;
   diagnostics?: {
     noProtocolPeers: number;
     durable: {
@@ -205,24 +208,6 @@ function catchupPlaneNotAttempted(
   reason: CatchupPlaneNotAttemptedReason,
 ): CatchupPlaneNotAttempted {
   return { kind: 'catchup-plane-not-attempted', reason };
-}
-
-/**
- * Ask the agent for its canonical durable-lane decision. The compatibility
- * fallback below is only for an older agent that does not expose this method.
- */
-async function legacyDurableSyncAllowed(agent: any, contextGraphId: string): Promise<boolean> {
-  if (typeof agent.canUseLegacyDurableSyncForContextGraphV1 === 'function') {
-    return agent.canUseLegacyDurableSyncForContextGraphV1(contextGraphId);
-  }
-  if (typeof agent.resolveRfc64CatalogReceiverAuthorityV1 !== 'function'
-    || agent.resolveRfc64CatalogReceiverAuthorityV1(contextGraphId).legacySyncAllowed) return true;
-  // An approved private member can use the legacy member lane for root SWM
-  // while RFC-64 has no private receiver authority. Its finalized VM must be
-  // allowed through the same member proof; otherwise catch-up permanently
-  // leaves the durable plane unverified even when the curator can serve it.
-  return typeof agent.rfc64PrivateRootSwmOnLegacyLaneV1 === 'function'
-    && await agent.rfc64PrivateRootSwmOnLegacyLaneV1(contextGraphId) === true;
 }
 
 /** `Rfc64SwmRecoveryTargetRevokedErrorV1`, thrown by a selected lane whose lease is not current. */
@@ -1027,6 +1012,9 @@ class WorkerCatchupRunner implements CatchupRunner {
         // false-ready window before the route can reject that partial result.
         return null;
       }
+      case 'catalogOwnsDurablePlane':
+        // Asked once, after a walk whose durable requests were all refused.
+        return catalogOwnsDurablePlane(agent, (args as [string])[0]);
       default:
         throw new Error(`Unknown catch-up worker invoke method: ${method}`);
     }

@@ -8,12 +8,18 @@ export function ownProcess(child, { label = 'Owned child', graceMs = 1200, killT
   let result;
   let stopping;
   const capture = (previous, chunk) => (previous + chunk.toString()).slice(-2 * 1024 * 1024);
-  child.stdout?.on('data', (chunk) => { stdout = capture(stdout, chunk); });
-  child.stderr?.on('data', (chunk) => { stderr = capture(stderr, chunk); });
-  child.once('error', (error) => { spawnError = error; });
+  const onStdout = (chunk) => { stdout = capture(stdout, chunk); };
+  const onStderr = (chunk) => { stderr = capture(stderr, chunk); };
+  const onError = (error) => { spawnError = error; };
+  child.stdout?.on('data', onStdout);
+  child.stderr?.on('data', onStderr);
+  child.once('error', onError);
   // close, not exit, proves stdio has drained and retains late failure diagnostics.
   const closed = new Promise((resolve) => child.once('close', (code, signal) => {
     result = { code, signal, error: spawnError };
+    child.stdout?.off('data', onStdout);
+    child.stderr?.off('data', onStderr);
+    child.off('error', onError);
     resolve(result);
   }));
   const failure = () => new Error(`${label} closed (code ${result?.code}, signal ${result?.signal})${spawnError ? `: ${spawnError.message}` : ''}`);

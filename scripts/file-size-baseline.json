@@ -51,7 +51,7 @@
     "packages/agent/src/rfc64/public-catalog-native-transport-v1.ts": 1146,
     "packages/agent/src/rfc64/public-catalog-receiver-v1.ts": 1522,
     "packages/agent/src/rfc64/public-catalog-service-v1.ts": 2105,
-    "packages/agent/src/rfc64/public-catalog-transport-v1.ts": 1237,
+    "packages/agent/src/rfc64/public-catalog-transport-v1.ts": 1221,
     "packages/agent/src/sync/backpressure.ts": 902,
     "packages/agent/src/sync/durable-integrity.ts": 1776,
     "packages/agent/src/sync/requester/durable-sync.ts": 1121,

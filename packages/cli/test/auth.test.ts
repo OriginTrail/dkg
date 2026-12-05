@@ -204,10 +204,15 @@ describe('httpAuthGuard', () => {
   it("lets through only the marketplace gateway's exact routes, which check access keys themselves", async () => {
     expect((await fetch(`${baseUrl}/api/marketplace/v1/chat/completions`, { method: 'POST', body: '{}' })).status).toBe(200);
     expect((await fetch(`${baseUrl}/api/marketplace/v1/models`)).status).toBe(200);
+    expect((await fetch(`${baseUrl}/api/marketplace/v1/calls`)).status).toBe(200);
+    expect((await fetch(`${baseUrl}/api/marketplace/v1/calls/run`, { method: 'POST', body: '{}' })).status).toBe(200);
     for (const [path, method] of [
       ['/api/marketplace/v1/chat/completions', 'GET'],
       ['/api/marketplace/v1/models', 'POST'],
       ['/api/marketplace/v1/chat/completions/x', 'POST'],
+      ['/api/marketplace/v1/calls', 'POST'],
+      ['/api/marketplace/v1/calls/run', 'GET'],
+      ['/api/marketplace/v1/calls/run/x', 'POST'],
       ['/api/marketplace/v1/embeddings', 'POST'],
       ['/api/marketplace/plan', 'GET'],
       ['/api/marketplace/keys', 'GET'],

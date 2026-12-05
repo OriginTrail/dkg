@@ -55,4 +55,23 @@ describe('catch-up status compatibility', () => {
       status: 'done', jobStatus: 'done', durablePlane: 'not-applicable',
     });
   });
+
+  it('carries a VM plane left to the catalog in the result, with no new job state', () => {
+    // A registered public graph whose VM its RFC-64 catalog owns: the job is
+    // done, the VM still applies, and the run says why no peer was asked.
+    const job: CatchupJob = {
+      jobId: 'catalog-owned-vm-job', contextGraphId: 'registered-public-graph',
+      includeWorkspace: true, status: 'done', queuedAt: 1,
+      durablePlane: 'required',
+      result: {
+        connectedPeers: 2, syncCapablePeers: 2, peersTried: 2, peersResponded: 2, peersSucceeded: 2,
+        deferredBackpressure: 0, dataSynced: 0, sharedMemorySynced: 0, denied: false, deniedPeers: 0,
+        planesNotAttempted: { durable: 'catalog-owned' },
+      },
+    };
+    const wire = toCatchupStatusResponse(job);
+    expect(wire).toMatchObject({ status: 'done', jobStatus: 'done', durablePlane: 'required' });
+    expect(wire.result?.planesNotAttempted).toEqual({ durable: 'catalog-owned' });
+    expect(wire.error).toBeUndefined();
+  });
 });

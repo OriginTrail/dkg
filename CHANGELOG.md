@@ -4,6 +4,12 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ## [Unreleased]
 
+### Fixed
+
+- A git-based update whose build fails now logs the last 30 lines of stdout
+  and stderr, so an error reported by pnpm identifies the failed package.
+  Output excerpts are bounded and terminal control sequences are stripped.
+
 ## [10.1.3] - 2026-11-27
 
 10.1.3 fixes problems found since 10.1.2. Publications confirmed on chain
