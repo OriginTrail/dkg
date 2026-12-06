@@ -63,6 +63,13 @@ A release can move a local store to a newer schema that older releases refuse.
 - 10.0.26 moves the RFC-64 inventory database
   (`rfc64-sync/inventory-v1.sqlite3`) to schema v6. Releases from 10.0.17 to
   10.0.25 open schema v5 at most and stop at start-up on schema v6.
+- A local author inventory that grows beyond the v1 envelope limit persists a
+  signed V2 head. The current rollback targets, including 10.1.3, only read v1
+  heads. After the first V2 write, an attempted rollback refuses while that
+  head persists, even if the SQLite schema version matches or a pre-migration
+  copy exists. Keep the complete inventory with a qualified reader. Before a
+  V2 head exists, normal store rollback rules apply.
+
 - `dkg rollback` lowers the database from v6 to v5. Schema v6 adds only the
   retry history of private placement repairs, which 10.0.25 does not use, so
   every row 10.0.25 reads is kept, including those written after the update.
