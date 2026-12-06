@@ -64,6 +64,9 @@ export class CandidateSwmAuthorInventoryV1 {
     const key = (scope: Digest32V1, author: EvmAddressV1) => encodeSwmAuthorInventoryKeyV1(scope, author, host.error);
     this.paged = new PagedInventoryAuthority({
       db: () => { host.assertOpen(); return host.db(); },
+      // Paged SQL refuses on a closed store, like the connection accessor above.
+      prepare: sql => { host.assertOpen(); return host.prepare(sql); },
+      statement: operation => host.statement(operation),
       read: operation => host.read(operation),
       write: (label, operation, unknown) => host.write(label, operation, unknown && {
         resolve: unknown.resolve, retry: operation, resolvedCommittedResult: unknown.committed,

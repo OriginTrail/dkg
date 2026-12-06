@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync, SQLInputValue, StatementSync } from 'node:sqlite';
 import {
   assertCanonicalDeterministicUalV1, assertLocalSwmInventoryBinding, computeSwmAuthorInventoryScopeDigestV1,
   deriveSwmAuthorInventoryScopeFromHeadV1, SwmAuthorInventoryCodecErrorV1, type Digest32V1, type EvmAddressV1,
@@ -32,7 +32,11 @@ interface MutationOutcome {
 }
 
 export interface PagedAuthorityHost {
+  /** The current connection: only to notice a reopen, which invalidates prepared statements. */
   db(): DatabaseSync;
+  /** The store's managed SQL executor, the same as its flat inventory's: per-call timing and the write deadline. */
+  prepare(sql: string): StatementSync;
+  statement<T>(operation: () => T): T;
   read<T>(body: () => T): T;
   /** With `indeterminate`, an unknown COMMIT is resolved after the store reopens, and `body` runs once more if it did not commit. */
   write<T>(label: string, body: () => T, indeterminate?: Readonly<{
@@ -103,6 +107,16 @@ export class PagedInventoryAuthority implements PagedSwmInventoryCapabilityV1 {
     }
   }
 
+  /** One statement on the current connection, through the managed executor. */
+  private sql(text: string) {
+    const statement = this.host.prepare(text);
+    return {
+      get: (...params: SQLInputValue[]) => this.host.statement(() => statement.get(...params)),
+      all: (...params: SQLInputValue[]) => this.host.statement(() => statement.all(...params)),
+      run: (...params: SQLInputValue[]) => this.host.statement(() => statement.run(...params)),
+    };
+  }
+
   private store(namespace: string) {
     const db = this.host.db();
     if (this.cache?.db !== db || this.cache.namespace !== namespace) this.cache = { db, namespace };
@@ -112,12 +126,14 @@ export class PagedInventoryAuthority implements PagedSwmInventoryCapabilityV1 {
   /** Bound to the current connection: a reopened store gets a new index. */
   private index(namespace: Digest32V1) {
     const store = this.store(namespace);
-    return store.index ??= new PagedInventoryIndex(store.db, namespace);
+    return store.index ??= new PagedInventoryIndex(store.db, namespace, {
+      prepare: sql => this.host.prepare(sql), statement: operation => this.host.statement(operation),
+    });
   }
 
   private head(namespace: Digest32V1, issuer: EvmAddressV1): SignedPagedInventoryHead | null {
     const store = this.store(namespace);
-    const value = store.db.prepare('SELECT head_json FROM rfc64_swm_paged_heads WHERE namespace=?').get(namespace);
+    const value = this.sql('SELECT head_json FROM rfc64_swm_paged_heads WHERE namespace=?').get(namespace);
     if (!value) return null;
     const raw = value.head_json;
     if (store.raw === raw && store.head?.issuer === issuer) return store.head;
@@ -136,7 +152,7 @@ export class PagedInventoryAuthority implements PagedSwmInventoryCapabilityV1 {
 
   /** The stored head's digest without verifying it: only to decide an unknown COMMIT outcome. */
   private storedHeadDigest(namespace: Digest32V1): string | null {
-    const value = this.host.db().prepare('SELECT head_json FROM rfc64_swm_paged_heads WHERE namespace=?').get(namespace);
+    const value = this.sql('SELECT head_json FROM rfc64_swm_paged_heads WHERE namespace=?').get(namespace);
     try {
       return value ? String(JSON.parse(String(value.head_json)).objectDigest) : null;
     } catch {
@@ -146,12 +162,12 @@ export class PagedInventoryAuthority implements PagedSwmInventoryCapabilityV1 {
 
   state(namespace: Digest32V1, _author: EvmAddressV1): PagedInventoryStateV1 {
     return this.host.read(() => this.isActive(namespace) ? 'active'
-      : this.host.db().prepare('SELECT 1 FROM rfc64_swm_paged_migrations WHERE namespace=?').get(namespace) ? 'converting' : 'none');
+      : this.sql('SELECT 1 FROM rfc64_swm_paged_migrations WHERE namespace=?').get(namespace) ? 'converting' : 'none');
   }
 
   /** Inside the caller's transaction. */
   isActive(namespace: Digest32V1): boolean {
-    return this.host.db().prepare('SELECT 1 FROM rfc64_swm_paged_heads WHERE namespace=?').get(namespace) !== undefined;
+    return this.sql('SELECT 1 FROM rfc64_swm_paged_heads WHERE namespace=?').get(namespace) !== undefined;
   }
 
   /** Inside the caller's read transaction. */
@@ -168,7 +184,7 @@ export class PagedInventoryAuthority implements PagedSwmInventoryCapabilityV1 {
 
   /** Inside the caller's transaction. Flat writes stop once a conversion is staged. */
   assertLegacyWritable(namespace: Digest32V1): void {
-    if (this.host.db().prepare('SELECT 1 FROM rfc64_swm_paged_heads WHERE namespace=? UNION ALL SELECT 1 FROM rfc64_swm_paged_migrations WHERE namespace=? LIMIT 1')
+    if (this.sql('SELECT 1 FROM rfc64_swm_paged_heads WHERE namespace=? UNION ALL SELECT 1 FROM rfc64_swm_paged_migrations WHERE namespace=? LIMIT 1')
       .get(namespace, namespace)) {
       throw this.host.error('swm-inventory-paged-authority', 'this private inventory is converting or converted to pages');
     }
@@ -178,7 +194,7 @@ export class PagedInventoryAuthority implements PagedSwmInventoryCapabilityV1 {
   scopes(): readonly SwmAuthorInventoryScopeV1[] {
     const scopes: SwmAuthorInventoryScopeV1[] = [];
     let damaged = 0;
-    for (const record of this.host.db().prepare('SELECT namespace,head_json FROM rfc64_swm_paged_heads').all()) {
+    for (const record of this.sql('SELECT namespace,head_json FROM rfc64_swm_paged_heads').all()) {
       try {
         const head: SignedPagedInventoryHead = JSON.parse(String(record.head_json));
         verifyPagedInventoryHead(head, record.namespace as Digest32V1, head.payload.scope.authorAddress);
@@ -296,7 +312,7 @@ export class PagedInventoryAuthority implements PagedSwmInventoryCapabilityV1 {
   }
 
   private save(namespace: Digest32V1, head: SignedPagedInventoryHead) {
-    this.host.db().prepare('INSERT INTO rfc64_swm_paged_heads(namespace,head_json) VALUES(?,?) ON CONFLICT(namespace) DO UPDATE SET head_json=excluded.head_json')
+    this.sql('INSERT INTO rfc64_swm_paged_heads(namespace,head_json) VALUES(?,?) ON CONFLICT(namespace) DO UPDATE SET head_json=excluded.head_json')
       .run(namespace, JSON.stringify(head));
   }
 
@@ -314,10 +330,9 @@ export class PagedInventoryAuthority implements PagedSwmInventoryCapabilityV1 {
 
   private discardConversion(namespace: Digest32V1): void {
     this.host.write('discard staged paged inventory', () => {
-      const db = this.host.db();
-      if (db.prepare('SELECT 1 FROM rfc64_swm_paged_heads WHERE namespace=?').get(namespace)) return;
-      db.prepare('DELETE FROM rfc64_swm_paged_nodes WHERE namespace=?').run(namespace);
-      db.prepare('DELETE FROM rfc64_swm_paged_migrations WHERE namespace=?').run(namespace);
+      if (this.sql('SELECT 1 FROM rfc64_swm_paged_heads WHERE namespace=?').get(namespace)) return;
+      this.sql('DELETE FROM rfc64_swm_paged_nodes WHERE namespace=?').run(namespace);
+      this.sql('DELETE FROM rfc64_swm_paged_migrations WHERE namespace=?').run(namespace);
     });
   }
 
@@ -338,10 +353,9 @@ export class PagedInventoryAuthority implements PagedSwmInventoryCapabilityV1 {
       const cursor = this.host.write('stage verified flat inventory pages', () => {
         if (this.head(namespace, issuer)) return null;
         if (this.host.legacyDigest(namespace, issuer) !== source) throw this.restart('flat inventory changed during conversion');
-        const db = this.host.db();
         // Each batch uses the current connection's index.
         const index = this.index(namespace);
-        const state = db.prepare('SELECT legacy_digest,next_row,root_json FROM rfc64_swm_paged_migrations WHERE namespace=?').get(namespace);
+        const state = this.sql('SELECT legacy_digest,next_row,root_json FROM rfc64_swm_paged_migrations WHERE namespace=?').get(namespace);
         if (state && state.legacy_digest !== source) throw this.restart('staged conversion belongs to another flat inventory');
         let next = state ? Number(state.next_row) : 0;
         let after: Root;
@@ -360,7 +374,7 @@ export class PagedInventoryAuthority implements PagedSwmInventoryCapabilityV1 {
           this.integrity(() => index.apply(patch));
           after = patch.after;
         }
-        db.prepare('INSERT INTO rfc64_swm_paged_migrations VALUES(?,?,?,?) ON CONFLICT(namespace) DO UPDATE SET next_row=excluded.next_row,root_json=excluded.root_json')
+        this.sql('INSERT INTO rfc64_swm_paged_migrations VALUES(?,?,?,?) ON CONFLICT(namespace) DO UPDATE SET next_row=excluded.next_row,root_json=excluded.root_json')
           .run(namespace, source, next, JSON.stringify(after));
         return { next, after };
       });
@@ -389,8 +403,7 @@ export class PagedInventoryAuthority implements PagedSwmInventoryCapabilityV1 {
     this.host.write('activate paged private inventory', () => {
       if (this.head(namespace, issuer)) return;
       if (this.host.legacyDigest(namespace, issuer) !== source) throw this.restart('flat inventory changed before activation');
-      const db = this.host.db();
-      const state = db.prepare('SELECT next_row,root_json FROM rfc64_swm_paged_migrations WHERE namespace=? AND legacy_digest=?').get(namespace, source);
+      const state = this.sql('SELECT next_row,root_json FROM rfc64_swm_paged_migrations WHERE namespace=? AND legacy_digest=?').get(namespace, source);
       let staged: Root | undefined;
       try {
         staged = state ? parseRoot(state.root_json) : undefined;
@@ -401,7 +414,7 @@ export class PagedInventoryAuthority implements PagedSwmInventoryCapabilityV1 {
         throw this.restart('staged conversion changed before activation');
       }
       this.save(namespace, signed);
-      db.prepare('DELETE FROM rfc64_swm_paged_migrations WHERE namespace=?').run(namespace);
+      this.sql('DELETE FROM rfc64_swm_paged_migrations WHERE namespace=?').run(namespace);
       // One authority per scope: the flat copy goes in the same transaction.
       this.host.dropLegacy(namespace, issuer, source);
     }, {

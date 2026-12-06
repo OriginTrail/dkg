@@ -322,6 +322,24 @@ describe('registered private SWM inventories that outgrow the flat head', () => 
     for (const n of [0, 1, 2, 3]) expect(store.readSwmAuthorInventoryRowV1(SCOPE_DIGEST, AUTHOR, row(n).kaUal)).toEqual(row(n));
   });
 
+  it("holds paged SQL to the store's statement budget, then reopens and reads again", async () => {
+    const { store } = await pagedInventory([0, 1, 2]);
+    let offset = 0;
+    const now = performance.now.bind(performance);
+    vi.spyOn(performance, 'now').mockImplementation(() => now() + offset);
+    const prepare = DatabaseSync.prototype.prepare;
+    vi.spyOn(DatabaseSync.prototype, 'prepare').mockImplementation(function (this: DatabaseSync, sql: string) {
+      const statement = prepare.call(this, sql);
+      if (!sql.startsWith('SELECT head_json FROM rfc64_swm_paged_heads')) return statement;
+      // The paged head read takes just over the 10 s a single statement may take.
+      return { get: (...params: never[]) => { const value = statement.get(...params); offset += 10_001; return value; } } as never;
+    });
+    expect(thrown(() => store.readSwmAuthorInventoryRowV1(SCOPE_DIGEST, AUTHOR, row(0).kaUal)))
+      .toMatchObject({ code: 'latency-budget-exceeded' });
+    vi.mocked(DatabaseSync.prototype.prepare).mockRestore();
+    expect(store.readSwmAuthorInventoryRowV1(SCOPE_DIGEST, AUTHOR, row(0).kaUal)).toEqual(row(0));
+  });
+
   it('gives up as a retryable persistence failure when the head keeps moving', async () => {
     const { store } = await pagedInventory([0, 1, 2]);
     let competing = 20;

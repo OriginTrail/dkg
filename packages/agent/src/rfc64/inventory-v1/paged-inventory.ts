@@ -164,6 +164,14 @@ function transactionActive(db: DatabaseSync): boolean {
   db.exec('ROLLBACK');
   return false;
 }
+/** How the index runs its SQL. A store passes its managed executor (per-call timing and write deadline). */
+export interface PagedInventorySqlExecutor {
+  prepare(sql: string): StatementSync;
+  statement<T>(operation: () => T): T;
+}
+function directExecutor(db: DatabaseSync): PagedInventorySqlExecutor {
+  return { prepare: sql => db.prepare(sql), statement: operation => operation() };
+}
 function newMetrics() {
   return { pagesRead: 0, pagesWritten: 0, rowsRead: 0, rowsWritten: 0, bytesRead: 0, bytesWritten: 0 };
 }
@@ -179,26 +187,30 @@ export class PagedInventoryIndex {
   private readonly write: StatementSync;
   private readonly remove: StatementSync;
   private readonly patches = new WeakMap<PagedInventoryPatch, Writes>();
-  constructor(private readonly db: DatabaseSync, private readonly namespace: string) {
+  constructor(
+    private readonly db: DatabaseSync,
+    private readonly namespace: string,
+    private readonly sql: PagedInventorySqlExecutor = directExecutor(db),
+  ) {
     checkNamespace(namespace);
     // Read identity indices as bounded UTF-8 bytes. node:sqlite can truncate a
     // stored TEXT value at NUL or substitute U+FFFD for malformed input.
-    this.read = db.prepare(`SELECT
+    this.read = sql.prepare(`SELECT
       CASE WHEN length(body) BETWEEN 1 AND 16384 THEN body END AS body,
       CASE WHEN length(CAST(assertion_coordinate AS BLOB)) <= 256
         THEN CAST(assertion_coordinate AS BLOB) END AS coordinate_bytes,
       CASE WHEN length(CAST(share_operation_id AS BLOB)) <= 256
         THEN CAST(share_operation_id AS BLOB) END AS operation_bytes
       FROM rfc64_swm_paged_nodes WHERE namespace=? AND id=?`);
-    this.write = db.prepare(`INSERT INTO rfc64_swm_paged_nodes
+    this.write = sql.prepare(`INSERT INTO rfc64_swm_paged_nodes
       (namespace,id,body,assertion_coordinate,share_operation_id) VALUES (?,?,?,?,?)
       ON CONFLICT(namespace,id) DO UPDATE SET body=excluded.body,
       assertion_coordinate=excluded.assertion_coordinate, share_operation_id=excluded.share_operation_id`);
-    this.remove = db.prepare('DELETE FROM rfc64_swm_paged_nodes WHERE namespace=? AND id=?');
+    this.remove = sql.prepare('DELETE FROM rfc64_swm_paged_nodes WHERE namespace=? AND id=?');
   }
   resetMetrics(): void { Object.assign(this.metrics, newMetrics()); }
   private load(ref: PagedInventoryRoot): EncodedPage {
-    const stored = this.read.get(this.namespace, ref.id);
+    const stored = this.sql.statement(() => this.read.get(this.namespace, ref.id));
     if (!(stored?.body instanceof Uint8Array) || stored.body.byteLength > MAX_PAGE_BYTES) fail('missing or oversized stored page');
     this.metrics.pagesRead++;
     this.metrics.bytesRead += stored.body.byteLength;
@@ -308,14 +320,14 @@ export class PagedInventoryIndex {
     if (!writes) fail('unknown or already applied patch');
     this.patches.delete(patch);
     for (const id of writes.drop) {
-      if (this.remove.run(this.namespace, id).changes !== 1) fail('missing removal predecessor');
+      if (this.sql.statement(() => this.remove.run(this.namespace, id)).changes !== 1) fail('missing removal predecessor');
       this.metrics.pagesWritten++;
       if (id.length === 64) this.metrics.rowsWritten++;
     }
     for (const { ref, page, text } of writes.put) {
       const bytes = Buffer.from(text);
-      this.write.run(this.namespace, ref.id, bytes, page.kind === 'leaf' ? page.row.assertionCoordinate : null,
-        page.kind === 'leaf' ? page.row.shareOperationId : null);
+      this.sql.statement(() => this.write.run(this.namespace, ref.id, bytes,
+        page.kind === 'leaf' ? page.row.assertionCoordinate : null, page.kind === 'leaf' ? page.row.shareOperationId : null));
       this.metrics.pagesWritten++;
       this.metrics.bytesWritten += bytes.byteLength;
       if (page.kind === 'leaf') this.metrics.rowsWritten++;
