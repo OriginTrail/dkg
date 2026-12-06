@@ -2,7 +2,7 @@ import { retireFailedPromote, type PromoteRetirementApproval } from './promote-j
 import type { PromoteLockOperation } from './promote-lock-timing.js';
 import { bindUnstartedPromoteJob } from './bind-promote-recovery.js';
 import type { PromoteRecoveryBinding } from './promote-recovery-binding.js';
-import { reconcileRetainedShareUnlocked, validateShareReconciliationInput, type ShareReconciliationInput } from './share-reconciliation.js';
+import { reconcileRetainedShare, type ShareReconciliationInput } from './share-reconciliation.js';
 import { readShareCompletionEvidence, type ShareCompletionEvidence } from './share-completion-evidence.js';
 import { promoteSuccessTransition } from './async-promote-success.js';
 import { persistPromoteJobWithEvidence, type PromoteJobWriteDurability, type PromotePersistenceResult } from './promote-admission-persistence.js';
@@ -223,8 +223,7 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
   }
 
   async reconcileShare(input: ShareReconciliationInput) {
-    const expected = validateShareReconciliationInput(input);
-    return this.withMutationLock('reconcileShare', () => reconcileRetainedShareUnlocked(this.store, expected, this.graphUri));
+    return reconcileRetainedShare(this.store, input, this.graphUri, read => this.withMutationLock('reconcileShare', read));
   }
 
   private async listUnlocked(

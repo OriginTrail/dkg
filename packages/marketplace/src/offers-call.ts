@@ -33,11 +33,22 @@ import {
   type CallDefinition,
   type CallKind,
 } from './calls.js';
+import {
+  MARKETPLACE_NS,
+  isCount,
+  literalValue,
+  offerFieldsFrom,
+  offerFromWire,
+  offerQuadsOf,
+  offerToWire,
+  offerWith,
+  offersQueryOf,
+  signedOfferValues,
+  type OfferQuad,
+  type OfferWire,
+} from './offer-codec.js';
 import type { OfferKind, UnsignedOffer } from './offer-job.js';
-import { MARKETPLACE_NS, offersFromRows, scheduledPrice, serviceOfferSubject, type OfferQuad } from './offers.js';
-
-const RDF_TYPE = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
-const P = (name: string) => `${MARKETPLACE_NS}${name}`;
+import { offerPriceIn, offersFromRows } from './offers.js';
 
 /** A seller's signed offer of one call service, as its Knowledge Asset holds it. */
 export interface CallServiceOffer {
@@ -114,13 +125,10 @@ export const CALL_SERVICE_OFFER_TYPES = {
 };
 
 function signedFields(offer: Omit<CallServiceOffer, 'signature'>): Record<string, unknown> {
-  return {
-    seller: offer.seller, serviceId: offer.serviceId, serviceClass: offer.serviceClass, unit: offer.unit, kind: offer.kind,
-    contextGraphId: offer.contextGraphId, target: offer.target, definitionDigest: offer.definitionDigest, maxRows: offer.maxRows,
-    maxResultBytes: offer.maxResultBytes, timeoutMs: offer.timeoutMs, capacity: offer.capacity ?? 0, peerId: offer.peerId,
-    pricePerUnit: offer.pricePerUnit, priceEpoch: offer.priceEpoch, nextPricePerUnit: offer.nextPricePerUnit ?? 0n,
-    validUntilEpoch: offer.validUntilEpoch, withdrawn: offer.withdrawn, signedAt: offer.signedAt,
-  };
+  return signedOfferValues(offer, {
+    kind: offer.kind, contextGraphId: offer.contextGraphId, target: offer.target, definitionDigest: offer.definitionDigest, maxRows: offer.maxRows,
+    maxResultBytes: offer.maxResultBytes, timeoutMs: offer.timeoutMs,
+  });
 }
 
 /** The digest a call service's offer's signature is over. */
@@ -149,7 +157,7 @@ export function callServiceOfferSignerOf(domain: MarketplaceDomain, offer: CallS
 
 /** The offer as one epoch sees it; `null` once withdrawn, after its last epoch, or before its schedule starts. */
 export function callOfferIn(offer: CallServiceOffer, epoch: number): CallOffer | null {
-  const pricePerUnit = offer.withdrawn || epoch > offer.validUntilEpoch ? null : scheduledPrice(offer, epoch);
+  const pricePerUnit = offerPriceIn(offer, epoch);
   if (pricePerUnit === null) return null;
   return {
     seller: offer.seller, serviceId: offer.serviceId, serviceClass: offer.serviceClass, unit: 'call', kind: offer.kind, target: offer.target,
@@ -158,59 +166,20 @@ export function callOfferIn(offer: CallServiceOffer, epoch: number): CallOffer |
   };
 }
 
-const literal = (value: string | number | bigint | boolean) => JSON.stringify(String(value));
+/** A call service's own fields, as its offer's quads write them after the class and unit. */
+const CALL_FIELDS = ['kind', 'contextGraphId', 'target', 'definitionDigest', 'definition', 'maxRows', 'maxResultBytes', 'timeoutMs'] as const;
 
 export function callServiceOfferQuads(offer: CallServiceOffer): OfferQuad[] {
-  const subject = serviceOfferSubject(offer.signature);
-  const quad = (predicate: string, object: string): OfferQuad => ({ subject, predicate, object, graph: '' });
-  return [
-    quad(RDF_TYPE, P('CallServiceOffer')),
-    quad(P('seller'), literal(offer.seller)),
-    quad(P('serviceId'), literal(offer.serviceId.toLowerCase())),
-    quad(P('serviceClass'), literal('query')),
-    quad(P('unit'), literal(offer.unit)),
-    quad(P('kind'), literal(offer.kind)),
-    quad(P('contextGraphId'), literal(offer.contextGraphId)),
-    quad(P('target'), literal(offer.target)),
-    quad(P('definitionDigest'), literal(offer.definitionDigest)),
-    quad(P('definition'), literal(callDefinitionText(offer.definition))),
-    quad(P('maxRows'), literal(offer.maxRows)),
-    quad(P('maxResultBytes'), literal(offer.maxResultBytes)),
-    quad(P('timeoutMs'), literal(offer.timeoutMs)),
-    quad(P('capacity'), literal(offer.capacity ?? 0)),
-    quad(P('peerId'), literal(offer.peerId)),
-    quad(P('pricePerUnit'), literal(offer.pricePerUnit)),
-    quad(P('priceEpoch'), literal(offer.priceEpoch)),
-    quad(P('nextPricePerUnit'), literal(offer.nextPricePerUnit ?? 0n)),
-    quad(P('validUntilEpoch'), literal(offer.validUntilEpoch)),
-    quad(P('withdrawn'), literal(offer.withdrawn)),
-    quad(P('signedAt'), literal(offer.signedAt)),
-    quad(P('signature'), literal(offer.signature)),
-  ];
+  return offerQuadsOf('CallServiceOffer', offer, 'query', {
+    kind: offer.kind, contextGraphId: offer.contextGraphId, target: offer.target, definitionDigest: offer.definitionDigest,
+    definition: callDefinitionText(offer.definition), maxRows: offer.maxRows, maxResultBytes: offer.maxResultBytes, timeoutMs: offer.timeoutMs,
+  });
 }
-
-const FIELDS = [
-  'seller', 'serviceId', 'serviceClass', 'unit', 'kind', 'contextGraphId', 'target', 'definitionDigest', 'definition', 'maxRows',
-  'maxResultBytes', 'timeoutMs', 'capacity', 'peerId', 'pricePerUnit', 'priceEpoch', 'nextPricePerUnit', 'validUntilEpoch', 'withdrawn',
-  'signedAt', 'signature',
-] as const;
 
 /** The query for every call service's offer, over the Marketplace Context Graph's Verifiable Memory. */
 export function callServiceOffersQuery(): string {
-  const patterns = FIELDS.map((f) => `?offer <${P(f)}> ?${f} .`);
-  return `SELECT ?offer ${FIELDS.map((f) => `?${f}`).join(' ')} WHERE { ?offer <${RDF_TYPE}> <${P('CallServiceOffer')}> . ${patterns.join(' ')} }`;
+  return offersQueryOf('CallServiceOffer', CALL_FIELDS);
 }
-
-/** The value of a literal as a query returns it (`"5"`, `"5"^^<…>`). */
-function valueOf(term: unknown): string | undefined {
-  if (typeof term !== 'string') return undefined;
-  const match = /^"((?:[^"\\]|\\.)*)"(?:\^\^<[^>]*>|@[\w-]+)?$/s.exec(term);
-  return match ? (JSON.parse(`"${match[1]}"`) as string) : term;
-}
-
-const isCount = (value: string | undefined): value is string =>
-  value !== undefined && /^(0|[1-9]\d*)$/.test(value) && Number.isSafeInteger(Number(value));
-const isWei = (value: string | undefined): value is string => value !== undefined && /^(0|[1-9]\d*)$/.test(value);
 
 /** The definition an offer's literal holds, when it is one of a known kind; `undefined` otherwise. */
 function definitionOf(text: string | undefined): CallDefinition | undefined {
@@ -231,70 +200,34 @@ export function callServiceOffersFromBindings(rows: ReadonlyArray<Record<string,
   return offersFromRows(rows, callServiceOfferOf);
 }
 
+const QUERY = { serviceClass: SERVICE_CLASS_QUERY, written: 'query', unit: 'call' } as const;
+
 function callServiceOfferOf(row: Record<string, unknown>): CallServiceOffer | undefined {
-  const v = (f: (typeof FIELDS)[number]) => valueOf(row[f]);
-  const [seller, serviceId, digest, target, contextGraphId, peerId, signature] =
-    [v('seller'), v('serviceId'), v('definitionDigest'), v('target'), v('contextGraphId'), v('peerId'), v('signature')];
-  const [maxRows, maxResultBytes, timeoutMs, capacity] = [v('maxRows'), v('maxResultBytes'), v('timeoutMs'), v('capacity')];
-  const [price, priceEpoch, next, validUntil, withdrawn, signedAt] =
-    [v('pricePerUnit'), v('priceEpoch'), v('nextPricePerUnit'), v('validUntilEpoch'), v('withdrawn'), v('signedAt')];
-  if (!seller || !/^[1-9]\d*$/.test(seller) || !serviceId || !ethers.isHexString(serviceId, 32)) return undefined;
-  if (v('serviceClass') !== 'query' || v('unit') !== 'call' || !digest || !ethers.isHexString(digest, 32)) return undefined;
-  const definition = definitionOf(v('definition'));
-  if (!definition || definition.kind !== v('kind') || definition.contextGraphId !== contextGraphId || callTargetOf(definition) !== target) return undefined;
-  if (definitionDigestOf(definition) !== digest.toLowerCase() || callServiceIdOf(definition) !== serviceId.toLowerCase()) return undefined;
+  const fields = offerFieldsFrom(row, QUERY);
+  const [kind, contextGraphId, target, digest, text, maxRows, maxResultBytes, timeoutMs] = CALL_FIELDS.map((field) => literalValue(row[field]));
+  if (!fields || !digest || !ethers.isHexString(digest, 32)) return undefined;
+  const definition = definitionOf(text);
+  if (!definition || definition.kind !== kind || definition.contextGraphId !== contextGraphId || callTargetOf(definition) !== target) return undefined;
+  if (definitionDigestOf(definition) !== digest.toLowerCase() || callServiceIdOf(definition) !== fields.serviceId) return undefined;
   if (!isCanonicalDefinition(definition)) return undefined;
   if (!isCount(maxRows) || Number(maxRows) < 1 || Number(maxRows) > CALL_LIMITS.maxRows) return undefined;
   if (!isCount(maxResultBytes) || Number(maxResultBytes) < 1 || Number(maxResultBytes) > CALL_LIMITS.maxResultBytes) return undefined;
-  if (!isCount(timeoutMs) || Number(timeoutMs) < 1 || !isCount(capacity) || !peerId) return undefined;
-  if (!isWei(price) || price === '0' || !isWei(next) || !isCount(priceEpoch) || !isCount(validUntil) || !isCount(signedAt)) return undefined;
-  if ((withdrawn !== 'true' && withdrawn !== 'false') || !signature || !ethers.isHexString(signature)) return undefined;
-  return {
-    seller: BigInt(seller),
-    serviceId: serviceId.toLowerCase(),
-    serviceClass: SERVICE_CLASS_QUERY,
-    unit: 'call',
-    kind: definition.kind,
-    contextGraphId: definition.contextGraphId,
-    target: callTargetOf(definition),
-    definitionDigest: digest.toLowerCase(),
-    definition,
-    maxRows: Number(maxRows),
-    maxResultBytes: Number(maxResultBytes),
-    timeoutMs: Number(timeoutMs),
-    capacity: capacity === '0' ? null : Number(capacity),
-    peerId,
-    pricePerUnit: BigInt(price),
-    priceEpoch: Number(priceEpoch),
-    ...(next === '0' ? {} : { nextPricePerUnit: BigInt(next) }),
-    validUntilEpoch: Number(validUntil),
-    withdrawn: withdrawn === 'true',
-    signedAt: Number(signedAt),
-    signature,
-  };
+  if (!isCount(timeoutMs) || Number(timeoutMs) < 1) return undefined;
+  return offerWith<CallServiceOffer>(fields, {
+    kind: definition.kind, contextGraphId: definition.contextGraphId, target: callTargetOf(definition), definitionDigest: digest.toLowerCase(), definition,
+    maxRows: Number(maxRows), maxResultBytes: Number(maxResultBytes), timeoutMs: Number(timeoutMs),
+  });
 }
 
 /** A call service's offer as JSON keeps it: its amounts as decimal strings. */
-export type CallServiceOfferWire = Omit<CallServiceOffer, 'seller' | 'pricePerUnit' | 'nextPricePerUnit'> & {
-  seller: string;
-  pricePerUnit: string;
-  nextPricePerUnit?: string;
-};
+export type CallServiceOfferWire = OfferWire<CallServiceOffer>;
 
 export function callServiceOfferToWire(offer: CallServiceOffer): CallServiceOfferWire {
-  const { nextPricePerUnit, ...rest } = offer;
-  return {
-    ...rest, seller: offer.seller.toString(), pricePerUnit: offer.pricePerUnit.toString(),
-    ...(nextPricePerUnit === undefined ? {} : { nextPricePerUnit: nextPricePerUnit.toString() }),
-  };
+  return offerToWire(offer);
 }
 
 export function callServiceOfferFromWire(wire: CallServiceOfferWire): CallServiceOffer {
-  const { nextPricePerUnit, ...rest } = wire;
-  return {
-    ...rest, seller: BigInt(wire.seller), pricePerUnit: BigInt(wire.pricePerUnit),
-    ...(nextPricePerUnit === undefined ? {} : { nextPricePerUnit: BigInt(nextPricePerUnit) }),
-  };
+  return offerFromWire(wire);
 }
 
 /** What a call service offers, from the seller's settings and its definition as pinned now. */
