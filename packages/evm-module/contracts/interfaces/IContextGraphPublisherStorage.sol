@@ -25,6 +25,12 @@ interface IContextGraphPublisherStorage {
     /// @notice Closes the one-time fill of the existing graphs for good.
     function closeExistingGraphFill() external;
 
+    /// @notice True once a publisher has ever been added to the list of
+    ///         `contextGraphId`: at creation, by the fill, or by its owner. A
+    ///         graph from before OT-RFC-76 has no list until one is written.
+    ///         Emptying a list keeps it set: the graph is frozen, not reopened.
+    function hasList(uint256 contextGraphId) external view returns (bool);
+
     function isPublisher(uint256 contextGraphId, address publisher) external view returns (bool);
 
     function getPublishers(uint256 contextGraphId) external view returns (address[] memory);

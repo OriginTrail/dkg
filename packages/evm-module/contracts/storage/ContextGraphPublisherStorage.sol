@@ -25,6 +25,10 @@ import {IContextGraphPublisherStorage} from "../interfaces/IContextGraphPublishe
  *         swaps it. The facade decides who may change a list (the graph's NFT
  *         holder; the Hub only for the one-time fill of existing graphs).
  *
+ *         A graph from before OT-RFC-76 has no list until one is written
+ *         (`hasList`); until then the facade checks its authors against the
+ *         list the fill will write.
+ *
  *         Lookups and writes are constant-time: a position index sits next to
  *         each list, and removal moves the last entry into the gap.
  */
@@ -41,6 +45,8 @@ contract ContextGraphPublisherStorage is INamed, IVersioned, IContextGraphPublis
     mapping(uint256 contextGraphId => address[]) private _publishers;
     /// @dev Position of each listed publisher in `_publishers`, plus one (0 = absent).
     mapping(uint256 contextGraphId => mapping(address publisher => uint256)) private _positionPlusOne;
+    /// @dev Set by the first `addPublisher` of a graph and never cleared.
+    mapping(uint256 contextGraphId => bool) private _hasList;
 
     /// @inheritdoc IContextGraphPublisherStorage
     bool public override existingGraphFillClosed;
@@ -81,6 +87,7 @@ contract ContextGraphPublisherStorage is INamed, IVersioned, IContextGraphPublis
         if (_positionPlusOne[contextGraphId][publisher] != 0) return false;
         uint256 count = _publishers[contextGraphId].length;
         if (count >= MAX_PUBLISHERS) revert TooManyPublishers(contextGraphId, MAX_PUBLISHERS);
+        if (count == 0) _hasList[contextGraphId] = true;
         _publishers[contextGraphId].push(publisher);
         _positionPlusOne[contextGraphId][publisher] = count + 1;
         emit ContextGraphPublisherAdded(contextGraphId, publisher);
@@ -111,6 +118,11 @@ contract ContextGraphPublisherStorage is INamed, IVersioned, IContextGraphPublis
         if (existingGraphFillClosed) revert ExistingGraphFillAlreadyClosed();
         existingGraphFillClosed = true;
         emit ExistingGraphFillClosed();
+    }
+
+    /// @inheritdoc IContextGraphPublisherStorage
+    function hasList(uint256 contextGraphId) external view override returns (bool) {
+        return _hasList[contextGraphId];
     }
 
     /// @inheritdoc IContextGraphPublisherStorage

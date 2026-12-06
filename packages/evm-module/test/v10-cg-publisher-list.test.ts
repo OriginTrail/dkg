@@ -6,8 +6,9 @@
 // attestations): a KA enters a curated context graph only when its attested
 // author is on the graph's publisher list. Any wallet may send and pay. A PCA
 // sponsors and pays, and never makes a wallet a publisher. The lists live in
-// their own storage, survive a facade swap, and are filled once for graphs
-// that existed before the swap.
+// their own storage and survive a facade swap. A graph that existed before the
+// swap accepts its owner and roster (never a PCA) until its list is written,
+// in batches after the swap, with that same list.
 
 import { SignerWithAddress } from '@nomicfoundation/hardhat-ethers/signers';
 import { loadFixture } from '@nomicfoundation/hardhat-network-helpers';
@@ -247,7 +248,7 @@ describe('@integration OT-RFC-76 — publisher lists gate the KA author', functi
     }
   });
 
-  it('a graph made before the switch accepts its owner and roster after the fill, and no one else', async () => {
+  it('a graph made before the switch accepts its owner and roster, before and after the fill, and no PCA', async () => {
     const { accountId } = await createPca(pcaOwner, [owner, pcaWallet]);
     // As the 10.0.4 facade left it: PCA-curated, owner = a PCA wallet, a node
     // key on the roster, no publisher list.
@@ -255,32 +256,37 @@ describe('@integration OT-RFC-76 — publisher lists gate the KA author', functi
       owner.address, [author.address], 0, 0, 0, pcaOwner.address, accountId, ethers.ZeroHash,
     );
     const cgId = await f.CGS.getLatestContextGraphId();
+    const refused = async (kaAuthor: SignerWithAddress) => {
+      const { params, tokenAmount } = await publishParams(kaAuthor, cgId);
+      await fund(kaAuthor, tokenAmount);
+      await expect(f.KAL.connect(kaAuthor).publish(params)).to.be.revertedWithCustomError(
+        f.Facade,
+        'AuthorNotContextGraphPublisher',
+      );
+    };
 
+    // Between the switch and the graph's batch: the list the fill will write.
     const before = await publishParams(author, cgId);
     await fund(sender, before.tokenAmount);
-    await expect(f.KAL.connect(sender).publish(before.params)).to.be.revertedWithCustomError(
-      f.Facade,
-      'AuthorNotContextGraphPublisher',
-    );
+    await f.KAL.connect(sender).publish(before.params);
+    expect(await f.KAS.ownerOf(before.reservedKaId)).to.equal(author.address);
+    await refused(pcaWallet);
+    await refused(pcaOwner);
 
-    // The switch transaction's forwarded calls, sent through the Hub.
+    // The batch after the switch, and the close, sent through the Hub.
     const facadeAddress = await f.Facade.getAddress();
     await f.HubContract.forwardCall(
       facadeAddress,
-      f.Facade.interface.encodeFunctionData('fillExistingGraphPublishers', [1, ethers.MaxUint256]),
+      f.Facade.interface.encodeFunctionData('fillExistingGraphPublishers', [cgId, cgId]),
     );
     await f.HubContract.forwardCall(facadeAddress, f.Facade.interface.encodeFunctionData('closeExistingGraphFill'));
     expect(await f.Facade.getPublishers(cgId)).to.deep.equal([owner.address, author.address]);
 
-    await f.KAL.connect(sender).publish(before.params);
-    expect(await f.KAS.ownerOf(before.reservedKaId)).to.equal(author.address);
-
-    const theirs = await publishParams(pcaWallet, cgId);
-    await fund(pcaWallet, theirs.tokenAmount);
-    await expect(f.KAL.connect(pcaWallet).publish(theirs.params)).to.be.revertedWithCustomError(
-      f.Facade,
-      'AuthorNotContextGraphPublisher',
-    );
+    const after = await publishParams(author, cgId);
+    await fund(sender, after.tokenAmount);
+    await f.KAL.connect(sender).publish(after.params);
+    expect(await f.KAS.ownerOf(after.reservedKaId)).to.equal(author.address);
+    await refused(pcaWallet);
   });
 
   it('lists survive a facade swap; publishing waits for the KAL re-initialization', async () => {

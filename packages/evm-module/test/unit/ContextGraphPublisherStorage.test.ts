@@ -95,6 +95,27 @@ describe('@unit ContextGraphPublisherStorage', () => {
     );
   });
 
+  it('marks a graph as having a list from its first add, for good', async () => {
+    const [a, b] = [accounts[1].address, accounts[2].address];
+    expect(await Lists.hasList(CG)).to.equal(false);
+    // Removing from a graph without a list neither writes nor marks it.
+    await Lists.connect(facade).removePublisher(CG, a);
+    expect(await Lists.hasList(CG)).to.equal(false);
+
+    await Lists.connect(facade).addPublisher(CG, a);
+    expect(await Lists.hasList(CG)).to.equal(true);
+    expect(await Lists.hasList(CG + 1n)).to.equal(false);
+    await Lists.connect(facade).addPublisher(CG, a);
+    await Lists.connect(facade).addPublisher(CG, b);
+    expect(await Lists.hasList(CG)).to.equal(true);
+
+    // An emptied list is still a list: the graph is frozen, not reopened.
+    await Lists.connect(facade).removePublisher(CG, a);
+    await Lists.connect(facade).removePublisher(CG, b);
+    expect(await Lists.publisherCount(CG)).to.equal(0n);
+    expect(await Lists.hasList(CG)).to.equal(true);
+  });
+
   it('caps a list at MAX_PUBLISHERS', async () => {
     const max = Number(await Lists.MAX_PUBLISHERS());
     for (let i = 1; i <= max; i++) {

@@ -3,31 +3,32 @@ import * as path from 'path';
 import { HardhatRuntimeEnvironment } from 'hardhat/types';
 import { DeployFunction } from 'hardhat-deploy/types';
 
-import { existingGraphFillCalls, loadExtraPublishers } from '../../utils/context-graph-publisher-fill';
+import { existingGraphExtrasCalls, loadExtraPublishers } from '../../utils/context-graph-publisher-fill';
 
 const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
   await hre.helpers.deploy({
     newContractName: 'ContextGraphs',
   });
 
-  // OT-RFC-76: the run that first deploys ContextGraphPublisherStorage (050a)
-  // on a network registering contracts through the Hub batch (998) fills the
-  // publisher lists of the existing graphs in that same transaction, after
-  // initialize(), so no curated graph is ever without a list, and then closes
-  // the fill. Later facade upgrades queue nothing: the fill is closed for good,
-  // and queuing it again would revert the whole Hub transaction. A storage
-  // deployed without a 10.1.0 facade fails loudly too (the old facade has no
-  // fill). Development networks register and initialize at once and keep the
-  // fill open for tests.
+  // OT-RFC-76: in the run that first deploys ContextGraphPublisherStorage
+  // (050a), on a network that registers contracts through the Hub batch (998),
+  // the network's audited extras (if any) go into that same transaction, after
+  // initialize(), so those authors never lose the right to publish. The lists
+  // of the other existing graphs are written after the switch, in bounded
+  // batches (scripts/fill-context-graph-publishers.ts): no single transaction
+  // can promise to fit them all, and until a graph's list is written the
+  // facade checks its authors against the list the fill will write. Later
+  // facade upgrades queue nothing. Development networks register and
+  // initialize at once.
   const listsDeployedNow = hre.helpers.newContracts.some((c) => c.name === 'ContextGraphPublisherStorage');
   if (listsDeployedNow && hre.network.config.environment !== 'development') {
     const extras = loadExtraPublishers(
       path.join(__dirname, '..', '..', 'deployments', `${hre.network.name}_ot_rfc_76_extra_publishers.json`),
     );
-    hre.helpers.setParametersEncodedData.push({
-      contractName: 'ContextGraphs',
-      encodedData: existingGraphFillCalls(hre.helpers.getAbi('ContextGraphs'), extras),
-    });
+    const calls = existingGraphExtrasCalls(hre.helpers.getAbi('ContextGraphs'), extras);
+    if (calls.length > 0) {
+      hre.helpers.setParametersEncodedData.push({ contractName: 'ContextGraphs', encodedData: calls });
+    }
   }
 };
 

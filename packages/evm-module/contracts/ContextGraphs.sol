@@ -51,9 +51,14 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
  *      try the OT-RFC-53 registration-deposit waiver and is never stored as the
  *      graph's curator (the graph stores account id 0).
  *
- *      Graphs that existed before OT-RFC-76 get their lists once, in the Hub
- *      transaction that swaps this facade in (`fillExistingGraphPublishers`,
- *      `addExistingGraphPublishers`, `closeExistingGraphFill`).
+ *      Graphs that existed before OT-RFC-76 have no list until one is written.
+ *      Until then a curated one is checked against the list the fill will write:
+ *      its current owner, then its roster, up to the cap; never a PCA. After the
+ *      switch the Hub writes these lists in bounded batches
+ *      (`fillExistingGraphPublishers`), adds the audited extras
+ *      (`addExistingGraphPublishers`) and closes the fill
+ *      (`closeExistingGraphFill`). The owner's first change to either list or to
+ *      the publish policy writes the graph's list first.
  *
  *      The legacy `addBatchToContextGraph` attestation / inclusion-proof path is
  *      REMOVED (closes audit H2). Per-CG hosting committees and per-CG quorum
@@ -119,8 +124,9 @@ contract ContextGraphs is INamed, IVersioned, ContractStatus, IInitializable, Re
     /// @notice Emitted when an admin sweeps a CG's residual escrow to the pool.
     event ContextGraphEscrowSwept(uint256 indexed contextGraphId, uint96 amount);
 
-    /// @notice OT-RFC-76 fill: the graph's roster did not fit in the publisher
-    ///         list; its owner was listed and the roster only up to the cap.
+    /// @notice OT-RFC-76: when a pre-OT-RFC-76 graph's list was written (by the
+    ///         fill or by its owner's first change), its roster did not fit; its
+    ///         owner was listed and the roster only up to the cap.
     event ExistingGraphPublisherFillTruncated(uint256 indexed contextGraphId);
 
     /// @notice A curated graph's KA must be authored by a listed publisher.
@@ -424,9 +430,10 @@ contract ContextGraphs is INamed, IVersioned, ContractStatus, IInitializable, Re
     }
 
     /// @notice Change the publish policy and the curator label. The publisher
-    ///         list is not touched. A non-zero account id is refused (a PCA is
-    ///         no longer a curator type), and switching to curated needs a
-    ///         non-empty publisher list.
+    ///         list is not changed (a pre-OT-RFC-76 graph's list is written
+    ///         first). A non-zero account id is refused (a PCA is no longer a
+    ///         curator type), and switching to curated needs a non-empty
+    ///         publisher list.
     function updatePublishPolicy(
         uint256 contextGraphId,
         uint8 publishPolicy,
@@ -436,6 +443,7 @@ contract ContextGraphs is INamed, IVersioned, ContractStatus, IInitializable, Re
         if (publishAuthorityAccountId != 0) {
             revert KnowledgeAssetsLib.InvalidContextGraphConfig("PCA curator removed");
         }
+        _settleLegacyList(contextGraphId);
         if (publishPolicy == 0 && contextGraphPublisherStorage.publisherCount(contextGraphId) == 0) {
             revert EmptyPublisherList(contextGraphId);
         }
@@ -456,29 +464,36 @@ contract ContextGraphs is INamed, IVersioned, ContractStatus, IInitializable, Re
         contextGraphStorage.updatePublishAuthority(contextGraphId, newAuthority, 0);
     }
 
-    /// @notice Add a key to the graph's READ roster (owner only).
+    /// @notice Add a key to the graph's READ roster (owner only). A
+    ///         pre-OT-RFC-76 graph's publisher list is written first, so a
+    ///         roster change never changes who may publish.
     function addParticipantAgent(
         uint256 contextGraphId,
         address agent
     ) external onlyContextGraphOwner(contextGraphId) {
+        _settleLegacyList(contextGraphId);
         contextGraphStorage.addParticipantAgent(contextGraphId, agent);
     }
 
-    /// @notice Remove a key from the graph's READ roster (owner only).
+    /// @notice Remove a key from the graph's READ roster (owner only). A
+    ///         pre-OT-RFC-76 graph's publisher list is written first.
     function removeParticipantAgent(
         uint256 contextGraphId,
         address agent
     ) external onlyContextGraphOwner(contextGraphId) {
+        _settleLegacyList(contextGraphId);
         contextGraphStorage.removeParticipantAgent(contextGraphId, agent);
     }
 
     /// @notice Add authors to the graph's publisher list (owner only). Already
     ///         listed keys are skipped; the zero address and growth past
-    ///         `MAX_PUBLISHERS` revert.
+    ///         `MAX_PUBLISHERS` revert. A pre-OT-RFC-76 graph's list is
+    ///         written first.
     function addPublishers(
         uint256 contextGraphId,
         address[] calldata publishers
     ) external onlyContextGraphOwner(contextGraphId) {
+        _settleLegacyList(contextGraphId);
         IContextGraphPublisherStorage list = contextGraphPublisherStorage;
         for (uint256 i; i < publishers.length; ) {
             list.addPublisher(contextGraphId, publishers[i]);
@@ -490,11 +505,13 @@ contract ContextGraphs is INamed, IVersioned, ContractStatus, IInitializable, Re
 
     /// @notice Remove authors from the graph's publisher list (owner only).
     ///         Keys that are not listed are skipped. An empty list freezes a
-    ///         curated graph: nobody can publish into it.
+    ///         curated graph: nobody can publish into it. A pre-OT-RFC-76
+    ///         graph's list is written first.
     function removePublishers(
         uint256 contextGraphId,
         address[] calldata publishers
     ) external onlyContextGraphOwner(contextGraphId) {
+        _settleLegacyList(contextGraphId);
         IContextGraphPublisherStorage list = contextGraphPublisherStorage;
         for (uint256 i; i < publishers.length; ) {
             list.removePublisher(contextGraphId, publishers[i]);
@@ -504,45 +521,36 @@ contract ContextGraphs is INamed, IVersioned, ContractStatus, IInitializable, Re
         }
     }
 
+    /// @notice The graph's publisher list. For a curated graph from before
+    ///         OT-RFC-76 whose list is not written yet, the list the fill will
+    ///         write, which is what the author check uses until then.
     function getPublishers(uint256 contextGraphId) external view returns (address[] memory) {
+        if (_isUnwrittenLegacyList(contextGraphId)) {
+            (address[] memory legacy, ) = _legacyPublishers(contextGraphId);
+            return legacy;
+        }
         return contextGraphPublisherStorage.getPublishers(contextGraphId);
     }
 
-    // --- OT-RFC-76 one-time fill of the graphs that existed before it ---
+    // --- OT-RFC-76 fill of the graphs that existed before it ---
 
     /**
-     * @notice Give every existing curated graph in `[fromId, toId]` a publisher
-     *         list: its current NFT holder, then its current roster, both read
-     *         on chain. Run by the Hub (`forwardCalls`) in the transaction that
-     *         swaps this facade in, then closed with `closeExistingGraphFill`.
-     * @dev Idempotent until closed. A roster longer than the cap is listed only
-     *      up to `MAX_PUBLISHERS` (the owner first) and the graph is reported
-     *      in `ExistingGraphPublisherFillTruncated`, so one oversized graph
-     *      cannot make the switch revert.
+     * @notice Write the list of every curated graph in `[fromId, toId]` that
+     *         existed before OT-RFC-76 and has none yet: its current owner, then
+     *         its current roster, up to the cap (`_legacyPublishers`). Hub only,
+     *         until `closeExistingGraphFill`.
+     * @dev Run after the switch, in as many bounded transactions as the chain's
+     *      gas limit needs: graphs that have a list are skipped, so batches can
+     *      be repeated or overlap. Until its list is written a graph's author
+     *      check already uses that list, so the batches change nobody's rights.
      */
     function fillExistingGraphPublishers(uint256 fromId, uint256 toId) external onlyHub {
-        IContextGraphPublisherStorage list = contextGraphPublisherStorage;
-        if (list.existingGraphFillClosed()) revert ExistingGraphFillClosed();
+        if (contextGraphPublisherStorage.existingGraphFillClosed()) revert ExistingGraphFillClosed();
         uint256 latestId = contextGraphStorage.getLatestContextGraphId();
         if (toId > latestId) toId = latestId;
         if (fromId == 0) fromId = 1;
-        uint256 maxPublishers = list.MAX_PUBLISHERS();
         for (uint256 id = fromId; id <= toId; ) {
-            (uint8 policy, ) = contextGraphStorage.getPublishPolicy(id);
-            if (policy == 0) {
-                list.addPublisher(id, contextGraphStorage.getContextGraphOwner(id));
-                address[] memory roster = contextGraphStorage.getParticipantAgents(id);
-                for (uint256 i; i < roster.length; ) {
-                    if (list.publisherCount(id) >= maxPublishers) {
-                        emit ExistingGraphPublisherFillTruncated(id);
-                        break;
-                    }
-                    list.addPublisher(id, roster[i]);
-                    unchecked {
-                        ++i;
-                    }
-                }
-            }
+            _settleLegacyList(id);
             unchecked {
                 ++id;
             }
@@ -550,7 +558,9 @@ contract ContextGraphs is INamed, IVersioned, ContractStatus, IInitializable, Re
     }
 
     /// @notice Audited extras of the fill: add `publishers[i]` to existing graph
-    ///         `contextGraphIds[i]`. Hub only, before the fill is closed.
+    ///         `contextGraphIds[i]`. Hub only, before the fill is closed. The
+    ///         graph's own list is written first, so its owner and roster keep
+    ///         their place.
     function addExistingGraphPublishers(
         uint256[] calldata contextGraphIds,
         address[] calldata publishers
@@ -566,6 +576,7 @@ contract ContextGraphs is INamed, IVersioned, ContractStatus, IInitializable, Re
             if (id == 0 || id > latestId) {
                 revert KnowledgeAssetsLib.InvalidContextGraphConfig("unknown context graph");
             }
+            _settleLegacyList(id);
             list.addPublisher(id, publishers[i]);
             unchecked {
                 ++i;
@@ -573,9 +584,69 @@ contract ContextGraphs is INamed, IVersioned, ContractStatus, IInitializable, Re
         }
     }
 
-    /// @notice Close the one-time fill for good (Hub only, last `forwardCalls` entry).
+    /// @notice Close the fill for good (Hub only), once every batch has run. A
+    ///         graph still without a list keeps the owner-and-roster list until
+    ///         its owner's first change writes it.
     function closeExistingGraphFill() external onlyHub {
         contextGraphPublisherStorage.closeExistingGraphFill();
+    }
+
+    /// @dev A curated graph with no list yet. Only a graph from before OT-RFC-76
+    ///      can be one: a curated graph is created with at least one publisher,
+    ///      only this facade creates graphs or switches them to curated, and
+    ///      switching needs a non-empty list. Unknown ids are not.
+    function _isUnwrittenLegacyList(uint256 contextGraphId) internal view returns (bool) {
+        if (contextGraphId == 0 || contextGraphId > contextGraphStorage.getLatestContextGraphId()) return false;
+        if (contextGraphPublisherStorage.hasList(contextGraphId)) return false;
+        (uint8 policy, ) = contextGraphStorage.getPublishPolicy(contextGraphId);
+        return policy == 0;
+    }
+
+    /// @dev The list the fill writes for a graph from before OT-RFC-76: its
+    ///      current owner, then its roster in order (the owner only once), up to
+    ///      `MAX_PUBLISHERS`. `truncated` is true when roster entries were left out.
+    function _legacyPublishers(
+        uint256 contextGraphId
+    ) internal view returns (address[] memory publishers, bool truncated) {
+        address owner = contextGraphStorage.getContextGraphOwner(contextGraphId);
+        address[] memory roster = contextGraphStorage.getParticipantAgents(contextGraphId);
+        uint256 others = 0;
+        for (uint256 i; i < roster.length; ) {
+            if (roster[i] != owner) ++others;
+            unchecked {
+                ++i;
+            }
+        }
+        uint256 room = contextGraphPublisherStorage.MAX_PUBLISHERS() - 1;
+        truncated = others > room;
+        uint256 taken = truncated ? room : others;
+        publishers = new address[](taken + 1);
+        publishers[0] = owner;
+        uint256 next = 1;
+        for (uint256 i; next <= taken; ) {
+            if (roster[i] != owner) {
+                publishers[next] = roster[i];
+                ++next;
+            }
+            unchecked {
+                ++i;
+            }
+        }
+    }
+
+    /// @dev Write the list of a curated graph from before OT-RFC-76 that has
+    ///      none yet (`_legacyPublishers`). No-op for every other graph.
+    function _settleLegacyList(uint256 contextGraphId) internal {
+        if (!_isUnwrittenLegacyList(contextGraphId)) return;
+        (address[] memory publishers, bool truncated) = _legacyPublishers(contextGraphId);
+        IContextGraphPublisherStorage list = contextGraphPublisherStorage;
+        for (uint256 i; i < publishers.length; ) {
+            list.addPublisher(contextGraphId, publishers[i]);
+            unchecked {
+                ++i;
+            }
+        }
+        if (truncated) emit ExistingGraphPublisherFillTruncated(contextGraphId);
     }
 
     // --- Publish authorization ---
@@ -597,13 +668,30 @@ contract ContextGraphs is INamed, IVersioned, ContractStatus, IInitializable, Re
     /**
      * @notice May a KA authored by `author` enter the graph? Open graph: any
      *         non-zero author. Curated graph: only an author on its publisher
-     *         list. Nodes call it before collecting ACKs.
+     *         list (for a pre-OT-RFC-76 graph not written yet, the list the fill
+     *         will write). Nodes call it before collecting ACKs.
      */
     function isAuthorizedAuthor(uint256 contextGraphId, address author) external view returns (bool) {
         if (author == address(0) || !_isLiveContextGraph(contextGraphId)) return false;
         (uint8 policy, ) = contextGraphStorage.getPublishPolicy(contextGraphId);
         if (policy == 1) return true;
-        return contextGraphPublisherStorage.isPublisher(contextGraphId, author);
+        return _isListedAuthor(contextGraphId, author);
+    }
+
+    /// @dev The author check of a curated graph. The listed-author path reads
+    ///      one slot; the fallback for a pre-OT-RFC-76 graph without a list
+    ///      reads its owner and roster.
+    function _isListedAuthor(uint256 contextGraphId, address author) internal view returns (bool) {
+        if (contextGraphPublisherStorage.isPublisher(contextGraphId, author)) return true;
+        if (!_isUnwrittenLegacyList(contextGraphId)) return false;
+        (address[] memory publishers, ) = _legacyPublishers(contextGraphId);
+        for (uint256 i; i < publishers.length; ) {
+            if (publishers[i] == author) return true;
+            unchecked {
+                ++i;
+            }
+        }
+        return false;
     }
 
     function _isLiveContextGraph(uint256 contextGraphId) internal view returns (bool) {
@@ -623,7 +711,8 @@ contract ContextGraphs is INamed, IVersioned, ContractStatus, IInitializable, Re
      *      OT-RFC-43 the KA id carries its attested author in its high 160
      *      bits (`DKGKnowledgeAssets` reverts `KaIdNamespaceMismatch`
      *      otherwise), so a curated graph refuses any KA whose author is not
-     *      on its publisher list. `onlyContracts`-gated: KAL is the caller.
+     *      on its publisher list (`_isListedAuthor`). `onlyContracts`-gated:
+     *      KAL is the caller.
      */
     function registerKnowledgeAsset(
         uint256 contextGraphId,
@@ -632,7 +721,7 @@ contract ContextGraphs is INamed, IVersioned, ContractStatus, IInitializable, Re
         (uint8 policy, ) = contextGraphStorage.getPublishPolicy(contextGraphId);
         if (policy == 0) {
             address author = address(uint160(kaId >> 96));
-            if (!contextGraphPublisherStorage.isPublisher(contextGraphId, author)) {
+            if (!_isListedAuthor(contextGraphId, author)) {
                 revert AuthorNotContextGraphPublisher(contextGraphId, author);
             }
         }
