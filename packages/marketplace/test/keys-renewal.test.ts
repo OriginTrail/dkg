@@ -4,8 +4,9 @@
  * what each is for is kept apart from the ledger's journal, read back after a
  * restart, and changed by itself; a renewing key's budget holds for each
  * epoch, against what its calls of that epoch cost and hold, while another
- * key's holds for its lifetime; and a key whose settings cannot be kept is
- * revoked.
+ * key's holds for its lifetime; a call whose accepted record is being written,
+ * or could not be, counts once, at its reservation, against its own epoch
+ * alone; and a key whose settings cannot be kept is revoked.
  */
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -38,6 +39,19 @@ const unanswered = (keyId: string, most: bigint, epoch: number): OpenReceipt => 
     request: { subscriptionId: SUBSCRIPTION, serviceId: SUBSCRIPTION, seller: '1', nonce, pricePerUnit: '1', maxUnits: String(most), maxValueWei: String(most), issuedAt: 1, expiry: 2 },
     signature: '0x', state: 'open', problem: 'unanswered',
   };
+};
+/** A call of `epoch` as the gateway records it before it is sent, its key reserving `most` for it. */
+const sentCall = (keyId: string, most: bigint, epoch: number): OpenReceipt => ({ ...unanswered(keyId, most, epoch), problem: 'sent' });
+/** That call accepted with a receipt worth `value`. */
+const acceptedAs = ({ problem: _sent, ...call }: OpenReceipt, value: bigint): KeptReceipt => ({
+  ...call, state: 'held', receiptSignature: '0x',
+  receipt: { requestDigest: SUBSCRIPTION, resultCommitment: SUBSCRIPTION, units: String(value), valueWei: String(value), completedAt: 2 },
+});
+/** Whether `value` fits what the key has left of its budget for `epoch`, reserving nothing. */
+const fits = async (keys: AccessKeys, keyId: string, value: bigint, epoch: number) => {
+  const fit = await keys.reserve(keyId, value, epoch);
+  if (fit) keys.release(keyId, value);
+  return fit;
 };
 const ledgerTypes = async () => (await readFile(join(dir, BUYER_LEDGER_FILE), 'utf8')).trim().split('\n').map((l) => JSON.parse(l).type);
 
@@ -134,6 +148,53 @@ describe('a key made for an agent, renewing with the plan', () => {
     // On disk: the first counts at its receipt, and the second's 40 is reserved.
     expect((await keys.list(3))[0]).toMatchObject({ spent: '50', reserved: '40' });
     expect(await keys.reserve(key.keyId, 11n, 3)).toBe(false);
+  });
+
+  it('counts a call whose accepted record cannot be written once, at its reservation, against its own epoch alone, as a restart does', async () => {
+    const keys = new AccessKeys(dir);
+    const { key } = await keys.make(scopes(100n, { renewsWithPlan: true }), 1);
+    // A call of epoch 3 reserves its most, 60, and is sent; its receipt, worth 50, is accepted, and the record cannot be written.
+    expect(await keys.reserve(key.keyId, 60n, 3)).toBe(true);
+    const call = sentCall(key.keyId, 60n, 3);
+    await keys.ledger.recordSent(call);
+    vi.spyOn(Journal.prototype, 'append').mockRejectedValueOnce(new Error('ENOSPC: no space left on device'));
+    await expect(keys.ledger.recordAccepted(acceptedAs(call, 50n), 5)).rejects.toThrow('ENOSPC');
+    for (const k of [keys, new AccessKeys(dir)]) {
+      // Epoch 3 counts it at the 60 it reserves, not at 50 more: room for 40, not 41.
+      expect((await k.list(3))[0]).toMatchObject({ spent: '0', reserved: '60' });
+      expect(await fits(k, key.keyId, 41n, 3)).toBe(false);
+      expect(await fits(k, key.keyId, 40n, 3)).toBe(true);
+      // Epoch 4 has its whole budget.
+      expect((await k.list(4))[0]).toMatchObject({ spent: '0', reserved: '0' });
+      expect(await fits(k, key.keyId, 100n, 4)).toBe(true);
+    }
+  });
+
+  it("leaves the next epoch's budget whole while an accepted record of an earlier epoch is being written", async () => {
+    const keys = new AccessKeys(dir);
+    const { key } = await keys.make(scopes(100n, { renewsWithPlan: true }), 1);
+    expect(await keys.reserve(key.keyId, 60n, 3)).toBe(true);
+    const call = sentCall(key.keyId, 60n, 3);
+    await keys.ledger.recordSent(call);
+    // Its receipt, worth 50, is accepted, and the record's write waits while epoch 4 starts.
+    let write!: () => void;
+    const writable = new Promise<void>((resolve) => { write = resolve; });
+    const append = Journal.prototype.append;
+    vi.spyOn(Journal.prototype, 'append').mockImplementationOnce(async function (this: Journal<unknown>, entry: unknown) {
+      await writable;
+      return append.call(this, entry);
+    });
+    const accepting = keys.ledger.recordAccepted(acceptedAs(call, 50n), 5);
+    // Meanwhile epoch 4 has its whole budget, and epoch 3 counts the call at its reservation alone.
+    expect((await keys.list(4))[0]).toMatchObject({ spent: '0', reserved: '0' });
+    expect(await fits(keys, key.keyId, 100n, 4)).toBe(true);
+    expect((await keys.list(3))[0]).toMatchObject({ spent: '0', reserved: '60' });
+    write();
+    await accepting;
+    // On disk: epoch 3 counts its receipt, and epoch 4 is still whole.
+    expect((await keys.list(3))[0]).toMatchObject({ spent: '50', reserved: '0' });
+    expect((await keys.list(4))[0]).toMatchObject({ spent: '0', reserved: '0' });
+    expect(await fits(keys, key.keyId, 100n, 4)).toBe(true);
   });
 
   it('changes whether it renews by itself, and finds no key it does not hold', async () => {

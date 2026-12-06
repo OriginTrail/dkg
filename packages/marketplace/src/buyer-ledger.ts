@@ -125,8 +125,6 @@ export class BuyerLedger {
   private readonly keys = new Map<string, HeldKey>();
   /** keyId => what its calls in flight, or whose cost is not known yet, may still cost. */
   private readonly reserved = new Map<string, bigint>();
-  /** The calls whose accepted record is being written, each still holding its key's reservation. */
-  private readonly accepting = new Set<string>();
   /** Subscription id and seller => the last nonce taken. */
   private readonly nonces = new Map<string, bigint>();
   /** The epochs with calls or nonce counters not made final. */
@@ -209,11 +207,12 @@ export class BuyerLedger {
 
   /**
    * What a key's calls of `epoch` cost, accepted with their receipts, while the epoch is not made final. A call whose
-   * accepted record is still being written counts at the reservation it holds until then, not at its receipt as well.
+   * accepted record is still being written, or could not be, is not one of them: it counts at the reservation it
+   * holds (`reservedIn`), as a call sent.
    */
   spentIn(keyId: string, epoch: number): bigint {
     return this.calls.callsOf(epoch)
-      .filter((r): r is KeptReceipt => r.keyId === keyId && isKept(r) && !this.accepting.has(r.callId))
+      .filter((r): r is KeptReceipt => r.keyId === keyId && isKept(r))
       .reduce((v, r) => v + BigInt(r.receipt.valueWei), 0n);
   }
 
@@ -269,27 +268,24 @@ export class BuyerLedger {
 
   /**
    * A sent call accepted with its checked receipt, settled in its record's
-   * place: counted at once at the receipt's value, then on disk with what it
-   * charges its key, the receipt's value at `at` (chain seconds). Once that
-   * record is on disk the key takes the charge, and the reservation the call
-   * held of the key's budget is given back; while it is written, a call that
-   * held one counts against its key's epoch at that reservation alone
-   * (`spentIn`). A write that fails leaves the call counted, its key not
-   * charged, and the reservation held.
+   * place: on disk first, with what it charges its key, the receipt's value at
+   * `at` (chain seconds); then, at once, counted at the receipt's value, its
+   * key charged, and the reservation the call held of the key's budget given
+   * back. While the record is written the call stays as sent, counting against
+   * its key's budget, and its epoch's, at that reservation alone. A write that
+   * fails leaves it so, as a restart reads it: its cost not known, its most
+   * value held, its key not charged, and its reservation held for its own
+   * epoch until the gateway knows whether it landed.
    */
   async recordAccepted(r: KeptReceipt, at: number): Promise<void> {
     await this.load();
-    // Read before the record takes the call's place: a call kept with its receipt no longer holds its key.
-    const reserved = this.calls.isKeyHeld(r.callId) ? BigInt(r.request.maxValueWei) : 0n;
     const value = BigInt(r.receipt.valueWei);
+    await this.append({ type: 'call', ...r, charge: { value: value.toString(), at } });
+    // Read once on disk, before the record takes the call's place: the gateway's job may have given the call's
+    // reservation back meanwhile, and a call kept with its receipt holds its key no more.
+    const reserved = this.calls.isKeyHeld(r.callId) ? BigInt(r.request.maxValueWei) : 0n;
     this.epochs.add(r.epoch);
-    if (reserved > 0n) this.accepting.add(r.callId);
     this.calls.record(r);
-    try {
-      await this.append({ type: 'call', ...r, charge: { value: value.toString(), at } });
-    } finally {
-      this.accepting.delete(r.callId);
-    }
     this.charged(r.keyId, value, at);
     this.release(r.keyId, reserved);
   }
