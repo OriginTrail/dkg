@@ -37,6 +37,9 @@ const skipGasUnderCoverage = process.argv.some((a) => a.includes('coverage'));
   }
 
   beforeEach(async () => {
+    // Fresh in-memory deployments record, as the other gas suites do, so this
+    // suite's partial fixture cannot leak recorded addresses into later suites.
+    hre.helpers.resetDeploymentsJson();
     const f = await loadFixture(deployFixture);
     accounts = f.signers;
     Facade = f.Facade;

@@ -211,7 +211,15 @@ export function rewardsHelpers({ f, domain, firstAccount, key }: RewardsContext)
     await values.addCGValueForEpochRange(graph, now, 5n, 1_000n);
     await tree.settle(graph);
     return async (node: Seller) => {
-      await mine(await rs.getActiveProofingPeriodDurationInBlocks());
+      const duration = BigInt(await rs.getActiveProofingPeriodDurationInBlocks());
+      await mine(duration);
+      await rs.updateAndGetActiveProofPeriodStartBlock();
+      // Create the challenge at the top of a fresh proof period, so the
+      // challenge and its proof never straddle a period boundary, whatever
+      // block height the suites that ran earlier in this process left.
+      const { activeProofPeriodStartBlock } = await rs.getActiveProofPeriodStatus();
+      const gap = activeProofPeriodStartBlock + duration - 1n - BigInt(await hre.ethers.provider.getBlockNumber());
+      if (gap > 0n) await mine(gap);
       await rs.updateAndGetActiveProofPeriodStartBlock();
       await rs.connect(node.operational).createChallenge();
       await rs.connect(node.operational).submitProof(content, [noPrivateData]);

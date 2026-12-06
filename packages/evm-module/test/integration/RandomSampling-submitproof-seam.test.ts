@@ -1,4 +1,4 @@
-import { loadFixture, time } from '@nomicfoundation/hardhat-network-helpers';
+import { loadFixture, mine, time } from '@nomicfoundation/hardhat-network-helpers';
 import { expect } from 'chai';
 import { ethers } from 'ethers';
 import hre from 'hardhat';
@@ -425,6 +425,21 @@ describe('@integration RandomSampling submitProof + multi-store seam (R3)', () =
     return kaId;
   }
 
+  // Create each challenge at the top of a fresh proof period. The proof is
+  // submitted a few transactions later, so a challenge created in the last
+  // blocks of a period would expire with it ('This challenge is no longer
+  // active'). The block height a test starts at depends on the suites that ran
+  // before it in the same process (CI shards files round-robin), so align
+  // instead of relying on it.
+  async function startFreshProofPeriod() {
+    await RandomSampling.updateAndGetActiveProofPeriodStartBlock();
+    const duration = BigInt(await RandomSampling.getActiveProofingPeriodDurationInBlocks());
+    const { activeProofPeriodStartBlock } = await RandomSampling.getActiveProofPeriodStatus();
+    const gap = activeProofPeriodStartBlock + duration - 1n - BigInt(await hre.ethers.provider.getBlockNumber());
+    if (gap > 0n) await mine(gap);
+    await RandomSampling.updateAndGetActiveProofPeriodStartBlock();
+  }
+
   async function setupChallengingNode() {
     const node = { operational: accounts[2], admin: accounts[1] };
     const { identityId } = await createProfile(Profile, node);
@@ -438,7 +453,7 @@ describe('@integration RandomSampling submitProof + multi-store seam (R3)', () =
     const kaId = await seedKa(cgId);
     const node = await setupChallengingNode();
 
-    await RandomSampling.updateAndGetActiveProofPeriodStartBlock();
+    await startFreshProofPeriod();
     await RandomSampling.connect(node.operational).createChallenge();
     const challenge = await RandomSamplingStorage.getNodeChallenge(
       node.identityId,
@@ -504,7 +519,7 @@ describe('@integration RandomSampling submitProof + multi-store seam (R3)', () =
 
     // Production path: A dominates → drawn first → KA expired → settle-on-miss reconciles A's
     // leaf to its true (0) value → A excluded → re-draw lands on the live CG B → SUCCESS (commits).
-    await RandomSampling.updateAndGetActiveProofPeriodStartBlock();
+    await startFreshProofPeriod();
     await RandomSampling.connect(node.operational).createChallenge();
     const ch = await RandomSamplingStorage.getNodeChallenge(node.identityId);
 
@@ -587,7 +602,7 @@ describe('@integration RandomSampling submitProof + multi-store seam (R3)', () =
     const kaId = await seedCuratedKa(cgId);
     const node = await setupChallengingNode();
 
-    await RandomSampling.updateAndGetActiveProofPeriodStartBlock();
+    await startFreshProofPeriod();
     await RandomSampling.connect(node.operational).createChallenge();
     const challenge = await RandomSamplingStorage.getNodeChallenge(
       node.identityId,
@@ -644,7 +659,7 @@ describe('@integration RandomSampling submitProof + multi-store seam (R3)', () =
     const kaId = await seedCuratedKa(cgId);
     const node = await setupChallengingNode();
 
-    await RandomSampling.updateAndGetActiveProofPeriodStartBlock();
+    await startFreshProofPeriod();
     await RandomSampling.connect(node.operational).createChallenge();
     const challenge = await RandomSamplingStorage.getNodeChallenge(
       node.identityId,
@@ -715,7 +730,7 @@ describe('@integration RandomSampling submitProof + multi-store seam (R3)', () =
     await seedCuratedKaMultiLeaf(cgId);
     const node = await setupChallengingNode();
 
-    await RandomSampling.updateAndGetActiveProofPeriodStartBlock();
+    await startFreshProofPeriod();
     await RandomSampling.connect(node.operational).createChallenge();
     const challenge = await RandomSamplingStorage.getNodeChallenge(
       node.identityId,
