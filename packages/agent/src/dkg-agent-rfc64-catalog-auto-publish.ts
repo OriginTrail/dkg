@@ -40,7 +40,7 @@ import {
   type SubGraphNameV1,
   type SwmAuthorInventoryRowV1,
   type SwmAuthorInventoryScopeV1,
-  type SwmAuthorInventorySnapshotV1,
+  type LocalSwmInventorySnapshot,
   type TimestampMsV1,
 } from '@origintrail-official/dkg-core';
 import { GraphManager, isStoreOperationNotStarted, isStoreSchedulerBusyError, type Quad } from '@origintrail-official/dkg-storage';
@@ -692,7 +692,7 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
 
   readRfc64SwmAuthorInventorySnapshotV1(this: DKGAgent,
     params: Readonly<{ inventoryScopeDigest: Digest32V1; authorAddress: EvmAddressV1 }>,
-  ): SwmAuthorInventorySnapshotV1 | null {
+  ): LocalSwmInventorySnapshot | null {
     return this.rfc64PersistenceV1?.swmAuthorInventory.readSwmAuthorInventorySnapshotV1(
       params.inventoryScopeDigest,
       params.authorAddress,

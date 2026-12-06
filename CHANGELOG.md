@@ -9,6 +9,13 @@ All notable changes to the DKG V10 node are documented here. The format is based
 - A git-based update whose build fails now logs the last 30 lines of stdout
   and stderr, so an error reported by pnpm identifies the failed package.
   Output excerpts are bounded and terminal control sequences are stripped.
+- `dkg hermes setup --gateway-url` with a loopback `http://host:port` address
+  other than Hermes' default now also writes `API_SERVER_HOST` and
+  `API_SERVER_PORT` to the Hermes profile `.env`, so Hermes listens where the
+  node calls it. Before, the node called the given port while Hermes stayed
+  on 8642, and Node UI chat could not reach Hermes. Setup never changes a
+  host or port the `.env` already sets. When one differs from the URL, setup
+  adds neither and prints a warning instead.
 
 ## [10.1.3] - 2026-11-27
 

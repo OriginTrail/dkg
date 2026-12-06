@@ -7,14 +7,20 @@ import { RuntimeEffectBroker, admittedPlanAuthority, encodeCapabilityMetadata, t
 import { assertSparqlReadOutput } from './semantic-runtime-sparql-adapter.js';
 import { programBindingDigest, validateProgramBindings } from './semantic-runtime-program-bindings.js';
 import { assertSemanticQueryOutput } from './semantic-runtime-query-pins.js';
-import { BoundProgramInvocation, ConfiguredSemanticRuntimeService, InternalResolution, LocalInvocationScope, PersistenceEvidence, SemanticInvocationResult, SemanticMemoryLayer, SemanticProgramChildInvoker, SemanticProgramError, TypeScriptComposition } from './semantic-runtime-types.js';
+import { BoundInvocationTerms, BoundProgramInvocation, ConfiguredSemanticRuntimeService, InternalResolution, LocalInvocationScope, PersistenceEvidence, SemanticInvocationResult, SemanticMemoryLayer, SemanticProgramChildInvoker, SemanticProgramError, TypeScriptComposition } from './semantic-runtime-types.js';
 import { invokeTypeScriptProgram } from './semantic-runtime-typescript-execution.js';
 import { assertBoundQueryDefinition, resolveInternal } from './semantic-runtime-resolution.js';
 import { bytesEqual, checksumAgentAddress, hashParts, historyIsAtLayer, programPolicyHash, safeMessage, semanticLayerLabel, sourceHashOf, toHex, validateSemanticMemoryLayer } from './semantic-runtime-values.js';
 import { assertExecutionCapabilityAuthorized, assertProgramInvocationAuthorized } from './semantic-runtime-invocation-policy.js';
 import { buildExecutionQuads, loadExecutionOutputs, persistExecutionKnowledgeAsset } from './semantic-runtime-execution-persistence.js';
 
-export interface BoundSemanticInvocationOptions {
+/**
+ * `startBy` and `signal`: when its caller waits no longer, the latest time (ms since the epoch) the Program may start,
+ * and a signal that stops it from starting, checked just before the guest runs, after every admission check, so a
+ * slow one starts nothing late. `querySemantics`: how the saved queries of its whole tree join, pinned by its caller
+ * whatever the node's own setting.
+ */
+export interface BoundSemanticInvocationOptions extends BoundInvocationTerms {
   inputs?: unknown[];
   /** Host-created child execution authority; never parsed from a caller payload. */
   composition?: TypeScriptComposition;
@@ -32,7 +38,7 @@ export async function invokeBoundSemanticProgram(
   authenticatedCaller: string | undefined,
   options: BoundSemanticInvocationOptions = {},
 ): Promise<SemanticInvocationResult> {
-  const { inputs, composition, expectedBindingDigest } = options;
+  const { inputs, composition, expectedBindingDigest, startBy, signal, querySemantics } = options;
   const denied = () => new SemanticProgramError('PROGRAM_INVOCATION_FORBIDDEN', 'This operation is not authorized for the caller', 403);
   const bindings = config.programBindings ?? [];
   if (!Array.isArray(bindings)) throw new Error('INVALID_PROGRAM_BINDINGS');
@@ -73,7 +79,7 @@ export async function invokeBoundSemanticProgram(
     };
     try {
       const result = await invokeTypeScriptProgram(agent, runtime, binding, digest, invocationId, config, authenticatedCaller,
-        inputs ?? [], assertAuthorized, composition);
+        inputs ?? [], assertAuthorized, composition, { startBy, signal, querySemantics });
       // Every waiter needs a current gate after the shared promise settles.
       await assertDisclosure(result.executionIri, 'completed');
       return { ...result, bindingDigest: digest };

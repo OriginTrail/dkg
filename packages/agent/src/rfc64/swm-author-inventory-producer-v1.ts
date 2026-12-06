@@ -1,30 +1,27 @@
 import { inventoryPersistenceFailure } from './inventory-persistence-failure.js';
 import {
   MAX_DECIMAL_U64,
-  SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1,
   assertCanonicalDigest,
   assertCanonicalDeterministicUalV1,
-  assertSignedSwmAuthorInventoryHeadEnvelopeV1,
   assertSwmAuthorInventoryScopeV1,
-  canonicalizeSignedSwmAuthorInventoryHeadEnvelopeBytesV1,
-  canonicalizeSwmAuthorInventoryRowsBytesV1,
-  computeSwmAuthorInventoryHeadObjectDigestV1,
-  computeSwmAuthorInventoryRowsDigestV1,
+  encodeSignedLocalSwmInventoryHead,
+  computeLocalSwmInventoryHeadDigest,
+  localSwmInventoryCommitment,
   computeSwmAuthorInventoryScopeDigestV1,
   deriveSwmAuthorInventoryScopeFromHeadV1,
-  parseCanonicalSignedSwmAuthorInventoryHeadEnvelopeV1,
+  parseSignedLocalSwmInventoryHead,
   snapshotSwmAuthorInventoryRowV1,
-  snapshotSwmAuthorInventoryRowsV1,
+  snapshotLocalSwmInventoryRows,
   parseCanonicalDecimalU64,
   parseDeterministicKnowledgeAssetUal,
   type DecimalU64V1,
   type Digest32V1,
-  type SignedSwmAuthorInventoryHeadEnvelopeV1,
+  type SignedLocalSwmInventoryHead,
   type SwmAuthorInventoryRowV1,
   type SwmAuthorInventoryScopeV1,
-  type SwmAuthorInventorySnapshotV1,
+  type LocalSwmInventorySnapshot,
   type TimestampMsV1,
-  type UnsignedSwmAuthorInventoryHeadEnvelopeV1,
+  type UnsignedLocalSwmInventoryHead,
 } from '@origintrail-official/dkg-core';
 import {
   verifyControlEnvelopeIssuerSignatureV1,
@@ -73,7 +70,7 @@ export interface MaintainRfc64SwmAuthorInventoryInputV1 {
 export interface MaintainRfc64SwmAuthorInventoryResultV1 {
   readonly status: 'applied' | 'existing';
   readonly attempts: number;
-  readonly snapshot: SwmAuthorInventorySnapshotV1;
+  readonly snapshot: LocalSwmInventorySnapshot;
 }
 
 export interface MergeRfc64SwmAuthorInventoryRowsInputV1 {
@@ -88,7 +85,7 @@ export interface MergeRfc64SwmAuthorInventoryRowsInputV1 {
 export interface MergeRfc64SwmAuthorInventoryRowsResultV1 {
   readonly status: 'applied' | 'existing';
   readonly attempts: number;
-  readonly snapshot: SwmAuthorInventorySnapshotV1;
+  readonly snapshot: LocalSwmInventorySnapshot;
 }
 
 export interface RemoveRfc64SwmAuthorInventoryInputV1 {
@@ -109,7 +106,7 @@ export type Rfc64ConfirmedSwmAuthorInventoryRowIdentityV1 = Pick<
 export interface RemoveRfc64SwmAuthorInventoryResultV1 {
   readonly status: 'applied' | 'absent';
   readonly attempts: number;
-  readonly snapshot: SwmAuthorInventorySnapshotV1 | null;
+  readonly snapshot: LocalSwmInventorySnapshot | null;
 }
 
 /**
@@ -192,7 +189,7 @@ export async function mergeRfc64SwmAuthorInventoryRowsV1(
         prepared.rows,
       );
       // Revalidate cross-row uniqueness after incoming rows replace target rows.
-      rows = snapshotSwmAuthorInventoryRowsV1(rows);
+      rows = snapshotLocalSwmInventoryRows(rows);
     } catch (cause) {
       throw new Rfc64SwmAuthorInventoryProducerErrorV1(
         'swm-inventory-producer-input',
@@ -336,7 +333,7 @@ type PlannedMutationV1<TResult> =
 interface SwmAuthorInventoryMutationPolicyV1<TResult> {
   readonly operation: 'upsert' | 'removal';
   readonly plan: (
-    current: SwmAuthorInventorySnapshotV1 | null,
+    current: LocalSwmInventorySnapshot | null,
     attempt: number,
   ) => PlannedMutationV1<TResult>;
   readonly mapCommitted: (
@@ -405,7 +402,7 @@ async function mutateRfc64SwmAuthorInventoryV1<TResult>(
 
 function clampSuccessorIssuedAtV1(
   requested: TimestampMsV1,
-  current: SwmAuthorInventorySnapshotV1 | null,
+  current: LocalSwmInventorySnapshot | null,
   rows: readonly SwmAuthorInventoryRowV1[],
 ): TimestampMsV1 {
   let issuedAt = BigInt(requested);
@@ -467,7 +464,7 @@ function prepareMergeInput(input: MergeRfc64SwmAuthorInventoryRowsInputV1): Read
   try {
     assertSwmAuthorInventoryScopeV1(input.scope);
     const scope = Object.freeze({ ...input.scope });
-    const rows = snapshotSwmAuthorInventoryRowsV1(input.rows);
+    const rows = snapshotLocalSwmInventoryRows(input.rows);
     if (rows.length === 0) throw new Error('exact merge rows must not be empty');
     for (const row of rows) {
       const identity = assertCanonicalDeterministicUalV1(row.kaUal);
@@ -559,7 +556,7 @@ function prepareRemovalInput(input: RemoveRfc64SwmAuthorInventoryInputV1): Reado
 }
 
 async function verifyCurrentHistory(
-  current: SwmAuthorInventorySnapshotV1,
+  current: LocalSwmInventorySnapshot,
   expectedScope: SwmAuthorInventoryScopeV1,
 ): Promise<void> {
   try {
@@ -583,10 +580,10 @@ async function signHead(input: Readonly<{
   scope: SwmAuthorInventoryScopeV1;
   rows: readonly SwmAuthorInventoryRowV1[];
   issuedAt: TimestampMsV1;
-  previous: SignedSwmAuthorInventoryHeadEnvelopeV1 | null;
+  previous: SignedLocalSwmInventoryHead | null;
   signer: Rfc64ControlEnvelopeEip191SignerV1;
 }>): Promise<Readonly<{
-  head: SignedSwmAuthorInventoryHeadEnvelopeV1;
+  head: SignedLocalSwmInventoryHead;
   issuerSignature: VerifiedControlEnvelopeIssuerSignatureV1;
 }>> {
   const previousVersion = input.previous === null
@@ -598,33 +595,33 @@ async function signHead(input: Readonly<{
       'SWM inventory version space is exhausted',
     );
   }
+  const commitment = localSwmInventoryCommitment(input.rows);
   const payload = Object.freeze({
     ...input.scope,
     version: (previousVersion + 1n).toString() as DecimalU64V1,
     previousHeadDigest:
       (input.previous?.objectDigest as Digest32V1 | undefined) ?? null,
     totalRows: input.rows.length.toString() as DecimalU64V1,
-    rowsDigest: computeSwmAuthorInventoryRowsDigestV1(input.rows),
+    rowsDigest: commitment.digest,
     issuedAt: input.issuedAt,
   });
   const unsigned = Object.freeze({
     issuer: input.signer.issuer,
-    objectType: SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1,
+    objectType: commitment.objectType,
     payload,
     signatureEvidence: Object.freeze({ kind: 'none' as const }),
     signatureSuite: 'eip191-personal-sign-digest-v1' as const,
-  }) as UnsignedSwmAuthorInventoryHeadEnvelopeV1;
-  const objectDigest = computeSwmAuthorInventoryHeadObjectDigestV1(unsigned);
+  }) as UnsignedLocalSwmInventoryHead;
+  const objectDigest = computeLocalSwmInventoryHeadDigest(unsigned);
   try {
     const candidate = await signAndVerifyRfc64ControlEnvelopeV1(
       unsigned,
       objectDigest,
       input.signer,
     );
-    assertSignedSwmAuthorInventoryHeadEnvelopeV1(candidate.envelope);
     return Object.freeze({
-      head: parseCanonicalSignedSwmAuthorInventoryHeadEnvelopeV1(
-        canonicalizeSignedSwmAuthorInventoryHeadEnvelopeBytesV1(candidate.envelope),
+      head: parseSignedLocalSwmInventoryHead(
+        encodeSignedLocalSwmInventoryHead(candidate.envelope),
       ),
       issuerSignature: candidate.issuerSignature,
     });
@@ -688,11 +685,6 @@ function swmAuthorInventoryRowsEqualV1(
   left: readonly SwmAuthorInventoryRowV1[],
   right: readonly SwmAuthorInventoryRowV1[],
 ): boolean {
-  const leftBytes = canonicalizeSwmAuthorInventoryRowsBytesV1(left);
-  const rightBytes = canonicalizeSwmAuthorInventoryRowsBytesV1(right);
-  if (leftBytes.byteLength !== rightBytes.byteLength) return false;
-  for (let index = 0; index < leftBytes.byteLength; index += 1) {
-    if (leftBytes[index] !== rightBytes[index]) return false;
-  }
-  return true;
+  if (left.length !== right.length) return false;
+  return localSwmInventoryCommitment(left).digest === localSwmInventoryCommitment(right).digest;
 }

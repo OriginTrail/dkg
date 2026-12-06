@@ -18,7 +18,8 @@ export interface Offer {
   /** The seller's identity id. */
   seller: number;
   epoch: number;
-  unit: 'token';
+  /** A model's offer is per token; a call service's (a saved query or a program) per call. */
+  unit: 'token' | 'call';
   pricePerUnit: string;
   pricePerUnitTrac: string;
   /** The same seller's price for the next epoch, once it has one. */
@@ -44,6 +45,14 @@ export interface Service {
   priceMaxTrac: string;
   /** Present when this epoch's subscription funds the service: its budget's value left, less what the node holds. */
   covered?: { left: string; leftTrac: string };
+  /**
+   * Not in the node's answer yet (pending-routes.ts): per token or per call, whether it takes tool calls, and what a
+   * call service sells. Tool support appears only in a seller's quote, so it is null, not known, until one is quoted;
+   * a node that does not answer it leaves it unknown too.
+   */
+  unit?: 'token' | 'call';
+  tools?: boolean | null;
+  call?: import('./pending-types.js').CallFacts;
 }
 
 export interface CatalogAnswer { epoch: number; fx: Fx; services: Service[] }
@@ -69,6 +78,9 @@ export interface SellerEpoch {
 /** One seller's storefront. */
 export interface Storefront {
   identityId: number;
+  /** Not in the node's answer yet (pending-routes.ts): the seller's own name and its operator fee. */
+  name?: string | null;
+  operatorFeeBps?: number;
   gate: Gate;
   stakeFactor18: string;
   available: boolean | null;
@@ -176,6 +188,13 @@ export interface Grant {
   expiresAt: number;
   revokedAt: number;
   live: boolean;
+  /**
+   * Not in the node's answer yet (pending-routes.ts): what the buyer's subscription took from the account this
+   * epoch, and the buyer node's own name, for which the node has no source yet.
+   */
+  usedThisEpoch?: string;
+  usedThisEpochTrac?: string;
+  buyerName?: string | null;
 }
 
 export interface Account {
@@ -199,10 +218,25 @@ export interface Account {
 }
 
 /**
+ * A consent this node signed for another owner's account: waiting for the owner, added once the account's grant
+ * carries its nonce, or stale once the account's grant nonce moved past it without it, so the owner can no longer add it.
+ */
+export interface ConsentSigned {
+  accountId: string;
+  at: number;
+  maxCostPerEpoch: string;
+  maxCostPerEpochTrac: string;
+  expiresAt: number;
+  state: 'waiting' | 'added' | 'stale';
+  consent: Consent;
+}
+
+/**
  * `accountsPending`: the node was still reading the account list, and `accounts` is the list it read last.
  * `accountsError`: why the last read that finished failed, when it did and none has succeeded since.
+ * `consents`: not in the node's answer yet (pending-routes.ts): the consents this node signed, which it does not keep today.
  */
-export interface AccountsAnswer { accounts: Account[]; accountsPending?: boolean; accountsError?: string }
+export interface AccountsAnswer { accounts: Account[]; accountsPending?: boolean; accountsError?: string; consents?: ConsentSigned[] }
 
 export interface Funding {
   buyerWallet: {
@@ -289,6 +323,9 @@ export interface Key {
   expiresAt: number | null;
   revoked: boolean;
   lastUsedAt: number | null;
+  /** Not in the node's answer yet (pending-routes.ts): the agent it is for, and whether its budget renews with the plan. */
+  agent?: KeyAgent | null;
+  renewsWithPlan?: boolean;
 }
 
 export interface KeysAnswer { keys: Key[] }
@@ -329,7 +366,15 @@ export interface Offering {
   nextPriceTrac: string;
   /** Null when the node runs without the module that publishes offers. */
   listing: Listing | null;
+  /**
+   * Not in the node's answer yet (pending-routes.ts): whether the next price stands for every later epoch. A node
+   * without it keeps a new price for the next epoch only, whatever was asked.
+   */
+  standing?: boolean;
 }
+
+/** `PUT /seller/offerings/:serviceId/price`: the next epoch's price; with `standing`, the price for every epoch after it too, until changed. */
+export interface NextPriceRequest { price: string; standing?: boolean }
 
 export interface Batch {
   tx: string;
@@ -363,6 +408,11 @@ export interface SellerStatus {
   scoredThisEpoch: boolean;
   wallets: Array<{ address: string; eth: string; ethEther: string }>;
   offerings: Offering[];
+  /**
+   * This epoch's receipts by the state each is in now, as the seller's ledger counts them: served and not sent yet,
+   * sent in a batch that has not landed, landed, refused on chain, or missed. A receipt is in one state at a time, so
+   * these are not running totals; `heldValue` is what the served and sent ones are worth.
+   */
   ledger: {
     served: number;
     sent: number;
@@ -414,13 +464,14 @@ export interface Served {
 }
 
 export interface ChatCompletion {
+  /** Not in the gateway's answer yet (pending-routes.ts): why each seller was picked or skipped, in `marketplace.route`. */
   id: string;
   object: 'chat.completion';
   created: number;
   model: string;
   choices: Array<{ index: number; message: { role: string; content: string }; finish_reason: string }>;
   usage: { total_tokens: number };
-  marketplace: Served;
+  marketplace: Served & { route?: import('./pending-types.js').RouteStep[] };
 }
 
 /** The gateway's refusal body. */
@@ -465,6 +516,16 @@ export interface TopUpRequest { services: ServiceRequest[]; idempotencyKey: stri
 
 export interface PlanRequest { services: ServiceRequest[]; source: SourceRequest; renew: boolean; renewUntilEpoch?: number }
 
-export interface KeyRequest { label: string; budget: string; services?: string[] | null; rps?: number; expiresAt?: number | null }
+export interface KeyRequest {
+  label: string; budget: string; services?: string[] | null; rps?: number; expiresAt?: number | null;
+  /**
+   * Not taken by the node yet (PENDING_FIELDS): the agent the key is for, and whether its budget renews with the
+   * plan. The secret is answered either way, to paste into the agent's settings.
+   */
+  agentId?: string; renewsWithPlan?: boolean;
+}
+
+/** An agent a key can be made for: one of the node's local agent integrations (`GET /api/local-agent-integrations`). */
+export interface KeyAgent { id: string; name: string }
 
 export interface BuyerLimits { maxCostPerEpoch: string; expiresAt: number }

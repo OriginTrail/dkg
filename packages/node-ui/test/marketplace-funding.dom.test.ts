@@ -3,7 +3,8 @@ import React from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PlansView } from '../src/ui/marketplace/views/PlansView.js';
 import { useMarketplaceDraftStore } from '../src/ui/marketplace/draftStore.js';
-import { FIXTURE_IDS, fixtureFetch } from '../src/ui/marketplace/api/fixtures.js';
+import { FIXTURE_IDS } from '../src/ui/marketplace/api/fixtures.js';
+import { fixtureFetch } from '../src/ui/marketplace/api/fixture-node.js';
 import { byTestId, click, flush, render, type, unmount, unmountAll, waitForText } from './helpers/marketplace-render.js';
 
 type Json = Record<string, unknown>;
@@ -108,6 +109,8 @@ function fundingNode() {
  * are refused outright; `holdPlanReads` reads of the plan answer with the
  * plan as it was when they came, at `releasePlanReads()`.
  */
+const PLAN_CHANGES = '/api/marketplace/plan/changes';
+
 function heldNextNode() {
   const writes: Write[] = [];
   const node = fixtureFetch('active');
@@ -134,8 +137,8 @@ function heldNextNode() {
       return json({ subscriptions: [...subscriptions.filter((s) => s.epoch !== 665), ...landed] });
     }
     if (method === 'GET' && url === '/api/marketplace/plan') control.planReads += 1;
-    if (method === 'PUT' && url === '/api/marketplace/plan' && control.holdPlanSaves) await new Promise<void>((resolve) => { heldPlans.push(resolve); });
-    if (method === 'PUT' && url === '/api/marketplace/plan' && control.refusePlanSaves > 0) {
+    if (method === 'POST' && url === PLAN_CHANGES && control.holdPlanSaves) await new Promise<void>((resolve) => { heldPlans.push(resolve); });
+    if (method === 'POST' && url === PLAN_CHANGES && control.refusePlanSaves > 0) {
       control.refusePlanSaves -= 1;
       return json({ error: 'PlanLocked()', code: 'PlanLocked', retryable: false }, 409);
     }
@@ -147,13 +150,14 @@ function heldNextNode() {
       await new Promise<void>((resolve) => { heldReads.push(resolve); });
       return new Response(text, { status: now.status, headers: { 'Content-Type': 'application/json' } });
     }
-    if (method === 'PUT' && url === '/api/marketplace/plan' && control.failPlanSaves > 0) {
+    if (method === 'POST' && url === PLAN_CHANGES && control.failPlanSaves > 0) {
       control.failPlanSaves -= 1;
       return json({ error: 'disk full', code: 'Error', retryable: false }, 500);
     }
-    if (method === 'PUT' && url === '/api/marketplace/plan') {
-      plan = await (await node(input, init)).json() as Json;
-      return control.cutPlanAnswers ? new Response(JSON.stringify(plan).slice(0, 12), { status: 200 }) : json(plan);
+    if (method === 'POST' && url === PLAN_CHANGES) {
+      const answer = await (await node(input, init)).json() as Json;
+      plan = answer.plan as Json;
+      return control.cutPlanAnswers ? new Response(JSON.stringify(answer).slice(0, 12), { status: 200 }) : json(answer);
     }
     if (method === 'GET' && url === '/api/marketplace/plan' && control.failPlanReads > 0) {
       control.failPlanReads -= 1;
@@ -195,13 +199,15 @@ async function fundNextHeld(node: ReturnType<typeof heldNextNode>): Promise<HTML
 }
 
 const fundings = (writes: Write[]) => writes.filter((w) => w.method === 'POST' && w.url === '/api/marketplace/subscriptions');
-const planSaves = (writes: Write[]) => writes.filter((w) => w.method === 'PUT' && w.url === '/api/marketplace/plan');
+/** Plans saved from a named epoch on: POST /plan/changes, never PUT /plan. */
+const planSaves = (writes: Write[]) => writes.filter((w) => w.method === 'POST' && w.url === PLAN_CHANGES);
 
 /** Compose a first plan of one service at 1 TRAC from the buyer wallet, and confirm its funding. */
 async function composeAndConfirm(): Promise<HTMLElement> {
   const c = await render(React.createElement(PlansView));
   await waitForText(c, 'Compose your plan');
   await click(byTestId(c, `mkt-pick-${FIXTURE_IDS.qwen14b}`));
+  await click(byTestId(c, 'mkt-epoch-current'));
   await flush(300);
   await waitForText(c, 'Costs 1 TRAC from the buyer wallet for epoch 664');
   await click(byTestId(c, 'mkt-compose-continue'));
@@ -225,7 +231,7 @@ describe('marketplace funding whose answer is lost or comes late', () => {
       await waitForText(c, 'Epoch 664 is funded with 1 TRAC');
       expect(byTestId(c, 'mkt-key-step')).toBeTruthy();
       expect(fundings(node.writes).map((w) => w.body)).toEqual([CONFIRMED]);
-      expect(planSaves(node.writes).map((w) => w.body)).toEqual([{ services: CONFIRMED.services, source: { kind: 'wallet' }, renew: true, renewUntilEpoch: 670 }]);
+      expect(planSaves(node.writes).map((w) => w.body)).toEqual([{ plan: { services: CONFIRMED.services, source: { kind: 'wallet' }, renew: true, renewUntilEpoch: 670 }, fromEpoch: 665 }]);
       // The transaction is not shown: the answer that named it was lost.
       expect(byTestId(c, 'mkt-funded')?.querySelector('[data-copy="flow.tx"]')).toBeNull();
     });
