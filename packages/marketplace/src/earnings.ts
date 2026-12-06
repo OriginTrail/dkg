@@ -28,9 +28,12 @@
  * Each ended epoch the ledger knows, newest first, gives its pool, what this
  * node landed, its share, the reward the chain pays for it (none without a
  * proof score), the operator fee and the landing gas. What the chain says of
- * those before the last ended epoch never changes, so it is kept once read.
- * What the ledger landed of each, and its gas, is read each time: a batch can
- * resolve on the node long after its epoch ended.
+ * those before the last ended epoch never changes, so it is kept once read,
+ * but for the largest operator fee: a claim divides the epoch's fee by the
+ * largest fee when it is made, so each epoch's operator fee is taken over the
+ * largest fee the chain has now, read with this epoch's. What the ledger
+ * landed of each, and its gas, is read each time: a batch can resolve on the
+ * node long after its epoch ended.
  */
 import type { MarketplaceChainAdapter, NodeEpoch, OperatorFee } from '@origintrail-official/dkg-chain';
 import type { BatchRecord } from './ledger.js';
@@ -167,11 +170,14 @@ function shareOf(node: NodeEpoch, totals: { totalServed: bigint; totalWeighted: 
 
 type ChainEpoch = Awaited<ReturnType<typeof chainEpoch>>;
 
-/** What the chain says of the ended epochs that can no longer change, kept once read, by seller. */
+/**
+ * What the chain says of the ended epochs that can no longer change, kept once read, by seller. The largest operator
+ * fee kept with each is not used: it can change, and a claim takes the one it finds.
+ */
 const settledEpochs = new WeakMap<Seller, Map<number, ChainEpoch>>();
 
-/** One ended epoch, as the chain pays it and as the ledger landed it now. */
-function endedEpoch(seller: Seller, epoch: number, { pool, gross, proved, fee }: ChainEpoch): EarningsEpoch {
+/** One ended epoch, as the chain pays it and as the ledger landed it now; `max`, the largest operator fee now. */
+function endedEpoch(seller: Seller, epoch: number, { pool, gross, proved, fee }: ChainEpoch, max: bigint): EarningsEpoch {
   const { summary, batches } = seller.ledger.epochReport(epoch);
   const reward = proved ? gross : 0n;
   return {
@@ -180,7 +186,7 @@ function endedEpoch(seller: Seller, epoch: number, { pool, gross, proved, fee }:
     ...amount('landed', BigInt(summary.landedValue)),
     shareBps: bpsOf(gross, pool),
     ...amount('reward', reward),
-    ...amount('operatorFee', operatorPart(reward, fee)),
+    ...amount('operatorFee', operatorPart(reward, { fee: fee.fee, max })),
     ...amount('gas', landingGas(batches).gas, 'Ether'),
     proved,
   };
@@ -208,7 +214,7 @@ export async function earningsView(seller: Seller): Promise<Earnings> {
     const onChain = settled.get(e) ?? await chainEpoch(chain, identityId, e);
     if (e < epoch - 1) settled.set(e, onChain);
     // The ledger's side is read each time: a batch can resolve on the node long after its epoch ended.
-    ended.push(endedEpoch(seller, e, onChain));
+    ended.push(endedEpoch(seller, e, onChain, live.fee.max));
   }
 
   return {

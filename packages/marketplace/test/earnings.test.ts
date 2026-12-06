@@ -236,6 +236,29 @@ describe("the seller's earnings", () => {
     expect(again.ended.map((row) => row.epoch)).toEqual([epoch - 1, epoch - 2, epoch - 3]);
   });
 
+  it("takes a kept epoch's operator fee over the largest fee the chain has now, as a claim does", async () => {
+    const seller = await started();
+    for (let i = 0; i < 3; i++) {
+      await serve(seller, 1);
+      await land(seller);
+      await nextEpoch(seller);
+    }
+    const { epoch } = await chain.getEpochTimes();
+    const kept = epoch - 2;
+    // Read once at a fee of 1,000 over 10,000: a tenth.
+    const first = (await earningsView(seller)).ended.find((row) => row.epoch === kept)!;
+    const reward = BigInt(first.reward);
+    expect(reward).toBeGreaterThan(0n);
+    expect(first.operatorFee).toBe(String(reward / 10n));
+    // The largest fee drops to 5,000: a claim now takes a fifth, and so does the epoch's row, read from the chain no more.
+    const fee = chain.getOperatorFee.bind(chain);
+    vi.spyOn(chain, 'getOperatorFee').mockImplementation(async (identityId, e) => ({ ...(await fee(identityId, e)), max: 5_000n }));
+    const reads = vi.spyOn(chain, 'queryInferenceGross');
+    const again = (await earningsView(seller)).ended.find((row) => row.epoch === kept)!;
+    expect(again).toEqual({ ...first, operatorFee: String(reward / 5n), operatorFeeTrac: trac(reward / 5n) });
+    expect(reads.mock.calls.map(([e]) => e)).not.toContain(kept);
+  });
+
   it("reads what the ledger landed of an ended epoch each time: a batch the node resolves two epochs later shows in that epoch's row", async () => {
     const seller = await started();
     await serve(seller, 1);
