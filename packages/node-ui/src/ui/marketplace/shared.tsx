@@ -1,14 +1,21 @@
 // What the marketplace surfaces share: refusals in plain words (the code one
-// reveal deeper), the section's off and admin-needed states, one loader hook,
-// relative times, seller names, and the hop to another marketplace tab.
+// reveal deeper), the section's frame (title, fixture strip and epoch clock),
+// its off and admin-needed states, one loader hook, relative times, seller
+// names, and the hop to another marketplace tab or sub-page.
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, X } from 'lucide-react';
 import { copy, type CopyKey } from './copy.generated.js';
 import { isMarketplaceError } from './api/client.js';
-import { fmtTracGrouped, spanOf } from './amounts.js';
+import { fmtTracGrouped } from './amounts.js';
 import { MARKETPLACE_TABS } from './tabs.js';
+import { useSubpages, type Subpage, type SubpageParent } from './subpages.js';
 import { chooseTab } from '../lib/shellNavigation.js';
 import { PageHeader } from '../components/ds/PageHeader.js';
+import { EpochClock } from './parts/EpochClock.js';
+import { FixtureBanner } from './parts/FixtureBanner.js';
+import { RestartNotice } from './parts/Restart.js';
+
+export { relAt } from './time.js';
 
 /** Whether a check passed, as an icon named for screen readers. */
 export function CheckMark({ ok }: { ok: boolean }): React.ReactElement {
@@ -47,6 +54,7 @@ export function CoreNodeChecks({ items }: { items: CoreNodeCheck[] }): React.Rea
 
 /** Each Marketplace page: its tab (for the title) and its one-line purpose. */
 const PAGES = {
+  overview: { testId: 'mkt-overview', tab: MARKETPLACE_TABS.overview, desc: 'page.overview.desc' },
   browse: { testId: 'mkt-marketplace', tab: MARKETPLACE_TABS.browse, desc: 'page.browse.desc' },
   plans: { testId: 'mkt-plans', tab: MARKETPLACE_TABS.plans, desc: 'page.plans.desc' },
   access: { testId: 'mkt-access', tab: MARKETPLACE_TABS.access, desc: 'page.access.desc' },
@@ -54,14 +62,19 @@ const PAGES = {
 } as const satisfies Record<string, { testId: string; tab: { label: string }; desc: CopyKey }>;
 
 /**
- * A Marketplace page: its frame and its page title, whatever state it is in. The state
- * (loading, off, an error, the page itself) only supplies the body and `data-state`.
+ * A Marketplace page: its frame, its page title, the fixture strip on the fixture node, and the
+ * section's epoch clock, whatever state it is in. The state (loading, off, an error, the page
+ * itself) only supplies the body and `data-state`; `clock` is what the clock's line says turns
+ * over with the epoch on this page.
  */
-export function MarketplacePage({ page, state, children }: { page: keyof typeof PAGES; state: string; children: React.ReactNode }): React.ReactElement {
+export function MarketplacePage({ page, state, clock, children }: { page: keyof typeof PAGES; state: string; clock?: CopyKey; children: React.ReactNode }): React.ReactElement {
   const p = PAGES[page];
   return (
     <div className="mkt-frame" data-testid={p.testId} data-state={state}>
+      <FixtureBanner />
       <PageHeader title={p.tab.label} description={copy(p.desc)} />
+      <EpochClock note={clock} />
+      <RestartNotice />
       {children}
     </div>
   );
@@ -70,9 +83,12 @@ export function MarketplacePage({ page, state, children }: { page: keyof typeof 
 /** A refusal's code → its plain words. The codes are the node's, so any string; the words are the table's. */
 const CODE_COPY: Record<string, CopyKey> = {
   MarketplaceOff: 'err.off',
+  NeedsNewerNode: 'err.newer',
+  PlanStartsInRunningEpoch: 'err.plan.running',
   // A single route the node lacks; a surface whose loads all meet it shows the absent state instead.
   MarketplaceAbsent: 'err.notfound',
   NodeAdminRequired: 'err.admin',
+  NoBrowserWallet: 'wallet.unavailable',
   Offline: 'err.offline',
   UnreadableAnswer: 'err.unreadable',
   NotFound: 'err.notfound',
@@ -243,20 +259,14 @@ export function useLoad<T>(load: () => Promise<T>): Loaded<T> {
   return { status, data, err: status.state === 'failed' ? status.err : null, loading, reload };
 }
 
-/** `in 3 h` / `5 min ago` from chain seconds. */
-export function relAt(at: number | null | undefined, nowMs = Date.now()): string {
-  if (at == null) return '—';
-  if (Math.abs(at * 1000 - nowMs) < 45_000) return copy('time.justnow');
-  const s = spanOf(at, nowMs);
-  return copy(`time.${s.past ? 'ago' : 'in'}.${s.unit}`, { n: s.n });
-}
-
 /** A seller as the buyer sees it: by its identity on chain. */
 export const sellerName = (identityId: number): string => copy('seller.name', { id: identityId });
 
-/** Open another marketplace tab in the centre panel. */
-export function useMarketplaceNav(): (tab: keyof typeof MARKETPLACE_TABS) => void {
-  return (tab) => {
+/** Open another marketplace tab in the centre panel, on one of its sub-pages when named. */
+export function useMarketplaceNav(): <T extends keyof typeof MARKETPLACE_TABS>(tab: T, sub?: T extends SubpageParent ? Subpage<T> : never) => void {
+  const open = useSubpages((s) => s.open);
+  return (tab, sub) => {
+    if (sub !== undefined && (tab === 'browse' || tab === 'plans' || tab === 'operate')) open(tab as SubpageParent, sub as never);
     const t = MARKETPLACE_TABS[tab];
     chooseTab({ id: t.id, label: t.label, closable: true });
   };
