@@ -364,6 +364,12 @@ export interface MarketplaceChain {
   getAccountBuyers(accountId: bigint): Promise<string[]>;
   /** The accounts whose `BuyerAdded` events name `buyer`, ascending: those that granted it, revoked or not. */
   listBuyerAccounts(buyer: string): Promise<bigint[]>;
+  /**
+   * The digest of the terms the grant to `buyer` that consumed the account's grant `nonce` was added with, as its
+   * `BuyerAdded` carries it: the terms both parties signed, whatever limits its owner set since. `null` when no grant
+   * to `buyer` consumed that nonce.
+   */
+  grantDigest(accountId: bigint, buyer: string, nonce: bigint): Promise<string | null>;
   // QueryInferenceSettlement.
   /**
    * Sent from a registered operational wallet, as a random-sampling proof is.

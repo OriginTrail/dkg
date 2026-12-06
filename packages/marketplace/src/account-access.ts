@@ -102,7 +102,7 @@ export async function accountsAccessView(buyer: Buyer, waitMs?: number): Promise
   const [{ accounts, ...listed }, { epoch }, consents] = await Promise.all([
     accountsView(buyer, waitMs),
     buyer.chain.getEpochTimes(),
-    consentsView(buyer.chain, buyer.store.dir),
+    consentsView(buyer.chain, buyer.store.dir, waitMs),
   ]);
   return {
     accounts: await Promise.all(accounts.map(async ({ grant, buyerWallets, ...account }) => {

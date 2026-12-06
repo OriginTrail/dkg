@@ -7,9 +7,13 @@
  *   - **waiting** while the account's grant nonce is still the consent's, for
  *     the owner to send it;
  *   - **added** once the account's grant to the buyer wallet consumed the
- *     consent's nonce;
+ *     consent's nonce with the consent's terms;
  *   - **stale** once the account's grant nonce moved past it without that: the
- *     owner can no longer send it, and a new consent is needed.
+ *     owner can no longer send it, and a new consent is needed. Another
+ *     consent signed at the same nonce, landed in its place, is one way.
+ * Which consent a grant was added with, the digest its `BuyerAdded` carries
+ * tells, not its limits now, which its owner may have changed since. When the
+ * chain cannot tell within the account read's wait, the nonce alone decides.
  * A consent is the signed terms of a grant, for its owner to send; it holds no
  * key. The file is replaced whole, with mode 0600, as the buyer's files are.
  */
@@ -18,6 +22,7 @@ import { join } from 'node:path';
 import { ethers } from 'ethers';
 import type { MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
 import { writeDurably } from './journal.js';
+import { ACCOUNT_LIST_WAIT_MS } from './views.js';
 
 /** A consent as signed: the grant's terms at the account's grant nonce, their digest, and the buyer wallet's signature. */
 export interface Consent {
@@ -65,14 +70,36 @@ export function keepConsent(dir: string, consent: Consent, at: number): Promise<
   return write;
 }
 
-/** The consents kept, newest first, each with what became of it on chain. */
-export async function consentsView(chain: MarketplaceChainAdapter, dir: string): Promise<ConsentSigned[]> {
+/**
+ * The digest of the terms the grant that consumed the consent's nonce was added with; `null` when the chain does not
+ * tell within `waitMs`, or at all. A read still going on keeps what it reads, for a later view.
+ */
+async function addedWith(chain: MarketplaceChainAdapter, consent: Consent, waitMs: number): Promise<string | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const waited = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), waitMs);
+    (timer as { unref?: () => void }).unref?.();
+  });
+  try {
+    const read = chain.grantDigest(BigInt(consent.terms.accountId), consent.terms.buyer, BigInt(consent.terms.nonce));
+    return await Promise.race([read.catch(() => null), waited]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** The consents kept, newest first, each with what became of it on chain, waiting `waitMs` at most to tell which landed. */
+export async function consentsView(chain: MarketplaceChainAdapter, dir: string, waitMs = ACCOUNT_LIST_WAIT_MS): Promise<ConsentSigned[]> {
   const kept = Object.values(await readKept(dir)).sort((a, b) => b.at - a.at);
   return Promise.all(kept.map(async ({ at, consent }): Promise<ConsentSigned> => {
     const accountId = BigInt(consent.terms.accountId);
     const nonce = BigInt(consent.terms.nonce);
     const [grant, next] = await Promise.all([chain.getGrant(accountId, consent.terms.buyer), chain.grantNonce(accountId)]);
-    const state = grant?.nonce === nonce ? 'added' : next === nonce ? 'waiting' : 'stale';
+    let state: ConsentSigned['state'] = next === nonce ? 'waiting' : 'stale';
+    if (grant?.nonce === nonce) {
+      const digest = await addedWith(chain, consent, waitMs);
+      state = digest === null || digest.toLowerCase() === consent.digest.toLowerCase() ? 'added' : 'stale';
+    }
     return {
       accountId: consent.terms.accountId,
       at,

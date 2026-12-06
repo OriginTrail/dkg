@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
  * Access to Conviction Accounts against MockChainAdapter: the consents the
- * buyer wallet signs, kept and read as waiting, added or stale; the account
+ * buyer wallet signs, kept and read as waiting, added or stale, two signed at
+ * one nonce told apart by the terms the grant was added with; the account
  * read, over every wallet of the node, with what each grant used this epoch;
  * the accounts a wallet owns, as the node reads them on chain; and what an
  * owner's wallet sends to add the buyer wallet, which encodes as the contract
@@ -89,6 +90,47 @@ describe('the consents the buyer wallet signs', () => {
     vi.spyOn(chain, 'getEpochTimes').mockResolvedValue({ ...(await chain.getEpochTimes()), now: now + 60 });
     await buyerConsent(buyer, other.accountId, limits);
     expect((await consentsView(chain, dir)).map((c) => [c.accountId, c.state])).toEqual([[String(other.accountId), 'waiting'], [String(accountId), 'stale']]);
+  });
+
+  it('tell which of two signed at one nonce the grant was added with, whatever limits its owner set since', async () => {
+    const { accountId } = await mock.createPublishingConvictionAccount(120_000n * TRAC);
+    await chain.setServiceSpending(accountId, true);
+    const fifty = await limitsIn(30, 50n);
+    await buyerConsent(buyer, accountId, fifty);
+    const five = await buyerConsent(buyer, accountId, await limitsIn(30, 5n));
+    expect(five.terms.nonce).toBe('0');
+    // The owner sends the first: the one kept, the second, did not land, and never can.
+    await chain.addBuyer({ accountId, buyer: SIGNER.address, ...fifty, nonce: 0n }, '0x', '0x');
+    expect(await consentsView(chain, dir)).toMatchObject([{ state: 'stale', maxCostPerEpochTrac: '5.0', consent: five }]);
+
+    // Another account, whose owner sends the one kept: added, and still so once the owner changes the grant's limits.
+    const other = (await mock.createPublishingConvictionAccount(120_000n * TRAC)).accountId;
+    await chain.setServiceSpending(other, true);
+    await buyerConsent(buyer, other, fifty);
+    const kept = await buyerConsent(buyer, other, await limitsIn(30, 5n));
+    await chain.addBuyer({ accountId: other, buyer: SIGNER.address, maxCostPerEpoch: 5n * TRAC, expiresAt: kept.terms.expiresAt, nonce: 0n }, '0x', '0x');
+    await chain.setBuyerLimits(other, SIGNER.address, { maxCostPerEpoch: 9n * TRAC, expiresAt: kept.terms.expiresAt });
+    expect((await consentsView(chain, dir)).find((c) => c.accountId === String(other))).toMatchObject({ state: 'added', consent: kept });
+  });
+
+  it('say added by the nonce alone when the chain cannot tell which landed, in time or at all', async () => {
+    const { accountId } = await mock.createPublishingConvictionAccount(120_000n * TRAC);
+    await chain.setServiceSpending(accountId, true);
+    const fifty = await limitsIn(30, 50n);
+    await buyerConsent(buyer, accountId, fifty);
+    await buyerConsent(buyer, accountId, await limitsIn(30, 5n));
+    await chain.addBuyer({ accountId, buyer: SIGNER.address, ...fifty, nonce: 0n }, '0x', '0x');
+    const read = vi.spyOn(chain, 'grantDigest');
+    read.mockRejectedValueOnce(new Error('the logs cannot be read'));
+    expect((await consentsView(chain, dir))[0]?.state).toBe('added');
+    read.mockResolvedValueOnce(null);
+    expect((await consentsView(chain, dir))[0]?.state).toBe('added');
+    // A read that takes longer than the wait: answered without it.
+    read.mockReturnValueOnce(new Promise(() => undefined));
+    expect((await consentsView(chain, dir, 20))[0]?.state).toBe('added');
+    // Read in time, it tells.
+    expect((await consentsView(chain, dir))[0]?.state).toBe('stale');
+    expect(read).toHaveBeenLastCalledWith(accountId, SIGNER.address, 0n);
   });
 
   it('are kept whole when two are signed at once', async () => {

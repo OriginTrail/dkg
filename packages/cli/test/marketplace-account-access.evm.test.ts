@@ -8,8 +8,10 @@
  * sends it as prepared, and the node reads the result; the plan then pays
  * from the account, and the account read gives that grant's use this epoch. A
  * consent the account's grant nonce moved past is stale, and the grant it
- * carries reverts. An account past its expiry, whose spending the contract no
- * longer turns on, gets nothing prepared, its spending off or on. One
+ * carries reverts. Of two consents prepared at one nonce, the one the wallet
+ * did not send is stale, and the one it sent stays added whatever limits the
+ * owner sets later. An account past its expiry, whose spending the contract
+ * no longer turns on, gets nothing prepared, its spending off or on. One
  * snapshot per test; the file's snapshot is reverted at its end.
  */
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -132,6 +134,28 @@ describe('an account a browser wallet owns, on Hardhat', () => {
     const again = (await api('POST', `/api/marketplace/accounts/${accountId}/wallet-grant`, { owner: ownerWallet.address, maxCostPerEpoch: String(TRAC), expiresAt: endsAt + DAY })).body;
     await send(again.transactions[0]);
     expect((await api('GET', '/api/marketplace/accounts')).body.consents).toMatchObject([{ state: 'added' }]);
+  });
+
+  it('tells which of two consents prepared at one nonce the wallet sent, whatever limits it sets later', async () => {
+    const { accountId } = await browser.createPublishingConvictionAccount(50_000n * TRAC);
+    await browser.setServiceSpending(accountId, true);
+    const { endsAt } = await chain.getEpochTimes();
+    const prepare = async (trac: bigint) => (await api('POST', `/api/marketplace/accounts/${accountId}/wallet-grant`, {
+      owner: ownerWallet.address, maxCostPerEpoch: String(trac * TRAC), expiresAt: endsAt + DAY,
+    })).body;
+    const fifty = await prepare(50n);
+    const five = await prepare(5n);
+    expect([fifty.consent.terms.nonce, five.consent.terms.nonce]).toEqual(['0', '0']);
+    // The wallet sends the first: the consent kept, the second, did not land.
+    await send(fifty.transactions[0]);
+    expect((await api('GET', '/api/marketplace/accounts')).body.consents).toMatchObject([{ state: 'stale', maxCostPerEpoch: String(5n * TRAC) }]);
+    expect((await api('GET', `/api/marketplace/accounts/of/${ownerWallet.address}`)).body.accounts[0].grant).toMatchObject({ maxCostPerEpoch: String(50n * TRAC), live: true });
+    // Prepared again, at the next nonce, and sent: added, and still so once the owner changes the grant's limits.
+    const again = await prepare(7n);
+    await send(again.transactions[0]);
+    expect((await api('GET', '/api/marketplace/accounts')).body.consents).toMatchObject([{ state: 'added', maxCostPerEpoch: String(7n * TRAC) }]);
+    await browser.setBuyerLimits(accountId, NODE, { maxCostPerEpoch: 9n * TRAC, expiresAt: endsAt + DAY });
+    expect((await api('GET', '/api/marketplace/accounts')).body.consents).toMatchObject([{ state: 'added', maxCostPerEpoch: String(7n * TRAC) }]);
   });
 
   it('prepares nothing for an account past its expiry, its spending off or on, and signs no consent', async () => {
