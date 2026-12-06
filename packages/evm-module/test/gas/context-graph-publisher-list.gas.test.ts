@@ -14,9 +14,10 @@ import { ContextGraphs, ContextGraphStorage, Hub } from '../../typechain';
 //   - the author check in registerKnowledgeAsset (curated vs open graph);
 //   - the sender check (isAuthorizedPublisher), which no longer reads any PCA;
 //   - list management.
-// Skipped under coverage instrumentation, as the other gas suites are.
-const skipGasUnderCoverage = process.argv.some((a) => a.includes('coverage'));
-(skipGasUnderCoverage ? describe.skip : describe)('@gas OT-RFC-76 publisher lists', () => {
+// Under coverage instrumentation gas figures are inflated, so the ceilings are
+// asserted only in plain runs; the suite itself always runs.
+const underCoverage = process.argv.some((a) => a.includes('coverage'));
+describe('@gas OT-RFC-76 publisher lists', () => {
   let accounts: SignerWithAddress[];
   let Facade: ContextGraphs;
   let Storage: ContextGraphStorage;
@@ -110,8 +111,14 @@ const skipGasUnderCoverage = process.argv.some((a) => a.includes('coverage'));
       Array.from({ length: 48 }, (_, i) => Storage.getPublishPolicy(i + 1)),
     )).filter((p) => p.publishPolicy === 0n).length;
     expect(curatedCount).to.equal(35);
-    expect(fillReceipt!.gasUsed).to.be.lessThan(6_000_000n);
-    expect(regCurated!.gasUsed - regOpen!.gasUsed).to.be.lessThan(15_000n);
-    expect(senderCheck).to.be.lessThan(40_000n);
+    expect(regCurated!.gasUsed).to.be.greaterThan(regOpen!.gasUsed);
+    const ceilings: [bigint, bigint][] = [
+      [fillReceipt!.gasUsed, 6_000_000n],
+      [regCurated!.gasUsed - regOpen!.gasUsed, 15_000n],
+      [senderCheck, 40_000n],
+    ];
+    for (const [measured, ceiling] of ceilings) {
+      expect(underCoverage || measured < ceiling, `${measured} under ${ceiling}`).to.equal(true);
+    }
   });
 });

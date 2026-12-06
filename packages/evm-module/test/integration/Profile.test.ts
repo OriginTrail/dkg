@@ -29,6 +29,7 @@ import {
   ShardingTableStorage,
 } from '../../typechain';
 import { createKnowledgeAsset } from '../helpers/ka-helpers';
+import { startFreshProofPeriod } from '../helpers/random-sampling-helpers';
 import { createProfile } from '../helpers/profile-helpers';
 
 /* ────────────────────────── helpers ────────────────────────── */
@@ -142,7 +143,8 @@ async function submitProofAndLogScore(
     nodeId,
   );
 
-  // Create challenge and submit proof
+  // Create challenge and submit proof, at the top of a fresh proof period.
+  await startFreshProofPeriod(contracts.randomSampling);
   await contracts.randomSampling
     .connect(nodeAccount.operational)
     .createChallenge();

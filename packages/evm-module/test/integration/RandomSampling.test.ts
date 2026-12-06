@@ -30,6 +30,7 @@ import {
   ContextGraphValueStorage,
 } from '../../typechain';
 import { createKnowledgeAsset } from '../helpers/ka-helpers';
+import { startFreshProofPeriod } from '../helpers/random-sampling-helpers';
 import { sqrt } from '../helpers/math-helpers';
 import { createProfile, createProfiles } from '../helpers/profile-helpers';
 import {
@@ -653,7 +654,8 @@ describe.skip('@integration RandomSampling (OBSOLETE: V8 stake pipeline)', () =>
         merkleRoot,
       );
 
-      // Create first challenge
+      // Create first challenge, at the top of a fresh proof period.
+      await startFreshProofPeriod(RandomSampling);
       const tx1 = await RandomSampling.connect(
         publishingNode.operational,
       ).createChallenge();
@@ -734,7 +736,8 @@ describe.skip('@integration RandomSampling (OBSOLETE: V8 stake pipeline)', () =>
         merkleRoot,
       );
 
-      // Create first challenge
+      // Create first challenge, at the top of a fresh proof period.
+      await startFreshProofPeriod(RandomSampling);
       const tx1 = await RandomSampling.connect(
         publishingNode.operational,
       ).createChallenge();
@@ -859,9 +862,8 @@ describe.skip('@integration RandomSampling (OBSOLETE: V8 stake pipeline)', () =>
         contracts,
       );
 
-      // Update and get the new active proof period
-      const tx = await RandomSampling.updateAndGetActiveProofPeriodStartBlock();
-      await tx.wait();
+      // Start a fresh proof period, so the challenge lands in it.
+      await startFreshProofPeriod(RandomSampling);
 
       const proofPeriodStatus =
         await RandomSampling.getActiveProofPeriodStatus();
@@ -1083,7 +1085,8 @@ describe.skip('@integration RandomSampling (OBSOLETE: V8 stake pipeline)', () =>
       );
       await Ask.connect(accounts[0]).recalculateActiveSet();
 
-      // Create challenge
+      // Create challenge, at the top of a fresh proof period.
+      await startFreshProofPeriod(RandomSampling);
       const challengeTx = await RandomSampling.connect(
         publishingNode.operational,
       ).createChallenge();
@@ -1176,8 +1179,8 @@ describe.skip('@integration RandomSampling (OBSOLETE: V8 stake pipeline)', () =>
         merkleRoot,
       );
 
-      // Update and get the new active proof period
-      await RandomSampling.updateAndGetActiveProofPeriodStartBlock();
+      // Start a fresh proof period, so the challenge and its proof stay in one.
+      await startFreshProofPeriod(RandomSampling);
 
       // Create challenge
       const challengeTx = await RandomSampling.connect(
@@ -1256,8 +1259,8 @@ describe.skip('@integration RandomSampling (OBSOLETE: V8 stake pipeline)', () =>
         merkleRoot,
       );
 
-      // Update and get the new active proof period
-      await RandomSampling.updateAndGetActiveProofPeriodStartBlock();
+      // Start a fresh proof period, so the challenge and its proof stay in one.
+      await startFreshProofPeriod(RandomSampling);
 
       // Create challenge
       await RandomSampling.connect(
@@ -1339,8 +1342,8 @@ describe.skip('@integration RandomSampling (OBSOLETE: V8 stake pipeline)', () =>
         merkleRoot,
       );
 
-      // Update and get the new active proof period
-      await RandomSampling.updateAndGetActiveProofPeriodStartBlock();
+      // Start a fresh proof period, so the challenge and its proof stay in one.
+      await startFreshProofPeriod(RandomSampling);
 
       // Create challenge
       await RandomSampling.connect(
@@ -1436,8 +1439,8 @@ describe.skip('@integration RandomSampling (OBSOLETE: V8 stake pipeline)', () =>
         merkleRoot,
       );
 
-      // Update and get the new active proof period
-      await RandomSampling.updateAndGetActiveProofPeriodStartBlock();
+      // Start a fresh proof period, so the challenge and its proof stay in one.
+      await startFreshProofPeriod(RandomSampling);
 
       // Create challenge
       await RandomSampling.connect(
@@ -1729,8 +1732,8 @@ describe.skip('@integration RandomSampling (OBSOLETE: V8 stake pipeline)', () =>
         merkleRoot,
       );
 
-      // Update and get the new active proof period
-      await RandomSampling.updateAndGetActiveProofPeriodStartBlock();
+      // Start a fresh proof period, so the challenge and its proof stay in one.
+      await startFreshProofPeriod(RandomSampling);
 
       // Create challenge
       await RandomSampling.connect(
