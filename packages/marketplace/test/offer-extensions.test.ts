@@ -2,7 +2,9 @@
 /**
  * What the seller paid to keep its offers stored (offer-extensions.ts): each
  * extension the offer job pays for is kept with the TRAC it paid, and the
- * earnings show this epoch's; a record that cannot be kept is logged and the
+ * earnings show this epoch's, each kept in the epoch it was paid in, which
+ * the chain tells, though the job's run began in the one before; a record
+ * that cannot be kept is logged and the
  * job runs on; an epoch's are read back by epoch, leaving out a line without
  * a whole TRAC amount. Against MockChainAdapter, with the offers' assets in
  * memory in place of Verifiable Memory.
@@ -115,6 +117,26 @@ describe("the offers' extensions", () => {
     expect(await s.offers!.extensionsIn(epoch)).toEqual({ extended: 1, trac: paid.tokenAmount });
     expect(await s.offers!.extensionsIn(epoch - 1)).toEqual({ extended: 0, trac: 0n });
     expect((await earningsView(s)).costs.offers).toEqual({ extended: 1, trac: String(paid.tokenAmount), tracTrac: ethers.formatEther(paid.tokenAmount) });
+  });
+
+  it('keeps an extension in the epoch it was paid in, though the run that paid for it began in the one before', async () => {
+    const s = seller();
+    await s.load();
+    await settle(s);
+    for (let i = 0; i < TERM_EPOCHS - 2; i++) mock.__advanceEpoch();
+    const { epoch: began } = await chain.getEpochTimes();
+    // The run reads its epoch, then the epoch turns before its extension is mined.
+    const extend = chain.extendKnowledgeAssetLifetime.bind(chain);
+    const extensions = vi.spyOn(chain, 'extendKnowledgeAssetLifetime').mockImplementation(async (...args) => {
+      mock.__advanceEpoch();
+      return extend(...args);
+    });
+    await settle(s);
+    expect(extensions).toHaveBeenCalledTimes(1);
+    const kept = (await readFile(join(dir, OFFER_EXTENSIONS_FILE), 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
+    expect(kept).toMatchObject([{ epoch: began + 1, serviceId: A }]);
+    expect(await s.offers!.extensionsIn(began + 1)).toMatchObject({ extended: 1 });
+    expect(await s.offers!.extensionsIn(began)).toEqual({ extended: 0, trac: 0n });
   });
 
   it('logs an extension it cannot keep, and the job runs on', async () => {

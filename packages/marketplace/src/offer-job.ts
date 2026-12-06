@@ -391,9 +391,10 @@ export class OfferJob<S extends { serviceId: string } = OfferedService, O extend
         const extension = await this.deps.chain.extendKnowledgeAssetLifetime(kaId, TERM_EPOCHS);
         validUntilEpoch = extension.endEpoch;
         this.deps.log?.(`[marketplace] the asset of ${serviceId}'s offer is stored through epoch ${validUntilEpoch}`);
-        // What it paid, for the earnings: a record that cannot be kept is logged, and the run goes on.
+        // What it paid, for the earnings, in the epoch it was paid in (the run's when the chain cannot tell): a record
+        // that cannot be kept is logged, and the run goes on.
         await keepOfferExtension(this.deps.dir, {
-          epoch: times.epoch, serviceId, kaId: record.kaId, tokenAmount: extension.tokenAmount.toString(), endEpoch: extension.endEpoch, txHash: extension.hash,
+          epoch: extension.epoch ?? times.epoch, serviceId, kaId: record.kaId, tokenAmount: extension.tokenAmount.toString(), endEpoch: extension.endEpoch, txHash: extension.hash,
         }).catch((err: unknown) => this.deps.log?.(`[marketplace] what extending ${serviceId}'s offer paid was not kept: ${err instanceof Error ? err.message : String(err)}`));
       }
     }

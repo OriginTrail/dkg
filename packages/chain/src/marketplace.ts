@@ -137,6 +137,8 @@ export interface SubscriptionTopUp extends TxResult {
 export interface KnowledgeAssetExtension extends TxResult {
   tokenAmount: bigint;
   endEpoch: number;
+  /** The epoch it was paid in: that of the block it was mined in. Absent when the chain could not tell once it was. */
+  epoch?: number;
 }
 
 /** `ServiceSubscriptions.currentWindowAllowance`. */

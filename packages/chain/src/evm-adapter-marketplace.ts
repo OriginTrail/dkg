@@ -600,8 +600,14 @@ export class MarketplaceMethods extends EVMChainAdapterBase {
     const lifecycle = () => this.resolveContract('KnowledgeAssetsLifecycle');
     await this.ensureV10ApproveTrac(signer, await (await lifecycle()).getAddress(), tokenAmount, 'extend knowledge asset');
     const receipt = await this.marketplaceSend(lifecycle, 'extendKnowledgeAssetLifetime', [kaId, epochs, tokenAmount], { from: signer.address });
-    const { endEpoch } = await this.readKnowledgeAssetUpdateContext(kas, kaId);
-    return { ...txResultOf(receipt), tokenAmount, endEpoch: Number(endEpoch) };
+    // The epoch it was paid in, by its block's time. It is paid by now: a read of that which fails leaves the epoch out.
+    const paidIn = async (): Promise<number | undefined> => {
+      const minedAt = await this.getBlockTimestamp(receipt.blockNumber);
+      if (minedAt <= 0) return undefined;
+      return Number(await this.readContract(await this.resolveContract('Chronos'), 'chronos.epochAtTimestamp', 'epochAtTimestamp', minedAt));
+    };
+    const [{ endEpoch }, epoch] = await Promise.all([this.readKnowledgeAssetUpdateContext(kas, kaId), paidIn().catch(() => undefined)]);
+    return { ...txResultOf(receipt), tokenAmount, endEpoch: Number(endEpoch), ...(epoch === undefined ? {} : { epoch }) };
   }
 
 
