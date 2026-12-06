@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: Apache-2.0
+/**
+ * The buyer's statements against MockChainAdapter, with the gateway's
+ * reconciliation and ledger stood in for: one per epoch the node recorded a
+ * funding of, and the running epoch, newest first, at most STATEMENTS_LIMIT;
+ * what each paid and from where, what landed and counted, held and stayed
+ * unused; an epoch made final read from what the ledger keeps, an ended epoch
+ * with no calls not read at all, both kept once built; and the epochs the
+ * gateway still reconciles read again each time.
+ */
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ethers } from 'ethers';
+import { MockChainAdapter, marketplaceChainOf, subscriptionIdOf, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
+import { Buyer, BuyerStore, STATEMENTS_LIMIT, statementsView, type ReconciledRow, type StatementSources } from '../src/index.js';
+
+const SIGNER = new ethers.Wallet(`0x${'22'.repeat(32)}`);
+const TRAC = 10n ** 18n;
+const DAY = 86_400;
+const A = `0x${'0a'.repeat(32)}`;
+const B = `0x${'0b'.repeat(32)}`;
+const tx = (n: number) => `0x${n.toString(16).padStart(64, '0')}`;
+const wei = (trac: bigint) => ({ wei: String(trac * TRAC), trac: ethers.formatEther(trac * TRAC) });
+
+let dir: string;
+let mock: MockChainAdapter;
+let chain: MarketplaceChainAdapter;
+let buyer: Buyer;
+let finals: Map<number, ReconciledRow[]>;
+let live: Map<number, ReconciledRow[]>;
+let calls: Map<number, unknown[]>;
+let gateway: StatementSources & { reconciliation: ReturnType<typeof vi.fn> };
+
+/** A reconciliation row: `held` receipts held and `landed` landed, with what they hold and counted. */
+function row(budgetIndex: number, serviceId: string, seller: number, held: [number, bigint], landed: [number, bigint, number[]]): ReconciledRow {
+  return {
+    subscriptionId: '0x', budgetIndex, serviceId, seller,
+    held: { count: held[0], value: String(held[1] * TRAC), valueTrac: ethers.formatEther(held[1] * TRAC) },
+    landed: {
+      count: landed[0], matched: landed[0], value: String(landed[1] * TRAC), valueTrac: ethers.formatEther(landed[1] * TRAC),
+      counted: String(landed[1] * TRAC), countedTrac: ethers.formatEther(landed[1] * TRAC), txs: landed[2].map(tx),
+    },
+  };
+}
+
+const service = (serviceId: string, trac: bigint) => ({ serviceId, serviceClass: 1, value: trac * TRAC, maxPricePerUnit: 1000n });
+const fundRunning = async (services = [service(A, 10n)]) =>
+  buyer.fund({ epoch: Number((await chain.getEpochTimes()).epoch), source: { kind: 'wallet' }, services });
+
+beforeEach(async () => {
+  dir = await mkdtemp(join(tmpdir(), 'marketplace-statements-'));
+  mock = new MockChainAdapter('mock:31337', SIGNER.address);
+  chain = marketplaceChainOf(mock)!;
+  buyer = new Buyer({ chain, store: new BuyerStore(dir), config: { enabled: true, buyerWallet: SIGNER.address, prefundLeadSeconds: 7_200, tickSeconds: 300 } });
+  finals = new Map();
+  live = new Map();
+  calls = new Map();
+  gateway = {
+    reconciliation: vi.fn(async (epoch: number) => ({ rows: live.get(epoch) ?? [] })),
+    keys: { ledger: { final: (epoch: number) => finals.get(epoch), callsOf: (epoch: number) => (calls.get(epoch) ?? []) as never } },
+  };
+});
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await rm(dir, { recursive: true, force: true });
+});
+
+describe('the statements', () => {
+  it('are none before the node funds an epoch', async () => {
+    expect(await statementsView(buyer, gateway)).toEqual({ statements: [] });
+  });
+
+  it("give the running epoch's so far: paid, held and landed, with no value unused yet", async () => {
+    await fundRunning([service(A, 10n), service(B, 6n)]);
+    const { epoch } = await chain.getEpochTimes();
+    live.set(epoch, [row(0, A, 7, [2, 1n], [5, 3n, [1, 2]]), row(1, B, 9, [1, 0n], [0, 0n, []])]);
+    expect(await statementsView(buyer, gateway)).toEqual({
+      statements: [{
+        epoch, final: false, source: { kind: 'wallet' },
+        paid: wei(16n).wei, paidTrac: wei(16n).trac, value: wei(16n).wei, valueTrac: wei(16n).trac,
+        counted: wei(3n).wei, countedTrac: wei(3n).trac, held: wei(1n).wei, heldTrac: wei(1n).trac, unused: '0', unusedTrac: '0.0',
+        calls: 8,
+        lines: [
+          { serviceId: A, seller: 7, calls: 7, counted: wei(3n).wei, countedTrac: wei(3n).trac, txs: [tx(1), tx(2)] },
+          { serviceId: B, seller: 9, calls: 1, counted: '0', countedTrac: '0.0', txs: [] },
+        ],
+      }],
+    });
+  });
+
+  it('give each funded epoch newest first, ended ones final, and keep those that never change', async () => {
+    const first = Number((await chain.getEpochTimes()).epoch);
+    for (let i = 0; i < 3; i++) {
+      await fundRunning([service(A, 10n + BigInt(i))]);
+      mock.__advanceEpoch();
+    }
+    await fundRunning();
+    const running = first + 3;
+    // The oldest was made final with its reconciliation; the next ended with no calls; the last ended one is still reconciled.
+    finals.set(first, [row(0, A, 7, [1, 1n], [4, 6n, [3]])]);
+    live.set(running - 1, [row(0, A, 7, [2, 1n], [1, 2n, [4]])]);
+    live.set(running, [row(0, A, 7, [0, 0n], [2, 1n, [5]])]);
+    const reads = vi.spyOn(chain, 'getSubscription');
+    const { statements } = await statementsView(buyer, gateway);
+    expect(statements.map((s) => [s.epoch, s.final, s.paid, s.counted, s.held, s.unused, s.calls])).toEqual([
+      [running, false, wei(10n).wei, wei(1n).wei, '0', '0', 2],
+      // Ended: nothing it held lands any more, and what no receipt counted stayed unused.
+      [running - 1, true, wei(12n).wei, wei(2n).wei, '0', wei(10n).wei, 3],
+      [first + 1, true, wei(11n).wei, '0', '0', wei(11n).wei, 0],
+      [first, true, wei(10n).wei, wei(6n).wei, '0', wei(4n).wei, 5],
+    ]);
+    expect(gateway.reconciliation.mock.calls.map(([e]) => e).sort()).toEqual([running - 1, running]);
+    expect(reads).toHaveBeenCalledTimes(4);
+    // Again: the two that never change are kept; the others are read again.
+    expect((await statementsView(buyer, gateway)).statements).toEqual(statements);
+    expect(reads).toHaveBeenCalledTimes(6);
+    expect(gateway.reconciliation).toHaveBeenCalledTimes(4);
+  });
+
+  it('reconcile an ended epoch with calls the gateway has not made final yet, each time', async () => {
+    const first = Number((await chain.getEpochTimes()).epoch);
+    await fundRunning();
+    mock.__advanceEpoch();
+    mock.__advanceEpoch();
+    calls.set(first, [{}]);
+    live.set(first, [row(0, A, 7, [0, 0n], [3, 2n, [6]])]);
+    expect((await statementsView(buyer, gateway)).statements).toMatchObject([{ epoch: first, final: true, counted: wei(2n).wei, calls: 3 }]);
+    await statementsView(buyer, gateway);
+    expect(gateway.reconciliation).toHaveBeenCalledTimes(2);
+  });
+
+  it('name an account and its discount, and what it paid less it', async () => {
+    const { accountId } = await mock.createPublishingConvictionAccount(120_000n * TRAC);
+    await chain.setServiceSpending(accountId, true);
+    const { now } = await chain.getEpochTimes();
+    await chain.addBuyer({ accountId, buyer: SIGNER.address, maxCostPerEpoch: 1_000n * TRAC, expiresAt: now + 90 * DAY, nonce: await chain.grantNonce(accountId) }, '0x', '0x');
+    const { epoch } = await chain.getEpochTimes();
+    const funded = await buyer.fund({ epoch, source: { kind: 'account', accountId }, services: [service(A, 10n)] });
+    const [statement] = (await statementsView(buyer, gateway)).statements;
+    const { discountBps } = (await chain.getPublishingConvictionAccountInfo(accountId))!;
+    expect(statement).toMatchObject({ source: { kind: 'account', accountId: String(accountId), discountBps }, paid: String(funded.cost), value: wei(10n).wei });
+    expect(funded.cost).toBeLessThan(10n * TRAC);
+  });
+
+  it('leave out a recorded funding of another wallet or one the chain does not show, and go back at most STATEMENTS_LIMIT epochs', async () => {
+    for (let i = 0; i < STATEMENTS_LIMIT + 5; i++) mock.__advanceEpoch();
+    const { epoch: running } = await chain.getEpochTimes();
+    const other = ethers.getAddress(`0x${'0c'.repeat(20)}`);
+    const recorded = Object.fromEntries([
+      ...Array.from({ length: running - 1 }, (_, i) => [subscriptionIdOf(SIGNER.address, i + 1), 1]),
+      [subscriptionIdOf(other, running), 1],
+    ]);
+    await writeFile(join(dir, 'fundings.json'), JSON.stringify(recorded));
+    const reads = vi.spyOn(chain, 'getSubscription');
+    expect(await statementsView(buyer, gateway)).toEqual({ statements: [] });
+    expect(reads).toHaveBeenCalledTimes(STATEMENTS_LIMIT);
+    expect(reads).toHaveBeenLastCalledWith(subscriptionIdOf(SIGNER.address, running - STATEMENTS_LIMIT + 1));
+  });
+});

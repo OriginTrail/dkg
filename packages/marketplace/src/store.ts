@@ -78,6 +78,11 @@ export class BuyerStore {
     return (await readJson<Record<string, number>>(join(this.dir, 'fundings.json')))?.[subscriptionId.toLowerCase()] ?? null;
   }
 
+  /** The subscriptions the buyer recorded a funding of, by id: the index of the epochs it funded. */
+  async fundedSubscriptions(): Promise<string[]> {
+    return Object.keys((await readJson<Record<string, number>>(join(this.dir, 'fundings.json'))) ?? {});
+  }
+
   async recordFunding(subscriptionId: string, blockNumber: number): Promise<void> {
     const fundings = (await readJson<Record<string, number>>(join(this.dir, 'fundings.json'))) ?? {};
     fundings[subscriptionId.toLowerCase()] = blockNumber;
