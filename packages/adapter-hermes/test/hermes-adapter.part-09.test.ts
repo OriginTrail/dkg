@@ -407,6 +407,10 @@ expected_default = [
     "dkg_subscribe",
     "dkg_wallet_balances",
     "memory_search",
+    "dkg_marketplace_services",
+    "dkg_marketplace_buy",
+    "dkg_marketplace_call",
+    "dkg_marketplace_budget",
 ]
 missing = [name for name in expected_default if name not in names]
 assert missing == [], missing

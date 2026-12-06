@@ -2,7 +2,7 @@ import type {
   Digest32V1,
   EvmAddressV1,
   SwmAuthorInventoryRowV1,
-  SwmAuthorInventorySnapshotV1,
+  LocalSwmInventorySnapshot,
   SwmAuthorInventoryScopeV1,
 } from '@origintrail-official/dkg-core';
 import type { VerifiedControlEnvelopeIssuerSignatureV1 } from '@origintrail-official/dkg-chain';
@@ -47,7 +47,7 @@ export type SwmAuthorInventoryMutationV1 =
   | { readonly kind: 'remove'; readonly kaUal: SwmAuthorInventoryRowV1['kaUal'] };
 
 export interface CompareAndSwapSwmAuthorInventoryInputV1 {
-  readonly snapshot: SwmAuthorInventorySnapshotV1;
+  readonly snapshot: LocalSwmInventorySnapshot;
   readonly mutation: SwmAuthorInventoryMutationV1;
   /**
    * Process-local proof bound to the exact signed head envelope. EIP-191 heads
@@ -65,7 +65,7 @@ export interface CompareAndSwapSwmAuthorInventoryInputV1 {
  * transaction before replacing the SQL row set.
  */
 export interface CompareAndSwapMergeSwmAuthorInventoryInputV1 {
-  readonly snapshot: SwmAuthorInventorySnapshotV1;
+  readonly snapshot: LocalSwmInventorySnapshot;
   readonly mergeRows: readonly SwmAuthorInventoryRowV1[];
   readonly issuerSignature?: VerifiedControlEnvelopeIssuerSignatureV1;
   /** `null` initializes version 0; otherwise the exact current head must match. */
@@ -74,7 +74,7 @@ export interface CompareAndSwapMergeSwmAuthorInventoryInputV1 {
 
 export interface SwmAuthorInventoryCasResultV1 {
   readonly status: 'applied' | 'existing';
-  readonly snapshot: SwmAuthorInventorySnapshotV1;
+  readonly snapshot: LocalSwmInventorySnapshot;
 }
 
 /** Exact retirement of one obsolete authority-generation inventory. */
@@ -100,7 +100,7 @@ export interface Rfc64SwmAuthorInventoryOperationsV1 {
   readSwmAuthorInventorySnapshotV1(
     inventoryScopeDigest: Digest32V1,
     authorAddress: EvmAddressV1,
-  ): SwmAuthorInventorySnapshotV1 | null;
+  ): LocalSwmInventorySnapshot | null;
   compareAndSwapSwmAuthorInventoryV1(
     input: CompareAndSwapSwmAuthorInventoryInputV1,
   ): SwmAuthorInventoryCasResultV1;
@@ -135,7 +135,7 @@ export function createRfc64SwmAuthorInventoryOperationsViewV1(
     readSwmAuthorInventorySnapshotV1: (
       inventoryScopeDigest: Digest32V1,
       authorAddress: EvmAddressV1,
-    ): SwmAuthorInventorySnapshotV1 | null => {
+    ): LocalSwmInventorySnapshot | null => {
       requireOwnerOpen();
       return inventory.readSwmAuthorInventorySnapshotV1(
         inventoryScopeDigest,

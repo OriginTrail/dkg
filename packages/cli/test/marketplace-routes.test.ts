@@ -626,6 +626,7 @@ describe('dkg marketplace', () => {
     await run('reconciliation', '--epoch', '41');
     await run('reconciliation');
     await run('catalog');
+    await run('agents');
     await run('service', A);
     await run('storefront', '7');
     await run('activity', '--epoch', '4', '--key', 'dkgmk_0011aabb');
@@ -650,6 +651,7 @@ describe('dkg marketplace', () => {
       ['GET', '/reconciliation?epoch=41', undefined],
       ['GET', '/reconciliation', undefined],
       ['GET', '/catalog', undefined],
+      ['GET', '/agent', undefined],
       ['GET', `/services/${A}`, undefined],
       ['GET', '/sellers/7', undefined],
       ['GET', '/activity?epoch=4&key=dkgmk_0011aabb', undefined],

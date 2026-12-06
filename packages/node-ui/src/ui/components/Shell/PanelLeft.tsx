@@ -1,5 +1,5 @@
 import React, { useCallback, useState } from 'react';
-import { Activity, ClipboardList, Eye, KeyRound, LogIn, Plus, Store, X } from 'lucide-react';
+import { Activity, ClipboardList, Eye, KeyRound, LayoutGrid, LogIn, Plus, Store, X } from 'lucide-react';
 import { RetryButton } from '../ds/RetryButton.js';
 import { INVENTORY_ERROR_SHORT } from '../../lib/inventory-copy.js';
 import { useLayoutStore } from '../../stores/layout.js';
@@ -229,6 +229,7 @@ export function PanelLeft() {
     setActiveProject(null);
   };
   const marketplaceRows = [
+    { tab: MARKETPLACE_TABS.overview, label: 'Overview', icon: <LayoutGrid size={14} aria-hidden="true" /> },
     { tab: MARKETPLACE_TABS.browse, label: 'Browse', icon: <Store size={14} aria-hidden="true" /> },
     { tab: MARKETPLACE_TABS.plans, label: 'Plans', icon: <ClipboardList size={14} aria-hidden="true" /> },
     { tab: MARKETPLACE_TABS.access, label: 'Access', icon: <KeyRound size={14} aria-hidden="true" /> },
