@@ -4,10 +4,12 @@
  * against MockChainAdapter's marketplace: a paused or withdrawn offering
  * refuses new calls with a code buyers know and quotes as unavailable; a
  * paused offer keeps being extended, a withdrawn one is published withdrawn
- * once and stays so across a restart, and a resumed one is listed again;
- * publishing now drops one offering's retry wait; a check asks the backend's
- * model list, spending no tokens, and keeps what it found; and the states
- * file is kept and read back as the prices file is.
+ * once and stays so across a restart, and a resumed one is listed again, each
+ * by the action's own run of the offer job, unless its asset expired; actions
+ * at the same time each keep the other's; publishing now drops one offering's
+ * retry wait; a check asks the backend's model list, spending no tokens, and
+ * keeps what it found, with no key in it; and the states file is kept and read
+ * back as the prices file is.
  */
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -86,11 +88,11 @@ function memoryAssets(): OfferAssets {
   };
 }
 
-async function sellerWith(options: { offers?: OfferAssets } = {}): Promise<Seller> {
+async function sellerWith(options: { offers?: OfferAssets; connector?: Connector } = {}): Promise<Seller> {
   const seller = new Seller({
     chain, dir, signer: SELLER.address, peerId: 'seller-peer', stopServingSeconds: 180, tickSeconds: 300,
     services: [
-      { model: MODEL, serviceId: A, pricePerUnit: PRICE, capacity: null, provenance: 'upstream-claimed', connector: connector() },
+      { model: MODEL, serviceId: A, pricePerUnit: PRICE, capacity: null, provenance: 'upstream-claimed', connector: options.connector ?? connector() },
       { model: `${MODEL}:other`, serviceId: OTHER, pricePerUnit: PRICE, capacity: null, provenance: 'upstream-claimed', connector: connector() },
     ],
     ...(options.offers ? { offers: options.offers } : {}),
@@ -186,9 +188,12 @@ describe('withdrawing', () => {
     await seller.offers!.run();
     const withdrawn = await offeringActionView(seller, A, 'withdraw');
     expect(withdrawn.paused).toBe(true);
-    await seller.offers!.run();
-    expect(published.filter((p) => p.name === `offer-${A}`).map((p) => p.withdrawn)).toEqual([false, true]);
-    expect(seller.offers!.listingOf(A, (await chain.getEpochTimes()).epoch)).toMatchObject({ listed: false, withdrawn: true });
+    // Published by the action's own run of the offer job, not a later tick's.
+    const { epoch } = await chain.getEpochTimes();
+    await vi.waitFor(() => {
+      expect(published.filter((p) => p.name === `offer-${A}`).map((p) => p.withdrawn)).toEqual([false, true]);
+      expect(seller.offers!.listingOf(A, epoch)).toMatchObject({ listed: false, withdrawn: true });
+    });
     expect(await serveOne(seller, A, 0)).toMatch(/^UnknownService/);
 
     const restarted = await sellerWith({ offers: assets });
@@ -200,8 +205,38 @@ describe('withdrawing', () => {
     await offeringActionView(restarted, A, 'pause');
     expect(restarted.offers!.states.of(A)).toEqual({ withdrawn: true, paused: true });
     await offeringActionView(restarted, A, 'resume');
-    await restarted.offers!.run();
-    expect(published.filter((p) => p.name === `offer-${A}`).map((p) => p.withdrawn)).toEqual([false, true, false]);
+    await vi.waitFor(() => {
+      expect(published.filter((p) => p.name === `offer-${A}`).map((p) => p.withdrawn)).toEqual([false, true, false]);
+      expect(restarted.offers!.listingOf(A, epoch)).toMatchObject({ listed: true, withdrawn: false });
+    });
+  });
+
+  it('refuses to resume a withdrawn offer whose asset expired, and leaves it withdrawn', async () => {
+    const seller = await sellerWith({ offers: memoryAssets() });
+    await seller.offers!.run();
+    await offeringActionView(seller, A, 'withdraw');
+    const { epoch } = await chain.getEpochTimes();
+    await vi.waitFor(() => expect(seller.offers!.listingOf(A, epoch)).toMatchObject({ listed: false, withdrawn: true }));
+    // Withdrawn, it is extended no more: past its last epoch, the asset is gone.
+    const kaId = BigInt(seller.offers!.publishedOf(A)!.kaId);
+    const end = (await chain.getKnowledgeAssetUpdateContext(kaId)).endEpoch;
+    while ((await chain.getEpochTimes()).epoch <= Number(end)) mock.__advanceEpoch();
+    await expect(offeringActionView(seller, A, 'resume')).rejects.toMatchObject({ code: 'OfferExpired', args: [A, String(end)] });
+    expect(seller.offers!.states.of(A)).toEqual({ withdrawn: true });
+    expect(await serveOne(seller, A, 0)).toMatch(/^UnknownService/);
+    // A pause is no withdrawal: its offer is kept stored, and it resumes.
+    await offeringActionView(seller, OTHER, 'pause');
+    expect((await offeringActionView(seller, OTHER, 'resume')).paused).toBe(false);
+  });
+
+  it('keeps both of two actions taken at the same time', async () => {
+    const seller = await sellerWith({ offers: memoryAssets() });
+    await seller.offers!.run();
+    await Promise.all([offeringActionView(seller, A, 'withdraw'), offeringActionView(seller, A, 'pause')]);
+    expect(seller.offers!.states.of(A)).toEqual({ withdrawn: true, paused: true });
+    await Promise.all([offeringActionView(seller, OTHER, 'pause'), offeringActionView(seller, OTHER, 'withdraw')]);
+    expect(seller.offers!.states.of(OTHER)).toEqual({ paused: true, withdrawn: true });
+    expect(JSON.parse(await readFile(join(dir, 'seller-offering-states.json'), 'utf8'))).toEqual({ [A]: { withdrawn: true, paused: true }, [OTHER]: { paused: true, withdrawn: true } });
   });
 });
 
@@ -219,8 +254,8 @@ describe('publishing now', () => {
     await seller.offers!.run();
     failing = new Set();
     await offeringActionView(seller, A, 'publish');
-    await seller.offers!.run();
-    expect(seller.offers!.listingOf(A, epoch)).toMatchObject({ listed: true });
+    // Listed by the action's own run of the offer job, not a later tick's.
+    await vi.waitFor(() => expect(seller.offers!.listingOf(A, epoch)).toMatchObject({ listed: true }));
     expect(seller.offers!.listingOf(OTHER, epoch)).toMatchObject({ listed: false, problem: 'no-trac' });
     // A node without a Marketplace graph publishes no offers to act on.
     const bare = await sellerWith();
@@ -286,12 +321,42 @@ describe('checking a backend', () => {
     await expect(backend.probe!()).rejects.toMatchObject({ message: 'the backend did not answer: down' });
     delete process.env.TEST_SELLER_ACTIONS_KEY;
     await expect(backend.probe!()).rejects.toMatchObject({ message: 'TEST_SELLER_ACTIONS_KEY is not set' });
+    // A transport error that quotes the key gives it no further.
+    process.env.TEST_SELLER_ACTIONS_KEY = '  synthetic-backend-key-0123\n';
+    fetch.mockRejectedValueOnce(new TypeError('the header value synthetic-backend-key-0123 was refused'));
+    await expect(backend.probe!()).rejects.toMatchObject({ message: 'the backend did not answer: the header value [redacted] was refused' });
+    // Sent trimmed, as a header value is.
+    await backend.probe!();
+    expect(fetch).toHaveBeenLastCalledWith('https://gpu-1.example/v1/models', expect.objectContaining({ headers: { authorization: 'Bearer synthetic-backend-key-0123' } }));
+    delete process.env.TEST_SELLER_ACTIONS_KEY;
     // Without a key, no authorization; a short wait at most.
     const local = connectorOf({ kind: 'llamacpp', baseUrl: 'http://127.0.0.1:8080/v1', model: 'model' });
     const timeout = vi.spyOn(AbortSignal, 'timeout');
     await local.probe!();
     expect(fetch).toHaveBeenLastCalledWith('http://127.0.0.1:8080/v1/models', expect.objectContaining({ headers: {} }));
     expect(timeout).toHaveBeenLastCalledWith(PROBE_TIMEOUT_MS);
+  });
+});
+
+describe('a backend key that no header can carry', () => {
+  it('is never sent, and never shown in what a check or a call found', async () => {
+    process.env.TEST_SELLER_ACTIONS_KEY = 'synthetic\nkey-0123';
+    // fetch refuses such a header in words that quote it.
+    const fetch = vi.fn(async (_url: string | URL, init?: RequestInit) => {
+      new Headers(init?.headers);
+      return new Response('{"data":[]}', { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetch);
+    const backend = connectorOf({ kind: 'openai', baseUrl: 'https://gpu-1.example/v1', model: 'model', apiKeyEnv: 'TEST_SELLER_ACTIONS_KEY' });
+    const seller = await sellerWith({ connector: backend });
+    const refused = 'TEST_SELLER_ACTIONS_KEY holds a key that cannot be sent as a header';
+    expect(await checkBackendView(seller, A)).toMatchObject({ state: 'down', problem: refused });
+    await expect(backend.complete({ messages: [{ role: 'user', content: 'synthetic question' }], maxTokens: 1 })).rejects.toMatchObject({ message: refused });
+    expect(fetch).not.toHaveBeenCalled();
+    const read = JSON.stringify(await sellerServicesView(seller));
+    expect(read).toContain(refused);
+    expect(read).not.toMatch(/synthetic\\n|key-0123/);
+    delete process.env.TEST_SELLER_ACTIONS_KEY;
   });
 });
 

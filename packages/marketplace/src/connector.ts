@@ -104,12 +104,23 @@ export function backendMessageOf(body: unknown, key: string | undefined): string
   const error = (body as { error?: unknown } | null)?.error;
   const raw = typeof error === 'string' ? error : (error as { message?: unknown } | undefined)?.message;
   if (typeof raw !== 'string' || raw.trim() === '') return undefined;
+  return cleanWords(raw, key);
+}
+
+/** Words for the operator, as `backendMessageOf` gives a backend's: on one line, cut short, with no key in them. */
+function cleanWords(raw: string, key: string | undefined): string {
+  // The key goes first, as it was sent, before its control characters, if any, become spaces.
+  const keyless = key ? raw.split(key).join('[redacted]') : raw;
   // Control characters become spaces, then every run of space is one: the words on one line.
-  const spaced = Array.from(raw, (c) => (c.charCodeAt(0) < 0x20 || c.charCodeAt(0) === 0x7f ? ' ' : c)).join('');
-  let text = spaced.replace(/\s+/g, ' ').trim();
-  if (key) text = text.split(key).join('[redacted]');
-  text = text.replace(/\bsk-[A-Za-z0-9_*.-]{4,}/g, '[redacted]').replace(/\bBearer\s+\S+/gi, 'Bearer [redacted]');
+  const spaced = Array.from(keyless, (c) => (c.charCodeAt(0) < 0x20 || c.charCodeAt(0) === 0x7f ? ' ' : c)).join('');
+  const text = spaced.replace(/\s+/g, ' ').trim()
+    .replace(/\bsk-[A-Za-z0-9_*.-]{4,}/g, '[redacted]').replace(/\bBearer\s+\S+/gi, 'Bearer [redacted]');
   return text.length > BACKEND_MESSAGE_CHARS ? `${text.slice(0, BACKEND_MESSAGE_CHARS - 1)}…` : text;
+}
+
+/** A backend that did not answer, in its transport's words, cleaned as a backend's own: an error may quote a header. */
+function unanswered(err: unknown, key: string | undefined): UpstreamError {
+  return new UpstreamError(`the backend did not answer: ${cleanWords(err instanceof Error ? err.message : String(err), key)}`);
 }
 
 /**
@@ -146,10 +157,15 @@ export function connectorOf(settings: ConnectorSettings): Connector {
   }
   const endpoint = `${withoutTrailingSlashes(settings.baseUrl)}/chat/completions`;
   const shape = requestShapeOf(settings);
-  /** The upstream's key, from the variable the settings name; refused when that variable is not set. */
+  /**
+   * The upstream's key, from the variable the settings name, trimmed as a header value is; refused when that variable
+   * is not set, and unsent when it holds anything but visible ASCII, which no header carries and an error would quote.
+   */
   const keyOf = (): string | undefined => {
-    const key = settings.apiKeyEnv ? process.env[settings.apiKeyEnv] : undefined;
-    if (settings.apiKeyEnv && !key) throw new UpstreamError(`${settings.apiKeyEnv} is not set`);
+    if (!settings.apiKeyEnv) return undefined;
+    const key = process.env[settings.apiKeyEnv]?.trim();
+    if (!key) throw new UpstreamError(`${settings.apiKeyEnv} is not set`);
+    if (!/^[\x21-\x7e]+$/.test(key)) throw new UpstreamError(`${settings.apiKeyEnv} holds a key that cannot be sent as a header`);
     return key;
   };
   return {
@@ -164,7 +180,7 @@ export function connectorOf(settings: ConnectorSettings): Connector {
           signal: AbortSignal.timeout(Math.min(settings.timeoutMs ?? 60_000, PROBE_TIMEOUT_MS)),
         });
       } catch (err) {
-        throw new UpstreamError(`the backend did not answer: ${err instanceof Error ? err.message : String(err)}`);
+        throw unanswered(err, key);
       }
       if (!res.ok) {
         const said = backendMessageOf(await res.json().catch(() => null), key);
@@ -193,7 +209,7 @@ export function connectorOf(settings: ConnectorSettings): Connector {
           signal: AbortSignal.timeout(settings.timeoutMs ?? 60_000),
         });
       } catch (err) {
-        throw new UpstreamError(`the backend did not answer: ${err instanceof Error ? err.message : String(err)}`);
+        throw unanswered(err, key);
       }
       if (!res.ok) {
         const said = backendMessageOf(await res.json().catch(() => null), key);
