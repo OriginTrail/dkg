@@ -40,10 +40,10 @@ function lostAnswerThenRefusal() {
 
 /** The adapter's real broadcast path, set retries included, over two endpoints that answer as scripted. */
 function realSend(first: () => Error, second: () => Error) {
-  const endpoint = (answer: () => Error, rpcUrl: string) => ({
-    provider: { broadcastTransaction: async () => { throw answer(); } } as never,
-    rpcUrl,
-  });
+  const endpoint = (answer: () => Error, rpcUrl: string) => {
+    const provider = { broadcastTransaction: async () => { throw answer(); } };
+    return { providerForRequest: async () => provider as never, rpcUrl };
+  };
   const endpoints = [endpoint(first, 'https://rpc-1.example'), endpoint(second, 'https://rpc-2.example')];
   const client = new RpcFailoverClient(() => endpoints, () => 'evm:31337', {
     prepareForSigning: async () => { throw new Error('a signed transaction is never prepared again'); },
