@@ -535,6 +535,6 @@
     "test/knowledge-asset-cli-smoke-lifecycle.test.ts": 49861,
     "test/knowledge-asset-cli-smoke-mapping.test.ts": 47741,
     "test/knowledge-asset-cli-smoke-validation.test.ts": 49816,
-    "test/share-inventory-route.test.ts": 50
+    "test/share-inventory-route.test.ts": 20
   }
 }
