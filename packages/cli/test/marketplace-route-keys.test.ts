@@ -3,9 +3,9 @@
  * The gateway's access keys through /api/marketplace against MockChainAdapter:
  * a key made for one of the node's local agent integrations, by its id, and
  * one whose budget renews with the plan; GET /keys answering both, with what a
- * renewing key's calls of the running epoch cost; PUT /keys/:keyId changing
- * the renewal; who may call them, and the refusals they map; and the
- * `dkg marketplace keys` commands.
+ * renewing key's calls of the running epoch cost, as a revocation answers it;
+ * PUT /keys/:keyId changing the renewal; who may call them, and the refusals
+ * they map; and the `dkg marketplace keys` commands.
  */
 import { EventEmitter } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -83,6 +83,8 @@ describe('the access keys', () => {
     // Last epoch's call counts against its lifetime total, not against this epoch's budget.
     expect(listed.find((k: any) => k.keyId === made.body.keyId)).toMatchObject({ spent: '0', agent: { id: 'hermes' }, renewsWithPlan: true });
     expect(listed.every((k: any) => !('secret' in k))).toBe(true);
+    // Its revocation answers it the same way.
+    expect(await api('POST', `/api/marketplace/keys/${made.body.keyId}/revoke`)).toMatchObject({ status: 200, body: { revoked: true, spent: '0', renewsWithPlan: true } });
   });
 
   it('change whether a key renews, and refuse what they cannot take', async () => {

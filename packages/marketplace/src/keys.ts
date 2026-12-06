@@ -134,10 +134,11 @@ export class AccessKeys {
     throw new Error(`no key id of its own after ${MAKE_ATTEMPTS} secrets`);
   }
 
-  async revoke(keyId: string, now: number): Promise<AccessKey | null> {
+  /** Revoke a key: the key as it stands then, as `list` shows it, or `null` for no such key. */
+  async revoke(keyId: string, now: number, epoch?: number): Promise<AccessKey | null> {
     const key = await this.ledger.revokeKey(keyId, now);
     await this.settings.load();
-    return key ? this.shown(key) : null;
+    return key ? this.shown(key, epoch) : null;
   }
 
   /** The keys; a key whose budget renews with the plan shows what its calls of `epoch` cost and hold, when it is given. */

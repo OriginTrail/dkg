@@ -243,7 +243,8 @@ async function answer(buyer: Buyer, method: string, route: string, ctx: RequestC
   if (keyed !== undefined) return keyed;
   const revoke = /^\/keys\/([^/]+)\/revoke$/.exec(route);
   if (revoke && method === 'POST') {
-    const key = await gatewayOf(ctx).keys.revoke(revoke[1]!, Math.floor(Date.now() / 1000));
+    const gateway = gatewayOf(ctx);
+    const key = await gateway.keys.revoke(revoke[1]!, Math.floor(Date.now() / 1000), (await gateway.chain.getEpochTimes()).epoch);
     if (!key) throw new MarketplaceRefusal('KeyNotFound', [revoke[1]!]);
     return key;
   }
