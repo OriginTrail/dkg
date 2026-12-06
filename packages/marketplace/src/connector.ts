@@ -101,7 +101,8 @@ const BACKEND_MESSAGE_CHARS = 200;
 
 /**
  * The backend's words for why it refused a call (OpenAI's `error.message`, or a bare `error` text), on one line,
- * cut to `BACKEND_MESSAGE_CHARS`, with the key, anything shaped as an API key and any bearer token taken out.
+ * cut to `BACKEND_MESSAGE_CHARS`, with the key, anything shaped as an API key, any bearer token, and any URL's user and
+ * password taken out.
  * `undefined` when the answer says none.
  */
 export function backendMessageOf(body: unknown, key: string | undefined): string | undefined {
@@ -111,14 +112,16 @@ export function backendMessageOf(body: unknown, key: string | undefined): string
   return cleanWords(raw, key);
 }
 
-/** Words for the operator, as `backendMessageOf` gives a backend's: on one line, cut short, with no key in them. */
+/** Words for the operator, as `backendMessageOf` gives a backend's: on one line, cut short, with no key or URL's user and password in them. */
 function cleanWords(raw: string, key: string | undefined): string {
   // The key goes first, as it was sent, before its control characters, if any, become spaces.
   const keyless = key ? raw.split(key).join('[redacted]') : raw;
   // Control characters become spaces, then every run of space is one: the words on one line.
   const spaced = Array.from(keyless, (c) => (c.charCodeAt(0) < 0x20 || c.charCodeAt(0) === 0x7f ? ' ' : c)).join('');
   const text = spaced.replace(/\s+/g, ' ').trim()
-    .replace(/\bsk-[A-Za-z0-9_*.-]{4,}/g, '[redacted]').replace(/\bBearer\s+\S+/gi, 'Bearer [redacted]');
+    .replace(/\bsk-[A-Za-z0-9_*.-]{4,}/g, '[redacted]').replace(/\bBearer\s+\S+/gi, 'Bearer [redacted]')
+    // A URL's user and password, up to the last @ before its host: fetch quotes a URL that has them as it refuses it.
+    .replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/?#]*@/gi, '$1[redacted]@');
   return text.length > BACKEND_MESSAGE_CHARS ? `${text.slice(0, BACKEND_MESSAGE_CHARS - 1)}…` : text;
 }
 
