@@ -99,7 +99,6 @@ async function runCase6(t, {
       const settleAt = at ?? Date.now() + 300;
       return { pairs: [pair], done: new Promise(resolve => { timers.push(setTimeout(resolve, Math.max(0, settleAt - Date.now()) + 100)); }) };
     },
-    definitionSeen: () => undefined,
   };
   const lines = [];
   const report = {

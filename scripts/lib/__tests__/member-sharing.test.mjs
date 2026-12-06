@@ -220,10 +220,10 @@ test('a pair is held, missing (with what each read last saw) or not written, as 
     check: 'held', outcome: 'fail',
     text: '"member1 live sub-graph (9)" by node8 (member1) in registered root at node9 (member2): NOT in the cross-partition read (holds another value: "other") 60 s after the member subscribed (found in view after 2 s)',
   });
-  const refused = pairResult({ record: { ...record, error: 'the author refused the asset: HTTP 404', errorCode: 'CONTEXT_GRAPH_NOT_FOUND', definitionHeld: false }, node }, { boundMs: 60_000, definitionSeen: false });
+  const refused = pairResult({ record: { ...record, error: 'the author refused the asset: HTTP 404', errorCode: 'CONTEXT_GRAPH_NOT_FOUND' }, node }, { boundMs: 60_000 });
   assert.deepEqual(refused, {
     check: 'write-refused', outcome: 'fail',
     text: '"member1 live sub-graph (9)" by node8 (member1) in registered/s at node9 (member2): not written, the author refused the asset: HTTP 404',
-    evidence: { registered: true, private: false, member: true, definitionHeld: false, definitionSeen: false, errorCode: 'CONTEXT_GRAPH_NOT_FOUND' },
+    evidence: { registered: true, private: false, member: true, errorCode: 'CONTEXT_GRAPH_NOT_FOUND' },
   });
 });
