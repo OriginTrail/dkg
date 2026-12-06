@@ -27,8 +27,10 @@
  *     TRAC the offers' extensions paid.
  * Each ended epoch the ledger knows, newest first, gives its pool, what this
  * node landed, its share, the reward the chain pays for it (none without a
- * proof score), the operator fee and the landing gas. Those before the last
- * ended epoch never change, so each is kept once read.
+ * proof score), the operator fee and the landing gas. What the chain says of
+ * those before the last ended epoch never changes, so it is kept once read.
+ * What the ledger landed of each, and its gas, is read each time: a batch can
+ * resolve on the node long after its epoch ended.
  */
 import type { MarketplaceChainAdapter, NodeEpoch } from '@origintrail-official/dkg-chain';
 import type { BatchRecord } from './ledger.js';
@@ -157,12 +159,13 @@ function shareOf(node: NodeEpoch, totals: { totalServed: bigint; totalWeighted: 
   };
 }
 
-/** The ended epochs read once they can no longer change, by seller. */
-const settledEpochs = new WeakMap<Seller, Map<number, EarningsEpoch>>();
+type ChainEpoch = Awaited<ReturnType<typeof chainEpoch>>;
 
-/** One ended epoch, as the chain pays it and the ledger landed it. */
-async function endedEpoch(seller: Seller, identityId: bigint, epoch: number): Promise<EarningsEpoch> {
-  const { pool, gross, proved, feeBps } = await chainEpoch(seller.chain, identityId, epoch);
+/** What the chain says of the ended epochs that can no longer change, kept once read, by seller. */
+const settledEpochs = new WeakMap<Seller, Map<number, ChainEpoch>>();
+
+/** One ended epoch, as the chain pays it and as the ledger landed it now. */
+function endedEpoch(seller: Seller, epoch: number, { pool, gross, proved, feeBps }: ChainEpoch): EarningsEpoch {
   const { summary, batches } = seller.ledger.epochReport(epoch);
   const reward = proved ? gross : 0n;
   return {
@@ -195,10 +198,11 @@ export async function earningsView(seller: Seller): Promise<Earnings> {
   if (!settled) settledEpochs.set(seller, (settled = new Map()));
   const ended: EarningsEpoch[] = [];
   for (const e of seller.ledger.epochs().filter((x) => x < epoch).slice(-EARNINGS_ENDED_EPOCHS).reverse()) {
-    // A batch of the last ended epoch can still resolve after it ended: that epoch is read again each time.
-    const row = settled.get(e) ?? await endedEpoch(seller, identityId, e);
-    if (e < epoch - 1) settled.set(e, row);
-    ended.push(row);
+    // A batch of the last ended epoch can still land on chain: what the chain says of that epoch is read each time.
+    const onChain = settled.get(e) ?? await chainEpoch(chain, identityId, e);
+    if (e < epoch - 1) settled.set(e, onChain);
+    // The ledger's side is read each time: a batch can resolve on the node long after its epoch ended.
+    ended.push(endedEpoch(seller, e, onChain));
   }
 
   return {

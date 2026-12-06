@@ -5,8 +5,9 @@
  * counted from the ledger; the pool, the share and the reward from the chain;
  * the operator fee's split; what waits to land; the landing gas), the pool
  * buyers funded until a value counts, the ended epochs newest first with
- * nothing paid without a proof score, those that can no longer change read
- * once, the share as the chain blends it, the landing gas of batches without
+ * nothing paid without a proof score, what the chain says of those that can
+ * no longer change read once and what the ledger landed of them each time,
+ * the share as the chain blends it, the landing gas of batches without
  * a gas price counted apart, and a node without an identity.
  */
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -232,6 +233,27 @@ describe("the seller's earnings", () => {
     expect(reads.mock.calls.map(([e]) => e)).toEqual([epoch, epoch - 1]);
     expect(again.ended).toEqual(first.ended);
     expect(again.ended.map((row) => row.epoch)).toEqual([epoch - 1, epoch - 2, epoch - 3]);
+  });
+
+  it("reads what the ledger landed of an ended epoch each time: a batch the node resolves two epochs later shows in that epoch's row", async () => {
+    const seller = await started();
+    await serve(seller, 1);
+    const { epoch: late, now } = await chain.getEpochTimes();
+    const [call] = seller.ledger.inState('served', late);
+    // Recorded as sent, with nothing on chain to tell the node what became of it.
+    const hash = `0x${'ab'.repeat(32)}`;
+    await seller.ledger.recordSent({ batchId: 'late', epoch: late, at: now, hash, wallet: SELLER.address, nonce: null, digests: [call!.requestDigest] });
+    await nextEpoch(seller);
+    await nextEpoch(seller);
+    expect((await chain.getEpochTimes()).epoch).toBe(late + 2);
+    const reads = vi.spyOn(chain, 'queryInferenceGross');
+    expect((await earningsView(seller)).ended.find((row) => row.epoch === late)).toMatchObject({ landed: '0', gas: '0' });
+    await seller.ledger.recordLanded('late', { hash, blockNumber: 1, gasUsed: 70_000n, gasPrice: GWEI }, [call!.requestDigest]);
+    expect((await earningsView(seller)).ended.find((row) => row.epoch === late)).toMatchObject({
+      landed: String(CALL), landedTrac: trac(CALL), gas: String(70_000n * GWEI), gasEther: trac(70_000n * GWEI),
+    });
+    // What the chain says of the epoch was read once.
+    expect(reads.mock.calls.filter(([e]) => e === late)).toHaveLength(1);
   });
 
   it("blends the share as the chain does: R's share and QIS's by λ, floored once, R's share where no node has a QIS, and none where no node has a value", async () => {
