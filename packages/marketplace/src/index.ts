@@ -13,6 +13,8 @@ export * from './plan.js';
 export * from './store.js';
 export * from './buyer.js';
 export * from './accounts.js';
+export * from './consents.js';
+export * from './account-access.js';
 export * from './views.js';
 export * from './wire.js';
 export * from './calls.js';

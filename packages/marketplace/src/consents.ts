@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/**
+ * The consents the buyer wallet signs to a grant on an account another owner
+ * holds (OT-RFC-27), kept in `consents.json` beside the plan, the latest one
+ * per account, so the account read can say what became of each:
+ *   - **waiting** while the account's grant nonce is still the consent's, for
+ *     the owner to send it;
+ *   - **added** once the account's grant to the buyer wallet consumed the
+ *     consent's nonce;
+ *   - **stale** once the account's grant nonce moved past it without that: the
+ *     owner can no longer send it, and a new consent is needed.
+ * A consent is the signed terms of a grant, for its owner to send; it holds no
+ * key. The file is replaced whole, with mode 0600, as the buyer's files are.
+ */
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { ethers } from 'ethers';
+import type { MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
+import { writeDurably } from './journal.js';
+
+/** A consent as signed: the grant's terms at the account's grant nonce, their digest, and the buyer wallet's signature. */
+export interface Consent {
+  terms: { accountId: string; buyer: string; maxCostPerEpoch: string; expiresAt: number; nonce: string };
+  digest: string;
+  buyerSignature: string;
+}
+
+/** A consent this node signed, and what became of it. */
+export interface ConsentSigned {
+  accountId: string;
+  /** When it was signed, in seconds. */
+  at: number;
+  maxCostPerEpoch: string;
+  maxCostPerEpochTrac: string;
+  expiresAt: number;
+  state: 'waiting' | 'added' | 'stale';
+  consent: Consent;
+}
+
+const FILE = 'consents.json';
+
+type Kept = Record<string, { at: number; consent: Consent }>;
+
+async function readKept(dir: string): Promise<Kept> {
+  try {
+    return JSON.parse(await readFile(join(dir, FILE), 'utf8')) as Kept;
+  } catch (err) {
+    if ((err as { code?: string }).code === 'ENOENT') return {};
+    throw err;
+  }
+}
+
+/** The writes of each directory's file, one at a time: each reads the file and writes it whole. */
+const writes = new Map<string, Promise<unknown>>();
+
+/** Keep a consent the buyer wallet signed, at `at` in seconds, in place of the one kept for its account before. */
+export function keepConsent(dir: string, consent: Consent, at: number): Promise<void> {
+  const write = (writes.get(dir) ?? Promise.resolve()).then(async () => {
+    const kept = await readKept(dir);
+    kept[consent.terms.accountId] = { at, consent };
+    await writeDurably(join(dir, FILE), `${JSON.stringify(kept, null, 2)}\n`);
+  });
+  writes.set(dir, write.catch(() => undefined));
+  return write;
+}
+
+/** The consents kept, newest first, each with what became of it on chain. */
+export async function consentsView(chain: MarketplaceChainAdapter, dir: string): Promise<ConsentSigned[]> {
+  const kept = Object.values(await readKept(dir)).sort((a, b) => b.at - a.at);
+  return Promise.all(kept.map(async ({ at, consent }): Promise<ConsentSigned> => {
+    const accountId = BigInt(consent.terms.accountId);
+    const nonce = BigInt(consent.terms.nonce);
+    const [grant, next] = await Promise.all([chain.getGrant(accountId, consent.terms.buyer), chain.grantNonce(accountId)]);
+    const state = grant?.nonce === nonce ? 'added' : next === nonce ? 'waiting' : 'stale';
+    return {
+      accountId: consent.terms.accountId,
+      at,
+      maxCostPerEpoch: consent.terms.maxCostPerEpoch,
+      maxCostPerEpochTrac: ethers.formatEther(BigInt(consent.terms.maxCostPerEpoch)),
+      expiresAt: consent.terms.expiresAt,
+      state,
+      consent,
+    };
+  }));
+}
