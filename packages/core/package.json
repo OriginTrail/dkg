@@ -40,6 +40,11 @@
       "import": "./dist/query-catalog.js",
       "default": "./dist/query-catalog.js"
     },
+    "./marketplace-agent-tools": {
+      "types": "./dist/marketplace-agent-tools.d.ts",
+      "import": "./dist/marketplace-agent-tools.js",
+      "default": "./dist/marketplace-agent-tools.js"
+    },
     "./query-result": {
       "types": "./dist/query-result.d.ts",
       "import": "./dist/query-result.js",

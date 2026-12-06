@@ -4,7 +4,7 @@ import type {
 } from '@origintrail-official/dkg-agent';
 import { jobFailureText, type PromoteJob } from '@origintrail-official/dkg-publisher';
 import { isStoreOperationTimeoutError, isStoreSchedulerBusyError } from '@origintrail-official/dkg-storage';
-import { diagnosticPromoteStage } from '../promote-stage-diagnostics.js';
+import { diagnosticPromoteStage, stageForPromoteDiagnostic } from '../promote-stage-diagnostics.js';
 import {
   safePromoteErrorIdentity,
   safePromoteRetryCauseCode,
@@ -178,7 +178,7 @@ export function logPromoteAttemptFailure(input: {
         maxAttempts: input.job.attempt.maxRetries,
         promoteStartedMarkerPersisted: input.promoteStarted,
         swmCommitObserved: false,
-        stage: diagnosticPromoteStage(input.message),
+        stage: stageForPromoteDiagnostic(input.classified.diagnostic?.code) ?? diagnosticPromoteStage(input.message),
         classification: input.classified.classification,
         retryable: input.classified.retryable,
         errorName: input.classified.diagnostic?.name

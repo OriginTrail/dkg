@@ -1,196 +1,71 @@
-// Marketplace: the catalog, a service's page with a row per seller, a
-// seller's storefront, and the playground. Everything comes from the node's
-// catalog routes: this epoch's offers from sellers in the sharding table,
-// and what this epoch's subscription has left for each service it funds.
-// "Add to plan" hands the service to Plans.
-import { Badge } from '../../components/ds/Badge.js';
+// Browse: the services this node can call, priced for this epoch. Services
+// first, with search, four filters and a sort; models and knowledge (saved
+// queries and Graph Computer programs, paid per call from the query budget)
+// in sections of their own; then the sellers, with stake, operator fee and
+// what each landed last epoch. A service's page has a row per seller, a
+// seller's page what it offers and served; both lead to the Playground.
+// "Add to plan" hands the service to Plans, which saves it from the next epoch.
 import React, { useMemo, useState } from 'react';
-import { Check, Cloud, ShieldCheck } from 'lucide-react';
-import { PageHeader } from '../../components/ds/PageHeader.js';
-import { copy } from '../copy.generated.js';
+import { copy, type CopyKey } from '../copy.generated.js';
 import { isMarketplaceAbsent, isMarketplaceOff, marketplaceApi } from '../api/client.js';
-import type { CatalogAnswer, Fx, Offer, Service, Storefront } from '../api/types.js';
-import { fmtMicro, fmtTrac, modelName, usdPerMillion } from '../amounts.js';
-import { CoreNodeChecks, ErrorCard, MarketplacePage, OffCard, coreNodeBasics, sellerName, useLoad, useMarketplaceNav } from '../shared.js';
+import { pendingApi } from '../api/pending-client.js';
+import type { Service } from '../api/types.js';
+import { ErrorCard, MarketplacePage, OffCard, useLoad } from '../shared.js';
+import { SubTabs } from '../parts/SubTabs.js';
+import { useSubpages } from '../subpages.js';
 import { useMarketplaceDraftStore } from '../draftStore.js';
 import { Playground } from './Playground.js';
+import { Crumbs, serviceName, sellerLabel, useAddToPlan } from './browse/bits.js';
+import { FILTERS, listing, sellerMatches, sellerRows, sellersOf, type Filter, type Sort } from './browse/listing.js';
+import { ServiceCard } from './browse/ServiceCard.js';
+import { SellersTable } from './browse/SellersTable.js';
+import { ServicePage } from './browse/ServicePage.js';
+import { SellerPage } from './browse/SellerPage.js';
 
-/** `0.6 µTRAC/tok` and, with a reference rate, `~$0.17/1M · reference rate`. */
-export function PriceLine({ min, max, fx }: { min: string; max?: string; fx: Fx }): React.ReactElement {
-  const lo = fmtMicro(min);
-  const hi = max !== undefined ? fmtMicro(max) : lo;
-  const usdLo = usdPerMillion(min, fx.tracUsd);
-  const usdHi = max !== undefined ? usdPerMillion(max, fx.tracUsd) : usdLo;
-  return (
-    <>
-      <span className="mkt-mono mkt-sec" data-copy="catalog.price.micro">{copy('catalog.price.micro', { micro: lo === hi ? lo : `${lo}–${hi}`, unit: 'tok' })}</span>
-      {usdLo !== null && <>{' '}<span className="mkt-muted mkt-xs" data-copy="catalog.fx.reference">{copy('catalog.fx.reference', { usd: usdLo === usdHi ? usdLo : `${usdLo}–${usdHi}` })}</span></>}
-    </>
-  );
-}
+// Kept where the gallery and other pages import them from.
+export { PriceLine, ProvBadge, SellerChip } from './browse/bits.js';
 
-/** A seller's availability as this node last saw it. */
-export function SellerChip({ available }: { available: boolean | null }): React.ReactElement {
-  if (available === true) return <Badge tone="success" data-copy="catalog.online">{copy('catalog.online')}</Badge>;
-  if (available === false) return <Badge tone="danger" data-copy="catalog.unavailable.seller">{copy('catalog.unavailable.seller')}</Badge>;
-  return <Badge tone="warning" data-copy="catalog.unquoted">{copy('catalog.unquoted')}</Badge>;
-}
+const TABS = [
+  { id: 'services', key: 'browse.tab.services' },
+  { id: 'playground', key: 'nav.playground' },
+] as const;
 
-export function ProvBadge({ offers }: { offers: Offer[] }): React.ReactElement {
-  const pinned = offers.length > 0 && offers.every((o) => o.provenance === 'weights-pinned');
-  return (
-    <span className="mkt-sm mkt-prov" data-copy={pinned ? 'prov.pinned' : 'prov.claimed'} title={copy(pinned ? 'prov.pinned.tip' : 'prov.claimed.tip')}>
-      {pinned ? <><ShieldCheck size={12} aria-hidden /> {copy('prov.pinned')}</> : <><Cloud size={12} aria-hidden /> {copy('prov.claimed')}</>}
-    </span>
-  );
-}
+const SORTS: ReadonlyArray<{ id: Sort; key: CopyKey }> = [
+  { id: 'price', key: 'browse.sort.price' },
+  { id: 'name', key: 'browse.sort.name' },
+  { id: 'sellers', key: 'browse.sort.sellers' },
+];
 
-const sellersOf = (offers: Offer[]): number[] => [...new Set(offers.map((o) => o.seller))];
-
-/** The next epoch's price, where it differs from this one's: every offer names one, the same when the price stays. */
-function NextPrice({ offer }: { offer: Offer }): React.ReactElement | null {
-  const next = offer.nextPricePerUnit;
-  if (!next || next === offer.pricePerUnit) return null;
-  return <span className="mkt-muted mkt-xs" data-copy="model.next.epoch"> · {copy('model.next.epoch', { price: fmtMicro(next) })}</span>;
-}
-
-function useAddToPlan(): (serviceId: string) => void {
-  const askPlans = useMarketplaceDraftStore((s) => s.askPlans);
-  const go = useMarketplaceNav();
-  return (serviceId) => { askPlans({ kind: 'compose', serviceId }); go('plans'); };
-}
-
-// ── a seller's storefront ───────────────────────────────────────────────────
-
-function StorefrontPage({ identityId, catalog, onBack }: { identityId: number; catalog: CatalogAnswer; onBack: () => void }): React.ReactElement {
-  const s = useLoad(() => marketplaceApi.seller(identityId));
-  const label = (serviceId: string) => modelName(catalog.services.find((x) => x.serviceId === serviceId)?.label ?? serviceId);
-  return (
-    <div className="mkt-frame" data-testid="mkt-storefront" data-seller={identityId}>
-      <button type="button" className="ds-btn ds-ghost ds-sm" data-copy="catalog.back" onClick={onBack}>{copy('catalog.back')}</button>
-      {s.data && <PageHeader title={sellerName(s.data.identityId)} badge={<SellerChip available={s.data.available} />} />}
-      <div className="ds-card mkt-card">
-        {s.err && !s.data ? <ErrorCard err={s.err} onRetry={s.reload} /> : null}
-        {!s.data && !s.err && <div className="mkt-muted" data-copy="state.loading">{copy('state.loading')}</div>}
-        {s.data && <StorefrontBody store={s.data} fx={catalog.fx} label={label} />}
-      </div>
-    </div>
-  );
-}
-
-function StorefrontBody({ store, fx, label }: { store: Storefront; fx: Fx; label: (serviceId: string) => string }): React.ReactElement {
-  const g = store.gate;
-  const factor = (Number(BigInt(store.stakeFactor18) / 10n ** 14n) / 10_000).toString();
-  return (
-    <>
-      <p className="mkt-muted mkt-xs" data-copy="gate.core" data-testid="mkt-store-gate">
-        <CoreNodeChecks items={[...coreNodeBasics(g), { label: copy('gate.factor', { factor }) }]} />
-      </p>
-      <h3 data-copy="store.offers">{copy('store.offers')}</h3>
-      {store.offers.length === 0 && <div className="mkt-muted mkt-xs" data-copy="store.offers.none">{copy('store.offers.none')}</div>}
-      {store.offers.map((o) => (
-        <div key={o.serviceId} className="mkt-mhead mkt-prow" data-testid={`mkt-store-offer-${o.serviceId}`}>
-          <span>
-            <strong title={label(o.serviceId)} data-copy="_data">{label(o.serviceId)}</strong>{' '}
-            <PriceLine min={o.pricePerUnit} fx={fx} />
-            <NextPrice offer={o} />
-          </span>
-          <ProvBadge offers={[o]} />
-        </div>
-      ))}
-      <h3 data-copy="store.served">{copy('store.served')}</h3>
-      <div className="ds-table-scroll">
-      <table className="mkt-act" data-testid="mkt-store-served">
-        <tbody>
-          {store.recent.map((r) => (
-            <tr key={r.epoch}>
-              <td className="mkt-mono" data-copy="store.epoch">{copy('store.epoch', { n: r.epoch })}</td>
-              <td data-copy="store.served.value">{copy('store.served.value', { trac: fmtTrac(r.servedValue) })}</td>
-              <td className="mkt-muted" data-copy="store.weighted.value">{copy('store.weighted.value', { trac: fmtTrac(r.weightedValue) })}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-      </div>
-      <p className="mkt-muted mkt-xs" data-copy="store.note">{copy('store.note')}</p>
-    </>
-  );
-}
-
-// ── a service's page ────────────────────────────────────────────────────────
-
-function ServicePage({ service, catalog, onBack, onSeller }: { service: Service; catalog: CatalogAnswer; onBack: () => void; onSeller: (id: number) => void }): React.ReactElement {
-  const d = useLoad(() => marketplaceApi.service(service.serviceId));
-  const addToPlan = useAddToPlan();
-  const detail = d.data;
-  const covered = (detail ?? service).covered;
-  const fx = detail?.fx ?? catalog.fx;
-  return (
-    <div className="mkt-frame" data-testid="mkt-model-page" data-service={service.serviceId}>
-      <button type="button" className="ds-btn ds-ghost ds-sm" data-copy="catalog.back" onClick={onBack}>{copy('catalog.back')}</button>
-      <PageHeader title={modelName(service.label)}
-        badge={covered && <Badge tone="success" data-copy="catalog.covered">{copy('catalog.covered', { trac: fmtTrac(covered.left) })}</Badge>} />
-      <div className="ds-card mkt-card">
-        <p className="mkt-muted mkt-xs mkt-mono" data-copy="_data">{service.label}</p>
-        {d.err && !detail ? <ErrorCard err={d.err} onRetry={d.reload} /> : null}
-        {!detail && !d.err && <div className="mkt-muted" data-copy="state.loading">{copy('state.loading')}</div>}
-        {detail?.sellers.map((store) => {
-          const o = store.offers.find((x) => x.serviceId === service.serviceId) ?? detail.offers.find((x) => x.seller === store.identityId);
-          const last = store.recent.find((r) => r.epoch < catalog.epoch) ?? store.recent[0];
-          const off = o?.available === false;
-          return (
-            <div key={store.identityId} className={`mkt-mhead mkt-prow${off ? ' off' : ''}`} data-testid={`mkt-provider-${store.identityId}`} data-available={o?.available ?? 'unknown'}>
-              <span>
-                <button type="button" className="mkt-sellerlink mkt-mono" data-testid={`mkt-open-seller-${store.identityId}`} data-copy="_data" onClick={() => onSeller(store.identityId)}>
-                  <strong>{sellerName(store.identityId)}</strong>
-                </button>{' '}<SellerChip available={o?.available ?? store.available} />{' '}
-                {o && <PriceLine min={o.pricePerUnit} fx={fx} />}
-                {o && <NextPrice offer={o} />}
-                <div className="mkt-muted mkt-xs" data-copy="model.measured">
-                  {o ? <ProvBadge offers={[o]} /> : null}{' · '}
-                  {copy('model.measured', {
-                    latency: o?.measured.latencyMs != null ? copy('model.latency', { ms: o.measured.latencyMs }) : copy('model.latency.none'),
-                    tps: o?.measured.tokensPerSecond != null ? copy('model.tps', { n: o.measured.tokensPerSecond }) : copy('model.tps.none'),
-                  })}
-                  {last ? ` · ${copy('model.served.last', { trac: fmtTrac(last.servedValue), epoch: last.epoch })}` : ''}
-                </div>
-              </span>
-              {covered
-                ? <span className="mkt-yours" data-copy="model.covered">{copy('model.covered')} <Check size={12} aria-hidden /></span>
-                : <button type="button" className="ds-btn ds-sm" data-testid={`mkt-add-${store.identityId}`} data-copy="catalog.add" onClick={() => addToPlan(service.serviceId)}>{copy('catalog.add')}</button>}
-            </div>
-          );
-        })}
-        <p className="mkt-muted mkt-xs" data-copy="model.route.note">{copy('model.route.note')}</p>
-      </div>
-    </div>
-  );
-}
-
-// ── the catalog ─────────────────────────────────────────────────────────────
+const servicesText = (n: number) => (n === 1 ? copy('browse.services.one') : copy('browse.services.many', { n }));
+const sellerCount = (list: Service[]) => new Set(list.flatMap(sellersOf)).size;
 
 export function MarketplaceView(): React.ReactElement {
-  const [tab, setTab] = useState<'models' | 'playground'>('models');
+  const sub = useSubpages((s) => s.browse);
+  const open = useSubpages((s) => s.open);
   const cat = useLoad(() => marketplaceApi.catalog());
+  const subs = useLoad(() => marketplaceApi.subscriptions());
+  const plan = useLoad(() => marketplaceApi.plan());
+  const summaries = useLoad(() => pendingApi.sellers());
   const [selected, setSelected] = useState<string | null>(null);
   const [seller, setSeller] = useState<number | null>(null);
+  const [q, setQ] = useState('');
+  const [filter, setFilter] = useState<Filter>('all');
+  const [sort, setSort] = useState<Sort>('price');
   const addToPlan = useAddToPlan();
+  const askPlayground = useMarketplaceDraftStore((s) => s.askPlayground);
   const catalog = cat.data;
 
-  const sellers = useMemo(() => {
-    const out = new Map<number, boolean | null>();
-    for (const o of (catalog?.services ?? []).flatMap((s) => s.offers)) {
-      const was = out.get(o.seller);
-      out.set(o.seller, was === true || o.available === true ? true : was === false || o.available === false ? false : null);
-    }
-    return [...out.entries()].sort((a, b) => a[0] - b[0]);
-  }, [catalog]);
+  const budgets = useMemo(() => subs.data?.subscriptions.find((s) => s.epoch === catalog?.epoch)?.budgets ?? [], [subs.data, catalog]);
+  const onPlan = useMemo(() => new Set((plan.data?.services ?? []).map((s) => s.serviceId)), [plan.data]);
+  const rows = useMemo(() => (catalog ? sellerRows(catalog, summaries.data?.sellers ?? null) : []), [catalog, summaries.data]);
+  const names = useMemo(() => new Map(rows.map((r) => [r.identityId, r.name])), [rows]);
+  const list = useMemo(() => (catalog ? listing(catalog, { q, filter, sort, onPlan, names }) : null), [catalog, q, filter, sort, onPlan, names]);
 
   if (isMarketplaceOff(cat.err)) return <MarketplacePage page="browse" state="off"><OffCard /></MarketplacePage>;
   if (isMarketplaceAbsent(cat.err)) return <MarketplacePage page="browse" state="absent"><OffCard absent /></MarketplacePage>;
   if (cat.err && !catalog) {
     return (
-      <MarketplacePage page="browse" state="error">
+      <MarketplacePage page="browse" state="error" clock="clock.note.browse">
         <div className="ds-card mkt-card">
           <div data-copy="catalog.error">{copy('catalog.error')}</div>
           <ErrorCard err={cat.err} onRetry={cat.reload} retryKey="catalog.retry" />
@@ -198,76 +73,105 @@ export function MarketplaceView(): React.ReactElement {
       </MarketplacePage>
     );
   }
-  if (!catalog) return <MarketplacePage page="browse" state="loading"><div className="ds-card mkt-card mkt-muted" data-copy="state.loading">{copy('state.loading')}</div></MarketplacePage>;
+  if (!catalog || !list) return <MarketplacePage page="browse" state="loading" clock="clock.note.browse"><div className="ds-card mkt-card mkt-muted" data-copy="state.loading">{copy('state.loading')}</div></MarketplacePage>;
 
-  if (seller !== null) return <StorefrontPage identityId={seller} catalog={catalog} onBack={() => setSeller(null)} />;
+  const budgetOf = (id: string) => budgets.find((b) => b.serviceId === id);
+  const toList = () => { setSelected(null); setSeller(null); };
+  const tryIt = (serviceId: string, from?: number) => { askPlayground({ serviceId, ...(from !== undefined ? { seller: from } : {}) }); toList(); open('browse', 'playground'); };
+  const openService = (id: string) => { setSeller(null); setSelected(id); };
+
+  if (seller !== null) {
+    const row = rows.find((r) => r.identityId === seller);
+    return (
+      <MarketplacePage page="browse" state="seller" clock="clock.note.browse">
+        <Crumbs onBack={toList} trail={[{ key: 'browse.crumb.sellers', onClick: toList }]} here={sellerLabel(seller, row?.name)} />
+        <SellerPage identityId={seller} summary={row?.summary ?? null} catalog={catalog} onService={openService} />
+      </MarketplacePage>
+    );
+  }
   const service = selected ? catalog.services.find((s) => s.serviceId === selected) : undefined;
-  if (service) return <ServicePage service={service} catalog={catalog} onBack={() => setSelected(null)} onSeller={setSeller} />;
+  if (service) {
+    return (
+      <MarketplacePage page="browse" state="service" clock="clock.note.browse">
+        <Crumbs onBack={toList} trail={[{ key: 'browse.crumb.services', onClick: toList }]} here={serviceName(service)} />
+        <ServicePage service={service} catalog={catalog} budget={budgetOf(service.serviceId)} onPlan={onPlan.has(service.serviceId)}
+          onSeller={setSeller} onAdd={() => addToPlan(service.serviceId)} onTry={(from) => tryIt(service.serviceId, from)} />
+      </MarketplacePage>
+    );
+  }
 
-  const sellerStrip = (
-    <div className="ds-card mkt-card mkt-sellerstrip" data-testid="mkt-seller-strip">
-      <div className="mkt-mhead">
-        <span className="mkt-fchips mkt-wrap">
-          {sellers.length === 0 && <span className="mkt-muted mkt-xs" data-copy="catalog.empty.sellers">{copy('catalog.empty.sellers')}</span>}
-          {sellers.map(([id, available]) => (
-            <button type="button" key={id} className="mkt-sellerchip" data-testid={`mkt-seller-${id}`} data-state={available === true ? 'ok' : available === false ? 'unreachable' : 'unquoted'} onClick={() => setSeller(id)}>
-              <span className="mkt-mono" data-copy="_data">{sellerName(id)}</span>{' '}<SellerChip available={available} />
-            </button>
-          ))}
-        </span>
-        <span className="mkt-fork">
-          <button type="button" className="ds-btn" data-testid="mkt-catalog-retry" data-copy="catalog.retry" onClick={cat.reload} disabled={cat.loading} title={cat.loading ? copy('catalog.refreshing') : undefined}>
-            {cat.loading ? copy('catalog.refreshing') : copy('catalog.retry')}
-          </button>
-        </span>
-      </div>
-      <div className="mkt-muted mkt-xs" data-copy={catalog.fx.tracUsd == null ? 'catalog.epoch.nofx' : 'catalog.epoch'}>
-        {copy(catalog.fx.tracUsd == null ? 'catalog.epoch.nofx' : 'catalog.epoch', { n: catalog.epoch })}
-      </div>
-    </div>
+  const card = (s: Service) => (
+    <ServiceCard key={s.serviceId} service={s} fx={catalog.fx} budget={budgetOf(s.serviceId)} onPlan={onPlan.has(s.serviceId)}
+      onOpen={() => openService(s.serviceId)} onAdd={() => addToPlan(s.serviceId)} />
   );
+  const anyKnowledge = catalog.services.some((s) => !!s.call || s.unit === 'call');
+  const shownSellers = rows.filter((r) => sellerMatches(r, q.trim()));
 
   return (
-    <MarketplacePage page="browse" state="ok">
-      <div className="mkt-tabs" role="tablist">
-        <button type="button" role="tab" aria-selected={tab === 'models'} className={tab === 'models' ? 'ds-tab active' : 'ds-tab'} data-copy="nav.models" onClick={() => setTab('models')}>{copy('nav.models')}</button>
-        <button type="button" role="tab" aria-selected={tab === 'playground'} className={tab === 'playground' ? 'ds-tab active' : 'ds-tab'} data-copy="nav.playground" onClick={() => setTab('playground')}>{copy('nav.playground')}</button>
-      </div>
-      {tab === 'playground' ? <Playground catalog={catalog} /> : (
+    <MarketplacePage page="browse" state="ok" clock="clock.note.browse">
+      <SubTabs tabs={TABS} value={sub} onChange={(t) => open('browse', t)} label="browse.tabs" testId="mkt-browse-tabs" />
+      {sub === 'playground' ? <Playground catalog={catalog} names={names} /> : (
         <>
-          {sellerStrip}
+          <div className="mkt-toolbar" data-testid="mkt-browse-toolbar">
+            <input className="ds-input mkt-input mkt-search" type="search" value={q} onChange={(e) => setQ(e.target.value)} data-testid="mkt-browse-search"
+              placeholder={copy('browse.search')} aria-label={copy('browse.search')} />
+            <span className="mkt-fchips mkt-wrap" role="group" aria-label={copy('browse.filters')}>
+              {FILTERS.map((f) => (
+                <button key={f.id} type="button" className={filter === f.id ? 'ds-filter active' : 'ds-filter'} aria-pressed={filter === f.id}
+                  data-testid={`mkt-filter-${f.id}`} data-copy={f.key} onClick={() => setFilter(f.id)}>{copy(f.key)}</button>
+              ))}
+            </span>
+            <select className="ds-input ds-sm mkt-sort" value={sort} onChange={(e) => setSort(e.target.value as Sort)} aria-label={copy('browse.sort')} data-testid="mkt-browse-sort">
+              {SORTS.map((s) => <option key={s.id} value={s.id}>{copy(s.key)}</option>)}
+            </select>
+            <button type="button" className="ds-btn ds-ghost ds-sm" data-testid="mkt-catalog-retry" data-copy="browse.refresh" onClick={() => { cat.reload(); summaries.reload(); subs.reload(); }}
+              disabled={cat.loading} title={cat.loading ? copy('catalog.refreshing') : undefined}>
+              {cat.loading ? copy('catalog.refreshing') : copy('browse.refresh')}
+            </button>
+          </div>
           {cat.err ? <ErrorCard err={cat.err} onRetry={cat.reload} retryKey="catalog.retry" /> : null}
           {catalog.services.length === 0 && (
             <div className="ds-card mkt-card mkt-muted" data-testid="mkt-catalog-empty"><span data-copy="catalog.empty.offers">{copy('catalog.empty.offers')}</span></div>
           )}
-          <div className="mkt-grid">
-            {catalog.services.map((s) => {
-              const off = s.offers.length > 0 && s.offers.every((o) => o.available === false);
-              const open = () => setSelected(s.serviceId);
-              return (
-                <div key={s.serviceId} className={`ds-card mkt-card mkt-mcard${off ? ' off' : ''}`} role="button" tabIndex={0} data-testid={`mkt-card-${s.serviceId}`} data-available={!off}
-                  onClick={open} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } }}>
-                  <h3 title={s.label} data-copy="_data">{modelName(s.label)}</h3>
-                  <div className="mkt-mhead">
-                    <span className="mkt-sec mkt-sm" data-copy="catalog.via">
-                      {copy(s.serviceClass === 'query' ? 'catalog.cardtype.query' : 'catalog.cardtype.text')} · {copy('catalog.via', { sellers: sellersOf(s.offers).map(sellerName).join(' · ') })}
-                    </span>
-                    <ProvBadge offers={s.offers} />
-                  </div>
-                  <div className="mkt-mhead">
-                    <span><PriceLine min={s.priceMin} max={s.priceMax} fx={catalog.fx} /></span>
-                    {s.covered
-                      ? <Badge tone="success" data-testid={`mkt-covered-${s.serviceId}`} data-copy="catalog.covered">{copy('catalog.covered', { trac: fmtTrac(s.covered.left) })}</Badge>
-                      : <button type="button" className="ds-btn ds-sm" data-testid={`mkt-add-${s.serviceId}`} data-copy="catalog.add" disabled={off} title={off ? copy('catalog.unavailable.all') : undefined}
-                          onClick={(e) => { e.stopPropagation(); addToPlan(s.serviceId); }}>{copy('catalog.add')}</button>}
-                  </div>
-                  {off && <div className="mkt-muted mkt-xs" data-copy="catalog.unavailable.all">{copy('catalog.unavailable.all')}</div>}
-                </div>
-              );
-            })}
-          </div>
+
+          <section className="mkt-section" data-testid="mkt-models" aria-labelledby="mkt-models-h">
+            <div className="mkt-sectionhead">
+              <h2 id="mkt-models-h" data-copy="nav.models">{copy('nav.models')}</h2>
+              <span className="mkt-muted mkt-sm" data-copy="browse.count">{copy('browse.count', { services: servicesText(list.models.length), sellers: copy(sellerCount(list.models) === 1 ? 'sellers.one' : 'sellers.many', { n: sellerCount(list.models) }) })}</span>
+            </div>
+            {list.models.length > 0
+              ? <div className="mkt-grid">{list.models.map(card)}</div>
+              : catalog.services.length > 0 && <div className="mkt-muted mkt-sm" data-copy="browse.nomatch">{copy('browse.nomatch')}</div>}
+          </section>
+
+          <section className="mkt-section" data-testid="mkt-knowledge" aria-labelledby="mkt-knowledge-h">
+            <div className="mkt-sectionhead">
+              <h2 id="mkt-knowledge-h" data-copy="browse.knowledge">{copy('browse.knowledge')}</h2>
+              <span className="mkt-muted mkt-sm" data-copy="browse.knowledge.sub">{copy('browse.knowledge.sub')}</span>
+            </div>
+            {!anyKnowledge && (
+              <div className="ds-card mkt-card" data-testid="mkt-knowledge-none">
+                <strong data-copy="browse.knowledge.none">{copy('browse.knowledge.none')}</strong>
+                <span className="mkt-muted mkt-sm" data-copy="browse.knowledge.none.body">{copy('browse.knowledge.none.body')}</span>
+              </div>
+            )}
+            {anyKnowledge && (list.knowledge.length > 0
+              ? <div className="mkt-grid">{list.knowledge.map(card)}</div>
+              : <div className="mkt-muted mkt-sm" data-copy="browse.nomatch">{copy('browse.nomatch')}</div>)}
+            {anyKnowledge && <p className="mkt-muted mkt-xs" data-copy="browse.knowledge.note">{copy('browse.knowledge.note')}</p>}
+          </section>
+
+          <section className="mkt-section" aria-labelledby="mkt-sellers-h">
+            <div className="mkt-sectionhead">
+              <h2 id="mkt-sellers-h" data-copy="browse.sellers">{copy('browse.sellers')}</h2>
+              <span className="mkt-muted mkt-sm" data-copy="browse.sellers.sub">{copy('browse.sellers.sub')}</span>
+            </div>
+            <SellersTable rows={shownSellers} epoch={catalog.epoch} partial={!summaries.data} onOpen={setSeller}
+              servicesOf={(id) => catalog.services.filter((s) => s.offers.some((o) => o.seller === id)).length} />
+          </section>
         </>
       )}
     </MarketplacePage>
   );
 }
+
