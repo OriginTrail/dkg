@@ -32,7 +32,7 @@
  * What the ledger landed of each, and its gas, is read each time: a batch can
  * resolve on the node long after its epoch ended.
  */
-import type { MarketplaceChainAdapter, NodeEpoch } from '@origintrail-official/dkg-chain';
+import type { MarketplaceChainAdapter, NodeEpoch, OperatorFee } from '@origintrail-official/dkg-chain';
 import type { BatchRecord } from './ledger.js';
 import type { Seller } from './seller.js';
 import { amount } from './views.js';
@@ -41,6 +41,9 @@ import { amount } from './views.js';
 export const EARNINGS_ENDED_EPOCHS = 6;
 
 const BPS = 10_000n;
+
+/** A node without an identity has no fee. */
+const NO_FEE: OperatorFee = { fee: 0n, max: 0n };
 
 /** This node's share of an epoch's pool, as the chain blends it. */
 export interface EarningsShare {
@@ -113,15 +116,15 @@ export interface Earnings {
 async function chainEpoch(chain: MarketplaceChainAdapter, identityId: bigint, epoch: number) {
   const known = identityId > 0n;
   const none: NodeEpoch = { servedValue: 0n, weightedValue: 0n };
-  const [node, totals, pool, gross, score, feeBps] = await Promise.all([
+  const [node, totals, pool, gross, score, fee] = await Promise.all([
     known ? chain.getNodeEpoch(identityId, epoch) : none,
     chain.getEpochTotals(epoch),
     chain.epochPool(epoch),
     known ? chain.queryInferenceGross(epoch, identityId) : 0n,
     known ? chain.getNodeEpochScore(epoch, identityId) : 0n,
-    known ? chain.getOperatorFeeBps(identityId, epoch) : 0,
+    known ? chain.getOperatorFee(identityId, epoch) : NO_FEE,
   ]);
-  return { node, totals, pool, gross, proved: score > 0n, feeBps };
+  return { node, totals, pool, gross, proved: score > 0n, fee };
 }
 
 const isWei = (value: string | undefined): boolean => value !== undefined && /^\d+$/.test(value);
@@ -136,6 +139,9 @@ function landingGas(batches: readonly BatchRecord[]): { batches: number; gas: bi
 }
 
 const bpsOf = (part: bigint, whole: bigint): number => (whole > 0n ? Number((part * BPS) / whole) : 0);
+
+/** The operator's part of `reward`, as a claim takes it: `reward × fee / max`, floored, and none when the largest fee is 0. */
+const operatorPart = (reward: bigint, { fee, max }: OperatorFee): bigint => (max > 0n ? (reward * fee) / max : 0n);
 
 /** The share the chain blends: R against ΣR, QIS against ΣQIS (R's share when no node has any), by the epoch's λ. */
 function shareOf(node: NodeEpoch, totals: { totalServed: bigint; totalWeighted: bigint; lambdaBps: number }): EarningsShare {
@@ -165,7 +171,7 @@ type ChainEpoch = Awaited<ReturnType<typeof chainEpoch>>;
 const settledEpochs = new WeakMap<Seller, Map<number, ChainEpoch>>();
 
 /** One ended epoch, as the chain pays it and as the ledger landed it now. */
-function endedEpoch(seller: Seller, epoch: number, { pool, gross, proved, feeBps }: ChainEpoch): EarningsEpoch {
+function endedEpoch(seller: Seller, epoch: number, { pool, gross, proved, fee }: ChainEpoch): EarningsEpoch {
   const { summary, batches } = seller.ledger.epochReport(epoch);
   const reward = proved ? gross : 0n;
   return {
@@ -174,7 +180,7 @@ function endedEpoch(seller: Seller, epoch: number, { pool, gross, proved, feeBps
     ...amount('landed', BigInt(summary.landedValue)),
     shareBps: bpsOf(gross, pool),
     ...amount('reward', reward),
-    ...amount('operatorFee', (reward * BigInt(feeBps)) / BPS),
+    ...amount('operatorFee', operatorPart(reward, fee)),
     ...amount('gas', landingGas(batches).gas, 'Ether'),
     proved,
   };
@@ -190,7 +196,7 @@ export async function earningsView(seller: Seller): Promise<Earnings> {
   const unpaid = [...seller.ledger.inState('refused', epoch), ...seller.ledger.inState('missed', epoch)]
     .reduce((sum, c) => sum + BigInt(c.receipt.valueWei), 0n);
   const pool = live.pool > 0n ? live.pool : await chain.fundingIn(epoch).then((f) => f.wallet + f.account);
-  const operator = (live.gross * BigInt(live.feeBps)) / BPS;
+  const operator = operatorPart(live.gross, live.fee);
   const landing = landingGas(batches);
   const offers = (await seller.offers?.extensionsIn(epoch)) ?? { extended: 0, trac: 0n };
 
@@ -215,7 +221,7 @@ export async function earningsView(seller: Seller): Promise<Earnings> {
     share: shareOf(live.node, live.totals),
     reward: amount('value', live.gross),
     proved: live.proved,
-    operatorFeeBps: live.feeBps,
+    operatorFeeBps: bpsOf(live.fee.fee, live.fee.max),
     operator: amount('value', operator),
     delegators: amount('value', live.gross - operator),
     waiting: { receipts: summary.counts.served + summary.counts.sent, ...amount('value', BigInt(summary.heldValue)) },

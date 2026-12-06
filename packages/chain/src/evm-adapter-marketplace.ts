@@ -50,6 +50,7 @@ import {
   type MarketplaceContracts,
   type MarketplaceWriteOptions,
   type NodeEpoch,
+  type OperatorFee,
   type LandedGroup,
   type ReceiptBatch,
   type ReceiptBatchOutcome,
@@ -628,7 +629,7 @@ export class MarketplaceMethods extends EVMChainAdapterBase {
     return BigInt(await this.readContract(qs, 'queryInferenceSettlement.queryInferenceGross', 'queryInferenceGross', epoch, identityId));
   }
 
-  async getOperatorFeeBps(identityId: bigint, epoch: number): Promise<number> {
+  async getOperatorFee(identityId: bigint, epoch: number): Promise<OperatorFee> {
     await this.init();
     const [profiles, chronos, parameters] = await Promise.all(['ProfileStorage', 'Chronos', 'ParametersStorage'].map((name) => this.resolveContract(name)));
     const lastSecond = BigInt(await this.readContract(chronos!, 'chronos.timestampForEpoch', 'timestampForEpoch', epoch + 1)) - 1n;
@@ -636,7 +637,7 @@ export class MarketplaceMethods extends EVMChainAdapterBase {
       this.readContract(profiles!, 'profileStorage.getOperatorFeePercentageByTimestampReverse', 'getOperatorFeePercentageByTimestampReverse', identityId, lastSecond),
       this.readContract(parameters!, 'parametersStorage.maxOperatorFee', 'maxOperatorFee'),
     ]);
-    return BigInt(max) === 0n ? 0 : Number((BigInt(fee) * 10_000n) / BigInt(max));
+    return { fee: BigInt(fee), max: BigInt(max) };
   }
 
   // ------------------------------------------------ QueryInferenceStorage

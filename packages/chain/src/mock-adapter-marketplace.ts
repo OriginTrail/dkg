@@ -53,6 +53,7 @@ import {
   type MarketplaceContracts,
   type MarketplaceWriteOptions,
   type NodeEpoch,
+  type OperatorFee,
   type LandedGroup,
   type ReceiptBatch,
   type ReceiptBatchOutcome,
@@ -516,8 +517,8 @@ export abstract class MockMarketplaceMethods implements MarketplaceChain {
   }
 
   /** Every node's operator fee, every epoch: 10%. */
-  async getOperatorFeeBps(_identityId: bigint, _epoch: number): Promise<number> {
-    return 1_000;
+  async getOperatorFee(_identityId: bigint, _epoch: number): Promise<OperatorFee> {
+    return { fee: 1_000n, max: 10_000n };
   }
 
   // ------------------------------------------------ QueryInferenceStorage

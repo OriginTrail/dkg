@@ -7,7 +7,8 @@
  * buyers funded until a value counts, the ended epochs newest first with
  * nothing paid without a proof score, what the chain says of those that can
  * no longer change read once and what the ledger landed of them each time,
- * the share as the chain blends it, the landing gas of batches without
+ * the share as the chain blends it, the operator's part at the fee over the
+ * largest fee, the landing gas of batches without
  * a gas price counted apart, and a node without an identity.
  */
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -281,6 +282,28 @@ describe("the seller's earnings", () => {
     expect((await earningsView(seller)).share).toMatchObject({ byValueBps: 0, byWeightedBps: 0, blendedBps: 0 });
   });
 
+  it("takes the operator's part as a claim does, the reward times the fee over the largest fee, not at a fee rounded to basis points", async () => {
+    const seller = await started();
+    await serve(seller, 1);
+    await land(seller);
+    const { epoch: ended } = await chain.getEpochTimes();
+    await nextEpoch(seller);
+    // A fee of a third of the largest fee, on a reward of 3 TRAC: a claim takes exactly 1 TRAC of it.
+    const reward = 3n * 10n ** 18n;
+    const operator = 10n ** 18n;
+    vi.spyOn(chain, 'queryInferenceGross').mockResolvedValue(reward);
+    vi.spyOn(chain, 'getOperatorFee').mockResolvedValue({ fee: 1_000n, max: 3_000n });
+    const earnings = await earningsView(seller);
+    expect(earnings).toMatchObject({
+      operatorFeeBps: 3_333,
+      operator: { value: String(operator), valueTrac: trac(operator) },
+      delegators: { value: String(reward - operator), valueTrac: trac(reward - operator) },
+    });
+    expect(earnings.ended.find((row) => row.epoch === ended)).toMatchObject({
+      proved: true, reward: String(reward), operatorFee: String(operator), operatorFeeTrac: trac(operator),
+    });
+  });
+
   it('counts the landing gas of batches whose receipts gave a gas price, and those without one apart', async () => {
     const seller = await started();
     await serve(seller, 2);
@@ -298,7 +321,7 @@ describe("the seller's earnings", () => {
   it('shows a node without an identity with no share, reward or fee, and reads nothing of a node from the chain', async () => {
     const seller = await started();
     vi.spyOn(chain, 'getIdentityId').mockResolvedValue(0n);
-    const reads = (['getNodeEpoch', 'queryInferenceGross', 'getNodeEpochScore', 'getOperatorFeeBps'] as const).map((name) => vi.spyOn(chain, name));
+    const reads = (['getNodeEpoch', 'queryInferenceGross', 'getNodeEpochScore', 'getOperatorFee'] as const).map((name) => vi.spyOn(chain, name));
     expect(await earningsView(seller)).toMatchObject({
       share: { counted: '0', weighted: '0', byValueBps: 0, byWeightedBps: 0, blendedBps: 0 },
       reward: { value: '0' },

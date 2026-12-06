@@ -282,6 +282,14 @@ export interface NodeEpoch {
   weightedValue: bigint;
 }
 
+/** A node's operator fee for an epoch: a claim takes `reward × fee / max` of the node's reward, floored (`StakingV10`). */
+export interface OperatorFee {
+  /** The fee in force at the epoch's last second (`ProfileStorage.getOperatorFeePercentageByTimestampReverse`). */
+  fee: bigint;
+  /** `ParametersStorage.maxOperatorFee`. */
+  max: bigint;
+}
+
 /** The current epoch's times at the latest block, from `Chronos`. */
 export interface EpochTimes {
   epoch: number;
@@ -390,10 +398,10 @@ export interface MarketplaceChain {
   epochPool(epoch: number): Promise<bigint>;
   queryInferenceGross(epoch: number, identityId: bigint): Promise<bigint>;
   /**
-   * A node's operator fee for `epoch`, in basis points: the fee in force at the epoch's last second, over
-   * `ParametersStorage.maxOperatorFee`, as a claim takes it from the node's reward (`StakingV10`).
+   * A node's operator fee for `epoch`: the fee in force at the epoch's last second, and the
+   * `ParametersStorage.maxOperatorFee` a claim divides it by, as it takes the fee from the node's reward (`StakingV10`).
    */
-  getOperatorFeeBps(identityId: bigint, epoch: number): Promise<number>;
+  getOperatorFee(identityId: bigint, epoch: number): Promise<OperatorFee>;
   // QueryInferenceStorage.
   batchState(): Promise<BatchState>;
   nonceWord(subscriptionId: string, identityId: bigint, word: bigint): Promise<bigint>;
