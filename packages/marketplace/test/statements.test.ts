@@ -35,14 +35,18 @@ let live: Map<number, ReconciledRow[]>;
 let calls: Map<number, unknown[]>;
 let gateway: StatementSources & { reconciliation: ReturnType<typeof vi.fn> };
 
-/** A reconciliation row: `held` receipts held and `landed` landed, with what they hold and counted. */
-function row(budgetIndex: number, serviceId: string, seller: number, held: [number, bigint], landed: [number, bigint, number[]]): ReconciledRow {
+/**
+ * A reconciliation row: `held` receipts held and `landed` landed, with what they hold; what landed counted its whole
+ * value unless `landed` names what counted.
+ */
+function row(budgetIndex: number, serviceId: string, seller: number, held: [number, bigint], landed: [number, bigint, number[], bigint?]): ReconciledRow {
+  const counted = landed[3] ?? landed[1];
   return {
     subscriptionId: '0x', budgetIndex, serviceId, seller,
     held: { count: held[0], value: String(held[1] * TRAC), valueTrac: ethers.formatEther(held[1] * TRAC) },
     landed: {
       count: landed[0], matched: landed[0], value: String(landed[1] * TRAC), valueTrac: ethers.formatEther(landed[1] * TRAC),
-      counted: String(landed[1] * TRAC), countedTrac: ethers.formatEther(landed[1] * TRAC), txs: landed[2].map(tx),
+      counted: String(counted * TRAC), countedTrac: ethers.formatEther(counted * TRAC), txs: landed[2].map(tx),
     },
   };
 }
@@ -119,6 +123,19 @@ describe('the statements', () => {
     expect((await statementsView(buyer, gateway)).statements).toEqual(statements);
     expect(reads).toHaveBeenCalledTimes(6);
     expect(gateway.reconciliation).toHaveBeenCalledTimes(4);
+  });
+
+  it('give what counted, not what landed, per line and in all, and the rest of the value unused', async () => {
+    const first = Number((await chain.getEpochTimes()).epoch);
+    await fundRunning([service(A, 3n), service(B, 7n)]);
+    mock.__advanceEpoch();
+    // Receipts worth 5 TRAC landed on the 3 TRAC budget: 3 of it counted.
+    finals.set(first, [row(0, A, 7, [0, 0n], [4, 5n, [7], 3n])]);
+    expect((await statementsView(buyer, gateway)).statements).toEqual([expect.objectContaining({
+      epoch: first, final: true, value: wei(10n).wei,
+      counted: wei(3n).wei, countedTrac: wei(3n).trac, unused: wei(7n).wei, unusedTrac: wei(7n).trac, calls: 4,
+      lines: [{ serviceId: A, seller: 7, calls: 4, counted: wei(3n).wei, countedTrac: wei(3n).trac, txs: [tx(7)] }],
+    })]);
   });
 
   it('keep the statement of a funding whose block was not recorded once its epoch ends', async () => {
