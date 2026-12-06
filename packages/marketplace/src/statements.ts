@@ -3,10 +3,12 @@
 /**
  * The buyer's statements (`GET /api/marketplace/statements`): one per epoch the
  * node funded, newest first, built from the chain and the node's receipts.
- *   - **Which epochs.** The chain cannot list a buyer's subscriptions, so the
- *     index is the fundings the buyer records (`fundings.json`, by subscription
- *     id, each matched to its epoch), with the running epoch. An epoch to come
- *     has no statement until it starts.
+ *   - **Which epochs.** Of the newest `STATEMENTS_LIMIT`, the running epoch and
+ *     each the node went to fund. The chain cannot list a buyer's
+ *     subscriptions, so those are the ones the buyer stored a session key for,
+ *     which it does before a funding is sent, or recorded a funding of
+ *     (`fundings.json`, kept on a best effort); the chain says which were
+ *     funded. An epoch to come has no statement until it starts.
  *   - **What was paid.** The subscription on chain: its value, its cost with
  *     every top-up, and its source with the discount it was funded at.
  *   - **What came of it.** The reconciliation, per budget and seller: what
@@ -28,7 +30,7 @@ import type { Buyer } from './buyer.js';
 import type { ReconciledRow } from './reconcile.js';
 import { amount, sourceView, type SourceView } from './views.js';
 
-/** How many funded epochs the statements go back, newest first. */
+/** How many epochs the statements go back, the running one first. */
 export const STATEMENTS_LIMIT = 100;
 
 /** One service and seller of a statement: its calls and what they counted, with the batches that landed them. */
@@ -105,29 +107,23 @@ async function statementOf(buyer: Buyer, s: Subscription, final: boolean, rows: 
   };
 }
 
-/** The statements of the epochs the node funded, newest first, at most `STATEMENTS_LIMIT`. */
+/** The statements of the newest `STATEMENTS_LIMIT` epochs, newest first: the running one and each the node went to fund, as the chain shows them funded. */
 export async function statementsView(buyer: Buyer, gateway: StatementSources): Promise<StatementsAnswer> {
   const { epoch: running } = await buyer.chain.getEpochTimes();
-  const funded = new Set((await buyer.store.fundedSubscriptions()).map((id) => id.toLowerCase()));
-  // Each recorded funding's epoch, by its subscription id, and the running epoch, newest first.
-  const epochs: number[] = [];
-  let unmatched = funded.size;
-  for (let epoch = running; epoch >= 1 && epochs.length < STATEMENTS_LIMIT && (epoch === running || unmatched > 0); epoch--) {
-    const recorded = funded.has(subscriptionIdOf(buyer.buyerWallet, epoch));
-    if (recorded) unmatched--;
-    if (recorded || epoch === running) epochs.push(epoch);
-  }
+  const candidates = new Set(await buyer.store.fundingCandidates());
   let settled = settledStatements.get(buyer);
   if (!settled) settledStatements.set(buyer, (settled = new Map()));
   const ledger = gateway.keys.ledger;
   const statements: Statement[] = [];
-  for (const epoch of epochs) {
+  for (let epoch = running; epoch >= 1 && epoch > running - STATEMENTS_LIMIT; epoch--) {
+    const subscriptionId = subscriptionIdOf(buyer.buyerWallet, epoch);
+    if (epoch !== running && !candidates.has(subscriptionId)) continue;
     const kept = settled.get(epoch);
     if (kept) {
       statements.push(kept);
       continue;
     }
-    const subscription = await buyer.chain.getSubscription(subscriptionIdOf(buyer.buyerWallet, epoch));
+    const subscription = await buyer.chain.getSubscription(subscriptionId);
     if (!subscription) continue;
     // Made final: its reconciliation is kept. Ended long enough with no calls: nothing of it can land.
     let rows = ledger.final(epoch);

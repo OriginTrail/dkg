@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
  * The buyer's statements against MockChainAdapter, with the gateway's
- * reconciliation and ledger stood in for: one per epoch the node recorded a
- * funding of, and the running epoch, newest first, at most STATEMENTS_LIMIT;
- * what each paid and from where, what landed and counted, held and stayed
- * unused; an epoch made final read from what the ledger keeps, an ended epoch
- * with no calls not read at all, both kept once built; and the epochs the
- * gateway still reconciles read again each time.
+ * reconciliation and ledger stood in for: of the newest STATEMENTS_LIMIT
+ * epochs, the running one and each the node went to fund (a session key stored
+ * or a funding recorded), newest first, so a funding whose block was not
+ * recorded keeps its statement once its epoch ends; what each paid and from
+ * where, what landed and counted, held and stayed unused; an epoch made final
+ * read from what the ledger keeps, an ended epoch with no calls not read at
+ * all, both kept once built; and the epochs the gateway still reconciles read
+ * again each time.
  */
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -117,6 +119,25 @@ describe('the statements', () => {
     expect((await statementsView(buyer, gateway)).statements).toEqual(statements);
     expect(reads).toHaveBeenCalledTimes(6);
     expect(gateway.reconciliation).toHaveBeenCalledTimes(4);
+  });
+
+  it('keep the statement of a funding whose block was not recorded once its epoch ends', async () => {
+    const first = Number((await chain.getEpochTimes()).epoch);
+    vi.spyOn(buyer.store, 'recordFunding').mockRejectedValueOnce(new Error('ENOSPC: no space left on device'));
+    const funded = await fundRunning();
+    expect(await buyer.store.fundingBlock(funded.subscriptionId)).toBeNull();
+    expect((await statementsView(buyer, gateway)).statements).toMatchObject([{ epoch: first, final: false, paid: wei(10n).wei }]);
+    mock.__advanceEpoch();
+    expect((await statementsView(buyer, gateway)).statements).toMatchObject([{ epoch: first, final: true, paid: wei(10n).wei, unused: wei(10n).wei }]);
+  });
+
+  it('look no further back than STATEMENTS_LIMIT epochs, the running one first', async () => {
+    await fundRunning();
+    for (let i = 0; i < STATEMENTS_LIMIT; i++) mock.__advanceEpoch();
+    const { epoch: running } = await chain.getEpochTimes();
+    const reads = vi.spyOn(chain, 'getSubscription');
+    expect(await statementsView(buyer, gateway)).toEqual({ statements: [] });
+    expect(reads.mock.calls).toEqual([[subscriptionIdOf(SIGNER.address, running)]]);
   });
 
   it('reconcile an ended epoch with calls the gateway has not made final yet, each time', async () => {
