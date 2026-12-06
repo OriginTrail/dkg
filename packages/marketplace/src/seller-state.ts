@@ -83,11 +83,22 @@ export class OfferingStates {
 
   /** Keep what the operator set of the offering: written beside the file, synced, then renamed over it. */
   async set(serviceId: string, state: OfferingState): Promise<void> {
-    await this.lock.run('states', async () => {
-      const { [serviceId.toLowerCase()]: _before, ...others } = this.states;
-      const states = Object.keys(state).length > 0 ? { ...others, [serviceId.toLowerCase()]: { ...state } } : others;
+    await this.change(serviceId, () => state);
+  }
+
+  /**
+   * Change what the operator set of the offering from what it is when its turn comes, as `set` keeps it: changes take
+   * turns, so one never undoes another made meanwhile. Returns what it kept.
+   */
+  async change(serviceId: string, apply: (state: OfferingState) => OfferingState): Promise<OfferingState> {
+    return this.lock.run('states', async () => {
+      const id = serviceId.toLowerCase();
+      const { [id]: before, ...others } = this.states;
+      const state = apply({ ...before });
+      const states = Object.keys(state).length > 0 ? { ...others, [id]: { ...state } } : others;
       await writeDurably(this.file, `${JSON.stringify(states, null, 2)}\n`);
       this.states = states;
+      return { ...state };
     });
   }
 }

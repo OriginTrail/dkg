@@ -4,7 +4,8 @@
  * The seller's actions on one of its offerings (OT-RFC-27), as the Operate pages take them:
  *   - pause: new calls are refused, as a service the seller does not serve, and quotes say it is unavailable; its offer
  *     stays listed, and the offer job keeps it as it keeps any other, extended before it ends;
- *   - resume: it serves again, and its offer is listed again at once if it was withdrawn;
+ *   - resume: it serves again, and its offer is listed again at once if it was withdrawn; refused as `OfferExpired`
+ *     while a withdrawn offer's asset has expired, which the offer job does not publish again, and left withdrawn;
  *   - withdraw: as pause, and its offer is published once more, marked withdrawn, at once; a restart keeps it so;
  *   - publish: the offer job runs now for the offering, its retry wait dropped, as it would at its next run;
  *   - check: its backend is asked whether it answers, spending no tokens, and what it found is kept as its state.
@@ -36,16 +37,28 @@ function offeringOf(seller: Seller, serviceId: string): string {
   return id;
 }
 
+/**
+ * Refused as `OfferExpired`, with the epoch it was stored through, while the offering's published offer is on an asset
+ * that expired: a withdrawn offer is extended no more, and the offer job lists none on an expired asset again.
+ */
+async function stillStored(seller: Seller, id: string): Promise<void> {
+  const published = seller.offers?.publishedOf(id);
+  if (!published) return;
+  const [{ epoch }, { endEpoch }] = await Promise.all([seller.chain.getEpochTimes(), seller.chain.getKnowledgeAssetUpdateContext(BigInt(published.kaId))]);
+  if (Number(endEpoch) < epoch) throw new MarketplaceRefusal('OfferExpired', [id, String(endEpoch)]);
+}
+
 /** Take an action on an offering, and answer the offering as it stands then; the other sellers' prices from the gateway. */
 export async function offeringActionView(seller: Seller, serviceId: string, action: OfferingAction, gateway?: Gateway): Promise<OfferingDetail> {
   const id = offeringOf(seller, serviceId);
   // The offer job keeps what the operator set of its offerings; a node without one publishes no offers to act on.
   const offers = seller.offers;
   if (!offers) throw new MarketplaceRefusal('NotPublishing', [id]);
-  const state = offers.states.of(id);
-  if (action === 'pause') await offers.states.set(id, { ...state, paused: true });
-  if (action === 'withdraw') await offers.states.set(id, { ...state, withdrawn: true });
-  if (action === 'resume') await offers.states.set(id, {});
+  if (action === 'resume' && offers.states.withdrawn(id)) await stillStored(seller, id);
+  // Each from the state as it is when its turn comes: a pause at the same time keeps a withdrawal, and the other way round.
+  if (action === 'pause') await offers.states.change(id, (state) => ({ ...state, paused: true }));
+  if (action === 'withdraw') await offers.states.change(id, (state) => ({ ...state, withdrawn: true }));
+  if (action === 'resume') await offers.states.change(id, () => ({}));
   // A withdrawal is published at once, as an offer resumed from one is.
   if (action !== 'pause') offers.publishNow(id);
   return (await sellerServicesView(seller, gateway)).services.find((s) => s.serviceId === id)!;
