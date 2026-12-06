@@ -2,6 +2,11 @@
 import { constants as fsConstants, copyFileSync, linkSync, renameSync, unlinkSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 
+import {
+  LOCAL_SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V2,
+  SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1,
+} from '@origintrail-official/dkg-core';
+
 import { loadOwnedSqliteModuleV1 } from '../../sqlite/module-loader-v1.js';
 import { resolveRfc64InventoryDatabasePathV1 } from '../persistence-layout-v1.js';
 import {
@@ -43,6 +48,7 @@ export type Rfc64InventoryRollbackOutcomeV1 =
 
 export type Rfc64InventoryRollbackRefusalReasonV1 =
   | 'in-use'
+  | 'incompatible-inventory-head'
   | 'pending-rebuild'
   | 'unrecognized-schema'
   | 'unsafe-database';
@@ -182,6 +188,46 @@ function unrecognizedSchema(
 }
 
 /**
+ * The SQL schema is identical for v1 and larger local heads. Look only at
+ * the bounded envelope per author and scope. In particular, an old
+ * pre-migration copy cannot justify dropping a newer signed handoff.
+ * All currently qualified rollback targets consume v1 heads only.
+ */
+function assertRollbackHeadCompatibility(
+  databasePath: string, userVersion: number | null, maxUserVersion: number,
+): void {
+  rejectOwnedFileSymlinks(databasePath);
+  assertOwnedUnitOwners(databasePath);
+  const sqlite = process.getBuiltinModule('node:sqlite') as SqliteModuleV1 | undefined;
+  if (!sqlite) throw new InventoryV1OpenError('sqlite-unavailable', 'cannot check signed inventory heads');
+  const database = new sqlite.DatabaseSync(databasePath, { readOnly: true });
+  try {
+    const table = database.prepare(
+      "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'rfc64_swm_author_inventory_heads_v1'",
+    ).get();
+    if (!table) return;
+    const incompatible = database.prepare(`
+      SELECT head_type FROM (
+        SELECT CASE WHEN json_valid(CAST(signed_head_envelope AS TEXT))
+               THEN json_extract(CAST(signed_head_envelope AS TEXT), '$.objectType') END AS head_type
+        FROM rfc64_swm_author_inventory_heads_v1
+      ) WHERE head_type IS NOT ? LIMIT 1
+    `).get(SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1);
+    if (incompatible) {
+      const details = incompatible.head_type === LOCAL_SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V2
+        ? 'a persisted local V2 signed author inventory head'
+        : 'an unrecognized signed author inventory head';
+      throw new Rfc64InventoryRollbackRefusedErrorV1(
+        'incompatible-inventory-head', databasePath, userVersion, maxUserVersion,
+        `RFC-64 inventory contains ${details}; the rollback target is not qualified to read it`,
+      );
+    }
+  } finally {
+    database.close();
+  }
+}
+
+/**
  * Read-only: what the rollback would do, safe while the node runs. Refuses
  * when neither a down-migration nor a pre-migration copy fits the target. The
  * exact schema is checked again by `prepareRfc64InventoryForRollbackV1`.
@@ -193,7 +239,7 @@ export function planRfc64InventoryRollbackV1(
   const databasePath = resolveRfc64InventoryDatabasePathV1(resolve(dataDir));
   let userVersion: number | null = null;
   try {
-    if (maxUserVersion <= 0 || !pathEntryExists(databasePath)) {
+    if (!pathEntryExists(databasePath)) {
       return { action: 'none', databasePath, userVersion };
     }
     const header = readValidSqliteHeaderIdentity(databasePath);
@@ -201,11 +247,14 @@ export function planRfc64InventoryRollbackV1(
       throw unrecognizedSchema(databasePath, null, maxUserVersion);
     }
     userVersion = header.userVersion;
-    if (userVersion <= maxUserVersion) return { action: 'none', databasePath, userVersion };
+    assertRollbackHeadCompatibility(databasePath, userVersion, maxUserVersion);
+    if (maxUserVersion <= 0 || userVersion <= maxUserVersion) return { action: 'none', databasePath, userVersion };
     if (downgradeChain(userVersion, maxUserVersion) !== null) {
       return { action: 'downgrade', databasePath, userVersion };
     }
-    if (preMigrationCopyCandidates(databasePath, maxUserVersion).length !== 0) {
+    const candidates = preMigrationCopyCandidates(databasePath, maxUserVersion);
+    if (candidates.length !== 0) {
+      for (const copy of candidates) assertRollbackHeadCompatibility(copy.path, copy.userVersion, maxUserVersion);
       return { action: 'restore', databasePath, userVersion };
     }
     throw unrecognizedSchema(databasePath, userVersion, maxUserVersion);
@@ -441,7 +490,7 @@ export async function prepareRfc64InventoryForRollbackV1(
       outcome, databasePath, fromVersion: null, toVersion: null, keptPath: null,
       removedConfirmedCatalogPlacements: [], release: () => {},
     });
-  if (maxUserVersion <= 0) return unleased('compatible');
+  if (maxUserVersion <= 0 && !pathEntryExists(databasePath)) return unleased('compatible');
   if (!pathEntryExists(dirname(databasePath))) return unleased('absent');
 
   let lease: InventoryV1Lease | null = null;
@@ -502,12 +551,16 @@ export async function prepareRfc64InventoryForRollbackV1(
     if (header === null || header.applicationId !== INVENTORY_V1_APPLICATION_ID) {
       throw unrecognizedSchema(databasePath, null, maxUserVersion);
     }
+    // A read-only connection to a WAL database can create empty shared-memory
+    // sidecars. Fold the log after checking the head, before a possible restore.
+    assertRollbackHeadCompatibility(databasePath, header.userVersion, maxUserVersion);
     userVersion = readUserVersionFoldingLog(sqlite, databasePath);
     // Another connection can keep the log from folding into the main file,
     // whose header is what the target release checks first.
     if (readValidSqliteHeaderIdentity(databasePath)?.userVersion !== userVersion) {
       throw new InventoryV1OpenError('database-busy', 'its write-ahead log could not be folded into the database file');
     }
+    if (maxUserVersion <= 0) return prepared('compatible', userVersion);
     if (userVersion <= maxUserVersion) {
       await beforeChange();
       return prepared('compatible', userVersion, changeForTarget(sqlite, databasePath, [], removePlacements) ?? []);
@@ -522,6 +575,7 @@ export async function prepareRfc64InventoryForRollbackV1(
     const copy = preMigrationCopyCandidates(databasePath, maxUserVersion)
       .find((candidate) => isRestorableCopy(sqlite, candidate));
     if (copy === undefined) throw unrecognizedSchema(databasePath, userVersion, maxUserVersion);
+    assertRollbackHeadCompatibility(copy.path, copy.userVersion, maxUserVersion);
     await beforeChange();
     const keptPath = restorePreMigrationCopy(databasePath, userVersion, copy);
     const removedFromCopy = changeForTarget(sqlite, databasePath, [], removePlacements) ?? [];

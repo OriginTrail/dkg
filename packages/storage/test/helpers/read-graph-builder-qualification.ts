@@ -1,3 +1,4 @@
+import { expectOvertakenBuild } from './read-graph-overtaken-build.js';
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { readGraphIri, type ReadGraphKey } from '@origintrail-official/dkg-core';
@@ -8,9 +9,7 @@ import { guardReadGraphPartition } from '../../src/read-graph-partition-store.js
 import { checkReadGraph } from '../../src/read-graph/check.js';
 import { matchesGraphNameTest, readGraphMembership, workingMemoryIdentityRule, type ReadGraphRegistrySnapshot } from '../../src/read-graph/membership.js';
 import { wrapReadGraphLayer } from '../../src/read-graph/read-graph-store.js';
-import { buildReadGraph, markReadGraphDirty, readStoredReadGraphRow, type ReadGraphJobContext } from '../../src/read-graph/rebuild.js';
-import { readGraphStateCompareAndSet } from '../../src/read-graph/state.js';
-import { readGraphBackfillBatch, readGraphFencedDrop } from '../../src/read-graph/statements.js';
+import { buildReadGraph, readStoredReadGraphRow, type ReadGraphJobContext } from '../../src/read-graph/rebuild.js';
 import type { TripleStoreConfig } from '../../src/triple-store-composition.js';
 import type { Quad, TripleStore } from '../../src/triple-store.js';
 import { AGENT, layerFixture, q, type LayerFixture } from './read-graph-layer-conformance.js';
@@ -133,29 +132,11 @@ export function readGraphBuilderQualificationSuite(backend: 'oxigraph' | 'blazeg
       try {
         await adapter.insert([...fixture.facts, ...memberData(fixture)]);
         const [vm] = fixture.keys as [ReadGraphKey];
-        const { wholeVm } = fixture.readGraphs;
-        let marked: Promise<unknown> | undefined;
-        watch.onUpdate = (sparql) => {
-          if (marked || !sparql.includes('VALUES ?g')) return;
-          // A dirty mark, as a write through the layer or a check makes one, queued behind this copy batch.
-          marked = markReadGraphDirty(context, wholeVm);
-        };
-        const lost = await buildReadGraph(context, vm);
-        await marked;
-        watch.onUpdate = undefined;
-        expect(lost).toMatchObject({ outcome: 'lost', row: { state: 'dirty' } });
-        const overtaken = lost.row!.generation - 1;
-        const done = await buildReadGraph(context, vm);
-        expect(done).toMatchObject({ outcome: 'done', row: { state: 'ready', generation: lost.row!.generation + 1 } });
-        const before = await expectEqualToMembers(opened, vm, fixture.registry, 'the build after the mark');
-        // The overtaken build's operations arrive late: a copy of a graph that is no member, a drop, and its publish.
-        const stale = { state: 'building' as const, generation: overtaken };
-        await adapter.update!(readGraphBackfillBatch(wholeVm, stale, [fixture.graphs[9]!]));
-        await adapter.update!(readGraphFencedDrop(wholeVm, stale));
-        await adapter.update!(readGraphStateCompareAndSet(
-          { ...done.row!, state: 'building', generation: overtaken }, { ...done.row!, state: 'ready', generation: overtaken }));
-        expect(await expectEqualToMembers(opened, vm, fixture.registry, 'the late operations')).toEqual(before);
-        expect(await readStoredReadGraphRow(adapter, wholeVm)).toMatchObject({ row: { state: 'ready', generation: done.row!.generation } });
+        await expectOvertakenBuild({
+          adapter, layer: opened.layer, context, key: vm, nonMemberGraph: fixture.graphs[9]!,
+          watchUpdate: (hook) => { watch.onUpdate = hook; },
+          expectMembers: async (after) => { await expectEqualToMembers(opened, vm, fixture.registry, after); },
+        });
       } finally { await opened.close(); }
     }, 180_000);
 

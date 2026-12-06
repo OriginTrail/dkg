@@ -12,19 +12,19 @@
 
 import {
   MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1,
-  assertSwmAuthorInventorySnapshotBindingV1,
+  assertLocalSwmInventoryBinding,
   canonicalizeCanonicalGraphScopedAuthorSealV1,
-  canonicalizeSignedSwmAuthorInventoryHeadEnvelopeBytesV1,
+  encodeSignedLocalSwmInventoryHead,
   computeCanonicalGraphScopedAuthorSealDigestV1,
   computeKaProjectionDigestV1,
   deriveSwmAuthorInventoryScopeFromHeadV1,
   parseCanonicalGraphScopedAuthorSealV1,
-  parseCanonicalSignedSwmAuthorInventoryHeadEnvelopeV1,
-  detachSwmAuthorInventoryRowsV1,
+  parseSignedLocalSwmInventoryHead,
+  snapshotLocalSwmInventoryRows,
   type AuthorCatalogScopeV1,
   type SwmAuthorInventoryRowV1,
   type SwmAuthorInventoryScopeV1,
-  type SwmAuthorInventorySnapshotV1,
+  type LocalSwmInventorySnapshot,
 } from '@origintrail-official/dkg-core';
 import { verifyControlEnvelopeIssuerSignatureV1 } from '@origintrail-official/dkg-chain';
 
@@ -67,7 +67,7 @@ export class Rfc64SwmInventoryCatalogReconcilerErrorV1 extends Error {
 }
 
 export interface PrepareRfc64SwmInventoryCatalogTargetInputV1 {
-  readonly snapshot: SwmAuthorInventorySnapshotV1;
+  readonly snapshot: LocalSwmInventorySnapshot;
   readonly signal?: AbortSignal;
   /**
    * Most rows resolved at once, at most 8 (the default). A caller whose
@@ -197,7 +197,7 @@ async function resolveCatalogAssetsWithDrainV1<T>(
   return results;
 }
 
-function snapshotInventory(input: unknown): SwmAuthorInventorySnapshotV1 {
+function snapshotInventory(input: unknown): LocalSwmInventorySnapshot {
   try {
     const record = snapshotPlainDataRecordV1(input, 'R1.1 SWM inventory snapshot');
     assertExactFieldSetV1(
@@ -205,12 +205,12 @@ function snapshotInventory(input: unknown): SwmAuthorInventorySnapshotV1 {
       ['head', 'rows'],
       'R1.1 SWM inventory snapshot',
     );
-    const head = parseCanonicalSignedSwmAuthorInventoryHeadEnvelopeV1(
-      canonicalizeSignedSwmAuthorInventoryHeadEnvelopeBytesV1(record.head as never),
+    const head = parseSignedLocalSwmInventoryHead(
+      encodeSignedLocalSwmInventoryHead(record.head as never),
     );
-    const rows = detachSwmAuthorInventoryRowsV1(record.rows as SwmAuthorInventorySnapshotV1['rows']);
+    const rows = snapshotLocalSwmInventoryRows(record.rows as LocalSwmInventorySnapshot['rows']);
     const snapshot = Object.freeze({ head, rows });
-    assertSwmAuthorInventorySnapshotBindingV1(snapshot);
+    assertLocalSwmInventoryBinding(snapshot);
     return snapshot;
   } catch (cause) {
     fail(
