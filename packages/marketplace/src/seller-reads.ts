@@ -93,13 +93,13 @@ export interface BackendStatus {
   /** The backend's host and port, never its path, query or key; empty when the backend has no address. */
   host: string;
   /**
-   * When its state was last read, or the node's start before it was: a model's last buyer's call; a call service's
-   * last read of its definition.
+   * When its state was last read, or the node's start before it was: a model's last buyer's call or check; a call
+   * service's last read of its definition.
    */
   checkedAt: number;
-  /** When it last answered a buyer's call or a check since the node started; `null` before it has. */
+  /** When it last answered a buyer's call, or a model's a check, since the node started; `null` before it has. */
   lastAnsweredAt: number | null;
-  /** Why its last call or check failed, in the backend's or the node's words; absent while the last answered. */
+  /** A model's: why its last call or check failed, in the backend's or the node's words; absent while the last answered. */
   problem?: string;
 }
 
@@ -129,7 +129,7 @@ export interface OfferingDetail {
   description?: string;
   /** Its offer in the catalog; `null` while the node runs without the job that publishes offers. */
   listing: Listing | null;
-  /** Paused or withdrawn by the operator: it serves no new calls (seller-actions.ts). */
+  /** Paused or withdrawn by the operator: it serves no new calls (seller-actions.ts). The actions act on models only. */
   paused: boolean;
   backend: BackendStatus;
   /** A model's: whether it takes tool calls now: its settings say so, and its backend has not refused them since the node started. */
