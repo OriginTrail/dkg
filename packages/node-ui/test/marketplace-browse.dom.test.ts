@@ -10,7 +10,7 @@ import { MarketplaceView } from '../src/ui/marketplace/views/MarketplaceView.js'
 import { FIXTURE_IDS } from '../src/ui/marketplace/api/fixtures.js';
 import { QUERY_IRI } from '../src/ui/marketplace/api/fixture-overlays.js';
 import { fixtureFetch } from '../src/ui/marketplace/api/fixture-node.js';
-import { waitUntil } from './helpers/marketplace-nodes.js';
+import { editedNode, waitUntil } from './helpers/marketplace-nodes.js';
 import { useSubpages } from '../src/ui/marketplace/subpages.js';
 import { useMarketplaceDraftStore } from '../src/ui/marketplace/draftStore.js';
 import { MISSING_COPY, byTestId, click, render, type, unmountAll, useFixtureNode, useNode, waitForText } from './helpers/marketplace-render.js';
@@ -163,13 +163,22 @@ describe('marketplace Browse: services, sellers, service and seller pages', () =
     expect(c.textContent).not.toContain(MISSING_COPY);
   });
 
-  it('says when no seller lists a knowledge service, without refusing one', async () => {
-    useFixtureNode('none');
+  it('says when no seller lists a knowledge service, and models still browse as before', async () => {
+    // A catalog of models alone: the sample node's answer without its knowledge services.
+    editedNode('active', (method, url, body) => {
+      if (method === 'GET' && url === '/api/marketplace/catalog') {
+        body.services = (body.services as Array<{ call?: unknown; unit?: string }>).filter((s) => !s.call && s.unit !== 'call');
+      }
+    });
     const c = await render(browse());
     await waitForText(c, 'qwen2.5-14b-instruct');
-    // The sample node always lists two knowledge services; a node whose catalog has none says so in the section.
-    expect(byTestId(c, 'mkt-knowledge-none')).toBeNull();
-    expect(text(c, 'mkt-knowledge')).toContain('priced per call');
+    expect(text(c, 'mkt-knowledge-none')).toContain('No seller lists a saved query or program this epoch');
+    expect(cards(c, 'mkt-knowledge')).toEqual([]);
+    expect(cards(c, 'mkt-models')).toHaveLength(4);
+    await click(byTestId(c, `mkt-card-${I.qwen14b}`));
+    await waitForText(c, 'the cheapest');
+    expect(byTestId(c, 'mkt-model-page')?.getAttribute('data-kind')).toBe('model');
+    expect(c.textContent).not.toContain(MISSING_COPY);
   });
 
   it('says when the marketplace is off', async () => {
