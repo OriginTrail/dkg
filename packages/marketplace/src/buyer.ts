@@ -24,9 +24,12 @@
  *   `prefundLeadSeconds` of the boundary, and tops up a subscription with the
  *   plan's services it lacks. It funds or tops up the epoch under way only
  *   while enough of it is left (`renewsEpochUnderWay`): a subscription costs
- *   its full value however little of its epoch is left. A crash or a failed
- *   send heals at the next tick, since a buyer has one subscription per epoch.
- *   A renewal that fails raises an alert, once per epoch and refusal code.
+ *   its full value however little of its epoch is left. A plan saved from an
+ *   epoch on (`fromEpoch`) funds nothing before that epoch, and leaves an epoch
+ *   already funded as it is, paid under the plan before it; a plan without one
+ *   is in force at once (`renewsEpoch`, `upgradeOf`). A crash or a failed send
+ *   heals at the next tick, since a buyer has one subscription per epoch. A
+ *   renewal that fails raises an alert, once per epoch and refusal code.
  * - **Top-ups once per key.** A top-up sent with a key (`topUpOnce`) is sent
  *   at most once for that key: a repeat gets the first answer. One whose
  *   answer was lost, by an error after its transaction may have gone or a
@@ -58,7 +61,7 @@ import {
 } from '@origintrail-official/dkg-chain';
 import type { ResolvedMarketplaceConfig } from './config.js';
 import { Journal } from './journal.js';
-import { budgetsOf, planDigestOf, serviceToWire, valueOf, type FundingSource, type PlannedService, type StandingPlan } from './plan.js';
+import { budgetsOf, planDigestOf, planFunds, serviceToWire, valueOf, type FundingSource, type PlannedService, type StandingPlan } from './plan.js';
 import type { BuyerStore } from './store.js';
 
 /**
@@ -74,6 +77,23 @@ export const RENEWAL_MIN_SECONDS = 900;
 export function renewsEpochUnderWay(times: EpochTimes): boolean {
   const left = times.endsAt - times.now;
   return left >= Math.max(RENEWAL_MIN_SECONDS, (times.endsAt - times.startsAt) * RENEWAL_MIN_SHARE);
+}
+
+/**
+ * Whether the renewal job funds `epoch`, or adds to it, while the chain is at `times`: an epoch the plan funds, the
+ * one under way only while enough of it is left. The job, the plan's next renewal and its schedule all ask this.
+ */
+export function renewsEpoch(plan: StandingPlan, epoch: number, times: EpochTimes): boolean {
+  return planFunds(plan, epoch) && (epoch !== times.epoch || renewsEpochUnderWay(times));
+}
+
+/**
+ * What the renewal job adds to a funded subscription whose budgets are `budgets`: the plan's services it lacks, for a
+ * plan in force at once. A plan saved from an epoch on adds nothing: an epoch funded before keeps what it has.
+ */
+export function upgradeOf(plan: StandingPlan, budgets: readonly { serviceId: string }[]): PlannedService[] {
+  if (plan.fromEpoch !== undefined) return [];
+  return plan.services.filter((s) => !budgets.some((b) => b.serviceId.toLowerCase() === s.serviceId));
 }
 
 /** What a top-up sent with a key answers: its transaction, or none when the chain showed it went through but not by which. */
@@ -267,7 +287,7 @@ export class Buyer {
     const left = times.endsAt - times.now;
     const epochs = left <= this.config.prefundLeadSeconds ? [times.epoch, times.epoch + 1] : [times.epoch];
     for (const epoch of epochs) {
-      if (epoch > plan.renewUntilEpoch || (epoch === times.epoch && !renewsEpochUnderWay(times))) continue;
+      if (!renewsEpoch(plan, epoch, times)) continue;
       try {
         await this.renew(plan, epoch);
         this.renewals.set(epoch, { at: times.now, refusal: null });
@@ -305,9 +325,8 @@ export class Buyer {
       this.deps.log?.(`[marketplace] funded epoch ${epoch}: subscription ${funded.subscriptionId}, cost ${ethers.formatEther(funded.cost)} TRAC`);
       return;
     }
-    // An upgrade: the plan's services that the subscription lacks.
-    const stored = await this.chain.getBudgets(subscriptionId);
-    const missing = plan.services.filter((s) => !stored.some((b) => b.serviceId.toLowerCase() === s.serviceId));
+    // An upgrade: the plan's services that the subscription lacks, for a plan in force at once.
+    const missing = upgradeOf(plan, await this.chain.getBudgets(subscriptionId));
     if (missing.length === 0) return;
     const topUp = await this.topUp(subscriptionId, missing);
     this.deps.log?.(`[marketplace] added ${missing.length} service(s) to epoch ${epoch}, cost ${ethers.formatEther(topUp.cost)} TRAC`);
@@ -388,8 +407,10 @@ export class Buyer {
     const allowance = await this.chain.getServiceSubscriptionsWalletAllowance(this.buyerWallet);
     if (allowance >= value) return;
     const plan = await this.store.readPlan();
-    const planned = plan?.renew && plan.source.kind === 'wallet' && plan.renewUntilEpoch !== undefined && plan.renewUntilEpoch >= epoch
-      ? valueOf(plan.services) * BigInt(plan.renewUntilEpoch - epoch + 1)
+    // The epochs the plan funds from this one on: none before its first.
+    const first = Math.max(epoch, plan?.fromEpoch ?? epoch);
+    const planned = plan?.renew && plan.source.kind === 'wallet' && plan.renewUntilEpoch !== undefined && plan.renewUntilEpoch >= first
+      ? valueOf(plan.services) * BigInt(plan.renewUntilEpoch - first + 1)
       : 0n;
     await this.chain.approveServiceSubscriptionsWallet(planned > value ? planned : value, { from: this.buyerWallet });
   }

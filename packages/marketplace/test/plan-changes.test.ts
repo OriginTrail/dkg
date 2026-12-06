@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: Apache-2.0
+/**
+ * A plan change against MockChainAdapter: a plan saved from an epoch after the
+ * running one pays nothing now; one from the running epoch or before, and an
+ * addition for an epoch that is not the running one, are refused before
+ * anything is sent or written; an addition is a top-up of the running epoch,
+ * sent once per key and before the plan is written; a plan that cannot be
+ * written after it is refused, retryable, naming its transaction; and a
+ * request is read with its epochs against the running one.
+ */
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ethers } from 'ethers';
+import { MockChainAdapter, marketplaceChainOf, subscriptionIdOf, type EpochTimes, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
+import { Buyer, BuyerStore, PlanError, changePlan, parsePlanChange, refusalOf, type StandingPlanWire } from '../src/index.js';
+
+const SIGNER = new ethers.Wallet(`0x${'22'.repeat(32)}`);
+const TRAC = 10n ** 18n;
+const DAY = 86_400;
+const A = `0x${'0a'.repeat(32)}`;
+const B = `0x${'0b'.repeat(32)}`;
+const KEY = '7d1f0c64-2b9e-4f5a-9c3d-1e2f3a4b5c6d';
+const service = (serviceId: string, trac: bigint) => ({ serviceId, serviceClass: 'inference', value: String(trac * TRAC), maxPricePerUnit: '1000' });
+const plan = (extra: Partial<StandingPlanWire> = {}) => ({ services: [service(A, 10n), service(B, 5n)], source: { kind: 'wallet' }, renew: true, renewUntilEpoch: 20, ...extra });
+
+let dir: string;
+let mock: MockChainAdapter;
+let chain: MarketplaceChainAdapter;
+let buyer: Buyer;
+let times: EpochTimes;
+const budgetOf = async (serviceId: string) =>
+  (await chain.getBudgets(subscriptionIdOf(SIGNER.address, times.epoch))).find((b) => b.serviceId.toLowerCase() === serviceId)?.value ?? 0n;
+const stored = async () => JSON.parse(await readFile(join(dir, 'plan.json'), 'utf8').catch(() => 'null'));
+const refusal = (promise: Promise<unknown>) => promise.then(() => null, (err: unknown) => refusalOf(err));
+
+beforeEach(async () => {
+  dir = await mkdtemp(join(tmpdir(), 'marketplace-plan-changes-'));
+  mock = new MockChainAdapter('mock:31337', SIGNER.address);
+  chain = marketplaceChainOf(mock)!;
+  buyer = new Buyer({ chain, store: new BuyerStore(dir), config: { enabled: true, buyerWallet: SIGNER.address, prefundLeadSeconds: 7_200, tickSeconds: 300 } });
+  times = await chain.getEpochTimes();
+});
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await rm(dir, { recursive: true, force: true });
+});
+
+describe('parsePlanChange', () => {
+  it('reads the plan, its first epoch, the addition and the key, epochs against the running one', () => {
+    expect(parsePlanChange({ plan: plan(), fromEpoch: 'next', addNow: { epoch: 'current', services: [service(B, 1n)] }, idempotencyKey: KEY }, 7)).toMatchObject({
+      fromEpoch: 8, addNow: { epoch: 7, services: [{ serviceId: B, value: TRAC }] }, idempotencyKey: KEY, plan: { renew: true, renewUntilEpoch: 20 },
+    });
+    expect(parsePlanChange({ plan: plan(), fromEpoch: 9 }, 7)).toEqual(expect.not.objectContaining({ addNow: expect.anything() }));
+    expect(parsePlanChange({ plan: plan(), fromEpoch: '9' }, 7).fromEpoch).toBe(9);
+  });
+
+  it('refuses a body that is not a plan change, saying what is wrong', () => {
+    const bad: Array<[unknown, string]> = [
+      [[], 'the body must be a JSON object'],
+      [{ fromEpoch: 'next' }, 'plan must be'],
+      [{ plan: plan(), fromEpoch: 'later' }, 'fromEpoch must be next or an epoch number'],
+      [{ plan: plan(), fromEpoch: 0 }, 'fromEpoch must be'],
+      [{ plan: plan(), fromEpoch: 'next', addNow: [] }, 'addNow must be { epoch, services }'],
+      [{ plan: plan(), fromEpoch: 'next', addNow: { epoch: 'then', services: [service(B, 1n)] } }, 'addNow.epoch must be'],
+      [{ plan: plan(), fromEpoch: 'next', addNow: { epoch: 'current', services: [] } }, 'services must be a non-empty array'],
+      [{ plan: plan(), fromEpoch: 'next', idempotencyKey: 'has space' }, 'idempotencyKey must be'],
+      [{ plan: plan(), fromEpoch: 'next', idempotencyKey: 7 }, 'idempotencyKey must be'],
+      [{ plan: { ...plan(), renew: 'yes' }, fromEpoch: 'next' }, 'renew must be true or false'],
+    ];
+    for (const [body, message] of bad) {
+      expect(() => parsePlanChange(body, 7), JSON.stringify(body)).toThrow(PlanError);
+      expect(() => parsePlanChange(body, 7)).toThrow(message);
+    }
+  });
+});
+
+describe('changePlan', () => {
+  it('saves a plan from the next epoch, paying nothing now, and answers it with its schedule', async () => {
+    const sends = [vi.spyOn(chain, 'fundFromWallet'), vi.spyOn(chain, 'topUpFromWallet'), vi.spyOn(chain, 'approveServiceSubscriptionsWallet')];
+    const answer = await changePlan(buyer, { plan: plan(), fromEpoch: 'next' });
+    expect(answer).toMatchObject({
+      fromEpoch: times.epoch + 1,
+      plan: { fromEpoch: times.epoch + 1, renewUntilEpoch: 20, next: { epoch: times.epoch + 1 } },
+      schedule: { epoch: times.epoch, fromEpoch: times.epoch + 1, steps: [{ fromEpoch: times.epoch + 1, toEpoch: 20, state: 'scheduled' }, { fromEpoch: 21, state: 'none' }] },
+    });
+    expect(answer).not.toHaveProperty('addedNow');
+    expect((await stored()).fromEpoch).toBe(times.epoch + 1);
+    for (const send of sends) expect(send).not.toHaveBeenCalled();
+    // The job then pays nothing for the epoch under way.
+    await buyer.tick();
+    expect(await chain.subscriptionExists(subscriptionIdOf(SIGNER.address, times.epoch))).toBe(false);
+  });
+
+  it('refuses a first epoch at or before the running one, and an addition for another epoch, sending and writing nothing', async () => {
+    await buyer.fund({ epoch: times.epoch, source: { kind: 'wallet' }, services: [{ serviceId: A, serviceClass: 1, value: TRAC, maxPricePerUnit: 1000n }] });
+    const topUps = vi.spyOn(chain, 'topUpFromWallet');
+    expect(await refusal(changePlan(buyer, { plan: plan(), fromEpoch: 'current' }))).toEqual({ code: 'PlanStartsInRunningEpoch', args: [String(times.epoch)] });
+    expect(await refusal(changePlan(buyer, { plan: plan(), fromEpoch: 'next', addNow: { epoch: times.epoch + 1, services: [service(B, 1n)] } })))
+      .toEqual({ code: 'EpochStarted', args: [String(times.epoch + 1)] });
+    expect(topUps).not.toHaveBeenCalled();
+    expect(await stored()).toBeNull();
+  });
+
+  it('adds to the running epoch first when asked, once per key, then saves the plan', async () => {
+    await buyer.fund({ epoch: times.epoch, source: { kind: 'wallet' }, services: [{ serviceId: A, serviceClass: 1, value: TRAC, maxPricePerUnit: 1000n }] });
+    const topUps = vi.spyOn(chain, 'topUpFromWallet');
+    const request = { plan: plan(), fromEpoch: 'next', addNow: { epoch: times.epoch, services: [service(B, 2n)] }, idempotencyKey: KEY };
+    const first = await changePlan(buyer, request);
+    expect(first.addedNow).toEqual({ epoch: times.epoch, txHash: expect.stringMatching(/^0x[0-9a-f]+$/), cost: String(2n * TRAC), costTrac: '2.0' });
+    expect(await changePlan(buyer, request)).toMatchObject({ addedNow: first.addedNow });
+    expect(topUps).toHaveBeenCalledTimes(1);
+    expect(await budgetOf(B)).toBe(2n * TRAC);
+    expect((await stored()).fromEpoch).toBe(times.epoch + 1);
+    // Without a key, each request is a top-up of its own, as a top-up without a key is; its answer names its cost.
+    const { idempotencyKey: _key, ...unkeyed } = request;
+    expect((await changePlan(buyer, unkeyed)).addedNow).toMatchObject({ epoch: times.epoch, cost: String(2n * TRAC) });
+    expect(topUps).toHaveBeenCalledTimes(2);
+    expect(await budgetOf(B)).toBe(4n * TRAC);
+  });
+
+  it("names an account's cost of an addition with its discount", async () => {
+    const { accountId } = await mock.createPublishingConvictionAccount(120_000n * TRAC);
+    await chain.setServiceSpending(accountId, true);
+    await chain.addBuyer({ accountId, buyer: SIGNER.address, maxCostPerEpoch: 1_000n * TRAC, expiresAt: times.now + 90 * DAY, nonce: await chain.grantNonce(accountId) }, '0x', '0x');
+    await buyer.fund({ epoch: times.epoch, source: { kind: 'account', accountId }, services: [{ serviceId: A, serviceClass: 1, value: TRAC, maxPricePerUnit: 1000n }] });
+    const { cost } = await chain.previewCost(accountId, 2n * TRAC);
+    const answer = await changePlan(buyer, { plan: plan(), fromEpoch: 'next', addNow: { epoch: 'current', services: [service(B, 2n)] }, idempotencyKey: KEY });
+    expect(answer.addedNow).toMatchObject({ cost: String(cost) });
+    expect(cost).toBeLessThan(2n * TRAC);
+  });
+
+  it('refuses an addition to an epoch that has no subscription, as a top-up is refused, and writes nothing', async () => {
+    expect((await refusal(changePlan(buyer, { plan: plan(), fromEpoch: 'next', addNow: { epoch: 'current', services: [service(B, 1n)] } })))?.code)
+      .toBe('SubscriptionNotFound');
+    expect(await stored()).toBeNull();
+  });
+
+  it('refuses, retryable, a plan it cannot write, naming what was added, and a retry with the key pays nothing twice', async () => {
+    await buyer.fund({ epoch: times.epoch, source: { kind: 'wallet' }, services: [{ serviceId: A, serviceClass: 1, value: TRAC, maxPricePerUnit: 1000n }] });
+    const topUps = vi.spyOn(chain, 'topUpFromWallet');
+    const write = vi.spyOn(buyer.store, 'writePlan').mockRejectedValueOnce(new Error('ENOSPC: no space left on device'));
+    const request = { plan: plan(), fromEpoch: 'next', addNow: { epoch: 'current', services: [service(B, 2n)] }, idempotencyKey: KEY };
+    const failed = await refusal(changePlan(buyer, request));
+    expect(failed).toEqual({ code: 'PlanNotSaved', args: [String(times.epoch), expect.stringMatching(/^0x[0-9a-f]+$/)] });
+    expect(await stored()).toBeNull();
+    const retried = await changePlan(buyer, request);
+    expect(retried.addedNow?.txHash).toBe(failed!.args[1]);
+    expect(topUps).toHaveBeenCalledTimes(1);
+    expect(write).toHaveBeenCalledTimes(2);
+    expect((await stored()).fromEpoch).toBe(times.epoch + 1);
+    // Nothing added: the refusal names nothing.
+    write.mockRejectedValueOnce(new Error('EACCES'));
+    expect(await refusal(changePlan(buyer, { plan: plan(), fromEpoch: 'next' }))).toEqual({ code: 'PlanNotSaved', args: [] });
+  });
+
+  it('names no transaction where a repeat of the key found the addition on chain without it', async () => {
+    vi.spyOn(buyer, 'topUpOnce').mockResolvedValue({ txHash: null, blockNumber: null });
+    const request = { plan: plan(), fromEpoch: 'next', addNow: { epoch: 'current', services: [service(B, 2n)] }, idempotencyKey: KEY };
+    vi.spyOn(buyer.store, 'writePlan').mockRejectedValueOnce(new Error('EIO'));
+    expect(await refusal(changePlan(buyer, request))).toEqual({ code: 'PlanNotSaved', args: [String(times.epoch)] });
+    // Its cost: the services' value, while no subscription can be read for the epoch.
+    expect((await changePlan(buyer, request)).addedNow).toEqual({ epoch: times.epoch, txHash: null, cost: String(2n * TRAC), costTrac: '2.0' });
+  });
+});
