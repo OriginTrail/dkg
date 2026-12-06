@@ -267,6 +267,33 @@ describe('registered private SWM inventories that outgrow the flat head', () => 
     for (const n of [0, 4, 9, 10]) expect(reopened.readSwmAuthorInventoryRowV1(SCOPE_DIGEST, AUTHOR, row(n).kaUal)).toEqual(row(n));
   });
 
+  it('rebuilds from the signed flat rows when a staged page is no longer UTF-8', async () => {
+    const { home, store } = await createInventory();
+    const rows = Array.from({ length: 10 }, (_, n) => row(n));
+    await mergeRfc64SwmAuthorInventoryRowsV1(store, { scope: SCOPE, rows, issuedAt: ISSUED_AT, signer: { issuer: AUTHOR, signDigest: signer() } });
+    pageAboveCurrent(store);
+    const offline = async (): Promise<string> => { throw new Error('signer offline'); };
+    await expect(maintainLaneSwmInventoryV1(store, PRIVATE_LANE, upsert(row(10), { signDigest: offline }))).rejects.toThrow();
+    expect(store.pagedInventory!.state(SCOPE_DIGEST, AUTHOR)).toBe('converting');
+    store.close();
+
+    // One staged leaf's bytes are damaged on disk, so they no longer decode at all.
+    const database = new DatabaseSync(resolveRfc64InventoryDatabasePathV1(home));
+    try {
+      const damaged = database.prepare(`UPDATE rfc64_swm_paged_nodes SET body=x'ff' WHERE namespace=?
+        AND id=(SELECT id FROM rfc64_swm_paged_nodes WHERE namespace=? AND length(id)=64 ORDER BY id LIMIT 1)`).run(SCOPE_DIGEST, SCOPE_DIGEST);
+      expect(Number(damaged.changes)).toBe(1);
+    } finally { database.close(); }
+
+    const reopened = await reopen(home);
+    const applied = countApplies();
+    expect(await maintainLaneSwmInventoryV1(reopened, PRIVATE_LANE, upsert(row(10)))).toMatchObject({ status: 'applied' });
+    // The staged pages were dropped and every flat row staged again, then the share was written.
+    expect(applied()).toBe(rows.length + 1);
+    expect(reopened.pagedInventory!.state(SCOPE_DIGEST, AUTHOR)).toBe('active');
+    for (const n of [...rows.keys(), 10]) expect(reopened.readSwmAuthorInventoryRowV1(SCOPE_DIGEST, AUTHOR, row(n).kaUal)).toEqual(row(n));
+  });
+
   it('keeps a signer outage retryable before and after the conversion, and changes nothing', async () => {
     const { store } = await createInventory();
     for (const n of [0, 1, 2, 3, 4]) await maintainLaneSwmInventoryV1(store, PRIVATE_LANE, upsert(row(n)));
@@ -302,6 +329,74 @@ describe('registered private SWM inventories that outgrow the flat head', () => 
     expect(store.readSwmAuthorInventoryHeadDigestV1(SCOPE_DIGEST, AUTHOR)).toBe(result.headObjectDigest);
     expect(store.readSwmAuthorInventoryRowV1(SCOPE_DIGEST, AUTHOR, row(3).kaUal)).toEqual(row(3));
     expect(await maintainLaneSwmInventoryV1(store, PRIVATE_LANE, upsert(row(3)))).toMatchObject({ status: 'existing' });
+  });
+
+  it('keeps the flat inventory authoritative when activation fails after the paged head is saved', async () => {
+    const { home, store } = await createInventory();
+    const rows = Array.from({ length: 10 }, (_, n) => row(n));
+    await mergeRfc64SwmAuthorInventoryRowsV1(store, { scope: SCOPE, rows, issuedAt: ISSUED_AT, signer: { issuer: AUTHOR, signDigest: signer() } });
+    const flat = store.readSwmAuthorInventorySnapshotV1(SCOPE_DIGEST, AUTHOR)!;
+    pageAboveCurrent(store);
+
+    // Activation saves the signed paged head, then drops the checkpoint and the flat copy: it fails in between.
+    const prepare = DatabaseSync.prototype.prepare;
+    let headSaved = false;
+    let injected = 0;
+    vi.spyOn(DatabaseSync.prototype, 'prepare').mockImplementation(function (this: DatabaseSync, sql: string) {
+      if (sql.startsWith('INSERT INTO rfc64_swm_paged_heads')) headSaved = true;
+      else if (headSaved && sql.startsWith('DELETE FROM rfc64_swm_paged_migrations')) {
+        injected += 1;
+        throw new Error('injected crash');
+      }
+      return prepare.call(this, sql);
+    });
+    const failure = await maintainLaneSwmInventoryV1(store, PRIVATE_LANE, upsert(row(10))).catch((error: unknown) => error);
+    expect(injected).toBe(1);
+    expect(isInventoryPersistenceFailure(failure)).toBe(true);
+    vi.mocked(DatabaseSync.prototype.prepare).mockRestore();
+    store.close();
+    // The activation rolled back whole: no paged head, and the flat head still rules.
+    expect(countRows(home, 'SELECT COUNT(*) AS n FROM rfc64_swm_paged_heads')).toBe(0);
+    expect(countRows(home, 'SELECT COUNT(*) AS n FROM rfc64_swm_author_inventory_heads_v1 WHERE signed_head_envelope IS NOT NULL')).toBe(1);
+
+    const restarted = await reopen(home);
+    expect(restarted.pagedInventory!.state(SCOPE_DIGEST, AUTHOR)).toBe('converting');
+    const kept = restarted.readSwmAuthorInventorySnapshotV1(SCOPE_DIGEST, AUTHOR)!;
+    expect(kept.head.objectDigest).toBe(flat.head.objectDigest);
+    expect(kept.rows).toEqual(flat.rows);
+    expect(restarted.readSwmAuthorInventoryRowV1(SCOPE_DIGEST, AUTHOR, row(10).kaUal)).toBeNull();
+
+    // The retry activates the staged pages without staging them again, then writes the share.
+    const signDigest = signer();
+    const applied = countApplies();
+    expect(await maintainLaneSwmInventoryV1(restarted, PRIVATE_LANE, upsert(row(10), { signDigest }))).toMatchObject({ status: 'applied' });
+    expect(applied()).toBe(1);
+    expect(signDigest).toHaveBeenCalledTimes(2);
+    expect(restarted.pagedInventory!.state(SCOPE_DIGEST, AUTHOR)).toBe('active');
+    for (const n of [...rows.keys(), 10]) expect(restarted.readSwmAuthorInventoryRowV1(SCOPE_DIGEST, AUTHOR, row(n).kaUal)).toEqual(row(n));
+    restarted.close();
+    expectOnePagedAuthority(home);
+  });
+
+  it.each(['lost-commit-ack', 'commit-refused'] as const)('settles an unknown COMMIT of the activation from the stored head: %s', async (fault) => {
+    const { home, store } = await createInventory();
+    const rows = Array.from({ length: 10 }, (_, n) => row(n));
+    await mergeRfc64SwmAuthorInventoryRowsV1(store, { scope: SCOPE, rows, issuedAt: ISSUED_AT, signer: { issuer: AUTHOR, signDigest: signer() } });
+    pageAboveCurrent(store);
+    const fired = armCommitFault(fault, 'INSERT INTO rfc64_swm_paged_heads');
+    const signDigest = signer();
+    const applied = countApplies();
+    const result = await maintainLaneSwmInventoryV1(store, PRIVATE_LANE, upsert(row(10), { signDigest }));
+    expect(fired()).toBe(true);
+    expect(result.status).toBe('applied');
+    // Staged once and signed once: the retry of a refused COMMIT reuses the signed head.
+    expect(applied()).toBe(rows.length + 1);
+    expect(signDigest).toHaveBeenCalledTimes(2);
+    expect(store.pagedInventory!.state(SCOPE_DIGEST, AUTHOR)).toBe('active');
+    expect(store.readSwmAuthorInventoryHeadDigestV1(SCOPE_DIGEST, AUTHOR)).toBe(result.headObjectDigest);
+    for (const n of [...rows.keys(), 10]) expect(store.readSwmAuthorInventoryRowV1(SCOPE_DIGEST, AUTHOR, row(n).kaUal)).toEqual(row(n));
+    store.close();
+    expectOnePagedAuthority(home);
   });
 
   it('re-plans on the reopened store when the connection is replaced while signing', async () => {
@@ -516,14 +611,24 @@ function countApplies(): () => number {
   return () => count;
 }
 
-/** The next write transaction's COMMIT fails: after it committed, or instead of committing. */
-function armCommitFault(fault: 'lost-commit-ack' | 'commit-refused'): () => boolean {
+/** The next write transaction's COMMIT fails: after it committed, or instead of committing.
+ * With `after`, the first COMMIT once a write transaction has prepared a statement starting with it.
+ */
+function armCommitFault(fault: 'lost-commit-ack' | 'commit-refused', after?: string): () => boolean {
   const exec = DatabaseSync.prototype.exec;
   let armed = true;
   let writeStarted = false;
+  let seen = after === undefined;
+  if (after !== undefined) {
+    const prepare = DatabaseSync.prototype.prepare;
+    vi.spyOn(DatabaseSync.prototype, 'prepare').mockImplementation(function (this: DatabaseSync, sql: string) {
+      if (writeStarted && sql.startsWith(after)) seen = true;
+      return prepare.call(this, sql);
+    });
+  }
   vi.spyOn(DatabaseSync.prototype, 'exec').mockImplementation(function (this: DatabaseSync, sql: string) {
     const statement = sql.trim().toUpperCase();
-    if (armed && writeStarted && statement === 'COMMIT') {
+    if (armed && writeStarted && seen && statement === 'COMMIT') {
       armed = false;
       if (fault === 'commit-refused') throw new Error('injected refused SQLite commit');
       exec.call(this, sql);
@@ -543,6 +648,13 @@ function thrown(operation: () => unknown): unknown {
     return error;
   }
   throw new Error('expected the operation to throw');
+}
+
+/** Exactly one authority for the scope: the paged head, with no flat head or checkpoint left. */
+function expectOnePagedAuthority(home: string): void {
+  expect(countRows(home, 'SELECT COUNT(*) AS n FROM rfc64_swm_paged_heads')).toBe(1);
+  expect(countRows(home, 'SELECT COUNT(*) AS n FROM rfc64_swm_author_inventory_heads_v1 WHERE signed_head_envelope IS NOT NULL')).toBe(0);
+  expect(countRows(home, 'SELECT COUNT(*) AS n FROM rfc64_swm_paged_migrations')).toBe(0);
 }
 
 function countRows(home: string, sql: string): number {

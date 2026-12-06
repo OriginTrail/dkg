@@ -15,7 +15,7 @@ import type {
   PagedCatalogEvidence, PagedInventoryStateV1, PagedSwmInventoryCapabilityV1, PagedSwmInventoryRemovalResultV1,
   PagedSwmInventoryUpsertResultV1, SwmAuthorInventoryErrorFactoryV1, SwmAuthorInventoryMutationV1,
 } from './swm-author-inventory-contracts.js';
-import { PagedInventoryIndex, PagedInventoryIntegrityError, type PagedInventoryRoot } from './paged-inventory.js';
+import { PagedInventoryIndex, PagedInventoryIntegrityError, parsePagedInventoryRoot, type PagedInventoryRoot } from './paged-inventory.js';
 import { pagedInventoryNamespace, signPagedInventoryHead, verifyPagedInventoryHead, type SignedPagedInventoryHead } from './paged-inventory-head.js';
 
 type Root = PagedInventoryRoot | null;
@@ -38,6 +38,8 @@ export interface PagedAuthorityHost {
   prepare(sql: string): StatementSync;
   statement<T>(operation: () => T): T;
   read<T>(body: () => T): T;
+  /** Whether a `write` body is running, inside the store's open write transaction. */
+  inWriteTransaction(): boolean;
   /** With `indeterminate`, an unknown COMMIT is resolved after the store reopens, and `body` runs once more if it did not commit. */
   write<T>(label: string, body: () => T, indeterminate?: Readonly<{
     resolve: () => 'committed' | 'not-committed'; committed: () => T;
@@ -63,13 +65,10 @@ function sameRow(a: SwmAuthorInventoryRowV1, b: SwmAuthorInventoryRowV1): boolea
 function sameRoot(a: Root, b: Root): boolean {
   return a === null ? b === null : b !== null && a.id === b.id && a.digest === b.digest && a.count === b.count;
 }
+/** A conversion checkpoint's root: JSON `null` or a page reference. */
 function parseRoot(text: unknown): Root {
   const root: unknown = JSON.parse(String(text));
-  if (root === null) return null;
-  const { id, digest, count } = root as Record<string, unknown>;
-  if (typeof id !== 'string' || typeof digest !== 'string' || typeof count !== 'number'
-    || Object.keys(root as object).length !== 3) throw new Error('invalid stored root');
-  return { id, digest, count };
+  return root === null ? null : parsePagedInventoryRoot(root);
 }
 
 /**
@@ -128,6 +127,7 @@ export class PagedInventoryAuthority implements PagedSwmInventoryCapabilityV1 {
     const store = this.store(namespace);
     return store.index ??= new PagedInventoryIndex(store.db, namespace, {
       prepare: sql => this.host.prepare(sql), statement: operation => this.host.statement(operation),
+      inTransaction: () => this.host.inWriteTransaction(),
     });
   }
 

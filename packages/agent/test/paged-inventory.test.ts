@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   canonicalizeSwmAuthorInventoryRowsBytesV1,
   snapshotSwmAuthorInventoryRowV1,
@@ -167,15 +167,22 @@ describe('private incremental SWM inventory', () => {
       }
     } finally { f.db.close(); }
   });
-  it('requires an actual open SQLite transaction on older supported Node without the autocommit getter', () => {
+  it('asks its executor whether the write transaction is open, and runs no SQL to find out', () => {
     const f = fixture();
     try {
-      const legacyApi = { prepare: f.db.prepare.bind(f.db), exec: f.db.exec.bind(f.db) } as DatabaseSync;
-      const index = new PagedInventoryIndex(legacyApi, namespace);
+      let open = false;
+      const index = new PagedInventoryIndex(f.db, namespace, {
+        prepare: sql => f.db.prepare(sql), statement: operation => operation(), inTransaction: () => open,
+      });
       const patch = index.plan(null, {kind:'upsert',row:row(5)});
-      expect(()=>index.apply(patch)).toThrow(/transaction/);
+      // An open SQLite transaction is not enough: the store that opened it has to say so.
       f.db.exec('BEGIN IMMEDIATE');
+      expect(()=>index.apply(patch)).toThrow(/transaction/);
+      open = true;
+      const exec = vi.spyOn(f.db, 'exec');
       index.apply(patch);
+      expect(exec).not.toHaveBeenCalled();
+      exec.mockRestore();
       f.db.exec('COMMIT');
       expect(f.index.get(patch.after,row(5).kaUal)).toEqual(row(5));
     } finally { f.db.close(); }
