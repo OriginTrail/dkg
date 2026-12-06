@@ -11,7 +11,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AccessKeys, BUYER_LEDGER_FILE, KEY_SETTINGS_FILE, KeySettings, type KeptReceipt, type OpenReceipt } from '../src/index.js';
+import { AccessKeys, BUYER_LEDGER_FILE, Journal, KEY_SETTINGS_FILE, KeySettings, type KeptReceipt, type OpenReceipt } from '../src/index.js';
 
 const SUBSCRIPTION = `0x${'0a'.repeat(32)}`;
 const AGENT = { id: 'hermes', name: 'Hermes' };
@@ -108,6 +108,32 @@ describe('a key made for an agent, renewing with the plan', () => {
     const reserved = async (epoch?: number) => Object.fromEntries((await keys.list(epoch)).map((k) => [k.keyId, k.reserved]));
     expect(await reserved(4)).toEqual({ [renewing.keyId]: '100', [lifetime.keyId]: '100' });
     expect(await reserved()).toEqual({ [renewing.keyId]: '200', [lifetime.keyId]: '100' });
+  });
+
+  it('counts a call whose accepted record is being written at its reservation alone, so a call that fits is let in meanwhile', async () => {
+    const keys = new AccessKeys(dir);
+    const { key } = await keys.make(scopes(100n, { renewsWithPlan: true }), 1);
+    // A call of epoch 3 reserves its most, 60, and is sent.
+    expect(await keys.reserve(key.keyId, 60n, 3)).toBe(true);
+    const { problem: _unanswered, ...call } = unanswered(key.keyId, 60n, 3);
+    await keys.ledger.recordSent({ ...call, state: 'open', problem: 'sent' });
+    // Its receipt, worth 50, is accepted, and the record's write waits.
+    let write!: () => void;
+    const writable = new Promise<void>((resolve) => { write = resolve; });
+    const append = Journal.prototype.append;
+    vi.spyOn(Journal.prototype, 'append').mockImplementationOnce(async function (this: Journal<unknown>, entry: unknown) {
+      await writable;
+      return append.call(this, entry);
+    });
+    const receipt = { requestDigest: SUBSCRIPTION, resultCommitment: SUBSCRIPTION, units: '50', valueWei: '50', completedAt: 2 };
+    const accepting = keys.ledger.recordAccepted({ ...call, state: 'held', receipt, receiptSignature: '0x' }, 5);
+    // Meanwhile a call of 40 fits: the first counts at the 60 it reserves until its record is on disk, not at 50 more.
+    expect(await keys.reserve(key.keyId, 40n, 3)).toBe(true);
+    write();
+    await accepting;
+    // On disk: the first counts at its receipt, and the second's 40 is reserved.
+    expect((await keys.list(3))[0]).toMatchObject({ spent: '50', reserved: '40' });
+    expect(await keys.reserve(key.keyId, 11n, 3)).toBe(false);
   });
 
   it('changes whether it renews by itself, and finds no key it does not hold', async () => {
