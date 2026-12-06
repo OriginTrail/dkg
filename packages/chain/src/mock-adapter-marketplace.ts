@@ -452,6 +452,7 @@ export abstract class MockMarketplaceMethods implements MarketplaceChain {
     const batch: ReceiptBatch = {
       ...tx,
       gasUsed: BigInt(60_000 + 15_000 * itemCount),
+      gasPrice: 10n ** 9n,
       seller,
       batchDigest: receiptsDigest(digests),
       itemCount,
@@ -512,6 +513,11 @@ export abstract class MockMarketplaceMethods implements MarketplaceChain {
         : (pool * lambda * n.weightedValue) / (BPS * t.totalWeighted);
     }
     return gross;
+  }
+
+  /** Every node's operator fee, every epoch: 10%. */
+  async getOperatorFeeBps(_identityId: bigint, _epoch: number): Promise<number> {
+    return 1_000;
   }
 
   // ------------------------------------------------ QueryInferenceStorage

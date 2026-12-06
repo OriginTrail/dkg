@@ -132,7 +132,7 @@ function landedOf(g: ethers.Result): ReceiptsLanded {
 /** The batch a successful receipt of `QueryInferenceSettlement` records; `null` when it logged none. */
 function landedBatchOf(receipt: ethers.TransactionReceipt): ReceiptBatch | null {
   const batch = decodeReceiptBatch(receipt.logs, receipt.to ?? '');
-  return batch ? { ...txResultOf(receipt), gasUsed: receipt.gasUsed, ...batch } : null;
+  return batch ? { ...txResultOf(receipt), gasUsed: receipt.gasUsed, gasPrice: receipt.gasPrice, ...batch } : null;
 }
 
 function budgetArgs(budgets: readonly ServiceBudget[]): ServiceBudget[] {
@@ -626,6 +626,17 @@ export class MarketplaceMethods extends EVMChainAdapterBase {
     await this.init();
     const qs = await this.resolveContract('QueryInferenceSettlement');
     return BigInt(await this.readContract(qs, 'queryInferenceSettlement.queryInferenceGross', 'queryInferenceGross', epoch, identityId));
+  }
+
+  async getOperatorFeeBps(identityId: bigint, epoch: number): Promise<number> {
+    await this.init();
+    const [profiles, chronos, parameters] = await Promise.all(['ProfileStorage', 'Chronos', 'ParametersStorage'].map((name) => this.resolveContract(name)));
+    const lastSecond = BigInt(await this.readContract(chronos!, 'chronos.timestampForEpoch', 'timestampForEpoch', epoch + 1)) - 1n;
+    const [fee, max] = await Promise.all([
+      this.readContract(profiles!, 'profileStorage.getOperatorFeePercentageByTimestampReverse', 'getOperatorFeePercentageByTimestampReverse', identityId, lastSecond),
+      this.readContract(parameters!, 'parametersStorage.maxOperatorFee', 'maxOperatorFee'),
+    ]);
+    return BigInt(max) === 0n ? 0 : Number((BigInt(fee) * 10_000n) / BigInt(max));
   }
 
   // ------------------------------------------------ QueryInferenceStorage

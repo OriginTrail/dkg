@@ -243,6 +243,8 @@ export type ReceiptBatchOutcome = { landed: ReceiptBatch } | { reverted: true } 
 /** A batch that landed: its `ReceiptBatchAccepted` event and its groups. */
 export interface ReceiptBatch extends TxResult {
   gasUsed: bigint;
+  /** The price each unit of its gas was paid at (the receipt's effective gas price), where the receipt says. */
+  gasPrice?: bigint;
   seller: bigint;
   /** `receiptsDigest` of all its receipt digests, in order. */
   batchDigest: string;
@@ -387,6 +389,11 @@ export interface MarketplaceChain {
   stakeFactor(identityId: bigint): Promise<bigint>;
   epochPool(epoch: number): Promise<bigint>;
   queryInferenceGross(epoch: number, identityId: bigint): Promise<bigint>;
+  /**
+   * A node's operator fee for `epoch`, in basis points: the fee in force at the epoch's last second, over
+   * `ParametersStorage.maxOperatorFee`, as a claim takes it from the node's reward (`StakingV10`).
+   */
+  getOperatorFeeBps(identityId: bigint, epoch: number): Promise<number>;
   // QueryInferenceStorage.
   batchState(): Promise<BatchState>;
   nonceWord(subscriptionId: string, identityId: bigint, word: bigint): Promise<bigint>;

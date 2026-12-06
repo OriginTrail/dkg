@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/**
+ * How the seller is paid (`GET /api/marketplace/seller/earnings`), as the
+ * chain computes it (OT-RFC-27). Buyers pay the epoch's pool, not this node.
+ * Once the epoch ends, the pool is shared between the nodes that sold:
+ *
+ *   gross = pool × (1 − λ) × R / ΣR + pool × λ × QIS / ΣQIS
+ *
+ * R is what a node landed and counted, at each subscription's discount; QIS is
+ * that value at the node's stake factor; λ is what the epoch took when its
+ * first value counted (`QueryInferenceSettlement.queryInferenceGross`). With no
+ * value at a stake factor on the network, the second part takes R's share.
+ * The chain pays a node nothing for an epoch in which it has no proof score,
+ * and takes the operator fee in force at the epoch's last second from what it
+ * pays (`StakingV10`); the delegators share the rest. That fee applies to the
+ * node's whole reward, this pool's and publishing's, so this pool's part of
+ * the split can differ from the chain's by a floor.
+ *
+ * This epoch's figures are an estimate until it ends:
+ *   - served, landed and counted are the seller's ledger's, at face value:
+ *     every receipt it answered, those landed, and what of them counted;
+ *   - the share and the reward are the chain's;
+ *   - the costs are what selling cost this epoch: the landed batches'
+ *     execution gas (gasUsed at the receipt's gas price; a chain's L1 data
+ *     fee, as an OP-stack chain charges, is on top and not counted), and the
+ *     TRAC the offers' extensions paid.
+ * Each ended epoch the ledger knows, newest first, gives its pool, what this
+ * node landed, its share, the reward the chain pays for it (none without a
+ * proof score), the operator fee and the landing gas. Those before the last
+ * ended epoch never change, so each is kept once read.
+ */
+import type { MarketplaceChainAdapter, NodeEpoch } from '@origintrail-official/dkg-chain';
+import type { BatchRecord } from './ledger.js';
+import type { Seller } from './seller.js';
+import { amount } from './views.js';
+
+/** How many ended epochs the earnings list, newest first: as many as Operate lists. */
+export const EARNINGS_ENDED_EPOCHS = 6;
+
+const BPS = 10_000n;
+
+/** This node's share of an epoch's pool, as the chain blends it. */
+export interface EarningsShare {
+  /** λ in basis points: the epoch takes it when its first value counts, and keeps it. */
+  lambdaBps: number;
+  /** R: what this node landed and counted, at each subscription's discount; ΣR, every node's. */
+  counted: string;
+  countedTrac: string;
+  networkCounted: string;
+  networkCountedTrac: string;
+  /** QIS: R at this node's stake factor; ΣQIS, every node's. */
+  weighted: string;
+  weightedTrac: string;
+  networkWeighted: string;
+  networkWeightedTrac: string;
+  byValueBps: number;
+  byWeightedBps: number;
+  blendedBps: number;
+}
+
+/** One ended epoch: its pool, what this node landed, its share, the reward the chain pays and its fee, and the landing gas. */
+export interface EarningsEpoch {
+  epoch: number;
+  pool: string;
+  poolTrac: string;
+  landed: string;
+  landedTrac: string;
+  /** The gross against the pool. */
+  shareBps: number;
+  /** What the chain pays this node for the epoch: its gross, or nothing without a proof score. */
+  reward: string;
+  rewardTrac: string;
+  operatorFee: string;
+  operatorFeeTrac: string;
+  /** The landed batches' execution gas, in ETH wei. */
+  gas: string;
+  gasEther: string;
+  /** Whether the node had a proof score in the epoch: without one, the chain paid it nothing. */
+  proved: boolean;
+}
+
+/** `GET /seller/earnings`. */
+export interface Earnings {
+  epoch: number;
+  endsAt: number;
+  served: { calls: number; value: string; valueTrac: string };
+  landed: { receipts: number; value: string; valueTrac: string };
+  counted: { value: string; valueTrac: string };
+  /** The epoch's pool: the chain's once a node's value counts in it, and until then what buyers funded it with. */
+  pool: { value: string; valueTrac: string };
+  share: EarningsShare;
+  /** The chain's gross for this node, as if the epoch ended now. */
+  reward: { value: string; valueTrac: string };
+  /** Whether this node has a proof score in the epoch so far: without one by its end, the chain pays it nothing. */
+  proved: boolean;
+  operatorFeeBps: number;
+  operator: { value: string; valueTrac: string };
+  delegators: { value: string; valueTrac: string };
+  /** Receipts served this epoch that have not landed. */
+  waiting: { receipts: number; value: string; valueTrac: string };
+  ended: EarningsEpoch[];
+  costs: {
+    /** `unpriced`: landed batches whose receipts said no gas price, as those of earlier releases: their gas is not in `gas`. */
+    landing: { batches: number; gas: string; gasEther: string; unpriced: number };
+    offers: { extended: number; trac: string; tracTrac: string };
+  };
+}
+
+/** What the chain says of a node's epoch: its record, the epoch's totals, the pool, its gross, proof and fee. */
+async function chainEpoch(chain: MarketplaceChainAdapter, identityId: bigint, epoch: number) {
+  const known = identityId > 0n;
+  const none: NodeEpoch = { servedValue: 0n, weightedValue: 0n };
+  const [node, totals, pool, gross, score, feeBps] = await Promise.all([
+    known ? chain.getNodeEpoch(identityId, epoch) : none,
+    chain.getEpochTotals(epoch),
+    chain.epochPool(epoch),
+    known ? chain.queryInferenceGross(epoch, identityId) : 0n,
+    known ? chain.getNodeEpochScore(epoch, identityId) : 0n,
+    known ? chain.getOperatorFeeBps(identityId, epoch) : 0,
+  ]);
+  return { node, totals, pool, gross, proved: score > 0n, feeBps };
+}
+
+const isWei = (value: string | undefined): boolean => value !== undefined && /^\d+$/.test(value);
+
+/** The landed batches' execution gas: what those with a gas price cost, and how many have none. */
+function landingGas(batches: readonly BatchRecord[]): { batches: number; gas: bigint; unpriced: number } {
+  const landed = batches.filter((b) => b.state === 'landed');
+  // A summary's batches are read back as written: one whose gas is not a whole number counts as unpriced.
+  const priced = landed.filter((b) => isWei(b.gasUsed) && isWei(b.gasPrice));
+  const gas = priced.reduce((sum, b) => sum + BigInt(b.gasUsed!) * BigInt(b.gasPrice!), 0n);
+  return { batches: landed.length, gas, unpriced: landed.length - priced.length };
+}
+
+const bpsOf = (part: bigint, whole: bigint): number => (whole > 0n ? Number((part * BPS) / whole) : 0);
+
+/** The share the chain blends: R against ΣR, QIS against ΣQIS (R's share when no node has any), by the epoch's λ. */
+function shareOf(node: NodeEpoch, totals: { totalServed: bigint; totalWeighted: bigint; lambdaBps: number }): EarningsShare {
+  const lambda = BigInt(totals.lambdaBps);
+  const byValueBps = bpsOf(node.servedValue, totals.totalServed);
+  const weighted = totals.totalWeighted > 0n;
+  const byWeightedBps = weighted ? bpsOf(node.weightedValue, totals.totalWeighted) : byValueBps;
+  // Each part in basis points, scaled once more by BPS, so the blend floors once.
+  const part = (weight: bigint, value: bigint, total: bigint) => (total > 0n ? (weight * value * BPS) / total : 0n);
+  const byValue = part(BPS - lambda, node.servedValue, totals.totalServed);
+  const byWeighted = weighted ? part(lambda, node.weightedValue, totals.totalWeighted) : part(lambda, node.servedValue, totals.totalServed);
+  return {
+    lambdaBps: totals.lambdaBps,
+    ...amount('counted', node.servedValue),
+    ...amount('networkCounted', totals.totalServed),
+    ...amount('weighted', node.weightedValue),
+    ...amount('networkWeighted', totals.totalWeighted),
+    byValueBps,
+    byWeightedBps,
+    blendedBps: Number((byValue + byWeighted) / BPS),
+  };
+}
+
+/** The ended epochs read once they can no longer change, by seller. */
+const settledEpochs = new WeakMap<Seller, Map<number, EarningsEpoch>>();
+
+/** One ended epoch, as the chain pays it and the ledger landed it. */
+async function endedEpoch(seller: Seller, identityId: bigint, epoch: number): Promise<EarningsEpoch> {
+  const { pool, gross, proved, feeBps } = await chainEpoch(seller.chain, identityId, epoch);
+  const { summary, batches } = seller.ledger.epochReport(epoch);
+  const reward = proved ? gross : 0n;
+  return {
+    epoch,
+    ...amount('pool', pool),
+    ...amount('landed', BigInt(summary.landedValue)),
+    shareBps: bpsOf(gross, pool),
+    ...amount('reward', reward),
+    ...amount('operatorFee', (reward * BigInt(feeBps)) / BPS),
+    ...amount('gas', landingGas(batches).gas, 'Ether'),
+    proved,
+  };
+}
+
+/** How the seller is paid: this epoch as an estimate, the ended epochs the ledger knows, and this epoch's costs. */
+export async function earningsView(seller: Seller): Promise<Earnings> {
+  const chain = seller.chain;
+  const [times, identityId] = await Promise.all([chain.getEpochTimes(), chain.getIdentityId()]);
+  const epoch = times.epoch;
+  const live = await chainEpoch(chain, identityId, epoch);
+  const { summary, batches } = seller.ledger.epochReport(epoch);
+  const unpaid = [...seller.ledger.inState('refused', epoch), ...seller.ledger.inState('missed', epoch)]
+    .reduce((sum, c) => sum + BigInt(c.receipt.valueWei), 0n);
+  const pool = live.pool > 0n ? live.pool : await chain.fundingIn(epoch).then((f) => f.wallet + f.account);
+  const operator = (live.gross * BigInt(live.feeBps)) / BPS;
+  const landing = landingGas(batches);
+  const offers = (await seller.offers?.extensionsIn(epoch)) ?? { extended: 0, trac: 0n };
+
+  let settled = settledEpochs.get(seller);
+  if (!settled) settledEpochs.set(seller, (settled = new Map()));
+  const ended: EarningsEpoch[] = [];
+  for (const e of seller.ledger.epochs().filter((x) => x < epoch).slice(-EARNINGS_ENDED_EPOCHS).reverse()) {
+    // A batch of the last ended epoch can still resolve after it ended: that epoch is read again each time.
+    const row = settled.get(e) ?? await endedEpoch(seller, identityId, e);
+    if (e < epoch - 1) settled.set(e, row);
+    ended.push(row);
+  }
+
+  return {
+    epoch,
+    endsAt: times.endsAt,
+    served: { calls: Object.values(summary.counts).reduce((n, c) => n + c, 0), ...amount('value', BigInt(summary.heldValue) + BigInt(summary.landedValue) + unpaid) },
+    landed: { receipts: summary.counts.landed, ...amount('value', BigInt(summary.landedValue)) },
+    counted: amount('value', BigInt(summary.counted)),
+    pool: amount('value', pool),
+    share: shareOf(live.node, live.totals),
+    reward: amount('value', live.gross),
+    proved: live.proved,
+    operatorFeeBps: live.feeBps,
+    operator: amount('value', operator),
+    delegators: amount('value', live.gross - operator),
+    waiting: { receipts: summary.counts.served + summary.counts.sent, ...amount('value', BigInt(summary.heldValue)) },
+    ended,
+    costs: {
+      landing: { batches: landing.batches, ...amount('gas', landing.gas, 'Ether'), unpriced: landing.unpriced },
+      offers: { extended: offers.extended, ...amount('trac', offers.trac) },
+    },
+  };
+}

@@ -22,6 +22,7 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { ethers } from 'ethers';
+import { handleSellerEarnings } from './marketplace-earnings.js';
 import {
   MarketplaceRefusal,
   PlanError,
@@ -305,6 +306,8 @@ async function answer(buyer: Buyer, method: string, route: string, ctx: RequestC
 
 export async function handleMarketplaceRoutes(ctx: RequestContext): Promise<void> {
   const { req, res, path } = ctx;
+  // The seller's earnings show money: the node admin's alone, while selling runs (marketplace-earnings.ts).
+  if (req.method === 'GET' && path === `${PREFIX}/seller/earnings`) return handleSellerEarnings(ctx);
   if (path !== PREFIX && !path.startsWith(`${PREFIX}/`)) return;
   // The gateway checks its own callers, before anything else.
   if (isMarketplaceGatewayRoute(req.method, path)) return handleMarketplaceGatewayRoutes(ctx);

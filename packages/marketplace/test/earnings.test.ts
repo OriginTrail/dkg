@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: Apache-2.0
+/**
+ * The seller's earnings (earnings.ts) against MockChainAdapter's marketplace,
+ * on a clock the tests set: this epoch as an estimate (served, landed and
+ * counted from the ledger; the pool, the share and the reward from the chain;
+ * the operator fee's split; what waits to land; the landing gas), the pool
+ * buyers funded until a value counts, the ended epochs newest first with
+ * nothing paid without a proof score, those that can no longer change read
+ * once, the share as the chain blends it, the landing gas of batches without
+ * a gas price counted apart, and a node without an identity.
+ */
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ethers } from 'ethers';
+import {
+  MockChainAdapter,
+  SERVICE_CLASS_INFERENCE,
+  marketplaceChainOf,
+  signServiceRequest,
+  type EpochTimes,
+  type MarketplaceChainAdapter,
+  type MarketplaceDomain,
+  type ServiceRequest,
+} from '@origintrail-official/dkg-chain';
+import { EARNINGS_ENDED_EPOCHS, Seller, earningsView, landNowView, requestToWire, serviceIdOf, type Connector } from '../src/index.js';
+
+const SELLER = new ethers.Wallet(`0x${'22'.repeat(32)}`);
+const SESSION = new ethers.Wallet(`0x${'33'.repeat(32)}`);
+const BUYER = ethers.getAddress(`0x${'b1'.repeat(20)}`);
+const MODEL = 'urn:test:model:earnings';
+const A = serviceIdOf(MODEL);
+const PRICE = 10n;
+const HOUR = 3_600;
+const BODY = { messages: [{ role: 'user' as const, content: 'synthetic question' }], max_tokens: 50 };
+/** What a call is worth: its 20 tokens at the price. */
+const CALL = 200n;
+/** The mock's gas price, and the gas a batch of `items` uses. */
+const GWEI = 10n ** 9n;
+const gasOf = (items: bigint) => (60_000n + 15_000n * items) * GWEI;
+const trac = (wei: bigint) => ethers.formatEther(wei);
+
+let dir: string;
+let mock: MockChainAdapter;
+let chain: MarketplaceChainAdapter;
+let domain: MarketplaceDomain;
+let subscriptionId: string;
+let clock: number;
+let nonce: number;
+
+const backend: Connector = { kind: 'openai', complete: async () => ({ content: 'synthetic answer', promptTokens: 12, completionTokens: 8 }) };
+
+async function started(): Promise<Seller> {
+  const seller = new Seller({
+    chain, dir, signer: SELLER.address, peerId: 'seller-peer', wallets: [SELLER.address], stopServingSeconds: 180, tickSeconds: 300,
+    services: [{ model: MODEL, serviceId: A, pricePerUnit: PRICE, capacity: null, provenance: 'upstream-claimed', connector: backend }],
+  });
+  await seller.load();
+  await seller.tick();
+  return seller;
+}
+
+/** A buyer's subscription for this epoch, funded from its wallet. */
+async function fund(): Promise<void> {
+  const { epoch } = await chain.getEpochTimes();
+  subscriptionId = (await chain.fundFromWallet({
+    epoch, sessionKey: SESSION.address, planDigest: ethers.ZeroHash,
+    budgets: [{ serviceId: A, serviceClass: SERVICE_CLASS_INFERENCE, value: 10n ** 6n, maxPricePerUnit: 100n }],
+  }, { from: BUYER })).subscriptionId;
+}
+
+async function serve(seller: Seller, n: number): Promise<void> {
+  const { now } = await chain.getEpochTimes();
+  for (let i = 0; i < n; i++) {
+    const request: ServiceRequest = {
+      subscriptionId, serviceId: A, seller: seller.gate.identityId, nonce: BigInt(nonce++), pricePerUnit: PRICE,
+      maxUnits: 1_000n, maxValueWei: 10_000n, issuedAt: now, expiry: now + 600,
+    };
+    const answer = await seller.serve({ request: requestToWire(request), signature: signServiceRequest(SESSION.privateKey, domain, request), body: BODY });
+    expect(answer.ok).toBe(true);
+  }
+}
+
+/** Land what was served. */
+async function land(seller: Seller): Promise<void> {
+  clock += 31;
+  await landNowView(seller);
+}
+
+/** End this epoch: the next one starts with a subscription of its own, and the seller ticks in it. */
+async function nextEpoch(seller: Seller): Promise<void> {
+  mock.__advanceEpoch();
+  clock = HOUR;
+  await fund();
+  await seller.tick();
+}
+
+beforeEach(async () => {
+  dir = await mkdtemp(join(tmpdir(), 'marketplace-earnings-'));
+  mock = new MockChainAdapter('mock:31337', SELLER.address);
+  mock.setMockACKSigner(SELLER);
+  await mock.ensureProfile();
+  chain = marketplaceChainOf(mock)!;
+  const real = chain.getEpochTimes.bind(chain);
+  vi.spyOn(chain, 'getEpochTimes').mockImplementation(async (): Promise<EpochTimes> => {
+    const t = await real();
+    return { ...t, now: t.startsAt + clock };
+  });
+  domain = (await chain.getMarketplaceContracts()).requestDomain;
+  clock = HOUR;
+  nonce = 0;
+  await chain.approveServiceSubscriptionsWallet(10n ** 24n, { from: BUYER });
+  await fund();
+});
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await rm(dir, { recursive: true, force: true });
+});
+
+describe("the seller's earnings", () => {
+  it("shows this epoch as an estimate: the ledger's served, landed and counted, the chain's pool, share and reward, the fee's split, what waits and the landing gas", async () => {
+    const seller = await started();
+    await serve(seller, 3);
+    await land(seller);
+    await serve(seller, 1);
+    const times = await chain.getEpochTimes();
+    const id = seller.gate.identityId;
+    const [pool, gross, node, totals] = await Promise.all([
+      chain.epochPool(times.epoch), chain.queryInferenceGross(times.epoch, id), chain.getNodeEpoch(id, times.epoch), chain.getEpochTotals(times.epoch),
+    ]);
+    expect(gross).toBeGreaterThan(0n);
+    expect(node.servedValue).toBeGreaterThan(0n);
+    // The mock's operator fee is 10%.
+    const operator = gross / 10n;
+    expect(await earningsView(seller)).toEqual({
+      epoch: times.epoch,
+      endsAt: times.endsAt,
+      served: { calls: 4, value: String(4n * CALL), valueTrac: trac(4n * CALL) },
+      landed: { receipts: 3, value: String(3n * CALL), valueTrac: trac(3n * CALL) },
+      counted: { value: String(3n * CALL), valueTrac: trac(3n * CALL) },
+      pool: { value: String(pool), valueTrac: trac(pool) },
+      share: {
+        lambdaBps: totals.lambdaBps,
+        counted: String(node.servedValue), countedTrac: trac(node.servedValue),
+        networkCounted: String(totals.totalServed), networkCountedTrac: trac(totals.totalServed),
+        weighted: String(node.weightedValue), weightedTrac: trac(node.weightedValue),
+        networkWeighted: String(totals.totalWeighted), networkWeightedTrac: trac(totals.totalWeighted),
+        // The only node that sold: all of the pool.
+        byValueBps: 10_000, byWeightedBps: 10_000, blendedBps: 10_000,
+      },
+      reward: { value: String(gross), valueTrac: trac(gross) },
+      proved: true,
+      operatorFeeBps: 1_000,
+      operator: { value: String(operator), valueTrac: trac(operator) },
+      delegators: { value: String(gross - operator), valueTrac: trac(gross - operator) },
+      waiting: { receipts: 1, value: String(CALL), valueTrac: trac(CALL) },
+      ended: [],
+      costs: {
+        landing: { batches: 1, gas: String(gasOf(3n)), gasEther: trac(gasOf(3n)), unpriced: 0 },
+        offers: { extended: 0, trac: '0', tracTrac: trac(0n) },
+      },
+    });
+  });
+
+  it('shows the pool buyers funded until a value counts in it, and counts refused and missed receipts as served', async () => {
+    const seller = await started();
+    await serve(seller, 4);
+    const { epoch } = await chain.getEpochTimes();
+    const [refused, missed] = seller.ledger.inState('served', epoch);
+    await seller.ledger.recordRefused(refused!.requestDigest, 'BudgetExceeded');
+    await seller.ledger.recordMissed([missed!.requestDigest]);
+    expect(await chain.epochPool(epoch)).toBe(0n);
+    const funded = await chain.fundingIn(epoch);
+    expect(funded.wallet + funded.account).toBeGreaterThan(0n);
+    expect(await earningsView(seller)).toMatchObject({
+      served: { calls: 4, value: String(4n * CALL) },
+      landed: { receipts: 0, value: '0' },
+      counted: { value: '0' },
+      pool: { value: String(funded.wallet + funded.account) },
+      share: { counted: '0', networkCounted: '0', byValueBps: 0, byWeightedBps: 0, blendedBps: 0 },
+      reward: { value: '0' },
+      operator: { value: '0' },
+      delegators: { value: '0' },
+      waiting: { receipts: 2, value: String(2n * CALL) },
+      costs: { landing: { batches: 0, gas: '0', unpriced: 0 } },
+    });
+  });
+
+  it('lists at most six ended epochs, newest first: the pool, what landed, the share, the reward the chain pays (none without a proof score), its fee and the landing gas', async () => {
+    const seller = await started();
+    const ended: number[] = [];
+    for (let i = 0; i <= EARNINGS_ENDED_EPOCHS; i++) {
+      await serve(seller, 1);
+      await land(seller);
+      ended.push((await chain.getEpochTimes()).epoch);
+      await nextEpoch(seller);
+    }
+    const unproved = ended[2]!;
+    const score = chain.getNodeEpochScore.bind(chain);
+    vi.spyOn(chain, 'getNodeEpochScore').mockImplementation(async (epoch, identityId) => (epoch === unproved ? 0n : score(epoch, identityId)));
+    const earnings = await earningsView(seller);
+    expect(earnings.ended.map((row) => row.epoch)).toEqual(ended.slice(1).reverse());
+    for (const row of earnings.ended) {
+      const [pool, gross] = await Promise.all([chain.epochPool(row.epoch), chain.queryInferenceGross(row.epoch, seller.gate.identityId)]);
+      expect(gross).toBeGreaterThan(0n);
+      const reward = row.epoch === unproved ? 0n : gross;
+      expect(row).toEqual({
+        epoch: row.epoch,
+        pool: String(pool), poolTrac: trac(pool),
+        landed: String(CALL), landedTrac: trac(CALL),
+        shareBps: Number((gross * 10_000n) / pool),
+        reward: String(reward), rewardTrac: trac(reward),
+        operatorFee: String(reward / 10n), operatorFeeTrac: trac(reward / 10n),
+        gas: String(gasOf(1n)), gasEther: trac(gasOf(1n)),
+        proved: row.epoch !== unproved,
+      });
+    }
+  });
+
+  it('reads an ended epoch once it can no longer change, and the last ended epoch each time', async () => {
+    const seller = await started();
+    for (let i = 0; i < 3; i++) {
+      await serve(seller, 1);
+      await land(seller);
+      await nextEpoch(seller);
+    }
+    const { epoch } = await chain.getEpochTimes();
+    const first = await earningsView(seller);
+    const reads = vi.spyOn(chain, 'queryInferenceGross');
+    const again = await earningsView(seller);
+    expect(reads.mock.calls.map(([e]) => e)).toEqual([epoch, epoch - 1]);
+    expect(again.ended).toEqual(first.ended);
+    expect(again.ended.map((row) => row.epoch)).toEqual([epoch - 1, epoch - 2, epoch - 3]);
+  });
+
+  it("blends the share as the chain does: R's share and QIS's by λ, floored once, R's share where no node has a QIS, and none where no node has a value", async () => {
+    const seller = await started();
+    const node = vi.spyOn(chain, 'getNodeEpoch').mockResolvedValue({ servedValue: 300n, weightedValue: 100n });
+    const totals = vi.spyOn(chain, 'getEpochTotals').mockResolvedValue({ totalServed: 1_000n, totalWeighted: 400n, lambdaBps: 2_000 });
+    expect((await earningsView(seller)).share).toEqual({
+      lambdaBps: 2_000,
+      counted: '300', countedTrac: trac(300n),
+      networkCounted: '1000', networkCountedTrac: trac(1_000n),
+      weighted: '100', weightedTrac: trac(100n),
+      networkWeighted: '400', networkWeightedTrac: trac(400n),
+      // 80% of 30% and 20% of 25%.
+      byValueBps: 3_000, byWeightedBps: 2_500, blendedBps: 2_900,
+    });
+    // A third of each half: 1666.6 + 1666.6 basis points, floored once.
+    node.mockResolvedValue({ servedValue: 1n, weightedValue: 1n });
+    totals.mockResolvedValue({ totalServed: 3n, totalWeighted: 3n, lambdaBps: 5_000 });
+    expect((await earningsView(seller)).share).toMatchObject({ byValueBps: 3_333, byWeightedBps: 3_333, blendedBps: 3_333 });
+    node.mockResolvedValue({ servedValue: 300n, weightedValue: 0n });
+    totals.mockResolvedValue({ totalServed: 1_000n, totalWeighted: 0n, lambdaBps: 2_000 });
+    expect((await earningsView(seller)).share).toMatchObject({ byValueBps: 3_000, byWeightedBps: 3_000, blendedBps: 3_000 });
+    node.mockResolvedValue({ servedValue: 0n, weightedValue: 0n });
+    totals.mockResolvedValue({ totalServed: 0n, totalWeighted: 0n, lambdaBps: 0 });
+    expect((await earningsView(seller)).share).toMatchObject({ byValueBps: 0, byWeightedBps: 0, blendedBps: 0 });
+  });
+
+  it('counts the landing gas of batches whose receipts gave a gas price, and those without one apart', async () => {
+    const seller = await started();
+    await serve(seller, 2);
+    await land(seller);
+    const submit = chain.submitReceiptBatch.bind(chain);
+    vi.spyOn(chain, 'submitReceiptBatch').mockImplementation(async (groups, opts) => {
+      const { gasPrice: _unsaid, ...batch } = await submit(groups, opts);
+      return batch;
+    });
+    await serve(seller, 1);
+    await land(seller);
+    expect((await earningsView(seller)).costs.landing).toEqual({ batches: 2, gas: String(gasOf(2n)), gasEther: trac(gasOf(2n)), unpriced: 1 });
+  });
+
+  it('shows a node without an identity with no share, reward or fee, and reads nothing of a node from the chain', async () => {
+    const seller = await started();
+    vi.spyOn(chain, 'getIdentityId').mockResolvedValue(0n);
+    const reads = (['getNodeEpoch', 'queryInferenceGross', 'getNodeEpochScore', 'getOperatorFeeBps'] as const).map((name) => vi.spyOn(chain, name));
+    expect(await earningsView(seller)).toMatchObject({
+      share: { counted: '0', weighted: '0', byValueBps: 0, byWeightedBps: 0, blendedBps: 0 },
+      reward: { value: '0' },
+      proved: false,
+      operatorFeeBps: 0,
+      operator: { value: '0' },
+      delegators: { value: '0' },
+    });
+    for (const read of reads) expect(read).not.toHaveBeenCalled();
+  });
+});
