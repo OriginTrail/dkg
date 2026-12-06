@@ -578,6 +578,8 @@ export const COPY = {
   "services.withdrawn.tag": "Withdrawn",
   "services.line.model": "Backend at {host} · tools off · up to {n} calls at once",
   "services.line.model.tools": "Backend at {host} · tools on · up to {n} calls at once",
+  "services.line.model.nolimit": "Backend at {host} · tools off · no set limit on calls at once",
+  "services.line.model.tools.nolimit": "Backend at {host} · tools on · no set limit on calls at once",
   "services.line.query": "Runs on the Verifiable Memory of {graph} · up to {n} calls at once · {s} s · {rows} rows",
   "services.line.program": "Runs on {graph} as {who} · up to {n} calls at once · {s} s",
   "services.lastanswered": "last answered at {t}",

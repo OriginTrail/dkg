@@ -141,6 +141,21 @@ describe('marketplace Operate › Services', () => {
     expect(byTestId(c, `mkt-svc-pending-${FIXTURE_IDS.qwen14b}`)).toBeNull();
   });
 
+  it('says a model service whose settings state no limit on calls at once has none, not "up to null"', async () => {
+    editedNode('active', (method, url, body) => {
+      if (method === 'GET' && url === '/api/marketplace/seller/offerings') {
+        for (const s of body.services as Array<Record<string, unknown>>) if (s.serviceId === FIXTURE_IDS.qwen14b) s.capacity = null;
+      }
+    });
+    const c = await render(operate());
+    await waitForText(c, 'qwen2.5-14b-instruct');
+    const line = text(c, `mkt-svc-${FIXTURE_IDS.qwen14b}`);
+    expect(line).toContain('no set limit on calls at once');
+    expect(line).not.toContain('null');
+    // A service with a stated limit still says it.
+    expect(text(c, `mkt-svc-${FIXTURE_IDS.qwen7b}`)).toContain('up to 4 calls at once');
+  });
+
   it('says other sellers\' prices are not known while the node does not buy, which is where it reads them', async () => {
     editedNode('active', (method, url, body) => {
       if (method === 'GET' && url === '/api/marketplace/seller/offerings') for (const s of body.services as Array<Record<string, unknown>>) s.others = null;

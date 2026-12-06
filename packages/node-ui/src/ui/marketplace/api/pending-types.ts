@@ -218,7 +218,8 @@ export interface SellerService {
   contextGraphId?: string;
   invokeAs?: string;
   parameters?: CallParameter[];
-  capacity: number;
+  /** Calls at once; null when the settings state no limit, as a model's may. */
+  capacity: number | null;
   timeoutMs?: number;
   maxRows?: number;
   maxResultBytes?: number;
