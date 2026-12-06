@@ -21,8 +21,10 @@ import {
   DKGKnowledgeAssets,
   DKGPublishingConvictionNFT,
   DKGStakingConvictionNFT,
+  ContextGraphWaiverStorage,
   Hub,
   KnowledgeAssetsLifecycle,
+  ParametersStorage,
   Profile,
   PublishingConvictionStorage,
   StakingV10,
@@ -48,6 +50,9 @@ async function deployFixture() {
     'ContextGraphPublisherStorage',
     'ContextGraphs',
     'ContextGraphValueStorage',
+    'ContextGraphWaiverStorage',
+    'ParametersStorage',
+    'ConvictionStakingStorage',
     'DKGPublishingConvictionNFT',
     'DKGStakingConvictionNFT',
     'StakingV10',
@@ -70,6 +75,8 @@ async function deployFixture() {
     CGS: await hre.ethers.getContract<ContextGraphStorage>('ContextGraphStorage'),
     NFT: await hre.ethers.getContract<DKGPublishingConvictionNFT>('DKGPublishingConvictionNFT'),
     PCS: await hre.ethers.getContract<PublishingConvictionStorage>('PublishingConvictionStorage'),
+    Params: await hre.ethers.getContract<ParametersStorage>('ParametersStorage'),
+    Waiver: await hre.ethers.getContract<ContextGraphWaiverStorage>('ContextGraphWaiverStorage'),
   };
 }
 
@@ -309,5 +316,66 @@ describe('@integration OT-RFC-76 — publisher lists gate the KA author', functi
       .withArgs(await f.Facade.getAddress());
     await Next.connect(owner).addPublishers(cgId, [stranger.address]);
     expect(await Next.getPublishers(cgId)).to.deep.equal([author.address, stranger.address]);
+  });
+  describe('deposit waiver: a PCA sponsors, and gets nothing in the graph', () => {
+    const DEPOSIT = ethers.parseEther('100');
+
+    beforeEach(async () => {
+      await f.Params.connect(f.accounts[0]).setContextGraphRegistrationDeposit(DEPOSIT);
+    });
+
+    const createWith = (creator: SignerWithAddress, publishPolicy: number, publishers: string[], sponsor: bigint) =>
+      f.Facade.connect(creator).createContextGraphWithPublishers({
+        participantAgents: [],
+        publishers,
+        metadataBatchId: 0,
+        accessPolicy: 0,
+        publishPolicy,
+        sponsorAccountId: sponsor,
+        nameHash: ethers.ZeroHash,
+      });
+
+    it('the new create call waives the deposit for a sponsoring PCA wallet, and stores no account id', async () => {
+      const { accountId } = await createPca(pcaOwner, [pcaWallet]);
+      const before = await f.Token.balanceOf(pcaWallet.address);
+
+      await expect(createWith(pcaWallet, 0, [author.address], accountId))
+        .to.emit(f.Facade, 'ContextGraphRegistrationDepositWaived')
+        .withArgs(await f.CGS.getLatestContextGraphId() + 1n, accountId, pcaWallet.address)
+        .and.not.to.emit(f.Facade, 'ContextGraphRegistrationDeposited');
+
+      const cgId = await f.CGS.getLatestContextGraphId();
+      expect(await f.Waiver.waivedCgCount(accountId)).to.equal(1n);
+      expect(await f.CGS.getRegistrationEscrow(cgId)).to.equal(0n);
+      expect(await f.CGS.getPublishAuthorityAccountId(cgId)).to.equal(0n);
+      expect(await f.Token.balanceOf(pcaWallet.address)).to.equal(before);
+      // Sponsoring gives the PCA's owner and wallets no right to author.
+      expect(await f.Facade.isAuthorizedAuthor(cgId, pcaWallet.address)).to.equal(false);
+      expect(await f.Facade.isAuthorizedAuthor(cgId, pcaOwner.address)).to.equal(false);
+      expect(await f.Facade.isAuthorizedAuthor(cgId, author.address)).to.equal(true);
+    });
+
+    it('an open graph can now be sponsored, through either create call', async () => {
+      const { accountId } = await createPca(pcaOwner, []);
+      await expect(createWith(pcaOwner, 1, [], accountId)).to.emit(f.Facade, 'ContextGraphRegistrationDepositWaived');
+      await expect(
+        f.Facade.connect(pcaOwner).createContextGraph([], 0, 0, 1, ethers.ZeroAddress, accountId, ethers.ZeroHash),
+      ).to.emit(f.Facade, 'ContextGraphRegistrationDepositWaived');
+      expect(await f.Waiver.waivedCgCount(accountId)).to.equal(2n);
+      expect(await f.CGS.getPublishAuthorityAccountId(await f.CGS.getLatestContextGraphId())).to.equal(0n);
+    });
+
+    it('a creator that is neither the sponsor PCA’s owner nor its wallet pays the deposit', async () => {
+      const { accountId } = await createPca(pcaOwner, [pcaWallet]);
+      await expect(createWith(stranger, 0, [stranger.address], accountId)).to.be.reverted; // unfunded
+
+      await f.Token.mint(stranger.address, DEPOSIT);
+      await f.Token.connect(stranger).approve(await f.Facade.getAddress(), DEPOSIT);
+      await expect(createWith(stranger, 0, [stranger.address], accountId))
+        .to.emit(f.Facade, 'ContextGraphRegistrationDeposited')
+        .and.not.to.emit(f.Facade, 'ContextGraphRegistrationDepositWaived');
+      expect(await f.CGS.getRegistrationEscrow(await f.CGS.getLatestContextGraphId())).to.equal(DEPOSIT);
+      expect(await f.Waiver.waivedCgCount(accountId)).to.equal(0n);
+    });
   });
 });
