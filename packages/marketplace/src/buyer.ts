@@ -14,7 +14,9 @@
  *   subscription's start, the cost fits the grant's limit, and it fits the
  *   billing window's allowance. A refusal is a `MarketplaceRefusal` named after
  *   the contract error it stands for. The send then simulates the transaction
- *   before signing it, so a refusal the checks missed is still never sent.
+ *   before signing it, so a refusal the checks missed is still never sent. A
+ *   caller's own checks (`beforeSend`) run in the buyer's queue once nothing
+ *   but the send is left, so no other funding or top-up comes between them.
  * - **Session keys.** Each subscription gets a fresh session key, stored
  *   encrypted before its funding is sent.
  * - **The job.** At every tick the buyer decides from the chain alone: it funds
@@ -171,7 +173,11 @@ export class Buyer {
     return this.check(request, await this.chain.getEpochTimes());
   }
 
-  async fund(request: FundingRequest): Promise<SubscriptionFunding> {
+  /**
+   * Fund the buyer's subscription for `request.epoch`. `beforeSend` runs in the buyer's queue once nothing but the
+   * send is left: checks of the caller's own, which stop the send by throwing.
+   */
+  async fund(request: FundingRequest, beforeSend?: () => Promise<void>): Promise<SubscriptionFunding> {
     return this.exclusive(async () => {
       const check = await this.check(request, await this.chain.getEpochTimes());
       if (check.refusal) throw new MarketplaceRefusal(check.refusal.code, check.refusal.args);
@@ -180,13 +186,11 @@ export class Buyer {
       const budgets = budgetsOf(request.services);
       const planDigest = planDigestOf(request.epoch, this.buyerWallet, budgets);
       const from = { from: this.buyerWallet };
-      let funded: SubscriptionFunding;
-      if (request.source.kind === 'wallet') {
-        await this.ensureAllowance(check.value, request.epoch);
-        funded = await this.chain.fundFromWallet({ epoch: request.epoch, sessionKey, planDigest, budgets }, from);
-      } else {
-        funded = await this.chain.fundFromAccount({ accountId: request.source.accountId, epoch: request.epoch, sessionKey, planDigest, budgets }, from);
-      }
+      if (request.source.kind === 'wallet') await this.ensureAllowance(check.value, request.epoch);
+      await beforeSend?.();
+      const funded = request.source.kind === 'wallet'
+        ? await this.chain.fundFromWallet({ epoch: request.epoch, sessionKey, planDigest, budgets }, from)
+        : await this.chain.fundFromAccount({ accountId: request.source.accountId, epoch: request.epoch, sessionKey, planDigest, budgets }, from);
       // Where reading what landed for it starts; without it, reading starts at the settlement's deployment.
       await this.store.recordFunding(funded.subscriptionId, funded.blockNumber).catch((err: unknown) => {
         this.deps.log?.(`[marketplace] the funding block of ${funded.subscriptionId} was not kept: ${err instanceof Error ? err.message : String(err)}`);
@@ -215,9 +219,10 @@ export class Buyer {
 
   /**
    * A top-up sent at most once for `key` (the module comment's "Top-ups once per key"). A key that names another
-   * request is refused with `IdempotencyKeyReused`.
+   * request is refused with `IdempotencyKeyReused`. `beforeSend` is as for `fund`, and runs before the key is recorded
+   * as sent: a refusal there leaves the key free.
    */
-  async topUpOnce(subscriptionId: string, services: PlannedService[], key: string): Promise<KeyedTopUp> {
+  async topUpOnce(subscriptionId: string, services: PlannedService[], key: string, beforeSend?: () => Promise<void>): Promise<KeyedTopUp> {
     const id = subscriptionId.toLowerCase();
     const request = JSON.stringify({ subscriptionId: id, services: [...services].sort(byServiceId).map(serviceToWire) });
     return this.exclusive(async () => {
@@ -234,10 +239,13 @@ export class Buyer {
       }
       let sent: SubscriptionTopUp;
       try {
-        sent = await this.sendTopUp(id, services, (epoch, stored) => this.recordTopUp(keys, {
-          type: 'sent', key, request, subscriptionId: id, epoch,
-          before: Object.fromEntries(stored.map((b) => [b.serviceId.toLowerCase(), b.value.toString()])),
-        }));
+        sent = await this.sendTopUp(id, services, async (epoch, stored) => {
+          await beforeSend?.();
+          await this.recordTopUp(keys, {
+            type: 'sent', key, request, subscriptionId: id, epoch,
+            before: Object.fromEntries(stored.map((b) => [b.serviceId.toLowerCase(), b.value.toString()])),
+          });
+        });
       } catch (err) {
         // A revert (in simulation, or mined) added nothing: the key is free again. Any other error leaves it sent.
         if (keys.has(key) && enrichEvmError(err)) await this.recordTopUp(keys, { type: 'refused', key });

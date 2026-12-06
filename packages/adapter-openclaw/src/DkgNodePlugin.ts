@@ -103,6 +103,7 @@ import { buildQueryTools } from './tools/query-tools.js';
 import {  buildMessagingTools } from './tools/messaging-tools.js';
 import { buildAssertionTools } from './tools/assertion-tools.js';
 import { buildMemoryTools } from './tools/memory-tools.js';
+import { buildMarketplaceTools } from './tools/marketplace-tools.js';
 
 // #1116 share-outcome warnings. These three constants + classifyShareWarning are
 // duplicated byte-identical across the MCP, OpenClaw, and Hermes adapters. There
@@ -2542,6 +2543,7 @@ export class DkgNodePlugin {
       ...buildMessagingTools(host),
       ...buildAssertionTools(host),
       ...buildMemoryTools(host),
+      ...buildMarketplaceTools(() => this.client),
     ];
   }
 

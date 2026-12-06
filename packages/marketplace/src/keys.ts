@@ -162,7 +162,20 @@ export class AccessKeys {
    */
   async check(secret: string | undefined, now: number): Promise<KeyCheck> {
     if (!secret) return { ok: false, status: 401, code: 'missing_key' };
-    const found = await this.ledger.keyByHash(hashOf(secret));
+    return this.admit(await this.ledger.keyByHash(hashOf(secret)), now);
+  }
+
+  /**
+   * The checks of `check` for a key the node names itself, by its id: the calls it makes for its agents, which are
+   * charged to a key whose secret nobody presents. Revoked, expired and over its rate alike, sharing its rate with
+   * the calls that present its secret.
+   */
+  async checkById(keyId: string, now: number): Promise<KeyCheck> {
+    return this.admit((await this.ledger.keyList()).find((k) => k.keyId === keyId), now);
+  }
+
+  /** A key found, or not, against its revocation, expiry and rate. */
+  private admit(found: KeptKey | undefined, now: number): KeyCheck {
     if (!found) return { ok: false, status: 401, code: 'unknown_key' };
     if (found.revoked) return { ok: false, status: 401, code: 'revoked_key' };
     if (found.expiresAt !== null && now >= found.expiresAt) return { ok: false, status: 401, code: 'expired_key' };
