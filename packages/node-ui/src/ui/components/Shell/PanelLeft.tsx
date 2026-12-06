@@ -1,5 +1,5 @@
-import React, { useCallback, useState } from 'react';
-import { Activity, ClipboardList, Eye, KeyRound, LogIn, Plus, Store, X } from 'lucide-react';
+import React, { useCallback, useId, useState } from 'react';
+import { ClipboardList, Coins, Eye, KeyRound, LayoutDashboard, LogIn, Plus, Server, Store, X } from 'lucide-react';
 import { RetryButton } from '../ds/RetryButton.js';
 import { INVENTORY_ERROR_SHORT } from '../../lib/inventory-copy.js';
 import { useLayoutStore } from '../../stores/layout.js';
@@ -223,17 +223,37 @@ export function PanelLeft() {
 
   // The marketplace section is still flagged: `?marketplace` once turns it on.
   const showMarketplace = marketplaceEnabled();
+  const marketplaceGroupId = useId();
   const marketplaceActive = MARKETPLACE_TAB_IDS.includes(activeTabId);
   const openMarketplaceTab = (tab: { id: string; label: string }) => {
     openTab({ id: tab.id, label: tab.label, closable: true });
     setActiveProject(null);
   };
-  const marketplaceRows = [
-    { tab: MARKETPLACE_TABS.browse, label: 'Browse', icon: <Store size={14} aria-hidden="true" /> },
-    { tab: MARKETPLACE_TABS.plans, label: 'Plans', icon: <ClipboardList size={14} aria-hidden="true" /> },
-    { tab: MARKETPLACE_TABS.access, label: 'Access', icon: <KeyRound size={14} aria-hidden="true" /> },
-    { tab: MARKETPLACE_TABS.operate, label: 'Operate', icon: <Activity size={14} aria-hidden="true" /> },
+  // The overview first, then the pages of a node that buys and those of a node that sells, each under its own label.
+  const marketplaceOverviewRow = { tab: MARKETPLACE_TABS.overview, label: 'Overview', icon: <LayoutDashboard size={14} aria-hidden="true" /> };
+  const marketplaceGroups = [
+    { id: 'buying', label: 'Buying', rows: [
+      { tab: MARKETPLACE_TABS.browse, label: 'Browse', icon: <Store size={14} aria-hidden="true" /> },
+      { tab: MARKETPLACE_TABS.plans, label: 'My plan', icon: <ClipboardList size={14} aria-hidden="true" /> },
+      { tab: MARKETPLACE_TABS.access, label: 'Access keys', icon: <KeyRound size={14} aria-hidden="true" /> },
+    ] },
+    { id: 'selling', label: 'Selling', rows: [
+      { tab: MARKETPLACE_TABS.services, label: 'My services', icon: <Server size={14} aria-hidden="true" /> },
+      { tab: MARKETPLACE_TABS.earnings, label: 'Earnings', icon: <Coins size={14} aria-hidden="true" /> },
+    ] },
   ];
+  const marketplaceRow = ({ tab, label, icon }: typeof marketplaceOverviewRow | (typeof marketplaceGroups)[number]['rows'][number]) => (
+    <button
+      key={tab.id}
+      type="button"
+      className={`v10-tree-dashboard v10-sidebar-place ${activeTabId === tab.id ? 'active' : ''}`}
+      aria-current={activeTabId === tab.id ? 'page' : undefined}
+      onClick={() => openMarketplaceTab(tab)}
+    >
+      <span className="v10-sidebar-place-icon">{icon}</span>
+      {label}
+    </button>
+  );
 
   // The create and join dialogs belong to the shell (ContextGraphDialogs), so
   // they outlive this panel closing on navigation or a resize.
@@ -282,17 +302,12 @@ export function PanelLeft() {
             className="v10-sidebar-marketplace"
             bodyClassName="v10-sidebar-marketplace-items"
           >
-            {marketplaceRows.map(({ tab, label, icon }) => (
-              <button
-                key={tab.id}
-                type="button"
-                className={`v10-tree-dashboard v10-sidebar-place ${activeTabId === tab.id ? 'active' : ''}`}
-                aria-current={activeTabId === tab.id ? 'page' : undefined}
-                onClick={() => openMarketplaceTab(tab)}
-              >
-                <span className="v10-sidebar-place-icon">{icon}</span>
-                {label}
-              </button>
+            {marketplaceRow(marketplaceOverviewRow)}
+            {marketplaceGroups.map((group) => (
+              <div key={group.id} className="v10-sidebar-marketplace-group" role="group" aria-labelledby={`${marketplaceGroupId}-${group.id}`}>
+                <div className="v10-sidebar-group-label" id={`${marketplaceGroupId}-${group.id}`}>{group.label}</div>
+                {group.rows.map(marketplaceRow)}
+              </div>
             ))}
           </SidebarSection>
         )}

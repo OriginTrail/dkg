@@ -4,7 +4,7 @@
 // gateway's recent calls, by key.
 import { Badge } from '../../components/ds/Badge.js';
 import React, { useState } from 'react';
-import { copy } from '../copy.generated.js';
+import { copy, type CopyKey } from '../copy.generated.js';
 import { marketplaceApi, needsNodeAdmin } from '../api/client.js';
 import type { Call, CatalogAnswer, ReconciliationAnswer } from '../api/types.js';
 import { fmtCount, fmtHex, fmtTime, fmtTrac, modelName } from '../amounts.js';
@@ -54,7 +54,7 @@ function ReconciledRows({ catalog, epoch }: { catalog: CatalogAnswer; epoch: num
             {rows.map((x) => (
               <tr key={`${x.subscriptionId}:${x.budgetIndex}:${x.seller}`}>
                 <td data-copy="_data">{label(x.serviceId)}</td>
-                <td className="mkt-muted" data-copy="_data">{sellerName(x.seller)}</td>
+                <td className="mkt-muted" data-copy="_data">{sellerName(x.seller, x.sellerName)}</td>
                 <td data-copy="recon.held">{copy('recon.held', { n: fmtCount(x.held.count), trac: fmtTrac(x.held.value) })}</td>
                 <td data-copy="recon.landed">{copy('recon.landed', { n: fmtCount(x.landed.count), matched: fmtCount(x.landed.matched), trac: fmtTrac(x.landed.counted) })}</td>
                 <td className="mkt-mono mkt-muted" data-copy="_data">{x.landed.txs.map(fmtHex).join(' ')}</td>
@@ -66,6 +66,21 @@ function ReconciledRows({ catalog, epoch }: { catalog: CatalogAnswer; epoch: num
       )}
     </div>
   );
+}
+
+/** The checks a receipt can fail at the gateway: a call with one of these as its problem had an answer that did not check out. */
+const RECEIPT_CHECKS = new Set(['malformed', 'other_request', 'other_budget', 'units_over_max', 'value_mismatch', 'outside_time', 'result_mismatch', 'bad_signature', 'not_a_seller_key']);
+
+/** How a call ended, as a buyer reads it: answered, still on its way, or failed and why. */
+export function resultOf(c: Call): { key: CopyKey; tone: 'success' | 'pending' | 'danger' } {
+  const outcome = c.outcome ?? (!c.problem ? 'answered' : c.problem === 'sent' ? 'sent' : c.problem === 'unanswered' ? 'unanswered'
+    : RECEIPT_CHECKS.has(c.problem) ? 'bad_receipt' : 'seller_refused');
+  if (outcome === 'answered') return { key: 'activity.result.answered', tone: 'success' };
+  if (outcome === 'sent') return { key: 'activity.result.sent', tone: 'pending' };
+  const FAILED: Record<'unanswered' | 'seller_refused' | 'bad_receipt', CopyKey> = {
+    unanswered: 'activity.result.unanswered', seller_refused: 'activity.result.refused', bad_receipt: 'activity.result.badreceipt',
+  };
+  return { key: FAILED[outcome], tone: 'danger' };
 }
 
 export function Activity({ catalog, calls, err }: { catalog: CatalogAnswer; calls: Call[] | null; err: unknown }): React.ReactElement {
@@ -86,17 +101,32 @@ export function Activity({ catalog, calls, err }: { catalog: CatalogAnswer; call
       {needsNodeAdmin(err) ? <div className="mkt-muted mkt-xs" data-copy="activity.admin">{copy('activity.admin')}</div> : err ? <ErrorCard err={err} /> : null}
       <div className="ds-table-scroll">
       <table className="mkt-act">
-        <tbody>
-          {shown.slice(0, 20).map((c) => (
-            <tr key={c.callId} data-state={c.state}>
-              <td className="mkt-mono" data-copy="_data">{fmtTime(c.at)}</td>
-              <td data-copy="_data">{label(c.serviceId)}</td>
-              <td className="mkt-muted" data-copy="_data">{sellerName(c.seller)}</td>
-              <td data-copy="activity.units">{copy('activity.units', { n: c.units.toLocaleString('en-US'), trac: fmtTrac(c.value) })}</td>
-              <td data-copy={`activity.state.${c.state}`}><Badge tone={c.state === 'missed' ? 'danger' : c.state === 'held' ? 'warning' : 'success'}>{copy(`activity.state.${c.state}`)}</Badge></td>
-              <td className="mkt-muted mkt-mono" data-copy="_data">{c.keyId}</td>
+        {shown.length > 0 && (
+          <thead>
+            <tr>
+              {(['activity.col.time', 'activity.col.model', 'activity.col.seller', 'activity.col.cost', 'activity.col.result', 'activity.col.key'] as const).map((k) => (
+                <th key={k} className="ds-table-head" data-copy={k}>{copy(k)}</th>
+              ))}
             </tr>
-          ))}
+          </thead>
+        )}
+        <tbody>
+          {shown.slice(0, 20).map((c) => {
+            const r = resultOf(c);
+            return (
+              <tr key={c.callId} data-state={c.state} data-result={r.key}>
+                <td className="mkt-mono" data-copy="_data">{fmtTime(c.at)}</td>
+                <td data-copy="_data">{label(c.serviceId)}</td>
+                <td className="mkt-muted" data-copy="_data">{sellerName(c.seller, c.sellerName)}</td>
+                {/* A failed call still waiting is set aside at its most; one its seller put on chain was charged. */}
+                <td data-copy={r.tone !== 'danger' ? 'activity.units' : c.state === 'held' ? 'activity.units.aside' : 'activity.units.charged'}>
+                  {copy(r.tone !== 'danger' ? 'activity.units' : c.state === 'held' ? 'activity.units.aside' : 'activity.units.charged', { n: c.units.toLocaleString('en-US'), trac: fmtTrac(c.value) })}
+                </td>
+                <td data-copy={r.key}><Badge tone={r.tone} size="sm">{copy(r.key)}</Badge></td>
+                <td className="mkt-muted mkt-mono" data-copy="_data">{c.keyId}</td>
+              </tr>
+            );
+          })}
         </tbody>
       </table>
       </div>

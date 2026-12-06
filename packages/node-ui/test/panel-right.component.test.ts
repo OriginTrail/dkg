@@ -371,6 +371,33 @@ describe('PanelRight component', () => {
     container.remove();
   });
 
+  it('puts a question a page hands over into the composer of the agent on show, and sends nothing', async () => {
+    const { PanelRight } = await import('../src/ui/components/Shell/PanelRight.js');
+    const { useAgentAskStore } = await import('../src/ui/stores/agentAsk.js');
+    const text = 'I am on the NS Marketplace page My plan of this node, in epoch 664. Explain what it shows and what I should look at.';
+    act(() => { useAgentAskStore.setState({ ask: { text, about: 'My plan' } }); });
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => { root.render(inRouter(React.createElement(PanelRight))); });
+      await waitForAssertion(() => {
+        expect((container.querySelector('textarea') as HTMLTextAreaElement | null)?.value).toBe(text);
+      });
+      // Taken once: the question is the person's draft now, and nothing went to the agent.
+      expect(useAgentAskStore.getState().ask).toBeNull();
+      expect(streamLocalAgentChatMock).not.toHaveBeenCalled();
+      // The person adds to it; asking the same again leaves their draft as it is.
+      const area = container.querySelector('textarea') as HTMLTextAreaElement;
+      const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+      await act(async () => { setValue.call(area, `${text} Also the Funding tab.`); area.dispatchEvent(new Event('input', { bubbles: true })); });
+      act(() => { useAgentAskStore.setState({ ask: { text, about: 'My plan' } }); });
+      await waitForAssertion(() => { expect(useAgentAskStore.getState().ask).toBeNull(); });
+      expect((container.querySelector('textarea') as HTMLTextAreaElement).value).toBe(`${text} Also the Funding tab.`);
+      expect(streamLocalAgentChatMock).not.toHaveBeenCalled();
+    } finally { await act(async () => root.unmount()); container.remove(); }
+  });
+
   it('renders, loads agent state, and sends chat with injected context entries', async () => {
     const { PanelRight } = await import('../src/ui/components/Shell/PanelRight.js');
     const { useProjectsStore } = await import('../src/ui/stores/projects.js');

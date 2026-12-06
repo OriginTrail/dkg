@@ -1,9 +1,13 @@
 // What another marketplace surface asks Plans to open when it switches the
-// centre tab: the composer, with a service picked, or a top-up of this
-// epoch's budget for a service. One-shot and session-only; no amounts.
+// centre tab: the composer, with a service picked (and a seller preferred for
+// it), or a top-up of this epoch's budget for a service. One-shot and session-only; no amounts.
 import { create } from 'zustand';
 
-type PlanAsk = { kind: 'compose'; serviceId?: string } | { kind: 'top-up'; serviceId: string };
+type PlanAsk =
+  | { kind: 'compose'; serviceId?: string }
+  | { kind: 'top-up'; serviceId: string }
+  /** Prefer a seller for a service: the plan change opens with that seller picked, to be confirmed as any plan change is. */
+  | { kind: 'prefer'; serviceId: string; seller: number };
 
 interface MarketplaceDraftState {
   /** One-shot, consumed by Plans. */

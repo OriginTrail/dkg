@@ -1,6 +1,8 @@
-// Plans: this epoch's subscription and the prefunded next one, the standing
-// plan and its renewal, top-ups, the reconciliation of what this node holds
-// against what landed, recent calls by key, and the funding behind it all.
+// My plan: this epoch's subscription and the prefunded next one, the standing
+// plan and its renewal, top-ups, recent calls by key, and the reconciliation of
+// what this node holds against what landed, behind "On-chain detail". The
+// funding behind it all (the buyer wallet and Conviction Accounts) has its own
+// tab.
 // A node that never subscribed gets three steps: fund the buyer wallet or add
 // it to an account, compose a plan, mint a key. A confirmation that waits for
 // the user with no flow on show for it (a funding of unknown outcome, a plan
@@ -10,7 +12,7 @@ import { copy } from '../copy.generated.js';
 import { isMarketplaceAbsent, isMarketplaceOff, marketplaceApi } from '../api/client.js';
 import type { CatalogAnswer, Plan, Subscription } from '../api/types.js';
 import { fmtMicro, fmtTrac, microOfWei, modelName, sumWei } from '../amounts.js';
-import { ErrorCard, MarketplacePage, OffCard, refusalKey, relAt, sellerName, useLoad } from '../shared.js';
+import { ErrorCard, MarketplacePage, OffCard, refusalKey, relAt, sellersLine, useLoad } from '../shared.js';
 import { useMarketplaceDraftStore } from '../draftStore.js';
 import { FundFlow, WaitingConfirmation } from '../purchase/FundFlow.js';
 import { fundings } from '../purchase/fundings.js';
@@ -27,22 +29,27 @@ import { useVisibilityPolling } from '../../hooks/useVisibilityPolling.js';
 const ACCOUNTS_PENDING_RELOAD_MS = 10_000;
 
 /** The flow on show; `confirmed` is the confirmation it made, once the coordinator holds it. */
-type Flow = ({ kind: 'fund'; epoch: 'current' | 'next'; serviceId?: string } | { kind: 'plan' } | { kind: 'top-up'; serviceId: string }) & { confirmed?: number };
+/** A seller to prefer for a service, from Browse: the plan change opens with it picked. */
+type Pin = { serviceId: string; seller: number };
+
+type Flow = ({ kind: 'fund'; epoch: 'current' | 'next'; serviceId?: string; pin?: Pin } | { kind: 'plan'; pin?: Pin } | { kind: 'top-up'; serviceId: string }) & { confirmed?: number };
 
 /**
  * A draft from the plan, or a fresh one with `serviceId` picked. Each line
  * keeps the plan's class and its cap to the wei, so an edit elsewhere saves
  * it unchanged, even when the catalog lacks its service this epoch.
  */
-function draftOf(catalog: CatalogAnswer, plan: Plan | null, epoch: 'current' | 'next', serviceId?: string): Draft {
+function draftOf(catalog: CatalogAnswer, plan: Plan | null, epoch: 'current' | 'next', serviceId?: string, pin?: Pin): Draft {
   const lines = plan
     ? plan.services.map((s) => ({ serviceId: s.serviceId, serviceClass: s.serviceClass, valueTrac: s.valueTrac.replace(/\.0$/, ''), capMicro: microOfWei(s.maxPricePerUnit), pinned: s.pinnedSeller ?? null }))
     : [];
-  const extra = serviceId && !lines.some((l) => l.serviceId === serviceId) ? catalog.services.find((s) => s.serviceId === serviceId) : undefined;
+  const wanted = serviceId ?? pin?.serviceId;
+  const extra = wanted && !lines.some((l) => l.serviceId === wanted) ? catalog.services.find((s) => s.serviceId === wanted) : undefined;
+  const all = extra ? [...lines, lineFor(extra, epoch)] : lines;
   return {
     epoch,
     source: plan?.source.kind === 'account' ? { kind: 'account', accountId: plan.source.accountId } : { kind: 'wallet' },
-    lines: extra ? [...lines, lineFor(extra, epoch)] : lines,
+    lines: pin ? all.map((l) => (l.serviceId === pin.serviceId ? { ...l, pinned: pin.seller } : l)) : all,
     renew: plan?.renew ?? true,
     renewUntil: String(plan?.renewUntilEpoch ?? catalog.epoch + 6),
   };
@@ -107,7 +114,7 @@ function NotOnPlan({ catalog, current, onAdd }: { catalog: CatalogAnswer; curren
         <div key={s.serviceId} className="mkt-mhead mkt-prow" data-testid={`mkt-addon-row-${s.serviceId}`}>
           <span>
             <strong title={s.label} data-copy="_data">{modelName(s.label)}</strong>{' '}
-            <span className="mkt-muted mkt-xs" data-copy="catalog.via">{copy('catalog.via', { sellers: [...new Set(s.offers.map((o) => o.seller))].map(sellerName).join(' · ') })}</span>{' '}
+            <span className="mkt-muted mkt-xs" data-copy="catalog.via">{copy('catalog.via', { sellers: sellersLine(s.offers) })}</span>{' '}
             <span className="mkt-mono mkt-sec" data-copy="catalog.price.micro">{copy('catalog.price.micro', { micro: fmtMicro(s.priceMin), unit: 'tok' })}</span>
           </span>
           <button type="button" className="ds-btn" data-testid={`mkt-addon-${s.serviceId}`} data-copy="catalog.addon" onClick={() => onAdd(s.serviceId)}>{copy('catalog.addon')}</button>
@@ -126,6 +133,7 @@ export function PlansView(): React.ReactElement {
   const ask = useMarketplaceDraftStore((s) => s.ask);
   const takeAsk = useMarketplaceDraftStore((s) => s.takeAsk);
   const [flow, setFlow] = useState<Flow | null>(null);
+  const [tab, setTab] = useState<'epoch' | 'funding'>('epoch');
   const catalog = cat.data;
   const epoch = catalog?.epoch ?? null;
   const current = subs.data?.subscriptions.find((s) => s.epoch === epoch) ?? null;
@@ -186,14 +194,21 @@ export function PlansView(): React.ReactElement {
   // One-shot asks from Browse and the playground: compose with a service picked, or top it up.
   useEffect(() => {
     if (!ask || !catalog || !subs.data) return;
-    // An ask that composes saves a plan: it waits, untaken, until the plan is read.
-    const topsUp = !!current && (ask.kind === 'top-up' || !!ask.serviceId);
+    // An ask that composes saves a plan: it waits, untaken, until the plan is read. Preferring a seller changes the plan.
+    const topsUp = !!current && (ask.kind === 'top-up' || (ask.kind === 'compose' && !!ask.serviceId));
     if (!topsUp && (!mayEditPlan || planned.loading)) return;
     const a = takeAsk();
     if (!a) return;
+    setTab('epoch');
+    if (a.kind === 'prefer') {
+      const pin = { serviceId: a.serviceId, seller: a.seller };
+      // With no plan to change, the page offers to fund the next epoch, and so does a preference.
+      setFlow(current ? (plan ? { kind: 'plan', pin } : { kind: 'fund', epoch: 'next', serviceId: a.serviceId, pin }) : { kind: 'fund', epoch: 'current', serviceId: a.serviceId, pin });
+      return;
+    }
     if (current) setFlow(a.kind === 'top-up' || a.serviceId ? { kind: 'top-up', serviceId: a.serviceId ?? '' } : { kind: 'plan' });
     else setFlow({ kind: 'fund', epoch: 'current', ...(a.serviceId ? { serviceId: a.serviceId } : {}) });
-  }, [ask, catalog, subs.data, current, takeAsk, mayEditPlan, planned.loading]);
+  }, [ask, catalog, subs.data, current, plan, takeAsk, mayEditPlan, planned.loading]);
 
   const loadErr = cat.err ?? subs.err ?? planned.err;
   if ([cat.err, subs.err, planned.err, funding.err].some(isMarketplaceOff)) return <MarketplacePage page="plans" state="off"><OffCard /></MarketplacePage>;
@@ -214,9 +229,22 @@ export function PlansView(): React.ReactElement {
   const treasury = funding.data ? <Treasury funding={funding.data} onChanged={funding.reload} /> : funding.err ? <ErrorCard err={funding.err} onRetry={funding.reload} /> : null;
   const planErr = planRead.state === 'failed' ? <PlanUnread err={planRead.err} onRetry={planned.reload} /> : null;
   const fundFlow = (f: Extract<Flow, { kind: 'fund' }>, onboarding: boolean) => (
-    <FundFlow key={`${f.epoch}:${f.serviceId ?? ''}`} catalog={catalog} funding={funding.data} initial={draftOf(catalog, plan, f.epoch, f.serviceId)}
+    <FundFlow key={`${f.epoch}:${f.serviceId ?? ''}`} catalog={catalog} funding={funding.data} initial={draftOf(catalog, plan, f.epoch, f.serviceId, f.pin)}
       fundsEpoch onboarding={onboarding} endsAt={endsAt} onDone={close} onCancel={onboarding ? undefined : () => setFlow(null)} onConfirmed={confirmed} />
   );
+
+  const tabs = (
+    <div className="mkt-tabs" role="tablist" aria-label={copy('plans.tabs')}>
+      {(['epoch', 'funding'] as const).map((t) => (
+        <button key={t} type="button" role="tab" aria-selected={tab === t} className={tab === t ? 'ds-tab active' : 'ds-tab'}
+          data-testid={`mkt-plans-tab-${t}`} data-copy={`plans.tab.${t}`} onClick={() => setTab(t)}>{copy(`plans.tab.${t}`)}</button>
+      ))}
+    </div>
+  );
+  // The epoch's body stays mounted while Funding is on show, so a flow in progress (a confirmation whose outcome is
+  // not known yet, a plan not saved) is still there, as it was, on the way back.
+  const epochBody = (children: React.ReactNode) => <div className="mkt-tabbody" hidden={tab === 'funding'}>{children}</div>;
+  const fundingBody = tab === 'funding' ? treasury : null;
 
   // ── no subscription this epoch ──
   if (!current) {
@@ -243,7 +271,9 @@ export function PlansView(): React.ReactElement {
       );
     }
     return (
-      <MarketplacePage page="plans" state="period-ended">
+      <MarketplacePage page="plans" state={tab === 'funding' ? 'funding' : 'period-ended'} epoch={catalog.epoch}>
+        {tabs}
+        {epochBody(<>
         {notices}
         {shown?.kind === 'fund' ? fundFlow(shown, false) : (
           <div className="ds-card mkt-card">
@@ -258,7 +288,8 @@ export function PlansView(): React.ReactElement {
           </div>
         )}
         <Reconciliation catalog={catalog} epoch={catalog.epoch - 1} />
-        {treasury}
+        </>)}
+        {fundingBody}
       </MarketplacePage>
     );
   }
@@ -268,7 +299,7 @@ export function PlansView(): React.ReactElement {
   if (shown?.kind === 'top-up') {
     flowNode = <TopUp key={shown.serviceId} catalog={catalog} subscription={current} serviceId={shown.serviceId} onDone={close} onCancel={() => setFlow(null)} />;
   } else if (shown?.kind === 'plan') {
-    flowNode = <FundFlow key="plan" catalog={catalog} funding={funding.data} initial={draftOf(catalog, plan, 'next')} fundsEpoch={false} onboarding={false} endsAt={endsAt} onDone={close} onCancel={() => setFlow(null)} onConfirmed={confirmed} />;
+    flowNode = <FundFlow key="plan" catalog={catalog} funding={funding.data} initial={draftOf(catalog, plan, 'next', undefined, shown.pin)} fundsEpoch={false} onboarding={false} endsAt={endsAt} onDone={close} onCancel={() => setFlow(null)} onConfirmed={confirmed} />;
   } else if (shown?.kind === 'fund') {
     flowNode = fundFlow(shown, false);
   }
@@ -278,19 +309,22 @@ export function PlansView(): React.ReactElement {
     .filter((id) => !(shown?.kind === 'top-up' && shown.serviceId === id))
     .map((id) => <WaitingTopUp key={id} catalog={catalog} subscription={current} serviceId={id} onOpen={() => setFlow({ kind: 'top-up', serviceId: id })} />);
   return (
-    <MarketplacePage page="plans" state="active">
+    <MarketplacePage page="plans" state={tab === 'funding' ? 'funding' : 'active'} epoch={catalog.epoch}>
+      {tabs}
+      {epochBody(<>
       {notices}
       {waitingTopUps}
       {flowNode}
       {readErr ? <ErrorCard err={readErr} onRetry={reloadAll} /> : null}
       {planErr}
-      <Meters subscription={current} catalog={catalog} plan={plan} calls={activity.data?.calls ?? []} onTopUp={(serviceId) => setFlow({ kind: 'top-up', serviceId })} />
+      <Meters subscription={current} catalog={catalog} plan={plan} calls={activity.data?.calls ?? []} onTopUp={(serviceId) => setFlow({ kind: 'top-up', serviceId })}
+        detail={<Reconciliation catalog={catalog} epoch={catalog.epoch} />} />
       <NextEpoch catalog={catalog} next={next} plan={plan} planUnknown={!mayEditPlan && !plan}
         onChange={mayEditPlan && plan ? () => setFlow({ kind: 'plan' }) : undefined} onFundNext={mayEditPlan ? () => setFlow({ kind: 'fund', epoch: 'next' }) : undefined} />
       <NotOnPlan catalog={catalog} current={current} onAdd={(serviceId) => setFlow({ kind: 'top-up', serviceId })} />
-      <Reconciliation catalog={catalog} epoch={catalog.epoch} />
       <Activity catalog={catalog} calls={activity.data?.calls ?? null} err={activity.err} />
-      {treasury}
+      </>)}
+      {fundingBody}
     </MarketplacePage>
   );
 }

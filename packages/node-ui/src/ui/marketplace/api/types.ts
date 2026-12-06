@@ -17,6 +17,8 @@ export interface Offer {
   serviceId: string;
   /** The seller's identity id. */
   seller: number;
+  /** The seller's node name on chain, cleaned; null or absent when it has none or the node does not say (OriginTrail/dkg#4035). */
+  sellerName?: string | null;
   epoch: number;
   unit: 'token';
   pricePerUnit: string;
@@ -37,6 +39,9 @@ export interface Service {
   serviceClass: 'inference' | 'query';
   /** The model's URN: the node has no other name for it yet. */
   label: string;
+  /** The seller's own words for the service and its tags, where the node returns them: offers do not carry them yet. */
+  description?: string | null;
+  tags?: string[];
   offers: Offer[];
   priceMin: string;
   priceMinTrac: string;
@@ -69,6 +74,8 @@ export interface SellerEpoch {
 /** One seller's storefront. */
 export interface Storefront {
   identityId: number;
+  /** The node's name on chain, where the node returns it (OriginTrail/dkg#4035). */
+  name?: string | null;
   gate: Gate;
   stakeFactor18: string;
   available: boolean | null;
@@ -100,9 +107,15 @@ export interface Budget {
   /** Landed on chain. */
   used: string;
   usedTrac: string;
-  /** Receipts this node holds that have not landed. */
+  /**
+   * Counted against the budget but not seen landed: answered calls whose receipts wait for their seller, and calls
+   * that failed, at the most their request allowed.
+   */
   held: string;
   heldTrac: string;
+  /** The failed calls' part of `held`, where the node reports it (OriginTrail/dkg#4036). */
+  heldReserved?: string;
+  heldReservedTrac?: string;
   left: string;
   leftTrac: string;
   /** Calls stop here: 95% of the value. */
@@ -255,6 +268,12 @@ export interface Call {
   value: string;
   valueTrac: string;
   state: 'held' | 'landed' | 'missed';
+  /** Set on a call with no checked receipt: refused, unanswered, a receipt that failed a check, or still on its way. */
+  problem?: string;
+  /** How the call ended, where the node reports it (OriginTrail/dkg#4036). */
+  outcome?: 'answered' | 'sent' | 'unanswered' | 'seller_refused' | 'bad_receipt';
+  /** The seller's node name, where the node returns it (OriginTrail/dkg#4035). */
+  sellerName?: string | null;
 }
 
 export interface ActivityAnswer { calls: Call[] }
@@ -265,6 +284,8 @@ export interface Reconciled {
   budgetIndex: number;
   serviceId: string;
   seller: number;
+  /** The seller's node name, where the node returns it (OriginTrail/dkg#4035). */
+  sellerName?: string | null;
   held: { count: number; value: string; valueTrac: string };
   landed: { count: number; matched: number; value: string; valueTrac: string; counted: string; countedTrac: string; txs: string[] };
 }
@@ -327,6 +348,11 @@ export interface Offering {
   priceTrac: string;
   nextPrice: string;
   nextPriceTrac: string;
+  /**
+   * Where the next epoch's price comes from, where the node says (OriginTrail/dkg#4033): a price set here, which
+   * stands until changed, or the node's settings. Without it, a price set here holds for the next epoch only.
+   */
+  nextPriceSource?: 'set' | 'config';
   /** Null when the node runs without the module that publishes offers. */
   listing: Listing | null;
 }
@@ -359,6 +385,8 @@ export interface SellerStatus {
   startsAt: number;
   endsAt: number;
   identityId: number;
+  /** This node's name on chain, where the node returns it (OriginTrail/dkg#4035). */
+  name?: string | null;
   gate: Gate;
   scoredThisEpoch: boolean;
   wallets: Array<{ address: string; eth: string; ethEther: string }>;
@@ -385,10 +413,34 @@ export interface SellerStatus {
     weightedValueTrac: string;
     poolSoFar: string;
     poolSoFarTrac: string;
+    /** What this node would be paid if the epoch ended now, where the node reports it. */
+    grossSoFar?: string;
+    grossSoFarTrac?: string;
   };
   ended: Array<{ epoch: number; pool: string; poolTrac: string; gross: string; grossTrac: string }>;
   lastLanding: LandingReport | null;
 }
+
+/** One call this node served, as `GET /seller/activity` lists it (OriginTrail/dkg#4034); never its question or answer. */
+export interface ServedCallRow {
+  callId: string;
+  at: number;
+  serviceId: string;
+  subscriptionId: string;
+  budgetIndex: number;
+  /** The subscription's buyer wallet; null for a call kept before the node recorded it. */
+  buyer: string | null;
+  units: number;
+  value: string;
+  valueTrac: string;
+  state: 'served' | 'sent' | 'landed' | 'refused' | 'missed';
+  tx: string | null;
+  counted: string | null;
+  countedTrac: string | null;
+  fault?: string;
+}
+
+export interface SellerActivityAnswer { epoch: number; pruned: boolean; calls: ServedCallRow[] }
 
 export type LandNowAnswer =
   | { batches: Batch[]; stopped: LandingStop }

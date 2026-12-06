@@ -283,14 +283,15 @@ describe('PanelLeft — sidebar cleanup + collapsible sections', () => {
     expect(marketplaceHeader.getAttribute('aria-expanded')).toBe('true');
 
     const items = container.querySelector('.v10-sidebar-marketplace-items');
-    expect(items?.textContent).toContain('Browse');
-    expect(items?.textContent).toContain('Plans');
-    expect(items?.textContent).toContain('Access');
-    expect(items?.textContent).toContain('Operate');
+    for (const label of ['Overview', 'Buying', 'Browse', 'My plan', 'Access keys', 'Selling', 'My services', 'Earnings']) {
+      expect(items?.textContent).toContain(label);
+    }
+    expect(items?.querySelector('.lucide-layout-dashboard')).toBeTruthy();
     expect(items?.querySelector('.lucide-store')).toBeTruthy();
     expect(items?.querySelector('.lucide-clipboard-list')).toBeTruthy();
     expect(items?.querySelector('.lucide-key-round')).toBeTruthy();
-    expect(items?.querySelector('.lucide-activity')).toBeTruthy();
+    expect(items?.querySelector('.lucide-server')).toBeTruthy();
+    expect(items?.querySelector('.lucide-coins')).toBeTruthy();
   });
 
   it('expands "My Context Graphs" by default and keeps secondary groups collapsed', async () => {

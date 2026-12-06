@@ -24,10 +24,12 @@ vi.mock('../src/ui/views/DashboardView.js', () => ({
 }));
 
 const VIEWS = [
-  { row: 'Browse', path: '/marketplace', tab: 'marketplace', label: 'NeuroSymbolic Marketplace', view: 'mkt-marketplace', loaded: 'ok' },
-  { row: 'Plans', path: '/marketplace/plans', tab: 'marketplace-plans', label: 'Plans', view: 'mkt-plans', loaded: 'active' },
-  { row: 'Access', path: '/marketplace/access', tab: 'marketplace-access', label: 'Access', view: 'mkt-access', loaded: 'ok' },
-  { row: 'Operate', path: '/marketplace/operate', tab: 'marketplace-operate', label: 'Operate', view: 'mkt-operate', loaded: 'active' },
+  { row: 'Browse', path: '/marketplace', tab: 'marketplace', label: 'Browse', view: 'mkt-marketplace', loaded: 'ok' },
+  { row: 'My plan', path: '/marketplace/plans', tab: 'marketplace-plans', label: 'My plan', view: 'mkt-plans', loaded: 'active' },
+  { row: 'Access keys', path: '/marketplace/access', tab: 'marketplace-access', label: 'Access keys', view: 'mkt-access', loaded: 'ok' },
+  { row: 'My services', path: '/marketplace/services', tab: 'marketplace-services', label: 'My services', view: 'mkt-services', loaded: 'active' },
+  { row: 'Earnings', path: '/marketplace/earnings', tab: 'marketplace-earnings', label: 'Earnings', view: 'mkt-earnings', loaded: 'active' },
+  { row: 'Overview', path: '/marketplace/overview', tab: 'marketplace-overview', label: 'NS Marketplace', view: 'mkt-overview', loaded: 'active' },
 ] as const;
 
 /** The fixture node: its marketplace, and the little the sidebar reads besides (status, an empty graph list, the agent). */
@@ -93,7 +95,9 @@ describe('marketplace in the shell', () => {
       import('../src/ui/marketplace/views/MarketplaceView.js'),
       import('../src/ui/marketplace/views/PlansView.js'),
       import('../src/ui/marketplace/views/AccessView.js'),
-      import('../src/ui/marketplace/views/OperateView.js'),
+      import('../src/ui/marketplace/views/ServicesView.js'),
+      import('../src/ui/marketplace/views/EarningsView.js'),
+      import('../src/ui/marketplace/views/OverviewView.js'),
     ]);
   }, 30_000);
 
@@ -109,7 +113,7 @@ describe('marketplace in the shell', () => {
     window.history.replaceState({}, '', '/');
   });
 
-  it('opens Browse, Plans, Access and Operate from their sidebar rows, each its own view, and the address follows', async () => {
+  it('opens every marketplace page from its sidebar row, each its own view, and the address follows', async () => {
     localStorage.setItem(MARKETPLACE_FLAG_KEY, '1');
     const at = { current: '' };
     const shell = await render(shellAt('/', at));
@@ -129,6 +133,24 @@ describe('marketplace in the shell', () => {
     const shell = await render(shellAt(v.path, at));
     await showsOnly(shell, v);
     expectAt(shell, at, v);
+  });
+
+  it('lands an old link to Operate on My services, which took its place', async () => {
+    localStorage.setItem(MARKETPLACE_FLAG_KEY, '1');
+    const at = { current: '' };
+    const shell = await render(shellAt('/marketplace/operate', at));
+    const services = VIEWS[3];
+    await showsOnly(shell, services);
+    expect(useTabsStore.getState().activeTabId).toBe(services.tab);
+  });
+
+  it('groups the rows under Buying and Selling, after Overview', async () => {
+    localStorage.setItem(MARKETPLACE_FLAG_KEY, '1');
+    const shell = await render(shellAt('/', { current: '' }));
+    const items = shell.querySelector('.v10-sidebar-marketplace-items');
+    expect(items?.textContent).toBe('OverviewBuyingBrowseMy planAccess keysSellingMy servicesEarnings');
+    const groups = [...(items?.querySelectorAll('[role="group"]') ?? [])].map((g) => g.getAttribute('aria-labelledby') && shell.querySelector(`#${CSS.escape(g.getAttribute('aria-labelledby')!)}`)?.textContent);
+    expect(groups).toEqual(['Buying', 'Selling']);
   });
 
   it('lands a first visit through a link that enables the section on the view it names', async () => {

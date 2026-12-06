@@ -5,6 +5,8 @@
 // publisher wallets as two lists. On an account this node owns, the owner's
 // actions go through the node; another owner adds the buyer wallet from
 // their own wallet, with the consent the node signs here.
+import { ArrowRight } from 'lucide-react';
+import { chooseTab } from '../../lib/shellNavigation.js';
 import { Badge } from '../../components/ds/Badge.js';
 import React, { useState } from 'react';
 import { copy } from '../copy.generated.js';
@@ -108,6 +110,10 @@ function AccountRow({ a, buyerWallet, onChanged }: { a: Account; buyerWallet: st
         ) : (
           !a.grant?.live && <button type="button" className="ds-btn" data-testid={`mkt-consent-${a.accountId}`} data-copy="treasury.consent" onClick={() => setAction({ kind: 'consent', accountId: a.accountId })}>{copy('treasury.consent')}</button>
         )}
+        <button type="button" className="ds-btn" data-testid={`mkt-open-account-${a.accountId}`} data-copy="treasury.open.account"
+          onClick={() => chooseTab({ id: `conviction:${a.accountId}`, label: `PCA #${a.accountId}`, closable: true })}>
+          {copy('treasury.open.account')}<ArrowRight size={14} aria-hidden="true" />
+        </button>
         {busy && <span className="mkt-muted mkt-xs" data-copy="state.working">{copy('state.working')}</span>}
         {done && <span className="mkt-muted mkt-xs" data-copy="treasury.sent">{copy('treasury.sent', { tx: fmtHex(done) })}</span>}
       </div>
@@ -141,7 +147,13 @@ export function Treasury({ funding, onChanged }: { funding: Funding; onChanged: 
           : <div className="mkt-muted mkt-xs" data-copy="treasury.accounts.pending">{copy('treasury.accounts.pending')}</div>
         : funding.accounts.length === 0 && <div className="mkt-muted mkt-xs" data-copy="treasury.accounts.none">{copy('treasury.accounts.none')}</div>}
       {funding.accounts.map((a) => <AccountRow key={a.accountId} a={a} buyerWallet={w.address} onChanged={onChanged} />)}
-      <p className="mkt-muted mkt-xs" data-copy="treasury.note">{copy('treasury.note')}</p>
+      <div className="mkt-mhead mkt-prow" data-testid="mkt-conviction-link">
+        <span className="mkt-muted mkt-xs" data-copy="treasury.note">{copy('treasury.note')}</span>
+        <button type="button" className="ds-btn" data-copy="treasury.open.conviction"
+          onClick={() => chooseTab({ id: 'conviction', label: 'Publisher Conviction', closable: true })}>
+          {copy('treasury.open.conviction')}<ArrowRight size={14} aria-hidden="true" />
+        </button>
+      </div>
     </div>
   );
 }

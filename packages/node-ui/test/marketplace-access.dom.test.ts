@@ -55,26 +55,26 @@ describe('marketplace Access', () => {
     const c = await render(access());
     await waitForText(c, 'my-agent');
     const agent = byTestId(c, 'mkt-key-dkgmk_1a2b3c4d');
-    expect(agent?.textContent).toContain('0.61 of 2 TRAC spent · 1.39 TRAC left');
+    expect(agent?.textContent).toContain('0.61 of 2 TRAC spent. 1.39 TRAC left.');
     expect(agent?.textContent).toContain('Every service this epoch\'s subscription funds · 5 rps · never · last used 5 min ago');
-    expect(agent?.textContent).toContain('31% of budget');
+    expect(agent?.textContent).toContain('31% of its limit');
     expect(agent?.textContent).toContain('mostly qwen2.5-14b-instruct');
     expect(byTestId(c, 'mkt-key-dkgmk_5e6f7a8b')?.textContent).toContain('2 services · 2 rps · expires in 23 d');
     expect(byTestId(c, 'mkt-key-dkgmk_9c0d1e2f')?.getAttribute('data-revoked')).toBe('true');
     expect(c.textContent).not.toContain(MISSING_COPY);
   });
 
-  it('counts what a key holds for calls not yet settled against its budget, beside what it spent', async () => {
+  it('counts what failed calls set aside against a key\'s limit, beside what it spent', async () => {
     useFixtureNode('active');
     const c = await render(access());
     await waitForText(c, 'ci-bot');
-    // 0.09 spent and 0.2 reserved of 0.5: the gateway takes calls only within the 0.21 left.
+    // 0.09 spent and 0.2 set aside of 0.5: the gateway takes calls only within the 0.21 left.
     const bot = byTestId(c, 'mkt-key-dkgmk_5e6f7a8b');
-    expect(bot?.textContent).toContain('0.09 of 0.5 TRAC spent · 0.2 TRAC reserved · 0.21 TRAC left');
-    expect(bot?.textContent).toContain('58% of budget');
-    // A key with nothing reserved reads as before.
-    expect(byTestId(c, 'mkt-key-dkgmk_1a2b3c4d')?.textContent).toContain('0.61 of 2 TRAC spent · 1.39 TRAC left');
-    expect(byTestId(c, 'mkt-reserved-note')?.textContent).toContain('Reserved is held for calls not yet settled');
+    expect(bot?.textContent).toContain('0.09 of 0.5 TRAC spent, and 0.2 TRAC set aside by failed calls. 0.21 TRAC left.');
+    expect(bot?.textContent).toContain('58% of its limit');
+    // A key with nothing set aside reads as before.
+    expect(byTestId(c, 'mkt-key-dkgmk_1a2b3c4d')?.textContent).toContain('0.61 of 2 TRAC spent. 1.39 TRAC left.');
+    expect(byTestId(c, 'mkt-reserved-note')?.textContent).toContain('A call that failed is set aside at the most it could have cost');
   });
 
   it('mints a key with the budget, services, rate and expiry entered, and shows its secret once, with the gateway\'s base URL', async () => {

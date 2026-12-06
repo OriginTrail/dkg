@@ -227,6 +227,8 @@ A leading mark says "this opens":
 
 The NS Marketplace (`src/ui/marketplace`, styles in `31-marketplace-ui.css` and `32-marketplace-surfaces.css`) uses the app's tokens directly: spacing, type, line height and colour, with no layer of its own. Its own components keep the `mkt-` prefix: price lines, budget bars and sparklines, call and seller states, the purchase composer and top-up. Its buttons are the shared button. The component gallery at `/dev/gallery` shows them with fixture data.
 
+Its sidebar section opens on Overview, then lists the pages of a node that buys under a Buying label (Browse, My plan, Access keys) and those of a node that sells under a Selling label (My services, Earnings); the labels use `v10-sidebar-group-label`, and each group is a `role="group"` named by its label. Every page has "Ask the agent" at the end of its title row, through `PageHeader`'s `badge` slot: it opens the agent panel with a question about the page in the composer, and sends nothing. Buyers read their budgets in what calls used and what is left; whether sellers have put receipts on chain sits behind "On-chain detail".
+
 ## Navigation and tabs
 
 The centre of the app works like browser tabs:
