@@ -41,7 +41,9 @@
  *   refused anyway. A key sent with `keepAfterEpoch`, for a request that names
  *   its subscription as the running epoch's (a plan change's addition), is kept
  *   for good: a repeat of that request in a later epoch names another
- *   subscription, and is refused as a reused key, never sent there.
+ *   subscription, and is refused as a reused key, never sent there. A key that
+ *   a top-up without `keepAfterEpoch` used first is refused to such a request,
+ *   as a reused key too: it ends with its epoch.
  *
  * Every funding is bounded by the plan, which names each epoch's budgets and
  * the last epoch to fund; by the grant's limit and expiry for an account; and
@@ -244,7 +246,8 @@ export class Buyer {
    * A top-up sent at most once for `key` (the module comment's "Top-ups once per key"). A key that names another
    * request is refused with `IdempotencyKeyReused`. `beforeSend` is as for `fund`, and runs before the key is recorded
    * as sent: a refusal there leaves the key free. `keepAfterEpoch` keeps the key after its subscription's epoch ends,
-   * for a caller that chose the subscription as the running epoch's.
+   * for a caller that chose the subscription as the running epoch's; a key sent before without it is refused to such a
+   * caller (`IdempotencyKeyReused`).
    */
   async topUpOnce(
     subscriptionId: string,
@@ -258,7 +261,10 @@ export class Buyer {
     return this.exclusive(async () => {
       const keys = await this.topUpKeysNow();
       const kept = keys.get(key);
-      if (kept && kept.request !== request) throw new MarketplaceRefusal('IdempotencyKeyReused', [key]);
+      // A key sent to end with its epoch is not one to keep after it: it would be free again in a later epoch.
+      if (kept && (kept.request !== request || (options.keepAfterEpoch === true && kept.keepAfterEpoch !== true))) {
+        throw new MarketplaceRefusal('IdempotencyKeyReused', [key]);
+      }
       if (kept?.done) return kept.done;
       if (kept) {
         // Sent before, and its answer lost: never sent again. The budgets say whether it went through.

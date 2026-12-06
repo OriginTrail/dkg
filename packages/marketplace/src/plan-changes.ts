@@ -13,7 +13,9 @@
  * The key stays bound to the epoch its addition went to, after that epoch ends
  * and through restarts: a retry with it in a later epoch, where `current` is
  * another epoch, is refused as a reused key (`IdempotencyKeyReused`), sending
- * and writing nothing. The plan is then saved without `addNow`.
+ * and writing nothing. The plan is then saved without `addNow`. A key that a
+ * top-up through the top-up route already used is refused the same way: that
+ * key ends with its epoch.
  *
  * `PUT /api/marketplace/plan` stays as it was: the plan it saves has no first
  * epoch, so it is in force at once.

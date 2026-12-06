@@ -5,8 +5,9 @@
  * too; a key that names another request refused; an answer lost after the
  * send never sent again, and confirmed once the budgets show it; a refusal
  * before the send leaving the key free; the keys of an ended epoch dropped,
- * but one sent to outlive its epoch kept, the rewrite of the record included;
- * and a record that cannot be read tried again at the next top-up.
+ * but one sent to outlive its epoch kept, the rewrite of the record included,
+ * and a key sent to end with its epoch never kept after it; and a record that
+ * cannot be read tried again at the next top-up.
  */
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -135,6 +136,16 @@ describe('a top-up sent with a key', () => {
     expect((await records()).map((r) => [r.type, r.key])).toEqual([['sent', KEY], ['done', KEY]]);
     // And so it does after another restart, from the rewritten record.
     expect(await codeOf(buyerOf().topUpOnce(next, [service(A, TRAC)], KEY))).toBe('IdempotencyKeyReused');
+    expect(sends).not.toHaveBeenCalled();
+  });
+
+  it('refuses to keep after its epoch a key that a top-up used without keeping it, sending nothing', async () => {
+    const buyer = buyerOf();
+    const first = await buyer.topUpOnce(subscriptionId, [service(A, TRAC)], KEY);
+    const sends = vi.spyOn(chain, 'topUpFromWallet');
+    // The same request, but the key would end with its epoch, and be free again after it.
+    expect(await codeOf(buyer.topUpOnce(subscriptionId, [service(A, TRAC)], KEY, undefined, { keepAfterEpoch: true }))).toBe('IdempotencyKeyReused');
+    expect(await buyer.topUpOnce(subscriptionId, [service(A, TRAC)], KEY)).toEqual(first);
     expect(sends).not.toHaveBeenCalled();
   });
 
