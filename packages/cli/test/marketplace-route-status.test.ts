@@ -3,9 +3,11 @@
  * `GET /api/marketplace/status` against MockChainAdapter: it answers while
  * buying and selling are off and for any valid token, with the running epoch,
  * the chain its config names, the parts that run, the buyer wallet, the role,
- * the identity, the Marketplace graph and the reference rate; a node without
- * a chain, a chain outage and a chain without the marketplace are refused as
- * the other routes refuse them; and `dkg marketplace status` reads it.
+ * the identity, the Marketplace graph and whether it admits the node (by its
+ * admission read, not the node's subscription), and the reference rate; a
+ * node without a chain, a chain outage and a chain without the marketplace
+ * are refused as the other routes refuse them; and `dkg marketplace status`
+ * reads it.
  */
 import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -16,6 +18,7 @@ import { Buyer, BuyerStore, NO_FX } from '@origintrail-official/dkg-marketplace'
 import { ApiClient } from '../src/api-client.js';
 import { registerMarketplaceCommand } from '../src/commands/marketplace.js';
 import { handleMarketplaceRoutes } from '../src/daemon/routes/marketplace.js';
+import { admitsWithin } from '../src/daemon/routes/marketplace-status.js';
 import type { RequestContext } from '../src/daemon/routes/context.js';
 import { requestAuthentication } from './_helpers/request-authentication.js';
 
@@ -28,6 +31,9 @@ let mock: MockChainAdapter;
 let chain: MarketplaceChainAdapter;
 let identityId: bigint;
 
+/** A graph's answer to an admission read: a decision, or a read that fails. */
+type Admission = 'allowed' | 'denied' | 'unavailable' | 'fails';
+
 interface Node {
   chain?: MarketplaceChainAdapter | null;
   config?: Record<string, unknown>;
@@ -36,9 +42,13 @@ interface Node {
   selling?: boolean;
   wallets?: string[];
   subscribed?: Record<string, boolean>;
+  /** Each graph's admission of the node's default agent, by id; refused when not named. */
+  admission?: Record<string, Admission>;
   method?: string;
   admin?: boolean;
 }
+
+let authority: ReturnType<typeof vi.fn>;
 
 async function status(node: Node = {}): Promise<{ status: number; body: any }> {
   const res: any = Object.assign(new EventEmitter(), { statusCode: 0, body: '' });
@@ -48,9 +58,21 @@ async function status(node: Node = {}): Promise<{ status: number; body: any }> {
   const path = '/api/marketplace/status';
   const req: any = Object.assign(new EventEmitter(), { method: node.method ?? 'GET', url: path });
   const subscribed = new Map(Object.entries(node.subscribed ?? {}).map(([id, on]) => [id, { subscribed: on }]));
+  const admission = (id: string): Promise<{ outcome: string }> => {
+    const answer = node.admission?.[id] ?? 'denied';
+    return answer === 'fails' ? Promise.reject(new Error('the read failed')) : Promise.resolve({ outcome: answer });
+  };
+  authority = vi.fn(admission);
   await handleMarketplaceRoutes({
     req, res, url: new URL(`http://127.0.0.1${path}`), path,
-    agent: { marketplaceChain: () => (node.chain === undefined ? chain : node.chain), getSubscribedContextGraphs: () => subscribed },
+    agent: {
+      marketplaceChain: () => (node.chain === undefined ? chain : node.chain),
+      getSubscribedContextGraphs: () => subscribed,
+      findLocalAgentForContextGraph: async () => undefined,
+      listLocalAgents: () => [],
+      getDefaultAgentAddress: () => AGENT,
+      resolveContextGraphSubscriptionBootstrapAuthority: authority,
+    },
     config: { nodeRole: 'edge', ...node.config },
     network: node.network === undefined ? TESTNET : node.network,
     marketplace: node.buyer,
@@ -73,7 +95,7 @@ describe('GET /api/marketplace/status', () => {
     const times = await chain.getEpochTimes();
     const answer = await status({
       config: { nodeRole: 'core', marketplace: { buyerWallet: SECOND.toLowerCase(), fx: { tracUsd: 0.5, asOf: 1_700_000_000 } } },
-      subscribed: { 'testnet-marketplace': true },
+      admission: { 'testnet-marketplace': 'allowed' },
     });
     expect(answer).toEqual({
       status: 200,
@@ -103,15 +125,35 @@ describe('GET /api/marketplace/status', () => {
     expect(answer.body).toMatchObject({ buying: true, selling: true, role: 'edge', buyerWallet: SIGNER.address });
   });
 
-  it("names the node's own graph, else the network's, and says it admitted the node once the node subscribes", async () => {
-    expect((await status({ config: { marketplace: { contextGraphId: 'own-graph' } }, subscribed: { 'own-graph': false } })).body.graph)
-      .toEqual({ id: 'own-graph', admitted: false });
+  it("names the node's own graph, else the network's", async () => {
+    expect((await status({ config: { marketplace: { contextGraphId: 'own-graph' } }, admission: { 'own-graph': 'allowed' } })).body.graph)
+      .toEqual({ id: 'own-graph', admitted: true });
     // A block that names no graph takes the network's, as the buyer and the seller do; a node without a block too.
     expect((await status({ config: { marketplace: { enabled: false } } })).body.graph).toEqual({ id: 'testnet-marketplace', admitted: false });
     expect((await status({ config: {} })).body.graph).toEqual({ id: 'testnet-marketplace', admitted: false });
     // An empty id leaves the node without one, and so does a network that names none.
     expect((await status({ config: { marketplace: { contextGraphId: '' } } })).body.graph).toBeNull();
     expect((await status({ network: { chain: { chainId: 'base:84532' } } })).body.graph).toBeNull();
+  });
+
+  it('says the graph admits the node as its admission read says, not by the subscription: subscribed and refused is not admitted', async () => {
+    const graph = async (answer: Admission, subscribed: boolean) => (await status({
+      config: { marketplace: { contextGraphId: 'own-graph' } }, subscribed: { 'own-graph': subscribed }, admission: { 'own-graph': answer },
+    })).body.graph;
+    expect(await graph('denied', true)).toEqual({ id: 'own-graph', admitted: false });
+    // Read as the node's agent, without taking a subscription for an admission.
+    expect(authority).toHaveBeenCalledWith('own-graph', { callerAgentAddress: AGENT, allowSubscriptionFallback: false });
+    expect(await graph('unavailable', true)).toEqual({ id: 'own-graph', admitted: false });
+    expect(await graph('fails', true)).toEqual({ id: 'own-graph', admitted: false });
+    expect(await graph('allowed', false)).toEqual({ id: 'own-graph', admitted: true });
+  });
+
+  it('takes an admission read that fails, or is not answered in time, for none', async () => {
+    const allowed = Promise.resolve({ callerAgentAddress: AGENT, authority: { outcome: 'allowed' } }) as unknown as Parameters<typeof admitsWithin>[0];
+    await expect(admitsWithin(allowed, 1_000)).resolves.toBe(true);
+    await expect(admitsWithin(Promise.resolve('denied' as const), 1_000)).resolves.toBe(false);
+    await expect(admitsWithin(Promise.reject(new Error('the read failed')), 1_000)).resolves.toBe(false);
+    await expect(admitsWithin(new Promise<never>(() => undefined), 20)).resolves.toBe(false);
   });
 
   it('answers no buyer wallet when the settings name none it can use, and no rate when theirs is not one', async () => {
