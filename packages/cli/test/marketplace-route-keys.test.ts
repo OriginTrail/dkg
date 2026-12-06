@@ -4,8 +4,9 @@
  * a key made for one of the node's local agent integrations, by its id, and
  * one whose budget renews with the plan; GET /keys answering both, with what a
  * renewing key's calls of the running epoch cost, as a revocation answers it;
- * PUT /keys/:keyId changing the renewal; who may call them, and the refusals
- * they map; and the `dkg marketplace keys` commands.
+ * a revocation that holds when the chain cannot be read; PUT /keys/:keyId
+ * changing the renewal; who may call them, and the refusals they map; and the
+ * `dkg marketplace keys` commands.
  */
 import { EventEmitter } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -85,6 +86,19 @@ describe('the access keys', () => {
     expect(listed.every((k: any) => !('secret' in k))).toBe(true);
     // Its revocation answers it the same way.
     expect(await api('POST', `/api/marketplace/keys/${made.body.keyId}/revoke`)).toMatchObject({ status: 200, body: { revoked: true, spent: '0', renewsWithPlan: true } });
+  });
+
+  it('revoke a key when the chain cannot be read, answering it with what all its calls cost', async () => {
+    const { body: made } = await api('POST', '/api/marketplace/keys', { label: 'hermes key', budget: '1000', renewsWithPlan: true });
+    const { epoch } = await chain.getEpochTimes();
+    await gateway!.keys.ledger.recordAccepted(accepted(made.keyId, 300n, epoch - 1), 5);
+    vi.spyOn(chain, 'getEpochTimes').mockRejectedValue(new Error('rpc unreachable'));
+    expect(await api('POST', `/api/marketplace/keys/${made.keyId}/revoke`))
+      .toMatchObject({ status: 200, body: { keyId: made.keyId, revoked: true, spent: '300', renewsWithPlan: true } });
+    // On disk: a restarted node holds it revoked, and refuses its secret.
+    const restarted = new AccessKeys(dir);
+    expect(await restarted.list()).toMatchObject([{ keyId: made.keyId, revoked: true }]);
+    expect(await restarted.check(made.secret, 6)).toMatchObject({ ok: false, code: 'revoked_key' });
   });
 
   it('change whether a key renews, and refuse what they cannot take', async () => {

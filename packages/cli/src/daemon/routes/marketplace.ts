@@ -244,9 +244,12 @@ async function answer(buyer: Buyer, method: string, route: string, ctx: RequestC
   const revoke = /^\/keys\/([^/]+)\/revoke$/.exec(route);
   if (revoke && method === 'POST') {
     const gateway = gatewayOf(ctx);
-    const key = await gateway.keys.revoke(revoke[1]!, Math.floor(Date.now() / 1000), (await gateway.chain.getEpochTimes()).epoch);
+    // Revoked whatever the chain answers. The running epoch only shows a renewing key as GET /keys does; without it,
+    // the key is shown with what all its calls cost.
+    const key = await gateway.keys.revoke(revoke[1]!, Math.floor(Date.now() / 1000));
     if (!key) throw new MarketplaceRefusal('KeyNotFound', [revoke[1]!]);
-    return key;
+    const epoch = await gateway.chain.getEpochTimes().then((t) => t.epoch, () => undefined);
+    return epoch === undefined ? key : (await gateway.keys.list(epoch)).find((k) => k.keyId === key.keyId) ?? key;
   }
 
   const onAccount = /^\/accounts\/([^/]+)\/(buyer-consent|service-spending|buyers)$/.exec(route);
