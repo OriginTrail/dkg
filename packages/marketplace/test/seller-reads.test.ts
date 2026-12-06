@@ -256,20 +256,24 @@ describe('the services the node sells', () => {
     });
     expect(answer.services[0]!.backend.checkedAt).toBeLessThanOrEqual(startedAt);
 
-    // Two buyers' calls, then one failing at the backend; the next price set for that epoch alone.
+    // Two buyers' calls, then one failing at the backend two seconds later by this host's clock; the next price set for
+    // that epoch alone.
     const first = await subscribe(BUYER);
     const second = await subscribe(OTHER_BUYER);
+    const answeredAt = Date.now();
+    const hostClock = vi.spyOn(Date, 'now').mockReturnValue(answeredAt);
     expect(await serve(seller, first, 2)).toEqual(['ok', 'ok']);
-    const answeredAt = Math.floor(Date.now() / 1_000);
     expect(await serve(seller, second, 1)).toEqual(['ok']);
+    hostClock.mockReturnValue(answeredAt + 2_000);
     next = new UpstreamError('the backend answered 500', 500);
     expect(await serve(seller, second, 1, 1)).toEqual(['UpstreamError']);
+    hostClock.mockRestore();
     await seller.setNextPrice(A, 25n);
     answer = await sellerServicesView(seller);
     const service = answer.services[0]!;
     expect(service).toMatchObject({ backend: { state: 'down' }, price: '10', nextPrice: '25', standing: false, demand: { calls: 3, buyers: 2 } });
-    expect(service.backend.lastAnsweredAt).toBeGreaterThanOrEqual(answeredAt);
-    expect(service.backend.checkedAt).toBeGreaterThanOrEqual(service.backend.lastAnsweredAt!);
+    // The failed call moved when the backend was read, and left when it last answered as it was.
+    expect(service.backend).toMatchObject({ checkedAt: Math.floor((answeredAt + 2_000) / 1_000), lastAnsweredAt: Math.floor(answeredAt / 1_000) });
   });
 
   it('shows a backend without an address, and no listing for a seller that publishes no offers', async () => {
