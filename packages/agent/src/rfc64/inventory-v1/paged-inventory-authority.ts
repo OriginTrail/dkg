@@ -10,6 +10,7 @@ import {
   prepareSwmInventoryRemovalInputV1, prepareSwmInventoryUpsertInputV1, Rfc64SwmAuthorInventoryProducerErrorV1,
   type MaintainRfc64SwmAuthorInventoryInputV1, type RemoveRfc64SwmAuthorInventoryInputV1,
 } from '../swm-author-inventory-input-v1.js';
+import { createMainThreadTimeSlice, yieldMainThread } from '../../main-thread-time-slice.js';
 import type {
   PagedCatalogEvidence, PagedInventoryStateV1, PagedSwmInventoryCapabilityV1, PagedSwmInventoryRemovalResultV1,
   PagedSwmInventoryUpsertResultV1, SwmAuthorInventoryErrorFactoryV1, SwmAuthorInventoryMutationV1,
@@ -66,7 +67,6 @@ function parseRoot(text: unknown): Root {
     || Object.keys(root as object).length !== 3) throw new Error('invalid stored root');
   return { id, digest, count };
 }
-const yieldToEventLoop = () => new Promise<void>(resolve => setImmediate(resolve));
 
 /**
  * Signed paged authority for registered private inventories. A flat inventory
@@ -228,7 +228,7 @@ export class PagedInventoryAuthority implements PagedSwmInventoryCapabilityV1 {
       const head = this.host.read(() => this.head(namespace, issuer));
       if (!head && !converted) {
         // Reading and checking a large flat inventory is the longest step: let other work run first.
-        await yieldToEventLoop();
+        await yieldMainThread();
         // The flat read owns its own transaction; never nest it inside a page transaction.
         const legacy = this.host.legacy(namespace, issuer);
         if (legacy) {
@@ -329,8 +329,10 @@ export class PagedInventoryAuthority implements PagedSwmInventoryCapabilityV1 {
     }
     assertLocalSwmInventoryBinding(legacy);
     await verifyControlEnvelopeIssuerSignatureV1(legacy.head);
-    await yieldToEventLoop();
+    await yieldMainThread();
     const source = legacy.head.objectDigest as Digest32V1;
+    // Batches commit one by one; other work runs between them, never inside a transaction.
+    const slice = createMainThreadTimeSlice();
     let root: Root = null;
     for (;;) {
       const cursor = this.host.write('stage verified flat inventory pages', () => {
@@ -365,7 +367,7 @@ export class PagedInventoryAuthority implements PagedSwmInventoryCapabilityV1 {
       if (!cursor) return;
       root = cursor.after;
       if (cursor.next === legacy.rows.length) break;
-      await yieldToEventLoop();
+      await slice();
     }
     // Even a resumed conversion checks every signed flat row against the final root.
     for (let start = 0; start < legacy.rows.length; start += CONVERSION_BATCH_ROWS) {
@@ -379,7 +381,7 @@ export class PagedInventoryAuthority implements PagedSwmInventoryCapabilityV1 {
         return false;
       });
       if (alreadyActive) return;
-      await yieldToEventLoop();
+      await slice();
     }
     const signed = await signPagedInventoryHead({ namespace, scope: request.scope, issuer, root, signer: request.signer,
       issuedAt: latestTime(request.issuedAt, legacy.head.payload.issuedAt),
