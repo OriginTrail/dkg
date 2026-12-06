@@ -4,7 +4,8 @@
  * on a clock the tests set: what selling needs, with selling on and off, and
  * what an offer costs, from an offer like the one the node would publish or
  * from its published asset; each service with its backend, prices, demand,
- * offer and the other sellers' prices; landing, with receipts by state, the
+ * offer and the other sellers' prices, call services beside the models with
+ * their definitions and their backends' times; landing, with receipts by state, the
  * reverted batches the ledger now keeps, and the settings the seller runs
  * with; the node's wallets by role; and the estimate of the batches the gas
  * covers.
@@ -17,6 +18,7 @@ import { ethers } from 'ethers';
 import {
   MockChainAdapter,
   SERVICE_CLASS_INFERENCE,
+  SERVICE_CLASS_QUERY,
   marketplaceChainOf,
   signServiceRequest,
   type EpochTimes,
@@ -25,6 +27,7 @@ import {
   type ServiceRequest,
 } from '@origintrail-official/dkg-chain';
 import {
+  CALL_OFFERS,
   DEFAULT_BATCH_GAS,
   DEFAULT_LANDING,
   Seller,
@@ -32,6 +35,8 @@ import {
   TERM_EPOCHS,
   UpstreamError,
   batchesCovered,
+  callOfferBytes,
+  callServiceIdOf,
   connectorOf,
   landingPageView,
   offerBytes,
@@ -41,13 +46,18 @@ import {
   serviceIdOf,
   walletsView,
   type BatchRecord,
+  type CallOffer,
+  type CallServiceOffer,
+  type CatalogQueryDefinition,
   type Completion,
   type Connector,
   type Gateway,
   type Offer,
   type OfferAssets,
+  type SellerCallSetting,
   type ServiceOffer,
 } from '../src/index.js';
+import { FakeCallBackend, INPUTS, SOLD_GRAPH, definitionOf, operationOf } from './fixtures/call-services.js';
 
 const SELLER = new ethers.Wallet(`0x${'22'.repeat(32)}`);
 const SESSION = new ethers.Wallet(`0x${'33'.repeat(32)}`);
@@ -59,6 +69,9 @@ const PRICE = 10n;
 const HOUR = 3_600;
 const BODY = { messages: [{ role: 'user' as const, content: 'synthetic question' }], max_tokens: 50 };
 const ETH_100 = 100n * 10n ** 18n;
+const SAVED = definitionOf() as CatalogQueryDefinition;
+const CALL = callServiceIdOf(SAVED);
+const CALL_PRICE = 50n;
 
 let dir: string;
 let mock: MockChainAdapter;
@@ -67,6 +80,9 @@ let domain: MarketplaceDomain;
 let clock: number;
 let next: Completion | Error;
 let host: string | undefined;
+let callBackend: FakeCallBackend;
+/** The sellers a test started, stopped before its folder goes. */
+const running: Seller[] = [];
 
 const backend: Connector = {
   kind: 'openai',
@@ -92,30 +108,49 @@ function memoryAssets(): OfferAssets {
   };
 }
 
-async function started(options: { offers?: OfferAssets; capacity?: number | null; backendTimeoutMs?: number; model?: string } = {}): Promise<Seller> {
-  const model = options.model ?? MODEL;
+/** A call service's settings at `CALL_PRICE`: `SAVED`'s, its backend `callBackend`, unless given. */
+const callService = (over: Partial<SellerCallSetting> = {}): SellerCallSetting =>
+  ({ serviceId: CALL, pricePerUnit: CALL_PRICE, capacity: 2, timeoutMs: 30_000, maxRows: 100, maxResultBytes: 65_536, backend: callBackend, ...over });
+
+async function started(options: {
+  offers?: OfferAssets; capacity?: number | null; backendTimeoutMs?: number; model?: string | null; calls?: SellerCallSetting[];
+} = {}): Promise<Seller> {
+  const model = options.model === undefined ? MODEL : options.model;
   const seller = new Seller({
     chain, dir, signer: SELLER.address, peerId: 'seller-peer', wallets: [SELLER.address], stopServingSeconds: 240, tickSeconds: 300,
     landing: { ...DEFAULT_LANDING, landingIntervalMinutes: 60, nearLimitShare: 0.25 },
-    services: [{
+    services: model === null ? [] : [{
       model, serviceId: serviceIdOf(model), pricePerUnit: PRICE, capacity: options.capacity === undefined ? 4 : options.capacity, provenance: 'upstream-claimed', connector: backend,
       tools: true, ...(options.backendTimeoutMs ? { backendTimeoutMs: options.backendTimeoutMs } : {}),
     }],
+    ...(options.calls ? { calls: options.calls } : {}),
     ...(options.offers ? { offers: options.offers } : {}),
   });
+  running.push(seller);
   await seller.load();
   await seller.tick();
   return seller;
 }
 
-/** A subscription of this epoch for `buyer`, funding the service. */
-async function subscribe(buyer: string): Promise<string> {
+/** A subscription of this epoch for `buyer`, funding the model's service, or else the one given. */
+async function subscribe(buyer: string, serviceId = A, serviceClass = SERVICE_CLASS_INFERENCE): Promise<string> {
   const { epoch } = await chain.getEpochTimes();
   await chain.approveServiceSubscriptionsWallet(10n ** 24n, { from: buyer });
   return (await chain.fundFromWallet({
     epoch, sessionKey: SESSION.address, planDigest: ethers.ZeroHash,
-    budgets: [{ serviceId: A, serviceClass: SERVICE_CLASS_INFERENCE, value: 10n ** 6n, maxPricePerUnit: 100n }],
+    budgets: [{ serviceId, serviceClass, value: 10n ** 6n, maxPricePerUnit: 100n }],
   }, { from: buyer })).subscriptionId;
+}
+
+/** One call to the call service, its nonce `nonce`: `ok`, or the refusal's code. */
+async function serveCall(seller: Seller, subscriptionId: string, nonce = 0): Promise<string> {
+  const { now } = await chain.getEpochTimes();
+  const request: ServiceRequest = {
+    subscriptionId, serviceId: CALL, seller: seller.gate.identityId, nonce: BigInt(nonce), pricePerUnit: CALL_PRICE,
+    maxUnits: 1n, maxValueWei: CALL_PRICE, issuedAt: now, expiry: now + 600,
+  };
+  const answer = await seller.serve({ request: requestToWire(request), signature: signServiceRequest(SESSION.privateKey, domain, request), body: { inputs: INPUTS } }, 'buyer-peer');
+  return answer.ok ? 'ok' : answer.code;
 }
 
 async function serve(seller: Seller, subscriptionId: string, n: number, from = 0): Promise<string[]> {
@@ -146,10 +181,12 @@ beforeEach(async () => {
   domain = (await chain.getMarketplaceContracts()).requestDomain;
   next = { content: 'synthetic answer', promptTokens: 12, completionTokens: 8 };
   host = 'gpu-1.local:8080';
+  callBackend = new FakeCallBackend();
   clock = HOUR;
 });
 afterEach(async () => {
   vi.restoreAllMocks();
+  await Promise.all(running.splice(0).map((seller) => seller.stop()));
   await rm(dir, { recursive: true, force: true });
 });
 
@@ -292,7 +329,7 @@ describe('the services the node sells', () => {
       offer(91n, A, 30n), offer(self, A, PRICE), offer(92n, A, 20n), offer(93n, A, 5n), offer(94n, A, 40n), offer(92n, `0x${'99'.repeat(32)}`, 1n),
     ]);
     const isMember = vi.spyOn(chain, 'isShardingTableMember').mockImplementation(async (id) => id !== 93n);
-    const gateway = { chain, router: { offersOf } } as unknown as Gateway;
+    const gateway = { chain, router: { offersOf, callOffersOf: async (): Promise<CallOffer[]> => [] } } as unknown as Gateway;
     const { epoch } = await chain.getEpochTimes();
     expect((await sellerServicesView(seller, gateway)).services[0]!.others).toEqual([
       { seller: 92, price: '20', priceTrac: ethers.formatEther(20n) },
@@ -312,6 +349,124 @@ describe('the services the node sells', () => {
     expect((await sellerServicesView(seller, gateway)).services[0]!.others).toEqual([]);
     offersOf.mockRejectedValueOnce(new Error('the graph cannot be read'));
     expect((await sellerServicesView(seller, gateway)).services[0]!.others).toBeNull();
+  });
+});
+
+describe('call services', () => {
+  it("lists each after the models, with its definition, limits, prices, listing and offer, and its backend's times", async () => {
+    const before = Math.floor(Date.now() / 1_000);
+    const seller = await started({ offers: memoryAssets(), calls: [callService()] });
+    // The tick started a run of each offer job; these follow them.
+    await seller.offers!.run();
+    await seller.callOffers!.run();
+    let answer = await sellerServicesView(seller);
+    const { epoch, now } = await chain.getEpochTimes();
+    expect(answer.services.map((s) => s.serviceId)).toEqual([A, CALL]);
+    const call = answer.services[1]!;
+    expect(call).toEqual({
+      serviceId: CALL, kind: 'catalog-query', name: 'Devices on a line', target: SAVED.queryIri, unit: 'call',
+      description: 'Devices on one line, with their temperature',
+      listing: { listed: true, kaId: expect.any(String), validUntilEpoch: epoch + TERM_EPOCHS, withdrawn: false }, paused: false,
+      backend: { state: 'up', host: '', checkedAt: expect.any(Number), lastAnsweredAt: null },
+      contextGraphId: SOLD_GRAPH, parameters: SAVED.parameters, capacity: 2, timeoutMs: 30_000, maxRows: 100, maxResultBytes: 65_536,
+      price: '50', priceTrac: ethers.formatEther(50n), nextPrice: '50', nextPriceTrac: ethers.formatEther(50n), standing: true,
+      others: null, demand: { calls: 0, buyers: 0 }, offer: { kaId: expect.any(String), validUntilEpoch: epoch + TERM_EPOCHS, signedAt: now },
+    });
+    // Its own asset, not the model's.
+    expect(call.listing!.kaId).toBe(call.offer!.kaId);
+    expect(call.offer!.kaId).not.toBe(answer.services[0]!.offer!.kaId);
+    expect(call.backend.checkedAt).toBeGreaterThanOrEqual(before);
+
+    // Its definition read again five seconds later by this host's clock; a call answered two seconds after that, and
+    // one whose run fails two seconds after that.
+    const at = Date.now();
+    const hostClock = vi.spyOn(Date, 'now').mockReturnValue(at + 5_000);
+    await seller.tick();
+    const subscriptionId = await subscribe(BUYER, CALL, SERVICE_CLASS_QUERY);
+    hostClock.mockReturnValue(at + 7_000);
+    expect(await serveCall(seller, subscriptionId)).toBe('ok');
+    hostClock.mockReturnValue(at + 9_000);
+    callBackend.next = new Error('the backend failed');
+    expect(await serveCall(seller, subscriptionId, 1)).toBe('UpstreamError');
+    hostClock.mockRestore();
+    answer = await sellerServicesView(seller);
+    expect(answer.services[1]).toMatchObject({
+      backend: { state: 'up', checkedAt: Math.floor((at + 5_000) / 1_000), lastAnsweredAt: Math.floor((at + 7_000) / 1_000) },
+      demand: { calls: 1, buyers: 1 },
+    });
+
+    // Its definition can no longer be sold: down, and named as its offer last published it.
+    callBackend.definition = null;
+    await seller.tick();
+    expect((await sellerServicesView(seller)).services[1]).toMatchObject({
+      backend: { state: 'down' }, name: 'Devices on a line', target: SAVED.queryIri, contextGraphId: SOLD_GRAPH, parameters: SAVED.parameters,
+    });
+  });
+
+  it('names one by what its settings say while its definition is unknown: never read nor published, or an operation sold no more', async () => {
+    callBackend.definition = new Error('the catalog cannot be read');
+    const operations = new FakeCallBackend(operationOf());
+    const operation = { contextGraphId: SOLD_GRAPH, operationIri: operationOf().operationIri };
+    // An operation's service id is read with its definition.
+    const seller = await started({ model: null, calls: [callService(), callService({ serviceId: undefined, backend: operations, operation })] });
+    const operationId = callServiceIdOf(operationOf());
+    expect((await sellerServicesView(seller)).services).toEqual([
+      expect.objectContaining({ serviceId: CALL, kind: 'catalog-query', name: CALL, target: '', backend: expect.objectContaining({ state: 'down' }), listing: null, offer: null }),
+      expect.objectContaining({ serviceId: operationId, kind: 'graph-operation', name: 'Hottest device', target: operation.operationIri, backend: expect.objectContaining({ state: 'up' }) }),
+    ]);
+    const [saved] = (await sellerServicesView(seller)).services;
+    expect(saved).not.toHaveProperty('description');
+    expect(saved).not.toHaveProperty('contextGraphId');
+    expect(saved).not.toHaveProperty('parameters');
+
+    // The operation's approval withdrawn, with no offer published: named by its id, its target and graph its settings'.
+    operations.definition = null;
+    await seller.tick();
+    const sold = (await sellerServicesView(seller)).services[1]!;
+    expect(sold).toMatchObject({ serviceId: operationId, kind: 'graph-operation', name: operationId, target: operation.operationIri, contextGraphId: SOLD_GRAPH, backend: { state: 'down' } });
+    expect(sold).not.toHaveProperty('parameters');
+  });
+
+  it('counts call services for what selling needs, and sizes an offer by the longest the node would publish', async () => {
+    const seller = await started({ calls: [callService()] });
+    const cost = vi.spyOn(chain, 'getRequiredPublishTokenAmount').mockResolvedValue(400n);
+    const input = { chain, role: 'core' as const, wallets: [SELLER.address], models: [], graph: null, peerId: 'seller-peer' };
+    expect(await readinessView({ ...input, seller })).toMatchObject({ services: 2, offerCost: '400' });
+    // The call service's offer, which carries its definition, is longer than the model's.
+    const { epoch, now } = await chain.getEpochTimes();
+    const most = (1n << 96n) - 1n;
+    const like: CallServiceOffer = {
+      seller: seller.gate.identityId, serviceId: CALL, peerId: 'seller-peer', pricePerUnit: most, priceEpoch: epoch, nextPricePerUnit: most,
+      validUntilEpoch: epoch + TERM_EPOCHS, withdrawn: false, signedAt: now, signature: `0x${'f'.repeat(130)}`,
+      ...CALL_OFFERS.terms({ serviceId: CALL, definition: SAVED, maxRows: 100, maxResultBytes: 65_536, timeoutMs: 30_000, capacity: 2 }),
+    };
+    expect(cost).toHaveBeenCalledWith(callOfferBytes(like), TERM_EPOCHS);
+    // With selling off, the call services the settings list are counted.
+    expect(await readinessView({ ...input, models: [MODEL], calls: 2 })).toMatchObject({ services: 3, selling: false });
+  });
+
+  it('prices an offer by a published call offer when the node sells call services only', async () => {
+    const seller = await started({ model: null, calls: [callService()], offers: memoryAssets() });
+    await seller.callOffers!.run();
+    const cost = vi.spyOn(chain, 'getRequiredPublishTokenAmount');
+    const readiness = await readinessView({ chain, role: 'core', wallets: [SELLER.address], seller, models: [], graph: null, peerId: 'seller-peer' });
+    expect(cost).toHaveBeenCalledWith(2_048n, TERM_EPOCHS);
+    expect(readiness.services).toBe(1);
+  });
+
+  it("lists the other sellers' prices of a call service from their call offers", async () => {
+    const seller = await started({ calls: [callService()] });
+    const offersOf = vi.fn(async (): Promise<Offer[]> => [{ seller: 91n, serviceId: A, pricePerUnit: 30n } as Offer]);
+    const callOffer = (sellerId: bigint, price: bigint) => ({ seller: sellerId, serviceId: CALL, pricePerUnit: price }) as CallOffer;
+    const callOffersOf = vi.fn(async (): Promise<CallOffer[]> => [callOffer(91n, 60n), callOffer(seller.gate.identityId, CALL_PRICE), callOffer(92n, 40n)]);
+    vi.spyOn(chain, 'isShardingTableMember').mockResolvedValue(true);
+    const gateway = { chain, router: { offersOf, callOffersOf } } as unknown as Gateway;
+    const { epoch } = await chain.getEpochTimes();
+    expect((await sellerServicesView(seller, gateway)).services.map((s) => s.others)).toEqual([
+      [{ seller: 91, price: '30', priceTrac: ethers.formatEther(30n) }],
+      [{ seller: 92, price: '40', priceTrac: ethers.formatEther(40n) }, { seller: 91, price: '60', priceTrac: ethers.formatEther(60n) }],
+    ]);
+    expect(callOffersOf).toHaveBeenCalledWith([epoch]);
   });
 });
 

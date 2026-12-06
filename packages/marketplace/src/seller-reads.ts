@@ -4,8 +4,8 @@
  * What the node API's seller reads return (OT-RFC-27), each typed with the answer the Operate pages read, which they
  * import from here:
  *   - what selling needs (`Readiness`), as the node stands now: it answers while selling is off;
- *   - each service the node sells (`SellerServicesAnswer`): its listing, its backend, this and the next epoch's price,
- *     the other sellers' prices while buying is on, and this epoch's calls and buyers;
+ *   - each service the node sells (`SellerServicesAnswer`), models and call services alike: its listing, its backend,
+ *     this and the next epoch's price, the other sellers' prices while buying is on, and this epoch's calls and buyers;
  *   - landing (`LandingPage`): this epoch's receipts by the state each is in now and what they are worth, what landing
  *     needs, the batches whose fate is known, reverted ones too, and the landing settings the seller runs with;
  *   - every wallet of the node with its roles and funds (`WalletsAnswer`).
@@ -16,12 +16,16 @@
  */
 import { ethers } from 'ethers';
 import { SERVICE_CLASS_INFERENCE, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
+import { callTargetOf, type CatalogQueryDefinition } from './calls.js';
 import type { Gateway } from './gateway.js';
 import { DEFAULT_LANDING } from './landing.js';
 import type { BatchRecord, ReceiptState } from './ledger.js';
+import type { OfferQuad } from './offer-codec.js';
 import { TERM_EPOCHS, type Listing } from './offer-job.js';
+import { CALL_OFFERS, callServiceOfferQuads, type CallServiceOffer, type OfferedCall } from './offers-call.js';
 import { serviceIdOf, serviceOfferQuads, type ServiceOffer } from './offers.js';
 import { batchView, gateView, landingView } from './operate.js';
+import type { SellerCallService } from './seller-call.js';
 import { DEFAULT_BACKEND_TIMEOUT_MS, type Seller, type SellerService } from './seller.js';
 import { amount } from './views.js';
 
@@ -61,11 +65,12 @@ export interface Readiness {
   /**
    * About what publishing or extending one offer costs for `TERM_EPOCHS` epochs at the stake-weighted ask, paid by an
    * operational wallet that holds it, gas aside: no Conviction discount covers an extension. Read from the bytes of an
-   * offer the node published, or else of an offer like the one it would publish.
+   * offer the node published, or else of the longest it would publish now: a model's, or a call service's whose
+   * definition can be sold. While selling is off, a model's sizes it: a call service's definition is read once selling runs.
    */
   offerCost: string;
   offerCostTrac: string;
-  /** The services the seller sells, or the settings list while selling is off. */
+  /** The services the seller sells, models and call services, or those the settings list while selling is off. */
   services: number;
   /** Whether the node has a proof score this epoch: landing needs one, listing does not. */
   proved: boolean;
@@ -73,15 +78,24 @@ export interface Readiness {
   stakingUrl: string | null;
 }
 
-/** What the node sells as a service: a model, today. */
+/** What the node sells as a service: a model, a saved query of a graph's catalog, or an approved Graph Computer operation. */
 export type SellerServiceKind = 'model' | 'catalog-query' | 'graph-operation';
 
-/** A service's backend: answering or not, as its last call went, its host, and when, by this host's clock in seconds. */
+/** A saved query's parameter, as its catalog defines it. */
+export type CallParameter = CatalogQueryDefinition['parameters'][number];
+
+/**
+ * A service's backend, by this host's clock in seconds. A model's: answering or not, as its last call went, its host,
+ * and when. A call service's: up while its definition, as last read, can be sold, and down while it cannot; it has no host.
+ */
 export interface BackendStatus {
   state: 'up' | 'down';
   /** The backend's host and port, never its path, query or key; empty when the backend has no address. */
   host: string;
-  /** When its state was last read: its last buyer's call, or the node's start before any. */
+  /**
+   * When its state was last read, or the node's start before it was: a model's last buyer's call; a call service's
+   * last read of its definition.
+   */
   checkedAt: number;
   /** When it last answered a buyer's call since the node started; `null` before it has. */
   lastAnsweredAt: number | null;
@@ -98,23 +112,39 @@ export interface OtherSellerPrice {
 export interface OfferingDetail {
   serviceId: string;
   kind: SellerServiceKind;
-  /** The model's name: its URN after the last colon. */
+  /**
+   * The model's name, its URN after the last colon; or the saved query's or program's name, as its definition was last
+   * read or published, and else its service id.
+   */
   name: string;
-  /** The model's URN. */
+  /**
+   * The model's URN, or the IRI a call service sells: its saved query's or operation's; empty for a saved query whose
+   * definition was never read or published.
+   */
   target: string;
   unit: 'token' | 'call';
+  /** A call service's definition's description, when it has one. */
+  description?: string;
   /** Its offer in the catalog; `null` while the node runs without the job that publishes offers. */
   listing: Listing | null;
   /** The node cannot pause a service yet. */
   paused: boolean;
   backend: BackendStatus;
-  /** Whether it takes tool calls now: its settings say so, and its backend has not refused them since the node started. */
-  tools: boolean;
-  provenance: 'weights-pinned' | 'upstream-claimed';
+  /** A model's: whether it takes tool calls now: its settings say so, and its backend has not refused them since the node started. */
+  tools?: boolean;
+  /** A model's. */
+  provenance?: 'weights-pinned' | 'upstream-claimed';
+  /** A call service's: the context graph its definition names. */
+  contextGraphId?: string;
+  /** A saved query's: the parameters a buyer gives values for. */
+  parameters?: CallParameter[];
   /** Calls taken at once, as its offer states it; `null` when the settings state none. */
   capacity: number | null;
   /** Its backend's time limit, in milliseconds. */
   timeoutMs: number;
+  /** A call service's: a call's output, at most this many rows and bytes. */
+  maxRows?: number;
+  maxResultBytes?: number;
   /** This epoch's price, frozen, and the next epoch's, in wei per unit. */
   price: string;
   priceTrac: string;
@@ -228,12 +258,22 @@ export function batchesCovered(eth: bigint, gasPrice: bigint, landed: readonly B
   return each > 0n ? Number(eth / each) : 0;
 }
 
-/** The bytes of an offer's quads, written as N-Quads: about what its asset stores. */
-export function offerBytes(offer: ServiceOffer): bigint {
-  const text = serviceOfferQuads(offer)
+/** The bytes of quads written as N-Quads: about what an offer's asset stores. */
+function quadsBytes(quads: readonly OfferQuad[]): bigint {
+  const text = quads
     .map((q) => `<${q.subject}> <${q.predicate}> ${q.object.startsWith('"') ? q.object : `<${q.object}>`} .\n`)
     .join('');
   return BigInt(new TextEncoder().encode(text).length);
+}
+
+/** The bytes of an offer's quads, written as N-Quads: about what its asset stores. */
+export function offerBytes(offer: ServiceOffer): bigint {
+  return quadsBytes(serviceOfferQuads(offer));
+}
+
+/** The bytes of a call service's offer's quads, as `offerBytes` counts a model's. */
+export function callOfferBytes(offer: CallServiceOffer): bigint {
+  return quadsBytes(callServiceOfferQuads(offer));
 }
 
 /** The gas price landing pays about: the base fee now, or the landing's ceiling on a chain that says none. */
@@ -246,14 +286,26 @@ async function fundsOf(chain: MarketplaceChainAdapter, wallets: readonly string[
   return Promise.all(wallets.map(async (address) => ({ address, ...(await chain.getWalletBalances(address)) })));
 }
 
-/** An offer of `model` as the node would sign it now, its prices and signature as long as they come: what sizes its quads. */
-function offerLike(model: string, seller: bigint, peerId: string, times: { epoch: number; now: number }): ServiceOffer {
+/** What every offer the node would sign now carries, its prices and signature as long as they come: what sizes its quads. */
+function signedLike(seller: bigint, serviceId: string, peerId: string, times: { epoch: number; now: number }) {
   const most = (1n << 96n) - 1n;
   return {
-    seller, serviceId: serviceIdOf(model), serviceClass: SERVICE_CLASS_INFERENCE, unit: 'token', model, provenance: 'upstream-claimed',
-    capacity: null, peerId, pricePerUnit: most, priceEpoch: times.epoch, nextPricePerUnit: most, validUntilEpoch: times.epoch + TERM_EPOCHS,
+    seller, serviceId, peerId, pricePerUnit: most, priceEpoch: times.epoch, nextPricePerUnit: most, validUntilEpoch: times.epoch + TERM_EPOCHS,
     withdrawn: false, signedAt: times.now, signature: `0x${'f'.repeat(130)}`,
   };
+}
+
+/** An offer of `model` as the node would sign it now. */
+function offerLike(model: string, seller: bigint, peerId: string, times: { epoch: number; now: number }): ServiceOffer {
+  return {
+    ...signedLike(seller, serviceIdOf(model), peerId, times), serviceClass: SERVICE_CLASS_INFERENCE, unit: 'token', model, provenance: 'upstream-claimed',
+    capacity: null,
+  };
+}
+
+/** A call service's offer as the node would sign it now. */
+function callOfferLike(offered: OfferedCall, seller: bigint, peerId: string, times: { epoch: number; now: number }): CallServiceOffer {
+  return { ...signedLike(seller, offered.serviceId, peerId, times), ...CALL_OFFERS.terms(offered) };
 }
 
 export interface ReadinessInput {
@@ -265,6 +317,8 @@ export interface ReadinessInput {
   seller?: Seller;
   /** The models the settings list, read while selling is off. */
   models: readonly string[];
+  /** How many call services the settings list, read while selling is off; none unless given. */
+  calls?: number;
   graph: { id: string; admitted: boolean } | null;
   /** The node's libp2p peer id, which an offer names. */
   peerId: string;
@@ -274,17 +328,22 @@ export async function readinessView(input: ReadinessInput): Promise<Readiness> {
   const { chain, seller } = input;
   const [times, identityId] = await Promise.all([chain.getEpochTimes(), chain.getIdentityId()]);
   const models = seller ? [...seller.services.values()].map((s) => s.model) : [...input.models];
-  // The bytes of an offer it published, or else of the longest it would publish.
-  const published = seller?.offers && [...seller.services.keys()].map((id) => seller.offers!.publishedOf(id)).find((p) => p !== undefined);
+  const callIds = seller?.calls.listed() ?? [];
+  const calls = seller ? callIds.length : (input.calls ?? 0);
+  // The bytes of an offer it published, of either kind, or else of the longest it would publish.
+  const published = seller && ([...seller.services.keys()].map((id) => seller.offers?.publishedOf(id)).find((p) => p !== undefined)
+    ?? callIds.map((id) => seller.callOffers?.publishedOf(id)).find((p) => p !== undefined));
   const longest = models.reduce((a, b) => (b.length > a.length ? b : a), '');
+  const sized = () => [
+    offerBytes(offerLike(longest, identityId, input.peerId, times)),
+    ...(seller?.calls.offered() ?? []).map((o) => callOfferBytes(callOfferLike(o, identityId, input.peerId, times))),
+  ].reduce((a, b) => (b > a ? b : a));
   const [gate, score, funds, gasPrice, bytes] = await Promise.all([
     gateView(chain, identityId),
     identityId > 0n ? chain.getNodeEpochScore(times.epoch, identityId) : 0n,
     fundsOf(chain, input.wallets),
     gasPriceOf(chain, (seller?.landing ?? DEFAULT_LANDING).baseFeeCeiling),
-    published
-      ? chain.getKnowledgeAssetUpdateContext(BigInt(published.kaId)).then((c) => c.byteSize)
-      : offerBytes(offerLike(longest, identityId, input.peerId, times)),
+    published ? chain.getKnowledgeAssetUpdateContext(BigInt(published.kaId)).then((c) => c.byteSize) : sized(),
   ]);
   const offerCost = await chain.getRequiredPublishTokenAmount(bytes, TERM_EPOCHS);
   return {
@@ -303,7 +362,7 @@ export async function readinessView(input: ReadinessInput): Promise<Readiness> {
       batches: batchesCovered(funds.reduce((sum, w) => sum + w.eth, 0n), gasPrice, seller?.ledger.landedBatches(GAS_SAMPLE) ?? []),
     },
     ...amount('offerCost', offerCost),
-    services: models.length,
+    services: models.length + calls,
     proved: score > 0n,
     stakingUrl: null,
   };
@@ -324,11 +383,15 @@ function demandOf(seller: Seller, epoch: number): Map<string, { calls: number; b
   return demand;
 }
 
-/** Per service, the other sellers' prices in `epoch`, cheapest first, of sellers in the sharding table, as the gateway's router reads offers. */
+/**
+ * Per service, models' and call services' alike, the other sellers' prices in `epoch`, cheapest first, of sellers in
+ * the sharding table, as the gateway's router reads offers.
+ */
 async function othersOf(gateway: Gateway, self: bigint, epoch: number): Promise<Map<string, OtherSellerPrice[]>> {
   const members = new Map<bigint, boolean>();
   const offers = new Map<string, Array<{ seller: bigint; price: bigint }>>();
-  for (const o of await gateway.router.offersOf([epoch])) {
+  const [models, calls] = await Promise.all([gateway.router.offersOf([epoch]), gateway.router.callOffersOf([epoch])]);
+  for (const o of [...models, ...calls]) {
     if (o.seller === self) continue;
     if (!members.has(o.seller)) members.set(o.seller, await gateway.chain.isShardingTableMember(o.seller));
     if (!members.get(o.seller)) continue;
@@ -383,13 +446,66 @@ async function offeringDetail(
   };
 }
 
-/** Every service the seller sells; the other sellers' prices from the gateway, while buying is on. */
+/**
+ * A call service's detail: its definition as read now, or else as its offer was last published, which names what it
+ * sold while it cannot be sold now.
+ */
+async function callOfferingDetail(
+  seller: Seller,
+  service: SellerCallService,
+  epoch: number,
+  demand: Map<string, { calls: number; buyers: Set<string> }>,
+  others: Map<string, OtherSellerPrice[]> | undefined,
+): Promise<OfferingDetail> {
+  const id = service.serviceId;
+  const { price, nextPrice } = await seller.pricesOf(id);
+  const sold = seller.calls.definitionOf(id);
+  const published = seller.callOffers?.publishedOf(id);
+  const definition = sold ?? published?.offer.definition;
+  const graph = definition?.contextGraphId ?? service.operation?.contextGraphId;
+  const times = seller.calls.timesOf(id);
+  const answeredAt = times?.answeredAt ?? null;
+  const d = demand.get(id);
+  return {
+    serviceId: id,
+    kind: definition?.kind ?? (service.operation ? 'graph-operation' : 'catalog-query'),
+    name: definition?.name ?? id,
+    target: definition ? callTargetOf(definition) : (service.operation?.operationIri ?? ''),
+    unit: 'call',
+    ...(definition?.description ? { description: definition.description } : {}),
+    listing: seller.listingOf(id, epoch),
+    paused: false,
+    backend: {
+      state: sold ? 'up' : 'down',
+      host: '',
+      checkedAt: secondsOf(times?.checkedAt ?? Date.now()),
+      lastAnsweredAt: answeredAt === null ? null : secondsOf(answeredAt),
+    },
+    ...(graph ? { contextGraphId: graph } : {}),
+    ...(definition?.kind === 'catalog-query' ? { parameters: definition.parameters } : {}),
+    capacity: service.capacity,
+    timeoutMs: service.timeoutMs,
+    maxRows: service.maxRows,
+    maxResultBytes: service.maxResultBytes,
+    ...amount('price', price),
+    ...amount('nextPrice', nextPrice),
+    standing: nextPrice === service.pricePerUnit,
+    others: others ? (others.get(id) ?? []) : null,
+    demand: { calls: d?.calls ?? 0, buyers: d?.buyers.size ?? 0 },
+    offer: published ? { kaId: published.kaId, validUntilEpoch: published.offer.validUntilEpoch, signedAt: published.offer.signedAt } : null,
+  };
+}
+
+/** Every service the seller sells, models then call services; the other sellers' prices from the gateway, while buying is on. */
 export async function sellerServicesView(seller: Seller, gateway?: Gateway): Promise<SellerServicesAnswer> {
   const [{ epoch }, identityId] = await Promise.all([seller.chain.getEpochTimes(), seller.chain.getIdentityId()]);
   // A read of the offers that fails leaves the other sellers' prices unknown, and the services shown.
   const others = gateway ? await othersOf(gateway, identityId, epoch).catch(() => undefined) : undefined;
   const demand = demandOf(seller, epoch);
-  const services = await Promise.all([...seller.services.values()].map((s) => offeringDetail(seller, s, epoch, demand, others)));
+  const services = await Promise.all([
+    ...[...seller.services.values()].map((s) => offeringDetail(seller, s, epoch, demand, others)),
+    ...seller.calls.listed().map((id) => callOfferingDetail(seller, seller.calls.services.get(id)!, epoch, demand, others)),
+  ]);
   return { epoch, services };
 }
 

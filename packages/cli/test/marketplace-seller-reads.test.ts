@@ -119,6 +119,12 @@ describe('what selling needs', () => {
     expect((await api('GET', '/api/marketplace/seller/readiness')).body.graph).toEqual({ id: 'network-marketplace', admitted: false });
     admission = 'allowed';
     expect((await api('GET', '/api/marketplace/seller/readiness')).body.graph).toEqual({ id: 'network-marketplace', admitted: true });
+    // The call services the settings list count too: saved queries and operations.
+    const calls = [{ kind: 'catalog-query' }, { kind: 'graph-operation' }, { kind: 'model' }, null];
+    config = { nodeRole: 'core', marketplace: { seller: { enabled: false, services: [{ model: MODEL }], calls } } };
+    expect((await api('GET', '/api/marketplace/seller/readiness')).body.services).toBe(3);
+    config = { nodeRole: 'core', marketplace: { seller: { enabled: false, services: [{ model: MODEL }], calls: 'none' } } };
+    expect((await api('GET', '/api/marketplace/seller/readiness')).body.services).toBe(1);
   });
 
   it('takes an admission read that fails, or answers too late, as none', async () => {

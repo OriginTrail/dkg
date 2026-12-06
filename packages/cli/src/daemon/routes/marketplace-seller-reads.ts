@@ -129,6 +129,12 @@ function configuredModels(ctx: RequestContext): string[] {
   return Array.isArray(services) ? services.flatMap((s) => (typeof s?.model === 'string' ? [s.model] : [])) : [];
 }
 
+/** How many call services the node config lists to sell, saved queries and operations, read as the settings hold them. */
+function configuredCalls(ctx: RequestContext): number {
+  const calls = (ctx.config.marketplace as MarketplaceConfig | undefined)?.seller?.calls;
+  return Array.isArray(calls) ? calls.filter((c) => c?.kind === 'catalog-query' || c?.kind === 'graph-operation').length : 0;
+}
+
 /**
  * The addresses of the node's publisher keys; none when their file cannot be read. Its error is never passed on,
  * since a line of the file it quotes may hold a key.
@@ -147,6 +153,7 @@ const readiness: SellerRead = async (ctx) => readinessView({
   wallets: ctx.opWallets.wallets.map((w) => w.address),
   ...(ctx.marketplaceSeller ? { seller: ctx.marketplaceSeller } : {}),
   models: ctx.marketplaceSeller ? [] : configuredModels(ctx),
+  calls: ctx.marketplaceSeller ? 0 : configuredCalls(ctx),
   graph: await graphOf(ctx),
   peerId: ctx.agent.peerId,
 });
