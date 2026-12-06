@@ -5,8 +5,8 @@
  * standing plan, what it keeps on disk, an account owner's actions, the shapes
  * the node API returns, the seller with its backends, offers and the peer
  * protocol's messages, its ledger and landing loop, and the buyer's gateway
- * with its router, access keys, reconciliation and catalog. Off unless
- * `marketplace.enabled`.
+ * with its router, access keys, reconciliation and catalog, and what the
+ * node's agents may buy and read. Off unless `marketplace.enabled`.
  */
 export * from './config.js';
 export * from './plan.js';
@@ -33,3 +33,5 @@ export * from './reconcile.js';
 export * from './gateway.js';
 export * from './gateway-call-services.js';
 export * from './catalog.js';
+export * from './agent-purchases.js';
+export * from './agent-views.js';
