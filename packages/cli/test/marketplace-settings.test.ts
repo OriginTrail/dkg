@@ -254,6 +254,23 @@ describe('saving the block', () => {
     expect(writes).toHaveLength(3);
     expect(config.marketplace).toEqual({ enabled: false, second: 2, third: 3 });
   });
+
+  it('keeps both of two saves that overlap and succeed, each made on what the one before it saved', async () => {
+    const writes: unknown[] = [];
+    let finishFirst: (() => void) | undefined;
+    const first = saveMarketplaceBlock(config, (b) => ({ ...(b as object), buying: true }), (c) => {
+      writes.push(structuredClone(c.marketplace));
+      return new Promise<void>((resolve) => { finishFirst = resolve; });
+    });
+    const second = saveMarketplaceBlock(config, (b) => ({ ...(b as object), fx: { tracUsd: 0.4 } }), async (c) => { writes.push(structuredClone(c.marketplace)); });
+    await vi.waitFor(() => expect(finishFirst).toBeDefined());
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(writes).toEqual([{ enabled: false, buying: true }]);
+    finishFirst!();
+    await Promise.all([first, second]);
+    expect(writes).toEqual([{ enabled: false, buying: true }, { enabled: false, buying: true, fx: { tracUsd: 0.4 } }]);
+    expect(config.marketplace).toEqual({ enabled: false, buying: true, fx: { tracUsd: 0.4 } });
+  });
 });
 
 describe('dkg marketplace', () => {
