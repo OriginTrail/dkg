@@ -2,7 +2,8 @@
 /**
  * Access to Conviction Accounts against MockChainAdapter: the consents the
  * buyer wallet signs, kept and read as waiting, added or stale, two signed at
- * one nonce told apart by the terms the grant was added with; the account
+ * one nonce told apart by the terms the grant was added with, and one added
+ * still added once a later grant took its place; the account
  * read, over every wallet of the node, with what each grant used this epoch;
  * the accounts a wallet owns, as the node reads them on chain; and what an
  * owner's wallet sends to add the buyer wallet, which encodes as the contract
@@ -128,6 +129,29 @@ describe('the consents the buyer wallet signs', () => {
     await chain.addBuyer({ accountId: other, buyer: SIGNER.address, maxCostPerEpoch: 5n * TRAC, expiresAt: kept.terms.expiresAt, nonce: 0n }, '0x', '0x');
     await chain.setBuyerLimits(other, SIGNER.address, { maxCostPerEpoch: 9n * TRAC, expiresAt: kept.terms.expiresAt });
     expect((await consentsView(chain, dir)).find((c) => c.accountId === String(other))).toMatchObject({ state: 'added', consent: kept });
+  });
+
+  it('keep one added once a later grant took its place, and one never added stale', async () => {
+    const { accountId } = await mock.createPublishingConvictionAccount(120_000n * TRAC);
+    await chain.setServiceSpending(accountId, true);
+    const fifty = await limitsIn(30, 50n);
+    const sent = await buyerConsent(buyer, accountId, fifty);
+    await chain.addBuyer({ accountId, buyer: SIGNER.address, ...fifty, nonce: 0n }, '0x', '0x');
+    // The owner adds the buyer wallet again, on other terms: the grant in place is the later one, the consent still landed.
+    await chain.addBuyer({ accountId, buyer: SIGNER.address, maxCostPerEpoch: 9n * TRAC, expiresAt: fifty.expiresAt, nonce: 1n }, '0x', '0x');
+    expect(await chain.getGrant(accountId, SIGNER.address)).toMatchObject({ nonce: 1n });
+    expect(await consentsView(chain, dir)).toMatchObject([{ state: 'added', consent: sent }]);
+    // Unless the chain cannot tell which grant spent its nonce: then nothing in place says it landed.
+    vi.spyOn(chain, 'grantDigest').mockResolvedValueOnce(null);
+    expect((await consentsView(chain, dir))[0]?.state).toBe('stale');
+
+    // On another account, the grant that spent the kept consent's nonce took other terms, and a later one its place.
+    const other = (await mock.createPublishingConvictionAccount(120_000n * TRAC)).accountId;
+    await chain.setServiceSpending(other, true);
+    const unsent = await buyerConsent(buyer, other, await limitsIn(30, 5n));
+    await chain.addBuyer({ accountId: other, buyer: SIGNER.address, ...fifty, nonce: 0n }, '0x', '0x');
+    await chain.addBuyer({ accountId: other, buyer: SIGNER.address, ...fifty, nonce: 1n }, '0x', '0x');
+    expect((await consentsView(chain, dir)).find((c) => c.accountId === String(other))).toMatchObject({ state: 'stale', consent: unsent });
   });
 
   it('say added by the nonce alone when the chain cannot tell which landed, in time or at all', async () => {

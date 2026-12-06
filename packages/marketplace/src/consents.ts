@@ -6,8 +6,8 @@
  * per account, so the account read can say what became of each:
  *   - **waiting** while the account's grant nonce is still the consent's and
  *     its expiry is ahead, for the owner to send it;
- *   - **added** once the account's grant to the buyer wallet consumed the
- *     consent's nonce with the consent's terms;
+ *   - **added** once a grant to the buyer wallet consumed the consent's nonce
+ *     with the consent's terms, and still once a later grant took its place;
  *   - **stale** once the account's grant nonce moved past it without that, or
  *     its expiry came unsent, which the contract refuses: the owner can no
  *     longer send it, and a new consent is needed. Another consent signed at
@@ -15,7 +15,9 @@
  *     cannot be read, a consent not sent is read by its nonce alone.
  * Which consent a grant was added with, the digest its `BuyerAdded` carries
  * tells, not its limits now, which its owner may have changed since. When the
- * chain cannot tell within the account read's wait, the nonce alone decides.
+ * chain cannot tell within the account read's wait, the grant in place decides
+ * by its nonce alone; a consent whose nonce only a grant no longer in place
+ * consumed then reads stale.
  * A consent is the signed terms of a grant, for its owner to send; it holds no
  * key. The file is replaced whole, with mode 0600, as the buyer's files are.
  */
@@ -104,6 +106,11 @@ export async function consentsView(chain: MarketplaceChainAdapter, dir: string, 
     if (grant?.nonce === nonce) {
       const digest = await addedWith(chain, consent, waitMs);
       state = digest === null || digest.toLowerCase() === consent.digest.toLowerCase() ? 'added' : 'stale';
+    } else if (next > nonce) {
+      // Its nonce is spent, and the grant in place, if any, is a later one: the grant that spent it, if it was the
+      // buyer wallet's, tells still. Not told, nothing in place says it landed.
+      const digest = await addedWith(chain, consent, waitMs);
+      if (digest !== null && digest.toLowerCase() === consent.digest.toLowerCase()) state = 'added';
     }
     return {
       accountId: consent.terms.accountId,
