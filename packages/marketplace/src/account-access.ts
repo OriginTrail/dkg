@@ -158,7 +158,7 @@ export async function walletAccountsView(buyer: Buyer, owner: string): Promise<W
  * What the owner's browser wallet sends to add this node's buyer wallet to `accountId`: service spending turned on
  * first when it is off, then the grant, with this node's consent signed at the account's grant nonce now and kept.
  * Sends nothing. Refused for an account `owner` does not hold, one that cannot pay for services whatever its owner
- * turns on, and an expiry already past.
+ * turns on (one past its own expiry among them), and an expiry already past, before anything is signed or kept.
  */
 export async function prepareWalletGrant(buyer: Buyer, accountId: bigint, request: WalletGrantRequest): Promise<WalletGrantPrepared> {
   const chain = buyer.chain;
@@ -166,9 +166,13 @@ export async function prepareWalletGrant(buyer: Buyer, accountId: bigint, reques
   if (!info) throw new MarketplaceRefusal('ERC721NonexistentToken', [String(accountId)]);
   const owner = ethers.getAddress(request.owner);
   if (ethers.getAddress(info.owner) !== owner) throw new MarketplaceRefusal('NotAccountOwner', [String(accountId), info.owner]);
-  const [refusal, times, contracts] = await Promise.all([accountRefusal(chain, accountId, info), chain.getEpochTimes(), chain.getMarketplaceContracts()]);
+  const [refusal, times, contracts, window] = await Promise.all([
+    accountRefusal(chain, accountId, info), chain.getEpochTimes(), chain.getMarketplaceContracts(), chain.currentWindowAllowance(accountId),
+  ]);
   // Service spending its owner turns on in the first transaction; any other reason no transaction mends.
   if (refusal && refusal.code !== 'ServiceSpendingDisabled') throw new MarketplaceRefusal(refusal.code, refusal.args);
+  // Nor an account past its expiry: turning its spending on reverts so, and a grant on it would fund nothing.
+  if (window.expired) throw new MarketplaceRefusal('AccountExpired', [String(accountId), String(info.expiresAtEpoch)]);
   if (request.expiresAt <= times.now) throw new MarketplaceRefusal('InvalidBuyerTerms', ['expiresAt']);
   const consent = await buyerConsent(buyer, accountId, { maxCostPerEpoch: request.maxCostPerEpoch, expiresAt: request.expiresAt });
   const tx = (purpose: WalletTx['purpose'], data: string): WalletTx => ({ purpose, to: contracts.serviceSubscriptions, data, value: '0' });

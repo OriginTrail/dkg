@@ -8,8 +8,9 @@
  * sends it as prepared, and the node reads the result; the plan then pays
  * from the account, and the account read gives that grant's use this epoch. A
  * consent the account's grant nonce moved past is stale, and the grant it
- * carries reverts. One snapshot per test; the file's snapshot is reverted at
- * its end.
+ * carries reverts. An account past its expiry, whose spending the contract no
+ * longer turns on, gets nothing prepared, its spending off or on. One
+ * snapshot per test; the file's snapshot is reverted at its end.
  */
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -17,7 +18,7 @@ import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Wallet, ethers } from 'ethers';
 import { EVMChainAdapter, marketplaceChainOf, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
-import { Buyer, BuyerStore } from '@origintrail-official/dkg-marketplace';
+import { Buyer, BuyerStore, refusalOf } from '@origintrail-official/dkg-marketplace';
 import { createProvider, getSharedContext, revertSnapshot, takeSnapshot } from '../../chain/test/evm-test-context.js';
 import { HARDHAT_KEYS, makeAdapterConfig, mintTokens } from '../../chain/test/hardhat-harness.js';
 import { handleMarketplaceRoutes } from '../src/daemon/routes/marketplace.js';
@@ -50,6 +51,14 @@ async function api(method: string, path: string, body?: unknown): Promise<{ stat
     req, res, url, path: url.pathname, marketplace: buyer, actor: { authentication: requestAuthentication({ kind: 'nodeOperator' }) },
   } as unknown as RequestContext);
   return { status: res.statusCode, body: JSON.parse(res.body) };
+}
+
+/** The chain's time moved on to `timestamp`, in a block of its own. */
+async function travelTo(timestamp: number): Promise<void> {
+  const provider = createProvider();
+  const latest = (await provider.getBlock('latest'))!.timestamp;
+  await provider.send('evm_increaseTime', [timestamp - latest]);
+  await provider.send('evm_mine', []);
 }
 
 /** The owner's browser wallet sends a prepared transaction as it is. */
@@ -123,5 +132,21 @@ describe('an account a browser wallet owns, on Hardhat', () => {
     const again = (await api('POST', `/api/marketplace/accounts/${accountId}/wallet-grant`, { owner: ownerWallet.address, maxCostPerEpoch: String(TRAC), expiresAt: endsAt + DAY })).body;
     await send(again.transactions[0]);
     expect((await api('GET', '/api/marketplace/accounts')).body.consents).toMatchObject([{ state: 'added' }]);
+  });
+
+  it('prepares nothing for an account past its expiry, its spending off or on, and signs no consent', async () => {
+    const off = (await browser.createPublishingConvictionAccount(50_000n * TRAC)).accountId;
+    const on = (await browser.createPublishingConvictionAccount(50_000n * TRAC)).accountId;
+    await browser.setServiceSpending(on, true);
+    const infos = await Promise.all([off, on].map(async (id) => (await chain.getPublishingConvictionAccountInfo(id))!));
+    await travelTo(Math.max(...infos.map((i) => i.expiresAtTimestamp)));
+    // The contract no longer turns its spending on.
+    expect(refusalOf(await browser.setServiceSpending(off, true).then(() => null, (err: unknown) => err))?.code).toBe('AccountExpired');
+    const { now } = await chain.getEpochTimes();
+    for (const [i, accountId] of [off, on].entries()) {
+      const prepared = await api('POST', `/api/marketplace/accounts/${accountId}/wallet-grant`, { owner: ownerWallet.address, maxCostPerEpoch: String(TRAC), expiresAt: now + DAY });
+      expect(prepared).toMatchObject({ status: 409, body: { code: 'AccountExpired', args: [String(accountId), String(infos[i]!.expiresAtEpoch)] } });
+    }
+    expect((await api('GET', '/api/marketplace/accounts')).body.consents).toEqual([]);
   });
 });
