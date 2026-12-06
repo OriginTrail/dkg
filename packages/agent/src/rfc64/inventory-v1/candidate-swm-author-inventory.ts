@@ -106,7 +106,9 @@ export class CandidateSwmAuthorInventoryV1 {
   /** Sizes from the signed heads alone, in one read transaction. */
   listSwmAuthorInventorySummariesV1(): readonly SwmAuthorInventorySummaryV1[] {
     this.host.assertOpen();
-    return this.host.read(() => summarizeSwmAuthorInventoriesV1(this.host, this.flat.listHeads()));
+    return this.host.read(() => summarizeSwmAuthorInventoriesV1({
+      flat: this.flat.listHeads(), conversions: this.paged.conversions(), paged: this.paged.heads(),
+    }));
   }
 
   readSwmAuthorInventoryHeadDigestV1(

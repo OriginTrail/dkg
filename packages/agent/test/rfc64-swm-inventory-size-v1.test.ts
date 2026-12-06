@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import { DatabaseSync } from 'node:sqlite';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
@@ -10,6 +10,8 @@ import { ethers } from 'ethers';
 import {
   canonicalizeSwmAuthorInventoryRowsBytesV1,
   computeSwmAuthorInventoryScopeDigestV1,
+  type CountV1,
+  type DecimalU64V1,
   type EvmAddressV1,
   type SwmAuthorInventoryRowV1,
   type SwmAuthorInventoryScopeV1,
@@ -49,8 +51,8 @@ const LIMITS = Object.freeze({ flatRows: 100_000, flatBytes: 64 * MiB, wireBytes
 /** Everything a size read may prepare: the heads and the conversion checkpoints, never a row or a page. */
 const HEAD_ONLY_SQL = [
   INVENTORY_V1_STATEMENT_SQL.listSwmAuthorHeads,
-  'SELECT namespace, next_row FROM rfc64_swm_paged_migrations',
-  'SELECT namespace, head_json FROM rfc64_swm_paged_heads',
+  'SELECT namespace,next_row FROM rfc64_swm_paged_migrations',
+  'SELECT namespace,head_json FROM rfc64_swm_paged_heads',
 ];
 
 const directories: string[] = [];
@@ -95,15 +97,14 @@ describe('share inventory size view', () => {
   });
 
   it('names the local V2 head that a flat inventory carries above the wire limit', () => {
-    const none = { all: () => [] } as unknown as StatementSync;
-    const summaries = summarizeSwmAuthorInventoriesV1({ prepare: () => none, statement: operation => operation() }, [{
+    const summaries = summarizeSwmAuthorInventoriesV1({ paged: [], conversions: new Map(), flat: [{
       scope: SCOPE,
       head: {
         objectType: 'SwmAuthorInventoryHeadV2',
         objectDigest: `0x${'ab'.repeat(32)}`,
-        payload: { totalRows: '12000', version: '9', issuedAt: ISSUED_AT },
+        payload: { totalRows: '12000' as CountV1, version: '9' as DecimalU64V1, issuedAt: ISSUED_AT },
       },
-    }]);
+    }] });
     expect(summaries).toEqual([expect.objectContaining({
       scopeDigest: SCOPE_DIGEST, format: 'flat', headType: 'SwmAuthorInventoryHeadV2', rows: 12_000, version: '9', conversion: null,
     })]);

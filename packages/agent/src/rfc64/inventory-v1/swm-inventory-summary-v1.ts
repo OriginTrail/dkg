@@ -1,11 +1,12 @@
-import type { StatementSync } from 'node:sqlite';
 import {
   computeSwmAuthorInventoryScopeDigestV1,
   type Digest32V1,
+  type SignedLocalSwmInventoryHead,
+  type SwmAuthorInventoryHeadV1,
   type SwmAuthorInventoryScopeV1,
 } from '@origintrail-official/dkg-core';
 
-import { verifyPagedInventoryHead, type SignedPagedInventoryHead } from './paged-inventory-head.js';
+import type { SignedPagedInventoryHead } from './paged-inventory-head.js';
 
 /** The signed head types a local share inventory can have: v1, the local V2 head above 8 MiB, and pages. */
 export type SwmAuthorInventoryHeadTypeV1 =
@@ -33,44 +34,33 @@ export interface Rfc64SwmInventorySummaryOperationsV1 {
   listSwmAuthorInventorySummariesV1(): readonly SwmAuthorInventorySummaryV1[];
 }
 
-/** A stored flat head as the flat persistence decodes it. */
+/** The parts of a stored flat head a summary reads, as the flat persistence decodes them. */
 export interface FlatSwmInventoryHeadV1 {
   readonly scope: SwmAuthorInventoryScopeV1;
-  readonly head: Readonly<{
-    objectType: string;
-    objectDigest: string;
-    payload: Readonly<{ totalRows: string; version: string; issuedAt: string }>;
-  }>;
+  readonly head: Pick<SignedLocalSwmInventoryHead, 'objectType' | 'objectDigest'>
+    & Readonly<{ payload: Pick<SwmAuthorInventoryHeadV1, 'totalRows' | 'version' | 'issuedAt'> }>;
 }
 
-export interface SwmInventorySummaryHostV1 {
-  prepare(sql: string): StatementSync;
-  statement<T>(operation: () => T): T;
+/** Everything a summary reads, from one read transaction: heads and conversion checkpoints, never a row or a page. */
+export interface SwmInventoryHeadsV1 {
+  readonly flat: readonly FlatSwmInventoryHeadV1[];
+  /** Verified paged heads only. One that fails verification is left out, as scope discovery leaves it out; its next write fails as corrupt. */
+  readonly paged: readonly SignedPagedInventoryHead[];
+  /** The rows each staged conversion has copied so far, by scope digest. */
+  readonly conversions: ReadonlyMap<string, number>;
 }
 
-const STAGED_CONVERSIONS_SQL = 'SELECT namespace, next_row FROM rfc64_swm_paged_migrations';
-const PAGED_HEADS_SQL = 'SELECT namespace, head_json FROM rfc64_swm_paged_heads';
-
-/**
- * Inside the caller's read transaction. A paged head that fails verification
- * is left out, as scope discovery leaves it out; its next write fails as corrupt.
- */
-export function summarizeSwmAuthorInventoriesV1(
-  host: SwmInventorySummaryHostV1,
-  flatHeads: readonly FlatSwmInventoryHeadV1[],
-): readonly SwmAuthorInventorySummaryV1[] {
-  const staged = new Map<string, number>();
-  for (const record of all(host, STAGED_CONVERSIONS_SQL)) staged.set(String(record.namespace), Number(record.next_row));
+export function summarizeSwmAuthorInventoriesV1(heads: SwmInventoryHeadsV1): readonly SwmAuthorInventorySummaryV1[] {
   const summaries = new Map<string, SwmAuthorInventorySummaryV1>();
-  for (const { scope, head } of flatHeads) {
+  for (const { scope, head } of heads.flat) {
     const scopeDigest = computeSwmAuthorInventoryScopeDigestV1(scope);
     const totalRows = Number(head.payload.totalRows);
-    const stagedRows = staged.get(scopeDigest);
+    const stagedRows = heads.conversions.get(scopeDigest);
     summaries.set(scopeDigest, Object.freeze({
       scope,
       scopeDigest,
       format: 'flat' as const,
-      headType: head.objectType as SwmAuthorInventoryHeadTypeV1,
+      headType: head.objectType,
       rows: totalRows,
       version: head.payload.version,
       headDigest: head.objectDigest as Digest32V1,
@@ -79,10 +69,8 @@ export function summarizeSwmAuthorInventoriesV1(
     }));
   }
   // Activation drops the flat copy; should one remain, the pages are current.
-  for (const record of all(host, PAGED_HEADS_SQL)) {
-    const head = verifiedPagedHead(record);
-    if (head === null) continue;
-    const scopeDigest = record.namespace as Digest32V1;
+  for (const head of heads.paged) {
+    const scopeDigest = head.payload.namespace as Digest32V1;
     summaries.set(scopeDigest, Object.freeze({
       scope: Object.freeze({ ...head.payload.scope }) as SwmAuthorInventoryScopeV1,
       scopeDigest,
@@ -96,21 +84,4 @@ export function summarizeSwmAuthorInventoriesV1(
     }));
   }
   return Object.freeze([...summaries.values()]);
-}
-
-function all(host: SwmInventorySummaryHostV1, sql: string): Record<string, unknown>[] {
-  const query = host.prepare(sql);
-  return host.statement(() => query.all() as Record<string, unknown>[]);
-}
-
-function verifiedPagedHead(record: Record<string, unknown>): SignedPagedInventoryHead | null {
-  try {
-    const raw = record.head_json;
-    if (typeof raw !== 'string' || raw.length > 8192) return null;
-    const head = JSON.parse(raw) as SignedPagedInventoryHead;
-    verifyPagedInventoryHead(head, record.namespace as Digest32V1, head.payload.scope.authorAddress);
-    return head;
-  } catch {
-    return null;
-  }
 }
