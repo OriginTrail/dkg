@@ -10,6 +10,10 @@
  * time, as a top-up without a key is. A top-up that landed cannot be undone, so
  * when the plan then cannot be written the change is refused, retryable, as
  * `PlanNotSaved(epoch, txHash)`: a retry with the same key pays nothing twice.
+ * The key stays bound to the epoch its addition went to, after that epoch ends
+ * and through restarts: a retry with it in a later epoch, where `current` is
+ * another epoch, is refused as a reused key (`IdempotencyKeyReused`), sending
+ * and writing nothing. The plan is then saved without `addNow`.
  *
  * `PUT /api/marketplace/plan` stays as it was: the plan it saves has no first
  * epoch, so it is in force at once.
@@ -82,7 +86,8 @@ export function parsePlanChange(raw: unknown, running: number): PlanChange {
 /**
  * Save a plan from an epoch after the running one, adding to the running epoch first when the request names what.
  * A `fromEpoch` at or before the running epoch is refused (`PlanStartsInRunningEpoch`), and so is an `addNow` for an
- * epoch that is not the running one (`EpochStarted`), each before anything is sent or written.
+ * epoch that is not the running one (`EpochStarted`), each before anything is sent or written. So is a key whose
+ * addition went to an earlier epoch (`IdempotencyKeyReused`).
  */
 export async function changePlan(buyer: Buyer, body: unknown): Promise<PlanChangeAnswer> {
   const { epoch: running } = await buyer.chain.getEpochTimes();
@@ -96,7 +101,8 @@ export async function changePlan(buyer: Buyer, body: unknown): Promise<PlanChang
       const sent = await buyer.topUp(subscriptionId, change.addNow.services);
       added = { txHash: sent.hash, cost: sent.cost };
     } else {
-      added = await buyer.topUpOnce(subscriptionId, change.addNow.services, change.idempotencyKey);
+      // The key outlives the epoch: a retry in a later epoch would name that epoch's subscription, and is refused.
+      added = await buyer.topUpOnce(subscriptionId, change.addNow.services, change.idempotencyKey, undefined, { keepAfterEpoch: true });
     }
   }
   const plan: StandingPlan = { ...change.plan, fromEpoch: change.fromEpoch };

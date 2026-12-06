@@ -5,8 +5,9 @@
  * addition for an epoch that is not the running one, are refused before
  * anything is sent or written; an addition is a top-up of the running epoch,
  * sent once per key and before the plan is written; a plan that cannot be
- * written after it is refused, retryable, naming its transaction; and a
- * request is read with its epochs against the running one.
+ * written after it is refused, retryable, naming its transaction, and a
+ * retry with its key in a later epoch, after a restart, sends and writes
+ * nothing; and a request is read with its epochs against the running one.
  */
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -14,7 +15,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { MockChainAdapter, marketplaceChainOf, subscriptionIdOf, type EpochTimes, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
-import { Buyer, BuyerStore, PlanError, changePlan, parsePlanChange, refusalOf, type StandingPlanWire } from '../src/index.js';
+import { Buyer, BuyerStore, PlanError, changePlan, parsePlan, parsePlanChange, refusalOf, type StandingPlanWire } from '../src/index.js';
 
 const SIGNER = new ethers.Wallet(`0x${'22'.repeat(32)}`);
 const TRAC = 10n ** 18n;
@@ -30,8 +31,8 @@ let mock: MockChainAdapter;
 let chain: MarketplaceChainAdapter;
 let buyer: Buyer;
 let times: EpochTimes;
-const budgetOf = async (serviceId: string) =>
-  (await chain.getBudgets(subscriptionIdOf(SIGNER.address, times.epoch))).find((b) => b.serviceId.toLowerCase() === serviceId)?.value ?? 0n;
+const budgetOf = async (serviceId: string, epoch = times.epoch) =>
+  (await chain.getBudgets(subscriptionIdOf(SIGNER.address, epoch))).find((b) => b.serviceId.toLowerCase() === serviceId)?.value ?? 0n;
 const stored = async () => JSON.parse(await readFile(join(dir, 'plan.json'), 'utf8').catch(() => 'null'));
 const refusal = (promise: Promise<unknown>) => promise.then(() => null, (err: unknown) => refusalOf(err));
 
@@ -153,6 +154,45 @@ describe('changePlan', () => {
     // Nothing added: the refusal names nothing.
     write.mockRejectedValueOnce(new Error('EACCES'));
     expect(await refusal(changePlan(buyer, { plan: plan(), fromEpoch: 'next' }))).toEqual({ code: 'PlanNotSaved', args: [] });
+  });
+
+  describe('a retry with the key after the epoch rolls over and the node restarts', () => {
+    // As `dkg marketplace plan set --add-now --key` sends it: its epochs named against the running one.
+    const request = () => ({ plan: plan(), fromEpoch: 'next', addNow: { epoch: 'current', services: [service(B, 2n)] }, idempotencyKey: KEY });
+    const onlyA = [{ serviceId: A, serviceClass: 1, value: TRAC, maxPricePerUnit: 1000n }];
+
+    /** The addition sent in the running epoch and the plan not written; then the next epoch, a buyer started afresh, and the retry. */
+    async function retriedInTheNextEpoch() {
+      vi.spyOn(buyer.store, 'writePlan').mockRejectedValueOnce(new Error('ENOSPC: no space left on device'));
+      expect((await refusal(changePlan(buyer, request())))?.code).toBe('PlanNotSaved');
+      mock.__advanceEpoch();
+      const restarted = new Buyer({ chain, store: new BuyerStore(dir), config: { enabled: true, buyerWallet: SIGNER.address, prefundLeadSeconds: 7_200, tickSeconds: 300 } });
+      return refusal(changePlan(restarted, request()));
+    }
+
+    it('is refused as a reused key, sending and writing nothing, while the next epoch has no subscription', async () => {
+      await buyer.fund({ epoch: times.epoch, source: { kind: 'wallet' }, services: onlyA });
+      const topUps = vi.spyOn(chain, 'topUpFromWallet');
+      expect(await retriedInTheNextEpoch()).toEqual({ code: 'IdempotencyKeyReused', args: [KEY] });
+      expect(topUps).toHaveBeenCalledTimes(1);
+      expect(await budgetOf(B)).toBe(2n * TRAC);
+      expect(await stored()).toBeNull();
+    });
+
+    it('sends nothing to the next epoch prefunded under the plan before, and leaves that plan as it was', async () => {
+      await buyer.store.writePlan(parsePlan({ services: [service(A, 1n)], source: { kind: 'wallet' }, renew: true, renewUntilEpoch: 20 }));
+      const before = await stored();
+      await buyer.fund({ epoch: times.epoch, source: { kind: 'wallet' }, services: onlyA });
+      await buyer.fund({ epoch: times.epoch + 1, source: { kind: 'wallet' }, services: onlyA });
+      const topUps = vi.spyOn(chain, 'topUpFromWallet');
+      expect(await retriedInTheNextEpoch()).toEqual({ code: 'IdempotencyKeyReused', args: [KEY] });
+      expect(topUps).toHaveBeenCalledTimes(1);
+      expect(await budgetOf(B)).toBe(2n * TRAC);
+      expect(await budgetOf(B, times.epoch + 1)).toBe(0n);
+      // The plan's first epoch did not move: the plan before is still the one saved.
+      expect(await stored()).toEqual(before);
+      expect(before).not.toHaveProperty('fromEpoch');
+    });
   });
 
   it('names no transaction where a repeat of the key found the addition on chain without it', async () => {

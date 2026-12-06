@@ -4,7 +4,8 @@
  * at most once per key, a repeat answered from the record, after a restart
  * too; a key that names another request refused; an answer lost after the
  * send never sent again, and confirmed once the budgets show it; a refusal
- * before the send leaving the key free; the keys of an ended epoch dropped;
+ * before the send leaving the key free; the keys of an ended epoch dropped,
+ * but one sent to outlive its epoch kept, the rewrite of the record included;
  * and a record that cannot be read tried again at the next top-up.
  */
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -120,6 +121,21 @@ describe('a top-up sent with a key', () => {
     const answer = await buyer.topUpOnce(next, [service(A, TRAC)], KEY);
     expect(answer.txHash).toEqual(expect.any(String));
     expect((await records()).map((r) => [r.type, r.subscriptionId ?? null])).toEqual([['sent', next], ['done', null]]);
+  });
+
+  it('keeps a key sent to outlive its epoch, through restarts and the rewrite of the record, and refuses it for another subscription', async () => {
+    await buyerOf().topUpOnce(subscriptionId, [service(A, TRAC)], KEY, undefined, { keepAfterEpoch: true });
+    await buyerOf().topUpOnce(subscriptionId, [service(A, TRAC)], 'top-up-2');
+    mock.__advanceEpoch();
+    const { epoch } = await chain.getEpochTimes();
+    const next = (await buyerOf().fund({ epoch, source: { kind: 'wallet' }, services: [service(A, TRAC)] })).subscriptionId;
+    const sends = vi.spyOn(chain, 'topUpFromWallet');
+    // A restart drops the other key, the record rewritten without it; the kept key still names the ended subscription.
+    expect(await codeOf(buyerOf().topUpOnce(next, [service(A, TRAC)], KEY))).toBe('IdempotencyKeyReused');
+    expect((await records()).map((r) => [r.type, r.key])).toEqual([['sent', KEY], ['done', KEY]]);
+    // And so it does after another restart, from the rewritten record.
+    expect(await codeOf(buyerOf().topUpOnce(next, [service(A, TRAC)], KEY))).toBe('IdempotencyKeyReused');
+    expect(sends).not.toHaveBeenCalled();
   });
 
   it('reads its records again at the next top-up when a read fails', async () => {
