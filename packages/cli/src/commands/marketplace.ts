@@ -5,8 +5,9 @@
 // A command for each route under /api/marketplace: subscriptions, dry runs,
 // fundings and top-ups, the standing plan, the buyer wallet's funding,
 // accounts, an owner's actions on an account the node owns, the gateway's
-// access keys, the reconciliation, and the seller's Operate, landing and
-// prices. Each prints the daemon's answer as JSON. Amounts on the command
+// access keys, the reconciliation, the seller's Operate, what selling needs,
+// its services, landing and prices, and the node's wallets. Each prints the
+// daemon's answer as JSON. Amounts on the command
 // line are in TRAC but prices per unit, which are in wei; times are chain
 // seconds. Requests with services take a JSON file.
 
@@ -37,6 +38,12 @@ async function jsonFile(file: string): Promise<unknown> {
 
 const id = (value: string) => encodeURIComponent(value);
 
+/** `on` or `off`, as a command line says it. */
+function onOff(value: string, option: string): boolean {
+  if (value !== 'on' && value !== 'off') throw new Error(`${option} must be on or off`);
+  return value === 'on';
+}
+
 function limits(opts: { maxCost: string; expiresAt: string }): { maxCostPerEpoch: string; expiresAt: number } {
   return { maxCostPerEpoch: ethers.parseEther(opts.maxCost).toString(), expiresAt: Number(opts.expiresAt) };
 }
@@ -45,6 +52,25 @@ export function registerMarketplaceCommand(program: Command): void {
   const cmd = program
     .command('marketplace')
     .description('Marketplace: the buyer\'s subscriptions, plan, funding and accounts, and the seller\'s Operate (OT-RFC-27)');
+
+  cmd
+    .command('status')
+    .description('The running epoch and its times, the chain, whether buying and selling run, the node\'s role, identity and Marketplace graph')
+    .action(() => call('GET', '/status'));
+
+  cmd
+    .command('settings')
+    .description('Change the marketplace settings in the node config; the node applies them when it restarts')
+    .option('--buying <state>', 'on or off')
+    .option('--selling <state>', 'on or off; selling needs a service')
+    .option('--buyer-wallet <address>', 'the operational wallet that pays for subscriptions')
+    .option('--trac-usd <usd>', 'USD per TRAC, the rate the catalog shows USD by, or none')
+    .action((opts: { buying?: string; selling?: string; buyerWallet?: string; tracUsd?: string }) => call('PUT', '/settings', () => ({
+      ...(opts.buying !== undefined ? { buying: onOff(opts.buying, '--buying') } : {}),
+      ...(opts.selling !== undefined ? { selling: onOff(opts.selling, '--selling') } : {}),
+      ...(opts.buyerWallet !== undefined ? { buyerWallet: opts.buyerWallet } : {}),
+      ...(opts.tracUsd !== undefined ? { tracUsd: opts.tracUsd === 'none' ? null : Number(opts.tracUsd) } : {}),
+    })));
 
   cmd
     .command('subscriptions')
@@ -178,9 +204,44 @@ export function registerMarketplaceCommand(program: Command): void {
     .action(() => call('GET', '/seller'));
   sell.command('land').description('Land the receipts that are ready, due or not').action(() => call('POST', '/seller/land'));
   sell
+    .command('readiness')
+    .description('What selling needs, as the node stands now: role, stake, sharding table, graph, wallets, offer cost')
+    .action(() => call('GET', '/seller/readiness'));
+  sell
+    .command('offerings')
+    .description('Each service the node sells: listing, backend, prices, other sellers\' prices and this epoch\'s demand')
+    .action(() => call('GET', '/seller/offerings'));
+  sell
+    .command('landing')
+    .description("This epoch's receipts by state, the gas for landing, the batches and the landing settings")
+    .action(() => call('GET', '/seller/landing'));
+  cmd.command('wallets').description("Every wallet of the node with its roles and funds").action(() => call('GET', '/wallets'));
+  sell
     .command('price <serviceId> <wei>')
     .description("Set a service's price for the next epoch, in wei per unit; this epoch's stays as it is")
     .action((serviceId: string, wei: string) => call('PUT', `/seller/offerings/${id(serviceId)}/price`, () => ({ price: wei })));
+  sell
+    .command('service-settings <serviceId>')
+    .description("Change a service's settings in the node config; the node applies them when it restarts")
+    .option('--base-url <url>', "its backend's base URL")
+    .option('--tools <state>', 'whether it takes tool calls: on or off')
+    .option('--capacity <n>', 'calls taken at once, or none')
+    .option('--timeout-ms <ms>', "its backend's time limit")
+    .action((serviceId: string, opts: { baseUrl?: string; tools?: string; capacity?: string; timeoutMs?: string }) => call('PUT', `/seller/offerings/${id(serviceId)}`, () => ({
+      ...(opts.baseUrl !== undefined ? { baseUrl: opts.baseUrl } : {}),
+      ...(opts.tools !== undefined ? { tools: onOff(opts.tools, '--tools') } : {}),
+      ...(opts.capacity !== undefined ? { capacity: opts.capacity === 'none' ? null : Number(opts.capacity) } : {}),
+      ...(opts.timeoutMs !== undefined ? { timeoutMs: Number(opts.timeoutMs) } : {}),
+    })));
+  sell
+    .command('landing-settings')
+    .description('Change the landing settings in the node config; the node applies them when it restarts')
+    .requiredOption('--interval-minutes <n>', 'a batch lands this often from the epoch start')
+    .requiredOption('--near-limit-share <share>', "and sooner once a budget's receipts not landed reach this share of what it has left; 0 turns it off")
+    .requiredOption('--stop-serving-seconds <s>', 'new calls stop this long before the epoch ends')
+    .action((opts: { intervalMinutes: string; nearLimitShare: string; stopServingSeconds: string }) => call('PUT', '/seller/landing/settings', () => ({
+      landingIntervalMinutes: Number(opts.intervalMinutes), nearLimitShare: Number(opts.nearLimitShare), stopServingSeconds: Number(opts.stopServingSeconds),
+    })));
 
   cmd
     .command('remove-buyer <accountId> <buyer>')
