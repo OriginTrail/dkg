@@ -652,6 +652,7 @@ export const COPY = {
   "offer.sells": "Sells",
   "offer.price": "Price this epoch",
   "offer.capacity": "Calls at once",
+  "capacity.none": "No set limit",
   "offer.note": "The offer is a signed Knowledge Asset in the Marketplace graph. Buyers' nodes read it to route calls.",
   "add.title": "Add a service",
   "add.step.connect": "Connect",
