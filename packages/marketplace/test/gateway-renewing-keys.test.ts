@@ -6,7 +6,8 @@
  * budget holds against what that epoch's calls cost, and a call past it is
  * refused as any key's is; and a call of an ended epoch whose cost is not
  * known yet holds its own epoch's budget, not the next one's, before the
- * gateway's tick, after it and after a restart.
+ * gateway's tick, after it and after a restart, while the next epoch's own
+ * such calls hold that epoch's.
  */
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -149,5 +150,30 @@ describe('a key that renews with the plan, through the gateway', () => {
     const refused = await gateway.chatCompletion({ key }, CHAT);
     expect(refused.status).toBe(402);
     expect((refused.body as { error: { code: string } }).error.code).toBe('key_budget');
+  });
+
+  it("gives back at the tick what a call of an ended epoch that did not land held, and the new epoch's calls whose cost is not known still hold its budget", async () => {
+    const most = unitsBound(CHAT) * PRICE;
+    // Room for one call at its most in an epoch, not for two.
+    const key: AccessKey = (await keys.make({ label: 'agent', budget: 2n * most - 1n, services: null, rps: 1_000, expiresAt: null, renewsWithPlan: true }, 0)).key;
+    // The seller serves a call and its answer is lost: the call stays open, and it never lands.
+    lost = true;
+    expect((await gateway.chatCompletion({ key }, CHAT)).status).toBe(503);
+    // The next epoch starts, funded, and the router is eleven minutes on; the gateway's tick finds the call did not land.
+    skew = 11 * 60_000;
+    mock.__advanceEpoch();
+    const next = epoch + 1;
+    await fundEpoch(next);
+    await seller.tick();
+    await gateway.tick();
+    expect(keys.reservedOf(key.keyId)).toBe(0n);
+    // A call of the new epoch whose answer is lost too holds its most of the new epoch's budget, which has no room for another.
+    expect((await gateway.chatCompletion({ key }, CHAT)).status).toBe(503);
+    lost = false;
+    expect(keys.reservedOf(key.keyId)).toBe(most);
+    expect(await keys.reserve(key.keyId, most, next)).toBe(false);
+    expect((await keys.list(next))[0]).toMatchObject({ spent: '0', reserved: String(most) });
+    // So after a restart.
+    expect(await new AccessKeys(join(dir, 'buyer')).reserve(key.keyId, most, next)).toBe(false);
   });
 });
