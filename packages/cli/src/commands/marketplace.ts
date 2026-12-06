@@ -44,6 +44,24 @@ function onOff(value: string, option: string): boolean {
   return value === 'on';
 }
 
+const isNumber = (value: string) => value.trim() !== '' && Number.isFinite(Number(value));
+
+/**
+ * A number, as a command line says it. What is not one is refused before the command connects: JSON would send it as
+ * null, which clears a setting.
+ */
+function numberOf(value: string, option: string): number {
+  if (!isNumber(value)) throw new Error(`${option} must be a number`);
+  return Number(value);
+}
+
+/** A number, or `none` to clear the setting. */
+function numberOrNone(value: string, option: string): number | null {
+  if (value === 'none') return null;
+  if (!isNumber(value)) throw new Error(`${option} must be a number or none`);
+  return Number(value);
+}
+
 function limits(opts: { maxCost: string; expiresAt: string }): { maxCostPerEpoch: string; expiresAt: number } {
   return { maxCostPerEpoch: ethers.parseEther(opts.maxCost).toString(), expiresAt: Number(opts.expiresAt) };
 }
@@ -69,7 +87,7 @@ export function registerMarketplaceCommand(program: Command): void {
       ...(opts.buying !== undefined ? { buying: onOff(opts.buying, '--buying') } : {}),
       ...(opts.selling !== undefined ? { selling: onOff(opts.selling, '--selling') } : {}),
       ...(opts.buyerWallet !== undefined ? { buyerWallet: opts.buyerWallet } : {}),
-      ...(opts.tracUsd !== undefined ? { tracUsd: opts.tracUsd === 'none' ? null : Number(opts.tracUsd) } : {}),
+      ...(opts.tracUsd !== undefined ? { tracUsd: numberOrNone(opts.tracUsd, '--trac-usd') } : {}),
     })));
 
   cmd
@@ -230,8 +248,8 @@ export function registerMarketplaceCommand(program: Command): void {
     .action((serviceId: string, opts: { baseUrl?: string; tools?: string; capacity?: string; timeoutMs?: string }) => call('PUT', `/seller/offerings/${id(serviceId)}`, () => ({
       ...(opts.baseUrl !== undefined ? { baseUrl: opts.baseUrl } : {}),
       ...(opts.tools !== undefined ? { tools: onOff(opts.tools, '--tools') } : {}),
-      ...(opts.capacity !== undefined ? { capacity: opts.capacity === 'none' ? null : Number(opts.capacity) } : {}),
-      ...(opts.timeoutMs !== undefined ? { timeoutMs: Number(opts.timeoutMs) } : {}),
+      ...(opts.capacity !== undefined ? { capacity: numberOrNone(opts.capacity, '--capacity') } : {}),
+      ...(opts.timeoutMs !== undefined ? { timeoutMs: numberOf(opts.timeoutMs, '--timeout-ms') } : {}),
     })));
   sell
     .command('landing-settings')
@@ -240,7 +258,9 @@ export function registerMarketplaceCommand(program: Command): void {
     .requiredOption('--near-limit-share <share>', "and sooner once a budget's receipts not landed reach this share of what it has left; 0 turns it off")
     .requiredOption('--stop-serving-seconds <s>', 'new calls stop this long before the epoch ends')
     .action((opts: { intervalMinutes: string; nearLimitShare: string; stopServingSeconds: string }) => call('PUT', '/seller/landing/settings', () => ({
-      landingIntervalMinutes: Number(opts.intervalMinutes), nearLimitShare: Number(opts.nearLimitShare), stopServingSeconds: Number(opts.stopServingSeconds),
+      landingIntervalMinutes: numberOf(opts.intervalMinutes, '--interval-minutes'),
+      nearLimitShare: numberOf(opts.nearLimitShare, '--near-limit-share'),
+      stopServingSeconds: numberOf(opts.stopServingSeconds, '--stop-serving-seconds'),
     })));
 
   cmd

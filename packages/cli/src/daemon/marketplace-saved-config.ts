@@ -54,10 +54,28 @@ export async function saveMarketplaceBlock<T>(config: DkgConfig, change: (saved:
   return turn;
 }
 
-/** A running service, with its settings as saved where they differ from those it runs with. */
-export function withPendingService<T extends { serviceId: string }>(config: Pick<DkgConfig, 'marketplace'>, service: T): T & { pendingSettings?: ServiceEdit } {
-  const pending = pendingServiceEditOf(runningMarketplaceBlock(config), config.marketplace, service.serviceId);
+/**
+ * A running service, with its settings as saved where they differ from those it runs with. A backend's address may
+ * carry a key in its user, path or query, so a caller without the node-admin token (`admin` false) is told its
+ * origin alone, as the running backend is shown by its host alone.
+ */
+export function withPendingService<T extends { serviceId: string }>(
+  config: Pick<DkgConfig, 'marketplace'>,
+  service: T,
+  admin: boolean,
+): T & { pendingSettings?: ServiceEdit } {
+  const saved = pendingServiceEditOf(runningMarketplaceBlock(config), config.marketplace, service.serviceId);
+  const pending = saved && !admin ? withOriginOnly(saved) : saved;
   return pending ? { ...service, pendingSettings: pending } : service;
+}
+
+/** An edit with its backend's address cut to the address's origin; an address with none, such as a `data:` one, is left out. */
+function withOriginOnly(edit: ServiceEdit): ServiceEdit | undefined {
+  if (edit.baseUrl === undefined) return edit;
+  const { baseUrl, ...others } = edit;
+  const origin = URL.canParse(baseUrl) ? new URL(baseUrl).origin : 'null';
+  const shown: ServiceEdit = origin === 'null' ? others : { ...others, baseUrl: origin };
+  return Object.keys(shown).length > 0 ? shown : undefined;
 }
 
 /** The landing page, with the landing settings as saved where they differ from those the seller runs with. */

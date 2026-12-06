@@ -177,12 +177,14 @@ export function landingInputOf(ctx: RequestContext): LandingPageInput {
   return { explorer: explorerOf(ctx), stopServingSeconds: stopServingSecondsOf(runningMarketplaceBlock(ctx.config)) };
 }
 
-// The services and landing carry the settings saved for them since the node started, which it applies once it restarts.
+// The services and landing carry the settings saved for them since the node started, which it applies once it restarts;
+// a service's saved backend address in full for the node-admin token alone.
 const offerings: SellerRead = async (ctx) => {
   // With selling off, the node sells no service yet: none is listed.
   if (!ctx.marketplaceSeller) return { epoch: (await chainOf(ctx).getEpochTimes()).epoch, services: [] };
   const answer = await sellerServicesView(ctx.marketplaceSeller, ctx.marketplaceGateway);
-  return { ...answer, services: answer.services.map((s) => withPendingService(ctx.config, s)) };
+  const admin = canAdministerNode(ctx.actor.authentication);
+  return { ...answer, services: answer.services.map((s) => withPendingService(ctx.config, s, admin)) };
 };
 
 const landing: SellerRead = async (ctx) => {
