@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { ApiClient } from '../src/api-client.js';
 import { handleKnowledgeAssetsRoutes } from '../src/daemon/routes/knowledge-assets.js';
+import type { AllowedHttpAuthentication } from '../src/auth.js';
 import type { RequestContext } from '../src/daemon/routes/context.js';
 import { shareInventoryPath } from '../src/share-job-client-paths.js';
 import { requestAuthentication } from './_helpers/request-authentication.js';
@@ -35,6 +36,12 @@ function fixture(query = `contextGraphId=${graph}`) {
     agent: { resolveContextGraphReadAuthority: authority, assertion: { readShareInventory } },
   } as unknown as RequestContext;
   return { ctx, res, readShareInventory, authority };
+}
+
+/** An agent-key signature, from an address configured as the node operator or not. */
+function signed(agentAddress: string, nodeOperator = false): AllowedHttpAuthentication {
+  return { allowed: true, mode: 'authenticated', credential: 'agent-key', acceptedToken: undefined, presentedToken: undefined,
+    principal: { kind: 'agent', agentAddress, nodeOperator } };
 }
 
 afterEach(() => vi.unstubAllGlobals());
@@ -86,6 +93,38 @@ describe('share inventory size HTTP and SDK', () => {
     await handleKnowledgeAssetsRoutes(one.ctx);
     expect(one.res.statusCode).toBe(200);
     expect(one.readShareInventory).toHaveBeenCalledExactlyOnceWith({ contextGraphId: graph, authorAddress: other });
+  });
+
+  it('treats an agent key configured as the node operator as the operator', async () => {
+    const one = fixture(`contextGraphId=${graph}&authorAddress=${other}`);
+    one.ctx.authentication = signed(caller, true);
+    await handleKnowledgeAssetsRoutes(one.ctx);
+    expect(one.res.statusCode).toBe(200);
+    expect(one.readShareInventory).toHaveBeenCalledExactlyOnceWith({ contextGraphId: graph, authorAddress: other });
+    expect(one.authority).not.toHaveBeenCalled();
+
+    const all = fixture();
+    all.ctx.authentication = signed(caller, true);
+    await handleKnowledgeAssetsRoutes(all.ctx);
+    expect(all.res.statusCode).toBe(200);
+    expect(all.readShareInventory).toHaveBeenCalledExactlyOnceWith({ contextGraphId: graph });
+    expect(all.authority).not.toHaveBeenCalled();
+  });
+
+  it('keeps an agent key without the operator role to its own inventories', async () => {
+    const own = fixture();
+    own.ctx.authentication = signed(caller);
+    await handleKnowledgeAssetsRoutes(own.ctx);
+    expect(own.res.statusCode).toBe(200);
+    expect(own.readShareInventory).toHaveBeenCalledExactlyOnceWith({ contextGraphId: graph, authorAddress: caller });
+    expect(own.authority).toHaveBeenCalledWith(graph, expect.objectContaining({ callerAgentAddress: caller }));
+
+    const another = fixture(`contextGraphId=${graph}&authorAddress=${other}`);
+    another.ctx.authentication = signed(caller);
+    await handleKnowledgeAssetsRoutes(another.ctx);
+    expect(another.res.statusCode).toBe(403);
+    expect(another.authority).not.toHaveBeenCalled();
+    expect(another.readShareInventory).not.toHaveBeenCalled();
   });
 
   it.each(['denied', 'unavailable'] as const)('reads nothing when context authority is %s', async outcome => {
