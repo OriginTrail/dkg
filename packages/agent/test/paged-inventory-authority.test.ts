@@ -343,6 +343,23 @@ describe('registered private SWM inventories that outgrow the flat head', () => 
     expect(await maintainLaneSwmInventoryV1(reopened, PRIVATE_LANE, upsert(row(3)))).toMatchObject({ status: 'applied' });
     expect(reopened.pagedInventory!.state(SCOPE_DIGEST, AUTHOR)).toBe('active');
   });
+
+  it('keeps schema v7 as the rollback cutoff for pages when the current schema moves on', async () => {
+    const paged = await pagedInventory([0, 1, 2]);
+    paged.store.close();
+    const sql = '../src/rfc64/inventory-v1/sql.js';
+    vi.resetModules();
+    vi.doMock(sql, async (importOriginal) => ({ ...await importOriginal<object>(), INVENTORY_V1_USER_VERSION: 8 }));
+    try {
+      const later = await import('../src/rfc64/inventory-v1/rollback.js');
+      // A schema v7 target reads pages and local V2 heads whatever the current schema is.
+      expect(later.planRfc64InventoryRollbackV1(paged.home, 7).action).toBe('none');
+      expect(() => later.planRfc64InventoryRollbackV1(paged.home, 6)).toThrow(/paged private inventory/);
+    } finally {
+      vi.doUnmock(sql);
+      vi.resetModules();
+    }
+  });
 });
 
 const ISSUED_AT = '1700000000200' as TimestampMsV1;

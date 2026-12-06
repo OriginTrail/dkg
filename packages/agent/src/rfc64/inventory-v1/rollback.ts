@@ -188,6 +188,18 @@ function unrecognizedSchema(
 }
 
 /**
+ * The first inventory schema whose releases read paged private inventories and
+ * local V2 author inventory heads (v7, 10.1.4). Later schemas read both as well,
+ * so this stays at v7 when the current schema moves on.
+ */
+const PAGED_AND_V2_HEADS_FIRST_USER_VERSION = 7;
+
+/** Schema v7 and later: such a database has the paged tables, and such a target reads pages and V2 heads. */
+function isPagedSchema(userVersion: number | null): boolean {
+  return userVersion !== null && userVersion >= PAGED_AND_V2_HEADS_FIRST_USER_VERSION;
+}
+
+/**
  * A target older than schema v7 cannot read pages. Only a signed paged head
  * makes pages the authority for a scope: a staged conversion is scratch next to
  * the flat inventory that still rules, and the down-migration drops it.
@@ -195,18 +207,18 @@ function unrecognizedSchema(
 function assertPagedRollbackCompatible(
   database: DatabaseSyncV1, path: string, userVersion: number | null, maxUserVersion: number,
 ): void {
-  if (maxUserVersion >= INVENTORY_V1_USER_VERSION) return;
+  if (isPagedSchema(maxUserVersion)) return;
   for (const name of PAGED_INVENTORY_TABLE_NAMES) {
     const object = database.prepare('SELECT type FROM sqlite_schema WHERE name=?').get(name);
     if (!object) {
-      if (userVersion === INVENTORY_V1_USER_VERSION) throw unrecognizedSchema(path, userVersion, maxUserVersion);
+      if (isPagedSchema(userVersion)) throw unrecognizedSchema(path, userVersion, maxUserVersion);
       continue;
     }
-    if (object.type !== 'table' || userVersion !== INVENTORY_V1_USER_VERSION) {
+    if (object.type !== 'table' || !isPagedSchema(userVersion)) {
       throw unrecognizedSchema(path, userVersion, maxUserVersion);
     }
   }
-  if (userVersion === INVENTORY_V1_USER_VERSION && database.prepare('SELECT 1 FROM rfc64_swm_paged_heads LIMIT 1').get()) {
+  if (isPagedSchema(userVersion) && database.prepare('SELECT 1 FROM rfc64_swm_paged_heads LIMIT 1').get()) {
     throw new Rfc64InventoryRollbackRefusedErrorV1(
       'incompatible-inventory-head', path, userVersion, maxUserVersion,
       'RFC-64 inventory contains a paged private inventory; the rollback target cannot read it',
@@ -246,7 +258,7 @@ function assertRollbackHeadCompatibility(
       ) WHERE head_type IS NULL OR head_type NOT IN (?, ?) LIMIT 1
     `).get(
       SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1,
-      maxUserVersion >= INVENTORY_V1_USER_VERSION ? LOCAL_SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V2 : SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1,
+      isPagedSchema(maxUserVersion) ? LOCAL_SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V2 : SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1,
     );
     if (incompatible) {
       const details = incompatible.head_type === LOCAL_SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V2
