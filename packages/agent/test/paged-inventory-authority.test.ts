@@ -230,6 +230,43 @@ describe('registered private SWM inventories that outgrow the flat head', () => 
     for (const n of [0, 9, 10]) expect(reopened.readSwmAuthorInventoryRowV1(SCOPE_DIGEST, AUTHOR, row(n).kaUal)).toEqual(row(n));
   });
 
+  it('rebuilds from the signed flat rows when a staged conversion was altered consistently before it resumed', async () => {
+    const { home, store } = await createInventory();
+    const rows = Array.from({ length: 10 }, (_, n) => row(n));
+    await mergeRfc64SwmAuthorInventoryRowsV1(store, { scope: SCOPE, rows, issuedAt: ISSUED_AT, signer: { issuer: AUTHOR, signDigest: signer() } });
+    pageAboveCurrent(store);
+    // Every row is staged, then the signer is offline for the conversion head: the flat inventory still rules.
+    const offline = async (): Promise<string> => { throw new Error('signer offline'); };
+    await expect(maintainLaneSwmInventoryV1(store, PRIVATE_LANE, upsert(row(10), { signDigest: offline }))).rejects.toThrow();
+    expect(store.pagedInventory!.state(SCOPE_DIGEST, AUTHOR)).toBe('converting');
+    store.close();
+
+    // One staged row changes, and its pages and the checkpoint root are rewritten to match, with the same
+    // count and flat head: only the final check against the signed flat rows can tell.
+    const altered = Object.freeze({ ...row(4), projectionDigest: `0x${hex('altered projection')}` }) as SwmAuthorInventoryRowV1;
+    const database = new DatabaseSync(resolveRfc64InventoryDatabasePathV1(home));
+    try {
+      const checkpoint = database.prepare('SELECT next_row,root_json FROM rfc64_swm_paged_migrations WHERE namespace=?').get(SCOPE_DIGEST)!;
+      expect(Number(checkpoint.next_row)).toBe(10);
+      const index = new PagedInventoryIndex(database, SCOPE_DIGEST);
+      database.exec('BEGIN IMMEDIATE');
+      const patch = index.plan(JSON.parse(String(checkpoint.root_json)), { kind: 'upsert', row: altered });
+      expect(patch).toMatchObject({ status: 'applied', after: { count: 10 } });
+      index.apply(patch);
+      database.prepare('UPDATE rfc64_swm_paged_migrations SET root_json=? WHERE namespace=?').run(JSON.stringify(patch.after), SCOPE_DIGEST);
+      database.exec('COMMIT');
+    } finally { database.close(); }
+
+    const reopened = await reopen(home);
+    expect(reopened.pagedInventory!.state(SCOPE_DIGEST, AUTHOR)).toBe('converting');
+    const applied = countApplies();
+    expect(await maintainLaneSwmInventoryV1(reopened, PRIVATE_LANE, upsert(row(10)))).toMatchObject({ status: 'applied' });
+    // The staged pages were dropped and every flat row staged again, then the share was written.
+    expect(applied()).toBe(rows.length + 1);
+    expect(reopened.pagedInventory!.state(SCOPE_DIGEST, AUTHOR)).toBe('active');
+    for (const n of [0, 4, 9, 10]) expect(reopened.readSwmAuthorInventoryRowV1(SCOPE_DIGEST, AUTHOR, row(n).kaUal)).toEqual(row(n));
+  });
+
   it('keeps a signer outage retryable before and after the conversion, and changes nothing', async () => {
     const { store } = await createInventory();
     for (const n of [0, 1, 2, 3, 4]) await maintainLaneSwmInventoryV1(store, PRIVATE_LANE, upsert(row(n)));
