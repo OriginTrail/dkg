@@ -206,14 +206,14 @@ export class Seller {
   readonly callOffers: OfferJob<OfferedCall, CallServiceOffer> | undefined;
   /** What the last tick's landing did. */
   lastLanding: LandingReport | undefined;
-  private readonly landing: LandingSettings;
+  readonly landing: LandingSettings;
   private readonly lock = new KeyedLock();
   private prices: Record<string, Record<string, string>> = {};
   private identityId = 0n;
   private open = false;
   private domain: MarketplaceDomain | undefined;
-  /** service id => its backend: whether the last call answered, and what it has shown of tools. */
-  private readonly backends: ReadonlyMap<string, ServiceBackend>;
+  /** service id => its backend: whether the last call answered and when, and what it has shown of tools. */
+  readonly backends: ReadonlyMap<string, ServiceBackend>;
   /** The chain's time as the last tick read it, and when, by this host's clock. */
   private lastTimes: { times: EpochTimes; at: number } | undefined;
   /** request digest => the refusal of a call whose backend ran but gave nothing to sign, oldest first. */
