@@ -73,6 +73,8 @@ Before you share, keep the identity that `wm/finalize` returns, and pass it as [
 
 Every answer carries `mutationRetryAllowed: false`: no answer on its own makes another share safe. The SDK method is `ApiClient.knowledgeAssetReconcileShare(identity)`.
 
+The node checks the exact share against retained queue history. For larger histories it reads the job bodies in batches and checks their fingerprints together against one store snapshot. `inventory.limit` gives the maximum number of job bodies per batch. If history changes during the read or the node cannot verify the complete inventory within its read budget, the answer remains unproven. You can repeat the reconciliation GET.
+
 ## Response reference
 
 | Answer | Meaning and next step |
@@ -83,6 +85,7 @@ Every answer carries `mutationRetryAllowed: false`: no answer on its own makes a
 | `409 PUBLISH_INTENT_STALE` or `PUBLISH_NOT_FULL_SHARE` | Out of date or not fully shared. If you sent this publish before, [check that job](#retry-safely) first; then see [Stale update intents](../use-dkg/async-publisher-wallets.md#stale-update-intents) |
 | `503 PROMOTE_ADMISSION_UNAVAILABLE`, `admissionOutcome: "not_admitted"` | No share job was written. Send the same request after `Retry-After` |
 | `503 PROMOTE_ADMISSION_UNAVAILABLE`, `admissionOutcome: "indeterminate"` | A share job may exist. Poll `statusPath` and do not resend |
+| `500 SWM_INVENTORY_TOO_LARGE` (share) | The author's signed share inventory in this graph is full. The share job stays failed with the same `diagnosticCode`. If the node has not seen the job's outcome yet, the same code comes with `503` and `retryable: true`: poll `recoveryStatusUrl` instead of sending the share again. See [the share failure codes](../use-dkg/knowledge-asset-lifecycle.md) before you recover the job |
 | `503 STORE_SCHEDULER_BUSY` or `STORE_OPERATION_TIMEOUT` | The store is busy. Resend a publish only on `jobCreated: false`; otherwise [find the job](#retry-safely) |
 | `503 async_publisher_unavailable`, or `async-promote worker is not available` | No job was written. If `retryable` is `true`, retry shortly; otherwise an operator must set up [Async Publisher Wallets](../use-dkg/async-publisher-wallets.md) or enable the share worker (`promoteQueue.enabled`) |
 | `503 LIFT_JOB_PENDING_CHAIN_PROOF` | An earlier publish of this asset may have sent a transaction. See [Held jobs](../use-dkg/async-publisher-wallets.md#held-jobs) |
@@ -113,5 +116,5 @@ Send `contextGraphId`, `assertionName`, `agentAddress` (the storage lane), `auth
 | `unfinished` | A matching job has not finished |
 | `ambiguous` | More than one job matches |
 | `conflicting_evidence` | The stored records disagree |
-| `incomplete_inventory` | More than 1,000 stored jobs, or an unreadable record |
+| `incomplete_inventory` | The node could not verify all retained records in one consistent view |
 | `unavailable` | The store did not answer; HTTP `503` |

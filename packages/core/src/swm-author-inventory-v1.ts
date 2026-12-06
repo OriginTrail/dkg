@@ -2,13 +2,11 @@ import { sha256 } from '@noble/hashes/sha2.js';
 
 import {
   assertAssertionCoordinateV1,
-  type AssertionCoordinateV1,
 } from './author-catalog-codec.js';
 import {
   AUTHOR_LANE_SCOPE_KEYS_V1,
   assertAuthorLaneScopeV1,
   snapshotAuthorLaneScopeV1,
-  type AuthorLaneScopeV1,
 } from './author-lane-scope-v1.js';
 import {
   MAX_SEAL_TRIPLE_COUNT_V1,
@@ -22,7 +20,6 @@ import {
 } from './canonical-json.js';
 import {
   assertCanonicalDeterministicUalV1,
-  type CanonicalDeterministicUalV1,
 } from './ka-content-scope.js';
 import {
   assertUnsignedControlEnvelope,
@@ -38,32 +35,37 @@ import {
   assertCanonicalDigest,
   assertCanonicalTimestampMs,
   parseCanonicalDecimalU64,
-  type CountV1,
-  type DecimalU64V1,
   type Digest32V1,
-  type TimestampMsV1,
 } from './sync-wire-scalars.js';
 import {
   assertExactKeys, isPlainRecord, snapshotDenseDataArray, snapshotExactDataRecord,
 } from './sync-wire-objects.js';
 
-export const SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1 =
-  'SwmAuthorInventoryHeadV1' as const;
-export const SWM_AUTHOR_INVENTORY_SCOPE_DIGEST_DOMAIN_V1 =
-  'dkg-swm-author-inventory-scope-v1\n' as const;
-export const SWM_AUTHOR_INVENTORY_ROWS_DIGEST_DOMAIN_V1 =
-  'dkg-swm-author-inventory-rows-v1\n' as const;
-export const MAX_SWM_AUTHOR_INVENTORY_HEAD_BYTES_V1 = 4 * 1024;
-export const MAX_SWM_AUTHOR_INVENTORY_ROWS_BYTES_V1 = 8 * 1024 * 1024;
-export const MAX_SWM_AUTHOR_INVENTORY_ROWS_V1 = 100_000;
-export const MAX_SWM_AUTHOR_INVENTORY_SHARE_OPERATION_ID_BYTES_V1 = 256;
+import {
+  SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1,
+  LOCAL_SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V2,
+  MAX_LOCAL_SWM_AUTHOR_INVENTORY_BYTES,
+  SWM_AUTHOR_INVENTORY_SCOPE_DIGEST_DOMAIN_V1,
+  SWM_AUTHOR_INVENTORY_ROWS_DIGEST_DOMAIN_V1,
+  MAX_SWM_AUTHOR_INVENTORY_HEAD_BYTES_V1,
+  MAX_SWM_AUTHOR_INVENTORY_ROWS_BYTES_V1,
+  MAX_SWM_AUTHOR_INVENTORY_ROWS_V1,
+  MAX_SWM_AUTHOR_INVENTORY_SHARE_OPERATION_ID_BYTES_V1,
+  type SwmAuthorInventoryShareOperationIdV1,
+  type SwmAuthorInventoryScopeV1,
+  type SwmAuthorInventoryRowV1,
+  type SwmAuthorInventoryHeadV1,
+  type UnsignedSwmAuthorInventoryHeadEnvelopeV1,
+  type SignedSwmAuthorInventoryHeadEnvelopeV1,
+  type SwmAuthorInventorySnapshotV1,
+  type UnsignedLocalSwmInventoryHead,
+  type SignedLocalSwmInventoryHead,
+  type LocalSwmInventorySnapshot,
+  type SwmAuthorInventoryCodecErrorCodeV1,
+  SwmAuthorInventoryCodecErrorV1,
+} from './swm-author-inventory-types.js';
 
-declare const SWM_AUTHOR_INVENTORY_SHARE_OPERATION_ID_V1_BRAND: unique symbol;
-
-/** Canonical publisher-minted operation identity committed by an SWM inventory row. */
-export type SwmAuthorInventoryShareOperationIdV1 = string & {
-  readonly [SWM_AUTHOR_INVENTORY_SHARE_OPERATION_ID_V1_BRAND]: true;
-};
+export * from './swm-author-inventory-types.js';
 
 const ROW_KEYS = [
   'assertionCoordinate',
@@ -78,7 +80,11 @@ const ROW_KEYS = [
   'expiresAt',
 ] as const;
 const ownedRows = new WeakSet<object>();
-const ownedRowSets = new WeakSet<object>();
+interface RowSetMetadata {
+  readonly byteLength: number;
+  readonly commitment: LocalRowsCommitment;
+}
+const rowSets = new WeakMap<readonly SwmAuthorInventoryRowV1[], RowSetMetadata>();
 // Cache only derived data for owned scalar records, never database results.
 let rowEncodingCache = new WeakMap<SwmAuthorInventoryRowV1, {
   text: string; bytes: number; identity: ReturnType<typeof assertCanonicalDeterministicUalV1>;
@@ -89,7 +95,7 @@ function isOwnedRow(value: unknown): value is SwmAuthorInventoryRowV1 {
 }
 
 function isOwnedRowSet(value: unknown): value is readonly SwmAuthorInventoryRowV1[] {
-  return typeof value === 'object' && value !== null && ownedRowSets.has(value);
+  return Array.isArray(value) && rowSets.has(value);
 }
 
 const UTF8 = new TextEncoder();
@@ -109,76 +115,11 @@ const SWM_AUTHOR_INVENTORY_HEAD_KEYS = Object.freeze([
   ...SWM_AUTHOR_INVENTORY_HEAD_ONLY_KEYS,
 ] as const);
 
-/**
- * Exact public-CG lane whose active, author-sealed SWM-only set is attested.
- * The separate object type and digest domain deliberately prevent this
- * pre-finalization claim from being mistaken for a finalized-VM catalog.
- */
-export interface SwmAuthorInventoryScopeV1 extends AuthorLaneScopeV1 {}
-
-/** One active, completely committed SWM assertion. */
-export interface SwmAuthorInventoryRowV1 {
-  readonly assertionCoordinate: AssertionCoordinateV1;
-  readonly assertionVersion: DecimalU64V1;
-  readonly kaUal: CanonicalDeterministicUalV1;
-  readonly shareOperationId: SwmAuthorInventoryShareOperationIdV1;
-  readonly projectionDigest: Digest32V1;
-  readonly publicTripleCount: CountV1;
-  readonly privateTripleCount: CountV1;
-  readonly sealDigest: Digest32V1;
-  readonly sharedAt: TimestampMsV1;
-  readonly expiresAt: TimestampMsV1 | null;
-}
-
 // A signed head may validate and digest the same parsed row set several times.
 // Keep the derived bytes private: callers still receive an independent buffer.
 const MAX_CACHED_ROWS_BYTES_V1 = 2 * MAX_SWM_AUTHOR_INVENTORY_ROWS_BYTES_V1;
 let immutableRowsBytesV1 = new WeakMap<readonly SwmAuthorInventoryRowV1[], Uint8Array>();
 let allocatedRowsBytesV1 = 0;
-let immutableRowsDigestsV1 = new WeakMap<readonly SwmAuthorInventoryRowV1[], Digest32V1>();
-
-/** Constant-size signed exact-set commitment. The rows remain a separate blob. */
-export interface SwmAuthorInventoryHeadV1 extends SwmAuthorInventoryScopeV1 {
-  readonly version: DecimalU64V1;
-  readonly previousHeadDigest: Digest32V1 | null;
-  readonly totalRows: CountV1;
-  readonly rowsDigest: Digest32V1;
-  readonly issuedAt: TimestampMsV1;
-}
-
-export type UnsignedSwmAuthorInventoryHeadEnvelopeV1 = UnsignedControlEnvelopeV1 & {
-  readonly objectType: typeof SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1;
-  readonly payload: SwmAuthorInventoryHeadV1;
-};
-
-export type SignedSwmAuthorInventoryHeadEnvelopeV1 = SignedControlEnvelopeV1 & {
-  readonly objectType: typeof SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1;
-  readonly payload: SwmAuthorInventoryHeadV1;
-};
-
-export interface SwmAuthorInventorySnapshotV1 {
-  readonly head: SignedSwmAuthorInventoryHeadEnvelopeV1;
-  readonly rows: readonly SwmAuthorInventoryRowV1[];
-}
-
-export type SwmAuthorInventoryCodecErrorCodeV1 =
-  | 'swm-inventory-schema'
-  | 'swm-inventory-scalar'
-  | 'swm-inventory-order'
-  | 'swm-inventory-duplicate'
-  | 'swm-inventory-binding'
-  | 'swm-inventory-too-large';
-
-export class SwmAuthorInventoryCodecErrorV1 extends Error {
-  constructor(
-    readonly code: SwmAuthorInventoryCodecErrorCodeV1,
-    message: string,
-    options: ErrorOptions = {},
-  ) {
-    super(`[${code}] ${message}`, options);
-    this.name = 'SwmAuthorInventoryCodecErrorV1';
-  }
-}
 
 export function assertSwmAuthorInventoryScopeV1(
   value: unknown,
@@ -279,8 +220,15 @@ export function canonicalizeSwmAuthorInventoryRowsBytesV1(
   if (cached !== undefined) return cached.slice();
   assertSwmAuthorInventoryRowsV1(rows);
   try {
-    if (ownedRowSets.has(rows)) {
-      const bytes = composeOwnedRowsBytes(rows);
+    const metadata = rowSets.get(rows);
+    if (metadata) {
+      assertRowSetSize(metadata.byteLength, MAX_SWM_AUTHOR_INVENTORY_ROWS_BYTES_V1);
+      const bytes = new Uint8Array(metadata.byteLength);
+      let offset = 0;
+      for (const chunk of canonicalRowChunks(rows, MAX_SWM_AUTHOR_INVENTORY_ROWS_BYTES_V1)) {
+        bytes.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
       rememberRowsBytes(rows, bytes);
       return bytes.slice();
     }
@@ -349,43 +297,87 @@ function ownedRowEncoding(row: SwmAuthorInventoryRowV1) {
 export function snapshotSwmAuthorInventoryRowsV1(
   input: unknown,
 ): readonly SwmAuthorInventoryRowV1[] {
-  if (isOwnedRowSet(input)) return input;
+  return snapshotSizedRows(input, MAX_SWM_AUTHOR_INVENTORY_ROWS_BYTES_V1);
+}
+
+function ownValidatedInventoryRows(input: unknown): readonly SwmAuthorInventoryRowV1[] {
   if (!Array.isArray(input) || input.length > MAX_SWM_AUTHOR_INVENTORY_ROWS_V1) {
-    fail('swm-inventory-too-large', 'row set exceeds the v1 row limit');
+    fail('swm-inventory-too-large', 'row set exceeds the 100,000-row limit');
   }
   const rows = Object.freeze(snapshotDenseDataArray(input, 'SWM inventory rows')
     .map((row) => snapshotSwmAuthorInventoryRowV1(row)));
   assertSwmAuthorInventoryRowsV1(rows);
-  let bytes: Uint8Array;
-  try {
-    bytes = composeOwnedRowsBytes(rows);
-  } catch (cause) {
-    fail('swm-inventory-too-large', 'row set exceeds the canonical v1 byte limit', cause);
-  }
-  // Ownership records validation, independently of optional cached derivations.
-  ownedRowSets.add(rows);
-  rememberRowsBytes(rows, bytes);
   return rows;
 }
 
-/** Only called after full set validation on codec-owned immutable rows. */
-function composeOwnedRowsBytes(rows: readonly SwmAuthorInventoryRowV1[]): Uint8Array {
-  const parts: string[] = [];
-  let bytes = 2;
-  for (const row of rows) {
-    const encoded = ownedRowEncoding(row);
-    bytes += encoded.bytes + (parts.length ? 1 : 0);
-    if (bytes > MAX_SWM_AUTHOR_INVENTORY_ROWS_BYTES_V1) throw new Error('row bytes exceed limit');
-    parts.push(encoded.text);
+interface LocalRowsCommitment {
+  readonly objectType: UnsignedLocalSwmInventoryHead['objectType'];
+  readonly digest: Digest32V1;
+}
+
+function assertRowSetSize(bytes: number, limit: number): void {
+  if (bytes <= limit) return;
+  const message = limit === MAX_SWM_AUTHOR_INVENTORY_ROWS_BYTES_V1
+    ? 'row set exceeds the canonical v1 byte limit' : 'local inventory exceeds the canonical byte limit';
+  fail('swm-inventory-too-large', message);
+}
+
+/** The same ordered UTF-8 chunks feed local signatures and wire materialization. */
+function* canonicalRowChunks(rows: readonly SwmAuthorInventoryRowV1[], limit: number): Generator<Uint8Array> {
+  let batch = '[';
+  let batchBytes = 1;
+  let total = 2; // Include both brackets in the limit.
+  for (const [index, row] of rows.entries()) {
+    const { text, bytes } = ownedRowEncoding(row);
+    const extra = bytes + (index === 0 ? 0 : 1);
+    total += extra;
+    assertRowSetSize(total, limit);
+    if (batchBytes + extra > 64 * 1024) {
+      yield UTF8.encode(batch);
+      batch = '';
+      batchBytes = 0;
+    }
+    batch += (index === 0 ? '' : ',') + text;
+    batchBytes += extra;
   }
-  return UTF8.encode(`[${parts.join(',')}]`);
+  yield UTF8.encode(batch + ']');
+}
+
+function rememberRowSet(rows: readonly SwmAuthorInventoryRowV1[], byteLength: number, digest: Digest32V1): void {
+  const objectType = byteLength <= MAX_SWM_AUTHOR_INVENTORY_ROWS_BYTES_V1
+    ? SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1 : LOCAL_SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V2;
+  rowSets.set(rows, { byteLength, commitment: Object.freeze({ objectType, digest }) });
+}
+
+function snapshotSizedRows(input: unknown, limit: number): readonly SwmAuthorInventoryRowV1[] {
+  if (isOwnedRowSet(input)) {
+    assertRowSetSize(rowSets.get(input)!.byteLength, limit);
+    return input;
+  }
+  const rows = ownValidatedInventoryRows(input);
+  const hasher = sha256.create().update(ROWS_DOMAIN_BYTES);
+  let byteLength = 0;
+  for (const chunk of canonicalRowChunks(rows, limit)) {
+    byteLength += chunk.byteLength;
+    hasher.update(chunk);
+  }
+  rememberRowSet(rows, byteLength, toDigest(hasher.digest()));
+  return rows;
+}
+
+export function snapshotLocalSwmInventoryRows(input: unknown): readonly SwmAuthorInventoryRowV1[] {
+  return snapshotSizedRows(input, MAX_LOCAL_SWM_AUTHOR_INVENTORY_BYTES);
+}
+
+export function localSwmInventoryCommitment(rows: readonly SwmAuthorInventoryRowV1[]): LocalRowsCommitment {
+  return rowSets.get(snapshotLocalSwmInventoryRows(rows))!.commitment;
 }
 
 /** Detach caller-owned input at a wire boundary. Codec-owned immutable rows already meet this contract. */
 export function detachSwmAuthorInventoryRowsV1(
   rows: readonly SwmAuthorInventoryRowV1[],
 ): readonly SwmAuthorInventoryRowV1[] {
-  if (isOwnedRowSet(rows)) return rows;
+  if (isOwnedRowSet(rows)) return snapshotSwmAuthorInventoryRowsV1(rows);
   return parseCanonicalSwmAuthorInventoryRowsV1(canonicalizeSwmAuthorInventoryRowsBytesV1(rows));
 }
 
@@ -417,8 +409,9 @@ export function parseCanonicalSwmAuthorInventoryRowsV1(
   assertSwmAuthorInventoryRowsV1(parsed);
   const rows = Object.freeze(parsed.map((row) => Object.freeze({ ...row })));
   rows.forEach((row) => ownedRows.add(row));
-  ownedRowSets.add(rows);
-  rememberRowsBytes(rows, UTF8.encode(text));
+  const bytes = UTF8.encode(text);
+  rememberRowSet(rows, bytes.byteLength, digestWithDomain(ROWS_DOMAIN_BYTES, bytes));
+  rememberRowsBytes(rows, bytes);
   return rows;
 }
 
@@ -429,10 +422,9 @@ function rememberRowsBytes(rows: readonly SwmAuthorInventoryRowV1[], bytes: Uint
 
 function reserveRowsCacheBytes(bytes: number): void {
   // One conservative allocation budget covers row strings and full-set bytes.
-  // Weak keys do not retain dead snapshots; reset all derived data at the bound.
+  // Evict the variable-sized encodings. Weak ownership metadata holds only the size and commitment.
   if (allocatedRowsBytesV1 + bytes > MAX_CACHED_ROWS_BYTES_V1) {
     immutableRowsBytesV1 = new WeakMap();
-    immutableRowsDigestsV1 = new WeakMap();
     rowEncodingCache = new WeakMap();
     allocatedRowsBytesV1 = 0;
   }
@@ -442,11 +434,12 @@ function reserveRowsCacheBytes(bytes: number): void {
 export function computeSwmAuthorInventoryRowsDigestV1(
   rows: readonly SwmAuthorInventoryRowV1[],
 ): Digest32V1 {
-  const cached = immutableRowsDigestsV1.get(rows);
-  if (cached) return cached;
-  const digest = digestWithDomain(ROWS_DOMAIN_BYTES, canonicalizeSwmAuthorInventoryRowsBytesV1(rows));
-  if (immutableRowsBytesV1.has(rows)) immutableRowsDigestsV1.set(rows, digest);
-  return digest;
+  const metadata = rowSets.get(rows);
+  if (metadata) {
+    assertRowSetSize(metadata.byteLength, MAX_SWM_AUTHOR_INVENTORY_ROWS_BYTES_V1);
+    return metadata.commitment.digest;
+  }
+  return digestWithDomain(ROWS_DOMAIN_BYTES, canonicalizeSwmAuthorInventoryRowsBytesV1(rows));
 }
 
 export function assertSwmAuthorInventoryHeadV1(
@@ -491,13 +484,17 @@ export function deriveSwmAuthorInventoryScopeFromHeadV1(
 export function assertUnsignedSwmAuthorInventoryHeadEnvelopeV1(
   value: unknown,
 ): asserts value is UnsignedSwmAuthorInventoryHeadEnvelopeV1 {
+  assertUnsignedInventoryHead(value, false);
+}
+
+function assertUnsignedInventoryHead(value: unknown, allowLocal: boolean): asserts value is UnsignedLocalSwmInventoryHead {
   try {
     assertUnsignedControlEnvelope(value as UnsignedControlEnvelopeV1);
   } catch (cause) {
     fail('swm-inventory-schema', 'head envelope is not an unsigned control object', cause);
   }
   const envelope = value as UnsignedControlEnvelopeV1;
-  assertSwmAuthorInventoryEnvelopeBinding(envelope);
+  assertSwmAuthorInventoryEnvelopeBinding(envelope, allowLocal);
   try {
     const bytes = canonicalizeUnsignedControlEnvelopeBytes(envelope);
     if (bytes.length > MAX_SWM_AUTHOR_INVENTORY_HEAD_BYTES_V1) {
@@ -528,13 +525,17 @@ export function computeSwmAuthorInventoryHeadObjectDigestV1(
 export function assertSignedSwmAuthorInventoryHeadEnvelopeV1(
   value: unknown,
 ): asserts value is SignedSwmAuthorInventoryHeadEnvelopeV1 {
+  assertSignedInventoryHead(value, false);
+}
+
+function assertSignedInventoryHead(value: unknown, allowLocal: boolean): asserts value is SignedLocalSwmInventoryHead {
   try {
     assertSignedControlEnvelope(value as SignedControlEnvelopeV1);
   } catch (cause) {
     fail('swm-inventory-schema', 'head envelope is not a signed control object', cause);
   }
   const envelope = value as SignedControlEnvelopeV1;
-  assertSwmAuthorInventoryEnvelopeBinding(envelope);
+  assertSwmAuthorInventoryEnvelopeBinding(envelope, allowLocal);
   try {
     const bytes = canonicalizeSignedControlEnvelopeBytes(envelope);
     if (bytes.length > MAX_SWM_AUTHOR_INVENTORY_HEAD_BYTES_V1) {
@@ -550,6 +551,10 @@ export function canonicalizeSignedSwmAuthorInventoryHeadEnvelopeBytesV1(
   envelope: SignedSwmAuthorInventoryHeadEnvelopeV1,
 ): Uint8Array {
   assertSignedSwmAuthorInventoryHeadEnvelopeV1(envelope);
+  return encodeBoundedInventoryHead(envelope);
+}
+
+function encodeBoundedInventoryHead(envelope: SignedLocalSwmInventoryHead): Uint8Array {
   const bytes = canonicalizeSignedControlEnvelopeBytes(envelope);
   if (bytes.length > MAX_SWM_AUTHOR_INVENTORY_HEAD_BYTES_V1) {
     fail('swm-inventory-too-large', 'signed head exceeds the v1 byte limit');
@@ -573,16 +578,47 @@ export function parseCanonicalSignedSwmAuthorInventoryHeadEnvelopeV1(
   return parsed;
 }
 
+export function computeLocalSwmInventoryHeadDigest(envelope: UnsignedLocalSwmInventoryHead): Digest32V1 {
+  assertUnsignedInventoryHead(envelope, true);
+  return computeControlObjectDigestHex(envelope) as Digest32V1;
+}
+
+export function encodeSignedLocalSwmInventoryHead(envelope: unknown): Uint8Array {
+  assertSignedInventoryHead(envelope, true);
+  return encodeBoundedInventoryHead(envelope);
+}
+
+export function parseSignedLocalSwmInventoryHead(input: string | Uint8Array): SignedLocalSwmInventoryHead {
+  const envelope = parseCanonicalSignedControlEnvelope(input, {
+    maxBytes: MAX_SWM_AUTHOR_INVENTORY_HEAD_BYTES_V1, maxDepth: 3,
+  });
+  assertSignedInventoryHead(envelope, true);
+  return envelope;
+}
+
+export function assertLocalSwmInventoryBinding(snapshot: LocalSwmInventorySnapshot): void {
+  assertSignedInventoryHead(snapshot.head, true);
+  const rows = snapshotLocalSwmInventoryRows(snapshot.rows);
+  const commitment = localSwmInventoryCommitment(rows);
+  if (snapshot.head.objectType !== commitment.objectType) {
+    fail('swm-inventory-binding', 'head object type differs from the row storage format');
+  }
+  assertInventoryRowBindings({ head: snapshot.head, rows }, commitment.digest);
+}
+
 export function assertSwmAuthorInventorySnapshotBindingV1(
   snapshot: SwmAuthorInventorySnapshotV1,
 ): void {
   assertSignedSwmAuthorInventoryHeadEnvelopeV1(snapshot.head);
   assertSwmAuthorInventoryRowsV1(snapshot.rows);
+  assertInventoryRowBindings(snapshot, computeSwmAuthorInventoryRowsDigestV1(snapshot.rows));
+}
+
+function assertInventoryRowBindings(snapshot: LocalSwmInventorySnapshot, expectedRowsDigest: Digest32V1): void {
   const expectedCount = BigInt(snapshot.rows.length);
   if (BigInt(snapshot.head.payload.totalRows) !== expectedCount) {
     fail('swm-inventory-binding', 'head totalRows does not equal the exact row set');
   }
-  const expectedRowsDigest = computeSwmAuthorInventoryRowsDigestV1(snapshot.rows);
   if (snapshot.head.payload.rowsDigest !== expectedRowsDigest) {
     fail('swm-inventory-binding', 'head rowsDigest does not commit to the exact row set');
   }
@@ -612,7 +648,7 @@ function assertSwmAuthorInventoryRowsV1(
   if (isOwnedRowSet(value)) return;
   if (!Array.isArray(value)) fail('swm-inventory-schema', 'rows must be an array');
   if (value.length > MAX_SWM_AUTHOR_INVENTORY_ROWS_V1) {
-    fail('swm-inventory-too-large', 'row set exceeds the v1 row limit');
+    fail('swm-inventory-too-large', 'row set exceeds the 100,000-row limit');
   }
   let previous: SwmAuthorInventoryRowV1 | undefined;
   const coordinates = new Set<string>();
@@ -677,8 +713,10 @@ function scopeCandidateFromHead(value: Record<string, unknown>): Record<string, 
 
 function assertSwmAuthorInventoryEnvelopeBinding(
   envelope: UnsignedControlEnvelopeV1,
+  allowLocal = false,
 ): void {
-  if (envelope.objectType !== SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1) {
+  if (envelope.objectType !== SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1
+    && !(allowLocal && envelope.objectType === LOCAL_SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V2)) {
     fail('swm-inventory-schema', 'head envelope has the wrong objectType');
   }
   assertSwmAuthorInventoryHeadV1(envelope.payload);
@@ -713,8 +751,12 @@ function digestWithDomain(domain: Uint8Array, bytes: Uint8Array): Digest32V1 {
   const hasher = sha256.create();
   hasher.update(domain);
   hasher.update(bytes);
+  return toDigest(hasher.digest());
+}
+
+function toDigest(bytes: Uint8Array): Digest32V1 {
   return `0x${Array.from(
-    hasher.digest() as Uint8Array,
+    bytes,
     (byte: number) => byte.toString(16).padStart(2, '0'),
   ).join('')}` as Digest32V1;
 }
