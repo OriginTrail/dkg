@@ -13,6 +13,7 @@ import { durableAssertionShareMethods } from './internal/promote/durable-asserti
 import { normalizeAgentPreparedCacheConfig } from './prepared-cache-config.js';
 import { PublicSnapshotMethods, PublicCheckpointMethods } from './dkg-agent-public-snapshot.js';
 import { CatalogRepairConditionErrorV1 } from './rfc64/catalog-repair-diagnostics-v1.js';
+import { readShareInventorySizeV1, type ShareInventorySizeFilterV1 } from './rfc64/swm-inventory-size-v1.js';
 import type { StorageAckLedgerTimestampWriter } from './internal/storage-ack-ledger-timestamp-writer.js';
 
 import { createACKSendP2P } from './internal/storage-ack-owned-request.js';
@@ -4268,6 +4269,10 @@ export class DKGAgent extends DKGAgentBase {
       },
       async reconcileShare(input: import('@origintrail-official/dkg-publisher').ShareReconciliationInput) {
         return agent.promoteQueue.reconcileShare(input);
+      },
+      /** How full a graph's signed share inventories are, from their heads alone. Null until the store opens. */
+      async readShareInventory(filter: ShareInventorySizeFilterV1) {
+        return readShareInventorySizeV1(agent.rfc64PersistenceV1?.swmInventorySummaries, filter);
       },
       async listPromoteAsyncJobs(filter?: PromoteListFilter): Promise<PromoteJob[]> {
         return agent.promoteQueue.list(filter);

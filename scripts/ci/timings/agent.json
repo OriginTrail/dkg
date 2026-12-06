@@ -987,6 +987,7 @@
     "test/paged-inventory-authority.test.ts": 15000,
     "test/paged-inventory-scale.test.ts": 100000,
     "test/paged-inventory.test.ts": 2000,
-    "test/rfc64-swm-author-inventory-capacity-v1.test.ts": 190000
+    "test/rfc64-swm-author-inventory-capacity-v1.test.ts": 190000,
+    "test/rfc64-swm-inventory-size-v1.test.ts": 1000
   }
 }

@@ -505,9 +505,8 @@ class InventoryV1Foundation implements Rfc64InventoryV1Foundation {
 
   get pagedInventory() { this.requireOpen(); return this.#candidate.pagedInventory; }
 
-  listSwmAuthorInventoryScopesV1(): ReturnType<Rfc64SwmAuthorInventoryOperationsV1['listSwmAuthorInventoryScopesV1']> {
-    this.requireOpen(); return this.#candidate.listSwmAuthorInventoryScopesV1();
-  }
+  listSwmAuthorInventoryScopesV1(): ReturnType<Rfc64SwmAuthorInventoryOperationsV1['listSwmAuthorInventoryScopesV1']> { this.requireOpen(); return this.#candidate.listSwmAuthorInventoryScopesV1(); }
+  listSwmAuthorInventorySummariesV1() { this.requireOpen(); return this.#candidate.listSwmAuthorInventorySummariesV1(); }
 
   readSwmAuthorInventoryHeadDigestV1(...input: Parameters<Rfc64SwmAuthorInventoryOperationsV1['readSwmAuthorInventoryHeadDigestV1']>): ReturnType<Rfc64SwmAuthorInventoryOperationsV1['readSwmAuthorInventoryHeadDigestV1']> {
     this.requireOpen();

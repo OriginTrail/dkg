@@ -65,6 +65,13 @@ function sameRow(a: SwmAuthorInventoryRowV1, b: SwmAuthorInventoryRowV1): boolea
 function sameRoot(a: Root, b: Root): boolean {
   return a === null ? b === null : b !== null && a.id === b.id && a.digest === b.digest && a.count === b.count;
 }
+/** A stored head, decoded and verified for its row's namespace and, when given, its issuer. Throws when it fails. */
+function decodeStoredHead(raw: unknown, namespace: Digest32V1, issuer?: EvmAddressV1): SignedPagedInventoryHead {
+  if (typeof raw !== 'string' || raw.length > 8192) throw new Error('invalid stored head');
+  const head: SignedPagedInventoryHead = JSON.parse(raw);
+  verifyPagedInventoryHead(head, namespace, issuer ?? head.payload.scope.authorAddress);
+  return head;
+}
 /** A conversion checkpoint's root: JSON `null` or a page reference. */
 function parseRoot(text: unknown): Root {
   const root: unknown = JSON.parse(String(text));
@@ -77,7 +84,7 @@ function parseRoot(text: unknown): Root {
  * transaction, so exactly one authority exists for a scope at any time.
  */
 export class PagedInventoryAuthority implements PagedSwmInventoryCapabilityV1 {
-  private cache?: { db: DatabaseSync; namespace: string; index?: PagedInventoryIndex; raw?: string; head?: SignedPagedInventoryHead };
+  private cache?: { db: DatabaseSync; namespace: string; index?: PagedInventoryIndex; raw?: unknown; head?: SignedPagedInventoryHead };
   /** Failures after which a conversion starts once more from the signed flat inventory. */
   private readonly restartable = new WeakSet<object>();
   /** Stored heads that failed verification in the last scope listing. */
@@ -139,9 +146,7 @@ export class PagedInventoryAuthority implements PagedSwmInventoryCapabilityV1 {
     if (store.raw === raw && store.head?.issuer === issuer) return store.head;
     let head: SignedPagedInventoryHead;
     try {
-      if (typeof raw !== 'string' || raw.length > 8192) throw new Error('invalid stored head');
-      head = JSON.parse(raw);
-      verifyPagedInventoryHead(head, namespace, issuer);
+      head = decodeStoredHead(raw, namespace, issuer);
     } catch (cause) {
       throw this.corrupt('stored head failed verification', cause);
     }
@@ -192,19 +197,31 @@ export class PagedInventoryAuthority implements PagedSwmInventoryCapabilityV1 {
 
   /** Inside the caller's read transaction. A head that fails verification is left out; its next write fails as corrupt. */
   scopes(): readonly SwmAuthorInventoryScopeV1[] {
-    const scopes: SwmAuthorInventoryScopeV1[] = [];
+    return this.heads().map(head => head.payload.scope);
+  }
+
+  /** Inside the caller's read transaction. Every stored head that verifies, without reading a page; a damaged one is counted and left out. */
+  heads(): readonly SignedPagedInventoryHead[] {
+    const heads: SignedPagedInventoryHead[] = [];
     let damaged = 0;
     for (const record of this.sql('SELECT namespace,head_json FROM rfc64_swm_paged_heads').all()) {
       try {
-        const head: SignedPagedInventoryHead = JSON.parse(String(record.head_json));
-        verifyPagedInventoryHead(head, record.namespace as Digest32V1, head.payload.scope.authorAddress);
-        scopes.push(head.payload.scope);
+        heads.push(decodeStoredHead(record.head_json, record.namespace as Digest32V1));
       } catch {
         damaged += 1;
       }
     }
     this.damagedHeads = damaged;
-    return scopes;
+    return heads;
+  }
+
+  /** Inside the caller's read transaction: the rows each staged conversion has copied so far, by scope digest. */
+  conversions(): ReadonlyMap<string, number> {
+    const staged = new Map<string, number>();
+    for (const record of this.sql('SELECT namespace,next_row FROM rfc64_swm_paged_migrations').all()) {
+      staged.set(String(record.namespace), Number(record.next_row));
+    }
+    return staged;
   }
 
   catalogEvidence(namespace: Digest32V1, issuer: EvmAddressV1): PagedCatalogEvidence | null {
