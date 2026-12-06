@@ -13,6 +13,38 @@
   {
     "inputs": [
       {
+        "internalType": "uint256",
+        "name": "contextGraphId",
+        "type": "uint256"
+      },
+      {
+        "internalType": "address",
+        "name": "author",
+        "type": "address"
+      }
+    ],
+    "name": "AuthorNotContextGraphPublisher",
+    "type": "error"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "uint256",
+        "name": "contextGraphId",
+        "type": "uint256"
+      }
+    ],
+    "name": "EmptyPublisherList",
+    "type": "error"
+  },
+  {
+    "inputs": [],
+    "name": "ExistingGraphFillClosed",
+    "type": "error"
+  },
+  {
+    "inputs": [
+      {
         "internalType": "string",
         "name": "reason",
         "type": "string"
@@ -35,65 +67,6 @@
       }
     ],
     "name": "NotContextGraphOwner",
-    "type": "error"
-  },
-  {
-    "inputs": [
-      {
-        "internalType": "uint256",
-        "name": "contextGraphId",
-        "type": "uint256"
-      },
-      {
-        "internalType": "address",
-        "name": "caller",
-        "type": "address"
-      }
-    ],
-    "name": "NotContextGraphOwnerOrAuthority",
-    "type": "error"
-  },
-  {
-    "inputs": [
-      {
-        "internalType": "uint256",
-        "name": "accountId",
-        "type": "uint256"
-      }
-    ],
-    "name": "PCAAccountDoesNotExist",
-    "type": "error"
-  },
-  {
-    "inputs": [
-      {
-        "internalType": "uint256",
-        "name": "accountId",
-        "type": "uint256"
-      },
-      {
-        "internalType": "address",
-        "name": "claimedAuthority",
-        "type": "address"
-      },
-      {
-        "internalType": "address",
-        "name": "actualOwner",
-        "type": "address"
-      }
-    ],
-    "name": "PCAAuthorityMismatch",
-    "type": "error"
-  },
-  {
-    "inputs": [
-      {
-        "internalType": "uint256",
-        "name": "accountId",
-        "type": "uint256"
-      }
-    ],
-    "name": "PCANotResolvable",
     "type": "error"
   },
   {
@@ -234,6 +207,37 @@
     "type": "event"
   },
   {
+    "anonymous": false,
+    "inputs": [
+      {
+        "indexed": true,
+        "internalType": "uint256",
+        "name": "contextGraphId",
+        "type": "uint256"
+      }
+    ],
+    "name": "ExistingGraphPublisherFillTruncated",
+    "type": "event"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "uint256[]",
+        "name": "contextGraphIds",
+        "type": "uint256[]"
+      },
+      {
+        "internalType": "address[]",
+        "name": "publishers",
+        "type": "address[]"
+      }
+    ],
+    "name": "addExistingGraphPublishers",
+    "outputs": [],
+    "stateMutability": "nonpayable",
+    "type": "function"
+  },
+  {
     "inputs": [
       {
         "internalType": "uint256",
@@ -252,11 +256,49 @@
     "type": "function"
   },
   {
+    "inputs": [
+      {
+        "internalType": "uint256",
+        "name": "contextGraphId",
+        "type": "uint256"
+      },
+      {
+        "internalType": "address[]",
+        "name": "publishers",
+        "type": "address[]"
+      }
+    ],
+    "name": "addPublishers",
+    "outputs": [],
+    "stateMutability": "nonpayable",
+    "type": "function"
+  },
+  {
     "inputs": [],
     "name": "chronos",
     "outputs": [
       {
         "internalType": "contract Chronos",
+        "name": "",
+        "type": "address"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [],
+    "name": "closeExistingGraphFill",
+    "outputs": [],
+    "stateMutability": "nonpayable",
+    "type": "function"
+  },
+  {
+    "inputs": [],
+    "name": "contextGraphPublisherStorage",
+    "outputs": [
+      {
+        "internalType": "contract IContextGraphPublisherStorage",
         "name": "",
         "type": "address"
       }
@@ -340,6 +382,62 @@
     "type": "function"
   },
   {
+    "inputs": [
+      {
+        "components": [
+          {
+            "internalType": "address[]",
+            "name": "participantAgents",
+            "type": "address[]"
+          },
+          {
+            "internalType": "address[]",
+            "name": "publishers",
+            "type": "address[]"
+          },
+          {
+            "internalType": "uint256",
+            "name": "metadataBatchId",
+            "type": "uint256"
+          },
+          {
+            "internalType": "uint8",
+            "name": "accessPolicy",
+            "type": "uint8"
+          },
+          {
+            "internalType": "uint8",
+            "name": "publishPolicy",
+            "type": "uint8"
+          },
+          {
+            "internalType": "uint256",
+            "name": "sponsorAccountId",
+            "type": "uint256"
+          },
+          {
+            "internalType": "bytes32",
+            "name": "nameHash",
+            "type": "bytes32"
+          }
+        ],
+        "internalType": "struct ContextGraphs.CreateContextGraphParams",
+        "name": "params",
+        "type": "tuple"
+      }
+    ],
+    "name": "createContextGraphWithPublishers",
+    "outputs": [
+      {
+        "internalType": "uint256",
+        "name": "contextGraphId",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "nonpayable",
+    "type": "function"
+  },
+  {
     "inputs": [],
     "name": "epochStorage",
     "outputs": [
@@ -347,6 +445,43 @@
         "internalType": "contract EpochStorage",
         "name": "",
         "type": "address"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "uint256",
+        "name": "fromId",
+        "type": "uint256"
+      },
+      {
+        "internalType": "uint256",
+        "name": "toId",
+        "type": "uint256"
+      }
+    ],
+    "name": "fillExistingGraphPublishers",
+    "outputs": [],
+    "stateMutability": "nonpayable",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "uint256",
+        "name": "contextGraphId",
+        "type": "uint256"
+      }
+    ],
+    "name": "getPublishers",
+    "outputs": [
+      {
+        "internalType": "address[]",
+        "name": "",
+        "type": "address[]"
       }
     ],
     "stateMutability": "view",
@@ -370,6 +505,30 @@
     "name": "initialize",
     "outputs": [],
     "stateMutability": "nonpayable",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "uint256",
+        "name": "contextGraphId",
+        "type": "uint256"
+      },
+      {
+        "internalType": "address",
+        "name": "author",
+        "type": "address"
+      }
+    ],
+    "name": "isAuthorizedAuthor",
+    "outputs": [
+      {
+        "internalType": "bool",
+        "name": "",
+        "type": "bool"
+      }
+    ],
+    "stateMutability": "view",
     "type": "function"
   },
   {
@@ -454,6 +613,24 @@
       }
     ],
     "name": "removeParticipantAgent",
+    "outputs": [],
+    "stateMutability": "nonpayable",
+    "type": "function"
+  },
+  {
+    "inputs": [
+      {
+        "internalType": "uint256",
+        "name": "contextGraphId",
+        "type": "uint256"
+      },
+      {
+        "internalType": "address[]",
+        "name": "publishers",
+        "type": "address[]"
+      }
+    ],
+    "name": "removePublishers",
     "outputs": [],
     "stateMutability": "nonpayable",
     "type": "function"
