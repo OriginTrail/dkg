@@ -56,7 +56,7 @@ async function flushAsyncWork(turns = 8): Promise<void> {
 function failoverReadProvider(providers: unknown[]) {
   const client = new RpcFailoverClient(
     () => providers.map((provider, index) => ({
-      provider: provider as any,
+      providerForRequest: async () => provider as any,
       rpcUrl: `https://rpc-${index}.example`,
     })),
     () => 'evm:31337',

@@ -24,10 +24,9 @@
  * module never references the adapter; it is constructed with one required
  * capability and optional hooks (`RpcFailoverClientOptions`):
  *   1. `getEndpoints()` — a LIVE thunk over the RPC endpoints, each a
- *      validated endpoint. Bare provider/URL callers keep ethers' dynamic network
- *      detection and are normalized to the same endpoint boundary. Each pair keeps the
- *      `provider ↔ rpcUrl` pairing explicit inside every failover loop (not an
- *      index invariant across two parallel arrays); reading it live lets a
+ *      capability supplying its URL and a validated provider for each request.
+ *      Endpoint construction owns static validation or dynamic network detection.
+ *      Reading the capabilities live lets a
  *      mid-flight rebind of the pool take effect. The `rpcUrl` is
  *      host-only-reduced before it reaches any log or error message.
  *   2. `prepareForSigning` — the adapter's signer-side preparation (nonce, gas
@@ -95,7 +94,7 @@ import {
   STICKY_PREFERRED_TTL_MS,
 } from './evm-adapter-constants.js';
 
-import { ValidatedRpcEndpoint, ValidatedRpcEndpointPool, type RpcEndpoint } from './validated-rpc-endpoint.js';
+import type { RpcEndpoint } from './validated-rpc-endpoint.js';
 export { type RpcEndpoint } from './validated-rpc-endpoint.js';
 
 /** Optional absolute deadline and low-cardinality label for one receipt pass. */
@@ -207,15 +206,13 @@ export class RpcFailoverClient {
   private readonly stickiness: EndpointStickiness;
   /** Which endpoint refused which read (see endpoint-read-refusals.ts). */
   private readonly readRefusals: EndpointReadRefusals;
-  /** Bare callers retain ethers' dynamic detection; static callers supply validated endpoints. */
-  private readonly dynamicEndpoints = new ValidatedRpcEndpointPool();
   /** Signer-side preparation (from `options.prepareForSigning`). */
   private readonly prepareForSigning: PrepareForSigningFn;
   private readonly readThrottleRetries: number;
   private readonly readThrottleBackoffMs: number;
 
   constructor(
-    private readonly endpointInputs: () => RpcEndpoint[],
+    private readonly getEndpoints: () => RpcEndpoint[],
     // The chain id (e.g. `evm:31337`) carried on every chain-RPC metric label so
     // a multi-chain node's series stay separable. A LIVE thunk so the adapter can
     // construct this client BEFORE its own `chainId` field is assigned and still
@@ -422,11 +419,6 @@ export class RpcFailoverClient {
     return descriptor.consumer !== null
       ? withRpcUsageConsumer(descriptor.consumer, runWithAbort)
       : runWithAbort();
-  }
-
-  private getEndpoints(): ValidatedRpcEndpoint[] {
-    return this.endpointInputs().map((endpoint) => endpoint instanceof ValidatedRpcEndpoint
-      ? endpoint : this.dynamicEndpoints.get(endpoint.provider, endpoint.rpcUrl));
   }
 
   // --- write transport (called by the adapter's tx-orchestration; this layer
@@ -983,7 +975,7 @@ export class RpcFailoverClient {
   }
 
   private async providerForAttempt(
-    endpoint: ValidatedRpcEndpoint,
+    endpoint: RpcEndpoint,
     timeoutMs: number | undefined,
     timeoutLabel: string,
   ): Promise<JsonRpcProvider> {

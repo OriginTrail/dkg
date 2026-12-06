@@ -95,7 +95,7 @@ describe('RpcFailoverClient.broadcast — a refusal for funds after an attempt t
     const primary = { send: async () => { throw abortedRpcError(); }, broadcastTransaction: recorder(async () => undefined) };
     const backup = { broadcastTransaction: recorder(async () => { throw refusal; }) };
     const client = new RpcFailoverClient(
-      () => [new ValidatedRpcEndpoint(primary as never, URLS[0], 31337n), { provider: backup as any, rpcUrl: URLS[1] }],
+      () => [new ValidatedRpcEndpoint(primary as never, URLS[0], 31337n), { providerForRequest: async () => backup as any, rpcUrl: URLS[1] }],
       () => 'evm:31337',
       {
         prepareForSigning: NEVER_PREPARE,
@@ -192,7 +192,7 @@ describe('a real provider: what fails is the send itself', () => {
   }
 
   const clientOver = (...servers: LoopbackJsonRpcServer[]) => new RpcFailoverClient(
-    () => servers.map((server) => ({ provider: provider(server.url), rpcUrl: server.url })),
+    () => servers.map((server) => new ValidatedRpcEndpoint(provider(server.url), server.url)),
     () => 'evm:31337',
     { prepareForSigning: NEVER_PREPARE },
   );

@@ -124,8 +124,9 @@ describe('RPC admission after earlier dispatches in the same operation', () => {
     });
     providers.push(backupProvider);
     const client = new RpcFailoverClient(() => [
-      { provider, rpcUrl: rpc.url }, { provider: backupProvider, rpcUrl: backup.url },
-    ], async () => { throw new Error('read must never sign'); }, () => 'evm:31337');
+      { providerForRequest: async () => provider, rpcUrl: rpc.url },
+      { providerForRequest: async () => backupProvider, rpcUrl: backup.url },
+    ], () => 'evm:31337', { prepareForSigning: async () => { throw new Error('read must never sign'); } });
     await expect(client.read('sequential RPC reads', async (selected) => {
       await selected._send({ id: 1, method: 'eth_blockNumber', params: [], jsonrpc: '2.0' });
       return selected._send({ id: 2, method: 'eth_blockNumber', params: [], jsonrpc: '2.0' });

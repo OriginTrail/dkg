@@ -331,7 +331,7 @@ function bindProductionRpcTipReader(
 ): void {
   const client = new RpcFailoverClient(
     () => providers.map((provider, index) => ({
-      provider: provider as any,
+      providerForRequest: async () => provider as any,
       rpcUrl: `https://authority-${index + 1}.example`,
     })),
     () => 'evm:31337',

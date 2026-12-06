@@ -8,8 +8,8 @@ import {
 } from './rpc-request-transport.js';
 
 export interface RpcEndpoint {
-  readonly provider: JsonRpcProvider;
   readonly rpcUrl: string;
+  providerForRequest(): Promise<JsonRpcProvider>;
 }
 
 /** Owns endpoint identity and its static-network validation, independently of domain operations. */

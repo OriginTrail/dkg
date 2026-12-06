@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import type { ValidatedRpcEndpoint } from './validated-rpc-endpoint.js';
+import type { RpcEndpoint } from './validated-rpc-endpoint.js';
 
 /**
  * Shared chain-snapshot and provider-consensus fences for Context Graph
@@ -70,7 +70,7 @@ export interface EvmContextGraphNameHashFenceDependencies {
   readonly requireContextGraphStorage: () => Contract;
   readonly providers: () => readonly JsonRpcProvider[];
   readonly rpcUrls: () => readonly string[];
-  readonly endpointFor: (provider: JsonRpcProvider) => ValidatedRpcEndpoint;
+  readonly endpointFor: (provider: JsonRpcProvider) => Pick<RpcEndpoint, 'providerForRequest'>;
   readonly rebindContract: (
     contract: Contract,
     provider: JsonRpcProvider,

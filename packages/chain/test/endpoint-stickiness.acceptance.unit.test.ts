@@ -433,7 +433,7 @@ describe('RpcFailoverClient — endpoint stickiness (Mechanism B)', () => {
     let urls = [...STICKY_URLS];
     let providers: any[] = [{ read: readSeq(() => retryable429()) }, { read: readSeq(() => 'BACKUP') }];
     const client = new RpcFailoverClient(
-      () => providers.map((p, i) => ({ provider: p as any, rpcUrl: urls[i] })),
+      () => providers.map((p, i) => ({ providerForRequest: async () => p as any, rpcUrl: urls[i] })),
       () => 'evm:31337',
       { stickiness: { enabled: true } },
     );
@@ -558,7 +558,7 @@ describe('RpcFailoverClient — endpoint stickiness (Mechanism B)', () => {
     let urls = ['https://p.example', 'https://b.example'];
     let providers: any[] = [{ read: readSeq(() => retryable429()) }, { read: readSeq(() => 'B') }];
     const client = new RpcFailoverClient(
-      () => providers.map((p, i) => ({ provider: p as any, rpcUrl: urls[i] })),
+      () => providers.map((p, i) => ({ providerForRequest: async () => p as any, rpcUrl: urls[i] })),
       () => 'evm:31337',
       { stickiness: { enabled: true, ttlMs: 30_000, now: () => clock } },
     );

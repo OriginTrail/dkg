@@ -1,4 +1,3 @@
-import { ValidatedRpcEndpoint } from '../src/validated-rpc-endpoint.js';
 // SPDX-License-Identifier: Apache-2.0
 
 /**
@@ -493,13 +492,13 @@ describe('RpcFailoverClient with an endpoint that refuses receipt lookups', () =
     const primary = {};
     const backup = {};
     const validateEndpoint = vi.fn(async (_endpoint: RpcEndpoint) => undefined);
-    const endpoints = [
-      new ValidatedRpcEndpoint(primary as RpcEndpoint['provider'], PRIMARY),
-      new ValidatedRpcEndpoint(backup as RpcEndpoint['provider'], REFUSER),
-    ];
-    if (withValidation) {
-      for (const endpoint of endpoints) endpoint.validate = async () => { await validateEndpoint(endpoint); return 0n; };
-    }
+    const endpoints: RpcEndpoint[] = [primary, backup].map((provider, i) => ({
+      rpcUrl: [PRIMARY, REFUSER][i],
+      async providerForRequest() {
+        if (withValidation) await validateEndpoint(this);
+        return provider as Awaited<ReturnType<RpcEndpoint['providerForRequest']>>;
+      },
+    }));
     const client = new RpcFailoverClient(
       () => endpoints,
       () => 'evm:31337',
@@ -514,7 +513,7 @@ describe('RpcFailoverClient with an endpoint that refuses receipt lookups', () =
     })).resolves.toBe('backup');
     validateEndpoint.mockClear();
     clock = 35_000;
-    const transport = vi.fn(async (provider: RpcEndpoint['provider']) => provider === primary ? 'primary' : 'backup');
+    const transport = vi.fn(async (provider: Awaited<ReturnType<RpcEndpoint['providerForRequest']>>) => provider === primary ? 'primary' : 'backup');
     // Budget preparation sees one remaining millisecond; the checked stage sees
     // expiry. The stickiness clock remains due throughout this wall-clock seam.
     const wallClock = vi.spyOn(Date, 'now').mockReturnValueOnce(35_000).mockReturnValue(35_001);
