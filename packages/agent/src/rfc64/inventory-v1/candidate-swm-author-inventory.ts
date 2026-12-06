@@ -63,15 +63,23 @@ export class CandidateSwmAuthorInventoryV1 {
       error: host.error,
     });
     const key = (scope: Digest32V1, author: EvmAddressV1) => encodeSwmAuthorInventoryKeyV1(scope, author, host.error);
+    // The paged writes run only inside these bodies, which run inside the host's write transaction.
+    let writing = 0;
+    const inWrite = <T>(operation: () => T) => (): T => {
+      writing += 1;
+      try { return operation(); } finally { writing -= 1; }
+    };
     this.paged = new PagedInventoryAuthority({
       db: () => { host.assertOpen(); return host.db(); },
       // Paged SQL refuses on a closed store, like the connection accessor above.
       prepare: sql => { host.assertOpen(); return host.prepare(sql); },
       statement: operation => host.statement(operation),
       read: operation => host.read(operation),
-      write: (label, operation, unknown) => host.write(label, operation, unknown && {
-        resolve: unknown.resolve, retry: operation, resolvedCommittedResult: unknown.committed,
-      }),
+      inWriteTransaction: () => writing > 0,
+      write: (label, operation, unknown) => {
+        const body = inWrite(operation);
+        return host.write(label, body, unknown && { resolve: unknown.resolve, retry: body, resolvedCommittedResult: unknown.committed });
+      },
       error: host.error,
       legacy: (scope, author) => host.read(() => this.flat.read(key(scope, author))),
       legacyDigest: (scope, author) => this.flat.readHeadDigest(key(scope, author)),

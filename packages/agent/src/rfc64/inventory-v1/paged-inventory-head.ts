@@ -13,7 +13,7 @@ import {
 import { verifyEip191ControlEnvelopeIssuerSignatureV1 } from '@origintrail-official/dkg-chain';
 import { signAndVerifyRfc64ControlEnvelopeV1, type Rfc64ControlEnvelopeEip191SignerV1 } from '../control-envelope-signer-v1.js';
 import { swmInventorySignerFailureV1 } from '../swm-author-inventory-input-v1.js';
-import type { PagedInventoryRoot } from './paged-inventory.js';
+import { parsePagedInventoryRoot, type PagedInventoryRoot } from './paged-inventory.js';
 
 /** A local-only object type; peer v1 control objects retain their original validator. */
 const objectType = 'SwmAuthorInventoryHeadV3';
@@ -23,7 +23,7 @@ type Payload = {
   readonly version: string;
   readonly previousHeadDigest: string | null;
   readonly issuedAt: string;
-  readonly root: { readonly id: string; readonly count: number; readonly digest: string } | null;
+  readonly root: Readonly<{ [K in keyof PagedInventoryRoot]: PagedInventoryRoot[K] }> | null;
 };
 export type SignedPagedInventoryHead = SignedControlEnvelopeV1<Payload>;
 
@@ -50,11 +50,12 @@ export function verifyPagedInventoryHead(
   if ((version === 0n) !== (payload.previousHeadDigest === null)) throw new Error('Invalid paged inventory predecessor');
   if (payload.previousHeadDigest !== null) assertCanonicalDigest(payload.previousHeadDigest, 'inventory predecessor');
   if (payload.root !== null) {
-    const root = payload.root;
-    if (Object.keys(root).sort().join(',') !== 'count,digest,id' || !Number.isSafeInteger(root.count) || root.count < 1
-      || typeof root.id !== 'string' || !/^[0-9a-f]{0,64}$/.test(root.id)) throw new Error('Invalid paged inventory root');
     // The index verifier authenticates each page against this signed root digest.
-    if (typeof root.digest !== 'string' || !/^[0-9a-f]{64}$/.test(root.digest)) throw new Error('Invalid paged inventory root digest');
+    try {
+      parsePagedInventoryRoot(payload.root);
+    } catch {
+      throw new Error('Invalid paged inventory root');
+    }
   }
   verifyEip191ControlEnvelopeIssuerSignatureV1(envelope);
 }
@@ -63,7 +64,7 @@ export async function signPagedInventoryHead(input: {
   readonly namespace: Digest32V1;
   readonly scope: SwmAuthorInventoryScopeV1;
   readonly issuer: string;
-  readonly root: PagedInventoryRoot | null;
+  readonly root: Readonly<{ [K in keyof PagedInventoryRoot]: PagedInventoryRoot[K] }> | null;
   readonly previous: { readonly objectDigest: string; readonly version: string } | null;
   readonly issuedAt: TimestampMsV1;
   readonly signer: Rfc64ControlEnvelopeEip191SignerV1;

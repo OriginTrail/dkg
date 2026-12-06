@@ -239,8 +239,8 @@ fi
 # Group: large-catalog — scoped queries on a small context graph of a node whose
 # store holds about 100,000 graphs, a graph catalog larger than any caller's
 # limit, and the answer to a node-side limit. It loads the graphs into one
-# node's store, restarts that node, and removes the graphs again, so the soak
-# after it meets that node with its usual store.
+# node's store, restarts that node, and removes the graphs again, so the suites
+# after it meet that node with its usual store.
 register "large-catalog" "large-catalog" "$REPO_ROOT/scripts/devnet-test-large-catalog.sh"
 
 # Group: private-inventory — an author's share inventory in a registered private

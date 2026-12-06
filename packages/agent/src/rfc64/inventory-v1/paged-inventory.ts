@@ -52,6 +52,23 @@ function checkRef(ref: PagedInventoryRoot): void {
     || !Number.isSafeInteger(ref.count) || ref.count < 1
     || (ref.id.length === 64 ? ref.count !== 1 : ref.count < 2)) fail('invalid page reference');
 }
+/** The one check of a page reference read back from storage or a signed head: exactly `id`, `digest` and `count`, with the index's rules. */
+export function parsePagedInventoryRoot(value: unknown): PagedInventoryRoot {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)
+    || Object.keys(value).sort().join(',') !== 'count,digest,id') fail('invalid page reference');
+  const { id, digest, count } = value as Record<string, unknown>;
+  const root = Object.freeze({ id, digest, count }) as PagedInventoryRoot;
+  checkRef(root);
+  return root;
+}
+/** Bytes that are not UTF-8 are a damaged page, like any other mismatch with its commitment. */
+function storedPageText(body: Uint8Array): string {
+  try {
+    return utf8.decode(body);
+  } catch {
+    return fail('malformed stored page');
+  }
+}
 function keyFor(kaUal: string): string {
   const canonical = assertCanonicalDeterministicUalV1(kaUal).ual;
   return createHash('sha256').update('dkg-swm-local-key-v3\0').update(canonical).digest('hex');
@@ -151,26 +168,15 @@ export function verifyPagedCatalogRows(namespace: string, root: Root, pages: rea
   return Object.freeze(rows.sort(compareSwmAuthorInventoryRowsV1));
 }
 
-function transactionActive(db: DatabaseSync): boolean {
-  if (typeof db.isTransaction === 'boolean') return db.isTransaction;
-  // Node 22.13–22.15 lacks the SQLite autocommit getter. SQLite itself
-  // rejects a nested BEGIN. Undo a successful, read-only probe immediately.
-  try {
-    db.exec('BEGIN DEFERRED');
-  } catch (error) {
-    if (error instanceof Error && error.message === 'cannot start a transaction within a transaction') return true;
-    throw error;
-  }
-  db.exec('ROLLBACK');
-  return false;
-}
 /** How the index runs its SQL. A store passes its managed executor (per-call timing and write deadline). */
 export interface PagedInventorySqlExecutor {
   prepare(sql: string): StatementSync;
   statement<T>(operation: () => T): T;
+  /** Whether the caller's write transaction is open. Whoever opened it answers; the index runs no SQL to find out. */
+  inTransaction(): boolean;
 }
 function directExecutor(db: DatabaseSync): PagedInventorySqlExecutor {
-  return { prepare: sql => db.prepare(sql), statement: operation => operation() };
+  return { prepare: sql => db.prepare(sql), statement: operation => operation(), inTransaction: () => db.isTransaction };
 }
 function newMetrics() {
   return { pagesRead: 0, pagesWritten: 0, rowsRead: 0, rowsWritten: 0, bytesRead: 0, bytesWritten: 0 };
@@ -188,7 +194,7 @@ export class PagedInventoryIndex {
   private readonly remove: StatementSync;
   private readonly patches = new WeakMap<PagedInventoryPatch, Writes>();
   constructor(
-    private readonly db: DatabaseSync,
+    db: DatabaseSync,
     private readonly namespace: string,
     private readonly sql: PagedInventorySqlExecutor = directExecutor(db),
   ) {
@@ -214,7 +220,7 @@ export class PagedInventoryIndex {
     if (!(stored?.body instanceof Uint8Array) || stored.body.byteLength > MAX_PAGE_BYTES) fail('missing or oversized stored page');
     this.metrics.pagesRead++;
     this.metrics.bytesRead += stored.body.byteLength;
-    const text = utf8.decode(stored.body);
+    const text = storedPageText(stored.body);
     const page = decode(this.namespace, ref, text);
     if (page.kind === 'leaf') this.metrics.rowsRead++;
     const sameBytes = (actual: unknown, expected: string | null): boolean =>
@@ -315,7 +321,7 @@ export class PagedInventoryIndex {
    * The caller must roll the entire transaction back if any uniqueness or storage check fails.
    */
   apply(patch: PagedInventoryPatch): void {
-    if (!transactionActive(this.db)) fail('active transaction required');
+    if (!this.sql.inTransaction()) fail('active transaction required');
     const writes = this.patches.get(patch);
     if (!writes) fail('unknown or already applied patch');
     this.patches.delete(patch);
