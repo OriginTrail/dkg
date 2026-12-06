@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { ValidatedRpcEndpoint, ValidatedRpcEndpointPool } from '../src/validated-rpc-endpoint.js';
 import { RpcFailoverClient } from '../src/rpc-failover-client.js';
+import { activeRpcRequestContext, withOwnedRpcRequestContext } from '../src/rpc-request-transport.js';
 
 const URL = 'https://rpc.example';
 
@@ -53,6 +54,31 @@ describe('validated RPC endpoints', () => {
     finish('0x7a69');
     await endpoint.providerForRequest();
     expect(send).toHaveBeenCalledTimes(2);
+  });
+
+  it('coalesces within each admission class and invalidates both classes together', async () => {
+    const started: { requestClass: string; signal: AbortSignal; finish: (value: string) => void }[] = [];
+    const send = vi.fn(() => new Promise<string>(finish => {
+      const { requestClass, signal } = activeRpcRequestContext();
+      started.push({ requestClass, signal: signal!, finish });
+    }));
+    const endpoint = new ValidatedRpcEndpoint({ send } as never, URL, 31337n);
+    const pending = (['foreground', 'background', 'foreground'] as const).map(requestClass =>
+      withOwnedRpcRequestContext({ requestClass }, () => endpoint.providerForRequest()));
+    const outcomes = Promise.allSettled(pending);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+    expect(started.map(({ requestClass }) => requestClass).sort()).toEqual(['background', 'foreground']);
+
+    endpoint.invalidate();
+    for (const result of await outcomes) {
+      expect(result.status).toBe('rejected');
+      if (result.status === 'rejected') expect(result.reason.message).toContain('invalidated');
+    }
+    expect(started.every(({ signal }) => signal.aborted)).toBe(true);
+    for (const { finish } of started) finish('0x7a69');
+    send.mockResolvedValue('0x7a69');
+    await endpoint.providerForRequest();
+    expect(send).toHaveBeenCalledTimes(3);
   });
 
   it('does not cache a mismatch and can revalidate a corrected endpoint', async () => {

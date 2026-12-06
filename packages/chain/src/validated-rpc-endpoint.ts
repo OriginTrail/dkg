@@ -16,10 +16,7 @@ export interface RpcEndpoint {
 export class ValidatedRpcEndpoint implements RpcEndpoint {
   private cached: { value: bigint; cachedAt: number } | undefined;
   // Admission classes cannot borrow each other's physical validation work.
-  private readonly flights: Readonly<Record<RpcRequestClass, AbortableKeyedSingleFlight<object, bigint>>> = {
-    foreground: new AbortableKeyedSingleFlight(),
-    background: new AbortableKeyedSingleFlight(),
-  };
+  private readonly flights = new AbortableKeyedSingleFlight<RpcRequestClass, bigint>();
 
   constructor(
     readonly provider: JsonRpcProvider,
@@ -40,8 +37,8 @@ export class ValidatedRpcEndpoint implements RpcEndpoint {
     if (this.expectedChainId === undefined) return 0n; // ethers owns dynamic-network detection.
     if (this.cached && this.now() - this.cached.cachedAt < this.ttlMs) return this.cached.value;
     const requestClass = activeRpcRequestContext().requestClass;
-    return this.flights[requestClass].run(
-      this,
+    return this.flights.run(
+      requestClass,
       (signal) => withOwnedRpcRequestContext({ requestClass, signal }, () => withRpcRequestTimeout(
         CONFIGURED_CHAIN_ID_VALIDATION_TIMEOUT_MS,
         'configured chainId validation',
@@ -61,9 +58,7 @@ export class ValidatedRpcEndpoint implements RpcEndpoint {
 
   invalidate(): void {
     this.cached = undefined;
-    for (const flight of Object.values(this.flights)) {
-      flight.invalidateAll('Configured chainId validation was invalidated');
-    }
+    this.flights.invalidateAll('Configured chainId validation was invalidated');
   }
 }
 
