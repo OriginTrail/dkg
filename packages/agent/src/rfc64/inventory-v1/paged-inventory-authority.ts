@@ -10,7 +10,10 @@ import {
   prepareSwmInventoryRemovalInputV1, prepareSwmInventoryUpsertInputV1, Rfc64SwmAuthorInventoryProducerErrorV1,
   type MaintainRfc64SwmAuthorInventoryInputV1, type RemoveRfc64SwmAuthorInventoryInputV1,
 } from '../swm-author-inventory-input-v1.js';
-import type { SwmAuthorInventoryErrorFactoryV1, SwmAuthorInventoryMutationV1 } from './swm-author-inventory-contracts.js';
+import type {
+  PagedCatalogEvidence, PagedInventoryStateV1, PagedSwmInventoryCapabilityV1, PagedSwmInventoryRemovalResultV1,
+  PagedSwmInventoryUpsertResultV1, SwmAuthorInventoryErrorFactoryV1, SwmAuthorInventoryMutationV1,
+} from './swm-author-inventory-contracts.js';
 import { PagedInventoryIndex, PagedInventoryIntegrityError, type PagedInventoryRoot } from './paged-inventory.js';
 import { pagedInventoryNamespace, signPagedInventoryHead, verifyPagedInventoryHead, type SignedPagedInventoryHead } from './paged-inventory-head.js';
 
@@ -20,33 +23,11 @@ type Root = PagedInventoryRoot | null;
 export const MAX_PAGED_SWM_INVENTORY_ROWS_V1 = 1_000_000;
 const CONVERSION_BATCH_ROWS = 128;
 
-/** `none`: no pages (flat or no inventory). `converting`: staged, the flat inventory still rules. `active`: pages rule. */
-export type PagedInventoryStateV1 = 'none' | 'converting' | 'active';
-export interface PagedSwmInventoryMutationResultV1 {
+/** The shared mutation's outcome; each operation narrows it to its own result. */
+interface MutationOutcome {
   readonly status: 'applied' | 'existing' | 'absent';
   readonly attempts: number;
   readonly headObjectDigest: Digest32V1 | null;
-}
-export interface PagedCatalogEvidence { head: SignedPagedInventoryHead; pages: readonly string[] }
-
-/** An author's paged private inventory in one graph, as one capability. */
-export interface PagedSwmInventoryCapabilityV1 {
-  state(inventoryScopeDigest: Digest32V1, authorAddress: EvmAddressV1): PagedInventoryStateV1;
-  maintain(input: MaintainRfc64SwmAuthorInventoryInputV1): Promise<PagedSwmInventoryMutationResultV1>;
-  remove(input: RemoveRfc64SwmAuthorInventoryInputV1): Promise<PagedSwmInventoryMutationResultV1>;
-  catalogEvidence(inventoryScopeDigest: Digest32V1, authorAddress: EvmAddressV1): PagedCatalogEvidence | null;
-}
-
-export function guardPagedSwmInventoryCapabilityV1(
-  capability: PagedSwmInventoryCapabilityV1, requireOpen: () => void,
-): PagedSwmInventoryCapabilityV1 {
-  return Object.freeze({
-    state: (scope: Digest32V1, author: EvmAddressV1) => { requireOpen(); return capability.state(scope, author); },
-    // Like the flat operations, a closed owner refuses before any work starts.
-    maintain: (input: MaintainRfc64SwmAuthorInventoryInputV1) => { requireOpen(); return capability.maintain(input); },
-    remove: (input: RemoveRfc64SwmAuthorInventoryInputV1) => { requireOpen(); return capability.remove(input); },
-    catalogEvidence: (scope: Digest32V1, author: EvmAddressV1) => { requireOpen(); return capability.catalogEvidence(scope, author); },
-  });
 }
 
 export interface PagedAuthorityHost {
@@ -218,15 +199,21 @@ export class PagedInventoryAuthority implements PagedSwmInventoryCapabilityV1 {
     });
   }
 
-  maintain(input: MaintainRfc64SwmAuthorInventoryInputV1): Promise<PagedSwmInventoryMutationResultV1> {
-    return this.mutate({ ...prepareSwmInventoryUpsertInputV1(input), kind: 'upsert' });
+  async maintain(input: MaintainRfc64SwmAuthorInventoryInputV1): Promise<PagedSwmInventoryUpsertResultV1> {
+    const { status, attempts, headObjectDigest } = await this.mutate({ ...prepareSwmInventoryUpsertInputV1(input), kind: 'upsert' });
+    // An upsert either finds its row under the current head or signs a new one.
+    if (status === 'absent' || headObjectDigest === null) throw new Error('paged inventory upsert ended without a head');
+    return { status, attempts, headObjectDigest };
   }
 
-  remove(input: RemoveRfc64SwmAuthorInventoryInputV1): Promise<PagedSwmInventoryMutationResultV1> {
-    return this.mutate({ ...prepareSwmInventoryRemovalInputV1(input), kind: 'remove' });
+  async remove(input: RemoveRfc64SwmAuthorInventoryInputV1): Promise<PagedSwmInventoryRemovalResultV1> {
+    const { status, attempts, headObjectDigest } = await this.mutate({ ...prepareSwmInventoryRemovalInputV1(input), kind: 'remove' });
+    // A removal plans only 'applied' or 'absent'.
+    if (status === 'existing') throw new Error('paged inventory removal ended as an upsert');
+    return { status, attempts, headObjectDigest };
   }
 
-  private async mutate(request: Request): Promise<PagedSwmInventoryMutationResultV1> {
+  private async mutate(request: Request): Promise<MutationOutcome> {
     const namespace = pagedInventoryNamespace(request.scope);
     const issuer = request.scope.authorAddress;
     const kaUal = request.kind === 'upsert' ? request.row.kaUal : request.expectedRow.kaUal;

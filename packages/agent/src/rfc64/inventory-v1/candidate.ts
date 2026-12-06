@@ -1,4 +1,4 @@
-import type { PagedSwmInventoryCapabilityV1 } from './paged-inventory-authority.js';
+import type { PagedSwmInventoryCapabilityV1 } from './swm-author-inventory-contracts.js';
 import { CandidateSwmAuthorInventoryV1 } from './candidate-swm-author-inventory.js';
 import { FinalizedPrivateRepairPersistenceV1 } from './finalized-private-repair-persistence.js';
 import { inventoryPersistenceFailure, inheritInventoryPersistenceFailure } from '../inventory-persistence-failure.js';

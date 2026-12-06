@@ -1,4 +1,3 @@
-import { guardPagedSwmInventoryCapabilityV1, type PagedSwmInventoryCapabilityV1 } from './paged-inventory-authority.js';
 import type {
   Digest32V1,
   EvmAddressV1,
@@ -7,6 +6,11 @@ import type {
   SwmAuthorInventoryScopeV1,
 } from '@origintrail-official/dkg-core';
 import type { VerifiedControlEnvelopeIssuerSignatureV1 } from '@origintrail-official/dkg-chain';
+import type {
+  MaintainRfc64SwmAuthorInventoryInputV1,
+  RemoveRfc64SwmAuthorInventoryInputV1,
+} from '../swm-author-inventory-input-v1.js';
+import type { SignedPagedInventoryHead } from './paged-inventory-head.js';
 
 /** Error codes owned by the durable SWM author-inventory boundary. */
 export type SwmAuthorInventoryErrorCodeV1 =
@@ -86,6 +90,45 @@ export interface DeleteSwmAuthorInventoryInputV1 {
   readonly inventoryScopeDigest: Digest32V1;
   readonly authorAddress: EvmAddressV1;
   readonly expectedCurrentHeadDigest: Digest32V1;
+}
+
+/** `none`: no pages (flat or no inventory). `converting`: staged, the flat inventory still rules. `active`: pages rule. */
+export type PagedInventoryStateV1 = 'none' | 'converting' | 'active';
+
+/** An upsert finds its row under the current head or writes a new head. */
+export interface PagedSwmInventoryUpsertResultV1 {
+  readonly status: 'applied' | 'existing';
+  readonly attempts: number;
+  readonly headObjectDigest: Digest32V1;
+}
+
+/** A removal that finds no paged head has no digest to name. */
+export interface PagedSwmInventoryRemovalResultV1 {
+  readonly status: 'applied' | 'absent';
+  readonly attempts: number;
+  readonly headObjectDigest: Digest32V1 | null;
+}
+
+export interface PagedCatalogEvidence { head: SignedPagedInventoryHead; pages: readonly string[] }
+
+/** An author's paged private inventory in one graph, as one capability. */
+export interface PagedSwmInventoryCapabilityV1 {
+  state(inventoryScopeDigest: Digest32V1, authorAddress: EvmAddressV1): PagedInventoryStateV1;
+  maintain(input: MaintainRfc64SwmAuthorInventoryInputV1): Promise<PagedSwmInventoryUpsertResultV1>;
+  remove(input: RemoveRfc64SwmAuthorInventoryInputV1): Promise<PagedSwmInventoryRemovalResultV1>;
+  catalogEvidence(inventoryScopeDigest: Digest32V1, authorAddress: EvmAddressV1): PagedCatalogEvidence | null;
+}
+
+export function guardPagedSwmInventoryCapabilityV1(
+  capability: PagedSwmInventoryCapabilityV1, requireOpen: () => void,
+): PagedSwmInventoryCapabilityV1 {
+  return Object.freeze({
+    state: (scope: Digest32V1, author: EvmAddressV1) => { requireOpen(); return capability.state(scope, author); },
+    // Like the flat operations, a closed owner refuses before any work starts.
+    maintain: (input: MaintainRfc64SwmAuthorInventoryInputV1) => { requireOpen(); return capability.maintain(input); },
+    remove: (input: RemoveRfc64SwmAuthorInventoryInputV1) => { requireOpen(); return capability.remove(input); },
+    catalogEvidence: (scope: Digest32V1, author: EvmAddressV1) => { requireOpen(); return capability.catalogEvidence(scope, author); },
+  });
 }
 
 export interface Rfc64SwmAuthorInventoryOperationsV1 {

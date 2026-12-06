@@ -3,9 +3,9 @@ import {
   computeSwmAuthorInventoryScopeDigestV1,
   type Digest32V1,
 } from '@origintrail-official/dkg-core';
-import type { PagedSwmInventoryCapabilityV1 } from './inventory-v1/paged-inventory-authority.js';
 import {
   isSwmAuthorInventoryErrorV1,
+  type PagedSwmInventoryCapabilityV1,
   type Rfc64SwmAuthorInventoryOperationsV1,
 } from './inventory-v1/swm-author-inventory-contracts.js';
 import {
@@ -58,22 +58,6 @@ function routesToPages(cause: unknown): boolean {
     || isSwmAuthorInventoryErrorV1(cause, 'swm-inventory-paged-authority');
 }
 
-async function pagedUpsert(
-  paged: PagedSwmInventoryCapabilityV1, input: MaintainRfc64SwmAuthorInventoryInputV1,
-): Promise<SwmInventoryWriteResultV1<'applied' | 'existing'> & { headObjectDigest: Digest32V1 }> {
-  const result = await paged.maintain(input);
-  if (result.status === 'absent' || result.headObjectDigest === null) throw new Error('paged inventory upsert returned no head');
-  return { status: result.status, attempts: result.attempts, headObjectDigest: result.headObjectDigest };
-}
-
-async function pagedRemoval(
-  paged: PagedSwmInventoryCapabilityV1, input: RemoveRfc64SwmAuthorInventoryInputV1,
-): Promise<SwmInventoryWriteResultV1<'applied' | 'absent'>> {
-  const result = await paged.remove(input);
-  if (result.status === 'existing') throw new Error('paged inventory removal returned an upsert outcome');
-  return { status: result.status, attempts: result.attempts, headObjectDigest: result.headObjectDigest };
-}
-
 /**
  * One share's inventory upsert. Registered private lanes keep the flat v1 head
  * until the next set would outgrow it, then convert to pages once.
@@ -84,14 +68,14 @@ export async function maintainLaneSwmInventoryV1(
   input: MaintainRfc64SwmAuthorInventoryInputV1,
 ): Promise<SwmInventoryWriteResultV1<'applied' | 'existing'> & { headObjectDigest: Digest32V1 }> {
   const paged = pagedWriter(store, lane);
-  if (paged && pagedState(paged, input.scope) !== 'none') return pagedUpsert(paged, input);
+  if (paged && pagedState(paged, input.scope) !== 'none') return paged.maintain(input);
   try {
     const result = await maintainRfc64SwmAuthorInventoryV1(store, paged
       ? { ...input, pageAboveBytes: resolvePagedInventoryFromBytesV1(process.env.DKG_RFC64_PAGED_INVENTORY_FROM_BYTES) }
       : input);
     return { status: result.status, attempts: result.attempts, headObjectDigest: result.snapshot.head.objectDigest as Digest32V1 };
   } catch (cause) {
-    if (paged && routesToPages(cause)) return pagedUpsert(paged, input);
+    if (paged && routesToPages(cause)) return paged.maintain(input);
     throw cause;
   }
 }
@@ -103,12 +87,12 @@ export async function removeLaneSwmInventoryV1(
   input: RemoveRfc64SwmAuthorInventoryInputV1,
 ): Promise<SwmInventoryWriteResultV1<'applied' | 'absent'>> {
   const paged = pagedWriter(store, lane);
-  if (paged && pagedState(paged, input.scope) !== 'none') return pagedRemoval(paged, input);
+  if (paged && pagedState(paged, input.scope) !== 'none') return paged.remove(input);
   try {
     const result = await removeRfc64SwmAuthorInventoryRowV1(store, input);
     return { status: result.status, attempts: result.attempts, headObjectDigest: (result.snapshot?.head.objectDigest as Digest32V1 | undefined) ?? null };
   } catch (cause) {
-    if (paged && routesToPages(cause)) return pagedRemoval(paged, input);
+    if (paged && routesToPages(cause)) return paged.remove(input);
     throw cause;
   }
 }

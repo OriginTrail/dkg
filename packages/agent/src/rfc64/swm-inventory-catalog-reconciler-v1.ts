@@ -36,7 +36,7 @@ import {
   snapshotPlainDataRecordV1,
 } from './inventory-v1/exact-record.js';
 
-import type { PagedCatalogEvidence } from './inventory-v1/paged-inventory-authority.js';
+import type { PagedCatalogEvidence } from './inventory-v1/swm-author-inventory-contracts.js';
 import { verifyPagedInventoryHead } from './inventory-v1/paged-inventory-head.js';
 import { verifyPagedCatalogRows } from './inventory-v1/paged-inventory.js';
 
