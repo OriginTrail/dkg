@@ -27,6 +27,7 @@ export * from './seller.js';
 export * from './seller-call.js';
 export * from './operate.js';
 export * from './keys.js';
+export * from './key-settings.js';
 export * from './buyer-ledger.js';
 export * from './router.js';
 export * from './reconcile.js';

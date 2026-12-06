@@ -505,7 +505,7 @@ export class Gateway {
       });
     }
     const keyId = c.caller.key.keyId;
-    if (!(await this.deps.keys.reserve(keyId, maxValueWei))) {
+    if (!(await this.deps.keys.reserve(keyId, maxValueWei, c.times.epoch))) {
       return fail(402, 'key_budget', "the call could cost more than the access key's budget has left");
     }
     // The reservation goes unless the call is sent: a sent call settles it, or keeps it while its cost is not known.
