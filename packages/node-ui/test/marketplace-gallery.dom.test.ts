@@ -13,7 +13,7 @@ describe('marketplace component gallery', () => {
     const c = await render(React.createElement(MarketplaceGalleryView));
     expect(c.textContent).toContain('Component gallery · fixture data · not live');
     for (const text of ['held', 'landed', 'missed', 'Weights verified', 'Seller-reported model', '2.16 TRAC left this epoch',
-      'Epoch 664: 27% of its value landed, 3% held', 'One confirmation — this epoch\'s funding', 'Try again in 120 s',
+      'Epoch 664: 27% of its value landed, 3% held', 'One confirmation: fund epoch 664', 'Try again in 120 s',
       'The seller\'s receipt failed this node\'s check', 'Selling is off on this node', 'The NS Marketplace isn\'t available on this node']) {
       expect(c.textContent).toContain(text);
     }
