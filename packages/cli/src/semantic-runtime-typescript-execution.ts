@@ -7,7 +7,7 @@ import { ProgramTraceRecorder, TypeScriptCompilationFailure, TypeScriptProgramFa
 import { canonicalProgramInputs } from './semantic-runtime-bound-invocation.js';
 import { typeScriptInvocationIdentity } from './semantic-runtime-typescript-identity.js';
 import { assertExecutionCapabilityAuthorized } from './semantic-runtime-invocation-policy.js';
-import { assertChildApprovalsAuthorized } from './semantic-runtime-child-authority.js';
+import { MAX_PROGRAM_COMPOSITION_DEPTH, assertChildApprovalsAuthorized } from './semantic-runtime-child-authority.js';
 import { programBindingDigest } from './semantic-runtime-program-bindings.js';
 import { BoundInvocationTerms, ConfiguredSemanticRuntimeService, SemanticInvocationResult, SemanticProgramError, StoredSemanticProgram, TypeScriptComposition } from './semantic-runtime-types.js';
 import { SR, hashParts, historyIsAtLayer, literalQuad, safeMessage, sameSet, sourceHashOf } from './semantic-runtime-values.js';
@@ -123,7 +123,7 @@ export async function invokeTypeScriptProgram(agent: DKGAgent, runtime: Configur
   // An invocation grant may expose only an aggregate. It must not reveal private intermediate rows.
   const mayReadTrace = caller.toLowerCase() === binding.executorAgentAddress.toLowerCase();
   const operationKey = `${graph}\0${binding.operationIri}`;
-  if (parent && (parent.ancestors.length >= 8 || parent.ancestors.includes(operationKey)))
+  if (parent && (parent.ancestors.length >= MAX_PROGRAM_COMPOSITION_DEPTH || parent.ancestors.includes(operationKey)))
     throw new SemanticProgramError('PROGRAM_COMPOSITION_LIMIT', 'Program composition is cyclic or exceeds eight levels', 403);
   let inputJson: string;
   try { inputJson = canonicalProgramInputs(inputs); }

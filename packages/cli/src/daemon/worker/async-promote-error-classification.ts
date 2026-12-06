@@ -12,12 +12,14 @@ import {
   type PromoteFailureDisposition,
   type PromoteFailureClassification,
 } from '@origintrail-official/dkg-publisher';
+import { isShareInventorySizeFailure, SHARE_INVENTORY_SIZE_DIAGNOSTIC } from '../share-inventory-limit.js';
 import { untagPromoteMessage } from '../promote-stage-diagnostics.js';
 
 // Keep the publisher's discriminated union intact. Legacy prose/store results
 // cannot claim a publisher diagnostic with a contradictory queue disposition.
 export type ClassifiedPromoteError = (
   | PromoteFailureDisposition
+  | { classification: 'fatal'; retryable: false; diagnostic: typeof SHARE_INVENTORY_SIZE_DIAGNOSTIC }
   | {
       classification: PromoteFailureClassification;
       retryable: boolean;
@@ -95,6 +97,9 @@ export function safePromoteRetryCauseCode(cause: unknown): string | undefined {
  * operator can inspect and explicitly recover them.
  */
 export function classifyPromoteError(err: unknown, options: { boundRecovery?: boolean } = {}): ClassifiedPromoteError {
+  if (isShareInventorySizeFailure(err)) {
+    return { classification: 'fatal', retryable: false, diagnostic: SHARE_INVENTORY_SIZE_DIAGNOSTIC };
+  }
   return options.boundRecovery ? classifyBoundRecovery(err) : classifyLegacyPromote(err);
 }
 
