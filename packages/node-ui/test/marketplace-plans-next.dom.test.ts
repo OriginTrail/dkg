@@ -125,6 +125,62 @@ describe('marketplace Plans › This epoch', () => {
     expect(budget?.value).toBe('1000000000000000000');
   });
 
+  it('sends what the gate shows when a refused save is confirmed again after a top-up raised the running epoch', async () => {
+    const node = useNode('active');
+    const toNode = globalThis.fetch;
+    // Each plan save as sent, the refused one too; a top-up waits on its way until it is let go.
+    const saves: Array<{ addNow?: { services: Array<{ serviceId: string; value: string }> } }> = [];
+    let topUpSent = false;
+    let letTopUpGo = () => {};
+    const topUpOnItsWay = new Promise<void>((resolve) => { letTopUpGo = resolve; });
+    vi.stubGlobal('fetch', (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const path = new URL(url, 'http://fixture.localhost').pathname;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'POST' && path.endsWith('/top-up')) {
+        topUpSent = true;
+        await topUpOnItsWay;
+      }
+      if (method === 'POST' && path === '/api/marketplace/plan/changes') {
+        saves.push(JSON.parse(String(init?.body)));
+        // The node refuses the first save outright: nothing of it lands.
+        if (saves.length === 1) return new Response(JSON.stringify({ error: 'RateLimited()', code: 'RateLimited', retryable: true }), { status: 429, headers: { 'Content-Type': 'application/json' } });
+      }
+      return toNode(input, init);
+    }) as typeof fetch);
+    const c = await render(plans());
+    await waitForText(c, 'Not on your plan yet');
+    // A top-up adds 0.4 TRAC of mistral24b to epoch 664; its answer is on its way when its form is left.
+    await click(byTestId(c, `mkt-addon-${FIXTURE_IDS.mistral24b}`));
+    await type(byTestId(c, 'mkt-topup-amount'), '0.4');
+    await waitUntil(() => !(byTestId(c, 'mkt-topup-confirm') as HTMLButtonElement).disabled, 'the top-up\'s dry run');
+    await click(byTestId(c, 'mkt-topup-confirm'));
+    await waitUntil(() => topUpSent, 'the top-up to be sent');
+
+    // The plan change also adds mistral24b to epoch 664 at the plan's 1 TRAC; the node refuses it.
+    await click(byTestId(c, `mkt-addplan-${FIXTURE_IDS.mistral24b}`));
+    await click(byTestId(c, 'mkt-compose-continue'));
+    await click(byTestId(c, 'mkt-gate-start-now')!.querySelector('input'));
+    expect(text(c, 'mkt-gate-confirm')).toBe('Save the plan and pay 1 TRAC now');
+    await click(byTestId(c, 'mkt-gate-confirm'));
+    const gateError = () => byTestId(c, 'mkt-confirm-gate')?.querySelector('[data-testid="mkt-error-card"]')?.getAttribute('data-code');
+    await waitUntil(() => saves.length === 1 && gateError() === 'RateLimited' && !(byTestId(c, 'mkt-gate-confirm') as HTMLButtonElement).disabled, 'the save to be refused');
+
+    // The top-up lands and the page reads epoch 664 again: the gate asks for what is left, and Confirm sends that.
+    letTopUpGo();
+    await waitUntil(() => text(c, 'mkt-gate-confirm') === 'Save the plan and pay 0.6 TRAC now', 'the gate to show what is left to add');
+    await click(byTestId(c, 'mkt-gate-confirm'));
+    await waitUntil(() => saves.length === 2 && node.writes.some((w) => w.path === '/api/marketplace/plan/changes'), 'the plan to be saved');
+    expect(saves.map((s) => s.addNow?.services.map((x) => [x.serviceId, x.value]))).toEqual([
+      [[FIXTURE_IDS.mistral24b, '1000000000000000000']],
+      [[FIXTURE_IDS.mistral24b, '600000000000000000']],
+    ]);
+    const epoch = await (await toNode('/api/marketplace/subscriptions?epoch=664')).json() as { subscriptions: Array<{ epoch: number; budgets: Array<{ serviceId: string; value: string }> }> };
+    const budget = epoch.subscriptions.find((s) => s.epoch === 664)!.budgets.find((b) => b.serviceId === FIXTURE_IDS.mistral24b);
+    expect(budget?.value).toBe('1000000000000000000');
+    expect(c.textContent).not.toContain(MISSING_COPY);
+  });
+
   it('stops renewing after saying what it stops, and extends the plan from the next epoch', async () => {
     const node = useNode('active');
     const c = await render(plans());
