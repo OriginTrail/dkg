@@ -258,6 +258,8 @@ export class OfferJob<S extends { serviceId: string } = OfferedService, O extend
   private others: Record<string, unknown> = {};
   /** service id => its last run's failure, and how many in a row. */
   private readonly failures = new Map<string, { problem: ListingProblem; message: string; count: number; retryAt: number }>();
+  /** Services asked to run now (`publishNow`), whatever their backoff: each kept until a run tries it. */
+  private readonly asked = new Set<string>();
   private readonly closed = new Set<string>();
   private readonly lock = new KeyedLock();
   private running: Promise<void> | undefined;
@@ -322,10 +324,15 @@ export class OfferJob<S extends { serviceId: string } = OfferedService, O extend
     return this.offeringStates;
   }
 
-  /** Run now for one service, its backoff dropped; the other services keep theirs. */
+  /**
+   * Run now for one service, its backoff dropped; the other services keep theirs. It is kept until a run tries it, so a
+   * run under way that fails it meanwhile does not put it back to a backoff: the run after it tries it again.
+   */
   publishNow(serviceId: string): void {
-    const failure = this.failures.get(serviceId.toLowerCase());
+    const id = serviceId.toLowerCase();
+    const failure = this.failures.get(id);
     if (failure) failure.retryAt = 0;
+    this.asked.add(id);
     this.poke();
   }
 
@@ -368,7 +375,8 @@ export class OfferJob<S extends { serviceId: string } = OfferedService, O extend
         continue;
       }
       const failure = this.failures.get(serviceId);
-      if (failure && times.now < failure.retryAt) continue;
+      if (failure && times.now < failure.retryAt && !this.asked.has(serviceId)) continue;
+      this.asked.delete(serviceId);
       try {
         await this.keep(serviceId, service, { identityId: gate.identityId, domain: gate.domain }, times);
         this.failures.delete(serviceId);

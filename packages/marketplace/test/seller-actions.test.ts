@@ -7,9 +7,10 @@
  * once and stays so across a restart, and a resumed one is listed again, each
  * by the action's own run of the offer job, unless its asset expired; actions
  * at the same time each keep the other's; publishing now drops one offering's
- * retry wait; a check asks the backend's model list, spending no tokens, and
- * keeps what it found, with no key in it; and the states file is kept and read
- * back as the prices file is.
+ * retry wait, even while a run under way fails it; a check asks the backend's
+ * model list, spending no tokens, and keeps what it found, with no key and no
+ * URL's user and password in it; and the states file is kept and read back as
+ * the prices file is.
  */
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -237,10 +238,49 @@ describe('withdrawing', () => {
     await Promise.all([offeringActionView(seller, OTHER, 'pause'), offeringActionView(seller, OTHER, 'withdraw')]);
     expect(seller.offers!.states.of(OTHER)).toEqual({ paused: true, withdrawn: true });
     expect(JSON.parse(await readFile(join(dir, 'seller-offering-states.json'), 'utf8'))).toEqual({ [A]: { withdrawn: true, paused: true }, [OTHER]: { paused: true, withdrawn: true } });
+    // Read back as a restart reads them; the offer job keeps A's offer withdrawn.
+    const again = new OfferingStates(dir);
+    await again.load();
+    expect([again.withdrawn(A), again.serves(A), again.withdrawn(OTHER), again.serves(OTHER)]).toEqual([true, false, true, false]);
+    await seller.offers!.run();
+    const { epoch } = await chain.getEpochTimes();
+    await vi.waitFor(() => expect(seller.offers!.listingOf(A, epoch)).toMatchObject({ listed: false, withdrawn: true }));
   });
 });
 
 describe('publishing now', () => {
+  it('tries an offering again at once when a run under way fails it after it was asked for, the others keeping their wait', async () => {
+    const assets = memoryAssets();
+    const tries = new Map<string, number>();
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    // A's first publish is held until released, then fails.
+    const holding: OfferAssets = {
+      ...assets,
+      async publish(name, quads) {
+        const n = (tries.get(name) ?? 0) + 1;
+        tries.set(name, n);
+        if (name === `offer-${A}` && n === 1) {
+          await held;
+          throw Object.assign(new Error('no funds'), { code: 'NO_FUNDED_PUBLISHER_WALLET' });
+        }
+        return assets.publish(name, quads);
+      },
+    };
+    failing = new Set([`offer-${OTHER}`]);
+    const seller = await sellerWith({ offers: holding });
+    // The tick's run is publishing A's offer when it is asked for now.
+    await vi.waitFor(() => expect(tries.get(`offer-${A}`)).toBe(1));
+    seller.offers!.publishNow(A);
+    release();
+    const { epoch } = await chain.getEpochTimes();
+    await vi.waitFor(() => expect(seller.offers!.listingOf(A, epoch)).toMatchObject({ listed: true }));
+    expect(tries.get(`offer-${A}`)).toBe(2);
+    // OTHER failed in the tick's run too, and keeps its wait.
+    expect(tries.get(`offer-${OTHER}`)).toBe(1);
+    expect(seller.offers!.listingOf(OTHER, epoch)).toMatchObject({ listed: false, problem: 'no-trac', retryAt: expect.any(Number) });
+  });
+
   it("drops one offering's retry wait and runs the job, and needs the job and a service the seller sells", async () => {
     failing = new Set([`offer-${A}`, `offer-${OTHER}`]);
     const seller = await sellerWith({ offers: memoryAssets() });
@@ -335,6 +375,20 @@ describe('checking a backend', () => {
     await local.probe!();
     expect(fetch).toHaveBeenLastCalledWith('http://127.0.0.1:8080/v1/models', expect.objectContaining({ headers: {} }));
     expect(timeout).toHaveBeenLastCalledWith(PROBE_TIMEOUT_MS);
+  });
+});
+
+describe("a backend URL's user and password", () => {
+  it('are taken out of what a check or a call found', async () => {
+    // fetch refuses a URL with a user and password before it sends anything, in words that quote the URL.
+    const url = 'https://usr-x1:pwd-x2@gpu-1.example/v1';
+    const seller = await sellerWith({ connector: connectorOf({ kind: 'openai', baseUrl: url, model: 'model' }) });
+    const check = await checkBackendView(seller, A);
+    expect(check).toMatchObject({ state: 'down', problem: expect.stringContaining('https://[redacted]@gpu-1.example/v1/models') });
+    const backend = new ServiceBackend(connectorOf({ kind: 'openai', baseUrl: url, model: 'model' }), { model: MODEL, takesTools: false, timeoutMs: 1_000 });
+    await expect(backend.complete({ messages: [], maxTokens: 1 })).rejects.toThrow('https://[redacted]@gpu-1.example/v1/chat/completions');
+    const shown = [JSON.stringify(check), backend.problem, JSON.stringify(await sellerServicesView(seller))].join(' ');
+    expect(shown).not.toMatch(/usr-x1|pwd-x2/);
   });
 });
 
