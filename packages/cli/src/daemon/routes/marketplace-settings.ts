@@ -71,7 +71,7 @@ async function serviceSettings(ctx: RequestContext, serviceId: string) {
     return next;
   });
   const service = (await sellerServicesView(seller, ctx.marketplaceGateway)).services.find((s) => s.serviceId === id)!;
-  return { ...withPendingService(ctx.config, service), restartNeeded: marketplaceRestartNeeded(ctx.config) };
+  return { ...withPendingService(ctx.config, service, true), restartNeeded: marketplaceRestartNeeded(ctx.config) };
 }
 
 /** PUT /seller/landing/settings: how often a batch lands, the share of a budget that lands it sooner, and when new calls stop. It answers landing. */

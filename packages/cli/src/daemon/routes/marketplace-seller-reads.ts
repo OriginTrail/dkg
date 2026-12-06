@@ -32,6 +32,7 @@ import {
 import { canAdministerNode } from '../../auth.js';
 import { dkgDir, resolveChainConfig } from '../../config.js';
 import { loadPublisherWallets } from '../../publisher-wallets.js';
+import { readLocalAgentSubscriptionAdmission } from '../context-graph-subscription-admission.js';
 import { deriveBlockExplorerUrl, jsonResponse, respondIfChainRpcTransportError, sanitizeRpcMessage } from '../http-utils.js';
 import { withNetworkMarketplaceContextGraph } from '../marketplace-network-default.js';
 import { runningMarketplaceBlock, withPendingLanding, withPendingService } from '../marketplace-saved-config.js';
@@ -96,22 +97,46 @@ export function adminOnly(ctx: RequestContext, what = "read landing and the node
   if (!canAdministerNode(ctx.actor.authentication)) throw new SellerRouteRefusal(403, 'NodeAdminRequired', `A node-admin token is required to ${what}`);
 }
 
+/** How long what selling needs waits for the graph's admission: one not read by then is not admitted yet. */
+const ADMISSION_WAIT_MS = 5_000;
+
+/** Whether an admission read says the graph admits the node: refused, failed, or not read within `ms`, it does not. */
+export async function admitsWithin(read: ReturnType<typeof readLocalAgentSubscriptionAdmission>, ms: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<'unavailable'>((resolve) => {
+    timer = setTimeout(() => resolve('unavailable'), ms);
+  });
+  try {
+    const admission = await Promise.race([read.catch(() => 'unavailable' as const), late]);
+    return admission !== 'denied' && admission !== 'unavailable';
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * The Marketplace Context Graph, the node config's or else its network's, named as the seller and the buyer's gateway
- * name it, and whether it admitted this node: they subscribe to it only once it does, so a subscription is the node's
- * own record of it.
+ * name it, and whether it admits this node, read as their start reads it before they subscribe
+ * (`subscribeWhenAdmitted`). A subscription is no admission: the node subscribes to the graphs its config names
+ * whatever they admit.
  */
-function graphOf(ctx: RequestContext): { id: string; admitted: boolean } | null {
+async function graphOf(ctx: RequestContext): Promise<{ id: string; admitted: boolean } | null> {
   const running = runningMarketplaceBlock(ctx.config) ?? {};
   const id = (withNetworkMarketplaceContextGraph({ marketplace: running }, ctx.network).marketplace as MarketplaceConfig).contextGraphId;
   if (typeof id !== 'string' || id.trim() === '') return null;
-  return { id, admitted: ctx.agent.getSubscribedContextGraphs().get(id)?.subscribed === true };
+  return { id, admitted: await admitsWithin(readLocalAgentSubscriptionAdmission(ctx.agent, id), ADMISSION_WAIT_MS) };
 }
 
 /** The models the node config lists to sell, read as the settings hold them: what selling would sell once on. */
 function configuredModels(ctx: RequestContext): string[] {
   const services = (ctx.config.marketplace as MarketplaceConfig | undefined)?.seller?.services;
   return Array.isArray(services) ? services.flatMap((s) => (typeof s?.model === 'string' ? [s.model] : [])) : [];
+}
+
+/** How many call services the node config lists to sell, saved queries and operations, read as the settings hold them. */
+function configuredCalls(ctx: RequestContext): number {
+  const calls = (ctx.config.marketplace as MarketplaceConfig | undefined)?.seller?.calls;
+  return Array.isArray(calls) ? calls.filter((c) => c?.kind === 'catalog-query' || c?.kind === 'graph-operation').length : 0;
 }
 
 /**
@@ -126,13 +151,14 @@ async function publisherAddresses(): Promise<string[]> {
   }
 }
 
-const readiness: SellerRead = (ctx) => readinessView({
+const readiness: SellerRead = async (ctx) => readinessView({
   chain: chainOf(ctx),
   role: ctx.config.nodeRole === 'core' ? 'core' : 'edge',
   wallets: ctx.opWallets.wallets.map((w) => w.address),
   ...(ctx.marketplaceSeller ? { seller: ctx.marketplaceSeller } : {}),
   models: ctx.marketplaceSeller ? [] : configuredModels(ctx),
-  graph: graphOf(ctx),
+  calls: ctx.marketplaceSeller ? 0 : configuredCalls(ctx),
+  graph: await graphOf(ctx),
   peerId: ctx.agent.peerId,
 });
 
@@ -152,13 +178,15 @@ export function landingInputOf(ctx: RequestContext): LandingPageInput {
   return { explorer: explorerOf(ctx), stopServingSeconds: stopServingSecondsOf(runningMarketplaceBlock(ctx.config)) };
 }
 
-// The services and landing carry the settings saved for them since the node started, which it applies once it restarts.
-// The services saved since the node started, which it serves once it restarts, are listed after those it serves.
+// The services and landing carry the settings saved for them since the node started, which it applies once it restarts;
+// a service's saved backend address in full for the node-admin token alone. The services saved since the node started,
+// which it serves once it restarts, are listed after those it serves.
 const offerings: SellerRead = async (ctx) => {
   const waiting = () => waitingServicesOf(runningMarketplaceBlock(ctx.config), ctx.config.marketplace, Math.floor(Date.now() / 1_000));
   if (!ctx.marketplaceSeller) return { epoch: (await chainOf(ctx).getEpochTimes()).epoch, services: waiting() };
   const answer = await sellerServicesView(ctx.marketplaceSeller, ctx.marketplaceGateway);
-  return { ...answer, services: [...answer.services.map((s) => withPendingService(ctx.config, s)), ...waiting()] };
+  const admin = canAdministerNode(ctx.actor.authentication);
+  return { ...answer, services: [...answer.services.map((s) => withPendingService(ctx.config, s, admin)), ...waiting()] };
 };
 
 const landing: SellerRead = async (ctx) => {

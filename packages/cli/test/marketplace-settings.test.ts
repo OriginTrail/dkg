@@ -5,9 +5,10 @@
  * node config's `marketplace` block, checked as the node checks it when it
  * starts, for the node-admin token alone; the running node keeps the block it
  * started with, so each answer, GET /status, the services and landing carry
- * what was saved beside what runs, and `restartNeeded`, until it restarts; a
- * check or a save that fails changes nothing; and the `dkg marketplace`
- * commands for each.
+ * what was saved beside what runs, and `restartNeeded`, until it restarts,
+ * a saved backend address in full for the node-admin token alone; a check or
+ * a save that fails changes nothing; and the `dkg marketplace` commands for
+ * each, which refuse what is not a number before they send it.
  */
 import { EventEmitter } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -17,7 +18,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Command } from 'commander';
 import { ethers } from 'ethers';
 import { MockChainAdapter, marketplaceChainOf, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
-import { Seller, serviceIdOf } from '@origintrail-official/dkg-marketplace';
+import { Seller, serviceIdOf, type SellerCallSetting } from '@origintrail-official/dkg-marketplace';
 import { ApiClient } from '../src/api-client.js';
 import { registerMarketplaceCommand } from '../src/commands/marketplace.js';
 import type { DkgConfig } from '../src/config.js';
@@ -62,13 +63,14 @@ async function api(method: string, path: string, body?: unknown, authentication 
 
 const saved = async () => JSON.parse(await readFile(join(home, 'config.json'), 'utf8')) as DkgConfig;
 
-async function startedSeller(): Promise<Seller> {
+async function startedSeller(calls?: SellerCallSetting[]): Promise<Seller> {
   const s = new Seller({
     chain: chain!, dir, signer: SIGNER.address, peerId: 'node-peer', stopServingSeconds: 180, tickSeconds: 300,
     services: [{
       model: MODEL, serviceId: A, pricePerUnit: 10n, capacity: null, provenance: 'weights-pinned', backendTimeoutMs: 60_000,
       connector: { kind: 'llamacpp', host: '127.0.0.1:8080', complete: async () => ({ content: 'synthetic answer', promptTokens: 1, completionTokens: 1 }) },
     }],
+    ...(calls ? { calls } : {}),
   });
   await s.load();
   await s.tick();
@@ -89,6 +91,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   if (homeBefore === undefined) delete process.env.DKG_HOME;
   else process.env.DKG_HOME = homeBefore;
   await rm(dir, { recursive: true, force: true });
@@ -162,6 +165,33 @@ describe("a service's settings", () => {
     expect((await api('GET', '/api/marketplace/status')).body.pendingSettings).toBeUndefined();
   });
 
+  it("tell a caller without the node-admin token a saved backend address's origin alone", async () => {
+    config.marketplace = { enabled: false, seller: { enabled: true, services: [SERVICE] } } as DkgConfig['marketplace'];
+    seller = await startedSeller();
+    const address = 'http://usr-x1:pwd-x2@127.0.0.1:9090/v1/path-x3?key=query-x4';
+    expect((await api('PUT', `/api/marketplace/seller/offerings/${A}`, { baseUrl: address })).body).toMatchObject({ pendingSettings: { baseUrl: address } });
+    const read = (await api('GET', '/api/marketplace/seller/offerings', undefined, agentToken)).body;
+    expect(read.services[0].pendingSettings).toEqual({ baseUrl: 'http://127.0.0.1:9090' });
+    expect(JSON.stringify(read)).not.toMatch(/usr-x1|pwd-x2|path-x3|query-x4/);
+    expect((await api('GET', '/api/marketplace/seller/offerings')).body.services[0].pendingSettings).toEqual({ baseUrl: address });
+  });
+
+  it('list a call service with none of these settings, and refuse to save them for it', async () => {
+    const CALL = `0x${'ca'.repeat(32)}`;
+    config.marketplace = { enabled: false, seller: { enabled: true, services: [SERVICE] } } as DkgConfig['marketplace'];
+    seller = await startedSeller([{
+      serviceId: CALL, pricePerUnit: 50n, capacity: 1, timeoutMs: 30_000, maxRows: 100, maxResultBytes: 65_536,
+      backend: { describe: async () => null, run: async () => ({}) },
+    }]);
+    await api('PUT', `/api/marketplace/seller/offerings/${A}`, { capacity: 3 });
+    const { services } = (await api('GET', '/api/marketplace/seller/offerings', undefined, agentToken)).body;
+    expect(services.map((s: { serviceId: string }) => s.serviceId)).toEqual([A, CALL]);
+    expect(services[0]).toMatchObject({ pendingSettings: { capacity: 3 } });
+    expect(services[1]).toMatchObject({ kind: 'catalog-query', unit: 'call' });
+    expect(services[1]).not.toHaveProperty('pendingSettings');
+    expect(await api('PUT', `/api/marketplace/seller/offerings/${CALL}`, { capacity: 3 })).toMatchObject({ status: 404, body: { code: 'ServiceNotFound', args: [CALL] } });
+  });
+
   it("refuse a call service's limits and a backend the node would not start, saving nothing", async () => {
     config.marketplace = { enabled: false, seller: { enabled: true, services: [SERVICE] } } as DkgConfig['marketplace'];
     seller = await startedSeller();
@@ -203,17 +233,26 @@ describe('saving the block', () => {
   it('takes turns, and a save that fails leaves the config as it was', async () => {
     const writes: unknown[] = [];
     const save = async (c: DkgConfig) => { writes.push(structuredClone(c.marketplace)); };
-    await Promise.all([
-      saveMarketplaceBlock(config, (b) => ({ ...(b as object), first: 1 }), save),
-      saveMarketplaceBlock(config, (b) => ({ ...(b as object), second: 2 }), save),
-    ]);
-    expect(writes).toEqual([{ enabled: false, first: 1 }, { enabled: false, first: 1, second: 2 }]);
-    await expect(saveMarketplaceBlock(config, () => ({ third: 3 }), async () => { throw new Error('disk full'); })).rejects.toThrow('disk full');
-    expect(config.marketplace).toEqual({ enabled: false, first: 1, second: 2 });
+    // The first save is held until it fails: the second waits for it, then makes its change on the config as it was.
+    let failFirst: ((err: Error) => void) | undefined;
+    const first = saveMarketplaceBlock(config, (b) => ({ ...(b as object), first: 1 }), (c) => {
+      writes.push(structuredClone(c.marketplace));
+      return new Promise<void>((_resolve, reject) => { failFirst = reject; });
+    });
+    const second = saveMarketplaceBlock(config, (b) => ({ ...(b as object), second: 2 }), save);
+    await vi.waitFor(() => expect(failFirst).toBeDefined());
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(writes).toEqual([{ enabled: false, first: 1 }]);
+    failFirst!(new Error('disk full'));
+    await expect(first).rejects.toThrow('disk full');
+    await second;
+    expect(writes).toEqual([{ enabled: false, first: 1 }, { enabled: false, second: 2 }]);
+    expect(config.marketplace).toEqual({ enabled: false, second: 2 });
     // A change that throws saves nothing, and the next save still runs.
     await expect(saveMarketplaceBlock(config, () => { throw new Error('refused'); }, save)).rejects.toThrow('refused');
-    await saveMarketplaceBlock(config, (b) => ({ ...(b as object), fourth: 4 }), save);
+    await saveMarketplaceBlock(config, (b) => ({ ...(b as object), third: 3 }), save);
     expect(writes).toHaveLength(3);
+    expect(config.marketplace).toEqual({ enabled: false, second: 2, third: 3 });
   });
 });
 
@@ -242,6 +281,51 @@ describe('dkg marketplace', () => {
       ['PUT', `/seller/offerings/${A}`, { capacity: 3 }],
       ['PUT', '/seller/landing/settings', { landingIntervalMinutes: 60, nearLimitShare: 0.25, stopServingSeconds: 240 }],
     ]);
+  });
+
+  it('refuses what is not a number before it sends it, as JSON would send it as null, which clears the setting; none clears it', async () => {
+    config.marketplace = { enabled: false, seller: { enabled: true, services: [SERVICE] } } as DkgConfig['marketplace'];
+    seller = await startedSeller();
+    // The real client: what it sends is answered by the routes, as the daemon answers it.
+    const sent: string[] = [];
+    vi.spyOn(ApiClient, 'connect').mockResolvedValue(new ApiClient('http://127.0.0.1:9200'));
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      sent.push(String(init.body));
+      const answer = await api(init.method ?? 'GET', new URL(url).pathname, init.body as string | undefined);
+      return new Response(JSON.stringify(answer.body), { status: answer.status, headers: { 'Content-Type': 'application/json' } });
+    });
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    vi.spyOn(process, 'exit').mockImplementation(((code: number) => { throw new Error(`exit ${code}`); }) as typeof process.exit);
+    const run = async (...argv: string[]) => {
+      const program = new Command();
+      program.exitOverride();
+      registerMarketplaceCommand(program);
+      await program.parseAsync(['node', 'dkg', 'marketplace', ...argv]);
+    };
+    await run('settings', '--trac-usd', '0.4');
+    await run('seller', 'service-settings', A, '--capacity', '3');
+    const before = await saved();
+    expect(before.marketplace).toMatchObject({ fx: { tracUsd: 0.4 }, seller: { services: [{ capacity: 3 }] } });
+
+    for (const argv of [
+      ['settings', '--trac-usd', 'oops'],
+      ['seller', 'service-settings', A, '--capacity', '1e309'],
+      ['seller', 'service-settings', A, '--timeout-ms', 'Infinity'],
+      ['seller', 'landing-settings', '--interval-minutes', '60', '--near-limit-share', '', '--stop-serving-seconds', '240'],
+    ]) await expect(run(...argv)).rejects.toThrow('exit 1');
+    expect(errors.mock.calls).toEqual([
+      ['--trac-usd must be a number or none'], ['--capacity must be a number or none'], ['--timeout-ms must be a number'], ['--near-limit-share must be a number'],
+    ]);
+    expect(sent).toHaveLength(2);
+    expect(await saved()).toEqual(before);
+
+    await run('settings', '--trac-usd', 'none');
+    await run('seller', 'service-settings', A, '--capacity', 'none');
+    expect(sent.slice(2)).toEqual(['{"tracUsd":null}', '{"capacity":null}']);
+    const after = (await saved()).marketplace as { fx?: unknown; seller: { services: Array<{ capacity?: number }> } };
+    expect(after.fx).toBeUndefined();
+    expect(after.seller.services[0]!.capacity).toBeUndefined();
   });
 
   it('refuses a state that is not on or off before it connects', async () => {
