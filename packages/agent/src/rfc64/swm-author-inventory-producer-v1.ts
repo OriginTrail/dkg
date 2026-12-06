@@ -1,7 +1,6 @@
 import { inventoryPersistenceFailure } from './inventory-persistence-failure.js';
 import {
   MAX_DECIMAL_U64,
-  assertCanonicalDigest,
   assertCanonicalDeterministicUalV1,
   assertSwmAuthorInventoryScopeV1,
   encodeSignedLocalSwmInventoryHead,
@@ -10,10 +9,8 @@ import {
   computeSwmAuthorInventoryScopeDigestV1,
   deriveSwmAuthorInventoryScopeFromHeadV1,
   parseSignedLocalSwmInventoryHead,
-  snapshotSwmAuthorInventoryRowV1,
   snapshotLocalSwmInventoryRows,
   parseCanonicalDecimalU64,
-  parseDeterministicKnowledgeAssetUal,
   type DecimalU64V1,
   type Digest32V1,
   type SignedLocalSwmInventoryHead,
@@ -29,43 +26,33 @@ import {
 } from '@origintrail-official/dkg-chain';
 
 import {
-  Rfc64ControlEnvelopeSigningErrorV1,
   signAndVerifyRfc64ControlEnvelopeV1,
   type Rfc64ControlEnvelopeEip191SignerV1,
 } from './control-envelope-signer-v1.js';
+import {
+  prepareSwmInventoryRemovalInputV1,
+  prepareSwmInventoryUpsertInputV1,
+  RFC64_SWM_AUTHOR_INVENTORY_PRODUCER_MAX_CAS_ATTEMPTS_V1,
+  Rfc64SwmAuthorInventoryProducerErrorV1,
+  swmInventorySignerFailureV1,
+  type MaintainRfc64SwmAuthorInventoryInputV1,
+  type RemoveRfc64SwmAuthorInventoryInputV1,
+} from './swm-author-inventory-input-v1.js';
+
+export {
+  RFC64_SWM_AUTHOR_INVENTORY_PRODUCER_MAX_CAS_ATTEMPTS_V1,
+  Rfc64SwmAuthorInventoryProducerErrorV1,
+  type MaintainRfc64SwmAuthorInventoryInputV1,
+  type RemoveRfc64SwmAuthorInventoryInputV1,
+  type Rfc64ConfirmedSwmAuthorInventoryRowIdentityV1,
+  type Rfc64SwmAuthorInventoryProducerErrorCodeV1,
+} from './swm-author-inventory-input-v1.js';
 import {
   InventoryV1CandidateError,
   type Rfc64SwmAuthorInventoryOperationsV1,
   type SwmAuthorInventoryCasResultV1,
 } from './inventory-v1/index.js';
 import { applySwmAuthorInventoryMutationV1 } from './inventory-v1/swm-author-inventory-mutation.js';
-
-export const RFC64_SWM_AUTHOR_INVENTORY_PRODUCER_MAX_CAS_ATTEMPTS_V1 = 4;
-
-export type Rfc64SwmAuthorInventoryProducerErrorCodeV1 =
-  | 'swm-inventory-producer-input'
-  | 'swm-inventory-producer-history'
-  | 'swm-inventory-producer-signer'
-  | 'swm-inventory-producer-conflict';
-
-export class Rfc64SwmAuthorInventoryProducerErrorV1 extends Error {
-  constructor(
-    readonly code: Rfc64SwmAuthorInventoryProducerErrorCodeV1,
-    message: string,
-    options: ErrorOptions = {},
-  ) {
-    super(`[${code}] ${message}`, options);
-    this.name = 'Rfc64SwmAuthorInventoryProducerErrorV1';
-  }
-}
-
-export interface MaintainRfc64SwmAuthorInventoryInputV1 {
-  readonly scope: SwmAuthorInventoryScopeV1;
-  readonly row: SwmAuthorInventoryRowV1;
-  readonly issuedAt: TimestampMsV1;
-  readonly signer: Rfc64ControlEnvelopeEip191SignerV1;
-  readonly maxCasAttempts?: number;
-}
 
 export interface MaintainRfc64SwmAuthorInventoryResultV1 {
   readonly status: 'applied' | 'existing';
@@ -88,21 +75,6 @@ export interface MergeRfc64SwmAuthorInventoryRowsResultV1 {
   readonly snapshot: LocalSwmInventorySnapshot;
 }
 
-export interface RemoveRfc64SwmAuthorInventoryInputV1 {
-  readonly scope: SwmAuthorInventoryScopeV1;
-  /** Exact SWM row identity that reached VM; a newer row for the UAL is preserved. */
-  readonly expectedRow: Readonly<Rfc64ConfirmedSwmAuthorInventoryRowIdentityV1>;
-  readonly issuedAt: TimestampMsV1;
-  readonly signer: Rfc64ControlEnvelopeEip191SignerV1;
-  readonly maxCasAttempts?: number;
-}
-
-/** Canonical identity required to remove exactly one confirmed SWM row. */
-export type Rfc64ConfirmedSwmAuthorInventoryRowIdentityV1 = Pick<
-  SwmAuthorInventoryRowV1,
-  'kaUal' | 'assertionVersion' | 'sealDigest'
->;
-
 export interface RemoveRfc64SwmAuthorInventoryResultV1 {
   readonly status: 'applied' | 'absent';
   readonly attempts: number;
@@ -122,7 +94,7 @@ export async function maintainRfc64SwmAuthorInventoryV1(
   inventory: Rfc64SwmAuthorInventoryOperationsV1,
   input: MaintainRfc64SwmAuthorInventoryInputV1,
 ): Promise<MaintainRfc64SwmAuthorInventoryResultV1> {
-  const prepared = prepareInput(input);
+  const prepared = prepareSwmInventoryUpsertInputV1(input);
   return mutateRfc64SwmAuthorInventoryV1<MaintainRfc64SwmAuthorInventoryResultV1>(
     inventory,
     prepared,
@@ -131,6 +103,13 @@ export async function maintainRfc64SwmAuthorInventoryV1(
       plan: (current, attempt) => {
         const mutation = Object.freeze({ kind: 'upsert' as const, row: prepared.row });
         const transition = applySwmAuthorInventoryMutationV1(current?.rows ?? [], mutation);
+        if (transition.status === 'applied' && prepared.pageAboveBytes !== undefined
+          && localSwmInventoryCommitment(transition.rows).byteLength > prepared.pageAboveBytes) {
+          throw new Rfc64SwmAuthorInventoryProducerErrorV1(
+            'swm-inventory-producer-paging-required',
+            `the next inventory exceeds ${prepared.pageAboveBytes} canonical bytes`,
+          );
+        }
         if (transition.status === 'existing') {
           if (current === null) {
             throw new Rfc64SwmAuthorInventoryProducerErrorV1(
@@ -255,7 +234,7 @@ export async function removeRfc64SwmAuthorInventoryRowV1(
   inventory: Rfc64SwmAuthorInventoryOperationsV1,
   input: RemoveRfc64SwmAuthorInventoryInputV1,
 ): Promise<RemoveRfc64SwmAuthorInventoryResultV1> {
-  const prepared = prepareRemovalInput(input);
+  const prepared = prepareSwmInventoryRemovalInputV1(input);
   return mutateRfc64SwmAuthorInventoryV1<RemoveRfc64SwmAuthorInventoryResultV1>(
     inventory,
     prepared,
@@ -417,43 +396,6 @@ function clampSuccessorIssuedAtV1(
   return issuedAt.toString() as TimestampMsV1;
 }
 
-function prepareInput(input: MaintainRfc64SwmAuthorInventoryInputV1): Readonly<{
-  scope: Readonly<SwmAuthorInventoryScopeV1>;
-  row: Readonly<SwmAuthorInventoryRowV1>;
-  issuedAt: TimestampMsV1;
-  signer: Rfc64ControlEnvelopeEip191SignerV1;
-  maxCasAttempts: number;
-}> {
-  try {
-    assertSwmAuthorInventoryScopeV1(input.scope);
-    const scope = Object.freeze({ ...input.scope });
-    const row = snapshotSwmAuthorInventoryRowV1(input.row);
-    const signer = Object.freeze({
-      issuer: input.signer.issuer,
-      signDigest: input.signer.signDigest,
-    });
-    if (typeof signer.signDigest !== 'function' || signer.issuer !== scope.authorAddress) {
-      throw new Error('inventory signer must be the scoped author');
-    }
-    parseCanonicalDecimalU64(input.issuedAt, 'issuedAt');
-    if (BigInt(input.issuedAt) < BigInt(row.sharedAt)) {
-      throw new Error('inventory issuedAt must not precede the shared row');
-    }
-    const maxCasAttempts = input.maxCasAttempts
-      ?? RFC64_SWM_AUTHOR_INVENTORY_PRODUCER_MAX_CAS_ATTEMPTS_V1;
-    if (!Number.isSafeInteger(maxCasAttempts) || maxCasAttempts < 1 || maxCasAttempts > 16) {
-      throw new Error('maxCasAttempts must be an integer in 1..16');
-    }
-    return Object.freeze({ scope, row, issuedAt: input.issuedAt, signer, maxCasAttempts });
-  } catch (cause) {
-    throw new Rfc64SwmAuthorInventoryProducerErrorV1(
-      'swm-inventory-producer-input',
-      'SWM inventory producer input is not canonical or internally bound',
-      { cause },
-    );
-  }
-}
-
 function prepareMergeInput(input: MergeRfc64SwmAuthorInventoryRowsInputV1): Readonly<{
   scope: Readonly<SwmAuthorInventoryScopeV1>;
   rows: readonly SwmAuthorInventoryRowV1[];
@@ -497,59 +439,6 @@ function prepareMergeInput(input: MergeRfc64SwmAuthorInventoryRowsInputV1): Read
     throw new Rfc64SwmAuthorInventoryProducerErrorV1(
       'swm-inventory-producer-input',
       'SWM inventory exact-merge input is not canonical or internally bound',
-      { cause },
-    );
-  }
-}
-
-function prepareRemovalInput(input: RemoveRfc64SwmAuthorInventoryInputV1): Readonly<{
-  scope: Readonly<SwmAuthorInventoryScopeV1>;
-  expectedRow: Readonly<Rfc64ConfirmedSwmAuthorInventoryRowIdentityV1>;
-  issuedAt: TimestampMsV1;
-  signer: Rfc64ControlEnvelopeEip191SignerV1;
-  maxCasAttempts: number;
-}> {
-  try {
-    assertSwmAuthorInventoryScopeV1(input.scope);
-    const scope = Object.freeze({ ...input.scope });
-    const signer = Object.freeze({
-      issuer: input.signer.issuer,
-      signDigest: input.signer.signDigest,
-    });
-    if (typeof signer.signDigest !== 'function' || signer.issuer !== scope.authorAddress) {
-      throw new Error('inventory signer must be the scoped author');
-    }
-    const canonicalUal = assertCanonicalDeterministicUalV1(input.expectedRow.kaUal);
-    if (
-      canonicalUal.agentAddress !== scope.authorAddress
-      || parseDeterministicKnowledgeAssetUal(canonicalUal.ual).chainId !== scope.networkId
-    ) throw new Error('removal UAL does not belong to the scoped network and author');
-    parseCanonicalDecimalU64(input.expectedRow.assertionVersion, 'expectedRow.assertionVersion');
-    if (BigInt(input.expectedRow.assertionVersion) < 1n) {
-      throw new Error('removal assertion version must be positive');
-    }
-    assertCanonicalDigest(input.expectedRow.sealDigest, 'expectedRow.sealDigest');
-    parseCanonicalDecimalU64(input.issuedAt, 'issuedAt');
-    const maxCasAttempts = input.maxCasAttempts
-      ?? RFC64_SWM_AUTHOR_INVENTORY_PRODUCER_MAX_CAS_ATTEMPTS_V1;
-    if (!Number.isSafeInteger(maxCasAttempts) || maxCasAttempts < 1 || maxCasAttempts > 16) {
-      throw new Error('maxCasAttempts must be an integer in 1..16');
-    }
-    return Object.freeze({
-      scope,
-      expectedRow: Object.freeze({
-        kaUal: canonicalUal.ual,
-        assertionVersion: input.expectedRow.assertionVersion,
-        sealDigest: input.expectedRow.sealDigest,
-      }),
-      issuedAt: input.issuedAt,
-      signer,
-      maxCasAttempts,
-    });
-  } catch (cause) {
-    throw new Rfc64SwmAuthorInventoryProducerErrorV1(
-      'swm-inventory-producer-input',
-      'SWM inventory removal input is not canonical or internally bound',
       { cause },
     );
   }
@@ -626,14 +515,7 @@ async function signHead(input: Readonly<{
       issuerSignature: candidate.issuerSignature,
     });
   } catch (cause) {
-    throw new Rfc64SwmAuthorInventoryProducerErrorV1(
-      'swm-inventory-producer-signer',
-      cause instanceof Rfc64ControlEnvelopeSigningErrorV1
-        && cause.phase === 'callback'
-        ? 'SWM inventory signer callback failed'
-        : 'SWM inventory signer did not produce a canonical author signature',
-      { cause },
-    );
+    throw swmInventorySignerFailureV1(cause);
   }
 }
 

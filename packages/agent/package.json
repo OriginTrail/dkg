@@ -192,6 +192,13 @@
     "./dist/rfc64/private-read-roster-v1.js": null,
     "./dist/rfc64/inventory-v1/finalized-private-repair-persistence.js": null,
     "./dist/rfc64/inventory-v1/schema-migrations.js": null,
+    "./dist/rfc64/inventory-v1/candidate-swm-author-inventory.js": null,
+    "./dist/rfc64/inventory-v1/paged-inventory-authority.js": null,
+    "./dist/rfc64/inventory-v1/paged-inventory-head.js": null,
+    "./dist/rfc64/inventory-v1/paged-inventory-sql.js": null,
+    "./dist/rfc64/inventory-v1/paged-inventory.js": null,
+    "./dist/rfc64/swm-author-inventory-input-v1.js": null,
+    "./dist/rfc64/swm-inventory-lane-writer-v1.js": null,
     "./dist/rfc64/inventory-v1/pre-migration-copy.js": null,
     "./dist/rfc64/inventory-v1/rollback.js": null,
     "./context-graph-list-budget-error": {
