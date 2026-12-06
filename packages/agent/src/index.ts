@@ -696,3 +696,5 @@ export type { PreparedSnapshotCheckpoint, SnapshotCheckpointManifest, VerifiedNa
 export { ListContextGraphsBudgetExceeded, isListContextGraphsBudgetExceeded, type ListContextGraphsBudgetExceededLike } from './context-graph-list-budget-error.js';
 
 export { readableViewSemanticsDeltaReport } from './view-semantics-delta-report.js';
+
+export type { ViewSemanticsDeltaKind, ViewSemanticsDeltaSummary } from '@origintrail-official/dkg-query';

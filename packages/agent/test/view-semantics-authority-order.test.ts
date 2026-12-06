@@ -73,6 +73,8 @@ describe('view semantics for a caller who may not read the context graph', () =>
     // The node keeps read graphs for every context graph; this one's is in the given state.
     const readGraphs = {
       keeps: vi.fn(() => true),
+      // This fixture has immutable contents during sampling; supply its write-lock boundary.
+      withWriteLock: vi.fn(async <T>(_readGraph: string, work: () => Promise<T>): Promise<T> => work()),
       state: vi.fn((readGraph: string) => (readGraph === READ_GRAPH || readGraph === UNDECLARED_READ_GRAPH ? {
         readGraph, state: readGraph === READ_GRAPH ? state : 'ready', generation: 3,
         ruleVersion: CURRENT_READ_GRAPH_VERSIONS.ruleVersion, builderVersion: CURRENT_READ_GRAPH_VERSIONS.builderVersion,
@@ -106,7 +108,7 @@ describe('view semantics for a caller who may not read the context graph', () =>
       expect(denied).toEqual({ answer: { bindings: [] } });
       // Authority decides before the query runs or anything about read graphs is consulted.
       expect(execution).not.toHaveBeenCalled();
-      for (const consulted of [readGraphs.keeps, readGraphs.state, readGraphs.defaultSemantics]) expect(consulted).not.toHaveBeenCalled();
+      for (const consulted of [readGraphs.keeps, readGraphs.state, readGraphs.defaultSemantics, readGraphs.withWriteLock]) expect(consulted).not.toHaveBeenCalled();
       expect(await outcome(ask(target, MISSING_CG, semantics))).toEqual(denied);
     });
   });
@@ -127,10 +129,11 @@ describe('view semantics for a caller who may not read the context graph', () =>
   it('reports merged answers sampled on the agent query path, only to a caller who may read the context graph', async () => {
     // The engine gets a read-graph source and a sampler here; the node wires both together with its read-graph settings.
     const sampler = new ViewSemanticsDeltaSampler({ sampleRate: 1 });
-    const { agent: target } = await fixture('ready', 'per-asset', sampler);
+    const { agent: target, readGraphs } = await fixture('ready', 'per-asset', sampler);
     // Per asset the marker is in no asset; merged, the read graph holds it.
     await expect(ask(target, PRIVATE_CG, undefined, OWNER)).resolves.toEqual({ bindings: [] });
     await sampler.idle();
+    expect(readGraphs.withWriteLock).toHaveBeenCalledExactlyOnceWith(READ_GRAPH, expect.any(Function));
     await expect(readableViewSemanticsDeltaReport(target, { callerAgentAddress: OWNER })).resolves.toMatchObject([{
       contextGraphId: PRIVATE_CG, samples: 1, skipped: 0, kinds: { 'rows-added': 1 },
     }]);
