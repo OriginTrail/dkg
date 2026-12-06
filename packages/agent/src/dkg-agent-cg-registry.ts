@@ -411,6 +411,7 @@ import {
   isCanonicalPositiveContextGraphId,
   localContextGraphIdMatchesCommittedNameHash,
 } from './context-graph-binding-state.js';
+import { contextGraphPolicyCacheKeyOf, localGraphSpeaksForSlot } from './context-graph-policy-cache-slot.js';
 import {
   createContextGraphRegistrationReadPlan,
   type ContextGraphRegistrationReadPlan,
@@ -509,7 +510,7 @@ function selectContextGraphRegistrationRoute(
 }
 
 /** Explicit dependencies of one finalized policy read; prototype-bound test hosts may lack them. */
-interface FinalizedContextGraphPolicyDependencies {
+export interface FinalizedContextGraphPolicyDependencies {
   /** Absent when the adapter (or a partial test host) has no finalized capability. */
   readonly readSnapshot:
     | ((
@@ -533,7 +534,7 @@ interface FinalizedContextGraphPolicyDependencies {
  * (a wall clock that stepped backwards) proves no age at all. The access bit
  * is immutable on chain and never needs this check.
  */
-function finalizedPublishPolicyIsFreshV1(
+export function finalizedPublishPolicyIsFreshV1(
   served: ContextGraphAuthorityProjectionServedEvidence | undefined,
   maxAgeMs: number,
 ): served is ContextGraphAuthorityProjectionServedEvidence {
@@ -561,7 +562,7 @@ function finalizedPublishPolicyIsFreshV1(
  * prototype-bound test host that never composed the resolver mixin) is
  * `unsupported`, exactly as an adapter without the index reader is.
  */
-async function readFinalizedContextGraphPolicyV1(
+export async function readFinalizedContextGraphPolicyV1(
   dependencies: FinalizedContextGraphPolicyDependencies,
   contextGraphId: string,
   onChainId: string,
@@ -572,6 +573,8 @@ async function readFinalizedContextGraphPolicyV1(
       kind: 'policies';
       accessPolicy: 0 | 1;
       publishPolicy: 0 | 1;
+      owner: string;
+      nameHash: string;
       served?: ContextGraphAuthorityProjectionServedEvidence;
     }
   | { kind: 'absent' }
@@ -640,6 +643,8 @@ async function readFinalizedContextGraphPolicyV1(
     kind: 'policies',
     accessPolicy: snapshot.accessPolicy,
     publishPolicy: snapshot.publishPolicy,
+    owner: snapshot.owner,
+    nameHash: snapshot.nameHash,
     served: read.served,
   };
 }
@@ -1732,7 +1737,7 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
    *
    * Resolution order is ACK-specific and intentional:
    *   1. An immutable chain-event cache hit is authoritative (public or curated).
-   *   2. On cache miss, the local projection may provide a cheap curated shortcut.
+   *   2. On cache miss, a local projection bound to this very slot may shortcut to curated.
    *   3. Otherwise, lazily read the numeric target id from chain and cache a
    *      valid public/curated enum for subsequent ACKs.
    *
@@ -1750,7 +1755,7 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
     }
 
     try {
-      if (await this.isPrivateContextGraph(cgId)) return true;
+      if (localGraphSpeaksForSlot(this, cgId) && await this.isPrivateContextGraph(cgId)) return true;
     } catch {
       // A failed local projection is not authoritative; continue to chain.
     }
@@ -1899,7 +1904,9 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
       }
     }
 
-    let accessPolicy = this.onChainAccessPolicyCache.get(contextGraphId);
+    // Keyed by slot id, which an all-digit name can equal: see contextGraphPolicyCacheKeyOf.
+    const cacheKey = await contextGraphPolicyCacheKeyOf(this, contextGraphId, resolveOnChainId, signal);
+    let accessPolicy = cacheKey === undefined ? undefined : this.onChainAccessPolicyCache.get(cacheKey);
     // Codex review on #872 — `publishPolicy` is mutable on-chain
     // (`PublishPolicyUpdated`) but the cache is only seeded by
     // `ContextGraphCreated`. Treat entries older than
@@ -1922,8 +1929,8 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
       if (fetchedAt === undefined) return false;
       return Date.now() - fetchedAt <= publishPolicyMaxAgeMs;
     };
-    let publishPolicy = isPublishPolicyCacheFresh(contextGraphId)
-      ? this.onChainPublishPolicyCache.get(contextGraphId)
+    let publishPolicy = cacheKey !== undefined && isPublishPolicyCacheFresh(cacheKey)
+      ? this.onChainPublishPolicyCache.get(cacheKey)
       : undefined;
     // Track the resolved numeric on-chain id so we can both look it
     // up in the cache (round-2) and use it as the chain-RPC fallback

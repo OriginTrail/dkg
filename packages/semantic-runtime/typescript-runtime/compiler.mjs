@@ -8,6 +8,9 @@ import { limitMemory } from './limit-memory.mjs';
 import { parseTypeScriptProgramBundle, TYPESCRIPT_PROGRAM_GUEST_API } from '@origintrail-official/dkg-core/typescript-program-bundle';
 
 process.once('message', async ({ source, directory }) => {
+  // Whose a failure is: the source's own while its bundle is read and built, both in memory; the compiler's in every
+  // other step, files and the engine's snapshot included. The host is told which.
+  let ofSource = false;
   try {
     // Keep Wizer's scratch files under the host-owned directory so a killed
     // compiler does not leave its temporary Wasm snapshots behind.
@@ -15,12 +18,15 @@ process.once('message', async ({ source, directory }) => {
     process.env.TEMP = directory;
     process.env.TMP = directory;
     const hash = value => createHash('sha256').update(value).digest('hex');
+    ofSource = true;
     const bundle = parseTypeScriptProgramBundle(source, hash);
+    ofSource = false;
     const sourceFiles = bundle?.files ?? { 'main.ts': { source } };
     const entry = bundle?.entry ?? 'main.ts';
     const modules = {};
     for (const name of ['entry', 'guest', 'pipeline']) modules[name] = await readFile(new URL(`./${name}.mjs`, import.meta.url), 'utf8');
     modules.api = 'export { invoke_tool, invoke_program, pipe, map, reduce } from "guest";';
+    ofSource = true;
     const result = await build({
       entryPoints: ['entry'], write: false, bundle: true, format: 'esm', platform: 'neutral', target: 'es2022',
       // Unresolvable nonliteral imports/requires cannot become a guest loader.
@@ -47,6 +53,7 @@ process.once('message', async ({ source, directory }) => {
           loader: args.path.endsWith('.json') ? 'json' : /\.[cm]?ts$/.test(args.path) ? 'ts' : 'js' }));
       } }],
     });
+    ofSource = false;
     const sourcePath = join(directory, 'program.js');
     await writeFile(sourcePath, result.outputFiles[0].contents);
     // Module initialization runs during Wizer compilation. Bound the engine
@@ -72,5 +79,7 @@ process.once('message', async ({ source, directory }) => {
     const manifest = JSON.stringify({ format: 'dkg.typescript-program.v1',
       sourceHash: createHash('sha256').update(source).digest('hex'), files });
     process.send({ ok: true, manifest, hash: createHash('sha256').update(manifest).digest('hex') }, () => process.exit(0));
-  } catch (error) { process.send({ ok: false, error: String(error).slice(0, 2048) }, () => process.exit(1)); }
+  } catch (error) {
+    process.send({ ok: false, error: String(error).slice(0, 2048), ...(ofSource ? { source: true } : {}) }, () => process.exit(1));
+  }
 });

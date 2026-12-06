@@ -12,7 +12,7 @@
 import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { copy } from '../copy.generated.js';
 import { marketplaceApi } from '../api/client.js';
-import type { CatalogAnswer, Funding, FundingRequest, PlanRequest, Source } from '../api/types.js';
+import type { CatalogAnswer, Funding, FundingRequest, PlanRequest, Source, Subscription } from '../api/types.js';
 import { fmtHex, fmtTrac } from '../amounts.js';
 import { ErrorCard } from '../shared.js';
 import { Composer, PreviewLine, fundingRequestOf, servicesOf, type Draft } from './Composer.js';
@@ -87,9 +87,11 @@ export function WaitingConfirmation({ id, onDone }: { id: number; onDone: () => 
 /** The form's own part: composing, or the confirmation before Confirm; from then on, the coordinator's confirmation, by its id. */
 type Phase = { kind: 'compose' } | { kind: 'confirm'; confirming: Confirming } | { kind: 'held'; id: number };
 
-export function FundFlow({ catalog, funding, initial, fundsEpoch, onboarding, onDone, onCancel, onConfirmed, endsAt }: {
+export function FundFlow({ catalog, funding, initial, fundsEpoch, onboarding, onDone, onCancel, onConfirmed, endsAt, current = null }: {
   catalog: CatalogAnswer;
   funding: Funding | null;
+  /** This epoch's subscription, which a plan change may also add to, when the user chooses so. */
+  current?: Subscription | null;
   initial: Draft;
   fundsEpoch: boolean;
   onboarding: boolean;
@@ -106,13 +108,14 @@ export function FundFlow({ catalog, funding, initial, fundsEpoch, onboarding, on
   const id = phase.kind === 'held' ? phase.id : null;
   const held = useSyncExternalStore(fundings.subscribe, () => fundings.held(id));
   const services = servicesOf(draft);
-  const request = services ? fundingRequestOf(draft, services) : null;
+  // A plan change has no epoch to fund: its request stands for the plan's terms alone.
+  const request = services ? (fundsEpoch ? fundingRequestOf(draft, services) : { epoch: 'next' as const, source: draft.source, services }) : null;
   // While a changed draft's dry run loads, the last answer stays on show; only the draft's own answer opens Continue.
   const dryRun = usePreview(fundsEpoch ? request : null, (r) => marketplaceApi.preview(r), { retain: 'last', round });
   const shown = dryRun.shown?.preview ?? null;
   const renewUntil = Number(draft.renewUntil);
   const renewOk = !draft.renew || (Number.isInteger(renewUntil) && renewUntil >= catalog.epoch);
-  const continueKey = !services ? 'composer.empty' : !renewOk ? 'composer.renew.invalid' : fundsEpoch && shown?.refusal ? 'composer.refused' : null;
+  const continueKey = !services ? 'composer.empty' : fundsEpoch && !draft.epoch ? 'composer.epoch.pick' : !renewOk ? 'composer.renew.invalid' : fundsEpoch && shown?.refusal ? 'composer.refused' : null;
   const canContinue = !!request && !continueKey && (!fundsEpoch || !!dryRun.current);
 
   const planOf = (r: FundingRequest): PlanRequest => ({
@@ -121,14 +124,16 @@ export function FundFlow({ catalog, funding, initial, fundsEpoch, onboarding, on
   const toConfirm = () => {
     if (!canContinue || !request) return;
     if (!fundsEpoch) {
-      setPhase({ kind: 'confirm', confirming: { kind: 'plan', plan: planOf(request) } });
+      // A plan change starts with the next epoch; the gate asks whether it also changes this one.
+      setPhase({ kind: 'confirm', confirming: { kind: 'plan', plan: planOf(request), fromEpoch: catalog.epoch + 1 } });
       return;
     }
     const answered = dryRun.current;
     if (!answered) return;
     // The epoch the dry run answered for, by number: 'current' or 'next' would name a later one after a boundary.
     const funds = { ...answered.request, epoch: answered.preview.epoch };
-    setPhase({ kind: 'confirm', confirming: { kind: 'fund', request: funds, preview: answered.preview, plan: planOf(funds) } });
+    // The plan renews from the epoch after the one funded: it never pays for the running epoch again.
+    setPhase({ kind: 'confirm', confirming: { kind: 'fund', request: funds, preview: answered.preview, plan: planOf(funds), fromEpoch: funds.epoch + 1 } });
   };
 
   /** Hand the confirmation to the coordinator; one it refused before is done with. */
@@ -180,8 +185,8 @@ export function FundFlow({ catalog, funding, initial, fundsEpoch, onboarding, on
         </>
       )}
       {gate && (
-        <ConfirmGate catalog={catalog} funding={funding} confirming={gate.confirming} busy={gate.busy} err={gate.err}
-          onConfirm={() => confirm(gate.confirming)} onCancel={backToCompose} />
+        <ConfirmGate catalog={catalog} funding={funding} confirming={gate.confirming} busy={gate.busy} err={gate.err} current={current} endsAt={endsAt}
+          onConfirm={(c) => confirm(c)} onCancel={backToCompose} />
       )}
       {held?.kind === 'unknown' && id !== null && (
         <FundingUnknown id={id} held={held} onBack={backToCompose} onDone={() => { fundings.dismiss(id); onDone(); }} />

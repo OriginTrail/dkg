@@ -1,9 +1,11 @@
 // @vitest-environment happy-dom
+import './helpers/on-fixture-node.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  ACCESS_KEY_RE, MarketplaceError, errorOf, isMarketplaceAbsent, isMarketplaceOff, marketplaceApi, marketplaceGateway, needsNodeAdmin,
+  ACCESS_KEY_RE, MarketplaceError, errorOf, isMarketplaceAbsent, isMarketplaceOff, localAgents, marketplaceApi, marketplaceGateway, needsNodeAdmin,
 } from '../src/ui/marketplace/api/client.js';
-import { FIXTURE_IDS, FIXTURE_SECRET, FIXTURE_SCENARIOS, fixtureAnswer, fixtureFetch, fixtureWorld, tracWei } from '../src/ui/marketplace/api/fixtures.js';
+import { FIXTURE_IDS, FIXTURE_SECRET, FIXTURE_SCENARIOS, fixtureAnswer, fixtureWorld, tracWei } from '../src/ui/marketplace/api/fixtures.js';
+import { fixtureFetch } from '../src/ui/marketplace/api/fixture-node.js';
 import { copy } from '../src/ui/marketplace/copy.generated.js';
 import { describeError } from '../src/ui/marketplace/shared.js';
 
@@ -57,6 +59,21 @@ describe('marketplace API client', () => {
       '/api/marketplace/catalog', `/api/marketplace/subscriptions?epoch=${FIXTURE_IDS.epoch}`, '/api/marketplace/activity?key=dkgmk_1a2b3c4d',
     ]);
     for (const s of sent) expect(s.headers.authorization).toBe(`Bearer ${NODE_TOKEN}`);
+  });
+
+  it('reads the agents a key can be made for from the node\'s local agent integrations, but its own local model chat', async () => {
+    const sent: string[] = [];
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      sent.push(`${String(input)} ${new Headers(init?.headers).get('authorization')}`);
+      return new Response(JSON.stringify({ integrations: [
+        { id: 'local-llm', name: 'DKG Local LLM', enabled: true },
+        { id: 'openclaw', name: 'OpenClaw', enabled: true },
+        { id: 'hermes', name: 'Hermes', enabled: false },
+        { id: 'prime-agent', name: 'Prime Agent', enabled: true },
+      ] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    });
+    expect(await localAgents()).toEqual([{ id: 'openclaw', name: 'OpenClaw' }, { id: 'prime-agent', name: 'Prime Agent' }]);
+    expect(sent).toEqual([`/api/local-agent-integrations Bearer ${NODE_TOKEN}`]);
   });
 
   it('makes a key with the node token and calls the gateway with that key alone', async () => {

@@ -52,7 +52,7 @@ import {
   type SignedAuthorCatalogBucketEnvelopeV1,
   type SignedAuthorCatalogHeadEnvelopeV1,
   type SubGraphNameV1,
-  type SwmAuthorInventorySnapshotV1,
+  type LocalSwmInventorySnapshot,
   type SwmAuthorInventoryRowV1,
   type VerifiedAuthorCatalogDirectoryPathV1,
   type VerifiedCgSharedProjectionV1,
@@ -889,7 +889,7 @@ export class CandidateInventoryV1 implements Rfc64InventoryV1CandidateApi {
   readSwmAuthorInventorySnapshotV1(
     inventoryScopeDigest: Digest32V1,
     authorAddress: EvmAddressV1,
-  ): SwmAuthorInventorySnapshotV1 | null {
+  ): LocalSwmInventorySnapshot | null {
     this.assertOpen();
     const persistence = this.#swmAuthorInventory;
     const key = encodeSwmAuthorInventoryKeyV1(
