@@ -43,6 +43,7 @@ import {
   type MarketplaceDomain,
 } from '@origintrail-official/dkg-chain';
 import { KeyedLock, writeDurably } from './journal.js';
+import { OfferingStates } from './seller-state.js';
 import {
   MARKETPLACE_NS,
   scheduledPrice,
@@ -277,6 +278,7 @@ export class OfferJob<S extends { serviceId: string } = OfferedService, O extend
    * or a record of the graph's that does not hold an asset id and its offer as published, fails the load.
    */
   async load(): Promise<void> {
+    await this.states.load();
     let text: string;
     try {
       text = await readFile(this.file, 'utf8');
@@ -304,6 +306,27 @@ export class OfferJob<S extends { serviceId: string } = OfferedService, O extend
       ...(this.closed.has(id) ? { problem: 'not-core-node' as const } : {}),
       ...(failure ? { problem: failure.problem, message: failure.message, retryAt: failure.retryAt } : {}),
     };
+  }
+
+  /** A service's offer as last published, and its asset; `undefined` while none is. */
+  publishedOf(serviceId: string): { kaId: string; offer: O } | undefined {
+    const record = this.records[serviceId.toLowerCase()];
+    return record && { kaId: record.kaId, offer: this.kind.fromWire(record.offer) };
+  }
+
+  private offeringStates: OfferingStates | undefined;
+
+  /** What the operator set of each offering: a paused one is kept as any other, a withdrawn one as one the settings no longer name. */
+  get states(): OfferingStates {
+    this.offeringStates ??= new OfferingStates(this.deps.dir, this.deps.log);
+    return this.offeringStates;
+  }
+
+  /** Run now for one service, its backoff dropped; the other services keep theirs. */
+  publishNow(serviceId: string): void {
+    const failure = this.failures.get(serviceId.toLowerCase());
+    if (failure) failure.retryAt = 0;
+    this.poke();
   }
 
   /** Start a run beside whatever else the seller does; one asked for while one runs follows it. `now` drops the backoffs. */
@@ -336,7 +359,7 @@ export class OfferJob<S extends { serviceId: string } = OfferedService, O extend
   private async runNow(): Promise<void> {
     const gate = this.deps.seller.gate();
     const times = await this.deps.chain.getEpochTimes();
-    const services = new Map(this.deps.seller.services().map((s) => [s.serviceId.toLowerCase(), s]));
+    const services = new Map(this.deps.seller.services().filter((s) => !this.states.withdrawn(s.serviceId)).map((s) => [s.serviceId.toLowerCase(), s]));
     for (const serviceId of new Set([...services.keys(), ...Object.keys(this.records)])) {
       const service = services.get(serviceId);
       this.closed.delete(serviceId);

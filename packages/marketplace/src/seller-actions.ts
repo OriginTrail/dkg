@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/**
+ * The seller's actions on one of its offerings (OT-RFC-27), as the Operate pages take them:
+ *   - pause: new calls are refused, as a service the seller does not serve, and quotes say it is unavailable; its offer
+ *     stays listed, and the offer job keeps it as it keeps any other, extended before it ends;
+ *   - resume: it serves again, and its offer is listed again at once if it was withdrawn;
+ *   - withdraw: as pause, and its offer is published once more, marked withdrawn, at once; a restart keeps it so;
+ *   - publish: the offer job runs now for the offering, its retry wait dropped, as it would at its next run;
+ *   - check: its backend is asked whether it answers, spending no tokens, and what it found is kept as its state.
+ * Pausing and withdrawing are kept on disk by the offer job (seller-state.ts), which a node without a Marketplace graph
+ * runs none of: it publishes nothing to act on. Each answers the offering as it stands after it, but a check, which
+ * answers what it found; the offer job's own run is not waited for.
+ */
+import { MarketplaceRefusal } from './buyer.js';
+import type { Gateway } from './gateway.js';
+import type { Seller } from './seller.js';
+import { sellerServicesView, type OfferingDetail } from './seller-reads.js';
+
+export type OfferingAction = 'pause' | 'resume' | 'withdraw' | 'publish';
+
+/** `POST /seller/offerings/:serviceId/check`: what the check of the backend found, by this host's clock in seconds. */
+export interface BackendCheck {
+  serviceId: string;
+  state: 'up' | 'down';
+  checkedAt: number;
+  lastAnsweredAt: number | null;
+  /** Why it did not answer, in the backend's or the node's words. */
+  problem?: string;
+}
+
+/** The offering's service id, refused as `ServiceNotFound` when the seller sells none such. */
+function offeringOf(seller: Seller, serviceId: string): string {
+  const id = serviceId.toLowerCase();
+  if (!seller.services.has(id)) throw new MarketplaceRefusal('ServiceNotFound', [id]);
+  return id;
+}
+
+/** Take an action on an offering, and answer the offering as it stands then; the other sellers' prices from the gateway. */
+export async function offeringActionView(seller: Seller, serviceId: string, action: OfferingAction, gateway?: Gateway): Promise<OfferingDetail> {
+  const id = offeringOf(seller, serviceId);
+  // The offer job keeps what the operator set of its offerings; a node without one publishes no offers to act on.
+  const offers = seller.offers;
+  if (!offers) throw new MarketplaceRefusal('NotPublishing', [id]);
+  const state = offers.states.of(id);
+  if (action === 'pause') await offers.states.set(id, { ...state, paused: true });
+  if (action === 'withdraw') await offers.states.set(id, { ...state, withdrawn: true });
+  if (action === 'resume') await offers.states.set(id, {});
+  // A withdrawal is published at once, as an offer resumed from one is.
+  if (action !== 'pause') offers.publishNow(id);
+  return (await sellerServicesView(seller, gateway)).services.find((s) => s.serviceId === id)!;
+}
+
+/** Check the offering's backend now, and answer what the check found. */
+export async function checkBackendView(seller: Seller, serviceId: string): Promise<BackendCheck> {
+  const id = offeringOf(seller, serviceId);
+  const backend = seller.backends.get(id)!;
+  await backend.probe();
+  return {
+    serviceId: id,
+    state: backend.state,
+    checkedAt: Math.floor(backend.checkedAt / 1_000),
+    lastAnsweredAt: backend.lastAnsweredAt === null ? null : Math.floor(backend.lastAnsweredAt / 1_000),
+    ...(backend.problem ? { problem: backend.problem } : {}),
+  };
+}
