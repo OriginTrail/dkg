@@ -4,7 +4,8 @@
  * the renewal job will make, as the job decides them. The next epoch paid
  * under an earlier plan shows as paid; a plan in force at once also shows the
  * top-up of a funded epoch that lacks its services; the running epoch and the
- * next are checked as a funding would be, later epochs estimated; epochs alike
+ * next are checked as the job's funding or top-up would be, a refused top-up
+ * shown with the job's refusal, later epochs estimated; epochs alike
  * are one step; and the open end says after which epoch the job stops.
  */
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -111,6 +112,22 @@ describe("the plan's schedule", () => {
       { fromEpoch: E + 2, toEpoch: E + 5, state: 'scheduled', at: startOf(E + 2), paysAt: startOf(E + 2) - LEAD, ...each(20n), ...total(80n), budgets: 2, source: wallet },
       { fromEpoch: E + 6, toEpoch: null, state: 'none', at: startOf(E + 6) },
     ]);
+  });
+
+  it("shows a top-up of a funded epoch that the job would refuse as refused, with the job's refusal", async () => {
+    await buyer.fund({ epoch: E, source: { kind: 'wallet' }, services: plan().services });
+    const upgrade = plan([A, B]);
+    // The wallet has no TRAC left for B.
+    vi.spyOn(chain, 'getWalletBalances').mockResolvedValue({ eth: 0n, trac: 0n });
+    const { steps } = await scheduleView(buyer, upgrade);
+    expect(steps[0]).toEqual({
+      fromEpoch: E, toEpoch: E, state: 'refused', at: times.startsAt, paysAt: times.now, ...each(10n), budgets: 1, source: wallet, refusal: 'ERC20InsufficientBalance',
+    });
+    expect(steps.map((s) => s.state)).toEqual(['refused', 'refused', 'scheduled', 'none']);
+    // The job's top-up meets the same refusal.
+    await buyer.store.writePlan(upgrade);
+    await buyer.tick();
+    expect(buyer.renewals.get(E)?.refusal?.code).toBe('ERC20InsufficientBalance');
   });
 
   it('shows the refusal the next epoch would meet, and an account’s cost with its discount after it', async () => {

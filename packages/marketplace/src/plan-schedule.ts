@@ -6,9 +6,10 @@
  * from the running epoch, while the job may still pay for it, to the epoch
  * after which it stops. An epoch already funded is paid, under whichever plan
  * funded it; a plan in force at once also adds to it the services it lacks.
- * The running epoch and the next are checked as a funding of them would be (a
- * dry run); the chain funds no epoch past the next, so later ones are
- * estimated: the plan's value, less an account's discount as it is now.
+ * The running epoch and the next are checked as the job's funding of them, or
+ * its top-up, would be (a dry run), so a payment the job would refuse shows
+ * as refused, with its code. The chain funds no epoch past the next, so later
+ * ones are estimated: the plan's value, less an account's discount as it is now.
  * Consecutive epochs alike are one step. Amounts are decimal strings of wei
  * with `…Trac` siblings; times are chain seconds.
  */
@@ -115,8 +116,12 @@ export async function scheduleView(buyer: Buyer, plan: StandingPlan | null): Pro
       if (epoch !== running) push({ from: epoch, to: epoch, state: 'paid', each: subscription.cost, budgets: budgets.length, source: sourceOf(subscription) });
       const missing = renews ? upgradeOf(plan, budgets) : [];
       if (missing.length > 0) {
-        const source = sourceOf(subscription);
-        push({ from: epoch, to: epoch, state: 'scheduled', each: await costFrom(chain, source, missing), budgets: missing.length, source, paysAt: paysAt(epoch) });
+        // Checked as the job's top-up of it would be.
+        const check = await buyer.dryRunTopUp(subscription.subscriptionId, missing);
+        push({
+          from: epoch, to: epoch, state: check.refusal ? 'refused' : 'scheduled', each: check.cost, budgets: missing.length, source: sourceOf(subscription),
+          ...(check.refusal ? { refusal: check.refusal.code } : {}), paysAt: paysAt(epoch),
+        });
       }
     } else if (renews) {
       const check = await buyer.dryRun({ epoch, source: plan.source, services: plan.services });
