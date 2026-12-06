@@ -35,6 +35,9 @@ contract ContextGraphPublisherStorage is INamed, IVersioned, IContextGraphPublis
     /// @inheritdoc IContextGraphPublisherStorage
     uint256 public constant override MAX_PUBLISHERS = 64;
 
+    /// @dev Written by direct index, never through a local storage pointer:
+    ///      Slither does not follow such pointers and would report the lists
+    ///      as never written (uninitialized-state, high).
     mapping(uint256 contextGraphId => address[]) private _publishers;
     /// @dev Position of each listed publisher in `_publishers`, plus one (0 = absent).
     mapping(uint256 contextGraphId => mapping(address publisher => uint256)) private _positionPlusOne;
@@ -76,10 +79,10 @@ contract ContextGraphPublisherStorage is INamed, IVersioned, IContextGraphPublis
     ) external override onlyContextGraphs returns (bool added) {
         if (publisher == address(0)) revert ZeroPublisher(contextGraphId);
         if (_positionPlusOne[contextGraphId][publisher] != 0) return false;
-        address[] storage list = _publishers[contextGraphId];
-        if (list.length >= MAX_PUBLISHERS) revert TooManyPublishers(contextGraphId, MAX_PUBLISHERS);
-        list.push(publisher);
-        _positionPlusOne[contextGraphId][publisher] = list.length;
+        uint256 count = _publishers[contextGraphId].length;
+        if (count >= MAX_PUBLISHERS) revert TooManyPublishers(contextGraphId, MAX_PUBLISHERS);
+        _publishers[contextGraphId].push(publisher);
+        _positionPlusOne[contextGraphId][publisher] = count + 1;
         emit ContextGraphPublisherAdded(contextGraphId, publisher);
         return true;
     }
@@ -91,14 +94,13 @@ contract ContextGraphPublisherStorage is INamed, IVersioned, IContextGraphPublis
     ) external override onlyContextGraphs returns (bool removed) {
         uint256 position = _positionPlusOne[contextGraphId][publisher];
         if (position == 0) return false;
-        address[] storage list = _publishers[contextGraphId];
-        uint256 lastPosition = list.length;
+        uint256 lastPosition = _publishers[contextGraphId].length;
         if (position != lastPosition) {
-            address moved = list[lastPosition - 1];
-            list[position - 1] = moved;
+            address moved = _publishers[contextGraphId][lastPosition - 1];
+            _publishers[contextGraphId][position - 1] = moved;
             _positionPlusOne[contextGraphId][moved] = position;
         }
-        list.pop();
+        _publishers[contextGraphId].pop();
         delete _positionPlusOne[contextGraphId][publisher];
         emit ContextGraphPublisherRemoved(contextGraphId, publisher);
         return true;
