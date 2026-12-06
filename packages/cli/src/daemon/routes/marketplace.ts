@@ -10,9 +10,10 @@
 // `packages/marketplace` builds each answer; this module reads the request and
 // maps refusals.
 //
-// Writes, the access keys and their calls need the node-admin token; other
-// reads need any valid token. Amounts are decimal strings of wei with `…Trac`
-// siblings, times are chain seconds, and a refusal is
+// Writes, the access keys and their calls, landing and the node's wallets
+// need the node-admin token; other reads need any valid token. The seller's
+// reads are in marketplace-seller-reads.ts. Amounts are decimal strings of
+// wei with `…Trac` siblings, times are chain seconds, and a refusal is
 // { error, code, args?, retryable }, with the contract error's name as `code`.
 //
 // A top-up may carry an `idempotencyKey`: the node sends it at most once for
@@ -58,12 +59,17 @@ import {
   type Seller,
 } from '@origintrail-official/dkg-marketplace';
 import { isHubBindingNotFoundError, type BuyerLimits } from '@origintrail-official/dkg-chain';
+import { handleMarketplaceStatus } from './marketplace-status.js';
 import { canAdministerNode } from '../../auth.js';
 import { jsonResponse, readBody, respondIfChainRpcTransportError, sanitizeRpcMessage, SMALL_BODY_BYTES } from '../http-utils.js';
 import type { RequestContext } from './context.js';
 import { handleMarketplaceAgentRoutes, isMarketplaceAgentRoute } from './marketplace-agent.js';
 import { handleMarketplaceGatewayRoutes } from './marketplace-gateway.js';
 import { isMarketplaceGatewayRoute } from './marketplace-gateway-paths.js';
+import { handleMarketplaceSellerActions } from './marketplace-seller-actions.js';
+import { handleMarketplaceSellerReads } from './marketplace-seller-reads.js';
+import { handleMarketplaceSettings } from './marketplace-settings.js';
+import { handleMarketplaceSellerAdd } from './marketplace-seller-add.js';
 
 const PREFIX = '/api/marketplace';
 
@@ -306,8 +312,18 @@ async function answer(buyer: Buyer, method: string, route: string, ctx: RequestC
 export async function handleMarketplaceRoutes(ctx: RequestContext): Promise<void> {
   const { req, res, path } = ctx;
   if (path !== PREFIX && !path.startsWith(`${PREFIX}/`)) return;
+  // The status answers while buying and selling are off: every page's epoch clock reads it.
+  if (req.method === 'GET' && path === `${PREFIX}/status`) return handleMarketplaceStatus(ctx);
   // The gateway checks its own callers, before anything else.
   if (isMarketplaceGatewayRoute(req.method, path)) return handleMarketplaceGatewayRoutes(ctx);
+  // The seller's actions on an offering: pause, resume, withdraw, publish and check (marketplace-seller-actions.ts).
+  if (await handleMarketplaceSellerActions(ctx)) return;
+  // The seller's reads check what each needs themselves: what selling needs and the wallets answer with both off.
+  if (await handleMarketplaceSellerReads(ctx)) return;
+  // The settings answer while buying and selling are off, since they turn them on (marketplace-settings.ts).
+  if (await handleMarketplaceSettings(ctx)) return;
+  // Adding a service: a test call to its backend, and the service saved (marketplace-seller-add.ts).
+  if (await handleMarketplaceSellerAdd(ctx)) return;
   const selling = path === `${PREFIX}/seller` || path.startsWith(`${PREFIX}/seller/`);
   const buyer = ctx.marketplace;
   const seller = ctx.marketplaceSeller;
