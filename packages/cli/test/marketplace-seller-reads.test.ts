@@ -20,7 +20,7 @@ import { AccessKeys, Buyer, BuyerStore, Gateway, MarketplaceRefusal, PlanError, 
 import { ApiClient } from '../src/api-client.js';
 import { registerMarketplaceCommand } from '../src/commands/marketplace.js';
 import { handleMarketplaceRoutes } from '../src/daemon/routes/marketplace.js';
-import { SellerRouteRefusal, answerSellerRoute } from '../src/daemon/routes/marketplace-seller-reads.js';
+import { SellerRouteRefusal, admitsWithin, answerSellerRoute } from '../src/daemon/routes/marketplace-seller-reads.js';
 import type { RequestContext } from '../src/daemon/routes/context.js';
 import { requestAuthentication } from './_helpers/request-authentication.js';
 
@@ -40,6 +40,8 @@ let parts: Partial<Pick<RequestContext, 'marketplace' | 'marketplaceGateway' | '
 let config: Record<string, unknown>;
 let network: unknown;
 let subscribed: Map<string, { subscribed: boolean }>;
+/** What the graph's admission read answers for the node's agent, as the subscribe route reads it; or throws. */
+let admission: 'allowed' | 'denied' | 'unavailable' | 'throws';
 let homeBefore: string | undefined;
 
 async function api(method: string, path: string, authentication = nodeAdmin): Promise<{ status: number; body: any }> {
@@ -49,7 +51,14 @@ async function api(method: string, path: string, authentication = nodeAdmin): Pr
   res.end = (text: string) => { res.body = text; res.writableEnded = true; };
   const req: any = Object.assign(new EventEmitter(), { method, url: path });
   const url = new URL(`http://127.0.0.1${path}`);
-  const agent = { marketplaceChain: () => chain, getSubscribedContextGraphs: () => subscribed, peerId: 'node-peer' };
+  const agent = {
+    marketplaceChain: () => chain, getSubscribedContextGraphs: () => subscribed, peerId: 'node-peer',
+    findLocalAgentForContextGraph: async () => undefined, listLocalAgents: () => [], getDefaultAgentAddress: () => OTHER,
+    resolveContextGraphSubscriptionBootstrapAuthority: async () => {
+      if (admission === 'throws') throw new Error('no peer answered');
+      return { outcome: admission };
+    },
+  };
   await handleMarketplaceRoutes({
     req, res, url, path: url.pathname, agent, config, network, actor: { authentication },
     opWallets: { wallets: [{ address: SIGNER.address }], adminWallet: { address: ADMIN } },
@@ -84,6 +93,7 @@ beforeEach(async () => {
   config = { nodeRole: 'core' };
   network = { marketplace: { contextGraphId: 'network-marketplace' } };
   subscribed = new Map();
+  admission = 'unavailable';
 });
 afterEach(async () => {
   vi.restoreAllMocks();
@@ -103,9 +113,19 @@ describe('what selling needs', () => {
       graph: { id: 'network-marketplace', admitted: false },
       operational: { wallets: [{ address: SIGNER.address, ethEther: '100.0' }] },
     });
-    // The graph's subscription is the node's record that it admitted it.
+    // A subscription is no admission: the node subscribes to the graphs its config names whatever they admit.
     subscribed.set('network-marketplace', { subscribed: true });
+    admission = 'denied';
+    expect((await api('GET', '/api/marketplace/seller/readiness')).body.graph).toEqual({ id: 'network-marketplace', admitted: false });
+    admission = 'allowed';
     expect((await api('GET', '/api/marketplace/seller/readiness')).body.graph).toEqual({ id: 'network-marketplace', admitted: true });
+  });
+
+  it('takes an admission read that fails, or answers too late, as none', async () => {
+    admission = 'throws';
+    expect((await api('GET', '/api/marketplace/seller/readiness')).body.graph).toEqual({ id: 'network-marketplace', admitted: false });
+    expect(await admitsWithin(new Promise<never>(() => undefined), 5)).toBe(false);
+    expect(await admitsWithin(Promise.reject(new Error('no peer answered')), 1_000)).toBe(false);
   });
 
   it("takes the node config's own graph over the network's, none for an empty one, and an edge node's role", async () => {
