@@ -14,12 +14,12 @@ export interface RpcEndpoint {
 
 /** Owns endpoint identity and its static-network validation, independently of domain operations. */
 export class ValidatedRpcEndpoint implements RpcEndpoint {
-  private cached: { value: bigint; cachedAt: number } | undefined;
+  private validatedAt: number | undefined;
   // Admission classes cannot borrow each other's physical validation work.
-  private readonly flights = new AbortableKeyedSingleFlight<RpcRequestClass, bigint>();
+  private readonly flights = new AbortableKeyedSingleFlight<RpcRequestClass, void>();
 
   constructor(
-    readonly provider: JsonRpcProvider,
+    private readonly provider: JsonRpcProvider,
     readonly rpcUrl: string,
     private readonly expectedChainId?: bigint,
     private readonly ttlMs = 60 * 60 * 1000,
@@ -33,9 +33,9 @@ export class ValidatedRpcEndpoint implements RpcEndpoint {
     return this.provider;
   }
 
-  async validate(): Promise<bigint> {
-    if (this.expectedChainId === undefined) return 0n; // ethers owns dynamic-network detection.
-    if (this.cached && this.now() - this.cached.cachedAt < this.ttlMs) return this.cached.value;
+  private async validate(): Promise<void> {
+    if (this.expectedChainId === undefined) return; // ethers owns dynamic-network detection.
+    if (this.validatedAt !== undefined && this.now() - this.validatedAt < this.ttlMs) return;
     const requestClass = activeRpcRequestContext().requestClass;
     return this.flights.run(
       requestClass,
@@ -47,17 +47,16 @@ export class ValidatedRpcEndpoint implements RpcEndpoint {
           if (live !== this.expectedChainId) {
             throw new Error(`Configured chainId ${this.expectedChainId} does not match RPC chainId ${live}`);
           }
-          return live;
         },
       )),
       activeRpcRequestAbortSignal(),
-      (value) => { this.cached = { value, cachedAt: this.now() }; },
+      () => { this.validatedAt = this.now(); },
       'Configured chainId validation has no active waiters',
     );
   }
 
   invalidate(): void {
-    this.cached = undefined;
+    this.validatedAt = undefined;
     this.flights.invalidateAll('Configured chainId validation was invalidated');
   }
 }

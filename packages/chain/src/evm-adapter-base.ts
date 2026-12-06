@@ -1,6 +1,6 @@
 import { readTip } from './rpc-tip-read.js';
 // SPDX-License-Identifier: Apache-2.0
-import { ValidatedRpcEndpointPool, type ValidatedRpcEndpoint } from './validated-rpc-endpoint.js';
+import { ValidatedRpcEndpointPool, type RpcEndpoint } from './validated-rpc-endpoint.js';
 
 /**
  * Shared base class for the EVMChainAdapter mixin split. Holds ALL instance
@@ -3980,14 +3980,9 @@ export class EVMChainAdapterBase {
     return chainId;
   }
 
-  protected validatedRpcEndpoint(provider: JsonRpcProvider): ValidatedRpcEndpoint {
+  protected validatedRpcEndpoint(provider: JsonRpcProvider): RpcEndpoint {
     const index = this.providers.indexOf(provider);
     return this.rpcEndpointPool.get(provider, this.rpcUrls[index] ?? 'dkg-rpc://detached-provider');
-  }
-
-  /** Compatibility for internal validation probes; state belongs to the endpoint. */
-  protected ensureConfiguredStaticChainIdValidated(provider: JsonRpcProvider): Promise<bigint> {
-    return this.validatedRpcEndpoint(provider).validate();
   }
 
   /**
