@@ -92,6 +92,23 @@ describe('the consents the buyer wallet signs', () => {
     expect((await consentsView(chain, dir)).map((c) => [c.accountId, c.state])).toEqual([[String(other.accountId), 'waiting'], [String(accountId), 'stale']]);
   });
 
+  it("read one not sent as stale once its expiry comes, its nonce still the account's, and by its nonce when the chain's time cannot be read", async () => {
+    const { accountId } = await mock.createPublishingConvictionAccount(120_000n * TRAC);
+    await chain.setServiceSpending(accountId, true);
+    const limits = await limitsIn(30, 50n);
+    await buyerConsent(buyer, accountId, limits);
+    expect((await consentsView(chain, dir))[0]?.state).toBe('waiting');
+    const times = await chain.getEpochTimes();
+    const clock = vi.spyOn(chain, 'getEpochTimes').mockResolvedValue({ ...times, now: limits.expiresAt - 1 });
+    expect((await consentsView(chain, dir))[0]?.state).toBe('waiting');
+    // At its expiry the contract refuses it: the owner can no longer send it.
+    clock.mockResolvedValue({ ...times, now: limits.expiresAt });
+    expect((await consentsView(chain, dir))[0]?.state).toBe('stale');
+    expect(await chain.grantNonce(accountId)).toBe(0n);
+    clock.mockRejectedValue(new Error('no block'));
+    expect((await consentsView(chain, dir))[0]?.state).toBe('waiting');
+  });
+
   it('tell which of two signed at one nonce the grant was added with, whatever limits its owner set since', async () => {
     const { accountId } = await mock.createPublishingConvictionAccount(120_000n * TRAC);
     await chain.setServiceSpending(accountId, true);

@@ -4,13 +4,15 @@
  * The consents the buyer wallet signs to a grant on an account another owner
  * holds (OT-RFC-27), kept in `consents.json` beside the plan, the latest one
  * per account, so the account read can say what became of each:
- *   - **waiting** while the account's grant nonce is still the consent's, for
- *     the owner to send it;
+ *   - **waiting** while the account's grant nonce is still the consent's and
+ *     its expiry is ahead, for the owner to send it;
  *   - **added** once the account's grant to the buyer wallet consumed the
  *     consent's nonce with the consent's terms;
- *   - **stale** once the account's grant nonce moved past it without that: the
- *     owner can no longer send it, and a new consent is needed. Another
- *     consent signed at the same nonce, landed in its place, is one way.
+ *   - **stale** once the account's grant nonce moved past it without that, or
+ *     its expiry came unsent, which the contract refuses: the owner can no
+ *     longer send it, and a new consent is needed. Another consent signed at
+ *     the same nonce, landed in its place, is one way. When the chain's time
+ *     cannot be read, a consent not sent is read by its nonce alone.
  * Which consent a grant was added with, the digest its `BuyerAdded` carries
  * tells, not its limits now, which its owner may have changed since. When the
  * chain cannot tell within the account read's wait, the nonce alone decides.
@@ -91,11 +93,14 @@ async function addedWith(chain: MarketplaceChainAdapter, consent: Consent, waitM
 /** The consents kept, newest first, each with what became of it on chain, waiting `waitMs` at most to tell which landed. */
 export async function consentsView(chain: MarketplaceChainAdapter, dir: string, waitMs = ACCOUNT_LIST_WAIT_MS): Promise<ConsentSigned[]> {
   const kept = Object.values(await readKept(dir)).sort((a, b) => b.at - a.at);
+  if (kept.length === 0) return [];
+  const now = await chain.getEpochTimes().then((t) => t.now, () => undefined);
   return Promise.all(kept.map(async ({ at, consent }): Promise<ConsentSigned> => {
     const accountId = BigInt(consent.terms.accountId);
     const nonce = BigInt(consent.terms.nonce);
     const [grant, next] = await Promise.all([chain.getGrant(accountId, consent.terms.buyer), chain.grantNonce(accountId)]);
-    let state: ConsentSigned['state'] = next === nonce ? 'waiting' : 'stale';
+    const expired = now !== undefined && consent.terms.expiresAt <= now;
+    let state: ConsentSigned['state'] = next === nonce && !expired ? 'waiting' : 'stale';
     if (grant?.nonce === nonce) {
       const digest = await addedWith(chain, consent, waitMs);
       state = digest === null || digest.toLowerCase() === consent.digest.toLowerCase() ? 'added' : 'stale';
