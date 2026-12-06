@@ -11,7 +11,7 @@
  *     selling. The node reads the block when it starts, so it serves the service, and publishes its offer, only once it
  *     restarts: until then the service is answered as waiting for that (`waitsForRestart`).
  */
-import { connectorOf, type ConnectorSettings } from './connector.js';
+import { connectorOf, isSendableKey, type ConnectorSettings } from './connector.js';
 import type { MarketplaceConfig, SellerServiceConfig } from './config.js';
 import { serviceIdOf } from './offers.js';
 import { PlanError } from './plan.js';
@@ -84,8 +84,9 @@ export function parseServiceSetup(raw: unknown): ServiceSetup {
   if (typeof c.pricePerUnit !== 'string') throw new PlanError('setup.config.pricePerUnit must be a decimal string of wei per token');
   if (b.kind !== 'openai' && b.kind !== 'llamacpp') throw new PlanError('setup.config.backend.kind must be openai or llamacpp');
   if (typeof b.baseUrl !== 'string' || typeof b.model !== 'string') throw new PlanError('setup.config.backend must name its base URL and its model');
-  if (raw.backendKey !== undefined && (typeof raw.backendKey !== 'string' || raw.backendKey.trim() === '' || raw.backendKey.length > MAX_KEY_CHARS)) {
-    throw new PlanError('setup.backendKey must be the backend\'s key');
+  // A key no header can carry is refused, and never quoted: an error sending it would quote it.
+  if (raw.backendKey !== undefined && (typeof raw.backendKey !== 'string' || !isSendableKey(raw.backendKey.trim()) || raw.backendKey.length > MAX_KEY_CHARS)) {
+    throw new PlanError("setup.backendKey must be the backend's key, in visible ASCII as a header carries it");
   }
   const config: ModelServiceConfig = {
     model: c.model,

@@ -358,6 +358,23 @@ describe('a backend key that no header can carry', () => {
     expect(read).not.toMatch(/synthetic\\n|key-0123/);
     delete process.env.TEST_SELLER_ACTIONS_KEY;
   });
+
+  it('from the key file, or given for one call, is never sent either', async () => {
+    const fetch = vi.fn(async (_url: string | URL, init?: RequestInit) => {
+      new Headers(init?.headers);
+      return new Response('{"data":[]}', { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetch);
+    const keyFile = join(dir, 'backend.key');
+    await writeFile(keyFile, 'synthetic\rkey-4567\n');
+    const fromFile = connectorOf({ kind: 'openai', baseUrl: 'https://gpu-1.example/v1', model: 'model', apiKeyFile: keyFile });
+    const seller = await sellerWith({ connector: fromFile });
+    expect(await checkBackendView(seller, A)).toMatchObject({ state: 'down', problem: "the backend's key file holds a key that cannot be sent as a header" });
+    expect(JSON.stringify(await sellerServicesView(seller))).not.toContain('key-4567');
+    const given = connectorOf({ kind: 'openai', baseUrl: 'https://gpu-1.example/v1', model: 'model' }, { apiKey: 'synthetic\u0000key-4567' });
+    await expect(given.complete({ messages: [{ role: 'user', content: 'synthetic question' }], maxTokens: 1 })).rejects.toMatchObject({ message: "the backend's key cannot be sent as a header" });
+    expect(fetch).not.toHaveBeenCalled();
+  });
 });
 
 describe('the offering states file', () => {

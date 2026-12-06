@@ -69,6 +69,10 @@ describe('the setups', () => {
     ]) {
       expect(() => parseServiceSetup(raw)).toThrow(PlanError);
     }
+    // A key no header can carry, refused without quoting it.
+    for (const backendKey of ['synthetic\nkey-0123', 'synthetic\u0000key-0123', 'synthetic key-0123', 'synth\u00e9tic-key-0123']) {
+      expect(() => parseServiceSetup({ ...setup(), backendKey })).toThrow(/^setup\.backendKey must be the backend's key, in visible ASCII as a header carries it$/);
+    }
   });
 
   it("take a test call's question, and an epoch after the running one to list from", () => {

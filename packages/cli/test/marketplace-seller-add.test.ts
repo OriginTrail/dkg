@@ -111,6 +111,23 @@ describe('adding a service', () => {
     expect(await api('POST', '/api/marketplace/seller/offerings', { setup: SETUP, fromEpoch: epoch + 1 })).toMatchObject({ status: 400, body: { error: expect.stringMatching(/listed twice/) } });
   });
 
+  it('refuses a pasted key that no header can carry, quoting it nowhere, and keeps none', async () => {
+    const fetch = vi.fn();
+    vi.stubGlobal('fetch', fetch);
+    const backendKey = 'synthetic\nkey-0123';
+    for (const [path, body] of [
+      ['/api/marketplace/seller/offerings/test', { setup: { ...SETUP, backendKey } }],
+      ['/api/marketplace/seller/offerings', { setup: { ...SETUP, backendKey }, fromEpoch: epoch + 1 }],
+    ] as const) {
+      const answer = await api('POST', path, body);
+      expect(answer).toMatchObject({ status: 400, body: { code: 'InvalidRequest' } });
+      expect(JSON.stringify(answer.body)).not.toContain('key-0123');
+    }
+    expect(fetch).not.toHaveBeenCalled();
+    await expect(stat(join(home, 'config.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(stat(join(home, 'marketplace'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
   it('refuses a caller without the node-admin token, an Edge node, an epoch not after the running one, a node without a chain, and other kinds', async () => {
     expect(await api('POST', '/api/marketplace/seller/offerings', { setup: SETUP, fromEpoch: epoch + 1 }, agentToken)).toMatchObject({ status: 403 });
     expect(await api('POST', '/api/marketplace/seller/offerings', { setup: SETUP, fromEpoch: epoch })).toMatchObject({ status: 400, body: { error: expect.stringMatching(/after the running one/) } });
