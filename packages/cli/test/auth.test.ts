@@ -204,13 +204,22 @@ describe('httpAuthGuard', () => {
   it("lets through only the marketplace gateway's exact routes, which check access keys themselves", async () => {
     expect((await fetch(`${baseUrl}/api/marketplace/v1/chat/completions`, { method: 'POST', body: '{}' })).status).toBe(200);
     expect((await fetch(`${baseUrl}/api/marketplace/v1/models`)).status).toBe(200);
+    expect((await fetch(`${baseUrl}/api/marketplace/v1/calls`)).status).toBe(200);
+    expect((await fetch(`${baseUrl}/api/marketplace/v1/calls/run`, { method: 'POST', body: '{}' })).status).toBe(200);
     for (const [path, method] of [
       ['/api/marketplace/v1/chat/completions', 'GET'],
       ['/api/marketplace/v1/models', 'POST'],
       ['/api/marketplace/v1/chat/completions/x', 'POST'],
+      ['/api/marketplace/v1/calls', 'POST'],
+      ['/api/marketplace/v1/calls/run', 'GET'],
+      ['/api/marketplace/v1/calls/run/x', 'POST'],
       ['/api/marketplace/v1/embeddings', 'POST'],
       ['/api/marketplace/plan', 'GET'],
       ['/api/marketplace/keys', 'GET'],
+      // The agents' routes take an agent's token or the node operator's, never none.
+      ['/api/marketplace/agent', 'GET'],
+      ['/api/marketplace/agent/purchases', 'POST'],
+      ['/api/marketplace/agent/chat', 'POST'],
     ]) {
       expect((await fetch(`${baseUrl}${path}`, { method })).status, `${method} ${path}`).toBe(401);
     }
@@ -218,7 +227,7 @@ describe('httpAuthGuard', () => {
 
   it('refuses a gateway access key on every other route', async () => {
     const key = { Authorization: `Bearer dkgmk_${'ab'.repeat(24)}` };
-    for (const path of ['/api/marketplace/plan', '/api/marketplace/keys', '/api/marketplace/subscriptions', '/api/pca', '/api/agents']) {
+    for (const path of ['/api/marketplace/plan', '/api/marketplace/keys', '/api/marketplace/subscriptions', '/api/marketplace/agent', '/api/pca', '/api/agents']) {
       expect((await fetch(`${baseUrl}${path}`, { headers: key })).status, path).toBe(401);
     }
   });

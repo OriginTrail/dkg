@@ -6,6 +6,7 @@
 // use, an owner's actions on an account the node owns, the gateway's access
 // keys, and the reconciliation of what it holds against what landed; and the
 // seller's, under /seller: Operate, landing now, and the next epoch's prices.
+// The routes for the node's agents, under /agent, are marketplace-agent.ts's.
 // `packages/marketplace` builds each answer; this module reads the request and
 // maps refusals.
 //
@@ -61,6 +62,7 @@ import { isHubBindingNotFoundError, type BuyerLimits } from '@origintrail-offici
 import { canAdministerNode } from '../../auth.js';
 import { jsonResponse, readBody, respondIfChainRpcTransportError, sanitizeRpcMessage, SMALL_BODY_BYTES } from '../http-utils.js';
 import type { RequestContext } from './context.js';
+import { handleMarketplaceAgentRoutes, isMarketplaceAgentRoute } from './marketplace-agent.js';
 import { handleMarketplaceGatewayRoutes } from './marketplace-gateway.js';
 import { isMarketplaceGatewayRoute } from './marketplace-gateway-paths.js';
 import { handleMarketplaceSellerActions } from './marketplace-seller-actions.js';
@@ -321,6 +323,8 @@ export async function handleMarketplaceRoutes(ctx: RequestContext): Promise<void
       ? 'Selling is off on this node: it needs marketplace.seller.enabled and a chain with the marketplace contracts'
       : 'The marketplace is off on this node: it needs marketplace.enabled and a chain with the marketplace contracts');
   }
+  // The agents' routes check their own callers and hold each request to what the operator set (marketplace-agent.ts).
+  if (isMarketplaceAgentRoute(req.method, path)) return handleMarketplaceAgentRoutes(ctx, buyer!);
   const method = req.method ?? 'GET';
   if (method !== 'GET' && !canAdministerNode(ctx.actor.authentication)) {
     return refuse(res, 'NodeAdminRequired', 'A node-admin token is required to fund, sign, act as an account owner, manage access keys, land or set prices');
