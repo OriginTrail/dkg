@@ -315,6 +315,7 @@ export default defineConfig({
           'test/async-promote-worker.test.ts',
           'test/async-share-evidence-worker.test.ts',
           'test/share-reconciliation-route.test.ts',
+          'test/share-inventory-route.test.ts',
           // #2315 — privacy-bounded diagnostics and hostile logger isolation.
           'test/async-promote-worker-diagnostics.test.ts',
           'test/async-promote-error-classification.test.ts',

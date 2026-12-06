@@ -29,6 +29,7 @@ import type {
   SwmAuthorInventoryErrorFactoryV1,
 } from './swm-author-inventory-contracts.js';
 import { SwmAuthorInventoryPersistenceV1 } from './swm-author-inventory-persistence.js';
+import { summarizeSwmAuthorInventoriesV1, type SwmAuthorInventorySummaryV1 } from './swm-inventory-summary-v1.js';
 
 function scopeDigestOf(snapshot: LocalSwmInventorySnapshot): Digest32V1 {
   return computeSwmAuthorInventoryScopeDigestV1(deriveSwmAuthorInventoryScopeFromHeadV1(snapshot.head.payload));
@@ -92,6 +93,12 @@ export class CandidateSwmAuthorInventoryV1 {
       for (const scope of this.paged.scopes()) scopes.set(computeSwmAuthorInventoryScopeDigestV1(scope), scope);
       return Object.freeze([...scopes.values()]);
     });
+  }
+
+  /** Sizes from the signed heads alone, in one read transaction. */
+  listSwmAuthorInventorySummariesV1(): readonly SwmAuthorInventorySummaryV1[] {
+    this.host.assertOpen();
+    return this.host.read(() => summarizeSwmAuthorInventoriesV1(this.host, this.flat.listHeads()));
   }
 
   readSwmAuthorInventoryHeadDigestV1(
