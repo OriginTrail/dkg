@@ -405,6 +405,7 @@ const blockedRfc64Modules = [
   'catalog-replay-peer-lane-v1.js',
   'catalog-replay-transport-v1.js',
   'catalog-replay-snapshot-runtime-v1.js',
+  'catalog-replay-provider-contract-v1.js',
   'catalog-operational-applied-heads-v1.js',
   'catalog-operational-reads-v1.js',
   'catalog-completion-evidence-v1.js',

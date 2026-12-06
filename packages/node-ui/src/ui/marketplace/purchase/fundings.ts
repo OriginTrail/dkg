@@ -45,10 +45,12 @@ const REFUSED_BEFORE_SENDING = new Set(['MarketplaceOff', 'QueryInferencePaused'
 /**
  * Whether a funding that failed may have landed all the same: no answer, a
  * success whose answer cannot be read, or a failure the node does not explain.
- * A refusal (a 4xx, or one of the 5xx above) comes before anything is sent.
+ * A refusal (a 4xx, or one of the 5xx above) comes before anything is sent, as
+ * does one these pages made before sending it.
  */
 function mayHaveLanded(e: unknown): boolean {
   if (!isMarketplaceError(e)) return true;
+  if (e.unsent) return false;
   if (e.status === 0 || e.code === 'UnreadableAnswer') return true;
   return e.status >= 500 && !REFUSED_BEFORE_SENDING.has(e.code);
 }
@@ -93,7 +95,7 @@ async function savePlan(id: number, confirming: Confirming, funded: Funded | nul
   const gen = generation;
   put(id, { kind: 'plan', confirming, funded, save: 'saving', err: null });
   try {
-    await savePlanFor(id, confirming.plan);
+    await savePlanFor(id, confirming.plan, confirming.fromEpoch, confirming.kind === 'plan' ? confirming.addNow : undefined);
   } catch (e) {
     if (gen === generation) put(id, { kind: 'plan', confirming, funded, save: 'failed', err: e });
     return;

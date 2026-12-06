@@ -3,7 +3,7 @@ import {
   canonicalizeSwmAuthorInventoryRowsBytesV1,
   compareSwmAuthorInventoryRowsV1,
   snapshotSwmAuthorInventoryRowV1,
-  snapshotSwmAuthorInventoryRowsV1,
+  snapshotLocalSwmInventoryRows,
   type SwmAuthorInventoryRowV1,
 } from '@origintrail-official/dkg-core';
 
@@ -85,7 +85,7 @@ function canonicalRows(
   rows: readonly SwmAuthorInventoryRowV1[],
 ): readonly SwmAuthorInventoryRowV1[] {
   const ordered = [...rows].sort(compareSwmAuthorInventoryRowsV1);
-  return snapshotSwmAuthorInventoryRowsV1(ordered);
+  return snapshotLocalSwmInventoryRows(ordered);
 }
 
 function rowsEqual(

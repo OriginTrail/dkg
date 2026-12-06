@@ -162,6 +162,10 @@ export function registerMarketplaceCommand(program: Command): void {
 
   cmd.command('catalog').description("This epoch's services, with their sellers' offers and prices").action(() => call('GET', '/catalog'));
   cmd
+    .command('agents')
+    .description("What the node's agents may do: buy within the cap and what they spent, and the key their calls are charged to")
+    .action(() => call('GET', '/agent'));
+  cmd
     .command('service <serviceId>')
     .description('One service, with a row per seller')
     .action((serviceId: string) => call('GET', `/services/${id(serviceId)}`));

@@ -42,6 +42,7 @@ import {
   type CatchupPlaneNotAttempted,
   type CatchupRunRequest,
 } from './catchup-runner.js';
+import { CatchupDurableRequests } from './catchup-durable-lane.js';
 
 type InvokeResultMessage = {
   type: 'invoke-result';
@@ -276,6 +277,7 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
   // made the two drivers disagree on the semantics of a field they both return.
   const deniedPeers = new Set<string>();
   let noProtocolPeers = 0;
+  const durableRequests = new CatchupDurableRequests();
 
   const cleanPlaneCompletions: NonNullable<CatchupJobResult['cleanPlaneCompletions']> = {
     durable: {
@@ -478,12 +480,7 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
         source,
       )
         .catch(() => createFailedPeerDurableSyncResult())
-        .then((rawDurable) => (isCatchupPlaneNotAttempted(rawDurable)
-          ? rawDurable
-          : {
-            ...rawDurable,
-            verifiedPrivateOnlyResponses: rawDurable.verifiedPrivateOnlyResponses ?? 0,
-          }));
+        .then((answer) => durableRequests.record(answer));
     const syncSharedMemory = (
       { priority, source }: CatchupPlaneContext,
     ): Promise<CatchupSharedMemoryPlane | NotAttemptedPlane> => {
@@ -937,6 +934,8 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
     deniedPeers: deniedPeers.size,
     cleanPlaneCompletions,
     diagnostics,
+    // Asked after the walk: the graph's RFC-64 authority can arrive while it runs.
+    ...await durableRequests.report(() => invoke('catalogOwnsDurablePlane', request.contextGraphId)),
   };
 }
 
