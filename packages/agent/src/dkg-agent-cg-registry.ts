@@ -1615,7 +1615,7 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
     }
 
     try {
-      if (localGraphSpeaksForSlot(this, cgId) && await this.isPrivateContextGraph(cgId)) return true;
+      if (localGraphSpeaksForSlot(this.subscribedContextGraphs.get(cgId), cgId) && await this.isPrivateContextGraph(cgId)) return true;
     } catch {
       // A failed local projection is not authoritative; continue to chain.
     }
@@ -1765,7 +1765,12 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
     }
 
     // Keyed by slot id, which an all-digit name can equal: see contextGraphPolicyCacheKeyOf.
-    const cacheKey = await contextGraphPolicyCacheKeyOf(this, contextGraphId, resolveOnChainId, signal);
+    const cacheKey = await contextGraphPolicyCacheKeyOf(contextGraphId, {
+      subscriptionOf: (id) => this.subscribedContextGraphs.get(id),
+      hasLocalBindingTarget: (id) => this.resolveContextGraphNameHashBindingTarget(id) !== null,
+      localGraphExists: (id) => this.contextGraphExists(id, { signal }),
+      resolveOnChainId,
+    });
     let accessPolicy = cacheKey === undefined ? undefined : this.onChainAccessPolicyCache.get(cacheKey);
     // Codex review on #872 — `publishPolicy` is mutable on-chain
     // (`PublishPolicyUpdated`) but the cache is only seeded by
