@@ -31,6 +31,8 @@ export const RFC64_UNIT_TESTS = [
   "test/rfc64-swm-author-inventory-stored-rows.test.ts",
   "test/rfc64-owed-share-inventory-store-v1.test.ts",
   "test/rfc64-swm-author-inventory-producer-v1.test.ts",
+  // The 8 MiB and 64 MiB size-limit cases, split out so the shard plan can weigh them.
+  "test/rfc64-swm-author-inventory-capacity-v1.test.ts",
   "test/rfc64-swm-catalog-durable-asset-resolver-v1.test.ts",
   "test/rfc64-swm-inventory-catalog-reconciler-v1.test.ts",
   "test/rfc64-swm-inventory-settlement-outlook-v1.test.ts",

@@ -1,6 +1,8 @@
 // @vitest-environment happy-dom
+import './helpers/on-fixture-node.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { fixtureFetch, fixtureWorld } from '../src/ui/marketplace/api/fixtures.js';
+import { fixtureWorld } from '../src/ui/marketplace/api/fixtures.js';
+import { fixtureFetch } from '../src/ui/marketplace/api/fixture-node.js';
 import { forgetTopUpAttempts, topUpAttempts } from '../src/ui/marketplace/purchase/topUpAttempts.js';
 
 /** The fixture node, with each top-up's answer held until `answer()`. */

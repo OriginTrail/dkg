@@ -1075,6 +1075,11 @@ export class DkgClient {
     return this.request('GET', '/api/status');
   }
 
+  /** A marketplace route for the node's agents, `/api/marketplace/agent{route}`; a refusal is a `DkgHttpError` with its body. */
+  async marketplaceAgent<T = unknown>(method: 'GET' | 'POST', route: string, body?: unknown): Promise<T> {
+    return this.request<T>(method, `/api/marketplace/agent${route}`, body);
+  }
+
   /**
    * Per-peer diagnostic snapshot. Wraps `GET /api/peer-info?peerId=...`
    * which surfaces the full {@link PeerInfo} structure (open connections
