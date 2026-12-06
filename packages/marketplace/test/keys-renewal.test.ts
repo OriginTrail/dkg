@@ -3,14 +3,15 @@
  * Access keys made for an agent, and keys whose budget renews with the plan:
  * what each is for is kept apart from the ledger's journal, read back after a
  * restart, and changed by itself; a renewing key's budget holds for each
- * epoch, against what its calls of that epoch cost, while another key's holds
- * for its lifetime; and a key whose settings cannot be kept is revoked.
+ * epoch, against what its calls of that epoch cost and hold, while another
+ * key's holds for its lifetime; and a key whose settings cannot be kept is
+ * revoked.
  */
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AccessKeys, BUYER_LEDGER_FILE, KEY_SETTINGS_FILE, KeySettings, type KeptReceipt } from '../src/index.js';
+import { AccessKeys, BUYER_LEDGER_FILE, KEY_SETTINGS_FILE, KeySettings, type KeptReceipt, type OpenReceipt } from '../src/index.js';
 
 const SUBSCRIPTION = `0x${'0a'.repeat(32)}`;
 const AGENT = { id: 'hermes', name: 'Hermes' };
@@ -27,6 +28,15 @@ const accepted = (keyId: string, value: bigint, epoch: number): KeptReceipt => {
     request: { subscriptionId: SUBSCRIPTION, serviceId: SUBSCRIPTION, seller: '1', nonce, pricePerUnit: '1', maxUnits: '1000', maxValueWei: '1000', issuedAt: 1, expiry: 2 },
     signature: '0x', receipt: { requestDigest: SUBSCRIPTION, resultCommitment: SUBSCRIPTION, units: String(value), valueWei: String(value), completedAt: 2 },
     receiptSignature: '0x', state: 'held',
+  };
+};
+/** A call of `epoch` its seller never answered, as the gateway records it: its key reserves `most` until it is known whether it landed. */
+const unanswered = (keyId: string, most: bigint, epoch: number): OpenReceipt => {
+  const nonce = String(calls++);
+  return {
+    callId: `0x${nonce.padStart(64, '0')}`, epoch, subscriptionId: SUBSCRIPTION, budgetIndex: 0, seller: '1', keyId,
+    request: { subscriptionId: SUBSCRIPTION, serviceId: SUBSCRIPTION, seller: '1', nonce, pricePerUnit: '1', maxUnits: String(most), maxValueWei: String(most), issuedAt: 1, expiry: 2 },
+    signature: '0x', state: 'open', problem: 'unanswered',
   };
 };
 const ledgerTypes = async () => (await readFile(join(dir, BUYER_LEDGER_FILE), 'utf8')).trim().split('\n').map((l) => JSON.parse(l).type);
@@ -78,6 +88,26 @@ describe('a key made for an agent, renewing with the plan', () => {
     // Without an epoch, a key shows what all its calls cost, and its budget holds as a lifetime's.
     expect(await shown()).toEqual({ [renewing.keyId]: '70', [lifetime.keyId]: '70' });
     expect(await keys.reserve(renewing.keyId, 31n)).toBe(false);
+  });
+
+  it("leaves out of an epoch's budget what its calls of earlier epochs whose cost is not known still reserve, where a lifetime key counts it", async () => {
+    const keys = new AccessKeys(dir);
+    const renewing = (await keys.make(scopes(100n, { renewsWithPlan: true }), 1)).key;
+    const lifetime = (await keys.make(scopes(100n), 1)).key;
+    for (const k of [renewing, lifetime]) {
+      // A call of epoch 3 its seller never answered reserves its most, all of the budget, until it is known whether it landed.
+      expect(await keys.reserve(k.keyId, 100n, 3)).toBe(true);
+      await keys.ledger.recordSent(unanswered(k.keyId, 100n, 3));
+      expect(await keys.reserve(k.keyId, 1n, 3)).toBe(false);
+    }
+    // Epoch 4: the renewing key has all its budget for the epoch's calls; the lifetime key still counts the call.
+    expect(await keys.reserve(renewing.keyId, 100n, 4)).toBe(true);
+    expect(await keys.reserve(renewing.keyId, 1n, 4)).toBe(false);
+    expect(await keys.reserve(lifetime.keyId, 1n, 4)).toBe(false);
+    // Each shows what is reserved: for epoch 4, the renewing key its reservation of epoch 4 alone; without an epoch, all.
+    const reserved = async (epoch?: number) => Object.fromEntries((await keys.list(epoch)).map((k) => [k.keyId, k.reserved]));
+    expect(await reserved(4)).toEqual({ [renewing.keyId]: '100', [lifetime.keyId]: '100' });
+    expect(await reserved()).toEqual({ [renewing.keyId]: '200', [lifetime.keyId]: '100' });
   });
 
   it('changes whether it renews by itself, and finds no key it does not hold', async () => {

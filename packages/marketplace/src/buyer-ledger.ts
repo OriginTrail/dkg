@@ -191,14 +191,16 @@ export class BuyerLedger {
    * Reserve `value` of the key's budget for a call about to be sent: false,
    * reserving nothing, when what its calls cost, what is reserved and `value`
    * would pass its budget. With `epoch`, what its calls cost is what those of
-   * that epoch did (`spentIn`): a budget that renews each epoch.
+   * that epoch did (`spentIn`), and what is reserved is what is reserved for
+   * that epoch (`reservedIn`): a budget that renews each epoch.
    */
   async reserve(keyId: string, value: bigint, epoch?: number): Promise<boolean> {
     await this.load();
     const held = this.keys.get(keyId);
     if (!held) return false;
     const spent = epoch === undefined ? BigInt(held.key.spent) : this.spentIn(keyId, epoch);
-    if (spent + this.reservedOf(keyId) + value > BigInt(held.key.budget)) return false;
+    const reserved = epoch === undefined ? this.reservedOf(keyId) : this.reservedIn(keyId, epoch);
+    if (spent + reserved + value > BigInt(held.key.budget)) return false;
     this.hold(keyId, value);
     return true;
   }
@@ -206,6 +208,17 @@ export class BuyerLedger {
   /** What a key's calls of `epoch` cost, accepted with their receipts, while the epoch is not made final. */
   spentIn(keyId: string, epoch: number): bigint {
     return this.calls.callsOf(epoch).filter((r): r is KeptReceipt => r.keyId === keyId && isKept(r)).reduce((v, r) => v + BigInt(r.receipt.valueWei), 0n);
+  }
+
+  /**
+   * What is reserved of a key's budget for `epoch`: all it reserves, less what its calls of earlier epochs whose cost
+   * is not known still hold. Those belong to their own epochs, and are given back once each is known to have landed
+   * or not.
+   */
+  reservedIn(keyId: string, epoch: number): bigint {
+    const earlier = this.calls.keyHeldBefore(epoch).filter((r) => r.keyId === keyId).reduce((v, r) => v + exposureOf(r), 0n);
+    const all = this.reservedOf(keyId);
+    return all > earlier ? all - earlier : 0n;
   }
 
   /** Reserve `value` whatever the key has left: a call whose cost is not known yet. */

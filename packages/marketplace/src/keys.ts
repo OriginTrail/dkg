@@ -140,7 +140,7 @@ export class AccessKeys {
     return key ? this.shown(key) : null;
   }
 
-  /** The keys; a key whose budget renews with the plan shows what its calls of `epoch` cost, when it is given. */
+  /** The keys; a key whose budget renews with the plan shows what its calls of `epoch` cost and hold, when it is given. */
   async list(epoch?: number): Promise<AccessKey[]> {
     await this.settings.load();
     return (await this.ledger.keyList()).map((k) => this.shown(k, epoch));
@@ -190,7 +190,8 @@ export class AccessKeys {
    * Reserve `value` of the key's budget for a call of `epoch` about to be sent:
    * false, reserving nothing, when what its calls cost, what is reserved and
    * `value` would pass its budget. A key whose budget renews with the plan
-   * counts what its calls of `epoch` cost; another, what all of them did.
+   * counts what its calls of `epoch` cost and what is reserved for that epoch;
+   * another, what all of them did and hold.
    */
   async reserve(keyId: string, value: bigint, epoch?: number): Promise<boolean> {
     const renews = (await this.settings.load()).get(keyId)?.renewsWithPlan === true;
@@ -214,15 +215,16 @@ export class AccessKeys {
   /**
    * A key as the node API shows it, from the ledger's copy, with what its calls not yet settled hold now, and what it
    * is for, as the settings read so far say. A key whose budget renews with the plan shows what its calls of `epoch`
-   * cost, when it is given.
+   * cost and what is reserved for that epoch, when it is given.
    */
   private shown(key: KeptKey, epoch?: number): AccessKey {
     const setting = this.settings.read().get(key.keyId);
     const renews = setting?.renewsWithPlan === true;
+    const period = renews ? epoch : undefined;
     return {
       ...key,
-      ...(renews && epoch !== undefined ? { spent: this.ledger.spentIn(key.keyId, epoch).toString() } : {}),
-      reserved: this.reservedOf(key.keyId).toString(),
+      ...(period !== undefined ? { spent: this.ledger.spentIn(key.keyId, period).toString() } : {}),
+      reserved: (period !== undefined ? this.ledger.reservedIn(key.keyId, period) : this.reservedOf(key.keyId)).toString(),
       agent: setting?.agent ?? null,
       renewsWithPlan: renews,
     };
