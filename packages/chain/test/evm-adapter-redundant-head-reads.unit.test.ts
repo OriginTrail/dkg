@@ -49,7 +49,6 @@ function makeAdapter(providers: unknown[], overrides: Partial<EVMAdapterConfig> 
   const a: any = new EVMChainAdapter(minimalConfig(overrides));
   a.initialized = true;
   a.init = async () => { a.initialized = true; };
-  a.ensureConfiguredStaticChainIdValidated = async () => 31337n;
   a.providers = providers;
   a.rpcUrls = providers.map((_, index) => `https://endpoint-${index}.example`);
   return a;
@@ -158,7 +157,6 @@ describe('resolveContractDeployBlockNumber: the immutable deploy block needs no 
     const a = makeAdapter([primary]);
     await a.resolveContractDeployBlockNumber(CONTRACT, 'unit', 'Contract');
     a.invalidatePublishPreflightCache();
-    a.ensureConfiguredStaticChainIdValidated = async () => 31337n;
 
     expect(await a.resolveContractDeployBlockNumber(CONTRACT, 'unit', 'Contract')).toBe(DEPLOY_BLOCK);
     expect(primary.getBlockNumber.calls).toHaveLength(2);
@@ -433,7 +431,6 @@ describe('getFinalizedBlockTimestamp reuses the finality check\'s hash-bound hea
     const a = makeAdapter([p]);
     await a.isReceiptBlockFinalAndCanonical(RECEIPT);
     a.invalidatePublishPreflightCache();
-    a.ensureConfiguredStaticChainIdValidated = async () => 31337n;
 
     await a.getFinalizedBlockTimestamp(123, BLOCK_HASH);
     expect(p.getBlock.calls).toHaveLength(2);

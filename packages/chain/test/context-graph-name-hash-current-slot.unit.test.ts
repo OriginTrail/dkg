@@ -1,3 +1,4 @@
+import { ValidatedRpcEndpoint } from '../src/validated-rpc-endpoint.js';
 import { ethers } from 'ethers';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -479,7 +480,7 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
     const second = { id: 'second' };
     adapter.providers = [first, second];
     adapter.rpcUrls = ['http://first.invalid', 'http://second.invalid'];
-    adapter.ensureConfiguredStaticChainIdValidated = vi.fn(async () => 31337n);
+    adapter.validatedRpcEndpoint = vi.fn((provider) => new ValidatedRpcEndpoint(provider, 'https://fixture.invalid'));
     adapter.contracts = {
       contextGraphStorage: {
         getAddress: vi.fn(async () => '0x00000000000000000000000000000000000000c6'),
@@ -577,7 +578,7 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
     const current = { id: 'current' };
     adapter.providers = [lagging, current];
     adapter.rpcUrls = ['http://lagging.invalid', 'http://current.invalid'];
-    adapter.ensureConfiguredStaticChainIdValidated = vi.fn(async () => 31337n);
+    adapter.validatedRpcEndpoint = vi.fn((provider) => new ValidatedRpcEndpoint(provider, 'https://fixture.invalid'));
     adapter.contracts = {
       contextGraphStorage: {
         getAddress: vi.fn(async () => '0x00000000000000000000000000000000000000c6'),
@@ -606,8 +607,8 @@ describe('current-slot Context Graph name-hash reverse resolution', () => {
     );
     expect(getLatestContextGraphId).toHaveBeenCalledTimes(2);
     expect(getNameHash).toHaveBeenCalledWith(current, 2n);
-    expect(adapter.ensureConfiguredStaticChainIdValidated).toHaveBeenCalledWith(lagging);
-    expect(adapter.ensureConfiguredStaticChainIdValidated).toHaveBeenCalledWith(current);
+    expect(adapter.validatedRpcEndpoint).toHaveBeenCalledWith(lagging);
+    expect(adapter.validatedRpcEndpoint).toHaveBeenCalledWith(current);
   });
 
   it('never exceeds four concurrent getNameHash reads and still scans the full range', async () => {
