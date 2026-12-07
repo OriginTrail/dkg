@@ -215,12 +215,12 @@
             "deployed": true
         },
         "PublishingConviction": {
-            "evmAddress": "0xCC6DeAb8919d927b8682F35F0e4cdC39c33c3329",
-            "version": "10.0.7",
-            "gitBranch": "HEAD",
-            "gitCommitHash": "ba0f0061868b9138cec3efea4019ee136a3b25d1",
-            "deploymentBlock": 46983812,
-            "deploymentTimestamp": 1782934064247,
+            "evmAddress": "0x9A2501D902789f04Ad69d435E667D22A1Ec838F1",
+            "version": "10.0.8",
+            "gitBranch": "unknown",
+            "gitCommitHash": "unknown",
+            "deploymentBlock": 47105854,
+            "deploymentTimestamp": 1783557375000,
             "deployed": true
         },
         "DKGPublishingConvictionNFT": {
