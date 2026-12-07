@@ -7,8 +7,9 @@ import type { RequestContext } from '../src/daemon/routes/context.js';
 import { shareInventoryPath } from '../src/share-job-client-paths.js';
 import { requestAuthentication } from './_helpers/request-authentication.js';
 
-const caller = '0x2222222222222222222222222222222222222222';
-const other = '0x3333333333333333333333333333333333333333';
+// Both addresses hold hex letters, so a change of letter case changes them.
+const caller = '0xab12cd34ef56ab12cd34ef56ab12cd34ef56ab12';
+const other = '0xcd34ef56ab12cd34ef56ab12cd34ef56ab12cd34';
 const graph = 'private-cg';
 const MiB = 1024 * 1024;
 const view = {
@@ -44,6 +45,13 @@ function signed(agentAddress: string, nodeOperator = false): AllowedHttpAuthenti
     principal: { kind: 'agent', agentAddress, nodeOperator } };
 }
 
+/** The address with its hex letters in upper case, which differs from the fixture. */
+function upper(address: string): string {
+  const shouted = `0x${address.slice(2).toUpperCase()}`;
+  expect(shouted).not.toBe(address);
+  return shouted;
+}
+
 afterEach(() => vi.unstubAllGlobals());
 
 describe('share inventory size HTTP and SDK', () => {
@@ -56,11 +64,21 @@ describe('share inventory size HTTP and SDK', () => {
     expect(h.authority).toHaveBeenCalledWith(graph, expect.objectContaining({ callerAgentAddress: caller }));
   });
 
-  it('accepts the agent\'s own address in any letter case', async () => {
-    const h = fixture(`contextGraphId=${graph}&authorAddress=${caller.toUpperCase().replace('0X', '0x')}&subGraphName=lane-a`);
+  it('accepts the agent\'s own address in any letter case and reads it in lower case', async () => {
+    const h = fixture(`contextGraphId=${graph}&authorAddress=${upper(caller)}&subGraphName=lane-a`);
     await handleKnowledgeAssetsRoutes(h.ctx);
     expect(h.res.statusCode).toBe(200);
-    expect(h.readShareInventory).toHaveBeenCalledWith({ contextGraphId: graph, authorAddress: caller, subGraphName: 'lane-a' });
+    expect(h.readShareInventory)
+      .toHaveBeenCalledExactlyOnceWith({ contextGraphId: graph, authorAddress: caller, subGraphName: 'lane-a' });
+
+    // A key whose address arrives in upper case reads its own inventories, named or not.
+    for (const query of [`contextGraphId=${graph}`, `contextGraphId=${graph}&authorAddress=${caller}`]) {
+      const own = fixture(query);
+      own.ctx.authentication = signed(upper(caller));
+      await handleKnowledgeAssetsRoutes(own.ctx);
+      expect(own.res.statusCode).toBe(200);
+      expect(own.readShareInventory).toHaveBeenCalledExactlyOnceWith({ contextGraphId: graph, authorAddress: caller });
+    }
   });
 
   it.each(['disabled', 'public'] as const)('rejects anonymous %s access even with a claimed agent address', async mode => {
@@ -72,12 +90,14 @@ describe('share inventory size HTTP and SDK', () => {
     expect(h.readShareInventory).not.toHaveBeenCalled();
   });
 
-  it('rejects an agent asking for another author before any read', async () => {
-    const h = fixture(`contextGraphId=${graph}&authorAddress=${other}`);
-    await handleKnowledgeAssetsRoutes(h.ctx);
-    expect(h.res.statusCode).toBe(403);
-    expect(h.authority).not.toHaveBeenCalled();
-    expect(h.readShareInventory).not.toHaveBeenCalled();
+  it('rejects an agent asking for another author, in any letter case, before any read', async () => {
+    for (const author of [other, upper(other)]) {
+      const h = fixture(`contextGraphId=${graph}&authorAddress=${author}`);
+      await handleKnowledgeAssetsRoutes(h.ctx);
+      expect(h.res.statusCode).toBe(403);
+      expect(h.authority).not.toHaveBeenCalled();
+      expect(h.readShareInventory).not.toHaveBeenCalled();
+    }
   });
 
   it('lets the operator read every author, or one, without a chain lookup', async () => {
@@ -88,7 +108,7 @@ describe('share inventory size HTTP and SDK', () => {
     expect(all.readShareInventory).toHaveBeenCalledExactlyOnceWith({ contextGraphId: graph });
     expect(all.authority).not.toHaveBeenCalled();
 
-    const one = fixture(`contextGraphId=${graph}&authorAddress=${other.toUpperCase().replace('0X', '0x')}`);
+    const one = fixture(`contextGraphId=${graph}&authorAddress=${upper(other)}`);
     one.ctx.authentication = requestAuthentication({ kind: 'nodeOperator' });
     await handleKnowledgeAssetsRoutes(one.ctx);
     expect(one.res.statusCode).toBe(200);
