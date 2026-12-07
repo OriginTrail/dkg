@@ -7,8 +7,8 @@
  * recorded keeps its statement once its epoch ends; what each paid and from
  * where, what landed and counted, held and stayed unused; an epoch made final
  * read from what the ledger keeps, an ended epoch with no calls not read at
- * all, both kept once built; and the epochs the gateway still reconciles read
- * again each time.
+ * all, both kept once built; the epochs the gateway still reconciles read
+ * again each time; and what a top-up added, paid and value both.
  */
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -180,6 +180,38 @@ describe('the statements', () => {
     const { discountBps } = (await chain.getPublishingConvictionAccountInfo(accountId))!;
     expect(statement).toMatchObject({ source: { kind: 'account', accountId: String(accountId), discountBps }, paid: String(funded.cost), value: wei(10n).wei });
     expect(funded.cost).toBeLessThan(10n * TRAC);
+  });
+
+  it('give what a top-up added, paid and value both, and what stayed unused of the topped-up value once the epoch ends', async () => {
+    const { accountId } = await mock.createPublishingConvictionAccount(120_000n * TRAC);
+    await chain.setServiceSpending(accountId, true);
+    const { now, epoch } = await chain.getEpochTimes();
+    await chain.addBuyer({ accountId, buyer: SIGNER.address, maxCostPerEpoch: 1_000n * TRAC, expiresAt: now + 90 * DAY, nonce: await chain.grantNonce(accountId) }, '0x', '0x');
+    const { discountBps } = (await chain.getPublishingConvictionAccountInfo(accountId))!;
+    expect(discountBps).toBeGreaterThan(0);
+    const costOf = (trac: bigint) => (trac * TRAC * BigInt(10_000 - discountBps)) / 10_000n;
+    const paid = (value: bigint) => ({ paid: String(value), paidTrac: ethers.formatEther(value) });
+    // 10 TRAC from the account, at its discount.
+    const funded = await buyer.fund({ epoch, source: { kind: 'account', accountId }, services: [service(A, 10n)] });
+    expect(funded.cost).toBe(costOf(10n));
+    expect((await statementsView(buyer, gateway)).statements).toMatchObject([{ epoch, final: false, ...paid(costOf(10n)), value: wei(10n).wei, valueTrac: wei(10n).trac }]);
+
+    // A top-up of 5 TRAC, at the same discount: the statement gives both, in all.
+    const topped = await buyer.topUp(funded.subscriptionId, [service(A, 5n)]);
+    expect(topped.cost).toBe(costOf(5n));
+    live.set(epoch, [row(0, A, 7, [1, 1n], [2, 3n, [1]])]);
+    expect((await statementsView(buyer, gateway)).statements).toMatchObject([{
+      epoch, final: false, ...paid(costOf(10n) + costOf(5n)), value: wei(15n).wei, valueTrac: wei(15n).trac,
+      counted: wei(3n).wei, held: wei(1n).wei, unused: '0',
+    }]);
+
+    // Ended and made final: what no receipt counted of the 15 TRAC stayed unused.
+    mock.__advanceEpoch();
+    finals.set(epoch, [row(0, A, 7, [0, 0n], [3, 4n, [1, 2]])]);
+    expect((await statementsView(buyer, gateway)).statements).toMatchObject([{
+      epoch, final: true, ...paid(costOf(10n) + costOf(5n)), value: wei(15n).wei,
+      counted: wei(4n).wei, held: '0', unused: wei(11n).wei, unusedTrac: wei(11n).trac,
+    }]);
   });
 
   it('leave out a recorded funding of another wallet or one the chain does not show, and go back at most STATEMENTS_LIMIT epochs', async () => {
