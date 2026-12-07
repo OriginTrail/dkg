@@ -3,9 +3,10 @@
 /**
  * The node config's `marketplace` block (OT-RFC-27) as the running node applies it, and as the marketplace's settings
  * routes save it. The node reads the block only when it starts, so the first save keeps the block it started with:
- * what runs until it restarts. Saves take turns; the config is saved whole, through a file beside it that replaces it
- * once written, so a save that fails, partway or not, leaves it as it was. What the saved block changes is answered
- * beside what runs.
+ * what runs until it restarts. Saves take turns with each other and with every other save of the node config
+ * (`inConfigSaveTurn`), so none writes an older copy over a change another made. The config is saved whole, through a
+ * file beside it that replaces it once written, so a save that fails, partway or not, leaves it as it was. What the
+ * saved block changes is answered beside what runs.
  */
 import { mkdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import {
@@ -16,12 +17,11 @@ import {
   type ServiceEdit,
 } from '@origintrail-official/dkg-marketplace';
 import { DkgHomeFiles, type DkgConfig } from '../config.js';
+import { inConfigSaveTurn } from '../config-saves.js';
 import { writeFileAtomicWith } from './atomic-write.js';
 
 /** config => the block the node started with, kept at the first save of its block. */
 const started = new WeakMap<object, { marketplace: unknown }>();
-/** config => the save in progress, which the next one waits for. */
-const saving = new WeakMap<object, Promise<unknown>>();
 
 /** The file calls a save of the config makes: the node's own, unless a test gives others. */
 export interface ConfigFileIo {
@@ -34,7 +34,8 @@ export interface ConfigFileIo {
  * Save the whole config, as `saveConfig` writes it, to a file beside it that is renamed over it once written, so a
  * write that fails partway, on a full disk say, leaves the saved config whole; the file it wrote in part is removed.
  * A config that is a link stays one: the file it points to is the one replaced. The new file keeps the old one's
- * permissions.
+ * permissions. It takes no turn of its own: call it in one (`inConfigSaveTurn`), as `saveMarketplaceBlock` calls
+ * its save.
  */
 export async function saveConfigAtomically(config: DkgConfig, io: ConfigFileIo = { writeFile, rename, unlink }): Promise<void> {
   const files = new DkgHomeFiles();
@@ -60,11 +61,12 @@ export function marketplaceRestartNeeded(config: Pick<DkgConfig, 'marketplace'>)
 }
 
 /**
- * Save the block `change` makes of the block saved now, once the saves before it are done, and return it. A change
- * that throws saves nothing.
+ * Save the block `change` makes of the block saved now, in its turn among all saves of the config (`inConfigSaveTurn`),
+ * and return it. The change, its save and putting the block back when the save fails are one turn, so no other save
+ * keeps a block that was not saved. A change that throws saves nothing.
  */
 export async function saveMarketplaceBlock<T>(config: DkgConfig, change: (saved: unknown) => T, save = saveConfigAtomically): Promise<T> {
-  const run = async (): Promise<T> => {
+  return inConfigSaveTurn(async () => {
     const next = change(config.marketplace);
     if (!started.has(config)) started.set(config, { marketplace: structuredClone(config.marketplace) });
     const before = config.marketplace;
@@ -76,10 +78,7 @@ export async function saveMarketplaceBlock<T>(config: DkgConfig, change: (saved:
       throw err;
     }
     return next;
-  };
-  const turn = (saving.get(config) ?? Promise.resolve()).then(run);
-  saving.set(config, turn.catch(() => undefined));
-  return turn;
+  });
 }
 
 /**
