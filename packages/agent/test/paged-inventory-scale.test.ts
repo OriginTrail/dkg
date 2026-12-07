@@ -23,6 +23,7 @@ import {
 
 import { openInventoryV1, type Rfc64InventoryV1Foundation } from '../src/rfc64/inventory-v1/index.js';
 import { PagedInventoryIndex } from '../src/rfc64/inventory-v1/paged-inventory.js';
+import type { PagedSwmInventoryPlanV1 } from '../src/rfc64/inventory-v1/swm-author-inventory-contracts.js';
 import { resolveRfc64InventoryDatabasePathV1 } from '../src/rfc64/persistence-layout-v1.js';
 import { mergeRfc64SwmAuthorInventoryRowsV1 } from '../src/rfc64/swm-author-inventory-producer-v1.js';
 import { maintainLaneSwmInventoryV1 } from '../src/rfc64/swm-inventory-lane-writer-v1.js';
@@ -164,18 +165,20 @@ describe('share cost on a large registered private inventory', () => {
   it('moves a flat inventory at the 100,000-row limit to pages on its next share', async () => {
     const { store } = await createInventory();
     // No flat head can hold one more row. Storing and converting 100,000 rows takes minutes on
-    // CI, so the flat writer reads a signed head with 100,000 rows and the paged writer is
+    // CI, so the flat writer reads a signed head with 100,000 rows and the paged store's plan is
     // stubbed; the case above, scaled to 100,000 rows, runs the real conversion.
     const seeded = await mergeRfc64SwmAuthorInventoryRowsV1(store, mergeInput([row(0)]));
     const rows = Object.freeze(Array.from({ length: MAX_SWM_AUTHOR_INVENTORY_ROWS_V1 }, (_, n) => row(n)));
     vi.spyOn(store, 'readSwmAuthorInventorySnapshotV1').mockReturnValue(Object.freeze({ head: seeded.snapshot.head, rows }));
-    const paged = vi.spyOn(store.pagedInventory!, 'maintain').mockResolvedValue({
-      status: 'applied', attempts: 1, headObjectDigest: `0x${'ab'.repeat(32)}` as Digest32V1,
-    });
+    const headObjectDigest = `0x${'ab'.repeat(32)}` as Digest32V1;
+    // The stubbed pages already hold the row, so the paged writer answers without signing.
+    const plan = vi.spyOn(store.pagedInventory!, 'planMutation').mockReturnValue(
+      { status: 'existing', head: { objectDigest: headObjectDigest } } as unknown as PagedSwmInventoryPlanV1,
+    );
     const next = upsert(row(MAX_SWM_AUTHOR_INVENTORY_ROWS_V1));
-    expect(await maintainLaneSwmInventoryV1(store, PRIVATE_LANE, next)).toMatchObject({ status: 'applied' });
-    expect(paged).toHaveBeenCalledOnce();
-    expect(paged.mock.calls[0]![0].row).toEqual(next.row);
+    expect(await maintainLaneSwmInventoryV1(store, PRIVATE_LANE, next)).toEqual({ status: 'existing', attempts: 1, headObjectDigest });
+    expect(plan).toHaveBeenCalledOnce();
+    expect(plan.mock.calls[0]![1]).toEqual({ kind: 'upsert', row: next.row });
   });
 });
 

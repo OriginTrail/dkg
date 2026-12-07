@@ -1,35 +1,25 @@
 import type { DatabaseSync, SQLInputValue, StatementSync } from 'node:sqlite';
 import {
-  assertCanonicalDeterministicUalV1, assertLocalSwmInventoryBinding, computeSwmAuthorInventoryScopeDigestV1,
-  deriveSwmAuthorInventoryScopeFromHeadV1, SwmAuthorInventoryCodecErrorV1, type Digest32V1, type EvmAddressV1,
-  type TimestampMsV1, type LocalSwmInventorySnapshot, type SwmAuthorInventoryRowV1, type SwmAuthorInventoryScopeV1,
+  assertLocalSwmInventoryBinding, computeSwmAuthorInventoryScopeDigestV1, deriveSwmAuthorInventoryScopeFromHeadV1,
+  SwmAuthorInventoryCodecErrorV1, type Digest32V1, type EvmAddressV1, type LocalSwmInventorySnapshot,
+  type SwmAuthorInventoryRowV1, type SwmAuthorInventoryScopeV1,
 } from '@origintrail-official/dkg-core';
 import { verifyControlEnvelopeIssuerSignatureV1 } from '@origintrail-official/dkg-chain';
-import { inventoryPersistenceFailure } from '../inventory-persistence-failure.js';
-import {
-  prepareSwmInventoryRemovalInputV1, prepareSwmInventoryUpsertInputV1, Rfc64SwmAuthorInventoryProducerErrorV1,
-  type MaintainRfc64SwmAuthorInventoryInputV1, type RemoveRfc64SwmAuthorInventoryInputV1,
-} from '../swm-author-inventory-input-v1.js';
 import { createMainThreadTimeSlice, yieldMainThread } from '../../main-thread-time-slice.js';
 import type {
-  PagedCatalogEvidence, PagedInventoryStateV1, PagedSwmInventoryCapabilityV1, PagedSwmInventoryRemovalResultV1,
-  PagedSwmInventoryUpsertResultV1, SwmAuthorInventoryErrorFactoryV1, SwmAuthorInventoryMutationV1,
+  PagedCatalogEvidence, PagedInventoryStateV1, PagedSwmInventoryCapabilityV1, PagedSwmInventoryConversionV1,
+  PagedSwmInventoryMutationV1, PagedSwmInventoryPlanV1, SwmAuthorInventoryErrorFactoryV1, SwmAuthorInventoryMutationV1,
 } from './swm-author-inventory-contracts.js';
 import { PagedInventoryIndex, PagedInventoryIntegrityError, parsePagedInventoryRoot, type PagedInventoryRoot } from './paged-inventory.js';
-import { decodeStoredPagedInventoryHead, pagedInventoryNamespace, signPagedInventoryHead, type SignedPagedInventoryHead } from './paged-inventory-head.js';
+import { decodeStoredPagedInventoryHead, pagedInventoryNamespace, type SignedPagedInventoryHead } from './paged-inventory-head.js';
 
 type Root = PagedInventoryRoot | null;
+/** A signed head that passed the stored-head checks as `text`, the exact text it is stored as. */
+type CheckedHead = Readonly<{ head: SignedPagedInventoryHead; text: string }>;
 
 /** Rows one author may keep in one graph's paged private inventory. */
 export const MAX_PAGED_SWM_INVENTORY_ROWS_V1 = 1_000_000;
 const CONVERSION_BATCH_ROWS = 128;
-
-/** The shared mutation's outcome; each operation narrows it to its own result. */
-interface MutationOutcome {
-  readonly status: 'applied' | 'existing' | 'absent';
-  readonly attempts: number;
-  readonly headObjectDigest: Digest32V1 | null;
-}
 
 export interface PagedAuthorityHost {
   /** The current connection: only to notice a reopen, which invalidates prepared statements. */
@@ -53,12 +43,6 @@ export interface PagedAuthorityHost {
   dropLegacy(scope: Digest32V1, author: EvmAddressV1, expected: Digest32V1): void;
 }
 
-type Request = (ReturnType<typeof prepareSwmInventoryUpsertInputV1> & { kind: 'upsert' })
-  | (ReturnType<typeof prepareSwmInventoryRemovalInputV1> & { kind: 'remove' });
-
-function latestTime(first: TimestampMsV1, ...times: Array<TimestampMsV1 | undefined>): TimestampMsV1 {
-  return times.reduce<TimestampMsV1>((latest, time) => time !== undefined && BigInt(time) > BigInt(latest) ? time : latest, first);
-}
 function sameRow(a: SwmAuthorInventoryRowV1, b: SwmAuthorInventoryRowV1): boolean {
   return (Object.keys(a) as (keyof SwmAuthorInventoryRowV1)[]).every(key => a[key] === b[key]);
 }
@@ -73,8 +57,10 @@ function parseRoot(text: unknown): Root {
 
 /**
  * Signed paged authority for registered private inventories. A flat inventory
- * moves to pages once (`convert`); activation deletes the flat copy in the same
- * transaction, so exactly one authority exists for a scope at any time.
+ * moves to pages once (`stageConversion`, then `activateConversion`);
+ * activation deletes the flat copy in the same transaction, so exactly one
+ * authority exists for a scope at any time. The producer signs every head; the
+ * store keeps one only as the exact successor it planned or staged.
  */
 export class PagedInventoryAuthority implements PagedSwmInventoryCapabilityV1 {
   private cache?: { db: DatabaseSync; namespace: string; index?: PagedInventoryIndex; raw?: unknown; head?: SignedPagedInventoryHead };
@@ -211,88 +197,71 @@ export class PagedInventoryAuthority implements PagedSwmInventoryCapabilityV1 {
     });
   }
 
-  async maintain(input: MaintainRfc64SwmAuthorInventoryInputV1): Promise<PagedSwmInventoryUpsertResultV1> {
-    const { status, attempts, headObjectDigest } = await this.mutate({ ...prepareSwmInventoryUpsertInputV1(input), kind: 'upsert' });
-    // An upsert either finds its row under the current head or signs a new one.
-    if (status === 'absent' || headObjectDigest === null) throw new Error('paged inventory upsert ended without a head');
-    return { status, attempts, headObjectDigest };
-  }
-
-  async remove(input: RemoveRfc64SwmAuthorInventoryInputV1): Promise<PagedSwmInventoryRemovalResultV1> {
-    const { status, attempts, headObjectDigest } = await this.mutate({ ...prepareSwmInventoryRemovalInputV1(input), kind: 'remove' });
-    // A removal plans only 'applied' or 'absent'.
-    if (status === 'existing') throw new Error('paged inventory removal ended as an upsert');
-    return { status, attempts, headObjectDigest };
-  }
-
-  private async mutate(request: Request): Promise<MutationOutcome> {
-    const namespace = pagedInventoryNamespace(request.scope);
-    const issuer = request.scope.authorAddress;
-    const kaUal = request.kind === 'upsert' ? request.row.kaUal : request.expectedRow.kaUal;
-    const identity = assertCanonicalDeterministicUalV1(kaUal);
-    if (identity.agentAddress !== issuer || identity.chainId !== request.scope.networkId) {
-      throw new Rfc64SwmAuthorInventoryProducerErrorV1('swm-inventory-producer-input', 'inventory row does not belong to the scoped network and author');
-    }
-    const mutation: SwmAuthorInventoryMutationV1 = request.kind === 'upsert'
-      ? { kind: 'upsert', row: request.row } : { kind: 'remove', kaUal };
-    let converted = false;
-    for (let attempt = 1; attempt <= request.maxCasAttempts; attempt += 1) {
-      const read = this.host.read(() => this.plan(namespace, issuer, request, mutation));
-      if (read === 'flat') {
-        // Still flat after this request converted it: a competing write, which costs an attempt.
-        if (converted) continue;
-        // Reading and checking a large flat inventory is the longest step: let other work run first.
-        await yieldMainThread();
-        // The flat read owns its own transaction; never nest it inside a page transaction.
-        const legacy = this.host.legacy(namespace, issuer);
-        if (legacy) await this.convert(request, namespace, legacy);
-        converted = true;
-        attempt -= 1;
-        continue;
-      }
-      const { head, plan } = read;
-      const current = head?.objectDigest ?? null;
-      if (plan.status !== 'applied') return { status: plan.status, attempts: attempt, headObjectDigest: current };
-      if ((plan.after?.count ?? 0) > MAX_PAGED_SWM_INVENTORY_ROWS_V1) {
-        throw new SwmAuthorInventoryCodecErrorV1('swm-inventory-too-large',
-          `row set exceeds the ${MAX_PAGED_SWM_INVENTORY_ROWS_V1.toLocaleString('en-US')}-row paged limit`);
-      }
-      const signed = await signPagedInventoryHead({
-        namespace, scope: request.scope, issuer, root: plan.after, signer: request.signer,
-        issuedAt: latestTime(request.issuedAt, head?.payload.issuedAt,
-          request.kind === 'upsert' ? request.row.sharedAt : undefined),
-        previous: head && { version: head.payload.version, objectDigest: head.objectDigest },
-      });
-      if (this.commit(namespace, issuer, head, mutation, plan.after, signed) === 'committed') {
-        return { status: 'applied', attempts: attempt, headObjectDigest: signed.objectDigest };
-      }
-    }
-    throw inventoryPersistenceFailure(new Rfc64SwmAuthorInventoryProducerErrorV1('swm-inventory-producer-conflict',
-      `paged SWM inventory ${request.kind} did not converge after ${request.maxCasAttempts} attempts`));
-  }
-
   /**
    * Inside one read transaction: the current head and the root after the
    * mutation, or 'flat' while the rows are still in the flat inventory. The
    * commit checks the head again, since signing runs outside any transaction.
    */
-  private plan(namespace: Digest32V1, issuer: EvmAddressV1, request: Request, mutation: SwmAuthorInventoryMutationV1) {
-    const head = this.head(namespace, issuer);
-    if (!head && this.host.legacyDigest(namespace, issuer) !== null) return 'flat' as const;
-    const index = this.index(namespace);
-    const root = head?.payload.root ?? null;
-    if (request.kind === 'remove') {
-      const old = this.integrity(() => index.get(root, request.expectedRow.kaUal));
-      if (!old || old.assertionVersion !== request.expectedRow.assertionVersion || old.sealDigest !== request.expectedRow.sealDigest) {
-        return { head, plan: { status: 'absent' as const, after: root } };
+  planMutation(scope: SwmAuthorInventoryScopeV1, mutation: PagedSwmInventoryMutationV1): PagedSwmInventoryPlanV1 | 'flat' {
+    const namespace = pagedInventoryNamespace(scope);
+    const issuer = scope.authorAddress;
+    const change: SwmAuthorInventoryMutationV1 = mutation.kind === 'upsert'
+      ? { kind: 'upsert', row: mutation.row } : { kind: 'remove', kaUal: mutation.expectedRow.kaUal };
+    const plan = this.host.read(() => {
+      const head = this.head(namespace, issuer);
+      if (!head && this.host.legacyDigest(namespace, issuer) !== null) return 'flat' as const;
+      const index = this.index(namespace);
+      const root = head?.payload.root ?? null;
+      const planned = (status: PagedSwmInventoryPlanV1['status'], after: Root): PagedSwmInventoryPlanV1 =>
+        Object.freeze({ namespace, issuer, head, mutation: change, status, after });
+      if (mutation.kind === 'remove') {
+        const old = this.integrity(() => index.get(root, mutation.expectedRow.kaUal));
+        if (!old || old.assertionVersion !== mutation.expectedRow.assertionVersion || old.sealDigest !== mutation.expectedRow.sealDigest) {
+          return planned('absent', root);
+        }
       }
+      const patch = this.integrity(() => index.plan(root, change));
+      return planned(patch.status, patch.after);
+    });
+    // Outside the read transaction, so the refusal reaches the writer as an inventory-size failure.
+    if (plan !== 'flat' && plan.status === 'applied' && (plan.after?.count ?? 0) > MAX_PAGED_SWM_INVENTORY_ROWS_V1) {
+      throw new SwmAuthorInventoryCodecErrorV1('swm-inventory-too-large',
+        `row set exceeds the ${MAX_PAGED_SWM_INVENTORY_ROWS_V1.toLocaleString('en-US')}-row paged limit`);
     }
-    return { head, plan: this.integrity(() => index.plan(root, mutation)) };
+    return plan;
+  }
+
+  commitMutation(plan: PagedSwmInventoryPlanV1, signed: SignedPagedInventoryHead): 'committed' | 'moved' {
+    if (plan.status !== 'applied') throw this.host.error('swm-inventory-input', 'paged private inventory: only a planned change commits');
+    const next = this.successor(plan.namespace, plan.issuer, signed, plan.head?.payload ?? null, plan.head?.objectDigest ?? null, plan.after);
+    return this.commit(plan.namespace, plan.issuer, plan.head, plan.mutation, plan.after, next);
+  }
+
+  /**
+   * The signed head, if it is exactly the successor the store planned: as the
+   * text it is stored as, it passes the stored-head checks (size, fields,
+   * scope, author and signature), it follows `previous` and it commits to
+   * `root`. Anything else is refused before it is stored.
+   */
+  private successor(namespace: Digest32V1, issuer: EvmAddressV1, signed: SignedPagedInventoryHead,
+    previous: Readonly<{ version: string }> | null, previousDigest: Digest32V1 | null, root: Root): CheckedHead {
+    const text = JSON.stringify(signed);
+    let head: SignedPagedInventoryHead;
+    try {
+      head = decodeStoredPagedInventoryHead(text, { namespace, issuer });
+    } catch (cause) {
+      throw this.host.error('swm-inventory-input', 'paged private inventory: the signed head failed its checks', { cause });
+    }
+    const version = previous === null ? '0' : (BigInt(previous.version) + 1n).toString();
+    if (head.payload.version !== version || head.payload.previousHeadDigest !== previousDigest || !sameRoot(head.payload.root, root)) {
+      throw this.host.error('swm-inventory-input', 'paged private inventory: the signed head is not the planned successor');
+    }
+    return { head, text };
   }
 
   /** Plans again on the current connection, so a store reopened while signing can never apply a stale plan. */
   private commit(namespace: Digest32V1, issuer: EvmAddressV1, head: SignedPagedInventoryHead | null,
-    mutation: SwmAuthorInventoryMutationV1, after: Root, signed: SignedPagedInventoryHead): 'committed' | 'moved' {
+    mutation: SwmAuthorInventoryMutationV1, after: Root, signed: CheckedHead): 'committed' | 'moved' {
     const body = (): 'committed' | 'moved' => {
       if (this.head(namespace, issuer)?.objectDigest !== head?.objectDigest) return 'moved';
       if (!head && this.host.legacyDigest(namespace, issuer) !== null) return 'moved';
@@ -304,38 +273,81 @@ export class PagedInventoryAuthority implements PagedSwmInventoryCapabilityV1 {
       return 'committed';
     };
     return this.host.write('commit signed paged inventory', body, {
-      resolve: () => this.storedHeadDigest(namespace) === signed.objectDigest ? 'committed' : 'not-committed',
+      resolve: () => this.storedHeadDigest(namespace) === signed.head.objectDigest ? 'committed' : 'not-committed',
       committed: () => 'committed',
     });
   }
 
-  private save(namespace: Digest32V1, head: SignedPagedInventoryHead) {
+  /** Inside the caller's write transaction. The head was checked as this text, so its next read needs no second check. */
+  private save(namespace: Digest32V1, { head, text }: CheckedHead) {
     this.sql('INSERT INTO rfc64_swm_paged_heads(namespace,head_json) VALUES(?,?) ON CONFLICT(namespace) DO UPDATE SET head_json=excluded.head_json')
-      .run(namespace, JSON.stringify(head));
+      .run(namespace, text);
+    const store = this.store(namespace);
+    store.raw = text;
+    store.head = head;
   }
 
-  /** Converts once; after a failed check it drops the staged pages and starts once more from the signed flat inventory. */
-  private async convert(request: Request, namespace: Digest32V1, legacy: LocalSwmInventorySnapshot): Promise<void> {
-    try {
-      await this.migrate(request, namespace, legacy);
-    } catch (cause) {
-      if (!this.restartable.has(cause as object)) throw cause;
-      this.discardConversion(namespace);
-      const fresh = this.host.legacy(namespace, request.scope.authorAddress);
-      if (fresh) await this.migrate(request, namespace, fresh);
-    }
+  /**
+   * Stages the verified flat inventory as pages, one checkpointed batch at a
+   * time with other work between them, then checks every signed flat row
+   * against the staged root. A resumed conversion continues from its
+   * checkpoint. Null when there is no flat inventory, or pages already rule.
+   */
+  async stageConversion(scope: SwmAuthorInventoryScopeV1): Promise<PagedSwmInventoryConversionV1 | null> {
+    const namespace = pagedInventoryNamespace(scope);
+    const issuer = scope.authorAddress;
+    // The flat read owns its own transaction; never nest it inside a page transaction.
+    const legacy = this.host.legacy(namespace, issuer);
+    if (!legacy) return null;
+    const root = await this.stage(namespace, issuer, legacy);
+    if (root === undefined) return null;
+    const source = legacy.head.objectDigest as Digest32V1;
+    return Object.freeze({
+      namespace, issuer, rows: legacy.rows.length, root,
+      previous: Object.freeze({ objectDigest: source, version: legacy.head.payload.version, issuedAt: legacy.head.payload.issuedAt }),
+    });
   }
 
-  private discardConversion(namespace: Digest32V1): void {
+  activateConversion(conversion: PagedSwmInventoryConversionV1, signed: SignedPagedInventoryHead): void {
+    const { namespace, issuer, previous, rows, root } = conversion;
+    const next = this.successor(namespace, issuer, signed, previous, previous.objectDigest, root);
+    this.host.write('activate paged private inventory', () => {
+      if (this.head(namespace, issuer)) return;
+      if (this.host.legacyDigest(namespace, issuer) !== previous.objectDigest) throw this.restart('flat inventory changed before activation');
+      const state = this.sql('SELECT next_row,root_json FROM rfc64_swm_paged_migrations WHERE namespace=? AND legacy_digest=?')
+        .get(namespace, previous.objectDigest);
+      let staged: Root | undefined;
+      try {
+        staged = state ? parseRoot(state.root_json) : undefined;
+      } catch {
+        staged = undefined;
+      }
+      if (!state || Number(state.next_row) !== rows || staged === undefined || !sameRoot(staged, root)) {
+        throw this.restart('staged conversion changed before activation');
+      }
+      this.save(namespace, next);
+      this.sql('DELETE FROM rfc64_swm_paged_migrations WHERE namespace=?').run(namespace);
+      // One authority per scope: the flat copy goes in the same transaction.
+      this.host.dropLegacy(namespace, issuer, previous.objectDigest);
+    }, {
+      resolve: () => this.storedHeadDigest(namespace) === next.head.objectDigest ? 'committed' : 'not-committed',
+      committed: () => undefined,
+    });
+  }
+
+  discardFailedConversion(scope: SwmAuthorInventoryScopeV1, cause: unknown): boolean {
+    if (!this.restartable.has(cause as object)) return false;
+    const namespace = pagedInventoryNamespace(scope);
     this.host.write('discard staged paged inventory', () => {
       if (this.sql('SELECT 1 FROM rfc64_swm_paged_heads WHERE namespace=?').get(namespace)) return;
       this.sql('DELETE FROM rfc64_swm_paged_nodes WHERE namespace=?').run(namespace);
       this.sql('DELETE FROM rfc64_swm_paged_migrations WHERE namespace=?').run(namespace);
     });
+    return true;
   }
 
-  private async migrate(request: Request, namespace: Digest32V1, legacy: LocalSwmInventorySnapshot): Promise<void> {
-    const issuer = request.scope.authorAddress;
+  /** The staged root, or undefined once pages rule. */
+  private async stage(namespace: Digest32V1, issuer: EvmAddressV1, legacy: LocalSwmInventorySnapshot): Promise<Root | undefined> {
     if (legacy.head.issuer !== issuer
       || computeSwmAuthorInventoryScopeDigestV1(deriveSwmAuthorInventoryScopeFromHeadV1(legacy.head.payload)) !== namespace) {
       throw this.host.error('swm-inventory-database-corrupt', 'flat inventory head belongs to another scope or author');
@@ -376,7 +388,7 @@ export class PagedInventoryAuthority implements PagedSwmInventoryCapabilityV1 {
           .run(namespace, source, next, JSON.stringify(after));
         return { next, after };
       });
-      if (!cursor) return;
+      if (!cursor) return undefined;
       root = cursor.after;
       if (cursor.next === legacy.rows.length) break;
       await slice();
@@ -392,32 +404,9 @@ export class PagedInventoryAuthority implements PagedSwmInventoryCapabilityV1 {
         }
         return false;
       });
-      if (alreadyActive) return;
+      if (alreadyActive) return undefined;
       await slice();
     }
-    const signed = await signPagedInventoryHead({ namespace, scope: request.scope, issuer, root, signer: request.signer,
-      issuedAt: latestTime(request.issuedAt, legacy.head.payload.issuedAt),
-      previous: { version: legacy.head.payload.version, objectDigest: source } });
-    this.host.write('activate paged private inventory', () => {
-      if (this.head(namespace, issuer)) return;
-      if (this.host.legacyDigest(namespace, issuer) !== source) throw this.restart('flat inventory changed before activation');
-      const state = this.sql('SELECT next_row,root_json FROM rfc64_swm_paged_migrations WHERE namespace=? AND legacy_digest=?').get(namespace, source);
-      let staged: Root | undefined;
-      try {
-        staged = state ? parseRoot(state.root_json) : undefined;
-      } catch {
-        staged = undefined;
-      }
-      if (!state || Number(state.next_row) !== legacy.rows.length || staged === undefined || !sameRoot(staged, root)) {
-        throw this.restart('staged conversion changed before activation');
-      }
-      this.save(namespace, signed);
-      this.sql('DELETE FROM rfc64_swm_paged_migrations WHERE namespace=?').run(namespace);
-      // One authority per scope: the flat copy goes in the same transaction.
-      this.host.dropLegacy(namespace, issuer, source);
-    }, {
-      resolve: () => this.storedHeadDigest(namespace) === signed.objectDigest ? 'committed' : 'not-committed',
-      committed: () => undefined,
-    });
+    return root;
   }
 }

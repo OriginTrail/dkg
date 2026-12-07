@@ -29,6 +29,8 @@ export const RFC64_UNIT_TESTS = [
   "test/rfc64-inventory-v1-applied-head.test.ts",
   "test/paged-inventory.test.ts",
   "test/paged-inventory-authority.test.ts",
+  // The flat and paged inventory writers share one mutation coordinator.
+  "test/swm-author-inventory-coordinator.test.ts",
   "test/paged-inventory-scale.test.ts",
   "test/rfc64-swm-author-inventory-persistence-v1.test.ts",
   "test/rfc64-swm-author-inventory-stored-rows.test.ts",
