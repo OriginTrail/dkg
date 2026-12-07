@@ -1,6 +1,7 @@
 // Unit test for the OT-RFC-76 deploy steps and fill helpers: 050a deploys
 // ContextGraphPublisherStorage once (it holds the lists, so a redeploy is
-// refused); 051 queues the network's audited extras, and only those, into the
+// refused), and on a live network only in the run that switches ContextGraphs;
+// 051 queues the network's audited extras, and only those, into the
 // 998 Hub transaction of the run that first deploys the storage, never again;
 // the lists of the other existing graphs are written after the switch in
 // bounded batches (runFillBatches, scripts/fill-context-graph-publishers.ts).
@@ -151,6 +152,24 @@ describe('@unit deploy/050a + 051 — OT-RFC-76 publisher storage and existing-g
 
     // Development networks redeploy freely.
     const dev = buildMockHre({ environment: 'development', recorded: { ContextGraphPublisherStorage: false } });
+    await deployStorageFn(dev.hre as never);
+    expect(dev.deployed).to.deep.equal(['ContextGraphPublisherStorage']);
+  });
+
+  it('050a deploys the storage on a live network only in the run that switches ContextGraphs', async () => {
+    // A full deploy for something else, with ContextGraphs recorded as deployed:
+    // no storage yet, so the switch run is still the one that first deploys it.
+    const unrelated = buildMockHre({ environment: 'mainnet', recorded: { ContextGraphs: true } });
+    await deployStorageFn(unrelated.hre as never);
+    expect(unrelated.deployed).to.deep.equal([]);
+
+    // The switch: ContextGraphs flipped to "deployed": false.
+    const swap = buildMockHre({ environment: 'mainnet', recorded: { ContextGraphs: false } });
+    await deployStorageFn(swap.hre as never);
+    expect(swap.deployed).to.deep.equal(['ContextGraphPublisherStorage']);
+
+    // Development networks deploy it with everything else.
+    const dev = buildMockHre({ environment: 'development', recorded: { ContextGraphs: true } });
     await deployStorageFn(dev.hre as never);
     expect(dev.deployed).to.deep.equal(['ContextGraphPublisherStorage']);
   });
