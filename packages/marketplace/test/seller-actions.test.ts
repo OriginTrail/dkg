@@ -378,30 +378,51 @@ describe('checking a backend', () => {
   });
 });
 
-describe("a backend URL's user and password", () => {
+describe("a backend URL's user and password, path and query", () => {
   it('are taken out of what a check or a call found', async () => {
     // fetch refuses a URL with a user and password before it sends anything, in words that quote the URL.
     const url = 'https://usr-x1:pwd-x2@gpu-1.example/v1';
     const seller = await sellerWith({ connector: connectorOf({ kind: 'openai', baseUrl: url, model: 'model' }) });
     const check = await checkBackendView(seller, A);
-    expect(check).toMatchObject({ state: 'down', problem: expect.stringContaining('https://[redacted]@gpu-1.example/v1/models') });
+    expect(check).toMatchObject({ state: 'down', problem: expect.stringMatching(/credentials: https:\/\/\[redacted\]@gpu-1\.example$/) });
     const backend = new ServiceBackend(connectorOf({ kind: 'openai', baseUrl: url, model: 'model' }), { model: MODEL, takesTools: false, timeoutMs: 1_000 });
-    await expect(backend.complete({ messages: [], maxTokens: 1 })).rejects.toThrow('https://[redacted]@gpu-1.example/v1/chat/completions');
+    await expect(backend.complete({ messages: [], maxTokens: 1 })).rejects.toThrow(/credentials: https:\/\/\[redacted\]@gpu-1\.example$/);
     const shown = [JSON.stringify(check), backend.problem, JSON.stringify(await sellerServicesView(seller))].join(' ');
     expect(shown).not.toMatch(/usr-x1|pwd-x2/);
   });
 
   it('are taken out as written, with a space, a tab or an escape that is not valid in them, which fetch quotes as written', async () => {
-    const urls = ['https://usr x1:pwd x2@gpu-1.example/v1', 'https://usr-x1:pwd\tx2@gpu-1.example/v1', 'https://usr:p@ss wd@gpu-1.example/v1', 'https://usr:pwd%zz@gpu-1.example/v1'];
+    const urls = [
+      'https://usr x1:pwd x2@gpu-1.example/v1', 'https://usr-x1:pwd\tx2@gpu-1.example/v1', 'https://usr:p@ss wd@gpu-1.example/v1', 'https://usr:pwd%zz@gpu-1.example/v1',
+      'https://usr-x1:pwd-x2@gpu-1.example/path-x3?key=query-x4', 'https://usr:pwd@gpu-1.example/pa th-x5?key=que ry-x6',
+    ];
     for (const url of urls) {
       const seller = await sellerWith({ connector: connectorOf({ kind: 'openai', baseUrl: url, model: 'model' }) });
       const check = await checkBackendView(seller, A);
-      expect(check).toMatchObject({ state: 'down', problem: expect.stringContaining('https://[redacted]@gpu-1.example/v1/models') });
+      expect(check).toMatchObject({ state: 'down', problem: expect.stringMatching(/credentials: https:\/\/\[redacted\]@gpu-1\.example$/) });
       const backend = new ServiceBackend(connectorOf({ kind: 'openai', baseUrl: url, model: 'model' }), { model: MODEL, takesTools: false, timeoutMs: 1_000 });
-      await expect(backend.complete({ messages: [], maxTokens: 1 })).rejects.toThrow('https://[redacted]@gpu-1.example/v1/chat/completions');
+      await expect(backend.complete({ messages: [], maxTokens: 1 })).rejects.toThrow(/credentials: https:\/\/\[redacted\]@gpu-1\.example$/);
       const shown = [JSON.stringify(check), backend.problem, JSON.stringify(await sellerServicesView(seller))].join(' ');
-      expect(shown).not.toMatch(/usr|pwd|ss wd/);
+      expect(shown).not.toMatch(/usr|pwd|ss wd|x3|x4|x5|x6/);
     }
+  });
+
+  it('are cut from a URL that the transport or the backend quotes in its own form, on a check and on a call', async () => {
+    const url = 'https://gpu-1.example/path-x3?key=query-x4';
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('connect failed to https://gpu-1.example:443/path-x3?key=query-x4'); }));
+    const seller = await sellerWith({ connector: connectorOf({ kind: 'openai', baseUrl: url, model: 'model' }) });
+    const check = await checkBackendView(seller, A);
+    expect(check).toMatchObject({ state: 'down', problem: 'the backend did not answer: connect failed to https://gpu-1.example:443' });
+    const backend = new ServiceBackend(connectorOf({ kind: 'openai', baseUrl: url, model: 'model' }), { model: MODEL, takesTools: false, timeoutMs: 1_000 });
+    await expect(backend.complete({ messages: [], maxTokens: 1 })).rejects.toThrow('the backend did not answer: connect failed to https://gpu-1.example:443');
+    // A backend's refusal that quotes the URL it was sent.
+    const refusal = JSON.stringify({ error: { message: `no route for ${url}/chat/completions` } });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(refusal, { status: 404, headers: { 'content-type': 'application/json' } })));
+    const refused = await checkBackendView(seller, A);
+    expect(refused).toMatchObject({ state: 'down', problem: 'the backend answered 404: no route for https://gpu-1.example' });
+    await expect(backend.complete({ messages: [], maxTokens: 1 })).rejects.toThrow('the backend answered 404: no route for https://gpu-1.example');
+    const shown = [JSON.stringify(check), JSON.stringify(refused), backend.problem, JSON.stringify(await sellerServicesView(seller))].join(' ');
+    expect(shown).not.toMatch(/path-x3|query-x4/);
   });
 });
 

@@ -98,8 +98,8 @@ const BACKEND_MESSAGE_CHARS = 200;
 /**
  * The backend's words for why it refused a call (OpenAI's `error.message`, or a bare `error` text), on one line,
  * cut to `BACKEND_MESSAGE_CHARS`, with the key, the user and password of the backend's address (`credentials`, as
- * `credentialsOf` gives them), anything shaped as an API key, any bearer token, and any URL's user and password taken out.
- * `undefined` when the answer says none.
+ * `credentialsOf` gives them), anything shaped as an API key and any bearer token taken out, and any URL cut to its
+ * scheme and host. `undefined` when the answer says none.
  */
 export function backendMessageOf(body: unknown, key: string | undefined, credentials: readonly string[] = []): string | undefined {
   const error = (body as { error?: unknown } | null)?.error;
@@ -108,7 +108,7 @@ export function backendMessageOf(body: unknown, key: string | undefined, credent
   return cleanWords(raw, key, credentials);
 }
 
-/** Words for the operator, as `backendMessageOf` gives a backend's: on one line, cut short, with no key or URL's user and password in them. */
+/** Words for the operator, as `backendMessageOf` gives a backend's: on one line, cut short, with no key in them and any URL cut to its scheme and host. */
 function cleanWords(raw: string, key: string | undefined, credentials: readonly string[]): string {
   // The key and the address's user and password go first, as they were sent or written, before their control
   // characters and spaces, if any, become single spaces; the longest first, so none is left in part.
@@ -118,14 +118,31 @@ function cleanWords(raw: string, key: string | undefined, credentials: readonly 
   const spaced = Array.from(keyless, (c) => (c.charCodeAt(0) < 0x20 || c.charCodeAt(0) === 0x7f ? ' ' : c)).join('');
   const text = spaced.replace(/\s+/g, ' ').trim()
     .replace(/\bsk-[A-Za-z0-9_*.-]{4,}/g, '[redacted]').replace(/\bBearer\s+\S+/gi, 'Bearer [redacted]')
-    // A URL's user and password, up to the last @ before its host: fetch quotes a URL that has them as it refuses it.
-    .replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/?#]*@/gi, '$1[redacted]@');
+    // A URL cut to its scheme and host, a user and password (up to the last @ before the host) marked: those, its path
+    // and its query may each carry a key, and fetch quotes a URL as it refuses it, as a backend may the one it was sent.
+    .replace(/\b([a-z][a-z0-9+.-]*:\/\/)([^\s/?#]*@)?([^\s/?#@"'<>]*)[^\s"'<>]*/gi,
+      (_url, scheme: string, userinfo: string | undefined, host: string) => `${scheme}${userinfo ? '[redacted]@' : ''}${host}`);
   return text.length > BACKEND_MESSAGE_CHARS ? `${text.slice(0, BACKEND_MESSAGE_CHARS - 1)}…` : text;
 }
 
-/** A backend that did not answer, in its transport's words, cleaned as a backend's own: an error may quote a header or the address. */
-function unanswered(err: unknown, key: string | undefined, credentials: readonly string[]): UpstreamError {
-  return new UpstreamError(`the backend did not answer: ${cleanWords(err instanceof Error ? err.message : String(err), key, credentials)}`);
+/**
+ * A backend that did not answer, in its transport's words, cleaned as a backend's own: an error may quote a header or
+ * the address. The address as fetch was given it, with any space or tab in it, is cut to its scheme and host first.
+ */
+function unanswered(err: unknown, key: string | undefined, credentials: readonly string[], address: Address): UpstreamError {
+  const words = (err instanceof Error ? err.message : String(err)).split(address.written).join(address.shown);
+  return new UpstreamError(`the backend did not answer: ${cleanWords(words, key, credentials)}`);
+}
+
+/** A backend's address as fetch is given it, and as its words show it: its scheme and host, a user and password marked. */
+interface Address {
+  written: string;
+  shown: string;
+}
+
+function addressOf(baseUrl: string, base: URL): Address {
+  const userinfo = base.username !== '' || base.password !== '' ? '[redacted]@' : '';
+  return { written: withoutTrailingSlashes(baseUrl), shown: `${base.protocol}//${userinfo}${base.host}` };
 }
 
 /**
@@ -187,6 +204,7 @@ export function connectorOf(settings: ConnectorSettings): Connector {
   const endpoint = `${withoutTrailingSlashes(settings.baseUrl)}/chat/completions`;
   const shape = requestShapeOf(settings);
   const credentials = credentialsOf(settings.baseUrl, base);
+  const address = addressOf(settings.baseUrl, base);
   /**
    * The upstream's key, from the variable the settings name, trimmed as a header value is; refused when that variable
    * is not set, and unsent when it holds anything but visible ASCII, which no header carries and an error would quote.
@@ -210,7 +228,7 @@ export function connectorOf(settings: ConnectorSettings): Connector {
           signal: AbortSignal.timeout(Math.min(settings.timeoutMs ?? 60_000, PROBE_TIMEOUT_MS)),
         });
       } catch (err) {
-        throw unanswered(err, key, credentials);
+        throw unanswered(err, key, credentials, address);
       }
       if (!res.ok) {
         const said = backendMessageOf(await res.json().catch(() => null), key, credentials);
@@ -239,7 +257,7 @@ export function connectorOf(settings: ConnectorSettings): Connector {
           signal: AbortSignal.timeout(settings.timeoutMs ?? 60_000),
         });
       } catch (err) {
-        throw unanswered(err, key, credentials);
+        throw unanswered(err, key, credentials, address);
       }
       if (!res.ok) {
         const said = backendMessageOf(await res.json().catch(() => null), key, credentials);
