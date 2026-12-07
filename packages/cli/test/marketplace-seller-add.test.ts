@@ -198,6 +198,19 @@ describe('adding a service', () => {
     expect(saved.contextGraphs).toEqual(['saved-by-a-command']);
     expect(config.contextGraphs).toBeUndefined();
   });
+
+  it("adds the service to the marketplace block the config file holds, keeping what was edited into it since the node read it", async () => {
+    // Buying turned on by hand in config.json before the node restarts: the running node has not seen it.
+    await writeFile(join(home, 'config.json'), `${JSON.stringify({ ...config, marketplace: { enabled: true, buyerWallet: SIGNER.address } })}\n`);
+    expect(await api('POST', '/api/marketplace/seller/offerings', { setup: SETUP, fromEpoch: epoch + 1 })).toMatchObject({ status: 200, body: { restartNeeded: true } });
+    const saved = JSON.parse(await readFile(join(home, 'config.json'), 'utf8')) as DkgConfig;
+    expect(saved.marketplace).toEqual({
+      enabled: true,
+      buyerWallet: SIGNER.address,
+      seller: { enabled: true, services: [{ ...SETUP.config, listFromEpoch: epoch + 1 }] },
+    });
+    expect((await api('GET', '/api/marketplace/status')).body).toMatchObject({ buying: false, selling: false, restartNeeded: true, pendingSettings: { buying: true, selling: true } });
+  });
 });
 
 describe('dkg marketplace seller', () => {
