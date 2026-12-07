@@ -6,10 +6,10 @@
  * what runs until it restarts. Saves take turns with each other and with every other save of the node config
  * (`inConfigSaveTurn`), so none writes an older copy over a change another made. A save starts from the config as its
  * file holds it then, its block included, so a setting another process saved (`dkg subscribe --save`, say), or an edit
- * made to the file by hand, since the node started is kept. The config is written through a file beside it that
- * replaces it once written, with the old file's owner,
- * group and permissions, so a save that fails, partway or not, leaves it as it was. What the saved block changes is
- * answered beside what runs.
+ * made to the file by hand, since the node started is kept; with no config file (one removed while the node runs,
+ * say), it starts from the config the node runs with, so none of the node's settings is lost. The config is written
+ * through a file beside it that replaces it once written, with the old file's owner, group and permissions, so a save
+ * that fails, partway or not, leaves it as it was. What the saved block changes is answered beside what runs.
  */
 import { chmod, chown, mkdir, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { basename } from 'node:path';
@@ -110,16 +110,17 @@ export function marketplaceRestartNeeded(config: Pick<DkgConfig, 'marketplace'>)
  * Save the block `change` makes of the block saved now, in its turn among all saves of the config (`inConfigSaveTurn`),
  * and return it. The block saved now, and the rest of the config, are the ones the config file holds when the turn
  * comes (`savedConfigFile`), which a separate command or an edit by hand may have changed since the node read it; with
- * no config file, the block is the daemon's own. `save` is given that config with the new block. The block the node
+ * no config file, both are the daemon's own, the config the node runs with, so the save writes the node's settings
+ * back rather than leave them to the defaults. `save` is given that config with the new block. The block the node
  * started with is kept apart, as what runs. The change, its save and keeping the block are one turn, so no other save
  * keeps a block that was not saved. A change that throws, or a save that fails, saves nothing.
  */
 export async function saveMarketplaceBlock<T>(config: DkgConfig, change: (saved: unknown) => T, save = saveConfigAtomically): Promise<T> {
   return inConfigSaveTurn(async () => {
-    const file = await savedConfigFile(new DkgHomeFiles().home);
-    const next = change(file === undefined ? config.marketplace : file.marketplace);
+    const base: Partial<DkgConfig> = (await savedConfigFile(new DkgHomeFiles().home)) ?? config;
+    const next = change(base.marketplace);
     if (!started.has(config)) started.set(config, { marketplace: structuredClone(config.marketplace) });
-    await save({ ...file, marketplace: next as DkgConfig['marketplace'] } as DkgConfig);
+    await save({ ...base, marketplace: next as DkgConfig['marketplace'] } as DkgConfig);
     config.marketplace = next as DkgConfig['marketplace'];
     return next;
   });
