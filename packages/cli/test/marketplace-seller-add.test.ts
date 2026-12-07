@@ -10,7 +10,7 @@
  * commands for each, with the key from the shell's environment.
  */
 import { EventEmitter } from 'node:events';
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -147,24 +147,42 @@ describe('adding a service', () => {
     await expect(stat(join(home, 'config.json'))).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
-  it('keeps no key when the config is not saved', async () => {
-    // The config's file cannot be written: its place is a folder.
+  it('keeps no key when the config is not saved, whether it cannot be read or cannot be written', async () => {
+    const keyFile = join(home, 'marketplace', 'backend-keys', `${A}.key`);
+    const add = () => api('POST', '/api/marketplace/seller/offerings', { setup: { ...SETUP, backendKey: KEY }, fromEpoch: epoch + 1 });
+    // The config's file cannot be read: its place is a folder. Nothing is written, the key included.
     await rm(home, { recursive: true, force: true });
-    await import('node:fs/promises').then((fs) => fs.mkdir(join(home, 'config.json'), { recursive: true }));
-    const answer = await api('POST', '/api/marketplace/seller/offerings', { setup: { ...SETUP, backendKey: KEY }, fromEpoch: epoch + 1 });
-    expect(answer.status).toBe(500);
-    expect(JSON.stringify(answer.body)).not.toContain(KEY);
-    await expect(stat(join(home, 'marketplace', 'backend-keys', `${A}.key`))).rejects.toMatchObject({ code: 'ENOENT' });
+    await mkdir(join(home, 'config.json'), { recursive: true });
+    const unread = await add();
+    expect(unread.status).toBe(500);
+    expect(JSON.stringify(unread.body)).not.toContain(KEY);
+    await expect(stat(keyFile)).rejects.toMatchObject({ code: 'ENOENT' });
+    // It reads, but no file can be made beside it: the key, kept first in a folder of its own, goes again.
+    await rm(join(home, 'config.json'), { recursive: true });
+    await writeFile(join(home, 'config.json'), `${JSON.stringify(config)}\n`);
+    await mkdir(join(home, 'marketplace', 'backend-keys'), { recursive: true });
+    await chmod(home, 0o500);
+    try {
+      const unwritten = await add();
+      expect(unwritten.status).toBe(500);
+      expect(JSON.stringify(unwritten.body)).not.toContain(KEY);
+    } finally {
+      await chmod(home, 0o700);
+    }
+    await expect(stat(keyFile)).rejects.toMatchObject({ code: 'ENOENT' });
     expect(config.marketplace).toEqual({ enabled: false });
   });
 
-  it('replaces a config already saved with a file written whole, as the settings routes do', async () => {
-    await writeFile(join(home, 'config.json'), `${JSON.stringify(config)}\n`);
+  it('replaces a config already saved with a file written whole, as the settings routes do, keeping what a separate command saved in it', async () => {
+    // `dkg subscribe --save`, say, run in its own process: the running node's config has not seen it.
+    await writeFile(join(home, 'config.json'), `${JSON.stringify({ ...config, contextGraphs: ['saved-by-a-command'] })}\n`);
     const before = await stat(join(home, 'config.json'));
     expect(await api('POST', '/api/marketplace/seller/offerings', { setup: SETUP, fromEpoch: epoch + 1 })).toMatchObject({ status: 200 });
     expect((await stat(join(home, 'config.json'))).ino).not.toBe(before.ino);
     const saved = JSON.parse(await readFile(join(home, 'config.json'), 'utf8')) as DkgConfig;
     expect(saved.marketplace).toMatchObject({ seller: { enabled: true, services: [{ model: SETUP.config.model, listFromEpoch: epoch + 1 }] } });
+    expect(saved.contextGraphs).toEqual(['saved-by-a-command']);
+    expect(config.contextGraphs).toBeUndefined();
   });
 });
 
