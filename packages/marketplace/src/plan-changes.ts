@@ -32,14 +32,15 @@
  * epoch's as the plan in force says them: calls before its first epoch are
  * routed by them (`pinnedAt`), so the change moves no call before then to
  * another seller, at another price. A stored plan that cannot be read pins
- * nothing: the change replaces it, as it always could.
+ * nothing, and an addition's allowance counts it as none (`readablePlan`): the
+ * change replaces it, as it always could.
  *
  * `PUT /api/marketplace/plan` stays as it was: the plan it saves has no first
  * epoch, so it is in force at once.
  */
 import { subscriptionIdOf } from '@origintrail-official/dkg-chain';
 import { MarketplaceRefusal, type Buyer } from './buyer.js';
-import { PlanError, parseEpoch, parsePlan, parseServices, pinnedAt, type PlannedService, type StandingPlan } from './plan.js';
+import { PlanError, parseEpoch, parsePlan, parseServices, pinnedAt, readablePlan, type PlannedService, type StandingPlan } from './plan.js';
 import { scheduleView, type PaySchedule } from './plan-schedule.js';
 import { amount, planView } from './views.js';
 
@@ -104,16 +105,6 @@ export function parsePlanChange(raw: unknown, running: number): PlanChange {
   return { plan, fromEpoch, ...(addNow ? { addNow } : {}), ...(key !== undefined ? { idempotencyKey: key } : {}) };
 }
 
-/** The stored plan, or none when `plan.json` cannot be read as one: a change replaces it, as it always could. */
-async function storedPlan(buyer: Buyer): Promise<StandingPlan | null> {
-  try {
-    return await buyer.store.readPlan();
-  } catch (err) {
-    if (err instanceof PlanError || err instanceof SyntaxError) return null;
-    throw err;
-  }
-}
-
 /**
  * Save a plan from an epoch after the running one, adding to the running epoch first when the request names what.
  * A `fromEpoch` at or before the running epoch is refused (`PlanStartsInRunningEpoch`), and so is an `addNow` for an
@@ -127,7 +118,7 @@ export async function changePlan(buyer: Buyer, body: unknown): Promise<PlanChang
     const change = parsePlanChange(body, running);
     if (change.fromEpoch <= running) throw new MarketplaceRefusal('PlanStartsInRunningEpoch', [String(change.fromEpoch)]);
     // Read before anything is sent: a failed read sends nothing.
-    const pinnedBefore = pinnedAt(await storedPlan(buyer), running);
+    const pinnedBefore = pinnedAt(await readablePlan(buyer.store), running);
     let added: { txHash: string | null; cost: bigint } | undefined;
     if (change.addNow) {
       if (change.addNow.epoch !== running) throw new MarketplaceRefusal('EpochStarted', [String(change.addNow.epoch)]);

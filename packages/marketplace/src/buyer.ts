@@ -73,7 +73,7 @@ import {
 } from '@origintrail-official/dkg-chain';
 import type { ResolvedMarketplaceConfig } from './config.js';
 import { Journal } from './journal.js';
-import { budgetsOf, planDigestOf, planFunds, serviceToWire, valueOf, type FundingSource, type PlannedService, type StandingPlan } from './plan.js';
+import { budgetsOf, planDigestOf, planFunds, readablePlan, serviceToWire, valueOf, type FundingSource, type PlannedService, type StandingPlan } from './plan.js';
 import type { BuyerStore } from './store.js';
 
 /**
@@ -480,7 +480,8 @@ export class Buyer {
   private async ensureAllowance(value: bigint, epoch: number): Promise<void> {
     const allowance = await this.chain.getServiceSubscriptionsWalletAllowance(this.buyerWallet);
     if (allowance >= value) return;
-    const plan = await this.store.readPlan();
+    // A plan.json that cannot be read as a plan counts no epochs: `value` is approved, so a plan change can replace it.
+    const plan = await readablePlan(this.store);
     // The epochs the plan funds from this one on: none before its first.
     const first = Math.max(epoch, plan?.fromEpoch ?? epoch);
     const planned = plan?.renew && plan.source.kind === 'wallet' && plan.renewUntilEpoch !== undefined && plan.renewUntilEpoch >= first

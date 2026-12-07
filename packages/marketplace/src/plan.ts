@@ -175,6 +175,19 @@ export function pinnedAt(plan: StandingPlan | null, epoch: number): PinnedSeller
   return plan.services.flatMap((s) => (s.pinnedSeller === undefined ? [] : [{ serviceId: s.serviceId, seller: s.pinnedSeller }]));
 }
 
+/**
+ * The plan `store` holds, or none when `plan.json` cannot be read as a plan: a plan change replaces it, and what is
+ * paid before then is approved on its own. A failed read is thrown, so nothing is sent on it.
+ */
+export async function readablePlan(store: { readPlan(): Promise<StandingPlan | null> }): Promise<StandingPlan | null> {
+  try {
+    return await store.readPlan();
+  } catch (err) {
+    if (err instanceof PlanError || err instanceof SyntaxError) return null;
+    throw err;
+  }
+}
+
 /** The router's `pinned`: the sellers pinned for a service's calls in an epoch (`pinnedAt`), from the plan `store` holds. */
 export function pinnedFromPlan(store: { readPlan(): Promise<StandingPlan | null> }) {
   return async (serviceId: string, epoch: number): Promise<bigint[]> =>

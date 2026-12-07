@@ -25,6 +25,9 @@
  *      returns a receipt that fails the buyer's checks, for the rest of the epoch.
  *      A seller that refuses a call for good (a refusal not to retry) goes to
  *      the back of the order for ten minutes: tried only when no other can serve.
+ *      In an epoch whose pins are not those of the epoch it was picked in, as at
+ *      the first epoch of a plan saved for later, it stays with none, so the
+ *      plan's pins order the pick (`staysWith`).
  *
  * Every offer the buyer reads comes through `offersOf`, from the Marketplace
  * Context Graph's Verifiable Memory, which keeps only those the chain says an
@@ -107,7 +110,8 @@ export interface RouterDeps {
 
 export class Router {
   private readonly quotes = new Map<string, { at: number; quote: QuoteResponse }>();
-  private readonly sticky = new Map<string, bigint>();
+  /** The seller each service's calls stay with, and the epoch of the pick that last chose it. */
+  private readonly sticky = new Map<string, { seller: bigint; epoch: number }>();
   private readonly unreachableUntil = new Map<string, number>();
   private readonly demotedUntil = new Map<string, number>();
   private readonly failedIn = new Map<string, number>();
@@ -134,6 +138,7 @@ export class Router {
   async pickFor(serviceId: string, epoch: number, maxPricePerUnit: bigint, needs: RouteNeeds = {}): Promise<RoutePick> {
     const now = this.clock();
     const pinned = (await this.deps.pinned?.(serviceId, epoch)) ?? [];
+    const stays = await this.staysWith(serviceId, epoch, pinned);
     const outcomes: Outcome[] = [];
     const searched: Array<Offer | CallOffer> = [];
     const all = needs.call ? await this.callOffersOf([epoch]) : await this.offersOf([epoch]);
@@ -153,7 +158,7 @@ export class Router {
     }
     const rank = (o: Offer | CallOffer) => [
       (this.demotedUntil.get(o.seller.toString()) ?? 0) > now ? 1 : 0,
-      o.seller === this.sticky.get(serviceId) ? 0 : 1,
+      o.seller === stays ? 0 : 1,
       pinned.includes(o.seller) ? 0 : 1,
     ];
     searched.sort((a, b) => {
@@ -175,7 +180,7 @@ export class Router {
       const outcome = outcomeOf(kept ?? await this.quoteOf(offer.seller, offer.peerId, serviceId, epoch, now), serviceId, epoch, maxPricePerUnit);
       outcomes.push(outcome);
       if (outcome.serves === 'yes' && (!needs.tools || outcome.tools === 'yes')) {
-        this.sticky.set(serviceId, offer.seller);
+        this.sticky.set(serviceId, { seller: offer.seller, epoch });
         return { route: { seller: offer.seller, peerId: offer.peerId, pricePerUnit: outcome.pricePerUnit } };
       }
       // One that serves but takes no tools uses up no place: a call with tools reads on for one that does.
@@ -288,7 +293,19 @@ export class Router {
 
   private forget(seller: bigint): void {
     this.requote(seller);
-    for (const [service, s] of this.sticky) if (s === seller) this.sticky.delete(service);
+    for (const [service, kept] of this.sticky) if (kept.seller === seller) this.sticky.delete(service);
+  }
+
+  /**
+   * The seller `serviceId`'s calls in `epoch` stay with: the one kept, unless it was picked in an epoch whose pins are
+   * not `pinned`, as at the first epoch of a plan saved for later. Then none, and the plan's pins order the pick.
+   */
+  private async staysWith(serviceId: string, epoch: number, pinned: readonly bigint[]): Promise<bigint | undefined> {
+    const kept = this.sticky.get(serviceId);
+    if (kept === undefined || kept.epoch === epoch) return kept?.seller;
+    if (sameSellers((await this.deps.pinned?.(serviceId, kept.epoch)) ?? [], pinned)) return kept.seller;
+    this.sticky.delete(serviceId);
+    return undefined;
   }
 
   /** The identity `wallet` is an operational wallet of (0 for none), kept from the last read; `undefined` while the chain cannot say. */
@@ -321,4 +338,10 @@ function outcomeOf(quote: QuoteResponse | null, serviceId: string, epoch: number
 /** Whether no seller takes tools, for certain: one serves without them, and every seller is known to take none. */
 function toolsUnsupported(outcomes: readonly Outcome[]): boolean {
   return outcomes.some((o) => o.serves === 'yes') && outcomes.every((o) => o.tools === 'no');
+}
+
+/** Whether `a` and `b` hold the same sellers. */
+function sameSellers(a: readonly bigint[], b: readonly bigint[]): boolean {
+  const held = new Set(a);
+  return new Set(b).size === held.size && b.every((seller) => held.has(seller));
 }
