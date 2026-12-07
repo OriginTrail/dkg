@@ -2695,20 +2695,18 @@ export class DKGAgent extends DKGAgentBase {
     await this.chainPoller?.waitForCurrentPoll();
   }
 
-  /**
-   * The node begins to stop (GH#3052): a share held back by a legacy SWM fence is refused at once
-   * from now on, so its queued job is recorded and retried after the restart instead of being cut
-   * off by the shutdown deadline. The daemon calls it first thing; `stop()` calls it too.
-   */
-  endLegacySwmShareAdmissionWaits(): void {
+  /** End admission waits synchronously before the daemon drains HTTP or SDK stop drains work. */
+  beginShutdown(): void {
     endRfc64LegacySwmBoundaryAdmissionWaitsV1(this);
   }
+  /** @deprecated Call the lifecycle boundary beginShutdown(). */
+  endLegacySwmShareAdmissionWaits(): void { this.beginShutdown(); }
 
   async stop(): Promise<void> {
     if (!this.started) return;
     sharedMemoryAuthorityRecheckOf(this.gossipSession).close();
     this.graphScopedStoreClosed = true;
-    this.endLegacySwmShareAdmissionWaits();
+    this.beginShutdown();
     // Fence ACK routes, retries, and self sends before shutdown awaits.
     const storageACKDrain = this.storageACKRegistrationRuntime.closeAndDrain();
     void storageACKDrain.catch(() => {});

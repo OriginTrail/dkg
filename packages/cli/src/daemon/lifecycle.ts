@@ -3779,7 +3779,7 @@ async function runDaemonInnerWithStartupOwnership(
       state: daemonState, publisherControl: publisherState.runtime?.control,
       removeApiPort,
       log,
-      endShareAdmissionWaits: () => agent.endLegacySwmShareAdmissionWaits(),
+      beginAgentShutdown: () => agent.beginShutdown(),
       endWriteReadinessWaits: endContextGraphWriteReadinessWaits,
       stopCatchupTriggers,
       endCpuProfile: () => daemonCpuProfiles.end(),

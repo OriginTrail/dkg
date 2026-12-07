@@ -469,7 +469,33 @@ describe('SyncedSubGraphRegistration', () => {
       .toBe(`did:dkg:agent:${SYNCED_SUB_GRAPH_CREATED_BY_FALLBACK}`);
   });
 
-  it('reads nothing for rows outside any sub-graph or of a name the node admitted, and settles a name once', async () => {
+  it('runs each committed follow-up even when a later registration fails', async () => {
+    const store = newStore();
+    const insert = store.insert.bind(store);
+    let failSecond = true;
+    vi.spyOn(store, 'insert').mockImplementation(async (quads, ...rest) => {
+      if (failSecond && quads.some(q => q.object === `${DKG}SubGraph` && q.subject.endsWith('/drafts'))) {
+        throw new Error('second registration failed');
+      }
+      return insert(quads, ...rest);
+    });
+    const registration = new SyncedSubGraphRegistration({ store, writeLocks: new Map(),
+      admittedNames: async () => [], isKnownChildContextGraph: async () => false });
+    const rows = [row(subGraphMeta), row(contextGraphSharedMemoryUri(CG, 'drafts'))];
+    const committed: string[] = [];
+    const followup = (name: string, quads: readonly Quad[]) => {
+      expect(quads.some(q => q.object === `${DKG}SubGraph`)).toBe(true);
+      committed.push(name);
+    };
+    await expect(registration.registerFor(CG, rows, followup)).rejects.toThrow('second registration failed');
+    expect(committed).toEqual([SUB]);
+    expect(await registrationRows(store)).not.toEqual([]);
+    failSecond = false;
+    await registration.registerFor(CG, rows, followup);
+    expect(committed).toEqual([SUB, 'drafts']);
+  });
+
+  it('reads nothing for rows outside any sub-graph or of a name the node admitted, and rechecks previously registered names', async () => {
     const store = newStore();
     const query = vi.spyOn(store, 'query');
     const admittedNames = vi.fn(async () => [SUB]);
@@ -489,8 +515,8 @@ describe('SyncedSubGraphRegistration', () => {
 
     expect(await registration.registerFor(CG, [row(contextGraphSharedMemoryUri(CG, 'drafts'))])).toEqual(['drafts']);
     expect(await registration.registerFor(CG, [row(contextGraphSharedMemoryUri(CG, 'drafts'))])).toEqual([]);
-    // One registration check for `drafts`, none for the admitted name.
-    expect(query).toHaveBeenCalledOnce();
-    expect(isKnownChildContextGraph).toHaveBeenCalledExactlyOnceWith(CG, 'drafts');
+    // No settled cache: durable registration is rechecked, but never inserted twice.
+    expect(query).toHaveBeenCalledTimes(2);
+    expect(isKnownChildContextGraph).toHaveBeenCalledTimes(2);
   });
 });

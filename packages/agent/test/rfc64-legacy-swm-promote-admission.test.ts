@@ -598,7 +598,7 @@ describe("the agent's promote seam (real agent wiring)", () => {
     await vi.advanceTimersByTimeAsync(5_000);
     expect(await settled(wait)).toEqual({ done: false });
 
-    agent.endLegacySwmShareAdmissionWaits();
+    agent.beginShutdown();
     expect(await settled(wait)).toEqual({ done: true, value: undefined });
     let refusal: any;
     try {
