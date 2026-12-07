@@ -961,7 +961,6 @@ export const COPY = {
   "browse.filter.all": "All",
   "browse.filter.plan": "On my plan",
   "browse.filter.tools": "Tools",
-  "browse.filter.verified": "Weights verified",
   "browse.sort": "Sort",
   "browse.sort.price": "Sorted by price",
   "browse.sort.name": "Sorted by name",

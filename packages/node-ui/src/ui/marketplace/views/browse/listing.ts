@@ -1,5 +1,5 @@
 // Browse's list from what the node already answers: search over services
-// and sellers, four filters, a sort, models apart from knowledge, and the
+// and sellers, three filters, a sort, models apart from knowledge, and the
 // sellers with what matters about them now. Filters and search run in the
 // page; the node is asked nothing more.
 import type { Budget, CatalogAnswer, Service } from '../../api/types.js';
@@ -7,13 +7,12 @@ import type { SellerSummary } from '../../api/pending-types.js';
 import { isKnowledge, sellerLabel, serviceName } from './bits.js';
 import { sellerName } from '../../shared.js';
 
-export type Filter = 'all' | 'plan' | 'tools' | 'verified';
+export type Filter = 'all' | 'plan' | 'tools';
 export type Sort = 'price' | 'name' | 'sellers';
-export const FILTERS: ReadonlyArray<{ id: Filter; key: 'browse.filter.all' | 'browse.filter.plan' | 'browse.filter.tools' | 'browse.filter.verified' }> = [
+export const FILTERS: ReadonlyArray<{ id: Filter; key: 'browse.filter.all' | 'browse.filter.plan' | 'browse.filter.tools' }> = [
   { id: 'all', key: 'browse.filter.all' },
   { id: 'plan', key: 'browse.filter.plan' },
   { id: 'tools', key: 'browse.filter.tools' },
-  { id: 'verified', key: 'browse.filter.verified' },
 ];
 
 /** A seller of the list: its summary where the node gives one, else what the catalog's offers say of it. */
@@ -56,7 +55,6 @@ export function listing(catalog: CatalogAnswer, o: { q: string; filter: Filter; 
     if (o.filter === 'plan') return o.onPlan.has(s.serviceId) || !!s.covered;
     // Only models a seller's quote says take tool calls: one whose support is not known yet is left out.
     if (o.filter === 'tools') return !isKnowledge(s) && s.tools === true;
-    if (o.filter === 'verified') return !isKnowledge(s) && s.offers.length > 0 && s.offers.every((x) => x.provenance === 'weights-pinned');
     return true;
   });
   const by = (a: Service, b: Service): number => {
