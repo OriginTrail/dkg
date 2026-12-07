@@ -27,9 +27,9 @@ import {
   withAddedService,
   writeDurably,
 } from '@origintrail-official/dkg-marketplace';
-import { dkgDir, saveConfig, type DkgConfig } from '../../config.js';
+import { dkgDir, type DkgConfig } from '../../config.js';
 import { readBody, SMALL_BODY_BYTES } from '../http-utils.js';
-import { marketplaceRestartNeeded, saveMarketplaceBlock } from '../marketplace-saved-config.js';
+import { marketplaceRestartNeeded, saveConfigAtomically, saveMarketplaceBlock } from '../marketplace-saved-config.js';
 import type { RequestContext } from './context.js';
 import { SellerRouteRefusal, adminOnly, answerSellerRoute } from './marketplace-seller-reads.js';
 
@@ -76,7 +76,7 @@ async function addService(ctx: RequestContext) {
       await writeDurably(keyFile, `${setup.backendKey}\n`);
     }
     try {
-      await saveConfig(config);
+      await saveConfigAtomically(config);
     } catch (err) {
       if (keyFile !== undefined) await rm(keyFile, { force: true });
       throw err;

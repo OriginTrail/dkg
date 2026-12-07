@@ -134,8 +134,10 @@ describe('adding a service', () => {
     expect(await api('POST', '/api/marketplace/seller/offerings', { setup: { kind: 'graph-operation', config: {} }, fromEpoch: epoch + 1 })).toMatchObject({ status: 400 });
     expect(await api('POST', '/api/marketplace/seller/offerings', { setup: { ...SETUP, config: { ...SETUP.config, pricePerUnit: '0' } }, fromEpoch: epoch + 1 })).toMatchObject({ status: 400, body: { error: expect.stringMatching(/pricePerUnit/) } });
     // A provenance an offer cannot carry, with a key pasted: refused before anything is kept.
-    expect(await api('POST', '/api/marketplace/seller/offerings', { setup: { ...SETUP, config: { ...SETUP.config, provenance: 'upstream-clamed' }, backendKey: KEY }, fromEpoch: epoch + 1 }))
-      .toMatchObject({ status: 400, body: { code: 'InvalidRequest', error: expect.stringMatching(/provenance must be weights-pinned or upstream-claimed/) } });
+    for (const provenance of ['upstream-clamed', 'self-reported', 7]) {
+      expect(await api('POST', '/api/marketplace/seller/offerings', { setup: { ...SETUP, config: { ...SETUP.config, provenance }, backendKey: KEY }, fromEpoch: epoch + 1 }))
+        .toMatchObject({ status: 400, body: { code: 'InvalidRequest', error: expect.stringMatching(/provenance must be weights-pinned or upstream-claimed/) } });
+    }
     await expect(stat(join(home, 'marketplace', 'backend-keys', `${A}.key`))).rejects.toMatchObject({ code: 'ENOENT' });
     config = { nodeRole: 'edge', marketplace: { enabled: false } } as unknown as DkgConfig;
     expect(await api('POST', '/api/marketplace/seller/offerings', { setup: SETUP, fromEpoch: epoch + 1 })).toMatchObject({ status: 409, body: { code: 'NotCoreNode' } });
@@ -154,6 +156,15 @@ describe('adding a service', () => {
     expect(JSON.stringify(answer.body)).not.toContain(KEY);
     await expect(stat(join(home, 'marketplace', 'backend-keys', `${A}.key`))).rejects.toMatchObject({ code: 'ENOENT' });
     expect(config.marketplace).toEqual({ enabled: false });
+  });
+
+  it('replaces a config already saved with a file written whole, as the settings routes do', async () => {
+    await writeFile(join(home, 'config.json'), `${JSON.stringify(config)}\n`);
+    const before = await stat(join(home, 'config.json'));
+    expect(await api('POST', '/api/marketplace/seller/offerings', { setup: SETUP, fromEpoch: epoch + 1 })).toMatchObject({ status: 200 });
+    expect((await stat(join(home, 'config.json'))).ino).not.toBe(before.ino);
+    const saved = JSON.parse(await readFile(join(home, 'config.json'), 'utf8')) as DkgConfig;
+    expect(saved.marketplace).toMatchObject({ seller: { enabled: true, services: [{ model: SETUP.config.model, listFromEpoch: epoch + 1 }] } });
   });
 });
 
