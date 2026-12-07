@@ -23,18 +23,16 @@ type Page =
   | { kind: 'branch'; children: readonly PagedInventoryRoot[] };
 interface EncodedPage { ref: PagedInventoryRoot; text: string; page: Page }
 interface Step { ref: PagedInventoryRoot; children: readonly PagedInventoryRoot[] }
-export interface PagedInventoryProof { readonly pages: readonly string[] }
 export interface PagedInventoryPatch {
   readonly before: Root;
   readonly after: Root;
   readonly status: 'existing' | 'absent' | 'applied';
 }
 const MAX_PAGE_BYTES = 16_384;
-const MAX_PATH = 65;
 const utf8 = new TextDecoder('utf-8', { fatal: true });
 const hex = /^[0-9a-f]*$/u;
 
-/** A page, proof or stored identity index that does not match its authenticated commitment. */
+/** A page or stored identity index that does not match its authenticated commitment. */
 export class PagedInventoryIntegrityError extends Error {
   constructor(message: string) {
     super('private SWM inventory: ' + message);
@@ -124,32 +122,6 @@ function sameKey(row: SwmAuthorInventoryRowV1, kaUal: string): void {
   if (row.kaUal !== kaUal) fail('asset hash collision');
 }
 
-/** The caller verifies the signed scope, author and current root before accepting this proof.
- * An authenticated divergent child prefix proves absence without disclosing its row.
- */
-export function verifyPagedInventoryProof(
-  namespace: string, root: Root, kaUal: string, proof: PagedInventoryProof,
-): SwmAuthorInventoryRowV1 | null {
-  checkNamespace(namespace);
-  if (!Array.isArray(proof.pages) || proof.pages.length > MAX_PATH) fail('invalid proof size');
-  const key = keyFor(kaUal);
-  let cursor = root;
-  let position = 0;
-  let found: SwmAuthorInventoryRowV1 | null = null;
-  while (cursor !== null) {
-    checkRef(cursor);
-    if (!key.startsWith(cursor.id)) break;
-    const page = decode(namespace, cursor, proof.pages[position++]!);
-    if (page.kind === 'leaf') {
-      sameKey(page.row, kaUal);
-      found = page.row;
-      break;
-    }
-    cursor = page.children[childIndex(cursor.id, page.children, key)] ?? null;
-  }
-  if (position !== proof.pages.length) fail('unused proof pages');
-  return found;
-}
 /** Verify the complete bounded catalog set against the authenticated root in traversal order. */
 export function verifyPagedCatalogRows(namespace: string, root: Root, pages: readonly string[]): readonly SwmAuthorInventoryRowV1[] {
   const count = root?.count ?? 0;
@@ -234,13 +206,11 @@ export class PagedInventoryIndex {
   private walk(root: Root, key: string) {
     let cursor = root;
     const path: Step[] = [];
-    const pages: string[] = [];
     let row: SwmAuthorInventoryRowV1 | null = null;
     while (cursor !== null) {
       checkRef(cursor);
       if (!key.startsWith(cursor.id)) break;
       const loaded = this.load(cursor);
-      pages.push(loaded.text);
       if (loaded.page.kind === 'leaf') {
         row = loaded.page.row;
         break;
@@ -249,17 +219,12 @@ export class PagedInventoryIndex {
       path.push({ ref: cursor, children });
       cursor = children[childIndex(cursor.id, children, key)] ?? null;
     }
-    return { cursor, row, path, pages };
+    return { cursor, row, path };
   }
   get(root: Root, kaUal: string): SwmAuthorInventoryRowV1 | null {
     const row = this.walk(root, keyFor(kaUal)).row;
     if (row) sameKey(row, kaUal);
     return row;
-  }
-  prove(root: Root, kaUal: string): PagedInventoryProof {
-    const found = this.walk(root, keyFor(kaUal));
-    if (found.row) sameKey(found.row, kaUal);
-    return Object.freeze({ pages: Object.freeze(found.pages) });
   }
   /** Catalogs can project at most one bucket. Oversized roots need no page reads. */
   catalogPages(root: Root): readonly string[] {

@@ -22,7 +22,6 @@ import {
   parseSignedLocalSwmInventoryHead,
   snapshotLocalSwmInventoryRows,
   type AuthorCatalogScopeV1,
-  type Digest32V1,
   type SwmAuthorInventoryRowV1,
   type SwmAuthorInventoryScopeV1,
   type LocalSwmInventorySnapshot,
@@ -37,7 +36,7 @@ import {
 } from './inventory-v1/exact-record.js';
 
 import type { PagedCatalogEvidence } from './inventory-v1/swm-author-inventory-contracts.js';
-import { verifyPagedInventoryHead } from './inventory-v1/paged-inventory-head.js';
+import { parsePagedInventoryHead } from './inventory-v1/paged-inventory-head.js';
 import { verifyPagedCatalogRows } from './inventory-v1/paged-inventory.js';
 
 export const RFC64_SWM_INVENTORY_CATALOG_TARGET_MAX_ROWS_V1 =
@@ -192,8 +191,8 @@ function checkCatalogCapacity(count: number): void {
 
 async function authenticateCatalogSnapshot(source: PrepareRfc64SwmInventoryCatalogTargetInputV1['snapshot']) {
   if (source && typeof source === 'object' && 'pages' in source) {
-    const { head, pages } = source;
-    verifyPagedInventoryHead(head, head.payload.namespace as Digest32V1, head.issuer);
+    const head = parsePagedInventoryHead(source.head);
+    const { pages } = source;
     checkCatalogCapacity(head.payload.root?.count ?? 0);
     return {
       rows: verifyPagedCatalogRows(head.payload.namespace, head.payload.root, pages),

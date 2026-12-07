@@ -22,7 +22,9 @@ import { isInventoryPersistenceFailure } from '../src/rfc64/inventory-persistenc
 import { openInventoryV1, type Rfc64InventoryV1Foundation } from '../src/rfc64/inventory-v1/index.js';
 import { MAX_PAGED_SWM_INVENTORY_ROWS_V1 } from '../src/rfc64/inventory-v1/paged-inventory-authority.js';
 import { PagedInventoryIndex, verifyPagedCatalogRows } from '../src/rfc64/inventory-v1/paged-inventory.js';
-import type { SignedPagedInventoryHead } from '../src/rfc64/inventory-v1/paged-inventory-head.js';
+import {
+  decodeStoredPagedInventoryHead, parsePagedInventoryHead, signPagedInventoryHead, type SignedPagedInventoryHead,
+} from '../src/rfc64/inventory-v1/paged-inventory-head.js';
 import { planRfc64InventoryRollbackV1, prepareRfc64InventoryForRollbackV1 } from '../src/rfc64/inventory-v1/rollback.js';
 import { resolveRfc64InventoryDatabasePathV1 } from '../src/rfc64/persistence-layout-v1.js';
 import {
@@ -508,6 +510,37 @@ describe('registered private SWM inventories that outgrow the flat head', () => 
     } finally {
       vi.doUnmock(sql);
       vi.resetModules();
+    }
+  });
+});
+
+describe('paged inventory heads', () => {
+  it('reads a stored head back through one parser, which pins its scope and author and bounds its text', async () => {
+    const { home, store } = await pagedInventory([0, 1, 2]);
+    store.close();
+    const database = new DatabaseSync(resolveRfc64InventoryDatabasePathV1(home), { readOnly: true });
+    let text: string;
+    try {
+      text = String(database.prepare('SELECT head_json FROM rfc64_swm_paged_heads WHERE namespace=?').get(SCOPE_DIGEST)!.head_json);
+    } finally { database.close(); }
+    const head = decodeStoredPagedInventoryHead(text, { namespace: SCOPE_DIGEST, issuer: AUTHOR });
+    expect(head).toEqual(JSON.parse(text));
+    expect(head.payload.root?.count).toBe(3);
+    // Unpinned, the namespace must still be the scope's digest and the issuer its author.
+    expect(parsePagedInventoryHead(JSON.parse(text))).toEqual(head);
+    expect(() => decodeStoredPagedInventoryHead(text, { namespace: computeSwmAuthorInventoryScopeDigestV1(PUBLIC_SCOPE) })).toThrow(/authority/);
+    expect(() => decodeStoredPagedInventoryHead(text, { issuer: OTHER_AUTHOR })).toThrow(/authority/);
+    expect(() => decodeStoredPagedInventoryHead(text.padEnd(8193, ' '))).toThrow(/stored/);
+    for (const value of [null, 42, Buffer.from(text)]) expect(() => decodeStoredPagedInventoryHead(value)).toThrow(/stored/);
+  });
+
+  it('refuses a signed head whose root breaks the page rules', async () => {
+    for (const root of [{ id: 'a', digest: 'cd'.repeat(32), count: 1 }, { id: 'a'.repeat(64), digest: 'cd'.repeat(32), count: 2 }]) {
+      const head = await signPagedInventoryHead({
+        namespace: SCOPE_DIGEST, scope: SCOPE, issuer: AUTHOR, root, previous: null, issuedAt: ISSUED_AT,
+        signer: { issuer: AUTHOR, signDigest: (digest) => wallet.signMessage(digest) },
+      });
+      expect(() => parsePagedInventoryHead(head)).toThrow(/root/);
     }
   });
 });

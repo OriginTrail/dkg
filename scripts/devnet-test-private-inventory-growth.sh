@@ -94,15 +94,26 @@ paged_inventories() {
   ' "$INVENTORY_DB"
 }
 
-# restart_node [threshold]: bounce the node, with the threshold set or with the variable unset.
+# started_at: when the daemon answering on the node's port started (empty when none answers).
+started_at() { field "$(body_of "$(api "$TARGET" GET /api/info)")" startedAt; }
+
+# restart_node [threshold]: restart the node, with the threshold set or with the
+# variable unset, and wait until a new daemon is ready. Fails when the restart
+# command fails or no new daemon answers: the daemon that answered before the
+# restart never counts as the restarted one.
 restart_node() {
-  local attempt
+  local before now attempt
+  before="$(started_at || true)"
   if [ -n "${1:-}" ]; then
-    env "$THRESHOLD_ENV=$1" "$REPO_ROOT/scripts/devnet.sh" restart-node "$TARGET" >/dev/null 2>&1 || true
+    env "$THRESHOLD_ENV=$1" "$REPO_ROOT/scripts/devnet.sh" restart-node "$TARGET" >/dev/null 2>&1 || return 1
   else
-    env -u "$THRESHOLD_ENV" "$REPO_ROOT/scripts/devnet.sh" restart-node "$TARGET" >/dev/null 2>&1 || true
+    env -u "$THRESHOLD_ENV" "$REPO_ROOT/scripts/devnet.sh" restart-node "$TARGET" >/dev/null 2>&1 || return 1
   fi
-  for attempt in $(seq 1 90); do node_up "$TARGET" && return 0; sleep 2; done
+  for attempt in $(seq 1 90); do
+    now="$(started_at || true)"
+    [ -n "$now" ] && [ "$now" != "$before" ] && node_up "$TARGET" && return 0
+    sleep 2
+  done
   return 1
 }
 

@@ -11,6 +11,7 @@ import {
   parseSignedLocalSwmInventoryHead,
   snapshotLocalSwmInventoryRows,
   parseCanonicalDecimalU64,
+  SwmAuthorInventoryCodecErrorV1,
   type DecimalU64V1,
   type Digest32V1,
   type SignedLocalSwmInventoryHead,
@@ -102,14 +103,7 @@ export async function maintainRfc64SwmAuthorInventoryV1(
       operation: 'upsert',
       plan: (current, attempt) => {
         const mutation = Object.freeze({ kind: 'upsert' as const, row: prepared.row });
-        const transition = applySwmAuthorInventoryMutationV1(current?.rows ?? [], mutation);
-        if (transition.status === 'applied' && prepared.pageAboveBytes !== undefined
-          && localSwmInventoryCommitment(transition.rows).byteLength > prepared.pageAboveBytes) {
-          throw new Rfc64SwmAuthorInventoryProducerErrorV1(
-            'swm-inventory-producer-paging-required',
-            `the next inventory exceeds ${prepared.pageAboveBytes} canonical bytes`,
-          );
-        }
+        const transition = flatUpsertTransition(current, mutation, prepared.pageAboveBytes);
         if (transition.status === 'existing') {
           if (current === null) {
             throw new Rfc64SwmAuthorInventoryProducerErrorV1(
@@ -138,6 +132,31 @@ export async function maintainRfc64SwmAuthorInventoryV1(
         snapshot: committed.snapshot,
       }),
     },
+  );
+}
+
+/**
+ * The next flat row set. Where the lane pages, a set past the threshold moves
+ * to pages instead, and so does one past the flat row or byte limit, which no
+ * flat head can hold: an inventory already at that limit converts on its next
+ * share instead of failing it.
+ */
+function flatUpsertTransition(
+  current: LocalSwmInventorySnapshot | null,
+  mutation: Readonly<{ kind: 'upsert'; row: SwmAuthorInventoryRowV1 }>,
+  pageAboveBytes: number | undefined,
+) {
+  if (pageAboveBytes === undefined) return applySwmAuthorInventoryMutationV1(current?.rows ?? [], mutation);
+  try {
+    const transition = applySwmAuthorInventoryMutationV1(current?.rows ?? [], mutation);
+    if (transition.status !== 'applied'
+      || localSwmInventoryCommitment(transition.rows).byteLength <= pageAboveBytes) return transition;
+  } catch (cause) {
+    if (!(cause instanceof SwmAuthorInventoryCodecErrorV1) || cause.code !== 'swm-inventory-too-large') throw cause;
+  }
+  throw new Rfc64SwmAuthorInventoryProducerErrorV1(
+    'swm-inventory-producer-paging-required',
+    `the next inventory exceeds ${pageAboveBytes} canonical bytes`,
   );
 }
 
