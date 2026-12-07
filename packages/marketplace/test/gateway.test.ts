@@ -432,6 +432,8 @@ describe('the router', () => {
     router.measured(1n, 5);
     expect(await router.pick(SERVICE, 1, 100n)).toEqual({ seller: 2n, peerId: 'peer-2', pricePerUnit: 20n });
     expect(await routerWith([1n]).pick(SERVICE, 1, 100n)).toMatchObject({ seller: 1n });
+    // A `pinned` that answers with an array, its earlier answer, pins the sellers in it.
+    expect(await routerWith(async () => [1n]).pick(SERVICE, 1, 100n)).toMatchObject({ seller: 1n });
     // Sticky: the cheaper seller that appears later does not take over.
     list.push(offer(7n, 15n));
     expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 2n });
@@ -440,6 +442,8 @@ describe('the router', () => {
     clock += 5 * 60_000;
     await router.pick(SERVICE, 1, 100n);
     expect(quoted.filter((p) => p === 'peer-2')).toHaveLength(2);
+    // A `pinned` that answers with nothing, as one written in JavaScript may, pins none: the cheapest is first.
+    expect(await routerWith(async () => null as never).pick(SERVICE, 1, 100n)).toMatchObject({ seller: 7n });
   });
 
   /** A service of a plan, as `plan.json` holds it. */
