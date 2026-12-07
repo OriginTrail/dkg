@@ -21,6 +21,7 @@ import {
 } from '@origintrail-official/dkg-publisher';
 import { asyncAdmissionUsage } from '@origintrail-official/dkg-core';
 import { createClaimFailureBackoff } from './claim-failure-backoff.js';
+import { createPromoteClaimDispatch, type WorkerSlot } from './async-promote-claim-dispatch.js';
 import { logPromoteAttemptFailure, promoteAttemptAuthorityReason, promoteFailureReason } from './async-promote-attempt-diagnostics.js';
 import {
   classifyPromoteError,
@@ -475,12 +476,6 @@ export async function runPromoteJob<T extends { promotedCount: number; shareEvid
   }
 }
 
-interface WorkerSlot {
-  workerId: string;
-  inFlight: Promise<void> | null;
-  tickInFlight: Promise<boolean> | null;
-}
-
 interface WorkerShareBatchScope {
   candidates: Map<string, number>;
   batch?: QueuedShareBatch;
@@ -522,7 +517,6 @@ export function createPromoteWorkerSupervisor(config: PromoteWorkerConfig): Prom
   let detachWorkScheduler: (() => void) | null = null;
   let wakeRequested = false;
   let wakeLoop: Promise<void> | null = null;
-  let batchTickInFlight: Promise<number> | null = null;
   let lifecycleAbortController: AbortController | null = null;
   let shareBatchScope: WorkerShareBatchScope = { candidates: new Map() };
   let counters: PromoteWorkerCounters = freshCounters();
@@ -611,24 +605,6 @@ export function createPromoteWorkerSupervisor(config: PromoteWorkerConfig): Prom
     const delayMs = claimFailureBackoff.recordFailure();
     scheduleClaimRetry(delayMs);
     log(`claimNext error on ${workerId}; retrying in ${delayMs}ms: ${cause instanceof Error ? cause.message : String(cause)}`);
-  }
-
-  async function tickSlot(slot: WorkerSlot): Promise<boolean> {
-    if (shuttingDown || slot.inFlight) return false;
-    if (!claimFailureBackoff.isDue()) return false;
-    const shutdownSignal = lifecycleAbortController?.signal;
-    let claimed: PromoteJob | null;
-    try {
-      claimed = await asyncAdmissionUsage.timeShareClaim(() => config.agent.promoteQueue.claimNext(slot.workerId));
-      claimFailureBackoff.reset();
-      clearClaimRetryTimer();
-    } catch (err: unknown) {
-      recordClaimFailure(slot.workerId, err);
-      return false;
-    }
-    if (!claimed || shutdownSignal?.aborted) return false;
-    startClaimedJob(slot, claimed, shutdownSignal);
-    return true;
   }
 
   function startClaimedJob(slot: WorkerSlot, claimed: PromoteJob, shutdownSignal?: AbortSignal): void {
@@ -726,52 +702,13 @@ export function createPromoteWorkerSupervisor(config: PromoteWorkerConfig): Prom
     slot.inFlight = run;
   }
 
-  function scheduleTick(slot: WorkerSlot): Promise<boolean> {
-    if (slot.tickInFlight) return slot.tickInFlight;
-    const run = tickSlot(slot).finally(() => {
-      if (slot.tickInFlight === run) {
-        slot.tickInFlight = null;
-      }
-    });
-    slot.tickInFlight = run;
-    return run;
-  }
-
-  async function tickAllOnce(): Promise<number> {
-    if (batchTickInFlight) return batchTickInFlight;
-    if (shuttingDown || !claimFailureBackoff.isDue()) return 0;
-    const availableSlots = slots.filter(slot => slot.inFlight === null && slot.tickInFlight === null);
-    const claimAvailable = config.agent.promoteQueue.claimAvailable?.bind(config.agent.promoteQueue);
-    if (claimAvailable && availableSlots.length > 1) {
-      const shutdownSignal = lifecycleAbortController?.signal;
-      const run = (async () => {
-        let result: Awaited<ReturnType<typeof claimAvailable>>;
-        try {
-          result = await asyncAdmissionUsage.timeShareClaim(() => claimAvailable(availableSlots.map(slot => slot.workerId)));
-        } catch (cause) {
-          recordClaimFailure(availableSlots[0]!.workerId, cause);
-          return 0;
-        }
-        if (shutdownSignal?.aborted) return 0;
-        if (result.failure) recordClaimFailure(availableSlots[result.claims.length]!.workerId, result.failure.cause);
-        else {
-          claimFailureBackoff.reset();
-          clearClaimRetryTimer();
-        }
-        result.claims.forEach((job, index) => startClaimedJob(availableSlots[index]!, job, shutdownSignal));
-        return result.claims.length;
-      })().finally(() => { batchTickInFlight = null; });
-      batchTickInFlight = run;
-      return run;
-    }
-    let picked = 0;
-    for (const slot of availableSlots) {
-      const claimed = await scheduleTick(slot);
-      if (!claimed) break;
-      picked += 1;
-    }
-    return picked;
-  }
+  const claimDispatch = createPromoteClaimDispatch({
+    queue: config.agent.promoteQueue, slots,
+    canClaim: () => !shuttingDown && claimFailureBackoff.isDue(),
+    currentSignal: () => lifecycleAbortController?.signal,
+    claimSucceeded: () => { claimFailureBackoff.reset(); clearClaimRetryTimer(); },
+    recordClaimFailure, startClaimedJob,
+  });
 
   function requestWake(): void {
     if (!started || shuttingDown) return;
@@ -780,7 +717,7 @@ export function createPromoteWorkerSupervisor(config: PromoteWorkerConfig): Prom
     const run = (async () => {
       do {
         wakeRequested = false;
-        await tickAllOnce();
+        await claimDispatch.tickAllOnce();
       } while (wakeRequested && !shuttingDown);
     })()
       .catch((err: unknown) => {
@@ -796,11 +733,11 @@ export function createPromoteWorkerSupervisor(config: PromoteWorkerConfig): Prom
   }
 
   function activeShutdownSlotCount(): number {
-    return Math.max(batchTickInFlight ? 1 : 0, slots.filter((s) => s.tickInFlight || s.inFlight).length);
+    return Math.max(claimDispatch.batchTickInFlight ? 1 : 0, slots.filter((s) => s.tickInFlight || s.inFlight).length);
   }
 
   async function drainForShutdown(): Promise<number> {
-    await batchTickInFlight;
+    await claimDispatch.batchTickInFlight;
     const pendingTicks = slots.map((s) => s.tickInFlight).filter((p): p is Promise<boolean> => p !== null);
     if (pendingTicks.length > 0) {
       await Promise.allSettled(pendingTicks);
@@ -906,7 +843,7 @@ export function createPromoteWorkerSupervisor(config: PromoteWorkerConfig): Prom
       started = false;
     },
     async tickOnce() {
-      return tickAllOnce();
+      return claimDispatch.tickAllOnce();
     },
     getCounters() {
       return { ...counters };

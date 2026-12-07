@@ -14,6 +14,7 @@ import { countPromoteJobsByState, listAllPromoteJobs, listPromoteJobsForSelector
 import type { PromoteListingHost } from './promote-job-page.js';
 import { sweepPostCommitFailures } from './promote-post-commit-sweep.js';
 import { isBoundPromoteJob, snapshotPromoteRequest, claimPromoteJob } from './bound-promote-job.js';
+import { persistAvailablePromoteClaims } from './async-promote-claim-writes.js';
 import { DEFAULT_PROMOTE_RETRY_TUNING } from './promote-retry-policy.js';
 import { countLeaseRecovery, isAutomaticallyRecoverablePostCommitFailure, missingStorageLaneForAuthorOnlyJob, promoteFailureTransition, requiresManualInspection } from './async-promote-recovery-policy.js';
 /** RDF queue: immutable bound replay or conservative legacy recovery; one owner per assertion. */
@@ -339,14 +340,13 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
     if (workerIds.some(id => !id || typeof id !== 'string')) throw new Error('workerId is required');
     const workers = [...workerIds];
     if (new Set(workers).size !== workers.length) throw new Error('worker IDs must be distinct');
-    const claims: PromoteJob[] = [];
-    if (workers.length === 0) return { claims };
+    if (workers.length === 0) return { claims: [] };
     return this.withMutationLock('claimNext', async () => {
       await this.ensureGraph();
-      if (this.paused) return { claims };
+      if (this.paused) return { claims: [] };
 
       const now = this.now();
-      if (this.workScheduler && now < this.nextIdleClaimAt) return { claims };
+      if (this.workScheduler && now < this.nextIdleClaimAt) return { claims: [] };
       await this.reconcileExpiredRunning(now);
       const jobs = await this.listUnlocked(
         { state: [...ACTIVE_PROMOTE_STATES] },
@@ -380,30 +380,15 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
           }
           return deadline;
         }, now + 1_000);
-        return { claims };
+        return { claims: [] };
       }
 
-      // listUnlocked sorted once; filtering preserves the claim order.
-      let failure: { cause: unknown } | undefined;
-      const durability = workers.length > 1 ? 'next-flush' : 'flush';
-      for (const next of eligible) {
-        if (claims.length === workers.length) break;
-        if (claims.some(active => this.jobsShareClaimLane(active, next))) continue;
-        try {
-          const claimed = claimPromoteJob(next, workers[claims.length]!, this.now(), this.effectiveLeaseMs, this.claimTokenGenerator());
-          await this.writeJob(claimed, durability);
-          claims.push(claimed);
-        } catch (cause) {
-          failure = { cause };
-          break;
-        }
-      }
-      if (durability === 'next-flush' && claims.length > 0) {
-        // One snapshot covers all proved claims. A failed flush leaves all leases to normal queue recovery.
-        try { await this.store.flush?.(); }
-        catch (cause) { return { claims: [], failure: { cause } }; }
-      }
-      return failure ? { claims, failure } : { claims };
+      return persistAvailablePromoteClaims(workers, eligible, {
+        sharesLane: (left, right) => this.jobsShareClaimLane(left, right),
+        claim: (job, workerId) => claimPromoteJob(job, workerId, this.now(), this.effectiveLeaseMs, this.claimTokenGenerator()),
+        write: (job, durability) => this.writeJob(job, durability),
+        flush: () => this.store.flush?.(),
+      });
     });
   }
 

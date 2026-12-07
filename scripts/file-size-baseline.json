@@ -95,7 +95,7 @@
     "packages/cli/src/daemon/routes/pca.ts": 899,
     "packages/cli/src/daemon/routes/query.ts": 1222,
     "packages/cli/src/daemon/routes/status.ts": 1450,
-    "packages/cli/src/daemon/worker/async-promote-worker.ts": 868,
+    "packages/cli/src/daemon/worker/async-promote-worker.ts": 852,
     "packages/cli/src/mcp-setup.ts": 1081,
     "packages/cli/src/publisher-runner.ts": 1353,
     "packages/core/src/administrative-authority-objects.ts": 1169,
