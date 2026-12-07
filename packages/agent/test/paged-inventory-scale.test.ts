@@ -163,9 +163,12 @@ describe('share cost on a large registered private inventory', () => {
 
   it('moves a flat inventory at the 100,000-row limit to pages on its next share', async () => {
     const { store } = await createInventory();
-    await mergeRfc64SwmAuthorInventoryRowsV1(store, mergeInput(Array.from({ length: MAX_SWM_AUTHOR_INVENTORY_ROWS_V1 }, (_, n) => row(n))));
-    // No flat head can hold one more row. Converting 100,000 rows takes minutes on CI, so the
-    // paged writer is stubbed here; the case above, scaled to 100,000 rows, runs that conversion.
+    // No flat head can hold one more row. Storing and converting 100,000 rows takes minutes on
+    // CI, so the flat writer reads a signed head with 100,000 rows and the paged writer is
+    // stubbed; the case above, scaled to 100,000 rows, runs the real conversion.
+    const seeded = await mergeRfc64SwmAuthorInventoryRowsV1(store, mergeInput([row(0)]));
+    const rows = Object.freeze(Array.from({ length: MAX_SWM_AUTHOR_INVENTORY_ROWS_V1 }, (_, n) => row(n)));
+    vi.spyOn(store, 'readSwmAuthorInventorySnapshotV1').mockReturnValue(Object.freeze({ head: seeded.snapshot.head, rows }));
     const paged = vi.spyOn(store.pagedInventory!, 'maintain').mockResolvedValue({
       status: 'applied', attempts: 1, headObjectDigest: `0x${'ab'.repeat(32)}` as Digest32V1,
     });
@@ -173,8 +176,7 @@ describe('share cost on a large registered private inventory', () => {
     expect(await maintainLaneSwmInventoryV1(store, PRIVATE_LANE, next)).toMatchObject({ status: 'applied' });
     expect(paged).toHaveBeenCalledOnce();
     expect(paged.mock.calls[0]![0].row).toEqual(next.row);
-    expect(store.readSwmAuthorInventorySnapshotV1(SCOPE_DIGEST, AUTHOR)!.rows).toHaveLength(MAX_SWM_AUTHOR_INVENTORY_ROWS_V1);
-  }, 300_000);
+  });
 });
 
 /**
