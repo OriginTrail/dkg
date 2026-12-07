@@ -325,8 +325,10 @@ export class OfferJob<S extends { serviceId: string } = OfferedService, O extend
   }
 
   /**
-   * Run now for one service, its backoff dropped; the other services keep theirs. It is kept until a run tries it, so a
-   * run under way that fails it meanwhile does not put it back to a backoff: the run after it tries it again.
+   * Run now for one service, its backoff dropped; the other services keep theirs. It is kept until a run comes to it,
+   * which reads then whether the service is withdrawn: so a run under way that is trying it already, and fails it
+   * meanwhile, does not put it back to a backoff (the run after it tries it again), and one that has yet to come to it
+   * tries what the operator set, never what was set when the run began.
    */
   publishNow(serviceId: string): void {
     const id = serviceId.toLowerCase();
@@ -366,9 +368,8 @@ export class OfferJob<S extends { serviceId: string } = OfferedService, O extend
   private async runNow(): Promise<void> {
     const gate = this.deps.seller.gate();
     const times = await this.deps.chain.getEpochTimes();
-    const services = new Map(this.deps.seller.services().filter((s) => !this.states.withdrawn(s.serviceId)).map((s) => [s.serviceId.toLowerCase(), s]));
-    for (const serviceId of new Set([...services.keys(), ...Object.keys(this.records)])) {
-      const service = services.get(serviceId);
+    const named = new Map(this.deps.seller.services().map((s) => [s.serviceId.toLowerCase(), s]));
+    for (const serviceId of new Set([...named.keys(), ...Object.keys(this.records)])) {
       this.closed.delete(serviceId);
       if (!gate.open || gate.domain === undefined) {
         this.closed.add(serviceId);
@@ -376,7 +377,10 @@ export class OfferJob<S extends { serviceId: string } = OfferedService, O extend
       }
       const failure = this.failures.get(serviceId);
       if (failure && times.now < failure.retryAt && !this.asked.has(serviceId)) continue;
+      // Its ask taken and its withdrawal read in one step, when its turn comes: an action taken before then is what this
+      // try publishes, and one taken after stays asked for the run after.
       this.asked.delete(serviceId);
+      const service = this.states.withdrawn(serviceId) ? undefined : named.get(serviceId);
       try {
         await this.keep(serviceId, service, { identityId: gate.identityId, domain: gate.domain }, times);
         this.failures.delete(serviceId);
