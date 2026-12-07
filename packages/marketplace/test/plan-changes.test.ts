@@ -8,7 +8,10 @@
  * sent once per key and before the plan is written, and named with what it
  * paid, by a repeat of its key too; a plan that cannot be written after it is
  * refused, retryable, naming its transaction, and a retry with its key in a
- * later epoch, after a restart, sends and writes nothing; a change made is
+ * later epoch, after a restart, sends and writes nothing; so is an addition
+ * whose answer cannot be recorded, writing no plan, and a retry with its key
+ * after a restart saves the plan, paying nothing twice, while one whose
+ * sending cannot be recorded sends nothing; a change made is
  * answered as made when reading it back fails; the plan saved keeps the
  * sellers pinned in the running epoch, so its calls keep to them until the
  * plan starts, and since when a plan saved for later put them in force, so
@@ -26,7 +29,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { MockChainAdapter, marketplaceChainOf, subscriptionIdOf, type EpochTimes, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
-import { Buyer, BuyerStore, PlanError, changePlan, parsePlan, parsePlanChange, pinnedFromPlan, refusalOf, type StandingPlanWire } from '../src/index.js';
+import { Buyer, BuyerStore, Journal, PlanError, changePlan, parsePlan, parsePlanChange, pinnedFromPlan, refusalOf, type StandingPlanWire } from '../src/index.js';
 
 const SIGNER = new ethers.Wallet(`0x${'22'.repeat(32)}`);
 const TRAC = 10n ** 18n;
@@ -296,6 +299,41 @@ describe('changePlan', () => {
     // Nothing added: the refusal names nothing.
     write.mockRejectedValueOnce(new Error('EACCES'));
     expect(await refusal(changePlan(buyer, { plan: plan(), fromEpoch: 'next' }))).toEqual({ code: 'PlanNotSaved', args: [] });
+  });
+
+  it('refuses, retryable, an addition it sent but could not record, writing no plan, and a retry with the key pays nothing twice', async () => {
+    await buyer.fund({ epoch: times.epoch, source: { kind: 'wallet' }, services: [{ serviceId: A, serviceClass: 1, value: TRAC, maxPricePerUnit: 1000n }] });
+    const topUps = vi.spyOn(chain, 'topUpFromWallet');
+    const writes = vi.spyOn(BuyerStore.prototype, 'writePlan');
+    // The top-ups' journal refuses the records of one kind, as a full disk would.
+    let failing: 'sent' | 'done' | undefined = 'sent';
+    const append = Journal.prototype.append;
+    vi.spyOn(Journal.prototype, 'append').mockImplementation(function (this: Journal<unknown>, entry: unknown) {
+      if ((entry as { type?: string }).type === failing) return Promise.reject(new Error('ENOSPC: no space left on device'));
+      return append.call(this, entry);
+    });
+    const request = { plan: plan(), fromEpoch: 'next', addNow: { epoch: 'current', services: [service(B, 2n)] }, idempotencyKey: KEY };
+    // Its sending not recorded, nothing is sent: the change fails as it is, naming no addition.
+    const unsent = await changePlan(buyer, request).catch((err: unknown) => err);
+    expect(unsent).toMatchObject({ message: 'ENOSPC: no space left on device' });
+    expect(refusalOf(unsent)).toBeNull();
+    expect(topUps).not.toHaveBeenCalled();
+    // Sent, and its answer not recorded: refused, retryable, naming its transaction, and no plan written.
+    failing = 'done';
+    expect(await refusal(changePlan(buyer, request))).toEqual({ code: 'PlanNotSaved', args: [String(times.epoch), expect.stringMatching(/^0x[0-9a-f]+$/)] });
+    expect(topUps).toHaveBeenCalledTimes(1);
+    expect(await budgetOf(B)).toBe(2n * TRAC);
+    // A retry after a restart finds it on chain and sends nothing; its answer still not recorded, it names no transaction.
+    expect(await refusal(changePlan(restarted(), request))).toEqual({ code: 'PlanNotSaved', args: [String(times.epoch)] });
+    expect(writes).not.toHaveBeenCalled();
+    expect(await stored()).toBeNull();
+    // Once its answer is recorded, a retry after a restart saves the plan, naming what it paid, and pays nothing twice.
+    failing = undefined;
+    expect((await changePlan(restarted(), request)).addedNow).toEqual({ epoch: times.epoch, txHash: null, cost: String(2n * TRAC), costTrac: '2.0' });
+    expect(writes).toHaveBeenCalledTimes(1);
+    expect((await stored()).fromEpoch).toBe(times.epoch + 1);
+    expect(topUps).toHaveBeenCalledTimes(1);
+    expect(await budgetOf(B)).toBe(2n * TRAC);
   });
 
   it('refuses an addition without a key before sending or writing anything, so no retry of it can pay twice', async () => {

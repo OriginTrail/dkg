@@ -5,7 +5,8 @@
  * plan from an epoch after the running one, paying nothing now; it adds to
  * the running epoch only what it names, once per key, and only with one,
  * refusing an addition without a key as a bad request; its refusals map to
- * their statuses, a plan it cannot write after an addition as retryable; the
+ * their statuses, a plan it cannot write after an addition as retryable, and
+ * an addition whose answer it cannot record too, naming its transaction; the
  * schedule reads with any valid token; `PUT /plan` saves a plan in force at
  * once, as before, whatever `fromEpoch` its body carries; and `dkg marketplace
  * plan set` saves through the change from the next epoch, and refuses
@@ -19,7 +20,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Command } from 'commander';
 import { ethers } from 'ethers';
 import { MockChainAdapter, marketplaceChainOf, subscriptionIdOf, type EpochTimes, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
-import { Buyer, BuyerStore } from '@origintrail-official/dkg-marketplace';
+import { Buyer, BuyerStore, Journal } from '@origintrail-official/dkg-marketplace';
 import { ApiClient } from '../src/api-client.js';
 import { registerMarketplaceCommand } from '../src/commands/marketplace.js';
 import { handleMarketplaceRoutes } from '../src/daemon/routes/marketplace.js';
@@ -119,6 +120,25 @@ describe('POST /api/marketplace/plan/changes', () => {
     expect((await change({ plan, fromEpoch: 'next', addNow: { epoch: 'current', services: [service(B, 1n)] }, idempotencyKey: KEY })).body).toMatchObject({ code: 'SubscriptionNotFound' });
     vi.spyOn(buyer!.store, 'writePlan').mockRejectedValueOnce(new Error('ENOSPC: no space left on device'));
     expect(await change({ plan, fromEpoch: 'next' })).toEqual({ status: 503, body: { error: 'PlanNotSaved()', code: 'PlanNotSaved', retryable: true } });
+  });
+
+  it('answers an addition it sent but could not record as retryable, naming its transaction, and a retry with its key saves the plan, paying nothing twice', async () => {
+    expect((await api('POST', '/api/marketplace/subscriptions', { epoch: 'current', source: { kind: 'wallet' }, services: [service(A, 10n)] })).status).toBe(200);
+    const topUps = vi.spyOn(chain, 'topUpFromWallet');
+    // The top-ups' journal cannot take an answer, as a full disk would.
+    const append = Journal.prototype.append;
+    const journal = vi.spyOn(Journal.prototype, 'append').mockImplementation(function (this: Journal<unknown>, entry: unknown) {
+      if ((entry as { type?: string }).type === 'done') return Promise.reject(new Error('ENOSPC: no space left on device'));
+      return append.call(this, entry);
+    });
+    const request = { plan: { ...plan, services: [service(A, 10n), service(B, 5n)] }, fromEpoch: 'next', addNow: { epoch: times.epoch, services: [service(B, 5n)] }, idempotencyKey: KEY };
+    const failed = await change(request);
+    expect(failed).toMatchObject({ status: 503, body: { code: 'PlanNotSaved', args: [String(times.epoch), expect.stringMatching(/^0x[0-9a-f]+$/)], retryable: true } });
+    expect(failed.body.error).toBe(`PlanNotSaved(${failed.body.args.join(', ')})`);
+    expect(await readFile(join(dir, 'plan.json'), 'utf8').catch(() => null)).toBeNull();
+    journal.mockRestore();
+    expect(await change(request)).toMatchObject({ status: 200, body: { fromEpoch: times.epoch + 1, addedNow: { epoch: times.epoch, txHash: null, cost: String(5n * TRAC) } } });
+    expect(topUps).toHaveBeenCalledTimes(1);
   });
 
   it('is refused while the marketplace is off, as every buyer route is', async () => {
