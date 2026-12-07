@@ -7,11 +7,13 @@
  * once and stays so across a restart, and a resumed one is listed again, each
  * by the action's own run of the offer job, unless its asset expired; actions
  * at the same time each keep the other's; publishing now drops one offering's
- * retry wait, even while a run under way fails it; a check asks the backend's
- * model list, spending no tokens, and keeps what it found, with no key and no
- * URL's user and password in it; the services read shows a backend's words of
- * its last failure, which may quote a buyer's call, to the node-admin token
- * alone; and the states file is kept and read back as the prices file is.
+ * retry wait, even while a run under way fails it, and a run under way
+ * publishes what an action set of an offering it has yet to reach; a check
+ * asks the backend's model list, spending no tokens, and keeps what it found,
+ * with no key and no URL's user and password in it; the services read shows a
+ * backend's words of its last failure, which may quote a buyer's call, to the
+ * node-admin token alone; and the states file is kept and read back as the
+ * prices file is.
  */
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -288,6 +290,44 @@ describe('publishing now', () => {
     // OTHER failed in the tick's run too, and keeps its wait.
     expect(tries.get(`offer-${OTHER}`)).toBe(1);
     expect(seller.offers!.listingOf(OTHER, epoch)).toMatchObject({ listed: false, problem: 'no-trac', retryAt: expect.any(Number) });
+  });
+
+  it("publishes a withdrawal from the run under way when it comes before the run reaches that offering, though its offer listed again would fail", async () => {
+    const assets = memoryAssets();
+    // Once the race is on, every publish is kept as tried: A's waits until released, and OTHER's offer listed again fails.
+    let race = false;
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const tried: Array<{ name: string; withdrawn: boolean }> = [];
+    const racing: OfferAssets = {
+      ...assets,
+      async publish(name, quads) {
+        if (!race) return assets.publish(name, quads);
+        const withdrawn = quads.some((q) => q.predicate.endsWith('withdrawn') && q.object === '"true"');
+        tried.push({ name, withdrawn });
+        if (name === `offer-${A}`) await held;
+        if (name === `offer-${OTHER}` && !withdrawn) throw Object.assign(new Error('no funds'), { code: 'NO_FUNDED_PUBLISHER_WALLET' });
+        return assets.publish(name, quads);
+      },
+    };
+    const seller = await sellerWith({ offers: racing });
+    await seller.offers!.run();
+    // Both listed; near the end of their term, the next run extends each and publishes it again, A first.
+    for (let i = 0; i < TERM_EPOCHS - 1; i++) mock.__advanceEpoch();
+    const { epoch } = await chain.getEpochTimes();
+    race = true;
+    try {
+      seller.offers!.poke();
+      // The run is publishing A's offer when OTHER is withdrawn, so OTHER's turn in it is still to come.
+      await vi.waitFor(() => expect(tried.map((t) => t.name)).toEqual([`offer-${A}`]));
+      await offeringActionView(seller, OTHER, 'withdraw');
+    } finally {
+      release();
+    }
+    // The run under way publishes OTHER's withdrawal, with no wait and no tick, and never tries its offer listed again.
+    await vi.waitFor(() => expect(seller.offers!.listingOf(OTHER, epoch)).toMatchObject({ listed: false, withdrawn: true }));
+    expect(tried.filter((t) => t.name === `offer-${OTHER}`)).toEqual([{ name: `offer-${OTHER}`, withdrawn: true }]);
+    expect(seller.offers!.listingOf(A, epoch)).toMatchObject({ listed: true, withdrawn: false });
   });
 
   it("drops one offering's retry wait and runs the job, and needs the job and a service the seller sells", async () => {
