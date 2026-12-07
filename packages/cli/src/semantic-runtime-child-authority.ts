@@ -41,6 +41,7 @@ export interface PinnedApprovalVisitor<N, R> {
  * reached, and each approval's own pins once, the first time it is reached. The walk decides nothing: its visitor
  * checks each approval and pin, in its own order, and ends the walk by a refusal or a throw. Pins are by digest, so no
  * approval pins one above it; how deep the tree may nest is the visitor's to check.
+ * Managed catalogs supply an indexed resolver; callers with a standalone approval list may pass that list.
  */
 export function walkPinnedApprovals<N, R>(
   bindings: readonly SemanticProgramBinding[] | ((graph: string, operation: string) => SemanticProgramBinding | undefined) | undefined,
