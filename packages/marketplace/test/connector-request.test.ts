@@ -155,15 +155,21 @@ describe("a backend's refusal", () => {
     await expect(connectorOf({ kind: 'openai', baseUrl: 'http://127.0.0.1:1/v1', model: 'm' }).complete(CALL)).rejects.toMatchObject(upstream('the backend answered 502', 502));
   });
 
+  it('takes out the key it is given, and the address user and password given beside it', () => {
+    expect(backendMessageOf({ error: `invalid key ${TEST_KEY}` }, TEST_KEY)).toBe('invalid key [redacted]');
+    expect(backendMessageOf({ error: `refused https://usr x1:pwd x2@gpu-1.example/v1 for ${TEST_KEY}` }, TEST_KEY, ['usr x1:pwd x2']))
+      .toBe('refused https://[redacted]@gpu-1.example/v1 for [redacted]');
+  });
+
   it('is on one line and cut short, from an OpenAI error or a bare one', () => {
-    const long = backendMessageOf({ error: { message: 'x'.repeat(500) } }, undefined, [])!;
+    const long = backendMessageOf({ error: { message: 'x'.repeat(500) } }, undefined)!;
     expect(long).toHaveLength(200);
     expect(long.endsWith('…')).toBe(true);
     // Ollama's shape: the error as text.
-    expect(backendMessageOf({ error: "model 'llama3' not found" }, undefined, [])).toBe("model 'llama3' not found");
-    expect(backendMessageOf({ error: { message: 'line one\n\tline two' } }, undefined, [])).toBe('line one line two');
+    expect(backendMessageOf({ error: "model 'llama3' not found" }, undefined)).toBe("model 'llama3' not found");
+    expect(backendMessageOf({ error: { message: 'line one\n\tline two' } }, undefined)).toBe('line one line two');
     for (const none of [null, '<html>502</html>', { error: { message: '' } }, { error: { code: 7 } }, { detail: 'x' }]) {
-      expect(backendMessageOf(none, undefined, [])).toBeUndefined();
+      expect(backendMessageOf(none, undefined)).toBeUndefined();
     }
   });
 });
