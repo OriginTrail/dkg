@@ -6,8 +6,9 @@
  * epoch is in force at once, as every plan saved before was; the plan's next
  * renewal says the same; `plan.json` keeps the epoch, and a request's is not
  * read; the sellers pinned when it was saved route the calls before that
- * epoch, and its own from it on; and the wallet's allowance counts only the
- * epochs the plan funds.
+ * epoch, and its own from it on, each with since when a plan saved for later
+ * put them in force; and the wallet's allowance counts only the epochs the
+ * plan funds.
  */
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -23,6 +24,7 @@ import {
   parseStoredPlan,
   pinnedAt,
   pinnedFromPlan,
+  pinnedSinceAt,
   planFunds,
   planToWire,
   planView,
@@ -102,8 +104,34 @@ describe("a plan's first epoch", () => {
     expect(JSON.parse(await readFile(join(dir, 'plan.json'), 'utf8')).pinnedBefore).toEqual([{ serviceId: A, seller: 3 }]);
     expect(await buyer.store.readPlan()).toEqual(plan);
     const pinned = pinnedFromPlan(buyer.store);
-    expect(await Promise.all([pinned(A, 5), pinned(B, 5), pinned(A, 6), pinned(B, 6)])).toEqual([[3n], [], [], [8n]]);
-    expect(await pinnedFromPlan(new BuyerStore(join(dir, 'none')))(A, 5)).toEqual([]);
+    expect(await Promise.all([pinned(A, 5), pinned(B, 5), pinned(A, 6), pinned(B, 6)])).toEqual([
+      { sellers: [3n] }, { sellers: [] }, { sellers: [], since: 6 }, { sellers: [8n], since: 6 },
+    ]);
+    expect(await pinnedFromPlan(new BuyerStore(join(dir, 'none')))(A, 5)).toEqual({ sellers: [] });
+  });
+
+  it('keeps the first epoch of the plan saved for later that put the sellers pinned before it in force, and the router reads it with them', async () => {
+    // Saved in epoch 5 from epoch 6, while a plan saved for later from epoch 4 pinned A's seller 3.
+    const raw = { ...pinning(B, 8, { fromEpoch: 6 }), pinnedBefore: [{ serviceId: A, seller: 3 }], pinnedSince: 4 };
+    const plan = parseStoredPlan(raw);
+    expect(plan.pinnedSince).toBe(4);
+    expect([3, 5, 6, 7].map((e) => pinnedSinceAt(plan, e))).toEqual([4, 4, 6, 6]);
+    // Before a plan saved for later that keeps none, it is the plan in force at once that pinned; and no plan pins none.
+    expect([5, 6].map((e) => pinnedSinceAt(parseStoredPlan(pinning(B, 8, { fromEpoch: 6 })), e))).toEqual([undefined, 6]);
+    expect(pinnedSinceAt(parsePlan(pinning(B, 8)), 5)).toBeUndefined();
+    expect(pinnedSinceAt(null, 5)).toBeUndefined();
+    // Kept in plan.json and read back.
+    await buyer.store.writePlan(plan);
+    expect(JSON.parse(await readFile(join(dir, 'plan.json'), 'utf8')).pinnedSince).toBe(4);
+    expect(await buyer.store.readPlan()).toEqual(plan);
+    const pinned = pinnedFromPlan(buyer.store);
+    expect(await Promise.all([pinned(A, 5), pinned(B, 5), pinned(B, 6)])).toEqual([{ sellers: [3n], since: 4 }, { sellers: [], since: 4 }, { sellers: [8n], since: 6 }]);
+    // Not an epoch before the plan's first, it is refused; a request's plan and a plan in force at once read none.
+    for (const bad of [0, -1, 1.5, '4', null, 6, 7]) {
+      expect(() => parseStoredPlan({ ...raw, pinnedSince: bad }), JSON.stringify(bad)).toThrow(PlanError);
+    }
+    expect(parsePlan(raw)).not.toHaveProperty('pinnedSince');
+    expect(parseStoredPlan({ ...wire(), pinnedSince: 4 })).not.toHaveProperty('pinnedSince');
   });
 
   it("refuses sellers pinned before it that are not { serviceId, seller }, and reads none from a request's plan or a plan in force at once", () => {
