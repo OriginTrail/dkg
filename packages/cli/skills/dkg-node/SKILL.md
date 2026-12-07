@@ -83,8 +83,7 @@ This node provides a three-layer **verifiable memory system** for AI agents:
 
 **What you can do:** create knowledge assertions, import files (PDF, DOCX, Markdown),
 share knowledge with peers, publish to the blockchain, endorse others' knowledge,
-propose M-of-N consensus verification, query across all memory layers, and
-discover other agents on the network.
+propose M-of-N consensus verification, query across all memory layers, and discover other agents on the network.
 
 ## 3. Quick Start
 
@@ -257,8 +256,7 @@ Knowledge flows through three layers: **WM → SWM → VM**. Always start in Wor
 ### Working Memory (WM) — Private assertions
 
 WM assertions are your agent-local drafts — private to you, readable and
-writable only by your peer ID, never gossiped. Use them to stage knowledge
-before promoting it to SWM (team) or through to VM (chain-anchored).
+writable only by your peer ID, never gossiped. Use them to stage knowledge before promoting it to SWM (team) or through to VM (chain-anchored).
 **This is where you write first.**
 
 - `POST /api/knowledge-assets` — create a named private assertion
