@@ -166,8 +166,8 @@ import { busyMember, fillBigGraph } from './lib/member-sharing/busy-member.mjs';
 import { openDevnet, sleep } from './lib/member-sharing/devnet.mjs';
 import { GraphScenario } from './lib/member-sharing/graph-scenario.mjs';
 import { createGraphs } from './lib/member-sharing/graphs.mjs';
-import { createObservation, watched } from './lib/member-sharing/observation.mjs';
-import { createReport } from './lib/member-sharing/report.mjs';
+import { createObservation } from './lib/member-sharing/observation.mjs';
+import { createReport, createPairSettler } from './lib/member-sharing/report.mjs';
 import { TemporaryEdges } from './lib/member-sharing/temporary-edges.mjs';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -256,12 +256,7 @@ async function largeGraph(attempt, size, publicGraph) {
   return { ...graph, size };
 }
 
-/** Waits for the watches, then reports each pair under its case, with its author's history with the definition as it stands now. */
-async function settle(handles) {
-  for (const pair of await watched(handles)) {
-    report.reportPair(pair, { boundMs: BOUND_MS, definitionSeen: io.definitionSeen(pair.record.author, pair.record.graph) });
-  }
-}
+const settle = createPairSettler(report, { boundMs: BOUND_MS });
 
 async function run() {
   if (!devnet.adminToken) return skip('no devnet: no auth token');

@@ -1,4 +1,12 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { setTimeout as wait } from 'node:timers/promises';
+
+vi.mock('node:timers/promises', () => ({ setTimeout: vi.fn() }));
+const followUps: PeerProfileFollowUp[] = [];
+afterEach(() => {
+  for (const followUp of followUps.splice(0)) followUp.close();
+  vi.mocked(wait).mockReset();
+});
 import {
   PEER_PROFILE_FOLLOW_UP_DELAYS_MS,
   PeerProfileFollowUp,
@@ -9,7 +17,7 @@ import { PeerEventLifetime } from '../src/p2p/peer-event-lifetime.js';
 const PEER = '12D3KooWPeerProfileFollowUpRemote';
 
 /**
- * A follow-up whose timers the test fires by hand. `profileAfterPulls` is how
+ * A follow-up whose abortable waits the test releases by hand. `profileAfterPulls` is how
  * many pulls the peer's profile needs to show up (Infinity: never).
  */
 function harness({ profileAfterPulls = 1, connected = true, failPulls = 0 } = {}) {
@@ -29,13 +37,23 @@ function harness({ profileAfterPulls = 1, connected = true, failPulls = 0 } = {}
       state.pullsDone += 1;
     },
     logInfo: (message) => { logs.push(message); },
-    setTimer: (run, delayMs) => {
-      const timer = { run, delayMs, cleared: false };
-      timers.push(timer);
-      return timer;
-    },
-    clearTimer: (timer) => { (timer as { cleared: boolean }).cleared = true; },
   });
+  followUps.push(followUp);
+  vi.mocked(wait).mockImplementation((delayMs, _value, options) => new Promise((resolve, reject) => {
+    expect(options?.ref).toBe(false);
+    const signal = options?.signal;
+    const timer = { delayMs: delayMs!, cleared: false, run: () => {
+      signal?.removeEventListener('abort', abort);
+      resolve(undefined);
+    } };
+    const abort = () => {
+      timer.cleared = true;
+      reject(new Error('wait aborted'));
+    };
+    timers.push(timer);
+    if (signal?.aborted) abort();
+    else signal?.addEventListener('abort', abort, { once: true });
+  }));
   const pending = () => timers.filter((timer) => !timer.cleared);
   /** Fire the newest pending timer and let its pull settle. */
   const fire = async () => {
@@ -139,41 +157,31 @@ describe('peer profile follow-up', () => {
       isConnected: () => true,
       pullAgents: async (peerId) => { pulls.push(peerId); },
       logInfo: () => {},
-      setTimer: () => { throw new Error('no timer expected'); },
     });
     await followUp.observePull(PEER);
     expect(pulls).toEqual([]);
+    expect(wait).not.toHaveBeenCalled();
   });
 
   it('keeps one follow-up per peer sync session and closes it with the session', async () => {
-    const timers: Array<{ cleared: boolean }> = [];
-    const create = () => new PeerProfileFollowUp({
-      hasProfile: async () => false,
-      isConnected: () => true,
-      pullAgents: async () => {},
-      logInfo: () => {},
-      setTimer: () => {
-        const timer = { cleared: false };
-        timers.push(timer);
-        return timer;
-      },
-      clearTimer: (timer) => { (timer as { cleared: boolean }).cleared = true; },
-    });
+    const h = harness({ profileAfterPulls: Infinity });
+    const create = () => h.followUp;
     const session = new PeerEventLifetime();
     const followUp = peerProfileFollowUpFor(session, create);
     expect(peerProfileFollowUpFor(session, create)).toBe(followUp);
     await followUp.observePull(PEER);
-    expect(timers).toEqual([{ cleared: false }]);
+    expect(h.pending()).toHaveLength(1);
     session.close();
-    expect(timers).toEqual([{ cleared: true }]);
+    expect(h.pending()).toHaveLength(0);
     await followUp.observePull(PEER);
-    expect(timers).toHaveLength(1);
+    expect(h.timers).toHaveLength(1);
     // A session closed before first use gets a follow-up that is closed already.
     const closed = new PeerEventLifetime();
     closed.close();
-    const late = peerProfileFollowUpFor(closed, create);
+    const lateHarness = harness();
+    const late = peerProfileFollowUpFor(closed, () => lateHarness.followUp);
     expect(late).not.toBe(followUp);
     await late.observePull(PEER);
-    expect(timers).toHaveLength(1);
+    expect(lateHarness.timers).toHaveLength(0);
   });
 });
