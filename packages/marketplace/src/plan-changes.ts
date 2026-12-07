@@ -31,7 +31,10 @@
  * The plan saved keeps the sellers pinned now (`pinnedBefore`), the running
  * epoch's as the plan in force says them: calls before its first epoch are
  * routed by them (`pinnedAt`), so the change moves no call before then to
- * another seller, at another price. A stored plan that cannot be read pins
+ * another seller, at another price. It keeps, too, whether a plan saved for
+ * later put those pins in force, and from which epoch (`pinnedSince`, from
+ * `pinnedSinceAt`), so the router keeps or leaves the seller it stays with
+ * just as it did before the change. A stored plan that cannot be read pins
  * nothing, and an addition's allowance counts it as none (`readablePlan`): the
  * change replaces it, as it always could.
  *
@@ -40,7 +43,9 @@
  */
 import { subscriptionIdOf } from '@origintrail-official/dkg-chain';
 import { MarketplaceRefusal, type Buyer } from './buyer.js';
-import { PlanError, parseEpoch, parsePlan, parseServices, pinnedAt, readablePlan, type PlannedService, type StandingPlan } from './plan.js';
+import {
+  PlanError, parseEpoch, parsePlan, parseServices, pinnedAt, pinnedSinceAt, readablePlan, type PlannedService, type StandingPlan,
+} from './plan.js';
 import { scheduleView, type PaySchedule } from './plan-schedule.js';
 import { amount, planView } from './views.js';
 
@@ -118,7 +123,9 @@ export async function changePlan(buyer: Buyer, body: unknown): Promise<PlanChang
     const change = parsePlanChange(body, running);
     if (change.fromEpoch <= running) throw new MarketplaceRefusal('PlanStartsInRunningEpoch', [String(change.fromEpoch)]);
     // Read before anything is sent: a failed read sends nothing.
-    const pinnedBefore = pinnedAt(await readablePlan(buyer.store), running);
+    const stored = await readablePlan(buyer.store);
+    const pinnedBefore = pinnedAt(stored, running);
+    const pinnedSince = pinnedSinceAt(stored, running);
     let added: { txHash: string | null; cost: bigint } | undefined;
     if (change.addNow) {
       if (change.addNow.epoch !== running) throw new MarketplaceRefusal('EpochStarted', [String(change.addNow.epoch)]);
@@ -133,8 +140,12 @@ export async function changePlan(buyer: Buyer, body: unknown): Promise<PlanChang
         added = { txHash: sent.txHash, cost: sent.cost ?? (await buyer.dryRunTopUp(subscriptionId, change.addNow.services)).cost };
       }
     }
+    // The running epoch's pins, and since when a plan saved for later put them in force, stay as they were.
     const plan: StandingPlan & { fromEpoch: number } = {
-      ...change.plan, fromEpoch: change.fromEpoch, ...(pinnedBefore.length > 0 ? { pinnedBefore } : {}),
+      ...change.plan,
+      fromEpoch: change.fromEpoch,
+      ...(pinnedBefore.length > 0 ? { pinnedBefore } : {}),
+      ...(pinnedSince !== undefined ? { pinnedSince } : {}),
     };
     try {
       await buyer.store.writePlan(plan);

@@ -4,7 +4,8 @@
  * buying and selling are off and for any valid token, with the running epoch,
  * the chain its config names, the parts that run, the buyer wallet, the role,
  * the identity, the Marketplace graph and whether it admits the node (by its
- * admission read, not the node's subscription), and the reference rate; a
+ * admission read, not the node's subscription, while the chain is read), and
+ * the reference rate; a
  * node without a chain, a chain outage and a chain without the marketplace
  * are refused as the other routes refuse them; and `dkg marketplace status`
  * reads it.
@@ -31,8 +32,10 @@ let mock: MockChainAdapter;
 let chain: MarketplaceChainAdapter;
 let identityId: bigint;
 
-/** A graph's answer to an admission read: a decision, or a read that fails. */
-type Admission = 'allowed' | 'denied' | 'unavailable' | 'fails';
+/** A graph's answer to an admission read: a decision, a read that fails, or `allowed` 20 ms after it is asked. */
+type Admission = 'allowed' | 'denied' | 'unavailable' | 'fails' | 'slow';
+/** What the route asked and was answered, in order. */
+let asked: string[];
 
 interface Node {
   chain?: MarketplaceChainAdapter | null;
@@ -60,6 +63,9 @@ async function status(node: Node = {}): Promise<{ status: number; body: any }> {
   const subscribed = new Map(Object.entries(node.subscribed ?? {}).map(([id, on]) => [id, { subscribed: on }]));
   const admission = (id: string): Promise<{ outcome: string }> => {
     const answer = node.admission?.[id] ?? 'denied';
+    if (answer === 'slow') {
+      return new Promise((resolve) => setTimeout(() => { asked.push('admission answered'); resolve({ outcome: 'allowed' }); }, 20));
+    }
     return answer === 'fails' ? Promise.reject(new Error('the read failed')) : Promise.resolve({ outcome: answer });
   };
   authority = vi.fn(admission);
@@ -87,6 +93,7 @@ beforeEach(async () => {
   mock = new MockChainAdapter('mock:31337', SIGNER.address);
   identityId = await mock.ensureProfile();
   chain = marketplaceChainOf(mock)!;
+  asked = [];
 });
 afterEach(() => { vi.restoreAllMocks(); });
 
@@ -146,6 +153,15 @@ describe('GET /api/marketplace/status', () => {
     expect(await graph('unavailable', true)).toEqual({ id: 'own-graph', admitted: false });
     expect(await graph('fails', true)).toEqual({ id: 'own-graph', admitted: false });
     expect(await graph('allowed', false)).toEqual({ id: 'own-graph', admitted: true });
+  });
+
+  it('reads the chain while the admission read waits', async () => {
+    const epochTimes = chain.getEpochTimes.bind(chain);
+    vi.spyOn(chain, 'getEpochTimes').mockImplementation(async () => { asked.push('epoch'); return epochTimes(); });
+    const answer = await status({ config: { marketplace: { contextGraphId: 'own-graph' } }, admission: { 'own-graph': 'slow' } });
+    expect(answer.status).toBe(200);
+    expect(answer.body.graph).toEqual({ id: 'own-graph', admitted: true });
+    expect(asked).toEqual(['epoch', 'admission answered']);
   });
 
   it('takes an admission read that fails, or is not answered in time, for none', async () => {
