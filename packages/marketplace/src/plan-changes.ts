@@ -9,7 +9,8 @@
  * (`Buyer.topUpOnce`). An addition needs a key: one without is refused as
  * `IdempotencyKeyRequired` before anything is sent or written, as a retry
  * without a key could not tell a top-up that landed from a second addition. A
- * top-up that landed cannot be undone, so when the plan then cannot be written
+ * top-up that landed cannot be undone, so when the plan then cannot be
+ * written, or the top-up's answer cannot be recorded (`TopUpNotRecorded`),
  * the change is refused, retryable, as `PlanNotSaved(epoch, txHash)`: a retry
  * with the same key pays nothing twice.
  * The key stays bound to the epoch its addition went to, after that epoch ends
@@ -44,7 +45,7 @@
  * epoch, so it is in force at once.
  */
 import { subscriptionIdOf } from '@origintrail-official/dkg-chain';
-import { MarketplaceRefusal, type Buyer } from './buyer.js';
+import { MarketplaceRefusal, TopUpNotRecorded, type Buyer } from './buyer.js';
 import {
   PlanError, parseEpoch, parsePlan, parseServices, pinnedAt, pinnedSinceAt, readablePlan, type PlannedService, type StandingPlan,
 } from './plan.js';
@@ -86,6 +87,9 @@ export interface PlanChangeAnswer {
 
 const isObject = (raw: unknown): raw is Record<string, unknown> => typeof raw === 'object' && raw !== null && !Array.isArray(raw);
 
+/** `PlanNotSaved`'s arguments for an addition that went to `epoch`: the epoch, and its transaction when known. */
+const addedArgs = (epoch: number, txHash: string | null): string[] => [String(epoch), ...(txHash ? [txHash] : [])];
+
 /** `next`, `current` or an epoch's number, against the running epoch's. */
 function epochOf(raw: unknown, running: number, field: string): number {
   try {
@@ -118,7 +122,8 @@ export function parsePlanChange(raw: unknown, running: number): PlanChange {
  * An `addNow` without an `idempotencyKey` is refused (`IdempotencyKeyRequired`), and so are a `fromEpoch` at or before
  * the running epoch (`PlanStartsInRunningEpoch`) and an `addNow` for an epoch that is not the running one
  * (`EpochStarted`), each before anything is sent or written. So is a key whose addition went to an earlier epoch
- * (`IdempotencyKeyReused`).
+ * (`IdempotencyKeyReused`). Once an addition went, an answer of its top-up that cannot be recorded, or a plan that
+ * cannot be written, is refused, retryable, as `PlanNotSaved`.
  */
 export async function changePlan(buyer: Buyer, body: unknown): Promise<PlanChangeAnswer> {
   // One plan decision: no tick of the renewal job comes between the addition and the plan saved.
@@ -137,7 +142,12 @@ export async function changePlan(buyer: Buyer, body: unknown): Promise<PlanChang
       if (change.addNow.epoch !== running) throw new MarketplaceRefusal('EpochStarted', [String(change.addNow.epoch)]);
       const subscriptionId = subscriptionIdOf(buyer.buyerWallet, running);
       // The key outlives the epoch: a retry in a later epoch would name that epoch's subscription, and is refused.
-      const sent = await buyer.topUpOnceWithCost(subscriptionId, change.addNow.services, change.idempotencyKey!, undefined, { keepAfterEpoch: true });
+      const sent = await buyer
+        .topUpOnceWithCost(subscriptionId, change.addNow.services, change.idempotencyKey!, undefined, { keepAfterEpoch: true })
+        .catch((err: unknown) => {
+          // It went, and only its answer was not recorded: refused as a plan not saved after it, naming it.
+          throw err instanceof TopUpNotRecorded ? new MarketplaceRefusal('PlanNotSaved', addedArgs(running, err.topUp.txHash)) : err;
+        });
       // What it paid, kept with the key. A key recorded before keys kept a cost is priced by a dry run of the top-up now.
       added = { txHash: sent.txHash, cost: sent.cost ?? (await buyer.dryRunTopUp(subscriptionId, change.addNow.services)).cost };
     }
@@ -152,7 +162,7 @@ export async function changePlan(buyer: Buyer, body: unknown): Promise<PlanChang
       await buyer.store.writePlan(plan);
     } catch {
       // What was added stands: the refusal names its transaction, and a retry with its key pays nothing twice.
-      throw new MarketplaceRefusal('PlanNotSaved', added ? [String(running), ...(added.txHash ? [added.txHash] : [])] : []);
+      throw new MarketplaceRefusal('PlanNotSaved', added ? addedArgs(running, added.txHash) : []);
     }
     return { plan, running, added };
   });
