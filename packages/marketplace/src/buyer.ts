@@ -42,6 +42,9 @@
  *   reads the subscription, and answers that it went through once its budgets
  *   show it, at the cost its checks found in the buyer's queue just before it
  *   was sent, or that its outcome is still unknown (`TopUpOutcomeUnknown`).
+ *   One that went, or that a repeat found on chain, whose answer cannot be
+ *   recorded is refused as `TopUpNotRecorded`, naming it: its key stays sent,
+ *   so a repeat reads the subscription and sends nothing twice.
  *   One refused before it went (its checks, or the contract in simulation)
  *   leaves the key free for a repeat. The keys of a subscription are kept
  *   until its epoch ends, when a top-up is refused anyway. A key sent with
@@ -144,6 +147,18 @@ export class MarketplaceRefusal extends Error {
   constructor(readonly code: string, readonly args: readonly string[] = []) {
     super(`${code}(${args.join(', ')})`);
     this.name = 'MarketplaceRefusal';
+  }
+}
+
+/**
+ * A keyed top-up that went, or that a repeat of its key found on chain, whose answer could not be recorded
+ * (`topUpOnceWithCost`): it names the top-up, and its key stays sent, so a repeat reads the subscription and sends
+ * nothing twice. Its message is the recording's error's.
+ */
+export class TopUpNotRecorded extends Error {
+  constructor(readonly topUp: CostedTopUp, cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+    this.name = 'TopUpNotRecorded';
   }
 }
 
@@ -307,8 +322,7 @@ export class Buyer {
         // one its checks found before it was sent.
         if (!(await this.showsTopUp(id, kept.before, services))) throw new MarketplaceRefusal('TopUpOutcomeUnknown', [key]);
         const done: TopUpDone = { txHash: null, blockNumber: null, ...(kept.cost !== undefined ? { cost: kept.cost } : {}) };
-        await this.recordTopUp(keys, { type: 'done', key, ...done });
-        return costedTopUpOf(done);
+        return this.recordAnswer(keys, key, done);
       }
       let sent: SubscriptionTopUp;
       try {
@@ -327,8 +341,7 @@ export class Buyer {
         throw err;
       }
       const done: TopUpDone = { txHash: sent.hash, blockNumber: sent.blockNumber, cost: sent.cost.toString() };
-      await this.recordTopUp(keys, { type: 'done', key, ...done });
-      return costedTopUpOf(done);
+      return this.recordAnswer(keys, key, done);
     });
   }
 
@@ -474,6 +487,16 @@ export class Buyer {
   private async recordTopUp(keys: Map<string, TopUpKey>, r: TopUpRecord): Promise<void> {
     await this.topUpLog.append(r);
     applyTopUp(keys, r);
+  }
+
+  /** A key's answer, recorded: one that cannot be is refused as `TopUpNotRecorded`, naming it, and the key stays sent. */
+  private async recordAnswer(keys: Map<string, TopUpKey>, key: string, done: TopUpDone): Promise<CostedTopUp> {
+    try {
+      await this.recordTopUp(keys, { type: 'done', key, ...done });
+    } catch (err) {
+      throw new TopUpNotRecorded(costedTopUpOf(done), err);
+    }
+    return costedTopUpOf(done);
   }
 
   /** Raise the wallet's allowance to `ServiceSubscriptionsWallet` when it cannot pay `value`. */
