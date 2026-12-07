@@ -11,7 +11,8 @@
  * answered as made when reading it back fails; the plan saved keeps the
  * sellers pinned in the running epoch, so its calls keep to them until the
  * plan starts, and a stored plan that cannot be read is replaced, pinning
- * none, while one the store fails to read sends nothing; a change and the renewal job
+ * none, and an addition over it approves what it pays when the wallet's
+ * allowance is short, while one the store fails to read sends nothing; a change and the renewal job
  * decide one at a time, and the job reads the budgets once the payments before
  * it are done, so nothing is added twice nor on the plan a change replaces;
  * and a request is read with its epochs against the running one.
@@ -148,6 +149,21 @@ describe('changePlan', () => {
     await expect(changePlan(buyer, request)).rejects.toThrow('EIO');
     expect(topUps).not.toHaveBeenCalled();
     expect((await stored()).renewUntilEpoch).toBe(20);
+  });
+
+  it('adds to the running epoch over a stored plan it cannot read, approving the wallet for the addition it lacks the allowance for', async () => {
+    await buyer.fund({ epoch: times.epoch, source: { kind: 'wallet' }, services: [{ serviceId: A, serviceClass: 1, value: TRAC, maxPricePerUnit: 1000n }] });
+    // The funding used what the wallet approved.
+    expect(await chain.getServiceSubscriptionsWalletAllowance(SIGNER.address)).toBe(0n);
+    const approve = vi.spyOn(chain, 'approveServiceSubscriptionsWallet');
+    for (const unreadable of ['{', JSON.stringify({ renew: 'yes' })]) {
+      await writeFile(join(dir, 'plan.json'), unreadable);
+      const answer = await changePlan(buyer, { plan: plan(), fromEpoch: 'next', addNow: { epoch: times.epoch, services: [service(B, 1n)] } });
+      expect(answer.addedNow, unreadable).toMatchObject({ epoch: times.epoch, cost: String(TRAC) });
+      expect(approve, unreadable).toHaveBeenLastCalledWith(TRAC, { from: SIGNER.address });
+      expect(await stored(), unreadable).toMatchObject({ fromEpoch: times.epoch + 1 });
+    }
+    expect(await budgetOf(B)).toBe(2n * TRAC);
   });
 
   it('adds to the running epoch first when asked, once per key, then saves the plan', async () => {

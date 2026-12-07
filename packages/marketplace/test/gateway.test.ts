@@ -4,7 +4,8 @@
  * the real seller in the same process as the far end (`send` calls it), and a
  * stub backend: a call through to its receipt, the soft ceiling, the boundary,
  * a bad receipt taking its seller out of routing, the router's order and its
- * memory, the sellers pinned for a call's epoch, the keys' scopes, and what landed: the held value at the gateway's
+ * memory, the sellers pinned for a call's epoch and the seller it stays with
+ * across epochs, the keys' scopes, and what landed: the held value at the gateway's
  * tick, reconciliation, and an ended epoch made final.
  */
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -441,23 +442,54 @@ describe('the router', () => {
     expect(quoted.filter((p) => p === 'peer-2')).toHaveLength(2);
   });
 
-  it("tries first the sellers pinned for a call's epoch, so a plan saved for a later epoch moves no call before then", async () => {
-    // Seller 1 at 1 wei and seller 2 at 10.
-    list = [offer(1n, 1n), offer(2n, 10n)];
-    const service = { serviceId: SERVICE, serviceClass: 'inference', value: '1000', maxPricePerUnit: '100' };
-    /** The pins of a plan saved from epoch 2 on, as the node reads them from `plan.json`. */
-    const savedFrom2 = (plan: object) => pinnedFromPlan({ readPlan: async () => parseStoredPlan({ source: { kind: 'wallet' }, renew: false, fromEpoch: 2, ...plan }) });
-    // A router for each epoch: one that has routed a service's calls stays with the seller that answered.
-    const sellerIn = async (epoch: number, pinned: RouterDeps['pinned']) => {
+  /** A service of a plan, as `plan.json` holds it. */
+  const planned = (pinnedSeller?: number) =>
+    ({ serviceId: SERVICE, serviceClass: 'inference', value: '1000', maxPricePerUnit: '100', ...(pinnedSeller ? { pinnedSeller } : {}) });
+  /** One router whose pins come from the plan `plan()` says, as the node reads it from `plan.json`: its pick in an epoch. */
+  const routerOf = (plan: () => object) => {
+    const router = routerWith(pinnedFromPlan({ readPlan: async () => parseStoredPlan({ source: { kind: 'wallet' }, renew: false, ...plan() }) }));
+    return async (epoch: number) => {
       quotedEpoch = epoch;
-      return (await routerWith(pinned).pick(SERVICE, epoch, 100n))?.seller;
+      return (await router.pick(SERVICE, epoch, 100n))?.seller;
     };
-    // The plan from epoch 2 pins seller 2: epoch 1's calls stay with the cheaper seller.
-    const pinsSeller2 = savedFrom2({ services: [{ ...service, pinnedSeller: 2 }] });
-    expect([await sellerIn(1, pinsSeller2), await sellerIn(2, pinsSeller2)]).toEqual([1n, 2n]);
+  };
+
+  it("tries first the sellers pinned for a call's epoch: a plan saved for a later epoch moves no call before then, and moves them from then", async () => {
+    // Seller 1 at 1 wei, seller 2 at 10 and seller 5 at 30.
+    list = [offer(1n, 1n), offer(2n, 10n), offer(5n, 30n)];
+    // A plan from epoch 2 pins seller 2: epoch 1's calls stay with the cheaper seller, and epoch 2's go to seller 2.
+    const pinsSeller2 = routerOf(() => ({ fromEpoch: 2, services: [planned(2)] }));
+    expect([await pinsSeller2(1), await pinsSeller2(1), await pinsSeller2(2), await pinsSeller2(2)]).toEqual([1n, 1n, 2n, 2n]);
     // And the other way: seller 2 is pinned when the plan from epoch 2, which pins none, is saved.
-    const pinnedWhenSaved = savedFrom2({ services: [service], pinnedBefore: [{ serviceId: SERVICE, seller: 2 }] });
-    expect([await sellerIn(1, pinnedWhenSaved), await sellerIn(2, pinnedWhenSaved)]).toEqual([2n, 1n]);
+    const pinnedWhenSaved = routerOf(() => ({ fromEpoch: 2, services: [planned()], pinnedBefore: [{ serviceId: SERVICE, seller: 2 }] }));
+    expect([await pinnedWhenSaved(1), await pinnedWhenSaved(2)]).toEqual([2n, 1n]);
+    // Seller 2 is pinned when the plan from epoch 2, pinning seller 5, is saved.
+    const pinsAnother = routerOf(() => ({ fromEpoch: 2, services: [planned(5)], pinnedBefore: [{ serviceId: SERVICE, seller: 2 }] }));
+    expect([await pinsAnother(1), await pinsAnother(2)]).toEqual([2n, 5n]);
+  });
+
+  it('stays with the seller that answered in an epoch whose pins are those of the epoch before, a pin PUT /plan saved included', async () => {
+    list = [offer(1n, 10n), offer(2n, 20n)];
+    let plan: object = { services: [planned()] };
+    const pick = routerOf(() => plan);
+    expect(await pick(1)).toBe(1n);
+    // A cheaper seller appears and the next epoch starts: the calls stay with seller 1.
+    list.push(offer(7n, 5n));
+    expect(await pick(2)).toBe(1n);
+    // A plan in force at once pins seller 2: the calls stay with seller 1, in this epoch and the next, as before.
+    plan = { services: [planned(2)] };
+    expect([await pick(2), await pick(3)]).toEqual([1n, 1n]);
+  });
+
+  it('no longer stays with a seller it demoted, once the demotion is over', async () => {
+    list = [offer(2n, 20n)];
+    const router = routerWith();
+    expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 2n });
+    list.push(offer(1n, 10n));
+    expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 2n });
+    router.demote(2n);
+    clock += UNREACHABLE_MS;
+    expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 1n });
   });
 
   it("asks again right after an epoch's boundary, while the last epoch's quote is within its five minutes", async () => {
