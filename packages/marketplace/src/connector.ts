@@ -105,7 +105,7 @@ const BACKEND_MESSAGE_CHARS = 200;
  * `credentialsOf` gives them), anything shaped as an API key, any bearer token, and any URL's user and password taken out.
  * `undefined` when the answer says none.
  */
-export function backendMessageOf(body: unknown, key: string | undefined, credentials: readonly string[]): string | undefined {
+export function backendMessageOf(body: unknown, key: string | undefined, credentials: readonly string[] = []): string | undefined {
   const error = (body as { error?: unknown } | null)?.error;
   const raw = typeof error === 'string' ? error : (error as { message?: unknown } | undefined)?.message;
   if (typeof raw !== 'string' || raw.trim() === '') return undefined;
