@@ -6,7 +6,8 @@
  * a pasted key goes to a file only the node's user reads, never into an
  * answer or the config; the first service starts selling once the node
  * restarts, which the answer says, and the services read lists it as waiting
- * for that; a save that fails keeps no key; and the `dkg marketplace seller`
+ * for that; a save that fails, or a chain without the marketplace contracts,
+ * keeps no key; and the `dkg marketplace seller`
  * commands for each, with the key from the shell's environment.
  */
 import { EventEmitter } from 'node:events';
@@ -16,7 +17,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Command } from 'commander';
 import { ethers } from 'ethers';
-import { MockChainAdapter, marketplaceChainOf, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
+import { HubContractNotFoundError, MockChainAdapter, marketplaceChainOf, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
 import { serviceIdOf } from '@origintrail-official/dkg-marketplace';
 import { ApiClient } from '../src/api-client.js';
 import { registerMarketplaceCommand } from '../src/commands/marketplace.js';
@@ -145,6 +146,19 @@ describe('adding a service', () => {
     chain = null;
     expect(await api('POST', '/api/marketplace/seller/offerings', { setup: SETUP, fromEpoch: epoch + 1 })).toMatchObject({ status: 503, body: { code: 'MarketplaceOff' } });
     await expect(stat(join(home, 'config.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('keeps nothing on a chain that reads its epoch but has no marketplace contracts', async () => {
+    const saved = `${JSON.stringify(config)}\n`;
+    await writeFile(join(home, 'config.json'), saved);
+    const contracts = vi.spyOn(chain!, 'getMarketplaceContracts')
+      .mockRejectedValue(new HubContractNotFoundError('ServiceSubscriptions', '0x0000000000000000000000000000000000000001'));
+    expect(await api('POST', '/api/marketplace/seller/offerings', { setup: { ...SETUP, backendKey: KEY }, fromEpoch: epoch + 1 }))
+      .toMatchObject({ status: 503, body: { code: 'MarketplaceOff', error: 'The chain has no marketplace contracts' } });
+    expect(contracts).toHaveBeenCalled();
+    expect(await readFile(join(home, 'config.json'), 'utf8')).toBe(saved);
+    await expect(stat(join(home, 'marketplace'))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(config.marketplace).toEqual({ enabled: false });
   });
 
   it('keeps no key when the config is not saved, whether it cannot be read or cannot be written', async () => {

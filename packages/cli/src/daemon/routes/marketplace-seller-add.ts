@@ -5,7 +5,8 @@
 // saved to the node config (POST /seller/offerings), listed from an epoch
 // after the running one. A model alone, for now. Both take the node-admin
 // token and answer while selling is off, since the first service starts
-// selling. The node reads its config when it starts, so it serves a saved
+// selling; adding needs a chain with the marketplace contracts, as selling
+// does. The node reads its config when it starts, so it serves a saved
 // service, and publishes its offer, once it restarts; until then the service
 // is listed as waiting for that, and the answer says `restartNeeded`. A pasted
 // key goes to a file only the node's user reads, which the config names; no
@@ -59,6 +60,9 @@ async function addService(ctx: RequestContext) {
   if (ctx.config.nodeRole !== 'core') throw new SellerRouteRefusal(409, 'NotCoreNode', 'Only a Core node sells services');
   const chain = ctx.agent.marketplaceChain();
   if (!chain) throw new SellerRouteRefusal(503, 'MarketplaceOff', 'The node has no chain with the marketplace');
+  // A chain whose Hub names no marketplace contracts is refused as `MarketplaceOff` before anything is kept: the node
+  // would not start selling on it once it restarts.
+  await chain.getMarketplaceContracts();
   const { epoch } = await chain.getEpochTimes();
   const { setup, fromEpoch } = parseAddService(await bodyOf(ctx.req), epoch);
   const keyFile = setup.backendKey === undefined ? undefined : keyFileOf(serviceIdOf(setup.config.model));
