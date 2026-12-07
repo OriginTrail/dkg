@@ -4,7 +4,8 @@
  * PUT /seller/offerings/:serviceId and PUT /seller/landing/settings write the
  * node config's `marketplace` block, checked as the node checks it when it
  * starts, for the node-admin token alone; the running node keeps the block it
- * started with, so each answer, GET /status, the services and landing carry
+ * started with, the agents' settings its agents are held to included, so
+ * each answer, GET /status, the services and landing carry
  * what was saved beside what runs, and `restartNeeded`, until it restarts,
  * a saved backend address in full, and a backend's words of its last failure,
  * for the node-admin token alone; a check or
@@ -20,8 +21,10 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Command } from 'commander';
 import { ethers } from 'ethers';
-import { HubContractNotFoundError, MockChainAdapter, marketplaceChainOf, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
-import { Seller, UpstreamError, serviceIdOf, type SellerCallSetting } from '@origintrail-official/dkg-marketplace';
+import { HubContractNotFoundError, MockChainAdapter, SERVICE_CLASS_INFERENCE, marketplaceChainOf, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
+import {
+  AccessKeys, Buyer, BuyerStore, Gateway, Router, Seller, UpstreamError, hashServiceOffer, serviceIdOf, type SellerCallSetting, type ServiceOffer,
+} from '@origintrail-official/dkg-marketplace';
 import { ApiClient } from '../src/api-client.js';
 import { registerMarketplaceCommand } from '../src/commands/marketplace.js';
 import { loadConfig, saveConfig, type DkgConfig } from '../src/config.js';
@@ -40,6 +43,10 @@ const A = serviceIdOf(MODEL);
 const nodeAdmin = requestAuthentication({ kind: 'nodeOperator' });
 const agentToken = requestAuthentication({ kind: 'agent', agentAddress: AGENT });
 const SERVICE = { model: MODEL, pricePerUnit: '10', backend: { kind: 'llamacpp', baseUrl: 'http://127.0.0.1:8080/v1', model: 'local-model' } };
+const TRAC = 10n ** 18n;
+/** A model another seller offers, which the node's agents buy, and that seller's key. */
+const BOUGHT = 'urn:test:model:bought';
+const OFFERER = new ethers.Wallet(`0x${'33'.repeat(32)}`);
 
 let dir: string;
 let home: string;
@@ -49,6 +56,9 @@ let chain: MarketplaceChainAdapter | null;
 /** The network config the routes are given: it names the chain, unless a test takes its name away. */
 let network: { chain?: { chainId: string } };
 let config: DkgConfig;
+/** The buyer and its gateway, once a test starts them (`startedBuyer`). */
+let buyer: Buyer | undefined;
+let gateway: Gateway | undefined;
 let seller: Seller | undefined;
 /** Whether the backend refuses a call, in words that quote what the call carried, as some backends do. */
 let refuses: boolean;
@@ -70,7 +80,7 @@ async function api(method: string, path: string, body?: unknown, authentication 
     req, res, url, path: url.pathname, config, network, actor: { authentication },
     agent: { marketplaceChain: () => chain, getSubscribedContextGraphs: () => new Map(), peerId: 'node-peer' },
     opWallets: { wallets: [{ address: SIGNER.address }, { address: SECOND }] },
-    marketplaceSeller: seller,
+    marketplace: buyer, marketplaceGateway: gateway, marketplaceSeller: seller,
   } as unknown as RequestContext);
   return { status: res.statusCode, body: res.body ? JSON.parse(res.body) : undefined };
 }
@@ -110,6 +120,28 @@ async function startedSeller(calls?: SellerCallSetting[]): Promise<Seller> {
   return s;
 }
 
+/** A buyer and its gateway, running, whose router reads another seller's signed offer of `BOUGHT`. */
+async function startedBuyer(): Promise<void> {
+  const { epoch } = await chain!.getEpochTimes();
+  const domain = (await chain!.getMarketplaceContracts()).requestDomain;
+  mock.seedIdentity(OFFERER.address, 9n);
+  vi.spyOn(chain!, 'isShardingTableMember').mockResolvedValue(true);
+  const unsigned = {
+    seller: 9n, serviceId: serviceIdOf(BOUGHT), serviceClass: SERVICE_CLASS_INFERENCE, unit: 'token' as const, model: BOUGHT,
+    provenance: 'upstream-claimed' as const, capacity: null, peerId: 'peer-9', pricePerUnit: 10n, priceEpoch: epoch,
+    validUntilEpoch: epoch + 12, withdrawn: false, signedAt: 1,
+  };
+  const offers: ServiceOffer[] = [{ ...unsigned, signature: OFFERER.signingKey.sign(hashServiceOffer(domain, unsigned)).serialized }];
+  const store = new BuyerStore(dir);
+  buyer = new Buyer({ chain: chain!, store, config: { enabled: true, buyerWallet: SIGNER.address, prefundLeadSeconds: 7_200, tickSeconds: 300 } });
+  gateway = new Gateway({
+    chain: chain!, buyerWallet: SIGNER.address, store, keys: new AccessKeys(dir),
+    router: new Router({ chain: chain!, offers: async () => offers, quote: async () => { throw new Error('no sellers'); } }),
+    send: async () => { throw new Error('no sellers'); },
+  });
+  await gateway.load();
+}
+
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), 'marketplace-settings-'));
   home = await mkdtemp(join(tmpdir(), 'marketplace-settings-home-'));
@@ -121,6 +153,8 @@ beforeEach(async () => {
   chain = marketplaceChainOf(mock)!;
   network = { chain: { chainId: 'base:84532' } };
   config = { nodeRole: 'core', marketplace: { enabled: false } } as unknown as DkgConfig;
+  buyer = undefined;
+  gateway = undefined;
   seller = undefined;
   refuses = false;
 });
@@ -553,6 +587,38 @@ describe('saving the block', () => {
     });
     expect((await saved()).marketplace).toEqual({ enabled: true, buyerWallet: SECOND, fx: { tracUsd: 0.4, source: 'operator', asOf: expect.any(Number) } });
     expect((await api('GET', '/api/marketplace/status')).body).toMatchObject({ buying: false, restartNeeded: true, pendingSettings: { buying: true } });
+  });
+
+  it("holds the node's agents to the agents' settings it started with until it restarts, while a save of other settings keeps those edited in", async () => {
+    await startedBuyer();
+    const { key } = await gateway!.keys.make({ label: 'agent calls', budget: TRAC, services: null, rps: 1, expiresAt: null }, 1);
+    config = { nodeRole: 'core', marketplace: { enabled: true, buyerWallet: SIGNER.address } } as unknown as DkgConfig;
+    // Agents' buying, with a cap, and their calls, on the node's key, turned on by hand in config.json before the node
+    // restarts: the running node has not seen them.
+    const agents = { buying: true, maxSpendPerEpoch: String(20n * TRAC), callKey: key.keyId };
+    await writeFile(join(home, 'config.json'), `${JSON.stringify({ ...config, marketplace: { ...config.marketplace, agents } }, null, 2)}\n`);
+    expect(await api('PUT', '/api/marketplace/settings', { tracUsd: 0.4 })).toMatchObject({ status: 200, body: { restartNeeded: true } });
+    expect((await saved()).marketplace).toMatchObject({ agents, fx: { tracUsd: 0.4 } });
+    // Until it restarts, its agents may neither buy nor call through it.
+    const purchase = { service: BOUGHT, valueTrac: '10' };
+    const quote = await api('POST', '/api/marketplace/agent/purchases/preview', purchase, agentToken);
+    expect(quote).toMatchObject({ status: 200, body: { refusal: { code: 'AgentBuyingOff' } } });
+    expect(await api('POST', '/api/marketplace/agent/purchases', { ...purchase, quoteId: quote.body.quoteId }, agentToken))
+      .toMatchObject({ status: 403, body: { code: 'AgentBuyingOff' } });
+    expect(await api('POST', '/api/marketplace/agent/chat', { model: BOUGHT, messages: [{ role: 'user', content: 'synthetic question' }] }, agentToken))
+      .toMatchObject({ status: 403, body: { code: 'AgentCallsOff' } });
+    expect((await api('GET', '/api/marketplace/agent', undefined, agentToken)).body)
+      .toMatchObject({ buying: { enabled: false, maxSpendPerEpoch: '0' }, calls: { enabled: false } });
+    // Restarted, the node reads its config as saved: its agents buy within the cap edited in, and call on its key.
+    config = await loadConfig();
+    expect((await api('GET', '/api/marketplace/agent', undefined, agentToken)).body).toMatchObject({
+      buying: { enabled: true, maxSpendPerEpoch: String(20n * TRAC) }, calls: { enabled: true, keyId: key.keyId },
+    });
+    const { epoch } = await chain!.getEpochTimes();
+    const again = (await api('POST', '/api/marketplace/agent/purchases/preview', purchase, agentToken)).body;
+    expect(again.refusal).toBeUndefined();
+    expect(await api('POST', '/api/marketplace/agent/purchases', { ...purchase, quoteId: again.quoteId }, agentToken))
+      .toMatchObject({ status: 200, body: { repeated: false, epoch: epoch + 1 } });
   });
 
   it('writes nothing over a config file it cannot read, and says so without quoting it', async () => {
