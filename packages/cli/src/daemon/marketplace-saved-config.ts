@@ -4,11 +4,13 @@
  * The node config's `marketplace` block (OT-RFC-27) as the running node applies it, and as the marketplace's settings
  * routes save it. The node reads the block only when it starts, so the first save keeps the block it started with:
  * what runs until it restarts. Saves take turns with each other and with every other save of the node config
- * (`inConfigSaveTurn`), so none writes an older copy over a change another made. The config is saved whole, through a
- * file beside it that replaces it once written, so a save that fails, partway or not, leaves it as it was. What the
- * saved block changes is answered beside what runs.
+ * (`inConfigSaveTurn`), so none writes an older copy over a change another made. A save writes the rest of the config
+ * as its file holds it then, so a setting another process saved since the node started (`dkg subscribe --save`, say)
+ * is kept. The config is written through a file beside it that replaces it once written, so a save that fails, partway
+ * or not, leaves it as it was. What the saved block changes is answered beside what runs.
  */
-import { mkdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { basename } from 'node:path';
 import {
   pendingLandingOf,
   pendingServiceEditOf,
@@ -17,7 +19,7 @@ import {
   type ServiceEdit,
 } from '@origintrail-official/dkg-marketplace';
 import { DkgHomeFiles, type DkgConfig } from '../config.js';
-import { configFileSources } from '../config-file-source.js';
+import { configFileSources, parseConfigText } from '../config-file-source.js';
 import { inConfigSaveTurn } from '../config-saves.js';
 import { writeFileAtomicWith } from './atomic-write.js';
 
@@ -73,23 +75,41 @@ export function marketplaceRestartNeeded(config: Pick<DkgConfig, 'marketplace'>)
 
 /**
  * Save the block `change` makes of the block saved now, in its turn among all saves of the config (`inConfigSaveTurn`),
- * and return it. The change, its save and putting the block back when the save fails are one turn, so no other save
- * keeps a block that was not saved. A change that throws saves nothing.
+ * and return it. The block is the daemon's own, as none but its routes change it; the rest of the config is the one
+ * its file holds when the turn comes (`savedConfigFile`), which a separate command may have saved since the node read
+ * it, and `save` is given that with the new block. The change, its save and keeping the block are one turn, so no
+ * other save keeps a block that was not saved. A change that throws, or a save that fails, saves nothing.
  */
 export async function saveMarketplaceBlock<T>(config: DkgConfig, change: (saved: unknown) => T, save = saveConfigAtomically): Promise<T> {
   return inConfigSaveTurn(async () => {
     const next = change(config.marketplace);
+    const file = await savedConfigFile(new DkgHomeFiles().home);
     if (!started.has(config)) started.set(config, { marketplace: structuredClone(config.marketplace) });
-    const before = config.marketplace;
+    await save({ ...file, marketplace: next as DkgConfig['marketplace'] } as DkgConfig);
     config.marketplace = next as DkgConfig['marketplace'];
-    try {
-      await save(config);
-    } catch (err) {
-      config.marketplace = before;
-      throw err;
-    }
     return next;
   });
+}
+
+/**
+ * The config as its file holds it now, as the node reads it (config.json, then config.yaml), or none when there is
+ * neither. A file that cannot be read or does not hold a config is an error, so no save writes over it; the error
+ * names the file alone, as a parser's words may quote what it holds, keys and all.
+ */
+async function savedConfigFile(home: string): Promise<Partial<DkgConfig>> {
+  for (const source of configFileSources(home)) {
+    let held: unknown;
+    try {
+      held = parseConfigText(source, await readFile(source.path, 'utf8'));
+    } catch (err) {
+      if ((err as { code?: unknown }).code === 'ENOENT') continue;
+      throw new Error(`The node's ${basename(source.path)} cannot be read, so nothing is saved`);
+    }
+    if (held === undefined || held === null) return {};
+    if (typeof held !== 'object' || Array.isArray(held)) throw new Error(`The node's ${basename(source.path)} does not hold a config, so nothing is saved`);
+    return held as Partial<DkgConfig>;
+  }
+  return {};
 }
 
 /**

@@ -435,6 +435,36 @@ describe('saving the block', () => {
       expect((await saved()).marketplace).toMatchObject({ fx: { tracUsd } });
     }
   });
+
+  it('keeps what a separate command saved in the config since the node read it, from config.json or config.yaml', async () => {
+    // `dkg subscribe --save`, say, run in its own process: the running node's config has not seen it.
+    await writeFile(join(home, 'config.json'), `${JSON.stringify({ nodeRole: 'core', contextGraphs: ['saved-by-a-command'], marketplace: { enabled: false } }, null, 2)}\n`);
+    expect(await api('PUT', '/api/marketplace/settings', { tracUsd: 0.4 })).toMatchObject({ status: 200 });
+    expect(await saved()).toEqual({
+      nodeRole: 'core',
+      contextGraphs: ['saved-by-a-command'],
+      marketplace: { enabled: false, fx: { tracUsd: 0.4, source: 'operator', asOf: expect.any(Number) } },
+    });
+    expect(config.contextGraphs).toBeUndefined();
+    await rm(join(home, 'config.json'));
+    await writeFile(join(home, 'config.yaml'), 'nodeRole: core\ncontextGraphs: [saved-in-yaml]\n');
+    expect(await api('PUT', '/api/marketplace/settings', { tracUsd: 0.5 })).toMatchObject({ status: 200 });
+    expect(await saved()).toMatchObject({ contextGraphs: ['saved-in-yaml'], marketplace: { fx: { tracUsd: 0.5 } } });
+  });
+
+  it('writes nothing over a config file it cannot read, and says so without quoting it', async () => {
+    const broken = '{ "nodeRole": "core", "apiKey": "synthetic-x10" ';
+    await writeFile(join(home, 'config.json'), broken);
+    expect(await api('PUT', '/api/marketplace/settings', { tracUsd: 0.4 }))
+      .toMatchObject({ status: 500, body: { code: 'Error', error: "The node's config.json cannot be read, so nothing is saved" } });
+    expect(await readFile(join(home, 'config.json'), 'utf8')).toBe(broken);
+    // Nor over one that reads but holds no config.
+    await writeFile(join(home, 'config.json'), '[]\n');
+    expect(await api('PUT', '/api/marketplace/settings', { tracUsd: 0.4 }))
+      .toMatchObject({ status: 500, body: { error: "The node's config.json does not hold a config, so nothing is saved" } });
+    expect(await readFile(join(home, 'config.json'), 'utf8')).toBe('[]\n');
+    expect(config.marketplace).toEqual({ enabled: false });
+  });
 });
 
 describe('dkg marketplace', () => {
