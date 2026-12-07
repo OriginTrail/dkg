@@ -509,6 +509,17 @@ describe('saving the block', () => {
     expect(await saved()).toMatchObject({ contextGraphs: ['saved-in-yaml'], marketplace: { fx: { tracUsd: 0.5 } } });
   });
 
+  it("keeps what was edited into the config file's marketplace block since the node read it, and runs the block it started with until it restarts", async () => {
+    // Buying turned on by hand in config.json before the node restarts: the running node has not seen it.
+    await writeFile(join(home, 'config.json'), `${JSON.stringify({ ...config, marketplace: { enabled: true, buyerWallet: SECOND } }, null, 2)}\n`);
+    expect(await api('PUT', '/api/marketplace/settings', { tracUsd: 0.4 })).toMatchObject({
+      status: 200,
+      body: { buying: false, restartNeeded: true, pendingSettings: { buying: true, buyerWallet: SECOND, tracUsd: 0.4 } },
+    });
+    expect((await saved()).marketplace).toEqual({ enabled: true, buyerWallet: SECOND, fx: { tracUsd: 0.4, source: 'operator', asOf: expect.any(Number) } });
+    expect((await api('GET', '/api/marketplace/status')).body).toMatchObject({ buying: false, restartNeeded: true, pendingSettings: { buying: true } });
+  });
+
   it('writes nothing over a config file it cannot read, and says so without quoting it', async () => {
     const broken = '{ "nodeRole": "core", "apiKey": "synthetic-x10" ';
     await writeFile(join(home, 'config.json'), broken);
