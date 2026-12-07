@@ -31,6 +31,8 @@ export const RFC64_UNIT_TESTS = [
   "test/paged-inventory-authority.test.ts",
   // The flat and paged inventory writers share one mutation coordinator.
   "test/swm-author-inventory-coordinator.test.ts",
+  // A registered private graph's catalog keeps projecting once its share inventory moves to pages.
+  "test/rfc64-paged-private-catalog-projection.test.ts",
   "test/paged-inventory-scale.test.ts",
   "test/rfc64-swm-author-inventory-persistence-v1.test.ts",
   "test/rfc64-swm-author-inventory-stored-rows.test.ts",
