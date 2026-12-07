@@ -1,6 +1,7 @@
 import { handlePublicSnapshotJob } from './public-snapshot-job.js';
 import { handlePublicCheckpointJob } from './public-checkpoint-job.js';
 import { requireContextGraphReadAuthority } from './context-graph-read-authority.js';
+import { handleContextGraphPublishers } from './context-graph-publishers.js';
 import { parseContextGraphListQuery } from './context-graph-list-query.js';
 // daemon/routes/context-graph.ts
 //
@@ -1125,6 +1126,9 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
       throw err;
     } finally { lifecycle.dispose(); }
   }
+
+  // OT-RFC-76: GET /publishers, POST /add-publishers and /remove-publishers (context-graph-publishers.ts).
+  if (await handleContextGraphPublishers(ctx)) return;
 
   // POST /api/context-graph/{id}/add-participant
   const addParticipantMatch = path.match(/^\/api\/context-graph\/([^/]+)\/add-participant$/);

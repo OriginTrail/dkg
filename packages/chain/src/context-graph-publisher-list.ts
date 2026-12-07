@@ -9,7 +9,7 @@
  * no list, and a node creates graphs there with the old call, as before.
  */
 import { ethers } from 'ethers';
-import type { CreateOnChainContextGraphParams } from './chain-adapter.js';
+import type { CreateOnChainContextGraphParams, TxResult } from './chain-adapter.js';
 
 /** `ContextGraphPublisherStorage.MAX_PUBLISHERS`: the most publishers one graph lists. */
 export const MAX_CONTEXT_GRAPH_PUBLISHERS = 64;
@@ -30,6 +30,59 @@ export interface ContextGraphPublisherList {
 /** Whether `chain` can tell if its ContextGraphs keeps publisher lists. */
 export function hasContextGraphPublisherList(chain: unknown): chain is ContextGraphPublisherList {
   return typeof (chain as Partial<ContextGraphPublisherList> | null | undefined)?.supportsContextGraphPublisherList === 'function';
+}
+
+/** Which way a change to a graph's publisher list goes. */
+export type ContextGraphPublisherListChange = 'add' | 'remove';
+
+/**
+ * An adapter that reads a graph's publisher list and changes it with the
+ * wallet that owns the graph (`ContextGraphs.addPublishers` and
+ * `removePublishers` are owner-only). Optional chain capability.
+ */
+export interface ContextGraphPublisherListAdmin {
+  /**
+   * The graph's publisher list as the author check uses it, including the list
+   * a graph from before 10.1.0 has until it is written. `undefined` on a
+   * facade before 10.1.0. Rejects when the chain cannot be read.
+   */
+  getContextGraphPublishers(contextGraphId: bigint): Promise<string[] | undefined>;
+  /**
+   * Add `publishers` to the list, or remove them from it, in one transaction
+   * sent by the node wallet that owns the graph. The chain skips keys already
+   * in (add) or already out of (remove) the list. Throws, before sending,
+   * {@link InvalidContextGraphPublishersError} for an empty or invalid list and
+   * {@link ContextGraphOwnerNotHeldError} when no node wallet owns the graph.
+   */
+  changeContextGraphPublishers(
+    contextGraphId: bigint,
+    change: ContextGraphPublisherListChange,
+    publishers: readonly string[],
+  ): Promise<TxResult>;
+}
+
+/** Whether `chain` can read and change publisher lists. */
+export function hasContextGraphPublisherListAdmin(chain: unknown): chain is ContextGraphPublisherListAdmin {
+  const candidate = chain as Partial<ContextGraphPublisherListAdmin> | null | undefined;
+  return typeof candidate?.getContextGraphPublishers === 'function'
+    && typeof candidate.changeContextGraphPublishers === 'function';
+}
+
+/**
+ * The graph is owned by a wallet this node does not hold, so the node cannot
+ * change its publisher list: only the owner can. Raised before anything is
+ * sent. The owner can still change the list from its own wallet.
+ */
+export class ContextGraphOwnerNotHeldError extends Error {
+  readonly code = 'CONTEXT_GRAPH_OWNER_NOT_HELD' as const;
+
+  constructor(readonly contextGraphId: bigint, readonly owner: string) {
+    super(
+      `Context graph ${contextGraphId} is owned by ${owner}, a wallet this node does not hold. ` +
+        "Only the graph's owner can change its publisher list.",
+    );
+    this.name = 'ContextGraphOwnerNotHeldError';
+  }
 }
 
 /** A publisher list the chain would refuse, or that this network cannot store. Deterministic: retrying it does not help. */

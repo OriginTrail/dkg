@@ -7,6 +7,7 @@ import { shareJobPath, shareJobsPath, shareReconciliationPath, type ShareJobRefe
 import { publisherJobsPath, type PublisherJobsPageOptions, type PublisherJobsResult } from './publisher-job-client-paths.js';
 import { createEntityClient } from './entity-search/client.js';
 import { createViewSemanticsClient } from './view-semantics-client.js';
+import { createContextGraphPublishersClient } from './context-graph-publishers-client.js';
 import { readFile } from 'node:fs/promises';
 import { basename } from 'node:path';
 import type {
@@ -2430,6 +2431,7 @@ export class ApiClient {
 
   readonly entities = createEntityClient((path, body, deadline) => this.post(path, body, deadline));
   readonly viewSemantics = createViewSemanticsClient(<T>(path: string) => this.get<T>(path));
+  readonly publishers = createContextGraphPublishersClient(<T>(path: string) => this.get<T>(path), (path, body) => this.post(path, body));
 
   private async post<T>(path: string, body: unknown, deadline: RequestDeadline = {}): Promise<T> {
     return this.send<T>(path, {

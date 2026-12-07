@@ -329,6 +329,52 @@ contextGraphCmd
   });
 
 contextGraphCmd
+  .command('publishers <contextGraphId>')
+  .description('List the keys that may author Knowledge Assets in a curated context graph (ContextGraphs 10.1.0 or later)')
+  .action(async (contextGraphId: string) => {
+    try {
+      const client = await ApiClient.connect();
+      const result = await client.publishers.list(contextGraphId);
+      if (result.publishers.length === 0) {
+        console.log(`"${contextGraphId}" lists no publishers: nobody can publish into it while it is curated.`);
+        return;
+      }
+      console.log(`Publishers of "${contextGraphId}" (on-chain id ${result.onChainId}):`);
+      for (const address of result.publishers) console.log(`  ${address}`);
+    } catch (err) {
+      console.error(toErrorMessage(err));
+      process.exit(1);
+    }
+  });
+
+for (const change of ['add', 'remove'] as const) {
+  contextGraphCmd
+    .command(`${change}-publisher <contextGraphId>`)
+    .description(change === 'add'
+      ? "Add keys to a curated context graph's publisher list (its curator only; the node wallet that owns the graph sends it)"
+      : "Remove keys from a curated context graph's publisher list (its curator only; removing every key stops all publishing)")
+    .option('--publisher <address>', 'EVM address (repeatable)', (value: string, previous: string[] = []) => [...previous, value], [] as string[])
+    .action(async (contextGraphId: string, opts: ActionOpts) => {
+      try {
+        const publishers = (opts.publisher as string[] | undefined) ?? [];
+        if (publishers.length === 0) throw new Error('Name at least one key with --publisher <address>.');
+        const client = await ApiClient.connect();
+        const result = await client.publishers[change](contextGraphId, publishers);
+        if (result.changed.length === 0) {
+          console.log(`Nothing to change: ${change === 'add' ? 'every key is already listed' : 'no key is listed'}.`);
+        } else {
+          console.log(`${change === 'add' ? 'Added' : 'Removed'}: ${result.changed.join(', ')}`);
+          console.log(`  Transaction: ${result.txHash}`);
+        }
+        console.log(`  Publishers:  ${result.publishers.join(', ') || '(none: nobody can publish into the graph while it is curated)'}`);
+      } catch (err) {
+        console.error(toErrorMessage(err));
+        process.exit(1);
+      }
+    });
+}
+
+contextGraphCmd
   .command('request-join <contextGraphId> <curatorPeerId>')
   .description(
     'Sign a join request and forward it to the curator. The curatorPeerId ' +

@@ -20,6 +20,7 @@ export default defineConfig({
     include: [
       "test/encryption-key-enrollment.test.ts",
       "test/context-graph-registration-publishers.test.ts",
+      "test/dkg-agent-publisher-list.test.ts",
       "test/private-recipient-admission.test.ts",
       "test/join-encryption-key-cache.test.ts",
       "test/agent-rotate-encryption-key.test.ts",

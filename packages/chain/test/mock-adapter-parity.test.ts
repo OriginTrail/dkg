@@ -134,6 +134,11 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   // OT-RFC-76 publisher lists (`ContextGraphPublisherList`), an optional capability: absent, the
   // agent creates graphs with the old call, as the mock's createOnChainContextGraph expects.
   'supportsContextGraphPublisherList',
+  // OT-RFC-76 list management (`ContextGraphPublisherListAdmin`), the same optional capability:
+  // absent, the agent answers that this network keeps no publisher lists, as on a facade before
+  // 10.1.0. The mock keeps no lists to read or change.
+  'getContextGraphPublishers',
+  'changeContextGraphPublishers',
   'getRequiredPublishTokenAmount', // TODO: missing on mock, cross-check below
   // Snapshot reuse requires a finalized block hash plus the exact physical
   // DKGKnowledgeAssets address and binding generation. Mock snapshots

@@ -27,12 +27,16 @@ export {
   type ContextGraphAuthorGate,
 } from './context-graph-author-gate.js';
 export {
+  ContextGraphOwnerNotHeldError,
   hasContextGraphPublisherList,
+  hasContextGraphPublisherListAdmin,
   InvalidContextGraphPublishersError,
   MAX_CONTEXT_GRAPH_PUBLISHERS,
   normalizeContextGraphPublishers,
   publisherListUnsupportedError,
   type ContextGraphPublisherList,
+  type ContextGraphPublisherListAdmin,
+  type ContextGraphPublisherListChange,
 } from './context-graph-publisher-list.js';
 export {
   resolveContextGraphAuthorityIndexTickMs,

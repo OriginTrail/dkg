@@ -9,9 +9,18 @@
  * neither failed over nor retried, and the call answers `undefined`.
  */
 import { ethers } from 'ethers';
+import type { TxResult } from './chain-adapter.js';
 import { EVMChainAdapterBase } from './evm-adapter-base.js';
 import { isRpcEndpointFailoverEligible } from './evm-adapter-rpc.js';
 import { isAbsentContractViewError } from './context-graph-author-gate.js';
+import {
+  ContextGraphOwnerNotHeldError,
+  InvalidContextGraphPublishersError,
+  normalizeContextGraphPublishers,
+  publisherListUnsupportedError,
+  type ContextGraphPublisherListChange,
+} from './context-graph-publisher-list.js';
+import { isNonexistentContextGraphStorageRevert } from './evm-context-graph-storage-enumeration.js';
 
 export class PublisherListMethods extends EVMChainAdapterBase {
   /**
@@ -46,5 +55,81 @@ export class PublisherListMethods extends EVMChainAdapterBase {
    */
   async supportsContextGraphPublisherList(): Promise<boolean> {
     return (await this.isAuthorizedAuthor(0n, ethers.ZeroAddress)) !== undefined;
+  }
+
+  /**
+   * `ContextGraphs.getPublishers`; see `ContextGraphPublisherListAdmin` in
+   * context-graph-publisher-list.ts. One eth_call; `undefined` before 10.1.0.
+   */
+  async getContextGraphPublishers(contextGraphId: bigint): Promise<string[] | undefined> {
+    await this.init();
+    const contextGraphs = this.contracts.contextGraphs;
+    if (!contextGraphs) return undefined;
+    try {
+      const publishers: readonly string[] = await this.readContractWith(
+        contextGraphs,
+        'contextGraphs.getPublishers',
+        (c) => c.getPublishers(contextGraphId),
+        { isRetryable: (err) => isRpcEndpointFailoverEligible(err) && !isAbsentContractViewError(err) },
+      );
+      return publishers.map((address) => ethers.getAddress(address));
+    } catch (err) {
+      if (isAbsentContractViewError(err)) return undefined;
+      throw err;
+    }
+  }
+
+  /**
+   * `ContextGraphs.addPublishers` or `removePublishers`, sent by the pool
+   * wallet that owns the graph NFT; see `ContextGraphPublisherListAdmin`. One
+   * eth_call for the owner, then the transaction.
+   */
+  async changeContextGraphPublishers(
+    contextGraphId: bigint,
+    change: ContextGraphPublisherListChange,
+    publishers: readonly string[],
+  ): Promise<TxResult> {
+    await this.init();
+    const contextGraphs = this.contracts.contextGraphs;
+    if (!contextGraphs) throw new Error('ContextGraphs contract not deployed.');
+    const list = normalizeContextGraphPublishers(publishers);
+    if (list.length === 0) {
+      throw new InvalidContextGraphPublishersError('publishers must name at least one address.');
+    }
+    let owner: string;
+    try {
+      owner = ethers.getAddress(await this.readContract<string>(
+        this.requireContextGraphStorage(),
+        'cgStorage.getContextGraphOwner',
+        'getContextGraphOwner',
+        contextGraphId,
+      ));
+    } catch (err) {
+      if (isNonexistentContextGraphStorageRevert(err, contextGraphId)) {
+        throw new Error(`Context graph ${contextGraphId} does not exist on chain.`);
+      }
+      throw err;
+    }
+    const signer = this.findSignerByAddress(owner);
+    if (!signer) throw new ContextGraphOwnerNotHeldError(contextGraphId, owner);
+    let receipt: ethers.TransactionReceipt;
+    try {
+      receipt = await this.sendContractTransaction(
+        contextGraphs,
+        change === 'add' ? 'addPublishers' : 'removePublishers',
+        [contextGraphId, list],
+        signer,
+        `${change} context graph publishers`,
+      );
+    } catch (err) {
+      if (isAbsentContractViewError(err)) throw publisherListUnsupportedError();
+      throw err;
+    }
+    return {
+      hash: receipt.hash,
+      blockNumber: receipt.blockNumber,
+      txIndex: receipt.index,
+      success: receipt.status === 1,
+    };
   }
 }
