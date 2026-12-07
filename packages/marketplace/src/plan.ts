@@ -6,7 +6,10 @@
  * epoch from `fromEpoch` through `renewUntilEpoch` from it (OT-RFC-27). A plan
  * saved from an epoch on (`POST /api/marketplace/plan/changes`) keeps that
  * epoch in `plan.json`; one without it, as `PUT /api/marketplace/plan` saves
- * it and every plan saved before, is in force at once.
+ * it and every plan saved before, is in force at once. Such a plan also
+ * keeps the sellers pinned when it was saved (`pinnedBefore`): calls before
+ * its first epoch are routed by them, so it changes no routing before then
+ * (`pinnedAt`).
  *
  * In its wire form, as `GET` and `PUT /api/marketplace/plan` carry it, amounts
  * are decimal strings of TRAC wei and the class is `inference` or `query`.
@@ -36,6 +39,14 @@ export interface StandingPlan {
   renewUntilEpoch?: number;
   /** The first epoch the node funds or adds to from this plan; absent, the plan is in force at once. */
   fromEpoch?: number;
+  /** With `fromEpoch`: the sellers pinned when the plan was saved, which calls before `fromEpoch` are routed by. */
+  pinnedBefore?: PinnedSeller[];
+}
+
+/** A seller pinned for a service: the router tries it first for the service's calls. */
+export interface PinnedSeller {
+  serviceId: string;
+  seller: bigint;
 }
 
 export interface PlannedServiceWire {
@@ -55,6 +66,8 @@ export interface StandingPlanWire {
   renewUntilEpoch?: number;
   /** In `plan.json` only: a request's is not read (`parsePlan`). */
   fromEpoch?: number;
+  /** In `plan.json` only, with `fromEpoch`. */
+  pinnedBefore?: { serviceId: string; seller: number }[];
 }
 
 /** A plan, a source or services the node cannot accept, with the reason. */
@@ -130,13 +143,42 @@ export function parsePlan(raw: unknown): StandingPlan {
   };
 }
 
-/** The plan `plan.json` holds: a plan, and the epoch it starts with when it was saved from one. */
+/** The plan `plan.json` holds: a plan and, when it was saved from an epoch on, that epoch and the sellers pinned before it. */
 export function parseStoredPlan(raw: unknown): StandingPlan {
   const plan = parsePlan(raw);
-  const from = (raw as { fromEpoch?: unknown }).fromEpoch;
+  const { fromEpoch: from, pinnedBefore } = raw as { fromEpoch?: unknown; pinnedBefore?: unknown };
   if (from === undefined) return plan;
   if (typeof from !== 'number' || !Number.isSafeInteger(from) || from <= 0) throw new PlanError('fromEpoch must be a positive epoch');
-  return { ...plan, fromEpoch: from };
+  return { ...plan, fromEpoch: from, ...(pinnedBefore !== undefined ? { pinnedBefore: parsePinned(pinnedBefore) } : {}) };
+}
+
+/** `pinnedBefore` as `plan.json` holds it: each service's 32-byte id, and its seller's identity id. */
+function parsePinned(raw: unknown): PinnedSeller[] {
+  if (!Array.isArray(raw)) throw new PlanError('pinnedBefore must be an array');
+  return raw.map((entry: { serviceId?: unknown; seller?: unknown } | null | undefined, i): PinnedSeller => {
+    const serviceId = entry?.serviceId;
+    const seller = entry?.seller;
+    if (typeof serviceId !== 'string' || !ethers.isHexString(serviceId, 32) || typeof seller !== 'number' || !Number.isSafeInteger(seller) || seller <= 0) {
+      throw new PlanError(`pinnedBefore[${i}] must be { serviceId, seller }`);
+    }
+    return { serviceId: serviceId.toLowerCase(), seller: BigInt(seller) };
+  });
+}
+
+/**
+ * The sellers pinned for calls in `epoch`: the plan's own from its first epoch on, and before it those pinned when it
+ * was saved, so a plan saved for a later epoch changes no routing before then.
+ */
+export function pinnedAt(plan: StandingPlan | null, epoch: number): PinnedSeller[] {
+  if (!plan) return [];
+  if (plan.fromEpoch !== undefined && epoch < plan.fromEpoch) return plan.pinnedBefore ?? [];
+  return plan.services.flatMap((s) => (s.pinnedSeller === undefined ? [] : [{ serviceId: s.serviceId, seller: s.pinnedSeller }]));
+}
+
+/** The router's `pinned`: the sellers pinned for a service's calls in an epoch (`pinnedAt`), from the plan `store` holds. */
+export function pinnedFromPlan(store: { readPlan(): Promise<StandingPlan | null> }) {
+  return async (serviceId: string, epoch: number): Promise<bigint[]> =>
+    pinnedAt(await store.readPlan(), epoch).filter((p) => p.serviceId === serviceId).map((p) => p.seller);
 }
 
 /** Whether the plan funds `epoch`: it renews, and `epoch` is from its first epoch through its last. */
@@ -174,6 +216,7 @@ export function planToWire(plan: StandingPlan): StandingPlanWire {
     renew: plan.renew,
     ...(plan.renewUntilEpoch !== undefined ? { renewUntilEpoch: plan.renewUntilEpoch } : {}),
     ...(plan.fromEpoch !== undefined ? { fromEpoch: plan.fromEpoch } : {}),
+    ...(plan.pinnedBefore !== undefined ? { pinnedBefore: plan.pinnedBefore.map((p) => ({ serviceId: p.serviceId, seller: Number(p.seller) })) } : {}),
   };
 }
 
