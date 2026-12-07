@@ -90,6 +90,9 @@ function memoryAssets(): OfferAssets {
   };
 }
 
+/** The sellers a test made: an action runs their offer job beside the test, which each stops before its folder goes. */
+const made: Seller[] = [];
+
 async function sellerWith(options: { offers?: OfferAssets; connector?: Connector } = {}): Promise<Seller> {
   const seller = new Seller({
     chain, dir, signer: SELLER.address, peerId: 'seller-peer', stopServingSeconds: 180, tickSeconds: 300,
@@ -99,6 +102,7 @@ async function sellerWith(options: { offers?: OfferAssets; connector?: Connector
     ],
     ...(options.offers ? { offers: options.offers } : {}),
   });
+  made.push(seller);
   await seller.load();
   await seller.tick();
   return seller;
@@ -147,6 +151,7 @@ beforeEach(async () => {
   await subscribe();
 });
 afterEach(async () => {
+  await Promise.all(made.splice(0).map((seller) => seller.stop()));
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   await rm(dir, { recursive: true, force: true });
