@@ -12,20 +12,22 @@
  * each, which refuse what is not a number before they send it.
  */
 import { EventEmitter } from 'node:events';
-import { lstat, mkdtemp, readdir, readFile, rename, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdtemp, readdir, readFile, rename, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Command } from 'commander';
 import { ethers } from 'ethers';
-import { MockChainAdapter, marketplaceChainOf, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
+import { HubContractNotFoundError, MockChainAdapter, marketplaceChainOf, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
 import { Seller, serviceIdOf, type SellerCallSetting } from '@origintrail-official/dkg-marketplace';
 import { ApiClient } from '../src/api-client.js';
 import { registerMarketplaceCommand } from '../src/commands/marketplace.js';
-import type { DkgConfig } from '../src/config.js';
+import { saveConfig, type DkgConfig } from '../src/config.js';
+import { inConfigSaveTurn } from '../src/config-saves.js';
 import { saveConfigAtomically, saveMarketplaceBlock } from '../src/daemon/marketplace-saved-config.js';
 import { handleMarketplaceRoutes } from '../src/daemon/routes/marketplace.js';
 import type { RequestContext } from '../src/daemon/routes/context.js';
+import { handleSharedMemoryTtlSettingsRequest } from '../src/daemon/shared-memory-ttl-route.js';
 import { requestAuthentication } from './_helpers/request-authentication.js';
 
 const SIGNER = new ethers.Wallet(`0x${'22'.repeat(32)}`);
@@ -42,24 +44,44 @@ let home: string;
 let homeBefore: string | undefined;
 let mock: MockChainAdapter;
 let chain: MarketplaceChainAdapter | null;
+/** The network config the routes are given: it names the chain, unless a test takes its name away. */
+let network: { chain?: { chainId: string } };
 let config: DkgConfig;
 let seller: Seller | undefined;
 
-async function api(method: string, path: string, body?: unknown, authentication = nodeAdmin): Promise<{ status: number; body: any }> {
+function response(): any {
   const res: any = Object.assign(new EventEmitter(), { statusCode: 0, body: '', writableEnded: false });
   res.writeHead = (status: number) => { res.statusCode = status; };
   res.setHeader = () => undefined;
   res.end = (text: string) => { res.body = text; res.writableEnded = true; };
+  return res;
+}
+
+async function api(method: string, path: string, body?: unknown, authentication = nodeAdmin): Promise<{ status: number; body: any }> {
+  const res = response();
   const req: any = Object.assign(new EventEmitter(), { method, url: path });
   if (body !== undefined) req.__dkgPrebufferedBody = Buffer.from(typeof body === 'string' ? body : JSON.stringify(body));
   const url = new URL(`http://127.0.0.1${path}`);
   await handleMarketplaceRoutes({
-    req, res, url, path: url.pathname, config, network: { chain: { chainId: 'base:84532' } }, actor: { authentication },
+    req, res, url, path: url.pathname, config, network, actor: { authentication },
     agent: { marketplaceChain: () => chain, getSubscribedContextGraphs: () => new Map(), peerId: 'node-peer' },
     opWallets: { wallets: [{ address: SIGNER.address }, { address: SECOND }] },
     marketplaceSeller: seller,
   } as unknown as RequestContext);
   return { status: res.statusCode, body: res.body ? JSON.parse(res.body) : undefined };
+}
+
+const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** `PUT /api/settings/shared-memory-ttl` for a week, as the node-admin token sends it: another route that saves the config. */
+async function ttlForAWeek(): Promise<{ status: number; body: any }> {
+  const res = response();
+  const req: any = Object.assign(new EventEmitter(), { method: 'PUT', url: '/api/settings/shared-memory-ttl' });
+  req.__dkgPrebufferedBody = Buffer.from(JSON.stringify({ ttlDays: 7 }));
+  await handleSharedMemoryTtlSettingsRequest({
+    req, res, pathname: '/api/settings/shared-memory-ttl', authentication: nodeAdmin, config, setSharedMemoryTtlMs: () => undefined, saveConfig,
+  });
+  return { status: res.statusCode, body: JSON.parse(res.body) };
 }
 
 const saved = async () => JSON.parse(await readFile(join(home, 'config.json'), 'utf8')) as DkgConfig;
@@ -87,6 +109,7 @@ beforeEach(async () => {
   mock.setMockACKSigner(SIGNER);
   await mock.ensureProfile();
   chain = marketplaceChainOf(mock)!;
+  network = { chain: { chainId: 'base:84532' } };
   config = { nodeRole: 'core', marketplace: { enabled: false } } as unknown as DkgConfig;
   seller = undefined;
 });
@@ -248,6 +271,20 @@ describe('a write whose answer the chain cannot give', () => {
     await expect(readFile(join(home, 'config.json'))).rejects.toMatchObject({ code: 'ENOENT' });
     expect(config.marketplace).toEqual(before);
   });
+
+  it('saves nothing for a chain without the marketplace contracts, whether or not the node names its chain', async () => {
+    const before = structuredClone(config.marketplace);
+    const contracts = vi.spyOn(chain!, 'getMarketplaceContracts')
+      .mockRejectedValue(new HubContractNotFoundError('ServiceSubscriptions', '0x0000000000000000000000000000000000000001'));
+    for (const named of [{ chain: { chainId: 'base:84532' } }, {}]) {
+      network = named;
+      contracts.mockClear();
+      expect(await api('PUT', '/api/marketplace/settings', { buying: true })).toMatchObject({ status: 503, body: { code: 'MarketplaceOff' } });
+      expect(contracts).toHaveBeenCalled();
+    }
+    await expect(readFile(join(home, 'config.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(config.marketplace).toEqual(before);
+  });
 });
 
 describe('saving the block', () => {
@@ -293,6 +330,60 @@ describe('saving the block', () => {
     expect(config.marketplace).toEqual({ enabled: false, buying: true, fx: { tracUsd: 0.4 } });
   });
 
+  /** Resolves once `p` is done, or after the time a save takes if it is not. */
+  const doneOrAWhile = (p: Promise<unknown>) => Promise.race([p, new Promise((resolve) => setTimeout(resolve, 200))]);
+
+  // A held save is let go when its test ends, failing or not, and the saves waiting on it finish: none holds up the next.
+  const holding: (() => void)[] = [];
+  afterEach(async () => {
+    for (const release of holding.splice(0)) release();
+    await inConfigSaveTurn(async () => undefined);
+  });
+
+  /** A save of the block held once it has the config written down, until `release` or `fail`. */
+  function heldSave() {
+    let writing!: () => void;
+    const written = new Promise<void>((resolve) => { writing = resolve; });
+    let release!: () => void;
+    let fail!: (err: Error) => void;
+    const held = new Promise<void>((resolve, reject) => { release = resolve; fail = reject; });
+    holding.push(() => release());
+    const io = {
+      writeFile: async (path: string, data: string, options: { mode?: number }) => { writing(); await held; await writeFile(path, data, options); },
+      rename,
+      unlink,
+    };
+    const saving = saveMarketplaceBlock(config, (b) => ({ ...(b as object), buying: true }), (c) => saveConfigAtomically(c, io));
+    return { saving, written, release: () => release(), fail: (err: Error) => fail(err) };
+  }
+
+  it("takes turns with the node's other saves of the config, so neither writes an older copy over the other's change", async () => {
+    const block = heldSave();
+    await block.written;
+    // Another route changes another setting meanwhile. Given the time to save, it waits for the block's save, which has
+    // written nothing yet.
+    const ttl = ttlForAWeek();
+    await doneOrAWhile(ttl);
+    await expect(readFile(join(home, 'config.json'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+    block.release();
+    await block.saving;
+    expect(await ttl).toMatchObject({ status: 200 });
+    expect(await saved()).toMatchObject({ sharedMemoryTtlMs: WEEK_MS, marketplace: { enabled: false, buying: true } });
+  });
+
+  it('leaves no other save of the config to keep the block of a save that fails', async () => {
+    const block = heldSave();
+    await block.written;
+    const ttl = ttlForAWeek();
+    await doneOrAWhile(ttl);
+    block.fail(Object.assign(new Error('no space left on device'), { code: 'ENOSPC' }));
+    await expect(block.saving).rejects.toThrow('no space left on device');
+    expect(await ttl).toMatchObject({ status: 200 });
+    const after = await saved();
+    expect(after.sharedMemoryTtlMs).toBe(WEEK_MS);
+    expect(after.marketplace).toEqual({ enabled: false });
+  });
+
   it('replaces the config with a file written whole, so a write that fails partway leaves the saved config as it was', async () => {
     await saveMarketplaceBlock(config, (b) => ({ ...(b as object), buying: true }));
     const before = await readFile(join(home, 'config.json'), 'utf8');
@@ -320,6 +411,29 @@ describe('saving the block', () => {
     expect(after.ino).not.toBe(before.ino);
     expect(after.mode & 0o777).toBe(0o600);
     expect((await saved()).marketplace).toEqual({ enabled: false, fx: { tracUsd: 0.4, source: 'operator', asOf: expect.any(Number) } });
+  });
+
+  it('makes config.json with the permissions of the config file the node reads, or the owner alone when there is none', async () => {
+    const json = join(home, 'config.json');
+    const yaml = join(home, 'config.yaml');
+    const modeOf = async (path: string) => (await stat(path)).mode & 0o777;
+    // What a file made with `mode` gets, after the process's umask takes its bits away.
+    const madeWith = async (mode: number) => {
+      const probe = join(dir, `probe-${mode.toString(8)}`);
+      await writeFile(probe, '', { mode });
+      return modeOf(probe);
+    };
+    expect(await api('PUT', '/api/marketplace/settings', { tracUsd: 0.4 })).toMatchObject({ status: 200 });
+    expect(await modeOf(json)).toBe(0o600);
+    // A node set up from config.yaml, readable by its owner alone or by its group too.
+    for (const [mode, tracUsd] of [[0o600, 0.5], [0o640, 0.6]] as const) {
+      await rm(json);
+      await writeFile(yaml, 'nodeRole: core\n');
+      await chmod(yaml, mode);
+      expect(await api('PUT', '/api/marketplace/settings', { tracUsd })).toMatchObject({ status: 200 });
+      expect(await modeOf(json)).toBe(await madeWith(mode));
+      expect((await saved()).marketplace).toMatchObject({ fx: { tracUsd } });
+    }
   });
 });
 

@@ -6,6 +6,7 @@ import { join, dirname, basename } from 'node:path';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { configFileSources, parseConfigText } from './config-file-source.js';
+import { inConfigSaveTurn } from './config-saves.js';
 import type { DKGAgentConfig, SyncAdmissionConfig, SyncContextGraphPriorityConfig } from '@origintrail-official/dkg-agent';
 // The config loader must stay off the agent package ROOT at runtime: that entry
 // loads the whole agent runtime (libp2p, sync lanes, the process-wide
@@ -2437,8 +2438,10 @@ export class DkgHomeFiles {
   }
 
   async saveConfig(config: DkgConfig): Promise<void> {
-    await mkdir(this.home, { recursive: true });
-    await writeFile(this.configPath, JSON.stringify(config, null, 2) + '\n');
+    await inConfigSaveTurn(async () => {
+      await mkdir(this.home, { recursive: true });
+      await writeFile(this.configPath, JSON.stringify(config, null, 2) + '\n');
+    });
   }
 
   readPid(): Promise<number | null> { return this.readControlNumber(this.pidPath); }
