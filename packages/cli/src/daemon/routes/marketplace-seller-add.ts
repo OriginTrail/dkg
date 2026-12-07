@@ -9,11 +9,12 @@
 // does. The node reads its config when it starts, so it serves a saved
 // service, and publishes its offer, once it restarts; until then the service
 // is listed as waiting for that, and the answer says `restartNeeded`. A pasted
-// key goes to a file only the node's user reads, which the config names; no
-// answer returns it, and a test call's is kept nowhere. `packages/marketplace`
-// checks and builds each (service-setup.ts).
+// key goes to a new file for each addition, which only the node's user reads
+// and the config names; no answer returns it, and a test call's is kept
+// nowhere. `packages/marketplace` checks and builds each (service-setup.ts).
 
 import type { IncomingMessage } from 'node:http';
+import { randomUUID } from 'node:crypto';
 import { mkdir, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import {
@@ -44,9 +45,14 @@ async function bodyOf(req: IncomingMessage): Promise<unknown> {
   }
 }
 
-/** Where a pasted backend key is kept: beside the seller's files, in a folder and a file only the node's user reads. */
+/**
+ * Where a pasted backend key is kept: beside the seller's files, in a folder and a file only the node's user reads, a
+ * new file for each addition. A service the node runs reads its key from its file at each call, and its model can be
+ * added again once its entry has left the saved config (by hand, say), so an addition never writes over a key file,
+ * nor removes one it did not make.
+ */
 function keyFileOf(serviceId: string): string {
-  return join(dkgDir(), 'marketplace', 'backend-keys', `${serviceId}.key`);
+  return join(dkgDir(), 'marketplace', 'backend-keys', `${serviceId}-${randomUUID()}.key`);
 }
 
 /** POST /seller/offerings/test: one call to the backend, as a buyer's would go; nothing is charged, listed or saved. */
@@ -74,7 +80,8 @@ async function addService(ctx: RequestContext) {
     checkMarketplaceSettings({ ...next, seller: { ...next.seller, enabled: true } }, wallets);
     return next;
   }, async (config: DkgConfig) => {
-    // The key is kept before the config that names it, and goes again when the config is not saved.
+    // The key is kept, in the file this addition makes, before the config that names it, and that file goes again when
+    // the config is not saved.
     if (keyFile !== undefined) {
       await mkdir(dirname(keyFile), { recursive: true, mode: 0o700 });
       await writeDurably(keyFile, `${setup.backendKey}\n`);

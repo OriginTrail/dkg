@@ -3,17 +3,18 @@
  * Adding a service under /api/marketplace against MockChainAdapter: a test
  * call and a service to add take the node-admin token and answer while
  * selling is off; a model alone, an epoch after the running one, a Core node;
- * a pasted key goes to a file only the node's user reads, never into an
- * answer or the config; the first service starts selling once the node
- * restarts, which the answer says, and the services read lists it as waiting
- * for that; a save that fails, or a chain without the marketplace contracts,
- * keeps no key; and the `dkg marketplace seller`
+ * a pasted key goes to a new file for each addition, which only the node's
+ * user reads, never into an answer or the config; the first service starts
+ * selling once the node restarts, which the answer says, and the services
+ * read lists it as waiting for that; a save that fails, or a chain without
+ * the marketplace contracts, keeps no key, and a model added again leaves the
+ * key a running service reads as it was; and the `dkg marketplace seller`
  * commands for each, with the key from the shell's environment.
  */
 import { EventEmitter } from 'node:events';
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Command } from 'commander';
 import { ethers } from 'ethers';
@@ -57,6 +58,24 @@ async function api(method: string, path: string, body?: unknown, authentication 
   return { status: res.statusCode, body: res.body ? JSON.parse(res.body) : undefined };
 }
 
+/** The key file the saved config names for the service added. */
+async function savedKeyFile(): Promise<string> {
+  const saved = JSON.parse(await readFile(join(home, 'config.json'), 'utf8')) as { marketplace?: { seller?: { services?: Array<{ model: string; backend: { apiKeyFile?: string } }> } } };
+  const file = saved.marketplace?.seller?.services?.find((s) => s.model === MODEL)?.backend.apiKeyFile;
+  if (file === undefined) throw new Error('the saved config names no key file for the service');
+  return file;
+}
+
+/** The files in the folder pasted keys go to: none when it is missing. */
+async function keyFiles(): Promise<string[]> {
+  try {
+    return (await readdir(join(home, 'marketplace', 'backend-keys'))).sort();
+  } catch (err) {
+    if ((err as { code?: unknown }).code === 'ENOENT') return [];
+    throw err;
+  }
+}
+
 beforeEach(async () => {
   home = await mkdtemp(join(tmpdir(), 'marketplace-seller-add-home-'));
   homeBefore = process.env.DKG_HOME;
@@ -96,7 +115,10 @@ describe('adding a service', () => {
     expect(answer.status).toBe(200);
     expect(answer.body).toMatchObject({ serviceId: A, kind: 'model', listing: null, waitsForRestart: true, restartNeeded: true, backend: { host: 'gpu-1.example' } });
     expect(JSON.stringify(answer.body)).not.toContain(KEY);
-    const keyFile = join(home, 'marketplace', 'backend-keys', `${A}.key`);
+    // A new file for this addition, in the folder for pasted keys, named for the service.
+    const keyFile = await savedKeyFile();
+    expect(dirname(keyFile)).toBe(join(home, 'marketplace', 'backend-keys'));
+    expect(basename(keyFile)).toMatch(new RegExp(`^${A}-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.key$`));
     expect(await readFile(keyFile, 'utf8')).toBe(`${KEY}\n`);
     expect((await stat(keyFile)).mode & 0o777).toBe(0o600);
     const saved = JSON.parse(await readFile(join(home, 'config.json'), 'utf8')) as DkgConfig;
@@ -139,7 +161,7 @@ describe('adding a service', () => {
       expect(await api('POST', '/api/marketplace/seller/offerings', { setup: { ...SETUP, config: { ...SETUP.config, provenance }, backendKey: KEY }, fromEpoch: epoch + 1 }))
         .toMatchObject({ status: 400, body: { code: 'InvalidRequest', error: expect.stringMatching(/provenance must be weights-pinned or upstream-claimed/) } });
     }
-    await expect(stat(join(home, 'marketplace', 'backend-keys', `${A}.key`))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await keyFiles()).toEqual([]);
     config = { nodeRole: 'edge', marketplace: { enabled: false } } as unknown as DkgConfig;
     expect(await api('POST', '/api/marketplace/seller/offerings', { setup: SETUP, fromEpoch: epoch + 1 })).toMatchObject({ status: 409, body: { code: 'NotCoreNode' } });
     config = { nodeRole: 'core', marketplace: { enabled: false } } as unknown as DkgConfig;
@@ -162,7 +184,6 @@ describe('adding a service', () => {
   });
 
   it('keeps no key when the config is not saved, whether it cannot be read or cannot be written', async () => {
-    const keyFile = join(home, 'marketplace', 'backend-keys', `${A}.key`);
     const add = () => api('POST', '/api/marketplace/seller/offerings', { setup: { ...SETUP, backendKey: KEY }, fromEpoch: epoch + 1 });
     // The config's file cannot be read: its place is a folder. Nothing is written, the key included.
     await rm(home, { recursive: true, force: true });
@@ -170,7 +191,7 @@ describe('adding a service', () => {
     const unread = await add();
     expect(unread.status).toBe(500);
     expect(JSON.stringify(unread.body)).not.toContain(KEY);
-    await expect(stat(keyFile)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await keyFiles()).toEqual([]);
     // It reads, but no file can be made beside it: the key, kept first in a folder of its own, goes again.
     await rm(join(home, 'config.json'), { recursive: true });
     await writeFile(join(home, 'config.json'), `${JSON.stringify(config)}\n`);
@@ -183,8 +204,33 @@ describe('adding a service', () => {
     } finally {
       await chmod(home, 0o700);
     }
-    await expect(stat(keyFile)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await keyFiles()).toEqual([]);
     expect(config.marketplace).toEqual({ enabled: false });
+  });
+
+  it('leaves the key a running service reads as it was when its model is added again after leaving the saved config, whether the save fails or not', async () => {
+    const otherKey = ['synthetic', 'pasted', 'value', '43'].join('-');
+    const add = (backendKey: string) => api('POST', '/api/marketplace/seller/offerings', { setup: { ...SETUP, backendKey }, fromEpoch: epoch + 1 });
+    expect((await add(KEY)).status).toBe(200);
+    const running = await savedKeyFile();
+    // The node serves the service, reading its key from that file at each call; its entry then leaves config.json by hand, with no restart.
+    await writeFile(join(home, 'config.json'), `${JSON.stringify({ nodeRole: 'core', marketplace: { enabled: false } })}\n`);
+    // The same model added again with another key, and the config cannot be written: no file of this addition is kept.
+    await chmod(home, 0o500);
+    try {
+      expect((await add(otherKey)).status).toBe(500);
+    } finally {
+      await chmod(home, 0o700);
+    }
+    expect(await readFile(running, 'utf8')).toBe(`${KEY}\n`);
+    expect(await keyFiles()).toEqual([basename(running)]);
+    // Added again and saved: the new entry names a file of its own.
+    expect((await add(otherKey)).status).toBe(200);
+    const added = await savedKeyFile();
+    expect(added).not.toBe(running);
+    expect(await readFile(added, 'utf8')).toBe(`${otherKey}\n`);
+    expect((await stat(added)).mode & 0o777).toBe(0o600);
+    expect(await readFile(running, 'utf8')).toBe(`${KEY}\n`);
   });
 
   it('replaces a config already saved with a file written whole, as the settings routes do, keeping what a separate command saved in it', async () => {
