@@ -149,6 +149,7 @@ import {
   type CASCondition,
 } from './errors.js';
 import { RpcPreconditionError, isQuorumUnmetError } from './ack-errors.js';
+import { assertAuthorIsContextGraphPublisher } from './author-publisher-preflight.js';
 import { stripOptionalLiteral } from './sparql-binding-literal.js';
 import {
   runLegacyWorkingMemoryMigration,
@@ -3204,6 +3205,11 @@ export class DKGPublisher implements Publisher {
     const shouldCollectV10ACKs =
       v10ACKProvider !== undefined &&
       canAttemptOnChainPublish;
+    // OT-RFC-76: a curated graph binds a KA only from an author on its publisher list.
+    // Ask before any core is asked for an ACK; the chain decides if the gate can't answer.
+    if (shouldCollectV10ACKs) {
+      await assertAuthorIsContextGraphPublisher(this.chain, v10CgDomain, options.precomputedAttestation?.authorAddress);
+    }
     let v10ACKs: V10CoreNodeACK[] | undefined;
     if (shouldCollectV10ACKs) {
       onPhase?.('collect_v10_acks', 'start');

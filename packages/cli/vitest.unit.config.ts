@@ -154,6 +154,7 @@ export default defineConfig({
           'test/daemon/routes/plugins.test.ts',
           'test/daemon-pca-routes.test.ts',
           'test/knowledge-assets-error-mapping.test.ts',
+          'test/author-not-context-graph-publisher-mapping.test.ts',
           'test/share-job-retirement.test.ts',
           'test/knowledge-assets-publish-authority-route.test.ts',
           'test/promote-admission-route.test.ts',
