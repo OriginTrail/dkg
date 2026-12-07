@@ -30,6 +30,7 @@ export * from './keys.js';
 export * from './buyer-ledger.js';
 export * from './router.js';
 export * from './reconcile.js';
+export * from './statements.js';
 export * from './gateway.js';
 export * from './gateway-call-services.js';
 export * from './catalog.js';

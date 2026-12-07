@@ -59,6 +59,7 @@ import {
 } from '@origintrail-official/dkg-marketplace';
 import { isHubBindingNotFoundError, type BuyerLimits } from '@origintrail-official/dkg-chain';
 import { canAdministerNode } from '../../auth.js';
+import { statementsRouteAnswer } from './marketplace-statements.js';
 import { jsonResponse, readBody, respondIfChainRpcTransportError, sanitizeRpcMessage, SMALL_BODY_BYTES } from '../http-utils.js';
 import type { RequestContext } from './context.js';
 import { handleMarketplaceAgentRoutes, isMarketplaceAgentRoute } from './marketplace-agent.js';
@@ -256,6 +257,8 @@ async function answer(buyer: Buyer, method: string, route: string, ctx: RequestC
     const asked = url.searchParams.get('epoch');
     return gatewayOf(ctx).reconciliation(asked === null ? epoch : parseEpoch(asked, epoch));
   }
+  const statements = await statementsRouteAnswer(buyer, method, route, ctx);
+  if (statements !== undefined) return statements;
   if (method === 'GET' && route === '/funding') return withRedactedAccountsError(await fundingView(buyer));
   if (method === 'GET' && route === '/accounts') return withRedactedAccountsError(await accountsView(buyer));
   if (method === 'GET' && route === '/accounts/contracts') return contractsView(buyer);
