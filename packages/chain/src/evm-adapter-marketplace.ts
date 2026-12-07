@@ -647,7 +647,8 @@ export class MarketplaceMethods extends EVMChainAdapterBase {
     ]);
     if (!claimed) return { fee: BigInt(fee), max: BigInt(max) };
     // The node's reward as the claim split it (`StakingV10._nodeEpochReward`): its score's share of the publishing pool,
-    // and its query/inference gross, 0 before the activation epoch. Both are final once the epoch has ended.
+    // and its query/inference gross, 0 before the activation epoch. Both are final once the epoch has ended: contracts
+    // credit the publishing pool only from the current epoch on, and a batch lands only in its own epoch.
     const [epochs, samples] = await Promise.all([this.resolveContract('EpochStorageV8', 'EpochStorage'), this.resolveContract('RandomSamplingStorage')]);
     const [pool, score, all, gross, net] = await Promise.all([
       this.readContract(epochs, 'epochStorage.getEpochPool', 'getEpochPool', 1, epoch),
