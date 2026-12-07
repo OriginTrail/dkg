@@ -5,11 +5,13 @@
  * epoch after the running one, so the renewal job pays nothing for the running
  * epoch, and, only when the request names it, what to add to the running epoch
  * now (`addNow`). The addition is a top-up of the running epoch's subscription,
- * sent before the plan is written; with an `idempotencyKey` it is sent at most
- * once for that key (`Buyer.topUpOnce`), without one it is a new top-up each
- * time, as a top-up without a key is. A top-up that landed cannot be undone, so
- * when the plan then cannot be written the change is refused, retryable, as
- * `PlanNotSaved(epoch, txHash)`: a retry with the same key pays nothing twice.
+ * sent before the plan is written, and at most once for its `idempotencyKey`
+ * (`Buyer.topUpOnce`). An addition needs a key: one without is refused as
+ * `IdempotencyKeyRequired` before anything is sent or written, as a retry
+ * without a key could not tell a top-up that landed from a second addition. A
+ * top-up that landed cannot be undone, so when the plan then cannot be written
+ * the change is refused, retryable, as `PlanNotSaved(epoch, txHash)`: a retry
+ * with the same key pays nothing twice.
  * The key stays bound to the epoch its addition went to, after that epoch ends
  * and through restarts: a retry with it in a later epoch, where `current` is
  * another epoch, is refused as a reused key (`IdempotencyKeyReused`), sending
@@ -20,9 +22,9 @@
  * Once the addition is sent and the plan written, the change is made, and it
  * is answered as made even when reading back the plan and its schedule fails:
  * those parts are then null, for `GET /plan` and `GET /plan/schedule` to read
- * later. A failure would tell the caller to send it again, which without a key
- * pays again. The addition's cost is what its top-up paid, which a keyed one
- * keeps with its key (`Buyer.topUpOnceWithCost`): a repeat names the same.
+ * later: a failure would say it was not made. The addition's cost is what its
+ * top-up paid, kept with its key (`Buyer.topUpOnceWithCost`): a repeat names
+ * the same.
  *
  * A change and the renewal job's ticks go one at a time (`Buyer.planDecision`):
  * no tick comes between the change's addition and its plan being saved, so
@@ -59,6 +61,7 @@ export interface PlanChange {
   fromEpoch: number;
   /** What to add to the running epoch now: the epoch the request means, and each service with the value it adds. */
   addNow?: { epoch: number; services: PlannedService[] };
+  /** Needed with `addNow`: its top-up is sent at most once for it. */
   idempotencyKey?: string;
 }
 
@@ -112,15 +115,18 @@ export function parsePlanChange(raw: unknown, running: number): PlanChange {
 
 /**
  * Save a plan from an epoch after the running one, adding to the running epoch first when the request names what.
- * A `fromEpoch` at or before the running epoch is refused (`PlanStartsInRunningEpoch`), and so is an `addNow` for an
- * epoch that is not the running one (`EpochStarted`), each before anything is sent or written. So is a key whose
- * addition went to an earlier epoch (`IdempotencyKeyReused`).
+ * An `addNow` without an `idempotencyKey` is refused (`IdempotencyKeyRequired`), and so are a `fromEpoch` at or before
+ * the running epoch (`PlanStartsInRunningEpoch`) and an `addNow` for an epoch that is not the running one
+ * (`EpochStarted`), each before anything is sent or written. So is a key whose addition went to an earlier epoch
+ * (`IdempotencyKeyReused`).
  */
 export async function changePlan(buyer: Buyer, body: unknown): Promise<PlanChangeAnswer> {
   // One plan decision: no tick of the renewal job comes between the addition and the plan saved.
   const { plan, running, added } = await buyer.planDecision(async () => {
     const { epoch: running } = await buyer.chain.getEpochTimes();
     const change = parsePlanChange(body, running);
+    // An addition is paid at once and cannot be undone: only its key lets a retry find it instead of paying it again.
+    if (change.addNow && change.idempotencyKey === undefined) throw new MarketplaceRefusal('IdempotencyKeyRequired');
     if (change.fromEpoch <= running) throw new MarketplaceRefusal('PlanStartsInRunningEpoch', [String(change.fromEpoch)]);
     // Read before anything is sent: a failed read sends nothing.
     const stored = await readablePlan(buyer.store);
@@ -130,15 +136,10 @@ export async function changePlan(buyer: Buyer, body: unknown): Promise<PlanChang
     if (change.addNow) {
       if (change.addNow.epoch !== running) throw new MarketplaceRefusal('EpochStarted', [String(change.addNow.epoch)]);
       const subscriptionId = subscriptionIdOf(buyer.buyerWallet, running);
-      if (change.idempotencyKey === undefined) {
-        const sent = await buyer.topUp(subscriptionId, change.addNow.services);
-        added = { txHash: sent.hash, cost: sent.cost };
-      } else {
-        // The key outlives the epoch: a retry in a later epoch would name that epoch's subscription, and is refused.
-        const sent = await buyer.topUpOnceWithCost(subscriptionId, change.addNow.services, change.idempotencyKey, undefined, { keepAfterEpoch: true });
-        // What it paid, kept with the key. A key recorded before keys kept a cost is priced by a dry run of the top-up now.
-        added = { txHash: sent.txHash, cost: sent.cost ?? (await buyer.dryRunTopUp(subscriptionId, change.addNow.services)).cost };
-      }
+      // The key outlives the epoch: a retry in a later epoch would name that epoch's subscription, and is refused.
+      const sent = await buyer.topUpOnceWithCost(subscriptionId, change.addNow.services, change.idempotencyKey!, undefined, { keepAfterEpoch: true });
+      // What it paid, kept with the key. A key recorded before keys kept a cost is priced by a dry run of the top-up now.
+      added = { txHash: sent.txHash, cost: sent.cost ?? (await buyer.dryRunTopUp(subscriptionId, change.addNow.services)).cost };
     }
     // The running epoch's pins, and since when a plan saved for later put them in force, stay as they were.
     const plan: StandingPlan & { fromEpoch: number } = {
