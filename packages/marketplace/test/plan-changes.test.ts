@@ -10,7 +10,9 @@
  * later epoch, after a restart, sends and writes nothing; a change made is
  * answered as made when reading it back fails; the plan saved keeps the
  * sellers pinned in the running epoch, so its calls keep to them until the
- * plan starts, and a stored plan that cannot be read is replaced, pinning
+ * plan starts, and since when a plan saved for later put them in force, so
+ * the router keeps or leaves its seller as before; a stored plan that cannot
+ * be read is replaced, pinning
  * none, and an addition over it approves what it pays when the wallet's
  * allowance is short, while one the store fails to read sends nothing; a change and the renewal job
  * decide one at a time, and the job reads the budgets once the payments before
@@ -119,7 +121,8 @@ describe('changePlan', () => {
   });
 
   it('saves with the plan the sellers pinned in the running epoch, so its calls keep to them until the plan starts', async () => {
-    const pinned = pinnedFromPlan(buyer.store);
+    const pins = pinnedFromPlan(buyer.store);
+    const pinned = async (serviceId: string, epoch: number) => (await pins(serviceId, epoch)).sellers;
     // A first plan: none was pinned before it.
     await changePlan(buyer, { plan: pinning(B, 8), fromEpoch: 'next' });
     expect(await stored()).not.toHaveProperty('pinnedBefore');
@@ -134,6 +137,34 @@ describe('changePlan', () => {
     await changePlan(buyer, { plan: pinning(A, 9), fromEpoch: times.epoch + 2 });
     expect((await stored()).pinnedBefore).toEqual([{ serviceId: A, seller: 3 }]);
     expect([await pinned(A, times.epoch + 1), await pinned(A, times.epoch + 2)]).toEqual([[3n], [9n]]);
+  });
+
+  it('leaves the pins of the running epoch as they were, and since when a plan saved for later put them in force, whatever plan is stored', async () => {
+    const pinned = pinnedFromPlan(buyer.store);
+    // Epoch 5 is under way.
+    const running = 5;
+    vi.spyOn(chain, 'getEpochTimes').mockResolvedValue({ ...times, epoch: running });
+    const pinsA3 = [{ serviceId: A, seller: 3 }];
+    // What is stored, and the pins and since when the change keeps.
+    const before: Array<[string, object | null, { pinnedBefore?: object[]; pinnedSince?: number }]> = [
+      ['no plan', null, {}],
+      ['a plan in force at once', pinning(A, 3), { pinnedBefore: pinsA3 }],
+      ['a plan saved for later, from epoch 4', { ...pinning(A, 3), fromEpoch: 4 }, { pinnedBefore: pinsA3, pinnedSince: 4 }],
+      ['a plan saved for later, from epoch 4, pinning none', { ...plan(), fromEpoch: 4 }, { pinnedSince: 4 }],
+      ['a plan saved for later, from epoch 7, over one from epoch 3', { ...pinning(A, 9), fromEpoch: 7, pinnedBefore: pinsA3, pinnedSince: 3 }, { pinnedBefore: pinsA3, pinnedSince: 3 }],
+      ['a plan saved for later, from epoch 7, over a plan in force at once', { ...pinning(A, 9), fromEpoch: 7, pinnedBefore: pinsA3 }, { pinnedBefore: pinsA3 }],
+    ];
+    for (const [what, was, kept] of before) {
+      if (was) await writeFile(join(dir, 'plan.json'), JSON.stringify(was));
+      else await rm(join(dir, 'plan.json'), { force: true });
+      const pinsNow = async () => [await pinned(A, running), await pinned(B, running)];
+      const pins = await pinsNow();
+      await changePlan(buyer, { plan: pinning(B, 5), fromEpoch: 'next' });
+      expect(await pinsNow(), what).toEqual(pins);
+      const saved = await stored();
+      expect(saved.fromEpoch, what).toBe(running + 1);
+      expect({ pinnedBefore: saved.pinnedBefore, pinnedSince: saved.pinnedSince }, what).toEqual({ pinnedBefore: kept.pinnedBefore, pinnedSince: kept.pinnedSince });
+    }
   });
 
   it('replaces a stored plan it cannot read, pinning none, and sends and writes nothing when the store fails to read', async () => {

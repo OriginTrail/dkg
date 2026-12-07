@@ -25,9 +25,10 @@
  *      returns a receipt that fails the buyer's checks, for the rest of the epoch.
  *      A seller that refuses a call for good (a refusal not to retry) goes to
  *      the back of the order for ten minutes: tried only when no other can serve.
- *      In an epoch whose pins are not those of the epoch it was picked in, as at
- *      the first epoch of a plan saved for later, it stays with none, so the
- *      plan's pins order the pick (`staysWith`).
+ *      Under pins a plan saved for later put in force, from its first epoch on, it
+ *      stays only with a seller it chose under those same pins, so the plan's
+ *      pins order the pick; a pin a plan in force at once sets leaves the seller
+ *      it stays with, as before (`staysWith`).
  *
  * Every offer the buyer reads comes through `offersOf`, from the Marketplace
  * Context Graph's Verifiable Memory, which keeps only those the chain says an
@@ -43,6 +44,7 @@
 import type { MarketplaceChainAdapter, MarketplaceDomain } from '@origintrail-official/dkg-chain';
 import { offerIn, serviceOfferSignerOf, type Offer, type ServiceOffer } from './offers.js';
 import { callOfferIn, callServiceOfferSignerOf, type CallOffer, type CallServiceOffer } from './offers-call.js';
+import type { Pins } from './plan.js';
 import { quoteResponseFromWire, type QuoteResponse } from './wire.js';
 
 export const QUOTE_TTL_MS = 5 * 60_000;
@@ -102,16 +104,16 @@ export interface RouterDeps {
   callOffers?(): Promise<CallServiceOffer[]>;
   /** A seller's answer to `quote`, as it came: the router reads it with `quoteResponseFromWire`. */
   quote(peerId: string, services: string[]): Promise<unknown>;
-  /** Sellers tried first for a service's calls in an epoch: those the plan in force then pins (`pinnedFromPlan`). */
-  pinned?: (serviceId: string, epoch: number) => Promise<readonly bigint[]>;
+  /** Sellers tried first for a service's calls in an epoch: those the plan in force then pins, and since when (`pinnedFromPlan`). */
+  pinned?: (serviceId: string, epoch: number) => Promise<Pins>;
   /** Milliseconds. */
   clock?: () => number;
 }
 
 export class Router {
   private readonly quotes = new Map<string, { at: number; quote: QuoteResponse }>();
-  /** The seller each service's calls stay with, and the epoch of the pick that last chose it. */
-  private readonly sticky = new Map<string, { seller: bigint; epoch: number }>();
+  /** The seller each service's calls stay with, and the pins it was chosen under. */
+  private readonly sticky = new Map<string, { seller: bigint; pins: readonly bigint[] }>();
   private readonly unreachableUntil = new Map<string, number>();
   private readonly demotedUntil = new Map<string, number>();
   private readonly failedIn = new Map<string, number>();
@@ -137,8 +139,9 @@ export class Router {
    */
   async pickFor(serviceId: string, epoch: number, maxPricePerUnit: bigint, needs: RouteNeeds = {}): Promise<RoutePick> {
     const now = this.clock();
-    const pinned = (await this.deps.pinned?.(serviceId, epoch)) ?? [];
-    const stays = await this.staysWith(serviceId, epoch, pinned);
+    const pins = (await this.deps.pinned?.(serviceId, epoch)) ?? { sellers: [] };
+    const pinned = pins.sellers;
+    const stays = this.staysWith(serviceId, pins);
     const outcomes: Outcome[] = [];
     const searched: Array<Offer | CallOffer> = [];
     const all = needs.call ? await this.callOffersOf([epoch]) : await this.offersOf([epoch]);
@@ -180,7 +183,7 @@ export class Router {
       const outcome = outcomeOf(kept ?? await this.quoteOf(offer.seller, offer.peerId, serviceId, epoch, now), serviceId, epoch, maxPricePerUnit);
       outcomes.push(outcome);
       if (outcome.serves === 'yes' && (!needs.tools || outcome.tools === 'yes')) {
-        this.sticky.set(serviceId, { seller: offer.seller, epoch });
+        if (this.sticky.get(serviceId)?.seller !== offer.seller) this.sticky.set(serviceId, { seller: offer.seller, pins: pinned });
         return { route: { seller: offer.seller, peerId: offer.peerId, pricePerUnit: outcome.pricePerUnit } };
       }
       // One that serves but takes no tools uses up no place: a call with tools reads on for one that does.
@@ -297,13 +300,12 @@ export class Router {
   }
 
   /**
-   * The seller `serviceId`'s calls in `epoch` stay with: the one kept, unless it was picked in an epoch whose pins are
-   * not `pinned`, as at the first epoch of a plan saved for later. Then none, and the plan's pins order the pick.
+   * The seller `serviceId`'s calls stay with under `pins`: the one kept, unless a plan saved for later put `pins` in
+   * force and the kept seller was chosen under others. Then none, and the plan's pins order the pick.
    */
-  private async staysWith(serviceId: string, epoch: number, pinned: readonly bigint[]): Promise<bigint | undefined> {
+  private staysWith(serviceId: string, pins: Pins): bigint | undefined {
     const kept = this.sticky.get(serviceId);
-    if (kept === undefined || kept.epoch === epoch) return kept?.seller;
-    if (sameSellers((await this.deps.pinned?.(serviceId, kept.epoch)) ?? [], pinned)) return kept.seller;
+    if (kept === undefined || pins.since === undefined || sameSellers(kept.pins, pins.sellers)) return kept?.seller;
     this.sticky.delete(serviceId);
     return undefined;
   }

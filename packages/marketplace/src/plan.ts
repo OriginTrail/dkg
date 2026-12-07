@@ -9,7 +9,10 @@
  * it and every plan saved before, is in force at once. Such a plan also
  * keeps the sellers pinned when it was saved (`pinnedBefore`): calls before
  * its first epoch are routed by them, so it changes no routing before then
- * (`pinnedAt`).
+ * (`pinnedAt`). It keeps, too, the first epoch of the plan saved for later that
+ * put those pins in force, if one did (`pinnedSince`), so the router knows,
+ * after another change too, which pins a plan saved for later put in force
+ * (`pinnedSinceAt`).
  *
  * In its wire form, as `GET` and `PUT /api/marketplace/plan` carry it, amounts
  * are decimal strings of TRAC wei and the class is `inference` or `query`.
@@ -41,6 +44,14 @@ export interface StandingPlan {
   fromEpoch?: number;
   /** With `fromEpoch`: the sellers pinned when the plan was saved, which calls before `fromEpoch` are routed by. */
   pinnedBefore?: PinnedSeller[];
+  /** With `fromEpoch`: the first epoch of the plan saved for later that put `pinnedBefore` in force; absent when a plan in force at once did. */
+  pinnedSince?: number;
+}
+
+/** The sellers pinned for a service's calls in an epoch and, when a plan saved for later put them in force, its first epoch. */
+export interface Pins {
+  sellers: readonly bigint[];
+  since?: number;
 }
 
 /** A seller pinned for a service: the router tries it first for the service's calls. */
@@ -68,6 +79,8 @@ export interface StandingPlanWire {
   fromEpoch?: number;
   /** In `plan.json` only, with `fromEpoch`. */
   pinnedBefore?: { serviceId: string; seller: number }[];
+  /** In `plan.json` only, with `fromEpoch`. */
+  pinnedSince?: number;
 }
 
 /** A plan, a source or services the node cannot accept, with the reason. */
@@ -143,13 +156,26 @@ export function parsePlan(raw: unknown): StandingPlan {
   };
 }
 
-/** The plan `plan.json` holds: a plan and, when it was saved from an epoch on, that epoch and the sellers pinned before it. */
+/**
+ * The plan `plan.json` holds: a plan and, when it was saved from an epoch on, that epoch, the sellers pinned before it
+ * and since when.
+ */
 export function parseStoredPlan(raw: unknown): StandingPlan {
   const plan = parsePlan(raw);
-  const { fromEpoch: from, pinnedBefore } = raw as { fromEpoch?: unknown; pinnedBefore?: unknown };
+  const { fromEpoch: from, pinnedBefore, pinnedSince: since } = raw as { fromEpoch?: unknown; pinnedBefore?: unknown; pinnedSince?: unknown };
   if (from === undefined) return plan;
-  if (typeof from !== 'number' || !Number.isSafeInteger(from) || from <= 0) throw new PlanError('fromEpoch must be a positive epoch');
-  return { ...plan, fromEpoch: from, ...(pinnedBefore !== undefined ? { pinnedBefore: parsePinned(pinnedBefore) } : {}) };
+  if (!isEpoch(from)) throw new PlanError('fromEpoch must be a positive epoch');
+  if (since !== undefined && (!isEpoch(since) || since >= from)) throw new PlanError('pinnedSince must be a positive epoch before fromEpoch');
+  return {
+    ...plan,
+    fromEpoch: from,
+    ...(pinnedBefore !== undefined ? { pinnedBefore: parsePinned(pinnedBefore) } : {}),
+    ...(since !== undefined ? { pinnedSince: since } : {}),
+  };
+}
+
+function isEpoch(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 }
 
 /** `pinnedBefore` as `plan.json` holds it: each service's 32-byte id, and its seller's identity id. */
@@ -188,10 +214,26 @@ export async function readablePlan(store: { readPlan(): Promise<StandingPlan | n
   }
 }
 
-/** The router's `pinned`: the sellers pinned for a service's calls in an epoch (`pinnedAt`), from the plan `store` holds. */
+/**
+ * The first epoch of the plan saved for later that put the pins of `epoch` in force: the plan's own from its first
+ * epoch on, and before it the one `pinnedSince` names; none when a plan in force at once pinned them.
+ */
+export function pinnedSinceAt(plan: StandingPlan | null, epoch: number): number | undefined {
+  if (plan?.fromEpoch === undefined) return undefined;
+  return epoch < plan.fromEpoch ? plan.pinnedSince : plan.fromEpoch;
+}
+
+/**
+ * The router's `pinned`: the sellers pinned for a service's calls in an epoch (`pinnedAt`), and since when, if a plan
+ * saved for later pinned them (`pinnedSinceAt`), from the plan `store` holds.
+ */
 export function pinnedFromPlan(store: { readPlan(): Promise<StandingPlan | null> }) {
-  return async (serviceId: string, epoch: number): Promise<bigint[]> =>
-    pinnedAt(await store.readPlan(), epoch).filter((p) => p.serviceId === serviceId).map((p) => p.seller);
+  return async (serviceId: string, epoch: number): Promise<Pins> => {
+    const plan = await store.readPlan();
+    const since = pinnedSinceAt(plan, epoch);
+    const sellers = pinnedAt(plan, epoch).filter((p) => p.serviceId === serviceId).map((p) => p.seller);
+    return since === undefined ? { sellers } : { sellers, since };
+  };
 }
 
 /** Whether the plan funds `epoch`: it renews, and `epoch` is from its first epoch through its last. */
@@ -230,6 +272,7 @@ export function planToWire(plan: StandingPlan): StandingPlanWire {
     ...(plan.renewUntilEpoch !== undefined ? { renewUntilEpoch: plan.renewUntilEpoch } : {}),
     ...(plan.fromEpoch !== undefined ? { fromEpoch: plan.fromEpoch } : {}),
     ...(plan.pinnedBefore !== undefined ? { pinnedBefore: plan.pinnedBefore.map((p) => ({ serviceId: p.serviceId, seller: Number(p.seller) })) } : {}),
+    ...(plan.pinnedSince !== undefined ? { pinnedSince: plan.pinnedSince } : {}),
   };
 }
 
