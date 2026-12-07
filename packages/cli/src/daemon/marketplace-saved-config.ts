@@ -6,10 +6,11 @@
  * what runs until it restarts. Saves take turns with each other and with every other save of the node config
  * (`inConfigSaveTurn`), so none writes an older copy over a change another made. A save writes the rest of the config
  * as its file holds it then, so a setting another process saved since the node started (`dkg subscribe --save`, say)
- * is kept. The config is written through a file beside it that replaces it once written, so a save that fails, partway
- * or not, leaves it as it was. What the saved block changes is answered beside what runs.
+ * is kept. The config is written through a file beside it that replaces it once written, with the old file's owner,
+ * group and permissions, so a save that fails, partway or not, leaves it as it was. What the saved block changes is
+ * answered beside what runs.
  */
-import { mkdir, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { chmod, chown, mkdir, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { basename } from 'node:path';
 import {
   pendingLandingOf,
@@ -31,35 +32,66 @@ export interface ConfigFileIo {
   writeFile(path: string, data: string, options: { mode?: number }): Promise<unknown>;
   rename(from: string, to: string): Promise<unknown>;
   unlink(path: string): Promise<unknown>;
+  /** Gives a file an owner and a group: the node's own `chown` unless a test gives another. */
+  chown?(path: string, uid: number, gid: number): Promise<unknown>;
+}
+
+/** A file's owner, group and permissions. */
+interface FileAccess {
+  uid: number;
+  gid: number;
+  mode: number;
 }
 
 /**
  * Save the whole config, as `saveConfig` writes it, to a file beside it that is renamed over it once written, so a
  * write that fails partway, on a full disk say, leaves the saved config whole; the file it wrote in part is removed.
  * A config that is a link stays one: the file it points to is the one replaced. The new file keeps the old one's
- * permissions; a config.json it makes takes those of the config file the node reads (config.yaml, say), or the
- * owner's alone (0600) when there is none, so the keys a config holds are never left readable by more users than
- * before. It takes no turn of its own: call it in one (`inConfigSaveTurn`), as `saveMarketplaceBlock` calls its save.
+ * owner, group and permissions; a config.json it makes takes those of the config file the node reads (config.yaml,
+ * say), or is the owner's alone (0600) when there is none. A new file takes the process's group (or its folder's),
+ * so it is written readable by its owner alone and given the permissions only once it has the old file's owner and
+ * group; when the node may not give it those, it stays its owner's alone. So the keys a config holds are never left
+ * readable by more users than before, nor by another group. It takes no turn of its own: call it in one
+ * (`inConfigSaveTurn`), as `saveMarketplaceBlock` calls its save.
  */
 export async function saveConfigAtomically(config: DkgConfig, io: ConfigFileIo = { writeFile, rename, unlink }): Promise<void> {
   const files = new DkgHomeFiles();
   await mkdir(files.home, { recursive: true });
   const path = await realpath(files.configPath).catch(() => files.configPath);
-  const mode = await modeOfFirst([path, ...configFileSources(files.home).map((source) => source.path)]);
-  const written = (part: string, data: string) => io.writeFile(part, data, { mode }).catch(async (err: unknown) => {
-    await io.unlink(part).catch(() => undefined);
-    throw err;
-  });
+  const access = await accessOfFirst([path, ...configFileSources(files.home).map((source) => source.path)]);
+  const written = async (part: string, data: string) => {
+    try {
+      await io.writeFile(part, data, { mode: 0o600 });
+      if (access !== undefined) await withAccess(part, access, io.chown ?? chown);
+    } catch (err) {
+      await io.unlink(part).catch(() => undefined);
+      throw err;
+    }
+  };
   await writeFileAtomicWith({ writeFile: written, rename: io.rename, unlink: io.unlink }, path, `${JSON.stringify(config, null, 2)}\n`);
 }
 
-/** The permissions of the first of `paths` that is there; the owner's alone (0600) when none is. */
-async function modeOfFirst(paths: readonly string[]): Promise<number> {
+/** The owner, group and permissions of the first of `paths` that is there: none when none is. */
+async function accessOfFirst(paths: readonly string[]): Promise<FileAccess | undefined> {
   for (const path of paths) {
-    const held = await stat(path).then((file) => file.mode & 0o777, () => undefined);
+    const held = await stat(path).then((file) => ({ uid: file.uid, gid: file.gid, mode: file.mode & 0o777 }), () => undefined);
     if (held !== undefined) return held;
   }
-  return 0o600;
+  return undefined;
+}
+
+/**
+ * Give `part`, a file its owner alone reads, the owner and group `access` names, then its permissions, so that no
+ * other group is ever given them. A process gives a file only a group it is in, unless it runs as root: when `part`
+ * may not have that owner and group, it stays its owner's alone.
+ */
+async function withAccess(part: string, access: FileAccess, giveOwner: NonNullable<ConfigFileIo['chown']>): Promise<void> {
+  try {
+    await giveOwner(part, access.uid, access.gid);
+  } catch {
+    return;
+  }
+  await chmod(part, access.mode);
 }
 
 /** The block the running node applies: the one it started with, before this daemon's first save of it. */

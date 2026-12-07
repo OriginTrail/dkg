@@ -8,11 +8,12 @@
  * what was saved beside what runs, and `restartNeeded`, until it restarts,
  * a saved backend address in full for the node-admin token alone; a check or
  * a save that fails changes nothing, a write that fails partway included, as
- * the config is replaced by a file written whole; and the `dkg marketplace` commands for
+ * the config is replaced by a file written whole, with the old one's owner,
+ * group and permissions; and the `dkg marketplace` commands for
  * each, which refuse what is not a number before they send it.
  */
 import { EventEmitter } from 'node:events';
-import { chmod, lstat, mkdtemp, readdir, readFile, rename, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
+import { chmod, chown, lstat, mkdtemp, readdir, readFile, rename, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -417,23 +418,79 @@ describe('saving the block', () => {
     const json = join(home, 'config.json');
     const yaml = join(home, 'config.yaml');
     const modeOf = async (path: string) => (await stat(path)).mode & 0o777;
-    // What a file made with `mode` gets, after the process's umask takes its bits away.
-    const madeWith = async (mode: number) => {
-      const probe = join(dir, `probe-${mode.toString(8)}`);
-      await writeFile(probe, '', { mode });
-      return modeOf(probe);
-    };
     expect(await api('PUT', '/api/marketplace/settings', { tracUsd: 0.4 })).toMatchObject({ status: 200 });
     expect(await modeOf(json)).toBe(0o600);
-    // A node set up from config.yaml, readable by its owner alone or by its group too.
+    // A node set up from config.yaml, readable by its owner alone or by its group too. The permissions are given once
+    // the file has its owner and group, so the process's umask takes none of them away.
     for (const [mode, tracUsd] of [[0o600, 0.5], [0o640, 0.6]] as const) {
       await rm(json);
       await writeFile(yaml, 'nodeRole: core\n');
       await chmod(yaml, mode);
       expect(await api('PUT', '/api/marketplace/settings', { tracUsd })).toMatchObject({ status: 200 });
-      expect(await modeOf(json)).toBe(await madeWith(mode));
+      expect(await modeOf(json)).toBe(mode);
       expect((await saved()).marketplace).toMatchObject({ fx: { tracUsd } });
     }
+  });
+
+  /**
+   * A group a file made in `folder` does not get, which this process may give a file of its own: any, as root, else
+   * one it is in that it is let give. Where it may give none, the group a file made there gets, which is then kept.
+   */
+  async function anotherGroup(folder: string): Promise<number> {
+    const probe = join(folder, 'group-probe');
+    await writeFile(probe, '');
+    try {
+      const made = await stat(probe);
+      if (process.getuid?.() === 0) return made.gid + 1;
+      for (const group of [process.getegid?.(), ...(process.getgroups?.() ?? [])]) {
+        if (group === undefined || group === made.gid) continue;
+        if (await chown(probe, made.uid, group).then(() => true, () => false)) return group;
+      }
+      return made.gid;
+    } finally {
+      await rm(probe, { force: true });
+    }
+  }
+
+  it('keeps the owner and group of the config file it replaces, or makes config.json from, with its permissions', async () => {
+    const json = join(home, 'config.json');
+    const yaml = join(home, 'config.yaml');
+    const group = await anotherGroup(home);
+    // config.json replaced, then config.json made on a node set up from config.yaml, each read by its owner and group.
+    for (const [source, tracUsd] of [[json, 0.4], [yaml, 0.5]] as const) {
+      await rm(json, { force: true });
+      await writeFile(source, source === json ? `${JSON.stringify(config)}\n` : 'nodeRole: core\n');
+      await chmod(source, 0o640);
+      const { uid } = await stat(source);
+      await chown(source, uid, group);
+      expect(await api('PUT', '/api/marketplace/settings', { tracUsd })).toMatchObject({ status: 200 });
+      const after = await stat(json);
+      expect({ uid: after.uid, gid: after.gid, mode: after.mode & 0o777 }).toEqual({ uid, gid: group, mode: 0o640 });
+      expect((await saved()).marketplace).toMatchObject({ fx: { tracUsd } });
+    }
+  });
+
+  it("writes the new config readable by its owner alone until it has the old one's owner and group, and leaves it so when the node may not give it those", async () => {
+    const json = join(home, 'config.json');
+    await writeFile(json, `${JSON.stringify(config)}\n`);
+    await chmod(json, 0o640);
+    // The permissions of the file written beside the config each time it is given an owner and group.
+    const held: number[] = [];
+    const giving = {
+      writeFile, rename, unlink,
+      chown: async (path: string, uid: number, gid: number) => { held.push((await stat(path)).mode & 0o777); await chown(path, uid, gid); },
+    };
+    await saveConfigAtomically({ ...config, marketplace: { enabled: true } } as DkgConfig, giving);
+    expect(held).toHaveLength(1);
+    expect(held[0]! & 0o077).toBe(0);
+    expect((await stat(json)).mode & 0o777).toBe(0o640);
+    // An owner or group the node may not give a file: the new config is its owner's alone.
+    const refused = Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
+    const refusing = { writeFile, rename, unlink, chown: async () => { throw refused; } };
+    await saveConfigAtomically({ ...config, marketplace: { enabled: false, buying: true } } as DkgConfig, refusing);
+    expect((await stat(json)).mode & 0o777).toBe(0o600);
+    expect((await saved()).marketplace).toEqual({ enabled: false, buying: true });
+    expect(await readdir(home)).toEqual(['config.json']);
   });
 
   it('keeps what a separate command saved in the config since the node read it, from config.json or config.yaml', async () => {
