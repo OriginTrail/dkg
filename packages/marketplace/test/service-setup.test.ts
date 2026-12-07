@@ -76,10 +76,14 @@ describe('the setups', () => {
   });
 
   it('refuse a provenance an offer cannot carry, as the settings check does, and take both it can', () => {
-    expect(() => parseServiceSetup(setup({ provenance: 'upstream-clamed' as never }))).toThrow(/^setup\.config\.provenance must be weights-pinned or upstream-claimed$/);
+    for (const provenance of ['upstream-clamed', 'self-reported', 7]) {
+      expect(() => parseServiceSetup(setup({ provenance: provenance as never }))).toThrow(/^setup\.config\.provenance must be weights-pinned or upstream-claimed$/);
+    }
     expect(parseServiceSetup(setup({ provenance: 'upstream-claimed' })).config.provenance).toBe('upstream-claimed');
     const block = (provenance: unknown): MarketplaceConfig => ({ seller: { enabled: true, services: [{ ...serviceEntryOf(setup(), 9), provenance } as never] } });
-    expect(() => resolveSellerConfig(block('upstream-clamed'))).toThrow('marketplace.seller.services[0].provenance must be weights-pinned or upstream-claimed');
+    for (const provenance of ['upstream-clamed', 'self-reported', 7]) {
+      expect(() => resolveSellerConfig(block(provenance))).toThrow('marketplace.seller.services[0].provenance must be weights-pinned or upstream-claimed');
+    }
     for (const provenance of ['weights-pinned', 'upstream-claimed']) expect(resolveSellerConfig(block(provenance))!.services[0]!.provenance).toBe(provenance);
   });
 
