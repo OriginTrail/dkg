@@ -131,6 +131,9 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   // honest answer: the publisher reads the absent method as "no gate", exactly as it reads a
   // facade before 10.1.0, and never refuses a mock publish on its account.
   'isAuthorizedAuthor',
+  // OT-RFC-76 publisher lists (`ContextGraphPublisherList`), an optional capability: absent, the
+  // agent creates graphs with the old call, as the mock's createOnChainContextGraph expects.
+  'supportsContextGraphPublisherList',
   'getRequiredPublishTokenAmount', // TODO: missing on mock, cross-check below
   // Snapshot reuse requires a finalized block hash plus the exact physical
   // DKGKnowledgeAssets address and binding generation. Mock snapshots

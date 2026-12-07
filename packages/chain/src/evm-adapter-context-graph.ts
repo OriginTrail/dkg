@@ -39,6 +39,8 @@ import { readAdaptiveEvmLogRange } from './evm-log-range.js';
 import { resolveEvmFinalityAnchorBlockV1 } from './evm-finality-anchor.js';
 import { isRetryableRpcError, isRpcEndpointFailoverEligible } from './evm-adapter-rpc.js';
 import { isContextGraphAuthorityIndexRetryableError } from './context-graph-authority-index.js';
+import { contextGraphCreateCall, publisherListUnsupportedError } from './context-graph-publisher-list.js';
+import { isAbsentContractViewError } from './context-graph-author-gate.js';
 import { markContextGraphRegistrationNotSubmitted } from
   './context-graph-registration-error.js';
 import {
@@ -786,24 +788,18 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
     }
 
     const contextGraphs = this.contracts.contextGraphs;
-    const createArgs = [
-      params.participantAgents ?? [],
-      params.metadataBatchId ?? 0n,
-      params.accessPolicy,
-      params.publishPolicy,
-      params.publishAuthority ?? ethers.ZeroAddress,
-      params.publishAuthorityAccountId ?? 0n,
-      // OT-RFC-38 / LU-6 Phase B — opt-in wire-id commitment. Default
-      // `bytes32(0)` opts out; the agent supplies a non-zero hash
-      // (typically `keccak256(bytes(cleartextId))`) to enable cores'
-      // chain-event-driven host-mode auto-subscribe path.
-      params.nameHash ?? ethers.ZeroHash,
-    ];
+    // OT-RFC-76: `publishers` selects createContextGraphWithPublishers (context-graph-publisher-list.ts).
+    let createCall: ReturnType<typeof contextGraphCreateCall>;
+    try {
+      createCall = contextGraphCreateCall(params);
+    } catch (invalid) {
+      throw markContextGraphRegistrationNotSubmitted(invalid);
+    }
     const submitCreate = () =>
       this.sendContractTransaction(
         contextGraphs,
-        'createContextGraph',
-        createArgs,
+        createCall.method,
+        createCall.args,
         this.signer,
         'create on-chain context graph',
       );
@@ -825,6 +821,9 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
           // unrelated first-attempt revert (invalid access/publish policy, PCA
           // coherence failure, paused contract, insufficient balance, RPC error)
           // must NOT trigger a state-changing TRAC approval before re-failing.
+          if (params.publishers !== undefined && isAbsentContractViewError(err)) {
+            throw markContextGraphRegistrationNotSubmitted(publisherListUnsupportedError());
+          }
           if (!isTooLowAllowanceError(err)) {
             throw err;
           }

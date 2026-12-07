@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: Apache-2.0
+/**
+ * OT-RFC-76 publisher lists, chain side: the list check, the create call it
+ * selects (encoded against the vendored ContextGraphs ABI), the capability
+ * probe, and `createOnChainContextGraph` with a list on both facades.
+ */
+import { describe, expect, it, vi } from 'vitest';
+import { ethers, Interface } from 'ethers';
+import { createRequire } from 'node:module';
+import {
+  contextGraphCreateCall,
+  hasContextGraphPublisherList,
+  InvalidContextGraphPublishersError,
+  MAX_CONTEXT_GRAPH_PUBLISHERS,
+  normalizeContextGraphPublishers,
+} from '../src/context-graph-publisher-list.js';
+import { classifyContextGraphRegistrationFailure } from '../src/context-graph-registration-error.js';
+import { EVMChainAdapter } from '../src/evm-adapter.js';
+import { connectable } from './connectable.js';
+
+const require = createRequire(import.meta.url);
+const contextGraphs = new Interface(require('../abi/ContextGraphs.json'));
+
+const DEPLOYER_PK = '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80';
+const AUTHOR = '0x8ba1f109551bD432803012645Ac136ddd64DBA72';
+const OTHER = '0x2546BcD3c84621e976D8185a91A922aE77ECEc30';
+const NAME_HASH = ethers.keccak256(ethers.toUtf8Bytes('ot-rfc-76-graph')).toLowerCase();
+
+function addressN(n: number): string {
+  return ethers.getAddress(`0x${(n + 1).toString(16).padStart(40, '0')}`);
+}
+
+function missingRevertData(): Error {
+  return ethers.makeError('missing revert data', 'CALL_EXCEPTION', {
+    action: 'call', data: null, reason: null, transaction: { data: '0x' }, invocation: null, revert: null,
+  });
+}
+
+function adapterWith(facade: Record<string, unknown>): any {
+  const adapter: any = new EVMChainAdapter({
+    rpcUrl: 'http://127.0.0.1:59998',
+    privateKey: DEPLOYER_PK,
+    hubAddress: '0x0000000000000000000000000000000000000001',
+    chainId: 'evm:31337',
+    staticNetwork: false,
+  });
+  adapter.init = async () => undefined;
+  adapter.contracts.contextGraphs = connectable(facade);
+  adapter.contracts.contextGraphStorage = {
+    interface: { parseLog: () => ({ name: 'ContextGraphCreated', args: { contextGraphId: 9n } }) },
+  };
+  return adapter;
+}
+
+describe('normalizeContextGraphPublishers', () => {
+  it('checksums the list and keeps its order', () => {
+    expect(normalizeContextGraphPublishers([OTHER.toLowerCase(), AUTHOR])).toEqual([OTHER, AUTHOR]);
+    expect(normalizeContextGraphPublishers([])).toEqual([]);
+  });
+
+  it('refuses what the chain would refuse, and duplicates in any case', () => {
+    const refused = (list: unknown) => () => normalizeContextGraphPublishers(list);
+    expect(refused('0x01')).toThrow(InvalidContextGraphPublishersError);
+    expect(refused(['not-an-address'])).toThrow(/Invalid EVM address in publishers: "not-an-address"/);
+    expect(refused([7])).toThrow(/Invalid EVM address/);
+    expect(refused([ethers.ZeroAddress])).toThrow(/zero address cannot publish/);
+    expect(refused([AUTHOR, AUTHOR.toLowerCase()])).toThrow(`Duplicate EVM address in publishers: "${AUTHOR}"`);
+    const tooMany = Array.from({ length: MAX_CONTEXT_GRAPH_PUBLISHERS + 1 }, (_, i) => addressN(i));
+    expect(refused(tooMany)).toThrow(/more than 64/);
+    expect(normalizeContextGraphPublishers(tooMany.slice(1))).toHaveLength(MAX_CONTEXT_GRAPH_PUBLISHERS);
+  });
+
+  it('gives the refusal a stable code', () => {
+    try {
+      normalizeContextGraphPublishers([ethers.ZeroAddress]);
+      expect.unreachable();
+    } catch (err) {
+      expect(err).toMatchObject({ code: 'INVALID_CONTEXT_GRAPH_PUBLISHERS', name: 'InvalidContextGraphPublishersError' });
+    }
+  });
+});
+
+describe('contextGraphCreateCall', () => {
+  it('keeps the old seven-argument create without a list', () => {
+    const call = contextGraphCreateCall({ accessPolicy: 1, publishPolicy: 0, publishAuthority: AUTHOR, publishAuthorityAccountId: 3n });
+    expect(call.method).toBe('createContextGraph');
+    expect(call.args).toEqual([[], 0n, 1, 0, AUTHOR, 3n, ethers.ZeroHash]);
+    expect(() => contextGraphs.encodeFunctionData(call.method, call.args)).not.toThrow();
+  });
+
+  it('creates with the list, the roster and the PCA as sponsor, encodable against the ABI', () => {
+    const call = contextGraphCreateCall({
+      accessPolicy: 1,
+      publishPolicy: 0,
+      participantAgents: [OTHER],
+      publishers: [AUTHOR.toLowerCase()],
+      publishAuthorityAccountId: 5n,
+      nameHash: NAME_HASH,
+    });
+    expect(call.method).toBe('createContextGraphWithPublishers');
+    expect(call.args).toEqual([{
+      participantAgents: [OTHER],
+      publishers: [AUTHOR],
+      metadataBatchId: 0n,
+      accessPolicy: 1,
+      publishPolicy: 0,
+      sponsorAccountId: 5n,
+      nameHash: NAME_HASH,
+    }]);
+    const decoded = contextGraphs.decodeFunctionData(call.method, contextGraphs.encodeFunctionData(call.method, call.args));
+    expect(decoded[0].publishers).toEqual([AUTHOR]);
+    expect(decoded[0].sponsorAccountId).toBe(5n);
+  });
+
+  it('refuses a curator label with a list, and a list the chain would refuse', () => {
+    expect(() => contextGraphCreateCall({ accessPolicy: 1, publishPolicy: 0, publishers: [AUTHOR], publishAuthority: OTHER }))
+      .toThrow(/publishAuthority cannot be combined with publishers/);
+    expect(() => contextGraphCreateCall({ accessPolicy: 1, publishPolicy: 0, publishers: [ethers.ZeroAddress] }))
+      .toThrow(InvalidContextGraphPublishersError);
+  });
+});
+
+describe('supportsContextGraphPublisherList', () => {
+  it('is a capability only of an adapter with the probe', () => {
+    expect(hasContextGraphPublisherList({ supportsContextGraphPublisherList: async () => true })).toBe(true);
+    expect(hasContextGraphPublisherList({})).toBe(false);
+    expect(hasContextGraphPublisherList(undefined)).toBe(false);
+  });
+
+  it('answers true on 10.1.0, which answers the gate for the zero address', async () => {
+    const isAuthorizedAuthor = vi.fn(async () => false);
+    await expect(adapterWith({ isAuthorizedAuthor }).supportsContextGraphPublisherList()).resolves.toBe(true);
+    expect(isAuthorizedAuthor).toHaveBeenCalledWith(0n, ethers.ZeroAddress);
+  });
+
+  it('answers false on a facade without the gate', async () => {
+    const isAuthorizedAuthor = vi.fn(async () => { throw missingRevertData(); });
+    await expect(adapterWith({ isAuthorizedAuthor }).supportsContextGraphPublisherList()).resolves.toBe(false);
+  });
+
+  it('rejects when the chain cannot be read', async () => {
+    const isAuthorizedAuthor = vi.fn(async () => {
+      throw ethers.makeError('execution reverted: Paused', 'CALL_EXCEPTION', {
+        action: 'call', data: null, reason: 'Paused', transaction: { data: '0x' }, invocation: null, revert: null,
+      });
+    });
+    await expect(adapterWith({ isAuthorizedAuthor }).supportsContextGraphPublisherList()).rejects.toThrow(/Paused/);
+  });
+});
+
+describe('createOnChainContextGraph with a publisher list', () => {
+  const RECEIPT = { hash: '0xabc', blockNumber: 1, index: 0, status: 1, logs: [{ topics: [], data: '0x' }] };
+
+  it('sends createContextGraphWithPublishers and reads the new id', async () => {
+    const adapter = adapterWith({});
+    const sent = vi.fn(async () => RECEIPT);
+    adapter.sendContractTransaction = sent;
+    await expect(adapter.createOnChainContextGraph({
+      accessPolicy: 1, publishPolicy: 0, publishers: [AUTHOR], nameHash: NAME_HASH,
+    })).resolves.toMatchObject({ success: true, contextGraphId: 9n });
+    expect(sent).toHaveBeenCalledTimes(1);
+    const [, method, args] = sent.mock.calls[0] as unknown as [unknown, string, unknown[]];
+    expect(method).toBe('createContextGraphWithPublishers');
+    expect(args).toEqual([expect.objectContaining({ publishers: [AUTHOR], sponsorAccountId: 0n, nameHash: NAME_HASH })]);
+  });
+
+  it('refuses the list on a facade before 10.1.0, as a definitive registration failure', async () => {
+    const adapter = adapterWith({});
+    adapter.sendContractTransaction = vi.fn(async () => { throw missingRevertData(); });
+    const error = await adapter.createOnChainContextGraph({ accessPolicy: 1, publishPolicy: 0, publishers: [AUTHOR] })
+      .catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(InvalidContextGraphPublishersError);
+    expect((error as Error).message).toMatch(/older than 10\.1\.0/);
+    expect(classifyContextGraphRegistrationFailure(error)).toBe('definitive-failure');
+  });
+
+  it('refuses an invalid list before anything is sent', async () => {
+    const adapter = adapterWith({});
+    const sent = vi.fn(async () => RECEIPT);
+    adapter.sendContractTransaction = sent;
+    const error = await adapter.createOnChainContextGraph({ accessPolicy: 1, publishPolicy: 0, publishers: [AUTHOR, AUTHOR] })
+      .catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(InvalidContextGraphPublishersError);
+    expect(classifyContextGraphRegistrationFailure(error)).toBe('definitive-failure');
+    expect(sent).not.toHaveBeenCalled();
+  });
+
+  it('keeps the old create, and its errors, without a list', async () => {
+    const adapter = adapterWith({});
+    const sent = vi.fn(async () => { throw missingRevertData(); });
+    adapter.sendContractTransaction = sent;
+    const error = await adapter.createOnChainContextGraph({ accessPolicy: 1, publishPolicy: 0 }).catch((err: unknown) => err);
+    expect(error).not.toBeInstanceOf(InvalidContextGraphPublishersError);
+    expect((sent.mock.calls[0] as unknown as [unknown, string])[1]).toBe('createContextGraph');
+  });
+});

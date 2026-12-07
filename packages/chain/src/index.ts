@@ -27,6 +27,13 @@ export {
   type ContextGraphAuthorGate,
 } from './context-graph-author-gate.js';
 export {
+  hasContextGraphPublisherList,
+  InvalidContextGraphPublishersError,
+  MAX_CONTEXT_GRAPH_PUBLISHERS,
+  normalizeContextGraphPublishers,
+  type ContextGraphPublisherList,
+} from './context-graph-publisher-list.js';
+export {
   resolveContextGraphAuthorityIndexTickMs,
   type ContextGraphAuthorityProjectionServedEvidence,
 } from './context-graph-authority-index-projection.js';

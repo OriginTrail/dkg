@@ -36,4 +36,15 @@ export class PublisherListMethods extends EVMChainAdapterBase {
       throw err;
     }
   }
+
+  /**
+   * Whether the deployed ContextGraphs keeps publisher lists (10.1.0 on); see
+   * `ContextGraphPublisherList` in context-graph-publisher-list.ts. Asks the
+   * author gate about the zero address, which 10.1.0 answers `false` at once
+   * and an older facade cannot answer at all. One eth_call, not cached:
+   * registrations are rare, and the answer changes at the switch.
+   */
+  async supportsContextGraphPublisherList(): Promise<boolean> {
+    return (await this.isAuthorizedAuthor(0n, ethers.ZeroAddress)) !== undefined;
+  }
 }
