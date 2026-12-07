@@ -21,7 +21,7 @@ import { HubContractNotFoundError, MockChainAdapter, marketplaceChainOf, type Ma
 import { serviceIdOf } from '@origintrail-official/dkg-marketplace';
 import { ApiClient } from '../src/api-client.js';
 import { registerMarketplaceCommand } from '../src/commands/marketplace.js';
-import type { DkgConfig } from '../src/config.js';
+import { loadConfig, type DkgConfig } from '../src/config.js';
 import { handleMarketplaceRoutes } from '../src/daemon/routes/marketplace.js';
 import type { RequestContext } from '../src/daemon/routes/context.js';
 import { requestAuthentication } from './_helpers/request-authentication.js';
@@ -210,6 +210,17 @@ describe('adding a service', () => {
       seller: { enabled: true, services: [{ ...SETUP.config, listFromEpoch: epoch + 1 }] },
     });
     expect((await api('GET', '/api/marketplace/status')).body).toMatchObject({ buying: false, selling: false, restartNeeded: true, pendingSettings: { buying: true, selling: true } });
+  });
+
+  it('adds the service to the config the node runs with when there is no config file to start from, keeping its settings', async () => {
+    // A node whose config file was removed while it runs: the save writes its settings back, not the block alone.
+    const settings = { nodeRole: 'core', name: 'running-node', networkConfig: 'testnet', listenPort: 9300, contextGraphs: ['running-graph'] };
+    config = { ...config, ...settings } as DkgConfig;
+    expect(await api('POST', '/api/marketplace/seller/offerings', { setup: SETUP, fromEpoch: epoch + 1 })).toMatchObject({ status: 200 });
+    const marketplace = { enabled: false, seller: { enabled: true, services: [{ ...SETUP.config, listFromEpoch: epoch + 1 }] } };
+    expect(JSON.parse(await readFile(join(home, 'config.json'), 'utf8'))).toEqual({ ...settings, marketplace });
+    // As the node reads it when it restarts: the Core node it was, not an Edge node with the defaults.
+    expect(await loadConfig()).toMatchObject({ ...settings, marketplace });
   });
 });
 
