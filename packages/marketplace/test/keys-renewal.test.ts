@@ -6,7 +6,8 @@
  * epoch, against what its calls of that epoch cost and hold, while another
  * key's holds for its lifetime; a call whose accepted record is being written,
  * or could not be, counts once, at its reservation, against its own epoch
- * alone; and a key whose settings cannot be kept is revoked.
+ * alone, and gives back no other call's reservation once written; and a key
+ * whose settings cannot be kept is revoked.
  */
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -195,6 +196,36 @@ describe('a key made for an agent, renewing with the plan', () => {
     expect((await keys.list(3))[0]).toMatchObject({ spent: '50', reserved: '0' });
     expect((await keys.list(4))[0]).toMatchObject({ spent: '0', reserved: '0' });
     expect(await fits(keys, key.keyId, 100n, 4)).toBe(true);
+  });
+
+  it("gives back no other call's reservation when the gateway gave the call's own back while its accepted record was being written", async () => {
+    const keys = new AccessKeys(dir);
+    const { key } = await keys.make(scopes(100n, { renewsWithPlan: true }), 1);
+    expect(await keys.reserve(key.keyId, 60n, 3)).toBe(true);
+    const call = sentCall(key.keyId, 60n, 3);
+    await keys.ledger.recordSent(call);
+    // Its receipt, worth 50, is accepted, and the record's write waits.
+    let write!: () => void;
+    const writable = new Promise<void>((resolve) => { write = resolve; });
+    let waiting!: () => void;
+    const paused = new Promise<void>((resolve) => { waiting = resolve; });
+    const append = Journal.prototype.append;
+    vi.spyOn(Journal.prototype, 'append').mockImplementationOnce(async function (this: Journal<unknown>, entry: unknown) {
+      waiting();
+      await writable;
+      return append.call(this, entry);
+    });
+    const accepting = keys.ledger.recordAccepted(acceptedAs(call, 50n), 5);
+    await paused;
+    // Meanwhile the gateway's job gives the call's 60 back, and a call of epoch 4 reserves 40.
+    keys.ledger.releaseCall(call);
+    expect(await keys.reserve(key.keyId, 40n, 4)).toBe(true);
+    write();
+    await accepting;
+    // On disk, the record gives back nothing more: epoch 4 still holds its 40, with room for 60, not 61.
+    expect((await keys.list(4))[0]).toMatchObject({ spent: '0', reserved: '40' });
+    expect(await fits(keys, key.keyId, 61n, 4)).toBe(false);
+    expect(await fits(keys, key.keyId, 60n, 4)).toBe(true);
   });
 
   it('changes whether it renews by itself, and finds no key it does not hold', async () => {
