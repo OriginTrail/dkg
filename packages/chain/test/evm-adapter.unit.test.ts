@@ -5285,6 +5285,48 @@ describe('createKnowledgeAssets — funding-aware wallet selection', () => {
     expect((plan as { signer?: unknown }).signer).toBeUndefined();
   });
 
+  // OT-RFC-76: from ContextGraphs 10.1.0 on every funded wallet may send, so
+  // the plan tries the wallets a PCA covers before any that pay from their own TRAC.
+  it('prefers a PCA-covered wallet over an earlier wallet that would pay from its own TRAC', async () => {
+    const { a, walletA, walletB, nativeByAddr, tracByAddr } = makeMultiWalletV10Adapter(makeAllowanceByOwner());
+    nativeByAddr.set(lc(walletA.address), ONE); nativeByAddr.set(lc(walletB.address), ONE);
+    tracByAddr.set(lc(walletA.address), 2_000n); tracByAddr.set(lc(walletB.address), 0n);
+    (a as any).contracts.dkgPublishingConvictionNFT = {};
+    (a as any).getConvictionAgentAccountId = recorder(async (addr: string) =>
+      lc(addr) === lc(walletB.address) ? 42n : 0n);
+    (a as any).getConvictionAccountLockDurationEpochs = recorder(async () => 12);
+    (a as any).convictionAccountCanCover = recorder(async () => true);
+    (a as any).quoteRequiredPublishTokenAmount = recorder(async () => 1_000n);
+
+    const plan = await a.resolvePublisherPublishPlan({
+      contextGraphId: CG,
+      billableByteSize: 100n,
+      effectiveByteSize: 100n,
+      defaultPublishEpochs: 12,
+    });
+    expect(plan).toEqual({ publisherAddress: walletB.address, publishEpochs: 12, tokenAmount: 1_000n });
+  });
+
+  it('falls back to a wallet paying its own TRAC when the PCA-covered wallet has no gas', async () => {
+    const { a, walletA, walletB, nativeByAddr, tracByAddr } = makeMultiWalletV10Adapter(makeAllowanceByOwner());
+    nativeByAddr.set(lc(walletA.address), ONE); nativeByAddr.set(lc(walletB.address), 0n);
+    tracByAddr.set(lc(walletA.address), 2_000n); tracByAddr.set(lc(walletB.address), 0n);
+    (a as any).contracts.dkgPublishingConvictionNFT = {};
+    (a as any).getConvictionAgentAccountId = recorder(async (addr: string) =>
+      lc(addr) === lc(walletB.address) ? 42n : 0n);
+    (a as any).getConvictionAccountLockDurationEpochs = recorder(async () => 12);
+    (a as any).convictionAccountCanCover = recorder(async () => true);
+    (a as any).quoteRequiredPublishTokenAmount = recorder(async () => 1_000n);
+
+    const plan = await a.resolvePublisherPublishPlan({
+      contextGraphId: CG,
+      billableByteSize: 100n,
+      effectiveByteSize: 100n,
+      defaultPublishEpochs: 12,
+    });
+    expect(plan).toEqual({ publisherAddress: walletA.address, publishEpochs: 12, tokenAmount: 1_000n });
+  });
+
   it('never rotates away from an explicitly pinned publisher during strict reservation', async () => {
     const { a, walletA, walletB, nativeByAddr, tracByAddr } = makeMultiWalletV10Adapter(makeAllowanceByOwner());
     nativeByAddr.set(lc(walletA.address), ONE); nativeByAddr.set(lc(walletB.address), ONE);
