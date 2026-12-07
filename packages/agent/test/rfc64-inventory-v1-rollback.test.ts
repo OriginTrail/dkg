@@ -1081,6 +1081,37 @@ describe('RFC-64 inventory rollback', () => {
     expect(headerUserVersion(path)).toBe(INVENTORY_V1_USER_VERSION);
   });
 
+  it('checks for a paged inventory again just before it restores the pre-migration copy', async () => {
+    const dataDir = dataDirectory();
+    await writeV5(dataDir);
+    close(await open(dataDir));
+    const path = databasePath(dataDir);
+    // No down-migration fits a schema with a foreign index, so the rollback restores the v5 copy.
+    addForeignIndex(path);
+    // A node pages its first private inventory while the work before the change runs.
+    const beforeChange = vi.fn(() => {
+      const writer = new DatabaseSync(path);
+      try {
+        writer.exec("INSERT INTO rfc64_swm_paged_heads VALUES('private','{}')");
+      } finally {
+        writer.close();
+      }
+    });
+    await expect(prepareRfc64InventoryForRollbackV1(dataDir, 5, { beforeChange }))
+      .rejects.toMatchObject({ reason: 'incompatible-inventory-head' });
+    expect(beforeChange).toHaveBeenCalledOnce();
+    // The live database keeps its schema and its paged head; the copy stays for a later attempt.
+    expect(headerUserVersion(path)).toBe(INVENTORY_V1_USER_VERSION);
+    const live = new DatabaseSync(path, { readOnly: true });
+    try {
+      expect(live.prepare('SELECT namespace FROM rfc64_swm_paged_heads').all()).toEqual([{ namespace: 'private' }]);
+    } finally {
+      live.close();
+    }
+    expect(headerUserVersion(copyPath(dataDir, 5))).toBe(5);
+    expect(inventoryEntries(dataDir).filter((name) => name.includes('before-rollback'))).toEqual([]);
+  });
+
   it('removes only the three empty additions when returning a pristine schema to v6', async () => {
     const dataDir = dataDirectory();
     close(await open(dataDir));

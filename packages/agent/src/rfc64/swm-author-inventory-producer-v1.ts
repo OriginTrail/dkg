@@ -52,6 +52,7 @@ import {
   InventoryV1CandidateError,
   type Rfc64SwmAuthorInventoryOperationsV1,
   type SwmAuthorInventoryCasResultV1,
+  type SwmAuthorInventoryMutationV1,
 } from './inventory-v1/index.js';
 import { applySwmAuthorInventoryMutationV1 } from './inventory-v1/swm-author-inventory-mutation.js';
 
@@ -96,43 +97,30 @@ export async function maintainRfc64SwmAuthorInventoryV1(
   input: MaintainRfc64SwmAuthorInventoryInputV1,
 ): Promise<MaintainRfc64SwmAuthorInventoryResultV1> {
   const prepared = prepareSwmInventoryUpsertInputV1(input);
-  return mutateRfc64SwmAuthorInventoryV1<MaintainRfc64SwmAuthorInventoryResultV1>(
-    inventory,
-    prepared,
-    {
-      operation: 'upsert',
-      plan: (current, attempt) => {
-        const mutation = Object.freeze({ kind: 'upsert' as const, row: prepared.row });
-        const transition = flatUpsertTransition(current, mutation, prepared.pageAboveBytes);
-        if (transition.status === 'existing') {
-          if (current === null) {
-            throw new Rfc64SwmAuthorInventoryProducerErrorV1(
-              'swm-inventory-producer-history',
-              'an existing SWM inventory row requires a current signed snapshot',
-            );
-          }
-          return Object.freeze({
-            kind: 'return' as const,
-            result: Object.freeze({
-              status: 'existing' as const,
-              attempts: attempt,
-              snapshot: current,
-            }),
-          });
-        }
-        return Object.freeze({
-          kind: 'commit' as const,
-          rows: transition.rows,
-          mutation,
-        });
+  const mutation = Object.freeze({ kind: 'upsert' as const, row: prepared.row });
+  return coordinateFlatMutationV1<MaintainRfc64SwmAuthorInventoryResultV1>(inventory, prepared, 'upsert', (current, attempt) => {
+    const transition = flatUpsertTransition(current, mutation, prepared.pageAboveBytes);
+    if (transition.status === 'existing') {
+      if (current === null) {
+        throw new Rfc64SwmAuthorInventoryProducerErrorV1(
+          'swm-inventory-producer-history',
+          'an existing SWM inventory row requires a current signed snapshot',
+        );
+      }
+      return Object.freeze({
+        kind: 'return' as const,
+        result: Object.freeze({ status: 'existing' as const, attempts: attempt, snapshot: current }),
+      });
+    }
+    return Object.freeze({
+      kind: 'commit' as const,
+      rows: transition.rows,
+      commit: (signedHead: FlatSignedHeadV1, committedAttempt: number) => {
+        const committed = swapFlatHeadV1(inventory, current, transition.rows, mutation, signedHead);
+        return Object.freeze({ status: committed.status, attempts: committedAttempt, snapshot: committed.snapshot });
       },
-      mapCommitted: (committed, attempt) => Object.freeze({
-        status: committed.status,
-        attempts: attempt,
-        snapshot: committed.snapshot,
-      }),
-    },
-  );
+    });
+  });
 }
 
 /**
@@ -226,61 +214,44 @@ export async function removeRfc64SwmAuthorInventoryRowV1(
   input: RemoveRfc64SwmAuthorInventoryInputV1,
 ): Promise<RemoveRfc64SwmAuthorInventoryResultV1> {
   const prepared = prepareSwmInventoryRemovalInputV1(input);
-  return mutateRfc64SwmAuthorInventoryV1<RemoveRfc64SwmAuthorInventoryResultV1>(
-    inventory,
-    prepared,
-    {
-      operation: 'removal',
-      plan: (current, attempt) => {
-        const currentRow = current?.rows.find(
-          ({ kaUal }) => kaUal === prepared.expectedRow.kaUal,
-        );
-        if (
-          currentRow === undefined
-          || currentRow.assertionVersion !== prepared.expectedRow.assertionVersion
-          || currentRow.sealDigest !== prepared.expectedRow.sealDigest
-        ) {
-          return Object.freeze({
-            kind: 'return' as const,
-            result: Object.freeze({
-              status: 'absent' as const,
-              attempts: attempt,
-              snapshot: current,
-            }),
-          });
-        }
-        const mutation = Object.freeze({
-          kind: 'remove' as const,
-          kaUal: prepared.expectedRow.kaUal,
-        });
-        if (current === null) {
-          throw new Rfc64SwmAuthorInventoryProducerErrorV1(
-            'swm-inventory-producer-history',
-            'an exact SWM inventory removal requires a current signed snapshot',
-          );
-        }
-        const transition = applySwmAuthorInventoryMutationV1(current.rows, mutation);
-        if (transition.status !== 'applied') {
-          throw new Rfc64SwmAuthorInventoryProducerErrorV1(
-            'swm-inventory-producer-history',
-            'exact removal target disappeared while planning its mutation',
-          );
-        }
-        return Object.freeze({
-          kind: 'commit' as const,
-          rows: transition.rows,
-          mutation,
-        });
-      },
+  const mutation = Object.freeze({ kind: 'remove' as const, kaUal: prepared.expectedRow.kaUal });
+  return coordinateFlatMutationV1<RemoveRfc64SwmAuthorInventoryResultV1>(inventory, prepared, 'removal', (current, attempt) => {
+    const currentRow = current?.rows.find(({ kaUal }) => kaUal === prepared.expectedRow.kaUal);
+    if (
+      currentRow === undefined
+      || currentRow.assertionVersion !== prepared.expectedRow.assertionVersion
+      || currentRow.sealDigest !== prepared.expectedRow.sealDigest
+    ) {
+      return Object.freeze({
+        kind: 'return' as const,
+        result: Object.freeze({ status: 'absent' as const, attempts: attempt, snapshot: current }),
+      });
+    }
+    if (current === null) {
+      throw new Rfc64SwmAuthorInventoryProducerErrorV1(
+        'swm-inventory-producer-history',
+        'an exact SWM inventory removal requires a current signed snapshot',
+      );
+    }
+    const transition = applySwmAuthorInventoryMutationV1(current.rows, mutation);
+    if (transition.status !== 'applied') {
+      throw new Rfc64SwmAuthorInventoryProducerErrorV1(
+        'swm-inventory-producer-history',
+        'exact removal target disappeared while planning its mutation',
+      );
+    }
+    return Object.freeze({
+      kind: 'commit' as const,
+      rows: transition.rows,
       // A durable exact-CAS replay means this removal already committed; expose
       // that as `applied`, never the persistence layer's generic `existing`.
-      mapCommitted: (committed, attempt) => Object.freeze({
+      commit: (signedHead: FlatSignedHeadV1, committedAttempt: number) => Object.freeze({
         status: 'applied' as const,
-        attempts: attempt,
-        snapshot: committed.snapshot,
+        attempts: committedAttempt,
+        snapshot: swapFlatHeadV1(inventory, current, transition.rows, mutation, signedHead).snapshot,
       }),
-    },
-  );
+    });
+  });
 }
 
 type PreparedMutationInputV1 = Readonly<{
@@ -290,50 +261,19 @@ type PreparedMutationInputV1 = Readonly<{
   maxCasAttempts: number;
 }>;
 
-type PlannedMutationV1<TResult> =
-  | Readonly<{ kind: 'return'; result: TResult }>
-  | Readonly<{
-      kind: 'commit';
-      rows: readonly SwmAuthorInventoryRowV1[];
-      mutation:
-        | Readonly<{ kind: 'upsert'; row: SwmAuthorInventoryRowV1 }>
-        | Readonly<{ kind: 'remove'; kaUal: SwmAuthorInventoryRowV1['kaUal'] }>;
-    }>;
-
-interface SwmAuthorInventoryMutationPolicyV1<TResult> {
-  readonly operation: 'upsert' | 'removal';
-  readonly plan: (
-    current: LocalSwmInventorySnapshot | null,
-    attempt: number,
-  ) => PlannedMutationV1<TResult>;
-  readonly mapCommitted: (
-    committed: SwmAuthorInventoryCasResultV1,
-    attempt: number,
-  ) => TResult;
-}
-
-function mutateRfc64SwmAuthorInventoryV1<TResult>(
-  inventory: Rfc64SwmAuthorInventoryOperationsV1,
-  prepared: PreparedMutationInputV1,
-  policy: SwmAuthorInventoryMutationPolicyV1<TResult>,
-): Promise<TResult> {
-  return coordinateFlatMutationV1<TResult>(inventory, prepared, policy.operation, (current, attempt) => {
-    const next = policy.plan(current, attempt);
-    if (next.kind === 'return') return next;
-    return Object.freeze({
-      kind: 'commit' as const,
-      rows: next.rows,
-      commit: (signedHead: FlatSignedHeadV1, committedAttempt: number) => policy.mapCommitted(
-        inventory.compareAndSwapSwmAuthorInventoryV1({
-          snapshot: Object.freeze({ head: signedHead.head, rows: next.rows }),
-          mutation: next.mutation,
-          issuerSignature: signedHead.issuerSignature,
-          expectedCurrentHeadDigest:
-            (current?.head.objectDigest as Digest32V1 | undefined) ?? null,
-        }),
-        committedAttempt,
-      ),
-    });
+/** Swaps a signed whole-set head in over the head `current` it was planned from. */
+function swapFlatHeadV1(
+  inventory: Pick<Rfc64SwmAuthorInventoryOperationsV1, 'compareAndSwapSwmAuthorInventoryV1'>,
+  current: LocalSwmInventorySnapshot | null,
+  rows: readonly SwmAuthorInventoryRowV1[],
+  mutation: SwmAuthorInventoryMutationV1,
+  signedHead: FlatSignedHeadV1,
+): SwmAuthorInventoryCasResultV1 {
+  return inventory.compareAndSwapSwmAuthorInventoryV1({
+    snapshot: Object.freeze({ head: signedHead.head, rows }),
+    mutation,
+    issuerSignature: signedHead.issuerSignature,
+    expectedCurrentHeadDigest: (current?.head.objectDigest as Digest32V1 | undefined) ?? null,
   });
 }
 
@@ -350,9 +290,10 @@ type FlatAttemptV1<TResult> =
     }>;
 
 /**
- * The flat representation on the shared mutation coordinator: read and verify
- * the signed history, sign a head over the whole next row set, and swap it in
- * at the head it was planned from.
+ * The flat representation on the shared mutation coordinator, and the one
+ * attempt contract of its upsert, removal and merge: read and verify the
+ * signed history, sign a head over the whole next row set, and swap it in at
+ * the head it was planned from.
  */
 function coordinateFlatMutationV1<TResult>(
   inventory: Pick<Rfc64SwmAuthorInventoryOperationsV1, 'readSwmAuthorInventorySnapshotV1'>,
