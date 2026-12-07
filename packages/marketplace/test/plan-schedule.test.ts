@@ -5,8 +5,9 @@
  * under an earlier plan shows as paid; a plan in force at once also shows the
  * top-up of a funded epoch that lacks its services; the running epoch and the
  * next are checked as the job's funding or top-up would be, a refused top-up
- * shown with the job's refusal, later epochs estimated; epochs alike
- * are one step; and the open end says after which epoch the job stops.
+ * shown with the job's refusal, later epochs estimated; an epoch is paid no
+ * earlier than the one before it starts, whatever the prefund lead; epochs
+ * alike are one step; and the open end says after which epoch the job stops.
  */
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -86,6 +87,17 @@ describe("the plan's schedule", () => {
       ],
       sourceHolds: { trac: String(holds), tracTrac: ethers.formatEther(holds) },
     });
+  });
+
+  it('pays a later epoch no earlier than the epoch before it starts, when the prefund lead is longer than an epoch', async () => {
+    // A 45-day lead: the job funds the next epoch at once, and an epoch after it only once the epoch before it starts.
+    buyer = new Buyer({ chain, store: new BuyerStore(dir), config: { enabled: true, buyerWallet: SIGNER.address, prefundLeadSeconds: 45 * DAY, tickSeconds: 300 } });
+    expect((await scheduleView(buyer, plan([A], {}, E + 2))).steps).toEqual([
+      { fromEpoch: E + 1, toEpoch: E + 1, state: 'none', at: startOf(E + 1) },
+      { fromEpoch: E + 2, toEpoch: E + 5, state: 'scheduled', at: startOf(E + 2), paysAt: startOf(E + 1), ...each(10n), ...total(40n), budgets: 1, source: wallet },
+      { fromEpoch: E + 6, toEpoch: null, state: 'none', at: startOf(E + 6) },
+    ]);
+    expect((await scheduleView(buyer, plan([A], {}, E + 1))).steps[0]).toMatchObject({ fromEpoch: E + 1, state: 'scheduled', paysAt: times.now });
   });
 
   it('shows the next epoch paid under the plan before, and the new plan from the epoch after', async () => {
