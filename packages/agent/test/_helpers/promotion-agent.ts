@@ -8,7 +8,12 @@ import { DKGAgent } from '../../src/dkg-agent.js';
 /** A "process" over a durable store: fresh in-memory agent + publisher objects. */
 export async function createPromotionAgentForTest(
   store: TripleStore,
-  { agentAddress, peerId, kaAllocator }: { agentAddress: string; peerId: string; kaAllocator?: DKGPublisherConfig['kaAllocator'] },
+  { agentAddress, peerId, kaAllocator, resolveDurableRootPromotionAtomicCompanion }: {
+    agentAddress: string;
+    peerId: string;
+    kaAllocator?: DKGPublisherConfig['kaAllocator'];
+    resolveDurableRootPromotionAtomicCompanion?: DKGPublisherConfig['resolveDurableRootPromotionAtomicCompanion'];
+  },
 ) {
   const publisher = new DKGPublisher({
     store,
@@ -16,6 +21,7 @@ export async function createPromotionAgentForTest(
     eventBus: new TypedEventBus(),
     keypair: await generateEd25519Keypair(),
     kaAllocator,
+    resolveDurableRootPromotionAtomicCompanion,
   });
   const agent = Object.create(DKGAgent.prototype) as any;
   agent.config = { rfc64CatalogExecutionPlan: { killSwitchActive: false,

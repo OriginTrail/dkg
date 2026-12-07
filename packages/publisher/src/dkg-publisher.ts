@@ -7,6 +7,7 @@ import type { BoundPromoteRequest } from './async-promote-queue-types.js';
 import { readAssertionPromoteEvidence, parsePromoteLifecycleLiteral } from './assertion-promote-evidence.js';
 import { confirmedVmSupersedesSeal, verifyCompletedLegacyPromote } from './completed-legacy-promote.js';
 import { snapshotPublisherPromoteOptions, type PublisherAssertionPromoteOptions, type AssertionPromoteResult } from './assertion-promote-types.js';
+import { createPromoteSwmWriteBatch, type PromoteSwmWriteBatch } from './promote-swm-write-batch.js';
 export type { PublisherAssertionPromoteOptions } from './assertion-promote-types.js';
 import { tryCreateShareCompletionEvidence } from './share-completion-evidence.js';
 import { preparePromoteRecoveryBinding, assertPromoteRecoveryBinding, type PromoteRecoveryAdmission } from './promote-recovery-binding.js';
@@ -8137,6 +8138,10 @@ export class DKGPublisher implements Publisher {
     }, contextGraphId, name, agentAddress, seal, subGraphName, operationId);
   }
 
+  createPromoteSwmWriteBatch(candidates: ReadonlyMap<string, number>): PromoteSwmWriteBatch | undefined {
+    return createPromoteSwmWriteBatch(this.store, candidates);
+  }
+
   async assertionPromote(contextGraphId: string, name: string, agentAddress: string,
     opts?: PublisherAssertionPromoteOptions): Promise<AssertionPromoteResult> {
     const stableOpts = snapshotPublisherPromoteOptions(opts);
@@ -8736,13 +8741,20 @@ export class DKGPublisher implements Publisher {
           // outcome. Preserve the provisional in-memory witness unless the
           // helper returns a clean preflight capability refusal.
           companionCommitted = undefined;
-          const replaced = await tryReplaceGraphAndSubjectAtomically(
+          const metadataQuads = rootCompanion.quads.map((quad) => ({ ...quad }));
+          const batched = opts?.swmWriteBatch && opts.executionAuthority
+            ? await opts.swmWriteBatch.tryReplace(contextGraphId, {
+              graphUri: swmGraphUri, graphQuads: swmQuads,
+              metaGraphUri: rootCompanion.graphUri, metadataSubject: rootCompanion.subject, metadataQuads,
+            }, opts.executionAuthority)
+            : false;
+          const replaced = batched || await tryReplaceGraphAndSubjectAtomically(
             this.store,
             swmGraphUri,
             swmQuads,
             rootCompanion.graphUri,
             rootCompanion.subject,
-            rootCompanion.quads.map((quad) => ({ ...quad })),
+            metadataQuads,
             { source: 'publisher.assertionPromote.atomicRootCompanion' },
           );
           if (!replaced) {

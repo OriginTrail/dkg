@@ -309,6 +309,11 @@ export interface AsyncPromoteQueue {
   // exposed via HTTP. Each worker passes its own opaque `workerId` (typically
   // the daemon process id + a slot index).
   claimNext(workerId: string): Promise<PromoteJob | null>;
+  /** Claims follow workerIds order. A failed write may leave earlier claims proved. */
+  claimAvailable?(workerIds: readonly string[]): Promise<{
+    claims: PromoteJob[];
+    failure?: { cause: unknown };
+  }>;
   heartbeat(jobId: string, claimToken: string): Promise<void>;
   recordCommitMarker(jobId: string, claimToken: string, step: PromoteCommitMarkerStep): Promise<void>;
   succeed(jobId: string, claimToken: string, result: PromoteResult): Promise<void>;

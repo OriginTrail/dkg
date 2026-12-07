@@ -3,6 +3,7 @@ import { serializableQueryOptions } from './serializable-query-options.js';
 import { registerStoreRecoveryGeneration, storeWorkerExecutionFailure } from '../store-recovery-generation.js';
 import { runTrackedStoreWrite } from '../tracked-store-write.js';
 import { assertSubjectAndInsertPayload } from '../atomic-subject-insert.js';
+import type { AtomicAssetReplacement } from '../atomic-asset-group.js';
 import { Worker } from 'node:worker_threads';
 import { existsSync } from 'node:fs';
 import { sep } from 'node:path';
@@ -31,7 +32,7 @@ import { raceStoreWorkAgainstAbort } from '../abortable-store-work-lifecycle.js'
 import { configuredStoreGraphCatalogMaxBytes } from '../graph-catalog-internal-limit.js';
 import type { OxigraphStoreOptions } from './oxigraph-read-only.js';
 import { createOxigraphWorkerTimeoutError } from './oxigraph-worker-timeout-error.js';
-import { OXIGRAPH_WORKER_READ_GRAPH_CAPABILITIES, readGraphPlanArgs, type ReadGraphCapableAdapter } from './oxigraph-read-graph-writes.js';
+import { OXIGRAPH_READ_GRAPH_CAPABILITIES, readGraphPlanArgs, type ReadGraphCapableAdapter } from './oxigraph-read-graph-writes.js';
 import { refuseReadGraphOperations, withReadGraphs } from './read-graph-request.js';
 export type { OxigraphWorkerTimeoutError } from './oxigraph-worker-timeout-error.js';
 
@@ -164,7 +165,7 @@ const TERMINAL: ReadonlySet<WorkerLifecycle> = new Set<WorkerLifecycle>(['closed
 
 export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter {
   readonly atomicSparqlModify = true as const;
-  readonly readGraphCapabilities = OXIGRAPH_WORKER_READ_GRAPH_CAPABILITIES;
+  readonly readGraphCapabilities = OXIGRAPH_READ_GRAPH_CAPABILITIES;
   readonly graphEnumerationVisibility = storeGraphEnumerationVisibility;
   readonly sparqlEngine = 'oxigraph' as const;
   readonly restrictsQueryDataset = true as const;
@@ -766,6 +767,11 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
       withReadGraphs({ kind: 'graphs', graphs: [graphUri] }, options),
       () => this.call('replaceGraph', graphUri, quads, ...readGraphPlanArgs(options)),
     );
+  }
+  async replaceAssetGroup(assets: readonly AtomicAssetReplacement[], options?: TripleStoreQueryOptions): Promise<void> {
+    const graphs = [...new Set(assets.flatMap(asset => [asset.graphUri, asset.metaGraphUri]))];
+    await runTrackedStoreWrite(this.writeGen, withReadGraphs({ kind: 'graphs', graphs }, options),
+      () => this.call('replaceAssetGroup', assets, ...readGraphPlanArgs(options)));
   }
   async replaceGraphAndSubject(
     graphUri: string,

@@ -327,15 +327,26 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
   // ===========================================================================
 
   async claimNext(workerId: string): Promise<PromoteJob | null> {
-    if (!workerId || typeof workerId !== 'string') {
-      throw new Error('workerId is required');
-    }
+    const { claims, failure } = await this.claimAvailable([workerId]);
+    if (failure) throw failure.cause;
+    return claims[0] ?? null;
+  }
+
+  async claimAvailable(workerIds: readonly string[]): Promise<{
+    claims: PromoteJob[];
+    failure?: { cause: unknown };
+  }> {
+    if (workerIds.some(id => !id || typeof id !== 'string')) throw new Error('workerId is required');
+    const workers = [...workerIds];
+    if (new Set(workers).size !== workers.length) throw new Error('worker IDs must be distinct');
+    const claims: PromoteJob[] = [];
+    if (workers.length === 0) return { claims };
     return this.withMutationLock('claimNext', async () => {
       await this.ensureGraph();
-      if (this.paused) return null;
+      if (this.paused) return { claims };
 
       const now = this.now();
-      if (this.workScheduler && now < this.nextIdleClaimAt) return null;
+      if (this.workScheduler && now < this.nextIdleClaimAt) return { claims };
       await this.reconcileExpiredRunning(now);
       const jobs = await this.listUnlocked(
         { state: [...ACTIVE_PROMOTE_STATES] },
@@ -369,14 +380,30 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
           }
           return deadline;
         }, now + 1_000);
-        return null;
+        return { claims };
       }
 
       // listUnlocked sorted once; filtering preserves the claim order.
-      const next = eligible[0]!;
-      const claimed = claimPromoteJob(next, workerId, now, this.effectiveLeaseMs, this.claimTokenGenerator());
-      await this.writeJob(claimed);
-      return claimed;
+      let failure: { cause: unknown } | undefined;
+      const durability = workers.length > 1 ? 'next-flush' : 'flush';
+      for (const next of eligible) {
+        if (claims.length === workers.length) break;
+        if (claims.some(active => this.jobsShareClaimLane(active, next))) continue;
+        try {
+          const claimed = claimPromoteJob(next, workers[claims.length]!, this.now(), this.effectiveLeaseMs, this.claimTokenGenerator());
+          await this.writeJob(claimed, durability);
+          claims.push(claimed);
+        } catch (cause) {
+          failure = { cause };
+          break;
+        }
+      }
+      if (durability === 'next-flush' && claims.length > 0) {
+        // One snapshot covers all proved claims. A failed flush leaves all leases to normal queue recovery.
+        try { await this.store.flush?.(); }
+        catch (cause) { return { claims: [], failure: { cause } }; }
+      }
+      return failure ? { claims, failure } : { claims };
     });
   }
 

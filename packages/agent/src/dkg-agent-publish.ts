@@ -3067,22 +3067,7 @@ export class PublishMethods extends DKGAgentBase {
       preSignedAuthorAttestation?: PreSignedAuthorAttestation;
     },
   ): Promise<void> {
-    const [publicDraft, privateDraft] = await Promise.all([
-      this.publisher.assertionQuery(
-        contextGraphId,
-        name,
-        agentAddress,
-        opts?.subGraphName,
-      ),
-      this.publisher.assertionQueryPrivate(
-        contextGraphId,
-        name,
-        agentAddress,
-        opts?.subGraphName,
-      ),
-    ]);
-    if (publicDraft.length === 0 && privateDraft.length === 0) return;
-    await this.assertionFinalize(contextGraphId, name, agentAddress, opts);
+    await this.assertionFinalize(contextGraphId, name, agentAddress, { ...opts, onlyIfDraftPresent: true });
   }
 
   /**
@@ -3101,13 +3086,15 @@ export class PublishMethods extends DKGAgentBase {
   assertionFinalize(this: DKGAgent, contextGraphId: string, name: string, agentAddress: string,
     opts: InternalFinalizeOptions & WithFinalizeGuard): Promise<AssertionFinalizeResult & WithFinalizeOutcome>;
   assertionFinalize(this: DKGAgent, contextGraphId: string, name: string, agentAddress: string,
+    opts: InternalFinalizeOptions & { onlyIfDraftPresent: true }): Promise<AssertionFinalizeResult | undefined>;
+  assertionFinalize(this: DKGAgent, contextGraphId: string, name: string, agentAddress: string,
     opts?: InternalFinalizeOptions): Promise<AssertionFinalizeResult>;
   async assertionFinalize(this: DKGAgent,
     contextGraphId: string,
     name: string,
     agentAddress: string,
-    opts?: InternalFinalizeOptions,
-  ): Promise<AssertionFinalizeResult> {
+    opts?: InternalFinalizeOptions & { onlyIfDraftPresent?: true },
+  ): Promise<AssertionFinalizeResult | undefined> {
     if (
       opts?.preSignedAuthorAttestation != null
       && (opts.authorAgentAddress != null || opts.authorSignTypedData != null)
@@ -3128,6 +3115,13 @@ export class PublishMethods extends DKGAgentBase {
       ? await readGuardedFinalizeLifecycle(this.store, guard, contextGraphId, name, agentAddress, opts?.subGraphName)
       : undefined;
     if (guardedLifecycle) agentAddress = guardedLifecycle.author;
+    const readDraft = () => Promise.all([
+      this.publisher.assertionQuery(contextGraphId, name, agentAddress, opts?.subGraphName),
+      this.publisher.assertionQueryPrivate(contextGraphId, name, agentAddress, opts?.subGraphName),
+    ]);
+    const draft = opts?.onlyIfDraftPresent ? await readDraft() : undefined;
+    // A share retry may have already removed WM. The promote path owns recovery of the sealed SWM/VM version.
+    if (draft?.every(part => part.length === 0)) return undefined;
     // 1. Resolve URIs.
     const assertionUri = contextGraphAssertionUri(
       contextGraphId,
@@ -3214,18 +3208,8 @@ export class PublishMethods extends DKGAgentBase {
     //    for a private CG is injected ONLY AFTER this validation (below), so a
     //    catalog-only assertion (zero user-authored quads) is correctly
     //    rejected here rather than slipping through on the catalog quad alone.
-    const rawQuads = await this.publisher.assertionQuery(
-      contextGraphId,
-      name,
-      agentAddress,
-      opts?.subGraphName,
-    );
-    let rawPrivateQuads = await this.publisher.assertionQueryPrivate(
-      contextGraphId,
-      name,
-      agentAddress,
-      opts?.subGraphName,
-    );
+    const [rawQuads, privateDraft] = draft ?? await readDraft();
+    let rawPrivateQuads = privateDraft;
     if (
       rawPrivateQuads.length === 0
       && existingSeal?.contentScopeVersion === GRAPH_KA_CONTENT_SCOPE_VERSION

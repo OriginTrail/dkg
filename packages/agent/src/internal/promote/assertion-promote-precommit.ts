@@ -7,6 +7,7 @@ import {
 import {
   createPromoteRetryableFailure,
   type PublisherAssertionPromoteOptions,
+  type PromoteSwmWriteBatch,
 } from '@origintrail-official/dkg-publisher';
 
 import {
@@ -14,6 +15,7 @@ import {
 } from '../context-graph-authority/context-graph-authority.js';
 import { isTransientInventorySignerFailure } from './share-inventory-signing-capability.js';
 import type { DKGAgent } from '../../dkg-agent.js';
+import type { ContextGraphMetaProjection } from '../../context-graph-meta-projection.js';
 import type { AssertionPromoteOptions } from '../../dkg-agent-types.js';
 type GossipSigner = Awaited<
   ReturnType<DKGAgent['resolveWorkspaceGossipSigningAgent']>
@@ -50,6 +52,46 @@ type AssertionPromotePreCommitResult = {
   gossipSigner: GossipSigner;
   publisherOptions: PublisherAssertionPromoteOptions;
 };
+
+export interface QueuedShareBatch {
+  readonly swmWrites?: PromoteSwmWriteBatch;
+  prepare(input: AssertionPromotePreCommitInput): Promise<AssertionPromotePreCommitResult>;
+}
+
+/** Join overlapping reads only. Each attempt still creates its own curator confirmer and operation ID. */
+export function createQueuedShareBatch(agent: DKGAgent, projection: ContextGraphMetaProjection,
+  candidates: ReadonlyMap<string, number>): QueuedShareBatch {
+  const authorityRevision = (contextGraphId: string) => [
+    projection?.readAuthorityFactsRevision,
+    projection?.recipientKeyRouteFence.revision,
+    projection?.peerGateRevision.read(contextGraphId),
+  ].join(':');
+  function shareRead<T>(read: (contextGraphId: string) => Promise<T>): (contextGraphId: string) => Promise<T> {
+    const inFlight = new Map<string, Promise<T>>();
+    return async (contextGraphId) => {
+      const revision = authorityRevision(contextGraphId);
+      const key = JSON.stringify([contextGraphId, revision]);
+      const existing = inFlight.get(key);
+      if (existing) {
+        const result = await existing;
+        return authorityRevision(contextGraphId) === revision ? result : read(contextGraphId);
+      }
+      const pending = read(contextGraphId).finally(() => inFlight.delete(key));
+      inFlight.set(key, pending);
+      return pending;
+    };
+  }
+
+  const resolveRecipients = shareRead(contextGraphId => agent.resolveWorkspaceRecipientsGated({ contextGraphId }));
+  const host: AssertionPromotePreCommitHost = {
+    resolveWorkspaceGossipSigningAgent: shareRead(contextGraphId => agent.resolveWorkspaceGossipSigningAgent(contextGraphId)),
+    buildCuratorAckConfirmer: agent.buildCuratorAckConfirmer.bind(agent),
+    resolveWorkspaceRecipientsGated: ({ contextGraphId }) => resolveRecipients(contextGraphId),
+    getContextGraphOnChainPolicy: shareRead(contextGraphId => agent.getContextGraphOnChainPolicy(contextGraphId)),
+    readLocalAccessPolicyEnum: shareRead(contextGraphId => agent.readLocalAccessPolicyEnum(contextGraphId)),
+  };
+  return { swmWrites: agent.publisher.createPromoteSwmWriteBatch(candidates), prepare: input => prepareAssertionPromote(host, input) };
+}
 
 /**
  * Retry translation belongs to these concrete agent prerequisite callbacks;

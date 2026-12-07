@@ -1,5 +1,5 @@
 import { createPromoteExecutionAuthority } from './promote-execution-authority.js';
-import { executePromoteRequest } from './execute-promote-request.js';
+import { executePromoteRequest, type QueuedShareBatch } from './execute-promote-request.js';
 /**
  * Durable queue worker: claim, prepare immutable recovery, execute, persist outcome.
  * Shutdown leaves running leases for recovery; ambiguous legacy attempts stay parked.
@@ -481,6 +481,11 @@ interface WorkerSlot {
   tickInFlight: Promise<boolean> | null;
 }
 
+interface WorkerShareBatchScope {
+  candidates: Map<string, number>;
+  batch?: QueuedShareBatch;
+}
+
 export function createPromoteWorkerSupervisor(config: PromoteWorkerConfig): PromoteWorkerSupervisor {
   const concurrency = Math.max(1, config.workerConcurrency ?? 4);
   const supportsWorkWake = typeof config.agent.promoteQueue.workScheduling?.attachScheduler === 'function';
@@ -517,7 +522,9 @@ export function createPromoteWorkerSupervisor(config: PromoteWorkerConfig): Prom
   let detachWorkScheduler: (() => void) | null = null;
   let wakeRequested = false;
   let wakeLoop: Promise<void> | null = null;
+  let batchTickInFlight: Promise<number> | null = null;
   let lifecycleAbortController: AbortController | null = null;
+  let shareBatchScope: WorkerShareBatchScope = { candidates: new Map() };
   let counters: PromoteWorkerCounters = freshCounters();
   const claimFailureBackoff = createClaimFailureBackoff({
     now,
@@ -600,35 +607,48 @@ export function createPromoteWorkerSupervisor(config: PromoteWorkerConfig): Prom
     claimRetryTimer = timer;
   }
 
+  function recordClaimFailure(workerId: string, cause: unknown): void {
+    const delayMs = claimFailureBackoff.recordFailure();
+    scheduleClaimRetry(delayMs);
+    log(`claimNext error on ${workerId}; retrying in ${delayMs}ms: ${cause instanceof Error ? cause.message : String(cause)}`);
+  }
+
   async function tickSlot(slot: WorkerSlot): Promise<boolean> {
     if (shuttingDown || slot.inFlight) return false;
     if (!claimFailureBackoff.isDue()) return false;
+    const shutdownSignal = lifecycleAbortController?.signal;
     let claimed: PromoteJob | null;
     try {
       claimed = await asyncAdmissionUsage.timeShareClaim(() => config.agent.promoteQueue.claimNext(slot.workerId));
       claimFailureBackoff.reset();
       clearClaimRetryTimer();
     } catch (err: unknown) {
-      const delayMs = claimFailureBackoff.recordFailure();
-      scheduleClaimRetry(delayMs);
-      log(
-        `claimNext error on ${slot.workerId}; retrying in ${delayMs}ms: `
-          + `${err instanceof Error ? err.message : String(err)}`,
-      );
+      recordClaimFailure(slot.workerId, err);
       return false;
     }
-    if (!claimed) return false;
+    if (!claimed || shutdownSignal?.aborted) return false;
+    startClaimedJob(slot, claimed, shutdownSignal);
+    return true;
+  }
 
+  function startClaimedJob(slot: WorkerSlot, claimed: PromoteJob, shutdownSignal?: AbortSignal): void {
     counters.attempted += 1;
-    const shutdownSignal = lifecycleAbortController?.signal;
+    const scope = shareBatchScope;
+    const { contextGraphId, subGraphName } = claimed.request;
+    if (concurrency > 1 && config.agent.promoteQueue.claimAvailable) {
+      scope.batch ??= config.agent.assertion.createQueuedShareBatch?.(scope.candidates);
+    }
+    const shareBatch = scope.batch;
+    const usesGroupedSwm = shareBatch?.swmWrites !== undefined && subGraphName === undefined;
+    if (usesGroupedSwm) scope.candidates.set(contextGraphId, (scope.candidates.get(contextGraphId) ?? 0) + 1);
     const run = (async () => {
       try {
         const outcome = await runPromoteJob({
           job: claimed,
           queue: config.agent.promoteQueue,
           workerId: slot.workerId,
-          prepareJob: (job, authority) => config.agent.assertion.prepareQueuedShare(job, authority),
-          runPromote: (request, executionAuthority) => executePromoteRequest(config.agent, request, { executionAuthority }),
+          prepareJob: (job, authority) => config.agent.assertion.prepareQueuedShare(job, authority, shareBatch),
+          runPromote: (request, executionAuthority) => executePromoteRequest(config.agent, request, { executionAuthority, shareBatch }),
           now,
           heartbeatIntervalMs,
           bookkeepingRetryIntervalMs: config.bookkeepingRetryIntervalMs,
@@ -694,12 +714,16 @@ export function createPromoteWorkerSupervisor(config: PromoteWorkerConfig): Prom
           }
         }
       } finally {
+        if (usesGroupedSwm) {
+          const remaining = scope.candidates.get(contextGraphId)! - 1;
+          if (remaining === 0) scope.candidates.delete(contextGraphId);
+          else scope.candidates.set(contextGraphId, remaining);
+        }
         slot.inFlight = null;
         requestWake();
       }
     })();
     slot.inFlight = run;
-    return true;
   }
 
   function scheduleTick(slot: WorkerSlot): Promise<boolean> {
@@ -714,8 +738,33 @@ export function createPromoteWorkerSupervisor(config: PromoteWorkerConfig): Prom
   }
 
   async function tickAllOnce(): Promise<number> {
+    if (batchTickInFlight) return batchTickInFlight;
+    if (shuttingDown || !claimFailureBackoff.isDue()) return 0;
+    const availableSlots = slots.filter(slot => slot.inFlight === null && slot.tickInFlight === null);
+    const claimAvailable = config.agent.promoteQueue.claimAvailable?.bind(config.agent.promoteQueue);
+    if (claimAvailable && availableSlots.length > 1) {
+      const shutdownSignal = lifecycleAbortController?.signal;
+      const run = (async () => {
+        let result: Awaited<ReturnType<typeof claimAvailable>>;
+        try {
+          result = await asyncAdmissionUsage.timeShareClaim(() => claimAvailable(availableSlots.map(slot => slot.workerId)));
+        } catch (cause) {
+          recordClaimFailure(availableSlots[0]!.workerId, cause);
+          return 0;
+        }
+        if (shutdownSignal?.aborted) return 0;
+        if (result.failure) recordClaimFailure(availableSlots[result.claims.length]!.workerId, result.failure.cause);
+        else {
+          claimFailureBackoff.reset();
+          clearClaimRetryTimer();
+        }
+        result.claims.forEach((job, index) => startClaimedJob(availableSlots[index]!, job, shutdownSignal));
+        return result.claims.length;
+      })().finally(() => { batchTickInFlight = null; });
+      batchTickInFlight = run;
+      return run;
+    }
     let picked = 0;
-    const availableSlots = slots.filter((slot) => slot.inFlight === null);
     for (const slot of availableSlots) {
       const claimed = await scheduleTick(slot);
       if (!claimed) break;
@@ -747,10 +796,11 @@ export function createPromoteWorkerSupervisor(config: PromoteWorkerConfig): Prom
   }
 
   function activeShutdownSlotCount(): number {
-    return slots.filter((s) => s.tickInFlight || s.inFlight).length;
+    return Math.max(batchTickInFlight ? 1 : 0, slots.filter((s) => s.tickInFlight || s.inFlight).length);
   }
 
   async function drainForShutdown(): Promise<number> {
+    await batchTickInFlight;
     const pendingTicks = slots.map((s) => s.tickInFlight).filter((p): p is Promise<boolean> => p !== null);
     if (pendingTicks.length > 0) {
       await Promise.allSettled(pendingTicks);
@@ -767,6 +817,7 @@ export function createPromoteWorkerSupervisor(config: PromoteWorkerConfig): Prom
       started = true;
       shuttingDown = false;
       lifecycleAbortController = new AbortController();
+      shareBatchScope = { candidates: new Map() };
       counters = freshCounters();
       clearClaimRetryTimer();
       claimFailureBackoff.reset();

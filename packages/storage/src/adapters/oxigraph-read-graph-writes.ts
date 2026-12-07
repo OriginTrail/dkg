@@ -35,13 +35,6 @@ const METHODS: readonly ReadGraphPlannedMethod[] = Object.freeze([
 export const OXIGRAPH_READ_GRAPH_CAPABILITIES: ReadGraphAdapterCapabilities = Object.freeze({
   methods: METHODS, serialUpdates: true, plansBlankNodeDeletes: false,
 });
-/** The worker store has no `replaceAssetGroup`. */
-export const OXIGRAPH_WORKER_READ_GRAPH_CAPABILITIES: ReadGraphAdapterCapabilities = Object.freeze({
-  methods: Object.freeze(METHODS.filter((method) => method !== 'replaceAssetGroup')),
-  serialUpdates: true,
-  plansBlankNodeDeletes: false,
-});
-
 const statements = sparqlStatements('oxigraph');
 type Engine = InstanceType<typeof oxigraph.Store>;
 

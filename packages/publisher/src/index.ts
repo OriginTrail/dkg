@@ -576,6 +576,7 @@ export { readCurrentAssertionVersion } from './materialization-assertion-version
 export { classifyQueuedSharePreparation } from './bind-promote-recovery.js';
 export type { ACKDiagnosticSummary } from './ack-diagnostics.js';
 export type { PromoteExecutionAuthority } from './assertion-promote-types.js';
+export type { PromoteSwmWriteBatch } from './promote-swm-write-batch.js';
 
 export {
   PromoteListRequestError, PromoteListStoredRowError, PROMOTE_LIST_DEFAULT_PAGE_SIZE, PROMOTE_LIST_MAX_PAGE_SIZE,
