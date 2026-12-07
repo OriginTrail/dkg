@@ -120,8 +120,10 @@ function cleanWords(raw: string, key: string | undefined, credentials: readonly 
     .replace(/\bsk-[A-Za-z0-9_*.-]{4,}/g, '[redacted]').replace(/\bBearer\s+\S+/gi, 'Bearer [redacted]')
     // A URL cut to its scheme and host, a user and password (up to the last @ before the host) marked: those, its path
     // and its query may each carry a key, and fetch quotes a URL as it refuses it, as a backend may the one it was sent.
-    .replace(/\b([a-z][a-z0-9+.-]*:\/\/)([^\s/?#]*@)?([^\s/?#@"'<>]*)[^\s"'<>]*/gi,
-      (_url, scheme: string, userinfo: string | undefined, host: string) => `${scheme}${userinfo ? '[redacted]@' : ''}${host}`);
+    // The match starts at `://` and leaves the scheme before it as it is, so the time it takes keeps in step with the
+    // text's length: one that started at the scheme read a long run of letters and dashes again from each word in it.
+    .replace(/:\/\/([^\s/?#]*@)?([^\s/?#@"'<>]*)[^\s"'<>]*/g,
+      (_url, userinfo: string | undefined, host: string) => `://${userinfo ? '[redacted]@' : ''}${host}`);
   return text.length > BACKEND_MESSAGE_CHARS ? `${text.slice(0, BACKEND_MESSAGE_CHARS - 1)}…` : text;
 }
 

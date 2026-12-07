@@ -166,6 +166,17 @@ describe("a backend's refusal", () => {
       .toBe('no route for https://gpu-1.example (see "https://docs.example")');
   });
 
+  it('takes time in step with the length of what it cleans, however long a run of letters and dashes it holds', () => {
+    const started = performance.now();
+    const long = backendMessageOf({ error: { message: 'a-'.repeat(64_000) } }, undefined)!;
+    expect(performance.now() - started).toBeLessThan(1_000);
+    expect(long).toHaveLength(200);
+    // A URL after such a run is cut all the same, and so is what follows a `://` that no scheme leads.
+    expect(backendMessageOf({ error: `${'a-'.repeat(40)}https://usr-x5:pwd-x6@gpu-1.example/v1?key=query-x7` }, undefined))
+      .toBe(`${'a-'.repeat(40)}https://[redacted]@gpu-1.example`);
+    expect(backendMessageOf({ error: 'see 9-://usr-x8@gpu-2.example/path-x9' }, undefined)).toBe('see 9-://[redacted]@gpu-2.example');
+  });
+
   it('is on one line and cut short, from an OpenAI error or a bare one', () => {
     const long = backendMessageOf({ error: { message: 'x'.repeat(500) } }, undefined)!;
     expect(long).toHaveLength(200);
