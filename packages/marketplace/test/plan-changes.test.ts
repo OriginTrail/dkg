@@ -80,6 +80,7 @@ describe('parsePlanChange', () => {
       [{ plan: plan(), fromEpoch: 'next', addNow: { epoch: 'then', services: [service(B, 1n)] } }, 'addNow.epoch must be'],
       [{ plan: plan(), fromEpoch: 'next', addNow: { epoch: 'current', services: [] } }, 'services must be a non-empty array'],
       [{ plan: plan(), fromEpoch: 'next', idempotencyKey: 'has space' }, 'idempotencyKey must be'],
+      [{ plan: plan(), fromEpoch: 'next', addNow: { epoch: 'current', services: [service(B, 1n)] }, idempotencyKey: '' }, 'idempotencyKey must be'],
       [{ plan: plan(), fromEpoch: 'next', idempotencyKey: 7 }, 'idempotencyKey must be'],
       [{ plan: { ...plan(), renew: 'yes' }, fromEpoch: 'next' }, 'renew must be true or false'],
     ];
