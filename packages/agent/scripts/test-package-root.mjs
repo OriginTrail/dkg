@@ -293,6 +293,8 @@ const blockedRfc64Modules = [
   'inventory-v1/paged-inventory.js',
   'swm-author-inventory-input-v1.js',
   'swm-inventory-lane-writer-v1.js',
+  'swm-author-inventory-coordinator-v1.js',
+  'swm-author-inventory-paged-producer-v1.js',
   'inventory-v1/pre-migration-copy.js',
   'inventory-v1/rollback.js',
   'catalog-projection-discovery-v1.js',

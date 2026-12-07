@@ -4,13 +4,11 @@ import type {
   SwmAuthorInventoryRowV1,
   LocalSwmInventorySnapshot,
   SwmAuthorInventoryScopeV1,
+  TimestampMsV1,
 } from '@origintrail-official/dkg-core';
 import type { VerifiedControlEnvelopeIssuerSignatureV1 } from '@origintrail-official/dkg-chain';
-import type {
-  MaintainRfc64SwmAuthorInventoryInputV1,
-  RemoveRfc64SwmAuthorInventoryInputV1,
-} from '../swm-author-inventory-input-v1.js';
 import type { SignedPagedInventoryHead } from './paged-inventory-head.js';
+import type { PagedInventoryRoot } from './paged-inventory.js';
 
 /** Error codes owned by the durable SWM author-inventory boundary. */
 export type SwmAuthorInventoryErrorCodeV1 =
@@ -95,39 +93,74 @@ export interface DeleteSwmAuthorInventoryInputV1 {
 /** `none`: no pages (flat or no inventory). `converting`: staged, the flat inventory still rules. `active`: pages rule. */
 export type PagedInventoryStateV1 = 'none' | 'converting' | 'active';
 
-/** An upsert finds its row under the current head or writes a new head. */
-export interface PagedSwmInventoryUpsertResultV1 {
-  readonly status: 'applied' | 'existing';
-  readonly attempts: number;
-  readonly headObjectDigest: Digest32V1;
-}
-
-/** A removal that finds no paged head has no digest to name. */
-export interface PagedSwmInventoryRemovalResultV1 {
-  readonly status: 'applied' | 'absent';
-  readonly attempts: number;
-  readonly headObjectDigest: Digest32V1 | null;
-}
-
 export interface PagedCatalogEvidence { head: SignedPagedInventoryHead; pages: readonly string[] }
 
-/** An author's paged private inventory in one graph, as one capability. */
+/** One change the paged store plans: an upsert, or the exact removal of a confirmed row. */
+export type PagedSwmInventoryMutationV1 =
+  | Readonly<{ kind: 'upsert'; row: SwmAuthorInventoryRowV1 }>
+  | Readonly<{ kind: 'remove'; expectedRow: Readonly<Pick<SwmAuthorInventoryRowV1, 'kaUal' | 'assertionVersion' | 'sealDigest'>> }>;
+
+/** The current head and the root after one change, planned in one read. Only `commitMutation` takes it back. */
+export interface PagedSwmInventoryPlanV1 {
+  readonly namespace: Digest32V1;
+  readonly issuer: EvmAddressV1;
+  readonly head: SignedPagedInventoryHead | null;
+  readonly mutation: SwmAuthorInventoryMutationV1;
+  readonly status: 'applied' | 'existing' | 'absent';
+  readonly after: PagedInventoryRoot | null;
+}
+
+/** Staged pages that hold exactly one signed flat inventory, ready to activate under a head chained to it. */
+export interface PagedSwmInventoryConversionV1 {
+  readonly namespace: Digest32V1;
+  readonly issuer: EvmAddressV1;
+  /** The flat head the pages replace, and so the activation head's predecessor. */
+  readonly previous: Readonly<{ objectDigest: Digest32V1; version: string; issuedAt: TimestampMsV1 }>;
+  readonly rows: number;
+  readonly root: PagedInventoryRoot | null;
+}
+
+/**
+ * An author's paged private inventory in one graph, as one capability. The
+ * store plans, stages, checks and commits; the producer signs every head, so
+ * nothing here takes a signer. A signed head is stored only as the exact
+ * successor of what the store planned or staged.
+ */
 export interface PagedSwmInventoryCapabilityV1 {
   state(inventoryScopeDigest: Digest32V1, authorAddress: EvmAddressV1): PagedInventoryStateV1;
-  maintain(input: MaintainRfc64SwmAuthorInventoryInputV1): Promise<PagedSwmInventoryUpsertResultV1>;
-  remove(input: RemoveRfc64SwmAuthorInventoryInputV1): Promise<PagedSwmInventoryRemovalResultV1>;
   catalogEvidence(inventoryScopeDigest: Digest32V1, authorAddress: EvmAddressV1): PagedCatalogEvidence | null;
+  /** One read: the head and the root after `mutation`, or 'flat' while the rows are still in the flat inventory. */
+  planMutation(scope: SwmAuthorInventoryScopeV1, mutation: PagedSwmInventoryMutationV1): PagedSwmInventoryPlanV1 | 'flat';
+  /** Commits `signed` over the planned head, or answers 'moved' when another write got there first. */
+  commitMutation(plan: PagedSwmInventoryPlanV1, signed: SignedPagedInventoryHead): 'committed' | 'moved';
+  /** Stages the signed flat inventory as pages, resumably, and checks every row: null when there is none or pages rule. */
+  stageConversion(scope: SwmAuthorInventoryScopeV1): Promise<PagedSwmInventoryConversionV1 | null>;
+  /** Makes the staged pages authoritative under `signed` and drops the flat copy, in one transaction. */
+  activateConversion(conversion: PagedSwmInventoryConversionV1, signed: SignedPagedInventoryHead): void;
+  /** After a conversion failed one of its checks, drops what it staged, so it starts once more from the flat inventory. */
+  discardFailedConversion(scope: SwmAuthorInventoryScopeV1, cause: unknown): boolean;
 }
 
 export function guardPagedSwmInventoryCapabilityV1(
   capability: PagedSwmInventoryCapabilityV1, requireOpen: () => void,
 ): PagedSwmInventoryCapabilityV1 {
+  // Like the flat operations, a closed owner refuses before any work starts.
   return Object.freeze({
     state: (scope: Digest32V1, author: EvmAddressV1) => { requireOpen(); return capability.state(scope, author); },
-    // Like the flat operations, a closed owner refuses before any work starts.
-    maintain: (input: MaintainRfc64SwmAuthorInventoryInputV1) => { requireOpen(); return capability.maintain(input); },
-    remove: (input: RemoveRfc64SwmAuthorInventoryInputV1) => { requireOpen(); return capability.remove(input); },
     catalogEvidence: (scope: Digest32V1, author: EvmAddressV1) => { requireOpen(); return capability.catalogEvidence(scope, author); },
+    planMutation: (scope: SwmAuthorInventoryScopeV1, mutation: PagedSwmInventoryMutationV1) => {
+      requireOpen(); return capability.planMutation(scope, mutation);
+    },
+    commitMutation: (plan: PagedSwmInventoryPlanV1, signed: SignedPagedInventoryHead) => {
+      requireOpen(); return capability.commitMutation(plan, signed);
+    },
+    stageConversion: (scope: SwmAuthorInventoryScopeV1) => { requireOpen(); return capability.stageConversion(scope); },
+    activateConversion: (conversion: PagedSwmInventoryConversionV1, signed: SignedPagedInventoryHead) => {
+      requireOpen(); return capability.activateConversion(conversion, signed);
+    },
+    discardFailedConversion: (scope: SwmAuthorInventoryScopeV1, cause: unknown) => {
+      requireOpen(); return capability.discardFailedConversion(scope, cause);
+    },
   });
 }
 

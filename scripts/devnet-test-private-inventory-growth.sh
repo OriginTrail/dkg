@@ -28,11 +28,12 @@
 # seconds (default 300; the queue's first retry runs about a minute after the
 # failure).
 #
-# The inventory check reads the node's inventory database read-only. The
-# context graph's paged inventory must have a valid signed head that belongs to
-# the node's agent and counts exactly the assets shared so far, every stored
-# row must be reachable from that signed root, and every shared asset must have
-# its row, under the share operation its share answered.
+# The inventory check, scripts/devnet-private-inventory-check.mjs, reads the
+# node's inventory database read-only. The context graph's paged inventory must
+# have a valid signed head that belongs to the node's agent and counts exactly
+# the assets shared so far, every stored row must be reachable from that signed
+# root, and every shared asset must have its row, under the share operation its
+# share answered.
 #
 # It prints the time of every share, so a run can be compared with an earlier
 # one. It always restarts the node with its normal settings at the end. The
@@ -195,58 +196,15 @@ summary() {
     { t[NR] = $1 } END { if (NR) printf "[private-inventory] %s: %d shares, p50 %d ms, max %d ms\n", label, NR, t[int((NR + 1) / 2)], t[NR] }'
 }
 
-# inventory_check: read-only. The context graph's paged inventory belongs to the
-# node's agent, its stored head passes the node's own head check and counts
-# exactly the assets shared so far, every stored row is reachable from the
-# signed root, and every shared asset has its row under the share operation its
-# share answered.
+# inventory_check: read-only, by scripts/devnet-private-inventory-check.mjs. The
+# context graph's paged inventory belongs to the node's agent, its stored head
+# passes the node's own head check and counts exactly the assets shared so far,
+# every stored row is reachable from the signed root, and every shared asset has
+# its row under the share operation its share answered.
 inventory_check() {
   local verdict
-  verdict="$(SHARED_ROWS="$(printf '%s\n' "${SHARED[@]}")" EXPECTED="${#SHARED[@]}" DB="$INVENTORY_DB" CG="$CG_ID" \
-    AGENT="$agent" MODULES="$INVENTORY_MODULES" "${SQLITE[@]}" --input-type=module -e '
-    import { DatabaseSync } from "node:sqlite";
-    const { decodeStoredPagedInventoryHead } = await import(`${process.env.MODULES}/paged-inventory-head.js`);
-    const { PagedInventoryIndex } = await import(`${process.env.MODULES}/paged-inventory.js`);
-    const expected = Number(process.env.EXPECTED);
-    const shared = process.env.SHARED_ROWS.split("\n").filter(Boolean).map(line => line.split(" "));
-    const fields = row => JSON.stringify(Object.entries(row).sort(([a], [b]) => (a < b ? -1 : 1)));
-    const db = new DatabaseSync(process.env.DB, { readOnly: true });
-    try {
-      const heads = db.prepare("SELECT namespace, head_json FROM rfc64_swm_paged_heads").all()
-        .filter(record => JSON.parse(record.head_json).payload?.scope?.contextGraphId === process.env.CG);
-      if (heads.length !== 1) throw new Error(`${heads.length} paged inventories name the context graph, expected one`);
-      const [{ namespace, head_json: text }] = heads;
-      const author = JSON.parse(text).payload.scope.authorAddress;
-      if (author !== process.env.AGENT.toLowerCase()) throw new Error(`the paged inventory belongs to ${author}, not to the node agent`);
-      // The check the node runs on every read of a stored head: its scope digest, its author and signature.
-      const head = decodeStoredPagedInventoryHead(text, { namespace, issuer: author });
-      const root = head.payload.root;
-      if ((root?.count ?? 0) !== expected) throw new Error(`the signed head counts ${root?.count ?? 0} rows, expected ${expected}`);
-      const index = new PagedInventoryIndex(db, namespace);
-      const rows = new Map();
-      for (const { body } of db.prepare("SELECT body FROM rfc64_swm_paged_nodes WHERE namespace = ? AND length(id) = 64").all(namespace)) {
-        const [stored] = JSON.parse(Buffer.from(body).toString("utf8"));
-        const row = index.get(root, stored.kaUal);
-        if (!row || fields(row) !== fields(stored)) throw new Error(`the stored row of ${stored.assertionCoordinate} is not in the signed inventory`);
-        rows.set(row.assertionCoordinate, row);
-      }
-      if (rows.size !== expected) throw new Error(`${rows.size} stored rows are in the signed inventory, expected ${expected}`);
-      for (const [name, operation] of shared) {
-        const row = rows.get(name);
-        if (!row) throw new Error(`the signed inventory has no row for ${name}`);
-        if (operation !== "-" && row.shareOperationId !== operation) {
-          throw new Error(`${name}: its row names share operation ${row.shareOperationId}, its share answered ${operation}`);
-        }
-      }
-      const named = shared.filter(([, operation]) => operation !== "-").length;
-      console.log(`the signed inventory holds all ${rows.size} shared assets, ${named} matched by share operation (head version ${head.payload.version})`);
-    } catch (error) {
-      console.error(`[private-inventory] ${error.message}`);
-      process.exitCode = 1;
-    } finally {
-      db.close();
-    }
-  ')" || fail "the paged inventory does not hold the shared assets"
+  verdict="$("${SQLITE[@]}" "$REPO_ROOT/scripts/devnet-private-inventory-check.mjs" "$INVENTORY_DB" "$CG_ID" "$agent" "${SHARED[@]}")" \
+    || fail "the paged inventory does not hold the shared assets"
   say "$verdict"
 }
 

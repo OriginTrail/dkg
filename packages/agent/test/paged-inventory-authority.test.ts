@@ -451,20 +451,29 @@ describe('registered private SWM inventories that outgrow the flat head', () => 
     expect(store.readSwmAuthorInventoryRowV1(SCOPE_DIGEST, AUTHOR, row(3).kaUal)).toEqual(row(3));
   });
 
-  it('gives up as a retryable persistence failure when the head keeps moving', async () => {
+  it.each([
+    ['flat', PUBLIC_LANE, PUBLIC_SCOPE],
+    ['paged', PRIVATE_LANE, SCOPE],
+  ] as const)('gives up a %s write the same way, as a retryable persistence failure, when its head keeps moving', async (_, lane, target) => {
     const { store } = await pagedInventory([0, 1, 2]);
+    await maintainLaneSwmInventoryV1(store, PUBLIC_LANE, upsert(row(0), { scope: PUBLIC_SCOPE }));
+    const targetDigest = computeSwmAuthorInventoryScopeDigestV1(target);
     let competing = 20;
     const signDigest = vi.fn(async (digest: `0x${string}`) => {
-      await store.pagedInventory!.maintain(upsert(row(competing++)));
+      await maintainLaneSwmInventoryV1(store, lane, upsert(row(competing++), { scope: target }));
       return wallet.signMessage(digest);
     });
-    const failure = await maintainLaneSwmInventoryV1(store, PRIVATE_LANE, upsert(row(3), { signDigest, maxCasAttempts: 2 }))
+    const failure = await maintainLaneSwmInventoryV1(store, lane, upsert(row(3), { scope: target, signDigest, maxCasAttempts: 2 }))
       .catch((error: unknown) => error);
-    expect(failure).toMatchObject({ code: 'swm-inventory-producer-conflict' });
+    // One lifecycle for both: the same attempts, signatures and failure.
+    expect(failure).toMatchObject({
+      code: 'swm-inventory-producer-conflict', message: expect.stringContaining('upsert did not converge after 2 CAS attempts'),
+    });
     expect(isInventoryPersistenceFailure(failure)).toBe(true);
     expect(signDigest).toHaveBeenCalledTimes(2);
-    expect(store.readSwmAuthorInventoryRowV1(SCOPE_DIGEST, AUTHOR, row(3).kaUal)).toBeNull();
-    for (const n of [20, 21]) expect(store.readSwmAuthorInventoryRowV1(SCOPE_DIGEST, AUTHOR, row(n).kaUal)).toEqual(row(n));
+    expect(store.pagedInventory!.state(targetDigest, AUTHOR)).toBe(lane === PRIVATE_LANE ? 'active' : 'none');
+    expect(store.readSwmAuthorInventoryRowV1(targetDigest, AUTHOR, row(3).kaUal)).toBeNull();
+    for (const n of [20, 21]) expect(store.readSwmAuthorInventoryRowV1(targetDigest, AUTHOR, row(n).kaUal)).toEqual(row(n));
   });
 
   it(`refuses a share past ${MAX_PAGED_SWM_INVENTORY_ROWS_V1} rows as an inventory-size failure`, async () => {
@@ -579,6 +588,67 @@ describe('paged inventory heads', () => {
       const head = await signedElsewhere(root);
       expect(() => parsePagedInventoryHead(head)).toThrow(/root/);
     }
+  });
+
+  it('stores a signed head only as the exact successor of the head it planned from', async () => {
+    const { store } = await pagedInventory([0, 1, 2]);
+    const paged = store.pagedInventory!;
+    const plan = paged.planMutation(SCOPE, { kind: 'upsert', row: row(3) });
+    if (plan === 'flat' || plan.head === null) throw new Error('expected a plan over a paged head');
+    const current = plan.head;
+    const signDigest = signer();
+    const sign = (change: Partial<Parameters<typeof signPagedInventoryHead>[0]> = {}) => signPagedInventoryHead({
+      namespace: plan.namespace, scope: SCOPE, issuer: AUTHOR, root: plan.after, issuedAt: ISSUED_AT,
+      previous: { version: current.payload.version, objectDigest: current.objectDigest }, signer: { issuer: AUTHOR, signDigest }, ...change,
+    });
+    const planned = await sign();
+    const damaged = { ...planned, signature: `${planned.signature.slice(0, 10)}${planned.signature[10] === '0' ? '1' : '0'}${planned.signature.slice(11)}` };
+    const refused: ReadonlyArray<readonly [SignedPagedInventoryHead, RegExp]> = [
+      [await sign({ root: current.payload.root }), /not the planned successor/],
+      [await sign({ previous: { version: current.payload.version, objectDigest: `0x${'ab'.repeat(32)}` } }), /not the planned successor/],
+      [await sign({ previous: null }), /not the planned successor/],
+      [damaged, /failed its checks/],
+    ];
+    for (const [head, reason] of refused) {
+      expect(thrown(() => paged.commitMutation(plan, head))).toMatchObject({ code: 'swm-inventory-input', message: expect.stringMatching(reason) });
+    }
+    expect(thrown(() => paged.commitMutation({ ...plan, status: 'existing' }, planned))).toMatchObject({ code: 'swm-inventory-input' });
+    // Nothing was stored: the head and the rows are still those the plan was made from.
+    expect(store.readSwmAuthorInventoryHeadDigestV1(SCOPE_DIGEST, AUTHOR)).toBe(current.objectDigest);
+    expect(store.readSwmAuthorInventoryRowV1(SCOPE_DIGEST, AUTHOR, row(3).kaUal)).toBeNull();
+
+    expect(paged.commitMutation(plan, planned)).toBe('committed');
+    expect(store.readSwmAuthorInventoryHeadDigestV1(SCOPE_DIGEST, AUTHOR)).toBe(planned.objectDigest);
+    expect(store.readSwmAuthorInventoryRowV1(SCOPE_DIGEST, AUTHOR, row(3).kaUal)).toEqual(row(3));
+  });
+
+  it('activates staged pages only under a head chained to the flat head they replace', async () => {
+    const { home, store } = await createInventory();
+    const rows = Array.from({ length: 10 }, (_, n) => row(n));
+    const flat = await mergeRfc64SwmAuthorInventoryRowsV1(store, { scope: SCOPE, rows, issuedAt: ISSUED_AT, signer: { issuer: AUTHOR, signDigest: signer() } });
+    const paged = store.pagedInventory!;
+    const staged = await paged.stageConversion(SCOPE);
+    if (staged === null) throw new Error('expected a staged conversion');
+    expect(staged).toMatchObject({ rows: 10, root: { count: 10 }, previous: { objectDigest: flat.snapshot.head.objectDigest } });
+    const sign = (previous: Parameters<typeof signPagedInventoryHead>[0]['previous']) => signPagedInventoryHead({
+      namespace: staged.namespace, scope: SCOPE, issuer: AUTHOR, root: staged.root, issuedAt: ISSUED_AT, previous,
+      signer: { issuer: AUTHOR, signDigest: signer() },
+    });
+    for (const previous of [null, { version: staged.previous.version, objectDigest: `0x${'ab'.repeat(32)}` as const }]) {
+      const head = await sign(previous);
+      expect(thrown(() => paged.activateConversion(staged, head))).toMatchObject({ code: 'swm-inventory-input' });
+    }
+    // Still converting: the flat inventory rules, unchanged.
+    expect(paged.state(SCOPE_DIGEST, AUTHOR)).toBe('converting');
+    expect(store.readSwmAuthorInventorySnapshotV1(SCOPE_DIGEST, AUTHOR)?.head.objectDigest).toBe(flat.snapshot.head.objectDigest);
+
+    const activation = await sign({ version: staged.previous.version, objectDigest: staged.previous.objectDigest });
+    paged.activateConversion(staged, activation);
+    expect(paged.state(SCOPE_DIGEST, AUTHOR)).toBe('active');
+    expect(store.readSwmAuthorInventoryHeadDigestV1(SCOPE_DIGEST, AUTHOR)).toBe(activation.objectDigest);
+    for (const n of [0, 9]) expect(store.readSwmAuthorInventoryRowV1(SCOPE_DIGEST, AUTHOR, row(n).kaUal)).toEqual(row(n));
+    store.close();
+    expectOnePagedAuthority(home);
   });
 });
 

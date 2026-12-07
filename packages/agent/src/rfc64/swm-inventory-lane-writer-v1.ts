@@ -15,6 +15,7 @@ import {
   type MaintainRfc64SwmAuthorInventoryInputV1,
   type RemoveRfc64SwmAuthorInventoryInputV1,
 } from './swm-author-inventory-producer-v1.js';
+import { maintainPagedSwmAuthorInventoryV1, removePagedSwmAuthorInventoryV1 } from './swm-author-inventory-paged-producer-v1.js';
 
 /** The authoring lane facts that pick a writer. */
 export interface SwmInventoryLaneV1 {
@@ -68,14 +69,14 @@ export async function maintainLaneSwmInventoryV1(
   input: MaintainRfc64SwmAuthorInventoryInputV1,
 ): Promise<SwmInventoryWriteResultV1<'applied' | 'existing'> & { headObjectDigest: Digest32V1 }> {
   const paged = pagedWriter(store, lane);
-  if (paged && pagedState(paged, input.scope) !== 'none') return paged.maintain(input);
+  if (paged && pagedState(paged, input.scope) !== 'none') return maintainPagedSwmAuthorInventoryV1(paged, input);
   try {
     const result = await maintainRfc64SwmAuthorInventoryV1(store, paged
       ? { ...input, pageAboveBytes: resolvePagedInventoryFromBytesV1(process.env.DKG_RFC64_PAGED_INVENTORY_FROM_BYTES) }
       : input);
     return { status: result.status, attempts: result.attempts, headObjectDigest: result.snapshot.head.objectDigest as Digest32V1 };
   } catch (cause) {
-    if (paged && routesToPages(cause)) return paged.maintain(input);
+    if (paged && routesToPages(cause)) return maintainPagedSwmAuthorInventoryV1(paged, input);
     throw cause;
   }
 }
@@ -87,12 +88,12 @@ export async function removeLaneSwmInventoryV1(
   input: RemoveRfc64SwmAuthorInventoryInputV1,
 ): Promise<SwmInventoryWriteResultV1<'applied' | 'absent'>> {
   const paged = pagedWriter(store, lane);
-  if (paged && pagedState(paged, input.scope) !== 'none') return paged.remove(input);
+  if (paged && pagedState(paged, input.scope) !== 'none') return removePagedSwmAuthorInventoryV1(paged, input);
   try {
     const result = await removeRfc64SwmAuthorInventoryRowV1(store, input);
     return { status: result.status, attempts: result.attempts, headObjectDigest: (result.snapshot?.head.objectDigest as Digest32V1 | undefined) ?? null };
   } catch (cause) {
-    if (paged && routesToPages(cause)) return paged.remove(input);
+    if (paged && routesToPages(cause)) return removePagedSwmAuthorInventoryV1(paged, input);
     throw cause;
   }
 }
