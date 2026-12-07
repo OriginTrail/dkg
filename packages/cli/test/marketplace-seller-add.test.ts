@@ -133,6 +133,10 @@ describe('adding a service', () => {
     expect(await api('POST', '/api/marketplace/seller/offerings', { setup: SETUP, fromEpoch: epoch })).toMatchObject({ status: 400, body: { error: expect.stringMatching(/after the running one/) } });
     expect(await api('POST', '/api/marketplace/seller/offerings', { setup: { kind: 'graph-operation', config: {} }, fromEpoch: epoch + 1 })).toMatchObject({ status: 400 });
     expect(await api('POST', '/api/marketplace/seller/offerings', { setup: { ...SETUP, config: { ...SETUP.config, pricePerUnit: '0' } }, fromEpoch: epoch + 1 })).toMatchObject({ status: 400, body: { error: expect.stringMatching(/pricePerUnit/) } });
+    // A provenance an offer cannot carry, with a key pasted: refused before anything is kept.
+    expect(await api('POST', '/api/marketplace/seller/offerings', { setup: { ...SETUP, config: { ...SETUP.config, provenance: 'upstream-clamed' }, backendKey: KEY }, fromEpoch: epoch + 1 }))
+      .toMatchObject({ status: 400, body: { code: 'InvalidRequest', error: expect.stringMatching(/provenance must be weights-pinned or upstream-claimed/) } });
+    await expect(stat(join(home, 'marketplace', 'backend-keys', `${A}.key`))).rejects.toMatchObject({ code: 'ENOENT' });
     config = { nodeRole: 'edge', marketplace: { enabled: false } } as unknown as DkgConfig;
     expect(await api('POST', '/api/marketplace/seller/offerings', { setup: SETUP, fromEpoch: epoch + 1 })).toMatchObject({ status: 409, body: { code: 'NotCoreNode' } });
     config = { nodeRole: 'core', marketplace: { enabled: false } } as unknown as DkgConfig;

@@ -75,6 +75,14 @@ describe('the setups', () => {
     }
   });
 
+  it('refuse a provenance an offer cannot carry, as the settings check does, and take both it can', () => {
+    expect(() => parseServiceSetup(setup({ provenance: 'upstream-clamed' as never }))).toThrow(/^setup\.config\.provenance must be weights-pinned or upstream-claimed$/);
+    expect(parseServiceSetup(setup({ provenance: 'upstream-claimed' })).config.provenance).toBe('upstream-claimed');
+    const block = (provenance: unknown): MarketplaceConfig => ({ seller: { enabled: true, services: [{ ...serviceEntryOf(setup(), 9), provenance } as never] } });
+    expect(() => resolveSellerConfig(block('upstream-clamed'))).toThrow('marketplace.seller.services[0].provenance must be weights-pinned or upstream-claimed');
+    for (const provenance of ['weights-pinned', 'upstream-claimed']) expect(resolveSellerConfig(block(provenance))!.services[0]!.provenance).toBe(provenance);
+  });
+
   it("take a test call's question, and an epoch after the running one to list from", () => {
     expect(parseTestCall({ setup: setup() })).toEqual({ setup: setup(), prompt: TEST_CALL_PROMPT });
     expect(parseTestCall({ setup: setup(), inputs: 'What is a knowledge graph?' }).prompt).toBe('What is a knowledge graph?');
@@ -216,15 +224,16 @@ describe('a service listed from an epoch on', () => {
       seller: {
         enabled: true,
         services: [
-          { model: MODEL, pricePerUnit: '10', listFromEpoch: epoch + 1, backend: { kind: 'openai', baseUrl: 'https://gpu-1.example/v1', model: 'm' } },
-          { model: `${MODEL}:now`, pricePerUnit: '10', backend: { kind: 'openai', baseUrl: 'https://gpu-1.example/v1', model: 'm' } },
+          { model: MODEL, pricePerUnit: '10', listFromEpoch: epoch + 1, provenance: 'upstream-claimed', backend: { kind: 'openai', baseUrl: 'https://gpu-1.example/v1', model: 'm' } },
+          { model: `${MODEL}:now`, pricePerUnit: '10', provenance: 'weights-pinned', backend: { kind: 'openai', baseUrl: 'https://gpu-1.example/v1', model: 'm' } },
         ],
       },
     })!;
-    const seller = new Seller({
+    const sellerOf = () => new Seller({
       chain, dir, signer: SELLER.address, peerId: 'seller-peer', stopServingSeconds: 180, tickSeconds: 300, offers: assets,
       services: resolved.services.map((s) => ({ ...s, connector: connectorOf(s.backend) })),
     });
+    const seller = sellerOf();
     await seller.load();
     await seller.tick();
     await seller.offers!.run();
@@ -234,5 +243,9 @@ describe('a service listed from an epoch on', () => {
     await seller.tick();
     await seller.offers!.run();
     expect(published).toEqual([`offer-${serviceIdOf(`${MODEL}:now`)}`, `offer-${serviceIdOf(MODEL)}`]);
+    // Its offer and the other, one of each provenance, are read back as the seller loads them again.
+    const again = sellerOf();
+    await again.load();
+    for (const model of [MODEL, `${MODEL}:now`]) expect(again.offers!.listingOf(serviceIdOf(model), epoch + 1)).toMatchObject({ listed: true });
   });
 });

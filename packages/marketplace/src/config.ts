@@ -308,6 +308,10 @@ export function resolveSellerConfig(config: MarketplaceConfig | undefined): Reso
       throw new Error(`${at}.backend.apiKeyFile must name a file, and the backend's key comes from it or from apiKeyEnv, not both`);
     }
     if (s.tools !== undefined && typeof s.tools !== 'boolean') throw new Error(`${at}.tools must be true or false`);
+    // An offer carries one of these two alone: buyers discard any other, and the seller could not load it back.
+    if (s.provenance !== undefined && s.provenance !== 'weights-pinned' && s.provenance !== 'upstream-claimed') {
+      throw new Error(`${at}.provenance must be weights-pinned or upstream-claimed`);
+    }
     if (s.listFromEpoch !== undefined && (!Number.isSafeInteger(s.listFromEpoch) || s.listFromEpoch < 1)) throw new Error(`${at}.listFromEpoch must be an epoch`);
     if (b.maxTokensField !== undefined && !MAX_TOKENS_FIELDS.includes(b.maxTokensField)) {
       throw new Error(`${at}.backend.maxTokensField must be max_tokens or max_completion_tokens`);

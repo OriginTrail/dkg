@@ -84,6 +84,9 @@ export function parseServiceSetup(raw: unknown): ServiceSetup {
   if (typeof c.pricePerUnit !== 'string') throw new PlanError('setup.config.pricePerUnit must be a decimal string of wei per token');
   if (b.kind !== 'openai' && b.kind !== 'llamacpp') throw new PlanError('setup.config.backend.kind must be openai or llamacpp');
   if (typeof b.baseUrl !== 'string' || typeof b.model !== 'string') throw new PlanError('setup.config.backend must name its base URL and its model');
+  if (c.provenance !== undefined && c.provenance !== 'weights-pinned' && c.provenance !== 'upstream-claimed') {
+    throw new PlanError('setup.config.provenance must be weights-pinned or upstream-claimed');
+  }
   // A key no header can carry is refused, and never quoted: an error sending it would quote it.
   if (raw.backendKey !== undefined && (typeof raw.backendKey !== 'string' || !isSendableKey(raw.backendKey.trim()) || raw.backendKey.length > MAX_KEY_CHARS)) {
     throw new PlanError("setup.backendKey must be the backend's key, in visible ASCII as a header carries it");
