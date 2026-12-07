@@ -2,7 +2,8 @@
 /**
  * What the node's agents read, against MockChainAdapter's marketplace with offers a stub reads in place of the
  * Marketplace Context Graph: what they may do (buy within the cap, call through the node with the key the operator
- * named) and the subscriptions' budgets; and the services on offer with what the plan and the subscriptions hold.
+ * named, a renewing key's spending that of the running epoch) and the subscriptions' budgets; and the services on
+ * offer with what the plan and the subscriptions hold.
  */
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -23,6 +24,7 @@ import {
   parsePlan,
   serviceIdOf,
   type AgentSettings,
+  type KeptReceipt,
   type ServiceOffer,
 } from '../src/index.js';
 
@@ -52,6 +54,17 @@ const offer = (serviceId: string, pricePerUnit: bigint): ServiceOffer => {
     validUntilEpoch: epoch + 12, withdrawn: false, signedAt: 1,
   };
   return { ...unsigned, signature: seller.signingKey.sign(hashServiceOffer(domain, unsigned)).serialized };
+};
+
+/** A call of `epoch` charged to `keyId`, accepted with a receipt worth `value`, as the gateway records it. */
+const accepted = (keyId: string, value: bigint, epoch: number, nonce: number): KeptReceipt => {
+  const subscriptionId = `0x${'0a'.repeat(32)}`;
+  return {
+    callId: `0x${String(nonce).padStart(64, '0')}`, epoch, subscriptionId, budgetIndex: 0, seller: String(SELLER), keyId,
+    request: { subscriptionId, serviceId: A, seller: String(SELLER), nonce: String(nonce), pricePerUnit: '1', maxUnits: '100', maxValueWei: '100', issuedAt: 1, expiry: 2 },
+    signature: '0x', receipt: { requestDigest: subscriptionId, resultCommitment: subscriptionId, units: String(value), valueWei: String(value), completedAt: 2 },
+    receiptSignature: '0x', state: 'held',
+  };
 };
 
 beforeEach(async () => {
@@ -99,6 +112,17 @@ describe('what agents may do', () => {
     expect(status.subscriptions.map((s) => s.epoch)).toEqual([epoch, epoch + 1]);
     expect(status.subscriptions[0]!.budgets).toEqual([expect.objectContaining({ serviceId: A, model: MODEL_A, value: String(5n * TRAC), used: '0', left: String(5n * TRAC) })]);
     expect(status.subscriptions[1]!.budgets).toEqual([expect.objectContaining({ serviceId: B, model: MODEL_B, value: String(2n * TRAC) })]);
+  });
+
+  it("shows a call key whose budget renews with the plan as the gateway counts it: what the running epoch's calls cost and what it has left", async () => {
+    const { key } = await gateway.keys.make({ label: 'agent calls', budget: 100n, services: null, rps: 5, expiresAt: null, renewsWithPlan: true }, 1);
+    // 70 spent in the epoch before, 10 in this one.
+    await gateway.keys.ledger.recordAccepted(accepted(key.keyId, 70n, epoch - 1, 0), 2);
+    await gateway.keys.ledger.recordAccepted(accepted(key.keyId, 10n, epoch, 1), 3);
+    expect((await agentStatusView(buyer, gateway, { ...ON, callKey: key.keyId })).calls).toMatchObject({
+      enabled: true, keyId: key.keyId, budget: '100', spent: '10', reserved: '0', left: '90',
+    });
+    expect(await gateway.keys.reserve(key.keyId, 90n, epoch)).toBe(true);
   });
 
   it('says what the operator must change while buying or calls are off', async () => {
