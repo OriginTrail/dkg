@@ -10,7 +10,7 @@ import {
 import type { Messenger, ReliableSendResult, SendReliableOpts } from '../p2p/messenger.js';
 import { FANOUT_RESPONSE_REJECTED, FANOUT_RESPONSE_RETRYABLE } from './substrate-fanout.js';
 
-const MAX_SHARES = 16;
+const MAX_SHARES = 50;
 const COALESCE_MS = 5;
 const LENGTH_BYTES = 4;
 const APPLIED = 0;

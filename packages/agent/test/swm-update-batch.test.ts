@@ -3,6 +3,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   createOperationContext,
+  decodeReliableEnvelope,
   decryptSwmSenderKeyMessage,
   DKGNode,
   encodeSwmSenderKeyMessage,
@@ -96,6 +97,21 @@ describe('batched SWM updates over reliable libp2p requests', () => {
     };
     return { a, b, sender, batcher, calls, apply, share, contains };
   }
+
+  it('sends 50 sealed KAs in one request and delivers the 51st separately', async () => {
+    const f = await pair();
+    const assets = Array.from({ length: 51 }, (_, index) => `batch-limit-${index}`);
+    const envelopes = await Promise.all(assets.map((value, index) => f.share(value, BigInt(index + 1))));
+    const results = await Promise.all(envelopes.map(envelope => f.batcher.send(f.b.peerId, route, envelope, { timeoutMs: 5000 })));
+    expect(results.map(result => classifySendResult(f.b.peerId, result).outcome)).toEqual(assets.map(() => 'delivered'));
+    const calls = f.calls.mock.calls;
+    const batches = calls.filter(([, protocol]) => protocol === PROTOCOL_SWM_UPDATE_BATCH);
+    expect(batches).toHaveLength(1);
+    expect(decodeReliableEnvelope(batches[0]![2]).payload[0]).toBe(50);
+    expect(calls.filter(([, protocol]) => protocol === PROTOCOL_SWM_UPDATE)).toHaveLength(1);
+    expect(calls).toHaveLength(2);
+    expect(await Promise.all(assets.map(f.contains))).toEqual(assets.map(() => true));
+  }, 15_000);
 
   it('applies sealed KAs independently, rejects a share bound to a different sender and retries only the temporarily blocked KA', async () => {
     const f = await pair();
@@ -206,9 +222,10 @@ describe('batched SWM updates over reliable libp2p requests', () => {
   }, 15_000);
 });
 
-it('rejects a truncated batch before dispatching any entries', async () => {
+it('rejects truncated or over-limit batches before dispatching any entries', async () => {
   const apply = vi.fn(async () => bytes());
   await expect(handleSwmUpdateBatch(bytes(2, 0, 0, 0, 1, 42, 0, 0, 0, 2, 43), apply)).rejects.toThrow('entry length');
+  await expect(handleSwmUpdateBatch(bytes(51), apply)).rejects.toThrow('Invalid SWM batch size or count');
   expect(apply).not.toHaveBeenCalled();
 });
 
