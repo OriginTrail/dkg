@@ -167,5 +167,19 @@
       "packages/agent/test/query-refused-aggregate.test.ts",
       "packages/cli/test/bounded-query.test.ts"
     ]
+  },
+  {
+    "name": "Context graph publisher lists",
+    "page": "docs/how-dkg-works/context-graphs.md",
+    "availability": "source only",
+    "baseline": "",
+    "owner": "DKG maintainers",
+    "reviewedOn": "2026-12-07",
+    "validation": "Unit and route tests; Hardhat proof on ContextGraphs 10.1.0 covers the default and named lists, list changes and the owning wallet; needs the 10.1.0 Hub upgrade on each chain",
+    "sources": [
+      "packages/agent/src/dkg-agent-publisher-list.ts",
+      "packages/cli/src/daemon/routes/context-graph-publishers.ts",
+      "packages/agent/test/context-graph-publisher-list.e2e.test.ts"
+    ]
   }
 ]
