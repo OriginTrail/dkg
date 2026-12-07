@@ -16,7 +16,7 @@ import type {
   PagedSwmInventoryUpsertResultV1, SwmAuthorInventoryErrorFactoryV1, SwmAuthorInventoryMutationV1,
 } from './swm-author-inventory-contracts.js';
 import { PagedInventoryIndex, PagedInventoryIntegrityError, parsePagedInventoryRoot, type PagedInventoryRoot } from './paged-inventory.js';
-import { pagedInventoryNamespace, signPagedInventoryHead, verifyPagedInventoryHead, type SignedPagedInventoryHead } from './paged-inventory-head.js';
+import { decodeStoredPagedInventoryHead, pagedInventoryNamespace, signPagedInventoryHead, type SignedPagedInventoryHead } from './paged-inventory-head.js';
 
 type Root = PagedInventoryRoot | null;
 
@@ -64,13 +64,6 @@ function sameRow(a: SwmAuthorInventoryRowV1, b: SwmAuthorInventoryRowV1): boolea
 }
 function sameRoot(a: Root, b: Root): boolean {
   return a === null ? b === null : b !== null && a.id === b.id && a.digest === b.digest && a.count === b.count;
-}
-/** A stored head, decoded and verified for its row's namespace and, when given, its issuer. Throws when it fails. */
-function decodeStoredHead(raw: unknown, namespace: Digest32V1, issuer?: EvmAddressV1): SignedPagedInventoryHead {
-  if (typeof raw !== 'string' || raw.length > 8192) throw new Error('invalid stored head');
-  const head: SignedPagedInventoryHead = JSON.parse(raw);
-  verifyPagedInventoryHead(head, namespace, issuer ?? head.payload.scope.authorAddress);
-  return head;
 }
 /** A conversion checkpoint's root: JSON `null` or a page reference. */
 function parseRoot(text: unknown): Root {
@@ -146,7 +139,7 @@ export class PagedInventoryAuthority implements PagedSwmInventoryCapabilityV1 {
     if (store.raw === raw && store.head?.issuer === issuer) return store.head;
     let head: SignedPagedInventoryHead;
     try {
-      head = decodeStoredHead(raw, namespace, issuer);
+      head = decodeStoredPagedInventoryHead(raw, { namespace, issuer });
     } catch (cause) {
       throw this.corrupt('stored head failed verification', cause);
     }
@@ -155,11 +148,11 @@ export class PagedInventoryAuthority implements PagedSwmInventoryCapabilityV1 {
     return head;
   }
 
-  /** The stored head's digest without verifying it: only to decide an unknown COMMIT outcome. */
-  private storedHeadDigest(namespace: Digest32V1): string | null {
+  /** The stored head's digest, to decide an unknown COMMIT outcome: null when there is none or it fails its checks. */
+  private storedHeadDigest(namespace: Digest32V1): Digest32V1 | null {
     const value = this.sql('SELECT head_json FROM rfc64_swm_paged_heads WHERE namespace=?').get(namespace);
     try {
-      return value ? String(JSON.parse(String(value.head_json)).objectDigest) : null;
+      return value ? decodeStoredPagedInventoryHead(value.head_json, { namespace }).objectDigest : null;
     } catch {
       return null;
     }
@@ -177,7 +170,7 @@ export class PagedInventoryAuthority implements PagedSwmInventoryCapabilityV1 {
 
   /** Inside the caller's read transaction. */
   activeDigest(namespace: Digest32V1, author: EvmAddressV1): Digest32V1 | null {
-    return (this.head(namespace, author)?.objectDigest as Digest32V1 | undefined) ?? null;
+    return this.head(namespace, author)?.objectDigest ?? null;
   }
 
   /** Inside the caller's read transaction: undefined when the scope has no paged head. */
@@ -206,7 +199,7 @@ export class PagedInventoryAuthority implements PagedSwmInventoryCapabilityV1 {
     let damaged = 0;
     for (const record of this.sql('SELECT namespace,head_json FROM rfc64_swm_paged_heads').all()) {
       try {
-        heads.push(decodeStoredHead(record.head_json, record.namespace as Digest32V1));
+        heads.push(decodeStoredPagedInventoryHead(record.head_json, { namespace: String(record.namespace) }));
       } catch {
         damaged += 1;
       }
@@ -273,7 +266,7 @@ export class PagedInventoryAuthority implements PagedSwmInventoryCapabilityV1 {
       }
       const plan = this.host.read(() => this.plan(namespace, issuer, head, request, mutation));
       if (plan === 'moved') continue;
-      const current = (head?.objectDigest as Digest32V1 | undefined) ?? null;
+      const current = head?.objectDigest ?? null;
       if (plan.status !== 'applied') return { status: plan.status, attempts: attempt, headObjectDigest: current };
       if ((plan.after?.count ?? 0) > MAX_PAGED_SWM_INVENTORY_ROWS_V1) {
         throw new SwmAuthorInventoryCodecErrorV1('swm-inventory-too-large',
@@ -281,12 +274,12 @@ export class PagedInventoryAuthority implements PagedSwmInventoryCapabilityV1 {
       }
       const signed = await signPagedInventoryHead({
         namespace, scope: request.scope, issuer, root: plan.after, signer: request.signer,
-        issuedAt: latestTime(request.issuedAt, head?.payload.issuedAt as TimestampMsV1 | undefined,
+        issuedAt: latestTime(request.issuedAt, head?.payload.issuedAt,
           request.kind === 'upsert' ? request.row.sharedAt : undefined),
         previous: head && { version: head.payload.version, objectDigest: head.objectDigest },
       });
       if (this.commit(namespace, issuer, head, mutation, plan.after, signed) === 'committed') {
-        return { status: 'applied', attempts: attempt, headObjectDigest: signed.objectDigest as Digest32V1 };
+        return { status: 'applied', attempts: attempt, headObjectDigest: signed.objectDigest };
       }
     }
     throw inventoryPersistenceFailure(new Rfc64SwmAuthorInventoryProducerErrorV1('swm-inventory-producer-conflict',

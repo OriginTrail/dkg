@@ -6,7 +6,7 @@ import {
   snapshotSwmAuthorInventoryRowV1,
   type SwmAuthorInventoryRowV1,
 } from '@origintrail-official/dkg-core';
-import { PagedInventoryIndex, verifyPagedCatalogRows, verifyPagedInventoryProof, type PagedInventoryRoot } from '../src/rfc64/inventory-v1/paged-inventory.js';
+import { PagedInventoryIndex, parsePagedInventoryRoot, verifyPagedCatalogRows, type PagedInventoryRoot } from '../src/rfc64/inventory-v1/paged-inventory.js';
 import { PAGED_INVENTORY_OBJECT_SQL } from '../src/rfc64/inventory-v1/paged-inventory-sql.js';
 import type { SwmAuthorInventoryMutationV1 } from '../src/rfc64/inventory-v1/swm-author-inventory-contracts.js';
 
@@ -111,27 +111,45 @@ describe('private incremental SWM inventory', () => {
       expect(f.index.metrics.pagesRead).toBe(0);
     } finally { f.db.close(); }
   });
-  it('authenticates only the named leaf, proves missing keys and rejects altered paths', () => {
+  it('parses a page reference with the same rules as the pages that hold it', () => {
+    const f = fixture();
+    try {
+      for (const id of [1, 2, 3]) f.change({kind:'upsert',row:row(id)});
+      const root = f.root!;
+      const parsed = parsePagedInventoryRoot(JSON.parse(JSON.stringify(root)));
+      expect(parsed).toEqual(root);
+      expect(Object.isFrozen(parsed)).toBe(true);
+      const leaf = { id: 'a'.repeat(64), digest: root.digest, count: 1 };
+      expect(parsePagedInventoryRoot(leaf)).toEqual(leaf);
+      for (const value of [
+        null, [], 'root', [root.id, root.digest, root.count], { ...root, extra: 1 }, { id: root.id, digest: root.digest },
+        // Only a full 64-nibble id names one row; any shorter id is a branch of at least two.
+        { id: 'a', digest: root.digest, count: 1 }, { ...leaf, count: 2 },
+        { ...root, digest: root.digest.toUpperCase() }, { ...root, count: 2.5 }, { ...root, id: 'g' },
+      ]) expect(() => parsePagedInventoryRoot(value), JSON.stringify(value)).toThrow(/page reference/);
+    } finally { f.db.close(); }
+  });
+  it('reads only the named leaf, answers missing keys and rejects altered or foreign paths', () => {
     const f = fixture();
     try {
       const rows = Array.from({length:75},(_,i)=>row(i));
       for (const r of rows) f.change({kind:'upsert',row:r});
       const target = rows[21]!;
-      const proof = f.index.prove(f.root,target.kaUal);
-      expect(verifyPagedInventoryProof(namespace,f.root,target.kaUal,proof)).toEqual(target);
-      expect(proof.pages.join('')).not.toContain(rows[22]!.assertionCoordinate + '"');
-      expect(verifyPagedInventoryProof(namespace,f.root,row(991).kaUal,f.index.prove(f.root,row(991).kaUal))).toBeNull();
-      expect(()=>verifyPagedInventoryProof('other',f.root,target.kaUal,proof)).toThrow();
-      expect(()=>verifyPagedInventoryProof(namespace,f.root,rows[20]!.kaUal,proof)).toThrow();
-      expect(()=>verifyPagedInventoryProof(namespace,f.root,target.kaUal,{pages:proof.pages.slice(0,-1)})).toThrow();
-      expect(()=>verifyPagedInventoryProof(namespace,f.root,target.kaUal,{pages:[...proof.pages,'[]']})).toThrow();
-      expect(()=>verifyPagedInventoryProof(namespace,f.root,target.kaUal,{pages:proof.pages.map(p=>p+' ')})).toThrow();
-      f.db.prepare('UPDATE rfc64_swm_paged_nodes SET body=? WHERE namespace=? AND id=?')
-        .run(Buffer.from('[]'), namespace, f.root!.id);
-      expect(()=>f.index.get(f.root,target.kaUal)).toThrow(/commitment/);
+      f.index.resetMetrics();
+      expect(f.index.get(f.root,target.kaUal)).toEqual(target);
+      expect(f.index.metrics.rowsRead).toBe(1);
+      expect(f.index.get(f.root,row(991).kaUal)).toBeNull();
+      // Another namespace holds none of these pages.
+      expect(()=>new PagedInventoryIndex(f.db,'other').get(f.root,target.kaUal)).toThrow(/missing/);
+      const root = f.db.prepare('SELECT body FROM rfc64_swm_paged_nodes WHERE namespace=? AND id=?').get(namespace, f.root!.id)?.body as Uint8Array;
+      const alter = f.db.prepare('UPDATE rfc64_swm_paged_nodes SET body=? WHERE namespace=? AND id=?');
+      for (const body of [Buffer.concat([root, Buffer.from(' ')]), Buffer.from('[]')]) {
+        alter.run(body, namespace, f.root!.id);
+        expect(()=>f.index.get(f.root,target.kaUal)).toThrow(/commitment/);
+      }
     } finally { f.db.close(); }
   });
-  it('compresses a naturally skewed key prefix and verifies absence without disclosing the neighboring leaf', () => {
+  it('compresses a naturally skewed key prefix and answers absence outside it without reading a page', () => {
     const f = fixture();
     try {
       // Real canonical identities with a shared three-nibble SHA prefix.
@@ -144,9 +162,9 @@ describe('private incremental SWM inventory', () => {
       for (const item of selected) f.change({kind:'upsert',row:item});
       expect(f.root!.id).toMatch(/^abc/);
       expect(f.root).toEqual(reference(selected));
-      const absentOutside = f.index.prove(f.root, row(0).kaUal);
-      expect(absentOutside.pages).toHaveLength(0);
-      expect(verifyPagedInventoryProof(namespace, f.root, row(0).kaUal, absentOutside)).toBeNull();
+      f.index.resetMetrics();
+      expect(f.index.get(f.root, row(0).kaUal)).toBeNull();
+      expect(f.index.metrics.pagesRead).toBe(0);
       for (const item of selected) {
         f.index.resetMetrics();
         expect(f.index.get(f.root, item.kaUal)).toEqual(item);
@@ -163,7 +181,7 @@ describe('private incremental SWM inventory', () => {
       const alter = f.db.prepare('UPDATE rfc64_swm_paged_nodes SET share_operation_id=CAST(? AS TEXT) WHERE id=?');
       for (const raw of [Buffer.from(item.shareOperationId + '\0suffix'),Buffer.from([0xff]),Buffer.alloc(257,97)]) {
         alter.run(raw,f.root!.id);
-        expect(()=>f.index.prove(f.root,item.kaUal)).toThrow(/identity/);
+        expect(()=>f.index.get(f.root,item.kaUal)).toThrow(/identity/);
       }
     } finally { f.db.close(); }
   });

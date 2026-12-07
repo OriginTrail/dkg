@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync, StatementSync } from 'node:sqlite';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
@@ -9,9 +10,11 @@ import { ethers } from 'ethers';
 import { paddedInventoryRows } from '../../../scripts/testing/swm-inventory-capacity.js';
 import {
   MAX_SWM_AUTHOR_INVENTORY_ROWS_BYTES_V1,
+  MAX_SWM_AUTHOR_INVENTORY_ROWS_V1,
   assertLocalSwmInventoryBinding,
   canonicalizeSwmAuthorInventoryRowsBytesV1,
   computeSwmAuthorInventoryScopeDigestV1,
+  type Digest32V1,
   type EvmAddressV1,
   type SwmAuthorInventoryRowV1,
   type SwmAuthorInventoryScopeV1,
@@ -20,6 +23,7 @@ import {
 
 import { openInventoryV1, type Rfc64InventoryV1Foundation } from '../src/rfc64/inventory-v1/index.js';
 import { PagedInventoryIndex } from '../src/rfc64/inventory-v1/paged-inventory.js';
+import { resolveRfc64InventoryDatabasePathV1 } from '../src/rfc64/persistence-layout-v1.js';
 import { mergeRfc64SwmAuthorInventoryRowsV1 } from '../src/rfc64/swm-author-inventory-producer-v1.js';
 import { maintainLaneSwmInventoryV1 } from '../src/rfc64/swm-inventory-lane-writer-v1.js';
 
@@ -40,6 +44,8 @@ const SHARES = positive(process.env.DKG_TEST_PAGED_SHARES, 25);
 const MAX_STALL_MS = positive(process.env.DKG_TEST_PAGED_MAX_STALL_MS, 2_000);
 /** A share rewrites its leaf and the pages on its path, never the inventory. */
 const MAX_PAGES_PER_SHARE = 66;
+/** A smaller paged inventory, to compare what one share reads at two sizes. */
+const SMALL_ROWS = 64;
 
 const wallet = new ethers.Wallet(`0x${'31'.repeat(32)}`);
 const AUTHOR = wallet.address.toLowerCase() as EvmAddressV1;
@@ -69,7 +75,7 @@ afterEach(() => {
 
 describe('share cost on a large registered private inventory', () => {
   it('crosses the 8 MiB flat limit with one conversion and no long stall', async () => {
-    const store = await createInventory();
+    const { store } = await createInventory();
     const rows = paddedInventoryRows(row(0), MAX_SWM_AUTHOR_INVENTORY_ROWS_BYTES_V1 - 1, 10_000);
     const seeded = await mergeRfc64SwmAuthorInventoryRowsV1(store, mergeInput(rows));
     expect(canonicalizeSwmAuthorInventoryRowsBytesV1(seeded.snapshot.rows).byteLength).toBe(MAX_SWM_AUTHOR_INVENTORY_ROWS_BYTES_V1 - 1);
@@ -97,8 +103,8 @@ describe('share cost on a large registered private inventory', () => {
     }
   }, 300_000);
 
-  it(`keeps each share's writes on its own path with ${ROWS} rows`, async () => {
-    const store = await createInventory();
+  it(`keeps each share's reads and writes on its own path with ${ROWS} rows`, async () => {
+    const { store, home } = await createInventory();
     await mergeRfc64SwmAuthorInventoryRowsV1(store, mergeInput(Array.from({ length: ROWS }, (_, n) => row(n))));
     const bound = stallBound(store);
     // Any further share moves this inventory to pages.
@@ -109,11 +115,15 @@ describe('share cost on a large registered private inventory', () => {
     expect(conversion.maxGapMs).toBeLessThan(bound);
 
     const pages = pagesPerApply();
+    const reads = sqlReads();
     const latencies: number[] = [];
+    const readRows: number[] = [];
     const shares = await measured(async () => {
       for (let n = 1; n <= SHARES; n += 1) {
         const started = performance.now();
+        reads.reset();
         expect((await maintainLaneSwmInventoryV1(store, PRIVATE_LANE, upsert(row(ROWS + n)))).status).toBe('applied');
+        readRows.push(reads.rows());
         latencies.push(performance.now() - started);
         await nextTask();
       }
@@ -121,12 +131,50 @@ describe('share cost on a large registered private inventory', () => {
     latencies.sort((a, b) => a - b);
     report(`${SHARES} shares at ${ROWS} rows`, shares,
       `p50 ${latencies[Math.floor(latencies.length / 2)]!.toFixed(1)} ms, max ${latencies.at(-1)!.toFixed(1)} ms,`
-      + ` pages per share max ${Math.max(...pages())}`);
+      + ` pages per share max ${Math.max(...pages())}, rows read per share max ${Math.max(...readRows)}`);
     expect(pages()).toHaveLength(SHARES);
     // A sixteen-way trie: the path grows with the logarithm of the row count.
     expect(Math.max(...pages())).toBeLessThanOrEqual(Math.min(MAX_PAGES_PER_SHARE, Math.ceil(Math.log(ROWS) / Math.log(16)) + 5));
+    // Reads too, planning and commit together, through whatever path a share takes.
+    expect(Math.max(...readRows)).toBeLessThanOrEqual(readBound(ROWS + SHARES));
     expect(shares.maxGapMs).toBeLessThan(bound);
+
+    // A smaller inventory reads about as much per share: the path sets the cost, not the inventory.
+    const small = (await createInventory()).store;
+    await mergeRfc64SwmAuthorInventoryRowsV1(small, mergeInput(Array.from({ length: SMALL_ROWS }, (_, n) => row(n))));
+    await maintainLaneSwmInventoryV1(small, PRIVATE_LANE, upsert(row(SMALL_ROWS)));
+    const smallReads: number[] = [];
+    for (let n = 1; n <= 5; n += 1) {
+      reads.reset();
+      await maintainLaneSwmInventoryV1(small, PRIVATE_LANE, upsert(row(SMALL_ROWS + n)));
+      smallReads.push(reads.rows());
+    }
+    report(`5 shares at ${SMALL_ROWS} rows`, { ms: 0, maxGapMs: 0 }, `rows read per share max ${Math.max(...smallReads)}`);
+    expect(Math.max(...smallReads)).toBeLessThanOrEqual(readBound(SMALL_ROWS + 5));
+
+    // The count sees every read: one scan of the large inventory's pages is far past the bound.
+    reads.reset();
+    const database = new DatabaseSync(resolveRfc64InventoryDatabasePathV1(home), { readOnly: true });
+    try {
+      database.prepare('SELECT body FROM rfc64_swm_paged_nodes').all();
+    } finally { database.close(); }
+    expect(reads.rows()).toBeGreaterThan(readBound(ROWS + SHARES));
   }, 120_000 + ROWS * 5);
+
+  it('moves a flat inventory at the 100,000-row limit to pages on its next share', async () => {
+    const { store } = await createInventory();
+    await mergeRfc64SwmAuthorInventoryRowsV1(store, mergeInput(Array.from({ length: MAX_SWM_AUTHOR_INVENTORY_ROWS_V1 }, (_, n) => row(n))));
+    // No flat head can hold one more row. Converting 100,000 rows takes minutes on CI, so the
+    // paged writer is stubbed here; the case above, scaled to 100,000 rows, runs that conversion.
+    const paged = vi.spyOn(store.pagedInventory!, 'maintain').mockResolvedValue({
+      status: 'applied', attempts: 1, headObjectDigest: `0x${'ab'.repeat(32)}` as Digest32V1,
+    });
+    const next = upsert(row(MAX_SWM_AUTHOR_INVENTORY_ROWS_V1));
+    expect(await maintainLaneSwmInventoryV1(store, PRIVATE_LANE, next)).toMatchObject({ status: 'applied' });
+    expect(paged).toHaveBeenCalledOnce();
+    expect(paged.mock.calls[0]![0].row).toEqual(next.row);
+    expect(store.readSwmAuthorInventorySnapshotV1(SCOPE_DIGEST, AUTHOR)!.rows).toHaveLength(MAX_SWM_AUTHOR_INVENTORY_ROWS_V1);
+  }, 300_000);
 });
 
 /**
@@ -171,6 +219,31 @@ function row(n: number): SwmAuthorInventoryRowV1 {
   }) as SwmAuthorInventoryRowV1;
 }
 
+/** Most rows one share may read: the planning path and the commit's re-plan, plus a few head and state rows. */
+function readBound(rows: number): number {
+  return 2 * (Math.ceil(Math.log(rows) / Math.log(16)) + 5) + 8;
+}
+
+/** Rows every SQLite statement hands back while counting, on any connection: whatever path a share reads through. */
+function sqlReads(): { reset(): void; rows(): number } {
+  let rows = 0;
+  const count = <T>(result: T): T => {
+    rows += Array.isArray(result) ? result.length : result === undefined ? 0 : 1;
+    return result;
+  };
+  for (const method of ['get', 'all'] as const) {
+    const original = StatementSync.prototype[method] as (this: StatementSync, ...params: unknown[]) => unknown;
+    vi.spyOn(StatementSync.prototype, method).mockImplementation(function (this: StatementSync, ...params: unknown[]) {
+      return count(original.apply(this, params));
+    } as never);
+  }
+  const iterate = StatementSync.prototype.iterate as (this: StatementSync, ...params: unknown[]) => Iterable<unknown>;
+  vi.spyOn(StatementSync.prototype, 'iterate').mockImplementation(function* (this: StatementSync, ...params: unknown[]) {
+    for (const row of iterate.apply(this, params)) yield count(row);
+  } as never);
+  return { reset: () => { rows = 0; }, rows: () => rows };
+}
+
 function upsert(value: SwmAuthorInventoryRowV1) {
   return { scope: SCOPE, row: value, issuedAt: ISSUED_AT, signer: { issuer: AUTHOR, signDigest: (digest: `0x${string}`) => wallet.signMessage(digest) } };
 }
@@ -179,12 +252,12 @@ function mergeInput(rows: readonly SwmAuthorInventoryRowV1[]) {
   return { scope: SCOPE, rows, issuedAt: ISSUED_AT, signer: { issuer: AUTHOR, signDigest: (digest: `0x${string}`) => wallet.signMessage(digest) } };
 }
 
-async function createInventory(): Promise<Rfc64InventoryV1Foundation> {
+async function createInventory(): Promise<{ store: Rfc64InventoryV1Foundation; home: string }> {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'dkg-paged-scale-')));
   directories.push(home);
   const store = await openInventoryV1(home);
   foundations.push(store);
-  return store;
+  return { store, home };
 }
 
 /** Wall time of `work` and the longest the event loop waited meanwhile. */
