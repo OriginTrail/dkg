@@ -692,7 +692,11 @@ describe('@unit deploy/998b — the activation of the query/inference pool', () 
       const { hre, forwarded } = activationHre({ network, environment });
       const lines = await captured(() => activateQueryInference(hre as never));
       expect(forwarded).to.have.length(0);
-      expect(lines.join('\n')).to.match(new RegExp(`${network}: activationEpoch stays unset.*setActivationEpoch\\(currentEpoch \\+ 1\\)`));
+      const said = lines.join('\n');
+      expect(said).to.match(new RegExp(`${network}: activationEpoch stays unset`));
+      expect(said).to.include('setActivationEpoch accepts the current epoch or a later one, once.');
+      expect(said).to.include('The current epoch opens the marketplace now; current + 1 waits for the next epoch');
+      expect(said).not.to.include('currentEpoch + 1');
     }
   });
 
