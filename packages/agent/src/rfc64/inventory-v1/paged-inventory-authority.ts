@@ -251,21 +251,20 @@ export class PagedInventoryAuthority implements PagedSwmInventoryCapabilityV1 {
       ? { kind: 'upsert', row: request.row } : { kind: 'remove', kaUal };
     let converted = false;
     for (let attempt = 1; attempt <= request.maxCasAttempts; attempt += 1) {
-      const head = this.host.read(() => this.head(namespace, issuer));
-      if (!head && !converted) {
+      const read = this.host.read(() => this.plan(namespace, issuer, request, mutation));
+      if (read === 'flat') {
+        // Still flat after this request converted it: a competing write, which costs an attempt.
+        if (converted) continue;
         // Reading and checking a large flat inventory is the longest step: let other work run first.
         await yieldMainThread();
         // The flat read owns its own transaction; never nest it inside a page transaction.
         const legacy = this.host.legacy(namespace, issuer);
-        if (legacy) {
-          await this.convert(request, namespace, legacy);
-          converted = true;
-          attempt -= 1;
-          continue;
-        }
+        if (legacy) await this.convert(request, namespace, legacy);
+        converted = true;
+        attempt -= 1;
+        continue;
       }
-      const plan = this.host.read(() => this.plan(namespace, issuer, head, request, mutation));
-      if (plan === 'moved') continue;
+      const { head, plan } = read;
       const current = head?.objectDigest ?? null;
       if (plan.status !== 'applied') return { status: plan.status, attempts: attempt, headObjectDigest: current };
       if ((plan.after?.count ?? 0) > MAX_PAGED_SWM_INVENTORY_ROWS_V1) {
@@ -286,20 +285,23 @@ export class PagedInventoryAuthority implements PagedSwmInventoryCapabilityV1 {
       `paged SWM inventory ${request.kind} did not converge after ${request.maxCasAttempts} attempts`));
   }
 
-  /** Inside a read transaction: the successor root, or 'moved' when the head changed since it was read. */
-  private plan(namespace: Digest32V1, issuer: EvmAddressV1, head: SignedPagedInventoryHead | null,
-    request: Request, mutation: SwmAuthorInventoryMutationV1) {
-    if (this.head(namespace, issuer)?.objectDigest !== head?.objectDigest) return 'moved' as const;
-    if (!head && this.host.legacyDigest(namespace, issuer) !== null) return 'moved' as const;
+  /**
+   * Inside one read transaction: the current head and the root after the
+   * mutation, or 'flat' while the rows are still in the flat inventory. The
+   * commit checks the head again, since signing runs outside any transaction.
+   */
+  private plan(namespace: Digest32V1, issuer: EvmAddressV1, request: Request, mutation: SwmAuthorInventoryMutationV1) {
+    const head = this.head(namespace, issuer);
+    if (!head && this.host.legacyDigest(namespace, issuer) !== null) return 'flat' as const;
     const index = this.index(namespace);
     const root = head?.payload.root ?? null;
     if (request.kind === 'remove') {
       const old = this.integrity(() => index.get(root, request.expectedRow.kaUal));
       if (!old || old.assertionVersion !== request.expectedRow.assertionVersion || old.sealDigest !== request.expectedRow.sealDigest) {
-        return { status: 'absent' as const, after: root };
+        return { head, plan: { status: 'absent' as const, after: root } };
       }
     }
-    return this.integrity(() => index.plan(root, mutation));
+    return { head, plan: this.integrity(() => index.plan(root, mutation)) };
   }
 
   /** Plans again on the current connection, so a store reopened while signing can never apply a stale plan. */

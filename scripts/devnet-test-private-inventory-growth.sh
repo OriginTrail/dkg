@@ -196,15 +196,16 @@ summary() {
 }
 
 # inventory_check: read-only. The context graph's paged inventory belongs to the
-# node's agent, its verified signed head counts exactly the assets shared so
-# far, every stored row is reachable from the signed root, and every shared
-# asset has its row under the share operation its share answered.
+# node's agent, its stored head passes the node's own head check and counts
+# exactly the assets shared so far, every stored row is reachable from the
+# signed root, and every shared asset has its row under the share operation its
+# share answered.
 inventory_check() {
   local verdict
   verdict="$(SHARED_ROWS="$(printf '%s\n' "${SHARED[@]}")" EXPECTED="${#SHARED[@]}" DB="$INVENTORY_DB" CG="$CG_ID" \
     AGENT="$agent" MODULES="$INVENTORY_MODULES" "${SQLITE[@]}" --input-type=module -e '
     import { DatabaseSync } from "node:sqlite";
-    const { verifyPagedInventoryHead } = await import(`${process.env.MODULES}/paged-inventory-head.js`);
+    const { decodeStoredPagedInventoryHead } = await import(`${process.env.MODULES}/paged-inventory-head.js`);
     const { PagedInventoryIndex } = await import(`${process.env.MODULES}/paged-inventory.js`);
     const expected = Number(process.env.EXPECTED);
     const shared = process.env.SHARED_ROWS.split("\n").filter(Boolean).map(line => line.split(" "));
@@ -212,13 +213,13 @@ inventory_check() {
     const db = new DatabaseSync(process.env.DB, { readOnly: true });
     try {
       const heads = db.prepare("SELECT namespace, head_json FROM rfc64_swm_paged_heads").all()
-        .map(record => ({ namespace: record.namespace, head: JSON.parse(record.head_json) }))
-        .filter(({ head }) => head.payload?.scope?.contextGraphId === process.env.CG);
+        .filter(record => JSON.parse(record.head_json).payload?.scope?.contextGraphId === process.env.CG);
       if (heads.length !== 1) throw new Error(`${heads.length} paged inventories name the context graph, expected one`);
-      const [{ namespace, head }] = heads;
-      const author = head.payload.scope.authorAddress;
+      const [{ namespace, head_json: text }] = heads;
+      const author = JSON.parse(text).payload.scope.authorAddress;
       if (author !== process.env.AGENT.toLowerCase()) throw new Error(`the paged inventory belongs to ${author}, not to the node agent`);
-      verifyPagedInventoryHead(head, namespace, author);
+      // The check the node runs on every read of a stored head: its scope digest, its author and signature.
+      const head = decodeStoredPagedInventoryHead(text, { namespace, issuer: author });
       const root = head.payload.root;
       if ((root?.count ?? 0) !== expected) throw new Error(`the signed head counts ${root?.count ?? 0} rows, expected ${expected}`);
       const index = new PagedInventoryIndex(db, namespace);
