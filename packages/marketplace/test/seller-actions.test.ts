@@ -390,6 +390,19 @@ describe("a backend URL's user and password", () => {
     const shown = [JSON.stringify(check), backend.problem, JSON.stringify(await sellerServicesView(seller))].join(' ');
     expect(shown).not.toMatch(/usr-x1|pwd-x2/);
   });
+
+  it('are taken out as written, with a space, a tab or an escape that is not valid in them, which fetch quotes as written', async () => {
+    const urls = ['https://usr x1:pwd x2@gpu-1.example/v1', 'https://usr-x1:pwd\tx2@gpu-1.example/v1', 'https://usr:p@ss wd@gpu-1.example/v1', 'https://usr:pwd%zz@gpu-1.example/v1'];
+    for (const url of urls) {
+      const seller = await sellerWith({ connector: connectorOf({ kind: 'openai', baseUrl: url, model: 'model' }) });
+      const check = await checkBackendView(seller, A);
+      expect(check).toMatchObject({ state: 'down', problem: expect.stringContaining('https://[redacted]@gpu-1.example/v1/models') });
+      const backend = new ServiceBackend(connectorOf({ kind: 'openai', baseUrl: url, model: 'model' }), { model: MODEL, takesTools: false, timeoutMs: 1_000 });
+      await expect(backend.complete({ messages: [], maxTokens: 1 })).rejects.toThrow('https://[redacted]@gpu-1.example/v1/chat/completions');
+      const shown = [JSON.stringify(check), backend.problem, JSON.stringify(await sellerServicesView(seller))].join(' ');
+      expect(shown).not.toMatch(/usr|pwd|ss wd/);
+    }
+  });
 });
 
 describe('a backend key that no header can carry', () => {

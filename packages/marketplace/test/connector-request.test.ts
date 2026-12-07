@@ -156,14 +156,14 @@ describe("a backend's refusal", () => {
   });
 
   it('is on one line and cut short, from an OpenAI error or a bare one', () => {
-    const long = backendMessageOf({ error: { message: 'x'.repeat(500) } }, undefined)!;
+    const long = backendMessageOf({ error: { message: 'x'.repeat(500) } }, undefined, [])!;
     expect(long).toHaveLength(200);
     expect(long.endsWith('…')).toBe(true);
     // Ollama's shape: the error as text.
-    expect(backendMessageOf({ error: "model 'llama3' not found" }, undefined)).toBe("model 'llama3' not found");
-    expect(backendMessageOf({ error: { message: 'line one\n\tline two' } }, undefined)).toBe('line one line two');
+    expect(backendMessageOf({ error: "model 'llama3' not found" }, undefined, [])).toBe("model 'llama3' not found");
+    expect(backendMessageOf({ error: { message: 'line one\n\tline two' } }, undefined, [])).toBe('line one line two');
     for (const none of [null, '<html>502</html>', { error: { message: '' } }, { error: { code: 7 } }, { detail: 'x' }]) {
-      expect(backendMessageOf(none, undefined)).toBeUndefined();
+      expect(backendMessageOf(none, undefined, [])).toBeUndefined();
     }
   });
 });
