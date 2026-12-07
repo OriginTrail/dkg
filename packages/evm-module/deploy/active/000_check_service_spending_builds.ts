@@ -23,9 +23,10 @@ import { requireServiceSpendingBuilds } from '../../utils/conviction-service-dep
  * tag that reaches neither can deploy ahead of it, and a refusal then strands
  * that deployment.
  *
- * What each build would do is in `requireServiceSpendingBuilds`. On a mainnet
- * network the check is skipped, as 052c to 052f are, and on a development
- * network too, where a run reuses nothing.
+ * What each build would do is in `requireServiceSpendingBuilds`. The check is
+ * skipped where 052c to 052f are, on a mainnet network other than Base and
+ * Gnosis (`skipsServiceSpending`), and on a development network, where a run
+ * reuses nothing.
  */
 const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
   await requireServiceSpendingBuilds(hre);

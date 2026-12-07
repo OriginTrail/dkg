@@ -1,6 +1,8 @@
 import { HardhatRuntimeEnvironment } from 'hardhat/types';
 import { DeployFunction } from 'hardhat-deploy/types';
 
+import { skipsServiceSpending } from '../../utils/conviction-service-deploy';
+
 /**
  * V10 — activates the query/inference pool (OT-RFC-27): sets the activation
  * epoch of `QueryInferenceStorage`, the first epoch whose rewards include the
@@ -18,13 +20,14 @@ import { DeployFunction } from 'hardhat-deploy/types';
  *     setActivationEpoch(currentEpoch + 1))`, so the first epoch with the new
  *     rules starts after the switch.
  *
- * Nothing happens where the run has no `QueryInferenceStorage`: on mainnet,
- * where 052e is skipped, or in a deploy without the pool.
+ * Nothing happens where the run has no `QueryInferenceStorage`: on a mainnet
+ * network other than Base and Gnosis, where 052e is skipped
+ * (`skipsServiceSpending`), or in a deploy without the pool.
  */
 const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
   const deployments = hre.helpers.contractDeployments.contracts;
   const storage = deployments['QueryInferenceStorage'];
-  if (hre.network.config.environment === 'mainnet' || !storage) return;
+  if (skipsServiceSpending(hre) || !storage) return;
 
   if (hre.network.config.environment !== 'development') {
     console.log(
