@@ -131,12 +131,12 @@ describe('a test call', () => {
     expect((await testServiceCall(setup(), TEST_CALL_PROMPT)).problem).toBe('the backend did not answer: down');
   });
 
-  it("takes a backend address's user and password out of what it answers, a space in them too", async () => {
+  it("takes a backend address's user, password, path and query out of what it answers, a space in them too", async () => {
     // fetch refuses an address with a user and password before it sends anything, in words that quote the address as written.
-    for (const baseUrl of ['https://usr-x1:pwd-x2@gpu-1.example/v1', 'https://usr x1:pwd x2@gpu-1.example/v1']) {
+    for (const baseUrl of ['https://usr-x1:pwd-x2@gpu-1.example/v1', 'https://usr x1:pwd x2@gpu-1.example/v1', 'https://usr-x1:pwd-x2@gpu-1.example/path-x3?key=query-x4']) {
       const result = await testServiceCall(setup({ backend: { kind: 'openai', baseUrl, model: 'm' } }), TEST_CALL_PROMPT);
-      expect(result).toMatchObject({ ok: false, sample: '', size: {}, problem: expect.stringContaining('https://[redacted]@gpu-1.example/v1/chat/completions') });
-      expect(JSON.stringify(result)).not.toMatch(/usr|pwd/);
+      expect(result).toMatchObject({ ok: false, sample: '', size: {}, problem: expect.stringMatching(/credentials: https:\/\/\[redacted\]@gpu-1\.example$/) });
+      expect(JSON.stringify(result)).not.toMatch(/usr|pwd|x3|x4/);
     }
   });
 });
