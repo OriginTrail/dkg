@@ -183,6 +183,8 @@ export default defineConfig({
           // daemon-http-behavior-extra so they run here (pure route handler,
           // no hardhat/daemon spawn) instead of the daemon-http lane.
           'test/daemon-context-graph-register.test.ts',
+          // OT-RFC-76 publisher-list routes and client (pure route handler, no hardhat).
+          'test/daemon-context-graph-publishers.test.ts',
           // Private-CG bootstrap readiness: clean-empty responses are only
           // terminal when authoritative metadata has been confirmed.
           'test/context-graph-subscribe-readiness.test.ts',
