@@ -7,7 +7,8 @@
  * sent once per key and before the plan is written; a plan that cannot be
  * written after it is refused, retryable, naming its transaction, and a
  * retry with its key in a later epoch, after a restart, sends and writes
- * nothing; and a request is read with its epochs against the running one.
+ * nothing; a change made is answered as made when reading it back fails; and
+ * a request is read with its epochs against the running one.
  */
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -154,6 +155,28 @@ describe('changePlan', () => {
     // Nothing added: the refusal names nothing.
     write.mockRejectedValueOnce(new Error('EACCES'));
     expect(await refusal(changePlan(buyer, { plan: plan(), fromEpoch: 'next' }))).toEqual({ code: 'PlanNotSaved', args: [] });
+  });
+
+  it('answers a change it made as made, naming its transaction and cost, when reading back the plan and its schedule fails', async () => {
+    await buyer.fund({ epoch: times.epoch, source: { kind: 'wallet' }, services: [{ serviceId: A, serviceClass: 1, value: TRAC, maxPricePerUnit: 1000n }] });
+    const write = buyer.store.writePlan.bind(buyer.store);
+    let timedOut: { mockRestore(): void }[] = [];
+    // Once the plan is written, the chain's reads time out.
+    vi.spyOn(buyer.store, 'writePlan').mockImplementation(async (saved) => {
+      await write(saved);
+      const timeout = new Error('timeout');
+      timedOut = [vi.spyOn(chain, 'getEpochTimes').mockRejectedValue(timeout), vi.spyOn(chain, 'getSubscription').mockRejectedValue(timeout)];
+    });
+    const request = { plan: plan(), fromEpoch: 'next', addNow: { epoch: 'current', services: [service(B, 2n)] } };
+    const made = { plan: null, fromEpoch: times.epoch + 1, schedule: null, addedNow: { epoch: times.epoch, txHash: expect.stringMatching(/^0x[0-9a-f]+$/), cost: String(2n * TRAC), costTrac: '2.0' } };
+    // Without a key, a failure would have the caller send it again, and pay again.
+    expect(await changePlan(buyer, request)).toEqual(made);
+    expect(await budgetOf(B)).toBe(2n * TRAC);
+    expect((await stored()).fromEpoch).toBe(times.epoch + 1);
+    // With a key, its cost is read before the addition is sent.
+    for (const read of timedOut) read.mockRestore();
+    expect(await changePlan(buyer, { ...request, idempotencyKey: KEY })).toEqual(made);
+    expect(await budgetOf(B)).toBe(4n * TRAC);
   });
 
   describe('a retry with the key after the epoch rolls over and the node restarts', () => {
