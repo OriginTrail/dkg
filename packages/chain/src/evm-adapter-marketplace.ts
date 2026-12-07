@@ -50,7 +50,6 @@ import {
   type MarketplaceContracts,
   type MarketplaceWriteOptions,
   type NodeEpoch,
-  type OperatorFee,
   type LandedGroup,
   type ReceiptBatch,
   type ReceiptBatchOutcome,
@@ -633,32 +632,6 @@ export class MarketplaceMethods extends EVMChainAdapterBase {
     await this.init();
     const qs = await this.resolveContract('QueryInferenceSettlement');
     return BigInt(await this.readContract(qs, 'queryInferenceSettlement.queryInferenceGross', 'queryInferenceGross', epoch, identityId));
-  }
-
-  async getOperatorFee(identityId: bigint, epoch: number): Promise<OperatorFee> {
-    await this.init();
-    const names = ['ProfileStorage', 'Chronos', 'ParametersStorage', 'ConvictionStakingStorage'];
-    const [profiles, chronos, parameters, stakes] = await Promise.all(names.map((name) => this.resolveContract(name)));
-    const lastSecond = BigInt(await this.readContract(chronos!, 'chronos.timestampForEpoch', 'timestampForEpoch', epoch + 1)) - 1n;
-    const [fee, max, claimed] = await Promise.all([
-      this.readContract(profiles!, 'profileStorage.getOperatorFeePercentageByTimestampReverse', 'getOperatorFeePercentageByTimestampReverse', identityId, lastSecond),
-      this.readContract(parameters!, 'parametersStorage.maxOperatorFee', 'maxOperatorFee'),
-      this.readContract(stakes!, 'convictionStakingStorage.isOperatorFeeClaimedForEpoch', 'isOperatorFeeClaimedForEpoch', identityId, epoch),
-    ]);
-    if (!claimed) return { fee: BigInt(fee), max: BigInt(max) };
-    // The node's reward as the claim split it (`StakingV10._nodeEpochReward`): its score's share of the publishing pool,
-    // and its query/inference gross, 0 before the activation epoch. Both are final once the epoch has ended: contracts
-    // credit the publishing pool only from the current epoch on, and a batch lands only in its own epoch.
-    const [epochs, samples] = await Promise.all([this.resolveContract('EpochStorageV8', 'EpochStorage'), this.resolveContract('RandomSamplingStorage')]);
-    const [pool, score, all, gross, net] = await Promise.all([
-      this.readContract(epochs, 'epochStorage.getEpochPool', 'getEpochPool', 1, epoch),
-      this.getNodeEpochScore(epoch, identityId),
-      this.readContract(samples, 'randomSamplingStorage.getAllNodesEpochScore', 'getAllNodesEpochScore', epoch),
-      this.queryInferenceGross(epoch, identityId),
-      this.readContract(stakes!, 'convictionStakingStorage.getNetNodeEpochRewards', 'getNetNodeEpochRewards', identityId, epoch),
-    ]);
-    const publishing = BigInt(all) > 0n ? (BigInt(pool) * score) / BigInt(all) : 0n;
-    return { fee: BigInt(fee), max: BigInt(max), claimed: { nodeReward: publishing + gross, net: BigInt(net) } };
   }
 
   // ------------------------------------------------ QueryInferenceStorage
