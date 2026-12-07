@@ -18,7 +18,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Command } from 'commander';
 import { ethers } from 'ethers';
-import { MockChainAdapter, marketplaceChainOf, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
+import { HubContractNotFoundError, MockChainAdapter, marketplaceChainOf, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
 import { Seller, serviceIdOf, type SellerCallSetting } from '@origintrail-official/dkg-marketplace';
 import { ApiClient } from '../src/api-client.js';
 import { registerMarketplaceCommand } from '../src/commands/marketplace.js';
@@ -44,6 +44,8 @@ let home: string;
 let homeBefore: string | undefined;
 let mock: MockChainAdapter;
 let chain: MarketplaceChainAdapter | null;
+/** The network config the routes are given: it names the chain, unless a test takes its name away. */
+let network: { chain?: { chainId: string } };
 let config: DkgConfig;
 let seller: Seller | undefined;
 
@@ -61,7 +63,7 @@ async function api(method: string, path: string, body?: unknown, authentication 
   if (body !== undefined) req.__dkgPrebufferedBody = Buffer.from(typeof body === 'string' ? body : JSON.stringify(body));
   const url = new URL(`http://127.0.0.1${path}`);
   await handleMarketplaceRoutes({
-    req, res, url, path: url.pathname, config, network: { chain: { chainId: 'base:84532' } }, actor: { authentication },
+    req, res, url, path: url.pathname, config, network, actor: { authentication },
     agent: { marketplaceChain: () => chain, getSubscribedContextGraphs: () => new Map(), peerId: 'node-peer' },
     opWallets: { wallets: [{ address: SIGNER.address }, { address: SECOND }] },
     marketplaceSeller: seller,
@@ -107,6 +109,7 @@ beforeEach(async () => {
   mock.setMockACKSigner(SIGNER);
   await mock.ensureProfile();
   chain = marketplaceChainOf(mock)!;
+  network = { chain: { chainId: 'base:84532' } };
   config = { nodeRole: 'core', marketplace: { enabled: false } } as unknown as DkgConfig;
   seller = undefined;
 });
@@ -269,6 +272,19 @@ describe('a write whose answer the chain cannot give', () => {
     expect(config.marketplace).toEqual(before);
   });
 
+  it('saves nothing for a chain without the marketplace contracts, whether or not the node names its chain', async () => {
+    const before = structuredClone(config.marketplace);
+    const contracts = vi.spyOn(chain!, 'getMarketplaceContracts')
+      .mockRejectedValue(new HubContractNotFoundError('ServiceSubscriptions', '0x0000000000000000000000000000000000000001'));
+    for (const named of [{ chain: { chainId: 'base:84532' } }, {}]) {
+      network = named;
+      contracts.mockClear();
+      expect(await api('PUT', '/api/marketplace/settings', { buying: true })).toMatchObject({ status: 503, body: { code: 'MarketplaceOff' } });
+      expect(contracts).toHaveBeenCalled();
+    }
+    await expect(readFile(join(home, 'config.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(config.marketplace).toEqual(before);
+  });
 });
 
 describe('saving the block', () => {
