@@ -5327,6 +5327,40 @@ describe('createKnowledgeAssets — funding-aware wallet selection', () => {
     expect(plan).toEqual({ publisherAddress: walletA.address, publishEpochs: 12, tokenAmount: 1_000n });
   });
 
+  // Agent nodes pin the paying wallet through getAuthorizedPublisherAddress
+  // before the plan runs, so the cost-independent picker carries the same preference.
+  function stubPcaAgent(a: any, agent: string) {
+    a.contracts.dkgPublishingConvictionNFT = {};
+    a.getConvictionAgentAccountId = recorder(async (addr: string) => (lc(addr) === lc(agent) ? 42n : 0n));
+    a.getConvictionAccountLockDurationEpochs = recorder(async () => 12);
+    a.convictionAccountCanCover = recorder(async () => true);
+  }
+
+  it('picks a PCA agent over an earlier wallet that would pay from its own TRAC', async () => {
+    const { a, walletA, walletB, nativeByAddr, tracByAddr } = makeMultiWalletV10Adapter(makeAllowanceByOwner());
+    nativeByAddr.set(lc(walletA.address), ONE); nativeByAddr.set(lc(walletB.address), ONE);
+    tracByAddr.set(lc(walletA.address), 2_000n); tracByAddr.set(lc(walletB.address), 0n);
+    stubPcaAgent(a, walletB.address);
+    await expect(a.getAuthorizedPublisherAddress(CG)).resolves.toBe(walletB.address);
+  });
+
+  it('picks the wallet with its own TRAC when the PCA agent has no gas', async () => {
+    const { a, walletA, walletB, nativeByAddr, tracByAddr } = makeMultiWalletV10Adapter(makeAllowanceByOwner());
+    nativeByAddr.set(lc(walletA.address), ONE); nativeByAddr.set(lc(walletB.address), 0n);
+    tracByAddr.set(lc(walletA.address), 2_000n); tracByAddr.set(lc(walletB.address), 0n);
+    stubPcaAgent(a, walletB.address);
+    await expect(a.getAuthorizedPublisherAddress(CG)).resolves.toBe(walletA.address);
+  });
+
+  it('keeps the rotation order when the PCA agent read fails', async () => {
+    const { a, walletA, walletB, nativeByAddr, tracByAddr } = makeMultiWalletV10Adapter(makeAllowanceByOwner());
+    nativeByAddr.set(lc(walletA.address), ONE); nativeByAddr.set(lc(walletB.address), ONE);
+    tracByAddr.set(lc(walletA.address), 2_000n); tracByAddr.set(lc(walletB.address), 2_000n);
+    stubPcaAgent(a, walletB.address);
+    (a as any).getConvictionAgentAccountId = recorder(async () => { throw new Error('PCA read unavailable'); });
+    await expect(a.getAuthorizedPublisherAddress(CG)).resolves.toBe(walletA.address);
+  });
+
   it('never rotates away from an explicitly pinned publisher during strict reservation', async () => {
     const { a, walletA, walletB, nativeByAddr, tracByAddr } = makeMultiWalletV10Adapter(makeAllowanceByOwner());
     nativeByAddr.set(lc(walletA.address), ONE); nativeByAddr.set(lc(walletB.address), ONE);

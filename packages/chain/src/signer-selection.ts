@@ -100,3 +100,30 @@ export function preferredFundableCandidate<T extends { address: string }>(
   }
   return best;
 }
+
+/**
+ * OT-RFC-76: from ContextGraphs 10.1.0 on, any wallet may send (and pay for) a
+ * publish, so every funded wallet in the pool passes the sender check of every
+ * graph. Put the wallets registered as agents of a PCA first, so a node does
+ * not pay the full price from a wallet's own TRAC while one of its PCAs could
+ * pay. Stable: the rotation order is kept within each group. A failed read
+ * counts as "no PCA", so this can only reorder the pool, never shrink it. One
+ * read per wallet, in parallel, and none for a pool of one.
+ */
+export async function pcaAgentsFirst<T extends { address: string }>(
+  candidates: readonly T[],
+  getAccountId: ((address: string) => Promise<bigint>) | undefined,
+): Promise<T[]> {
+  if (!getAccountId || candidates.length < 2) return [...candidates];
+  const isAgent = await Promise.all(candidates.map(async (candidate) => {
+    try {
+      return (await getAccountId(candidate.address)) > 0n;
+    } catch {
+      return false;
+    }
+  }));
+  return [
+    ...candidates.filter((_, index) => isAgent[index]),
+    ...candidates.filter((_, index) => !isAgent[index]),
+  ];
+}

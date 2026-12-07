@@ -99,6 +99,7 @@ import { SharedAdapterInitialization, initializationBinder } from './evm-adapter
 import { IdentityIdCache, IDENTITY_ID_POSITIVE_TTL_MS, SIGNER_IDENTITY_ID_ZERO_TTL_MS } from './identity-id-cache.js';
 import { PcaReadCache } from './pca-read-cache.js';
 import {
+  pcaAgentsFirst,
   preferredFundableCandidate,
   type FundingMode,
   type NativeAndTracFundingMode,
@@ -2477,7 +2478,9 @@ export class EVMChainAdapterBase {
       // wallets, failing CLOSED. `rotatable-funded` uses the whole pool.
       let eligible: EvmSigner[];
       if (spec.txClass === 'rotatable-policy') {
-        eligible = await this._authorizedPublisherSigners(ordered, spec.contextGraphId);
+        // OT-RFC-76: any wallet may send from ContextGraphs 10.1.0 on, so try the PCA agents first.
+        eligible = await pcaAgentsFirst(await this._authorizedPublisherSigners(ordered, spec.contextGraphId),
+          this.contracts.dkgPublishingConvictionNFT ? this.publisherConvictionPlanReader()?.getAccountId : undefined);
       } else if (spec.txClass === 'rotatable-free') {
         // FAIL CLOSED to registered operational wallets. An unregistered signer
         // resolves to identity 0 on `RandomSampling` and reverts, burning the
