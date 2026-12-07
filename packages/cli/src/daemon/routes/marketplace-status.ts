@@ -87,15 +87,20 @@ export async function marketplaceStatus(sources: MarketplaceStatusSources): Prom
   } catch {
     // A rate the settings cannot give is no rate, as the catalog shows it.
   }
-  return statusView(chain, {
-    buying: sources.buyerWallet !== undefined,
-    selling: sources.selling,
-    role: config.nodeRole === 'core' ? 'core' : 'edge',
-    chain: chainNameOf(resolveChainConfig(config, sources.network)?.chainId),
-    buyerWallet: sources.buyerWallet ?? configuredBuyerWallet(config.marketplace, sources.wallets),
-    graph: graphId === undefined ? null : { id: graphId, admitted: await sources.admitted(graphId) },
-    fx: { ...fx },
-  });
+  // The admission read can wait up to `ADMISSION_WAIT_MS`: the chain is read meanwhile, and the graph is set after.
+  const [graph, status] = await Promise.all([
+    graphId === undefined ? null : sources.admitted(graphId).then((admitted) => ({ id: graphId, admitted })),
+    statusView(chain, {
+      buying: sources.buyerWallet !== undefined,
+      selling: sources.selling,
+      role: config.nodeRole === 'core' ? 'core' : 'edge',
+      chain: chainNameOf(resolveChainConfig(config, sources.network)?.chainId),
+      buyerWallet: sources.buyerWallet ?? configuredBuyerWallet(config.marketplace, sources.wallets),
+      graph: null,
+      fx: { ...fx },
+    }),
+  ]);
+  return { ...status, graph };
 }
 
 export async function handleMarketplaceStatus(ctx: RequestContext): Promise<void> {
