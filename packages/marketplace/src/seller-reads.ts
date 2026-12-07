@@ -99,7 +99,10 @@ export interface BackendStatus {
   checkedAt: number;
   /** When it last answered a buyer's call, or a model's a check, since the node started; `null` before it has. */
   lastAnsweredAt: number | null;
-  /** A model's: why its last call or check failed, in the backend's or the node's words; absent while the last answered. */
+  /**
+   * A model's, to the node-admin token alone (`SellerServicesViewOptions`): why its last call or check failed, in the
+   * backend's or the node's words, which may quote what a buyer's call carried; absent while the last answered.
+   */
   problem?: string;
 }
 
@@ -415,6 +418,7 @@ async function offeringDetail(
   epoch: number,
   demand: Map<string, { calls: number; buyers: Set<string> }>,
   others: Map<string, OtherSellerPrice[]> | undefined,
+  nodeAdmin: boolean,
 ): Promise<OfferingDetail> {
   const id = service.serviceId.toLowerCase();
   const { price, nextPrice } = await seller.pricesOf(id);
@@ -434,7 +438,7 @@ async function offeringDetail(
       host: service.connector.host ?? '',
       checkedAt: secondsOf(backend.checkedAt),
       lastAnsweredAt: backend.lastAnsweredAt === null ? null : secondsOf(backend.lastAnsweredAt),
-      ...(backend.problem ? { problem: backend.problem } : {}),
+      ...(nodeAdmin && backend.problem ? { problem: backend.problem } : {}),
     },
     tools: backend.takesTools,
     provenance: service.provenance,
@@ -499,14 +503,24 @@ async function callOfferingDetail(
   };
 }
 
+/** Who reads `sellerServicesView`. */
+export interface SellerServicesViewOptions {
+  /**
+   * The caller holds the node-admin token. Only then does a model's backend carry its `problem`: a backend's words may
+   * quote what a buyer's call carried, which no other buyer or agent may read. Any other caller sees its state alone.
+   */
+  nodeAdmin?: boolean;
+}
+
 /** Every service the seller sells, models then call services; the other sellers' prices from the gateway, while buying is on. */
-export async function sellerServicesView(seller: Seller, gateway?: Gateway): Promise<SellerServicesAnswer> {
+export async function sellerServicesView(seller: Seller, gateway?: Gateway, options: SellerServicesViewOptions = {}): Promise<SellerServicesAnswer> {
   const [{ epoch }, identityId] = await Promise.all([seller.chain.getEpochTimes(), seller.chain.getIdentityId()]);
   // A read of the offers that fails leaves the other sellers' prices unknown, and the services shown.
   const others = gateway ? await othersOf(gateway, identityId, epoch).catch(() => undefined) : undefined;
   const demand = demandOf(seller, epoch);
+  const nodeAdmin = options.nodeAdmin === true;
   const services = await Promise.all([
-    ...[...seller.services.values()].map((s) => offeringDetail(seller, s, epoch, demand, others)),
+    ...[...seller.services.values()].map((s) => offeringDetail(seller, s, epoch, demand, others, nodeAdmin)),
     ...seller.calls.listed().map((id) => callOfferingDetail(seller, seller.calls.services.get(id)!, epoch, demand, others)),
   ]);
   return { epoch, services };

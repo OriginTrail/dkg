@@ -61,7 +61,8 @@ export async function offeringActionView(seller: Seller, serviceId: string, acti
   if (action === 'resume') await offers.states.change(id, () => ({}));
   // A withdrawal is published at once, as an offer resumed from one is.
   if (action !== 'pause') offers.publishNow(id);
-  return (await sellerServicesView(seller, gateway)).services.find((s) => s.serviceId === id)!;
+  // The actions take the node-admin token, so the answer carries the backend's words of its last failure.
+  return (await sellerServicesView(seller, gateway, { nodeAdmin: true })).services.find((s) => s.serviceId === id)!;
 }
 
 /** Check the offering's backend now, and answer what the check found. */

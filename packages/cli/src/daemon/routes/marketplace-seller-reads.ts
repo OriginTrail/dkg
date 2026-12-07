@@ -9,7 +9,9 @@
 // node's chain, with no services while selling is off; landing needs selling
 // on. Landing and the wallets show the
 // node's money, so they take the node-admin token, as the access keys and
-// their calls do; the others take any valid token. `packages/marketplace`
+// their calls do; the others take any valid token, though a model backend's
+// words of its last failure, which may quote what a buyer's call carried, go to
+// the node-admin token alone. `packages/marketplace`
 // builds each answer (seller-reads.ts). A refusal is
 // { error, code, args?, retryable }, as on the other marketplace routes; the
 // seller's other routes answer and refuse through `answerSellerRoute` too.
@@ -160,7 +162,7 @@ const readiness: SellerRead = async (ctx) => readinessView({
 
 // With selling off, the node sells no service yet: none is listed.
 const offerings: SellerRead = async (ctx) => (ctx.marketplaceSeller
-  ? sellerServicesView(ctx.marketplaceSeller, ctx.marketplaceGateway)
+  ? sellerServicesView(ctx.marketplaceSeller, ctx.marketplaceGateway, { nodeAdmin: canAdministerNode(ctx.actor.authentication) })
   : { epoch: (await chainOf(ctx).getEpochTimes()).epoch, services: [] });
 
 /** How long before an epoch ends the seller stops taking new calls, as the settings it started with say. */

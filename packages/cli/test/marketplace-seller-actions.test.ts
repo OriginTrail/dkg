@@ -3,7 +3,8 @@
  * The seller's actions on an offering under /api/marketplace against
  * MockChainAdapter: pause, resume, withdraw, publish and check need selling
  * on, the node-admin token and a service the node sells; each answers the
- * offering as it stands after it, or what the check found; and the
+ * offering as it stands after it, or what the check found; a backend's words
+ * of its last failure are read with the node-admin token alone; and the
  * `dkg marketplace seller` commands for each.
  */
 import { EventEmitter } from 'node:events';
@@ -32,6 +33,8 @@ let dir: string;
 let chain: MarketplaceChainAdapter;
 let seller: Seller | undefined;
 let answers: boolean;
+/** Whether the backend refuses a call, in words that quote what the call carried, as some backends do. */
+let refuses: boolean;
 
 async function api(method: string, path: string, authentication = nodeAdmin): Promise<{ status: number; body: any }> {
   const res: any = Object.assign(new EventEmitter(), { statusCode: 0, body: '', writableEnded: false });
@@ -56,6 +59,7 @@ beforeEach(async () => {
   await mock.ensureProfile();
   chain = marketplaceChainOf(mock)!;
   answers = true;
+  refuses = false;
   seller = new Seller({
     chain, dir, signer: SIGNER.address, peerId: 'node-peer', stopServingSeconds: 180, tickSeconds: 300,
     // Offers that never publish: what the operator sets of an offering is the offer job's to keep.
@@ -64,7 +68,10 @@ beforeEach(async () => {
       model: MODEL, serviceId: A, pricePerUnit: 10n, capacity: null, provenance: 'weights-pinned',
       connector: {
         kind: 'llamacpp', host: '127.0.0.1:8080',
-        complete: async () => ({ content: 'synthetic answer', promptTokens: 1, completionTokens: 1 }),
+        complete: async (call) => {
+          if (refuses) throw new UpstreamError(`the backend answered 400: invalid argument: ${call.messages.flatMap((m) => (m.role === 'user' ? [m.content] : [])).join(' ')}`, 400);
+          return { content: 'synthetic answer', promptTokens: 1, completionTokens: 1 };
+        },
         probe: async () => { if (!answers) throw new UpstreamError('the backend did not answer: connection refused'); },
       },
     }],
@@ -99,6 +106,19 @@ describe("the seller's actions on an offering", () => {
     answers = false;
     expect((await api('POST', `/api/marketplace/seller/offerings/${A}/check`)).body).toMatchObject({ state: 'down', problem: 'the backend did not answer: connection refused' });
     expect((await api('GET', '/api/marketplace/seller/offerings')).body.services[0].backend).toMatchObject({ state: 'down', problem: 'the backend did not answer: connection refused' });
+    const read = await api('GET', '/api/marketplace/seller/offerings', agentToken);
+    expect(read.body.services[0].backend).toEqual({ state: 'down', host: '127.0.0.1:8080', checkedAt: expect.any(Number), lastAnsweredAt: expect.any(Number) });
+    expect(JSON.stringify(read.body)).not.toContain('connection refused');
+  });
+
+  it("show the backend's words of a buyer's failed call to the node-admin token alone, as they may quote what the buyer sent", async () => {
+    refuses = true;
+    await expect(seller!.backends.get(A)!.complete({ messages: [{ role: 'user', content: 'buyer-marker-7' }], maxTokens: 1 })).rejects.toThrow('buyer-marker-7');
+    const read = await api('GET', '/api/marketplace/seller/offerings', agentToken);
+    expect(read).toMatchObject({ status: 200, body: { services: [{ serviceId: A, backend: { state: 'down' } }] } });
+    expect(read.body.services[0].backend).not.toHaveProperty('problem');
+    expect(JSON.stringify(read.body)).not.toContain('buyer-marker-7');
+    expect((await api('GET', '/api/marketplace/seller/offerings')).body.services[0].backend).toMatchObject({ state: 'down', problem: 'the backend answered 400: invalid argument: buyer-marker-7' });
   });
 
   it('refuse an action on a node that publishes no offers', async () => {
