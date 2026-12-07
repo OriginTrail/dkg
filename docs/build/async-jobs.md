@@ -103,6 +103,8 @@ Before you share, keep the identity that `wm/finalize` returns, and pass it as [
 
 Every answer carries `mutationRetryAllowed: false`: no answer on its own makes another share safe. The SDK method is `ApiClient.knowledgeAssetReconcileShare(identity)`.
 
+The node checks the exact share against retained queue history. For larger histories it reads the job bodies in batches and checks their fingerprints together against one store snapshot. `inventory.limit` gives the maximum number of job bodies per batch. If history changes during the read or the node cannot verify the complete inventory within its read budget, the answer remains unproven. You can repeat the reconciliation GET.
+
 ## Response reference
 
 | Answer | Meaning and next step |
@@ -144,5 +146,5 @@ Send `contextGraphId`, `assertionName`, `agentAddress` (the storage lane), `auth
 | `unfinished` | A matching job has not finished |
 | `ambiguous` | More than one job matches |
 | `conflicting_evidence` | The stored records disagree |
-| `incomplete_inventory` | More than 1,000 stored jobs, or an unreadable record |
+| `incomplete_inventory` | The node could not verify all retained records in one consistent view |
 | `unavailable` | The store did not answer; HTTP `503` |
