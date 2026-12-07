@@ -121,7 +121,11 @@ describe('join approval persistence transaction', () => {
   it('projects every durable field identically for ordinary and approved member intent', () => {
     const sub: ContextGraphSub = { name: 'name', syncMode: 'always-on', subscribed: true, synced: true,
       sharedMemorySynced: true, metaSynced: true, onChainId: '5', onChainHash: 'hash', lastReconciledOrdinal: 7, coreHosted: true };
+    const expected = { id: 'cg', name: 'name', subscribed: true, synced: true,
+      sharedMemorySynced: true, metaSynced: true, onChainId: '5', onChainHash: 'hash',
+      lastReconciledOrdinal: 7, coreHosted: true, syncScoped: true };
+    expect(projectContextGraphJoinSubscriptionRecord('cg', sub)).toEqual(expected);
     expect(projectContextGraphSubscriptionPersistence({ contextGraphId: 'cg', subscription: sub, syncScoped: true }))
-      .toEqual({ action: 'save', persistMemberIntent: true, record: projectContextGraphJoinSubscriptionRecord('cg', sub) });
+      .toEqual({ action: 'save', persistMemberIntent: true, record: expected });
   });
 });
