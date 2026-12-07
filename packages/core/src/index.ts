@@ -557,3 +557,5 @@ export * from './async-admission-diagnostic-context.js';
 // Exact store readback form; unlike the hash canonicalizer, rejects precision loss.
 export { canonicalizeAuthorSealStoreXsdDateTimeValue as canonicalizeExactStoreDateTime } from './xsd-date-time.js';
 export { canonicalContextGraphAgentDid, contextGraphBelongsToAgent, type ContextGraphMembership } from './context-graph-membership.js';
+
+export { observeSafely } from './observe-safely.js';
