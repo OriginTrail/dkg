@@ -7,11 +7,12 @@
  * started with, so each answer, GET /status, the services and landing carry
  * what was saved beside what runs, and `restartNeeded`, until it restarts,
  * a saved backend address in full for the node-admin token alone; a check or
- * a save that fails changes nothing; and the `dkg marketplace` commands for
+ * a save that fails changes nothing, a write that fails partway included, as
+ * the config is replaced by a file written whole; and the `dkg marketplace` commands for
  * each, which refuse what is not a number before they send it.
  */
 import { EventEmitter } from 'node:events';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { lstat, mkdtemp, readdir, readFile, rename, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -22,7 +23,7 @@ import { Seller, serviceIdOf, type SellerCallSetting } from '@origintrail-offici
 import { ApiClient } from '../src/api-client.js';
 import { registerMarketplaceCommand } from '../src/commands/marketplace.js';
 import type { DkgConfig } from '../src/config.js';
-import { saveMarketplaceBlock } from '../src/daemon/marketplace-saved-config.js';
+import { saveConfigAtomically, saveMarketplaceBlock } from '../src/daemon/marketplace-saved-config.js';
 import { handleMarketplaceRoutes } from '../src/daemon/routes/marketplace.js';
 import type { RequestContext } from '../src/daemon/routes/context.js';
 import { requestAuthentication } from './_helpers/request-authentication.js';
@@ -290,6 +291,35 @@ describe('saving the block', () => {
     await Promise.all([first, second]);
     expect(writes).toEqual([{ enabled: false, buying: true }, { enabled: false, buying: true, fx: { tracUsd: 0.4 } }]);
     expect(config.marketplace).toEqual({ enabled: false, buying: true, fx: { tracUsd: 0.4 } });
+  });
+
+  it('replaces the config with a file written whole, so a write that fails partway leaves the saved config as it was', async () => {
+    await saveMarketplaceBlock(config, (b) => ({ ...(b as object), buying: true }));
+    const before = await readFile(join(home, 'config.json'), 'utf8');
+    const full = Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+    const io = {
+      writeFile: async (path: string, data: string) => { await writeFile(path, data.slice(0, 12)); throw full; },
+      rename,
+      unlink,
+    };
+    await expect(saveConfigAtomically({ ...config, marketplace: { enabled: true } } as DkgConfig, io)).rejects.toBe(full);
+    expect(await readFile(join(home, 'config.json'), 'utf8')).toBe(before);
+    expect(JSON.parse(before).marketplace).toEqual({ enabled: false, buying: true });
+    // The file it wrote in part is gone.
+    expect(await readdir(home)).toEqual(['config.json']);
+  });
+
+  it('keeps a config that is a link pointing where it did, replacing the file it points to with the same permissions', async () => {
+    const target = join(dir, 'config-kept-elsewhere.json');
+    await writeFile(target, `${JSON.stringify(config)}\n`, { mode: 0o600 });
+    await symlink(target, join(home, 'config.json'));
+    const before = await stat(target);
+    expect(await api('PUT', '/api/marketplace/settings', { tracUsd: 0.4 })).toMatchObject({ status: 200 });
+    expect((await lstat(join(home, 'config.json'))).isSymbolicLink()).toBe(true);
+    const after = await stat(target);
+    expect(after.ino).not.toBe(before.ino);
+    expect(after.mode & 0o777).toBe(0o600);
+    expect((await saved()).marketplace).toEqual({ enabled: false, fx: { tracUsd: 0.4, source: 'operator', asOf: expect.any(Number) } });
   });
 });
 
