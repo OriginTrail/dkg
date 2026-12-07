@@ -11,7 +11,9 @@
  *   - check: its backend is asked whether it answers, spending no tokens, and what it found is kept as its state.
  * Pausing and withdrawing are kept on disk by the offer job (seller-state.ts), which a node without a Marketplace graph
  * runs none of: it publishes nothing to act on. Each answers the offering as it stands after it, but a check, which
- * answers what it found; the offer job's own run is not waited for.
+ * answers what it found; the offer job's own run is not waited for. An action kept though the offering cannot be read
+ * after it, as when a chain read fails, answers what it set, marked `detailUnavailable`, rather than an error for an
+ * action that took effect: the page reads the offerings again.
  */
 import { MarketplaceRefusal } from './buyer.js';
 import type { Gateway } from './gateway.js';
@@ -19,6 +21,20 @@ import type { Seller } from './seller.js';
 import { sellerServicesView, type OfferingDetail } from './seller-reads.js';
 
 export type OfferingAction = 'pause' | 'resume' | 'withdraw' | 'publish';
+
+/**
+ * An action's answer when the offering cannot be read after it, as when a chain read fails: what the action set, kept
+ * and in force, marked `detailUnavailable` so a page tells it from the offering and reads `GET /seller/offerings` again.
+ */
+export interface OfferingActionKept {
+  serviceId: string;
+  action: OfferingAction;
+  /** Paused or withdrawn by the operator, as the action left it: it serves no new calls. */
+  paused: boolean;
+  /** Withdrawn by the operator, as the action left it. */
+  withdrawn: boolean;
+  detailUnavailable: true;
+}
 
 /** `POST /seller/offerings/:serviceId/check`: what the check of the backend found, by this host's clock in seconds. */
 export interface BackendCheck {
@@ -48,8 +64,16 @@ async function stillStored(seller: Seller, id: string): Promise<void> {
   if (Number(endEpoch) < epoch) throw new MarketplaceRefusal('OfferExpired', [id, String(endEpoch)]);
 }
 
-/** Take an action on an offering, and answer the offering as it stands then; the other sellers' prices from the gateway. */
-export async function offeringActionView(seller: Seller, serviceId: string, action: OfferingAction, gateway?: Gateway): Promise<OfferingDetail> {
+/**
+ * Take an action on an offering, and answer the offering as it stands then, the other sellers' prices from the gateway;
+ * or, when the offering cannot be read after the action is kept, what the action set (`OfferingActionKept`).
+ */
+export async function offeringActionView(
+  seller: Seller,
+  serviceId: string,
+  action: OfferingAction,
+  gateway?: Gateway,
+): Promise<OfferingDetail | OfferingActionKept> {
   const id = offeringOf(seller, serviceId);
   // The offer job keeps what the operator set of its offerings; a node without one publishes no offers to act on.
   const offers = seller.offers;
@@ -61,8 +85,14 @@ export async function offeringActionView(seller: Seller, serviceId: string, acti
   if (action === 'resume') await offers.states.change(id, () => ({}));
   // A withdrawal is published at once, as an offer resumed from one is.
   if (action !== 'pause') offers.publishNow(id);
-  // The actions take the node-admin token, so the answer carries the backend's words of its last failure.
-  return (await sellerServicesView(seller, gateway, { nodeAdmin: true })).services.find((s) => s.serviceId === id)!;
+  // The actions take the node-admin token, so the answer carries the backend's words of its last failure. The action is
+  // kept and in force from here: an offering that cannot be read now answers what the action set, not an error. The
+  // read's own words are left out, as a chain's may quote its address, key and all.
+  try {
+    return (await sellerServicesView(seller, gateway, { nodeAdmin: true })).services.find((s) => s.serviceId === id)!;
+  } catch {
+    return { serviceId: id, action, paused: !offers.states.serves(id), withdrawn: offers.states.withdrawn(id), detailUnavailable: true };
+  }
 }
 
 /** Check the offering's backend now, and answer what the check found. */

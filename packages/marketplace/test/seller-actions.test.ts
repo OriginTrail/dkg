@@ -44,6 +44,7 @@ import {
   serviceIdOf,
   type Connector,
   type OfferAssets,
+  type OfferingDetail,
 } from '../src/index.js';
 import { ServiceBackend } from '../src/seller-backend.js';
 
@@ -64,6 +65,8 @@ let probe: (() => Promise<void>) | undefined;
 let published: Array<{ name: string; withdrawn: boolean }>;
 /** The offers whose publish fails, by asset name. */
 let failing: Set<string>;
+/** Whether the chain's epoch read fails, as a chain that does not answer fails it. */
+let chainDown: boolean;
 
 const connector = (): Connector => ({
   kind: 'openai',
@@ -143,6 +146,7 @@ beforeEach(async () => {
   chain = marketplaceChainOf(mock)!;
   const real = chain.getEpochTimes.bind(chain);
   vi.spyOn(chain, 'getEpochTimes').mockImplementation(async (): Promise<EpochTimes> => {
+    if (chainDown) throw new Error('the chain did not answer');
     const t = await real();
     return { ...t, now: t.startsAt + 3_600 };
   });
@@ -150,6 +154,7 @@ beforeEach(async () => {
   probe = undefined;
   published = [];
   failing = new Set();
+  chainDown = false;
   await subscribe();
 });
 afterEach(async () => {
@@ -256,6 +261,30 @@ describe('withdrawing', () => {
     await seller.offers!.run();
     const { epoch } = await chain.getEpochTimes();
     await vi.waitFor(() => expect(seller.offers!.listingOf(A, epoch)).toMatchObject({ listed: false, withdrawn: true }));
+  });
+});
+
+describe('an action the offering cannot be read after', () => {
+  it('is kept, and answered by what it set, marked so, when the chain fails after it is saved; one the chain fails before saves nothing', async () => {
+    const assets = memoryAssets();
+    const seller = await sellerWith({ offers: assets });
+    await seller.offers!.run();
+    chainDown = true;
+    try {
+      // Kept, though the offering cannot be read after it: answered by what the action set, marked so a page reads it again.
+      expect(await offeringActionView(seller, A, 'pause')).toEqual({ serviceId: A, action: 'pause', paused: true, withdrawn: false, detailUnavailable: true });
+      expect(await offeringActionView(seller, OTHER, 'withdraw')).toEqual({ serviceId: OTHER, action: 'withdraw', paused: true, withdrawn: true, detailUnavailable: true });
+      expect(JSON.parse(await readFile(join(dir, 'seller-offering-states.json'), 'utf8'))).toEqual({ [A]: { paused: true }, [OTHER]: { withdrawn: true } });
+      // Resuming a withdrawn offer reads the chain before it keeps anything: refused, and nothing changed.
+      await expect(offeringActionView(seller, OTHER, 'resume')).rejects.toThrow('the chain did not answer');
+      expect(seller.offers!.states.of(OTHER)).toEqual({ withdrawn: true });
+    } finally {
+      chainDown = false;
+    }
+    // A restart keeps both, and the offering reads in full once the chain answers.
+    const restarted = await sellerWith({ offers: assets });
+    expect([restarted.offers!.states.of(A), restarted.offers!.states.of(OTHER)]).toEqual([{ paused: true }, { withdrawn: true }]);
+    expect((await adminView(restarted)).services.find((s) => s.serviceId === A)).toMatchObject({ serviceId: A, paused: true });
   });
 });
 
@@ -371,7 +400,7 @@ describe('checking a backend', () => {
     expect(down.lastAnsweredAt).toBeGreaterThanOrEqual(before);
     expect((await adminView(seller)).services[0]!.backend).toMatchObject({ state: 'down', problem: 'the backend answered 401: invalid key' });
     // The actions take the node-admin token, so their answer carries the backend's words too.
-    expect((await offeringActionView(seller, A, 'publish')).backend).toMatchObject({ state: 'down', problem: 'the backend answered 401: invalid key' });
+    expect(((await offeringActionView(seller, A, 'publish')) as OfferingDetail).backend).toMatchObject({ state: 'down', problem: 'the backend answered 401: invalid key' });
     answers = true;
     expect(await checkBackendView(seller, A)).not.toHaveProperty('problem');
   });

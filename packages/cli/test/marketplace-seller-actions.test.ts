@@ -3,9 +3,10 @@
  * The seller's actions on an offering under /api/marketplace against
  * MockChainAdapter: pause, resume, withdraw, publish and check need selling
  * on, the node-admin token and a service the node sells; each answers the
- * offering as it stands after it, or what the check found; a backend's words
- * of its last failure are read with the node-admin token alone; and the
- * `dkg marketplace seller` commands for each.
+ * offering as it stands after it, or what the check found, and one kept
+ * though the offering cannot be read after it what it set, marked so; a
+ * backend's words of its last failure are read with the node-admin token
+ * alone; and the `dkg marketplace seller` commands for each.
  */
 import { EventEmitter } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -99,6 +100,25 @@ describe("the seller's actions on an offering", () => {
     expect(seller!.offers!.states.of(A)).toEqual({ paused: true, withdrawn: true });
     expect(await api('POST', `/api/marketplace/seller/offerings/${A}/publish`)).toMatchObject({ status: 200, body: { serviceId: A } });
     expect(await api('POST', `/api/marketplace/seller/offerings/${A}/resume`)).toMatchObject({ status: 200, body: { paused: false } });
+  });
+
+  it('answer an action kept though the offering cannot be read after it with what it set, marked so, not an error', async () => {
+    const epochTimes = chain.getEpochTimes.bind(chain);
+    let down = false;
+    vi.spyOn(chain, 'getEpochTimes').mockImplementation(async () => {
+      if (down) throw new Error('the chain did not answer');
+      return epochTimes();
+    });
+    down = true;
+    try {
+      expect(await api('POST', `/api/marketplace/seller/offerings/${A}/pause`)).toEqual({
+        status: 200, body: { serviceId: A, action: 'pause', paused: true, withdrawn: false, detailUnavailable: true },
+      });
+    } finally {
+      down = false;
+    }
+    expect(seller!.offers!.states.of(A)).toEqual({ paused: true });
+    expect((await api('GET', '/api/marketplace/seller/offerings')).body.services[0]).toMatchObject({ serviceId: A, paused: true });
   });
 
   it("check the offering's backend now, and answer what the check found", async () => {
