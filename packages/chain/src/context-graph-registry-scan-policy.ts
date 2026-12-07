@@ -179,7 +179,6 @@ type DiscoveryScanMode = ContextGraphRegistryScanOptions['mode'] | 'listAll';
  */
 export type ContextGraphRegistryDiscoveryOptions = {
   signal?: AbortSignal;
-  throwOnChainScanFailure?: boolean;
   pageBudget?: number;
   minimumIntervalMs?: number;
 } & (
