@@ -58,26 +58,37 @@ describe('setup tools — context graph + sub-graph + subscribe', () => {
     });
   });
 
-  it('rejects an open-contribution PCA registration before calling the daemon', async () => {
-    let called = false;
+  // OT-RFC-76: a PCA only pays, so it no longer forces curated contribution; the
+  // daemon refuses a PCA id on an open graph only before ContextGraphs 10.1.0.
+  it('passes the PCA id, the contribution as given and the publisher list to the daemon', async () => {
+    const received: unknown[] = [];
     const localClient = new FakeClient({
-      registerContextGraph: async () => {
-        called = true;
-        throw new Error('must not be called');
+      registerContextGraph: async (args) => {
+        received.push(args);
+        return { registered: args.id, onChainId: '43', alreadyRegistered: false };
       },
     });
     const localServer = new FakeServer();
     registerSetupTools(localServer.asMcpServer(), localClient.asDkgClient(), makeConfig());
 
-    const result = await localServer.call('dkg_context_graph_register', {
-      contextGraphId: 'invalid-pca',
+    const author = '0x8ba1f109551bD432803012645Ac136ddd64DBA72';
+    const open = await localServer.call('dkg_context_graph_register', {
+      contextGraphId: 'open-pca',
       contribution: 'open',
       pcaAccountId: '8',
     });
+    const listed = await localServer.call('dkg_context_graph_register', {
+      contextGraphId: 'listed-pca',
+      pcaAccountId: '8',
+      publishers: [author],
+    });
 
-    expect(result.isError).toBe(true);
-    expect(result.content[0].text).toMatch(/only valid with curated contribution/i);
-    expect(called).toBe(false);
+    expect(open.isError).toBeFalsy();
+    expect(listed.isError).toBeFalsy();
+    expect(received).toEqual([
+      { id: 'open-pca', publishPolicy: 1, pcaAccountId: '8' },
+      { id: 'listed-pca', pcaAccountId: '8', publishers: [author] },
+    ]);
   });
 
   it('dkg_context_graph_create description carries the SKILL.md §6 canonical-naming note', () => {

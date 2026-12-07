@@ -274,3 +274,37 @@ describe('dkg context-graph list / info', () => {
       .rejects.toThrow('process.exit(1)');
   });
 });
+
+describe('dkg context-graph register', () => {
+  const AUTHOR = '0x8ba1f109551bD432803012645Ac136ddd64DBA72';
+  const OTHER = '0x2546BcD3c84621e976D8185a91A922aE77ECEc30';
+  const logLines: string[] = [];
+  let registerContextGraph: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    logLines.length = 0;
+    vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+      logLines.push(args.map(String).join(' '));
+    });
+    registerContextGraph = vi.fn().mockResolvedValue({ registered: 'team', onChainId: '7' });
+    vi.spyOn(ApiClient, 'connect').mockResolvedValue({ registerContextGraph } as unknown as ApiClient);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('sends each --publisher (OT-RFC-76) and prints the list', async () => {
+    await commandProgram().parseAsync([
+      'node', 'dkg', 'context-graph', 'register', 'team', '--publisher', AUTHOR, '--publisher', OTHER, '--pca-account-id', '3',
+    ]);
+    expect(registerContextGraph).toHaveBeenCalledWith('team', expect.objectContaining({ pcaAccountId: '3', publishers: [AUTHOR, OTHER] }));
+    expect(logLines).toContain(`  Publishers: ${AUTHOR}, ${OTHER}`);
+  });
+
+  it('sends no list without --publisher, so the node lists its own keys', async () => {
+    await commandProgram().parseAsync(['node', 'dkg', 'context-graph', 'register', 'team']);
+    expect(registerContextGraph.mock.calls[0][1]).not.toHaveProperty('publishers');
+    expect(logLines.some((line) => line.includes('Publishers:'))).toBe(false);
+  });
+});

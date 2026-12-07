@@ -41,7 +41,10 @@ const author = new ethers.Wallet(HARDHAT_KEYS.EXTRA2);
 const CG = 'external-signer-pca-curated';
 const DEPOSIT = ethers.parseEther('100');
 const COMMITTED = ethers.parseEther('100000');
-const CREATE_CONTEXT_GRAPH = ethers.id('createContextGraph(address[],uint256,uint8,uint8,address,uint256,bytes32)').slice(0, 10);
+// OT-RFC-76: against ContextGraphs 10.1.0 the node creates the graph with its publisher list.
+const CREATE_CONTEXT_GRAPH = ethers.id(
+  'createContextGraphWithPublishers((address[],address[],uint256,uint8,uint8,uint256,bytes32))',
+).slice(0, 10);
 
 let snapshotId: string;
 let fake: FakeSigner;
@@ -248,7 +251,7 @@ describe('PCA-backed curated context graph with an external signer', () => {
       'function isAuthorizedAuthor(uint256, address) view returns (bool)',
     ]);
     // OT-RFC-76: any wallet may send and pay; the KA's author must be on the graph's publisher list,
-    // which the registration filled with the author key from the roster.
+    // which the node named at registration: its default agent, the author key.
     for (const payer of payers) expect(await contextGraphs.isAuthorizedPublisher(onChainId, payer.address)).toBe(true);
     expect(await contextGraphs.isAuthorizedAuthor(onChainId, author.address)).toBe(true);
     expect(await contextGraphs.isAuthorizedAuthor(onChainId, payers[1].address)).toBe(false);

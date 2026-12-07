@@ -1959,6 +1959,8 @@ export class ApiClient {
      * {@link registerContextGraph} instead.
      */
     pcaAccountId?: string | number | bigint;
+    /** OT-RFC-76 (ContextGraphs >= 10.1.0): the curated graph's publisher list. Needs `register: true`. */
+    publishers?: string[];
   }, allowedPeers?: string[]): Promise<{
     created: string;
     uri: string;
@@ -1981,6 +1983,7 @@ export class ApiClient {
       ...(options?.register === true ? { register: true } : {}),
       ...(options?.publishPolicy != null ? { publishPolicy: options.publishPolicy } : {}),
       ...(options?.pcaAccountId != null ? { pcaAccountId: options.pcaAccountId.toString() } : {}),
+      ...(options?.publishers ? { publishers: options.publishers } : {}),
     });
   }
 
@@ -1997,6 +2000,7 @@ export class ApiClient {
     accessPolicy?: number;
     publishPolicy?: number;
     pcaAccountId?: string | number | bigint;
+    publishers?: string[];
   }): Promise<{
     registered: string;
     onChainId: string;
@@ -2007,6 +2011,7 @@ export class ApiClient {
       ...(opts?.accessPolicy != null ? { accessPolicy: opts.accessPolicy } : {}),
       ...(opts?.publishPolicy != null ? { publishPolicy: opts.publishPolicy } : {}),
       ...(opts?.pcaAccountId != null ? { pcaAccountId: opts.pcaAccountId.toString() } : {}),
+      ...(opts?.publishers ? { publishers: opts.publishers } : {}),
     });
   }
 

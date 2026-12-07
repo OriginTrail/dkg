@@ -171,11 +171,13 @@ export function registerSetupTools(
       description:
         'Register an existing local context graph on-chain so it can publish to Verifiable Memory. ' +
         'Idempotent when the graph is already registered. `sharing` and `contribution` override the ' +
-        'stored policies when supplied. To use a Publishing Conviction Account, pass its positive decimal ' +
-        '`pcaAccountId`; the registration is forced to curated contribution. The transaction signer must ' +
-        'own that PCA or be a currently registered agent of that exact PCA. An eligible active PCA consumes ' +
-        'one quota-backed registration-deposit waiver, so the signer needs native gas but no separate liquid ' +
-        'TRAC registration deposit.',
+        'stored policies when supplied. A curated graph lists who may author its Knowledge Assets: pass ' +
+        '`publishers`, or leave it out to list this node\'s own keys (ContextGraphs 10.1.0 or later). To have a ' +
+        'Publishing Conviction Account pay, pass its positive decimal `pcaAccountId`; the transaction signer must ' +
+        'own that PCA or be a currently registered agent of that exact PCA. An eligible active PCA consumes one ' +
+        'quota-backed registration-deposit waiver, so the signer needs native gas but no separate liquid TRAC ' +
+        'registration deposit. The PCA gets no right in the graph; before ContextGraphs 10.1.0 it needs curated ' +
+        'contribution.',
       inputSchema: {
         contextGraphId: z.string().min(1).describe(EXISTING_CONTEXT_GRAPH_ID_DESCRIPTION),
         sharing: z
@@ -190,29 +192,26 @@ export function registerSetupTools(
           .string()
           .regex(/^[1-9]\d*$/, 'pcaAccountId must be a positive decimal integer')
           .optional()
-          .describe('Publishing Conviction Account id. Forces curated contribution and requires this node signer to own or be registered to that exact PCA.'),
+          .describe('Publishing Conviction Account id that pays the registration deposit. This node signer must own or be registered to that exact PCA.'),
+        publishers: z
+          .array(z.string())
+          .max(64)
+          .optional()
+          .describe('EVM addresses that may author Knowledge Assets in this curated graph. Default: this node\'s own keys.'),
       },
     },
-    async ({ contextGraphId, sharing, contribution, pcaAccountId }): Promise<ToolResult> => {
+    async ({ contextGraphId, sharing, contribution, pcaAccountId, publishers }): Promise<ToolResult> => {
       const cgId = contextGraphId.trim();
       if (!cgId) return errResult('"contextGraphId" is required.');
-      if (pcaAccountId !== undefined && contribution === 'open') {
-        return errResult('"pcaAccountId" is only valid with curated contribution; use contribution="curators-only".');
-      }
       const accessPolicy = sharing === undefined ? undefined : sharing === 'open' ? 0 : 1;
-      const publishPolicy = pcaAccountId !== undefined
-        ? 0
-        : contribution === undefined
-          ? undefined
-          : contribution === 'open'
-            ? 1
-            : 0;
+      const publishPolicy = contribution === undefined ? undefined : contribution === 'open' ? 1 : 0;
       try {
         const result = await client.registerContextGraph({
           id: cgId,
           ...(accessPolicy !== undefined ? { accessPolicy } : {}),
           ...(publishPolicy !== undefined ? { publishPolicy } : {}),
           ...(pcaAccountId !== undefined ? { pcaAccountId } : {}),
+          ...(publishers !== undefined ? { publishers } : {}),
         });
         if (result.alreadyRegistered) {
           return ok(`Context graph '${cgId}' is already registered on-chain.`);

@@ -31,6 +31,7 @@ export {
   InvalidContextGraphPublishersError,
   MAX_CONTEXT_GRAPH_PUBLISHERS,
   normalizeContextGraphPublishers,
+  publisherListUnsupportedError,
   type ContextGraphPublisherList,
 } from './context-graph-publisher-list.js';
 export {

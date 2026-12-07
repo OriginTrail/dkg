@@ -71,12 +71,13 @@ describe('normalizeContextGraphPublishers', () => {
   });
 
   it('gives the refusal a stable code', () => {
+    let refusal: unknown;
     try {
       normalizeContextGraphPublishers([ethers.ZeroAddress]);
-      expect.unreachable();
     } catch (err) {
-      expect(err).toMatchObject({ code: 'INVALID_CONTEXT_GRAPH_PUBLISHERS', name: 'InvalidContextGraphPublishersError' });
+      refusal = err;
     }
+    expect(refusal).toMatchObject({ code: 'INVALID_CONTEXT_GRAPH_PUBLISHERS', name: 'InvalidContextGraphPublishersError' });
   });
 });
 
