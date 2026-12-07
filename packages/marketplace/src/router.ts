@@ -104,8 +104,11 @@ export interface RouterDeps {
   callOffers?(): Promise<CallServiceOffer[]>;
   /** A seller's answer to `quote`, as it came: the router reads it with `quoteResponseFromWire`. */
   quote(peerId: string, services: string[]): Promise<unknown>;
-  /** Sellers tried first for a service's calls in an epoch: those the plan in force then pins, and since when (`pinnedFromPlan`). */
-  pinned?: (serviceId: string, epoch: number) => Promise<Pins>;
+  /**
+   * Sellers tried first for a service's calls in an epoch: those the plan in force then pins, and since when
+   * (`pinnedFromPlan`). An array, the earlier answer, is the sellers alone, with no `since`.
+   */
+  pinned?: (serviceId: string, epoch: number) => Promise<Pins | readonly bigint[]>;
   /** Milliseconds. */
   clock?: () => number;
 }
@@ -139,7 +142,7 @@ export class Router {
    */
   async pickFor(serviceId: string, epoch: number, maxPricePerUnit: bigint, needs: RouteNeeds = {}): Promise<RoutePick> {
     const now = this.clock();
-    const pins = (await this.deps.pinned?.(serviceId, epoch)) ?? { sellers: [] };
+    const pins = pinsOf(await this.deps.pinned?.(serviceId, epoch));
     const pinned = pins.sellers;
     const stays = this.staysWith(serviceId, pins);
     const outcomes: Outcome[] = [];
@@ -340,6 +343,12 @@ function outcomeOf(quote: QuoteResponse | null, serviceId: string, epoch: number
 /** Whether no seller takes tools, for certain: one serves without them, and every seller is known to take none. */
 function toolsUnsupported(outcomes: readonly Outcome[]): boolean {
   return outcomes.some((o) => o.serves === 'yes') && outcomes.every((o) => o.tools === 'no');
+}
+
+/** `pinned`'s answer as pins: none without one, and an array, the earlier answer, as the sellers alone. */
+function pinsOf(answer: Pins | readonly bigint[] | undefined): Pins {
+  const given = answer ?? { sellers: [] };
+  return 'sellers' in given ? given : { sellers: given };
 }
 
 /** Whether `a` and `b` hold the same sellers. */
