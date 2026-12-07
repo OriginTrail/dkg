@@ -80,15 +80,22 @@ export function registerMarketplaceCommand(program: Command): void {
     .command('set <file>')
     .description('Save a standing plan from the next epoch on, paying nothing for the running epoch unless --add-now says what; the file is { services, source, renew, renewUntilEpoch }')
     .option('--from <epoch>', 'the first epoch it funds: next by default, or a later epoch number')
-    .option('--add-now <file>', "add these services to the running epoch's subscription now, which pays at once; the file is { services }")
-    .option('--key <idempotencyKey>', 'send the addition at most once for this key, so a repeat pays nothing twice')
-    .action((file: string, opts: { from?: string; addNow?: string; key?: string }) => call('POST', '/plan/changes', async () => ({
-      plan: await jsonFile(file),
-      fromEpoch: opts.from ?? 'next',
-      ...(opts.addNow ? { addNow: { epoch: 'current', services: ((await jsonFile(opts.addNow)) as { services?: unknown }).services } } : {}),
-      // A key given goes as it is, an empty one too: the node refuses a key it cannot take, before anything is paid.
-      ...(opts.key !== undefined ? { idempotencyKey: opts.key } : {}),
-    })));
+    .option('--add-now <file>', "add these services to the running epoch's subscription now, which pays at once; the file is { services }; needs --key")
+    .option('--key <idempotencyKey>', 'needed with --add-now: text unique to this addition, which is sent at most once for it; after "not saved", run the same command again with the same key, and use a new key for any other addition')
+    .action((file: string, opts: { from?: string; addNow?: string; key?: string }) => {
+      // A random key of our own would be a new one on every run: running the command again would pay again.
+      if (opts.addNow && opts.key === undefined) {
+        console.error('--add-now needs --key: text unique to this addition, so that running the same command again after "not saved" pays nothing twice');
+        process.exit(1);
+      }
+      return call('POST', '/plan/changes', async () => ({
+        plan: await jsonFile(file),
+        fromEpoch: opts.from ?? 'next',
+        ...(opts.addNow ? { addNow: { epoch: 'current', services: ((await jsonFile(opts.addNow)) as { services?: unknown }).services } } : {}),
+        // A key given goes as it is, an empty one too: the node refuses a key it cannot take, before anything is paid.
+        ...(opts.key !== undefined ? { idempotencyKey: opts.key } : {}),
+      }));
+    });
   plan
     .command('schedule')
     .description('Every payment the renewal job will make: each epoch, what it costs and from where, which are paid, and when it stops')

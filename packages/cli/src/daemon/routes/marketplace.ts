@@ -88,6 +88,7 @@ const REFUSAL_STATUS: Readonly<Record<string, number>> = {
   ZeroSessionKey: 400,
   ConsentMissing: 400,
   InvalidConsentSignature: 400,
+  IdempotencyKeyRequired: 400,
   NodeAdminRequired: 403,
   NotAccountOwner: 403,
   NotSubscriptionBuyer: 403,

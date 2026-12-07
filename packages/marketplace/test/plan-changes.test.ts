@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
  * A plan change against MockChainAdapter: a plan saved from an epoch after the
- * running one pays nothing now; one from the running epoch or before, and an
- * addition for an epoch that is not the running one, are refused before
- * anything is sent or written; an addition is a top-up of the running epoch,
+ * running one pays nothing now; one from the running epoch or before, an
+ * addition without a key, and one for an epoch that is not the running one,
+ * are refused before anything is sent or written, so a retry never pays an
+ * addition twice; an addition is a top-up of the running epoch,
  * sent once per key and before the plan is written, and named with what it
  * paid, by a repeat of its key too; a plan that cannot be written after it is
  * refused, retryable, naming its transaction, and a retry with its key in a
@@ -114,7 +115,7 @@ describe('changePlan', () => {
     await buyer.fund({ epoch: times.epoch, source: { kind: 'wallet' }, services: [{ serviceId: A, serviceClass: 1, value: TRAC, maxPricePerUnit: 1000n }] });
     const topUps = vi.spyOn(chain, 'topUpFromWallet');
     expect(await refusal(changePlan(buyer, { plan: plan(), fromEpoch: 'current' }))).toEqual({ code: 'PlanStartsInRunningEpoch', args: [String(times.epoch)] });
-    expect(await refusal(changePlan(buyer, { plan: plan(), fromEpoch: 'next', addNow: { epoch: times.epoch + 1, services: [service(B, 1n)] } })))
+    expect(await refusal(changePlan(buyer, { plan: plan(), fromEpoch: 'next', addNow: { epoch: times.epoch + 1, services: [service(B, 1n)] }, idempotencyKey: KEY })))
       .toEqual({ code: 'EpochStarted', args: [String(times.epoch + 1)] });
     expect(topUps).not.toHaveBeenCalled();
     expect(await stored()).toBeNull();
@@ -188,9 +189,10 @@ describe('changePlan', () => {
     // The funding used what the wallet approved.
     expect(await chain.getServiceSubscriptionsWalletAllowance(SIGNER.address)).toBe(0n);
     const approve = vi.spyOn(chain, 'approveServiceSubscriptionsWallet');
-    for (const unreadable of ['{', JSON.stringify({ renew: 'yes' })]) {
+    for (const [i, unreadable] of ['{', JSON.stringify({ renew: 'yes' })].entries()) {
       await writeFile(join(dir, 'plan.json'), unreadable);
-      const answer = await changePlan(buyer, { plan: plan(), fromEpoch: 'next', addNow: { epoch: times.epoch, services: [service(B, 1n)] } });
+      // Two additions: a key of its own each.
+      const answer = await changePlan(buyer, { plan: plan(), fromEpoch: 'next', addNow: { epoch: times.epoch, services: [service(B, 1n)] }, idempotencyKey: `${KEY}.${i}` });
       expect(answer.addedNow, unreadable).toMatchObject({ epoch: times.epoch, cost: String(TRAC) });
       expect(approve, unreadable).toHaveBeenLastCalledWith(TRAC, { from: SIGNER.address });
       expect(await stored(), unreadable).toMatchObject({ fromEpoch: times.epoch + 1 });
@@ -208,9 +210,11 @@ describe('changePlan', () => {
     expect(topUps).toHaveBeenCalledTimes(1);
     expect(await budgetOf(B)).toBe(2n * TRAC);
     expect((await stored()).fromEpoch).toBe(times.epoch + 1);
-    // Without a key, each request is a top-up of its own, as a top-up without a key is; its answer names its cost.
+    // Another addition needs a key of its own: without one it is refused before anything is sent.
     const { idempotencyKey: _key, ...unkeyed } = request;
-    expect((await changePlan(buyer, unkeyed)).addedNow).toMatchObject({ epoch: times.epoch, cost: String(2n * TRAC) });
+    expect(await refusal(changePlan(buyer, unkeyed))).toEqual({ code: 'IdempotencyKeyRequired', args: [] });
+    expect(topUps).toHaveBeenCalledTimes(1);
+    expect((await changePlan(buyer, { ...request, idempotencyKey: `${KEY}.2` })).addedNow).toMatchObject({ epoch: times.epoch, cost: String(2n * TRAC) });
     expect(topUps).toHaveBeenCalledTimes(2);
     expect(await budgetOf(B)).toBe(4n * TRAC);
   });
@@ -271,7 +275,7 @@ describe('changePlan', () => {
   });
 
   it('refuses an addition to an epoch that has no subscription, as a top-up is refused, and writes nothing', async () => {
-    expect((await refusal(changePlan(buyer, { plan: plan(), fromEpoch: 'next', addNow: { epoch: 'current', services: [service(B, 1n)] } })))?.code)
+    expect((await refusal(changePlan(buyer, { plan: plan(), fromEpoch: 'next', addNow: { epoch: 'current', services: [service(B, 1n)] }, idempotencyKey: KEY })))?.code)
       .toBe('SubscriptionNotFound');
     expect(await stored()).toBeNull();
   });
@@ -294,6 +298,27 @@ describe('changePlan', () => {
     expect(await refusal(changePlan(buyer, { plan: plan(), fromEpoch: 'next' }))).toEqual({ code: 'PlanNotSaved', args: [] });
   });
 
+  it('refuses an addition without a key before sending or writing anything, so no retry of it can pay twice', async () => {
+    await buyer.fund({ epoch: times.epoch, source: { kind: 'wallet' }, services: [{ serviceId: A, serviceClass: 1, value: TRAC, maxPricePerUnit: 1000n }] });
+    const topUps = vi.spyOn(chain, 'topUpFromWallet');
+    // The plan cannot be written, as above, where a keyed addition is then refused, retryable.
+    const write = vi.spyOn(buyer.store, 'writePlan').mockRejectedValue(new Error('ENOSPC: no space left on device'));
+    const request = { plan: plan(), fromEpoch: 'next', addNow: { epoch: 'current', services: [service(B, 2n)] } };
+    // Sent, and sent again as a retry would be: refused each time, before the top-up and the plan's write.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect(await refusal(changePlan(buyer, request))).toEqual({ code: 'IdempotencyKeyRequired', args: [] });
+    }
+    expect(topUps).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+    expect(await budgetOf(B)).toBe(0n);
+    expect(await stored()).toBeNull();
+    // A change without an addition needs no key.
+    write.mockRestore();
+    expect((await changePlan(buyer, { plan: plan(), fromEpoch: 'next' })).fromEpoch).toBe(times.epoch + 1);
+    expect((await stored()).fromEpoch).toBe(times.epoch + 1);
+    expect(topUps).not.toHaveBeenCalled();
+  });
+
   it('answers a change it made as made, naming its transaction and cost, when reading back the plan and its schedule fails', async () => {
     await buyer.fund({ epoch: times.epoch, source: { kind: 'wallet' }, services: [{ serviceId: A, serviceClass: 1, value: TRAC, maxPricePerUnit: 1000n }] });
     const write = buyer.store.writePlan.bind(buyer.store);
@@ -304,16 +329,17 @@ describe('changePlan', () => {
       const timeout = new Error('timeout');
       timedOut = [vi.spyOn(chain, 'getEpochTimes').mockRejectedValue(timeout), vi.spyOn(chain, 'getSubscription').mockRejectedValue(timeout)];
     });
-    const request = { plan: plan(), fromEpoch: 'next', addNow: { epoch: 'current', services: [service(B, 2n)] } };
+    const request = { plan: plan(), fromEpoch: 'next', addNow: { epoch: 'current', services: [service(B, 2n)] }, idempotencyKey: KEY };
     const made = { plan: null, fromEpoch: times.epoch + 1, schedule: null, addedNow: { epoch: times.epoch, txHash: expect.stringMatching(/^0x[0-9a-f]+$/), cost: String(2n * TRAC), costTrac: '2.0' } };
-    // Without a key, a failure would have the caller send it again, and pay again.
-    expect(await changePlan(buyer, request)).toEqual(made);
+    // Its cost is what its top-up paid, kept with the key: no read of the chain names it.
+    const first = await changePlan(buyer, request);
+    expect(first).toEqual(made);
     expect(await budgetOf(B)).toBe(2n * TRAC);
     expect((await stored()).fromEpoch).toBe(times.epoch + 1);
-    // With a key too: its cost is what its top-up paid, kept with the key.
+    // A repeat, as a caller that lost that answer sends it, names the same and pays nothing twice.
     for (const read of timedOut) read.mockRestore();
-    expect(await changePlan(buyer, { ...request, idempotencyKey: KEY })).toEqual(made);
-    expect(await budgetOf(B)).toBe(4n * TRAC);
+    expect(await changePlan(buyer, request)).toEqual({ ...made, addedNow: first.addedNow });
+    expect(await budgetOf(B)).toBe(2n * TRAC);
   });
 
   describe('a retry with the key after the epoch rolls over and the node restarts', () => {
@@ -366,7 +392,7 @@ describe('changePlan', () => {
 
   describe('and the renewal job, the plan before in force at once with A, B and C, and the running epoch funded with A alone', () => {
     const C = `0x${'0c'.repeat(32)}`;
-    const change = { plan: plan(), fromEpoch: 'next', addNow: { epoch: 'current', services: [service(B, 2n)] } };
+    const change = { plan: plan(), fromEpoch: 'next', addNow: { epoch: 'current', services: [service(B, 2n)] }, idempotencyKey: KEY };
     const settled = () => new Promise((resolve) => setTimeout(resolve, 200));
 
     beforeEach(async () => {
