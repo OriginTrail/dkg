@@ -21,20 +21,12 @@ If the Node UI injects a target context graph for the turn, use that target dire
 
 ### Context Graph IDs
 
-For write or mutation routes, always pass the injected target context graph id,
-an exact existing context graph id from `dkg_list_context_graphs` /
-`GET /api/context-graph/list`, or the full `did:dkg:context-graph:<id>` URI.
+For writes and mutations, pass the injected target, an exact context graph ID from `dkg_list_context_graphs` / `GET /api/context-graph/list`, or its full `did:dkg:context-graph:<id>` URI.
 
-- A context graph created locally can have a bare canonical id, for example
-  `local-notes`, with full URI `did:dkg:context-graph:local-notes`.
-- A joined or curated context graph can have a curator-scoped canonical id, for
-  example `0x1234567890abcdef1234567890abcdef12345678/team-notes`, with full
-  URI `did:dkg:context-graph:0x1234567890abcdef1234567890abcdef12345678/team-notes`.
+- Local graphs can have bare IDs: `local-notes`, with URI `did:dkg:context-graph:local-notes`.
+- Joined or curated graphs can have curator-scoped IDs: `0x1234567890abcdef1234567890abcdef12345678/team-notes`, with URI `did:dkg:context-graph:0x1234567890abcdef1234567890abcdef12345678/team-notes`.
 
-Do not guess from the display name, shorten a curator-scoped id, or pass only a
-suffix slug such as `team-notes` when the listed id is
-`0x.../team-notes`. Write routes reject unknown, ambiguous, or non-canonical
-targets before writing so they cannot accidentally create shadow context graphs.
+Do not guess from display names, shorten curator-scoped IDs, or pass `team-notes` for `0x.../team-notes`. Write routes reject unknown, ambiguous, or non-canonical targets before writing to prevent shadow context graphs.
 
 ## 1a. Operating the node (install, update, troubleshoot)
 
@@ -949,13 +941,9 @@ This entire surface was empirically driven by [PR #720](https://github.com/Origi
 5. **Share** to SWM when ready for peers (`POST /api/knowledge-assets/{name}/swm/share`, `entities: "all"`)
 6. **Publish** the sealed assertion to VM (`POST /api/knowledge-assets/{name}/vm/publish`) — mints on chain and returns the **UAL** in the response body (`{ kaId, ual, txHash, ... }`); store the UAL to reference the asset later. **On a brand-new project** the CG isn't registered on-chain yet — `vm/publish` now **auto-registers** it on first publish (no flag needed; see §5 "Registering the CG for VM").
 
-> Shortcut: a full `swm/share` **seals by default**, so steps 4–5 collapse into a single
-> `swm/share` for the common case (see §5 VM). The explicit finalize in step 4 is still
-> available when you want custom attestation options. You can also pass `quads` directly to
-> `dkg_knowledge_asset_create` (step 2) to write+seal in one call (stops at a sealed WM
-> draft) — add **`alsoShareSwm:true`** to also share to SWM in the same call, landing a
-> publish-ready KA (`dkg_knowledge_asset_create({ quads, alsoShareSwm:true })`). It stops at
-> SWM; mint with `dkg_knowledge_asset_publish` (which auto-registers a never-registered CG).
+> Shortcut: a full `swm/share` **seals by default**, combining steps 4–5 (see §5 VM). Explicit finalize remains available for custom attestation options.
+> Pass `quads` to `dkg_knowledge_asset_create` to write and seal in one call, stopping at a sealed WM draft. Add **`alsoShareSwm:true`** to also share it: `dkg_knowledge_asset_create({ quads, alsoShareSwm:true })`.
+> This stops at SWM; mint with `dkg_knowledge_asset_publish`, which auto-registers a never-registered CG.
 
 **Private project for me alone (the default):**
 
