@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, StatementSync } from 'node:sqlite';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
@@ -11,6 +11,7 @@ import {
   SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1,
   SwmAuthorInventoryCodecErrorV1,
   canonicalizeSwmAuthorInventoryRowsBytesV1,
+  computeControlObjectDigestHex,
   computeSwmAuthorInventoryScopeDigestV1,
   type EvmAddressV1,
   type SwmAuthorInventoryRowV1,
@@ -437,6 +438,19 @@ describe('registered private SWM inventories that outgrow the flat head', () => 
     expect(store.readSwmAuthorInventoryRowV1(SCOPE_DIGEST, AUTHOR, row(0).kaUal)).toEqual(row(0));
   });
 
+  it('plans a share from one read of its head and checks the head once more at commit', async () => {
+    const { store } = await pagedInventory([0, 1, 2]);
+    let headReads = 0;
+    const get = StatementSync.prototype.get as (this: StatementSync, ...params: unknown[]) => unknown;
+    vi.spyOn(StatementSync.prototype, 'get').mockImplementation(function (this: StatementSync, ...params: unknown[]) {
+      if (this.sourceSQL.startsWith('SELECT head_json FROM rfc64_swm_paged_heads')) headReads += 1;
+      return get.apply(this, params);
+    } as never);
+    expect(await maintainLaneSwmInventoryV1(store, PRIVATE_LANE, upsert(row(3)))).toMatchObject({ status: 'applied', attempts: 1 });
+    expect(headReads).toBe(2);
+    expect(store.readSwmAuthorInventoryRowV1(SCOPE_DIGEST, AUTHOR, row(3).kaUal)).toEqual(row(3));
+  });
+
   it('gives up as a retryable persistence failure when the head keeps moving', async () => {
     const { store } = await pagedInventory([0, 1, 2]);
     let competing = 20;
@@ -534,12 +548,35 @@ describe('paged inventory heads', () => {
     for (const value of [null, 42, Buffer.from(text)]) expect(() => decodeStoredPagedInventoryHead(value)).toThrow(/stored/);
   });
 
-  it('refuses a signed head whose root breaks the page rules', async () => {
+  it('signs only a head its own parser accepts, and never asks the signer for one it would refuse', async () => {
+    const signDigest = signer();
+    const input = { namespace: SCOPE_DIGEST, scope: SCOPE, issuer: AUTHOR, root: null, previous: null, issuedAt: ISSUED_AT,
+      signer: { issuer: AUTHOR, signDigest } };
+    const head = await signPagedInventoryHead(input);
+    expect(decodeStoredPagedInventoryHead(JSON.stringify(head), { namespace: SCOPE_DIGEST, issuer: AUTHOR })).toEqual(head);
+    const otherAuthor = { ...SCOPE, authorAddress: OTHER_AUTHOR };
+    const refused: ReadonlyArray<readonly [Partial<typeof input>, RegExp]> = [
+      [{ root: { id: 'a', digest: 'cd'.repeat(32), count: 1 } as never }, /root/],
+      [{ root: { id: 'a'.repeat(64), digest: 'cd'.repeat(32), count: 2 } as never }, /root/],
+      [{ namespace: computeSwmAuthorInventoryScopeDigestV1(PUBLIC_SCOPE) }, /scope/],
+      [{ scope: otherAuthor, namespace: computeSwmAuthorInventoryScopeDigestV1(otherAuthor) }, /scope/],
+    ];
+    for (const [change, refusal] of refused) await expect(signPagedInventoryHead({ ...input, ...change })).rejects.toThrow(refusal);
+    expect(signDigest).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses a head its author signed elsewhere whose root breaks the page rules', async () => {
+    const signedElsewhere = async (root: unknown) => {
+      const unsigned = { objectType: 'SwmAuthorInventoryHeadV3', issuer: AUTHOR, signatureSuite: 'eip191-personal-sign-digest-v1',
+        signatureEvidence: { kind: 'none' }, payload: { namespace: SCOPE_DIGEST, scope: { ...SCOPE }, version: '0',
+          previousHeadDigest: null, issuedAt: ISSUED_AT, root } } as const;
+      const objectDigest = computeControlObjectDigestHex(unsigned);
+      return { ...unsigned, objectDigest, signature: await wallet.signMessage(ethers.getBytes(objectDigest)) };
+    };
+    // The same envelope with no root parses, so each refusal below is its root's.
+    expect(parsePagedInventoryHead(await signedElsewhere(null)).payload.root).toBeNull();
     for (const root of [{ id: 'a', digest: 'cd'.repeat(32), count: 1 }, { id: 'a'.repeat(64), digest: 'cd'.repeat(32), count: 2 }]) {
-      const head = await signPagedInventoryHead({
-        namespace: SCOPE_DIGEST, scope: SCOPE, issuer: AUTHOR, root, previous: null, issuedAt: ISSUED_AT,
-        signer: { issuer: AUTHOR, signDigest: (digest) => wallet.signMessage(digest) },
-      });
+      const head = await signedElsewhere(root);
       expect(() => parsePagedInventoryHead(head)).toThrow(/root/);
     }
   });
