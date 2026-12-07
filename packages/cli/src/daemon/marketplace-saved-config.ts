@@ -4,9 +4,10 @@
  * The node config's `marketplace` block (OT-RFC-27) as the running node applies it, and as the marketplace's settings
  * routes save it. The node reads the block only when it starts, so the first save keeps the block it started with:
  * what runs until it restarts. Saves take turns with each other and with every other save of the node config
- * (`inConfigSaveTurn`), so none writes an older copy over a change another made. A save writes the rest of the config
- * as its file holds it then, so a setting another process saved since the node started (`dkg subscribe --save`, say)
- * is kept. The config is written through a file beside it that replaces it once written, with the old file's owner,
+ * (`inConfigSaveTurn`), so none writes an older copy over a change another made. A save starts from the config as its
+ * file holds it then, its block included, so a setting another process saved (`dkg subscribe --save`, say), or an edit
+ * made to the file by hand, since the node started is kept. The config is written through a file beside it that
+ * replaces it once written, with the old file's owner,
  * group and permissions, so a save that fails, partway or not, leaves it as it was. What the saved block changes is
  * answered beside what runs.
  */
@@ -107,15 +108,16 @@ export function marketplaceRestartNeeded(config: Pick<DkgConfig, 'marketplace'>)
 
 /**
  * Save the block `change` makes of the block saved now, in its turn among all saves of the config (`inConfigSaveTurn`),
- * and return it. The block is the daemon's own, as none but its routes change it; the rest of the config is the one
- * its file holds when the turn comes (`savedConfigFile`), which a separate command may have saved since the node read
- * it, and `save` is given that with the new block. The change, its save and keeping the block are one turn, so no
- * other save keeps a block that was not saved. A change that throws, or a save that fails, saves nothing.
+ * and return it. The block saved now, and the rest of the config, are the ones the config file holds when the turn
+ * comes (`savedConfigFile`), which a separate command or an edit by hand may have changed since the node read it; with
+ * no config file, the block is the daemon's own. `save` is given that config with the new block. The block the node
+ * started with is kept apart, as what runs. The change, its save and keeping the block are one turn, so no other save
+ * keeps a block that was not saved. A change that throws, or a save that fails, saves nothing.
  */
 export async function saveMarketplaceBlock<T>(config: DkgConfig, change: (saved: unknown) => T, save = saveConfigAtomically): Promise<T> {
   return inConfigSaveTurn(async () => {
-    const next = change(config.marketplace);
     const file = await savedConfigFile(new DkgHomeFiles().home);
+    const next = change(file === undefined ? config.marketplace : file.marketplace);
     if (!started.has(config)) started.set(config, { marketplace: structuredClone(config.marketplace) });
     await save({ ...file, marketplace: next as DkgConfig['marketplace'] } as DkgConfig);
     config.marketplace = next as DkgConfig['marketplace'];
@@ -124,11 +126,11 @@ export async function saveMarketplaceBlock<T>(config: DkgConfig, change: (saved:
 }
 
 /**
- * The config as its file holds it now, as the node reads it (config.json, then config.yaml), or none when there is
- * neither. A file that cannot be read or does not hold a config is an error, so no save writes over it; the error
- * names the file alone, as a parser's words may quote what it holds, keys and all.
+ * The config as its file holds it now, as the node reads it (config.json, then config.yaml), or `undefined` when there
+ * is neither; an empty file holds an empty config. A file that cannot be read or does not hold a config is an error,
+ * so no save writes over it; the error names the file alone, as a parser's words may quote what it holds, keys and all.
  */
-async function savedConfigFile(home: string): Promise<Partial<DkgConfig>> {
+async function savedConfigFile(home: string): Promise<Partial<DkgConfig> | undefined> {
   for (const source of configFileSources(home)) {
     let held: unknown;
     try {
@@ -141,7 +143,7 @@ async function savedConfigFile(home: string): Promise<Partial<DkgConfig>> {
     if (typeof held !== 'object' || Array.isArray(held)) throw new Error(`The node's ${basename(source.path)} does not hold a config, so nothing is saved`);
     return held as Partial<DkgConfig>;
   }
-  return {};
+  return undefined;
 }
 
 /**
