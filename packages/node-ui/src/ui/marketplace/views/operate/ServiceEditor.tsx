@@ -27,13 +27,15 @@ export function ServiceEditor({ service: s, status, onClose, onSaved }: {
   const kept = { capacity: s.pendingSettings?.capacity ?? s.capacity, tools: s.pendingSettings?.tools ?? s.tools };
   const [price, setPrice] = useState(editOfPrice(s.nextPrice, s.unit));
   const [standing, setStanding] = useState(true);
-  const [capacity, setCapacity] = useState(String(kept.capacity));
+  // Settings that state no limit on calls at once (a model's may) leave the field empty.
+  const [capacity, setCapacity] = useState(kept.capacity === null ? '' : String(kept.capacity));
   const [tools, setTools] = useState(!!kept.tools);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<unknown>(null);
   const wei = weiOfPrice(price, s.unit);
-  const cap = Number(capacity);
-  const capOk = Number.isInteger(cap) && cap >= 1 && cap <= 1_024;
+  // Left empty, a service without a limit keeps none: a save then names no capacity. A stated limit takes a number.
+  const cap = capacity.trim() === '' ? null : Number(capacity);
+  const capOk = cap === null ? kept.capacity === null : Number.isInteger(cap) && cap >= 1 && cap <= 1_024;
   const priceChanged = !!wei && (wei !== BigInt(s.nextPrice) || standing !== s.standing);
   const settingsChanged = capOk && (cap !== kept.capacity || (s.kind === 'model' && tools !== !!kept.tools));
   const save = async () => {
@@ -43,7 +45,7 @@ export function ServiceEditor({ service: s, status, onClose, onSaved }: {
       const vars = { name: s.name, n: next, price: priceText(wei, s.unit) };
       const lines: SavedLine[] = [];
       // Its settings go to the node config, which the node may apply only once it restarts.
-      const edited = settingsChanged ? await pendingApi.editService(s.serviceId, { capacity: cap, ...(s.kind === 'model' ? { tools } : {}) }) : null;
+      const edited = settingsChanged ? await pendingApi.editService(s.serviceId, { ...(cap !== null ? { capacity: cap } : {}), ...(s.kind === 'model' ? { tools } : {}) }) : null;
       // The node's price route sets the next epoch's price; a node that keeps no standing price answers without `standing`.
       const priced = priceChanged ? await marketplaceApi.setNextPrice(s.serviceId, { price: wei.toString(), standing }) : null;
       if (priced) lines.push({ key: !standing ? 'services.saved.once' : priced.standing === true ? 'services.saved' : 'services.saved.nextonly', vars });
@@ -84,7 +86,8 @@ export function ServiceEditor({ service: s, status, onClose, onSaved }: {
       </div>
       <label className="mkt-field">
         <span data-copy="editor.capacity">{copy('editor.capacity')}</span>
-        <input className="ds-input mkt-input mkt-input--short mkt-mono" inputMode="numeric" value={capacity} aria-invalid={!capOk} data-testid="mkt-editor-capacity" onChange={(e) => setCapacity(e.target.value)} />
+        <input className="ds-input mkt-input mkt-input--short mkt-mono" inputMode="numeric" value={capacity} aria-invalid={!capOk} data-testid="mkt-editor-capacity" onChange={(e) => setCapacity(e.target.value)}
+          placeholder={kept.capacity === null ? copy('capacity.none') : undefined} />
       </label>
       {s.kind === 'model' && (
         <label className="mkt-check"><input type="checkbox" checked={tools} data-testid="mkt-editor-tools" onChange={(e) => setTools(e.target.checked)} /><span data-copy="editor.tools">{copy('editor.tools')}</span></label>
@@ -112,7 +115,7 @@ export function ViewOffer({ service: s, signedAt, onClose }: { service: SellerSe
         { key: 'offer.signed', value: signedAt },
         { key: 'offer.sells', value: <span className="mkt-mono" title={s.target}>{s.target}</span> },
         { key: 'offer.price', value: priceText(s.price, s.unit) },
-        { key: 'offer.capacity', value: String(s.capacity) },
+        { key: 'offer.capacity', value: s.capacity === null ? copy('capacity.none') : String(s.capacity) },
       ]} />
       <p className="mkt-muted mkt-xs" data-copy="offer.note">{copy('offer.note')}</p>
       <div className="mkt-fork"><button type="button" className="ds-btn" data-copy="ctl.done" onClick={onClose}>{copy('ctl.done')}</button></div>

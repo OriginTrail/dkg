@@ -141,6 +141,49 @@ describe('marketplace Operate › Services', () => {
     expect(byTestId(c, `mkt-svc-pending-${FIXTURE_IDS.qwen14b}`)).toBeNull();
   });
 
+  it('says a model service whose settings state no limit on calls at once has none, not "up to null"', async () => {
+    editedNode('active', (method, url, body) => {
+      if (method === 'GET' && url === '/api/marketplace/seller/offerings') {
+        for (const s of body.services as Array<Record<string, unknown>>) if (s.serviceId === FIXTURE_IDS.qwen14b) s.capacity = null;
+      }
+    });
+    const c = await render(operate());
+    await waitForText(c, 'qwen2.5-14b-instruct');
+    const line = text(c, `mkt-svc-${FIXTURE_IDS.qwen14b}`);
+    expect(line).toContain('no set limit on calls at once');
+    expect(line).not.toContain('null');
+    // A service with a stated limit still says it.
+    expect(text(c, `mkt-svc-${FIXTURE_IDS.qwen7b}`)).toContain('up to 4 calls at once');
+  });
+
+  it('edits a model service whose settings state no limit on calls at once, and keeps it without one', async () => {
+    const writes = editedNode('active', (method, url, body) => {
+      if (method === 'GET' && url === '/api/marketplace/seller/offerings') {
+        for (const s of body.services as Array<Record<string, unknown>>) if (s.serviceId === FIXTURE_IDS.qwen14b) s.capacity = null;
+      }
+    });
+    const c = await render(operate());
+    await waitForText(c, 'qwen2.5-14b-instruct');
+    await click(byTestId(c, `mkt-svc-edit-${FIXTURE_IDS.qwen14b}`));
+    const field = byTestId(c, 'mkt-editor-capacity') as HTMLInputElement;
+    expect(field.value).toBe('');
+    expect(field.placeholder).toBe('No set limit');
+    expect(field.getAttribute('aria-invalid')).toBe('false');
+    await type(byTestId(c, 'mkt-editor-price'), '0.55');
+    await click(byTestId(c, 'mkt-editor-tools'));
+    await click(byTestId(c, 'mkt-editor-save'));
+    await waitForText(c, 'Saved. qwen2.5-14b-instruct costs 0.55 µTRAC/tok from epoch 665 on.');
+    // The settings it saves name the tools alone, so the service stays without a limit.
+    expect(writes.map((w) => `${w.method} ${w.url}`)).toEqual([`PUT /api/marketplace/seller/offerings/${FIXTURE_IDS.qwen14b}`, `PUT /api/marketplace/seller/offerings/${FIXTURE_IDS.qwen14b}/price`]);
+    expect(writes.map((w) => w.body)).toEqual([{ tools: false }, { price: '550000000000', standing: true }]);
+
+    await click(byTestId(c, `mkt-svc-offer-${FIXTURE_IDS.qwen14b}`));
+    const offer = text(c, `mkt-svc-offerview-${FIXTURE_IDS.qwen14b}`);
+    expect(offer).toContain('Calls at onceNo set limit');
+    expect(offer).not.toContain('null');
+    expect(c.textContent).not.toContain(MISSING_COPY);
+  });
+
   it('says other sellers\' prices are not known while the node does not buy, which is where it reads them', async () => {
     editedNode('active', (method, url, body) => {
       if (method === 'GET' && url === '/api/marketplace/seller/offerings') for (const s of body.services as Array<Record<string, unknown>>) s.others = null;
