@@ -3,11 +3,13 @@
  * `POST /api/marketplace/plan/changes` and `GET /api/marketplace/plan/schedule`
  * against MockChainAdapter: a change needs the node-admin token and saves a
  * plan from an epoch after the running one, paying nothing now; it adds to
- * the running epoch only what it names, once per key; its refusals map to
+ * the running epoch only what it names, once per key, and only with one,
+ * refusing an addition without a key as a bad request; its refusals map to
  * their statuses, a plan it cannot write after an addition as retryable; the
  * schedule reads with any valid token; `PUT /plan` saves a plan in force at
  * once, as before, whatever `fromEpoch` its body carries; and `dkg marketplace
- * plan set` saves through the change from the next epoch.
+ * plan set` saves through the change from the next epoch, and refuses
+ * `--add-now` without `--key` before reading a file or sending anything.
  */
 import { EventEmitter } from 'node:events';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -91,7 +93,7 @@ describe('POST /api/marketplace/plan/changes', () => {
     expect(schedule.body.steps.map((s: { fromEpoch: number; state: string }) => [s.fromEpoch, s.state])).toEqual([[times.epoch + 1, 'scheduled'], [31, 'none']]);
   });
 
-  it('adds to the running epoch only what it names, once per key', async () => {
+  it('adds to the running epoch only what it names, once per key, and only with a key', async () => {
     expect((await api('POST', '/api/marketplace/subscriptions', { epoch: 'current', source: { kind: 'wallet' }, services: [service(A, 10n)] })).status).toBe(200);
     const topUps = vi.spyOn(chain, 'topUpFromWallet');
     const request = { plan: { ...plan, services: [service(A, 10n), service(B, 5n)] }, fromEpoch: 'next', addNow: { epoch: times.epoch, services: [service(B, 5n)] }, idempotencyKey: KEY };
@@ -99,17 +101,22 @@ describe('POST /api/marketplace/plan/changes', () => {
     expect(first).toMatchObject({ status: 200, body: { addedNow: { epoch: times.epoch, cost: String(5n * TRAC), costTrac: '5.0' } } });
     expect(await change(request)).toMatchObject({ status: 200, body: { addedNow: first.body.addedNow } });
     expect(topUps).toHaveBeenCalledTimes(1);
+    // Without a key it is refused before anything is sent: a retry of it could not tell it from a second addition.
+    expect(await change({ plan: request.plan, fromEpoch: request.fromEpoch, addNow: request.addNow })).toEqual({
+      status: 400, body: { error: 'IdempotencyKeyRequired()', code: 'IdempotencyKeyRequired', retryable: false },
+    });
+    expect(topUps).toHaveBeenCalledTimes(1);
   });
 
   it('maps its refusals: the running epoch as a conflict, a bad body as 400, a plan it cannot write as retryable', async () => {
     expect(await change({ plan, fromEpoch: times.epoch })).toEqual({
       status: 409, body: { error: `PlanStartsInRunningEpoch(${times.epoch})`, code: 'PlanStartsInRunningEpoch', args: [String(times.epoch)], retryable: false },
     });
-    expect(await change({ plan, fromEpoch: 'next', addNow: { epoch: times.epoch + 1, services: [service(B, 1n)] } }))
+    expect(await change({ plan, fromEpoch: 'next', addNow: { epoch: times.epoch + 1, services: [service(B, 1n)] }, idempotencyKey: KEY }))
       .toMatchObject({ status: 409, body: { code: 'EpochStarted', args: [String(times.epoch + 1)], retryable: false } });
     expect(await change({ plan, fromEpoch: 'someday' })).toMatchObject({ status: 400, body: { code: 'InvalidRequest', error: 'fromEpoch must be next or an epoch number' } });
     expect(await change('not json')).toMatchObject({ status: 400, body: { code: 'InvalidRequest' } });
-    expect((await change({ plan, fromEpoch: 'next', addNow: { epoch: 'current', services: [service(B, 1n)] } })).body).toMatchObject({ code: 'SubscriptionNotFound' });
+    expect((await change({ plan, fromEpoch: 'next', addNow: { epoch: 'current', services: [service(B, 1n)] }, idempotencyKey: KEY })).body).toMatchObject({ code: 'SubscriptionNotFound' });
     vi.spyOn(buyer!.store, 'writePlan').mockRejectedValueOnce(new Error('ENOSPC: no space left on device'));
     expect(await change({ plan, fromEpoch: 'next' })).toEqual({ status: 503, body: { error: 'PlanNotSaved()', code: 'PlanNotSaved', retryable: true } });
   });
@@ -161,6 +168,13 @@ describe('dkg marketplace plan', () => {
     await run('set', planFile, '--from', '12', '--add-now', addFile, '--key', KEY);
     // An empty key, as an empty shell variable gives it, is sent for the node to refuse, not dropped.
     await run('set', planFile, '--add-now', addFile, '--key', '');
+    // No key at all: refused before either file is read (these do not exist) or anything is sent.
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => { throw new Error('exit:1'); }) as typeof process.exit);
+    await expect(run('set', join(dir, 'missing-plan.json'), '--add-now', join(dir, 'missing-add-now.json'))).rejects.toThrow('exit:1');
+    expect(exit).toHaveBeenCalledWith(1);
+    expect(error).toHaveBeenCalledWith(expect.stringMatching(/^--add-now needs --key/));
+    exit.mockRestore();
     await run('schedule');
     expect(calls).toEqual([
       ['POST', '/plan/changes', { plan, fromEpoch: 'next' }],
