@@ -70,7 +70,7 @@ export function summarizeSwmAuthorInventoriesV1(heads: SwmInventoryHeadsV1): rea
   }
   // Activation drops the flat copy; should one remain, the pages are current.
   for (const head of heads.paged) {
-    const scopeDigest = head.payload.namespace as Digest32V1;
+    const scopeDigest = head.payload.namespace;
     summaries.set(scopeDigest, Object.freeze({
       scope: Object.freeze({ ...head.payload.scope }) as SwmAuthorInventoryScopeV1,
       scopeDigest,
@@ -78,7 +78,7 @@ export function summarizeSwmAuthorInventoriesV1(heads: SwmInventoryHeadsV1): rea
       headType: 'SwmAuthorInventoryHeadV3' as const,
       rows: head.payload.root?.count ?? 0,
       version: head.payload.version,
-      headDigest: head.objectDigest as Digest32V1,
+      headDigest: head.objectDigest,
       issuedAt: head.payload.issuedAt,
       conversion: null,
     }));
