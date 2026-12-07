@@ -12,7 +12,7 @@
  * each, which refuse what is not a number before they send it.
  */
 import { EventEmitter } from 'node:events';
-import { lstat, mkdtemp, readdir, readFile, rename, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdtemp, readdir, readFile, rename, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -268,6 +268,7 @@ describe('a write whose answer the chain cannot give', () => {
     await expect(readFile(join(home, 'config.json'))).rejects.toMatchObject({ code: 'ENOENT' });
     expect(config.marketplace).toEqual(before);
   });
+
 });
 
 describe('saving the block', () => {
@@ -394,6 +395,29 @@ describe('saving the block', () => {
     expect(after.ino).not.toBe(before.ino);
     expect(after.mode & 0o777).toBe(0o600);
     expect((await saved()).marketplace).toEqual({ enabled: false, fx: { tracUsd: 0.4, source: 'operator', asOf: expect.any(Number) } });
+  });
+
+  it('makes config.json with the permissions of the config file the node reads, or the owner alone when there is none', async () => {
+    const json = join(home, 'config.json');
+    const yaml = join(home, 'config.yaml');
+    const modeOf = async (path: string) => (await stat(path)).mode & 0o777;
+    // What a file made with `mode` gets, after the process's umask takes its bits away.
+    const madeWith = async (mode: number) => {
+      const probe = join(dir, `probe-${mode.toString(8)}`);
+      await writeFile(probe, '', { mode });
+      return modeOf(probe);
+    };
+    expect(await api('PUT', '/api/marketplace/settings', { tracUsd: 0.4 })).toMatchObject({ status: 200 });
+    expect(await modeOf(json)).toBe(0o600);
+    // A node set up from config.yaml, readable by its owner alone or by its group too.
+    for (const [mode, tracUsd] of [[0o600, 0.5], [0o640, 0.6]] as const) {
+      await rm(json);
+      await writeFile(yaml, 'nodeRole: core\n');
+      await chmod(yaml, mode);
+      expect(await api('PUT', '/api/marketplace/settings', { tracUsd })).toMatchObject({ status: 200 });
+      expect(await modeOf(json)).toBe(await madeWith(mode));
+      expect((await saved()).marketplace).toMatchObject({ fx: { tracUsd } });
+    }
   });
 });
 

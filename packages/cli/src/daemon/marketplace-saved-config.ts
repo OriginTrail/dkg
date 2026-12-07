@@ -17,6 +17,7 @@ import {
   type ServiceEdit,
 } from '@origintrail-official/dkg-marketplace';
 import { DkgHomeFiles, type DkgConfig } from '../config.js';
+import { configFileSources } from '../config-file-source.js';
 import { inConfigSaveTurn } from '../config-saves.js';
 import { writeFileAtomicWith } from './atomic-write.js';
 
@@ -34,19 +35,29 @@ export interface ConfigFileIo {
  * Save the whole config, as `saveConfig` writes it, to a file beside it that is renamed over it once written, so a
  * write that fails partway, on a full disk say, leaves the saved config whole; the file it wrote in part is removed.
  * A config that is a link stays one: the file it points to is the one replaced. The new file keeps the old one's
- * permissions. It takes no turn of its own: call it in one (`inConfigSaveTurn`), as `saveMarketplaceBlock` calls
- * its save.
+ * permissions; a config.json it makes takes those of the config file the node reads (config.yaml, say), or the
+ * owner's alone (0600) when there is none, so the keys a config holds are never left readable by more users than
+ * before. It takes no turn of its own: call it in one (`inConfigSaveTurn`), as `saveMarketplaceBlock` calls its save.
  */
 export async function saveConfigAtomically(config: DkgConfig, io: ConfigFileIo = { writeFile, rename, unlink }): Promise<void> {
   const files = new DkgHomeFiles();
   await mkdir(files.home, { recursive: true });
   const path = await realpath(files.configPath).catch(() => files.configPath);
-  const mode = await stat(path).then((held) => held.mode & 0o777, () => undefined);
+  const mode = await modeOfFirst([path, ...configFileSources(files.home).map((source) => source.path)]);
   const written = (part: string, data: string) => io.writeFile(part, data, { mode }).catch(async (err: unknown) => {
     await io.unlink(part).catch(() => undefined);
     throw err;
   });
   await writeFileAtomicWith({ writeFile: written, rename: io.rename, unlink: io.unlink }, path, `${JSON.stringify(config, null, 2)}\n`);
+}
+
+/** The permissions of the first of `paths` that is there; the owner's alone (0600) when none is. */
+async function modeOfFirst(paths: readonly string[]): Promise<number> {
+  for (const path of paths) {
+    const held = await stat(path).then((file) => file.mode & 0o777, () => undefined);
+    if (held !== undefined) return held;
+  }
+  return 0o600;
 }
 
 /** The block the running node applies: the one it started with, before this daemon's first save of it. */
