@@ -15,7 +15,11 @@ import {
   InvalidContextGraphPublishersError,
   normalizeContextGraphPublishers,
   type ChainAdapter,
+  type ExternalAuthorSigners,
 } from '@origintrail-official/dkg-chain';
+import type { NodeHeldAuthorConfig } from './agent-chain-signer-source.js';
+import type { AgentKeyRecord } from './agent-keystore.js';
+import { isExternalAuthorCurator, isNodeHeldCurator } from './external-author-curator.js';
 
 /** Whether `chain`'s ContextGraphs keeps publisher lists (10.1.0 on). Rejects when the chain cannot be read. */
 export async function chainKeepsPublisherLists(chain: unknown): Promise<boolean> {
@@ -155,4 +159,38 @@ export async function assertPcaSponsor(
         'Only a PCA its sending wallet owns or is registered to waives the registration deposit.',
     );
   }
+}
+
+/** What {@link assertPcaRegistrationCurator} reads from the agent. */
+export interface PcaRegistrationCuratorContext {
+  config: (NodeHeldAuthorConfig & { authorSigners?: ExternalAuthorSigners }) | undefined;
+  chain: Pick<ChainAdapter, 'operationalSigning'>;
+  localAgents: ReadonlyMap<string, AgentKeyRecord>;
+}
+
+/**
+ * A PCA covers only a registration that the graph's local curator sends, on
+ * every ContextGraphs version: the sending wallet receives the Context Graph
+ * NFT and uses up one of the PCA's deposit waivers. A curator that signs no
+ * transaction, an author key of the external signer or an agent key held on
+ * the node (`nodeHeldAuthor`), is the exception: the node's payer sends for it.
+ * Returns which exception applies.
+ */
+export async function assertPcaRegistrationCurator(
+  context: PcaRegistrationCuratorContext,
+  contextGraphId: string,
+  curator: string,
+  registrationSigner: string,
+): Promise<{ nodeHeldCurator: boolean; externalAuthorCurator: boolean }> {
+  const { config, chain, localAgents } = context;
+  const nodeHeldCurator = isNodeHeldCurator(config, chain, localAgents, curator, registrationSigner);
+  const externalAuthorCurator = nodeHeldCurator
+    || await isExternalAuthorCurator(config?.authorSigners, chain, curator, registrationSigner);
+  if (curator.toLowerCase() !== registrationSigner.toLowerCase() && !externalAuthorCurator) {
+    throw new Error(
+      `Context graph "${contextGraphId}" cannot be PCA-registered: local curator ${curator} differs from registration chain signer ${registrationSigner}. ` +
+        'The local curator must control the wallet that will own the on-chain Context Graph NFT.',
+    );
+  }
+  return { nodeHeldCurator, externalAuthorCurator };
 }

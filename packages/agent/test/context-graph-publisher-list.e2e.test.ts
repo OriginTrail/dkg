@@ -6,7 +6,8 @@
  * list lists its own keys, so its unnamed publish goes through. A graph whose
  * named list leaves the node's author out refuses that publish before any ACK
  * is collected. A PCA sponsors a registration only when the sending wallet
- * owns it or is registered to it. The graph's curator changes the list, and
+ * owns it or is registered to it, and only for a graph that wallet curates (or
+ * a key that signs no transaction). The graph's curator changes the list, and
  * the publish follows it; the change, like a roster change, goes out from the
  * node wallet that owns the graph.
  */
@@ -104,6 +105,25 @@ describe('OT-RFC-76 publisher lists on ContextGraphs 10.1.0', () => {
     await expect(agent.registerContextGraph('foreign-sponsor', { publishAuthorityAccountId: accountId }))
       .rejects.toThrow(/neither owns it nor is registered to it/);
     expect(await agent.readLocalContextGraphRegistrationStatus('foreign-sponsor')).toBe('unregistered');
+  }, TIMEOUT_MS);
+
+  it("refuses the node wallet's PCA for a graph another local agent curates, before sending; its own curator may use it", async () => {
+    const committed = ethers.parseEther('100000');
+    const { accountId } = await chain.createPublishingConvictionAccount(committed);
+    const { agentAddress: other } = await agent.registerAgent('other-curator');
+    const sender = chain.getSignerAddress();
+    const provider = createProvider();
+    for (const [id, accessPolicy] of [['other-curated', 1], ['other-open', 0]] as const) {
+      await agent.createContextGraph({ id, name: id, accessPolicy, callerAgentAddress: other });
+      const sent = await provider.getTransactionCount(sender);
+      await expect(agent.registerContextGraph(id, { publishAuthorityAccountId: accountId, callerAgentAddress: other }))
+        .rejects.toThrow(`local curator ${other} differs from registration chain signer ${sender}`);
+      expect(await provider.getTransactionCount(sender)).toBe(sent);
+      expect(await agent.readLocalContextGraphRegistrationStatus(id)).toBe('unregistered');
+    }
+    await agent.createContextGraph({ id: 'own-sponsored', name: 'own-sponsored', accessPolicy: 1 });
+    const { onChainId } = await agent.registerContextGraph('own-sponsored', { publishAuthorityAccountId: accountId });
+    expect(await chain.isAuthorizedAuthor(BigInt(onChainId), agent.getDefaultAgentAddress()!)).toBe(true);
   }, TIMEOUT_MS);
 
   it('adds and removes authors at the curator\'s request, and the publish follows the list', async () => {

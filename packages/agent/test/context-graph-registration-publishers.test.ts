@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
  * OT-RFC-76 registration rules on ContextGraphs 10.1.0: the publisher list a
- * node registers a graph with, the PCA sponsor check, the PCA owner lookup it
- * shares with the PCA-curated path before 10.1.0, and the capability probe.
+ * node registers a graph with, the PCA sponsor check, the PCA owner lookup and
+ * curator check it shares with the PCA-curated path before 10.1.0, and the
+ * capability probe.
  */
 import { describe, expect, it, vi } from 'vitest';
-import { InvalidContextGraphPublishersError } from '@origintrail-official/dkg-chain';
+import { InvalidContextGraphPublishersError, type ExternalAuthorSigners } from '@origintrail-official/dkg-chain';
+import { generateCustodialAgent } from '../src/agent-keystore.js';
 import {
+  assertPcaRegistrationCurator,
   assertPcaSponsor,
   chainKeepsPublisherLists,
   lookupPcaOwner,
@@ -108,6 +111,47 @@ describe('assertPcaSponsor', () => {
     await expect(assertPcaSponsor(chain(2n), 'cg', 2n, undefined)).rejects.toThrow(/does not expose its registration-tx signer/);
     await expect(assertPcaSponsor({ getPublishingConvictionAccountOwner: async () => OWNER }, 'cg', 2n, CALLER))
       .rejects.toThrow(/requires chain adapter PCA agent lookup support/);
+  });
+});
+
+describe('assertPcaRegistrationCurator', () => {
+  const PAYER = OWNER;
+  const local = { operationalSigning: () => ({ external: false, payerAddresses: [PAYER] }) };
+  const external = { operationalSigning: () => ({ external: true, payerAddresses: [PAYER] }) };
+  const noAgents = new Map();
+  const member = generateCustodialAgent('member');
+  const agents = new Map([[member.agentAddress, member]]);
+  const refused = (curator: string) =>
+    `Context graph "cg" cannot be PCA-registered: local curator ${curator} differs from registration chain signer ${PAYER}. ` +
+    'The local curator must control the wallet that will own the on-chain Context Graph NFT.';
+
+  it('accepts a curator that sends the registration itself', async () => {
+    await expect(assertPcaRegistrationCurator({ config: undefined, chain: local, localAgents: noAgents }, 'cg', PAYER.toLowerCase(), PAYER))
+      .resolves.toEqual({ nodeHeldCurator: false, externalAuthorCurator: false });
+  });
+
+  it("refuses another local agent, whose registration would use the payer's PCA and hand the payer the NFT", async () => {
+    await expect(assertPcaRegistrationCurator({ config: undefined, chain: local, localAgents: agents }, 'cg', member.agentAddress, PAYER))
+      .rejects.toThrow(refused(member.agentAddress));
+    // A key held on the node, with nodeHeldAuthor off: refused the same way.
+    await expect(assertPcaRegistrationCurator({ config: { nodeHeldAuthor: false }, chain: external, localAgents: agents }, 'cg', member.agentAddress, PAYER))
+      .rejects.toThrow(refused(member.agentAddress));
+  });
+
+  it('accepts a curator that signs no transaction: a key held on the node, or an author key of the external signer', async () => {
+    await expect(assertPcaRegistrationCurator({ config: { nodeHeldAuthor: true }, chain: external, localAgents: agents }, 'cg', member.agentAddress, PAYER))
+      .resolves.toEqual({ nodeHeldCurator: true, externalAuthorCurator: true });
+    const authorSigners = {
+      addresses: [CALLER],
+      signerFor: async (address: string) => (address === CALLER ? {} : undefined),
+    } as unknown as ExternalAuthorSigners;
+    await expect(assertPcaRegistrationCurator({ config: { authorSigners }, chain: external, localAgents: noAgents }, 'cg', CALLER, PAYER))
+      .resolves.toEqual({ nodeHeldCurator: false, externalAuthorCurator: true });
+    // Not one of the signer's author keys, or a node whose wallets sign locally: refused.
+    await expect(assertPcaRegistrationCurator({ config: { authorSigners }, chain: external, localAgents: noAgents }, 'cg', DEFAULT_AGENT, PAYER))
+      .rejects.toThrow(refused(DEFAULT_AGENT));
+    await expect(assertPcaRegistrationCurator({ config: { authorSigners }, chain: local, localAgents: noAgents }, 'cg', CALLER, PAYER))
+      .rejects.toThrow(refused(CALLER));
   });
 });
 

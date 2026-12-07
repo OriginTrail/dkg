@@ -270,6 +270,20 @@ describe('POST /api/context-graph/register — effective publishPolicy resolutio
     );
     expect(notSponsor.status).toBe(403);
     expect(notSponsor.json.error).toMatch(/neither owns it nor is registered to it/);
+    // A sponsored graph that another local agent curates, whose registration the node's wallet would send.
+    const otherCurator = await runRegisterRouteCaptureOpts(
+      { id: 'other-curator-cg', pcaAccountId: '8' },
+      {
+        registerContextGraph: async () => {
+          throw new Error(
+            `Context graph "other-curator-cg" cannot be PCA-registered: local curator ${AUTHOR} differs from registration chain signer ${OTHER}. ` +
+            'The local curator must control the wallet that will own the on-chain Context Graph NFT.',
+          );
+        },
+      },
+    );
+    expect(otherCurator.status).toBe(403);
+    expect(otherCurator.json.error).toMatch(/differs from registration chain signer/);
   });
 
   it('maps unavailable PCA contract support to 503', async () => {

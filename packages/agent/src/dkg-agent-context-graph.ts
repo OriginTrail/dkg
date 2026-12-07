@@ -12,8 +12,8 @@ import { resolveWorkspaceAgentRecipientKeys } from '@origintrail-official/dkg-pu
 import { ethers } from 'ethers';
 import { buildAuthoritativePublicMetaQuads } from './context-graph-public-meta-proof.js';
 import { replaceContextGraphMetadataFact } from './context-graph-metadata-fact.js';
-import { addExternalAuthorCuratorAsParticipant, isExternalAuthorCurator, isNodeHeldCurator } from './external-author-curator.js';
-import { assertPcaSponsor, chainKeepsPublisherLists, lookupPcaOwner, registrationPublishers } from './context-graph-registration-publishers.js';
+import { addExternalAuthorCuratorAsParticipant } from './external-author-curator.js';
+import { assertPcaRegistrationCurator, assertPcaSponsor, chainKeepsPublisherLists, lookupPcaOwner, registrationPublishers } from './context-graph-registration-publishers.js';
 import { nodeHeldDefaultAuthor } from './node-held-author.js';
 import { heldAuthorSigner } from './author-signer.js';
 import { rfc64AuthorDigestSignerV1 } from './rfc64/control-envelope-signer-v1.js';
@@ -1100,7 +1100,9 @@ export class ContextGraphMethods extends DKGAgentBase {
         ?? await this.publisher.publisherFallbackAuthorAddress(),
     }) : undefined;
     if (publisherLists && publishAuthorityAccountId !== undefined) {
-      await assertPcaSponsor(this.chain, id, publishAuthorityAccountId, await this.getRegistrationTxSignerAddress());
+      const signer = await this.getRegistrationTxSignerAddress();
+      await assertPcaSponsor(this.chain, id, publishAuthorityAccountId, signer);
+      await assertPcaRegistrationCurator({ config: this.config, chain: this.chain, localAgents: this.localAgents }, id, ownerAddress, ethers.getAddress(signer!));
     }
 
     // LU-2: edge-owned CG pattern — no `participantIdentityIds`/
@@ -1150,14 +1152,8 @@ export class ContextGraphMethods extends DKGAgentBase {
 
         const normalizedChainSigner = ethers.getAddress(chainSigner);
         const signerIsOwner = normalizedChainSigner.toLowerCase() === publishAuthority.toLowerCase();
-        // An author key that signs no transaction: of the external signer, or held on the node (nodeHeldAuthor).
-        const nodeHeldCurator = isNodeHeldCurator(this.config, this.chain, this.localAgents, ownerAddress, normalizedChainSigner);
-        const externalAuthorCurator = nodeHeldCurator || await isExternalAuthorCurator(this.config?.authorSigners, this.chain, ownerAddress, normalizedChainSigner);
-        if (ownerAddress.toLowerCase() !== normalizedChainSigner.toLowerCase() && !externalAuthorCurator) {
-          throw new Error(
-            `Context graph "${id}" cannot be PCA-registered: local curator ${ownerAddress} differs from registration chain signer ${normalizedChainSigner}. The local curator must control the wallet that will own the on-chain Context Graph NFT.`,
-          );
-        }
+        const { nodeHeldCurator, externalAuthorCurator } = await assertPcaRegistrationCurator(
+          { config: this.config, chain: this.chain, localAgents: this.localAgents }, id, ownerAddress, normalizedChainSigner);
 
         if (!signerIsOwner) {
           if (typeof this.chain.getConvictionAgentAccountId !== 'function') {
