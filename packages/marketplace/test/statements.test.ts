@@ -8,7 +8,8 @@
  * where, what landed and counted, held and stayed unused; an epoch made final
  * read from what the ledger keeps, an ended epoch with no calls not read at
  * all, both kept once built; the epochs the gateway still reconciles read
- * again each time; and what a top-up added, paid and value both.
+ * again each time; what a top-up added, paid and value both; and totals that
+ * add up every line, each counting and holding.
  */
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -135,6 +136,30 @@ describe('the statements', () => {
       epoch: first, final: true, value: wei(10n).wei,
       counted: wei(3n).wei, countedTrac: wei(3n).trac, unused: wei(7n).wei, unusedTrac: wei(7n).trac, calls: 4,
       lines: [{ serviceId: A, seller: 7, calls: 4, counted: wei(3n).wei, countedTrac: wei(3n).trac, txs: [tx(7)] }],
+    })]);
+  });
+
+  it('add up every line, what each counted and held, and leave unused what none of them counted once the epoch ends', async () => {
+    await fundRunning([service(A, 10n), service(B, 6n)]);
+    const { epoch } = await chain.getEpochTimes();
+    // Two lines, each counting and holding: 3 and 2 TRAC counted, 1 and 2 TRAC held.
+    const rows = [row(0, A, 7, [1, 1n], [2, 3n, [1]]), row(1, B, 9, [2, 2n], [1, 2n, [2]])];
+    const lines = [
+      { serviceId: A, seller: 7, calls: 3, counted: wei(3n).wei, countedTrac: wei(3n).trac, txs: [tx(1)] },
+      { serviceId: B, seller: 9, calls: 3, counted: wei(2n).wei, countedTrac: wei(2n).trac, txs: [tx(2)] },
+    ];
+    live.set(epoch, rows);
+    expect((await statementsView(buyer, gateway)).statements).toEqual([expect.objectContaining({
+      epoch, final: false, value: wei(16n).wei,
+      counted: wei(5n).wei, countedTrac: wei(5n).trac, held: wei(3n).wei, heldTrac: wei(3n).trac, unused: '0', calls: 6, lines,
+    })]);
+
+    // Ended and made final: what they held never lands, and of the 16 TRAC, what neither counted stayed unused.
+    mock.__advanceEpoch();
+    finals.set(epoch, rows);
+    expect((await statementsView(buyer, gateway)).statements).toEqual([expect.objectContaining({
+      epoch, final: true, value: wei(16n).wei,
+      counted: wei(5n).wei, held: '0', unused: wei(11n).wei, unusedTrac: wei(11n).trac, calls: 6, lines,
     })]);
   });
 
