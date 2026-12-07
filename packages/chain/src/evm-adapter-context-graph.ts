@@ -41,6 +41,7 @@ import { isRetryableRpcError, isRpcEndpointFailoverEligible } from './evm-adapte
 import { isContextGraphAuthorityIndexRetryableError } from './context-graph-authority-index.js';
 import { contextGraphCreateCall, publisherListUnsupportedError } from './context-graph-publisher-list.js';
 import { isAbsentContractViewError } from './context-graph-author-gate.js';
+import type { EvmSigner } from './evm-signer.js';
 import { markContextGraphRegistrationNotSubmitted } from
   './context-graph-registration-error.js';
 import {
@@ -903,18 +904,30 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
     };
   }
 
+  /**
+   * OT-RFC-76: a roster change goes out from the pool wallet that holds the graph's NFT, because on
+   * ContextGraphs 10.1.0 only the owner may change the roster. Otherwise, and when the owner cannot be
+   * read, from the primary signer as before (before 10.1.0 a curator may change it too). One wallet: no read.
+   */
+  private async rosterSigner(contextGraphId: bigint): Promise<EvmSigner> {
+    if (this.signerPool.length < 2) return this.signer;
+    const held = await this.contextGraphOwnerWallet(contextGraphId).then((wallet) => wallet.signer, () => undefined);
+    return held ?? this.signer;
+  }
+
   async addContextGraphParticipantAgent(contextGraphId: bigint, agent: string): Promise<TxResult> {
     await this.init();
     const contextGraphs = this.contracts.contextGraphs;
     if (!contextGraphs) {
       throw new Error('ContextGraphs contract not deployed.');
     }
+    const signer = await this.rosterSigner(contextGraphId);
     const receipt = await sendContextGraphAuthorityTransaction(
       () => this.sendContractTransaction(
         contextGraphs,
         'addParticipantAgent' satisfies ContextGraphAuthorityMutation,
         [contextGraphId, ethers.getAddress(agent)],
-        this.signer,
+        signer,
         'add context graph participant agent',
       ),
       () => this.contextGraphAuthorityIndex?.dropProjections(),
@@ -933,12 +946,13 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
     if (!contextGraphs) {
       throw new Error('ContextGraphs contract not deployed.');
     }
+    const signer = await this.rosterSigner(contextGraphId);
     const receipt = await sendContextGraphAuthorityTransaction(
       () => this.sendContractTransaction(
         contextGraphs,
         'removeParticipantAgent' satisfies ContextGraphAuthorityMutation,
         [contextGraphId, ethers.getAddress(agent)],
-        this.signer,
+        signer,
         'remove context graph participant agent',
       ),
       () => this.contextGraphAuthorityIndex?.dropProjections(),

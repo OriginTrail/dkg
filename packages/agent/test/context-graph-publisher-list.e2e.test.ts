@@ -6,12 +6,15 @@
  * list lists its own keys, so its unnamed publish goes through. A graph whose
  * named list leaves the node's author out refuses that publish before any ACK
  * is collected. A PCA sponsors a registration only when the sending wallet
- * owns it or is registered to it.
+ * owns it or is registered to it. The graph's curator changes the list, and
+ * the publish follows it; the change, like a roster change, goes out from the
+ * node wallet that owns the graph.
  */
 import { TEST_SNAPSHOT_STORAGE } from '../../../scripts/testing/snapshot-storage.js';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { ethers } from 'ethers';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
+import { EVMChainAdapter } from '@origintrail-official/dkg-chain';
 import { DKGAgent } from '../src/index.js';
 import { makeTestKaNumberAllocator } from './_helpers/ka-allocator.js';
 import { installHardhatACKProvider } from './_helpers/v10-acks.js';
@@ -23,7 +26,7 @@ import {
   revertSnapshot,
   takeSnapshot,
 } from '../../chain/test/evm-test-context.js';
-import { mintTokens } from '../../chain/test/hardhat-harness.js';
+import { makeAdapterConfig, mintTokens } from '../../chain/test/hardhat-harness.js';
 
 const OUTSIDER = '0x8ba1f109551bD432803012645Ac136ddd64DBA72';
 const TIMEOUT_MS = 120_000;
@@ -35,6 +38,10 @@ let pcaOwner: ReturnType<typeof createEVMAdapter>;
 
 function entity(name: string) {
   return { public: { '@context': { '@vocab': 'http://schema.org/' }, '@id': `http://example.org/${name}`, '@type': 'Thing', name } };
+}
+
+async function fund(address: string): Promise<void> {
+  await mintTokens(createProvider(), getSharedContext().hubAddress, HARDHAT_KEYS.DEPLOYER, address, ethers.parseEther('100000'));
 }
 
 async function registerCurated(id: string, opts?: { publishers?: string[] }): Promise<bigint> {
@@ -97,5 +104,50 @@ describe('OT-RFC-76 publisher lists on ContextGraphs 10.1.0', () => {
     await expect(agent.registerContextGraph('foreign-sponsor', { publishAuthorityAccountId: accountId }))
       .rejects.toThrow(/neither owns it nor is registered to it/);
     expect(await agent.readLocalContextGraphRegistrationStatus('foreign-sponsor')).toBe('unregistered');
+  }, TIMEOUT_MS);
+
+  it('adds and removes authors at the curator\'s request, and the publish follows the list', async () => {
+    const nodeKeys = await chain.getContextGraphPublishers(await registerCurated('node-keys'));
+    await registerCurated('changed-list', { publishers: [OUTSIDER] });
+    const refused = { code: 'AUTHOR_NOT_CONTEXT_GRAPH_PUBLISHER' };
+    await expect(agent.publish('changed-list', entity('BeforeAdd'))).rejects.toMatchObject(refused);
+
+    const added = await agent.changeContextGraphPublishers('changed-list', 'add', nodeKeys);
+    expect(added).toMatchObject({ publishers: [OUTSIDER, ...nodeKeys!], changed: nodeKeys, txHash: expect.stringMatching(/^0x/) });
+    expect((await agent.publish('changed-list', entity('AfterAdd'))).status).toBe('confirmed');
+
+    const removed = await agent.changeContextGraphPublishers('changed-list', 'remove', nodeKeys);
+    expect(removed.changed).toEqual(nodeKeys);
+    expect((await agent.getContextGraphPublishers('changed-list')).publishers).toEqual([OUTSIDER]);
+    await expect(agent.publish('changed-list', entity('AfterRemove'))).rejects.toMatchObject(refused);
+  }, TIMEOUT_MS);
+
+  it('refuses, before sending, a change to a graph owned by a wallet the node does not hold', async () => {
+    await fund(pcaOwner.getSignerAddress());
+    const { contextGraphId } = await pcaOwner.createOnChainContextGraph({
+      accessPolicy: 1, publishPolicy: 0, publishers: [pcaOwner.getSignerAddress()],
+    });
+    await expect(chain.changeContextGraphPublishers(contextGraphId, 'add', [OUTSIDER]))
+      .rejects.toMatchObject({ code: 'CONTEXT_GRAPH_OWNER_NOT_HELD', owner: pcaOwner.getSignerAddress() });
+    expect(await chain.getContextGraphPublishers(contextGraphId)).toEqual([pcaOwner.getSignerAddress()]);
+  }, TIMEOUT_MS);
+
+  it("changes the roster and the list of a graph from the node's wallet that owns it, not its first one", async () => {
+    const { rpcUrl, hubAddress } = getSharedContext();
+    const second = createEVMAdapter(HARDHAT_KEYS.EXTRA2);
+    const twoWallets = new EVMChainAdapter(makeAdapterConfig(rpcUrl, hubAddress, HARDHAT_KEYS.CORE_OP, [HARDHAT_KEYS.EXTRA2]));
+    try {
+      await fund(second.getSignerAddress());
+      const { contextGraphId } = await second.createOnChainContextGraph({
+        accessPolicy: 1, publishPolicy: 0, publishers: [second.getSignerAddress()],
+      });
+      await expect(twoWallets.addContextGraphParticipantAgent(contextGraphId, OUTSIDER)).resolves.toMatchObject({ success: true });
+      expect(await twoWallets.getContextGraphParticipantAgents(contextGraphId)).toContain(OUTSIDER);
+      await expect(twoWallets.changeContextGraphPublishers(contextGraphId, 'add', [OUTSIDER])).resolves.toMatchObject({ success: true });
+      expect(await twoWallets.isAuthorizedAuthor(contextGraphId, OUTSIDER)).toBe(true);
+    } finally {
+      second.destroy();
+      twoWallets.destroy();
+    }
   }, TIMEOUT_MS);
 });

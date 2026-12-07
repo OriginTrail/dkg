@@ -157,6 +157,10 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   // PR #2300 r2 — isReceiptBlockFinalAndCanonical is a REAL ChainAdapter capability now (update
   // recognition consumes it), and the mock implements it from its finality seam: no exemption.
   'resolvePinnedPublisherSigner', // EVM signer-pool authorization/funding helper; mock has no wallet pool
+  // OT-RFC-76: which pool wallet holds a graph's NFT, and the wallet a roster change goes out from.
+  // The mock has no wallet pool.
+  'contextGraphOwnerWallet',
+  'rosterSigner',
   'selectFundedSignerOrThrow', // strict funding diagnostic used by EVM publish planning
   'quoteRequiredPublishTokenAmount', // shared protected AskStorage quote behind EVM reads/planning
   // Protected EVM contract-read boundary shared by storage and publish mixins.

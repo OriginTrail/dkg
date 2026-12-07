@@ -96,21 +96,10 @@ export class PublisherListMethods extends EVMChainAdapterBase {
     if (list.length === 0) {
       throw new InvalidContextGraphPublishersError('publishers must name at least one address.');
     }
-    let owner: string;
-    try {
-      owner = ethers.getAddress(await this.readContract<string>(
-        this.requireContextGraphStorage(),
-        'cgStorage.getContextGraphOwner',
-        'getContextGraphOwner',
-        contextGraphId,
-      ));
-    } catch (err) {
-      if (isNonexistentContextGraphStorageRevert(err, contextGraphId)) {
-        throw new Error(`Context graph ${contextGraphId} does not exist on chain.`);
-      }
-      throw err;
-    }
-    const signer = this.findSignerByAddress(owner);
+    const { owner, signer } = await this.contextGraphOwnerWallet(contextGraphId).catch((err: unknown) => {
+      if (!isNonexistentContextGraphStorageRevert(err, contextGraphId)) throw err;
+      throw new Error(`Context graph ${contextGraphId} does not exist on chain.`);
+    });
     if (!signer) throw new ContextGraphOwnerNotHeldError(contextGraphId, owner);
     let receipt: ethers.TransactionReceipt;
     try {

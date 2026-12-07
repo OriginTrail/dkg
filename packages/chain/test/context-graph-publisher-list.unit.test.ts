@@ -280,3 +280,54 @@ describe('reading and changing a publisher list', () => {
     await expect(adapter.changeContextGraphPublishers(9n, 'add', [AUTHOR])).rejects.toThrow('nonce too low');
   });
 });
+
+describe('roster changes from the wallet that owns the graph', () => {
+  const SECOND_PK = '0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d';
+  const SECOND = new ethers.Wallet(SECOND_PK).address;
+  const RECEIPT = { hash: '0xbeef', blockNumber: 3, index: 0, status: 1, logs: [] };
+
+  function pool(additionalKeys: string[], owner: () => Promise<string>): any {
+    const adapter: any = new EVMChainAdapter({
+      rpcUrl: 'http://127.0.0.1:59998',
+      privateKey: DEPLOYER_PK,
+      additionalKeys,
+      hubAddress: '0x0000000000000000000000000000000000000001',
+      chainId: 'evm:31337',
+      staticNetwork: false,
+    });
+    adapter.init = async () => undefined;
+    adapter.contracts.contextGraphs = connectable({});
+    adapter.contracts.contextGraphStorage = connectable({ getContextGraphOwner: vi.fn(owner) });
+    adapter.sendContractTransaction = vi.fn(async () => RECEIPT);
+    return adapter;
+  }
+
+  const senders = (adapter: any) =>
+    (adapter.sendContractTransaction.mock.calls as [unknown, string, unknown[], { address: string }][])
+      .map(([, method, , signer]) => [method, signer.address]);
+
+  it('sends from the only wallet without reading the owner', async () => {
+    const adapter = pool([], async () => OTHER);
+    await adapter.addContextGraphParticipantAgent(9n, AUTHOR);
+    expect(senders(adapter)).toEqual([['addParticipantAgent', DEPLOYER]]);
+    expect(adapter.contracts.contextGraphStorage.getContextGraphOwner).not.toHaveBeenCalled();
+  });
+
+  it('sends from the pool wallet that owns the graph', async () => {
+    const adapter = pool([SECOND_PK], async () => SECOND.toLowerCase());
+    await adapter.addContextGraphParticipantAgent(9n, AUTHOR);
+    await adapter.removeContextGraphParticipantAgent(9n, AUTHOR);
+    expect(senders(adapter)).toEqual([['addParticipantAgent', SECOND], ['removeParticipantAgent', SECOND]]);
+  });
+
+  it('sends from the primary wallet when no pool wallet owns the graph, or the owner cannot be read', async () => {
+    const foreign = pool([SECOND_PK], async () => OTHER);
+    await foreign.addContextGraphParticipantAgent(9n, AUTHOR);
+    const unreadable = pool([SECOND_PK], async () => { throw new Error('rpc down'); });
+    await unreadable.removeContextGraphParticipantAgent(9n, AUTHOR);
+    expect([...senders(foreign), ...senders(unreadable)]).toEqual([
+      ['addParticipantAgent', DEPLOYER],
+      ['removeParticipantAgent', DEPLOYER],
+    ]);
+  });
+});
