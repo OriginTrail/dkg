@@ -5327,38 +5327,39 @@ describe('createKnowledgeAssets — funding-aware wallet selection', () => {
     expect(plan).toEqual({ publisherAddress: walletA.address, publishEpochs: 12, tokenAmount: 1_000n });
   });
 
-  // Agent nodes pin the paying wallet through getAuthorizedPublisherAddress
-  // before the plan runs, so the cost-independent picker carries the same preference.
-  function stubPcaAgent(a: any, agent: string) {
+  // OT-RFC-76 review: wallet B holds 1 wei of TRAC and is registered to a PCA that
+  // covers nothing (expired); wallet A holds 2,000 wei. A publish costs 1,000.
+  function stubPcaThatCannotPay(a: any, agent: string) {
     a.contracts.dkgPublishingConvictionNFT = {};
     a.getConvictionAgentAccountId = recorder(async (addr: string) => (lc(addr) === lc(agent) ? 42n : 0n));
     a.getConvictionAccountLockDurationEpochs = recorder(async () => 12);
-    a.convictionAccountCanCover = recorder(async () => true);
+    a.convictionAccountCanCover = recorder(async () => false);
+    a.quoteRequiredPublishTokenAmount = recorder(async () => 1_000n);
   }
 
-  it('picks a PCA agent over an earlier wallet that would pay from its own TRAC', async () => {
+  it('plans the wallet with its own TRAC when the PCA agent cannot cover the cost', async () => {
     const { a, walletA, walletB, nativeByAddr, tracByAddr } = makeMultiWalletV10Adapter(makeAllowanceByOwner());
     nativeByAddr.set(lc(walletA.address), ONE); nativeByAddr.set(lc(walletB.address), ONE);
-    tracByAddr.set(lc(walletA.address), 2_000n); tracByAddr.set(lc(walletB.address), 0n);
-    stubPcaAgent(a, walletB.address);
-    await expect(a.getAuthorizedPublisherAddress(CG)).resolves.toBe(walletB.address);
+    tracByAddr.set(lc(walletA.address), 2_000n); tracByAddr.set(lc(walletB.address), 1n);
+    stubPcaThatCannotPay(a, walletB.address);
+    const plan = await a.resolvePublisherPublishPlan({
+      contextGraphId: CG,
+      billableByteSize: 100n,
+      effectiveByteSize: 100n,
+      defaultPublishEpochs: 12,
+    });
+    expect(plan).toEqual({ publisherAddress: walletA.address, publishEpochs: 12, tokenAmount: 1_000n });
   });
 
-  it('picks the wallet with its own TRAC when the PCA agent has no gas', async () => {
-    const { a, walletA, walletB, nativeByAddr, tracByAddr } = makeMultiWalletV10Adapter(makeAllowanceByOwner());
-    nativeByAddr.set(lc(walletA.address), ONE); nativeByAddr.set(lc(walletB.address), 0n);
-    tracByAddr.set(lc(walletA.address), 2_000n); tracByAddr.set(lc(walletB.address), 0n);
-    stubPcaAgent(a, walletB.address);
-    await expect(a.getAuthorizedPublisherAddress(CG)).resolves.toBe(walletA.address);
-  });
-
-  it('keeps the rotation order when the PCA agent read fails', async () => {
+  // The early picker, which agent nodes pin before the cost is known, prefers no
+  // wallet: it keeps the rotation order, so such a PCA agent is not picked every time.
+  it('keeps the rotation order when the cost is unknown, whatever PCA a wallet is registered to', async () => {
     const { a, walletA, walletB, nativeByAddr, tracByAddr } = makeMultiWalletV10Adapter(makeAllowanceByOwner());
     nativeByAddr.set(lc(walletA.address), ONE); nativeByAddr.set(lc(walletB.address), ONE);
-    tracByAddr.set(lc(walletA.address), 2_000n); tracByAddr.set(lc(walletB.address), 2_000n);
-    stubPcaAgent(a, walletB.address);
-    (a as any).getConvictionAgentAccountId = recorder(async () => { throw new Error('PCA read unavailable'); });
-    await expect(a.getAuthorizedPublisherAddress(CG)).resolves.toBe(walletA.address);
+    tracByAddr.set(lc(walletA.address), 2_000n); tracByAddr.set(lc(walletB.address), 1n);
+    stubPcaThatCannotPay(a, walletB.address);
+    const picks = [await a.getAuthorizedPublisherAddress(CG), await a.getAuthorizedPublisherAddress(CG)];
+    expect(picks).toEqual([walletA.address, walletB.address]);
   });
 
   it('never rotates away from an explicitly pinned publisher during strict reservation', async () => {
