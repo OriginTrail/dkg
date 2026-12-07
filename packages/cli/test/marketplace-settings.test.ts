@@ -6,7 +6,8 @@
  * starts, for the node-admin token alone; the running node keeps the block it
  * started with, so each answer, GET /status, the services and landing carry
  * what was saved beside what runs, and `restartNeeded`, until it restarts,
- * a saved backend address in full for the node-admin token alone; a check or
+ * a saved backend address in full, and a backend's words of its last failure,
+ * for the node-admin token alone; a check or
  * a save that fails changes nothing, a write that fails partway included, as
  * the config is replaced by a file written whole; and the `dkg marketplace` commands for
  * each, which refuse what is not a number before they send it.
@@ -19,7 +20,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Command } from 'commander';
 import { ethers } from 'ethers';
 import { HubContractNotFoundError, MockChainAdapter, marketplaceChainOf, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
-import { Seller, serviceIdOf, type SellerCallSetting } from '@origintrail-official/dkg-marketplace';
+import { Seller, UpstreamError, serviceIdOf, type SellerCallSetting } from '@origintrail-official/dkg-marketplace';
 import { ApiClient } from '../src/api-client.js';
 import { registerMarketplaceCommand } from '../src/commands/marketplace.js';
 import { saveConfig, type DkgConfig } from '../src/config.js';
@@ -48,6 +49,8 @@ let chain: MarketplaceChainAdapter | null;
 let network: { chain?: { chainId: string } };
 let config: DkgConfig;
 let seller: Seller | undefined;
+/** Whether the backend refuses a call, in words that quote what the call carried, as some backends do. */
+let refuses: boolean;
 
 function response(): any {
   const res: any = Object.assign(new EventEmitter(), { statusCode: 0, body: '', writableEnded: false });
@@ -91,7 +94,13 @@ async function startedSeller(calls?: SellerCallSetting[]): Promise<Seller> {
     chain: chain!, dir, signer: SIGNER.address, peerId: 'node-peer', stopServingSeconds: 180, tickSeconds: 300,
     services: [{
       model: MODEL, serviceId: A, pricePerUnit: 10n, capacity: null, provenance: 'weights-pinned', backendTimeoutMs: 60_000,
-      connector: { kind: 'llamacpp', host: '127.0.0.1:8080', complete: async () => ({ content: 'synthetic answer', promptTokens: 1, completionTokens: 1 }) },
+      connector: {
+        kind: 'llamacpp', host: '127.0.0.1:8080',
+        complete: async (call) => {
+          if (refuses) throw new UpstreamError(`the backend answered 400: invalid argument: ${call.messages.flatMap((m) => (m.role === 'user' ? [m.content] : [])).join(' ')}`, 400);
+          return { content: 'synthetic answer', promptTokens: 1, completionTokens: 1 };
+        },
+      },
     }],
     ...(calls ? { calls } : {}),
   });
@@ -112,6 +121,7 @@ beforeEach(async () => {
   network = { chain: { chainId: 'base:84532' } };
   config = { nodeRole: 'core', marketplace: { enabled: false } } as unknown as DkgConfig;
   seller = undefined;
+  refuses = false;
 });
 afterEach(async () => {
   vi.restoreAllMocks();
@@ -187,6 +197,20 @@ describe("a service's settings", () => {
     expect((await api('GET', '/api/marketplace/seller/offerings', undefined, agentToken)).body.services[0]).toMatchObject({ pendingSettings: { capacity: 3 } });
     expect((await api('GET', '/api/marketplace/status')).body).toMatchObject({ restartNeeded: true });
     expect((await api('GET', '/api/marketplace/status')).body.pendingSettings).toBeUndefined();
+  });
+
+  it("answer the service with its backend's words of its last failure, which no token but the node-admin one reads", async () => {
+    config.marketplace = { enabled: false, seller: { enabled: true, services: [SERVICE] } } as DkgConfig['marketplace'];
+    seller = await startedSeller();
+    refuses = true;
+    await expect(seller.backends.get(A)!.complete({ messages: [{ role: 'user', content: 'buyer-marker-8' }], maxTokens: 1 })).rejects.toThrow('buyer-marker-8');
+    const words = 'the backend answered 400: invalid argument: buyer-marker-8';
+    expect((await api('PUT', `/api/marketplace/seller/offerings/${A}`, { capacity: 3 })).body.backend).toMatchObject({ state: 'down', problem: words });
+    const read = (await api('GET', '/api/marketplace/seller/offerings', undefined, agentToken)).body;
+    expect(read.services[0]).toMatchObject({ serviceId: A, backend: { state: 'down' }, pendingSettings: { capacity: 3 } });
+    expect(read.services[0].backend).not.toHaveProperty('problem');
+    expect(JSON.stringify(read)).not.toContain('buyer-marker-8');
+    expect((await api('GET', '/api/marketplace/seller/offerings')).body.services[0].backend).toMatchObject({ state: 'down', problem: words });
   });
 
   it("tell a caller without the node-admin token a saved backend address's origin alone", async () => {

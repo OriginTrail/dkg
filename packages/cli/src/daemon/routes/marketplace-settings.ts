@@ -62,13 +62,16 @@ async function settings(ctx: RequestContext) {
   return { ...withSavedSettings(ctx.config, status), restartNeeded: marketplaceRestartNeeded(ctx.config) };
 }
 
-/** PUT /seller/offerings/:serviceId: a running service's backend address, tools, calls at once and time limit. It answers the service. */
+/**
+ * PUT /seller/offerings/:serviceId: a running service's backend address, tools, calls at once and time limit. It answers
+ * the service as the node-admin token, which it needs, reads it: with its backend's words of its last failure.
+ */
 async function serviceSettings(ctx: RequestContext, serviceId: string) {
   const seller = sellerOf(ctx);
   const id = serviceId.toLowerCase();
   if (!seller.services.has(id)) throw new MarketplaceRefusal('ServiceNotFound', [id]);
   const edit = parseServiceEdit(await bodyOf(ctx.req));
-  const service = (await sellerServicesView(seller, ctx.marketplaceGateway)).services.find((s) => s.serviceId === id)!;
+  const service = (await sellerServicesView(seller, ctx.marketplaceGateway, { nodeAdmin: true })).services.find((s) => s.serviceId === id)!;
   await saveMarketplaceBlock(ctx.config, (saved) => {
     const next = withServiceEdit(saved, id, edit);
     checkMarketplaceSettings(next, walletsOf(ctx));
