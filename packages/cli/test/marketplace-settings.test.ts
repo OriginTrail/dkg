@@ -24,7 +24,7 @@ import { HubContractNotFoundError, MockChainAdapter, marketplaceChainOf, type Ma
 import { Seller, UpstreamError, serviceIdOf, type SellerCallSetting } from '@origintrail-official/dkg-marketplace';
 import { ApiClient } from '../src/api-client.js';
 import { registerMarketplaceCommand } from '../src/commands/marketplace.js';
-import { saveConfig, type DkgConfig } from '../src/config.js';
+import { loadConfig, saveConfig, type DkgConfig } from '../src/config.js';
 import { inConfigSaveTurn } from '../src/config-saves.js';
 import { saveConfigAtomically, saveMarketplaceBlock } from '../src/daemon/marketplace-saved-config.js';
 import { handleMarketplaceRoutes } from '../src/daemon/routes/marketplace.js';
@@ -515,6 +515,17 @@ describe('saving the block', () => {
     expect((await stat(json)).mode & 0o777).toBe(0o600);
     expect((await saved()).marketplace).toEqual({ enabled: false, buying: true });
     expect(await readdir(home)).toEqual(['config.json']);
+  });
+
+  it('writes the config the node runs with, its new block in it, when there is no config file to start from', async () => {
+    // A node whose config file was removed while it runs: the save writes its settings back, not the block alone.
+    const settings = { nodeRole: 'core', name: 'running-node', networkConfig: 'testnet', listenPort: 9300, contextGraphs: ['running-graph'] };
+    config = { ...config, ...settings } as DkgConfig;
+    expect((await api('PUT', '/api/marketplace/settings', { tracUsd: 0.4 })).status).toBe(200);
+    const marketplace = { enabled: false, fx: { tracUsd: 0.4, source: 'operator', asOf: expect.any(Number) } };
+    expect(await saved()).toEqual({ ...settings, marketplace });
+    // As the node reads it when it restarts: the Core node it was, not an Edge node with the defaults.
+    expect(await loadConfig()).toMatchObject({ ...settings, marketplace });
   });
 
   it('keeps what a separate command saved in the config since the node read it, from config.json or config.yaml', async () => {
