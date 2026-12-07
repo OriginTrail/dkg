@@ -23,6 +23,10 @@
  * later. A failure would tell the caller to send it again, which without a key
  * pays again. So a keyed addition's cost is read before it is sent.
  *
+ * A change and the renewal job's ticks go one at a time (`Buyer.planDecision`):
+ * no tick comes between the change's addition and its plan being saved, so
+ * none adds to the running epoch on the plan the change replaces.
+ *
  * `PUT /api/marketplace/plan` stays as it was: the plan it saves has no first
  * epoch, so it is in force at once.
  */
@@ -107,37 +111,41 @@ async function additionCost(buyer: Buyer, subscriptionId: string, services: Plan
  * addition went to an earlier epoch (`IdempotencyKeyReused`).
  */
 export async function changePlan(buyer: Buyer, body: unknown): Promise<PlanChangeAnswer> {
-  const { epoch: running } = await buyer.chain.getEpochTimes();
-  const change = parsePlanChange(body, running);
-  if (change.fromEpoch <= running) throw new MarketplaceRefusal('PlanStartsInRunningEpoch', [String(change.fromEpoch)]);
-  let added: { txHash: string | null; cost: bigint } | undefined;
-  if (change.addNow) {
-    if (change.addNow.epoch !== running) throw new MarketplaceRefusal('EpochStarted', [String(change.addNow.epoch)]);
-    const subscriptionId = subscriptionIdOf(buyer.buyerWallet, running);
-    if (change.idempotencyKey === undefined) {
-      const sent = await buyer.topUp(subscriptionId, change.addNow.services);
-      added = { txHash: sent.hash, cost: sent.cost };
-    } else {
-      // A keyed top-up's answer names no cost: read before it is sent, so that the change, once made, can name it.
-      const cost = await additionCost(buyer, subscriptionId, change.addNow.services);
-      // The key outlives the epoch: a retry in a later epoch would name that epoch's subscription, and is refused.
-      const sent = await buyer.topUpOnce(subscriptionId, change.addNow.services, change.idempotencyKey, undefined, { keepAfterEpoch: true });
-      added = { txHash: sent.txHash, cost };
+  // One plan decision: no tick of the renewal job comes between the addition and the plan saved.
+  const { plan, running, added } = await buyer.planDecision(async () => {
+    const { epoch: running } = await buyer.chain.getEpochTimes();
+    const change = parsePlanChange(body, running);
+    if (change.fromEpoch <= running) throw new MarketplaceRefusal('PlanStartsInRunningEpoch', [String(change.fromEpoch)]);
+    let added: { txHash: string | null; cost: bigint } | undefined;
+    if (change.addNow) {
+      if (change.addNow.epoch !== running) throw new MarketplaceRefusal('EpochStarted', [String(change.addNow.epoch)]);
+      const subscriptionId = subscriptionIdOf(buyer.buyerWallet, running);
+      if (change.idempotencyKey === undefined) {
+        const sent = await buyer.topUp(subscriptionId, change.addNow.services);
+        added = { txHash: sent.hash, cost: sent.cost };
+      } else {
+        // A keyed top-up's answer names no cost: read before it is sent, so that the change, once made, can name it.
+        const cost = await additionCost(buyer, subscriptionId, change.addNow.services);
+        // The key outlives the epoch: a retry in a later epoch would name that epoch's subscription, and is refused.
+        const sent = await buyer.topUpOnce(subscriptionId, change.addNow.services, change.idempotencyKey, undefined, { keepAfterEpoch: true });
+        added = { txHash: sent.txHash, cost };
+      }
     }
-  }
-  const plan: StandingPlan = { ...change.plan, fromEpoch: change.fromEpoch };
-  try {
-    await buyer.store.writePlan(plan);
-  } catch {
-    // What was added stands: the refusal names its transaction, and a retry with its key pays nothing twice.
-    throw new MarketplaceRefusal('PlanNotSaved', added ? [String(running), ...(added.txHash ? [added.txHash] : [])] : []);
-  }
+    const plan: StandingPlan & { fromEpoch: number } = { ...change.plan, fromEpoch: change.fromEpoch };
+    try {
+      await buyer.store.writePlan(plan);
+    } catch {
+      // What was added stands: the refusal names its transaction, and a retry with its key pays nothing twice.
+      throw new MarketplaceRefusal('PlanNotSaved', added ? [String(running), ...(added.txHash ? [added.txHash] : [])] : []);
+    }
+    return { plan, running, added };
+  });
   // The change is made: what was added and the plan saved stand, whatever reading them back now gives.
   const saved = await planView(buyer, plan).catch(() => null);
   const schedule = await scheduleView(buyer, plan).catch(() => null);
   return {
     plan: saved,
-    fromEpoch: change.fromEpoch,
+    fromEpoch: plan.fromEpoch,
     schedule,
     ...(added ? { addedNow: { epoch: running, txHash: added.txHash, ...amount('cost', added.cost) } } : {}),
   };
