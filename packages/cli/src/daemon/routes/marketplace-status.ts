@@ -4,8 +4,9 @@
 // every page's epoch clock reads. It answers while buying and selling are off,
 // so the marketplace routes ask it before their on/off check, and any valid
 // token reads it. It reads the running epoch and the node's identity through
-// the agent's chain, and the rest from the node's config and the parts that
-// run; `packages/marketplace` builds the answer.
+// the agent's chain, the Marketplace graph's admission through the agent, and
+// the rest from the node's config and the parts that run;
+// `packages/marketplace` builds the answer.
 
 import { isHubBindingNotFoundError, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
 import {
@@ -19,6 +20,7 @@ import {
   type MarketplaceStatus,
 } from '@origintrail-official/dkg-marketplace';
 import { resolveChainConfig, type DkgConfig, type NetworkConfig } from '../../config.js';
+import { readLocalAgentSubscriptionAdmission } from '../context-graph-subscription-admission.js';
 import { jsonResponse, respondIfChainRpcTransportError, sanitizeRpcMessage } from '../http-utils.js';
 import { networkMarketplaceContextGraphId } from '../marketplace-network-default.js';
 import { marketplaceRestartNeeded, runningMarketplaceBlock } from '../marketplace-saved-config.js';
@@ -35,8 +37,28 @@ export interface MarketplaceStatusSources {
   selling: boolean;
   /** The node's operational wallets, the primary one first. */
   wallets: readonly string[];
-  /** Whether the node subscribes to a graph: it subscribes to the Marketplace graph once the graph admits it. */
-  subscribed: (contextGraphId: string) => boolean;
+  /**
+   * Whether a graph admits the node, read as the seller and the buyer's gateway read it before they subscribe. A
+   * subscription is no admission: the node subscribes to the graphs its config names whatever they admit.
+   */
+  admitted: (contextGraphId: string) => Promise<boolean>;
+}
+
+/** How long the status waits for the graph's admission: one not read by then is not admitted yet. */
+const ADMISSION_WAIT_MS = 5_000;
+
+/** Whether an admission read says the graph admits the node: refused, failed, or not read within `ms`, it does not. */
+export async function admitsWithin(read: ReturnType<typeof readLocalAgentSubscriptionAdmission>, ms: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<'unavailable'>((resolve) => {
+    timer = setTimeout(() => resolve('unavailable'), ms);
+  });
+  try {
+    const admission = await Promise.race([read.catch(() => 'unavailable' as const), late]);
+    return admission !== 'denied' && admission !== 'unavailable';
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** The Marketplace graph the node's settings name, or the network's when they name none; undefined for none. */
@@ -73,7 +95,7 @@ export async function marketplaceStatus(sources: MarketplaceStatusSources): Prom
     role: config.nodeRole === 'core' ? 'core' : 'edge',
     chain: chainNameOf(resolveChainConfig(config, sources.network)?.chainId),
     buyerWallet: sources.buyerWallet ?? configuredBuyerWallet(config.marketplace, sources.wallets),
-    graph: graphId === undefined ? null : { id: graphId, admitted: sources.subscribed(graphId) },
+    graph: graphId === undefined ? null : { id: graphId, admitted: await sources.admitted(graphId) },
     fx: { ...fx },
   });
 }
@@ -92,7 +114,7 @@ export async function marketplaceStatusAnswer(ctx: RequestContext): Promise<Mark
     buyerWallet: ctx.marketplace?.buyerWallet,
     selling: ctx.marketplaceSeller !== undefined,
     wallets: ctx.opWallets.wallets.map((w) => w.address),
-    subscribed: (id) => agent.getSubscribedContextGraphs().get(id)?.subscribed === true,
+    admitted: (id) => admitsWithin(readLocalAgentSubscriptionAdmission(agent, id), ADMISSION_WAIT_MS),
   });
   return withSavedSettings(ctx.config, status);
 }

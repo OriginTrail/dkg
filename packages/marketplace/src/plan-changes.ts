@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/**
+ * A plan change (`POST /api/marketplace/plan/changes`): a plan saved from an
+ * epoch after the running one, so the renewal job pays nothing for the running
+ * epoch, and, only when the request names it, what to add to the running epoch
+ * now (`addNow`). The addition is a top-up of the running epoch's subscription,
+ * sent before the plan is written; with an `idempotencyKey` it is sent at most
+ * once for that key (`Buyer.topUpOnce`), without one it is a new top-up each
+ * time, as a top-up without a key is. A top-up that landed cannot be undone, so
+ * when the plan then cannot be written the change is refused, retryable, as
+ * `PlanNotSaved(epoch, txHash)`: a retry with the same key pays nothing twice.
+ * The key stays bound to the epoch its addition went to, after that epoch ends
+ * and through restarts: a retry with it in a later epoch, where `current` is
+ * another epoch, is refused as a reused key (`IdempotencyKeyReused`), sending
+ * and writing nothing. The plan is then saved without `addNow`. A key that a
+ * top-up through the top-up route already used is refused the same way: that
+ * key ends with its epoch.
+ *
+ * `PUT /api/marketplace/plan` stays as it was: the plan it saves has no first
+ * epoch, so it is in force at once.
+ */
+import { subscriptionIdOf } from '@origintrail-official/dkg-chain';
+import { MarketplaceRefusal, type Buyer } from './buyer.js';
+import { PlanError, parseEpoch, parsePlan, parseServices, type FundingSource, type PlannedService, type StandingPlan } from './plan.js';
+import { costFrom, scheduleView, type PaySchedule } from './plan-schedule.js';
+import { amount, planView } from './views.js';
+
+/** The plan as `GET /plan` answers it. */
+export type PlanView = Awaited<ReturnType<typeof planView>>;
+
+/** A plan change as the node reads it from a request. */
+export interface PlanChange {
+  plan: StandingPlan;
+  /** The first epoch the plan funds: one after the running epoch. */
+  fromEpoch: number;
+  /** What to add to the running epoch now: the epoch the request means, and each service with the value it adds. */
+  addNow?: { epoch: number; services: PlannedService[] };
+  idempotencyKey?: string;
+}
+
+/** What a change added to the running epoch: its top-up's transaction and cost. */
+export interface PlanAddedNow {
+  epoch: number;
+  /** Null when a repeat of the key found the top-up on chain, its first answer lost. */
+  txHash: string | null;
+  cost: string;
+  costTrac: string;
+}
+
+/** `POST /plan/changes`: the plan as saved, with its next renewal, the epoch it starts with, and its schedule. */
+export interface PlanChangeAnswer {
+  plan: PlanView;
+  fromEpoch: number;
+  schedule: PaySchedule;
+  addedNow?: PlanAddedNow;
+}
+
+const isObject = (raw: unknown): raw is Record<string, unknown> => typeof raw === 'object' && raw !== null && !Array.isArray(raw);
+
+/** `next`, `current` or an epoch's number, against the running epoch's. */
+function epochOf(raw: unknown, running: number, field: string): number {
+  try {
+    return parseEpoch(raw, running);
+  } catch {
+    throw new PlanError(`${field} must be next or an epoch number`);
+  }
+}
+
+/** A plan change from a request's body, its epochs (`next`, `current` or a number) against the running epoch's. */
+export function parsePlanChange(raw: unknown, running: number): PlanChange {
+  if (!isObject(raw)) throw new PlanError('the body must be a JSON object');
+  if (!isObject(raw.plan)) throw new PlanError('plan must be { services, source, renew, renewUntilEpoch }');
+  const plan = parsePlan(raw.plan);
+  const fromEpoch = epochOf(raw.fromEpoch, running, 'fromEpoch');
+  let addNow: PlanChange['addNow'];
+  if (raw.addNow !== undefined) {
+    if (!isObject(raw.addNow)) throw new PlanError('addNow must be { epoch, services }');
+    addNow = { epoch: epochOf(raw.addNow.epoch, running, 'addNow.epoch'), services: parseServices(raw.addNow.services) };
+  }
+  const key = raw.idempotencyKey;
+  if (key !== undefined && (typeof key !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(key))) {
+    throw new PlanError('idempotencyKey must be 1 to 128 letters, digits or ._:-');
+  }
+  return { plan, fromEpoch, ...(addNow ? { addNow } : {}), ...(key !== undefined ? { idempotencyKey: key } : {}) };
+}
+
+/**
+ * Save a plan from an epoch after the running one, adding to the running epoch first when the request names what.
+ * A `fromEpoch` at or before the running epoch is refused (`PlanStartsInRunningEpoch`), and so is an `addNow` for an
+ * epoch that is not the running one (`EpochStarted`), each before anything is sent or written. So is a key whose
+ * addition went to an earlier epoch (`IdempotencyKeyReused`).
+ */
+export async function changePlan(buyer: Buyer, body: unknown): Promise<PlanChangeAnswer> {
+  const { epoch: running } = await buyer.chain.getEpochTimes();
+  const change = parsePlanChange(body, running);
+  if (change.fromEpoch <= running) throw new MarketplaceRefusal('PlanStartsInRunningEpoch', [String(change.fromEpoch)]);
+  let added: { txHash: string | null; cost?: bigint } | undefined;
+  if (change.addNow) {
+    if (change.addNow.epoch !== running) throw new MarketplaceRefusal('EpochStarted', [String(change.addNow.epoch)]);
+    const subscriptionId = subscriptionIdOf(buyer.buyerWallet, running);
+    if (change.idempotencyKey === undefined) {
+      const sent = await buyer.topUp(subscriptionId, change.addNow.services);
+      added = { txHash: sent.hash, cost: sent.cost };
+    } else {
+      // The key outlives the epoch: a retry in a later epoch would name that epoch's subscription, and is refused.
+      added = await buyer.topUpOnce(subscriptionId, change.addNow.services, change.idempotencyKey, undefined, { keepAfterEpoch: true });
+    }
+  }
+  const plan: StandingPlan = { ...change.plan, fromEpoch: change.fromEpoch };
+  try {
+    await buyer.store.writePlan(plan);
+  } catch {
+    // What was added stands: the refusal names its transaction, and a retry with its key pays nothing twice.
+    throw new MarketplaceRefusal('PlanNotSaved', added ? [String(running), ...(added.txHash ? [added.txHash] : [])] : []);
+  }
+  let addedNow: PlanAddedNow | undefined;
+  if (added) {
+    const services = change.addNow!.services;
+    let cost = added.cost;
+    if (cost === undefined) {
+      // A keyed top-up's answer names no cost: what the services cost from the subscription's source, as it sent them.
+      const subscription = await buyer.chain.getSubscription(subscriptionIdOf(buyer.buyerWallet, running));
+      const source: FundingSource = subscription && subscription.accountId !== 0n ? { kind: 'account', accountId: subscription.accountId } : { kind: 'wallet' };
+      cost = await costFrom(buyer.chain, source, services);
+    }
+    addedNow = { epoch: running, txHash: added.txHash, ...amount('cost', cost) };
+  }
+  return {
+    plan: await planView(buyer, plan),
+    fromEpoch: change.fromEpoch,
+    schedule: await scheduleView(buyer, plan),
+    ...(addedNow ? { addedNow } : {}),
+  };
+}

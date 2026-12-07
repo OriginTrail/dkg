@@ -38,9 +38,9 @@ export interface MarketplaceStatus {
   /** The node's identity on chain, which it sells as; null without one. */
   identityId: number | null;
   /**
-   * The Marketplace Context Graph, where offers are published, and whether it admitted this node. The node asks only
-   * while buying or selling runs, and subscribes once the graph admits it, so with both off `admitted` stays false.
-   * Null when the node names no graph.
+   * The Marketplace Context Graph, where offers are published, and whether it admits this node, read as the seller and
+   * the buyer's gateway read it before they subscribe: refused, failed, or not read in time, it does not. Null when the
+   * node names no graph.
    */
   graph: { id: string; admitted: boolean } | null;
   /** The reference rate the catalog shows USD by. */

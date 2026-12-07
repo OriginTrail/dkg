@@ -16,6 +16,8 @@ export * from './buyer.js';
 export * from './accounts.js';
 export * from './views.js';
 export * from './status.js';
+export * from './plan-schedule.js';
+export * from './plan-changes.js';
 export * from './wire.js';
 export * from './calls.js';
 export * from './journal.js';
