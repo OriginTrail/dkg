@@ -169,13 +169,18 @@ describe('GET /api/marketplace/status', () => {
     expect(answer.body).toMatchObject({ chain: { chainId: 31337, name: 'Hardhat' }, identityId: null, graph: null });
   });
 
-  it('refuses a node without a chain, a chain without the marketplace and an outage as off or retryable, and anything else as 500', async () => {
+  it('refuses a node without a chain, a chain without the marketplace (named in the settings or not) and an outage as off or retryable, and anything else as 500', async () => {
     expect(await status({ chain: null })).toEqual({
       status: 503, body: { error: 'The node has no chain with the marketplace', code: 'MarketplaceOff', retryable: true },
     });
     const contracts = vi.spyOn(chain, 'getMarketplaceContracts');
     contracts.mockRejectedValueOnce(new HubContractNotFoundError('ServiceSubscriptions', '0x0000000000000000000000000000000000000001'));
     expect(await status({ network: null })).toEqual({
+      status: 503, body: { error: 'The chain has no marketplace contracts', code: 'MarketplaceOff', retryable: true },
+    });
+    // The settings name the chain, and the epoch and the identity read: the contracts are looked up all the same.
+    contracts.mockRejectedValueOnce(new HubContractNotFoundError('ServiceSubscriptions', '0x0000000000000000000000000000000000000001'));
+    expect(await status()).toEqual({
       status: 503, body: { error: 'The chain has no marketplace contracts', code: 'MarketplaceOff', retryable: true },
     });
     const times = vi.spyOn(chain, 'getEpochTimes');

@@ -6,7 +6,7 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
-import { MockChainAdapter, marketplaceChainOf } from '@origintrail-official/dkg-chain';
+import { HubContractNotFoundError, MockChainAdapter, marketplaceChainOf } from '@origintrail-official/dkg-chain';
 import { NO_FX, chainNameOf, statusView, type StatusFacts } from '../src/index.js';
 
 const SIGNER = new ethers.Wallet(`0x${'22'.repeat(32)}`);
@@ -60,15 +60,26 @@ describe('statusView', () => {
     expect(status.identityId).toBeGreaterThan(0);
   });
 
-  it('answers no identity for a node without one, and asks the chain its id only when the config names none', async () => {
+  it('answers no identity for a node without one, and names the chain from its contracts only when the config names none', async () => {
     const chain = marketplaceChainOf(new MockChainAdapter('mock:31337', SIGNER.address))!;
     const contracts = vi.spyOn(chain, 'getMarketplaceContracts');
     expect((await statusView(chain, facts())).identityId).toBeNull();
-    expect(contracts).not.toHaveBeenCalled();
-    const named = await statusView(chain, facts({ chain: null, buying: false, buyerWallet: null, graph: null }));
-    expect(named).toMatchObject({ chain: { chainId: 31337, name: 'Hardhat' }, buying: false, buyerWallet: null, graph: null });
+    // The contracts are looked up all the same, and the config's name kept.
     expect(contracts).toHaveBeenCalledTimes(1);
     contracts.mockResolvedValueOnce({ ...(await chain.getMarketplaceContracts()), chainId: 777 });
+    expect((await statusView(chain, facts())).chain).toEqual({ chainId: 84532, name: 'Base Sepolia' });
+    const named = await statusView(chain, facts({ chain: null, buying: false, buyerWallet: null, graph: null }));
+    expect(named).toMatchObject({ chain: { chainId: 31337, name: 'Hardhat' }, buying: false, buyerWallet: null, graph: null });
+    contracts.mockResolvedValueOnce({ ...(await chain.getMarketplaceContracts()), chainId: 777 });
     expect((await statusView(chain, facts({ chain: null }))).chain).toEqual({ chainId: 777, name: 'chain 777' });
+  });
+
+  it('is refused for a chain without the marketplace contracts, whether or not the config names the chain', async () => {
+    const chain = marketplaceChainOf(new MockChainAdapter('mock:31337', SIGNER.address))!;
+    const missing = new HubContractNotFoundError('ServiceSubscriptions', '0x0000000000000000000000000000000000000001');
+    vi.spyOn(chain, 'getMarketplaceContracts').mockRejectedValue(missing);
+    // The epoch and the identity read as they would.
+    await expect(statusView(chain, facts())).rejects.toBe(missing);
+    await expect(statusView(chain, facts({ chain: null }))).rejects.toBe(missing);
   });
 });
