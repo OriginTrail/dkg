@@ -21,7 +21,8 @@
  * is answered as made even when reading back the plan and its schedule fails:
  * those parts are then null, for `GET /plan` and `GET /plan/schedule` to read
  * later. A failure would tell the caller to send it again, which without a key
- * pays again. So a keyed addition's cost is read before it is sent.
+ * pays again. The addition's cost is what its top-up paid, which a keyed one
+ * keeps with its key (`Buyer.topUpOnceWithCost`): a repeat names the same.
  *
  * A change and the renewal job's ticks go one at a time (`Buyer.planDecision`):
  * no tick comes between the change's addition and its plan being saved, so
@@ -32,8 +33,8 @@
  */
 import { subscriptionIdOf } from '@origintrail-official/dkg-chain';
 import { MarketplaceRefusal, type Buyer } from './buyer.js';
-import { PlanError, parseEpoch, parsePlan, parseServices, type FundingSource, type PlannedService, type StandingPlan } from './plan.js';
-import { costFrom, scheduleView, type PaySchedule } from './plan-schedule.js';
+import { PlanError, parseEpoch, parsePlan, parseServices, type PlannedService, type StandingPlan } from './plan.js';
+import { scheduleView, type PaySchedule } from './plan-schedule.js';
 import { amount, planView } from './views.js';
 
 /** The plan as `GET /plan` answers it. */
@@ -97,13 +98,6 @@ export function parsePlanChange(raw: unknown, running: number): PlanChange {
   return { plan, fromEpoch, ...(addNow ? { addNow } : {}), ...(key !== undefined ? { idempotencyKey: key } : {}) };
 }
 
-/** What `services` cost from the source the subscription was funded from, as a top-up of it costs them. */
-async function additionCost(buyer: Buyer, subscriptionId: string, services: PlannedService[]): Promise<bigint> {
-  const subscription = await buyer.chain.getSubscription(subscriptionId);
-  const source: FundingSource = subscription && subscription.accountId !== 0n ? { kind: 'account', accountId: subscription.accountId } : { kind: 'wallet' };
-  return costFrom(buyer.chain, source, services);
-}
-
 /**
  * Save a plan from an epoch after the running one, adding to the running epoch first when the request names what.
  * A `fromEpoch` at or before the running epoch is refused (`PlanStartsInRunningEpoch`), and so is an `addNow` for an
@@ -124,11 +118,10 @@ export async function changePlan(buyer: Buyer, body: unknown): Promise<PlanChang
         const sent = await buyer.topUp(subscriptionId, change.addNow.services);
         added = { txHash: sent.hash, cost: sent.cost };
       } else {
-        // A keyed top-up's answer names no cost: read before it is sent, so that the change, once made, can name it.
-        const cost = await additionCost(buyer, subscriptionId, change.addNow.services);
         // The key outlives the epoch: a retry in a later epoch would name that epoch's subscription, and is refused.
-        const sent = await buyer.topUpOnce(subscriptionId, change.addNow.services, change.idempotencyKey, undefined, { keepAfterEpoch: true });
-        added = { txHash: sent.txHash, cost };
+        const sent = await buyer.topUpOnceWithCost(subscriptionId, change.addNow.services, change.idempotencyKey, undefined, { keepAfterEpoch: true });
+        // What it paid, kept with the key. A key recorded before keys kept a cost is priced by a dry run of the top-up now.
+        added = { txHash: sent.txHash, cost: sent.cost ?? (await buyer.dryRunTopUp(subscriptionId, change.addNow.services)).cost };
       }
     }
     const plan: StandingPlan & { fromEpoch: number } = { ...change.plan, fromEpoch: change.fromEpoch };
