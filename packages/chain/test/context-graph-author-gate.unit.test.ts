@@ -43,6 +43,14 @@ function missingRevertData(): Error {
   });
 }
 
+/**
+ * What ethers v6 throws for a revert whose data the node returns: `null` when
+ * the node sends none (geth), `0x` when it echoes the empty data (Hardhat).
+ */
+function builtinCallException(data: string | null): Error {
+  return ethers.AbiCoder.getBuiltinCallException('call', { to: '0x0000000000000000000000000000000000000002', data: '0x' }, data);
+}
+
 function adapterWith(contextGraphs: unknown): EVMChainAdapter {
   const adapter = new EVMChainAdapter(minimalConfig());
   (adapter as any).init = async () => undefined;
@@ -58,6 +66,14 @@ describe('isAbsentContractViewError', () => {
     expect(isAbsentContractViewError(new Error('execution reverted: function selector was not recognized'))).toBe(true);
   });
 
+  it('reads both shapes ethers gives a revert without data as an absent view', () => {
+    // geth sends no data: "missing revert data". Hardhat echoes `0x`: ethers adds the reason require(false).
+    expect(isAbsentContractViewError(builtinCallException(null))).toBe(true);
+    const echoed = builtinCallException('0x');
+    expect(echoed).toMatchObject({ code: 'CALL_EXCEPTION', data: '0x', reason: 'require(false)' });
+    expect(isAbsentContractViewError(echoed)).toBe(true);
+  });
+
   it('never reads a revert that carries data or a reason, or a transport failure, as absent', () => {
     const withData = ethers.makeError('execution reverted', 'CALL_EXCEPTION', {
       action: 'call', data: '0xdeadbeef', reason: null, transaction: { data: '0x' }, invocation: null, revert: null,
@@ -69,6 +85,16 @@ describe('isAbsentContractViewError', () => {
     expect(isAbsentContractViewError(withData)).toBe(false);
     expect(isAbsentContractViewError(withReason)).toBe(false);
     expect(isAbsentContractViewError(transport)).toBe(false);
+    // A contract's own require(false, "require(false)") carries the reason in its data.
+    const ownReason = builtinCallException(
+      `0x08c379a0${ethers.AbiCoder.defaultAbiCoder().encode(['string'], ['require(false)']).slice(2)}`,
+    );
+    expect(ownReason).toMatchObject({ code: 'CALL_EXCEPTION', reason: 'require(false)' });
+    expect(isAbsentContractViewError(ownReason)).toBe(false);
+    const otherReasonNoData = ethers.makeError('execution reverted: Paused', 'CALL_EXCEPTION', {
+      action: 'call', data: '0x', reason: 'Paused', transaction: { data: '0x' }, invocation: null, revert: null,
+    });
+    expect(isAbsentContractViewError(otherReasonNoData)).toBe(false);
   });
 });
 
@@ -100,15 +126,17 @@ describe('EVMChainAdapter.isAuthorizedAuthor', () => {
   });
 
   it('resolves undefined, after one call, on a facade without the view (< 10.1.0)', async () => {
-    let calls = 0;
-    const adapter = adapterWith({
-      isAuthorizedAuthor: async () => {
-        calls += 1;
-        throw missingRevertData();
-      },
-    });
-    await expect(adapter.isAuthorizedAuthor(7n, AUTHOR)).resolves.toBeUndefined();
-    expect(calls).toBe(1);
+    for (const absent of [missingRevertData, () => builtinCallException('0x')]) {
+      let calls = 0;
+      const adapter = adapterWith({
+        isAuthorizedAuthor: async () => {
+          calls += 1;
+          throw absent();
+        },
+      });
+      await expect(adapter.isAuthorizedAuthor(7n, AUTHOR)).resolves.toBeUndefined();
+      expect(calls).toBe(1);
+    }
   });
 
   it('resolves undefined without a ContextGraphs binding', async () => {

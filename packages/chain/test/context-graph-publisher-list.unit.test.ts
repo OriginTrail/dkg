@@ -138,9 +138,13 @@ describe('supportsContextGraphPublisherList', () => {
     expect(isAuthorizedAuthor).toHaveBeenCalledWith(0n, ethers.ZeroAddress);
   });
 
-  it('answers false on a facade without the gate', async () => {
-    const isAuthorizedAuthor = vi.fn(async () => { throw missingRevertData(); });
-    await expect(adapterWith({ isAuthorizedAuthor }).supportsContextGraphPublisherList()).resolves.toBe(false);
+  it('answers false on a facade without the gate, whichever empty revert the node sends', async () => {
+    const echoedEmptyRevert = () => ethers.AbiCoder.getBuiltinCallException('call', { data: '0x' }, '0x');
+    for (const absent of [missingRevertData, echoedEmptyRevert]) {
+      const isAuthorizedAuthor = vi.fn(async () => { throw absent(); });
+      await expect(adapterWith({ isAuthorizedAuthor }).supportsContextGraphPublisherList()).resolves.toBe(false);
+      expect(isAuthorizedAuthor).toHaveBeenCalledTimes(1);
+    }
   });
 
   it('rejects when the chain cannot be read', async () => {

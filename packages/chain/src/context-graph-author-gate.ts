@@ -42,13 +42,26 @@ export function hasContextGraphAuthorGate(chain: unknown): chain is ContextGraph
 }
 
 /**
+ * The reason ethers v6 gives a revert whose data the node returns as `0x`
+ * (message "execution reverted (no data present; likely require(false)
+ * occurred"). A Solidity `require(false, "require(false)")` carries its reason
+ * in the revert data, so with data `0x` this reason is always ethers' own.
+ */
+const EMPTY_REVERT_REASON = 'require(false)';
+
+/**
  * True for the shapes a call takes when the deployed contract has no such
  * view (no matching selector and no fallback): a revert without any revert
  * data, an empty `0x` result that does not decode, or an explicit selector
- * message from the node. The OT-RFC-76 views never revert without data by
- * themselves (they check that a graph exists before reading it), so on a
- * facade that has the view none of these shapes can come from the view; they
- * mean it is absent. A revert that carries data or a reason is never "absent".
+ * message from the node. ethers v6 reports the revert without data in one of
+ * two ways, depending on whether the node echoes the empty data: `data` null
+ * with "missing revert data" (geth), or `data` `0x` with the reason
+ * `require(false)` (Hardhat and others). The OT-RFC-76 views never revert
+ * without data by themselves (they check that a graph exists before reading
+ * it, and the capability probe `isAuthorizedAuthor(0, address(0))` returns
+ * before any call), so on a facade that has the view none of these shapes can
+ * come from the view; they mean it is absent. A revert that carries data or a
+ * reason of its own is never "absent".
  */
 export function isAbsentContractViewError(err: unknown): boolean {
   if (err instanceof Error) enrichEvmError(err);
@@ -59,9 +72,8 @@ export function isAbsentContractViewError(err: unknown): boolean {
     return message.includes('could not decode result data') && message.includes('value="0x"');
   }
   if (code !== 'CALL_EXCEPTION') return false;
-  const shape = err as { data?: unknown; reason?: unknown };
-  const carriesRevert =
-    (shape.data != null && shape.data !== '0x') ||
-    (typeof shape.reason === 'string' && shape.reason.length > 0);
-  return !carriesRevert && message.includes('missing revert data');
+  const { data, reason } = err as { data?: unknown; reason?: unknown };
+  if (data != null && data !== '0x') return false;
+  if (typeof reason !== 'string' || reason.length === 0) return message.includes('missing revert data');
+  return data === '0x' && reason === EMPTY_REVERT_REASON;
 }

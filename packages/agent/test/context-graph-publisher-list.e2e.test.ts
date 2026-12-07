@@ -9,7 +9,8 @@
  * owns it or is registered to it, and only for a graph that wallet curates (or
  * a key that signs no transaction). The graph's curator changes the list, and
  * the publish follows it; the change, like a roster change, goes out from the
- * node wallet that owns the graph.
+ * node wallet that owns the graph. Against a ContextGraphs without the views,
+ * the capability probe answers false from the empty revert the node sends.
  */
 import { TEST_SNAPSHOT_STORAGE } from '../../../scripts/testing/snapshot-storage.js';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -168,6 +169,25 @@ describe('OT-RFC-76 publisher lists on ContextGraphs 10.1.0', () => {
     } finally {
       second.destroy();
       twoWallets.destroy();
+    }
+  }, TIMEOUT_MS);
+
+  it('reads a ContextGraphs without the views as an older network, from the empty revert this node sends', async () => {
+    const { rpcUrl, hubAddress } = getSharedContext();
+    const older = new EVMChainAdapter(makeAdapterConfig(rpcUrl, hubAddress, HARDHAT_KEYS.CORE_OP));
+    try {
+      expect(await older.supportsContextGraphPublisherList()).toBe(true);
+      // Bind the facade to a deployed contract with neither the views nor a fallback (the Hub), as before 10.1.0.
+      const contracts = (older as any).contracts;
+      contracts.contextGraphs = contracts.contextGraphs.attach(hubAddress);
+      // Hardhat echoes the empty revert data, so ethers reports data 0x and its own reason require(false).
+      await expect(contracts.contextGraphs.isAuthorizedAuthor(0n, ethers.ZeroAddress))
+        .rejects.toMatchObject({ code: 'CALL_EXCEPTION', data: '0x', reason: 'require(false)' });
+      await expect(older.supportsContextGraphPublisherList()).resolves.toBe(false);
+      await expect(older.isAuthorizedAuthor(1n, OUTSIDER)).resolves.toBeUndefined();
+      await expect(older.getContextGraphPublishers(1n)).resolves.toBeUndefined();
+    } finally {
+      older.destroy();
     }
   }, TIMEOUT_MS);
 });
