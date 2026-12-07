@@ -90,13 +90,14 @@ export function chainNameOf(configured: string | undefined): ChainName | null {
 
 /**
  * The status: the running epoch and the node's identity from the chain, and the rest as the daemon knows it. The
- * chain's id is read from the chain only when the config names none.
+ * marketplace's contracts are looked up each time, so a chain without them is refused whether or not the config names
+ * it (`HubContractNotFoundError`); their chain's id names the chain only when the config names none.
  */
 export async function statusView(chain: MarketplaceChainAdapter, facts: StatusFacts): Promise<MarketplaceStatus> {
-  const [times, identityId, chainName] = await Promise.all([
+  const [times, identityId, contracts] = await Promise.all([
     chain.getEpochTimes(),
     chain.getIdentityId(),
-    facts.chain ?? chain.getMarketplaceContracts().then((c) => named(c.chainId)),
+    chain.getMarketplaceContracts(),
   ]);
   return {
     buying: facts.buying,
@@ -106,7 +107,7 @@ export async function statusView(chain: MarketplaceChainAdapter, facts: StatusFa
     startsAt: times.startsAt,
     endsAt: times.endsAt,
     epochSeconds: times.endsAt - times.startsAt,
-    chain: chainName,
+    chain: facts.chain ?? named(contracts.chainId),
     buyerWallet: facts.buyerWallet,
     identityId: identityId > 0n ? Number(identityId) : null,
     graph: facts.graph,
