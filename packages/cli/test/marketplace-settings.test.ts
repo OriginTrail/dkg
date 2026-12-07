@@ -229,6 +229,26 @@ describe('the landing settings', () => {
   });
 });
 
+describe('a write whose answer the chain cannot give', () => {
+  it('saves nothing, as what runs is read from the chain before the save', async () => {
+    config.marketplace = { enabled: false, seller: { enabled: true, services: [SERVICE] } } as DkgConfig['marketplace'];
+    seller = await startedSeller();
+    const before = structuredClone(config.marketplace);
+    const epochTimes = vi.spyOn(chain!, 'getEpochTimes').mockRejectedValue(new Error('synthetic chain timeout'));
+    for (const [path, body] of [
+      ['/api/marketplace/settings', { tracUsd: 0.4 }],
+      [`/api/marketplace/seller/offerings/${A}`, { capacity: 3 }],
+      ['/api/marketplace/seller/landing/settings', { landingIntervalMinutes: 60, nearLimitShare: 0.25, stopServingSeconds: 240 }],
+    ] as const) {
+      epochTimes.mockClear();
+      expect(await api('PUT', path, body)).toMatchObject({ status: 500, body: { code: 'Error' } });
+      expect(epochTimes).toHaveBeenCalled();
+    }
+    await expect(readFile(join(home, 'config.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(config.marketplace).toEqual(before);
+  });
+});
+
 describe('saving the block', () => {
   it('takes turns, and a save that fails leaves the config as it was', async () => {
     const writes: unknown[] = [];

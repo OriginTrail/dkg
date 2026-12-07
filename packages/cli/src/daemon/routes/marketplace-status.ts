@@ -94,8 +94,19 @@ export async function marketplaceStatusAnswer(ctx: RequestContext): Promise<Mark
     wallets: ctx.opWallets.wallets.map((w) => w.address),
     subscribed: (id) => agent.getSubscribedContextGraphs().get(id)?.subscribed === true,
   });
-  const pending = pendingSettingsOf(running, ctx.config.marketplace);
-  return { ...status, ...(marketplaceRestartNeeded(ctx.config) ? { restartNeeded: true } : {}), ...(pending ? { pendingSettings: pending } : {}) };
+  return withSavedSettings(ctx.config, status);
+}
+
+/**
+ * `status`, the running node's, with the settings saved that it applies once it restarts, and `restartNeeded`, as the
+ * config holds them now: a status read before a save is answered with the save beside it once it is done.
+ */
+export function withSavedSettings(config: Pick<DkgConfig, 'marketplace'>, status: MarketplaceStatus): MarketplaceStatus {
+  const answer: MarketplaceStatus = { ...status };
+  delete answer.restartNeeded;
+  delete answer.pendingSettings;
+  const pending = pendingSettingsOf(runningMarketplaceBlock(config), config.marketplace);
+  return { ...answer, ...(marketplaceRestartNeeded(config) ? { restartNeeded: true } : {}), ...(pending ? { pendingSettings: pending } : {}) };
 }
 
 export async function handleMarketplaceStatus(ctx: RequestContext): Promise<void> {
