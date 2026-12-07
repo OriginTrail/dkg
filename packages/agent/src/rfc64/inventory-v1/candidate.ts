@@ -3,6 +3,7 @@ import { CandidateSwmAuthorInventoryV1 } from './candidate-swm-author-inventory.
 import { FinalizedPrivateRepairPersistenceV1 } from './finalized-private-repair-persistence.js';
 import { inventoryPersistenceFailure, inheritInventoryPersistenceFailure } from '../inventory-persistence-failure.js';
 import { type Rfc64SwmAuthorInventoryOperationsV1 } from './swm-author-inventory-contracts.js';
+import type { Rfc64SwmInventorySummaryOperationsV1 } from './swm-inventory-summary-v1.js';
 export { createRfc64SwmAuthorInventoryOperationsViewV1, type Rfc64SwmAuthorInventoryOperationsV1 } from './swm-author-inventory-contracts.js';
 import { randomBytes } from 'node:crypto';
 
@@ -321,6 +322,7 @@ export class InventoryV1CandidateError extends Error {
 
 export interface Rfc64InventoryV1CandidateApi
   extends Rfc64SwmAuthorInventoryOperationsV1,
+    Rfc64SwmInventorySummaryOperationsV1,
     Rfc64FinalizedPrivatePlacementRepairOperationsV1,
     Rfc64UnregisteredAuthoritySeedOperationsV1 {
   readonly pagedInventory: PagedSwmInventoryCapabilityV1;
@@ -854,6 +856,7 @@ export class CandidateInventoryV1 implements Rfc64InventoryV1CandidateApi {
   }
 
   listSwmAuthorInventoryScopesV1() { return this.#swm.listSwmAuthorInventoryScopesV1(); }
+  listSwmAuthorInventorySummariesV1() { return this.#swm.listSwmAuthorInventorySummariesV1(); }
   readSwmAuthorInventoryHeadDigestV1(scope: Digest32V1, author: EvmAddressV1) { return this.#swm.readSwmAuthorInventoryHeadDigestV1(scope, author); }
   readSwmAuthorInventoryRowV1(scope: Digest32V1, author: EvmAddressV1, kaUal: SwmAuthorInventoryRowV1['kaUal']) { return this.#swm.readSwmAuthorInventoryRowV1(scope, author, kaUal); }
   readSwmAuthorInventorySnapshotV1(scope: Digest32V1, author: EvmAddressV1) { return this.#swm.readSwmAuthorInventorySnapshotV1(scope, author); }

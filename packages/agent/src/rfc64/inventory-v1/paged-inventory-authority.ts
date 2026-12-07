@@ -176,17 +176,31 @@ export class PagedInventoryAuthority implements PagedSwmInventoryCapabilityV1 {
 
   /** Inside the caller's read transaction. A head that fails verification is left out; its next write fails as corrupt. */
   scopes(): readonly SwmAuthorInventoryScopeV1[] {
-    const scopes: SwmAuthorInventoryScopeV1[] = [];
+    return this.heads().map(head => head.payload.scope);
+  }
+
+  /** Inside the caller's read transaction. Every stored head that verifies, without reading a page; a damaged one is counted and left out. */
+  heads(): readonly SignedPagedInventoryHead[] {
+    const heads: SignedPagedInventoryHead[] = [];
     let damaged = 0;
     for (const record of this.sql('SELECT namespace,head_json FROM rfc64_swm_paged_heads').all()) {
       try {
-        scopes.push(decodeStoredPagedInventoryHead(record.head_json, { namespace: String(record.namespace) }).payload.scope);
+        heads.push(decodeStoredPagedInventoryHead(record.head_json, { namespace: String(record.namespace) }));
       } catch {
         damaged += 1;
       }
     }
     this.damagedHeads = damaged;
-    return scopes;
+    return heads;
+  }
+
+  /** Inside the caller's read transaction: the rows each staged conversion has copied so far, by scope digest. */
+  conversions(): ReadonlyMap<string, number> {
+    const staged = new Map<string, number>();
+    for (const record of this.sql('SELECT namespace,next_row FROM rfc64_swm_paged_migrations').all()) {
+      staged.set(String(record.namespace), Number(record.next_row));
+    }
+    return staged;
   }
 
   catalogEvidence(namespace: Digest32V1, issuer: EvmAddressV1): PagedCatalogEvidence | null {
