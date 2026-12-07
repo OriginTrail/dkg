@@ -507,6 +507,7 @@ import {
 } from './dkg-agent-cg-resolve.js';
 import { runCuratorMetaRefreshFromPeer } from './curator-meta-refresh.js';
 import { ensureCoreHostedDefinition, noteCoreHostedOwnerShare, refreshCoreHostedDefinitionBeforeServing } from './core-hosted-definition.js';
+import { registerSwmUpdateProtocols } from './swm/swm-update-batch.js';
 import { isCanonicalAuthoritativeContextGraphId } from
   './context-graph-binding-state.js';
 import { projectContextGraphSubscriptionWrite, type ContextGraphSubscriptionWriteOptions, type SubscriptionWriteResult } from './context-graph-subscription-writer.js';
@@ -1956,7 +1957,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     // the sender's quorum tracker can upgrade queued → delivered
     // after receiver-side application succeeds (rather than the
     // current proxy through substrate-level wire delivery).
-    this.messenger.register(PROTOCOL_SWM_UPDATE, async (data, peerId) => {
+    registerSwmUpdateProtocols(this.messenger, async (data, peerId) => {
       // On a Core, a share the graph's owner signed ties the delivering node to the graph (`core-hosted-definition.ts`).
       noteCoreHostedOwnerShare(this, data, peerId);
       return this.handleSwmUpdate(data, peerId);

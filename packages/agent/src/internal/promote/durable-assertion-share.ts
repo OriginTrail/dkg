@@ -132,6 +132,7 @@ export async function promoteAssertion(agent: DKGAgent, contextGraphId: string, 
           gossipSigner,
           shareOperationId,
           { subGraphName: options.subGraphName ?? null },
+          ...(shareBatch?.batcher ? [shareBatch.batcher] : []),
         );
       } catch (err: any) {
         warn(`Promote gossip failed (local SWM committed): ${err?.message ?? err}`);

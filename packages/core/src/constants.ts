@@ -92,6 +92,8 @@ export const PROTOCOL_SWM_SENDER_KEY = '/dkg/10.0.1/swm-sender-key';
 // or below `DKG_SWM_SUBSTRATE_MAX_MEMBERS`. See RFC-003 §6 for the
 // full transport policy.
 export const PROTOCOL_SWM_UPDATE = '/dkg/10.0.1/swm-update';
+// Multiple independent signed SWM envelopes, with one ordered verdict per share.
+export const PROTOCOL_SWM_UPDATE_BATCH = '/dkg/10.0.1/swm-update-batch/1';
 // A Core relays a member's author-signed share of a public graph, the
 // envelope bytes unchanged, to the graph's owner, which needs the author's
 // signed share to keep its seal. One attempt, no outbox; a node without this

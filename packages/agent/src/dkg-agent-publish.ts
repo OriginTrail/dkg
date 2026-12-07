@@ -264,6 +264,7 @@ import {
   type FanOutPeerRecord,
   type FanOutPlan,
 } from './swm/substrate-fanout.js';
+import type { SwmUpdateBatcher } from './swm/swm-update-batch.js';
 import {
   createSwmAckQuorum,
   type SwmAckQuorum,
@@ -1153,6 +1154,7 @@ export class PublishMethods extends DKGAgentBase {
     resolvedSigner?: WorkspaceGossipSigner | null,
     shareOperationId?: string,
     shareScope?: WorkspaceShareScope,
+    batcher?: SwmUpdateBatcher,
   ): Promise<void>;
 
   /**
@@ -1167,6 +1169,7 @@ export class PublishMethods extends DKGAgentBase {
     resolvedSigner?: WorkspaceGossipSigner | null,
     shareOperationId?: string,
     shareScope?: WorkspaceShareScope,
+    batcher?: SwmUpdateBatcher,
   ): Promise<void>;
 
   async publishWorkspaceGossip(this: DKGAgent,
@@ -1196,6 +1199,7 @@ export class PublishMethods extends DKGAgentBase {
      * to; a caller that leaves it out sends to them.
      */
     shareScope?: WorkspaceShareScope,
+    batcher?: SwmUpdateBatcher,
   ): Promise<void> {
     // A graph written here is in use: keep it pulled from its owner (#3251).
     this.recentSharedMemoryPulls?.noteActivity(contextGraphId);
@@ -1501,7 +1505,13 @@ export class PublishMethods extends DKGAgentBase {
             payload: wireMessage,
             members: sendMembers,
             sendTimeoutMs: DKGAgentBase.SWM_SUBSTRATE_FANOUT_TIMEOUT_MS,
-            substrate: this.messenger,
+            substrate: batcher && shareOperationId
+              ? {
+                sendReliable: (peerId, _protocol, envelope, options) => batcher.send(
+                  peerId, { contextGraphId, subGraphName, kind: 'fanout' }, envelope, options ?? {},
+                ),
+              }
+              : this.messenger,
             bookkeeper: {
               recordOutcome: (cgId, record) => {
                 if (trackedQuorum && shareOperationId) {
@@ -2818,6 +2828,7 @@ export class PublishMethods extends DKGAgentBase {
     gossipSigner: Parameters<DKGAgent['encodeWorkspaceGossipMessage']>[2],
     opts: { localOnly?: boolean; awaitCuratorAck?: boolean; curatorAckTimeoutMs?: number } | undefined,
     ctx: OperationContext,
+    batch?: { sender: SwmUpdateBatcher; subGraphName: string | null },
   ): Promise<ConfirmWorkspaceGossipBeforeCommit | undefined> {
     const curator = await this.resolveCuratorAckTarget(contextGraphId, opts);
     if (curator === undefined) return undefined;
@@ -2833,7 +2844,7 @@ export class PublishMethods extends DKGAgentBase {
         if (isTransientInventorySignerFailure(cause)) throw createPromoteRetryableFailure(cause);
         throw cause;
       });
-      return this.confirmCuratorApplied(contextGraphId, curator.peerIds, wireMessage, curator.timeoutMs, ctx);
+      return this.confirmCuratorApplied(contextGraphId, curator.peerIds, wireMessage, curator.timeoutMs, ctx, batch);
     };
   }
 
@@ -2869,6 +2880,7 @@ export class PublishMethods extends DKGAgentBase {
     message: Uint8Array,
     timeoutMs: number,
     ctx: OperationContext,
+    batch?: { sender: SwmUpdateBatcher; subGraphName: string | null },
   ): Promise<{ applied: boolean; rejected?: boolean }> {
     if (curatorPeerIds.length === 0) {
       this.log.info(ctx, `SWM curator-ack: curator peer unresolved for "${contextGraphId.slice(0, 28)}" — write cannot be confirmed (fail-closed)`);
@@ -2877,10 +2889,15 @@ export class PublishMethods extends DKGAgentBase {
     let sawRejection = false;
     for (const peerId of curatorPeerIds) {
       try {
-        const sendResult = await this.messenger.sendReliable(peerId, PROTOCOL_SWM_UPDATE, message, {
+        const options = {
           messageId: `swm-curator-confirm-${ctx.operationId}-${peerId.slice(0, 8)}`,
           timeoutMs,
-        });
+        };
+        const sendResult = await (batch
+          ? batch.sender.send(peerId, {
+            contextGraphId, subGraphName: batch.subGraphName, kind: 'curator',
+          }, message, options)
+          : this.messenger.sendReliable(peerId, PROTOCOL_SWM_UPDATE, message, options));
         const classified = classifySendResult(peerId, sendResult);
         if (classified.outcome === 'delivered') {
           return { applied: true };

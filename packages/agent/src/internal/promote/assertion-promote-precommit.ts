@@ -3,6 +3,7 @@
 import {
   createOperationContext,
   isRfc64LegacySwmBoundaryRetirementInProgressError,
+  PROTOCOL_SWM_UPDATE_BATCH,
 } from '@origintrail-official/dkg-core';
 import {
   createPromoteRetryableFailure,
@@ -17,6 +18,7 @@ import { isTransientInventorySignerFailure } from './share-inventory-signing-cap
 import type { DKGAgent } from '../../dkg-agent.js';
 import type { ContextGraphMetaProjection } from '../../context-graph-meta-projection.js';
 import type { AssertionPromoteOptions } from '../../dkg-agent-types.js';
+import { SwmUpdateBatcher } from '../../swm/swm-update-batch.js';
 type GossipSigner = Awaited<
   ReturnType<DKGAgent['resolveWorkspaceGossipSigningAgent']>
 >;
@@ -55,6 +57,7 @@ type AssertionPromotePreCommitResult = {
 
 export interface QueuedShareBatch {
   readonly swmWrites?: PromoteSwmWriteBatch;
+  readonly batcher?: SwmUpdateBatcher;
   prepare(input: AssertionPromotePreCommitInput): Promise<AssertionPromotePreCommitResult>;
 }
 
@@ -90,7 +93,13 @@ export function createQueuedShareBatch(agent: DKGAgent, projection: ContextGraph
     getContextGraphOnChainPolicy: shareRead(contextGraphId => agent.getContextGraphOnChainPolicy(contextGraphId)),
     readLocalAccessPolicyEnum: shareRead(contextGraphId => agent.readLocalAccessPolicyEnum(contextGraphId)),
   };
-  return { swmWrites: agent.publisher.createPromoteSwmWriteBatch(candidates), prepare: input => prepareAssertionPromote(host, input) };
+  const batcher = new SwmUpdateBatcher(agent.messenger, async peerId =>
+    (await agent.getPeerProtocols(peerId)).includes(PROTOCOL_SWM_UPDATE_BATCH));
+  return {
+    swmWrites: agent.publisher.createPromoteSwmWriteBatch(candidates),
+    batcher,
+    prepare: input => prepareAssertionPromote(host, input, undefined, batcher),
+  };
 }
 
 /**
@@ -198,6 +207,7 @@ export async function prepareAssertionPromote(
   host: AssertionPromotePreCommitHost,
   input: AssertionPromotePreCommitInput,
   recipientRetryTiming?: PromoteRecipientRetryTiming,
+  batcher?: SwmUpdateBatcher,
 ): Promise<AssertionPromotePreCommitResult> {
   return resolvePromoteAuthority(async () => {
     const gossipSigner = await host.resolveWorkspaceGossipSigningAgent(input.contextGraphId).catch(error => {
@@ -213,6 +223,7 @@ export async function prepareAssertionPromote(
         curatorAckTimeoutMs: input.options?.curatorAckTimeoutMs,
       },
       createOperationContext('share'),
+      ...(batcher ? [{ sender: batcher, subGraphName: input.options?.subGraphName ?? null }] : []),
     );
 
     let shareAccessPolicy = input.options?.accessPolicy;
