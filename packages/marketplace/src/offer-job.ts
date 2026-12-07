@@ -306,6 +306,12 @@ export class OfferJob<S extends { serviceId: string } = OfferedService, O extend
     };
   }
 
+  /** A service's offer as last published, and its asset; `undefined` while none is. */
+  publishedOf(serviceId: string): { kaId: string; offer: O } | undefined {
+    const record = this.records[serviceId.toLowerCase()];
+    return record && { kaId: record.kaId, offer: this.kind.fromWire(record.offer) };
+  }
+
   /** Start a run beside whatever else the seller does; one asked for while one runs follows it. `now` drops the backoffs. */
   poke(now = false): void {
     if (now) for (const f of this.failures.values()) f.retryAt = 0;

@@ -435,9 +435,10 @@ type AdapterMethod<K extends keyof ChainAdapter> = NonNullable<ChainAdapter[K]>;
  * sharding table, which keys are an identity's operational keys, the identity
  * a wallet is an operational key of (`IdentityStorage.getIdentityId`, the
  * settlement's read of a batch's sender), typed-data signing with its wallets,
- * and a Knowledge Asset's update context, whose end epoch an offer is valid
- * through. An adapter's `marketplaceChain()` returns it, so the compiler
- * checks that the adapter implements all of it.
+ * a Knowledge Asset's update context, whose end epoch an offer is valid
+ * through, and what storing that many bytes for that many epochs costs, which
+ * an offer's publish and extension pay. An adapter's `marketplaceChain()`
+ * returns it, so the compiler checks that the adapter implements all of it.
  */
 export interface MarketplaceChainAdapter extends MarketplaceChain {
   getPublishingConvictionAccountInfo: AdapterMethod<'getPublishingConvictionAccountInfo'>;
@@ -451,6 +452,7 @@ export interface MarketplaceChainAdapter extends MarketplaceChain {
   verifyACKIdentityDetailed: AdapterMethod<'verifyACKIdentityDetailed'>;
   signTypedDataAs: AdapterMethod<'signTypedDataAs'>;
   getKnowledgeAssetUpdateContext: AdapterMethod<'getKnowledgeAssetUpdateContext'>;
+  getRequiredPublishTokenAmount: AdapterMethod<'getRequiredPublishTokenAmount'>;
 }
 
 /** The marketplace's one member of `ChainAdapter`. */

@@ -10,9 +10,10 @@
 // `packages/marketplace` builds each answer; this module reads the request and
 // maps refusals.
 //
-// Writes, the access keys and their calls need the node-admin token; other
-// reads need any valid token. Amounts are decimal strings of wei with `…Trac`
-// siblings, times are chain seconds, and a refusal is
+// Writes, the access keys and their calls, landing and the node's wallets
+// need the node-admin token; other reads need any valid token. The seller's
+// reads are in marketplace-seller-reads.ts. Amounts are decimal strings of
+// wei with `…Trac` siblings, times are chain seconds, and a refusal is
 // { error, code, args?, retryable }, with the contract error's name as `code`.
 //
 // A top-up may carry an `idempotencyKey`: the node sends it at most once for
@@ -65,6 +66,7 @@ import type { RequestContext } from './context.js';
 import { handleMarketplaceAgentRoutes, isMarketplaceAgentRoute } from './marketplace-agent.js';
 import { handleMarketplaceGatewayRoutes } from './marketplace-gateway.js';
 import { isMarketplaceGatewayRoute } from './marketplace-gateway-paths.js';
+import { handleMarketplaceSellerReads } from './marketplace-seller-reads.js';
 
 const PREFIX = '/api/marketplace';
 
@@ -287,6 +289,8 @@ export async function handleMarketplaceRoutes(ctx: RequestContext): Promise<void
   if (path !== PREFIX && !path.startsWith(`${PREFIX}/`)) return;
   // The gateway checks its own callers, before anything else.
   if (isMarketplaceGatewayRoute(req.method, path)) return handleMarketplaceGatewayRoutes(ctx);
+  // The seller's reads check what each needs themselves: what selling needs and the wallets answer with both off.
+  if (await handleMarketplaceSellerReads(ctx)) return;
   const selling = path === `${PREFIX}/seller` || path.startsWith(`${PREFIX}/seller/`);
   const buyer = ctx.marketplace;
   const seller = ctx.marketplaceSeller;
