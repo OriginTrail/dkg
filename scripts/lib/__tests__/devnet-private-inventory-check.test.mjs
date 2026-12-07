@@ -9,11 +9,12 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
 
+import { checkPrivateInventory, parseSharedAssets } from '../../devnet-private-inventory-check.mjs';
+
 const REPO = fileURLToPath(new URL('../../../', import.meta.url));
 const RFC64 = join(REPO, 'packages/agent/dist/rfc64');
-const source = readFileSync(join(REPO, 'scripts/devnet-test-private-inventory-growth.sh'), 'utf8');
-const inventoryCheck = source.match(/^inventory_check\(\) \{\n[\s\S]*?^\}/m)?.[0];
-assert.ok(inventoryCheck, 'execute the suite inventory check itself');
+const HELPER = join(REPO, 'scripts/devnet-private-inventory-check.mjs');
+const SUITE = join(REPO, 'scripts/devnet-test-private-inventory-growth.sh');
 
 const { Wallet } = createRequire(join(REPO, 'packages/agent/package.json'))('ethers');
 const wallet = new Wallet(`0x${'31'.repeat(32)}`);
@@ -35,7 +36,9 @@ function row(n) {
   });
 }
 
+/** The suite's record of its shares: "<name> <share operation>". */
 const SHARED = [1, 2, 3, 4, 5].map(n => `${row(n).assertionCoordinate} ${row(n).shareOperationId}`);
+const HOLDS_ALL = /the signed inventory holds all 5 shared assets, 5 matched by share operation \(head version \d+\)/;
 
 async function agentModule(path) {
   const file = join(RFC64, path);
@@ -72,19 +75,18 @@ async function pagedHome(t) {
   return resolveRfc64InventoryDatabasePathV1(home);
 }
 
-/** Runs the suite's inventory_check, read-only, against `db`, as the suite's own shares would have left it. */
+/** The check on `db`, as the suite runs it after its own shares. */
 function check(db, { agent = wallet.address, shared = SHARED } = {}) {
-  return spawnSync('bash', ['-c', `
-    set -euo pipefail
-    say() { echo "[private-inventory] $*"; }
-    fail() { echo "[private-inventory] FAIL: $*" >&2; exit 1; }
-    SQLITE=(node --experimental-sqlite --no-warnings=ExperimentalWarning)
-    INVENTORY_DB="$1"; CG_ID="$2"; agent="$3"; INVENTORY_MODULES="$4"; shift 4
-    SHARED=("$@")
-    ${inventoryCheck}
-    inventory_check
-  `, 'bash', db, CG, agent, join(RFC64, 'inventory-v1'), ...shared], { encoding: 'utf8' });
+  return checkPrivateInventory({ database: db, contextGraphId: CG, agent, shared: parseSharedAssets(shared) });
 }
+
+/** The helper's command line, with the node flags the suite runs it with. */
+function commandLine(...args) {
+  return spawnSync(process.execPath, ['--experimental-sqlite', '--no-warnings=ExperimentalWarning', HELPER, ...args],
+    { encoding: 'utf8' });
+}
+
+const fileDigest = file => createHash('sha256').update(readFileSync(file)).digest('hex');
 
 /** A copy of `db` whose stored head was changed by `edit`. */
 function withHead(t, db, edit) {
@@ -102,28 +104,67 @@ function withHead(t, db, edit) {
   return copy;
 }
 
-test('the suite inventory check accepts the paged inventory a node signed', async t => {
+test('the inventory check accepts the paged inventory a node signed, and leaves the database as it was', async t => {
   const db = await pagedHome(t);
-  const run = check(db);
-  assert.equal(run.status, 0, run.stderr);
-  assert.match(run.stdout, /the signed inventory holds all 5 shared assets, 5 matched by share operation \(head version \d+\)/);
+  const before = fileDigest(db);
+  assert.match(await check(db), HOLDS_ALL);
+  // A share that answered no operation is matched by its row alone.
+  const unnamed = SHARED.map((line, i) => (i === 0 ? 'growth-asset-1 -' : line));
+  assert.match(await check(db, { shared: unnamed }), /holds all 5 shared assets, 4 matched by share operation/);
+  assert.equal(fileDigest(db), before, 'the check only reads the inventory database');
 });
 
-test('the suite inventory check refuses a head whose signature no longer matches, another author and a missing row', async t => {
+test('the inventory check refuses a head whose signature no longer matches, another author, a missing row and another share operation', async t => {
   const db = await pagedHome(t);
   const forged = withHead(t, db, head => {
     const at = 10;
     return { ...head, signature: `${head.signature.slice(0, at)}${head.signature[at] === 'a' ? 'b' : 'a'}${head.signature.slice(at + 1)}` };
   });
-  for (const [run, reason] of [
-    [check(forged), /signature|issuer|recover/i],
-    [check(db, { agent: new Wallet(`0x${'32'.repeat(32)}`).address }), /not to the node agent/],
-    [check(db, { shared: [...SHARED, 'growth-asset-6 growth-share-6'] }), /counts 5 rows, expected 6/],
-    [check(db, { shared: SHARED.map(line => line.replace('growth-share-3', 'another-share')) }), /names share operation growth-share-3/],
+  for (const [refused, reason] of [
+    [() => check(forged), /signature|issuer|recover/i],
+    [() => check(db, { agent: new Wallet(`0x${'32'.repeat(32)}`).address }), /not to the node agent/],
+    [() => check(db, { shared: [...SHARED, 'growth-asset-6 growth-share-6'] }), /counts 5 rows, expected 6/],
+    [() => check(db, { shared: SHARED.map(line => line.replace('growth-share-3', 'another-share')) }), /names share operation growth-share-3/],
   ]) {
-    assert.notEqual(run.status, 0, run.stdout);
-    assert.match(run.stderr, /FAIL: the paged inventory does not hold the shared assets/);
-    assert.match(run.stderr, reason);
-    assert.doesNotMatch(run.stdout, /holds all/);
+    await assert.rejects(refused, reason);
   }
+});
+
+test('the command line prints the summary and exits 0, or prints the reason and exits 1', async t => {
+  const db = await pagedHome(t);
+  const accepted = commandLine(db, CG, wallet.address, ...SHARED);
+  assert.equal(accepted.status, 0, accepted.stderr);
+  assert.match(accepted.stdout, HOLDS_ALL);
+  assert.doesNotMatch(accepted.stderr, /\[private-inventory\]/);
+
+  const refused = commandLine(db, CG, wallet.address, ...SHARED, 'growth-asset-6 growth-share-6');
+  assert.equal(refused.status, 1);
+  assert.equal(refused.stdout, '');
+  assert.match(refused.stderr, /\[private-inventory\] the signed head counts 5 rows, expected 6/);
+
+  for (const [args, reason] of [
+    [[db, CG], /\[private-inventory\] usage: /],
+    [[db, CG, wallet.address, 'growth-asset-1'], /\[private-inventory\] not a shared asset and its share operation: growth-asset-1/],
+  ]) {
+    const misused = commandLine(...args);
+    assert.equal(misused.status, 1);
+    assert.match(misused.stderr, reason);
+  }
+});
+
+test('shared assets are "<name> <share operation>" lines', () => {
+  assert.deepEqual(parseSharedAssets(['growth-asset-1 growth-share-1', '', 'growth-asset-2 -']), [
+    { name: 'growth-asset-1', operation: 'growth-share-1' },
+    { name: 'growth-asset-2', operation: '-' },
+  ]);
+  for (const line of ['growth-asset-1', 'growth-asset-1 growth-share-1 extra', ' growth-asset-1 growth-share-1']) {
+    assert.throws(() => parseSharedAssets([line]), /not a shared asset and its share operation/);
+  }
+});
+
+test('the suite runs this check on the node inventory database, with every asset it shared', () => {
+  const suite = readFileSync(SUITE, 'utf8');
+  assert.match(suite, /scripts\/devnet-private-inventory-check\.mjs"\s+"\$INVENTORY_DB"\s+"\$CG_ID"\s+"\$agent"\s+"\$\{SHARED\[@\]\}"/);
+  // The suite records each share the way the check reads it.
+  assert.match(suite, /SHARED\+=\("\$name \$\{operation:--\}"\)/);
 });
