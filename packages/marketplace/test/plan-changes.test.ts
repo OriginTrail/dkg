@@ -7,8 +7,11 @@
  * sent once per key and before the plan is written; a plan that cannot be
  * written after it is refused, retryable, naming its transaction, and a
  * retry with its key in a later epoch, after a restart, sends and writes
- * nothing; a change made is answered as made when reading it back fails; and
- * a request is read with its epochs against the running one.
+ * nothing; a change made is answered as made when reading it back fails; a
+ * change and the renewal job decide one at a time, and the job reads the
+ * budgets once the payments before it are done, so nothing is added twice nor
+ * on the plan a change replaces; and a request is read with its epochs against
+ * the running one.
  */
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -225,5 +228,103 @@ describe('changePlan', () => {
     expect(await refusal(changePlan(buyer, request))).toEqual({ code: 'PlanNotSaved', args: [String(times.epoch)] });
     // Its cost: the services' value, while no subscription can be read for the epoch.
     expect((await changePlan(buyer, request)).addedNow).toEqual({ epoch: times.epoch, txHash: null, cost: String(2n * TRAC), costTrac: '2.0' });
+  });
+
+  describe('and the renewal job, the plan before in force at once with A, B and C, and the running epoch funded with A alone', () => {
+    const C = `0x${'0c'.repeat(32)}`;
+    const change = { plan: plan(), fromEpoch: 'next', addNow: { epoch: 'current', services: [service(B, 2n)] } };
+    const settled = () => new Promise((resolve) => setTimeout(resolve, 200));
+
+    beforeEach(async () => {
+      await buyer.store.writePlan(parsePlan(plan({ services: [service(A, 10n), service(B, 5n), service(C, 3n)] })));
+      await buyer.fund({ epoch: times.epoch, source: { kind: 'wallet' }, services: [{ serviceId: A, serviceClass: 1, value: TRAC, maxPricePerUnit: 1000n }] });
+    });
+
+    /** Holds the next top-up from the wallet until `release()`; `underWay` resolves once it is being sent. */
+    function holdTopUp() {
+      const send = chain.topUpFromWallet.bind(chain);
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      let sending!: () => void;
+      const underWay = new Promise<void>((resolve) => { sending = resolve; });
+      const topUps = vi.spyOn(chain, 'topUpFromWallet').mockImplementationOnce(async (...args) => {
+        sending();
+        await held;
+        return send(...args);
+      });
+      return { topUps, underWay, release };
+    }
+
+    /** Resolves once the budgets are next read, or after a while if they are not; the read itself goes on as it would. */
+    function budgetsRead(): Promise<unknown> {
+      const read = chain.getBudgets.bind(chain);
+      let reading!: () => void;
+      const once = new Promise<void>((resolve) => { reading = resolve; });
+      vi.spyOn(chain, 'getBudgets').mockImplementationOnce(async (...args) => {
+        reading();
+        return read(...args);
+      });
+      return Promise.race([once, settled()]);
+    }
+
+    /** As `budgetsRead`, for the plan. */
+    function planRead(): Promise<unknown> {
+      const read = buyer.store.readPlan.bind(buyer.store);
+      let reading!: () => void;
+      const once = new Promise<void>((resolve) => { reading = resolve; });
+      vi.spyOn(buyer.store, 'readPlan').mockImplementationOnce(async () => {
+        reading();
+        return read();
+      });
+      return Promise.race([once, settled()]);
+    }
+
+    it("adds what a change adds now once, when the job's tick comes while it is being sent", async () => {
+      const { topUps, underWay, release } = holdTopUp();
+      const changed = changePlan(buyer, change);
+      await underWay;
+      // The tick reads the budgets as soon as it can, and the addition is sent once it has, if it can before.
+      const read = budgetsRead();
+      const renewal = buyer.tick();
+      await read;
+      release();
+      await Promise.all([changed, renewal]);
+      // The tick waited for the change, then went by the plan it saved, which adds nothing to the running epoch.
+      expect(await budgetOf(B)).toBe(2n * TRAC);
+      expect(await budgetOf(C)).toBe(0n);
+      expect(topUps).toHaveBeenCalledTimes(1);
+      expect((await stored()).fromEpoch).toBe(times.epoch + 1);
+    });
+
+    it('does not act on the plan a change replaces once the addition is sent and before the plan is saved', async () => {
+      const write = buyer.store.writePlan.bind(buyer.store);
+      let renewal: Promise<void> | undefined;
+      vi.spyOn(buyer.store, 'writePlan').mockImplementationOnce(async (saved) => {
+        // The tick comes now, and the plan is saved once the tick has read it, if it can before.
+        const read = planRead();
+        renewal = buyer.tick();
+        await read;
+        await write(saved);
+      });
+      await changePlan(buyer, change);
+      await renewal;
+      expect(await budgetOf(B)).toBe(2n * TRAC);
+      expect(await budgetOf(C)).toBe(0n);
+    });
+
+    it('reads the budgets once the payments before it are done, so a service a top-up added is not added again', async () => {
+      const { topUps, underWay, release } = holdTopUp();
+      const added = buyer.topUp(subscriptionIdOf(SIGNER.address, times.epoch), [{ serviceId: B, serviceClass: 1, value: 2n * TRAC, maxPricePerUnit: 1000n }]);
+      await underWay;
+      const read = budgetsRead();
+      const renewal = buyer.tick();
+      await read;
+      release();
+      await Promise.all([added, renewal]);
+      // B once, from the top-up; the plan's C, which the epoch lacks, added by the job.
+      expect(await budgetOf(B)).toBe(2n * TRAC);
+      expect(await budgetOf(C)).toBe(3n * TRAC);
+      expect(topUps).toHaveBeenCalledTimes(2);
+    });
   });
 });

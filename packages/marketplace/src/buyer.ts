@@ -29,7 +29,11 @@
  *   already funded as it is, paid under the plan before it; a plan without one
  *   is in force at once (`renewsEpoch`, `upgradeOf`). A crash or a failed send
  *   heals at the next tick, since a buyer has one subscription per epoch. A
- *   renewal that fails raises an alert, once per epoch and refusal code.
+ *   renewal that fails raises an alert, once per epoch and refusal code. Ticks
+ *   and plan changes decide one at a time (`planDecision`), so no tick acts on
+ *   a plan a change is replacing; and a tick reads a subscription's budgets in
+ *   the buyer's queue, once the fundings and top-ups before it are done, so it
+ *   never adds a service one of them added.
  * - **Top-ups once per key.** A top-up sent with a key (`topUpOnce`) is sent
  *   at most once for that key: a repeat gets the first answer. One whose
  *   answer was lost, by an error after its transaction may have gone or a
@@ -173,6 +177,7 @@ export class Buyer {
   /** The last renewal outcome per epoch: `null` for success. */
   readonly renewals = new Map<number, { at: number; refusal: { code: string; args: string[] } | null }>();
   private queue: Promise<unknown> = Promise.resolve();
+  private planQueue: Promise<unknown> = Promise.resolve();
   private timer: ReturnType<typeof setInterval> | undefined;
   private ticking: Promise<void> | undefined;
   /** The keys of top-ups sent with one, in `top-ups.jsonl` beside the plan. */
@@ -296,22 +301,35 @@ export class Buyer {
 
   // ------------------------------------------------------------------ job
 
-  /** Fund, prefund and top up as the plan says and the chain shows. */
+  /**
+   * Run `fn` after every plan decision before it: the job's ticks and plan changes (`changePlan`) go one at a time, so a
+   * change that adds to the running epoch and then saves its plan is never split by a tick acting on the plan it
+   * replaces. Their fundings and top-ups still go through the buyer's queue, with every other.
+   */
+  planDecision<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.planQueue.then(fn, fn);
+    this.planQueue = run.catch(() => undefined);
+    return run;
+  }
+
+  /** Fund, prefund and top up as the plan says and the chain shows, as one plan decision (`planDecision`). */
   async tick(): Promise<void> {
-    const plan = await this.store.readPlan();
-    if (!plan?.renew || plan.renewUntilEpoch === undefined) return;
-    const times = await this.chain.getEpochTimes();
-    const left = times.endsAt - times.now;
-    const epochs = left <= this.config.prefundLeadSeconds ? [times.epoch, times.epoch + 1] : [times.epoch];
-    for (const epoch of epochs) {
-      if (!renewsEpoch(plan, epoch, times)) continue;
-      try {
-        await this.renew(plan, epoch);
-        this.renewals.set(epoch, { at: times.now, refusal: null });
-      } catch (err) {
-        this.renewalFailed(epoch, times.now, err);
+    return this.planDecision(async () => {
+      const plan = await this.store.readPlan();
+      if (!plan?.renew || plan.renewUntilEpoch === undefined) return;
+      const times = await this.chain.getEpochTimes();
+      const left = times.endsAt - times.now;
+      const epochs = left <= this.config.prefundLeadSeconds ? [times.epoch, times.epoch + 1] : [times.epoch];
+      for (const epoch of epochs) {
+        if (!renewsEpoch(plan, epoch, times)) continue;
+        try {
+          await this.renew(plan, epoch);
+          this.renewals.set(epoch, { at: times.now, refusal: null });
+        } catch (err) {
+          this.renewalFailed(epoch, times.now, err);
+        }
       }
-    }
+    });
   }
 
   start(): void {
@@ -342,11 +360,13 @@ export class Buyer {
       this.deps.log?.(`[marketplace] funded epoch ${epoch}: subscription ${funded.subscriptionId}, cost ${ethers.formatEther(funded.cost)} TRAC`);
       return;
     }
-    // An upgrade: the plan's services that the subscription lacks, for a plan in force at once.
-    const missing = upgradeOf(plan, await this.chain.getBudgets(subscriptionId));
-    if (missing.length === 0) return;
-    const topUp = await this.topUp(subscriptionId, missing);
-    this.deps.log?.(`[marketplace] added ${missing.length} service(s) to epoch ${epoch}, cost ${ethers.formatEther(topUp.cost)} TRAC`);
+    // An upgrade: the plan's services that the subscription lacks, for a plan in force at once. The budgets are read in
+    // the buyer's queue, once the fundings and top-ups before are done: a service one of them added is not added again.
+    const added = await this.exclusive(async () => {
+      const missing = upgradeOf(plan, await this.chain.getBudgets(subscriptionId));
+      return missing.length === 0 ? undefined : { missing, topUp: await this.sendTopUp(subscriptionId, missing) };
+    });
+    if (added) this.deps.log?.(`[marketplace] added ${added.missing.length} service(s) to epoch ${epoch}, cost ${ethers.formatEther(added.topUp.cost)} TRAC`);
   }
 
   private renewalFailed(epoch: number, at: number, err: unknown): void {
