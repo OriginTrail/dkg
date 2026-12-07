@@ -4,7 +4,7 @@
  * the real seller in the same process as the far end (`send` calls it), and a
  * stub backend: a call through to its receipt, the soft ceiling, the boundary,
  * a bad receipt taking its seller out of routing, the router's order and its
- * memory, the keys' scopes, and what landed: the held value at the gateway's
+ * memory, the sellers pinned for a call's epoch, the keys' scopes, and what landed: the held value at the gateway's
  * tick, reconciliation, and an ended epoch made final.
  */
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -35,6 +35,8 @@ import {
   SIGNER_TTL_MS,
   UNREACHABLE_MS,
   hashServiceOffer,
+  parseStoredPlan,
+  pinnedFromPlan,
   receiptFromWire,
   serviceIdOf,
   signServiceOffer,
@@ -42,6 +44,7 @@ import {
   type AccessKey,
   type GatewayAnswer,
   type GatewayDeps,
+  type RouterDeps,
   type ServeResponse,
   type ServiceOffer,
 } from '../src/index.js';
@@ -336,7 +339,7 @@ describe('the router', () => {
   /** The wallets the chain was asked about, in order; while `chainDown`, every read fails. */
   let identityReads: string[];
   let chainDown: boolean;
-  const routerWith = (pinned: bigint[] = []) => new Router({
+  const routerWith = (pinned: bigint[] | RouterDeps['pinned'] = []) => new Router({
     chain: {
       isShardingTableMember: async (id) => id !== 9n,
       getMarketplaceContracts: async () => ({ requestDomain: domain }) as MarketplaceContracts,
@@ -354,7 +357,7 @@ describe('the router', () => {
       const id = peer.slice(5);
       return { seller: id, epoch: quotedEpoch, offers: services.map((s) => ({ serviceId: s, pricePerUnit: String(list.find((o) => String(o.seller) === id)!.pricePerUnit), available: true, capacity: null })) };
     },
-    pinned: async () => pinned,
+    pinned: typeof pinned === 'function' ? pinned : async () => pinned,
     clock: () => clock,
   });
 
@@ -436,6 +439,25 @@ describe('the router', () => {
     clock += 5 * 60_000;
     await router.pick(SERVICE, 1, 100n);
     expect(quoted.filter((p) => p === 'peer-2')).toHaveLength(2);
+  });
+
+  it("tries first the sellers pinned for a call's epoch, so a plan saved for a later epoch moves no call before then", async () => {
+    // Seller 1 at 1 wei and seller 2 at 10.
+    list = [offer(1n, 1n), offer(2n, 10n)];
+    const service = { serviceId: SERVICE, serviceClass: 'inference', value: '1000', maxPricePerUnit: '100' };
+    /** The pins of a plan saved from epoch 2 on, as the node reads them from `plan.json`. */
+    const savedFrom2 = (plan: object) => pinnedFromPlan({ readPlan: async () => parseStoredPlan({ source: { kind: 'wallet' }, renew: false, fromEpoch: 2, ...plan }) });
+    // A router for each epoch: one that has routed a service's calls stays with the seller that answered.
+    const sellerIn = async (epoch: number, pinned: RouterDeps['pinned']) => {
+      quotedEpoch = epoch;
+      return (await routerWith(pinned).pick(SERVICE, epoch, 100n))?.seller;
+    };
+    // The plan from epoch 2 pins seller 2: epoch 1's calls stay with the cheaper seller.
+    const pinsSeller2 = savedFrom2({ services: [{ ...service, pinnedSeller: 2 }] });
+    expect([await sellerIn(1, pinsSeller2), await sellerIn(2, pinsSeller2)]).toEqual([1n, 2n]);
+    // And the other way: seller 2 is pinned when the plan from epoch 2, which pins none, is saved.
+    const pinnedWhenSaved = savedFrom2({ services: [service], pinnedBefore: [{ serviceId: SERVICE, seller: 2 }] });
+    expect([await sellerIn(1, pinnedWhenSaved), await sellerIn(2, pinnedWhenSaved)]).toEqual([2n, 1n]);
   });
 
   it("asks again right after an epoch's boundary, while the last epoch's quote is within its five minutes", async () => {

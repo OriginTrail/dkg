@@ -8,7 +8,10 @@
  * paid, by a repeat of its key too; a plan that cannot be written after it is
  * refused, retryable, naming its transaction, and a retry with its key in a
  * later epoch, after a restart, sends and writes nothing; a change made is
- * answered as made when reading it back fails; a change and the renewal job
+ * answered as made when reading it back fails; the plan saved keeps the
+ * sellers pinned in the running epoch, so its calls keep to them until the
+ * plan starts, and a stored plan that cannot be read is replaced, pinning
+ * none, while one the store fails to read sends nothing; a change and the renewal job
  * decide one at a time, and the job reads the budgets once the payments before
  * it are done, so nothing is added twice nor on the plan a change replaces;
  * and a request is read with its epochs against the running one.
@@ -19,7 +22,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { MockChainAdapter, marketplaceChainOf, subscriptionIdOf, type EpochTimes, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
-import { Buyer, BuyerStore, PlanError, changePlan, parsePlan, parsePlanChange, refusalOf, type StandingPlanWire } from '../src/index.js';
+import { Buyer, BuyerStore, PlanError, changePlan, parsePlan, parsePlanChange, pinnedFromPlan, refusalOf, type StandingPlanWire } from '../src/index.js';
 
 const SIGNER = new ethers.Wallet(`0x${'22'.repeat(32)}`);
 const TRAC = 10n ** 18n;
@@ -29,6 +32,9 @@ const B = `0x${'0b'.repeat(32)}`;
 const KEY = '7d1f0c64-2b9e-4f5a-9c3d-1e2f3a4b5c6d';
 const service = (serviceId: string, trac: bigint) => ({ serviceId, serviceClass: 'inference', value: String(trac * TRAC), maxPricePerUnit: '1000' });
 const plan = (extra: Partial<StandingPlanWire> = {}) => ({ services: [service(A, 10n), service(B, 5n)], source: { kind: 'wallet' }, renew: true, renewUntilEpoch: 20, ...extra });
+/** `plan()` with `seller` pinned for `serviceId`. */
+const pinning = (serviceId: string, seller: number) =>
+  ({ ...plan(), services: [service(A, 10n), service(B, 5n)].map((s) => (s.serviceId === serviceId ? { ...s, pinnedSeller: seller } : s)) });
 
 let dir: string;
 let mock: MockChainAdapter;
@@ -108,6 +114,40 @@ describe('changePlan', () => {
       .toEqual({ code: 'EpochStarted', args: [String(times.epoch + 1)] });
     expect(topUps).not.toHaveBeenCalled();
     expect(await stored()).toBeNull();
+  });
+
+  it('saves with the plan the sellers pinned in the running epoch, so its calls keep to them until the plan starts', async () => {
+    const pinned = pinnedFromPlan(buyer.store);
+    // A first plan: none was pinned before it.
+    await changePlan(buyer, { plan: pinning(B, 8), fromEpoch: 'next' });
+    expect(await stored()).not.toHaveProperty('pinnedBefore');
+    expect([await pinned(B, times.epoch), await pinned(B, times.epoch + 1)]).toEqual([[], [8n]]);
+    // The plan in force at once pins A's seller 3; a change from the next epoch pins B's seller 8 instead.
+    await buyer.store.writePlan(parsePlan(pinning(A, 3)));
+    await changePlan(buyer, { plan: pinning(B, 8), fromEpoch: 'next' });
+    expect((await stored()).pinnedBefore).toEqual([{ serviceId: A, seller: 3 }]);
+    expect([await pinned(A, times.epoch), await pinned(B, times.epoch)]).toEqual([[3n], []]);
+    expect([await pinned(A, times.epoch + 1), await pinned(B, times.epoch + 1)]).toEqual([[], [8n]]);
+    // Another change in the epoch keeps A's seller 3, pinned by the plan in force, not B's of the change it replaces.
+    await changePlan(buyer, { plan: pinning(A, 9), fromEpoch: times.epoch + 2 });
+    expect((await stored()).pinnedBefore).toEqual([{ serviceId: A, seller: 3 }]);
+    expect([await pinned(A, times.epoch + 1), await pinned(A, times.epoch + 2)]).toEqual([[3n], [9n]]);
+  });
+
+  it('replaces a stored plan it cannot read, pinning none, and sends and writes nothing when the store fails to read', async () => {
+    for (const unreadable of ['{', JSON.stringify({ renew: 'yes' })]) {
+      await writeFile(join(dir, 'plan.json'), unreadable);
+      await changePlan(buyer, { plan: plan(), fromEpoch: 'next' });
+      expect(await stored(), unreadable).toMatchObject({ fromEpoch: times.epoch + 1, renewUntilEpoch: 20 });
+      expect(await stored(), unreadable).not.toHaveProperty('pinnedBefore');
+    }
+    await buyer.fund({ epoch: times.epoch, source: { kind: 'wallet' }, services: [{ serviceId: A, serviceClass: 1, value: TRAC, maxPricePerUnit: 1000n }] });
+    const topUps = vi.spyOn(chain, 'topUpFromWallet');
+    vi.spyOn(buyer.store, 'readPlan').mockRejectedValueOnce(Object.assign(new Error('EIO: i/o error, read'), { code: 'EIO' }));
+    const request = { plan: plan({ renewUntilEpoch: 30 }), fromEpoch: 'next', addNow: { epoch: times.epoch, services: [service(B, 1n)] }, idempotencyKey: KEY };
+    await expect(changePlan(buyer, request)).rejects.toThrow('EIO');
+    expect(topUps).not.toHaveBeenCalled();
+    expect((await stored()).renewUntilEpoch).toBe(20);
   });
 
   it('adds to the running epoch first when asked, once per key, then saves the plan', async () => {

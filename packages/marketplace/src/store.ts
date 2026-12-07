@@ -3,7 +3,7 @@
 /**
  * What the buyer keeps on disk, under the node's data directory:
  *   - `plan.json`, the standing plan the user confirmed, with the epoch it
- *     starts with when it was saved from one;
+ *     starts with and the sellers pinned before it when it was saved from one;
  *   - `session-keys.json`, one session key per subscription, sealed as the
  *     node seals its operational wallets' keys (core's node key store: the
  *     node's `wallets.key`, and `DKG_WALLETS_PASSPHRASE` when it is set);

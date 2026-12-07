@@ -5,7 +5,9 @@
  * before, and leaves an epoch already funded as it is; a plan without a first
  * epoch is in force at once, as every plan saved before was; the plan's next
  * renewal says the same; `plan.json` keeps the epoch, and a request's is not
- * read; and the wallet's allowance counts only the epochs the plan funds.
+ * read; the sellers pinned when it was saved route the calls before that
+ * epoch, and its own from it on; and the wallet's allowance counts only the
+ * epochs the plan funds.
  */
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -19,6 +21,8 @@ import {
   PlanError,
   parsePlan,
   parseStoredPlan,
+  pinnedAt,
+  pinnedFromPlan,
   planFunds,
   planToWire,
   planView,
@@ -50,6 +54,9 @@ const servicesOf = async (epoch: number) => (await chain.getBudgets(subscription
 /** The chain's time `seconds` before the epoch under way ends. */
 const before = (seconds: number) => vi.spyOn(chain, 'getEpochTimes').mockResolvedValue({ ...times, now: times.endsAt - seconds });
 const from = (epoch: number, services = [A], extra: Partial<StandingPlanWire> = {}): StandingPlan => ({ ...parsePlan(wire(services, extra)), fromEpoch: epoch });
+/** `wire([A, B])` with `seller` pinned for `serviceId`. */
+const pinning = (serviceId: string, seller: number, extra: Partial<StandingPlanWire> = {}) =>
+  ({ ...wire([A, B], extra), services: wire([A, B]).services.map((s) => (s.serviceId === serviceId ? { ...s, pinnedSeller: seller } : s)) });
 
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), 'marketplace-plan-from-'));
@@ -80,6 +87,32 @@ describe("a plan's first epoch", () => {
     for (const bad of [0, -1, 1.5, '5', null]) {
       expect(() => parseStoredPlan({ ...wire(), fromEpoch: bad })).toThrow(PlanError);
     }
+  });
+
+  it('keeps the sellers pinned when it was saved, which pin the calls before it, and pins its own from it on', async () => {
+    // Saved from epoch 6 on, pinning B's seller 8, while A's seller 3 was pinned.
+    const plan: StandingPlan = { ...parseStoredPlan(pinning(B, 8, { fromEpoch: 6 })), pinnedBefore: [{ serviceId: A, seller: 3n }] };
+    expect([5, 6, 7].map((e) => pinnedAt(plan, e))).toEqual([[{ serviceId: A, seller: 3n }], [{ serviceId: B, seller: 8n }], [{ serviceId: B, seller: 8n }]]);
+    // None pinned before it; a plan in force at once pins its own; no plan pins none.
+    expect(pinnedAt(parseStoredPlan(pinning(B, 8, { fromEpoch: 6 })), 5)).toEqual([]);
+    expect(pinnedAt(parsePlan(pinning(B, 8)), 1)).toEqual([{ serviceId: B, seller: 8n }]);
+    expect(pinnedAt(null, 1)).toEqual([]);
+    // Kept in plan.json and read back, and the router's pins come from there.
+    await buyer.store.writePlan(plan);
+    expect(JSON.parse(await readFile(join(dir, 'plan.json'), 'utf8')).pinnedBefore).toEqual([{ serviceId: A, seller: 3 }]);
+    expect(await buyer.store.readPlan()).toEqual(plan);
+    const pinned = pinnedFromPlan(buyer.store);
+    expect(await Promise.all([pinned(A, 5), pinned(B, 5), pinned(A, 6), pinned(B, 6)])).toEqual([[3n], [], [], [8n]]);
+    expect(await pinnedFromPlan(new BuyerStore(join(dir, 'none')))(A, 5)).toEqual([]);
+  });
+
+  it("refuses sellers pinned before it that are not { serviceId, seller }, and reads none from a request's plan or a plan in force at once", () => {
+    const at5 = (pinnedBefore: unknown) => parseStoredPlan({ ...wire(), fromEpoch: 5, pinnedBefore });
+    const bad = [null, {}, 'A', [null], [{ serviceId: A }], [{ serviceId: '0x0a', seller: 3 }], [{ serviceId: A, seller: 0 }], [{ serviceId: A, seller: '3' }], [{ serviceId: A, seller: 1.5 }]];
+    for (const pinnedBefore of bad) expect(() => at5(pinnedBefore), JSON.stringify(pinnedBefore)).toThrow(PlanError);
+    expect(at5([{ serviceId: A.toUpperCase().replace('0X', '0x'), seller: 3 }]).pinnedBefore).toEqual([{ serviceId: A, seller: 3n }]);
+    expect(parsePlan({ ...wire(), fromEpoch: 5, pinnedBefore: [{ serviceId: A, seller: 3 }] })).not.toHaveProperty('pinnedBefore');
+    expect(parseStoredPlan({ ...wire(), pinnedBefore: [{ serviceId: A, seller: 3 }] })).not.toHaveProperty('pinnedBefore');
   });
 
   it('bounds the epochs the plan funds, from its first through its last, while it renews', () => {
