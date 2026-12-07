@@ -29,6 +29,7 @@ import {
   callServiceOffersQuery,
   decodeMessage,
   encodeMessage,
+  pinnedFromPlan,
   serviceOffersFromBindings,
   serviceOffersQuery,
   NO_FX,
@@ -151,10 +152,8 @@ export async function startMarketplaceGateway(options: MarketplaceGatewayOptions
     quote: async (peerId, services) => decodeMessage(await agent.sendMarketplaceMessage(peerId, 'quote', encodeMessage({ services }), {
       timeoutMs: PEER_LIMITS.quoteTimeoutMs, maxReadBytes: PEER_LIMITS.quoteResponseBytes,
     })),
-    pinned: async (serviceId) => {
-      const pinned = (await buyer.store.readPlan())?.services.find((s) => s.serviceId === serviceId)?.pinnedSeller;
-      return pinned === undefined ? [] : [pinned];
-    },
+    // The sellers the plan in force for a call's epoch pins: a plan saved for a later epoch moves no call before then.
+    pinned: pinnedFromPlan(buyer.store),
   });
   const dir = join(dataDir, 'marketplace');
   let fx = NO_FX;

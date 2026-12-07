@@ -99,8 +99,8 @@ export interface RouterDeps {
   callOffers?(): Promise<CallServiceOffer[]>;
   /** A seller's answer to `quote`, as it came: the router reads it with `quoteResponseFromWire`. */
   quote(peerId: string, services: string[]): Promise<unknown>;
-  /** Sellers tried first for a service: the standing plan's pinned seller. */
-  pinned?: (serviceId: string) => Promise<readonly bigint[]>;
+  /** Sellers tried first for a service's calls in an epoch: those the plan in force then pins (`pinnedFromPlan`). */
+  pinned?: (serviceId: string, epoch: number) => Promise<readonly bigint[]>;
   /** Milliseconds. */
   clock?: () => number;
 }
@@ -133,7 +133,7 @@ export class Router {
    */
   async pickFor(serviceId: string, epoch: number, maxPricePerUnit: bigint, needs: RouteNeeds = {}): Promise<RoutePick> {
     const now = this.clock();
-    const pinned = (await this.deps.pinned?.(serviceId)) ?? [];
+    const pinned = (await this.deps.pinned?.(serviceId, epoch)) ?? [];
     const outcomes: Outcome[] = [];
     const searched: Array<Offer | CallOffer> = [];
     const all = needs.call ? await this.callOffersOf([epoch]) : await this.offersOf([epoch]);
