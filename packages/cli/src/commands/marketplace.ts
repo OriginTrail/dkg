@@ -134,7 +134,8 @@ export function registerMarketplaceCommand(program: Command): void {
       plan: await jsonFile(file),
       fromEpoch: opts.from ?? 'next',
       ...(opts.addNow ? { addNow: { epoch: 'current', services: ((await jsonFile(opts.addNow)) as { services?: unknown }).services } } : {}),
-      ...(opts.key ? { idempotencyKey: opts.key } : {}),
+      // A key given goes as it is, an empty one too: the node refuses a key it cannot take, before anything is paid.
+      ...(opts.key !== undefined ? { idempotencyKey: opts.key } : {}),
     })));
   plan
     .command('schedule')

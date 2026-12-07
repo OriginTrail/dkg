@@ -159,10 +159,13 @@ describe('dkg marketplace plan', () => {
     await writeFile(addFile, JSON.stringify({ services: [service(B, 1n)] }));
     await run('set', planFile);
     await run('set', planFile, '--from', '12', '--add-now', addFile, '--key', KEY);
+    // An empty key, as an empty shell variable gives it, is sent for the node to refuse, not dropped.
+    await run('set', planFile, '--add-now', addFile, '--key', '');
     await run('schedule');
     expect(calls).toEqual([
       ['POST', '/plan/changes', { plan, fromEpoch: 'next' }],
       ['POST', '/plan/changes', { plan, fromEpoch: '12', addNow: { epoch: 'current', services: [service(B, 1n)] }, idempotencyKey: KEY }],
+      ['POST', '/plan/changes', { plan, fromEpoch: 'next', addNow: { epoch: 'current', services: [service(B, 1n)] }, idempotencyKey: '' }],
       ['GET', '/plan/schedule', undefined],
     ]);
   });
