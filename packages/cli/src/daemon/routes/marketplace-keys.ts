@@ -4,7 +4,9 @@
 // admin's alone: GET /keys, POST /keys and PUT /keys/:keyId. A key may be made
 // for one of the node's local agent integrations (`agentId`), and its budget
 // may renew with the plan (`renewsWithPlan`): it then holds for each epoch,
-// and a key shows what its calls of the running epoch cost. PUT /keys/:keyId
+// and a key shows what its calls of the running epoch cost, or what all its
+// calls cost when the chain cannot be read, as a revocation does: the keys are
+// the node's own, and stay listed and changed without the chain. PUT /keys/:keyId
 // changes whether it renews. The secret is answered once, when the key is
 // made, to paste into the agent's settings: the node writes it nowhere.
 // `packages/marketplace` keeps the keys; the marketplace routes map refusals.
@@ -51,6 +53,9 @@ function renewsOf(raw: unknown): boolean | undefined {
   return raw;
 }
 
+/** The running epoch, for what a renewing key's calls of it cost; undefined when the chain cannot be read. */
+const runningEpoch = (gateway: Gateway): Promise<number | undefined> => gateway.chain.getEpochTimes().then((t) => t.epoch, () => undefined);
+
 /** The answer to a keys route, or `undefined` when none matches; `body` reads the request's JSON body. */
 export async function keysRouteAnswer(
   method: string,
@@ -63,7 +68,7 @@ export async function keysRouteAnswer(
   if (!canAdministerNode(ctx.actor.authentication)) throw new MarketplaceRefusal('NodeAdminRequired');
   const gateway: Gateway | undefined = ctx.marketplaceGateway;
   if (!gateway) throw new MarketplaceRefusal('MarketplaceOff');
-  if (method === 'GET') return { keys: await gateway.keys.list((await gateway.chain.getEpochTimes()).epoch) };
+  if (method === 'GET') return { keys: await gateway.keys.list(await runningEpoch(gateway)) };
   const request = await body();
   if (method === 'POST') {
     const agent = agentOf(request.agentId, ctx.config);
@@ -75,7 +80,7 @@ export async function keysRouteAnswer(
   }
   const renewsWithPlan = renewsOf(request.renewsWithPlan);
   if (renewsWithPlan === undefined) throw new PlanError('renewsWithPlan must be true or false');
-  const key = await gateway.keys.setRenewal(renew![1]!, renewsWithPlan, (await gateway.chain.getEpochTimes()).epoch);
+  const key = await gateway.keys.setRenewal(renew![1]!, renewsWithPlan, await runningEpoch(gateway));
   if (!key) throw new MarketplaceRefusal('KeyNotFound', [renew![1]!]);
   return key;
 }

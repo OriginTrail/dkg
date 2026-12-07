@@ -4,7 +4,8 @@
  * a key made for one of the node's local agent integrations, by its id, and
  * one whose budget renews with the plan; GET /keys answering both, with what a
  * renewing key's calls of the running epoch cost, as a revocation answers it;
- * a revocation that holds when the chain cannot be read; PUT /keys/:keyId
+ * a revocation, the list and a renewal change that hold when the chain cannot
+ * be read; PUT /keys/:keyId
  * changing the renewal; who may call them, and the refusals they map; and the
  * `dkg marketplace keys` commands.
  */
@@ -99,6 +100,18 @@ describe('the access keys', () => {
     const restarted = new AccessKeys(dir);
     expect(await restarted.list()).toMatchObject([{ keyId: made.keyId, revoked: true }]);
     expect(await restarted.check(made.secret, 6)).toMatchObject({ ok: false, code: 'revoked_key' });
+  });
+
+  it('are listed, and change whether they renew, when the chain cannot be read, answering what all their calls cost', async () => {
+    const { body: made } = await api('POST', '/api/marketplace/keys', { label: 'hermes key', budget: '1000', renewsWithPlan: true });
+    const { epoch } = await chain.getEpochTimes();
+    await gateway!.keys.ledger.recordAccepted(accepted(made.keyId, 300n, epoch - 1), 5);
+    vi.spyOn(chain, 'getEpochTimes').mockRejectedValue(new Error('rpc unreachable'));
+    expect(await api('GET', '/api/marketplace/keys')).toMatchObject({ status: 200, body: { keys: [{ keyId: made.keyId, spent: '300', renewsWithPlan: true }] } });
+    expect(await api('PUT', `/api/marketplace/keys/${made.keyId}`, { renewsWithPlan: false }))
+      .toMatchObject({ status: 200, body: { keyId: made.keyId, spent: '300', renewsWithPlan: false } });
+    // On disk: a restarted node holds the change.
+    expect(await new AccessKeys(dir).list()).toMatchObject([{ keyId: made.keyId, renewsWithPlan: false }]);
   });
 
   it('change whether a key renews, and refuse what they cannot take', async () => {
