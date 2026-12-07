@@ -110,7 +110,6 @@ const LEASE_CREATION_RACE_TIMEOUT_MS = 1_000;
 const LEASE_CREATION_RACE_RETRY_MS = 10;
 const RECOVERY_MARKER_MAX_BYTES = 4_096;
 
-
 class InventoryV1TargetCloseError extends InventoryV1OpenError {
   constructor(
     readonly target: DatabaseSyncV1,
@@ -504,9 +503,10 @@ class InventoryV1Foundation implements Rfc64InventoryV1Foundation {
     return this.#candidate.compareAndSwapAppliedCatalogHeadV1(input);
   }
 
+  get pagedInventory() { this.requireOpen(); return this.#candidate.pagedInventory; }
+
   listSwmAuthorInventoryScopesV1(): ReturnType<Rfc64SwmAuthorInventoryOperationsV1['listSwmAuthorInventoryScopesV1']> {
-    this.requireOpen();
-    return this.#candidate.listSwmAuthorInventoryScopesV1();
+    this.requireOpen(); return this.#candidate.listSwmAuthorInventoryScopesV1();
   }
 
   readSwmAuthorInventoryHeadDigestV1(...input: Parameters<Rfc64SwmAuthorInventoryOperationsV1['readSwmAuthorInventoryHeadDigestV1']>): ReturnType<Rfc64SwmAuthorInventoryOperationsV1['readSwmAuthorInventoryHeadDigestV1']> {

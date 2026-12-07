@@ -65,13 +65,8 @@ import {
   InventoryV1CandidateError,
   type AppliedCatalogHeadSnapshotV1,
 } from './rfc64/inventory-v1/index.js';
-import {
-  maintainRfc64SwmAuthorInventoryV1,
-  mergeRfc64SwmAuthorInventoryRowsV1,
-  removeRfc64SwmAuthorInventoryRowV1,
-  type Rfc64ConfirmedSwmAuthorInventoryRowIdentityV1,
-  type RemoveRfc64SwmAuthorInventoryResultV1,
-} from './rfc64/swm-author-inventory-producer-v1.js';
+import { mergeRfc64SwmAuthorInventoryRowsV1, type Rfc64ConfirmedSwmAuthorInventoryRowIdentityV1 } from './rfc64/swm-author-inventory-producer-v1.js';
+import { maintainLaneSwmInventoryV1, removeLaneSwmInventoryV1 } from './rfc64/swm-inventory-lane-writer-v1.js';
 import {
   rfc64SwmInventoryAssetKeyV1,
   rfc64SwmInventoryShadowRuntimeV1,
@@ -872,13 +867,12 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
           const currentScope = Object.freeze({ ...currentLane.scopeBase, authorAddress: prepared.scope.authorAddress }) as SwmAuthorInventoryScopeV1;
           if (computeSwmAuthorInventoryScopeDigestV1(currentScope) !== inventoryScopeDigest) throw new Rfc64SwmInventoryAuthorityTransitionV1();
           phase = 'inventory-maintenance';
-          return maintainRfc64SwmAuthorInventoryV1(persistence.swmAuthorInventory, {
+          return maintainLaneSwmInventoryV1(persistence.swmAuthorInventory, currentLane, {
             scope: currentScope, row: prepared.row, issuedAt: prepared.issuedAt,
             signer: Object.freeze({ issuer: signer.address as EvmAddressV1, signDigest: signer.signMessage }),
           });
         });
-      return { status: maintained.status, attempts: maintained.attempts,
-        headObjectDigest: maintained.snapshot.head.objectDigest, kaUal };
+      return { ...maintained, kaUal };
     } catch (cause) {
       if (cause instanceof Rfc64SwmInventoryAuthorityTransitionV1) return dormant('authority-transition');
       throw new SwmInventoryWriteFailure(phase, kaUal, cause);
@@ -945,7 +939,7 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
     removed: ConfirmedInventoryRemovalOutcomeV1): Rfc64SwmAuthorInventoryShadowMutationResultV1 {
     return this.recordRfc64SwmAuthorInventoryShadowStatsV1(removed.status === 'inactive'
       ? shadowResult('dormant', 'remove', 0, null, null, 'inactive-lane')
-      : shadowResult(removed.status, 'remove', removed.attempts, removed.snapshot?.head.objectDigest ?? null, null),
+      : shadowResult(removed.status, 'remove', removed.attempts, removed.headObjectDigest, null),
     params.contextGraphId, removed.status === 'inactive' ? null : params.seal.kaUal ?? null);
   }
 
@@ -981,7 +975,7 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
     params: Parameters<DKGAgent['removeRfc64SwmAuthorInventoryConfirmedRowV1']>[0] & { readonly contextGraphId: string }): Promise<Rfc64SwmAuthorInventoryShadowMutationResultV1> {
     const removed = await this.removeRfc64SwmAuthorInventoryConfirmedRowV1(params);
     return this.recordRfc64SwmAuthorInventoryShadowStatsV1(
-      shadowResult(removed.status, 'remove', removed.attempts, removed.snapshot?.head.objectDigest ?? null, null),
+      shadowResult(removed.status, 'remove', removed.attempts, removed.headObjectDigest, null),
       params.contextGraphId, params.expectedRow.kaUal);
   }
 
@@ -994,7 +988,7 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
       /** The caller's cancellation: it ends the wait for the scope and the signer, and no successor commits after it. */
       readonly signal?: AbortSignal;
     }>,
-  ): Promise<RemoveRfc64SwmAuthorInventoryResultV1> {
+  ): Promise<Exclude<ConfirmedInventoryRemovalOutcomeV1, {status: 'inactive'}>> {
     const persistence = this.rfc64PersistenceV1;
     if (persistence === undefined) throw new Error('RFC-64 persistence is unavailable');
     const signer = this.createRfc64CatalogAuthorSignerV1(params.scope.authorAddress, params.signal);
@@ -1015,22 +1009,19 @@ export class Rfc64CatalogAutoPublishMethods extends DKGAgentBase {
         if (computeSwmAuthorInventoryScopeDigestV1(currentScope) !== inventoryScopeDigest) {
           throw new Error('RFC-64 SWM inventory scope changed before removal');
         }
-        return removeRfc64SwmAuthorInventoryRowV1(
-          persistence.swmAuthorInventory,
-          {
-            scope: currentScope,
-            expectedRow: params.expectedRow,
-            issuedAt: Date.now().toString() as TimestampMsV1,
-            signer: Object.freeze({
-              issuer: signer.address as EvmAddressV1,
-              signDigest: async (digest: Uint8Array) => {
-                const signature = await signer.signMessage(digest);
-                throwIfAbortedV1(params.signal);
-                return signature;
-              },
-            }),
-          },
-        );
+        return removeLaneSwmInventoryV1(persistence.swmAuthorInventory, currentLane, {
+          scope: currentScope,
+          expectedRow: params.expectedRow,
+          issuedAt: Date.now().toString() as TimestampMsV1,
+          signer: Object.freeze({
+            issuer: signer.address as EvmAddressV1,
+            signDigest: async (digest: Uint8Array) => {
+              const signature = await signer.signMessage(digest);
+              throwIfAbortedV1(params.signal);
+              return signature;
+            },
+          }),
+        });
       },
       params.signal,
     );

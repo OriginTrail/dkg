@@ -878,7 +878,7 @@ Failure classifications you'll see in the job's `lastError.code`:
 | `cap_exceeded` | no | `Promoted assertion too large for gossip` (4 MiB) or `Request body too large` (256 KB) | Split the content into smaller Knowledge Assets and enqueue each one — shares are atomic, and the queue can't subdivide on its own. |
 | `fatal` | no | Bad request, missing assertion, etc. | Inspect the error message, fix the cause, then `POST /api/knowledge-assets/swm/share-jobs/{jobId}/recover`. |
 
-A `fatal` job with `lastError.diagnosticCode: "SWM_INVENTORY_TOO_LARGE"` reached the author's signed share inventory limit in that graph. Keep the job; recover it only after assets have left the inventory (see `docs/use-dkg/knowledge-asset-lifecycle.md`).
+A `fatal` job with `lastError.diagnosticCode: "SWM_INVENTORY_TOO_LARGE"` reached the author's signed share inventory limit in that graph. Keep the job; recover it only after assets have left the inventory (see `docs/use-dkg/knowledge-asset-lifecycle.md`). In a registered private graph, assets stay in the inventory, which holds up to 1,000,000 of them per author.
 
 ### TRAC auto-approve policy (V10 publish + update)
 
