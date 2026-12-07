@@ -9,8 +9,9 @@
  * at the same time each keep the other's; publishing now drops one offering's
  * retry wait, even while a run under way fails it; a check asks the backend's
  * model list, spending no tokens, and keeps what it found, with no key and no
- * URL's user and password in it; and the states file is kept and read back as
- * the prices file is.
+ * URL's user and password in it; the services read shows a backend's words of
+ * its last failure, which may quote a buyer's call, to the node-admin token
+ * alone; and the states file is kept and read back as the prices file is.
  */
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -124,6 +125,9 @@ async function serveOne(seller: Seller, serviceId: string, nonce: number): Promi
   const answer = await seller.serve({ request: requestToWire(request), signature: signServiceRequest(SESSION.privateKey, domain, request), body: BODY }, 'buyer-peer');
   return answer.ok ? 'ok' : `${answer.code}${answer.message ? `: ${answer.message}` : ''}`;
 }
+
+/** The services as a caller with the node-admin token reads them: with a backend's words of its last failure. */
+const adminView = (seller: Seller) => sellerServicesView(seller, undefined, { nodeAdmin: true });
 
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), 'marketplace-actions-'));
@@ -313,14 +317,16 @@ describe('checking a backend', () => {
   it('keeps what the check found as its state, with the backend\'s words when it fails', async () => {
     let answers = true;
     probe = async () => { if (!answers) throw new UpstreamError('the backend answered 401: invalid key', 401); };
-    const seller = await sellerWith();
+    const seller = await sellerWith({ offers: memoryAssets() });
     const before = Math.floor(Date.now() / 1_000);
     expect(await checkBackendView(seller, A)).toEqual({ serviceId: A, state: 'up', checkedAt: expect.any(Number), lastAnsweredAt: expect.any(Number) });
     answers = false;
     const down = await checkBackendView(seller, A);
     expect(down).toMatchObject({ state: 'down', problem: 'the backend answered 401: invalid key' });
     expect(down.lastAnsweredAt).toBeGreaterThanOrEqual(before);
-    expect((await sellerServicesView(seller)).services[0]!.backend).toMatchObject({ state: 'down', problem: 'the backend answered 401: invalid key' });
+    expect((await adminView(seller)).services[0]!.backend).toMatchObject({ state: 'down', problem: 'the backend answered 401: invalid key' });
+    // The actions take the node-admin token, so their answer carries the backend's words too.
+    expect((await offeringActionView(seller, A, 'publish')).backend).toMatchObject({ state: 'down', problem: 'the backend answered 401: invalid key' });
     answers = true;
     expect(await checkBackendView(seller, A)).not.toHaveProperty('problem');
   });
@@ -342,6 +348,22 @@ describe('checking a backend', () => {
     await backend.complete({ messages: [], maxTokens: 1 });
     expect(backend.problem).toBeUndefined();
     expect(backend.state).toBe('up');
+  });
+
+  it("shows the backend's words of a buyer's failed call to the node-admin token alone, as they may quote what the buyer sent", async () => {
+    const echoes: Connector = {
+      ...connector(),
+      complete: async (call) => {
+        throw new UpstreamError(`the backend answered 400: invalid argument: ${call.messages.flatMap((m) => (m.role === 'user' ? [m.content] : [])).join(' ')}`, 400);
+      },
+    };
+    const seller = await sellerWith({ connector: echoes });
+    expect(await serveOne(seller, A, 0)).not.toBe('ok');
+    for (const read of [await sellerServicesView(seller), await sellerServicesView(seller, undefined, { nodeAdmin: false })]) {
+      expect(read.services[0]!.backend).toEqual({ state: 'down', host: 'gpu-1.example', checkedAt: expect.any(Number), lastAnsweredAt: null });
+      expect(JSON.stringify(read)).not.toContain('synthetic question');
+    }
+    expect((await adminView(seller)).services[0]!.backend).toMatchObject({ state: 'down', problem: 'the backend answered 400: invalid argument: synthetic question' });
   });
 
   it("asks the backend's model list, with the key it calls with, and fails in the backend's words", async () => {
@@ -387,7 +409,7 @@ describe("a backend URL's user and password, path and query", () => {
     expect(check).toMatchObject({ state: 'down', problem: expect.stringMatching(/credentials: https:\/\/\[redacted\]@gpu-1\.example$/) });
     const backend = new ServiceBackend(connectorOf({ kind: 'openai', baseUrl: url, model: 'model' }), { model: MODEL, takesTools: false, timeoutMs: 1_000 });
     await expect(backend.complete({ messages: [], maxTokens: 1 })).rejects.toThrow(/credentials: https:\/\/\[redacted\]@gpu-1\.example$/);
-    const shown = [JSON.stringify(check), backend.problem, JSON.stringify(await sellerServicesView(seller))].join(' ');
+    const shown = [JSON.stringify(check), backend.problem, JSON.stringify(await adminView(seller))].join(' ');
     expect(shown).not.toMatch(/usr-x1|pwd-x2/);
   });
 
@@ -402,7 +424,7 @@ describe("a backend URL's user and password, path and query", () => {
       expect(check).toMatchObject({ state: 'down', problem: expect.stringMatching(/credentials: https:\/\/\[redacted\]@gpu-1\.example$/) });
       const backend = new ServiceBackend(connectorOf({ kind: 'openai', baseUrl: url, model: 'model' }), { model: MODEL, takesTools: false, timeoutMs: 1_000 });
       await expect(backend.complete({ messages: [], maxTokens: 1 })).rejects.toThrow(/credentials: https:\/\/\[redacted\]@gpu-1\.example$/);
-      const shown = [JSON.stringify(check), backend.problem, JSON.stringify(await sellerServicesView(seller))].join(' ');
+      const shown = [JSON.stringify(check), backend.problem, JSON.stringify(await adminView(seller))].join(' ');
       expect(shown).not.toMatch(/usr|pwd|ss wd|x3|x4|x5|x6/);
     }
   });
@@ -421,7 +443,7 @@ describe("a backend URL's user and password, path and query", () => {
     const refused = await checkBackendView(seller, A);
     expect(refused).toMatchObject({ state: 'down', problem: 'the backend answered 404: no route for https://gpu-1.example' });
     await expect(backend.complete({ messages: [], maxTokens: 1 })).rejects.toThrow('the backend answered 404: no route for https://gpu-1.example');
-    const shown = [JSON.stringify(check), JSON.stringify(refused), backend.problem, JSON.stringify(await sellerServicesView(seller))].join(' ');
+    const shown = [JSON.stringify(check), JSON.stringify(refused), backend.problem, JSON.stringify(await adminView(seller))].join(' ');
     expect(shown).not.toMatch(/path-x3|query-x4/);
   });
 });
@@ -441,7 +463,7 @@ describe('a backend key that no header can carry', () => {
     expect(await checkBackendView(seller, A)).toMatchObject({ state: 'down', problem: refused });
     await expect(backend.complete({ messages: [{ role: 'user', content: 'synthetic question' }], maxTokens: 1 })).rejects.toMatchObject({ message: refused });
     expect(fetch).not.toHaveBeenCalled();
-    const read = JSON.stringify(await sellerServicesView(seller));
+    const read = JSON.stringify(await adminView(seller));
     expect(read).toContain(refused);
     expect(read).not.toMatch(/synthetic\\n|key-0123/);
     delete process.env.TEST_SELLER_ACTIONS_KEY;

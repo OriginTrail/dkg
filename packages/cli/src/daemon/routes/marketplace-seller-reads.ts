@@ -9,7 +9,9 @@
 // node's chain, with no services while selling is off; landing needs selling
 // on. Landing and the wallets show the
 // node's money, so they take the node-admin token, as the access keys and
-// their calls do; the others take any valid token. `packages/marketplace`
+// their calls do; the others take any valid token, though a model backend's
+// words of its last failure, which may quote what a buyer's call carried, go to
+// the node-admin token alone. `packages/marketplace`
 // builds each answer (seller-reads.ts). A refusal is
 // { error, code, args?, retryable }, as on the other marketplace routes; the
 // seller's other routes answer and refuse through `answerSellerRoute` too.
@@ -179,13 +181,13 @@ export function landingInputOf(ctx: RequestContext): LandingPageInput {
 }
 
 // The services and landing carry the settings saved for them since the node started, which it applies once it restarts;
-// a service's saved backend address in full for the node-admin token alone. The services saved since the node started,
-// which it serves once it restarts, are listed after those it serves.
+// a service's saved backend address in full, and its backend's words of its last failure, for the node-admin token
+// alone. The services saved since the node started, which it serves once it restarts, are listed after those it serves.
 const offerings: SellerRead = async (ctx) => {
   const waiting = () => waitingServicesOf(runningMarketplaceBlock(ctx.config), ctx.config.marketplace, Math.floor(Date.now() / 1_000));
   if (!ctx.marketplaceSeller) return { epoch: (await chainOf(ctx).getEpochTimes()).epoch, services: waiting() };
-  const answer = await sellerServicesView(ctx.marketplaceSeller, ctx.marketplaceGateway);
   const admin = canAdministerNode(ctx.actor.authentication);
+  const answer = await sellerServicesView(ctx.marketplaceSeller, ctx.marketplaceGateway, { nodeAdmin: admin });
   return { ...answer, services: [...answer.services.map((s) => withPendingService(ctx.config, s, admin)), ...waiting()] };
 };
 
