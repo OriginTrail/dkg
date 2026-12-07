@@ -326,5 +326,37 @@ describe('changePlan', () => {
       expect(await budgetOf(C)).toBe(3n * TRAC);
       expect(topUps).toHaveBeenCalledTimes(2);
     });
+
+    it('pays nothing on the plan a change replaces once the change is made, when a tick read that plan before it came', async () => {
+      // The tick reads the plan, then waits on the epoch times; a change without an addition comes meanwhile.
+      const epochTimes = chain.getEpochTimes.bind(chain);
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      let waiting!: () => void;
+      const underWay = new Promise<void>((resolve) => { waiting = resolve; });
+      vi.spyOn(chain, 'getEpochTimes').mockImplementationOnce(async (...args) => {
+        waiting();
+        await held;
+        return epochTimes(...args);
+      });
+      const topUps = vi.spyOn(chain, 'topUpFromWallet');
+      const renewal = buyer.tick();
+      await underWay;
+      let paidWhenMade: number | undefined;
+      const changed = changePlan(buyer, { plan: plan(), fromEpoch: 'next' }).then((answer) => {
+        paidWhenMade = topUps.mock.calls.length;
+        return answer;
+      });
+      // The change is made now, if it can be before the tick goes on.
+      await settled();
+      release();
+      await Promise.all([changed, renewal]);
+      // The tick went first, on the plan then in force, and paid for the running epoch before the change was made.
+      expect(paidWhenMade).toBe(1);
+      expect(topUps).toHaveBeenCalledTimes(1);
+      expect(await budgetOf(B)).toBe(5n * TRAC);
+      expect(await budgetOf(C)).toBe(3n * TRAC);
+      expect((await stored()).fromEpoch).toBe(times.epoch + 1);
+    });
   });
 });
