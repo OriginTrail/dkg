@@ -1090,13 +1090,13 @@ export class ContextGraphMethods extends DKGAgentBase {
       this.unbindSubscriptionOnChainId(id);
     }
 
-    const publishers = publisherLists ? registrationPublishers({
+    const publishers = publisherLists ? await registrationPublishers({
       explicit: opts?.publishers,
       curated: publishPolicy === EVM_PUBLISH_CURATED,
       strictEoaCuratorMatch: opts?.strictEoaCuratorMatch,
       callerAgentAddress: opts?.callerAgentAddress,
       defaultAgentAddress: this.defaultAgentAddress,
-      fallbackAuthorAddress: nodeHeldDefaultAuthor(this.config, this.chain, this.localAgents, this.defaultAgentAddress)
+      fallbackAuthorAddress: async () => nodeHeldDefaultAuthor(this.config, this.chain, this.localAgents, this.defaultAgentAddress)
         ?? await this.publisher.publisherFallbackAuthorAddress(),
     }) : undefined;
     if (publisherLists && publishAuthorityAccountId !== undefined) {

@@ -17,42 +17,53 @@ const CALLER = '0x8ba1f109551bD432803012645Ac136ddd64DBA72';
 const DEFAULT_AGENT = '0x2546BcD3c84621e976D8185a91A922aE77ECEc30';
 const FALLBACK = '0xbDA5747bFD65F08deb54cb465eB87D40e51B197E';
 const OWNER = '0xdD2FD4581271e230360230F9337D5c0430Bf44C0';
-const NODE_KEYS = { callerAgentAddress: CALLER, defaultAgentAddress: DEFAULT_AGENT, fallbackAuthorAddress: FALLBACK };
+const NODE_KEYS = { callerAgentAddress: CALLER, defaultAgentAddress: DEFAULT_AGENT, fallbackAuthorAddress: async () => FALLBACK };
 
 describe('registrationPublishers', () => {
-  it("lists a curated graph's node keys by default, each once", () => {
-    expect(registrationPublishers({ explicit: undefined, curated: true, ...NODE_KEYS })).toEqual([CALLER, DEFAULT_AGENT, FALLBACK]);
-    expect(registrationPublishers({
-      explicit: undefined, curated: true, defaultAgentAddress: DEFAULT_AGENT.toLowerCase(), fallbackAuthorAddress: DEFAULT_AGENT,
-    })).toEqual([DEFAULT_AGENT]);
+  it("lists a curated graph's node keys by default, each once", async () => {
+    await expect(registrationPublishers({ explicit: undefined, curated: true, ...NODE_KEYS })).resolves.toEqual([CALLER, DEFAULT_AGENT, FALLBACK]);
+    await expect(registrationPublishers({
+      explicit: undefined, curated: true, defaultAgentAddress: DEFAULT_AGENT.toLowerCase(), fallbackAuthorAddress: async () => DEFAULT_AGENT,
+    })).resolves.toEqual([DEFAULT_AGENT]);
   });
 
-  it('lists only the registering agent under strictEoaCuratorMatch', () => {
-    expect(registrationPublishers({ explicit: undefined, curated: true, strictEoaCuratorMatch: true, ...NODE_KEYS })).toEqual([CALLER]);
-    expect(registrationPublishers({
-      explicit: undefined, curated: true, strictEoaCuratorMatch: true, defaultAgentAddress: DEFAULT_AGENT, fallbackAuthorAddress: FALLBACK,
-    })).toEqual([DEFAULT_AGENT]);
+  it('leaves out a fallback key it cannot look up, and asks for it only for a default list', async () => {
+    await expect(registrationPublishers({
+      explicit: undefined, curated: true, callerAgentAddress: CALLER, fallbackAuthorAddress: async () => { throw new Error('rpc down'); },
+    })).resolves.toEqual([CALLER]);
+    const fallback = vi.fn(async () => FALLBACK);
+    await registrationPublishers({ explicit: [OWNER], curated: true, fallbackAuthorAddress: fallback });
+    await registrationPublishers({ explicit: undefined, curated: false, fallbackAuthorAddress: fallback });
+    await registrationPublishers({ explicit: undefined, curated: true, strictEoaCuratorMatch: true, callerAgentAddress: CALLER, fallbackAuthorAddress: fallback });
+    expect(fallback).not.toHaveBeenCalled();
   });
 
-  it('refuses a curated graph when the node has no key to list', () => {
-    expect(() => registrationPublishers({ explicit: undefined, curated: true }))
-      .toThrow(/no author key to list by default/);
-    expect(() => registrationPublishers({ explicit: undefined, curated: true, callerAgentAddress: 'not-an-address' }))
-      .toThrow(InvalidContextGraphPublishersError);
+  it('lists only the registering agent under strictEoaCuratorMatch', async () => {
+    await expect(registrationPublishers({ explicit: undefined, curated: true, strictEoaCuratorMatch: true, ...NODE_KEYS })).resolves.toEqual([CALLER]);
+    await expect(registrationPublishers({
+      explicit: undefined, curated: true, strictEoaCuratorMatch: true, defaultAgentAddress: DEFAULT_AGENT, fallbackAuthorAddress: async () => FALLBACK,
+    })).resolves.toEqual([DEFAULT_AGENT]);
   });
 
-  it('gives an open graph no list unless one is named', () => {
-    expect(registrationPublishers({ explicit: undefined, curated: false, ...NODE_KEYS })).toBeUndefined();
-    expect(registrationPublishers({ explicit: [OWNER.toLowerCase()], curated: false })).toEqual([OWNER]);
-    expect(registrationPublishers({ explicit: [], curated: false })).toEqual([]);
+  it('refuses a curated graph when the node has no key to list', async () => {
+    await expect(registrationPublishers({ explicit: undefined, curated: true }))
+      .rejects.toThrow(/no author key to list by default/);
+    await expect(registrationPublishers({ explicit: undefined, curated: true, callerAgentAddress: 'not-an-address' }))
+      .rejects.toThrow(InvalidContextGraphPublishersError);
   });
 
-  it('uses a named list as given, once checked', () => {
-    expect(registrationPublishers({ explicit: [OWNER], curated: true, ...NODE_KEYS })).toEqual([OWNER]);
-    expect(() => registrationPublishers({ explicit: [], curated: true, ...NODE_KEYS }))
-      .toThrow('A curated context graph needs at least one publisher.');
-    expect(() => registrationPublishers({ explicit: [OWNER, OWNER], curated: true }))
-      .toThrow(/Duplicate EVM address in publishers/);
+  it('gives an open graph no list unless one is named', async () => {
+    await expect(registrationPublishers({ explicit: undefined, curated: false, ...NODE_KEYS })).resolves.toBeUndefined();
+    await expect(registrationPublishers({ explicit: [OWNER.toLowerCase()], curated: false })).resolves.toEqual([OWNER]);
+    await expect(registrationPublishers({ explicit: [], curated: false })).resolves.toEqual([]);
+  });
+
+  it('uses a named list as given, once checked', async () => {
+    await expect(registrationPublishers({ explicit: [OWNER], curated: true, ...NODE_KEYS })).resolves.toEqual([OWNER]);
+    await expect(registrationPublishers({ explicit: [], curated: true, ...NODE_KEYS }))
+      .rejects.toThrow('A curated context graph needs at least one publisher.');
+    await expect(registrationPublishers({ explicit: [OWNER, OWNER], curated: true }))
+      .rejects.toThrow(/Duplicate EVM address in publishers/);
   });
 });
 

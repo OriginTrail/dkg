@@ -24,29 +24,34 @@ export async function chainKeepsPublisherLists(chain: unknown): Promise<boolean>
 
 /** Who a node lists by default; see {@link registrationPublishers}. */
 export interface RegistrationPublisherKeys {
-  /** The agent registering the graph, when the request names one. */
+  /** The agent registering the graph, when the request names one. Registration requires it to be the graph's curator. */
   callerAgentAddress?: string;
   /** The node's default agent. */
   defaultAgentAddress?: string;
-  /** The key that authors what the node publishes without naming an agent. */
-  fallbackAuthorAddress?: string;
+  /**
+   * The key that authors what the node publishes without naming an agent. Asked
+   * only for a default list; a failed lookup leaves it out.
+   */
+  fallbackAuthorAddress?: () => Promise<string | undefined>;
 }
 
 /**
  * The publisher list a node registers a graph with on ContextGraphs >= 10.1.0.
  * A list the caller gives is used as given, once checked. Otherwise a curated
- * graph lists the keys this node authors with: the calling agent, the node's
- * default agent and the key that signs what the node publishes without naming
- * an agent, each once. With `strictEoaCuratorMatch`, which keeps an agent's
- * graph from defaulting to the node's keys, it lists only the registering
- * agent. An open graph admits every author, so without a given list it gets
- * none (`undefined`: create it the old way).
+ * graph lists the keys this node authors with: the calling agent (the graph's
+ * curator), the node's default agent and the key that signs what the node
+ * publishes without naming an agent, each once. With `strictEoaCuratorMatch`,
+ * which keeps an agent's graph from defaulting to the node's keys, it lists
+ * only the registering agent. Any other author, such as a member whose asset
+ * the curator publishes, must be added to the list. An open graph admits every
+ * author, so without a given list it gets none (`undefined`: create it the old
+ * way).
  */
-export function registrationPublishers(input: RegistrationPublisherKeys & {
+export async function registrationPublishers(input: RegistrationPublisherKeys & {
   explicit: unknown;
   curated: boolean;
   strictEoaCuratorMatch?: boolean;
-}): string[] | undefined {
+}): Promise<string[] | undefined> {
   if (input.explicit !== undefined) {
     const given = normalizeContextGraphPublishers(input.explicit);
     if (input.curated && given.length === 0) {
@@ -57,7 +62,7 @@ export function registrationPublishers(input: RegistrationPublisherKeys & {
   if (!input.curated) return undefined;
   const keys = input.strictEoaCuratorMatch
     ? [input.callerAgentAddress ?? input.defaultAgentAddress]
-    : [input.callerAgentAddress, input.defaultAgentAddress, input.fallbackAuthorAddress];
+    : [input.callerAgentAddress, input.defaultAgentAddress, await input.fallbackAuthorAddress?.().catch(() => undefined)];
   const listed = [...new Set(
     keys.filter((key): key is string => typeof key === 'string' && ethers.isAddress(key)).map((key) => ethers.getAddress(key)),
   )];
