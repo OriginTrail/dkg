@@ -29,7 +29,10 @@ export interface PayStep {
   state: PayState;
   /** When the first of these epochs starts. */
   at: number;
-  /** When the job pays the first of them: at once for the running epoch, else the prefund lead before it starts. */
+  /**
+   * When the job pays the first of them: at once for the running epoch, else the prefund lead before it starts, but
+   * not before the epoch before it starts, as the job funds only the epoch under way and the next.
+   */
   paysAt?: number;
   /** What each epoch costs, and the run in all. */
   each?: string;
@@ -98,7 +101,9 @@ export async function scheduleView(buyer: Buyer, plan: StandingPlan | null): Pro
   if (!plan) return { epoch: running, fromEpoch: null, renew: false, renewUntilEpoch: null, steps: [], sourceHolds: null };
   const length = times.endsAt - times.startsAt;
   const startOf = (epoch: number) => (epoch === running ? times.startsAt : times.endsAt + (epoch - running - 1) * length);
-  const paysAt = (epoch: number) => (epoch === running ? times.now : Math.max(times.now, startOf(epoch) - buyer.config.prefundLeadSeconds));
+  // The job funds only the epoch under way and the next: a later epoch not before the one before it starts.
+  const paysAt = (epoch: number) =>
+    (epoch === running ? times.now : Math.max(times.now, startOf(epoch - 1), startOf(epoch) - buyer.config.prefundLeadSeconds));
   const rows: Row[] = [];
   let end = running;
   const push = (row: Row & { to: number }) => {
