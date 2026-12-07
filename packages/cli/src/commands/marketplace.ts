@@ -122,12 +122,24 @@ export function registerMarketplaceCommand(program: Command): void {
     .action((subscriptionId: string, file: string, opts: { dryRun?: boolean }) =>
       call('POST', `/subscriptions/${id(subscriptionId)}/top-up${opts.dryRun ? '/preview' : ''}`, () => jsonFile(file)));
 
-  const plan = cmd.command('plan').description('The standing plan and its next renewal');
+  const plan = cmd.command('plan').description('The standing plan, its next renewal and its schedule');
   plan.command('show', { isDefault: true }).description('Show the standing plan').action(() => call('GET', '/plan'));
   plan
     .command('set <file>')
-    .description('Confirm a standing plan; the file is { services, source, renew, renewUntilEpoch }')
-    .action((file: string) => call('PUT', '/plan', () => jsonFile(file)));
+    .description('Save a standing plan from the next epoch on, paying nothing for the running epoch unless --add-now says what; the file is { services, source, renew, renewUntilEpoch }')
+    .option('--from <epoch>', 'the first epoch it funds: next by default, or a later epoch number')
+    .option('--add-now <file>', "add these services to the running epoch's subscription now, which pays at once; the file is { services }")
+    .option('--key <idempotencyKey>', 'send the addition at most once for this key, so a repeat pays nothing twice')
+    .action((file: string, opts: { from?: string; addNow?: string; key?: string }) => call('POST', '/plan/changes', async () => ({
+      plan: await jsonFile(file),
+      fromEpoch: opts.from ?? 'next',
+      ...(opts.addNow ? { addNow: { epoch: 'current', services: ((await jsonFile(opts.addNow)) as { services?: unknown }).services } } : {}),
+      ...(opts.key ? { idempotencyKey: opts.key } : {}),
+    })));
+  plan
+    .command('schedule')
+    .description('Every payment the renewal job will make: each epoch, what it costs and from where, which are paid, and when it stops')
+    .action(() => call('GET', '/plan/schedule'));
 
   cmd.command('funding').description('The buyer wallet, its balances and allowance, and the accounts it can use').action(() => call('GET', '/funding'));
   cmd.command('accounts').description('The accounts the node owns or that granted the buyer wallet').action(() => call('GET', '/accounts'));
