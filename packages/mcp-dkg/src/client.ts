@@ -1224,6 +1224,7 @@ export class DkgClient {
     accessPolicy?: number;
     publishPolicy?: number;
     pcaAccountId?: string | bigint;
+    publishers?: string[];
   }): Promise<{
     registered: string;
     onChainId?: string;
@@ -1244,6 +1245,7 @@ export class DkgClient {
         ...(args.pcaAccountId !== undefined
           ? { pcaAccountId: pcaAccountIdPayload(args.pcaAccountId) }
           : {}),
+        ...(args.publishers !== undefined ? { publishers: args.publishers } : {}),
       });
       return { ...response, alreadyRegistered: false };
     } catch (err) {

@@ -194,7 +194,13 @@ contextGraphCmd
   .option('--reveal', 'Deprecated: V10 ContextGraphs registration does not reveal cleartext metadata on-chain')
   .option('--access-policy <n>', 'Access policy: 0 = public/discoverable, 1 = private/curated', parseInt)
   .option('--publish-policy <n>', 'Publish policy: 0 = curated, 1 = open', parseInt)
-  .option('--pca-account-id <id>', 'Publishing Conviction Account id for curated registration by its owner or an exact-account registered agent')
+  .option('--pca-account-id <id>', 'Publishing Conviction Account id to pay the registration deposit, sent by its owner or a registered agent (before ContextGraphs 10.1.0: curated graphs only)')
+  .option(
+    '--publisher <address>',
+    'EVM address that may author Knowledge Assets in this curated graph (repeatable; default: this node\'s keys; ContextGraphs 10.1.0 or later)',
+    (value: string, previous: string[] = []) => [...previous, value],
+    [] as string[],
+  )
   .action(async (id: string, opts: ActionOpts) => {
     try {
       const client = await ApiClient.connect();
@@ -205,16 +211,21 @@ contextGraphCmd
       if (pcaAccountId && !/^[1-9]\d*$/.test(pcaAccountId)) {
         throw new Error('--pca-account-id must be a positive decimal integer');
       }
+      const publishers = (opts.publisher as string[] | undefined) ?? [];
       const result = await client.registerContextGraph(id, {
         accessPolicy: opts.accessPolicy != null ? Number(opts.accessPolicy) : undefined,
         publishPolicy: opts.publishPolicy != null ? Number(opts.publishPolicy) : undefined,
         pcaAccountId,
+        ...(publishers.length > 0 ? { publishers } : {}),
       });
       console.log(`Context graph registered on-chain:`);
       console.log(`  ID:         ${id}`);
       console.log(`  On-chain:   ${result.onChainId}`);
       if (pcaAccountId) {
         console.log(`  PCA account id: ${pcaAccountId}`);
+      }
+      if (publishers.length > 0) {
+        console.log(`  Publishers: ${publishers.join(', ')}`);
       }
       console.log(`  ${result.hint ?? 'You can now publish SWM to Verifiable Memory.'}`);
     } catch (err) {
@@ -316,6 +327,52 @@ contextGraphCmd
       process.exit(1);
     }
   });
+
+contextGraphCmd
+  .command('publishers <contextGraphId>')
+  .description('List the keys that may author Knowledge Assets in a curated context graph (ContextGraphs 10.1.0 or later)')
+  .action(async (contextGraphId: string) => {
+    try {
+      const client = await ApiClient.connect();
+      const result = await client.publishers.list(contextGraphId);
+      if (result.publishers.length === 0) {
+        console.log(`"${contextGraphId}" lists no publishers: nobody can publish into it while it is curated.`);
+        return;
+      }
+      console.log(`Publishers of "${contextGraphId}" (on-chain id ${result.onChainId}):`);
+      for (const address of result.publishers) console.log(`  ${address}`);
+    } catch (err) {
+      console.error(toErrorMessage(err));
+      process.exit(1);
+    }
+  });
+
+for (const change of ['add', 'remove'] as const) {
+  contextGraphCmd
+    .command(`${change}-publisher <contextGraphId>`)
+    .description(change === 'add'
+      ? "Add keys to a curated context graph's publisher list (its curator only; the node wallet that owns the graph sends it)"
+      : "Remove keys from a curated context graph's publisher list (its curator only; removing every key stops all publishing)")
+    .option('--publisher <address>', 'EVM address (repeatable)', (value: string, previous: string[] = []) => [...previous, value], [] as string[])
+    .action(async (contextGraphId: string, opts: ActionOpts) => {
+      try {
+        const publishers = (opts.publisher as string[] | undefined) ?? [];
+        if (publishers.length === 0) throw new Error('Name at least one key with --publisher <address>.');
+        const client = await ApiClient.connect();
+        const result = await client.publishers[change](contextGraphId, publishers);
+        if (result.changed.length === 0) {
+          console.log(`Nothing to change: ${change === 'add' ? 'every key is already listed' : 'no key is listed'}.`);
+        } else {
+          console.log(`${change === 'add' ? 'Added' : 'Removed'}: ${result.changed.join(', ')}`);
+          console.log(`  Transaction: ${result.txHash}`);
+        }
+        console.log(`  Publishers:  ${result.publishers.join(', ') || '(none: nobody can publish into the graph while it is curated)'}`);
+      } catch (err) {
+        console.error(toErrorMessage(err));
+        process.exit(1);
+      }
+    });
+}
 
 contextGraphCmd
   .command('request-join <contextGraphId> <curatorPeerId>')

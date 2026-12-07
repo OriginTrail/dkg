@@ -563,7 +563,10 @@ describe('CLI-7 — SPARQL endpoint 4xx matrix', () => {
     expect(second.status).toBe(409);
   });
 
-  it('returns 400 when registering an existing open context graph with a PCA account id', async () => {
+  // OT-RFC-76: from ContextGraphs 10.1.0 on (the Hardhat deploy) a PCA only
+  // sponsors, so an open graph may name one. The route no longer refuses the
+  // combo; the agent checks the PCA itself, which here does not exist.
+  it('lets an existing open context graph name a PCA sponsor at register', async () => {
     const d = daemon!;
     const cgId = 'open-pca-register-' + Math.random().toString(36).slice(2, 8);
     const create = await fetch(urlFor(d, '/api/context-graph/create'), {
@@ -576,11 +579,11 @@ describe('CLI-7 — SPARQL endpoint 4xx matrix', () => {
     const register = await fetch(urlFor(d, '/api/context-graph/register'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders(d) },
-      body: JSON.stringify({ id: cgId, pcaAccountId: '1' }),
+      body: JSON.stringify({ id: cgId, pcaAccountId: '99999999999999999999' }),
     });
-    expect(register.status).toBe(400);
     const body = await register.json();
-    expect(body.error).toMatch(/pcaAccountId|PCA account id/i);
+    expect(register.status, JSON.stringify(body)).toBe(404);
+    expect(body.error).toMatch(/PCA account 99999999999999999999 does not exist/);
   });
 
   // OT-RFC-38 LU-6 Phase B (Codex PR #610): pcaAccountId on a create-only

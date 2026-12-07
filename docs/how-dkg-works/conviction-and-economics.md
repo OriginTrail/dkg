@@ -63,17 +63,19 @@ The current V10 contract tests pin the publishing discount ladder by committed T
 
 Publishing can use the PCA path only when the publishing wallet is registered as an agent for the account and the publish window matches the account configuration. The wallet still needs native gas. It does not need an on-chain node identity for PCA payment eligibility; node identity is optional publisher-node attribution. Otherwise the publisher path falls back to direct spend at the normal price.
 
-## Curated Context Graphs and PCA
+## Context Graph Registration and PCA
 
-PCA can be attached to curated Context Graph registration through `pcaAccountId`.
+A PCA can sponsor a Context Graph registration through `pcaAccountId`.
 
 ```bash
-dkg context-graph register <id> --publish-policy 0 --pca-account-id <accountId>
+dkg context-graph register <id> --pca-account-id <accountId>
 ```
 
-The daemon preflights authorization so a local curator cannot claim someone else's PCA. `pcaAccountId` is valid only for curated publish policy. The registration signer must own the PCA or be registered as an agent of that exact account, and the local curator must match the signer because the signer receives the Context Graph NFT. The PCA owner remains the graph's live publish authority.
+The daemon checks before sending that the registration signer owns the PCA or is registered as an agent of that exact account, so a curator cannot claim someone else's PCA. The signer receives the Context Graph NFT, so the local curator must match it.
 
 An eligible active PCA can waive the liquid-TRAC Context Graph registration deposit for its owner or registered agents. Each registration consumes one bounded waiver slot (`committedTRAC / registrationDeposit`); it does not debit the PCA commitment. The signer always pays native gas, and the normal liquid-TRAC deposit applies when any waiver condition is not met.
+
+From ContextGraphs 10.1.0 on, a PCA only pays: it discounts publishes and waives deposits, and it never authorizes publishing. Who may author Knowledge Assets in a curated graph is decided by the graph's [publisher list](context-graphs.md#publisher-list), which the graph's owner manages. Before 10.1.0, `pcaAccountId` was valid only for curated graphs, and the PCA owner was the graph's live publish authority.
 
 ## Protocol Treasury Fee
 

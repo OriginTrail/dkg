@@ -15,7 +15,12 @@ import {
   PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE,
   USER_AUTHORED_TRUST_LEVEL_CODE,
 } from '@origintrail-official/dkg-core';
-import { PUBLISH_PRICING_POLICY_UPDATE_UNSUPPORTED_CODE, SUB_GRAPH_NOT_FOUND_CODE } from '@origintrail-official/dkg-publisher';
+import {
+  AUTHOR_NOT_CONTEXT_GRAPH_PUBLISHER_CODE,
+  PUBLISH_PRICING_POLICY_UPDATE_UNSUPPORTED_CODE,
+  SUB_GRAPH_NOT_FOUND_CODE,
+} from '@origintrail-official/dkg-publisher';
+import { AUTHOR_NOT_CONTEXT_GRAPH_PUBLISHER_ERROR } from '@origintrail-official/dkg-chain';
 import {
   isPayloadTooLargeError,
   jsonResponse,
@@ -100,6 +105,28 @@ export function respondAuthorSelectionError(res: RequestContext["res"], e: any):
     code: e.code,
     error: e.message ?? String(e),
     ...(e.candidates ? { candidates: e.candidates } : {}),
+  });
+  return true;
+}
+
+/**
+ * OT-RFC-76: the KA's author is not on the curated graph's publisher list.
+ * Refused by the publisher before any ACK was collected
+ * (`AUTHOR_NOT_CONTEXT_GRAPH_PUBLISHER`) or, when that check could not run, by
+ * the chain (`AuthorNotContextGraphPublisher`, decoded onto `revert.name`). It
+ * holds until the graph's owner adds the author to the list, so 403, not a
+ * retryable status.
+ */
+export function respondAuthorNotContextGraphPublisher(res: RequestContext["res"], e: any): boolean {
+  if (
+    e?.code !== AUTHOR_NOT_CONTEXT_GRAPH_PUBLISHER_CODE
+    && e?.revert?.name !== AUTHOR_NOT_CONTEXT_GRAPH_PUBLISHER_ERROR
+  ) {
+    return false;
+  }
+  jsonResponse(res, 403, {
+    code: AUTHOR_NOT_CONTEXT_GRAPH_PUBLISHER_CODE,
+    error: sanitizeRpcMessage(e.message ?? String(e)),
   });
   return true;
 }

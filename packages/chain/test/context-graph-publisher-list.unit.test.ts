@@ -1,0 +1,337 @@
+// SPDX-License-Identifier: Apache-2.0
+/**
+ * OT-RFC-76 publisher lists, chain side: the list check, the create call it
+ * selects (encoded against the vendored ContextGraphs ABI), the capability
+ * probe, `createOnChainContextGraph` with a list on both facades, and reading
+ * and changing a list with the wallet that owns the graph.
+ */
+import { describe, expect, it, vi } from 'vitest';
+import { ethers, Interface } from 'ethers';
+import { createRequire } from 'node:module';
+import {
+  ContextGraphOwnerNotHeldError,
+  contextGraphCreateCall,
+  hasContextGraphPublisherList,
+  hasContextGraphPublisherListAdmin,
+  InvalidContextGraphPublishersError,
+  MAX_CONTEXT_GRAPH_PUBLISHERS,
+  normalizeContextGraphPublishers,
+} from '../src/context-graph-publisher-list.js';
+import { classifyContextGraphRegistrationFailure } from '../src/context-graph-registration-error.js';
+import { EVMChainAdapter } from '../src/evm-adapter.js';
+import { connectable } from './connectable.js';
+
+const require = createRequire(import.meta.url);
+const contextGraphs = new Interface(require('../abi/ContextGraphs.json'));
+
+const DEPLOYER_PK = '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80';
+const DEPLOYER = new ethers.Wallet(DEPLOYER_PK).address;
+const AUTHOR = '0x8ba1f109551bD432803012645Ac136ddd64DBA72';
+const OTHER = '0x2546BcD3c84621e976D8185a91A922aE77ECEc30';
+const NAME_HASH = ethers.keccak256(ethers.toUtf8Bytes('ot-rfc-76-graph')).toLowerCase();
+
+function addressN(n: number): string {
+  return ethers.getAddress(`0x${(n + 1).toString(16).padStart(40, '0')}`);
+}
+
+function missingRevertData(): Error {
+  return ethers.makeError('missing revert data', 'CALL_EXCEPTION', {
+    action: 'call', data: null, reason: null, transaction: { data: '0x' }, invocation: null, revert: null,
+  });
+}
+
+function adapterWith(facade: Record<string, unknown>): any {
+  const adapter: any = new EVMChainAdapter({
+    rpcUrl: 'http://127.0.0.1:59998',
+    privateKey: DEPLOYER_PK,
+    hubAddress: '0x0000000000000000000000000000000000000001',
+    chainId: 'evm:31337',
+    staticNetwork: false,
+  });
+  adapter.init = async () => undefined;
+  adapter.contracts.contextGraphs = connectable(facade);
+  adapter.contracts.contextGraphStorage = {
+    interface: { parseLog: () => ({ name: 'ContextGraphCreated', args: { contextGraphId: 9n } }) },
+  };
+  return adapter;
+}
+
+describe('normalizeContextGraphPublishers', () => {
+  it('checksums the list and keeps its order', () => {
+    expect(normalizeContextGraphPublishers([OTHER.toLowerCase(), AUTHOR])).toEqual([OTHER, AUTHOR]);
+    expect(normalizeContextGraphPublishers([])).toEqual([]);
+  });
+
+  it('refuses what the chain would refuse, and duplicates in any case', () => {
+    const refused = (list: unknown) => () => normalizeContextGraphPublishers(list);
+    expect(refused('0x01')).toThrow(InvalidContextGraphPublishersError);
+    expect(refused(['not-an-address'])).toThrow(/Invalid EVM address in publishers: "not-an-address"/);
+    expect(refused([7])).toThrow(/Invalid EVM address/);
+    expect(refused([ethers.ZeroAddress])).toThrow(/zero address cannot publish/);
+    expect(refused([AUTHOR, AUTHOR.toLowerCase()])).toThrow(`Duplicate EVM address in publishers: "${AUTHOR}"`);
+    const tooMany = Array.from({ length: MAX_CONTEXT_GRAPH_PUBLISHERS + 1 }, (_, i) => addressN(i));
+    expect(refused(tooMany)).toThrow(/more than 64/);
+    expect(normalizeContextGraphPublishers(tooMany.slice(1))).toHaveLength(MAX_CONTEXT_GRAPH_PUBLISHERS);
+  });
+
+  it('gives the refusal a stable code', () => {
+    let refusal: unknown;
+    try {
+      normalizeContextGraphPublishers([ethers.ZeroAddress]);
+    } catch (err) {
+      refusal = err;
+    }
+    expect(refusal).toMatchObject({ code: 'INVALID_CONTEXT_GRAPH_PUBLISHERS', name: 'InvalidContextGraphPublishersError' });
+  });
+});
+
+describe('contextGraphCreateCall', () => {
+  it('keeps the old seven-argument create without a list', () => {
+    const call = contextGraphCreateCall({ accessPolicy: 1, publishPolicy: 0, publishAuthority: AUTHOR, publishAuthorityAccountId: 3n });
+    expect(call.method).toBe('createContextGraph');
+    expect(call.args).toEqual([[], 0n, 1, 0, AUTHOR, 3n, ethers.ZeroHash]);
+    expect(() => contextGraphs.encodeFunctionData(call.method, call.args)).not.toThrow();
+  });
+
+  it('creates with the list, the roster and the PCA as sponsor, encodable against the ABI', () => {
+    const call = contextGraphCreateCall({
+      accessPolicy: 1,
+      publishPolicy: 0,
+      participantAgents: [OTHER],
+      publishers: [AUTHOR.toLowerCase()],
+      publishAuthorityAccountId: 5n,
+      nameHash: NAME_HASH,
+    });
+    expect(call.method).toBe('createContextGraphWithPublishers');
+    expect(call.args).toEqual([{
+      participantAgents: [OTHER],
+      publishers: [AUTHOR],
+      metadataBatchId: 0n,
+      accessPolicy: 1,
+      publishPolicy: 0,
+      sponsorAccountId: 5n,
+      nameHash: NAME_HASH,
+    }]);
+    const decoded = contextGraphs.decodeFunctionData(call.method, contextGraphs.encodeFunctionData(call.method, call.args));
+    expect(decoded[0].publishers).toEqual([AUTHOR]);
+    expect(decoded[0].sponsorAccountId).toBe(5n);
+  });
+
+  it('refuses a curator label with a list, and a list the chain would refuse', () => {
+    expect(() => contextGraphCreateCall({ accessPolicy: 1, publishPolicy: 0, publishers: [AUTHOR], publishAuthority: OTHER }))
+      .toThrow(/publishAuthority cannot be combined with publishers/);
+    expect(() => contextGraphCreateCall({ accessPolicy: 1, publishPolicy: 0, publishers: [ethers.ZeroAddress] }))
+      .toThrow(InvalidContextGraphPublishersError);
+  });
+});
+
+describe('supportsContextGraphPublisherList', () => {
+  it('is a capability only of an adapter with the probe', () => {
+    expect(hasContextGraphPublisherList({ supportsContextGraphPublisherList: async () => true })).toBe(true);
+    expect(hasContextGraphPublisherList({})).toBe(false);
+    expect(hasContextGraphPublisherList(undefined)).toBe(false);
+  });
+
+  it('answers true on 10.1.0, which answers the gate for the zero address', async () => {
+    const isAuthorizedAuthor = vi.fn(async () => false);
+    await expect(adapterWith({ isAuthorizedAuthor }).supportsContextGraphPublisherList()).resolves.toBe(true);
+    expect(isAuthorizedAuthor).toHaveBeenCalledWith(0n, ethers.ZeroAddress);
+  });
+
+  it('answers false on a facade without the gate, whichever empty revert the node sends', async () => {
+    const echoedEmptyRevert = () => ethers.AbiCoder.getBuiltinCallException('call', { data: '0x' }, '0x');
+    for (const absent of [missingRevertData, echoedEmptyRevert]) {
+      const isAuthorizedAuthor = vi.fn(async () => { throw absent(); });
+      await expect(adapterWith({ isAuthorizedAuthor }).supportsContextGraphPublisherList()).resolves.toBe(false);
+      expect(isAuthorizedAuthor).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('rejects when the chain cannot be read', async () => {
+    const isAuthorizedAuthor = vi.fn(async () => {
+      throw ethers.makeError('execution reverted: Paused', 'CALL_EXCEPTION', {
+        action: 'call', data: null, reason: 'Paused', transaction: { data: '0x' }, invocation: null, revert: null,
+      });
+    });
+    await expect(adapterWith({ isAuthorizedAuthor }).supportsContextGraphPublisherList()).rejects.toThrow(/Paused/);
+  });
+});
+
+describe('createOnChainContextGraph with a publisher list', () => {
+  const RECEIPT = { hash: '0xabc', blockNumber: 1, index: 0, status: 1, logs: [{ topics: [], data: '0x' }] };
+
+  it('sends createContextGraphWithPublishers and reads the new id', async () => {
+    const adapter = adapterWith({});
+    const sent = vi.fn(async () => RECEIPT);
+    adapter.sendContractTransaction = sent;
+    await expect(adapter.createOnChainContextGraph({
+      accessPolicy: 1, publishPolicy: 0, publishers: [AUTHOR], nameHash: NAME_HASH,
+    })).resolves.toMatchObject({ success: true, contextGraphId: 9n });
+    expect(sent).toHaveBeenCalledTimes(1);
+    const [, method, args] = sent.mock.calls[0] as unknown as [unknown, string, unknown[]];
+    expect(method).toBe('createContextGraphWithPublishers');
+    expect(args).toEqual([expect.objectContaining({ publishers: [AUTHOR], sponsorAccountId: 0n, nameHash: NAME_HASH })]);
+  });
+
+  it('refuses the list on a facade before 10.1.0, as a definitive registration failure', async () => {
+    const adapter = adapterWith({});
+    adapter.sendContractTransaction = vi.fn(async () => { throw missingRevertData(); });
+    const error = await adapter.createOnChainContextGraph({ accessPolicy: 1, publishPolicy: 0, publishers: [AUTHOR] })
+      .catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(InvalidContextGraphPublishersError);
+    expect((error as Error).message).toMatch(/older than 10\.1\.0/);
+    expect(classifyContextGraphRegistrationFailure(error)).toBe('definitive-failure');
+  });
+
+  it('refuses an invalid list before anything is sent', async () => {
+    const adapter = adapterWith({});
+    const sent = vi.fn(async () => RECEIPT);
+    adapter.sendContractTransaction = sent;
+    const error = await adapter.createOnChainContextGraph({ accessPolicy: 1, publishPolicy: 0, publishers: [AUTHOR, AUTHOR] })
+      .catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(InvalidContextGraphPublishersError);
+    expect(classifyContextGraphRegistrationFailure(error)).toBe('definitive-failure');
+    expect(sent).not.toHaveBeenCalled();
+  });
+
+  it('keeps the old create, and its errors, without a list', async () => {
+    const adapter = adapterWith({});
+    const sent = vi.fn(async () => { throw missingRevertData(); });
+    adapter.sendContractTransaction = sent;
+    const error = await adapter.createOnChainContextGraph({ accessPolicy: 1, publishPolicy: 0 }).catch((err: unknown) => err);
+    expect(error).not.toBeInstanceOf(InvalidContextGraphPublishersError);
+    expect((sent.mock.calls[0] as unknown as [unknown, string])[1]).toBe('createContextGraph');
+  });
+});
+
+describe('reading and changing a publisher list', () => {
+  const RECEIPT = { hash: '0xdef', blockNumber: 7, index: 2, status: 1, logs: [] };
+
+  function ownedBy(owner: string | (() => Promise<string>), facade: Record<string, unknown> = {}): any {
+    const adapter = adapterWith(facade);
+    const getContextGraphOwner = vi.fn(typeof owner === 'string' ? async () => owner : owner);
+    adapter.contracts.contextGraphStorage = connectable({ getContextGraphOwner });
+    return adapter;
+  }
+
+  it('is a capability only of an adapter with both calls', () => {
+    expect(hasContextGraphPublisherListAdmin(adapterWith({}))).toBe(true);
+    expect(hasContextGraphPublisherListAdmin({ getContextGraphPublishers: async () => [] })).toBe(false);
+    expect(hasContextGraphPublisherListAdmin(undefined)).toBe(false);
+  });
+
+  it('reads the list checksummed, and answers undefined on a facade before 10.1.0', async () => {
+    const getPublishers = vi.fn(async () => [AUTHOR.toLowerCase(), OTHER]);
+    await expect(adapterWith({ getPublishers }).getContextGraphPublishers(9n)).resolves.toEqual([AUTHOR, OTHER]);
+    expect(getPublishers).toHaveBeenCalledWith(9n);
+    const absent = vi.fn(async () => { throw missingRevertData(); });
+    await expect(adapterWith({ getPublishers: absent }).getContextGraphPublishers(9n)).resolves.toBeUndefined();
+  });
+
+  it('passes other read failures on, and needs a ContextGraphs contract', async () => {
+    const down = vi.fn(async () => { throw new Error('rpc down'); });
+    await expect(adapterWith({ getPublishers: down }).getContextGraphPublishers(9n)).rejects.toThrow('rpc down');
+    const bare = adapterWith({});
+    bare.contracts.contextGraphs = undefined;
+    await expect(bare.getContextGraphPublishers(9n)).resolves.toBeUndefined();
+    await expect(bare.changeContextGraphPublishers(9n, 'add', [AUTHOR])).rejects.toThrow('ContextGraphs contract not deployed.');
+  });
+
+  it('sends each change with the pool wallet that owns the graph', async () => {
+    const adapter = ownedBy(DEPLOYER.toLowerCase());
+    const sent = vi.fn(async () => RECEIPT);
+    adapter.sendContractTransaction = sent;
+    await expect(adapter.changeContextGraphPublishers(9n, 'add', [AUTHOR.toLowerCase()]))
+      .resolves.toEqual({ hash: '0xdef', blockNumber: 7, txIndex: 2, success: true });
+    await adapter.changeContextGraphPublishers(9n, 'remove', [OTHER]);
+    const calls = sent.mock.calls as unknown as [unknown, string, unknown[], { address: string }, string][];
+    expect(calls.map(([, method, args, signer, label]) => [method, args, signer.address, label])).toEqual([
+      ['addPublishers', [9n, [AUTHOR]], DEPLOYER, 'add context graph publishers'],
+      ['removePublishers', [9n, [OTHER]], DEPLOYER, 'remove context graph publishers'],
+    ]);
+  });
+
+  it('refuses, before sending, an empty or invalid list and a graph whose owner the node does not hold', async () => {
+    const adapter = ownedBy(OTHER);
+    const sent = vi.fn(async () => RECEIPT);
+    adapter.sendContractTransaction = sent;
+    await expect(adapter.changeContextGraphPublishers(9n, 'add', [])).rejects.toThrow(/at least one address/);
+    await expect(adapter.changeContextGraphPublishers(9n, 'add', [ethers.ZeroAddress]))
+      .rejects.toBeInstanceOf(InvalidContextGraphPublishersError);
+    const refusal = await adapter.changeContextGraphPublishers(9n, 'remove', [AUTHOR]).catch((err: unknown) => err);
+    expect(refusal).toBeInstanceOf(ContextGraphOwnerNotHeldError);
+    expect(refusal).toMatchObject({ code: 'CONTEXT_GRAPH_OWNER_NOT_HELD', contextGraphId: 9n, owner: OTHER });
+    expect((refusal as Error).message).toContain(OTHER);
+    expect(sent).not.toHaveBeenCalled();
+  });
+
+  it('names a graph that does not exist, and passes other read failures on', async () => {
+    const nonexistent = ethers.makeError('execution reverted', 'CALL_EXCEPTION', {
+      action: 'call', data: null, reason: null, transaction: { data: '0x' }, invocation: null,
+      revert: { name: 'ERC721NonexistentToken', signature: 'ERC721NonexistentToken(uint256)', args: [9n] },
+    });
+    await expect(ownedBy(async () => { throw nonexistent; }).changeContextGraphPublishers(9n, 'add', [AUTHOR]))
+      .rejects.toThrow('Context graph 9 does not exist on chain.');
+    await expect(ownedBy(async () => { throw new Error('rpc down'); }).changeContextGraphPublishers(9n, 'add', [AUTHOR]))
+      .rejects.toThrow('rpc down');
+  });
+
+  it('answers that a facade before 10.1.0 keeps no lists, and passes other send failures on', async () => {
+    const adapter = ownedBy(DEPLOYER);
+    adapter.sendContractTransaction = vi.fn(async () => { throw missingRevertData(); });
+    await expect(adapter.changeContextGraphPublishers(9n, 'add', [AUTHOR])).rejects.toThrow(/older than 10\.1\.0/);
+    adapter.sendContractTransaction = vi.fn(async () => { throw new Error('nonce too low'); });
+    await expect(adapter.changeContextGraphPublishers(9n, 'add', [AUTHOR])).rejects.toThrow('nonce too low');
+  });
+});
+
+describe('roster changes from the wallet that owns the graph', () => {
+  const SECOND_PK = '0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d';
+  const SECOND = new ethers.Wallet(SECOND_PK).address;
+  const RECEIPT = { hash: '0xbeef', blockNumber: 3, index: 0, status: 1, logs: [] };
+
+  function pool(additionalKeys: string[], owner: () => Promise<string>): any {
+    const adapter: any = new EVMChainAdapter({
+      rpcUrl: 'http://127.0.0.1:59998',
+      privateKey: DEPLOYER_PK,
+      additionalKeys,
+      hubAddress: '0x0000000000000000000000000000000000000001',
+      chainId: 'evm:31337',
+      staticNetwork: false,
+    });
+    adapter.init = async () => undefined;
+    adapter.contracts.contextGraphs = connectable({});
+    adapter.contracts.contextGraphStorage = connectable({ getContextGraphOwner: vi.fn(owner) });
+    adapter.sendContractTransaction = vi.fn(async () => RECEIPT);
+    return adapter;
+  }
+
+  const senders = (adapter: any) =>
+    (adapter.sendContractTransaction.mock.calls as [unknown, string, unknown[], { address: string }][])
+      .map(([, method, , signer]) => [method, signer.address]);
+
+  it('sends from the only wallet without reading the owner', async () => {
+    const adapter = pool([], async () => OTHER);
+    await adapter.addContextGraphParticipantAgent(9n, AUTHOR);
+    expect(senders(adapter)).toEqual([['addParticipantAgent', DEPLOYER]]);
+    expect(adapter.contracts.contextGraphStorage.getContextGraphOwner).not.toHaveBeenCalled();
+  });
+
+  it('sends from the pool wallet that owns the graph', async () => {
+    const adapter = pool([SECOND_PK], async () => SECOND.toLowerCase());
+    await adapter.addContextGraphParticipantAgent(9n, AUTHOR);
+    await adapter.removeContextGraphParticipantAgent(9n, AUTHOR);
+    expect(senders(adapter)).toEqual([['addParticipantAgent', SECOND], ['removeParticipantAgent', SECOND]]);
+  });
+
+  it('sends from the primary wallet when no pool wallet owns the graph, or the owner cannot be read', async () => {
+    const foreign = pool([SECOND_PK], async () => OTHER);
+    await foreign.addContextGraphParticipantAgent(9n, AUTHOR);
+    const unreadable = pool([SECOND_PK], async () => { throw new Error('rpc down'); });
+    await unreadable.removeContextGraphParticipantAgent(9n, AUTHOR);
+    expect([...senders(foreign), ...senders(unreadable)]).toEqual([
+      ['addParticipantAgent', DEPLOYER],
+      ['removeParticipantAgent', DEPLOYER],
+    ]);
+  });
+});

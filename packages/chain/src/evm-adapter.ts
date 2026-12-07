@@ -27,6 +27,7 @@ import { MarketplaceMethods } from './evm-adapter-marketplace.js';
 import { StorageReadMethods } from './evm-adapter-storage-reads.js';
 import { PublicGraphSnapshotMethods } from './evm-adapter-public-graph-snapshot.js';
 import { EventsMethods } from './evm-adapter-events.js';
+import { PublisherListMethods } from './evm-adapter-publisher-list.js';
 
 // --- Re-exports preserving the previously module-local public API. ---
 export {
@@ -61,5 +62,5 @@ export type { EVMAdapterConfig, EVMAdapterOptions } from './evm-adapter-types.js
  */
 export class EVMChainAdapter extends EVMChainAdapterBase implements ChainAdapter {}
 type PublicConvictionMethods = Pick<ConvictionMethods, keyof ConvictionMethods>;
-export interface EVMChainAdapter extends IdentityMethods, PublishMethods, ContextGraphMethods, PublicConvictionMethods, AckSignMethods, RandomSamplingMethods, StorageReadMethods, EventsMethods, PublicGraphSnapshotMethods, MarketplaceMethods {}
-applyMixins(EVMChainAdapter, [IdentityMethods, PublishMethods, ContextGraphMethods, ConvictionMethods, AckSignMethods, RandomSamplingMethods, StorageReadMethods, EventsMethods, PublicGraphSnapshotMethods, MarketplaceMethods]);
+export interface EVMChainAdapter extends IdentityMethods, PublishMethods, ContextGraphMethods, PublicConvictionMethods, AckSignMethods, RandomSamplingMethods, StorageReadMethods, EventsMethods, PublicGraphSnapshotMethods, MarketplaceMethods, PublisherListMethods {}
+applyMixins(EVMChainAdapter, [IdentityMethods, PublishMethods, ContextGraphMethods, ConvictionMethods, AckSignMethods, RandomSamplingMethods, StorageReadMethods, EventsMethods, PublicGraphSnapshotMethods, MarketplaceMethods, PublisherListMethods]);

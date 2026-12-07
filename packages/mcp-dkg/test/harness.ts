@@ -586,6 +586,7 @@ export class FakeClient {
     accessPolicy?: number;
     publishPolicy?: number;
     pcaAccountId?: string | bigint;
+    publishers?: string[];
   }) {
     if (this.overrides.registerContextGraph) return this.overrides.registerContextGraph.call(this, args);
     return {

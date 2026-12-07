@@ -126,6 +126,19 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   // mock holds no wallet balances; the publisher's reader treats the absent method as unreadable,
   // which never keeps a wallet out.
   'readPublisherWalletBalances',
+  // OT-RFC-76 author gate (`ContextGraphAuthorGate`), an optional capability the publisher asks
+  // before it collects ACKs. The mock's publish path enforces no author gate, so absent is its
+  // honest answer: the publisher reads the absent method as "no gate", exactly as it reads a
+  // facade before 10.1.0, and never refuses a mock publish on its account.
+  'isAuthorizedAuthor',
+  // OT-RFC-76 publisher lists (`ContextGraphPublisherList`), an optional capability: absent, the
+  // agent creates graphs with the old call, as the mock's createOnChainContextGraph expects.
+  'supportsContextGraphPublisherList',
+  // OT-RFC-76 list management (`ContextGraphPublisherListAdmin`), the same optional capability:
+  // absent, the agent answers that this network keeps no publisher lists, as on a facade before
+  // 10.1.0. The mock keeps no lists to read or change.
+  'getContextGraphPublishers',
+  'changeContextGraphPublishers',
   'getRequiredPublishTokenAmount', // TODO: missing on mock, cross-check below
   // Snapshot reuse requires a finalized block hash plus the exact physical
   // DKGKnowledgeAssets address and binding generation. Mock snapshots
@@ -144,6 +157,10 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   // PR #2300 r2 — isReceiptBlockFinalAndCanonical is a REAL ChainAdapter capability now (update
   // recognition consumes it), and the mock implements it from its finality seam: no exemption.
   'resolvePinnedPublisherSigner', // EVM signer-pool authorization/funding helper; mock has no wallet pool
+  // OT-RFC-76: which pool wallet holds a graph's NFT, and the wallet a roster change goes out from.
+  // The mock has no wallet pool.
+  'contextGraphOwnerWallet',
+  'rosterSigner',
   'selectFundedSignerOrThrow', // strict funding diagnostic used by EVM publish planning
   'quoteRequiredPublishTokenAmount', // shared protected AskStorage quote behind EVM reads/planning
   // Protected EVM contract-read boundary shared by storage and publish mixins.

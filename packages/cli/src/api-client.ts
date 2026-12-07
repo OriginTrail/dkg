@@ -7,6 +7,7 @@ import { shareJobPath, shareJobsPath, shareReconciliationPath, type ShareJobRefe
 import { publisherJobsPath, type PublisherJobsPageOptions, type PublisherJobsResult } from './publisher-job-client-paths.js';
 import { createEntityClient } from './entity-search/client.js';
 import { createViewSemanticsClient } from './view-semantics-client.js';
+import { createContextGraphPublishersClient } from './context-graph-publishers-client.js';
 import { readFile } from 'node:fs/promises';
 import { basename } from 'node:path';
 import type {
@@ -1959,6 +1960,8 @@ export class ApiClient {
      * {@link registerContextGraph} instead.
      */
     pcaAccountId?: string | number | bigint;
+    /** OT-RFC-76 (ContextGraphs >= 10.1.0): the curated graph's publisher list. Needs `register: true`. */
+    publishers?: string[];
   }, allowedPeers?: string[]): Promise<{
     created: string;
     uri: string;
@@ -1981,6 +1984,7 @@ export class ApiClient {
       ...(options?.register === true ? { register: true } : {}),
       ...(options?.publishPolicy != null ? { publishPolicy: options.publishPolicy } : {}),
       ...(options?.pcaAccountId != null ? { pcaAccountId: options.pcaAccountId.toString() } : {}),
+      ...(options?.publishers ? { publishers: options.publishers } : {}),
     });
   }
 
@@ -1997,6 +2001,7 @@ export class ApiClient {
     accessPolicy?: number;
     publishPolicy?: number;
     pcaAccountId?: string | number | bigint;
+    publishers?: string[];
   }): Promise<{
     registered: string;
     onChainId: string;
@@ -2007,6 +2012,7 @@ export class ApiClient {
       ...(opts?.accessPolicy != null ? { accessPolicy: opts.accessPolicy } : {}),
       ...(opts?.publishPolicy != null ? { publishPolicy: opts.publishPolicy } : {}),
       ...(opts?.pcaAccountId != null ? { pcaAccountId: opts.pcaAccountId.toString() } : {}),
+      ...(opts?.publishers ? { publishers: opts.publishers } : {}),
     });
   }
 
@@ -2425,6 +2431,7 @@ export class ApiClient {
 
   readonly entities = createEntityClient((path, body, deadline) => this.post(path, body, deadline));
   readonly viewSemantics = createViewSemanticsClient(<T>(path: string) => this.get<T>(path));
+  readonly publishers = createContextGraphPublishersClient(<T>(path: string) => this.get<T>(path), (path, body) => this.post(path, body));
 
   private async post<T>(path: string, body: unknown, deadline: RequestDeadline = {}): Promise<T> {
     return this.send<T>(path, {

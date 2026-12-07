@@ -113,11 +113,6 @@ describe('setup validates before writing and preserves idempotency', () => {
     ['dkg_context_graph_create', { name: '!!!' }, 'Could not derive'],
     ['dkg_context_graph_create', { name: 'Team', id: '-bad-' }, 'Invalid context graph ID'],
     ['dkg_context_graph_register', { contextGraphId: '  ' }, '"contextGraphId" is required'],
-    [
-      'dkg_context_graph_register',
-      { contextGraphId: 'team', pcaAccountId: '1', contribution: 'open' },
-      'curated contribution',
-    ],
     ['dkg_subscribe', { contextGraphId: '  ' }, '"contextGraphId" is required'],
     [
       'dkg_sub_graph_create',

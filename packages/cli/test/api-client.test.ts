@@ -841,6 +841,17 @@ describe('ApiClient', () => {
       });
     });
 
+    it('forwards an OT-RFC-76 publisher list on create-and-register and on register', async () => {
+      const publishers = ['0x8ba1f109551bD432803012645Ac136ddd64DBA72'];
+      globalThis.fetch = mockFetchOk({ created: 'listed', uri: 'did:dkg:context-graph:listed' });
+      await client.createContextGraph('listed', 'Listed', undefined, { register: true, publishers });
+      await client.registerContextGraph('listed', { publishers });
+
+      const bodies = (globalThis.fetch as any)._calls.map(([, opts]: [string, RequestInit]) => JSON.parse(String(opts.body)));
+      expect(bodies[0]).toMatchObject({ id: 'listed', register: true, publishers });
+      expect(bodies[1]).toEqual({ id: 'listed', publishers });
+    });
+
     it('createSubGraph() posts context graph id and sub-graph name', async () => {
       const { fetch, calls } = createTrackingFetch({
         ok: true,

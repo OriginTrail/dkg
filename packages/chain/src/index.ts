@@ -22,6 +22,23 @@ export {
 export { assertContextGraphAuthorityIndexId } from
   './context-graph-authority-index-id.js';
 export {
+  AUTHOR_NOT_CONTEXT_GRAPH_PUBLISHER_ERROR,
+  hasContextGraphAuthorGate,
+  type ContextGraphAuthorGate,
+} from './context-graph-author-gate.js';
+export {
+  ContextGraphOwnerNotHeldError,
+  hasContextGraphPublisherList,
+  hasContextGraphPublisherListAdmin,
+  InvalidContextGraphPublishersError,
+  MAX_CONTEXT_GRAPH_PUBLISHERS,
+  normalizeContextGraphPublishers,
+  publisherListUnsupportedError,
+  type ContextGraphPublisherList,
+  type ContextGraphPublisherListAdmin,
+  type ContextGraphPublisherListChange,
+} from './context-graph-publisher-list.js';
+export {
   resolveContextGraphAuthorityIndexTickMs,
   type ContextGraphAuthorityProjectionServedEvidence,
 } from './context-graph-authority-index-projection.js';

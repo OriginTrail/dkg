@@ -1647,6 +1647,14 @@ export class EVMChainAdapterBase {
     return this.signerPool.find((signer) => signer.address.toLowerCase() === normalized);
   }
 
+  /** OT-RFC-76: who holds graph `id`'s NFT, the only key that may change its lists on ContextGraphs 10.1.0, and its pool wallet. */
+  protected async contextGraphOwnerWallet(contextGraphId: bigint): Promise<{ owner: string; signer?: EvmSigner }> {
+    const owner = ethers.getAddress(await this.readContract<string>(
+      this.requireContextGraphStorage(), 'cgStorage.getContextGraphOwner', 'getContextGraphOwner', contextGraphId,
+    ));
+    return { owner, signer: this.findSignerByAddress(owner) };
+  }
+
   /**
    * Resolve and authorize an explicitly pinned publisher through one shared
    * boundary. Reservation and transaction submission both call this helper so

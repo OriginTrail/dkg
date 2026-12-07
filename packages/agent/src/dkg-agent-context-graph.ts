@@ -7,12 +7,14 @@
 
 import { contextGraphPublishTopic, contextGraphDataGraphUri, contextGraphMetaGraphUri, contextGraphDataUri, contextGraphMetaUri, encodePublishRequest, SYSTEM_CONTEXT_GRAPHS, DKG_ONTOLOGY, createOperationContext, escapeSparqlLiteral, CONTEXT_GRAPH_ON_CHAIN_ID_PREDICATE, contextGraphMetadataGraphs, contextGraphMetadataHomeGraph, type ContextGraphIdV1, type EvmAddressV1, type NetworkIdV1, assertRdfLiteralMutf8Safe } from '@origintrail-official/dkg-core';
 import { GraphManager, deleteByPatternWithoutCount, type Quad } from '@origintrail-official/dkg-storage';
-import { classifyContextGraphRegistrationFailure, CONTEXT_GRAPH_AUTHORITY_RPC_SITES as CG_AUTH_RPC_SITES, withRpcUsageSite, type CreateOnChainContextGraphResult } from '@origintrail-official/dkg-chain';
+import { classifyContextGraphRegistrationFailure, CONTEXT_GRAPH_AUTHORITY_RPC_SITES as CG_AUTH_RPC_SITES, publisherListUnsupportedError, withRpcUsageSite, type CreateOnChainContextGraphResult } from '@origintrail-official/dkg-chain';
 import { resolveWorkspaceAgentRecipientKeys } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { buildAuthoritativePublicMetaQuads } from './context-graph-public-meta-proof.js';
 import { replaceContextGraphMetadataFact } from './context-graph-metadata-fact.js';
-import { addExternalAuthorCuratorAsParticipant, isExternalAuthorCurator, isNodeHeldCurator } from './external-author-curator.js';
+import { addExternalAuthorCuratorAsParticipant } from './external-author-curator.js';
+import { assertPcaRegistrationCurator, assertPcaSponsor, chainKeepsPublisherLists, lookupPcaOwner, registrationPublishers } from './context-graph-registration-publishers.js';
+import { nodeHeldDefaultAuthor } from './node-held-author.js';
 import { heldAuthorSigner } from './author-signer.js';
 import { rfc64AuthorDigestSignerV1 } from './rfc64/control-envelope-signer-v1.js';
 import { addRegistrationParticipantAgent, type RegistrationRoster } from './context-graph-registration-roster.js';
@@ -154,10 +156,10 @@ export class ContextGraphMethods extends DKGAgentBase {
       if (normalisedPublishAuthorityAccountId <= 0n) {
         throw new Error('`publishAuthorityAccountId` must be a positive integer.');
       }
-      // PCA is only meaningful on curated-contribution registrations.
-      // Mirror the daemon-route guard so direct agent callers can't
-      // accidentally smuggle a PCA id onto an open-publish CG.
-      if (opts.publishPolicy === 1) {
+      // Before ContextGraphs 10.1.0 a PCA is the publish authority, so only a
+      // curated-contribution registration can name one. From 10.1.0 on (OT-RFC-76)
+      // it only sponsors, so any graph may; only this rare case reads the chain.
+      if (opts.publishPolicy === 1 && !(await chainKeepsPublisherLists(this.chain).catch(() => true))) {
         throw new Error(
           '`publishAuthorityAccountId` is only valid with curated publishPolicy (0).',
         );
@@ -661,7 +663,10 @@ export class ContextGraphMethods extends DKGAgentBase {
     accessPolicy?: number;
     publishPolicy?: number;
     callerAgentAddress?: string;
+    /** A PCA id. From ContextGraphs 10.1.0 on it only sponsors the graph (deposit waiver); before, it is the publish authority. */
     publishAuthorityAccountId?: bigint;
+    /** OT-RFC-76 (ContextGraphs >= 10.1.0): the graph's publisher list; default in context-graph-registration-publishers.ts. */
+    publishers?: string[];
     /**
      * When `true`, refuse curated EOA-mode registration if the
      * calling agent's address differs from the configured chain
@@ -1016,7 +1021,10 @@ export class ContextGraphMethods extends DKGAgentBase {
     // where only the PCA owner / authorized publishers can write.
     // Rejecting that combo client-side blocks a valid registration
     // mode (Codex PR #502 round-7).
-    if (publishAuthorityAccountId !== undefined && publishPolicy === EVM_PUBLISH_OPEN) {
+    // OT-RFC-76: from ContextGraphs 10.1.0 on, a PCA id only sponsors any graph and a curated graph lists its publishers.
+    const publisherLists = await chainKeepsPublisherLists(this.chain);
+    if (opts?.publishers !== undefined && !publisherLists) throw publisherListUnsupportedError();
+    if (publishAuthorityAccountId !== undefined && publishPolicy === EVM_PUBLISH_OPEN && !publisherLists) {
       throw new Error('PCA account id can only be used with curated publish policy.');
     }
     // NOTE: we intentionally defer persisting `requestedPublishAuthorityAccountId`
@@ -1024,7 +1032,7 @@ export class ContextGraphMethods extends DKGAgentBase {
     // wrote it here and the subsequent owner check / on-chain call failed
     // with a bad PCA id, the bad id would stick in local CG metadata and
     // every retry would replay the same failure (Codex review #502-1).
-    const isPcaCurated = publishPolicy === EVM_PUBLISH_CURATED
+    const isPcaCurated = !publisherLists && publishPolicy === EVM_PUBLISH_CURATED
       && publishAuthorityAccountId !== undefined;
 
     // Per SPEC_CG_MEMORY_MODEL on-chain CGs are now edge-owned by
@@ -1082,6 +1090,21 @@ export class ContextGraphMethods extends DKGAgentBase {
       this.unbindSubscriptionOnChainId(id);
     }
 
+    const publishers = publisherLists ? await registrationPublishers({
+      explicit: opts?.publishers,
+      curated: publishPolicy === EVM_PUBLISH_CURATED,
+      strictEoaCuratorMatch: opts?.strictEoaCuratorMatch,
+      callerAgentAddress: opts?.callerAgentAddress,
+      defaultAgentAddress: this.defaultAgentAddress,
+      fallbackAuthorAddress: async () => nodeHeldDefaultAuthor(this.config, this.chain, this.localAgents, this.defaultAgentAddress)
+        ?? await this.publisher.publisherFallbackAuthorAddress(),
+    }) : undefined;
+    if (publisherLists && publishAuthorityAccountId !== undefined) {
+      const signer = await this.getRegistrationTxSignerAddress();
+      await assertPcaSponsor(this.chain, id, publishAuthorityAccountId, signer);
+      await assertPcaRegistrationCurator({ config: this.config, chain: this.chain, localAgents: this.localAgents }, id, ownerAddress, ethers.getAddress(signer!));
+    }
+
     // LU-2: edge-owned CG pattern — no `participantIdentityIds`/
     // `requiredSignatures` derivation. Edge agents that lack an
     // on-chain identity can still register CGs.
@@ -1101,52 +1124,7 @@ export class ContextGraphMethods extends DKGAgentBase {
     let publishAuthority: string | undefined;
     if (publishPolicy === EVM_PUBLISH_CURATED) {
       if (isPcaCurated) {
-        if (typeof this.chain.getPublishingConvictionAccountOwner !== 'function') {
-          throw new Error('PCA curated context graph registration requires chain adapter PCA owner lookup support.');
-        }
-        // Translate KNOWN nonexistent-token reverts on the PCA NFT into
-        // a stable, caller-input-shaped error so the daemon route can
-        // map it cleanly to 404. Anything else (RPC outage, network
-        // glitch, adapter-internal failure) is rethrown with its
-        // original class/message so the daemon's catch surfaces it as a
-        // retriable 500/503 rather than a misleading 404 (Codex review
-        // #502-3 follow-up: don't blanket-translate every adapter
-        // failure as "does not exist").
-        try {
-          publishAuthority = ethers.getAddress(
-            await this.chain.getPublishingConvictionAccountOwner(publishAuthorityAccountId),
-          );
-        } catch (lookupErr: any) {
-          const lookupMsg = String(lookupErr?.message ?? lookupErr ?? '');
-          const errCode = String(lookupErr?.code ?? '');
-          // Patterns we recognise as "this PCA token doesn't exist":
-          //   - OZ ERC721 custom error (modern: `ERC721NonexistentToken`,
-          //     legacy: `ERC721: invalid token ID` / `nonexistent token`).
-          //   - The built-in `MockChainAdapter.getPublishingConvictionAccountOwner`
-          //     throws `Mock: PCA account <id> does not exist` (production
-          //     mock used by SDK callers). Recognized via the broader
-          //     `/PCA account \d+ does not exist/` pattern (Codex PR #502
-          //     round-6: this matcher used to recognize only the test
-          //     double's wording, so the built-in mock path bypassed
-          //     normalization).
-          //   - The agent-test test double's `No mock PCA owner for
-          //     account ...` parity throw.
-          //   - ethers v6 surfaces these as `BAD_DATA` / `CALL_EXCEPTION`
-          //     with the OZ error name in the message.
-          const isNonexistentToken =
-            /ERC721NonexistentToken/.test(lookupMsg)
-            || /invalid token ID/i.test(lookupMsg)
-            || /nonexistent token/i.test(lookupMsg)
-            || /PCA account \d+ does not exist/.test(lookupMsg)
-            || /No mock PCA owner for account/.test(lookupMsg)
-            || (errCode === 'CALL_EXCEPTION' && /ERC721/.test(lookupMsg));
-          if (isNonexistentToken) {
-            throw new Error(
-              `PCA account ${publishAuthorityAccountId} does not exist or cannot be looked up: ${lookupMsg}`,
-            );
-          }
-          throw lookupErr;
-        }
+        publishAuthority = await lookupPcaOwner(this.chain, publishAuthorityAccountId);
       } else {
         publishAuthority = await this.getChainPublishAuthorityAddress(id);
       }
@@ -1174,14 +1152,8 @@ export class ContextGraphMethods extends DKGAgentBase {
 
         const normalizedChainSigner = ethers.getAddress(chainSigner);
         const signerIsOwner = normalizedChainSigner.toLowerCase() === publishAuthority.toLowerCase();
-        // An author key that signs no transaction: of the external signer, or held on the node (nodeHeldAuthor).
-        const nodeHeldCurator = isNodeHeldCurator(this.config, this.chain, this.localAgents, ownerAddress, normalizedChainSigner);
-        const externalAuthorCurator = nodeHeldCurator || await isExternalAuthorCurator(this.config?.authorSigners, this.chain, ownerAddress, normalizedChainSigner);
-        if (ownerAddress.toLowerCase() !== normalizedChainSigner.toLowerCase() && !externalAuthorCurator) {
-          throw new Error(
-            `Context graph "${id}" cannot be PCA-registered: local curator ${ownerAddress} differs from registration chain signer ${normalizedChainSigner}. The local curator must control the wallet that will own the on-chain Context Graph NFT.`,
-          );
-        }
+        const { nodeHeldCurator, externalAuthorCurator } = await assertPcaRegistrationCurator(
+          { config: this.config, chain: this.chain, localAgents: this.localAgents }, id, ownerAddress, normalizedChainSigner);
 
         if (!signerIsOwner) {
           if (typeof this.chain.getConvictionAgentAccountId !== 'function') {
@@ -1324,8 +1296,10 @@ export class ContextGraphMethods extends DKGAgentBase {
         result = await this.registerContextGraphOnChain({
           accessPolicy: resolvedLocalAccessPolicy,
           publishPolicy,
-          ...(publishAuthority ? { publishAuthority } : {}),
-          ...(isPcaCurated ? { publishAuthorityAccountId } : {}),
+          // A graph created with a publisher list has its sender as curator; its PCA id, if any, is the sponsor.
+          ...(publishAuthority && !publishers ? { publishAuthority } : {}),
+          ...(publishAuthorityAccountId !== undefined ? { publishAuthorityAccountId } : {}),
+          ...(publishers ? { publishers } : {}),
           participantAgents,
           nameHash,
         });

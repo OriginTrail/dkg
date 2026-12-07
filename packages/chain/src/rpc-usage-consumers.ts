@@ -137,11 +137,14 @@ const RPC_USAGE_SNAPSHOT_RAW_CONSUMERS = [
   'identityStorage.getIdentityId',
   'identityStorage.keyHasPurpose',
   'contextGraphs.isAuthorizedPublisher',
+  'contextGraphs.isAuthorizedAuthor',
+  'contextGraphs.getPublishers',
   'token.allowance',
   'token.balanceOf',
   'IERC1271.isValidSignature',
   'chronos.getCurrentEpoch',
   'cgStorage.isContextGraphActive',
+  'cgStorage.getContextGraphOwner',
   'cgStorage.kaToContextGraph',
   'cgStorage.getContextGraphKaCount',
   'cgStorage.getContextGraphKaAt',
@@ -249,8 +252,13 @@ const RPC_USAGE_SNAPSHOT_HUB_ASSET_NAMES = [
  * their own labels.
  *
  * v4 adds the marketplace's Hub lookups and views (evm-adapter-marketplace.ts).
+ *
+ * v5 adds the OT-RFC-76 reads: `contextGraphs.isAuthorizedAuthor`, the author
+ * gate the publisher asks before it collects ACKs, and
+ * `contextGraphs.getPublishers` and `cgStorage.getContextGraphOwner`, which
+ * read a graph's publisher list and the wallet that may change it.
  */
-export const RPC_USAGE_SNAPSHOT_CONSUMER_VOCABULARY_VERSION = 4 as const;
+export const RPC_USAGE_SNAPSHOT_CONSUMER_VOCABULARY_VERSION = 5 as const;
 
 /** Complete closed vocabulary that the cumulative diagnostic may serialize. */
 export const RPC_USAGE_SNAPSHOT_CONSUMERS: readonly string[] = Object.freeze(

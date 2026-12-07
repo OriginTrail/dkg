@@ -98,6 +98,7 @@ import {
   respondCatalogPublicationAdmissionError,
   respondPromoteRecoveryError,
   respondAmbiguousAssertionAuthor,
+  respondAuthorNotContextGraphPublisher,
   respondAuthorSelectionError,
   respondPublicationPricingPolicyError,
   respondRetryablePublishAuthorityError,
@@ -1500,6 +1501,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         if (respondAmbiguousAssertionAuthor(res, err)) return;
         // GH#1786 — must precede the message-keyed 400 below, which would otherwise
         // capture any author-selection message containing "Invalid"/"must be".
+        if (respondAuthorNotContextGraphPublisher(res, err)) return;
         if (respondAuthorSelectionError(res, err)) return;
         if (
           err.message?.includes("required") ||
@@ -1612,6 +1614,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         // "is not finalized" as a generic VM_PUBLISH_PRECONDITION.
         if (respondCatalogPublicationAdmissionError(res, e)) return;
         if (respondPublicationPricingPolicyError(res, e)) return;
+        if (respondAuthorNotContextGraphPublisher(res, e)) return;
         if (respondAuthorSelectionError(res, e)) return;
         if (respondIfStoreUnavailable(res, e)) return;
         // GH#2958 — the finalized version is not the next publishable one (the async lane maps
