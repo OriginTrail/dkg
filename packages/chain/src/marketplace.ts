@@ -290,6 +290,13 @@ export interface OperatorFee {
   fee: bigint;
   /** `ParametersStorage.maxOperatorFee`. */
   max: bigint;
+  /**
+   * Once the first claim for the node and epoch took the fee (`ConvictionStakingStorage.isOperatorFeeClaimedForEpoch`),
+   * the split it made, which the chain keeps from then on whatever the largest fee becomes: `nodeReward`, the node's
+   * whole reward it split, publishing's share included, and `net`, what it left of it for the delegators
+   * (`getNetNodeEpochRewards`). Absent until then.
+   */
+  claimed?: { nodeReward: bigint; net: bigint };
 }
 
 /** The current epoch's times at the latest block, from `Chronos`. */
@@ -401,7 +408,8 @@ export interface MarketplaceChain {
   queryInferenceGross(epoch: number, identityId: bigint): Promise<bigint>;
   /**
    * A node's operator fee for `epoch`: the fee in force at the epoch's last second, and the
-   * `ParametersStorage.maxOperatorFee` a claim divides it by, as it takes the fee from the node's reward (`StakingV10`).
+   * `ParametersStorage.maxOperatorFee` a claim divides it by, as it takes the fee from the node's reward (`StakingV10`);
+   * once a claim took it, the split that claim made.
    */
   getOperatorFee(identityId: bigint, epoch: number): Promise<OperatorFee>;
   // QueryInferenceStorage.

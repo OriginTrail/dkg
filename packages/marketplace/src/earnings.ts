@@ -27,13 +27,15 @@
  *     TRAC the offers' extensions paid.
  * Each ended epoch the ledger knows, newest first, gives its pool, what this
  * node landed, its share, the reward the chain pays for it (none without a
- * proof score), the operator fee and the landing gas. What the chain says of
- * those before the last ended epoch never changes, so it is kept once read,
- * but for the largest operator fee: a claim divides the epoch's fee by the
- * largest fee when it is made, so each epoch's operator fee is taken over the
- * largest fee the chain has now, read with this epoch's. What the ledger
- * landed of each, and its gas, is read each time: a batch can resolve on the
- * node long after its epoch ended.
+ * proof score), the operator fee and the landing gas. The first claim for the
+ * node and epoch takes the fee over the largest fee it finds, and the chain
+ * keeps the split it made: a claimed epoch's operator fee is this pool's part
+ * of that split, and an unclaimed one's is taken over the largest fee the
+ * chain has now, as a claim would take it. What the chain says of the epochs
+ * before the last ended one never changes, so it is kept once read, but for
+ * the fee, read again until a claim has taken it. What the ledger landed of
+ * each, and its gas, is read each time: a batch can resolve on the node long
+ * after its epoch ended.
  */
 import type { MarketplaceChainAdapter, NodeEpoch, OperatorFee } from '@origintrail-official/dkg-chain';
 import type { BatchRecord } from './ledger.js';
@@ -171,13 +173,24 @@ function shareOf(node: NodeEpoch, totals: { totalServed: bigint; totalWeighted: 
 type ChainEpoch = Awaited<ReturnType<typeof chainEpoch>>;
 
 /**
- * What the chain says of the ended epochs that can no longer change, kept once read, by seller. The largest operator
- * fee kept with each is not used: it can change, and a claim takes the one it finds.
+ * What the chain says of the ended epochs that can no longer change, kept once read, by seller. Their fee is read again
+ * until a claim has taken it: until then the largest fee can change, and a claim takes the one it finds.
  */
 const settledEpochs = new WeakMap<Seller, Map<number, ChainEpoch>>();
 
-/** One ended epoch, as the chain pays it and as the ledger landed it now; `max`, the largest operator fee now. */
-function endedEpoch(seller: Seller, epoch: number, { pool, gross, proved, fee }: ChainEpoch, max: bigint): EarningsEpoch {
+/**
+ * An ended epoch's operator part of `reward`. Once a claim took the fee, the chain keeps the split it made of the node's
+ * whole reward, publishing's share included: this pool's part of it, `reward × (nodeReward − net) / nodeReward`,
+ * floored. Until then, the fee over the largest fee `fee` was read with, now.
+ */
+function endedOperatorPart(reward: bigint, fee: OperatorFee): bigint {
+  const split = fee.claimed;
+  if (!split) return operatorPart(reward, fee);
+  return split.nodeReward > 0n ? (reward * (split.nodeReward - split.net)) / split.nodeReward : 0n;
+}
+
+/** One ended epoch, as the chain pays it and as the ledger landed it now, its fee read now or claimed. */
+function endedEpoch(seller: Seller, epoch: number, { pool, gross, proved, fee }: ChainEpoch): EarningsEpoch {
   const { summary, batches } = seller.ledger.epochReport(epoch);
   const reward = proved ? gross : 0n;
   return {
@@ -186,7 +199,7 @@ function endedEpoch(seller: Seller, epoch: number, { pool, gross, proved, fee }:
     ...amount('landed', BigInt(summary.landedValue)),
     shareBps: bpsOf(gross, pool),
     ...amount('reward', reward),
-    ...amount('operatorFee', operatorPart(reward, { fee: fee.fee, max })),
+    ...amount('operatorFee', endedOperatorPart(reward, fee)),
     ...amount('gas', landingGas(batches).gas, 'Ether'),
     proved,
   };
@@ -211,10 +224,13 @@ export async function earningsView(seller: Seller): Promise<Earnings> {
   const ended: EarningsEpoch[] = [];
   for (const e of seller.ledger.epochs().filter((x) => x < epoch).slice(-EARNINGS_ENDED_EPOCHS).reverse()) {
     // A batch of the last ended epoch can still land on chain: what the chain says of that epoch is read each time.
-    const onChain = settled.get(e) ?? await chainEpoch(chain, identityId, e);
+    const kept = settled.get(e);
+    // A claim can take a kept epoch's fee at any time, and fixes its split: until one has, the fee is read again.
+    const onChain = !kept ? await chainEpoch(chain, identityId, e)
+      : kept.fee.claimed || identityId === 0n ? kept : { ...kept, fee: await chain.getOperatorFee(identityId, e) };
     if (e < epoch - 1) settled.set(e, onChain);
     // The ledger's side is read each time: a batch can resolve on the node long after its epoch ended.
-    ended.push(endedEpoch(seller, e, onChain, live.fee.max));
+    ended.push(endedEpoch(seller, e, onChain));
   }
 
   return {

@@ -2,8 +2,9 @@
 /**
  * A node's operator fee for an epoch (`getOperatorFee`), as a claim takes it
  * from the node's reward: the fee in force at the epoch's last second, and the
- * `ParametersStorage.maxOperatorFee` the claim divides it by. On the shared
- * Hardhat node against the same reads made directly, and on the mock.
+ * `ParametersStorage.maxOperatorFee` the claim divides it by; once a claim took
+ * it, the split it made, as the chain keeps it. On the shared Hardhat node
+ * against the same reads made directly, and on the mock.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { Contract, Wallet, ethers } from 'ethers';
@@ -11,11 +12,11 @@ import { loadAbi } from '../src/evm-adapter-abi.js';
 import { MockChainAdapter } from '../src/mock-adapter.js';
 import { HARDHAT_KEYS, createEVMAdapter, createProvider, getSharedContext, revertSnapshot, takeSnapshot } from './evm-test-context.js';
 
-/** A contract the Hub names, read only or as the wallet of `key`. */
-async function contract(name: string, key?: string): Promise<Contract> {
+/** A contract the Hub names, with the ABI `abi`, read only or as the wallet of `key`. */
+async function contract(name: string, key?: string, abi = name): Promise<Contract> {
   const provider = createProvider();
   const hub = new Contract(getSharedContext().hubAddress, loadAbi('Hub'), provider);
-  return new Contract(await hub.getContractAddress(name), loadAbi(name), key ? new Wallet(key, provider) : provider);
+  return new Contract(await hub.getContractAddress(name), loadAbi(abi), key ? new Wallet(key, provider) : provider);
 }
 
 describe("a node's operator fee for an epoch, on Hardhat", () => {
@@ -57,6 +58,42 @@ describe("a node's operator fee for an epoch, on Hardhat", () => {
     expect(await node.getOperatorFee(id, epoch)).toEqual({ fee: 2_500n, max: 3_000n });
     await (await parameters.setMaxOperatorFee(0)).wait();
     expect(await node.getOperatorFee(id, epoch)).toEqual({ fee: 2_500n, max: 0n });
+  });
+
+  it("gives, once a claim took the fee, the split it made of the node's whole reward, as the chain keeps it", async () => {
+    const profile = await contract('Profile', HARDHAT_KEYS.EXTRA2);
+    await (await profile.createProfile(new Wallet(HARDHAT_KEYS.EXTRA3).address, [], 'operator-fee-node', ethers.hexlify(ethers.randomBytes(32)), 2_500)).wait();
+    const node = createEVMAdapter(HARDHAT_KEYS.EXTRA2);
+    const [id, { epoch }] = await Promise.all([node.getIdentityId(), node.getEpochTimes()]);
+    // A score for the node in the epoch and publishing tokens in its pool, written as the Hub owner, standing in for the
+    // contracts that write them.
+    const samples = await contract('RandomSamplingStorage', HARDHAT_KEYS.DEPLOYER);
+    await (await samples.addToNodeEpochScore(epoch, id, 10n ** 18n)).wait();
+    await (await samples.addToAllNodesEpochScore(epoch, 4n * 10n ** 18n)).wait();
+    const epochs = await contract('EpochStorageV8', HARDHAT_KEYS.DEPLOYER, 'EpochStorage');
+    await (await epochs.addTokensToEpochRange(1, epoch, epoch, 1_000n * 10n ** 18n)).wait();
+
+    // Not claimed: no split. The node's whole reward, from the chain's own reads, is what its estimate splits.
+    expect((await node.getOperatorFee(id, epoch)).claimed).toBeUndefined();
+    const [pool, score, all, gross]: bigint[] = await Promise.all([
+      epochs.getEpochPool(1, epoch),
+      samples.getNodeEpochScore(epoch, id),
+      samples.getAllNodesEpochScore(epoch),
+      contract('QueryInferenceSettlement').then((qs) => qs.queryInferenceGross(epoch, id)),
+    ]);
+    const nodeReward = (pool * score) / all + gross;
+    expect(pool).toBeGreaterThan(0n);
+    const kpi = await contract('StakingKPI');
+    expect(await kpi.getNetNodeRewards(id, epoch)).toBe(nodeReward - (nodeReward * 2_500n) / 10_000n);
+
+    // The first claim, made while the largest fee was 5,000, took half and kept the rest for the delegators.
+    const net = nodeReward - (nodeReward * 2_500n) / 5_000n;
+    const stakes = await contract('ConvictionStakingStorage', HARDHAT_KEYS.DEPLOYER);
+    await (await stakes.setIsOperatorFeeClaimedForEpoch(id, epoch, true)).wait();
+    await (await stakes.setNetNodeEpochRewards(id, epoch, net)).wait();
+    expect(await node.getOperatorFee(id, epoch)).toEqual({ fee: 2_500n, max: 10_000n, claimed: { nodeReward, net } });
+    // The chain's own view of the split follows the claim now, not the largest fee.
+    expect(await kpi.getNetNodeRewards(id, epoch)).toBe(net);
   });
 });
 

@@ -9,7 +9,9 @@
  *   - the landing gas as the batch's receipt gives it: gas used at its gas
  *     price;
  *   - once the epoch ends, the same for it, with the fee in force at its last
- *     second, while the next epoch takes a fee set since.
+ *     second, while the next epoch takes a fee set since;
+ *   - its operator fee over the largest fee the chain has now until a claim
+ *     takes it, and from then on its part of the split the claim made.
  * One snapshot for the file, reverted at its end.
  */
 import { EventEmitter } from 'node:events';
@@ -197,5 +199,32 @@ describe("the seller's earnings on Hardhat", () => {
       gas: String(gas), gasEther: trac(gas),
       proved: true,
     }]);
+
+    // The largest fee drops to 5,000: the ended epoch's fee, not claimed, follows it, as a claim would take it now.
+    const parameters = await asHubOwner('ParametersStorage', ['function setMaxOperatorFee(uint16 maxOperatorFee)']);
+    await (await parameters.setMaxOperatorFee(5_000)).wait();
+    const atHalf = (gross * 2_000n) / 5_000n;
+    expect((await earningsOf(seller)).ended).toMatchObject([{ epoch, operatorFee: String(atHalf) }]);
+    // A claim takes it at that, and the chain keeps the split it made: the node's whole reward, and what StakingKPI says
+    // the delegators keep of it, written as the Hub owner, standing in for StakingV10's first claim.
+    const kpi = await asHubOwner('StakingKPI', ['function getNetNodeRewards(uint72 identityId, uint256 epoch) view returns (uint256)']);
+    const net: bigint = await kpi.getNetNodeRewards(id, epoch);
+    const stakes = await asHubOwner('ConvictionStakingStorage', [
+      'function setIsOperatorFeeClaimedForEpoch(uint72 identityId, uint256 epoch, bool isClaimed)',
+      'function setNetNodeEpochRewards(uint72 identityId, uint256 epoch, uint256 amount)',
+    ]);
+    await (await stakes.setIsOperatorFeeClaimedForEpoch(id, epoch, true)).wait();
+    await (await stakes.setNetNodeEpochRewards(id, epoch, net)).wait();
+    const epochs = await asHubOwner('EpochStorageV8', ['function getEpochPool(uint256 shardId, uint256 epoch) view returns (uint96)']);
+    const samples = await asHubOwner('RandomSamplingStorage', [
+      'function getNodeEpochScore(uint256 epoch, uint72 identityId) view returns (uint256)',
+      'function getAllNodesEpochScore(uint256 epoch) view returns (uint256)',
+    ]);
+    const nodeReward = ((await epochs.getEpochPool(1, epoch)) * (await samples.getNodeEpochScore(epoch, id))) / (await samples.getAllNodesEpochScore(epoch)) + gross;
+    // The largest fee goes back to 10,000: the claimed epoch keeps this pool's part of the claim's split.
+    await (await parameters.setMaxOperatorFee(10_000)).wait();
+    const claimed = (gross * (nodeReward - net)) / nodeReward;
+    expect(claimed).not.toBe((gross * 2_000n) / BPS);
+    expect((await earningsOf(seller)).ended).toMatchObject([{ epoch, operatorFee: String(claimed), operatorFeeTrac: trac(claimed) }]);
   });
 });

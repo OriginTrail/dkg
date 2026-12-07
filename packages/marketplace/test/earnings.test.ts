@@ -8,8 +8,9 @@
  * nothing paid without a proof score, what the chain says of those that can
  * no longer change read once and what the ledger landed of them each time,
  * the share as the chain blends it, the operator's part at the fee over the
- * largest fee, the landing gas of batches without
- * a gas price counted apart, and a node without an identity.
+ * largest fee, and once a claim took an epoch's fee the split it made, the
+ * landing gas of batches without a gas price counted apart, and a node
+ * without an identity.
  */
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -26,7 +27,7 @@ import {
   type MarketplaceDomain,
   type ServiceRequest,
 } from '@origintrail-official/dkg-chain';
-import { EARNINGS_ENDED_EPOCHS, Seller, earningsView, landNowView, requestToWire, serviceIdOf, type Connector } from '../src/index.js';
+import { EARNINGS_ENDED_EPOCHS, Seller, earningsView, landNowView, requestToWire, serviceIdOf, type Connector, type Earnings } from '../src/index.js';
 
 const SELLER = new ethers.Wallet(`0x${'22'.repeat(32)}`);
 const SESSION = new ethers.Wallet(`0x${'33'.repeat(32)}`);
@@ -257,6 +258,44 @@ describe("the seller's earnings", () => {
     const again = (await earningsView(seller)).ended.find((row) => row.epoch === kept)!;
     expect(again).toEqual({ ...first, operatorFee: String(reward / 5n), operatorFeeTrac: trac(reward / 5n) });
     expect(reads.mock.calls.map(([e]) => e)).not.toContain(kept);
+  });
+
+  it("keeps the split a claim made of an ended epoch's reward whatever the largest fee becomes, reading a kept epoch's fee until one has", async () => {
+    const seller = await started();
+    for (let i = 0; i < 3; i++) {
+      await serve(seller, 1);
+      await land(seller);
+      await nextEpoch(seller);
+    }
+    const { epoch } = await chain.getEpochTimes();
+    const [last, claimed, later] = [epoch - 1, epoch - 2, epoch - 3];
+    const fees = (earnings: Earnings) => new Map(earnings.ended.map((row) => [row.epoch, BigInt(row.operatorFee)]));
+    // Kept at a fee of 1,000 over 10,000, nothing claimed: a tenth of each reward.
+    const first = await earningsView(seller);
+    const rewards = new Map(first.ended.map((row) => [row.epoch, BigInt(row.reward)]));
+    const r = (e: number) => rewards.get(e)!;
+    for (const e of [last, claimed, later]) expect(r(e) > 0n && r(e) % 20n === 0n).toBe(true);
+    expect(fees(first)).toEqual(new Map([[last, r(last) / 10n], [claimed, r(claimed) / 10n], [later, r(later) / 10n]]));
+
+    // A claim took a kept epoch's fee while the largest fee was 4,000: a quarter of the node's whole reward, four times
+    // this pool's with publishing's share. The largest fee is 5,000 now.
+    const splits = new Map<number, { nodeReward: bigint; net: bigint }>();
+    const quarter = (nodeReward: bigint) => ({ nodeReward, net: nodeReward - nodeReward / 4n });
+    splits.set(claimed, quarter(4n * r(claimed)));
+    const read = chain.getOperatorFee.bind(chain);
+    const feeReads = vi.spyOn(chain, 'getOperatorFee').mockImplementation(async (identityId, e) => {
+      const fee = { ...(await read(identityId, e)), max: 5_000n };
+      const split = splits.get(e);
+      return split ? { ...fee, claimed: split } : fee;
+    });
+    // The claimed epoch shows its part of what the claim took, a quarter of its reward; the others a fifth, as a claim takes now.
+    expect(fees(await earningsView(seller))).toEqual(new Map([[last, r(last) / 5n], [claimed, r(claimed) / 4n], [later, r(later) / 5n]]));
+
+    // A claim of the other kept epoch shows on the next read, and the claimed epoch's fee is not read again.
+    splits.set(later, quarter(r(later)));
+    feeReads.mockClear();
+    expect(fees(await earningsView(seller))).toEqual(new Map([[last, r(last) / 5n], [claimed, r(claimed) / 4n], [later, r(later) / 4n]]));
+    expect(feeReads.mock.calls.map(([, e]) => e)).not.toContain(claimed);
   });
 
   it("reads what the ledger landed of an ended epoch each time: a batch the node resolves two epochs later shows in that epoch's row", async () => {
