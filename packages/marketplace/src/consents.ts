@@ -6,6 +6,10 @@
  * per account, so the account read can say what became of each:
  *   - **waiting** while the account's grant nonce is still the consent's and
  *     its expiry is ahead, for the owner to send it;
+ *   - **checking** once the account's grant nonce moved past it, while the
+ *     chain does not tell with which terms: the read of the grants failed, or
+ *     took longer than the account read waits, or a grant at its nonce is in
+ *     place that no `BuyerAdded` the node read names;
  *   - **added** once a grant to the buyer wallet consumed the consent's nonce
  *     with the consent's terms, and still once a later grant took its place;
  *   - **stale** once the account's grant nonce moved past it without that, or
@@ -14,10 +18,8 @@
  *     the same nonce, landed in its place, is one way. When the chain's time
  *     cannot be read, a consent not sent is read by its nonce alone.
  * Which consent a grant was added with, the digest its `BuyerAdded` carries
- * tells, not its limits now, which its owner may have changed since. When the
- * chain cannot tell within the account read's wait, the grant in place decides
- * by its nonce alone; a consent whose nonce only a grant no longer in place
- * consumed then reads stale.
+ * tells, not its limits now, which its owner may have changed since, nor its
+ * nonce: two consents can be signed at one nonce, and the owner sends one.
  * A consent is the signed terms of a grant, for its owner to send; it holds no
  * key. The file is replaced whole, with mode 0600, as the buyer's files are.
  */
@@ -43,7 +45,7 @@ export interface ConsentSigned {
   maxCostPerEpoch: string;
   maxCostPerEpochTrac: string;
   expiresAt: number;
-  state: 'waiting' | 'added' | 'stale';
+  state: 'waiting' | 'checking' | 'added' | 'stale';
   consent: Consent;
 }
 
@@ -75,18 +77,19 @@ export function keepConsent(dir: string, consent: Consent, at: number): Promise<
 }
 
 /**
- * The digest of the terms the grant that consumed the consent's nonce was added with; `null` when the chain does not
- * tell within `waitMs`, or at all. A read still going on keeps what it reads, for a later view.
+ * The digest of the terms the grant to the buyer wallet that consumed the consent's nonce was added with: `null` when
+ * the chain says no such grant consumed it, and `undefined` when it does not tell within `waitMs`, or the read fails.
+ * A read still going on keeps what it reads, for a later view.
  */
-async function addedWith(chain: MarketplaceChainAdapter, consent: Consent, waitMs: number): Promise<string | null> {
+async function addedWith(chain: MarketplaceChainAdapter, consent: Consent, waitMs: number): Promise<string | null | undefined> {
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const waited = new Promise<null>((resolve) => {
-    timer = setTimeout(() => resolve(null), waitMs);
+  const waited = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => resolve(undefined), waitMs);
     (timer as { unref?: () => void }).unref?.();
   });
   try {
     const read = chain.grantDigest(BigInt(consent.terms.accountId), consent.terms.buyer, BigInt(consent.terms.nonce));
-    return await Promise.race([read.catch(() => null), waited]);
+    return await Promise.race([read.catch(() => undefined), waited]);
   } finally {
     clearTimeout(timer);
   }
@@ -103,14 +106,14 @@ export async function consentsView(chain: MarketplaceChainAdapter, dir: string, 
     const [grant, next] = await Promise.all([chain.getGrant(accountId, consent.terms.buyer), chain.grantNonce(accountId)]);
     const expired = now !== undefined && consent.terms.expiresAt <= now;
     let state: ConsentSigned['state'] = next === nonce && !expired ? 'waiting' : 'stale';
-    if (grant?.nonce === nonce) {
+    if (grant?.nonce === nonce || next > nonce) {
+      // Its nonce is spent. The grant that spent it, if it was the buyer wallet's, tells with which terms, whether it is
+      // in place or a later one is: the consent's, or another consent's signed at that nonce. Until the chain tells,
+      // checking; and so while the grant in place is at its nonce, which a grant to the buyer wallet spent.
       const digest = await addedWith(chain, consent, waitMs);
-      state = digest === null || digest.toLowerCase() === consent.digest.toLowerCase() ? 'added' : 'stale';
-    } else if (next > nonce) {
-      // Its nonce is spent, and the grant in place, if any, is a later one: the grant that spent it, if it was the
-      // buyer wallet's, tells still. Not told, nothing in place says it landed.
-      const digest = await addedWith(chain, consent, waitMs);
-      if (digest !== null && digest.toLowerCase() === consent.digest.toLowerCase()) state = 'added';
+      if (digest !== undefined && digest !== null && digest.toLowerCase() === consent.digest.toLowerCase()) state = 'added';
+      else if (digest === undefined || (digest === null && grant?.nonce === nonce)) state = 'checking';
+      else state = 'stale';
     }
     return {
       accountId: consent.terms.accountId,

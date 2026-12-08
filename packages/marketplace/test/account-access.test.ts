@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
  * Access to Conviction Accounts against MockChainAdapter: the consents the
- * buyer wallet signs, kept and read as waiting, added or stale, two signed at
- * one nonce told apart by the terms the grant was added with, and one added
- * still added once a later grant took its place; the account
+ * buyer wallet signs, kept and read as waiting, checking, added or stale, two
+ * signed at one nonce told apart by the terms the grant was added with, and
+ * read as checking, neither added, while the chain cannot tell which; one
+ * added still added once a later grant took its place; the account
  * read, over every wallet of the node, with what each grant used this epoch;
  * the accounts a wallet owns, as the node reads them on chain; and what an
  * owner's wallet sends to add the buyer wallet, which encodes as the contract
@@ -141,8 +142,13 @@ describe('the consents the buyer wallet signs', () => {
     await chain.addBuyer({ accountId, buyer: SIGNER.address, maxCostPerEpoch: 9n * TRAC, expiresAt: fifty.expiresAt, nonce: 1n }, '0x', '0x');
     expect(await chain.getGrant(accountId, SIGNER.address)).toMatchObject({ nonce: 1n });
     expect(await consentsView(chain, dir)).toMatchObject([{ state: 'added', consent: sent }]);
-    // Unless the chain cannot tell which grant spent its nonce: then nothing in place says it landed.
-    vi.spyOn(chain, 'grantDigest').mockResolvedValueOnce(null);
+    // While the chain cannot tell which grant spent its nonce, checking; once it says no grant to the buyer wallet did, stale.
+    const read = vi.spyOn(chain, 'grantDigest');
+    read.mockReturnValueOnce(new Promise(() => undefined));
+    expect((await consentsView(chain, dir, 20))[0]?.state).toBe('checking');
+    read.mockRejectedValueOnce(new Error('the logs cannot be read'));
+    expect((await consentsView(chain, dir))[0]?.state).toBe('checking');
+    read.mockResolvedValueOnce(null);
     expect((await consentsView(chain, dir))[0]?.state).toBe('stale');
 
     // On another account, the grant that spent the kept consent's nonce took other terms, and a later one its place.
@@ -154,24 +160,34 @@ describe('the consents the buyer wallet signs', () => {
     expect((await consentsView(chain, dir)).find((c) => c.accountId === String(other))).toMatchObject({ state: 'stale', consent: unsent });
   });
 
-  it('say added by the nonce alone when the chain cannot tell which landed, in time or at all', async () => {
+  it('say checking, not added by the nonce alone, while the chain cannot tell which of two signed at one nonce landed', async () => {
     const { accountId } = await mock.createPublishingConvictionAccount(120_000n * TRAC);
     await chain.setServiceSpending(accountId, true);
     const fifty = await limitsIn(30, 50n);
     await buyerConsent(buyer, accountId, fifty);
     await buyerConsent(buyer, accountId, await limitsIn(30, 5n));
+    // The owner sends the 50; the consent kept is the 5, at the same nonce.
     await chain.addBuyer({ accountId, buyer: SIGNER.address, ...fifty, nonce: 0n }, '0x', '0x');
     const read = vi.spyOn(chain, 'grantDigest');
-    read.mockRejectedValueOnce(new Error('the logs cannot be read'));
-    expect((await consentsView(chain, dir))[0]?.state).toBe('added');
-    read.mockResolvedValueOnce(null);
-    expect((await consentsView(chain, dir))[0]?.state).toBe('added');
-    // A read that takes longer than the wait: answered without it.
+    // A read that takes longer than the wait, one that fails, and one whose logs name no grant at the nonce of the
+    // grant in place, which a grant to the buyer wallet spent: none tells with which terms.
     read.mockReturnValueOnce(new Promise(() => undefined));
-    expect((await consentsView(chain, dir, 20))[0]?.state).toBe('added');
-    // Read in time, it tells.
+    expect((await consentsView(chain, dir, 20))[0]?.state).toBe('checking');
+    read.mockRejectedValueOnce(new Error('the logs cannot be read'));
+    expect((await consentsView(chain, dir))[0]?.state).toBe('checking');
+    read.mockResolvedValueOnce(null);
+    expect((await consentsView(chain, dir))[0]?.state).toBe('checking');
+    // Read in time, it tells: the 5 never landed.
     expect((await consentsView(chain, dir))[0]?.state).toBe('stale');
     expect(read).toHaveBeenLastCalledWith(accountId, SIGNER.address, 0n);
+
+    // Signed again, at the next nonce, and this one sent: checking while the chain cannot tell, then added.
+    const sent = await buyerConsent(buyer, accountId, await limitsIn(30, 5n));
+    expect(sent.terms.nonce).toBe('1');
+    await chain.addBuyer({ accountId, buyer: SIGNER.address, maxCostPerEpoch: 5n * TRAC, expiresAt: sent.terms.expiresAt, nonce: 1n }, '0x', '0x');
+    read.mockReturnValueOnce(new Promise(() => undefined));
+    expect((await consentsView(chain, dir, 20))[0]?.state).toBe('checking');
+    expect(await consentsView(chain, dir)).toMatchObject([{ state: 'added', consent: sent }]);
   });
 
   it('are kept whole when two are signed at once', async () => {
