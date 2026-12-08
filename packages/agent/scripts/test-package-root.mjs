@@ -26,6 +26,18 @@ const chainAuthorityReadBudgets = await import(
   '@origintrail-official/dkg-agent/chain-authority-read-budgets'
 );
 const inventoryRollback = await import('@origintrail-official/dkg-agent/rfc64/inventory-v1/rollback');
+const inventoryOpener = await import('@origintrail-official/dkg-agent/dist/rfc64/inventory-v1/open.js');
+for (const name of [
+  'acquireInventoryLease', 'releaseInventoryLease', 'readIdentity', 'schemaMatches',
+  'isBusySqliteError', 'readValidSqliteHeaderIdentity', 'prepareSecureDirectory',
+  'assertOwnedUnitOwners', 'rejectOwnedFileSymlinks', 'rejectOrphanedSqliteSidecars',
+  'assertOwnedRegularFile', 'fsyncRegularFile', 'pathEntryExists', 'recoveryMarkerPath',
+  'fsyncDirectory', 'assertTargetJournalModeCoherence',
+]) {
+  if (typeof inventoryOpener[name] !== 'function') {
+    throw new Error(`published inventory opener lost compatibility export ${name}`);
+  }
+}
 const registeredAuthorityContract = await import(
   '@origintrail-official/dkg-agent/dist/registered-context-graph-authority.js'
 );
@@ -343,6 +355,9 @@ const blockedRfc64Modules = [
   'inventory-persistence-failure.js',
   'inventory-v1/open-error.js',
   'inventory-v1/sqlite-header.js',
+  'inventory-v1/database-identity.js',
+  'inventory-v1/lease.js',
+  'inventory-v1/owned-files.js',
   'inventory-v1/swm-author-inventory-auth-v1.js',
   'inventory-v1/swm-author-inventory-commit-plan.js',
   'inventory-v1/swm-author-inventory-contracts.js',

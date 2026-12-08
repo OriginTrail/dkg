@@ -9,27 +9,12 @@ import {
 
 import { loadOwnedSqliteModuleV1 } from '../../sqlite/module-loader-v1.js';
 import { resolveRfc64InventoryDatabasePathV1 } from '../persistence-layout-v1.js';
-import {
-  acquireInventoryLease,
-  assertOwnedRegularFile,
-  assertOwnedUnitOwners,
-  assertTargetJournalModeCoherence,
-  fsyncDirectory,
-  fsyncRegularFile,
-  isBusySqliteError,
-  pathEntryExists,
-  prepareSecureDirectory,
-  readIdentity,
-  readValidSqliteHeaderIdentity,
-  recoveryMarkerPath,
-  rejectOrphanedSqliteSidecars,
-  rejectOwnedFileSymlinks,
-  releaseInventoryLease,
-  schemaMatches,
-  type DatabaseSyncV1,
-  type InventoryV1Lease,
-  type SqliteModuleV1,
-} from './open.js';
+import { acquireInventoryLease, releaseInventoryLease, type InventoryV1Lease } from './lease.js';
+import { readIdentity, schemaMatches, isBusySqliteError, type DatabaseSyncV1, type SqliteModuleV1 } from './database-identity.js';
+import { readValidSqliteHeaderIdentity } from './sqlite-header.js';
+import { assertOwnedRegularFile, assertOwnedUnitOwners, assertTargetJournalModeCoherence, fsyncDirectory,
+  fsyncRegularFile, pathEntryExists, prepareSecureDirectory, recoveryMarkerPath,
+  rejectOrphanedSqliteSidecars, rejectOwnedFileSymlinks } from './owned-files.js';
 import { InventoryV1OpenError } from './open-error.js';
 import { INVENTORY_V1_OBJECTS_BY_USER_VERSION, listInventoryV1PreMigrationCopies } from './pre-migration-copy.js';
 import { INVENTORY_SCHEMA_DOWNGRADES_V1, type InventorySchemaMigrationV1 } from './schema-migrations.js';
