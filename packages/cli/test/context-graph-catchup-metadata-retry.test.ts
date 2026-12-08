@@ -17,6 +17,18 @@ import {
 } from './_helpers/readiness-member-edge.js';
 
 type Member = ReturnType<typeof memberEdge>;
+type AdmissionAuthority = Parameters<typeof startContextGraphCatchupJob>[0]['admissionAuthority'];
+
+/** Admission of a public graph registered on chain, as the chain proves it. */
+const REGISTERED_PUBLIC = Object.freeze({
+  outcome: 'allowed',
+  source: 'registered-chain',
+  reason: 'chain-public',
+  onChainId: 7n,
+  metadataBootstrap: 'eligible',
+  grantScope: 'public',
+  registration: 'registered',
+} as const);
 
 describe('a catch-up job whose first metadata pull found no declaration', () => {
   const previousRunner = daemonState.catchupRunner;
@@ -53,7 +65,11 @@ describe('a catch-up job whose first metadata pull found no declaration', () => 
     daemonState.catchupRunner = runner;
   }
 
-  function startJob(member: Member, contextGraphId: string = CG) {
+  function startJob(
+    member: Member,
+    contextGraphId: string = CG,
+    admissionAuthority: AdmissionAuthority = PUBLIC_UNREGISTERED as AdmissionAuthority,
+  ) {
     const catchupTracker = { jobs: new Map<string, any>(), latestByContextGraph: new Map<string, string>() };
     return startContextGraphCatchupJob({
       agent: member.agent,
@@ -62,12 +78,12 @@ describe('a catch-up job whose first metadata pull found no declaration', () => 
       contextGraphId,
       includeSharedMemory: true,
       callerAgentAddress: undefined,
-      admissionAuthority: PUBLIC_UNREGISTERED,
+      admissionAuthority,
     });
   }
 
-  async function runJob(member: Member, contextGraphId: string = CG) {
-    const { job, settled } = startJob(member, contextGraphId);
+  async function runJob(member: Member, contextGraphId: string = CG, admissionAuthority?: AdmissionAuthority) {
+    const { job, settled } = startJob(member, contextGraphId, admissionAuthority);
     await settled;
     return job;
   }
@@ -197,6 +213,46 @@ describe('a catch-up job whose first metadata pull found no declaration', () => 
 
     expect(pulls).toBe(1);
     expect(job.status).toBe('done');
+  });
+
+  it('settles the job as usual when the second pull fails', async () => {
+    const member = memberEdge();
+    (member.agent as any).subscribeToContextGraph(CG);
+    const steps: string[] = [];
+    (member.agent as any).bootstrapRfc64CatalogContextGraphMetadataFromPeersV1 = async (contextGraphId: string) => {
+      if (!steps.includes(`run ${contextGraphId}`)) {
+        steps.push(`pull ${contextGraphId}: not-found`);
+        return 'not-found';
+      }
+      steps.push(`pull ${contextGraphId}: failed`);
+      throw new Error('stream reset');
+    };
+    stubRunner(cleanEmptyRound, steps);
+
+    const job = await runJob(member);
+
+    expect(steps).toEqual([`pull ${CG}: not-found`, `run ${CG}`, `pull ${CG}: failed`]);
+    expect(job.status).toBe('done');
+    expect(job.error).toBeUndefined();
+  });
+
+  it('gives the second pull the chain proof of a registered public graph too', async () => {
+    const member = memberEdge();
+    (member.agent as any).subscribeToContextGraph(CG);
+    const pulls: unknown[][] = [];
+    const answers = ['not-found', 'chain-attested'];
+    (member.agent as any).bootstrapRfc64CatalogContextGraphMetadataFromPeersV1 = async (...args: unknown[]) => {
+      pulls.push(args);
+      return answers[pulls.length - 1];
+    };
+    stubRunner(cleanEmptyRound, []);
+
+    await runJob(member, CG, REGISTERED_PUBLIC as AdmissionAuthority);
+
+    expect(pulls).toEqual([
+      [CG, undefined, { contextGraphId: CG, onChainId: '7' }],
+      [CG, undefined, { contextGraphId: CG, onChainId: '7' }],
+    ]);
   });
 
   it('leaves the second pull to the next job when local backpressure deferred this one', async () => {
