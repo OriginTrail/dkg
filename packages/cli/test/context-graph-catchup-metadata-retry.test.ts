@@ -53,9 +53,9 @@ describe('a catch-up job whose first metadata pull found no declaration', () => 
     daemonState.catchupRunner = runner;
   }
 
-  async function runJob(member: Member, contextGraphId: string = CG) {
+  function startJob(member: Member, contextGraphId: string = CG) {
     const catchupTracker = { jobs: new Map<string, any>(), latestByContextGraph: new Map<string, string>() };
-    const { job, settled } = startContextGraphCatchupJob({
+    return startContextGraphCatchupJob({
       agent: member.agent,
       store: member.store,
       catchupTracker,
@@ -64,11 +64,23 @@ describe('a catch-up job whose first metadata pull found no declaration', () => 
       callerAgentAddress: undefined,
       admissionAuthority: PUBLIC_UNREGISTERED,
     });
+  }
+
+  async function runJob(member: Member, contextGraphId: string = CG) {
+    const { job, settled } = startJob(member, contextGraphId);
     await settled;
     return job;
   }
 
-  it('asks the peers connected after its run once more, and holds the definition before the job settles', async () => {
+  /** Lets the event loop turn until `condition` holds, or fails after 100 turns. */
+  async function until(condition: () => boolean) {
+    for (let turn = 0; turn < 100 && !condition(); turn += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    expect(condition()).toBe(true);
+  }
+
+  it('asks the peers connected after its run once more', async () => {
     const member = memberEdge();
     member.node.confirmedMeta = false;
     (member.agent as any).subscribeToContextGraph(CG);
@@ -80,6 +92,46 @@ describe('a catch-up job whose first metadata pull found no declaration', () => 
 
     expect(steps).toEqual([`pull ${CG}: not-found`, `run ${CG}`, `pull ${CG}: fetched`]);
     expect(member.node.confirmedMeta).toBe(true);
+    expect(job.status).toBe('done');
+    expect(member.subscription()).toMatchObject({ subscribed: true, synced: true });
+  });
+
+  it('stays running, with nothing committed, until the second pull has answered', async () => {
+    const member = memberEdge();
+    member.node.confirmedMeta = false;
+    (member.agent as any).subscribeToContextGraph(CG);
+    const steps: string[] = [];
+    let answerSecondPull!: () => void;
+    const secondPullAnswered = new Promise<void>((resolve) => { answerSecondPull = resolve; });
+    (member.agent as any).bootstrapRfc64CatalogContextGraphMetadataFromPeersV1 = async (contextGraphId: string) => {
+      if (!steps.includes(`run ${contextGraphId}`)) {
+        steps.push(`pull ${contextGraphId}: not-found`);
+        return 'not-found';
+      }
+      steps.push(`pull ${contextGraphId}: asking`);
+      await secondPullAnswered;
+      member.node.confirmedMeta = true;
+      steps.push(`pull ${contextGraphId}: fetched`);
+      return 'fetched';
+    };
+    stubRunner(cleanEmptyRound, steps);
+
+    const { job, settled } = startJob(member);
+    let jobSettled = false;
+    void settled.then(() => { jobSettled = true; });
+    await until(() => steps.includes(`pull ${CG}: asking`));
+    // Give a job that went on without the pull's answer every chance to settle.
+    for (let turn = 0; turn < 20; turn += 1) await new Promise((resolve) => setImmediate(resolve));
+
+    expect(jobSettled).toBe(false);
+    expect(job.status).toBe('running');
+    expect(job.result).toBeUndefined();
+    expect(member.subscription()).toMatchObject({ subscribed: true, synced: false });
+
+    answerSecondPull();
+    await settled;
+
+    expect(steps).toEqual([`pull ${CG}: not-found`, `run ${CG}`, `pull ${CG}: asking`, `pull ${CG}: fetched`]);
     expect(job.status).toBe('done');
     expect(member.subscription()).toMatchObject({ subscribed: true, synced: true });
   });
