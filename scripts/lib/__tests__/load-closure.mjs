@@ -161,6 +161,7 @@ export const UNFOLLOWED_LOADS = new Map([
   ['scripts/ci/discover-vitest-files.mjs: run = spawnSync', 'an injectable spawnSync for its tests; scripts/ci changes run full CI'],
   ['scripts/ci/fetch-trusted-controller.mjs: run = execFileSync', 'an injectable execFileSync (git) for its tests; scripts/ci changes run full CI'],
   ['scripts/ci/run-vitest-junit.mjs: spawnProcess = spawnSync', 'an injectable spawnSync for its tests; scripts/ci changes run full CI'],
+  ['scripts/lib/git-blobs.mjs: spawnProcess = spawnSync', 'the Git binary through an injectable spawnSync; scripts/lib changes run full CI'],
   ['scripts/lib/run-build-command.mjs: spawn = spawnSync', 'an injectable spawnSync for its tests; scripts/lib changes run full CI'],
   ['scripts/run-evm-integration.mjs: run = spawnSync', "an injectable spawnSync for its tests; the EVM runner's changes run full CI"],
 ]);
