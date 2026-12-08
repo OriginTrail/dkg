@@ -153,6 +153,8 @@ export abstract class MockMarketplaceMethods implements MarketplaceChain {
     /** accountId => every buyer ever granted on it, in grant order, each once. */
     buyers: new Map<bigint, string[]>(),
     replacedGrantEnds: new Map<string, number>(),
+    /** accountId/buyer/nonce => the digest of the terms the grant that consumed the nonce was added with. */
+    grantDigests: new Map<string, string>(),
     subscriptions: new Map<string, Subscription>(),
     budgets: new Map<string, ServiceBudget[]>(),
     budgetUsed: new Map<string, bigint>(),
@@ -223,6 +225,7 @@ export abstract class MockMarketplaceMethods implements MarketplaceChain {
       maxCostPerEpoch: terms.maxCostPerEpoch, grantedAt: now, expiresAt: terms.expiresAt, revokedAt: 0, nonce: expected, owner,
     });
     this.marketplace.grantNonces.set(terms.accountId, expected + 1n);
+    this.marketplace.grantDigests.set(key(terms.accountId, buyer, expected), digest);
     return this.txResult(true);
   }
 
@@ -353,6 +356,10 @@ export abstract class MockMarketplaceMethods implements MarketplaceChain {
       .filter(([, buyers]) => buyers.some((b) => b.toLowerCase() === buyer.toLowerCase()))
       .map(([accountId]) => accountId);
     return accounts.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  }
+
+  async grantDigest(accountId: bigint, buyer: string, nonce: bigint): Promise<string | null> {
+    return this.marketplace.grantDigests.get(key(accountId, buyer, nonce)) ?? null;
   }
 
   // --------------------------------------------- QueryInferenceSettlement

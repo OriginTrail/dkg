@@ -145,6 +145,10 @@ describe('mock marketplace: Conviction Account subscriptions', () => {
     expect(await chain.getAccountBuyers(accountId)).toEqual([buyer.address]);
     expect(await chain.listBuyerAccounts(buyer.address)).toEqual([accountId]);
     expect(await chain.listBuyerAccounts(SIGNER.address)).toEqual([]);
+    // The terms it was added with, as signed, by the nonce it consumed; none for a nonce or a buyer no grant consumed.
+    expect(await chain.grantDigest(accountId, buyer.address, 0n)).toBe(hashBuyerGrant(grantDomain, terms));
+    expect(await chain.grantDigest(accountId, buyer.address, 1n)).toBeNull();
+    expect(await chain.grantDigest(accountId, SIGNER.address, 0n)).toBeNull();
     expect(await chain.getProtocolTreasury()).toBe(ethers.ZeroAddress);
     expect((await chain.getWalletBalances(buyer.address)).trac).toBeGreaterThan(0n);
   });
