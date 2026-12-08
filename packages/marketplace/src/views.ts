@@ -147,14 +147,17 @@ function grantView(buyer: string, grant: BuyerGrant, owner: string, now: number)
 
 /**
  * One account: whether it can pay for services and, when not, the contracts'
- * reason; its discount and this window's allowance, marked `baseCapped` for an
+ * reason; whether its owner's service spending is on (`serviceSpending`), read
+ * apart from that reason, since the owner can turn it off under any refusal;
+ * its discount and this window's allowance, marked `baseCapped` for an
  * account scheduled in full, whose base pays for services only up to the cap
  * per window, so the base left is what the cap leaves; the
  * grant to the buyer wallet; and its buyer wallets and publisher wallets, two
  * separate lists. When the node could not read whether a live account can
  * pay (a version, the treasury or its service spending, on a transport
  * fault), `capabilityUnknown` says so, in place of a refusal: a later read
- * may tell. The node logs the failed read.
+ * may tell. When it could not read the opt-in, `serviceSpending` is left out.
+ * The node logs each failed read.
  */
 export async function accountView(buyer: Buyer, accountId: bigint) {
   const chain = buyer.chain;
@@ -174,6 +177,14 @@ export async function accountView(buyer: Buyer, accountId: bigint) {
     buyer.log(`could not tell whether account ${accountId} can pay for services: ${err instanceof Error ? err.message : String(err)}`);
     standing = undefined;
   }
+  // Whether the owner's opt-in is on, read apart from the standing: the owner can turn it off under any refusal.
+  let serviceSpending: boolean | undefined;
+  try {
+    const spending = await chain.getServiceSpending(accountId);
+    serviceSpending = spending.enabledAt !== 0 && sameAddress(spending.owner, info.owner);
+  } catch (err) {
+    buyer.log(`could not read whether account ${accountId}'s service spending is on: ${err instanceof Error ? err.message : String(err)}`);
+  }
   const expired = window.expired ? 'AccountExpired' : undefined;
   // An expired account is refused whatever else the node could read.
   const refusal = expired ?? standing?.refusal?.code;
@@ -185,6 +196,7 @@ export async function accountView(buyer: Buyer, accountId: bigint) {
     serviceCapable: !unknown && refusal === undefined,
     ...(unknown ? { capabilityUnknown: true } : {}),
     ...(refusal ? { refusal } : {}),
+    ...(serviceSpending === undefined ? {} : { serviceSpending }),
     discountBps: info.discountBps,
     window: {
       index: window.window,

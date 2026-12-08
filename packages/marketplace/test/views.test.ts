@@ -136,7 +136,7 @@ describe('accounts and funding', () => {
   it('shows whether an account can pay, its window, its grant and its two wallet lists', async () => {
     const { accountId } = await mock.createPublishingConvictionAccount(120_000n * TRAC);
     expect(await accountView(buyer, accountId)).toMatchObject({
-      accountId: String(accountId), ownedByNode: true, serviceCapable: false, refusal: 'ServiceSpendingDisabled', discountBps: 3000,
+      accountId: String(accountId), ownedByNode: true, serviceCapable: false, refusal: 'ServiceSpendingDisabled', serviceSpending: false, discountBps: 3000,
       window: { index: 0, baseRemaining: String(10_000n * TRAC), baseRemainingTrac: '10000.0', topUpBuffer: '0', expired: false },
       buyerWallets: [], publisherWallets: [],
     });
@@ -146,7 +146,7 @@ describe('accounts and funding', () => {
     await chain.addBuyer({ accountId, buyer: SIGNER.address, maxCostPerEpoch: 500n * TRAC, expiresAt: now + 30 * DAY, nonce: 0n }, '0x', '0x');
     const grant = { buyer: SIGNER.address, maxCostPerEpoch: String(500n * TRAC), maxCostPerEpochTrac: '500.0', expiresAt: now + 30 * DAY, revokedAt: 0, live: true };
     const view = await accountView(buyer, accountId);
-    expect(view).toMatchObject({ serviceCapable: true, grant, buyerWallets: [grant] });
+    expect(view).toMatchObject({ serviceCapable: true, serviceSpending: true, grant, buyerWallets: [grant] });
     expect(view).not.toHaveProperty('refusal');
 
     await chain.removeBuyer(accountId, SIGNER.address);
@@ -172,7 +172,8 @@ describe('accounts and funding', () => {
       subscriptions.mockResolvedValue(ss);
       publishing.mockResolvedValue(pc);
       const refused = await accountView(buyer, accountId);
-      expect(refused, `${ss} ${pc}`).toMatchObject({ serviceCapable: false, refusal: 'EmissionAlreadyScheduled' });
+      // Its spending stays on, which the owner can turn off under these builds too.
+      expect(refused, `${ss} ${pc}`).toMatchObject({ serviceCapable: false, refusal: 'EmissionAlreadyScheduled', serviceSpending: true });
       expect(refused.window, `${ss} ${pc}`).not.toHaveProperty('baseCapped');
     }
   });
@@ -188,7 +189,8 @@ describe('accounts and funding', () => {
     for (const fault of [new Error('fetch failed'), versionCallError({ code: -32000, message: 'header not found' })]) {
       subscriptions.mockRejectedValueOnce(fault);
       const view = await accountView(buyer, accountId);
-      expect(view, String(fault)).toMatchObject({ serviceCapable: false, capabilityUnknown: true });
+      // The opt-in is read apart from the standing: its owner can turn it off whatever the node could not tell.
+      expect(view, String(fault)).toMatchObject({ serviceCapable: false, capabilityUnknown: true, serviceSpending: true });
       expect(view).not.toHaveProperty('refusal');
       expect(view.window).not.toHaveProperty('baseCapped');
       expect(logged.at(-1)).toBe(`[marketplace] could not tell whether account ${accountId} can pay for services: ${fault.message}`);
@@ -229,9 +231,29 @@ describe('accounts and funding', () => {
     for (const on of [false, true]) {
       if (on) await chain.setServiceSpending(accountId, true);
       const view = await accountView(buyer, accountId);
-      expect(view, `spending ${on ? 'on' : 'off'}`).toMatchObject({ serviceCapable: false, refusal: 'AccountExpired' });
+      expect(view, `spending ${on ? 'on' : 'off'}`).toMatchObject({ serviceCapable: false, refusal: 'AccountExpired', serviceSpending: on });
       expect(view).not.toHaveProperty('capabilityUnknown');
     }
+  });
+
+  it('says whether the owner\'s service spending is on while a treasury wired refuses the account, as turning it off needs only that', async () => {
+    const { accountId: on } = await mock.createPublishingConvictionAccount(120_000n * TRAC);
+    const { accountId: off } = await mock.createPublishingConvictionAccount(120_000n * TRAC);
+    await chain.setServiceSpending(on, true);
+    vi.spyOn(chain, 'getProtocolTreasury').mockResolvedValue(`0x${'7e'.repeat(20)}`);
+    for (const [accountId, spending] of [[on, true], [off, false]] as const) {
+      expect(await accountView(buyer, accountId), `spending ${spending ? 'on' : 'off'}`)
+        .toMatchObject({ serviceCapable: false, refusal: 'ServiceFundingPausedTreasuryWired', serviceSpending: spending });
+    }
+  });
+
+  it('leaves out whether service spending is on when the node cannot read it, and logs the read', async () => {
+    const { accountId } = await mock.createPublishingConvictionAccount(120_000n * TRAC);
+    vi.spyOn(chain, 'getServiceSpending').mockRejectedValue(new Error('fetch failed'));
+    const view = await accountView(buyer, accountId);
+    expect(view).toMatchObject({ serviceCapable: false, capabilityUnknown: true });
+    expect(view).not.toHaveProperty('serviceSpending');
+    expect(logged).toContain(`[marketplace] could not read whether account ${accountId}'s service spending is on: fetch failed`);
   });
 
   it('lists the accounts the node owns and those that granted the buyer wallet, and the wallet balances', async () => {
