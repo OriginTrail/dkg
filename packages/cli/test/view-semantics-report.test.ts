@@ -89,7 +89,7 @@ describe('the printed report', () => {
     expect(text.split('\n')).toEqual([
       'How sampled view queries would answer with semantics "merged" instead of "per-asset":',
       '',
-      'cg-products: 40 sampled since 2026-11-11 02:00 UTC, 2 skipped (the read graph changed, or a read failed)',
+      'cg-products: 40 sampled since 2026-11-11 02:00 UTC, 2 skipped (the read graph changed, a read failed, or no write lock was available)',
       '  same answer                         30   75.0%',
       '  only duplicate copies removed        4   10.0%',
       '  rows added                           5   12.5%',
@@ -111,7 +111,7 @@ describe('the printed report', () => {
   it('says when no sampled query could be compared, and how many were not', () => {
     const none = { ...ENTRY, samples: 0, skipped: 1, uncomparable: 3, kinds: { 'none': 0, 'copies-removed': 0, 'rows-added': 0, 'rows-removed-or-changed': 0 }, shapes: [] };
     expect(formatViewSemanticsDeltaReport({ contextGraphs: [none] }).split('\n').slice(2)).toEqual([
-      'cg-products: 0 sampled since 2026-11-11 02:00 UTC, 1 skipped (the read graph changed, or a read failed), '
+      'cg-products: 0 sampled since 2026-11-11 02:00 UTC, 1 skipped (the read graph changed, a read failed, or no write lock was available), '
         + '3 not compared (values generated during evaluation, or blank nodes their structure cannot tell apart)',
       '  No sampled query has been compared yet.',
     ]);

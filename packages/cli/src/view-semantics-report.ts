@@ -1,38 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
+import type { ViewSemanticsDeltaKind, ViewSemanticsDeltaSummary } from '@origintrail-official/dkg-agent';
 
-/** How a sampled view query's merged answer differs from its per-asset answer. */
-type ViewSemanticsDeltaKind = 'none' | 'copies-removed' | 'rows-added' | 'rows-removed-or-changed';
-
-interface ViewSemanticsDeltaShapeEntry {
-  readonly shape: string;
-  readonly view: string;
-  readonly samples: number;
-  readonly kinds: Readonly<Record<ViewSemanticsDeltaKind, number>>;
-  readonly lastSampledAt: string;
-}
-
-/** One context graph's summary, as `GET /api/query/view-semantics-delta` returns it. */
-export interface ViewSemanticsDeltaReportEntry {
-  readonly contextGraphId: string;
-  readonly since: string;
-  readonly samples: number;
-  readonly skipped: number;
-  /** Sampled queries not compared: values generated during evaluation, or blank nodes their structure cannot tell apart. */
-  readonly uncomparable: number;
-  readonly kinds: Readonly<Record<ViewSemanticsDeltaKind, number>>;
-  readonly shapes: readonly ViewSemanticsDeltaShapeEntry[];
-}
+/** The report contract shared by the query engine, agent API and CLI. */
+export type ViewSemanticsDeltaReportEntry = ViewSemanticsDeltaSummary;
 
 export interface ViewSemanticsDeltaReportResponse {
   readonly contextGraphs: readonly ViewSemanticsDeltaReportEntry[];
 }
 
-const KIND_LABELS: ReadonlyArray<readonly [ViewSemanticsDeltaKind, string]> = [
-  ['none', 'same answer'],
-  ['copies-removed', 'only duplicate copies removed'],
-  ['rows-added', 'rows added'],
-  ['rows-removed-or-changed', 'rows removed or changed'],
-];
+const KIND_LABELS: Readonly<Record<ViewSemanticsDeltaKind, string>> = {
+  none: 'same answer',
+  'copies-removed': 'only duplicate copies removed',
+  'rows-added': 'rows added',
+  'rows-removed-or-changed': 'rows removed or changed',
+};
+const KINDS = Object.keys(KIND_LABELS) as ViewSemanticsDeltaKind[];
 
 const percent = (part: number, whole: number) => (whole === 0 ? '0.0%' : `${((100 * part) / whole).toFixed(1)}%`);
 const minute = (iso: string) => `${iso.slice(0, 16).replace('T', ' ')} UTC`;
@@ -53,13 +35,14 @@ export function formatViewSemanticsDeltaReport(
   const lines: string[] = ['How sampled view queries would answer with semantics "merged" instead of "per-asset":'];
   for (const graph of response.contextGraphs) {
     lines.push('', `${graph.contextGraphId}: ${graph.samples} sampled since ${minute(graph.since)}`
-      + (graph.skipped ? `, ${graph.skipped} skipped (the read graph changed, or a read failed)` : '')
+      + (graph.skipped ? `, ${graph.skipped} skipped (the read graph changed, a read failed, or no write lock was available)` : '')
       + (graph.uncomparable ? `, ${graph.uncomparable} not compared (values generated during evaluation, or blank nodes their structure cannot tell apart)` : ''));
     if (graph.samples === 0) {
       lines.push('  No sampled query has been compared yet.');
       continue;
     }
-    for (const [kind, label] of KIND_LABELS) {
+    for (const kind of KINDS) {
+      const label = KIND_LABELS[kind];
       lines.push(`  ${label.padEnd(30)} ${String(graph.kinds[kind]).padStart(7)}  ${percent(graph.kinds[kind], graph.samples).padStart(6)}`);
     }
     const changed = changedRows(graph.kinds);
@@ -69,8 +52,8 @@ export function formatViewSemanticsDeltaReport(
     const shapes = graph.shapes.filter(shape => changedRows(shape.kinds) > 0).slice(0, maxShapes);
     if (shapes.length > 0) lines.push('  Query shapes whose rows would change, most first:');
     for (const shape of shapes) {
-      const parts = KIND_LABELS.filter(([kind]) => kind === 'rows-added' || kind === 'rows-removed-or-changed')
-        .filter(([kind]) => shape.kinds[kind] > 0).map(([kind, label]) => `${label} ${shape.kinds[kind]}`);
+      const parts = KINDS.filter(kind => kind === 'rows-added' || kind === 'rows-removed-or-changed')
+        .filter(kind => shape.kinds[kind] > 0).map(kind => `${KIND_LABELS[kind]} ${shape.kinds[kind]}`);
       lines.push(`    ${changedRows(shape.kinds)} of ${shape.samples} samples (${parts.join(', ')}), ${shape.view}:`, `      ${shape.shape}`);
     }
   }

@@ -213,6 +213,8 @@ export interface DkgMetrics {
   storeGraphsTotal: Gauge;
   /** store reads refused by a node-side limit. limit=<limit name, a fixed set, else `other`> */
   queryInternalLimitTotal: Counter;
+  /** sampled view queries by semantic difference; kind={none|copies-removed|rows-added|rows-removed-or-changed} */
+  queryViewSemanticsDelta: Counter;
   /** queries by route={view|legacy|unscoped}, view={wm|swm|vm|none|other},
    *  graph={none|variable|explicit}, min_trust={true|false}, private={true|false} */
   queryScopeRequestsTotal: Counter;
@@ -517,6 +519,9 @@ function buildMetrics(): DkgMetrics {
     }),
     storeGraphsTotal: meter.createGauge('dkg.store.graphs_total', {
       description: 'Named graphs in the store, as the graph catalog last counted them',
+    }),
+    queryViewSemanticsDelta: meter.createCounter('dkg.query.view_semantics_delta', {
+      description: 'Sampled view queries by how their merged answer differs from their per-asset answer',
     }),
     queryInternalLimitTotal: meter.createCounter('dkg.query.internal_limit_total', {
       description: 'Store reads refused by a node-side limit, by limit name',

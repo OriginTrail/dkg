@@ -397,12 +397,19 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
     };
     const query = store.query.bind(store);
     const sampleReads: boolean[] = [];
+    const sampleSignals: AbortSignal[] = [];
     vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
-      if (options?.source === VIEW_SEMANTICS_DELTA_SOURCE) sampleReads.push(holding);
+      if (options?.source === VIEW_SEMANTICS_DELTA_SOURCE) {
+        sampleReads.push(holding);
+        expect(options.priority).toBe('background');
+        expect(options.signal?.aborted).toBe(false);
+        sampleSignals.push(options.signal!);
+      }
       return query(sparql, options);
     });
     const sampler = new ViewSemanticsDeltaSampler({ sampleRate: 1 });
     const sampling = new DKGQueryEngine(store, { readGraphs, viewSemanticsDelta: sampler });
+    const publicQueries = vi.spyOn(sampling, 'query');
     const unpriced = 'SELECT ?p WHERE { ?p a <urn:Product> FILTER NOT EXISTS { ?p <urn:price> ?x } }';
     // The caller's signal ends with its answer; the sample reads with its own.
     const caller = new AbortController();
@@ -414,6 +421,8 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
     // A query that generates values during evaluation is counted, not compared.
     await sampling.query('SELECT ?p (STRUUID() AS ?id) WHERE { ?p a <urn:Product> }', VM);
     await sampler.idle();
+    expect(publicQueries).toHaveBeenCalledTimes(4); // Samples call only the view executors.
+    expect(sampleSignals).not.toContain(caller.signal);
     expect(locked).toEqual([READ, READ]);
     expect(sampleReads.length).toBeGreaterThanOrEqual(4);
     expect(sampleReads.every(Boolean)).toBe(true);
@@ -432,9 +441,22 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
     expect(new DKGQueryEngine(store).viewSemanticsDeltaReport()).toEqual([]);
   });
 
+  it('keeps the foreground answer but skips sampling when the source supplies no write lock', async () => {
+    fresh();
+    const sampler = new ViewSemanticsDeltaSampler({ sampleRate: 1 });
+    const sampling = new DKGQueryEngine(store, { readGraphs, viewSemanticsDelta: sampler });
+    const reads = vi.spyOn(store, 'query');
+    expect(await sampling.query(JOIN, VM)).toEqual({ bindings: [] });
+    const foregroundReads = reads.mock.calls.length;
+    await sampler.idle();
+    expect(reads).toHaveBeenCalledTimes(foregroundReads);
+    expect(sampling.viewSemanticsDeltaReport([id])).toMatchObject([{ samples: 0, skipped: 1 }]);
+  });
+
   it('samples queries from a read graph that requests are not answered from yet', async () => {
     fresh();
     readGraphs.serving = false;
+    readGraphs.withWriteLock = async (_graph, work) => work();
     const sampler = new ViewSemanticsDeltaSampler({ sampleRate: 1 });
     const sampling = new DKGQueryEngine(store, { readGraphs, viewSemanticsDelta: sampler });
     await expect(sampling.query(JOIN, MERGED)).rejects.toBeInstanceOf(SemanticsUnsupportedError);

@@ -96,6 +96,29 @@ describe('merged view queries on a private context graph, over built read graphs
   const ask = (node: DKGAgent, contextGraphId: string, view: (typeof VIEWS)[number], semantics: (typeof SEMANTICS)[number], callerAgentAddress: string) =>
     node.query(JOIN, { contextGraphId, view, semantics, callerAgentAddress });
 
+  it('fences a merged parent query when its code sub-graph becomes a child context graph', async () => {
+    const { agent: node, store } = await privateGraph('serve');
+    const code = `${ROOT}/code`;
+    await store.insert([
+      { subject: code, predicate: DKG_ONTOLOGY.RDF_TYPE, object: 'http://dkg.io/ontology/SubGraph', graph: `${ROOT}/_meta` },
+      { subject: code, predicate: 'http://schema.org/name', object: '"code"', graph: `${ROOT}/_meta` },
+      { subject: 'urn:child:product', predicate: DKG_ONTOLOGY.RDF_TYPE, object: PRODUCT_CLASS, graph: `${code}/_verifiable_memory/${OWNER}/1` },
+      { subject: 'urn:child:product', predicate: PRICE, object: '"9"', graph: `${code}/_verifiable_memory/${OWNER}/1` },
+    ]);
+    expect(await buildReadGraph({ store }, VM)).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+    const before = await ask(node, PRIVATE_CG, 'verifiable-memory', 'merged', OWNER);
+    expect(before.bindings.map(row => row.price).sort()).toEqual(['"5"', '"9"']);
+    // Register through the real layer: the parent's old read graph must no longer expose the child.
+    await store.insert([{ subject: code, predicate: DKG_ONTOLOGY.RDF_TYPE,
+      object: 'https://dkg.network/ontology#ContextGraph', graph: `${code}/_meta` }]);
+    const changed = await outcome(ask(node, PRIVATE_CG, 'verifiable-memory', 'merged', OWNER));
+    if ('error' in changed) expect(changed.error).toMatchObject({ code: 'VIEW_NOT_READY' });
+    else expect(changed.answer).toEqual({ bindings: [{ price: '"5"' }], semantics: 'merged' });
+    expect(await buildReadGraph({ store }, VM)).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+    expect(await ask(node, PRIVATE_CG, 'verifiable-memory', 'merged', OWNER))
+      .toEqual({ bindings: [{ price: '"5"' }], semantics: 'merged' });
+  });
+
   it('answers a member from the built read graphs: the join across assets merged, and nothing per asset', async () => {
     const { agent: node } = await privateGraph('serve');
     expect(await ask(node, PRIVATE_CG, 'verifiable-memory', 'merged', OWNER)).toEqual({ bindings: [{ price: '"5"' }], semantics: 'merged' });

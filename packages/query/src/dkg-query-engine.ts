@@ -91,13 +91,14 @@ import {
 } from './query-store-read-context.js';
 import { callerAbortReason, raceAgainstCallerAbort } from './caller-abort.js';
 import {
-  assertNoMergedSemanticsWithoutView, isViewDatasetPlanCurrent, mergedViewDatasetPlan, planViewDataset,
+  assertNoMergedSemanticsWithoutView, isViewDatasetPlanCurrent, planViewDataset,
   ViewNotReadyError, withMergedViewDataset, prepareMergedNamedGraphs, type MergedViewDatasetPlan, type ViewReadGraphs,
 } from './view-dataset-plan.js';
 import {
-  VIEW_SEMANTICS_DELTA_SOURCE, type ViewSemanticsDeltaSampler, type ViewSemanticsDeltaSummary,
+  type ViewSemanticsDeltaSampler, type ViewSemanticsDeltaSummary,
 } from './view-semantics-delta.js';
 
+import { offerViewSemanticsSample } from './view-semantics-sample.js';
 import { ScopedQueryViolationError } from './scoped-query-error.js';
 import { assertWithheldGraphQuery } from './withheld-graph-scope.js';
 import { hideReadGraphPartitions } from './unscoped-read-graph-scope.js';
@@ -112,10 +113,6 @@ interface ViewRoutingFacts {
   readonly subGraphs: Iterable<string>;
   readonly kaNumber?: bigint;
 }
-
-/** Carries a sample's merged plan into the engine's own read; private to this module, so no caller sets it. */
-const SAMPLED_MERGED_PLAN = Symbol('sampled merged plan');
-type SampleReadOptions = QueryOptions & { readonly [SAMPLED_MERGED_PLAN]?: MergedViewDatasetPlan };
 
 /** Whether two lists name the same graphs, whatever their order and repeats. */
 function sameGraphs(left: readonly string[], right: readonly string[]): boolean {
@@ -374,8 +371,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     catalogReads: StoreReadLane,
   ): Promise<QueryResult> {
     const { view, contextGraphId } = options;
-    const sampled = (options as SampleReadOptions)[SAMPLED_MERGED_PLAN];
-    let plan = sampled ?? planViewDataset(view, contextGraphId, options, this.readGraphs);
+    let plan = planViewDataset(view, contextGraphId, options, this.readGraphs);
     for (let attempt = 1; plan.kind === 'merged'; attempt += 1) {
       const result = await this.queryMergedView(scope, plan, options, reads, catalogReads, attempt > 1);
       if (result && this.readGraphs && isViewDatasetPlanCurrent(plan, this.readGraphs)) {
@@ -383,8 +379,8 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
         return { ...result, semantics: 'merged' };
       }
       // The read graph, or the member graphs its GRAPH portions read, changed while the query ran:
-      // its answer is dropped and the query planned once more. A sample's answer is only dropped.
-      if (sampled || attempt === 2) throw new ViewNotReadyError();
+      // its answer is dropped and the query planned once more.
+      if (attempt === 2) throw new ViewNotReadyError();
       plan = planViewDataset(view, contextGraphId, options, this.readGraphs);
     }
     const result = await this.queryWithView(scope, view, contextGraphId, options, reads, catalogReads);
@@ -394,22 +390,11 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
 
   /** Offer an answered view query to the semantic-delta sampler, when it could be answered merged. */
   private offerViewSemanticsSample(scope: PreparedGraphScope, options: QueryOptions & { contextGraphId: string; view: GetView }): void {
-    const { viewSemanticsDelta: sampler, readGraphs } = this;
-    // The sampler's own reads are not offered again.
-    if (!sampler || !readGraphs || options.source === VIEW_SEMANTICS_DELTA_SOURCE) return;
-    const plan = mergedViewDatasetPlan(options.view, options.contextGraphId, options, readGraphs);
-    if (!plan) return;
-    // The caller's request is over: its budget does not carry over, and the sampler gives each read its own signal.
-    const sampleOptions: QueryOptions = {
-      ...options, materializationBudget: undefined, source: VIEW_SEMANTICS_DELTA_SOURCE, priority: 'background',
-    };
-    sampler.offer({
-      contextGraphId: options.contextGraphId, view: options.view, sparql: scope.source,
-      // The merged read keeps the plan the sample was offered with, also where requests are not answered merged yet.
-      run: (semantics, signal) => this.query(scope.source, semantics === 'merged'
-        ? { ...sampleOptions, semantics, signal, [SAMPLED_MERGED_PLAN]: plan } as SampleReadOptions : { ...sampleOptions, semantics, signal }),
-      isCurrent: () => isViewDatasetPlanCurrent(plan, readGraphs),
-      withWriteLock: readGraphs.withWriteLock ? work => readGraphs.withWriteLock!(plan.readGraph, work) : undefined,
+    offerViewSemanticsSample(scope, options, {
+      sampler: this.viewSemanticsDelta, readGraphs: this.readGraphs,
+      createReads: sampleOptions => this.requireReadDatasets(createQueryStoreReadContext(this.store, sampleOptions)),
+      perAsset: (sampleOptions, reads) => this.queryWithView(scope, options.view, options.contextGraphId, sampleOptions, reads, reads.catalog),
+      merged: (plan, sampleOptions, reads) => this.queryMergedView(scope, plan, sampleOptions, reads, reads.catalog),
     });
   }
 
