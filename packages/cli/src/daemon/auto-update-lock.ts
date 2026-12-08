@@ -7,6 +7,14 @@
 // is older than that. A stale lock is removed only while holding the reclaim
 // guard, and only if it is still the file that was inspected, so a lock that
 // another updater has just put in its place survives.
+//
+// The reclaim guard, `releases/.update.lock.reclaim`, is a directory holding
+// one entry named after its owner. It is made under a private name and renamed
+// into place, so it is never seen without its owner, and a rename cannot
+// replace a guard that has one. Clearing a leftover guard removes the dead
+// owner's entry by its name and the guard only while it is empty, so it cannot
+// remove a guard that another process has just taken. Only directories are
+// made, with no file content, so a full disk cannot leave a guard half written.
 
 import { join } from 'node:path';
 import type { Stats } from 'node:fs';
@@ -14,8 +22,10 @@ import { _autoUpdateIo } from './manifest.js';
 
 /** A lock older than this is stale: by its token's time, or by the file's age when the token has none. */
 const UPDATE_LOCK_STALE_MS = 15 * 60 * 1000;
-/** A reclaim guard older than this was left by a process that died holding it. */
+/** A guard owner entry older than this was left by a process that died holding the guard. */
 const RECLAIM_GUARD_STALE_MS = 60 * 1000;
+/** What renaming onto a guard that has an owner fails with (EPERM on Windows, for any existing guard). */
+const GUARD_TAKEN_CODES = new Set(["EEXIST", "ENOTEMPTY", "EPERM"]);
 /** Looks at the lock per acquire: a lock in the way can go or be replaced while we look. */
 const LOCK_ROUNDS = 3;
 
@@ -145,7 +155,8 @@ async function removeStaleUpdateLock(
   log: (msg: string) => void,
 ): Promise<"removed" | "changed" | "failed"> {
   const guard = `${lockPath}.reclaim`;
-  if (!(await takeReclaimGuard(guard, log))) return "failed";
+  const owner = await takeReclaimGuard(guard, log);
+  if (!owner) return "failed";
   try {
     // Check and unlink back to back: nothing else in this process runs in
     // between, and the guard keeps other processes' reclaimers out.
@@ -158,37 +169,71 @@ async function removeStaleUpdateLock(
     log(`Auto-update: could not remove a stale update lock (${err?.code ?? err?.message}), skipping`);
     return "failed";
   } finally {
-    await _autoUpdateIo.rm(guard, { recursive: true, force: true }).catch(() => {});
+    await releaseReclaimGuard(guard, owner);
   }
 }
 
 /**
- * Takes the guard that lets one process at a time remove a stale lock. It is a
- * directory, so taking it writes no file content and a full disk cannot leave
- * it half made; one older than RECLAIM_GUARD_STALE_MS is removed and taken.
- * False (logged) while another process holds it, or on a file error.
+ * Takes the reclaim guard and returns the owner name to release it with; null
+ * (logged) while another process holds it, or on a file error.
  */
-async function takeReclaimGuard(guard: string, log: (msg: string) => void): Promise<boolean> {
-  const { mkdir, rm, stat } = _autoUpdateIo;
+export async function takeReclaimGuard(guard: string, log: (msg: string) => void): Promise<string | null> {
+  const { mkdir, rename, rmdir } = _autoUpdateIo;
+  const owner = `${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
+  const staged = `${guard}-${owner}`;
   try {
-    try {
-      await mkdir(guard);
-      return true;
-    } catch (err: any) {
-      if (err?.code !== "EEXIST") throw err;
+    await mkdir(join(staged, owner), { recursive: true });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        await rename(staged, guard);
+        return owner;
+      } catch (err: any) {
+        if (!GUARD_TAKEN_CODES.has(err?.code)) throw err;
+      }
+      if (!(await clearAbandonedGuard(guard, log))) break;
     }
-    const madeAt = (await stat(guard)).mtimeMs;
-    if (Date.now() - madeAt <= RECLAIM_GUARD_STALE_MS) {
-      log("Auto-update: another update process is clearing a stale update lock, skipping");
-      return false;
-    }
-    // Left by a process that died holding it.
-    log(`Auto-update: removed a leftover update lock guard (made ${new Date(madeAt).toISOString()})`);
-    await rm(guard, { recursive: true, force: true });
-    await mkdir(guard);
-    return true;
+    log("Auto-update: another update process is clearing a stale update lock, skipping");
+    return null;
   } catch (err: any) {
     log(`Auto-update: could not remove a stale update lock (${err?.code ?? err?.message}), skipping`);
-    return false;
+    return null;
+  } finally {
+    // Gone once it became the guard; otherwise remove what we made.
+    await rmdir(join(staged, owner)).catch(() => {});
+    await rmdir(staged).catch(() => {});
   }
+}
+
+/** Releases our guard: our owner entry by its name, then the guard only if that left it empty. */
+export async function releaseReclaimGuard(guard: string, owner: string): Promise<void> {
+  await _autoUpdateIo.rmdir(join(guard, owner)).catch(() => {});
+  await _autoUpdateIo.rmdir(guard).catch(() => {});
+}
+
+/**
+ * Clears a guard that no live process holds: one without an owner entry, or
+ * whose owner entry is older than RECLAIM_GUARD_STALE_MS. False while it is held.
+ */
+async function clearAbandonedGuard(guard: string, log: (msg: string) => void): Promise<boolean> {
+  const { readdir, stat, rm, rmdir } = _autoUpdateIo;
+  for (const entry of await readdir(guard).catch(ifMissing([]))) {
+    const madeAt = await stat(join(guard, entry)).then((s: Stats) => s.mtimeMs, ifMissing(null));
+    if (madeAt === null) continue; // released meanwhile
+    if (Date.now() - madeAt <= RECLAIM_GUARD_STALE_MS) return false;
+    // The entry's name is its owner's, so this cannot touch another owner's guard.
+    if (await rm(join(guard, entry), { recursive: true }).then(() => true, ifMissing(false))) {
+      log(`Auto-update: removed a leftover update lock guard (made ${new Date(madeAt).toISOString()})`);
+    }
+  }
+  // Fails while another owner is in it, which is the point.
+  await rmdir(guard).catch(() => {});
+  return true;
+}
+
+/** For a rejected file call: the given value when the path is missing, else rethrows. */
+function ifMissing<T>(value: T): (err: any) => T {
+  return (err: any) => {
+    if (err?.code === "ENOENT") return value;
+    throw err;
+  };
 }
