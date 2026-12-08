@@ -491,6 +491,19 @@ describe('saving the block', () => {
     }
   });
 
+  it("lets its owner write a config.json it makes beside a read-only config.yaml, so the node's own saves after it can", async () => {
+    const json = join(home, 'config.json');
+    const yaml = join(home, 'config.yaml');
+    await rm(json, { force: true });
+    await writeFile(yaml, 'nodeRole: core\n');
+    await chmod(yaml, 0o440);
+    expect(await api('PUT', '/api/marketplace/settings', { tracUsd: 0.7 })).toMatchObject({ status: 200 });
+    expect((await stat(json)).mode & 0o777).toBe(0o640);
+    // The node's own save writes config.json in place.
+    await saveConfig({ ...(await loadConfig()), name: 'after' });
+    expect(await saved()).toMatchObject({ name: 'after', marketplace: { fx: { tracUsd: 0.7 } } });
+  });
+
   it('keeps the owner and group of the config file it replaces, or makes config.json from, with its permissions', async () => {
     const json = join(home, 'config.json');
     const yaml = join(home, 'config.yaml');

@@ -2,8 +2,9 @@
  * How saves of the node config are made, whichever route, job or command makes them. They take turns: each runs once
  * those before it are done and writes the config as it stands when its turn comes, so a save that ends later never
  * writes an older copy of the config over a change that another save made and answered. And a config file a save
- * makes, or puts in place of the old one, takes the owner, group and permissions of the config file the node read, so
- * the keys a config holds are never left readable by more users than before, nor by another group.
+ * makes, or puts in place of the old one, takes the owner, group and permissions of the config file the node read (a
+ * config.json made beside config.yaml with its owner let write it), so the keys a config holds are never left readable
+ * by more users than before, nor by another group.
  */
 import { chmod, chown, stat } from 'node:fs/promises';
 
@@ -34,6 +35,15 @@ export async function accessOfFirst(paths: readonly string[]): Promise<FileAcces
     if (held !== undefined) return held;
   }
   return undefined;
+}
+
+/**
+ * The owner, group and permissions a config.json made beside another config file (config.yaml, say) takes: those of
+ * the first of `paths` that is there, with its owner let write it, as the saves after it write config.json in place.
+ */
+export async function newConfigAccess(paths: readonly string[]): Promise<FileAccess | undefined> {
+  const access = await accessOfFirst(paths);
+  return access && { ...access, mode: access.mode | 0o200 };
 }
 
 /**
