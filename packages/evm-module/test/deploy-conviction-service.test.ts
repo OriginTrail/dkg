@@ -625,6 +625,30 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
     }
   });
 
+  it('on a network whose deployments file records no deployed Hub yet, as a fresh testnet before step 001 deploys it, reads no Hub and lets the run through', async () => {
+    for (const hub of [undefined, { evmAddress: HUB, deployed: false }, { deployed: true }]) {
+      const { hre, read, hubReads } = buildsHre({}, { records: { Hub: hub } as never });
+      expect(await failureOf(() => checkBuilds(hre as never)), JSON.stringify(hub)).to.equal(undefined);
+      expect(hubReads, JSON.stringify(hub)).to.deep.equal([]);
+      expect(read, JSON.stringify(hub)).to.deep.equal([]);
+    }
+    // A storage entry that records none, with deployed true, is still refused there: no Hub names one.
+    const { hre, hubReads } = buildsHre(
+      {},
+      {
+        records: {
+          Hub: undefined,
+          PublishingPoolReductionStorage: { evmAddress: ethers.ZeroAddress, deployed: true },
+        } as never,
+      },
+    );
+    const error = await failureOf(() => checkBuilds(hre as never));
+    expect(error?.message).to.contain(
+      'deployments/base_sepolia_v10_contracts.json records no deployed Hub, so none names one. If this network had one, ',
+    );
+    expect(hubReads).to.deep.equal([]);
+  });
+
   it('refuses a run while the Hub names a PublishingConviction 10.4.0 or later beside no PublishingPoolReductionStorage, whether the run keeps it or redeploys it, and says to register its storage again, or to record that the network never had one', async () => {
     const file = 'deployments/base_sepolia_v10_contracts.json';
     const refused = (message: string | undefined, version: string, label: string) => {

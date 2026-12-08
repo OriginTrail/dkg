@@ -99,23 +99,39 @@ export async function versionAfterRun(
  * A failed read of the Hub is thrown as it is, not taken for a missing name.
  */
 async function requireRegistered(hre: HardhatRuntimeEnvironment, name: string, address: string): Promise<void> {
-  const hubAddress = hre.helpers.contractDeployments.contracts['Hub'].evmAddress;
+  const hubAddress = recordedHub(hre);
   const registered = await hubNames(hre, name);
   if (registered !== undefined && registered.toLowerCase() === address.toLowerCase()) return;
   throw new Error(
-    `deployments/${hre.network.name}_contracts.json records ${name} as deployed at ${address}, but the Hub ` +
-      `${hubAddress} ${registered === undefined ? `names no ${name}` : `names ${registered}`}: it is recorded and ` +
+    `deployments/${hre.network.name}_contracts.json records ${name} as deployed at ${address}, but ` +
+      (hubAddress === undefined
+        ? 'records no deployed Hub that could name it'
+        : `the Hub ${hubAddress} ${registered === undefined ? `names no ${name}` : `names ${registered}`}`) +
+      ': it is recorded and ' +
       'not registered. Send the Hub transaction the run that deployed it printed, or set ' +
       `contracts.${name}.deployed to false, so this run redeploys it, and run the deploy again.`,
   );
 }
 
 /**
- * The address the Hub names `name` at now, or undefined where it names none. A
+ * The Hub the deployments file records as deployed (any value Helpers.isDeployed
+ * takes for deployed), or undefined on a network that has none yet: there step
+ * 001 deploys the first, after this check, and until then no Hub names anything.
+ */
+function recordedHub(hre: HardhatRuntimeEnvironment): string | undefined {
+  const hub = hre.helpers.contractDeployments.contracts['Hub'] as { evmAddress?: string; deployed?: boolean } | undefined;
+  return hub?.deployed && hub.evmAddress !== undefined ? hub.evmAddress : undefined;
+}
+
+/**
+ * The address the Hub names `name` at now, or undefined where it names none, or
+ * where the file records no deployed Hub (`recordedHub`), which reads nothing. A
  * failed read of the Hub is thrown as it is, not taken for a missing name.
  */
 async function hubNames(hre: HardhatRuntimeEnvironment, name: string): Promise<string | undefined> {
-  const hub = await hre.ethers.getContractAt('Hub', hre.helpers.contractDeployments.contracts['Hub'].evmAddress);
+  const hubAddress = recordedHub(hre);
+  if (hubAddress === undefined) return undefined;
+  const hub = await hre.ethers.getContractAt('Hub', hubAddress);
   return (await hub['isContract(string)'](name)) ? await hub.getContractAddress(name) : undefined;
 }
 
@@ -411,7 +427,8 @@ async function requireReductionStorage(
 ): Promise<string | undefined> {
   const name = 'PublishingPoolReductionStorage';
   const file = `deployments/${hre.network.name}_contracts.json`;
-  const hubAddress = hre.helpers.contractDeployments.contracts['Hub'].evmAddress;
+  // Undefined on a network with no Hub yet: none names anything, and nothing is read.
+  const hubAddress = recordedHub(hre);
   const never =
     `A ${name} is never redeployed or replaced: it holds every base spend recorded so far, and a new one starts ` +
     'empty, so every epoch those spends reduced would pay them twice, from the publishing pool and from the ' +
@@ -431,7 +448,8 @@ async function requireReductionStorage(
         (named !== undefined
           ? `The Hub ${hubAddress} names ${named}: record it (contracts.${name}, at ${named}, deployed true), so this ` +
             'run reuses it, and run the deploy again.'
-          : `The Hub ${hubAddress} names none. If this network had one, have the Hub owner register it again and ` +
+          : `${hubAddress === undefined ? `${file} records no deployed Hub, so none names one` : `The Hub ${hubAddress} names none`}. ` +
+            'If this network had one, have the Hub owner register it again and ' +
             `record it (contracts.${name}, at its address, deployed true). Only if it never had one, record that: ` +
             `contracts.${name} with evmAddress 0x0000000000000000000000000000000000000000 and deployed false, so ` +
             '052g deploys the first one. Then run the deploy again.'),
@@ -447,8 +465,11 @@ async function requireReductionStorage(
     }
     if (named === undefined || named.toLowerCase() !== recorded.toLowerCase()) {
       throw new Error(
-        `${file} records ${name} at ${recorded}, but the Hub ${hubAddress} ` +
-          `${named === undefined ? `names no ${name}` : `names ${named}`}. ${never} ` +
+        `${file} records ${name} at ${recorded}, but ` +
+          (hubAddress === undefined
+            ? 'records no deployed Hub that could name it'
+            : `the Hub ${hubAddress} ${named === undefined ? `names no ${name}` : `names ${named}`}`) +
+          `. ${never} ` +
           (named === undefined
             ? 'Send the Hub transaction the run that deployed it printed, if it printed one and it was never sent, ' +
               `or have the Hub owner register it (Hub.setContractAddress("${name}", ${recorded})), and run the ` +
