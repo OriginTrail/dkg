@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import {
-  existsSync as fileExists, mkdtempSync, readFileSync as readFileText, rmSync, utimesSync, writeFileSync as writeFileText,
+  existsSync as fileExists, mkdirSync, mkdtempSync, readFileSync as readFileText, rmSync, utimesSync, writeFileSync as writeFileText,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -2658,6 +2658,21 @@ describe('acquireUpdateLock: lock file recovery', () => {
     expect(logs).toEqual(['Auto-update: could not acquire lock (EIO), skipping']);
   });
 
+  it('reports the write error when closing fails as well, closing once and removing the lock', async () => {
+    const closed: number[] = [];
+    _autoUpdateIo.writeFileSync = (() => { throw fsError('ENOSPC', 'write'); }) as any;
+    _autoUpdateIo.closeSync = ((fd: number) => {
+      closed.push(fd);
+      origIo.closeSync(fd);
+      throw fsError('EIO', 'close');
+    }) as any;
+
+    expect(await acquireUpdateLock(log)).toBe(false);
+    expect(fileExists(lockPath)).toBe(false);
+    expect(closed).toHaveLength(1);
+    expect(logs).toEqual(['Auto-update: could not acquire lock (ENOSPC), skipping']);
+  });
+
   it.each([
     ['an empty', 'empty', ''],
     ['a malformed', 'malformed', 'not-a-lock-token'],
@@ -2717,6 +2732,98 @@ describe('acquireUpdateLock: lock file recovery', () => {
     expect(await acquireUpdateLock(log)).toBe(false);
     expect(unlinks).toBe(1);
     expect(fileExists(lockPath)).toBe(true);
+    expect(fileExists(`${lockPath}.reclaim`)).toBe(false);
     expect(logs).toEqual(['Auto-update: could not remove a stale update lock (EACCES), skipping']);
+  });
+
+  /** Another updater process clears the old lock and puts its own in place. */
+  function otherUpdaterTakesOver(): string {
+    const token = `${OTHER_PID}:${Date.now()}:bbbbbbbb`;
+    rmSync(lockPath, { force: true });
+    writeFileText(lockPath, token);
+    return token;
+  }
+
+  it('keeps the lock another updater takes while this one waits on a delayed stat of the old lock', async () => {
+    lockHolder('alive');
+    writeLock('', NOV_27);
+    let otherToken = '';
+    _autoUpdateIo.stat = (async (path: string) => {
+      const oldLock = await origIo.stat(path);
+      if (!otherToken) {
+        otherToken = otherUpdaterTakesOver();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      return oldLock;
+    }) as any;
+
+    expect(await acquireUpdateLock(log)).toBe(false);
+    expect(readFileText(lockPath, 'utf-8')).toBe(otherToken);
+    expect(logs).toEqual(['Auto-update: another update process holds the lock, skipping']);
+  });
+
+  it('keeps the lock another updater takes after this one read the old lock', async () => {
+    lockHolder('alive');
+    writeLock('', NOV_27);
+    let otherToken = '';
+    _autoUpdateIo.readFileSync = ((...args: any[]) => {
+      const content = origIo.readFileSync(...args);
+      if (!otherToken) otherToken = otherUpdaterTakesOver();
+      return content;
+    }) as any;
+    const unlink = vi.spyOn(_autoUpdateIo, 'unlinkSync');
+
+    expect(await acquireUpdateLock(log)).toBe(false);
+    expect(unlink).not.toHaveBeenCalled();
+    expect(readFileText(lockPath, 'utf-8')).toBe(otherToken);
+    expect(logs).toEqual(['Auto-update: another update process holds the lock, skipping']);
+  });
+
+  it('leaves a stale lock alone while another process is removing it', async () => {
+    writeLock('', NOV_27);
+    mkdirSync(`${lockPath}.reclaim`);
+
+    expect(await acquireUpdateLock(log)).toBe(false);
+    expect(readFileText(lockPath, 'utf-8')).toBe('');
+    expect(fileExists(`${lockPath}.reclaim`)).toBe(true);
+    expect(logs).toEqual(['Auto-update: another update process is clearing a stale update lock, skipping']);
+  });
+
+  it('removes a guard left by a process that died while removing a stale lock', async () => {
+    writeLock('', NOV_27);
+    const guard = `${lockPath}.reclaim`;
+    const madeAt = minutesAgo(2);
+    mkdirSync(guard);
+    utimesSync(guard, madeAt, madeAt);
+
+    expect(await acquireUpdateLock(log)).toBe(true);
+    expect(holdsLock()).toBe(true);
+    expect(fileExists(guard)).toBe(false);
+    expect(logs).toEqual([
+      `Auto-update: removed a leftover update lock guard (made ${madeAt.toISOString()})`,
+      'Auto-update: removed a stale empty update lock (last written 2026-11-27T15:24:15.000Z), retrying',
+    ]);
+  });
+
+  it('takes the lock when its holder releases it during the check', async () => {
+    lockHolder('alive');
+    writeLock(`${OTHER_PID}:${Date.now()}:abcd1234`, new Date());
+    _autoUpdateIo.stat = (async (path: string) => {
+      rmSync(lockPath, { force: true });
+      return origIo.stat(path);
+    }) as any;
+
+    expect(await acquireUpdateLock(log)).toBe(true);
+    expect(holdsLock()).toBe(true);
+    expect(logs).toEqual([]);
+  });
+
+  it('gives up after a few rounds when the lock keeps changing', async () => {
+    writeLock('', NOV_27);
+    _autoUpdateIo.statSync = (() => ({ ino: -1, size: -1, mtimeMs: -1 })) as any;
+
+    expect(await acquireUpdateLock(log)).toBe(false);
+    expect(readFileText(lockPath, 'utf-8')).toBe('');
+    expect(logs).toEqual(['Auto-update: the update lock kept changing, skipping']);
   });
 });
