@@ -48,5 +48,5 @@ func.dependencies = [
   // 10.4.0 — the storage it records base service spends in (052g): a run that
   // deploys this build deploys that storage too, or reuses the one the Hub
   // names. It is read from the Hub at each use, so the order does not matter.
-  'PublishingPoolReductionStorage',
+  'ServiceSpendingStorage',
 ];

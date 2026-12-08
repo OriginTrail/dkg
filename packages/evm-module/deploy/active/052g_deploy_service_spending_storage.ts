@@ -4,12 +4,12 @@ import { DeployFunction } from 'hardhat-deploy/types';
 import { SERVICE_SPENDING_MAINNETS, skipsServiceSpending } from '../../utils/conviction-service-deploy';
 
 /**
- * V10 — deploys `PublishingPoolReductionStorage` 1.0.0: what the Conviction
- * Accounts that `PublishingConviction` 10.0.8 or 10.1.0 booked in full up front
- * spend on services from their base allowance, the cap per billing window on
- * that spend, and what it takes out of each epoch's publishing pool.
- * `PublishingConviction` 10.4.0 records the spends, and `StakingV10` and
- * `StakingKPI` 10.2.0 read each epoch's pool net of them.
+ * V10 — deploys `ServiceSpendingStorage` 1.0.0: what the Conviction Accounts
+ * that `PublishingConviction` 10.0.8 or 10.1.0 booked in full up front spend on
+ * services from their base allowance, epoch by epoch, and the cap per billing
+ * window on that spend. `PublishingConviction` 10.4.0 records the spends, and
+ * `StakingV10` and `StakingKPI` 10.2.0 read each epoch's publishing pool net of
+ * them: that TRAC is paid from the query/inference pool instead.
  *
  * It is registered in the Hub's contract set. It has no `initialize()` and no
  * parameters in `deployments/parameters.json`: the cap is 0 when it deploys, so
@@ -23,7 +23,7 @@ import { SERVICE_SPENDING_MAINNETS, skipsServiceSpending } from '../../utils/con
  * the steps does not matter.
  *
  * It is never redeployed, replaced or dropped once deployed: a new one starts
- * empty, so every epoch the recorded spends reduced would pay them twice. 000
+ * empty, so every epoch the recorded spends came from would pay them twice. 000
  * refuses a run that would deploy another beside the one the Hub names or the
  * deployments file records, or redeploy the recorded one, and a run that would
  * leave a `StakingV10` or a `StakingKPI` older than 10.2.0 beside it, from its
@@ -35,7 +35,7 @@ import { SERVICE_SPENDING_MAINNETS, skipsServiceSpending } from '../../utils/con
 const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
   if (skipsServiceSpending(hre)) {
     console.log(
-      `[PublishingPoolReductionStorage] ${hre.network.name}: Conviction Account service spending is not ` +
+      `[ServiceSpendingStorage] ${hre.network.name}: Conviction Account service spending is not ` +
         `deployed on this mainnet network (only on ${SERVICE_SPENDING_MAINNETS.join(' and ')}), so this step ` +
         'is skipped.',
     );
@@ -43,10 +43,10 @@ const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
   }
 
   await hre.helpers.deploy({
-    newContractName: 'PublishingPoolReductionStorage',
+    newContractName: 'ServiceSpendingStorage',
   });
 };
 
 export default func;
-func.tags = ['PublishingPoolReductionStorage', 'v10'];
+func.tags = ['ServiceSpendingStorage', 'v10'];
 func.dependencies = ['ServiceSpendingBuilds', 'Hub', 'Chronos'];

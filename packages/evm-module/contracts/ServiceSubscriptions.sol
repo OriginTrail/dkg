@@ -105,8 +105,8 @@ import {ECDSA} from "solady/src/utils/ECDSA.sol";
  *     full pays for services from its current window's base only up to a cap
  *     per window, then from its top-up buffer (1.4.0, with
  *     `PublishingConviction` 10.4.0). Its base allowance is already the staker
- *     pool's, so `PublishingConviction` has the base part taken back out of
- *     the staker pool (`PublishingPoolReductionStorage`), and the cost, booked
+ *     pool's, so `PublishingConviction` records the base part as moved from
+ *     the staker pool (`ServiceSpendingStorage`), and the cost, booked
  *     here in the query/inference pool, is counted once. The cap is 0 at
  *     deploy, and then the buffer alone pays. Its owner opts
  *     it in as any other, `currentWindowAllowance` reports the base a spend
@@ -162,7 +162,7 @@ contract ServiceSubscriptions is
     //           base a spend may take.
     //   1.4.0 — with `PublishingConviction` 10.4.0, an account scheduled in
     //           full pays for services from its current window's base up to
-    //           the cap per window (`PublishingPoolReductionStorage`, 0 at
+    //           the cap per window (`ServiceSpendingStorage`, 0 at
     //           deploy), then from its top-up buffer. `currentWindowAllowance`
     //           reports the base a service spend may take, read from
     //           `PublishingConviction.serviceBaseRemaining`, the formula the

@@ -9,7 +9,7 @@ import * as path from 'path';
 import { ethers } from 'ethers';
 
 import type { HubLib } from '../../../typechain/contracts/storage/Hub';
-import { MINIMUM_VERSIONS, atLeastVersion, errorMessage, poolReductionsWork, servicePairWorks } from '../contracts';
+import { MINIMUM_VERSIONS, atLeastVersion, errorMessage, serviceSpendingWorks, servicePairWorks } from '../contracts';
 import { field, rpc } from '../network';
 import { requireParameter } from '../parameters';
 import { toJson } from '../report';
@@ -174,18 +174,18 @@ export async function phaseHub(ctx: Ctx): Promise<void> {
   for (const n of ['StakingV10', 'StakingKPI']) {
     check(`${n} is ${MINIMUM_VERSIONS[n]} or later`, atLeastVersion(versions[n], MINIMUM_VERSIONS[n]), versions[n]);
   }
-  const reductionsInHub = await stack.holds('PublishingPoolReductionStorage');
+  const spendingInHub = await stack.holds('ServiceSpendingStorage');
   check(
-    'PublishingConviction 10.4.0 or later has PublishingPoolReductionStorage and StakingV10 and StakingKPI 10.2.0 or later beside it, and the storage no older reader',
-    poolReductionsWork(versions as { PublishingConviction: string; StakingV10: string; StakingKPI: string }, reductionsInHub),
-    `storage ${reductionsInHub ? 'in the Hub' : 'not in the Hub'}; StakingV10 ${versions.StakingV10}, StakingKPI ${versions.StakingKPI}`,
+    'PublishingConviction 10.4.0 or later has ServiceSpendingStorage and StakingV10 and StakingKPI 10.2.0 or later beside it, and the storage no older reader',
+    serviceSpendingWorks(versions as { PublishingConviction: string; StakingV10: string; StakingKPI: string }, spendingInHub),
+    `storage ${spendingInHub ? 'in the Hub' : 'not in the Hub'}; StakingV10 ${versions.StakingV10}, StakingKPI ${versions.StakingKPI}`,
   );
-  if (reductionsInHub) {
-    const reductions = await ctx.hre.ethers.getContractAt(
+  if (spendingInHub) {
+    const spending = await ctx.hre.ethers.getContractAt(
       ['function baseServiceCapPerWindow() view returns (uint96)'],
-      await stack.addr('PublishingPoolReductionStorage'),
+      await stack.addr('ServiceSpendingStorage'),
     );
-    const cap: bigint = await reductions.getFunction('baseServiceCapPerWindow').staticCall();
+    const cap: bigint = await spending.getFunction('baseServiceCapPerWindow').staticCall();
     check('the cap on base service spending is 0, as the deploy leaves it', cap === 0n, `${cap} wei`);
   }
   check(

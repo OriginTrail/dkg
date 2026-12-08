@@ -16,7 +16,7 @@ import {RandomSamplingStorage} from "./storage/RandomSamplingStorage.sol";
 import {EpochStorage} from "./storage/EpochStorage.sol";
 import {Chronos} from "./storage/Chronos.sol";
 import {QueryInferenceStorage} from "./storage/QueryInferenceStorage.sol";
-import {PublishingPoolReductionStorage} from "./storage/PublishingPoolReductionStorage.sol";
+import {ServiceSpendingStorage} from "./storage/ServiceSpendingStorage.sol";
 import {ContractStatus} from "./abstract/ContractStatus.sol";
 import {IInitializable} from "./interfaces/IInitializable.sol";
 import {INamed} from "./interfaces/INamed.sol";
@@ -188,22 +188,22 @@ contract StakingV10 is INamed, IVersioned, ContractStatus, IInitializable {
     //   10.2.0 — The publishing pool net of service spends from scheduled
     //           Conviction Accounts:
     //           * A node's share of the publishing pool for epoch e is taken
-    //             from the pool less `epochReduction(e)` of the Hub's
-    //             `PublishingPoolReductionStorage`, and from 0 when the
-    //             reduction is the larger. `PublishingConviction` 10.4.0
+    //             from the pool less `epochServiceSpend(e)` of the Hub's
+    //             `ServiceSpendingStorage`, and from 0 when the
+    //             spend is the larger. `PublishingConviction` 10.4.0
     //             records there what an account that 10.0.8 or 10.1.0 booked in
     //             full up front spends on services from its base allowance,
-    //             along the curve its window was booked on; that money is paid
-    //             from the query/inference pool instead. A reduction is
+    //             along the curve its window was booked on; that TRAC is paid
+    //             from the query/inference pool instead. A spend is
     //             written only for an epoch that has not ended, so a claim,
     //             which reads only ended epochs, always reads it whole.
     //           * A claim reads the storage from the Hub, as it reads the
     //             settlement, once per claim; where the Hub holds none, the
     //             rewards are those of 10.1.0. The new
-    //             `publishingPoolReductionStorage()` view names it, and the
+    //             `serviceSpendingStorage()` view names it, and the
     //             storage takes spends only while it does.
     //           * Once the Hub names that storage, no StakingV10 older than
-    //             this one may be registered: it would pay the reduced epochs
+    //             this one may be registered: it would pay those epochs' pools
     //             in full, so the spends would be paid twice.
     string private constant _VERSION = "10.2.0";
 
@@ -228,11 +228,11 @@ contract StakingV10 is INamed, IVersioned, ContractStatus, IInitializable {
     /// @dev 10.2.0 — what a claim reads beside `EpochStorage` (`_claimPools`):
     ///      the first epoch that takes the query/inference pool
     ///      (`type(uint256).max` for none), its settlement, and the storage of
-    ///      the publishing pool's reductions (0 for none).
+    ///      the service spends (0 for none).
     struct ClaimPools {
         uint256 qiFromEpoch;
         QueryInferenceSettlement settlement;
-        PublishingPoolReductionStorage reductions;
+        ServiceSpendingStorage spending;
     }
 
     // ========================================================================
@@ -407,13 +407,13 @@ contract StakingV10 is INamed, IVersioned, ContractStatus, IInitializable {
         return settlement.queryInferenceStorage();
     }
 
-    /// @notice What the service spends of scheduled Conviction Accounts take
-    ///         out of each epoch's publishing pool (10.2.0), read from the Hub
+    /// @notice What scheduled Conviction Accounts spend on services from each
+    ///         epoch's publishing pool (10.2.0), read from the Hub
     ///         at each claim; 0 where the Hub holds none. The storage takes
     ///         spends only while this names it.
-    function publishingPoolReductionStorage() public view returns (PublishingPoolReductionStorage) {
-        if (!hub.isContract("PublishingPoolReductionStorage")) return PublishingPoolReductionStorage(address(0));
-        return PublishingPoolReductionStorage(hub.getContractAddress("PublishingPoolReductionStorage"));
+    function serviceSpendingStorage() public view returns (ServiceSpendingStorage) {
+        if (!hub.isContract("ServiceSpendingStorage")) return ServiceSpendingStorage(address(0));
+        return ServiceSpendingStorage(hub.getContractAddress("ServiceSpendingStorage"));
     }
 
     function name() external pure virtual override returns (string memory) {
@@ -899,8 +899,8 @@ contract StakingV10 is INamed, IVersioned, ContractStatus, IInitializable {
      *      95k gas per scored epoch before the query/inference pool and about
      *      114k once the pool is active, more for a node with value after a run
      *      of epochs with none, so a position is to be claimed at least every 100
-     *      scored epochs. From 10.2.0 each epoch also reads its reduction from
-     *      `PublishingPoolReductionStorage` where the Hub names one, about 3k
+     *      scored epochs. From 10.2.0 each epoch also reads its service spend from
+     *      `ServiceSpendingStorage` where the Hub names one, about 3k
      *      gas of those figures.
      */
     // The first arg (the staker address) is intentionally UNNAMED: it is
@@ -1338,7 +1338,7 @@ contract StakingV10 is INamed, IVersioned, ContractStatus, IInitializable {
      *      score in it, so a node with such a gross never takes the early
      *      return above.
      *
-     *      10.2.0 — the publishing pool is read net of `pools.reductions`'
+     *      10.2.0 — the publishing pool is read net of `pools.spending`'
      *      entry for `e` (none where it is unset), and as 0 when that is the
      *      larger. The readers come in one `ClaimPools`, read once per claim.
      */
@@ -1356,9 +1356,9 @@ contract StakingV10 is INamed, IVersioned, ContractStatus, IInitializable {
             uint256 allNodesScore18 = randomSamplingStorage.getAllNodesEpochScore(e);
             if (allNodesScore18 > 0) {
                 uint256 pool = epochStorage.getEpochPool(EPOCH_POOL_INDEX, e);
-                if (address(pools.reductions) != address(0)) {
-                    uint256 reduction = pools.reductions.epochReduction(e);
-                    pool = pool > reduction ? pool - reduction : 0;
+                if (address(pools.spending) != address(0)) {
+                    uint256 spent = pools.spending.epochServiceSpend(e);
+                    pool = pool > spent ? pool - spent : 0;
                 }
                 uint256 grossNodeRewards = (pool * nodeScore18) / allNodesScore18;
                 if (e >= pools.qiFromEpoch) {
@@ -1426,12 +1426,12 @@ contract StakingV10 is INamed, IVersioned, ContractStatus, IInitializable {
 
     /// @dev 10.2.0 — what a claim reads beside `EpochStorage`, once per claim:
     ///      the query/inference pool's activation epoch and settlement
-    ///      (`_queryInferenceFrom`), and the storage of the publishing pool's
-    ///      reductions (`publishingPoolReductionStorage`). One memory record,
+    ///      (`_queryInferenceFrom`), and the storage of the service spends
+    ///      (`serviceSpendingStorage`). One memory record,
     ///      so the claim loop keeps one slot on the stack for the three.
     function _claimPools() internal view returns (ClaimPools memory pools) {
         (pools.qiFromEpoch, pools.settlement) = _queryInferenceFrom();
-        pools.reductions = publishingPoolReductionStorage();
+        pools.spending = serviceSpendingStorage();
     }
 
     /**

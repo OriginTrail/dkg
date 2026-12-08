@@ -30,7 +30,7 @@ const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
 export default func;
 func.tags = ['StakingV10', 'v10'];
 func.dependencies = [
-  // 10.2.0 — 000 first: once the Hub names a `PublishingPoolReductionStorage`,
+  // 10.2.0 — 000 first: once the Hub names a `ServiceSpendingStorage`,
   // no StakingV10 older than 10.2.0 may be left, and the run is refused before
   // anything deploys when it would.
   'ServiceSpendingBuilds',
@@ -59,7 +59,7 @@ func.dependencies = [
   // dependencies here: a staking-only deploy runs without the pool, as on a
   // mainnet network other than Base and Gnosis, where 052c to 052f are
   // skipped. `998b` activates the pool once this contract reads it.
-  // 10.2.0 — a claim reads `PublishingPoolReductionStorage` (052g) from the
+  // 10.2.0 — a claim reads `ServiceSpendingStorage` (052g) from the
   // Hub the same way, and reads each epoch's publishing pool net of it where
   // the Hub holds it. Not a dependency, for the same reason.
 ];

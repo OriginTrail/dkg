@@ -2620,7 +2620,7 @@ describe('@unit DKGStakingConvictionNFT', () => {
       // new entry point (+ the #1297 boost-expiry fix) from 10.0.5, runs its
       // operator-fee withdrawal and V8 drains in StakingV10Ledger from 10.0.6,
       // pays the query/inference pool (OT-RFC-27) from 10.1.0, and reads each
-      // epoch's publishing pool net of PublishingPoolReductionStorage from 10.2.0.
+      // epoch's publishing pool net of ServiceSpendingStorage from 10.2.0.
       expect(await NFT.version()).to.equal('10.0.3');
       expect(await StakingV10Contract.version()).to.equal('10.2.0');
     });

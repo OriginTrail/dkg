@@ -131,18 +131,18 @@ export type PoolShare = {
 
 /**
  * The publishing pool of epoch `e` as `StakingV10` pays it: from 10.2.0, net of
- * what the Hub's `PublishingPoolReductionStorage`, where it holds one, took out
- * of it for accounts scheduled in full paying for services from their base, and
- * 0 when that is the larger. An older `StakingV10` reads the pool in full.
+ * what accounts scheduled in full spent from it on services from their base, as
+ * the Hub's `ServiceSpendingStorage` records where it holds one, and 0 when that
+ * is the larger. An older `StakingV10` reads the pool in full.
  */
 export async function publishingPoolOf(c: Contracts, e: bigint): Promise<bigint> {
   const pool = await c.es.getEpochPool(1, e);
   if (!atLeastVersion(await c.sv10.version(), '10.2.0')) return pool;
-  const storage = await c.sv10.publishingPoolReductionStorage();
+  const storage = await c.sv10.serviceSpendingStorage();
   if (storage === ethers.ZeroAddress) return pool;
-  const reductions = new ethers.Contract(storage, ['function epochReduction(uint256) view returns (uint96)'], c.es.runner);
-  const reduction: bigint = await reductions.getFunction('epochReduction').staticCall(e);
-  return pool > reduction ? pool - reduction : 0n;
+  const spending = new ethers.Contract(storage, ['function epochServiceSpend(uint256) view returns (uint96)'], c.es.runner);
+  const spent: bigint = await spending.getFunction('epochServiceSpend').staticCall(e);
+  return pool > spent ? pool - spent : 0n;
 }
 
 /** A position's reward in epoch `e` with the pool and without it: the share of the pool it is paid. */

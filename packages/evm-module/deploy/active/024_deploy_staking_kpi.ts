@@ -31,6 +31,6 @@ func.dependencies = [
   // Gnosis, this contract wires 0.
   'QueryInferenceSettlement',
   // 10.2.0 — getNetNodeRewards reads each epoch's publishing pool net of
-  // `PublishingPoolReductionStorage` (052g), which it reads from the Hub at
+  // `ServiceSpendingStorage` (052g), which it reads from the Hub at
   // each use, so the storage need not deploy first.
 ];

@@ -11,7 +11,7 @@ All notable changes to the DKG V10 node are documented here. The format is based
   current window's base, up to a cap per window, and then from its top-up
   buffer, once `PublishingConviction` 10.4.0, `ServiceSubscriptions` 1.4.0,
   `StakingV10` 10.2.0, `StakingKPI` 10.2.0 and the new
-  `PublishingPoolReductionStorage` 1.0.0 are deployed. The Hub owner sets the
+  `ServiceSpendingStorage` 1.0.0 are deployed. The Hub owner sets the
   cap (`setBaseServiceCapPerWindow`); it is 0 when the storage deploys, and
   while it is 0 the buffer alone pays. The 10.0.8 schedule already booked the
   base to the staker pool, so the storage records each base spend epoch by

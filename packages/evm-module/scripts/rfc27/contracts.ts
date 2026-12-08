@@ -129,7 +129,7 @@ export function servicePairWorks(subscriptions: string, publishing: string): boo
 }
 
 /**
- * Whether the readers of `PublishingPoolReductionStorage` go with what the Hub
+ * Whether the readers of `ServiceSpendingStorage` go with what the Hub
  * holds, as step 000 of the deploy requires: a `PublishingConviction` from
  * 10.4.0 on records base service spends there, so it needs the storage in the
  * Hub and a `StakingV10` and a `StakingKPI` from 10.2.0 on, which read each
@@ -137,7 +137,7 @@ export function servicePairWorks(subscriptions: string, publishing: string): boo
  * `StakingV10` or `StakingKPI` older than 10.2.0 is beside it, whatever
  * `PublishingConviction` it holds, or a claim would pay those spends twice.
  */
-export function poolReductionsWork(
+export function serviceSpendingWorks(
   versions: { PublishingConviction: string; StakingV10: string; StakingKPI: string },
   storageInHub: boolean,
 ): boolean {

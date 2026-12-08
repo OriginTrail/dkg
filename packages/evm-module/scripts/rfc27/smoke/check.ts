@@ -4,7 +4,7 @@
 
 import { ethers } from 'ethers';
 
-import { MINIMUM_VERSIONS, NEW_CONTRACTS, atLeastVersion, poolReductionsWork, servicePairWorks } from '../contracts';
+import { MINIMUM_VERSIONS, NEW_CONTRACTS, atLeastVersion, serviceSpendingWorks, servicePairWorks } from '../contracts';
 import { requireParameter } from '../parameters';
 import { fmt, iso, span } from '../report';
 import { MIN_EPOCH_LEFT, NOTHING_YET, Progress, needsOf, plannedAmounts, requestPlan, planValue } from './config';
@@ -43,11 +43,11 @@ export async function checkDeployment(ctx: PoolCtx, current: bigint): Promise<{ 
     servicePairWorks(versions.ServiceSubscriptions, versions.PublishingConviction),
     `${versions.ServiceSubscriptions} beside ${versions.PublishingConviction}`,
   );
-  const reductionsInHub = await stack.holds('PublishingPoolReductionStorage');
+  const spendingInHub = await stack.holds('ServiceSpendingStorage');
   report.check(
-    'PublishingConviction 10.4.0 or later has PublishingPoolReductionStorage and StakingV10 and StakingKPI 10.2.0 or later beside it, and the storage no older reader',
-    poolReductionsWork(versions as { PublishingConviction: string; StakingV10: string; StakingKPI: string }, reductionsInHub),
-    `storage ${reductionsInHub ? 'in the Hub' : 'not in the Hub'}; StakingV10 ${versions.StakingV10}, StakingKPI ${versions.StakingKPI}`,
+    'PublishingConviction 10.4.0 or later has ServiceSpendingStorage and StakingV10 and StakingKPI 10.2.0 or later beside it, and the storage no older reader',
+    serviceSpendingWorks(versions as { PublishingConviction: string; StakingV10: string; StakingKPI: string }, spendingInHub),
+    `storage ${spendingInHub ? 'in the Hub' : 'not in the Hub'}; StakingV10 ${versions.StakingV10}, StakingKPI ${versions.StakingKPI}`,
   );
   report.set('versions', versions);
 

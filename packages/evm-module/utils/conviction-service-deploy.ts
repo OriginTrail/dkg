@@ -6,7 +6,7 @@ import { HardhatRuntimeEnvironment } from 'hardhat/types';
 // ServiceSubscriptions, StakingV10 or StakingKPI the Hub does not name, leave a
 // ServiceSubscriptions and a PublishingConviction that do not work together,
 // leave a PublishingConviction 10.4.0 or later without the contracts it needs,
-// redeploy or replace a PublishingPoolReductionStorage, or leave a StakingV10 or
+// redeploy or replace a ServiceSpendingStorage, or leave a StakingV10 or
 // a StakingKPI that does not read it; 052d (ServiceSubscriptions) reads the
 // PublishingConviction build a run leaves, and 052e (QueryInferenceStorage) the
 // StakingKPI build a run keeps. `skipsServiceSpending` says where 000, 052c to
@@ -192,17 +192,17 @@ export async function publishingConvictionAfterRun(
  *     above.
  *   - `PublishingConviction` 10.4.0 or later lets an account scheduled in full
  *     spend its base on services, up to the cap that
- *     `PublishingPoolReductionStorage` (052g) holds, which takes the spend back
- *     out of the publishing pool. So it needs `ServiceSubscriptions` 1.4.0 or
+ *     `ServiceSpendingStorage` (052g) holds, which records the spend as moved
+ *     from the publishing pool. So it needs `ServiceSubscriptions` 1.4.0 or
  *     later, and a `StakingV10` and a `StakingKPI` from 10.2.0 on, which read
- *     each epoch's pool net of what the storage took out. Below 10.2.0 a claim
+ *     each epoch's pool net of what the storage records. Below 10.2.0 a claim
  *     would pay the spend from the publishing pool as well as from the
  *     query/inference pool. The storage itself is deployed in the run (052g),
  *     or reused where the Hub names it.
- *   - A `PublishingPoolReductionStorage` is never redeployed or replaced, and
+ *   - A `ServiceSpendingStorage` is never redeployed or replaced, and
  *     the Hub never names one beside a `StakingV10` or `StakingKPI` older than
  *     10.2.0: a new storage starts empty, and an older build does not read it,
- *     so either way every epoch it reduced would pay its spends twice. So a
+ *     so either way every epoch its spends came from would pay them twice. So a
  *     recorded storage must be the one the Hub names, and is reused, never
  *     redeployed; a storage the Hub names must be recorded; and a run that
  *     would leave either build below 10.2.0 is refused, whatever
@@ -224,7 +224,7 @@ export async function publishingConvictionAfterRun(
  *     and not registered, so neither its version nor the pair says what the
  *     Hub will name.
  * Set the entry's `deployed` to false, so the run redeploys it (a
- * `PublishingPoolReductionStorage` excepted: each refusal says what to do), and
+ * `ServiceSpendingStorage` excepted: each refusal says what to do), and
  * run the deploy again. It reads nothing on a mainnet network that
  * `skipsServiceSpending` names, where 052c to 052g deploy nothing, or on a
  * development network, where a run reuses nothing: step 001 clears the record,
@@ -302,12 +302,12 @@ export async function requireServiceSpendingBuilds(hre: HardhatRuntimeEnvironmen
     );
   }
 
-  await requirePublishingPoolReductions(hre, publishingAfter, subscriptions, staking);
+  await requireServiceSpendingReaders(hre, publishingAfter, subscriptions, staking);
 }
 
 /**
  * The rules of `PublishingConviction` 10.4.0 and of the
- * `PublishingPoolReductionStorage` it writes (see `requireServiceSpendingBuilds`).
+ * `ServiceSpendingStorage` it writes (see `requireServiceSpendingBuilds`).
  * The Hub names a storage now, or 052g deploys and registers the first one, in
  * this run or a later one, so no `StakingV10` or `StakingKPI` older than 10.2.0
  * is left in either case, and a `PublishingConviction` from 10.4.0 on is left
@@ -315,7 +315,7 @@ export async function requireServiceSpendingBuilds(hre: HardhatRuntimeEnvironmen
  * the Hub will name once the run's contracts are registered; a reused
  * `StakingKPI`, as a reused `StakingV10`, must be the one the Hub names.
  */
-async function requirePublishingPoolReductions(
+async function requireServiceSpendingReaders(
   hre: HardhatRuntimeEnvironment,
   publishing: { version: string; address?: string },
   subscriptions: { version: string; address?: string },
@@ -337,7 +337,7 @@ async function requirePublishingPoolReductions(
   const kpi = await reusedDeployment(hre, 'StakingKPI');
   if (kpi) await requireRegistered(hre, 'StakingKPI', kpi.address);
 
-  const named = await requireReductionStorage(hre, publishing);
+  const named = await requireServiceSpendingStorage(hre, publishing);
 
   const stakingAfter: { version: string; address?: string } = reusedStaking ?? {
     version: await checkoutVersion(hre, 'StakingV10'),
@@ -353,10 +353,10 @@ async function requirePublishingPoolReductions(
 
   if (named !== undefined && old.length > 0) {
     throw new Error(
-      `The Hub on ${hre.network.name} names PublishingPoolReductionStorage ${named}, so StakingV10 and StakingKPI ` +
+      `The Hub on ${hre.network.name} names ServiceSpendingStorage ${named}, so StakingV10 and StakingKPI ` +
         'must be 10.2.0 or later there for good, but this run would leave ' +
         old.map((r) => `${r.name} ${r.after.version} (${where(r.after.address)})`).join(' and ') +
-        `, which ${old.length > 1 ? 'do' : 'does'} not read it, so each epoch it reduced would count in full: a ` +
+        `, which ${old.length > 1 ? 'do' : 'does'} not read it, so each epoch its spends came from would count in full: a ` +
         'StakingV10 would pay the spends recorded there twice, from the publishing pool and from the ' +
         'query/inference pool, and a StakingKPI would report more than a claim pays. ' +
         redeploy(old),
@@ -376,8 +376,8 @@ async function requirePublishingPoolReductions(
           missing.map((m) => `${m.name} ${m.needs} or later`).join(', ') +
           ` on ${hre.network.name}, but this run would leave ` +
           missing.map((m) => `${m.name} ${m.after.version} (${where(m.after.address)})`).join(', ') +
-          '. It lets an account scheduled in full spend its base on services up to the cap, and the storage takes ' +
-          'that spend back out of the publishing pool, so a StakingV10 that does not read the storage would pay it ' +
+          '. It lets an account scheduled in full spend its base on services up to the cap, and the storage records ' +
+          'that spend as moved from the publishing pool, so a StakingV10 that does not read the storage would pay it ' +
           'twice, a StakingKPI that does not would report more than a claim pays, and a ServiceSubscriptions before ' +
           '1.4.0 would report no base for such an account. ' +
           redeploy(missing),
@@ -387,10 +387,10 @@ async function requirePublishingPoolReductions(
 
   if (old.length > 0) {
     throw new Error(
-      `The Hub on ${hre.network.name} names no PublishingPoolReductionStorage yet. 052g deploys the first one and ` +
+      `The Hub on ${hre.network.name} names no ServiceSpendingStorage yet. 052g deploys the first one and ` +
         'registers it, in this run or a later one, and the Hub never names one beside a StakingV10 or StakingKPI ' +
         'older than 10.2.0, which do not read it: once a PublishingConviction from 10.4.0 on records spends there, ' +
-        'each epoch they reduced would count in full. So both come to 10.2.0 or later first, but this run would ' +
+        'each epoch they came from would count in full. So both come to 10.2.0 or later first, but this run would ' +
         'leave ' +
         old.map((r) => `${r.name} ${r.after.version} (${where(r.after.address)})`).join(' and ') +
         '. ' +
@@ -400,7 +400,7 @@ async function requirePublishingPoolReductions(
 }
 
 /**
- * The `PublishingPoolReductionStorage` the Hub names, checked against the
+ * The `ServiceSpendingStorage` the Hub names, checked against the
  * deployments file, or undefined where the Hub names none and this run deploys
  * the network's first (052g). The storage holds every base spend recorded so
  * far, and a new one starts empty, so it is never redeployed or replaced:
@@ -421,17 +421,17 @@ async function requirePublishingPoolReductions(
  *     first one. A run by a tag that does not reach 052g would otherwise leave
  *     it without one, and any other would register an empty one beside it.
  */
-async function requireReductionStorage(
+async function requireServiceSpendingStorage(
   hre: HardhatRuntimeEnvironment,
   publishing: { version: string; address?: string },
 ): Promise<string | undefined> {
-  const name = 'PublishingPoolReductionStorage';
+  const name = 'ServiceSpendingStorage';
   const file = `deployments/${hre.network.name}_contracts.json`;
   // Undefined on a network with no Hub yet: none names anything, and nothing is read.
   const hubAddress = recordedHub(hre);
   const never =
     `A ${name} is never redeployed or replaced: it holds every base spend recorded so far, and a new one starts ` +
-    'empty, so every epoch those spends reduced would pay them twice, from the publishing pool and from the ' +
+    'empty, so every epoch those spends came from would pay them twice, from the publishing pool and from the ' +
     'query/inference pool.';
   const record = hre.helpers.contractDeployments.contracts[name] as { evmAddress?: string; deployed?: boolean } | undefined;
   // No address, or the zero address: the entry records no storage.

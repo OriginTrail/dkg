@@ -1,9 +1,9 @@
 // Accounts that PublishingConviction 10.0.8 or 10.1.0 scheduled in full pay for
 // services from their current window's base again, up to a cap per window, then
 // from their top-up buffer (PublishingConviction 10.4.0, ServiceSubscriptions
-// 1.4.0, PublishingPoolReductionStorage 1.0.0), end to end on the real account
+// 1.4.0, ServiceSpendingStorage 1.0.0), end to end on the real account
 // and service stacks. Their base is already the staker pool's, so the base part
-// of a spend is taken back out of the staker pool along the curve its window
+// of a spend is recorded as moved from the staker pool along the curve its window
 // was booked on, one amount per epoch, and the cost is counted once, in the
 // query/inference pool.
 //
@@ -13,12 +13,12 @@
 //     under its subscription's epoch, nothing credited to the staker pool, and
 //     the base part recorded along the window's curve;
 //   - the curve mirrors the 10.0.8 booking epoch by epoch: a spend of a
-//     window's whole base takes back exactly what the schedule put in each of
+//     window's whole base moves exactly what the schedule put in each of
 //     its epochs, in every window of the lock, the last with the dust;
-//   - rounding: a window spent in awkward pieces gives back no more than the
+//   - rounding: a window spent in awkward pieces moves no more than the
 //     booking put in its first and middle epochs, at most a few wei a spend
 //     more in its last, and exactly what was spent;
-//   - no reduction reaches an epoch that has ended;
+//   - no spend reaches an epoch that has ended;
 //   - a cap of 0 is 10.3.0: the buffer alone pays, with the same refusal, and
 //     nothing is recorded;
 //   - the cap is the Hub owner's alone, and takes effect only while StakingV10
@@ -31,7 +31,7 @@
 //
 // The buffer-only suite, v10-conviction-scheduled-services.test.ts, runs with
 // the cap at 0, where these accounts pay from their buffer alone. The
-// claims that read the reduced pools are in v10-publishing-pool-reductions.test.ts,
+// claims that read the pools net of the spends are in v10-service-spending-claims.test.ts,
 // and conservation over a whole lock in v10-conviction-conservation.test.ts.
 
 import { SignerWithAddress } from '@nomicfoundation/hardhat-ethers/signers';
@@ -40,11 +40,11 @@ import { expect } from 'chai';
 import { ContractTransactionReceipt } from 'ethers';
 import hre from 'hardhat';
 
-import { PublishingConvictionScheduleHarness, PublishingPoolReductionStorage } from '../typechain';
+import { PublishingConvictionScheduleHarness, ServiceSpendingStorage } from '../typechain';
 import { eventsOf, poolCredits } from './helpers/account-stack';
 import { CLASS_INFERENCE, TRAC, Terms, budget, subscriptionIdOf } from './helpers/conviction-service';
 import { ServiceHelpers, ServiceStack, deployServiceStack, serviceHelpers } from './helpers/conviction-service-stack';
-import { deployScheduleHarness, reductionCurve, registerReductionStorage } from './helpers/scheduled-accounts';
+import { deployScheduleHarness, spendCurve, registerServiceSpendingStorage } from './helpers/scheduled-accounts';
 
 // No discount, so a cost equals its value; the window allowance is 1,000 TRAC,
 // and window 11 books 5 wei of dust on top.
@@ -61,14 +61,14 @@ async function deployFixture() {
   return {
     ...stack,
     Harness: await deployScheduleHarness(stack.Hub),
-    Reductions: await registerReductionStorage(stack.Hub),
+    Spending: await registerServiceSpendingStorage(stack.Hub),
   };
 }
 
 describe('@integration Accounts scheduled in full pay for services from their base up to a cap per window (PublishingConviction 10.4.0)', function () {
   let f: ServiceStack;
   let Harness: PublishingConvictionScheduleHarness;
-  let Reductions: PublishingPoolReductionStorage;
+  let Spending: ServiceSpendingStorage;
   let h: ServiceHelpers;
 
   let epLen: bigint;
@@ -83,7 +83,7 @@ describe('@integration Accounts scheduled in full pay for services from their ba
     const fixture = await loadFixture(deployFixture);
     f = fixture;
     Harness = fixture.Harness;
-    Reductions = fixture.Reductions;
+    Spending = fixture.Spending;
     epLen = await f.Chronos.epochLength();
     lock = await f.Params.publishingConvictionEpochs();
     hubOwner = f.accounts[0];
@@ -110,15 +110,15 @@ describe('@integration Accounts scheduled in full pay for services from their ba
     return { accountId, createdAt, booking };
   };
 
-  const setCap = (cap: bigint) => Reductions.connect(hubOwner).setBaseServiceCapPerWindow(cap);
+  const setCap = (cap: bigint) => Spending.connect(hubOwner).setBaseServiceCapPerWindow(cap);
 
   const curve = (createdAt: bigint, window: bigint, amount: bigint) =>
-    reductionCurve(f.Chronos, createdAt, window, amount, lock, epLen);
+    spendCurve(f.Chronos, createdAt, window, amount, lock, epLen);
 
-  /** The storage's reductions of `count` epochs from `first`. */
-  const reductionsFrom = async (first: bigint, count: bigint) => {
+  /** The storage's spends of `count` epochs from `first`. */
+  const spendsFrom = async (first: bigint, count: bigint) => {
     const out: bigint[] = [];
-    for (let e = first; e < first + count; e++) out.push(await Reductions.epochReduction(e));
+    for (let e = first; e < first + count; e++) out.push(await Spending.epochServiceSpend(e));
     return out;
   };
 
@@ -134,12 +134,12 @@ describe('@integration Accounts scheduled in full pay for services from their ba
 
   /** The spend a receipt recorded in the storage, if any. */
   const recorded = (receipt: ContractTransactionReceipt) =>
-    eventsOf(receipt, Reductions, 'BaseServiceSpendRecorded').map((r) => ({
+    eventsOf(receipt, Spending, 'BaseServiceSpendRecorded').map((r) => ({
       accountId: r.accountId as bigint,
       window: r.window as bigint,
       amount: r.amount as bigint,
       firstEpoch: r.firstEpoch as bigint,
-      perEpoch: [...(r.epochReductions as bigint[])],
+      perEpoch: [...(r.epochSpends as bigint[])],
     }));
 
   /** The per-epoch amounts the schedule booked for window `w`, from its receipt: each window books up to three ranges, in window order. */
@@ -173,7 +173,7 @@ describe('@integration Accounts scheduled in full pay for services from their ba
   // The spend
   // -------------------------------------------------------------------------
 
-  it("funds from the base up to the cap's room, then from the buffer, and takes each base part back out of the staker pool along the window's curve", async () => {
+  it("funds from the base up to the cap's room, then from the buffer, and records each base part as moved from the staker pool along the window's curve", async () => {
     const { accountId, createdAt } = await openScheduled();
     await setCap(CAP);
     await h.topUp(accountId, 50n * TRAC);
@@ -197,7 +197,7 @@ describe('@integration Accounts scheduled in full pay for services from their ba
       [10n * TRAC, 0n, 10n * TRAC],
     ]);
     expect(await f.PCS.windowSpent(accountId, 0n)).to.equal(CAP);
-    expect(await Reductions.windowBaseServiceSpent(accountId, 0n)).to.equal(CAP);
+    expect(await Spending.windowBaseServiceSpent(accountId, 0n)).to.equal(CAP);
     expect(await f.PCS.topUpBalance(accountId)).to.equal(10n * TRAC);
     // The whole cost of each, base and buffer, in the query/inference pool.
     expect(await f.QIS.accountFunding(e0)).to.equal(140n * TRAC);
@@ -209,12 +209,12 @@ describe('@integration Accounts scheduled in full pay for services from their ba
     expect(recorded(second)).to.deep.equal([{ accountId, window: 0n, amount: 40n * TRAC, ...b }]);
     expect(recorded(third)).to.deep.equal([]);
     expect(a.firstEpoch >= e0).to.equal(true);
-    const stored = await reductionsFrom(a.firstEpoch, lock + 1n);
+    const stored = await spendsFrom(a.firstEpoch, lock + 1n);
     expect(stored).to.deep.equal(a.perEpoch.map((x, i) => x + b.perEpoch[i]));
     expect(sum(stored)).to.equal(CAP);
     // Nothing outside the curve.
-    expect(await Reductions.epochReduction(a.firstEpoch - 1n)).to.equal(0n);
-    expect(await Reductions.epochReduction(a.firstEpoch + lock + 1n)).to.equal(0n);
+    expect(await Spending.epochServiceSpend(a.firstEpoch - 1n)).to.equal(0n);
+    expect(await Spending.epochServiceSpend(a.firstEpoch + lock + 1n)).to.equal(0n);
   });
 
   it("mirrors the 10.0.8 booking epoch by epoch: a window's whole base, spent on services, takes back exactly what the schedule put in each of its epochs, in every window, the last with its dust", async () => {
@@ -245,12 +245,12 @@ describe('@integration Accounts scheduled in full pay for services from their ba
       expect(await f.PCS.windowSpent(accountId, w)).to.equal(B);
       expect(await f.PC.serviceBaseRemaining(accountId)).to.equal(0n);
     }
-    // Over the lock, the reductions add up to every window's base: the commitment less its dust.
+    // Over the lock, the spends add up to every window's base: the commitment less its dust.
     const first = (await curve(createdAt, 0n, B)).firstEpoch;
-    expect(sum(await reductionsFrom(first, 2n * lock + 1n))).to.equal(SMALL - dust);
+    expect(sum(await spendsFrom(first, 2n * lock + 1n))).to.equal(SMALL - dust);
   });
 
-  it('a window spent in awkward pieces gives back no more than it booked in its first and middle epochs, a few wei a spend more at most in its last, and exactly what was spent', async () => {
+  it('a window spent in awkward pieces moves no more than it booked in its first and middle epochs, a few wei a spend more at most in its last, and exactly what was spent', async () => {
     const { accountId, createdAt, booking } = await openScheduled();
     const B = SMALL / lock;
     await setCap(B);
@@ -263,7 +263,7 @@ describe('@integration Accounts scheduled in full pay for services from their ba
     expect(await f.PCS.windowSpent(accountId, 0n)).to.equal(B);
 
     const booked = await bookedWindow(booking, createdAt, 0n, B);
-    const stored = await reductionsFrom(booked.firstEpoch, lock + 1n);
+    const stored = await spendsFrom(booked.firstEpoch, lock + 1n);
     // The sum of the pieces' own curves, each from the window's close.
     const expected = Array.from({ length: Number(lock) + 1 }, () => 0n);
     for (const p of pieces) (await curve(createdAt, 0n, p)).perEpoch.forEach((x, i) => (expected[i] += x));
@@ -278,7 +278,7 @@ describe('@integration Accounts scheduled in full pay for services from their ba
     expect(sum(booked.perEpoch) - sum(stored)).to.equal(0n);
   });
 
-  it('records no reduction in an epoch that has ended: each starts in the epoch its window closes in, and the storage refuses an earlier one', async () => {
+  it('records no spend in an epoch that has ended: each starts in the epoch its window closes in, and the storage refuses an earlier one', async () => {
     const { accountId, createdAt } = await openScheduled();
     await setCap(CAP);
     for (let w = 0n; w < lock; w++) {
@@ -294,8 +294,8 @@ describe('@integration Accounts scheduled in full pay for services from their ba
     // Straight from the Hub's PublishingConviction, one epoch too early.
     const pc = await h.impersonate(await f.PC.getAddress());
     const now = await h.epochNow();
-    await expect(Reductions.connect(pc).recordBaseServiceSpend(accountId, 0n, 1n, now - 1n, [1n]))
-      .to.be.revertedWithCustomError(Reductions, 'EpochEnded')
+    await expect(Spending.connect(pc).recordBaseServiceSpend(accountId, 0n, 1n, now - 1n, [1n]))
+      .to.be.revertedWithCustomError(Spending, 'EpochEnded')
       .withArgs(now - 1n, now);
   });
 
@@ -305,7 +305,7 @@ describe('@integration Accounts scheduled in full pay for services from their ba
 
   it('a cap of 0, as deployed, is 10.3.0: the buffer alone pays, with the same refusal, and nothing is recorded', async () => {
     const { accountId } = await openScheduled();
-    expect(await Reductions.baseServiceCapPerWindow()).to.equal(0n);
+    expect(await Spending.baseServiceCapPerWindow()).to.equal(0n);
     const e0 = await h.epochNow();
 
     await expect(f.SS.connect(buyer).fundFromAccount(await h.inference(accountId, 1n)))
@@ -321,42 +321,42 @@ describe('@integration Accounts scheduled in full pay for services from their ba
     expect([covered.spentFromWindow, covered.spentFromTopUp]).to.deep.equal([0n, 6n * TRAC]);
     expect(recorded(receipt)).to.deep.equal([]);
     expect(await f.PCS.windowSpent(accountId, 0n)).to.equal(0n);
-    expect(await Reductions.windowBaseServiceSpent(accountId, 0n)).to.equal(0n);
+    expect(await Spending.windowBaseServiceSpent(accountId, 0n)).to.equal(0n);
     expect(await f.SS.currentWindowAllowance(accountId)).to.deep.equal([0n, 0n, 4n * TRAC, false]);
   });
 
   it("the cap is the Hub owner's alone, and takes effect only while the Hub's StakingV10 reads the storage", async () => {
     // Not through the Hub, not by anyone else.
-    await expect(Reductions.connect(owner).setBaseServiceCapPerWindow(CAP))
-      .to.be.revertedWithCustomError(Reductions, 'UnauthorizedAccess')
+    await expect(Spending.connect(owner).setBaseServiceCapPerWindow(CAP))
+      .to.be.revertedWithCustomError(Spending, 'UnauthorizedAccess')
       .withArgs('Only Hub Owner');
     await expect(
       f.Hub.forwardCall(
-        await Reductions.getAddress(),
-        Reductions.interface.encodeFunctionData('setBaseServiceCapPerWindow', [CAP]),
+        await Spending.getAddress(),
+        Spending.interface.encodeFunctionData('setBaseServiceCapPerWindow', [CAP]),
       ),
     ).to.be.reverted;
-    await expect(setCap(CAP)).to.emit(Reductions, 'BaseServiceCapPerWindowSet').withArgs(0n, CAP);
-    expect(await f.StakingV10.publishingPoolReductionStorage()).to.equal(await Reductions.getAddress());
-    expect(await Reductions.effectiveBaseServiceCap()).to.equal(CAP);
+    await expect(setCap(CAP)).to.emit(Spending, 'BaseServiceCapPerWindowSet').withArgs(0n, CAP);
+    expect(await f.StakingV10.serviceSpendingStorage()).to.equal(await Spending.getAddress());
+    expect(await Spending.effectiveBaseServiceCap()).to.equal(CAP);
 
     const { accountId } = await openScheduled();
     await h.topUp(accountId, 20n * TRAC);
 
     // A StakingV10 that does not read the storage, as one before 10.2.0: no base for services, and no new cap above 0.
     const staking = await f.StakingV10.getAddress();
-    const standIn = await (await hre.ethers.getContractFactory('PublishingPoolReductionStorage')).deploy(await f.Hub.getAddress());
+    const standIn = await (await hre.ethers.getContractFactory('ServiceSpendingStorage')).deploy(await f.Hub.getAddress());
     await f.Hub.setContractAddress('StakingV10', await standIn.getAddress());
-    expect(await Reductions.effectiveBaseServiceCap()).to.equal(0n);
-    expect(await Reductions.baseServiceRoom(accountId, 0n)).to.equal(0n);
+    expect(await Spending.effectiveBaseServiceCap()).to.equal(0n);
+    expect(await Spending.baseServiceRoom(accountId, 0n)).to.equal(0n);
     expect(await f.PC.serviceBaseRemaining(accountId)).to.equal(0n);
-    await expect(setCap(2n * CAP)).to.be.revertedWithCustomError(Reductions, 'PoolNotWired').withArgs('StakingV10');
+    await expect(setCap(2n * CAP)).to.be.revertedWithCustomError(Spending, 'PoolNotWired').withArgs('StakingV10');
     const { receipt } = await h.fund(await h.inference(accountId, 5n * TRAC));
     const [covered] = eventsOf(receipt, f.PC, 'ServiceCostCovered');
     expect([covered.spentFromWindow, covered.spentFromTopUp]).to.deep.equal([0n, 5n * TRAC]);
     expect(recorded(receipt)).to.deep.equal([]);
     // 0 switches it off whatever StakingV10 reads.
-    await expect(setCap(0n)).to.emit(Reductions, 'BaseServiceCapPerWindowSet').withArgs(CAP, 0n);
+    await expect(setCap(0n)).to.emit(Spending, 'BaseServiceCapPerWindowSet').withArgs(CAP, 0n);
 
     await f.Hub.setContractAddress('StakingV10', staking);
     await setCap(CAP);
@@ -369,28 +369,28 @@ describe('@integration Accounts scheduled in full pay for services from their ba
     const now = await h.epochNow();
     const harness = await h.impersonate(await Harness.getAddress());
     for (const caller of [hubOwner, owner, harness]) {
-      await expect(Reductions.connect(caller).recordBaseServiceSpend(accountId, 0n, 1n, now, [1n]))
-        .to.be.revertedWithCustomError(Reductions, 'UnauthorizedAccess')
+      await expect(Spending.connect(caller).recordBaseServiceSpend(accountId, 0n, 1n, now, [1n]))
+        .to.be.revertedWithCustomError(Spending, 'UnauthorizedAccess')
         .withArgs('Only PublishingConviction');
     }
     const pc = await h.impersonate(await f.PC.getAddress());
-    await expect(Reductions.connect(pc).recordBaseServiceSpend(accountId, 0n, 0n, now, [])).to.be.revertedWithCustomError(
-      Reductions,
+    await expect(Spending.connect(pc).recordBaseServiceSpend(accountId, 0n, 0n, now, [])).to.be.revertedWithCustomError(
+      Spending,
       'ZeroBaseServiceSpend',
     );
-    await expect(Reductions.connect(pc).recordBaseServiceSpend(accountId, 0n, 3n, now, [1n, 1n]))
-      .to.be.revertedWithCustomError(Reductions, 'ReductionsNotConserved')
+    await expect(Spending.connect(pc).recordBaseServiceSpend(accountId, 0n, 3n, now, [1n, 1n]))
+      .to.be.revertedWithCustomError(Spending, 'ServiceSpendNotConserved')
       .withArgs(3n, 2n);
-    await Reductions.connect(pc).recordBaseServiceSpend(accountId, 0n, CAP - 1n, now, [CAP - 1n]);
-    await expect(Reductions.connect(pc).recordBaseServiceSpend(accountId, 0n, 2n, now, [2n]))
-      .to.be.revertedWithCustomError(Reductions, 'BaseServiceCapExceeded')
+    await Spending.connect(pc).recordBaseServiceSpend(accountId, 0n, CAP - 1n, now, [CAP - 1n]);
+    await expect(Spending.connect(pc).recordBaseServiceSpend(accountId, 0n, 2n, now, [2n]))
+      .to.be.revertedWithCustomError(Spending, 'BaseServiceCapExceeded')
       .withArgs(accountId, 0n, CAP - 1n, 2n, CAP);
     // Another window has its own room.
-    await Reductions.connect(pc).recordBaseServiceSpend(accountId, 1n, 2n, now, [0n, 2n]);
-    expect(await Reductions.epochReduction(now)).to.equal(CAP - 1n);
-    expect(await Reductions.epochReduction(now + 1n)).to.equal(2n);
-    expect(await Reductions.name()).to.equal('PublishingPoolReductionStorage');
-    expect(await Reductions.version()).to.equal('1.0.0');
+    await Spending.connect(pc).recordBaseServiceSpend(accountId, 1n, 2n, now, [0n, 2n]);
+    expect(await Spending.epochServiceSpend(now)).to.equal(CAP - 1n);
+    expect(await Spending.epochServiceSpend(now + 1n)).to.equal(2n);
+    expect(await Spending.name()).to.equal('ServiceSpendingStorage');
+    expect(await Spending.version()).to.equal('1.0.0');
   });
 
   // -------------------------------------------------------------------------
@@ -448,7 +448,7 @@ describe('@integration Accounts scheduled in full pay for services from their ba
     const [covered] = eventsOf(receipt, f.PC, 'ServiceCostCovered');
     expect([covered.spentFromWindow, covered.spentFromTopUp]).to.deep.equal([30n * TRAC, 20n * TRAC]);
     expect(await f.PCS.windowSpent(accountId, 0n)).to.equal(B);
-    expect(await Reductions.windowBaseServiceSpent(accountId, 0n)).to.equal(30n * TRAC);
+    expect(await Spending.windowBaseServiceSpent(accountId, 0n)).to.equal(30n * TRAC);
 
     // And a publish then finds no base: the overflow comes from the buffer and is booked.
     const over = (await (await publish(accountId, 10n * TRAC)).wait())!;
@@ -485,7 +485,7 @@ describe('@integration Accounts scheduled in full pay for services from their ba
     const [covered] = eventsOf(receipt, f.PC, 'ServiceCostCovered');
     expect([covered.spentFromWindow, covered.spentFromTopUp]).to.deep.equal([500n * TRAC, 0n]);
     expect(recorded(receipt)).to.deep.equal([]);
-    expect(await Reductions.windowBaseServiceSpent(accountId, 0n)).to.equal(0n);
+    expect(await Spending.windowBaseServiceSpent(accountId, 0n)).to.equal(0n);
     expect(await f.SS.currentWindowAllowance(accountId)).to.deep.equal([0n, B - 500n * TRAC, 0n, false]);
   });
 });

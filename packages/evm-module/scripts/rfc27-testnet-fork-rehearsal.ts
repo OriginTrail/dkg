@@ -18,7 +18,7 @@
 // leaves the activation epoch to the Hub owner, after it. Service spending
 // then moves PublishingConviction to 10.4.0, ServiceSubscriptions to 1.4.0
 // and StakingV10 and StakingKPI to 10.2.0, and adds
-// PublishingPoolReductionStorage (052g): a run from this checkout redeploys
+// ServiceSpendingStorage (052g): a run from this checkout redeploys
 // the four and deploys it. The hub phase still rehearses the stack's first
 // registration: it stops when the Hub transaction registers no
 // QueryInferenceStorage, QueryInferenceSettlement or

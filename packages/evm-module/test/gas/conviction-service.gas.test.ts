@@ -13,8 +13,8 @@
 // window and after it has closed. An account that 10.0.8 or 10.1.0 scheduled in
 // full funds from its top-up buffer, and from 10.4.0 and ServiceSubscriptions
 // 1.4.0 from its window's base first, up to the cap of
-// PublishingPoolReductionStorage, which records what each such spend takes
-// back out of the publishing pool: the first spend of a window writes a slot
+// ServiceSpendingStorage, which records what each such spend moves
+// out of the publishing pool: the first spend of a window writes a slot
 // for each of the lock's epochs and one more, and the window's spent slot; a
 // later one in the window rewrites them. The development deploy registers the
 // storage with its cap at 0, so every scheduled case reads it.
@@ -35,7 +35,7 @@ import hre from 'hardhat';
 import {
   Chronos,
   Hub,
-  PublishingPoolReductionStorage,
+  ServiceSpendingStorage,
   ServiceSubscriptionsStorage,
   DKGPublishingConvictionNFT,
   ParametersStorage,
@@ -85,7 +85,7 @@ const GAS: Record<string, Case> = {
   // room for the window, 0 at a cap of 0.
   'fundFromAccount, scheduled account, from the top-up buffer': { target: 600_000n, measured: 522_795n },
   // The whole cost from the base, within the cap: the window's spent slot, the
-  // storage's spent slot and the 13 epoch slots of the reduction are new.
+  // storage's spent slot and the 13 epoch slots of the spend are new.
   'fundFromAccount, scheduled account, base within the cap, first spend of the window': { target: 1_000_000n, measured: 920_942n },
   // The same slots, written before in the window.
   'fundFromAccount, scheduled account, base within the cap, a later spend in the window': { target: 700_000n, measured: 630_091n },
@@ -104,11 +104,11 @@ async function deployFixture() {
   const stack = await deployAccountStack();
   const { QIS, SSS, SS } = await registerServiceContracts(stack.Hub);
   // The development deploy registers the storage with PublishingConviction, its cap at 0.
-  const Reductions = (await hre.ethers.getContractAt(
-    'PublishingPoolReductionStorage',
-    await stack.Hub.getContractAddress('PublishingPoolReductionStorage'),
-  )) as unknown as PublishingPoolReductionStorage;
-  return { ...stack, QIS, SSS, SS, Reductions };
+  const Spending = (await hre.ethers.getContractAt(
+    'ServiceSpendingStorage',
+    await stack.Hub.getContractAddress('ServiceSpendingStorage'),
+  )) as unknown as ServiceSpendingStorage;
+  return { ...stack, QIS, SSS, SS, Spending };
 }
 
 // Instrumented coverage runs say nothing about deployed gas.
@@ -130,7 +130,7 @@ describe('@gas Conviction Account service spending', () => {
   let QIS: QueryInferenceStorage;
   let SSS: ServiceSubscriptionsStorage;
   let SS: ServiceSubscriptions;
-  let Reductions: PublishingPoolReductionStorage;
+  let Spending: ServiceSpendingStorage;
   let owner: SignerWithAddress;
   let buyer: SignerWithAddress;
   let agent: SignerWithAddress;
@@ -151,7 +151,7 @@ describe('@gas Conviction Account service spending', () => {
       QIS,
       SSS,
       SS,
-      Reductions,
+      Spending,
     } = await loadFixture(deployFixture));
     owner = accounts[20];
     buyer = accounts[21];
@@ -242,7 +242,7 @@ describe('@gas Conviction Account service spending', () => {
   };
 
   const setCap = async (cap: bigint) =>
-    Reductions.connect(await hre.ethers.getSigner(await HubContract.owner())).setBaseServiceCapPerWindow(cap);
+    Spending.connect(await hre.ethers.getSigner(await HubContract.owner())).setBaseServiceCapPerWindow(cap);
 
   const topUpBy = async (accountId: bigint, amount: bigint) => {
     await Token.mint(owner.address, amount);
@@ -350,8 +350,8 @@ describe('@gas Conviction Account service spending', () => {
     const receipt = await fundBase(accountId, 100n * TRAC);
     const [covered] = await eventsOf(receipt, PC, 'ServiceCostCovered');
     expect([covered.spentFromWindow, covered.spentFromTopUp]).to.deep.equal([100n * TRAC, 0n]);
-    const [recorded] = await eventsOf(receipt, Reductions, 'BaseServiceSpendRecorded');
-    expect(recorded.epochReductions).to.have.length(Number(await Params.publishingConvictionEpochs()) + 1);
+    const [recorded] = await eventsOf(receipt, Spending, 'BaseServiceSpendRecorded');
+    expect(recorded.epochSpends).to.have.length(Number(await Params.publishingConvictionEpochs()) + 1);
     await expectBooked(receipt, 100n * TRAC, epoch);
     record('fundFromAccount, scheduled account, base within the cap, first spend of the window', receipt);
   });
@@ -366,7 +366,7 @@ describe('@gas Conviction Account service spending', () => {
     const receipt = await fundBase(accountId, 60n * TRAC);
     const [covered] = await eventsOf(receipt, PC, 'ServiceCostCovered');
     expect([covered.spentFromWindow, covered.spentFromTopUp]).to.deep.equal([60n * TRAC, 0n]);
-    expect(await Reductions.windowBaseServiceSpent(accountId, 0n)).to.equal(100n * TRAC);
+    expect(await Spending.windowBaseServiceSpent(accountId, 0n)).to.equal(100n * TRAC);
     await expectBooked(receipt, 60n * TRAC, epoch);
     record('fundFromAccount, scheduled account, base within the cap, a later spend in the window', receipt);
   });

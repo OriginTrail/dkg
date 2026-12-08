@@ -12,7 +12,7 @@ import { expectedParameterIn, requireParameter } from '../scripts/rfc27/paramete
 import { capturedFactorHolds, groupFault, grossOf, poolsFromMoney, receiptFault, stakeFactorFrom } from '../scripts/rfc27/reads';
 import { Report, Redactor } from '../scripts/rfc27/report';
 import { TX_GAS_CAP, TxOverGasCap, TxReverted, TxRunner, gasLimitFor } from '../scripts/rfc27/tx';
-import { MINIMUM_VERSIONS, atLeastVersion, poolReductionsWork, servicePairWorks } from '../scripts/rfc27/contracts';
+import { MINIMUM_VERSIONS, atLeastVersion, serviceSpendingWorks, servicePairWorks } from '../scripts/rfc27/contracts';
 import { Ctx, send, succeeds } from '../scripts/rfc27/rehearsal/context';
 import { StoredAccount, bookedBy1020, checkClaims, checkSettleMany, checkSettledAccounts } from '../scripts/rfc27/rehearsal/existing';
 import { checkLateBooking } from '../scripts/rfc27/rehearsal/late-booking';
@@ -732,7 +732,7 @@ describe('@unit the OT-RFC-27 rehearsal support', () => {
       }
     });
 
-    it('accept PublishingConviction 10.4.0 or later only with the reduction storage and its readers from 10.2.0, and never an older reader beside the storage', () => {
+    it('accept PublishingConviction 10.4.0 or later only with the service-spending storage and its readers from 10.2.0, and never an older reader beside the storage', () => {
       const v = (PublishingConviction: string, StakingV10: string, StakingKPI: string) => ({ PublishingConviction, StakingV10, StakingKPI });
       for (const [versions, inHub] of [
         [v('10.4.0', '10.2.0', '10.2.0'), true],
@@ -741,7 +741,7 @@ describe('@unit the OT-RFC-27 rehearsal support', () => {
         [v('10.2.0', '10.1.0', '10.1.0'), false],
         [v('10.2.0', '10.2.0', '10.2.0'), true],
       ] as const) {
-        expect(poolReductionsWork(versions, inHub), `${JSON.stringify(versions)} ${inHub}`).to.equal(true);
+        expect(serviceSpendingWorks(versions, inHub), `${JSON.stringify(versions)} ${inHub}`).to.equal(true);
       }
       for (const [versions, inHub] of [
         [v('10.4.0', '10.2.0', '10.2.0'), false],
@@ -751,7 +751,7 @@ describe('@unit the OT-RFC-27 rehearsal support', () => {
         [v('10.2.0', '10.2.0', '10.1.0'), true],
         [v('10.4.0', '10.2', '10.2.0'), true],
       ] as const) {
-        expect(poolReductionsWork(versions, inHub), `${JSON.stringify(versions)} ${inHub}`).to.equal(false);
+        expect(serviceSpendingWorks(versions, inHub), `${JSON.stringify(versions)} ${inHub}`).to.equal(false);
       }
     });
   });

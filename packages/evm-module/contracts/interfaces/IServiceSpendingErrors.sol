@@ -31,7 +31,7 @@ interface IServiceSpendingErrors {
     ///         1.2.0 refuse such an account's services with it; from
     ///         PublishingConviction 10.4.0 and ServiceSubscriptions 1.4.0 the
     ///         account pays for services from its base up to the cap per
-    ///         window, which `PublishingPoolReductionStorage` takes back out of
+    ///         window, which `ServiceSpendingStorage` records as moved from
     ///         the staker pool, and then from its top-up buffer, and nothing
     ///         raises it. It stays declared, so the ABI is unchanged.
     error EmissionAlreadyScheduled(uint256 accountId);

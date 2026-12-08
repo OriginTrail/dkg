@@ -48,7 +48,7 @@ import {
  * opts in and pays for services from its top-up buffer, with
  * `PublishingConviction` 10.3.0 or later and `ServiceSubscriptions` 1.3.0 or
  * later, and from 10.4.0 and 1.4.0 from its current window's base too, up to
- * the cap of `PublishingPoolReductionStorage` (052g), 0 at deploy;
+ * the cap of `ServiceSpendingStorage` (052g), 0 at deploy;
  * `PublishingConviction` 10.2.0 refuses its spends. 000 refuses a run that
  * would leave `ServiceSubscriptions` 1.3.0 or later beside an older
  * `PublishingConviction` than it needs.

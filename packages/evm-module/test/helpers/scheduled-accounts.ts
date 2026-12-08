@@ -7,7 +7,7 @@
 
 import hre from 'hardhat';
 
-import { Chronos, Hub, PublishingConvictionScheduleHarness, PublishingPoolReductionStorage } from '../../typechain';
+import { Chronos, Hub, PublishingConvictionScheduleHarness, ServiceSpendingStorage } from '../../typechain';
 import { prorateActiveSink } from './emission-model';
 
 /**
@@ -26,25 +26,25 @@ export async function deployScheduleHarness(hub: Hub): Promise<PublishingConvict
 }
 
 /**
- * Deploy `PublishingPoolReductionStorage` and register it in the Hub's contract
+ * Deploy `ServiceSpendingStorage` and register it in the Hub's contract
  * set, as the development deploy does (052g). It has no `initialize()`, and its
  * cap is 0 until the Hub owner sets one.
  */
-export async function registerReductionStorage(hub: Hub): Promise<PublishingPoolReductionStorage> {
-  const factory = await hre.ethers.getContractFactory('PublishingPoolReductionStorage');
-  const storage = (await factory.deploy(await hub.getAddress())) as unknown as PublishingPoolReductionStorage;
+export async function registerServiceSpendingStorage(hub: Hub): Promise<ServiceSpendingStorage> {
+  const factory = await hre.ethers.getContractFactory('ServiceSpendingStorage');
+  const storage = (await factory.deploy(await hub.getAddress())) as unknown as ServiceSpendingStorage;
   await storage.waitForDeployment();
-  await hub.setContractAddress('PublishingPoolReductionStorage', await storage.getAddress());
+  await hub.setContractAddress('ServiceSpendingStorage', await storage.getAddress());
   return storage;
 }
 
 /**
- * The curve PublishingConviction 10.4.0 takes `amount`, a base spend of billing
- * window `window`, back out of the staker pool along: `prorateActiveSink` from
+ * The curve along which PublishingConviction 10.4.0 records `amount`, a base
+ * spend of billing window `window`, as moved from the staker pool: `prorateActiveSink` from
  * the window's close, anchored in the epoch it closes in, one amount per epoch
  * over `lock` + 1 epochs, as the 10.0.8 schedule booked the window.
  */
-export async function reductionCurve(
+export async function spendCurve(
   chronos: Chronos,
   createdAt: bigint,
   window: bigint,

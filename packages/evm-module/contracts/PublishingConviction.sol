@@ -14,7 +14,7 @@ import {EpochStorage} from "./storage/EpochStorage.sol";
 import {PublishingMathLib} from "./libraries/PublishingMathLib.sol";
 import {ParametersStorage} from "./storage/ParametersStorage.sol";
 import {PublishingConvictionStorage} from "./storage/PublishingConvictionStorage.sol";
-import {PublishingPoolReductionStorage} from "./storage/PublishingPoolReductionStorage.sol";
+import {ServiceSpendingStorage} from "./storage/ServiceSpendingStorage.sol";
 import {ConvictionStakingStorage} from "./storage/ConvictionStakingStorage.sol";
 import {ShardingTableStorage} from "./storage/ShardingTableStorage.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
@@ -88,16 +88,16 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
  * service spend from the base would count it twice. From 10.4.0 it pays for
  * services from the current window's base up to a cap per window, then from
  * its top-up buffer, which was never scheduled:
- *   - the cap is `PublishingPoolReductionStorage.baseServiceCapPerWindow`, set
+ *   - the cap is `ServiceSpendingStorage.baseServiceCapPerWindow`, set
  *     by the Hub owner and 0 at deploy, and with a cap of 0, or no such storage
  *     in the Hub, the buffer alone pays;
  *   - the base part is written to `windowSpent`, as a publish's is, so the
  *     window's budget is one for publishing and services;
- *   - the storage takes the base part back out of the staker pool along the
- *     curve the window was booked on, one amount per epoch, and `StakingV10`
- *     10.2.0 reads each epoch's pool net of it, so the spend, which
- *     `ServiceSubscriptions` books in the query/inference pool, is counted
- *     once.
+ *   - the storage records the base part as moved from the staker pool, along
+ *     the curve the window was booked on, one amount per epoch, and
+ *     `StakingV10` 10.2.0 reads each epoch's pool net of it, so the spend,
+ *     which `ServiceSubscriptions` books in the query/inference pool, is
+ *     counted once.
  * Every other account pays at use time: one created at
  * 10.2.0 or later, or created before 10.0.8 and never scheduled. A use-time
  * account cannot reach the marker while its lock is live, because the cursor
@@ -109,8 +109,8 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
  * destinations:
  *   (a) the staker reward pool, credited via
  *       `EpochStorage.addTokensToEpochRange(STAKER_SHARD_ID, ...)`, less what
- *       `PublishingPoolReductionStorage` takes back out of it for the service
- *       spends from a scheduled account's base (10.4.0);
+ *       a scheduled account's base spent on services, which moves to (b) and
+ *       `ServiceSpendingStorage` records (10.4.0);
  *   (b) the query/inference pool, as the service spends that
  *       `ServiceSubscriptions` books there;
  *   (c) the protocol treasury — as the treasury EMISSION pool
@@ -282,13 +282,13 @@ contract PublishingConviction is
     // 10.4.0 — an account that 10.0.8 or 10.1.0 scheduled pays for services
     //          from the current window's base again, up to a cap per window,
     //          then from its top-up buffer. The cap is
-    //          `PublishingPoolReductionStorage.baseServiceCapPerWindow`, which
+    //          `ServiceSpendingStorage.baseServiceCapPerWindow`, which
     //          the Hub owner sets and which is 0 at deploy; with a cap of 0, or
     //          where the Hub holds no such storage, the buffer alone pays, and a
     //          short buffer reverts `InsufficientAllowance` with the buffer as
     //          what is available. The base part is written to `windowSpent`, as
-    //          a publish's is, and recorded in the storage, which takes it out
-    //          of the staker pool along the curve the 10.0.8 schedule booked
+    //          a publish's is, and recorded in the storage as moved from the
+    //          staker pool, along the curve the 10.0.8 schedule booked
     //          the window on: from the epoch the window closes in, over
     //          `lockDurationEpochs` + 1 epochs, in `prorateActiveSink`'s shape,
     //          one amount per epoch. `StakingV10` 10.2.0 and `StakingKPI`
@@ -296,12 +296,12 @@ contract PublishingConviction is
     //          no more from its first and middle epochs than the booking put
     //          there; its last epoch takes each spend's rounding, a few wei
     //          more at most, which a claim covers by reading a pool smaller
-    //          than its reduction as 0. `_spend` takes a limit on the base part
+    //          than its spends as 0. `_spend` takes a limit on the base part
     //          in place of the top-up-only flag, and the new view
     //          `serviceBaseRemaining` says what a service spend may take from
     //          the base now (`ServiceSubscriptions` 1.4.0 reports it). The
     //          booking's curve is `_forwardCurve`, shared by `_emitForwardFrom`
-    //          and the reduction. Publishing, `getRemainingAllowance` and
+    //          and `_recordServiceSpend`. Publishing, `getRemainingAllowance` and
     //          every other view are unchanged.
     string private constant _VERSION = "10.4.0";
 
@@ -1039,16 +1039,16 @@ contract PublishingConviction is
      *           first, then the `topUpBalance` buffer. An account that 10.0.8
      *           or 10.1.0 scheduled (`lastSettledWindow` at the lock while it
      *           is live) spends from the base at most the room its window has
-     *           left under the cap (`PublishingPoolReductionStorage`), and 0
+     *           left under the cap (`ServiceSpendingStorage`), and 0
      *           where the Hub holds no such storage (10.4.0). Short of what it
      *           may spend reverts `InsufficientAllowance`; nothing is spent
      *           partially.
      *        7. Book nothing to the staker pool (10.2.0): the whole spend,
      *           window part and top-up part alike, is `spend.cost`, which the
      *           caller books. For a scheduled account, whose base the staker
-     *           pool holds already, the window part is recorded in the storage,
-     *           which takes it back out along the window's curve
-     *           (`_reduceStakerPool`, 10.4.0).
+     *           pool holds already, the window part is recorded in the storage
+     *           as moved from the staker pool along the window's curve
+     *           (`_recordServiceSpend`, 10.4.0).
      *
      *      Does NOT move TRAC: the escrow is already in the vault.
      */
@@ -1077,16 +1077,16 @@ contract PublishingConviction is
         spend.epoch = uint40(chronos.getCurrentEpoch());
         spend.discountBps = acct.discountBps;
         spend.cost = _discounted(value, acct.discountBps);
-        PublishingPoolReductionStorage reductions;
+        ServiceSpendingStorage spending;
         uint96 baseLimit = type(uint96).max;
         if (scheduled) {
-            reductions = _publishingPoolReductionStorage();
-            baseLimit = address(reductions) == address(0) ? 0 : reductions.baseServiceRoom(accountId, spend.window);
+            spending = _serviceSpendingStorage();
+            baseLimit = address(spending) == address(0) ? 0 : spending.baseServiceRoom(accountId, spend.window);
         }
         (spend.spentFromWindow, spend.spentFromTopUp) =
             _spend(acct, accountId, spend.cost, spend.window, spend.epoch, baseLimit);
         if (scheduled && spend.spentFromWindow > 0) {
-            _reduceStakerPool(reductions, acct, accountId, spend.window, spend.spentFromWindow);
+            _recordServiceSpend(spending, acct, accountId, spend.window, spend.spentFromWindow);
         }
 
         emit ServiceCostCovered(
@@ -1162,15 +1162,15 @@ contract PublishingConviction is
         if (remaining > limit) remaining = limit;
     }
 
-    /// @dev The Hub's `PublishingPoolReductionStorage`, read at each use; 0
+    /// @dev The Hub's `ServiceSpendingStorage`, read at each use; 0
     ///      where the Hub holds none (10.4.0).
-    function _publishingPoolReductionStorage() internal view returns (PublishingPoolReductionStorage) {
-        if (!hub.isContract("PublishingPoolReductionStorage")) return PublishingPoolReductionStorage(address(0));
-        return PublishingPoolReductionStorage(hub.getContractAddress("PublishingPoolReductionStorage"));
+    function _serviceSpendingStorage() internal view returns (ServiceSpendingStorage) {
+        if (!hub.isContract("ServiceSpendingStorage")) return ServiceSpendingStorage(address(0));
+        return ServiceSpendingStorage(hub.getContractAddress("ServiceSpendingStorage"));
     }
 
-    /// @dev Take `amount`, what a service spend of a scheduled account took
-    ///      from billing window `window`'s base, back out of the staker pool
+    /// @dev Record `amount`, what a service spend of a scheduled account took
+    ///      from billing window `window`'s base, as moved from the staker pool
     ///      along the curve the 10.0.8 schedule booked the window on
     ///      (10.4.0): `_forwardCurve` from the window's close, never shifted,
     ///      one amount per epoch over `lockDurationEpochs` + 1 epochs. The
@@ -1178,8 +1178,8 @@ contract PublishingConviction is
     ///      amount falls in an epoch that has ended; the storage refuses one
     ///      that would (`EpochEnded`), and amounts that do not sum to
     ///      `amount`.
-    function _reduceStakerPool(
-        PublishingPoolReductionStorage reductions,
+    function _recordServiceSpend(
+        ServiceSpendingStorage spending,
         PublishingConvictionStorage.Account memory acct,
         uint256 accountId,
         uint40 window,
@@ -1197,7 +1197,7 @@ contract PublishingConviction is
             for (uint256 i = 1; i < lock; i++) perEpoch[i] = perFullEpoch;
         }
         perEpoch[lock] = ranges[2].tokenAmount;
-        reductions.recordBaseServiceSpend(accountId, window, amount, firstEpoch, perEpoch);
+        spending.recordBaseServiceSpend(accountId, window, amount, firstEpoch, perEpoch);
     }
 
     /// @dev Mirrors `KnowledgeAssetsV10._distributeTokens` exactly so
@@ -1535,7 +1535,7 @@ contract PublishingConviction is
     }
 
     /// @dev The curve of `_emitForwardFrom` (10.4.0: shared with
-    ///      `_reduceStakerPool`): `amount` spread from `fromTs` over
+    ///      `_recordServiceSpend`): `amount` spread from `fromTs` over
     ///      `lockEpochs` epoch-lengths by `prorateActiveSink`, anchored in the
     ///      epoch `fromTs` falls in, or in `notBefore` when that is later.
     ///      Returns the anchor, the first epoch the ranges may credit.
@@ -1671,7 +1671,7 @@ contract PublishingConviction is
     ///         the billing window that contains the block time (10.4.0): the
     ///         window's unspent base, and for an account that 10.0.8 or 10.1.0
     ///         scheduled at most the room its window has left under the cap
-    ///         (`PublishingPoolReductionStorage`), 0 where the Hub holds no such
+    ///         (`ServiceSpendingStorage`), 0 where the Hub holds no such
     ///         storage. 0 once the account has expired. The top-up buffer comes
     ///         on top.
     function serviceBaseRemaining(uint256 accountId) external view returns (uint96) {
@@ -1681,8 +1681,8 @@ contract PublishingConviction is
         uint40 window = _currentBillingWindow(acct);
         uint96 limit = type(uint96).max;
         if (acct.lastSettledWindow >= acct.lockDurationEpochs) {
-            PublishingPoolReductionStorage reductions = _publishingPoolReductionStorage();
-            limit = address(reductions) == address(0) ? 0 : reductions.baseServiceRoom(accountId, window);
+            ServiceSpendingStorage spending = _serviceSpendingStorage();
+            limit = address(spending) == address(0) ? 0 : spending.baseServiceRoom(accountId, window);
         }
         return _baseRemaining(acct, accountId, window, limit);
     }

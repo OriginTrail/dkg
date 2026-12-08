@@ -301,12 +301,12 @@ describe('the marketplace buyer on Hardhat', () => {
     vi.restoreAllMocks();
 
     // The Hub owner sets a cap of 20 TRAC per window: from then on its base pays up to the cap, before the buffer.
-    const reductions = new Contract(
-      await hub.getContractAddress('PublishingPoolReductionStorage'),
+    const spending = new Contract(
+      await hub.getContractAddress('ServiceSpendingStorage'),
       ['function setBaseServiceCapPerWindow(uint96 cap)'],
       new Wallet(HARDHAT_KEYS.DEPLOYER, createProvider()),
     );
-    await (await reductions.setBaseServiceCapPerWindow(20n * TRAC)).wait();
+    await (await spending.setBaseServiceCapPerWindow(20n * TRAC)).wait();
     expect(await view()).toMatchObject({ serviceCapable: true, window: { baseRemaining: String(20n * TRAC), topUpBuffer: String(2n * TRAC), baseCapped: true } });
     // 25 TRAC at the 20% tier costs 20 TRAC: the base pays all of it, and the buffer is left as it was.
     const fromBase = await api('POST', '/api/marketplace/subscriptions', { ...request, epoch: 'next', services: [service(A, 25n)] });

@@ -161,21 +161,21 @@ interface SuiteState {
 let state: SuiteState;
 
 /**
- * The publishing pool of `epoch` as StakingV10 10.2.0 pays it: net of what the
- * Hub's PublishingPoolReductionStorage, where it holds one, took out of it for
- * accounts scheduled in full paying for services from their base, and 0 when
- * that is the larger.
+ * The publishing pool of `epoch` as StakingV10 10.2.0 pays it: net of what
+ * accounts scheduled in full spent from it on services from their base, as the
+ * Hub's ServiceSpendingStorage records where it holds one, and 0 when that is
+ * the larger.
  */
 async function publishingPoolOf(s: SuiteState, epoch: bigint): Promise<bigint> {
   const pool = BigInt(await s.es.getEpochPool(1n, epoch));
-  if (!(await s.hub.isContract('PublishingPoolReductionStorage'))) return pool;
-  const reductions = new ethers.Contract(
-    await s.hub.getContractAddress('PublishingPoolReductionStorage'),
-    ['function epochReduction(uint256) view returns (uint96)'],
+  if (!(await s.hub.isContract('ServiceSpendingStorage'))) return pool;
+  const spending = new ethers.Contract(
+    await s.hub.getContractAddress('ServiceSpendingStorage'),
+    ['function epochServiceSpend(uint256) view returns (uint96)'],
     s.provider,
   );
-  const reduction = BigInt(await reductions.epochReduction(epoch));
-  return pool > reduction ? pool - reduction : 0n;
+  const spent = BigInt(await spending.epochServiceSpend(epoch));
+  return pool > spent ? pool - spent : 0n;
 }
 
 // ───────────────────────────── helpers ───────────────────────────────────

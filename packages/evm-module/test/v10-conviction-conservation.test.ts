@@ -7,18 +7,18 @@
 // Only the account under test books anything in a run, so every credit of the
 // run's transactions is its own. At the end:
 //
-//   staker-pool credits - reductions + conviction due + fees == committed + top-ups
+//   staker-pool credits - services spent + conviction due + fees == committed + top-ups
 //
 // where the staker-pool credits are EpochStorage's shard-1 credits (publishing
-// spends, window bookings and the top-up tail), the reductions are what
-// PublishingPoolReductionStorage took back out of them for the base an account
+// spends, window bookings and the top-up tail), the services spent are what
+// ServiceSpendingStorage records as moved out of them, the base an account
 // scheduled in full spent on services, the conviction due is
 // QueryInferenceStorage's ledger over the run's epochs, and the fees are the
 // treasury shard's credits plus the TRAC the treasury received. The vault keeps
 // everything but those received fees. For an account an older build created,
 // what that build had already booked for its windows counts on the left. For an
 // account scheduled in full, as 10.0.8 or 10.1.0 left it, the schedule's credits
-// are among the staker-pool credits. No epoch's pool is ever reduced below 0,
+// are among the staker-pool credits. No epoch's spends ever exceed its pool,
 // so StakingV10's saturation never takes part.
 //
 // Along the way, while the lock is live, the booking cursor stays at the
@@ -56,7 +56,7 @@ import {
   valueFor,
   writeLegacyAccount,
 } from './helpers/conviction-service';
-import { PublishingPoolReductionStorage } from '../typechain';
+import { ServiceSpendingStorage } from '../typechain';
 import { deployScheduleHarness } from './helpers/scheduled-accounts';
 
 const BUYER_KEYS = 6;
@@ -67,11 +67,11 @@ async function deployFixture() {
   await stack.Hub.setContractAddress('KnowledgeAssetsLifecycle', stack.accounts[5].address);
   const Harness = await deployScheduleHarness(stack.Hub);
   // The development deploy registers the storage with PublishingConviction, its cap at 0.
-  const Reductions = (await hre.ethers.getContractAt(
-    'PublishingPoolReductionStorage',
-    await stack.Hub.getContractAddress('PublishingPoolReductionStorage'),
-  )) as unknown as PublishingPoolReductionStorage;
-  return { ...stack, QIS, SSS, SS, Harness, Reductions };
+  const Spending = (await hre.ethers.getContractAt(
+    'ServiceSpendingStorage',
+    await stack.Hub.getContractAddress('ServiceSpendingStorage'),
+  )) as unknown as ServiceSpendingStorage;
+  return { ...stack, QIS, SSS, SS, Harness, Spending };
 }
 
 type Fixture = Awaited<ReturnType<typeof deployFixture>>;
@@ -195,8 +195,8 @@ describe('@integration Conviction Account conservation over a whole lock (Publis
       const bps = acct.discountBps;
       const cap = run.baseCap === 'all' ? committed / lock : run.baseCap === 'half' ? committed / lock / 2n : 0n;
       if (cap > 0n) {
-        expect(await f.StakingV10.publishingPoolReductionStorage()).to.equal(await f.Reductions.getAddress());
-        await f.Reductions.connect(await hre.ethers.getSigner(await f.Hub.owner())).setBaseServiceCapPerWindow(cap);
+        expect(await f.StakingV10.serviceSpendingStorage()).to.equal(await f.Spending.getAddress());
+        await f.Spending.connect(await hre.ethers.getSigner(await f.Hub.owner())).setBaseServiceCapPerWindow(cap);
       }
 
       const added = new Set<string>();
@@ -320,21 +320,21 @@ describe('@integration Conviction Account conservation over a whole lock (Publis
 
       // The tally of the run's transactions.
       const esAddress = (await f.ES.getAddress()).toLowerCase();
-      const reductionsAddress = (await f.Reductions.getAddress()).toLowerCase();
+      const spendingAddress = (await f.Spending.getAddress()).toLowerCase();
       let staker = 0n;
       let treasuryShard = 0n;
-      let reductions = 0n;
-      let lastReduced = 0n;
+      let servicesSpent = 0n;
+      let lastSpendEpoch = 0n;
       const spentInWindow = new Map<bigint, bigint>();
       for (const receipt of receipts) {
         for (const log of receipt.logs) {
-          if (log.address.toLowerCase() === reductionsAddress) {
-            const parsed = f.Reductions.interface.parseLog({ topics: [...log.topics], data: log.data });
+          if (log.address.toLowerCase() === spendingAddress) {
+            const parsed = f.Spending.interface.parseLog({ topics: [...log.topics], data: log.data });
             if (parsed?.name !== 'BaseServiceSpendRecorded') continue;
-            reductions += parsed.args.amount;
+            servicesSpent += parsed.args.amount;
             spentInWindow.set(parsed.args.window, (spentInWindow.get(parsed.args.window) ?? 0n) + parsed.args.amount);
-            const last = parsed.args.firstEpoch + BigInt(parsed.args.epochReductions.length) - 1n;
-            if (last > lastReduced) lastReduced = last;
+            const last = parsed.args.firstEpoch + BigInt(parsed.args.epochSpends.length) - 1n;
+            if (last > lastSpendEpoch) lastSpendEpoch = last;
             continue;
           }
           if (log.address.toLowerCase() !== esAddress) continue;
@@ -349,23 +349,23 @@ describe('@integration Conviction Account conservation over a whole lock (Publis
       for (let e = startEpoch; e <= endEpoch; e++) due += await f.QIS.accountFunding(e);
       const received = (await f.Token.balanceOf(treasury.address)) - treasuryBefore;
 
-      expect(staker - reductions + due + treasuryShard + received + alreadyBooked).to.equal(committed + topUps);
-      // Each window's base spent on services stays within the cap, and the reductions, epoch by epoch, add up to
-      // it; no epoch's pool is reduced below 0.
+      expect(staker - servicesSpent + due + treasuryShard + received + alreadyBooked).to.equal(committed + topUps);
+      // Each window's base spent on services stays within the cap, and the spends, epoch by epoch, add up to
+      // it; no epoch's spends exceed its pool.
       for (const [window, spent] of spentInWindow) {
         expect(spent <= cap, `window ${window}: ${spent} over the cap ${cap}`).to.equal(true);
-        expect(await f.Reductions.windowBaseServiceSpent(accountId, window)).to.equal(spent);
+        expect(await f.Spending.windowBaseServiceSpent(accountId, window)).to.equal(spent);
       }
-      let reducedInEpochs = 0n;
-      for (let e = startEpoch; e <= lastReduced; e++) {
-        const reduction = await f.Reductions.epochReduction(e);
+      let spentInEpochs = 0n;
+      for (let e = startEpoch; e <= lastSpendEpoch; e++) {
+        const epochSpend = await f.Spending.epochServiceSpend(e);
         const pool = await f.ES.getEpochPool(STAKER_SHARD_ID, e);
-        expect(pool >= reduction, `epoch ${e}: pool ${pool} below its reduction ${reduction}`).to.equal(true);
-        reducedInEpochs += reduction;
+        expect(pool >= epochSpend, `epoch ${e}: pool ${pool} below its spends ${epochSpend}`).to.equal(true);
+        spentInEpochs += epochSpend;
       }
-      expect(reducedInEpochs).to.equal(reductions);
-      if (cap > 0n) expect(reductions > 0n && spentInWindow.size > 2, `${reductions} over ${spentInWindow.size} windows`).to.equal(true);
-      else expect(reductions).to.equal(0n);
+      expect(spentInEpochs).to.equal(servicesSpent);
+      if (cap > 0n) expect(servicesSpent > 0n && spentInWindow.size > 2, `${servicesSpent} over ${spentInWindow.size} windows`).to.equal(true);
+      else expect(servicesSpent).to.equal(0n);
       // The vault keeps every wei but the fees the treasury received.
       expect((await f.Token.balanceOf(await f.Vault.getAddress())) - vaultBefore).to.equal(
         (run.legacy ? committed : fundedByRun) + topUps - received,

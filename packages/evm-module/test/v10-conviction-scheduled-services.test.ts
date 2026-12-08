@@ -1,10 +1,10 @@
 // Accounts that PublishingConviction 10.0.8 or 10.1.0 scheduled in full pay for
 // services from their top-up buffer alone while the cap on base service
-// spending is 0, as PublishingPoolReductionStorage deploys (OT-RFC-27,
+// spending is 0, as ServiceSpendingStorage deploys (OT-RFC-27,
 // PublishingConviction 10.4.0, ServiceSubscriptions 1.4.0), end to end on
 // ServiceSubscriptions and ServiceSubscriptionsStorage registered in the Hub, on
 // the real account stack. Such an account's base is already the staker pool's,
-// so a service spend from it has to be taken back out of the publishing pool,
+// so a service spend from it has to move out of the publishing pool,
 // which only a cap above 0 allows (v10-conviction-scheduled-base-services.test.ts);
 // its buffer was never scheduled.
 //
