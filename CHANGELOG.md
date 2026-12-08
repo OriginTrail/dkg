@@ -4,6 +4,13 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ## [Unreleased]
 
+### Fixed
+
+- A node on Blazegraph now limits each read on the store to the node's own
+  read deadline plus 5 seconds, so a read the node has stopped waiting for
+  ends on the store soon after. The node's read deadline (30 seconds by
+  default, `DKG_BLAZEGRAPH_OPERATION_TIMEOUT_MS`) is unchanged.
+
 ## [10.1.4] - 2026-12-09
 
 10.1.4 lets private context graphs keep growing and makes syncing and
