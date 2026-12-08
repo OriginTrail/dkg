@@ -213,6 +213,11 @@ export class SellerLedger {
     return [...this.batches.values()].filter((b) => b.state === 'landed').sort((a, b) => b.at - a.at).slice(0, limit);
   }
 
+  /** The batches that landed or reverted, newest first, at most `limit`: those whose fate is known. */
+  resolvedBatches(limit: number): BatchRecord[] {
+    return [...this.batches.values()].filter((b) => b.state !== 'sent').sort((a, b) => b.at - a.at).slice(0, limit);
+  }
+
   /** The epochs it holds, with calls or pruned to a summary, oldest first. */
   epochs(): number[] {
     return [...new Set([...this.summaries.keys(), ...[...this.calls.values()].map((c) => c.call.epoch)])].sort((a, b) => a - b);
@@ -288,7 +293,7 @@ export class SellerLedger {
       const kept: Entry[] = [];
       for (const epoch of new Set([...this.summaries.keys(), ...ended])) {
         const { summary, batches } = this.epochReport(epoch);
-        kept.push({ type: 'summary', summary, batches: batches.filter((b) => b.state === 'landed').map(({ signedTx: _signed, ...b }) => ({ ...b, digests: [] })) });
+        kept.push({ type: 'summary', summary, batches: batches.filter((b) => b.state !== 'sent').map(({ signedTx: _signed, ...b }) => ({ ...b, digests: [] })) });
       }
       for (const entry of entriesFrom(await this.journal.read())) {
         const epoch = this.epochOf(entry);
@@ -348,7 +353,7 @@ export class SellerLedger {
         if (batch) {
           batch.state = 'landed';
           if (entry.tx) Object.assign(batch, { txHash: entry.tx.hash, blockNumber: entry.tx.blockNumber, gasUsed: entry.tx.gasUsed });
-          batch.value = batch.digests.reduce((v, d) => v + BigInt(this.calls.get(d)?.call.receipt.valueWei ?? '0'), 0n).toString();
+          batch.value = this.valueOf(batch.digests);
           batch.counted = Object.values(entry.counted).reduce((v, c) => v + BigInt(c), 0n).toString();
         }
         for (const d of entry.digests) {
@@ -361,6 +366,8 @@ export class SellerLedger {
         const batch = this.batches.get(entry.batchId);
         if (!batch) return;
         batch.state = 'reverted';
+        // What it would have landed, kept once a prune drops its calls.
+        batch.value = this.valueOf(batch.digests);
         for (const d of batch.digests) if (this.calls.get(d)?.state === 'sent') this.setState(d, 'served');
         return;
       }
@@ -383,6 +390,11 @@ export class SellerLedger {
     // A receipt only leaves the open states: `sent` goes back to `served`, and nothing comes back from the others.
     if (isOpen(c.state) && !isOpen(state)) this.addOpen(c.call, -1n);
     this.calls.set(digest, { ...c, state, ...more });
+  }
+
+  /** The value of the receipts these digests name, as a decimal string of wei. */
+  private valueOf(digests: readonly string[]): string {
+    return digests.reduce((v, d) => v + BigInt(this.calls.get(d)?.call.receipt.valueWei ?? '0'), 0n).toString();
   }
 
   private addOpen(call: ServedCall, sign: bigint): void {

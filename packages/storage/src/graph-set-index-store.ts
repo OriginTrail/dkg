@@ -152,6 +152,7 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
   private nextCurrentRevalidateAt = 0;
   private revalidateFailureCount = 0;
   private mutationGeneration = 0;
+  private readonly activePresenceProbes = new Set<{ graphs: ReadonlySet<string>; invalidated: boolean }>();
   private readonly refreshCoordinator = new RefreshCoordinator<ReadonlySet<string>>();
   /**
    * Pending full rebuild requested by a mutation whose exact graph effects can't
@@ -193,7 +194,7 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
       await this.inner.insert(quads, options);
       const touched = namedGraphsFromQuads(quads);
       if (touched.length === 0) return;
-      this.bumpMutation();
+      this.bumpMutation(touched);
       this.addGraphs(touched, 'insert');
     });
   }
@@ -207,7 +208,6 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
       await this.inner.delete(quads, options);
       const touched = namedGraphsFromQuads(quads);
       if (touched.length === 0) return;
-      this.bumpMutation();
       await this.maintainTouchedGraphs(touched, 'delete', options);
     });
   }
@@ -221,7 +221,6 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
       if (removed <= 0) return removed;
       const graph = pattern.graph;
       if (graph) {
-        this.bumpMutation();
         await this.maintainTouchedGraphs([graph], 'deleteByPattern', options);
       } else {
         // No target graph → can't know which graphs emptied; defer to a single
@@ -244,7 +243,6 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
       await deleteByPatternWithoutCount(this.inner, pattern, options);
       const graph = pattern.graph;
       if (graph) {
-        this.bumpMutation();
         await this.maintainTouchedGraphs([graph], 'deleteByPattern', options);
       } else {
         // Without an exact count, conservatively invalidate even when the
@@ -301,7 +299,6 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
           // (`hasGraph`) — it is meaningless on the read path and must not be smuggled
           // through the `QueryOptions` boundary into read-path wrappers/diagnostics.
           const readOptions = queryOptionsFromUpdateOptions(scopedUpdateOptions);
-          this.bumpMutation();
           await this.maintainTouchedGraphs(touched, 'update', readOptions);
           return;
         }
@@ -325,7 +322,7 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
     const hasGraph = await this.inner.hasGraph(graphUri, options);
     const indexed = this.catalog.has(graphUri);
     if (this.catalog.initialized && indexed !== hasGraph) {
-      this.bumpMutation();
+      this.bumpMutation([graphUri]);
       if (hasGraph) this.addGraphs([graphUri], 'revalidate');
       else this.removeGraphs([graphUri], 'revalidate');
     }
@@ -343,7 +340,7 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
         return;
       }
       await this.inner.dropGraph(graphUri, options);
-      this.bumpMutation();
+      this.bumpMutation([graphUri]);
       this.removeGraphs([graphUri], 'dropGraph');
     });
   }
@@ -371,7 +368,6 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
         throw error;
       }
       if (!this.enabled) return;
-      this.bumpMutation();
       await this.maintainTouchedGraphs([...new Set(assets.flatMap(a => [a.graphUri, a.metaGraphUri]))], 'replaceAssetGroup', options);
     });
   }
@@ -407,7 +403,6 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
         throw error;
       }
       if (!this.enabled) return;
-      this.bumpMutation();
       await this.maintainTouchedGraphs(
         [graphUri, metaGraphUri],
         'replaceGraphAndSubject',
@@ -465,7 +460,6 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
       }
       throw error;
     }
-    this.bumpMutation();
     await this.maintainTouchedGraphs(touchedGraphs, operation, options);
   }
 
@@ -498,7 +492,6 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
         throw error;
       }
       if (result === 'conflict') return result;
-      this.bumpMutation();
       await this.maintainTouchedGraphs(
         touchedGraphs,
         'rfc64AuthorCommitCasV1',
@@ -547,7 +540,6 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
       }
       const removed = await this.inner.deleteBySubjectPrefix(graphUri, prefix, options);
       if (removed <= 0) return removed;
-      this.bumpMutation();
       await this.maintainTouchedGraphs([graphUri], 'deleteBySubjectPrefix', options);
       return removed;
     });
@@ -685,8 +677,15 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
     }
   }
 
-  private bumpMutation(): void {
+  private bumpMutation(graphs?: readonly string[]): void {
+    // Full catalog scans still depend on every write. An exact presence read
+    // only races writes to one of its graphs, or a write with unknown scope.
     this.mutationGeneration++;
+    for (const probe of this.activePresenceProbes) {
+      if (graphs === undefined || graphs.some(graph => probe.graphs.has(graph))) {
+        probe.invalidated = true;
+      }
+    }
   }
 
   private scheduleFullRefresh(source: PendingFullRefreshSource): void {
@@ -701,9 +700,11 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
   ): Promise<void> {
     // hasGraph is the only operation inside this retry boundary. Applying the
     // stable result in this same continuation leaves no await/microtask boundary
-    // where a concurrent mutation could invalidate it after the generation check.
+    // where a concurrent mutation could invalidate it after the invalidation check.
+    const watched = new Set(graphs);
     for (let attempt = 0; attempt < MAINTAIN_INDEX_MAX_PROBE_RETRIES; attempt++) {
-      const generation = this.mutationGeneration;
+      const probe = { graphs: watched, invalidated: false };
+      this.activePresenceProbes.add(probe);
       try {
         const graphPresence = await Promise.all(
           graphs.map(async (graph) => ({
@@ -712,7 +713,7 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
           })),
         );
         if (!this.catalog.initialized) return;
-        if (generation !== this.mutationGeneration) {
+        if (probe.invalidated) {
           continue;
         }
         this.reconcileGraphs(graphPresence, source);
@@ -720,6 +721,8 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
       } catch {
         this.clearIndex();
         return;
+      } finally {
+        this.activePresenceProbes.delete(probe);
       }
     }
     this.emitDiagnostic({
@@ -736,6 +739,9 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
   }
 
   private replaceGraphSet(next: Set<string>, source: GraphSetRefreshSource, refreshMs: number): void {
+    // A fresh catalog may have discovered changes made outside this decorator.
+    // A probe that started before it must re-read before modifying that catalog.
+    for (const probe of this.activePresenceProbes) probe.invalidated = true;
     const { added, removed } = this.catalog.replace(next);
     this.backgroundRevalidation.notePublished();
     recordGraphCatalogSize(this.catalog.measure());
@@ -815,6 +821,7 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
     source: TouchedGraphMutationSource,
     options?: QueryOptions,
   ): Promise<void> {
+    this.bumpMutation(graphs);
     if (!this.catalog.initialized) return;
     const uniqueGraphs = [...new Set(graphs.filter(Boolean))];
     await this.maintainStableGraphPresence(uniqueGraphs, source, options);

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Command } from 'commander';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { openInventoryV1 } from '@origintrail-official/dkg-agent/dist/rfc64/inventory-v1/index.js';
+import { INVENTORY_V1_DOWNGRADE_V7_TO_V6_SQL, INVENTORY_V1_USER_VERSION, openInventoryV1 } from '@origintrail-official/dkg-agent/dist/rfc64/inventory-v1/index.js';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 
 const wiring = vi.hoisted(() => ({
@@ -113,6 +113,7 @@ function inventoryUserVersion(): number {
 /** A node home whose inventory 10.0.26 created or migrated: schema v6. */
 async function writeInventoryV6(): Promise<void> {
   (await openInventoryV1(wiring.root)).close();
+  changeInventory(INVENTORY_V1_DOWNGRADE_V7_TO_V6_SQL);
 }
 
 function changeInventory(sql: string): void {
@@ -318,7 +319,7 @@ describe('dkg rollback readies the local stores for the target version', () => {
     ]);
   });
 
-  it('restores the pre-migration copy when the database is not exactly schema v6, and says where the replaced one is', async () => {
+  it('restores the pre-migration copy when the database is not exactly the current schema, and says where the replaced one is', async () => {
     await writeInventoryV6();
     changeInventory('DROP TABLE rfc64_private_placement_failures_v1; PRAGMA user_version = 5');
     (await openInventoryV1(wiring.root)).close();
@@ -329,7 +330,7 @@ describe('dkg rollback readies the local stores for the target version', () => {
     expect(inventoryUserVersion()).toBe(5);
     expect(output.log).toContain(
       'Restored the RFC-64 inventory database from its schema v5 pre-migration copy for 10.0.25; the replaced '
-        + `schema v6 database is kept at ${join(wiring.root, 'rfc64-sync', 'inventory-v1.schema-v6.before-rollback.sqlite3')}.`,
+        + `schema v7 database is kept at ${join(wiring.root, 'rfc64-sync', 'inventory-v1.schema-v7.before-rollback.sqlite3')}.`,
     );
   });
 
@@ -391,7 +392,7 @@ describe('dkg rollback readies the local stores for the target version', () => {
       running.close();
     }
 
-    expect(inventoryUserVersion()).toBe(6);
+    expect(inventoryUserVersion()).toBe(INVENTORY_V1_USER_VERSION);
     expect(output.error).toEqual([
       `Rollback refused: RFC-64 inventory database ${inventoryPath()} is in use by another process.`,
       'Stop the node first. If a service manager restarts it, stop the service, then run "dkg rollback" again.',
@@ -799,8 +800,8 @@ describe('rollback store helpers', () => {
   it('maps release versions to the newest inventory schema they open, as update selection orders them', () => {
     expect([
       '10.0.9', '10.0.10', 'v10.0.14', '10.0.16', '10.0.17', '10.0.25', '10.0.26-rc.1',
-      '10.0.26', ' 10.0.27+build.5 ', '10.1.0', '11.0.0', 'latest', '10.0',
-    ].map(inventoryUserVersionForRelease)).toEqual([0, 2, 3, 4, 5, 5, 5, 6, 6, 6, 6, null, null]);
+      '10.0.26', ' 10.0.27+build.5 ', '10.1.0', '10.1.4-rc.1', '10.1.4', '11.0.0', 'latest', '10.0',
+    ].map(inventoryUserVersionForRelease)).toEqual([0, 2, 3, 4, 5, 5, 5, 6, 6, 6, 6, 7, 7, null, null]);
   });
 
   it('treats releases before 10.0.27, and versions it cannot read, as reading only version 1 placement repairs', () => {

@@ -10,9 +10,10 @@
 // `packages/marketplace` builds each answer; this module reads the request and
 // maps refusals.
 //
-// Writes, the access keys and their calls need the node-admin token; other
-// reads need any valid token. Amounts are decimal strings of wei with `…Trac`
-// siblings, times are chain seconds, and a refusal is
+// Writes, the access keys and their calls, landing and the node's wallets
+// need the node-admin token; other reads need any valid token. The seller's
+// reads are in marketplace-seller-reads.ts. Amounts are decimal strings of
+// wei with `…Trac` siblings, times are chain seconds, and a refusal is
 // { error, code, args?, retryable }, with the contract error's name as `code`.
 //
 // A top-up may carry an `idempotencyKey`: the node sends it at most once for
@@ -50,7 +51,6 @@ import {
   subscriptionView,
   subscriptionsView,
   txView,
-  type AccessKeyScopes,
   type Buyer,
   type FundingRequest,
   type Gateway,
@@ -61,11 +61,14 @@ import { isHubBindingNotFoundError, type BuyerLimits } from '@origintrail-offici
 import { handleMarketplaceStatus } from './marketplace-status.js';
 import { planRouteAnswer } from './marketplace-plan.js';
 import { canAdministerNode } from '../../auth.js';
+import { statementsRouteAnswer } from './marketplace-statements.js';
 import { jsonResponse, readBody, respondIfChainRpcTransportError, sanitizeRpcMessage, SMALL_BODY_BYTES } from '../http-utils.js';
+import { keysRouteAnswer } from './marketplace-keys.js';
 import type { RequestContext } from './context.js';
 import { handleMarketplaceAgentRoutes, isMarketplaceAgentRoute } from './marketplace-agent.js';
 import { handleMarketplaceGatewayRoutes } from './marketplace-gateway.js';
 import { isMarketplaceGatewayRoute } from './marketplace-gateway-paths.js';
+import { handleMarketplaceSellerReads } from './marketplace-seller-reads.js';
 
 const PREFIX = '/api/marketplace';
 
@@ -155,28 +158,6 @@ function idempotencyKeyOf(raw: unknown): string | undefined {
   return raw;
 }
 
-/** An access key's scopes from a request: a label, a budget in wei, and its services, rate and expiry if it limits them. */
-function scopesOf(body: Record<string, unknown>): AccessKeyScopes {
-  if (typeof body.label !== 'string' || body.label === '' || body.label.length > 100) throw new PlanError('label must be a short text');
-  const services = body.services ?? null;
-  if (services !== null && (!Array.isArray(services) || !services.every((s) => typeof s === 'string' && ethers.isHexString(s, 32)))) {
-    throw new PlanError('services must be a list of service ids');
-  }
-  const rps = body.rps ?? 5;
-  if (typeof rps !== 'number' || !Number.isSafeInteger(rps) || rps < 1 || rps > 1_000) throw new PlanError('rps must be a whole number from 1 to 1000');
-  const expiresAt = body.expiresAt ?? null;
-  if (expiresAt !== null && (typeof expiresAt !== 'number' || !Number.isSafeInteger(expiresAt) || expiresAt <= 0)) {
-    throw new PlanError('expiresAt must be a time in seconds');
-  }
-  return {
-    label: body.label,
-    budget: parseWei(body.budget, 'budget'),
-    services: services === null ? null : (services as string[]).map((s) => s.toLowerCase()),
-    rps,
-    expiresAt,
-  };
-}
-
 function gatewayOf(ctx: RequestContext): Gateway {
   if (!ctx.marketplaceGateway) throw new MarketplaceRefusal('MarketplaceOff');
   return ctx.marketplaceGateway;
@@ -262,24 +243,24 @@ async function answer(buyer: Buyer, method: string, route: string, ctx: RequestC
     const asked = url.searchParams.get('epoch');
     return gatewayOf(ctx).reconciliation(asked === null ? epoch : parseEpoch(asked, epoch));
   }
+  const statements = await statementsRouteAnswer(buyer, method, route, ctx);
+  if (statements !== undefined) return statements;
   if (method === 'GET' && route === '/funding') return withRedactedAccountsError(await fundingView(buyer));
   if (method === 'GET' && route === '/accounts') return withRedactedAccountsError(await accountsView(buyer));
   if (method === 'GET' && route === '/accounts/contracts') return contractsView(buyer);
 
-  // GET, POST /keys and POST /keys/{keyId}/revoke: the gateway's access keys, the node admin's alone.
-  if (route === '/keys' && method === 'GET') {
-    if (!canAdministerNode(ctx.actor.authentication)) throw new MarketplaceRefusal('NodeAdminRequired');
-    return { keys: await gatewayOf(ctx).keys.list() };
-  }
-  if (route === '/keys' && method === 'POST') {
-    const { secret, key } = await gatewayOf(ctx).keys.make(scopesOf(await bodyOf(req)), Math.floor(Date.now() / 1000));
-    return { ...key, secret };
-  }
+  // GET, POST /keys, PUT /keys/{keyId} and POST /keys/{keyId}/revoke: the gateway's access keys, the node admin's alone.
+  const keyed = await keysRouteAnswer(method, route, ctx, () => bodyOf(req));
+  if (keyed !== undefined) return keyed;
   const revoke = /^\/keys\/([^/]+)\/revoke$/.exec(route);
   if (revoke && method === 'POST') {
-    const key = await gatewayOf(ctx).keys.revoke(revoke[1]!, Math.floor(Date.now() / 1000));
+    const gateway = gatewayOf(ctx);
+    // Revoked whatever the chain answers. The running epoch only shows a renewing key as GET /keys does; without it,
+    // the key is shown with what all its calls cost.
+    const key = await gateway.keys.revoke(revoke[1]!, Math.floor(Date.now() / 1000));
     if (!key) throw new MarketplaceRefusal('KeyNotFound', [revoke[1]!]);
-    return key;
+    const epoch = await gateway.chain.getEpochTimes().then((t) => t.epoch, () => undefined);
+    return epoch === undefined ? key : (await gateway.keys.list(epoch)).find((k) => k.keyId === key.keyId) ?? key;
   }
 
   const onAccount = /^\/accounts\/([^/]+)\/(buyer-consent|service-spending|buyers)$/.exec(route);
@@ -316,6 +297,8 @@ export async function handleMarketplaceRoutes(ctx: RequestContext): Promise<void
   if (req.method === 'GET' && path === `${PREFIX}/status`) return handleMarketplaceStatus(ctx);
   // The gateway checks its own callers, before anything else.
   if (isMarketplaceGatewayRoute(req.method, path)) return handleMarketplaceGatewayRoutes(ctx);
+  // The seller's reads check what each needs themselves: what selling needs and the wallets answer with both off.
+  if (await handleMarketplaceSellerReads(ctx)) return;
   const selling = path === `${PREFIX}/seller` || path.startsWith(`${PREFIX}/seller/`);
   const buyer = ctx.marketplace;
   const seller = ctx.marketplaceSeller;

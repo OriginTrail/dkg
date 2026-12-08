@@ -546,6 +546,10 @@ node reports it as described below.
   to 8 MiB keep the original v1 head and wire encoding. Above that size, the
   node signs a local v2 head linked to the previous head. Every share reads and
   hashes the author's complete set, so it takes longer as the set grows.
+  In a registered private graph, assets never leave the inventory, so instead
+  the node moves it to pages once it would pass 8 MiB. A paged inventory holds
+  up to 1,000,000 rows, and a share reads and writes only the pages on its own
+  path (see [Private share inventories](run-node.md#private-share-inventories)).
   Catalog objects sent to peers keep their existing limits, including the
   1,024-row catalog bucket. A v1-only node cannot open the larger local head,
   so plan downgrades before the first such write. A share job with a mandatory

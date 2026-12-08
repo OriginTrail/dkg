@@ -51,9 +51,9 @@ export function openDevnet({ repoRoot, dir, apiPortBase, libp2pPortBase, adminTo
       const text = await response.text();
       let json = null;
       try { json = JSON.parse(text); } catch { /* not JSON */ }
-      return { status: response.status, json, text };
+      return { status: response.status, json, text, retryAfter: response.headers.get('retry-after') };
     } catch (error) {
-      return { status: 0, json: null, text: String(error?.message ?? error) };
+      return { status: 0, json: null, text: String(error?.message ?? error), retryAfter: null };
     }
   }
 

@@ -9,7 +9,8 @@
  *     a restart;
  *   - a write that fails mid-call leaves what the node had applied before it:
  *     a nonce taken stays taken, a call not written down is not sent, and a
- *     receipt counted before its write stays counted, its key not charged.
+ *     call whose receipt cannot be written stays as sent, its key not charged,
+ *     as a restart reads it.
  */
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -233,7 +234,7 @@ describe('a write that fails mid-call', () => {
     expect(nonces).toEqual(['1']);
   });
 
-  it("counts a served call whose receipt cannot be written, without charging its key, until a restart reads the call's first record", async () => {
+  it("counts a served call whose receipt cannot be written as the record written before it was sent, its key not charged, before a restart and after", async () => {
     await setUp();
     const { epoch } = await chain.getEpochTimes();
     const subscriptionId = subscriptionIdOf(NODE.address, epoch);
@@ -241,14 +242,13 @@ describe('a write that fails mid-call', () => {
     await expect(call()).rejects.toThrow('disk full');
     vi.restoreAllMocks();
     expect(nonces).toEqual(['0']);
-    expect(gateway.heldValue(subscriptionId, 0)).toBe(COST);
-    expect((await keys.list())[0]).toMatchObject({ spent: '0' });
-    expect(keys.reservedOf(caller.key.keyId)).toBe(MOST);
-    // On disk the call is the record written before it was sent.
-    await restart();
-    expect(gateway.heldValue(subscriptionId, 0)).toBe(MOST);
-    expect((await keys.list())[0]).toMatchObject({ spent: '0' });
-    expect(keys.reservedOf(caller.key.keyId)).toBe(MOST);
-    expect((await gateway.activity()).calls).toMatchObject([{ problem: 'sent', value: String(MOST) }]);
+    // On disk the call is the record written before it was sent, and so it is in memory: at its most value, its key's reservation held.
+    for (const restarted of [false, true]) {
+      if (restarted) await restart();
+      expect(gateway.heldValue(subscriptionId, 0)).toBe(MOST);
+      expect((await keys.list())[0]).toMatchObject({ spent: '0' });
+      expect(keys.reservedOf(caller.key.keyId)).toBe(MOST);
+      expect((await gateway.activity()).calls).toMatchObject([{ problem: 'sent', value: String(MOST) }]);
+    }
   });
 });

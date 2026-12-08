@@ -120,6 +120,7 @@ describe('SWM author inventory v1', () => {
     const head = signedHead(rows);
     expect(localSwmInventoryCommitment(rows)).toEqual({
       objectType: head.objectType, digest: computeSwmAuthorInventoryRowsDigestV1([ROW_A, ROW_B]),
+      byteLength: canonicalizeSwmAuthorInventoryRowsBytesV1(rows).byteLength,
     });
     expect(encodeSignedLocalSwmInventoryHead(head)).toEqual(canonicalizeSignedSwmAuthorInventoryHeadEnvelopeBytesV1(head));
     expect(() => assertLocalSwmInventoryBinding({ head, rows })).not.toThrow();

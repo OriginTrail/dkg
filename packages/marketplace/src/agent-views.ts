@@ -28,16 +28,17 @@ async function spendingOn(buyer: Buyer, settings: AgentSettings, epoch: number) 
 
 /**
  * Whether agents can call through the node, and the access key their calls are charged to: its budget, what its
- * calls cost and hold, and what it has left. When they cannot, `refusal` says why and what to change.
+ * calls cost and hold, and what it has left; for a key whose budget renews with the plan, those of `epoch`, the
+ * running one, as the gateway counts them. When they cannot, `refusal` says why and what to change.
  */
-async function callsView(gateway: Gateway | undefined, settings: AgentSettings, now: number) {
+async function callsView(gateway: Gateway | undefined, settings: AgentSettings, now: number, epoch: number) {
   if (settings.callKey === null) {
     return {
       enabled: false,
       refusal: `calls through the node are off; the node operator makes an access key (dkg marketplace keys make) and names its id in marketplace.agents.callKey ${RESTART}`,
     };
   }
-  const key = gateway ? (await gateway.keys.list()).find((k) => k.keyId === settings.callKey) : undefined;
+  const key = gateway ? (await gateway.keys.list(epoch)).find((k) => k.keyId === settings.callKey) : undefined;
   if (!key) return { enabled: false, keyId: settings.callKey, refusal: `no access key ${settings.callKey} on this node; the node operator names one of its keys in marketplace.agents.callKey ${RESTART}` };
   const spent = BigInt(key.spent);
   const reserved = BigInt(key.reserved);
@@ -79,7 +80,7 @@ export async function agentStatusView(buyer: Buyer, gateway: Gateway | undefined
   const held = gateway ? (id: string, index: number) => gateway.heldValue(id, index) : undefined;
   const [spending, calls, { subscriptions }, models] = await Promise.all([
     Promise.all(epochs.map((e) => spendingOn(buyer, settings, e))),
-    callsView(gateway, settings, times.now),
+    callsView(gateway, settings, times.now, times.epoch),
     subscriptionsView(buyer, epochs, held),
     modelsOf(gateway, epochs),
   ]);
