@@ -36,13 +36,13 @@
  * routed by them (`pinnedAt`), so the change moves no call before then to
  * another seller, at another price. It keeps, too, whether a plan saved for
  * later put those pins in force, and from which epoch (`pinnedSince`, from
- * `pinnedSinceAt`), so the router keeps or leaves the seller it stays with
- * just as it did before the change. A stored plan that cannot be read pins
- * nothing, and an addition's allowance counts it as none (`readablePlan`): the
- * change replaces it, as it always could.
+ * `pinnedSinceAt`). The running epoch's pins as they were, the router keeps
+ * the seller it stays with, as before the change. A stored plan that cannot
+ * be read pins nothing, and an addition's allowance counts it as none
+ * (`readablePlan`): the change replaces it, as it always could.
  *
  * `PUT /api/marketplace/plan` stays as it was: the plan it saves has no first
- * epoch, so it is in force at once.
+ * epoch, so it is in force at once, and so are its pins, which move the calls.
  */
 import { subscriptionIdOf } from '@origintrail-official/dkg-chain';
 import { MarketplaceRefusal, TopUpNotRecorded, type Buyer } from './buyer.js';

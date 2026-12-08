@@ -472,7 +472,7 @@ describe('the router', () => {
     expect([await pinsAnother(1), await pinsAnother(2)]).toEqual([2n, 5n]);
   });
 
-  it('stays with the seller that answered across epochs, under a pin PUT /plan saved too', async () => {
+  it('stays with the seller that answered across epochs, and moves the calls at once when PUT /plan pins another, or no seller', async () => {
     list = [offer(1n, 10n), offer(2n, 20n)];
     let plan: object = { services: [planned()] };
     const pick = routerOf(() => plan);
@@ -480,9 +480,17 @@ describe('the router', () => {
     // A cheaper seller appears and the next epoch starts: the calls stay with seller 1.
     list.push(offer(7n, 5n));
     expect(await pick(2)).toBe(1n);
-    // A plan in force at once pins seller 2: the calls stay with seller 1, in this epoch and the next, as before.
+    // A plan in force at once pins seller 2: the calls move to seller 2 at once, and stay with it into the next epoch.
     plan = { services: [planned(2)] };
-    expect([await pick(2), await pick(3)]).toEqual([1n, 1n]);
+    expect([await pick(2), await pick(2), await pick(3)]).toEqual([2n, 2n, 2n]);
+    // The same pin saved again moves nothing.
+    plan = { services: [planned(2)] };
+    expect(await pick(3)).toBe(2n);
+    // The pin is taken off: the next pick goes by price, to seller 7, and the calls stay with it.
+    plan = { services: [planned()] };
+    expect(await pick(3)).toBe(7n);
+    list.push(offer(8n, 1n));
+    expect(await pick(3)).toBe(7n);
   });
 
   it('leaves a seller chosen under other pins once a plan saved for later puts its pins in force, after another change in that epoch too', async () => {
@@ -510,7 +518,7 @@ describe('the router', () => {
     expect([await pick(1), await pick(2), await pick(2)]).toEqual([1n, 1n, 1n]);
   });
 
-  it('stays under a pin PUT /plan saved with the seller it chose before, until a plan saved for later starts, whose pins then order the pick', async () => {
+  it('moves the calls at once to the seller a pin PUT /plan saves, and keeps them there until a plan saved for later starts, whose pins then order the pick', async () => {
     list = [offer(1n, 1n), offer(2n, 10n), offer(5n, 30n)];
     // The plan saved for later pins seller 5, or seller 2 as the plan in force at once does.
     for (const [seller, atStart] of [[5, 5n], [2, 2n]] as const) {
@@ -518,10 +526,10 @@ describe('the router', () => {
       const pick = routerOf(() => plan);
       expect(await pick(1)).toBe(1n);
       plan = { services: [planned(2)] };
-      expect(await pick(1)).toBe(1n);
+      expect(await pick(1)).toBe(2n);
       // Saved in epoch 1, from epoch 3: the pins of epochs 1 and 2 are those a plan in force at once put in force.
       plan = { fromEpoch: 3, services: [planned(seller)], pinnedBefore: [{ serviceId: SERVICE, seller: 2 }] };
-      expect([await pick(1), await pick(2), await pick(3), await pick(3)], String(seller)).toEqual([1n, 1n, atStart, atStart]);
+      expect([await pick(1), await pick(2), await pick(3), await pick(3)], String(seller)).toEqual([2n, 2n, atStart, atStart]);
     }
   });
 

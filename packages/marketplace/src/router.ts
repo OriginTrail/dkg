@@ -25,10 +25,9 @@
  *      returns a receipt that fails the buyer's checks, for the rest of the epoch.
  *      A seller that refuses a call for good (a refusal not to retry) goes to
  *      the back of the order for ten minutes: tried only when no other can serve.
- *      Under pins a plan saved for later put in force, from its first epoch on, it
- *      stays only with a seller it chose under those same pins, so the plan's
- *      pins order the pick; a pin a plan in force at once sets leaves the seller
- *      it stays with, as before (`staysWith`).
+ *      It stays only with a seller it chose under the pins of the call's epoch:
+ *      once those change, from a plan in force at once or from the first epoch
+ *      of a plan saved for later, the new pins order the next pick (`staysWith`).
  *
  * Every offer the buyer reads comes through `offersOf`, from the Marketplace
  * Context Graph's Verifiable Memory, which keeps only those the chain says an
@@ -105,8 +104,8 @@ export interface RouterDeps {
   /** A seller's answer to `quote`, as it came: the router reads it with `quoteResponseFromWire`. */
   quote(peerId: string, services: string[]): Promise<unknown>;
   /**
-   * Sellers tried first for a service's calls in an epoch: those the plan in force then pins, and since when
-   * (`pinnedFromPlan`). An array, the earlier answer, is the sellers alone, with no `since`.
+   * Sellers tried first for a service's calls in an epoch: those the plan in force then pins (`pinnedFromPlan`), or
+   * an array of them, the earlier answer. The router reads only the sellers.
    */
   pinned?: (serviceId: string, epoch: number) => Promise<Pins | readonly bigint[]>;
   /** Milliseconds. */
@@ -303,12 +302,12 @@ export class Router {
   }
 
   /**
-   * The seller `serviceId`'s calls stay with under `pins`: the one kept, unless a plan saved for later put `pins` in
-   * force and the kept seller was chosen under others. Then none, and the plan's pins order the pick.
+   * The seller `serviceId`'s calls stay with under `pins`: the one kept, while it was chosen under the same sellers.
+   * Once the pins change, whichever plan changed them, none, and the pins order the pick.
    */
   private staysWith(serviceId: string, pins: Pins): bigint | undefined {
     const kept = this.sticky.get(serviceId);
-    if (kept === undefined || pins.since === undefined || sameSellers(kept.pins, pins.sellers)) return kept?.seller;
+    if (kept === undefined || sameSellers(kept.pins, pins.sellers)) return kept?.seller;
     this.sticky.delete(serviceId);
     return undefined;
   }
