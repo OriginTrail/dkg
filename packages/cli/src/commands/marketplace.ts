@@ -48,6 +48,11 @@ export function registerMarketplaceCommand(program: Command): void {
     .description('Marketplace: the buyer\'s subscriptions, plan, funding and accounts, and the seller\'s Operate (OT-RFC-27)');
 
   cmd
+    .command('status')
+    .description('The running epoch and its times, the chain, whether buying and selling run, the node\'s role, identity and Marketplace graph')
+    .action(() => call('GET', '/status'));
+
+  cmd
     .command('subscriptions')
     .description("The buyer's subscriptions and their budgets: this epoch's and the next one's by default")
     .option('--epoch <epoch>', 'current, next or an epoch number')
@@ -70,12 +75,32 @@ export function registerMarketplaceCommand(program: Command): void {
     .action((subscriptionId: string, file: string, opts: { dryRun?: boolean }) =>
       call('POST', `/subscriptions/${id(subscriptionId)}/top-up${opts.dryRun ? '/preview' : ''}`, () => jsonFile(file)));
 
-  const plan = cmd.command('plan').description('The standing plan and its next renewal');
+  const plan = cmd.command('plan').description('The standing plan, its next renewal and its schedule');
   plan.command('show', { isDefault: true }).description('Show the standing plan').action(() => call('GET', '/plan'));
   plan
     .command('set <file>')
-    .description('Confirm a standing plan; the file is { services, source, renew, renewUntilEpoch }')
-    .action((file: string) => call('PUT', '/plan', () => jsonFile(file)));
+    .description('Save a standing plan from the next epoch on, paying nothing for the running epoch unless --add-now says what; the file is { services, source, renew, renewUntilEpoch }')
+    .option('--from <epoch>', 'the first epoch it funds: next by default, or a later epoch number')
+    .option('--add-now <file>', "add these services to the running epoch's subscription now, which pays at once; the file is { services }; needs --key")
+    .option('--key <idempotencyKey>', 'needed with --add-now: text unique to this addition, which is sent at most once for it; after "not saved", run the same command again with the same key, and use a new key for any other addition')
+    .action((file: string, opts: { from?: string; addNow?: string; key?: string }) => {
+      // A random key of our own would be a new one on every run: running the command again would pay again.
+      if (opts.addNow && opts.key === undefined) {
+        console.error('--add-now needs --key: text unique to this addition, so that running the same command again after "not saved" pays nothing twice');
+        process.exit(1);
+      }
+      return call('POST', '/plan/changes', async () => ({
+        plan: await jsonFile(file),
+        fromEpoch: opts.from ?? 'next',
+        ...(opts.addNow ? { addNow: { epoch: 'current', services: ((await jsonFile(opts.addNow)) as { services?: unknown }).services } } : {}),
+        // A key given goes as it is, an empty one too: the node refuses a key it cannot take, before anything is paid.
+        ...(opts.key !== undefined ? { idempotencyKey: opts.key } : {}),
+      }));
+    });
+  plan
+    .command('schedule')
+    .description('Every payment the renewal job will make: each epoch, what it costs and from where, which are paid, and when it stops')
+    .action(() => call('GET', '/plan/schedule'));
 
   cmd.command('funding').description('The buyer wallet, its balances and allowance, and the accounts it can use').action(() => call('GET', '/funding'));
   cmd.command('accounts').description('The accounts the node owns or that granted the buyer wallet').action(() => call('GET', '/accounts'));
