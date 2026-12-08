@@ -30,4 +30,7 @@ func.dependencies = [
   // Where its step is skipped, on a mainnet network other than Base and
   // Gnosis, this contract wires 0.
   'QueryInferenceSettlement',
+  // 10.2.0 — getNetNodeRewards reads each epoch's publishing pool net of
+  // `ServiceSpendingStorage` (052g), which it reads from the Hub at
+  // each use, so the storage need not deploy first.
 ];

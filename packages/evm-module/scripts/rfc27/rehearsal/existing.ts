@@ -8,7 +8,7 @@ import type { Range } from '../../../test/helpers/emission-model';
 import { eventsIn } from '../contracts';
 import { Report, fmt, sum } from '../report';
 import { TX_GAS_CAP } from '../tx';
-import { Ctx, expectRevert, saveResults, send, withPool } from './context';
+import { Ctx, saveResults, send, succeeds, withPool } from './context';
 import { claimAll, publishAs } from './operations';
 import { impersonate, measureTx } from './plumbing';
 import { positions, sameRanges, stakerCredits, storedNets } from './reads';
@@ -66,7 +66,7 @@ export function checkClaims(report: Report, claims: ClaimResult[], old: PreRead[
   for (const cl of claims) {
     const o = old.find((x) => x.tokenId === cl.tokenId);
     report.check(
-      `token ${cl.tokenId}: the 10.1.0 claim pays what the 10.0.4 claim paid`,
+      `token ${cl.tokenId}: the upgraded claim pays what the 10.0.4 claim paid`,
       !!o && cl.reward === o.reward && cl.rawDelta === o.rawDelta && cl.lastClaimedEpoch === o.lastClaimedEpoch,
       `${fmt(cl.reward)} TRAC, through epoch ${cl.lastClaimedEpoch}; gas ${cl.gasUsed} (10.0.4: ${o?.gasUsed})`,
     );
@@ -95,9 +95,10 @@ export async function phaseExisting(ctx: Ctx): Promise<void> {
   const [anyone] = await ctx.hre.ethers.getSigners();
   const pcAddr = await c.pc.getAddress();
 
-  report.say(`\nScheduled account ${SCHEDULED_ACCOUNT} (10.0.8 schedule) on PublishingConviction 10.2.0:`);
+  const pcVersion = await c.pc.version();
+  report.say(`\nScheduled account ${SCHEDULED_ACCOUNT} (10.0.8 schedule) on PublishingConviction ${pcVersion}:`);
   const [agent] = await c.pcs.getRegisteredAgents(SCHEDULED_ACCOUNT);
-  const publish = await publishAs(ctx, c.pc, SCHEDULED_ACCOUNT, agent, 10n * TRAC, 2n, '10.2.0');
+  const publish = await publishAs(ctx, c.pc, SCHEDULED_ACCOUNT, agent, 10n * TRAC, 2n, pcVersion);
   const old = pre.old.publish;
   check(
     'a scheduled account publishes as before: same discounted cost, same window and top-up spends, same staker credits',
@@ -107,17 +108,16 @@ export async function phaseExisting(ctx: Ctx): Promise<void> {
       sameRanges(publish.stakerCredits, old.stakerCredits),
     `cost ${fmt(publish.discountedCost)}, window +${fmt(publish.windowSpentDelta)}, top-up ${fmt(publish.topUpDelta)}, credits ${publish.stakerCredits.length}`,
   );
-  const settled = await send(ctx, `10.2.0 settle(${SCHEDULED_ACCOUNT})`, anyone, pcAddr, c.pc.interface.encodeFunctionData('settle', [SCHEDULED_ACCOUNT]));
+  const settled = await send(ctx, `${pcVersion} settle(${SCHEDULED_ACCOUNT})`, anyone, pcAddr, c.pc.interface.encodeFunctionData('settle', [SCHEDULED_ACCOUNT]));
   check('settle books nothing for the scheduled account', stakerCredits(settled.receipt, c).length === 0);
+  // A call only: the opt-in is the owner's to make. With the cap on base service spending at 0, as the deploy
+  // leaves it, its services come from the top-up buffer alone.
   const accountOwner = await impersonate(ctx, await c.nft.ownerOf(SCHEDULED_ACCOUNT));
-  const refused = await expectRevert(
-    ctx,
-    `setServiceSpending(${SCHEDULED_ACCOUNT}, true) by its owner`,
-    accountOwner.address,
-    await c.ss.getAddress(),
-    c.ss.interface.encodeFunctionData('setServiceSpending', [SCHEDULED_ACCOUNT, true]),
-  );
-  check('service spending is refused for the scheduled account', refused.startsWith('EmissionAlreadyScheduled'), refused);
+  const optIn = await succeeds(ctx, accountOwner.address, await c.ss.getAddress(), c.ss.interface.encodeFunctionData('setServiceSpending', [SCHEDULED_ACCOUNT, true]));
+  check('the scheduled account may opt in to service spending (ServiceSubscriptions 1.4.0), as a call by its owner', optIn);
+  const window = await c.ss.currentWindowAllowance(SCHEDULED_ACCOUNT);
+  check('ServiceSubscriptions reports no base allowance for its services while the cap is 0', window.baseRemaining === 0n, `top-up buffer ${fmt(window.topUpBuffer)} TRAC`);
+  const serviceSpending = { optIn, baseRemaining: window.baseRemaining, topUpBuffer: window.topUpBuffer };
 
   report.say('\nsettleMany over the expired accounts:');
   const expired = pre.accounts.filter((a) => !a.live).map((a) => a.id);
@@ -136,7 +136,8 @@ export async function phaseExisting(ctx: Ctx): Promise<void> {
   const before1008 = pre.accounts.filter((a) => a.createdBefore1008).map((a) => String(a.id));
   report.say(`accounts created before 10.0.8: ${before1008.join(', ') || 'none'}`);
 
-  report.say('\nStakingV10 10.0.4 positions, claimed on 10.1.0:');
+  const sv10Version = await c.sv10.version();
+  report.say(`\nStakingV10 10.0.4 positions, claimed on ${sv10Version}:`);
   const pos = await positions(c);
   // The longest unclaimed history: the position with the most unclaimed
   // epochs in which its node scored. `_claim` walks every one of them in one
@@ -181,7 +182,7 @@ export async function phaseExisting(ctx: Ctx): Promise<void> {
     'every first claim and the longest withdrawal fit 2^24',
     firstClaims.every((x) => x.minGasLimit <= TX_GAS_CAP) && longestWithdraw.minGasLimit <= TX_GAS_CAP,
   );
-  const claims = await claimAll(ctx, pos, '10.1.0');
+  const claims = await claimAll(ctx, pos, sv10Version);
   checkClaims(report, claims, pre.old.claims);
   const nets = await storedNets(c, Object.keys(pre.kpiBefore));
   let same = 0;
@@ -208,7 +209,7 @@ export async function phaseExisting(ctx: Ctx): Promise<void> {
   saveResults(ctx, 'existing', {
     epoch: E,
     publish,
-    refused,
+    serviceSpending,
     settleMany: { swept, credits, gasUsed: many.gasUsed },
     history,
     firstClaims,

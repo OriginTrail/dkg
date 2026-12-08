@@ -12,7 +12,7 @@ import { EVMChainAdapter, MockChainAdapter, NoChainAdapter, marketplaceChainOf }
 const MARKETPLACE_METHODS = [
   'getMarketplaceContracts', 'getEpochTimes',
   'setServiceSpending', 'addBuyer', 'removeBuyer', 'setBuyerLimits', 'advanceGrantNonce',
-  'signBuyerGrant', 'fundFromAccount', 'topUpFromAccount', 'previewCost', 'currentWindowAllowance',
+  'signBuyerGrant', 'fundFromAccount', 'topUpFromAccount', 'previewCost', 'currentWindowAllowance', 'getServiceSubscriptionsVersion', 'getPublishingConvictionVersion',
   'fundFromWallet', 'topUpFromWallet', 'approveServiceSubscriptionsWallet', 'getServiceSubscriptionsWalletAllowance',
   'getSubscription', 'getBudgets', 'subscriptionExists', 'getGrant', 'grantEnd', 'grantNonce', 'getServiceSpending',
   'maxBudgetsPerSubscription', 'getAccountBuyers', 'listBuyerAccounts',

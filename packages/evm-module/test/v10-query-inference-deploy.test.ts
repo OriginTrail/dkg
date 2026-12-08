@@ -1,12 +1,16 @@
 // The development deploy of the subscription contracts (OT-RFC-27), run through
-// the real deploy steps 052c, 052d, 052e and 052f on the in-process network:
+// the real deploy steps 052c to 052g on the in-process network:
 //   - every contract is registered in the Hub and wired, in an order that lets
 //     each initialize as it is deployed;
 //   - the parameters of deployments/parameters.json are set, λ among them, and
 //     a later run forwards a λ only if it differs from the one set, which then
 //     applies at once;
 //   - the activation epoch is the deployment epoch, so a subscription can be funded
-//     right after the deploy, as the suites and the local devnet do.
+//     right after the deploy, as the suites and the local devnet do;
+//   - ServiceSpendingStorage is registered with its cap at 0, so an
+//     account scheduled in full pays for services from its top-up buffer alone
+//     until the Hub owner sets one, which the Hub's StakingV10 and StakingKPI,
+//     both reading it, let the owner do.
 
 import { loadFixture, time } from '@nomicfoundation/hardhat-network-helpers';
 import { expect } from 'chai';
@@ -14,11 +18,13 @@ import { Contract } from 'ethers';
 import hre from 'hardhat';
 
 import {
+  ServiceSpendingStorage,
   ServiceSubscriptionsStorage,
   QueryInferenceSettlement,
   QueryInferenceStorage,
   ServiceSubscriptions,
   ServiceSubscriptionsWallet,
+  StakingKPI,
 } from '../typechain';
 import { deployAccountStack } from './helpers/account-stack';
 import { ACCOUNT_STACK_TAGS, TRAC, subscriptionIdOf, walletRequestOf } from './helpers/conviction-service';
@@ -29,6 +35,8 @@ async function deployFixture() {
     'ServiceSubscriptions',
     'QueryInferenceSettlement',
     'QueryInferenceActivation',
+    'StakingKPI',
+    'ServiceSpendingStorage',
   ]);
   const at = async <T>(name: string) =>
     (await hre.ethers.getContractAt(name, await stack.Hub.getContractAddress(name))) as T;
@@ -39,6 +47,8 @@ async function deployFixture() {
     SS: await at<ServiceSubscriptions>('ServiceSubscriptions'),
     SSW: await at<ServiceSubscriptionsWallet>('ServiceSubscriptionsWallet'),
     QS: await at<QueryInferenceSettlement>('QueryInferenceSettlement'),
+    KPI: await at<StakingKPI>('StakingKPI'),
+    Spending: await at<ServiceSpendingStorage>('ServiceSpendingStorage'),
   };
 }
 
@@ -48,10 +58,21 @@ describe('@integration The development deploy of the subscription contracts', ()
   });
 
   it('registers and wires every contract, at the versions of this release', async () => {
-    const { Hub, Token, QIS, SSS, SS, SSW, QS } = await loadFixture(deployFixture);
+    const { Hub, Token, QIS, SSS, SS, SSW, QS, PC, StakingV10, KPI, Spending } = await loadFixture(deployFixture);
     expect(await QIS.version()).to.equal('1.0.0');
     expect(await SSS.version()).to.equal('1.2.0');
-    expect(await SS.version()).to.equal('1.2.0');
+    expect(await SS.version()).to.equal('1.4.0');
+    expect(await PC.version()).to.equal('10.4.0');
+    expect(await StakingV10.version()).to.equal('10.2.0');
+    expect(await KPI.version()).to.equal('10.2.0');
+    expect(await Spending.version()).to.equal('1.0.0');
+    expect(await Spending.name()).to.equal('ServiceSpendingStorage');
+    expect(await Hub['isContract(address)'](await Spending.getAddress())).to.equal(true);
+    expect(await StakingV10.serviceSpendingStorage()).to.equal(await Spending.getAddress());
+    expect(await KPI.serviceSpendingStorage()).to.equal(await Spending.getAddress());
+    // The cap is 0 as deployed: an account scheduled in full spends no base on services, as under 10.3.0.
+    expect(await Spending.baseServiceCapPerWindow()).to.equal(0n);
+    expect(await Spending.effectiveBaseServiceCap()).to.equal(0n);
     expect(await SSW.version()).to.equal('1.0.0');
     expect(await QS.version()).to.equal('1.0.0');
     expect(await QS.name()).to.equal('QueryInferenceSettlement');
@@ -80,6 +101,19 @@ describe('@integration The development deploy of the subscription contracts', ()
     expect(await SSW.stakingStorageAddress()).to.equal(await Hub.getContractAddress('ConvictionStakingStorage'));
     expect(await SSW.chronos()).to.equal(await Hub.getContractAddress('Chronos'));
     expect(await SSW.status()).to.equal(true);
+  });
+
+  it("lets the Hub owner alone set the cap on base service spending, which holds at once, as the Hub's StakingV10 reads the storage", async () => {
+    const { Hub, Spending, accounts } = await loadFixture(deployFixture);
+    const owner = await hre.ethers.getSigner(await Hub.owner());
+    const other = accounts.find((a) => a.address !== owner.address)!;
+    await expect(Spending.connect(other).setBaseServiceCapPerWindow(100n * TRAC))
+      .to.be.revertedWithCustomError(Spending, 'UnauthorizedAccess')
+      .withArgs('Only Hub Owner');
+    await expect(Spending.connect(owner).setBaseServiceCapPerWindow(100n * TRAC))
+      .to.emit(Spending, 'BaseServiceCapPerWindowSet')
+      .withArgs(0n, 100n * TRAC);
+    expect(await Spending.effectiveBaseServiceCap()).to.equal(100n * TRAC);
   });
 
   it('sets the parameters of the development environment, λ included', async () => {

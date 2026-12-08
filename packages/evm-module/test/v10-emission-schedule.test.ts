@@ -1,4 +1,4 @@
-// Accounts that PublishingConviction 10.0.8 or 10.1.0 scheduled, under 10.2.0,
+// Accounts that PublishingConviction 10.0.8 or 10.1.0 scheduled, under 10.4.0,
 // and the per-window booking those builds' schedule was made of — property
 // tests against an EXACT TypeScript model of the contract math
 // (prorateActiveSink 3-range proration + EpochStorage's accumulatedRemainder
@@ -72,7 +72,7 @@ async function deployFixture() {
   return { ...stack, EpochStorage, ParametersStorage, ConvictionStakingStorage, PublishingConviction, Harness };
 }
 
-describe('@integration Accounts scheduled by 10.0.8 and 10.1.0, under PublishingConviction 10.2.0', function () {
+describe('@integration Accounts scheduled by 10.0.8 and 10.1.0, under PublishingConviction 10.4.0', function () {
   let accounts: SignerWithAddress[];
   let HubContract: Hub;
   let Token: Token;
@@ -680,7 +680,7 @@ describe('@integration Accounts scheduled by 10.0.8 and 10.1.0, under Publishing
     ).to.equal(expectedFee);
   });
 
-  it('reports version 10.2.0', async () => {
-    expect(await Logic.version()).to.equal('10.2.0');
+  it('reports version 10.4.0', async () => {
+    expect(await Logic.version()).to.equal('10.4.0');
   });
 });

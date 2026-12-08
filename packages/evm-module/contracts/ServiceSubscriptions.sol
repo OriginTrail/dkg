@@ -36,9 +36,11 @@ import {ECDSA} from "solady/src/utils/ECDSA.sol";
  *
  * A Conviction Account pays for a subscription as a wallet does (since 1.2.0).
  * A funded subscription moves no TRAC: `PublishingConviction.coverServiceCost`
- * spends the cost from the account's allowance exactly as a publish does (the
- * current billing window first, then the top-up buffer, at the account's
- * discount tier), and this contract books the whole cost in
+ * spends the cost from the account's allowance as a publish does (the current
+ * billing window first, then the top-up buffer, at the account's discount
+ * tier; for an account scheduled in full the window only up to a cap, see
+ * Gates),
+ * and this contract books the whole cost in
  * `QueryInferenceStorage` under the subscription's epoch, as
  * `ServiceSubscriptionsWallet` books a wallet subscription's value: the epoch
  * in which the subscription's receipt value counts. The spend itself books
@@ -59,7 +61,10 @@ import {ECDSA} from "solady/src/utils/ECDSA.sol";
  *     `ownerOf` and, as a staticcall before any state write, ERC-1271 wallets.
  *     It never calls the Token or the vault, and accepts no ETH. A funding
  *     needs `PublishingConviction` 10.2.0 or later, whose `coverServiceCost`
- *     books nothing to the staker pool.
+ *     books nothing to the staker pool, and a funding from an account
+ *     scheduled in full needs 10.4.0 or later: 10.2.0 refuses its spends. This
+ *     build (1.4.0) needs 10.4.0 or later in any case, whose
+ *     `serviceBaseRemaining` `currentWindowAllowance` reads.
  *
  * Gates:
  *   - Only the current NFT owner switches service spending, removes buyers,
@@ -97,12 +102,16 @@ import {ECDSA} from "solady/src/utils/ECDSA.sol";
  *     go on. `protocolTreasuryFee`, already set at 300 bps, takes effect only
  *     once a treasury is wired.
  *   - An account that `PublishingConviction` 10.0.8 or 10.1.0 scheduled in
- *     full cannot switch service spending on, and its spends are refused
- *     (`EmissionAlreadyScheduled`): its base allowance is already the staker
- *     pool's. The refusal covers the whole account, even a spend its top-up
- *     buffer alone would pay, though the buffer was never scheduled: so the
- *     accounts 10.0.8 scheduled, testnet's among them, get no services at
- *     all, and still publish.
+ *     full pays for services from its current window's base only up to a cap
+ *     per window, then from its top-up buffer (1.4.0, with
+ *     `PublishingConviction` 10.4.0). Its base allowance is already the staker
+ *     pool's, so `PublishingConviction` records the base part as moved from
+ *     the staker pool (`ServiceSpendingStorage`), and the cost, booked
+ *     here in the query/inference pool, is counted once. The cap is 0 at
+ *     deploy, and then the buffer alone pays. Its owner opts
+ *     it in as any other, `currentWindowAllowance` reports the base a spend
+ *     may take, and a funding or top-up that base and buffer cannot pay
+ *     reverts `InsufficientAllowance`. It publishes from its base as before.
  */
 contract ServiceSubscriptions is
     INamed,
@@ -143,7 +152,23 @@ contract ServiceSubscriptions is
     //           owner who made them, and fund or top up nothing once another
     //           owner holds the account (`ServiceSpendingDisabled`,
     //           `GrantedByFormerOwner`).
-    string private constant _VERSION = "1.2.0";
+    //   1.3.0 — never released; 1.4.0 replaces it. An account that
+    //           `PublishingConviction` 10.0.8 or 10.1.0 scheduled in full may
+    //           opt in: `setServiceSpending` no longer reverts
+    //           `EmissionAlreadyScheduled` for it (the error stays declared, so
+    //           the ABI is unchanged), and with `PublishingConviction` 10.3.0 it
+    //           pays from its top-up buffer alone. `currentWindowAllowance`
+    //           reports its base remainder as 0, so the base it reports is the
+    //           base a spend may take.
+    //   1.4.0 — with `PublishingConviction` 10.4.0, an account scheduled in
+    //           full pays for services from its current window's base up to
+    //           the cap per window (`ServiceSpendingStorage`, 0 at
+    //           deploy), then from its top-up buffer. `currentWindowAllowance`
+    //           reports the base a service spend may take, read from
+    //           `PublishingConviction.serviceBaseRemaining`, the formula the
+    //           spend itself applies, for every account. Needs
+    //           `PublishingConviction` 10.4.0 or later.
+    string private constant _VERSION = "1.4.0";
 
     uint256 public constant BPS_DENOMINATOR = 10_000;
 
@@ -289,16 +314,16 @@ contract ServiceSubscriptions is
 
     /**
      * @notice Switch service spending on or off for `accountId`. Owner only.
-     * @dev Switching on needs no protocol treasury wired, an unexpired account,
-     *      and one that pays at use time: an account that
-     *      `PublishingConviction` 10.0.8 or 10.1.0 scheduled in full
-     *      (`lastSettledWindow` at the lock while it is live) reverts
-     *      `EmissionAlreadyScheduled`, as each of its spends would. Switching
-     *      off is a pause: grants are kept, and funded subscriptions run to
-     *      their end. The opt-in records its owner and counts only while that
-     *      owner holds the account: after a sale it reads as off, the new owner
-     *      switches it on afresh, and the former owner's grants stay inert
-     *      whatever the new owner switches.
+     * @dev Switching on needs no protocol treasury wired and an unexpired
+     *      account. An account that `PublishingConviction` 10.0.8 or 10.1.0
+     *      scheduled in full (`lastSettledWindow` at the lock while it is
+     *      live) switches on as any other, and from 1.4.0 its spends come
+     *      from its current window's base up to the cap per window, then from
+     *      its top-up buffer. Switching off is a pause: grants are kept,
+     *      and funded subscriptions run to their end. The opt-in records its
+     *      owner and counts only while that owner holds the account: after a
+     *      sale it reads as off, the new owner switches it on afresh, and the
+     *      former owner's grants stay inert whatever the new owner switches.
      *
      *      An inherited opt-in, one an earlier owner made, reads as off, so a
      *      new owner cannot switch it off as such: `false` reverts
@@ -320,7 +345,6 @@ contract ServiceSubscriptions is
             if (block.timestamp >= uint256(acct.expiresAtTimestamp)) {
                 revert AccountExpired(accountId, acct.expiresAtEpoch);
             }
-            if (acct.lastSettledWindow >= acct.lockDurationEpochs) revert EmissionAlreadyScheduled(accountId);
             if (isOn) revert ServiceSpendingUnchanged(accountId, true);
 
             subs.setServiceSpending(
@@ -488,7 +512,8 @@ contract ServiceSubscriptions is
      *      subscription per buyer and epoch, and the grant's limit as stored at
      *      this block. A revoked grant funds nothing, so only the expiry can be
      *      checked ahead. Then `coverServiceCost` spends the cost (window
-     *      allowance first, then the top-up buffer); a subscription funded
+     *      allowance first, then the top-up buffer, the window allowance only up
+     *      to the cap for an account scheduled in full); a subscription funded
      *      ahead spends from the window the funding runs in. Last, the usage,
      *      the cost under the subscription's epoch and the subscription record
      *      are written. The record names the grant by its nonce: the
@@ -735,13 +760,20 @@ contract ServiceSubscriptions is
      *         block time.
      * @return window The billing window of `block.timestamp`, capped at the
      *         lock (the number of windows).
-     * @return baseRemaining The window's base allowance not yet spent, and 0
-     *         once the account has expired.
+     * @return baseRemaining What a service spend may take from the window's
+     *         base allowance (`PublishingConviction.serviceBaseRemaining`,
+     *         1.4.0): what is not yet spent, for an account that
+     *         `PublishingConviction` 10.0.8 or 10.1.0 scheduled in full at most
+     *         the room its window has left under the cap, and 0 once the
+     *         account has expired.
      * @return topUpBuffer The top-up buffer.
      * @return expired Whether the account has expired.
      * @dev Unlike `PublishingConviction.getRemainingAllowance`, it does not map
      *      the start of a chain epoch to a billing window: for an account
-     *      created mid-epoch that start can lie in the previous window.
+     *      created mid-epoch that start can lie in the previous window. It
+     *      reports what a service spend may take, so for an account scheduled
+     *      in full it counts the base only up to the cap, while that view, the
+     *      allowance a publish may take, counts all of it.
      */
     function currentWindowAllowance(
         uint256 accountId
@@ -752,11 +784,9 @@ contract ServiceSubscriptions is
         window = _currentBillingWindow(acct, chronos.epochLength());
         if (window > lock) window = lock;
         expired = block.timestamp >= uint256(acct.expiresAtTimestamp);
-        if (!expired) {
-            uint96 baseAllowance = acct.committedTRAC / uint96(lock);
-            uint96 spent = pcs.windowSpent(accountId, window);
-            baseRemaining = spent < baseAllowance ? baseAllowance - spent : 0;
-        }
+        // The formula the spend applies, so an account scheduled in full
+        // reports its base only up to the cap's room.
+        if (!expired) baseRemaining = _publishingConviction().serviceBaseRemaining(accountId);
         topUpBuffer = pcs.topUpBalance(accountId);
     }
 

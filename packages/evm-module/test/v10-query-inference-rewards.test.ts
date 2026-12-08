@@ -91,8 +91,8 @@ describe('@integration Query/inference rewards through StakingV10 claims', funct
   // -------------------------------------------------------------------------
 
   it('is wired by the development deploy: StakingV10 and StakingKPI read the settlement, active from the deployment epoch', async () => {
-    expect(await f.StakingV10.version()).to.equal('10.1.0');
-    expect(await f.KPI.version()).to.equal('10.1.0');
+    expect(await f.StakingV10.version()).to.equal('10.2.0');
+    expect(await f.KPI.version()).to.equal('10.2.0');
     expect(await f.StakingV10.queryInferenceSettlement()).to.equal(await f.QS.getAddress());
     expect(await f.StakingV10.queryInferenceStorage()).to.equal(await f.QIS.getAddress());
     expect(await f.KPI.queryInferenceSettlement()).to.equal(await f.QS.getAddress());

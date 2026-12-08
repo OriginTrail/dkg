@@ -289,6 +289,14 @@ export abstract class MockMarketplaceMethods implements MarketplaceChain {
     };
   }
 
+  async getServiceSubscriptionsVersion(): Promise<string> {
+    return '1.4.0';
+  }
+
+  async getPublishingConvictionVersion(): Promise<string> {
+    return '10.4.0';
+  }
+
   // ------------------------------------------- ServiceSubscriptionsWallet
 
   async fundFromWallet(request: WalletFundingRequest, opts?: MarketplaceWriteOptions): Promise<SubscriptionFunding> {

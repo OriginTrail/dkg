@@ -44,16 +44,10 @@ function describeCall(
 }
 
 /**
- * Print the Hub transaction for the Hub owner to send, decoded, as 057 prints
- * its own go-live step when the deployer is not the Hub owner.
+ * The Hub transaction's target, value and calldata, and what it does, decoded,
+ * in the order the Hub applies it.
  */
-function printHubOwnerTransaction(
-  hre: HardhatRuntimeEnvironment,
-  hubAddress: string,
-  data: string,
-  hubOwner: string,
-  deployer: string,
-) {
+function printDecodedHubTransaction(hre: HardhatRuntimeEnvironment, hubAddress: string, data: string) {
   const { newContracts, newAssetStorageContracts, contractsForReinitialization, setParametersEncodedData } =
     hre.helpers;
   const names = new Map<string, string>();
@@ -62,12 +56,6 @@ function printHubOwnerTransaction(
   }
   const nameOf = (address: unknown) => names.get(String(address).toLowerCase()) ?? 'unknown';
 
-  console.log(
-    `[Hub] The deployer ${deployer} is neither the Hub owner ${hubOwner} nor an owner it reports, so it ` +
-      'cannot call Hub.setAndReinitializeContracts. The contracts above are deployed, and recorded in the ' +
-      'deployments file, but they are not registered, initialized or parameterized until the Hub owner ' +
-      'sends this transaction:',
-  );
   console.log(`[Hub]   to:    ${hubAddress}`);
   console.log('[Hub]   value: 0');
   console.log(`[Hub]   data:  ${data}`);
@@ -88,12 +76,89 @@ function printHubOwnerTransaction(
     for (const d of f.encodedData) console.log(`[Hub]        ${describeCall(hre, String(f.contractName), String(d))}`);
   }
   if (setParametersEncodedData.length === 0) console.log('[Hub]        none');
+}
+
+/** The transaction as JSON, to send by hand, and why it goes before any further run. */
+function printTransactionToSend(hubAddress: string, data: string) {
   console.log(`[Hub] Hub owner transaction (JSON): ${JSON.stringify({ to: hubAddress, value: '0', data })}`);
   console.log(
     '[Hub] Send it before any further deploy run on this network: the deployments file now records these ' +
       'contracts as deployed, so a later run would neither deploy nor register them, and the transaction it ' +
       'prints would revert.',
   );
+}
+
+/**
+ * Print the Hub transaction for the Hub owner to send, decoded, as 057 prints
+ * its own go-live step when the deployer is not the Hub owner.
+ */
+function printHubOwnerTransaction(
+  hre: HardhatRuntimeEnvironment,
+  hubAddress: string,
+  data: string,
+  hubOwner: string,
+  deployer: string,
+) {
+  console.log(
+    `[Hub] The deployer ${deployer} is neither the Hub owner ${hubOwner} nor an owner it reports, so it ` +
+      'cannot call Hub.setAndReinitializeContracts. The contracts above are deployed, and recorded in the ' +
+      'deployments file, but they are not registered, initialized or parameterized until the Hub owner ' +
+      'sends this transaction:',
+  );
+  printDecodedHubTransaction(hre, hubAddress, data);
+  printTransactionToSend(hubAddress, data);
+}
+
+/** The part of a sent transaction (ethers' ContractTransactionResponse) the send path reads. */
+interface SentHubTransaction {
+  hash: string;
+  wait(): Promise<{ blockNumber: number; status: number | null; gasUsed: bigint } | null>;
+}
+
+/**
+ * Send the Hub transaction from a deployer that may call the Hub. Before it
+ * goes, print it, decoded, as the other path does; once it is mined, its hash
+ * and block. If it is not sent, or does not complete, print it to send by
+ * hand, so the run can be finished, and rethrow.
+ */
+async function sendHubTransaction(
+  hre: HardhatRuntimeEnvironment,
+  send: () => Promise<SentHubTransaction>,
+  hubAddress: string,
+  data: string,
+  hubOwner: string,
+  deployer: string,
+) {
+  console.log(
+    `[Hub] The deployer ${deployer} may call Hub.setAndReinitializeContracts: it is the Hub owner ${hubOwner}, ` +
+      'or an owner it reports. This run sends this transaction itself, now:',
+  );
+  printDecodedHubTransaction(hre, hubAddress, data);
+  let hash: string | undefined;
+  try {
+    const tx = await send();
+    hash = tx.hash;
+    console.log(`[Hub] Sent: ${tx.hash}. Waiting for it to be mined.`);
+    const receipt = await tx.wait();
+    console.log(
+      `[Hub] Mined: ${tx.hash} in block ${receipt?.blockNumber}, status ${receipt?.status}, gas used ${receipt?.gasUsed}.`,
+    );
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    console.log(
+      hash === undefined
+        ? `[Hub] The Hub transaction was not sent: ${reason}`
+        : `[Hub] The Hub transaction ${hash} did not complete: ${reason}. Look it up first: if it was mined ` +
+            'with status 1, this run is complete and nothing below is to be sent.',
+    );
+    console.log(
+      '[Hub] The contracts above are deployed, and recorded in the deployments file, but they are not ' +
+        'registered, initialized or parameterized until this transaction is sent, by the deployer again or ' +
+        'by the Hub owner:',
+    );
+    printTransactionToSend(hubAddress, data);
+    throw err;
+  }
 }
 
 const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
@@ -142,30 +207,37 @@ const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
 
     const Hub = await hre.ethers.getContractAt('Hub', hubAddress);
 
-    // Send the Hub transaction only when the deployer may. Otherwise (a
-    // deployer that is neither the Hub owner nor an owner of a multisig that
-    // owns the Hub) print it, decoded, for the Hub owner to send, and leave the
-    // contracts unregistered.
+    // Send the Hub transaction only when the deployer may, printing it first.
+    // Otherwise (a deployer that is neither the Hub owner nor an owner of a
+    // multisig that owns the Hub) print it, decoded, for the Hub owner to send,
+    // and leave the contracts unregistered.
     const { deployer } = await hre.getNamedAccounts();
     const hubOwner: string = await Hub.owner();
-    if (!(await deployerMayCallHub(hre, hubOwner, deployer))) {
-      const data = Hub.interface.encodeFunctionData('setAndReinitializeContracts', [
-        newContracts,
-        newAssetStorageContracts,
-        contractsForReinitialization,
-        setParametersEncodedData,
-      ]);
-      printHubOwnerTransaction(hre, hubAddress, data, hubOwner, deployer);
-      return;
-    }
-
-    const setAndReinitializeContractsTx = await Hub.setAndReinitializeContracts(
+    const data = Hub.interface.encodeFunctionData('setAndReinitializeContracts', [
       newContracts,
       newAssetStorageContracts,
       contractsForReinitialization,
       setParametersEncodedData,
+    ]);
+    if (!(await deployerMayCallHub(hre, hubOwner, deployer))) {
+      printHubOwnerTransaction(hre, hubAddress, data, hubOwner, deployer);
+      return;
+    }
+
+    await sendHubTransaction(
+      hre,
+      () =>
+        Hub.setAndReinitializeContracts(
+          newContracts,
+          newAssetStorageContracts,
+          contractsForReinitialization,
+          setParametersEncodedData,
+        ),
+      hubAddress,
+      data,
+      hubOwner,
+      deployer,
     );
-    await setAndReinitializeContractsTx.wait();
   }
 };
 

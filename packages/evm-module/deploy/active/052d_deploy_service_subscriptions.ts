@@ -34,13 +34,24 @@ import {
  * registered by then. Fundings from either start at the activation epoch of
  * `QueryInferenceStorage`.
  *
- * Account fundings need `PublishingConviction` 10.2.0 or later, whose
- * `coverServiceCost` books nothing to the staker pool. On a network whose
- * deployments file records an older `PublishingConviction`, set that entry's
- * `deployed` to false before the deploy run: the helper then redeploys it
- * (052b), and the same `Hub.setAndReinitializeContracts` registers and
- * initializes it with this contract and the storage, as the repository
- * upgrades any Hub-registered logic contract.
+ * This `ServiceSubscriptions` (1.4.0) needs `PublishingConviction` 10.4.0 or
+ * later, whose `coverServiceCost` books nothing to the staker pool and serves
+ * an account scheduled in full, and whose `serviceBaseRemaining` its
+ * `currentWindowAllowance` reads. On a network whose deployments file records an
+ * older `PublishingConviction`, set that entry's `deployed` to false before the
+ * deploy run: the helper then redeploys it (052b), and the same
+ * `Hub.setAndReinitializeContracts` registers and initializes it with this
+ * contract and the storage, as the repository upgrades any Hub-registered
+ * logic contract.
+ *
+ * An account that `PublishingConviction` 10.0.8 or 10.1.0 scheduled in full
+ * opts in and pays for services from its top-up buffer, with
+ * `PublishingConviction` 10.3.0 or later and `ServiceSubscriptions` 1.3.0 or
+ * later, and from 10.4.0 and 1.4.0 from its current window's base too, up to
+ * the cap of `ServiceSpendingStorage` (052g), 0 at deploy;
+ * `PublishingConviction` 10.2.0 refuses its spends. 000 refuses a run that
+ * would leave `ServiceSubscriptions` 1.3.0 or later beside an older
+ * `PublishingConviction` than it needs.
  *
  * `ParametersStorage.protocolTreasury` must stay 0 on a network that runs these
  * contracts: while a treasury is wired, every Conviction Account funding,
@@ -51,7 +62,7 @@ import {
  * build has `coverServiceCost` but books every account's whole allowance to the
  * staker pool up front, so an account funding through it would be counted in
  * both pools. A build older than 10.1.0 has no `coverServiceCost`, so account
- * fundings revert until 10.2.0 is registered, and the script deploys with a
+ * fundings revert until 10.4.0 is registered, and the script deploys with a
  * note, so other deploys go on.
  *
  * It is skipped where 052c is: on a mainnet network other than Base and Gnosis
@@ -70,7 +81,7 @@ const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
   if (!versionAtLeast(after.version, [10, 1, 0])) {
     console.log(
       `[ServiceSubscriptions] ${hre.network.name} keeps PublishingConviction ${after.version}, which has no ` +
-        'coverServiceCost. Account fundings stay off there: they revert until PublishingConviction 10.2.0 is ' +
+        'coverServiceCost. Account fundings stay off there: they revert until PublishingConviction 10.4.0 is ' +
         'registered.',
     );
   }

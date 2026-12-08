@@ -5,8 +5,20 @@ import { requireServiceSpendingBuilds } from '../../utils/conviction-service-dep
 
 /**
  * V10 — refuses a run that would keep a `PublishingConviction` or a `StakingV10`
- * that service spending and the query/inference pool (OT-RFC-27) cannot run on.
- * It only reads.
+ * that service spending and the query/inference pool (OT-RFC-27) cannot run on,
+ * keep a recorded `PublishingConviction`, `ServiceSubscriptions`, `StakingV10`,
+ * `StakingKPI` or `ServiceSpendingStorage` the Hub does not name, leave
+ * `ServiceSubscriptions` 1.3.0 or later beside a `PublishingConviction` older
+ * than 10.3.0 (1.4.0 or later: older than 10.4.0), leave `PublishingConviction`
+ * 10.4.0 or later beside a `ServiceSubscriptions` older than 1.4.0 or a
+ * `StakingV10` or `StakingKPI` older than 10.2.0, run while the Hub names a
+ * `PublishingConviction` 10.4.0 or later beside no
+ * `ServiceSpendingStorage` (kept or redeployed, unless the deployments
+ * file records that the network never had one), redeploy or replace a
+ * `ServiceSpendingStorage`, or register none where the file records one
+ * as deployed with no address, or leave a `StakingV10` or `StakingKPI` older
+ * than 10.2.0 beside the one the Hub names, or while it names none, since 052g
+ * registers the first one in whichever run reaches it. It only reads.
  *
  * `Helpers.deploy` records a new deployment at once, `deployed: true`, and holds
  * its Hub registration in memory until step 998. A step that refuses a run after
@@ -16,15 +28,16 @@ import { requireServiceSpendingBuilds } from '../../utils/conviction-service-dep
  * every deployment:
  *   - in a run of every step, as the first file;
  *   - in a run by any single tag: by the `v10` tag as the first file, and by a
- *     tag that reaches 052d or 052e, the steps that need these builds, as the
- *     first dependency of each step that reaches them: 024, 052d, 052e, 052f
- *     and 998b. A tag that reaches neither needs no check.
+ *     tag that reaches 052b, 052d, 052e, 052g or 055, the steps that need these
+ *     builds, as the first dependency of each step that reaches them: 024, 052,
+ *     052b, 052d, 052e, 052f, 052g, 053, 054, 055 and 998b. A tag that reaches
+ *     none needs no check.
  * In a run by a comma-separated list of tags it need not: a step of an earlier
  * tag that reaches neither can deploy ahead of it, and a refusal then strands
  * that deployment.
  *
  * What each build would do is in `requireServiceSpendingBuilds`. The check is
- * skipped where 052c to 052f are, on a mainnet network other than Base and
+ * skipped where 052c to 052g are, on a mainnet network other than Base and
  * Gnosis (`skipsServiceSpending`), and on a development network, where a run
  * reuses nothing.
  */

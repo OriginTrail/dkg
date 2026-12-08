@@ -10,7 +10,7 @@ import { needsNodeAdmin } from '../api/client.js';
 import type { CatalogAnswer, Funding, FundingRequest, Fx, Offer, Preview, Service, ServiceRequest, SourceRequest } from '../api/types.js';
 import { editOfPrice, fmtCount, fmtHex, fmtTrac, unitsOf, usdOf, weiOfPrice, weiOfTrac, type PriceUnit } from '../amounts.js';
 import { priceText, priceUnitText } from '../parts/price.js';
-import { ErrorCard, refusalKey, relAt, sellerName } from '../shared.js';
+import { ErrorCard, refusalCopy, refusalKey, relAt, sellerName } from '../shared.js';
 import { serviceName } from '../parts/names.js';
 
 /**
@@ -70,12 +70,13 @@ export function PreviewLine({ preview, err, busy }: { preview: Preview | null; e
   if (err) return needsNodeAdmin(err) ? <div className="mkt-muted mkt-xs" data-copy="composer.preview.admin">{copy('composer.preview.admin')}</div> : <ErrorCard err={err} />;
   if (!preview) return null;
   const source = preview.source.kind === 'wallet' ? copy('source.wallet') : copy('source.account', { id: preview.source.accountId });
+  const refused = preview.refusal ? refusalCopy(preview.refusal.code, preview.refusal.args) : null;
   return (
     <div data-testid="mkt-preview" data-refusal={preview.refusal?.code ?? ''}>
       <div className="mkt-sec mkt-sm" data-copy={preview.discountBps ? 'composer.cost.discount' : 'composer.cost'}>
         {copy(preview.discountBps ? 'composer.cost.discount' : 'composer.cost', { cost: fmtTrac(preview.cost), value: fmtTrac(preview.value), pct: preview.discountBps / 100, source, epoch: preview.epoch })}
       </div>
-      {preview.refusal && <div className="mkt-xs mkt-errline" data-testid="mkt-preview-refusal" data-copy={refusalKey(preview.refusal.code)}>{copy(refusalKey(preview.refusal.code))}{' '}<span className="mkt-mono mkt-muted" data-copy="_data">{preview.refusal.code}</span></div>}
+      {refused && <div className="mkt-xs mkt-errline" data-testid="mkt-preview-refusal" data-copy={refused.copyKey}>{refused.message}{' '}<span className="mkt-mono mkt-muted" data-copy="_data">{preview.refusal!.code}</span></div>}
     </div>
   );
 }
@@ -145,7 +146,7 @@ export function Composer({ catalog, funding, draft, onChange, fundsEpoch, endsAt
             const usable = a.serviceCapable && !!a.grant?.live;
             return (
               <button key={a.accountId} type="button" role="radio" aria-checked={sourceKey === a.accountId} className={sourceKey === a.accountId ? 'ds-filter active' : 'ds-filter'} data-testid={`mkt-source-${a.accountId}`}
-                disabled={!usable} title={usable ? undefined : copy(a.refusal ? refusalKey(a.refusal) : 'err.grant.none')} data-copy="source.account.discount"
+                disabled={!usable} title={usable ? undefined : copy(a.capabilityUnknown ? 'treasury.unknown' : a.refusal ? refusalKey(a.refusal) : 'err.grant.none')} data-copy="source.account.discount"
                 onClick={() => set({ source: { kind: 'account', accountId: a.accountId } })}>{copy('source.account.discount', { id: a.accountId, pct: a.discountBps / 100 })}</button>
             );
           })}

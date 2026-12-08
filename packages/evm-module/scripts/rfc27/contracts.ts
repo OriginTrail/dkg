@@ -79,8 +79,13 @@ export const NEW_CONTRACTS: readonly string[] = [
   'ConvictionWithdrawalStorage',
 ];
 
-/** The version of each contract after the deploy. */
-export const EXPECTED_VERSIONS: Readonly<Record<string, string>> = {
+/**
+ * The lowest version of each contract the scripts accept after the deploy: what
+ * the testnet holds. A later build passes too, so a checkout ahead of the
+ * testnet, such as `PublishingConviction` 10.4.0 with `ServiceSubscriptions`
+ * 1.4.0 and `StakingV10` and `StakingKPI` 10.2.0, still runs against it.
+ */
+export const MINIMUM_VERSIONS: Readonly<Record<string, string>> = {
   ServiceSubscriptionsStorage: '1.2.0',
   ServiceSubscriptions: '1.2.0',
   ServiceSubscriptionsWallet: '1.0.0',
@@ -92,6 +97,54 @@ export const EXPECTED_VERSIONS: Readonly<Record<string, string>> = {
   StakingV10: '10.1.0',
   StakingKPI: '10.1.0',
 };
+
+/**
+ * Whether `version` is `minimum` or later, both `major.minor.patch` and
+ * compared part by part as numbers (10.10.0 is later than 10.3.0). A version
+ * in any other form is not.
+ */
+export function atLeastVersion(version: string, minimum: string): boolean {
+  const parse = (v: string) => (/^(\d+)\.(\d+)\.(\d+)$/.exec(v) ?? []).slice(1).map(Number);
+  const [have, want] = [parse(version), parse(minimum)];
+  if (have.length !== 3 || want.length !== 3) return false;
+  for (let i = 0; i < 3; i++) if (have[i] !== want[i]) return have[i] > want[i];
+  return true;
+}
+
+/**
+ * Whether `ServiceSubscriptions` and `PublishingConviction` at these versions
+ * work together, as step 000 of the deploy requires: `ServiceSubscriptions`
+ * 1.4.0 or later reads `PublishingConviction.serviceBaseRemaining`, which
+ * 10.4.0 added, and lets an account scheduled in full opt in, whose fundings
+ * an older `PublishingConviction` refuses; `PublishingConviction` 10.4.0 or
+ * later lets such an account pay from its base, which only
+ * `ServiceSubscriptions` 1.4.0 or later reports. Older builds of both go
+ * together. 1.3.0 and 10.3.0 were never released; the deploy still keeps a
+ * 1.3.0 to a 10.3.0 or later, and so does this.
+ */
+export function servicePairWorks(subscriptions: string, publishing: string): boolean {
+  const [reads, spends] = [atLeastVersion(subscriptions, '1.4.0'), atLeastVersion(publishing, '10.4.0')];
+  if (reads || spends) return reads && spends;
+  return !atLeastVersion(subscriptions, '1.3.0') || atLeastVersion(publishing, '10.3.0');
+}
+
+/**
+ * Whether the readers of `ServiceSpendingStorage` go with what the Hub
+ * holds, as step 000 of the deploy requires: a `PublishingConviction` from
+ * 10.4.0 on records base service spends there, so it needs the storage in the
+ * Hub and a `StakingV10` and a `StakingKPI` from 10.2.0 on, which read each
+ * epoch's publishing pool net of it; and once the Hub names the storage, no
+ * `StakingV10` or `StakingKPI` older than 10.2.0 is beside it, whatever
+ * `PublishingConviction` it holds, or a claim would pay those spends twice.
+ */
+export function serviceSpendingWorks(
+  versions: { PublishingConviction: string; StakingV10: string; StakingKPI: string },
+  storageInHub: boolean,
+): boolean {
+  const readers = atLeastVersion(versions.StakingV10, '10.2.0') && atLeastVersion(versions.StakingKPI, '10.2.0');
+  if (atLeastVersion(versions.PublishingConviction, '10.4.0')) return storageInHub && readers;
+  return !storageInHub || readers;
+}
 
 /**
  * The artifact each contract comes from, and the type that artifact's ABI gives

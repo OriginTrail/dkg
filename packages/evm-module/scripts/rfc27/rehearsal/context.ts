@@ -112,14 +112,16 @@ export async function expectRevert(ctx: Ctx, label: string, from: string, to: st
   return why;
 }
 
-/** Whether a call from `from` would go through now. */
+/**
+ * Whether a call from `from` would go through now, simulated and never sent.
+ * When it would revert, the report notes its decoded error, so a check that
+ * needed it to go through says why it did not.
+ */
 export async function succeeds(ctx: Ctx, from: string, to: string, data: string): Promise<boolean> {
-  try {
-    await ctx.tx.call(from, to, data);
-    return true;
-  } catch {
-    return false;
-  }
+  const why = await ctx.tx.refusal(from, to, data);
+  if (why === 'did not revert') return true;
+  ctx.report.note(`the call from ${from} to ${to} reverts: ${why}`);
+  return false;
 }
 
 export const checksOf = (report: Report): CheckEntry[] => report.checks.map((c) => [c.label, c.ok, c.detail]);
