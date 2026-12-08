@@ -128,7 +128,8 @@ function AccountRow({ a, buyerWallet, onChanged, pick }: {
             )}
             {/* Turn spending off wherever it is on: the contracts let the owner do that under any refusal (expired, a treasury wired, a build that
                 doesn't serve an account scheduled in full yet), and the node reads it apart from them. Turn it on only where the refusal is that it is
-                off: under any other refusal turning it on would revert. Where the node could read neither, neither is offered. */}
+                off: under any other refusal the contracts would revert it, or the node would still refuse the account. Where the node could read
+                neither, neither is offered. */}
             {(spendingOn || spendingOff) && (
               <button type="button" className="ds-btn" data-testid={`mkt-spending-${a.accountId}`} data-copy={spendingOn ? 'treasury.spending.off' : 'treasury.spending.on'}
                 onClick={() => run(marketplaceApi.serviceSpending(a.accountId, !spendingOn))} disabled={busy}>{copy(spendingOn ? 'treasury.spending.off' : 'treasury.spending.on')}</button>

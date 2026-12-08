@@ -247,13 +247,32 @@ describe('accounts and funding', () => {
     }
   });
 
-  it('leaves out whether service spending is on when the node cannot read it, and logs the read', async () => {
+  it('leaves out whether service spending is on when the node cannot read it, whether or not it could tell the refusal, and logs the read', async () => {
     const { accountId } = await mock.createPublishingConvictionAccount(120_000n * TRAC);
     vi.spyOn(chain, 'getServiceSpending').mockRejectedValue(new Error('fetch failed'));
     const view = await accountView(buyer, accountId);
     expect(view).toMatchObject({ serviceCapable: false, capabilityUnknown: true });
     expect(view).not.toHaveProperty('serviceSpending');
     expect(logged).toContain(`[marketplace] could not read whether account ${accountId}'s service spending is on: fetch failed`);
+    // A treasury wired refuses the account before its opt-in is read: that refusal stands, and only the opt-in is left out.
+    logged.length = 0;
+    vi.spyOn(chain, 'getProtocolTreasury').mockResolvedValue(`0x${'7e'.repeat(20)}`);
+    const wired = await accountView(buyer, accountId);
+    expect(wired).toMatchObject({ serviceCapable: false, refusal: 'ServiceFundingPausedTreasuryWired' });
+    expect(wired).not.toHaveProperty('capabilityUnknown');
+    expect(wired).not.toHaveProperty('serviceSpending');
+    expect(logged).toEqual([`[marketplace] could not read whether account ${accountId}'s service spending is on: fetch failed`]);
+  });
+
+  it('says service spending is off where its opt-in was set by a former owner, whichever refusal comes first', async () => {
+    const { accountId } = await mock.createPublishingConvictionAccount(120_000n * TRAC);
+    await chain.setServiceSpending(accountId, true);
+    const set = await chain.getServiceSpending(accountId);
+    // An opt-in follows the owner who set it: once the account changes hands it is off for the new owner, and turning it off would revert.
+    vi.spyOn(chain, 'getServiceSpending').mockResolvedValue({ ...set, owner: ethers.getAddress(`0x${'0b'.repeat(20)}`) });
+    expect(await accountView(buyer, accountId)).toMatchObject({ serviceCapable: false, refusal: 'ServiceSpendingDisabled', serviceSpending: false });
+    vi.spyOn(chain, 'getProtocolTreasury').mockResolvedValue(`0x${'7e'.repeat(20)}`);
+    expect(await accountView(buyer, accountId)).toMatchObject({ serviceCapable: false, refusal: 'ServiceFundingPausedTreasuryWired', serviceSpending: false });
   });
 
   it('lists the accounts the node owns and those that granted the buyer wallet, and the wallet balances', async () => {
