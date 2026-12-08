@@ -29,11 +29,12 @@
  *   already funded as it is, paid under the plan before it; a plan without one
  *   is in force at once (`renewsEpoch`, `upgradeOf`). A crash or a failed send
  *   heals at the next tick, since a buyer has one subscription per epoch. A
- *   renewal that fails raises an alert, once per epoch and refusal code. Ticks
- *   and plan changes decide one at a time (`planDecision`), so no tick acts on
- *   a plan a change is replacing; and a tick reads a subscription's budgets in
- *   the buyer's queue, once the fundings and top-ups before it are done, so it
- *   never adds a service one of them added.
+ *   renewal that fails raises an alert, once per epoch and refusal code. Ticks,
+ *   plan changes and plans put in force at once decide one at a time
+ *   (`planDecision`), so no tick acts on a plan a change is replacing, and no
+ *   change saves its plan over one saved while it was under way; and a tick
+ *   reads a subscription's budgets in the buyer's queue, once the fundings and
+ *   top-ups before it are done, so it never adds a service one of them added.
  * - **Top-ups once per key.** A top-up sent with a key (`topUpOnce`) is sent
  *   at most once for that key: a repeat gets the first answer. Its cost, what
  *   its transaction paid, is kept with the key (`topUpOnceWithCost`), so a
@@ -348,9 +349,10 @@ export class Buyer {
   // ------------------------------------------------------------------ job
 
   /**
-   * Run `fn` after every plan decision before it: the job's ticks and plan changes (`changePlan`) go one at a time, so a
-   * change that adds to the running epoch and then saves its plan is never split by a tick acting on the plan it
-   * replaces. Their fundings and top-ups still go through the buyer's queue, with every other.
+   * Run `fn` after every plan decision before it: the job's ticks, plan changes (`changePlan`) and plans put in force at
+   * once (`savePlan`) go one at a time, so a change that adds to the running epoch and then saves its plan is never split
+   * by a tick acting on the plan it replaces, nor by a plan saved that its own would replace. Their fundings and top-ups
+   * still go through the buyer's queue, with every other.
    */
   planDecision<T>(fn: () => Promise<T>): Promise<T> {
     const run = this.planQueue.then(fn, fn);

@@ -20,8 +20,10 @@
  * none, and an addition over it approves what it pays when the wallet's
  * allowance is short, while one the store fails to read sends nothing; a change and the renewal job
  * decide one at a time, and the job reads the budgets once the payments before
- * it are done, so nothing is added twice nor on the plan a change replaces;
- * and a request is read with its epochs against the running one.
+ * it are done, so nothing is added twice nor on the plan a change replaces; a
+ * plan put in force at once while a change is under way is saved after it,
+ * replacing its plan, so the change saves none over it with the pins it read
+ * before; and a request is read with its epochs against the running one.
  */
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -29,7 +31,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { MockChainAdapter, marketplaceChainOf, subscriptionIdOf, type EpochTimes, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
-import { Buyer, BuyerStore, Journal, PlanError, changePlan, parsePlan, parsePlanChange, pinnedFromPlan, refusalOf, type StandingPlanWire } from '../src/index.js';
+import { Buyer, BuyerStore, Journal, PlanError, changePlan, parsePlan, parsePlanChange, pinnedFromPlan, refusalOf, savePlan, type StandingPlanWire } from '../src/index.js';
 
 const SIGNER = new ethers.Wallet(`0x${'22'.repeat(32)}`);
 const TRAC = 10n ** 18n;
@@ -555,6 +557,25 @@ describe('changePlan', () => {
       expect(await budgetOf(B)).toBe(5n * TRAC);
       expect(await budgetOf(C)).toBe(3n * TRAC);
       expect((await stored()).fromEpoch).toBe(times.epoch + 1);
+    });
+
+    it('saves a plan put in force at once while a change is under way after the change, replacing its plan, pins and all', async () => {
+      await buyer.store.writePlan(parsePlan(pinning(A, 1)));
+      const { underWay, release } = holdTopUp();
+      const changed = changePlan(buyer, change);
+      await underWay;
+      // Seller 3 is pinned at once while the change's addition is being sent: that plan is saved once the change is made.
+      const put = savePlan(buyer, parsePlan(pinning(A, 3)));
+      await settled();
+      expect((await stored()).services[0]).toMatchObject({ serviceId: A, pinnedSeller: 1 });
+      release();
+      expect(await changed).toMatchObject({ fromEpoch: times.epoch + 1, addedNow: { epoch: times.epoch } });
+      await put;
+      // The plan saved last is in force, its pins with it, and what the change added stands.
+      expect(await stored()).toMatchObject({ services: [{ serviceId: A, pinnedSeller: 3 }, { serviceId: B }] });
+      expect(await stored()).not.toHaveProperty('fromEpoch');
+      expect((await pinnedFromPlan(buyer.store)(A, times.epoch)).sellers).toEqual([3n]);
+      expect(await budgetOf(B)).toBe(2n * TRAC);
     });
   });
 });

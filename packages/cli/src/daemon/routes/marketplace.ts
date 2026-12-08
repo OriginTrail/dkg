@@ -42,6 +42,7 @@ import {
   planView,
   refusalOf,
   removeBuyer,
+  savePlan,
   sellerStatusView,
   sellerView,
   serviceDetailView,
@@ -218,7 +219,8 @@ async function answer(buyer: Buyer, method: string, route: string, ctx: RequestC
   }
   if (route === '/plan' && method === 'PUT') {
     const plan = parsePlan(await bodyOf(req));
-    await buyer.store.writePlan(plan);
+    // One plan decision: after a change or a tick under way, so a change saves no plan over this one.
+    await savePlan(buyer, plan);
     return planView(buyer, plan);
   }
   if (route === '/plan' && method === 'GET') {
