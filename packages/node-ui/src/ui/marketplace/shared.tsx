@@ -6,7 +6,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, X } from 'lucide-react';
 import { copy, type CopyKey } from './copy.generated.js';
 import { isMarketplaceError } from './api/client.js';
-import { fmtTracGrouped } from './amounts.js';
+import { fmtTrac, fmtTracGrouped } from './amounts.js';
 import { MARKETPLACE_TABS } from './tabs.js';
 import { useSubpages, type Subpage, type SubpageParent } from './subpages.js';
 import { chooseTab } from '../lib/shellNavigation.js';
@@ -152,19 +152,31 @@ const CODE_COPY: Record<string, CopyKey> = {
 /** The copy key for a refusal code; anything unknown reads as a general failure. */
 export const refusalKey = (code: string | null | undefined): CopyKey => (code && CODE_COPY[code]) || 'err.generic';
 
-/** Plain words for one reason of a code that covers several, by the code and its first argument. */
+/** Plain words for one reason of a code that covers several, by the code and the argument that names the reason. */
 const REASON_COPY: Record<string, CopyKey> = {
   // A funding of an epoch that is neither the current nor the next one: an epoch boundary passed since its dry run.
   'InvalidFundingRequest:epoch': 'err.funding.epoch',
+  // An account scheduled in full pays for services from its base only up to a cap per window: the node's last argument says so.
+  'InsufficientAllowance:baseCapped': 'err.account.capped',
 };
+
+/**
+ * A refusal's plain words: those of the reason one of its arguments names, else those of its code, with the amount
+ * the words show (for an account whose base is capped, what it has left this window: the fourth argument).
+ */
+export function refusalCopy(code: string | null | undefined, args: readonly string[] = []): { copyKey: CopyKey; message: string } {
+  const reason = code ? args.map((a) => REASON_COPY[`${code}:${a}`]).find((k) => k !== undefined) : undefined;
+  const copyKey = reason ?? refusalKey(code);
+  return { copyKey, message: copy(copyKey, copyKey === 'err.account.capped' ? { trac: fmtTrac(args[3] ?? '0') } : undefined) };
+}
 
 export interface DescribedError { copyKey: CopyKey; message: string; code: string | null; detail: string | null; retryable: boolean; retryAfter: number | null }
 
 export function describeError(e: unknown): DescribedError {
   if (isMarketplaceError(e)) {
-    const copyKey = REASON_COPY[`${e.code}:${e.args[0] ?? ''}`] ?? refusalKey(e.code);
+    const { copyKey, message } = refusalCopy(e.code, e.args);
     const detail = e.args.length ? `${e.code}(${e.args.join(', ')})` : e.message !== e.code ? e.message : null;
-    return { copyKey, message: copy(copyKey), code: e.code, detail, retryable: e.retryable, retryAfter: e.retryAfter };
+    return { copyKey, message, code: e.code, detail, retryable: e.retryable, retryAfter: e.retryAfter };
   }
   return { copyKey: 'err.generic', message: copy('err.generic'), code: null, detail: e instanceof Error ? e.message : String(e), retryable: true, retryAfter: null };
 }

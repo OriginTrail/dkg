@@ -88,6 +88,8 @@ function AccountRow({ a, buyerWallet, onChanged, pick }: {
   const spendingOff = a.refusal === 'ServiceSpendingDisabled';
   const usable = a.serviceCapable && !!a.grant?.live;
   const w = a.window;
+  // An account scheduled in full pays for services from its base only up to a cap per window: say what the cap leaves.
+  const windowKey = w.expired ? 'treasury.window.expired' : w.baseCapped ? 'treasury.window.capped' : 'treasury.window';
   return (
     <div className="mkt-prow mkt-source" data-testid={`mkt-account-${a.accountId}`} data-capable={a.serviceCapable}>
       <div className="mkt-mhead">
@@ -97,12 +99,14 @@ function AccountRow({ a, buyerWallet, onChanged, pick }: {
           <span className="mkt-muted mkt-xs" data-copy={a.ownedByNode ? 'treasury.owned' : 'treasury.owned.other'}>{copy(a.ownedByNode ? 'treasury.owned' : 'treasury.owned.other')}</span>
           {a.serviceCapable
             ? <Badge tone="success" data-copy="treasury.capable">{copy('treasury.capable', { pct: a.discountBps / 100 })}</Badge>
-            : <Badge tone="danger" data-copy={refusalKey(a.refusal)}>{copy(refusalKey(a.refusal))}</Badge>}
+            : a.capabilityUnknown
+              ? <Badge tone="warning" data-copy="treasury.unknown">{copy('treasury.unknown')}</Badge>
+              : <Badge tone="danger" data-copy={refusalKey(a.refusal)}>{copy(refusalKey(a.refusal))}</Badge>}
         </span>
       </div>
       <div className="mkt-muted mkt-xs" data-copy={a.grant ? (a.grant.live ? 'treasury.grant' : 'treasury.grant.dead') : 'treasury.grant.none'}>
         {a.grant ? copy(a.grant.live ? 'treasury.grant' : 'treasury.grant.dead', { limit: fmtTrac(a.grant.maxCostPerEpoch), t: fmtAt(a.grant.expiresAt), rel: relAt(a.grant.expiresAt) }) : copy('treasury.grant.none')}
-        {' · '}<span data-copy={w.expired ? 'treasury.window.expired' : 'treasury.window'}>{copy(w.expired ? 'treasury.window.expired' : 'treasury.window', { n: w.index, base: fmtTrac(w.baseRemaining), buffer: fmtTrac(w.topUpBuffer) })}</span>
+        {' · '}<span data-copy={windowKey}>{copy(windowKey, { n: w.index, base: fmtTrac(w.baseRemaining), buffer: fmtTrac(w.topUpBuffer) })}</span>
       </div>
       {!a.serviceCapable && spendingOff && !a.ownedByNode && <div className="mkt-errline mkt-xs" data-copy="treasury.fix.other">{copy('treasury.fix.other')}</div>}
       <div className="mkt-muted mkt-xs" data-copy="treasury.lists">

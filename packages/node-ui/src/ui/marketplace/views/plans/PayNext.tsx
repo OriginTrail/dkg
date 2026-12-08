@@ -9,7 +9,7 @@ import { pendingApi } from '../../api/pending-client.js';
 import type { PaySchedule, PayStep } from '../../api/pending-types.js';
 import type { CatalogAnswer, Plan, PlanRequest, Subscription } from '../../api/types.js';
 import { fmtTrac } from '../../amounts.js';
-import { ErrorCard, refusalKey, relAt } from '../../shared.js';
+import { ErrorCard, refusalCopy, refusalKey, relAt } from '../../shared.js';
 import { DestructiveAction } from '../../parts/Confirm.js';
 
 /** A plan as a request: the same terms, to send back with one change. */
@@ -47,6 +47,7 @@ export function PayNext({ catalog, next, plan, planUnknown, schedule, scheduleEr
   const [extendTo, setExtendTo] = useState('');
   const [saved, setSaved] = useState<{ key: CopyKey; vars: Record<string, string | number> } | null>(null);
   const planKey = planUnknown ? 'plan.unknown' : plan?.renew ? 'plan.renews' : plan ? 'plan.once' : 'plan.none';
+  const renewalRefusal = plan?.next?.refusal ? refusalCopy(plan.next.refusal, plan.next.refusalArgs) : null;
   const change = (req: PlanRequest, done: { key: CopyKey; vars: Record<string, string | number> }) => {
     if (busy) return;
     setBusy(true); setErr(null); setSaved(null);
@@ -104,7 +105,7 @@ export function PayNext({ catalog, next, plan, planUnknown, schedule, scheduleEr
           {onFundNext && <button type="button" className="ds-btn ds-primary" data-testid="mkt-fund-next" data-copy="next.fund" onClick={onFundNext}>{copy('next.fund', { n })}</button>}
         </div>
       )}
-      {plan?.next?.refusal && <div className="mkt-xs mkt-errline" data-testid="mkt-renewal-refusal" data-copy={refusalKey(plan.next.refusal)}>{copy('next.refusal', { reason: copy(refusalKey(plan.next.refusal)) })}</div>}
+      {renewalRefusal && <div className="mkt-xs mkt-errline" data-testid="mkt-renewal-refusal" data-copy={renewalRefusal.copyKey}>{copy('next.refusal', { reason: renewalRefusal.message })}</div>}
       <div className="mkt-muted mkt-xs" data-copy={planKey}>
         {plan && planKey === 'plan.renews' ? copy('plan.renews', { n: plan.renewUntilEpoch ?? '—', source: sourceName(plan.source) }) : copy(planKey)}
       </div>

@@ -18,7 +18,7 @@
 import { ethers } from 'ethers';
 import { subscriptionIdOf, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
 import { buyerConsent } from './accounts.js';
-import { MarketplaceRefusal, accountRefusal, type Buyer } from './buyer.js';
+import { MarketplaceRefusal, accountStanding, type Buyer } from './buyer.js';
 import { consentsView, type Consent, type ConsentSigned } from './consents.js';
 import { accountView, accountsView, amount } from './views.js';
 
@@ -47,6 +47,8 @@ export interface WalletAccount {
   accountId: string;
   discountBps: number;
   serviceCapable: boolean;
+  /** The node could not read whether the account can pay for services; a later read may tell. No refusal then. */
+  capabilityUnknown?: boolean;
   /** Why it cannot pay for services, as the contracts refuse it. */
   refusal?: string;
   /** Off: the owner's wallet turns it on first, in a transaction of its own. */
@@ -128,18 +130,26 @@ export async function walletAccountsView(buyer: Buyer, owner: string): Promise<W
   const accounts = await Promise.all(ids.map(async (accountId): Promise<WalletAccount | null> => {
     const info = await chain.getPublishingConvictionAccountInfo(accountId);
     if (!info) return null;
-    const [refusal, spending, window, grantNonce, grant] = await Promise.all([
-      accountRefusal(chain, accountId, info),
+    const [standing, spending, window, grantNonce, grant] = await Promise.all([
+      // As the accounts view: a version the node cannot read leaves the account's standing unknown.
+      accountStanding(chain, accountId, info, now).catch((err: unknown) => {
+        buyer.log(`could not tell whether account ${accountId} can pay for services: ${err instanceof Error ? err.message : String(err)}`);
+        return undefined;
+      }),
       chain.getServiceSpending(accountId),
       chain.currentWindowAllowance(accountId),
       chain.grantNonce(accountId),
       chain.getGrant(accountId, buyer.buyerWallet),
     ]);
-    const code = refusal?.code ?? (window.expired ? 'AccountExpired' : undefined);
+    const expired = window.expired ? 'AccountExpired' : undefined;
+    // An expired account is refused whatever else the node could read.
+    const code = standing ? (standing.refusal?.code ?? expired) : expired;
+    const unknown = standing === undefined && code === undefined;
     return {
       accountId: accountId.toString(),
       discountBps: info.discountBps,
-      serviceCapable: code === undefined,
+      serviceCapable: !unknown && code === undefined,
+      ...(unknown ? { capabilityUnknown: true } : {}),
       ...(code ? { refusal: code } : {}),
       serviceSpending: spending.enabledAt !== 0 && spending.owner.toLowerCase() === info.owner.toLowerCase(),
       ...amount('baseRemaining', window.baseRemaining),
@@ -168,9 +178,11 @@ export async function prepareWalletGrant(buyer: Buyer, accountId: bigint, reques
   if (!info) throw new MarketplaceRefusal('ERC721NonexistentToken', [String(accountId)]);
   const owner = ethers.getAddress(request.owner);
   if (ethers.getAddress(info.owner) !== owner) throw new MarketplaceRefusal('NotAccountOwner', [String(accountId), info.owner]);
-  const [refusal, times, contracts, window] = await Promise.all([
-    accountRefusal(chain, accountId, info), chain.getEpochTimes(), chain.getMarketplaceContracts(), chain.currentWindowAllowance(accountId),
+  const [times, contracts, window] = await Promise.all([
+    chain.getEpochTimes(), chain.getMarketplaceContracts(), chain.currentWindowAllowance(accountId),
   ]);
+  // A version the node cannot read is an error here, not a refusal: nothing is signed or kept.
+  const { refusal } = await accountStanding(chain, accountId, info, times.now);
   // Service spending its owner turns on in the first transaction; any other reason no transaction mends.
   if (refusal && refusal.code !== 'ServiceSpendingDisabled') throw new MarketplaceRefusal(refusal.code, refusal.args);
   // Nor an account past its expiry: turning its spending on reverts so, and a grant on it would fund nothing.

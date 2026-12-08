@@ -178,7 +178,8 @@ export interface Plan {
   source: Source;
   renew: boolean;
   renewUntilEpoch?: number;
-  next?: { epoch: number; at: number; cost: string; costTrac: string; refusal?: string };
+  /** The next renewal; `refusalArgs` are its refusal's arguments, from the node versions that send them. */
+  next?: { epoch: number; at: number; cost: string; costTrac: string; refusal?: string; refusalArgs?: string[] };
 }
 
 export interface Grant {
@@ -201,6 +202,8 @@ export interface Account {
   accountId: string;
   ownedByNode: boolean;
   serviceCapable: boolean;
+  /** The node could not read whether the account can pay for services; a later read may tell. No refusal then. */
+  capabilityUnknown?: boolean;
   refusal?: string;
   discountBps: number;
   window: {
@@ -210,6 +213,8 @@ export interface Account {
     topUpBuffer: string;
     topUpBufferTrac: string;
     expired: boolean;
+    /** An account scheduled in full: its base pays for services only up to a cap per window, so `baseRemaining` is what the cap leaves. */
+    baseCapped?: boolean;
   };
   /** The grant to this node's buyer wallet. */
   grant?: Grant;
