@@ -422,16 +422,18 @@ async function requireReductionStorage(
   const recorded = noAddress ? undefined : record?.evmAddress;
   const named = await hubNames(hre, name);
 
-  if (record?.deployed === true && noAddress) {
+  // Any value Helpers.isDeployed takes for deployed: it reuses the recorded address, here none.
+  if (record?.deployed && noAddress) {
     throw new Error(
-      `${file} records ${name} with deployed true and ` +
+      `${file} records ${name} with deployed ${JSON.stringify(record.deployed)} and ` +
         `${record.evmAddress === undefined ? 'no address' : `the zero address`}, so this run would deploy none ` +
         'and register none. ' +
         (named !== undefined
           ? `The Hub ${hubAddress} names ${named}: record it (contracts.${name}, at ${named}, deployed true), so this ` +
             'run reuses it, and run the deploy again.'
           : `The Hub ${hubAddress} names none. If this network had one, have the Hub owner register it again and ` +
-            `record it (contracts.${name}, at its address, deployed true); if it never had one, remove the entry, so ` +
+            `record it (contracts.${name}, at its address, deployed true). Only if it never had one, record that: ` +
+            `contracts.${name} with evmAddress 0x0000000000000000000000000000000000000000 and deployed false, so ` +
             '052g deploys the first one. Then run the deploy again.'),
     );
   }
@@ -479,8 +481,9 @@ async function requireReductionStorage(
     throw new Error(
       `The Hub ${hubAddress} on ${hre.network.name} names PublishingConviction ${live.version} at ` +
         `${live.address}, which records the base spends of accounts scheduled in full in a ${name}, but it names ` +
-        `no ${name}, and ${file} records none. ${never} A deploy registers a PublishingConviction from 10.4.0 on ` +
-        'only together with its storage, so unless it was registered by hand, this network had one: have the Hub ' +
+        `no ${name}, and ${file} records none. ${never} On a network that runs service spending, a deploy ` +
+        'registers a PublishingConviction from 10.4.0 on only together with its storage, so unless it was ' +
+        'registered by hand, this network had one: have the Hub ' +
         `owner register it again and record it (contracts.${name}, at its address, deployed true), and run the ` +
         `deploy again. Only if this network never had one, say so in ${file}: record contracts.${name} with ` +
         'evmAddress 0x0000000000000000000000000000000000000000 and deployed false, and run the deploy again; 052g ' +
