@@ -11,12 +11,14 @@ import { requireServiceSpendingBuilds } from '../../utils/conviction-service-dep
  * `ServiceSubscriptions` 1.3.0 or later beside a `PublishingConviction` older
  * than 10.3.0 (1.4.0 or later: older than 10.4.0), leave `PublishingConviction`
  * 10.4.0 or later beside a `ServiceSubscriptions` older than 1.4.0 or a
- * `StakingV10` or `StakingKPI` older than 10.2.0, keep a `PublishingConviction`
- * 10.4.0 or later the Hub names beside no `PublishingPoolReductionStorage`,
- * redeploy or replace a `PublishingPoolReductionStorage`, or leave a
- * `StakingV10` or `StakingKPI` older than 10.2.0 beside the one the Hub names,
- * or while it names none, since 052g registers the first one in whichever run
- * reaches it. It only reads.
+ * `StakingV10` or `StakingKPI` older than 10.2.0, run while the Hub names a
+ * `PublishingConviction` 10.4.0 or later beside no
+ * `PublishingPoolReductionStorage` (kept or redeployed, unless the deployments
+ * file records that the network never had one), redeploy or replace a
+ * `PublishingPoolReductionStorage`, or register none where the file records one
+ * as deployed with no address, or leave a `StakingV10` or `StakingKPI` older
+ * than 10.2.0 beside the one the Hub names, or while it names none, since 052g
+ * registers the first one in whichever run reaches it. It only reads.
  *
  * `Helpers.deploy` records a new deployment at once, `deployed: true`, and holds
  * its Hub registration in memory until step 998. A step that refuses a run after

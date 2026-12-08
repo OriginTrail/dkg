@@ -120,6 +120,20 @@ async function hubNames(hre: HardhatRuntimeEnvironment, name: string): Promise<s
 }
 
 /**
+ * The address and on-chain version of the `name` the Hub names now, or
+ * undefined where it names none.
+ */
+async function hubNamedVersion(
+  hre: HardhatRuntimeEnvironment,
+  name: string,
+): Promise<{ address: string; version: string } | undefined> {
+  const address = await hubNames(hre, name);
+  if (address === undefined) return undefined;
+  const contract = await hre.ethers.getContractAt(name, address);
+  return { address, version: await contract.version() };
+}
+
+/**
  * The `PublishingConviction` the Hub names once this run's contracts are
  * registered: after 052b, the deployments file holds the one redeployed in
  * this run, or the one already registered.
@@ -183,10 +197,12 @@ export async function publishingConvictionAfterRun(
  *   - A `PublishingConviction` from 10.4.0 on that the Hub names beside no
  *     storage, with none recorded, ran without the one it records spends in,
  *     which a deploy never leaves: a run that reaches 052b reaches 052g. The
- *     run is refused: the storage it had is registered again, or, only where
- *     the network never had one, that `PublishingConviction` is redeployed, so
- *     the run registers it with the network's first storage in one Hub
- *     transaction.
+ *     run is refused, whether it keeps that `PublishingConviction` or
+ *     redeploys it: the storage it had is registered again, or, only where the
+ *     network never had one, the deployments file says so, with the storage
+ *     recorded at the zero address and `deployed: false`, and 052g deploys the
+ *     first one. A storage recorded as deployed with no address is refused:
+ *     the run would deploy none and register none.
  *   - A reused `PublishingConviction`, `ServiceSubscriptions`, `StakingV10` or
  *     `StakingKPI` the Hub does not name at its recorded address is recorded
  *     and not registered, so neither its version nor the pair says what the
@@ -376,14 +392,17 @@ async function requirePublishingPoolReductions(
  *     refused), and must be the one the Hub names: one the Hub names no more, or
  *     not yet, is registered again by the Hub owner, or by the Hub transaction
  *     of the run that deployed it;
+ *   - an entry with `deployed: true` and no address, or the zero address, is
+ *     refused: the run would deploy none and register none;
  *   - a storage the Hub names and the file does not record is recorded, so the
  *     run reuses it;
  *   - where neither names one, a `PublishingConviction` from 10.4.0 on that the
- *     Hub names already ran without the storage it records spends in, which the
- *     deploy never leaves: the storage it had is registered again, or, only on a
- *     network that never had one, that `PublishingConviction` is redeployed, so
- *     the run registers it with the network's first storage in one Hub
- *     transaction. A run by a tag that does not reach 052g would otherwise leave
+ *     Hub names, whether the run keeps it or redeploys it, already ran without
+ *     the storage it records spends in, which the deploy never leaves: the
+ *     storage it had is registered again, or, only on a network that never had
+ *     one, the file records that, the storage at the zero address with
+ *     `deployed: false`, which a deploy never writes, and 052g deploys the
+ *     first one. A run by a tag that does not reach 052g would otherwise leave
  *     it without one, and any other would register an empty one beside it.
  */
 async function requireReductionStorage(
@@ -398,9 +417,24 @@ async function requireReductionStorage(
     'empty, so every epoch those spends reduced would pay them twice, from the publishing pool and from the ' +
     'query/inference pool.';
   const record = hre.helpers.contractDeployments.contracts[name] as { evmAddress?: string; deployed?: boolean } | undefined;
-  const recorded =
-    record?.evmAddress !== undefined && !/^0x0{40}$/i.test(record.evmAddress) ? record.evmAddress : undefined;
+  // No address, or the zero address: the entry records no storage.
+  const noAddress = record?.evmAddress === undefined || /^0x0{40}$/i.test(record.evmAddress);
+  const recorded = noAddress ? undefined : record?.evmAddress;
   const named = await hubNames(hre, name);
+
+  if (record?.deployed === true && noAddress) {
+    throw new Error(
+      `${file} records ${name} with deployed true and ` +
+        `${record.evmAddress === undefined ? 'no address' : `the zero address`}, so this run would deploy none ` +
+        'and register none. ' +
+        (named !== undefined
+          ? `The Hub ${hubAddress} names ${named}: record it (contracts.${name}, at ${named}, deployed true), so this ` +
+            'run reuses it, and run the deploy again.'
+          : `The Hub ${hubAddress} names none. If this network had one, have the Hub owner register it again and ` +
+            `record it (contracts.${name}, at its address, deployed true); if it never had one, remove the entry, so ` +
+            '052g deploys the first one. Then run the deploy again.'),
+    );
+  }
 
   if (recorded !== undefined) {
     if (!record?.deployed) {
@@ -414,8 +448,9 @@ async function requireReductionStorage(
         `${file} records ${name} at ${recorded}, but the Hub ${hubAddress} ` +
           `${named === undefined ? `names no ${name}` : `names ${named}`}. ${never} ` +
           (named === undefined
-            ? 'Send the Hub transaction the run that deployed it printed, if it was never sent, or have the Hub owner ' +
-              `register it again (Hub.setContractAddress("${name}", ${recorded})), and run the deploy again.`
+            ? 'Send the Hub transaction the run that deployed it printed, if it printed one and it was never sent, ' +
+              `or have the Hub owner register it (Hub.setContractAddress("${name}", ${recorded})), and run the ` +
+              'deploy again.'
             : `Record the one the Hub names (contracts.${name}, at ${named}, deployed true) if it holds the spends, ` +
               'or have the Hub owner name the recorded one again if that one does, and run the deploy again.'),
       );
@@ -432,14 +467,24 @@ async function requireReductionStorage(
     );
   }
 
-  if (publishing.address !== undefined && versionAtLeast(publishing.version, [10, 4, 0])) {
+  // Neither names one. The PublishingConviction the Hub names now, whether this run keeps it (the Hub names a kept
+  // one: requireRegistered) or redeploys it.
+  const live =
+    publishing.address !== undefined
+      ? { address: publishing.address, version: publishing.version }
+      : await hubNamedVersion(hre, 'PublishingConviction');
+  // The file's word that this network never had one: the zero address with deployed false, which no deploy writes.
+  const neverHadOne = record?.deployed === false && record.evmAddress !== undefined && noAddress;
+  if (live !== undefined && versionAtLeast(live.version, [10, 4, 0]) && !neverHadOne) {
     throw new Error(
-      `The Hub ${hubAddress} on ${hre.network.name} names PublishingConviction ${publishing.version} at ` +
-        `${publishing.address}, which records the base spends of accounts scheduled in full in a ${name}, but it ` +
-        `names no ${name}, and ${file} records none. ${never} If this network had one, have the Hub owner register ` +
-        `it again and record it (contracts.${name}, at its address, deployed true), and run the deploy again. Only ` +
-        'if it never had one, set contracts.PublishingConviction.deployed to false, so this run deploys it with the ' +
-        "network's first storage and registers both in the same Hub transaction.",
+      `The Hub ${hubAddress} on ${hre.network.name} names PublishingConviction ${live.version} at ` +
+        `${live.address}, which records the base spends of accounts scheduled in full in a ${name}, but it names ` +
+        `no ${name}, and ${file} records none. ${never} A deploy registers a PublishingConviction from 10.4.0 on ` +
+        'only together with its storage, so unless it was registered by hand, this network had one: have the Hub ' +
+        `owner register it again and record it (contracts.${name}, at its address, deployed true), and run the ` +
+        `deploy again. Only if this network never had one, say so in ${file}: record contracts.${name} with ` +
+        'evmAddress 0x0000000000000000000000000000000000000000 and deployed false, and run the deploy again; 052g ' +
+        'then deploys the first one.',
     );
   }
 
