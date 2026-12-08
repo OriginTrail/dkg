@@ -27,9 +27,11 @@
  * top-up paid, kept with its key (`Buyer.topUpOnceWithCost`): a repeat names
  * the same.
  *
- * A change and the renewal job's ticks go one at a time (`Buyer.planDecision`):
- * no tick comes between the change's addition and its plan being saved, so
- * none adds to the running epoch on the plan the change replaces.
+ * A change, a plan put in force at once and the renewal job's ticks go one at
+ * a time (`Buyer.planDecision`): no tick comes between the change's addition
+ * and its plan being saved, so none adds to the running epoch on the plan the
+ * change replaces; and no plan is saved while a change is under way, which
+ * would then save its own over it, with the pins it read before.
  *
  * The plan saved keeps the sellers pinned now (`pinnedBefore`), the running
  * epoch's as the plan in force says them: calls before its first epoch are
@@ -41,8 +43,9 @@
  * be read pins nothing, and an addition's allowance counts it as none
  * (`readablePlan`): the change replaces it, as it always could.
  *
- * `PUT /api/marketplace/plan` stays as it was: the plan it saves has no first
- * epoch, so it is in force at once, and so are its pins, which move the calls.
+ * `PUT /api/marketplace/plan` saves a plan with no first epoch (`savePlan`),
+ * in force at once, and so are its pins, which move the calls. It waits for a
+ * change or a tick under way, and its plan then replaces the change's.
  */
 import { subscriptionIdOf } from '@origintrail-official/dkg-chain';
 import { MarketplaceRefusal, TopUpNotRecorded, type Buyer } from './buyer.js';
@@ -115,6 +118,15 @@ export function parsePlanChange(raw: unknown, running: number): PlanChange {
     throw new PlanError('idempotencyKey must be 1 to 128 letters, digits or ._:-');
   }
   return { plan, fromEpoch, ...(addNow ? { addNow } : {}), ...(key !== undefined ? { idempotencyKey: key } : {}) };
+}
+
+/**
+ * Save a plan in force at once (`PUT /api/marketplace/plan`) as one plan decision (`Buyer.planDecision`), once every
+ * change and tick before it is done. A change still adding to the running epoch saves its plan first, and this one then
+ * replaces it. Saved meanwhile, it would be replaced by the change's, and its pins by those the change read before.
+ */
+export function savePlan(buyer: Buyer, plan: StandingPlan): Promise<void> {
+  return buyer.planDecision(() => buyer.store.writePlan(plan));
 }
 
 /**
