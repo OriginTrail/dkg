@@ -410,7 +410,9 @@ export class Lander {
         left -= part;
       }
     }
-    await this.deps.ledger.recordLanded(batch.batchId, { hash: landed.hash, blockNumber: landed.blockNumber, gasUsed: landed.gasUsed }, batch.digests, counted);
+    await this.deps.ledger.recordLanded(batch.batchId, {
+      hash: landed.hash, blockNumber: landed.blockNumber, gasUsed: landed.gasUsed, ...(landed.gasPrice === undefined ? {} : { gasPrice: landed.gasPrice }),
+    }, batch.digests, counted);
   }
 
   /** A batch none of whose transactions is mined, though its wallet's nonce has passed it. */

@@ -23,6 +23,7 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { ethers } from 'ethers';
+import { handleSellerEarnings } from './marketplace-earnings.js';
 import {
   MarketplaceRefusal,
   PlanError,
@@ -300,6 +301,8 @@ async function answer(buyer: Buyer, method: string, route: string, ctx: RequestC
 
 export async function handleMarketplaceRoutes(ctx: RequestContext): Promise<void> {
   const { req, res, path } = ctx;
+  // The seller's earnings show money: the node admin's alone, while selling runs (marketplace-earnings.ts).
+  if (req.method === 'GET' && path === `${PREFIX}/seller/earnings`) return handleSellerEarnings(ctx);
   if (path !== PREFIX && !path.startsWith(`${PREFIX}/`)) return;
   // The status answers while buying and selling are off: every page's epoch clock reads it.
   if (req.method === 'GET' && path === `${PREFIX}/status`) return handleMarketplaceStatus(ctx);

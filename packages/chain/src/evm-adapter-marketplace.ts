@@ -132,7 +132,7 @@ function landedOf(g: ethers.Result): ReceiptsLanded {
 /** The batch a successful receipt of `QueryInferenceSettlement` records; `null` when it logged none. */
 function landedBatchOf(receipt: ethers.TransactionReceipt): ReceiptBatch | null {
   const batch = decodeReceiptBatch(receipt.logs, receipt.to ?? '');
-  return batch ? { ...txResultOf(receipt), gasUsed: receipt.gasUsed, ...batch } : null;
+  return batch ? { ...txResultOf(receipt), gasUsed: receipt.gasUsed, gasPrice: receipt.gasPrice, ...batch } : null;
 }
 
 function budgetArgs(budgets: readonly ServiceBudget[]): ServiceBudget[] {
@@ -625,8 +625,14 @@ export class MarketplaceMethods extends EVMChainAdapterBase {
     const lifecycle = () => this.resolveContract('KnowledgeAssetsLifecycle');
     await this.ensureV10ApproveTrac(signer, await (await lifecycle()).getAddress(), tokenAmount, 'extend knowledge asset');
     const receipt = await this.marketplaceSend(lifecycle, 'extendKnowledgeAssetLifetime', [kaId, epochs, tokenAmount], { from: signer.address });
-    const { endEpoch } = await this.readKnowledgeAssetUpdateContext(kas, kaId);
-    return { ...txResultOf(receipt), tokenAmount, endEpoch: Number(endEpoch) };
+    // The epoch it was paid in, by its block's time. It is paid by now: a read of that which fails leaves the epoch out.
+    const paidIn = async (): Promise<number | undefined> => {
+      const minedAt = await this.getBlockTimestamp(receipt.blockNumber);
+      if (minedAt <= 0) return undefined;
+      return Number(await this.readContract(await this.resolveContract('Chronos'), 'chronos.epochAtTimestamp', 'epochAtTimestamp', minedAt));
+    };
+    const [{ endEpoch }, epoch] = await Promise.all([this.readKnowledgeAssetUpdateContext(kas, kaId), paidIn().catch(() => undefined)]);
+    return { ...txResultOf(receipt), tokenAmount, endEpoch: Number(endEpoch), ...(epoch === undefined ? {} : { epoch }) };
   }
 
 
