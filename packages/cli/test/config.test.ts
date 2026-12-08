@@ -763,6 +763,21 @@ describe('saveConfig file access', () => {
     }
   });
 
+  it('lets its owner write a config.json made beside a read-only config.yaml, so the saves after it can', async () => {
+    const files = new DkgHomeFiles();
+    for (const [mode, made] of [[0o400, 0o600], [0o440, 0o640]] as const) {
+      await rm(files.configPath, { force: true });
+      await rm(files.configYamlPath, { force: true });
+      await writeFile(files.configYamlPath, 'nodeRole: core\n');
+      await chmod(files.configYamlPath, mode);
+      await files.saveConfig({ ...await files.loadConfig(), name: 'first' });
+      expect((await stat(files.configPath)).mode & 0o777).toBe(made);
+      // The next save writes config.json in place.
+      await files.saveConfig({ ...await files.loadConfig(), name: 'second' });
+      expect((await files.loadConfig()).name).toBe('second');
+    }
+  });
+
   it('writes a config.json that is there in place, with the permissions it has', async () => {
     const files = new DkgHomeFiles();
     await writeFile(files.configYamlPath, 'nodeRole: core\n');

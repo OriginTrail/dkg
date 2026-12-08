@@ -22,7 +22,7 @@ import {
 } from '@origintrail-official/dkg-marketplace';
 import { DkgHomeFiles, type DkgConfig } from '../config.js';
 import { configFileSources, parseConfigText } from '../config-file-source.js';
-import { accessOfFirst, inConfigSaveTurn, withAccess } from '../config-saves.js';
+import { accessOfFirst, inConfigSaveTurn, newConfigAccess, withAccess } from '../config-saves.js';
 import { writeFileAtomicWith } from './atomic-write.js';
 
 /** config => the block the node started with, kept at the first save of its block. */
@@ -42,7 +42,7 @@ export interface ConfigFileIo {
  * write that fails partway, on a full disk say, leaves the saved config whole; the file it wrote in part is removed.
  * A config that is a link stays one: the file it points to is the one replaced. The new file keeps the old one's
  * owner, group and permissions; a config.json it makes takes those of the config file the node reads (config.yaml,
- * say), or is the owner's alone (0600) when there is none. A new file takes the process's group (or its folder's),
+ * say), with its owner let write it (`newConfigAccess`), or is the owner's alone (0600) when there is none. A new file takes the process's group (or its folder's),
  * so it is written readable by its owner alone and given the permissions only once it has the old file's owner and
  * group; when the node may not give it those, it stays its owner's alone. So the keys a config holds are never left
  * readable by more users than before, nor by another group. It takes no turn of its own: call it in one
@@ -52,7 +52,8 @@ export async function saveConfigAtomically(config: DkgConfig, io: ConfigFileIo =
   const files = new DkgHomeFiles();
   await mkdir(files.home, { recursive: true });
   const path = await realpath(files.configPath).catch(() => files.configPath);
-  const access = await accessOfFirst([path, ...configFileSources(files.home).map((source) => source.path)]);
+  const sources = configFileSources(files.home).map((source) => source.path);
+  const access = (await accessOfFirst([path])) ?? (await newConfigAccess(sources));
   const written = async (part: string, data: string) => {
     try {
       await io.writeFile(part, data, { mode: 0o600 });
