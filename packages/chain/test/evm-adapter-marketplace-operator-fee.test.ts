@@ -4,11 +4,13 @@
  * from the node's reward: the fee in force at the epoch's last second, and the
  * `ParametersStorage.maxOperatorFee` the claim divides it by; once a claim took
  * it, the split it made, as the chain keeps it. On the shared Hardhat node
- * against the same reads made directly, and on the mock.
+ * against the same reads made directly, and on the mock; and which reward a
+ * claim split, told from what it left.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { Contract, Wallet, ethers } from 'ethers';
 import { loadAbi } from '../src/evm-adapter-abi.js';
+import { claimedSplit } from '../src/evm-adapter-marketplace-operator-fee.js';
 import { MockChainAdapter } from '../src/mock-adapter.js';
 import { HARDHAT_KEYS, createEVMAdapter, createProvider, getSharedContext, revertSnapshot, takeSnapshot } from './evm-test-context.js';
 
@@ -117,6 +119,36 @@ describe("a node's operator fee for an epoch, on Hardhat", () => {
     expect(await node.getOperatorFee(id, epoch)).toEqual({ fee: 2_500n, max: 10_000n, claimed: { nodeReward, net } });
     // The chain's own view of the split follows the claim now, not the largest fee.
     expect(await kpi.getNetNodeRewards(id, epoch)).toBe(net);
+  });
+});
+
+describe('the reward a claim split, told from what it left', () => {
+  /** What a claim leaves of `reward` for the delegators at `fee` over `max`, the fee floored (`StakingV10._nodeEpochReward`). */
+  const left = (reward: bigint, fee: bigint, max: bigint) => reward - (reward * fee) / max;
+
+  it("is the whole reward, or publishing's share alone when the claim left what that leaves and not what the whole does", () => {
+    // Publishing's share 1,000, the query/inference gross 500, at 2,500 over 10,000.
+    expect(claimedSplit(1_000n, 500n, 2_500n, 10_000n, left(1_500n, 2_500n, 10_000n))).toEqual({ nodeReward: 1_500n, net: 1_125n });
+    // Made while the settlement was out of the Hub: publishing's share alone was split, and none of the gross paid.
+    expect(claimedSplit(1_000n, 500n, 2_500n, 10_000n, 750n)).toEqual({ nodeReward: 1_000n, net: 750n, withoutQueryInference: true });
+    // As a claim floors the fee: 1,001 at 1 over 3 leaves 668, and 1,501 leaves 1,001.
+    expect(claimedSplit(1_001n, 500n, 1n, 3n, 668n)).toEqual({ nodeReward: 1_001n, net: 668n, withoutQueryInference: true });
+    expect(claimedSplit(1_001n, 500n, 1n, 3n, 1_001n)).toEqual({ nodeReward: 1_501n, net: 1_001n });
+    // No publishing share: a claim then split nothing, and left nothing.
+    expect(claimedSplit(0n, 500n, 2_500n, 10_000n, 0n)).toEqual({ nodeReward: 0n, net: 0n, withoutQueryInference: true });
+  });
+
+  it('reads as the whole reward where it cannot tell: no gross, the same net either way, the fee at the largest fee, or a largest fee changed since or 0 now', () => {
+    // No gross: the two are one.
+    expect(claimedSplit(1_000n, 0n, 2_500n, 10_000n, 750n)).toEqual({ nodeReward: 1_000n, net: 750n });
+    // 3 and 4 at a half both leave 2, as the fee floors.
+    expect(claimedSplit(3n, 1n, 5_000n, 10_000n, 2n)).toEqual({ nodeReward: 4n, net: 2n });
+    // A fee at the largest fee leaves nothing of either.
+    expect(claimedSplit(1_000n, 500n, 10_000n, 10_000n, 0n)).toEqual({ nodeReward: 1_500n, net: 0n });
+    // Publishing's share alone, split at 2,500 over 5,000, read under 10,000 now: neither matches.
+    expect(claimedSplit(1_000n, 500n, 2_500n, 10_000n, left(1_000n, 2_500n, 5_000n))).toEqual({ nodeReward: 1_500n, net: 500n });
+    // A largest fee of 0 now divides nothing.
+    expect(claimedSplit(1_000n, 500n, 2_500n, 0n, 750n)).toEqual({ nodeReward: 1_500n, net: 750n });
   });
 });
 

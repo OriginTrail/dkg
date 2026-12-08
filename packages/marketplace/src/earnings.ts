@@ -36,6 +36,18 @@
  * the fee, read again until a claim has taken it. What the ledger landed of
  * each, and its gas, is read each time: a batch can resolve on the node long
  * after its epoch ended.
+ *
+ * A claim divides by the largest fee, and fails while it is 0 or under the
+ * epoch's fee: nobody can claim the epoch until it is set again. The split is
+ * then shown as a fee of 0 makes it, or the operator taking the whole reward
+ * under a smaller largest fee, and marked as one no claim can make now
+ * (`claimBlocked`). A claim made while the query/inference settlement was out
+ * of the Hub split publishing's share alone, and paid none of this pool for
+ * the epoch, for good: its row shows no reward and no fee from it
+ * (`claimedWithoutPool`). The chain does not say so; it is told from the net
+ * the claim left (`claimedSplit` in the chain package), which cannot tell a
+ * claim made under a largest fee that has changed since, nor one whose fee is
+ * the largest fee: those rows show the pool as paid.
  */
 import type { MarketplaceChainAdapter, NodeEpoch, OperatorFee } from '@origintrail-official/dkg-chain';
 import type { BatchRecord } from './ledger.js';
@@ -78,7 +90,10 @@ export interface EarningsEpoch {
   landedTrac: string;
   /** The gross against the pool. */
   shareBps: number;
-  /** What the chain pays this node for the epoch: its gross, or nothing without a proof score. */
+  /**
+   * What the chain pays this node for the epoch: its gross, or nothing without a proof score, or when its first claim
+   * left this pool out (`claimedWithoutPool`).
+   */
   reward: string;
   rewardTrac: string;
   operatorFee: string;
@@ -88,6 +103,16 @@ export interface EarningsEpoch {
   gasEther: string;
   /** Whether the node had a proof score in the epoch: without one, the chain paid it nothing. */
   proved: boolean;
+  /**
+   * Whether no claim of the epoch can be made now: the node has a proof score, no claim has taken the fee, and the
+   * chain's largest fee is 0 or under the epoch's fee, which a claim fails on. The split shown is not one a claim makes.
+   */
+  claimBlocked: boolean;
+  /**
+   * Whether the epoch's first claim was made while the query/inference settlement was out of the Hub: it split
+   * publishing's share alone, so the chain pays none of this pool for the epoch, and `reward` and `operatorFee` are 0.
+   */
+  claimedWithoutPool: boolean;
 }
 
 /** `GET /seller/earnings`. */
@@ -104,6 +129,8 @@ export interface Earnings {
   reward: { value: string; valueTrac: string };
   /** Whether this node has a proof score in the epoch so far: without one by its end, the chain pays it nothing. */
   proved: boolean;
+  /** As `EarningsEpoch.claimBlocked`: a claim of this epoch, once it ends, would fail on the largest fee the chain has now. */
+  claimBlocked: boolean;
   operatorFeeBps: number;
   operator: { value: string; valueTrac: string };
   delegators: { value: string; valueTrac: string };
@@ -145,8 +172,17 @@ function landingGas(batches: readonly BatchRecord[]): { batches: number; gas: bi
 
 const bpsOf = (part: bigint, whole: bigint): number => (whole > 0n ? Number((part * BPS) / whole) : 0);
 
-/** The operator's part of `reward`, as a claim takes it: `reward × fee / max`, floored, and none when the largest fee is 0. */
-const operatorPart = (reward: bigint, { fee, max }: OperatorFee): bigint => (max > 0n ? (reward * fee) / max : 0n);
+/**
+ * The operator's part of `reward`, as a claim takes it: `reward × fee / max`, floored. Where no claim can take it, none
+ * when the largest fee is 0, and at most the whole reward when it is under the fee.
+ */
+const operatorPart = (reward: bigint, { fee, max }: OperatorFee): bigint => {
+  const part = max > 0n ? (reward * fee) / max : 0n;
+  return part < reward ? part : reward;
+};
+
+/** Whether no claim of an epoch with `fee` can be made now: one would divide by the largest fee, and fails at 0 or under the fee. */
+const claimBlocked = (proved: boolean, { fee, max, claimed }: OperatorFee): boolean => proved && !claimed && (max === 0n || fee > max);
 
 /** The share the chain blends: R against ΣR, QIS against ΣQIS (R's share when no node has any), by the epoch's λ. */
 function shareOf(node: NodeEpoch, totals: { totalServed: bigint; totalWeighted: bigint; lambdaBps: number }): EarningsShare {
@@ -192,7 +228,8 @@ function endedOperatorPart(reward: bigint, fee: OperatorFee): bigint {
 /** One ended epoch, as the chain pays it and as the ledger landed it now, its fee read now or claimed. */
 function endedEpoch(seller: Seller, epoch: number, { pool, gross, proved, fee }: ChainEpoch): EarningsEpoch {
   const { summary, batches } = seller.ledger.epochReport(epoch);
-  const reward = proved ? gross : 0n;
+  const withoutPool = fee.claimed?.withoutQueryInference === true;
+  const reward = proved && !withoutPool ? gross : 0n;
   return {
     epoch,
     ...amount('pool', pool),
@@ -202,6 +239,8 @@ function endedEpoch(seller: Seller, epoch: number, { pool, gross, proved, fee }:
     ...amount('operatorFee', endedOperatorPart(reward, fee)),
     ...amount('gas', landingGas(batches).gas, 'Ether'),
     proved,
+    claimBlocked: claimBlocked(proved, fee),
+    claimedWithoutPool: withoutPool,
   };
 }
 
@@ -243,6 +282,7 @@ export async function earningsView(seller: Seller): Promise<Earnings> {
     share: shareOf(live.node, live.totals),
     reward: amount('value', live.gross),
     proved: live.proved,
+    claimBlocked: claimBlocked(live.proved, live.fee),
     operatorFeeBps: bpsOf(live.fee.fee, live.fee.max),
     operator: amount('value', operator),
     delegators: amount('value', live.gross - operator),

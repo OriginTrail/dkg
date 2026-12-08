@@ -294,9 +294,11 @@ export interface OperatorFee {
    * Once the first claim for the node and epoch took the fee (`ConvictionStakingStorage.isOperatorFeeClaimedForEpoch`),
    * the split it made, which the chain keeps from then on whatever the largest fee becomes: `nodeReward`, the node's
    * whole reward it split, publishing's share included, and `net`, what it left of it for the delegators
-   * (`getNetNodeEpochRewards`). Absent until then.
+   * (`getNetNodeEpochRewards`). `withoutQueryInference`, true when that claim was made while the query/inference
+   * settlement was out of the Hub, so it split publishing's share alone and paid none of the node's query/inference
+   * gross, for good; told from `net` (`claimedSplit`). Absent until then.
    */
-  claimed?: { nodeReward: bigint; net: bigint };
+  claimed?: { nodeReward: bigint; net: bigint; withoutQueryInference?: boolean };
 }
 
 /** The current epoch's times at the latest block, from `Chronos`. */

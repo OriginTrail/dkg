@@ -154,6 +154,7 @@ describe("the seller's earnings", () => {
       },
       reward: { value: String(gross), valueTrac: trac(gross) },
       proved: true,
+      claimBlocked: false,
       operatorFeeBps: 1_000,
       operator: { value: String(operator), valueTrac: trac(operator) },
       delegators: { value: String(gross - operator), valueTrac: trac(gross - operator) },
@@ -217,6 +218,8 @@ describe("the seller's earnings", () => {
         operatorFee: String(reward / 10n), operatorFeeTrac: trac(reward / 10n),
         gas: String(gasOf(1n)), gasEther: trac(gasOf(1n)),
         proved: row.epoch !== unproved,
+        claimBlocked: false,
+        claimedWithoutPool: false,
       });
     }
   });
@@ -364,6 +367,70 @@ describe("the seller's earnings", () => {
     expect(earnings.ended.find((row) => row.epoch === ended)).toMatchObject({
       proved: true, reward: String(reward), operatorFee: String(operator), operatorFeeTrac: trac(operator),
     });
+  });
+
+  it("marks the epochs no claim can be made of while the largest fee is 0 or under the epoch's fee, keeping their numbers", async () => {
+    const seller = await started();
+    await serve(seller, 1);
+    await land(seller);
+    const { epoch: ended } = await chain.getEpochTimes();
+    await nextEpoch(seller);
+    await serve(seller, 1);
+    await land(seller);
+    const { epoch } = await chain.getEpochTimes();
+    const id = seller.gate.identityId;
+    const [gross, endedGross] = await Promise.all([chain.queryInferenceGross(epoch, id), chain.queryInferenceGross(ended, id)]);
+    expect(gross > 0n && endedGross > 0n).toBe(true);
+    // The largest fee is 0: a claim divides by it. The operator's part is none, the delegators' the whole reward.
+    const fee = vi.spyOn(chain, 'getOperatorFee').mockResolvedValue({ fee: 1_000n, max: 0n });
+    expect(await earningsView(seller)).toMatchObject({
+      proved: true, claimBlocked: true, operatorFeeBps: 0, operator: { value: '0' }, delegators: { value: String(gross) },
+      ended: [{ epoch: ended, proved: true, claimBlocked: true, reward: String(endedGross), operatorFee: '0', claimedWithoutPool: false }],
+    });
+    // Under the epoch's fee, a claim's fee would be more than the reward: the operator's part is the whole of it, no more.
+    fee.mockResolvedValue({ fee: 1_000n, max: 500n });
+    expect(await earningsView(seller)).toMatchObject({
+      claimBlocked: true, operator: { value: String(gross) }, delegators: { value: '0' },
+      ended: [{ epoch: ended, claimBlocked: true, operatorFee: String(endedGross) }],
+    });
+    // At the fee itself, a claim takes the whole reward, and can be made.
+    fee.mockResolvedValue({ fee: 1_000n, max: 1_000n });
+    expect(await earningsView(seller)).toMatchObject({ claimBlocked: false, operator: { value: String(gross) }, ended: [{ claimBlocked: false }] });
+    // A claim made before keeps its split, whatever the largest fee is now.
+    const split = { nodeReward: endedGross, net: endedGross - endedGross / 10n };
+    fee.mockImplementation(async (_id, e) => ({ fee: 1_000n, max: 0n, ...(e === ended ? { claimed: split } : {}) }));
+    expect((await earningsView(seller)).ended).toMatchObject([{ epoch: ended, claimBlocked: false, operatorFee: String(endedGross / 10n) }]);
+    // Without a proof score, a claim pays nothing and divides by nothing.
+    fee.mockResolvedValue({ fee: 1_000n, max: 0n });
+    vi.spyOn(chain, 'getNodeEpochScore').mockResolvedValue(0n);
+    expect(await earningsView(seller)).toMatchObject({ proved: false, claimBlocked: false, ended: [{ proved: false, claimBlocked: false }] });
+  });
+
+  it('shows no reward and no fee of the pool for an ended epoch whose first claim left it out', async () => {
+    const seller = await started();
+    await serve(seller, 1);
+    await land(seller);
+    const { epoch: ended } = await chain.getEpochTimes();
+    await nextEpoch(seller);
+    const [pool, gross] = await Promise.all([chain.epochPool(ended), chain.queryInferenceGross(ended, seller.gate.identityId)]);
+    expect(gross).toBeGreaterThan(0n);
+    // The claim split publishing's share alone, 30 TRAC, at a tenth.
+    const publishing = 30n * 10n ** 18n;
+    vi.spyOn(chain, 'getOperatorFee').mockResolvedValue({
+      fee: 1_000n, max: 10_000n, claimed: { nodeReward: publishing, net: publishing - publishing / 10n, withoutQueryInference: true },
+    });
+    expect((await earningsView(seller)).ended).toEqual([{
+      epoch: ended,
+      pool: String(pool), poolTrac: trac(pool),
+      landed: String(CALL), landedTrac: trac(CALL),
+      shareBps: Number((gross * 10_000n) / pool),
+      reward: '0', rewardTrac: trac(0n),
+      operatorFee: '0', operatorFeeTrac: trac(0n),
+      gas: String(gasOf(1n)), gasEther: trac(gasOf(1n)),
+      proved: true,
+      claimBlocked: false,
+      claimedWithoutPool: true,
+    }]);
   });
 
   it('counts the landing gas of batches whose receipts gave a gas price, and those without one apart', async () => {
