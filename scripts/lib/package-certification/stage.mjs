@@ -1,7 +1,8 @@
 // Staged publication (`publish-prepared --staged`). `npm stage publish` puts a
 // version in the registry unpublished and asks for no 2FA. npm publishes it
 // when a maintainer approves it, and npmjs.com approves up to 100 staged
-// versions, one per package, with one 2FA challenge. Needs npm 11.15.0 or newer.
+// versions, one per package, with one 2FA challenge. Needs npm 11.15.0 or newer
+// on Node.js 22.14.0 or newer.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,6 +11,9 @@ import { isDeepStrictEqual } from 'node:util';
 import { fileIdentity, hash } from './bundle.mjs';
 
 export const STAGE_NPM = '11.15.0';
+// npm's floor for staged publishing; it also has Node's permission model,
+// which confines each download (see `download` below).
+export const STAGE_NODE = '22.14.0';
 const BATCH_LIMIT = 100;
 const STAGE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // npm approves each version of a batch on its own, so a failure can leave a
@@ -33,6 +37,8 @@ function atLeast(version, floor) {
 export function npmStage(registry, run) {
   const at = registry ? ['--registry', registry] : [];
   return {
+    // npm runs on the Node.js that runs this tool.
+    node: process.versions.node,
     version: async () => (await run(['--version'])).trim(),
     list: async pkg => JSON.parse(await run(['stage', 'list', pkg.name, '--json', ...at])),
     // With --json npm prints `{ "<name>": { ..., "stageId": "<uuid>" } }`.
@@ -42,15 +48,23 @@ export function npmStage(registry, run) {
       try { id = JSON.parse(printed)?.[pkg.name]?.stageId; } catch { /* found by listing */ }
       return typeof id === 'string' && STAGE_ID.test(id) ? id : undefined;
     },
-    // npm saves the staged tarball in its working directory.
-    download: (id, directory) => run(['stage', 'download', id, ...at], { cwd: directory, timeout: 30 * 60_000 }),
+    // npm saves the staged tarball in its working directory, under a file name
+    // made of the archive's own name and version, unchecked: an archive can
+    // name a path outside `directory`. npm therefore runs confined to
+    // `directory` (Node's permission model), with its cache there and no log
+    // file, so such a write fails and nothing lands anywhere else.
+    download: (id, directory) => run(['stage', 'download', id, '--cache', path.join(directory, 'cache'), '--logs-max=0', '--no-update-notifier', ...at],
+      { cwd: directory, confine: directory, timeout: 30 * 60_000 }),
   };
 }
 
 // Only npm's error code, never npm's output.
 async function npmStep(failure, step) {
   try { return await step(); }
-  catch (error) { throw new Error(`${failure}${typeof error?.code === 'string' ? ` (${error.code})` : ''}`); }
+  catch (error) {
+    const code = typeof error?.code === 'string' ? error.code : undefined;
+    throw Object.assign(new Error(`${failure}${code ? ` (${code})` : ''}`), { code });
+  }
 }
 
 // npm answers E404 for the dist-tags of a name the registry does not have yet:
@@ -81,12 +95,16 @@ async function checkStaged(npm, pkg, item, channel) {
   const reject = `reject it on npmjs.com (or with npm stage reject ${item.id}), then run the same command again`;
   assert.equal(item.tag, channel, `${at} is staged with the tag ${item.tag}, not ${channel}, and a staged version keeps its tag: ${reject}`);
   const certified = await npmStep(`npm could not download the staged ${at} (${item.id})`, async () => {
-    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'dkg-staged-'));
+    // Its real path: npm resolves the file it saves against one.
+    const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dkg-staged-')));
     try {
       await npm.download(item.id, directory);
       const saved = fs.readdirSync(directory).filter(name => name.endsWith('.tgz'));
       return saved.length === 1 && isDeepStrictEqual(fileIdentity(path.join(directory, saved[0])), identity(pkg));
     } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+  }).catch(error => {
+    if (error.code !== 'ERR_ACCESS_DENIED') throw error;
+    throw new Error(`${error.message}: npm tried to write outside the download folder, as an archive whose name or version leads elsewhere makes it do. Do not approve it: ${reject}`);
   });
   assert.ok(certified, `The staged ${at} (${item.id}) is not the certified tarball. Do not approve it: ${reject}`);
 }
@@ -108,6 +126,7 @@ function report({ status, awaitingApproval, processing, stranded }, { channel, v
 // and the remaining packages are staged in dependency order, each checked like
 // a staged copy right after. Nothing is published until it is approved.
 export async function stagePrepared({ state, order, edges, channel, bundle, version, dryRun, npm, readTags, recheck, log }) {
+  assert.ok(atLeast(npm.node, STAGE_NODE), `Staged publishing needs Node.js ${STAGE_NODE} or newer, and this is ${npm.node}. Use a newer Node.js 22, then run the same command again`);
   const npmVersion = await npmStep('npm did not report its version', () => npm.version());
   assert.ok(atLeast(npmVersion, STAGE_NPM), `Staged publishing needs npm ${STAGE_NPM} or newer, and this npm is ${npmVersion}. Install a newer one (for example npm install --global npm@11), then run the same command again`);
   const published = new Set(state.filter(s => s.exists).map(s => s.pkg.name));

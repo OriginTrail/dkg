@@ -68,14 +68,17 @@ function mutate(command, args) {
 // npm without a terminal: stdin is closed, so npm cannot fall back to its
 // interactive or web authentication prompt. The one-time code reaches npm in
 // its environment, never its arguments, and a failure carries npm's error code
-// only, never its output or arguments.
-function quietNpm(args, { otp, timeout = 60_000, mutation = false, cwd } = {}) {
+// only, never its output or arguments. With `confine`, npm may write only
+// inside that folder: Node's permission model refuses any other write. These
+// NODE_OPTIONS replace the caller's, so nothing in them can widen the folder.
+function quietNpm(args, { otp, timeout = 60_000, mutation = false, cwd, confine } = {}) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
     key.toLowerCase() !== 'npm_config_otp' && (!mutation || key.toLowerCase() !== 'npm_config_fetch_retries')));
   // A 429 must reach the scheduler immediately, before another write starts.
   // npm's default retry delays would outlast this wrapper's timeout.
   if (mutation) env.npm_config_fetch_retries = '0';
   if (otp) env.npm_config_otp = otp;
+  if (confine) env.NODE_OPTIONS = `--permission --allow-fs-read=* --allow-fs-write=${JSON.stringify(confine)}`;
   return new Promise((resolve, reject) => {
     const child = spawn('npm', args, { stdio: ['ignore', 'pipe', 'pipe'], env, cwd });
     let stdout = '', stderr = '', timedOut = false;

@@ -384,7 +384,7 @@ puts each certified tarball in the registry as a staged version, which is not
 public until a maintainer approves it and needs no one-time code, and npmjs.com
 approves up to 100 staged versions, one per package, with one 2FA challenge.
 Staging needs npm 11.15.0 or newer on Node 22.14.0 or newer; the command checks
-the npm version before anything else. It takes no `--otp`, so leave
+both versions before anything else. It takes no `--otp`, so leave
 `NPM_CONFIG_OTP` unset.
 
 ```bash
@@ -420,8 +420,12 @@ dependency order, and the identity of each tarball before and after its
 `npm stage publish`. It also downloads each staged copy (`npm stage download`)
 and compares its size, SHA-256 and integrity with the certified tarball, and its
 tag with the requested one, both for copies staged by an earlier run and right
-after staging. A copy that differs stops the run before anything more is staged
-and names the stage id to reject. Each run reuses what is published, checks again
+after staging. npm names the file it downloads after the archive's own name and
+version, so that download runs under Node's permission model, with npm allowed to
+write only inside a fresh scratch folder: an archive whose name or version leads
+elsewhere fails there with `ERR_ACCESS_DENIED` and writes nothing. A copy that
+differs, or fails that way, stops the run before anything more is staged and
+names the stage id to reject. Each run reuses what is published, checks again
 what is staged, leaves alone a version whose approval is still processing (the
 tag is on it, but npm does not show the version yet), and stages only the rest,
 so after a failure or a partial approval the same command runs again. Failures
