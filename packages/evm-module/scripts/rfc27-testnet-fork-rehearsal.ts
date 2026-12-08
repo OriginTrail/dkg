@@ -19,7 +19,12 @@
 // then moves PublishingConviction to 10.4.0, ServiceSubscriptions to 1.4.0
 // and StakingV10 and StakingKPI to 10.2.0, and adds
 // PublishingPoolReductionStorage (052g): a run from this checkout redeploys
-// the four and deploys it.
+// the four and deploys it. The hub phase still rehearses the stack's first
+// registration: it stops when the Hub transaction registers no
+// QueryInferenceStorage, QueryInferenceSettlement or
+// ServiceSubscriptionsStorage, as on a fork of today's testnet, whose
+// deployments file records all three. Rehearsing the service-spending upgrade
+// there needs that phase changed first.
 //
 // Why an external anvil fork: Hardhat's in-process fork has no Base hardfork
 // history (see scripts/fork-rehearsal.ts). The deploy pipeline runs through
