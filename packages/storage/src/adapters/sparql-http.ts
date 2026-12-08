@@ -227,6 +227,7 @@ export class SparqlHttpStore implements TripleStore, BoundedQueryResponseCapabil
   readonly writeRevisionCoverage = 'process-local' as const;
   readonly graphEnumerationVisibility = storeGraphEnumerationVisibility;
   readonly queryCancellation = 'interruptible' as const;
+  get atomicSparqlModify(): true | undefined { return this.supportsConsistency('atomic-update') ? true : undefined; }
   get readGraphCapabilities() { return sparqlHttpReadGraphCapabilities(this.supportsConsistency('atomic-update')); }
   /**
    * RFC-64 stream capability installed only for a storage-created managed

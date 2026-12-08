@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { randomUUID } from 'node:crypto';
 import {
-  assertSafeIri,
   contextGraphDataGraphUri,
   contextGraphMetaGraphUri,
   createOperationContext,
@@ -12,7 +10,7 @@ import {
   type PeerResolver,
 } from '@origintrail-official/dkg-core';
 import {
-  tryReplaceSubjectAtomically,
+  supportsAtomicSparqlModify,
   tryUpdateWithTouchedGraphs,
   type Quad,
   type TripleStore,
@@ -35,7 +33,7 @@ import { getSyncBackpressureBusyError } from './sync/backpressure.js';
 import { getSyncCheckpointKey, type SyncCheckpointStore } from './sync/checkpoint/state.js';
 import { fetchFreshContextGraphMeta } from './sync/requester/fresh-meta-fetch.js';
 import { watchCuratorSnapshotForApprovedMember } from './internal/context-graph-authority/approved-member-metadata-pending.js';
-import { insertWithOversizeGuard, type OversizeDrop } from './sync/oversize-filter.js';
+import { filterOversizedSyncQuads, type OversizeDrop } from './sync/oversize-filter.js';
 import type {
   SyncPageFetchOptions,
   SyncPageResult,
@@ -49,6 +47,7 @@ import {
   memberListOf,
   readLocalMemberListRootRows,
   replaceCuratorMetaDefinitionSparql,
+  replaceCuratorMetaProjectionSparql,
   snapshotNamesCurator,
   withoutMemberList,
 } from './curator-meta-member-list.js';
@@ -549,56 +548,17 @@ async function fetchAuthoritativeMetaSnapshot(
 }
 
 /**
- * Replace only the curator-replicated portion of a CG's root `_meta` graph.
- * `dkg:revokedAgent` is deliberately retained as a node-local tombstone.
- */
-function replaceCuratorMetaProjectionSparql(
-  contextGraphId: string,
-  metaGraph: string,
-  stagingGraph: string,
-): string {
-  const contextGraphUri = assertSafeIri(contextGraphDataGraphUri(contextGraphId));
-  const delegationPrefix = `did:dkg:agent-delegation:${contextGraphId}:`;
-  assertSafeIri(metaGraph);
-  assertSafeIri(stagingGraph);
-  return `DELETE {
-    GRAPH <${metaGraph}> { ?staleSubject ?stalePredicate ?staleObject . }
-  }
-  INSERT {
-    GRAPH <${metaGraph}> { ?freshSubject ?freshPredicate ?freshObject . }
-  }
-  WHERE {
-    {
-      GRAPH <${metaGraph}> {
-        ?staleSubject ?stalePredicate ?staleObject .
-        FILTER (
-          (
-            ?staleSubject = <${contextGraphUri}> &&
-            ?stalePredicate != <${DKG_ONTOLOGY.DKG_REVOKED_AGENT}>
-          ) ||
-          STRSTARTS(STR(?staleSubject), ${JSON.stringify(delegationPrefix)})
-        )
-      }
-    }
-    UNION
-    {
-      GRAPH <${stagingGraph}> { ?freshSubject ?freshPredicate ?freshObject . }
-    }
-  }`;
-}
-
-/**
- * Install `authoritative` as the graph's curator projection. A refusal before
- * its first write leaves the projection unchanged. Subject-based stores also
- * recheck root activation after awaited delegation commits: a late refusal
- * preserves the root definition, while earlier admitted delegation writes remain.
+ * Install the root definition and its delegations in one selective transaction.
+ * The replacement stays in memory until activation: no caller-visible scratch graph.
  */
 async function atomicallyReplaceCuratorMetaSnapshot(
   agent: CuratorMetaRefreshAgent,
   contextGraphId: string,
   authoritative: AuthoritativeMetaSnapshot,
-  ctx: OperationContext,
 ): Promise<boolean> {
+  if (!supportsAtomicSparqlModify(agent.store)) {
+    throw new Error('Triple store does not declare atomic curator metadata replacement');
+  }
   // A relayed member list fills an empty one; one this node holds changes only
   // through the curator. Refreshes of one graph run one at a time.
   const localMemberRows = authoritative.relayedMemberList === undefined
@@ -617,168 +577,31 @@ async function atomicallyReplaceCuratorMetaSnapshot(
     && preservesCuratorRegistrationBinding(agent, contextGraphId, snapshot)
   );
   const metaGraph = contextGraphMetaGraphUri(contextGraphId);
-  const contextGraphUri = contextGraphDataGraphUri(contextGraphId);
-  const delegationPrefix = `did:dkg:agent-delegation:${contextGraphId}:`;
   const invalidateTargetProjections = () => {
     agent.contextGraphMetaProjection.markDirty(contextGraphId);
     agent.invalidateListContextGraphsCache();
   };
 
-  // A remote endpoint can safely replace one subject in a shared graph without
-  // staging a second graph. Prefer that primitive here. Besides avoiding the
-  // whole-projection staging race under concurrent VM materialization, the
-  // ordering is fail closed: new delegation proofs land before the root ACL,
-  // the root subject is the activation boundary, and stale delegations are
-  // removed only after their allowedAgent row is gone.
-  if (typeof agent.store.replaceSubject === 'function') {
-    const [localRevocations, existingDelegationSubjects] = await Promise.all([
-      agent.store.query(`
-        SELECT ?o WHERE {
-          GRAPH <${assertSafeIri(metaGraph)}> {
-            <${assertSafeIri(contextGraphUri)}> <${DKG_ONTOLOGY.DKG_REVOKED_AGENT}> ?o .
-          }
-        }
-      `, { source: 'agent.metaRefresh.readLocalRevocations' }),
-      agent.store.query(`
-        SELECT DISTINCT ?s WHERE {
-          GRAPH <${assertSafeIri(metaGraph)}> {
-            ?s (
-              <${DKG_ONTOLOGY.DKG_DELEGATION_AGENT}> |
-              <${DKG_ONTOLOGY.DKG_DELEGATION_ISSUED_AT}> |
-              <${DKG_ONTOLOGY.DKG_DELEGATION_EXPIRES_AT}> |
-              <${DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_PEER}> |
-              <${DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_KEY}>
-            ) ?delegationValue .
-          }
-          FILTER(STRSTARTS(STR(?s), ${JSON.stringify(delegationPrefix)}))
-        }
-      `, { source: 'agent.metaRefresh.readLocalDelegations' }),
-    ]);
-    if (
-      localRevocations.type !== 'bindings'
-      || existingDelegationSubjects.type !== 'bindings'
-    ) {
-      throw new Error('Curator metadata replacement requires control-plane bindings');
-    }
-
-    const desiredBySubject = new Map<string, Quad[]>();
-    for (const quad of snapshot) {
-      const rows = desiredBySubject.get(quad.subject) ?? [];
-      rows.push(quad);
-      desiredBySubject.set(quad.subject, rows);
-    }
-    const rootRows = desiredBySubject.get(contextGraphUri) ?? [];
-    const localRevocationRows: Quad[] = localRevocations.bindings
-      .filter((row) => typeof row['o'] === 'string')
-      .map((row) => ({
-        subject: contextGraphUri,
-        predicate: DKG_ONTOLOGY.DKG_REVOKED_AGENT,
-        object: row['o']!,
-        graph: metaGraph,
-      }));
-    const rootRowKeys = new Set(rootRows.map((quad) => `${quad.predicate}\u0000${quad.object}`));
-    const rootReplacement = [
-      ...rootRows,
-      ...[...localRevocationRows, ...localMemberRows].filter(
-        (quad) => !rootRowKeys.has(`${quad.predicate}\u0000${quad.object}`),
-      ),
-    ];
-    const desiredDelegations = [...desiredBySubject.entries()]
-      .filter(([subject]) => subject.startsWith(delegationPrefix))
-      .sort(([left], [right]) => left.localeCompare(right));
-    // A snapshot without a member list removes no delegation this node holds.
-    const existingDelegations = new Set(keepsLocalMemberList ? [] : (
-      existingDelegationSubjects.bindings
-        .map((row) => row['s'])
-        .filter((subject): subject is string => (
-          typeof subject === 'string' && subject.startsWith(delegationPrefix)
-        ))
-    ));
-
-    // Each subject below is its own commit, and a delegation for an agent the
-    // current root already allows takes effect as soon as it lands. So the
-    // acceptance is asked before the first of them: a refusal must leave the
-    // projection exactly as it was, and no store API commits them together.
-    if (!(await activationHolds())) return false;
-    invalidateTargetProjections();
-    try {
-      const replaceSubject = async (subject: string, quads: Quad[]): Promise<void> => {
-        const replaced = await tryReplaceSubjectAtomically(
-          agent.store,
-          metaGraph,
-          subject,
-          quads,
-          { source: 'agent.metaRefresh.replaceSubject' },
-        );
-        if (!replaced) {
-          throw new Error('Triple store lost atomic subject-replacement capability');
-        }
-      };
-      for (const [subject, quads] of desiredDelegations) {
-        await replaceSubject(subject, quads);
-        existingDelegations.delete(subject);
-      }
-      if (!(await activationHolds())) return false;
-      await replaceSubject(contextGraphUri, rootReplacement);
-      for (const staleSubject of [...existingDelegations].sort()) {
-        await replaceSubject(staleSubject, []);
-      }
-    } finally {
-      invalidateTargetProjections();
-    }
-    return true;
+  const filtered = filterOversizedSyncQuads(snapshot);
+  if (filtered.dropped.length) {
+    agent.oversizeTombstoneLog.record(filtered.dropped, 'curator-meta-refresh');
+    throw new Error('Refusing partial curator metadata replacement: snapshot contains oversized literals');
   }
-
-  const stagingGraph = `urn:dkg:curator-meta-refresh:${randomUUID()}`;
+  const update = keepsLocalMemberList
+    ? replaceCuratorMetaDefinitionSparql(contextGraphId, metaGraph, snapshot)
+    : replaceCuratorMetaProjectionSparql(contextGraphId, metaGraph, snapshot);
+  // Preparation performs no writes. Revalidate immediately before activation.
+  if (!(await activationHolds())) return false;
+  invalidateTargetProjections();
   try {
-    const staged = await insertWithOversizeGuard(
-      (kept) => agent.store.insert(
-        kept.map((quad) => ({ ...quad, graph: stagingGraph })),
-        { source: 'agent.metaRefresh.stage' },
-      ),
-      snapshot,
-      { recordDrops: (drops, seam) => agent.oversizeTombstoneLog.record(drops, seam) },
-      'curator-meta-refresh',
-    );
-    if (staged.length !== snapshot.length) {
-      throw new Error(
-        `Refusing partial curator metadata replacement: staged ${staged.length}/${snapshot.length} triples`,
-      );
-    }
-    // Staged rows sit in a scratch graph until the update below activates the
-    // whole projection at once, so the acceptance is asked right before it.
-    if (!(await activationHolds())) return false;
-
-    // A decorated store can commit its inner UPDATE and then throw while
-    // appending a changelog marker. Invalidate before and after the attempt so
-    // no authorization read can retain the previous ACL across that window.
-    invalidateTargetProjections();
-    let replaced = false;
-    try {
-      replaced = await tryUpdateWithTouchedGraphs(
-        agent.store,
-        keepsLocalMemberList
-          ? replaceCuratorMetaDefinitionSparql(contextGraphId, metaGraph, stagingGraph)
-          : replaceCuratorMetaProjectionSparql(contextGraphId, metaGraph, stagingGraph),
-        [metaGraph],
-        { source: 'agent.metaRefresh.replace', writtenGraphs: [metaGraph] },
-      );
-    } finally {
-      invalidateTargetProjections();
-    }
-    if (!replaced) {
+    if (!(await tryUpdateWithTouchedGraphs(agent.store, update, [metaGraph],
+      { source: 'agent.metaRefresh.replace', writtenGraphs: [metaGraph] }))) {
       throw new Error('Triple store does not support atomic curator metadata replacement');
     }
     return true;
   } finally {
-    try {
-      await agent.store.dropGraph(stagingGraph, { source: 'agent.metaRefresh.cleanup' });
-    } catch (cleanupError) {
-      agent.log.warn(
-        ctx,
-        `Failed to clean curator metadata staging graph: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`,
-      );
-    }
+    // A decorated store can commit and then throw while appending its changelog.
+    invalidateTargetProjections();
   }
 }
 
@@ -823,7 +646,7 @@ async function executeCuratorMetaRefresh(
         + `its registration conflicts with owned slot ${agent.subscribedContextGraphs?.get(contextGraphId)?.onChainId}`);
       return false;
     }
-    if (!(await atomicallyReplaceCuratorMetaSnapshot(agent, contextGraphId, snapshot, ctx))) {
+    if (!(await atomicallyReplaceCuratorMetaSnapshot(agent, contextGraphId, snapshot))) {
       if (!preservesCuratorRegistrationBinding(agent, contextGraphId, snapshot.quads)) {
         noteCuratorRegistrationRefusal(agent, contextGraphId, curatorPeerId, refresh);
       }

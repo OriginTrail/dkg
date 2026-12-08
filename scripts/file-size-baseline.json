@@ -10,7 +10,7 @@
     "packages/adapter-openclaw/src/dkg-client.ts": 1463,
     "packages/adapter-openclaw/src/setup.ts": 1933,
     "packages/agent/src/context-graph-meta-projection.ts": 922,
-    "packages/agent/src/curator-meta-refresh.ts": 1037,
+    "packages/agent/src/curator-meta-refresh.ts": 851,
     "packages/agent/src/dkg-agent-base.ts": 2250,
     "packages/agent/src/dkg-agent-ccl.ts": 884,
     "packages/agent/src/dkg-agent-cg-name-resolution.ts": 988,
