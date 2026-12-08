@@ -10,6 +10,16 @@ All notable changes to the DKG V10 node are documented here. The format is based
   reconnecting. Before, the job could report the graph synced while the
   node refused every local write to it as an unknown graph, until another
   catch-up ran.
+- Automatic updates no longer stop for good when the update lock file is
+  left empty. A node that could not write its lock, for example on a full
+  disk, left an empty `releases/.update.lock` behind, and every later
+  attempt skipped with "could not acquire lock (EEXIST)" until someone
+  removed the file. The node now removes a lock it could not finish
+  writing, and clears an empty or malformed lock once the file is more than
+  15 minutes old, with one log line. A newer one still blocks updates, since
+  another update may still be writing it. A node that is already stuck this
+  way still needs the empty file removed by hand once, since it cannot take
+  this update on its own.
 
 ## [10.1.4] - 2026-12-09
 
