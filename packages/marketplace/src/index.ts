@@ -9,6 +9,7 @@
  * node's agents may buy and read. Off unless `marketplace.enabled`.
  */
 export * from './config.js';
+export * from './settings.js';
 export * from './plan.js';
 export * from './store.js';
 export * from './buyer.js';
@@ -21,9 +22,12 @@ export * from './wire.js';
 export * from './calls.js';
 export * from './journal.js';
 export * from './connector.js';
+export * from './service-setup.js';
 export * from './offers.js';
 export * from './offers-call.js';
 export * from './offer-job.js';
+export * from './seller-state.js';
+export * from './seller-actions.js';
 export * from './ledger.js';
 export * from './landing.js';
 export * from './seller.js';

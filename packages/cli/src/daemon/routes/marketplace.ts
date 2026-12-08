@@ -69,7 +69,10 @@ import type { RequestContext } from './context.js';
 import { handleMarketplaceAgentRoutes, isMarketplaceAgentRoute } from './marketplace-agent.js';
 import { handleMarketplaceGatewayRoutes } from './marketplace-gateway.js';
 import { isMarketplaceGatewayRoute } from './marketplace-gateway-paths.js';
+import { handleMarketplaceSellerActions } from './marketplace-seller-actions.js';
 import { handleMarketplaceSellerReads } from './marketplace-seller-reads.js';
+import { handleMarketplaceSettings } from './marketplace-settings.js';
+import { handleMarketplaceSellerAdd } from './marketplace-seller-add.js';
 
 const PREFIX = '/api/marketplace';
 
@@ -299,8 +302,14 @@ export async function handleMarketplaceRoutes(ctx: RequestContext): Promise<void
   if (req.method === 'GET' && path === `${PREFIX}/status`) return handleMarketplaceStatus(ctx);
   // The gateway checks its own callers, before anything else.
   if (isMarketplaceGatewayRoute(req.method, path)) return handleMarketplaceGatewayRoutes(ctx);
+  // The seller's actions on an offering: pause, resume, withdraw, publish and check (marketplace-seller-actions.ts).
+  if (await handleMarketplaceSellerActions(ctx)) return;
   // The seller's reads check what each needs themselves: what selling needs and the wallets answer with both off.
   if (await handleMarketplaceSellerReads(ctx)) return;
+  // The settings answer while buying and selling are off, since they turn them on (marketplace-settings.ts).
+  if (await handleMarketplaceSettings(ctx)) return;
+  // Adding a service: a test call to its backend, and the service saved (marketplace-seller-add.ts).
+  if (await handleMarketplaceSellerAdd(ctx)) return;
   const selling = path === `${PREFIX}/seller` || path.startsWith(`${PREFIX}/seller/`);
   const buyer = ctx.marketplace;
   const seller = ctx.marketplaceSeller;
