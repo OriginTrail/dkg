@@ -205,6 +205,11 @@ export interface Account {
   /** The node could not read whether the account can pay for services; a later read may tell. No refusal then. */
   capabilityUnknown?: boolean;
   refusal?: string;
+  /**
+   * Whether the owner's service spending is on, read apart from the refusal: the owner can turn it off under any
+   * refusal, a treasury wired or expiry among them. Absent when the node could not read it.
+   */
+  serviceSpending?: boolean;
   discountBps: number;
   window: {
     index: number;

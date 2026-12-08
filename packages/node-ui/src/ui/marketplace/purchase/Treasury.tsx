@@ -86,6 +86,8 @@ function AccountRow({ a, buyerWallet, onChanged, pick }: {
     else { setDone(r.txHash); onChanged(); }
   };
   const spendingOff = a.refusal === 'ServiceSpendingDisabled';
+  // An account that can pay has its spending on; a view that doesn't say whether it is on reads so only then.
+  const spendingOn = a.serviceSpending ?? a.serviceCapable;
   const usable = a.serviceCapable && !!a.grant?.live;
   const w = a.window;
   // An account scheduled in full pays for services from its base only up to a cap per window: say what the cap leaves.
@@ -124,12 +126,12 @@ function AccountRow({ a, buyerWallet, onChanged, pick }: {
               <DestructiveAction testId={`mkt-remove-buyer-${a.accountId}`} label="treasury.remove" confirm="treasury.remove.yes" consequence="treasury.remove.consequence" vars={{ id: a.accountId }} busy={busy}
                 onConfirm={() => run(marketplaceApi.removeBuyer(a.accountId, a.grant!.buyer))} />
             )}
-            {/* Turn spending on where the refusal is that it is off, and off where the account can pay, which needs it on. Any other refusal, or an
-                unknown standing, doesn't say whether it is on, and turning it on would revert (expired, a treasury wired, a build that doesn't serve an
-                account scheduled in full yet): neither is offered. */}
-            {(spendingOff || a.serviceCapable) && (
-              <button type="button" className="ds-btn" data-testid={`mkt-spending-${a.accountId}`} data-copy={spendingOff ? 'treasury.spending.on' : 'treasury.spending.off'}
-                onClick={() => run(marketplaceApi.serviceSpending(a.accountId, spendingOff))} disabled={busy}>{copy(spendingOff ? 'treasury.spending.on' : 'treasury.spending.off')}</button>
+            {/* Turn spending off wherever it is on: the contracts let the owner do that under any refusal (expired, a treasury wired, a build that
+                doesn't serve an account scheduled in full yet), and the node reads it apart from them. Turn it on only where the refusal is that it is
+                off: under any other refusal turning it on would revert. Where the node could read neither, neither is offered. */}
+            {(spendingOn || spendingOff) && (
+              <button type="button" className="ds-btn" data-testid={`mkt-spending-${a.accountId}`} data-copy={spendingOn ? 'treasury.spending.off' : 'treasury.spending.on'}
+                onClick={() => run(marketplaceApi.serviceSpending(a.accountId, !spendingOn))} disabled={busy}>{copy(spendingOn ? 'treasury.spending.off' : 'treasury.spending.on')}</button>
             )}
           </>
         ) : (
