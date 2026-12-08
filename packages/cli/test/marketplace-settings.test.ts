@@ -33,6 +33,7 @@ import { saveConfigAtomically, saveMarketplaceBlock } from '../src/daemon/market
 import { handleMarketplaceRoutes } from '../src/daemon/routes/marketplace.js';
 import type { RequestContext } from '../src/daemon/routes/context.js';
 import { handleSharedMemoryTtlSettingsRequest } from '../src/daemon/shared-memory-ttl-route.js';
+import { anotherGroup } from './_helpers/file-groups.js';
 import { requestAuthentication } from './_helpers/request-authentication.js';
 
 const SIGNER = new ethers.Wallet(`0x${'22'.repeat(32)}`);
@@ -489,26 +490,6 @@ describe('saving the block', () => {
       expect((await saved()).marketplace).toMatchObject({ fx: { tracUsd } });
     }
   });
-
-  /**
-   * A group a file made in `folder` does not get, which this process may give a file of its own: any, as root, else
-   * one it is in that it is let give. Where it may give none, the group a file made there gets, which is then kept.
-   */
-  async function anotherGroup(folder: string): Promise<number> {
-    const probe = join(folder, 'group-probe');
-    await writeFile(probe, '');
-    try {
-      const made = await stat(probe);
-      if (process.getuid?.() === 0) return made.gid + 1;
-      for (const group of [process.getegid?.(), ...(process.getgroups?.() ?? [])]) {
-        if (group === undefined || group === made.gid) continue;
-        if (await chown(probe, made.uid, group).then(() => true, () => false)) return group;
-      }
-      return made.gid;
-    } finally {
-      await rm(probe, { force: true });
-    }
-  }
 
   it('keeps the owner and group of the config file it replaces, or makes config.json from, with its permissions', async () => {
     const json = join(home, 'config.json');

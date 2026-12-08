@@ -11,7 +11,7 @@
  * through a file beside it that replaces it once written, with the old file's owner, group and permissions, so a save
  * that fails, partway or not, leaves it as it was. What the saved block changes is answered beside what runs.
  */
-import { chmod, chown, mkdir, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises';
 import { basename } from 'node:path';
 import {
   pendingLandingOf,
@@ -22,7 +22,7 @@ import {
 } from '@origintrail-official/dkg-marketplace';
 import { DkgHomeFiles, type DkgConfig } from '../config.js';
 import { configFileSources, parseConfigText } from '../config-file-source.js';
-import { inConfigSaveTurn } from '../config-saves.js';
+import { accessOfFirst, inConfigSaveTurn, withAccess } from '../config-saves.js';
 import { writeFileAtomicWith } from './atomic-write.js';
 
 /** config => the block the node started with, kept at the first save of its block. */
@@ -35,13 +35,6 @@ export interface ConfigFileIo {
   unlink(path: string): Promise<unknown>;
   /** Gives a file an owner and a group: the node's own `chown` unless a test gives another. */
   chown?(path: string, uid: number, gid: number): Promise<unknown>;
-}
-
-/** A file's owner, group and permissions. */
-interface FileAccess {
-  uid: number;
-  gid: number;
-  mode: number;
 }
 
 /**
@@ -63,36 +56,13 @@ export async function saveConfigAtomically(config: DkgConfig, io: ConfigFileIo =
   const written = async (part: string, data: string) => {
     try {
       await io.writeFile(part, data, { mode: 0o600 });
-      if (access !== undefined) await withAccess(part, access, io.chown ?? chown);
+      if (access !== undefined) await withAccess(part, access, io.chown);
     } catch (err) {
       await io.unlink(part).catch(() => undefined);
       throw err;
     }
   };
   await writeFileAtomicWith({ writeFile: written, rename: io.rename, unlink: io.unlink }, path, `${JSON.stringify(config, null, 2)}\n`);
-}
-
-/** The owner, group and permissions of the first of `paths` that is there: none when none is. */
-async function accessOfFirst(paths: readonly string[]): Promise<FileAccess | undefined> {
-  for (const path of paths) {
-    const held = await stat(path).then((file) => ({ uid: file.uid, gid: file.gid, mode: file.mode & 0o777 }), () => undefined);
-    if (held !== undefined) return held;
-  }
-  return undefined;
-}
-
-/**
- * Give `part`, a file its owner alone reads, the owner and group `access` names, then its permissions, so that no
- * other group is ever given them. A process gives a file only a group it is in, unless it runs as root: when `part`
- * may not have that owner and group, it stays its owner's alone.
- */
-async function withAccess(part: string, access: FileAccess, giveOwner: NonNullable<ConfigFileIo['chown']>): Promise<void> {
-  try {
-    await giveOwner(part, access.uid, access.gid);
-  } catch {
-    return;
-  }
-  await chmod(part, access.mode);
 }
 
 /** The block the running node applies: the one it started with, before this daemon's first save of it. */

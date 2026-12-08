@@ -10,9 +10,9 @@
  * keeps the sellers pinned when it was saved (`pinnedBefore`): calls before
  * its first epoch are routed by them, so it changes no routing before then
  * (`pinnedAt`). It keeps, too, the first epoch of the plan saved for later that
- * put those pins in force, if one did (`pinnedSince`), so the router knows,
- * after another change too, which pins a plan saved for later put in force
- * (`pinnedSinceAt`).
+ * put those pins in force, if one did (`pinnedSince`, `pinnedSinceAt`). The
+ * router reads only the sellers: a change of them moves the calls, whichever
+ * plan made it.
  *
  * In its wire form, as `GET` and `PUT /api/marketplace/plan` carry it, amounts
  * are decimal strings of TRAC wei and the class is `inference` or `query`.
