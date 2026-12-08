@@ -175,7 +175,7 @@ export async function accountView(buyer: Buyer, accountId: bigint) {
   }
   const expired = window.expired ? 'AccountExpired' : undefined;
   // An expired account is refused whatever else the node could read.
-  const refusal = standing ? (standing.refusal?.code ?? expired) : expired;
+  const refusal = expired ?? standing?.refusal?.code;
   const unknown = standing === undefined && refusal === undefined;
   const grant = buyerWallets.find((g) => sameAddress(g.buyer, buyer.buyerWallet));
   return {

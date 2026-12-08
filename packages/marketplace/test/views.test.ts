@@ -204,6 +204,17 @@ describe('accounts and funding', () => {
     expect(expired).not.toHaveProperty('capabilityUnknown');
   });
 
+  it('shows an expired account as expired, whether its service spending is off or on', async () => {
+    const { accountId } = await mock.createPublishingConvictionAccount(120_000n * TRAC);
+    vi.spyOn(chain, 'currentWindowAllowance').mockResolvedValue({ ...(await chain.currentWindowAllowance(accountId)), expired: true });
+    for (const on of [false, true]) {
+      if (on) await chain.setServiceSpending(accountId, true);
+      const view = await accountView(buyer, accountId);
+      expect(view, `spending ${on ? 'on' : 'off'}`).toMatchObject({ serviceCapable: false, refusal: 'AccountExpired' });
+      expect(view).not.toHaveProperty('capabilityUnknown');
+    }
+  });
+
   it('lists the accounts the node owns and those that granted the buyer wallet, and the wallet balances', async () => {
     const first = await mock.createPublishingConvictionAccount(120_000n * TRAC);
     const second = await mock.createPublishingConvictionAccount(1_000n * TRAC);

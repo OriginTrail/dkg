@@ -90,6 +90,9 @@ describe('marketplace Treasury', () => {
     expect(row(c, '12').querySelector('[data-copy="treasury.capable"]')).not.toBeNull();
     expect(row(c, '13').querySelector('[data-copy="treasury.unknown"]')?.textContent).toBe("Can't tell right now whether it can pay for services");
     expect(row(c, '13').querySelector('[data-copy="err.generic"]')).toBeNull();
+    // Spending may be on or off: the node offers neither way until it can tell.
+    expect(byTestId(c, 'mkt-spending-13')).toBeNull();
+    expect(byTestId(c, 'mkt-spending-12')).not.toBeNull();
     expect(c.textContent).not.toContain(MISSING_COPY);
   });
 
@@ -200,11 +203,13 @@ describe('marketplace Treasury', () => {
     expect(row(c, '7').textContent).toContain('Sent · tx 0xd2d2…d2d2');
   });
 
-  it('turns service spending on where it is off, and off where it is on', async () => {
+  it('turns service spending on where it is off, and off where it is on, and offers neither for an expired account', async () => {
     const sent = recordNode();
-    const c = await render(React.createElement(Treasury, { funding: fundingWith([owned, ownedSpendingOff]), onChanged: () => undefined }));
+    const expired: Account = { ...owned, accountId: '14', serviceCapable: false, refusal: 'AccountExpired', window: { ...owned.window, expired: true } };
+    const c = await render(React.createElement(Treasury, { funding: fundingWith([owned, ownedSpendingOff, expired]), onChanged: () => undefined }));
     expect(byTestId(c, 'mkt-spending-5')?.textContent).toBe('Turn service spending on');
     expect(byTestId(c, 'mkt-spending-7')?.textContent).toBe('Turn service spending off');
+    expect(byTestId(c, 'mkt-spending-14')).toBeNull();
     await click(byTestId(c, 'mkt-spending-5'));
     await click(byTestId(c, 'mkt-spending-7'));
     expect(writes(sent)).toEqual([
