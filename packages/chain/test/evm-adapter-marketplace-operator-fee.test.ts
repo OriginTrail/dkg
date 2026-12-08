@@ -46,6 +46,29 @@ describe("a node's operator fee for an epoch, on Hardhat", () => {
     expect(await node.getOperatorFee(9_999n, epoch)).toEqual({ fee: 0n, max: 10_000n });
   });
 
+  it("keeps a change that starts at the next epoch's first second out of the epoch", async () => {
+    const profile = await contract('Profile', HARDHAT_KEYS.EXTRA2);
+    await (await profile.createProfile(new Wallet(HARDHAT_KEYS.EXTRA3).address, [], 'operator-fee-node', ethers.hexlify(ethers.randomBytes(32)), 2_500)).wait();
+    const node = createEVMAdapter(HARDHAT_KEYS.EXTRA2);
+    const [id, { epoch }] = await Promise.all([node.getIdentityId(), node.getEpochTimes()]);
+    // A change to 30% from the next epoch's first second, as `Profile.updateOperatorFee` schedules one, written as the
+    // Hub owner. While it is the last change, the chain's lookup still answers 25% at that second.
+    const chronos = await contract('Chronos');
+    const [next, after]: bigint[] = await Promise.all([chronos.timestampForEpoch(epoch + 1), chronos.timestampForEpoch(epoch + 2)]);
+    const profiles = await contract('ProfileStorage', HARDHAT_KEYS.DEPLOYER);
+    await (await profiles.addOperatorFee(id, 3_000, next)).wait();
+    expect(await profiles.getOperatorFeePercentageByTimestampReverse(id, next)).toBe(2_500n);
+    // Once a later change to 35% follows, it answers 30% there, and 25% only up to the epoch's last second.
+    await (await profiles.addOperatorFee(id, 3_500, after)).wait();
+    expect(await profiles.getOperatorFeePercentageByTimestampReverse(id, next - 1n)).toBe(2_500n);
+    expect(await profiles.getOperatorFeePercentageByTimestampReverse(id, next)).toBe(3_000n);
+
+    // Each epoch takes the fee in force at its own last second.
+    expect(await node.getOperatorFee(id, epoch)).toEqual({ fee: 2_500n, max: 10_000n });
+    expect(await node.getOperatorFee(id, epoch + 1)).toEqual({ fee: 3_000n, max: 10_000n });
+    expect(await node.getOperatorFee(id, epoch + 2)).toEqual({ fee: 3_500n, max: 10_000n });
+  });
+
   it('reads the largest fee the chain allows as it stands, zero included', async () => {
     const profile = await contract('Profile', HARDHAT_KEYS.EXTRA2);
     await (await profile.createProfile(new Wallet(HARDHAT_KEYS.EXTRA3).address, [], 'operator-fee-node', ethers.hexlify(ethers.randomBytes(32)), 2_500)).wait();
