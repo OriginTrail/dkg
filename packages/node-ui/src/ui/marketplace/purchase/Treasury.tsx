@@ -124,8 +124,10 @@ function AccountRow({ a, buyerWallet, onChanged, pick }: {
               <DestructiveAction testId={`mkt-remove-buyer-${a.accountId}`} label="treasury.remove" confirm="treasury.remove.yes" consequence="treasury.remove.consequence" vars={{ id: a.accountId }} busy={busy}
                 onConfirm={() => run(marketplaceApi.removeBuyer(a.accountId, a.grant!.buyer))} />
             )}
-            {/* Whether spending is off comes from the refusal. An expired account's refusal and an unknown standing don't say, so neither gets the toggle: an expired account pays for nothing. */}
-            {!w.expired && !a.capabilityUnknown && (
+            {/* Turn spending on where the refusal is that it is off, and off where the account can pay, which needs it on. Any other refusal, or an
+                unknown standing, doesn't say whether it is on, and turning it on would revert (expired, a treasury wired, a build that doesn't serve an
+                account scheduled in full yet): neither is offered. */}
+            {(spendingOff || a.serviceCapable) && (
               <button type="button" className="ds-btn" data-testid={`mkt-spending-${a.accountId}`} data-copy={spendingOff ? 'treasury.spending.on' : 'treasury.spending.off'}
                 onClick={() => run(marketplaceApi.serviceSpending(a.accountId, spendingOff))} disabled={busy}>{copy(spendingOff ? 'treasury.spending.on' : 'treasury.spending.off')}</button>
             )}
