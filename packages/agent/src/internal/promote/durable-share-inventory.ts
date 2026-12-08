@@ -74,7 +74,7 @@ export async function finishDurableShare(
   agent: DKGAgent, params: AfterDurableSwmPromotionParamsV1,
   stamp: () => Promise<void>, schedule: (observation: ObserveRfc64DurableSwmPromotionParamsV1) => void,
 ): Promise<void> {
-  let durableOwner = false;
+  let durableOwner = !params.recoveryBinding && params.swmObservationOwner === 'durable';
   try {
     await runPromoteCommittedFinalization(stamp);
     if (params.recoveryBinding && !params.recoveryBinding.inventoryRequired) {
@@ -84,6 +84,8 @@ export async function finishDurableShare(
       });
     }
   } finally {
+    // Wake the retained ordinary owner promptly after commit, even if pointer stamping failed.
+    if (durableOwner && !params.recoveryBinding) agent.requestRfc64OwedShareInventoryDrainV1();
     const shareOperationId = params.recoveryBinding ? params.recoveryBinding.intent.operationId : params.shareOperationId;
     // Preserve best-effort recovery when stamping/recording failed or persistence is unavailable.
     if (!durableOwner && shareOperationId !== null && !params.recoveryBinding?.inventoryRequired) schedule({ ...params, shareOperationId });

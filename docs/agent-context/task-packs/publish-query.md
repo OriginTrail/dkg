@@ -22,7 +22,8 @@ doc_type: playbook
 2. Write source-backed RDF. Inspect the returned quads before progressing.
 3. Seal the draft. This is an author attestation, not an on-chain transaction.
 4. Share when the task authorizes peer visibility. A full share can seal automatically; use the installed contract and keep a single explicit lifecycle in the task.
-5. Inspect completion and any nested errors. A `207` or retryable failure does not permit silently moving on to publication. Resume the existing named operation under its recovery contract.
+5. On a persistent node, ordinary catalog-enabled shares retain unfinished inventory observation across restart; preserve the node data directory and inspect retained recovery warnings rather than creating a replacement asset. See [catalog recovery](../../use-dkg/knowledge-asset-lifecycle.md#ordinary-share-observation-recovery).
+6. Inspect completion and any nested errors. A `207` or retryable failure does not permit silently moving on to publication. Resume the existing named operation under its recovery contract.
 
 The [quickstart](../../getting-started/quickstart.md) gives exact CLI commands and a five-triple fixture. The [HTTP example](../../build/http-application.md) shows request bodies and result handling.
 

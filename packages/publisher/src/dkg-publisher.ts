@@ -1,3 +1,4 @@
+import type { PreparedSwmObservation } from './ordinary-swm-observation.js';
 import { assertPromoteSeal } from './assertion-promote-seal.js';
 import { certifyPromoteNoEffectRejection } from './promote-no-effect-rejection.js';
 import { createPromoteOwnershipReader, type PromoteOwnershipReader } from './async-promote-ownership.js';
@@ -455,6 +456,8 @@ export interface DKGPublisherConfig {
   /** Allocate packed mint IDs and reconcile the author floor on first use.
    * Optional for mocks; real EVM publishing requires a reserved ID. */
   kaAllocator?: KaIdAllocator;
+  /** Trusted node-owned handoff, before an ordinary share can become externally visible. */
+  retainPreparedSwmObservation?: (identity: PreparedSwmObservation) => Promise<'durable' | void>;
   /**
    * Synchronous root-only resolver for metadata that must share the SWM graph's
    * atomic commit. It runs after validation and durable operation-intent
@@ -985,6 +988,7 @@ export class DKGPublisher implements Publisher {
   private readonly publishedSnapshotRetirement: PublishedSnapshotRetirement;
   /** OT-RFC-43 Option 1 — deterministic KA-id allocator (optional; see DKGPublisherConfig). */
   private readonly kaAllocator?: KaIdAllocator;
+  private readonly retainPreparedSwmObservation?: DKGPublisherConfig['retainPreparedSwmObservation'];
   private readonly resolveDurableRootPromotionAtomicCompanion?: DurableRootPromotionAtomicCompanionResolver;
   private readonly resolveDurableRootMaterializationAtomicCompanion?:
     DurableRootAtomicCompanionResolver;
@@ -999,6 +1003,7 @@ export class DKGPublisher implements Publisher {
     this.promoteOwnershipReader = config.promoteOwnershipReader ?? createPromoteOwnershipReader(config.store);
     this.chain = config.chain;
     this.kaAllocator = config.kaAllocator;
+    this.retainPreparedSwmObservation = config.retainPreparedSwmObservation;
     this.resolveDurableRootPromotionAtomicCompanion =
       config.resolveDurableRootPromotionAtomicCompanion;
     this.resolveDurableRootMaterializationAtomicCompanion =
@@ -8661,6 +8666,11 @@ export class DKGPublisher implements Publisher {
       }
     }
 
+    // The callback is configured by the owning node, never accepted from a share
+    // request. Bound jobs already own recovery; local captures owe no signed catalog row.
+    const swmObservationOwner = !opts?.recoveryBinding && !opts?.localOnly && shareEvidence
+      ? await this.retainPreparedSwmObservation?.(shareEvidence) : undefined;
+
     // Resolve and snapshot the optional root companion before an external
     // confirmer can observe this operation. Its rows are not written yet: the
     // exact SWM graph and companion subject share one atomic commit below, so a
@@ -8802,6 +8812,7 @@ export class DKGPublisher implements Publisher {
       gossipMessage: gossipPayload?.message,
       promotedAllRoots: true,
       shareOperationId: operationId,
+      ...(swmObservationOwner === 'durable' ? { swmObservationOwner } : {}),
       ...(shareEvidence ? { shareEvidence } : {}),
     };
   }
