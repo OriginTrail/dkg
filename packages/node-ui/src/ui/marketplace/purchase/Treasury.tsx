@@ -124,8 +124,11 @@ function AccountRow({ a, buyerWallet, onChanged, pick }: {
               <DestructiveAction testId={`mkt-remove-buyer-${a.accountId}`} label="treasury.remove" confirm="treasury.remove.yes" consequence="treasury.remove.consequence" vars={{ id: a.accountId }} busy={busy}
                 onConfirm={() => run(marketplaceApi.removeBuyer(a.accountId, a.grant!.buyer))} />
             )}
-            <button type="button" className="ds-btn" data-testid={`mkt-spending-${a.accountId}`} data-copy={spendingOff ? 'treasury.spending.on' : 'treasury.spending.off'}
-              onClick={() => run(marketplaceApi.serviceSpending(a.accountId, spendingOff))} disabled={busy}>{copy(spendingOff ? 'treasury.spending.on' : 'treasury.spending.off')}</button>
+            {/* Whether spending is off comes from the refusal. An expired account's refusal and an unknown standing don't say, so neither gets the toggle: an expired account pays for nothing. */}
+            {!w.expired && !a.capabilityUnknown && (
+              <button type="button" className="ds-btn" data-testid={`mkt-spending-${a.accountId}`} data-copy={spendingOff ? 'treasury.spending.on' : 'treasury.spending.off'}
+                onClick={() => run(marketplaceApi.serviceSpending(a.accountId, spendingOff))} disabled={busy}>{copy(spendingOff ? 'treasury.spending.on' : 'treasury.spending.off')}</button>
+            )}
           </>
         ) : (
           !a.grant?.live && <button type="button" className="ds-btn" data-testid={`mkt-consent-${a.accountId}`} data-copy="treasury.consent" onClick={() => setAction({ kind: 'consent', accountId: a.accountId })}>{copy('treasury.consent')}</button>

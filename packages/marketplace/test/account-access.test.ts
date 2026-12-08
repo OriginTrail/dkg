@@ -269,6 +269,10 @@ describe("a wallet's accounts", () => {
     vi.spyOn(chain, 'currentWindowAllowance').mockResolvedValue({ ...(await chain.currentWindowAllowance(accountId)), expired: true });
     const { accounts } = await walletAccountsView(buyer, SIGNER.address);
     expect(accounts.map((a) => [a.accountId, a.serviceCapable, a.refusal])).toEqual([[String(accountId), false, 'AccountExpired']]);
+    // Expired whatever its spending: not an account to turn spending on for, which the contract would refuse.
+    await chain.setServiceSpending(accountId, false);
+    const off = await walletAccountsView(buyer, SIGNER.address);
+    expect(off.accounts.map((a) => [a.accountId, a.serviceCapable, a.refusal, a.serviceSpending])).toEqual([[String(accountId), false, 'AccountExpired', false]]);
   });
 
   it("refuses an account scheduled in full under older builds, and says so when it can't read a version", async () => {
