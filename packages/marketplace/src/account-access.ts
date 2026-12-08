@@ -87,7 +87,7 @@ export interface WalletGrantPrepared {
   chainId: number;
   consent: Consent;
   transactions: WalletTx[];
-  /** The first epoch a plan can pay from the account, once the grant lands. */
+  /** The first epoch a plan can pay from the account, once the grant lands: the next one, whose start the grant outlasts. */
   fromEpoch: number;
 }
 
@@ -158,7 +158,9 @@ export async function walletAccountsView(buyer: Buyer, owner: string): Promise<W
  * What the owner's browser wallet sends to add this node's buyer wallet to `accountId`: service spending turned on
  * first when it is off, then the grant, with this node's consent signed at the account's grant nonce now and kept.
  * Sends nothing. Refused for an account `owner` does not hold, one that cannot pay for services whatever its owner
- * turns on (one past its own expiry among them), and an expiry already past, before anything is signed or kept.
+ * turns on (one past its own expiry among them), and an expiry at or before the next epoch's start, before anything is
+ * signed or kept: a plan pays from that epoch on (`fromEpoch`), and the contracts refuse to fund it under a grant that
+ * ends by its start (`GrantEndsBeforeSubscription`).
  */
 export async function prepareWalletGrant(buyer: Buyer, accountId: bigint, request: WalletGrantRequest): Promise<WalletGrantPrepared> {
   const chain = buyer.chain;
@@ -173,7 +175,8 @@ export async function prepareWalletGrant(buyer: Buyer, accountId: bigint, reques
   if (refusal && refusal.code !== 'ServiceSpendingDisabled') throw new MarketplaceRefusal(refusal.code, refusal.args);
   // Nor an account past its expiry: turning its spending on reverts so, and a grant on it would fund nothing.
   if (window.expired) throw new MarketplaceRefusal('AccountExpired', [String(accountId), String(info.expiresAtEpoch)]);
-  if (request.expiresAt <= times.now) throw new MarketplaceRefusal('InvalidBuyerTerms', ['expiresAt']);
+  // Nor an expiry the next epoch does not start before: no plan could pay from the account under the grant.
+  if (request.expiresAt <= times.endsAt) throw new MarketplaceRefusal('InvalidBuyerTerms', ['expiresAt']);
   const consent = await buyerConsent(buyer, accountId, { maxCostPerEpoch: request.maxCostPerEpoch, expiresAt: request.expiresAt });
   const tx = (purpose: WalletTx['purpose'], data: string): WalletTx => ({ purpose, to: contracts.serviceSubscriptions, data, value: '0' });
   const terms = [accountId, consent.terms.buyer, request.maxCostPerEpoch, request.expiresAt, BigInt(consent.terms.nonce)];

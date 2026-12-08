@@ -9,7 +9,7 @@
  * the accounts a wallet owns, as the node reads them on chain; and what an
  * owner's wallet sends to add the buyer wallet, which encodes as the contract
  * takes it, with the refusals before anything is signed, an account past its
- * expiry among them.
+ * expiry and a grant that ends by the next epoch's start among them.
  */
 import { readFileSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -44,6 +44,8 @@ let buyer: Buyer;
 
 const refusal = (promise: Promise<unknown>) => promise.then(() => null, (err: unknown) => refusalOf(err));
 const limitsIn = async (days: number, trac: bigint) => ({ maxCostPerEpoch: trac * TRAC, expiresAt: (await chain.getEpochTimes()).now + days * DAY });
+/** Limits a grant for a plan takes: its expiry a day past the running epoch's end, the start of the first epoch a plan pays. */
+const planLimits = async (trac: bigint) => ({ maxCostPerEpoch: trac * TRAC, expiresAt: (await chain.getEpochTimes()).endsAt + DAY });
 
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), 'marketplace-account-access-'));
@@ -273,7 +275,7 @@ describe("a wallet's accounts", () => {
 describe('a grant from the owner\'s wallet', () => {
   it('is prepared with spending turned on first when it is off, and the consent kept; nothing is sent', async () => {
     const { accountId } = await mock.createPublishingConvictionAccount(120_000n * TRAC);
-    const limits = await limitsIn(30, 70n);
+    const limits = await planLimits(70n);
     const sends = [vi.spyOn(chain, 'setServiceSpending'), vi.spyOn(chain, 'addBuyer')];
     const prepared = await prepareWalletGrant(buyer, accountId, { owner: SIGNER.address.toLowerCase(), ...limits });
     const { chainId, serviceSubscriptions } = await chain.getMarketplaceContracts();
@@ -300,14 +302,14 @@ describe('a grant from the owner\'s wallet', () => {
   it("carries the buyer wallet's signature to an owner that is another wallet", async () => {
     const { accountId } = await mock.createPublishingConvictionAccount(120_000n * TRAC);
     vi.spyOn(chain, 'getPublishingConvictionAccountInfo').mockResolvedValue({ ...(await chain.getPublishingConvictionAccountInfo(accountId))!, owner: OUTSIDER.address });
-    const prepared = await prepareWalletGrant(buyer, accountId, { owner: OUTSIDER.address, ...(await limitsIn(30, 5n)) });
+    const prepared = await prepareWalletGrant(buyer, accountId, { owner: OUTSIDER.address, ...(await planLimits(5n)) });
     const [, , buyerSignature] = OWNER_WRITES.decodeFunctionData('addBuyer', prepared.transactions.at(-1)!.data);
     expect(buyerSignature).toBe(prepared.consent.buyerSignature);
   });
 
   it('is refused for an account the wallet does not own, one that does not exist or cannot pay, and an expiry past', async () => {
     const { accountId } = await mock.createPublishingConvictionAccount(120_000n * TRAC);
-    const limits = await limitsIn(30, 5n);
+    const limits = await planLimits(5n);
     const sign = vi.spyOn(chain, 'signBuyerGrant');
     expect(await refusal(prepareWalletGrant(buyer, accountId, { owner: OUTSIDER.address, ...limits }))).toEqual({ code: 'NotAccountOwner', args: [String(accountId), SIGNER.address] });
     expect((await refusal(prepareWalletGrant(buyer, accountId + 9n, { owner: SIGNER.address, ...limits })))?.code).toBe('ERC721NonexistentToken');
@@ -321,7 +323,7 @@ describe('a grant from the owner\'s wallet', () => {
 
   it('is refused for an account past its expiry, its spending off or on, before anything is signed or kept', async () => {
     const { accountId } = await mock.createPublishingConvictionAccount(120_000n * TRAC);
-    const limits = await limitsIn(30, 5n);
+    const limits = await planLimits(5n);
     const { expiresAtEpoch } = (await chain.getPublishingConvictionAccountInfo(accountId))!;
     vi.spyOn(chain, 'currentWindowAllowance').mockResolvedValue({ ...(await chain.currentWindowAllowance(accountId)), expired: true });
     const sign = vi.spyOn(chain, 'signBuyerGrant');
@@ -333,5 +335,20 @@ describe('a grant from the owner\'s wallet', () => {
     expect(await refusal(prepareWalletGrant(buyer, accountId, { owner: SIGNER.address, ...limits }))).toEqual(expired);
     expect(sign).not.toHaveBeenCalled();
     expect(await consentsView(chain, dir)).toEqual([]);
+  });
+
+  it("is refused for an expiry at or before the next epoch's start, the first a plan pays, before anything is signed or kept", async () => {
+    const { accountId } = await mock.createPublishingConvictionAccount(120_000n * TRAC);
+    const { epoch, now, endsAt } = await chain.getEpochTimes();
+    const sign = vi.spyOn(chain, 'signBuyerGrant');
+    const request = { owner: SIGNER.address, maxCostPerEpoch: 5n * TRAC };
+    // Live now, ended when the next epoch starts: funding that epoch under it reverts GrantEndsBeforeSubscription.
+    for (const expiresAt of [now + DAY, endsAt]) {
+      expect(await refusal(prepareWalletGrant(buyer, accountId, { ...request, expiresAt }))).toEqual({ code: 'InvalidBuyerTerms', args: ['expiresAt'] });
+    }
+    expect(sign).not.toHaveBeenCalled();
+    expect(await consentsView(chain, dir)).toEqual([]);
+    // A second past that start: the next epoch can be paid.
+    expect((await prepareWalletGrant(buyer, accountId, { ...request, expiresAt: endsAt + 1 })).fromEpoch).toBe(epoch + 1);
   });
 });

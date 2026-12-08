@@ -84,8 +84,8 @@ describe('GET /api/marketplace/accounts/of/:owner', () => {
 
 describe('POST /api/marketplace/accounts/:accountId/wallet-grant', () => {
   it("prepares what the owner's wallet sends, for the node admin only", async () => {
-    const { now } = await chain.getEpochTimes();
-    const request = { owner: SIGNER.address, maxCostPerEpoch: String(7n * TRAC), expiresAt: now + 30 * DAY };
+    const { endsAt } = await chain.getEpochTimes();
+    const request = { owner: SIGNER.address, maxCostPerEpoch: String(7n * TRAC), expiresAt: endsAt + DAY };
     expect(await api('POST', `/api/marketplace/accounts/${accountId}/wallet-grant`, request, agent)).toMatchObject({ status: 403, body: { code: 'NodeAdminRequired' } });
     const prepared = await api('POST', `/api/marketplace/accounts/${accountId}/wallet-grant`, request);
     expect(prepared).toMatchObject({ status: 200, body: { accountId: String(accountId), owner: SIGNER.address, chainId: 31337 } });
@@ -94,8 +94,8 @@ describe('POST /api/marketplace/accounts/:accountId/wallet-grant', () => {
   });
 
   it('refuses a request it cannot read, and an owner that does not hold the account', async () => {
-    const { now } = await chain.getEpochTimes();
-    const good = { owner: SIGNER.address, maxCostPerEpoch: String(TRAC), expiresAt: now + 30 * DAY };
+    const { now, endsAt } = await chain.getEpochTimes();
+    const good = { owner: SIGNER.address, maxCostPerEpoch: String(TRAC), expiresAt: endsAt + DAY };
     const post = (id: string, body: unknown) => api('POST', `/api/marketplace/accounts/${id}/wallet-grant`, body);
     expect(await post('x1', good)).toMatchObject({ status: 400, body: { error: 'the account id must be a positive integer' } });
     expect(await post(String(accountId), { ...good, expiresAt: 'soon' })).toMatchObject({ status: 400, body: { error: 'expiresAt must be a time in chain seconds' } });
@@ -103,6 +103,8 @@ describe('POST /api/marketplace/accounts/:accountId/wallet-grant', () => {
     expect(await post(String(accountId), { ...good, owner: 'me' })).toMatchObject({ status: 400, body: { error: 'owner must be an EVM address' } });
     expect(await post(String(accountId), { ...good, owner: OTHER })).toMatchObject({ status: 403, body: { code: 'NotAccountOwner', args: [String(accountId), SIGNER.address] } });
     expect(await post(String(accountId), { ...good, expiresAt: now - 1 })).toMatchObject({ status: 400, body: { code: 'InvalidBuyerTerms', args: ['expiresAt'] } });
+    // Ended by the next epoch's start, when a plan first pays from the account.
+    expect(await post(String(accountId), { ...good, expiresAt: endsAt })).toMatchObject({ status: 400, body: { code: 'InvalidBuyerTerms', args: ['expiresAt'] } });
   });
 });
 

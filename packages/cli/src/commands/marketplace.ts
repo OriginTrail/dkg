@@ -88,7 +88,7 @@ export function registerMarketplaceCommand(program: Command): void {
     .description("What the owner's wallet sends to add the buyer wallet to its account, with the buyer wallet's consent; sends nothing")
     .requiredOption('--owner <address>', "the account owner's wallet")
     .requiredOption('--max-cost <trac>', 'the most one subscription may cost, in TRAC')
-    .requiredOption('--expires-at <seconds>', 'when the grant ends, in chain seconds')
+    .requiredOption('--expires-at <seconds>', 'when the grant ends, in chain seconds; after the running epoch ends')
     .action((accountId: string, opts: { owner: string; maxCost: string; expiresAt: string }) =>
       call('POST', `/accounts/${id(accountId)}/wallet-grant`, () => ({ owner: opts.owner, ...limits(opts) })));
 
