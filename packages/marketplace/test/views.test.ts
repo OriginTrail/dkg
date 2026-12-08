@@ -204,6 +204,25 @@ describe('accounts and funding', () => {
     expect(expired).not.toHaveProperty('capabilityUnknown');
   });
 
+  it('refuses an account scheduled in full whose spending is off as such, at a cap of 0 or above, once both builds serve it', async () => {
+    const { accountId } = await mock.createPublishingConvictionAccount(120_000n * TRAC);
+    const info = (await chain.getPublishingConvictionAccountInfo(accountId))!;
+    const { now } = await chain.getEpochTimes();
+    vi.spyOn(chain, 'getPublishingConvictionAccountInfo').mockResolvedValue({ ...info, lastSettledWindow: 12, expiresAtTimestamp: now + DAY });
+    const allowance = vi.spyOn(chain, 'currentWindowAllowance');
+    // The base the cap leaves this window: none at a cap of 0, as right after the deploy, then 100 TRAC.
+    for (const base of [0n, 100n * TRAC]) {
+      allowance.mockResolvedValue({ window: 3, baseRemaining: base, topUpBuffer: 0n, expired: false });
+      const view = await accountView(buyer, accountId);
+      expect(view, String(base)).toMatchObject({ serviceCapable: false, refusal: 'ServiceSpendingDisabled', window: { baseRemaining: String(base), baseCapped: true } });
+    }
+    // Under an older ServiceSubscriptions the account is refused as scheduled: turning spending on would revert.
+    vi.spyOn(chain, 'getServiceSubscriptionsVersion').mockResolvedValue('1.2.0');
+    const older = await accountView(buyer, accountId);
+    expect(older).toMatchObject({ serviceCapable: false, refusal: 'EmissionAlreadyScheduled' });
+    expect(older.window).not.toHaveProperty('baseCapped');
+  });
+
   it('shows an expired account as expired, whether its service spending is off or on', async () => {
     const { accountId } = await mock.createPublishingConvictionAccount(120_000n * TRAC);
     vi.spyOn(chain, 'currentWindowAllowance').mockResolvedValue({ ...(await chain.currentWindowAllowance(accountId)), expired: true });

@@ -203,13 +203,19 @@ describe('marketplace Treasury', () => {
     expect(row(c, '7').textContent).toContain('Sent · tx 0xd2d2…d2d2');
   });
 
-  it('turns service spending on where it is off, and off where it is on, and offers neither for an expired account', async () => {
+  it('turns service spending on where it is off and off where it is on, and offers neither where turning it on would revert', async () => {
     const sent = recordNode();
     const expired: Account = { ...owned, accountId: '14', serviceCapable: false, refusal: 'AccountExpired', window: { ...owned.window, expired: true } };
-    const c = await render(React.createElement(Treasury, { funding: fundingWith([owned, ownedSpendingOff, expired]), onChanged: () => undefined }));
+    // An account scheduled in full with its spending off, once the builds serve it: at a cap of 0 its base has nothing left this window.
+    const scheduledOff: Account = { ...owned, accountId: '15', serviceCapable: false, refusal: 'ServiceSpendingDisabled', window: { ...owned.window, baseRemaining: '0', baseRemainingTrac: '0.0', baseCapped: true } };
+    // The same account under builds that don't serve it yet, and an account while a treasury is wired: the refusal doesn't say whether spending is on.
+    const olderBuilds: Account = { ...owned, accountId: '16', serviceCapable: false, refusal: 'EmissionAlreadyScheduled' };
+    const treasuryWired: Account = { ...owned, accountId: '17', serviceCapable: false, refusal: 'ServiceFundingPausedTreasuryWired' };
+    const c = await render(React.createElement(Treasury, { funding: fundingWith([owned, ownedSpendingOff, expired, scheduledOff, olderBuilds, treasuryWired]), onChanged: () => undefined }));
     expect(byTestId(c, 'mkt-spending-5')?.textContent).toBe('Turn service spending on');
     expect(byTestId(c, 'mkt-spending-7')?.textContent).toBe('Turn service spending off');
-    expect(byTestId(c, 'mkt-spending-14')).toBeNull();
+    expect(byTestId(c, 'mkt-spending-15')?.textContent).toBe('Turn service spending on');
+    for (const id of ['14', '16', '17']) expect(byTestId(c, `mkt-spending-${id}`), id).toBeNull();
     await click(byTestId(c, 'mkt-spending-5'));
     await click(byTestId(c, 'mkt-spending-7'));
     expect(writes(sent)).toEqual([
