@@ -27,8 +27,9 @@ function atLeast(version, floor) {
   return Boolean(have) && (first === -1 || have[first] > need[first]);
 }
 
-// npm with quietNpm's guarantees (`run`): no terminal, and no one-time code,
-// since staging, listing and downloading take none.
+// npm with quietNpm's guarantees (`run`): no terminal, none of npm's output
+// passed on, and no one-time code, since staging, listing and downloading
+// take none.
 export function npmStage(registry, run) {
   const at = registry ? ['--registry', registry] : [];
   return {
@@ -36,7 +37,7 @@ export function npmStage(registry, run) {
     list: async pkg => JSON.parse(await run(['stage', 'list', pkg.name, '--json', ...at])),
     // With --json npm prints `{ "<name>": { ..., "stageId": "<uuid>" } }`.
     stage: async (pkg, tarball, channel) => {
-      const printed = await run(['stage', 'publish', tarball, '--access', 'public', '--tag', channel, '--json', ...at], { timeout: 30 * 60_000, echo: true });
+      const printed = await run(['stage', 'publish', tarball, '--access', 'public', '--tag', channel, '--json', ...at], { timeout: 30 * 60_000 });
       let id;
       try { id = JSON.parse(printed)?.[pkg.name]?.stageId; } catch { /* found by listing */ }
       return typeof id === 'string' && STAGE_ID.test(id) ? id : undefined;
@@ -46,10 +47,18 @@ export function npmStage(registry, run) {
   };
 }
 
-// Only npm's error code: its own output stays on its terminal.
+// Only npm's error code, never npm's output.
 async function npmStep(failure, step) {
   try { return await step(); }
   catch (error) { throw new Error(`${failure}${typeof error?.code === 'string' ? ` (${error.code})` : ''}`); }
+}
+
+// npm answers E404 for the dist-tags of a name the registry does not have yet:
+// a package new in this release has no tags and is staged like the rest. Any
+// other failure stops the run before anything is staged.
+async function tagsOf(readTags, pkg) {
+  try { return await readTags(pkg); }
+  catch (error) { if (error?.code === 'E404') return {}; throw error; }
 }
 
 // npm's staged copy of this version, if it holds one. A batch takes one version
@@ -110,7 +119,7 @@ export async function stagePrepared({ state, order, edges, channel, bundle, vers
     if (item) {
       await checkStaged(npm, pkg, item, channel);
       awaiting.push({ pkg, item });
-    } else if ((await readTags(pkg))?.[channel] === pkg.version) processing.push(pkg);
+    } else if ((await tagsOf(readTags, pkg))?.[channel] === pkg.version) processing.push(pkg);
     else toStage.push(pkg);
   }
   await recheck();

@@ -68,8 +68,8 @@ function mutate(command, args) {
 // npm without a terminal: stdin is closed, so npm cannot fall back to its
 // interactive or web authentication prompt. The one-time code reaches npm in
 // its environment, never its arguments, and a failure carries npm's error code
-// only, never its output or arguments. `echo` also shows npm's stderr.
-function quietNpm(args, { otp, timeout = 60_000, mutation = false, cwd, echo = false } = {}) {
+// only, never its output or arguments.
+function quietNpm(args, { otp, timeout = 60_000, mutation = false, cwd } = {}) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
     key.toLowerCase() !== 'npm_config_otp' && (!mutation || key.toLowerCase() !== 'npm_config_fetch_retries')));
   // A 429 must reach the scheduler immediately, before another write starts.
@@ -80,7 +80,7 @@ function quietNpm(args, { otp, timeout = 60_000, mutation = false, cwd, echo = f
     const child = spawn('npm', args, { stdio: ['ignore', 'pipe', 'pipe'], env, cwd });
     let stdout = '', stderr = '', timedOut = false;
     child.stdout.on('data', chunk => { stdout += chunk; });
-    child.stderr.on('data', chunk => { stderr += chunk; if (echo) process.stderr.write(chunk); });
+    child.stderr.on('data', chunk => { stderr += chunk; });
     const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, timeout);
     child.on('error', error => { clearTimeout(timer); reject(Object.assign(new Error('npm did not start'), { code: error.code })); });
     child.on('close', (status, signal) => {
@@ -93,11 +93,15 @@ function quietNpm(args, { otp, timeout = 60_000, mutation = false, cwd, echo = f
 }
 // The dist-tags endpoint npm itself reads before a tag write. `npm view` reads
 // the package document, which the registry's CDN can serve minutes stale.
+// A failure keeps npm's error code: E404 means the registry has no such name.
 export async function registryDistTags(pkg, registry) {
   validateRegistry(registry);
   let listing;
   try { listing = await quietNpm(['dist-tag', 'ls', pkg.name, ...(registry ? ['--registry', registry] : [])]); }
-  catch { throw new Error(`Registry dist-tags unavailable for ${pkg.name}`); }
+  catch (error) {
+    const code = typeof error?.code === 'string' ? error.code : undefined;
+    throw Object.assign(new Error(`Registry dist-tags unavailable for ${pkg.name}${code ? ` (${code})` : ''}`), { code });
+  }
   return Object.fromEntries([...listing.matchAll(/^([^\s:]+): (\S+)$/gm)].map(([, name, version]) => [name, version]));
 }
 // The terminal echoes nothing: readline reads it in raw mode and writes its

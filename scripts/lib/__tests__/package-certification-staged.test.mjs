@@ -4,6 +4,7 @@ import path from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { preparedRelease } from '../package-certification/publish.mjs';
 import { NODE_CHANNELS, STAGE_NPM } from '../package-certification/stage.mjs';
 import { hash } from '../package-certification/bundle.mjs';
@@ -206,6 +207,25 @@ test('a version npm does not show yet but that has the tag is still processing a
   assert.ok(lines.some(line => line.includes('an approval is still processing')), lines.join('\n'));
 });
 
+test('a package new to the registry is staged; any other failure to read dist-tags stops the run before anything is staged', async t => {
+  const f = fixture(t), [cli, core] = f.manifest.packages;
+  // As registryDistTags fails: with npm's error code, which is E404 for a name
+  // the registry does not have.
+  const readTags = (registry, code) => pkg => {
+    if (pkg.name !== core.name) return registry.readTags(pkg);
+    throw Object.assign(new Error(`Registry dist-tags unavailable for ${pkg.name}${code ? ` (${code})` : ''}`), { code });
+  };
+  const added = fakeRegistry(f);
+  const progress = await preparedRelease(options(f, added, { readTags: readTags(added, 'E404') }));
+  assert.deepEqual(progress.completed, [core, cli].map(pkg => ({ package: pkg.name, tag: 'canary' })));
+  assert.equal(progress.status, 'awaiting-approval');
+  for (const code of ['E401', 'E403', 'E500', 'ECONNREFUSED', 'ETIMEDOUT', undefined]) {
+    const registry = fakeRegistry(f);
+    await assert.rejects(preparedRelease(options(f, registry, { readTags: readTags(registry, code) })), { code });
+    assert.deepEqual(steps(registry), ['version', 'list'], code);
+  }
+});
+
 test('a staged copy of another version is named so it stays out of the batch; two copies of one version are refused', async t => {
   const f = fixture(t), registry = fakeRegistry(f), lines = [], [, core] = f.manifest.packages;
   const other = registry.stageCopy(core, { version: '10.0.24' });
@@ -233,57 +253,98 @@ test('a certificate damaged during the staged reads stops the run before anythin
   assert.ok(!steps(registry).includes('stage'));
 });
 
-// The real npm adapter against a stubbed `npm` that keeps staged copies in a
-// folder, as the registry does.
-test('npm stages the exact tarball without a terminal or a one-time code, and downloads into a scratch folder', async t => {
-  const f = fixture(t), bin = path.join(f.root, 'bin'), state = path.join(f.root, 'npm-state'), calls = path.join(f.root, 'calls.jsonl');
+// The real npm adapter in a process of its own, as the CLI runs it, against a
+// stubbed `npm` that keeps staged copies in a folder, as the registry does.
+// Like npm, the stub prints notices on stderr and repeats the request in its
+// errors; each holds NPM_TEXT, which must never reach the release tool's
+// output or errors. `configure` makes `npm dist-tag ls` fail with an error
+// code for a package (E404: a name the registry does not have yet) and npm
+// refuse to stage one package (E500).
+const NPM_TEXT = 'printed-by-npm-only';
+function npmShim(f) {
+  const root = fs.mkdtempSync(path.join(f.root, 'npm-')), bin = path.join(root, 'bin'), state = path.join(root, 'state');
+  const calls = path.join(root, 'calls.jsonl'), settings = path.join(root, 'settings.json');
   fs.mkdirSync(bin); fs.mkdirSync(state);
   const names = Object.fromEntries(f.manifest.packages.map(pkg => [path.join(f.bundle, pkg.tarball), [pkg.name, pkg.version]]));
   const script = path.join(bin, 'npm.cjs');
   fs.writeFileSync(script, `const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
-const args = process.argv.slice(2), state = ${JSON.stringify(state)};
+const args = process.argv.slice(2), state = ${JSON.stringify(state)}, text = ${JSON.stringify(NPM_TEXT)};
+const { tags = {}, failStage } = JSON.parse(fs.readFileSync(${JSON.stringify(settings)}, 'utf8'));
 fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ args, cwd: process.cwd(), otp: process.env.npm_config_otp ?? process.env.NPM_CONFIG_OTP ?? null, terminal: Boolean(process.stdin.isTTY) }) + '\\n');
+console.error('npm notice ' + text);
+// exitCode rather than exit(), so the error text reaches the pipe in full.
+const fail = (code, request) => {
+  console.log(text);
+  console.error('npm error code ' + code + '\\nnpm error ' + request + ' - ' + text);
+  process.exitCode = 1;
+};
 const entries = () => fs.readdirSync(state).filter(name => name.endsWith('.json')).map(name => JSON.parse(fs.readFileSync(path.join(state, name), 'utf8')));
 if (args[0] === '--version') console.log('11.21.3');
-else if (args[0] === 'dist-tag' && args[1] === 'ls') console.log('latest: 10.0.24');
-else if (args[0] === 'stage' && args[1] === 'list') console.log(JSON.stringify(entries().filter(entry => entry.packageName === args[2]), null, 2));
+else if (args[0] === 'dist-tag' && args[1] === 'ls') {
+  if (tags[args[2]]) fail(tags[args[2]], 'GET /-/package/' + args[2] + '/dist-tags');
+  else console.log('latest: 10.0.24');
+} else if (args[0] === 'stage' && args[1] === 'list') console.log(JSON.stringify(entries().filter(entry => entry.packageName === args[2]), null, 2));
 else if (args[0] === 'stage' && args[1] === 'publish') {
   const [name, version] = ${JSON.stringify(names)}[args[2]], id = randomUUID();
-  fs.copyFileSync(args[2], path.join(state, id + '.tgz'));
-  fs.writeFileSync(path.join(state, id + '.json'), JSON.stringify({ id, packageName: name, version, tag: args[args.indexOf('--tag') + 1], status: 'validating' }));
-  console.log(JSON.stringify({ [name]: { id: name + '@' + version, name, version, stageId: id } }, null, 2));
+  if (name === failStage) fail('E500', 'POST /-/stage/package/' + name);
+  else {
+    fs.copyFileSync(args[2], path.join(state, id + '.tgz'));
+    fs.writeFileSync(path.join(state, id + '.json'), JSON.stringify({ id, packageName: name, version, tag: args[args.indexOf('--tag') + 1], status: 'validating' }));
+    console.log(JSON.stringify({ [name]: { id: name + '@' + version, name, version, stageId: id } }, null, 2));
+  }
 } else if (args[0] === 'stage' && args[1] === 'download') {
   const entry = entries().find(item => item.id === args[2]);
   fs.copyFileSync(path.join(state, args[2] + '.tgz'), entry.packageName.replace('@', '').replace('/', '-') + '-' + entry.version + '-' + args[2] + '.tgz');
   console.log('downloaded');
-} else process.exit(91);
+} else process.exitCode = 91;
 `);
   fs.writeFileSync(path.join(bin, 'npm'), `#!/bin/sh\nexec '${process.execPath}' '${script}' "$@"\n`, { mode: 0o755 });
-  const previous = { PATH: process.env.PATH, NPM_CONFIG_OTP: process.env.NPM_CONFIG_OTP };
-  process.env.PATH = `${bin}${path.delimiter}${previous.PATH}`;
-  process.env.NPM_CONFIG_OTP = '999999';
-  t.after(() => {
-    process.env.PATH = previous.PATH;
-    if (previous.NPM_CONFIG_OTP === undefined) delete process.env.NPM_CONFIG_OTP;
-    else process.env.NPM_CONFIG_OTP = previous.NPM_CONFIG_OTP;
+  const configure = (value = {}) => fs.writeFileSync(settings, JSON.stringify(value));
+  configure();
+  return { bin, state, configure, recorded: () => fs.readFileSync(calls, 'utf8').trim().split('\n').map(line => JSON.parse(line)) };
+}
+// Runs the staged command with npm from `shim` and a one-time code in its
+// environment, and prints an error in full, cause and progress included.
+// Every run is checked: none of npm's text and no code reaches what it prints.
+function runStaged(f, shim) {
+  const runner = path.join(f.root, 'run-staged.mjs');
+  fs.writeFileSync(runner, `import { preparedRelease } from ${JSON.stringify(new URL('../package-certification/publish.mjs', import.meta.url).href)};
+import { releaseGitFixture } from ${JSON.stringify(new URL('./package-certification-fixture.mjs', import.meta.url).href)};
+const { bundle, receiptFile, expected } = JSON.parse(process.argv[2]);
+try {
+  const progress = await preparedRelease({ mode: 'publish', staged: true, bundle, receiptFile, expected, tags: ['canary'],
+    ...releaseGitFixture(expected), readDist: () => null, otp: ${JSON.stringify(SECRET)}, askOtp: null });
+  console.log(JSON.stringify({ progress }));
+} catch (error) {
+  console.error(error);
+  console.log(JSON.stringify({ message: error.message, progress: error.progress }));
+}
+`);
+  const run = spawnSync(process.execPath, [runner, JSON.stringify({ bundle: f.bundle, receiptFile: f.receiptFile, expected: f.expected })], {
+    encoding: 'utf8', timeout: 60_000, env: { ...process.env, PATH: `${shim.bin}${path.delimiter}${process.env.PATH}`, NPM_CONFIG_OTP: '999999' },
   });
-  const stage = () => preparedRelease({ mode: 'publish', staged: true, bundle: f.bundle, receiptFile: f.receiptFile, expected: f.expected, tags: ['canary'],
-    ...releaseGitFixture(f.expected), readDist: () => null, otp: SECRET, askOtp: null, log: () => {} });
-  const [cli, core] = f.manifest.packages;
-  const progress = await stage();
+  assert.equal(run.status, 0, run.stderr);
+  for (const output of [run.stdout, run.stderr]) {
+    for (const text of [NPM_TEXT, SECRET, '999999']) assert.ok(!output.includes(text), `${text} reached the output:\n${output}`);
+  }
+  return JSON.parse(run.stdout.trim().split('\n').at(-1));
+}
+
+test('npm stages the exact tarball without a terminal or a one-time code, and downloads into a scratch folder', async t => {
+  const f = fixture(t), shim = npmShim(f), [cli, core] = f.manifest.packages;
+  const { progress } = runStaged(f, shim);
   const ids = progress.awaitingApproval.map(item => item.stageId);
   assert.deepEqual(progress.awaitingApproval.map(item => item.package), [core.name, cli.name]);
-  const recorded = () => fs.readFileSync(calls, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-  assert.deepEqual(recorded().map(({ args }) => args), [
+  assert.deepEqual(shim.recorded().map(({ args }) => args), [
     ['--version'],
     ['stage', 'list', core.name, '--json'], ['dist-tag', 'ls', core.name],
     ['stage', 'list', cli.name, '--json'], ['dist-tag', 'ls', cli.name],
     ['stage', 'publish', path.join(f.bundle, core.tarball), '--access', 'public', '--tag', 'canary', '--json'], ['stage', 'download', ids[0]],
     ['stage', 'publish', path.join(f.bundle, cli.tarball), '--access', 'public', '--tag', 'canary', '--json'], ['stage', 'download', ids[1]],
   ]);
-  for (const call of recorded()) {
+  for (const call of shim.recorded()) {
     assert.equal(call.terminal, false, 'npm must not get a terminal to prompt on');
     assert.equal(call.otp, null, 'no one-time code reaches npm, passed or inherited');
     assert.ok(!call.args.some(arg => /otp|135791|999999/.test(arg)), `no code in npm's arguments: ${call.args}`);
@@ -295,8 +356,26 @@ else if (args[0] === 'stage' && args[1] === 'publish') {
   }
   // A re-run checks both staged copies again and stages nothing; a copy whose
   // bytes changed in the registry is then refused.
-  const again = await stage();
+  const again = runStaged(f, shim).progress;
   assert.deepEqual([again.completed, again.awaitingApproval.map(item => item.stageId)], [[], ids]);
-  fs.appendFileSync(path.join(state, `${ids[1]}.tgz`), 'changed in the registry');
-  await assert.rejects(stage(), new RegExp(`The staged ${cli.name}@${cli.version} \\(${ids[1]}\\) is not the certified tarball`));
+  fs.appendFileSync(path.join(shim.state, `${ids[1]}.tgz`), 'changed in the registry');
+  assert.match(runStaged(f, shim).message, new RegExp(`The staged ${cli.name}@${cli.version} \\(${ids[1]}\\) is not the certified tarball`));
+});
+
+test("npm's own text never reaches the staged command's output or errors; a package new to the registry is staged", async t => {
+  const f = fixture(t), shim = npmShim(f), [cli, core] = f.manifest.packages;
+  // The registry does not have core yet, and npm refuses to stage the CLI.
+  shim.configure({ tags: { [core.name]: 'E404' }, failStage: cli.name });
+  const first = runStaged(f, shim);
+  assert.match(first.message, new RegExp(`^Staging stopped: npm could not stage ${cli.name}@${cli.version} \\(E500\\)\\. Staged in this run: `));
+  assert.deepEqual(first.progress.completed, [{ package: core.name, tag: 'canary' }]);
+  // Any other failure to read a package's tags stops the run before it stages anything.
+  shim.configure({ tags: { [cli.name]: 'E401' } });
+  assert.equal(runStaged(f, shim).message, `Registry dist-tags unavailable for ${cli.name} (E401)`);
+  assert.deepEqual(shim.recorded().filter(({ args }) => args[1] === 'publish').map(({ args }) => args[2]),
+    [core, cli].map(pkg => path.join(f.bundle, pkg.tarball)));
+  // The stub does print NPM_TEXT, in its notices and in its errors.
+  const direct = spawnSync(path.join(shim.bin, 'npm'), ['dist-tag', 'ls', cli.name], { encoding: 'utf8' });
+  assert.equal(direct.status, 1);
+  assert.ok(direct.stderr.includes('npm error code E401') && direct.stderr.includes(NPM_TEXT) && direct.stdout.includes(NPM_TEXT), direct.stderr);
 });
