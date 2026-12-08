@@ -6,14 +6,17 @@ import { requireServiceSpendingBuilds } from '../../utils/conviction-service-dep
 /**
  * V10 — refuses a run that would keep a `PublishingConviction` or a `StakingV10`
  * that service spending and the query/inference pool (OT-RFC-27) cannot run on,
- * keep a recorded `PublishingConviction`, `ServiceSubscriptions` or
- * `PublishingPoolReductionStorage` the Hub does not name, leave
+ * keep a recorded `PublishingConviction`, `ServiceSubscriptions`, `StakingV10`,
+ * `StakingKPI` or `PublishingPoolReductionStorage` the Hub does not name, leave
  * `ServiceSubscriptions` 1.3.0 or later beside a `PublishingConviction` older
  * than 10.3.0 (1.4.0 or later: older than 10.4.0), leave `PublishingConviction`
  * 10.4.0 or later beside a `ServiceSubscriptions` older than 1.4.0 or a
- * `StakingV10` or `StakingKPI` older than 10.2.0, or, once the Hub names a
- * `PublishingPoolReductionStorage`, replace it or leave a `StakingV10` or
- * `StakingKPI` older than 10.2.0 beside it. It only reads.
+ * `StakingV10` or `StakingKPI` older than 10.2.0, keep a `PublishingConviction`
+ * 10.4.0 or later the Hub names beside no `PublishingPoolReductionStorage`,
+ * redeploy or replace a `PublishingPoolReductionStorage`, or leave a
+ * `StakingV10` or `StakingKPI` older than 10.2.0 beside the one the Hub names,
+ * or while it names none, since 052g registers the first one in whichever run
+ * reaches it. It only reads.
  *
  * `Helpers.deploy` records a new deployment at once, `deployed: true`, and holds
  * its Hub registration in memory until step 998. A step that refuses a run after

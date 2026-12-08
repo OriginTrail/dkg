@@ -12,10 +12,12 @@
 //     reads), to keep a StakingV10 below 10.1.0, which would split every epoch
 //     without the pool, to leave PublishingConviction 10.4.0 or later beside a
 //     ServiceSubscriptions older than 1.4.0 or a StakingV10 or StakingKPI older
-//     than 10.2.0, which would pay a base service spend twice, or to replace the
-//     PublishingPoolReductionStorage the Hub names, or leave a StakingV10 or
-//     StakingKPI older than 10.2.0 beside it, so such a refused run strands
-//     nothing;
+//     than 10.2.0, which would pay a base service spend twice, to keep a
+//     recorded StakingV10 or StakingKPI the Hub does not name, or a
+//     PublishingConviction 10.4.0 or later the Hub names beside no
+//     PublishingPoolReductionStorage, to redeploy or replace that storage, or to
+//     leave a StakingV10 or StakingKPI older than 10.2.0 beside it or while the
+//     Hub names none, so such a refused run strands nothing;
 //   - deploy/active/052c_deploy_service_subscriptions_storage.ts, which deploys
 //     ServiceSubscriptionsStorage and sets its parameters everywhere but on a
 //     mainnet network other than Base and Gnosis;
@@ -166,11 +168,19 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
    * StakingV10 and StakingKPI 10.2.0, and PublishingPoolReductionStorage 1.0.0.
    * The Hub names each reused contract at its recorded address, and nothing
    * else, unless `hubNames` says otherwise (undefined: it names no such
-   * contract), and `hubFails` makes its reads fail.
+   * contract), and `hubFails` makes its reads fail. `records` adds entries to
+   * the deployments file as they are, `deployed: false` among them, which the
+   * run does not reuse.
    */
   const buildsHre = (
     reused: Record<string, string>,
-    opts: { network?: string; environment?: string; hubNames?: Record<string, string | undefined>; hubFails?: Error } = {},
+    opts: {
+      network?: string;
+      environment?: string;
+      hubNames?: Record<string, string | undefined>;
+      hubFails?: Error;
+      records?: Record<string, { evmAddress: string; deployed: boolean }>;
+    } = {},
   ) => {
     const read: string[] = [];
     const hubReads: string[] = [];
@@ -189,6 +199,11 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
         return hubNames[name];
       },
     };
+    const contracts: Record<string, { evmAddress: string; deployed: boolean }> = {
+      Hub: { evmAddress: HUB, deployed: true },
+      ...Object.fromEntries(Object.keys(reused).map((name) => [name, { evmAddress: addressOf[name], deployed: true }])),
+      ...opts.records,
+    };
     const hre = {
       artifacts: hardhat.artifacts,
       network: { name: opts.network ?? 'base_sepolia_v10', config: { environment: opts.environment ?? 'testnet' } },
@@ -201,13 +216,8 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
         },
       },
       helpers: {
-        isDeployed: (name: string) => name in reused,
-        contractDeployments: {
-          contracts: {
-            Hub: { evmAddress: HUB, deployed: true },
-            ...Object.fromEntries(Object.keys(reused).map((name) => [name, { evmAddress: addressOf[name], deployed: true }])),
-          },
-        },
+        isDeployed: (name: string) => contracts[name]?.deployed === true,
+        contractDeployments: { contracts },
       },
     };
     return { hre, read, hubReads };
@@ -256,16 +266,23 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
     }
   });
 
-  it('lets a run through that leaves PublishingConviction 10.4.0 or later beside ServiceSubscriptions 1.4.0 or later and a StakingV10 and StakingKPI from 10.2.0 on, or an older set, and a StakingV10 from 10.1.0 on', async () => {
+  it('lets a run through that leaves a StakingV10 and StakingKPI from 10.2.0 on, beside PublishingConviction 10.4.0 or later with ServiceSubscriptions 1.4.0 or later and the storage the Hub names, or an older pair', async () => {
     for (const reused of [
-      { PublishingConviction: '10.4.0' },
-      { PublishingConviction: '11.0.0', StakingV10: '10.2.0' },
       { StakingV10: '10.2.3' },
       { StakingKPI: '10.2.0' },
       { ServiceSubscriptions: '1.4.0' },
-      { PublishingConviction: '10.4.1', ServiceSubscriptions: '1.10.0', StakingV10: '10.3.0', StakingKPI: '10.2.1' },
+      { ServiceSubscriptions: '1.10.0', StakingV10: '10.2.0', StakingKPI: '10.3.0' },
       // A PublishingPoolReductionStorage the Hub names, beside builds that read it.
       { PublishingPoolReductionStorage: '1.0.0' },
+      { PublishingPoolReductionStorage: '1.0.0', PublishingConviction: '10.4.0' },
+      { PublishingPoolReductionStorage: '1.0.0', PublishingConviction: '11.0.0', StakingV10: '10.2.0' },
+      {
+        PublishingPoolReductionStorage: '1.0.0',
+        PublishingConviction: '10.4.1',
+        ServiceSubscriptions: '1.10.0',
+        StakingV10: '10.3.0',
+        StakingKPI: '10.2.1',
+      },
       {
         PublishingPoolReductionStorage: '1.0.0',
         PublishingConviction: '10.4.0',
@@ -273,11 +290,12 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
         StakingV10: '10.2.0',
         StakingKPI: '10.2.0',
       },
-      // Older sets, as a testnet keeps them, with no PublishingPoolReductionStorage in the Hub: 10.3.0 and 1.3.0
+      // Older pairs, beside builds that read the storage, the Hub's or the first one 052g registers: 10.3.0 and 1.3.0
       // spend none of the base of an account scheduled in full on services, and 1.2.0 refuses such an account.
-      { PublishingConviction: '10.3.0', ServiceSubscriptions: '1.3.0', StakingV10: '10.1.0', StakingKPI: '10.1.0' },
-      { PublishingConviction: '10.2.0', ServiceSubscriptions: '1.2.0', StakingV10: '10.1.0' },
+      { PublishingConviction: '10.3.0', ServiceSubscriptions: '1.3.0', StakingV10: '10.2.0', StakingKPI: '10.2.0' },
+      { PublishingConviction: '10.2.0', ServiceSubscriptions: '1.2.0', StakingV10: '10.2.0' },
       { PublishingConviction: '10.0.8', ServiceSubscriptions: '1.2.0' },
+      { PublishingPoolReductionStorage: '1.0.0', PublishingConviction: '10.2.0', ServiceSubscriptions: '1.2.0' },
     ] as Record<string, string>[]) {
       const { hre, read } = buildsHre(reused);
       expect(await failureOf(() => checkBuilds(hre as never)), JSON.stringify(reused)).to.equal(undefined);
@@ -372,7 +390,11 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
       [{ StakingV10: '10.1.3', StakingKPI: '10.0.2' }, { StakingV10: '10.2.0', StakingKPI: '10.2.0' }],
       // ServiceSubscriptions 1.3.0 needs no more than 10.3.0, but 10.4.0 needs 1.4.0.
       [{ ServiceSubscriptions: '1.3.0' }, { ServiceSubscriptions: '1.4.0' }],
-      [{ PublishingConviction: '10.4.0', ServiceSubscriptions: '1.4.0', StakingKPI: '10.1.0' }, { StakingKPI: '10.2.0' }],
+      // A deployed 10.4.0, beside the storage the Hub names: a reader older than 10.2.0 there is the refusal below.
+      [
+        { PublishingPoolReductionStorage: '1.0.0', PublishingConviction: '10.4.0', ServiceSubscriptions: '1.3.0' },
+        { ServiceSubscriptions: '1.4.0' },
+      ],
     ] as [Record<string, string>, Record<string, string>][]) {
       const error = await failureOf(() => checkBuilds(buildsHre(reused).hre as never));
       const publishing = reused.PublishingConviction
@@ -438,10 +460,44 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
     }
   });
 
+  it('while the Hub names no PublishingPoolReductionStorage, refuses a run that would leave a StakingV10 or StakingKPI older than 10.2.0, whatever PublishingConviction it leaves: 052g registers the first one beside them', async () => {
+    for (const [reused, old] of [
+      [{ PublishingConviction: '10.3.0', ServiceSubscriptions: '1.3.0', StakingV10: '10.1.0', StakingKPI: '10.1.0' }, ['StakingV10', 'StakingKPI']],
+      [{ PublishingConviction: '10.2.0', ServiceSubscriptions: '1.2.0', StakingV10: '10.1.0' }, ['StakingV10']],
+      [{ PublishingConviction: '10.0.8', ServiceSubscriptions: '1.2.0', StakingKPI: '10.1.2' }, ['StakingKPI']],
+    ] as [Record<string, string>, string[]][]) {
+      const error = await failureOf(() => checkBuilds(buildsHre(reused).hre as never));
+      expect(error?.message, JSON.stringify(reused)).to.contain(
+        'The Hub on base_sepolia_v10 names no PublishingPoolReductionStorage yet. 052g deploys the first one and ' +
+          'registers it, in this run or a later one, and the Hub never names one beside a StakingV10 or StakingKPI ' +
+          'older than 10.2.0',
+      );
+      expect(error?.message).to.contain(
+        'but this run would leave ' +
+          old.map((name) => `${name} ${reused[name]} (the deployed ${addressOf[name]})`).join(' and ') +
+          '. ',
+      );
+      for (const name of old) {
+        expect(error?.message).to.contain(
+          `Set contracts.${name}.deployed to false in deployments/base_sepolia_v10_contracts.json, so this run redeploys it.`,
+        );
+      }
+      expect(error?.message).to.match(/Then run the deploy again\.$/);
+      expect(error?.message).to.not.match(/ needs /);
+    }
+    // An older StakingKPI of this checkout: deployed from a newer one.
+    const { hre } = buildsHre({ PublishingConviction: '10.2.0', ServiceSubscriptions: '1.2.0' });
+    const error = await failureOf(() => checkBuilds({ ...hre, artifacts: builtAs('StakingKPI', '10.1.0') } as never));
+    expect(error?.message).to.contain('names no PublishingPoolReductionStorage yet');
+    expect(error?.message).to.contain("but this run would leave StakingKPI 10.1.0 (this checkout's build).");
+    expect(error?.message).to.match(/Deploy from a checkout whose builds are all at those versions or later\.$/);
+  });
+
   it('refuses a run that would deploy another PublishingPoolReductionStorage beside the one the Hub names, and says how to record it', async () => {
     for (const reused of [
       {},
       { PublishingConviction: '10.4.0', ServiceSubscriptions: '1.4.0' },
+      { PublishingConviction: '10.4.0', ServiceSubscriptions: '1.4.0', StakingV10: '10.2.0', StakingKPI: '10.2.0' },
       { PublishingConviction: '10.2.0', ServiceSubscriptions: '1.2.0' },
     ] as Record<string, string>[]) {
       const { hre } = buildsHre(reused, { hubNames: { PublishingPoolReductionStorage: REDUCTIONS } });
@@ -449,25 +505,130 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
       expect(error?.message, JSON.stringify(reused)).to.contain(
         `The Hub on base_sepolia_v10 names PublishingPoolReductionStorage ${REDUCTIONS}, and this run would deploy another and register it in its place.`,
       );
-      expect(error?.message).to.match(/every epoch the recorded spends reduced would pay them twice/);
+      expect(error?.message).to.contain('A PublishingPoolReductionStorage is never redeployed or replaced');
+      expect(error?.message).to.match(/every epoch those spends reduced would pay them twice/);
       expect(error?.message).to.contain(
         `Record it in deployments/base_sepolia_v10_contracts.json (contracts.PublishingPoolReductionStorage, at ${REDUCTIONS}, deployed true)`,
       );
     }
   });
 
-  it('refuses a reused PublishingConviction, ServiceSubscriptions or PublishingPoolReductionStorage the Hub does not name at its recorded address, before judging its version', async () => {
+  it('refuses a recorded PublishingPoolReductionStorage the Hub does not name, or one recorded to redeploy, and never says to redeploy it', async () => {
+    const OTHER = '0x1000000000000000000000000000000000000010';
+    const file = 'deployments/base_sepolia_v10_contracts.json';
+    for (const reused of [
+      { PublishingPoolReductionStorage: '1.0.0' },
+      { PublishingPoolReductionStorage: '1.0.0', PublishingConviction: '10.4.0', ServiceSubscriptions: '1.4.0' },
+      { PublishingPoolReductionStorage: '1.0.0', PublishingConviction: '10.2.0', ServiceSubscriptions: '1.2.0' },
+    ] as Record<string, string>[]) {
+      // The Hub names none: a run's Hub transaction not sent yet, or the storage taken out of the Hub since.
+      const unnamed = await failureOf(() =>
+        checkBuilds(buildsHre(reused, { hubNames: { PublishingPoolReductionStorage: undefined } }).hre as never),
+      );
+      expect(unnamed?.message, JSON.stringify(reused)).to.contain(
+        `${file} records PublishingPoolReductionStorage at ${REDUCTIONS}, but the Hub ${HUB} names no PublishingPoolReductionStorage. ` +
+          'A PublishingPoolReductionStorage is never redeployed or replaced',
+      );
+      expect(unnamed?.message).to.contain(
+        'Send the Hub transaction the run that deployed it printed, if it was never sent, or have the Hub owner register ' +
+          `it again (Hub.setContractAddress("PublishingPoolReductionStorage", ${REDUCTIONS})), and run the deploy again.`,
+      );
+      // The Hub names another.
+      const other = await failureOf(() =>
+        checkBuilds(buildsHre(reused, { hubNames: { PublishingPoolReductionStorage: OTHER } }).hre as never),
+      );
+      expect(other?.message, JSON.stringify(reused)).to.contain(
+        `${file} records PublishingPoolReductionStorage at ${REDUCTIONS}, but the Hub ${HUB} names ${OTHER}. `,
+      );
+      expect(other?.message).to.contain(
+        `Record the one the Hub names (contracts.PublishingPoolReductionStorage, at ${OTHER}, deployed true) if it holds ` +
+          'the spends, or have the Hub owner name the recorded one again if that one does, and run the deploy again.',
+      );
+      for (const message of [unnamed?.message, other?.message]) {
+        expect(message).to.not.match(/deployed to false|redeploys it|recorded and not registered/);
+      }
+    }
+    // Recorded with deployed false, so a run would deploy a new one in its place, whether the Hub names it or not.
+    for (const named of [REDUCTIONS, undefined]) {
+      const { hre } = buildsHre(
+        {},
+        {
+          hubNames: { PublishingPoolReductionStorage: named },
+          records: { PublishingPoolReductionStorage: { evmAddress: REDUCTIONS, deployed: false } },
+        },
+      );
+      const error = await failureOf(() => checkBuilds(hre as never));
+      expect(error?.message, String(named)).to.contain(
+        `${file} records PublishingPoolReductionStorage at ${REDUCTIONS} with deployed false, so this run would deploy a ` +
+          'new one in its place. A PublishingPoolReductionStorage is never redeployed or replaced',
+      );
+      expect(error?.message).to.match(
+        /Set contracts\.PublishingPoolReductionStorage\.deployed back to true, so this run reuses it, and run the deploy again\.$/,
+      );
+    }
+    // An entry at the zero address records none: the run deploys the network's first.
+    const zero = buildsHre({}, { records: { PublishingPoolReductionStorage: { evmAddress: ethers.ZeroAddress, deployed: false } } });
+    expect(await failureOf(() => checkBuilds(zero.hre as never))).to.equal(undefined);
+  });
+
+  it('refuses a run that would keep a PublishingConviction 10.4.0 or later the Hub names beside no PublishingPoolReductionStorage, and says to register its storage again, or to redeploy it where the network never had one', async () => {
+    for (const reused of [
+      { PublishingConviction: '10.4.0' },
+      { PublishingConviction: '11.0.0', StakingV10: '10.2.0' },
+      { PublishingConviction: '10.4.1', ServiceSubscriptions: '1.10.0', StakingV10: '10.3.0', StakingKPI: '10.2.1' },
+    ] as Record<string, string>[]) {
+      const error = await failureOf(() => checkBuilds(buildsHre(reused).hre as never));
+      expect(error?.message, JSON.stringify(reused)).to.contain(
+        `The Hub ${HUB} on base_sepolia_v10 names PublishingConviction ${reused.PublishingConviction} at ${PUBLISHING_CONVICTION}, ` +
+          'which records the base spends of accounts scheduled in full in a PublishingPoolReductionStorage, but it names ' +
+          'no PublishingPoolReductionStorage, and deployments/base_sepolia_v10_contracts.json records none. ' +
+          'A PublishingPoolReductionStorage is never redeployed or replaced',
+      );
+      expect(error?.message).to.contain(
+        'If this network had one, have the Hub owner register it again and record it ' +
+          '(contracts.PublishingPoolReductionStorage, at its address, deployed true), and run the deploy again.',
+      );
+      expect(error?.message).to.match(
+        /Only if it never had one, set contracts\.PublishingConviction\.deployed to false, so this run deploys it with the network's first storage and registers both in the same Hub transaction\.$/,
+      );
+      expect(error?.message).to.not.match(/PublishingPoolReductionStorage\.deployed to false/);
+    }
+    // The override, where the network never had one: the Hub still names that PublishingConviction, and the run
+    // redeploys it beside the first storage.
+    const redeployed = buildsHre(
+      {},
+      {
+        hubNames: { PublishingConviction: PUBLISHING_CONVICTION },
+        records: { PublishingConviction: { evmAddress: PUBLISHING_CONVICTION, deployed: false } },
+      },
+    );
+    expect(await failureOf(() => checkBuilds(redeployed.hre as never))).to.equal(undefined);
+    expect(redeployed.read).to.have.length(0);
+    expect(redeployed.hubReads).to.deep.equal(['PublishingPoolReductionStorage']);
+    // A PublishingConviction older than 10.4.0 records no spends, so the Hub may name it beside no storage.
+    for (const reused of [
+      { PublishingConviction: '10.3.0', ServiceSubscriptions: '1.3.0' },
+      { PublishingConviction: '10.2.0', ServiceSubscriptions: '1.2.0' },
+    ] as Record<string, string>[]) {
+      expect(await failureOf(() => checkBuilds(buildsHre(reused).hre as never)), JSON.stringify(reused)).to.equal(undefined);
+    }
+  });
+
+  it('refuses a reused PublishingConviction, ServiceSubscriptions, StakingV10 or StakingKPI the Hub does not name at its recorded address, before judging its version', async () => {
     const OTHER = '0x1000000000000000000000000000000000000010';
     for (const [reused, name, address] of [
       [{ PublishingConviction: '10.3.0' }, 'PublishingConviction', PUBLISHING_CONVICTION],
       // Recorded and not registered comes first: a 10.1.x the Hub does not name is not judged a double count.
       [{ PublishingConviction: '10.1.0' }, 'PublishingConviction', PUBLISHING_CONVICTION],
       [{ PublishingConviction: '10.2.0', ServiceSubscriptions: '1.2.0' }, 'ServiceSubscriptions', SS],
-      [
-        { PublishingConviction: '10.4.0', ServiceSubscriptions: '1.4.0', PublishingPoolReductionStorage: '1.0.0' },
-        'PublishingPoolReductionStorage',
-        REDUCTIONS,
-      ],
+      [{ StakingV10: '10.2.0' }, 'StakingV10', STAKING_V10],
+      // Nor is a StakingV10 below 10.1.0 judged, or a StakingV10 or StakingKPI below 10.2.0.
+      [{ StakingV10: '10.0.4' }, 'StakingV10', STAKING_V10],
+      [{ PublishingPoolReductionStorage: '1.0.0', StakingV10: '10.1.0' }, 'StakingV10', STAKING_V10],
+      // A StakingKPI recorded at 10.2.0 by a run whose Hub transaction was not sent, while the Hub names an older one.
+      [{ PublishingPoolReductionStorage: '1.0.0', StakingV10: '10.2.0', StakingKPI: '10.2.0' }, 'StakingKPI', STAKING_KPI],
+      [{ PublishingPoolReductionStorage: '1.0.0', StakingKPI: '10.1.0' }, 'StakingKPI', STAKING_KPI],
+      [{ StakingKPI: '10.1.0' }, 'StakingKPI', STAKING_KPI],
     ] as const) {
       for (const named of [OTHER, undefined]) {
         const { hre } = buildsHre(reused, { hubNames: { [name]: named } });
@@ -477,23 +638,35 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
             `${named ? `names ${named}` : `names no ${name}`}: it is recorded and not registered.`,
         );
         expect(error?.message).to.contain(`contracts.${name}.deployed to false`);
-        expect(error?.message).to.not.match(/counted twice|needs PublishingConviction/);
+        expect(error?.message).to.not.match(/counted twice| needs |must be 10\.2\.0|names no PublishingPoolReductionStorage yet/);
       }
     }
   });
 
-  it('reads the Hub for a reused PublishingConviction, ServiceSubscriptions or PublishingPoolReductionStorage, and for whether it names a PublishingPoolReductionStorage, and passes a failed read on as it is', async () => {
+  it('reads the Hub for a reused PublishingConviction, ServiceSubscriptions, StakingV10, StakingKPI or PublishingPoolReductionStorage, and for whether it names a PublishingPoolReductionStorage, and passes a failed read on as it is', async () => {
     const kept = buildsHre({ StakingV10: '10.2.0' });
     expect(await failureOf(() => checkBuilds(kept.hre as never))).to.equal(undefined);
-    expect(kept.hubReads).to.deep.equal(['PublishingPoolReductionStorage']);
+    expect(kept.hubReads).to.deep.equal(['StakingV10', 'PublishingPoolReductionStorage']);
     const both = buildsHre({ PublishingConviction: '10.3.0', ServiceSubscriptions: '1.3.0' });
     expect(await failureOf(() => checkBuilds(both.hre as never))).to.equal(undefined);
     expect(both.hubReads).to.deep.equal(['PublishingConviction', 'ServiceSubscriptions', 'PublishingPoolReductionStorage']);
-    const all = buildsHre({ PublishingConviction: '10.4.0', ServiceSubscriptions: '1.4.0', PublishingPoolReductionStorage: '1.0.0' });
+    const all = buildsHre({
+      PublishingConviction: '10.4.0',
+      ServiceSubscriptions: '1.4.0',
+      StakingV10: '10.2.0',
+      StakingKPI: '10.2.0',
+      PublishingPoolReductionStorage: '1.0.0',
+    });
     expect(await failureOf(() => checkBuilds(all.hre as never))).to.equal(undefined);
-    expect(all.hubReads).to.deep.equal(['PublishingConviction', 'ServiceSubscriptions', 'PublishingPoolReductionStorage']);
+    expect(all.hubReads).to.deep.equal([
+      'PublishingConviction',
+      'ServiceSubscriptions',
+      'StakingV10',
+      'StakingKPI',
+      'PublishingPoolReductionStorage',
+    ]);
     const fault = new Error('header not found');
-    for (const reused of [{ PublishingConviction: '10.3.0' }, {}] as Record<string, string>[]) {
+    for (const reused of [{ PublishingConviction: '10.3.0' }, { StakingV10: '10.2.0' }, { StakingKPI: '10.2.0' }, {}] as Record<string, string>[]) {
       const failing = buildsHre(reused, { hubFails: fault });
       expect(await failureOf(() => checkBuilds(failing.hre as never)), JSON.stringify(reused)).to.equal(fault);
     }
@@ -502,9 +675,24 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
   it('on Base and Gnosis mainnet, refuses what it refuses on a testnet, and names the network and its deployments file', async () => {
     for (const network of SERVICE_SPENDING_MAINNETS) {
       const at = { network, environment: 'mainnet' };
-      const kept = buildsHre({ PublishingConviction: '10.4.0', StakingV10: '10.2.0' }, at);
+      const kept = buildsHre({ PublishingPoolReductionStorage: '1.0.0', PublishingConviction: '10.4.0', StakingV10: '10.2.0' }, at);
       expect(await failureOf(() => checkBuilds(kept.hre as never))).to.equal(undefined);
-      expect(kept.read).to.have.members(['PublishingConviction', 'StakingV10']);
+      expect(kept.read).to.have.members(['PublishingPoolReductionStorage', 'PublishingConviction', 'StakingV10']);
+
+      const unnamed = await failureOf(() => checkBuilds(buildsHre({ PublishingConviction: '10.4.0' }, at).hre as never));
+      expect(unnamed?.message).to.contain(`The Hub ${HUB} on ${network} names PublishingConviction 10.4.0 at ${PUBLISHING_CONVICTION}`);
+      expect(unnamed?.message).to.contain(`deployments/${network}_contracts.json records none`);
+
+      const first = await failureOf(() =>
+        checkBuilds(buildsHre({ PublishingConviction: '10.2.0', ServiceSubscriptions: '1.2.0', StakingKPI: '10.1.0' }, at).hre as never),
+      );
+      expect(first?.message).to.contain(`The Hub on ${network} names no PublishingPoolReductionStorage yet`);
+      expect(first?.message).to.contain(`contracts.StakingKPI.deployed to false in deployments/${network}_contracts.json`);
+
+      const stale = await failureOf(() =>
+        checkBuilds(buildsHre({ StakingKPI: '10.2.0' }, { ...at, hubNames: { StakingKPI: undefined } }).hre as never),
+      );
+      expect(stale?.message).to.contain(`deployments/${network}_contracts.json records StakingKPI as deployed at ${STAKING_KPI}`);
 
       const pair = await failureOf(() => checkBuilds(buildsHre({ PublishingConviction: '10.2.0' }, at).hre as never));
       expect(pair?.message).to.contain(`ServiceSubscriptions 1.4.0 needs PublishingConviction 10.4.0 or later on ${network}`);
@@ -744,6 +932,7 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
       const run = async () => {
         const sent: string[] = [];
         const versionAt: Record<string, string> = { [OLD_PUBLISHING]: publishing.version, [OLD_STAKING]: staking.version };
+        const registered: Record<string, string> = { PublishingConviction: OLD_PUBLISHING, StakingV10: OLD_STAKING };
         const hre = {
           artifacts: hardhat.artifacts,
           network: { name: 'base_sepolia_v10', config: { environment: 'testnet' } },
@@ -757,10 +946,13 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
           },
           ethers: {
             provider: { getTransactionCount: async () => 0 },
-            // The Hub names the recorded PublishingConviction, the one registered before this run.
+            // The Hub names the recorded PublishingConviction and StakingV10, the ones registered before this run.
             getContractAt: async (name: unknown, address: string) =>
               name === 'Hub'
-                ? { 'isContract(string)': async (n: string) => n === 'PublishingConviction', getContractAddress: async () => OLD_PUBLISHING }
+                ? {
+                    'isContract(string)': async (n: string) => n in registered,
+                    getContractAddress: async (n: string) => registered[n],
+                  }
                 : { version: async () => versionAt[address] ?? '10.2.0' },
           },
           helpers: undefined as unknown as Helpers,

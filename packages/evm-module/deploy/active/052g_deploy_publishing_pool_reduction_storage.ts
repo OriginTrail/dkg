@@ -22,10 +22,12 @@ import { SERVICE_SPENDING_MAINNETS, skipsServiceSpending } from '../../utils/con
  * `StakingV10` and `StakingKPI` read it from the Hub at each use, so the order of
  * the steps does not matter.
  *
- * It is never replaced or dropped once the Hub names it: a new one starts
+ * It is never redeployed, replaced or dropped once deployed: a new one starts
  * empty, so every epoch the recorded spends reduced would pay them twice. 000
- * refuses a run that would deploy another beside it, and a run that would leave
- * a `StakingV10` or a `StakingKPI` older than 10.2.0 beside it.
+ * refuses a run that would deploy another beside the one the Hub names or the
+ * deployments file records, or redeploy the recorded one, and a run that would
+ * leave a `StakingV10` or a `StakingKPI` older than 10.2.0 beside it, from its
+ * first registration on.
  *
  * It is skipped where 052c is: on a mainnet network other than Base and Gnosis
  * (`skipsServiceSpending`), where no account pays for services.

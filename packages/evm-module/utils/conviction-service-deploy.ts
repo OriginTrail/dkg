@@ -3,11 +3,11 @@ import { HardhatRuntimeEnvironment } from 'hardhat/types';
 // Shared by the deploy steps of Conviction Account service spending
 // (OT-RFC-27): 000 refuses a run that would keep a PublishingConviction or a
 // StakingV10 these contracts cannot run on, keep a PublishingConviction or a
-// ServiceSubscriptions the Hub does not name, leave a ServiceSubscriptions and
-// a PublishingConviction that do not work together, leave a PublishingConviction
-// 10.4.0 or later without the contracts it needs, or replace the
-// PublishingPoolReductionStorage the Hub names or leave a StakingV10 or a
-// StakingKPI that does not read it; 052d (ServiceSubscriptions) reads the
+// ServiceSubscriptions, StakingV10 or StakingKPI the Hub does not name, leave a
+// ServiceSubscriptions and a PublishingConviction that do not work together,
+// leave a PublishingConviction 10.4.0 or later without the contracts it needs,
+// redeploy or replace a PublishingPoolReductionStorage, or leave a StakingV10 or
+// a StakingKPI that does not read it; 052d (ServiceSubscriptions) reads the
 // PublishingConviction build a run leaves, and 052e (QueryInferenceStorage) the
 // StakingKPI build a run keeps. `skipsServiceSpending` says where 000, 052c to
 // 052g and 998b do nothing.
@@ -169,22 +169,35 @@ export async function publishingConvictionAfterRun(
  *     would pay the spend from the publishing pool as well as from the
  *     query/inference pool. The storage itself is deployed in the run (052g),
  *     or reused where the Hub names it.
- *   - Once the Hub names a `PublishingPoolReductionStorage`, it is never
- *     replaced, and no `StakingV10` or `StakingKPI` older than 10.2.0 is
- *     registered after it: a new storage starts empty, and an older build does
- *     not read it, so either way every epoch it reduced would pay its spends
- *     twice. A run that would deploy a new one beside it, or leave either
- *     build below 10.2.0, is refused, whatever `PublishingConviction` it
- *     leaves.
- *   - A reused `PublishingConviction`, `ServiceSubscriptions` or
- *     `PublishingPoolReductionStorage` the Hub does not name at its recorded
- *     address is recorded and not registered, so neither its version nor the
- *     pair says what the Hub will name.
- * Set the entry's `deployed` to false, so the run redeploys it, and run the
- * deploy again. It reads nothing on a mainnet network that `skipsServiceSpending`
- * names, where 052c to 052f deploy nothing, or on a development network, where a
- * run reuses nothing: step 001 clears the record, which until then holds whatever
- * file an earlier run left, at addresses where a new chain has no code.
+ *   - A `PublishingPoolReductionStorage` is never redeployed or replaced, and
+ *     the Hub never names one beside a `StakingV10` or `StakingKPI` older than
+ *     10.2.0: a new storage starts empty, and an older build does not read it,
+ *     so either way every epoch it reduced would pay its spends twice. So a
+ *     recorded storage must be the one the Hub names, and is reused, never
+ *     redeployed; a storage the Hub names must be recorded; and a run that
+ *     would leave either build below 10.2.0 is refused, whatever
+ *     `PublishingConviction` it leaves, beside the storage the Hub names and
+ *     also while it names none: 052g deploys and registers the first one in
+ *     whichever run reaches it, and this check cannot tell whether this run
+ *     does (a run by the `StakingV10` or `StakingKPI` tag does not).
+ *   - A `PublishingConviction` from 10.4.0 on that the Hub names beside no
+ *     storage, with none recorded, ran without the one it records spends in,
+ *     which a deploy never leaves: a run that reaches 052b reaches 052g. The
+ *     run is refused: the storage it had is registered again, or, only where
+ *     the network never had one, that `PublishingConviction` is redeployed, so
+ *     the run registers it with the network's first storage in one Hub
+ *     transaction.
+ *   - A reused `PublishingConviction`, `ServiceSubscriptions`, `StakingV10` or
+ *     `StakingKPI` the Hub does not name at its recorded address is recorded
+ *     and not registered, so neither its version nor the pair says what the
+ *     Hub will name.
+ * Set the entry's `deployed` to false, so the run redeploys it (a
+ * `PublishingPoolReductionStorage` excepted: each refusal says what to do), and
+ * run the deploy again. It reads nothing on a mainnet network that
+ * `skipsServiceSpending` names, where 052c to 052g deploy nothing, or on a
+ * development network, where a run reuses nothing: step 001 clears the record,
+ * which until then holds whatever file an earlier run left, at addresses where a
+ * new chain has no code.
  */
 export async function requireServiceSpendingBuilds(hre: HardhatRuntimeEnvironment): Promise<void> {
   if (skipsServiceSpending(hre) || hre.network.config.environment === 'development') return;
@@ -247,6 +260,7 @@ export async function requireServiceSpendingBuilds(hre: HardhatRuntimeEnvironmen
   }
 
   const staking = await reusedDeployment(hre, 'StakingV10');
+  if (staking) await requireRegistered(hre, 'StakingV10', staking.address);
   if (staking && !versionAtLeast(staking.version, [10, 1, 0])) {
     throw new Error(
       `QueryInferenceStorage needs StakingV10 10.1.0 or later on ${hre.network.name}, but this run would keep ` +
@@ -261,12 +275,13 @@ export async function requireServiceSpendingBuilds(hre: HardhatRuntimeEnvironmen
 
 /**
  * The rules of `PublishingConviction` 10.4.0 and of the
- * `PublishingPoolReductionStorage` it writes (see `requireServiceSpendingBuilds`):
- * the storage the Hub names is kept, and no `StakingV10` or `StakingKPI` older
- * than 10.2.0 is left beside it; a `PublishingConviction` from 10.4.0 on is left
- * only beside a `ServiceSubscriptions` from 1.4.0 on and a `StakingV10` and a
- * `StakingKPI` from 10.2.0 on. Each version is the one the Hub will name once
- * the run's contracts are registered.
+ * `PublishingPoolReductionStorage` it writes (see `requireServiceSpendingBuilds`).
+ * The Hub names a storage now, or 052g deploys and registers the first one, in
+ * this run or a later one, so no `StakingV10` or `StakingKPI` older than 10.2.0
+ * is left in either case, and a `PublishingConviction` from 10.4.0 on is left
+ * only beside a `ServiceSubscriptions` from 1.4.0 on. Each version is the one
+ * the Hub will name once the run's contracts are registered; a reused
+ * `StakingKPI`, as a reused `StakingV10`, must be the one the Hub names.
  */
 async function requirePublishingPoolReductions(
   hre: HardhatRuntimeEnvironment,
@@ -287,44 +302,33 @@ async function requirePublishingPoolReductions(
       ? 'Deploy from a checkout whose builds are all at those versions or later.'
       : 'Then run the deploy again.');
 
-  const storage = await reusedDeployment(hre, 'PublishingPoolReductionStorage');
-  if (storage) await requireRegistered(hre, 'PublishingPoolReductionStorage', storage.address);
-  // Reused, so registered (checked above); otherwise this run deploys one, and registers it.
-  const named = storage ? storage.address : await hubNames(hre, 'PublishingPoolReductionStorage');
-  if (storage === undefined && named !== undefined) {
-    throw new Error(
-      `The Hub on ${hre.network.name} names PublishingPoolReductionStorage ${named}, and this run would deploy ` +
-        'another and register it in its place. It is never replaced: a new one starts empty, so every epoch the ' +
-        "recorded spends reduced would pay them twice, from the publishing pool and from the query/inference pool. " +
-        `Record it in ${file} (contracts.PublishingPoolReductionStorage, at ${named}, deployed true), so this run ` +
-        'reuses it, and run the deploy again.',
-    );
-  }
+  const kpi = await reusedDeployment(hre, 'StakingKPI');
+  if (kpi) await requireRegistered(hre, 'StakingKPI', kpi.address);
+
+  const named = await requireReductionStorage(hre, publishing);
 
   const stakingAfter: { version: string; address?: string } = reusedStaking ?? {
     version: await checkoutVersion(hre, 'StakingV10'),
   };
-  const kpiAfter: { version: string; address?: string } = (await reusedDeployment(hre, 'StakingKPI')) ?? {
+  const kpiAfter: { version: string; address?: string } = kpi ?? {
     version: await checkoutVersion(hre, 'StakingKPI'),
   };
   const readers = [
     { name: 'StakingV10', after: stakingAfter },
     { name: 'StakingKPI', after: kpiAfter },
   ];
+  const old = readers.filter((r) => !versionAtLeast(r.after.version, [10, 2, 0]));
 
-  if (named !== undefined) {
-    const old = readers.filter((r) => !versionAtLeast(r.after.version, [10, 2, 0]));
-    if (old.length > 0) {
-      throw new Error(
-        `The Hub on ${hre.network.name} names PublishingPoolReductionStorage ${named}, so StakingV10 and StakingKPI ` +
-          'must be 10.2.0 or later there for good, but this run would leave ' +
-          old.map((r) => `${r.name} ${r.after.version} (${where(r.after.address)})`).join(' and ') +
-          `, which ${old.length > 1 ? 'do' : 'does'} not read it, so each epoch it reduced would count in full: a ` +
-          'StakingV10 would pay the spends recorded there twice, from the publishing pool and from the ' +
-          'query/inference pool, and a StakingKPI would report more than a claim pays. ' +
-          redeploy(old),
-      );
-    }
+  if (named !== undefined && old.length > 0) {
+    throw new Error(
+      `The Hub on ${hre.network.name} names PublishingPoolReductionStorage ${named}, so StakingV10 and StakingKPI ` +
+        'must be 10.2.0 or later there for good, but this run would leave ' +
+        old.map((r) => `${r.name} ${r.after.version} (${where(r.after.address)})`).join(' and ') +
+        `, which ${old.length > 1 ? 'do' : 'does'} not read it, so each epoch it reduced would count in full: a ` +
+        'StakingV10 would pay the spends recorded there twice, from the publishing pool and from the ' +
+        'query/inference pool, and a StakingKPI would report more than a claim pays. ' +
+        redeploy(old),
+    );
   }
 
   if (versionAtLeast(publishing.version, [10, 4, 0])) {
@@ -332,7 +336,7 @@ async function requirePublishingPoolReductions(
       ...(versionAtLeast(subscriptions.version, [1, 4, 0])
         ? []
         : [{ name: 'ServiceSubscriptions', after: subscriptions, needs: '1.4.0' }]),
-      ...readers.filter((r) => !versionAtLeast(r.after.version, [10, 2, 0])).map((r) => ({ ...r, needs: '10.2.0' })),
+      ...old.map((r) => ({ ...r, needs: '10.2.0' })),
     ];
     if (missing.length > 0) {
       throw new Error(
@@ -348,4 +352,96 @@ async function requirePublishingPoolReductions(
       );
     }
   }
+
+  if (old.length > 0) {
+    throw new Error(
+      `The Hub on ${hre.network.name} names no PublishingPoolReductionStorage yet. 052g deploys the first one and ` +
+        'registers it, in this run or a later one, and the Hub never names one beside a StakingV10 or StakingKPI ' +
+        'older than 10.2.0, which do not read it: once a PublishingConviction from 10.4.0 on records spends there, ' +
+        'each epoch they reduced would count in full. So both come to 10.2.0 or later first, but this run would ' +
+        'leave ' +
+        old.map((r) => `${r.name} ${r.after.version} (${where(r.after.address)})`).join(' and ') +
+        '. ' +
+        redeploy(old),
+    );
+  }
+}
+
+/**
+ * The `PublishingPoolReductionStorage` the Hub names, checked against the
+ * deployments file, or undefined where the Hub names none and this run deploys
+ * the network's first (052g). The storage holds every base spend recorded so
+ * far, and a new one starts empty, so it is never redeployed or replaced:
+ *   - a recorded storage is reused, never redeployed (`deployed: false` is
+ *     refused), and must be the one the Hub names: one the Hub names no more, or
+ *     not yet, is registered again by the Hub owner, or by the Hub transaction
+ *     of the run that deployed it;
+ *   - a storage the Hub names and the file does not record is recorded, so the
+ *     run reuses it;
+ *   - where neither names one, a `PublishingConviction` from 10.4.0 on that the
+ *     Hub names already ran without the storage it records spends in, which the
+ *     deploy never leaves: the storage it had is registered again, or, only on a
+ *     network that never had one, that `PublishingConviction` is redeployed, so
+ *     the run registers it with the network's first storage in one Hub
+ *     transaction. A run by a tag that does not reach 052g would otherwise leave
+ *     it without one, and any other would register an empty one beside it.
+ */
+async function requireReductionStorage(
+  hre: HardhatRuntimeEnvironment,
+  publishing: { version: string; address?: string },
+): Promise<string | undefined> {
+  const name = 'PublishingPoolReductionStorage';
+  const file = `deployments/${hre.network.name}_contracts.json`;
+  const hubAddress = hre.helpers.contractDeployments.contracts['Hub'].evmAddress;
+  const never =
+    `A ${name} is never redeployed or replaced: it holds every base spend recorded so far, and a new one starts ` +
+    'empty, so every epoch those spends reduced would pay them twice, from the publishing pool and from the ' +
+    'query/inference pool.';
+  const record = hre.helpers.contractDeployments.contracts[name] as { evmAddress?: string; deployed?: boolean } | undefined;
+  const recorded =
+    record?.evmAddress !== undefined && !/^0x0{40}$/i.test(record.evmAddress) ? record.evmAddress : undefined;
+  const named = await hubNames(hre, name);
+
+  if (recorded !== undefined) {
+    if (!record?.deployed) {
+      throw new Error(
+        `${file} records ${name} at ${recorded} with deployed false, so this run would deploy a new one in its ` +
+          `place. ${never} Set contracts.${name}.deployed back to true, so this run reuses it, and run the deploy again.`,
+      );
+    }
+    if (named === undefined || named.toLowerCase() !== recorded.toLowerCase()) {
+      throw new Error(
+        `${file} records ${name} at ${recorded}, but the Hub ${hubAddress} ` +
+          `${named === undefined ? `names no ${name}` : `names ${named}`}. ${never} ` +
+          (named === undefined
+            ? 'Send the Hub transaction the run that deployed it printed, if it was never sent, or have the Hub owner ' +
+              `register it again (Hub.setContractAddress("${name}", ${recorded})), and run the deploy again.`
+            : `Record the one the Hub names (contracts.${name}, at ${named}, deployed true) if it holds the spends, ` +
+              'or have the Hub owner name the recorded one again if that one does, and run the deploy again.'),
+      );
+    }
+    await reusedDeployment(hre, name);
+    return recorded;
+  }
+
+  if (named !== undefined) {
+    throw new Error(
+      `The Hub on ${hre.network.name} names ${name} ${named}, and this run would deploy another and register it in ` +
+        `its place. ${never} Record it in ${file} (contracts.${name}, at ${named}, deployed true), so this run ` +
+        'reuses it, and run the deploy again.',
+    );
+  }
+
+  if (publishing.address !== undefined && versionAtLeast(publishing.version, [10, 4, 0])) {
+    throw new Error(
+      `The Hub ${hubAddress} on ${hre.network.name} names PublishingConviction ${publishing.version} at ` +
+        `${publishing.address}, which records the base spends of accounts scheduled in full in a ${name}, but it ` +
+        `names no ${name}, and ${file} records none. ${never} If this network had one, have the Hub owner register ` +
+        `it again and record it (contracts.${name}, at its address, deployed true), and run the deploy again. Only ` +
+        'if it never had one, set contracts.PublishingConviction.deployed to false, so this run deploys it with the ' +
+        "network's first storage and registers both in the same Hub transaction.",
+    );
+  }
+
+  return undefined;
 }
