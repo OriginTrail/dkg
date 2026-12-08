@@ -4,6 +4,14 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ## [Unreleased]
 
+### Changed
+
+- `GET /api/diagnostics/rpc-usage` reports `consumerVocabularyVersion` 5:
+  its consumer labels add the contract reads behind
+  `GET /api/marketplace/seller/earnings` (an epoch's operator fee, and the
+  split a claim made of the node's reward) and the `EpochStorageV8` Hub
+  lookup (#4077). A tool that pins those labels should accept version 5.
+
 ### Fixed
 
 - A git-based update whose build fails now logs the last 30 lines of stdout
