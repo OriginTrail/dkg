@@ -212,13 +212,18 @@ export class SwmAuthorInventoryPersistenceV1 {
   }
 
   listScopes() {
+    return Object.freeze(this.listHeads().map(({ scope }) => scope));
+  }
+
+  /** Every stored head with its scope, without reading any rows. */
+  listHeads() {
     const query = this.host.prepare(INVENTORY_V1_STATEMENT_SQL.listSwmAuthorHeads);
     const rows = this.host.statement(() => query.all() as SqlRowV1[]);
     try {
       return Object.freeze(rows.map(row => decodeStoredHead(row,
         assertBoundedSqlBlobV1(row.inventory_scope_digest, 32, 32, 'inventory scope'),
         assertBoundedSqlBlobV1(row.author_address, 20, 20, 'inventory author'),
-      ).scope));
+      )));
     } catch (cause) {
       throw this.host.error('swm-inventory-database-corrupt', 'stored SWM author discovery head is invalid', { cause });
     }

@@ -89,10 +89,10 @@ describe('RFC-64 SWM author inventory producer', () => {
     const first = await maintainRfc64SwmAuthorInventoryV1(inventory, input(ROW_A));
     expect(first.snapshot.head.objectType).toBe(SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1);
     const home = directories[0]!;
-    expect(planRfc64InventoryRollbackV1(home, 6).action).toBe('none');
+    expect(planRfc64InventoryRollbackV1(home, 6).action).toBe('downgrade');
     inventory.close();
     const legacyReady = await prepareRfc64InventoryForRollbackV1(home, 6);
-    expect(legacyReady.outcome).toBe('compatible');
+    expect(legacyReady.outcome).toBe('downgraded');
     legacyReady.release();
     const writer = await openInventoryV1(home);
     foundations.push(writer);
@@ -112,6 +112,11 @@ describe('RFC-64 SWM author inventory producer', () => {
         .rejects.toMatchObject({ reason: 'incompatible-inventory-head' });
     }
     expect(beforeChange).not.toHaveBeenCalled();
+    // A target that reads schema v7 also reads the larger local head.
+    expect(planRfc64InventoryRollbackV1(home, 7).action).toBe('none');
+    const kept = await prepareRfc64InventoryForRollbackV1(home, 7);
+    expect(kept.outcome).toBe('compatible');
+    kept.release();
     const reopened = await openInventoryV1(home);
     foundations.push(reopened);
     const persisted = reopened.readSwmAuthorInventorySnapshotV1(SCOPE_DIGEST, AUTHOR)!;

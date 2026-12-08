@@ -27,12 +27,21 @@ export const RFC64_UNIT_TESTS = [
   "test/rfc64-inventory-v1-rollback.test.ts",
   "test/rfc64-inventory-v1-candidates.test.ts",
   "test/rfc64-inventory-v1-applied-head.test.ts",
+  "test/paged-inventory.test.ts",
+  "test/paged-inventory-authority.test.ts",
+  // The flat and paged inventory writers share one mutation coordinator.
+  "test/swm-author-inventory-coordinator.test.ts",
+  // A registered private graph's catalog keeps projecting once its share inventory moves to pages.
+  "test/rfc64-paged-private-catalog-projection.test.ts",
+  "test/paged-inventory-scale.test.ts",
   "test/rfc64-swm-author-inventory-persistence-v1.test.ts",
   "test/rfc64-swm-author-inventory-stored-rows.test.ts",
   "test/rfc64-owed-share-inventory-store-v1.test.ts",
   "test/rfc64-swm-author-inventory-producer-v1.test.ts",
   // The 8 MiB and 64 MiB size-limit cases, split out so the shard plan can weigh them.
   "test/rfc64-swm-author-inventory-capacity-v1.test.ts",
+  // How full each share inventory is, read from the signed heads alone.
+  "test/rfc64-swm-inventory-size-v1.test.ts",
   "test/rfc64-swm-catalog-durable-asset-resolver-v1.test.ts",
   "test/rfc64-swm-inventory-catalog-reconciler-v1.test.ts",
   "test/rfc64-swm-inventory-settlement-outlook-v1.test.ts",

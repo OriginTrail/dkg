@@ -25,6 +25,18 @@ import { usePreview } from './usePreview.js';
 
 const sourceName = (s: Source) => (s.kind === 'account' ? copy('source.account', { id: s.accountId }) : copy('source.wallet'));
 
+/**
+ * Whether a plan confirmed again asks what the held one asked: the same plan from the same epoch, adding the same
+ * amounts to the running epoch, or nothing alike. A retry sends the held addition (or none once the running epoch shows
+ * it), so one that would add other amounts, as the gate shows once the running epoch was read again, is a confirmation
+ * of its own: what goes is what the gate shows.
+ */
+function sameTerms(held: Confirming, again: Confirming): boolean {
+  return held.kind === 'plan' && again.kind === 'plan' && held.fromEpoch === again.fromEpoch
+    && JSON.stringify(held.plan) === JSON.stringify(again.plan)
+    && JSON.stringify(held.addNow ?? null) === JSON.stringify(again.addNow ?? null);
+}
+
 /** A funding whose outcome is unknown: what the epoch's subscription shows, and the one step that allows. */
 export function FundingUnknown({ id, held, onBack, onDone }: {
   id: number; held: Extract<Confirmed, { kind: 'unknown' }>; onBack: () => void; onDone: () => void;
@@ -136,8 +148,16 @@ export function FundFlow({ catalog, funding, initial, fundsEpoch, onboarding, on
     setPhase({ kind: 'confirm', confirming: { kind: 'fund', request: funds, preview: answered.preview, plan: planOf(funds), fromEpoch: funds.epoch + 1 } });
   };
 
-  /** Hand the confirmation to the coordinator; one it refused before is done with. */
+  /**
+   * Hand the confirmation to the coordinator; one it refused before is done with. A plan not saved, confirmed again on
+   * the same terms (the same addition to the running epoch included), is the same save sent again in its own place in
+   * line: an addition whose answer was lost is then sent only if that epoch does not show it, so it is never paid twice.
+   */
   const confirm = (confirming: Confirming) => {
+    if (id !== null && held?.kind === 'plan' && held.save === 'failed' && sameTerms(held.confirming, confirming)) {
+      fundings.retryPlan(id);
+      return;
+    }
     if (id !== null) fundings.dismiss(id);
     const next = fundings.confirm(confirming);
     setPhase({ kind: 'held', id: next });

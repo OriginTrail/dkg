@@ -86,6 +86,101 @@ describe('marketplace Plans › This epoch', () => {
     });
   });
 
+  it('adds to the running epoch once when a save whose answer was lost is confirmed again', async () => {
+    const node = useNode('active');
+    const toNode = globalThis.fetch;
+    // The node takes the first save; its answer is lost, and so are the reads that would tell whether it landed.
+    let losing = false;
+    vi.stubGlobal('fetch', (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const path = new URL(url, 'http://fixture.localhost').pathname;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'POST' && path === '/api/marketplace/plan/changes' && node.writes.length === 0) {
+        await toNode(input, init);
+        losing = true;
+        throw new TypeError('Failed to fetch');
+      }
+      if (losing && method === 'GET' && (path === '/api/marketplace/plan' || path === '/api/marketplace/subscriptions')) throw new TypeError('Failed to fetch');
+      return toNode(input, init);
+    }) as typeof fetch);
+    const c = await render(plans());
+    await waitForText(c, 'Not on your plan yet');
+    await click(byTestId(c, `mkt-addplan-${FIXTURE_IDS.mistral24b}`));
+    await click(byTestId(c, 'mkt-compose-continue'));
+    await click(byTestId(c, 'mkt-gate-start-now')!.querySelector('input'));
+    await click(byTestId(c, 'mkt-gate-confirm'));
+    await waitUntil(() => node.writes.length === 1 && text(c, 'mkt-confirm-gate').includes('Can\'t reach this node right now')
+      && !(byTestId(c, 'mkt-gate-confirm') as HTMLButtonElement).disabled, 'the save to come back unsettled');
+    expect((byTestId(c, 'mkt-gate-start-now')!.querySelector('input') as HTMLInputElement).checked).toBe(true);
+
+    // The node answers again; Confirm on the same terms saves the plan, and pays for epoch 664 no second time.
+    losing = false;
+    await click(byTestId(c, 'mkt-gate-confirm'));
+    await waitUntil(() => node.writes.length === 2, 'the plan to be saved again');
+    const sent = node.writes.map((w) => w.body as { addNow?: unknown });
+    expect(sent[0]!.addNow).toMatchObject({ epoch: 664, services: [{ serviceId: FIXTURE_IDS.mistral24b, value: '1000000000000000000' }] });
+    expect(sent[1]!.addNow).toBeUndefined();
+    const epoch = await (await toNode('/api/marketplace/subscriptions?epoch=664')).json() as { subscriptions: Array<{ epoch: number; budgets: Array<{ serviceId: string; value: string }> }> };
+    const budget = epoch.subscriptions.find((s) => s.epoch === 664)!.budgets.find((b) => b.serviceId === FIXTURE_IDS.mistral24b);
+    expect(budget?.value).toBe('1000000000000000000');
+  });
+
+  it('sends what the gate shows when a refused save is confirmed again after a top-up raised the running epoch', async () => {
+    const node = useNode('active');
+    const toNode = globalThis.fetch;
+    // Each plan save as sent, the refused one too; a top-up waits on its way until it is let go.
+    const saves: Array<{ addNow?: { services: Array<{ serviceId: string; value: string }> } }> = [];
+    let topUpSent = false;
+    let letTopUpGo = () => {};
+    const topUpOnItsWay = new Promise<void>((resolve) => { letTopUpGo = resolve; });
+    vi.stubGlobal('fetch', (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const path = new URL(url, 'http://fixture.localhost').pathname;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'POST' && path.endsWith('/top-up')) {
+        topUpSent = true;
+        await topUpOnItsWay;
+      }
+      if (method === 'POST' && path === '/api/marketplace/plan/changes') {
+        saves.push(JSON.parse(String(init?.body)));
+        // The node refuses the first save outright: nothing of it lands.
+        if (saves.length === 1) return new Response(JSON.stringify({ error: 'RateLimited()', code: 'RateLimited', retryable: true }), { status: 429, headers: { 'Content-Type': 'application/json' } });
+      }
+      return toNode(input, init);
+    }) as typeof fetch);
+    const c = await render(plans());
+    await waitForText(c, 'Not on your plan yet');
+    // A top-up adds 0.4 TRAC of mistral24b to epoch 664; its answer is on its way when its form is left.
+    await click(byTestId(c, `mkt-addon-${FIXTURE_IDS.mistral24b}`));
+    await type(byTestId(c, 'mkt-topup-amount'), '0.4');
+    await waitUntil(() => !(byTestId(c, 'mkt-topup-confirm') as HTMLButtonElement).disabled, 'the top-up\'s dry run');
+    await click(byTestId(c, 'mkt-topup-confirm'));
+    await waitUntil(() => topUpSent, 'the top-up to be sent');
+
+    // The plan change also adds mistral24b to epoch 664 at the plan's 1 TRAC; the node refuses it.
+    await click(byTestId(c, `mkt-addplan-${FIXTURE_IDS.mistral24b}`));
+    await click(byTestId(c, 'mkt-compose-continue'));
+    await click(byTestId(c, 'mkt-gate-start-now')!.querySelector('input'));
+    expect(text(c, 'mkt-gate-confirm')).toBe('Save the plan and pay 1 TRAC now');
+    await click(byTestId(c, 'mkt-gate-confirm'));
+    const gateError = () => byTestId(c, 'mkt-confirm-gate')?.querySelector('[data-testid="mkt-error-card"]')?.getAttribute('data-code');
+    await waitUntil(() => saves.length === 1 && gateError() === 'RateLimited' && !(byTestId(c, 'mkt-gate-confirm') as HTMLButtonElement).disabled, 'the save to be refused');
+
+    // The top-up lands and the page reads epoch 664 again: the gate asks for what is left, and Confirm sends that.
+    letTopUpGo();
+    await waitUntil(() => text(c, 'mkt-gate-confirm') === 'Save the plan and pay 0.6 TRAC now', 'the gate to show what is left to add');
+    await click(byTestId(c, 'mkt-gate-confirm'));
+    await waitUntil(() => saves.length === 2 && node.writes.some((w) => w.path === '/api/marketplace/plan/changes'), 'the plan to be saved');
+    expect(saves.map((s) => s.addNow?.services.map((x) => [x.serviceId, x.value]))).toEqual([
+      [[FIXTURE_IDS.mistral24b, '1000000000000000000']],
+      [[FIXTURE_IDS.mistral24b, '600000000000000000']],
+    ]);
+    const epoch = await (await toNode('/api/marketplace/subscriptions?epoch=664')).json() as { subscriptions: Array<{ epoch: number; budgets: Array<{ serviceId: string; value: string }> }> };
+    const budget = epoch.subscriptions.find((s) => s.epoch === 664)!.budgets.find((b) => b.serviceId === FIXTURE_IDS.mistral24b);
+    expect(budget?.value).toBe('1000000000000000000');
+    expect(c.textContent).not.toContain(MISSING_COPY);
+  });
+
   it('stops renewing after saying what it stops, and extends the plan from the next epoch', async () => {
     const node = useNode('active');
     const c = await render(plans());

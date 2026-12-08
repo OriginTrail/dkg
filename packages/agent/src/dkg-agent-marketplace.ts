@@ -9,13 +9,9 @@
  * durable outbox, since a request that waited would expire anyway.
  */
 
-import { PROTOCOL_MARKETPLACE_QUOTE, PROTOCOL_MARKETPLACE_SERVE, createOperationContext } from '@origintrail-official/dkg-core';
+import { PROTOCOL_MARKETPLACE_QUOTE, PROTOCOL_MARKETPLACE_SERVE } from '@origintrail-official/dkg-core';
 import { marketplaceChainOf, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
-import { localContextGraphIdMatchesCommittedNameHash } from './context-graph-binding-state.js';
-import type { DKGAgent } from './dkg-agent.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
-import { finalizedPublishPolicyIsFreshV1, readFinalizedContextGraphPolicyV1 } from './dkg-agent-cg-registry.js';
-import { ON_CHAIN_PUBLISH_POLICY_CACHE_TTL_MS } from './dkg-agent-constants.js';
 
 export type MarketplaceMessage = 'quote' | 'serve';
 
@@ -31,55 +27,6 @@ export class MarketplaceAgentMethods extends DKGAgentBase {
   /** The chain's marketplace, or `null` when the chain has none (no chain configured). */
   marketplaceChain(): MarketplaceChainAdapter | null {
     return marketplaceChainOf(this.chain);
-  }
-
-  /**
-   * A context graph's access policy and owner now, both from one finalized authority snapshot of the graph this id is
-   * registered as: active, and bound to the name the chain committed. Never from the policy cache, whose keys mix slot
-   * numbers with local names (a local graph named "42" would take slot 42's entry), nor from local metadata, which can
-   * lag a transfer.
-   * - `accessPolicy` (0 public, 1 private) never changes on chain: a projection served stale still says it.
-   * - `owner`, lowercased, moves on chain: only a projection served fresh says it.
-   * `undefined` when the index cannot tell (none, a graph not registered, inactive or bound to another name, an unread
-   * projection): a caller deciding what this node may do with the graph fails closed.
-   */
-  async getContextGraphOnChainAccess(
-    this: DKGAgent,
-    contextGraphId: string,
-    options: { signal?: AbortSignal; maxAgeMs?: number } = {},
-  ): Promise<{ accessPolicy: 0 | 1; owner?: string } | undefined> {
-    const { signal } = options;
-    if (
-      this.chain?.contextGraphAuthorityIndexRevisionReader?.readContextGraphAuthorityIndexSnapshots === undefined
-      || typeof this.readFinalizedContextGraphAuthoritySnapshotV1 !== 'function'
-    ) return undefined;
-    // Through its registration, a number too: a local graph named "42" may be bound to another slot than 42.
-    const binding = typeof this.resolveContextGraphRegistrationBinding === 'function'
-      ? await this.resolveContextGraphRegistrationBinding(contextGraphId, { signal }).catch(() => null)
-      : null;
-    if (binding?.kind !== 'registered') return undefined;
-    const onChainId = binding.onChainId.toString();
-    const read = await readFinalizedContextGraphPolicyV1(
-      {
-        readSnapshot: (id, readOptions) => this.readFinalizedContextGraphAuthoritySnapshotV1(id, { ...readOptions, signal }),
-        isWireIdKeyedSubscription: (localId) => this.isWireIdKeyedSubscription(localId),
-        warn: (ctx, message) => this.log.warn(ctx, message),
-      },
-      contextGraphId,
-      onChainId,
-      BigInt(onChainId),
-      createOperationContext('resolve'),
-    );
-    if (read.kind !== 'policies') return undefined;
-    // A name bound to the slot of its own number is still a name, checked against the one the chain committed: only a
-    // bare slot reference goes unchecked (the shared read skips the check whenever the two strings are equal).
-    if (
-      binding.provenance !== 'numeric-id'
-      && !localContextGraphIdMatchesCommittedNameHash(contextGraphId, read.nameHash, (localId) => this.isWireIdKeyedSubscription(localId))
-    ) return undefined;
-    // Ownership moves on chain, as the publish bit does: it is taken only from a projection served fresh.
-    const fresh = finalizedPublishPolicyIsFreshV1(read.served, options.maxAgeMs ?? ON_CHAIN_PUBLISH_POLICY_CACHE_TTL_MS);
-    return { accessPolicy: read.accessPolicy, ...(fresh ? { owner: read.owner.toLowerCase() } : {}) };
   }
 
   /**
