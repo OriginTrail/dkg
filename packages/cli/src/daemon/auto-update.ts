@@ -612,30 +612,60 @@ let _updateInProgress = false;
 let _lockToken: string | null = null;
 export type UpdateStatus = "updated" | "up-to-date" | "failed";
 
+/** A lock older than this is stale: by its token's time, or by the file's age when the token has none. */
+const UPDATE_LOCK_STALE_MS = 15 * 60 * 1000;
+
+/** Removes a stale lock. False (logged) when it cannot, so the caller fails closed instead of retrying forever. */
+function removeStaleUpdateLock(lockPath: string, log: (msg: string) => void): boolean {
+  try {
+    _autoUpdateIo.unlinkSync(lockPath);
+    return true;
+  } catch (err: any) {
+    if (err?.code === "ENOENT") return true;
+    log(`Auto-update: could not remove a stale update lock (${err?.code ?? err?.message}), skipping`);
+    return false;
+  }
+}
+
 export async function acquireUpdateLock(log: (msg: string) => void): Promise<boolean> {
-  const { releasesDir, mkdir, openSync, closeSync, writeFileSync, readFileSync, unlinkSync } = _autoUpdateIo;
+  const { releasesDir, mkdir, openSync, closeSync, writeFileSync, readFileSync, unlinkSync, stat } = _autoUpdateIo;
   const lockPath = join(releasesDir(), ".update.lock");
+  let created = false;
+  let fd: number | null = null;
   try {
     await mkdir(releasesDir(), { recursive: true });
     const token = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2, 10)}`;
-    const fd = openSync(lockPath, "wx");
+    fd = openSync(lockPath, "wx");
+    created = true;
     writeFileSync(fd, token);
-    closeSync(fd);
+    const written = fd;
+    fd = null; // closeSync frees the descriptor even when it throws: never close it twice
+    closeSync(written);
     _lockToken = token;
     return true;
   } catch (err: any) {
-    if (err.code === "EEXIST") {
+    if (created) {
+      // We made the file but our token never landed (for example ENOSPC on a
+      // full disk). Remove it, or every later attempt reads an empty lock.
+      if (fd !== null) {
+        try { closeSync(fd); } catch {}
+      }
+      try { unlinkSync(lockPath); } catch {}
+    } else if (err.code === "EEXIST") {
       try {
         const raw = String(readFileSync(lockPath, "utf-8")).trim();
         const parts = raw.split(":");
         const pidStr = parts[0] ?? raw;
         const lockPid = parseInt(pidStr, 10);
-        const lockTime = parseInt(parts[1] ?? "0", 10);
-        const STALE_MS = 15 * 60 * 1000; // 15 minutes
-        if (lockTime && Date.now() - lockTime > STALE_MS) {
-          try {
-            unlinkSync(lockPath);
-          } catch {}
+        let lockTime = parseInt(parts[1] ?? "0", 10);
+        // An empty or malformed token has no time: judge it by the file's age.
+        const byFileAge = !lockTime;
+        if (byFileAge) lockTime = (await stat(lockPath)).mtimeMs;
+        if (Date.now() - lockTime > UPDATE_LOCK_STALE_MS) {
+          if (!removeStaleUpdateLock(lockPath, log)) return false;
+          if (byFileAge) {
+            log(`Auto-update: removed a stale ${raw ? "malformed" : "empty"} update lock (last written ${new Date(lockTime).toISOString()}), retrying`);
+          }
           return acquireUpdateLock(log);
         }
         if (lockPid === process.pid) {
@@ -649,12 +679,11 @@ export async function acquireUpdateLock(log: (msg: string) => void): Promise<boo
             return false;
           } catch {
             // Lock holder is dead, remove stale lock
-            try {
-              unlinkSync(lockPath);
-            } catch {}
+            if (!removeStaleUpdateLock(lockPath, log)) return false;
             return acquireUpdateLock(log);
           }
         }
+        // A fresh lock with no owner may still be mid-write: fail closed below.
       } catch {
         /* can't read lock */
       }

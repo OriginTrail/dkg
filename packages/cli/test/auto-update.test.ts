@@ -1,4 +1,9 @@
 import { createHash } from 'node:crypto';
+import {
+  existsSync as fileExists, mkdtempSync, readFileSync as readFileText, rmSync, utimesSync, writeFileSync as writeFileText,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import type { AutoUpdateConfig } from '../src/config.js';
 import { _autoUpdateIo } from '../src/daemon.js';
@@ -195,12 +200,14 @@ function restoreIo() {
 }
 
 import {
+  acquireUpdateLock,
   checkForNewCommitWithStatus,
   checkForUpdate,
   formatAutoUpdateTagVerificationWarning,
   normalizeGitRefInput,
   performUpdate,
   performNpmUpdate,
+  releaseUpdateLock,
   resolveAutoUpdateGitRef,
   resolveAutoUpdateGitRefPlan,
 } from '../src/daemon.js';
@@ -2565,5 +2572,151 @@ describe('createGitUpdateRunCheck (end-to-end polling wiring)', () => {
     expect(onRestart).not.toHaveBeenCalled();
     expect(logs.some((m) => m.includes('superseded'))).toBe(true);
     expect(lastUpdateCheck.latestCommit).toBe('bbb2222'); // detect recorded the then-available tip
+  });
+});
+
+describe('acquireUpdateLock: lock file recovery', () => {
+  // Real files in a temp releases dir; only the failures go through the seam.
+  const OTHER_PID = 424242;
+  const NOV_27 = new Date('2026-11-27T15:24:15Z');
+  let dir: string;
+  let lockPath: string;
+  let logs: string[];
+  const log = (msg: string) => { logs.push(msg); };
+
+  beforeEach(() => {
+    restoreIo();
+    dir = mkdtempSync(join(tmpdir(), 'dkg-update-lock-'));
+    lockPath = join(dir, '.update.lock');
+    logs = [];
+    _autoUpdateIo.releasesDir = () => dir;
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    Object.assign(_autoUpdateIo, origIo, { releasesDir: () => dir });
+    await releaseUpdateLock(); // forget the token a passing test took
+    restoreIo();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  function writeLock(content: string, lastWritten: Date): void {
+    writeFileText(lockPath, content);
+    utimesSync(lockPath, lastWritten, lastWritten);
+  }
+
+  /** Whole seconds, so a coarse file-system clock keeps the exact time. */
+  function minutesAgo(minutes: number): Date {
+    return new Date(Math.floor((Date.now() - minutes * 60_000) / 1000) * 1000);
+  }
+
+  function holdsLock(): boolean {
+    return fileExists(lockPath) && readFileText(lockPath, 'utf-8').startsWith(`${process.pid}:`);
+  }
+
+  function lockHolder(state: 'alive' | 'exited') {
+    const realKill = process.kill.bind(process);
+    return vi.spyOn(process, 'kill').mockImplementation(((pid: number, signal?: string | number) => {
+      if (pid !== OTHER_PID) return realKill(pid, signal);
+      if (state === 'alive') return true;
+      throw Object.assign(new Error('kill ESRCH'), { code: 'ESRCH' });
+    }) as typeof process.kill);
+  }
+
+  function fsError(code: string, syscall: string): Error {
+    return Object.assign(new Error(`${code}: ${syscall} failed`), { code });
+  }
+
+  it('removes the lock it created when writing the token fails, so the next attempt takes it', async () => {
+    const closed: number[] = [];
+    _autoUpdateIo.closeSync = ((fd: number) => { closed.push(fd); origIo.closeSync(fd); }) as any;
+    _autoUpdateIo.writeFileSync = (() => { throw fsError('ENOSPC', 'write'); }) as any;
+
+    expect(await acquireUpdateLock(log)).toBe(false);
+    expect(fileExists(lockPath)).toBe(false);
+    expect(closed).toHaveLength(1);
+    expect(logs).toEqual(['Auto-update: could not acquire lock (ENOSPC), skipping']);
+
+    _autoUpdateIo.writeFileSync = origIo.writeFileSync;
+    expect(await acquireUpdateLock(log)).toBe(true);
+    expect(holdsLock()).toBe(true);
+    await releaseUpdateLock();
+    expect(fileExists(lockPath)).toBe(false);
+  });
+
+  it('removes the lock it created when closing it fails, without closing it twice', async () => {
+    const closed: number[] = [];
+    _autoUpdateIo.closeSync = ((fd: number) => {
+      closed.push(fd);
+      origIo.closeSync(fd);
+      throw fsError('EIO', 'close');
+    }) as any;
+
+    expect(await acquireUpdateLock(log)).toBe(false);
+    expect(fileExists(lockPath)).toBe(false);
+    expect(closed).toHaveLength(1);
+    expect(logs).toEqual(['Auto-update: could not acquire lock (EIO), skipping']);
+  });
+
+  it.each([
+    ['an empty', 'empty', ''],
+    ['a malformed', 'malformed', 'not-a-lock-token'],
+  ])('clears %s lock last written over 15 minutes ago, logs it once and takes the lock', async (_label, kind, content) => {
+    writeLock(content, NOV_27);
+
+    expect(await acquireUpdateLock(log)).toBe(true);
+    expect(holdsLock()).toBe(true);
+    expect(logs).toEqual([
+      `Auto-update: removed a stale ${kind} update lock (last written 2026-11-27T15:24:15.000Z), retrying`,
+    ]);
+  });
+
+  it('keeps failing closed on an empty lock written in the last 15 minutes, which may be mid-write', async () => {
+    writeLock('', minutesAgo(14));
+
+    expect(await acquireUpdateLock(log)).toBe(false);
+    expect(readFileText(lockPath, 'utf-8')).toBe('');
+    expect(logs).toEqual(['Auto-update: could not acquire lock (EEXIST), skipping']);
+  });
+
+  it('still takes over a lock whose token is older than 15 minutes, even from a live holder', async () => {
+    const kill = lockHolder('alive');
+    writeLock(`${OTHER_PID}:${Date.now() - 16 * 60_000}:abcd1234`, new Date());
+
+    expect(await acquireUpdateLock(log)).toBe(true);
+    expect(holdsLock()).toBe(true);
+    expect(kill).not.toHaveBeenCalledWith(OTHER_PID, 0);
+    expect(logs).toEqual([]);
+  });
+
+  it('still takes over a fresh lock whose holder has exited', async () => {
+    const kill = lockHolder('exited');
+    writeLock(`${OTHER_PID}:${Date.now()}:abcd1234`, new Date());
+
+    expect(await acquireUpdateLock(log)).toBe(true);
+    expect(kill).toHaveBeenCalledWith(OTHER_PID, 0);
+    expect(holdsLock()).toBe(true);
+    expect(logs).toEqual([]);
+  });
+
+  it('still skips while a live holder has a fresh lock', async () => {
+    lockHolder('alive');
+    const token = `${OTHER_PID}:${Date.now()}:abcd1234`;
+    writeLock(token, new Date());
+
+    expect(await acquireUpdateLock(log)).toBe(false);
+    expect(readFileText(lockPath, 'utf-8')).toBe(token);
+    expect(logs).toEqual(['Auto-update: another update process holds the lock, skipping']);
+  });
+
+  it('fails closed without retrying when a stale lock cannot be removed', async () => {
+    let unlinks = 0;
+    _autoUpdateIo.unlinkSync = (() => { unlinks += 1; throw fsError('EACCES', 'unlink'); }) as any;
+    writeLock('', NOV_27);
+
+    expect(await acquireUpdateLock(log)).toBe(false);
+    expect(unlinks).toBe(1);
+    expect(fileExists(lockPath)).toBe(true);
+    expect(logs).toEqual(['Auto-update: could not remove a stale update lock (EACCES), skipping']);
   });
 });
