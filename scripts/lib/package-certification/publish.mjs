@@ -8,6 +8,7 @@ import { verifyReleaseTag } from '../release-policy.mjs';
 import { fileIdentity, verifyCertificate } from './bundle.mjs';
 import { run } from '../release-process.mjs';
 import { prepareReleaseEvidence } from '../release-evidence.mjs';
+import { NODE_CHANNELS, npmStage, stagePrepared } from './stage.mjs';
 
 function validateRegistry(registry) {
   if (!registry) return;
@@ -37,20 +38,22 @@ export function checkRegistrySet(manifest, readDist, { allowMissing = false } = 
     return { pkg, exists: true };
   });
 }
+// Each package's internal runtime dependencies (regular, optional and peer).
+function internalEdges(manifest) {
+  const names = new Set(manifest.packages.map(pkg => pkg.name));
+  return new Map(manifest.expectedPackages.map(({ name, dependencies: deps }) => [name,
+    Object.keys({ ...deps.dependencies, ...deps.optionalDependencies, ...deps.peerDependencies }).sort().filter(dependency => names.has(dependency))]));
+}
 // Publication exposes a dist-tag immediately. Publish every internal runtime
 // dependency first so a failed later command cannot strand an exposed consumer.
-function publicationOrder(manifest) {
+function publicationOrder(manifest, edges = internalEdges(manifest)) {
   const packages = new Map(manifest.packages.map(pkg => [pkg.name, pkg]));
-  const policies = new Map(manifest.expectedPackages.map(pkg => [pkg.name, pkg.dependencies]));
   const active = new Set(), visited = new Set(), ordered = [];
   const visit = name => {
     if (visited.has(name)) return;
     assert.ok(!active.has(name), `cyclic internal publication dependency: ${name}`);
     active.add(name);
-    const deps = policies.get(name);
-    for (const dependency of Object.keys({ ...deps.dependencies, ...deps.optionalDependencies, ...deps.peerDependencies }).sort()) {
-      if (packages.has(dependency)) visit(dependency);
-    }
+    for (const dependency of edges.get(name)) visit(dependency);
     active.delete(name);
     visited.add(name);
     ordered.push(packages.get(name));
@@ -65,8 +68,8 @@ function mutate(command, args) {
 // npm without a terminal: stdin is closed, so npm cannot fall back to its
 // interactive or web authentication prompt. The one-time code reaches npm in
 // its environment, never its arguments, and a failure carries npm's error code
-// only, never its output or arguments.
-function quietNpm(args, { otp, timeout = 60_000, mutation = false } = {}) {
+// only, never its output or arguments. `echo` also shows npm's stderr.
+function quietNpm(args, { otp, timeout = 60_000, mutation = false, cwd, echo = false } = {}) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
     key.toLowerCase() !== 'npm_config_otp' && (!mutation || key.toLowerCase() !== 'npm_config_fetch_retries')));
   // A 429 must reach the scheduler immediately, before another write starts.
@@ -74,10 +77,10 @@ function quietNpm(args, { otp, timeout = 60_000, mutation = false } = {}) {
   if (mutation) env.npm_config_fetch_retries = '0';
   if (otp) env.npm_config_otp = otp;
   return new Promise((resolve, reject) => {
-    const child = spawn('npm', args, { stdio: ['ignore', 'pipe', 'pipe'], env });
+    const child = spawn('npm', args, { stdio: ['ignore', 'pipe', 'pipe'], env, cwd });
     let stdout = '', stderr = '', timedOut = false;
     child.stdout.on('data', chunk => { stdout += chunk; });
-    child.stderr.on('data', chunk => { stderr += chunk; });
+    child.stderr.on('data', chunk => { stderr += chunk; if (echo) process.stderr.write(chunk); });
     const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, timeout);
     child.on('error', error => { clearTimeout(timer); reject(Object.assign(new Error('npm did not start'), { code: error.code })); });
     child.on('close', (status, signal) => {
@@ -211,11 +214,16 @@ export async function preparedRelease({
   askOtp = process.stdin.isTTY ? promptOtp : null, parallel = 8, settle = 4_000,
   gitRunner = (cmd, args) => run(cmd, args, { cwd: rootDir }),
   log = console.log, prepareEvidence = prepareReleaseEvidence,
+  staged = false, stager = npmStage(registry, quietNpm),
 }) {
   assert.ok(['publish', 'promote'].includes(mode));
   validateRegistry(registry);
   assert.ok(tags?.length > 0 && new Set(tags).size === tags.length && tags.every(t => /^[a-z][a-z0-9-]*$/.test(t)), 'invalid/duplicate dist-tags');
   if (mode === 'publish') assert.equal(tags.length, 1, 'publish accepts exactly one initial dist-tag');
+  if (staged) {
+    assert.equal(mode, 'publish', '--staged applies to publish-prepared only');
+    assert.ok(!NODE_CHANNELS.includes(tags[0]), `A staged release cannot carry the ${tags[0]} tag: nodes update from it, and npm approves each staged version on its own, so a partial approval could expose a package before its dependencies. Stage with canary, then move ${tags[0]} with release:promote once every version is published`);
+  }
   if (mode === 'promote' || tags.some(channel => ['latest', 'mainnet'].includes(channel))) {
     assert.ok(typeof evidenceFile === 'string' && evidenceFile, 'release decision file is required for promotion');
   }
@@ -229,6 +237,17 @@ export async function preparedRelease({
   const state = checkRegistrySet(manifest, readDist, { allowMissing: mode === 'publish' });
   if (mode === 'promote') return promote({ manifest, tags, bundle, receiptFile, expected, registry, otp, dryRun, readTags, runner, askOtp, parallel, settle, log,
     prepareEvidence: () => prepareEvidence({ evidenceFile, expected, manifest, rootDir }) });
+  // Recheck package AND evidence bytes after acquisition and immediately before
+  // mutation; no build-info generation/build/repack exists in this path.
+  const recheck = async () => {
+    const evidence = evidenceFile ? await prepareEvidence({ evidenceFile, expected, manifest, rootDir }) : undefined;
+    noteEvidence(evidence?.result, log);
+    verifyCertificate(bundle, receiptFile, expected);
+    evidence?.recheckLocalIntegrity();
+  };
+  // Staging takes no one-time code: `otp` is never passed on.
+  if (staged) return stagePrepared({ state, order: publicationOrder(manifest), edges: internalEdges(manifest), channel: tags[0],
+    bundle, version: expected.version, dryRun, npm: stager, readTags, recheck, log });
   const existing = new Set(state.filter(s => s.exists).map(s => s.pkg.name));
   const operations = publicationOrder(manifest).filter(pkg => !existing.has(pkg.name)).flatMap(pkg => tags.map(channel => ({
     pkg, channel, tarball: path.join(bundle, pkg.tarball),
@@ -236,12 +255,7 @@ export async function preparedRelease({
   })));
   const describe = ({ pkg, channel }) => ({ package: pkg.name, tag: channel });
   const progress = { mode, dryRun, reused: state.filter(s => s.exists).map(s => s.pkg.name), completed: [], planned: operations.map(describe) };
-  // Recheck package AND evidence bytes after acquisition and immediately before
-  // mutation; no build-info generation/build/repack exists in this path.
-  const evidence = evidenceFile ? await prepareEvidence({ evidenceFile, expected, manifest, rootDir }) : undefined;
-  noteEvidence(evidence?.result, log);
-  verifyCertificate(bundle, receiptFile, expected);
-  evidence?.recheckLocalIntegrity();
+  await recheck();
   try {
     for (const operation of operations) {
       const { pkg, channel, tarball, args } = operation;
