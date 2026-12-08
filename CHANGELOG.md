@@ -4,6 +4,11 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ## [Unreleased]
 
+### Added
+
+- `localAgentIntegrations.hermes.responseTimeoutMs` configures the Hermes response
+  deadline for streaming and non-streaming requests (default 900000 ms, maximum
+  86400000 ms).
 ### Fixed
 
 - A git-based update whose build fails now logs the last 30 lines of stdout
