@@ -883,7 +883,7 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
       return;
     }
     // `close` runs the worker's FINAL synchronous flush (insert() only schedules
-    // a 50ms debounced flush, so close is what guarantees durability). It is
+    // an adaptive background flush, so close is what guarantees durability). It is
     // therefore EXEMPT from the per-op timeout (timeoutMs 0): bounding it could
     // fire the timeout while the worker is mid-flush, and the `finally` would
     // then terminate() the thread before pending writes hit disk — losing data.

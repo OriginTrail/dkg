@@ -18,9 +18,9 @@ export interface OxigraphStoreOptions {
    */
   readOnly?: boolean;
   /**
-   * How long after a write the store waits before it writes its snapshot to
-   * the persistence file, in milliseconds. Default 50. `flush()` and `close()`
-   * write it at once whatever this says.
+   * Override the background snapshot delay with a fixed number of milliseconds.
+   * By default it adapts to four times the previous snapshot's cost, between
+   * 50 and 5,000 ms. `flush()` and `close()` bypass this delay.
    */
   flushDelayMs?: number;
 }
