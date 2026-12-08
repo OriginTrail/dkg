@@ -18,7 +18,7 @@ import {
   type Subscription,
   type TxResult,
 } from '@origintrail-official/dkg-chain';
-import { MarketplaceRefusal, accountRefusal, renewsEpochUnderWay, type Buyer, type FundingCheck } from './buyer.js';
+import { MarketplaceRefusal, accountStanding, renewsEpochUnderWay, type AccountStanding, type Buyer, type FundingCheck } from './buyer.js';
 import { serviceToWire, type FundingSource, type StandingPlan } from './plan.js';
 
 /** A budget's soft ceiling: calls stop at 95% of its value (RFC-27). */
@@ -108,12 +108,13 @@ export async function dryRunView(chain: MarketplaceChainAdapter, check: FundingC
 
 /**
  * The plan and its next renewal: the epoch the job funds next, from when, at
- * what cost, and the refusal it would meet now. No `next` once the plan ends
- * or stops renewing, or while both epochs the job can fund are funded.
+ * what cost, and the refusal it would meet now, its code and its arguments.
+ * No `next` once the plan ends or stops renewing, or while both epochs the job
+ * can fund are funded.
  */
 export async function planView(buyer: Buyer, plan: StandingPlan) {
   const times = await buyer.chain.getEpochTimes();
-  let next: { epoch: number; at: number; cost: string; costTrac: string; refusal?: string } | undefined;
+  let next: { epoch: number; at: number; cost: string; costTrac: string; refusal?: string; refusalArgs?: string[] } | undefined;
   for (const epoch of [times.epoch, times.epoch + 1]) {
     if (!plan.renew || plan.renewUntilEpoch === undefined || epoch > plan.renewUntilEpoch) break;
     // As the renewal job decides: the epoch under way only while enough of it is left.
@@ -121,7 +122,7 @@ export async function planView(buyer: Buyer, plan: StandingPlan) {
     if (await buyer.chain.subscriptionExists(subscriptionIdOf(buyer.buyerWallet, epoch))) continue;
     const check = await buyer.dryRun({ epoch, source: plan.source, services: plan.services });
     const at = epoch === times.epoch ? times.now : Math.max(times.now, times.endsAt - buyer.config.prefundLeadSeconds);
-    next = { epoch, at, ...amount('cost', check.cost), ...(check.refusal ? { refusal: check.refusal.code } : {}) };
+    next = { epoch, at, ...amount('cost', check.cost), ...(check.refusal ? { refusal: check.refusal.code, refusalArgs: check.refusal.args } : {}) };
     break;
   }
   return {
@@ -145,8 +146,14 @@ function grantView(buyer: string, grant: BuyerGrant, owner: string, now: number)
 
 /**
  * One account: whether it can pay for services and, when not, the contracts'
- * reason; its discount and this window's allowance; the grant to the buyer
- * wallet; and its buyer wallets and publisher wallets, two separate lists.
+ * reason; its discount and this window's allowance, marked `baseCapped` for an
+ * account scheduled in full, whose base pays for services only up to the cap
+ * per window, so the base left is what the cap leaves; the
+ * grant to the buyer wallet; and its buyer wallets and publisher wallets, two
+ * separate lists. When the node could not read whether a live account can
+ * pay (a version, the treasury or its service spending, on a transport
+ * fault), `capabilityUnknown` says so, in place of a refusal: a later read
+ * may tell. The node logs the failed read.
  */
 export async function accountView(buyer: Buyer, accountId: bigint) {
   const chain = buyer.chain;
@@ -159,12 +166,23 @@ export async function accountView(buyer: Buyer, accountId: bigint) {
     chain.getEpochTimes(),
   ]);
   const buyerWallets = await Promise.all(buyers.map(async (b) => grantView(b, (await chain.getGrant(accountId, b))!, info.owner, now)));
-  const refusal = (await accountRefusal(chain, accountId, info))?.code ?? (window.expired ? 'AccountExpired' : undefined);
+  let standing: AccountStanding | undefined;
+  try {
+    standing = await accountStanding(chain, accountId, info, now);
+  } catch (err) {
+    buyer.log(`could not tell whether account ${accountId} can pay for services: ${err instanceof Error ? err.message : String(err)}`);
+    standing = undefined;
+  }
+  const expired = window.expired ? 'AccountExpired' : undefined;
+  // An expired account is refused whatever else the node could read.
+  const refusal = standing ? (standing.refusal?.code ?? expired) : expired;
+  const unknown = standing === undefined && refusal === undefined;
   const grant = buyerWallets.find((g) => sameAddress(g.buyer, buyer.buyerWallet));
   return {
     accountId: accountId.toString(),
     ownedByNode: buyer.nodeWallets.some((w) => sameAddress(w, info.owner)),
-    serviceCapable: refusal === undefined,
+    serviceCapable: !unknown && refusal === undefined,
+    ...(unknown ? { capabilityUnknown: true } : {}),
     ...(refusal ? { refusal } : {}),
     discountBps: info.discountBps,
     window: {
@@ -172,6 +190,7 @@ export async function accountView(buyer: Buyer, accountId: bigint) {
       ...amount('baseRemaining', window.baseRemaining),
       ...amount('topUpBuffer', window.topUpBuffer),
       expired: window.expired,
+      ...(standing?.baseCapped ? { baseCapped: true } : {}),
     },
     ...(grant ? { grant } : {}),
     buyerWallets,

@@ -12,7 +12,8 @@ import { expectedParameterIn, requireParameter } from '../scripts/rfc27/paramete
 import { capturedFactorHolds, groupFault, grossOf, poolsFromMoney, receiptFault, stakeFactorFrom } from '../scripts/rfc27/reads';
 import { Report, Redactor } from '../scripts/rfc27/report';
 import { TX_GAS_CAP, TxOverGasCap, TxReverted, TxRunner, gasLimitFor } from '../scripts/rfc27/tx';
-import { Ctx, send } from '../scripts/rfc27/rehearsal/context';
+import { MINIMUM_VERSIONS, atLeastVersion, poolReductionsWork, servicePairWorks } from '../scripts/rfc27/contracts';
+import { Ctx, send, succeeds } from '../scripts/rfc27/rehearsal/context';
 import { StoredAccount, bookedBy1020, checkClaims, checkSettleMany, checkSettledAccounts } from '../scripts/rfc27/rehearsal/existing';
 import { checkLateBooking } from '../scripts/rfc27/rehearsal/late-booking';
 import { claimAll } from '../scripts/rfc27/rehearsal/operations';
@@ -684,7 +685,105 @@ describe('@unit the OT-RFC-27 rehearsal support', () => {
     });
 
     it('fails when a claim credits another raw stake, whose statistic matches', () => {
-      expect(claims([claim(1n, 5n, 4n), claim(2n, 7n)]).checks.filter((c) => !c.ok).map((c) => c.label)).to.deep.equal(['token 1: the 10.1.0 claim pays what the 10.0.4 claim paid']);
+      expect(claims([claim(1n, 5n, 4n), claim(2n, 7n)]).checks.filter((c) => !c.ok).map((c) => c.label)).to.deep.equal(['token 1: the upgraded claim pays what the 10.0.4 claim paid']);
+    });
+  });
+
+  describe('the versions the scripts accept', () => {
+    it("are the testnet's, as minimums: PublishingConviction 10.2.0 and ServiceSubscriptions 1.2.0", () => {
+      expect(MINIMUM_VERSIONS.PublishingConviction).to.equal('10.2.0');
+      expect(MINIMUM_VERSIONS.ServiceSubscriptions).to.equal('1.2.0');
+      for (const version of Object.values(MINIMUM_VERSIONS)) expect(atLeastVersion(version, version), version).to.equal(true);
+    });
+
+    it('accept a version at the minimum or later, compared part by part as numbers, and nothing in another form', () => {
+      for (const version of ['10.2.0', '10.2.1', '10.3.0', '10.10.0', '11.0.0']) {
+        expect(atLeastVersion(version, '10.2.0'), version).to.equal(true);
+      }
+      for (const version of ['10.1.9', '9.99.99', '10.2', '10.2.0-rc.1', 'v10.2.0', '', ' 10.2.0']) {
+        expect(atLeastVersion(version, '10.2.0'), JSON.stringify(version)).to.equal(false);
+      }
+      expect(atLeastVersion('10.3.0', 'any')).to.equal(false);
+    });
+
+    it('accept ServiceSubscriptions 1.4.0 or later only beside PublishingConviction 10.4.0 or later, and the reverse, as the deploy does', () => {
+      for (const [subscriptions, publishing] of [
+        ['1.4.0', '10.4.0'],
+        ['1.4.1', '10.10.0'],
+        ['2.0.0', '11.0.0'],
+        // Older builds of both, as the testnet keeps them, go together; 1.3.0 and 10.3.0 were never released.
+        ['1.2.0', '10.2.0'],
+        ['1.2.0', '10.3.0'],
+        ['1.3.0', '10.3.0'],
+      ]) {
+        expect(servicePairWorks(subscriptions, publishing), `${subscriptions} ${publishing}`).to.equal(true);
+      }
+      for (const [subscriptions, publishing] of [
+        ['1.4.0', '10.3.0'],
+        ['1.4.0', '10.2.0'],
+        ['1.10.0', '10.0.8'],
+        ['1.4.0', '10.4'],
+        ['1.4.0', 'v10.4.0'],
+        ['1.2.0', '10.4.0'],
+        ['1.3.0', '10.4.0'],
+        ['1.3.0', '10.2.0'],
+      ]) {
+        expect(servicePairWorks(subscriptions, publishing), `${subscriptions} ${publishing}`).to.equal(false);
+      }
+    });
+
+    it('accept PublishingConviction 10.4.0 or later only with the reduction storage and its readers from 10.2.0, and never an older reader beside the storage', () => {
+      const v = (PublishingConviction: string, StakingV10: string, StakingKPI: string) => ({ PublishingConviction, StakingV10, StakingKPI });
+      for (const [versions, inHub] of [
+        [v('10.4.0', '10.2.0', '10.2.0'), true],
+        [v('10.4.1', '10.3.0', '10.2.1'), true],
+        // Before 10.4.0 the storage may be absent, or present with readers from 10.2.0.
+        [v('10.2.0', '10.1.0', '10.1.0'), false],
+        [v('10.2.0', '10.2.0', '10.2.0'), true],
+      ] as const) {
+        expect(poolReductionsWork(versions, inHub), `${JSON.stringify(versions)} ${inHub}`).to.equal(true);
+      }
+      for (const [versions, inHub] of [
+        [v('10.4.0', '10.2.0', '10.2.0'), false],
+        [v('10.4.0', '10.1.0', '10.2.0'), true],
+        [v('10.4.0', '10.2.0', '10.1.0'), true],
+        [v('10.2.0', '10.1.0', '10.2.0'), true],
+        [v('10.2.0', '10.2.0', '10.1.0'), true],
+        [v('10.4.0', '10.2', '10.2.0'), true],
+      ] as const) {
+        expect(poolReductionsWork(versions, inHub), `${JSON.stringify(versions)} ${inHub}`).to.equal(false);
+      }
+    });
+  });
+
+  describe('a call that must go through', () => {
+    const FROM = '0x00000000000000000000000000000000000000bb';
+    const TO = '0x00000000000000000000000000000000000000aa';
+    /** A context whose simulated call answers `why`, and whose report keeps what it prints. */
+    const contextAnswering = (why: string) => {
+      const lines: string[] = [];
+      class KeptReport extends Report {
+        constructor() {
+          super(new Redactor());
+        }
+        override say(line = ''): void {
+          lines.push(line);
+        }
+      }
+      return { ctx: { report: new KeptReport(), tx: { refusal: async () => why } } as unknown as Ctx, lines };
+    };
+
+    it('goes through when the simulated call does not revert, and notes nothing', async () => {
+      const { ctx, lines } = contextAnswering('did not revert');
+      expect(await succeeds(ctx, FROM, TO, '0x')).to.equal(true);
+      expect(lines).to.deep.equal([]);
+    });
+
+    it('when it would revert, notes the decoded error, so a failed check says why', async () => {
+      const { ctx, lines } = contextAnswering('EmissionAlreadyScheduled(2)');
+      expect(await succeeds(ctx, FROM, TO, '0x')).to.equal(false);
+      expect(lines).to.have.length(1);
+      expect(lines[0]).to.contain('reverts: EmissionAlreadyScheduled(2)');
     });
   });
 });

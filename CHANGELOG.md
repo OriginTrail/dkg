@@ -4,6 +4,49 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ## [Unreleased]
 
+### Changed
+
+- A Conviction Account that `PublishingConviction` 10.0.8 or 10.1.0
+  scheduled in full can opt in and pay for marketplace services from its
+  current window's base, up to a cap per window, and then from its top-up
+  buffer, once `PublishingConviction` 10.4.0, `ServiceSubscriptions` 1.4.0,
+  `StakingV10` 10.2.0, `StakingKPI` 10.2.0 and the new
+  `PublishingPoolReductionStorage` 1.0.0 are deployed. The Hub owner sets the
+  cap (`setBaseServiceCapPerWindow`); it is 0 when the storage deploys, and
+  while it is 0 the buffer alone pays. The 10.0.8 schedule already booked the
+  base to the staker pool, so the storage records each base spend epoch by
+  epoch along the curve that schedule booked the window on, and `StakingV10`
+  and `StakingKPI` read each epoch's publishing pool net of it: the spend is
+  paid once, from the query/inference pool. The deploy refuses
+  `PublishingConviction` 10.4.0 without the other four, and once the Hub
+  names the storage it never leaves a `StakingV10` or `StakingKPI` older than
+  10.2.0 beside it. A service funding that costs more than the cap leaves of
+  the base, with the buffer, is refused (`InsufficientAllowance`, with
+  `baseCapped` as its last argument): the node and the node UI say how much
+  the account has left this window and that its base is capped per window,
+  and the accounts view marks its window `baseCapped`, its `baseRemaining`
+  being what the cap leaves. The node reads the `ServiceSubscriptions`
+  version, then the `PublishingConviction` version; while either is older
+  (1.3.0 and 10.3.0 were never released), the Hub names no such contract, or
+  its `version()` call reverts, the node refuses such an account as before
+  (`EmissionAlreadyScheduled`). Any other error reading a version, such as a
+  rate limit a provider answers as a JSON-RPC error, is an error, not a
+  refusal: the accounts view shows `capabilityUnknown` for the account until
+  a later read answers. Such an account whose lock has ended no longer counts
+  as scheduled in full, and no version is read for it: the node refuses it as
+  the contracts do, as expired (`AccountExpired`) once its opt-in and grant
+  checks pass, no longer `EmissionAlreadyScheduled`.
+- An owner who opts such an account in lets a granted buyer spend its base
+  up to the cap each window, which leaves that much less of the window for
+  publishing, and the buffer that publishing overflow uses; a publish above
+  what is left then falls through to a direct spend at full price.
+- The plan view's next renewal carries its refusal's arguments
+  (`refusalArgs`) beside its code.
+- `GET /api/diagnostics/rpc-usage` reports `consumerVocabularyVersion` 5,
+  which adds the consumer labels `publishingConviction.version` and
+  `serviceSubscriptions.version`. Tools that pin its consumer labels should
+  accept version 5.
+
 ### Fixed
 
 - A git-based update whose build fails now logs the last 30 lines of stdout

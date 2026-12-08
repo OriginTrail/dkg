@@ -32,6 +32,10 @@ const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
 export default func;
 func.tags = ['PublishingConviction', 'v10'];
 func.dependencies = [
+  // 10.4.0 — 000 first: this build needs ServiceSubscriptions 1.4.0 and a
+  // StakingV10 and a StakingKPI from 10.2.0 on, and the run is refused before
+  // anything deploys when it would leave them older.
+  'ServiceSpendingBuilds',
   'Hub',
   'PublishingConvictionStorage',
   'EpochStorage',
@@ -41,4 +45,8 @@ func.dependencies = [
   // OT-RFC-51: needed for `nodeExists` validation in `initialize()`'s
   // `ShardingTableStorage` dependency + `createAccount`/`setPrimaryNode`.
   'ShardingTableStorage',
+  // 10.4.0 — the storage it records base service spends in (052g): a run that
+  // deploys this build deploys that storage too, or reuses the one the Hub
+  // names. It is read from the Hub at each use, so the order does not matter.
+  'PublishingPoolReductionStorage',
 ];

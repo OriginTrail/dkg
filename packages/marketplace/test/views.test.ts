@@ -3,7 +3,7 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { BUYER_GRANT_TYPES, MockChainAdapter, SERVICE_CLASS_QUERY, marketplaceChainOf, subscriptionIdOf, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
 import {
@@ -21,6 +21,7 @@ import {
   txView,
   type StandingPlanWire,
 } from '../src/index.js';
+import { versionCallError } from './fixtures/rpc-errors.js';
 
 const TRAC = 10n ** 18n;
 const DAY = 86_400;
@@ -31,6 +32,7 @@ let dir: string;
 let mock: MockChainAdapter;
 let chain: MarketplaceChainAdapter;
 let buyer: Buyer;
+let logged: string[];
 
 const plan = (extra: Partial<StandingPlanWire> = {}) => parsePlan({
   services: [{ serviceId: A, serviceClass: 'inference', value: String(100n * TRAC), maxPricePerUnit: String(10n ** 9n) }],
@@ -45,10 +47,12 @@ beforeEach(async () => {
   mock = new MockChainAdapter('mock:31337', SIGNER.address);
   mock.setMockACKSigner(SIGNER);
   chain = marketplaceChainOf(mock)!;
+  logged = [];
   buyer = new Buyer({
     chain,
     store: new BuyerStore(dir),
     config: { enabled: true, buyerWallet: SIGNER.address, prefundLeadSeconds: 7_200, tickSeconds: 300 },
+    log: (line) => logged.push(line),
   });
 });
 afterEach(async () => { await rm(dir, { recursive: true, force: true }); });
@@ -124,7 +128,7 @@ describe('the plan', () => {
     const { accountId } = await mock.createPublishingConvictionAccount(120_000n * TRAC);
     const view = await planView(buyer, plan({ source: { kind: 'account', accountId: String(accountId) } }));
     expect(view.source).toEqual({ kind: 'account', accountId: String(accountId), discountBps: 3000 });
-    expect(view.next).toMatchObject({ cost: String(70n * TRAC), refusal: 'ServiceSpendingDisabled' });
+    expect(view.next).toMatchObject({ cost: String(70n * TRAC), refusal: 'ServiceSpendingDisabled', refusalArgs: [String(accountId)] });
   });
 });
 
@@ -148,6 +152,56 @@ describe('accounts and funding', () => {
     await chain.removeBuyer(accountId, SIGNER.address);
     expect((await accountView(buyer, accountId)).grant).toMatchObject({ live: false });
     await expect(accountView(buyer, 99n)).rejects.toMatchObject({ code: 'ERC721NonexistentToken' });
+  });
+
+  it('shows a live account scheduled in full as paying from its base within the cap and its top-up buffer once both builds serve it, and refused before', async () => {
+    const { accountId } = await mock.createPublishingConvictionAccount(120_000n * TRAC);
+    await chain.setServiceSpending(accountId, true);
+    const info = (await chain.getPublishingConvictionAccountInfo(accountId))!;
+    const { now } = await chain.getEpochTimes();
+    vi.spyOn(chain, 'getPublishingConvictionAccountInfo').mockResolvedValue({ ...info, lastSettledWindow: 12, expiresAtTimestamp: now + DAY });
+    // What ServiceSubscriptions 1.4.0 reports for it: the base the cap leaves in this window, and its buffer.
+    vi.spyOn(chain, 'currentWindowAllowance').mockResolvedValue({ window: 3, baseRemaining: 2n * TRAC, topUpBuffer: 5n * TRAC, expired: false });
+    const subscriptions = vi.spyOn(chain, 'getServiceSubscriptionsVersion').mockResolvedValue('1.4.0');
+    const publishing = vi.spyOn(chain, 'getPublishingConvictionVersion').mockResolvedValue('10.4.0');
+    const view = await accountView(buyer, accountId);
+    expect(view).toMatchObject({ serviceCapable: true, window: { baseRemaining: String(2n * TRAC), topUpBuffer: String(5n * TRAC), expired: false, baseCapped: true } });
+    expect(view).not.toHaveProperty('refusal');
+    expect(view).not.toHaveProperty('capabilityUnknown');
+    for (const [ss, pc] of [['1.3.0', '10.4.0'], ['1.2.0', '10.4.0'], ['1.4.0', '10.3.0'], ['1.4.0', '10.2.0'], ['1.4.0', '10.0.8']]) {
+      subscriptions.mockResolvedValue(ss);
+      publishing.mockResolvedValue(pc);
+      const refused = await accountView(buyer, accountId);
+      expect(refused, `${ss} ${pc}`).toMatchObject({ serviceCapable: false, refusal: 'EmissionAlreadyScheduled' });
+      expect(refused.window, `${ss} ${pc}`).not.toHaveProperty('baseCapped');
+    }
+  });
+
+  it('says the node could not tell whether a live account can pay when a read fails, in place of a refusal, and logs the read', async () => {
+    const { accountId } = await mock.createPublishingConvictionAccount(120_000n * TRAC);
+    await chain.setServiceSpending(accountId, true);
+    const info = (await chain.getPublishingConvictionAccountInfo(accountId))!;
+    const { now } = await chain.getEpochTimes();
+    const account = vi.spyOn(chain, 'getPublishingConvictionAccountInfo').mockResolvedValue({ ...info, lastSettledWindow: 12, expiresAtTimestamp: now + DAY });
+    const subscriptions = vi.spyOn(chain, 'getServiceSubscriptionsVersion');
+    // A transport fault, or a block the provider lacks, answered inside an HTTP 200, which ethers reports as a CALL_EXCEPTION.
+    for (const fault of [new Error('fetch failed'), versionCallError({ code: -32000, message: 'header not found' })]) {
+      subscriptions.mockRejectedValueOnce(fault);
+      const view = await accountView(buyer, accountId);
+      expect(view, String(fault)).toMatchObject({ serviceCapable: false, capabilityUnknown: true });
+      expect(view).not.toHaveProperty('refusal');
+      expect(view.window).not.toHaveProperty('baseCapped');
+      expect(logged.at(-1)).toBe(`[marketplace] could not tell whether account ${accountId} can pay for services: ${fault.message}`);
+    }
+    // The next read that answers decides.
+    expect(await accountView(buyer, accountId)).toMatchObject({ serviceCapable: true, window: { baseCapped: true } });
+    // An expired account is refused whatever else fails to read.
+    account.mockResolvedValue({ ...info, lastSettledWindow: 12, expiresAtTimestamp: now });
+    vi.spyOn(chain, 'currentWindowAllowance').mockResolvedValue({ window: 12, baseRemaining: 0n, topUpBuffer: 0n, expired: true });
+    vi.spyOn(chain, 'getProtocolTreasury').mockRejectedValue(new Error('fetch failed'));
+    const expired = await accountView(buyer, accountId);
+    expect(expired).toMatchObject({ serviceCapable: false, refusal: 'AccountExpired' });
+    expect(expired).not.toHaveProperty('capabilityUnknown');
   });
 
   it('lists the accounts the node owns and those that granted the buyer wallet, and the wallet balances', async () => {

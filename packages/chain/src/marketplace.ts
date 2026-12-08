@@ -342,6 +342,10 @@ export interface MarketplaceChain {
   topUpFromAccount(subscriptionId: string, additions: ServiceBudget[], planDigest: string, opts?: MarketplaceWriteOptions): Promise<SubscriptionTopUp>;
   previewCost(accountId: bigint, value: bigint): Promise<{ cost: bigint; discountBps: number }>;
   currentWindowAllowance(accountId: bigint): Promise<WindowAllowance>;
+  /** `ServiceSubscriptions.version()`: from 1.4.0 an account scheduled in full pays for services from its base, within a cap per window, and its top-up buffer. */
+  getServiceSubscriptionsVersion(): Promise<string>;
+  /** `PublishingConviction.version()`: from 10.4.0 it serves those spends of an account scheduled in full. */
+  getPublishingConvictionVersion(): Promise<string>;
   // ServiceSubscriptionsWallet, and the Token allowance it pulls payments under.
   fundFromWallet(request: WalletFundingRequest, opts?: MarketplaceWriteOptions): Promise<SubscriptionFunding>;
   topUpFromWallet(subscriptionId: string, additions: ServiceBudget[], planDigest: string, opts?: MarketplaceWriteOptions): Promise<SubscriptionTopUp>;

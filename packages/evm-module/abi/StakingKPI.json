@@ -297,6 +297,19 @@
   },
   {
     "inputs": [],
+    "name": "publishingPoolReductionStorage",
+    "outputs": [
+      {
+        "internalType": "contract PublishingPoolReductionStorage",
+        "name": "",
+        "type": "address"
+      }
+    ],
+    "stateMutability": "view",
+    "type": "function"
+  },
+  {
+    "inputs": [],
     "name": "queryInferenceSettlement",
     "outputs": [
       {

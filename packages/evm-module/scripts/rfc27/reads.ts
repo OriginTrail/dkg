@@ -6,7 +6,7 @@
 import { ethers } from 'ethers';
 
 import { Fault, stakeFactorOf } from '../../test/helpers/query-inference';
-import type { Contracts } from './contracts';
+import { atLeastVersion, type Contracts } from './contracts';
 
 const SCALE18 = 10n ** 18n;
 const BPS = 10_000n;
@@ -129,11 +129,27 @@ export type PoolShare = {
   poolShare: bigint;
 };
 
+/**
+ * The publishing pool of epoch `e` as `StakingV10` pays it: from 10.2.0, net of
+ * what the Hub's `PublishingPoolReductionStorage`, where it holds one, took out
+ * of it for accounts scheduled in full paying for services from their base, and
+ * 0 when that is the larger. An older `StakingV10` reads the pool in full.
+ */
+export async function publishingPoolOf(c: Contracts, e: bigint): Promise<bigint> {
+  const pool = await c.es.getEpochPool(1, e);
+  if (!atLeastVersion(await c.sv10.version(), '10.2.0')) return pool;
+  const storage = await c.sv10.publishingPoolReductionStorage();
+  if (storage === ethers.ZeroAddress) return pool;
+  const reductions = new ethers.Contract(storage, ['function epochReduction(uint256) view returns (uint96)'], c.es.runner);
+  const reduction: bigint = await reductions.getFunction('epochReduction').staticCall(e);
+  return pool > reduction ? pool - reduction : 0n;
+}
+
 /** A position's reward in epoch `e` with the pool and without it: the share of the pool it is paid. */
 export async function poolShareOf(c: Contracts, node: bigint, e: bigint, score: bigint, net: bigint): Promise<PoolShare> {
   const nodeScore = await c.rss.getNodeEpochScore(e, node);
   const allScore = await c.rss.getAllNodesEpochScore(e);
-  const stakerPool = await c.es.getEpochPool(1, e);
+  const stakerPool = await publishingPoolOf(c, e);
   const publishingShare = allScore === 0n ? 0n : (stakerPool * nodeScore) / allScore;
   const feeBps = await c.ps.getOperatorFeePercentageByTimestampReverse(node, (await c.chronos.timestampForEpoch(e + 1n)) - 1n);
   const maxFee = await c.params.maxOperatorFee();

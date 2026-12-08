@@ -46,6 +46,25 @@ describe('marketplace Plans › This epoch', () => {
     expect(c.textContent).not.toContain(MISSING_COPY);
   });
 
+  it('says why the next renewal would be refused in the words of its reason, and by its code from a node that sends no arguments', async () => {
+    const short = ['7', '665', '5000000000000000000', '2000000000000000000'];
+    for (const [args, says] of [
+      [[...short, 'baseCapped'], 'The node would refuse this renewal now: The account has 2 TRAC left this window, its base capped per window: buy less, wait for the next window, or top up the account'],
+      [undefined, "The node would refuse this renewal now: The account's allowance for this window is too small"],
+    ] as const) {
+      editedNode('active', (method, url, body) => {
+        if (method !== 'GET' || url !== '/api/marketplace/plan') return;
+        body.next = { epoch: 665, at: 0, cost: '5000000000000000000', costTrac: '5.0', refusal: 'InsufficientAllowance', ...(args ? { refusalArgs: [...args] } : {}) };
+      });
+      const c = await render(plans());
+      await waitForText(c, 'What this node will pay next');
+      await waitUntil(() => byTestId(c, 'mkt-renewal-refusal') !== null, 'the renewal refusal');
+      expect(text(c, 'mkt-renewal-refusal')).toBe(says);
+      expect(c.textContent).not.toContain(MISSING_COPY);
+      await unmountAll();
+    }
+  });
+
   it('adds a service to the plan from the next epoch, paying nothing now, and never with PUT /plan', async () => {
     const node = useNode('active');
     const c = await render(plans());

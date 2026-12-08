@@ -180,7 +180,8 @@ const RPC_USAGE_SNAPSHOT_RAW_CONSUMERS = [
 
   // The marketplace's views (evm-adapter-marketplace.ts), by contract.
   'marketplace epoch times', 'chronos.epochAtTimestamp', 'chronos.timestampForEpoch',
-  'serviceSubscriptions.previewCost', 'serviceSubscriptions.currentWindowAllowance',
+  'serviceSubscriptions.previewCost', 'serviceSubscriptions.currentWindowAllowance', 'serviceSubscriptions.version',
+  'publishingConviction.version',
   'serviceSubscriptionsStorage.getSubscription', 'serviceSubscriptionsStorage.getBudgets',
   'serviceSubscriptionsStorage.subscriptionExists', 'serviceSubscriptionsStorage.getGrant',
   'serviceSubscriptionsStorage.grantEnd', 'serviceSubscriptionsStorage.grantNonce',
@@ -249,8 +250,11 @@ const RPC_USAGE_SNAPSHOT_HUB_ASSET_NAMES = [
  * their own labels.
  *
  * v4 adds the marketplace's Hub lookups and views (evm-adapter-marketplace.ts).
+ *
+ * v5 adds `serviceSubscriptions.version` and `publishingConviction.version`,
+ * which the marketplace reads for an account scheduled in full.
  */
-export const RPC_USAGE_SNAPSHOT_CONSUMER_VOCABULARY_VERSION = 4 as const;
+export const RPC_USAGE_SNAPSHOT_CONSUMER_VOCABULARY_VERSION = 5 as const;
 
 /** Complete closed vocabulary that the cumulative diagnostic may serialize. */
 export const RPC_USAGE_SNAPSHOT_CONSUMERS: readonly string[] = Object.freeze(

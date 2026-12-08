@@ -9,7 +9,7 @@ import * as path from 'path';
 import { ethers } from 'ethers';
 
 import type { HubLib } from '../../../typechain/contracts/storage/Hub';
-import { errorMessage } from '../contracts';
+import { MINIMUM_VERSIONS, atLeastVersion, errorMessage, poolReductionsWork, servicePairWorks } from '../contracts';
 import { field, rpc } from '../network';
 import { requireParameter } from '../parameters';
 import { toJson } from '../report';
@@ -163,9 +163,31 @@ export async function phaseHub(ctx: Ctx): Promise<void> {
   }
   report.say(`  ${JSON.stringify(versions)}`);
   const qs = await stack.addr('QueryInferenceSettlement');
-  check('PublishingConviction is 10.2.0', versions.PublishingConviction === '10.2.0');
-  check('StakingV10 is 10.1.0', versions.StakingV10 === '10.1.0');
-  check('StakingKPI is 10.1.0', versions.StakingKPI === '10.1.0');
+  for (const n of ['PublishingConviction', 'ServiceSubscriptions']) {
+    check(`${n} is ${MINIMUM_VERSIONS[n]} or later`, atLeastVersion(versions[n], MINIMUM_VERSIONS[n]), versions[n]);
+  }
+  check(
+    'ServiceSubscriptions 1.4.0 or later is beside PublishingConviction 10.4.0 or later, and an older one beside an older one',
+    servicePairWorks(versions.ServiceSubscriptions, versions.PublishingConviction),
+    `${versions.ServiceSubscriptions} beside ${versions.PublishingConviction}`,
+  );
+  for (const n of ['StakingV10', 'StakingKPI']) {
+    check(`${n} is ${MINIMUM_VERSIONS[n]} or later`, atLeastVersion(versions[n], MINIMUM_VERSIONS[n]), versions[n]);
+  }
+  const reductionsInHub = await stack.holds('PublishingPoolReductionStorage');
+  check(
+    'PublishingConviction 10.4.0 or later has PublishingPoolReductionStorage and StakingV10 and StakingKPI 10.2.0 or later beside it, and the storage no older reader',
+    poolReductionsWork(versions as { PublishingConviction: string; StakingV10: string; StakingKPI: string }, reductionsInHub),
+    `storage ${reductionsInHub ? 'in the Hub' : 'not in the Hub'}; StakingV10 ${versions.StakingV10}, StakingKPI ${versions.StakingKPI}`,
+  );
+  if (reductionsInHub) {
+    const reductions = await ctx.hre.ethers.getContractAt(
+      ['function baseServiceCapPerWindow() view returns (uint96)'],
+      await stack.addr('PublishingPoolReductionStorage'),
+    );
+    const cap: bigint = await reductions.getFunction('baseServiceCapPerWindow').staticCall();
+    check('the cap on base service spending is 0, as the deploy leaves it', cap === 0n, `${cap} wei`);
+  }
   check(
     'StakingV10 reads the settlement and the pool storage from the Hub',
     (await pool.sv10.queryInferenceSettlement()) === qs && (await pool.sv10.queryInferenceStorage()) === (await qis.getAddress()),

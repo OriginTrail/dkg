@@ -10,7 +10,14 @@
 // whatever the lock, and nothing in the staker pool. A funding is the
 // account's first touch of a billing window that has closed books that window
 // on the way, so the later-subscription cases are measured both within the first
-// window and after it has closed.
+// window and after it has closed. An account that 10.0.8 or 10.1.0 scheduled in
+// full funds from its top-up buffer, and from 10.4.0 and ServiceSubscriptions
+// 1.4.0 from its window's base first, up to the cap of
+// PublishingPoolReductionStorage, which records what each such spend takes
+// back out of the publishing pool: the first spend of a window writes a slot
+// for each of the lock's epochs and one more, and the window's spent slot; a
+// later one in the window rewrites them. The development deploy registers the
+// storage with its cap at 0, so every scheduled case reads it.
 //
 // `measured` is the gas the transaction used when this file was written
 // (Hardhat, the repository's compiler settings); the test prints the current
@@ -27,6 +34,8 @@ import hre from 'hardhat';
 
 import {
   Chronos,
+  Hub,
+  PublishingPoolReductionStorage,
   ServiceSubscriptionsStorage,
   DKGPublishingConvictionNFT,
   ParametersStorage,
@@ -50,6 +59,7 @@ import {
   subscriptionIdOf,
   valueFor,
 } from '../helpers/conviction-service';
+import { deployScheduleHarness } from '../helpers/scheduled-accounts';
 
 type Case = { target: bigint; measured: bigint; above?: true };
 
@@ -71,6 +81,14 @@ const GAS: Record<string, Case> = {
   // staker-pool ranges forward from its close, and the shard finalizes the
   // epochs since its last credit.
   'fundFromAccount, a later subscription, one window closed': { target: 700_000n, measured: 662_306n },
+  // The whole cost from the buffer: no window written. It reads the storage's
+  // room for the window, 0 at a cap of 0.
+  'fundFromAccount, scheduled account, from the top-up buffer': { target: 600_000n, measured: 522_795n },
+  // The whole cost from the base, within the cap: the window's spent slot, the
+  // storage's spent slot and the 13 epoch slots of the reduction are new.
+  'fundFromAccount, scheduled account, base within the cap, first spend of the window': { target: 1_000_000n, measured: 920_942n },
+  // The same slots, written before in the window.
+  'fundFromAccount, scheduled account, base within the cap, a later spend in the window': { target: 700_000n, measured: 630_091n },
   'topUpFromAccount, one stored budget': { target: 300_000n, measured: 231_914n },
 };
 
@@ -85,7 +103,12 @@ const BPS = 3_000n;
 async function deployFixture() {
   const stack = await deployAccountStack();
   const { QIS, SSS, SS } = await registerServiceContracts(stack.Hub);
-  return { ...stack, QIS, SSS, SS };
+  // The development deploy registers the storage with PublishingConviction, its cap at 0.
+  const Reductions = (await hre.ethers.getContractAt(
+    'PublishingPoolReductionStorage',
+    await stack.Hub.getContractAddress('PublishingPoolReductionStorage'),
+  )) as unknown as PublishingPoolReductionStorage;
+  return { ...stack, QIS, SSS, SS, Reductions };
 }
 
 // Instrumented coverage runs say nothing about deployed gas.
@@ -97,6 +120,7 @@ describe('@gas Conviction Account service spending', () => {
   });
 
   let accounts: SignerWithAddress[];
+  let HubContract: Hub;
   let Token: Token;
   let ChronosContract: Chronos;
   let Params: ParametersStorage;
@@ -106,6 +130,7 @@ describe('@gas Conviction Account service spending', () => {
   let QIS: QueryInferenceStorage;
   let SSS: ServiceSubscriptionsStorage;
   let SS: ServiceSubscriptions;
+  let Reductions: PublishingPoolReductionStorage;
   let owner: SignerWithAddress;
   let buyer: SignerWithAddress;
   let agent: SignerWithAddress;
@@ -116,6 +141,7 @@ describe('@gas Conviction Account service spending', () => {
     hre.helpers.resetDeploymentsJson();
     ({
       accounts,
+      Hub: HubContract,
       Token,
       Chronos: ChronosContract,
       Params,
@@ -125,6 +151,7 @@ describe('@gas Conviction Account service spending', () => {
       QIS,
       SSS,
       SS,
+      Reductions,
     } = await loadFixture(deployFixture));
     owner = accounts[20];
     buyer = accounts[21];
@@ -214,6 +241,9 @@ describe('@gas Conviction Account service spending', () => {
     );
   };
 
+  const setCap = async (cap: bigint) =>
+    Reductions.connect(await hre.ethers.getSigner(await HubContract.owner())).setBaseServiceCapPerWindow(cap);
+
   const topUpBy = async (accountId: bigint, amount: bigint) => {
     await Token.mint(owner.address, amount);
     await Token.connect(owner).approve(await NFT.getAddress(), amount);
@@ -295,6 +325,50 @@ describe('@gas Conviction Account service spending', () => {
     expect([booked.fromWindow, booked.toWindow]).to.deep.equal([0n, 1n]);
     await expectBooked(receipt, 100n * TRAC, epoch);
     record('fundFromAccount, a later subscription, one window closed', receipt);
+  });
+
+  it('fundFromAccount, scheduled account, from the top-up buffer', async () => {
+    const { accountId } = await createAccount();
+    await (await deployScheduleHarness(HubContract)).scheduleInFull(accountId);
+    await optInAndAddBuyer(accountId);
+    await topUpBy(accountId, 1_000n * TRAC);
+    const epoch = await ChronosContract.getCurrentEpoch();
+    const receipt = await fundBase(accountId, 100n * TRAC);
+    const [covered] = await eventsOf(receipt, PC, 'ServiceCostCovered');
+    expect([covered.spentFromWindow, covered.spentFromTopUp]).to.deep.equal([0n, 100n * TRAC]);
+    expect(await PCS.windowSpent(accountId, 0n)).to.equal(0n);
+    await expectBooked(receipt, 100n * TRAC, epoch);
+    record('fundFromAccount, scheduled account, from the top-up buffer', receipt);
+  });
+
+  it('fundFromAccount, scheduled account, base within the cap, first spend of the window', async () => {
+    const { accountId } = await createAccount();
+    await (await deployScheduleHarness(HubContract)).scheduleInFull(accountId);
+    await optInAndAddBuyer(accountId);
+    await setCap(100n * TRAC);
+    const epoch = await ChronosContract.getCurrentEpoch();
+    const receipt = await fundBase(accountId, 100n * TRAC);
+    const [covered] = await eventsOf(receipt, PC, 'ServiceCostCovered');
+    expect([covered.spentFromWindow, covered.spentFromTopUp]).to.deep.equal([100n * TRAC, 0n]);
+    const [recorded] = await eventsOf(receipt, Reductions, 'BaseServiceSpendRecorded');
+    expect(recorded.epochReductions).to.have.length(Number(await Params.publishingConvictionEpochs()) + 1);
+    await expectBooked(receipt, 100n * TRAC, epoch);
+    record('fundFromAccount, scheduled account, base within the cap, first spend of the window', receipt);
+  });
+
+  it('fundFromAccount, scheduled account, base within the cap, a later spend in the window', async () => {
+    const { accountId } = await createAccount();
+    await (await deployScheduleHarness(HubContract)).scheduleInFull(accountId);
+    await optInAndAddBuyer(accountId);
+    await setCap(100n * TRAC);
+    const epoch = await ChronosContract.getCurrentEpoch();
+    await fundBase(accountId, 40n * TRAC, epoch + 1n);
+    const receipt = await fundBase(accountId, 60n * TRAC);
+    const [covered] = await eventsOf(receipt, PC, 'ServiceCostCovered');
+    expect([covered.spentFromWindow, covered.spentFromTopUp]).to.deep.equal([60n * TRAC, 0n]);
+    expect(await Reductions.windowBaseServiceSpent(accountId, 0n)).to.equal(100n * TRAC);
+    await expectBooked(receipt, 60n * TRAC, epoch);
+    record('fundFromAccount, scheduled account, base within the cap, a later spend in the window', receipt);
   });
 
   it('topUpFromAccount, one stored budget', async () => {

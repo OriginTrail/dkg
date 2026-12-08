@@ -358,6 +358,24 @@ describe('marketplace plan composition and funding', () => {
     expect(fundings(node.writes).map((w) => (w.body as { services: Array<{ value: string }> }).services[0].value)).toEqual(['2000000000000000000']);
   });
 
+  it('says a dry run met a capped base in the words of that reason, and holds the confirmation back', async () => {
+    editedNode('none', (method, url, body) => {
+      if (method !== 'POST' || url !== '/api/marketplace/subscriptions/preview') return;
+      body.source = { kind: 'account', accountId: '7', discountBps: 3000 };
+      body.refusal = { code: 'InsufficientAllowance', args: ['7', '664', '35000000000000000000', '2000000000000000000', 'baseCapped'] };
+    });
+    const c = await render(plans());
+    await waitForText(c, 'Compose your plan');
+    await click(byTestId(c, `mkt-pick-${FIXTURE_IDS.qwen7b}`));
+    await click(byTestId(c, 'mkt-epoch-current'));
+    await type(byTestId(c, `mkt-value-${FIXTURE_IDS.qwen7b}`), '50');
+    await flush(300);
+    await waitForText(c, 'The account has 2 TRAC left this window, its base capped per window: buy less, wait for the next window, or top up the account');
+    expect(byTestId(c, 'mkt-preview-refusal')?.getAttribute('data-copy')).toBe('err.account.capped');
+    expect((byTestId(c, 'mkt-compose-continue') as HTMLButtonElement).disabled).toBe(true);
+    expect(c.textContent).not.toContain(MISSING_COPY);
+  });
+
   it('shows the dry run\'s refusal and holds the confirmation back', async () => {
     useFixtureNode('none');
     const c = await render(plans());

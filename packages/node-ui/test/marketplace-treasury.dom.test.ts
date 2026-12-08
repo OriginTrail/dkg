@@ -76,6 +76,23 @@ describe('marketplace Treasury', () => {
     expect(c.textContent).not.toContain(MISSING_COPY);
   });
 
+  it("says an account's base is capped per window, and that the node could not tell for another", async () => {
+    recordNode();
+    const capped: Account = {
+      ...owned, accountId: '12',
+      window: { ...owned.window, baseRemaining: '1000000000000000000', baseRemainingTrac: '1.0', topUpBuffer: '2500000000000000000', topUpBufferTrac: '2.5', baseCapped: true },
+    };
+    const unknown: Account = { ...owned, accountId: '13', serviceCapable: false, capabilityUnknown: true, refusal: undefined };
+    const c = await render(React.createElement(Treasury, { funding: fundingWith([capped, unknown]), onChanged: () => undefined }));
+    const window = row(c, '12').querySelector('[data-copy="treasury.window.capped"]');
+    expect(window?.textContent).toBe(`Window ${owned.window.index}: 1 TRAC left, capped per window · 2.5 TRAC top-up buffer`);
+    expect(row(c, '12').querySelector('[data-copy="treasury.window"]')).toBeNull();
+    expect(row(c, '12').querySelector('[data-copy="treasury.capable"]')).not.toBeNull();
+    expect(row(c, '13').querySelector('[data-copy="treasury.unknown"]')?.textContent).toBe("Can't tell right now whether it can pay for services");
+    expect(row(c, '13').querySelector('[data-copy="err.generic"]')).toBeNull();
+    expect(c.textContent).not.toContain(MISSING_COPY);
+  });
+
   it('says the accounts are still being looked up while the node reads the list, not that there are none', async () => {
     recordNode();
     const pending = await render(React.createElement(Treasury, { funding: { ...fundingWith([]), accountsPending: true }, onChanged: () => undefined }));

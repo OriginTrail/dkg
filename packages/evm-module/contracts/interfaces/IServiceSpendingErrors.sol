@@ -24,9 +24,15 @@ interface IServiceSpendingErrors {
 
     /// @notice PublishingConviction 10.0.8 or 10.1.0 booked the account's whole
     ///         base allowance to the staker pool up front (`lastSettledWindow
-    ///         == lockDurationEpochs` while its lock is live), so its allowance
+    ///         == lockDurationEpochs` while its lock is live), so its base
     ///         cannot pay for services: the money would be counted in the
     ///         staker pool and in the query/inference pool alike. It still
-    ///         publishes.
+    ///         publishes. PublishingConviction 10.2.0 and ServiceSubscriptions
+    ///         1.2.0 refuse such an account's services with it; from
+    ///         PublishingConviction 10.4.0 and ServiceSubscriptions 1.4.0 the
+    ///         account pays for services from its base up to the cap per
+    ///         window, which `PublishingPoolReductionStorage` takes back out of
+    ///         the staker pool, and then from its top-up buffer, and nothing
+    ///         raises it. It stays declared, so the ABI is unchanged.
     error EmissionAlreadyScheduled(uint256 accountId);
 }

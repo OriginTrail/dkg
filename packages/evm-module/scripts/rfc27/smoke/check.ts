@@ -4,7 +4,7 @@
 
 import { ethers } from 'ethers';
 
-import { EXPECTED_VERSIONS, NEW_CONTRACTS } from '../contracts';
+import { MINIMUM_VERSIONS, NEW_CONTRACTS, atLeastVersion, poolReductionsWork, servicePairWorks } from '../contracts';
 import { requireParameter } from '../parameters';
 import { fmt, iso, span } from '../report';
 import { MIN_EPOCH_LEFT, NOTHING_YET, Progress, needsOf, plannedAmounts, requestPlan, planValue } from './config';
@@ -34,16 +34,27 @@ export async function checkDeployment(ctx: PoolCtx, current: bigint): Promise<{ 
   report.set('deployed', true);
   report.say('\nVersions:');
   const versions: Record<string, string> = {};
-  for (const [n, want] of Object.entries(EXPECTED_VERSIONS)) {
+  for (const [n, want] of Object.entries(MINIMUM_VERSIONS)) {
     versions[n] = await stack.versionAt(await stack.addr(n));
-    report.check(`${n} is ${want}`, versions[n] === want, versions[n]);
+    report.check(`${n} is ${want} or later`, atLeastVersion(versions[n], want), versions[n]);
   }
+  report.check(
+    'ServiceSubscriptions 1.4.0 or later is beside PublishingConviction 10.4.0 or later, and an older one beside an older one',
+    servicePairWorks(versions.ServiceSubscriptions, versions.PublishingConviction),
+    `${versions.ServiceSubscriptions} beside ${versions.PublishingConviction}`,
+  );
+  const reductionsInHub = await stack.holds('PublishingPoolReductionStorage');
+  report.check(
+    'PublishingConviction 10.4.0 or later has PublishingPoolReductionStorage and StakingV10 and StakingKPI 10.2.0 or later beside it, and the storage no older reader',
+    poolReductionsWork(versions as { PublishingConviction: string; StakingV10: string; StakingKPI: string }, reductionsInHub),
+    `storage ${reductionsInHub ? 'in the Hub' : 'not in the Hub'}; StakingV10 ${versions.StakingV10}, StakingKPI ${versions.StakingKPI}`,
+  );
   report.set('versions', versions);
 
   report.say('\nWiring through the Hub:');
   const [qs, qis, sss, vault, sv10] = await Promise.all([c.qs.getAddress(), c.qis.getAddress(), c.sss.getAddress(), c.css.getAddress(), c.sv10.getAddress()]);
-  report.check('StakingV10 10.1.0 reads the Hub\'s settlement and its storage', (await c.sv10.queryInferenceSettlement()) === qs && (await c.sv10.queryInferenceStorage()) === qis);
-  report.check('StakingKPI 10.1.0 reads the Hub\'s settlement', (await c.kpi.queryInferenceSettlement()) === qs);
+  report.check(`StakingV10 ${versions.StakingV10} reads the Hub's settlement and its storage`, (await c.sv10.queryInferenceSettlement()) === qs && (await c.sv10.queryInferenceStorage()) === qis);
+  report.check(`StakingKPI ${versions.StakingKPI} reads the Hub's settlement`, (await c.kpi.queryInferenceSettlement()) === qs);
   report.check(
     'QueryInferenceSettlement reads the Hub\'s QueryInferenceStorage, ServiceSubscriptionsStorage and vault',
     (await c.qs.queryInferenceStorage()) === qis && (await c.qs.serviceSubscriptionsStorage()) === sss && (await c.qs.convictionStakingStorage()) === vault,

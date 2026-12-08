@@ -146,6 +146,23 @@ describe('marketplace API client', () => {
     expect(copy('err.topup.pending')).toBe('The node cannot tell yet whether this top-up went through');
   });
 
+  it('words a refusal by the reason one of its arguments names, with the amount it shows, else by its code', () => {
+    const refusal = (code: string, args: string[]) => errorOf(409, { error: `${code}(${args.join(', ')})`, code, args, retryable: false });
+    const short = ['7', '664', '5000000000000000000', '2500000000000000000'];
+    expect(describeError(refusal('InsufficientAllowance', short))).toMatchObject({
+      copyKey: 'err.account.allowance', message: "The account's allowance for this window is too small",
+    });
+    expect(describeError(refusal('InsufficientAllowance', [...short, 'baseCapped']))).toMatchObject({
+      copyKey: 'err.account.capped',
+      message: 'The account has 2.5 TRAC left this window, its base capped per window: buy less, wait for the next window, or top up the account',
+      detail: 'InsufficientAllowance(7, 664, 5000000000000000000, 2500000000000000000, baseCapped)',
+    });
+    expect(describeError(refusal('InvalidFundingRequest', ['epoch']))).toMatchObject({ copyKey: 'err.funding.epoch' });
+    expect(describeError(refusal('InvalidFundingRequest', ['budgetCount']))).toMatchObject({ copyKey: 'err.invalid' });
+    // A marker under another code names nothing.
+    expect(describeError(refusal('LimitExceeded', ['baseCapped']))).toMatchObject({ copyKey: 'err.grant.limit' });
+  });
+
   it('reads PlanNotFound as no plan, a node without the marketplace routes as absent, and a dead node as an error', async () => {
     stubNode('none');
     expect(await marketplaceApi.plan()).toBeNull();

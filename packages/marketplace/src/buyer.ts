@@ -9,10 +9,14 @@
  *   what the chain says now: the pool is live, the epoch is the current one or
  *   the next, and for a wallet, its TRAC covers the value. For an account, the
  *   checks of the contracts, in their order: the account can pay for services
- *   (not scheduled in full, not expired, no treasury wired), service spending
- *   is on, the grant to the buyer wallet is live and lasts past the
- *   subscription's start, the cost fits the grant's limit, and it fits the
- *   billing window's allowance. A refusal is a `MarketplaceRefusal` named after
+ *   (not expired, no treasury wired, and not scheduled in full unless
+ *   `ServiceSubscriptions` 1.4.0 or later and `PublishingConviction` 10.4.0
+ *   or later are registered), service spending is on, the
+ *   grant to the buyer wallet is live and lasts past the subscription's start,
+ *   the cost fits the grant's limit, and it fits the billing window's allowance
+ *   (for an account scheduled in full, its base up to the cap per window, and
+ *   its top-up buffer). A refusal is a
+ *   `MarketplaceRefusal` named after
  *   the contract error it stands for. The send then simulates the transaction
  *   before signing it, so a refusal the checks missed is still never sent. A
  *   caller's own checks (`beforeSend`) run in the buyer's queue once nothing
@@ -46,6 +50,7 @@
 import { join } from 'node:path';
 import { ethers } from 'ethers';
 import {
+  HubContractNotFoundError,
   enrichEvmError,
   subscriptionIdOf,
   type EpochTimes,
@@ -164,6 +169,11 @@ export class Buyer {
 
   get buyerWallet(): string {
     return this.config.buyerWallet;
+  }
+
+  /** Writes `message` to the node's log, as the buyer writes its own lines. */
+  log(message: string): void {
+    this.deps.log?.(`[marketplace] ${message}`);
   }
 
   // ------------------------------------------------------------- fundings
@@ -449,8 +459,8 @@ export class Buyer {
     const account = await this.chain.getPublishingConvictionAccountInfo(accountId);
     if (!account) return refuse('ERC721NonexistentToken', accountId);
     ({ cost: result.cost, discountBps: result.discountBps } = await this.chain.previewCost(accountId, value));
-    const unable = await accountRefusal(this.chain, accountId, account);
-    if (unable) return { ...result, refusal: unable };
+    const standing = await accountStanding(this.chain, accountId, account, times.now);
+    if (standing.refusal) return { ...result, refusal: standing.refusal };
     const grant = await this.chain.getGrant(accountId, this.buyerWallet);
     if (!grant) return refuse('NotABuyer', accountId, this.buyerWallet);
     if (ethers.getAddress(grant.owner) !== ethers.getAddress(account.owner)) return refuse('GrantedByFormerOwner', accountId, this.buyerWallet);
@@ -468,7 +478,10 @@ export class Buyer {
     const window = await this.chain.currentWindowAllowance(accountId);
     if (window.expired) return refuse('AccountExpired', accountId, account.expiresAtEpoch);
     const available = window.baseRemaining + window.topUpBuffer;
-    if (result.cost > available) return refuse('InsufficientAllowance', accountId, times.epoch, result.cost, available);
+    if (result.cost > available) {
+      const short = [accountId, times.epoch, result.cost, available];
+      return standing.baseCapped ? refuse('InsufficientAllowance', ...short, BASE_CAPPED) : refuse('InsufficientAllowance', ...short);
+    }
     return result;
   }
 
@@ -481,26 +494,113 @@ export class Buyer {
 }
 
 /**
- * Why the account cannot pay for services, as the contracts refuse it, before
- * any grant is looked at: scheduled in full, a treasury wired, or service
- * spending off; `null` when none holds.
+ * The last argument of an `InsufficientAllowance` refusal for an account
+ * scheduled in full, whose base pays for services only up to a cap per billing
+ * window: the contracts' own four arguments come first, `available` being what
+ * the cap leaves of the window's base, and the top-up buffer. The base comes
+ * again with the next window; a top-up adds to the buffer at once.
  */
-export async function accountRefusal(
+export const BASE_CAPPED = 'baseCapped';
+
+/** Whether an account can pay for services before any grant is looked at, and what it pays from. */
+export interface AccountStanding {
+  /**
+   * Why it cannot, as the contracts refuse it: scheduled in full while the
+   * registered builds refuse such an account, a treasury wired, or service
+   * spending off; `null` when none holds.
+   */
+  refusal: { code: string; args: string[] } | null;
+  /**
+   * It is live, scheduled in full, and the builds serve it: it pays for services from its window's base up to the
+   * cap per window, which `currentWindowAllowance` reports as the base left, and then from its top-up buffer.
+   */
+  baseCapped: boolean;
+}
+
+/**
+ * The account's standing at `now`, the latest block's time. An account that
+ * PublishingConviction 10.0.8 or 10.1.0 scheduled in full is one whose lock
+ * is live and whose cursor is at the lock, as the contracts tell it. Once
+ * `ServiceSubscriptions` 1.4.0 or later and `PublishingConviction` 10.4.0 or
+ * later are registered, it pays for services from its window's base, up to the
+ * cap per window the Hub owner sets (0 when they are deployed), and then from
+ * its top-up buffer, as `currentWindowAllowance` reports; before that it is
+ * refused. Throws when a version cannot be read for any reason other than
+ * the two that mean an older build (see `servesScheduledAccounts`), so a read
+ * that fails never lets such an account pay.
+ */
+export async function accountStanding(
   chain: MarketplaceChainAdapter,
   accountId: bigint,
   account: V10PublishingConvictionAccountInfo,
-): Promise<{ code: string; args: string[] } | null> {
-  // As the contracts tell an account PublishingConviction 10.0.8 or 10.1.0 scheduled in full.
-  if (account.lastSettledWindow >= (await chain.getConvictionAccountLockDurationEpochs(accountId))) {
-    return { code: 'EmissionAlreadyScheduled', args: [String(accountId)] };
+  now: number,
+): Promise<AccountStanding> {
+  // An expired account is past the test, and neither the lock nor a version is read for it.
+  const scheduled = now < account.expiresAtTimestamp
+    && account.lastSettledWindow >= (await chain.getConvictionAccountLockDurationEpochs(accountId));
+  if (scheduled && !(await servesScheduledAccounts(chain))) {
+    return { refusal: { code: 'EmissionAlreadyScheduled', args: [String(accountId)] }, baseCapped: false };
   }
+  const standing = (refusal: AccountStanding['refusal']): AccountStanding => ({ refusal, baseCapped: scheduled });
   const treasury = await chain.getProtocolTreasury();
-  if (treasury !== ethers.ZeroAddress) return { code: 'ServiceFundingPausedTreasuryWired', args: [treasury] };
+  if (treasury !== ethers.ZeroAddress) return standing({ code: 'ServiceFundingPausedTreasuryWired', args: [treasury] });
   const spending = await chain.getServiceSpending(accountId);
   if (spending.enabledAt === 0 || spending.owner !== ethers.getAddress(account.owner)) {
-    return { code: 'ServiceSpendingDisabled', args: [String(accountId)] };
+    return standing({ code: 'ServiceSpendingDisabled', args: [String(accountId)] });
   }
-  return null;
+  return standing(null);
+}
+
+/**
+ * Whether the Hub names a `ServiceSubscriptions` 1.4.0 or later and a
+ * `PublishingConviction` 10.4.0 or later: the pair that funds an account
+ * scheduled in full from its base within the cap and its top-up buffer, which
+ * neither does alone. `ServiceSubscriptions` is read first, and
+ * `PublishingConviction` only when it is new enough. 1.3.0 and 10.3.0, which
+ * paid from the buffer alone, were never released, and count as older.
+ */
+async function servesScheduledAccounts(chain: MarketplaceChainAdapter): Promise<boolean> {
+  return versionAtLeast(await versionOrOlder(() => chain.getServiceSubscriptionsVersion()), [1, 4, 0])
+    && versionAtLeast(await versionOrOlder(() => chain.getPublishingConvictionVersion()), [10, 4, 0]);
+}
+
+/**
+ * A contract's version, or `null` for an older build: the Hub names no such
+ * contract, or its `version()` call reverts. Any other error, such as a
+ * transport fault, says nothing about the build and is thrown.
+ */
+async function versionOrOlder(read: () => Promise<string>): Promise<string | null> {
+  try {
+    return await read();
+  } catch (err) {
+    if (err instanceof HubContractNotFoundError || isRevert(err)) return null;
+    throw err;
+  }
+}
+
+/**
+ * Whether a failed call reverted. ethers turns every JSON-RPC error answering
+ * an `eth_call` into a `CALL_EXCEPTION`, a rate limit or "header not found"
+ * among them, and keeps the provider's own error at `info.error`. A revert
+ * carries its data, or a provider message that says it reverted when the
+ * provider stripped the data, as a Hub lookup of a missing name can arrive.
+ */
+function isRevert(err: unknown): boolean {
+  if (!ethers.isError(err, 'CALL_EXCEPTION')) return false;
+  if (err.data != null) return true;
+  const message: unknown = err.info?.error?.message;
+  return typeof message === 'string' && /revert/i.test(message);
+}
+
+/** Whether `version` is `major.minor.patch` and at least `minimum`; anything else counts as older. */
+function versionAtLeast(version: string | null, minimum: readonly [number, number, number]): boolean {
+  const parts = typeof version === 'string' ? /^(\d+)\.(\d+)\.(\d+)$/.exec(version) : null;
+  if (!parts) return false;
+  for (let i = 0; i < 3; i++) {
+    const v = Number(parts[i + 1]);
+    if (v !== minimum[i]) return v > minimum[i];
+  }
+  return true;
 }
 
 const byServiceId = (a: { serviceId: string }, b: { serviceId: string }) => (BigInt(a.serviceId) < BigInt(b.serviceId) ? -1 : 1);

@@ -6,9 +6,10 @@
  *   - wallet and account funding for the current and the next epoch, top-ups
  *     and an upgrade from the plan;
  *   - the job prefunding the next epoch across a boundary, by time travel;
- *   - the new-account path: an old account refused (`EmissionAlreadyScheduled`),
- *     then a new one opted in with the node as its own buyer, and an account a
- *     browser wallet owns, granted with the node's signed consent;
+ *   - an account the node owns, opted in with the node as its own buyer; an old
+ *     account, scheduled in full, paying for services from its base up to the
+ *     cap per window and then from its top-up buffer; and an account a browser
+ *     wallet owns, granted with the node's signed consent;
  *   - refusals: `LimitExceeded`, `GrantEndsBeforeSubscription` and a short
  *     window allowance, each as the buyer's check gives it and as the contract
  *     reverts it in simulation, with nothing sent.
@@ -248,7 +249,7 @@ describe('the marketplace buyer on Hardhat', () => {
     expect((await fund(ending, 'current', 10n)).status).toBe(200);
   });
 
-  it('refuses an old account, then takes the new-account path', async () => {
+  it('an old account opts in and pays for services from its base up to the cap per window, then from its top-up buffer', async () => {
     const { hubAddress } = getSharedContext();
     const hub = new Contract(hubAddress, ['function getContractAddress(string) view returns (address)'], createProvider());
     const storage = new Contract(
@@ -256,42 +257,62 @@ describe('the marketplace buyer on Hardhat', () => {
       ['function setLastSettledWindow(uint256 accountId, uint16 w)'],
       new Wallet(HARDHAT_KEYS.DEPLOYER, createProvider()),
     );
+    expect(await chain.getServiceSubscriptionsVersion()).toBe('1.4.0');
+    expect(await chain.getPublishingConvictionVersion()).toBe('10.4.0');
+
     // What PublishingConviction 10.0.8 and 10.1.0 left every account they created: scheduled in full.
-    const scheduleInFull = async (accountId: bigint) => {
-      await (await storage.setLastSettledWindow(accountId, await chain.getConvictionAccountLockDurationEpochs(accountId))).wait();
-    };
-
-    // An old account cannot opt in.
+    // It opts in, and the node adds itself as its buyer.
     const { accountId: old } = await node.createPublishingConvictionAccount(50_000n * TRAC);
-    await scheduleInFull(old);
-    expect(await api('POST', `/api/marketplace/accounts/${old}/service-spending`, { enabled: true }))
-      .toMatchObject({ status: 409, body: { code: 'EmissionAlreadyScheduled', args: [String(old)] } });
-    expect((await api('GET', '/api/marketplace/accounts')).body.accounts.find((a: any) => a.accountId === String(old)))
-      .toMatchObject({ serviceCapable: false, refusal: 'EmissionAlreadyScheduled' });
-
-    // One that opted in and granted the node before it was scheduled in full is refused each spend,
-    // by the check and by the contract. Another wallet owns it, with the node's signed consent.
-    const owner = new EVMChainAdapter(makeAdapterConfig(getSharedContext().rpcUrl, hubAddress, HARDHAT_KEYS.EXTRA3));
-    await mintTokens(createProvider(), hubAddress, HARDHAT_KEYS.DEPLOYER, owner.getSignerAddress(), 50_000n * TRAC);
-    const { accountId: granted } = await owner.createPublishingConvictionAccount(50_000n * TRAC);
-    await owner.setServiceSpending(granted, true);
+    await (await storage.setLastSettledWindow(old, await chain.getConvictionAccountLockDurationEpochs(old))).wait();
+    expect((await api('POST', `/api/marketplace/accounts/${old}/service-spending`, { enabled: true })).status).toBe(200);
     const { epoch, endsAt } = await chain.getEpochTimes();
-    const terms = { accountId: granted, buyer: NODE, maxCostPerEpoch: 1_000n * TRAC, expiresAt: endsAt + 40 * DAY, nonce: 0n };
-    await owner.addBuyer(terms, '0x', (await chain.signBuyerGrant(terms)).signature);
-    await scheduleInFull(granted);
-    const source = (accountId: bigint) => ({ kind: 'account', accountId: String(accountId) });
-    expect((await api('POST', '/api/marketplace/subscriptions/preview', { epoch: 'current', source: source(granted), services: [service(A, 10n)] })).body.refusal)
-      .toEqual({ code: 'EmissionAlreadyScheduled', args: [String(granted)] });
-    expect(await simulatedRevert(() => chain.fundFromAccount({
-      accountId: granted, epoch, sessionKey: Wallet.createRandom().address, planDigest: ethers.ZeroHash,
-      budgets: [{ serviceId: A, serviceClass: 1, value: 10n * TRAC, maxPricePerUnit: 10n ** 12n }],
-    }, { from: NODE }))).toBe('EmissionAlreadyScheduled');
+    const added = await api('POST', `/api/marketplace/accounts/${old}/buyers`, { maxCostPerEpoch: String(1_000n * TRAC), expiresAt: endsAt + 40 * DAY });
+    expect(added.status).toBe(200);
+    const view = async () => (await api('GET', '/api/marketplace/accounts')).body.accounts.find((a: any) => a.accountId === String(old));
+    expect(await view()).toMatchObject({ serviceCapable: true, discountBps: 2000, window: { baseRemaining: '0', topUpBuffer: '0', expired: false, baseCapped: true } });
 
-    // The new-account path: a new account (as POST /api/pca creates it), opted in, the node added, then funded.
-    const fresh = await grantedAccount(50_000n, 1_000n);
-    const funded = await api('POST', '/api/marketplace/subscriptions', { epoch: 'current', source: source(fresh), services: [service(A, 100n)] });
+    // With the cap at 0, as deployed, its base pays for no service: with an empty buffer, the check and the contract refuse alike.
+    const source = { kind: 'account', accountId: String(old) };
+    const request = { epoch: 'current', source, services: [service(A, 10n)] };
+    expect((await api('POST', '/api/marketplace/subscriptions/preview', request)).body.refusal)
+      .toEqual({ code: 'InsufficientAllowance', args: [String(old), String(epoch), String(8n * TRAC), '0', 'baseCapped'] });
+    expect(await simulatedRevert(() => chain.fundFromAccount({
+      accountId: old, epoch, sessionKey: Wallet.createRandom().address, planDigest: ethers.ZeroHash,
+      budgets: [{ serviceId: A, serviceClass: 1, value: 10n * TRAC, maxPricePerUnit: 10n ** 12n }],
+    }, { from: NODE }))).toBe('InsufficientAllowance');
+
+    // A top-up pays for it: 10 TRAC at the 20% tier costs 8 TRAC, all from the buffer.
+    await node.topUpPublishingConvictionAccount(old, 10n * TRAC);
+    const funded = await api('POST', '/api/marketplace/subscriptions', request);
     expect(funded.status).toBe(200);
-    expect(funded.body.subscription.cost).toBe(String(80n * TRAC));
+    expect(funded.body.subscription).toMatchObject({ source: { ...source, discountBps: 2000 }, cost: String(8n * TRAC) });
+    expect(await chain.currentWindowAllowance(old)).toMatchObject({ baseRemaining: 0n, topUpBuffer: 2n * TRAC, expired: false });
+
+    // Under an older ServiceSubscriptions, or beside an older PublishingConviction, the node refuses it, as the contracts do.
+    const subscriptions = vi.spyOn(chain, 'getServiceSubscriptionsVersion').mockResolvedValue('1.2.0');
+    expect(await view()).toMatchObject({ serviceCapable: false, refusal: 'EmissionAlreadyScheduled' });
+    expect((await api('POST', '/api/marketplace/subscriptions/preview', { ...request, epoch: 'next' })).body.refusal)
+      .toEqual({ code: 'EmissionAlreadyScheduled', args: [String(old)] });
+    subscriptions.mockRestore();
+    vi.spyOn(chain, 'getPublishingConvictionVersion').mockResolvedValue('10.2.0');
+    expect(await view()).toMatchObject({ serviceCapable: false, refusal: 'EmissionAlreadyScheduled' });
+    expect((await api('POST', '/api/marketplace/subscriptions/preview', { ...request, epoch: 'next' })).body.refusal)
+      .toEqual({ code: 'EmissionAlreadyScheduled', args: [String(old)] });
+    vi.restoreAllMocks();
+
+    // The Hub owner sets a cap of 20 TRAC per window: from then on its base pays up to the cap, before the buffer.
+    const reductions = new Contract(
+      await hub.getContractAddress('PublishingPoolReductionStorage'),
+      ['function setBaseServiceCapPerWindow(uint96 cap)'],
+      new Wallet(HARDHAT_KEYS.DEPLOYER, createProvider()),
+    );
+    await (await reductions.setBaseServiceCapPerWindow(20n * TRAC)).wait();
+    expect(await view()).toMatchObject({ serviceCapable: true, window: { baseRemaining: String(20n * TRAC), topUpBuffer: String(2n * TRAC), baseCapped: true } });
+    // 25 TRAC at the 20% tier costs 20 TRAC: the base pays all of it, and the buffer is left as it was.
+    const fromBase = await api('POST', '/api/marketplace/subscriptions', { ...request, epoch: 'next', services: [service(A, 25n)] });
+    expect(fromBase.status).toBe(200);
+    expect(fromBase.body.subscription).toMatchObject({ source: { ...source, discountBps: 2000 }, cost: String(20n * TRAC) });
+    expect(await chain.currentWindowAllowance(old)).toMatchObject({ baseRemaining: 0n, topUpBuffer: 2n * TRAC, expired: false });
   });
 
   it("grants the node on an account a browser wallet owns, with the node's signed consent", async () => {
