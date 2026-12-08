@@ -32,6 +32,13 @@ All notable changes to the DKG V10 node are documented here. The format is based
   another update may still be writing it. A node that is already stuck this
   way still needs the empty file removed by hand once, since it cannot take
   this update on its own.
+- A node on Blazegraph now limits each read on the store to the node's own
+  read deadline plus 5 seconds, instead of four times that deadline (120
+  seconds by default). Before, when the store slowed down, reads the node had
+  already given up on kept running for about 90 more seconds next to the
+  retries that replaced them, which could keep the store saturated after the
+  load had passed. The node's read deadline (30 seconds by default,
+  `DKG_BLAZEGRAPH_OPERATION_TIMEOUT_MS`) is unchanged.
 
 ## [10.1.3] - 2026-11-27
 
