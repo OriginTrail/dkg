@@ -6,7 +6,7 @@ import { join, dirname, basename } from 'node:path';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { configFileSources, parseConfigText } from './config-file-source.js';
-import { inConfigSaveTurn } from './config-saves.js';
+import { accessOfFirst, inConfigSaveTurn, withAccess } from './config-saves.js';
 import type { DKGAgentConfig, SyncAdmissionConfig, SyncContextGraphPriorityConfig } from '@origintrail-official/dkg-agent';
 // The config loader must stay off the agent package ROOT at runtime: that entry
 // loads the whole agent runtime (libp2p, sync lanes, the process-wide
@@ -2440,7 +2440,10 @@ export class DkgHomeFiles {
   async saveConfig(config: DkgConfig): Promise<void> {
     await inConfigSaveTurn(async () => {
       await mkdir(this.home, { recursive: true });
-      await writeFile(this.configPath, JSON.stringify(config, null, 2) + '\n');
+      // A config.json made on a node set up from config.yaml takes config.yaml's owner, group and permissions.
+      const yaml = existsSync(this.configPath) ? undefined : await accessOfFirst([this.configYamlPath]);
+      await writeFile(this.configPath, JSON.stringify(config, null, 2) + '\n', yaml ? { mode: 0o600 } : undefined);
+      if (yaml) await withAccess(this.configPath, yaml);
     });
   }
 
