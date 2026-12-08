@@ -154,6 +154,7 @@ async function exhaustTouchedGraphProbeRetries(
     const graph = `did:dkg:context-graph:churn-${attempt}`;
     expectedGraphs.push(graph);
     await store.insert([q(graph)]);
+    await store.dropGraph(probed);
     controlled.releaseProbe();
   }
   await mutation;
@@ -540,7 +541,7 @@ describe('GraphSetIndexStore', () => {
     });
   });
 
-  it('concurrent mutation during an in-flight touched-graph probe re-probes instead of scheduling a full rebuild', async () => {
+  it('keeps a touched-graph probe valid across a write to a different graph', async () => {
     const probed = 'did:dkg:context-graph:probe-under-race';
     const concurrent = 'did:dkg:context-graph:concurrent-writer';
     const inner = new OxigraphStore();
@@ -565,14 +566,49 @@ describe('GraphSetIndexStore', () => {
     gated.releaseProbe();
     await racedDelete;
 
-    // The maintenance RE-PROBED (second hasGraph call) and applied the result
-    // incrementally. Pre-fix this race demoted to scheduleFullRefresh and the
-    // read below would re-scan (listGraphsCalls = 2).
-    expect(gated.hasGraphOptions).toHaveLength(2);
+    // The unrelated insert cannot change the pending read of the deleted graph.
+    expect(gated.hasGraphOptions).toHaveLength(1);
     await expect(store.listGraphs()).resolves.toEqual([concurrent]);
     expect(gated.listGraphsCalls).toBe(1);
     expect(events).toContainEqual({ type: 'graph-removed', graph: probed, source: 'delete' });
     expect(events).toContainEqual({ type: 'graph-added', graph: concurrent, source: 'insert' });
+  });
+
+  it('preserves newly discovered membership across a pending presence read', async () => {
+    const graph = 'urn:probe:external-change';
+    let now = 0;
+    const inner = new ControlledProbeStore(new OxigraphStore());
+    const store = new GraphSetIndexStore(inner, { revalidate: 'blocking', revalidateMs: 100, now: () => now });
+    await store.insert([q(graph)]);
+    await store.listGraphs();
+    inner.enableProbeGates();
+    const deleting = store.delete([q(graph)]);
+    await inner.waitForProbe();
+    await inner.insert([q(graph)]);
+    now = 1_000;
+    await expect(store.listGraphs()).resolves.toEqual([graph]);
+    inner.disableProbeGates();
+    inner.releaseProbe();
+    await deleting;
+    await expect(store.listGraphs()).resolves.toEqual([graph]);
+    expect(inner.hasGraphOptions).toHaveLength(2);
+  });
+
+  it('invalidates a pending presence read when a write has unknown scope', async () => {
+    const graph = 'urn:probe:unknown-scope';
+    const inner = new ControlledProbeStore(new OxigraphStore());
+    const store = new GraphSetIndexStore(inner);
+    await store.insert([q(graph)]);
+    await store.listGraphs();
+    inner.enableProbeGates();
+    const deleting = store.delete([q(graph)]);
+    await inner.waitForProbe();
+    await store.update(`INSERT DATA { GRAPH <${graph}> { <urn:s> <urn:p> "new" } }`);
+    inner.disableProbeGates();
+    inner.releaseProbe();
+    await deleting;
+    expect(inner.hasGraphOptions).toHaveLength(2);
+    await expect(store.listGraphs()).resolves.toEqual([graph]);
   });
 
   it('falls back to one background full rebuild when the generation stays unstable past the probe-retry cap', async () => {

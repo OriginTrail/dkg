@@ -1,3 +1,4 @@
+import { prepareLiftJobFailure, type LiftJobFailureDecision } from './lift-job-failure-decision.js';
 import { InvalidWorkspaceSnapshotError } from './workspace-snapshot-error.js';
 import { isStoreReadTransportFailure } from '@origintrail-official/dkg-storage';
 import { LiftPayloadValidationError, LiftValidationStageError, type LiftValidationDiagnostic } from './lift-validation-error.js';
@@ -9,9 +10,8 @@ import {
 import { PCA_FUNDING_UNKNOWN_CODE, RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS_CODE } from '@origintrail-official/dkg-core';
 import { isRpcPreconditionError } from './ack-errors.js';
 import type { ExecutionFailureEvidence } from './async-lift-publisher-types.js';
-import { isPermanentAuthorCapabilityFailure, mapPublishExceptionToLiftJobFailure, readPublishErrorFacts } from './async-lift-publish-result.js';
+import { isPermanentAuthorCapabilityFailure, decidePublishExceptionFailure, readPublishErrorFacts } from './async-lift-publish-result.js';
 import {
-  createLiftJobFailureMetadata,
   type LiftJobFailureCode,
   type LiftJobFailureMetadata,
   type LiftJobState,
@@ -239,6 +239,10 @@ export interface ExecutionFailureInput {
  *     qualifies, and an absent `txHash` is never a proof — it is only one more exclusion.
  */
 export function mapExecutionFailure(input: ExecutionFailureInput): LiftJobFailureMetadata {
+  return decideExecutionFailure(input).metadata;
+}
+
+export function decideExecutionFailure(input: ExecutionFailureInput): LiftJobFailureDecision {
   const { jobId, currentStatus, requestedOrigin, evidence, now } = input;
   const staged = input.error instanceof LiftValidationStageError ? input.error : undefined;
   const error = staged ? staged.cause : input.error;
@@ -260,7 +264,7 @@ export function mapExecutionFailure(input: ExecutionFailureInput): LiftJobFailur
       : cause === 'store_read_transport' ? 'Publication validation dependency read was interrupted'
       : cause === 'content' ? 'Publication payload failed deterministic validation'
       : staged ? `Publication validation failed (${code})` : message;
-    return createLiftJobFailureMetadata({
+    return prepareLiftJobFailure({
       failedFromState: origin, code, message: diagnosticMessage, errorPayloadRef,
       validationDiagnostic: { ...(staged ? { stage: staged.stage } : {}), cause },
     });
@@ -268,14 +272,14 @@ export function mapExecutionFailure(input: ExecutionFailureInput): LiftJobFailur
 
   if (staged) {
     const failedFromState = requestedOrigin === 'included' ? 'included' : 'broadcast';
-    return createLiftJobFailureMetadata({
+    return prepareLiftJobFailure({
       failedFromState, code: failedFromState === 'included' ? 'confirmation_mismatch' : 'rpc_unavailable',
       message: 'Publication validation boundary conflicts with persisted execution state',
       errorPayloadRef, validationDiagnostic: { stage: staged.stage, cause: 'unknown' },
     });
   }
   const { lowerMessage: lower } = readPublishErrorFacts(error);
-  return mapPublishExceptionToLiftJobFailure({
+  return decidePublishExceptionFailure({
     error,
     failedFromState: requestedOrigin === 'included' ? 'included' : 'broadcast',
     errorPayloadRef,

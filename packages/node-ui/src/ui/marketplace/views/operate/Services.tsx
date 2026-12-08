@@ -48,10 +48,11 @@ const PROBLEM_KEY: Record<string, CopyKey> = {
 
 /** What a service is and how it runs, in one line. */
 function describe(s: SellerService): string {
-  if (s.kind === 'model') return copy(s.tools ? 'services.line.model.tools' : 'services.line.model', { host: s.backend.host, n: s.capacity });
+  if (s.kind === 'model' && s.capacity === null) return copy(s.tools ? 'services.line.model.tools.nolimit' : 'services.line.model.nolimit', { host: s.backend.host });
+  if (s.kind === 'model') return copy(s.tools ? 'services.line.model.tools' : 'services.line.model', { host: s.backend.host, n: s.capacity ?? 0 });
   const secs = Math.round((s.timeoutMs ?? 0) / 1000);
-  if (s.kind === 'catalog-query') return copy('services.line.query', { graph: s.contextGraphId ?? '—', n: s.capacity, s: secs, rows: (s.maxRows ?? 0).toLocaleString('en-US') });
-  return copy('services.line.program', { graph: s.contextGraphId ?? '—', who: fmtHex(s.invokeAs), n: s.capacity, s: secs });
+  if (s.kind === 'catalog-query') return copy('services.line.query', { graph: s.contextGraphId ?? '—', n: s.capacity ?? '—', s: secs, rows: (s.maxRows ?? 0).toLocaleString('en-US') });
+  return copy('services.line.program', { graph: s.contextGraphId ?? '—', who: fmtHex(s.invokeAs), n: s.capacity ?? '—', s: secs });
 }
 
 /** The price this epoch, the next one where it changes, and where it stands against the other sellers. */

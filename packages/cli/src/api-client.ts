@@ -3,7 +3,7 @@ import { normalizeContextGraphIdOrUri } from './context-graph-identifiers.js';
 import type { FinalizedAssertionPublishResponse, KnowledgeAssetPublishResponse } from './knowledge-asset-publish-response.js';
 export type { KnowledgeAssetPublishResponse, ConfirmedCatalogObligationPendingResponseV1, ConfirmedCatalogTransactionResponseV1 } from './knowledge-asset-publish-response.js';
 import type { QueryOptions } from './query-options.js';
-import { shareJobPath, shareJobsPath, shareReconciliationPath, type ShareJobReference, type ShareJobsListOptions, type ShareJobsListResult } from './share-job-client-paths.js';
+import { shareInventoryPath, shareJobPath, shareJobsPath, shareReconciliationPath, type ShareInventorySizeFilterV1, type ShareInventorySizeResponseV1, type ShareJobReference, type ShareJobsListOptions, type ShareJobsListResult } from './share-job-client-paths.js';
 import { publisherJobsPath, type PublisherJobsPageOptions, type PublisherJobsResult } from './publisher-job-client-paths.js';
 import { createEntityClient } from './entity-search/client.js';
 import { createViewSemanticsClient } from './view-semantics-client.js';
@@ -1053,6 +1053,11 @@ export class ApiClient {
   /** Read retained execution evidence; never infer retry permission from an unproven result. */
   async knowledgeAssetReconcileShare(input: ShareReconciliationInput): Promise<ShareReconciliationResult> {
     return this.get(shareReconciliationPath(input));
+  }
+
+  /** How full a graph's signed share inventories are, read from their heads; no row is read. */
+  async knowledgeAssetShareInventory(filter: ShareInventorySizeFilterV1): Promise<ShareInventorySizeResponseV1> {
+    return this.get(shareInventoryPath(filter));
   }
 
   async knowledgeAssetShareJob(jobId: ShareJobReference, options?: { timeoutMs?: number }): Promise<KnowledgeAssetShareJobView> {

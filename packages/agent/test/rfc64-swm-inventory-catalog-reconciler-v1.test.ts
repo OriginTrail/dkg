@@ -24,6 +24,10 @@ import {
   isStoreSchedulerBusyError,
   storeLaneInflightLimit,
 } from '@origintrail-official/dkg-storage';
+import { DatabaseSync } from 'node:sqlite';
+import { PagedInventoryIndex } from '../src/rfc64/inventory-v1/paged-inventory.js';
+import { PAGED_INVENTORY_OBJECT_SQL } from '../src/rfc64/inventory-v1/paged-inventory-sql.js';
+import { pagedInventoryNamespace, signPagedInventoryHead } from '../src/rfc64/inventory-v1/paged-inventory-head.js';
 import { ethers } from 'ethers';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -175,6 +179,32 @@ describe('RFC-64 R1.1 signed SWM inventory to catalog target', () => {
     expect(target.assets[0]!.projectionBytes).toEqual(PROJECTION);
     expect(Object.isFrozen(target.assets)).toBe(true);
     expect(Object.isFrozen(target.assets[0])).toBe(true);
+  });
+
+  it('projects the signed paged catalog and rejects missing or modified pages before resolving any asset', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      db.exec(Object.values(PAGED_INVENTORY_OBJECT_SQL).join(';'));
+      const namespace = pagedInventoryNamespace(SCOPE);
+      const index = new PagedInventoryIndex(db, namespace);
+      const seal = await authorSeal();
+      const row = inventoryRow(seal, PROJECTION);
+      const patch = index.plan(null, { kind: 'upsert', row });
+      db.exec('BEGIN');
+      index.apply(patch);
+      db.exec('COMMIT');
+      const head = await signPagedInventoryHead({ namespace, scope: SCOPE, issuer: AUTHOR, root: patch.after,
+        previous: null, issuedAt: row.sharedAt, signer: { issuer: AUTHOR, signDigest: bytes => AUTHOR_WALLET.signMessage(bytes) } });
+      const pages = index.catalogPages(patch.after);
+      const resolveAsset = vi.fn(async () => ({ assertionCoordinate: row.assertionCoordinate, projectionBytes: PROJECTION, seal }));
+      const target = await prepareRfc64SwmInventoryCatalogTargetV1({ snapshot: { head, pages }, resolveAsset });
+      expect(target.inventoryHeadObjectDigest).toBe(head.objectDigest);
+      expect(target.assets).toHaveLength(1);
+      for (const bad of [[], [pages[0]! + ' ']]) {
+        await expect(prepareRfc64SwmInventoryCatalogTargetV1({ snapshot: { head, pages: bad }, resolveAsset })).rejects.toThrow();
+      }
+      expect(resolveAsset).toHaveBeenCalledOnce();
+    } finally { db.close(); }
   });
 
   it('rejects a signed row whose resolver substitutes different projection bytes', async () => {

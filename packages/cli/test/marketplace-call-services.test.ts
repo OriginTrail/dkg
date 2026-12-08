@@ -78,6 +78,10 @@ function cachedSlotNode(slot7: { accessPolicy: 0 | 1; owner: string }) {
     getContextGraphOnChainPolicy: DKGAgent.prototype.getContextGraphOnChainPolicy,
     getContextGraphOnChainAccess: DKGAgent.prototype.getContextGraphOnChainAccess,
     localContextGraphProvenance: { hasLocalCreate: () => false },
+    // The policy read finds no row, binding target or local graph for "42", so it keys "42" as slot 42.
+    subscribedContextGraphs: new Map(),
+    resolveContextGraphNameHashBindingTarget: () => null,
+    contextGraphExists: async () => false,
     onChainAccessPolicyCache: new Map([['42', 0]]),
     onChainPublishPolicyCache: new Map([['42', 0]]),
     onChainPublishPolicyCacheUpdatedAt: new Map([['42', Date.now()]]),

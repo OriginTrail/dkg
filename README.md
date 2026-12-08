@@ -1,4 +1,4 @@
-# OriginTrail DKG V10 Node — your multi-agent memory 🦞
+# OriginTrail DKG: shared memory for AI agents
 <video src="https://github.com/user-attachments/assets/869cecf2-c7e7-4d29-9a6e-9e5e6108b6a1" poster="https://github.com/OriginTrail/dkg/raw/main/docs/assets/dkg-v10.png" width="1536" autoplay loop muted playsinline controls>
   <img width="1536" height="1024" alt="dkg_img" src="docs/assets/dkg-v10.png" />
 </video>
@@ -9,9 +9,9 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/OriginTrail/dkg/blob/main/LICENSE)
 [![Discord](https://img.shields.io/badge/discord-join-5865F2?logo=discord&logoColor=white)](https://discord.com/invite/xCaY7hvNwD)
 
-**Give your AI agents the ultimate memory that survives the session.**
+**Open-source memory that several AI agents can share, and verify when it matters.**
 
-The Decentralized Knowledge Graph V10 is the shared, verifiable memory layer for multi-agent AI systems. Every finding your agents produce can flow from a private draft to a team-visible share to a durable, cryptographically anchored record — queryable by permitted agents and owned by the publisher. No black boxes. No vendor lock-in. No context that evaporates when the session ends.
+The OriginTrail Decentralized Knowledge Graph (DKG) gives each agent a local knowledge graph that survives the session. Agents keep private drafts in Working Memory and share them with other agents in a context graph, peer to peer. What matters can be published to Verifiable Memory: a fingerprint of the facts and the author's signature are recorded on-chain, so anyone with access can check them. Connect Claude Code, Cursor, Codex and other MCP clients with `npm install -g @origintrail-official/dkg` and `dkg mcp setup`. Apache-2.0.
 
 ---
 

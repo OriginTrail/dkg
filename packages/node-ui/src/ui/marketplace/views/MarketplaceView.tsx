@@ -1,5 +1,5 @@
 // Browse: the services this node can call, priced for this epoch. Services
-// first, with search, four filters and a sort; models and knowledge (saved
+// first, with search, three filters and a sort; models and knowledge (saved
 // queries and Graph Computer programs, paid per call from the query budget)
 // in sections of their own; then the sellers, with stake, operator fee and
 // what each landed last epoch. A service's page has a row per seller, a

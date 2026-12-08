@@ -3,7 +3,7 @@
 // provenance, where one seller's price stands against the others', the next
 // epoch's price, the way back up the page, and "Add to plan".
 import React from 'react';
-import { ChevronRight, Cloud, ShieldCheck } from 'lucide-react';
+import { ChevronRight, Cloud } from 'lucide-react';
 import { Badge } from '../../../components/ds/Badge.js';
 import { copy } from '../../copy.generated.js';
 import type { Fx, Offer, Service } from '../../api/types.js';
@@ -44,11 +44,12 @@ export function SellerChip({ available }: { available: boolean | null }): React.
   return <Badge tone="warning" data-copy="catalog.unquoted">{copy('catalog.unquoted')}</Badge>;
 }
 
+/** Which model answers, as its sellers say. The node can't check that, so neither label gets a check mark. */
 export function ProvBadge({ offers }: { offers: Offer[] }): React.ReactElement {
   const pinned = offers.length > 0 && offers.every((o) => o.provenance === 'weights-pinned');
   return (
     <span className="mkt-sm mkt-prov" data-copy={pinned ? 'prov.pinned' : 'prov.claimed'} title={copy(pinned ? 'prov.pinned.tip' : 'prov.claimed.tip')}>
-      {pinned ? <><ShieldCheck size={12} aria-hidden /> {copy('prov.pinned')}</> : <><Cloud size={12} aria-hidden /> {copy('prov.claimed')}</>}
+      {pinned ? copy('prov.pinned') : <><Cloud size={12} aria-hidden /> {copy('prov.claimed')}</>}
     </span>
   );
 }

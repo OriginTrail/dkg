@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-// Browse after testnet: services first, with search, four filters and a sort;
+// Browse after testnet: services first, with search, three filters and a sort;
 // models and knowledge (a saved query and a program, paid per call) in their
 // own sections; the sellers with stake, fee and what they landed; a service's
 // page with where each seller's price stands, and what a knowledge service
@@ -10,7 +10,7 @@ import { MarketplaceView } from '../src/ui/marketplace/views/MarketplaceView.js'
 import { FIXTURE_IDS } from '../src/ui/marketplace/api/fixtures.js';
 import { QUERY_IRI } from '../src/ui/marketplace/api/fixture-overlays.js';
 import { fixtureFetch } from '../src/ui/marketplace/api/fixture-node.js';
-import { waitUntil } from './helpers/marketplace-nodes.js';
+import { editedNode, waitUntil } from './helpers/marketplace-nodes.js';
 import { useSubpages } from '../src/ui/marketplace/subpages.js';
 import { useMarketplaceDraftStore } from '../src/ui/marketplace/draftStore.js';
 import { MISSING_COPY, byTestId, click, render, type, unmountAll, useFixtureNode, useNode, waitForText } from './helpers/marketplace-render.js';
@@ -66,7 +66,7 @@ describe('marketplace Browse: services, sellers, service and seller pages', () =
     expect(byTestId(c, 'mkt-sellers-partial')).toBeNull();
   });
 
-  it('searches services and sellers, and filters by plan, tools and verified weights', async () => {
+  it('searches services and sellers, and filters by plan and tools', async () => {
     useFixtureNode('active');
     const c = await render(browse());
     await waitForText(c, 'qwen2.5-14b-instruct');
@@ -83,12 +83,14 @@ describe('marketplace Browse: services, sellers, service and seller pages', () =
     expect(cards(c, 'mkt-knowledge')).toEqual([I.savedQuery]);
     await type(byTestId(c, 'mkt-browse-search'), '');
 
+    // The node cannot check which weights a seller runs, so Browse has no filter for that.
+    const chips = [...(byTestId(c, 'mkt-browse-toolbar')?.querySelectorAll('[data-testid^="mkt-filter-"]') ?? [])].map((b) => b.textContent);
+    expect(chips).toEqual(['All', 'On my plan', 'Tools']);
+    expect(byTestId(c, 'mkt-filter-verified')).toBeNull();
     await click(byTestId(c, 'mkt-filter-tools'));
     expect(byTestId(c, 'mkt-filter-tools')?.getAttribute('aria-pressed')).toBe('true');
     expect(cards(c, 'mkt-models').sort()).toEqual([I.qwen14b, I.qwen7b].sort());
     expect(text(c, 'mkt-knowledge')).toContain('Nothing here matches the search or filter.');
-    await click(byTestId(c, 'mkt-filter-verified'));
-    expect(cards(c, 'mkt-models')).not.toContain(I.llama8b);
     await click(byTestId(c, 'mkt-filter-plan'));
     expect(cards(c, 'mkt-models')).not.toContain(I.mistral24b);
     expect(cards(c, 'mkt-models')).toContain(I.qwen14b);
@@ -122,7 +124,7 @@ describe('marketplace Browse: services, sellers, service and seller pages', () =
     expect(text(c, 'mkt-store-facts')).toContain('8%');
     expect(text(c, `mkt-store-offer-${I.program}`)).toContain('+20% over the cheapest');
     await click(byTestId(c, 'mkt-crumb-browse'));
-    await waitForText(c, 'Weights verified');
+    await waitUntil(() => byTestId(c, 'mkt-models') !== null, 'the Browse list');
     expect(byTestId(c, 'mkt-models')).not.toBeNull();
     expect(c.textContent).not.toContain(MISSING_COPY);
   });
@@ -163,13 +165,22 @@ describe('marketplace Browse: services, sellers, service and seller pages', () =
     expect(c.textContent).not.toContain(MISSING_COPY);
   });
 
-  it('says when no seller lists a knowledge service, without refusing one', async () => {
-    useFixtureNode('none');
+  it('says when no seller lists a knowledge service, and models still browse as before', async () => {
+    // A catalog of models alone: the sample node's answer without its knowledge services.
+    editedNode('active', (method, url, body) => {
+      if (method === 'GET' && url === '/api/marketplace/catalog') {
+        body.services = (body.services as Array<{ call?: unknown; unit?: string }>).filter((s) => !s.call && s.unit !== 'call');
+      }
+    });
     const c = await render(browse());
     await waitForText(c, 'qwen2.5-14b-instruct');
-    // The sample node always lists two knowledge services; a node whose catalog has none says so in the section.
-    expect(byTestId(c, 'mkt-knowledge-none')).toBeNull();
-    expect(text(c, 'mkt-knowledge')).toContain('priced per call');
+    expect(text(c, 'mkt-knowledge-none')).toContain('No seller lists a saved query or program this epoch');
+    expect(cards(c, 'mkt-knowledge')).toEqual([]);
+    expect(cards(c, 'mkt-models')).toHaveLength(4);
+    await click(byTestId(c, `mkt-card-${I.qwen14b}`));
+    await waitForText(c, 'the cheapest');
+    expect(byTestId(c, 'mkt-model-page')?.getAttribute('data-kind')).toBe('model');
+    expect(c.textContent).not.toContain(MISSING_COPY);
   });
 
   it('says when the marketplace is off', async () => {

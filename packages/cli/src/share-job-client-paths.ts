@@ -1,5 +1,23 @@
+import type { ShareInventorySizeFilterV1, ShareInventorySizeViewV1 } from '@origintrail-official/dkg-agent';
 import type { ShareReconciliationInput } from '@origintrail-official/dkg-publisher';
 import type { KnowledgeAssetShareJobState, KnowledgeAssetShareJobView } from './api-client.js';
+
+export type { ShareInventorySizeFilterV1 } from '@origintrail-official/dkg-agent';
+
+/** The share inventory size answer: per author and storage lane, from the signed heads alone. */
+export interface ShareInventorySizeResponseV1 extends ShareInventorySizeViewV1 {
+  readonly schemaVersion: 1;
+  readonly contextGraphId: string;
+}
+
+export const SHARE_INVENTORY_PATH = '/api/knowledge-assets/swm/share-inventory';
+
+export function shareInventoryPath(filter: ShareInventorySizeFilterV1): string {
+  const params = new URLSearchParams({ contextGraphId: filter.contextGraphId });
+  if (filter.authorAddress !== undefined) params.set('authorAddress', filter.authorAddress);
+  if (filter.subGraphName !== undefined) params.set('subGraphName', filter.subGraphName);
+  return `${SHARE_INVENTORY_PATH}?${params.toString()}`;
+}
 
 const prefix = '/api/knowledge-assets/swm/share-jobs';
 
