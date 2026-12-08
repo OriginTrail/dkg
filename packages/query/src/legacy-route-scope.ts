@@ -1,12 +1,13 @@
 import type { SparqlEngineFamily } from '@origintrail-official/dkg-storage';
-import { reportRoutedGraphs } from './query-scope-meters.js';
-import { requireGraphScopeRewrite, rewriteGraphRoute, rewriteGraphSet, type PreparedGraphScope } from './sparql-graph-scope.js';
+import { reportGraphScopeRewrite } from './query-scope-meters.js';
+import { rewriteGraphRoute, rewriteGraphSet, type GraphRouteSelection, type PreparedGraphScope } from './sparql-graph-scope.js';
 
 interface LegacyRouteScopeOptions {
   root: string;
   family: 'data' | 'shared-memory';
   discover: (prefix: string) => Promise<string[]>;
-  authorizedDatasetGraphs: readonly string[];
+  authorizedDataset: GraphRouteSelection;
+  selectHeld?: (graphs: readonly string[], fixed: ReadonlySet<string>) => Promise<GraphRouteSelection>;
   fallbackPolicy?: 'compatibility' | 'preserve-scope';
   engine?: SparqlEngineFamily | null;
 }
@@ -17,16 +18,18 @@ interface LegacyRouteScopeOptions {
  * instead of replacing it with an unfiltered prefix scan here.
  */
 export async function resolveLegacyRouteScope(scope: PreparedGraphScope, {
-  root, family, discover, authorizedDatasetGraphs, fallbackPolicy = 'compatibility', engine = null,
+  root, family, discover, authorizedDataset, selectHeld, fallbackPolicy = 'compatibility', engine = null,
 }: LegacyRouteScopeOptions): Promise<PreparedGraphScope> {
   if (scope.hasGraphClause) {
-    const rewritten = rewriteGraphSet(scope, authorizedDatasetGraphs, 'union-only', engine);
-    if (rewritten.kind === 'ready') reportRoutedGraphs(authorizedDatasetGraphs);
-    return requireGraphScopeRewrite(rewritten);
+    const rewritten = rewriteGraphSet(scope, authorizedDataset, 'union-only', engine);
+    return reportGraphScopeRewrite(rewritten);
   }
   const data = family === 'data';
   const graphs = await discover(data ? `${root}/_verifiable_memory/` : `${root}/`);
-  return requireGraphScopeRewrite(rewriteGraphRoute(scope,
-    data && graphs.length ? [root, ...graphs] : graphs, root,
-    data ? 'deduplicated-values-union' : 'union-only', fallbackPolicy, engine, reportRoutedGraphs));
+  const candidates = data && graphs.length ? [root, ...graphs] : graphs.length ? graphs : [root];
+  // Execution discovery owns its content families independently of explicit-GRAPH authority.
+  const selected = selectHeld ? await selectHeld(candidates, new Set([root])) : candidates;
+  return reportGraphScopeRewrite(rewriteGraphRoute(scope,
+    selected, root,
+    data ? 'deduplicated-values-union' : 'union-only', fallbackPolicy, engine));
 }

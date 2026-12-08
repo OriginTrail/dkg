@@ -8,14 +8,23 @@ import React from 'react';
 import { copy } from '../copy.generated.js';
 import { needsNodeAdmin } from '../api/client.js';
 import type { CatalogAnswer, Funding, FundingRequest, Fx, Offer, Preview, Service, ServiceRequest, SourceRequest } from '../api/types.js';
-import { fmtCount, fmtHex, fmtMicro, fmtTrac, microOfWei, modelName, unitsOf, usdOf, weiOfMicro, weiOfTrac } from '../amounts.js';
+import { editOfPrice, fmtCount, fmtHex, fmtTrac, unitsOf, usdOf, weiOfPrice, weiOfTrac, type PriceUnit } from '../amounts.js';
+import { priceText, priceUnitText } from '../parts/price.js';
 import { ErrorCard, refusalKey, relAt, sellerName } from '../shared.js';
+import { serviceName } from '../parts/names.js';
 
-/** One service of the plan. Its class goes with it, so a service the catalog lacks this epoch is saved back as it was. */
+/**
+ * One service of the plan. Its class goes with it, so a service the catalog lacks this epoch is saved back as it was.
+ * Its cap is typed in its unit's own figure: µTRAC per token for a model, TRAC per call for a knowledge service.
+ */
 export interface Line { serviceId: string; serviceClass: Service['serviceClass']; valueTrac: string; capMicro: string; pinned: number | null }
 
+/** A line's unit: a knowledge service (the query class) is priced per call. */
+export const lineUnit = (l: Pick<Line, 'serviceClass'>): PriceUnit => (l.serviceClass === 'query' ? 'call' : 'token');
+
 export interface Draft {
-  epoch: 'current' | 'next';
+  /** The epoch a funding pays for: chosen by the user, never for them (null until then). */
+  epoch: 'current' | 'next' | null;
   source: SourceRequest;
   lines: Line[];
   renew: boolean;
@@ -23,14 +32,14 @@ export interface Draft {
 }
 
 /** The prices that hold in the epoch being funded: the next one's where a seller has set it. */
-function priceIn(o: Offer, epoch: 'current' | 'next'): bigint {
+function priceIn(o: Offer, epoch: 'current' | 'next' | null): bigint {
   return BigInt(epoch === 'next' ? o.nextPricePerUnit ?? o.pricePerUnit : o.pricePerUnit);
 }
 
 /** A new line: one TRAC, capped at the dearest seller's price, so every seller qualifies. */
-export function lineFor(s: Service, epoch: 'current' | 'next', valueTrac = '1'): Line {
+export function lineFor(s: Service, epoch: 'current' | 'next' | null, valueTrac = '1'): Line {
   const top = s.offers.reduce((m, o) => (priceIn(o, epoch) > m ? priceIn(o, epoch) : m), 0n);
-  return { serviceId: s.serviceId, serviceClass: s.serviceClass, valueTrac, capMicro: microOfWei(top), pinned: null };
+  return { serviceId: s.serviceId, serviceClass: s.serviceClass, valueTrac, capMicro: editOfPrice(top, lineUnit(s)), pinned: null };
 }
 
 /** The lines as the node takes them, or null while any is not a positive amount. */
@@ -38,18 +47,19 @@ export function servicesOf(draft: Draft): ServiceRequest[] | null {
   const out: ServiceRequest[] = [];
   for (const l of draft.lines) {
     const value = weiOfTrac(l.valueTrac);
-    const cap = weiOfMicro(l.capMicro);
+    const cap = weiOfPrice(l.capMicro, lineUnit(l));
     if (!value || !cap) return null;
     out.push({ serviceId: l.serviceId, serviceClass: l.serviceClass, value: value.toString(), maxPricePerUnit: cap.toString(), ...(l.pinned !== null ? { pinnedSeller: l.pinned } : {}) });
   }
   return out.length ? out : null;
 }
 
-export const fundingRequestOf = (draft: Draft, services: ServiceRequest[]): FundingRequest => ({ epoch: draft.epoch, source: draft.source, services });
+/** The funding a draft asks for, once its epoch is chosen. */
+export const fundingRequestOf = (draft: Draft, services: ServiceRequest[]): FundingRequest | null => (draft.epoch ? { epoch: draft.epoch, source: draft.source, services } : null);
 
 /** The cheapest seller's price under the cap, or the pinned seller's. */
-function bestPrice(s: Service, l: Line, epoch: 'current' | 'next'): bigint | null {
-  const cap = weiOfMicro(l.capMicro) ?? 0n;
+function bestPrice(s: Service, l: Line, epoch: 'current' | 'next' | null): bigint | null {
+  const cap = weiOfPrice(l.capMicro, lineUnit(l)) ?? 0n;
   const prices = s.offers.filter((o) => (l.pinned === null || o.seller === l.pinned) && o.available !== false).map((o) => priceIn(o, epoch)).filter((p) => p <= cap);
   return prices.length ? prices.reduce((a, b) => (a < b ? a : b)) : null;
 }
@@ -88,7 +98,7 @@ function Amounts({ line, fx, onChange }: { line: Line; fx: Fx; onChange: (l: Lin
         <span data-copy="composer.cap">{copy('composer.cap')}</span>{' '}
         <input type="text" className="ds-input ds-sm mkt-input" inputMode="decimal" value={line.capMicro} aria-label={copy('composer.cap')} data-testid={`mkt-cap-${line.serviceId}`}
           onChange={(e) => onChange({ ...line, capMicro: e.target.value })} />
-        {' '}<span data-copy="composer.cap.unit">{copy('composer.cap.unit')}</span>
+        {' '}<span data-copy="_data">{priceUnitText(lineUnit(line))}</span>
       </label>
     </>
   );
@@ -115,7 +125,7 @@ export function Composer({ catalog, funding, draft, onChange, fundsEpoch, endsAt
       <h2 data-copy="composer.title">{copy('composer.title')}</h2>
 
       {fundsEpoch && (
-        <div className="mkt-mhead">
+        <div className="mkt-mhead" data-testid="mkt-epoch-choice" data-chosen={draft.epoch ?? ''}>
           <span data-copy="composer.epoch">{copy('composer.epoch')}</span>
           <span className="mkt-fchips" role="radiogroup" aria-label={copy('composer.epoch')}>
             {(['current', 'next'] as const).map((e) => (
@@ -153,9 +163,9 @@ export function Composer({ catalog, funding, draft, onChange, fundsEpoch, endsAt
             <label className="mkt-orow-main">
               <input type="checkbox" checked={!!line} data-testid={`mkt-pick-${s.serviceId}`}
                 onChange={(e) => set({ lines: e.target.checked ? [...draft.lines, lineFor(s, draft.epoch)] : draft.lines.filter((l) => l.serviceId !== s.serviceId) })} />
-              <span data-copy="_data"><strong title={s.label}>{modelName(s.label)}</strong></span>
-              <span className="mkt-muted mkt-xs" data-copy="catalog.price.micro">
-                {copy('catalog.price.micro', { micro: fmtMicro(s.priceMin) === fmtMicro(s.priceMax) ? fmtMicro(s.priceMin) : `${fmtMicro(s.priceMin)}–${fmtMicro(s.priceMax)}`, unit: 'tok' })}
+              <span data-copy="_data"><strong title={s.label}>{serviceName(s)}</strong></span>
+              <span className="mkt-muted mkt-xs" data-copy="_data">
+                {s.priceMin === s.priceMax ? priceText(s.priceMin, lineUnit(s)) : `${priceText(s.priceMin, lineUnit(s))}–${priceText(s.priceMax, lineUnit(s))}`}
                 {' · '}{copy('catalog.via', { sellers: [...new Set(s.offers.map((o) => o.seller))].map(sellerName).join(' · ') })}
               </span>
             </label>
@@ -171,7 +181,7 @@ export function Composer({ catalog, funding, draft, onChange, fundsEpoch, endsAt
                   </select>
                 </label>
                 <span className="mkt-sec mkt-xs" data-testid={`mkt-units-${s.serviceId}`} data-copy={best && value ? 'composer.units' : 'composer.units.none'}>
-                  {best && value ? copy('composer.units', { n: fmtCount(unitsOf(value, best)), price: fmtMicro(best) }) : copy('composer.units.none')}
+                  {best && value ? copy(lineUnit(line) === 'call' ? 'composer.units.calls' : 'composer.units', { n: fmtCount(unitsOf(value, best)), price: priceText(best, lineUnit(line)) }) : copy('composer.units.none')}
                 </span>
               </div>
             )}
@@ -184,7 +194,7 @@ export function Composer({ catalog, funding, draft, onChange, fundsEpoch, endsAt
           <div className="mkt-fork">
             <span className="mkt-muted" data-copy="_data"><strong className="mkt-mono" title={line.serviceId}>{fmtHex(line.serviceId)}</strong></span>
             <span className="mkt-muted mkt-xs" data-copy="composer.unavailable">{copy('composer.unavailable')}</span>
-            <button type="button" className="mkt-linkbtn mkt-xs" data-testid={`mkt-remove-${line.serviceId}`} data-copy="composer.remove"
+            <button type="button" className="ds-btn ds-ghost ds-sm" data-testid={`mkt-remove-${line.serviceId}`} data-copy="composer.remove"
               onClick={() => set({ lines: draft.lines.filter((l) => l.serviceId !== line.serviceId) })}>{copy('composer.remove')}</button>
           </div>
           <div className="mkt-alloc">

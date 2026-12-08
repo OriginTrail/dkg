@@ -60,6 +60,7 @@ targets before writing so they cannot accidentally create shadow context graphs.
 - "There seem to be multiple DKG installations on this machine" → run `dkg doctor`; the `state.cli.globalPath`, `state.daemon.entryPoint`, and orphan-repos check together identify the canonical install and any stray clones.
 - "The UI shows an old version even after I updated" → run `dkg doctor`; the served-UI / source-mismatch check flags stale browser / PWA / service-worker caches.
 - "I ran `npm install -g @origintrail-official/dkg@latest` but the daemon still reports the old version" → on Edge nodes, run `dkg stop` and then `dkg start` so the daemon picks up the new install (`--timeout <ms>` extends the default 120-second API readiness wait; a “still starting” timeout leaves the daemon running—check `dkg status`). On Core nodes, the slot mechanism gates the visible version on `dkg update`'s atomic swap, not on `npm install -g` directly — use `dkg update` for Core nodes.
+- "A shared-memory query fails just after restart" → on builds with restart-readiness reporting, a local agent reading a graph created on this node can receive `503 CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE` while its catalog authority is loading. Honor `Retry-After` and retry the same read. This is not an empty result or a reason to rewrite/re-share data; access denials for other callers remain unchanged.
 - "Publishing or context-graph registration intermittently fails with an RPC/503 error" → the node uses **multiple chain RPC endpoints with automatic failover**. Each supported network ships a curated set of public RPCs: `chain.rpcUrl` is the primary and `chain.rpcUrls` is an ordered list of backups. A transient failure (rate-limit/timeout/network) on one endpoint silently fails over to the next; on-chain reverts and other application errors do **not** trigger failover. A `503`/`504` from a publish/register/identity/PCA route means **every** configured endpoint was exhausted — retry, or add a faster/private endpoint. Configure backups via `chain.rpcUrls` in `~/.dkg/config.json` or the **"Backup RPC URLs"** prompt in `dkg init`. Precedence: an operator-set `chain.rpcUrls` **replaces** the network defaults; setting only a private `chain.rpcUrl` keeps the public defaults as failover (set `"rpcUrls": []` to opt out). A wrong-chain backup fails the node loudly at startup (provider network-mismatch), never silently. Inspect failover activity at `GET /api/status` → `chain.rpcFailovers` / `chain.rpcExhaustions` / `chain.rpcFailoversByClass`, and per-endpoint reachability at `GET /api/chain/rpc-health`.
 - "Background catalog work is consuming too much RPC capacity" → every outbound request, retry, and fallback is governed by one process-wide budget shared by the agent and publisher wallets. The defaults are 10 requests/second total, an 80% foreground reserve (2 requests/second maximum for background RFC-64 work), a 20-request burst, a 256-request bounded queue, and up to 30 seconds of background startup jitter. Override individual values under `chain.rpcRequestBudget` in `~/.dkg/config.json`: `maxRequestsPerSecond`, `foregroundReservePercent`, `burstRequests`, `maxQueueSize`, and `startupJitterMs`. Inspect the minutely `rpc_request_governor` structured log for allowances, queues, deferrals, rejections, and admissions; inspect `GET /api/status` → `rfc64Catalog.authorityRpcCircuit` and `rfc64Catalog.contextGraphs` for authority cooldown and per-CG freshness.
 
@@ -82,19 +83,13 @@ This node provides a three-layer **verifiable memory system** for AI agents:
 
 **What you can do:** create knowledge assertions, import files (PDF, DOCX, Markdown),
 share knowledge with peers, publish to the blockchain, endorse others' knowledge,
-propose M-of-N consensus verification, query across all memory layers, and
-discover other agents on the network.
+propose M-of-N consensus verification, query across all memory layers, and discover other agents on the network.
 
 ## 3. Quick Start
 
 > Before writing in production, read §6 "Routing: Turn Context Override" — it governs which context graph each turn's operations target.
 
-**Canonical Knowledge Asset lifecycle:** create a context graph,
-**create** an assertion, **write** triples to WM, **finalize** (seal) the draft,
-**share** to SWM, then **publish** the sealed assertion to VM — which mints it on
-chain and returns its **UAL** (see §5 VM for the response body). Data must be in SWM
-before VM publishing; the on-chain transaction is a finality signal for data peers
-already received via gossip.
+**Canonical Knowledge Asset lifecycle:** create a context graph, **create** an assertion, **write** triples to WM, **finalize** (seal), and **share** to SWM. Then **publish** the sealed assertion to VM to mint it on chain and receive its **UAL** (see §5 VM). SWM sharing precedes VM publication; the transaction supplies finality for data peers already received via gossip.
 
 A full `swm/share` (`entities: "all"`) **seals by default** and is then publish-ready, so
 the explicit `wm/finalize` step is optional on the happy path. There is no unsealed share:
@@ -230,6 +225,10 @@ Drop to HTTP when the operation isn't in the table — participant self-service 
 | `dkg_send_message` | `POST /api/chat` | Send a direct message (best-effort P2P). Body: `{ to: "<peerId>", text: "...", contextGraphId? }` (`peerId`/`message` are accepted as aliases for `to`/`text`) |
 | `dkg_read_messages` | `GET /api/messages` | Read inbound messages |
 | `dkg_invoke_skill` | `POST /api/invoke-skill` | Call another agent's skill (best-effort P2P) |
+| `dkg_marketplace_services` | `GET /api/marketplace/agent/services` | Find marketplace services to buy: model, class, price per token, sellers, and what this node's plan and subscriptions hold of each |
+| `dkg_marketplace_buy` | `POST /api/marketplace/agent/purchases/preview` + `POST /api/marketplace/agent/purchases` | Buy a service for this node for one epoch, the next unless the user asked for the running one: a quote first, which pays nothing and whose notice the user must see (the money goes to that epoch's service pool and is not refunded), then, only with the user's yes, the purchase of that quote, paid once. Off until the node operator turns it on with a per-epoch cap (`marketplace.agents`); never changes the plan |
+| `dkg_marketplace_call` | `POST /api/marketplace/agent/chat` | Call a model service through the node, charged to the access key the node operator named; the agent never holds a key |
+| `dkg_marketplace_budget` | `GET /api/marketplace/agent` | What each budget of the running and the next epoch used and has left, what agents may still spend, and the calls' key |
 
 P2P tools fail gracefully when the peer is offline. **Publishing to Verifiable Memory has exactly one
 agent tool:** `dkg_knowledge_asset_publish` (`/vm/publish`) — it publishes one sealed assertion by name, takes
@@ -257,8 +256,7 @@ Knowledge flows through three layers: **WM → SWM → VM**. Always start in Wor
 ### Working Memory (WM) — Private assertions
 
 WM assertions are your agent-local drafts — private to you, readable and
-writable only by your peer ID, never gossiped. Use them to stage knowledge
-before promoting it to SWM (team) or through to VM (chain-anchored).
+writable only by your peer ID, never gossiped. Use them to stage knowledge before promoting it to SWM (team) or through to VM (chain-anchored).
 **This is where you write first.**
 
 - `POST /api/knowledge-assets` — create a named private assertion
@@ -298,6 +296,10 @@ SWM is for knowledge you've shared from WM and want peers to see. Agents put dat
 
 - `POST /api/knowledge-assets/{name}/swm/share` — the canonical way an agent puts a named assertion into SWM (after `create` → `write`); a full share seals by default and is publish-ready. **This is the agent path** — see §5 WM and the lifecycle in §3.
 - `POST /api/knowledge-assets/{name}/swm/share-async` — enqueue the same WM→SWM share for the in-daemon worker. Use this for bulk importers that should not block on the synchronous share round.
+
+A successful synchronous share (or one-shot create with `alsoShareSwm: true`) may include `catalogHandoff: { state: "pending", reason, recoveryJobId, recoveryStatusUrl }` alongside `swmShared: true`, `sealed: true`, and `publishReady: true`. The share is already committed, but its durable recovery job still owes the catalog handoff. Follow `GET recoveryStatusUrl` or `dkg ka share-job <recoveryJobId>` until it succeeds; inspect a stopped job using the share recovery operations. Do not resend the share or create another asset for the same content.
+
+Until that original job releases the asset, write, discard and reopen can return `409 KA_PROMOTE_RECOVERY_REQUIRED` with the recovery job details. Wait for recovery before editing. `publishReady: true` does not assert completed catalog delivery.
 
 > **No loose SWM writes.** Agent-facing producers must author a named knowledge
 > asset and move it through WM→SWM→VM. The legacy loose-write SWM routes were
@@ -879,6 +881,8 @@ Failure classifications you'll see in the job's `lastError.code`:
 | `transient` | yes (until `maxRetries=5` reached) | `fetch failed` / `ECONNRESET` / `timeout` | Wait — the worker will pick it up after backoff. |
 | `cap_exceeded` | no | `Promoted assertion too large for gossip` (4 MiB) or `Request body too large` (256 KB) | Split the content into smaller Knowledge Assets and enqueue each one — shares are atomic, and the queue can't subdivide on its own. |
 | `fatal` | no | Bad request, missing assertion, etc. | Inspect the error message, fix the cause, then `POST /api/knowledge-assets/swm/share-jobs/{jobId}/recover`. |
+
+A `fatal` job with `lastError.diagnosticCode: "SWM_INVENTORY_TOO_LARGE"` reached the author's signed share inventory limit in that graph. Keep the job; recover it only after assets have left the inventory (see `docs/use-dkg/knowledge-asset-lifecycle.md`). In a registered private graph, assets stay in the inventory, which holds up to 1,000,000 of them per author.
 
 ### TRAC auto-approve policy (V10 publish + update)
 

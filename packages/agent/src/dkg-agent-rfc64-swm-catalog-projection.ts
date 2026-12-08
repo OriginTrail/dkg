@@ -20,7 +20,7 @@ import {
   type EvmAddressV1,
   type NetworkIdV1,
   type SwmAuthorInventoryScopeV1,
-  type SwmAuthorInventorySnapshotV1,
+  type LocalSwmInventorySnapshot,
   type TimestampMsV1,
 } from '@origintrail-official/dkg-core';
 import { withOwnedRpcRequestContext } from '@origintrail-official/dkg-chain';
@@ -443,7 +443,8 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
       const snapshot = await rfc64SwmInventoryShadowRuntimeV1(this).runScopeExclusive(
         inventoryScopeKey,
         () => Promise.resolve(
-          persistence.swmAuthorInventory.readSwmAuthorInventorySnapshotV1(
+          persistence.swmAuthorInventory.pagedInventory?.catalogEvidence(inventoryScopeDigest, params.authorAddress)
+          ?? persistence.swmAuthorInventory.readSwmAuthorInventorySnapshotV1(
             inventoryScopeDigest,
             params.authorAddress,
           ),
@@ -467,7 +468,7 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
           signal,
         }),
       }).catch(async (failure: unknown) => {
-        if (!await this.healRfc64SwmInventoryAfterProjectionFailureV1(lane, snapshot, failure, params)) throw failure;
+        if ('pages' in snapshot || !await this.healRfc64SwmInventoryAfterProjectionFailureV1(lane, snapshot, failure, params)) throw failure;
         return null;
       });
       if (prepared === null) continue;
@@ -494,7 +495,7 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
               inventoryScopeKey,
               () => {
                 const current = persistence.swmAuthorInventory
-                  .readSwmAuthorInventorySnapshotV1(
+                  .readSwmAuthorInventoryHeadDigestV1(
                     inventoryScopeDigest,
                     params.authorAddress,
                   );
@@ -504,7 +505,7 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
                   // from that durable head when its source snapshot is stale.
                   appliedHead: commit(),
                   sourceCurrent:
-                    current?.head.objectDigest === prepared.inventoryHeadObjectDigest,
+                    current === prepared.inventoryHeadObjectDigest,
                 }));
               },
               params.signal,
@@ -541,7 +542,7 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
   private async healRfc64SwmInventoryAfterProjectionFailureV1(
     this: DKGAgent,
     lane: ResolvedRfc64CatalogAuthoringLaneV1,
-    snapshot: SwmAuthorInventorySnapshotV1,
+    snapshot: LocalSwmInventorySnapshot,
     failure: unknown,
     params: ReconcileRfc64PublicCatalogFromSwmInventoryParamsV1,
   ): Promise<boolean> {
@@ -556,12 +557,20 @@ export class Rfc64SwmCatalogProjectionMethods extends DKGAgentBase {
         authorAddress: params.authorAddress,
         snapshot,
         ...(params.signal === undefined ? {} : { signal: params.signal }),
-        removeRow: async (row) => (await this.removeRfc64SwmAuthorInventoryRowV1({
-          contextGraphId: params.contextGraphId,
-          scope,
-          expectedRow: { assertionVersion: row.assertionVersion, kaUal: row.kaUal, sealDigest: row.sealDigest },
-          ...(params.signal === undefined ? {} : { signal: params.signal }),
-        })).status,
+        removeRow: async (row) => {
+          const result = await this.removeRfc64SwmAuthorInventoryRowV1({
+            contextGraphId: params.contextGraphId,
+            scope,
+            expectedRow: { assertionVersion: row.assertionVersion, kaUal: row.kaUal, sealDigest: row.sealDigest },
+            ...(params.signal === undefined ? {} : { signal: params.signal }),
+          });
+          switch (result.status) {
+            case 'applied': return 'removed';
+            case 'absent': return 'missing';
+            case 'failed': return 'failed';
+            default: throw new Error(`Unexpected inventory removal status: ${result.status}`);
+          }
+        },
       });
       if (healed > 0) {
         this.log.info(ctx, `RFC-64 SWM inventory of ${params.authorAddress} in ${params.contextGraphId}: `

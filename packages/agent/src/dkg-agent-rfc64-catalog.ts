@@ -4,6 +4,7 @@ import { selectCatalogReplayGraphsV1, resolveCatalogReplayRolesV1, type CatalogR
 import { createCatalogReplayTransportV1, type CatalogReplayTransportV1 } from './rfc64/catalog-replay-transport-v1.js';
 import { Rfc64CatalogReplayRunReporterV1 } from './rfc64/catalog-replay-run-reporter-v1.js';
 // SPDX-License-Identifier: Apache-2.0
+import type { Rfc64SharedMemoryAuthority } from './swm-read-admission.js';
 import { waitForRfc64ScheduledResponsibilityDelayV1 } from './rfc64/abort-v1.js';
 
 /**
@@ -54,6 +55,7 @@ import { resolveChainRpcEndpointsV1 } from './chain-rpc-endpoints-v1.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { answerRfc64CatalogHeadReplayRequestV1, rfc64CatalogReplayPeerFailureV1 } from './internal/catalog-head-replay-peers.js';
 import { yieldMainThread } from './main-thread-time-slice.js';
+import { peekPersistedSubscriptionNameBindingRetry } from './context-graph-subscription-name-binding-retry.js';
 import { isApprovedPrivateReplicaDelegationActive, resolveApprovedPrivateReplicaAuthority, } from './approved-private-replica.js';
 import { Rfc64CatalogReplayConnectionRuntimeV1, type Rfc64CatalogReplayConnectionReservationV1, } from './rfc64/catalog-replay-connection-runtime-v1.js';
 import { createRfc64CatalogReplayConnectionRuntimeV1 } from './rfc64/catalog-replay-connection-adapter-v1.js';
@@ -185,12 +187,7 @@ export {
   type Rfc64PublicCatalogReconciliationFailureV1,
 } from './rfc64/public-catalog-reconciliation-failure-v1.js';
 
-export {
-  snapshotRfc64CatalogAccessPolicyAuthorityV1,
-  snapshotRfc64CatalogDeploymentProfileV1,
-  snapshotRfc64PublicCatalogAutoPublishConfigV1,
-  snapshotRfc64PublicCatalogBootstrapConfigV1,
-} from './rfc64/catalog-authority-config-v1.js';
+export { snapshotRfc64CatalogAccessPolicyAuthorityV1, snapshotRfc64CatalogDeploymentProfileV1, snapshotRfc64PublicCatalogAutoPublishConfigV1, snapshotRfc64PublicCatalogBootstrapConfigV1, } from './rfc64/catalog-authority-config-v1.js';
 import { CONTEXT_GRAPH_AUTHORITY_RPC_SITES as CG_AUTH_RPC_SITES, withRpcUsageSite } from '@origintrail-official/dkg-chain';
 import { AuthorityAcceptedCatchupBatch } from './sync/on-connect/graph-scope.js';
 
@@ -523,7 +520,7 @@ function projectRfc64ResponsibilityAuthorityWithRefreshFenceV1(input: {
   return input.selectionActive && input.selectionMode !== 'legacy'
     && input.authorityProgressState !== 'accepted'
     && !retainsAcceptedAuthorityWhileRefreshing
-    ? projectRfc64CatalogReceiverAuthorityV1(input.authority, { active: false })
+    ? projectRfc64CatalogReceiverAuthorityV1(input.authority, { active: false, suspensionReason: 'authority-refresh' })
     : input.authority;
 }
 
@@ -3334,6 +3331,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
       // or changes generation; unchanged refreshes need no transport reconciliation.
       if (previousAuthorityProgress?.state !== 'accepted' || authorityGenerationChanged) {
         this.queueSharedMemoryGossipSubscription(contextGraphId);
+        peekPersistedSubscriptionNameBindingRetry(this)?.wake(); // The chain authority source answers again.
         this.scheduleRfc64AuthorityAcceptedPeerCatchupV1(contextGraphId);
         this.requestRfc64OwedShareInventoryDrainV1(); // Shares admitted behind the fence owe their rows now.
       }
@@ -3501,46 +3499,44 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     batch.add(contextGraphId);
   }
 
-  /**
-   * Resolve SWM receive admission from the finalized RFC-64 policy already
-   * accepted by this catalog owner. `undefined` delegates a non-catalog graph
-   * to legacy authority; `false` is a catalog-owned fail-closed decision.
-   */
+  /** Resolve accepted SWM authority; distinguish restoration from settled receiver refusal. */
   resolveAcceptedRfc64SharedMemoryAuthorityV1(
     this: DKGAgent,
     contextGraphId: string,
     opts: { callerAgentAddress?: string } = {},
-  ): boolean | undefined {
-    const transport = projectRfc64CatalogTransportStateV1(
-      this.resolveRfc64CatalogReceiverAuthorityV1(contextGraphId),
-    );
-    if (transport === 'legacy') return undefined;
-    if (transport === 'catalog-blocked') return false;
+  ): Rfc64SharedMemoryAuthority {
+    const receiver = this.resolveRfc64CatalogReceiverAuthorityV1(contextGraphId);
+    const transport = projectRfc64CatalogTransportStateV1(receiver);
+    if (transport === 'legacy') return 'legacy';
+    if (transport === 'catalog-blocked') {
+      const awaitingAuthority = receiver.reconciliationLane !== 'disabled' || receiver.suspensionReason === 'authority-refresh';
+      return awaitingAuthority ? 'pending' : 'denied';
+    }
 
     const service = this.rfc64PublicCatalogServiceV1;
     const activeNetworkId = this.config.rfc64CatalogDeploymentProfile?.networkId
       ?? this.config.networkIdentity?.chainId;
-    if (service === undefined || activeNetworkId === undefined) return false;
+    if (service === undefined || activeNetworkId === undefined) return 'pending';
     try {
       assertNetworkIdV1(activeNetworkId);
       assertContextGraphIdV1(contextGraphId);
     } catch {
-      return false;
+      return 'denied';
     }
     const accepted = service.acceptedPolicySnapshot(activeNetworkId, contextGraphId);
-    if (accepted === null) return false;
-    if (accepted.policy.accessPolicy === 0) return true;
+    if (accepted === null) return 'pending';
+    if (accepted.policy.accessPolicy === 0) return 'allowed';
     // Join-derived authority does not replace the live join proof: leave the
     // decision to the caller's read-authority check, which runs that proof.
-    if (this.isRfc64JoinDerivedAcceptedAuthorityV1?.(contextGraphId) === true) return undefined;
-    if (accepted.roster === null) return false;
+    if (this.isRfc64JoinDerivedAcceptedAuthorityV1?.(contextGraphId) === true) return 'legacy';
+    if (accepted.roster === null) return 'denied';
     const effectiveCaller = opts.callerAgentAddress
       ?? this.config.rfc64CatalogAccessPolicyAuthority?.localAgentAddress
       ?? this.defaultAgentAddress;
     return this.isAgentAddressAllowed(
       effectiveCaller,
       accepted.roster.members.map(({ agentAddress }) => agentAddress),
-    );
+    ) ? 'allowed' : 'denied';
   }
 
   /**

@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { contextGraphLayerUri, MemoryLayer, TrustLevel } from '@origintrail-official/dkg-core';
-import { OxigraphStore, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
+import { contextGraphLayerUri, MemoryLayer, TrustLevel, readGraphIri, readScope } from '@origintrail-official/dkg-core';
+import { CURRENT_READ_GRAPH_VERSIONS, OxigraphStore, workingMemoryIdentityRule, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 import { prepareSparql } from '@origintrail-official/dkg-rdf-utils/sparql';
 import { DKGQueryEngine } from '../src/dkg-query-engine.js';
 import type { QueryOptions } from '../src/query-engine.js';
@@ -232,13 +232,49 @@ describe('the query engine', () => {
     }
   });
 
-  it('labels a read of explicit graphs apart, and counts the set its route authorizes', async () => {
+  it('labels explicit graphs apart, and counts the complete dataset placed in that read', async () => {
     const answer = await engine.query(`SELECT ?name WHERE { GRAPH <${vmGraphs[0]}> { ?s <${NAME}> ?name } }`,
       { contextGraphId: CG, view: 'verifiable-memory' });
     expect(answer.bindings).toEqual([{ name: '"item 10"' }]);
     expect(named(REQUESTS)).toEqual([{ metric: REQUESTS, value: 1, attributes: cls({ view: 'vm', graph: 'explicit' }) }]);
     expect(named(SLICE)).toEqual([{ metric: SLICE, value: 1 + vmGraphs.length, attributes: { route: 'view', graph: 'explicit' } }]);
     expect(named(STORE_MS).map(({ attributes }) => attributes)).toEqual([{ route: 'view', graph: 'explicit', slice: 'le_100' }]);
+  });
+
+  it.each([true, false])('counts only held dataset graphs after presence filtering (content=%s)', async (content) => {
+    const local = new OxigraphStore();
+    const id = 'scope-meters-held';
+    const graph = layerGraph(id, MemoryLayer.VerifiableMemory, 1);
+    try {
+      if (content) await local.insert([quad(graph, 1)]);
+      const answer = await new DKGQueryEngine(local).query('SELECT ?g WHERE { GRAPH ?g {} }',
+        { contextGraphId: id, view: 'verifiable-memory' });
+      expect(answer.bindings).toEqual(content ? [{ g: graph }] : []);
+      // The absent root is authorized, but is removed before the dataset is built.
+      expect(named(SLICE)).toEqual([{ metric: SLICE, value: content ? 1 : 0, attributes: { route: 'view', graph: 'variable' } }]);
+      expect(named(STORE_MS)).toHaveLength(1);
+    } finally { await local.close(); }
+  });
+
+  it.each([false, true])('meters the physical merged dataset (named graphs=%s)', async (hasNamed) => {
+    const local = new OxigraphStore();
+    const id = 'scope-meters-merged';
+    const graph = layerGraph(id, MemoryLayer.VerifiableMemory, 1);
+    const readGraph = readGraphIri({ scope: readScope(id), layer: MemoryLayer.VerifiableMemory });
+    try {
+      await local.insert([quad(graph, 1), quad(readGraph, 1)]);
+      const merged = new DKGQueryEngine(local, { readGraphs: {
+        keeps: () => true,
+        state: key => key === readGraph ? { readGraph, state: 'ready', generation: 1, ...CURRENT_READ_GRAPH_VERSIONS } : undefined,
+        identity: workingMemoryIdentityRule({ defaultAgentAddress: AGENT, peerId: 'scope-meters-peer' }),
+      } });
+      const query = hasNamed ? `SELECT ?g ?name WHERE { ?s <${NAME}> ?name GRAPH ?g {} }` : QUERY;
+      const answer = await merged.query(query, { contextGraphId: id, view: 'verifiable-memory', semantics: 'merged' });
+      expect(answer.bindings).toEqual(hasNamed ? [{ g: graph, name: '"item 1"' }] : [{ s: 'urn:item:1', name: '"item 1"' }]);
+      expect(named(SLICE)).toEqual([{ metric: SLICE, value: hasNamed ? 2 : 1,
+        attributes: { route: 'view', graph: hasNamed ? 'variable' : 'none' } }]);
+      expect(named(STORE_MS)).toHaveLength(1);
+    } finally { await local.close(); }
   });
 
   it('meters the legacy route by the graphs it routes, across data and shared memory', async () => {

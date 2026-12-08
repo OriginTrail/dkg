@@ -356,6 +356,17 @@ describe('recovery diagnostics', () => {
     expect(result.status).toBe('configured');
     expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('has no explicit network'));
   });
+  it('prints a kept Hermes listen port that differs from the gateway URL without degrading setup', async () => {
+    put(join(node, 'config.json'), {});
+    put(join(home, '.env'), 'API_SERVER_PORT=8642\n');
+    const result = await runHermesSetup({ hermesHome: home, gatewayUrl: 'http://127.0.0.1:8652', start: false, fund: false });
+    expect(result.status).toBe('configured');
+    expect(result.warnings).toEqual([]);
+    expect(console.warn).toHaveBeenCalledWith(expect.stringMatching(/^warning: .*API_SERVER_PORT=8642, but the gateway URL http:\/\/127\.0\.0\.1:8652 needs API_SERVER_PORT=8652\./));
+    const env = readFileSync(join(home, '.env'), 'utf8');
+    expect(env.startsWith('API_SERVER_PORT=8642\n')).toBe(true);
+    expect(env).not.toContain('API_SERVER_HOST');
+  });
   it('does not misread a managed block containing unrelated YAML as provider ownership', () => {
     config(`${begin}\nother: keep\n${end}\nmemory:\n  provider: dkg\n`);
     expect(planHermesSetup({ hermesHome: home, memoryMode: 'tools-only' }).state.managedFiles).not.toContain(join(home, 'config.yaml'));

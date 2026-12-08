@@ -105,6 +105,39 @@ describe('OwnerTieOffers', () => {
     expect(sent.map((entry) => entry.peerId)).toEqual([CORE_A, CORE_B, CORE_A]);
   });
 
+  it.each([false, true])('reserves concurrent offers after policy awaits (signing fails: %s)', async failSigning => {
+    let release!: () => void;
+    let bothEntered!: () => void;
+    const policy = new Promise<void>(done => { release = done; });
+    const entered = new Promise<void>(done => { bothEntered = done; });
+    let calls = 0, now = NOW;
+    const sign = vi.fn(async (contextGraphId: string, _wallet: string, request: Uint8Array) => {
+      if (failSigning) throw new Error('signing unavailable');
+      return signed(contextGraphId, OWNER, request);
+    });
+    const { ports, sent } = fakePorts({
+      cores: async () => [CORE_A], sign,
+      isPublic: async () => { if (++calls === 2) bothEntered(); await policy; return true; },
+    });
+    const offers = new OwnerTieOffers(ports, () => now);
+    const pending = Promise.all([offers.offer(GRAPH), offers.offer(GRAPH)]);
+    try {
+      await entered;
+      // Policy reads can outlive an interval; the reservation starts after they finish.
+      now += OWNER_TIE_OFFER_INTERVAL_MS;
+    } finally { release(); }
+    const offered = await pending;
+    expect(sign).toHaveBeenCalledTimes(1);
+    expect(offered.flat()).toEqual(failSigning ? [] : [CORE_A]);
+    expect(sent).toHaveLength(failSigning ? 0 : 1);
+    if (!failSigning) expect(tiesAtCore(sent[0]!.wire, SELF)).toBe(true);
+    await expect(offers.offer(GRAPH)).resolves.toEqual([]);
+    expect(sign).toHaveBeenCalledTimes(1);
+    now += OWNER_TIE_OFFER_INTERVAL_MS;
+    await offers.offer(GRAPH);
+    expect(sign).toHaveBeenCalledTimes(2);
+  });
+
   it('offers nothing for a graph whose id names no wallet or a wallet this node holds no key of, a graph that is not public, or with no Core connected', async () => {
     const sign = vi.fn(async (contextGraphId: string, _wallet: string, request: Uint8Array) => signed(contextGraphId, OWNER, request));
     const { ports, sent } = fakePorts({ sign });

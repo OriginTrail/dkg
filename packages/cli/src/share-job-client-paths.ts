@@ -1,5 +1,23 @@
+import type { ShareInventorySizeFilterV1, ShareInventorySizeViewV1 } from '@origintrail-official/dkg-agent';
 import type { ShareReconciliationInput } from '@origintrail-official/dkg-publisher';
 import type { KnowledgeAssetShareJobState, KnowledgeAssetShareJobView } from './api-client.js';
+
+export type { ShareInventorySizeFilterV1 } from '@origintrail-official/dkg-agent';
+
+/** The share inventory size answer: per author and storage lane, from the signed heads alone. */
+export interface ShareInventorySizeResponseV1 extends ShareInventorySizeViewV1 {
+  readonly schemaVersion: 1;
+  readonly contextGraphId: string;
+}
+
+export const SHARE_INVENTORY_PATH = '/api/knowledge-assets/swm/share-inventory';
+
+export function shareInventoryPath(filter: ShareInventorySizeFilterV1): string {
+  const params = new URLSearchParams({ contextGraphId: filter.contextGraphId });
+  if (filter.authorAddress !== undefined) params.set('authorAddress', filter.authorAddress);
+  if (filter.subGraphName !== undefined) params.set('subGraphName', filter.subGraphName);
+  return `${SHARE_INVENTORY_PATH}?${params.toString()}`;
+}
 
 const prefix = '/api/knowledge-assets/swm/share-jobs';
 
@@ -24,6 +42,19 @@ export interface ShareJobsListResult {
   jobs: KnowledgeAssetShareJobView[];
   nextCursor?: string | null;
   complete?: boolean;
+}
+
+export type ShareJobReference = string | { jobId: string; url?: string } | { jobId?: string | null; url: string };
+
+/** Retained recovery URLs stay relative to this client's daemon and canonical job route. */
+export function shareJobPath(reference: ShareJobReference): string {
+  if (typeof reference === 'string') return `${prefix}/${encodeURIComponent(reference)}`;
+  if (reference.jobId) return shareJobPath(reference.jobId);
+  const path = reference.url;
+  if (!path?.startsWith(`${prefix}/`)) throw new Error('Invalid share recovery job URL');
+  const encodedId = path.slice(prefix.length + 1);
+  if (!encodedId || /[/?#]/.test(encodedId)) throw new Error('Invalid share recovery job URL');
+  return shareJobPath(decodeURIComponent(encodedId));
 }
 
 export function shareJobsPath(options?: ShareJobsListOptions): string {

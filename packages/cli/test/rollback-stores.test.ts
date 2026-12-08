@@ -1,11 +1,11 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Command } from 'commander';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { openInventoryV1 } from '@origintrail-official/dkg-agent/dist/rfc64/inventory-v1/index.js';
+import { INVENTORY_V1_DOWNGRADE_V7_TO_V6_SQL, INVENTORY_V1_USER_VERSION, openInventoryV1 } from '@origintrail-official/dkg-agent/dist/rfc64/inventory-v1/index.js';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 
 const wiring = vi.hoisted(() => ({
@@ -14,6 +14,7 @@ const wiring = vi.hoisted(() => ({
   store: undefined as Record<string, unknown> | undefined,
   install: 'updated' as string,
   stops: true,
+  current: '10.0.26',
   calls: [] as string[],
 }));
 
@@ -62,7 +63,7 @@ vi.mock('../src/daemon.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/daemon.js')>();
   return {
     ...actual,
-    getCurrentCliVersion: () => '10.0.26',
+    getCurrentCliVersion: () => wiring.current,
     performNpmUpdateEdge: async (target: string) => {
       wiring.calls.push(`install:${target}`, leaseState());
       return wiring.install;
@@ -75,12 +76,20 @@ vi.mock('@origintrail-official/dkg-agent/rfc64/inventory-v1/rollback', async (im
   return { ...actual, prepareRfc64InventoryForRollbackV1: vi.fn(actual.prepareRfc64InventoryForRollbackV1) };
 });
 
+vi.mock('@origintrail-official/dkg-marketplace', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@origintrail-official/dkg-marketplace')>();
+  return { ...actual, handBackBuyerLedger: vi.fn(actual.handBackBuyerLedger) };
+});
+
 import { prepareRfc64InventoryForRollbackV1 } from '@origintrail-official/dkg-agent/rfc64/inventory-v1/rollback';
+import { BuyerLedger, handBackBuyerLedger, type HeldReceipt } from '@origintrail-official/dkg-marketplace';
 import { registerMaintenanceCommands } from '../src/commands/maintenance.js';
 import {
   checkRollbackStores,
   inventoryUserVersionForRelease,
+  MARKETPLACE_BUYER_LEDGER_FIRST_RELEASE,
   readSlotVersion,
+  readsLegacyBuyerJournals,
   readsOnlyLegacyPlacementRepairs,
 } from '../src/update/rollback-stores.js';
 import { dropReadGraphsForRollback } from '../src/update/rollback-read-graphs.js';
@@ -104,6 +113,7 @@ function inventoryUserVersion(): number {
 /** A node home whose inventory 10.0.26 created or migrated: schema v6. */
 async function writeInventoryV6(): Promise<void> {
   (await openInventoryV1(wiring.root)).close();
+  changeInventory(INVENTORY_V1_DOWNGRADE_V7_TO_V6_SQL);
 }
 
 function changeInventory(sql: string): void {
@@ -155,6 +165,7 @@ beforeEach(async () => {
   wiring.store = undefined;
   wiring.install = 'updated';
   wiring.stops = true;
+  wiring.current = '10.0.26';
   wiring.calls.length = 0;
   output.log.length = 0;
   output.error.length = 0;
@@ -172,6 +183,25 @@ afterEach(async () => {
 });
 
 describe('dkg rollback readies the local stores for the target version', () => {
+  it('refuses a persisted V2 signed inventory before stopping or preparing stores for an old binary', async () => {
+    await writeInventoryV6();
+    const database = new DatabaseSync(inventoryPath());
+    try {
+      database.prepare(`INSERT INTO rfc64_swm_author_inventory_heads_v1 VALUES (
+        zeroblob(32), randomblob(20), zeroblob(32), zeroblob(8), zeroblob(8), zeroblob(32),
+        ?, NULL, 'upsert', 'fixture'
+      )`).run(Buffer.from(JSON.stringify({ objectType: 'SwmAuthorInventoryHeadV2' })));
+    } finally { database.close(); }
+    await writeTargetSlot('10.1.3');
+    expect(await rollback()).toBe(1);
+    expect(await rollback('--stores-for', '10.1.3')).toBe(1);
+    expect(wiring.calls).toEqual([]);
+    expect(output.error.join(' ')).toContain('persisted local V2');
+    expect(output.error.join(' ')).not.toContain('move');
+    expect(output.log.join(' ')).not.toContain('stores are ready');
+    expect(inventoryUserVersion()).toBe(6);
+  });
+
   it('lowers the inventory for a Core slot of 10.0.25 and holds it until the slot is switched', async () => {
     await writeInventoryV6();
     await writeTargetSlot('10.0.25');
@@ -289,7 +319,7 @@ describe('dkg rollback readies the local stores for the target version', () => {
     ]);
   });
 
-  it('restores the pre-migration copy when the database is not exactly schema v6, and says where the replaced one is', async () => {
+  it('restores the pre-migration copy when the database is not exactly the current schema, and says where the replaced one is', async () => {
     await writeInventoryV6();
     changeInventory('DROP TABLE rfc64_private_placement_failures_v1; PRAGMA user_version = 5');
     (await openInventoryV1(wiring.root)).close();
@@ -300,7 +330,7 @@ describe('dkg rollback readies the local stores for the target version', () => {
     expect(inventoryUserVersion()).toBe(5);
     expect(output.log).toContain(
       'Restored the RFC-64 inventory database from its schema v5 pre-migration copy for 10.0.25; the replaced '
-        + `schema v6 database is kept at ${join(wiring.root, 'rfc64-sync', 'inventory-v1.schema-v6.before-rollback.sqlite3')}.`,
+        + `schema v7 database is kept at ${join(wiring.root, 'rfc64-sync', 'inventory-v1.schema-v7.before-rollback.sqlite3')}.`,
     );
   });
 
@@ -362,7 +392,7 @@ describe('dkg rollback readies the local stores for the target version', () => {
       running.close();
     }
 
-    expect(inventoryUserVersion()).toBe(6);
+    expect(inventoryUserVersion()).toBe(INVENTORY_V1_USER_VERSION);
     expect(output.error).toEqual([
       `Rollback refused: RFC-64 inventory database ${inventoryPath()} is in use by another process.`,
       'Stop the node first. If a service manager restarts it, stop the service, then run "dkg rollback" again.',
@@ -371,7 +401,247 @@ describe('dkg rollback readies the local stores for the target version', () => {
   });
 });
 
-const MEMBER = 'did:dkg:context-graph:rollback/_verifiable_memory/0xab/1';
+/** The marketplace buyer's directory, one of its files, and the subscription its call is on. */
+const marketplaceDir = () => join(wiring.root, 'marketplace');
+const marketplaceFile = (name: string) => join(marketplaceDir(), name);
+const BUYER_SUB = `0x${'aa'.repeat(32)}`;
+const BUYER_KEY = 'dkgmk_00000000000000aa';
+/** A nonce of the buyer's counter on its subscription, as its journal holds it. */
+const nonceLine = (epoch: number, nonce: string) => `${JSON.stringify({ epoch, subscriptionId: BUYER_SUB, seller: '1', nonce })}\n`;
+
+/** A buyer that started on the ledger: a key, and one call of epoch 7 on it, accepted at 40 wei. */
+async function writeBuyerLedger(): Promise<void> {
+  const ledger = new BuyerLedger(marketplaceDir());
+  await ledger.makeKey({ keyId: BUYER_KEY, hash: 'ab'.repeat(32), label: 'agent', budget: '1000', services: null, rps: 1, expiresAt: null, at: 1 });
+  const nonce = await ledger.takeNonce(7, BUYER_SUB, 1n);
+  const call: Omit<HeldReceipt, 'state'> = {
+    callId: `0x${'cc'.repeat(32)}`, epoch: 7, subscriptionId: BUYER_SUB, budgetIndex: 0, seller: '1', keyId: BUYER_KEY,
+    request: {
+      subscriptionId: BUYER_SUB, serviceId: BUYER_SUB, seller: '1', nonce: String(nonce), pricePerUnit: '1', maxUnits: '100',
+      maxValueWei: '100', issuedAt: 4, expiry: 9,
+    },
+    signature: '0x01',
+  };
+  expect(await ledger.reserve(BUYER_KEY, 100n)).toBe(true);
+  await ledger.recordSent({ ...call, state: 'open', problem: 'sent' });
+  await ledger.recordAccepted({
+    ...call, state: 'held', receiptSignature: '0x02',
+    receipt: { requestDigest: call.callId, resultCommitment: call.callId, units: '40', valueWei: '40', completedAt: 5 },
+  }, 5);
+}
+
+const linesOf = async (name: string) => (await readFile(marketplaceFile(name), 'utf8')).trim().split('\n').map((l) => JSON.parse(l));
+/** Every file of the buyer's directory, with what it holds. */
+const marketplaceFiles = async () =>
+  Object.fromEntries(await Promise.all((await readdir(marketplaceDir())).sort().map(async (f) => [f, await readFile(marketplaceFile(f), 'utf8')])));
+
+describe('dkg rollback hands the marketplace buyer\'s ledger back to a release before it', () => {
+  const handedBack = (target: string) =>
+    `Handed the marketplace buyer's ledger back to the journals ${target} reads: 1 access key(s), 1 nonce counter(s), `
+      + '1 call(s) not made final and 0 epoch(s) made final. '
+      + `The ledger is kept as ${marketplaceFile('buyer-ledger.before-rollback.jsonl')}; the next update reads the journals again.`;
+  const moveAside = (journal: string, target: string) =>
+    `To roll back anyway, first move aside the files whose records can be lost: ${marketplaceFile(journal)}, for ${target} `
+      + `to get the ledger's state, or ${marketplaceFile('buyer-ledger.jsonl')}, for ${target} to read the journals as they are.`;
+  const changedSince = (journal: string, target: string) => [
+    `Rollback refused: the marketplace buyer's journals ${marketplaceFile(journal)} changed after `
+      + `${marketplaceFile('buyer-ledger.jsonl')} read them. A release without the ledger wrote them since, and handing the `
+      + `ledger back to ${target} would overwrite what it wrote.`,
+    moveAside(journal, target),
+  ];
+  const unrecorded = (journal: string, target: string) => [
+    `Rollback refused: the marketplace buyer's journals ${marketplaceFile(journal)} hold records, and `
+      + `${marketplaceFile('buyer-ledger.jsonl')} has no record of reading them, so it cannot tell whether a release without `
+      + `the ledger wrote them after the update. Handing the ledger back to ${target} would overwrite them.`,
+    moveAside(journal, target),
+  ];
+
+  beforeEach(() => {
+    wiring.current = MARKETPLACE_BUYER_LEDGER_FIRST_RELEASE;
+  });
+
+  it('writes the journals before switching a Core to 10.1.3, and keeps the ledger aside', async () => {
+    await writeBuyerLedger();
+    const ledger = await readFile(marketplaceFile('buyer-ledger.jsonl'), 'utf8');
+    await writeTargetSlot('10.1.3');
+
+    expect(await rollback()).toBeUndefined();
+
+    expect(wiring.calls).toEqual(['stop', 'swap:b', 'no inventory']);
+    expect(output.error).toEqual([]);
+    expect(output.log).toContain(handedBack('10.1.3'));
+    expect(await linesOf('access-keys.jsonl')).toEqual([{
+      type: 'make', keyId: BUYER_KEY, hash: 'ab'.repeat(32), label: 'agent', budget: '1000', services: null, rps: 1, expiresAt: null, at: 1,
+      spent: '40', lastUsedAt: 5,
+    }]);
+    expect(await linesOf('buyer-nonces.jsonl')).toEqual([{ epoch: 7, subscriptionId: BUYER_SUB, seller: '1', nonce: '0' }]);
+    expect((await linesOf('buyer-receipts.jsonl')).map((r) => [r.callId, r.state, 'charge' in r])).toEqual([[`0x${'cc'.repeat(32)}`, 'held', false]]);
+    expect(existsSync(marketplaceFile('buyer-ledger.jsonl'))).toBe(false);
+    // Kept as it was, with what the hand-back wrote recorded last.
+    expect((await readFile(marketplaceFile('buyer-ledger.before-rollback.jsonl'), 'utf8')).startsWith(ledger)).toBe(true);
+  });
+
+  it('writes the journals before an Edge reinstall of 10.1.3', async () => {
+    wiring.role = 'edge';
+    await writeBuyerLedger();
+    await writeFile(join(wiring.root, 'previous-version'), '10.1.3\n');
+
+    expect(await rollback()).toBeUndefined();
+
+    expect(wiring.calls).toEqual(['stop', 'install:10.1.3', 'no inventory']);
+    expect(output.log).toContain(handedBack('10.1.3'));
+    expect(existsSync(marketplaceFile('buyer-ledger.jsonl'))).toBe(false);
+  });
+
+  it('leaves the ledger to a release that reads it', async () => {
+    await writeBuyerLedger();
+    const files = await marketplaceFiles();
+    await writeTargetSlot('10.1.4');
+
+    expect(await rollback()).toBeUndefined();
+
+    expect(wiring.calls).toEqual(['stop', 'swap:b', 'no inventory']);
+    expect(await marketplaceFiles()).toEqual(files);
+    expect(output.log.join('\n')).not.toContain('marketplace');
+  });
+
+  it('rolls back a node without the ledger as before', async () => {
+    await writeTargetSlot('10.1.3');
+    expect(await rollback()).toBeUndefined();
+    expect(wiring.calls).toEqual(['stop', 'swap:b', 'no inventory']);
+    expect(output.error).toEqual([]);
+    expect(output.log.join('\n')).not.toContain('marketplace');
+    expect(existsSync(marketplaceDir())).toBe(false);
+
+    // A buyer that never started on the ledger keeps its journals as they are.
+    output.log.length = 0;
+    wiring.calls.length = 0;
+    await mkdir(marketplaceDir(), { recursive: true });
+    await writeFile(marketplaceFile('access-keys.jsonl'), `${JSON.stringify({ type: 'make', keyId: BUYER_KEY, hash: 'ab'.repeat(32) })}\n`);
+    const files = await marketplaceFiles();
+    expect(await rollback()).toBeUndefined();
+    expect(wiring.calls).toEqual(['stop', 'swap:b', 'no inventory']);
+    expect(await marketplaceFiles()).toEqual(files);
+    expect(output.log.join('\n')).not.toContain('marketplace');
+  });
+
+  it('refuses before stopping the node when the journals changed after the ledger read them', async () => {
+    // The ledger read the buyer's nonce journal on its first start; a release without the ledger wrote it again since.
+    await mkdir(marketplaceDir(), { recursive: true });
+    await writeFile(marketplaceFile('buyer-nonces.jsonl'), nonceLine(6, '0'));
+    await writeBuyerLedger();
+    await appendFile(marketplaceFile('buyer-nonces.jsonl'), nonceLine(7, '3'));
+    const files = await marketplaceFiles();
+    await writeTargetSlot('10.1.3');
+
+    expect(await rollback()).toBe(1);
+
+    expect(wiring.calls).toEqual([]);
+    expect(output.error).toEqual([...changedSince('buyer-nonces.jsonl', '10.1.3'), 'Nothing was changed.']);
+    expect(await marketplaceFiles()).toEqual(files);
+
+    // Readying the stores of a stopped node for that release refuses the same way.
+    output.error.length = 0;
+    expect(await rollback('--stores-for', '10.1.3')).toBe(1);
+    expect(output.error).toEqual([...changedSince('buyer-nonces.jsonl', '10.1.3'), 'Nothing was changed.']);
+    expect(await marketplaceFiles()).toEqual(files);
+  });
+
+  it('refuses for journals that hold records a ledger with no record of them cannot vouch for', async () => {
+    // A buyer that started on the ledger, with no journals to read; a release without the ledger wrote one since.
+    await writeBuyerLedger();
+    await appendFile(marketplaceFile('buyer-nonces.jsonl'), nonceLine(7, '3'));
+    const files = await marketplaceFiles();
+    await writeTargetSlot('10.1.3');
+
+    expect(await rollback()).toBe(1);
+
+    expect(wiring.calls).toEqual([]);
+    expect(output.error).toEqual([...unrecorded('buyer-nonces.jsonl', '10.1.3'), 'Nothing was changed.']);
+    expect(await marketplaceFiles()).toEqual(files);
+  });
+
+  it('refuses to hand the ledger back while the node runs', async () => {
+    await writeBuyerLedger();
+    await writeFile(join(wiring.root, 'daemon.pid'), String(process.pid));
+    const files = await marketplaceFiles();
+
+    expect(await rollback('--stores-for', '10.1.3')).toBe(1);
+
+    expect(output.error).toEqual([
+      `Rollback refused: the node is running (PID ${process.pid}) and writes the marketplace buyer's ledger.`,
+      'Stop the node first. If a service manager restarts it, stop the service, then run "dkg rollback" again. '
+        + `If no node runs, remove the stale ${join(wiring.root, 'daemon.pid')}.`,
+      'Nothing was changed.',
+    ]);
+    expect(await marketplaceFiles()).toEqual(files);
+  });
+
+  it('keeps the current slot, and says so, when the hand-back fails', async () => {
+    await writeBuyerLedger();
+    await writeTargetSlot('10.1.3');
+    vi.mocked(handBackBuyerLedger).mockRejectedValueOnce(new Error('EIO: i/o error, write'));
+
+    expect(await rollback()).toBe(1);
+
+    expect(wiring.calls).toEqual(['stop']);
+    expect(output.error).toEqual([
+      'Rollback stopped: the marketplace buyer\'s ledger could not be handed back: EIO: i/o error, write.',
+      'The version was not switched. Run "dkg rollback" again once the marketplace buyer\'s files can be written, '
+        + 'or "dkg start" to start 10.1.4 again.',
+    ]);
+    expect(existsSync(marketplaceFile('buyer-ledger.jsonl'))).toBe(true);
+  });
+
+  it.each<[string, () => Promise<void>]>([
+    ['a Core', () => writeTargetSlot('10.1.3')],
+    ['an Edge', () => { wiring.role = 'edge'; return writeFile(join(wiring.root, 'previous-version'), '10.1.3\n'); }],
+  ])('keeps %s on the current version when the journals are written after the node stopped', async (_node, target) => {
+    const actual = await vi.importActual<typeof import('@origintrail-official/dkg-marketplace')>('@origintrail-official/dkg-marketplace');
+    await writeInventoryV6();
+    await mkdir(marketplaceDir(), { recursive: true });
+    await writeFile(marketplaceFile('buyer-nonces.jsonl'), nonceLine(6, '0'));
+    await writeBuyerLedger();
+    await target();
+    // Planned ready before and after the stop; a release without the ledger writes its nonce journal as the hand-back starts.
+    vi.mocked(handBackBuyerLedger).mockImplementationOnce(async (dir) => {
+      await appendFile(marketplaceFile('buyer-nonces.jsonl'), nonceLine(7, '3'));
+      wiring.calls.push(`hand back:${leaseState()}`);
+      return actual.handBackBuyerLedger(dir);
+    });
+    const files = await marketplaceFiles();
+
+    expect(await rollback()).toBe(1);
+
+    expect(wiring.calls).toEqual(['stop', 'hand back:lease held']);
+    expect(leaseState()).toBe('lease free');
+    expect(output.error).toEqual([
+      ...changedSince('buyer-nonces.jsonl', '10.1.3'),
+      'The version was not switched. Run "dkg rollback" again once the files are moved aside as above, '
+        + 'or "dkg start" to start 10.1.4 again.',
+    ]);
+    // The ledger as it was, the journal with what that release wrote, and nothing handed back.
+    expect(await marketplaceFiles()).toEqual({ ...files, 'buyer-nonces.jsonl': `${files['buyer-nonces.jsonl']}${nonceLine(7, '3')}` });
+  });
+
+  it('hands the ledger back last, under the inventory lease, after the inventory is lowered', async () => {
+    const actual = await vi.importActual<typeof import('@origintrail-official/dkg-marketplace')>('@origintrail-official/dkg-marketplace');
+    await writeInventoryV6();
+    await writeBuyerLedger();
+    await writeTargetSlot('10.0.25');
+    vi.mocked(handBackBuyerLedger).mockImplementationOnce(async (dir) => {
+      wiring.calls.push(`hand back:${leaseState()}:v${inventoryUserVersion()}`);
+      return actual.handBackBuyerLedger(dir);
+    });
+
+    expect(await rollback()).toBeUndefined();
+
+    expect(wiring.calls).toEqual(['stop', 'hand back:lease held:v5', 'swap:b', 'lease held']);
+    expect(output.log).toContain(handedBack('10.0.25'));
+  });
+});
+
+const MEMBER ='did:dkg:context-graph:rollback/_verifiable_memory/0xab/1';
 const READ_GRAPH = 'did:dkg:context-graph:rollback/_~read/cg/_verifiable_memory';
 const READ_STATE = 'did:dkg:context-graph:rollback/_~read/state';
 // A graph of a context graph whose ID has a `_read` segment, named like a read graph would be under it.
@@ -530,8 +800,8 @@ describe('rollback store helpers', () => {
   it('maps release versions to the newest inventory schema they open, as update selection orders them', () => {
     expect([
       '10.0.9', '10.0.10', 'v10.0.14', '10.0.16', '10.0.17', '10.0.25', '10.0.26-rc.1',
-      '10.0.26', ' 10.0.27+build.5 ', '10.1.0', '11.0.0', 'latest', '10.0',
-    ].map(inventoryUserVersionForRelease)).toEqual([0, 2, 3, 4, 5, 5, 5, 6, 6, 6, 6, null, null]);
+      '10.0.26', ' 10.0.27+build.5 ', '10.1.0', '10.1.4-rc.1', '10.1.4', '11.0.0', 'latest', '10.0',
+    ].map(inventoryUserVersionForRelease)).toEqual([0, 2, 3, 4, 5, 5, 5, 6, 6, 6, 6, 7, 7, null, null]);
   });
 
   it('treats releases before 10.0.27, and versions it cannot read, as reading only version 1 placement repairs', () => {
@@ -540,12 +810,18 @@ describe('rollback store helpers', () => {
     expect(readsOnlyLegacyPlacementRepairs(null)).toBe(true);
   });
 
+  it('treats releases before the buyer ledger, and versions it cannot read, as reading the journals it replaced', () => {
+    expect(['10.1.0', '10.1.3', '10.1.4-rc.1', '10.1.4', ' 10.1.4+build.5 ', '10.1.5', '10.2.0', 'latest'].map(readsLegacyBuyerJournals))
+      .toEqual([true, true, true, false, false, false, false, true]);
+    expect(readsLegacyBuyerJournals(null)).toBe(true);
+  });
+
   it('plans for the oldest schema it can write when the target version is unknown', async () => {
     await writeInventoryV6();
     changeInventory('PRAGMA user_version = 7');
     const io = { log: vi.fn(), error: vi.fn() };
 
-    expect(checkRollbackStores(wiring.root, null, '10.0.26', io)).toBe(false);
+    expect(await checkRollbackStores(wiring.root, null, '10.0.26', io)).toBe(false);
 
     expect(io.error).toHaveBeenCalledWith(expect.stringContaining(
       'the rollback target opens inventory schema v5 at most',

@@ -7,7 +7,7 @@
  * as a Core relay and immediately fail at the job because none of its bound
  * interfaces are reachable from the public internet. **beacon-01** in the
  * v10.0.0-rc.10 incident was the canonical case: it bound only to its Tailscale
- * CGNAT address (`100.99.142.87`) and could not have functioned as a relay
+ * CGNAT address (`100.64.0.10`) and could not have functioned as a relay
  * regardless of slot state. With this check in place, that misconfiguration
  * surfaces at boot in the operator's logs as `[CORE-PREREQ] looks degraded`
  * instead of being a network-wide silent failure.

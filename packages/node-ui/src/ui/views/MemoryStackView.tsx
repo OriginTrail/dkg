@@ -25,7 +25,8 @@ import { MemoryReadStatus } from '../components/MemoryReadStatus.js';
 import { ContextGraphMark } from '../context-graph-colors.js';
 import { LayerGlyph } from '../components/ds/Badge.js';
 import { Loading } from '../components/ds/Loading.js';
-import { RefreshCw } from 'lucide-react';
+import { RetryButton } from '../components/ds/RetryButton.js';
+import { inventoryErrorMessage } from '../lib/inventory-copy.js';
 import { formatNumber } from '../lib/format.js';
 import { PageHeader } from '../components/ds/PageHeader.js';
 
@@ -66,10 +67,9 @@ export function MemoryStackView() {
           {(!inventoryLoading && !inventoryError || contextGraphs.length > 0) && <> {visible.length} visible context graph{visible.length === 1 ? '' : 's'} · hidden context graphs are skipped.</>}
       </>} />
 
-      {inventoryError && <div className="v10-stale-banner" role="alert">
-        <span>{listError ? 'Context graphs unavailable. ' : ''}{identity.error ? 'Agent identity unavailable. ' : ''}
-          {contextGraphs.length > 0 ? 'Showing the last available context graphs.' : 'Context graph inventory is unknown.'}</span>
-        <button type="button" className="v10-retry-btn ds-btn ds-sm" disabled={inventoryLoading} onClick={() => { void refreshContextGraphInventory(true); }}><RefreshCw size={12} />Retry context graphs</button>
+      {inventoryError && <div className="v10-modal-warning ds-card-nested ds-retry-row v10-page-note" role="alert">
+        <span>{inventoryErrorMessage({ listError, identityError: identity.error, hasGraphs: contextGraphs.length > 0 })}</span>
+        {!inventoryLoading && <RetryButton className="v10-retry-btn" onClick={() => { void refreshContextGraphInventory(true); }} />}
       </div>}
       {inventoryLoading && contextGraphs.length === 0 && <Loading label="Loading context graphs…" />}
       {visible.length === 0 ? (!inventoryError && !inventoryLoading && (
@@ -162,7 +162,7 @@ function MemoryStackRow({ cg }: { cg: ContextGraph }) {
         {memory.error && (
           <div className="v10-memstack-project-status error">{memory.error}</div>
         )}
-        <MemoryReadStatus memory={memory} />
+        <MemoryReadStatus memory={memory} inset />
       </div>
       {LAYERS.map(L => {
         const bucket = byLayer[L.key];
@@ -234,7 +234,7 @@ function LayerCell({
           ))}
         </ul>
       ) : (
-        <div className="v10-memstack-cell-empty-hint">{partial ? 'No entries in the loaded preview' : `Nothing in ${tabPrefix.toUpperCase()} yet`}</div>
+        <div className="v10-memstack-cell-empty-hint">{partial ? 'Nothing here in what’s loaded so far' : `Nothing in ${tabPrefix.toUpperCase()} yet`}</div>
       )}
       {!isEmpty && (
         <button

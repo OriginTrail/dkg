@@ -9,7 +9,13 @@ import {
 } from '@origintrail-official/dkg-agent';
 import { createIncompleteDurableSyncResult } from '@origintrail-official/dkg-agent/dist/sync/durable-progress.js';
 import { Rfc64SwmRecoveryTargetRevokedErrorV1 } from '@origintrail-official/dkg-agent/dist/dkg-agent-rfc64-swm-recovery-runtime.js';
-import { catchupReadinessResult, durableDiagnostics, sharedMemoryDiagnostics } from './_helpers/catchup-readiness-fixtures.js';
+import { recordSharedMemoryPhaseFailure } from '@origintrail-official/dkg-agent/dist/sync/shared-memory-diagnostics.js';
+import {
+  catchupReadinessResult,
+  durableDiagnostics,
+  sharedMemoryDiagnostics,
+  type ReadinessResult,
+} from './_helpers/catchup-readiness-fixtures.js';
 import type { CatchupJobResult } from '../src/catchup-runner.js';
 import {
   CONTEXT_GRAPH_READINESS_VERSION,
@@ -799,6 +805,140 @@ describe('context graph catch-up readiness classification', () => {
 });
 
 /**
+ * A registered public graph whose VM its RFC-64 catalog owns. The agent refuses
+ * the legacy durable lane for it, so the runner asks no peer for the VM and
+ * reports that plane as the catalog's (`planesNotAttempted`). On testnet every
+ * such job ended `unreachable` with its shared memory proven and nothing
+ * missing. The terminal status now leaves that plane to the catalog. Nothing
+ * else changes: the VM earns no readiness, and every other shape classifies
+ * exactly as it did.
+ */
+describe('a VM plane left to the graph\'s RFC-64 catalog', () => {
+  const before = { version: 0, durableVerified: false, sharedMemoryVerified: false, updatedAt: 0 };
+  const PUBLIC = {
+    kind: 'current', metadata: { kind: 'confirmed', accessPolicy: 'public' }, authority: { outcome: 'allowed' },
+  } as const;
+  const PRIVATE = { ...PUBLIC, metadata: { kind: 'confirmed', accessPolicy: 'private' } } as const;
+
+  /**
+   * The testnet round: sixteen peers answered shared memory, three holding
+   * only what the member already had, and the one VM request was refused.
+   */
+  const heldRound = (overrides: Partial<ReadinessResult> = {}) => catchupReadinessResult({
+    connectedPeers: 16, totalPeers: 16, selectedPeers: 16, syncCapablePeers: 16,
+    peersTried: 16, peersResponded: 16, peersSucceeded: 16,
+    cleanPlaneCompletions: {
+      durable: { verifiedDataPeers: 0, verifiedPrivateOnlyPeers: 0, emptyPeers: 0 },
+      sharedMemory: { verifiedDataPeers: 0, emptyPeers: 13, heldContentPeers: 3 },
+    },
+    diagnostics: {
+      noProtocolPeers: 0,
+      durable: durableDiagnostics(),
+      sharedMemory: sharedMemoryDiagnostics({ emptyResponses: 13, completedPhases: 32, fetchedMetaTriples: 57 }),
+    },
+    ...overrides,
+  });
+  const catalogOwned = (result: ReadinessResult): ReadinessResult => ({
+    ...result, planesNotAttempted: { durable: 'catalog-owned' },
+  });
+  const classify = (
+    result: CatchupJobResult,
+    inspection: typeof PUBLIC | typeof PRIVATE = PUBLIC,
+    includeSharedMemory = true,
+  ) => classifyContextGraphCatchupReadiness({
+    result, includeSharedMemory, inspection, readinessBeforeCatchup: before,
+  });
+
+  it('ends the job done once the requested shared memory is proven, earning the VM nothing', () => {
+    const asBefore = classify(heldRound());
+    const leftToCatalog = classify(catalogOwned(heldRound()));
+
+    expect(asBefore).toMatchObject({
+      jobStatus: 'unreachable',
+      error: 'Context-graph catch-up did not complete cleanly for every requested data plane. Retry once the network is healthier.',
+    });
+    expect(leftToCatalog.jobStatus).toBe('done');
+    expect(leftToCatalog.error).toBeUndefined();
+    // The job view's enum is unchanged: the VM plane still applies to the graph.
+    expect(leftToCatalog.durablePlane).toBe('required');
+    // Readiness exactly as before: shared memory proven and sticky, the VM not.
+    expect(leftToCatalog.readinessPatch).toEqual({ durableVerified: false, sharedMemoryVerified: true });
+    expect(leftToCatalog.readinessPatch).toEqual(asBefore.readinessPatch);
+    expect(leftToCatalog.statePatch).toEqual(asBefore.statePatch);
+    expect(leftToCatalog.statePatch).toMatchObject({ synced: true, sharedMemorySynced: true });
+    expect(leftToCatalog.eventPayload).toEqual(asBefore.eventPayload);
+  });
+
+  it.each([
+    ['no peer proved it', {
+      peersSucceeded: 13,
+      cleanPlaneCompletions: {
+        durable: { verifiedDataPeers: 0, verifiedPrivateOnlyPeers: 0, emptyPeers: 0 },
+        sharedMemory: { verifiedDataPeers: 0, emptyPeers: 13, incompleteResponders: 3 },
+      },
+      diagnostics: {
+        noProtocolPeers: 0,
+        durable: durableDiagnostics(),
+        sharedMemory: sharedMemoryDiagnostics({ emptyResponses: 13, completedPhases: 26, timedOutPhases: 3 }),
+      },
+    }, 'unreachable'],
+    ['the job ended with it part-way', {
+      peersSucceeded: 0, sharedMemorySynced: 4,
+      cleanPlaneCompletions: {
+        durable: { verifiedDataPeers: 0, verifiedPrivateOnlyPeers: 0, emptyPeers: 0 },
+        sharedMemory: { verifiedDataPeers: 0, emptyPeers: 0, incompleteResponders: 16 },
+      },
+      diagnostics: {
+        noProtocolPeers: 0,
+        durable: durableDiagnostics(),
+        sharedMemory: sharedMemoryDiagnostics({
+          fetchedDataTriples: 4, insertedDataTriples: 4, bytesReceived: 400, timedOutPhases: 16,
+        }),
+      },
+    }, 'partial'],
+  ] as const)('keeps the job as it was when %s', (_label, overrides, jobStatus) => {
+    const round = heldRound(overrides as Partial<ReadinessResult>);
+    const asBefore = classify(round);
+
+    expect(asBefore.jobStatus).toBe(jobStatus);
+    expect(classify(catalogOwned(round))).toEqual(asBefore);
+  });
+
+  it('keeps a private graph\'s job as it was', () => {
+    const asBefore = classify(heldRound(), PRIVATE);
+
+    expect(asBefore).toMatchObject({
+      jobStatus: 'unreachable',
+      error: 'Shared-memory context-graph data synchronized, but durable VM catch-up did not complete. Retry to finish finalized VM synchronization.',
+    });
+    expect(classify(catalogOwned(heldRound()), PRIVATE)).toEqual(asBefore);
+  });
+
+  it('keeps a job that did not ask for shared memory as it was', () => {
+    const asBefore = classify(heldRound(), PUBLIC, false);
+
+    expect(asBefore.jobStatus).toBe('unreachable');
+    expect(classify(catalogOwned(heldRound()), PUBLIC, false)).toEqual(asBefore);
+  });
+
+  it.each([
+    ['the legacy lane ran it for every peer and it timed out', durableDiagnostics({ timedOutPhases: 1, resumedPhases: 1 })],
+    ['one peer ran it and the others were refused', durableDiagnostics({ completedPhases: 1, emptyResponses: 0 })],
+  ])('still requires a VM plane when %s: the runner reports no catalog plane', (_label, durable) => {
+    // The runner reports the plane as the catalog's only when no peer ran it.
+    const round = heldRound({
+      diagnostics: { ...heldRound().diagnostics, durable },
+    });
+
+    expect(round.planesNotAttempted).toBeUndefined();
+    expect(classify(round)).toMatchObject({
+      jobStatus: 'unreachable',
+      readinessPatch: { durableVerified: false, sharedMemoryVerified: true },
+    });
+  });
+});
+
+/**
  * T16 (#2050) — byte-equality characterization of EVERY terminal `error` string
  * this module can emit.
  *
@@ -1004,6 +1144,8 @@ describe('catch-up terminal status through the bridge and worker', () => {
   function nodeAgent(node: {
     isPrivate: boolean;
     legacySyncAllowed: boolean;
+    /** The graph's RFC-64 catalog governs its transport; off unless a test says so. */
+    catalogTransportActive?: boolean;
     /** Read on every resolver call, so a test can change it mid-job. */
     selectedLane: { lane: 'selected-public' | 'ordinary-private' | null; active: boolean };
     /** Runs on each sync-protocol probe, i.e. after `prepareCatchup` returned. */
@@ -1029,6 +1171,7 @@ describe('catch-up terminal status through the bridge and worker', () => {
         contextGraphId,
         legacySyncAllowed: node.legacySyncAllowed,
       }),
+      isRfc64CatalogTransportAuthorityActiveV1: () => node.catalogTransportActive === true,
       ensurePeerConnected: async () => {},
       primeCatchupConnections: async () => {},
       listAdmittedConnectedPeers: async () => (node.peers ?? PEERS)
@@ -1333,6 +1476,143 @@ describe('catch-up terminal status through the bridge and worker', () => {
         statePatch: { synced: false, sharedMemorySynced: false },
         readinessPatch: { durableVerified: false, sharedMemoryVerified: false },
       });
+    });
+
+    /**
+     * What the agent returns for a peer whose stream reset before it delivered
+     * its first page: a transport failure of a peer that never answered.
+     */
+    const resetBeforeFirstPage = () => ({
+      kind: 'selected-shared-memory',
+      shared: { ...emptySharedMemorySyncResult(1), backoffWorthyFailures: 1 },
+      scopeComplete: false,
+    });
+
+    it('becomes synced when one peer reset its stream before its first page', async () => {
+      const { agent } = emptyGraphNode(async (peerId) => (
+        peerId === WALK[5] ? resetBeforeFirstPage() : answeredEmpty(peerId)
+      ));
+
+      const result = await runCatchupThroughBridge(agent, { contextGraphId: CG, includeSharedMemory: true });
+
+      expect(result.cleanPlaneCompletions?.sharedMemory).toMatchObject({ emptyPeers: WALK.length - 1 });
+      expect(result.cleanPlaneCompletions?.sharedMemory.incompleteResponders).toBeUndefined();
+      expect(result.diagnostics?.sharedMemory).toMatchObject({ failedPeers: 1, failedPhases: 0, timedOutPhases: 0 });
+      expect(classifyUnregistered(result)).toMatchObject({
+        jobStatus: 'done',
+        statePatch: { synced: true, sharedMemorySynced: true },
+        readinessPatch: { durableVerified: false, sharedMemoryVerified: true },
+      });
+    });
+
+    it.each([
+      ['its transport failed after a delivered page', () => {
+        const shared = emptySharedMemorySyncResult();
+        recordSharedMemoryPhaseFailure(shared, 'transport');
+        shared.backoffWorthyFailures = 1;
+        return { kind: 'selected-shared-memory', shared, scopeComplete: false };
+      }],
+      ['its metadata ran out of time after a delivered page', () => ({
+        kind: 'selected-shared-memory',
+        shared: {
+          ...emptySharedMemorySyncResult(),
+          bytesReceived: 2_048,
+          replayPhaseBytesReceived: 2_048,
+          timedOutPhases: 1,
+          metadataContinuationYields: 1,
+        },
+        scopeComplete: false,
+      })],
+    ])('stays unsynced when that peer instead began to answer and %s', async (_label, brokeOff) => {
+      const { agent } = emptyGraphNode(async (peerId) => (
+        peerId === WALK[5] ? brokeOff() : answeredEmpty(peerId)
+      ));
+
+      const result = await runCatchupThroughBridge(agent, { contextGraphId: CG, includeSharedMemory: true });
+
+      expect(result.cleanPlaneCompletions?.sharedMemory).toMatchObject({
+        emptyPeers: WALK.length - 1,
+        incompleteResponders: 1,
+      });
+      expect(result.diagnostics?.sharedMemory.failedPeers).toBe(0);
+      expect(classifyUnregistered(result)).toMatchObject({
+        jobStatus: 'unreachable',
+        statePatch: { synced: false, sharedMemorySynced: false },
+        readinessPatch: { durableVerified: false, sharedMemoryVerified: false },
+      });
+    });
+  });
+
+  // The testnet job of 10.1.3, on a graph registered on chain: 16 sync-capable
+  // peers, 15 answered empty, and a relay-only peer on an older build reset its
+  // stream before its first page on every round. What the node's writes wait
+  // for is the subscription's `synced`, which no round of that graph could set.
+  // The graph's VM is its RFC-64 catalog's, so the job asks no peer for it, and
+  // with its shared memory proven the job is done; the VM earns no readiness.
+  const registeredEmptyGraphNode = (catalogTransportActive: boolean, legacySyncAllowed = false) => {
+    const walk = Array.from({ length: 16 }, (_, index) => `peer-${index}`);
+    return nodeAgent({
+      isPrivate: false,
+      legacySyncAllowed,
+      catalogTransportActive,
+      selectedLane: { lane: 'selected-public', active: true },
+      durable: async () => createIncompleteDurableSyncResult(),
+      selectedSharedMemory: async (peerId) => (peerId === walk[11]
+        ? {
+          kind: 'selected-shared-memory',
+          shared: { ...emptySharedMemorySyncResult(1), backoffWorthyFailures: 1 },
+          scopeComplete: false,
+        }
+        : {
+          kind: 'selected-shared-memory',
+          shared: { ...emptySharedMemorySyncResult(), emptyResponses: 1, completedPhases: 2 },
+          scopeComplete: false,
+        }),
+      peers: walk,
+    });
+  };
+
+  it('makes a registered empty graph writable past a peer that resets before its first page', async () => {
+    const { agent, calls } = registeredEmptyGraphNode(true);
+
+    const result = await runCatchupThroughBridge(agent, { contextGraphId: CG, includeSharedMemory: true });
+
+    expect(calls.durable).toBe(0);
+    expect(result).toMatchObject({ peersTried: 16, peersResponded: 15, peersSucceeded: 15 });
+    expect(result.planesNotAttempted).toEqual({ durable: 'catalog-owned' });
+    expect(result.cleanPlaneCompletions?.sharedMemory).toMatchObject({ verifiedDataPeers: 0, emptyPeers: 15 });
+    expect(result.diagnostics?.sharedMemory).toMatchObject({
+      emptyResponses: 15, completedPhases: 30, failedPeers: 1, failedPhases: 0, timedOutPhases: 0,
+    });
+    const classification = classify(result, true);
+    expect(classification).toMatchObject({
+      jobStatus: 'done',
+      durablePlane: 'required',
+      statePatch: { synced: true, sharedMemorySynced: true },
+      readinessPatch: { durableVerified: false, sharedMemoryVerified: true },
+    });
+    expect(classification.error).toBeUndefined();
+  });
+
+  it.each([
+    // A first subscribe: the graph's RFC-64 authority is not in place by the
+    // end of the walk, so nothing delivers its VM yet.
+    ['its catalog authority is not in place yet', false, false],
+    // A catalog graph that still allows the legacy lane: the lane ran the VM
+    // plane, which did not complete.
+    ['the legacy lane ran the VM plane', true, true],
+  ])('keeps that job unreachable when %s', async (_label, catalogTransportActive, legacySyncAllowed) => {
+    const { agent, calls } = registeredEmptyGraphNode(catalogTransportActive, legacySyncAllowed);
+
+    const result = await runCatchupThroughBridge(agent, { contextGraphId: CG, includeSharedMemory: true });
+
+    expect(calls.durable).toBe(legacySyncAllowed ? 1 : 0);
+    expect(result.planesNotAttempted).toBeUndefined();
+    expect(classify(result, true)).toMatchObject({
+      jobStatus: 'unreachable',
+      error: 'Context-graph catch-up did not complete cleanly for every requested data plane. Retry once the network is healthier.',
+      statePatch: { synced: true, sharedMemorySynced: true },
+      readinessPatch: { durableVerified: false, sharedMemoryVerified: true },
     });
   });
 

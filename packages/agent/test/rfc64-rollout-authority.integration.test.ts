@@ -6744,7 +6744,7 @@ describe('RFC-64 rollout authority integration', () => {
       .toMatchObject({ active: true, track2Enabled: true });
     expect(curator.resolveRfc64CatalogReceiverAuthorityV1(contextGraphId))
       .toMatchObject({ active: true, track2Enabled: true });
-    expect(curator.resolveAcceptedRfc64SharedMemoryAuthorityV1(contextGraphId)).toBe(true);
+    expect(curator.resolveAcceptedRfc64SharedMemoryAuthorityV1(contextGraphId)).toBe('allowed');
     const currentAuthority = await curator.reconcileRfc64CatalogAccessAuthorityV1(
       contextGraphId,
     );
@@ -7021,7 +7021,7 @@ describe('RFC-64 rollout authority integration', () => {
       .toMatchObject({ active: false, track2Enabled: false });
     expect(curator.resolveRfc64CatalogReceiverAuthorityV1(contextGraphId))
       .toMatchObject({ active: false, track2Enabled: false });
-    expect(curator.resolveAcceptedRfc64SharedMemoryAuthorityV1(contextGraphId)).toBe(false);
+    expect(curator.resolveAcceptedRfc64SharedMemoryAuthorityV1(contextGraphId)).toBe('pending');
 
     const retry = curator.reconcileRfc64CatalogAccessAuthorityV1(contextGraphId);
     await retryEntered;
@@ -7029,7 +7029,7 @@ describe('RFC-64 rollout authority integration', () => {
       .toMatchObject({ active: false, track2Enabled: false });
     expect(curator.resolveRfc64CatalogReceiverAuthorityV1(contextGraphId))
       .toMatchObject({ active: false, track2Enabled: false });
-    expect(curator.resolveAcceptedRfc64SharedMemoryAuthorityV1(contextGraphId)).toBe(false);
+    expect(curator.resolveAcceptedRfc64SharedMemoryAuthorityV1(contextGraphId)).toBe('pending');
 
     releaseRetry();
     await expect(retry).resolves.toMatchObject({ source: 'owner-signed-unregistered' });
@@ -7037,7 +7037,7 @@ describe('RFC-64 rollout authority integration', () => {
       .toMatchObject({ active: true, track2Enabled: true });
     expect(curator.resolveRfc64CatalogReceiverAuthorityV1(contextGraphId))
       .toMatchObject({ active: true, track2Enabled: true });
-    expect(curator.resolveAcceptedRfc64SharedMemoryAuthorityV1(contextGraphId)).toBe(true);
+    expect(curator.resolveAcceptedRfc64SharedMemoryAuthorityV1(contextGraphId)).toBe('allowed');
   });
 
   it('reconciles private responsibility when refreshed ACL facts change without a subscription transition', async () => {
@@ -7541,7 +7541,7 @@ describe('RFC-64 rollout authority integration', () => {
     vi.spyOn(catalog, 'hasConfirmedMetaState').mockResolvedValue(true);
     await vi.waitFor(() => {
       expect(catalog.resolveAcceptedRfc64SharedMemoryAuthorityV1(CONTEXT_GRAPH_ID))
-        .toBe(true);
+        .toBe('allowed');
     });
 
     const legacyRead = vi.spyOn(catalog, 'canReadContextGraph')

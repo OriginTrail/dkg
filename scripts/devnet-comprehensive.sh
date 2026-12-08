@@ -11,7 +11,8 @@
 #      CG-phonebook agent discovery, structured ACK rejection reasons)
 #   6. node-ui smoke
 #   7. large graph catalog (scoped queries on a node of about 100,000 graphs)
-#   8. soak suite (libp2p / SWM / RS)
+#   8. private share inventory growth (pages, restart, rollback refusal)
+#   9. soak suite (libp2p / SWM / RS)
 #
 # Bash 3.2 compatible (uses parallel indexed arrays instead of
 # `declare -A`).
@@ -238,9 +239,16 @@ fi
 # Group: large-catalog — scoped queries on a small context graph of a node whose
 # store holds about 100,000 graphs, a graph catalog larger than any caller's
 # limit, and the answer to a node-side limit. It loads the graphs into one
-# node's store, restarts that node, and removes the graphs again, so the soak
-# after it meets that node with its usual store.
+# node's store, restarts that node, and removes the graphs again, so the suites
+# after it meet that node with its usual store.
 register "large-catalog" "large-catalog" "$REPO_ROOT/scripts/devnet-test-large-catalog.sh"
+
+# Group: private-inventory — an author's share inventory in a registered private
+# graph only grows. With a lowered paging threshold on node 2, it shares past the
+# threshold, checks that the node moved the inventory to pages, restarts the node
+# and shares again, then checks that a rollback to a release without pages is
+# refused. It restarts node 2 with its usual settings at the end.
+register "private-inventory-growth" "private-inventory" "$REPO_ROOT/scripts/devnet-test-private-inventory-growth.sh"
 
 # Group: soak (LONG)
 if [ "${SKIP_SOAK:-0}" != "1" ]; then

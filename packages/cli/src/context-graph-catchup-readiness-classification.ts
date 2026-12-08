@@ -7,6 +7,7 @@ import {
   catchupPlaneProvenBySelectedScope,
   catchupPlaneProvenByUnanimousEmpty,
   catchupPlaneReady,
+  catchupUnanimousEmptyPersistable,
 } from './catchup-proof.js';
 import type { CatchupJobResult } from './catchup-runner.js';
 import {
@@ -30,8 +31,15 @@ export function contextGraphPlaneReadinessVerdict(input: {
   sharedMemoryVerified: boolean;
   includeSharedMemory: boolean;
   registration?: 'unregistered';
+  /**
+   * A catch-up job's VM plane is the graph's RFC-64 catalog's, not the job's
+   * (`deriveCatchupReadiness`). It only stops the plane counting as missing;
+   * `writeReady` and every persisted bit still need `durableVerified`.
+   */
+  durableLeftToCatalog?: boolean;
 }): ContextGraphPlaneReadinessVerdict {
-  const missingRequestedDurable = input.registration !== 'unregistered' && !input.durableVerified;
+  const missingRequestedDurable = input.registration !== 'unregistered' && !input.durableVerified
+    && input.durableLeftToCatalog !== true;
   const missingRequestedSharedMemory =
     input.includeSharedMemory && !input.sharedMemoryVerified;
   return {
@@ -49,7 +57,9 @@ interface CatchupPlaneReadinessThisRun {
   /**
    * Whether the evidence is strong enough to PERSIST as sticky readiness
    * provenance. Verified content earns it outright. Unanimous-empty evidence
-   * is persistable only when every attempted peer answered.
+   * is persistable as `catchupUnanimousEmptyPersistable` says: on the durable
+   * plane only when every attempted peer answered, on shared memory also past
+   * peers that failed before their first page.
    */
   persistable: boolean;
 }
@@ -62,7 +72,9 @@ function catchupPlaneReadinessThisRun(input: {
   const diagnostics = input.result.diagnostics?.[input.plane];
   const completion = input.result.cleanPlaneCompletions?.[input.plane];
   const options = { isPrivate: input.isPrivate };
-  const fullyAccounted = (diagnostics?.failedPeers ?? 0) === 0;
+  const emptyVerdictPersistable = catchupUnanimousEmptyPersistable(diagnostics, {
+    plane: input.plane === 'sharedMemory' ? 'shared-memory' : 'durable',
+  });
   if (completion) {
     const provenPositively = catchupPlaneProvenByData(completion)
       || catchupPlaneProvenBySelectedScope(completion)
@@ -71,7 +83,7 @@ function catchupPlaneReadinessThisRun(input: {
     const unanimousEmpty = catchupPlaneProvenByUnanimousEmpty(completion, diagnostics, options);
     return {
       ready: provenPositively || unanimousEmpty,
-      persistable: provenPositively || (unanimousEmpty && fullyAccounted),
+      persistable: provenPositively || (unanimousEmpty && emptyVerdictPersistable),
     };
   }
 
@@ -88,7 +100,7 @@ function catchupPlaneReadinessThisRun(input: {
   const ready = catchupPlaneReady(undefined, diagnostics, options);
   return {
     ready,
-    persistable: ready && fullyAccounted,
+    persistable: ready && emptyVerdictPersistable,
   };
 }
 
@@ -146,6 +158,13 @@ export function deriveCatchupReadiness(input: {
     sharedMemoryVerified,
     includeSharedMemory,
     registration,
+    // The runner asked no peer for the VM: the graph's catalog owns it
+    // (`planesNotAttempted`). That leaves it out of this job's terminal status
+    // for a public graph whose job asked for shared memory, which must still
+    // be proven for the job to be done. A private graph, or a job without
+    // shared memory, keeps requiring the VM.
+    durableLeftToCatalog: result.planesNotAttempted?.durable === 'catalog-owned'
+      && !isPrivate && includeSharedMemory,
   });
   const durableReadyThisRun = durableThisRun.ready;
   const sharedMemoryReadyThisRun = sharedMemoryThisRun.ready;
