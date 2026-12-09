@@ -38,6 +38,15 @@ export {
   listAssertionScopedGraphUris,
   listGraphsByPrefix,
   type AssertionScopedGraphRootMode,
+  readAssertionScopedQuads,
+  assertionScopedHasQuads,
+  deleteAssertionScopedQuads,
+  dropAssertionScopedGraphs,
+  snapshotAssertionScopedGraphs,
+  restoreAssertionScopedGraphSnapshot,
+  createAssertionScopedGraphReplacement,
+  type AssertionScopedGraphSnapshot,
+  type AssertionScopedGraphReplacement,
 } from './assertion-scoped-graphs.js';
 export {
   canonicalPublishPayload,

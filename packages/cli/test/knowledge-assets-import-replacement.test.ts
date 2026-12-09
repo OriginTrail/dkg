@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: Apache-2.0
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
+import { ExtractionPipelineRegistry, contextGraphAssertionUri, contextGraphMetaUri } from '@origintrail-official/dkg-core';
+import { assertionScopedGraphUri } from '@origintrail-official/dkg-publisher';
+import { handleKaImportFile } from '../src/daemon/routes/knowledge-assets-import.js';
+import type { RequestContext } from '../src/daemon/routes/context.js';
+import { FileStore } from '../src/file-store.js';
+import { BOUNDARY, buildMultipart } from './import-file-test-helpers.js';
+import { requestAuthentication } from './_helpers/request-authentication.js';
+
+const CG = 'import-replacement';
+const AUTHOR = '0x1111111111111111111111111111111111111111';
+const NAME = 'report';
+const ROOT = `did:dkg:context-graph:${CG}/_working_memory/${AUTHOR}/1`;
+const CHILD = assertionScopedGraphUri(ROOT, 'urn:source:named');
+const META = contextGraphMetaUri(CG);
+const ASSERTION = contextGraphAssertionUri(CG, AUTHOR, NAME);
+const prior: Quad[] = [
+  { subject: 'urn:old:root', predicate: 'urn:p', object: '"old root"', graph: ROOT },
+  { subject: 'urn:old:child', predicate: 'urn:p', object: '"old named"', graph: CHILD },
+  { subject: ASSERTION, predicate: 'http://dkg.io/ontology/sourceFileHash', object: '"old hash"', graph: META },
+];
+const unrelated: Quad = { subject: 'urn:other:asset', predicate: 'urn:p', object: '"keep"', graph: META };
+const cleanups: Array<() => Promise<void>> = [];
+afterEach(async () => { vi.restoreAllMocks(); for (const close of cleanups.splice(0)) await close(); });
+
+async function fixture() {
+  const directory = await mkdtemp(join(tmpdir(), 'dkg-import-replacement-'));
+  const store = new OxigraphStore();
+  cleanups.push(async () => { await store.close(); await rm(directory, { recursive: true, force: true }); });
+  await store.insert([...prior, unrelated]);
+  const response = { status: 0, body: '' };
+  const ctx = {
+    req: { headers: { 'content-type': `multipart/form-data; boundary=${BOUNDARY}` },
+      __dkgPrebufferedBody: buildMultipart([
+        { kind: 'text', name: 'contextGraphId', value: CG },
+        { kind: 'file', name: 'file', filename: 'report.md', contentType: 'text/markdown', content: Buffer.from('# New report\n\nNew content.') },
+      ]) },
+    res: { writeHead: (status: number) => { response.status = status; }, end: (body: string) => { response.body = body; } },
+    agent: { peerId: 'import-test', store,
+      probeContextGraphWritePreflight: async () => ({ storeAvailable: true, exists: true, hasLocalContent: true,
+        declarationFound: true, accessPolicy: 'public', callerAuthorized: true }),
+      assertion: { create: async () => ASSERTION }, publisher: { wmGraphUri: async () => ROOT },
+    },
+    extractionRegistry: new ExtractionPipelineRegistry(), fileStore: new FileStore(join(directory, 'files')),
+    extractionStatus: new Map(), assertionImportLocks: new Map(), requestAgentAddress: AUTHOR,
+    authentication: requestAuthentication({ kind: 'anonymous', mode: 'disabled' }),
+  } as unknown as RequestContext;
+  const has = async (quad: Quad) => {
+    const result = await store.query(`ASK { GRAPH <${quad.graph}> { <${quad.subject}> <${quad.predicate}> ${quad.object} } }`);
+    return result.type === 'boolean' && result.value;
+  };
+  return { ctx, store, response, has, run: () => handleKaImportFile(ctx, NAME) };
+}
+
+describe('real KA import handler scoped replacement', () => {
+  it('replaces old root and named contents while retaining other assets metadata', async () => {
+    const f = await fixture();
+    await f.run();
+    expect(f.response.status, f.response.body).toBe(200);
+    expect(JSON.parse(f.response.body).extraction.status).toBe('completed');
+    for (const quad of prior) expect(await f.has(quad)).toBe(false);
+    expect(await f.has(unrelated)).toBe(true);
+    expect(await f.store.countQuads(ROOT)).toBeGreaterThan(0);
+    expect(await f.store.countQuads(CHILD)).toBe(0);
+    expect(f.ctx.assertionImportLocks.size).toBe(0);
+  });
+
+  it('restores all successful drops and metadata when the final insert fails', async () => {
+    const f = await fixture();
+    const failure = new Error('fresh insert failed');
+    vi.spyOn(f.store, 'insert').mockRejectedValueOnce(failure);
+    await expect(f.run()).rejects.toBe(failure);
+    for (const quad of [...prior, unrelated]) expect(await f.has(quad)).toBe(true);
+    expect(f.ctx.assertionImportLocks.size).toBe(0);
+  });
+
+  it('restores a dropped child when the later root drop fails', async () => {
+    const f = await fixture();
+    const drop = f.store.dropGraph.bind(f.store);
+    const failure = new Error('root drop failed');
+    vi.spyOn(f.store, 'dropGraph').mockImplementation(async graph => {
+      if (graph === ROOT) throw failure;
+      return drop(graph);
+    });
+    await expect(f.run()).rejects.toBe(failure);
+    for (const quad of [...prior, unrelated]) expect(await f.has(quad)).toBe(true);
+  });
+
+  it('retains the original write failure and records a failed data rollback while restoring metadata', async () => {
+    const f = await fixture();
+    const failure = new Error('fresh insert failed');
+    vi.spyOn(f.store, 'insert').mockRejectedValueOnce(failure).mockRejectedValueOnce(new Error('snapshot restore failed'));
+    await expect(f.run()).rejects.toBe(failure);
+    expect(f.ctx.extractionStatus.get(ASSERTION)?.error).toContain('data rollback failed: snapshot restore failed');
+    expect(await f.has(prior[2]!)).toBe(true);
+    expect(await f.has(unrelated)).toBe(true);
+    expect(f.ctx.assertionImportLocks.size).toBe(0);
+  });
+});

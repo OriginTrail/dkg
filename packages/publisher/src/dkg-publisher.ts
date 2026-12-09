@@ -75,9 +75,11 @@ import {
 } from './validation.js';
 import { isFailClosedInlineEncrypt } from './async-lift-publish-options.js';
 import {
-  assertionOriginalGraph,
+  readAssertionScopedQuads,
+  assertionScopedHasQuads,
+  deleteAssertionScopedQuads,
+  dropAssertionScopedGraphs,
   assertionScopedGraphUri,
-  listAssertionScopedGraphUris,
   listGraphsByPrefix,
 } from './assertion-scoped-graphs.js';
 import {
@@ -6971,61 +6973,20 @@ export class DKGPublisher implements Publisher {
       : contextGraphAssertionUri(contextGraphId, agentAddress, name, subGraphName);
   }
 
-  private async assertionScopedGraphUris(wmGraphUri: string): Promise<string[]> {
-    return listAssertionScopedGraphUris(this.store, wmGraphUri);
+  private assertionScopedQuads(wmGraphUri: string): Promise<Quad[]> {
+    return readAssertionScopedQuads(this.store, wmGraphUri);
   }
 
-  private async assertionScopedQuads(wmGraphUri: string): Promise<Quad[]> {
-    const quads: Quad[] = [];
-    for (const graph of await this.assertionScopedGraphUris(wmGraphUri)) {
-      const result = await this.store.query(
-        `CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${assertSafeIri(graph)}> { ?s ?p ?o } }`,
-      );
-      if (result.type !== 'quads') continue;
-      const originalGraph = assertionOriginalGraph(wmGraphUri, graph);
-      quads.push(...result.quads.map((quad) => ({ ...quad, graph: originalGraph })));
-    }
-    return quads;
+  private assertionScopedHasQuads(wmGraphUri: string): Promise<boolean> {
+    return assertionScopedHasQuads(this.store, wmGraphUri);
   }
 
-  private async assertionScopedHasQuads(wmGraphUri: string): Promise<boolean> {
-    for (const graph of await this.assertionScopedGraphUris(wmGraphUri)) {
-      const result = await this.store.query(`ASK { GRAPH <${assertSafeIri(graph)}> { ?s ?p ?o } }`);
-      if (result.type === 'boolean' && result.value) return true;
-    }
-    return false;
+  private deleteAssertionScopedQuads(wmGraphUri: string, quads: Quad[]): Promise<void> {
+    return deleteAssertionScopedQuads(this.store, wmGraphUri, quads);
   }
 
-  private async deleteAssertionScopedQuads(wmGraphUri: string, quads: Quad[]): Promise<void> {
-    const byGraph = new Map<string, Quad[]>();
-    for (const quad of quads) {
-      const graph = assertionScopedGraphUri(wmGraphUri, quad.graph);
-      const scopedQuad = { ...quad, graph };
-      const bucket = byGraph.get(graph);
-      if (bucket) {
-        bucket.push(scopedQuad);
-      } else {
-        byGraph.set(graph, [scopedQuad]);
-      }
-    }
-    for (const [graph, bucket] of byGraph.entries()) {
-      await this.store.delete(bucket);
-      if (graph !== wmGraphUri) {
-        const stillHasQuads = await this.store.query(`ASK { GRAPH <${assertSafeIri(graph)}> { ?s ?p ?o } }`);
-        if (stillHasQuads.type === 'boolean' && !stillHasQuads.value) {
-          await this.store.dropGraph(graph);
-        }
-      }
-    }
-  }
-
-  private async dropAssertionScopedGraphs(wmGraphUri: string, authority?: PublisherAssertionPromoteOptions['executionAuthority']): Promise<void> {
-    for (const graph of await listAssertionScopedGraphUris(this.store, wmGraphUri, 'named-only')) {
-      await authority?.assertCurrent();
-      await this.store.dropGraph(graph);
-    }
-    await authority?.assertCurrent();
-    await this.store.dropGraph(wmGraphUri);
+  private dropAssertionScopedGraphs(wmGraphUri: string, authority?: PublisherAssertionPromoteOptions['executionAuthority']): Promise<void> {
+    return dropAssertionScopedGraphs(this.store, wmGraphUri, { beforeDrop: authority ? () => authority.assertCurrent() : undefined });
   }
 
   private async replaceExactKnowledgeAssetGraph(
@@ -7192,17 +7153,10 @@ export class DKGPublisher implements Publisher {
     const nameKeyedSource = contextGraphAssertionUri(contextGraphId, agentAddress, name, subGraphName);
     const sources = new Set([nameKeyedSource, ...additionalSourceGraphUris]);
     for (const sourceGraphUri of sources) {
-      for (const graph of await listAssertionScopedGraphUris(
-        this.store,
-        sourceGraphUri,
-        'named-only',
-      )) {
-        if (graph !== canonicalGraphUri) { await authority?.assertCurrent(); await this.store.dropGraph(graph); }
-      }
-      if (sourceGraphUri !== canonicalGraphUri) {
-        await authority?.assertCurrent();
-        await this.store.dropGraph(sourceGraphUri);
-      }
+      await dropAssertionScopedGraphs(this.store, sourceGraphUri, {
+        preserveGraph: canonicalGraphUri,
+        beforeDrop: authority ? () => authority.assertCurrent() : undefined,
+      });
     }
   }
 
