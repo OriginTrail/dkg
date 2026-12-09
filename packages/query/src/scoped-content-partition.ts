@@ -1,3 +1,4 @@
+import { graphBelongsToContextGraphRoots } from '@origintrail-official/dkg-core';
 import { ASSERTION_NAMED_GRAPH_PREFIX, READ_GRAPH_SEGMENT, contextGraphDataUri, validateSubGraphName } from '@origintrail-official/dkg-core';
 import { isReadGraphPartitionGraph } from '@origintrail-official/dkg-storage';
 import type { ContentPartition } from './content-partition-policy.js';
@@ -86,12 +87,7 @@ function isRulesGraphTail(tail: string): boolean {
 }
 
 export function isKnownChildContextGraphPartition(graph: string, knownChildContextGraphs: Set<string>): boolean {
-  for (const childContextGraph of knownChildContextGraphs) {
-    if (graph === childContextGraph || graph.startsWith(`${childContextGraph}/`)) {
-      return true;
-    }
-  }
-  return false;
+  return graphBelongsToContextGraphRoots(graph, knownChildContextGraphs);
 }
 
 function isStagingGraphTail(tail: string): boolean {

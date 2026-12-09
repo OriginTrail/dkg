@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 import {
-  contextGraphAssertionUri, contextGraphSharedMemoryUri, contextGraphVerifiableMemoryUri,
+  contextGraphAssertionUri, contextGraphVerifiableMemoryUri, sharedViewGraphSelection,
   contextGraphLayerUriCandidates, contextGraphLayerPrefixCandidates, contextGraphAssertionPrefixCandidates,
-  contextGraphSubGraphUri, MemoryLayer, REMOVED_VIEWS, type GetView, type TrustLevel,
+  MemoryLayer, REMOVED_VIEWS, type GetView, type TrustLevel,
 } from '@origintrail-official/dkg-core';
 import { assertValidViewMinTrust } from './view-dataset-plan.js';
 
@@ -57,8 +57,6 @@ export function resolveViewGraphs(
       `See migration guide for details.`,
     );
   }
-  // GH #184 — sub-graph segment threaded into every per-layer prefix/graph.
-  const sg = opts?.subGraphName ? `/${opts.subGraphName}` : '';
   switch (view) {
     case 'working-memory': {
       if (!opts?.agentAddress) {
@@ -146,13 +144,10 @@ export function resolveViewGraphs(
         graphPrefixes,
       };
     }
-    case 'shared-working-memory':
-      // Uniform layout: SWM is per-KA `…/_shared_memory/{addr}/{number}` (the prefix);
-      // the bare bucket is kept as a read-both fallback (empty in the pure per-KA flow).
-      return {
-        graphs: [contextGraphSharedMemoryUri(contextGraphId, opts?.subGraphName)],
-        graphPrefixes: [`did:dkg:context-graph:${contextGraphId}${sg}/_shared_memory/`],
-      };
+    case 'shared-working-memory': {
+      const { graphs, graphPrefixes } = sharedViewGraphSelection(view, contextGraphId, [opts?.subGraphName]);
+      return { graphs, graphPrefixes };
+    }
     case 'verifiable-memory': {
       // `minTrust` is a verifiable-memory concept. The earlier iterations ran the
       // numeric/enum validation at the top of `resolveViewGraphs`,
@@ -169,51 +164,8 @@ export function resolveViewGraphs(
           graphPrefixes: [],
         };
       }
-      // RC11 / PR-A (Codex review fix on #671, comment 3302058969):
-      // re-include the root content graph
-      // `did:dkg:context-graph:{id}` alongside the `_verifiable_memory/*`
-      // post-`verify` named graphs.
-      //
-      // The PR2 first cut dropped the root from VM to plug the
-      // "tentative VM" leak (failed publishes used to leave triples in
-      // the root graph and surfaced via `view: 'verifiable-memory'`).
-      // That leak is now fixed at the publisher: the root-graph
-      // `store.insert(normalizedQuads)` was moved INSIDE the
-      // chain-success branch of `DKGPublisher.publish` (see
-      // `packages/publisher/src/dkg-publisher.ts` "RC11 / PR2: write
-      // the published public quads into the root data graph ONLY after
-      // the chain has confirmed"), so a failed on-chain publish writes
-      // nothing to the root graph. The three intentional-local
-      // branches (`no on-chain CG id`, `chain not V10-ready`,
-      // `private data — no ACKs collectable`) write through
-      // `finalizeIntentionalLocalPublish` — these are deliberate
-      // local-only publishes, not failed chain publishes, and were
-      // already part of VM pre-PR2.
-      //
-      // Dropping the root graph here was a behavioural break for
-      // existing callers (memory-search flows and the daemon's
-      // `/api/query?view=verifiable-memory` route after named VM publish):
-      // a successful publish would
-      // silently disappear from VM until a separate `verify()` wrote
-      // into `_verifiable_memory/{vmId}`. Restoring the root graph keeps
-      // confirmed publisher-side data immediately queryable via VM
-      // while `_verifiable_memory/*` remains the source of truth for
-      // cross-node consensus-verified data (still stamped with
-      // `dkg:trustLevel` ConsensusVerified by
-      // `DKGAgent.promoteToVerifiableMemory`).
-      return {
-        // Include the content ROOT graph: the bare CG data graph for an
-        // unscoped read, or the sub-graph root `…/{cg}/{sub}` when scoped.
-        // Codex #1132 review: the publisher's intentional-local / pre-verify
-        // sub-graph publishes land in `…/{cg}/{sub}` (not `…/_verifiable_memory/*`),
-        // so a sub-graph VM read previously returned `[]` and missed confirmed
-        // data — mirror the root-CG branch and include the sub-graph root.
-        graphs: [opts?.subGraphName
-          ? contextGraphSubGraphUri(contextGraphId, opts.subGraphName)
-          : `did:dkg:context-graph:${contextGraphId}`],
-        graphPrefixes: [`did:dkg:context-graph:${contextGraphId}${sg}/_verifiable_memory/`],
-      };
+      const { graphs, graphPrefixes } = sharedViewGraphSelection(view, contextGraphId, [opts?.subGraphName]);
+      return { graphs, graphPrefixes };
     }
   }
 }
-
