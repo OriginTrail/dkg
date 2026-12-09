@@ -29,6 +29,7 @@ const {
   CONTEXT_GRAPH_READINESS_REPEAT_DELAYS_MS,
 } = await import('../src/daemon/context-graph-readiness-repeat.js');
 const { startActivationCatchups } = await import('../src/daemon/context-graph-activation-catchup.js');
+const { toCatchupStatusResponse } = await import('../src/daemon/types.js');
 
 /** Admission of a public graph registered on chain: its finalized public policy. */
 const REGISTERED_PUBLIC = Object.freeze({
@@ -109,6 +110,10 @@ describe('a registered public graph whose catch-up ran before its authority was 
     // false until the next restart.
     expect(armed().map((timer) => timer.delayMs)).toEqual([CONTEXT_GRAPH_READINESS_REPEAT_DELAYS_MS[0]]);
     expect(first.selectedLaneFoundInactive).toBe(true);
+    // Inactivity is job state: the stored run result and the status view keep their shape.
+    expect(first.result).toBeDefined();
+    expect(first.result).not.toHaveProperty('selectedLaneFoundInactive');
+    expect(toCatchupStatusResponse(first).result).not.toHaveProperty('selectedLaneFoundInactive');
 
     // The authority is accepted a second later; the repeat comes due after it.
     acceptAuthority();

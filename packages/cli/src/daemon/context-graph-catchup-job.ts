@@ -149,7 +149,10 @@ export function startContextGraphCatchupJob(
       ) {
         await pullMetadata(targetContextGraphId);
       }
-      job.result = result;
+      // The run's inactivity flag is job state (set below), not part of the
+      // run summary that the catch-up status view publishes.
+      const { selectedLaneFoundInactive: runFoundSelectedLaneInactive, ...runSummary } = result;
+      job.result = runSummary;
       // Nothing a peer returns for a name-hash id can count: holders key the
       // graph by its cleartext id. Say what is missing instead of asking the
       // operator to retry, and leave readiness state untouched.
@@ -157,7 +160,7 @@ export function startContextGraphCatchupJob(
         agent.describeContextGraphIdentity?.(targetContextGraphId),
       );
       // Inactivity belongs to this completed run, even if another job ran meanwhile.
-      if (shouldSyncSharedMemory && !hashOnly && result.selectedLaneFoundInactive === true) {
+      if (shouldSyncSharedMemory && !hashOnly && runFoundSelectedLaneInactive === true) {
         job.selectedLaneFoundInactive = true;
       }
       if (hashOnly) {
