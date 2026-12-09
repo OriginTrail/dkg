@@ -18,7 +18,6 @@ export default defineConfig({
     allowOnly: false,
     coverage: coverageForPackage("agent"),
     include: [
-      "test/simultaneous-startup-sync.test.ts",
       "test/encryption-key-enrollment.test.ts",
       "test/private-recipient-admission.test.ts",
       "test/join-encryption-key-cache.test.ts",
@@ -442,6 +441,7 @@ export default defineConfig({
       "test/sync-on-connect-peer-scheduler.test.ts",
       "test/sync-on-connect-graph-scope.test.ts",
       "test/sync-on-connect-authority-catchup-scope.test.ts",
+      "test/simultaneous-startup-sync.test.ts",
       "test/system-context-graph-policy.test.ts",
       "test/on-demand-agents-phonebook.test.ts",
       "test/on-demand-agents-phonebook-agent.test.ts",
