@@ -3,7 +3,7 @@ import { resolveViewGraphs } from './view-graph-resolution.js';
 export { resolveViewGraphs, type ViewResolution } from './view-graph-resolution.js';
 import { heldGraphDataset, heldGraphSelection, requiresHeldGraphDataset } from './held-graph-dataset.js';
 import type { ContextGraphPartitionRead, ContextGraphPartitionReadOptions } from './query-types.js';
-import { createScopedContentGraphRoutePolicy, selectScopedRoutePartitions, selectScopedRouteGraphs, selectLegacyScopedRouteGraphs } from './scoped-content-graph-policy.js';
+import { createScopedContentGraphRoutePolicy, selectScopedRoutePartitions, selectScopedRouteGraphs, selectLegacyScopedRouteCandidates } from './scoped-content-graph-policy.js';
 import { normalizeContextGraphPartitionReadOptions, readPartitionStatistics, type NamedGraphStatsBatchGate } from './named-graph-statistics.js';
 import { QueryResultTooLargeError } from './query-result-size-error.js';
 import { type ContentPartition } from './content-partition-policy.js';
@@ -320,11 +320,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     for (const { root, prefix } of plan.discovery.contentPrefixes) {
       partitions.set(root, await this.discoverGraphsByPrefix(prefix, reads));
     }
-    const allowed = new Set(selectLegacyScopedRouteGraphs(plan.policy, partitions));
-    return mergeGraphCandidates(
-      graphCandidates([...plan.policy.staticContentGraphs, ...plan.policy.metaAllowList], 'static'),
-      graphCandidates([...partitions.values()].flat(), 'inventory'),
-    ).filter(candidate => allowed.has(candidate.graph));
+    return selectLegacyScopedRouteCandidates(plan.policy, partitions);
   }
 
   /**

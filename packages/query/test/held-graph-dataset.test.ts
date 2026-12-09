@@ -1,3 +1,4 @@
+import { createScopedContentGraphRoutePolicy, selectLegacyScopedRouteCandidates } from '../src/scoped-content-graph-policy.js';
 import { graphCandidates, mergeGraphCandidates } from '../src/graph-candidates.js';
 import { describe, expect, it, vi } from 'vitest';
 import { heldGraphDataset } from '../src/held-graph-dataset.js';
@@ -36,4 +37,19 @@ it('probes static and metadata overlaps once while retaining inventory presence 
   expect(query).not.toContain('<urn:listed>');
   expect(query.match(/<urn:overlap>/g)).toHaveLength(1);
   expect(query).toContain('<urn:absent>');
+});
+
+it('the canonical legacy selector owns order, deduplication, exclusion and overlap provenance', () => {
+  const root = 'did:dkg:context-graph:candidates';
+  const policy = createScopedContentGraphRoutePolicy('candidates');
+  const child = `${root}/_verifiable_memory/a/1`;
+  const candidates = selectLegacyScopedRouteCandidates(policy, new Map([
+    [root, [child, root, child, `${root}/_private`, policy.metaAllowList[0]]],
+    ['unselected-root', ['urn:unselected']],
+  ]));
+  expect(candidates).toEqual([
+    { graph: root, origin: 'static' },
+    ...policy.metaAllowList.map(graph => ({ graph, origin: 'static' })),
+    { graph: child, origin: 'inventory' },
+  ]);
 });
