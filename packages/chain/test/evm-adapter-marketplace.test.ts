@@ -211,6 +211,10 @@ describe('the marketplace mixin on Hardhat', () => {
     expect(await node.listBuyerAccounts(buyer)).toEqual([accountId]);
     expect(await node.listBuyerAccounts(owner)).toEqual([]);
     expect(await node.getGrant(accountId, buyer)).toMatchObject({ maxCostPerEpoch: 1_000n * TRAC, expiresAt: terms.expiresAt, revokedAt: 0, nonce: 0n, owner });
+    // The terms it was added with, by the nonce it consumed; none for a nonce or a buyer no grant consumed.
+    expect(await node.grantDigest(accountId, buyer, 0n)).toBe(consent.digest);
+    expect(await node.grantDigest(accountId, buyer, 1n)).toBeNull();
+    expect(await node.grantDigest(accountId, owner, 0n)).toBeNull();
 
     // Fifty thousand TRAC committed: the 20% tier.
     const value = 500n * TRAC;
@@ -234,6 +238,8 @@ describe('the marketplace mixin on Hardhat', () => {
 
     await node.setBuyerLimits(accountId, buyer, { maxCostPerEpoch: 2_000n * TRAC, expiresAt: terms.expiresAt });
     expect((await node.getGrant(accountId, buyer))!.maxCostPerEpoch).toBe(2_000n * TRAC);
+    // New limits leave the terms it was added with as they were.
+    expect(await node.grantDigest(accountId, buyer, 0n)).toBe(consent.digest);
     await node.advanceGrantNonce(accountId);
     expect(await node.grantNonce(accountId)).toBe(2n);
 

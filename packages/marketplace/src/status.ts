@@ -9,6 +9,7 @@
  */
 import type { MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
 import type { Fx } from './config.js';
+import type { MarketplaceSettings } from './settings.js';
 
 /** A Core node can sell; an Edge node only buys. */
 export type NodeRole = 'core' | 'edge';
@@ -44,6 +45,13 @@ export interface MarketplaceStatus {
   graph: { id: string; admitted: boolean } | null;
   /** The reference rate the catalog shows USD by. */
   fx: Fx;
+  /**
+   * Whether the node config holds marketplace changes the running node has not applied: it reads them when it
+   * starts. Absent when it holds none.
+   */
+  restartNeeded?: boolean;
+  /** The settings `PUT /settings` writes, as saved, when they differ from those the node runs with. */
+  pendingSettings?: MarketplaceSettings;
 }
 
 /** What the daemon knows of the node without the chain, for `statusView`. */
