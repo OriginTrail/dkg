@@ -5,6 +5,7 @@ import { peerIdFromPrivateKey } from '@libp2p/peer-id';
 import { multiaddr } from '@multiformats/multiaddr';
 import { DKGNode } from '../src/node.js';
 import {
+  buildRelayServer,
   createReservationSignal,
   isFaultyRetimeableSignalVersion,
   readDependencyVersion,
@@ -135,57 +136,38 @@ describe('relay reservation timer repair', () => {
     expect((signal.reason as Error).message).toBe('Relay reservation expired');
   });
 
-  it('adopts reservations made before the repair and stops all timers when the relay stops', async () => {
-    const relay = relayServer(2 * hour);
+  it('repairs at construction before any reservation and clears every timer on stop', async () => {
+    const create = buildRelayServer({ reservations: { reservationTtl: 2 * hour } }, quiet);
+    const relay = create({ logger: silentLogger } as never) as unknown as RelayService;
     const store = relay.reservationStore;
-    const [early, late] = [await newPeer(), await newPeer()];
+    expect(store.reservations.size).toBe(0);
+    expect(store.reserve).not.toBe(Object.getPrototypeOf(store).reserve);
+    const peer = await newPeer();
     vi.useFakeTimers();
-    store.reserve(early, addr);
-    const original = store.reservations.get(early)!.signal;
-
-    repairRelayReservationTimers(relay, quiet);
-    expect(store.reservations.get(early)!.signal).not.toBe(original);
-    vi.advanceTimersByTime(2 * hour);
-    expect(store.reservations.get(early)).toBeUndefined();
-    expect(original.aborted).toBe(false);
-
-    store.reserve(late, addr);
-    const lateSignal = store.reservations.get(late)!.signal;
+    store.reserve(peer, addr);
+    const signal = store.reservations.get(peer)!.signal;
     store.clear();
     vi.advanceTimersByTime(3 * hour);
-    expect(lateSignal.aborted).toBe(false);
+    expect(signal.aborted).toBe(false);
     expect(store.reservations.size).toBe(0);
   });
 
-  it('gives an adopted reservation whose recorded expiry has passed a full TTL', async () => {
+  it('refuses late installation instead of replacing signals held by existing circuits', async () => {
     const relay = relayServer(2 * hour);
-    const store = relay.reservationStore;
     const peer = await newPeer();
-    vi.useFakeTimers();
-    store.reserve(peer, addr);
-    store.reservations.get(peer)!.expiry = new Date(Date.now() - 1);
-
-    repairRelayReservationTimers(relay, quiet);
-    vi.advanceTimersByTime(2 * hour - 1);
-    expect(store.reservations.get(peer)).toBeDefined();
-    vi.advanceTimersByTime(1);
-    expect(store.reservations.get(peer)).toBeUndefined();
+    relay.reservationStore.reserve(peer, addr);
+    const original = relay.reservationStore.reservations.get(peer)!.signal;
+    const warn = vi.fn();
+    expect(repairRelayReservationTimers(relay, { ...quiet, warn })).toBe('unavailable');
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('before the first reservation'));
+    expect(relay.reservationStore.reservations.get(peer)!.signal).toBe(original);
+    relay.reservationStore.clear();
   });
 
-  it('leaves a reservation with no usable lifetime to the store', async () => {
+  it.each([undefined, 0, -1, NaN, Infinity])('refuses an invalid reservation lifetime: %s', (ttl) => {
     const relay = relayServer(2 * hour);
-    const store = relay.reservationStore as ReservationStore & { reservationTtl: unknown };
-    const peer = await newPeer();
-    store.reserve(peer, addr);
-    const original = store.reservations.get(peer)!;
-    // Saved before the repair: the repair would replace it on the same object.
-    const originalSignal = original.signal;
-    original.expiry = new Date(0);
-    store.reservationTtl = undefined;
-
-    repairRelayReservationTimers(relay, quiet);
-    expect(store.reservations.get(peer)!.signal).toBe(originalSignal);
-    store.clear();
+    Object.assign(relay.reservationStore, { reservationTtl: ttl });
+    expect(repairRelayReservationTimers(relay, quiet)).toBe('unavailable');
   });
 
   it('installs once', () => {

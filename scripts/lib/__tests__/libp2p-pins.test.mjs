@@ -4,6 +4,15 @@ import test from 'node:test';
 import { INSTALL_ROOT_PACKAGE, findLibp2pPinViolations, lockfileFamily } from '../libp2p-pins.mjs';
 
 const lock = `lockfileVersion: '9.0'
+importers:
+  packages/cli:
+    dependencies:
+      '@origintrail-official/dkg-core':
+        version: link:../core
+  packages/core:
+    dependencies:
+      libp2p:
+        version: 3.5.1
 packages:
   '@libp2p/utils@7.4.5':
     resolution: {integrity: sha512-a}
@@ -77,4 +86,27 @@ test('the repository passes its own check', () => {
   const script = new URL('../../check-libp2p-pins.mjs', import.meta.url);
   const output = execFileSync(process.execPath, [script.pathname], { encoding: 'utf8' });
   assert.match(output, /libp2p pins: \d+ family packages pinned exactly/);
+});
+
+test('ignores private and development-only importers while following optional runtime links', () => {
+  const extra = lock.replace('  packages/core:', `  devnet/private:
+    dependencies:
+      private-tool: {version: 1.0.0}
+  packages/core:
+    devDependencies:
+      private-tool: {version: 1.0.0}`)
+    .replace('snapshots:', `snapshots:
+  private-tool@1.0.0:
+    dependencies:
+      '@libp2p/dev-only': 9.0.0`);
+  assert.deepEqual([...lockfileFamily(extra).dependedOn].sort(), Object.keys(cliPins).sort());
+  const optional = extra.replace('    dependencies:\n      libp2p:', '    optionalDependencies:\n      libp2p:');
+  assert.deepEqual([...lockfileFamily(optional).dependedOn].sort(), Object.keys(cliPins).sort());
+});
+
+test('follows alias and peer-qualified snapshots once, including dependency cycles', () => {
+  const aliased = lock.replace('version: 3.5.1', 'version: libp2p@3.5.1(peer@1.0.0)')
+    .replace('  libp2p@3.5.1:\n    dependencies:', '  libp2p@3.5.1(peer@1.0.0):\n    dependencies:')
+    .replace('  retimeable-signal@1.0.1: {}', '  retimeable-signal@1.0.1:\n    dependencies:\n      alias: libp2p@3.5.1(peer@1.0.0)');
+  assert.deepEqual([...lockfileFamily(aliased).dependedOn].sort(), Object.keys(cliPins).sort());
 });
