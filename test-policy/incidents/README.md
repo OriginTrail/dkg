@@ -92,3 +92,7 @@ GH-3475 was refreshed against `748cd02901` after the shared catch-up aggregation
 refactor. The recorded guard mutation fails the named behavioral assertion and
 the restored source passes it on Node 22.23.1 / pnpm 10.28.1. Both reports and
 their hashes are retained with the receipt.
+
+After integrating current testnet-canary (`9001ba949e`), GH-3475 was rerun
+serially against the combined lifecycle. The mutation fails and the restored
+source passes; the current receipt binds the combined source and fresh reports.

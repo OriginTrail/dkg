@@ -1,3 +1,4 @@
+import { recordSharedMemoryPhaseFailure } from '@origintrail-official/dkg-agent/dist/sync/shared-memory-diagnostics.js';
 import { runWorkerCatchup, durableCatchupResult } from './helpers/catchup-runner-worker-test-harness.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DKGAgent, emptySharedMemorySyncResult, type SharedMemorySyncResult } from '@origintrail-official/dkg-agent';
@@ -14,7 +15,8 @@ afterEach(async () => {
 });
 
 function round(resolved: number, extra: Partial<SharedMemorySyncResult>): SharedMemorySyncResult {
-  return {
+  const { failedPhases = 0, ...fields } = extra;
+  const result = {
     ...emptySharedMemorySyncResult(),
     fetchedMetaTriples: 3, fetchedDataTriples: 2, insertedMetaTriples: 1,
     insertedDataTriples: 2, insertedTriples: 3, completedPhases: 1,
@@ -26,8 +28,10 @@ function round(resolved: number, extra: Partial<SharedMemorySyncResult>): Shared
       missingCount: 3 - resolved, missingSample: [], materializationFailures: 0,
       fromAuthority: false,
     },
-    ...extra,
+    ...fields,
   };
+  if (failedPhases) recordSharedMemoryPhaseFailure(result, 'transport', failedPhases);
+  return result;
 }
 
 describe('inline and worker SWM round aggregation (#2105)', () => {
@@ -84,7 +88,7 @@ describe('inline and worker SWM round aggregation (#2105)', () => {
         case 'prepareCatchup': return { isPrivateContextGraph: false, peerIds: [PEER], connectedPeers: 1 };
         case 'waitForSyncProtocol': return true;
         case 'syncDurable': return durable;
-        case 'syncSharedMemory': return rounds[workerCalls++]!;
+        case 'syncSharedMemory': return structuredClone(rounds[workerCalls++]!);
         default: return null;
       }
     });
@@ -94,6 +98,7 @@ describe('inline and worker SWM round aggregation (#2105)', () => {
     expect(worker.diagnostics!.sharedMemory).toMatchObject({
       fetchedMetaTriples: 6, bytesReceived: 22, replayPhaseBytesReceived: 8,
       snapshotPhaseBytesReceived: 14, continuationPasses: 1,
+      failedPhases: ending === 'denied' ? 2 : 1,
     });
     expect(worker.sharedMemorySynced).toBe(inline.sharedMemorySynced);
     expect(worker.deniedPeers).toBe(1);
