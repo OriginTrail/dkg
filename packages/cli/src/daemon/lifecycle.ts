@@ -1,3 +1,4 @@
+import { migrateLegacyContextGraphReadiness } from '../context-graph-readiness-migration.js';
 import { getBoundListenMultiaddrs } from './bound-listen-addresses.js';
 import { PublicCheckpointStartup } from './public-checkpoint-startup.js';
 import { apiBindRefusal } from './api-bind-guard.js';
@@ -11,10 +12,7 @@ import { buildCoreChainCacheConfig } from './core-chain-cache-config.js';
 // imported here purely so `createServer` can wire it up.
 
 import { resolveDaemonPromoteQueueConfig } from './promote-queue-config.js';
-import {
-  createServer,
-  type IncomingMessage,
-} from "node:http";
+import { createServer, type IncomingMessage } from "node:http";
 import { createHash, randomUUID } from "node:crypto";
 import {
   buildContextGraphDeclarationsSparql,
@@ -181,6 +179,7 @@ import {
   exitAfterFatalLogDrain,
   startDaemonLogController,
   type DaemonLogExporterStartResult,
+  startupFailureCleanup,
 } from './log-lifecycle.js';
 import { startDaemonLogFileWriter } from './daemon-log-file-writer.js';
 import {
@@ -218,7 +217,6 @@ import { createAdmissionRecoveryCapabilityProbe, createInitialPublisherState, cr
 import { backfillVmPublishIntentIndexOnBoot } from './vm-publish-intent-backfill.js';
 import { createCatchupRunner, type CatchupJobResult, type CatchupRunner } from '../catchup-runner.js';
 import {
-  migrateLegacyContextGraphReadiness,
   reconcileConfiguredContextGraphMetadata,
   registerProjectSyncedReadinessPersistence,
   writeContextGraphReadiness,
@@ -1144,7 +1142,7 @@ export async function runDaemonInner(
   startedAt: number,
   shutdownPolicy: ShutdownPolicy,
 ): Promise<void> {
-  let cleanupOwnedStartupResources: (() => Promise<void>) | undefined;
+  let cleanupOwnedStartupResources: ((error: unknown) => Promise<void>) | undefined;
   try {
     await runDaemonInnerWithStartupOwnership(
       foreground,
@@ -1154,7 +1152,7 @@ export async function runDaemonInner(
       shutdownPolicy,
     );
   } catch (error) {
-    await cleanupOwnedStartupResources?.();
+    await cleanupOwnedStartupResources?.(error);
     throw error;
   }
 }
@@ -1163,7 +1161,7 @@ async function runDaemonInnerWithStartupOwnership(
   foreground: boolean,
   config: Awaited<ReturnType<typeof loadConfig>>,
   startedAt: number,
-  registerStartupFailureCleanup: (cleanup: () => Promise<void>) => void,
+  registerStartupFailureCleanup: (cleanup: (error: unknown) => Promise<void>) => void,
   shutdownPolicy: ShutdownPolicy,
 ): Promise<void> {
   // Snapshot peers supply authority-bearing state. Validate explicit operator
@@ -1257,7 +1255,7 @@ async function runDaemonInnerWithStartupOwnership(
     detachDaemonLogTee();
     await daemonLogFileWriter.shutdown();
   })();
-  registerStartupFailureCleanup(cleanupStartup);
+  registerStartupFailureCleanup(startupFailureCleanup(log, cleanupStartup));
 
   function log(msg: string) {
     const line = `[${new Date().toISOString()}] ${msg}`;
@@ -2346,6 +2344,7 @@ async function runDaemonInnerWithStartupOwnership(
   // the seller. A part that fails to start is logged and stays off; the node boots on.
   const { marketplace, marketplaceGateway, marketplaceSeller } = await startMarketplace({
     config, network, agent, wallets: evmSigning.addresses.wallets.map((w) => w.address), dataDir: dkgDir(), dashDb, log,
+    graphComputer: { runtime: () => semanticRuntimeHost, config: () => config.semanticRuntime },
   });
 
   // Classify configured graphs before migrating legacy readiness. Explicit

@@ -10,6 +10,7 @@ import { decodeV9UpdateReceiptLog, decodeV10UpdateReceiptLog, type UpdateReceipt
  * via applyMixins(); see evm-adapter.ts for the assembly.
  */
 
+import { BATCHABLE_CONTRACT_VIEWS } from './evm-contract-view.js';
 import { EVMChainAdapterBase, decodeConvictionCostCovered, type EvmSigner } from './evm-adapter-base.js';
 import { numericChainIdOf } from './evm-adapter-storage-reads.js';
 import { ethers, Contract } from 'ethers';
@@ -1139,9 +1140,9 @@ export class PublishMethods extends EVMChainAdapterBase {
     if (this.contracts.contextGraphStorage) {
       try {
         contextGraphId = BigInt(
-          await this.readContract(
-            this.contracts.contextGraphStorage, 'cgStorage.kaToContextGraph',
-            'kaToContextGraph', params.kaId,
+          await this.readContractView(
+            { contract: this.contracts.contextGraphStorage, ...BATCHABLE_CONTRACT_VIEWS.kaToContextGraph },
+            [params.kaId],
           ),
         );
       } catch { /* use 0 */ }
@@ -1211,9 +1212,9 @@ export class PublishMethods extends EVMChainAdapterBase {
     if (this.contracts.contextGraphStorage) {
       try {
         contextGraphId = BigInt(
-          await this.readContract(
-            this.contracts.contextGraphStorage, 'cgStorage.kaToContextGraph',
-            'kaToContextGraph', params.kaId,
+          await this.readContractView(
+            { contract: this.contracts.contextGraphStorage, ...BATCHABLE_CONTRACT_VIEWS.kaToContextGraph },
+            [params.kaId],
           ),
         );
       } catch { /* use 0 */ }
@@ -1259,8 +1260,9 @@ export class PublishMethods extends EVMChainAdapterBase {
     const kas = this.contracts.knowledgeAssetStorage;
     if (kas) {
       try {
-        const onChainPublisher: string = await this.readContract(
-          kas, 'kas.getLatestMerkleRootPublisher', 'getLatestMerkleRootPublisher', params.kaId,
+        const onChainPublisher: string = await this.readContractView(
+          { contract: kas, ...BATCHABLE_CONTRACT_VIEWS.getLatestMerkleRootPublisher },
+          [params.kaId],
         );
         if (onChainPublisher && onChainPublisher !== ethers.ZeroAddress) {
           signer = this.signerPool.find(
@@ -1323,8 +1325,9 @@ export class PublishMethods extends EVMChainAdapterBase {
     let contextGraphId = 0n;
     if (contextGraphStorage) {
       try {
-        contextGraphId = BigInt(await this.readContract(
-          contextGraphStorage, 'cgStorage.kaToContextGraph', 'kaToContextGraph', params.kaId,
+        contextGraphId = BigInt(await this.readContractView(
+          { contract: contextGraphStorage, ...BATCHABLE_CONTRACT_VIEWS.kaToContextGraph },
+          [params.kaId],
         ));
       } catch { /* use 0 */ }
     }

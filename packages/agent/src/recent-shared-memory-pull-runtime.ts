@@ -16,8 +16,8 @@
  *
  * A member of a curated public graph keeps the graph in use (#3421): one of
  * its agents is on the graph's allowlist, and the graph is not its own. When
- * no owner is connected, the owner is reached through the route a share to
- * it takes (`swm/relay-only-share-routes.ts`).
+ * no owner is connected, pulls reuse the bounded owner discovery and
+ * connection route, without waiting for a share protocol or adding followers.
  */
 
 import {
@@ -31,7 +31,8 @@ import { resolveBoundedCuratorSyncPeer } from './dkg-agent-cg-resolve.js';
 import type { DKGAgent } from './dkg-agent.js';
 import { durableSyncEnabled, syncOnConnectEnabled } from './internal/lifecycle-sync-policy.js';
 import { listsLocalAllowedAgent } from './internal/local-private-member.js';
-import { routeShareToGraphOwner, type GraphOwnerRoutePorts } from './swm/relay-only-share-routes.js';
+import { connectToGraphOwner, type GraphOwnerConnectionPorts } from './swm/relay-only-share-routes.js';
+import { mapWithConcurrency } from './map-with-concurrency.js';
 import type { SyncAdmissionSource } from './sync/policy.js';
 import {
   RECENT_SHARED_MEMORY_MAX_GRAPHS,
@@ -43,6 +44,8 @@ import { resolveBooleanSwitch } from './sync/sync-switches.js';
 
 /** How long a resolved owner peer is reused before it is looked up again. */
 export const RECENT_SHARED_MEMORY_OWNER_TTL_MS = 5 * 60_000;
+/** Bound membership reads while preserving subscription order and the member ceiling. */
+export const RECENT_SHARED_MEMORY_MEMBERSHIP_CONCURRENCY = 4;
 
 /** The agent registry and the ontology have their own sync and no owner. */
 const SYSTEM_CONTEXT_GRAPH_IDS: ReadonlySet<string> = new Set(Object.values(SYSTEM_CONTEXT_GRAPHS));
@@ -66,7 +69,7 @@ interface RecentSharedMemoryPullAgent {
   isPrivateContextGraph(contextGraphId: string): Promise<boolean>;
   isCuratorOf(contextGraphId: string): Promise<boolean>;
   getCgMeta(contextGraphId: string): Promise<Parameters<typeof listsLocalAllowedAgent>[0]>;
-  graphOwnerRoutePortsV1(): GraphOwnerRoutePorts;
+  graphOwnerConnectionPortsV1(): GraphOwnerConnectionPorts;
   canUseSharedMemoryForContextGraph(contextGraphId: string): Promise<boolean>;
   selectCatchupPeers(peers: Array<{ toString(): string }>): Array<{ toString(): string }>;
   rfc64LegacySwmGossipAllowedForContextGraph(contextGraphId: string): boolean;
@@ -141,6 +144,7 @@ export function startRecentSharedMemoryPulls(
   const now = options.now ?? Date.now;
   const ownerTtlMs = options.ownerTtlMs ?? RECENT_SHARED_MEMORY_OWNER_TTL_MS;
   const owners = new Map<string, { readonly peerId?: string; readonly at: number }>();
+  let closing = false;
 
   // Where to pull from is a routing preference and may come from weak hints.
   const ownerPeerOf = async (contextGraphId: string): Promise<string | undefined> => {
@@ -176,15 +180,19 @@ export function startRecentSharedMemoryPulls(
     },
     memberGraphs: async () => {
       const members: string[] = [];
-      for (const contextGraphId of agent.subscribedContextGraphs.keys()) {
-        if (members.length >= RECENT_SHARED_MEMORY_MAX_GRAPHS) break;
-        if (subscribedAlwaysOn(contextGraphId) && await isMember(contextGraphId).catch(() => false)) {
-          members.push(contextGraphId);
-        }
+      const candidates = [...agent.subscribedContextGraphs.keys()].filter(subscribedAlwaysOn);
+      for (let offset = 0; offset < candidates.length && members.length < RECENT_SHARED_MEMORY_MAX_GRAPHS;) {
+        if (closing || options.signal?.aborted) break;
+        const batch = candidates.slice(offset, offset + Math.min(RECENT_SHARED_MEMORY_MEMBERSHIP_CONCURRENCY,
+          RECENT_SHARED_MEMORY_MAX_GRAPHS - members.length));
+        offset += batch.length;
+        const eligible = await mapWithConcurrency(batch, RECENT_SHARED_MEMORY_MEMBERSHIP_CONCURRENCY,
+          async id => subscribedAlwaysOn(id) && await isMember(id).catch(() => false));
+        members.push(...batch.filter((_, index) => eligible[index]));
       }
       return members;
     },
-    connectOwner: async (contextGraphId) => routeShareToGraphOwner(agent.graphOwnerRoutePortsV1(), contextGraphId),
+    connectOwner: async (contextGraphId) => connectToGraphOwner(agent.graphOwnerConnectionPortsV1(), contextGraphId),
     sources: async (contextGraphId) => {
       // Authority not confirmed yet: the sync would only be refused. Next interval.
       if (!(await agent.canUseSharedMemoryForContextGraph(contextGraphId))) return null;
@@ -242,6 +250,7 @@ export function startRecentSharedMemoryPulls(
     noteActivity: (contextGraphId) => pulls.noteActivity(contextGraphId),
     tick,
     close: () => {
+      closing = true;
       clearInterval(timer);
       agent.eventBus.off(DKGEvent.MEMORY_GRAPH_CHANGED, onMemoryGraphChanged);
       return pulls.close();

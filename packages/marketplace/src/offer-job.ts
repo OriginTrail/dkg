@@ -83,6 +83,48 @@ export interface OfferedService {
   capacity: number | null;
 }
 
+/** The fields every offer has, whatever its kind: the job keeps them as the seller's terms change. */
+export interface SignedOffer {
+  seller: bigint;
+  serviceId: string;
+  serviceClass: number;
+  unit: string;
+  capacity: number | null;
+  peerId: string;
+  pricePerUnit: bigint;
+  priceEpoch: number;
+  nextPricePerUnit?: bigint;
+  validUntilEpoch: number;
+  withdrawn: boolean;
+  signedAt: number;
+  signature: string;
+}
+
+/** An offer before it is signed. */
+export type UnsignedOffer<O extends SignedOffer> = Omit<O, 'signedAt' | 'signature'>;
+
+/**
+ * One kind of offer, as the job keeps it: its records file, what it adds to the fields every offer has, how it is
+ * signed and written, and how a record of it reads back. Models' offers are `MODEL_OFFERS`.
+ */
+export interface OfferKind<S extends { serviceId: string }, O extends SignedOffer> {
+  /** The file, beside the seller's other files, that keeps what was published, by graph. */
+  file: string;
+  /** What the kind adds to an offer: from a service the settings name, or from the offer last published for one they no longer do. */
+  terms(from: S | O): Omit<UnsignedOffer<O>, 'seller' | 'serviceId' | 'peerId' | 'pricePerUnit' | 'priceEpoch' | 'nextPricePerUnit' | 'validUntilEpoch' | 'withdrawn'>;
+  /** Whether two offers' terms are alike, `signedAt` and the signature aside. */
+  sameTerms(a: UnsignedOffer<O>, b: UnsignedOffer<O>): boolean;
+  sign(chain: Pick<MarketplaceChainAdapter, 'signTypedDataAs'>, signer: string, domain: MarketplaceDomain, offer: Omit<O, 'signature'>): Promise<O>;
+  /** The wallet that signed it, or `null`. */
+  signerOf(domain: MarketplaceDomain, offer: O): string | null;
+  quads(offer: O): OfferQuad[];
+  toWire(offer: O): unknown;
+  /** A record's offer as kept, already read back once. */
+  fromWire(wire: unknown): O;
+  /** The offer a record keeps, when it reads back as a buyer reads its asset; `undefined` otherwise. */
+  readBack(wire: unknown): O | undefined;
+}
+
 export type ListingProblem =
   | 'not-core-node' | 'not-admitted' | 'no-trac' | 'no-ack-quorum' | 'graph-not-registered' | 'catalog-pending' | 'expired' | 'error';
 
@@ -122,18 +164,19 @@ function catalogPendingOf(err: unknown): { kaId: string; evidence: unknown } | u
   return kaId === undefined || recoveryEvidence === undefined ? undefined : { kaId: kaId.toString(), evidence: recoveryEvidence };
 }
 
-/** What is kept of one service's asset: its id, the offer last published, and the catalog record a confirmed publish owes. */
+/** What is kept of one service's asset: its id, the offer last published, as its kind writes it, and the catalog record a confirmed publish owes. */
 interface AssetRecord {
   kaId: string;
-  offer: ServiceOfferWire;
+  offer: unknown;
   pending?: unknown;
 }
 
-/** The terms of two offers alike, `signedAt` and the signature aside. */
-function sameTerms(a: Omit<ServiceOffer, 'signedAt' | 'signature'>, b: Omit<ServiceOffer, 'signedAt' | 'signature'>): boolean {
-  const keys = ['seller', 'serviceId', 'serviceClass', 'unit', 'model', 'provenance', 'tokenizerBundle', 'capacity', 'peerId',
-    'pricePerUnit', 'priceEpoch', 'nextPricePerUnit', 'validUntilEpoch', 'withdrawn'] as const;
-  return keys.every((k) => a[k] === b[k]);
+const MODEL_TERMS = ['seller', 'serviceId', 'serviceClass', 'unit', 'model', 'provenance', 'tokenizerBundle', 'capacity', 'peerId',
+  'pricePerUnit', 'priceEpoch', 'nextPricePerUnit', 'validUntilEpoch', 'withdrawn'] as const;
+
+/** The terms of two model offers alike, `signedAt` and the signature aside. */
+function sameModelTerms(a: UnsignedOffer<ServiceOffer>, b: UnsignedOffer<ServiceOffer>): boolean {
+  return MODEL_TERMS.every((k) => a[k] === b[k]);
 }
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -146,33 +189,49 @@ function publishedOffer(wire: unknown): ServiceOffer | undefined {
     const row: Record<string, string> = {};
     for (const q of serviceOfferQuads(offer)) if (q.predicate.startsWith(MARKETPLACE_NS)) row[q.predicate.slice(MARKETPLACE_NS.length)] = q.object;
     const [read] = serviceOffersFromBindings([row]);
-    return read && sameTerms(read, offer) && read.signedAt === offer.signedAt && read.signature === offer.signature ? read : undefined;
+    return read && sameModelTerms(read, offer) && read.signedAt === offer.signedAt && read.signature === offer.signature ? read : undefined;
   } catch {
     return undefined;
   }
 }
 
+/** Models' offers: `ServiceOffer`, one per model the settings name, kept in `seller-offers-by-graph.json`. */
+export const MODEL_OFFERS: OfferKind<OfferedService, ServiceOffer> = {
+  file: 'seller-offers-by-graph.json',
+  terms: (from) => ({
+    serviceClass: SERVICE_CLASS_INFERENCE, unit: 'token', model: from.model, provenance: from.provenance,
+    ...(from.tokenizerBundle ? { tokenizerBundle: from.tokenizerBundle } : {}), capacity: from.capacity,
+  }),
+  sameTerms: sameModelTerms,
+  sign: signServiceOffer,
+  signerOf: serviceOfferSignerOf,
+  quads: serviceOfferQuads,
+  toWire: serviceOfferToWire,
+  fromWire: (wire) => serviceOfferFromWire(wire as ServiceOfferWire),
+  readBack: publishedOffer,
+};
+
 /** One graph's records as the file keeps them, each checked: an asset id, and an offer that reads back as published. Throws on any other. */
-function recordsOf(value: unknown, where: string): Record<string, AssetRecord> {
+function recordsOf<O extends SignedOffer>(kind: OfferKind<{ serviceId: string }, O>, value: unknown, where: string): Record<string, AssetRecord> {
   if (value === undefined) return {};
   if (!isObject(value)) throw new Error(`${where} holds no offers by service`);
   const records: Record<string, AssetRecord> = {};
   for (const [serviceId, record] of Object.entries(value)) {
     const { kaId, offer, pending } = isObject(record) ? record : ({} as Record<string, unknown>);
-    const read = publishedOffer(offer);
+    const read = kind.readBack(offer);
     if (typeof kaId !== 'string' || !/^[1-9]\d*$/.test(kaId) || !read || read.serviceId !== serviceId) {
       throw new Error(`${where} holds no published offer for ${serviceId}`);
     }
-    records[serviceId] = { kaId, offer: serviceOfferToWire(read), ...(pending === undefined ? {} : { pending }) };
+    records[serviceId] = { kaId, offer: kind.toWire(read), ...(pending === undefined ? {} : { pending }) };
   }
   return records;
 }
 
 const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
-export interface OfferJobDeps {
+export interface OfferJobDeps<S extends { serviceId: string } = OfferedService, O extends SignedOffer = ServiceOffer> {
   chain: MarketplaceChainAdapter;
-  /** Where `seller-offers-by-graph.json` goes. */
+  /** Where the kind's records file goes. */
   dir: string;
   assets: OfferAssets;
   /** The operational wallet that signs offers. */
@@ -180,16 +239,18 @@ export interface OfferJobDeps {
   peerId: string;
   /** The first backoff, in seconds: the seller's tick. */
   tickSeconds: number;
-  /** The seller as the job reads it: its gate, its services, and their prices, this epoch's frozen. */
+  /** The seller as the job reads it: its gate, its services of the kind, and their prices, this epoch's frozen. */
   seller: {
     gate(): { identityId: bigint; open: boolean; domain: MarketplaceDomain | undefined };
-    services(): readonly OfferedService[];
+    services(): readonly S[];
     prices(serviceId: string, epoch: number): Promise<{ price: bigint; nextPrice: bigint }>;
   };
+  /** The kind of offer the job keeps: `MODEL_OFFERS` for models'. */
+  kind: OfferKind<S, O>;
   log?: (message: string) => void;
 }
 
-export class OfferJob {
+export class OfferJob<S extends { serviceId: string } = OfferedService, O extends SignedOffer = ServiceOffer> {
   /** What was published in the graph the offers go to, by service id. */
   private records: Record<string, AssetRecord> = {};
   /** What the file keeps of the graphs published to before, as it was read: written back as it is. */
@@ -201,11 +262,14 @@ export class OfferJob {
   private running: Promise<void> | undefined;
   private again = false;
   private stopped = false;
+  private readonly kind: OfferKind<S, O>;
 
-  constructor(private readonly deps: OfferJobDeps) {}
+  constructor(private readonly deps: OfferJobDeps<S, O>) {
+    this.kind = deps.kind;
+  }
 
   private get file(): string {
-    return join(this.deps.dir, 'seller-offers-by-graph.json');
+    return join(this.deps.dir, this.kind.file);
   }
 
   /**
@@ -223,7 +287,7 @@ export class OfferJob {
     const graphs: unknown = JSON.parse(text);
     if (!isObject(graphs)) throw new Error(`${this.file} holds no offers by graph`);
     const { [this.deps.assets.contextGraphId]: records, ...others } = graphs;
-    this.records = recordsOf(records, `${this.file}, in "${this.deps.assets.contextGraphId}",`);
+    this.records = recordsOf(this.kind, records, `${this.file}, in "${this.deps.assets.contextGraphId}",`);
     this.others = others;
   }
 
@@ -232,7 +296,7 @@ export class OfferJob {
     const id = serviceId.toLowerCase();
     const record = this.records[id];
     const failure = this.failures.get(id);
-    const offer = record ? serviceOfferFromWire(record.offer) : undefined;
+    const offer = record ? this.kind.fromWire(record.offer) : undefined;
     const listed = !!offer && !offer.withdrawn && record!.pending === undefined && offer.validUntilEpoch >= epoch && !this.closed.has(id);
     return {
       listed,
@@ -240,6 +304,12 @@ export class OfferJob {
       ...(this.closed.has(id) ? { problem: 'not-core-node' as const } : {}),
       ...(failure ? { problem: failure.problem, message: failure.message, retryAt: failure.retryAt } : {}),
     };
+  }
+
+  /** A service's offer as last published, and its asset; `undefined` while none is. */
+  publishedOf(serviceId: string): { kaId: string; offer: O } | undefined {
+    const record = this.records[serviceId.toLowerCase()];
+    return record && { kaId: record.kaId, offer: this.kind.fromWire(record.offer) };
   }
 
   /** Start a run beside whatever else the seller does; one asked for while one runs follows it. `now` drops the backoffs. */
@@ -294,10 +364,11 @@ export class OfferJob {
   /** Steps 1 to 4 of the module comment for one service; `service` absent for one the settings no longer name. */
   private async keep(
     serviceId: string,
-    service: OfferedService | undefined,
+    service: S | undefined,
     gate: { identityId: bigint; domain: MarketplaceDomain },
     times: { epoch: number; now: number },
   ): Promise<void> {
+    const kind = this.kind;
     let record = this.records[serviceId];
     if (record?.pending !== undefined) {
       await this.deps.assets.recover(record.pending);
@@ -305,7 +376,7 @@ export class OfferJob {
       await this.save(serviceId, record);
       this.deps.log?.(`[marketplace] the offer of ${serviceId} is on chain and its catalog record kept`);
     }
-    const published = record ? serviceOfferFromWire(record.offer) : undefined;
+    const published = record ? kind.fromWire(record.offer) : undefined;
     if (!service && (!published || published.withdrawn)) return;
     let validUntilEpoch = times.epoch + TERM_EPOCHS;
     if (record) {
@@ -327,22 +398,20 @@ export class OfferJob {
       || (scheduledPrice(published, times.epoch) === prices.price && scheduledPrice(published, times.epoch + 1) === prices.nextPrice))
       ? { pricePerUnit: published.pricePerUnit, priceEpoch: published.priceEpoch, ...(published.nextPricePerUnit === undefined ? {} : { nextPricePerUnit: published.nextPricePerUnit }) }
       : { pricePerUnit: prices!.price, priceEpoch: times.epoch, ...(prices!.nextPrice === prices!.price ? {} : { nextPricePerUnit: prices!.nextPrice }) };
-    const terms = service ?? published!;
-    const desired: Omit<ServiceOffer, 'signedAt' | 'signature'> = {
-      seller: gate.identityId, serviceId, serviceClass: SERVICE_CLASS_INFERENCE, unit: 'token', model: terms.model, provenance: terms.provenance,
-      ...(terms.tokenizerBundle ? { tokenizerBundle: terms.tokenizerBundle } : {}), capacity: terms.capacity, peerId: this.deps.peerId,
+    const desired = {
+      seller: gate.identityId, serviceId, ...kind.terms(service ?? published!), peerId: this.deps.peerId,
       ...schedule, validUntilEpoch, withdrawn: !service,
-    };
+    } as UnsignedOffer<O>;
     // An offer another wallet signed, as before the node's signing wallet changed, is signed again: buyers drop one whose signer is retired.
-    if (published && sameTerms(published, desired) && serviceOfferSignerOf(gate.domain, published)?.toLowerCase() === this.deps.signer.toLowerCase()) return;
-    const offer = await signServiceOffer(this.deps.chain, this.deps.signer, gate.domain, { ...desired, signedAt: Math.max(times.now, (published?.signedAt ?? 0) + 1) });
+    if (published && kind.sameTerms(published, desired) && kind.signerOf(gate.domain, published)?.toLowerCase() === this.deps.signer.toLowerCase()) return;
+    const offer = await kind.sign(this.deps.chain, this.deps.signer, gate.domain, { ...desired, signedAt: Math.max(times.now, (published?.signedAt ?? 0) + 1) } as Omit<O, 'signature'>);
     try {
-      const { kaId } = await this.deps.assets.publish(`offer-${serviceId}`, serviceOfferQuads(offer));
-      await this.save(serviceId, { kaId: kaId.toString(), offer: serviceOfferToWire(offer) });
+      const { kaId } = await this.deps.assets.publish(`offer-${serviceId}`, kind.quads(offer));
+      await this.save(serviceId, { kaId: kaId.toString(), offer: kind.toWire(offer) });
     } catch (err) {
       // Confirmed on chain, its catalog record owed: kept as published, and finished at the next run, never sent again.
       const pending = catalogPendingOf(err);
-      if (pending) await this.save(serviceId, { kaId: pending.kaId, offer: serviceOfferToWire(offer), pending: pending.evidence });
+      if (pending) await this.save(serviceId, { kaId: pending.kaId, offer: kind.toWire(offer), pending: pending.evidence });
       throw err;
     }
     this.deps.log?.(`[marketplace] ${offer.withdrawn ? 'withdrew' : 'published'} the offer of ${serviceId}, valid through epoch ${offer.validUntilEpoch}`);

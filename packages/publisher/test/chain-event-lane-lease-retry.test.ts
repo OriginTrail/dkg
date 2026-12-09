@@ -9,7 +9,7 @@ import { describe, expect, it } from 'vitest';
 import { ChainEventPoller, type OnCollectionUpdated } from '../src/chain-event-poller.js';
 import { makeChain, makeHandler } from './helpers/chain-event-lane-fixture.js';
 
-const CADENCE_MS = 12_000;
+const CADENCE_MS = 60_000;
 
 function update(blockNumber: number, blockHash = `0xblock${blockNumber}`): ChainEvent {
   return {
@@ -146,6 +146,36 @@ describe('ChainEventPoller collection updates across an expired scan lease', () 
     expect(saved).toEqual([100]);
   });
 
+  it('forgets a replay removed from an empty completed range even when its lease then expires', async () => {
+    const original = update(50);
+    const events = [original];
+    const chain = indexedChain(events);
+    const listen = chain.adapter.listenForEvents.bind(chain.adapter);
+    let expireAtEnd = false;
+    chain.adapter.listenForEvents = async function* (filter) {
+      yield* listen(filter);
+      if (expireAtEnd) chain.commit();
+    };
+    const seen: number[] = [];
+    let now = 0;
+    const { poll, saved } = collectionUpdatesPoller(chain.adapter, () => now, async ({ blockNumber }) => {
+      seen.push(blockNumber);
+    });
+    await poll();
+    events.length = 0;
+    expireAtEnd = true;
+    now = CADENCE_MS;
+    await poll();
+    expect(saved).toEqual([100]);
+
+    events.push(original);
+    expireAtEnd = false;
+    now += 60_000;
+    await poll();
+    expect(seen).toEqual([50, 50]);
+    expect(saved).toEqual([100, 100]);
+  });
+
   it('keeps what it delivered beyond the block where a later attempt stopped', async () => {
     const events = [update(50), update(51), update(52)];
     const chain = indexedChain(events);
@@ -185,7 +215,7 @@ describe('ChainEventPoller collection updates across an expired scan lease', () 
     });
 
     await poll();
-    now = CADENCE_MS;
+    now = 59_999;
     await poll();
     expect(filters).toHaveLength(1);
     expect(seen).toEqual([]);

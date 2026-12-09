@@ -28,6 +28,7 @@ import {
   parseCanonicalSignedAuthorCatalogHeadEnvelopeV1,
   parseCanonicalSignedAuthorCatalogIssuerDelegationEnvelopeV1,
   readVerifiedAuthorCatalogBucketDescriptorV1,
+  snapshotExactDataRecord,
   verifyAuthorCatalogDirectoryPathV1,
   type AuthorCatalogRowV1,
   type ChainIdV1,
@@ -662,33 +663,13 @@ function snapshotInputFields<K extends string>(
   input: unknown,
   expected: readonly K[],
 ): Readonly<Record<K, unknown>> {
-  if (!isPlainRecord(input)) {
-    fail('AUTHORSHIP_INPUT_INVALID', 'authorship input must be a plain object');
-  }
-  const actual = Reflect.ownKeys(input);
-  if (actual.some((key) => typeof key !== 'string')) {
-    fail('AUTHORSHIP_INPUT_INVALID', 'authorship input must not contain symbol fields');
-  }
-  const actualStrings = actual as string[];
-  const expectedStrings: readonly string[] = expected;
-  if (actualStrings.some((key) => !expectedStrings.includes(key))) {
-    fail('AUTHORSHIP_INPUT_INVALID', 'authorship input contains unknown fields');
-  }
-  const missing = expected.filter((key) => !actualStrings.includes(key));
-  if (missing.length > 0) {
-    const code = missing.every((key) => key !== 'targetKaId')
-      ? 'AUTHORSHIP_DEPENDENCY_MISSING'
-      : 'AUTHORSHIP_INPUT_INVALID';
-    fail(code, `authorship input is missing ${missing.join(', ')}`);
-  }
-  const snapshot = Object.create(null) as Record<K, unknown>;
-  for (const key of expected) {
-    const descriptor = Object.getOwnPropertyDescriptor(input, key);
-    if (!descriptor?.enumerable || !Object.prototype.hasOwnProperty.call(descriptor, 'value')) {
-      fail('AUTHORSHIP_INPUT_INVALID', `authorship input ${key} must be an enumerable data field`);
-    }
-    snapshot[key] = descriptor.value;
-  }
+  const snapshot = snapshotExactDataRecord(input, expected, 'authorship input', {
+    reject: (message) => fail('AUTHORSHIP_INPUT_INVALID', message),
+    rejectMissingFields: (missing) => fail(
+      missing.includes('targetKaId') ? 'AUTHORSHIP_INPUT_INVALID' : 'AUTHORSHIP_DEPENDENCY_MISSING',
+      `authorship input is missing ${missing.join(', ')}`,
+    ),
+  });
   for (const key of expected) {
     if (
       key !== 'parentAuthorAgentEvidence'
@@ -698,7 +679,7 @@ function snapshotInputFields<K extends string>(
       fail('AUTHORSHIP_DEPENDENCY_MISSING', `authorship dependency ${key} is unavailable`);
     }
   }
-  return Object.freeze(snapshot);
+  return snapshot;
 }
 
 function snapshotRowAuthorshipInput(

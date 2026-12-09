@@ -1,7 +1,8 @@
 {
   "name": "@origintrail-official/dkg-mcp",
   "version": "10.1.3",
-  "description": "MCP server that exposes the local DKG daemon (projects, sub-graphs, activity, chat) to Cursor, Claude Code, and any other MCP-aware coding assistant.",
+  "description": "MCP server for the OriginTrail DKG: shared, verifiable memory for AI agents. Gives Claude Code, Cursor, Codex and other MCP clients tools to write, share, search, query and publish knowledge in a local DKG node.",
+  "mcpName": "io.github.OriginTrail/dkg",
   "type": "module",
   "main": "dist/index.js",
   "exports": {
@@ -75,6 +76,13 @@
     "model-context-protocol",
     "cursor",
     "claude-code",
-    "origintrail"
+    "codex",
+    "origintrail",
+    "ai-memory",
+    "agent-memory",
+    "shared-memory",
+    "verifiable-memory",
+    "knowledge-graph",
+    "mcp-server"
   ]
 }

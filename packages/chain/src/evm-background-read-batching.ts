@@ -10,7 +10,7 @@ import { captureRpcActivityObserver, notifyRpcActivity } from './rpc-activity-ob
  * `aggregate3` call: one request, every inner view evaluated at one block.
  *
  * What is batched is deliberately narrow:
- * - only the views named in {@link BATCHABLE_BACKGROUND_READ_LABELS}: plain
+ * - only descriptors with an explicit batchable capability: plain
  *   storage reads that do not depend on the caller's address;
  * - only in the background request class, so a foreground read (a publish, an
  *   API request) is issued exactly as before;
@@ -32,6 +32,7 @@ import { captureRpcActivityObserver, notifyRpcActivity } from './rpc-activity-ob
  */
 
 import { type Contract, ethers } from 'ethers';
+import type { ContractViewDescriptor } from './evm-contract-view.js';
 import type { JsonRpcProvider } from 'ethers';
 
 import {
@@ -59,20 +60,6 @@ export { MULTICALL3_ADDRESS, MULTICALL3_RUNTIME_CODE_HASH } from './evm-multical
 /** The physical request's label and usage consumer. */
 export const MULTICALL3_AGGREGATE_READ = 'multicall3.aggregate3';
 const MULTICALL3_CODE_READ = 'multicall3.getCode';
-
-/**
- * Views that may leave in a batch: plain per-asset and per-graph storage
- * reads, each a bounded read label the direct path already uses.
- */
-export const BATCHABLE_BACKGROUND_READ_LABELS: ReadonlySet<string> = new Set([
-  'cgStorage.kaToContextGraph',
-  'cgStorage.getContextGraphKaAt',
-  'cgStorage.getContextGraphKaCount',
-  'kas.getLatestMerkleRoot',
-  'kas.getKnowledgeAssetUpdateContext',
-  'kas.getLatestMerkleRootPublisher',
-  'kas.getLatestMerkleRootAuthor',
-]);
 
 /** How long a bytecode check that could not be read waits before the next one. */
 const MULTICALL3_CHECK_RETRY_MS = 60_000;
@@ -185,9 +172,7 @@ export interface BackgroundContractReadBatchingDeps {
 }
 
 export interface BackgroundContractRead<T> {
-  readonly contract: Contract;
-  readonly label: string;
-  readonly method: string;
+  readonly view: ContractViewDescriptor;
   readonly args: readonly unknown[];
   readonly opts?: ReadOpts;
   /** The read as the adapter issues it without batching. */
@@ -245,28 +230,29 @@ export class BackgroundContractReadBatching {
    * its own: the caller then runs `direct` itself, exactly as before.
    */
   tryRead<T>(read: BackgroundContractRead<T>): Promise<T> | undefined {
-    if (!BATCHABLE_BACKGROUND_READ_LABELS.has(read.label)) return undefined;
+    const { view } = read;
+    if (!view.batchable) return undefined;
     const request = activeRpcRequestContext();
     if (request.requestClass !== 'background') return undefined;
     if (!hasDefaultReadPolicy(read.opts) || !this.#deps.isEnabled()) return undefined;
     if (!this.#multicall3Present() || !this.#batcher.accepting) return undefined;
-    const { target } = read.contract;
+    const { target } = view.contract;
     if (typeof target !== 'string') return undefined;
     let fragment: ethers.FunctionFragment | null;
     let callData: string;
     try {
-      fragment = read.contract.interface.getFunction(read.method);
+      fragment = view.contract.interface.getFunction(view.method);
       if (fragment === null) return undefined;
-      callData = read.contract.interface.encodeFunctionData(fragment, read.args);
+      callData = view.contract.interface.encodeFunctionData(fragment, read.args);
     } catch {
       // The direct read reports a bad method or argument as it always has.
       return undefined;
     }
     const observer = captureRpcActivityObserver();
-    const contractInterface = read.contract.interface;
+    const contractInterface = view.contract.interface;
     const method = fragment;
     return this.#batcher.read<T>({
-      label: read.label,
+      label: view.label,
       target,
       callData,
       decode: (returnData) => {

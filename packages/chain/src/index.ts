@@ -443,3 +443,11 @@ export { normalizeKnowledgeAssetUpdateIdentity, type KnowledgeAssetUpdateIdentit
 export { isPublicGraphSnapshotScope } from './public-graph-snapshot-scope.js';
 
 export { captureRpcActivityObserver, withRpcActivityObserver, notifyRpcActivity, type RpcActivityObserver } from './rpc-activity-observer.js';
+
+export {
+  normalizeContextGraphRegistryDiscoveryScan,
+  normalizeContextGraphRegistryPageBudget,
+  legacyChainListScanOptions,
+  type ContextGraphRegistryDiscoveryOptions,
+  type ContextGraphRegistryDiscoveryScan,
+} from './context-graph-registry-scan-policy.js';

@@ -64,6 +64,7 @@ export default defineConfig({
           'test/async-admission-usage-retention.test.ts',
           // #1828 — durable-admission recovery lookup route (pure handler, no hardhat).
           'test/publisher-job-by-intent-route.test.ts',
+          'test/publisher-job-failure-routes.test.ts',
           'test/publisher-journal-route.test.ts',
           'test/publisher-clear-job-route.test.ts',
           'test/clear-job-cli.test.ts',
@@ -243,12 +244,14 @@ export default defineConfig({
           // paying the 2-minute hardhat-boot tax of the default config.
           'test/resolve-standalone-install.test.ts',
           'test/auto-update.test.ts',
+          'test/auto-update-lock.test.ts',
           'test/auto-update-jitter.test.ts',
           'test/auto-update-holdoff-gate.test.ts',
           'test/auto-update-holdoff-store.test.ts',
           'test/auto-update-polling.test.ts',
           'test/auto-update-runner.test.ts',
           'test/auto-update-workspace-clean.test.ts',
+          'test/auto-update-build-output.test.ts',
           'test/maintenance-update-gate.test.ts',
           'test/node-runtime-preflight.test.ts',
           'test/outbound-brotli-refusal.test.ts',
@@ -314,6 +317,7 @@ export default defineConfig({
           'test/async-promote-worker.test.ts',
           'test/async-share-evidence-worker.test.ts',
           'test/share-reconciliation-route.test.ts',
+          'test/share-inventory-route.test.ts',
           // #2315 — privacy-bounded diagnostics and hostile logger isolation.
           'test/async-promote-worker-diagnostics.test.ts',
           'test/async-promote-error-classification.test.ts',
