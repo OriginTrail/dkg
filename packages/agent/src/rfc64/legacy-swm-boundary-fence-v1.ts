@@ -124,10 +124,17 @@ export const RFC64_LEGACY_SWM_FENCE_WAIT_LIMIT_MS = 30_000;
 /** A fence that was up for longer than this is reported when it drops. */
 export const RFC64_LEGACY_SWM_FENCE_LONG_MS = 5_000;
 
+/** Synchronous observational snapshot after a holder is raised or dropped. */
+export interface Rfc64LegacySwmFenceTransitionV1 {
+  readonly scopeKey: string;
+  readonly holders: number;
+}
+
 export interface Rfc64LegacySwmFenceOptionsV1 {
   readonly waitLimitMs?: number;
   readonly longFenceMs?: number;
   readonly now?: () => number;
+  readonly onTransition?: (transition: Readonly<Rfc64LegacySwmFenceTransitionV1>) => void;
   readonly onFenceEvent?: (event: Readonly<Rfc64LegacySwmFenceEventV1>) => void;
 }
 
@@ -180,6 +187,7 @@ export interface Rfc64LegacySwmFenceCoordinatorV1 {
   readonly waitLimitMs: number;
   readonly longFenceMs: number;
   readonly now: () => number;
+  readonly onTransition?: (transition: Readonly<Rfc64LegacySwmFenceTransitionV1>) => void;
   readonly onFenceEvent: ((event: Readonly<Rfc64LegacySwmFenceEventV1>) => void) | undefined;
   /** False once {@link endRfc64LegacySwmAdmissionWaitsV1} ran: admission waits end at once. */
   admissionWaitsOpen: boolean;
@@ -207,6 +215,7 @@ export function createRfc64LegacySwmFenceCoordinatorV1(
     longFenceMs: options.longFenceMs ?? RFC64_LEGACY_SWM_FENCE_LONG_MS,
     now: options.now ?? (() => performance.now()),
     onFenceEvent: options.onFenceEvent,
+    onTransition: options.onTransition,
     admissionWaitsOpen: true,
     admissionWakers: new Set(),
     promoteAdmissionWaiters: 0,
@@ -523,6 +532,7 @@ export async function runRfc64LegacySwmRetirementV1<T>(
     scope.fencedSince = holder.raisedAt;
   }
   scope.holders.push(holder);
+  reportFenceTransition(fence, scopeKey, scope.holders.length);
 
   let waitingOn: 'mutation-chain' | 'preparations' = 'mutation-chain';
   let workStarted = false;
@@ -532,6 +542,7 @@ export async function runRfc64LegacySwmRetirementV1<T>(
     if (dropped) return;
     dropped = true;
     scope.holders.splice(scope.holders.indexOf(holder), 1);
+    reportFenceTransition(fence, scopeKey, scope.holders.length);
     if (scope.holders.length === 0) {
       const resolve = scope.resolveFenceDropped;
       scope.resolveFenceDropped = undefined;
@@ -672,4 +683,9 @@ function cleanFenceScope(
   ) {
     fence.scopes.delete(scopeKey);
   }
+}
+
+function reportFenceTransition(fence: Rfc64LegacySwmFenceCoordinatorV1, scopeKey: string, holders: number): void {
+  try { fence.onTransition?.({ scopeKey, holders }); }
+  catch { /* Observation cannot change fence admission or release. */ }
 }

@@ -478,13 +478,13 @@ export class SwmTargetExecutorV1 {
    */
   async #registerSyncedSubGraphs(target: PublicSwmTargetV1, stored: readonly Quad[]): Promise<void> {
     try {
-      for (const subGraphName of await this.#syncedSubGraphs.registerFor(target.contextGraphId, stored)) {
+      await this.#syncedSubGraphs.registerFor(target.contextGraphId, stored, (subGraphName) => {
         this.#ports.invalidateListContextGraphsCache();
         this.#ports.logInfo(
           target.ctx,
           `Auto-registered sub-graph "${subGraphName}" in context graph "${target.contextGraphId}" from SWM sync`,
         );
-      }
+      });
     } catch (cause) {
       this.#ports.logWarn(
         target.ctx,

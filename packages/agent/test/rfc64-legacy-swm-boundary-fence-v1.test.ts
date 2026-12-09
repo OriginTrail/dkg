@@ -59,6 +59,24 @@ const waitingOn = (event: Rfc64LegacySwmFenceEventV1) => (
 );
 
 describe('RFC-64 legacy SWM fence coordinator', () => {
+  it('observes holder transitions without allowing a failing observer to change retirement', async () => {
+    const changes: Array<{ scopeKey: string; holders: number }> = [];
+    const fence = createRfc64LegacySwmFenceCoordinatorV1({ onTransition: transition => {
+      changes.push(transition);
+      throw new Error('observer failed');
+    } });
+    const held = gate();
+    const retirement = runRfc64LegacySwmRetirementV1(fence,
+      { source: 'finalized-vm-retirement', contextGraphId: CG }, () => held.promise);
+    await tick();
+    expect(changes).toEqual([{ scopeKey: CG, holders: 1 }]);
+    expect(() => assertRfc64LegacySwmPreparationAdmittedV1(fence, CG, KA)).toThrow();
+    held.open();
+    await retirement;
+    expect(changes).toEqual([{ scopeKey: CG, holders: 1 }, { scopeKey: CG, holders: 0 }]);
+    expect(() => assertRfc64LegacySwmPreparationAdmittedV1(fence, CG, KA)).not.toThrow();
+  });
+
   it('names the caller, the scope and the age of the fence in a refusal', async () => {
     let now = 1_000;
     const fence = createRfc64LegacySwmFenceCoordinatorV1({ now: () => now });

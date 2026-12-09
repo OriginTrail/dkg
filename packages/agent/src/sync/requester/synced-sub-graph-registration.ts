@@ -21,8 +21,8 @@
  * Rows that a sync round stores in a named sub-graph's shared memory now
  * register that sub-graph, through the operation the live paths use
  * (`ensureSubGraphRegistration` in the publisher package). What is particular
- * to sync stays here: which sub-graphs a round's rows belong to, the session's
- * memory of settled names, the child context graph exclusion and the lock.
+ * to sync stays here: which sub-graphs a round's rows belong to, their
+ * committed follow-up effects, the child context graph exclusion and the lock.
  */
 
 import { registerLearnedSubGraph } from '../../learned-sub-graph-registration.js';
@@ -57,8 +57,6 @@ export interface SyncedSubGraphRegistrationPorts {
 /** The registrations of one sync session. */
 export class SyncedSubGraphRegistration {
   readonly #ports: SyncedSubGraphRegistrationPorts;
-  /** `<graph>\0<sub-graph>` pairs settled in this session: registered, found registered, or refused. */
-  readonly #settled = new Set<string>();
 
   constructor(ports: SyncedSubGraphRegistrationPorts) {
     this.#ports = ports;
@@ -67,23 +65,25 @@ export class SyncedSubGraphRegistration {
   /**
    * Register each named sub-graph of `contextGraphId` that `stored` has rows
    * of and that this node has not registered. Returns the names it registered.
-   * A failure is thrown and nothing is settled for that name, so the next rows
-   * of the sub-graph try again.
+   * Follow-up effects run for each committed name before attempting the next.
+   * A later failure cannot hide a successful earlier registration.
    */
-  async registerFor(contextGraphId: string, stored: readonly Quad[]): Promise<string[]> {
+  async registerFor(contextGraphId: string, stored: readonly Quad[],
+    onRegistered: (name: string) => void = () => {},
+  ): Promise<string[]> {
     const candidates = subGraphsOfStoredRows(contextGraphId, stored);
     if (candidates.size === 0) return [];
     const admitted = new Set(await this.#ports.admittedNames(contextGraphId));
     const registered: string[] = [];
     for (const [subGraphName, publishers] of candidates) {
-      const key = `${contextGraphId}\0${subGraphName}`;
-      if (this.#settled.has(key)) continue;
       if (!admitted.has(subGraphName)) {
         const createdBy = [...publishers].sort()[0] ?? SYNCED_SUB_GRAPH_CREATED_BY_FALLBACK;
         if (await registerLearnedSubGraph(this.#ports, { contextGraphId, subGraphName, createdBy, timestamp: new Date() },
-          'agent.sharedMemorySync.subGraphRegistration')) registered.push(subGraphName);
+          'agent.sharedMemorySync.subGraphRegistration')) {
+          registered.push(subGraphName);
+          onRegistered(subGraphName);
+        }
       }
-      this.#settled.add(key);
     }
     return registered;
   }
