@@ -2,9 +2,8 @@
 
 /** Stable public/private target executor for graph-complete SWM recovery. */
 
+import { isKnownContextGraphUri } from '../../context-graph-classification.js';
 import {
-  DKG_ONTOLOGY,
-  assertSafeIri,
   contextGraphDataGraphUri,
   createOperationContext,
   type OperationContext,
@@ -479,13 +478,13 @@ export class SwmTargetExecutorV1 {
    */
   async #registerSyncedSubGraphs(target: PublicSwmTargetV1, stored: readonly Quad[]): Promise<void> {
     try {
-      for (const subGraphName of await this.#syncedSubGraphs.registerFor(target.contextGraphId, stored)) {
+      await this.#syncedSubGraphs.registerFor(target.contextGraphId, stored, (subGraphName) => {
         this.#ports.invalidateListContextGraphsCache();
         this.#ports.logInfo(
           target.ctx,
           `Auto-registered sub-graph "${subGraphName}" in context graph "${target.contextGraphId}" from SWM sync`,
         );
-      }
+      });
     } catch (cause) {
       this.#ports.logWarn(
         target.ctx,
@@ -552,29 +551,6 @@ async function getSharedMemorySubGraphAdmission(
     }
   }
   return { registered, excluded };
-}
-
-/** True when `contextGraphUri` is declared as a context graph of its own on this node. */
-export async function isKnownContextGraphUri(
-  store: TripleStore,
-  contextGraphUri: string,
-): Promise<boolean> {
-  const metaGraph = `${contextGraphUri}/_meta`;
-  const result = await store.query(
-    `
-      ASK {
-        GRAPH <${assertSafeIri(metaGraph)}> {
-          {
-            <${assertSafeIri(contextGraphUri)}> <${DKG_ONTOLOGY.RDF_TYPE}> <${DKG_ONTOLOGY.DKG_CONTEXT_GRAPH}> .
-          } UNION {
-            <${assertSafeIri(contextGraphUri)}> <${DKG_ONTOLOGY.DKG_REGISTRATION_STATUS}> ?status .
-          }
-        }
-      }
-    `,
-    { source: 'agent.subGraphClassification.knownContextGraph' },
-  );
-  return result.type === 'boolean' && result.value;
 }
 
 /** The materializer for one round, noting in `snapshots` whether the round wrote a snapshot graph. */

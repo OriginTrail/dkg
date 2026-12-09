@@ -1,3 +1,4 @@
+import { sharedMemoryAuthorityRecheckOf } from './gossip-session.js';
 import type { PublicFinalizeOptions, PublicFinalizeResult, WithFinalizeGuard, WithFinalizeOutcome } from './assertion-finalize-types.js';
 import { queryAssertionHistory } from './assertion-history-query.js';
 import { PublicSnapshotSessionMethods } from './public-snapshot-session.js';
@@ -12,6 +13,7 @@ import { durableAssertionShareMethods } from './internal/promote/durable-asserti
 import { normalizeAgentPreparedCacheConfig } from './prepared-cache-config.js';
 import { PublicSnapshotMethods, PublicCheckpointMethods } from './dkg-agent-public-snapshot.js';
 import { CatalogRepairConditionErrorV1 } from './rfc64/catalog-repair-diagnostics-v1.js';
+import { readShareInventorySizeV1, type ShareInventorySizeFilterV1 } from './rfc64/swm-inventory-size-v1.js';
 import type { StorageAckLedgerTimestampWriter } from './internal/storage-ack-ledger-timestamp-writer.js';
 
 import { createACKSendP2P } from './internal/storage-ack-owned-request.js';
@@ -122,7 +124,7 @@ import { GraphManager, PrivateContentStore, createTripleStore, startReadGraphs, 
 import { canonicalRootlessLifecycleGraph } from './rootless-lifecycle-graph.js';
 import {
   normalizeContextGraphDiscoveryScan,
-  selectContextGraphDiscoveryScanner,
+  legacyChainListScanOptions,
   type DiscoverContextGraphsFromChainOptions,
   type NormalizedContextGraphDiscoveryScan,
 } from './context-graph-discovery-options.js';
@@ -302,7 +304,7 @@ import {
   relocatePrivateContextGraphMetadata,
   type ContextGraphMetadataRelocationResult,
 } from './context-graph-metadata-relocation.js';
-import { applyOnChainContextGraphPage } from './context-graph-chain-discovery-page.js';
+import { ContextGraphDiscoveryPageApplier } from './context-graph-discovery-page-applier.js';
 // rc.9 PR-10: JoinApprovalRetryQueue removed — substrate outbox
 // (durable, SQLite-backed) replaces it. We keep a minimal local
 // type alias so listPendingJoinApprovalRetries() retains its old
@@ -546,6 +548,7 @@ import { QueryMethods } from './dkg-agent-query.js';
 import { ContextGraphPartitionQueryMethods } from './internal/context-graph-partition-query.js';
 import { AgentRegistryMethods } from './dkg-agent-registry.js';
 import { WorkspaceCryptoMethods } from './dkg-agent-crypto.js';
+import { SubscriptionRecoveryMethods } from './dkg-agent-subscription-recovery.js';
 import { LifecycleSyncMethods } from './dkg-agent-lifecycle.js';
 import { PublishMethods } from './dkg-agent-publish.js';
 import { SwmHostModeMethods } from './dkg-agent-swm-host.js';
@@ -2465,9 +2468,18 @@ export class DKGAgent extends DKGAgentBase {
     const scanFailureLabel = scanFailureLane === 'repair'
       ? 'Chain context graph repair scan'
       : 'Chain context graph scan';
-    const scanner = selectContextGraphDiscoveryScanner(scanMode, this.chain);
-    if (scanner.kind === 'unsupported') {
-      this.log.info(ctx, `Chain adapter does not support ${scanner.method} — skipping`);
+    const legacyListOptions = legacyChainListScanOptions(scanMode);
+    const useLegacyListFallback =
+      scanMode.mode !== 'listAll' &&
+      legacyListOptions !== undefined &&
+      !this.chain.scanContextGraphRegistryPages &&
+      !!this.chain.listContextGraphsFromChain;
+    if (scanMode.mode === 'listAll' && !this.chain.listContextGraphsFromChain) {
+      this.log.info(ctx, 'Chain adapter does not support listContextGraphsFromChain — skipping');
+      return 0;
+    }
+    if (scanMode.mode !== 'listAll' && !this.chain.scanContextGraphRegistryPages && !useLegacyListFallback) {
+      this.log.info(ctx, 'Chain adapter does not support scanContextGraphRegistryPages — skipping');
       return 0;
     }
 
@@ -2495,35 +2507,25 @@ export class DKGAgent extends DKGAgentBase {
       return err.partialResults;
     };
 
-    // Enumeration name hashes and authoritative numeric slots are distinct.
-    const knownNameHashes = new Set<string>();
-    for (const [localId, sub] of this.subscribedContextGraphs) {
-      if (sub.onChainHash && ethers.isHexString(sub.onChainHash, 32)) {
-        knownNameHashes.add(sub.onChainHash.toLowerCase());
-      }
-      knownNameHashes.add(ethers.keccak256(ethers.toUtf8Bytes(localId)).toLowerCase());
-    }
-    let discovered = 0;
-    const applyDiscoveredContextGraphs = async (contextGraphs: ContextGraphOnChain[]): Promise<void> => {
-      discovered += await applyOnChainContextGraphPage({
-        chain: this.chain, store: this.store, knownNameHashes,
-        defaultAgentAddress: this.defaultAgentAddress,
-        nodeRole: this.config.nodeRole ?? 'edge',
-        currentOnChainId: (name) => this.subscribedContextGraphs.get(name)?.onChainId,
-        record: (name, metadata) => this.recordDiscoveredContextGraphStrict(
-          name, metadata, { trackSyncScope: false },
-        ),
-        markDirty: (name) => this.contextGraphMetaProjection.markDirty(name),
-        info: (message) => this.log.info(ctx, message),
-        warn: (message) => this.log.warn(ctx, message),
-      }, contextGraphs);
-    };
+    const pageApplier = new ContextGraphDiscoveryPageApplier({
+      chain: this.chain,
+      store: this.store,
+      knownSubscriptions: this.subscribedContextGraphs,
+      currentOnChainId: (id) => this.subscribedContextGraphs.get(id)?.onChainId,
+      defaultAgentAddress: () => this.defaultAgentAddress,
+      nodeRole: () => this.config.nodeRole ?? 'edge',
+      record: this.recordDiscoveredContextGraphStrict.bind(this),
+      markDirty: (id) => this.contextGraphMetaProjection.markDirty(id),
+      info: (message) => this.log.info(ctx, message),
+      warn: (message) => this.log.warn(ctx, message),
+    });
+    const applyDiscoveredContextGraphs = pageApplier.apply.bind(pageApplier);
 
-    if (scanner.kind === 'list') {
+    if (scanMode.mode === 'listAll' || useLegacyListFallback) {
       try {
         onChainContextGraphs = await this.chain.listContextGraphsFromChain!(
           undefined,
-          scanner.options,
+          useLegacyListFallback ? legacyListOptions : undefined,
         );
       } catch (err) {
         const partialResults = handleChainScanFailure(err);
@@ -2533,7 +2535,7 @@ export class DKGAgent extends DKGAgentBase {
       await applyDiscoveredContextGraphs(onChainContextGraphs);
     } else {
       const iterator = this.chain.scanContextGraphRegistryPages!({
-        ...scanner.scan,
+        ...scanMode,
         ...(options.signal ? { signal: options.signal } : {}),
       })[Symbol.asyncIterator]();
       try {
@@ -2578,6 +2580,7 @@ export class DKGAgent extends DKGAgentBase {
       this.chainContextGraphScanFailures.delete(scanFailureLane);
     }
 
+    const discovered = pageApplier.discovered;
     if (discovered > 0) {
       this.log.info(ctx, `Discovered ${discovered} new context graph(s) from chain`);
     }
@@ -2604,18 +2607,18 @@ export class DKGAgent extends DKGAgentBase {
     await this.chainPoller?.waitForCurrentPoll();
   }
 
-  /**
-   * The node begins to stop (GH#3052): a share held back by a legacy SWM fence is refused at once
-   * from now on, so its queued job is recorded and retried after the restart instead of being cut
-   * off by the shutdown deadline. The daemon calls it first thing; `stop()` calls it too.
-   */
-  endLegacySwmShareAdmissionWaits(): void {
+  /** End admission waits synchronously before the daemon drains HTTP or SDK stop drains work. */
+  beginShutdown(): void {
     endRfc64LegacySwmBoundaryAdmissionWaitsV1(this);
   }
+  /** @deprecated Call the lifecycle boundary beginShutdown(). */
+  endLegacySwmShareAdmissionWaits(): void { this.beginShutdown(); }
 
   async stop(): Promise<void> {
     if (!this.started) return;
-    this.endLegacySwmShareAdmissionWaits();
+    sharedMemoryAuthorityRecheckOf(this.gossipSession).close();
+    this.graphScopedStoreClosed = true;
+    this.beginShutdown();
     // Fence ACK routes, retries, and self sends before shutdown awaits.
     const storageACKDrain = this.storageACKRegistrationRuntime.closeAndDrain();
     void storageACKDrain.catch(() => {});
@@ -2662,7 +2665,6 @@ export class DKGAgent extends DKGAgentBase {
     // A poll can be inside the KACG nudge's self-prime lookup; aborting the
     // lifecycle first lets that lookup's bounded race release poller shutdown.
     this.vmReconcileRuntimeReady = false;
-    this.graphScopedStoreClosed = true;
     this.workLifetime?.close();
     this.closeVmReconcileRotationState();
     const chainPoller = this.chainPoller;
@@ -4178,6 +4180,10 @@ export class DKGAgent extends DKGAgentBase {
       async reconcileShare(input: import('@origintrail-official/dkg-publisher').ShareReconciliationInput) {
         return agent.promoteQueue.reconcileShare(input);
       },
+      /** How full a graph's signed share inventories are, from their heads alone. Null until the store opens. */
+      async readShareInventory(filter: ShareInventorySizeFilterV1) {
+        return readShareInventorySizeV1(agent.rfc64PersistenceV1?.swmInventorySummaries, filter);
+      },
       async listPromoteAsyncJobs(filter?: PromoteListFilter): Promise<PromoteJob[]> {
         return agent.promoteQueue.list(filter);
       },
@@ -4233,5 +4239,5 @@ export class DKGAgent extends DKGAgentBase {
   }
 }
 
-export interface DKGAgent extends PrivateAccessMethods, PublicSnapshotMethods, PublicSnapshotSessionMethods, PublicCheckpointMethods, ImportedArtifactMethods, ContextGraphMethods, ContextGraphNameResolutionMethods, ContextGraphOnChainIdMethods, ContextGraphChainObservationMethods, SwmHostModeMethods, VmReconcileSchedulingMethods, VmPromotionMethods, PublishMethods, LifecycleSyncMethods, WorkspaceCryptoMethods, AgentRegistryMethods, QueryMethods, ContextGraphPartitionQueryMethods, SwmSubstrateMethods, JoinRequestMethods, ContextGraphRegistryMethods, EndorseVerifyMethods, CclPolicyMethods, ContextGraphResolveMethods, OwnershipMethods, Rfc64CatalogMethods, Rfc64CatalogSyncMethods, Rfc64CatalogUpsertMethods, RegisteredPrivateEmptyVmMethods, Rfc64SwmCatalogProjectionMethods, Rfc64SwmCatalogProjectionSupervisorMethods, Rfc64CatalogAutoPublishMethods, Rfc64OwedShareInventoryMethods, Rfc64SwmRecoveryRuntimeMethods, Rfc64CatalogBootstrapMethods, Rfc64SeedStoreMethods, Rfc64SeedFetchMethods, Rfc64MetaBootstrapMethods, AgentsPhonebookMethods, SwmChangeNoticeMethods, WritePreflightIdentityMethods, NodeHeldAuthorMethods, MarketplaceAgentMethods {}
-applyMixins(DKGAgent, [PrivateAccessMethods, PublicSnapshotMethods, PublicSnapshotSessionMethods, PublicCheckpointMethods,ImportedArtifactMethods, ContextGraphMethods, ContextGraphNameResolutionMethods, ContextGraphOnChainIdMethods, ContextGraphChainObservationMethods, SwmHostModeMethods, VmReconcileSchedulingMethods, VmPromotionMethods, PublishMethods, LifecycleSyncMethods, WorkspaceCryptoMethods, AgentRegistryMethods, QueryMethods, ContextGraphPartitionQueryMethods, SwmSubstrateMethods, JoinRequestMethods, ContextGraphRegistryMethods, EndorseVerifyMethods, CclPolicyMethods, ContextGraphResolveMethods, OwnershipMethods, Rfc64CatalogMethods, Rfc64CatalogSyncMethods, Rfc64CatalogUpsertMethods, RegisteredPrivateEmptyVmMethods, Rfc64SwmCatalogProjectionMethods, Rfc64SwmCatalogProjectionSupervisorMethods, Rfc64CatalogAutoPublishMethods, Rfc64OwedShareInventoryMethods, Rfc64SwmRecoveryRuntimeMethods, Rfc64CatalogBootstrapMethods, Rfc64SeedStoreMethods, Rfc64SeedFetchMethods, Rfc64MetaBootstrapMethods, AgentsPhonebookMethods, SwmChangeNoticeMethods, WritePreflightIdentityMethods, NodeHeldAuthorMethods, MarketplaceAgentMethods]);
+export interface DKGAgent extends PrivateAccessMethods, PublicSnapshotMethods, PublicSnapshotSessionMethods, PublicCheckpointMethods, ImportedArtifactMethods, ContextGraphMethods, ContextGraphNameResolutionMethods, ContextGraphOnChainIdMethods, ContextGraphChainObservationMethods, SwmHostModeMethods, VmReconcileSchedulingMethods, VmPromotionMethods, PublishMethods, LifecycleSyncMethods, SubscriptionRecoveryMethods, WorkspaceCryptoMethods, AgentRegistryMethods, QueryMethods, ContextGraphPartitionQueryMethods, SwmSubstrateMethods, JoinRequestMethods, ContextGraphRegistryMethods, EndorseVerifyMethods, CclPolicyMethods, ContextGraphResolveMethods, OwnershipMethods, Rfc64CatalogMethods, Rfc64CatalogSyncMethods, Rfc64CatalogUpsertMethods, RegisteredPrivateEmptyVmMethods, Rfc64SwmCatalogProjectionMethods, Rfc64SwmCatalogProjectionSupervisorMethods, Rfc64CatalogAutoPublishMethods, Rfc64OwedShareInventoryMethods, Rfc64SwmRecoveryRuntimeMethods, Rfc64CatalogBootstrapMethods, Rfc64SeedStoreMethods, Rfc64SeedFetchMethods, Rfc64MetaBootstrapMethods, AgentsPhonebookMethods, SwmChangeNoticeMethods, WritePreflightIdentityMethods, NodeHeldAuthorMethods, MarketplaceAgentMethods {}
+applyMixins(DKGAgent, [PrivateAccessMethods, PublicSnapshotMethods, PublicSnapshotSessionMethods, PublicCheckpointMethods,ImportedArtifactMethods, ContextGraphMethods, ContextGraphNameResolutionMethods, ContextGraphOnChainIdMethods, ContextGraphChainObservationMethods, SwmHostModeMethods, VmReconcileSchedulingMethods, VmPromotionMethods, PublishMethods, LifecycleSyncMethods, SubscriptionRecoveryMethods, WorkspaceCryptoMethods, AgentRegistryMethods, QueryMethods, ContextGraphPartitionQueryMethods, SwmSubstrateMethods, JoinRequestMethods, ContextGraphRegistryMethods, EndorseVerifyMethods, CclPolicyMethods, ContextGraphResolveMethods, OwnershipMethods, Rfc64CatalogMethods, Rfc64CatalogSyncMethods, Rfc64CatalogUpsertMethods, RegisteredPrivateEmptyVmMethods, Rfc64SwmCatalogProjectionMethods, Rfc64SwmCatalogProjectionSupervisorMethods, Rfc64CatalogAutoPublishMethods, Rfc64OwedShareInventoryMethods, Rfc64SwmRecoveryRuntimeMethods, Rfc64CatalogBootstrapMethods, Rfc64SeedStoreMethods, Rfc64SeedFetchMethods, Rfc64MetaBootstrapMethods, AgentsPhonebookMethods, SwmChangeNoticeMethods, WritePreflightIdentityMethods, NodeHeldAuthorMethods, MarketplaceAgentMethods]);

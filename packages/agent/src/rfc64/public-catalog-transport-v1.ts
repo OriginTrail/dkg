@@ -34,6 +34,10 @@ import {
   withCurrentRfc64CatalogPolicyV1,
 } from './catalog-transport-authorization-v1.js';
 import type { Rfc64AuthorizedCatalogWorkResultV1 } from './catalog-transport-authorization-v1.js';
+import { Rfc64CatalogReplaySnapshotChangedErrorV1,
+  type Rfc64PublicCatalogHeadReplayAdmissionV1, type Rfc64PublicCatalogReplayOverloadRetryV1 } from './catalog-replay-provider-contract-v1.js';
+export type { Rfc64PublicCatalogHeadReplayProviderCompletionV2, Rfc64PublicCatalogHeadReplayAdmissionV1,
+  Rfc64PublicCatalogReplayOverloadRetryV1 } from './catalog-replay-provider-contract-v1.js';
 import {
   assertRfc64ExactIssuerSignatureProofV1,
   createRfc64CatalogTransportWireAdapterV1,
@@ -169,12 +173,6 @@ export interface Rfc64PublicCatalogHeadReplayCompletionV2 {
   readonly heads: readonly Rfc64PublicCatalogHeadAnnouncementV1[];
 }
 
-export interface Rfc64PublicCatalogHeadReplayProviderCompletionV2 {
-  readonly announced: number;
-  readonly failed: number;
-  readonly manifest: readonly Rfc64PublicCatalogHeadAnnouncementV1[];
-}
-
 type Rfc64PublicCatalogPolicyScopeV1 =
   | Rfc64PublicCatalogHeadAnnouncementV1
   | Rfc64PublicCatalogHeadFetchRequestV1
@@ -221,27 +219,6 @@ export interface Rfc64PublicCatalogControlObjectReaderV1 {
 export interface FetchedRfc64PublicCatalogHeadV1 {
   readonly envelope: SignedAuthorCatalogHeadEnvelopeV1;
   readonly issuerSignature: VerifiedControlEnvelopeIssuerSignatureV1;
-}
-
-/**
- * Synchronous admission result for inbound replay work. The completion-capable
- * V2 transport awaits the promise before returning its manifest; the V1
- * compatibility protocol preserves its historical admission-only ACK.
- */
-export type Rfc64PublicCatalogHeadReplayAdmissionV1 =
-  | Readonly<{
-    status: 'admitted';
-    completion: Promise<Readonly<Rfc64PublicCatalogHeadReplayProviderCompletionV2>>;
-  }>
-  | Readonly<{
-    status: 'busy';
-  }>;
-
-export interface Rfc64PublicCatalogReplayOverloadRetryV1 {
-  /** Total attempts including the initial request. Bounded to 1..8. */
-  readonly maxAttempts?: number;
-  /** Injectable wait boundary for deterministic tests and alternate schedulers. */
-  readonly wait?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
 }
 
 export interface Rfc64PublicCatalogTransportOptionsV1 {
@@ -645,15 +622,22 @@ export class Rfc64PublicCatalogTransportV1 {
         const admission = this.options.onCatalogHeadReplayRequested?.(request, remotePeerId)
           ?? Object.freeze({ status: 'busy' as const });
         if (admission.status === 'busy') return admission;
+        // An invalidated snapshot is an application result. Resetting its stream
+        // would make the router exclude a healthy circuit and dial the peer again.
+        const completion = await admission.completion.catch((error: unknown) => {
+          if (error instanceof Rfc64CatalogReplaySnapshotChangedErrorV1) return null;
+          throw error;
+        });
+        if (completion === null) return Object.freeze({ status: 'incomplete' as const });
         return Object.freeze({
           status: 'admitted' as const,
-          completion: snapshotReplayProviderCompletionV2(await admission.completion),
+          completion: snapshotReplayProviderCompletionV2(completion),
         });
       },
     );
     if (!completed.authorized) return Uint8Array.of(REPLAY_DENIED);
     if (completed.value.status === 'busy') return Uint8Array.of(REPLAY_BUSY);
-    if (completed.value.completion.failed > 0) return Uint8Array.of(REPLAY_INCOMPLETE);
+    if (completed.value.status === 'incomplete' || completed.value.completion.failed > 0) return Uint8Array.of(REPLAY_INCOMPLETE);
     return encodeRfc64PublicCatalogHeadReplayCompletionV2(Object.freeze({
       kind: RFC64_PUBLIC_CATALOG_HEAD_REPLAY_COMPLETION_KIND_V2,
       heads: completed.value.completion.manifest,

@@ -5,8 +5,8 @@
  * standing plan, what it keeps on disk, an account owner's actions, the shapes
  * the node API returns, the seller with its backends, offers and the peer
  * protocol's messages, its ledger and landing loop, and the buyer's gateway
- * with its router, access keys, reconciliation and catalog. Off unless
- * `marketplace.enabled`.
+ * with its router, access keys, reconciliation and catalog, and what the
+ * node's agents may buy and read. Off unless `marketplace.enabled`.
  */
 export * from './config.js';
 export * from './plan.js';
@@ -14,18 +14,32 @@ export * from './store.js';
 export * from './buyer.js';
 export * from './accounts.js';
 export * from './views.js';
+export * from './status.js';
+export * from './plan-schedule.js';
+export * from './plan-changes.js';
 export * from './wire.js';
+export * from './calls.js';
 export * from './journal.js';
 export * from './connector.js';
 export * from './offers.js';
+export * from './offers-call.js';
 export * from './offer-job.js';
 export * from './ledger.js';
+export * from './earnings.js';
+export * from './offer-extensions.js';
 export * from './landing.js';
 export * from './seller.js';
+export * from './seller-call.js';
 export * from './operate.js';
+export * from './seller-reads.js';
 export * from './keys.js';
+export * from './key-settings.js';
 export * from './buyer-ledger.js';
 export * from './router.js';
 export * from './reconcile.js';
+export * from './statements.js';
 export * from './gateway.js';
+export * from './gateway-call-services.js';
 export * from './catalog.js';
+export * from './agent-purchases.js';
+export * from './agent-views.js';

@@ -1,6 +1,6 @@
 {
   "name": "@origintrail-official/dkg-core",
-  "version": "10.1.3",
+  "version": "10.1.4",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -40,6 +40,11 @@
       "import": "./dist/query-catalog.js",
       "default": "./dist/query-catalog.js"
     },
+    "./marketplace-agent-tools": {
+      "types": "./dist/marketplace-agent-tools.d.ts",
+      "import": "./dist/marketplace-agent-tools.js",
+      "default": "./dist/marketplace-agent-tools.js"
+    },
     "./query-result": {
       "types": "./dist/query-result.d.ts",
       "import": "./dist/query-result.js",
@@ -71,6 +76,11 @@
       "types": "./dist/graph-computer-protocol.d.ts",
       "import": "./dist/graph-computer-protocol.js",
       "default": "./dist/graph-computer-protocol.js"
+    },
+    "./verification": {
+      "types": "./dist/verification.d.ts",
+      "import": "./dist/verification.js",
+      "default": "./dist/verification.js"
     }
   },
   "scripts": {

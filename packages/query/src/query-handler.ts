@@ -1,7 +1,9 @@
 import type { PeerId } from '@origintrail-official/dkg-core';
-import { assertSafeIri, escapeSparqlLiteral } from '@origintrail-official/dkg-core';
+import { assertSafeIri, createBoundedKeyedLimiter, escapeSparqlLiteral } from '@origintrail-official/dkg-core';
 import {
   isStoreSchedulerBusyError,
+  readStoreInternalLimit,
+  type StoreInternalLimitFields,
   quadsToNQuads,
   type StoreSchedulerBusyErrorLike,
 } from '@origintrail-official/dkg-storage';
@@ -601,15 +603,9 @@ function storeBusyResponse(
  * bounds. Recognized by its code, as the store error crosses package and
  * worker boundaries.
  */
-function isStoreInternalLimit(error: unknown): error is { code: 'STORE_INTERNAL_LIMIT'; limitName?: unknown } {
-  return typeof error === 'object' && error !== null
-    && (error as { code?: unknown }).code === 'STORE_INTERNAL_LIMIT';
-}
-
-function storeInternalLimitCause(error: unknown): { limitName?: unknown } | null {
-  if (isStoreInternalLimit(error)) return error;
-  if (error instanceof UalResolutionError && isStoreInternalLimit(error.cause)) return error.cause;
-  return null;
+function storeInternalLimitCause(error: unknown): StoreInternalLimitFields | null {
+  return readStoreInternalLimit(error)
+    ?? (error instanceof UalResolutionError ? readStoreInternalLimit(error.cause) : null);
 }
 
 /** The retryable BUSY answer. A remote peer learns only that it is a node-side condition. */
@@ -626,8 +622,6 @@ function storeInternalLimitResponse(opId: string): QueryBusyResponse {
   };
 }
 
-const LIMIT_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
-
 /**
  * One warning per interval naming the limit; the next warning reports how many
  * answers it held back.
@@ -635,22 +629,14 @@ const LIMIT_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 function createStoreInternalLimitWarnings(
   now: () => number = () => performance.now(),
   intervalMs = 60_000,
-): { record(error: { limitName?: unknown }): void } {
-  let warnedAt: number | undefined;
-  let heldBack = 0;
+): { record(error: StoreInternalLimitFields): void } {
+  const decide = createBoundedKeyedLimiter({ now, intervalMs, cacheMax: 1 });
   return {
     record(error) {
-      const at = now();
-      if (warnedAt !== undefined && at - warnedAt >= 0 && at - warnedAt < intervalMs) {
-        heldBack += 1;
-        return;
-      }
-      const limit = typeof error.limitName === 'string' && LIMIT_NAME.test(error.limitName)
-        ? error.limitName : 'unknown';
-      console.warn(`[query-handler] Node-side store limit reached, answered BUSY STORE_INTERNAL_LIMIT: limit=${limit}`
+      const heldBack = decide('store-internal-limit');
+      if (heldBack === undefined) return;
+      console.warn(`[query-handler] Node-side store limit reached, answered BUSY STORE_INTERNAL_LIMIT: limit=${error.limitName}`
         + (heldBack > 0 ? ` (${heldBack} more since the last warning)` : ''));
-      warnedAt = at;
-      heldBack = 0;
     },
   };
 }

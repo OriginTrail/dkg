@@ -1,3 +1,4 @@
+import { prepareLiftJobFailure, type LiftJobFailureDecision } from './lift-job-failure-decision.js';
 import {
   NO_FUNDED_PUBLISHER_WALLET_CODE,
   PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE,
@@ -7,7 +8,6 @@ import {
 import type { PublishResult } from './publisher.js';
 import { isQuorumUnmetError } from './ack-errors.js';
 import {
-  createLiftJobFailureMetadata,
   isTimeoutLiftJobFailure,
   type LiftJobBroadcastMetadata,
   type LiftJobFailureMetadata,
@@ -255,6 +255,10 @@ function firstBroadcastFailureCode(
 export function mapPublishExceptionToLiftJobFailure(
   input: AsyncLiftPublishFailureInput,
 ): LiftJobFailureMetadata {
+  return decidePublishExceptionFailure(input).metadata;
+}
+
+export function decidePublishExceptionFailure(input: AsyncLiftPublishFailureInput): LiftJobFailureDecision {
   const { code: errorCode, message, lowerMessage } = readPublishErrorFacts(input.error);
   const facts: PublishFailureRuleFacts = {
     error: input.error,
@@ -265,7 +269,7 @@ export function mapPublishExceptionToLiftJobFailure(
   const code = firstBroadcastFailureCode(facts)
     ?? classifyPublishFailureCode(lowerMessage, input.failedFromState);
 
-  return createLiftJobFailureMetadata({
+  return prepareLiftJobFailure({
     failedFromState: input.failedFromState,
     code,
     message,

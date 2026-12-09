@@ -2,7 +2,8 @@
 import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Treasury } from '../src/ui/marketplace/purchase/Treasury.js';
-import { FIXTURE_IDS, fixtureFetch, fixtureWorld } from '../src/ui/marketplace/api/fixtures.js';
+import { FIXTURE_IDS, fixtureWorld } from '../src/ui/marketplace/api/fixtures.js';
+import { fixtureFetch } from '../src/ui/marketplace/api/fixture-node.js';
 import type { Account, Funding } from '../src/ui/marketplace/api/types.js';
 import { MISSING_COPY, byTestId, click, render, type, unmountAll } from './helpers/marketplace-render.js';
 
@@ -173,6 +174,10 @@ describe('marketplace Treasury', () => {
     const onChanged = vi.fn();
     const c = await render(React.createElement(Treasury, { funding: fundingWith([owned]), onChanged }));
     await click(byTestId(c, 'mkt-remove-buyer-7'));
+    // What removing stops is said before the click that does it, and nothing is sent until then.
+    expect(byTestId(c, 'mkt-remove-buyer-7-confirm')?.textContent).toContain('stops the plan paying from that account at once');
+    expect(writes(sent)).toEqual([]);
+    await click(byTestId(c, 'mkt-remove-buyer-7-yes'));
     expect(writes(sent)).toEqual([{ method: 'DELETE', url: `/api/marketplace/accounts/7/buyers/${grant.buyer}`, body: undefined }]);
     expect(onChanged).toHaveBeenCalledTimes(1);
     expect(row(c, '7').textContent).toContain('Sent · tx 0xd2d2…d2d2');

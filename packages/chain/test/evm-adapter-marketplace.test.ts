@@ -317,6 +317,7 @@ describe('the marketplace mixin on Hardhat', () => {
     expect(ethers.Transaction.from(signals[0]!.signedTx).hash).toBe(batch.hash);
     expect(await seller.getMinedNonce(seller.getSignerAddress())).toBe(signals[0]!.nonce! + 1);
     expect(batch.gasUsed).toBeGreaterThan(0n);
+    expect(batch.gasPrice).toBeGreaterThan(0n);
     expect(await seller.getReceiptBatchOutcome(batch.hash)).toEqual({ landed: batch });
     const landed = await walletBuyer.listReceiptsLanded(subscriptionId);
     expect(landed.groups).toEqual(batch.groups.map((g) => ({ ...g, txHash: batch.hash, blockNumber: batch.blockNumber })));

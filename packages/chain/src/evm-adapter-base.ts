@@ -1,5 +1,7 @@
-import { readTip } from './rpc-tip-read.js';
 // SPDX-License-Identifier: Apache-2.0
+
+import { captureRpcActivityObserver, withRpcActivityObserver } from './rpc-activity-observer.js';
+import { readTip } from './rpc-tip-read.js';
 
 /**
  * Shared base class for the EVMChainAdapter mixin split. Holds ALL instance
@@ -13,6 +15,7 @@ import { readTip } from './rpc-tip-read.js';
  */
 
 
+import { BATCHABLE_CONTRACT_VIEWS, type ContractViewDescriptor } from './evm-contract-view.js';
 import { decodeConvictionCostCovered } from './conviction-cost-covered.js';
 export { decodeConvictionCostCovered } from './conviction-cost-covered.js';
 import { JsonRpcProvider, Wallet, Contract, ethers } from 'ethers';
@@ -68,6 +71,7 @@ import {
   withOwnedRpcRequestContext,
   withRpcRequestContext,
   withRpcRequestTimeout,
+  waitForActiveRpcRequest,
 } from './rpc-request-transport.js';
 import type { RpcRequestClass } from './rpc-request-transport.js';
 import { hostOnlyRpcText } from './rpc-failover-log.js';
@@ -135,6 +139,7 @@ import type {
   RandomSamplingBlockContext,
   RandomSamplingReadContextReader,
 } from './random-sampling-read-context.js';
+import { LazyContractBindings } from './evm-adapter-lazy-contracts.js';
 import type { ContractCache, EVMAdapterConfig } from './evm-adapter-types.js';
 import { RPC_READ_STALL_TIMEOUT_MS, CONFIGURED_CHAIN_ID_VALIDATION_TIMEOUT_MS, DEFAULT_RANDOM_SAMPLING_HUB_REFRESH_MS, resolveFinalityConfirmations, resolveReceiptTimeoutMs, ADMIN_KEY_PURPOSE, OPERATIONAL_KEY_PURPOSE, PUBLISHER_FUNDING_CACHE_TTL_MS, CG_REGISTRY_DEFAULT_PAGE_SIZE,
   TX_SERIALIZER_OBSERVE_AFTER_MS,
@@ -758,6 +763,13 @@ export class EVMChainAdapterBase {
     initContracts: (startsRequestClass) => this.initContracts(startsRequestClass),
   });
 
+  private readonly lazyBindings = new LazyContractBindings({
+    bindings: () => this.contracts,
+    generation: () => this.hubBindingGeneration,
+    assertAlive: () => this.sharedInit.assertAlive(),
+    resolve: (name) => this.resolveContract(name),
+  });
+
   /** Monotonic fence for physical Hub binding generations, including ABA. */
   protected hubBindingGeneration = 0;
 
@@ -1061,7 +1073,7 @@ export class EVMChainAdapterBase {
     new ContextGraphLiveAuthorityCoalescer<ContextGraphLiveAuthority | null>({
       // The only deterministic "this read cannot answer" fault; everything else
       // (transport failure, abort) is the initiator's own and is never shared.
-      isDefinitiveError: (error) => error instanceof ContextGraphLiveAuthorityUnsupportedError
+      shouldShareError: (error) => error instanceof ContextGraphLiveAuthorityUnsupportedError
         || (error instanceof Error && error.name === 'ContextGraphLiveAuthorityUnsupportedError'),
     });
   /** Lazily constructed by the base-owned internal accessor below. */
@@ -1202,6 +1214,7 @@ export class EVMChainAdapterBase {
   }
 
   protected invalidateIdentityStorageBinding(): void {
+    this.hubBindingGeneration += 1;
     this.contracts.identityStorage = undefined;
     this.identityIdCache.invalidateAll();
     // #1583 — an IdentityStorage rotation changes its proxy address; drop the
@@ -1268,9 +1281,9 @@ export class EVMChainAdapterBase {
     caller.signal?.throwIfAborted();
     const identityId = await this.identityIdCache.getOrLoad(address, (checksum, onProgress) =>
       withDetachedRpcRequestContext(caller.requestClass, () => withRpcRequestContext(
-        { onProgress, admissionPriority: caller.admissionPriority },
-        () => this.readIdentityIdFromStorage(checksum),
-      )), caller);
+        { admissionPriority: caller.admissionPriority },
+        () => withRpcActivityObserver(onProgress, () => this.readIdentityIdFromStorage(checksum)),
+      )), { signal: caller.signal, onProgress: captureRpcActivityObserver() });
     caller.signal?.throwIfAborted();
     return identityId;
   }
@@ -1758,16 +1771,20 @@ export class EVMChainAdapterBase {
     args: readonly unknown[],
     opts?: ReadOpts,
   ): Promise<T> {
+    return this.readContractView({ contract, label, method, batchable: false }, args, opts);
+  }
+
+  /** Execute one declared view, keeping its captured contract through batching and fallback. */
+  protected readContractView<T = any>(
+    view: ContractViewDescriptor,
+    args: readonly unknown[],
+    opts?: ReadOpts,
+  ): Promise<T> {
+    const { contract, label, method } = view;
     const direct = (): Promise<T> => this.rpcFailover.readContract(
-      rpcReadDescriptor(label, opts),
-      contract,
-      (c) => c[method](...args),
-      opts,
+      rpcReadDescriptor(label, opts), contract, (c) => c[method](...args), opts,
     );
-    // A background read of a batchable view leaves with the others waiting
-    // for the request budget. Anything else is issued as it always was.
-    return this.backgroundReadBatching.tryRead<T>({ contract, label, method, args, opts, direct })
-      ?? direct();
+    return this.backgroundReadBatching.tryRead<T>({ view, args, opts, direct }) ?? direct();
   }
 
   /** Canonical KAS update-context ABI read shared by storage and publish mixins. */
@@ -1776,10 +1793,8 @@ export class EVMChainAdapterBase {
     kaId: bigint,
     options: ChainReadOptions = {},
   ): Promise<KnowledgeAssetUpdateContext> {
-    const rawContext = await this.readContractWithOptions(
-      contract,
-      'kas.getKnowledgeAssetUpdateContext',
-      'getKnowledgeAssetUpdateContext',
+    const rawContext = await this.readContractView(
+      { contract, ...BATCHABLE_CONTRACT_VIEWS.getKnowledgeAssetUpdateContext },
       [kaId],
       { signal: options.signal },
     );
@@ -3021,29 +3036,16 @@ export class EVMChainAdapterBase {
     return ethers.keccak256(ethers.solidityPacked(['address'], [ethers.getAddress(address)]));
   }
 
-  protected async getIdentityStorage(options: { refresh?: boolean } = {}): Promise<Contract> {
-    if (options.refresh || !this.contracts.identityStorage) {
-      this.contracts.identityStorage = await this.resolveContract('IdentityStorage');
-    }
-    return this.contracts.identityStorage;
+  protected getIdentityStorage(options: { refresh?: boolean } = {}): Promise<Contract> {
+    return this.lazyBindings.get('identityStorage', options);
   }
 
-  protected async getConvictionStakingStorage(): Promise<Contract | null> {
-    if (!this.contracts.convictionStakingStorage) {
-      try {
-        this.contracts.convictionStakingStorage = await this.resolveContract('ConvictionStakingStorage');
-      } catch { return null; }
-    }
-    return this.contracts.convictionStakingStorage;
+  protected getConvictionStakingStorage(): Promise<Contract | null> {
+    return this.lazyBindings.get('convictionStakingStorage').catch(() => null);
   }
 
-  protected async getStakingStorage(): Promise<Contract | null> {
-    if (!this.contracts.stakingStorage) {
-      try {
-        this.contracts.stakingStorage = await this.resolveContract('StakingStorage');
-      } catch { return null; }
-    }
-    return this.contracts.stakingStorage;
+  protected getStakingStorage(): Promise<Contract | null> {
+    return this.lazyBindings.get('stakingStorage').catch(() => null);
   }
 
   protected async hasAdminPurpose(
@@ -3096,18 +3098,19 @@ export class EVMChainAdapterBase {
    * usual `any`-cast on the adapter under test.
    */
   private async resolveContractAddress(name: string): Promise<string> {
+    const signal = activeRpcRequestAbortSignal();
+    signal?.throwIfAborted();
     if (RESOLVE_CONTRACT_ADDRESS_MEMO_EXCLUDED.has(name)) {
       return this.readHubContractAddress(name);
     }
     const key = `${this.hubAddress}:${this.chainId}:${name}`;
-    // The read runs under its caller's cancellation. Once that is aborted, as
-    // an initialization's is when the run is ended, nobody joins the read.
-    return this.resolvedContractAddressCache.getOrLoad(
+    // A joiner may leave without cancelling the read owned by another caller.
+    return waitForActiveRpcRequest(this.resolvedContractAddressCache.getOrLoad(
       key,
       key,
       () => this.readHubContractAddress(name),
-      activeRpcRequestAbortSignal(),
-    );
+      signal,
+    ));
   }
 
   private async readHubContractAddress(name: string): Promise<string> {
@@ -4453,10 +4456,7 @@ export class EVMChainAdapterBase {
           if (!isCurrent(bindingId)) return undefined;
           const hubGeneration = this.hubBindingGeneration;
           const randomSamplingGeneration = this.randomSamplingPairCache.currentGeneration();
-          if (!this.contracts.chronos) {
-            this.contracts.chronos = await this.resolveContract('Chronos');
-          }
-          const chronos = this.contracts.chronos;
+          const chronos = await this.lazyBindings.get('chronos');
           const chronosBindingId = contractHandleTargetAddress(chronos)?.toLowerCase();
           if (chronosBindingId === undefined) return undefined;
 
@@ -4524,11 +4524,9 @@ export class EVMChainAdapterBase {
   }
 
   async getCurrentEpoch(): Promise<bigint> {
-    if (!this.contracts.chronos) {
-      this.contracts.chronos = await this.resolveContract('Chronos');
-    }
+    const chronos = await this.lazyBindings.get('chronos');
     return BigInt(await this.readContract(
-      this.contracts.chronos,
+      chronos,
       'chronos.getCurrentEpoch',
       'getCurrentEpoch',
     ));

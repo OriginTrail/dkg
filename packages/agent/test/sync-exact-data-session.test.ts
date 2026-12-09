@@ -3,7 +3,7 @@ import { MemoryLayer, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUr
 import { computeFlatKCRootV10, generateGraphKnowledgeAssetMetadata } from '@origintrail-official/dkg-publisher';
 import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { createGraphMembershipSnapshot } from '../src/sync/graph-membership-snapshot.js';
-import { readExactDataSessionPage } from '../src/sync/responder/exact-data-session.js';
+import { createResponderExactDataSessionMemo, readExactDataSessionPage } from '../src/sync/responder/exact-data-session.js';
 import {
   createResponderPageOnlyExactDataSessionMemo as createResponderPageOnlyExactGraphPlanMemo,
   createResponderSyncRowListMemo,
@@ -28,6 +28,7 @@ async function fixture() {
   } } });
   const store = new OxigraphStore();
   await store.insert([...metadata, ...payload]);
+  const originalQuery = store.query.bind(store);
   const query = vi.spyOn(store, 'query');
   const budget = createSyncResponderSnapshotBudget({ maxRows: 10_000, maxBytesEstimate: 8 * 1024 * 1024,
     maxSnapshotRows: 1, maxSnapshotBytesEstimate: 4 * 1024 * 1024 });
@@ -35,13 +36,55 @@ async function fixture() {
     graphMembership: createGraphMembershipSnapshot([]), exactGraphReadMode: 'page-only' as const,
     exactGraphPlanMemo: createResponderPageOnlyExactGraphPlanMemo(60_000, 8, budget),
     exactGraphPlanCacheKey: 'owner-session', offset: 0, limit: 2 };
-  return { store, graph, payload, params, query, budget, async changeMetadata() {
+  return { store, graph, payload, params, query, originalQuery, budget, async changeMetadata() {
     await store.insert([{ graph: `did:dkg:context-graph:${contextGraphId}/_meta`, subject: assetUal,
       predicate: 'urn:changed-metadata', object: '"changed"' }]);
   }, async close() { query.mockRestore(); await store.close(); } };
 }
 
 describe('exact DATA session owner boundaries', () => {
+  it.each(['page-only', 'session-snapshot'] as const)('retries failed generation replacement with a fresh selected-DATA manifest (%s)', async mode => {
+    const f = await fixture();
+    try {
+      const newUal = f.params.assetUals[0].replace(/\/1$/, '/2');
+      const graph = knowledgeAssetLayerGraphUri(f.params.contextGraphId, MemoryLayer.VerifiableMemory,
+        createGraphKnowledgeAssetScope(newUal, 1));
+      const payload: Quad[] = [{ graph, subject: 'urn:new:asset', predicate: 'urn:value', object: '"new"' }];
+      const params = { ...f.params, assetUals: [...f.params.assetUals, newUal],
+        exactGraphReadMode: mode === 'page-only' ? 'page-only' as const : 'snapshot-or-page' as const,
+        exactGraphPlanMemo: createResponderExactDataSessionMemo(),
+        rowListCacheScope: 'same-selected-data-scope',
+        ...(mode === 'session-snapshot' ? { rowListMemo: createResponderSyncRowListMemo() } : {}),
+      };
+      const old = await readExactDataSessionPage({ ...params, refreshRowList: true, refreshGeneration: 'old' });
+      expect(old.rows.map(row => row.s)).toEqual(f.payload.slice(0, 2).map(q => q.subject));
+      const metadata = generateGraphKnowledgeAssetMetadata({ ual: newUal, contextGraphId: params.contextGraphId,
+        assertionGraph: graph, assertionVersion: '1', merkleRoot: computeFlatKCRootV10(payload, []),
+        publisherPeerId: 'publisher', accessPolicy: 'public', timestamp: new Date(0),
+        publicTripleCount: 1, privateTripleCount: 0,
+      }, { status: 'confirmed', confirmation: { kind: 'transaction', provenance: {
+        txHash: `0x${'22'.repeat(32)}`, batchId: 2n, blockNumber: 2, blockTimestamp: 0,
+        publisherAddress: '0x00000000000000000000000000000000000000ab', chainId: '31337',
+      } } });
+      await f.store.insert([...metadata, ...payload]);
+      let failDiscovery = true;
+      f.query.mockImplementation(async (sparql, options) => {
+        if (failDiscovery && options?.source === 'sync.responder.readGraphScopedVmManifest') {
+          failDiscovery = false; throw new Error('temporary selected-DATA discovery failure');
+        }
+        return f.originalQuery(sparql, options);
+      });
+      await expect(readExactDataSessionPage({ ...params, refreshRowList: true, refreshGeneration: 'new' }))
+        .rejects.toThrow('temporary selected-DATA discovery failure');
+      const retried = { ...params, refreshRowList: false, refreshGeneration: 'new' };
+      const rows = [];
+      for (const offset of [0, 2, 4]) rows.push(...(await readExactDataSessionPage({ ...retried, offset })).rows);
+      expect(rows.map(row => row.s)).toEqual([...f.payload, ...payload].map(q => q.subject));
+      expect(f.query.mock.calls.filter(([, options]) => options?.source === 'sync.responder.readGraphScopedVmManifest'))
+        .toHaveLength(3);
+    } finally { await f.close(); }
+  });
+
   it('scopes both manifest reads to the requested assets, ignoring unrelated corrupt markers', async () => {
     const f = await fixture();
     try {

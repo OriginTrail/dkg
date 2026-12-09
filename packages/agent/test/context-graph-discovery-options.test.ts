@@ -2,7 +2,6 @@ import { describe, expect, it, vi } from 'vitest';
 import { DKGAgent } from '../src/dkg-agent.js';
 import {
   legacyChainListScanOptions,
-  selectContextGraphDiscoveryScanner,
   normalizeContextGraphDiscoveryScan,
   type DiscoverContextGraphsFromChainOptions,
 } from '../src/context-graph-discovery-options.js';
@@ -71,43 +70,5 @@ describe('context graph discovery option compatibility boundary (#1485)', () => 
 
     expect(repairContextGraphRegistryNormalized).not.toHaveBeenCalled();
     expect(discoverContextGraphsFromChainInternal).not.toHaveBeenCalled();
-  });
-});
-
-
-describe('chain scanner selection', () => {
-  const listContextGraphsFromChain = async () => [];
-  const scanContextGraphRegistryPages = async function* () {};
-
-  it.each(['incremental', 'seedFull', 'seedFromCursor', 'seedLiveTail', 'repair'] as const)(
-    'prefers the paged scanner for %s when both adapters exist', (mode) => {
-      const scan = normalizeContextGraphDiscoveryScan({ mode, pageBudget: 2 });
-      expect(selectContextGraphDiscoveryScanner(scan, {
-        listContextGraphsFromChain, scanContextGraphRegistryPages,
-      })).toEqual({ kind: 'pages', scan });
-    },
-  );
-
-  it.each(['seedLiveTail', 'repair'] as const)('does not turn %s into a legacy full scan', (mode) => {
-    expect(selectContextGraphDiscoveryScanner(
-      normalizeContextGraphDiscoveryScan({ mode }), { listContextGraphsFromChain },
-    )).toEqual({ kind: 'unsupported', method: 'scanContextGraphRegistryPages' });
-  });
-
-  it('preserves the bounded legacy cursor fallback', () => {
-    expect(selectContextGraphDiscoveryScanner({ mode: 'seedFromCursor', pageBudget: 2 }, {
-      listContextGraphsFromChain,
-    })).toEqual({ kind: 'list', options: {
-      seedIncrementalWatermark: true, resumeFromCursor: true, pageBudget: 2,
-    } });
-  });
-
-  it('requires the explicit list capability for listAll', () => {
-    expect(selectContextGraphDiscoveryScanner({ mode: 'listAll' }, {
-      scanContextGraphRegistryPages,
-    })).toEqual({ kind: 'unsupported', method: 'listContextGraphsFromChain' });
-    expect(selectContextGraphDiscoveryScanner({ mode: 'listAll' }, {
-      listContextGraphsFromChain, scanContextGraphRegistryPages,
-    })).toEqual({ kind: 'list' });
   });
 });

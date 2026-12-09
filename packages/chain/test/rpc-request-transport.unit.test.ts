@@ -1,3 +1,4 @@
+import { captureObservedRpcRequest, type ObservedRpcRequest } from './helpers/observed-rpc-request.js';
 // SPDX-License-Identifier: Apache-2.0
 /**
  * RPC request transport cancellation, admission, retry, and batching contracts.
@@ -16,13 +17,11 @@ import { rebuildMetrics } from '@origintrail-official/dkg-core';
 import { EVMChainAdapter, type EVMAdapterConfig } from '../src/evm-adapter.js';
 import { rpcUsageWindowTotal } from '../src/rpc-usage.js';
 import {
-  activeRpcRequestContext,
   createBatchedRpcRequestProvider,
   createRpcRequestProvider,
   withOwnedRpcRequestContext,
   withRpcRequestContext,
   withRpcRequestTimeout,
-  type RpcRequestContext,
 } from '../src/rpc-request-transport.js';
 import { RpcRequestGovernor } from '../src/rpc-request-governor.js';
 import { createRpcTimeoutError } from '../src/chain-rpc-transport-error.js';
@@ -73,8 +72,8 @@ describe('RPC request transport', () => {
     const caller = new AbortController();
     const child = new AbortController();
     const owner = new AbortController();
-    let composed!: RpcRequestContext;
-    let owned!: RpcRequestContext;
+    let composed!: ObservedRpcRequest;
+    let owned!: ObservedRpcRequest;
     const onProgress = () => {};
 
     withRpcRequestContext({
@@ -84,10 +83,10 @@ describe('RPC request transport', () => {
       onProgress,
     }, () => {
       withRpcRequestContext({ signal: child.signal }, () => {
-        composed = activeRpcRequestContext();
+        composed = captureObservedRpcRequest();
       });
       withOwnedRpcRequestContext({ signal: owner.signal }, () => {
-        owned = activeRpcRequestContext();
+        owned = captureObservedRpcRequest();
       });
     });
 
@@ -286,11 +285,11 @@ describe('RPC request transport', () => {
   it.each(['getNetwork', 'send'] as const)('destroy physically aborts hanging discovery started by %s', async (entrypoint) => {
     const rpc = await startLoopbackRpc({ hang: ['eth_chainId'] });
     servers.push(rpc);
-    let discoveryContext: RpcRequestContext | undefined;
+    let discoveryContext: ObservedRpcRequest | undefined;
     const provider = createRpcRequestProvider(rpc.url, {
       maxRetries: 0,
       onRequest(method) {
-        if (method === 'eth_chainId') discoveryContext = activeRpcRequestContext();
+        if (method === 'eth_chainId') discoveryContext = captureObservedRpcRequest();
       },
     });
     let callerProgress = 0;

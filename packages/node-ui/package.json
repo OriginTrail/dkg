@@ -1,6 +1,6 @@
 {
   "name": "@origintrail-official/dkg-node-ui",
-  "version": "10.1.3",
+  "version": "10.1.4",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -9,6 +9,7 @@
     "build:ui": "cross-env NODE_OPTIONS=--max-old-space-size=896 vite build",
     "build:full": "pnpm build && pnpm build:ui",
     "dev:ui": "vite",
+    "dev:ui:fixtures": "vite --config fixture-node/vite.config.ts",
     "test": "vitest run",
     "test:types": "tsc --project tsconfig.type-tests.json",
     "test:package-exports": "node scripts/test-package-exports.mjs",

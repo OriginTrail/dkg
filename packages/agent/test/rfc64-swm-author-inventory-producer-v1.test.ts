@@ -1,5 +1,6 @@
 import { InventoryV1OpenError } from '../src/rfc64/inventory-v1/open-error.js';
 import { DatabaseSync } from 'node:sqlite';
+import { planRfc64InventoryRollbackV1, prepareRfc64InventoryForRollbackV1 } from '../src/rfc64/inventory-v1/rollback.js';
 import { isInventoryPersistenceFailure } from '../src/rfc64/inventory-persistence-failure.js';
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -10,6 +11,8 @@ import { ethers } from 'ethers';
 
 import {
   SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1,
+  LOCAL_SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V2,
+  assertLocalSwmInventoryBinding,
   computeSwmAuthorInventoryHeadObjectDigestV1,
   computeSwmAuthorInventoryRowsDigestV1,
   computeSwmAuthorInventoryScopeDigestV1,
@@ -81,6 +84,52 @@ afterEach(() => {
 });
 
 describe('RFC-64 SWM author inventory producer', () => {
+  it('reopens a larger signed inventory and replays the original mutation without signing twice', async () => {
+    const inventory = await createInventory();
+    const first = await maintainRfc64SwmAuthorInventoryV1(inventory, input(ROW_A));
+    expect(first.snapshot.head.objectType).toBe(SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V1);
+    const home = directories[0]!;
+    expect(planRfc64InventoryRollbackV1(home, 6).action).toBe('downgrade');
+    inventory.close();
+    const legacyReady = await prepareRfc64InventoryForRollbackV1(home, 6);
+    expect(legacyReady.outcome).toBe('downgraded');
+    legacyReady.release();
+    const writer = await openInventoryV1(home);
+    foundations.push(writer);
+    const rows = Array.from({ length: 21000 }, (_, i) =>
+      row(String(100 + i), `draft-${i}`, `share-${i}`, '33', '44'));
+    const sign = vi.fn((digest: `0x${string}`) => wallet.signMessage(digest));
+    const second = await mergeRfc64SwmAuthorInventoryRowsV1(writer, exactMergeInput(rows, sign));
+    expect(second.snapshot.head.objectType).toBe(LOCAL_SWM_AUTHOR_INVENTORY_HEAD_OBJECT_TYPE_V2);
+    expect(second.snapshot.head.payload.previousHeadDigest).toBe(first.snapshot.head.objectDigest);
+    expect(second.snapshot.head.payload.totalRows).toBe('21001');
+    await verifyControlEnvelopeIssuerSignatureV1(second.snapshot.head);
+    expect(() => planRfc64InventoryRollbackV1(home, 6)).toThrow('persisted local V2');
+    writer.close();
+    const beforeChange = vi.fn();
+    for (const target of [6, 5, 0]) {
+      await expect(prepareRfc64InventoryForRollbackV1(home, target, { beforeChange }))
+        .rejects.toMatchObject({ reason: 'incompatible-inventory-head' });
+    }
+    expect(beforeChange).not.toHaveBeenCalled();
+    // A target that reads schema v7 also reads the larger local head.
+    expect(planRfc64InventoryRollbackV1(home, 7).action).toBe('none');
+    const kept = await prepareRfc64InventoryForRollbackV1(home, 7);
+    expect(kept.outcome).toBe('compatible');
+    kept.release();
+    const reopened = await openInventoryV1(home);
+    foundations.push(reopened);
+    const persisted = reopened.readSwmAuthorInventorySnapshotV1(SCOPE_DIGEST, AUTHOR)!;
+    expect(persisted.head.objectDigest).toBe(second.snapshot.head.objectDigest);
+    assertLocalSwmInventoryBinding(persisted);
+    expect(persisted.rows[0]).toEqual(ROW_A);
+    expect(persisted.rows.at(-1)).toEqual(rows.at(-1));
+    const replay = await mergeRfc64SwmAuthorInventoryRowsV1(reopened, exactMergeInput([rows.at(-1)!], sign));
+    expect(replay.status).toBe('existing');
+    expect(replay.snapshot.head.objectDigest).toBe(second.snapshot.head.objectDigest);
+    expect(sign).toHaveBeenCalledTimes(1);
+  }, 120000);
+
   it('initializes a multi-row inventory with one signature and replays idempotently', async () => {
     const inventory = await createInventory();
     const signDigest = vi.fn((digest: `0x${string}`) => wallet.signMessage(digest));

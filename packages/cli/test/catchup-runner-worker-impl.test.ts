@@ -779,6 +779,128 @@ describe('catchup-runner-worker-impl bounded fan-out (sync-storm mitigation C-1)
     });
   });
 
+  describe('a durable plane the graph\'s RFC-64 catalog owns', () => {
+    // On testnet every subscribe to a registered public graph refused its one
+    // durable request as catalog-authoritative. The run reports that plane as
+    // the catalog's only when every durable request was refused, no peer ran
+    // it, and the host confirms afterwards that the catalog owns the VM.
+    const refused = { kind: 'catchup-plane-not-attempted', reason: 'catalog-authoritative' };
+    const peerIds = ['peer-a', 'peer-b', 'peer-c'];
+
+    async function runRefusedDurable(
+      catalogOwns: () => Promise<unknown>,
+      sharedRound: () => unknown = () => ({
+        kind: 'selected-shared-memory',
+        shared: sharedResult(),
+        scopeComplete: false,
+      }),
+    ) {
+      const ownershipChecks: unknown[][] = [];
+      const result = await runWorkerCatchup({
+        contextGraphId: 'cg-catalog-owned',
+        includeSharedMemory: true,
+        graphOwnedDurableRecovery: true,
+      }, async (method, args) => {
+        switch (method) {
+          case 'prepareCatchup':
+            return { isPrivateContextGraph: false, peerIds, connectedPeers: peerIds.length };
+          case 'waitForSyncProtocol':
+            return true;
+          case 'syncDurableRecovery':
+            return refused;
+          case 'syncSharedMemory':
+            return sharedRound();
+          case 'finalizeCatchup':
+            return null;
+          case 'catalogOwnsDurablePlane':
+            ownershipChecks.push(args);
+            return catalogOwns();
+          default:
+            throw new Error(`unexpected invoke: ${method}`);
+        }
+      });
+      return { result, ownershipChecks };
+    }
+
+    it('reports the plane as catalog-owned, with no evidence, once the host confirms', async () => {
+      const { result, ownershipChecks } = await runRefusedDurable(async () => true);
+
+      expect(result.planesNotAttempted).toEqual({ durable: 'catalog-owned' });
+      // Asked once, after the walk, for the run's graph.
+      expect(ownershipChecks).toEqual([['cg-catalog-owned']]);
+      expect(result.dataSynced).toBe(0);
+      expect(result.diagnostics?.durable).toMatchObject({ completedPhases: 0, failedPeers: 0, bytesReceived: 0 });
+      expect(result.cleanPlaneCompletions?.durable).toEqual({
+        verifiedDataPeers: 0,
+        verifiedPrivateOnlyPeers: 0,
+        emptyPeers: 0,
+        authorityEmptyPeers: 0,
+      });
+      expect(result.sharedMemorySynced).toBe(peerIds.length);
+    });
+
+    it('reports it whatever the shared-memory plane did; classification decides the job', async () => {
+      const { result } = await runRefusedDurable(
+        async () => true,
+        () => { throw new Error('stream reset by peer'); },
+      );
+
+      expect(result.diagnostics?.sharedMemory.failedPeers).toBe(peerIds.length);
+      expect(result.planesNotAttempted).toEqual({ durable: 'catalog-owned' });
+    });
+
+    it.each([
+      ['the catalog does not own the VM yet', async () => false],
+      ['the host answers something else', async () => 'yes'],
+      ['the host cannot answer', async () => { throw new Error('Unknown catch-up worker invoke method'); }],
+    ])('keeps the plane required when %s', async (_label, catalogOwns) => {
+      const { result, ownershipChecks } = await runRefusedDurable(catalogOwns);
+
+      expect(ownershipChecks).toHaveLength(1);
+      expect(result.planesNotAttempted).toBeUndefined();
+    });
+
+    it.each([
+      ['the legacy lane ran it for every peer', () => durableResult()],
+      ['one peer ran it and the others were refused', (peerId: string) => (
+        peerId === 'peer-a' ? { ...durableResult(), complete: false } : refused
+      )],
+      ['one peer failed in transport and the others were refused', (peerId: string) => {
+        if (peerId === 'peer-a') throw new Error('stream reset by peer');
+        return refused;
+      }],
+    ])('does not ask, and keeps the plane required, when %s', async (_label, durable) => {
+      const durableCalls: string[] = [];
+      let ownershipChecks = 0;
+
+      const result = await runWorkerCatchup(
+        { contextGraphId: 'cg-durable-attempted', includeSharedMemory: false },
+        async (method, args) => {
+          switch (method) {
+            case 'prepareCatchup':
+              return { isPrivateContextGraph: false, peerIds, connectedPeers: peerIds.length };
+            case 'waitForSyncProtocol':
+              return true;
+            case 'syncDurable':
+              durableCalls.push(args[0] as string);
+              return durable(args[0] as string);
+            case 'finalizeCatchup':
+              return null;
+            case 'catalogOwnsDurablePlane':
+              ownershipChecks += 1;
+              return true;
+            default:
+              throw new Error(`unexpected invoke: ${method}`);
+          }
+        },
+      );
+
+      expect([...durableCalls].sort()).toEqual(peerIds);
+      expect(ownershipChecks).toBe(0);
+      expect(result.planesNotAttempted).toBeUndefined();
+    });
+  });
+
   it('escalates waves and still caps in-flight peer syncs when no peer proves the plane', async () => {
     const peerIds = Array.from({ length: 20 }, (_, i) => `peer-${i}`);
     // The bound is only observable when the peer set exceeds the cap.
