@@ -12,6 +12,8 @@ export default defineConfig({
     include: runsDaemonHttpBehavior
       ? ['test/daemon-http-behavior-extra.test.ts']
       : [
+          'test/semantic-runtime-program-page.test.ts',
+          'test/semantic-runtime-graph-configuration-limits.test.ts',
           'test/async-share-bound-recovery.test.ts',
           'test/async-share-completion-lock.test.ts',
           'test/write-preflight-diagnostics.test.ts',

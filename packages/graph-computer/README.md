@@ -517,3 +517,28 @@ See [the runnable local example](../../examples/n8n-capability/README.md) for re
 n8n execution, a real DKG node with a mock local chain boundary, readback checks
 and the companion nOS canvas. This optional tool currently supports bound
 TypeScript Programs only.
+
+### Paged approval discovery
+
+For large catalogs use `programs.listApprovalsPage({ graphId, limit?, cursor?, search?, excludeProgramPrefixes? })`.
+The result is `{ items: Approval[], nextCursor: string | null }`. The default page has at most 50 entries;
+`limit` accepts 1 through 256. Pass `nextCursor` with the same graph, caller, search and prefix exclusions
+for the next page. Stop when it is `null`, including when a consumer filters out all visible entries on a page.
+`search` is a case-insensitive substring of the operation IRI or Program IRI. Prefix exclusions match the Program IRI.
+Only enabled approvals are offered. Exact `getApproval` and the legacy `listApprovals` retain their existing behavior,
+including inspection of revoked approvals.
+
+The HTTP equivalent is `GET /api/programs/bindings?contextGraphId=...&page=true&limit=50` with optional
+`cursor`, `search`, and repeated `excludeProgramPrefix` parameters. Pages require the same graph-management
+authority as exact inspection. Cursors scope traversal; they do not confer permission.
+
+Ordering is ascending operation IRI with live keyset semantics, not a snapshot: insertions before a cursor
+appear on a fresh traversal, and revoked approvals disappear. Recheck the exact approval before execution.
+Durable API approvals have no count quota. This does not change trusted-file binding limits, route limits,
+source/transport bounds, or the limits and authority of an individual execution.
+
+The CLI capacity regression seeds 131,072 approvals into real SQLite, reopens the store, traverses all pages
+without duplicates, verifies graph isolation, and persists a 131,073rd approval. This proves durable storage,
+restart and catalog traversal at that size. It does not measure 131,072 source uploads or sequential HTTP
+approvals, concurrent writers, or network throughput. Writes still validate the full effective configuration;
+large-catalog write latency and startup memory should be measured for the deployment workload.
