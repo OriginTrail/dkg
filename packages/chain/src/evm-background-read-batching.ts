@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { captureRpcActivityObserver, notifyRpcActivity } from './rpc-activity-observer.js';
 /**
  * Background contract views through Multicall3.
  *
@@ -247,6 +248,7 @@ export class BackgroundContractReadBatching {
       // The direct read reports a bad method or argument as it always has.
       return undefined;
     }
+    const observer = captureRpcActivityObserver();
     const contractInterface = view.contract.interface;
     const method = fragment;
     return this.#batcher.read<T>({
@@ -261,7 +263,7 @@ export class BackgroundContractReadBatching {
       direct: bindActiveRpcRequestScope(read.direct),
       signals: [request.signal, read.opts?.signal],
       onBatched: () => {
-        if (!request.signal?.aborted) request.onProgress?.();
+        notifyRpcActivity(observer, request.signal);
       },
     });
   }
