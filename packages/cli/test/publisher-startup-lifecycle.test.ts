@@ -15,6 +15,7 @@ import { createPublisherRuntime, startPublisherRuntimeIfEnabled, type PublisherR
 import { addPublisherWallet, loadPublisherWallets } from '../src/publisher-wallets.js';
 import { acquirePublisherWalletResources } from '../src/publisher-wallet-resources.js';
 import { PublisherStartupAdmission } from '../src/publisher-startup-admission.js';
+import * as liveControl from '../src/publisher-live-control.js';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -29,6 +30,7 @@ describe('publisher startup ownership and cancellation', () => {
   const releasePending: (() => void)[] = [];
   const chains = new Set<EVMChainAdapter>();
   const destroyChain = EVMChainAdapter.prototype.destroy;
+  const stopRunner = AsyncLiftRunner.prototype.stop;
 
   afterEach(async () => {
     // Release every barrier even after a failed assertion; never strand a real
@@ -250,6 +252,64 @@ describe('publisher startup ownership and cancellation', () => {
     await expect(runtime.stop()).rejects.toBeInstanceOf(AggregateError);
     expect(f.stop).toHaveBeenCalledTimes(1);
     expect(f.destroy.mock.contexts).toEqual(f.identity.mock.contexts);
+    await expectBorrowedStoreOpen(f);
+  });
+
+  it.each([
+    [false, 'control'], [false, 'runner'], [false, 'both'],
+    [true, 'control'], [true, 'runner'], [true, 'both'],
+  ] as const)('finishes cleanup with owned store %s after %s failure', async (owned, failedStep) => {
+    const f = await fixture(2);
+    const closeOwnedStore = vi.spyOn(OxigraphStore.prototype, 'close');
+    const controlFailure = new Error('control cleanup failed');
+    const runnerFailure = new Error('runner cleanup failed');
+    const createControl = liveControl.createPublisherLiveControl;
+    const control = vi.fn(async () => {});
+    vi.spyOn(liveControl, 'createPublisherLiveControl').mockImplementationOnce(async (...args) => {
+      const real = await createControl(...args);
+      control.mockImplementation(async () => {
+        await real.close();
+        if (failedStep !== 'runner') throw controlFailure;
+      });
+      // Production controls are frozen. Wrap their construction boundary to
+      // inject failure without mutating the live control object.
+      return { ...real, close: control };
+    });
+
+    const runtime = owned
+      ? await createPublisherRuntime({
+        dataDir: dataDir!,
+        config: {
+          name: 'standalone-publisher-cleanup-test', apiPort: 0, listenPort: 0, nodeRole: 'edge',
+          store: { backend: 'oxigraph' }, largeLiteralStorage: { enabled: false },
+          chain: {
+            type: 'evm', rpcUrl: 'http://127.0.0.1:1',
+            hubAddress: '0x1111111111111111111111111111111111111111', chainId: 'evm:31337',
+          },
+        },
+      })
+      : (await f.begin())!;
+    if (owned) startups.push(Promise.resolve(runtime));
+    const expected = [
+      ...failedStep !== 'runner' ? [controlFailure] : [],
+      ...failedStep !== 'control' ? [runnerFailure] : [],
+    ];
+    // Retire the real runner before injecting its error, so failed assertions
+    // cannot leave background publishing work behind.
+    f.stop.mockImplementationOnce(async function (this: AsyncLiftRunner) {
+      await stopRunner.call(this);
+      if (failedStep !== 'control') throw runnerFailure;
+    });
+    const stopping = runtime.stop();
+    expect(runtime.stop()).toBe(stopping);
+    await expect(stopping).rejects.toMatchObject({ message: 'Publisher runtime cleanup failed', errors: expected });
+    await expect(runtime.stop()).rejects.toMatchObject({ errors: expected });
+    expect(control).toHaveBeenCalledTimes(1);
+    expect(f.stop).toHaveBeenCalledTimes(1);
+    expect(f.destroy).toHaveBeenCalledTimes(2);
+    expect(f.destroy.mock.contexts).toEqual(f.identity.mock.contexts);
+    expect(closeOwnedStore).toHaveBeenCalledTimes(owned ? 1 : 0);
+    if (owned) expect(closeOwnedStore.mock.contexts[0]).not.toBe(f.store);
     await expectBorrowedStoreOpen(f);
   });
 
