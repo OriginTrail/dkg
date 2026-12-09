@@ -32,7 +32,7 @@
  */
 
 import {
-  MemoryLayer, contextGraphRootSelection, memoryViewPartitions, sharedViewGraphSelection, MEMORY_VIEW_DISCOVERY_EXCLUDED_TEXT,
+  MemoryLayer, memoryViewPartitions, sharedViewGraphSelection, MEMORY_VIEW_DISCOVERY_EXCLUDED_TEXT,
   READ_GRAPH_SEGMENT,
   compareCodePoint,
   contextGraphDataUri,
@@ -168,7 +168,9 @@ export function readGraphMembership(
   }
 
   const exclusions: GraphNameTest[] = EXCLUDED_SEGMENTS.map((segment) => ({ kind: 'segment', segment }));
-  exclusions.push(...contextGraphRootSelection(registeredChildContextGraphRoots(registry, root)));
+  for (const child of registeredChildContextGraphRoots(registry, root)) {
+    exclusions.push(equals(child), { kind: 'prefix', prefix: `${child}/` });
+  }
   return all(any(...routes), not(any(...exclusions)));
 }
 

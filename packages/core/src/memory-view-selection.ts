@@ -43,15 +43,6 @@ export function memoryViewDiscoveredGraph(graph: string, prefix: string, oneSegm
   return !oneSegment || (rest.length > 0 && !rest.includes('/'));
 }
 
-/** Exact root plus descendants, shared by query fences and rendered membership tests. */
-export function contextGraphRootSelection(roots: Iterable<string>): (
-  { readonly kind: 'equals'; readonly iri: string } | { readonly kind: 'prefix'; readonly prefix: string }
-)[] {
-  return [...roots].flatMap(root => [
-    { kind: 'equals' as const, iri: root }, { kind: 'prefix' as const, prefix: `${root}/` },
-  ]);
-}
-
 /** A parent's authorization never grants any graph under a registered child's root. */
 export function graphBelongsToContextGraphRoots(graph: string, roots: Iterable<string>): boolean {
   for (const root of roots) {
