@@ -7023,7 +7023,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         },
       );
     }
-    const accessDeniedPeers = sharedRounds.deniedPeerIds;
+    const accessDeniedPeers = new Set<string>();
     let cleanDurableDataSynced = 0;
     let cleanDurablePrivateOnlyCompletions = 0;
     /** Assets of clean durable rounds that found the whole generation already stored and current. */

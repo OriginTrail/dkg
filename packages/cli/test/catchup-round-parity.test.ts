@@ -31,6 +31,32 @@ function round(resolved: number, extra: Partial<SharedMemorySyncResult>): Shared
 }
 
 describe('inline and worker SWM round aggregation (#2105)', () => {
+  it('keeps durable-only denials in job totals without creating SWM evidence', async () => {
+    const durable = { ...durableCatchupResult(), complete: false, deniedPhases: 1, verifiedPrivateOnlyResponses: 0 };
+    agent = await DKGAgent.create({ name: 'DurableOnlyParity', listenHost: '127.0.0.1', chainAdapter: new MockChainAdapter() });
+    vi.spyOn(agent, 'waitForSyncProtocol').mockResolvedValue(true);
+    vi.spyOn(agent, 'refreshMetaSyncedFlags').mockResolvedValue(undefined);
+    vi.spyOn(agent, 'syncFromPeerDetailed').mockResolvedValue(durable);
+    const shared = vi.spyOn(agent, 'syncSharedMemoryFromPeerDetailed');
+    const inline = await agent.runCatchupOverPeers(CG, false, [{ toString: () => PEER }]);
+    const worker = await runWorkerCatchup({ contextGraphId: CG, includeSharedMemory: false }, async (method) => {
+      switch (method) {
+        case 'prepareCatchup': return { isPrivateContextGraph: false, peerIds: [PEER], connectedPeers: 1 };
+        case 'waitForSyncProtocol': return true;
+        case 'syncDurable': return durable;
+        case 'syncSharedMemory': throw new Error('SWM must not run');
+        default: return null;
+      }
+    });
+    expect(shared).not.toHaveBeenCalled();
+    for (const result of [inline, worker]) {
+      expect(result.deniedPeers).toBe(1);
+      expect(result.diagnostics!.sharedMemory).toMatchObject({ deniedPhases: 0, insertedDataTriples: 0, continuationPasses: 0 });
+    }
+    expect(worker.cleanPlaneCompletions!.sharedMemory.verifiedDataPeers).toBe(0);
+    expect(inline.cleanSharedMemoryPeerIds).toEqual([]);
+  });
+
   it.each(['denied', 'data', 'held'] as const)('agrees across the first pass and a %s continuation', async (ending) => {
     vi.stubEnv('DKG_SWM_CATCHUP_MAX_PASSES', '2');
     vi.stubEnv('DKG_SWM_CATCHUP_PASS_BUDGET_MS', '60000');

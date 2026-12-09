@@ -189,7 +189,7 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
   // pass would otherwise be counted once per pass. The agent driver already
   // models this as a set (`accessDeniedPeers`), so a scalar here additionally
   // made the two drivers disagree on the semantics of a field they both return.
-  const deniedPeers = sharedRounds.deniedPeerIds;
+  const deniedPeers = new Set<string>();
   let noProtocolPeers = 0;
   const durableRequests = new CatchupDurableRequests();
 
@@ -200,7 +200,7 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
       emptyPeers: 0,
       authorityEmptyPeers: 0,
     },
-    sharedMemory: { verifiedDataPeers: 0, emptyPeers: 0, authorityEmptyPeers: 0 },
+    sharedMemory: sharedRounds.completion,
   };
 
   const diagnostics: NonNullable<CatchupJobResult['diagnostics']> = {
@@ -544,8 +544,10 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
           },
         }
         : shared;
-      sharedRounds.fold(peerId, sharedForDiagnostics, {
+      const sharedEvidence = sharedRounds.fold(peerId, sharedForDiagnostics, {
         completedWithoutFailure: sharedCompletedWithoutFailure,
+        fromAuthority: sharedFromAuthority,
+        selectedScopeProven: sharedResult?.selectedScopeProven,
       });
       // The DIAGNOSTIC above counts every deferral, including continuation
       // ones — that is the honest observability number. The JOB-LEVEL scalar
@@ -573,17 +575,6 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
       }
       peerDenied = peerDenied || shared.deniedPhases > 0;
 
-      // Shared memory carries no verified-private-only signal, so the shared
-      // evidence only ever has data/empty set — the same reducer still applies.
-      const sharedEvidence = catchupPeerPlaneEvidence(shared, {
-        completedWithoutFailure: sharedCompletedWithoutFailure,
-        fromAuthority: sharedFromAuthority,
-        plane: 'shared-memory',
-      });
-      if (sharedResult?.selectedScopeProven) {
-        sharedEvidence.selectedScopeCompletePeers = 1;
-      }
-      addCatchupPlaneEvidence(cleanPlaneCompletions.sharedMemory, sharedEvidence);
       if (sharedFromAuthority) {
         addCatchupPlaneEvidence(authorityEvidence.sharedMemory, sharedEvidence);
         if (sharedCompletedWithoutFailure) {
@@ -730,7 +721,7 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
       units: [{
         key: request.contextGraphId,
         tracker: passTracker,
-        planeProven: () => sharedRounds.planeProvenByData,
+        planeProven: () => catchupPlaneProvenByData(cleanPlaneCompletions.sharedMemory),
       }],
       config: passConfig,
       nowMs: catchupPassNowMs,
