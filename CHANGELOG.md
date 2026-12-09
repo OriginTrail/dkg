@@ -40,6 +40,17 @@ All notable changes to the DKG V10 node are documented here. The format is based
   load had passed. The node's read deadline (30 seconds by default,
   `DKG_BLAZEGRAPH_OPERATION_TIMEOUT_MS`) is unchanged.
 
+### Security
+
+- The Node.js release that `dkg start`, daemon start, auto-update slot
+  activation and the `node-security` check of `dkg doctor` expect is now the
+  [2026-12-09 Node.js security release](https://nodejs.org/en/blog/vulnerability/december-2026-security-releases):
+  22.24.0, 24.24.0 or 26.15.0 (was 22.23.5, 24.22.3 or 26.13.1). Older
+  releases log a `WARNING` and the node still starts. Upgrade Node.js on every
+  host that runs a node and restart the node. The README, the quickstart and
+  [Updates and rollback](docs/use-dkg/updates-and-rollback.md#nodejs-security-releases)
+  name the new releases.
+
 ## [10.1.3] - 2026-11-27
 
 10.1.3 fixes problems found since 10.1.2. Publications confirmed on chain
