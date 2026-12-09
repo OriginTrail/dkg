@@ -1,5 +1,5 @@
-import { describe, expect, it, vi } from 'vitest';
-import { Contract, type JsonRpcProvider } from 'ethers';
+import { scriptChainBoundary } from './helpers/wallet-rpc-init-boundary.js';
+import { describe, expect, it } from 'vitest';
 import { EVMChainAdapter } from '@origintrail-official/dkg-chain';
 import { constructConfiguredChainAdapter } from '../../agent/src/configured-chain-adapter.js';
 import type { DKGAgentConfig } from '@origintrail-official/dkg-agent';
@@ -13,27 +13,6 @@ const NFT = '0x0000000000000000000000000000000000000002';
 const TOKEN = '0x0000000000000000000000000000000000000003';
 const RPC = 'https://node-private.example/private-node-key';
 
-/** Script external Hub/provider work while keeping adapter initialization and public methods real. */
-interface InitBoundary {
-  resolveContract(name: string): Promise<Contract>;
-  resolveAssetStorage(name: string): Promise<Contract>;
-  resolveAndAssignRandomSamplingPair(): Promise<void>;
-  startChainIndexRuntime(): void;
-  startHubRotationListener(): Promise<void>;
-  readonly providers: JsonRpcProvider[];
-}
-
-function scriptChainBoundary(adapter: EVMChainAdapter) {
-  const boundary = adapter as unknown as InitBoundary;
-  const resolve = vi.spyOn(boundary, 'resolveContract').mockImplementation(async name =>
-    new Contract(name === 'DKGPublishingConvictionNFT' ? NFT : ADDRESS, []));
-  vi.spyOn(boundary, 'resolveAssetStorage').mockResolvedValue(new Contract(ADDRESS, []));
-  vi.spyOn(boundary, 'resolveAndAssignRandomSamplingPair').mockResolvedValue(undefined);
-  vi.spyOn(boundary, 'startChainIndexRuntime').mockImplementation(() => {});
-  vi.spyOn(boundary, 'startHubRotationListener').mockResolvedValue(undefined);
-  const send = vi.spyOn(boundary.providers[0]!, 'send').mockResolvedValue('0x64');
-  return { resolve, send };
-}
 
 function deferred() {
   let release!: () => void;
@@ -64,7 +43,7 @@ describe('wallet RPC configuration across daemon and agent adapter construction'
       const { chain } = constructConfiguredChainAdapter(config);
       expect(chain).toBeInstanceOf(EVMChainAdapter);
       if (!(chain instanceof EVMChainAdapter)) throw new Error('Expected the configured EVM adapter');
-      const { send } = scriptChainBoundary(chain);
+      const { send } = scriptChainBoundary(chain, ADDRESS, NFT);
       try {
         const contracts = await chain.getPublishingConvictionContracts();
         expect(contracts).toEqual({ nft: NFT, token: TOKEN, chainId: 'evm:100', rpcUrls: expected, walletRpcUrls: expected });
@@ -80,7 +59,7 @@ describe('wallet RPC configuration across daemon and agent adapter construction'
       rpcUrl: RPC, privateKey: KEY, hubAddress: ADDRESS, tokenAddress: TOKEN,
       chainId: 'evm:100', walletRpcUrls: ['https://wallet.example'], allowNoAdminSigner: true,
     });
-    const { resolve, send } = scriptChainBoundary(adapter);
+    const { resolve, send } = scriptChainBoundary(adapter, ADDRESS, NFT);
     const entered = deferred();
     const held = deferred();
     const failure = new Error('Hub initialization unavailable');
