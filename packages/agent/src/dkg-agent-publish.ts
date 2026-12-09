@@ -1152,7 +1152,6 @@ export class PublishMethods extends DKGAgentBase {
     ctx: OperationContext,
     resolvedSigner?: WorkspaceGossipSigner | null,
     shareOperationId?: string,
-    shareScope?: WorkspaceShareScope,
   ): Promise<void>;
 
   /**
@@ -1190,18 +1189,15 @@ export class PublishMethods extends DKGAgentBase {
      * from quorum tracking too.
      */
     shareOperationId?: string,
-    /**
-     * Where the share goes: the graph's root (`subGraphName: null`) or a
-     * named sub-graph. Decides only whether the graph's followers are sent
-     * to; a caller that leaves it out sends to them.
-     */
-    shareScope?: WorkspaceShareScope,
+    /** @deprecated Only legacy payloads without scope use this compatibility hint. */
+    legacyShareScope?: WorkspaceShareScope,
   ): Promise<void> {
     // A graph written here is in use: keep it pulled from its owner (#3251).
     this.recentSharedMemoryPulls?.noteActivity(contextGraphId);
     // On the owner's node, the Cores learn which node is the owner's (`swm/owner-tie-offer.ts`).
     this.offerOwnerTieV1(contextGraphId);
     const payload = normalizeWorkspaceGossipPublishInput(payloadOrMessage);
+    const shareScope = payload.scope.kind === 'known' ? payload.scope : legacyShareScope;
     const message = payload.message;
     // OT-RFC-38 / LU-6 Phase B — derive the wire-form id ONCE at the
     // publish-side boundary and use it consistently across the topic,
@@ -2008,7 +2004,6 @@ export class PublishMethods extends DKGAgentBase {
         ctx,
         gossipSigner,
         promoted.shareOperationId,
-        { subGraphName: opts?.subGraphName ?? null },
       );
     }
     try {
@@ -2774,7 +2769,6 @@ export class PublishMethods extends DKGAgentBase {
         ctx,
         gossipSigner,
         shareOperationId,
-        { subGraphName: opts?.subGraphName ?? null },
       );
     }
     return { shareOperationId };
@@ -2940,7 +2934,6 @@ export class PublishMethods extends DKGAgentBase {
         ctx,
         gossipSigner,
         shareOperationId,
-        { subGraphName: opts?.subGraphName ?? null },
       );
     }
     return { shareOperationId };
