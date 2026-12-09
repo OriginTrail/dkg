@@ -1238,16 +1238,12 @@ export class DKGAgentBase {
   protected vmReconcileTimer: ReturnType<typeof setInterval> | null = null;
   /** One host-owned runtime for foreground dispatch and retained sweep admission. */
   protected vmReconcileScheduling?: VmReconcileSchedulingRuntime<ContextGraphReconcileResult>;
-  /** Closed dispatcher retained until every physically active worker settles. */
-  protected vmReconcileRetirement: Promise<void> | null = null;
   /** Node-owned cancellation, generation fencing and physical retirement. */
   protected readonly workLifetime = new AgentWorkLifetime();
   /** Admitted authenticated graph-scoped stores must physically drain before backing-store teardown. */
   protected graphScopedStoreClosed = false;
   /** True only after startup has installed every dependency the VM worker uses. */
   protected vmReconcileRuntimeReady = false;
-  /** A timed-out physical retirement quarantines this instance until stop is retried. */
-  protected vmReconcileShutdownBlocked = false;
   /** Deterministically staggered cold-start prime, separate from the interval. */
   protected vmReconcileStartupTimer: ReturnType<typeof setTimeout> | null = null;
   /** Phase B — in-memory reconcile cursor per local CG id (watermark + `ahead`). */
@@ -1370,7 +1366,6 @@ export class DKGAgentBase {
   protected readonly vmReconcileCuratorPageCursorByCg = new Map<string, string>();
   /** Bounded per-principal persistence lanes keep compensation ordered without heap backlog. */
   protected readonly contextGraphMembershipPersistence = new ContextGraphMembershipPersistScheduler();
-  protected contextGraphMembershipPersistenceShutdownBlocked = false;
   static readonly CONTEXT_GRAPH_MEMBERSHIP_PERSIST_SHUTDOWN_TIMEOUT_MS = 5_000;
   /**
    * Per-context-graph subscription store writes. Membership and subscription
@@ -1379,7 +1374,6 @@ export class DKGAgentBase {
    * the two to make progress independently.
    */
   protected readonly contextGraphSubscriptionPersistence = new ContextGraphSubscriptionPersistScheduler();
-  protected contextGraphSubscriptionPersistenceShutdownBlocked = false;
   static readonly CONTEXT_GRAPH_SUBSCRIPTION_PERSIST_SHUTDOWN_TIMEOUT_MS = 5_000;
   /** Late exact responses must not mutate rotation state after shutdown begins. */
   protected vmReconcileRotationClosed = false;
