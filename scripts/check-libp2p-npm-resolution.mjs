@@ -3,23 +3,18 @@
 // lifecycle scripts, native builds or workspace symlinks participate.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { discoverPublishablePackages } from './lib/release-policy.mjs';
 import { INSTALL_ROOT_PACKAGE, LIBP2P_FAMILY, lockfileFamily } from './lib/libp2p-pins.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const scratch = mkdtempSync(join(tmpdir(), 'dkg-libp2p-npm-'));
 try {
-  const manifests = new Map();
-  for (const directory of readdirSync(join(root, 'packages'), { withFileTypes: true })) {
-    if (!directory.isDirectory()) continue;
-    let manifest;
-    try { manifest = JSON.parse(readFileSync(join(root, 'packages', directory.name, 'package.json'), 'utf8')); }
-    catch (error) { if (error.code === 'ENOENT') continue; throw error; }
-    if (!manifest.private) manifests.set(manifest.name, manifest);
-  }
+  const manifests = new Map(discoverPublishablePackages(root).map(({ name, packageJsonPath }) =>
+    [name, JSON.parse(readFileSync(packageJsonPath, 'utf8'))]));
   const tarballs = new Map([...manifests.keys()].map((name, index) => [name, join(scratch, `${index}.tgz`)]));
   for (const [name, source] of manifests) {
     const manifest = { ...source };
