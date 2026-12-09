@@ -12,6 +12,7 @@ import { isHubBindingNotFoundError, type MarketplaceChainAdapter } from '@origin
 import {
   NO_FX,
   chainNameOf,
+  pendingSettingsOf,
   resolveFx,
   resolveMarketplaceConfig,
   statusView,
@@ -22,6 +23,7 @@ import { resolveChainConfig, type DkgConfig, type NetworkConfig } from '../../co
 import { readLocalAgentSubscriptionAdmission } from '../context-graph-subscription-admission.js';
 import { jsonResponse, respondIfChainRpcTransportError, sanitizeRpcMessage } from '../http-utils.js';
 import { networkMarketplaceContextGraphId } from '../marketplace-network-default.js';
+import { marketplaceRestartNeeded, runningMarketplaceBlock } from '../marketplace-saved-config.js';
 import type { RequestContext } from './context.js';
 
 /** What the status is read from: the chain, the node's config and network, and what runs of the marketplace. */
@@ -103,19 +105,41 @@ export async function marketplaceStatus(sources: MarketplaceStatusSources): Prom
   return { ...status, graph };
 }
 
+/**
+ * The status of the running node, which reads the config's `marketplace` block as it started; with the settings
+ * saved since, that it applies once it restarts, and `restartNeeded`, when the saved block differs.
+ */
+export async function marketplaceStatusAnswer(ctx: RequestContext): Promise<MarketplaceStatus> {
+  const { agent } = ctx;
+  const running = runningMarketplaceBlock(ctx.config);
+  const status = await marketplaceStatus({
+    chain: agent.marketplaceChain(),
+    config: { ...ctx.config, marketplace: running as DkgConfig['marketplace'] },
+    network: ctx.network,
+    buyerWallet: ctx.marketplace?.buyerWallet,
+    selling: ctx.marketplaceSeller !== undefined,
+    wallets: ctx.opWallets.wallets.map((w) => w.address),
+    admitted: (id) => admitsWithin(readLocalAgentSubscriptionAdmission(agent, id), ADMISSION_WAIT_MS),
+  });
+  return withSavedSettings(ctx.config, status);
+}
+
+/**
+ * `status`, the running node's, with the settings saved that it applies once it restarts, and `restartNeeded`, as the
+ * config holds them now: a status read before a save is answered with the save beside it once it is done.
+ */
+export function withSavedSettings(config: Pick<DkgConfig, 'marketplace'>, status: MarketplaceStatus): MarketplaceStatus {
+  const answer: MarketplaceStatus = { ...status };
+  delete answer.restartNeeded;
+  delete answer.pendingSettings;
+  const pending = pendingSettingsOf(runningMarketplaceBlock(config), config.marketplace);
+  return { ...answer, ...(marketplaceRestartNeeded(config) ? { restartNeeded: true } : {}), ...(pending ? { pendingSettings: pending } : {}) };
+}
+
 export async function handleMarketplaceStatus(ctx: RequestContext): Promise<void> {
-  const { res, agent } = ctx;
+  const { res } = ctx;
   try {
-    const status = await marketplaceStatus({
-      chain: agent.marketplaceChain(),
-      config: ctx.config,
-      network: ctx.network,
-      buyerWallet: ctx.marketplace?.buyerWallet,
-      selling: ctx.marketplaceSeller !== undefined,
-      wallets: ctx.opWallets.wallets.map((w) => w.address),
-      admitted: (id) => admitsWithin(readLocalAgentSubscriptionAdmission(agent, id), ADMISSION_WAIT_MS),
-    });
-    return jsonResponse(res, 200, status);
+    return jsonResponse(res, 200, await marketplaceStatusAnswer(ctx));
   } catch (err) {
     if ((err as { code?: unknown }).code === 'MarketplaceOff' || isHubBindingNotFoundError(err)) {
       const error = isHubBindingNotFoundError(err) ? 'The chain has no marketplace contracts' : (err as Error).message;

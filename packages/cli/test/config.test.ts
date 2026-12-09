@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { existsSync } from 'node:fs';
-import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { chmod, chown, mkdir, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { randomBytes } from 'node:crypto';
@@ -46,6 +46,7 @@ import {
   resolveStorageAckTiming,
 } from '../src/config.js';
 import { rfc64PublicCatalogPolicy as policy } from './helpers/rfc64-public-catalog.js';
+import { anotherGroup } from './_helpers/file-groups.js';
 
 describe('raw authority index placement', () => {
   it.each([undefined, null, false, 3, 'core', []])('preserves non-mapping core behavior for %j', (core) => {
@@ -725,6 +726,67 @@ describe('dkgDir', () => {
     } finally {
       await rm(tempHome, { recursive: true, force: true });
     }
+  });
+});
+
+describe('saveConfig file access', () => {
+  const origHome = process.env.DKG_HOME;
+  let tempDir = '';
+
+  beforeEach(async () => {
+    tempDir = join(tmpdir(), `dkg-config-access-${randomBytes(4).toString('hex')}`);
+    await mkdir(tempDir, { recursive: true });
+    process.env.DKG_HOME = tempDir;
+  });
+
+  afterEach(async () => {
+    if (origHome === undefined) delete process.env.DKG_HOME;
+    else process.env.DKG_HOME = origHome;
+    if (tempDir) await rm(tempDir, { recursive: true, force: true });
+  });
+
+  it("makes config.json on a node set up from config.yaml with config.yaml's owner, group and permissions", async () => {
+    const files = new DkgHomeFiles();
+    const group = await anotherGroup(tempDir);
+    // Readable by its owner alone, or by its group too. The permissions are given once the file has its owner and
+    // group, so the process's umask takes none of them away.
+    for (const mode of [0o600, 0o640]) {
+      await rm(files.configPath, { force: true });
+      await writeFile(files.configYamlPath, 'nodeRole: core\n');
+      await chmod(files.configYamlPath, mode);
+      const { uid } = await stat(files.configYamlPath);
+      await chown(files.configYamlPath, uid, group);
+      await files.saveConfig({ ...await files.loadConfig(), name: `from-yaml-${mode.toString(8)}` });
+      const made = await stat(files.configPath);
+      expect({ uid: made.uid, gid: made.gid, mode: made.mode & 0o777 }).toEqual({ uid, gid: group, mode });
+      expect((await files.loadConfig()).name).toBe(`from-yaml-${mode.toString(8)}`);
+    }
+  });
+
+  it('lets its owner write a config.json made beside a read-only config.yaml, so the saves after it can', async () => {
+    const files = new DkgHomeFiles();
+    for (const [mode, made] of [[0o400, 0o600], [0o440, 0o640]] as const) {
+      await rm(files.configPath, { force: true });
+      await rm(files.configYamlPath, { force: true });
+      await writeFile(files.configYamlPath, 'nodeRole: core\n');
+      await chmod(files.configYamlPath, mode);
+      await files.saveConfig({ ...await files.loadConfig(), name: 'first' });
+      expect((await stat(files.configPath)).mode & 0o777).toBe(made);
+      // The next save writes config.json in place.
+      await files.saveConfig({ ...await files.loadConfig(), name: 'second' });
+      expect((await files.loadConfig()).name).toBe('second');
+    }
+  });
+
+  it('writes a config.json that is there in place, with the permissions it has', async () => {
+    const files = new DkgHomeFiles();
+    await writeFile(files.configYamlPath, 'nodeRole: core\n');
+    await chmod(files.configYamlPath, 0o600);
+    await writeFile(files.configPath, '{}\n');
+    await chmod(files.configPath, 0o644);
+    await files.saveConfig({ ...await files.loadConfig(), name: 'kept' });
+    expect((await stat(files.configPath)).mode & 0o777).toBe(0o644);
+    expect((await files.loadConfig()).name).toBe('kept');
   });
 });
 
