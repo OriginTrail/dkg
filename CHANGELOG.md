@@ -4,6 +4,16 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ## [Unreleased]
 
+### Changed
+
+- `GET /api/diagnostics/rpc-usage` reports `consumerVocabularyVersion` 5:
+  its consumer labels add the contract reads behind
+  `GET /api/marketplace/seller/earnings` (an epoch's operator fee, and the
+  split a claim made of the node's reward) and the `EpochStorageV8` Hub
+  lookup (#4077). A tool that pins those labels should accept version 5.
+
+### Fixed
+
 - A catch-up job for a public context graph now asks the connected peers
   for the graph's declaration once more after its sync when its first
   request found none, for instance because the peer that holds it was
@@ -20,6 +30,13 @@ All notable changes to the DKG V10 node are documented here. The format is based
   another update may still be writing it. A node that is already stuck this
   way still needs the empty file removed by hand once, since it cannot take
   this update on its own.
+- A node on Blazegraph now limits each read on the store to the node's own
+  read deadline plus 5 seconds, instead of four times that deadline (120
+  seconds by default). Before, when the store slowed down, reads the node had
+  already given up on kept running for about 90 more seconds next to the
+  retries that replaced them, which could keep the store saturated after the
+  load had passed. The node's read deadline (30 seconds by default,
+  `DKG_BLAZEGRAPH_OPERATION_TIMEOUT_MS`) is unchanged.
 
 ## [10.1.4] - 2026-12-09
 

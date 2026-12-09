@@ -58,7 +58,7 @@ export class AsyncLiftRunner {
   /** Wallet wake latch: work/release pokes during processNext skip the next idle sleep. */
   private readonly walletWakePending = new Set<string>();
   /** At most one parked idle sleeper per wallet, resolvable by work/release pokes or stop(). */
-  private readonly walletSleepers = new Map<string, () => void>();
+  private readonly walletSleepers = new Map<string, (error?: unknown) => void>();
   /**
    * #3591 — the order idle wallets are offered work in, least recently used first. A wallet moves
    * to the back when one of its attempts returns a job. Wakes and polls used to run in configured
@@ -67,6 +67,7 @@ export class AsyncLiftRunner {
   private readonly walletsByLastUse: string[];
   /** Polls tick on one shared cadence from this instant, so idle wallets poll in the order above. */
   private pollEpochMs = 0;
+  private walletPoll?: { timer?: ReturnType<typeof setTimeout> };
 
   constructor(private readonly config: AsyncLiftRunnerConfig) {
     this.walletsByLastUse = [...config.walletIds];
@@ -173,6 +174,7 @@ export class AsyncLiftRunner {
     // otherwise poke this corpse on every settle.
     this.unsubscribeScheduler?.();
     this.unsubscribeScheduler = undefined;
+    this.cancelWalletPoll();
     // Wake every parked wallet loop so shutdown does not wait out a poll interval.
     for (const wake of this.walletSleepers.values()) wake();
     this.walletSleepers.clear();
@@ -226,38 +228,15 @@ export class AsyncLiftRunner {
     // Latch consumed on entry: a poke that landed during processNext means claimable work may
     // already exist, so skip the sleep entirely.
     if (this.walletWakePending.delete(walletId)) return;
-    const delayMs = this.pollDelayMs(walletId);
-    let timer: ReturnType<typeof setTimeout> | undefined;
     let settled = false;
-    let wake!: () => void;
+    let wake!: (error?: unknown) => void;
     const done = new Promise<void>((resolve, reject) => {
-      const settle = (error?: unknown) => {
+      wake = (error?: unknown) => {
         if (settled) return;
         settled = true;
-        // A wake (or stop) must not abandon the losing poll delay: an uncancelled timer would
-        // accumulate per turnover and keep an otherwise-stopped process alive for the full
-        // interval.
-        if (timer !== undefined) {
-          clearTimeout(timer);
-          timer = undefined;
-        }
         if (error === undefined) resolve();
         else reject(error);
       };
-      wake = () => settle();
-      if (this.config.sleep) {
-        // Injected timing seam (tests): the custom sleep cannot be cancelled, only outraced —
-        // but its rejection must settle the wait exceptionally so walletLoop's error path
-        // (onError + backoff) still owns delay failures, exactly as the pre-wake awaited sleep
-        // did (r4 3875113214). A rejection that loses the race to a wake is observed here and
-        // deliberately dropped: the wait already ended.
-        this.config.sleep(delayMs).then(
-          () => settle(),
-          (error) => settle(error ?? new Error('injected sleep rejected')),
-        );
-      } else {
-        timer = setTimeout(() => settle(), delayMs);
-      }
     });
     this.walletSleepers.set(walletId, wake);
     // Re-check AFTER registering: a poke in the gap between the entry check and the
@@ -267,24 +246,48 @@ export class AsyncLiftRunner {
       wake();
       return;
     }
+    this.scheduleWalletPoll();
     try {
       await done;
     } finally {
       if (this.walletSleepers.get(walletId) === wake) {
         this.walletSleepers.delete(walletId);
       }
+      if (this.walletSleepers.size === 0) this.cancelWalletPoll();
     }
   }
 
-  /**
-   * Until the next shared poll tick, plus one millisecond per place in the least-recently-used
-   * order: idle wallets poll in the same window, least recently used first, so work that no poke
-   * announced (a due retry, a job admitted by another process) is offered fairly as well.
-   */
-  private pollDelayMs(walletId: string): number {
+  /** One timer offers parked wallets work in the current least-recently-used order. */
+  private scheduleWalletPoll(): void {
+    if (this.walletPoll || this.stopped || this.walletSleepers.size === 0) return;
     const interval = this.pollIntervalMs;
     const phase = interval > 0 ? Math.max(0, Date.now() - this.pollEpochMs) % interval : 0;
-    return interval - phase + Math.max(0, this.walletsByLastUse.indexOf(walletId));
+    const waiting: { timer?: ReturnType<typeof setTimeout> } = {};
+    this.walletPoll = waiting;
+    const finish = (error?: unknown) => {
+      // An injected sleep cannot be cancelled. Ignore it after a wake or stop retired it.
+      if (this.walletPoll !== waiting) return;
+      this.walletPoll = undefined;
+      for (const walletId of this.walletsByLastUse) {
+        const wake = this.walletSleepers.get(walletId);
+        if (!wake) continue; // Busy wallets are independent and need no poll latch.
+        this.walletSleepers.delete(walletId);
+        wake(error);
+      }
+    };
+    if (this.config.sleep) {
+      // Preserve injected timing failures: each parked loop reports and backs off normally.
+      Promise.resolve().then(() => this.config.sleep!(interval - phase)).then(
+        () => finish(), (error) => finish(error ?? new Error('injected sleep rejected')),
+      );
+    } else {
+      waiting.timer = setTimeout(() => finish(), interval - phase);
+    }
+  }
+
+  private cancelWalletPoll(): void {
+    if (this.walletPoll?.timer !== undefined) clearTimeout(this.walletPoll.timer);
+    this.walletPoll = undefined;
   }
 
   private markWalletUsed(walletId: string): void {

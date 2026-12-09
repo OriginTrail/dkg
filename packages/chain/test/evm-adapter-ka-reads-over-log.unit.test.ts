@@ -97,9 +97,8 @@ function seeded(
 /**
  * One adapter with the log attached and its `eth_call` port counted.
  *
- * `readContract`/`readContractWithOptions` are the two seams every one of
- * these three views reaches the chain through, so a count of zero on them is
- * the whole claim.
+ * `readContractView` is the declared-view boundary all three methods use for
+ * live fallback, so counting it distinguishes log answers from RPC reads.
  */
 function makeAdapter(options: {
   store?: MemoryChainEventLogStore;
@@ -121,21 +120,14 @@ function makeAdapter(options: {
   const internals = adapter as unknown as {
     init(): Promise<void>;
     requireContextGraphStorage(): unknown;
-    readContract(contract: unknown, label: string, ...args: unknown[]): Promise<unknown>;
-    readContractWithOptions(
-      contract: unknown, label: string, ...args: unknown[]
-    ): Promise<unknown>;
+    readContractView(view: { label: string }, ...args: unknown[]): Promise<unknown>;
     attachChainEventLog(binding: unknown): void;
   };
   internals.init = async () => undefined;
   internals.requireContextGraphStorage = () => ({
     getAddress: async () => options.currentContextGraphStorageAddress ?? CG_STORAGE,
   });
-  internals.readContract = async (_contract, label) => {
-    calls.push(label);
-    return live.get(label) ?? 0n;
-  };
-  internals.readContractWithOptions = async (_contract, label) => {
+  internals.readContractView = async ({ label }) => {
     calls.push(label);
     return live.get(label) ?? 0n;
   };

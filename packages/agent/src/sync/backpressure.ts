@@ -431,6 +431,7 @@ export type SyncBackpressureBusyReason = 'queue_full' | 'queue_timeout' | 'displ
 
 export class SyncBackpressureBusyError extends Error {
   readonly reason: SyncBackpressureBusyReason;
+  reported: 'summary' | 'logged' | 'not-reported' = 'not-reported';
 
   /** `state`: slots and queue when an admission was refused at once (`queue_full`), for its reporter. */
   constructor(message: string, reason: SyncBackpressureBusyReason = 'queue_full', readonly state?: string) {
@@ -841,7 +842,7 @@ export async function withGlobalSyncBackpressure<T>(
     signal?: AbortSignal;
     logInfo?: (ctx: OperationContext, message: string) => void;
     /** Reports a refusal at once in place of its `logInfo` line (`control-plane-refusals.ts`). */
-    reportRefusal?: (ctx: OperationContext, error: SyncBackpressureBusyError) => void;
+    reportRefusal?: (ctx: OperationContext, error: SyncBackpressureBusyError) => SyncBackpressureBusyError['reported'];
   },
   work: () => Promise<T>,
 ): Promise<T> {
@@ -861,8 +862,11 @@ export async function withGlobalSyncBackpressure<T>(
     admission = acquire(options.policy, options);
   } catch (error) {
     if (error instanceof SyncBackpressureBusyError) {
-      if (options.reportRefusal) options.reportRefusal(options.ctx, error);
-      else options.logInfo?.(options.ctx, error.message);
+      if (options.reportRefusal) error.reported = options.reportRefusal(options.ctx, error);
+      else if (options.logInfo) {
+        options.logInfo(options.ctx, error.message);
+        error.reported = 'logged';
+      }
     }
     throw error;
   }

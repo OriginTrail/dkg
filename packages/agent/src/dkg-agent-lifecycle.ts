@@ -520,6 +520,7 @@ import { DKGAgentBase } from './dkg-agent-base.js';
 import type { Rfc64SwmRecoveryTargetLeaseV1 } from
   './dkg-agent-rfc64-swm-recovery-runtime.js';
 import { VmReconcileShutdownTimeoutError } from './vm-reconcile-service.js';
+import type { PersistWriteOutcome } from './keyed-persist-scheduler.js';
 import { ContextGraphMembershipPersistShutdownTimeoutError } from './context-graph-membership-persist-scheduler.js';
 import { ContextGraphSubscriptionPersistShutdownTimeoutError } from './context-graph-subscription-persist-scheduler.js';
 import {
@@ -8010,7 +8011,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     // it. The returned promise rejects when the write (or admission) fails, so
     // an awaiting caller sees the failure. The lane keeps draining, so a failed
     // write does not stall the next one for this context graph.
-    const run = this.contextGraphSubscriptionPersistence.enqueue(contextGraphId, write);
+    const run = this.contextGraphSubscriptionPersistence.enqueue(contextGraphId, write).then(() => undefined);
     // Idle cleanup runs after the caller's own handlers and marks a failure as
     // handled for a caller that drops the promise, as the chain tail did.
     void run.catch(() => undefined).finally(() => {
@@ -8024,7 +8025,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     key: string,
     write: () => Promise<void>,
     options?: { strict?: boolean },
-  ): Promise<void> {
+  ): Promise<PersistWriteOutcome> {
     return this.contextGraphMembershipPersistence.enqueue(key, write, options);
   }
 
@@ -8598,7 +8599,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     if (options?.strict === true) return write.then(refreshAuthority);
     // Background callers stay log-and-continue; durability-sensitive callers
     // opt into the strict path above and receive the original rejection.
-    return write.then(() => {
+    return write.then((outcome) => {
+      // The replacing write owns reconciliation when this update is superseded.
+      if (outcome === 'superseded') return;
       this.scheduleRfc64CatalogResponsibilityReconciliationV1(
         normalizedRecord.contextGraphId,
       );
@@ -8672,7 +8675,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     void this.enqueueContextGraphMembershipPersistWrite(
       key,
       () => store.delete(contextGraphId, principalType, normalizedPrincipalId),
-    ).then(() => {
+      { strict: false },
+    ).then((outcome) => {
+      if (outcome === 'superseded') return;
       this.scheduleRfc64CatalogResponsibilityReconciliationV1(
         contextGraphId,
       );

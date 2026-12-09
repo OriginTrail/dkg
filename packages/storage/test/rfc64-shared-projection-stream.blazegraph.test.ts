@@ -40,7 +40,7 @@ describe('Blazegraph RFC-64 shared-projection stream', () => {
     expect(request?.headers).toMatchObject({
       Accept: 'text/x-nquads, application/n-quads',
       'Content-Type': 'application/sparql-query; charset=utf-8',
-      'X-BIGDATA-MAX-QUERY-MILLIS': '4000',
+      'X-BIGDATA-MAX-QUERY-MILLIS': '6000',
     });
   });
 

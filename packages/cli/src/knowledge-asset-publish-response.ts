@@ -1,5 +1,5 @@
 import type { ConfirmedCatalogObligationRecoveryV1, ConfirmedCatalogTransactionEvidenceV1 } from '@origintrail-official/dkg-agent';
-import type { KnowledgeAssetLifecycleError } from './api-client.js';
+import type { KnowledgeAssetLifecycleError } from './knowledge-asset-client-types.js';
 
 type JsonTransactionScalarV1<Value> = Value extends bigint ? string : Value;
 

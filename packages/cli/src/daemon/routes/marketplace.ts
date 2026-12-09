@@ -23,6 +23,7 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { ethers } from 'ethers';
+import { handleSellerEarnings } from './marketplace-earnings.js';
 import {
   MarketplaceRefusal,
   PlanError,
@@ -42,6 +43,7 @@ import {
   planView,
   refusalOf,
   removeBuyer,
+  savePlan,
   sellerStatusView,
   sellerView,
   serviceDetailView,
@@ -58,6 +60,8 @@ import {
   type Seller,
 } from '@origintrail-official/dkg-marketplace';
 import { isHubBindingNotFoundError, type BuyerLimits } from '@origintrail-official/dkg-chain';
+import { handleMarketplaceStatus } from './marketplace-status.js';
+import { planRouteAnswer } from './marketplace-plan.js';
 import { canAdministerNode } from '../../auth.js';
 import { statementsRouteAnswer } from './marketplace-statements.js';
 import { jsonResponse, readBody, respondIfChainRpcTransportError, sanitizeRpcMessage, SMALL_BODY_BYTES } from '../http-utils.js';
@@ -89,6 +93,7 @@ const REFUSAL_STATUS: Readonly<Record<string, number>> = {
   ZeroSessionKey: 400,
   ConsentMissing: 400,
   InvalidConsentSignature: 400,
+  IdempotencyKeyRequired: 400,
   NodeAdminRequired: 403,
   NotAccountOwner: 403,
   NotSubscriptionBuyer: 403,
@@ -103,6 +108,7 @@ const REFUSAL_STATUS: Readonly<Record<string, number>> = {
   QueryInferencePaused: 503,
   QueryInferenceNotActive: 503,
   MarketplaceOff: 503,
+  PlanNotSaved: 503,
   TopUpOutcomeUnknown: 503,
 };
 
@@ -211,7 +217,8 @@ async function answer(buyer: Buyer, method: string, route: string, ctx: RequestC
   }
   if (route === '/plan' && method === 'PUT') {
     const plan = parsePlan(await bodyOf(req));
-    await buyer.store.writePlan(plan);
+    // One plan decision: after a change or a tick under way, so a change saves no plan over this one.
+    await savePlan(buyer, plan);
     return planView(buyer, plan);
   }
   if (route === '/plan' && method === 'GET') {
@@ -219,6 +226,8 @@ async function answer(buyer: Buyer, method: string, route: string, ctx: RequestC
     if (!plan) throw new MarketplaceRefusal('PlanNotFound');
     return planView(buyer, plan);
   }
+  const planned = await planRouteAnswer(buyer, method, route, () => bodyOf(req));
+  if (planned !== undefined) return planned;
   // The catalog, from the offers in the Marketplace Context Graph, and the gateway's calls.
   if (method === 'GET' && route === '/catalog') return catalogView(gatewayOf(ctx));
   const service = /^\/services\/(0x[0-9a-fA-F]{64})$/.exec(route);
@@ -286,7 +295,11 @@ async function answer(buyer: Buyer, method: string, route: string, ctx: RequestC
 
 export async function handleMarketplaceRoutes(ctx: RequestContext): Promise<void> {
   const { req, res, path } = ctx;
+  // The seller's earnings show money: the node admin's alone, while selling runs (marketplace-earnings.ts).
+  if (req.method === 'GET' && path === `${PREFIX}/seller/earnings`) return handleSellerEarnings(ctx);
   if (path !== PREFIX && !path.startsWith(`${PREFIX}/`)) return;
+  // The status answers while buying and selling are off: every page's epoch clock reads it.
+  if (req.method === 'GET' && path === `${PREFIX}/status`) return handleMarketplaceStatus(ctx);
   // The gateway checks its own callers, before anything else.
   if (isMarketplaceGatewayRoute(req.method, path)) return handleMarketplaceGatewayRoutes(ctx);
   // The seller's reads check what each needs themselves: what selling needs and the wallets answer with both off.

@@ -8,12 +8,12 @@
  * whose request policy each physical request runs under.
  */
 
+import { BATCHABLE_CONTRACT_VIEWS } from '../src/evm-contract-view.js';
 import { Contract, ethers } from 'ethers';
 import type { JsonRpcProvider } from 'ethers';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
-  BATCHABLE_BACKGROUND_READ_LABELS,
   BackgroundContractReadBatching,
   MULTICALL3_ADDRESS,
   MULTICALL3_AGGREGATE_READ,
@@ -178,7 +178,7 @@ function view<T = unknown>(
     const result = contract.interface.decodeFunctionResult(method, returnData);
     return (result.length === 1 ? result[0] : result) as T;
   });
-  return { contract, label, method, args, ...(opts ? { opts } : {}), direct };
+  return { view: { contract, label, method, batchable: true }, args, ...(opts ? { opts } : {}), direct };
 }
 
 /** Let the bytecode check triggered by a first read settle. */
@@ -280,13 +280,15 @@ describe('the canonical Multicall3 bytecode check', () => {
 });
 
 describe('which reads leave in a batch', () => {
-  it('batches only the listed views', async () => {
+  it('uses an explicit capability, independent of diagnostic spelling', async () => {
     const h = await primed(harness());
 
-    expect(background(() => h.batching.tryRead(
-      view(kas, 'kas.getCatalogLeafCount', 'getLatestMerkleRoot', [1n]),
-    ))).toBeUndefined();
-    expect([...BATCHABLE_BACKGROUND_READ_LABELS].sort()).toEqual([
+    const read = view(kas, 'renamed.latestRoot', 'getLatestMerkleRoot', [1n]);
+    await expect(background(() => h.batching.tryRead(read))).resolves.toBe(ROOT);
+    expect(background(() => h.batching.tryRead({
+      ...read, view: { ...read.view, label: 'kas.getLatestMerkleRoot', batchable: false },
+    }))).toBeUndefined();
+    expect(Object.values(BATCHABLE_CONTRACT_VIEWS).map(view => view.label).sort()).toEqual([
       'cgStorage.getContextGraphKaAt',
       'cgStorage.getContextGraphKaCount',
       'cgStorage.kaToContextGraph',
@@ -346,7 +348,8 @@ describe('which reads leave in a batch', () => {
     ))).toBeUndefined();
     expect(background(() => h.batching.tryRead({
       ...view(kas, 'kas.getLatestMerkleRoot', 'getLatestMerkleRoot', [1n]),
-      contract: new Contract({ getAddress: async () => KAS }, loadAbi('DKGKnowledgeAssets')),
+      view: { ...view(kas, 'kas.getLatestMerkleRoot', 'getLatestMerkleRoot', [1n]).view,
+        contract: new Contract({ getAddress: async () => KAS }, loadAbi('DKGKnowledgeAssets')) },
     }))).toBeUndefined();
   });
 });

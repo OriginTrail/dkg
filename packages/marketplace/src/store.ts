@@ -2,7 +2,10 @@
 
 /**
  * What the buyer keeps on disk, under the node's data directory:
- *   - `plan.json`, the standing plan the user confirmed;
+ *   - `plan.json`, the standing plan the user confirmed, with the epoch it
+ *     starts with and the sellers pinned before it when it was saved from one,
+ *     and the epoch those pins were in force since when a plan saved for
+ *     later put them in force;
  *   - `session-keys.json`, one session key per subscription, sealed as the
  *     node seals its operational wallets' keys (core's node key store: the
  *     node's `wallets.key`, and `DKG_WALLETS_PASSPHRASE` when it is set);
@@ -25,7 +28,7 @@ import {
   type NodeKeystore,
 } from '@origintrail-official/dkg-core';
 import { writeDurably } from './journal.js';
-import { parsePlan, planToWire, type StandingPlan } from './plan.js';
+import { parseStoredPlan, planToWire, type StandingPlan } from './plan.js';
 
 /** A stored session key: its address in the clear, its key sealed, as a `wallets.json` entry is. */
 interface StoredSessionKey {
@@ -51,7 +54,7 @@ export class BuyerStore {
 
   async readPlan(): Promise<StandingPlan | null> {
     const raw = await readJson<unknown>(join(this.dir, 'plan.json'));
-    return raw === null ? null : parsePlan(raw);
+    return raw === null ? null : parseStoredPlan(raw);
   }
 
   async writePlan(plan: StandingPlan): Promise<void> {
