@@ -16,7 +16,7 @@ import {
   hasCallerGraphAssignmentsInside,
   hasCallerGraphExpressionAssignments,
 } from './sparql-caller-graph-read.js';
-import { constrainGraphVariablesToAllowedSet, requireGraphScopeRewrite } from './sparql-graph-scope.js';
+import { constrainGraphVariablesToAllowedSet, requireGraphScopeRewrite } from './sparql-graph-constraints.js';
 import { transitionGraphScope } from './sparql-query-transition.js';
 import { isReadGraphPartitionGraph } from '@origintrail-official/dkg-storage';
 import { ScopedQueryViolationError } from './scoped-query-error.js';
@@ -40,17 +40,27 @@ export interface GraphDatasetTargets {
   readonly namedGraphs: readonly string[];
 }
 
-/** Complete policy for graph access, dataset scope, and ordered transformations. */
-export interface GraphDatasetPlan extends GraphDatasetTargets {
-  readonly graphAccess: GraphAccessMode;
+/** Inputs consumed by the shared, ordered dataset transformations. */
+interface GraphDatasetApplication extends GraphDatasetTargets {
   /**
    * Every scoped read carries its dataset: FROM sets the default graph and FROM
    * NAMED the named graphs to the read's graphs.
    */
   readonly datasetClauses: readonly ('FROM' | 'FROM NAMED')[];
-  readonly preservePattern: boolean;
   readonly bindCallerGraphs: boolean;
   readonly wrapDescriptionPattern: boolean;
+}
+
+/** Route policy adds graph access and the decision to preserve the caller's pattern. */
+export interface GraphDatasetPlan extends GraphDatasetApplication {
+  readonly graphAccess: GraphAccessMode;
+  readonly preservePattern: boolean;
+}
+
+function assertDescriptionDatasetCompatible(scope: PreparedSparqlQuery, engine: SparqlEngineFamily | null): void {
+  if (scope.operation === 'DESCRIBE' && (!scope.where || engine !== 'oxigraph') && scope.hasGraphClause) {
+    throw new ScopedQueryViolationError('DESCRIBE cannot be combined with a GRAPH clause on this store');
+  }
 }
 
 function isSymbol(token: SparqlLexicalToken | undefined, value: string): boolean {
@@ -124,9 +134,7 @@ export function planGraphDataset(
 ): GraphDatasetPlan {
   const graphlessDescription = scope.operation === 'DESCRIBE' && !scope.where;
   const scopedDescription = scope.operation === 'DESCRIBE' && (graphlessDescription || engine !== 'oxigraph');
-  if (scopedDescription && scope.hasGraphClause) {
-    throw new ScopedQueryViolationError('DESCRIBE cannot be combined with a GRAPH clause on this store');
-  }
+  assertDescriptionDatasetCompatible(scope, engine);
   const nestedSelect = hasNestedSelect(scope);
   const repeatedPath = hasRepeatedPath(scope);
   const oxigraph = engine === 'oxigraph';
@@ -212,7 +220,7 @@ export function applyGraphDataset<Reason extends string>(
 }
 
 /** Bind constant targets, wrap descriptions, and install both datasets in that order. */
-function applyGraphDatasetPlan(scope: PreparedSparqlQuery, plan: GraphDatasetPlan, engine: SparqlEngineFamily | null): GraphDatasetRewriteResult<'missing-where'> {
+function applyGraphDatasetPlan(scope: PreparedSparqlQuery, plan: GraphDatasetApplication, engine: SparqlEngineFamily | null): GraphDatasetRewriteResult<'missing-where'> {
   const graphs = plan.namedGraphs;
   let rewritten = scope;
   // On Oxigraph a constant graph assignment over more graphs than the branches allow keeps
@@ -246,12 +254,12 @@ export function applyMergedGraphDataset(
   scope: PreparedSparqlQuery, readGraph: string, namedGraphs: readonly string[], engine: SparqlEngineFamily | null,
 ): GraphDatasetRewriteResult<'missing-where'> {
   if (namedGraphs.some(isReadGraphPartitionGraph)) throw new ScopedQueryViolationError('the query would read a graph in a read-graph partition');
-  const plan = planGraphDataset(scope, engine, { defaultGraphs: [readGraph], namedGraphs });
+  assertDescriptionDatasetCompatible(scope, engine);
   const constrained = !scope.hasGraphClause ? scope : namedGraphs.length === 0 ? emptyCallerGraphOperands(scope)
     : prepareCallerGraphAssignments(engine, requireGraphScopeRewrite(constrainGraphVariablesToAllowedSet(scope, namedGraphs,
       { boundByDataset: boundByGraphDataset(engine, scope, namedGraphs), allowDefaultGraphPatterns: true })));
   return applyGraphDatasetPlan(constrained, {
-    ...plan, datasetClauses: ['FROM', 'FROM NAMED'], wrapDescriptionPattern: false,
+    defaultGraphs: [readGraph], namedGraphs, datasetClauses: ['FROM', 'FROM NAMED'], wrapDescriptionPattern: false,
     bindCallerGraphs: needsCallerGraphBinding(constrained, engine),
   }, engine);
 }

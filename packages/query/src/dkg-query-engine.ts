@@ -391,7 +391,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     }
     const result = await this.queryWithView(scope, view, contextGraphId, options, reads, catalogReads);
     this.offerViewSemanticsSample(scope, options);
-    return { ...result, semantics: plan.kind };
+    return { ...result, semantics: result.semantics ?? plan.kind };
   }
 
   /** Offer an answered view query to the semantic-delta sampler, when it could be answered merged. */
@@ -664,10 +664,10 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       options.includeContextGraphPartitions === true &&
       !effectiveScope.hasGraphClause
     ) {
-      return this.execAndNormalize(
-        reportGraphScopeRewrite(mergeDefaultGraphDataset(effectiveScope, datasetGraphs)),
-        reads,
+      const result = await this.execAndNormalize(
+        reportGraphScopeRewrite(mergeDefaultGraphDataset(effectiveScope, datasetGraphs)), reads,
       );
+      return { ...result, semantics: 'merged' };
     }
 
     if (datasetGraphs.length === 1) {
