@@ -476,7 +476,7 @@ describe('memory search through real agent admission and query engine', () => {
       expect(body.unavailableLayers).toEqual([{ layer: 'swm', reason: 'read-authority' }]);
       expect(await agent.query('SELECT ?s WHERE { GRAPH ?g { ?s ?p ?o } }', {
         contextGraphId: CG, view: 'shared-working-memory', callerAgentAddress: CALLER,
-      })).toEqual({ bindings: [] });
+      })).toEqual({ bindings: [], semantics: 'per-asset' });
     } finally { await agent?.stop(); await store.close(); }
   });
 });
