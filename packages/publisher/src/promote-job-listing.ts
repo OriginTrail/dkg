@@ -140,7 +140,7 @@ export async function listPromoteJobsPage(
 ): Promise<PromoteJobPage> {
   const cursor = request.cursor === undefined ? undefined : decodePromoteJobCursor(request.cursor);
   const pageSize = resolvePromotePageSize(request.pageSize);
-  const page = await host.locked('listPage', () => readPromoteJobPage(host, filter, { cursor, pageSize, sources: LIST_SOURCES }));
+  const page = await host.locked('listPage', () => readPromoteJobPage(host, filter, { kind: 'listing', cursor, pageSize, sources: LIST_SOURCES }));
   return page.next ? { jobs: page.jobs, nextCursor: encodePromoteJobCursor(page.next), complete: false } : { jobs: page.jobs, complete: true };
 }
 

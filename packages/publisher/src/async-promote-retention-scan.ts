@@ -56,14 +56,10 @@
  */
 import type { QueryOptions, TripleStore } from '@origintrail-official/dkg-storage';
 import { PROMOTE_PAYLOAD, PROMOTE_STATE, PROMOTE_UPDATED_AT, XSD_INTEGER, expectBindings, jobSubject, literal } from './async-promote-queue-utils.js';
-import type { PromoteRetentionKeepReason } from './async-promote-retention-policy.js';
-import { PERMANENT_KEEP_REASONS } from './async-promote-retention-policy.js';
+import type { PromoteRetentionRetry } from './async-promote-retention-policy.js';
 
 export const RETENTION_SCAN_SOURCE = 'publisher.asyncPromote.retention.scan';
 const SCAN_OPTIONS: QueryOptions = { source: RETENTION_SCAN_SOURCE, priority: 'background' };
-
-/** How long a row kept for a pending (uncertain) admission waits before the cursor may be rewound to it. */
-const PENDING_RETRY_MS = 5_000;
 
 export type PromoteRetentionScanClass = 'succeeded' | 'failed';
 
@@ -217,11 +213,11 @@ export class RetentionScanState {
     return undefined;
   }
 
-  /** Record a kept row: a permanent reason moves the cursor on for good, a transient one marks where it may be rewound to. */
-  noteKept(candidate: ScanCandidate, reason: PromoteRetentionKeepReason, now: number, readyAt?: number): void {
-    if (!this.retryRewinds || PERMANENT_KEEP_REASONS.has(reason)) return;
+  /** Record the policy's retry disposition; the scan does not interpret diagnostic reasons. */
+  noteKept(candidate: ScanCandidate, disposition: PromoteRetentionRetry): void {
+    if (!this.retryRewinds || disposition.kind === 'next-pass') return;
     const retry = (this.retry ??= { notBefore: Number.POSITIVE_INFINITY, from: {} });
-    retry.notBefore = Math.min(retry.notBefore, readyAt ?? now + PENDING_RETRY_MS);
+    retry.notBefore = Math.min(retry.notBefore, disposition.time);
     retry.from[candidate.cls] = Math.min(retry.from[candidate.cls] ?? Number.POSITIVE_INFINITY, candidate.updatedAt);
   }
 

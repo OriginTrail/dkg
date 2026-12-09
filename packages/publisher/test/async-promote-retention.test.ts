@@ -39,7 +39,7 @@ describe('retention decision (one job)', () => {
     ['written by a newer queue format', mk('nf', 'succeeded', { formatVersion: 5 }), 'newer_format'],
     ['younger than the window', mk('y', 'succeeded', {}, W - 1), 'too_recent'],
     ['updatedAt in the future', mk('fut', 'succeeded', {}, -1000), 'future_dated'],
-  ])('keeps %s', (_name, j, reason) => { expect(decide(j as ReturnType<typeof mk>)).toEqual({ delete: false, reason }); });
+  ])('keeps %s', (_name, j, reason) => { expect(decide(j as ReturnType<typeof mk>)).toMatchObject({ delete: false, reason }); });
 
   // A job that failed terminally in preparation is reachable and meets every condition of the cancelled class except its reason: every attempt proven unstarted (`preparationAttempts`
   // equal to `attempt.count`, format 4), no binding, an all-false marker. Only `reason === 'cancelled'` keeps it from being deleted as one; nothing else in the policy stops it.
@@ -51,26 +51,37 @@ describe('retention decision (one job)', () => {
   ])('keeps a job that failed in preparation, not cancelled, although every attempt is proven unstarted: %s (failed_retained, at any age)', (_label, over) => {
     const job = failedInPreparation('prep', over as Record<string, unknown>);
     expect(job.preparationAttempts).toBe(job.attempt.count);                                       // the premise: every attempt is proven unstarted
-    expect(decide(job)).toEqual({ delete: false, reason: 'failed_retained' });
-    expect(decide(job, policy, noPending, NOW + 1000 * W)).toEqual({ delete: false, reason: 'failed_retained' });
-    expect(decide(failedInPreparation('prep0', { ...over as Record<string, unknown>, attempt: { count: 0, maxRetries: 5 }, preparationAttempts: 0 }))).toEqual({ delete: false, reason: 'failed_retained' });
+    expect(decide(job)).toMatchObject({ delete: false, reason: 'failed_retained' });
+    expect(decide(job, policy, noPending, NOW + 1000 * W)).toMatchObject({ delete: false, reason: 'failed_retained' });
+    expect(decide(failedInPreparation('prep0', { ...over as Record<string, unknown>, attempt: { count: 0, maxRetries: 5 }, preparationAttempts: 0 }))).toMatchObject({ delete: false, reason: 'failed_retained' });
   });
 
   it('deletes the same job once its reason is "cancelled": the reason is the only difference', () => {
     expect(decide(failedInPreparation('prep', { reason: 'cancelled' }))).toEqual({ delete: true, jobClass: 'cancelled' });
-    expect(decide(failedInPreparation('prep', { reason: 'cancelled' }, WF - 1))).toEqual({ delete: false, reason: 'too_recent' });
+    expect(decide(failedInPreparation('prep', { reason: 'cancelled' }, WF - 1))).toMatchObject({ delete: false, reason: 'too_recent' });
   });
 
   it('never deletes a failed job when no benign-failed window is configured, and respects each window exactly at its boundary', () => {
-    expect(decide(cancelledJob('c', {}), { succeededMaxAgeMs: W })).toEqual({ delete: false, reason: 'failed_retained' });
+    expect(decide(cancelledJob('c', {}), { succeededMaxAgeMs: W })).toMatchObject({ delete: false, reason: 'failed_retained' });
     expect(decide(mk('e', 'succeeded', {}, W))).toEqual({ delete: true, jobClass: 'succeeded' });
-    expect(decide(mk('e', 'succeeded', {}, W - 1))).toEqual({ delete: false, reason: 'too_recent' });
+    expect(decide(mk('e', 'succeeded', {}, W - 1))).toMatchObject({ delete: false, reason: 'too_recent' });
     expect(decide(cancelledJob('f', {}, WF))).toEqual({ delete: true, jobClass: 'cancelled' });
-    expect(decide(cancelledJob('f', {}, WF - 1))).toEqual({ delete: false, reason: 'too_recent' });
+    expect(decide(cancelledJob('f', {}, WF - 1))).toMatchObject({ delete: false, reason: 'too_recent' });
   });
 
   it('keeps a job an uncertain admission still refers to', () => {
-    expect(decide(mk('p', 'succeeded'), policy, id => id === 'p')).toEqual({ delete: false, reason: 'pending_admission' });
+    expect(decide(mk('p', 'succeeded'), policy, id => id === 'p')).toMatchObject({ delete: false, reason: 'pending_admission' });
+  });
+});
+
+describe('retention retry policy', () => {
+  it('returns a retry deadline for transient and age holds, and a next-pass disposition for durable exclusions', () => {
+    expect(decide(mk('p', 'succeeded'), policy, () => true)).toEqual({ delete: false, reason: 'pending_admission', retry: { kind: 'at', time: NOW + 5000 } });
+    expect(decide(mk('q', 'queued'))).toEqual({ delete: false, reason: 'not_terminal', retry: { kind: 'at', time: NOW + 5000 } });
+    expect(decide(mk('young', 'succeeded', {}, W - 1))).toEqual({ delete: false, reason: 'too_recent', retry: { kind: 'at', time: NOW + 1 } });
+    expect(decide(mk('future', 'succeeded', {}, -1000))).toEqual({ delete: false, reason: 'future_dated', retry: { kind: 'at', time: NOW + 1000 + W } });
+    expect(decide(mk('bound', 'failed', { bound: true }))).toEqual({ delete: false, reason: 'unfinished_bound_obligation', retry: { kind: 'next-pass' } });
+    expect(decide(mk('fatal', 'failed'))).toEqual({ delete: false, reason: 'failed_retained', retry: { kind: 'next-pass' } });
   });
 });
 
@@ -255,7 +266,7 @@ describe('retention batch against the real queue', () => {
     const DAY = 24 * 3_600_000;
     const store = new OxigraphStore();
     standInForTheQueue(store);
-    const base = { store, mode: 'delete' as const, intervalMs: 60_000 };
+    const base = { store, admissions: standInForTheQueue(store), mode: 'delete' as const, intervalMs: 60_000 };
     expect(SHARE_RETENTION_DEFAULTS).toMatchObject({ batchSize: 100, maxBatchSize: 1000, minWindowMs: DAY });
     for (const batchSize of [1001, 5000, 100_000, Number.MAX_SAFE_INTEGER]) expect(() => createShareRetention({ ...base, batchSize }), `batchSize ${batchSize}`).toThrow(/batchSize must be a positive integer of at most 1000/);
     for (const batchSize of [1, 100, 999, 1000]) expect(() => createShareRetention({ ...base, batchSize }), `batchSize ${batchSize}`).not.toThrow();
@@ -279,7 +290,7 @@ describe('retention batch against the real queue', () => {
 
   it('rejects invalid configuration and reports a store failure as data, never as a throw', async () => {
     const store = new OxigraphStore();
-    const base = { store, mode: 'delete' as const, intervalMs: 60_000 };
+    const base = { store, admissions: standInForTheQueue(store), mode: 'delete' as const, intervalMs: 60_000 };
     expect(() => createShareRetention({ ...base, succeededMaxAgeMs: 0 })).toThrow('succeededMaxAgeMs');
     expect(() => createShareRetention({ ...base, benignFailedMaxAgeMs: -1 })).toThrow('benignFailedMaxAgeMs');
     expect(() => createShareRetention({ ...base, batchSize: 0 })).toThrow('batchSize');
@@ -612,7 +623,7 @@ describe('keep rules the policy adds to the prototype', () => {
     ['a cancelled job whose free text is not a string (the predicates throw: kept as unreadable)', cancelledJob('c3', { attempt: { count: 1, maxRetries: 5, lastError: { message: 42, retryable: false, classification: 'fatal', recordedAt: 1 } }, preparationAttempts: 1 }), 'unreadable'],
     ['a cancelled job that swm-inserted', cancelledJob('c4', { commitMarker: { ...NO_MARKERS, swmInserted: true } }), 'failed_retained'],
     ['a bound cancelled job (it owns a recovery obligation)', cancelledJob('c5', { bound: true }), 'unfinished_bound_obligation'],
-  ])('keeps %s', (_name, job, reason) => { expect(decide(job as ReturnType<typeof mk>)).toEqual({ delete: false, reason }); });
+  ])('keeps %s', (_name, job, reason) => { expect(decide(job as ReturnType<typeof mk>)).toMatchObject({ delete: false, reason }); });
 
   describe('the diagnostic code alone does not make a retired no-effect rejection: the certification the class requires does', () => {
     const b = (id: string) => binding(id);
@@ -640,8 +651,8 @@ describe('keep rules the policy adds to the prototype', () => {
       ['a bound job with the code and a proof but an swm insert on record', 'b6', () => ({ ...bound('b6'), commitMarker: { ...NO_MARKERS, swmInserted: true } }), () => ({ noEffectProof: proof('b6') }), 'unfinished_bound_obligation'],
     ])('keeps %s, however old', (_name, id, over, error, reason) => {
       const job = failedWith(id, over() as Record<string, unknown>, error() as Record<string, unknown>);
-      expect(decide(job)).toEqual({ delete: false, reason });
-      expect(decide(job, policy, noPending, NOW + 1000 * W)).toEqual({ delete: false, reason });
+      expect(decide(job)).toMatchObject({ delete: false, reason });
+      expect(decide(job, policy, noPending, NOW + 1000 * W)).toMatchObject({ delete: false, reason });
     });
 
     it('and a batch keeps such a job in delete mode while the certified one beside it goes', async () => {
@@ -655,7 +666,7 @@ describe('keep rules the policy adds to the prototype', () => {
   });
 
   it('a job with an unrecognised state string is kept (unknown_state), and the log of a batch names no payload', async () => {
-    expect(decide(mk('u', 'archived' as never))).toEqual({ delete: false, reason: 'unknown_state' });
+    expect(decide(mk('u', 'archived' as never))).toMatchObject({ delete: false, reason: 'unknown_state' });
     const store = new OxigraphStore();
     await put(store, mk('s', 'succeeded', { request: { contextGraphId: 'cg', assertionName: 'secret-assertion-name', entities: 'all', agentAddress: AG } }));
     const logger = captureLogger();
@@ -669,7 +680,7 @@ describe('keep rules the policy adds to the prototype', () => {
     await put(store, mk('s6', 'succeeded', {}, 6 * day), mk('s7', 'succeeded', {}, 7 * day), cancelledJob('c6', {}, 6 * day), cancelledJob('c7', {}, 7 * day),
       mk('r7', 'failed', {}, 30 * day));
     standInForTheQueue(store);                                                                    // no queue is built here; the sweep needs the coordinator its constructor makes
-    const retention = createShareRetention({ store, mode: 'delete', intervalMs: 60_000, now: () => NOW, monotonicNow: () => 0, logger: captureLogger() });
+    const retention = createShareRetention({ store, admissions: standInForTheQueue(store), mode: 'delete', intervalMs: 60_000, now: () => NOW, monotonicNow: () => 0, logger: captureLogger() });
     await drain(retention);
     expect([...(await storedIds(store))].sort()).toEqual(['c6', 'r7', 's6']);
   });
@@ -685,18 +696,18 @@ describe('a commit marker flag that is not a boolean is no evidence that promote
 
   it('the reviewer reproduction: an old cancelled job with promoteStarted "true" and no other sign of a start is kept as unreadable, not deleted as cancelled', () => {
     const job = cancelled('mal', { promoteStarted: 'true', swmInserted: false, wmCleaned: false, lifecycleStamped: false, gossiped: false });
-    expect(decide(job)).toEqual({ delete: false, reason: 'unreadable' });                 // through the classifier, as the sweep does
-    expect(decide(job, policy, noPending, NOW + 1000 * W)).toEqual({ delete: false, reason: 'unreadable' });
+    expect(decide(job)).toMatchObject({ delete: false, reason: 'unreadable' });                 // through the classifier, as the sweep does
+    expect(decide(job, policy, noPending, NOW + 1000 * W)).toMatchObject({ delete: false, reason: 'unreadable' });
   });
 
   it.each(FLAGS.flatMap(flag => BAD.map(([label, value]) => [flag, label, value] as const)))('keeps a cancelled job whose %s is %s, however old (unreadable)', (flag, _label, value) => {
-    expect(raw(cancelled('m', { ...NO_MARKERS, [flag]: value }))).toEqual({ delete: false, reason: 'unreadable' });
+    expect(raw(cancelled('m', { ...NO_MARKERS, [flag]: value }))).toMatchObject({ delete: false, reason: 'unreadable' });
   });
 
   it('keeps a retired no-effect rejection whose marker has a flag that is not a boolean, and a marker that is not an object', () => {
-    expect(raw({ ...retired('r1'), commitMarker: { ...NO_MARKERS, promoteStarted: 'x' } } as never)).toEqual({ delete: false, reason: 'unreadable' });
-    for (const marker of ['started', 7, null, [], true]) expect(raw(cancelled('m', marker))).toEqual({ delete: false, reason: 'unreadable' });
-    expect(raw(cancelled('m', { promoteStarted: false, wmCleaned: false, lifecycleStamped: false, gossiped: false }))).toEqual({ delete: false, reason: 'unreadable' });   // swmInserted absent: only promoteStarted may be
+    expect(raw({ ...retired('r1'), commitMarker: { ...NO_MARKERS, promoteStarted: 'x' } } as never)).toMatchObject({ delete: false, reason: 'unreadable' });
+    for (const marker of ['started', 7, null, [], true]) expect(raw(cancelled('m', marker))).toMatchObject({ delete: false, reason: 'unreadable' });
+    expect(raw(cancelled('m', { promoteStarted: false, wmCleaned: false, lifecycleStamped: false, gossiped: false }))).toMatchObject({ delete: false, reason: 'unreadable' });   // swmInserted absent: only promoteStarted may be
   });
 
   it('still deletes the cancelled jobs it can read: no marker, and a marker with every flag false', () => {
@@ -704,7 +715,7 @@ describe('a commit marker flag that is not a boolean is no evidence that promote
       expect(decide(job), job.jobId).toEqual({ delete: true, jobClass: 'cancelled' });
     }
     expect(decide(retired('r-ok'))).toEqual({ delete: true, jobClass: 'retired_no_effect' });
-    expect(decide(cancelled('c-started', STARTED))).toEqual({ delete: false, reason: 'failed_retained' });   // a readable start still keeps it
+    expect(decide(cancelled('c-started', STARTED))).toMatchObject({ delete: false, reason: 'failed_retained' });   // a readable start still keeps it
   });
 
   it('a delete sweep leaves every job with a malformed marker flag untouched and deletes the readable cancelled jobs; a report sweep counts exactly those', async () => {
@@ -755,14 +766,14 @@ describe('a missing promoteStarted is never accepted, a legacy row is no cancell
   it.each([2, 3, 4])('keeps a cancelled job of format %s whose marker has no promoteStarted, however old: a missing flag is never accepted (unreadable)', formatVersion => {
     for (const [label, marker] of ABSENT) {
       const job = cancelled(`abs-${formatVersion}`, marker, { formatVersion });
-      expect(decide(job), `${label}, through the classifier`).toEqual({ delete: false, reason: 'unreadable' });
-      expect(decide(job, policy, noPending, NOW + 1000 * W), label).toEqual({ delete: false, reason: 'unreadable' });
+      expect(decide(job), `${label}, through the classifier`).toMatchObject({ delete: false, reason: 'unreadable' });
+      expect(decide(job, policy, noPending, NOW + 1000 * W), label).toMatchObject({ delete: false, reason: 'unreadable' });
     }
   });
 
   it('keeps a retired no-effect rejection (always format 4) whose marker has no promoteStarted', () => {
     const { promoteStarted: _dropped, ...rest } = NO_MARKERS;
-    expect(decide({ ...retired('r-abs'), commitMarker: rest } as never)).toEqual({ delete: false, reason: 'unreadable' });
+    expect(decide({ ...retired('r-abs'), commitMarker: rest } as never)).toMatchObject({ delete: false, reason: 'unreadable' });
   });
 
   // The legacy history is uncertain: a 4-flag marker was only ever written by claimNext, so it proves the job was claimed and ran, and a pre-v2 reclaim cleared the marker
@@ -773,8 +784,8 @@ describe('a missing promoteStarted is never accepted, a legacy row is no cancell
     for (const [label, over] of [['formatVersion absent', { formatVersion: undefined }], ['formatVersion 1', { formatVersion: 1 }]] as const) {
       for (const marker of [{ ...LEGACY }, undefined]) {
         const job = cancelled('repro', marker, { ...over, attempt: TIMED_OUT });
-        expect(decide(job), `${label}, ${marker ? 'marker' : 'no marker'}`).toEqual({ delete: false, reason: 'failed_retained' });
-        expect(decide(job, policy, noPending, NOW + 1000 * W), `${label}, ${marker ? 'marker' : 'no marker'}, any age`).toEqual({ delete: false, reason: 'failed_retained' });
+        expect(decide(job), `${label}, ${marker ? 'marker' : 'no marker'}`).toMatchObject({ delete: false, reason: 'failed_retained' });
+        expect(decide(job, policy, noPending, NOW + 1000 * W), `${label}, ${marker ? 'marker' : 'no marker'}, any age`).toMatchObject({ delete: false, reason: 'failed_retained' });
       }
     }
   });
@@ -782,13 +793,13 @@ describe('a missing promoteStarted is never accepted, a legacy row is no cancell
   it.each([['absent', undefined], ['0', 0], ['1', 1]])('keeps a legacy cancelled job (format %s) whatever its marker: none, the pre-format-2 marker, a complete one (failed_retained)', (_label, formatVersion) => {
     const over = formatVersion === undefined ? { formatVersion: undefined } : { formatVersion };
     for (const marker of [LEGACY, NO_MARKERS, undefined]) {
-      expect(decide(cancelled('legacy', marker, over)), JSON.stringify(marker)).toEqual({ delete: false, reason: 'failed_retained' });
+      expect(decide(cancelled('legacy', marker, over)), JSON.stringify(marker)).toMatchObject({ delete: false, reason: 'failed_retained' });
     }
   });
 
   // The policy keeps any PRESENT formatVersion that is not an integer from 0 up to this build's as `unreadable`, for every class (fifth review: no coercion), before the cancelled class is asked.
   it.each([['"1"', '1'], ['"legacy"', 'legacy'], ['null', null], ['{}', {}], ['[]', []], ['true', true]])('a formatVersion of %s is no format a writer produced: the cancelled job is kept, whatever its marker (unreadable)', (_label, formatVersion) => {
-    for (const marker of [LEGACY, NO_MARKERS, undefined]) expect(decide(cancelled('fv', marker, { formatVersion })), JSON.stringify(marker)).toEqual({ delete: false, reason: 'unreadable' });
+    for (const marker of [LEGACY, NO_MARKERS, undefined]) expect(decide(cancelled('fv', marker, { formatVersion })), JSON.stringify(marker)).toMatchObject({ delete: false, reason: 'unreadable' });
   });
 
   // The marker of a cancelled job records the promote steps that ran: any flag set means it ran, whatever promoteStarted says.
@@ -800,8 +811,8 @@ describe('a missing promoteStarted is never accepted, a legacy row is no cancell
     ['every later flag true, promoteStarted false', { ...NO_MARKERS, wmCleaned: true, lifecycleStamped: true, gossiped: true }, {}],
   ])('keeps a cancelled job whose marker contradicts itself (%s): it ran, so it is not "never started"', (_label, marker, over) => {
     const job = cancelled('contra', marker, over);
-    expect(decide(job)).toEqual({ delete: false, reason: 'failed_retained' });
-    expect(decide(job, policy, noPending, NOW + 1000 * W)).toEqual({ delete: false, reason: 'failed_retained' });
+    expect(decide(job)).toMatchObject({ delete: false, reason: 'failed_retained' });
+    expect(decide(job, policy, noPending, NOW + 1000 * W)).toMatchObject({ delete: false, reason: 'failed_retained' });
   });
 
   it('does not tighten the retired class: a certified no-effect rejection may have entered promote (promoteStarted: true) and is still deletable', () => {
@@ -865,8 +876,8 @@ describe('the cancelled class needs a format that stores the whole commit marker
     for (const [label, commitMarker] of MARKERS) {
       const payload = payloadWithFormatVersion(cancelled('odd', { commitMarker }), text);
       expect(Object.is(parseText(payload).formatVersion, value), 'the parser reads the number the case names').toBe(true);
-      expect(decideText(payload), label).toEqual({ delete: false, reason });
-      expect(decideText(payload, policy, noPending, NOW + 1000 * W), `${label}, any age`).toEqual({ delete: false, reason });
+      expect(decideText(payload), label).toMatchObject({ delete: false, reason });
+      expect(decideText(payload, policy, noPending, NOW + 1000 * W), `${label}, any age`).toMatchObject({ delete: false, reason });
     }
   });
 
@@ -875,7 +886,7 @@ describe('the cancelled class needs a format that stores the whole commit marker
       const payload = JSON.stringify(cancelled('absent', { commitMarker, formatVersion: undefined }));
       expect(payload).not.toContain('formatVersion');
       expect(parseText(payload).formatVersion).toBeUndefined();
-      expect(decideText(payload), label).toEqual({ delete: false, reason: 'failed_retained' });
+      expect(decideText(payload), label).toMatchObject({ delete: false, reason: 'failed_retained' });
     }
   });
 
@@ -925,7 +936,7 @@ describe('the cancelled class needs EVERY attempt proven unstarted, not only the
   // queue proved failed or abandoned before promote was entered: recordUnstartedPromoteAttempt, the rule canRetireBoundRejection uses). The real queue histories are in
   // async-promote-retention-holds.test.ts; these are the payload shapes they produce, and the shapes around them.
   const attempts = (count: number, over: Record<string, unknown> = {}) => cancelledJob('att', { attempt: { count, maxRetries: 5 }, ...over });
-  const KEPT = { delete: false, reason: 'failed_retained' } as const;
+  const KEPT = { delete: false, reason: 'failed_retained', retry: { kind: 'next-pass' } } as const;
   const MARKERS: ReadonlyArray<[string, unknown]> = [['no marker', undefined], ['a complete marker, every flag false', NO_MARKERS]];
   /** The payload text with `"count":N` rewritten, for the numbers JSON.stringify cannot write (-0). */
   const withCountText = (job: PromoteJob, text: string): string => JSON.stringify(job).replace(/"count":\d+/, `"count":${text}`);
@@ -986,9 +997,9 @@ describe('the cancelled class needs EVERY attempt proven unstarted, not only the
   it('the rule is part of the cancelled class only: a succeeded job, a certified retired rejection and the other keep reasons do not change', () => {
     expect(decide(mk('s', 'succeeded', { attempt: { count: 7, maxRetries: 5 } }))).toEqual({ delete: true, jobClass: 'succeeded' });
     expect(decide(retired('r'))).toEqual({ delete: true, jobClass: 'retired_no_effect' });                       // count 1, preparationAttempts 0: a prefix of one execution attempt, certified by its proof
-    expect(decide(attempts(2, { bound: true, formatVersion: 4 }))).toEqual({ delete: false, reason: 'unfinished_bound_obligation' });
+    expect(decide(attempts(2, { bound: true, formatVersion: 4 }))).toMatchObject({ delete: false, reason: 'unfinished_bound_obligation' });
     expect(decide(attempts(0, { commitMarker: STARTED }))).toEqual(KEPT);                                       // the marker rule still holds on a never-claimed job
-    expect(decide(attempts(0, { commitMarker: { ...NO_MARKERS, promoteStarted: 'true' } }))).toEqual({ delete: false, reason: 'unreadable' });
+    expect(decide(attempts(0, { commitMarker: { ...NO_MARKERS, promoteStarted: 'true' } }))).toMatchObject({ delete: false, reason: 'unreadable' });
   });
 
   it('a delete sweep keeps every attempted-then-cancelled job and deletes the proven-unstarted ones; a report sweep counts exactly those', async () => {
@@ -1037,13 +1048,13 @@ describe('a formatVersion that is not an integer in the known range is no format
 
   it.each(NOT_A_FORMAT)('keeps a job whose formatVersion is %s, whatever its class, however old (unreadable)', (_label, text) => {
     for (const [label, payload] of classes(text)) {
-      expect(decideText(payload), label).toEqual({ delete: false, reason: 'unreadable' });
-      expect(decideText(payload, policy, noPending, NOW + 1000 * W), `${label}, any age`).toEqual({ delete: false, reason: 'unreadable' });
+      expect(decideText(payload), label).toMatchObject({ delete: false, reason: 'unreadable' });
+      expect(decideText(payload, policy, noPending, NOW + 1000 * W), `${label}, any age`).toMatchObject({ delete: false, reason: 'unreadable' });
     }
   });
 
   it.each(NEWER)('keeps a job whose formatVersion is the integer %s, above this build\'s, as newer_format', (_label, text) => {
-    for (const [label, payload] of classes(text)) expect(decideText(payload), label).toEqual({ delete: false, reason: 'newer_format' });
+    for (const [label, payload] of classes(text)) expect(decideText(payload), label).toMatchObject({ delete: false, reason: 'newer_format' });
   });
 
   it('still reads an absent formatVersion and every integer from 0 to 4 as a format: a succeeded job is deleted, a cancelled never-claimed job of a writer format too', () => {
@@ -1052,7 +1063,7 @@ describe('a formatVersion that is not an integer in the known range is no format
   });
 
   it('a state this build does not know is still reported first (unknown_state), and a bound job stays malformed at any format but 4 (the parser)', () => {
-    expect(decideText(payloadWithFormatVersion(mk('u', 'archived' as never), '"4"'))).toEqual({ delete: false, reason: 'unknown_state' });
+    expect(decideText(payloadWithFormatVersion(mk('u', 'archived' as never), '"4"'))).toMatchObject({ delete: false, reason: 'unknown_state' });
     expect(() => decideText(payloadWithFormatVersion(retired('r'), '3'))).toThrow('bad fixture');
   });
 

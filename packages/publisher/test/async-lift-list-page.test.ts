@@ -1,3 +1,4 @@
+import { LiftJobStoreSelectors } from '../src/lift-job-store-selectors.js';
 /**
  * OT-RFC-73 P9a (AC6): static paging tests of the publisher queue's keyset listing.
  *
@@ -21,7 +22,6 @@ import {
 import {
   LIFT_JOB_PAGE_SOURCE,
   LIFT_JOB_STATS_SOURCE,
-  LiftJobListingSelectors,
   buildLiftJobPageQuery,
 } from '../src/lift-job-listing-selectors.js';
 import { LiftJobPageError, decodeLiftJobPageCursor, encodeLiftJobPageCursor } from '../src/lift-job-page.js';
@@ -290,7 +290,7 @@ describe('publisher job page: what the store may answer', () => {
     job: jobSubject(id), acceptedAt: typeof acceptedAt === 'number' ? NS(acceptedAt) : acceptedAt, payload,
   });
   const selectorsAnswering = (bindings: Array<Record<string, string>>) =>
-    new LiftJobListingSelectors({ query: async () => ({ type: 'bindings', bindings }) } as never, GRAPH, (job) => job);
+    new LiftJobStoreSelectors({ query: async () => ({ type: 'bindings', bindings }) } as never, GRAPH, (job) => job);
 
   it('hands out a page and a cursor when the rows are in key order', async () => {
     const page = await selectorsAnswering([row('a', 1), row('b', 1), row('c', 2)]).page({ limit: 2 });

@@ -43,20 +43,17 @@ export interface PromoteListingHost {
   observe(job: PromoteJob): void;
 }
 
-export interface PromotePageRead {
+interface PromoteKeyRead {
   readonly cursor?: PromoteJobCursor;
   readonly pageSize: number;
-  /**
-   * Source labels of the key read and the payload read: one string literal each, at the call site (AC1 static census). A read
-   * with `payloadContainsAny` has no payload read and needs no second label.
-   */
-  readonly sources: { readonly keys: string; readonly payloads?: string };
-  /**
-   * Leave out, inside the engine, the rows whose payload text contains none of these. A superset pre-filter only: the caller
-   * still judges every row it gets. With it the payload comes back in the key read and there is no second read.
-   */
   readonly payloadContainsAny?: readonly string[];
 }
+
+/** The listing fetches payloads separately; the sweep receives them with its filtered keys. */
+export type PromotePageRead = Omit<PromoteKeyRead, 'payloadContainsAny'> & (
+  | { readonly kind: 'listing'; readonly sources: { readonly keys: string; readonly payloads: string }; readonly payloadContainsAny?: never }
+  | { readonly kind: 'filtered-payloads'; readonly sources: { readonly keys: string }; readonly payloadContainsAny: readonly [string, ...string[]] }
+);
 
 export interface PromoteJobKeyPage {
   readonly jobs: PromoteJob[];
@@ -67,7 +64,7 @@ export interface PromoteJobKeyPage {
 const JOB_SUBJECT_PREFIX = jobSubject('');
 
 export function buildPromoteJobPageQuery(
-  graphUri: string, filter: Pick<PromoteListFilter, 'state' | 'contextGraphId'>, read: Omit<PromotePageRead, 'sources'>,
+  graphUri: string, filter: Pick<PromoteListFilter, 'state' | 'contextGraphId'>, read: PromoteKeyRead,
 ): string {
   const contains = read.payloadContainsAny?.length ? read.payloadContainsAny : undefined;
   const where = [`?job <${PROMOTE_STATE}> ?state ; <${PROMOTE_ENQUEUED_AT}> ?enq .`];
@@ -106,7 +103,7 @@ function keyOf(row: KeyRow): PromoteJobCursor | undefined {
 /** One ordered key read: the page's rows with their keys, and the last key when more rows followed. Call it inside `host.locked`. */
 async function readKeyRows(
   host: PromoteListingHost, filter: Pick<PromoteListFilter, 'state' | 'contextGraphId'>,
-  read: Omit<PromotePageRead, 'sources'> & { readonly source: string },
+  read: PromoteKeyRead & { readonly source: string },
 ): Promise<{ page: KeyedRow[]; next?: PromoteJobCursor }> {
   const rows = expectBindings(await host.store.query(buildPromoteJobPageQuery(host.graphUri, filter, read), controlStoreOptions('share', read.source)));
   const keyed = rows.flatMap((row, i) => { const key = keyOf(row); return key ? [{ key, row, onPage: i < read.pageSize }] : []; });
@@ -194,12 +191,12 @@ export async function readPromoteRetryTimes(host: PromoteListingHost, source: st
 export async function readPromoteJobPage(
   host: PromoteListingHost, filter: Pick<PromoteListFilter, 'state' | 'contextGraphId'>, read: PromotePageRead,
 ): Promise<PromoteJobKeyPage> {
+  if (read.kind === 'filtered-payloads' && read.payloadContainsAny.length === 0) throw new TypeError('A filtered payload page needs at least one filter');
   const { page, next } = await readKeyRows(host, filter, { ...read, source: read.sources.keys });
   let payloads: Array<string | undefined>;
-  if (read.payloadContainsAny?.length) payloads = page.map(({ row }) => row['payload']);
+  if (read.kind === 'filtered-payloads') payloads = page.map(({ row }) => row['payload']);
   else if (page.length === 0) payloads = [];
   else {
-    if (!read.sources.payloads) throw new TypeError('A page read without a payload filter needs a payload source label');
     const found = await fetchPayloads(host, page.map(({ key }) => key), read.sources.payloads);
     payloads = page.map(({ key }) => found.get(jobSubject(key.jobId)));
   }
