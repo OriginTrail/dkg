@@ -27,6 +27,7 @@
  * no-op when the installed `retimeable-signal` is newer than the last
  * faulty release.
  */
+import { circuitRelayServer } from '@libp2p/circuit-relay-v2';
 import { createRequire } from 'node:module';
 import { readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
@@ -50,6 +51,7 @@ interface ServerReservationLike {
 }
 
 interface ServerReservationMapLike {
+  readonly size: number;
   get(peer: unknown): ServerReservationLike | undefined;
   delete(peer: unknown): unknown;
   forEach(callback: (reservation: ServerReservationLike, peer: unknown) => void): void;
@@ -58,7 +60,7 @@ interface ServerReservationMapLike {
 /** The parts of circuit-relay-v2's server `ReservationStore` the repair wraps. */
 interface ServerReservationStoreLike {
   reservations: ServerReservationMapLike;
-  reservationTtl?: unknown;
+  reservationTtl: number;
   reserve(peer: unknown, ...rest: unknown[]): { status?: unknown; expire?: unknown } | undefined;
   removeReservation(peer: unknown): void;
   clear(): void;
@@ -72,11 +74,10 @@ export interface RelayReservationTimerRepairOptions {
 }
 
 const repairedStores = new WeakSet<object>();
-const repairedSignals = new WeakSet<AbortSignal>();
 
 /**
- * Install the reservation timer repair on a running relay server
- * (`libp2p.services.relay`). Safe to call more than once.
+ * Install the reservation timer repair before a relay server can accept
+ * reservations. Safe to call more than once on the same store.
  */
 export function repairRelayReservationTimers(
   relayService: unknown,
@@ -97,25 +98,13 @@ export function repairRelayReservationTimers(
     return 'unavailable';
   }
   if (repairedStores.has(store)) return 'repaired';
+  if (store.reservations.size !== 0) {
+    warn('Relay reservation timers: repair must be installed before the first reservation');
+    return 'unavailable';
+  }
   repairedStores.add(store);
 
-  const ttlMs = typeof store.reservationTtl === 'number' && store.reservationTtl > 0
-    ? store.reservationTtl
-    : undefined;
-  const adopt = (peer: unknown, reservation: ServerReservationLike): void => {
-    const remainingMs = (reservation.expiry?.getTime() ?? 0) - Date.now();
-    const lifetimeMs = remainingMs > 0 ? remainingMs : ttlMs;
-    if (lifetimeMs === undefined) return;
-    // A signal that was never reset still detaches its only timer on clear().
-    reservation.signal.clear?.();
-    reservation.signal = createReservationSignal(lifetimeMs, () => {
-      if (store.reservations.get(peer) === reservation) store.reservations.delete(peer);
-    });
-  };
-  store.reservations.forEach((reservation, peer) => {
-    if (!repairedSignals.has(reservation.signal)) adopt(peer, reservation);
-  });
-
+  const ttlMs = store.reservationTtl;
   const reserve = store.reserve.bind(store);
   const removeReservation = store.removeReservation.bind(store);
   const clear = store.clear.bind(store);
@@ -123,8 +112,11 @@ export function repairRelayReservationTimers(
     const before = store.reservations.get(peer);
     const result = reserve(peer, ...rest);
     const after = store.reservations.get(peer);
-    if (after !== undefined && (after !== before || !repairedSignals.has(after.signal))) {
-      adopt(peer, after);
+    if (after !== undefined && after !== before) {
+      after.signal.clear?.();
+      after.signal = createReservationSignal(ttlMs, () => {
+        if (store.reservations.get(peer) === after) store.reservations.delete(peer);
+      });
     } else if (after !== undefined && typeof result?.expire === 'number') {
       // The reply carries the refreshed expiry (seconds); the store keeps the old one.
       after.expiry = new Date(result.expire * 1000);
@@ -170,7 +162,6 @@ export function createReservationSignal(ms: number, onExpire: () => void): Reser
     timer = undefined;
   };
   arm(ms);
-  repairedSignals.add(signal);
   return signal;
 }
 
@@ -227,10 +218,25 @@ function readServerReservationStore(relayService: unknown): ServerReservationSto
   if (!relayService || typeof relayService !== 'object') return null;
   const store = (relayService as { reservationStore?: unknown }).reservationStore;
   if (!store || typeof store !== 'object') return null;
-  const { reservations, reserve, removeReservation, clear } = store as Record<string, unknown>;
+  const { reservations, reservationTtl, reserve, removeReservation, clear } = store as Record<string, unknown>;
   if (typeof reserve !== 'function' || typeof removeReservation !== 'function' || typeof clear !== 'function') return null;
+  if (typeof reservationTtl !== 'number' || !Number.isFinite(reservationTtl) || reservationTtl <= 0) return null;
   if (!reservations || typeof reservations !== 'object') return null;
   const map = reservations as Record<string, unknown>;
+  if (typeof map.size !== 'number') return null;
   if (typeof map.get !== 'function' || typeof map.delete !== 'function' || typeof map.forEach !== 'function') return null;
   return store as ServerReservationStoreLike;
+}
+
+/** Repair the empty store during construction, before libp2p starts services. */
+export function buildRelayServer(
+  init: Parameters<typeof circuitRelayServer>[0],
+  repairOptions: RelayReservationTimerRepairOptions = {},
+): ReturnType<typeof circuitRelayServer> {
+  const factory = circuitRelayServer(init);
+  return (components) => {
+    const relay = factory(components);
+    repairRelayReservationTimers(relay, repairOptions);
+    return relay;
+  };
 }
