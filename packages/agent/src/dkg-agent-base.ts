@@ -1370,8 +1370,6 @@ export class DKGAgentBase {
   });
   static readonly CONTEXT_GRAPH_MEMBERSHIP_PERSIST_SHUTDOWN_TIMEOUT_MS = 5_000;
   static readonly CONTEXT_GRAPH_SUBSCRIPTION_PERSIST_SHUTDOWN_TIMEOUT_MS = 5_000;
-  protected get contextGraphMembershipPersistence() { return this.contextGraphPersistence.membership; }
-  protected get contextGraphSubscriptionPersistence() { return this.contextGraphPersistence.subscription; }
   /** Late exact responses must not mutate rotation state after shutdown begins. */
   protected vmReconcileRotationClosed = false;
   /**
@@ -1517,13 +1515,9 @@ export class DKGAgentBase {
     getStatus: () => this.contextGraphSubscriptionRehydrationStatus,
     setStatus: status => { this.contextGraphSubscriptionRehydrationStatus = status; },
     slotReleased: () => this.contextGraphSubscriptionRehydrationPromotionRuntime?.request(),
-    clearPersistRevision: id => (this as unknown as DKGAgent).clearContextGraphSubscriptionPersistRevisionStateIfIdle(id),
+    clearPersistRevision: id => this.contextGraphPersistence.clearRevisionIfIdle(id),
     publish: id => this.eventBus.emit(DKGEvent.CONTEXT_GRAPH_SUBSCRIPTION_ACTIVATED, { contextGraphId: id }),
   });
-  protected get contextGraphSubscriptionPersistRevisions() { return this.contextGraphPersistence.revisions; }
-  protected get contextGraphSubscriptionPersistAppliedRevisions() { return this.contextGraphPersistence.appliedRevisions; }
-  protected get contextGraphSubscriptionPersistCanceledRevisions() { return this.contextGraphPersistence.canceledRevisions; }
-  protected get contextGraphSubscriptionPersistPendingRevisions() { return this.contextGraphPersistence.pendingRevisions; }
   protected readonly listContextGraphsCache = new Map<string, {
     expiresAt: number;
     rows: Array<Record<string, unknown>>;

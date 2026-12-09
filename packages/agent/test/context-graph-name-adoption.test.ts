@@ -292,14 +292,14 @@ describe('adopting a verified cleartext id', () => {
     subscribeByNameHash(internals);
     await waitFor(() => store.saved.some((row) => row.id === NAME_HASH));
     const sourceKey = key(NAME_HASH, internals.peerId);
-    await internals.enqueueContextGraphMembershipPersistWrite(sourceKey, async () => undefined, { strict: true });
+    await internals.contextGraphPersistence.enqueueMembership(sourceKey, async () => undefined, { strict: true });
     expect(members.get(sourceKey)).toMatchObject({ contextGraphId: NAME_HASH, metadata: { onChainId: ON_CHAIN_ID } });
     // A writer that names the cleartext id directly (a join, a hosting record).
     internals.setContextGraphSubscription(CLEARTEXT, { subscribed: true, synced: false, syncMode: 'always-on' });
     expect(internals.subscribedContextGraphs.has(NAME_HASH)).toBe(false);
     expect(internals.subscribedContextGraphs.get(CLEARTEXT)).toMatchObject({ onChainId: ON_CHAIN_ID, onChainHash: NAME_HASH });
     await waitFor(() => store.deleted.includes(NAME_HASH));
-    await internals.enqueueContextGraphMembershipPersistWrite(sourceKey, async () => undefined, { strict: true });
+    await internals.contextGraphPersistence.enqueueMembership(sourceKey, async () => undefined, { strict: true });
     expect(membershipStore.delete).toHaveBeenCalledWith(NAME_HASH, 'node', internals.peerId);
     expect(members.has(sourceKey)).toBe(false);
   });

@@ -18,7 +18,6 @@ describe('membership lifecycle reconciliation after coalescing', () => {
       const entered = gate();
       const order: string[] = [];
       const persistence = new ContextGraphPersistenceCoordinator(() => false);
-      const scheduler = persistence.membership;
       const storeWrite = async () => {
         order.push('write:start');
         entered.open();
@@ -38,7 +37,7 @@ describe('membership lifecycle reconciliation after coalescing', () => {
       const member: ContextGraphMembershipRecord = {
         contextGraphId: 'cg', principalType: 'node', principalId: 'peer', status: 'active',
       };
-      const held = scheduler.enqueue('cg\0node\0peer', () => active.promise);
+      const held = persistence.enqueueMembership('cg\0node\0peer', () => active.promise);
       const upsert = () => agent.upsertContextGraphMember(member);
       const remove = () => agent.deleteContextGraphMember('cg', 'node', 'peer');
       const displaced = superseded === 'upsert' ? upsert() : remove();
@@ -54,7 +53,7 @@ describe('membership lifecycle reconciliation after coalescing', () => {
       expect(reconcile).not.toHaveBeenCalled();
       expect(order).toEqual(['write:start']);
       replacement.open();
-      await Promise.all([held, latest, scheduler.closeAndDrain()]);
+      await Promise.all([held, latest, persistence.closeMembershipAndDrain()]);
       expect(order).toEqual(['write:start', 'write:done', 'reconcile']);
       expect(reconcile).toHaveBeenCalledExactlyOnceWith('cg');
       expect(superseded === 'upsert' ? store.upsert : store.delete).not.toHaveBeenCalled();

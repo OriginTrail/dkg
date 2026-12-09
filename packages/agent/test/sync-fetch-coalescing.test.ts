@@ -236,13 +236,13 @@ describe('exact VM recovery lifecycle', () => {
       await agent.stop();
       expect((agent as any).vmReconcileRotationClosed).toBe(true);
       expect((agent as any).workLifetime.generation).toBe(initialGeneration + 1);
-      expect((agent as any).contextGraphMembershipPersistence.status().closed).toBe(true);
+      expect((agent as any).contextGraphPersistence.membershipStatus().closed).toBe(true);
 
       await agent.start();
       expect((agent as any).vmReconcileRotationClosed).toBe(false);
       expect((agent as any).workLifetime.generation).toBe(initialGeneration + 1);
       expect((agent as any).vmReconcileScheduling.snapshot().closed).toBe(false);
-      expect((agent as any).contextGraphMembershipPersistence.status().closed).toBe(false);
+      expect((agent as any).contextGraphPersistence.membershipStatus().closed).toBe(false);
       const upsertsBeforeRestartProbe = membershipUpsert.mock.calls.length;
       await agent.upsertContextGraphMember({
         contextGraphId: 'restart-membership',

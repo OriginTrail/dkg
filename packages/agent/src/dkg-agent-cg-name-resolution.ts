@@ -704,7 +704,7 @@ export class ContextGraphNameResolutionMethods extends DKGAgentBase {
         this.contextGraphBindingState.isGenerationCurrent(id, generation)
         && isContextGraphSubscriptionPersistenceTargetCurrent(captured, input, this.subscribedContextGraphs.get(id), {
           revision,
-          pendingRevisions: this.contextGraphSubscriptionPersistPendingRevisions.get(id),
+          pendingRevisions: this.contextGraphPersistence.pendingRevisionsFor(id),
           syncScoped: (this.config.syncContextGraphs ?? []).includes(id),
         })
       );
@@ -715,13 +715,13 @@ export class ContextGraphNameResolutionMethods extends DKGAgentBase {
           membershipStore: this.config.contextGraphMembershipStore,
           principalId: this.normalizeMembershipPrincipal('node', this.peerId),
           destinationCurrent,
-          queueSubscription: (sourceId, write) => this.enqueueContextGraphSubscriptionPersistWrite(sourceId, write),
-          queueMembership: (key, write) => this.enqueueContextGraphMembershipPersistWrite(key, write, { strict: true }).then(() => undefined),
+          queueSubscription: (sourceId, write) => this.contextGraphPersistence.enqueueSubscription(sourceId, write),
+          queueMembership: (key, write) => this.contextGraphPersistence.enqueueMembership(key, write, { strict: true }).then(() => undefined),
           captureSource: (row) => captureInactiveContextGraphNamePredecessor(row, destination, {
             current: (sourceId) => this.subscribedContextGraphs.get(sourceId),
             binding: this.contextGraphBindingState,
-            nextRevision: this.nextContextGraphSubscriptionPersistRevision.bind(this),
-            claimRevision: this.claimContextGraphSubscriptionPersistRevision.bind(this),
+            nextRevision: this.contextGraphPersistence.nextRevision.bind(this.contextGraphPersistence),
+            claimRevision: this.contextGraphPersistence.claimRevision.bind(this.contextGraphPersistence),
             retireRuntime: this.deleteContextGraphSubscription.bind(this),
             refreshMembership: (sourceId) => this.scheduleRfc64CatalogResponsibilityReconciliationV1(sourceId),
             clearStatus: (sourceId) => this.recordContextGraphSubscriptionClear([sourceId]),

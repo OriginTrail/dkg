@@ -491,7 +491,6 @@ import  {
   type SyncReconcilerBackoff,
 } from './dkg-agent-types.js';
 import {
-  isContextGraphSubscriptionPersistenceTargetCurrent,
   contextGraphSubscriptionClearTargets,
   continueContextGraphSubscriptionLine,
 } from './context-graph-subscription-policy.js';
@@ -516,7 +515,6 @@ import {
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { Rfc64SwmRecoveryTargetLeaseV1 } from
   './dkg-agent-rfc64-swm-recovery-runtime.js';
-import type { PersistWriteOutcome } from './keyed-persist-scheduler.js';
 import {
   createLocalContextGraphOriginMembershipRecord,
 } from
@@ -7903,7 +7901,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     const { persistence } = plan;
     if (options?.persist !== false && persistence.action !== 'skip') {
       if (this.config.contextGraphSubscriptionStore) {
-        const revision = this.nextContextGraphSubscriptionPersistRevision(contextGraphId);
+        const revision = this.contextGraphPersistence.nextRevision(contextGraphId);
         this.persistContextGraphSubscription(contextGraphId, { revision,
           preserveDormantHosting: previous?.coreHosted !== true || canonicalNext.coreHosted === true,
           retiredNamePredecessor: adoptedWire, updateRehydrationStatus: options?.updateRehydrationStatus !== false });
@@ -7945,38 +7943,17 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     this.setContextGraphSubscription(contextGraphId, { ...existing, ...patch });
   }
 
-  nextContextGraphSubscriptionPersistRevision(this: DKGAgent, id: string): number {
-    return this.contextGraphPersistence.nextRevision(id);
-  }
 
   cancelContextGraphSubscriptionPersistRevisions(this: DKGAgent, id: string): void {
     this.contextGraphSubscriptionActivations.cancel(id);
     this.contextGraphPersistence.cancelRevisions(id, !!this.config.contextGraphSubscriptionStore);
   }
 
-  claimContextGraphSubscriptionPersistRevision(this: DKGAgent, id: string, revision?: number): boolean {
-    return this.contextGraphPersistence.claimRevision(id, revision);
-  }
 
-  beginContextGraphSubscriptionPersistRevision(this: DKGAgent, id: string, revision?: number): void {
-    this.contextGraphPersistence.beginRevision(id, revision);
-  }
 
-  enqueueContextGraphSubscriptionPersistWrite(this: DKGAgent, id: string, write: () => Promise<void>): Promise<void> {
-    return this.contextGraphPersistence.enqueueSubscription(id, write);
-  }
 
-  enqueueContextGraphMembershipPersistWrite(this: DKGAgent, key: string, write: () => Promise<void>, options?: { strict?: boolean }): Promise<PersistWriteOutcome> {
-    return this.contextGraphPersistence.enqueueMembership(key, write, options);
-  }
 
-  finishContextGraphSubscriptionPersistRevision(this: DKGAgent, id: string, revision?: number): void {
-    this.contextGraphPersistence.finishRevision(id, revision);
-  }
 
-  clearContextGraphSubscriptionPersistRevisionStateIfIdle(this: DKGAgent, id: string): void {
-    this.contextGraphPersistence.clearRevisionIfIdle(id);
-  }
 
   /** Record an acknowledged durable write and its explicit activation transition. */
   recordContextGraphSubscriptionPersistence(this: DKGAgent, contextGraphId: string, persisted?: Pick<ContextGraphSubscriptionRecord, 'subscribed' | 'coreHosted'>): void {
@@ -8153,11 +8130,11 @@ export class LifecycleSyncMethods extends DKGAgentBase {
 
   persistContextGraphSubscriptionState(this: DKGAgent, contextGraphId: string): Promise<void> {
     if (!this.config.contextGraphSubscriptionStore) {
-      this.clearContextGraphSubscriptionPersistRevisionStateIfIdle(contextGraphId);
+      this.contextGraphPersistence.clearRevisionIfIdle(contextGraphId);
       return Promise.resolve();
     }
     return this.persistContextGraphSubscription(contextGraphId, {
-      revision: this.nextContextGraphSubscriptionPersistRevision(contextGraphId),
+      revision: this.contextGraphPersistence.nextRevision(contextGraphId),
       updateRehydrationStatus: false,
       preserveInactiveIntent: true,
     });
@@ -8176,45 +8153,31 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     this.invalidateListContextGraphsCache();
     const store = this.config.contextGraphSubscriptionStore;
     if (!store) {
-      this.clearContextGraphSubscriptionPersistRevisionStateIfIdle(contextGraphId);
+      this.contextGraphPersistence.clearRevisionIfIdle(contextGraphId);
       return Promise.resolve();
     }
     const sub = this.subscribedContextGraphs.get(contextGraphId);
     const generation = this.contextGraphBindingState.capture(contextGraphId);
-    const revision = options?.revision ?? this.contextGraphSubscriptionPersistRevisions.get(contextGraphId);
     const input = {
       contextGraphId, subscription: sub && { ...sub },
       syncScoped: (this.config.syncContextGraphs ?? []).includes(contextGraphId),
       preserveInactiveIntent: options?.preserveInactiveIntent,
     };
-    if (this.contextGraphPersistence.projectSubscription(input).action === 'skip') {
-      this.clearContextGraphSubscriptionPersistRevisionStateIfIdle(contextGraphId);
-      return Promise.resolve();
-    }
-    this.beginContextGraphSubscriptionPersistRevision(contextGraphId, options?.revision);
     return this.contextGraphPersistence.persistSnapshot(input, store, {
+      revision: options?.revision,
+      acknowledge: options?.updateRehydrationStatus === true
+        ? persisted => this.recordContextGraphSubscriptionPersistence(contextGraphId, persisted) : undefined,
       preserveDormantHosting: options?.preserveDormantHosting,
-      isCurrent: persistence => {
-        const current = this.subscribedContextGraphs.get(contextGraphId);
-        const retired = persistence.action === 'delete' && current === undefined;
-        return retired || (this.contextGraphBindingState.isGenerationCurrent(contextGraphId, generation)
-          && isContextGraphSubscriptionPersistenceTargetCurrent(sub, input, current, {
-            revision,
-            pendingRevisions: this.contextGraphSubscriptionPersistPendingRevisions.get(contextGraphId),
-            syncScoped: (this.config.syncContextGraphs ?? []).includes(contextGraphId),
-          }));
-      },
-      afterWrite: persistence => this.retirePersistedContextGraphNamePredecessors(input, sub, generation, revision, persistence, options?.retiredNamePredecessor),
-    }).then(outcome => {
-      if (outcome && options?.updateRehydrationStatus === true
-        && this.claimContextGraphSubscriptionPersistRevision(contextGraphId, options.revision)) {
-        this.recordContextGraphSubscriptionPersistence(contextGraphId, outcome.persisted);
-      }
-    }).catch((err) => {
+      captured: sub,
+      current: () => ({
+        subscription: this.subscribedContextGraphs.get(contextGraphId),
+        generationCurrent: this.contextGraphBindingState.isGenerationCurrent(contextGraphId, generation),
+        syncScoped: (this.config.syncContextGraphs ?? []).includes(contextGraphId),
+      }),
+      afterWrite: (persistence, revision) => this.retirePersistedContextGraphNamePredecessors(input, sub, generation, revision, persistence, options?.retiredNamePredecessor),
+    }).then(() => undefined).catch((err) => {
       this.log.warn(createOperationContext('system'),
         `Failed to persist context-graph subscription for "${contextGraphId}": ${err instanceof Error ? err.message : String(err)}`);
-    }).finally(() => {
-      this.finishContextGraphSubscriptionPersistRevision(contextGraphId, options?.revision);
     });
   }
 
@@ -8390,7 +8353,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       principalId: this.normalizeMembershipPrincipal(record.principalType, record.principalId),
     };
     const key = `${normalizedRecord.contextGraphId}\0${normalizedRecord.principalType}\0${normalizedRecord.principalId}`;
-    const write = this.enqueueContextGraphMembershipPersistWrite(
+    const write = this.contextGraphPersistence.enqueueMembership(
       key,
       () => store.upsert({ ...normalizedRecord, updatedAt: Date.now() }),
       { strict: options?.strict === true },
@@ -8435,7 +8398,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     const originPersistence = store.localOrigins;
     try {
       if (originPersistence !== undefined) {
-        await this.enqueueContextGraphMembershipPersistWrite(
+        await this.contextGraphPersistence.enqueueMembership(
           `local-origin\0${contextGraphId}`,
           () => originPersistence.recordLocalOrigin({
             contextGraphId,
@@ -8474,7 +8437,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     }
     const normalizedPrincipalId = this.normalizeMembershipPrincipal(principalType, principalId);
     const key = `${contextGraphId}\0${principalType}\0${normalizedPrincipalId}`;
-    void this.enqueueContextGraphMembershipPersistWrite(
+    void this.contextGraphPersistence.enqueueMembership(
       key,
       () => store.delete(contextGraphId, principalType, normalizedPrincipalId),
       { strict: false },
@@ -8690,7 +8653,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       contextGraphSubscriptionRehydrationPendingIds: this.contextGraphSubscriptionRehydrationPendingIds,
       contextGraphSubscriptionRehydrationSlotIds: this.contextGraphSubscriptionRehydrationSlotIds,
       contextGraphSubscriptionDormancyById: this.contextGraphSubscriptionDormancyById,
-      contextGraphSubscriptionPersistRevisions: this.contextGraphSubscriptionPersistRevisions,
+      revision: id => this.contextGraphPersistence.revision(id),
       subscribedContextGraphs: this.subscribedContextGraphs,
       log: this.log,
       recordContextGraphSubscriptionClear: this.recordContextGraphSubscriptionClear.bind(this),
@@ -9204,7 +9167,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       this.subscribedContextGraphs, persistedRows, systemContextGraphs,
     );
     const activeUserIdsWithPendingStoreWrite = store
-      ? activeUserIds.filter((id) => this.contextGraphSubscriptionPersistence.hasLane(id))
+      ? activeUserIds.filter((id) => this.contextGraphPersistence.hasSubscriptionLane(id))
       : [];
     const storeDeleteIds = [...new Set([...persistedUserIds, ...activeUserIdsWithPendingStoreWrite])];
     const total = storeDeleteIds.length;
@@ -9246,7 +9209,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       for (const id of storeDeleteIds) {
         try {
           let deleted = false;
-          await this.enqueueContextGraphSubscriptionPersistWrite(id, async () => {
+          await this.contextGraphPersistence.enqueueSubscription(id, async () => {
             const hosted = store.load ? (await store.load(id))?.coreHosted === true
               : (await store.loadAll()).some(row => row.id === id && row.coreHosted === true);
             if (hosted || this.subscribedContextGraphs.get(id)?.coreHosted === true) return;

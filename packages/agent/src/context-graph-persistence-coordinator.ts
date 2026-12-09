@@ -6,6 +6,7 @@ import { createAbortError as asSyncFetchAbortError } from './bounded-operation.j
 import type { PersistWriteOutcome } from './keyed-persist-scheduler.js';
 import { persistJoinApprovalTransaction } from './join-approval-persistence.js';
 import {
+  isContextGraphSubscriptionPersistenceTargetCurrent,
   projectContextGraphSubscriptionPersistence,
   projectContextGraphSubscriptionPersistenceWithSavedHosting,
   projectContextGraphJoinSubscriptionRecord,
@@ -21,14 +22,27 @@ import {
  * joins and sync producers until their physical drain has finished.
  */
 export class ContextGraphPersistenceCoordinator {
-  readonly membership = new ContextGraphMembershipPersistScheduler();
-  readonly subscription = new ContextGraphSubscriptionPersistScheduler();
-  readonly revisions = new Map<string, number>();
-  readonly appliedRevisions = new Map<string, number>();
-  readonly canceledRevisions = new Map<string, number>();
-  readonly pendingRevisions = new Map<string, Set<number>>();
+  private readonly membership = new ContextGraphMembershipPersistScheduler();
+  private readonly subscription = new ContextGraphSubscriptionPersistScheduler();
+  private readonly revisions = new Map<string, number>();
+  private readonly appliedRevisions = new Map<string, number>();
+  private readonly canceledRevisions = new Map<string, number>();
+  private readonly pendingRevisions = new Map<string, Set<number>>();
 
   constructor(private readonly retainRevision: (id: string) => boolean) {}
+
+  revision(id: string): number | undefined { return this.revisions.get(id); }
+  pendingRevisionsFor(id: string): ReadonlySet<number> | undefined {
+    const pending = this.pendingRevisions.get(id);
+    return pending && new Set(pending);
+  }
+  revisionIds(): readonly string[] {
+    return [...new Set([...this.revisions.keys(), ...this.appliedRevisions.keys(),
+      ...this.canceledRevisions.keys(), ...this.pendingRevisions.keys()])];
+  }
+  hasSubscriptionLane(id: string): boolean { return this.subscription.hasLane(id); }
+  subscriptionStatus() { return this.subscription.status(); }
+  membershipStatus() { return this.membership.status(); }
 
   reopen(): void {
     this.membership.reopen();
@@ -45,23 +59,45 @@ export class ContextGraphPersistenceCoordinator {
     input: Parameters<typeof projectContextGraphSubscriptionPersistence>[0],
     store: ContextGraphSubscriptionStore,
     options: {
+      revision?: number;
+      acknowledge?: (persisted?: ContextGraphSubscriptionRecord) => void;
       preserveDormantHosting?: boolean;
-      isCurrent(persistence: ReturnType<typeof projectContextGraphSubscriptionPersistence>): boolean;
-      afterWrite(persistence: ReturnType<typeof projectContextGraphSubscriptionPersistence>): Promise<void>;
+      captured: ContextGraphSub | undefined;
+      current(): { subscription: ContextGraphSub | undefined; syncScoped: boolean; generationCurrent: boolean };
+      afterWrite(persistence: ReturnType<typeof projectContextGraphSubscriptionPersistence>, revision: number | undefined): Promise<void>;
     },
   ): Promise<{ persisted?: ContextGraphSubscriptionRecord } | undefined> {
+    if (this.projectSubscription(input).action === 'skip') {
+      this.clearRevisionIfIdle(input.contextGraphId);
+      return;
+    }
+    const revision = options.revision ?? this.revision(input.contextGraphId);
+    this.beginRevision(input.contextGraphId, options.revision);
     let outcome: { persisted?: ContextGraphSubscriptionRecord } | undefined;
-    await this.enqueueSubscription(input.contextGraphId, async () => {
-      const persistence = input.subscription?.coreHosted === true
-        ? this.projectSubscription(input)
-        : await projectContextGraphSubscriptionPersistenceWithSavedHosting(input, store, options.preserveDormantHosting);
-      if (persistence.action === 'skip' || !options.isCurrent(persistence)) return;
-      if (persistence.action === 'delete') await store.delete(input.contextGraphId);
-      else await store.save(persistence.record);
-      await options.afterWrite(persistence);
-      outcome = persistence.action === 'save' ? { persisted: persistence.record } : {};
-    });
-    return outcome;
+    try {
+      await this.enqueueSubscription(input.contextGraphId, async () => {
+        const persistence = input.subscription?.coreHosted === true
+          ? this.projectSubscription(input)
+          : await projectContextGraphSubscriptionPersistenceWithSavedHosting(input, store, options.preserveDormantHosting);
+        if (persistence.action === 'skip') return;
+        const current = options.current();
+        const retired = persistence.action === 'delete' && current.subscription === undefined;
+        if (!retired && !(current.generationCurrent && isContextGraphSubscriptionPersistenceTargetCurrent(
+          options.captured, input, current.subscription,
+          { revision, pendingRevisions: this.pendingRevisions.get(input.contextGraphId), syncScoped: current.syncScoped },
+        ))) return;
+        if (persistence.action === 'delete') await store.delete(input.contextGraphId);
+        else await store.save(persistence.record);
+        await options.afterWrite(persistence, revision);
+        outcome = persistence.action === 'save' ? { persisted: persistence.record } : {};
+      });
+      if (outcome && options.acknowledge && this.claimRevision(input.contextGraphId, options.revision)) {
+        options.acknowledge(outcome.persisted);
+      }
+      return outcome;
+    } finally {
+      this.finishRevision(input.contextGraphId, options.revision);
+    }
   }
 
   async persistStrictSubscription(input: {
@@ -134,7 +170,7 @@ export class ContextGraphPersistenceCoordinator {
     return true;
   }
 
-  beginRevision(contextGraphId: string, revision?: number): void {
+  private beginRevision(contextGraphId: string, revision?: number): void {
     if (revision == null) return;
     let pending = this.pendingRevisions.get(contextGraphId);
     if (!pending) {
@@ -171,7 +207,7 @@ export class ContextGraphPersistenceCoordinator {
     return this.membership.enqueue(key, write, options);
   }
 
-  finishRevision(contextGraphId: string, revision?: number): void {
+  private finishRevision(contextGraphId: string, revision?: number): void {
     if (revision == null) return;
     const pending = this.pendingRevisions.get(contextGraphId);
     pending?.delete(revision);
