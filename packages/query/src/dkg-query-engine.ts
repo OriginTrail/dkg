@@ -1,4 +1,4 @@
-import { memoryViewPartitions, memoryViewDiscoveredGraph } from '@origintrail-official/dkg-core';
+import { memoryViewDiscoveredGraph } from '@origintrail-official/dkg-core';
 import { resolveViewGraphs, type ViewResolution } from './view-graph-resolution.js';
 export { resolveViewGraphs, type ViewResolution } from './view-graph-resolution.js';
 import { heldGraphDataset, heldGraphSelection, requiresHeldGraphDataset } from './held-graph-dataset.js';
@@ -561,7 +561,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     // by-name WM read); fanning out would broaden it across every sub-graph's
     // VM partition and return unrelated rows.
     if (fanOut) {
-      for (const sub of memoryViewPartitions(undefined, subGraphs).slice(1)) {
+      for (const sub of subGraphs) {
         const subResolution = resolveViewGraphs(view, contextGraphId, {
           agentAddress: options.agentAddress,
           subGraphName: sub,
