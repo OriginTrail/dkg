@@ -10,7 +10,7 @@ import React, { useState } from 'react';
 import { copy } from '../copy.generated.js';
 import type { CatalogAnswer, Funding, ServiceRequest, Subscription } from '../api/types.js';
 import { fmtHex, fmtTrac, modelName, sumWei, usdOf } from '../amounts.js';
-import { ErrorCard, refusalKey, relAt, sellerName } from '../shared.js';
+import { ErrorCard, refusalCopy, relAt, sellerName } from '../shared.js';
 import { StartChoiceField, type StartChoice } from '../parts/Confirm.js';
 import { priceText } from '../parts/price.js';
 import type { AddNow, Confirming } from './model.js';
@@ -53,7 +53,7 @@ export function ConfirmGate({ catalog, funding, confirming, busy, err, onConfirm
   const { plan } = confirming;
   // A funding comes with the node's dry run of it; the plan alone has none.
   const preview = confirming.kind === 'fund' ? confirming.preview : null;
-  const refusal = preview?.refusal ?? null;
+  const refusal = preview?.refusal ? refusalCopy(preview.refusal.code, preview.refusal.args) : null;
   const source = preview?.source.kind === 'account' ? copy('source.account', { id: preview.source.accountId }) : copy('source.wallet');
   const planSource = plan.source.kind === 'account' ? copy('source.account', { id: plan.source.accountId }) : copy('source.wallet');
   // What a plan change could add now, at its value: an account's discount applies when the node sends it.
@@ -109,7 +109,7 @@ export function ConfirmGate({ catalog, funding, confirming, busy, err, onConfirm
       {confirming.kind === 'plan' && current && (
         <StartChoiceField value={nowOffer ? start : 'next'} onChange={setStart} running={current.epoch} next={confirming.fromEpoch} now={nowOffer} testId="mkt-gate-start" />
       )}
-      {refusal && <div className="mkt-xs mkt-errline" data-copy={refusalKey(refusal.code)}>{copy(refusalKey(refusal.code))}</div>}
+      {refusal && <div className="mkt-xs mkt-errline" data-copy={refusal.copyKey}>{refusal.message}</div>}
       <div className="mkt-muted mkt-xs" data-copy={plan.renew ? 'gate.renew' : 'gate.renew.off'}>{plan.renew ? copy('gate.renew', { n: plan.renewUntilEpoch ?? '—', from: confirming.fromEpoch }) : copy('gate.renew.off')}</div>
       <p className="mkt-muted mkt-xs" data-copy="gate.note">{copy('gate.note')}</p>
       {err ? <ErrorCard err={err} onRetry={confirm} /> : null}

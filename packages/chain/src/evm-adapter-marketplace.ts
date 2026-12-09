@@ -280,6 +280,18 @@ export class MarketplaceMethods extends EVMChainAdapterBase {
     };
   }
 
+  async getServiceSubscriptionsVersion(): Promise<string> {
+    await this.init();
+    const ss = await this.resolveContract('ServiceSubscriptions');
+    return String(await this.readContract(ss, 'serviceSubscriptions.version', 'version'));
+  }
+
+  async getPublishingConvictionVersion(): Promise<string> {
+    await this.init();
+    const pc = await this.resolveContract('PublishingConviction');
+    return String(await this.readContract(pc, 'publishingConviction.version', 'version'));
+  }
+
   // ------------------------------------------- ServiceSubscriptionsWallet
 
   async fundFromWallet(request: WalletFundingRequest, opts?: MarketplaceWriteOptions): Promise<SubscriptionFunding> {

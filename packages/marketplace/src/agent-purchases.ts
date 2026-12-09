@@ -27,7 +27,7 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { ethers } from 'ethers';
 import { SERVICE_CLASS_QUERY, enrichEvmError, subscriptionIdOf, type Subscription } from '@origintrail-official/dkg-chain';
-import { MarketplaceRefusal, RENEWAL_MIN_SECONDS, refusalOf, type Buyer, type KeyedTopUp } from './buyer.js';
+import { BASE_CAPPED, MarketplaceRefusal, RENEWAL_MIN_SECONDS, refusalOf, type Buyer, type KeyedTopUp } from './buyer.js';
 import { liveOffers } from './catalog.js';
 import type { MarketplaceConfig } from './config.js';
 import { MIN_REQUEST_SECONDS, type Gateway } from './gateway.js';
@@ -264,7 +264,9 @@ function explained(refusal: { code: string; args: string[] }, epoch?: number): A
     QueryInferenceNotActive: () => `the marketplace is active on this chain from epoch ${a} on`,
     InvalidFundingRequest: () => (a === 'budgetCount' ? `${its} holds as many services as it can` : 'the chain does not take this funding'),
     LimitExceeded: () => `the account's grant to the buyer wallet allows ${trac(BigInt(b || '0'))} TRAC per epoch, and this would bring it to ${trac(BigInt(c || '0'))} TRAC; buy less, or the account's owner raises the limit`,
-    InsufficientAllowance: () => `the account has ${trac(BigInt(refusal.args[3] ?? '0'))} TRAC left to spend in this window; buy less`,
+    InsufficientAllowance: () => (refusal.args[4] === BASE_CAPPED
+      ? `the account has ${trac(BigInt(refusal.args[3] ?? '0'))} TRAC left for services in this window, its base capped per window; buy less, wait for the next window, or the account's owner tops it up`
+      : `the account has ${trac(BigInt(refusal.args[3] ?? '0'))} TRAC left to spend in this window; buy less`),
   };
   const detail = say[refusal.code]?.() ?? `the chain would refuse it: ${refusal.code}(${refusal.args.join(', ')})`;
   return { code: refusal.code, args: refusal.args, detail };
