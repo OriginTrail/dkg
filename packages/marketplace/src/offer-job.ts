@@ -43,6 +43,7 @@ import {
   type MarketplaceDomain,
 } from '@origintrail-official/dkg-chain';
 import { KeyedLock, writeDurably } from './journal.js';
+import { OfferingStates } from './seller-state.js';
 import {
   MARKETPLACE_NS,
   scheduledPrice,
@@ -258,6 +259,8 @@ export class OfferJob<S extends { serviceId: string } = OfferedService, O extend
   private others: Record<string, unknown> = {};
   /** service id => its last run's failure, and how many in a row. */
   private readonly failures = new Map<string, { problem: ListingProblem; message: string; count: number; retryAt: number }>();
+  /** Services asked to run now (`publishNow`), whatever their backoff: each kept until a run tries it. */
+  private readonly asked = new Set<string>();
   private readonly closed = new Set<string>();
   private readonly lock = new KeyedLock();
   private running: Promise<void> | undefined;
@@ -278,6 +281,7 @@ export class OfferJob<S extends { serviceId: string } = OfferedService, O extend
    * or a record of the graph's that does not hold an asset id and its offer as published, fails the load.
    */
   async load(): Promise<void> {
+    await this.states.load();
     let text: string;
     try {
       text = await readFile(this.file, 'utf8');
@@ -311,6 +315,28 @@ export class OfferJob<S extends { serviceId: string } = OfferedService, O extend
   publishedOf(serviceId: string): { kaId: string; offer: O } | undefined {
     const record = this.records[serviceId.toLowerCase()];
     return record && { kaId: record.kaId, offer: this.kind.fromWire(record.offer) };
+  }
+
+  private offeringStates: OfferingStates | undefined;
+
+  /** What the operator set of each offering: a paused one is kept as any other, a withdrawn one as one the settings no longer name. */
+  get states(): OfferingStates {
+    this.offeringStates ??= new OfferingStates(this.deps.dir, this.deps.log);
+    return this.offeringStates;
+  }
+
+  /**
+   * Run now for one service, its backoff dropped; the other services keep theirs. It is kept until a run comes to it,
+   * which reads then whether the service is withdrawn: so a run under way that is trying it already, and fails it
+   * meanwhile, does not put it back to a backoff (the run after it tries it again), and one that has yet to come to it
+   * tries what the operator set, never what was set when the run began.
+   */
+  publishNow(serviceId: string): void {
+    const id = serviceId.toLowerCase();
+    const failure = this.failures.get(id);
+    if (failure) failure.retryAt = 0;
+    this.asked.add(id);
+    this.poke();
   }
 
   /** Start a run beside whatever else the seller does; one asked for while one runs follows it. `now` drops the backoffs. */
@@ -348,16 +374,21 @@ export class OfferJob<S extends { serviceId: string } = OfferedService, O extend
   private async runNow(): Promise<void> {
     const gate = this.deps.seller.gate();
     const times = await this.deps.chain.getEpochTimes();
-    const services = new Map(this.deps.seller.services().map((s) => [s.serviceId.toLowerCase(), s]));
-    for (const serviceId of new Set([...services.keys(), ...Object.keys(this.records)])) {
-      const service = services.get(serviceId);
+    const named = new Map(this.deps.seller.services().map((s) => [s.serviceId.toLowerCase(), s]));
+    for (const serviceId of new Set([...named.keys(), ...Object.keys(this.records)])) {
       this.closed.delete(serviceId);
       if (!gate.open || gate.domain === undefined) {
         this.closed.add(serviceId);
         continue;
       }
       const failure = this.failures.get(serviceId);
-      if (failure && times.now < failure.retryAt) continue;
+      if (failure && times.now < failure.retryAt && !this.asked.has(serviceId)) continue;
+      // Its withdrawal read and its ask taken in one step, when its turn comes: an action taken before then is what this
+      // try publishes, and one taken after stays asked for the run after.
+      const service = this.states.withdrawn(serviceId) ? undefined : named.get(serviceId);
+      // A service added from an epoch on (its settings' `listFromEpoch`) is first published in that epoch, never before.
+      if (service !== undefined && !this.records[serviceId] && ((service as { listFromEpoch?: number }).listFromEpoch ?? 0) > times.epoch) continue;
+      this.asked.delete(serviceId);
       try {
         await this.keep(serviceId, service, { identityId: gate.identityId, domain: gate.domain }, times);
         this.failures.delete(serviceId);

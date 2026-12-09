@@ -9,7 +9,9 @@
 // node's chain, with no services while selling is off; landing needs selling
 // on. Landing and the wallets show the
 // node's money, so they take the node-admin token, as the access keys and
-// their calls do; the others take any valid token. `packages/marketplace`
+// their calls do; the others take any valid token, though a model backend's
+// words of its last failure, which may quote what a buyer's call carried, go to
+// the node-admin token alone. `packages/marketplace`
 // builds each answer (seller-reads.ts). A refusal is
 // { error, code, args?, retryable }, as on the other marketplace routes; the
 // seller's other routes answer and refuse through `answerSellerRoute` too.
@@ -23,7 +25,9 @@ import {
   readinessView,
   refusalOf,
   sellerServicesView,
+  waitingServicesOf,
   walletsView,
+  type LandingPageInput,
   type MarketplaceConfig,
   type Seller,
 } from '@origintrail-official/dkg-marketplace';
@@ -33,6 +37,7 @@ import { loadPublisherWallets } from '../../publisher-wallets.js';
 import { readLocalAgentSubscriptionAdmission } from '../context-graph-subscription-admission.js';
 import { deriveBlockExplorerUrl, jsonResponse, respondIfChainRpcTransportError, sanitizeRpcMessage } from '../http-utils.js';
 import { withNetworkMarketplaceContextGraph } from '../marketplace-network-default.js';
+import { runningMarketplaceBlock, withPendingLanding, withPendingService } from '../marketplace-saved-config.js';
 import type { RequestContext } from './context.js';
 
 const PREFIX = '/api/marketplace';
@@ -118,7 +123,8 @@ export async function admitsWithin(read: ReturnType<typeof readLocalAgentSubscri
  * whatever they admit.
  */
 async function graphOf(ctx: RequestContext): Promise<{ id: string; admitted: boolean } | null> {
-  const id = (withNetworkMarketplaceContextGraph({ marketplace: ctx.config.marketplace ?? {} }, ctx.network).marketplace as MarketplaceConfig).contextGraphId;
+  const running = runningMarketplaceBlock(ctx.config) ?? {};
+  const id = (withNetworkMarketplaceContextGraph({ marketplace: running }, ctx.network).marketplace as MarketplaceConfig).contextGraphId;
   if (typeof id !== 'string' || id.trim() === '') return null;
   return { id, admitted: await admitsWithin(readLocalAgentSubscriptionAdmission(ctx.agent, id), ADMISSION_WAIT_MS) };
 }
@@ -158,10 +164,10 @@ const readiness: SellerRead = async (ctx) => readinessView({
   peerId: ctx.agent.peerId,
 });
 
-// With selling off, the node sells no service yet: none is listed.
-const offerings: SellerRead = async (ctx) => (ctx.marketplaceSeller
-  ? sellerServicesView(ctx.marketplaceSeller, ctx.marketplaceGateway)
-  : { epoch: (await chainOf(ctx).getEpochTimes()).epoch, services: [] });
+/** The chain's explorer, for a batch's transaction: the node config's, or the one its chain id has; `null` for none. */
+export function explorerOf(ctx: RequestContext): string | null {
+  return ctx.config.blockExplorerUrl ?? deriveBlockExplorerUrl(resolveChainConfig(ctx.config, ctx.network)?.chainId) ?? null;
+}
 
 /** How long before an epoch ends the seller stops taking new calls, as the settings it started with say. */
 function stopServingSecondsOf(marketplace: unknown): number {
@@ -169,10 +175,25 @@ function stopServingSecondsOf(marketplace: unknown): number {
   return typeof seconds === 'number' ? seconds : DEFAULT_STOP_SERVING_SECONDS;
 }
 
-const landing: SellerRead = (ctx) => {
+/** What the landing page shows beside the seller: the chain's explorer, and when new calls stop, as the seller runs. */
+export function landingInputOf(ctx: RequestContext): LandingPageInput {
+  return { explorer: explorerOf(ctx), stopServingSeconds: stopServingSecondsOf(runningMarketplaceBlock(ctx.config)) };
+}
+
+// The services and landing carry the settings saved for them since the node started, which it applies once it restarts;
+// a service's saved backend address in full, and its backend's words of its last failure, for the node-admin token
+// alone. The services saved since the node started, which it serves once it restarts, are listed after those it serves.
+const offerings: SellerRead = async (ctx) => {
+  const waiting = () => waitingServicesOf(runningMarketplaceBlock(ctx.config), ctx.config.marketplace, Math.floor(Date.now() / 1_000));
+  if (!ctx.marketplaceSeller) return { epoch: (await chainOf(ctx).getEpochTimes()).epoch, services: waiting() };
+  const admin = canAdministerNode(ctx.actor.authentication);
+  const answer = await sellerServicesView(ctx.marketplaceSeller, ctx.marketplaceGateway, { nodeAdmin: admin });
+  return { ...answer, services: [...answer.services.map((s) => withPendingService(ctx.config, s, admin)), ...waiting()] };
+};
+
+const landing: SellerRead = async (ctx) => {
   adminOnly(ctx);
-  const explorer = ctx.config.blockExplorerUrl ?? deriveBlockExplorerUrl(resolveChainConfig(ctx.config, ctx.network)?.chainId) ?? null;
-  return landingPageView(sellerOf(ctx), { explorer, stopServingSeconds: stopServingSecondsOf(ctx.config.marketplace) });
+  return withPendingLanding(ctx.config, await landingPageView(sellerOf(ctx), landingInputOf(ctx)));
 };
 
 const wallets: SellerRead = async (ctx) => {

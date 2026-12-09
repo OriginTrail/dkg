@@ -15,7 +15,7 @@ const MARKETPLACE_METHODS = [
   'signBuyerGrant', 'fundFromAccount', 'topUpFromAccount', 'previewCost', 'currentWindowAllowance',
   'fundFromWallet', 'topUpFromWallet', 'approveServiceSubscriptionsWallet', 'getServiceSubscriptionsWalletAllowance',
   'getSubscription', 'getBudgets', 'subscriptionExists', 'getGrant', 'grantEnd', 'grantNonce', 'getServiceSpending',
-  'maxBudgetsPerSubscription', 'getAccountBuyers', 'listBuyerAccounts',
+  'maxBudgetsPerSubscription', 'getAccountBuyers', 'listBuyerAccounts', 'grantDigest',
   'submitReceiptBatch', 'rebroadcastReceiptBatch', 'getReceiptBatchOutcome', 'listReceiptsLanded', 'budgetLeft', 'stakeFactor', 'epochPool', 'queryInferenceGross',
   'batchState', 'nonceWord', 'budgetUsed', 'fundingIn', 'getEpochTotals', 'getNodeEpoch',
   'getShardingTableNodeId', 'getNodeEpochScore', 'profileExists', 'getNodeStake', 'getMinimumStake',
