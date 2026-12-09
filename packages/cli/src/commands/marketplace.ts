@@ -152,6 +152,18 @@ export function registerMarketplaceCommand(program: Command): void {
   cmd.command('funding').description('The buyer wallet, its balances and allowance, and the accounts it can use').action(() => call('GET', '/funding'));
   cmd.command('accounts').description('The accounts the node owns or that granted the buyer wallet').action(() => call('GET', '/accounts'));
   cmd.command('contracts').description('What a browser wallet needs to act as an account owner').action(() => call('GET', '/accounts/contracts'));
+  cmd
+    .command('owner-accounts <owner>')
+    .description("The accounts a wallet owns, as this node reads them on chain, each with the grant to the buyer wallet")
+    .action((owner: string) => call('GET', `/accounts/of/${id(owner)}`));
+  cmd
+    .command('wallet-grant <accountId>')
+    .description("What the owner's wallet sends to add the buyer wallet to its account, with the buyer wallet's consent; sends nothing")
+    .requiredOption('--owner <address>', "the account owner's wallet")
+    .requiredOption('--max-cost <trac>', 'the most one subscription may cost, in TRAC')
+    .requiredOption('--expires-at <seconds>', 'when the grant ends, in chain seconds; after the running epoch ends')
+    .action((accountId: string, opts: { owner: string; maxCost: string; expiresAt: string }) =>
+      call('POST', `/accounts/${id(accountId)}/wallet-grant`, () => ({ owner: opts.owner, ...limits(opts) })));
 
   cmd
     .command('consent <accountId>')

@@ -27,7 +27,7 @@ import { handleSellerEarnings } from './marketplace-earnings.js';
 import {
   MarketplaceRefusal,
   PlanError,
-  accountsView,
+  accountsAccessView,
   addBuyer,
   buyerConsent,
   catalogView,
@@ -69,6 +69,7 @@ import { keysRouteAnswer } from './marketplace-keys.js';
 import type { RequestContext } from './context.js';
 import { handleMarketplaceAgentRoutes, isMarketplaceAgentRoute } from './marketplace-agent.js';
 import { handleMarketplaceGatewayRoutes } from './marketplace-gateway.js';
+import { accountAccessRouteAnswer } from './marketplace-account-access.js';
 import { isMarketplaceGatewayRoute } from './marketplace-gateway-paths.js';
 import { handleMarketplaceSellerActions } from './marketplace-seller-actions.js';
 import { handleMarketplaceSellerReads } from './marketplace-seller-reads.js';
@@ -252,8 +253,10 @@ async function answer(buyer: Buyer, method: string, route: string, ctx: RequestC
   const statements = await statementsRouteAnswer(buyer, method, route, ctx);
   if (statements !== undefined) return statements;
   if (method === 'GET' && route === '/funding') return withRedactedAccountsError(await fundingView(buyer));
-  if (method === 'GET' && route === '/accounts') return withRedactedAccountsError(await accountsView(buyer));
+  if (method === 'GET' && route === '/accounts') return withRedactedAccountsError(await accountsAccessView(buyer));
   if (method === 'GET' && route === '/accounts/contracts') return contractsView(buyer);
+  const access = await accountAccessRouteAnswer(buyer, method, route, () => bodyOf(req));
+  if (access !== undefined) return access;
 
   // GET, POST /keys, PUT /keys/{keyId} and POST /keys/{keyId}/revoke: the gateway's access keys, the node admin's alone.
   const keyed = await keysRouteAnswer(method, route, ctx, () => bodyOf(req));
