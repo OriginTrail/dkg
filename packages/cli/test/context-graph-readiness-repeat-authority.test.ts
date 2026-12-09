@@ -95,6 +95,32 @@ describe('a registered public graph whose catch-up ran before its authority was 
     expect(durable).not.toHaveProperty('selectedLaneFoundInactive');
   });
 
+  it('keeps inactivity on a run that is still finishing while an active run starts and completes', async () => {
+    const { runner, member, acceptAuthority } = registeredMember();
+    member.node.answer = () => emptyAnswer();
+    // Hold the inactive run in its finalization, after its lane check and before it returns.
+    let reachedFinalization!: () => void;
+    const inactiveFinalizing = new Promise<void>((resolve) => { reachedFinalization = resolve; });
+    let releaseInactive!: () => void;
+    const inactiveReleased = new Promise<void>((resolve) => { releaseInactive = resolve; });
+    let holdNextFinalization = true;
+    (member.agent as any).refreshMetaSyncedFlags = async () => {
+      if (!holdNextFinalization) return;
+      holdNextFinalization = false;
+      reachedFinalization();
+      await inactiveReleased;
+    };
+
+    const inactive = runner.run({ contextGraphId: CG, includeSharedMemory: true });
+    await inactiveFinalizing;
+    acceptAuthority();
+    const active = await runner.run({ contextGraphId: CG, includeSharedMemory: true });
+    releaseInactive();
+
+    expect(await inactive).toMatchObject({ selectedLaneFoundInactive: true });
+    expect(active).not.toHaveProperty('selectedLaneFoundInactive');
+  });
+
   it('repeats the subscribe job once the authority is in place, and the member is proven synced', async () => {
     const { member, asked, acceptAuthority } = registeredMember();
     const api = await startRoutes(member);
