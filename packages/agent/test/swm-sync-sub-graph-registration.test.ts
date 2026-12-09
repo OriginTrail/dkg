@@ -529,8 +529,7 @@ describe('SyncedSubGraphRegistration', () => {
       admittedNames: async () => [], isKnownChildContextGraph: async () => false });
     const rows = [row(subGraphMeta), row(contextGraphSharedMemoryUri(CG, 'drafts'))];
     const committed: string[] = [];
-    const followup = (name: string, quads: readonly Quad[]) => {
-      expect(quads.some(q => q.object === `${DKG}SubGraph`)).toBe(true);
+    const followup = (name: string) => {
       committed.push(name);
     };
     await expect(registration.registerFor(CG, rows, followup)).rejects.toThrow('second registration failed');

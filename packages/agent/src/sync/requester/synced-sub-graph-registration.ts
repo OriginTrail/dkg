@@ -69,7 +69,7 @@ export class SyncedSubGraphRegistration {
    * A later failure cannot hide a successful earlier registration.
    */
   async registerFor(contextGraphId: string, stored: readonly Quad[],
-    onRegistered: (name: string, quads: readonly Quad[]) => void = () => {},
+    onRegistered: (name: string) => void = () => {},
   ): Promise<string[]> {
     const candidates = subGraphsOfStoredRows(contextGraphId, stored);
     if (candidates.size === 0) return [];
@@ -79,7 +79,10 @@ export class SyncedSubGraphRegistration {
       if (!admitted.has(subGraphName)) {
         const createdBy = [...publishers].sort()[0] ?? SYNCED_SUB_GRAPH_CREATED_BY_FALLBACK;
         if (await registerLearnedSubGraph(this.#ports, { contextGraphId, subGraphName, createdBy, timestamp: new Date() },
-          'agent.sharedMemorySync.subGraphRegistration', (quads) => onRegistered(subGraphName, quads))) registered.push(subGraphName);
+          'agent.sharedMemorySync.subGraphRegistration')) {
+          registered.push(subGraphName);
+          onRegistered(subGraphName);
+        }
       }
     }
     return registered;
