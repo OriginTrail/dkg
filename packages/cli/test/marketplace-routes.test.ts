@@ -302,8 +302,11 @@ describe('the marketplace routes', () => {
 
   it('keep the standing plan', async () => {
     expect(await api('GET', '/api/marketplace/plan')).toMatchObject({ status: 404, body: { code: 'PlanNotFound', retryable: false } });
+    // Saved as one plan decision, after any change or tick under way.
+    const decisions = vi.spyOn(buyer!, 'planDecision');
     const put = await api('PUT', '/api/marketplace/plan', plan);
     expect(put).toMatchObject({ status: 200, body: { renew: true, renewUntilEpoch: 3, next: { epoch: 1 } } });
+    expect(decisions).toHaveBeenCalledTimes(1);
     // The same plan; the next renewal's time is the chain's now, read again.
     expect({ ...(await api('GET', '/api/marketplace/plan')).body, next: undefined }).toEqual({ ...put.body, next: undefined });
     expect(await api('PUT', '/api/marketplace/plan', { ...plan, renewUntilEpoch: undefined }))

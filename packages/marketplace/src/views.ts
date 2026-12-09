@@ -18,7 +18,7 @@ import {
   type Subscription,
   type TxResult,
 } from '@origintrail-official/dkg-chain';
-import { MarketplaceRefusal, accountRefusal, renewsEpochUnderWay, type Buyer, type FundingCheck } from './buyer.js';
+import { MarketplaceRefusal, accountRefusal, renewsEpoch, type Buyer, type FundingCheck } from './buyer.js';
 import { serviceToWire, type FundingSource, type StandingPlan } from './plan.js';
 
 /** A budget's soft ceiling: calls stop at 95% of its value (RFC-27). */
@@ -109,15 +109,15 @@ export async function dryRunView(chain: MarketplaceChainAdapter, check: FundingC
 /**
  * The plan and its next renewal: the epoch the job funds next, from when, at
  * what cost, and the refusal it would meet now. No `next` once the plan ends
- * or stops renewing, or while both epochs the job can fund are funded.
+ * or stops renewing, before its first epoch, or while both epochs the job can
+ * fund are funded. `fromEpoch` is the first epoch of a plan saved from one.
  */
 export async function planView(buyer: Buyer, plan: StandingPlan) {
   const times = await buyer.chain.getEpochTimes();
   let next: { epoch: number; at: number; cost: string; costTrac: string; refusal?: string } | undefined;
   for (const epoch of [times.epoch, times.epoch + 1]) {
-    if (!plan.renew || plan.renewUntilEpoch === undefined || epoch > plan.renewUntilEpoch) break;
-    // As the renewal job decides: the epoch under way only while enough of it is left.
-    if (epoch === times.epoch && !renewsEpochUnderWay(times)) continue;
+    // As the renewal job decides.
+    if (!renewsEpoch(plan, epoch, times)) continue;
     if (await buyer.chain.subscriptionExists(subscriptionIdOf(buyer.buyerWallet, epoch))) continue;
     const check = await buyer.dryRun({ epoch, source: plan.source, services: plan.services });
     const at = epoch === times.epoch ? times.now : Math.max(times.now, times.endsAt - buyer.config.prefundLeadSeconds);
@@ -129,6 +129,7 @@ export async function planView(buyer: Buyer, plan: StandingPlan) {
     source: await sourceView(buyer.chain, plan.source),
     renew: plan.renew,
     ...(plan.renewUntilEpoch !== undefined ? { renewUntilEpoch: plan.renewUntilEpoch } : {}),
+    ...(plan.fromEpoch !== undefined ? { fromEpoch: plan.fromEpoch } : {}),
     ...(next ? { next } : {}),
   };
 }
