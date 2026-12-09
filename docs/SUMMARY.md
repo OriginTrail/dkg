@@ -93,6 +93,7 @@
 
 ## General
 
+* [Towards a quantum-resistant OriginTrail](general/towards-a-quantum-resistant-origintrail.md)
 * [Networks & RPCs](general/networks.md)
 * [Contract addresses](general/contract-addresses.md)
 * [Bridging TRAC](general/bridging-trac.md)
