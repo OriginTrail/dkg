@@ -29,7 +29,7 @@ export function sharedViewGraphSelection(
   return {
     graphs: bases.map(base => view === 'verifiable-memory' ? base : `${base}/_shared_memory`),
     graphPrefixes: bases.map(base => `${base}/${view === 'verifiable-memory' ? '_verifiable_memory' : '_shared_memory'}/`),
-    oneSegmentPrefixes: view === 'verifiable-memory' && partitions.includes(undefined) ? [`${root}/context/`] : [],
+    oneSegmentPrefixes: view === 'verifiable-memory' && partitions.some(partition => !partition) ? [`${root}/context/`] : [],
   };
 }
 
@@ -53,6 +53,8 @@ export function contextGraphRootSelection(roots: Iterable<string>): (
 
 /** A parent's authorization never grants any graph under a registered child's root. */
 export function graphBelongsToContextGraphRoots(graph: string, roots: Iterable<string>): boolean {
-  return contextGraphRootSelection(roots).some(test => test.kind === 'equals'
-    ? graph === test.iri : graph.startsWith(test.prefix));
+  for (const root of roots) {
+    if (graph === root || graph.startsWith(`${root}/`)) return true;
+  }
+  return false;
 }

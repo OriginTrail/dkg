@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import { MemoryLayer, readScope } from '@origintrail-official/dkg-core';
 import { OxigraphStore, isReadGraphMember, workingMemoryIdentityRule } from '@origintrail-official/dkg-storage';
-import { DKGQueryEngine } from '../src/dkg-query-engine.js';
+import { DKGQueryEngine, resolveViewGraphs } from '../src/dkg-query-engine.js';
 
 // Compare the real route to membership, rather than a second model of the route.
 it.each(['verifiable-memory', 'shared-working-memory'] as const)(
@@ -38,3 +38,29 @@ it.each(['verifiable-memory', 'shared-working-memory'] as const)(
     } finally { await store.close(); }
   },
 );
+
+it('an empty sub-graph name preserves root per-chain data and explicit graph pinning', async () => {
+  const contextGraphId = 'per-chain-only';
+  const root = `did:dkg:context-graph:${contextGraphId}`;
+  const store = new OxigraphStore();
+  try {
+    await store.insert([
+      { graph: `${root}/context/7`, subject: 'urn:confirmed', predicate: 'urn:probe', object: '"present"' },
+      { graph: `${root}/context/7/nested`, subject: 'urn:nested', predicate: 'urn:probe', object: '"excluded"' },
+      { graph: `${root}/_meta`, subject: `${root}/code`, predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type', object: 'http://dkg.io/ontology/SubGraph' },
+      { graph: `${root}/_meta`, subject: `${root}/code`, predicate: 'http://schema.org/name', object: '"code"' },
+    ]);
+    const engine = new DKGQueryEngine(store);
+    for (const subGraphName of [undefined, '']) {
+      const options = { contextGraphId, view: 'verifiable-memory' as const, subGraphName };
+      expect(resolveViewGraphs(options.view, contextGraphId, options).oneSegmentPrefixes).toEqual([`${root}/context/`]);
+      const answer = await engine.query('SELECT ?s WHERE { ?s <urn:probe> ?o }', options);
+      expect(answer.bindings.map(row => row.s)).toEqual(['urn:confirmed']);
+    }
+    for (const scope of [{ subGraphName: 'code' }, { verifiedGraph: 'pinned' }]) {
+      const options = { contextGraphId, view: 'verifiable-memory' as const, ...scope };
+      expect(resolveViewGraphs(options.view, contextGraphId, options).oneSegmentPrefixes).toEqual([]);
+      expect((await engine.query('SELECT ?s WHERE { ?s <urn:probe> ?o }', options)).bindings).toEqual([]);
+    }
+  } finally { await store.close(); }
+});

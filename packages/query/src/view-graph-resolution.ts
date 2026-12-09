@@ -18,6 +18,8 @@ export interface ViewResolution {
    * assertions) and verifiable-memory (multiple quorum graphs).
    */
   graphPrefixes: string[];
+  /** Prefixes whose members must have exactly one trailing path segment. */
+  oneSegmentPrefixes: string[];
 }
 
 /**
@@ -80,6 +82,7 @@ export function resolveViewGraphs(
               opts.subGraphName,
             ),
             graphPrefixes: [],
+            oneSegmentPrefixes: [],
           };
         }
         return {
@@ -90,6 +93,7 @@ export function resolveViewGraphs(
             opts.subGraphName,
           )],
           graphPrefixes: [],
+          oneSegmentPrefixes: [],
         };
       }
       // PR #1107 review (🟡): span the primary address AND every
@@ -142,11 +146,11 @@ export function resolveViewGraphs(
         // #1132's sub-graph scoping (#184/#675): one prefix per alias address,
         // each carrying the optional sub-graph suffix.
         graphPrefixes,
+        oneSegmentPrefixes: [],
       };
     }
     case 'shared-working-memory': {
-      const { graphs, graphPrefixes } = sharedViewGraphSelection(view, contextGraphId, [opts?.subGraphName]);
-      return { graphs, graphPrefixes };
+      return sharedViewGraphSelection(view, contextGraphId, [opts?.subGraphName]);
     }
     case 'verifiable-memory': {
       // `minTrust` is a verifiable-memory concept. The earlier iterations ran the
@@ -162,10 +166,10 @@ export function resolveViewGraphs(
         return {
           graphs: [contextGraphVerifiableMemoryUri(contextGraphId, opts.verifiedGraph)],
           graphPrefixes: [],
+          oneSegmentPrefixes: [],
         };
       }
-      const { graphs, graphPrefixes } = sharedViewGraphSelection(view, contextGraphId, [opts?.subGraphName]);
-      return { graphs, graphPrefixes };
+      return sharedViewGraphSelection(view, contextGraphId, [opts?.subGraphName]);
     }
   }
 }

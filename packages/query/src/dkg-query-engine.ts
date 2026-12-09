@@ -1,5 +1,5 @@
-import { memoryViewPartitions, sharedViewGraphSelection, memoryViewDiscoveredGraph } from '@origintrail-official/dkg-core';
-import { resolveViewGraphs } from './view-graph-resolution.js';
+import { memoryViewPartitions, memoryViewDiscoveredGraph } from '@origintrail-official/dkg-core';
+import { resolveViewGraphs, type ViewResolution } from './view-graph-resolution.js';
 export { resolveViewGraphs, type ViewResolution } from './view-graph-resolution.js';
 import { heldGraphDataset, heldGraphSelection, requiresHeldGraphDataset } from './held-graph-dataset.js';
 import type { ContextGraphPartitionRead, ContextGraphPartitionReadOptions } from './query-types.js';
@@ -525,13 +525,18 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       minTrust: options.minTrust ?? options._minTrust,
     });
 
-    const allGraphs = [...resolution.graphs];
-    for (const graph of resolution.graphs) fixedGraphs.add(graph);
-
-    for (const prefix of resolution.graphPrefixes) {
-      const discovered = await this.discoverGraphsByPrefix(prefix, reads);
-      allGraphs.push(...discovered);
-    }
+    const allGraphs: string[] = [];
+    const appendResolution = async (selection: ViewResolution): Promise<void> => {
+      allGraphs.push(...selection.graphs);
+      for (const graph of selection.graphs) fixedGraphs.add(graph);
+      for (const prefix of selection.graphPrefixes) {
+        allGraphs.push(...(await this.discoverGraphsByPrefix(prefix, reads)));
+      }
+      for (const prefix of selection.oneSegmentPrefixes) {
+        allGraphs.push(...(await reads.listGraphsByPrefix(prefix)).filter(graph => memoryViewDiscoveredGraph(graph, prefix, true)));
+      }
+    };
+    await appendResolution(resolution);
 
     // A by-name WM read is pinned to one assertion root to avoid sibling leaks,
     // but named-graph draft content is stored under child graphs of that exact
@@ -561,18 +566,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
           agentAddress: options.agentAddress,
           subGraphName: sub,
         });
-        allGraphs.push(...subResolution.graphs);
-        for (const graph of subResolution.graphs) fixedGraphs.add(graph);
-        for (const prefix of subResolution.graphPrefixes) {
-          allGraphs.push(...(await this.discoverGraphsByPrefix(prefix, reads)));
-        }
-      }
-    }
-
-    if (view === 'verifiable-memory' && !options.verifiedGraph) {
-      const selection = sharedViewGraphSelection(view, contextGraphId, [options.subGraphName]);
-      for (const prefix of selection.oneSegmentPrefixes) {
-        allGraphs.push(...(await reads.listGraphsByPrefix(prefix)).filter(graph => memoryViewDiscoveredGraph(graph, prefix, true)));
+        await appendResolution(subResolution);
       }
     }
 
