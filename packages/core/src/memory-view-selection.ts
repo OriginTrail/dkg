@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { contextGraphDataUri } from './constants.js';
+import { contextGraphDataUri, contextGraphSubGraphUri, contextGraphSharedMemoryUri, contextGraphVerifiableMemoryRootUri } from './constants.js';
 import type { GetView } from './memory-model.js';
 
 /** Pure graph selection shared by ordinary views and materialized read graphs. */
@@ -25,10 +25,11 @@ export function sharedViewGraphSelection(
   partitions: readonly (string | undefined)[],
 ): MemoryViewGraphSelection {
   const root = contextGraphDataUri(contextGraphId);
-  const bases = partitions.map(sub => sub ? `${root}/${sub}` : root);
+  const layer = view === 'verifiable-memory' ? contextGraphVerifiableMemoryRootUri : contextGraphSharedMemoryUri;
   return {
-    graphs: bases.map(base => view === 'verifiable-memory' ? base : `${base}/_shared_memory`),
-    graphPrefixes: bases.map(base => `${base}/${view === 'verifiable-memory' ? '_verifiable_memory' : '_shared_memory'}/`),
+    graphs: partitions.map(sub => view === 'verifiable-memory'
+      ? sub ? contextGraphSubGraphUri(contextGraphId, sub) : root : contextGraphSharedMemoryUri(contextGraphId, sub)),
+    graphPrefixes: partitions.map(sub => `${layer(contextGraphId, sub)}/`),
     oneSegmentPrefixes: view === 'verifiable-memory' && partitions.some(partition => !partition) ? [`${root}/context/`] : [],
   };
 }
