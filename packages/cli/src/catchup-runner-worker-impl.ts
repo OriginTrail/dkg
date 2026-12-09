@@ -3,13 +3,12 @@ import { parentPort } from 'node:worker_threads';
 import {
   CATCHUP_MAX_CONCURRENT_PEER_SYNCS,
   CATCHUP_STOP_ON_PROOF,
-  SwmCatchupPassTracker,
+  SwmCatchupRounds,
   catchupPassNowMs,
   catchupWaveSizes,
   createFailedPeerDurableSyncResult,
   emptySharedMemorySyncResult,
   mapWithConcurrency,
-  mergeFleetSharedMemoryDiagnostics,
   resolveSwmCatchupPassConfig,
   runCatchupPlaneWithPolicy,
   runCatchupPlanesWithPolicy,
@@ -182,15 +181,15 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
   const peersTried = new Set<string>();
   const peersResponded = new Set<string>();
   const peersSucceeded = new Set<string>();
-  const passTracker = new SwmCatchupPassTracker<SwmSnapshotCoverage>();
+  const sharedRounds = new SwmCatchupRounds();
+  const passTracker = sharedRounds.tracker;
   let deferredBackpressure = 0;
   let dataSynced = 0;
-  let sharedMemorySynced = 0;
   // Also DISTINCT peers, for the reason above — a peer that denies on every
   // pass would otherwise be counted once per pass. The agent driver already
   // models this as a set (`accessDeniedPeers`), so a scalar here additionally
   // made the two drivers disagree on the semantics of a field they both return.
-  const deniedPeers = new Set<string>();
+  const deniedPeers = sharedRounds.deniedPeerIds;
   let noProtocolPeers = 0;
   const durableRequests = new CatchupDurableRequests();
 
@@ -226,27 +225,7 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
       deferredBackpressure: 0,
       deniedPhases: 0,
     },
-    sharedMemory: {
-      snapshotPlaneIncomplete: 0,
-      fetchedMetaTriples: 0,
-      fetchedDataTriples: 0,
-      insertedMetaTriples: 0,
-      insertedDataTriples: 0,
-      bytesReceived: 0,
-      resumedPhases: 0,
-      timedOutPhases: 0,
-      completedPhases: 0,
-      checkpointAdvances: 0,
-      emptyResponses: 0,
-      droppedDataTriples: 0,
-      failedPeers: 0,
-      failedPhases: 0,
-      deferredBackpressure: 0,
-      deniedPhases: 0,
-      continuationPasses: 0,
-      replayPhaseBytesReceived: 0,
-      snapshotPhaseBytesReceived: 0,
-    },
+    sharedMemory: sharedRounds.diagnostics,
   };
 
   // Probe every connected peer for PROTOCOL_SYNC up front, bounded by the shared
@@ -516,13 +495,6 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
     // kill switch revoked its selected lane. The typed fallback still carries
     // useful ordinary progress, but it no longer speaks for the whole graph.
     const sharedFromAuthority = fromSharedMemoryAuthority && !sharedResult?.legacyFallback;
-    if (shared) {
-      passTracker.recordPeerRound(
-        peerId,
-        shared.swmCoverage,
-        sharedCompletedWithoutFailure,
-      );
-    }
     if (durable) {
       dataSynced += durable.insertedDataTriples ?? 0;
       diagnostics.durable.fetchedMetaTriples += durable.fetchedMetaTriples;
@@ -563,7 +535,6 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
     }
 
     if (shared) {
-      sharedMemorySynced += shared.insertedDataTriples ?? 0;
       const sharedForDiagnostics = shared.swmCoverage
         ? {
           ...shared,
@@ -573,10 +544,9 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
           },
         }
         : shared;
-      diagnostics.sharedMemory = mergeFleetSharedMemoryDiagnostics(
-        diagnostics.sharedMemory,
-        sharedForDiagnostics,
-      );
+      sharedRounds.fold(peerId, sharedForDiagnostics, {
+        completedWithoutFailure: sharedCompletedWithoutFailure,
+      });
       // The DIAGNOSTIC above counts every deferral, including continuation
       // ones — that is the honest observability number. The JOB-LEVEL scalar
       // below must not, and the reason is a behaviour change rather than a
@@ -760,7 +730,7 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
       units: [{
         key: request.contextGraphId,
         tracker: passTracker,
-        planeProven: () => catchupPlaneProvenByData(cleanPlaneCompletions.sharedMemory),
+        planeProven: () => sharedRounds.planeProvenByData,
       }],
       config: passConfig,
       nowMs: catchupPassNowMs,
@@ -833,6 +803,7 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
   }
 
   diagnostics.noProtocolPeers = noProtocolPeers;
+  const sharedMemorySynced = sharedRounds.diagnostics.insertedDataTriples;
   if (deferredBackpressure === 0) {
     await invoke('finalizeCatchup', request.contextGraphId, dataSynced, sharedMemorySynced);
   }
