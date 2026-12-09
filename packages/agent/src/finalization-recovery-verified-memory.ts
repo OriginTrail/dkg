@@ -15,13 +15,6 @@ export interface ExactVerifiedMemoryCopyQuery {
   readonly merkleRoot: Uint8Array;
 }
 
-/**
- * How Verified Memory holds that exact assertion. `receiptless`: chain
- * reconciliation confirmed it without recording a transaction.
- * `receipt-backed`: it records the finalization's own transaction.
- */
-export type ExactVerifiedMemoryCopy = 'receiptless' | 'receipt-backed';
-
 export const VERIFIED_MEMORY_SUPERSESSION_REASON =
   'exact assertion is already confirmed in Verified Memory';
 

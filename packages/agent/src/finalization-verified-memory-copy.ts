@@ -6,7 +6,6 @@ import { ethers } from 'ethers';
 import { resolveConfirmedGraphScopedVm, type ConfirmedGraphScopedVmResolution } from './confirmed-graph-scoped-vm-resolver.js';
 import type { ParsedGraphScopedFinalization } from './finalization-graph-envelope.js';
 import type {
-  ExactVerifiedMemoryCopy,
   ExactVerifiedMemoryCopyQuery,
 } from './finalization-recovery-verified-memory.js';
 
@@ -20,12 +19,6 @@ export type VerifiedMemoryCopyReader = () => Promise<ResolvedVerifiedMemoryCopy>
 export function replayVerifiedMemoryReader(read: VerifiedMemoryCopyReader): VerifiedMemoryCopyReader {
   let result: Promise<ResolvedVerifiedMemoryCopy> | undefined;
   return () => result ??= Promise.resolve().then(read);
-}
-
-/** Compatibility projection for callers that only need exact-copy classification. */
-export async function findExactVerifiedMemoryCopy(store: TripleStore, query: ExactVerifiedMemoryCopyQuery): Promise<ExactVerifiedMemoryCopy | undefined> {
-  const copy = await resolveExactVerifiedMemoryCopy(store, query);
-  return copy.kind === 'unmatched' ? undefined : copy.kind;
 }
 
 function optionalHex(value: Uint8Array | undefined): string | undefined {

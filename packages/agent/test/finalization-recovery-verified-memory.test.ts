@@ -22,7 +22,6 @@ import type {
 import {
   VERIFIED_MEMORY_SUPERSESSION_REASON,
   supersedeEntryHeldInVerifiedMemory,
-  type ExactVerifiedMemoryCopy,
   type ExactVerifiedMemoryCopyQuery,
 } from '../src/finalization-recovery-verified-memory.js';
 
@@ -117,7 +116,7 @@ const PREPARED: Prepared = {
  * `prepared` stands for a node that holds it.
  */
 function materializer(
-  found: (query: ExactVerifiedMemoryCopyQuery) => Promise<ExactVerifiedMemoryCopy | undefined>,
+  found: (query: ExactVerifiedMemoryCopyQuery) => Promise<ResolvedVerifiedMemoryCopy>,
   options: { prepared?: Prepared; apply?: 'applied' | 'deferred' } = {},
 ) {
   return {
@@ -126,15 +125,7 @@ function materializer(
     recoverVerifiedEvidence: async () => undefined,
     replayVerified: async () => 'promoted' as const,
     invalidateVerified: async () => 'invalidated' as const,
-    resolveVerifiedMemoryCopy: vi.fn(async (query: ExactVerifiedMemoryCopyQuery): Promise<ResolvedVerifiedMemoryCopy> => {
-      const copy = await found(query);
-      if (copy !== 'receipt-backed') return { kind: copy ?? 'unmatched' };
-      return { kind: copy, resolution: { status: 'verified', scope: createGraphKnowledgeAssetScope(UAL, '1'),
-        quads: [], publicQuadsDigest: 'fixture', envelope: {
-          assertionVersion: '1', publicTripleCount: 1, privateTripleCount: 0, assertionGraph: 'urn:fixture',
-          merkleRoot: ROOT, batchId: PACKED_KA_ID, transactionHash: message().txHash,
-        } } };
-    }),
+    resolveVerifiedMemoryCopy: vi.fn(found),
     isRetryableError: (error: unknown) => error instanceof StoreSchedulerBusyError,
   };
 }
@@ -183,7 +174,7 @@ describe('finalization recovery of an assertion already in Verified Memory', () 
     await withInbox(async (open) => {
       const store = await open();
       const { info, log } = capturingLog();
-      const fake = materializer(async () => 'receiptless' as const);
+      const fake = materializer(async () => ({ kind: 'receiptless' }));
       const recovery = new FinalizationRecovery(store, chain(), log, fake);
       await recovery.receive(liveInput());
       expect(await store.health()).toMatchObject({
@@ -233,7 +224,7 @@ describe('finalization recovery of an assertion already in Verified Memory', () 
         store,
         chain(),
         capturingLog().log,
-        materializer(async () => 'receiptless' as const),
+        materializer(async () => ({ kind: 'receiptless' })),
       );
       await recovery.receive(liveInput());
 
@@ -242,10 +233,14 @@ describe('finalization recovery of an assertion already in Verified Memory', () 
     });
   });
 
-  it.each([
-    ['does not hold the assertion', undefined],
+  it.each<[string, ResolvedVerifiedMemoryCopy]>([
+    ['does not hold the assertion', { kind: 'unmatched' }],
     // Evidence recovery owns that copy: it retries until the receipt recovers.
-    ['holds it with a receipt of its own', 'receipt-backed' as const],
+    ['holds it with a receipt of its own', { kind: 'receipt-backed', resolution: {
+      status: 'verified', scope: createGraphKnowledgeAssetScope(UAL, '1'), quads: [], publicQuadsDigest: 'fixture',
+      envelope: { assertionVersion: '1', publicTripleCount: 1, privateTripleCount: 0, assertionGraph: 'urn:fixture',
+        merkleRoot: ROOT, batchId: PACKED_KA_ID, transactionHash: message().txHash },
+    } }],
   ])('keeps the entry owed when Verified Memory %s', async (_label, copy) => {
     await withInbox(async (open) => {
       const store = await open();
@@ -321,7 +316,7 @@ describe('finalization recovery of an assertion already in Verified Memory', () 
   ) => {
     await withInbox(async (open) => {
       const store = await open();
-      const fake = materializer(async () => 'receiptless' as const, { prepared: PREPARED, apply });
+      const fake = materializer(async () => ({ kind: 'receiptless' }), { prepared: PREPARED, apply });
       const recovery = new FinalizationRecovery(store, replayChain, capturingLog().log, fake);
       await recovery.receive(liveInput());
 
