@@ -487,7 +487,9 @@ describe(`graph-set deduplication on ${endpoint ? 'Blazegraph' : 'Oxigraph'}`, {
         const result = await store.query(materializePreparedSparql(rewritten.value.prepared));
         expect(integer(result.bindings[0].n)).toBe((selective ? 1 : 500) * (repeated ? 2 : 1));
       }
-    } finally { for (const graph of selected) await store.dropGraph(graph); }
+    } finally {
+      await store.update(selected.map(graph => `DROP SILENT GRAPH <${graph}>`).join('; '));
+    }
   }, 30_000);
 
 });
