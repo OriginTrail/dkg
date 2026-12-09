@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { BlazegraphStore } from '../src/adapters/blazegraph.js';
 import { nonEmptyNamedGraphEnumerationPattern } from '../src/adapters/graph-enumeration-query.js';
@@ -6,8 +9,14 @@ import { GraphSetIndexStore } from '../src/graph-set-index-store.js';
 import { checkReadGraph, memberGraphListingQuery } from '../src/read-graph/check.js';
 import { ReadGraphCheckSchedule, startReadGraphChecks } from '../src/read-graph/check-schedule.js';
 import { withReadGraphBackgroundSlot } from '../src/read-graph/rebuild.js';
+import { missingReadGraphMethods } from '../src/read-graph/adapter-contract.js';
 import { readGraphStateCompareAndSet } from '../src/read-graph/state.js';
 import { markReadGraphDirtyUnderLock } from '../src/read-graph/dirty-mark.js';
+import { readUnstoredReadGraphMarks, useReadGraphMarkJournal } from '../src/read-graph/mark-journal.js';
+import { readGraphRegistryRecordUpdate } from '../src/read-graph/registry-record.js';
+import { startReadGraphs } from '../src/read-graph/startup.js';
+import { wrapReadGraphLayer } from '../src/read-graph/read-graph-store.js';
+import { guardReadGraphPartition } from '../src/read-graph-partition-store.js';
 import { readStoredReadGraphRow } from '../src/read-graph/stored-state.js';
 import type { QueryOptions, QueryResult } from '../src/triple-store.js';
 import { captureMetrics, readGraphCheckConformance } from './helpers/read-graph-check-conformance.js';
@@ -60,17 +69,33 @@ describe('read-graph checks under concurrent writes', () => {
     } finally { await adapter.close(); }
   });
 
-  it('reports a lost dirty-mark compare-and-set without restoring a ready mirror', async () => {
+  it('journals the newer stored generation after losing a dirty-mark compare-and-set, so restart marks it dirty', async () => {
     const { adapter, fixture, layer } = await hooked();
     const { wholeVm } = fixture.readGraphs;
+    const dataDir = mkdtempSync(join(tmpdir(), 'read-graph-lost-cas-'));
     try {
+      useReadGraphMarkJournal(layer.runtime, dataDir);
+      await adapter.update!(readGraphRegistryRecordUpdate(fixture.registry));
       await adapter.update!(readGraphStateCompareAndSet(undefined, readyRow(wholeVm, 3)));
       const mark = await layer.runtime.locks.withLocks([wholeVm], () =>
         markReadGraphDirtyUnderLock(layer.runtime, adapter, readyRow(wholeVm), {}));
       expect(mark).toMatchObject({ stored: false, error: expect.any(Error) });
       expect(layer.runtime.mirror.get(wholeVm)).toMatchObject({ state: 'dirty', generation: 2 });
       expect((await readStoredReadGraphRow(adapter, wholeVm)).row).toMatchObject({ state: 'ready', generation: 3 });
-    } finally { await adapter.close(); }
+      expect(readUnstoredReadGraphMarks(dataDir)).toEqual(new Map([[wholeVm, new Set([3])]]));
+      // With a matching registry record, only the journal prevents ready@3 from surviving startup.
+      // This planning adapter implements only its declared write methods, as in the builder startup fixture.
+      for (const method of missingReadGraphMethods(adapter, adapter.readGraphCapabilities)) {
+        Object.defineProperty(adapter, method, { value: undefined, configurable: true });
+      }
+      const restarted = guardReadGraphPartition(wrapReadGraphLayer(adapter, { backend: 'oxigraph' }));
+      expect(await startReadGraphs(restarted, { dataDir, maintains: () => true })).toEqual({ marked: 1, maintained: 1 });
+      expect((await readStoredReadGraphRow(adapter, wholeVm)).row).toMatchObject({ state: 'dirty', generation: 4 });
+      expect(readUnstoredReadGraphMarks(dataDir)).toEqual(new Map());
+    } finally {
+      await adapter.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
   });
 
   it('retries an unstored dirty mark from the stored row even when the mirror already says dirty', async () => {
