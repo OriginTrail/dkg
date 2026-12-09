@@ -38,6 +38,7 @@ import {
 import { isHubBindingNotFoundError } from '@origintrail-official/dkg-chain';
 import { canAdministerNode } from '../../auth.js';
 import { jsonResponse, readBody, respondIfChainRpcTransportError, sanitizeRpcMessage, SMALL_BODY_BYTES } from '../http-utils.js';
+import { runningMarketplaceBlock } from '../marketplace-saved-config.js';
 import type { RequestContext } from './context.js';
 import { clientSignal } from './marketplace-gateway.js';
 
@@ -136,7 +137,8 @@ export async function handleMarketplaceAgentRoutes(ctx: RequestContext, buyer: B
     return refuse(ctx, 'AgentOrOperatorRequired', "the marketplace's agent routes need an agent's token or the node operator's");
   }
   try {
-    const settings = resolveAgentSettings(ctx.config?.marketplace as MarketplaceConfig | undefined);
+    // The block the node started with: one saved since, by the settings routes or by hand, waits for the restart.
+    const settings = resolveAgentSettings((ctx.config ? runningMarketplaceBlock(ctx.config) : undefined) as MarketplaceConfig | undefined);
     const gateway = ctx.marketplaceGateway;
     if (req.method === 'GET' && path === MARKETPLACE_AGENT_ROUTES.status.path) {
       return jsonResponse(res, 200, await agentStatusView(buyer, gateway, settings));
