@@ -32,3 +32,5 @@ The TRAC token address is the same on NeuroWeb mainnet and testnet:
 ```
 
 In MetaMask (connected to NeuroWeb): open **Assets → Import tokens** → paste the address above (the other fields auto-populate) → **Add custom token**. Your TRAC balance will then display.
+
+For the latest update on TRAC held on NeuroWeb, its transfer to Ethereum custody and OriginTrail's preparations for quantum resistance, see [Towards a quantum-resistant OriginTrail](towards-a-quantum-resistant-origintrail.md).
