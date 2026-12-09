@@ -24,18 +24,37 @@
  *   `prefundLeadSeconds` of the boundary, and tops up a subscription with the
  *   plan's services it lacks. It funds or tops up the epoch under way only
  *   while enough of it is left (`renewsEpochUnderWay`): a subscription costs
- *   its full value however little of its epoch is left. A crash or a failed
- *   send heals at the next tick, since a buyer has one subscription per epoch.
- *   A renewal that fails raises an alert, once per epoch and refusal code.
+ *   its full value however little of its epoch is left. A plan saved from an
+ *   epoch on (`fromEpoch`) funds nothing before that epoch, and leaves an epoch
+ *   already funded as it is, paid under the plan before it; a plan without one
+ *   is in force at once (`renewsEpoch`, `upgradeOf`). A crash or a failed send
+ *   heals at the next tick, since a buyer has one subscription per epoch. A
+ *   renewal that fails raises an alert, once per epoch and refusal code. Ticks,
+ *   plan changes and plans put in force at once decide one at a time
+ *   (`planDecision`), so no tick acts on a plan a change is replacing, and no
+ *   change saves its plan over one saved while it was under way; and a tick
+ *   reads a subscription's budgets in the buyer's queue, once the fundings and
+ *   top-ups before it are done, so it never adds a service one of them added.
  * - **Top-ups once per key.** A top-up sent with a key (`topUpOnce`) is sent
- *   at most once for that key: a repeat gets the first answer. One whose
- *   answer was lost, by an error after its transaction may have gone or a
- *   restart, is never sent again: a repeat reads the subscription, and answers
- *   that it went through once its budgets show it, or that its outcome is
- *   still unknown (`TopUpOutcomeUnknown`). One refused before it went (its
- *   checks, or the contract in simulation) leaves the key free for a repeat.
- *   The keys of a subscription are kept until its epoch ends, when a top-up is
- *   refused anyway.
+ *   at most once for that key: a repeat gets the first answer. Its cost, what
+ *   its transaction paid, is kept with the key (`topUpOnceWithCost`), so a
+ *   repeat names the same cost. One whose answer was lost, by an error after
+ *   its transaction may have gone or a restart, is never sent again: a repeat
+ *   reads the subscription, and answers that it went through once its budgets
+ *   show it, at the cost its checks found in the buyer's queue just before it
+ *   was sent, or that its outcome is still unknown (`TopUpOutcomeUnknown`).
+ *   One that went, or that a repeat found on chain, whose answer cannot be
+ *   recorded is refused as `TopUpNotRecorded`, naming it: its key stays sent,
+ *   so a repeat reads the subscription and sends nothing twice.
+ *   One refused before it went (its checks, or the contract in simulation)
+ *   leaves the key free for a repeat. The keys of a subscription are kept
+ *   until its epoch ends, when a top-up is refused anyway. A key sent with
+ *   `keepAfterEpoch`, for a request that names its subscription as the running
+ *   epoch's (a plan change's addition), is kept for good: a repeat of that
+ *   request in a later epoch names another subscription, and is refused as a
+ *   reused key, never sent there. A key that a top-up without
+ *   `keepAfterEpoch` used first is refused to such a request, as a reused key
+ *   too: it ends with its epoch.
  *
  * Every funding is bounded by the plan, which names each epoch's budgets and
  * the last epoch to fund; by the grant's limit and expiry for an account; and
@@ -58,7 +77,7 @@ import {
 } from '@origintrail-official/dkg-chain';
 import type { ResolvedMarketplaceConfig } from './config.js';
 import { Journal } from './journal.js';
-import { budgetsOf, planDigestOf, serviceToWire, valueOf, type FundingSource, type PlannedService, type StandingPlan } from './plan.js';
+import { budgetsOf, planDigestOf, planFunds, readablePlan, serviceToWire, valueOf, type FundingSource, type PlannedService, type StandingPlan } from './plan.js';
 import type { BuyerStore } from './store.js';
 
 /**
@@ -76,26 +95,71 @@ export function renewsEpochUnderWay(times: EpochTimes): boolean {
   return left >= Math.max(RENEWAL_MIN_SECONDS, (times.endsAt - times.startsAt) * RENEWAL_MIN_SHARE);
 }
 
+/**
+ * Whether the renewal job funds `epoch`, or adds to it, while the chain is at `times`: an epoch the plan funds, the
+ * one under way only while enough of it is left. The job, the plan's next renewal and its schedule all ask this.
+ */
+export function renewsEpoch(plan: StandingPlan, epoch: number, times: EpochTimes): boolean {
+  return planFunds(plan, epoch) && (epoch !== times.epoch || renewsEpochUnderWay(times));
+}
+
+/**
+ * What the renewal job adds to a funded subscription whose budgets are `budgets`: the plan's services it lacks, for a
+ * plan in force at once. A plan saved from an epoch on adds nothing: an epoch funded before keeps what it has.
+ */
+export function upgradeOf(plan: StandingPlan, budgets: readonly { serviceId: string }[]): PlannedService[] {
+  if (plan.fromEpoch !== undefined) return [];
+  return plan.services.filter((s) => !budgets.some((b) => b.serviceId.toLowerCase() === s.serviceId));
+}
+
 /** What a top-up sent with a key answers: its transaction, or none when the chain showed it went through but not by which. */
 export interface KeyedTopUp {
   txHash: string | null;
   blockNumber: number | null;
 }
 
-/** The record of a top-up's key: sent (with the budgets before it), answered, or refused before it went. */
+/**
+ * A keyed top-up's answer with its cost (`topUpOnceWithCost`): what its transaction paid, or, when the chain showed it
+ * went through but not by which, what its checks found in the buyer's queue just before it was sent. Null for a top-up
+ * recorded before its key kept a cost.
+ */
+export interface CostedTopUp extends KeyedTopUp {
+  cost: bigint | null;
+}
+
+/**
+ * The record of a top-up's key: sent (with the budgets before it, the cost its checks found, and whether it outlives
+ * its epoch), answered (with what its transaction paid), or refused before it went. A record written before keys kept
+ * a cost has none.
+ */
 type TopUpRecord =
-  | { type: 'sent'; key: string; request: string; subscriptionId: string; epoch: number; before: Record<string, string> }
-  | { type: 'done'; key: string; txHash: string | null; blockNumber: number | null }
+  | { type: 'sent'; key: string; request: string; subscriptionId: string; epoch: number; before: Record<string, string>; cost?: string; keepAfterEpoch?: true }
+  | { type: 'done'; key: string; txHash: string | null; blockNumber: number | null; cost?: string }
   | { type: 'refused'; key: string };
 
-/** What the node knows of a key: the request it names, its epoch and budgets before it, and its answer once known. */
-type TopUpKey = { request: string; subscriptionId: string; epoch: number; before: Record<string, string>; done?: KeyedTopUp };
+/** A key's answer as its record keeps it. */
+type TopUpDone = Omit<Extract<TopUpRecord, { type: 'done' }>, 'type' | 'key'>;
+
+/** What the node knows of a key: the request it names, its epoch, budgets before it and cost, whether it outlives its epoch, and its answer once known. */
+type TopUpKey = { request: string; subscriptionId: string; epoch: number; before: Record<string, string>; cost?: string; keepAfterEpoch?: true; done?: TopUpDone };
 
 /** A refusal the buyer's checks found, named after the contract error it stands for. */
 export class MarketplaceRefusal extends Error {
   constructor(readonly code: string, readonly args: readonly string[] = []) {
     super(`${code}(${args.join(', ')})`);
     this.name = 'MarketplaceRefusal';
+  }
+}
+
+/**
+ * A keyed top-up that went, or that a repeat of its key found on chain, whose answer could not be recorded
+ * (`topUpOnceWithCost`): it names the top-up, and its key stays sent, so a repeat reads the subscription and sends
+ * nothing twice. Its message is the recording's error's.
+ */
+export class TopUpNotRecorded extends Error {
+  constructor(readonly topUp: CostedTopUp, cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+    this.name = 'TopUpNotRecorded';
   }
 }
 
@@ -148,6 +212,7 @@ export class Buyer {
   /** The last renewal outcome per epoch: `null` for success. */
   readonly renewals = new Map<number, { at: number; refusal: { code: string; args: string[] } | null }>();
   private queue: Promise<unknown> = Promise.resolve();
+  private planQueue: Promise<unknown> = Promise.resolve();
   private timer: ReturnType<typeof setInterval> | undefined;
   private ticking: Promise<void> | undefined;
   /** The keys of top-ups sent with one, in `top-ups.jsonl` beside the plan. */
@@ -220,30 +285,55 @@ export class Buyer {
   /**
    * A top-up sent at most once for `key` (the module comment's "Top-ups once per key"). A key that names another
    * request is refused with `IdempotencyKeyReused`. `beforeSend` is as for `fund`, and runs before the key is recorded
-   * as sent: a refusal there leaves the key free.
+   * as sent: a refusal there leaves the key free. `keepAfterEpoch` keeps the key after its subscription's epoch ends,
+   * for a caller that chose the subscription as the running epoch's; a key sent before without it is refused to such a
+   * caller (`IdempotencyKeyReused`).
    */
-  async topUpOnce(subscriptionId: string, services: PlannedService[], key: string, beforeSend?: () => Promise<void>): Promise<KeyedTopUp> {
+  async topUpOnce(
+    subscriptionId: string,
+    services: PlannedService[],
+    key: string,
+    beforeSend?: () => Promise<void>,
+    options: { keepAfterEpoch?: boolean } = {},
+  ): Promise<KeyedTopUp> {
+    const { txHash, blockNumber } = await this.topUpOnceWithCost(subscriptionId, services, key, beforeSend, options);
+    return { txHash, blockNumber };
+  }
+
+  /** `topUpOnce`, answered with the top-up's cost too (`CostedTopUp`): a repeat of the key names the same cost. */
+  async topUpOnceWithCost(
+    subscriptionId: string,
+    services: PlannedService[],
+    key: string,
+    beforeSend?: () => Promise<void>,
+    options: { keepAfterEpoch?: boolean } = {},
+  ): Promise<CostedTopUp> {
     const id = subscriptionId.toLowerCase();
     const request = JSON.stringify({ subscriptionId: id, services: [...services].sort(byServiceId).map(serviceToWire) });
     return this.exclusive(async () => {
       const keys = await this.topUpKeysNow();
       const kept = keys.get(key);
-      if (kept && kept.request !== request) throw new MarketplaceRefusal('IdempotencyKeyReused', [key]);
-      if (kept?.done) return kept.done;
+      // A key sent to end with its epoch is not one to keep after it: it would be free again in a later epoch.
+      if (kept && (kept.request !== request || (options.keepAfterEpoch === true && kept.keepAfterEpoch !== true))) {
+        throw new MarketplaceRefusal('IdempotencyKeyReused', [key]);
+      }
+      if (kept?.done) return costedTopUpOf(kept.done);
       if (kept) {
-        // Sent before, and its answer lost: never sent again. The budgets say whether it went through.
+        // Sent before, and its answer lost: never sent again. The budgets say whether it went through; its cost is the
+        // one its checks found before it was sent.
         if (!(await this.showsTopUp(id, kept.before, services))) throw new MarketplaceRefusal('TopUpOutcomeUnknown', [key]);
-        const done: KeyedTopUp = { txHash: null, blockNumber: null };
-        await this.recordTopUp(keys, { type: 'done', key, ...done });
-        return done;
+        const done: TopUpDone = { txHash: null, blockNumber: null, ...(kept.cost !== undefined ? { cost: kept.cost } : {}) };
+        return this.recordAnswer(keys, key, done);
       }
       let sent: SubscriptionTopUp;
       try {
-        sent = await this.sendTopUp(id, services, async (epoch, stored) => {
+        sent = await this.sendTopUp(id, services, async (epoch, stored, cost) => {
           await beforeSend?.();
           await this.recordTopUp(keys, {
             type: 'sent', key, request, subscriptionId: id, epoch,
             before: Object.fromEntries(stored.map((b) => [b.serviceId.toLowerCase(), b.value.toString()])),
+            cost: cost.toString(),
+            ...(options.keepAfterEpoch ? { keepAfterEpoch: true as const } : {}),
           });
         });
       } catch (err) {
@@ -251,30 +341,43 @@ export class Buyer {
         if (keys.has(key) && enrichEvmError(err)) await this.recordTopUp(keys, { type: 'refused', key });
         throw err;
       }
-      const done: KeyedTopUp = { txHash: sent.hash, blockNumber: sent.blockNumber };
-      await this.recordTopUp(keys, { type: 'done', key, ...done });
-      return done;
+      const done: TopUpDone = { txHash: sent.hash, blockNumber: sent.blockNumber, cost: sent.cost.toString() };
+      return this.recordAnswer(keys, key, done);
     });
   }
 
   // ------------------------------------------------------------------ job
 
-  /** Fund, prefund and top up as the plan says and the chain shows. */
+  /**
+   * Run `fn` after every plan decision before it: the job's ticks, plan changes (`changePlan`) and plans put in force at
+   * once (`savePlan`) go one at a time, so a change that adds to the running epoch and then saves its plan is never split
+   * by a tick acting on the plan it replaces, nor by a plan saved that its own would replace. Their fundings and top-ups
+   * still go through the buyer's queue, with every other.
+   */
+  planDecision<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.planQueue.then(fn, fn);
+    this.planQueue = run.catch(() => undefined);
+    return run;
+  }
+
+  /** Fund, prefund and top up as the plan says and the chain shows, as one plan decision (`planDecision`). */
   async tick(): Promise<void> {
-    const plan = await this.store.readPlan();
-    if (!plan?.renew || plan.renewUntilEpoch === undefined) return;
-    const times = await this.chain.getEpochTimes();
-    const left = times.endsAt - times.now;
-    const epochs = left <= this.config.prefundLeadSeconds ? [times.epoch, times.epoch + 1] : [times.epoch];
-    for (const epoch of epochs) {
-      if (epoch > plan.renewUntilEpoch || (epoch === times.epoch && !renewsEpochUnderWay(times))) continue;
-      try {
-        await this.renew(plan, epoch);
-        this.renewals.set(epoch, { at: times.now, refusal: null });
-      } catch (err) {
-        this.renewalFailed(epoch, times.now, err);
+    return this.planDecision(async () => {
+      const plan = await this.store.readPlan();
+      if (!plan?.renew || plan.renewUntilEpoch === undefined) return;
+      const times = await this.chain.getEpochTimes();
+      const left = times.endsAt - times.now;
+      const epochs = left <= this.config.prefundLeadSeconds ? [times.epoch, times.epoch + 1] : [times.epoch];
+      for (const epoch of epochs) {
+        if (!renewsEpoch(plan, epoch, times)) continue;
+        try {
+          await this.renew(plan, epoch);
+          this.renewals.set(epoch, { at: times.now, refusal: null });
+        } catch (err) {
+          this.renewalFailed(epoch, times.now, err);
+        }
       }
-    }
+    });
   }
 
   start(): void {
@@ -305,12 +408,13 @@ export class Buyer {
       this.deps.log?.(`[marketplace] funded epoch ${epoch}: subscription ${funded.subscriptionId}, cost ${ethers.formatEther(funded.cost)} TRAC`);
       return;
     }
-    // An upgrade: the plan's services that the subscription lacks.
-    const stored = await this.chain.getBudgets(subscriptionId);
-    const missing = plan.services.filter((s) => !stored.some((b) => b.serviceId.toLowerCase() === s.serviceId));
-    if (missing.length === 0) return;
-    const topUp = await this.topUp(subscriptionId, missing);
-    this.deps.log?.(`[marketplace] added ${missing.length} service(s) to epoch ${epoch}, cost ${ethers.formatEther(topUp.cost)} TRAC`);
+    // An upgrade: the plan's services that the subscription lacks, for a plan in force at once. The budgets are read in
+    // the buyer's queue, once the fundings and top-ups before are done: a service one of them added is not added again.
+    const added = await this.exclusive(async () => {
+      const missing = upgradeOf(plan, await this.chain.getBudgets(subscriptionId));
+      return missing.length === 0 ? undefined : { missing, topUp: await this.sendTopUp(subscriptionId, missing) };
+    });
+    if (added) this.deps.log?.(`[marketplace] added ${added.missing.length} service(s) to epoch ${epoch}, cost ${ethers.formatEther(added.topUp.cost)} TRAC`);
   }
 
   private renewalFailed(epoch: number, at: number, err: unknown): void {
@@ -324,18 +428,18 @@ export class Buyer {
     this.deps.onAlert?.({ epoch, code: refusal.code, message });
   }
 
-  /** A top-up's checks, then its send; `beforeSend` runs once nothing but the send is left. */
+  /** A top-up's checks, then its send; `beforeSend` runs once nothing but the send is left, told the cost the checks found. */
   private async sendTopUp(
     subscriptionId: string,
     services: PlannedService[],
-    beforeSend?: (epoch: number, stored: readonly ServiceBudget[]) => Promise<void>,
+    beforeSend?: (epoch: number, stored: readonly ServiceBudget[], cost: bigint) => Promise<void>,
   ): Promise<SubscriptionTopUp> {
     const { subscription, stored, additions, check } = await this.topUpCheck(subscriptionId, services);
     if (check.refusal) throw new MarketplaceRefusal(check.refusal.code, check.refusal.args);
     const planDigest = planDigestOf(subscription.epoch, this.buyerWallet, merged(stored, additions));
     const from = { from: this.buyerWallet };
     if (check.source.kind === 'wallet') await this.ensureAllowance(check.value, subscription.epoch);
-    await beforeSend?.(subscription.epoch, stored);
+    await beforeSend?.(subscription.epoch, stored, check.cost);
     return check.source.kind === 'wallet'
       ? this.chain.topUpFromWallet(subscriptionId, additions, planDigest, from)
       : this.chain.topUpFromAccount(subscriptionId, additions, planDigest, from);
@@ -352,7 +456,7 @@ export class Buyer {
 
   /**
    * The top-up keys, read once. Those of a subscription whose epoch has ended are dropped, the journal rewritten
-   * without them: a top-up of it is refused whatever its key.
+   * without them: a top-up of it is refused whatever its key. A key kept after its epoch (`keepAfterEpoch`) stays.
    */
   private topUpKeysNow(): Promise<Map<string, TopUpKey>> {
     if (!this.topUpKeys) {
@@ -360,10 +464,14 @@ export class Buyer {
         const keys = new Map<string, TopUpKey>();
         for (const r of await this.topUpLog.read()) applyTopUp(keys, r);
         const { epoch } = await this.chain.getEpochTimes();
-        const live = new Map([...keys].filter(([, k]) => k.epoch >= epoch));
+        const live = new Map([...keys].filter(([, k]) => k.epoch >= epoch || k.keepAfterEpoch === true));
         if (live.size < keys.size) {
           await this.topUpLog.replace([...live].flatMap(([key, k]): TopUpRecord[] => [
-            { type: 'sent', key, request: k.request, subscriptionId: k.subscriptionId, epoch: k.epoch, before: k.before },
+            {
+              type: 'sent', key, request: k.request, subscriptionId: k.subscriptionId, epoch: k.epoch, before: k.before,
+              ...(k.cost !== undefined ? { cost: k.cost } : {}),
+              ...(k.keepAfterEpoch ? { keepAfterEpoch: true as const } : {}),
+            },
             ...(k.done ? [{ type: 'done' as const, key, ...k.done }] : []),
           ]));
         }
@@ -383,13 +491,26 @@ export class Buyer {
     applyTopUp(keys, r);
   }
 
+  /** A key's answer, recorded: one that cannot be is refused as `TopUpNotRecorded`, naming it, and the key stays sent. */
+  private async recordAnswer(keys: Map<string, TopUpKey>, key: string, done: TopUpDone): Promise<CostedTopUp> {
+    try {
+      await this.recordTopUp(keys, { type: 'done', key, ...done });
+    } catch (err) {
+      throw new TopUpNotRecorded(costedTopUpOf(done), err);
+    }
+    return costedTopUpOf(done);
+  }
+
   /** Raise the wallet's allowance to `ServiceSubscriptionsWallet` when it cannot pay `value`. */
   private async ensureAllowance(value: bigint, epoch: number): Promise<void> {
     const allowance = await this.chain.getServiceSubscriptionsWalletAllowance(this.buyerWallet);
     if (allowance >= value) return;
-    const plan = await this.store.readPlan();
-    const planned = plan?.renew && plan.source.kind === 'wallet' && plan.renewUntilEpoch !== undefined && plan.renewUntilEpoch >= epoch
-      ? valueOf(plan.services) * BigInt(plan.renewUntilEpoch - epoch + 1)
+    // A plan.json that cannot be read as a plan counts no epochs: `value` is approved, so a plan change can replace it.
+    const plan = await readablePlan(this.store);
+    // The epochs the plan funds from this one on: none before its first.
+    const first = Math.max(epoch, plan?.fromEpoch ?? epoch);
+    const planned = plan?.renew && plan.source.kind === 'wallet' && plan.renewUntilEpoch !== undefined && plan.renewUntilEpoch >= first
+      ? valueOf(plan.services) * BigInt(plan.renewUntilEpoch - first + 1)
       : 0n;
     await this.chain.approveServiceSubscriptionsWallet(planned > value ? planned : value, { from: this.buyerWallet });
   }
@@ -507,12 +628,24 @@ const byServiceId = (a: { serviceId: string }, b: { serviceId: string }) => (Big
 
 /** A top-up key's record folded into the keys: sent, answered, or refused before it went (the key free again). */
 function applyTopUp(keys: Map<string, TopUpKey>, r: TopUpRecord): void {
-  if (r.type === 'sent') keys.set(r.key, { request: r.request, subscriptionId: r.subscriptionId, epoch: r.epoch, before: r.before });
-  else if (r.type === 'refused') keys.delete(r.key);
-  else {
+  if (r.type === 'sent') {
+    const { request, subscriptionId, epoch, before } = r;
+    keys.set(r.key, {
+      request, subscriptionId, epoch, before,
+      ...(r.cost !== undefined ? { cost: r.cost } : {}),
+      ...(r.keepAfterEpoch === true ? { keepAfterEpoch: true as const } : {}),
+    });
+  } else if (r.type === 'refused') {
+    keys.delete(r.key);
+  } else {
     const kept = keys.get(r.key);
-    if (kept) kept.done = { txHash: r.txHash, blockNumber: r.blockNumber };
+    if (kept) kept.done = { txHash: r.txHash, blockNumber: r.blockNumber, ...(r.cost !== undefined ? { cost: r.cost } : {}) };
   }
+}
+
+/** A key's answer as `topUpOnceWithCost` gives it: its cost null when its record has none. */
+function costedTopUpOf(done: TopUpDone): CostedTopUp {
+  return { txHash: done.txHash, blockNumber: done.blockNumber, cost: done.cost === undefined ? null : BigInt(done.cost) };
 }
 
 /** The budgets after a top-up: each stored one with its addition, then the new ones. */

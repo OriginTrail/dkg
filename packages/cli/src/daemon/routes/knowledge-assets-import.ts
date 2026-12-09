@@ -31,7 +31,7 @@ import {
   isDkgContentHash,
   verifyDkgContentHash,
 } from "@origintrail-official/dkg-core";
-import { findReservedSubjectPrefix, isSkolemizedUri, listAssertionScopedGraphUris, SubGraphNotFoundError } from "@origintrail-official/dkg-publisher";
+import { findReservedSubjectPrefix, isSkolemizedUri, snapshotAssertionScopedGraphs, createAssertionScopedGraphReplacement, type AssertionScopedGraphReplacement, SubGraphNotFoundError } from "@origintrail-official/dkg-publisher";
 import { deleteByPatternWithoutCount } from "@origintrail-official/dkg-storage";
 import type { RequestContext } from "./context.js";
 import {
@@ -1938,13 +1938,7 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
       //
       // First-import case: both CONSTRUCTs return zero quads (nothing
       // to preserve), and the rollback path is a no-op on both sides.
-      let dataSnapshot: Array<{
-        subject: string;
-        predicate: string;
-        object: string;
-        graph: string;
-      }> = [];
-      let dataGraphs = [assertionGraph];
+      let dataReplacement: AssertionScopedGraphReplacement;
       let metaSnapshot: Array<{
         subject: string;
         predicate: string;
@@ -1952,30 +1946,8 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
         graph: string;
       }> = [];
       try {
-        const dataResult = await agent.store.query(
-          `CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${assertionGraph}> { ?s ?p ?o } }`,
-        );
-        if (dataResult.type === "quads") {
-          // Pin the graph field to the assertion graph URI — CONSTRUCT
-          // result quads have graph="" by adapter convention, but the
-          // rollback re-insert needs to target the original graph.
-          dataSnapshot = dataResult.quads.map((q) => ({
-            ...q,
-            graph: assertionGraph,
-          }));
-        }
-        dataGraphs = await listAssertionScopedGraphUris(agent.store, assertionGraph, 'always');
-        for (const graph of dataGraphs.filter((candidate) => candidate !== assertionGraph)) {
-          const childResult = await agent.store.query(
-            `CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${graph}> { ?s ?p ?o } }`,
-          );
-          if (childResult.type === "quads") {
-            dataSnapshot.push(...childResult.quads.map((q) => ({
-              ...q,
-              graph,
-            })));
-          }
-        }
+        const snapshot = await snapshotAssertionScopedGraphs(agent.store, assertionGraph);
+        dataReplacement = createAssertionScopedGraphReplacement(agent.store, snapshot);
       } catch (err: any) {
         const message = err?.message ?? String(err);
         // Round 13 Bug 38: mark the error so the outer catch doesn't
@@ -2046,7 +2018,7 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
       // correspond to state we actually corrupted:
       //
       //  - `metaCleanupSucceeded` → restore `metaSnapshot`
-      //  - a graph added to `droppedDataGraphs` → restore its `dataSnapshot`
+      //  - successful data-family drops → restore their snapshots
       //  - insert succeeded → no rollback
       //  - `deleteByPattern` itself failed → no rollback (nothing
       //    changed, retry converges cleanly)
@@ -2055,24 +2027,13 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
       // error with every failure message, then rethrow the ORIGINAL
       // error so the 500 envelope matches what the caller experienced.
       let metaCleanupSucceeded = false;
-      let dataDropSucceeded = false;
-      const droppedDataGraphs = new Set<string>();
       try {
         await deleteByPatternWithoutCount(agent.store, {
           subject: assertionUri,
           graph: metaGraph,
         });
         metaCleanupSucceeded = true;
-        const dataGraphsToDrop = [...dataGraphs].sort((a, b) => {
-          if (a === assertionGraph) return 1;
-          if (b === assertionGraph) return -1;
-          return a.localeCompare(b);
-        });
-        for (const graph of dataGraphsToDrop) {
-          await agent.store.dropGraph(graph);
-          droppedDataGraphs.add(graph);
-          dataDropSucceeded = true;
-        }
+        await dataReplacement.drop();
         // ── Atomic multi-graph insert: rows 1-13 + rows 14-20 in one call ──
         // A single `store.insert` across two graphs — either both
         // land or neither does, per the adapter contracts.
@@ -2082,20 +2043,15 @@ export async function handleKaImportFile(ctx: RequestContext, name: string): Pro
         const rollbackErrors: string[] = [];
         // Restore each side we corrupted, in reverse order of the
         // forward sequence (insert → dropGraph → deleteByPattern).
-        // `dataSnapshot` is restored only for graphs whose `dropGraph`
+        // The data-family snapshot is restored only for graphs whose `dropGraph`
         // succeeded (before then the old data is still in the store); likewise
         // `metaSnapshot` is restored only if `deleteByPattern`
         // succeeded. On a `deleteByPattern`-only failure both flags
         // are false and no rollback fires — the state is unchanged.
-        const droppedDataSnapshot = dataSnapshot.filter((q) => droppedDataGraphs.has(q.graph));
-        if (dataDropSucceeded && droppedDataSnapshot.length > 0) {
-          try {
-            await agent.store.insert(droppedDataSnapshot);
-          } catch (dataRollbackErr: any) {
-            rollbackErrors.push(
-              `data rollback failed: ${dataRollbackErr?.message ?? dataRollbackErr}`,
-            );
-          }
+        try {
+          await dataReplacement.restoreDropped();
+        } catch (dataRollbackErr: any) {
+          rollbackErrors.push(`data rollback failed: ${dataRollbackErr?.message ?? dataRollbackErr}`);
         }
         if (metaCleanupSucceeded && metaSnapshot.length > 0) {
           try {

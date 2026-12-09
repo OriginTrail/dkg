@@ -8,6 +8,7 @@
  * `swm-owed-public-share-wiring.test.ts`).
  */
 import { expect } from 'vitest';
+import { createResolveCurrentWorkspaceGossipPayload } from '@origintrail-official/dkg-publisher';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { createOperationContext } from '@origintrail-official/dkg-core';
 import { DKGAgent } from '../../src/index.js';
@@ -98,13 +99,15 @@ export async function agentWith(options: {
   const share = async (subGraphName: string | null | undefined): Promise<string[]> => {
     sent.length = 0;
     shares += 1;
+    const bytes = new Uint8Array([1, 2, 3, shares]);
+    const payload = createResolveCurrentWorkspaceGossipPayload(bytes,
+      subGraphName === undefined ? { kind: 'unknown' } : { kind: 'known', subGraphName });
     await agent.publishWorkspaceGossip(
       graph,
-      new Uint8Array([1, 2, 3, shares]),
+      payload,
       createOperationContext('share'),
       null,
       `share-${shares}`,
-      subGraphName === undefined ? undefined : { subGraphName },
     );
     await agent.awaitInFlightSubstrateFanOuts();
     return [...sent].sort();

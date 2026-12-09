@@ -1,3 +1,4 @@
+import { migrateLegacyContextGraphReadiness } from '../context-graph-readiness-migration.js';
 import { getBoundListenMultiaddrs } from './bound-listen-addresses.js';
 import { PublicCheckpointStartup } from './public-checkpoint-startup.js';
 import { apiBindRefusal } from './api-bind-guard.js';
@@ -216,7 +217,6 @@ import { createAdmissionRecoveryCapabilityProbe, createInitialPublisherState, cr
 import { backfillVmPublishIntentIndexOnBoot } from './vm-publish-intent-backfill.js';
 import { createCatchupRunner, type CatchupJobResult, type CatchupRunner } from '../catchup-runner.js';
 import {
-  migrateLegacyContextGraphReadiness,
   reconcileConfiguredContextGraphMetadata,
   registerProjectSyncedReadinessPersistence,
   writeContextGraphReadiness,

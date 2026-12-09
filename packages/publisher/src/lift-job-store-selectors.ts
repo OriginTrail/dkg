@@ -61,6 +61,12 @@ export class LiftJobStoreSelectors {
     private readonly legacyScan = new LiftLegacyScanMemo(store, graphUri),
   ) {}
 
+  /** Raw lifecycle-key terms for a safe job id; callers retain admission and lane policy. */
+  async readStoredLifecycleKeys(jobId: string, options: QueryOptions): Promise<Set<string>> {
+    const query = `SELECT ?key WHERE { GRAPH <${this.graphUri}> { <${jobSubject(jobId)}> <${CONTROL_LIFECYCLE_KEY}> ?key } }`;
+    return new Set(expectBindings(await this.store.query(query, options)).flatMap(row => row['key'] === undefined ? [] : [row['key']]));
+  }
+
   async list(
     filter: { status?: LiftJobState; contextGraphId?: string } = {},
     options: QueryOptions = { source: 'publisher.asyncLift.list' },

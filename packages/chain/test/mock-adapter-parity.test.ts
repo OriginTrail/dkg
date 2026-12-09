@@ -72,6 +72,7 @@ const NO_CHAIN_METHODS = collectMethodNames(NoChainAdapter);
 // ChainAdapter API. Keeping this boundary explicit prevents production method
 // shape from being chosen merely to evade the runtime parity audit.
 const EVM_INTERNAL_METHODS = new Set<string>([
+  'readContractView',
   'getContextGraphNameHashResolver',
   // Shared protected transport dispatcher behind the two public browser-wallet
   // RPC capabilities. MockChainAdapter mirrors those public methods directly;

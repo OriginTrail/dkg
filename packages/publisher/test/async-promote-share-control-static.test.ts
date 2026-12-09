@@ -233,7 +233,7 @@ describe('the scanners report what they must', () => {
       "await this.store.query(sql);",
       "await this.store.query(sql, controlStoreOptions('publisher', 'publisher.asyncLift.e'));",
       "await deleteByPatternWithoutCount(this.store, pattern, { source: 'publisher.asyncPromote.f' });",
-      "await replaceSubjectAtomicallyOrFallback(store, graph, subject, quads, 'publisher.asyncPromote.g');",
+      "await replaceSubjectAtomicallyOrFallback(store, graph, subject, quads, { source: 'publisher.asyncPromote.g' });",
       "await this.store.createGraph(graph); await this.store.flush?.();",
     ].join('\n');
     expect(storeSites(fixture('fixture.ts', text)).map((s) => [s.callee, s.options])).toEqual([

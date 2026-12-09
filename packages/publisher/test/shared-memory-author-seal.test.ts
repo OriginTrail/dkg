@@ -655,6 +655,7 @@ describe('a share carries the seal its finalize wrote', () => {
       publisherPeerId: PEER_ID,
     });
     expect(promoted.gossipPayload?.message).toBeInstanceOf(Uint8Array);
+    expect(promoted.gossipPayload?.scope).toEqual({ kind: 'known', subGraphName: SUB });
 
     const receiverStore = new OxigraphStore();
     const receiver = new SharedMemoryHandler(receiverStore, new TypedEventBus());

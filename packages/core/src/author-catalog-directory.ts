@@ -1,3 +1,5 @@
+import { AuthorCatalogDirectoryError, type AuthorCatalogDirectoryErrorCode } from './author-catalog-directory-error.js';
+export { AuthorCatalogDirectoryError, type AuthorCatalogDirectoryErrorCode } from './author-catalog-directory-error.js';
 import {
   canonicalizeJson,
   parseCanonicalJson,
@@ -110,28 +112,6 @@ export type SignedAuthorCatalogDirectoryNodeEnvelopeV1 = SignedControlEnvelopeV1
   readonly payload: AuthorCatalogDirectoryNodeV1;
 };
 
-export type AuthorCatalogDirectoryErrorCode =
-  | 'catalog-directory-schema'
-  | 'catalog-directory-scalar'
-  | 'catalog-directory-type'
-  | 'catalog-directory-array'
-  | 'catalog-directory-layout'
-  | 'catalog-directory-descriptor'
-  | 'catalog-directory-scope-mismatch'
-  | 'catalog-directory-payload-too-large'
-  | 'catalog-directory-path';
-
-export class AuthorCatalogDirectoryError extends Error {
-  constructor(
-    readonly code: AuthorCatalogDirectoryErrorCode,
-    message: string,
-    options: ErrorOptions = {},
-  ) {
-    super(`[${code}] ${message}`, options);
-    this.name = 'AuthorCatalogDirectoryError';
-  }
-}
-
 interface VerifiedAuthorCatalogDirectoryPathStateV1 {
   readonly headObjectDigest: Digest32V1;
   readonly catalogScopeDigest: Digest32V1;
@@ -141,23 +121,24 @@ interface VerifiedAuthorCatalogDirectoryPathStateV1 {
   readonly descriptor: Readonly<AuthorCatalogBucketDescriptorV1>;
 }
 
-type NormalizedAuthorCatalogDirectoryPathNode =
+interface ValidatedDirectoryPathNodeFacts {
+  readonly objectDigest: string;
+  readonly firstBucketId: bigint;
+  readonly rowCount: bigint;
+  readonly payloadByteLength: bigint;
+}
+
+type NormalizedAuthorCatalogDirectoryPathNode = ValidatedDirectoryPathNodeFacts & (
   | {
       readonly kind: 'branch';
-      readonly envelope: SignedAuthorCatalogDirectoryNodeEnvelopeV1;
-      readonly payload: AuthorCatalogDirectoryNodeV1;
       readonly level: bigint;
-      readonly firstBucketId: bigint;
       readonly entries: readonly AuthorCatalogChildDescriptorV1[];
     }
   | {
       readonly kind: 'leaf';
-      readonly envelope: SignedAuthorCatalogDirectoryNodeEnvelopeV1;
-      readonly payload: AuthorCatalogDirectoryNodeV1;
       readonly level: 0n;
-      readonly firstBucketId: bigint;
       readonly entries: readonly AuthorCatalogBucketDescriptorV1[];
-    };
+    });
 
 const VERIFIED_AUTHOR_CATALOG_DIRECTORY_PATHS_V1 = new WeakMap<
   object,
@@ -180,7 +161,13 @@ export function assertAuthorCatalogDirectoryNodeScopeBindingV1(
 ): void {
   assertAuthorCatalogScopeV1(scope);
   assertAuthorCatalogDirectoryNodeV1(node, scope.bucketCount);
-  if (node.catalogScopeDigest !== computeAuthorCatalogScopeDigestV1(scope)) {
+  assertValidatedDirectoryNodeScopeBinding(node, scope, computeAuthorCatalogScopeDigestV1(scope));
+}
+
+function assertValidatedDirectoryNodeScopeBinding(
+  node: AuthorCatalogDirectoryNodeV1, scope: AuthorCatalogScopeV1, scopeDigest: Digest32V1,
+): void {
+  if (node.catalogScopeDigest !== scopeDigest) {
     fail(
       'catalog-directory-scope-mismatch',
       'directory node catalogScopeDigest does not match the contextual catalog scope',
@@ -203,20 +190,25 @@ export function assertAuthorCatalogDirectoryNodeScopeBindingV1(
 function normalizeAuthorCatalogDirectoryPathNode(
   value: unknown,
   scope: AuthorCatalogScopeV1,
+  scopeDigest: Digest32V1,
 ): NormalizedAuthorCatalogDirectoryPathNode {
   const envelope = value as SignedControlEnvelopeV1;
-  assertSignedAuthorCatalogDirectoryNodeEnvelopeV1(envelope, scope.bucketCount);
-  assertAuthorCatalogDirectoryNodeScopeBindingV1(envelope.payload, scope);
-  const payload = envelope.payload;
+  assertSignedControlEnvelope(envelope);
+  const { payload, canonicalPayload } = validateDirectoryEnvelopePayload(envelope, scope.bucketCount);
+  assertValidatedDirectoryNodeScopeBinding(payload, scope, scopeDigest);
   const level = BigInt(payload.level);
   const firstBucketId = BigInt(payload.firstBucketId);
   const entries = payload.entries;
+  const facts = {
+    objectDigest: envelope.objectDigest, firstBucketId, rowCount: sumEntryRows(entries),
+    payloadByteLength: BigInt(UTF8.encode(canonicalPayload).byteLength),
+  };
   if (level === 0n) {
     assertBucketDescriptorEntries(entries);
-    return { kind: 'leaf', envelope, payload, level: 0n, firstBucketId, entries };
+    return { ...facts, kind: 'leaf', level: 0n, entries };
   }
   assertChildDescriptorEntries(entries);
-  return { kind: 'branch', envelope, payload, level, firstBucketId, entries };
+  return { ...facts, kind: 'branch', level, entries };
 }
 
 // The structure check has already admitted only bucket descriptors at level 0
@@ -285,8 +277,7 @@ export function assertUnsignedAuthorCatalogDirectoryNodeEnvelopeV1(
   bucketCount: CountV1,
 ): asserts envelope is UnsignedAuthorCatalogDirectoryNodeEnvelopeV1 {
   assertUnsignedControlEnvelope(envelope);
-  assertEnvelopeObjectType(envelope.objectType);
-  assertAuthorCatalogDirectoryNodeV1(envelope.payload, bucketCount);
+  validateDirectoryEnvelopePayload(envelope, bucketCount);
 }
 
 export function assertSignedAuthorCatalogDirectoryNodeEnvelopeV1(
@@ -294,8 +285,15 @@ export function assertSignedAuthorCatalogDirectoryNodeEnvelopeV1(
   bucketCount: CountV1,
 ): asserts envelope is SignedAuthorCatalogDirectoryNodeEnvelopeV1 {
   assertSignedControlEnvelope(envelope);
+  validateDirectoryEnvelopePayload(envelope, bucketCount);
+}
+
+/** One directory-specific validation after the generic envelope admission. */
+function validateDirectoryEnvelopePayload(envelope: UnsignedControlEnvelopeV1, bucketCount: CountV1) {
   assertEnvelopeObjectType(envelope.objectType);
-  assertAuthorCatalogDirectoryNodeV1(envelope.payload, bucketCount);
+  const payload = envelope.payload;
+  assertAuthorCatalogDirectoryNodeStructureV1(payload, bucketCount);
+  return { payload, canonicalPayload: canonicalizeDirectoryNodeAfterStructure(payload) };
 }
 
 export function canonicalizeUnsignedAuthorCatalogDirectoryNodeEnvelopeBytesV1(
@@ -388,7 +386,7 @@ export function verifyAuthorCatalogDirectoryPathV1(
   const nodes: NormalizedAuthorCatalogDirectoryPathNode[] = [];
   const seenDigests = new Set<string>();
   for (let pathIndex = 0; pathIndex < path.length; pathIndex += 1) {
-    const node = normalizeAuthorCatalogDirectoryPathNode(path[pathIndex], scope);
+    const node = normalizeAuthorCatalogDirectoryPathNode(path[pathIndex], scope, catalogScopeDigest);
     nodes[pathIndex] = node;
     const expectedLevel = expectedHeight - BigInt(pathIndex);
     if (node.level !== expectedLevel) {
@@ -397,20 +395,20 @@ export function verifyAuthorCatalogDirectoryPathV1(
         `directory path node ${pathIndex} must have level ${expectedLevel}`,
       );
     }
-    if (seenDigests.has(node.envelope.objectDigest)) {
+    if (seenDigests.has(node.objectDigest)) {
       fail('catalog-directory-path', 'directory path must not repeat an object digest');
     }
-    seenDigests.add(node.envelope.objectDigest);
+    seenDigests.add(node.objectDigest);
   }
 
   const root = nodes[0];
-  if (root.envelope.objectDigest !== head.directoryRootDigest) {
+  if (root.objectDigest !== head.directoryRootDigest) {
     fail('catalog-directory-path', 'root objectDigest does not match directoryRootDigest');
   }
   if (root.firstBucketId !== 0n) {
     fail('catalog-directory-path', 'root directory node must start at bucket zero');
   }
-  if (sumEntryRows(root.entries) !== BigInt(head.totalRows)) {
+  if (root.rowCount !== BigInt(head.totalRows)) {
     fail('catalog-directory-path', 'root rowCount sum does not match head totalRows');
   }
 
@@ -433,20 +431,16 @@ export function verifyAuthorCatalogDirectoryPathV1(
       fail('catalog-directory-path', 'selected bucket is outside the current node range');
     }
     const selected = current.entries[Number(selectedIndex)];
-    if (selected.childDigest !== next.envelope.objectDigest) {
+    if (selected.childDigest !== next.objectDigest) {
       fail('catalog-directory-path', 'selected childDigest does not match the next path node');
     }
     if (selected.firstBucketId !== next.firstBucketId.toString()) {
       fail('catalog-directory-path', 'selected child range does not match the next path node');
     }
-    const nextPayloadBytes = canonicalizeAuthorCatalogDirectoryNodePayloadBytesV1(
-      next.payload,
-      scope.bucketCount,
-    );
-    if (BigInt(nextPayloadBytes.byteLength) !== BigInt(selected.byteLength)) {
+    if (next.payloadByteLength !== BigInt(selected.byteLength)) {
       fail('catalog-directory-path', 'selected child byteLength does not match the next path node');
     }
-    if (sumEntryRows(next.entries) !== BigInt(selected.rowCount)) {
+    if (next.rowCount !== BigInt(selected.rowCount)) {
       fail('catalog-directory-path', 'selected child rowCount does not match the next path node');
     }
   }

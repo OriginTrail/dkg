@@ -25,8 +25,8 @@
  * memory of settled names, the child context graph exclusion and the lock.
  */
 
-import { ensureSubGraphRegistration, withKeyedLocks } from '@origintrail-official/dkg-publisher';
-import { GraphManager, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
+import { registerLearnedSubGraph } from '../../learned-sub-graph-registration.js';
+import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 import { sharedMemoryGraphSubGraphName } from '../shared-memory-graphs.js';
 
 const PUBLISHER_PEER_ID = 'http://dkg.io/ontology/publisherPeerId';
@@ -80,25 +80,12 @@ export class SyncedSubGraphRegistration {
       if (this.#settled.has(key)) continue;
       if (!admitted.has(subGraphName)) {
         const createdBy = [...publishers].sort()[0] ?? SYNCED_SUB_GRAPH_CREATED_BY_FALLBACK;
-        if (await this.#registerOnce(contextGraphId, subGraphName, createdBy)) registered.push(subGraphName);
+        if (await registerLearnedSubGraph(this.#ports, { contextGraphId, subGraphName, createdBy, timestamp: new Date() },
+          'agent.sharedMemorySync.subGraphRegistration')) registered.push(subGraphName);
       }
       this.#settled.add(key);
     }
     return registered;
-  }
-
-  async #registerOnce(contextGraphId: string, subGraphName: string, createdBy: string): Promise<boolean> {
-    const { store, writeLocks, isKnownChildContextGraph } = this.#ports;
-    return withKeyedLocks(writeLocks, [`${contextGraphId}\0${subGraphName}\0sub-graph-registration`], async () => {
-      if (await isKnownChildContextGraph(contextGraphId, subGraphName)) return false;
-      await new GraphManager(store).ensureSubGraph(contextGraphId, subGraphName);
-      const { registered } = await ensureSubGraphRegistration(
-        store,
-        { contextGraphId, subGraphName, createdBy, timestamp: new Date() },
-        { source: 'agent.sharedMemorySync.subGraphRegistration' },
-      );
-      return registered;
-    });
   }
 }
 

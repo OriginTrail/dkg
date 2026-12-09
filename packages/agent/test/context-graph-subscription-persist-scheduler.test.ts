@@ -62,8 +62,8 @@ describe('ContextGraphSubscriptionPersistScheduler', () => {
     const next = scheduler.enqueue('cg', async () => { ran.push('next'); });
     const other = scheduler.enqueue('other', async () => { ran.push('other'); });
     await expect(failed).rejects.toBe(boom);
-    await expect(next).resolves.toBeUndefined();
-    await expect(other).resolves.toBeUndefined();
+    await expect(next).resolves.toBe('applied');
+    await expect(other).resolves.toBe('applied');
     expect(ran).toEqual(expect.arrayContaining(['next', 'other']));
     expect(scheduler.status()).toMatchObject({ lanes: 0, active: 0, pending: 0 });
   });
@@ -72,7 +72,7 @@ describe('ContextGraphSubscriptionPersistScheduler', () => {
     const scheduler = new ContextGraphSubscriptionPersistScheduler();
     const held = gate();
     const slow = scheduler.enqueue('cg-a', () => held.promise);
-    await expect(scheduler.enqueue('cg-b', async () => undefined)).resolves.toBeUndefined();
+    await expect(scheduler.enqueue('cg-b', async () => undefined)).resolves.toBe('applied');
     expect(scheduler.hasLane('cg-a')).toBe(true);
     held.open();
     await slow;
@@ -139,6 +139,6 @@ describe('ContextGraphSubscriptionPersistScheduler', () => {
     await Promise.all([write, drained]);
     scheduler.reopenIfClosed();
     expect(scheduler.status().closed).toBe(false);
-    await expect(scheduler.enqueue('cg', async () => undefined)).resolves.toBeUndefined();
+    await expect(scheduler.enqueue('cg', async () => undefined)).resolves.toBe('applied');
   });
 });

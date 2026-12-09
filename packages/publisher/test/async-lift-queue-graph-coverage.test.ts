@@ -164,7 +164,7 @@ const QUEUE_FILES: Readonly<Record<string, QueueFile>> = {
     role: 'sites',
     labels: [L('list'), L('reconciliationInventory'), L('findActiveVmPublish'), L('ensureVmPublishIntentIndex'), L('nextAccepted'),
       L('claimCandidates')].sort(),
-    storeCalls: ['query', 'query', 'query', 'query', 'query', 'query'],
+    storeCalls: ['query', 'query', 'query', 'query', 'query', 'query', 'query'],
   },
   'packages/publisher/src/lift-job-listing-selectors.ts': {
     role: 'sites',
@@ -175,8 +175,8 @@ const QUEUE_FILES: Readonly<Record<string, QueueFile>> = {
   'packages/publisher/src/async-lift-guarded-clear.ts': {
     role: 'sites',
     labels: [L('clear.keys'), L('clear.siblings')].sort(),
-    storeCalls: ['query'],
-    note: 'P11: bulk clear\'s sibling read, whose label is issued through the selectors by the publisher; #3562: the read of the job\'s stored lifecycle-key triples, its one store call',
+    storeCalls: [],
+    note: 'Bulk clear declares its sibling and raw lifecycle-key labels; both reads run through the selectors with publisher control options.',
   },
   'packages/publisher/src/async-lift-retention-access.ts': {
     role: 'sites',
