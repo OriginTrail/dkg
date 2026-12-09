@@ -7,6 +7,8 @@ import { checkReadGraph, memberGraphListingQuery } from '../src/read-graph/check
 import { ReadGraphCheckSchedule, startReadGraphChecks } from '../src/read-graph/check-schedule.js';
 import { withReadGraphBackgroundSlot } from '../src/read-graph/rebuild.js';
 import { readGraphStateCompareAndSet } from '../src/read-graph/state.js';
+import { markReadGraphDirtyUnderLock } from '../src/read-graph/dirty-mark.js';
+import { readStoredReadGraphRow } from '../src/read-graph/stored-state.js';
 import type { QueryOptions, QueryResult } from '../src/triple-store.js';
 import { captureMetrics, readGraphCheckConformance } from './helpers/read-graph-check-conformance.js';
 import { AGENT, layerFixture, layeredStore, q, readyRow } from './helpers/read-graph-layer-conformance.js';
@@ -45,6 +47,49 @@ const isMissingProbe = (sparql: string) => sparql.startsWith('ASK {') && sparql.
 const isMemberEnumeration = (sparql: string) => sparql.startsWith('SELECT ?g WHERE { GRAPH ?g {}');
 
 describe('read-graph checks under concurrent writes', () => {
+  it('bounds read-graph sampling by rows without sorting, deduplicating or skipping a graph prefix', async () => {
+    const { adapter, fixture, store } = await hooked();
+    const { wholeVm } = fixture.readGraphs;
+    const query = vi.spyOn(adapter, 'query');
+    try {
+      expect((await checkReadGraph(store, wholeVm, 'sampled', { sampleGraphs: 0, sampleSubjects: 2 })).outcome).toBe('consistent');
+      const samples = query.mock.calls.filter(([text]) => text.startsWith('SELECT ?s WHERE'));
+      expect(samples).toHaveLength(1);
+      expect(samples[0]![0]).toBe(`SELECT ?s WHERE { GRAPH <${wholeVm}> { ?s ?p ?o } } LIMIT 2`);
+      expect(samples[0]![1]).toMatchObject({ priority: 'background', source: 'storage.readGraphCheck' });
+    } finally { await adapter.close(); }
+  });
+
+  it('reports a lost dirty-mark compare-and-set without restoring a ready mirror', async () => {
+    const { adapter, fixture, layer } = await hooked();
+    const { wholeVm } = fixture.readGraphs;
+    try {
+      await adapter.update!(readGraphStateCompareAndSet(undefined, readyRow(wholeVm, 3)));
+      const mark = await layer.runtime.locks.withLocks([wholeVm], () =>
+        markReadGraphDirtyUnderLock(layer.runtime, adapter, readyRow(wholeVm), {}));
+      expect(mark).toMatchObject({ stored: false, error: expect.any(Error) });
+      expect(layer.runtime.mirror.get(wholeVm)).toMatchObject({ state: 'dirty', generation: 2 });
+      expect((await readStoredReadGraphRow(adapter, wholeVm)).row).toMatchObject({ state: 'ready', generation: 3 });
+    } finally { await adapter.close(); }
+  });
+
+  it('retries an unstored dirty mark from the stored row even when the mirror already says dirty', async () => {
+    const { adapter, fixture, layer } = await hooked();
+    const { wholeVm } = fixture.readGraphs;
+    try {
+      await adapter.update!(readGraphStateCompareAndSet(undefined, readyRow(wholeVm)));
+      const failure = new Error('store unavailable');
+      vi.spyOn(adapter, 'update').mockRejectedValueOnce(failure);
+      const mark = () => layer.runtime.locks.withLocks([wholeVm], () => markReadGraphDirtyUnderLock(
+        layer.runtime, adapter, layer.runtime.mirror.get(wholeVm)!, {}, 'stored',
+      ));
+      expect(await mark()).toEqual({ stored: false, error: failure });
+      expect(layer.runtime.mirror.get(wholeVm)).toMatchObject({ state: 'dirty', generation: 2 });
+      expect(await mark()).toEqual({ stored: true });
+      expect((await readStoredReadGraphRow(adapter, wholeVm)).row).toMatchObject({ state: 'dirty', generation: 2 });
+    } finally { await adapter.close(); }
+  });
+
   it('lists member graphs in the form the adapter lists its graphs with, so the store narrows the list', () => {
     const root = 'did:dkg:context-graph:listing';
     const under = `FILTER(?g = <${root}> || STRSTARTS(STR(?g), "${root}/"))`;

@@ -91,10 +91,10 @@ import {
 } from './registry-recognition.js';
 import { readGraphBackendIdentity, readGraphBackendRuntime, type ReadGraphBackendRuntime } from './runtime.js';
 import { keepsAnyReadGraph, type ReadGraphModes, type ViewSemanticsSettings } from './settings.js';
-import { noteUnstoredReadGraphMark } from './mark-journal.js';
+import { markReadGraphDirtyUnderLock, noteUnstoredDirtyMark } from './dirty-mark.js';
 import { syncReadGraphRuntimeWithRecovery } from './recovery.js';
 import { ReadGraphsUnsupportedError } from './read-graphs-unsupported.js';
-import { nextReadGraphState, readGraphStateMarkDirty, type ReadGraphStateRow } from './state.js';
+import { nextReadGraphState, readGraphStateMarkDirty } from './state.js';
 import type { ReadGraphTarget } from './statements.js';
 import {
   joinReadGraphWriteChanges,
@@ -162,16 +162,6 @@ export class ReadGraphMaintenanceError extends Error implements StoreOperationOu
 interface MaintainedReadGraph {
   readonly target: ReadGraphTarget;
   readonly members: ReadonlySet<string>;
-}
-
-/**
- * Journal a dirty mark the store did not take, from the mirror's row before
- * the mark. A row the mirror already held dirty can be one mark ahead of a
- * stored row that still says ready, after a registry fence or a mark the
- * store refused earlier, so the generation before it is journaled.
- */
-function noteUnstoredDirtyMark(runtime: ReadGraphBackendRuntime, row: ReadGraphStateRow): void {
-  noteUnstoredReadGraphMark(runtime, row.readGraph, row.state === 'dirty' ? row.generation - 1 : row.generation);
 }
 
 /** The read-graph layer over one adapter. See the module documentation. */
@@ -647,15 +637,10 @@ export class ReadGraphStore implements TripleStoreDecorator {
   /** Mark read graphs dirty: in the mirror first, then in the store. */
   private async markDirty(readGraphs: readonly string[]): Promise<void> {
     for (const readGraph of readGraphs) {
-      endReadGraphFences(this.runtime, [readGraph]);
       const row = this.runtime.mirror.get(readGraph);
-      if (!row) continue;
-      if (row.state !== 'dirty') this.runtime.mirror.set(nextReadGraphState(row, { kind: 'mark-dirty' })!);
-      // From whatever row is stored, and even when the mirror already says dirty: an earlier mark may not have
-      // reached the store, and a fence never does. If this request fails as well, a rebuild starts from the
-      // stored row, and the journal keeps the mark for a start-up.
-      await this.innerStore.update?.(readGraphStateMarkDirty(readGraph), { source: 'storage.readGraphDirtyMark' })
-        .catch(() => noteUnstoredDirtyMark(this.runtime, row));
+      if (row) await markReadGraphDirtyUnderLock(
+        this.runtime, this.innerStore, row, { source: 'storage.readGraphDirtyMark' }, 'stored',
+      );
     }
   }
 
