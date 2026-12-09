@@ -8174,7 +8174,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         generationCurrent: this.contextGraphBindingState.isGenerationCurrent(contextGraphId, generation),
         syncScoped: (this.config.syncContextGraphs ?? []).includes(contextGraphId),
       }),
-      afterWrite: (persistence, revision) => this.retirePersistedContextGraphNamePredecessors(input, sub, generation, revision, persistence, options?.retiredNamePredecessor),
+      afterWrite: (persistence, targetCurrent) => this.retirePersistedContextGraphNamePredecessors(input, persistence, targetCurrent, options?.retiredNamePredecessor),
     }).then(() => undefined).catch((err) => {
       this.log.warn(createOperationContext('system'),
         `Failed to persist context-graph subscription for "${contextGraphId}": ${err instanceof Error ? err.message : String(err)}`);

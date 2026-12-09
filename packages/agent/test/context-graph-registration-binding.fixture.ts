@@ -1,3 +1,4 @@
+import { ContextGraphPersistenceCoordinator } from '../src/context-graph-persistence-coordinator.js';
 import { createTestSubscriptionActivations } from './_helpers/subscription-activation-owner.js';
 import { AgentWorkLifetime } from '../src/agent-work-lifetime.js';
 import { vi } from 'vitest';
@@ -37,8 +38,6 @@ type BindingAgentMethods = Pick<DKGAgent,
   | 'ensureContextGraphLocal'
   | 'persistJoinApprovalStateStrict'
   | 'normalizeMembershipPrincipal'
-  | 'enqueueContextGraphMembershipPersistWrite'
-  | 'enqueueContextGraphSubscriptionPersistWrite'
 >;
 
 /**
@@ -125,6 +124,7 @@ export function selectedFixture(resolved: bigint | null = 42n) {
     cooldown: { deleteProvider: () => undefined },
   });
   const agent = createBindingAgentHarness({
+    contextGraphPersistence: new ContextGraphPersistenceCoordinator(() => true),
     store: { query } as unknown as TripleStore,
     chain,
     rfc64BackgroundWorkDispatcherV1: new Rfc64BackgroundWorkDispatcherV1(),

@@ -32,10 +32,6 @@ export class ContextGraphPersistenceCoordinator {
   constructor(private readonly retainRevision: (id: string) => boolean) {}
 
   revision(id: string): number | undefined { return this.revisions.get(id); }
-  pendingRevisionsFor(id: string): ReadonlySet<number> | undefined {
-    const pending = this.pendingRevisions.get(id);
-    return pending && new Set(pending);
-  }
   revisionIds(): readonly string[] {
     return [...new Set([...this.revisions.keys(), ...this.appliedRevisions.keys(),
       ...this.canceledRevisions.keys(), ...this.pendingRevisions.keys()])];
@@ -64,7 +60,7 @@ export class ContextGraphPersistenceCoordinator {
       preserveDormantHosting?: boolean;
       captured: ContextGraphSub | undefined;
       current(): { subscription: ContextGraphSub | undefined; syncScoped: boolean; generationCurrent: boolean };
-      afterWrite(persistence: ReturnType<typeof projectContextGraphSubscriptionPersistence>, revision: number | undefined): Promise<void>;
+      afterWrite(persistence: ReturnType<typeof projectContextGraphSubscriptionPersistence>, targetCurrent: () => boolean): Promise<void>;
     },
   ): Promise<{ persisted?: ContextGraphSubscriptionRecord } | undefined> {
     if (this.projectSubscription(input).action === 'skip') {
@@ -72,6 +68,13 @@ export class ContextGraphPersistenceCoordinator {
       return;
     }
     const revision = options.revision ?? this.revision(input.contextGraphId);
+    const targetCurrent = () => {
+      const current = options.current();
+      return current.generationCurrent && isContextGraphSubscriptionPersistenceTargetCurrent(
+        options.captured, input, current.subscription,
+        { revision, pendingRevisions: this.pendingRevisions.get(input.contextGraphId), syncScoped: current.syncScoped },
+      );
+    };
     this.beginRevision(input.contextGraphId, options.revision);
     let outcome: { persisted?: ContextGraphSubscriptionRecord } | undefined;
     try {
@@ -82,13 +85,10 @@ export class ContextGraphPersistenceCoordinator {
         if (persistence.action === 'skip') return;
         const current = options.current();
         const retired = persistence.action === 'delete' && current.subscription === undefined;
-        if (!retired && !(current.generationCurrent && isContextGraphSubscriptionPersistenceTargetCurrent(
-          options.captured, input, current.subscription,
-          { revision, pendingRevisions: this.pendingRevisions.get(input.contextGraphId), syncScoped: current.syncScoped },
-        ))) return;
+        if (!retired && !targetCurrent()) return;
         if (persistence.action === 'delete') await store.delete(input.contextGraphId);
         else await store.save(persistence.record);
-        await options.afterWrite(persistence, revision);
+        await options.afterWrite(persistence, targetCurrent);
         outcome = persistence.action === 'save' ? { persisted: persistence.record } : {};
       });
       if (outcome && options.acknowledge && this.claimRevision(input.contextGraphId, options.revision)) {

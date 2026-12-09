@@ -63,7 +63,6 @@ import {
   type ContextGraphNameTarget,
 } from './context-graph-name-resolver.js';
 import {
-  isContextGraphSubscriptionPersistenceTargetCurrent,
   projectContextGraphSubscriptionPersistence,
   type ContextGraphSubscriptionPersistenceProjection,
 } from './context-graph-subscription-policy.js';
@@ -690,24 +689,14 @@ export class ContextGraphNameResolutionMethods extends DKGAgentBase {
   async retirePersistedContextGraphNamePredecessors(
     this: DKGAgent,
     input: Parameters<typeof projectContextGraphSubscriptionPersistence>[0],
-    captured: ContextGraphSub | undefined,
-    generation: number,
-    revision: number | undefined,
     persistence: ContextGraphSubscriptionPersistenceProjection,
+    destinationCurrent: () => boolean,
     retired?: Pick<ContextGraphSubscriptionRecord, 'id' | 'onChainId' | 'onChainHash' | 'coreHosted'>,
   ): Promise<void> {
     try {
       const store = this.config.contextGraphSubscriptionStore;
       const id = input.contextGraphId;
       if (!store || !input.subscription || persistence.action === 'skip') return;
-      const destinationCurrent = () => (
-        this.contextGraphBindingState.isGenerationCurrent(id, generation)
-        && isContextGraphSubscriptionPersistenceTargetCurrent(captured, input, this.subscribedContextGraphs.get(id), {
-          revision,
-          pendingRevisions: this.contextGraphPersistence.pendingRevisionsFor(id),
-          syncScoped: (this.config.syncContextGraphs ?? []).includes(id),
-        })
-      );
       const destination = { ...input.subscription, id };
       await retireCommittedContextGraphNamePredecessors(destination,
         persistence.action === 'save' && persistence.record.coreHosted === true, retired, {

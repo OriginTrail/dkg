@@ -774,14 +774,6 @@ describe('cold current-state Context Graph name binding', () => {
       },
     };
     fixture.agent.normalizeMembershipPrincipal = (_type: string, id: string) => id.toLowerCase();
-    fixture.agent.enqueueContextGraphMembershipPersistWrite = (
-      _key: string,
-      work: () => Promise<void>,
-    ) => work();
-    fixture.agent.enqueueContextGraphSubscriptionPersistWrite = (
-      _key: string,
-      work: () => Promise<void>,
-    ) => work();
 
     await fixture.agent.persistJoinApprovalStateStrict(
       LOCAL_ID,

@@ -105,12 +105,12 @@ describe('passive discovery while explicit unsubscribe is queued', () => {
     try {
       if (window === 'hosting-read') await gate.entered.promise;
       const pointer = f.state.subscribedContextGraphs.get(LOCAL)!;
-      const pending = [...f.state.contextGraphPersistence.pendingRevisionsFor(LOCAL)!];
-      expect(pending).toHaveLength(1);
+      const revision = f.state.contextGraphPersistence.revision(LOCAL);
+      expect(f.state.contextGraphPersistence.hasSubscriptionLane(LOCAL)).toBe(true);
       f.discover();
       expect(f.state.subscribedContextGraphs.get(LOCAL)).not.toBe(pointer);
       expect(f.state.subscribedContextGraphs.get(LOCAL)).toMatchObject({ onChainId: ID, onChainHash: HASH, subscribed: false });
-      expect([...f.state.contextGraphPersistence.pendingRevisionsFor(LOCAL)!]).toEqual(pending);
+      expect(f.state.contextGraphPersistence.revision(LOCAL)).toBe(revision);
     } finally { gate.release.resolve(); }
     await f.drain();
     if (hosted) {
@@ -182,12 +182,12 @@ describe('passive discovery while explicit unsubscribe is queued', () => {
       if (window === 'hosting-read') await gate.entered.promise;
       const pointer = f.state.subscribedContextGraphs.get(LOCAL)!;
       expect(pointer).toEqual(captured);
-      const pending = [...f.state.contextGraphPersistence.pendingRevisionsFor(LOCAL)!];
-      expect(pending).toHaveLength(1);
+      const revision = f.state.contextGraphPersistence.revision(LOCAL);
+      expect(f.state.contextGraphPersistence.hasSubscriptionLane(LOCAL)).toBe(true);
       f.agent.markContextGraphSubscriptionState(LOCAL, patch);
       expect(f.state.subscribedContextGraphs.get(LOCAL)).not.toBe(pointer);
       expect(f.state.subscribedContextGraphs.get(LOCAL)).toMatchObject(patch);
-      expect([...f.state.contextGraphPersistence.pendingRevisionsFor(LOCAL)!]).toEqual(pending);
+      expect(f.state.contextGraphPersistence.revision(LOCAL)).toBe(revision);
     } finally { gate.release.resolve(); }
     await f.drain();
     if (hosted) {
