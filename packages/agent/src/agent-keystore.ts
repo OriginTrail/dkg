@@ -14,7 +14,7 @@
 
 import { ethers } from 'ethers';
 import { randomBytes, createHash } from 'node:crypto';
-import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { withKeyedLocks } from '@origintrail-official/dkg-publisher';
 import {
@@ -27,6 +27,7 @@ import {
   workspaceAgentEncryptionKeyId,
 } from '@origintrail-official/dkg-core';
 import { agentKeyWallet } from './author-signer.js';
+import { readAgentKeystoreFile, AgentKeystoreReadError } from './agent-keystore-file.js';
 
 /**
  * One workspace X25519 encryption key registered to a DKG agent.
@@ -117,13 +118,9 @@ export function agentKeystorePath(dataDir: string): string {
   return `${dataDir}/agent-keystore.json`;
 }
 
-/** The entries of the keystore at `path`; none when it is missing or unreadable. */
+/** Missing files are empty; unreadable or malformed preserved files fail closed. */
 export async function readAgentKeystore(path: string): Promise<Record<string, KeystoreEntry>> {
-  try {
-    return JSON.parse(await readFile(path, 'utf-8'));
-  } catch {
-    return {};
-  }
+  return readAgentKeystoreFile(path);
 }
 
 /**
@@ -169,15 +166,47 @@ const keystoreWriteLocks = new Map<string, Promise<void>>();
  */
 export function writeKeystoreEntry(path: string, address: string, entry: KeystoreEntry): Promise<void> {
   return withKeyedLocks(keystoreWriteLocks, [path], async () => {
-    let existing: Record<string, KeystoreEntry> = {};
-    try {
-      existing = JSON.parse(await readFile(path, 'utf-8'));
-    } catch { /* first write */ }
+    const existing = await readAgentKeystore(path);
     existing[address.toLowerCase()] = entry;
     await mkdir(dirname(path), { recursive: true });
     await writeFile(path, JSON.stringify(existing, null, 2), { mode: 0o600 });
     await chmod(path, 0o600);
   });
+}
+
+const credentialMutations = new WeakMap<object, Map<string, Promise<void>>>();
+/** Serialize preparation through activation, independently of the short file-write lock. */
+export function withAgentCredentialMutation<T>(owner: object, mutate: () => Promise<T>): Promise<T> {
+  let locks = credentialMutations.get(owner);
+  if (!locks) { locks = new Map(); credentialMutations.set(owner, locks); }
+  return withKeyedLocks(locks, ['credentials'], mutate);
+}
+
+/** Persist the complete record through the same strict file parser used by recovery. */
+export async function saveAgentRecord(
+  ksPath: string | null, record: AgentKeyRecord, options: { strict?: boolean } = {},
+): Promise<void> {
+  if (!ksPath) {
+    if (options.strict) throw new Error('Durable keystore is required');
+    return;
+  }
+  try {
+    const defaultActive = activeWorkspaceEncryptionKeys(record)[0];
+    await writeKeystoreEntry(ksPath, record.agentAddress, {
+      authToken: record.authToken,
+      ...(record.privateKey ? { privateKey: record.privateKey } : {}),
+      ...(record.workspaceEncryptionKeys.length
+        ? { workspaceEncryptionKeys: record.workspaceEncryptionKeys.map((k) => ({ ...k })) }
+        : {}),
+      ...(defaultActive?.encryptionKeyAlgorithm ? { encryptionKeyAlgorithm: defaultActive.encryptionKeyAlgorithm } : {}),
+      ...(defaultActive?.publicEncryptionKey ? { publicEncryptionKey: defaultActive.publicEncryptionKey } : {}),
+      ...(defaultActive?.privateEncryptionKey ? { privateEncryptionKey: defaultActive.privateEncryptionKey } : {}),
+      ...(defaultActive?.encryptionKeyProof ? { encryptionKeyProof: defaultActive.encryptionKeyProof } : {}),
+    });
+  } catch (error) {
+    if (options.strict || error instanceof AgentKeystoreReadError) throw error;
+    // Non-fatal — agent still works, just won't survive restart
+  }
 }
 
 /** Throws when `name` is already the name of one of `agents` (agent names are unique on a node). */
@@ -192,18 +221,7 @@ export function assertAgentNameFree(agents: Iterable<AgentKeyRecord>, name: stri
  * Returns the full key material (private key included).
  */
 export function generateCustodialAgent(name: string, framework?: string): AgentKeyRecord {
-  const wallet = ethers.Wallet.createRandom();
-  const record: AgentKeyRecord = {
-    agentAddress: wallet.address,
-    publicKey: wallet.signingKey.publicKey,
-    privateKey: wallet.privateKey,
-    workspaceEncryptionKeys: [],
-    name,
-    framework,
-    mode: 'custodial',
-    authToken: generateAgentToken(),
-    createdAt: new Date().toISOString(),
-  };
+  const record = createCustodialAgentRecord(ethers.Wallet.createRandom().privateKey, name, framework);
   mintCustodialWorkspaceEncryptionKey(record);
   return record;
 }
@@ -249,20 +267,24 @@ export function agentFromPrivateKey(
   name: string,
   framework?: string,
 ): AgentKeyRecord {
-  const wallet = new ethers.Wallet(privateKey);
-  const record: AgentKeyRecord = {
+  const record = createCustodialAgentRecord(privateKey, name, framework);
+  mintCustodialWorkspaceEncryptionKey(record);
+  return record;
+}
+
+/** Shared wallet-derived identity; restoring credentials must not mint new secrets. */
+export function createCustodialAgentRecord(
+  privateKey: string, name: string, framework?: string, authToken = generateAgentToken(),
+): AgentKeyRecord {
+  const wallet = agentKeyWallet(privateKey);
+  return {
     agentAddress: wallet.address,
     publicKey: wallet.signingKey.publicKey,
     privateKey,
     workspaceEncryptionKeys: [],
-    name,
-    framework,
-    mode: 'custodial',
-    authToken: generateAgentToken(),
+    name, framework, mode: 'custodial', authToken,
     createdAt: new Date().toISOString(),
   };
-  mintCustodialWorkspaceEncryptionKey(record);
-  return record;
 }
 
 /**
