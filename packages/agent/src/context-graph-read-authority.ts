@@ -1,3 +1,4 @@
+import { projectRegisteredPublicMetadataAuthority, type RegisteredPublicMetadataAuthority } from './registered-public-metadata-authority.js';
 // SPDX-License-Identifier: Apache-2.0
 
 /**
@@ -50,13 +51,14 @@ interface ContextGraphReadAuthorityDecisionFields {
 
 /** Authoritative grants and refusals cannot convey contradictory scope. */
 export type SettledContextGraphReadAuthorityDecision = ContextGraphReadAuthorityDecisionFields & (
-  | { outcome: 'allowed'; grantScope: 'public' | 'caller' | 'node' }
-  | { outcome: 'denied'; grantScope: 'none' }
+  | { outcome: 'allowed'; grantScope: 'public' | 'caller' | 'node'; metadataAuthority?: RegisteredPublicMetadataAuthority }
+  | { outcome: 'denied'; grantScope: 'none'; metadataAuthority?: never }
 );
 
 /** No authority source could answer; `dependency` says which one could not. */
 export interface UnavailableContextGraphReadAuthorityDecision extends ContextGraphReadAuthorityDecisionFields {
   outcome: 'unavailable';
+  metadataAuthority?: never;
   dependency: ContextGraphReadAuthorityDependency;
   /** The registered authority's classified detail, where it names one; for diagnostics only. */
   detailCode?: ContextGraphFinalizedAbsenceDetailCode;
@@ -181,6 +183,8 @@ export interface ContextGraphReadAuthorityInput {
   getLocalAgentGate(): Promise<string[] | null>;
   getLegacyParticipants(): Promise<string[] | null>;
   hasLegacySubscription: boolean;
+  /** Subscription admission must distinguish locally created graphs from remote hints. */
+  subscriptionProvenance?: 'local-create' | 'remote';
   getLocalIdentityId(): Promise<bigint>;
 }
 
@@ -229,6 +233,7 @@ export async function resolveContextGraphReadAuthorityDecision(
 export interface ContextGraphReadAuthorityResolution {
   decision: ContextGraphReadAuthorityDecision;
   registration?: 'unregistered';
+  metadataAuthority?: RegisteredPublicMetadataAuthority;
 }
 
 /** Authorize and derive applicability from one canonical registration read. */
@@ -267,6 +272,9 @@ async function resolveActiveContextGraphReadAuthority(
   const authority = await resolveReadAuthorityFromRegistration(input, registeredAuthority);
   return {
     decision: authority,
+    ...(registeredAuthority.kind === 'public' && authority.outcome === 'allowed'
+      ? { metadataAuthority: projectRegisteredPublicMetadataAuthority(input.contextGraphId, registeredAuthority) }
+      : {}),
     ...(authority.outcome === 'allowed'
       && registeredAuthority.kind === 'unregistered'
       && registeredAuthority.unregisteredEvidence !== undefined
@@ -349,7 +357,12 @@ async function resolveReadAuthorityFromRegistration(
   } catch (error) {
     return unavailable('legacy-local', 'local-access-policy-unavailable', contextGraphReadAuthorityDependencyOf(error));
   }
-  if (!isPrivate) return allowedDecision({ source: 'legacy-local', reason: 'local-public', metadataBootstrap: 'eligible', grantScope: 'public' });
+  if (!isPrivate) {
+    if (input.subscriptionProvenance === 'remote') {
+      return unavailable('legacy-local', 'remote-local-authority-unaccepted', 'local-state');
+    }
+    return allowedDecision({ source: 'legacy-local', reason: 'local-public', metadataBootstrap: 'eligible', grantScope: 'public' });
+  }
 
   let allowedPeers: string[] | null;
   try {

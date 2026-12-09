@@ -1,3 +1,4 @@
+import { projectRegisteredPublicMetadataAuthority } from '../src/registered-public-metadata-authority.js';
 // SPDX-License-Identifier: Apache-2.0
 
 /**
@@ -43,7 +44,7 @@ const ON_CHAIN_ID_PREDICATE = `${DKG_ONTOLOGY.DKG_CONTEXT_GRAPH}OnChainId`;
 const contextGraphId = `${OWNER}/registered-public` as ContextGraphIdV1;
 const metaGraph = contextGraphMetaGraphUri(contextGraphId);
 const contextGraphUri = contextGraphDataGraphUri(contextGraphId);
-const registeredProof = Object.freeze({ contextGraphId, onChainId: ON_CHAIN_ID });
+const registeredProof = projectRegisteredPublicMetadataAuthority(contextGraphId, { kind: 'public', onChainId: BigInt(ON_CHAIN_ID) });
 
 function metaQuad(predicate: string, object: string): Quad {
   return { subject: contextGraphUri, predicate, object, graph: metaGraph };
@@ -170,6 +171,19 @@ async function rootMetaRows(store: OxigraphStore): Promise<Array<{ p: string; o:
 }
 
 describe('RFC-64 metadata bootstrap of a registered public graph (#3264)', () => {
+  it.each([
+    ['structural', { contextGraphId, onChainId: ON_CHAIN_ID }],
+    ['cloned', structuredClone(registeredProof)],
+  ])('refuses %s public proof without fetching or adding a background chain read', async (_kind, forged) => {
+    const store = new OxigraphStore();
+    try {
+      const harness = createBootstrapAgent(store);
+      await expect(bootstrap(harness.agent, forged as never)).resolves.toBe('no-accepted-public-policy');
+      expect(harness.fetchSyncPages).not.toHaveBeenCalled();
+      expect(harness.resolveActivePublicContextGraphChainProof).not.toHaveBeenCalled();
+    } finally { await store.close(); }
+  });
+
   it('pulls the declaration from a connected peer although the chain proof already confirms the graph', async () => {
     const store = new OxigraphStore();
     try {

@@ -1,3 +1,5 @@
+import { withCatchupPreparation } from '../src/catchup-preparation.js';
+import { projectRegisteredPublicMetadataAuthority } from '@origintrail-official/dkg-agent/dist/registered-public-metadata-authority.js';
 // A catch-up job whose first metadata pull found no public declaration asks the
 // peers connected after its run once more. The pull asks only the peers that
 // are connected when it starts: on testnet, a member's relayed connection to
@@ -25,6 +27,7 @@ const REGISTERED_PUBLIC = Object.freeze({
   source: 'registered-chain',
   reason: 'chain-public',
   onChainId: 7n,
+  metadataAuthority: projectRegisteredPublicMetadataAuthority(CG, { kind: 'public', onChainId: 7n }),
   metadataBootstrap: 'eligible',
   grantScope: 'public',
   registration: 'registered',
@@ -70,6 +73,7 @@ describe('a catch-up job whose first metadata pull found no declaration', () => 
     contextGraphId: string = CG,
     admissionAuthority: AdmissionAuthority = PUBLIC_UNREGISTERED as AdmissionAuthority,
   ) {
+    daemonState.catchupRunner = withCatchupPreparation(member.agent, daemonState.catchupRunner!);
     const catchupTracker = { jobs: new Map<string, any>(), latestByContextGraph: new Map<string, string>() };
     return startContextGraphCatchupJob({
       agent: member.agent,
@@ -250,8 +254,8 @@ describe('a catch-up job whose first metadata pull found no declaration', () => 
     await runJob(member, CG, REGISTERED_PUBLIC as AdmissionAuthority);
 
     expect(pulls).toEqual([
-      [CG, undefined, { contextGraphId: CG, onChainId: '7' }],
-      [CG, undefined, { contextGraphId: CG, onChainId: '7' }],
+      [CG, expect.any(AbortSignal), REGISTERED_PUBLIC.metadataAuthority],
+      [CG, expect.any(AbortSignal), REGISTERED_PUBLIC.metadataAuthority],
     ]);
   });
 

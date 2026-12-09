@@ -42,6 +42,7 @@ export interface DurableRecoveryExecution {
   readonly result: DurableSyncResult;
   readonly peerResults: readonly DurableRecoveryPeerExecution[];
   readonly slices: number;
+  readonly notAttempted?: 'catalog-authoritative';
   readonly peerId?: string;
   readonly manifestDigest?: DurableManifestDigest;
   readonly safeOffset: number;
@@ -244,6 +245,8 @@ export class DurableRecoveryRunner {
     const fetchPolicy = new DurableRecoveryFetchPolicy();
     const confirmation = new HeldAssetsConfirmationRun();
     let slices = 0;
+    let catalogRefused = false;
+    let anyNonCatalogAttempt = false;
     let lastPeerId: string | undefined;
     let lastDiagnostics = recoveryActionDiagnostics(createIncompleteDurableSyncResult());
     let safeOffset = 0;
@@ -293,6 +296,7 @@ export class DurableRecoveryRunner {
           result: { ...(outcome === 'deferred' && peerId === lastPeerId ? deferred(diagnostics) : diagnostics),
             complete: outcome === 'terminal' && peerId === lastPeerId } })),
         slices,
+        ...(catalogRefused && !anyNonCatalogAttempt ? { notAttempted: 'catalog-authoritative' as const } : {}),
         ...(lastPeerId ? { peerId: lastPeerId } : {}),
         ...(owner.manifestDigest ? { manifestDigest: owner.manifestDigest } : {}),
         safeOffset,
@@ -389,6 +393,7 @@ export class DurableRecoveryRunner {
     };
 
     const executeExactAction = async (action: Extract<DurableRecoveryAction, { kind: 'exact-batch' }>): Promise<ActionOutcome> => {
+      anyNonCatalogAttempt = true;
       let exact: ExactRecoveryActionOutcome;
       try { exact = await deps.executeExactSlice!(action.peerId, action.assets.map(asset => asset.ual)); }
       catch (error) { exact = exactRecoveryActionOutcome(failedSlice(action.peerId, error), true, 'not-started'); }
@@ -432,6 +437,8 @@ export class DurableRecoveryRunner {
       } catch (error) {
         round = { result: failedSlice(action.peerId, error), decision: { strategy: 'not-started' }, admission: 'not-started' };
       }
+      if (round.notAttempted === 'catalog-authoritative') catalogRefused = true;
+      else anyNonCatalogAttempt = true;
       const result = round.result;
       if (round.admission === 'local-admission-deferred') return deferredAction(recoveryActionDiagnostics(result));
       const after = deps.checkpointStore.get(checkpointKey);

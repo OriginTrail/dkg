@@ -12,6 +12,8 @@ export default defineConfig({
     include: runsDaemonHttpBehavior
       ? ['test/daemon-http-behavior-extra.test.ts']
       : [
+          'test/catchup-preparation.test.ts',
+          'test/context-graph-catchup-metadata-retry.test.ts',
           'test/async-share-bound-recovery.test.ts',
           'test/async-share-completion-lock.test.ts',
           'test/write-preflight-diagnostics.test.ts',

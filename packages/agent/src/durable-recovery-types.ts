@@ -137,3 +137,8 @@ export interface DurableGraphOptions extends DurableGraphCommonOptions {
 }
 
 export type LegacyDurableContextGraphOptions = DurableRecoveryInput & DurableGraphOptions & LegacyExactAssetFetchOptions;
+
+/** The agent's canonical legacy-lane admission, separate from empty/incomplete peer results. */
+export type DurableCatchupAttempt =
+  | { readonly kind: 'attempted'; readonly result: DurableSyncResult }
+  | { readonly kind: 'not-attempted'; readonly reason: 'catalog-authoritative'; readonly result: DurableSyncResult };

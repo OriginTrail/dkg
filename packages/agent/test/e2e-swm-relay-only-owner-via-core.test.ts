@@ -1,3 +1,4 @@
+import { projectRegisteredPublicMetadataAuthority } from '../src/registered-public-metadata-authority.js';
 // SPDX-License-Identifier: Apache-2.0
 
 /**
@@ -227,7 +228,7 @@ describe('E2E: relay-only members that never find the owner share into a public 
       expect(admission).toMatchObject({ outcome: 'allowed' });
       member.subscribeToContextGraph(contextGraphId, { syncMode: 'always-on', onChainId });
       const fetched = await pollUntil(
-        () => member.bootstrapRfc64CatalogContextGraphMetadataFromPeersV1(contextGraphId, undefined, { contextGraphId, onChainId })
+        () => member.bootstrapRfc64CatalogContextGraphMetadataFromPeersV1(contextGraphId, undefined, projectRegisteredPublicMetadataAuthority(contextGraphId, { kind: 'public', onChainId: BigInt(onChainId) }))
           .catch(() => 'failed' as const),
         (outcome) => outcome === 'fetched' || outcome === 'already-confirmed',
         60_000,

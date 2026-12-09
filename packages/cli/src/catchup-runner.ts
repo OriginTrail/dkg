@@ -1,3 +1,5 @@
+import { withCatchupPreparation } from './catchup-preparation.js';
+import type { ContextGraphReadAuthorityDecision } from '@origintrail-official/dkg-agent';
 import { Worker } from 'node:worker_threads';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -24,7 +26,7 @@ const MIN_DURABLE_CATCHUP_PHASE_BUDGET_MS = 1_000;
 const DURABLE_CATCHUP_SETTLEMENT_GRACE_MS = 30_000;
 
 import type { CatchupPhaseProgress, CatchupPlaneCompletionEvidence } from './catchup-proof.js';
-import { catalogOwnsDurablePlane, legacyDurableSyncAllowed, type CatchupPlanesNotAttempted } from './catchup-durable-lane.js';
+import { catalogOwnsDurablePlane, type CatchupPlanesNotAttempted } from './catchup-durable-lane.js';
 import {
   SelectedLaneActivationWait,
   legacySharedMemoryLaneAllowed,
@@ -166,6 +168,8 @@ export interface CatchupJobResult {
 }
 
 export interface CatchupRunRequest {
+  /** Host-local canonical admission evidence; omitted for background runs. */
+  admissionAuthority?: ContextGraphReadAuthorityDecision;
   contextGraphId: string;
   includeSharedMemory: boolean;
   /** Host agent owns one durable transfer across every peer-shaped Worker round. */
@@ -680,11 +684,11 @@ type WorkerMessage =
   | { type: 'invoke'; invokeId: number; method: string; args: unknown[] };
 
 export function createCatchupRunner(agent: DKGAgent): CatchupRunner {
-  return new WorkerCatchupRunner(agent);
+  return withCatchupPreparation(agent, new WorkerCatchupRunner(agent));
 }
 
 export function createInlineCatchupRunner(agent: DKGAgent): CatchupRunner {
-  return new InlineCatchupRunner(agent);
+  return withCatchupPreparation(agent, new InlineCatchupRunner(agent));
 }
 
 async function waitForSyncProtocolFromPeerProtocols(
@@ -884,37 +888,17 @@ class WorkerCatchupRunner implements CatchupRunner {
         const [peerId, contextGraphId, priority, source] = args as [
           string, string, number | undefined, unknown,
         ];
-        if (!(await legacyDurableSyncAllowed(agent, contextGraphId))) {
-          return this.durableNotAttempted(contextGraphId);
-        }
-        return agent.syncFromPeerDetailed(
-          peerId,
-          [contextGraphId],
-          undefined,
-          undefined,
-          undefined,
-          {
-            ...(priority === undefined ? {} : { priority }),
-            // This RPC argument crossed a structured-clone boundary, so its
-            // compile-time type guaranteed nothing. Clamp it to the closed
-            // diagnostic set HERE, at the untrusted edge, so every in-process
-            // caller past it is typed `SyncAdmissionSource`.
-            source: normalizeSyncAdmissionSource(
-              typeof source === 'string' ? source : undefined,
-            ),
-          },
-        );
+        const attempt = await this.agent.syncDurableCatchup(peerId, contextGraphId, 'ordinary', {
+          ...(priority === undefined ? {} : { priority }),
+          // The RPC source is untrusted structured-clone data.
+          source: normalizeSyncAdmissionSource(typeof source === 'string' ? source : undefined),
+        });
+        return attempt.kind === 'not-attempted' ? this.durableNotAttempted(contextGraphId) : attempt.result;
       }
       case 'syncDurableRecovery': {
         const [peerId, contextGraphId] = args as [string, string];
-        if (!(await legacyDurableSyncAllowed(agent, contextGraphId))) {
-          return this.durableNotAttempted(contextGraphId);
-        }
-        const recovery = await this.agent.syncDurableRecoveryContextGraph(contextGraphId, {
-          candidatePeerIds: [peerId],
-          candidatesAreSyncCapable: true,
-        });
-        return recovery.result;
+        const attempt = await this.agent.syncDurableCatchup(peerId, contextGraphId, 'recovery');
+        return attempt.kind === 'not-attempted' ? this.durableNotAttempted(contextGraphId) : attempt.result;
       }
       case 'syncSharedMemory': {
         const [peerId, contextGraphId, priority, source, selected] = args as [

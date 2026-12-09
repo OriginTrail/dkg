@@ -1,3 +1,5 @@
+import { readRegisteredPublicMetadataAuthority, type RegisteredPublicMetadataAuthority } from './registered-public-metadata-authority.js';
+import type { ContextGraphReadAuthorityDecision } from './context-graph-read-authority.js';
 // SPDX-License-Identifier: Apache-2.0
 
 /**
@@ -74,11 +76,8 @@ export type Rfc64CatalogMetadataBootstrapOutcomeV1 =
   | 'chain-attested'
   | 'not-found';
 
-/** Public registration already authenticated by the explicit subscribe route. */
-export interface RegisteredPublicMetadataBootstrapProofV1 {
-  readonly contextGraphId: string;
-  readonly onChainId: string;
-}
+/** Compatibility name; only canonical registered-authority evidence is accepted. */
+export type RegisteredPublicMetadataBootstrapProofV1 = RegisteredPublicMetadataAuthority;
 
 /** One in-flight bootstrap per (agent, graph); only equivalent authority shares it. */
 const rfc64MetadataBootstrapsInFlightV1 = new WeakMap<
@@ -90,6 +89,23 @@ const rfc64MetadataBootstrapsInFlightV1 = new WeakMap<
 >();
 
 export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
+  /** Shared explicit catch-up preparation; no authority read is added here. */
+  prepareContextGraphCatchupMetadata(
+    this: DKGAgent,
+    contextGraphId: string,
+    admission?: ContextGraphReadAuthorityDecision,
+    signal?: AbortSignal,
+  ): Promise<Rfc64CatalogMetadataBootstrapOutcomeV1> {
+    // An explicit private or unavailable read cannot borrow an older public policy.
+    // Background preparation has no explicit decision and still uses the accepted-policy gate.
+    if (admission !== undefined && (admission.outcome !== 'allowed' || admission.grantScope !== 'public')) {
+      return Promise.resolve('no-accepted-public-policy');
+    }
+    return this.bootstrapRfc64CatalogContextGraphMetadataFromPeersV1(
+      contextGraphId, signal, admission?.outcome === 'allowed' ? admission.metadataAuthority : undefined,
+    );
+  }
+
   /**
    * Pull `<cg>/_meta` for a newly active RFC-64 public replica from peers that
    * are connected right now. Resolves with a closed outcome; throws only on
@@ -108,9 +124,8 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
       inFlight = new Map();
       rfc64MetadataBootstrapsInFlightV1.set(this, inFlight);
     }
-    const proofKey = registeredPublicProof === undefined
-      ? undefined
-      : `${registeredPublicProof.contextGraphId}\0${registeredPublicProof.onChainId}`;
+    const binding = readRegisteredPublicMetadataAuthority(registeredPublicProof);
+    const proofKey = binding === undefined ? undefined : `${binding.contextGraphId}\0${binding.onChainId}`;
     const existing = inFlight.get(contextGraphId);
     if (existing !== undefined) {
       if (existing.proofKey === proofKey) return existing.promise;
@@ -156,8 +171,11 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
     // never starts a chain read here.
     const accepted = this.readAcceptedRfc64CatalogAccessSnapshotV1(contextGraphId);
     if (accepted?.policy.accessPolicy === 1) return 'no-accepted-public-policy';
-    const provedRegisteredPublic = registeredPublicProof?.contextGraphId === contextGraphId
-      && /^[1-9][0-9]*$/.test(registeredPublicProof.onChainId);
+    const binding = readRegisteredPublicMetadataAuthority(registeredPublicProof);
+    const provedRegisteredPublic = binding !== undefined
+      && (binding.contextGraphId === contextGraphId
+        || this.resolveContextGraphIdAlias(binding.contextGraphId) === contextGraphId)
+      && /^[1-9][0-9]*$/.test(binding.onChainId);
     if (accepted === null && !provedRegisteredPublic) return 'no-accepted-public-policy';
     // Chain evidence that the graph is registered and public: only then may a
     // miss below read the chain for the definition itself.

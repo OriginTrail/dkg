@@ -1,0 +1,122 @@
+import { describe, expect, it, vi } from 'vitest';
+import { resolveContextGraphReadAuthorityResolution, type ContextGraphReadAuthorityInput } from '../src/context-graph-read-authority.js';
+import { projectRegisteredPublicMetadataAuthority, readRegisteredPublicMetadataAuthority } from '../src/registered-public-metadata-authority.js';
+import { Rfc64MetaBootstrapMethods } from '../src/dkg-agent-rfc64-meta-bootstrap.js';
+import { LifecycleSyncMethods } from '../src/dkg-agent-lifecycle.js';
+import { MemorySyncCheckpointStore } from '../src/sync/checkpoint/state.js';
+import { createIncompleteDurableSyncResult } from '../src/sync/durable-progress.js';
+import type { RegisteredContextGraphAuthority } from '../src/registered-context-graph-authority.js';
+import type { DKGAgent } from '../src/dkg-agent.js';
+
+function readInput(authority: RegisteredContextGraphAuthority): ContextGraphReadAuthorityInput {
+  return {
+    contextGraphId: 'catchup-authority', allowSubscriptionFallback: false, isSystemContextGraph: false,
+    getPeerId: () => 'self', getAllowedPeers: async () => null, getRegisteredAuthority: vi.fn(async () => authority),
+    isAgentAllowed: () => true, hasLocalAgentInRoster: () => true, resolveRfc64PrivateRoster: () => undefined,
+    hasAcceptedRfc64PublicPolicy: false, isPendingMetadata: false, isPrivateLocalGraph: async () => false,
+    getLocalAgentGate: async () => null, getLegacyParticipants: async () => null,
+    hasLegacySubscription: false, getLocalIdentityId: async () => 0n,
+  };
+}
+
+describe('canonical catch-up metadata evidence', () => {
+  it('projects evidence from the same registered-public read, with no diagnostic-string reconstruction', async () => {
+    const input = readInput({ kind: 'public', onChainId: 7n });
+    const resolution = await resolveContextGraphReadAuthorityResolution(input);
+    expect(input.getRegisteredAuthority).toHaveBeenCalledOnce();
+    expect(resolution.decision.outcome).toBe('allowed');
+    expect(readRegisteredPublicMetadataAuthority(resolution.metadataAuthority))
+      .toEqual({ contextGraphId: input.contextGraphId, onChainId: '7' });
+    expect(readRegisteredPublicMetadataAuthority({ contextGraphId: input.contextGraphId, onChainId: '7' })).toBeUndefined();
+    expect(readRegisteredPublicMetadataAuthority(structuredClone(resolution.metadataAuthority))).toBeUndefined();
+    expect(readRegisteredPublicMetadataAuthority({ ...resolution.metadataAuthority })).toBeUndefined();
+  });
+
+  it.each([
+    { kind: 'private', onChainId: 7n, participantAgents: ['member'] },
+    { kind: 'unavailable', reason: 'chain-name-binding-unavailable' },
+    { kind: 'unregistered' },
+  ] satisfies RegisteredContextGraphAuthority[])('does not project public evidence from $kind', async authority => {
+    const resolution = await resolveContextGraphReadAuthorityResolution(readInput(authority));
+    expect(resolution.metadataAuthority).toBeUndefined();
+  });
+
+  it('keeps unsigned remote public metadata out of subscription admission while retaining local-create admission', async () => {
+    const input = readInput({ kind: 'unregistered' });
+    expect((await resolveContextGraphReadAuthorityResolution({ ...input, subscriptionProvenance: 'remote' })).decision)
+      .toMatchObject({ outcome: 'unavailable', reason: 'remote-local-authority-unaccepted' });
+    expect((await resolveContextGraphReadAuthorityResolution({ ...input, subscriptionProvenance: 'local-create' })).decision)
+      .toMatchObject({ outcome: 'allowed', reason: 'local-public' });
+    expect((await resolveContextGraphReadAuthorityResolution(input)).decision.outcome).toBe('allowed');
+  });
+
+  it.each([
+    { outcome: 'allowed', grantScope: 'caller', source: 'registered-chain', reason: 'member', metadataBootstrap: 'eligible' },
+    { outcome: 'unavailable', dependency: 'chain', source: 'registered-chain', reason: 'offline', metadataBootstrap: 'eligible' },
+  ] as const)('keeps explicit $outcome private/unavailable preparation closed even if an older public policy exists', async decision => {
+    const bootstrap = vi.fn();
+    const agent = { bootstrapRfc64CatalogContextGraphMetadataFromPeersV1: bootstrap } as unknown as DKGAgent;
+    expect(await Rfc64MetaBootstrapMethods.prototype.prepareContextGraphCatchupMetadata.call(agent, 'cg', decision))
+      .toBe('no-accepted-public-policy');
+    expect(bootstrap).not.toHaveBeenCalled();
+  });
+
+  it('rejects persisted or forged evidence at the process-local boundary', () => {
+    const proof = projectRegisteredPublicMetadataAuthority('graph-a', { kind: 'public', onChainId: 9n });
+    expect(readRegisteredPublicMetadataAuthority(JSON.parse(JSON.stringify(proof)))).toBeUndefined();
+  });
+});
+
+function durableHost(legacy: boolean, privateMember: boolean) {
+  const policy = vi.fn(() => ({ legacySyncAllowed: legacy }));
+  const membership = vi.fn(async () => privateMember);
+  const result = createIncompleteDurableSyncResult();
+  const physical = vi.fn(async () => result);
+  const round = vi.fn(async () => ({ result, decision: { strategy: 'legacy' }, admission: 'admitted' }));
+  const host = Object.assign(Object.create(LifecycleSyncMethods.prototype), {
+    config: { rfc64CatalogExecutionPlan: { killSwitchActive: false }, syncContextGraphs: ['cg'] },
+    store: {}, started: true, log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn() },
+    node: { stopSignal: undefined, libp2p: { getConnections: () => [] } },
+    syncCheckpoints: new MemorySyncCheckpointStore(),
+    networkAdmissionCoordinator: { ensureAdmitted: async () => true, isProbeBackedOff: () => false },
+    resolvePreferredSyncPeerId: async () => undefined, ensurePeerConnected: async () => {},
+    primeCatchupConnections: async () => {}, ensurePeerAdmittedForRecovery: async () => true,
+    isPrivateContextGraph: async () => privateMember, selectCatchupPeers: (peers: unknown[]) => peers,
+    waitForSyncProtocol: async () => true,
+    resolveRfc64CatalogReceiverAuthorityV1: policy, rfc64PrivateRootSwmOnLegacyLaneV1: membership,
+    runLegacyDurableSync: physical, runGraphOwnedDurableRecoveryRound: round,
+  }) as DKGAgent;
+  return { host, policy, membership, physical, round };
+}
+
+describe('agent-owned durable catch-up admission', () => {
+  it.each(['ordinary', 'recovery'] as const)('%s refuses the catalog lane without physical sync, using one canonical decision', async mode => {
+    const f = durableHost(false, false);
+    const attempt = await f.host.syncDurableCatchup('peer', 'cg', mode);
+    expect(attempt).toMatchObject({ kind: 'not-attempted', reason: 'catalog-authoritative' });
+    expect(f.policy).toHaveBeenCalledOnce();
+    expect(f.membership).toHaveBeenCalledOnce();
+    expect(f.physical).not.toHaveBeenCalled(); expect(f.round).not.toHaveBeenCalled();
+  });
+
+  it.each(['ordinary', 'recovery'] as const)('%s preserves the approved private member lane and distinguishes an empty attempt', async mode => {
+    const f = durableHost(false, true);
+    expect(await f.host.syncDurableCatchup('peer', 'cg', mode)).toMatchObject({ kind: 'attempted', result: { complete: false } });
+    expect(f.policy).toHaveBeenCalledOnce(); expect(f.membership).toHaveBeenCalledOnce();
+    expect(mode === 'ordinary' ? f.physical : f.round).toHaveBeenCalledOnce();
+  });
+
+  it.each(['ordinary', 'recovery'] as const)('%s preserves catalog refusal with the legacy global switch disabled', async mode => {
+    const f = durableHost(false, false);
+    Reflect.get(f.host, 'config').durableSyncEnabled = false;
+    expect(await f.host.syncDurableCatchup('peer', 'cg', mode)).toMatchObject({ kind: 'not-attempted', reason: 'catalog-authoritative' });
+    expect(f.policy).toHaveBeenCalledOnce();
+  });
+
+  it('shares the graph owner refusal with concurrent recovery callers', async () => {
+    const f = durableHost(false, false);
+    const results = await Promise.all([f.host.syncDurableCatchup('peer', 'cg', 'recovery'), f.host.syncDurableCatchup('peer', 'cg', 'recovery')]);
+    expect(results.map(result => result.kind)).toEqual(['not-attempted', 'not-attempted']);
+    expect(f.policy).toHaveBeenCalledOnce();
+  });
+});

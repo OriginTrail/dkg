@@ -1,3 +1,5 @@
+import { withCatchupPreparation } from '../src/catchup-preparation.js';
+import { projectRegisteredPublicMetadataAuthority, type RegisteredPublicMetadataAuthority } from '@origintrail-official/dkg-agent/dist/registered-public-metadata-authority.js';
 import { Logger, type CanonicalLogRecord } from '@origintrail-official/dkg-core';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createServer, type Server } from 'node:http';
@@ -9,6 +11,8 @@ import { daemonState } from '../src/daemon/state.js';
 import { DKGAgent } from '@origintrail-official/dkg-agent';
 
 interface TestAuthorityDecision {
+  metadataAuthority?: RegisteredPublicMetadataAuthority;
+  grantScope?: 'public' | 'caller' | 'node';
   outcome: 'allowed' | 'denied' | 'unavailable';
   source: 'registered-chain' | 'legacy-local';
   reason: string;
@@ -282,7 +286,7 @@ describe('context graph subscribe readiness requires authoritative metadata', ()
         if (catchupCompleted && opts.unsubscribeOnTerminalAuthority) {
           state.set(contextGraphId, { ...state.get(contextGraphId), subscribed: false });
         }
-        return (authorityRevoked
+        const decision = (authorityRevoked
           ? { outcome: 'denied' as const, source: 'registered-chain' as const,
             reason: 'agent-not-in-chain-roster', metadataBootstrap: 'forbidden' as const }
           : retrying
@@ -298,6 +302,7 @@ describe('context graph subscribe readiness requires authoritative metadata', ()
           reason: 'test-public',
           metadataBootstrap: 'eligible' as const,
         });
+        return decision.outcome === 'allowed' ? { ...decision, grantScope: decision.grantScope ?? 'public' } : decision;
       },
       getContextGraphAllowedAgents: async () => opts.allowedAgents ?? [],
       getSubscribedContextGraphs: () => state,
@@ -326,6 +331,7 @@ describe('context graph subscribe readiness requires authoritative metadata', ()
       reconcileRfc64CatalogResponsibilityV1: async (id: string) => {
         responsibilityCalls.push(id);
       },
+      prepareContextGraphCatchupMetadata: DKGAgent.prototype.prepareContextGraphCatchupMetadata,
       bootstrapRfc64CatalogContextGraphMetadataFromPeersV1: async (
         _id: string, _signal: AbortSignal | undefined, proof: unknown,
       ) => {
@@ -366,6 +372,7 @@ describe('context graph subscribe readiness requires authoritative metadata', ()
       }),
     };
 
+    daemonState.catchupRunner = withCatchupPreparation(agent as DKGAgent, daemonState.catchupRunner!);
     server = createServer(async (req, res) => {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1');
       const routeContext = {
@@ -510,7 +517,7 @@ describe('context graph subscribe readiness requires authoritative metadata', ()
   });
 
   it.each([
-    ['chain-public', { contextGraphId: expect.any(String), onChainId: '7' }],
+    ['chain-public', projectRegisteredPublicMetadataAuthority('fixture-graph', { kind: 'public', onChainId: 7n })],
     ['chain-participant', undefined],
   ] as const)('passes registered public proof only for %s admission', async (reason, proof) => {
     const startedAt = Date.now();
@@ -518,11 +525,12 @@ describe('context graph subscribe readiness requires authoritative metadata', ()
       hasConfirmedMeta: false,
       authorityDecision: {
         outcome: 'allowed', source: 'registered-chain', reason,
-        metadataBootstrap: 'eligible', onChainId: 7n,
+        metadataBootstrap: 'eligible', onChainId: 7n, metadataAuthority: proof,
+        grantScope: reason === 'chain-public' ? 'public' : 'caller',
       },
     });
     expect(result.responseStatus).toBe(200);
-    expect(result.metadataBootstrapProofs).toEqual([proof]);
+    expect(result.metadataBootstrapProofs).toEqual(reason === 'chain-public' ? [proof] : []);
     if (reason === 'chain-public') expect(Date.now() - startedAt).toBeLessThan(4_000);
   });
 

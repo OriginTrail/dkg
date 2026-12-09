@@ -1158,6 +1158,13 @@ describe('catch-up terminal status through the bridge and worker', () => {
   }) {
     const calls = { durable: 0, selectedSharedMemory: 0, ordinarySharedMemory: 0 };
     const agent = {
+      prepareContextGraphCatchupMetadata: async () => 'already-confirmed',
+      canUseLegacyDurableSyncForContextGraphV1: async () => node.legacySyncAllowed,
+      syncDurableCatchup: async () => {
+        if (!node.legacySyncAllowed) return { kind: 'not-attempted', reason: 'catalog-authoritative' };
+        calls.durable += 1;
+        return { kind: 'attempted', result: await node.durable() };
+      },
       isPrivateContextGraph: async () => node.isPrivate,
       // No local `_meta` means no curator to prefer.
       resolveSyncPeerWithProvenance: async () => ({ peerId: undefined, provenance: 'bootstrap-hint' }),

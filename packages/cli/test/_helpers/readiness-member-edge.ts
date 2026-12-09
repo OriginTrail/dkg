@@ -187,6 +187,7 @@ export function memberEdge() {
     },
     // The graph's definition is installed; the job's metadata pull is a no-op.
     bootstrapRfc64CatalogContextGraphMetadataFromPeersV1: async () => 'already-confirmed',
+    prepareContextGraphCatchupMetadata: DKGAgent.prototype.prepareContextGraphCatchupMetadata,
     hasConfirmedMetaState: async () => node.confirmedMeta,
     isPrivateContextGraph: async () => false,
     reconcileRfc64CatalogResponsibilityV1: async () => {},
@@ -217,6 +218,8 @@ export function memberEdge() {
     listAdmittedConnectedPeers: async () => PEERS.map((peerId) => ({ toString: () => peerId })),
     selectCatchupPeers: (peers: Array<{ toString(): string }>) => peers,
     waitForSyncProtocol: async () => true,
+    canUseLegacyDurableSyncForContextGraphV1: async () => false,
+    syncDurableCatchup: async () => ({ kind: 'not-attempted', reason: 'catalog-authoritative', result: createIncompleteDurableSyncResult() }),
     syncDurableRecoveryContextGraph: async () => ({ result: createIncompleteDurableSyncResult() }),
     syncSelectedSharedMemoryFromPeerDetailed: async (peerId: string) => node.answer(peerId),
     syncSharedMemoryFromPeerDetailed: async () => {
