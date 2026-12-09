@@ -790,6 +790,7 @@ describe('Working Memory Assertion Lifecycle', () => {
     expect(resolverCalls).toBe(1);
     expect(result.gossipPayload).toEqual({
       message: expect.any(Uint8Array),
+      scope: { kind: 'known', subGraphName: null },
       fanout: {
         kind: 'captured',
         snapshot: {

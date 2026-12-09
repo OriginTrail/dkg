@@ -21,7 +21,7 @@ import type { DurableSyncResult } from '../src/dkg-agent-types.js';
 import { DKGAgent } from '../src/index.js';
 import { AGENT_PROFILE_RESEND_DELAYS_MS } from '../src/p2p/agent-profile-resends.js';
 import { AGENT_REGISTRY_GRAPH, buildAgentProfile } from '../src/profile.js';
-import { GRAPH_OWNER_RETRY_AFTER_MS, routeShareToGraphOwner } from '../src/swm/relay-only-share-routes.js';
+import { connectToGraphOwner, GRAPH_OWNER_RETRY_AFTER_MS, routeShareToGraphOwner } from '../src/swm/relay-only-share-routes.js';
 import { createVmRecoveryHostHarness } from './_helpers/vm-recovery-host.js';
 
 const OWNER = '0x00000000000000000000000000000000000000ee';
@@ -114,6 +114,20 @@ describe('the owner route on a wallet with stale and live peers', () => {
     vi.useRealTimers();
     vi.restoreAllMocks();
     await Promise.all(agents.splice(0).map((agent) => agent.stop().catch(() => undefined)));
+  });
+
+  it('connects a pull without probing the share protocol or making the owner a follower', async () => {
+    const { agent, internals, dials } = await createEdge('PullOwnerWithoutShareProtocol', { reachable: [LIVE] });
+    agents.push(agent);
+    await agent.store.insert(ownerProfile(LIVE, ago(60_000)));
+    const protocolRead = vi.spyOn(internals.node.libp2p.peerStore, 'get').mockImplementation(async () => {
+      throw new Error('this peer does not serve the share protocol');
+    });
+    const shareRoute = vi.spyOn(agent, 'graphOwnerRoutePortsV1');
+    await expect(connectToGraphOwner(agent.graphOwnerConnectionPortsV1(), CG)).resolves.toEqual([LIVE]);
+    expect(dials).toEqual([LIVE]);
+    expect(protocolRead).not.toHaveBeenCalled();
+    expect(shareRoute).not.toHaveBeenCalled();
   });
 
   it('reaches the newest peer first, whatever dead peers sort ahead of it', async () => {

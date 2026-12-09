@@ -39,7 +39,8 @@ export type ContextGraphMembershipPersistSchedulerStatus = KeyedPersistScheduler
  * {@link KeyedPersistScheduler} with membership's bounds and typed errors.
  *
  * Background membership writes omit `strict` and coalesce to the latest write
- * per key; callers that need every write, in order, pass `{ strict: true }`.
+ * per key and return `applied | superseded`. Callers that need every write,
+ * in order, pass `{ strict: true }` and receive only `applied`, after durability.
  */
 export class ContextGraphMembershipPersistScheduler extends KeyedPersistScheduler {
   constructor(maxLanes = 1_000, maxPendingPerLane = 16) {

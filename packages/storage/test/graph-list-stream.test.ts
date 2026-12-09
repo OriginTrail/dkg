@@ -59,6 +59,16 @@ const BODY = [
 ];
 const LISTED = ['urn:graph-list:one', 'did:dkg:context-graph:café', 'urn:graph-list:smile-😀'];
 const BLAZEGRAPH = 'http://blazegraph.invalid/bigdata/namespace/kb/sparql';
+const JSON_BODY = JSON.stringify({ head: { vars: ['g'] }, results: { bindings: [
+  { g: { type: 'uri', value: 'urn:graph-list:one' } },
+  { g: { type: 'uri', value: 'urn:dkg:internal:atomic-graph-replace:staged' } },
+] } });
+
+function withContentType(response: Response, contentType: string | null): Response {
+  if (contentType === null) response.headers.delete('content-type');
+  else response.headers.set('content-type', contentType);
+  return response;
+}
 
 describe('BlazegraphStore.listGraphs', () => {
   it('asks for the list one graph per line, decodes it as a stream with its escapes, and drops hidden graphs', async () => {
@@ -76,15 +86,43 @@ describe('BlazegraphStore.listGraphs', () => {
     });
   });
 
-  it('keeps the buffered decode for an answer that does not declare TSV', async () => {
-    serve(() => Response.json({ head: { vars: ['g'] }, results: { bindings: [{ g: { type: 'uri', value: 'urn:graph-list:one' } }] } }));
+  it.each([null, 'application/octet-stream', 'application/sparql-results+json'])
+  ('keeps the JSON fallback without a TSV declaration (%s)', async (contentType) => {
+    serve(() => withContentType(new Response(JSON_BODY), contentType));
     expect(await new BlazegraphStore(BLAZEGRAPH).listGraphs()).toEqual(['urn:graph-list:one']);
     expect(decodes).toEqual([]);
+  });
+
+  it('enforces the graph catalog byte limit on the JSON fallback too', async () => {
+    vi.stubEnv(STORE_GRAPH_CATALOG_MAX_BYTES_ENV, '32');
+    serve(() => withContentType(new Response(JSON_BODY), null));
+    await expect(new BlazegraphStore(BLAZEGRAPH).listGraphs()).rejects.toMatchObject({
+      code: 'STORE_INTERNAL_LIMIT', limitName: 'STORE_GRAPH_CATALOG_MAX_BYTES', limitBytes: 32,
+    });
   });
 });
 
 describe('the graph list of a managed oxigraph-server', () => {
   const managed = () => createManagedOxigraphSparqlStoreV1({ queryEndpoint: 'http://127.0.0.1:7878/query' }, {});
+
+  it.each([null, 'application/octet-stream', 'TEXT/TAB-SEPARATED-VALUES; charset=utf-8'])
+  ('keeps the TSV fallback without a JSON declaration (%s)', async (contentType) => {
+    serve(() => withContentType(chunked(BODY), contentType));
+    const store = managed();
+    try {
+      expect(await store.listGraphs()).toEqual(LISTED);
+      expect(decodes).toEqual([true]);
+    } finally { await store.close(); }
+  });
+
+  it('keeps explicit JSON proxy responses on the buffered path', async () => {
+    serve(() => withContentType(new Response(JSON_BODY), 'application/sparql-results+json'));
+    const store = managed();
+    try {
+      expect(await store.listGraphs()).toEqual(['urn:graph-list:one']);
+      expect(decodes).toEqual([]);
+    } finally { await store.close(); }
+  });
 
   it('is decoded as a stream that lets other work run between chunks; another SELECT is not', async () => {
     serve((body) => body.startsWith('SELECT ?g') ? chunked(BODY) : chunked(['?s\n<urn:graph-list:s>\n']));

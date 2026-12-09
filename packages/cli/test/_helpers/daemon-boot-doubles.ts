@@ -106,7 +106,7 @@ export function createFakeDaemonAgent<Libp2pExtras extends object = object>(
     onChat: vi.fn(),
     start: vi.fn(async () => undefined),
     // A graceful shutdown ends the share admission waits first (GH#3052).
-    endLegacySwmShareAdmissionWaits: vi.fn(),
+    beginShutdown: vi.fn(),
     stop: vi.fn(async () => {
       onStop?.();
       await store.close();

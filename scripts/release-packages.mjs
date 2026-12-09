@@ -120,6 +120,7 @@ async function commandPreparedRelease(args, mode) {
     otp: typeof args.otp === 'string' ? args.otp : process.env.NPM_CONFIG_OTP,
     registry: typeof args.registry === 'string' ? args.registry : undefined,
     dryRun: Boolean(args['dry-run']),
+    staged: Boolean(args.staged),
   });
   console.log(JSON.stringify(progress, null, 2));
 }
@@ -250,7 +251,7 @@ function usage() {
   node scripts/release-packages.mjs prepare-packages --version X.Y.Z --out NEW_DIRECTORY
   node scripts/release-packages.mjs certify-install --bundle DIR --commit SHA --version X.Y.Z --profile installed-local-rdf-v1 --out NEW_ATTEMPT [--image IMAGE] [--negative-control missing-ui]
   node scripts/release-packages.mjs verify-package-certificate --bundle DIR --certificate RECEIPT --commit SHA --version X.Y.Z --profile installed-local-rdf-v1
-  node scripts/release-packages.mjs publish-prepared --bundle DIR --certificate RECEIPT --commit SHA --version X.Y.Z --profile installed-local-rdf-v1 --tag vX.Y.Z --dist-tag canary [--dry-run]
+  node scripts/release-packages.mjs publish-prepared --bundle DIR --certificate RECEIPT --commit SHA --version X.Y.Z --profile installed-local-rdf-v1 --tag vX.Y.Z --dist-tag canary [--staged] [--dry-run]
   node scripts/release-packages.mjs promote --bundle DIR --certificate RECEIPT --commit SHA --version X.Y.Z --profile installed-local-rdf-v1 --tag vX.Y.Z --tags testnet --evidence DECISION.json [--dry-run]
   node scripts/release-packages.mjs verify-evidence --bundle DIR --certificate RECEIPT --commit SHA --version X.Y.Z --profile installed-local-rdf-v1 --evidence DECISION.json
   node scripts/release-packages.mjs verify-published --bundle DIR --commit SHA --version X.Y.Z --profile installed-local-rdf-v1 [--tags latest,mainnet,testnet]`);

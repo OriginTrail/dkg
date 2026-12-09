@@ -219,9 +219,17 @@ interface WaitingChange {
   readonly timer: ReturnType<typeof setTimeout>;
 }
 
-/** One notice of one scope on its way: the followers it goes to, once they are known. */
-interface NoticeRun {
-  recipients?: ReadonlySet<string>;
+/** Resend ownership persists until every overlapping notice of the scope ends. */
+interface ScopeResends {
+  active: number;
+  next: number;
+  readonly owners: Map<string, number>;
+}
+
+interface NoticeResends {
+  claim(recipients: readonly string[]): void;
+  owns(peerId: string): boolean;
+  release(): void;
 }
 
 /** One key per graph and scope. */
@@ -238,13 +246,8 @@ export class SwmChangeNotifier {
   readonly #lastSentAt = new Map<string, number>();
   readonly #waiting = new Map<string, WaitingChange>();
   readonly #inFlight = new Set<Promise<void>>();
-  /**
-   * The latest notice of each scope still in flight. An older notice leaves
-   * its resends to the followers the newer one goes to; it keeps sending to
-   * the others, such as the newer change's author, which no notice of its
-   * own change is sent to.
-   */
-  readonly #latest = new Map<string, NoticeRun>();
+  /** One resend owner per scope and follower; notices never inspect another notice's state. */
+  readonly #resends = new Map<string, ScopeResends>();
   /** Per graph, the two latest distinct sources suffice to exclude any one later follower. */
   readonly #recentChanges = new Map<string, readonly [RecentChange, RecentChange?]>();
   readonly #whenStopped: Promise<void>;
@@ -298,9 +301,10 @@ export class SwmChangeNotifier {
     if (this.#stopped) return;
     const latest = this.#latestChangeFor(contextGraphId, peerId);
     if (latest === undefined) return;
-    const run = this.#tellNewFollower(latest, peerId).catch((error: unknown) => {
+    const resends = this.#beginResends(scopeKey(latest.contextGraphId, latest.subGraphName));
+    const run = this.#tellNewFollower(latest, peerId, resends).catch((error: unknown) => {
       this.#ports.log?.(`SWM change notice for "${contextGraphId}" not delivered to new follower ${peerId.slice(-8)}: ${errorText(error)}`);
-    });
+    }).finally(() => resends.release());
     this.#inFlight.add(run);
     void run.finally(() => this.#inFlight.delete(run));
   }
@@ -318,6 +322,30 @@ export class SwmChangeNotifier {
     this.#waiting.clear();
   }
 
+  #beginResends(key: string): NoticeResends {
+    let scope = this.#resends.get(key);
+    if (scope === undefined) {
+      scope = { active: 0, next: 0, owners: new Map() };
+      this.#resends.set(key, scope);
+    }
+    const state = scope;
+    const owner = ++state.next;
+    state.active++;
+    return {
+      claim: recipients => {
+        for (const peerId of recipients) {
+          // A slow older lookup cannot take back an obligation already covered by a newer notice.
+          if ((state.owners.get(peerId) ?? 0) < owner) state.owners.set(peerId, owner);
+        }
+      },
+      owns: peerId => state.owners.get(peerId) === owner,
+      release: () => {
+        // Keep completed coverage while older notices can still wake or finish discovery.
+        if (--state.active === 0) this.#resends.delete(key);
+      },
+    };
+  }
+
   #start(key: string, change: SwmRemoteChange, sources: ReadonlySet<string>): void {
     this.#lastSentAt.delete(key);
     this.#lastSentAt.set(key, this.#now());
@@ -325,28 +353,21 @@ export class SwmChangeNotifier {
       const oldest = this.#lastSentAt.keys().next().value;
       if (oldest !== undefined) this.#lastSentAt.delete(oldest);
     }
-    const notice: NoticeRun = {};
-    this.#latest.set(key, notice);
-    const run = this.#fanOut(key, notice, change, sources).catch((error: unknown) => {
+    const resends = this.#beginResends(key);
+    const run = this.#fanOut(resends, change, sources).catch((error: unknown) => {
       this.#ports.log?.(`SWM change notice for "${change.contextGraphId}" not delivered: ${errorText(error)}`);
-    }).finally(() => {
-      if (this.#latest.get(key) === notice) this.#latest.delete(key);
-    });
+    }).finally(() => resends.release());
     this.#inFlight.add(run);
     void run.finally(() => this.#inFlight.delete(run));
   }
 
-  async #fanOut(key: string, run: NoticeRun, change: SwmRemoteChange, sources: ReadonlySet<string>): Promise<void> {
+  async #fanOut(resends: NoticeResends, change: SwmRemoteChange, sources: ReadonlySet<string>): Promise<void> {
     const recipients = await swmChangeRecipients(this.#ports, change.contextGraphId, sources);
-    run.recipients = new Set(recipients);
     if (recipients.length === 0) return;
     const { contextGraphId, subGraphName, hint } = change;
     const notice = { contextGraphId, subGraphName, hint };
     const { followers, unsupported, outcomes, resent, handedOver } = await this.#deliverWithRetries(
-      notice, recipients, () => {
-        const newer = this.#latest.get(key);
-        return newer === run ? undefined : newer?.recipients;
-      },
+      notice, recipients, resends,
     );
     const scope = subGraphName === null ? 'root' : `sub-graph "${subGraphName}"`;
     const sentTo = followers.filter((peerId) => !unsupported.has(peerId));
@@ -367,26 +388,23 @@ export class SwmChangeNotifier {
   async #deliverWithRetries(
     notice: SwmChangeNoticeV1,
     recipients: readonly string[],
-    coveredByNewer?: () => ReadonlySet<string> | undefined,
+    resends: NoticeResends,
   ) {
+    resends.claim(recipients);
     const unsupported = new Set(await this.#knownWithoutNotice(recipients));
     const followers = recipients.filter((peerId) => !unsupported.has(peerId));
     const outcomes = new Map<string, SwmChangeNoticeOutcome>();
     let pending = followers;
     let resent = 0;
     let handedOver = false;
-    for (let attempt = 0; pending.length > 0 && attempt <= this.#resendDelaysMs.length; attempt += 1) {
+    for (let attempt = 0; !this.#stopped && pending.length > 0 && attempt <= this.#resendDelaysMs.length; attempt += 1) {
       if (attempt > 0) {
         await Promise.race([this.#sleep(this.#resendDelaysMs[attempt - 1]!), this.#whenStopped]);
         if (this.#stopped) break;
-        // A newer notice of this scope carries the resends to the followers it goes to.
-        const covered = coveredByNewer?.();
-        if (covered !== undefined) {
-          const left = pending.filter((peerId) => !covered.has(peerId));
-          handedOver ||= left.length < pending.length;
-          pending = left;
-          if (pending.length === 0) break;
-        }
+        const left = pending.filter(peerId => resends.owns(peerId));
+        handedOver ||= left.length < pending.length;
+        pending = left;
+        if (pending.length === 0) break;
       }
       for (const { peerId, outcome } of await this.#ports.deliver(notice, pending)) {
         outcomes.set(peerId, outcome);
@@ -418,10 +436,10 @@ export class SwmChangeNotifier {
   }
 
   /** The notice of `change` to one new follower, sent again as any notice is; one log line. */
-  async #tellNewFollower(change: SwmRemoteChange, peerId: string): Promise<void> {
+  async #tellNewFollower(change: SwmRemoteChange, peerId: string, resends: NoticeResends): Promise<void> {
     if (peerId === this.#ports.selfPeerId() || !await this.#ports.ownsPublicGraph(change.contextGraphId)) return;
     const { contextGraphId, subGraphName, hint } = change;
-    const { followers, outcomes, resent } = await this.#deliverWithRetries({ contextGraphId, subGraphName, hint }, [peerId]);
+    const { followers, outcomes, resent } = await this.#deliverWithRetries({ contextGraphId, subGraphName, hint }, [peerId], resends);
     if (followers.length === 0) return;
     const outcome = outcomes.get(peerId) ?? 'failed';
     const scope = subGraphName === null ? 'root' : `sub-graph "${subGraphName}"`;

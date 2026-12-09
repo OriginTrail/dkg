@@ -1747,10 +1747,21 @@ describe('daemon /api/pca/:id — owned flag is primary-signer-scoped (#1370 HIG
     expect(res.body).not.toContain('https://rpc.example');
   });
 
-  it('route ordering: /api/pca/contracts is matched BEFORE the generic GET :id (not 400 as an id)', async () => {
-    const agent = contractsAgent({ getPublishingConvictionContracts: async () => CONTRACTS_FIXTURE });
-    const { res, done } = runCtx('GET', '/api/pca/contracts', agent);
+  it.each(['contracts', 'mine', 'designatable-nodes'])('routes exact /api/pca/%s before the generic account-id matcher', async (route) => {
+    const accountLookup = vi.fn(async () => { throw new Error('generic account lookup must not run'); });
+    const agent = contractsAgent({
+      getPublishingConvictionContracts: async () => CONTRACTS_FIXTURE,
+      listPublishingConvictionAccountsForWallets: async () => [],
+      listDesignatableNodes: async () => [],
+      getPublishingConvictionAccountInfo: accountLookup,
+    });
+    const { res, done } = runCtx('GET', `/api/pca/${route}`, agent);
     await done;
-    expect(res.statusCode).toBe(200); // a generic :id match would 400 "Invalid accountId"
+    expect(res.statusCode).toBe(200);
+    expect(accountLookup).not.toHaveBeenCalled();
+    const body = JSON.parse(res.body);
+    if (route === 'mine') expect(body).toEqual({ accounts: [] });
+    else if (route === 'designatable-nodes') expect(body).toEqual({ nodes: [], total: 0 });
+    else expect(body.rpcUrls).toEqual(['/api/pca/rpc']);
   });
 });

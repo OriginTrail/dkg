@@ -1,0 +1,86 @@
+import { describe, expect, it, vi } from 'vitest';
+import { ReadGraphLocks } from '../src/read-graph/runtime.js';
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+// Inspect retained bookkeeping without adding a public diagnostics API just for tests.
+function retained(locks: ReadGraphLocks) {
+  return (locks as unknown as { observations: Map<string, Set<unknown>> }).observations;
+}
+
+describe('scoped read-graph observations', () => {
+  it('returns uncontended work and ignores locks for another graph', async () => {
+    const locks = new ReadGraphLocks();
+    await expect(locks.observe('a', async () => {
+      await locks.withLocks(['b'], async () => undefined);
+      return 42;
+    })).resolves.toEqual({ overlapped: false, value: 42 });
+    expect(retained(locks).size).toBe(0);
+  });
+
+  it('rejects a result even when the overlapping lock finishes before the observation', async () => {
+    const locks = new ReadGraphLocks();
+    await expect(locks.observe('a', async () => {
+      await locks.withLocks(['a'], async () => undefined);
+      expect(locks.isLocked('a')).toBe(false);
+      return 'stale';
+    })).resolves.toEqual({ overlapped: true });
+    expect(retained(locks).size).toBe(0);
+    await expect(locks.observe('a', async () => 'fresh')).resolves.toEqual({ overlapped: false, value: 'fresh' });
+  });
+
+  it('skips work while a holder or its queued successor remains', async () => {
+    const locks = new ReadGraphLocks();
+    const first = deferred(), second = deferred(), entered = deferred();
+    const holder = locks.withLocks(['a'], () => first.promise);
+    const queued = locks.withLocks(['a'], async () => { entered.resolve(); await second.promise; });
+    const work = vi.fn(async () => 'must not run');
+    try {
+      await expect(locks.observe('a', work)).resolves.toEqual({ overlapped: true });
+      first.resolve(); await entered.promise;
+      await expect(locks.observe('a', work)).resolves.toEqual({ overlapped: true });
+      expect(work).not.toHaveBeenCalled();
+      expect(retained(locks).size).toBe(0);
+    } finally { first.resolve(); second.resolve(); await Promise.all([holder, queued]); }
+  });
+
+  it('invalidates every concurrent observer without retiring another observer early', async () => {
+    const locks = new ReadGraphLocks();
+    const first = deferred(), second = deferred();
+    const a = locks.observe('a', async () => { await first.promise; return 1; });
+    const b = locks.observe('a', async () => { await second.promise; return 2; });
+    try {
+      expect(retained(locks).get('a')?.size).toBe(2);
+      await locks.withLocks(['a'], async () => undefined);
+      first.resolve();
+      await expect(a).resolves.toEqual({ overlapped: true });
+      expect(retained(locks).get('a')?.size).toBe(1);
+      second.resolve();
+      await expect(b).resolves.toEqual({ overlapped: true });
+      expect(retained(locks).size).toBe(0);
+    } finally { first.resolve(); second.resolve(); await Promise.all([a, b]); }
+  });
+
+  it('drops bookkeeping on synchronous and asynchronous failures, preserving the original error', async () => {
+    const locks = new ReadGraphLocks();
+    const failure = new Error('read failed');
+    for (const work of [() => { throw failure; }, async () => { await Promise.resolve(); throw failure; }]) {
+      await expect(locks.observe('a', work)).rejects.toBe(failure);
+      expect(retained(locks).size).toBe(0);
+    }
+    await expect(locks.observe('a', async () => 'retry')).resolves.toEqual({ overlapped: false, value: 'retry' });
+  });
+
+  it('retains no history for many completed graph observations or lock requests', async () => {
+    const locks = new ReadGraphLocks();
+    for (let i = 0; i < 1_000; i++) {
+      await locks.withLocks([String(i)], async () => undefined);
+      await locks.observe(String(i), async () => i);
+    }
+    expect(retained(locks).size).toBe(0);
+  });
+});

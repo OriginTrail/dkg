@@ -38,6 +38,15 @@ export {
   listAssertionScopedGraphUris,
   listGraphsByPrefix,
   type AssertionScopedGraphRootMode,
+  readAssertionScopedQuads,
+  assertionScopedHasQuads,
+  deleteAssertionScopedQuads,
+  dropAssertionScopedGraphs,
+  snapshotAssertionScopedGraphs,
+  restoreAssertionScopedGraphSnapshot,
+  createAssertionScopedGraphReplacement,
+  type AssertionScopedGraphSnapshot,
+  type AssertionScopedGraphReplacement,
 } from './assertion-scoped-graphs.js';
 export {
   canonicalPublishPayload,
@@ -158,6 +167,7 @@ export {
   parseEncodedWorkspaceGossipPayload,
   type ConfirmWorkspaceGossipBeforeCommit,
   type EncodedWorkspaceGossipPayload,
+  type WorkspaceGossipScope,
   type PrepareWorkspaceGossip,
 } from './workspace-gossip-payload.js';
 export {

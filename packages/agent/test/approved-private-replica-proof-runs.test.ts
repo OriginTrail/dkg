@@ -7,6 +7,7 @@ import {
   type ApprovedPrivateReplicaProofRerunCause,
 } from '../src/approved-private-replica-proof-runs.js';
 import { BoundedOperationTimeoutError } from '../src/bounded-operation.js';
+import { proveApprovedPrivateReplicaAuthority, resolveApprovedPrivateReplicaAuthority } from '../src/approved-private-replica.js';
 import type { DKGAgent } from '../src/dkg-agent.js';
 
 const CONTEXT_GRAPH_ID = 'members-only';
@@ -95,7 +96,7 @@ function replica() {
   const moveRevision = () => { state.revision += 1; };
   /** A store read that does not answer. */
   const hang = () => new Promise<never>(() => undefined);
-  return { state, during, reads, reruns, resolve, moveRevision, hang };
+  return { agent, state, during, reads, reruns, resolve, moveRevision, hang };
 }
 
 const proved = {
@@ -393,5 +394,26 @@ describe('approved member proof runs under the caller signal', () => {
     })).rejects.toMatchObject({ name: 'AbortError', message: 'caller deadline' });
     expect(node.reads.proof).toBe(1);
     expect(node.reads.request).toBe(2);
+  });
+});
+
+describe('single-run proof outcome and fail-closed compatibility', () => {
+  it.each(['proved', 'absent', 'metadata-moved'] as const)('reports %s explicitly and preserves the nullable caller contract', async kind => {
+    for (const legacy of [false, true]) {
+      const node = replica();
+      const revision = node.state.revision;
+      if (kind === 'absent') node.state.approved = false;
+      if (kind === 'metadata-moved') node.during.proof.push(node.moveRevision);
+      const resolve = legacy ? resolveApprovedPrivateReplicaAuthority : proveApprovedPrivateReplicaAuthority;
+      const result = await resolve(node.agent, CONTEXT_GRAPH_ID, MEMBER,
+        () => node.state.approved, () => node.state.revision === revision);
+      if (legacy) {
+        if (kind === 'proved') expect(result).toMatchObject(proved.resolution);
+        else expect(result).toBeNull();
+      } else {
+        expect(result).toMatchObject(kind === 'proved' ? proved : { kind });
+      }
+      expect(node.reads.proof).toBe(1);
+    }
   });
 });

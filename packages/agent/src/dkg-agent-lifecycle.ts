@@ -1,3 +1,4 @@
+import { persistJoinApprovalTransaction } from './join-approval-persistence.js';
 import { exactRecoveryActionOutcome } from './sync/durable-recovery-action.js';
 import { runGraphOwnedDurableRecovery, type AgentGraphOwnedRecoveryRequest } from './durable-recovery-owned-round.js';
 import { installReadGraphWorkingMemoryIdentity } from './read-graph-view-source.js';
@@ -520,6 +521,7 @@ import { DKGAgentBase } from './dkg-agent-base.js';
 import type { Rfc64SwmRecoveryTargetLeaseV1 } from
   './dkg-agent-rfc64-swm-recovery-runtime.js';
 import { VmReconcileShutdownTimeoutError } from './vm-reconcile-service.js';
+import type { PersistWriteOutcome } from './keyed-persist-scheduler.js';
 import { ContextGraphMembershipPersistShutdownTimeoutError } from './context-graph-membership-persist-scheduler.js';
 import { ContextGraphSubscriptionPersistShutdownTimeoutError } from './context-graph-subscription-persist-scheduler.js';
 import {
@@ -8010,7 +8012,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     // it. The returned promise rejects when the write (or admission) fails, so
     // an awaiting caller sees the failure. The lane keeps draining, so a failed
     // write does not stall the next one for this context graph.
-    const run = this.contextGraphSubscriptionPersistence.enqueue(contextGraphId, write);
+    const run = this.contextGraphSubscriptionPersistence.enqueue(contextGraphId, write).then(() => undefined);
     // Idle cleanup runs after the caller's own handlers and marks a failure as
     // handled for a caller that drops the promise, as the chain tail did.
     void run.catch(() => undefined).finally(() => {
@@ -8024,7 +8026,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     key: string,
     write: () => Promise<void>,
     options?: { strict?: boolean },
-  ): Promise<void> {
+  ): Promise<PersistWriteOutcome> {
     return this.contextGraphMembershipPersistence.enqueue(key, write, options);
   }
 
@@ -8465,92 +8467,23 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     const membershipKey = `${contextGraphId}\0${membership.principalType}\0${normalizedPrincipalId}`;
     await this.enqueueContextGraphMembershipPersistWrite(membershipKey, () =>
       this.enqueueContextGraphSubscriptionPersistWrite(contextGraphId, async () => {
-        let previousMembership: (ContextGraphMembershipRecord & {
-          firstSeenAt?: number;
-          updatedAt: number;
-        }) | null = null;
-        let previousMembershipKnown = membershipStore === undefined;
-        if (membershipStore?.loadAll) {
-          const rows = await membershipStore.loadAll();
-          previousMembershipKnown = true;
-          previousMembership = rows.find((row) =>
-            row.contextGraphId === contextGraphId
-            && row.principalType === membership.principalType
-            && this.normalizeMembershipPrincipal(row.principalType, row.principalId) === normalizedPrincipalId
-          ) ?? null;
-        }
-
-        let previousSubscription: ContextGraphSubscriptionRecord | null = null;
-        if (subscriptionStore) {
-          previousSubscription = subscriptionStore.load
-            ? await subscriptionStore.load(contextGraphId)
-            : (await subscriptionStore.loadAll()).find((row) => row.id === contextGraphId) ?? null;
-        }
-
-        const subscriptionRecord = projectContextGraphJoinSubscriptionRecord(contextGraphId, subscription);
-        let membershipAttempted = false;
-        let subscriptionAttempted = false;
-        try {
-          const expectedLiveSub = this.subscribedContextGraphs.get(contextGraphId);
-          const generation = this.contextGraphBindingState.capture(contextGraphId);
-          const hostedRecord = subscriptionStore
-            ? await readPreservedContextGraphCoreHosting(subscriptionStore, subscriptionRecord, previousSubscription)
-            : subscriptionRecord;
-          if (subscriptionStore && (this.subscribedContextGraphs.get(contextGraphId) !== expectedLiveSub
-            || !this.contextGraphBindingState.isGenerationCurrent(contextGraphId, generation))) {
-            throw asSyncFetchAbortError(new Error(`Context graph "${contextGraphId}" changed before join persistence`));
-          }
-          if (membershipStore) {
-            membershipAttempted = true;
-            await membershipStore.upsert({
-              ...membership,
-              principalId: normalizedPrincipalId,
-              updatedAt: Date.now(),
-            });
-          }
-          if (subscriptionStore) {
-            subscriptionAttempted = true;
-            await subscriptionStore.save(hostedRecord);
-          }
-        } catch (error) {
-          const rollbackFailures: unknown[] = [];
-          if (subscriptionAttempted && subscriptionStore) {
-            try {
-              await (previousSubscription
-                ? subscriptionStore.save(previousSubscription)
-                : subscriptionStore.delete(contextGraphId));
-            } catch (rollbackError) {
-              rollbackFailures.push(rollbackError);
-            }
-          }
-          if (membershipAttempted && membershipStore && previousMembershipKnown) {
-            try {
-              if (previousMembership) await membershipStore.upsert(previousMembership);
-              else {
-                await membershipStore.delete(
-                  contextGraphId,
-                  membership.principalType,
-                  normalizedPrincipalId,
-                );
+        await persistJoinApprovalTransaction({
+          membershipStore,
+          subscriptionStore,
+          membership: { ...membership, principalId: normalizedPrincipalId },
+          subscriptionRecord: projectContextGraphJoinSubscriptionRecord(contextGraphId, subscription),
+          normalizePrincipal: this.normalizeMembershipPrincipal.bind(this),
+          captureSubscriptionGuard: () => {
+            const expectedLiveSub = this.subscribedContextGraphs.get(contextGraphId);
+            const generation = this.contextGraphBindingState.capture(contextGraphId);
+            return () => {
+              if (this.subscribedContextGraphs.get(contextGraphId) !== expectedLiveSub
+                || !this.contextGraphBindingState.isGenerationCurrent(contextGraphId, generation)) {
+                throw asSyncFetchAbortError(new Error(`Context graph "${contextGraphId}" changed before join persistence`));
               }
-            } catch (rollbackError) {
-              rollbackFailures.push(rollbackError);
-            }
-          }
-          if (rollbackFailures.length > 0) {
-            const originalMessage = error instanceof Error ? error.message : String(error);
-            const rollbackMessage = rollbackFailures
-              .map((rollbackError) => rollbackError instanceof Error
-                ? rollbackError.message
-                : String(rollbackError))
-              .join('; ');
-            throw new AggregateError(
-              [error, ...rollbackFailures],
-              `${originalMessage}; join-approval rollback failed: ${rollbackMessage}`,
-            );
-          }
-          throw error;
-        }
+            };
+          },
+        });
       }),
       { strict: true },
     );
@@ -8598,7 +8531,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     if (options?.strict === true) return write.then(refreshAuthority);
     // Background callers stay log-and-continue; durability-sensitive callers
     // opt into the strict path above and receive the original rejection.
-    return write.then(() => {
+    return write.then((outcome) => {
+      // The replacing write owns reconciliation when this update is superseded.
+      if (outcome === 'superseded') return;
       this.scheduleRfc64CatalogResponsibilityReconciliationV1(
         normalizedRecord.contextGraphId,
       );
@@ -8672,7 +8607,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     void this.enqueueContextGraphMembershipPersistWrite(
       key,
       () => store.delete(contextGraphId, principalType, normalizedPrincipalId),
-    ).then(() => {
+      { strict: false },
+    ).then((outcome) => {
+      if (outcome === 'superseded') return;
       this.scheduleRfc64CatalogResponsibilityReconciliationV1(
         contextGraphId,
       );

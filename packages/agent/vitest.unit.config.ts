@@ -345,6 +345,7 @@ export default defineConfig({
       "test/sync-byte-budget-pages.test.ts",
       "test/sync-exact-serving-recovery.test.ts",
       "test/sync-exact-plan-session.test.ts",
+      "test/sync-plan-generation.test.ts",
       "test/sync-append-in-place.test.ts",
       "test/sync-memory-metrics.test.ts",
       "test/sync-responder-metrics.test.ts",
@@ -361,6 +362,11 @@ export default defineConfig({
       "test/sync-exact-asset-export-cache.test.ts",
       "test/sync-exact-gzip-export.test.ts",
       "test/sync-backpressure.test.ts",
+      "test/priority-admission-queue.test.ts",
+      "test/priority-admission-fairness.test.ts",
+      "test/sync-backpressure-policy.test.ts",
+      "test/sync-backpressure-selected-reservation.test.ts",
+      "test/sync-backpressure-partitions.test.ts",
       // #3251 — the reserved shared-memory slot and its own bounded queue.
       "test/sync-shared-memory-reserve.test.ts",
       // #3280 — the reserved control-plane slot and its own bounded queue.

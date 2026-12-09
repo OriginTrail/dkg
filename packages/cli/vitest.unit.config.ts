@@ -244,6 +244,7 @@ export default defineConfig({
           // paying the 2-minute hardhat-boot tax of the default config.
           'test/resolve-standalone-install.test.ts',
           'test/auto-update.test.ts',
+          'test/auto-update-lock.test.ts',
           'test/auto-update-jitter.test.ts',
           'test/auto-update-holdoff-gate.test.ts',
           'test/auto-update-holdoff-store.test.ts',

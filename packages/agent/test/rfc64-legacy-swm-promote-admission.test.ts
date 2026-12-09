@@ -590,25 +590,27 @@ describe("the agent's promote seam (real agent wiring)", () => {
     resolver(input('share-after-lease')).settle(false);
   });
 
-  it('ends the wait when the node begins to stop, and the promote is refused for the queue to retry', async () => {
-    const { agent, resolver, input } = await createAgent();
-    fakeClock();
-    const lease = await acquireRfc64LegacySwmBoundaryReceiverLeaseV1(agent, BOUNDARY_SCOPE);
-    const wait = resolver.awaitAdmission({ contextGraphId: BOUNDARY_CG, kaUal: BOUNDARY_UAL });
-    await vi.advanceTimersByTimeAsync(5_000);
-    expect(await settled(wait)).toEqual({ done: false });
+  it.each(['beginShutdown', 'endLegacySwmShareAdmissionWaits'] as const)(
+    '%s ends the wait and refuses the promote for the queue to retry', async (shutdown) => {
+      const { agent, resolver, input } = await createAgent();
+      fakeClock();
+      const lease = await acquireRfc64LegacySwmBoundaryReceiverLeaseV1(agent, BOUNDARY_SCOPE);
+      const wait = resolver.awaitAdmission({ contextGraphId: BOUNDARY_CG, kaUal: BOUNDARY_UAL });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(await settled(wait)).toEqual({ done: false });
 
-    agent.endLegacySwmShareAdmissionWaits();
-    expect(await settled(wait)).toEqual({ done: true, value: undefined });
-    let refusal: any;
-    try {
-      resolver(input('share-at-stop'));
-    } catch (error) {
-      refusal = error;
-    }
-    expect(refusal?.code).toBe('PROMOTE_RETRYABLE_FAILURE');
-    lease.release();
-  });
+      agent[shutdown]();
+      expect(await settled(wait)).toEqual({ done: true, value: undefined });
+      let refusal: any;
+      try {
+        resolver(input('share-at-stop'));
+      } catch (error) {
+        refusal = error;
+      }
+      expect(refusal?.code).toBe('PROMOTE_RETRYABLE_FAILURE');
+      lease.release();
+    },
+  );
 
   it('still refuses with the retryable failure when the lease outlasts the wait', async () => {
     const { agent, resolver, input } = await createAgent();
