@@ -149,22 +149,18 @@ export function startContextGraphCatchupJob(
       ) {
         await pullMetadata(targetContextGraphId);
       }
-      job.result = result;
+      // The run's inactivity flag is job state (set below), not part of the
+      // run summary that the catch-up status view publishes.
+      const { selectedLaneFoundInactive: runFoundSelectedLaneInactive, ...runSummary } = result;
+      job.result = runSummary;
       // Nothing a peer returns for a name-hash id can count: holders key the
       // graph by its cleartext id. Say what is missing instead of asking the
       // operator to retry, and leave readiness state untouched.
       const hashOnly = classifyNameHashOnlyCatchup(
         agent.describeContextGraphIdentity?.(targetContextGraphId),
       );
-      // Whether the walk found the graph's selected shared-memory lane not
-      // active, so that it asked no peer through it: the readiness repeat
-      // runs such a job again. Only a job that asked for shared memory has a
-      // record of its own; read it before any await, since a later job for
-      // the graph starts a new one.
-      if (
-        shouldSyncSharedMemory && !hashOnly
-        && daemonState.catchupRunner?.selectedLaneFoundInactive?.(targetContextGraphId)
-      ) {
+      // Inactivity belongs to this completed run, even if another job ran meanwhile.
+      if (shouldSyncSharedMemory && !hashOnly && runFoundSelectedLaneInactive === true) {
         job.selectedLaneFoundInactive = true;
       }
       if (hashOnly) {
