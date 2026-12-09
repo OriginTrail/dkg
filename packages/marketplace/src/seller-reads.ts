@@ -27,6 +27,7 @@ import { serviceIdOf, serviceOfferQuads, type ServiceOffer } from './offers.js';
 import { batchView, gateView, landingView } from './operate.js';
 import type { SellerCallService } from './seller-call.js';
 import { DEFAULT_BACKEND_TIMEOUT_MS, type Seller, type SellerService } from './seller.js';
+import type { ServiceEdit } from './settings.js';
 import { amount } from './views.js';
 
 /** How many batches the landing page lists, newest first. */
@@ -93,12 +94,17 @@ export interface BackendStatus {
   /** The backend's host and port, never its path, query or key; empty when the backend has no address. */
   host: string;
   /**
-   * When its state was last read, or the node's start before it was: a model's last buyer's call; a call service's
-   * last read of its definition.
+   * When its state was last read, or the node's start before it was: a model's last buyer's call or check; a call
+   * service's last read of its definition.
    */
   checkedAt: number;
-  /** When it last answered a buyer's call since the node started; `null` before it has. */
+  /** When it last answered a buyer's call, or a model's a check, since the node started; `null` before it has. */
   lastAnsweredAt: number | null;
+  /**
+   * A model's, to the node-admin token alone (`SellerServicesViewOptions`): why its last call or check failed, in the
+   * backend's or the node's words, which may quote what a buyer's call carried; absent while the last answered.
+   */
+  problem?: string;
 }
 
 /** Another seller's price for the same service this epoch. */
@@ -127,7 +133,7 @@ export interface OfferingDetail {
   description?: string;
   /** Its offer in the catalog; `null` while the node runs without the job that publishes offers. */
   listing: Listing | null;
-  /** The node cannot pause a service yet. */
+  /** Paused or withdrawn by the operator: it serves no new calls (seller-actions.ts). The actions act on models only. */
   paused: boolean;
   backend: BackendStatus;
   /** A model's: whether it takes tool calls now: its settings say so, and its backend has not refused them since the node started. */
@@ -161,6 +167,10 @@ export interface OfferingDetail {
   demand: { calls: number; buyers: number };
   /** The offer as last published; `null` before one is. */
   offer: { kaId: string | null; validUntilEpoch: number | null; signedAt: number | null } | null;
+  /** Its settings as saved to the node config, where they differ from those it runs with: applied once the node restarts. */
+  pendingSettings?: ServiceEdit;
+  /** On the answer to a write: whether the node config holds changes the running node applies only once it restarts. */
+  restartNeeded?: boolean;
 }
 
 export interface SellerServicesAnswer {
@@ -226,6 +236,10 @@ export interface LandingPage {
   /** The chain's explorer, for a batch's transaction; `null` when the node knows none. */
   explorer: string | null;
   settings: LandingSettingsView;
+  /** The landing settings as saved to the node config, where they differ from those the seller runs with: applied once the node restarts. */
+  pendingSettings?: LandingSettingsView;
+  /** On the answer to a write: whether the node config holds changes the running node applies only once it restarts. */
+  restartNeeded?: boolean;
   lastLanding: LandingTickView | null;
 }
 
@@ -413,6 +427,7 @@ async function offeringDetail(
   epoch: number,
   demand: Map<string, { calls: number; buyers: Set<string> }>,
   others: Map<string, OtherSellerPrice[]> | undefined,
+  nodeAdmin: boolean,
 ): Promise<OfferingDetail> {
   const id = service.serviceId.toLowerCase();
   const { price, nextPrice } = await seller.pricesOf(id);
@@ -426,12 +441,13 @@ async function offeringDetail(
     target: service.model,
     unit: 'token',
     listing: seller.offers ? seller.offers.listingOf(id, epoch) : null,
-    paused: false,
+    paused: seller.offers?.states.serves(id) === false,
     backend: {
       state: backend.state,
       host: service.connector.host ?? '',
       checkedAt: secondsOf(backend.checkedAt),
       lastAnsweredAt: backend.lastAnsweredAt === null ? null : secondsOf(backend.lastAnsweredAt),
+      ...(nodeAdmin && backend.problem ? { problem: backend.problem } : {}),
     },
     tools: backend.takesTools,
     provenance: service.provenance,
@@ -496,14 +512,24 @@ async function callOfferingDetail(
   };
 }
 
+/** Who reads `sellerServicesView`. */
+export interface SellerServicesViewOptions {
+  /**
+   * The caller holds the node-admin token. Only then does a model's backend carry its `problem`: a backend's words may
+   * quote what a buyer's call carried, which no other buyer or agent may read. Any other caller sees its state alone.
+   */
+  nodeAdmin?: boolean;
+}
+
 /** Every service the seller sells, models then call services; the other sellers' prices from the gateway, while buying is on. */
-export async function sellerServicesView(seller: Seller, gateway?: Gateway): Promise<SellerServicesAnswer> {
+export async function sellerServicesView(seller: Seller, gateway?: Gateway, options: SellerServicesViewOptions = {}): Promise<SellerServicesAnswer> {
   const [{ epoch }, identityId] = await Promise.all([seller.chain.getEpochTimes(), seller.chain.getIdentityId()]);
   // A read of the offers that fails leaves the other sellers' prices unknown, and the services shown.
   const others = gateway ? await othersOf(gateway, identityId, epoch).catch(() => undefined) : undefined;
   const demand = demandOf(seller, epoch);
+  const nodeAdmin = options.nodeAdmin === true;
   const services = await Promise.all([
-    ...[...seller.services.values()].map((s) => offeringDetail(seller, s, epoch, demand, others)),
+    ...[...seller.services.values()].map((s) => offeringDetail(seller, s, epoch, demand, others, nodeAdmin)),
     ...seller.calls.listed().map((id) => callOfferingDetail(seller, seller.calls.services.get(id)!, epoch, demand, others)),
   ]);
   return { epoch, services };

@@ -19,6 +19,7 @@
 import { ethers } from 'ethers';
 import type { BuyerGrantTerms, BuyerLimits, TxResult } from '@origintrail-official/dkg-chain';
 import { MarketplaceRefusal, type Buyer } from './buyer.js';
+import { keepConsent, type Consent } from './consents.js';
 
 export interface GrantRequest {
   /** By default the buyer wallet. */
@@ -70,15 +71,16 @@ export async function removeBuyer(buyer: Buyer, accountId: bigint, grantee: stri
 
 /**
  * The buyer wallet's consent to a grant on the account at its current nonce,
- * for the owner's browser wallet to send with `addBuyer`. Sends nothing.
+ * for the owner's browser wallet to send with `addBuyer`, kept so the account
+ * read can say what became of it (consents.ts). Sends nothing.
  */
-export async function buyerConsent(buyer: Buyer, accountId: bigint, limits: BuyerLimits) {
+export async function buyerConsent(buyer: Buyer, accountId: bigint, limits: BuyerLimits): Promise<Consent> {
   if (!(await buyer.chain.getPublishingConvictionAccountInfo(accountId))) {
     throw new MarketplaceRefusal('ERC721NonexistentToken', [String(accountId)]);
   }
   const terms: BuyerGrantTerms = { accountId, buyer: buyer.buyerWallet, ...limits, nonce: await buyer.chain.grantNonce(accountId) };
   const { digest, signature } = await buyer.chain.signBuyerGrant(terms);
-  return {
+  const consent: Consent = {
     terms: {
       accountId: accountId.toString(),
       buyer: terms.buyer,
@@ -89,4 +91,6 @@ export async function buyerConsent(buyer: Buyer, accountId: bigint, limits: Buye
     digest,
     buyerSignature: signature,
   };
+  await keepConsent(buyer.store.dir, consent, (await buyer.chain.getEpochTimes()).now);
+  return consent;
 }
