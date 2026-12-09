@@ -3,6 +3,7 @@ import type { PublishOptions } from './publisher.js';
 import { validatePromoteRecoveryBinding, type PromoteRecoveryBinding } from './promote-recovery-binding.js';
 import type { WorkspaceAgentRecipientResolver } from './workspace-agent-recipients.js';
 import type { ConfirmWorkspaceGossipBeforeCommit, EncodedWorkspaceGossipPayload } from './workspace-gossip-payload.js';
+import type { PromoteSwmWriteBatch } from './promote-swm-write-batch.js';
 
 /** Ephemeral worker authority; never serialized in a recovery binding or accepted from HTTP. */
 export interface PromoteExecutionAuthority {
@@ -14,6 +15,7 @@ export interface PromoteExecutionAuthority {
 export type PublisherAssertionPromoteOptions = {
   recoveryBinding?: PromoteRecoveryBinding;
   executionAuthority?: PromoteExecutionAuthority;
+  swmWriteBatch?: PromoteSwmWriteBatch;
   entities?: readonly string[] | 'all';
   subGraphName?: string;
   publisherPeerId?: string;

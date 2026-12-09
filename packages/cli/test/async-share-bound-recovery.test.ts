@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { assertionLifecycleUri, assertionScopedGraphUri, contextGraphMetaUri, createGraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
 vi.mock('@origintrail-official/dkg-publisher', () => import('../../publisher/src/index.js'));
-import { GraphManager, OxigraphStore, PrivateContentStore, StoreSchedulerBusyError } from '@origintrail-official/dkg-storage';
+import { GraphManager, OxigraphStore, OxigraphWorkerStore, PrivateContentStore, StoreOperationTimeoutError, StoreSchedulerBusyError, UnsupportedTripleStoreCapabilityError } from '@origintrail-official/dkg-storage';
 import { PromoteJobLeaseError } from '@origintrail-official/dkg-publisher';
 import { createPromotionAgentForTest } from '../../agent/test/_helpers/promotion-agent.js';
 import { makeTestKaNumberAllocator } from '../../agent/test/_helpers/ka-allocator.js';
@@ -56,6 +56,67 @@ function useRealFinalizer(f: Awaited<ReturnType<typeof setup>>) {
 }
 
 describe('async shares acquire durable replay authority before promotion', () => {
+  it.each(['applied', 'lost reply', 'unsupported'] as const)('settles grouped root SWM commits on the worker store (%s)', async outcome => {
+    const store = new OxigraphWorkerStore();
+    const markerGraph = 'urn:test:async-share-companions';
+    const { agent, publisher } = await createPromotionAgentForTest(store, {
+      agentAddress: AUTHOR, peerId: '12D3KooWRecovery', kaAllocator: makeTestKaNumberAllocator(),
+      resolveDurableRootPromotionAtomicCompanion: ({ shareOperationId }) => {
+        const subject = `urn:test:share:${shareOperationId}`;
+        return { graphUri: markerGraph, subject, quads: [{ graph: markerGraph, subject, predicate: 'urn:status', object: '"ready"' }] };
+      },
+    });
+    agent.resolveRfc64CatalogReceiverAuthorityV1 = () => ({ mode: 'legacy', killSwitchActive: false });
+    let now = Date.now();
+    const recoveryDelay = 10_000;
+    agent.configurePromoteQueue({ now: () => now, backoff: () => recoveryDelay });
+    const queue = agent.promoteQueue as import('@origintrail-official/dkg-publisher').AsyncPromoteQueue;
+    const supervisor = createPromoteWorkerSupervisor({ agent, workerConcurrency: 2, now: () => now,
+      heartbeatIntervalMs: 0, pollIntervalMs: 1000, postCommitRecoveryIntervalMs: 0, log: () => {} });
+    try {
+      const names = ['one', 'two'];
+      const jobIds = [];
+      for (const name of names) {
+        await publisher.assertionCreate(CG, name, AUTHOR);
+        await publisher.assertionWrite(CG, name, AUTHOR, [{ subject: `urn:${name}`, predicate: 'urn:value', object: '"asset"' }]);
+        await finalizeRootlessAssertionForTest({ publisher, store, contextGraphId: CG, name, agentAddress: AUTHOR });
+        const { jobId } = await agent.assertion.promoteAsync(CG, name, { agentAddress: AUTHOR });
+        jobIds.push(jobId);
+      }
+      const readJobs = () => Promise.all(jobIds.map(jobId => queue.getStatus(jobId)));
+      const replace = store.replaceAssetGroup.bind(store);
+      const replaceGroup = vi.spyOn(store, 'replaceAssetGroup');
+      const replaceSingle = vi.spyOn(store, 'replaceGraphAndSubject');
+      if (outcome === 'lost reply') replaceGroup.mockImplementationOnce(async (...args) => {
+        await replace(...args);
+        throw new StoreOperationTimeoutError({ backend: 'managed-oxigraph', operation: 'replaceAssetGroup', outcome: 'indeterminate' });
+      });
+      if (outcome === 'unsupported') replaceGroup.mockRejectedValueOnce(new UnsupportedTripleStoreCapabilityError('replaceAssetGroup', 'test'));
+      await supervisor.start();
+      expect(await supervisor.tickOnce()).toBe(2);
+      await expect.poll(async () => (await readJobs()).map(job => job?.state))
+        .toEqual(Array(2).fill(outcome === 'lost reply' ? 'failed_retrying' : 'succeeded'));
+      expect(replaceGroup).toHaveBeenCalledTimes(1);
+      expect(replaceGroup.mock.calls[0]?.[0]).toHaveLength(2);
+      expect(replaceSingle).toHaveBeenCalledTimes(outcome === 'unsupported' ? 2 : 0);
+      const operationIds = (await readJobs()).map(job => job?.request.recoveryBinding?.intent.operationId);
+      expect(operationIds).toEqual([expect.any(String), expect.any(String)]);
+      expect(new Set(operationIds).size).toBe(2);
+
+      if (outcome === 'lost reply') {
+        now += recoveryDelay;
+        await supervisor.tickOnce();
+        await expect.poll(async () => (await readJobs()).map(job => job?.state)).toEqual(['succeeded', 'succeeded']);
+        expect((await readJobs()).map(job => job?.request.recoveryBinding?.intent.operationId)).toEqual(operationIds);
+      }
+      for (const name of names) expect(await publisher.hasSwmShareComplete(CG, name, AUTHOR)).toBe(true);
+      expect(await store.countQuads(markerGraph)).toBe(2);
+    } finally {
+      await supervisor.stop();
+      await store.close();
+    }
+  });
+
   it('wires binding into the production supervisor without changing admission', async () => {
     const f = await setup();
     const supervisor = createPromoteWorkerSupervisor({ agent: f.agent, workerConcurrency: 1,
@@ -72,6 +133,8 @@ describe('async shares acquire durable replay authority before promotion', () =>
   it('finalizes an ordinary draft in the supervisor and recovers its original binding', async () => {
     const f = await setup(undefined, false, true);
     useRealFinalizer(f);
+    const readPublicDraft = vi.spyOn(f.publisher, 'assertionQuery');
+    const readPrivateDraft = vi.spyOn(f.publisher, 'assertionQueryPrivate');
     expect((await readAssertionPromoteEvidence(f.store, CG, NAME, AUTHOR)).seal).toBeUndefined();
     let bound: unknown;
     const interruption = vi.spyOn(f.publisher, 'assertionPromote').mockImplementationOnce(async () => {
@@ -91,6 +154,8 @@ describe('async shares acquire durable replay authority before promotion', () =>
       expect(bound, JSON.stringify(await f.queue.getStatus(f.jobId))).toBeDefined();
     } finally { await supervisor.stop(); interruption.mockRestore(); }
     expect((await f.queue.getStatus(f.jobId)).state).toBe('running');
+    expect(readPublicDraft).toHaveBeenCalledTimes(1);
+    expect(readPrivateDraft).toHaveBeenCalledTimes(1);
     expect(await f.publisher.hasSwmShareComplete(CG, NAME, AUTHOR)).toBe(false);
     f.expire();
     expect(await f.queue.recoverOnStartup()).toEqual({ reclaimed: 1, abandoned: 0 });
@@ -381,18 +446,24 @@ describe('async shares acquire durable replay authority before promotion', () =>
     const draft = await f.publisher.wmGraphUri(CG, AUTHOR, NAME);
     const before = await f.publisher.assertionQuery(CG, NAME, AUTHOR);
     const job = await f.claim();
-    let release!: () => void, entered!: () => void, queried!: () => void;
+    let release!: () => void, entered!: () => void, attempting!: () => void;
     const blocked = new Promise<void>(r => { release = r; });
     const locked = new Promise<void>(r => { entered = r; });
-    const queryDone = new Promise<void>(r => { queried = r; });
+    const attemptingSeal = new Promise<void>(r => { attempting = r; });
     const holder = f.publisher.prepareAssertionShareSeal(CG, NAME, AUTHOR, undefined, async () => { entered(); await blocked; });
     await locked;
-    const read = f.publisher.assertionQuery.bind(f.publisher);
-    vi.spyOn(f.publisher, 'assertionQuery').mockImplementation(async (...args: any[]) => { const rows = await read(...args); queried(); return rows; });
+    const prepareSeal = f.publisher.prepareAssertionShareSeal.bind(f.publisher);
+    vi.spyOn(f.publisher, 'prepareAssertionShareSeal').mockImplementation((...args) => {
+      const attempt = prepareSeal(...args);
+      attempting();
+      return attempt;
+    });
+    const read = vi.spyOn(f.publisher, 'assertionQuery');
     const abort = new AbortController();
     const running = f.run(job, { shutdownSignal: abort.signal }).then(result => ({ result }), error => ({ error }));
     try {
-      await queryDone;
+      await attemptingSeal;
+      expect(read).not.toHaveBeenCalled();
       if (mode === 'shutdown') abort.abort();
       else if (mode !== 'current') {
         f.expire();

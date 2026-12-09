@@ -120,6 +120,7 @@ export default defineConfig({
       "test/fresh-meta-fetch.test.ts",
       "test/swm-pull-knowledge-asset-share.test.ts",
       "test/swm-change-notice.test.ts",
+      "test/swm-update-batch.test.ts",
       "test/swm-change-notice-wiring.test.ts",
       "test/core-hosted-sub-graph-share.test.ts",
       "test/relay-only-share-routes.test.ts",

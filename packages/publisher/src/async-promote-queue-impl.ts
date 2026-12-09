@@ -14,6 +14,7 @@ import { countPromoteJobsByState, listAllPromoteJobs, listPromoteJobsForSelector
 import type { PromoteListingHost } from './promote-job-page.js';
 import { sweepPostCommitFailures } from './promote-post-commit-sweep.js';
 import { isBoundPromoteJob, snapshotPromoteRequest, claimPromoteJob } from './bound-promote-job.js';
+import { persistAvailablePromoteClaims } from './async-promote-claim-writes.js';
 import { DEFAULT_PROMOTE_RETRY_TUNING } from './promote-retry-policy.js';
 import { countLeaseRecovery, isAutomaticallyRecoverablePostCommitFailure, missingStorageLaneForAuthorOnlyJob, promoteFailureTransition, requiresManualInspection } from './async-promote-recovery-policy.js';
 /** RDF queue: immutable bound replay or conservative legacy recovery; one owner per assertion. */
@@ -327,15 +328,25 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
   // ===========================================================================
 
   async claimNext(workerId: string): Promise<PromoteJob | null> {
-    if (!workerId || typeof workerId !== 'string') {
-      throw new Error('workerId is required');
-    }
+    const { claims, failure } = await this.claimAvailable([workerId]);
+    if (failure) throw failure.cause;
+    return claims[0] ?? null;
+  }
+
+  async claimAvailable(workerIds: readonly string[]): Promise<{
+    claims: PromoteJob[];
+    failure?: { cause: unknown };
+  }> {
+    if (workerIds.some(id => !id || typeof id !== 'string')) throw new Error('workerId is required');
+    const workers = [...workerIds];
+    if (new Set(workers).size !== workers.length) throw new Error('worker IDs must be distinct');
+    if (workers.length === 0) return { claims: [] };
     return this.withMutationLock('claimNext', async () => {
       await this.ensureGraph();
-      if (this.paused) return null;
+      if (this.paused) return { claims: [] };
 
       const now = this.now();
-      if (this.workScheduler && now < this.nextIdleClaimAt) return null;
+      if (this.workScheduler && now < this.nextIdleClaimAt) return { claims: [] };
       await this.reconcileExpiredRunning(now);
       const jobs = await this.listUnlocked(
         { state: [...ACTIVE_PROMOTE_STATES] },
@@ -369,14 +380,15 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
           }
           return deadline;
         }, now + 1_000);
-        return null;
+        return { claims: [] };
       }
 
-      // listUnlocked sorted once; filtering preserves the claim order.
-      const next = eligible[0]!;
-      const claimed = claimPromoteJob(next, workerId, now, this.effectiveLeaseMs, this.claimTokenGenerator());
-      await this.writeJob(claimed);
-      return claimed;
+      return persistAvailablePromoteClaims(workers, eligible, {
+        sharesLane: (left, right) => this.jobsShareClaimLane(left, right),
+        claim: (job, workerId) => claimPromoteJob(job, workerId, this.now(), this.effectiveLeaseMs, this.claimTokenGenerator()),
+        write: (job, durability) => this.writeJob(job, durability),
+        flush: () => this.store.flush?.(),
+      });
     });
   }
 

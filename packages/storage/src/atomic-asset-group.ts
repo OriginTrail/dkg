@@ -6,6 +6,11 @@ import type { Quad } from './triple-store.js';
 import { ATOMIC_ASSET_GROUP_MAX_ASSETS } from './atomic-asset-limits.js';
 export { ATOMIC_ASSET_GROUP_MAX_ASSETS, ATOMIC_ASSET_GROUP_MAX_UPDATE_BYTES } from './atomic-asset-limits.js';
 
+/** The size check fails before any backend write is dispatched. */
+export function isAtomicAssetGroupByteLimitError(error: unknown): boolean {
+  return error instanceof Error && 'code' in error && error.code === 'ATOMIC_ASSET_GROUP_BYTE_LIMIT';
+}
+
 /** One atomic visibility boundary, independently bounded from a transport chunk. */
 export interface AtomicAssetReplacement {
   graphUri: string;
@@ -40,6 +45,8 @@ export function buildAtomicAssetGroupUpdate(assets: readonly AtomicAssetReplacem
   validateAtomicAssetGroup(assets);
   preflightAtomicAssetGroupLiterals(assets);
   const plan = renderBoundedAtomicAssetUpdate(assets);
-  if (!plan) throw new RangeError('Atomic asset group byte allowance exceeded');
+  if (!plan) throw Object.assign(new RangeError('Atomic asset group byte allowance exceeded'), {
+    code: 'ATOMIC_ASSET_GROUP_BYTE_LIMIT',
+  });
   return plan;
 }

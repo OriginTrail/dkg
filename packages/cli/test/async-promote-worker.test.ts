@@ -1408,12 +1408,13 @@ describe('createPromoteWorkerSupervisor', () => {
     expect((await queue.getStats()).succeeded).toBe(3);
   });
 
-  it('stops probing remaining idle slots after the first empty claim', async () => {
+  it('probes all idle slots in one group claim when the queue is empty', async () => {
     let claimCalls = 0;
     const wrappedQueue = Object.create(queue) as AsyncPromoteQueue;
-    wrappedQueue.claimNext = async (workerId: string) => {
+    wrappedQueue.claimAvailable = async (workerIds: readonly string[]) => {
       claimCalls += 1;
-      return queue.claimNext(workerId);
+      expect(workerIds).toHaveLength(4);
+      return queue.claimAvailable!(workerIds);
     };
     const sup = createPromoteWorkerSupervisor({
       agent: {
@@ -1437,7 +1438,7 @@ describe('createPromoteWorkerSupervisor', () => {
     let now = 10_000;
     let claimCalls = 0;
     const wrappedQueue = Object.create(queue) as AsyncPromoteQueue;
-    wrappedQueue.claimNext = async () => {
+    wrappedQueue.claimAvailable = async () => {
       claimCalls += 1;
       throw new Error('store unavailable');
     };

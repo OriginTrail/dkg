@@ -274,6 +274,7 @@ export function classifyExactSwmGraphReplaceFailure(error: unknown): unknown {
     && (
       error.storeOperation === 'replaceGraph'
       || error.storeOperation === 'replaceGraphAndSubject'
+      || error.storeOperation === 'replaceAssetGroup'
     )) {
     try {
       Object.defineProperty(error, promoteReplaySafeBrand, {

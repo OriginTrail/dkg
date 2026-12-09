@@ -210,7 +210,6 @@ readGraphWriteSuite({
   adapter: 'oxigraph',
   open: async () => new OxigraphWorkerStore(),
   requests: sentToWorker(),
-  replaceAssetGroup: false,
 }, (context) => {
   blankNodeDeletes(context);
   injectedTermsChangeNothing(context);

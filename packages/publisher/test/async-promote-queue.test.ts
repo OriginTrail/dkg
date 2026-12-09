@@ -103,6 +103,52 @@ describe('TripleStoreAsyncPromoteQueue', () => {
     expect((await queue.claimNext('worker'))?.jobId).toBe(id);
   });
 
+  it('claims distinct ready assets from one candidate read and persists their leases in one flush', async () => {
+    const queue = createQueue();
+    const first = await queue.enqueue(makeRequest());
+    const second = await queue.enqueue(makeRequest({ assertionName: 'second' }));
+    const query = vi.spyOn(store, 'query');
+    const flush = vi.spyOn(store, 'flush');
+    const { claims, failure } = await queue.claimAvailable!(['first-slot', 'second-slot']);
+    expect(failure).toBeUndefined();
+    expect(claims.map(job => [job.jobId, job.lease?.workerId])).toEqual([[first, 'first-slot'], [second, 'second-slot']]);
+    expect(new Set(claims.map(job => job.lease?.claimToken)).size).toBe(2);
+    expect(query.mock.calls.filter(([, options]) => options?.source === 'publisher.asyncPromote.claimNext.candidates')).toHaveLength(1);
+    expect(flush).toHaveBeenCalledTimes(1);
+    expect(await queue.claimNext('other-worker')).toBeNull();
+  });
+
+  it('dispatches only the proved claims when a later claim write fails', async () => {
+    const queue = createQueue();
+    const first = await queue.enqueue(makeRequest());
+    const second = await queue.enqueue(makeRequest({ assertionName: 'second' }));
+    const write = store.replaceSubject.bind(store);
+    const cause = new Error('second claim failed');
+    vi.spyOn(store, 'replaceSubject').mockImplementation(async (...args) => {
+      if (args[1] === jobSubject(second)) throw cause;
+      await write(...args);
+    });
+    const result = await queue.claimAvailable!(['one', 'two']);
+    expect(result.claims.map(job => job.jobId)).toEqual([first]);
+    expect(result.failure).toEqual({ cause });
+    expect((await queue.getStatus(first))?.state).toBe('running');
+    expect((await queue.getStatus(second))?.state).toBe('queued');
+  });
+
+  it('lets lease recovery reclaim the group when its shared flush is unacknowledged', async () => {
+    const queue = createQueue();
+    const first = await queue.enqueue(makeRequest());
+    const second = await queue.enqueue(makeRequest({ assertionName: 'second' }));
+    const cause = new Error('claim flush acknowledgement lost');
+    vi.spyOn(store, 'flush').mockRejectedValueOnce(cause);
+    expect(await queue.claimAvailable!(['one', 'two'])).toEqual({ claims: [], failure: { cause } });
+    expect((await queue.getStatus(first))?.state).toBe('running');
+    expect((await queue.getStatus(second))?.state).toBe('running');
+    advance(queue.effectiveLeaseMs + 1);
+    expect(await queue.recoverOnStartup()).toEqual({ reclaimed: 2, abandoned: 0 });
+    expect((await queue.claimAvailable!(['one', 'two'])).claims.map(job => job.jobId)).toEqual([first, second]);
+  });
+
   function makeRequest(overrides: Partial<PromoteRequest> = {}): PromoteRequest {
     return {
       contextGraphId: 'graphify',

@@ -7,7 +7,8 @@ import { createOperationContext } from '@origintrail-official/dkg-core';
 import { classifyQueuedSharePreparation, type PromoteExecutionAuthority, createPromoteRetryableFailure, UnfinishedBoundShareError } from '@origintrail-official/dkg-publisher';
 import type { DKGAgent } from '../../dkg-agent.js';
 import type { AssertionPromoteOptions } from '../../dkg-agent-types.js';
-import { prepareAssertionPromote } from './assertion-promote-precommit.js';
+import type { ContextGraphMetaProjection } from '../../context-graph-meta-projection.js';
+import { createQueuedShareBatch, prepareAssertionPromote, type QueuedShareBatch } from './assertion-promote-precommit.js';
 import { SEAL_CAPABILITY_GAP_CODE } from '../../dkg-agent-publish.js';
 
 function assertCompatibleAcknowledgement(required: boolean, requested?: boolean): void {
@@ -66,12 +67,11 @@ async function prepareShareSeal(agent: DKGAgent, contextGraphId: string, name: s
 }
 
 export async function prepareDurableAssertionShare(agent: DKGAgent, contextGraphId: string, name: string,
-  agentAddress: string, opts?: AssertionPromoteOptions, executionAuthority?: PromoteExecutionAuthority) {
+  agentAddress: string, opts?: AssertionPromoteOptions, executionAuthority?: PromoteExecutionAuthority, shareBatch?: QueuedShareBatch) {
   const storageLane = opts?.agentAddress ?? agentAddress;
   await prepareShareSeal(agent, contextGraphId, name, storageLane, opts, true, executionAuthority);
-  const { publisherOptions } = await prepareAssertionPromote(agent, {
-    contextGraphId, publisherPeerId: agent.node.peerId.toString(), options: opts,
-  });
+  const input = { contextGraphId, publisherPeerId: agent.node.peerId.toString(), options: opts };
+  const { publisherOptions } = await (shareBatch?.prepare(input) ?? prepareAssertionPromote(agent, input));
   let inventoryRequired: boolean;
   // Owe the handoff only where the commit-time authoring lane can be active; otherwise the
   // committed share would wait on a lane that only an authority refresh or a responsibility
@@ -97,11 +97,9 @@ export async function promoteAssertion(agent: DKGAgent, contextGraphId: string, 
   const promoteAgentAddress = options.agentAddress ?? agentAddress;
   if (execution.kind === 'ordinary') await prepareShareSeal(agent, contextGraphId, name, promoteAgentAddress, options);
   const sealed = true;
-  const { gossipSigner, publisherOptions } = await prepareAssertionPromote(agent, {
-    contextGraphId,
-    publisherPeerId: agent.node.peerId.toString(),
-    options,
-  });
+  const shareBatch = execution.kind === 'bound' ? execution.shareBatch : undefined;
+  const input = { contextGraphId, publisherPeerId: agent.node.peerId.toString(), options };
+  const { gossipSigner, publisherOptions } = await (shareBatch?.prepare(input) ?? prepareAssertionPromote(agent, input));
   if (execution.kind === 'bound') {
     assertCompatibleAcknowledgement(execution.binding.intent.confirmationRequired,
       options.awaitCuratorAck === true && publisherOptions.confirmBeforeCommit !== undefined);
@@ -117,7 +115,8 @@ export async function promoteAssertion(agent: DKGAgent, contextGraphId: string, 
     name,
     promoteAgentAddress,
     { ...publisherOptions, recoveryBinding: execution.kind === 'bound' ? execution.binding : undefined,
-      executionAuthority: execution.kind === 'bound' ? execution.authority : undefined },
+      executionAuthority: execution.kind === 'bound' ? execution.authority : undefined,
+      ...(shareBatch?.swmWrites ? { swmWriteBatch: shareBatch.swmWrites } : {}) },
   );
   const finish = async () => {
     if (gossipPayload) {
@@ -133,6 +132,7 @@ export async function promoteAssertion(agent: DKGAgent, contextGraphId: string, 
           gossipSigner,
           shareOperationId,
           { subGraphName: options.subGraphName ?? null },
+          ...(shareBatch?.batcher ? [shareBatch.batcher] : []),
         );
       } catch (err: any) {
         warn(`Promote gossip failed (local SWM committed): ${err?.message ?? err}`);
@@ -188,22 +188,24 @@ export async function promoteAssertion(agent: DKGAgent, contextGraphId: string, 
 }
 
 /** Agent bindings keep admission and mutation fencing in the publisher's lifecycle domain. */
-export function durableAssertionShareMethods(agent: DKGAgent, agentAddress: string, warn: (message: string) => void) {
+export function durableAssertionShareMethods(agent: DKGAgent, agentAddress: string,
+  projection: ContextGraphMetaProjection, warn: (message: string) => void) {
   return {
+    createQueuedShareBatch: (candidates: ReadonlyMap<string, number>) => createQueuedShareBatch(agent, projection, candidates),
     async admitDurableShare(request: import('@origintrail-official/dkg-publisher').BoundPromoteRequest, workerId: string) {
       const queue = agent.promoteQueue;
       const admit = queue.enqueueAndClaim?.bind(queue);
       if (!admit) throw new Error('Durable share admission is unavailable');
       return agent.publisher.admitPreparedAssertionShare(request, () => admit(request, workerId));
     },
-    async prepareQueuedShare(job: import('@origintrail-official/dkg-publisher').PromoteJob, authority: PromoteExecutionAuthority) {
+    async prepareQueuedShare(job: import('@origintrail-official/dkg-publisher').PromoteJob, authority: PromoteExecutionAuthority, shareBatch?: QueuedShareBatch) {
       if (classifyQueuedSharePreparation(job) !== 'eligible') return { job };
       return authority.run(async () => {
         const bind = agent.promoteQueue.bindRecovery?.bind(agent.promoteQueue);
         if (!bind || !job.lease) throw new Error('Durable async share preparation requires a leased recovery queue');
         const request = job.request;
         const prepared = await prepareDurableAssertionShare(agent, request.contextGraphId, request.assertionName,
-          agentAddress, request, authority);
+          agentAddress, request, authority, shareBatch);
         if (prepared.completedResult) return { job, completedResult: prepared.completedResult };
         const bound = await agent.publisher.admitPreparedAssertionShare({ ...request, entities: 'all',
           agentAddress: prepared.agentAddress, recoveryBinding: prepared.recoveryBinding },
