@@ -1,3 +1,4 @@
+import { captureObservedRpcRequest, type ObservedRpcRequest } from './helpers/observed-rpc-request.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { EVMChainAdapter } from '../src/evm-adapter.js';
 import {
@@ -5,9 +6,7 @@ import {
   SingleFlightInvalidatedError,
 } from '../src/keyed-ttl-single-flight-cache.js';
 import {
-  activeRpcRequestContext,
   withRpcRequestContext,
-  type RpcRequestContext,
 } from '../src/rpc-request-transport.js';
 
 const ADDRESS = '0x0000000000000000000000000000000000000001';
@@ -46,7 +45,7 @@ describe('adapter initialization is shared by the callers that need it', () => {
     });
     adapters.push(adapter);
     /** Every Hub name resolved, in order, with the request context it was resolved in. */
-    const resolved: Array<{ name: string; context: RpcRequestContext }> = [];
+    const resolved: Array<{ name: string; context: ObservedRpcRequest }> = [];
     const holds = new Map<string, Array<{
       entered: () => void; released: Promise<void>; answersWhenEnded: boolean;
     }>>();
@@ -54,7 +53,7 @@ describe('adapter initialization is shared by the callers that need it', () => {
     /** The run a resolution belongs to: the first is 1, the one after a reset 2, ... */
     let runs = 0;
     const resolve = async (name: string) => {
-      const context = activeRpcRequestContext();
+      const context = captureObservedRpcRequest();
       if (name === 'Identity') runs += 1;
       const run = runs;
       resolved.push({ name, context });
@@ -145,7 +144,7 @@ describe('adapter initialization is shared by the callers that need it', () => {
         // included: it ends as its request has it by then.
         await slow.released;
       }
-      activeRpcRequestContext().signal?.throwIfAborted();
+      captureObservedRpcRequest().signal?.throwIfAborted();
       return registered.get(name) ?? ADDRESS;
     });
     vi.spyOn(adapter, 'startChainIndexRuntime').mockImplementation(() => {});
@@ -354,8 +353,8 @@ describe('adapter initialization is shared by the callers that need it', () => {
     const { adapter, starts } = fixture();
     starts.chainIndex.mockRestore();
     starts.hubRotation.mockRestore();
-    const contexts: RpcRequestContext[] = [];
-    const capture = () => { contexts.push(activeRpcRequestContext()); };
+    const contexts: ObservedRpcRequest[] = [];
+    const capture = () => { contexts.push(captureObservedRpcRequest()); };
     vi.spyOn(adapter.chainIndexOwner, 'start').mockImplementation(capture);
     vi.spyOn(adapter.hubRotationPoller, 'start').mockImplementation(capture);
 
