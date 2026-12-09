@@ -1,4 +1,5 @@
 import { SwmCatchupRounds } from './sync/swm-catchup-rounds.js';
+import { persistJoinApprovalTransaction } from './join-approval-persistence.js';
 import { exactRecoveryActionOutcome } from './sync/durable-recovery-action.js';
 import { runGraphOwnedDurableRecovery, type AgentGraphOwnedRecoveryRequest } from './durable-recovery-owned-round.js';
 import { installReadGraphWorkingMemoryIdentity } from './read-graph-view-source.js';
@@ -8400,92 +8401,23 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     const membershipKey = `${contextGraphId}\0${membership.principalType}\0${normalizedPrincipalId}`;
     await this.enqueueContextGraphMembershipPersistWrite(membershipKey, () =>
       this.enqueueContextGraphSubscriptionPersistWrite(contextGraphId, async () => {
-        let previousMembership: (ContextGraphMembershipRecord & {
-          firstSeenAt?: number;
-          updatedAt: number;
-        }) | null = null;
-        let previousMembershipKnown = membershipStore === undefined;
-        if (membershipStore?.loadAll) {
-          const rows = await membershipStore.loadAll();
-          previousMembershipKnown = true;
-          previousMembership = rows.find((row) =>
-            row.contextGraphId === contextGraphId
-            && row.principalType === membership.principalType
-            && this.normalizeMembershipPrincipal(row.principalType, row.principalId) === normalizedPrincipalId
-          ) ?? null;
-        }
-
-        let previousSubscription: ContextGraphSubscriptionRecord | null = null;
-        if (subscriptionStore) {
-          previousSubscription = subscriptionStore.load
-            ? await subscriptionStore.load(contextGraphId)
-            : (await subscriptionStore.loadAll()).find((row) => row.id === contextGraphId) ?? null;
-        }
-
-        const subscriptionRecord = projectContextGraphJoinSubscriptionRecord(contextGraphId, subscription);
-        let membershipAttempted = false;
-        let subscriptionAttempted = false;
-        try {
-          const expectedLiveSub = this.subscribedContextGraphs.get(contextGraphId);
-          const generation = this.contextGraphBindingState.capture(contextGraphId);
-          const hostedRecord = subscriptionStore
-            ? await readPreservedContextGraphCoreHosting(subscriptionStore, subscriptionRecord, previousSubscription)
-            : subscriptionRecord;
-          if (subscriptionStore && (this.subscribedContextGraphs.get(contextGraphId) !== expectedLiveSub
-            || !this.contextGraphBindingState.isGenerationCurrent(contextGraphId, generation))) {
-            throw asSyncFetchAbortError(new Error(`Context graph "${contextGraphId}" changed before join persistence`));
-          }
-          if (membershipStore) {
-            membershipAttempted = true;
-            await membershipStore.upsert({
-              ...membership,
-              principalId: normalizedPrincipalId,
-              updatedAt: Date.now(),
-            });
-          }
-          if (subscriptionStore) {
-            subscriptionAttempted = true;
-            await subscriptionStore.save(hostedRecord);
-          }
-        } catch (error) {
-          const rollbackFailures: unknown[] = [];
-          if (subscriptionAttempted && subscriptionStore) {
-            try {
-              await (previousSubscription
-                ? subscriptionStore.save(previousSubscription)
-                : subscriptionStore.delete(contextGraphId));
-            } catch (rollbackError) {
-              rollbackFailures.push(rollbackError);
-            }
-          }
-          if (membershipAttempted && membershipStore && previousMembershipKnown) {
-            try {
-              if (previousMembership) await membershipStore.upsert(previousMembership);
-              else {
-                await membershipStore.delete(
-                  contextGraphId,
-                  membership.principalType,
-                  normalizedPrincipalId,
-                );
+        await persistJoinApprovalTransaction({
+          membershipStore,
+          subscriptionStore,
+          membership: { ...membership, principalId: normalizedPrincipalId },
+          subscriptionRecord: projectContextGraphJoinSubscriptionRecord(contextGraphId, subscription),
+          normalizePrincipal: this.normalizeMembershipPrincipal.bind(this),
+          captureSubscriptionGuard: () => {
+            const expectedLiveSub = this.subscribedContextGraphs.get(contextGraphId);
+            const generation = this.contextGraphBindingState.capture(contextGraphId);
+            return () => {
+              if (this.subscribedContextGraphs.get(contextGraphId) !== expectedLiveSub
+                || !this.contextGraphBindingState.isGenerationCurrent(contextGraphId, generation)) {
+                throw asSyncFetchAbortError(new Error(`Context graph "${contextGraphId}" changed before join persistence`));
               }
-            } catch (rollbackError) {
-              rollbackFailures.push(rollbackError);
-            }
-          }
-          if (rollbackFailures.length > 0) {
-            const originalMessage = error instanceof Error ? error.message : String(error);
-            const rollbackMessage = rollbackFailures
-              .map((rollbackError) => rollbackError instanceof Error
-                ? rollbackError.message
-                : String(rollbackError))
-              .join('; ');
-            throw new AggregateError(
-              [error, ...rollbackFailures],
-              `${originalMessage}; join-approval rollback failed: ${rollbackMessage}`,
-            );
-          }
-          throw error;
-        }
+            };
+          },
+        });
       }),
       { strict: true },
     );
