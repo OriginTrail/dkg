@@ -3,23 +3,13 @@
 import type { OperationContext } from '@origintrail-official/dkg-core';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
-import { resolveConfirmedGraphScopedVm, type ConfirmedGraphScopedVmResolution } from './confirmed-graph-scoped-vm-resolver.js';
+import { resolveConfirmedGraphScopedVm } from './confirmed-graph-scoped-vm-resolver.js';
 import type { ParsedGraphScopedFinalization } from './finalization-graph-envelope.js';
 import type {
   ExactVerifiedMemoryCopyQuery,
+  ResolvedVerifiedMemoryCopy,
+  VerifiedMemoryCopyReader,
 } from './finalization-recovery-verified-memory.js';
-
-export type ResolvedVerifiedMemoryCopy =
-  | { kind: 'unmatched' }
-  | { kind: 'receiptless' }
-  | { kind: 'receipt-backed'; resolution: Extract<ConfirmedGraphScopedVmResolution, { status: 'verified' }> };
-
-/** A replay owns one lazy read, including its failure; no later phase rereads the store. */
-export type VerifiedMemoryCopyReader = () => Promise<ResolvedVerifiedMemoryCopy>;
-export function replayVerifiedMemoryReader(read: VerifiedMemoryCopyReader): VerifiedMemoryCopyReader {
-  let result: Promise<ResolvedVerifiedMemoryCopy> | undefined;
-  return () => result ??= Promise.resolve().then(read);
-}
 
 function optionalHex(value: Uint8Array | undefined): string | undefined {
   return value === undefined ? undefined : ethers.hexlify(value).toLowerCase();

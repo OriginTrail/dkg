@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import type { VerifiedMemoryCopyReader } from './finalization-verified-memory-copy.js';
+import type { ConfirmedGraphScopedVmResolution } from './confirmed-graph-scoped-vm-resolver.js';
 import type { ParsedGraphScopedFinalization } from './finalization-graph-envelope.js';
 import type {
   FinalizationRecoveryEntry,
@@ -13,6 +13,18 @@ export interface ExactVerifiedMemoryCopyQuery {
   readonly candidate: ParsedGraphScopedFinalization;
   /** The root the stored content must verify against. */
   readonly merkleRoot: Uint8Array;
+}
+
+export type ResolvedVerifiedMemoryCopy =
+  | { kind: 'unmatched' }
+  | { kind: 'receiptless' }
+  | { kind: 'receipt-backed'; resolution: Extract<ConfirmedGraphScopedVmResolution, { status: 'verified' }> };
+
+/** A replay owns one lazy read, including its failure; no later phase rereads the store. */
+export type VerifiedMemoryCopyReader = () => Promise<ResolvedVerifiedMemoryCopy>;
+export function replayVerifiedMemoryReader(read: VerifiedMemoryCopyReader): VerifiedMemoryCopyReader {
+  let result: Promise<ResolvedVerifiedMemoryCopy> | undefined;
+  return () => result ??= Promise.resolve().then(read);
 }
 
 export const VERIFIED_MEMORY_SUPERSESSION_REASON =

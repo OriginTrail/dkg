@@ -20,8 +20,7 @@ import {
   type FinalizationRecoveryStore,
 } from './finalization-recovery-store.js';
 import { FinalizationPublisherAuthorityObserver, type FinalizationPublisherAuthorityLiveEntry } from './finalization-publisher-authority-observer.js';
-import { replayVerifiedMemoryReader, type ResolvedVerifiedMemoryCopy, type VerifiedMemoryCopyReader } from './finalization-verified-memory-copy.js';
-import { supersedeEntryHeldInVerifiedMemory, type ExactVerifiedMemoryCopyQuery } from './finalization-recovery-verified-memory.js';
+import { replayVerifiedMemoryReader, supersedeEntryHeldInVerifiedMemory, type ResolvedVerifiedMemoryCopy, type VerifiedMemoryCopyReader, type ExactVerifiedMemoryCopyQuery } from './finalization-recovery-verified-memory.js';
 
 export type FinalizationRecoveryApplyOutcome =
   | 'applied'

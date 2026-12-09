@@ -20,12 +20,12 @@ import type {
   FinalizationRecoveryFailureCode,
 } from '../src/finalization-recovery-store.js';
 import {
+  replayVerifiedMemoryReader,
+  type ResolvedVerifiedMemoryCopy,
   VERIFIED_MEMORY_SUPERSESSION_REASON,
   supersedeEntryHeldInVerifiedMemory,
   type ExactVerifiedMemoryCopyQuery,
 } from '../src/finalization-recovery-verified-memory.js';
-
-import { replayVerifiedMemoryReader, type ResolvedVerifiedMemoryCopy } from '../src/finalization-verified-memory-copy.js';
 
 const CONTEXT_GRAPH = 'finalization-verified-memory';
 const AUTHOR = '0x1111111111111111111111111111111111111111';

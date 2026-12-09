@@ -65,7 +65,8 @@ import {
   type FinalizationRecoveryReplayOutcome,
 } from './finalization-recovery.js';
 import { FinalizationRecoveryWorker } from './finalization-recovery-worker.js';
-import { resolveExactVerifiedMemoryCopy, reportUnmatchedGraphScopedSwmHead, type VerifiedMemoryCopyReader } from './finalization-verified-memory-copy.js';
+import type { VerifiedMemoryCopyReader } from './finalization-recovery-verified-memory.js';
+import { resolveExactVerifiedMemoryCopy, reportUnmatchedGraphScopedSwmHead } from './finalization-verified-memory-copy.js';
 import type {
   FinalizationRecoveryEntry,
   FinalizationRecoveryStore,
