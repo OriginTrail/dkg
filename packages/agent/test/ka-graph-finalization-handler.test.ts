@@ -48,6 +48,7 @@ import {
   reportUnmatchedGraphScopedSwmHead,
 } from '../src/finalization-verified-memory-copy.js';
 import { resolveConfirmedGraphScopedVm } from '../src/confirmed-graph-scoped-vm-resolver.js';
+import * as confirmedVm from '../src/confirmed-graph-scoped-vm-resolver.js';
 import { verifyExactGraphContent } from '../src/exact-graph-content-verifier.js';
 import {
   openSqliteFinalizationRecoveryStore,
@@ -3879,11 +3880,14 @@ describe('graph-scoped finalization handler', () => {
           const received = await inbox.list();
           // The source's single slot is full, and the node stays ready.
           const fullHealth = await inbox.health();
-          const outcome = await recoveryHandler.handleExactChainReconciledKC(
-            graphReconcileInput(message),
-            createOperationContext('system'),
-          );
-          return { inbox, entries, received, fullHealth, outcome };
+          const reads = vi.spyOn(confirmedVm, 'resolveConfirmedGraphScopedVm');
+          try {
+            const outcome = await recoveryHandler.handleExactChainReconciledKC(
+              graphReconcileInput(message),
+              createOperationContext('system'),
+            );
+            return { inbox, entries, received, fullHealth, outcome, vmReads: reads.mock.calls.length };
+          } finally { reads.mockRestore(); }
         } finally {
           Logger.setSink(null);
         }
@@ -3911,6 +3915,8 @@ describe('graph-scoped finalization handler', () => {
         });
         expect(run.fullHealth).not.toHaveProperty('degradedReason');
         expect(run.outcome).toBe('already-confirmed');
+        // One lookup serves all replay phases; the caller's independent exact reconciliation reads once more.
+        expect(run.vmReads).toBe(2);
         expect(await inbox.list()).toMatchObject([{
           state: 'SUPERSEDED',
           lastError: 'exact assertion is already confirmed in Verified Memory',

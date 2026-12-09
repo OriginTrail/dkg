@@ -65,7 +65,7 @@ import {
   type FinalizationRecoveryReplayOutcome,
 } from './finalization-recovery.js';
 import { FinalizationRecoveryWorker } from './finalization-recovery-worker.js';
-import { findExactVerifiedMemoryCopy, reportUnmatchedGraphScopedSwmHead } from './finalization-verified-memory-copy.js';
+import { resolveExactVerifiedMemoryCopy, reportUnmatchedGraphScopedSwmHead, type VerifiedMemoryCopyReader } from './finalization-verified-memory-copy.js';
 import type {
   FinalizationRecoveryEntry,
   FinalizationRecoveryStore,
@@ -401,7 +401,7 @@ export class FinalizationHandler {
         ? createOperationContext('sync', candidate.msg.operationId)
         : createOperationContext('sync')),
       invalidateVerified: (input) => this.invalidateVerifiedGraphScopedFinalization(input),
-      findExactVerifiedMemoryCopy: (query) => findExactVerifiedMemoryCopy(this.store, query),
+      resolveVerifiedMemoryCopy: (query) => resolveExactVerifiedMemoryCopy(this.store, query),
       isRetryableError: (error) => error instanceof StoreSchedulerBusyError,
     };
     this.recovery = new FinalizationRecovery(
@@ -774,7 +774,7 @@ export class FinalizationHandler {
       || (head.privateMerkleRoot?.toLowerCase() ?? undefined)
         !== (privateMerkleRoot ? ethers.hexlify(privateMerkleRoot).toLowerCase() : undefined)
     ) {
-      await reportUnmatchedGraphScopedSwmHead(this.store, this.log, ctx, contextGraphId, parsed);
+      await reportUnmatchedGraphScopedSwmHead(this.store, this.log, ctx, contextGraphId, parsed, input.verifiedMemory);
       return undefined;
     }
     const trustedWireAccess = wireAccessPolicy !== undefined
@@ -1166,6 +1166,7 @@ export class FinalizationHandler {
 
   /** Recover canonical receipt evidence from an exact, receipt-backed VM assertion. */
   private async recoverVerifiedGraphScopedEvidenceFromConfirmedVm(input: {
+    verifiedMemory: VerifiedMemoryCopyReader;
     replay: {
       contextGraphId: string;
       onChainCgId: string;
@@ -1186,31 +1187,10 @@ export class FinalizationHandler {
       return undefined;
     }
 
-    const resolution = await resolveConfirmedGraphScopedVm(this.store, {
-      contextGraphId: replay.contextGraphId,
-      ual: replay.ual,
-      merkleRoot: ethers.getBytes(replay.merkleRoot),
-      kaId,
-      batchId: candidate.batchId,
-      ...(candidate.msg.subGraphName
-        ? { subGraphName: candidate.msg.subGraphName }
-        : {}),
-    });
-    if (resolution.status !== 'verified') return undefined;
-
+    const copy = await input.verifiedMemory();
+    if (copy.kind !== 'receipt-backed') return undefined;
+    const { resolution } = copy;
     const { envelope } = resolution;
-    if (
-      envelope.transactionHash?.toLowerCase() !== candidate.msg.txHash.toLowerCase()
-      || envelope.assertionVersion !== candidate.assertionVersion
-      || envelope.publicTripleCount !== candidate.publicTripleCount
-      || envelope.privateTripleCount !== candidate.privateTripleCount
-      || (envelope.privateMerkleRoot
-        ? ethers.hexlify(envelope.privateMerkleRoot).toLowerCase()
-        : undefined) !== (candidate.privateMerkleRoot
-        ? ethers.hexlify(candidate.privateMerkleRoot).toLowerCase()
-        : undefined)
-      || envelope.batchId !== candidate.batchId
-    ) return undefined;
 
     const recovery = await recoverReceiptBackedGraphScopedEvidence({
       store: this.store,

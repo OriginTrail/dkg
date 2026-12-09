@@ -3,12 +3,30 @@
 import type { OperationContext } from '@origintrail-official/dkg-core';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
-import { resolveConfirmedGraphScopedVm } from './confirmed-graph-scoped-vm-resolver.js';
+import { resolveConfirmedGraphScopedVm, type ConfirmedGraphScopedVmResolution } from './confirmed-graph-scoped-vm-resolver.js';
 import type { ParsedGraphScopedFinalization } from './finalization-graph-envelope.js';
 import type {
   ExactVerifiedMemoryCopy,
   ExactVerifiedMemoryCopyQuery,
 } from './finalization-recovery-verified-memory.js';
+
+export type ResolvedVerifiedMemoryCopy =
+  | { kind: 'unmatched' }
+  | { kind: 'receiptless' }
+  | { kind: 'receipt-backed'; resolution: Extract<ConfirmedGraphScopedVmResolution, { status: 'verified' }> };
+
+/** A replay owns one lazy read, including its failure; no later phase rereads the store. */
+export type VerifiedMemoryCopyReader = () => Promise<ResolvedVerifiedMemoryCopy>;
+export function replayVerifiedMemoryReader(read: VerifiedMemoryCopyReader): VerifiedMemoryCopyReader {
+  let result: Promise<ResolvedVerifiedMemoryCopy> | undefined;
+  return () => result ??= Promise.resolve().then(read);
+}
+
+/** Compatibility projection for callers that only need exact-copy classification. */
+export async function findExactVerifiedMemoryCopy(store: TripleStore, query: ExactVerifiedMemoryCopyQuery): Promise<ExactVerifiedMemoryCopy | undefined> {
+  const copy = await resolveExactVerifiedMemoryCopy(store, query);
+  return copy.kind === 'unmatched' ? undefined : copy.kind;
+}
 
 function optionalHex(value: Uint8Array | undefined): string | undefined {
   return value === undefined ? undefined : ethers.hexlify(value).toLowerCase();
@@ -21,10 +39,10 @@ function optionalHex(value: Uint8Array | undefined): string | undefined {
  * `merkleRoot`. A copy recorded under another transaction is not that
  * assertion; a copy from the receiptless chain-reconcile lane records none.
  */
-export async function findExactVerifiedMemoryCopy(
+export async function resolveExactVerifiedMemoryCopy(
   store: TripleStore,
   query: ExactVerifiedMemoryCopyQuery,
-): Promise<ExactVerifiedMemoryCopy | undefined> {
+): Promise<ResolvedVerifiedMemoryCopy> {
   const { candidate } = query;
   const subGraphName = candidate.msg.subGraphName || undefined;
   const resolution = await resolveConfirmedGraphScopedVm(store, {
@@ -36,17 +54,17 @@ export async function findExactVerifiedMemoryCopy(
     batchId: candidate.batchId,
     ...(subGraphName ? { subGraphName } : {}),
   });
-  if (resolution.status !== 'verified') return undefined;
+  if (resolution.status !== 'verified') return { kind: 'unmatched' };
   const { envelope } = resolution;
   if (
     envelope.publicTripleCount !== candidate.publicTripleCount
     || envelope.privateTripleCount !== candidate.privateTripleCount
     || optionalHex(envelope.privateMerkleRoot) !== optionalHex(candidate.privateMerkleRoot)
-  ) return undefined;
-  if (envelope.transactionHash === undefined) return 'receiptless';
+  ) return { kind: 'unmatched' };
+  if (envelope.transactionHash === undefined) return { kind: 'receiptless' };
   return envelope.transactionHash.toLowerCase() === candidate.msg.txHash.toLowerCase()
-    ? 'receipt-backed'
-    : undefined;
+    ? { kind: 'receipt-backed', resolution }
+    : { kind: 'unmatched' };
 }
 
 interface FinalizationHeadLog {
@@ -67,15 +85,16 @@ export async function reportUnmatchedGraphScopedSwmHead(
   ctx: OperationContext,
   contextGraphId: string,
   candidate: ParsedGraphScopedFinalization,
+  verifiedMemory?: VerifiedMemoryCopyReader,
 ): Promise<void> {
   const { ual } = candidate.scope;
   let held = false;
   try {
-    held = await findExactVerifiedMemoryCopy(store, {
+    held = (await (verifiedMemory ? verifiedMemory() : resolveExactVerifiedMemoryCopy(store, {
       contextGraphId,
       candidate,
       merkleRoot: candidate.msg.kcMerkleRoot,
-    }) !== undefined;
+    }))).kind !== 'unmatched';
   } catch {
     // The warning below still names the miss.
   }
