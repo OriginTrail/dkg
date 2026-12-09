@@ -341,7 +341,7 @@ export function contextGraphPrivateUri(contextGraphId: string): string {
 }
 
 export function contextGraphSharedMemoryUri(contextGraphId: string, subGraphName?: string): string {
-  return `${subGraphName ? contextGraphSubGraphUri(contextGraphId, subGraphName) : contextGraphDataUri(contextGraphId)}/_shared_memory`;
+  return contextGraphLayerBaseUri(contextGraphId, MemoryLayer.SharedWorkingMemory, subGraphName);
 }
 
 /**
@@ -374,7 +374,7 @@ export function contextGraphSharedMemoryMetaUri(contextGraphId: string, subGraph
 
 /** The VM layer root shared by writers and graph-family selection. */
 export function contextGraphVerifiableMemoryRootUri(contextGraphId: string, subGraphName?: string): string {
-  return `${subGraphName ? contextGraphSubGraphUri(contextGraphId, subGraphName) : contextGraphDataUri(contextGraphId)}/_verifiable_memory`;
+  return contextGraphLayerBaseUri(contextGraphId, MemoryLayer.VerifiableMemory, subGraphName);
 }
 
 export function contextGraphVerifiableMemoryUri(contextGraphId: string, verifiableMemoryId: string): string {
