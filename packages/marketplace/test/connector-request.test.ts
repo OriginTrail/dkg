@@ -155,6 +155,28 @@ describe("a backend's refusal", () => {
     await expect(connectorOf({ kind: 'openai', baseUrl: 'http://127.0.0.1:1/v1', model: 'm' }).complete(CALL)).rejects.toMatchObject(upstream('the backend answered 502', 502));
   });
 
+  it('takes out the key it is given, and the address user and password given beside it', () => {
+    expect(backendMessageOf({ error: `invalid key ${TEST_KEY}` }, TEST_KEY)).toBe('invalid key [redacted]');
+    expect(backendMessageOf({ error: `refused https://usr x1:pwd x2@gpu-1.example/v1 for ${TEST_KEY}` }, TEST_KEY, ['usr x1:pwd x2']))
+      .toBe('refused https://[redacted]@gpu-1.example for [redacted]');
+  });
+
+  it('cuts any URL it quotes to its scheme and host, as a path or query may carry a key', () => {
+    expect(backendMessageOf({ error: 'no route for https://gpu-1.example/path-x3?key=query-x4/chat/completions (see "https://docs.example/errors/404")' }, undefined))
+      .toBe('no route for https://gpu-1.example (see "https://docs.example")');
+  });
+
+  it('takes time in step with the length of what it cleans, however long a run of letters and dashes it holds', () => {
+    const started = performance.now();
+    const long = backendMessageOf({ error: { message: 'a-'.repeat(64_000) } }, undefined)!;
+    expect(performance.now() - started).toBeLessThan(1_000);
+    expect(long).toHaveLength(200);
+    // A URL after such a run is cut all the same, and so is what follows a `://` that no scheme leads.
+    expect(backendMessageOf({ error: `${'a-'.repeat(40)}https://usr-x5:pwd-x6@gpu-1.example/v1?key=query-x7` }, undefined))
+      .toBe(`${'a-'.repeat(40)}https://[redacted]@gpu-1.example`);
+    expect(backendMessageOf({ error: 'see 9-://usr-x8@gpu-2.example/path-x9' }, undefined)).toBe('see 9-://[redacted]@gpu-2.example');
+  });
+
   it('is on one line and cut short, from an OpenAI error or a bare one', () => {
     const long = backendMessageOf({ error: { message: 'x'.repeat(500) } }, undefined)!;
     expect(long).toHaveLength(200);
