@@ -280,7 +280,7 @@ export class OnDemandAgentsPhonebookFetcher {
   /** Graph -> first trigger that wanted it; drained by the next fetch. */
   readonly #wants = new Map<string, AgentsPhonebookFetchTrigger>();
   /** Lower-cased wallets a waiting caller needs; drained by the next fetch. */
-  readonly #wantedWallets = new Map<string, AgentsPhonebookWalletNeed>();
+  readonly #wantedWallets = new Map<string, Set<AgentsPhonebookWalletNeed>>();
   readonly #evaluating = new Set<string>();
   readonly #evaluations = new Set<Promise<void>>();
   readonly #curatorMissUntil = new Map<string, number>();
@@ -377,7 +377,9 @@ export class OnDemandAgentsPhonebookFetcher {
       const now = this.#now();
       for (const wallet of wanted) {
         if (known.has(wallet) || (need === 'peer' && (this.#walletPeerMissUntil.get(wallet) ?? 0) > now)) continue;
-        setBounded(this.#wantedWallets, wallet, need, this.#maxStateEntries);
+        const needs = this.#wantedWallets.get(wallet) ?? new Set<AgentsPhonebookWalletNeed>();
+        needs.add(need);
+        setBounded(this.#wantedWallets, wallet, needs, this.#maxStateEntries);
       }
       this.#maybeStart();
       const inFlight = this.#inFlight;
@@ -552,7 +554,7 @@ export class OnDemandAgentsPhonebookFetcher {
         if (networkPhonebook || budget.signal.aborted) break;
         if (
           (await this.#unresolvedWants(budget.signal)).length === 0
-          && (await this.#unresolvedWallets(budget.signal)).length === 0
+          && (await this.#unresolvedWallets(budget.signal)).size === 0
         ) break;
       }
     } finally {
@@ -591,7 +593,7 @@ export class OnDemandAgentsPhonebookFetcher {
     // `empty`: peers answered but served no rows (a just-started or lean Core);
     // like `failed`, it keeps the short cooldown so another peer is asked soon.
     const outcome: FetchOutcome = networkPhonebook
-      || (fetchedTriples > 0 && unresolved.size === 0 && unresolvedWallets.length === 0)
+      || (fetchedTriples > 0 && unresolved.size === 0 && unresolvedWallets.size === 0)
       ? 'complete'
       : fetchedTriples > 0 ? 'partial' : answeredEmpty ? 'empty' : 'failed';
     this.#partialsInRow = outcome === 'partial' ? this.#partialsInRow + 1 : 0;
@@ -605,8 +607,8 @@ export class OnDemandAgentsPhonebookFetcher {
           this.#maxStateEntries,
         );
       }
-      for (const wallet of unresolvedWallets) {
-        if (wantedWallets.get(wallet) !== 'peer') continue;
+      for (const [wallet, needs] of unresolvedWallets) {
+        if (!needs.has('peer')) continue;
         setBounded(this.#walletPeerMissUntil, wallet, now + this.#curatorMissSuppressionMs, this.#maxStateEntries);
       }
     }
@@ -621,7 +623,7 @@ export class OnDemandAgentsPhonebookFetcher {
         + `curatorResolved=${resolved.length}/${wanted.length} outcome=${outcome} `
         + `nextFetchInMs=${this.#nextEligibleAt - now}`
         + (wantedWallets.size > 0
-          ? ` recipientsResolved=${wantedWallets.size - unresolvedWallets.length}/${wantedWallets.size}`
+          ? ` recipientsResolved=${wantedWallets.size - unresolvedWallets.size}/${wantedWallets.size}`
           : ''),
     );
     if (resolved.length > 0) this.#deps.onCuratorsResolved(resolved);
@@ -648,17 +650,19 @@ export class OnDemandAgentsPhonebookFetcher {
     }
   }
 
-  async #unresolvedWallets(signal: AbortSignal): Promise<string[]> {
+  async #unresolvedWallets(signal: AbortSignal): Promise<ReadonlyMap<string, ReadonlySet<AgentsPhonebookWalletNeed>>> {
     return this.#unresolvedWalletsOf(this.#wantedWallets, signal);
   }
 
   async #unresolvedWalletsOf(
-    wallets: ReadonlyMap<string, AgentsPhonebookWalletNeed>,
+    wallets: ReadonlyMap<string, ReadonlySet<AgentsPhonebookWalletNeed>>,
     signal: AbortSignal,
-  ): Promise<string[]> {
-    const unresolved: string[] = [];
-    for (const [wallet, need] of wallets) {
-      if (!await this.#walletResolved(wallet, need, signal)) unresolved.push(wallet);
+  ): Promise<ReadonlyMap<string, ReadonlySet<AgentsPhonebookWalletNeed>>> {
+    const unresolved = new Map<string, Set<AgentsPhonebookWalletNeed>>();
+    for (const [wallet, needs] of wallets) {
+      const missing = new Set<AgentsPhonebookWalletNeed>();
+      for (const need of needs) if (!await this.#walletResolved(wallet, need, signal)) missing.add(need);
+      if (missing.size > 0) unresolved.set(wallet, missing);
     }
     return unresolved;
   }

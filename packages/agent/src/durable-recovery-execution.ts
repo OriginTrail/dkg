@@ -136,8 +136,8 @@ export async function runDurableRecovery(request: DurableRecoveryRequest): Promi
         && durableSyncAccumulatorHasPeerTransportFailure(part),
       ),
       onDeferred: (item, error) => {
-        // A refusal at once is counted in the node's refusal summary by the admission; displaced or timed-out work is not.
-        if (error.state !== undefined) return;
+        // Admission owns summary/direct reporting; diagnostics do not imply it was reported.
+        if (error.reported !== 'not-reported') return;
         host.log.info(ctx, `Deferring durable sync at CG ${item.contextGraphId} due to local backpressure: ${error.message}`);
       },
     });

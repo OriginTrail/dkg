@@ -1,7 +1,7 @@
 import { computeCanonicalGraphScopedAuthorSealDigestV1 } from '@origintrail-official/dkg-core';
 import { shareEvidenceMatchesRequest } from '../src/share-completion-evidence.js';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { OxigraphStore } from '@origintrail-official/dkg-storage';
+import { OxigraphStore, StoreResponseTooLargeError } from '@origintrail-official/dkg-storage';
 import { TripleStoreAsyncPromoteQueue } from '../src/async-promote-queue-impl.js';
 import { validateShareReconciliationInput } from '../src/share-reconciliation.js';
 import { DEFAULT_PROMOTE_CONTROL_GRAPH_URI, PROMOTE_PAYLOAD, PROMOTE_CONTEXT_GRAPH_ID, jobSubject, literal, serializeJobRecord } from '../src/async-promote-queue-utils.js';
@@ -119,12 +119,150 @@ describe('retained share reconciliation', () => {
     expect(await queue.reconcileShare(input)).toMatchObject({ outcome: 'unproven', reason: 'absent_or_pruned', mutationRetryAllowed: false });
     expect(write).not.toHaveBeenCalled();
   });
-  it('fetches an overflow record from a real 1001-record context inventory', async () => {
+  it('proves the original across a real 1001-record inventory and detects a later conflicting job', async () => {
     const id = await complete(), job = (await queue.getStatus(id))!;
     await store.insert(Array.from({ length: 1000 }, (_, i) => serializeJobRecord({ ...job,
       jobId: `retained-${i}`, request: { ...request, assertionName: `other-${i}` }, result: undefined,
     }, DEFAULT_PROMOTE_CONTROL_GRAPH_URI).jobQuads).flat());
-    expect(await queue.reconcileShare(input)).toMatchObject({ outcome: 'unproven', reason: 'incomplete_inventory', inventory: { complete: false } });
+    expect(await queue.reconcileShare(input)).toMatchObject({ outcome: 'proven', jobId: id,
+      mutationRetryAllowed: false, inventory: { complete: true } });
+    await store.insert(serializeJobRecord({ ...job, jobId: 'zz-last-competing-job' }, DEFAULT_PROMOTE_CONTROL_GRAPH_URI).jobQuads);
+    expect(await queue.reconcileShare(input)).toMatchObject({ outcome: 'unproven', reason: 'ambiguous' });
+  });
+  it.each(['replacement', 'new competitor', 'context-only change', 'context term type', 'payload term type', 'pruned job'] as const)('refuses an external %s between hydration and certification', async change => {
+    const id = await complete();
+    const original = (await queue.getStatus(id))!;
+    await store.insert(Array.from({ length: 300 }, (_, i) => serializeJobRecord({ ...original,
+      jobId: `other-${i}`, request: { ...request, assertionName: `other-${i}` }, result: undefined,
+    }, DEFAULT_PROMOTE_CONTROL_GRAPH_URI).jobQuads).flat());
+    const query = store.query.bind(store);
+    let changed = false;
+    vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
+      if (sparql.includes('SELECT ?job ?fingerprint')) {
+        if (change === 'replacement') {
+          await store.deleteByPattern({ graph: DEFAULT_PROMOTE_CONTROL_GRAPH_URI, subject: jobSubject(id) });
+          await store.insert(serializeJobRecord({ ...original, result: undefined }, DEFAULT_PROMOTE_CONTROL_GRAPH_URI).jobQuads);
+        } else if (change === 'new competitor') {
+          await store.insert(serializeJobRecord({ ...original, jobId: 'late-competitor' }, DEFAULT_PROMOTE_CONTROL_GRAPH_URI).jobQuads);
+        } else if (change === 'context-only change' || change === 'context term type' || change === 'payload term type') {
+          const predicate = change === 'payload term type' ? PROMOTE_PAYLOAD : PROMOTE_CONTEXT_GRAPH_ID;
+          const term = serializeJobRecord(original, DEFAULT_PROMOTE_CONTROL_GRAPH_URI).jobQuads.find(q => q.predicate === predicate)!;
+          await store.deleteByPattern({ graph: term.graph, subject: term.subject, predicate });
+          await store.insert([{ ...term, object: change === 'context-only change' ? literal('other-context') : term.object + '@en' }]);
+        } else {
+          await store.deleteByPattern({ graph: DEFAULT_PROMOTE_CONTROL_GRAPH_URI, subject: jobSubject(id) });
+        }
+        changed = true;
+      }
+      return query(sparql, options);
+    });
+    expect(await queue.reconcileShare(input)).toMatchObject({ outcome: 'unproven', reason: 'incomplete_inventory',
+      inventory: { complete: false }, mutationRetryAllowed: false });
+    expect(changed).toBe(true);
+  });
+  it.each(['later batch', 'oversized last job', 'snapshot', 'expired budget'] as const)(
+    'discards a hydrated match after a failure at %s', async location => {
+      const id = await complete(), original = (await queue.getStatus(id))!;
+      await store.insert(Array.from({ length: 256 }, (_, i) => serializeJobRecord({ ...original,
+        jobId: `other-${i}`, request: { ...request, assertionName: `other-${i}` }, result: undefined,
+      }, DEFAULT_PROMOTE_CONTROL_GRAPH_URI).jobQuads).flat());
+      const query = store.query.bind(store);
+      const budget = new AbortController();
+      const timer = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(budget.signal);
+      let hydratedMatch = false;
+      try {
+        vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
+          if (sparql.includes('VALUES ?job') && hydratedMatch) {
+            if (location === 'later batch') throw new Error('store unavailable');
+            if (location === 'oversized last job') throw new StoreResponseTooLargeError(512, 600);
+          }
+          if (sparql.includes('SELECT ?job ?fingerprint')) {
+            if (location === 'snapshot') throw new Error('snapshot unavailable');
+            if (location === 'expired budget') budget.abort();
+          }
+          const result = await query(sparql, options);
+          if (result.type === 'bindings' && sparql.startsWith('SELECT DISTINCT ?job WHERE')) {
+            // Put the known original in the first payload batch on every backend.
+            result.bindings.sort((a, b) => Number(b.job === jobSubject(id)) - Number(a.job === jobSubject(id)));
+          }
+          if (result.type === 'bindings' && sparql.includes('VALUES ?job')) {
+            hydratedMatch ||= result.bindings.some(row => row.job === jobSubject(id));
+          }
+          return result;
+        });
+        expect(await queue.reconcileShare(input)).toMatchObject({ outcome: 'unproven',
+          reason: location === 'oversized last job' ? 'incomplete_inventory' : 'unavailable',
+          mutationRetryAllowed: false, inventory: { complete: false } });
+        expect(hydratedMatch).toBe(true);
+      } finally { timer.mockRestore(); }
+    });
+
+  it('waits for a fallback replacement before the final large-inventory snapshot', async () => {
+    const id = await complete(), original = (await queue.getStatus(id))!;
+    await store.insert(Array.from({ length: 256 }, (_, i) => serializeJobRecord({ ...original,
+      jobId: `other-${i}`, request: { ...request, assertionName: `other-${i}` }, result: undefined,
+    }, DEFAULT_PROMOTE_CONTROL_GRAPH_URI).jobQuads).flat());
+    let pause!: () => void, release!: () => void;
+    const paused = new Promise<void>(resolve => { pause = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let armed = false;
+    const writer = new TripleStoreAsyncPromoteQueue(new Proxy(store, { get(target, prop) {
+      if (prop === 'replaceSubject') return undefined;
+      if (prop === 'insert') return async (...args: Parameters<OxigraphStore['insert']>) => {
+        if (armed) { pause(); await gate; }
+        return target.insert(...args);
+      };
+      const value = Reflect.get(target, prop);
+      return typeof value === 'function' ? value.bind(target) : value;
+    } }));
+    await writer.enqueue({ ...request, assertionName: 'unrelated-writer' });
+    const query = store.query.bind(store);
+    let batches = 0, snapshots = 0;
+    let claim: ReturnType<typeof writer.claimNext> | undefined;
+    vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
+      if (sparql.includes('SELECT ?job ?fingerprint')) snapshots++;
+      const result = await query(sparql, options);
+      if (sparql.includes('VALUES ?job') && ++batches === 2) {
+        armed = true;
+        claim = writer.claimNext('overlapping-worker');
+        await paused;
+      }
+      return result;
+    });
+    const observation = queue.reconcileShare(input);
+    await paused;
+    try {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(snapshots).toBe(0);
+    } finally { release(); await claim; }
+    expect(await observation).toMatchObject({ outcome: 'unproven', reason: 'incomplete_inventory', mutationRetryAllowed: false });
+    expect(snapshots).toBe(1);
+  });
+  it('shrinks oversized payload batches and still certifies the entire inventory', async () => {
+    const id = await complete();
+    const job = (await queue.getStatus(id))!;
+    await store.insert(serializeJobRecord({ ...job, jobId: 'second', request: { ...request, assertionName: 'second' },
+      result: undefined }, DEFAULT_PROMOTE_CONTROL_GRAPH_URI).jobQuads);
+    const query = store.query.bind(store);
+    const hydrated: string[] = [];
+    let oversized = 0;
+    vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
+      if (sparql.includes('SELECT DISTINCT ?job ?payload ?ctx')) throw new StoreResponseTooLargeError(512, 600);
+      const values = /VALUES \?job \{([^}]*)\}/.exec(sparql);
+      if (values) {
+        const keys = Array.from(values[1].matchAll(/<([^>]+)>/g), match => match[1]);
+        if (keys.length > 1) {
+          // Fail a non-shrinking implementation promptly even under a synchronous store.
+          expect(++oversized).toBe(1);
+          throw new StoreResponseTooLargeError(512, 600);
+        }
+        hydrated.push(...keys);
+      }
+      return query(sparql, options);
+    });
+    expect(await queue.reconcileShare(input)).toMatchObject({ outcome: 'proven', jobId: id, mutationRetryAllowed: false });
+    expect(oversized).toBe(1);
+    expect(hydrated.sort()).toEqual([jobSubject(id), jobSubject('second')].sort());
   });
   it('waits for a competing fallback replacement instead of proving a temporarily incomplete inventory', async () => {
     await complete();

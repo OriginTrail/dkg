@@ -68,6 +68,7 @@ import {
   withOwnedRpcRequestContext,
   withRpcRequestContext,
   withRpcRequestTimeout,
+  waitForActiveRpcRequest,
 } from './rpc-request-transport.js';
 import type { RpcRequestClass } from './rpc-request-transport.js';
 import { hostOnlyRpcText } from './rpc-failover-log.js';
@@ -1061,7 +1062,7 @@ export class EVMChainAdapterBase {
     new ContextGraphLiveAuthorityCoalescer<ContextGraphLiveAuthority | null>({
       // The only deterministic "this read cannot answer" fault; everything else
       // (transport failure, abort) is the initiator's own and is never shared.
-      isDefinitiveError: (error) => error instanceof ContextGraphLiveAuthorityUnsupportedError
+      shouldShareError: (error) => error instanceof ContextGraphLiveAuthorityUnsupportedError
         || (error instanceof Error && error.name === 'ContextGraphLiveAuthorityUnsupportedError'),
     });
   /** Lazily constructed by the base-owned internal accessor below. */
@@ -3096,18 +3097,19 @@ export class EVMChainAdapterBase {
    * usual `any`-cast on the adapter under test.
    */
   private async resolveContractAddress(name: string): Promise<string> {
+    const signal = activeRpcRequestAbortSignal();
+    signal?.throwIfAborted();
     if (RESOLVE_CONTRACT_ADDRESS_MEMO_EXCLUDED.has(name)) {
       return this.readHubContractAddress(name);
     }
     const key = `${this.hubAddress}:${this.chainId}:${name}`;
-    // The read runs under its caller's cancellation. Once that is aborted, as
-    // an initialization's is when the run is ended, nobody joins the read.
-    return this.resolvedContractAddressCache.getOrLoad(
+    // A joiner may leave without cancelling the read owned by another caller.
+    return waitForActiveRpcRequest(this.resolvedContractAddressCache.getOrLoad(
       key,
       key,
       () => this.readHubContractAddress(name),
-      activeRpcRequestAbortSignal(),
-    );
+      signal,
+    ));
   }
 
   private async readHubContractAddress(name: string): Promise<string> {

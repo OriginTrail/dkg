@@ -958,6 +958,30 @@ describe('OnDemandAgentsPhonebookFetcher.ensureWallets for a peer to route to', 
     expect(h.syncCalls).toHaveLength(2);
   });
 
+  it('does not suppress peer discovery because only the other outstanding key need is missing', async () => {
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const wallet = OWNER.toLowerCase();
+    const h = createHarness({ sync: async () => {
+      await held;
+      h.phonebook.add(wallet);
+      return complete(75_141);
+    } });
+    const requests = [h.fetcher.ensureWallets([OWNER], undefined, 'peer')];
+    try {
+      await vi.waitFor(() => expect(h.syncCalls).toHaveLength(1));
+      requests.push(h.fetcher.ensureWallets([wallet], undefined, 'key'));
+      await new Promise<void>(resolve => setImmediate(resolve));
+      release();
+      expect((await Promise.all(requests)).map(known => [...known])).toEqual([[wallet], []]);
+      expect(h.info.at(-1)).toContain('recipientsResolved=0/1');
+      h.phonebook.delete(wallet);
+      h.advance(AGENTS_PHONEBOOK_FETCH_COOLDOWN_MS + 1);
+      expect([...(await h.fetcher.ensureWallets([OWNER], undefined, 'peer'))]).toEqual([wallet]);
+      expect(h.syncCalls).toHaveLength(2);
+    } finally { release(); await Promise.allSettled(requests); await h.fetcher.close(); }
+  });
+
   it('keeps asking when no complete Core phonebook answered: the Core may have been overloaded', async () => {
     const h = createHarness({ syncAddsWallets: [], sync: async () => ({ fetchedTriples: 10, insertedTriples: 10, complete: false }) });
     await h.fetcher.ensureWallets([OWNER], undefined, 'peer');
@@ -969,6 +993,35 @@ describe('OnDemandAgentsPhonebookFetcher.ensureWallets for a peer to route to', 
 });
 
 describe('OnDemandAgentsPhonebookFetcher.ensureWallets (#2849)', () => {
+  it.each(['key', 'peer'] as const)('keeps an earlier %s need when the same wallet asks for the other fact mid-fetch', async firstNeed => {
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const wallet = OWNER.toLowerCase();
+    const secondNeed = firstNeed === 'key' ? 'peer' : 'key';
+    const h = createHarness({
+      peers: [{ peerId: EDGE, core: false }, { peerId: EDGE_2, core: false }, { peerId: EDGE_3, core: false }],
+      sync: async peer => {
+        if (peer === EDGE) {
+          await held;
+          (secondNeed === 'peer' ? h.phonebook : h.recipientKeys).add(wallet);
+        } else {
+          (firstNeed === 'peer' ? h.phonebook : h.recipientKeys).add(wallet);
+        }
+        return complete(40);
+      },
+    });
+    const requests = [h.fetcher.ensureWallets([OWNER], undefined, firstNeed)];
+    try {
+      await vi.waitFor(() => expect(h.syncCalls).toHaveLength(1));
+      requests.push(h.fetcher.ensureWallets([wallet], undefined, secondNeed));
+      await new Promise<void>(resolve => setImmediate(resolve));
+      release();
+      expect((await Promise.all(requests)).map(known => [...known])).toEqual([[wallet], [wallet]]);
+      expect(h.syncCalls.map(call => call.peerId)).toEqual([EDGE, EDGE_2]);
+      expect(h.info.at(-1)).toContain('recipientsResolved=1/1');
+    } finally { release(); await Promise.allSettled(requests); await h.fetcher.close(); }
+  });
+
   const MEMBER = '0x00000000000000000000000000000000000000B1';
   const MEMBER_2 = '0x00000000000000000000000000000000000000B2';
   const member = MEMBER.toLowerCase();

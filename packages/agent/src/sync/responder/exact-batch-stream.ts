@@ -57,14 +57,21 @@ export function createExactBatchResponderBinding(options: ExactBatchResponderBin
     noteRefusal(stage, code);
     throw new ExactBatchResponderRefusal(code);
   };
+  // Authorization and authority preserve their existing pressure refusals.
+  // Response work has a cancellation fence: aborts must not become wire refusals.
+  const rethrowAtStage = (stage: 'authorization' | 'public-authority' | 'export', error: unknown, signal?: AbortSignal): never => {
+    if (signal?.aborted) throw error;
+    if (stage === 'export' && error instanceof ExactBatchAssetMissingError) refuse(stage, 'ASSET_MISSING');
+    if (isStoreSchedulerBusyError(error) || isStoreOperationTimeoutError(error)) refuse(stage, 'BUSY');
+    throw error;
+  };
   const readPublicAuthority = async (contextGraphId: string, signal: AbortSignal): Promise<boolean> => {
     try {
       const authority = await options.resolvePublicContextGraphAuthority(contextGraphId, signal);
       if (authority === 'unavailable') refuse('public-authority', 'BUSY');
       return authority === 'public';
     } catch (error) {
-      if (isStoreSchedulerBusyError(error) || isStoreOperationTimeoutError(error)) refuse('public-authority', 'BUSY');
-      throw error;
+      return rethrowAtStage('public-authority', error);
     }
   };
   const requirePublicAuthority = async (contextGraphId: string, signal: AbortSignal): Promise<void> => {
@@ -89,8 +96,7 @@ export function createExactBatchResponderBinding(options: ExactBatchResponderBin
     try {
       authorized = await options.authorizeSyncRequest(request, peerId, { signal });
     } catch (error) {
-      if (isStoreSchedulerBusyError(error) || isStoreOperationTimeoutError(error)) refuse('authorization', 'BUSY');
-      throw error;
+      return rethrowAtStage('authorization', error);
     }
     if (!authorized) refuse('authorization', 'DENIED');
     signal.throwIfAborted();
@@ -185,13 +191,7 @@ export function createExactBatchResponderBinding(options: ExactBatchResponderBin
     } catch (error) {
       // Core serializes all closed refusals on the same stream, including a
       // late refusal after DATA. Integrity and source-change errors abort.
-      if (!session.signal.aborted && error instanceof ExactBatchAssetMissingError) {
-        refuse('export', 'ASSET_MISSING');
-      }
-      if (!session.signal.aborted && (isStoreSchedulerBusyError(error) || isStoreOperationTimeoutError(error))) {
-        refuse('export', 'BUSY');
-      }
-      throw error;
+      return rethrowAtStage('export', error, session.signal);
     } finally { window.close(); }
     });
   };

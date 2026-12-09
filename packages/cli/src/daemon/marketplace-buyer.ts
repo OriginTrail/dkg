@@ -25,6 +25,8 @@ import {
   Gateway,
   PEER_LIMITS,
   Router,
+  callServiceOffersFromBindings,
+  callServiceOffersQuery,
   decodeMessage,
   encodeMessage,
   serviceOffersFromBindings,
@@ -38,6 +40,7 @@ import {
 import type { DashboardDB } from '@origintrail-official/dkg-node-ui';
 import type { DkgConfig } from '../config.js';
 import { subscribeWhenAdmitted } from './marketplace-context-graph.js';
+import type { GraphComputerAccess } from './marketplace-operations.js';
 import { startMarketplaceSeller, type MarketplaceSellerRuntime } from './marketplace-seller.js';
 import { withNetworkMarketplaceContextGraph } from './marketplace-network-default.js';
 
@@ -137,9 +140,13 @@ export async function startMarketplaceGateway(options: MarketplaceGatewayOptions
   const offers = async () => contextGraphId
     ? serviceOffersFromBindings((await agent.query(serviceOffersQuery(), { contextGraphId, view: 'verifiable-memory' })).bindings as Record<string, unknown>[])
     : [];
+  const callOffers = async () => contextGraphId
+    ? callServiceOffersFromBindings((await agent.query(callServiceOffersQuery(), { contextGraphId, view: 'verifiable-memory' })).bindings as Record<string, unknown>[])
+    : [];
   const router = new Router({
     chain: buyer.chain,
     offers,
+    callOffers,
     // The router reads the answer as a quote.
     quote: async (peerId, services) => decodeMessage(await agent.sendMarketplaceMessage(peerId, 'quote', encodeMessage({ services }), {
       timeoutMs: PEER_LIMITS.quoteTimeoutMs, maxReadBytes: PEER_LIMITS.quoteResponseBytes,
@@ -198,6 +205,8 @@ export interface MarketplaceStartOptions {
   dataDir: string;
   dashDb: Pick<DashboardDB, 'insertNotification'>;
   log: (message: string) => void;
+  /** The node's Graph Computer, as it is when each is read: the seller runs the operations it sells through it. */
+  graphComputer?: GraphComputerAccess;
 }
 
 /** What runs of the marketplace: each part `undefined` while it is off. */
@@ -236,7 +245,7 @@ export async function startMarketplace(options: MarketplaceStartOptions): Promis
   }
   let marketplaceSeller: MarketplaceSellerRuntime | undefined;
   try {
-    marketplaceSeller = await startMarketplaceSeller({ config, agent, signer: wallets[0], wallets, dataDir, log });
+    marketplaceSeller = await startMarketplaceSeller({ config, agent, signer: wallets[0], wallets, dataDir, log, graphComputer: options.graphComputer });
   } catch (err) {
     log(`[marketplace] selling could not start and stays off: ${messageOf(err)}`);
   }

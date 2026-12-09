@@ -5,8 +5,9 @@
 // A command for each route under /api/marketplace: subscriptions, dry runs,
 // fundings and top-ups, the standing plan, the buyer wallet's funding,
 // accounts, an owner's actions on an account the node owns, the gateway's
-// access keys, the reconciliation, and the seller's Operate, landing and
-// prices. Each prints the daemon's answer as JSON. Amounts on the command
+// access keys, the reconciliation, the seller's Operate, what selling needs,
+// its services, landing and prices, and the node's wallets. Each prints the
+// daemon's answer as JSON. Amounts on the command
 // line are in TRAC but prices per unit, which are in wei; times are chain
 // seconds. Requests with services take a JSON file.
 
@@ -130,13 +131,28 @@ export function registerMarketplaceCommand(program: Command): void {
     .option('--service <serviceId...>', 'the services it may call; all by default')
     .option('--rps <n>', 'calls per second', '5')
     .option('--expires-at <seconds>', 'when it stops working')
-    .action((opts: { label: string; budget: string; service?: string[]; rps: string; expiresAt?: string }) => call('POST', '/keys', () => ({
-      label: opts.label,
-      budget: ethers.parseEther(opts.budget).toString(),
-      rps: Number(opts.rps),
-      ...(opts.service ? { services: opts.service } : {}),
-      ...(opts.expiresAt ? { expiresAt: Number(opts.expiresAt) } : {}),
-    })));
+    .option('--agent <id>', "the node's local agent integration it is for; its secret is shown here, to paste into the agent's settings")
+    .option('--renews-with-plan', 'its budget holds for each epoch the plan pays for, not for its lifetime')
+    .action((opts: { label: string; budget: string; service?: string[]; rps: string; expiresAt?: string; agent?: string; renewsWithPlan?: boolean }) =>
+      call('POST', '/keys', () => ({
+        label: opts.label,
+        budget: ethers.parseEther(opts.budget).toString(),
+        rps: Number(opts.rps),
+        ...(opts.service ? { services: opts.service } : {}),
+        ...(opts.expiresAt ? { expiresAt: Number(opts.expiresAt) } : {}),
+        ...(opts.agent ? { agentId: opts.agent } : {}),
+        ...(opts.renewsWithPlan ? { renewsWithPlan: true } : {}),
+      })));
+  keys
+    .command('renew <keyId> <state>')
+    .description("Whether a key's budget renews with the plan (on), holding for each epoch, or holds for its lifetime (off)")
+    .action((keyId: string, state: string) => {
+      if (state !== 'on' && state !== 'off') {
+        console.error('state must be on or off');
+        process.exit(1);
+      }
+      return call('PUT', `/keys/${id(keyId)}`, () => ({ renewsWithPlan: state === 'on' }));
+    });
   keys
     .command('revoke <keyId>')
     .description('Revoke an access key; it stops working at its next call')
@@ -148,7 +164,16 @@ export function registerMarketplaceCommand(program: Command): void {
     .option('--epoch <epoch>', 'current or an epoch number')
     .action((opts: { epoch?: string }) => call('GET', `/reconciliation${opts.epoch ? `?epoch=${id(opts.epoch)}` : ''}`));
 
+  cmd
+    .command('statements')
+    .description('A statement per epoch the node funded, newest first: what it paid and from where, what landed and counted, held and stayed unused')
+    .action(() => call('GET', '/statements'));
+
   cmd.command('catalog').description("This epoch's services, with their sellers' offers and prices").action(() => call('GET', '/catalog'));
+  cmd
+    .command('agents')
+    .description("What the node's agents may do: buy within the cap and what they spent, and the key their calls are charged to")
+    .action(() => call('GET', '/agent'));
   cmd
     .command('service <serviceId>')
     .description('One service, with a row per seller')
@@ -173,6 +198,19 @@ export function registerMarketplaceCommand(program: Command): void {
     .description('The gate, the offerings and their prices, the ledger, the next landing and recent batches')
     .action(() => call('GET', '/seller'));
   sell.command('land').description('Land the receipts that are ready, due or not').action(() => call('POST', '/seller/land'));
+  sell
+    .command('readiness')
+    .description('What selling needs, as the node stands now: role, stake, sharding table, graph, wallets, offer cost')
+    .action(() => call('GET', '/seller/readiness'));
+  sell
+    .command('offerings')
+    .description('Each service the node sells: listing, backend, prices, other sellers\' prices and this epoch\'s demand')
+    .action(() => call('GET', '/seller/offerings'));
+  sell
+    .command('landing')
+    .description("This epoch's receipts by state, the gas for landing, the batches and the landing settings")
+    .action(() => call('GET', '/seller/landing'));
+  cmd.command('wallets').description("Every wallet of the node with its roles and funds").action(() => call('GET', '/wallets'));
   sell
     .command('price <serviceId> <wei>')
     .description("Set a service's price for the next epoch, in wei per unit; this epoch's stays as it is")

@@ -201,6 +201,30 @@ describe('a member that already holds the graph is proven synced by a catch-up t
     expect(member.readiness()).toMatchObject({ version: 1, sharedMemoryVerified: true });
   });
 
+  // The testnet shape: the graph is registered and its VM is its RFC-64
+  // catalog's, so the job asks no peer for the VM. Its job status used to end
+  // `unreachable` here, so a client that retried on it walked every peer again.
+  it.each([
+    ['governs the graph', 'done', true, { durable: 'catalog-owned' }, undefined],
+    ['is not in place yet', 'unreachable', false, undefined,
+      'Context-graph catch-up did not complete cleanly for every requested data plane. Retry once the network is healthier.'],
+  ])('registered public graph whose catalog authority %s: the job ends %s', async (
+    _name, status, catalogTransportActive, planesNotAttempted, error,
+  ) => {
+    const member = publicMember(REGISTERED_PUBLIC, (peerId) => heldPublicRound(peerId));
+    (member.agent as any).isRfc64CatalogTransportAuthorityActiveV1 = () => catalogTransportActive;
+
+    const job = await subscribe(member);
+
+    expect(job).toMatchObject({ status, durablePlane: 'required' });
+    expect(job.error).toBe(error);
+    expect(job.result?.planesNotAttempted).toEqual(planesNotAttempted);
+    expect(job.result?.dataSynced).toBe(0);
+    // Readiness is the same either way, and the VM is never marked verified.
+    expect(member.subscription()).toMatchObject({ subscribed: true, synced: true, sharedMemorySynced: true });
+    expect(member.readiness()).toMatchObject({ version: 1, durableVerified: false, sharedMemoryVerified: true });
+  });
+
   it('private graph: the curator serves only what the member holds', async () => {
     // Already proven before #3296: the private lane counts re-applied held
     // assets as inserted. Kept so the rule is pinned for all three graph types.

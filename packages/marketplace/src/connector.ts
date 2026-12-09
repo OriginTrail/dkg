@@ -43,6 +43,8 @@ export type CompletionCall = Omit<InferenceBody, 'max_tokens'> & { maxTokens: nu
 
 export interface Connector {
   readonly kind: 'openai' | 'llamacpp';
+  /** The backend's host and port, from its base URL: never its path, query or credentials. */
+  readonly host?: string;
   complete(call: CompletionCall): Promise<Completion>;
 }
 
@@ -138,6 +140,7 @@ export function connectorOf(settings: ConnectorSettings): Connector {
   const shape = requestShapeOf(settings);
   return {
     kind: settings.kind,
+    host: base.host,
     async complete({ messages, maxTokens, tools, tool_choice, parallel_tool_calls }) {
       const key = settings.apiKeyEnv ? process.env[settings.apiKeyEnv] : undefined;
       if (settings.apiKeyEnv && !key) throw new UpstreamError(`${settings.apiKeyEnv} is not set`);

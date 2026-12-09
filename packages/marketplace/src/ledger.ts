@@ -24,7 +24,23 @@ import { join } from 'node:path';
 import { Journal, KeyedLock, setAside } from './journal.js';
 import { receiptFromWire, requestFromWire, serveResultFromWire, serveUsageFromWire, type ReceiptWire, type ServeResult, type ServeUsage, type ServiceRequestWire } from './wire.js';
 
-/** One served call, as the ledger keeps it. */
+/**
+ * What the ledger keeps of a call to a call service: its kind, the digest of its inputs, and its output's size, not
+ * the output, which can be large. A repeat of the call is answered from the seller's memory, or by its backend again.
+ */
+export interface CallRecord {
+  kind: string;
+  /** keccak256 of the call's inputs as RFC 8785 JSON (calls.ts). */
+  inputsDigest: string;
+  outputBytes: number;
+  /**
+   * An operation's call: the operation, by its graph and IRI. Its service id changes with what it runs, so a repeat
+   * finds the operation by this once it is sold under another id, after a restart too.
+   */
+  operation?: { contextGraphId: string; operationIri: string };
+}
+
+/** One served call, as the ledger keeps it: a model's, with its result, or a call service's, with its `call`. */
 export interface ServedCall {
   requestDigest: string;
   subscriptionId: string;
@@ -36,8 +52,10 @@ export interface ServedCall {
   signature: string;
   receipt: ReceiptWire;
   receiptSignature: string;
-  /** Text, or tool calls with text or none: what the receipt commits to. */
-  result: ServeResult;
+  /** A model's call: text, or tool calls with text or none, what the receipt commits to. */
+  result?: ServeResult;
+  /** A call service's call. */
+  call?: CallRecord;
   /** How its units split; absent from calls served before it was kept. */
   usage?: ServeUsage;
   /** The peer that sent the call, as its connection authenticated it: the only one its answer goes to again. */
@@ -195,6 +213,11 @@ export class SellerLedger {
     return [...this.batches.values()].filter((b) => b.state === 'landed').sort((a, b) => b.at - a.at).slice(0, limit);
   }
 
+  /** The batches that landed or reverted, newest first, at most `limit`: those whose fate is known. */
+  resolvedBatches(limit: number): BatchRecord[] {
+    return [...this.batches.values()].filter((b) => b.state !== 'sent').sort((a, b) => b.at - a.at).slice(0, limit);
+  }
+
   /** The epochs it holds, with calls or pruned to a summary, oldest first. */
   epochs(): number[] {
     return [...new Set([...this.summaries.keys(), ...[...this.calls.values()].map((c) => c.call.epoch)])].sort((a, b) => a - b);
@@ -270,7 +293,7 @@ export class SellerLedger {
       const kept: Entry[] = [];
       for (const epoch of new Set([...this.summaries.keys(), ...ended])) {
         const { summary, batches } = this.epochReport(epoch);
-        kept.push({ type: 'summary', summary, batches: batches.filter((b) => b.state === 'landed').map(({ signedTx: _signed, ...b }) => ({ ...b, digests: [] })) });
+        kept.push({ type: 'summary', summary, batches: batches.filter((b) => b.state !== 'sent').map(({ signedTx: _signed, ...b }) => ({ ...b, digests: [] })) });
       }
       for (const entry of entriesFrom(await this.journal.read())) {
         const epoch = this.epochOf(entry);
@@ -330,7 +353,7 @@ export class SellerLedger {
         if (batch) {
           batch.state = 'landed';
           if (entry.tx) Object.assign(batch, { txHash: entry.tx.hash, blockNumber: entry.tx.blockNumber, gasUsed: entry.tx.gasUsed });
-          batch.value = batch.digests.reduce((v, d) => v + BigInt(this.calls.get(d)?.call.receipt.valueWei ?? '0'), 0n).toString();
+          batch.value = this.valueOf(batch.digests);
           batch.counted = Object.values(entry.counted).reduce((v, c) => v + BigInt(c), 0n).toString();
         }
         for (const d of entry.digests) {
@@ -343,6 +366,8 @@ export class SellerLedger {
         const batch = this.batches.get(entry.batchId);
         if (!batch) return;
         batch.state = 'reverted';
+        // What it would have landed, kept once a prune drops its calls.
+        batch.value = this.valueOf(batch.digests);
         for (const d of batch.digests) if (this.calls.get(d)?.state === 'sent') this.setState(d, 'served');
         return;
       }
@@ -367,6 +392,11 @@ export class SellerLedger {
     this.calls.set(digest, { ...c, state, ...more });
   }
 
+  /** The value of the receipts these digests name, as a decimal string of wei. */
+  private valueOf(digests: readonly string[]): string {
+    return digests.reduce((v, d) => v + BigInt(this.calls.get(d)?.call.receipt.valueWei ?? '0'), 0n).toString();
+  }
+
   private addOpen(call: ServedCall, sign: bigint): void {
     const key = `${call.subscriptionId}:${call.budgetIndex}`;
     this.open.set(key, (this.open.get(key) ?? 0n) + sign * BigInt(call.receipt.valueWei));
@@ -382,25 +412,33 @@ const isDecimal = (v: unknown): v is string => typeof v === 'string' && /^\d+$/.
 const isStrings = (v: unknown): v is string[] => Array.isArray(v) && v.every(isString);
 const isNonce = (v: unknown) => v === null || isWhole(v);
 
+/** A call service's call as the ledger keeps it (`CallRecord`). */
+const isCallRecord = (c: unknown): boolean => isRecord(c) && isString(c.kind) && c.kind !== ''
+  && isString(c.inputsDigest) && /^0x[0-9a-f]{64}$/.test(c.inputsDigest) && isWhole(c.outputBytes) && c.outputBytes >= 0
+  && (c.operation === undefined
+    || (isRecord(c.operation) && isString(c.operation.contextGraphId) && isString(c.operation.operationIri)));
+
 /**
- * A served call as landing reads it, or `null`: its request and receipt as the wire takes them, and its result and
- * usage as the wire decodes them, in their places, so a well-formed line written again is the same line.
+ * A served call as landing reads it, or `null`: its request and receipt as the wire takes them; a model's result and
+ * usage as the wire decodes them, in their places, so a well-formed line written again is the same line; or a call
+ * service's call, without result or usage.
  */
 function servedCallFrom(e: Record<string, unknown>): Entry | null {
-  let result: ServeResult;
+  let result: ServeResult | undefined;
   try {
     requestFromWire(e.request);
     receiptFromWire(e.receipt);
-    result = serveResultFromWire(e.result);
+    if (e.call === undefined) result = serveResultFromWire(e.result);
   } catch {
     return null;
   }
+  if (e.call !== undefined && (!isCallRecord(e.call) || e.result !== undefined || e.usage !== undefined)) return null;
   const usage = e.usage === undefined ? undefined : serveUsageFromWire(e.usage);
   const ok = isString(e.requestDigest) && isString(e.subscriptionId) && isWhole(e.budgetIndex) && isWhole(e.epoch)
     && isString(e.signature) && isString(e.receiptSignature)
     && (e.usage === undefined || usage !== undefined)
     && (e.peerId === undefined || isString(e.peerId));
-  return ok ? ({ ...e, result, ...(usage ? { usage } : {}) } as Entry) : null;
+  return ok ? ({ ...e, ...(result ? { result } : {}), ...(usage ? { usage } : {}) } as Entry) : null;
 }
 
 function isBatchRecord(b: unknown): boolean {
