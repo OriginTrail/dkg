@@ -229,7 +229,7 @@ describe('unscoped queries while RFC-64 private authority is pending (#2564)', (
     await expect(agent.query(markerQuery(privatePrefix), {
       contextGraphId: PRIVATE_CG,
       callerAgentAddress: OUTSIDER,
-    })).resolves.toEqual({ bindings: [] });
+    })).resolves.toEqual({ bindings: [], semantics: 'per-asset' });
     expect(queryExecution).toHaveBeenCalledTimes(2);
 
     const ownerUnscoped = await agent.query(markerQuery(privatePrefix), { callerAgentAddress: OWNER });
@@ -247,7 +247,7 @@ describe('unscoped queries while RFC-64 private authority is pending (#2564)', (
     await expect(agent.query(markerQuery(privatePrefix), {
       contextGraphId: PRIVATE_CG,
       callerAgentAddress,
-    })).resolves.toEqual({ bindings: [] });
+    })).resolves.toEqual({ bindings: [], semantics: 'per-asset' });
     await expect(agent.query(markerQuery(privatePrefix), { callerAgentAddress }))
       .resolves.toEqual({ bindings: [] });
     await expect(agent.query(reportedForms[2].sparql, { callerAgentAddress }))
@@ -353,7 +353,7 @@ describe('unscoped queries while RFC-64 private authority is pending (#2564)', (
     await expect(agent.query(markerQuery(privatePrefix), {
       contextGraphId: PRIVATE_CG,
       callerAgentAddress: OUTSIDER,
-    })).resolves.toEqual({ bindings: [] });
+    })).resolves.toEqual({ bindings: [], semantics: 'per-asset' });
     expect(queryExecution).not.toHaveBeenCalled();
     const owner = await agent.query(markerQuery(privatePrefix), { callerAgentAddress: OWNER });
     expect(owner.bindings).toEqual([{ g: dataGraph, s: PRIVATE_MARKER }]);
@@ -629,7 +629,7 @@ describe('unscoped queries while RFC-64 private authority is pending (#2564)', (
     await expect(agent.query(markerQuery(rootPrefix), {
       contextGraphId: id,
       callerAgentAddress: OUTSIDER,
-    })).resolves.toEqual({ bindings: [] });
+    })).resolves.toEqual({ bindings: [], semantics: 'per-asset' });
     expect(queryExecution).not.toHaveBeenCalled();
     const owner = await agent.query(markerQuery(rootPrefix), { callerAgentAddress: OWNER });
     expect(owner.bindings).toEqual([{ g: dataGraph, s: PRIVATE_MARKER }]);

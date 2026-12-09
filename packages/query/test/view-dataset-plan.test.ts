@@ -1,3 +1,4 @@
+import { applyMergedGraphDataset } from '../src/sparql-graph-dataset.js';
 import { describe, expect, it } from 'vitest';
 import { prepareSparql } from '@origintrail-official/dkg-rdf-utils/sparql';
 import {
@@ -12,7 +13,7 @@ import { prepareGraphScope } from '../src/sparql-graph-scope.js';
 import {
   SemanticsUnsupportedError, VIEW_NOT_READY_RETRY_AFTER_SECONDS, ViewNotReadyError,
   assertNoMergedSemanticsWithoutView, isViewDatasetPlanCurrent, mergedViewDatasetPlan, planViewDataset, requestedViewSemantics,
-  withMergedViewDataset, type MergedViewDatasetPlan, type ViewReadGraphs,
+  type MergedViewDatasetPlan, type ViewReadGraphs,
 } from '../src/view-dataset-plan.js';
 
 const CG = 'plan-cg';
@@ -222,9 +223,12 @@ describe('the dataset of a merged query', () => {
   };
 
   it('sets the read graph as the default graph, and named graphs only when given', () => {
-    expect(withMergedViewDataset(scope('SELECT ?s WHERE { ?s ?p ?o }'), VM, []).value.source)
+    const plain = applyMergedGraphDataset(scope('SELECT ?s WHERE { ?s ?p ?o }'), VM, [], 'oxigraph');
+    if (plain.kind !== 'ready') throw new Error(plain.reason);
+    expect(plain.value.source)
       .toBe(`SELECT ?s FROM <${VM}> WHERE { ?s ?p ?o }`);
-    const withNamed = withMergedViewDataset(scope('SELECT ?g WHERE { ?s ?p ?o GRAPH ?g { ?s ?q ?x } }'), VM, ['urn:g:1', 'urn:g:2']);
+    const withNamed = applyMergedGraphDataset(scope('SELECT ?g WHERE { ?s ?p ?o GRAPH ?g { ?s ?q ?x } }'), VM, ['urn:g:1', 'urn:g:2'], 'oxigraph');
+    if (withNamed.kind !== 'ready') throw new Error(withNamed.reason);
     expect(withNamed.value.source).toContain(`FROM <${VM}>`);
     expect(withNamed.value.source).toContain('FROM NAMED <urn:g:1> FROM NAMED <urn:g:2>');
     expect(withNamed.value.hasDatasetClause).toBe(true);

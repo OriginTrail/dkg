@@ -45,7 +45,7 @@ describe('planned execution preserves legacy route precedence', () => {
         }
         const engine = new DKGQueryEngine(store);
         expect(await engine.query('ASK { <urn:s> <urn:p> <urn:o> }', { contextGraphId: 'combined', includeSharedMemory: true }))
-          .toEqual({ bindings: [{ result: String(data || shared) }] });
+          .toEqual({ bindings: [{ result: String(data || shared) }], semantics: 'per-asset' });
       } finally { await store.close(); }
     });
 });

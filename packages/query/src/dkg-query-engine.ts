@@ -1,3 +1,4 @@
+import { applyMergedGraphDataset } from './sparql-graph-dataset.js';
 import { memoryViewPartitions, memoryViewDiscoveredGraph } from '@origintrail-official/dkg-core';
 import { resolveViewGraphs, type ViewResolution } from './view-graph-resolution.js';
 export { resolveViewGraphs, type ViewResolution } from './view-graph-resolution.js';
@@ -93,7 +94,7 @@ import {
 import { callerAbortReason, raceAgainstCallerAbort } from './caller-abort.js';
 import {
   assertNoMergedSemanticsWithoutView, isViewDatasetPlanCurrent, mergedViewDatasetPlan, planViewDataset,
-  ViewNotReadyError, withMergedViewDataset, prepareMergedNamedGraphs, type MergedViewDatasetPlan, type ViewReadGraphs,
+  ViewNotReadyError, type MergedViewDatasetPlan, type ViewReadGraphs,
 } from './view-dataset-plan.js';
 import {
   VIEW_SEMANTICS_DELTA_SOURCE, type ViewSemanticsDeltaSampler, type ViewSemanticsDeltaSummary,
@@ -221,7 +222,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     }
     if (plan.kind !== 'view') assertNoMergedSemanticsWithoutView(options);
     switch (plan.kind) {
-      case 'scoped': return this.queryScoped(initialGraphScope, options, plan, this.requireReadDatasets(reads));
+      case 'scoped': return { ...await this.queryScoped(initialGraphScope, options, plan, this.requireReadDatasets(reads)), semantics: 'per-asset' };
       case 'view': return this.queryView(initialGraphScope, plan.options, this.requireReadDatasets(reads), reads.catalog);
       case 'unscoped': {
         // The store answers over its dataset without the withheld graphs. While
@@ -390,7 +391,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     }
     const result = await this.queryWithView(scope, view, contextGraphId, options, reads, catalogReads);
     this.offerViewSemanticsSample(scope, options);
-    return result;
+    return { ...result, semantics: plan.kind };
   }
 
   /** Offer an answered view query to the semantic-delta sampler, when it could be answered merged. */
@@ -435,16 +436,11 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     catalogReads: StoreReadLane,
     retry = false,
   ): Promise<QueryResult | undefined> {
-    if (!scope.hasGraphClause) return this.execAndNormalize(reportGraphScopeRewrite(withMergedViewDataset(scope, plan.readGraph, [])), reads);
-    // As on the per-asset route, a store other than Oxigraph cannot combine DESCRIBE with a GRAPH clause.
-    if (scope.operation === 'DESCRIBE' && this.sparqlEngine !== 'oxigraph') {
-      throw new ScopedQueryViolationError('DESCRIBE cannot be combined with a GRAPH clause on this store');
-    }
+    if (!scope.hasGraphClause) return this.execAndNormalize(reportGraphScopeRewrite(applyMergedGraphDataset(scope, plan.readGraph, [], this.sparqlEngine)), reads);
     const { authorized, held: graphs } = await this.resolveViewGraphSet(
       options.view, options.contextGraphId, options, retry ? catalogReads : reads, catalogReads, requiresHeldGraphDataset(scope));
     assertExplicitGraphIrisAllowed(scope, authorized);
-    const bound = prepareMergedNamedGraphs(scope, graphs, this.sparqlEngine);
-    const result = await this.execAndNormalize(reportGraphScopeRewrite(withMergedViewDataset(bound, plan.readGraph, graphs)), reads);
+    const result = await this.execAndNormalize(reportGraphScopeRewrite(applyMergedGraphDataset(scope, plan.readGraph, graphs, this.sparqlEngine)), reads);
     // A new member graph reaches the read graph as it is written, and the named graphs only when
     // they are listed again: the answer stands while the member graphs are those it read.
     const after = await this.resolveViewGraphSet(options.view, options.contextGraphId, options, catalogReads, catalogReads, requiresHeldGraphDataset(scope));

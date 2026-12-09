@@ -152,8 +152,8 @@ describe('planGraphDataset', () => {
     ['SELECT ?g ?s WHERE { GRAPH ?g { ?s ?p ?o FILTER EXISTS { SELECT (<urn:g:1> AS ?g) WHERE {} } } }', expected('named', named), expected('dataset', both)],
     ['SELECT ?g ?s WHERE { GRAPH ?g { ?s ?p ?o FILTER(?g != <urn:g:2>) } }', expected('named', named), expected('values', both)],
   ] as const)('fully plans %s', (query, oxigraph, other) => {
-    expect(planGraphDataset(scope(query), 'oxigraph')).toEqual(oxigraph);
-    expect(planGraphDataset(scope(query), null)).toEqual(other);
+    expect(planGraphDataset(scope(query), 'oxigraph')).toEqual({ ...oxigraph, defaultGraphs: [], namedGraphs: [] });
+    expect(planGraphDataset(scope(query), null)).toEqual({ ...other, defaultGraphs: [], namedGraphs: [] });
   });
 
   it('reads the assignment of a block\'s own graph variable under another name, and keeps rows whose value is that graph', () => {
