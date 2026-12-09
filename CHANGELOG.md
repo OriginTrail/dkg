@@ -4,6 +4,14 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ## [Unreleased]
 
+### Changed
+
+- `GET /api/diagnostics/rpc-usage` reports `consumerVocabularyVersion` 5:
+  its consumer labels add the contract reads behind
+  `GET /api/marketplace/seller/earnings` (an epoch's operator fee, and the
+  split a claim made of the node's reward) and the `EpochStorageV8` Hub
+  lookup (#4077). A tool that pins those labels should accept version 5.
+
 ### Fixed
 
 - A git-based update whose build fails now logs the last 30 lines of stdout
@@ -16,6 +24,29 @@ All notable changes to the DKG V10 node are documented here. The format is based
   on 8642, and Node UI chat could not reach Hermes. Setup never changes a
   host or port the `.env` already sets. When one differs from the URL, setup
   adds neither and prints a warning instead.
+- A catch-up job for a public context graph now asks the connected peers
+  for the graph's declaration once more after its sync when its first
+  request found none, for instance because the peer that holds it was
+  reconnecting. Before, the job could report the graph synced while the
+  node refused every local write to it as an unknown graph, until another
+  catch-up ran.
+- Automatic updates no longer stop for good when the update lock file is
+  left empty. A node that could not write its lock, for example on a full
+  disk, left an empty `releases/.update.lock` behind, and every later
+  attempt skipped with "could not acquire lock (EEXIST)" until someone
+  removed the file. The node now removes a lock it could not finish
+  writing, and clears an empty or malformed lock once the file is more than
+  15 minutes old, with one log line. A newer one still blocks updates, since
+  another update may still be writing it. A node that is already stuck this
+  way still needs the empty file removed by hand once, since it cannot take
+  this update on its own.
+- A node on Blazegraph now limits each read on the store to the node's own
+  read deadline plus 5 seconds, instead of four times that deadline (120
+  seconds by default). Before, when the store slowed down, reads the node had
+  already given up on kept running for about 90 more seconds next to the
+  retries that replaced them, which could keep the store saturated after the
+  load had passed. The node's read deadline (30 seconds by default,
+  `DKG_BLAZEGRAPH_OPERATION_TIMEOUT_MS`) is unchanged.
 
 ## [10.1.3] - 2026-11-27
 

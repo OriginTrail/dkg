@@ -21,7 +21,7 @@ describe('graceful shutdown ends the share admission waits first', () => {
       state,
       log: (message) => steps.push(`log: ${message}`),
       removeApiPort: async () => { steps.push('remove api.port'); await held; },
-      endShareAdmissionWaits: () => steps.push(`end share waits (catch-up open: ${state.catchupAcceptingJobs})`),
+      beginAgentShutdown: () => steps.push(`end share waits (catch-up open: ${state.catchupAcceptingJobs})`),
     });
 
     // Everything before the first suspension point has run.
@@ -41,7 +41,7 @@ describe('graceful shutdown ends the share admission waits first', () => {
       state: { catchupAcceptingJobs: true },
       log: (message) => logs.push(message),
       removeApiPort: async () => { removed = true; },
-      endShareAdmissionWaits: () => { throw new Error('agent is not ready'); },
+      beginAgentShutdown: () => { throw new Error('agent is not ready'); },
     });
     expect(logs).toEqual(['Share admission wait shutdown error: agent is not ready', 'Shutting down...']);
     expect(removed).toBe(true);

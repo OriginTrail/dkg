@@ -23,7 +23,7 @@
  *     the slice size adapts. The store flush runs after the transaction is closed;
  *  4. only after every slice succeeded does the cursor move past the judged rows.
  * `report` mode runs steps 1 to 3 unchanged and removes nothing: the rows it counts as `wouldDelete` are exactly the rows `delete` would remove from the same snapshot (both
- * walk a key's records in one order, see planDeletions), save a key whose older records cannot all be verified within one hold (`siblings_too_many`). Which hold first finds
+ * walk a key's records in one order, see planKey), save a key whose older records cannot all be verified within one hold (`siblings_too_many`). Which hold first finds
  * that depends on how fast the store answers, and report, which removes nothing, verifies more of a key's older records than delete, which has removed them.
  * It never throws for a store failure: the result carries the phase that failed and what completed before it (no cursor moves, so the next call judges the same rows
  * again - deleted ones are gone). Throws only for invalid configuration.
@@ -225,6 +225,11 @@ interface Judged { readonly row: SliceRow; readonly job: LiftJob; readonly key: 
 /** A job the plan lets go, in the order to delete it, with what the batch needs to report or block on it. */
 interface Doomed { readonly row: SliceRow; readonly entry: PublisherRetentionJob; readonly job: LiftJob; readonly key: string | null }
 
+function deletionFor(j: Judged, now: number): Doomed {
+  const finalizedAt = j.job.timestamps.finalizedAt!;
+  return { row: j.row, job: j.job, key: j.key, entry: { jobId: j.row.jobId, jobClass: 'finalized', state: j.job.status, finalizedAt, ageMs: now - finalizedAt } };
+}
+
 const termString = (term: string | undefined): string | undefined => { try { return parseLiteral(String(term)) as string; } catch { return undefined; } };
 /**
  * The stored status and finish time are what the scan reads a row by: they agree with the payload when the scan meets the record as a finalized row of its finish time, one
@@ -359,9 +364,35 @@ class PublisherRetentionImpl implements PublisherRetention {
         const startedAt = this.mono();
         b.phase = 'verify';
         const judged = await this.judgeCandidates(slice, b, now);
-        const { doomed, unplanned } = await this.planDeletions(judged, tx, b, now, startedAt);
-        for (const j of unplanned) deferred.add(j.row);
-        let fitted = unplanned.length > 0 ? slice.length - unplanned.length : undefined;   // the rows the hold settled, when it left some to the next one
+        const doomed: Doomed[] = [];
+        const byKey = new Map<string | null, Judged[]>();
+        for (const j of judged) byKey.set(j.key, [...(byKey.get(j.key) ?? []), j]);
+        let keyStartedAt: number | undefined;
+        let unplanned = 0;
+        const defer = (members: readonly Judged[]): void => {
+          for (const j of members) deferred.add(j.row);
+          unplanned += members.length;
+        };
+        for (const [key, members] of byKey) {
+          // Keyless rows need no sibling read, even after another key exhausts the hold.
+          if (key === null) { doomed.push(...members.map(j => deletionFor(j, now))); continue; }
+          const first = keyStartedAt === undefined;
+          if (unplanned > 0 || (!first && this.budget.wouldExceed(this.mono() - startedAt, this.mono() - keyStartedAt!))) {
+            defer(members); continue;
+          }
+          keyStartedAt = this.mono();
+          const plan = await this.planKey(key, members, tx, now, startedAt);
+          if (plan.kind === 'out-of-budget') {
+            // Only the hold decides whether this key is too large or should lead the next hold.
+            if (!first) { defer(members); continue; }
+            b.kept.siblings_too_many += members.length;
+            for (const j of members) this.block(key, j.job);
+          } else {
+            doomed.push(...plan.doomed);
+            sumInto(b.kept, plan.kept);
+          }
+        }
+        let fitted = unplanned > 0 ? slice.length - unplanned : undefined;
 
         if (this.mode !== 'delete') {
           for (const d of doomed) b.wouldDelete.push(d.entry);                       // report mode: counted, never logged job by job (the pass summary carries the numbers)
@@ -430,7 +461,7 @@ class PublisherRetentionImpl implements PublisherRetention {
       const key = lifecycleKeyOfJob(job);
       const keys = stored(row.iri, 'key');
       // The stored lifecycle key is not parsed and compared with the payload's here (its U+001F separators are spelled the engine's way): the key's records are read by that very
-      // triple (planDeletions), so a record whose triple names another key is not among them and is kept there. A second key triple, even next to the right one, names a key whose
+      // triple (planKey), so a record whose triple names another key is not among them and is kept there. A second key triple, even next to the right one, names a key whose
       // admission reads this record and refuses it, and deleting the record would change that answer (online review 4395740472). So a job with a key carries at most one key triple
       // (a legacy one none: the same read judges it), and a job without a key none at all.
       const indexed = indexAgrees(stored(row.iri, 'state'), stored(row.iri, 'finalizedAt'), job.timestamps.finalizedAt) && keyedIndexAgrees(keys, key);
@@ -444,68 +475,44 @@ class PublisherRetentionImpl implements PublisherRetention {
   }
 
   /**
-   * The key plans: for each lifecycle key among the candidates, read its records as admission does and let the plan (the deletable prefix, oldest first) decide each
-   * candidate. Returns the jobs to delete in the order to delete them (key by key, oldest first within a key), and the candidates of the keys left to the next hold.
-   *
-   * The hold budget bounds this work too (#3563). A key's sibling read and the verification of its older records run inside the claim lock, and a key with a long history
-   * brings many records. So a key after the first starts only while the budget, predicted from the key before it, allows it, and a verification that runs out of budget stops:
-   * that key and every key after it wait for the next hold, which starts with them. When the first key of a hold runs out, no hold would fit it, and its candidates are kept
-   * for this pass (`siblings_too_many`), with every record of the key behind them (its mark).
+   * Plan one key's deletable prefix under the claim lock. A bounded sibling read can return
+   * out-of-budget; only hold() decides whether to keep this key or retry it in a later hold.
    */
-  private async planDeletions(
-    judged: readonly Judged[], tx: { siblings(key: string): Promise<PersistedLiftJob[]> }, b: BatchState, now: number, startedAt: number,
-  ): Promise<{ doomed: Doomed[]; unplanned: Judged[] }> {
+  private async planKey(
+    key: string, members: readonly Judged[], tx: { siblings(key: string): Promise<PersistedLiftJob[]> }, now: number, startedAt: number,
+  ): Promise<{ kind: 'out-of-budget' } | { kind: 'planned'; doomed: Doomed[]; kept: Record<PublisherRetentionKeepReason, number> }> {
     const doomed: Doomed[] = [];
-    const unplanned: Judged[] = [];
-    const doom = (j: Judged): void => {
-      const finalizedAt = j.job.timestamps.finalizedAt!;
-      doomed.push({ row: j.row, job: j.job, key: j.key, entry: { jobId: j.row.jobId, jobClass: 'finalized', state: j.job.status, finalizedAt, ageMs: now - finalizedAt } });
-    };
-    const byKey = new Map<string | null, Judged[]>();
-    for (const j of judged) byKey.set(j.key, [...(byKey.get(j.key) ?? []), j]);
-
-    let keyStartedAt: number | undefined;                                                // when the last key this hold read began
-    for (const [key, members] of byKey) {
-      if (key === null) { for (const j of members) doom(j); continue; }              // no lifecycle key: no sibling can bind it
-      const first = keyStartedAt === undefined;
-      if (unplanned.length > 0 || (!first && this.budget.wouldExceed(this.mono() - startedAt, this.mono() - keyStartedAt!))) { unplanned.push(...members); continue; }
-      keyStartedAt = this.mono();
-      let siblings: PersistedLiftJob[];
-      try { siblings = await tx.siblings(key); } catch (cause) {
-        if (!isUndecodableSiblingError(cause)) throw cause;                               // a store failure ends the batch; an undecodable record, or two of one job id, keeps the key's candidates
-        b.kept.siblings_unreadable += members.length;
-        for (const j of members) this.block(key, j.job);                                // the key may be readable by the time the scan reaches its next record
-        continue;
-      }
-      const ordered = [...members].sort((x, y) => compareAcceptedJobs(x.job, y.job));
-      const refused = await this.refusedSiblings(siblings, key, ordered, startedAt);
-      if (refused === undefined) {                                                      // the key's older records could not all be verified within the budget
-        if (!first) { unplanned.push(...members); continue; }
-        b.kept.siblings_too_many += members.length;
-        for (const j of members) this.block(key, j.job);
-        continue;
-      }
-      const plan = planKeyDeletion(siblings, key, record => (refused.has(record.jobId) ? 'index_mismatch' : judgeFinalizedRecord(record, now, this.cfg.policy)));
-      const inKey = new Set(plan.order.map(record => record.jobId));
-      // Records leave a key oldest first. The scan walks the rows by finish time and the rows of one finish time by subject (`byWalk`: the tie scan reads them so, and every
-      // batch is judged so), which need not be the key's order. So the records of the plan that go in THIS pass are those from the oldest up to the first that the walk meets
-      // no later than the one before it. A record accepted earlier but met later may be met after its successors: those met before it wait, with every record behind them (the
-      // key's mark), for a later pass; it goes when the walk reaches it only if it is in such a run and before the mark. The run is a function of the stored records and the walk
-      // order alone, so report and delete name the same records (#3554: comparing finish times alone split two records finished at the same instant, which delete took in one
-      // pass once it had removed the older, while report, which removes nothing, kept the newer). Nothing leaves out of order.
-      const inOrder = new Set<string>();
-      for (let i = 0; i < plan.prefix.length && (i === 0 || byWalk(walkPosition(plan.prefix[i - 1]!), walkPosition(plan.prefix[i]!)) < 0); i++) inOrder.add(plan.prefix[i]!.jobId);
-      for (const j of ordered) {
-        const reason = plan.kept.get(j.row.jobId);
-        if (!inKey.has(j.row.jobId)) { b.kept.index_mismatch += 1; this.block(key, j.job); continue; }   // admission cannot reach this record: its siblings cannot be judged
-        if (reason !== undefined) { b.kept[reason === 'blocked' ? 'older_sibling_kept' : reason as PublisherRetentionKeepReason] += 1; this.block(key, j.job); continue; }
-        if (!inOrder.has(j.row.jobId) || this.heldByMark(key, j.job)) {
-          b.kept.older_sibling_pending += 1; this.block(key, j.job); continue;
-        }
-        doom(j);
-      }
+    const kept = emptyKeptCounts();
+    let siblings: PersistedLiftJob[];
+    try { siblings = await tx.siblings(key); } catch (cause) {
+      if (!isUndecodableSiblingError(cause)) throw cause;                               // a store failure ends the batch; an undecodable record, or two of one job id, keeps the key's candidates
+      kept.siblings_unreadable += members.length;
+      for (const j of members) this.block(key, j.job);                                // the key may be readable by the time the scan reaches its next record
+      return { kind: 'planned', doomed, kept };
     }
-    return { doomed, unplanned };
+    const ordered = [...members].sort((x, y) => compareAcceptedJobs(x.job, y.job));
+    const refused = await this.refusedSiblings(siblings, key, ordered, startedAt);
+    if (refused === undefined) return { kind: 'out-of-budget' };
+    const plan = planKeyDeletion(siblings, key, record => (refused.has(record.jobId) ? 'index_mismatch' : judgeFinalizedRecord(record, now, this.cfg.policy)));
+    const inKey = new Set(plan.order.map(record => record.jobId));
+    // Records leave a key oldest first. The scan walks the rows by finish time and the rows of one finish time by subject (`byWalk`: the tie scan reads them so, and every
+    // batch is judged so), which need not be the key's order. So the records of the plan that go in THIS pass are those from the oldest up to the first that the walk meets
+    // no later than the one before it. A record accepted earlier but met later may be met after its successors: those met before it wait, with every record behind them (the
+    // key's mark), for a later pass; it goes when the walk reaches it only if it is in such a run and before the mark. The run is a function of the stored records and the walk
+    // order alone, so report and delete name the same records (#3554: comparing finish times alone split two records finished at the same instant, which delete took in one
+    // pass once it had removed the older, while report, which removes nothing, kept the newer). Nothing leaves out of order.
+    const inOrder = new Set<string>();
+    for (let i = 0; i < plan.prefix.length && (i === 0 || byWalk(walkPosition(plan.prefix[i - 1]!), walkPosition(plan.prefix[i]!)) < 0); i++) inOrder.add(plan.prefix[i]!.jobId);
+    for (const j of ordered) {
+      const reason = plan.kept.get(j.row.jobId);
+      if (!inKey.has(j.row.jobId)) { kept.index_mismatch += 1; this.block(key, j.job); continue; }   // admission cannot reach this record: its siblings cannot be judged
+      if (reason !== undefined) { kept[reason === 'blocked' ? 'older_sibling_kept' : reason as PublisherRetentionKeepReason] += 1; this.block(key, j.job); continue; }
+      if (!inOrder.has(j.row.jobId) || this.heldByMark(key, j.job)) {
+        kept.older_sibling_pending += 1; this.block(key, j.job); continue;
+      }
+      doomed.push(deletionFor(j, now));
+    }
+    return { kind: 'planned', doomed, kept };
   }
 
   /**

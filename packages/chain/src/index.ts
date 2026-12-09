@@ -441,3 +441,11 @@ export {
 export { normalizeKnowledgeAssetUpdateIdentity, type KnowledgeAssetUpdateIdentity, type KnowledgeAssetUpdateMetadata } from './knowledge-asset-update-identity.js';
 
 export { isPublicGraphSnapshotScope } from './public-graph-snapshot-scope.js';
+
+export {
+  normalizeContextGraphRegistryDiscoveryScan,
+  normalizeContextGraphRegistryPageBudget,
+  legacyChainListScanOptions,
+  type ContextGraphRegistryDiscoveryOptions,
+  type ContextGraphRegistryDiscoveryScan,
+} from './context-graph-registry-scan-policy.js';

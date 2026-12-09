@@ -5,10 +5,7 @@ import {
   parseReadGraphsRequest,
   type ReadGraphsAction,
   type ReadGraphsCheckAnswer,
-  type ReadGraphsDropAnswer,
-  type ReadGraphsRebuildAnswer,
   type ReadGraphsRequest,
-  type ReadGraphsStatusAnswer,
 } from '../read-graphs-wire.js';
 
 interface CommandOptions {
@@ -37,7 +34,7 @@ export function registerReadGraphsCommand(program: Command): void {
   scoped('status')
     .description('List the read graphs with their state and generation, what the builder does, and the last check')
     .action((options: CommandOptions) => run('status', scopeOf(options), async (client, request) => {
-      const answer = await client.readGraphs<ReadGraphsStatusAnswer>('status', request);
+      const answer = await client.readGraphs('status', request);
       if (options.json) return printJson(answer);
       for (const graph of answer.readGraphs) {
         const scope = graph.subGraphName ? `${graph.contextGraphId} sub-graph ${graph.subGraphName}` : graph.contextGraphId;
@@ -59,7 +56,7 @@ export function registerReadGraphsCommand(program: Command): void {
     .option('--sampled', 'Probe a sample of member graphs instead')
     .action((options: CommandOptions & { full?: boolean; sampled?: boolean }) => run('check', { mode: options.sampled ? 'sampled' : 'full' },
       async (client, request) => {
-        const answer = await client.readGraphs<ReadGraphsCheckAnswer>('check', request);
+        const answer = await client.readGraphs('check', request);
         // A mismatch is a result a script should notice.
         if (answer.results.some((result) => result.outcome === 'mismatch')) process.exitCode = 1;
         if (options.json) return printJson(answer);
@@ -72,7 +69,7 @@ export function registerReadGraphsCommand(program: Command): void {
   scoped('rebuild')
     .description('Mark the read graphs dirty; the node\'s builder rebuilds them at its next pass. Refused while the builder does not run. Exits 1 if one could not be marked')
     .action((options: CommandOptions) => run('rebuild', scopeOf(options), async (client, request) => {
-      const answer = await client.readGraphs<ReadGraphsRebuildAnswer>('rebuild', request);
+      const answer = await client.readGraphs('rebuild', request);
       const failed = answer.marked.some((marked) => marked.error);
       if (failed) process.exitCode = 1;
       if (options.json) return printJson(answer);
@@ -88,7 +85,7 @@ export function registerReadGraphsCommand(program: Command): void {
     .option('--yes', 'Drop them; without it, the command lists what it would drop and exits 1')
     .action((options: CommandOptions & { yes?: boolean }) => run('drop', scopeOf(options), async (client, request) => {
       if (!options.yes) {
-        const answer = await client.readGraphs<ReadGraphsStatusAnswer>('status', request);
+        const answer = await client.readGraphs('status', request);
         if (answer.readGraphs.length > 0) process.exitCode = 1;
         if (options.json) return printJson(answer);
         if (answer.readGraphs.length === 0) return console.log('No read graphs to drop.');
@@ -96,7 +93,7 @@ export function registerReadGraphsCommand(program: Command): void {
         console.log(`Run again with --yes to drop ${answer.readGraphs.length} read graph(s).`);
         return;
       }
-      const answer = await client.readGraphs<ReadGraphsDropAnswer>('drop', request);
+      const answer = await client.readGraphs('drop', request);
       if (answer.removed.some((removed) => removed.outcome !== 'done' && removed.outcome !== 'current')) process.exitCode = 1;
       if (options.json) return printJson(answer);
       if (answer.removed.length === 0) return console.log('No read graphs to drop.');
@@ -126,10 +123,10 @@ function printJson(answer: unknown): void {
 }
 
 /** Check the options as the node will, connect, and run; a failure is printed and exits 1. */
-async function run(
-  action: ReadGraphsAction,
+async function run<Action extends ReadGraphsAction>(
+  action: Action,
   raw: Record<string, string>,
-  work: (client: ApiClient, request: ReadGraphsRequest) => Promise<void>,
+  work: (client: ApiClient, request: ReadGraphsRequest<Action>) => Promise<void>,
 ): Promise<void> {
   try {
     const parsed = parseReadGraphsRequest(action, raw);

@@ -488,6 +488,28 @@ async function ownerWithExactRequest(exact: ExactRecoveryActionOutcome) {
 }
 
 describe('durable recovery under local backpressure', () => {
+  it('skips ten thousand unsubscribed waiters without rejecting the completed owner or losing the next turn', async () => {
+    const node = oneSlotNode({ healthy: ['done'], next: ['done'] });
+    const healthy = node.run('healthy');
+    // Observe rejection immediately; the assertion below still checks the original promise.
+    void healthy.catch(() => undefined);
+    await settle(() => node.pending.length === 1);
+    const removed = Array.from({ length: 10_000 }, (_, index) => `removed-${index}`);
+    const deferred = await Promise.all(removed.map(graph => node.run(graph)));
+    expect(deferred.every(result => result.outcome === 'deferred')).toBe(true);
+    for (const graph of removed) node.unsubscribe(graph);
+    expect((await node.run('next')).outcome).toBe('deferred');
+
+    await node.release('healthy');
+    await expect(healthy).resolves.toMatchObject({ outcome: 'terminal', result: { complete: true } });
+    await node.release('next');
+    await settle(() => node.ran.length === 2);
+    expect(node.ran).toEqual(['healthy', 'next']);
+    expect(removed.every(graph => !node.turns.isDeferred(graph))).toBe(true);
+    expect(node.attempts.filter(attempt => attempt.graph.startsWith('removed-'))).toHaveLength(removed.length);
+    expect(node.warnings).toEqual([]);
+  });
+
   it('ends a round whose slice finds no free slot, charges no peer, and retries after its back-off', async () => {
     const node = oneSlotNode({ g: ['done', 'done'] });
     node.takeSlot();
