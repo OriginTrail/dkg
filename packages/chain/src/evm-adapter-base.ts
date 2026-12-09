@@ -137,6 +137,7 @@ import type {
   RandomSamplingBlockContext,
   RandomSamplingReadContextReader,
 } from './random-sampling-read-context.js';
+import { LazyContractBindings } from './evm-adapter-lazy-contracts.js';
 import type { ContractCache, EVMAdapterConfig } from './evm-adapter-types.js';
 import { RPC_READ_STALL_TIMEOUT_MS, CONFIGURED_CHAIN_ID_VALIDATION_TIMEOUT_MS, DEFAULT_RANDOM_SAMPLING_HUB_REFRESH_MS, resolveFinalityConfirmations, resolveReceiptTimeoutMs, ADMIN_KEY_PURPOSE, OPERATIONAL_KEY_PURPOSE, PUBLISHER_FUNDING_CACHE_TTL_MS, CG_REGISTRY_DEFAULT_PAGE_SIZE,
   TX_SERIALIZER_OBSERVE_AFTER_MS,
@@ -760,6 +761,13 @@ export class EVMChainAdapterBase {
     initContracts: (startsRequestClass) => this.initContracts(startsRequestClass),
   });
 
+  private readonly lazyBindings = new LazyContractBindings({
+    bindings: () => this.contracts,
+    generation: () => this.hubBindingGeneration,
+    assertAlive: () => this.sharedInit.assertAlive(),
+    resolve: (name) => this.resolveContract(name),
+  });
+
   /** Monotonic fence for physical Hub binding generations, including ABA. */
   protected hubBindingGeneration = 0;
 
@@ -1204,6 +1212,7 @@ export class EVMChainAdapterBase {
   }
 
   protected invalidateIdentityStorageBinding(): void {
+    this.hubBindingGeneration += 1;
     this.contracts.identityStorage = undefined;
     this.identityIdCache.invalidateAll();
     // #1583 — an IdentityStorage rotation changes its proxy address; drop the
@@ -3025,29 +3034,16 @@ export class EVMChainAdapterBase {
     return ethers.keccak256(ethers.solidityPacked(['address'], [ethers.getAddress(address)]));
   }
 
-  protected async getIdentityStorage(options: { refresh?: boolean } = {}): Promise<Contract> {
-    if (options.refresh || !this.contracts.identityStorage) {
-      this.contracts.identityStorage = await this.resolveContract('IdentityStorage');
-    }
-    return this.contracts.identityStorage;
+  protected getIdentityStorage(options: { refresh?: boolean } = {}): Promise<Contract> {
+    return this.lazyBindings.get('identityStorage', options);
   }
 
-  protected async getConvictionStakingStorage(): Promise<Contract | null> {
-    if (!this.contracts.convictionStakingStorage) {
-      try {
-        this.contracts.convictionStakingStorage = await this.resolveContract('ConvictionStakingStorage');
-      } catch { return null; }
-    }
-    return this.contracts.convictionStakingStorage;
+  protected getConvictionStakingStorage(): Promise<Contract | null> {
+    return this.lazyBindings.get('convictionStakingStorage').catch(() => null);
   }
 
-  protected async getStakingStorage(): Promise<Contract | null> {
-    if (!this.contracts.stakingStorage) {
-      try {
-        this.contracts.stakingStorage = await this.resolveContract('StakingStorage');
-      } catch { return null; }
-    }
-    return this.contracts.stakingStorage;
+  protected getStakingStorage(): Promise<Contract | null> {
+    return this.lazyBindings.get('stakingStorage').catch(() => null);
   }
 
   protected async hasAdminPurpose(
@@ -4458,10 +4454,7 @@ export class EVMChainAdapterBase {
           if (!isCurrent(bindingId)) return undefined;
           const hubGeneration = this.hubBindingGeneration;
           const randomSamplingGeneration = this.randomSamplingPairCache.currentGeneration();
-          if (!this.contracts.chronos) {
-            this.contracts.chronos = await this.resolveContract('Chronos');
-          }
-          const chronos = this.contracts.chronos;
+          const chronos = await this.lazyBindings.get('chronos');
           const chronosBindingId = contractHandleTargetAddress(chronos)?.toLowerCase();
           if (chronosBindingId === undefined) return undefined;
 
@@ -4529,11 +4522,9 @@ export class EVMChainAdapterBase {
   }
 
   async getCurrentEpoch(): Promise<bigint> {
-    if (!this.contracts.chronos) {
-      this.contracts.chronos = await this.resolveContract('Chronos');
-    }
+    const chronos = await this.lazyBindings.get('chronos');
     return BigInt(await this.readContract(
-      this.contracts.chronos,
+      chronos,
       'chronos.getCurrentEpoch',
       'getCurrentEpoch',
     ));
