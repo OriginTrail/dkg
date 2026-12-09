@@ -12,7 +12,9 @@ import { AsyncLiftRunner, TripleStoreAsyncLiftPublisher } from '@origintrail-off
 import { createTripleStore, OxigraphStore, type TripleStore } from '@origintrail-official/dkg-storage';
 import { type DkgConfig } from '../src/config.js';
 import { createPublisherRuntime, startPublisherRuntimeIfEnabled, type PublisherRuntime } from '../src/publisher-runner.js';
-import { addPublisherWallet } from '../src/publisher-wallets.js';
+import { addPublisherWallet, loadPublisherWallets } from '../src/publisher-wallets.js';
+import { acquirePublisherWalletResources } from '../src/publisher-wallet-resources.js';
+import { PublisherStartupAdmission } from '../src/publisher-startup-admission.js';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -33,7 +35,7 @@ describe('publisher startup ownership and cancellation', () => {
     // runner inside recovery while its borrowed store is being closed.
     for (const release of releasePending.splice(0)) release();
     for (const result of await Promise.allSettled(startups.splice(0))) {
-      if (result.status === 'fulfilled') await result.value?.stop();
+      if (result.status === 'fulfilled') await result.value?.stop().catch(() => {});
     }
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
@@ -224,8 +226,105 @@ describe('publisher startup ownership and cancellation', () => {
     expect(f.start).toHaveBeenCalledTimes(1);
     expect(f.processNext).toHaveBeenCalledTimes(2);
     expect(f.destroy).not.toHaveBeenCalled();
+    await Promise.all([runtime!.stop(), runtime!.stop()]);
     await runtime!.stop();
+    expect(f.stop).toHaveBeenCalledTimes(1);
     expect(f.destroy.mock.contexts).toEqual(f.identity.mock.contexts);
+    await expectBorrowedStoreOpen(f);
+  });
+
+  it('reports shutdown cleanup failure after retiring every wallet and does not repeat cleanup', async () => {
+    const f = await fixture(2);
+    const runtime = (await f.begin())!;
+    const failure = new Error('first wallet cleanup failed');
+    f.destroy.mockImplementationOnce(function (this: EVMChainAdapter) {
+      destroyChain.call(this);
+      throw failure;
+    });
+    const stopping = runtime.stop();
+    expect(runtime.stop()).toBe(stopping);
+    await expect(stopping).rejects.toMatchObject({
+      message: 'Publisher runtime cleanup failed',
+      errors: [expect.objectContaining({ errors: [failure] })],
+    });
+    await expect(runtime.stop()).rejects.toBeInstanceOf(AggregateError);
+    expect(f.stop).toHaveBeenCalledTimes(1);
+    expect(f.destroy.mock.contexts).toEqual(f.identity.mock.contexts);
+    await expectBorrowedStoreOpen(f);
+  });
+
+  it('rolls back both adapters when constructing the second wallet publisher fails', async () => {
+    const f = await fixture(3);
+    const failure = new Error('wallet publisher construction failed');
+    const startup = new PublisherStartupAdmission();
+    let constructed = 0;
+    try {
+      await expect(acquirePublisherWalletResources({
+        wallets: (await loadPublisherWallets(dataDir!)).wallets,
+        startup,
+        chainBase: {
+          rpcUrl: 'http://127.0.0.1:1',
+          hubAddress: '0x1111111111111111111111111111111111111111',
+          chainId: 'evm:31337',
+        },
+        createPublisher: () => {
+          if (++constructed === 2) throw failure;
+          return {};
+        },
+      })).rejects.toBe(failure);
+      expect(f.identity).toHaveBeenCalledTimes(2);
+      expect(f.destroy.mock.contexts).toEqual(f.identity.mock.contexts);
+      expect(f.start).not.toHaveBeenCalled();
+      await expectBorrowedStoreOpen(f);
+    } finally {
+      startup.dispose();
+    }
+  });
+
+  it('supports no-chain wallets with an idempotent disposer', async () => {
+    const f = await fixture(2);
+    const startup = new PublisherStartupAdmission();
+    try {
+      const resources = await acquirePublisherWalletResources({
+        wallets: (await loadPublisherWallets(dataDir!)).wallets,
+        startup,
+        createPublisher: (_wallet, chain, identityId) => ({ chain, identityId }),
+      });
+      expect(resources.wallets).toHaveLength(2);
+      expect(resources.wallets.map(wallet => wallet.identityId)).toEqual([0n, 0n]);
+      resources.dispose();
+      resources.dispose();
+      expect(f.destroy).not.toHaveBeenCalled();
+      await expectBorrowedStoreOpen(f);
+    } finally {
+      startup.dispose();
+    }
+  });
+
+  it('closes its owned store even when wallet cleanup fails on normal stop', async () => {
+    const f = await fixture();
+    const closeOwnedStore = vi.spyOn(OxigraphStore.prototype, 'close');
+    const runtime = await createPublisherRuntime({
+      dataDir: dataDir!,
+      config: {
+        name: 'standalone-publisher-stop-test', apiPort: 0, listenPort: 0, nodeRole: 'edge',
+        store: { backend: 'oxigraph' }, largeLiteralStorage: { enabled: false },
+        chain: {
+          type: 'evm', rpcUrl: 'http://127.0.0.1:1',
+          hubAddress: '0x1111111111111111111111111111111111111111', chainId: 'evm:31337',
+        },
+      },
+    });
+    startups.push(Promise.resolve(runtime));
+    f.destroy.mockImplementationOnce(function (this: EVMChainAdapter) {
+      destroyChain.call(this);
+      throw new Error('wallet cleanup failed');
+    });
+    await expect(runtime.stop()).rejects.toBeInstanceOf(AggregateError);
+    await expect(runtime.stop()).rejects.toBeInstanceOf(AggregateError);
+    expect(closeOwnedStore).toHaveBeenCalledTimes(1);
+    expect(closeOwnedStore.mock.contexts[0]).not.toBe(f.store);
+    expect(f.destroy).toHaveBeenCalledTimes(1);
     await expectBorrowedStoreOpen(f);
   });
 
