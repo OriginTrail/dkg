@@ -109,13 +109,15 @@ export function startContextGraphCatchupJob(
       // legacy durable sync and cannot acquire the graph declaration.
       // Retry the policy-gated public metadata pull for every explicit
       // catch-up; it is a cheap no-op once the declaration is confirmed.
-      if (typeof agent.bootstrapRfc64CatalogContextGraphMetadataFromPeersV1 === 'function') {
-        await agent.bootstrapRfc64CatalogContextGraphMetadataFromPeersV1(
-          targetContextGraphId,
+      const pullMetadata = async (id: string) => {
+        if (typeof agent.bootstrapRfc64CatalogContextGraphMetadataFromPeersV1 !== 'function') return undefined;
+        return agent.bootstrapRfc64CatalogContextGraphMetadataFromPeersV1(
+          id,
           undefined,
-          registeredPublicProofFor(targetContextGraphId),
+          registeredPublicProofFor(id),
         ).catch(() => undefined);
-      }
+      };
+      let metadataPull = await pullMetadata(targetContextGraphId);
       let result = await daemonState.catchupRunner!.run({
         contextGraphId: targetContextGraphId,
         includeSharedMemory: shouldSyncSharedMemory,
@@ -128,17 +130,24 @@ export function startContextGraphCatchupJob(
         targetContextGraphId = resolvedContextGraphId;
         job.resolvedContextGraphId = resolvedContextGraphId;
         catchupTracker.latestByContextGraph.set(resolvedContextGraphId, jobId);
-        if (typeof agent.bootstrapRfc64CatalogContextGraphMetadataFromPeersV1 === 'function') {
-          await agent.bootstrapRfc64CatalogContextGraphMetadataFromPeersV1(
-            targetContextGraphId,
-            undefined,
-            registeredPublicProofFor(targetContextGraphId),
-          ).catch(() => undefined);
-        }
+        metadataPull = await pullMetadata(targetContextGraphId);
         result = await daemonState.catchupRunner!.run({
           contextGraphId: targetContextGraphId,
           includeSharedMemory: shouldSyncSharedMemory,
         });
+      }
+      // The pull asks only the peers connected when it starts. The peer that
+      // holds the declaration can be away just then, for instance while a
+      // relayed connection that reached its time limit reconnects, and back
+      // long before the run above ends. Ask the peers connected now once
+      // more; otherwise this job can report the graph synced while every
+      // local write to it is refused as an unknown graph. A job that local
+      // backpressure deferred runs again, and pulls at its start then.
+      if (
+        (metadataPull === 'not-found' || metadataPull === 'no-connected-peers')
+        && !(result.deferredBackpressure > 0)
+      ) {
+        await pullMetadata(targetContextGraphId);
       }
       job.result = result;
       // Nothing a peer returns for a name-hash id can count: holders key the

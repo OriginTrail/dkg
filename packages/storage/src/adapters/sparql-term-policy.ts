@@ -1,6 +1,6 @@
 /**
  * The storage adapters' rollout policy for SPARQL terms: what a statement
- * renders for a term that fails {@link formatSparqlTerm}. The term syntax
+ * renders for a term that fails {@link inspectWritableSparqlTerm}. The term syntax
  * itself is core's (`@origintrail-official/dkg-core`, `sparql-terms.ts`).
  *
  * A renderer tells the observer it was created with about every term that
@@ -13,23 +13,22 @@
  * which a failing term is rendered exactly as before validation existed.
  *
  * On top of core's grammar, storage requires every IRI, a literal's datatype
- * included, to be an absolute RFC 3987 IRI (see {@link absoluteIriFailure}).
+ * included, to be an absolute RFC 3987 IRI (see {@link classifySparqlTermIri}).
  * Such a term passes the grammar, so observe mode sends its rendering as is.
  * Writes reject it; deletes observe it (see {@link ADAPTER_SPARQL_TERM_POLICIES}).
  */
 import { createHmac, randomBytes } from 'node:crypto';
 import {
   formatIriPrefix,
-  formatSparqlTerm,
+  classifySparqlTermIri,
+  inspectWritableSparqlTerm,
+  type InspectedWritableSparqlTerm,
+  type SparqlTermIriFailure,
   SparqlTermValidationError,
   unwrapIri,
   type SparqlTermKind,
   type SparqlTermPosition,
 } from '@origintrail-official/dkg-core';
-import {
-  isAbsoluteRfc3987IriV1,
-  parseRdfLiteralLexicalTerm,
-} from '@origintrail-official/dkg-rdf-utils';
 import type { StoreOperation } from '../store-operation-outcome.js';
 
 /**
@@ -42,7 +41,7 @@ export type ObservedTermPosition = SparqlTermPosition | 'datatype' | 'subject-pr
  * Metric kind label: the kind of term core's grammar rejected, or the storage
  * absolute-IRI rule broken by a term the grammar accepted: `relative-iri` (no
  * scheme) or `rfc3987-iri` (a scheme, but not RFC 3987). See
- * {@link absoluteIriFailure}.
+ * {@link classifySparqlTermIri}.
  */
 export type ObservedTermKind = SparqlTermKind | 'relative-iri' | 'rfc3987-iri';
 
@@ -195,17 +194,18 @@ export function createSparqlTermPolicy(
         return legacy(term);
       }
 
-      /** Report the IRI a term names if it breaks {@link absoluteIriFailure}'s rule. */
+      /** Report the IRI a term names if it breaks {@link classifySparqlTermIri}'s rule. */
       function checkIri(term: string, position: SparqlTermPosition): void {
-        const named = namedIri(term, position);
-        if (named === null) return;
-        const kind = absoluteIriFailure(named.iri);
-        if (kind !== null) invalid(kind, named.termKind, term, named.position);
+        observeIriFailure(classifySparqlTermIri(term, position), term);
+      }
+
+      function observeIriFailure(failure: SparqlTermIriFailure | null, term: string): void {
+        if (failure !== null) invalid(failure.kind, failure.termKind, term, failure.position);
       }
 
       return {
         iri(term, position) {
-          let rendered: string;
+          let inspected: InspectedWritableSparqlTerm;
           try {
             // Never a literal, even if an untyped caller passes the object position.
             if (term.startsWith('"')) {
@@ -216,22 +216,22 @@ export function createSparqlTermPolicy(
             if (position === 'graph' && unwrapIri(term) !== term) {
               throw new SparqlTermValidationError('A storage graph name must be a bare IRI', 'iri');
             }
-            rendered = formatSparqlTerm(term, { position });
+            inspected = inspectWritableSparqlTerm(term, { position });
           } catch (error) {
             return failed(error, term, position, legacyStrippedIri);
           }
-          checkIri(term, position);
-          return rendered;
+          observeIriFailure(inspected.iriFailure, term);
+          return inspected.rendered;
         },
         rdf(term, position, blankNodes) {
-          let rendered: string;
+          let inspected: InspectedWritableSparqlTerm;
           try {
-            rendered = formatSparqlTerm(term, { position, blankNodes });
+            inspected = inspectWritableSparqlTerm(term, { position, blankNodes });
           } catch (error) {
             return failed(error, term, position, legacyRdfTerm);
           }
-          checkIri(term, position);
-          return rendered;
+          observeIriFailure(inspected.iriFailure, term);
+          return inspected.rendered;
         },
         prefix(prefix) {
           try {
@@ -281,43 +281,6 @@ export const ADAPTER_SPARQL_TERM_POLICIES: AdapterSparqlTermPolicies = {
   write: createSparqlTermPolicy('reject'),
   delete: createSparqlTermPolicy('reject', 'observe'),
 };
-
-// RFC 3986 §3.1: a letter, then letters, digits, `+`, `-` or `.`, then `:`.
-const IRI_SCHEME = /^[A-Za-z][A-Za-z0-9+.-]*:/;
-
-/**
- * The storage rule on top of core's grammar: an IRI must be an absolute RFC
- * 3987 IRI. Returns the kind an IRI fails as, or null.
- * - `relative-iri`: no scheme. SPARQL accepts it, and the endpoint resolves
- *   it against its own URL: oxigraph-server stores `"42"^^<integer>` as
- *   `"42"^^<http://127.0.0.1:7920/integer>`, so every node stores different
- *   data. N-Quads loads reject it.
- * - `rfc3987-iri`: a scheme, but RFC 3987 rejects the rest (`…/%zz`). Oxigraph
- *   fails the write; Blazegraph stores it verbatim.
- */
-function absoluteIriFailure(iri: string): 'relative-iri' | 'rfc3987-iri' | null {
-  if (isAbsoluteRfc3987IriV1(iri)) return null;
-  return IRI_SCHEME.test(iri) ? 'rfc3987-iri' : 'relative-iri';
-}
-
-/**
- * The IRI a term names, where, and the kind of term holding it: the term
- * itself, bare or bracketed, or a typed literal's datatype. A blank node, or
- * any other literal, names none.
- */
-function namedIri(
-  term: string,
-  position: SparqlTermPosition,
-): { iri: string; position: ObservedTermPosition; termKind: SparqlTermKind } | null {
-  if (term.startsWith('_:')) return null;
-  if (term.startsWith('"')) {
-    const suffix = parseRdfLiteralLexicalTerm(term)?.suffix;
-    return suffix?.kind === 'datatype'
-      ? { iri: suffix.datatype, position: 'datatype', termKind: 'literal' }
-      : null;
-  }
-  return { iri: unwrapIri(term), position, termKind: 'iri' };
-}
 
 // A fingerprint keyed per process lets an operator match repeats in one
 // node's logs, but it cannot be checked against guessed values or correlated

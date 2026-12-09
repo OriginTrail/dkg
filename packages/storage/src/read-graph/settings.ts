@@ -18,7 +18,7 @@
  * row, whatever its mode.
  */
 
-import type { MemoryLayer, ReadGraphKey } from '@origintrail-official/dkg-core';
+import { MemoryLayer, type ReadGraphKey } from '@origintrail-official/dkg-core';
 
 export type ReadGraphMode = 'off' | 'build' | 'serve';
 export const READ_GRAPH_MODES: readonly ReadGraphMode[] = Object.freeze(['off', 'build', 'serve']);
@@ -48,19 +48,23 @@ export interface ReadGraphModes extends ReadGraphModeRule {
  */
 export function readGraphModeOf(modes: ReadGraphModes | undefined, key: ReadGraphKey): ReadGraphMode {
   const contextGraph = ownValue(modes?.contextGraphs, key.scope.contextGraphId);
-  return ownValue(contextGraph?.layers, key.layer)
-    ?? contextGraph?.default
-    ?? ownValue(modes?.layers, key.layer)
-    ?? modes?.default
-    ?? 'off';
+  return effectiveMode(modes, contextGraph, key.layer);
 }
 
 /** Whether the settings keep any read graph: some mode other than `off`. */
 export function keepsAnyReadGraph(modes: ReadGraphModes | undefined): boolean {
-  const rules = [modes, ...Object.values(modes?.contextGraphs ?? {})];
-  return rules.some((rule) =>
-    (rule?.default !== undefined && rule.default !== 'off')
-    || Object.values(rule?.layers ?? {}).some((mode) => mode !== 'off'));
+  // The node rule also covers every graph without a specific override.
+  const overrides = [undefined, ...Object.values(modes?.contextGraphs ?? {})];
+  return overrides.some((rule) => Object.values(MemoryLayer).some((layer) => effectiveMode(modes, rule, layer) !== 'off'));
+}
+
+/** The same precedence for one selected graph and for capability preflight. */
+function effectiveMode(modes: ReadGraphModes | undefined, contextGraph: ReadGraphModeRule | undefined, layer: MemoryLayer): ReadGraphMode {
+  return ownValue(contextGraph?.layers, layer)
+    ?? contextGraph?.default
+    ?? ownValue(modes?.layers, layer)
+    ?? modes?.default
+    ?? 'off';
 }
 
 /**
