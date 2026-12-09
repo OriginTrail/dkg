@@ -3,6 +3,7 @@
 import { describe, expect, it } from 'vitest';
 import { EVMChainAdapter, type EVMAdapterConfig } from '../src/evm-adapter.js';
 import { MockChainAdapter } from '../src/mock-adapter.js';
+import type { ContractViewDescriptor } from '../src/evm-contract-view.js';
 
 const TEST_PRIVATE_KEY =
   '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80';
@@ -26,13 +27,13 @@ function adapterWithUpdateContext(response: unknown): {
   const mutable = adapter as unknown as {
     init: () => Promise<void>;
     contracts: { knowledgeAssetStorage: object };
-    readContractWithOptions: (...args: unknown[]) => Promise<unknown>;
+    readContractView: (...args: unknown[]) => Promise<unknown>;
   };
   const storage = {};
   const calls: unknown[][] = [];
   mutable.init = async () => undefined;
   mutable.contracts.knowledgeAssetStorage = storage;
-  mutable.readContractWithOptions = async (...args: unknown[]) => {
+  mutable.readContractView = async (...args: unknown[]) => {
     calls.push(args);
     return response;
   };
@@ -67,9 +68,8 @@ describe('EVMChainAdapter KA scalar update context', () => {
     });
 
     expect(calls).toEqual([[
-      storage,
-      'kas.getKnowledgeAssetUpdateContext',
-      'getKnowledgeAssetUpdateContext',
+      { contract: storage, label: 'kas.getKnowledgeAssetUpdateContext',
+        method: 'getKnowledgeAssetUpdateContext', batchable: true },
       [42n],
       { signal: controller.signal },
     ]]);
@@ -100,7 +100,7 @@ describe('EVMChainAdapter KA scalar update context', () => {
       signal: controller.signal,
     })).resolves.toBe(11n);
     expect(calls).toHaveLength(1);
-    expect(calls[0]?.[4]).toEqual({ signal: controller.signal });
+    expect(calls[0]?.[2]).toEqual({ signal: controller.signal });
   });
 
   it('uses the same canonical tuple read for update token sizing', async () => {
@@ -122,10 +122,8 @@ describe('EVMChainAdapter KA scalar update context', () => {
         chronos: object;
         askStorage: object;
       };
-      readContractWithOptions: (
-        contract: object,
-        label: string,
-        method: string,
+      readContractView: (
+        view: ContractViewDescriptor,
         args: readonly unknown[],
         options?: unknown,
       ) => Promise<unknown>;
@@ -133,7 +131,7 @@ describe('EVMChainAdapter KA scalar update context', () => {
     mutable.contracts.knowledgeAssetStorage = storage;
     mutable.contracts.chronos = chronos;
     mutable.contracts.askStorage = askStorage;
-    mutable.readContractWithOptions = async (_contract, label) => {
+    mutable.readContractView = async ({ label }) => {
       calls.push(label);
       if (label === 'kas.getKnowledgeAssetUpdateContext') return response;
       if (label === 'chronos.getCurrentEpoch') return 5n;
@@ -162,14 +160,13 @@ describe('EVMChainAdapter KA scalar update context', () => {
         knowledgeAssetStorage: object;
         chronos: object;
       };
-      readContractWithOptions: (
-        contract: object,
-        label: string,
+      readContractView: (
+        view: ContractViewDescriptor,
       ) => Promise<unknown>;
     };
     mutable.contracts.knowledgeAssetStorage = storage;
     mutable.contracts.chronos = {};
-    mutable.readContractWithOptions = async (_contract, label) => {
+    mutable.readContractView = async ({ label }) => {
       calls.push(label);
       if (label === 'kas.getKnowledgeAssetUpdateContext') return response;
       throw new Error(`Unexpected contract read: ${label}`);
