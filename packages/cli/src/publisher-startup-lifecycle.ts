@@ -1,4 +1,4 @@
-import type { PublisherRuntime, PublisherStartupOutcome, PublisherState } from './publisher-runner.js';
+import type { PublisherStartupOutcome, PublisherState } from './publisher-runner.js';
 
 type Phase = 'idle' | 'scheduled' | 'starting' | 'ready' | 'unavailable' | 'stopping' | 'stopped';
 
@@ -13,10 +13,7 @@ export function createPublisherStartupLifecycle(input: {
   let phase: Phase = 'idle';
   let timer: ReturnType<typeof setTimeout> | undefined;
   let startup: Promise<void> | undefined;
-  let runtime: PublisherRuntime | null = null;
-  let runtimeStop: Promise<void> | undefined;
   let drain: Promise<void> | undefined;
-  const stopRuntime = () => runtimeStop ??= Promise.resolve().then(() => runtime?.stop());
 
   const beginShutdown = (reason: unknown = new Error('Publisher is shutting down')) => {
     if (controller.signal.aborted) return;
@@ -35,9 +32,8 @@ export function createPublisherStartupLifecycle(input: {
         phase = 'starting';
         startup = (async () => {
           const outcome = await input.start(controller.signal);
-          runtime = outcome.runtime;
           if (controller.signal.aborted) {
-            await stopRuntime();
+            await outcome.runtime?.stop();
             return;
           }
           state = outcome;
@@ -64,7 +60,7 @@ export function createPublisherStartupLifecycle(input: {
         // A late startup already awaited its cleanup, including reporting a
         // cleanup failure. A published runtime is stopped here, after the
         // daemon has drained its HTTP producers.
-        if (runtimeStop === undefined) await stopRuntime();
+        await state.runtime?.stop();
         phase = 'stopped';
       })();
     },
