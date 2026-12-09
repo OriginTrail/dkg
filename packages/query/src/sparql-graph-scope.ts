@@ -255,7 +255,7 @@ export function rewriteGraphSet(
   if ('kind' in graphUris) return applyEmptyGraphDataset(scope, graphUris.absentGraph);
   return applyGraphDataset(scope, graphUris, engine, (graphAccess) => {
     const allocate = createVariableAllocator(scope);
-    const access = createGraphAccess(graphAccess, [...new Set(graphUris)], allocate);
+    const access = createGraphAccess(graphAccess, [...new Set(graphUris)], allocate, engine);
     const strategies = [wrapWithGraphUnion];
     if (policy !== 'union-only') {
       strategies.unshift((input, graphs) => wrapWithProjectedGraphSubselect(input, graphs, inner => ({ pattern: access.fallback(inner) })));

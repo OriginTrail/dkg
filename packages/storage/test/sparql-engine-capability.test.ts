@@ -40,8 +40,9 @@ describe('sparqlEngineOf', () => {
     }
   });
 
-  it('names no engine for Blazegraph or an arbitrary SPARQL URL', () => {
-    expect(sparqlEngineOf(new BlazegraphStore(endpoint))).toBeNull();
+  it('names Blazegraph through decorators and leaves arbitrary SPARQL URLs unknown', () => {
+    expect(sparqlEngineOf(new BlazegraphStore(endpoint))).toBe('blazegraph');
+    expect(sparqlEngineOf(new ChangelogStore(new GraphSetIndexStore(new BlazegraphStore(endpoint))))).toBe('blazegraph');
     expect(sparqlEngineOf(new SparqlHttpStore({ queryEndpoint: endpoint }))).toBeNull();
     expect(sparqlEngineOf(new ChangelogStore(new SparqlHttpStore({ queryEndpoint: endpoint })))).toBeNull();
   });
