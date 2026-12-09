@@ -4,18 +4,16 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ## [Unreleased]
 
+### Changed
+
+- `GET /api/diagnostics/rpc-usage` reports `consumerVocabularyVersion` 5:
+  its consumer labels add the contract reads behind
+  `GET /api/marketplace/seller/earnings` (an epoch's operator fee, and the
+  split a claim made of the node's reward) and the `EpochStorageV8` Hub
+  lookup (#4077). A tool that pins those labels should accept version 5.
+
 ### Fixed
 
-- A git-based update whose build fails now logs the last 30 lines of stdout
-  and stderr, so an error reported by pnpm identifies the failed package.
-  Output excerpts are bounded and terminal control sequences are stripped.
-- `dkg hermes setup --gateway-url` with a loopback `http://host:port` address
-  other than Hermes' default now also writes `API_SERVER_HOST` and
-  `API_SERVER_PORT` to the Hermes profile `.env`, so Hermes listens where the
-  node calls it. Before, the node called the given port while Hermes stayed
-  on 8642, and Node UI chat could not reach Hermes. Setup never changes a
-  host or port the `.env` already sets. When one differs from the URL, setup
-  adds neither and prints a warning instead.
 - A catch-up job for a public context graph now asks the connected peers
   for the graph's declaration once more after its sync when its first
   request found none, for instance because the peer that holds it was
@@ -50,6 +48,346 @@ All notable changes to the DKG V10 node are documented here. The format is based
   host that runs a node and restart the node. The README, the quickstart and
   [Updates and rollback](docs/use-dkg/updates-and-rollback.md#nodejs-security-releases)
   name the new releases.
+
+## [10.1.4] - 2026-12-09
+
+10.1.4 lets private context graphs keep growing and makes syncing and
+restarts smoother. Shares no longer fail once an author's share inventory
+in a graph passes 8 MiB: a registered private graph moves the inventory to
+signed pages that hold up to 1,000,000 assets per author, and a new route
+shows how full each inventory is. Once a node has written such an
+inventory, `dkg rollback` to an earlier release refuses. A public snapshot
+sync fetches from more peers with fewer RPC calls, a node can write to a
+new public context graph even when some peers don't answer, and after a
+restart saved context graphs come back sooner and shared-memory reads ask
+their caller to retry instead of answering empty. On testnet, the
+marketplace sells saved queries and Graph Computer operations per call,
+agents can find, buy and call its services, and its node UI section is
+redesigned.
+
+### Added
+
+- Apps can now see how full each author's signed share inventory in a
+  context graph is, before a share fails with `SWM_INVENTORY_TOO_LARGE`.
+  `GET /api/knowledge-assets/swm/share-inventory?contextGraphId=<id>`
+  lists each inventory's rows against its row limit, whether it is `flat`
+  or `paged`, its current signed head and how far a move to pages has
+  got, and `limits` gives the node's limits. The node answers from the
+  signed heads alone. `authorAddress` and `subGraphName` narrow the list.
+  An agent token reads only its own inventories; the node operator reads
+  every author's. The SDK method is
+  `ApiClient.knowledgeAssetShareInventory()`. See
+  [How full is a share inventory?](docs/build/async-jobs.md#how-full-is-a-share-inventory).
+- Apps can retry the node's retryable authority answers the way the `dkg`
+  CLI does: `@origintrail-official/dkg-core/daemon-request-deadlines`
+  exports the policy, with `isRetryableDaemonAuthorityAnswer`,
+  `daemonAuthorityRetryDelayMs` and the codes it retries,
+  `DAEMON_RETRYABLE_AUTHORITY_CODES`.
+- On testnet, the marketplace can do more:
+  - Besides models, a seller can sell a saved query from a context
+    graph's query catalog, or an approved Graph Computer operation, at one
+    price per call. It lists them in `marketplace.seller.calls`. The buyer
+    sends only parameter values or inputs, so no SPARQL crosses the wire.
+    A saved query runs on the Verifiable Memory of a public graph, or of a
+    private graph that the node's own identity curates. An operation runs
+    as one of the node's own identities (`invokeAs`), and is sold only
+    while it and every operation it calls are approved to run that way
+    and read only through saved queries on Verifiable Memory. On the
+    buyer's side, `GET /api/marketplace/v1/calls` lists the call services
+    and `POST /api/marketplace/v1/calls/run` calls one, paid from a query
+    budget. `dkg marketplace seller` lists them beside the models, and
+    `dkg marketplace seller price` sets their next price.
+  - Agents can find, buy and call marketplace services with four tools,
+    `dkg_marketplace_services`, `dkg_marketplace_buy`,
+    `dkg_marketplace_call` and `dkg_marketplace_budget`, in the MCP
+    server, the OpenClaw adapter and the Hermes plugin. The node holds
+    their requests to `marketplace.agents`, read at start: buying stays
+    off until the operator turns `buying` on, within `maxSpendPerEpoch`.
+    A purchase is quoted first and bought only with the quote's id, for
+    the next epoch unless the user asked for the running one. Calls are
+    charged to the access key that `callKey` names, so no agent holds a
+    key, and agent purchases never change the standing plan. The routes
+    are under `/api/marketplace/agent`, and `dkg marketplace agents` shows
+    what agents may do. Where the marketplace is off, as on mainnet, the
+    tools say so.
+  - New reads under `/api/marketplace`, each with a `dkg marketplace`
+    command: `GET /seller/readiness` (the node's role, stake, sharding
+    table membership, admission to the Marketplace Context Graph, wallet
+    funds and what an offer costs), `GET /seller/offerings` (each
+    service's listing, backend, limits, prices and this epoch's demand)
+    and `GET /wallets` (every wallet with its roles and funds) answer even
+    while buying and selling are off. With selling on,
+    `GET /seller/landing` gives this epoch's receipts by state and the
+    batches, reverted ones included. `GET /statements` gives a statement
+    for each epoch the node funded. The landing, wallet and statement
+    reads need the node-admin token.
+  - An access key can be made for one of the node's local agents
+    (`agentId` on `POST /api/marketplace/keys`, `--agent` on
+    `dkg marketplace keys make`), and its budget can renew with the plan
+    (`renewsWithPlan`, `--renews-with-plan`), so that it holds for each
+    epoch instead of the key's whole life.
+    `PUT /api/marketplace/keys/{keyId}` and
+    `dkg marketplace keys renew <keyId> on|off` turn the renewal on or
+    off.
+
+### Changed
+
+- 10.1.4 moves the share inventory database,
+  `rfc64-sync/inventory-v1.sqlite3`, to schema v7, which adds the tables
+  for paged inventories. Before it migrates, the node keeps a copy of the
+  database as it was. That needs free space for the copy, twice the
+  write-ahead log and 64 MiB more; with less, the node stops at start-up
+  and says how much it needs. `dkg rollback` takes the database back to
+  the schema of the release it returns to. It refuses, and changes
+  nothing, while the node holds an inventory that only 10.1.4 reads: a
+  paged one, or a flat one above 8 MiB. An inventory still moving to
+  pages doesn't stop a rollback: the earlier release keeps using the flat
+  inventory, and the unfinished pages are dropped. See
+  [Private share inventories](docs/use-dkg/run-node.md#private-share-inventories)
+  and [Updates and rollback](docs/use-dkg/updates-and-rollback.md).
+- A public snapshot sync job fetches from up to four peers at once
+  instead of two, within the node's sync admission limits. Each lane
+  takes the next ten-asset batch when it is ready, so faster peers do
+  more of the work, and each peer still serves one stream at a time.
+  While the job runs, the node finishes the background recovery passes
+  already running for that graph and holds later ones until the job ends;
+  other graphs carry on. See
+  [Public Context Graph snapshot recovery](docs/sync/public-core-snapshot-recovery.md).
+- Concurrent checks of the same block in a context graph's authority
+  index share one RPC read instead of each sending their own, and no
+  answer is kept for later checks. When a shared read fails, every check
+  waiting on it moves straight on to the next RPC endpoint.
+- The `dkg` CLI retries a request that the node answers with a retryable
+  `503` because it could not read a context graph's authority in time:
+  reads and subscribes on `CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE` or
+  `CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE`, and a synchronous publish only on
+  the latter, which its own check answers before anything is sent. It
+  tries up to four more times, after 1, 2, 4 and 8 s or the longer
+  `Retry-After` (at most 15 s), within the request's original deadline.
+  See [Troubleshooting](docs/use-dkg/troubleshooting.md).
+- The background scan for updates to published Knowledge Assets runs
+  every 60 s instead of every 12 s, which saves RPC calls. It still runs
+  at start, and publish confirmations and live discovery keep their
+  faster pace. An update that only this scan picks up can now wait up to
+  a minute.
+- The experimental native public checkpoint bootstrap verifies assets
+  while it downloads them, within the same 32-asset, 16 MiB staging
+  allowance and verification worker pool, and the serving Core prepares
+  the next export while it sends the current one. Every asset passes the
+  same checks, and a Core still serves checkpoints only with
+  `DKG_PUBLIC_SNAPSHOT_BULK=1`.
+- The sweep that clears shared-memory inventory rows of finalized assets
+  checks up to eight assets at a time instead of one, within the store's
+  limits, so it finishes sooner on long histories. Removals still run one
+  at a time, in order, and each asset is checked again just before its
+  removal.
+- The chain-event index tracks history coverage for each event family on
+  its own. When a release adds a family or changes one family's filter,
+  only that family is backfilled, and the others keep using their indexed
+  history instead of falling back to live scans. Updating keeps the
+  coverage a node already has; a node rolled back to an earlier release
+  may backfill every family again.
+- The node UI reads more plainly. A notice about memory that is only
+  partly loaded says so in everyday words, with a Load more button, and
+  other messages drop terms such as "per-layer" and "graph data". Faint
+  text in the agent profile and the Memory stack now has at least 4.5:1
+  contrast in both themes, Retry buttons look the same everywhere, and
+  one-off buttons use the shared button styles.
+- In the node UI sidebar, a context graph list that fails to load shows
+  one line with Retry under My context graphs, below any graphs still
+  listed, and New and Join stay available. Dashboard cards keep to one
+  short line, with an info button that opens the longer explanation, and
+  a partial agent count reads `N+`. The context graph page, the Create
+  and Join dialogs and the Publisher Conviction settings are tidier.
+- On testnet, in the marketplace:
+  - The node UI's marketplace section, which a browser shows once the
+    node UI has been opened there with `?marketplace`, is rebuilt around
+    the epoch pool, with an overview and four pages: Browse, Plans,
+    Access and Operate. Every change names its epoch, nothing pays for
+    the running epoch unless the user picks it, and destructive actions
+    say what they will do. Anything the pages can't do on this release
+    says it needs a newer node: among other things, saving the standing
+    plan, calling a call service from the Playground, and making a key
+    for an agent or with a renewing budget. The pages no longer use
+    `PUT /plan`; `dkg marketplace plan set` still saves a plan, and the
+    node's API does the rest.
+  - The buyer keeps its access keys, nonce counters and calls in one
+    ledger, `marketplace/buyer-ledger.jsonl`, in place of three journals.
+    At its first start, 10.1.4 reads the old journals once and leaves them
+    as they are. An accepted call's receipt and its charge to the access
+    key are saved as one record, and making an epoch final charges its
+    calls once, even if the node stops part-way.
+  - `dkg rollback` to a release before 10.1.4 writes the buyer ledger
+    back to the three journals: each key with what it has spent and
+    whether it is revoked, the last nonce of each counter, and the calls
+    whose epoch is not final yet. A key whose budget renews with the plan
+    becomes a lifetime key there, with everything it spent counted. The
+    rollback keeps the ledger as
+    `marketplace/buyer-ledger.before-rollback.jsonl`, and the next update
+    reads the journals again. If an earlier release wrote the journals
+    after 10.1.4 read them, the rollback refuses, names the files and
+    changes nothing, and `dkg rollback --stores-for` refuses while the
+    node is running. Nodes without marketplace data roll back as before.
+    See [Updates and rollback](docs/use-dkg/updates-and-rollback.md).
+- For code that embeds the packages: `ChainAdapter` in
+  `@origintrail-official/dkg-chain` exposes the marketplace through one
+  accessor, `marketplaceChain()`, whose `MarketplaceChainAdapter`
+  requires every method it lists, `getRequiredPublishTokenAmount` among
+  them. In `@origintrail-official/dkg-marketplace`, `CompletionCall`
+  names its tool options `tool_choice` and `parallel_tool_calls`, as on
+  the wire, `AccessKeys` takes the buyer's directory or a `BuyerLedger`
+  and an optional source of randomness, and `GatewayDeps` no longer has
+  `dir`.
+
+### Fixed
+
+- Shares no longer fail once an author's signed share inventory in a
+  context graph passes 8 MiB. Above 8 MiB the node signs a local head
+  over the rows, up to 100,000 rows and 64 MiB; peers still receive the
+  existing bounded formats. In a registered private context graph, where
+  shared assets stay in the inventory, the node instead moves the
+  inventory once to signed pages. From then on a share reads and writes
+  only the pages on its own path, so its cost grows only slowly with the
+  inventory. The share that moves it takes longer, a few seconds at
+  8 MiB, and a paged inventory holds up to 1,000,000 assets per author. A
+  share past these limits fails with `SWM_INVENTORY_TOO_LARGE`: the
+  synchronous share answers `500` with it, or `503` with
+  `retryable: true` while the job's outcome is not known yet, and the
+  share job keeps it as its `diagnosticCode`.
+  `DKG_RFC64_PAGED_INVENTORY_FROM_BYTES` lowers the size at which a
+  private inventory moves to pages, for tests (default and maximum
+  8 MiB). See
+  [Private share inventories](docs/use-dkg/run-node.md#private-share-inventories).
+- Share reconciliation now proves an original share when the node keeps
+  more than 1,000 share jobs. Before,
+  `GET /api/knowledge-assets/swm/share-jobs/reconcile` answered `unproven`
+  with `reason: incomplete_inventory` as soon as the queue held 1,001
+  jobs, so apps that reconcile before publishing could not go on. Larger
+  histories are now checked in batches against one snapshot, and
+  `inventory.limit` gives the batch size. A job that changes during the
+  read still gives a cautious `unproven`, which the app can retry.
+  Reconciliation never allows a second share.
+- A catch-up job for a registered public context graph whose Verifiable
+  Memory comes from the graph's catalog now ends `done` once it has
+  proven the graph's shared memory. Before, it ended `unreachable` even
+  with nothing missing, and each retry walked every peer again. The job's
+  `result` in `GET /api/sync/catchup-status` names
+  `planesNotAttempted: { durable: 'catalog-owned' }`, and
+  `dkg context-graph catchup-status` adds a `VM Plane` line saying the
+  graph's catalog syncs it. `durablePlane` stays `required`, and the
+  Verifiable Memory is not reported as verified.
+- A node can write to a new, still-empty public context graph once the
+  peers that answer report it empty, even when another peer fails its
+  shared-memory sync before sending anything. A peer that sent data and
+  then failed still keeps the graph from counting as synced.
+- After a restart, an authorized local agent's shared-memory query or
+  statistics request on a graph created on this node answers the
+  retryable `503 CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE` with
+  `Retry-After: 3` while the node is still loading the graph's catalog
+  authority, instead of an empty result. The same request returns the
+  data once it has loaded, and the `dkg` CLI retries it by itself.
+  Working Memory and Verifiable Memory queries are unchanged, and so are
+  the answers to other callers.
+- After a restart, a node asks again within seconds for a saved context
+  graph whose name it could not look up on chain at start, and activates
+  the graph as soon as the lookup answers. Before, such a graph stayed
+  inactive until background recovery reached it, which could take
+  minutes; meanwhile the node had no gossip subscription for it, so
+  writes that members sent by gossip reached the node only at its next
+  sync of the graph. The log now says when such a graph is activated,
+  also after background recovery.
+- The node no longer mixes up a context graph whose name is all digits,
+  such as `42`, with the on-chain context graph of that number: such a
+  graph always gets the access and publish policy of the on-chain graph
+  it is registered as. When a Core has no cached policy for it, a
+  StorageACK check reads the policy from the chain once and caches it.
+- When a context graph's catalog changes while a peer is copying it, the
+  node tells the peer the copy is incomplete, and the peer tries again
+  over the same connection. Before, the node reset the stream and the
+  peer dialed again, which fails for peers that are reachable only
+  through a relay.
+- On all three Oxigraph stores (embedded, worker and server), a scoped
+  query whose `GRAPH` block has no triple pattern of its own, such as one
+  holding a `VALUES` with a nested `OPTIONAL`, returns the same rows as a
+  store holding only the graphs in scope, with the graph variable left
+  unbound as Oxigraph leaves it.
+- A delete or scoped update that checks whether its graphs still exist
+  no longer repeats that check, or falls back to rebuilding the whole
+  graph catalog, when a different graph is written at the same time. A
+  write to the same graphs, or one whose graphs are unknown, still makes
+  it check again. This mostly helps shares that run while the publisher
+  cleans up published data.
+- A node no longer runs another Verifiable Memory reconcile pass for a
+  context graph it unsubscribed from while the pass was waiting for RPC
+  capacity or read authority, and an authority answer that arrives after
+  the unsubscribe no longer turns the graph's gossip back on. Subscribing
+  again works as before.
+- Once a node starts shutting down, it stops checking gossip authority,
+  and a check already in progress can no longer turn a graph's gossip on
+  during shutdown. Restarting works as before.
+- A cancelled request that was waiting on another request's lookup of a
+  contract address stops waiting right away. The lookup still finishes
+  for the requests that need it, and its result stays cached. A request
+  cancelled before it starts makes no lookup.
+- When a graph owner's node shares several assets into its public graph
+  at once, it sends each connected Core one owner tie offer per interval
+  instead of one per share.
+- When a peer and an encryption key are looked up for the same wallet at
+  the same time, both lookups are now completed; before, one could
+  overwrite the other. A missing key no longer stops a later lookup of
+  the peer.
+- A daemon that fails during startup writes `[startup] Failed: <reason>`
+  to `daemon.log` before it closes the log, so a node started in the
+  background keeps the cause.
+- A git-based update whose build fails now logs the last 30 lines of
+  stdout and stderr, so an error reported by pnpm identifies the failed
+  package. Output excerpts are bounded and terminal control sequences are
+  stripped.
+- `dkg hermes setup --gateway-url` with a loopback `http://host:port`
+  address other than Hermes' default now also writes `API_SERVER_HOST`
+  and `API_SERVER_PORT` to the Hermes profile `.env`, so Hermes listens
+  where the node calls it. Before, the node called the given port while
+  Hermes stayed on 8642, and the node UI chat could not reach Hermes.
+  Setup never changes a host or port the `.env` already sets. When one
+  differs from the URL, setup adds neither and prints a warning instead.
+- When a publish job's failure reason is too long for its record, the
+  node logs the longer text, with the job's id, once the failure is
+  recorded. Before, it logged that text before the write, so the same
+  failure could be logged twice, and a failure that was never recorded
+  still left a line.
+- The query scope metrics count only the graphs a scoped query is routed
+  to. Before, the slice size in `dkg.query.scope_slice_graphs`, and the
+  store time and limit counts that depend on it, included every graph the
+  caller may read, absent ones too, and queries over a merged view
+  recorded none. Query answers are unchanged.
+- In the node UI, the close button of the Create and Join dialogs sits
+  in the dialog's header row, the first-context-graph tip appears only
+  once the list has loaded and is empty, a failure message shows whenever
+  Retry does, including when the first load fails, and missing data no
+  longer shows as "—" in the Publisher Conviction identity line and
+  badges.
+- On testnet, in the marketplace:
+  - A seller's check of its backend's tools names the function in its
+    second call, as intended. A backend that takes tool calls only with
+    the function named now passes it, and its service keeps offering
+    tool calls.
+  - The node UI no longer says that a seller's model weights are
+    verified, which the node can't check: the label reads "Published
+    weights", without a check mark, and its tip says the node can't
+    check the seller's word.
+
+### Tests and tooling
+
+- The devnet comprehensive suite adds a private share inventory growth
+  check, and its member-sharing check follows a share's job when the node
+  answers that it could not confirm the share in time, instead of counting
+  the write as missing.
+- The devnet RS soak follows each share answer's recovery fields: it waits
+  for an admitted share's job, and shares again only after a retryable
+  answer that names no job.
+- Package certification installs the semantic-runtime tools before it
+  packs, and Windows CI installs again when a prebuilt binary download
+  fails.
 
 ## [10.1.3] - 2026-11-27
 

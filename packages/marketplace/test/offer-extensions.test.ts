@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: Apache-2.0
+/**
+ * What the seller paid to keep its offers stored (offer-extensions.ts): each
+ * extension the offer job pays for is kept with the TRAC it paid, and the
+ * earnings show this epoch's, each kept in the epoch it was paid in, which
+ * the chain tells, though the job's run began in the one before; a record
+ * that cannot be kept is logged and the
+ * job runs on; an epoch's are read back by epoch, leaving out a line without
+ * a whole TRAC amount. Against MockChainAdapter, with the offers' assets in
+ * memory in place of Verifiable Memory.
+ */
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ethers } from 'ethers';
+import { MockChainAdapter, marketplaceChainOf, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
+import {
+  OFFER_EXTENSIONS_FILE,
+  Seller,
+  TERM_EPOCHS,
+  earningsView,
+  keepOfferExtension,
+  offerExtensionsIn,
+  serviceIdOf,
+  type OfferAssets,
+} from '../src/index.js';
+
+const SELLER = new ethers.Wallet(`0x${'22'.repeat(32)}`);
+const MODEL = 'urn:test:model:extensions';
+const A = serviceIdOf(MODEL);
+
+let dir: string;
+let mock: MockChainAdapter;
+let chain: MarketplaceChainAdapter;
+let logs: string[];
+let published: Array<{ name: string; kaId: bigint }>;
+
+/** Offers' assets in memory: one asset per name, registered on the mock chain as stored for the term from its epoch. */
+function memoryAssets(): OfferAssets {
+  const ids = new Map<string, bigint>();
+  return {
+    contextGraphId: 'test-marketplace',
+    async publish(name) {
+      let kaId = ids.get(name);
+      if (kaId === undefined) {
+        ids.set(name, kaId = BigInt(ids.size + 1));
+        const { epoch } = await chain.getEpochTimes();
+        mock.__registerKC({
+          kaId, contextGraphId: 1n, merkleRootHex: ethers.ZeroHash, chunks: [], byteSize: 1_024n,
+          startEpoch: BigInt(epoch), endEpoch: BigInt(epoch + TERM_EPOCHS), tokenAmount: 1n,
+        });
+      }
+      published.push({ name, kaId });
+      return { kaId };
+    },
+    async recover() {},
+  };
+}
+
+function seller(): Seller {
+  return new Seller({
+    chain, dir, signer: SELLER.address, peerId: 'seller-peer', stopServingSeconds: 180, tickSeconds: 300, offers: memoryAssets(), log: (m) => logs.push(m),
+    services: [{
+      model: MODEL, serviceId: A, pricePerUnit: 10n, capacity: 4, provenance: 'upstream-claimed',
+      connector: { kind: 'openai', complete: async () => ({ content: 'synthetic answer', promptTokens: 1, completionTokens: 1 }) },
+    }],
+  });
+}
+
+/** A tick, then a run of the offer job once the tick's own run is done. */
+async function settle(s: Seller): Promise<void> {
+  await s.tick();
+  await s.offers!.run();
+}
+
+/** Move on to the epoch in which the offer's asset has two epochs left, and settle there. */
+async function untilExtended(s: Seller): Promise<void> {
+  for (let i = 0; i < TERM_EPOCHS - 2; i++) mock.__advanceEpoch();
+  await settle(s);
+}
+
+beforeEach(async () => {
+  dir = await mkdtemp(join(tmpdir(), 'marketplace-offer-extensions-'));
+  mock = new MockChainAdapter('mock:31337', SELLER.address);
+  mock.setMockACKSigner(SELLER);
+  await mock.ensureProfile();
+  chain = marketplaceChainOf(mock)!;
+  logs = [];
+  published = [];
+  // The mock's clock is this host's, frozen here, so a second turning mid-test moves no time the tests compare.
+  const frozen = (await chain.getEpochTimes()).now;
+  const real = chain.getEpochTimes.bind(chain);
+  vi.spyOn(chain, 'getEpochTimes').mockImplementation(async () => {
+    const t = await real();
+    return { ...t, now: Math.max(frozen, t.startsAt) };
+  });
+});
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await rm(dir, { recursive: true, force: true });
+});
+
+describe("the offers' extensions", () => {
+  it('keeps each extension the offer job pays for, with the TRAC it paid, and the earnings show those of this epoch', async () => {
+    const s = seller();
+    await s.load();
+    await settle(s);
+    const extensions = vi.spyOn(chain, 'extendKnowledgeAssetLifetime');
+    await untilExtended(s);
+    expect(extensions).toHaveBeenCalledTimes(1);
+    const paid = await extensions.mock.results[0]!.value as { hash: string; tokenAmount: bigint; endEpoch: number };
+    expect(paid.tokenAmount).toBeGreaterThan(0n);
+    const { epoch } = await chain.getEpochTimes();
+    const kept = (await readFile(join(dir, OFFER_EXTENSIONS_FILE), 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
+    expect(kept).toEqual([{ epoch, serviceId: A, kaId: String(published[0]!.kaId), tokenAmount: String(paid.tokenAmount), endEpoch: paid.endEpoch, txHash: paid.hash }]);
+    expect(await s.offers!.extensionsIn(epoch)).toEqual({ extended: 1, trac: paid.tokenAmount });
+    expect(await s.offers!.extensionsIn(epoch - 1)).toEqual({ extended: 0, trac: 0n });
+    expect((await earningsView(s)).costs.offers).toEqual({ extended: 1, trac: String(paid.tokenAmount), tracTrac: ethers.formatEther(paid.tokenAmount) });
+  });
+
+  it('keeps an extension in the epoch it was paid in, though the run that paid for it began in the one before', async () => {
+    const s = seller();
+    await s.load();
+    await settle(s);
+    for (let i = 0; i < TERM_EPOCHS - 2; i++) mock.__advanceEpoch();
+    const { epoch: began } = await chain.getEpochTimes();
+    // The run reads its epoch, then the epoch turns before its extension is mined.
+    const extend = chain.extendKnowledgeAssetLifetime.bind(chain);
+    const extensions = vi.spyOn(chain, 'extendKnowledgeAssetLifetime').mockImplementation(async (...args) => {
+      mock.__advanceEpoch();
+      return extend(...args);
+    });
+    await settle(s);
+    expect(extensions).toHaveBeenCalledTimes(1);
+    const kept = (await readFile(join(dir, OFFER_EXTENSIONS_FILE), 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
+    expect(kept).toMatchObject([{ epoch: began + 1, serviceId: A }]);
+    expect(await s.offers!.extensionsIn(began + 1)).toMatchObject({ extended: 1 });
+    expect(await s.offers!.extensionsIn(began)).toEqual({ extended: 0, trac: 0n });
+  });
+
+  it('logs an extension it cannot keep, and the job runs on', async () => {
+    const s = seller();
+    await s.load();
+    await settle(s);
+    // A directory where the file goes: the append fails.
+    await mkdir(join(dir, OFFER_EXTENSIONS_FILE));
+    await untilExtended(s);
+    expect(logs).toContainEqual(expect.stringMatching(new RegExp(`what extending ${A}'s offer paid was not kept`)));
+    // The offer still names the asset's new last epoch.
+    expect(published).toHaveLength(2);
+    expect(logs).toContainEqual(expect.stringMatching(/is stored through epoch/));
+  });
+
+  it("reads an epoch's back, leaving out a line without a whole TRAC amount", async () => {
+    const extension = { serviceId: A, kaId: '1', endEpoch: 20, txHash: ethers.id('tx') };
+    await keepOfferExtension(dir, { ...extension, epoch: 5, tokenAmount: '300' });
+    await keepOfferExtension(dir, { ...extension, epoch: 5, tokenAmount: '400' });
+    await keepOfferExtension(dir, { ...extension, epoch: 6, tokenAmount: '500' });
+    await writeFile(join(dir, OFFER_EXTENSIONS_FILE), `${JSON.stringify({ ...extension, epoch: 5, tokenAmount: '1e18' })}\nnull\n7\n`, { flag: 'a' });
+    expect(await offerExtensionsIn(dir, 5)).toEqual({ extended: 2, trac: 700n });
+    expect(await offerExtensionsIn(dir, 6)).toEqual({ extended: 1, trac: 500n });
+    expect(await offerExtensionsIn(dir, 7)).toEqual({ extended: 0, trac: 0n });
+    expect(await offerExtensionsIn(join(dir, 'nothing-kept'), 5)).toEqual({ extended: 0, trac: 0n });
+  });
+});

@@ -5,9 +5,7 @@
 // First: the harness mocks `node:worker_threads`, so the catch-up runner loaded
 // below runs its real worker in this thread.
 import './helpers/catchup-runner-worker-test-harness.js';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createServer, type Server } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { describe, expect, it, vi } from 'vitest';
 import type { CatchupJobResult, CatchupRunner } from '../src/catchup-runner.js';
 import {
   CG,
@@ -23,109 +21,26 @@ import {
   waitUntil,
   type Authority,
 } from './_helpers/readiness-member-edge.js';
-import { requestAuthentication } from './_helpers/request-authentication.js';
+import { readinessRepeatHarness } from './_helpers/readiness-repeat-harness.js';
+import { startReadinessRoutes } from './_helpers/readiness-subscribe-routes.js';
 import { recordSharedMemoryPhaseFailure } from '@origintrail-official/dkg-agent/dist/sync/shared-memory-diagnostics.js';
 
 await import('../src/catchup-runner-worker-impl.js');
 const { createCatchupRunner } = await import('../src/catchup-runner.js');
-const { handleContextGraphRoutes } = await import('../src/daemon/routes/context-graph.js');
 const { daemonState } = await import('../src/daemon/state.js');
 const {
   CONTEXT_GRAPH_READINESS_REPEAT_DELAYS_MS,
-  readinessRepeatTimers,
   cancelContextGraphReadinessRepeats,
 } = await import('../src/daemon/context-graph-readiness-repeat.js');
 const { startContextGraphCatchupJob } = await import('../src/daemon/context-graph-catchup-job.js');
 const { awaitContextGraphWriteReadiness } = await import('../src/daemon/context-graph-write-readiness.js');
 
-interface ArmedTimer {
-  readonly callback: () => void;
-  readonly delayMs: number;
-  cleared: boolean;
-  fired: boolean;
-}
-
 describe('a public graph that its subscribe job left unproven is caught up again', () => {
-  const previousRunner = daemonState.catchupRunner;
-  const originalTimers = { set: readinessRepeatTimers.set, clear: readinessRepeatTimers.clear };
-  const timers: ArmedTimer[] = [];
-  const servers: Server[] = [];
-  const runners: CatchupRunner[] = [];
-
-  beforeEach(() => {
-    readinessRepeatTimers.set = (callback: () => void, delayMs: number) => {
-      const timer: ArmedTimer = { callback, delayMs, cleared: false, fired: false };
-      timers.push(timer);
-      return timer;
-    };
-    readinessRepeatTimers.clear = (handle: unknown) => {
-      (handle as ArmedTimer).cleared = true;
-    };
-  });
-
-  afterEach(async () => {
-    cancelContextGraphReadinessRepeats();
-    readinessRepeatTimers.set = originalTimers.set;
-    readinessRepeatTimers.clear = originalTimers.clear;
-    timers.length = 0;
-    daemonState.catchupRunner = previousRunner;
-    daemonState.catchupAcceptingJobs = true;
-    vi.restoreAllMocks();
-    for (const runner of runners.splice(0)) await runner.close();
-    for (const server of servers.splice(0)) {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    }
-  });
-
-  /** Timers armed and not yet fired or cleared. */
-  const armed = () => timers.filter((timer) => !timer.cleared && !timer.fired);
-
-  function fire(timer: ArmedTimer | undefined): void {
-    if (!timer) throw new Error('no repeat armed');
-    timer.fired = true;
-    timer.callback();
-  }
+  const { timers, servers, runners, armed, fire } = readinessRepeatHarness();
 
   async function startRoutes(member: ReturnType<typeof memberEdge>) {
-    const catchupTracker = { jobs: new Map<string, any>(), latestByContextGraph: new Map<string, string>() };
-    const server = createServer(async (req, res) => {
-      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
-      await handleContextGraphRoutes({
-        req,
-        res,
-        agent: member.agent,
-        dashDb: member.store,
-        catchupTracker,
-        url,
-        path: url.pathname,
-        authentication: requestAuthentication({ kind: 'nodeOperator' }),
-      } as any);
-      if (!res.writableEnded) {
-        res.statusCode = 404;
-        res.end();
-      }
-    });
-    servers.push(server);
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-    const { port } = server.address() as AddressInfo;
-    return {
-      catchupTracker,
-      async subscribe(body: Record<string, unknown> = {}): Promise<string> {
-        const response = await fetch(`http://127.0.0.1:${port}/api/context-graph/subscribe`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ contextGraphId: CG, includeSharedMemory: true, ...body }),
-        });
-        expect(response.status).toBe(200);
-        return ((await response.json()) as { catchup: { jobId: string } }).catchup.jobId;
-      },
-      job: (jobId: string) => catchupTracker.jobs.get(jobId),
-      finished: (jobId: string) => waitUntil(
-        () => (catchupTracker.jobs.get(jobId)?.finishedAt ? catchupTracker.jobs.get(jobId) : undefined),
-        `job ${jobId}`,
-      ),
-      latestJobId: () => catchupTracker.latestByContextGraph.get(CG),
-    };
+    const api = await startReadinessRoutes(member, servers);
+    return { ...api, subscribe: api.beginSubscribe };
   }
 
   function stubRunner(rounds: Array<() => CatchupJobResult>) {

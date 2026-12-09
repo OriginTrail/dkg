@@ -299,7 +299,7 @@ function createSyncResponderLimiter() {
       activePeerPlanes.size < SYNC_RESPONDER_GLOBAL_CONCURRENCY
       && !activePeerPlanes.has(peerPlaneKey(entry.payload.peerId, entry.payload.plane))
     ),
-    onStart: (entry) => {
+    claim: (entry) => {
       const { peerId, plane } = entry.payload;
       const planeKey = peerPlaneKey(peerId, plane);
       activePeerPlanes.add(planeKey);

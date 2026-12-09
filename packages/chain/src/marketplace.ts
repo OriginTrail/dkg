@@ -137,6 +137,8 @@ export interface SubscriptionTopUp extends TxResult {
 export interface KnowledgeAssetExtension extends TxResult {
   tokenAmount: bigint;
   endEpoch: number;
+  /** The epoch it was paid in: that of the block it was mined in. Absent when the chain could not tell once it was. */
+  epoch?: number;
 }
 
 /** `ServiceSubscriptions.currentWindowAllowance`. */
@@ -243,6 +245,8 @@ export type ReceiptBatchOutcome = { landed: ReceiptBatch } | { reverted: true } 
 /** A batch that landed: its `ReceiptBatchAccepted` event and its groups. */
 export interface ReceiptBatch extends TxResult {
   gasUsed: bigint;
+  /** The price each unit of its gas was paid at (the receipt's effective gas price), where the receipt says. */
+  gasPrice?: bigint;
   seller: bigint;
   /** `receiptsDigest` of all its receipt digests, in order. */
   batchDigest: string;
@@ -278,6 +282,23 @@ export interface EpochTotals {
 export interface NodeEpoch {
   servedValue: bigint;
   weightedValue: bigint;
+}
+
+/** A node's operator fee for an epoch: a claim takes `reward × fee / max` of the node's reward, floored (`StakingV10`). */
+export interface OperatorFee {
+  /** The fee in force at the epoch's last second (`ProfileStorage.getOperatorFeePercentageByTimestampReverse`). */
+  fee: bigint;
+  /** `ParametersStorage.maxOperatorFee`. */
+  max: bigint;
+  /**
+   * Once the first claim for the node and epoch took the fee (`ConvictionStakingStorage.isOperatorFeeClaimedForEpoch`),
+   * the split it made, which the chain keeps from then on whatever the largest fee becomes: `nodeReward`, the node's
+   * whole reward it split, publishing's share included, and `net`, what it left of it for the delegators
+   * (`getNetNodeEpochRewards`). `withoutQueryInference`, true when that claim was made while the query/inference
+   * settlement was out of the Hub, so it split publishing's share alone and paid none of the node's query/inference
+   * gross, for good; told from `net` (`claimedSplit`). Absent until then.
+   */
+  claimed?: { nodeReward: bigint; net: bigint; withoutQueryInference?: boolean };
 }
 
 /** The current epoch's times at the latest block, from `Chronos`. */
@@ -387,6 +408,12 @@ export interface MarketplaceChain {
   stakeFactor(identityId: bigint): Promise<bigint>;
   epochPool(epoch: number): Promise<bigint>;
   queryInferenceGross(epoch: number, identityId: bigint): Promise<bigint>;
+  /**
+   * A node's operator fee for `epoch`: the fee in force at the epoch's last second, and the
+   * `ParametersStorage.maxOperatorFee` a claim divides it by, as it takes the fee from the node's reward (`StakingV10`);
+   * once a claim took it, the split that claim made.
+   */
+  getOperatorFee(identityId: bigint, epoch: number): Promise<OperatorFee>;
   // QueryInferenceStorage.
   batchState(): Promise<BatchState>;
   nonceWord(subscriptionId: string, identityId: bigint, word: bigint): Promise<bigint>;

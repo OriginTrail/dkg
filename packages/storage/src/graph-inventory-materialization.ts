@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { assertMeasuredGraphCatalogWithinResponseLimit, measureGraphCatalogBytes } from './graph-catalog-response-limit.js';
 import {
-  assertGraphCatalogWithinInternalLimit,
   assertMeasuredGraphCatalogWithinInternalLimit,
   readCompleteGraphCatalog,
 } from './graph-catalog-internal-limit.js';
@@ -29,23 +28,21 @@ export function boundGraphInventory<T extends readonly string[]>(inventory: Meas
  * options: a complete list by the internal ceiling, and anything returned by the caller's limit.
  */
 export async function readGraphInventory(store: TripleStore, options?: QueryOptions): Promise<MeasuredGraphInventory> {
-  const complete = store.readGraphInventory
-    ? await store.readGraphInventory(undefined, options)
-    // Without a visibility boundary the complete list is read as node work.
-    : measureGraphInventory(await readCompleteGraphCatalog(options, internal => store.listGraphs(internal)));
-  assertMeasuredGraphCatalogWithinInternalLimit(complete.materializedBytes);
-  return boundGraphInventory(complete, options);
+  return boundGraphInventory(await readCompleteGraphInventory(store, options), options);
 }
 /** One complete inventory read as node work: the internal ceiling is its only byte limit. */
 export async function readCompleteGraphInventory(store: TripleStore, options?: QueryOptions): Promise<MeasuredGraphInventory> {
-  return readCompleteGraphCatalog(options, internal => readGraphInventory(store, internal));
+  const complete = await readCompleteGraphCatalog(options, async internal => store.readGraphInventory
+    ? store.readGraphInventory(undefined, internal)
+    : measureGraphInventory(await store.listGraphs(internal)));
+  assertMeasuredGraphCatalogWithinInternalLimit(complete.materializedBytes);
+  return complete;
 }
 export async function readGraphInventoryByPrefix(store: TripleStore, prefix: string, options?: QueryOptions): Promise<MeasuredGraphInventory> {
   if (store.readGraphInventory) return boundGraphInventory(await store.readGraphInventory(prefix, options), options);
   if (store.listGraphsByPrefix) return boundGraphInventory(measureGraphInventory(await store.listGraphsByPrefix(prefix, options)), options);
   // No prefix listing: the complete list is node work under the ceiling; the caller pays for, and is
   // bounded by, its slice.
-  const graphs = await readCompleteGraphCatalog(options, internal => store.listGraphs(internal));
-  assertGraphCatalogWithinInternalLimit(graphs);
-  return boundGraphInventory(measureGraphInventory(graphs.filter(graph => graph.startsWith(prefix))), options);
+  const complete = await readCompleteGraphInventory(store, options);
+  return boundGraphInventory(filterGraphInventory(complete, graph => graph.startsWith(prefix)), options);
 }

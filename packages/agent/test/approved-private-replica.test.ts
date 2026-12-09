@@ -73,17 +73,23 @@ const afterApprovedPrivateProof = vi.hoisted(() => ({
 }));
 vi.mock('../src/approved-private-replica.js', async (importOriginal) => {
   const original = await importOriginal<typeof import('../src/approved-private-replica.js')>();
+  const afterProof = async (result: import('../src/approved-private-replica.js').ApprovedPrivateReplicaAuthorityResolution | null) => {
+    const run = afterApprovedPrivateProof.run;
+    if (run !== null && result?.kind === 'unregistered-private-replica') {
+      afterApprovedPrivateProof.run = null;
+      await run();
+    }
+  };
   return {
     ...original,
-    resolveApprovedPrivateReplicaAuthority: async (
-      ...args: Parameters<typeof original.resolveApprovedPrivateReplicaAuthority>
-    ) => {
+    resolveApprovedPrivateReplicaAuthority: async (...args: Parameters<typeof original.resolveApprovedPrivateReplicaAuthority>) => {
       const result = await original.resolveApprovedPrivateReplicaAuthority(...args);
-      const run = afterApprovedPrivateProof.run;
-      if (run !== null && result?.kind === 'unregistered-private-replica') {
-        afterApprovedPrivateProof.run = null;
-        await run();
-      }
+      await afterProof(result);
+      return result;
+    },
+    proveApprovedPrivateReplicaAuthority: async (...args: Parameters<typeof original.proveApprovedPrivateReplicaAuthority>) => {
+      const result = await original.proveApprovedPrivateReplicaAuthority(...args);
+      await afterProof(result.kind === 'proved' ? result.resolution : null);
       return result;
     },
   };
