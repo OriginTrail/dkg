@@ -1,3 +1,4 @@
+import { executePublishWithWriteAhead, executeKnowledgeAssetVmPublishWithWriteAhead } from './async-lift-write-ahead.js';
 import { prepareLiftJobFailure, type LiftJobFailureDecision } from './lift-job-failure-decision.js';
 import { atLiftValidationStage } from './lift-validation-error.js';
 import { createAsyncLiftClaimControl } from './async-lift-claim-gate.js';
@@ -114,7 +115,6 @@ import type { LiftJobPage, LiftJobPageRequest } from './lift-job-page.js';
 import { isSafeJobId } from './job-id.js';
 import { persistLiftJobRecord } from './job-record-atomic-write.js';
 import {
-  isDefinitivePreAcceptanceSendFailure,
   decidePublishExceptionFailure,
   mapPublishResultToLiftJobSuccess,
   type AsyncLiftPublishFailureInput,
@@ -173,40 +173,6 @@ import {
   type LiftJobTransitionPatch,
   type LiftJobTransitionPatchFor,
 } from './lift-job-state-model.js';
-
-/**
- * #1864 — outcome of the KA VM-publish pre-send write-ahead boundary
- * (`recordDurableBroadcastBeforeSend`), tracked by the broadcast recorder's closure and
- * read by the `processKnowledgeAssetVmPublish` catch to decide recovery vs terminal —
- * replacing the prior inference from a mutable `executorReturned` flag + a post-hoc
- * `getStatus` re-read. A transient control-flow value, deliberately kept out of the
- * persisted `LiftJobState` model.
- * - `'not-reached'`          the write-ahead hook never fired (no tx was signed or sent).
- * - `'recorded-durable'`     `'broadcast'` was fsync-durably recorded; the tx is being/was sent.
- * - `'rolled-back-pre-send'` the write-ahead was attempted but the fsync/transition failed
- *                            and was rolled back to `'validated'`; the tx was never sent.
- */
-type PreSendOutcome = 'not-reached' | 'recorded-durable' | 'rolled-back-pre-send';
-
-/** The pre-send write-ahead recorder: the hook handed to the executor, and what it witnessed. */
-interface PreSendBroadcastRecorder {
-  readonly onBeforeBroadcast: (record: PreBroadcastRecord) => Promise<void>;
-  readonly outcome: PreSendOutcome;
-}
-
-/**
- * GH#2940 — what the recorder PROVED about a failed attempt, handed to the failure writer.
- *
- * `neverDispatched` is the positional proof, not an inference from record fields: the hook is
- * awaited strictly before the send and fails closed, so a write-ahead that never durably recorded
- * a hash (`not-reached`, `rolled-back-pre-send`) means no PUBLISH transaction was signed-and-sent
- * (a TRAC approval or a context-graph registration may have preceded the hook; neither is a
- * publish). A durably recorded one may be on the wire, so it proves nothing. The proof holds for
- * an executor that awaits the hook before sending — see `PublishOptions.onBeforeBroadcast`.
- */
-export function executionFailureEvidence(recorder: PreSendBroadcastRecorder): ExecutionFailureEvidence {
-  return { neverDispatched: recorder.outcome !== 'recorded-durable' };
-}
 
 /** Every verdict status the chain-proof contract defines: an exhaustive record, so a new member must be added here too. */
 const CHAIN_PROOF_VERDICT_STATUSES: Readonly<Record<AsyncLiftChainProofResolution['status'], true>> = {
@@ -1094,19 +1060,19 @@ export class TripleStoreAsyncLiftPublisher
 
     const publicByteSize = this.computePublicByteSize(prepared.publishOptions.quads);
     // Await the durable write-ahead before sending the signed publication.
-    const broadcastRecorder = this.createPreSendBroadcastRecorder(session, { publicByteSize });
-    const publishAttempt = await this.runBusinessOperation(() => this.publishExecutor!({
-      walletId,
-      publishOptions: {
-        ...prepared.publishOptions,
-        onBeforeBroadcast: broadcastRecorder.onBeforeBroadcast,
-      },
-    }));
+    const publishAttempt = await executePublishWithWriteAhead({
+      recordBeforeSend: record => this.recordBroadcastProgressBeforeSend(session, {
+        ...record, txHash: record.txHash as LiftJobHex, publicByteSize,
+      }),
+      execute: onBeforeBroadcast => this.publishExecutor!({
+        walletId, publishOptions: { ...prepared.publishOptions, onBeforeBroadcast },
+      }),
+    });
     if (publishAttempt.kind === 'failed') {
       return await session.recordExecutionFailure(
         'broadcast',
         publishAttempt.error,
-        executionFailureEvidence(broadcastRecorder),
+        publishAttempt.evidence,
       );
     }
     return await this.recordWorkerPublishResult(session, publishAttempt.value, { publicByteSize });
@@ -1171,123 +1137,106 @@ export class TripleStoreAsyncLiftPublisher
     const prepared = preparationAttempt.value;
 
     const publicByteSize = this.computePublicByteSize(prepared.publishOptions.quads);
-    const broadcastRecorder = this.createPreSendBroadcastRecorder(session, {
-      merkleRoot: request.sealMerkleRoot,
-      publicByteSize,
-    });
     const finalPreflight = await this.runBusinessOperation(() => atLiftValidationStage('final_preflight', () => handler.preflight?.(preflightInput)));
     if (finalPreflight.kind === 'failed') {
-      return await this.failKnowledgeAssetVmPublishExecution(session, finalPreflight.error, broadcastRecorder);
+      return await this.failKnowledgeAssetVmPublishExecution(session, finalPreflight.error, { neverDispatched: true });
     }
     if (finalPreflight.value?.action === 'noop') {
       return await this.finalizeKnowledgeAssetVmPublishNoop(session, snapshot, snapshotMetadata);
     }
 
-    const executionAttempt = await this.runBusinessOperation(async () => {
-      let signalBroadcastAccepted!: (record: PreBroadcastRecord) => void;
-      const broadcastAccepted = new Promise<PreBroadcastRecord>((resolve) => {
-        signalBroadcastAccepted = resolve;
-      });
-      const inheritedBroadcastAccepted = prepared.publishOptions.onBroadcastAccepted;
-      const inheritedPublishConfirmed = prepared.publishOptions.onPublishConfirmed;
-      // Detachment eligibility is knowable BEFORE execution (wallet + queued operation kind),
-      // and the internal receipt hint only means anything to detached-receipt reconciliation:
-      // gating the recording here keeps non-detachable publishes from accreting dead hint
-      // entries that could evict a still-useful proof (r1 3877430478).
-      const canDetachReceiptReconciliation = this.detachReceiptReconciliation
-        && this.chainProofResolver !== undefined
-        && this.knowledgeAssetVmPublishRecoveryResolver !== undefined
-        && (this.chainProofCapableForWallet?.(
+    const executionAttempt = await executeKnowledgeAssetVmPublishWithWriteAhead({
+      recordBeforeSend: record => this.recordBroadcastProgressBeforeSend(session, {
+        ...record, txHash: record.txHash as LiftJobHex, merkleRoot: request.sealMerkleRoot, publicByteSize,
+      }),
+      execute: async onBeforeBroadcast => {
+        let signalBroadcastAccepted!: (record: PreBroadcastRecord) => void;
+        const broadcastAccepted = new Promise<PreBroadcastRecord>((resolve) => {
+          signalBroadcastAccepted = resolve;
+        });
+        const inheritedBroadcastAccepted = prepared.publishOptions.onBroadcastAccepted;
+        const inheritedPublishConfirmed = prepared.publishOptions.onPublishConfirmed;
+        // Detachment eligibility is knowable BEFORE execution (wallet + queued operation kind),
+        // and the internal receipt hint only means anything to detached-receipt reconciliation:
+        // gating the recording here keeps non-detachable publishes from accreting dead hint
+        // entries that could evict a still-useful proof (r1 3877430478).
+        const canDetachReceiptReconciliation = this.detachReceiptReconciliation
+          && this.chainProofResolver !== undefined
+          && this.knowledgeAssetVmPublishRecoveryResolver !== undefined
+          && (this.chainProofCapableForWallet?.(
+            walletId,
+            queuedLiftOperationKind(claimed),
+          ) ?? true);
+        // r9 (3877850638) — early release additionally requires a lifecycle finalizer: without
+        // finalizeRecovered the settle path answers 'unsupported' and expects the wallet lock it
+        // would otherwise synchronize, so a hint-driven release would strand an internally
+        // inconsistent held job. Detachment itself is NOT gated on this (existing behavior).
+        const canReleaseOnReceiptHint = canDetachReceiptReconciliation
+          && handler.finalizeRecovered !== undefined;
+        const executionInput = {
           walletId,
-          queuedLiftOperationKind(claimed),
-        ) ?? true);
-      // r9 (3877850638) — early release additionally requires a lifecycle finalizer: without
-      // finalizeRecovered the settle path answers 'unsupported' and expects the wallet lock it
-      // would otherwise synchronize, so a hint-driven release would strand an internally
-      // inconsistent held job. Detachment itself is NOT gated on this (existing behavior).
-      const canReleaseOnReceiptHint = canDetachReceiptReconciliation
-        && handler.finalizeRecovered !== undefined;
-      const executionInput = {
-        walletId,
-        request,
-        snapshot,
-        snapshotMetadata,
-        validation: validated.validation,
-        resolved: validated.resolved,
-        publishOptions: {
-          ...prepared.publishOptions,
-          operationCtx: prepared.publishOptions.operationCtx ?? createOperationContext('publishFromSWM', claimed.jobId),
-          onBeforeBroadcast: broadcastRecorder.onBeforeBroadcast,
-          // The endpoint has accepted the exact signed transaction recorded
-          // above. Persist that fact before receipt polling is detached. The
-          // wallet lock deliberately remains owned by this tx-bearing job:
-          // only chain proof may release it for another nonce.
-          onBroadcastAccepted: async (record: PreBroadcastRecord) => {
-            await this.recordRpcAccepted(session, record);
-            try {
-              await inheritedBroadcastAccepted?.(record);
-            } finally {
-              signalBroadcastAccepted(record);
-            }
+          request,
+          snapshot,
+          snapshotMetadata,
+          validation: validated.validation,
+          resolved: validated.resolved,
+          publishOptions: {
+            ...prepared.publishOptions,
+            operationCtx: prepared.publishOptions.operationCtx ?? createOperationContext('publishFromSWM', claimed.jobId),
+            onBeforeBroadcast,
+            // The endpoint has accepted the exact signed transaction recorded
+            // above. Persist that fact before receipt polling is detached. The
+            // wallet lock deliberately remains owned by this tx-bearing job:
+            // only chain proof may release it for another nonce.
+            onBroadcastAccepted: async (record: PreBroadcastRecord) => {
+              await this.recordRpcAccepted(session, record);
+              try {
+                await inheritedBroadcastAccepted?.(record);
+              } finally {
+                signalBroadcastAccepted(record);
+              }
+            },
+            // GH#2359 item 2 — the executor's receipt-confirmed scheduling hint: recorded and
+            // poked so a demanded pass can prove the transaction with the reconciler's OWN chain
+            // reads while the executor finishes its local post-receipt tail. Never trusted as
+            // evidence.
+            onPublishConfirmed: (confirmation: { txHash: string }) => {
+              this.chainObservations.receipt(claimed.jobId, confirmation.txHash, this.now());
+              if (canReleaseOnReceiptHint) {
+                this.recordExecutorProofHint(claimed.jobId, confirmation);
+              }
+              // Scheduling-only: an inherited listener failure — synchronous or an async
+              // rejection — must not touch the execution (r1 3877430465, r2 3877540214).
+              bestEffortNotify(inheritedPublishConfirmed, confirmation);
+            },
           },
-          // GH#2359 item 2 — the executor's receipt-confirmed scheduling hint: recorded and
-          // poked so a demanded pass can prove the transaction with the reconciler's OWN chain
-          // reads while the executor finishes its local post-receipt tail. Never trusted as
-          // evidence.
-          onPublishConfirmed: (confirmation: { txHash: string }) => {
-            this.chainObservations.receipt(claimed.jobId, confirmation.txHash, this.now());
-            if (canReleaseOnReceiptHint) {
-              this.recordExecutorProofHint(claimed.jobId, confirmation);
-            }
-            // Scheduling-only: an inherited listener failure — synchronous or an async
-            // rejection — must not touch the execution (r1 3877430465, r2 3877540214).
-            bestEffortNotify(inheritedPublishConfirmed, confirmation);
-          },
-        },
-      };
-      const execution = handler.execute({ ...executionInput, onPostConfirmationStep: this.chainObservations.tailObserver(claimed.jobId) });
-      const outcome = await Promise.race([
-        execution.then((result) => ({ kind: 'settled' as const, result })),
-        broadcastAccepted.then(() => ({ kind: 'accepted' as const })),
-      ]);
-      if (outcome.kind === 'accepted' && canDetachReceiptReconciliation) {
-        // The executor keeps ownership through its local tail. A certified successful result
-        // can finish this exact claim; every other outcome remains owned by chain recovery.
-        // Tracking includes terminal persistence so recovery cannot run a competing repair.
-        this.trackDetachedExecution(claim, execution, { publicByteSize });
-        return { kind: 'detached' as const, job: await this.getRequiredJob(claimed.jobId) };
-      }
-      const publishResult = outcome.kind === 'settled' ? outcome.result : await execution;
-      // Inline completion: the normal result path owns this record from here, so a recorded
-      // receipt hint has no consumer left (the early lane requires a DETACHED execution).
-      this.executorProofHints.delete(claimed.jobId);
-      return { kind: 'published' as const, publishResult };
+        };
+        const execution = handler.execute({ ...executionInput, onPostConfirmationStep: this.chainObservations.tailObserver(claimed.jobId) });
+        const outcome = await Promise.race([
+          execution.then((result) => ({ kind: 'settled' as const, result })),
+          broadcastAccepted.then(() => ({ kind: 'accepted' as const })),
+        ]);
+        if (outcome.kind === 'accepted' && canDetachReceiptReconciliation) {
+          // The executor keeps ownership through its local tail. A certified successful result
+          // can finish this exact claim; every other outcome remains owned by chain recovery.
+          // Tracking includes terminal persistence so recovery cannot run a competing repair.
+          this.trackDetachedExecution(claim, execution, { publicByteSize });
+          return { kind: 'detached' as const, job: await this.getRequiredJob(claimed.jobId) };
+        }
+        const publishResult = outcome.kind === 'settled' ? outcome.result : await execution;
+        // Inline completion: the normal result path owns this record from here, so a recorded
+        // receipt hint has no consumer left (the early lane requires a DETACHED execution).
+        this.executorProofHints.delete(claimed.jobId);
+        return { kind: 'published' as const, publishResult };
+      },
     });
-    if (executionAttempt.kind === 'failed') {
-      const error = executionAttempt.error;
-      // #1864 — switch on the typed pre-send boundary outcome (no `executorReturned` flag,
-      // no `getStatus` re-read). The tx send happens strictly AFTER the write-ahead durably
-      // records 'broadcast' (fsync inside recordDurableBroadcastBeforeSend, whose failure
-      // rolls the transition back), so a 'recorded-durable' outcome means the tx may be on
-      // the wire.
-      if (broadcastRecorder.outcome === 'recorded-durable' && !isDefinitivePreAcceptanceSendFailure(error)) {
-        // Ambiguous post-write-ahead failure — leave the job in 'broadcast' so recovery's
-        // interrupted-broadcast path reconciles it on chain, never resend. Receipt timeout is
-        // UNKNOWN, not failed. The tx-bearing job retains the wallet until
-        // chain proof finalizes, proves a revert, or proves create absence. The reconciliation
-        // demand poke for this job fires at the processNext ownership boundary, not here —
-        // this frame still holds the coordinator's active-processing marker.
-        return await this.getRequiredJob(claimed.jobId);
-      }
-      // #1867 — either the tx never left ('not-reached' / 'rolled-back-pre-send'), or a
-      // DEFINITIVE pre-acceptance reject (e.g. insufficient funds at eth_sendRawTransaction)
-      // on a durably-recorded broadcast: record an immediate terminal failure rather than a
-      // ~15-min recovery chase. Its code comes from the publish mapper (insufficient_funds for
-      // the whitelisted rejects), and GH#2270 PR-3 is why that matters more than it used to: a
-      // failed KA VM job IS chain-recovery-chased now, but only while it is held, and
-      // `insufficient_funds` is proven-ineffective — so a whitelisted reject lands terminal and
-      // stays out of the dispatcher's queue instead of costing a chain read every tick.
-      return await this.failKnowledgeAssetVmPublishExecution(session, error, broadcastRecorder);
+    if (executionAttempt.kind === 'ambiguousBroadcast') {
+      // Keep the transaction-bearing job and wallet for chain recovery. The demand
+      // poke belongs to processNext(), after its active-processing marker is released.
+      return await this.getRequiredJob(claimed.jobId);
+    }
+    if (executionAttempt.kind === 'terminalFailure') {
+      return await this.failKnowledgeAssetVmPublishExecution(session, executionAttempt.error, executionAttempt.evidence);
     }
     if (executionAttempt.value.kind === 'detached') {
       return executionAttempt.value.job;
@@ -1320,7 +1269,7 @@ export class TripleStoreAsyncLiftPublisher
   private async failKnowledgeAssetVmPublishExecution(
     session: ActiveLiftJobClaimSession,
     error: unknown,
-    broadcastRecorder: PreSendBroadcastRecorder,
+    evidence: ExecutionFailureEvidence,
   ): Promise<LiftJob> {
     const failedFromState: LiftJobState = isKnowledgeAssetPublishPreconditionFailure(error)
       ? 'validated'
@@ -1328,7 +1277,7 @@ export class TripleStoreAsyncLiftPublisher
     return await session.recordExecutionFailure(
       failedFromState,
       error,
-      executionFailureEvidence(broadcastRecorder),
+      evidence,
     );
   }
 
@@ -3123,72 +3072,6 @@ export class TripleStoreAsyncLiftPublisher
     return await this.commitFailure(current, scope, failure);
   }
 
-  /**
-   * The pre-send write-ahead hook, shared by BOTH publish paths.
-   *
-   * GH#2270 — raw lift used to send its tx with no `onPhase` of its own, so a crash in the
-   * send window left the job at 'validated' with no txHash: recover() reset it to 'accepted'
-   * and it re-broadcast under a fresh hash — a double publish with nothing on disk to
-   * contradict it. It now takes the same boundary KA VM publish has taken since #1864, from
-   * this one implementation rather than a second copy.
-   *
-   * `merkleRoot` is optional because only KA VM publish knows one before the send (the seal
-   * root); raw lift's real root arrives with the publish result and `recordPublishResult`
-   * merges it in. `LiftJobBroadcastMetadata.merkleRoot` is optional for exactly this reason —
-   * the txHash is the evidence that matters here.
-   */
-  private createPreSendBroadcastRecorder(session: WorkerLiftJobClaimSession, params: {
-    merkleRoot?: LiftJobHex;
-    publicByteSize?: number;
-  }): PreSendBroadcastRecorder {
-    // #1864 — the pre-send write-ahead outcome is tracked in this closure
-    // rather than threaded as a mutable out-parameter through the publish path. The
-    // processKnowledgeAssetVmPublish catch reads `.outcome` to decide recovery vs terminal. It
-    // stays 'not-reached' unless the write-ahead hook actually fires.
-    //
-    // GH#2270 PR-3 r2 — the TRIGGER is now the adapter's typed `onBeforeBroadcast`, not a parsed
-    // phase string. The durability guarantee is unchanged and so is everything below it; what went
-    // away is a contract that lived in a naming convention and in the ORDER two breadcrumbs were
-    // emitted. The nonce arrives as a field on the signal, so there is nothing left to correlate.
-    let outcome: PreSendOutcome = 'not-reached';
-    // GH#2940 — the write-ahead runs at most once and its settled promise is RETAINED. A re-invocation
-    // (a caller that reuses the hook across dispatches) awaits that same attempt: a recorded one
-    // returns, an in-flight one is waited for (never returning before the record is durable), and a
-    // REJECTED one re-rejects. That is fail-closed: a send can never follow a failed write-ahead
-    // under the 'rolled-back-pre-send' outcome, the one outcome the failure writer reads as "no
-    // publish transaction left this node".
-    let writeAhead: Promise<void> | undefined;
-    const onBeforeBroadcast = (record: PreBroadcastRecord): Promise<void> => {
-      writeAhead ??= this.recordBroadcastProgressBeforeSend(session, {
-        txHash: record.txHash as LiftJobHex,
-        nonce: record.nonce,
-        // r3 — the branch that signed, persisted with the hash it signed (see
-        // LiftJobBroadcastMetadata.operationKind): it is not recoverable from the request later.
-        operationKind: record.operationKind,
-        merkleRoot: params.merkleRoot,
-        publicByteSize: params.publicByteSize,
-      }).then(
-        () => {
-          // The transition is fsync-durable (or was already durable): the tx is about to send.
-          outcome = 'recorded-durable';
-        },
-        (error: unknown) => {
-          // recordDurableBroadcastBeforeSend rolled the transition back before re-throwing (or the
-          // write-ahead never durably mutated state): the tx was never sent.
-          outcome = 'rolled-back-pre-send';
-          throw error;
-        },
-      );
-      return writeAhead;
-    };
-    return {
-      onBeforeBroadcast,
-      get outcome() {
-        return outcome;
-      },
-    };
-  }
-
   private async recordBroadcastProgressBeforeSend(session: WorkerLiftJobClaimSession, params: {
     txHash: LiftJobHex;
     nonce?: number;
@@ -3232,9 +3115,8 @@ export class TripleStoreAsyncLiftPublisher
    * restoring it takes no fsync and cannot re-fail here. The caller then fails
    * the job from its pre-broadcast state, off the chain-recovery track.
    *
-   * #1864 — success vs the rollback re-throw is what the broadcast recorder maps to its
-   * `PreSendOutcome` ('recorded-durable' vs 'rolled-back-pre-send'); this method itself
-   * stays a pure durability boundary and does not carry that state.
+   * The execution owner translates success or rollback into its no-send proof;
+   * this method stays a pure durability boundary and does not carry that state.
    */
   private async recordDurableBroadcastBeforeSend(
     current: LiftJob,
