@@ -78,6 +78,16 @@ export class BuyerStore {
     return (await readJson<Record<string, number>>(join(this.dir, 'fundings.json')))?.[subscriptionId.toLowerCase()] ?? null;
   }
 
+  /**
+   * The subscriptions the buyer went to fund, by id: each it stored a session key for, which it does before the
+   * funding is sent, and each it recorded a funding of. So a funding whose block was not recorded is among them; one
+   * that was refused or never sent may be too, and the chain says which were funded. No key is opened.
+   */
+  async fundingCandidates(): Promise<string[]> {
+    const recorded = (await readJson<Record<string, number>>(join(this.dir, 'fundings.json'))) ?? {};
+    return [...new Set([...Object.keys(await this.readKeys()), ...Object.keys(recorded)].map((id) => id.toLowerCase()))];
+  }
+
   async recordFunding(subscriptionId: string, blockNumber: number): Promise<void> {
     const fundings = (await readJson<Record<string, number>>(join(this.dir, 'fundings.json'))) ?? {};
     fundings[subscriptionId.toLowerCase()] = blockNumber;

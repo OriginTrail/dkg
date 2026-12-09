@@ -63,7 +63,7 @@ export function landingView(report: LandingReport) {
  */
 export async function offeringView(seller: Seller, serviceId: string) {
   const { price, nextPrice } = await seller.pricesOf(serviceId);
-  const listing = seller.offers ? seller.offers.listingOf(serviceId, (await seller.chain.getEpochTimes()).epoch) : null;
+  const listing = seller.listingOf(serviceId, (await seller.chain.getEpochTimes()).epoch);
   return { serviceId: serviceId.toLowerCase(), connector: seller.backendOf(serviceId), ...amount('price', price), ...amount('nextPrice', nextPrice), listing };
 }
 
@@ -76,7 +76,7 @@ export async function sellerStatusView(seller: Seller) {
     gateView(chain, identityId),
     proved ? chain.getNodeEpochScore(times.epoch, identityId) : 0n,
     Promise.all(seller.wallets.map(async (address) => ({ address, ...amount('eth', (await chain.getWalletBalances(address)).eth, 'Ether') }))),
-    Promise.all([...seller.services.keys()].map((serviceId) => offeringView(seller, serviceId))),
+    Promise.all([...seller.services.keys(), ...seller.calls.listed()].map((serviceId) => offeringView(seller, serviceId))),
     proved ? chain.getNodeEpoch(identityId, times.epoch) : { servedValue: 0n, weightedValue: 0n },
     chain.epochPool(times.epoch),
   ]);
@@ -120,7 +120,7 @@ export async function landNowView(seller: Seller) {
 
 /** Set a service's price for the next epoch, in wei per unit: the offering as it stands then. */
 export async function setNextPriceView(seller: Seller, serviceId: string, price: bigint) {
-  if (!seller.services.has(serviceId.toLowerCase())) throw new MarketplaceRefusal('ServiceNotFound', [serviceId]);
+  if (!seller.sells(serviceId)) throw new MarketplaceRefusal('ServiceNotFound', [serviceId]);
   await seller.setNextPrice(serviceId, price);
   return offeringView(seller, serviceId);
 }

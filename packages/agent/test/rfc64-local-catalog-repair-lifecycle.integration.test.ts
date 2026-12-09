@@ -507,7 +507,7 @@ describe('RFC-64 local SWM catalog projection lifecycle', () => {
     expect(record).toHaveBeenCalledOnce();
 
     const remove = vi.spyOn(agent, 'removeRfc64SwmAuthorInventoryConfirmedRowV1')
-      .mockResolvedValue({ status: 'absent', attempts: 1, snapshot: null });
+      .mockResolvedValue({ status: 'absent', attempts: 1, headObjectDigest: null });
     const canonicalSeal = await authorSealV1(35n);
     await agent.observeRfc64ConfirmedVmV1({
       contextGraphId: CONTEXT_GRAPH_ID,

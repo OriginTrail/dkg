@@ -83,8 +83,7 @@ This node provides a three-layer **verifiable memory system** for AI agents:
 
 **What you can do:** create knowledge assertions, import files (PDF, DOCX, Markdown),
 share knowledge with peers, publish to the blockchain, endorse others' knowledge,
-propose M-of-N consensus verification, query across all memory layers, and
-discover other agents on the network.
+propose M-of-N consensus verification, query across all memory layers, and discover other agents on the network.
 
 ## 3. Quick Start
 
@@ -226,6 +225,10 @@ Drop to HTTP when the operation isn't in the table — participant self-service 
 | `dkg_send_message` | `POST /api/chat` | Send a direct message (best-effort P2P). Body: `{ to: "<peerId>", text: "...", contextGraphId? }` (`peerId`/`message` are accepted as aliases for `to`/`text`) |
 | `dkg_read_messages` | `GET /api/messages` | Read inbound messages |
 | `dkg_invoke_skill` | `POST /api/invoke-skill` | Call another agent's skill (best-effort P2P) |
+| `dkg_marketplace_services` | `GET /api/marketplace/agent/services` | Find marketplace services to buy: model, class, price per token, sellers, and what this node's plan and subscriptions hold of each |
+| `dkg_marketplace_buy` | `POST /api/marketplace/agent/purchases/preview` + `POST /api/marketplace/agent/purchases` | Buy a service for this node for one epoch, the next unless the user asked for the running one: a quote first, which pays nothing and whose notice the user must see (the money goes to that epoch's service pool and is not refunded), then, only with the user's yes, the purchase of that quote, paid once. Off until the node operator turns it on with a per-epoch cap (`marketplace.agents`); never changes the plan |
+| `dkg_marketplace_call` | `POST /api/marketplace/agent/chat` | Call a model service through the node, charged to the access key the node operator named; the agent never holds a key |
+| `dkg_marketplace_budget` | `GET /api/marketplace/agent` | What each budget of the running and the next epoch used and has left, what agents may still spend, and the calls' key |
 
 P2P tools fail gracefully when the peer is offline. **Publishing to Verifiable Memory has exactly one
 agent tool:** `dkg_knowledge_asset_publish` (`/vm/publish`) — it publishes one sealed assertion by name, takes
@@ -253,8 +256,7 @@ Knowledge flows through three layers: **WM → SWM → VM**. Always start in Wor
 ### Working Memory (WM) — Private assertions
 
 WM assertions are your agent-local drafts — private to you, readable and
-writable only by your peer ID, never gossiped. Use them to stage knowledge
-before promoting it to SWM (team) or through to VM (chain-anchored).
+writable only by your peer ID, never gossiped. Use them to stage knowledge before promoting it to SWM (team) or through to VM (chain-anchored).
 **This is where you write first.**
 
 - `POST /api/knowledge-assets` — create a named private assertion
@@ -294,6 +296,10 @@ SWM is for knowledge you've shared from WM and want peers to see. Agents put dat
 
 - `POST /api/knowledge-assets/{name}/swm/share` — the canonical way an agent puts a named assertion into SWM (after `create` → `write`); a full share seals by default and is publish-ready. **This is the agent path** — see §5 WM and the lifecycle in §3.
 - `POST /api/knowledge-assets/{name}/swm/share-async` — enqueue the same WM→SWM share for the in-daemon worker. Use this for bulk importers that should not block on the synchronous share round.
+
+A successful synchronous share (or one-shot create with `alsoShareSwm: true`) may include `catalogHandoff: { state: "pending", reason, recoveryJobId, recoveryStatusUrl }` alongside `swmShared: true`, `sealed: true`, and `publishReady: true`. The share is already committed, but its durable recovery job still owes the catalog handoff. Follow `GET recoveryStatusUrl` or `dkg ka share-job <recoveryJobId>` until it succeeds; inspect a stopped job using the share recovery operations. Do not resend the share or create another asset for the same content.
+
+Until that original job releases the asset, write, discard and reopen can return `409 KA_PROMOTE_RECOVERY_REQUIRED` with the recovery job details. Wait for recovery before editing. `publishReady: true` does not assert completed catalog delivery.
 
 > **No loose SWM writes.** Agent-facing producers must author a named knowledge
 > asset and move it through WM→SWM→VM. The legacy loose-write SWM routes were
@@ -875,6 +881,8 @@ Failure classifications you'll see in the job's `lastError.code`:
 | `transient` | yes (until `maxRetries=5` reached) | `fetch failed` / `ECONNRESET` / `timeout` | Wait — the worker will pick it up after backoff. |
 | `cap_exceeded` | no | `Promoted assertion too large for gossip` (4 MiB) or `Request body too large` (256 KB) | Split the content into smaller Knowledge Assets and enqueue each one — shares are atomic, and the queue can't subdivide on its own. |
 | `fatal` | no | Bad request, missing assertion, etc. | Inspect the error message, fix the cause, then `POST /api/knowledge-assets/swm/share-jobs/{jobId}/recover`. |
+
+A `fatal` job with `lastError.diagnosticCode: "SWM_INVENTORY_TOO_LARGE"` reached the author's signed share inventory limit in that graph. Keep the job; recover it only after assets have left the inventory (see `docs/use-dkg/knowledge-asset-lifecycle.md`). In a registered private graph, assets stay in the inventory, which holds up to 1,000,000 of them per author.
 
 ### TRAC auto-approve policy (V10 publish + update)
 

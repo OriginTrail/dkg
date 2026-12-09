@@ -39,7 +39,10 @@ export function txView(tx: TxResult): { txHash: string; blockNumber: number } {
   return { txHash: tx.hash, blockNumber: tx.blockNumber };
 }
 
-async function sourceView(chain: MarketplaceChainAdapter, source: FundingSource, discountBps?: number) {
+/** Where a funding pays from, as the views name it: the wallet, or an account with its discount. */
+export type SourceView = { kind: 'wallet' } | { kind: 'account'; accountId: string; discountBps: number };
+
+export async function sourceView(chain: MarketplaceChainAdapter, source: FundingSource, discountBps?: number): Promise<SourceView> {
   if (source.kind === 'wallet') return { kind: 'wallet' as const };
   const bps = discountBps ?? (await chain.getPublishingConvictionAccountInfo(source.accountId))?.discountBps ?? 0;
   return { kind: 'account' as const, accountId: source.accountId.toString(), discountBps: bps };

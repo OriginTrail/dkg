@@ -898,6 +898,36 @@ class DKGClient:
             "agentAddress": agent_address,
         })
 
+    # -- Marketplace: the node's routes for its agents ---------------------------
+
+    def marketplace_agent(self, method: str, route: str, data: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """A marketplace route for the node's agents, ``/api/marketplace/agent{route}``.
+
+        Returns the node's answer, or its refusal with ``success: False``, the HTTP
+        ``status`` and the node's body, whose ``error`` says what would change it. A
+        purchase waits for its transaction and a call for its seller, so a POST
+        takes the long deadline.
+        """
+        url = f"{self.base_url}/api/marketplace/agent{route}"
+        try:
+            session = self._get_session()
+            if method == "GET":
+                r = session.get(url, timeout=self.timeout)
+            else:
+                r = session.post(url, data=json.dumps(data or {}), timeout=self._timeout_for(True))
+        except Exception as e:
+            return {"success": False, "error": redact_text(str(e), self._token)}
+        try:
+            body = r.json()
+        except Exception:
+            body = {"error": redact_text(getattr(r, "text", "") or "", self._token)}
+        if r.ok:
+            return body if isinstance(body, dict) else {"result": body}
+        refusal = dict(body) if isinstance(body, dict) else {"error": str(body)}
+        refusal["success"] = False
+        refusal["status"] = r.status_code
+        return refusal
+
     # -- Hermes-specific routes (served by adapter-hermes on daemon) -----------
 
     def store_turn(

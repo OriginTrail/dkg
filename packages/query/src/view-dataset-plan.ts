@@ -10,7 +10,7 @@ import {
 } from '@origintrail-official/dkg-storage';
 import type { QueryOptions } from './query-engine.js';
 import { ScopedQueryViolationError } from './scoped-query-error.js';
-import { withDatasetClauses, boundByGraphDataset, needsCallerGraphBinding, prepareCallerGraphAssignments } from './sparql-graph-dataset.js';
+import { withDatasetClauses, graphDatasetRewriteReady, type GraphDatasetRewriteReady, boundByGraphDataset, needsCallerGraphBinding, prepareCallerGraphAssignments } from './sparql-graph-dataset.js';
 import { bindCallerGraphsBeforeRead, callerGraphBranchesFit, emptyCallerGraphOperands } from './sparql-caller-graph-read.js';
 import { constrainGraphVariablesToAllowedSet, requireGraphScopeRewrite } from './sparql-graph-scope.js';
 import type { PreparedGraphScope } from './sparql-graph-scope.js';
@@ -188,14 +188,14 @@ export function prepareMergedNamedGraphs(
  */
 export function withMergedViewDataset(
   scope: PreparedGraphScope, readGraph: string, namedGraphs: readonly string[],
-): PreparedGraphScope {
+): GraphDatasetRewriteReady {
   const placed = (current: PreparedGraphScope, graphs: readonly string[], keyword: 'FROM' | 'FROM NAMED') => {
     const source = withDatasetClauses(current, graphs, keyword);
     if (source === null) throw new ScopedQueryViolationError('This query has no place for a dataset');
     return transitionGraphScope(current, source);
   };
   const withDefault = placed(scope, [readGraph], 'FROM');
-  return namedGraphs.length ? placed(withDefault, namedGraphs, 'FROM NAMED') : withDefault;
+  return graphDatasetRewriteReady(namedGraphs.length ? placed(withDefault, namedGraphs, 'FROM NAMED') : withDefault, [readGraph, ...namedGraphs]);
 }
 
 function servingGeneration(readGraphs: ViewReadGraphs, readGraph: string): number | undefined {
