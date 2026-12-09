@@ -1,3 +1,4 @@
+import { captureObservedRpcRequest, type ObservedRpcRequest } from './helpers/observed-rpc-request.js';
 // SPDX-License-Identifier: Apache-2.0
 
 /** Shared network discovery owns physical lifetime; each caller owns its wait. */
@@ -9,13 +10,11 @@ import { readRpcTuple } from '../src/rpc-read-lifecycle.js';
 import { RpcRequestGovernor } from '../src/rpc-request-governor.js';
 import { AbortableKeyedSingleFlight } from '../src/keyed-ttl-single-flight-cache.js';
 import {
-  activeRpcRequestContext,
   createRpcRequestProvider,
   withDetachedRpcRequestContext,
   withOwnedRpcRequestContext,
   withRpcRequestContext,
   withRpcRequestTimeout,
-  type RpcRequestContext,
   type RpcRequestProviderConfig,
 } from '../src/rpc-request-transport.js';
 import {
@@ -89,7 +88,7 @@ describe('native shared discovery lifetime', () => {
 
   it('destroy cancels an in-flight discovery body before its physical stall deadline', async () => {
     let socketClosed = 0;
-    let discoveryContext: RpcRequestContext | undefined;
+    let discoveryContext: ObservedRpcRequest | undefined;
     const rpc = await harness.start((request, response) => {
       response.on('close', () => { if (!response.writableEnded) socketClosed++; });
       response.writeHead(200, { 'content-type': 'application/json' });
@@ -97,7 +96,7 @@ describe('native shared discovery lifetime', () => {
     });
     const current = provider(rpc.url, {
       discoveryStallTimeoutMs: 2_000,
-      onRequest() { discoveryContext = activeRpcRequestContext(); },
+      onRequest() { discoveryContext = captureObservedRpcRequest(); },
     });
     const pending = outcome(current.getNetwork());
     const peer = outcome(current.getNetwork());
@@ -146,7 +145,7 @@ describe('native shared discovery lifetime', () => {
     let release!: () => void;
     const released = new Promise<void>((resolve) => { release = resolve; });
     let socketClosed = 0;
-    let discoveryContext: RpcRequestContext | undefined;
+    let discoveryContext: ObservedRpcRequest | undefined;
     let foreignTimeouts = 0;
     let foreignProgress = 0;
     const rpc = await harness.start(async (request, response) => {
@@ -156,7 +155,7 @@ describe('native shared discovery lifetime', () => {
     });
     const current = provider(rpc.url, {
       discoveryStallTimeoutMs: 1_000,
-      onRequest() { discoveryContext = activeRpcRequestContext(); },
+      onRequest() { discoveryContext = captureObservedRpcRequest(); },
     });
     const caller = new AbortController();
     const reason = new Error('first in-flight discovery waiter left');
@@ -213,7 +212,7 @@ describe('native shared discovery lifetime', () => {
 
   it('a discovery stall leaves the provider lifecycle usable for a fresh real discovery', async () => {
     let firstSocketClosed = 0;
-    const contexts: RpcRequestContext[] = [];
+    const contexts: ObservedRpcRequest[] = [];
     const rpc = await harness.start((request, response) => {
       if (rpc.calls.length === 1) {
         response.on('close', () => { if (!response.writableEnded) firstSocketClosed++; });
@@ -221,7 +220,7 @@ describe('native shared discovery lifetime', () => {
       }
       sendJsonRpcResult(response, request, CHAIN_ID_HEX);
     });
-    const current = provider(rpc.url, { onRequest() { contexts.push(activeRpcRequestContext()); } });
+    const current = provider(rpc.url, { onRequest() { contexts.push(captureObservedRpcRequest()); } });
     const failed = outcome(withRpcRequestTimeout(2_000, 'recovery test watchdog', () => current.getNetwork()));
 
     await expect(failed).resolves.toMatchObject({ code: 'RPC_TIMEOUT', message: expect.stringContaining('RPC response') });
@@ -263,7 +262,7 @@ describe('native shared discovery lifetime', () => {
     let foreignTimeouts = 0;
     let foreignProgress = 0;
     let sharedSignal: AbortSignal | undefined;
-    let physicalContext: RpcRequestContext | undefined;
+    let physicalContext: ObservedRpcRequest | undefined;
     const rpc = await harness.start((request, response) => {
       if (rpc.calls.length === 1) {
         response.on('close', () => { if (!response.writableEnded) firstSocketClosed++; });
@@ -272,7 +271,7 @@ describe('native shared discovery lifetime', () => {
       sendJsonRpcResult(response, request, CHAIN_ID_HEX);
     });
     const current = provider(rpc.url, {
-      network: Network.from(31_337), onRequest() { physicalContext = activeRpcRequestContext(); },
+      network: Network.from(31_337), onRequest() { physicalContext = captureObservedRpcRequest(); },
     });
     await expect(current.getNetwork()).resolves.toMatchObject({ chainId: 31_337n });
     expect(rpc.calls).toEqual([]); // Static identity does not perform discovery; explicit validation is still physical.
@@ -313,13 +312,13 @@ describe('native shared discovery lifetime', () => {
   it.each(['owned', 'detached'] as const)('%s physical work drops a first caller response callback and deadline', async (boundary) => {
     let foreignTimeouts = 0;
     let foreignProgress = 0;
-    let physicalContext: RpcRequestContext | undefined;
+    let physicalContext: ObservedRpcRequest | undefined;
     const rpc = await harness.start(async (request, response) => {
       await pause(40);
       sendJsonRpcResult(response, request, '0x10');
     });
     const current = provider(rpc.url, {
-      network: Network.from(31_337), onRequest() { physicalContext = activeRpcRequestContext(); },
+      network: Network.from(31_337), onRequest() { physicalContext = captureObservedRpcRequest(); },
     });
     const owner = new AbortController();
     const run = () => current.send('eth_blockNumber', []);

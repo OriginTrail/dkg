@@ -2,6 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import {
   isRpcRequestGovernorQueueFullError,
   withRpcRequestContext,
+  withRpcActivityObserver,
 } from '@origintrail-official/dkg-chain';
 
 /** Bounds RPC inactivity during wallet bootstrap, never runner/job recovery. */
@@ -36,13 +37,13 @@ export class PublisherStartupAdmission {
         try {
           // Observe late failure even when physical work cannot cooperate with
           // cancellation. The factory owns adapter destruction after rejection.
-          const attempt = withRpcRequestContext(
-            { signal, onProgress },
+          const attempt = withRpcActivityObserver(onProgress, () => withRpcRequestContext(
+            { signal },
             () => Promise.resolve().then(() => {
               signal.throwIfAborted();
               return read();
             }),
-          );
+          ));
           const identity = await Promise.race([attempt, aborted]);
           signal.throwIfAborted();
           return identity;
