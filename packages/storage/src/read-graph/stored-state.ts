@@ -19,4 +19,3 @@ export async function readStoredReadGraphRow(
   const { rows, damaged } = parseReadGraphStateRows(bindings);
   return { row: rows[0], damaged: damaged.length > 0 };
 }
-
