@@ -1,7 +1,7 @@
+import { ContextGraphPersistenceCoordinator } from '../src/context-graph-persistence-coordinator.js';
 // SPDX-License-Identifier: Apache-2.0
 import { describe, expect, it, vi } from 'vitest';
 import { DKGAgent } from '../src/dkg-agent.js';
-import { ContextGraphMembershipPersistScheduler } from '../src/context-graph-membership-persist-scheduler.js';
 import type { ContextGraphMembershipRecord } from '../src/dkg-agent-types.js';
 
 function gate() {
@@ -17,7 +17,8 @@ describe('membership lifecycle reconciliation after coalescing', () => {
       const replacement = gate();
       const entered = gate();
       const order: string[] = [];
-      const scheduler = new ContextGraphMembershipPersistScheduler();
+      const persistence = new ContextGraphPersistenceCoordinator(() => false);
+      const scheduler = persistence.membership;
       const storeWrite = async () => {
         order.push('write:start');
         entered.open();
@@ -30,7 +31,7 @@ describe('membership lifecycle reconciliation after coalescing', () => {
       // only storage and the downstream reconciliation trigger are controlled.
       const agent = Object.assign(Object.create(DKGAgent.prototype) as DKGAgent, {
         config: { contextGraphMembershipStore: store },
-        contextGraphMembershipPersistence: scheduler,
+        contextGraphPersistence: persistence,
         scheduleRfc64CatalogResponsibilityReconciliationV1: reconcile,
         log: { warn: vi.fn() },
       });

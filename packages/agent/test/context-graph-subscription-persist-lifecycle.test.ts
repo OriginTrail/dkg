@@ -1,3 +1,4 @@
+import { ContextGraphPersistenceCoordinator } from '../src/context-graph-persistence-coordinator.js';
 import { createTestSubscriptionActivations } from './_helpers/subscription-activation-owner.js';
 import { AgentWorkLifetime } from '../src/agent-work-lifetime.js';
 import { describe, expect, it, vi } from 'vitest';
@@ -11,7 +12,6 @@ import { FinalizationRuntime } from '../src/finalization-runtime.js';
 import { SelectedSwmBootstrapAdmission } from '../src/sync/selected-swm-bootstrap-admission.js';
 import { Rfc64BackgroundWorkDispatcherV1 } from '../src/rfc64/background-work-dispatcher-v1.js';
 import { ContextGraphBindingState } from '../src/context-graph-binding-state.js';
-import { ContextGraphMembershipPersistScheduler } from '../src/context-graph-membership-persist-scheduler.js';
 import {
   ContextGraphSubscriptionPersistQueueClosedError,
   ContextGraphSubscriptionPersistScheduler,
@@ -69,12 +69,11 @@ function persistenceAgent(config: Record<string, unknown> = {}): any {
     config,
     contextGraphBindingState: new ContextGraphBindingState(),
     contextGraphSubscriptionDormancyById: new Map(),
-    contextGraphSubscriptionPersistence: new ContextGraphSubscriptionPersistScheduler(),
-    contextGraphMembershipPersistence: new ContextGraphMembershipPersistScheduler(),
-    contextGraphSubscriptionPersistRevisions: new Map<string, number>(),
-    contextGraphSubscriptionPersistAppliedRevisions: new Map<string, number>(),
-    contextGraphSubscriptionPersistCanceledRevisions: new Map<string, number>(),
-    contextGraphSubscriptionPersistPendingRevisions: new Map<string, Set<number>>(),
+    contextGraphPersistence: new ContextGraphPersistenceCoordinator(id => {
+      const row = agent.subscribedContextGraphs.get(id);
+      return row?.subscribed === true || row?.coreHosted === true
+        || agent.contextGraphSubscriptionRehydrationAccountedIds.has(id);
+    }),
     contextGraphSubscriptionRehydrationAccountedIds: new Set<string>(),
     subscribedContextGraphs: new Map<string, ContextGraphSub>(),
     log: { warn: vi.fn(), info: vi.fn() },
@@ -321,6 +320,30 @@ describe('persistJoinApprovalStateStrict nesting', () => {
     expect(later).toHaveBeenCalledOnce();
   });
 
+  it('holds same-graph writes behind an approval while another graph progresses', async () => {
+    const { agent, membership, membershipSaves, subscriptionSaves } = joinAgent();
+    const held = gate();
+    const entered = gate();
+    const upsert = agent.config.contextGraphMembershipStore.upsert;
+    agent.config.contextGraphMembershipStore.upsert = async (record: ContextGraphMembershipRecord) => {
+      if (record.contextGraphId === 'join-cg') { entered.open(); await held.promise; }
+      await upsert(record);
+    };
+    const join = agent.persistJoinApprovalStateStrict('join-cg', membership, sub());
+    await entered.promise;
+    const later = vi.fn(async () => {});
+    const sameGraph = agent.enqueueContextGraphSubscriptionPersistWrite('join-cg', later);
+    await agent.persistJoinApprovalStateStrict('other-cg', { ...membership, contextGraphId: 'other-cg' }, sub());
+    expect(later).not.toHaveBeenCalled();
+    expect(membershipSaves).toHaveLength(1);
+    expect(subscriptionSaves).toEqual([expect.objectContaining({ id: 'other-cg' })]);
+    held.open();
+    await Promise.all([join, sameGraph]);
+    expect(later).toHaveBeenCalledOnce();
+    expect(membershipSaves).toHaveLength(2);
+    expect(subscriptionSaves.map(row => row.id)).toEqual(['other-cg', 'join-cg']);
+  });
+
   it('queues the nested subscription write behind an earlier subscription write for that graph', async () => {
     const { agent, membership, subscriptionSaves } = joinAgent();
     const held = gate();
@@ -356,12 +379,11 @@ function shutdownAgent(overrides: Record<string, unknown> = {}): any {
     started: true,
     config: { coreChainCacheNetworks: [] },
     chainPoller: null,
-    contextGraphSubscriptionPersistence: new ContextGraphSubscriptionPersistScheduler(),
-    contextGraphMembershipPersistence: new ContextGraphMembershipPersistScheduler(),
-    contextGraphSubscriptionPersistRevisions: new Map<string, number>(),
-    contextGraphSubscriptionPersistAppliedRevisions: new Map<string, number>(),
-    contextGraphSubscriptionPersistCanceledRevisions: new Map<string, number>(),
-    contextGraphSubscriptionPersistPendingRevisions: new Map<string, Set<number>>(),
+    contextGraphPersistence: new ContextGraphPersistenceCoordinator(id => {
+      const row = agent.subscribedContextGraphs.get(id);
+      return row?.subscribed === true || row?.coreHosted === true
+        || agent.contextGraphSubscriptionRehydrationAccountedIds.has(id);
+    }),
     contextGraphSubscriptionRehydrationAccountedIds: new Set<string>(),
     subscribedContextGraphs: new Map<string, ContextGraphSub>(),
     coreHostRecordingsClosed: false,

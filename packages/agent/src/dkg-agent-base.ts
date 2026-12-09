@@ -59,8 +59,7 @@ import type { Rfc64CatalogRuntimeV1 } from './rfc64/catalog-runtime-v1.js';
 import type { Rfc64CatalogShadowObservabilityRuntimeV1 } from
   './rfc64/catalog-shadow-observability-v1.js';
 import { resolveVmReconcileStartupMaxDelayMs } from './startup-jitter.js';
-import { ContextGraphMembershipPersistScheduler } from './context-graph-membership-persist-scheduler.js';
-import { ContextGraphSubscriptionPersistScheduler } from './context-graph-subscription-persist-scheduler.js';
+import { ContextGraphPersistenceCoordinator } from './context-graph-persistence-coordinator.js';
 import { GossipSession } from './gossip-session.js';
 import { ContextGraphBindingState } from './context-graph-binding-state.js';
 import { SlotFactsIndex } from './context-graph-claim-proof.js';
@@ -1364,17 +1363,15 @@ export class DKGAgentBase {
   protected vmReconcilePublicCoreTransportPreferencePolicy!: VmRecoveryCoreTransportPreferencePolicy;
   /** Exclusive peer-id cursor used to walk oversized curator registries. */
   protected readonly vmReconcileCuratorPageCursorByCg = new Map<string, string>();
-  /** Bounded per-principal persistence lanes keep compensation ordered without heap backlog. */
-  protected readonly contextGraphMembershipPersistence = new ContextGraphMembershipPersistScheduler();
+  protected readonly contextGraphPersistence = new ContextGraphPersistenceCoordinator(id => {
+    const sub = this.subscribedContextGraphs.get(id);
+    return sub?.subscribed === true || sub?.coreHosted === true
+      || this.contextGraphSubscriptionRehydrationAccountedIds.has(id);
+  });
   static readonly CONTEXT_GRAPH_MEMBERSHIP_PERSIST_SHUTDOWN_TIMEOUT_MS = 5_000;
-  /**
-   * Per-context-graph subscription store writes. Membership and subscription
-   * lanes stay separate instances of one scheduler type: a join approval
-   * enqueues a subscription write from inside a membership write, which needs
-   * the two to make progress independently.
-   */
-  protected readonly contextGraphSubscriptionPersistence = new ContextGraphSubscriptionPersistScheduler();
   static readonly CONTEXT_GRAPH_SUBSCRIPTION_PERSIST_SHUTDOWN_TIMEOUT_MS = 5_000;
+  protected get contextGraphMembershipPersistence() { return this.contextGraphPersistence.membership; }
+  protected get contextGraphSubscriptionPersistence() { return this.contextGraphPersistence.subscription; }
   /** Late exact responses must not mutate rotation state after shutdown begins. */
   protected vmReconcileRotationClosed = false;
   /**
@@ -1523,10 +1520,10 @@ export class DKGAgentBase {
     clearPersistRevision: id => (this as unknown as DKGAgent).clearContextGraphSubscriptionPersistRevisionStateIfIdle(id),
     publish: id => this.eventBus.emit(DKGEvent.CONTEXT_GRAPH_SUBSCRIPTION_ACTIVATED, { contextGraphId: id }),
   });
-  protected readonly contextGraphSubscriptionPersistRevisions = new Map<string, number>();
-  protected readonly contextGraphSubscriptionPersistAppliedRevisions = new Map<string, number>();
-  protected readonly contextGraphSubscriptionPersistCanceledRevisions = new Map<string, number>();
-  protected readonly contextGraphSubscriptionPersistPendingRevisions = new Map<string, Set<number>>();
+  protected get contextGraphSubscriptionPersistRevisions() { return this.contextGraphPersistence.revisions; }
+  protected get contextGraphSubscriptionPersistAppliedRevisions() { return this.contextGraphPersistence.appliedRevisions; }
+  protected get contextGraphSubscriptionPersistCanceledRevisions() { return this.contextGraphPersistence.canceledRevisions; }
+  protected get contextGraphSubscriptionPersistPendingRevisions() { return this.contextGraphPersistence.pendingRevisions; }
   protected readonly listContextGraphsCache = new Map<string, {
     expiresAt: number;
     rows: Array<Record<string, unknown>>;
