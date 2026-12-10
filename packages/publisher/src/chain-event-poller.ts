@@ -1,4 +1,4 @@
-import { PendingConfirmationRecovery } from './pending-confirmation-scan.js';
+import { pendingConfirmationRecovery } from './pending-confirmation-scan.js';
 import { prepareCollectionUpdateEvent, type NormalizedCollectionUpdateEvent } from './chain-event-boundary.js';
 import {
   withRpcRequestContext,
@@ -234,6 +234,7 @@ export class ChainEventPoller {
     const ctx = createOperationContext('system');
 
     // Restore cursor from persistent storage (spec §5.1: scan from last processed block)
+    await this.publishHandler.initializePendingConfirmationRecovery();
     await this.laneRunner.restoreCurrentlyActive(ctx);
     if (!this.running || this.pollLifecycle !== lifecycle) return;
 
@@ -320,7 +321,6 @@ export class ChainEventPoller {
   }
 
   private laneSpecs(): ChainEventPollerLaneSpec[] {
-    const pendingRecovery = new PendingConfirmationRecovery();
     return [
       {
         name: 'publish',
@@ -329,7 +329,7 @@ export class ChainEventPoller {
         cursorStrategy: () => {
           const scan = this.publishHandler.pendingConfirmationScan;
           return { kind: 'pending-confirmations', legacyAggregateCursor: false,
-            lifecycle: pendingRecovery.snapshot(scan,
+            lifecycle: pendingConfirmationRecovery(scan,
               revision => this.publishHandler.completePendingConfirmationRecovery(revision)) };
         },
         cadenceMs: this.intervalMs,
@@ -407,6 +407,7 @@ export class ChainEventPoller {
   }
 
   private async poll(): Promise<void> {
+    await this.publishHandler.initializePendingConfirmationRecovery();
     await withRpcRequestContext(
       { requestClass: 'background', signal: this.pollLifecycle.signal },
       () => this.laneRunner.poll(this.pollLifecycle.signal),

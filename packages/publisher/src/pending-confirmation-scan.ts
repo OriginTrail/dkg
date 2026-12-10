@@ -43,37 +43,35 @@ function planPendingConfirmationRecovery(
   return { checkpoint, lastBlock };
 }
 
-/** Small lifecycle port consumed by the generic event runner. */
-export interface ChainEventCursorLifecycle {
-  readonly requiresLiveHead: boolean;
-  resetPastHead(head: number): number;
-  prepare(lastBlock: number): {
-    lastBlock: number;
-    complete(): void;
-    rollback(): void;
-  };
+/** Immutable cursor state: block progress and its recovery checkpoint travel together. */
+export interface ChainEventCursorState {
+  readonly lastBlock: number;
+  readonly recovery?: PendingConfirmationCheckpoint;
 }
 
-/** Owns sweep revisions across pages, including completion and lease rollback. */
-export class PendingConfirmationRecovery {
-  private checkpoint?: PendingConfirmationCheckpoint;
-  snapshot(scan: PendingConfirmationScan, onCaughtUp: (revision: number) => void): ChainEventCursorLifecycle {
-    return {
-      requiresLiveHead: true,
-      resetPastHead: () => 0,
-      prepare: lastBlock => {
-        const previous = this.checkpoint;
-        const plan = planPendingConfirmationRecovery(scan, previous, lastBlock);
-        this.checkpoint = plan.checkpoint;
-        return {
-          lastBlock: plan.lastBlock,
-          complete: () => {
-            onCaughtUp(plan.checkpoint.revision);
-            this.checkpoint = { ...plan.checkpoint, completed: true };
-          },
-          rollback: () => { this.checkpoint = previous; },
-        };
-      },
-    };
-  }
+/** Pure cursor transitions plus the scan-owned completion effect. */
+export interface ChainEventCursorLifecycle {
+  readonly requiresLiveHead: boolean;
+  resetPastHead(cursor: ChainEventCursorState, head: number): ChainEventCursorState;
+  prepare(cursor: ChainEventCursorState): ChainEventCursorState;
+  complete(cursor: ChainEventCursorState): ChainEventCursorState;
+}
+
+/** Recovery policy is stateless; the runner settles one immutable cursor value. */
+export function pendingConfirmationRecovery(
+  scan: PendingConfirmationScan, onCaughtUp: (revision: number) => void,
+): ChainEventCursorLifecycle {
+  return {
+    requiresLiveHead: true,
+    resetPastHead: cursor => ({ ...cursor, lastBlock: 0 }),
+    prepare: cursor => {
+      const plan = planPendingConfirmationRecovery(scan, cursor.recovery, cursor.lastBlock);
+      return { lastBlock: plan.lastBlock, recovery: plan.checkpoint };
+    },
+    complete: cursor => {
+      if (!cursor.recovery) return cursor;
+      onCaughtUp(cursor.recovery.revision);
+      return { ...cursor, recovery: { ...cursor.recovery, completed: true } };
+    },
+  };
 }

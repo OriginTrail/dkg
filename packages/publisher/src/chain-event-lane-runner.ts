@@ -1,4 +1,4 @@
-import type { ChainEventCursorLifecycle } from './pending-confirmation-scan.js';
+import type { ChainEventCursorLifecycle, ChainEventCursorState } from './pending-confirmation-scan.js';
 import { ChainEventScanReplayJournal } from './chain-event-scan-replay-journal.js';
 import {
   type ChainAdapter,
@@ -28,7 +28,7 @@ export type ChainEventPollerLane =
   | 'profileEvents';
 
 interface ChainEventPollerLaneState {
-  lastBlock: number;
+  cursor: ChainEventCursorState;
   headKnown: boolean;
   nextRunAtMs?: number;
   failureBackoffMs?: number;
@@ -109,7 +109,6 @@ interface ChainEventPollerLaneScanResult {
   caughtUp?: boolean;
   /** Scan-owned completion, invoked only after validating its final boundary. */
   onCaughtUp?: () => void;
-  rollback?: () => void;
   lease?: EventScanHorizonLease;
   stateBefore?: ChainEventPollerLaneState;
 }
@@ -272,14 +271,14 @@ export class ChainEventLaneRunner {
             const liveHead = await readLiveHead();
             if (liveHead !== undefined && liveHead > lease.throughBlockNumber) return { head: liveHead };
           }
-          if (lane.state.lastBlock <= lease.throughBlockNumber) {
+          if (lane.state.cursor.lastBlock <= lease.throughBlockNumber) {
             return { head: lease.throughBlockNumber, lease };
           }
           // The horizon may lag the chain, so a cursor above it is only proven
           // past the chain by the live head. Then scanLane resets it against
           // that head; otherwise the lane waits for the horizon as before.
           const liveHead = await readLiveHead();
-          if (liveHead != null && lane.state.lastBlock > liveHead) return { head: liveHead };
+          if (liveHead != null && lane.state.cursor.lastBlock > liveHead) return { head: liveHead };
           return { head: lease.throughBlockNumber, lease };
         }
       } catch {
@@ -316,7 +315,7 @@ export class ChainEventLaneRunner {
   private stateFor(lane: ChainEventPollerLane): ChainEventPollerLaneState {
     let state = this.laneState.get(lane);
     if (!state) {
-      state = { lastBlock: 0, headKnown: false };
+      state = { cursor: { lastBlock: 0 }, headKnown: false };
       this.laneState.set(lane, state);
     }
     return state;
@@ -338,7 +337,7 @@ export class ChainEventLaneRunner {
     try {
       const saved = await this.loadPersistedLaneCursor(lane);
       if (saved != null && saved > 0) {
-        lane.state.lastBlock = saved;
+        lane.state.cursor = { ...lane.state.cursor, lastBlock: saved };
         this.log.info(ctx, `Restored poller cursor from persistence: lane=${lane.spec.name} block ${saved}`);
       }
     } catch (err) {
@@ -437,7 +436,7 @@ export class ChainEventLaneRunner {
 
     let min = Number.POSITIVE_INFINITY;
     for (const lane of activeLanes) {
-      const persistable = this.persistableCursor(lane, lane.state.lastBlock);
+      const persistable = this.persistableCursor(lane, lane.state.cursor.lastBlock);
       if (persistable <= 0) return 0;
       min = Math.min(min, persistable);
     }
@@ -469,28 +468,29 @@ export class ChainEventLaneRunner {
       // cursor past the chain, where every later poll finds no work. Hold the
       // cursor and back off. (An adapter with no head read at all, like the
       // in-memory mock, keeps its bounded page scan.)
-      this.log.warn(ctx, `Poll lane ${lane.spec.name} skipped: chain head unknown, cursor held at ${state.lastBlock}`);
+      this.log.warn(ctx, `Poll lane ${lane.spec.name} skipped: chain head unknown, cursor held at ${state.cursor.lastBlock}`);
       this.applyLaneSchedule(lane, { kind: 'failure', now });
-      return { lane, blockNumber: state.lastBlock, advanced: false };
+      return { lane, blockNumber: state.cursor.lastBlock, advanced: false };
     }
 
     const strategy = lane.cursorStrategy;
-    const prepared = strategy.lifecycle?.prepare(state.lastBlock);
-    if (prepared) {
-      state.lastBlock = prepared.lastBlock;
+    const lifecycle = strategy.lifecycle;
+    if (lifecycle) {
+      state.cursor = lifecycle.prepare(state.cursor);
       state.headKnown = true;
     }
-    const onCaughtUp = prepared?.complete ?? strategy.onCaughtUp;
-    const rollback = prepared?.rollback;
+    const onCaughtUp = lifecycle
+      ? () => { state.cursor = lifecycle.complete(state.cursor); }
+      : strategy.onCaughtUp;
 
     let justSeeded = false;
     if (head != null && !state.headKnown) {
       state.headKnown = true;
-      if (state.lastBlock === 0 && lane.cursorStrategy.kind === 'live-tail') {
-        state.lastBlock = Math.max(0, head - this.liveSeedLookbackBlocks(lane.cursorStrategy));
+      if (state.cursor.lastBlock === 0 && lane.cursorStrategy.kind === 'live-tail') {
+        state.cursor = { ...state.cursor, lastBlock: Math.max(0, head - this.liveSeedLookbackBlocks(lane.cursorStrategy)) };
         justSeeded = true;
-        this.log.info(ctx, `Seeded poller cursor near chain head: lane=${lane.spec.name} head=${head} scanning from ${state.lastBlock}`);
-      } else if (state.lastBlock === 0 && lane.cursorStrategy.kind === 'full-history') {
+        this.log.info(ctx, `Seeded poller cursor near chain head: lane=${lane.spec.name} head=${head} scanning from ${state.cursor.lastBlock}`);
+      } else if (state.cursor.lastBlock === 0 && lane.cursorStrategy.kind === 'full-history') {
         lane.cursorStrategy.onBackfillFromGenesis?.(ctx);
       }
     }
@@ -502,17 +502,17 @@ export class ChainEventLaneRunner {
     const lookback = lane.spec.replayLookbackBlocks ?? 0;
     // A lagging lease cannot certify the range already passed in memory.
     // Wait for its horizon instead of persisting that old cursor under it.
-    const fromBlock = justSeeded || (head !== undefined && head < state.lastBlock)
-      ? state.lastBlock + 1
-      : Math.max(1, state.lastBlock + 1 - lookback);
+    const fromBlock = justSeeded || (head !== undefined && head < state.cursor.lastBlock)
+      ? state.cursor.lastBlock + 1
+      : Math.max(1, state.cursor.lastBlock + 1 - lookback);
     const upperBound = head != null
       ? Math.min(fromBlock + this.maxRange - 1, head)
       : fromBlock + this.maxRange - 1;
 
     if (fromBlock > upperBound) {
       this.applyLaneSchedule(lane, { kind: 'noWork', now });
-      return { lane, blockNumber: state.lastBlock, advanced: reset, onCaughtUp, rollback,
-        caughtUp: head !== undefined && state.lastBlock >= head, ...(lease ? { lease, stateBefore } : {}) };
+      return { lane, blockNumber: state.cursor.lastBlock, advanced: reset, onCaughtUp,
+        caughtUp: head !== undefined && state.cursor.lastBlock >= head, ...(lease ? { lease, stateBefore } : {}) };
     }
 
     const filter: EventFilter = {
@@ -570,9 +570,9 @@ export class ChainEventLaneRunner {
         throw new Error('event scan horizon lease expired before cursor advance');
       }
       signal?.throwIfAborted();
-      state.lastBlock = Math.max(state.lastBlock, upperBound);
+      state.cursor = { ...state.cursor, lastBlock: Math.max(state.cursor.lastBlock, upperBound) };
       if (replay !== undefined) this.replayedEvents.set(lane.spec.name, replay.finish({
-        retainFromBlock: Math.max(1, state.lastBlock + 1 - lookback),
+        retainFromBlock: Math.max(1, state.cursor.lastBlock + 1 - lookback),
       }));
       advanced = true;
       this.scanFailures.succeeded(lane.spec.name);
@@ -581,7 +581,6 @@ export class ChainEventLaneRunner {
       if (signal?.aborted) signal.throwIfAborted();
       if (leaseExpired) {
         this.restoreLaneState(state, stateBefore);
-        rollback?.();
       }
       const message = err instanceof Error ? err.message : String(err);
       // The cursor stays put; only the replay memory learns what was delivered.
@@ -613,12 +612,12 @@ export class ChainEventLaneRunner {
     }
     return {
       lane,
-      blockNumber: state.lastBlock,
+      blockNumber: state.cursor.lastBlock,
       // A reset cursor is saved even when its range then fails, so a restart
       // does not reload the one past the chain.
       advanced: advanced || reset,
       caughtUp: advanced && caughtUp,
-      onCaughtUp, rollback,
+      onCaughtUp,
       ...(advanced && lease !== undefined ? { lease, stateBefore } : {}),
     };
   }
@@ -648,14 +647,14 @@ export class ChainEventLaneRunner {
     ctx: OperationContext,
   ): boolean {
     const state = lane.state;
-    if (state.lastBlock <= head) return false;
-    const pastHead = state.lastBlock;
-    state.lastBlock = lane.cursorStrategy.kind === 'live-tail'
-      ? Math.max(0, head - this.liveSeedLookbackBlocks(lane.cursorStrategy))
-      : lane.cursorStrategy.lifecycle?.resetPastHead(head) ?? head;
+    if (state.cursor.lastBlock <= head) return false;
+    const pastHead = state.cursor.lastBlock;
+    state.cursor = lane.cursorStrategy.lifecycle?.resetPastHead(state.cursor, head)
+      ?? { ...state.cursor, lastBlock: lane.cursorStrategy.kind === 'live-tail'
+        ? Math.max(0, head - this.liveSeedLookbackBlocks(lane.cursorStrategy)) : head };
     this.log.warn(
       ctx,
-      `Poll lane ${lane.spec.name} cursor ${pastHead} is past chain head ${head}; reset to ${state.lastBlock}`,
+      `Poll lane ${lane.spec.name} cursor ${pastHead} is past chain head ${head}; reset to ${state.cursor.lastBlock}`,
     );
     return true;
   }
@@ -714,7 +713,6 @@ export class ChainEventLaneRunner {
     phase: string,
   ): ChainEventPollerLaneScanResult {
     this.restoreLaneState(result.lane.state, stateBefore);
-    result.rollback?.();
     this.replayedEvents.delete(result.lane.spec.name);
     this.applyLaneSchedule(result.lane, { kind: 'failure', now });
     this.log.warn(
@@ -723,7 +721,7 @@ export class ChainEventLaneRunner {
     );
     return {
       lane: result.lane,
-      blockNumber: result.lane.state.lastBlock,
+      blockNumber: result.lane.state.cursor.lastBlock,
       advanced: false,
     };
   }
@@ -740,7 +738,7 @@ export class ChainEventLaneRunner {
     state: ChainEventPollerLaneState,
     previous: ChainEventPollerLaneState,
   ): void {
-    state.lastBlock = previous.lastBlock;
+    state.cursor = previous.cursor;
     state.headKnown = previous.headKnown;
     state.nextRunAtMs = previous.nextRunAtMs;
     state.failureBackoffMs = previous.failureBackoffMs;

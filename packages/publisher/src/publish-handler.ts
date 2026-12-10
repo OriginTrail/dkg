@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { pendingPublishJournalEntry, PendingPublishRegistry, type PendingConfirmationRecoveryPolicy } from './pending-publish.js';
 import { resolvePublishConfirmationBound, decodePublishConfirmationBound } from './publish-confirmation-bound.js';
 import { hasValidGraphScopedContent, isGraphPublishAccessPolicy, resolveGraphPublishAccess } from './graph-publish-envelope.js';
@@ -140,6 +141,7 @@ export class PublishHandler {
   private readonly signingKey?: Uint8Array;
   private readonly nodeIdentityId?: bigint;
   private readonly pendingPublishes: PendingPublishRegistry;
+  private readonly admissionScope = `pending-publish:${randomUUID()}`;
   private readonly log = new Logger('PublishHandler');
   private readonly journal?: PublishJournal;
 
@@ -186,13 +188,19 @@ export class PublishHandler {
 
   /** New pending work invalidates any scan that ran before it was accepted. */
   get pendingConfirmationScan() {
-    if (this.pendingPublishes.consumePolicyChange()) this.persistJournal();
     return this.pendingPublishes.confirmationScan;
   }
 
   /** Supply recovery capability without mutating pending entries or writing the journal. */
   bindPendingConfirmationRecovery(liveHeadAvailable: boolean): void {
     this.pendingPublishes.bindLiveHead(liveHeadAvailable);
+  }
+
+  /** Explicitly persist deferred capability binding before any recovery scan. */
+  async initializePendingConfirmationRecovery(): Promise<void> {
+    if (!this.pendingPublishes.consumePolicyChange()) return;
+    this.persistJournal();
+    await this.journalWriteQueue;
   }
 
   /** Stop only in-memory expiry work; durable recovery flags survive restart. */
@@ -356,166 +364,174 @@ export class PublishHandler {
     const ctx = createOperationContext('publish');
     try {
       const request = decodePublishRequest(data);
-      const contextGraphId = request.contextGraphId;
-      this.log.info(ctx, `Received publish request from ${fromPeerId} for context graph ${contextGraphId}`);
-      await this.graphManager.ensureContextGraph(contextGraphId);
-
-      const nquadsStr = new TextDecoder().decode(request.nquads);
-      const quads = assertWritableQuadTerms(parseSimpleNQuads(nquadsStr), request.kas.map((ka) => ka.rootEntity));
-      assertNoReceivedProtocolMetadata(quads);
-      const graphPublish = resolveGraphScopedPublishRequest(request);
-      if (graphPublish) {
-        return this.handleGraphScopedPublish(request, graphPublish, quads, fromPeerId, ctx);
-      }
-
-      const manifest = request.kas.map((ka) => ({
-        tokenId: protoToBigInt(ka.tokenId),
-        rootEntity: ka.rootEntity,
-        privateTripleCount: ka.privateTripleCount,
-      }));
-
-      const existing = this.ownedEntities.get(contextGraphId) ?? new Set();
-      const validation = validatePublishRequest(quads, manifest, contextGraphId, existing);
-
-      if (!validation.valid) {
-        return this.rejectAck(validation.errors.join('; '));
-      }
-
-      // ── Merkle verification (flat mode: triple hashes + private root anchors) ──
-      const privateRoots = (request.kas ?? [])
-        .filter(ka => ka.privateMerkleRoot?.length)
-        .map(ka => new Uint8Array(ka.privateMerkleRoot));
-      const computedMerkleRoot = computeFlatKCRoot(quads, privateRoots);
-
-      const partitioned = skolemizeByEntity(quads);
-
-      // ── UAL consistency ──
-      const startKAId = protoToBigInt(request.startKAId);
-      const endKAId = protoToBigInt(request.endKAId);
-
-      if (startKAId > 0n || endKAId > 0n) {
-        const ualErrors = verifyUALConsistency(quads, startKAId, endKAId);
-        if (ualErrors.length > 0) {
-          return this.rejectAck(ualErrors.join('; '));
+      return await withMaterializationLock(this.admissionScope, request.ual, async () => {
+        const pending = this.pendingPublishes.get(request.ual);
+        if (pending && (pending.contextGraphId !== request.contextGraphId || !pending.graphScoped
+          || request.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION)) {
+          return this.rejectAck(`UAL ${request.ual} already has a pending publish`);
         }
-      }
+        const contextGraphId = request.contextGraphId;
+        this.log.info(ctx, `Received publish request from ${fromPeerId} for context graph ${contextGraphId}`);
+        await this.graphManager.ensureContextGraph(contextGraphId);
 
-      // Publisher identity is verified on-chain via msg.sender — no separate
-      // signature needed in the P2P message. The contract derives the publisher's
-      // identity from IdentityStorage.getIdentityId(msg.sender).
+        const nquadsStr = new TextDecoder().decode(request.nquads);
+        const quads = assertWritableQuadTerms(parseSimpleNQuads(nquadsStr), request.kas.map((ka) => ka.rootEntity));
+        assertNoReceivedProtocolMetadata(quads);
+        const graphPublish = resolveGraphScopedPublishRequest(request);
+        if (graphPublish) {
+          return this.handleGraphScopedPublish(request, graphPublish, quads, fromPeerId, ctx);
+        }
 
-      // ── On-chain range check: reject if publisher does not own startKAId..endKAId ──
-      if (
-        startKAId > 0n &&
-        endKAId > 0n &&
-        request.publisherAddress &&
-        this.chainAdapter?.verifyPublisherOwnsRange
-      ) {
-        const owns = await this.chainAdapter.verifyPublisherOwnsRange(
-          request.publisherAddress,
-          startKAId,
-          endKAId,
-        );
-        if (!owns) {
-          return this.rejectAck(
-            `Publisher ${request.publisherAddress} does not own UAL range ${startKAId}..${endKAId} on-chain`,
+        const manifest = request.kas.map((ka) => ({
+          tokenId: protoToBigInt(ka.tokenId),
+          rootEntity: ka.rootEntity,
+          privateTripleCount: ka.privateTripleCount,
+        }));
+
+        const existing = this.ownedEntities.get(contextGraphId) ?? new Set();
+        const validation = validatePublishRequest(quads, manifest, contextGraphId, existing);
+
+        if (!validation.valid) {
+          return this.rejectAck(validation.errors.join('; '));
+        }
+
+        // ── Merkle verification (flat mode: triple hashes + private root anchors) ──
+        const privateRoots = (request.kas ?? [])
+          .filter(ka => ka.privateMerkleRoot?.length)
+          .map(ka => new Uint8Array(ka.privateMerkleRoot));
+        const computedMerkleRoot = computeFlatKCRoot(quads, privateRoots);
+
+        const partitioned = skolemizeByEntity(quads);
+
+        // ── UAL consistency ──
+        const startKAId = protoToBigInt(request.startKAId);
+        const endKAId = protoToBigInt(request.endKAId);
+
+        if (startKAId > 0n || endKAId > 0n) {
+          const ualErrors = verifyUALConsistency(quads, startKAId, endKAId);
+          if (ualErrors.length > 0) {
+            return this.rejectAck(ualErrors.join('; '));
+          }
+        }
+
+        // Publisher identity is verified on-chain via msg.sender — no separate
+        // signature needed in the P2P message. The contract derives the publisher's
+        // identity from IdentityStorage.getIdentityId(msg.sender).
+
+        // ── On-chain range check: reject if publisher does not own startKAId..endKAId ──
+        if (
+          startKAId > 0n &&
+          endKAId > 0n &&
+          request.publisherAddress &&
+          this.chainAdapter?.verifyPublisherOwnsRange
+        ) {
+          const owns = await this.chainAdapter.verifyPublisherOwnsRange(
+            request.publisherAddress,
+            startKAId,
+            endKAId,
           );
+          if (!owns) {
+            return this.rejectAck(
+              `Publisher ${request.publisherAddress} does not own UAL range ${startKAId}..${endKAId} on-chain`,
+            );
+          }
         }
-      }
 
-      const confirmationBound = await resolvePublishConfirmationBound(
-        this.chainAdapter, request, computedMerkleRoot, startKAId, endKAId,
-      );
-      this.log.info(ctx, `Merkle verification passed, storing ${quads.length} triples as tentative`);
-      const dataGraph = this.graphManager.dataGraphUri(contextGraphId);
-      const normalized = quads.map((q) => ({ ...q, graph: dataGraph }));
-      await this.store.insert(normalized);
+        const confirmationBound = await resolvePublishConfirmationBound(
+          this.chainAdapter, request, computedMerkleRoot, startKAId, endKAId,
+        );
+        this.log.info(ctx, `Merkle verification passed, storing ${quads.length} triples as tentative`);
+        const dataGraph = this.graphManager.dataGraphUri(contextGraphId);
+        const normalized = quads.map((q) => ({ ...q, graph: dataGraph }));
+        await this.store.insert(normalized);
 
-      const kaMetadata: KAMetadata[] = manifest.map((m, i) => ({
-        rootEntity: m.rootEntity,
-        kcUal: request.ual,
-        tokenId: BigInt(i + 1),
-        publicTripleCount: (partitioned.get(m.rootEntity) ?? []).length,
-        privateTripleCount: m.privateTripleCount ?? 0,
-        privateMerkleRoot: request.kas[i].privateMerkleRoot?.length
-          ? new Uint8Array(request.kas[i].privateMerkleRoot)
-          : undefined,
-      }));
+        const kaMetadata: KAMetadata[] = manifest.map((m, i) => ({
+          rootEntity: m.rootEntity,
+          kcUal: request.ual,
+          tokenId: BigInt(i + 1),
+          publicTripleCount: (partitioned.get(m.rootEntity) ?? []).length,
+          privateTripleCount: m.privateTripleCount ?? 0,
+          privateMerkleRoot: request.kas[i].privateMerkleRoot?.length
+            ? new Uint8Array(request.kas[i].privateMerkleRoot)
+            : undefined,
+        }));
 
-      const metadataQuads = generateTentativeMetadata(
-        {
+        const metadataQuads = generateTentativeMetadata(
+          {
+            ual: request.ual,
+            contextGraphId,
+            merkleRoot: computedMerkleRoot,
+            publisherPeerId: fromPeerId,
+            timestamp: new Date(),
+          },
+          kaMetadata,
+        );
+        // #1233 follow-up — bound agents/_meta: this direct-protocol receive path
+        // is load-bearing (the `metadataQuads` we insert are the SAME object the
+        // tentative lifecycle expires/pends on below), so it cannot be skipped for
+        // the agents CG. INSERT then PRUNE (insert-first) via the helper: the
+        // just-inserted UAL is `recordUal` so the prune protects it, and a
+        // post-insert prune failure is swallowed (warned) inside the helper so it
+        // can never abort this ACK / orphan the pending publish below. The agents
+        // system CG (never confirms on-chain) keeps at most one live record per
+        // agent; no-op prune for every other CG (so it just inserts).
+        await insertBoundedAgentRegistryMeta({
+          store: this.store,
+          contextGraphId,
+          metaGraph: `did:dkg:context-graph:${contextGraphId}/_meta`,
+          recordUal: request.ual,
+          metadataQuads,
+        });
+
+        // ── Tentative lifecycle timeout ──
+        this.pendingPublishes.set(request.ual, {
           ual: request.ual,
           contextGraphId,
+          dataQuads: normalized,
+          metadataQuads,
+          expectedPublisherAddress: request.publisherAddress ?? '',
+          expectedMerkleRoot: computedMerkleRoot,
+          expectedStartKAId: startKAId,
+          expectedEndKAId: endKAId,
+          expectedChainId: request.chainId ?? '',
+          rootEntities: manifest.map(m => m.rootEntity),
+          createdAt: Date.now(),
+          restoredFromJournal: false,
+          confirmationBound,
+        }, { expire: () => withMaterializationLock(this.admissionScope, request.ual,
+          () => this.expireTentativePublish(request.ual, contextGraphId, normalized, metadataQuads)),
+          dueAt: Date.now() + PublishHandler.TENTATIVE_TIMEOUT_MS });
+        this.persistJournal();
+
+        // Track owned entities
+        if (!this.ownedEntities.has(contextGraphId)) {
+          this.ownedEntities.set(contextGraphId, new Set());
+        }
+        for (const m of manifest) {
+          this.ownedEntities.get(contextGraphId)!.add(m.rootEntity);
+        }
+
+        this.eventBus.emit(DKGEvent.KC_PUBLISHED, {
+          ual: request.ual,
+          from: fromPeerId,
+          contextGraphId,
+          subGraphName: request.subGraphName || undefined,
+          tripleCount: normalized.length,
+        });
+
+        const publicByteSize = request.nquads.length;
+        const { signatureR, signatureVs } = await this.signMerkleRootAndByteSize(computedMerkleRoot, publicByteSize);
+        this.log.info(ctx, `Sending signed ack for ${request.ual} (publicByteSize=${publicByteSize})`);
+
+        return encodePublishAck({
           merkleRoot: computedMerkleRoot,
-          publisherPeerId: fromPeerId,
-          timestamp: new Date(),
-        },
-        kaMetadata,
-      );
-      // #1233 follow-up — bound agents/_meta: this direct-protocol receive path
-      // is load-bearing (the `metadataQuads` we insert are the SAME object the
-      // tentative lifecycle expires/pends on below), so it cannot be skipped for
-      // the agents CG. INSERT then PRUNE (insert-first) via the helper: the
-      // just-inserted UAL is `recordUal` so the prune protects it, and a
-      // post-insert prune failure is swallowed (warned) inside the helper so it
-      // can never abort this ACK / orphan the pending publish below. The agents
-      // system CG (never confirms on-chain) keeps at most one live record per
-      // agent; no-op prune for every other CG (so it just inserts).
-      await insertBoundedAgentRegistryMeta({
-        store: this.store,
-        contextGraphId,
-        metaGraph: `did:dkg:context-graph:${contextGraphId}/_meta`,
-        recordUal: request.ual,
-        metadataQuads,
-      });
-
-      // ── Tentative lifecycle timeout ──
-      this.pendingPublishes.set(request.ual, {
-        ual: request.ual,
-        contextGraphId,
-        dataQuads: normalized,
-        metadataQuads,
-        expectedPublisherAddress: request.publisherAddress ?? '',
-        expectedMerkleRoot: computedMerkleRoot,
-        expectedStartKAId: startKAId,
-        expectedEndKAId: endKAId,
-        expectedChainId: request.chainId ?? '',
-        rootEntities: manifest.map(m => m.rootEntity),
-        createdAt: Date.now(),
-        restoredFromJournal: false,
-        confirmationBound,
-      }, { expire: () => this.expireTentativePublish(request.ual, contextGraphId, normalized, metadataQuads),
-        dueAt: Date.now() + PublishHandler.TENTATIVE_TIMEOUT_MS });
-      this.persistJournal();
-
-      // Track owned entities
-      if (!this.ownedEntities.has(contextGraphId)) {
-        this.ownedEntities.set(contextGraphId, new Set());
-      }
-      for (const m of manifest) {
-        this.ownedEntities.get(contextGraphId)!.add(m.rootEntity);
-      }
-
-      this.eventBus.emit(DKGEvent.KC_PUBLISHED, {
-        ual: request.ual,
-        from: fromPeerId,
-        contextGraphId,
-        subGraphName: request.subGraphName || undefined,
-        tripleCount: normalized.length,
-      });
-
-      const publicByteSize = request.nquads.length;
-      const { signatureR, signatureVs } = await this.signMerkleRootAndByteSize(computedMerkleRoot, publicByteSize);
-      this.log.info(ctx, `Sending signed ack for ${request.ual} (publicByteSize=${publicByteSize})`);
-
-      return encodePublishAck({
-        merkleRoot: computedMerkleRoot,
-        identityId: this.nodeIdentityId ? Number(this.nodeIdentityId) : 0,
-        signatureR,
-        signatureVs,
-        accepted: true,
-        rejectionReason: '',
-        publicByteSize,
+          identityId: this.nodeIdentityId ? Number(this.nodeIdentityId) : 0,
+          signatureR,
+          signatureVs,
+          accepted: true,
+          rejectionReason: '',
+          publicByteSize,
+        });
       });
     } catch (err) {
       this.log.error(ctx, `Publish handling failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -598,7 +614,9 @@ export class PublishHandler {
         const existingPending = this.pendingPublishes.get(graphPublish.scope.ual);
         if (existingPending) {
           const exactReplay =
-            ethers.hexlify(existingPending.expectedMerkleRoot) === ethers.hexlify(computedMerkleRoot)
+            existingPending.graphScoped?.assertionVersion === graphPublish.scope.assertionVersion
+            && existingPending.graphScoped?.subGraphName === graphPublish.subGraphName
+            && ethers.hexlify(existingPending.expectedMerkleRoot) === ethers.hexlify(computedMerkleRoot)
             && existingPending.expectedPublisherAddress.toLowerCase()
               === (request.publisherAddress ?? '').toLowerCase()
             && existingPending.expectedStartKAId === protoToBigInt(request.startKAId)
@@ -657,7 +675,8 @@ export class PublishHandler {
             swmGraph,
             subGraphName: graphPublish.subGraphName,
           },
-        }, { expire: () => this.expireTentativePublish(graphPublish.scope.ual, request.contextGraphId, normalized, metadataQuads),
+        }, { expire: () => withMaterializationLock(this.admissionScope, graphPublish.scope.ual,
+            () => this.expireTentativePublish(graphPublish.scope.ual, request.contextGraphId, normalized, metadataQuads)),
           dueAt: Date.now() + PublishHandler.TENTATIVE_TIMEOUT_MS });
         this.persistJournal();
         return 'applied' as const;
@@ -856,7 +875,7 @@ export class PublishHandler {
               };
             })()
           : {}),
-      }, { expire: () => this.expireRestoredPublish(entry.ual),
+      }, { expire: () => withMaterializationLock(this.admissionScope, entry.ual, () => this.expireRestoredPublish(entry.ual)),
         dueAt: Date.now() + Math.max(1, remaining) });
       restored++;
     }
