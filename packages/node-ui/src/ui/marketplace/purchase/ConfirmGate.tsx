@@ -46,7 +46,7 @@ export function ConfirmGate({ catalog, funding, confirming, busy, err, onConfirm
   /** Confirm, with what it sends: a plan change carries what it adds now, when the user chose so. */
   onConfirm: (confirming: Confirming) => void;
   onCancel: () => void;
-  /** The running epoch's subscription, which a plan change may also add to. */
+  /** The running epoch's subscription, whose top-ups take the limit saved at once, and which a plan change may also add to. */
   current?: Subscription | null;
   /** Its automatic top-ups as the node reports them: what each budget held of its own, and what they added. */
   topUps?: PlanTopUps | null;

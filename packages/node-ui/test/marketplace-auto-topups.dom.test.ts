@@ -39,6 +39,40 @@ function budget(topUps: { services: Json[] }, serviceId: string, set: { toppedUp
   if (set.topUpAt !== undefined) b.topUpAt = set.topUpAt;
 }
 
+/** Reads where the running epoch holds 100 TRAC with top-ups off, under a plan of 1 TRAC. */
+function hundredRunning(method: string, _url: string, body: Json): void {
+  const running: Record<string, number> = { [FIXTURE_IDS.qwen14b]: 60, [FIXTURE_IDS.qwen7b]: 30, [FIXTURE_IDS.llama8b]: 10 };
+  const saved: Record<string, number> = { [FIXTURE_IDS.qwen14b]: 0.6, [FIXTURE_IDS.qwen7b]: 0.3, [FIXTURE_IDS.llama8b]: 0.1 };
+  const trac = (to: Json, key: string, n: number) => Object.assign(to, { [key]: wei(n), [`${key}Trac`]: String(n) });
+  if (method !== 'GET') return;
+  if (Array.isArray(body.subscriptions)) {
+    for (const s of body.subscriptions as Json[]) if (s.epoch === 664) for (const b of s.budgets as Json[]) trac(b, 'value', running[b.serviceId as string]!);
+  }
+  if (Array.isArray(body.services) && body.topUps) {
+    body.topUpLimit = 0;
+    for (const s of body.services as Json[]) trac(s, 'value', saved[s.serviceId as string]!);
+    for (const t of (body.topUps as { services: Json[] }).services) trac(trac(t, 'own', running[t.serviceId as string]!), 'limit', 0);
+  }
+}
+
+/** The fixture node whose epoch 665 is not funded yet, its reads edited by `edit` too, keeping each write. */
+function nextUnfundedNode(edit: (method: string, url: string, body: Json) => void) {
+  return editedNode('active', (method, url, body) => {
+    if (method === 'GET' && Array.isArray(body.subscriptions)) body.subscriptions = (body.subscriptions as Json[]).filter((s) => s.epoch !== 665);
+    edit(method, url, body);
+  });
+}
+
+/** Fund epoch 665 from the plan, its limit typed as `limit` if given, up to the confirmation, once the dry run costs `cost` TRAC. */
+async function fundNextToConfirm(c: HTMLElement, cost: string, limit?: string): Promise<void> {
+  await waitForText(c, 'Epoch 665 is not funded');
+  await click(byTestId(c, 'mkt-fund-next'));
+  if (limit !== undefined) await type(byTestId(c, 'mkt-topup-limit'), limit);
+  await flush(300);
+  await waitForText(c, `Costs ${cost} TRAC from the buyer wallet for epoch 665`);
+  await click(byTestId(c, 'mkt-compose-continue'));
+}
+
 const now = () => Math.floor(Date.now() / 1000);
 
 describe('marketplace automatic top-ups', () => {
@@ -247,20 +281,7 @@ describe('marketplace automatic top-ups', () => {
 
   it('says what the limit lets the running epoch\'s own budgets add, however small the plan saved', async () => {
     // The running epoch holds 100 TRAC with top-ups off; the plan saved holds 1 TRAC, and turns them on at 1 times.
-    const running: Record<string, number> = { [FIXTURE_IDS.qwen14b]: 60, [FIXTURE_IDS.qwen7b]: 30, [FIXTURE_IDS.llama8b]: 10 };
-    const saved: Record<string, number> = { [FIXTURE_IDS.qwen14b]: 0.6, [FIXTURE_IDS.qwen7b]: 0.3, [FIXTURE_IDS.llama8b]: 0.1 };
-    const trac = (to: Json, key: string, n: number) => Object.assign(to, { [key]: wei(n), [`${key}Trac`]: String(n) });
-    editedNode('active', (method, _url, body) => {
-      if (method !== 'GET') return;
-      if (Array.isArray(body.subscriptions)) {
-        for (const s of body.subscriptions as Json[]) if (s.epoch === 664) for (const b of s.budgets as Json[]) trac(b, 'value', running[b.serviceId as string]!);
-      }
-      if (Array.isArray(body.services) && body.topUps) {
-        body.topUpLimit = 0;
-        for (const s of body.services as Json[]) trac(s, 'value', saved[s.serviceId as string]!);
-        for (const t of (body.topUps as { services: Json[] }).services) trac(trac(t, 'own', running[t.serviceId as string]!), 'limit', 0);
-      }
-    });
+    editedNode('active', hundredRunning);
     const c = await render(plans());
     await waitForText(c, 'Epoch 665 starts, already funded');
     await click(byTestId(c, 'mkt-change-plan'));
@@ -306,5 +327,32 @@ describe('marketplace automatic top-ups', () => {
     expect(text(c, 'mkt-gate-topups-now')).toBe(most(6));
     await click(byTestId(c, 'mkt-gate-start-next')!.querySelector('input'));
     expect(text(c, 'mkt-gate-topups-now')).toBe(most(5));
+  });
+
+  it('says what a limit saved with a funding of the next epoch lets the running epoch\'s own budgets add', async () => {
+    // The running epoch holds 100 TRAC with top-ups off; epoch 665 is funded at 1 TRAC, saving the plan with them on at 1 times.
+    nextUnfundedNode(hundredRunning);
+    const c = await render(plans());
+    await fundNextToConfirm(c, '1', '1');
+    expect(text(c, 'mkt-gate-topups')).toBe('If a budget runs low, the node tops it up from the buyer wallet, adding up to 1 times its value per epoch. With top-ups, an epoch costs at most 2 TRAC instead of 1 TRAC.');
+    expect(text(c, 'mkt-gate-topups-now')).toBe('The limit applies from now, epoch 664 included. Epoch 664 can cost up to 100 TRAC more in top-ups.');
+    // A funding pays for its own epoch alone: nothing is offered to add to the running one.
+    expect(byTestId(c, 'mkt-gate-start-now')).toBeNull();
+  });
+
+  it('names the source the running epoch\'s top-ups come from, at its discount, when the next epoch\'s funding is paid from another', async () => {
+    nextUnfundedNode((method, _url, body) => {
+      if (method !== 'GET') return;
+      if (Array.isArray(body.subscriptions)) {
+        for (const s of body.subscriptions as Json[]) if (s.epoch === 664) s.source = { kind: 'account', accountId: '7', discountBps: 1_000 };
+      }
+      // 1 TRAC of the 3 one budget may get already added.
+      if (Array.isArray(body.services) && body.topUps) budget(body.topUps as Json & { services: Json[] }, FIXTURE_IDS.qwen14b, { toppedUp: 1 });
+    });
+    const c = await render(plans());
+    await fundNextToConfirm(c, '5');
+    expect(text(c, 'mkt-gate-source')).toContain('Epoch 665, paid from the buyer wallet');
+    // The running epoch's own 5 TRAC at 1 times, less the 1 TRAC added, from account 7 at 10% off.
+    expect(text(c, 'mkt-gate-topups-now')).toBe('The limit applies from now, epoch 664 included, whose top-ups come from account 7. Epoch 664 can cost up to 3.6 TRAC more in top-ups.');
   });
 });

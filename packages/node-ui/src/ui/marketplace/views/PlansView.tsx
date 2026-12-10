@@ -217,9 +217,10 @@ export function PlansView(): React.ReactElement {
     </>
   );
   const planErr = planRead.state === 'failed' ? <PlanUnread err={planRead.err} onRetry={planned.reload} /> : null;
+  // A funding saves the plan too: the running epoch's subscription, when there is one, takes its limit at once.
   const fundFlow = (f: Extract<Flow, { kind: 'fund' }>, onboarding: boolean) => (
     <FundFlow key={`${f.epoch}:${f.serviceId ?? ''}`} catalog={catalog} funding={funding.data} initial={draftOf(catalog, plan, f.epoch, f.serviceId)}
-      fundsEpoch onboarding={onboarding} endsAt={endsAt} onDone={close} onCancel={onboarding ? undefined : () => setFlow(null)} onConfirmed={confirmed} />
+      fundsEpoch onboarding={onboarding} endsAt={endsAt} current={current} topUps={plan?.topUps ?? null} onDone={close} onCancel={onboarding ? undefined : () => setFlow(null)} onConfirmed={confirmed} />
   );
   const tabs = <SubTabs tabs={TABS} value={sub} onChange={(t) => openSub('plans', t)} label="plans.tabs" testId="mkt-plans-tabs" />;
 

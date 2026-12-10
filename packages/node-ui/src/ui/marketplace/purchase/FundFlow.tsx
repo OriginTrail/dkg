@@ -102,7 +102,7 @@ type Phase = { kind: 'compose' } | { kind: 'confirm'; confirming: Confirming } |
 export function FundFlow({ catalog, funding, initial, fundsEpoch, onboarding, onDone, onCancel, onConfirmed, endsAt, current = null, topUps = null }: {
   catalog: CatalogAnswer;
   funding: Funding | null;
-  /** This epoch's subscription, which a plan change may also add to, when the user chooses so. */
+  /** This epoch's subscription, whose top-ups take the limit the plan saves at once, and which a plan change may also add to, when the user chooses so. */
   current?: Subscription | null;
   /** Its automatic top-ups as the node reports them, for what a saved limit lets them add. */
   topUps?: PlanTopUps | null;
