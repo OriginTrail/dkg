@@ -1,4 +1,4 @@
-import { normalizeCatchupSharedMemoryResult, type CatchupSharedMemoryRpcResult, type CatchupSharedMemoryPlane, type CatchupSharedMemoryPolicy } from './catchup-shared-memory-result.js';
+import { normalizeCatchupSharedMemoryResult, failedCatchupSharedMemoryPlane, type CatchupSharedMemoryPlane, type CatchupSharedMemoryPolicy } from './catchup-shared-memory-result.js';
 import { parentPort } from 'node:worker_threads';
 import {
   CATCHUP_MAX_CONCURRENT_PEER_SYNCS,
@@ -16,6 +16,7 @@ import {
   type CatchupPlaneContext,
   type DurableSyncResult,
   type SharedMemorySyncResult,
+  type SharedMemoryCatchupExecution,
   type SwmSnapshotCoverage,
 } from '@origintrail-official/dkg-agent';
 import {
@@ -410,7 +411,7 @@ async function runCatchup(request: CatchupExecutionRequest): Promise<CatchupJobR
           && !prepared.isPrivateContextGraph,
         terminalBoundaryRequired: authoritativeSharedMemoryPeerIds.has(peerId),
       };
-      return invoke<CatchupSharedMemoryRpcResult>(
+      return invoke<SharedMemoryCatchupExecution>(
         'syncSharedMemory',
         peerId,
         request.contextGraphId,
@@ -425,7 +426,7 @@ async function runCatchup(request: CatchupExecutionRequest): Promise<CatchupJobR
           }
           return normalizeCatchupSharedMemoryResult(result, policy);
         })
-        .catch(() => normalizeCatchupSharedMemoryResult(emptyShared(), policy));
+        .catch(() => failedCatchupSharedMemoryPlane(emptyShared(), policy));
     };
 
     // Narrow each fallback peer to the planes the AUTHORITY has not already

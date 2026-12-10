@@ -216,7 +216,7 @@ describe('catchup-runner-worker-impl bounded fan-out (sync-storm mitigation C-1)
           sharedSeen.push(args[0] as string);
           syncPriorities.push(args[2] as number | undefined);
           syncSources.push(args[3] as string | undefined);
-          return sharedResult();
+          return { kind: 'selected-shared-memory', shared: sharedResult(), scopeComplete: true };
         case 'finalizeCatchup':
           finalizeCalls.push(args);
           return null;
@@ -476,7 +476,7 @@ describe('catchup-runner-worker-impl bounded fan-out (sync-storm mitigation C-1)
 
   it.each([
     { label: 'typed legacy fallback', typed: true, expectedSucceeded: 2, expectedData: 1, unanswered: true },
-    { label: 'unexpected raw response', typed: false, expectedSucceeded: 1, expectedData: 0, unanswered: true },
+    { label: 'selected RPC failure', typed: false, expectedSucceeded: 1, expectedData: 0, unanswered: true },
   ])('classifies $label from a complete provider without inventing a selected verdict', async ({
     typed, expectedSucceeded, expectedData, unanswered,
   }) => {
@@ -499,9 +499,8 @@ describe('catchup-runner-worker-impl bounded fan-out (sync-storm mitigation C-1)
             return durableResult();
           case 'syncSharedMemory':
             expect(args[4]).toBe(true);
-            return typed
-              ? { kind: 'ordinary-shared-memory', shared: sharedResult() }
-              : sharedResult();
+            if (!typed) throw new Error('selected RPC failed');
+            return { kind: 'ordinary-shared-memory', shared: sharedResult() };
           case 'finalizeCatchup':
             return null;
           default:
@@ -1856,7 +1855,7 @@ describe('catchup-runner-worker-impl bounded fan-out (sync-storm mitigation C-1)
           };
         case 'syncSharedMemory':
           sharedCalls.push(args[0] as string);
-          return sharedResult();
+          return { kind: 'selected-shared-memory', shared: sharedResult(), scopeComplete: true };
         case 'finalizeCatchup':
           return null;
         default:
