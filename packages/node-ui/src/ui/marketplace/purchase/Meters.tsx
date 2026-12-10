@@ -75,7 +75,7 @@ export function Meters({ subscription: s, catalog, plan, calls, onTopUp, nowMs =
       </div>
       <p className="mkt-muted mkt-xs" data-copy="meter.summary.note">{copy('meter.summary.note', { value: fmtTrac(value), cost: fmtTrac(s.cost), source: s.source.kind === 'account' ? copy('source.account', { id: s.source.accountId }) : copy('source.wallet') })}</p>
       {autoOff && <p className="mkt-muted mkt-xs" data-testid="mkt-topups-off" data-copy="meter.topups.off">{copy('meter.topups.off')}</p>}
-      {autoRefusal && <div className="mkt-xs mkt-errline" data-testid="mkt-topups-refused" data-copy={autoRefusal.copyKey}>{copy('meter.topups.refused', { reason: autoRefusal.message })}</div>}
+      {autoRefusal && <div className="mkt-xs mkt-errline" data-testid="mkt-topups-refused" data-copy={autoRefusal.copyKey}>{auto?.refusal === 'TopUpOutcomeUnknown' ? copy('meter.topups.unknown') : copy('meter.topups.refused', { reason: autoRefusal.message })}</div>}
       {s.budgets.map((b) => {
         const usedPct = pctOf(b.used, b.value);
         const heldPct = pctOf(b.held, b.value);

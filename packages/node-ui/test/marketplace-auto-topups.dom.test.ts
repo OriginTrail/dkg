@@ -91,6 +91,13 @@ describe('marketplace automatic top-ups', () => {
     expect(text(c, 'mkt-topups-refused')).toBe('The last automatic top-up was refused: The buyer wallet does not hold enough TRAC');
   });
 
+  it('says when the last automatic top-up went unanswered, not that it was refused', async () => {
+    topUpsNode((t) => Object.assign(t, { refusal: 'TopUpOutcomeUnknown', refusalArgs: ['auto/0x01/1'] }));
+    const c = await render(plans());
+    await waitForText(c, 'cannot tell yet');
+    expect(text(c, 'mkt-topups-refused')).toBe('The node cannot tell yet whether the last automatic top-up went through: no other goes until it shows on chain, or until you top up by hand.');
+  });
+
   it('sets the limit with the renewal, refuses one out of range, says what the confirmation tops up, and saves 0 to turn them off', async () => {
     const writes = topUpsNode();
     const c = await render(plans());

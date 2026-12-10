@@ -294,6 +294,7 @@ export const COPY = {
   "meter.topups.none": "no more automatic top-ups this epoch",
   "meter.topups.off": "Automatic top-ups are off: a budget that runs out waits for a top-up you send, or for the next epoch.",
   "meter.topups.refused": "The last automatic top-up was refused: {reason}",
+  "meter.topups.unknown": "The node cannot tell yet whether the last automatic top-up went through: no other goes until it shows on chain, or until you top up by hand.",
   "meter.pace.topup": "At this pace the node tops it up {t}",
   "meter.topup.now": "The node is topping it up now",
   "next.funded.body": "{value} TRAC in {n} budgets for {cost} TRAC, from {source} · starts {t}",
