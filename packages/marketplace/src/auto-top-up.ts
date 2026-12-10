@@ -196,38 +196,6 @@ export interface AutoTopUps {
   before: ReadonlyMap<string, bigint>;
 }
 
-/** The keys of automatic top-ups begin with this: a key a caller sends cannot hold a `/`. */
-export const AUTO_TOP_UP_KEY = 'auto/';
-
-/**
- * An automatic top-up's key: the subscription's value before it. A top-up whose outcome is not known keeps its key
- * sent, so none goes after it until the value moves, by that top-up landing or by another.
- */
-export function autoTopUpKey(subscriptionId: string, budgets: readonly { value: bigint }[]): string {
-  return `${AUTO_TOP_UP_KEY}${subscriptionId.toLowerCase()}/${budgets.reduce((v, b) => v + b.value, 0n)}`;
-}
-
-/**
- * The automatic top-ups of a subscription from the buyer's top-up keys, in the order sent: what each service had
- * added, one not known to have gone counted, and what it held before the first.
- */
-export function autoTopUpsOf(
-  keys: Iterable<[string, { subscriptionId: string; request: string; before: Record<string, string> }]>,
-  subscriptionId: string,
-): AutoTopUps {
-  const id = subscriptionId.toLowerCase();
-  const added = new Map<string, bigint>();
-  const before = new Map<string, bigint>();
-  for (const [key, k] of keys) {
-    if (!key.startsWith(AUTO_TOP_UP_KEY) || k.subscriptionId !== id) continue;
-    for (const s of (JSON.parse(k.request) as { services: { serviceId: string; value: string }[] }).services) {
-      added.set(s.serviceId, (added.get(s.serviceId) ?? 0n) + BigInt(s.value));
-      if (!before.has(s.serviceId)) before.set(s.serviceId, BigInt(k.before[s.serviceId] ?? '0'));
-    }
-  }
-  return { added, before };
-}
-
 /**
  * A decision's times from the chain's and the subscription's start. The epoch's end stands for the sellers' stop,
  * a few minutes before it: within the 15 minutes no top-up is sent in.

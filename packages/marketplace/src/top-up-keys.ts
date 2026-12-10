@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/**
+ * The buyer's top-up keys (OT-RFC-27): the records of `top-ups.jsonl`, and
+ * what they leave the node knowing of each key. This module alone writes and
+ * reads their format, a top-up's request included: the buyer sends and
+ * records, and the automatic top-ups read what the node's own added, typed
+ * (`autoTopUpsOf`).
+ * - A key's top-up is `sent`, with the request it names, the budgets before
+ *   it, the cost its checks found and whether it outlives its epoch; then
+ *   `done`, with its answer. One refused before it went is `refused`: its key
+ *   is free again. A record written before keys kept a cost has none.
+ * - An automatic top-up's key is the subscription's value before it
+ *   (`autoTopUpKey`), after `auto/`: a key a caller sends cannot hold a `/`.
+ */
+import type { AutoTopUps } from './auto-top-up.js';
+import { serviceToWire, type PlannedService, type PlannedServiceWire } from './plan.js';
+
+/** The record of a top-up's key: sent, answered (with what its transaction paid), or refused before it went. */
+export type TopUpRecord =
+  | { type: 'sent'; key: string; request: string; subscriptionId: string; epoch: number; before: Record<string, string>; cost?: string; keepAfterEpoch?: true }
+  | { type: 'done'; key: string; txHash: string | null; blockNumber: number | null; cost?: string }
+  | { type: 'refused'; key: string };
+
+/** A key's answer as its record keeps it. */
+export type TopUpDone = Omit<Extract<TopUpRecord, { type: 'done' }>, 'type' | 'key'>;
+
+/** What the node knows of a key: the request it names, its epoch, budgets before it and cost, whether it outlives its epoch, and its answer once known. */
+export type TopUpKey = { request: string; subscriptionId: string; epoch: number; before: Record<string, string>; cost?: string; keepAfterEpoch?: true; done?: TopUpDone };
+
+/** A top-up's request as its key names it: the subscription, and the services in order of id. */
+export function topUpRequestOf(subscriptionId: string, services: readonly PlannedService[]): string {
+  return JSON.stringify({ subscriptionId, services: [...services].sort(byServiceId).map(serviceToWire) });
+}
+
+/** A top-up key's record folded into the keys: sent, answered, or refused before it went (the key free again). */
+export function applyTopUp(keys: Map<string, TopUpKey>, r: TopUpRecord): void {
+  if (r.type === 'sent') {
+    const { request, subscriptionId, epoch, before } = r;
+    keys.set(r.key, {
+      request, subscriptionId, epoch, before,
+      ...(r.cost !== undefined ? { cost: r.cost } : {}),
+      ...(r.keepAfterEpoch === true ? { keepAfterEpoch: true as const } : {}),
+    });
+  } else if (r.type === 'refused') {
+    keys.delete(r.key);
+  } else {
+    const kept = keys.get(r.key);
+    if (kept) kept.done = { txHash: r.txHash, blockNumber: r.blockNumber, ...(r.cost !== undefined ? { cost: r.cost } : {}) };
+  }
+}
+
+/** A key's records as a journal rewritten without the ended epochs keeps them: sent, then its answer. */
+export function recordsOf(key: string, k: TopUpKey): TopUpRecord[] {
+  return [
+    {
+      type: 'sent', key, request: k.request, subscriptionId: k.subscriptionId, epoch: k.epoch, before: k.before,
+      ...(k.cost !== undefined ? { cost: k.cost } : {}),
+      ...(k.keepAfterEpoch ? { keepAfterEpoch: true as const } : {}),
+    },
+    ...(k.done ? [{ type: 'done' as const, key, ...k.done }] : []),
+  ];
+}
+
+/** The keys of automatic top-ups begin with this: a key a caller sends cannot hold a `/`. */
+export const AUTO_TOP_UP_KEY = 'auto/';
+
+/**
+ * An automatic top-up's key: the subscription's value before it. A top-up whose outcome is not known keeps its key
+ * sent, so none goes after it until the value moves, by that top-up landing or by another.
+ */
+export function autoTopUpKey(subscriptionId: string, budgets: readonly { value: bigint }[]): string {
+  return `${AUTO_TOP_UP_KEY}${subscriptionId.toLowerCase()}/${budgets.reduce((v, b) => v + b.value, 0n)}`;
+}
+
+/**
+ * The automatic top-ups of a subscription from the buyer's top-up keys, in the order sent: what each service had
+ * added, one not known to have gone counted, and what it held before the first.
+ */
+export function autoTopUpsOf(keys: ReadonlyMap<string, TopUpKey>, subscriptionId: string): AutoTopUps {
+  const id = subscriptionId.toLowerCase();
+  const added = new Map<string, bigint>();
+  const before = new Map<string, bigint>();
+  for (const [key, k] of keys) {
+    if (!key.startsWith(AUTO_TOP_UP_KEY) || k.subscriptionId !== id) continue;
+    for (const s of servicesOf(k.request)) {
+      added.set(s.serviceId, (added.get(s.serviceId) ?? 0n) + BigInt(s.value));
+      if (!before.has(s.serviceId)) before.set(s.serviceId, BigInt(k.before[s.serviceId] ?? '0'));
+    }
+  }
+  return { added, before };
+}
+
+/** A request's services, as `topUpRequestOf` wrote them. */
+function servicesOf(request: string): PlannedServiceWire[] {
+  return (JSON.parse(request) as { services: PlannedServiceWire[] }).services;
+}
+
+const byServiceId = (a: { serviceId: string }, b: { serviceId: string }) => (BigInt(a.serviceId) < BigInt(b.serviceId) ? -1 : 1);

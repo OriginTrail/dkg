@@ -90,14 +90,15 @@ import {
   type SubscriptionTopUp,
 } from '@origintrail-official/dkg-chain';
 import { BASE_CAPPED, accountStanding } from './account-standing.js';
-import {
-  autoTopUpKey, autoTopUpsOf, budgetUses, decideTopUps, topUpLeadSeconds, topUpTimesOf, type BudgetUse, type BuyerCalls, type TopUpTimes,
-} from './auto-top-up.js';
+import { budgetUses, decideTopUps, topUpLeadSeconds, topUpTimesOf, type BudgetUse, type BuyerCalls, type TopUpTimes } from './auto-top-up.js';
 export { BASE_CAPPED, accountStanding, type AccountStanding } from './account-standing.js';
 import type { ResolvedMarketplaceConfig } from './config.js';
 import { Journal } from './journal.js';
 import {
-  budgetsOf, planDigestOf, planFunds, readablePlan, serviceToWire, topUpLimitAt, valueOf, type FundingSource, type PlannedService, type StandingPlan,
+  applyTopUp, autoTopUpKey, autoTopUpsOf, recordsOf, topUpRequestOf, type TopUpDone, type TopUpKey, type TopUpRecord,
+} from './top-up-keys.js';
+import {
+  budgetsOf, planDigestOf, planFunds, readablePlan, topUpLimitAt, valueOf, type FundingSource, type PlannedService, type StandingPlan,
 } from './plan.js';
 import type { BuyerStore } from './store.js';
 
@@ -147,22 +148,6 @@ export interface KeyedTopUp {
 export interface CostedTopUp extends KeyedTopUp {
   cost: bigint | null;
 }
-
-/**
- * The record of a top-up's key: sent (with the budgets before it, the cost its checks found, and whether it outlives
- * its epoch), answered (with what its transaction paid), or refused before it went. A record written before keys kept
- * a cost has none.
- */
-type TopUpRecord =
-  | { type: 'sent'; key: string; request: string; subscriptionId: string; epoch: number; before: Record<string, string>; cost?: string; keepAfterEpoch?: true }
-  | { type: 'done'; key: string; txHash: string | null; blockNumber: number | null; cost?: string }
-  | { type: 'refused'; key: string };
-
-/** A key's answer as its record keeps it. */
-type TopUpDone = Omit<Extract<TopUpRecord, { type: 'done' }>, 'type' | 'key'>;
-
-/** What the node knows of a key: the request it names, its epoch, budgets before it and cost, whether it outlives its epoch, and its answer once known. */
-type TopUpKey = { request: string; subscriptionId: string; epoch: number; before: Record<string, string>; cost?: string; keepAfterEpoch?: true; done?: TopUpDone };
 
 /** A refusal the buyer's checks found, named after the contract error it stands for. */
 export class MarketplaceRefusal extends Error {
@@ -513,7 +498,7 @@ export class Buyer {
     beforeSend?: () => Promise<void>,
     options: { keepAfterEpoch?: boolean } = {},
   ): Promise<CostedTopUp> {
-    const request = JSON.stringify({ subscriptionId: id, services: [...services].sort(byServiceId).map(serviceToWire) });
+    const request = topUpRequestOf(id, services);
     const keys = await this.topUpKeysNow();
     const kept = keys.get(key);
     // A key sent to end with its epoch is not one to keep after it: it would be free again in a later epoch.
@@ -586,14 +571,7 @@ export class Buyer {
         const { epoch } = await this.chain.getEpochTimes();
         const live = new Map([...keys].filter(([, k]) => k.epoch >= epoch || k.keepAfterEpoch === true));
         if (live.size < keys.size) {
-          await this.topUpLog.replace([...live].flatMap(([key, k]): TopUpRecord[] => [
-            {
-              type: 'sent', key, request: k.request, subscriptionId: k.subscriptionId, epoch: k.epoch, before: k.before,
-              ...(k.cost !== undefined ? { cost: k.cost } : {}),
-              ...(k.keepAfterEpoch ? { keepAfterEpoch: true as const } : {}),
-            },
-            ...(k.done ? [{ type: 'done' as const, key, ...k.done }] : []),
-          ]));
+          await this.topUpLog.replace([...live].flatMap(([key, k]) => recordsOf(key, k)));
         }
         return live;
       })();
@@ -721,25 +699,6 @@ export class Buyer {
     const run = this.queue.then(fn, fn);
     this.queue = run.catch(() => undefined);
     return run;
-  }
-}
-
-const byServiceId = (a: { serviceId: string }, b: { serviceId: string }) => (BigInt(a.serviceId) < BigInt(b.serviceId) ? -1 : 1);
-
-/** A top-up key's record folded into the keys: sent, answered, or refused before it went (the key free again). */
-function applyTopUp(keys: Map<string, TopUpKey>, r: TopUpRecord): void {
-  if (r.type === 'sent') {
-    const { request, subscriptionId, epoch, before } = r;
-    keys.set(r.key, {
-      request, subscriptionId, epoch, before,
-      ...(r.cost !== undefined ? { cost: r.cost } : {}),
-      ...(r.keepAfterEpoch === true ? { keepAfterEpoch: true as const } : {}),
-    });
-  } else if (r.type === 'refused') {
-    keys.delete(r.key);
-  } else {
-    const kept = keys.get(r.key);
-    if (kept) kept.done = { txHash: r.txHash, blockNumber: r.blockNumber, ...(r.cost !== undefined ? { cost: r.cost } : {}) };
   }
 }
 
