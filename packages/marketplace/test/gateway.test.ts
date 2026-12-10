@@ -709,6 +709,19 @@ describe('landing, reconciliation and pruning', () => {
     await job.stop();
   });
 
+  it('has looked which calls landed only once a tick has read their nonces', async () => {
+    await setUp();
+    expect((await call()).status).toBe(200);
+    let looked = false;
+    void gateway.looked.then(() => { looked = true; });
+    vi.spyOn(chain, 'nonceWord').mockRejectedValueOnce(new Error('socket hang up'));
+    await expect(gateway.tick()).rejects.toThrow('socket hang up');
+    expect(looked).toBe(false);
+    await gateway.tick();
+    await gateway.looked;
+    expect(looked).toBe(true);
+  });
+
   it('keeps a revocation when it folds the keys', async () => {
     await setUp();
     const { key } = await keys.make({ label: 'revoked', budget: 1n, services: null, rps: 1, expiresAt: null }, 5);
