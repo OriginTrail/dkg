@@ -7,8 +7,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const TABS_KEY = 'dkg-tabs-v1';
-const LOCATIONS_KEY = 'dkg-tab-locations';
-const saveLocation = (at: string) => localStorage.setItem(LOCATIONS_KEY, JSON.stringify({ marketplace: at }));
+const saved = () => JSON.parse(localStorage.getItem(TABS_KEY)!);
 
 async function loadFresh() {
   vi.resetModules();
@@ -34,7 +33,8 @@ describe('restoring old per-page marketplace tabs', () => {
     expect(state.tabs[1].label).toBe('NS Marketplace');
     expect(state.activeTabId).toBe('marketplace');
     expect(state.recentlyClosed).toEqual([]);
-    expect(JSON.parse(localStorage.getItem(LOCATIONS_KEY)!)).toEqual({ marketplace: '/marketplace/operate' });
+    // One snapshot: the migrated tabs and the tab's address together.
+    expect(saved()).toMatchObject({ activeTabId: 'marketplace', locations: { marketplace: '/marketplace/operate' } });
     expect(marketplaceAt()).toBe('/marketplace/operate');
   });
 
@@ -53,8 +53,7 @@ describe('restoring old per-page marketplace tabs', () => {
   });
 
   it('opens on the page saved by the new tab when there are no old tabs', async () => {
-    localStorage.setItem(TABS_KEY, JSON.stringify({ tabs: [{ id: 'marketplace', label: 'NS Marketplace' }], activeTabId: 'marketplace' }));
-    saveLocation('/marketplace/plans');
+    localStorage.setItem(TABS_KEY, JSON.stringify({ tabs: [{ id: 'marketplace', label: 'NS Marketplace' }], activeTabId: 'marketplace', locations: { marketplace: '/marketplace/plans' } }));
     const { useTabsStore, marketplaceAt } = await loadFresh();
     expect(useTabsStore.getState().activeTabId).toBe('marketplace');
     expect(marketplaceAt()).toBe('/marketplace/plans');
@@ -89,8 +88,9 @@ describe('restoring old per-page marketplace tabs', () => {
     expect(first.marketplaceAt()).toBe('/marketplace/plans');
     // The migrated workspace replaced the old one in storage.
     expect(JSON.parse(localStorage.getItem(TABS_KEY)!)).toMatchObject({ tabs: [{ id: 'marketplace' }], activeTabId: 'marketplace' });
-    // Going to Access saves its page; no tab action follows.
-    saveLocation('/marketplace/access');
+    // Going to Access saves its address; no tab action follows.
+    first.useTabsStore.getState().rememberLocation('marketplace', '/marketplace/access');
+    expect(saved().locations).toEqual({ marketplace: '/marketplace/access' });
     const second = await loadFresh();
     expect(second.useTabsStore.getState().activeTabId).toBe('marketplace');
     expect(second.marketplaceAt()).toBe('/marketplace/access');
@@ -104,8 +104,17 @@ describe('restoring old per-page marketplace tabs', () => {
     const before = JSON.stringify({ ...localStorage });
     const restored = restoreWorkspace(storage);
     expect(restored.activeTabId).toBe('marketplace');
-    expect(JSON.parse(own.get(TABS_KEY)!)).toMatchObject({ tabs: [{ id: 'marketplace' }], activeTabId: 'marketplace' });
-    expect(JSON.parse(own.get(LOCATIONS_KEY)!)).toEqual({ marketplace: '/marketplace/access' });
+    expect(JSON.parse(own.get(TABS_KEY)!)).toMatchObject({ tabs: [{ id: 'marketplace' }], activeTabId: 'marketplace', locations: { marketplace: '/marketplace/access' } });
+    expect([...own.keys()]).toEqual([TABS_KEY]);
     expect(JSON.stringify({ ...localStorage })).toBe(before);
+  });
+
+  it('keeps the old snapshot whole when saving the migrated one fails, and migrates it again next time', async () => {
+    const { restoreWorkspace } = await import('../src/ui/stores/tabs.js');
+    const old = JSON.stringify({ tabs: [{ id: 'marketplace-plans', label: 'Plans' }], activeTabId: 'marketplace-plans' });
+    const full = { getItem: () => old, setItem: () => { throw new Error('full'); } };
+    const first = restoreWorkspace(full);
+    expect(first).toMatchObject({ activeTabId: 'marketplace', locations: { marketplace: '/marketplace/plans' } });
+    expect(restoreWorkspace(full)).toEqual(first);
   });
 });

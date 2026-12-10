@@ -1,6 +1,5 @@
 import { create } from 'zustand';
-import { MARKETPLACE_TAB, MARKETPLACE_TABS, marketplacePageOfLegacyTabId, type MarketplacePage } from '../marketplace/tabs.js';
-import { saveTabLocations } from '../lib/tabLocations.js';
+import { MARKETPLACE_TAB, MARKETPLACE_PAGES, type MarketplacePage } from '../marketplace/tabs.js';
 
 /**
  * Centre tabs — the things you're working on (DESIGN.md, Navigation).
@@ -35,17 +34,33 @@ interface TabsState {
   closeTabsToRight: (id: string) => void;
   reopenTab: (id?: string) => void;
   renameTab: (id: string, label: string) => void;
+  /** Tab id → the address it reopens at after a reload; lib/tabLocations decides which tabs keep one. */
+  locations: Record<string, string>;
+  rememberLocation: (id: string, location: string) => void;
 }
 
 export const DASHBOARD_TAB: CenterTab = { id: 'dashboard', label: 'Dashboard', closable: false };
 export const TABS_STORAGE_KEY = 'dkg-tabs-v1';
 const RECENT_LIMIT = 10;
 
-interface Persisted { tabs: CenterTab[]; activeTabId: string; recentlyClosed: CenterTab[] }
+/** The saved workspace: one snapshot, tab addresses included. */
+interface Persisted { tabs: CenterTab[]; activeTabId: string; recentlyClosed: CenterTab[]; locations: Record<string, string> }
 
-/** A saved workspace, and the marketplace page its old per-page tabs pointed at, if it had any. */
-/** A restored workspace, and the tab addresses its migration found (lib/tabLocations saves them). */
-interface Restored extends Persisted { locations: Record<string, string> }
+/**
+ * Old per-page marketplace tab ids and the page each stood for. Before one tab, each page had its
+ * own; a workspace saved then can still hold them. Only the migration below reads this.
+ */
+const LEGACY_MARKETPLACE_TABS: Readonly<Record<string, MarketplacePage>> = {
+  'marketplace-browse': 'browse',
+  'marketplace-plans': 'plans',
+  'marketplace-access': 'access',
+  'marketplace-operate': 'operate',
+};
+const legacyPage = (id: string): MarketplacePage | null => (Object.hasOwn(LEGACY_MARKETPLACE_TABS, id) ? LEGACY_MARKETPLACE_TABS[id] : null);
+
+const decodeLocations = (value: unknown): Record<string, string> => (value && typeof value === 'object' && !Array.isArray(value)
+  ? Object.fromEntries(Object.entries(value).filter((e): e is [string, string] => typeof e[1] === 'string'))
+  : {});
 
 /** Saved tabs for places that no longer exist. */
 const RETIRED_TAB_IDS = new Set(['agent-hub']);
@@ -85,42 +100,44 @@ const validTabs = (value: unknown): CenterTab[] => (Array.isArray(value) ? value
  * The one migration of a workspace saved before the NS Marketplace pages shared one tab. Old
  * per-page tabs (open and recently closed) become the one marketplace tab, which the generic
  * decoder then keeps once, in the place of the first. Only records the decoder accepts count.
- * The tab's address is the page of the active marketplace tab (the one tab's own id was
- * Overview's), else of the first open one, else of the most recently closed one. A workspace with
- * no old tab is returned as it is, with no address, so an address saved since then stands.
+ * The tab's saved address, part of the same snapshot, is the page of the active marketplace tab
+ * (the one tab's own id was Overview's), else of the first open one, else of the most recently
+ * closed one. A workspace with no old tab is returned as it is, so an address saved since stands.
  */
-export function migrateMarketplaceTabs(record: Record<string, unknown>): { record: Record<string, unknown>; locations: Record<string, string> } {
+export function migrateMarketplaceTabs(record: Record<string, unknown>): Record<string, unknown> {
   const open = validTabs(record.tabs);
   const closed = validTabs(record.recentlyClosed);
-  if (![...open, ...closed].some((t) => marketplacePageOfLegacyTabId(t.id))) return { record, locations: {} };
-  const pageOf = (id: string): MarketplacePage | null => (id === MARKETPLACE_TAB.id ? 'overview' : marketplacePageOfLegacyTabId(id));
+  if (![...open, ...closed].some((t) => legacyPage(t.id))) return record;
+  const pageOf = (id: string): MarketplacePage | null => (id === MARKETPLACE_TAB.id ? 'overview' : legacyPage(id));
   const savedActive = typeof record.activeTabId === 'string' && open.some((t) => t.id === record.activeTabId) ? record.activeTabId : '';
   const firstPage = (tabs: CenterTab[]) => tabs.map((t) => pageOf(t.id)).find((p): p is MarketplacePage => p !== null) ?? null;
   const page = pageOf(savedActive) ?? firstPage(open) ?? firstPage(closed) ?? 'overview';
   const one = (t: CenterTab): CenterTab => (pageOf(t.id) ? { ...MARKETPLACE_TAB, closable: true } : t);
   return {
-    record: { tabs: open.map(one), activeTabId: pageOf(savedActive) ? MARKETPLACE_TAB.id : record.activeTabId, recentlyClosed: closed.map(one) },
-    locations: { [MARKETPLACE_TAB.id]: MARKETPLACE_TABS[page].path },
+    tabs: open.map(one),
+    activeTabId: pageOf(savedActive) ? MARKETPLACE_TAB.id : record.activeTabId,
+    recentlyClosed: closed.map(one),
+    locations: { ...decodeLocations(record.locations), [MARKETPLACE_TAB.id]: MARKETPLACE_PAGES[page].path },
   };
 }
 
 /** Read the saved workspace, migrated (migrateMarketplaceTabs); always returns a valid state with the dashboard first. */
-export function loadPersistedTabs(storage: Pick<Storage, 'getItem'> | null = safeStorage()): Restored {
-  const fallback: Restored = { tabs: [DASHBOARD_TAB], activeTabId: 'dashboard', recentlyClosed: [], locations: {} };
+export function loadPersistedTabs(storage: Pick<Storage, 'getItem'> | null = safeStorage()): Persisted {
+  const fallback: Persisted = { tabs: [DASHBOARD_TAB], activeTabId: 'dashboard', recentlyClosed: [], locations: {} };
   if (!storage) return fallback;
   try {
     const raw = storage.getItem(TABS_STORAGE_KEY);
     if (!raw) return fallback;
     const parsed: unknown = JSON.parse(raw);
     if (typeof parsed !== 'object' || parsed === null) return fallback;
-    const { record, locations } = migrateMarketplaceTabs(parsed as Record<string, unknown>);
+    const record = migrateMarketplaceTabs(parsed as Record<string, unknown>);
     const seen = new Set<string>([DASHBOARD_TAB.id]);
     const tabs = [DASHBOARD_TAB, ...decodeTabList(record.tabs, seen)];
     const active = record.activeTabId;
     const activeTabId = typeof active === 'string' && tabs.some((t) => t.id === active) ? active : DASHBOARD_TAB.id;
     // A recently closed tab that is open again (or listed twice) is dropped.
     const recentlyClosed = decodeTabList(record.recentlyClosed, seen, RECENT_LIMIT);
-    return { tabs, activeTabId, recentlyClosed, locations };
+    return { tabs, activeTabId, recentlyClosed, locations: decodeLocations(record.locations) };
   } catch {
     return fallback;
   }
@@ -141,6 +158,7 @@ function persist(state: Persisted, storage: Pick<Storage, 'setItem'> | null = sa
       tabs: state.tabs.filter((t) => t.id !== 'dashboard'),
       activeTabId: state.activeTabId,
       recentlyClosed: state.recentlyClosed,
+      locations: state.locations,
     }));
   } catch {
     // Storage full or blocked: the workspace just won't survive a refresh.
@@ -153,17 +171,14 @@ function remember(recent: CenterTab[], closed: CenterTab[]): CenterTab[] {
 }
 
 /**
- * Restore the saved workspace from one storage, which also takes the migration's writes. When it
- * held old per-page marketplace tabs, the one tab's address is saved (lib/tabLocations) and the
- * migrated workspace is saved over the old one, so the migration happens once: a page chosen
- * later isn't overwritten at the next start.
+ * Restore the saved workspace from one storage and save the restored snapshot back to it in one
+ * write. A migrated workspace is then stored migrated, so the migration happens once and a page
+ * chosen later isn't overwritten at the next start; if the write fails, the old snapshot stays
+ * whole and is migrated again next time.
  */
 export function restoreWorkspace(storage: Pick<Storage, 'getItem' | 'setItem'> | null = safeStorage()): Persisted {
-  const { locations, ...restored } = loadPersistedTabs(storage);
-  if (Object.keys(locations).length > 0) {
-    saveTabLocations(locations, storage);
-    persist(restored, storage);
-  }
+  const restored = loadPersistedTabs(storage);
+  persist(restored, storage);
   return restored;
 }
 
@@ -173,6 +188,12 @@ export const useTabsStore = create<TabsState>((set, get) => ({
   tabs: initial.tabs,
   activeTabId: initial.activeTabId,
   recentlyClosed: initial.recentlyClosed,
+  locations: initial.locations,
+
+  rememberLocation: (id, location) => {
+    if (get().locations[id] === location) return;
+    set({ locations: { ...get().locations, [id]: location } });
+  },
 
   openTab: (tab) => {
     const { tabs, activeTabId, recentlyClosed } = get();
@@ -264,4 +285,4 @@ export const useTabsStore = create<TabsState>((set, get) => ({
   },
 }));
 
-useTabsStore.subscribe((s) => persist({ tabs: s.tabs, activeTabId: s.activeTabId, recentlyClosed: s.recentlyClosed }));
+useTabsStore.subscribe((s) => persist({ tabs: s.tabs, activeTabId: s.activeTabId, recentlyClosed: s.recentlyClosed, locations: s.locations }));

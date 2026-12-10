@@ -6,7 +6,7 @@
  * Anything else round-trips through `/open/<encoded tab id>`.
  */
 import { PLACES, decodeTabId, type PlaceId } from './tab-target.js';
-import { MARKETPLACE_TAB, MARKETPLACE_TABS, marketplaceEnabled, marketplacePageAt } from '../marketplace/tabs.js';
+import { MARKETPLACE_TAB, MARKETPLACE_PAGES, marketplaceEnabled, marketplacePageAt } from '../marketplace/tabs.js';
 
 export interface TabRoute { id: string; label: string }
 
@@ -20,7 +20,7 @@ const dec = (s: string) => { try { return decodeURIComponent(s); } catch { retur
 
 /** A tab's own address (the marketplace tab's: Overview). Where a tab was last is lib/tabLocations. */
 export function tabIdToPath(id: string): string {
-  if (id === MARKETPLACE_TAB.id) return MARKETPLACE_TABS.overview.path;
+  if (id === MARKETPLACE_TAB.id) return MARKETPLACE_PAGES.overview.path;
   const t = decodeTabId(id);
   switch (t.kind) {
     case 'place': return PLACES[t.id].path;

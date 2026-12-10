@@ -1,35 +1,26 @@
 // The marketplace section's pages and their deep-link paths. Every page opens
 // in one centre tab, "NS Marketplace" (MARKETPLACE_TAB): the sidebar rows and
 // in-page links go to the page's address, and the address alone decides the
-// page shown (hooks/useShellRouting remembers the last one for the tab). Overview is the section's own page, at its root;
+// page shown (lib/tabLocations remembers the last one for the tab). Overview is the section's own page, at its root;
 // Browse, Plans and Operate hold sub-pages (subpages.ts), tabs inside the page.
-export const MARKETPLACE_TABS = {
-  overview: { id: 'marketplace', label: 'NS Marketplace', path: '/marketplace' },
-  browse: { id: 'marketplace-browse', label: 'Browse', path: '/marketplace/browse' },
-  plans: { id: 'marketplace-plans', label: 'Plans', path: '/marketplace/plans' },
-  access: { id: 'marketplace-access', label: 'Access', path: '/marketplace/access' },
-  operate: { id: 'marketplace-operate', label: 'Operate', path: '/marketplace/operate' },
+export const MARKETPLACE_PAGES = {
+  overview: { label: 'NS Marketplace', path: '/marketplace' },
+  browse: { label: 'Browse', path: '/marketplace/browse' },
+  plans: { label: 'Plans', path: '/marketplace/plans' },
+  access: { label: 'Access', path: '/marketplace/access' },
+  operate: { label: 'Operate', path: '/marketplace/operate' },
 } as const;
 
-export type MarketplacePage = keyof typeof MARKETPLACE_TABS;
-const PAGES = Object.keys(MARKETPLACE_TABS) as MarketplacePage[];
+export type MarketplacePage = keyof typeof MARKETPLACE_PAGES;
+const PAGES = Object.keys(MARKETPLACE_PAGES) as MarketplacePage[];
 
 /** The one centre tab every marketplace page opens in. */
-export const MARKETPLACE_TAB = { id: MARKETPLACE_TABS.overview.id, label: MARKETPLACE_TABS.overview.label } as const;
-
-/**
- * The page an old per-page tab id stands for, or null for any other id. Before one tab, each page
- * had its own; a workspace saved then can still hold them. Restoring it turns them into the one
- * tab (stores/tabs), so nothing past the restore sees these ids.
- */
-export function marketplacePageOfLegacyTabId(id: string): MarketplacePage | null {
-  return PAGES.find((k) => k !== 'overview' && MARKETPLACE_TABS[k].id === id) ?? null;
-}
+export const MARKETPLACE_TAB = { id: 'marketplace', label: 'NS Marketplace' } as const;
 
 /** The page a path stands for, or null when it isn't a marketplace path. */
 export function marketplacePageAt(pathname: string): MarketplacePage | null {
   const path = pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname;
-  return PAGES.find((k) => MARKETPLACE_TABS[k].path === path) ?? null;
+  return PAGES.find((k) => MARKETPLACE_PAGES[k].path === path) ?? null;
 }
 
 /** The page the marketplace tab shows: the page the address names while the tab is active, or null. The address is the one source. */

@@ -7,7 +7,7 @@ import { Check, X } from 'lucide-react';
 import { copy, type CopyKey } from './copy.generated.js';
 import { isMarketplaceError } from './api/client.js';
 import { fmtTrac, fmtTracGrouped } from './amounts.js';
-import { MARKETPLACE_TABS } from './tabs.js';
+import { MARKETPLACE_PAGES } from './tabs.js';
 import { useSubpages, type Subpage, type SubpageParent } from './subpages.js';
 import { useOpenMarketplacePage } from '../lib/shellNavigation.js';
 import { PageHeader } from '../components/ds/PageHeader.js';
@@ -54,11 +54,11 @@ export function CoreNodeChecks({ items }: { items: CoreNodeCheck[] }): React.Rea
 
 /** Each Marketplace page: its tab (whose label is the title, unless the page names its own) and its one-line purpose. */
 const PAGES = {
-  overview: { testId: 'mkt-overview', tab: MARKETPLACE_TABS.overview, title: 'page.overview.title', desc: 'page.overview.desc' },
-  browse: { testId: 'mkt-marketplace', tab: MARKETPLACE_TABS.browse, desc: 'page.browse.desc' },
-  plans: { testId: 'mkt-plans', tab: MARKETPLACE_TABS.plans, desc: 'page.plans.desc' },
-  access: { testId: 'mkt-access', tab: MARKETPLACE_TABS.access, desc: 'page.access.desc' },
-  operate: { testId: 'mkt-operate', tab: MARKETPLACE_TABS.operate, desc: 'page.operate.desc' },
+  overview: { testId: 'mkt-overview', page: MARKETPLACE_PAGES.overview, title: 'page.overview.title', desc: 'page.overview.desc' },
+  browse: { testId: 'mkt-marketplace', page: MARKETPLACE_PAGES.browse, desc: 'page.browse.desc' },
+  plans: { testId: 'mkt-plans', page: MARKETPLACE_PAGES.plans, desc: 'page.plans.desc' },
+  access: { testId: 'mkt-access', page: MARKETPLACE_PAGES.access, desc: 'page.access.desc' },
+  operate: { testId: 'mkt-operate', page: MARKETPLACE_PAGES.operate, desc: 'page.operate.desc' },
 } as const satisfies Record<string, { testId: string; tab: { label: string }; title?: CopyKey; desc: CopyKey }>;
 
 /**
@@ -72,7 +72,7 @@ export function MarketplacePage({ page, state, clock, children }: { page: keyof 
   return (
     <div className="mkt-frame" data-testid={p.testId} data-state={state}>
       <FixtureBanner />
-      <PageHeader title={'title' in p ? copy(p.title) : p.tab.label} description={copy(p.desc)} />
+      <PageHeader title={'title' in p ? copy(p.title) : p.page.label} description={copy(p.desc)} />
       <EpochClock note={clock} />
       <RestartNotice />
       {children}
@@ -275,7 +275,7 @@ export function useLoad<T>(load: () => Promise<T>): Loaded<T> {
 export const sellerName = (identityId: number): string => copy('seller.name', { id: identityId });
 
 /** Open another marketplace tab in the centre panel, on one of its sub-pages when named. */
-export function useMarketplaceNav(): <T extends keyof typeof MARKETPLACE_TABS>(tab: T, sub?: T extends SubpageParent ? Subpage<T> : never) => void {
+export function useMarketplaceNav(): <T extends keyof typeof MARKETPLACE_PAGES>(tab: T, sub?: T extends SubpageParent ? Subpage<T> : never) => void {
   const open = useSubpages((s) => s.open);
   const openMarketplacePage = useOpenMarketplacePage();
   return (tab, sub) => {
