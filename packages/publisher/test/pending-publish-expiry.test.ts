@@ -139,6 +139,65 @@ describe('default pending publish recovery and expiry', () => {
     } finally { await owner.stop(); }
   });
 
+  it('arms recovery expiry at its original deadline without protected retry timers', async () => {
+    vi.useFakeTimers();
+    const store = new OxigraphStore();
+    const handler = new PublishHandler(store, new TypedEventBus(), { confirmationRecovery: 'enabled',
+      journal: { load: async () => [journalEntry()], save: async () => {} } as never });
+    const owner = new ChainEventPoller({ chain: makeChain({ head: 18_000 }).adapter, publishHandler: handler });
+    try {
+      await handler.restorePendingPublishes(); await poll(owner);
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(600_000); await poll(owner);
+      expect(vi.getTimerCount()).toBe(1);
+      await vi.advanceTimersByTimeAsync(2_999_999);
+      expect(handler.hasPendingPublishes).toBe(true);
+      await vi.advanceTimersByTimeAsync(2);
+      expect(handler.hasPendingPublishes).toBe(false);
+    } finally { await owner.stop(); await store.close(); }
+  });
+
+  it('preserves cancellation while confirmation is still promoting data', async () => {
+    vi.useFakeTimers();
+    const store = new OxigraphStore();
+    const handler = new PublishHandler(store, new TypedEventBus());
+    const owner = new ChainEventPoller({ chain: new MockChainAdapter(), publishHandler: handler });
+    const promotion = gate(); const entered = gate();
+    let confirmation: Promise<boolean> | undefined;
+    try {
+      expect(decodePublishAck(await handler.handlePublish(publish, 'peer')).accepted).toBe(true);
+      const remove = store.delete.bind(store);
+      vi.spyOn(store, 'delete').mockImplementationOnce(async (...args) => {
+        entered.release(); await promotion.promise; return remove(...args);
+      });
+      confirmation = handler.confirmPublish(ual); await entered.promise;
+      handler.completePendingConfirmationRecovery(handler.pendingConfirmationScan.revision);
+      await vi.advanceTimersByTimeAsync(3_600_001);
+      await expect(store.query('ASK { GRAPH ?g { <urn:expiry> <urn:p> "retained" } }')).resolves.toMatchObject({ value: true });
+      promotion.release(); expect(await confirmation).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { promotion.release(); await confirmation; await owner.stop(); await store.close(); }
+  });
+
+  it('pauses ordinary expiry and resumes at the original deadline', async () => {
+    vi.useFakeTimers();
+    const store = new OxigraphStore();
+    const handler = new PublishHandler(store, new TypedEventBus());
+    const owner = new ChainEventPoller({ chain: new MockChainAdapter(), publishHandler: handler });
+    try {
+      expect(decodePublishAck(await handler.handlePublish(publish, 'peer')).accepted).toBe(true);
+      await owner.start(); await owner.waitForCurrentPoll();
+      await vi.advanceTimersByTimeAsync(60_000); await owner.stop();
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(1_740_000);
+      await owner.start(); await owner.waitForCurrentPoll();
+      await vi.advanceTimersByTimeAsync(1_799_999);
+      expect(handler.hasPendingPublishes).toBe(true);
+      await vi.advanceTimersByTimeAsync(2);
+      expect(handler.hasPendingPublishes).toBe(false);
+    } finally { await owner.stop(); await store.close(); }
+  });
+
   it.each(['cleanup', 'journal'] as const)('stop drains both active cleanup and journal writes when %s releases first', async first => {
     vi.useFakeTimers();
     const cleanup = gate(); const journal = gate(); const cleanupEntered = gate(); const journalEntered = gate();

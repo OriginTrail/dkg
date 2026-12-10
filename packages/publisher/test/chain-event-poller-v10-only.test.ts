@@ -1,3 +1,4 @@
+import { markPending } from './helpers/chain-event-lane-fixture.js';
 /**
  * Regression — ChainEventPoller V10-only event subscriptions.
  *
@@ -38,9 +39,7 @@ describe('ChainEventPoller — V10-only event subscriptions', () => {
     const { adapter, filters } = makeRecordingChain(1000);
     const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus());
     // sentinel pending publish forces a real poll
-    (handler as unknown as { pendingPublishes: Map<string, unknown> }).pendingPublishes.set(
-      's', { expectedMerkleRoot: new Uint8Array(32) } as never,
-    );
+    markPending(handler, false);
 
     const poller = new ChainEventPoller({
       chain: adapter,

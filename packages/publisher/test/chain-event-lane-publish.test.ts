@@ -1,3 +1,4 @@
+import { pendingRegistry } from './helpers/chain-event-lane-fixture.js';
 import { TypedEventBus } from '@origintrail-official/dkg-core';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { describe, expect, it } from 'vitest';
@@ -82,11 +83,7 @@ describe('ChainEventPoller publish', () => {
       await poller.waitForCurrentPoll();
       await poller.stop();
     } finally {
-      const pending = (handler as unknown as {
-        pendingPublishes: Map<string, { timeout: ReturnType<typeof setTimeout> }>;
-      }).pendingPublishes;
-      for (const entry of pending.values()) clearTimeout(entry.timeout);
-      pending.clear();
+      await handler.pausePendingExpiry();
     }
 
     expect(filters).toHaveLength(1);
@@ -200,9 +197,7 @@ describe('ChainEventPoller publish', () => {
     const handler = makeHandler();
     markPending(handler, true);
     markPending(handler, false, 1_999_950);
-    const pending = (handler as unknown as {
-      pendingPublishes: Map<string, { restoredFromJournal: boolean }>;
-    }).pendingPublishes;
+    const pending = pendingRegistry(handler);
     const confirmed: number[] = [];
     (handler as unknown as { confirmByMerkleRoot: (...args: unknown[]) => Promise<boolean> }).confirmByMerkleRoot = async (merkleRoot) => {
       const root = merkleRoot as Uint8Array;

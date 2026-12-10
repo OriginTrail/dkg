@@ -198,7 +198,7 @@ export class PublishHandler {
 
   /** Explicitly persist deferred capability binding before any recovery scan. */
   async initializePendingConfirmationRecovery(): Promise<void> {
-    if (!this.pendingPublishes.consumePolicyChange()) return;
+    if (!this.pendingPublishes.initializeRecoveryPolicy()) return;
     this.persistJournal();
     await this.journalWriteQueue;
   }

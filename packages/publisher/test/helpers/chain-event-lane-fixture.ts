@@ -1,3 +1,5 @@
+import { afterEach } from 'vitest';
+import type { PendingPublishRegistry, PendingPublish } from '../../src/pending-publish.js';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { TypedEventBus } from '@origintrail-official/dkg-core';
 import type {
@@ -55,12 +57,31 @@ export function makeHandler(): PublishHandler {
   return new PublishHandler(new OxigraphStore(), new TypedEventBus(), { confirmationRecovery: 'enabled' });
 }
 
+const pendingFixtureHandlers = new Set<PublishHandler>();
+afterEach(async () => {
+  await Promise.all([...pendingFixtureHandlers].map(handler => handler.pausePendingExpiry()));
+  pendingFixtureHandlers.clear();
+});
+
+/** Test-only access retains the production registry type and admission contract. */
+export function pendingRegistry(handler: PublishHandler): PendingPublishRegistry {
+  return (handler as unknown as { pendingPublishes: PendingPublishRegistry }).pendingPublishes;
+}
+
 export function markPending(handler: PublishHandler, restoredFromJournal: boolean, confirmationBlockLowerBound?: number): void {
-  (handler as unknown as { pendingPublishes: Map<string, unknown> }).pendingPublishes.set(
-    restoredFromJournal ? 'restored' : 'live',
-    { expectedMerkleRoot: new Uint8Array(32), restoredFromJournal, confirmationBound: confirmationBlockLowerBound === undefined ? undefined
-      : { kind: 'canonical-transaction-v1', blockNumber: confirmationBlockLowerBound } },
-  );
+  const registry = pendingRegistry(handler);
+  const ual = restoredFromJournal ? 'restored' : 'live';
+  const pending: PendingPublish = {
+    ual, contextGraphId: 'contextGraph-1', dataQuads: [], metadataQuads: [],
+    expectedPublisherAddress: '0x' + '11'.repeat(20), expectedMerkleRoot: new Uint8Array(32),
+    expectedStartKAId: 1n, expectedEndKAId: 1n, expectedChainId: 'mock:0', rootEntities: [],
+    createdAt: Date.now(), restoredFromJournal,
+    confirmationBound: confirmationBlockLowerBound === undefined ? undefined
+      : { kind: 'canonical-transaction-v1', blockNumber: confirmationBlockLowerBound },
+  };
+  registry.set(ual, pending, { dueAt: pending.createdAt + 3_600_000,
+    expire: async () => { registry.delete(ual); } });
+  pendingFixtureHandlers.add(handler);
 }
 
 export function journalEntry(overrides: Partial<JournalEntry> = {}): JournalEntry {

@@ -57,14 +57,16 @@ export type PendingConfirmationRecoveryPolicy = 'automatic' | 'enabled' | 'disab
 
 interface PendingExpiry {
   expire(): Promise<void>;
-  dueAt: number;
+  readonly dueAt: number;
   timer?: ReturnType<typeof setTimeout>;
+  running: boolean;
+  cancelled: boolean;
 }
 interface PendingRecord {
   pending: PendingPublish;
   admittedRevision: number;
   recoveryCompleted: boolean;
-  expiry?: PendingExpiry;
+  expiry: PendingExpiry;
 }
 
 /** Owns admission, recovery protection and expiry by stable UAL. */
@@ -88,10 +90,14 @@ export class PendingPublishRegistry {
     this.liveHeadAvailable = available;
     this.recoveryPolicyDirty = true;
   }
-  consumePolicyChange(): boolean {
-    const dirty = this.recoveryPolicyDirty;
+  initializeRecoveryPolicy(): boolean {
+    if (!this.recoveryPolicyDirty) return false;
     this.recoveryPolicyDirty = false;
-    return dirty;
+    for (const [ual, record] of this.entries) {
+      this.clearExpiryTimer(record);
+      this.arm(ual, record);
+    }
+    return true;
   }
   requiresRecovery(persisted: boolean): boolean {
     return this.effectivePolicy === 'enabled' || (this.effectivePolicy === 'preserve-persisted' && persisted);
@@ -104,23 +110,23 @@ export class PendingPublishRegistry {
   }
   private arm(ual: string, record: PendingRecord): void {
     const expiry = record.expiry;
-    if (this.paused || !expiry) return;
+    if (this.paused || expiry.cancelled || this.protected(record) || expiry.timer !== undefined || expiry.running) return;
     expiry.timer = setTimeout(() => {
       expiry.timer = undefined;
       if (this.paused || this.entries.get(ual) !== record) return;
-      if (this.protected(record)) {
-        expiry.dueAt = Date.now() + 60_000;
-        this.arm(ual, record);
-        return;
-      }
+      if (this.protected(record)) return;
+      expiry.running = true;
       const running = Promise.resolve().then(() => expiry.expire());
       this.activeExpirations.add(running);
-      void running.finally(() => this.activeExpirations.delete(running)).catch(() => {});
+      void running.finally(() => {
+        expiry.running = false;
+        this.activeExpirations.delete(running);
+      }).catch(() => {});
     }, Math.max(1, expiry.dueAt - Date.now()));
   }
   async pauseExpiry(): Promise<void> {
     this.paused = true;
-    for (const ual of this.entries.keys()) this.cancelExpiry(ual);
+    for (const record of this.entries.values()) this.clearExpiryTimer(record);
     await Promise.allSettled(this.activeExpirations);
   }
   resumeExpiry(): void {
@@ -129,8 +135,14 @@ export class PendingPublishRegistry {
     for (const [ual, record] of this.entries) this.arm(ual, record);
   }
   cancelExpiry(ual: string): void {
-    const expiry = this.entries.get(ual)?.expiry;
-    if (expiry) { clearTimeout(expiry.timer); expiry.timer = undefined; }
+    const record = this.entries.get(ual);
+    if (!record) return;
+    record.expiry.cancelled = true;
+    this.clearExpiryTimer(record);
+  }
+  private clearExpiryTimer(record: PendingRecord): void {
+    clearTimeout(record.expiry.timer);
+    record.expiry.timer = undefined;
   }
   get size() { return this.entries.size; }
   get(ual: string) { const record = this.entries.get(ual); return record && this.value(record); }
@@ -139,20 +151,21 @@ export class PendingPublishRegistry {
   *[Symbol.iterator](): IterableIterator<[string, PendingPublish]> {
     for (const [ual, record] of this.entries) yield [ual, this.value(record)];
   }
-  set(ual: string, pending: PendingPublish, expiry: Omit<PendingExpiry, 'timer'>): void {
+  set(ual: string, pending: PendingPublish, expiry: Omit<PendingExpiry, 'timer' | 'running' | 'cancelled'>): void {
     this.cancelExpiry(ual);
-    const record = { pending, admittedRevision: ++this.revision, recoveryCompleted: false,
-      ...(expiry ? { expiry: { ...expiry } } : {}) };
+    const record: PendingRecord = { pending, admittedRevision: ++this.revision,
+      recoveryCompleted: false, expiry: { ...expiry, running: false, cancelled: false } };
     this.entries.set(ual, record);
     this.arm(ual, record);
   }
   clear(): void { for (const ual of this.entries.keys()) this.delete(ual); }
   completeRecovery(revision: number): boolean {
     let changed = false;
-    for (const record of this.entries.values()) {
+    for (const [ual, record] of this.entries) {
       if (record.admittedRevision > revision) continue;
       changed ||= this.protected(record);
       record.recoveryCompleted = true;
+      this.arm(ual, record);
     }
     return changed;
   }

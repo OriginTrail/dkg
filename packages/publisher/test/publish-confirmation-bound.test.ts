@@ -312,7 +312,7 @@ describe('publish confirmation range and journal', () => {
     } finally { await handler.pausePendingExpiry(); }
   });
 
-  it('pauses recurring expiry on poller shutdown and resumes it on the same handler', async () => {
+  it('suspends protected expiry and arms it on recovery after restarting the same handler', async () => {
     vi.useFakeTimers();
     let rows = [journalEntry({ createdAt: Date.now() - 7_200_000, awaitingConfirmationRecovery: true })];
     const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), { confirmationRecovery: 'enabled',
@@ -323,7 +323,7 @@ describe('publish confirmation range and journal', () => {
       await handler.restorePendingPublishes(); await owner.start(); await owner.waitForCurrentPoll();
       await vi.advanceTimersByTimeAsync(2);
       expect(handler.hasPendingPublishes).toBe(true);
-      expect(vi.getTimerCount()).toBe(2); // poll interval plus deferred expiry
+      expect(vi.getTimerCount()).toBe(1); // only the poll interval; recovery owns expiry release
       await owner.stop();
       expect(vi.getTimerCount()).toBe(0);
       expect(rows[0].awaitingConfirmationRecovery).toBe(true);
