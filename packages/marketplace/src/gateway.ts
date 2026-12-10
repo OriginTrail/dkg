@@ -366,15 +366,27 @@ export class Gateway {
    */
   async tick(): Promise<void> {
     const { epoch } = await this.deps.chain.getEpochTimes();
-    const open = this.ledger.unlandedOf(epoch);
-    const used = await this.usedOf(open);
-    for (const r of open) if (used.has(r.callId)) this.ledger.landed(r);
-    this.seenLanded();
+    await this.landedIn(epoch);
     // An ended epoch takes no more receipts: what did not land by then never will.
     const ended = this.ledger.keyHeldBefore(epoch);
     const landed = await this.usedOf(ended);
     for (const r of ended) if (!landed.has(r.callId)) this.ledger.releaseCall(r);
     for (const e of this.ledger.epochsBefore(epoch - 1)) await this.finalize(e);
+  }
+
+  /**
+   * Which of the running epoch's calls landed, read now from their nonces: the job's first step, and what the buyer
+   * has the gateway do before it decides an automatic top-up, so a call that landed since the job looked counts once.
+   */
+  async look(): Promise<void> {
+    await this.landedIn((await this.deps.chain.getEpochTimes()).epoch);
+  }
+
+  private async landedIn(epoch: number): Promise<void> {
+    const open = this.ledger.unlandedOf(epoch);
+    const used = await this.usedOf(open);
+    for (const r of open) if (used.has(r.callId)) this.ledger.landed(r);
+    this.seenLanded();
   }
 
   /**

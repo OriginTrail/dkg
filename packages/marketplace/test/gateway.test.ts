@@ -722,6 +722,21 @@ describe('landing, reconciliation and pruning', () => {
     expect(looked).toBe(true);
   });
 
+  it('looks which calls landed when asked, the first step of its tick, without the rest of it', async () => {
+    // 1,000 wei: the soft ceiling is 950, and a call costs 120 and may cost 620.
+    await setUp(1_000n);
+    expect((await call()).status).toBe(200);
+    expect((await call()).status).toBe(200);
+    laterBy(31);
+    await landAll();
+    expect(body(await call()).error.code).toBe('soft_ceiling');
+    const tick = vi.spyOn(gateway, 'tick');
+    await gateway.look();
+    // The two that landed leave the held value: a call fits again.
+    expect((await call()).status).toBe(200);
+    expect(tick).not.toHaveBeenCalled();
+  });
+
   it('keeps a revocation when it folds the keys', async () => {
     await setUp();
     const { key } = await keys.make({ label: 'revoked', budget: 1n, services: null, rps: 1, expiresAt: null }, 5);

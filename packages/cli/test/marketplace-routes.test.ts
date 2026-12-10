@@ -248,6 +248,11 @@ describe('the catalog routes', () => {
     expect((await api('GET', '/api/marketplace/plan')).body).toMatchObject({
       topUps: { epoch, services: [{ serviceId: A, own: String(10n * TRAC), toppedUp: '0', limit: String(10n * TRAC) }] },
     });
+    // Before it decides a top-up, the buyer has the gateway look again which calls landed.
+    const look = vi.spyOn(Gateway.prototype, 'look');
+    await buyer!.tick();
+    expect(look).toHaveBeenCalledTimes(1);
+    look.mockRestore();
     await started.stop();
   });
 });

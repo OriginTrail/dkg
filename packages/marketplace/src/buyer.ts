@@ -222,6 +222,8 @@ export class Buyer {
   readonly topUps = new Map<number, { at: number; refusal: { code: string; args: string[] } | null }>();
   /** The node's calls, which automatic top-ups read; none until attached (`useCalls`). */
   private calls: BuyerCalls | undefined;
+  /** The gateway's look which of those calls landed, run before each automatic top-up is decided. */
+  private look: (() => Promise<void>) | undefined;
   /** The services of an epoch whose limit was reported reached. */
   private capped = { epoch: 0, services: new Set<string>() };
   private queue: Promise<unknown> = Promise.resolve();
@@ -249,9 +251,14 @@ export class Buyer {
     this.deps.log?.(`[marketplace] ${message}`);
   }
 
-  /** Attach the node's calls (the gateway's ledger): automatic top-ups read them, and wait for them. */
-  useCalls(calls: BuyerCalls): void {
+  /**
+   * Attach the node's calls (the gateway's ledger): automatic top-ups read them, and wait for them. `look`, the
+   * gateway's own look which of them landed, runs right before each top-up is decided: a call that landed since the
+   * gateway's job last looked is then counted once, at what the chain shows.
+   */
+  useCalls(calls: BuyerCalls, look?: () => Promise<void>): void {
     this.calls = calls;
+    this.look = look;
   }
 
   /**
@@ -444,14 +451,16 @@ export class Buyer {
   }
 
   /**
-   * The running epoch's automatic top-up (the module comment), in the buyer's queue: its key looked up first, the
-   * budgets and calls read, the decision made, and the top-up sent, with nothing between them.
+   * The running epoch's automatic top-up (the module comment), in the buyer's queue: which calls landed looked at
+   * first, its key looked up, the budgets and calls read, the decision made, and the top-up sent, with nothing between
+   * them.
    */
   private async autoTopUp(plan: StandingPlan, times: EpochTimes): Promise<void> {
     const limit = topUpLimitAt(plan, times.epoch);
     if (!this.calls || limit <= 0) return;
     try {
       const sent = await this.exclusive(async () => {
+        await this.look?.();
         const read = await this.topUpUses(times);
         if (!read) return undefined;
         const keys = await this.topUpKeysNow();
