@@ -1,3 +1,4 @@
+import { withCatchupPreparation } from '../src/catchup-preparation.js';
 /**
  * `GET /api/sync/catchup-status?contextGraphId=<name hash>` and `?jobId=<id>`
  * through the real subscribe and query routes, a real agent, and a mock chain
@@ -156,13 +157,13 @@ async function nodeWithNameHashJob(options: { resolveDuringCatchup: boolean }) {
   const { chain, onChainId } = await privateGraphChain();
   const agent = await startNode(chain);
   const adopt = () => agent.adoptVerifiedContextGraphCleartext({ nameHash: NAME_HASH, onChainId }, CLEARTEXT, 'local');
-  daemonState.catchupRunner = {
+  daemonState.catchupRunner = withCatchupPreparation(agent, {
     run: async ({ contextGraphId }: { contextGraphId: string }) => {
       if (options.resolveDuringCatchup && contextGraphId === NAME_HASH) await adopt();
       return emptyRound();
     },
     close: async () => undefined,
-  } as any;
+  });
   const catchupTracker: CatchupTracker = { jobs: new Map(), latestByContextGraph: new Map() };
   const operator = await startRoute(agent, catchupTracker);
   const member = await startRoute(agent, catchupTracker, { agentAddress: MEMBER });
