@@ -119,7 +119,8 @@ describe('agent-owned durable catch-up admission', () => {
   it.each(['ordinary', 'recovery'] as const)('%s preserves the approved private member lane and distinguishes an empty attempt', async mode => {
     const f = durableHost(false, true);
     expect(await catchup(f.host, 'peer', 'cg', mode)).toMatchObject({ kind: 'attempted', result: { complete: false } });
-    expect(f.policy).toHaveBeenCalledOnce(); expect(f.membership).toHaveBeenCalledOnce();
+    expect(f.policy).toHaveBeenCalledTimes(mode === 'recovery' ? 2 : 1);
+    expect(f.membership).toHaveBeenCalledTimes(mode === 'recovery' ? 2 : 1);
     expect(mode === 'ordinary' ? f.physical : f.round).toHaveBeenCalledOnce();
   });
 
@@ -129,6 +130,21 @@ describe('agent-owned durable catch-up admission', () => {
     expect(await catchup(f.host, 'peer', 'cg', mode)).toMatchObject({ kind: 'not-attempted', reason: 'catalog-authoritative' });
     expect(f.policy).toHaveBeenCalledOnce();
   });
+
+  it.each(['primeCatchupConnections', 'ensurePeerAdmittedForRecovery'] as const)(
+    'refuses the first physical recovery action when catalog authority activates during %s', async hook => {
+      const f = durableHost(true, false);
+      Reflect.set(f.host, hook, async () => {
+        await Promise.resolve();
+        f.policy.mockReturnValue({ legacySyncAllowed: false });
+        return true;
+      });
+      expect(await catchup(f.host, 'peer', 'cg', 'recovery'))
+        .toMatchObject({ kind: 'not-attempted', reason: 'catalog-authoritative', slices: 0 });
+      expect(f.policy).toHaveBeenCalledTimes(2);
+      expect(f.round).not.toHaveBeenCalled(); expect(f.physical).not.toHaveBeenCalled();
+    },
+  );
 
   it('supersedes a queued legacy deferral immediately when catalog authority activates', async () => {
     const f = durableHost(true, false);
@@ -140,7 +156,7 @@ describe('agent-owned durable catch-up admission', () => {
     expect(joined).toEqual(refused);
     expect(refused).toMatchObject({ kind: 'not-attempted', reason: 'catalog-authoritative' });
     expect(refused.result.deferredBackpressure ?? 0).toBe(0);
-    expect(f.policy).toHaveBeenCalledTimes(2); expect(f.round).toHaveBeenCalledOnce();
+    expect(f.policy).toHaveBeenCalledTimes(3); expect(f.round).toHaveBeenCalledOnce();
     // Retirement removed the obsolete turn, so reactivation is not held by it.
     f.policy.mockReturnValue({ legacySyncAllowed: true });
     await catchup(f.host, 'peer', 'cg', 'recovery');
@@ -149,12 +165,12 @@ describe('agent-owned durable catch-up admission', () => {
 
   it('keeps attempted classification when catalog authority refuses a later action', async () => {
     const f = durableHost(false, false);
-    f.policy.mockReturnValueOnce({ legacySyncAllowed: true });
+    f.policy.mockReturnValueOnce({ legacySyncAllowed: true }).mockReturnValueOnce({ legacySyncAllowed: true });
     Reflect.get(f.host, 'node').libp2p.getConnections = () => [{ remotePeer: { toString: () => 'second-peer' } }];
     const result = await catchup(f.host, 'peer', 'cg', 'recovery');
     expect(result).toMatchObject({ kind: 'attempted', slices: 1 });
     expect(result).not.toHaveProperty('reason');
-    expect(f.policy).toHaveBeenCalledTimes(2); expect(f.round).toHaveBeenCalledOnce();
+    expect(f.policy).toHaveBeenCalledTimes(3); expect(f.round).toHaveBeenCalledOnce();
   });
 
   it('shares the graph owner refusal with concurrent recovery callers', async () => {

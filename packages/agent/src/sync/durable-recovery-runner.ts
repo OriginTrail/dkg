@@ -197,20 +197,18 @@ export class DurableRecoveryRunner {
     return this.coordinator.join({
       contextGraphId,
       runOwner: async owner => {
+        // Admission belongs to the graph owner, before either a cached deferral
+        // or peer discovery. Physical actions check it again after async work.
+        const admission = await dependencies.authorize?.();
+        if (admission?.kind === 'refused') {
+          this.turns.retire(contextGraphId);
+          owner.settle();
+          return { kind: 'not-attempted', reason: admission.reason, outcome: 'no-progress',
+            result: createIncompleteDurableSyncResult(), peerResults: [], slices: 0, safeOffset: 0 };
+        }
         if (this.turns.isDeferred(contextGraphId)) {
-          // A cached capacity refusal cannot outlive the authority of its lane.
-          const admission = await dependencies.authorize?.();
-          if (admission?.kind === 'refused') {
-            this.turns.retire(contextGraphId);
-            owner.settle();
-            return { kind: 'not-attempted', reason: admission.reason, outcome: 'no-progress',
-              result: createIncompleteDurableSyncResult(), peerResults: [], slices: 0, safeOffset: 0 };
-          }
-          // Authorization yields: a retry or slot handoff may have woken this graph.
-          if (this.turns.isDeferred(contextGraphId)) {
-            this.turns.setRetry(contextGraphId, retry);
-            return deferredExecution(input.options);
-          }
+          this.turns.setRetry(contextGraphId, retry);
+          return deferredExecution(input.options);
         }
         return this.runOwner(contextGraphId, input.options ?? {}, owner, dependencies, retry);
       },
@@ -278,10 +276,7 @@ export class DurableRecoveryRunner {
       accumulateProgress(execution.progressTotals, diagnostics);
     };
 
-    const finish = (
-      outcome: DurableRecoveryExecutionOutcome,
-      refusal?: Extract<DurableRecoveryRunAdmission, { kind: 'refused' }>,
-    ): DurableRecoveryExecution => {
+    const finish = (outcome: DurableRecoveryExecutionOutcome): DurableRecoveryExecution => {
       owner.settle();
       for (const continuation of metaContinuations.values()) {
         if (continuation.state) {
@@ -312,7 +307,7 @@ export class DurableRecoveryRunner {
           result: { ...(outcome === 'deferred' && peerId === lastPeerId ? deferred(diagnostics) : diagnostics),
             complete: outcome === 'terminal' && peerId === lastPeerId } })),
         slices,
-        ...(refusal && slices === 0 ? { kind: 'not-attempted' as const, reason: refusal.reason } : { kind: 'attempted' as const }),
+        kind: 'attempted',
         ...(lastPeerId ? { peerId: lastPeerId } : {}),
         ...(owner.manifestDigest ? { manifestDigest: owner.manifestDigest } : {}),
         safeOffset,
@@ -530,14 +525,6 @@ export class DurableRecoveryRunner {
       }
     };
 
-    // Refuse before discovery can return without an admitted candidate. This
-    // decision admits the first action; later physical actions recheck it.
-    const initialAdmission = await deps.authorize?.();
-    if (initialAdmission?.kind === 'refused') {
-      this.turns.retire(contextGraphId);
-      return finish('no-progress', initialAdmission);
-    }
-
     for (;;) {
       if (!deps.isRunning()) return finish('no-progress');
 
@@ -555,12 +542,11 @@ export class DurableRecoveryRunner {
         action = { kind: 'graph-round', peerId: candidate.peerId };
       }
 
-      if (slices > 0) {
-        const admission = await deps.authorize?.();
-        if (admission?.kind === 'refused') {
-          this.turns.retire(contextGraphId);
-          return finish('no-progress', admission);
-        }
+      const admission = await deps.authorize?.();
+      if (admission?.kind === 'refused') {
+        this.turns.retire(contextGraphId);
+        const result = finish('no-progress');
+        return slices === 0 ? { ...result, kind: 'not-attempted', reason: admission.reason } : result;
       }
       slices += 1;
       lastPeerId = action.peerId;
