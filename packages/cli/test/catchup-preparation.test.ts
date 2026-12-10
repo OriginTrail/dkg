@@ -27,6 +27,46 @@ describe('shared catch-up preparation', () => {
     await runner.close();
   });
 
+  it('owns hash-to-cleartext continuation and retries only the final metadata pull', async () => {
+    const steps: string[] = [];
+    const authority = { outcome: 'allowed', source: 'system', grantScope: 'public', reason: 'test', metadataBootstrap: 'eligible' } as const;
+    const prepare = vi.fn(async (id: string) => { steps.push(`prepare ${id}`); return 'not-found'; });
+    const walk = vi.fn(async ({ contextGraphId }: { contextGraphId: string }) => {
+      steps.push(`walk ${contextGraphId}`);
+      return catchupReadinessResult({ dataSynced: contextGraphId === 'clear' ? 7 : 0 });
+    });
+    const agent = { prepareContextGraphCatchupMetadata: prepare,
+      resolveContextGraphIdAlias: (id: string) => id === 'hash' ? 'clear' : undefined } as unknown as DKGAgent;
+    const runner = withCatchupPreparation(agent, { run: walk, close: async () => {} });
+    const result = await runner.run({ contextGraphId: 'hash', includeSharedMemory: true,
+      admissionAuthority: authority, onContextGraphResolved: id => { steps.push(`resolved ${id}`); } });
+    expect(steps).toEqual(['prepare hash', 'walk hash', 'resolved clear', 'prepare clear', 'walk clear', 'prepare clear']);
+    expect(result.dataSynced).toBe(7);
+    for (const call of prepare.mock.calls) expect(call).toEqual([expect.any(String), authority, expect.any(AbortSignal)]);
+    expect(walk.mock.calls).toEqual([
+      [{ contextGraphId: 'hash', includeSharedMemory: true }],
+      [{ contextGraphId: 'clear', includeSharedMemory: true }],
+    ]);
+    await runner.close();
+  });
+
+  it('does not start alias continuation after closing during the first walk', async () => {
+    const held = gate();
+    const prepare = vi.fn(async () => 'not-found');
+    const walk = vi.fn(async () => { await held.promise; return catchupReadinessResult(); });
+    const agent = { prepareContextGraphCatchupMetadata: prepare,
+      resolveContextGraphIdAlias: () => 'clear' } as unknown as DKGAgent;
+    const resolved = vi.fn();
+    const runner = withCatchupPreparation(agent, { run: walk, close: async () => {} });
+    const run = runner.run({ contextGraphId: 'hash', includeSharedMemory: false, onContextGraphResolved: resolved });
+    const rejected = expect(run).rejects.toThrow('closed');
+    await vi.waitFor(() => expect(walk).toHaveBeenCalledOnce());
+    await runner.close(); held.release(); await rejected;
+    expect(prepare).toHaveBeenCalledOnce();
+    expect(walk).toHaveBeenCalledOnce();
+    expect(resolved).not.toHaveBeenCalled();
+  });
+
   it('aborts preparation on close and never starts the walk after the preparation settles', async () => {
     const held = gate(); let signal: AbortSignal | undefined;
     const agent = { prepareContextGraphCatchupMetadata: async (_cg: string, _authority: unknown, current: AbortSignal) => {

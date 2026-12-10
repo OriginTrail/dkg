@@ -98,25 +98,16 @@ export function startContextGraphCatchupJob(
     if (DEBUG_SYNC_TRACE) console.log(`[catchup] job=${jobId} contextGraph=${jobContextGraphId} started`);
     try {
       let targetContextGraphId = jobContextGraphId;
-      let result = await daemonState.catchupRunner!.run({
+      const result = await daemonState.catchupRunner!.run({
         contextGraphId: targetContextGraphId,
         includeSharedMemory: shouldSyncSharedMemory,
         admissionAuthority: readAuthority,
+        onContextGraphResolved: resolvedContextGraphId => {
+          targetContextGraphId = resolvedContextGraphId;
+          job.resolvedContextGraphId = resolvedContextGraphId;
+          catchupTracker.latestByContextGraph.set(resolvedContextGraphId, jobId);
+        },
       });
-      // The name hash may have been resolved to its verified cleartext id
-      // while this job ran; the graph syncs only under that id, so continue
-      // there. Still one job with one terminal status.
-      const resolvedContextGraphId = agent.resolveContextGraphIdAlias?.(targetContextGraphId);
-      if (resolvedContextGraphId) {
-        targetContextGraphId = resolvedContextGraphId;
-        job.resolvedContextGraphId = resolvedContextGraphId;
-        catchupTracker.latestByContextGraph.set(resolvedContextGraphId, jobId);
-        result = await daemonState.catchupRunner!.run({
-          contextGraphId: targetContextGraphId,
-          includeSharedMemory: shouldSyncSharedMemory,
-          admissionAuthority: readAuthority,
-        });
-      }
       // The run's inactivity flag is job state (set below), not part of the
       // run summary that the catch-up status view publishes.
       const { selectedLaneFoundInactive: runFoundSelectedLaneInactive, ...runSummary } = result;
