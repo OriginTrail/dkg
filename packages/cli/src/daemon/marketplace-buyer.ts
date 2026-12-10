@@ -179,8 +179,9 @@ export async function startMarketplaceGateway(options: MarketplaceGatewayOptions
   await gateway.load();
   gateway.start(buyer.config.tickSeconds);
   // The buyer's automatic top-ups read the node's calls from the keys' ledger once the gateway has looked which of
-  // them landed: before that, a call that landed without an answer would count at the most it could have cost.
-  void gateway.looked.then(() => buyer.useCalls(keys.ledger));
+  // them landed: before that, a call that landed without an answer would count at the most it could have cost. Each
+  // top-up has the gateway look again first.
+  void gateway.looked.then(() => buyer.useCalls(keys.ledger, () => gateway.look()));
   if (contextGraphId) {
     try {
       // Asked until the graph admits the node, or until the gateway stops.

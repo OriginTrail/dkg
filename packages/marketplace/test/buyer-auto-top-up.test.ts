@@ -194,6 +194,31 @@ describe('automatic top-ups', () => {
     expect(alerts).toEqual([]);
   });
 
+  it('has the gateway look which calls landed right before it decides, so a receipt that landed since counts once', async () => {
+    const buyer = buyerWith();
+    // The gateway's look: here, every call landed.
+    buyer.useCalls(calls, async () => { for (const c of node.calls) node.seen.add(c.callId); });
+    await store.writePlan(parsePlan(planWire()));
+    await buyer.tick();
+    const { startsAt } = await chain.getEpochTimes();
+    // A call without an answer, up to 45 TRAC, that landed for 1 TRAC, as the gateway saw; then a call answered at
+    // 46 TRAC on day 16 that landed after the gateway's job last looked: 47 TRAC landed in all.
+    spend(0, 1, 45n * TRAC, startsAt + 5 * DAY, startsAt + 6 * DAY);
+    node.seen.add(node.calls[0]!.callId);
+    spend(0, 1, 46n * TRAC, startsAt + 16 * DAY, startsAt + 17 * DAY);
+    node.calls[1] = { ...node.calls[1]!, state: 'held', receipt: { valueWei: String(46n * TRAC) } } as unknown as HeldReceipt;
+    vi.spyOn(chain, 'budgetLeft').mockImplementation(async () => 100n * TRAC - 47n * TRAC);
+    const times = { ...(await chain.getEpochTimes()), now: await at(18 * DAY) };
+    // As the job last left it, the answered call still counts as held: 4 TRAC of room, less than a call can cost.
+    expect((await buyer.topUpUses(times))!.uses[0]).toMatchObject({ used: 47n * TRAC, held: 44n * TRAC });
+    const send = vi.spyOn(chain, 'topUpFromWallet');
+    await buyer.tick();
+    // Looked at first: 48 TRAC of room, and 47 TRAC in 18 days lasts the epoch. Nothing to add.
+    expect(send).not.toHaveBeenCalled();
+    expect((await buyer.topUpUses(times))!.uses[0]).toMatchObject({ held: 0n });
+    expect(alerts).toEqual([]);
+  });
+
   it('adds nothing to a budget that lasts, nor without the node’s calls attached, nor with the limit at 0', async () => {
     const buyer = buyerWith();
     await store.writePlan(parsePlan(planWire()));
