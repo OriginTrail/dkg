@@ -366,12 +366,15 @@ describe('private root SWM on the legacy member lane (#2858)', () => {
     expect(host.curatorDidMatchesChecksumAgent(DID, LOCAL)).toBe(true);
   });
 
-  it.each(['bare-first', 'DID-only', 'checksum-first'] as const)('preserves invite and rename authorization for %s curator metadata', async spelling => {
+  it.each(['bare-first', 'DID-only', 'checksum-first', 'foreign-then-bare', 'foreign-then-mixed-DID'] as const)('preserves invite and rename authorization for %s curator metadata', async spelling => {
     const wallet = '0xabcdefabcdefabcdefabcdefabcdefabcdefabcd';
     const checksum = '0x' + wallet.slice(2).toUpperCase();
     const did = `did:dkg:agent:${wallet}`;
     const curators = spelling === 'bare-first' ? [wallet, did]
-      : spelling === 'DID-only' ? [did] : [`did:dkg:agent:${checksum}`, did];
+      : spelling === 'DID-only' ? [did]
+      : spelling === 'foreign-then-bare' ? [`did:dkg:agent:${OTHER}`, wallet]
+      : spelling === 'foreign-then-mixed-DID' ? [`did:dkg:agent:${OTHER}`, `did:dkg:agent:${checksum}`]
+      : [`did:dkg:agent:${checksum}`, did];
     stubAuthority({ meta: meta({ curators }) });
     const before = internals.defaultAgentAddress; internals.defaultAgentAddress = wallet;
     vi.spyOn(agent, 'peerId', 'get').mockReturnValue('12D3KooWGNPd8FXsAzBt4iK8UiF4znPKnCEvA459JiQpB5BfM5hU');
@@ -379,6 +382,7 @@ describe('private root SWM on the legacy member lane (#2858)', () => {
     vi.spyOn(agent, 'getContextGraphAllowedPeers').mockResolvedValue([agent.peerId]);
     vi.spyOn(agent, 'isPrivateContextGraph').mockResolvedValue(false);
     try {
+      expect(await agent.getContextGraphCurator(PRIVATE_CG)).toBe(curators[spelling.startsWith('foreign-') ? 1 : 0]);
       await expect(agent.inviteToContextGraph(PRIVATE_CG, agent.peerId, wallet)).resolves.toBeUndefined();
       await expect(agent.renameContextGraph(PRIVATE_CG, 'Mixed curator aliases', wallet)).resolves.toBeUndefined();
       await expect(agent.renameContextGraph(PRIVATE_CG, 'Node owner')).resolves.toBeUndefined();

@@ -9,6 +9,7 @@
 // spawning a real thread: nesting a real worker inside vitest's multi-file pool
 // does not boot reliably, and the contract under test is this file's own
 // handler wiring, not Node's (documented) 'exit'-on-terminate behaviour.
+import { swmAdmissionFixture } from './helpers/swm-admission-fixture.js';
 import { describe, expect, it, vi } from 'vitest';
 import type { DKGAgent } from '@origintrail-official/dkg-agent';
 import { PROTOCOL_NETWORK_IDENTITY, PROTOCOL_SYNC_POOLED } from '@origintrail-official/dkg-core';
@@ -612,12 +613,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
       resolveRfc64CatalogReceiverAuthorityV1: rawReceiverAuthority,
       rfc64LegacySwmGossipAllowedForContextGraph:
         RealDKGAgent.prototype.rfc64LegacySwmGossipAllowedForContextGraph,
-      canApplyLegacySharedMemoryForScopeV1: RealDKGAgent.prototype.canApplyLegacySharedMemoryForScopeV1,
-      rfc64LegacySwmApplyAllowedForScope: RealDKGAgent.prototype.rfc64LegacySwmApplyAllowedForScope,
-      rfc64PrivateRootLegacyLaneAuthorityIdV1: () => 'cg-private-member',
-      resolvePrivateRootSwmLegacyLaneV1: async () => ({ outcome: 'denied' }),
-      canUseLegacySharedMemorySyncForContextGraphV1:
-        RealDKGAgent.prototype.canUseLegacySharedMemorySyncForContextGraphV1,
+      ...swmAdmissionFixture(),
     });
 
     const posted = await invokeThroughBridge(
@@ -643,13 +639,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
     const { agent, calls } = bridgeAgent({
       resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => ({ lane: null, active: false }),
       rfc64LegacySwmGossipAllowedForContextGraph: () => false,
-      canApplyLegacySharedMemoryForScopeV1: RealDKGAgent.prototype.canApplyLegacySharedMemoryForScopeV1,
-      rfc64LegacySwmApplyAllowedForScope: RealDKGAgent.prototype.rfc64LegacySwmApplyAllowedForScope,
-      rfc64PrivateRootLegacyLaneAuthorityIdV1: () => 'cg-private-member',
-      resolvePrivateRootSwmLegacyLaneV1: async (id: string) => ({ outcome: await privateMember(id) ? 'allowed' : 'denied' }),
-      canUseLegacySharedMemorySyncForContextGraphV1:
-        RealDKGAgent.prototype.canUseLegacySharedMemorySyncForContextGraphV1,
-      rfc64PrivateRootSwmOnLegacyLaneV1: privateMember,
+      ...swmAdmissionFixture(privateMember),
     });
     const member = await invokeThroughBridge(agent, 'syncSharedMemory',
       ['peer-curator', 'cg-private-member', 2000, 'catchup-foreground', true]);
@@ -671,13 +661,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
     const { agent, calls } = bridgeAgent({
       resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => ({ lane: null, active: false }),
       rfc64LegacySwmGossipAllowedForContextGraph: legacyAdmission,
-      canApplyLegacySharedMemoryForScopeV1: RealDKGAgent.prototype.canApplyLegacySharedMemoryForScopeV1,
-      rfc64LegacySwmApplyAllowedForScope: RealDKGAgent.prototype.rfc64LegacySwmApplyAllowedForScope,
-      rfc64PrivateRootLegacyLaneAuthorityIdV1: () => 'cg-private-member',
-      resolvePrivateRootSwmLegacyLaneV1: async (id: string) => ({ outcome: await privateMember(id) ? 'allowed' : 'denied' }),
-      canUseLegacySharedMemorySyncForContextGraphV1:
-        RealDKGAgent.prototype.canUseLegacySharedMemorySyncForContextGraphV1,
-      rfc64PrivateRootSwmOnLegacyLaneV1: privateMember,
+      ...swmAdmissionFixture(privateMember),
     });
 
     const posted = await invokeThroughBridge(
@@ -818,12 +802,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
     const { agent, calls } = bridgeAgent({
       resolveRfc64SwmRecoveryRuntimeAuthorityV1: selectedAuthority,
       rfc64LegacySwmGossipAllowedForContextGraph: legacyAdmission,
-      canApplyLegacySharedMemoryForScopeV1: RealDKGAgent.prototype.canApplyLegacySharedMemoryForScopeV1,
-      rfc64LegacySwmApplyAllowedForScope: RealDKGAgent.prototype.rfc64LegacySwmApplyAllowedForScope,
-      rfc64PrivateRootLegacyLaneAuthorityIdV1: () => 'cg-private-member',
-      resolvePrivateRootSwmLegacyLaneV1: async () => ({ outcome: 'denied' }),
-      canUseLegacySharedMemorySyncForContextGraphV1:
-        RealDKGAgent.prototype.canUseLegacySharedMemorySyncForContextGraphV1,
+      ...swmAdmissionFixture(),
       syncSelectedSharedMemoryFromPeerDetailed: async (...args: unknown[]) => {
         calls.selectedShared.push(args);
         selectedActive = false;
@@ -851,12 +830,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
     const { agent, calls } = bridgeAgent({
       resolveRfc64SwmRecoveryRuntimeAuthorityV1: selectedAuthority,
       rfc64LegacySwmGossipAllowedForContextGraph: legacyAdmission,
-      canApplyLegacySharedMemoryForScopeV1: RealDKGAgent.prototype.canApplyLegacySharedMemoryForScopeV1,
-      rfc64LegacySwmApplyAllowedForScope: RealDKGAgent.prototype.rfc64LegacySwmApplyAllowedForScope,
-      rfc64PrivateRootLegacyLaneAuthorityIdV1: () => 'cg-private-member',
-      resolvePrivateRootSwmLegacyLaneV1: async () => ({ outcome: 'denied' }),
-      canUseLegacySharedMemorySyncForContextGraphV1:
-        RealDKGAgent.prototype.canUseLegacySharedMemorySyncForContextGraphV1,
+      ...swmAdmissionFixture(),
       syncSelectedSharedMemoryFromPeerDetailed: async (...args: unknown[]) => {
         calls.selectedShared.push(args);
         throw new Rfc64SwmRecoveryTargetRevokedErrorV1('cg-refreshed');
