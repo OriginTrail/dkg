@@ -24,7 +24,7 @@ export interface PublishedNamedKaVmLifecycleInput {
   readonly agentAddress: string;
   readonly name: string;
   readonly subGraphName?: string;
-  readonly publishedUal: string;
+  readonly publishedUal?: string;
   /** The chain-current root to materialize, which may supersede the queued root. */
   readonly merkleRoot: string;
   readonly packedKaId?: bigint;
@@ -71,7 +71,8 @@ export function buildNamedKaVmLifecycleMutation(input: PublishedNamedKaVmLifecyc
     ]),
     replacement(assertionUri, MEMORY_LAYER_PRED, sparqlString(MemoryLayer.VerifiableMemory)),
     replacement(lifecycleUri, STATE_PRED, sparqlString('published')),
-    replacement(lifecycleUri, PUBLISHED_UAL_PRED, sparqlString(input.publishedUal)),
+    ...(input.publishedUal !== undefined
+      ? [replacement(lifecycleUri, PUBLISHED_UAL_PRED, sparqlString(input.publishedUal))] : []),
   ];
 
   // Without a packed ID, preserve both existing graph pointers exactly as before.

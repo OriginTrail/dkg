@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { stampVmPublishProvenance } from './vm-publish-lifecycle.js';
 
 import {
   GRAPH_KA_CONTENT_SCOPE_VERSION, contextGraphFinalizationTopic, encodeFinalizationMessage,
@@ -6,7 +7,6 @@ import {
   createGraphKnowledgeAssetScope, contextGraphAssertionUri, assertionLifecycleUri, contextGraphMetaUri,
 } from '@origintrail-official/dkg-core';
 import {
-  VM_CURRENT_ASSERTION_PRED, WM_CURRENT_ASSERTION_PRED,
   type AsyncKnowledgeAssetVmPublishExecutionResult, type DKGPublisher,
   type LiftJobTailStep, type LiftJobTailStepObserver, type PublishResult,
 } from '@origintrail-official/dkg-publisher';
@@ -163,17 +163,8 @@ export async function finalizeQueuedKnowledgeAssetVmPublish(
     if (operationPlan.kind === 'update') {
       // Provenance has historically been part of the update tail without its own observation.
       await required(async () => {
-        const newMerkleHexBare = ethers.hexlify(seal.merkleRoot).slice(2);
-        const priorBare = operationPlan.vmCurrentAssertion.startsWith('0x')
-          ? operationPlan.vmCurrentAssertion.slice(2)
-          : operationPlan.vmCurrentAssertion;
-        const priorUri = `${lifecycleUri}#assertion-${priorBare}`;
-        await agent._stampPointer(lifecycleUri, VM_CURRENT_ASSERTION_PRED, newMerkleHexBare, metaGraph);
-        await agent._stampPointerIfDivergedFromVm(lifecycleUri, WM_CURRENT_ASSERTION_PRED, newMerkleHexBare, metaGraph);
-        await agent.store.insert([
-          { subject: lifecycleUri, predicate: 'http://www.w3.org/ns/prov#wasRevisionOf', object: priorUri, graph: metaGraph },
-          { subject: priorUri, predicate: VM_CURRENT_ASSERTION_PRED, object: `"${priorBare}"`, graph: metaGraph },
-        ]);
+        await stampVmPublishProvenance(agent, { lifecycleUri, metaGraph,
+          merkleRoot: ethers.hexlify(seal.merkleRoot), priorAssertion: operationPlan.vmCurrentAssertion });
       }, `Failed to stamp queued update provenance for <${lifecycleUri}>`);
     }
     await required(() => agent._stampQueuedKnowledgeAssetVmPublishedLifecycle(
