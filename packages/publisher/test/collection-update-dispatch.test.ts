@@ -45,6 +45,25 @@ describe('collection update delivery outside scan leases', () => {
     expect(saved).toEqual([49, 100]);
   });
 
+  it('delivers unpositioned updates from distinct blocks while suppressing exact replays', async () => {
+    const events: ChainEvent[] = [50, 50, 51, 51].map(blockNumber => ({
+      type: 'KnowledgeAssetUpdated', blockNumber,
+      updateIdentity: { eventKind: 'legacy-unpositioned' },
+      data: { batchId: '42', merkleRoot: root },
+    }));
+    const { adapter } = makeChain({ head: 55, events });
+    let now = 0;
+    const seen: number[] = [];
+    const owner = new ChainEventPoller({ chain: adapter, publishHandler: makeHandler(), clock: () => now,
+      onCollectionUpdated: async ({ blockNumber }) => { seen.push(blockNumber); },
+    });
+    await poll(owner);
+    expect(seen).toEqual([50, 51]);
+    now = 60_000;
+    await poll(owner); // both blocks remain inside the reorg overlap
+    expect(seen).toEqual([50, 51]);
+  });
+
   it('retries failed callbacks without rescanning their entire range and retains the external refresh ceiling', async () => {
     const { adapter, filters } = makeChain({ head: 100, events: [update(50)] });
     let now = 0; let attempts = 0;

@@ -15,11 +15,13 @@ export class CollectionUpdateDispatchQueue {
     if (!Number.isSafeInteger(event.blockNumber) || event.blockNumber < 0) {
       throw new Error('Collection update requires a safe block number');
     }
-    if (this.pending.has(key)) return;
+    // Legacy unpositioned identities are unique only within their block.
+    const pendingKey = `${event.blockNumber}:${key}`;
+    if (this.pending.has(pendingKey)) return;
     if (this.pending.size >= this.capacity) throw new Error('Collection update dispatch queue is full');
     const data = { ...event.data };
     if (data.merkleRoot instanceof Uint8Array) data.merkleRoot = new Uint8Array(data.merkleRoot);
-    this.pending.set(key, { event: { ...event, data }, context });
+    this.pending.set(pendingKey, { event: { ...event, data }, context });
   }
 
   persistCeiling(): number | undefined {
