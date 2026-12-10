@@ -47,9 +47,10 @@
  *   budget due, and repeats each one's class and price cap. Its key is the
  *   subscription's value before it, so it is sent once: a top-up whose outcome
  *   is not known blocks the next until the value moves, by that top-up landing
- *   or by one sent by hand. A refused top-up, an unknown outcome and a budget
- *   due past its limit raise an alert, once per epoch and code (per service
- *   for the limit).
+ *   or by one sent by hand, and so does a refused one, whose key is closed,
+ *   even once the refusal's cause is gone. A refused top-up, an unknown outcome
+ *   and a budget due past its limit raise an alert, once per epoch and code
+ *   (per service for the limit).
  * - **Top-ups once per key.** A top-up sent with a key (`topUpOnce`) is sent
  *   at most once for that key: a repeat gets the first answer. Its cost, what
  *   its transaction paid, is kept with the key (`topUpOnceWithCost`), so a
@@ -90,14 +91,15 @@ import {
   type SubscriptionTopUp,
 } from '@origintrail-official/dkg-chain';
 import { BASE_CAPPED, accountStanding } from './account-standing.js';
-import {
-  autoTopUpKey, autoTopUpsOf, budgetUses, decideTopUps, topUpLeadSeconds, topUpTimesOf, type BudgetUse, type BuyerCalls, type TopUpTimes,
-} from './auto-top-up.js';
+import { budgetUses, decideTopUps, topUpLeadSeconds, topUpTimesOf, type BudgetUse, type BuyerCalls, type TopUpTimes } from './auto-top-up.js';
 export { BASE_CAPPED, accountStanding, type AccountStanding } from './account-standing.js';
 import type { ResolvedMarketplaceConfig } from './config.js';
 import { Journal } from './journal.js';
 import {
-  budgetsOf, planDigestOf, planFunds, readablePlan, serviceToWire, topUpLimitAt, valueOf, type FundingSource, type PlannedService, type StandingPlan,
+  applyTopUp, autoTopUpKey, autoTopUpsOf, recordsOf, topUpRequestOf, type TopUpDone, type TopUpKey, type TopUpRecord,
+} from './top-up-keys.js';
+import {
+  budgetsOf, planDigestOf, planFunds, readablePlan, topUpLimitAt, valueOf, type FundingSource, type PlannedService, type StandingPlan,
 } from './plan.js';
 import type { BuyerStore } from './store.js';
 
@@ -147,22 +149,6 @@ export interface KeyedTopUp {
 export interface CostedTopUp extends KeyedTopUp {
   cost: bigint | null;
 }
-
-/**
- * The record of a top-up's key: sent (with the budgets before it, the cost its checks found, and whether it outlives
- * its epoch), answered (with what its transaction paid), or refused before it went. A record written before keys kept
- * a cost has none.
- */
-type TopUpRecord =
-  | { type: 'sent'; key: string; request: string; subscriptionId: string; epoch: number; before: Record<string, string>; cost?: string; keepAfterEpoch?: true }
-  | { type: 'done'; key: string; txHash: string | null; blockNumber: number | null; cost?: string }
-  | { type: 'refused'; key: string };
-
-/** A key's answer as its record keeps it. */
-type TopUpDone = Omit<Extract<TopUpRecord, { type: 'done' }>, 'type' | 'key'>;
-
-/** What the node knows of a key: the request it names, its epoch, budgets before it and cost, whether it outlives its epoch, and its answer once known. */
-type TopUpKey = { request: string; subscriptionId: string; epoch: number; before: Record<string, string>; cost?: string; keepAfterEpoch?: true; done?: TopUpDone };
 
 /** A refusal the buyer's checks found, named after the contract error it stands for. */
 export class MarketplaceRefusal extends Error {
@@ -269,10 +255,13 @@ export class Buyer {
   }
 
   /**
-   * The running epoch's budgets as the automatic top-ups read them (`budgetUses`), with the decision's times and the
-   * next top-up's key; none without the node's calls attached, or without a subscription.
+   * The running epoch's budgets as the automatic top-ups read them (`budgetUses`), with the decision's times, the next
+   * top-up's key and what stops it: the refusal that closed that key, or one sent whose outcome is not known
+   * (`TopUpOutcomeUnknown`). None without the node's calls attached, or without a subscription.
    */
-  async topUpUses(times: EpochTimes): Promise<{ id: string; key: string; times: TopUpTimes; budgets: ServiceBudget[]; uses: BudgetUse[] } | null> {
+  async topUpUses(times: EpochTimes): Promise<{
+    id: string; key: string; times: TopUpTimes; budgets: ServiceBudget[]; uses: BudgetUse[]; blocked: { code: string; args: string[] } | null;
+  } | null> {
     const calls = this.calls;
     if (!calls) return null;
     const id = subscriptionIdOf(this.buyerWallet, times.epoch).toLowerCase();
@@ -280,8 +269,12 @@ export class Buyer {
     if (!subscription) return null;
     const budgets = await this.chain.getBudgets(id);
     const since = times.now - topUpLeadSeconds(times.endsAt - times.startsAt);
-    const uses = await budgetUses(this.chain, calls, { id, epoch: times.epoch }, budgets, autoTopUpsOf(await this.topUpKeysNow(), id), since);
-    return { id, key: autoTopUpKey(id, budgets), times: topUpTimesOf(times, subscription.startsAt), budgets, uses };
+    const keys = await this.topUpKeysNow();
+    const uses = await budgetUses(this.chain, calls, { id, epoch: times.epoch }, budgets, autoTopUpsOf(keys, id), since);
+    const key = autoTopUpKey(id, budgets);
+    const kept = keys.get(key);
+    const blocked = kept?.closed ?? (kept && !kept.done ? { code: 'TopUpOutcomeUnknown', args: [key] } : null);
+    return { id, key, times: topUpTimesOf(times, subscription.startsAt), budgets, uses, blocked };
   }
 
   // ------------------------------------------------------------- fundings
@@ -459,10 +452,11 @@ export class Buyer {
       const sent = await this.exclusive(async () => {
         const read = await this.topUpUses(times);
         if (!read) return undefined;
-        const kept = (await this.topUpKeysNow()).get(read.key);
-        // Answered: it went, and the chain read is behind. Sent without an answer: nothing more until the value moves.
-        if (kept?.done) return undefined;
-        if (kept) throw new MarketplaceRefusal('TopUpOutcomeUnknown', [read.key]);
+        const keys = await this.topUpKeysNow();
+        // Answered: it went, and the chain read is behind. Refused, or sent without an answer: nothing more until the
+        // value moves.
+        if (keys.get(read.key)?.done) return undefined;
+        if (read.blocked) throw new MarketplaceRefusal(read.blocked.code, read.blocked.args);
         const decision = decideTopUps(read.uses, read.times, limit);
         this.limitReached(times.epoch, decision.capped);
         if (decision.additions.length === 0) return undefined;
@@ -471,7 +465,20 @@ export class Buyer {
           const b = read.budgets.find((s) => s.serviceId.toLowerCase() === serviceId)!;
           return { serviceId, serviceClass: b.serviceClass, value, maxPricePerUnit: b.maxPricePerUnit };
         });
-        return { services, topUp: await this.keyedTopUp(read.id, services, read.key) };
+        try {
+          return { services, topUp: await this.keyedTopUp(read.id, services, read.key) };
+        } catch (err) {
+          // Refused by its checks or the contract, its key free: closed, so none goes for this value again. An answer
+          // lost or not recorded leaves the key sent, and an error that is no refusal leaves it to the next tick.
+          const refusal = refusalOf(err);
+          if (refusal && !keys.has(read.key)) {
+            await this.recordTopUp(keys, {
+              type: 'closed', key: read.key, request: topUpRequestOf(read.id, services), subscriptionId: read.id, epoch: times.epoch,
+              before: Object.fromEntries(read.budgets.map((b) => [b.serviceId.toLowerCase(), b.value.toString()])), ...refusal,
+            });
+          }
+          throw err;
+        }
       });
       if (!sent) return;
       this.topUps.set(times.epoch, { at: times.now, refusal: null });
@@ -513,7 +520,7 @@ export class Buyer {
     beforeSend?: () => Promise<void>,
     options: { keepAfterEpoch?: boolean } = {},
   ): Promise<CostedTopUp> {
-    const request = JSON.stringify({ subscriptionId: id, services: [...services].sort(byServiceId).map(serviceToWire) });
+    const request = topUpRequestOf(id, services);
     const keys = await this.topUpKeysNow();
     const kept = keys.get(key);
     // A key sent to end with its epoch is not one to keep after it: it would be free again in a later epoch.
@@ -586,14 +593,7 @@ export class Buyer {
         const { epoch } = await this.chain.getEpochTimes();
         const live = new Map([...keys].filter(([, k]) => k.epoch >= epoch || k.keepAfterEpoch === true));
         if (live.size < keys.size) {
-          await this.topUpLog.replace([...live].flatMap(([key, k]): TopUpRecord[] => [
-            {
-              type: 'sent', key, request: k.request, subscriptionId: k.subscriptionId, epoch: k.epoch, before: k.before,
-              ...(k.cost !== undefined ? { cost: k.cost } : {}),
-              ...(k.keepAfterEpoch ? { keepAfterEpoch: true as const } : {}),
-            },
-            ...(k.done ? [{ type: 'done' as const, key, ...k.done }] : []),
-          ]));
+          await this.topUpLog.replace([...live].flatMap(([key, k]) => recordsOf(key, k)));
         }
         return live;
       })();
@@ -721,25 +721,6 @@ export class Buyer {
     const run = this.queue.then(fn, fn);
     this.queue = run.catch(() => undefined);
     return run;
-  }
-}
-
-const byServiceId = (a: { serviceId: string }, b: { serviceId: string }) => (BigInt(a.serviceId) < BigInt(b.serviceId) ? -1 : 1);
-
-/** A top-up key's record folded into the keys: sent, answered, or refused before it went (the key free again). */
-function applyTopUp(keys: Map<string, TopUpKey>, r: TopUpRecord): void {
-  if (r.type === 'sent') {
-    const { request, subscriptionId, epoch, before } = r;
-    keys.set(r.key, {
-      request, subscriptionId, epoch, before,
-      ...(r.cost !== undefined ? { cost: r.cost } : {}),
-      ...(r.keepAfterEpoch === true ? { keepAfterEpoch: true as const } : {}),
-    });
-  } else if (r.type === 'refused') {
-    keys.delete(r.key);
-  } else {
-    const kept = keys.get(r.key);
-    if (kept) kept.done = { txHash: r.txHash, blockNumber: r.blockNumber, ...(r.cost !== undefined ? { cost: r.cost } : {}) };
   }
 }
 

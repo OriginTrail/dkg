@@ -11,8 +11,10 @@
  *
  * - **When.** A budget is due when what is left of it would last less than
  *   the lead time at its rate, or would not let its largest call through.
- *   What is left is counted as the gateway counts it: its soft ceiling, less
- *   what landed and what this node's calls not seen landed may still cost.
+ *   What is left is its soft ceiling, as the gateway's, less what its calls
+ *   cost: those this node made, at what each may cost, or what the chain
+ *   shows landed when that is more. A call that landed counts once, whether
+ *   or not the gateway has seen it land.
  *   The rate is the higher of the subscription's so far and the last lead
  *   time's, so a burst is seen at once. The lead time is a thirtieth of the
  *   epoch (a day of a 30-day epoch), and at least 15 minutes.
@@ -57,7 +59,7 @@ export interface BudgetUse {
   value: bigint;
   /** What landed against it on chain: its value less what the chain says is left. */
   used: bigint;
-  /** What this node's calls on it not seen landed may still cost. */
+  /** What this node's calls on it may cost beyond `used`: all of them this epoch, at what each may cost, less what landed. */
   held: bigint;
   /** What this node's calls on it issued within the last lead time may cost. */
   recent: bigint;
@@ -184,8 +186,6 @@ function sizeOf(use: BudgetUse, rate: bigint, lead: number, toStop: number, limi
 
 /** What the buyer reads of its node's calls: the gateway's ledger. */
 export interface BuyerCalls {
-  /** What a budget's calls not seen landed may still cost; `budget` is its subscription id and index, `id:index`. */
-  heldValue(budget: string): bigint;
   /** An epoch's calls not made final, those that landed included. */
   callsOf(epoch: number): readonly HeldReceipt[];
 }
@@ -194,38 +194,6 @@ export interface BuyerCalls {
 export interface AutoTopUps {
   added: ReadonlyMap<string, bigint>;
   before: ReadonlyMap<string, bigint>;
-}
-
-/** The keys of automatic top-ups begin with this: a key a caller sends cannot hold a `/`. */
-export const AUTO_TOP_UP_KEY = 'auto/';
-
-/**
- * An automatic top-up's key: the subscription's value before it. A top-up whose outcome is not known keeps its key
- * sent, so none goes after it until the value moves, by that top-up landing or by another.
- */
-export function autoTopUpKey(subscriptionId: string, budgets: readonly { value: bigint }[]): string {
-  return `${AUTO_TOP_UP_KEY}${subscriptionId.toLowerCase()}/${budgets.reduce((v, b) => v + b.value, 0n)}`;
-}
-
-/**
- * The automatic top-ups of a subscription from the buyer's top-up keys, in the order sent: what each service had
- * added, one not known to have gone counted, and what it held before the first.
- */
-export function autoTopUpsOf(
-  keys: Iterable<[string, { subscriptionId: string; request: string; before: Record<string, string> }]>,
-  subscriptionId: string,
-): AutoTopUps {
-  const id = subscriptionId.toLowerCase();
-  const added = new Map<string, bigint>();
-  const before = new Map<string, bigint>();
-  for (const [key, k] of keys) {
-    if (!key.startsWith(AUTO_TOP_UP_KEY) || k.subscriptionId !== id) continue;
-    for (const s of (JSON.parse(k.request) as { services: { serviceId: string; value: string }[] }).services) {
-      added.set(s.serviceId, (added.get(s.serviceId) ?? 0n) + BigInt(s.value));
-      if (!before.has(s.serviceId)) before.set(s.serviceId, BigInt(k.before[s.serviceId] ?? '0'));
-    }
-  }
-  return { added, before };
 }
 
 /**
@@ -238,7 +206,9 @@ export function topUpTimesOf(times: EpochTimes, startsAt: number): TopUpTimes {
 
 /**
  * The budgets of a subscription of `epoch` as the decision reads them: what landed, as the chain says; what this
- * node's calls hold, cost since `since`, and the most one could, as its ledger says; and its automatic top-ups.
+ * node's calls may cost beyond it, cost since `since`, and the most one could, as its ledger says; and its automatic
+ * top-ups. The ledger keeps every call of the epoch, landed or not, so one that landed counts once, though the
+ * gateway has not seen it land yet: the gateway's own count holds it until then, which can only stop calls early.
  */
 export async function budgetUses(
   chain: Pick<MarketplaceChainAdapter, 'budgetLeft'>,
@@ -253,11 +223,13 @@ export async function budgetUses(
   return Promise.all(budgets.map(async (b, index): Promise<BudgetUse> => {
     const mine = own.filter((c) => c.budgetIndex === index);
     const serviceId = b.serviceId.toLowerCase();
+    const used = b.value - await chain.budgetLeft(id, index);
+    const made = mine.reduce((v, c) => v + exposureOf(c), 0n);
     return {
       serviceId,
       value: b.value,
-      used: b.value - await chain.budgetLeft(id, index),
-      held: calls.heldValue(`${id}:${index}`),
+      used,
+      held: made > used ? made - used : 0n,
       recent: mine.filter((c) => c.request.issuedAt >= since).reduce((v, c) => v + exposureOf(c), 0n),
       largestCall: mine.reduce((most, c) => (BigInt(c.request.maxValueWei) > most ? BigInt(c.request.maxValueWei) : most), 0n),
       own: topUps.before.get(serviceId) ?? b.value,

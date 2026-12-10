@@ -15,9 +15,11 @@ import {
   topUpLeadSeconds,
   topUpLimitBps,
   topUpOutlook,
+  budgetUses,
   type BudgetUse,
   type TopUpTimes,
 } from '../src/auto-top-up.js';
+import type { HeldReceipt } from '../src/gateway-book.js';
 
 const TRAC = 10n ** 18n;
 const DAY = 86_400;
@@ -171,5 +173,34 @@ describe('the automatic top-up decision', () => {
     expect(topUpOutlook(use(), times(), 0)?.topUpAt).toBeNull();
     const nearlyOut = use({ used: 1_615n * TRAC - TRAC / 10n });
     expect(topUpOutlook(nearlyOut, times({ now: 30 * DAY - 600 }), undefined)).toEqual({ runsOutAt: expect.any(Number), topUpAt: null });
+  });
+});
+
+describe('what the decision reads of a budget', () => {
+  const id = `0x${'1d'.repeat(32)}`;
+  const budget = { serviceId: A, serviceClass: 0, value: 100n * TRAC, maxPricePerUnit: 1n };
+  /** One of this node's calls on the budget, at most `value`. */
+  const call = (n: number, value: bigint) => ({
+    callId: `c${n}`, epoch: 1, subscriptionId: id, budgetIndex: 0, seller: '1', keyId: 'k',
+    request: { issuedAt: n, maxValueWei: value.toString() }, signature: '0x', state: 'open',
+  }) as unknown as HeldReceipt;
+  /** The budget as the decision reads it, with `landed` landed on chain and the node's calls `made`. */
+  const read = async (landed: bigint, made: readonly HeldReceipt[]) => (await budgetUses(
+    { budgetLeft: async () => budget.value - landed },
+    { callsOf: () => made },
+    { id, epoch: 1 },
+    [budget],
+    { added: new Map(), before: new Map() },
+    DAY,
+  ))[0]!;
+
+  it('counts a call once, landed or not, and what the chain shows landed beyond this node’s calls', async () => {
+    const calls = Array.from({ length: 91 }, (_, n) => call(n, TRAC));
+    // 80 of the 91 landed: still held by a gateway that has not looked, they count once.
+    expect(await read(80n * TRAC, calls)).toMatchObject({ used: 80n * TRAC, held: 11n * TRAC });
+    expect(await read(0n, calls)).toMatchObject({ used: 0n, held: 91n * TRAC });
+    expect(await read(91n * TRAC, calls)).toMatchObject({ used: 91n * TRAC, held: 0n });
+    // More landed than this node's calls come to, as with a ledger that lost some: what the chain shows.
+    expect(await read(91n * TRAC, calls.slice(0, 50))).toMatchObject({ used: 91n * TRAC, held: 0n });
   });
 });
