@@ -24,7 +24,7 @@
     "updated": 0,
     "didUpdate": false
   },
-  "startTime": 1796849395592,
+  "startTime": 1796867944461,
   "success": false,
   "testResults": [
     {
@@ -36,7 +36,7 @@
           "fullName": "follow-up pull of a peer's own agent profile a Core pulls the agents graph again when its connect-time pull lacked the peer's own profile",
           "status": "failed",
           "title": "a Core pulls the agents graph again when its connect-time pull lacked the peer's own profile",
-          "duration": 2685.9127499999995,
+          "duration": 2679.954625000001,
           "failureMessages": [
             "AssertionError: expected [ { \u2026(3) } ] to deeply equal [ { \u2026(3) }, { \u2026(3) } ]\n    at <checkout>/packages/agent/test/peer-profile-follow-up-agent.test.ts:74:38\n    at file://<checkout>/node_modules/.pnpm/@vitest+runner@4.0.18/node_modules/@vitest/runner/dist/index.js:915:20"
           ],
@@ -53,8 +53,8 @@
           "meta": {}
         }
       ],
-      "startTime": 1796849402975,
-      "endTime": 1796849405660.9128,
+      "startTime": 1796867951906,
+      "endTime": 1796867954585.9546,
       "status": "failed",
       "message": "",
       "name": "<checkout>/packages/agent/test/peer-profile-follow-up-agent.test.ts"

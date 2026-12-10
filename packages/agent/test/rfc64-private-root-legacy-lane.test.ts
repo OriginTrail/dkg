@@ -96,6 +96,7 @@ describe('private root SWM on the legacy member lane (#2858)', () => {
       curators: [],
       creators: [],
       revokedAgents: [],
+      participantIdentityIds: [],
       ...overrides,
     };
   }
@@ -322,6 +323,50 @@ describe('private root SWM on the legacy member lane (#2858)', () => {
   });
 
   it.each([
+    ['legacy', { legacyAllowed: true }, true],
+    ['member-root-fallback', {}, true],
+    ['blocked', { meta: meta({ allowedAgents: [OTHER] }) }, false],
+    ['catalog-active', { state: 'catalog-active', meta: meta({ allowedAgents: [OTHER] }) }, false],
+  ] as const)('uses the same %s decision for ordinary on-connect recovery and apply', async (kind, setup, includeRootScope) => {
+    const reads = stubAuthority(setup as never);
+    const host = agent as unknown as { resolveSharedMemoryTransportLaneV1(id: string): Promise<{ kind: string }>; canUseLegacySharedMemorySyncForContextGraphV1(id: string): Promise<boolean> };
+    await expect(host.resolveSharedMemoryTransportLaneV1(PRIVATE_CG)).resolves.toMatchObject({ kind });
+    await expect(host.canUseLegacySharedMemorySyncForContextGraphV1(PRIVATE_CG)).resolves.toBe(includeRootScope);
+    const handler = internals.getOrCreateSharedMemoryHandler() as unknown as { legacyApplyAllowedOracle(id: string, scope: null): Promise<boolean> };
+    await expect(handler.legacyApplyAllowedOracle(PRIVATE_CG, null)).resolves.toBe(includeRootScope);
+    const recoverPrivateTarget = vi.fn(async (_input: { includeRootScope: boolean }) => ({
+      insertedDataQuads: 0, insertedMetaQuads: 0, droppedDataTriples: 0, completed: true,
+    }));
+    vi.spyOn(internals, 'createSwmTargetExecutorSessionV1').mockReturnValue({ recoverPrivateTarget });
+    vi.spyOn(internals, 'runContextGraphSyncWithBackpressure').mockImplementation(async (...args: unknown[]) => (args[4] as () => Promise<unknown>)());
+    const execution = await agent.syncSharedMemoryFromPeerDetailedExecution(PEER, [PRIVATE_CG], {
+      sharedMemorySyncPlan: { targets: [{ contextGraphId: PRIVATE_CG, lane: 'ordinary-private' }] },
+    });
+    expect(execution.kind).toBe('ordinary-shared-memory');
+    expect(execution.shared.failedPeers).toBe(0);
+    expect(recoverPrivateTarget).toHaveBeenCalledOnce();
+    expect(recoverPrivateTarget.mock.calls[0][0]).toMatchObject({ includeRootScope });
+    expect(reads.transport).not.toHaveBeenCalled();
+  });
+
+  it('normalizes bare and DID members consistently across recovery, signing and ownership', async () => {
+    const DID = `did:dkg:agent:${LOCAL}`;
+    stubAuthority({ meta: meta({ allowedAgents: [DID, LOCAL], participantAgents: [OTHER], revokedAgents: [`did:dkg:agent:${OTHER}`] }) });
+    const host = agent as unknown as {
+      getLocalMetadataMemberRecoveryGate(id: string): Promise<string[]>;
+      getPrivateContextGraphParticipants(id: string): Promise<string[]>;
+      getContextGraphParticipantAgentAddresses(id: string): Promise<string[]>;
+      curatorDidMatchesChecksumAgent(value: string, address: string): boolean;
+    };
+    await expect(internals.rfc64PrivateRootSwmOnLegacyLaneV1(PRIVATE_CG)).resolves.toBe(true);
+    await expect(host.getLocalMetadataMemberRecoveryGate(PRIVATE_CG)).resolves.toEqual([LOCAL]);
+    await expect(host.getPrivateContextGraphParticipants(PRIVATE_CG)).resolves.toEqual([LOCAL]);
+    await expect(host.getContextGraphParticipantAgentAddresses(PRIVATE_CG)).resolves.toEqual([LOCAL]);
+    expect(host.curatorDidMatchesChecksumAgent(LOCAL, LOCAL)).toBe(true);
+    expect(host.curatorDidMatchesChecksumAgent(DID, LOCAL)).toBe(true);
+  });
+
+  it.each([
     [false, true, true],
     [false, false, false],
     [true, false, true],
@@ -334,7 +379,7 @@ describe('private root SWM on the legacy member lane (#2858)', () => {
       .mockReturnValue(receiverAuthority('catalog-blocked'));
     vi.spyOn(internals, 'rfc64LegacySwmGossipAllowedForContextGraph')
       .mockReturnValue(legacySwmAllowed);
-    vi.spyOn(internals, 'rfc64PrivateRootSwmOnLegacyLaneV1').mockResolvedValue(onLane);
+    vi.spyOn(internals, 'resolvePrivateRootSwmLegacyLaneV1').mockResolvedValue({ outcome: onLane ? 'allowed' : 'denied' });
     const recoverPrivateTarget = vi.fn(async (_input: { includeRootScope: boolean }) => ({}));
     vi.spyOn(internals, 'createSwmTargetExecutorSessionV1')
       .mockReturnValue({ recoverPrivateTarget });

@@ -1,3 +1,4 @@
+import { rfc64SharedMemoryLaneUsesLegacyTransportV1 } from './rfc64/shared-memory-transport-lane-v1.js';
 import { backgroundWorkRetirementOf } from './background-work-retirement.js';
 import { persistJoinApprovalTransaction } from './join-approval-persistence.js';
 import { exactRecoveryActionOutcome } from './sync/durable-recovery-action.js';
@@ -4951,8 +4952,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
   /** One agent-owned admission decision for the legacy shared-memory lane. */
   async canUseLegacySharedMemorySyncForContextGraphV1(this: DKGAgent, contextGraphId: string): Promise<boolean> {
     // The private predicate verifies local membership and current lane authority.
-    return this.rfc64LegacySwmGossipAllowedForContextGraph(contextGraphId)
-      || await this.rfc64PrivateRootSwmOnLegacyLaneV1(contextGraphId) === true;
+    return rfc64SharedMemoryLaneUsesLegacyTransportV1(await this.resolveSharedMemoryTransportLaneV1(contextGraphId));
   }
 
   /** One agent-owned admission decision for the legacy durable VM lane. */
@@ -6106,8 +6106,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       remotePeerId,
       contextGraphId,
       includeRootScope: requestedScope !== null
-        || this.rfc64LegacySwmGossipAllowedForContextGraph(contextGraphId)
-        || await this.rfc64PrivateRootSwmOnLegacyLaneV1(contextGraphId),
+        || rfc64SharedMemoryLaneUsesLegacyTransportV1(await this.resolveSharedMemoryTransportLaneV1(contextGraphId)),
       recoveryGuard: recoveryLease,
       onRetry,
     });
@@ -6560,10 +6559,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         .recoverPrivateTarget({
           remotePeerId,
           contextGraphId,
-          includeRootScope: this.rfc64LegacySwmGossipAllowedForContextGraph(contextGraphId)
-            // A private graph's root scope stays on the legacy member lane
-            // while its RFC-64 authority is not active (#2858).
-            || await this.rfc64PrivateRootSwmOnLegacyLaneV1(contextGraphId),
+          includeRootScope: rfc64SharedMemoryLaneUsesLegacyTransportV1(await this.resolveSharedMemoryTransportLaneV1(contextGraphId)),
         }),
       { source: 'swm-recovery' },
     );

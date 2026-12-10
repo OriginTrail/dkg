@@ -393,6 +393,7 @@ const blockedRfc64Modules = [
   'secure-filesystem-policy-v1.js',
   'swm-recovery-coordinator-v1.js',
   'swm-recovery-plan-v1.js',
+  'shared-memory-transport-lane-v1.js',
   'swm-inventory-catalog-reconciler-v1.js',
   'swm-inventory-size-v1.js',
   'swm-catalog-durable-asset-resolver-v1.js',

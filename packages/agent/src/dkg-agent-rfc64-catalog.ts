@@ -3553,14 +3553,6 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     return rfc64JoinDerivedAcceptedAuthorityV1.get(this)?.has(contextGraphId) === true;
   }
 
-  /** Whether an accepted compatibility policy, not responsibility, owns this CG's RFC-64 authority. */
-  hasRfc64AcceptedCompatibilityAuthorityV1(
-    this: DKGAgent,
-    contextGraphId: string,
-  ): boolean {
-    return this.resolveRfc64AcceptedCompatibilityAuthorityV1(contextGraphId) !== null;
-  }
-
   /** Whether the exact active network/CG authority is an accepted unregistered owner policy. */
   hasAcceptedRfc64UnregisteredAuthorityV1(
     this: DKGAgent,
@@ -3813,7 +3805,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
    * process. A selected release-native manifest still takes precedence, and
    * an unsubscribed default Edge cannot manufacture this compatibility mark.
    */
-  private resolveRfc64AcceptedCompatibilityAuthorityV1(
+  resolveRfc64AcceptedCompatibilityAuthorityV1(
     this: DKGAgent,
     contextGraphId: string,
   ): Rfc64CatalogAuthorityPolicyV1 | null {
