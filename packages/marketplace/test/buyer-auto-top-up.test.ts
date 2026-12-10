@@ -91,13 +91,13 @@ async function at(seconds: number): Promise<number> {
   return startsAt + seconds;
 }
 
-/** What the decision makes of budgets as given, at the chain's time now: what the job should send. */
-async function expected(uses: Omit<BudgetUse, 'used' | 'own' | 'toppedUp'>[], limit?: number) {
+/** What the decision makes of budgets as given, at the chain's time now, calls stopping at `stopAt`: what the job should send. */
+async function expected(uses: Omit<BudgetUse, 'used' | 'own' | 'toppedUp'>[], limit?: number, stopAt?: number) {
   const times = await chain.getEpochTimes();
   const { startsAt } = (await chain.getSubscription(subscriptionOf()))!;
   return decideTopUps(
     uses.map((u) => ({ used: 0n, own: u.value, toppedUp: 0n, ...u })),
-    { now: times.now, epochStartsAt: times.startsAt, endsAt: times.endsAt, startsAt, stopAt: times.endsAt },
+    { now: times.now, epochStartsAt: times.startsAt, endsAt: times.endsAt, startsAt, stopAt: stopAt ?? times.endsAt },
     limit,
   );
 }
@@ -346,6 +346,44 @@ describe('automatic top-ups', () => {
     expect(buyer.topUps.get(1)?.refusal?.code).toBe('LimitExceeded');
   });
 
+  it('tops up a subscription paid from an account only for what is left of its grant, and not in its last 15 minutes', async () => {
+    const { accountId } = await mock.createPublishingConvictionAccount(120_000n * TRAC);
+    await chain.setServiceSpending(accountId, true);
+    const { startsAt } = await chain.getEpochTimes();
+    // The grant ends 20 days into the 30-day epoch: its sellers refuse calls from then.
+    const grantEnd = startsAt + 20 * DAY;
+    await chain.addBuyer(
+      { accountId, buyer: SIGNER.address, maxCostPerEpoch: 1_000n * TRAC, expiresAt: grantEnd, nonce: await chain.grantNonce(accountId) },
+      '0x', '0x',
+    );
+    const buyer = buyerWith();
+    const plan = parsePlan(planWire({ source: { kind: 'account', accountId: String(accountId) } }));
+    await store.writePlan(plan);
+    await buyer.tick();
+    expect(await valuesOf()).toEqual([[A, 100n * TRAC]]);
+
+    // 18 days in, 91 TRAC spent: due, with calls for 2 more days, not 12.
+    const now = await at(18 * DAY);
+    spend(0, 91, TRAC, startsAt, now);
+    const recent = BigInt(node.calls.filter((c) => c.request.issuedAt >= now - DAY).length) * TRAC;
+    const budget = { serviceId: A, value: 100n * TRAC, held: 91n * TRAC, recent, largestCall: TRAC };
+    const toGrantEnd = (await expected([budget], undefined, grantEnd)).additions[0]!.value;
+    const toEpochEnd = (await expected([budget])).additions[0]!.value;
+    expect(toGrantEnd).toBeLessThan(toEpochEnd / 2n);
+    const send = vi.spyOn(chain, 'topUpFromAccount');
+    await buyer.tick();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(await valuesOf()).toEqual([[A, 100n * TRAC + toGrantEnd]]);
+
+    // Ten minutes before the grant ends, spent to under one call of its ceiling: due, but nothing is sent, nor alerted.
+    const late = await at(20 * DAY - 600);
+    spend(0, 15, TRAC, now, late);
+    await buyer.tick();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(alerts).toEqual([]);
+    expect((await planView(buyer, plan)).topUps?.services[0]?.topUpAt).toBeNull();
+  });
+
   it('never sends again a top-up the contract refused, across a tick and a restart, until one by hand moves the value', async () => {
     const buyer = buyerWith();
     await store.writePlan(parsePlan(planWire()));
@@ -402,12 +440,15 @@ describe('automatic top-ups', () => {
 });
 
 describe('the plan’s limit', () => {
-  it('is optional, from 0 to 10, kept in plan.json and by a plan change, and 0 past the plan’s last epoch', async () => {
+  it('is optional, from 0 to 10 with at most four decimals, kept in plan.json and by a plan change, and 0 past the plan’s last epoch', async () => {
     expect(parsePlan(planWire()).topUpLimit).toBeUndefined();
     expect(parsePlan(planWire({ topUpLimit: 2.5 })).topUpLimit).toBe(2.5);
     expect(planToWire(parsePlan(planWire({ topUpLimit: 0 })))).toMatchObject({ topUpLimit: 0 });
     expect(planToWire(parsePlan(planWire()))).not.toHaveProperty('topUpLimit');
-    for (const bad of [-1, 10.5, Number.NaN, '1', null]) {
+    expect(parsePlan(planWire({ topUpLimit: 0.0001 })).topUpLimit).toBe(0.0001);
+    expect(parsePlan(planWire({ topUpLimit: 0.29 })).topUpLimit).toBe(0.29);
+    // A limit finer than a basis point would be rounded, perhaps up: refused, not rounded.
+    for (const bad of [-1, 10.5, Number.NaN, Number.POSITIVE_INFINITY, '1', null, 0.00005, 0.12345, 1e-7]) {
       expect(() => parsePlan({ ...planWire(), topUpLimit: bad as unknown as number })).toThrow(PlanError);
     }
     expect(parseStoredPlan({ ...planWire({ topUpLimit: 3 }), fromEpoch: 2 }).topUpLimit).toBe(3);

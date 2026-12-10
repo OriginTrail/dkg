@@ -53,6 +53,10 @@ describe('the automatic top-up decision', () => {
     expect(topUpLimitBps(undefined)).toBe(BigInt(DEFAULT_TOP_UP_LIMIT * 10_000));
     expect(topUpLimitBps(0)).toBe(0n);
     expect(topUpLimitBps(2.5)).toBe(25_000n);
+    // Exact for a plan's limit, which has at most four decimals.
+    expect(topUpLimitBps(0.0001)).toBe(1n);
+    expect(topUpLimitBps(0.29)).toBe(2_900n);
+    expect(topUpLimitBps(10)).toBe(100_000n);
     expect(topUpLeadSeconds(30 * DAY)).toBe(DAY);
     expect(topUpLeadSeconds(DAY)).toBe(2_880);
     expect(topUpLeadSeconds(3_600)).toBe(TOP_UP_MIN_SECONDS);

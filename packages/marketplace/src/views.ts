@@ -22,7 +22,8 @@ import {
   type Subscription,
   type TxResult,
 } from '@origintrail-official/dkg-chain';
-import { DEFAULT_TOP_UP_LIMIT, SOFT_CEILING_PERCENT, topUpLimitBps, topUpOutlook } from './auto-top-up.js';
+import { DEFAULT_TOP_UP_LIMIT, topUpLimitBps, topUpOutlook } from './auto-top-up.js';
+import { SOFT_CEILING_PERCENT } from './gateway-book.js';
 import { MarketplaceRefusal, accountStanding, renewsEpoch, type AccountStanding, type Buyer, type FundingCheck } from './buyer.js';
 import { serviceToWire, topUpLimitAt, type FundingSource, type StandingPlan } from './plan.js';
 
@@ -144,8 +145,8 @@ export async function planView(buyer: Buyer, plan: StandingPlan) {
 /**
  * The running epoch's automatic top-ups, budget by budget (the module comment), and what stops the next (a refusal
  * that closed its key, or a top-up whose outcome is not known) or else the last one's refusal; none before the node's
- * calls are attached, or without a subscription. A time is null when the budget lasts the epoch at its rate, or when
- * no top-up would come.
+ * calls are attached, or without a subscription. A time is null when the budget lasts until its calls stop (the
+ * epoch's end, or its grant's) at its rate, or when no top-up would come.
  */
 async function topUpsView(buyer: Buyer, plan: StandingPlan, times: EpochTimes) {
   const read = await buyer.topUpUses(times);

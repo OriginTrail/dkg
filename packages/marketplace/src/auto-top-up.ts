@@ -34,10 +34,7 @@
  *   stop time, when little could use it.
  */
 import type { EpochTimes, MarketplaceChainAdapter, ServiceBudget } from '@origintrail-official/dkg-chain';
-import { exposureOf, type HeldReceipt } from './gateway-book.js';
-
-/** Calls stop at this share of a budget's value: the gateway's soft ceiling. */
-export const SOFT_CEILING_PERCENT = 95n;
+import { exposureOf, SOFT_CEILING_PERCENT, type HeldReceipt } from './gateway-book.js';
 
 /** By default, a budget's automatic top-ups add at most its own amount once more in an epoch. */
 export const DEFAULT_TOP_UP_LIMIT = 1;
@@ -80,7 +77,7 @@ export interface TopUpTimes {
   endsAt: number;
   /** When the subscription began: when it was funded, or its epoch's start for one funded before. */
   startsAt: number;
-  /** When the sellers stop serving the epoch's calls. */
+  /** When the sellers stop serving the subscription's calls: at the epoch's end, or its grant's if sooner. */
   stopAt: number;
 }
 
@@ -98,7 +95,7 @@ export interface TopUpOutlook {
   topUpAt: number | null;
 }
 
-/** A plan's `topUpLimit`, as basis points of a budget's own amount. */
+/** A plan's `topUpLimit`, as basis points of a budget's own amount: exact, as a plan's has at most four decimals. */
 export function topUpLimitBps(limit: number | undefined): bigint {
   return BigInt(Math.round((limit ?? DEFAULT_TOP_UP_LIMIT) * 10_000));
 }
@@ -198,10 +195,12 @@ export interface AutoTopUps {
 
 /**
  * A decision's times from the chain's and the subscription's start. The epoch's end stands for the sellers' stop,
- * a few minutes before it: within the 15 minutes no top-up is sent in.
+ * a few minutes before it: within the 15 minutes no top-up is sent in. A subscription paid from an account stops
+ * sooner when the grant it was funded under ends (`grantEnd`): its sellers refuse calls from then.
  */
-export function topUpTimesOf(times: EpochTimes, startsAt: number): TopUpTimes {
-  return { now: times.now, epochStartsAt: times.startsAt, endsAt: times.endsAt, startsAt, stopAt: times.endsAt };
+export function topUpTimesOf(times: EpochTimes, startsAt: number, grantEnd?: number): TopUpTimes {
+  const stopAt = grantEnd !== undefined && grantEnd < times.endsAt ? grantEnd : times.endsAt;
+  return { now: times.now, epochStartsAt: times.startsAt, endsAt: times.endsAt, startsAt, stopAt };
 }
 
 /**

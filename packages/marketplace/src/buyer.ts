@@ -274,7 +274,9 @@ export class Buyer {
     const key = autoTopUpKey(id, budgets);
     const kept = keys.get(key);
     const blocked = kept?.closed ?? (kept && !kept.done ? { code: 'TopUpOutcomeUnknown', args: [key] } : null);
-    return { id, key, times: topUpTimesOf(times, subscription.startsAt), budgets, uses, blocked };
+    // Paid from an account, it takes calls until the grant it was funded under ends: no top-up is sized past that.
+    const grantEnd = subscription.accountId === 0n ? undefined : await this.chain.grantEnd(subscription.accountId, this.buyerWallet, subscription.grantNonce);
+    return { id, key, times: topUpTimesOf(times, subscription.startsAt, grantEnd), budgets, uses, blocked };
   }
 
   // ------------------------------------------------------------- fundings
