@@ -229,9 +229,9 @@ you start 10.0.26 that you installed by hand, run
 
 ## Node.js security releases
 
-Run every node on Node.js 22.23.5, 24.22.3 or 26.13.1, or a later release on
+Run every node on Node.js 22.24.0, 24.24.0 or 26.15.0, or a later release on
 the same line. These are the
-[Node.js security releases of 11 November 2026](https://nodejs.org/en/blog/vulnerability/november-2026-security-releases),
+[Node.js security releases of 9 December 2026](https://nodejs.org/en/blog/vulnerability/december-2026-security-releases),
 and they include the fixes of the earlier security releases on their line.
 `dkg start` and `dkg doctor` warn when a node runs an older release. The 23
 and 25 lines get no fixes: move to 22, 24 or 26. A running node keeps the

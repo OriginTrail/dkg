@@ -15,15 +15,15 @@ export const NODE_SQLITE_SUPPORTED_RANGE = '>=22.13.0 <23.0.0 || >=23.4.0';
  * update the table, the date and the advisory URL together.
  */
 export const NODE_SECURITY_RELEASES: Readonly<Record<number, string>> = {
-  22: '22.23.5',
-  24: '24.22.3',
-  26: '26.13.1',
+  22: '22.24.0',
+  24: '24.24.0',
+  26: '26.15.0',
 };
 
-export const NODE_SECURITY_RELEASE_DATE = '2026-11-11';
+export const NODE_SECURITY_RELEASE_DATE = '2026-12-09';
 
 export const NODE_SECURITY_ADVISORY_URL =
-  'https://nodejs.org/en/blog/vulnerability/november-2026-security-releases';
+  'https://nodejs.org/en/blog/vulnerability/december-2026-security-releases';
 
 export interface NodeRuntimeProbe {
   version: string;
