@@ -36,11 +36,44 @@ export function marketplacePageAt(pathname: string): MarketplacePage | null {
   return PAGES.find((k) => MARKETPLACE_TABS[k].path === path) ?? null;
 }
 
-/** Which page the marketplace tab shows. The sidebar rows and in-page links set it; a marketplace address sets it too. */
+/** Where the marketplace tab's page is kept in this browser, beside the saved workspace (stores/tabs). */
+export const MARKETPLACE_PAGE_KEY = 'dkg-marketplace-page';
+
+/** The saved page, or Overview when none is saved or the saved value isn't a page. */
+export function loadMarketplacePage(storage: Pick<Storage, 'getItem'> | null = safeStorage()): MarketplacePage {
+  try {
+    const saved = storage?.getItem(MARKETPLACE_PAGE_KEY);
+    return saved && (PAGES as string[]).includes(saved) ? (saved as MarketplacePage) : 'overview';
+  } catch {
+    return 'overview';
+  }
+}
+
+function safeStorage(): Storage | null {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Which page the marketplace tab shows. The sidebar rows and in-page links set it; a marketplace
+ * address sets it too, so a link wins over what was saved. It is saved with the workspace, so the
+ * tab reopens on its page after a reload, even while another tab is active.
+ */
 export const useMarketplacePage = create<{ page: MarketplacePage; setPage: (page: MarketplacePage) => void }>((set) => ({
-  page: 'overview',
+  page: loadMarketplacePage(),
   setPage: (page) => set({ page }),
 }));
+useMarketplacePage.subscribe((state, prev) => {
+  if (state.page === prev.page) return;
+  try {
+    safeStorage()?.setItem(MARKETPLACE_PAGE_KEY, state.page);
+  } catch {
+    // Storage full or blocked: the tab reopens on Overview after a reload.
+  }
+});
 
 /** The section stays off unless enabled: opening any page with `?marketplace` turns it on in this browser. */
 export const MARKETPLACE_FLAG_KEY = 'dkg-marketplace-enabled';
