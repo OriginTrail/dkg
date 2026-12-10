@@ -1,5 +1,5 @@
 import type { ChainAdapter } from '@origintrail-official/dkg-chain';
-import { revalidatePublishConfirmationBounds, type VerifiedPublishConfirmationBound } from './publish-confirmation-bound.js';
+import { hasPublishConfirmationAboveHead, revalidatePublishConfirmationBounds, type VerifiedPublishConfirmationBound } from './publish-confirmation-bound.js';
 import { ChainEventCursorSnapshot, type ChainEventCursorPolicy } from './chain-event-cursor-state.js';
 
 /** Immutable admission snapshot shared by the pending registry and event runner. */
@@ -76,9 +76,10 @@ export function pendingConfirmationRecovery(
       const plan = planPendingConfirmationRecovery(scan, previous, cursor.lastBlock);
       const next = new PendingRecoveryCursor(plan.lastBlock, plan.checkpoint);
       if (!next.checkpoint.fallbackFromGenesis) {
-        const evidence = await revalidatePublishConfirmationBounds(chain, scan.receiptBounds, liveHead, signal);
-        if (!evidence.allCanonical) return { cursor: resetRecovery(next), seeded: false };
-        if (evidence.requiresHigherHead) {
+        if (!await revalidatePublishConfirmationBounds(chain, scan.receiptBounds, signal)) {
+          return { cursor: resetRecovery(next), seeded: false };
+        }
+        if (hasPublishConfirmationAboveHead(scan.receiptBounds, liveHead)) {
           // A still-canonical receipt proves this head sample is lagging. It
           // cannot certify absence or release expiry below that receipt.
           throw new Error('Canonical confirmation receipt is ahead of the sampled chain head');
@@ -88,11 +89,12 @@ export function pendingConfirmationRecovery(
     },
     complete: async (cursor, signal) => {
       if (!(cursor instanceof PendingRecoveryCursor)) return cursor;
-      const evidence = await revalidatePublishConfirmationBounds(chain, scan.receiptBounds, cursor.lastBlock, signal);
+      signal?.throwIfAborted();
       // Widening the scan is separate from proving this admission revision safe
       // to expire. Even genesis fallback must cover every saved receipt bound.
-      if (!cursor.checkpoint.fallbackFromGenesis && !evidence.allCanonical) return resetRecovery(cursor);
-      if (evidence.requiresHigherHead) return cursor;
+      if (!cursor.checkpoint.fallbackFromGenesis
+        && !await revalidatePublishConfirmationBounds(chain, scan.receiptBounds, signal)) return resetRecovery(cursor);
+      if (hasPublishConfirmationAboveHead(scan.receiptBounds, cursor.lastBlock)) return cursor;
       signal?.throwIfAborted();
       onCaughtUp(cursor.checkpoint.revision);
       return new PendingRecoveryCursor(cursor.lastBlock, { ...cursor.checkpoint, completed: true });

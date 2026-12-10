@@ -132,6 +132,41 @@ describe('receipt identity across confirmation recovery', () => {
     },
   );
 
+  it.each(['false', 'rpc-error'] as const)('stops canonicality reads after the first %s result', async failure => {
+    const { adapter } = makeChain({ head: 200 });
+    const validate = vi.fn(async () => { if (failure === 'rpc-error') throw new Error('unavailable'); return false; });
+    adapter.isReceiptBlockFinalAndCanonical = validate;
+    await revalidatePublishConfirmationBounds(adapter, [fixtureReceiptBound(50), fixtureReceiptBound(150)]);
+    expect(validate).toHaveBeenCalledTimes(1);
+  });
+
+  it('deduplicates identical receipt identities within one canonicality pass', async () => {
+    const { adapter } = makeChain({ head: 200 });
+    const validate = vi.fn(async () => true); adapter.isReceiptBlockFinalAndCanonical = validate;
+    await revalidatePublishConfirmationBounds(adapter, [fixtureReceiptBound(50), fixtureReceiptBound(50), fixtureReceiptBound(150)]);
+    expect(validate).toHaveBeenCalledTimes(2);
+  });
+
+  it('completes genesis fallback using only the height guard and cancellation', async () => {
+    const { adapter } = makeChain({ head: 100 });
+    const validate = vi.fn(async () => false); adapter.isReceiptBlockFinalAndCanonical = validate;
+    const release = vi.fn();
+    const policy = pendingConfirmationRecovery({ fromBlock: 150, revision: 1,
+      receiptBounds: [fixtureReceiptBound(150)], fromBlockAfter: () => undefined }, release, adapter);
+    const prepared = await policy.prepare(new ChainEventCursorSnapshot(), 100, createOperationContext('publish'));
+    expect(prepared.cursor.lastBlock).toBe(0); expect(validate).toHaveBeenCalledTimes(1);
+    validate.mockClear();
+    await policy.complete!(prepared.cursor.withBlock(100));
+    expect(release).not.toHaveBeenCalled();
+    expect(validate).not.toHaveBeenCalled();
+    const controller = new AbortController(); controller.abort();
+    await expect(policy.complete!(prepared.cursor.withBlock(200), controller.signal)).rejects.toThrow();
+    expect(release).not.toHaveBeenCalled();
+    await policy.complete!(prepared.cursor.withBlock(200));
+    expect(release).toHaveBeenCalledExactlyOnceWith(1);
+    expect(validate).not.toHaveBeenCalled();
+  });
+
   it('does not release recovery if cancellation wins the completion await', async () => {
     const { adapter } = makeChain({ head: 110 });
     const release = vi.fn();
@@ -150,7 +185,7 @@ describe('receipt identity across confirmation recovery', () => {
     const { adapter } = makeChain({ head: 110 });
     adapter.isReceiptBlockFinalAndCanonical = () => new Promise<boolean>(() => {});
     const controller = new AbortController();
-    const validating = revalidatePublishConfirmationBounds(adapter, [fixtureReceiptBound(100)], 110, controller.signal);
+    const validating = revalidatePublishConfirmationBounds(adapter, [fixtureReceiptBound(100)], controller.signal);
     const rejected = expect(validating).rejects.toThrow();
     controller.abort();
     await rejected;
