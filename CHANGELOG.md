@@ -56,10 +56,11 @@ All notable changes to the DKG V10 node are documented here. The format is based
   **Existing plans get automatic top-ups by default.** To keep paying the
   plan amount alone, save `topUpLimit: 0`. A release before this one
   ignores `topUpLimit` and does not top up.
-- A top-up that is refused, or whose outcome is unknown, raises an alert and
-  is not sent again. The service's calls go on until its budget is used up,
-  then are refused (402 `soft_ceiling`) until a top-up by hand or the next
-  epoch's payment.
+- A top-up that is refused, or whose outcome is unknown, raises an alert, and
+  the node sends no other that epoch until a top-up by hand changes the
+  budgets, even once the cause is fixed. The service's calls go on until its
+  budget is used up, then are refused (402 `soft_ceiling`) until a top-up by
+  hand or the next epoch's payment.
 - `GET /api/marketplace/plan` shows the limit and, for the running epoch,
   each budget's own amount, top-ups and limit, and when it is expected to
   run out and be topped up. See
