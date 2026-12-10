@@ -1,5 +1,5 @@
 import { PendingPublishRegistry, type PendingConfirmationRecoveryPolicy, type AcceptPendingPublish, type PendingPublish } from './pending-publish.js';
-import { resolvePublishConfirmationBound, decodePublishConfirmationBound } from './publish-confirmation-bound.js';
+import { resolvePublishConfirmationBound } from './publish-confirmation-bound.js';
 import { hasValidGraphScopedContent, isGraphPublishAccessPolicy, resolveGraphPublishAccess } from './graph-publish-envelope.js';
 import type { TripleStore, Quad } from '@origintrail-official/dkg-storage';
 import { deleteByPatternWithoutCount, GraphManager, tryReplaceGraphAtomically } from '@origintrail-official/dkg-storage';
@@ -771,59 +771,9 @@ export class PublishHandler {
 
     if (entries.length === 0) return 0;
 
-    const restored = await this.pendingPublishes.restoreBatch(entries, entry => {
-      let merkleRoot: Uint8Array;
-      let startKAId: bigint;
-      let endKAId: bigint;
-      try {
-        merkleRoot = ethers.getBytes(entry.expectedMerkleRoot);
-        startKAId = BigInt(entry.expectedStartKAId);
-        endKAId = BigInt(entry.expectedEndKAId);
-      } catch (parseErr) {
-        this.log.warn(ctx, `Skipping malformed journal entry ${entry.ual}: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`);
-        return undefined;
-      }
-
-      return {
-        ual: entry.ual,
-        contextGraphId: entry.contextGraphId,
-        dataQuads: [],
-        metadataQuads: [],
-        expectedPublisherAddress: entry.expectedPublisherAddress,
-        expectedMerkleRoot: merkleRoot,
-        expectedStartKAId: startKAId,
-        expectedEndKAId: endKAId,
-        expectedChainId: entry.expectedChainId,
-        rootEntities: entry.rootEntities ?? [],
-        createdAt: entry.createdAt,
-        restoredFromJournal: true,
-        confirmationBound: decodePublishConfirmationBound(entry),
-        ...(entry.contentScopeVersion === GRAPH_KA_CONTENT_SCOPE_VERSION
-          && entry.assertionVersion
-          ? (() => {
-              const scope = createGraphKnowledgeAssetScope(entry.ual, entry.assertionVersion!);
-              return {
-                graphScoped: {
-                  assertionVersion: scope.assertionVersion,
-                  vmGraph: knowledgeAssetLayerGraphUri(
-                    entry.contextGraphId,
-                    MemoryLayer.VerifiableMemory,
-                    scope,
-                    entry.subGraphName,
-                  ),
-                  swmGraph: knowledgeAssetLayerGraphUri(
-                    entry.contextGraphId,
-                    MemoryLayer.SharedWorkingMemory,
-                    scope,
-                    entry.subGraphName,
-                  ),
-                  subGraphName: entry.subGraphName,
-                },
-              };
-            })()
-          : {}),
-      };
-    }, pending => this.expireRestoredPublish(pending));
+    const restored = await this.pendingPublishes.restoreBatch(entries,
+      pending => this.expireRestoredPublish(pending),
+      (ual, error) => this.log.warn(ctx, `Skipping malformed journal entry ${ual}: ${error instanceof Error ? error.message : String(error)}`));
 
     if (restored > 0) {
       this.log.info(ctx, `Restored ${restored} pending publish(es) from journal`);

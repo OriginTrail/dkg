@@ -1,7 +1,7 @@
 import { memoryPublishJournal } from './helpers/publish-journal-fixture.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
-import { TypedEventBus, decodePublishAck, decodePublishRequest, encodePublishRequest } from '@origintrail-official/dkg-core';
+import { TypedEventBus, decodePublishAck, decodePublishRequest, encodePublishRequest, GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri } from '@origintrail-official/dkg-core';
 import { GraphManager, OxigraphStore } from '@origintrail-official/dkg-storage';
 import { PublishHandler } from '../src/publish-handler.js';
 import { ChainEventPoller } from '../src/chain-event-poller.js';
@@ -289,6 +289,39 @@ describe('default pending publish recovery and expiry', () => {
       await handler.initializePendingConfirmationRecovery();
       expect(writes).toBe(2); expect(rows[0].awaitingConfirmationRecovery).toBeUndefined();
     } finally { writing.release(); await initializing; await handler.pausePendingExpiry(); await store.close(); }
+  });
+
+  it.each(['legacy', 'graph'] as const)('retains overdue %s cleanup across disabled-recovery shutdown and restart', async kind => {
+    vi.useFakeTimers();
+    const entry = journalEntry({ createdAt: Date.now() - 7_200_000, awaitingConfirmationRecovery: true,
+      rootEntities: kind === 'legacy' ? ['urn:restart-cleanup'] : [],
+      ...(kind === 'graph' ? { contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION, assertionVersion: '1' } : {}) });
+    let rows = [entry]; const store = new OxigraphStore(); const graphs = new GraphManager(store);
+    const dataGraph = kind === 'legacy' ? graphs.dataGraphUri(entry.contextGraphId)
+      : knowledgeAssetLayerGraphUri(entry.contextGraphId, MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(entry.ual, '1'));
+    const journal = memoryPublishJournal({ load: async () => rows, save: async (next: JournalEntry[]) => { rows = next; } });
+    const handlers: PublishHandler[] = [];
+    const restart = () => {
+      const handler = new PublishHandler(store, new TypedEventBus(), { confirmationRecovery: 'disabled', journal });
+      handlers.push(handler); return handler;
+    };
+    try {
+      await store.insert([{ subject: 'urn:restart-cleanup', predicate: 'urn:p', object: '"overdue"', graph: dataGraph },
+        { subject: entry.ual, predicate: 'http://dkg.io/ontology/status', object: '"tentative"', graph: graphs.metaGraphUri(entry.contextGraphId) }]);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const handler = restart();
+        expect(await handler.restorePendingPublishes()).toBe(1);
+        await handler.pausePendingExpiry();
+        expect(rows).toHaveLength(1); expect(rows[0].awaitingConfirmationRecovery).toBeUndefined();
+        expect(vi.getTimerCount()).toBe(0);
+        await expect(store.query('ASK { GRAPH ?g { <urn:restart-cleanup> <urn:p> "overdue" } }')).resolves.toMatchObject({ value: true });
+      }
+      const handler = restart(); expect(await handler.restorePendingPublishes()).toBe(1);
+      await vi.advanceTimersByTimeAsync(1); await handler.pausePendingExpiry();
+      expect(handler.hasPendingPublishes).toBe(false); expect(rows).toEqual([]);
+      await expect(store.query('ASK { GRAPH ?g { <urn:restart-cleanup> <urn:p> "overdue" } }')).resolves.toMatchObject({ value: false });
+      await expect(store.query(`ASK { GRAPH ?g { <${entry.ual}> <http://dkg.io/ontology/status> "tentative" } }`)).resolves.toMatchObject({ value: false });
+    } finally { await Promise.all(handlers.map(handler => handler.pausePendingExpiry())); await store.close(); }
   });
 
   it.each(['admission', 'removal', 'completion'] as const)('contains a failed background %s write and drains its successor at shutdown', async operation => {

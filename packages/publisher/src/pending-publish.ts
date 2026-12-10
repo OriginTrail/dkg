@@ -3,8 +3,7 @@ import { pendingConfirmationRecovery, type PendingConfirmationScan } from './pen
 import type { ChainAdapter } from '@origintrail-official/dkg-chain';
 import type { ChainEventCursorPolicy } from './chain-event-cursor-state.js';
 import type { VerifiedPublishConfirmationBound } from './publish-confirmation-bound.js';
-import { ethers } from 'ethers';
-import { GRAPH_KA_CONTENT_SCOPE_VERSION } from '@origintrail-official/dkg-core';
+import { encodePendingPublishJournalEntry, decodePendingPublishJournalEntry } from './pending-publish-journal.js';
 import type { JournalEntry, PublishJournalStore } from './publish-journal.js';
 import { PublishJournalWriter } from './publish-journal-writer.js';
 import type { Quad } from '@origintrail-official/dkg-storage';
@@ -29,31 +28,6 @@ export interface PendingPublish {
     vmGraph: string;
     swmGraph: string;
     subGraphName?: string;
-  };
-}
-
-function pendingPublishJournalEntry(p: PendingPublish, awaitingConfirmationRecovery: boolean): JournalEntry {
-  return {
-    ual: p.ual,
-    contextGraphId: p.contextGraphId,
-    expectedPublisherAddress: p.expectedPublisherAddress,
-    expectedMerkleRoot: ethers.hexlify(p.expectedMerkleRoot),
-    expectedStartKAId: p.expectedStartKAId.toString(),
-    expectedEndKAId: p.expectedEndKAId.toString(),
-    expectedChainId: p.expectedChainId,
-    rootEntities: p.rootEntities,
-    ...(p.graphScoped
-      ? {
-          contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
-          assertionVersion: p.graphScoped.assertionVersion,
-          subGraphName: p.graphScoped.subGraphName,
-        }
-      : {}),
-    createdAt: p.createdAt,
-    ...(p.confirmationBound ? { confirmationBlockLowerBound: p.confirmationBound.blockNumber,
-      confirmationBoundEvidence: p.confirmationBound.kind, confirmationTransactionHash: p.confirmationBound.txHash,
-      confirmationBlockHash: p.confirmationBound.blockHash } : {}),
-    ...(awaitingConfirmationRecovery ? { awaitingConfirmationRecovery: true } : {}),
   };
 }
 
@@ -133,7 +107,7 @@ export class PendingPublishRegistry {
   }
   /** Serialize current protection only at the persistence boundary. */
   journalSnapshot(): JournalEntry[] {
-    return [...this.entries.values()].map(record => pendingPublishJournalEntry(record.pending, this.protected(record)));
+    return [...this.entries.values()].map(record => encodePendingPublishJournalEntry(record.pending, this.protected(record)));
   }
   private arm(ual: string, record: PendingRecord): void {
     const expiry = record.expiry;
@@ -196,21 +170,19 @@ export class PendingPublishRegistry {
   /** Restore as one batch, retaining the original deadline and persisted recovery hold. */
   restoreBatch(
     entries: readonly JournalEntry[],
-    decode: (entry: JournalEntry) => PendingPublish | undefined,
     cleanup: (pending: PendingPublish) => Promise<void>,
+    onInvalid: (ual: string, error: unknown) => void = () => {},
   ): Promise<number> {
     return withKeyedLocks(this.admissionLocks, entries.map(entry => entry.ual), async () => {
       let restored = 0;
       let discarded = 0;
       for (const entry of entries) {
         if (this.has(entry.ual)) continue;
-        if (entry.createdAt + TENTATIVE_TIMEOUT_MS <= Date.now()
-          && entry.awaitingConfirmationRecovery !== true && !this.requiresRecovery(false)) {
-          discarded++;
-          continue;
-        }
-        const pending = decode(entry);
-        if (!pending) { discarded++; continue; }
+        // Overdue rows still own storage cleanup. Restore them even without a
+        // recovery hold, so shutdown before their timer fires cannot orphan data.
+        let pending: PendingPublish;
+        try { pending = decodePendingPublishJournalEntry(entry); }
+        catch (error) { discarded++; onInvalid(entry.ual, error); continue; }
         this.register(pending, () => cleanup(pending), entry.awaitingConfirmationRecovery === true);
         restored++;
       }

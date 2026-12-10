@@ -211,8 +211,8 @@ describe('the legacy publish protocol', () => {
 
     await startedNode('LegacyPublishJournal', 'edge', dataDir);
 
-    // Restoring skips the expired entry and writes the journal back with the
-    // entry it restored.
+    // Restoring schedules overdue cleanup, then leaves only the fresh entry
+    // in the journal after that cleanup settles.
     let journal: Array<{ ual: string }> = [];
     for (let attempt = 0; attempt < 200; attempt++) {
       journal = JSON.parse(await readFile(journalFile, 'utf8')) as Array<{ ual: string }>;
