@@ -22,7 +22,9 @@ export interface JournalEntry {
   createdAt: number;
   /** Verified receipt height; absent legacy entries require a safe historical scan. */
   confirmationBlockLowerBound?: number;
-  confirmationBoundEvidence?: 'canonical-transaction-v1';
+  confirmationBoundEvidence?: 'canonical-transaction-v1' | 'canonical-transaction-v2';
+  confirmationTransactionHash?: string;
+  confirmationBlockHash?: string;
   /** Expiry waits for the interrupted confirmation scan, including across restart. */
   awaitingConfirmationRecovery?: boolean;
 }

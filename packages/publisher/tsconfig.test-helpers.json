@@ -37,7 +37,8 @@
     "test/publish-confirmation-bound.test.ts",
     "test/pending-publish-expiry.test.ts",
     "test/publish-handler-journal.test.ts",
-    "test/ka-graph-publish-handler.test.ts"
+    "test/ka-graph-publish-handler.test.ts",
+    "test/publish-confirmation-reorg.test.ts"
   ],
   "references": [
     {

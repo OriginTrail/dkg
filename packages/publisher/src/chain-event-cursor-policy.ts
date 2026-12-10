@@ -11,8 +11,8 @@ export function fullHistoryCursorPolicy(options: CursorPolicyOptions & {
 }): ChainEventCursorPolicy {
   return {
     legacyAggregateCursor: options.legacyAggregateCursor,
-    requiresLiveHead: false,
-    prepare: (cursor, { head }, ctx) => {
+    scanMode: 'indexed',
+    prepare: (cursor, head, ctx) => {
       if (head === undefined || cursor.headKnown) return { cursor, seeded: false };
       if (cursor.lastBlock === 0) options.onBackfillFromGenesis?.(ctx);
       return { cursor: new ChainEventCursorSnapshot(cursor.lastBlock, true), seeded: false };
@@ -29,8 +29,8 @@ export function liveTailCursorPolicy(options: CursorPolicyOptions & {
   const lookback = Number.isFinite(configured) && configured >= 0 ? Math.floor(configured) : 500;
   return {
     legacyAggregateCursor: options.legacyAggregateCursor,
-    requiresLiveHead: false,
-    prepare: (cursor, { head }) => {
+    scanMode: 'indexed',
+    prepare: (cursor, head) => {
       if (head === undefined || cursor.headKnown) return { cursor, seeded: false };
       const seeded = cursor.lastBlock === 0;
       return { cursor: new ChainEventCursorSnapshot(seeded ? Math.max(0, head - lookback) : cursor.lastBlock, true), seeded };

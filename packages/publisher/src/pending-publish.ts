@@ -47,7 +47,8 @@ function pendingPublishJournalEntry(p: PendingPublish, awaitingConfirmationRecov
       : {}),
     createdAt: p.createdAt,
     ...(p.confirmationBound ? { confirmationBlockLowerBound: p.confirmationBound.blockNumber,
-      confirmationBoundEvidence: p.confirmationBound.kind } : {}),
+      confirmationBoundEvidence: p.confirmationBound.kind, confirmationTransactionHash: p.confirmationBound.txHash,
+      confirmationBlockHash: p.confirmationBound.blockHash } : {}),
     ...(awaitingConfirmationRecovery ? { awaitingConfirmationRecovery: true } : {}),
   };
 }
@@ -182,6 +183,7 @@ export class PendingPublishRegistry {
     const admitted = [...this.entries.values()].map(({ pending, admittedRevision }) => ({
       revision: admittedRevision,
       bound: pending.confirmationBound?.blockNumber ?? 1,
+      receipt: pending.confirmationBound,
     }));
     const fromBlockAfter = (revision: number): number | undefined => {
       let bound: number | undefined;
@@ -191,6 +193,7 @@ export class PendingPublishRegistry {
       return bound;
     };
     return { fromBlock: fromBlockAfter(-1) ?? 1, revision: this.revision, fromBlockAfter,
+      receiptBounds: admitted.flatMap(entry => entry.receipt ? [entry.receipt] : []),
       highestReceiptBlock: admitted.reduce((max, entry) => Math.max(max, entry.bound), 0) };
   }
 }

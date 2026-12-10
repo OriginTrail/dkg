@@ -328,7 +328,7 @@ export class ChainEventPoller {
         enabled: () => this.publishHandler.hasPendingPublishes,
         eventTypes: () => ['KCCreated'],
         cursorPolicy: () => pendingConfirmationRecovery(this.publishHandler.pendingConfirmationScan,
-          revision => this.publishHandler.completePendingConfirmationRecovery(revision)),
+          revision => this.publishHandler.completePendingConfirmationRecovery(revision), this.chain),
         cadenceMs: this.intervalMs,
         dispatch: (event, ctx, signal) => this.handleBatchCreated(event, ctx, signal),
       },

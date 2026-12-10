@@ -80,7 +80,6 @@ interface ChainEventPollerLaneScanResult {
 
 interface ChainEventLaneBoundary {
   readonly head: number | undefined;
-  readonly liveHead?: number;
   readonly lease?: EventScanHorizonLease;
 }
 
@@ -189,22 +188,13 @@ export class ChainEventLaneRunner {
     const strategy = result.lane.cursorPolicy;
     if (!result.caughtUp || !strategy.complete) return;
     signal?.throwIfAborted();
-    // A conservative index horizon is not the live head. Expiry protection
-    // must survive until the scan covers the chain, including a no-work page.
-    let reachedLiveHead = true;
-    let liveHead: number | undefined;
-    if (strategy.requiresLiveHead && result.lease !== undefined) {
-      liveHead = await this.readLiveHead(signal);
-      reachedLiveHead = liveHead !== undefined && result.blockNumber >= liveHead;
-    }
     if (result.lease !== undefined && !await this.eventScanLeaseHolds(result.lease)) {
       if (result.stateBefore) this.retireScanResult(result, result.stateBefore, now, ctx, 'recovery completion');
       return;
     }
-    if (!reachedLiveHead) return;
     signal?.throwIfAborted();
     const state = result.lane.state;
-    state.cursor = strategy.complete(state.cursor, liveHead);
+    state.cursor = await strategy.complete(state.cursor, signal);
   }
 
   private async readLiveHead(signal?: AbortSignal): Promise<number | undefined> {
@@ -224,6 +214,7 @@ export class ChainEventLaneRunner {
     signal?: AbortSignal,
     allowLease = true,
   ): Promise<ChainEventLaneBoundary> {
+    if (lane.cursorPolicy.scanMode === 'live-head') return { head: await readLiveHead() };
     const acquire = this.chain.acquireEventScanHorizonLease;
     if (allowLease && acquire !== undefined) {
       try {
@@ -233,22 +224,15 @@ export class ChainEventLaneRunner {
           && Number.isSafeInteger(lease.throughBlockNumber)
           && lease.throughBlockNumber >= 0
         ) {
-          // Pending recovery must reach a live boundary. A permanently lagging
-          // index is an optimization, never a reason to retain data forever.
-          let liveHead: number | undefined;
-          if (lane.cursorPolicy.requiresLiveHead) {
-            liveHead = await readLiveHead();
-            if (liveHead !== undefined && liveHead > lease.throughBlockNumber) return { head: liveHead, liveHead };
-          }
           if (lane.state.cursor.lastBlock <= lease.throughBlockNumber) {
-            return { head: lease.throughBlockNumber, liveHead, lease };
+            return { head: lease.throughBlockNumber, lease };
           }
           // The horizon may lag the chain, so a cursor above it is only proven
           // past the chain by the live head. Then scanLane resets it against
           // that head; otherwise the lane waits for the horizon as before.
-          liveHead = await readLiveHead();
-          if (liveHead != null && lane.state.cursor.lastBlock > liveHead) return { head: liveHead, liveHead };
-          return { head: lease.throughBlockNumber, liveHead, lease };
+          const liveHead = await readLiveHead();
+          if (liveHead != null && lane.state.cursor.lastBlock > liveHead) return { head: liveHead };
+          return { head: lease.throughBlockNumber, lease };
         }
       } catch {
         if (signal?.aborted) signal.throwIfAborted();
@@ -256,7 +240,7 @@ export class ChainEventLaneRunner {
       }
     }
     const liveHead = await readLiveHead();
-    return { head: liveHead, liveHead };
+    return { head: liveHead };
   }
 
   private activeLaneSpecs(): ChainEventPollerLaneRuntime[] {
@@ -435,7 +419,16 @@ export class ChainEventLaneRunner {
     }
 
     const policy = lane.cursorPolicy;
-    const prepared = policy.prepare(state.cursor, boundary, ctx);
+    let prepared: Awaited<ReturnType<ChainEventCursorPolicy['prepare']>>;
+    try {
+      prepared = await policy.prepare(state.cursor, head, ctx, signal);
+      signal?.throwIfAborted();
+    } catch (error) {
+      signal?.throwIfAborted();
+      this.log.warn(ctx, `Poll lane ${lane.spec.name} cursor preparation deferred: ${error instanceof Error ? error.message : String(error)}`);
+      this.applyLaneSchedule(lane, { kind: 'failure', now });
+      return { lane, blockNumber: state.cursor.lastBlock, advanced: false };
+    }
     state.cursor = prepared.cursor;
     const justSeeded = prepared.seeded;
     if (justSeeded) this.log.info(ctx, `Seeded poller cursor near chain head: lane=${lane.spec.name} head=${head} scanning from ${state.cursor.lastBlock}`);

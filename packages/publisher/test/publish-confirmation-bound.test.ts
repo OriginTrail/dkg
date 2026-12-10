@@ -12,7 +12,7 @@ import { Logger } from '@origintrail-official/dkg-core';
 import { ChainEventPoller } from '../src/chain-event-poller.js';
 import { computeFlatKCRootV10 } from '../src/merkle.js';
 import type { JournalEntry } from '../src/publish-journal.js';
-import { makeChain, journalEntry, pendingRegistry, publishPeer } from './helpers/chain-event-lane-fixture.js';
+import { makeChain, journalEntry, pendingRegistry, publishPeer, fixtureReceiptBound } from './helpers/chain-event-lane-fixture.js';
 
 const author = '0x' + '11'.repeat(20); const txHash = '0x' + '22'.repeat(32); const root = new Uint8Array(32).fill(7);
 const request = { txHash, publisherAddress: author, chainId: 'mock:0', blockNumber: 99_999 } as PublishRequestMsg;
@@ -30,7 +30,7 @@ afterEach(() => vi.useRealTimers());
 describe('pending publish receipt bounds', () => {
   it('uses one matching receipt and never the peer-supplied height', async () => {
     const adapter = chain();
-    expect(await resolvePublishConfirmationBound(adapter, request, root, 1n, 1n)).toEqual({ kind: 'canonical-transaction-v1', blockNumber: 42 });
+    expect(await resolvePublishConfirmationBound(adapter, request, root, 1n, 1n)).toEqual(fixtureReceiptBound(42));
     expect(adapter.resolvePublishTransaction).toHaveBeenCalledWith(txHash, { signal: expect.any(AbortSignal) });
     expect(adapter.resolvePublishByTxHash).not.toHaveBeenCalled();
   });
@@ -129,13 +129,13 @@ describe('publish confirmation range and journal', () => {
     } finally { await clearPending(handler); }
   });
 
-  it('restores the admission revision when a rewound scan loses its lease', async () => {
+  it('retains an admission rewind after a live range read fails', async () => {
     let entries = [journalEntry({ confirmationBlockLowerBound: 900 })];
     const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), { confirmationRecovery: 'enabled', journal: memoryPublishJournal({ load: async () => entries }) });
     let valid = true; let expireNext = false; let now = 0;
     const { adapter, filters } = makeChain({ head: 1_000,
       eventScanLease: () => ({ throughBlockNumber: 1_000, holds: async () => valid }),
-      onListen: () => { if (expireNext) { expireNext = false; valid = false; } },
+      onListen: () => { if (expireNext) { expireNext = false; valid = false; throw new Error('range RPC failed'); } },
       events: [{ type: 'KCCreated', blockNumber: 50, data: { merkleRoot: '0x' + '55'.repeat(32),
         publisherAddress: author, startKAId: '1', endKAId: '1' } }],
     });
@@ -570,8 +570,8 @@ describe('publish confirmation range and journal', () => {
     } finally { await clearPending(handler); }
   });
 
-  it('replays after lease retirement and confirms data visible only in the replacement revision', async () => {
-    vi.useFakeTimers(); let valid = true; let reads = 0; let retire = true;
+  it('holds recovery through a failed live-head read without acquiring an index lease', async () => {
+    vi.useFakeTimers(); let reads = 0; let retire = true;
     const entry = journalEntry({ createdAt: Date.now(), rootEntities: ['urn:lease-data'] });
     let rows = [entry]; const events: ChainEvent[] = [];
     const store = new OxigraphStore();
@@ -579,23 +579,24 @@ describe('publish confirmation range and journal', () => {
       journal: memoryPublishJournal({ load: async () => rows, save: async (next: JournalEntry[]) => { rows = next; } }),
     });
     const { adapter, filters } = makeChain({ head: 200, events,
-      eventScanLease: () => ({ throughBlockNumber: 200, holds: async () => valid }),
+      eventScanLease: () => { throw new Error('pending recovery must not acquire an index lease'); },
     });
-    adapter.getBlockNumber = async () => { if (++reads === 2 && retire) valid = false; return 200; };
+    adapter.getBlockNumber = async () => { reads++; if (retire) throw new Error('head RPC failed'); return 200; };
     const owner = new ChainEventPoller({ chain: adapter, publishHandler: handler });
     try {
       await store.insert([{ subject: 'urn:lease-data', predicate: 'urn:p', object: '"retained"',
         graph: `did:dkg:context-graph:${entry.contextGraphId}/data` }]);
       await handler.restorePendingPublishes(); await poll(owner);
-      expect(reads).toBe(2);
+      expect(reads).toBe(1);
+      expect(filters).toEqual([]);
       await vi.advanceTimersByTimeAsync(3_600_001);
       await (handler as unknown as { journalWriteQueue: Promise<void> }).journalWriteQueue;
       expect(rows[0].awaitingConfirmationRecovery).toBe(true);
       expect(handler.hasPendingPublishes).toBe(true);
       events.push({ type: 'KCCreated', blockNumber: 150, data: { merkleRoot: entry.expectedMerkleRoot,
         publisherAddress: entry.expectedPublisherAddress, startKAId: '1', endKAId: '1' } });
-      retire = false; valid = true; await poll(owner);
-      expect(filters[1]).toMatchObject({ fromBlock: 1, toBlock: 200 });
+      retire = false; await poll(owner);
+      expect(filters[0]).toMatchObject({ fromBlock: 1, toBlock: 200 });
       await expect(store.query(`ASK { GRAPH <did:dkg:context-graph:${entry.contextGraphId}/_meta> {
         <${entry.ual}> <http://dkg.io/ontology/status> "confirmed" } }`)).resolves.toMatchObject({ value: true });
       expect(handler.hasPendingPublishes).toBe(false);
@@ -622,12 +623,14 @@ describe('publish confirmation range and journal', () => {
       data: { merkleRoot: entry.expectedMerkleRoot, publisherAddress: entry.expectedPublisherAddress,
         startKAId: '1', endKAId: '1' } }] });
     if (failedHeadRead) { let reads = 0; adapter.getBlockNumber = async () => { if (++reads === 1) throw new Error('transient head RPC'); return 50_000; }; }
+    adapter.isReceiptBlockFinalAndCanonical = async receipt => receipt.blockNumber <= 50_000;
     const owner = new ChainEventPoller({ chain: adapter, publishHandler: handler });
     try {
       await store.insert([{ subject: 'urn:chain-reset', predicate: 'urn:p', object: '"retained"',
         graph: `did:dkg:context-graph:${entry.contextGraphId}/data` }]);
       await handler.restorePendingPublishes();
-      for (let page = 0; page < 6 + Number(failedHeadRead); page++) { await poll(owner); await vi.advanceTimersByTimeAsync(12_000); }
+      if (failedHeadRead) { await poll(owner); expect(filters).toEqual([]); await vi.advanceTimersByTimeAsync(60_000); }
+      for (let page = 0; page < 6; page++) { await poll(owner); await vi.advanceTimersByTimeAsync(12_000); }
       expect(filters.map(filter => [filter.fromBlock, filter.toBlock])).toEqual([
         [1, 9_000], [9_001, 18_000], [18_001, 27_000], [27_001, 36_000], [36_001, 45_000], [45_001, 50_000],
       ]);
@@ -656,6 +659,7 @@ describe('publish confirmation range and journal', () => {
     if (boundary === 'lease-head-failure') {
       let reads = 0; adapter.getBlockNumber = async () => { if (++reads === 1) throw new Error('transient head RPC'); return 500; };
     }
+    adapter.isReceiptBlockFinalAndCanonical = async receipt => receipt.blockNumber <= 500;
     const owner = new ChainEventPoller({ chain: adapter, publishHandler: handler });
     try {
       await store.insert([{ subject: 'urn:mixed-reset-data', predicate: 'urn:p', object: '"retained"',
@@ -716,13 +720,13 @@ describe('publish confirmation range and journal', () => {
 
 describe('confirmation evidence and strategy ownership', () => {
   it('decodes only marked valid bounds at the persistence boundary', () => {
-    expect(decodePublishConfirmationBound({ confirmationBoundEvidence: 'canonical-transaction-v1', confirmationBlockLowerBound: 42 }))
-      .toEqual({ kind: 'canonical-transaction-v1', blockNumber: 42 });
-    for (const confirmationBoundEvidence of [undefined, 'receipt-only', 'canonical-transaction-v2']) {
-      expect(decodePublishConfirmationBound({ confirmationBoundEvidence, confirmationBlockLowerBound: 42 })).toBeUndefined();
+    expect(decodePublishConfirmationBound(journalEntry({ confirmationBlockLowerBound: 42 })))
+      .toEqual(fixtureReceiptBound(42));
+    for (const confirmationBoundEvidence of [undefined, 'receipt-only', 'canonical-transaction-v1']) {
+      expect(decodePublishConfirmationBound({ ...journalEntry({ confirmationBlockLowerBound: 42 }), confirmationBoundEvidence })).toBeUndefined();
     }
     for (const confirmationBlockLowerBound of [undefined, '42', 0, -1, 1.5, Infinity, NaN, Number.MAX_SAFE_INTEGER + 1]) {
-      expect(decodePublishConfirmationBound({ confirmationBoundEvidence: 'canonical-transaction-v1', confirmationBlockLowerBound })).toBeUndefined();
+      expect(decodePublishConfirmationBound({ ...journalEntry({ confirmationBlockLowerBound: 42 }), confirmationBlockLowerBound })).toBeUndefined();
     }
   });
   it.each([false, true])('full-history observer=%s preserves the leased scan boundary', async observe => {

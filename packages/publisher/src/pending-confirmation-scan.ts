@@ -1,3 +1,5 @@
+import type { ChainAdapter } from '@origintrail-official/dkg-chain';
+import { revalidatePublishConfirmationBounds, type VerifiedPublishConfirmationBound } from './publish-confirmation-bound.js';
 import { ChainEventCursorSnapshot, type ChainEventCursorPolicy } from './chain-event-cursor-state.js';
 
 /** Immutable admission snapshot shared by the pending registry and event runner. */
@@ -6,6 +8,7 @@ export interface PendingConfirmationScan {
   readonly revision: number;
   /** Maximum verified bound in this admission snapshot; a low bound cannot mask a reset. */
   readonly highestReceiptBlock: number;
+  readonly receiptBounds: readonly VerifiedPublishConfirmationBound[];
   fromBlockAfter(revision: number): number | undefined;
 }
 
@@ -58,33 +61,40 @@ function resetRecovery(cursor: PendingRecoveryCursor): PendingRecoveryCursor {
   return new PendingRecoveryCursor(0, { ...cursor.checkpoint, fromBlock: 1, completed: false, fallbackFromGenesis: true });
 }
 
-function receiptPastLiveHead(cursor: PendingRecoveryCursor, scan: PendingConfirmationScan, liveHead: number | undefined): boolean {
-  return liveHead !== undefined && !cursor.checkpoint.fallbackFromGenesis && scan.highestReceiptBlock > liveHead;
-}
-
 /** Recovery transitions settle as one immutable cursor snapshot. */
 export function pendingConfirmationRecovery(
-  scan: PendingConfirmationScan, onCaughtUp: (revision: number) => void,
+  scan: PendingConfirmationScan, onCaughtUp: (revision: number) => void, chain: ChainAdapter,
 ): ChainEventCursorPolicy {
   return {
     legacyAggregateCursor: false,
-    requiresLiveHead: true,
+    scanMode: 'live-head',
     resetPastHead: cursor => {
       const checkpoint = cursor instanceof PendingRecoveryCursor ? cursor.checkpoint
         : planPendingConfirmationRecovery(scan, undefined, cursor.lastBlock).checkpoint;
       return resetRecovery(new PendingRecoveryCursor(cursor.lastBlock, checkpoint));
     },
-    prepare: (cursor, { liveHead }) => {
+    prepare: async (cursor, liveHead, _ctx, signal) => {
       const previous = cursor instanceof PendingRecoveryCursor ? cursor.checkpoint : undefined;
       const plan = planPendingConfirmationRecovery(scan, previous, cursor.lastBlock);
       const next = new PendingRecoveryCursor(plan.lastBlock, plan.checkpoint);
-      return { cursor: receiptPastLiveHead(next, scan, liveHead) ? resetRecovery(next) : next, seeded: false };
+      if (!next.checkpoint.fallbackFromGenesis) {
+        if (!await revalidatePublishConfirmationBounds(chain, scan.receiptBounds, signal)) {
+          return { cursor: resetRecovery(next), seeded: false };
+        }
+        if (liveHead !== undefined && scan.highestReceiptBlock > liveHead) {
+          // A still-canonical receipt proves this head sample is lagging. It
+          // cannot certify absence or release expiry below that receipt.
+          throw new Error('Canonical confirmation receipt is ahead of the sampled chain head');
+        }
+      }
+      return { cursor: next, seeded: false };
     },
-    complete: (cursor, liveHead) => {
+    complete: async (cursor, signal) => {
       if (!(cursor instanceof PendingRecoveryCursor)) return cursor;
-      // The head read may only recover after a leased no-work page. Rewind
-      // instead of releasing expiry for history this sweep never visited.
-      if (receiptPastLiveHead(cursor, scan, liveHead)) return resetRecovery(cursor);
+      // A reorganization during the scan also invalidates excluded history.
+      if (!cursor.checkpoint.fallbackFromGenesis
+        && !await revalidatePublishConfirmationBounds(chain, scan.receiptBounds, signal)) return resetRecovery(cursor);
+      signal?.throwIfAborted();
       onCaughtUp(cursor.checkpoint.revision);
       return new PendingRecoveryCursor(cursor.lastBlock, { ...cursor.checkpoint, completed: true });
     },

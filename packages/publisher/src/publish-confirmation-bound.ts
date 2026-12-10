@@ -8,7 +8,10 @@ function validPublishConfirmationBound(value: unknown): value is number {
 
 /** Only receipt validation and persisted-evidence decoding construct this value. */
 export interface VerifiedPublishConfirmationBound {
-  readonly kind: 'canonical-transaction-v1';
+  readonly kind: 'canonical-transaction-v2';
+  readonly chainId: string;
+  readonly txHash: string;
+  readonly blockHash: string;
   readonly blockNumber: number;
 }
 
@@ -16,11 +19,59 @@ export interface VerifiedPublishConfirmationBound {
 export function decodePublishConfirmationBound(entry: {
   confirmationBlockLowerBound?: unknown;
   confirmationBoundEvidence?: unknown;
+  confirmationTransactionHash?: unknown;
+  confirmationBlockHash?: unknown;
+  expectedChainId?: unknown;
 }): VerifiedPublishConfirmationBound | undefined {
-  return entry.confirmationBoundEvidence === 'canonical-transaction-v1'
+  return entry.confirmationBoundEvidence === 'canonical-transaction-v2'
     && validPublishConfirmationBound(entry.confirmationBlockLowerBound)
-    ? { kind: entry.confirmationBoundEvidence, blockNumber: entry.confirmationBlockLowerBound }
+    && typeof entry.expectedChainId === 'string' && entry.expectedChainId.length > 0
+    && validHash(entry.confirmationTransactionHash) && validHash(entry.confirmationBlockHash)
+    ? { kind: entry.confirmationBoundEvidence, blockNumber: entry.confirmationBlockLowerBound,
+      chainId: entry.expectedChainId, txHash: entry.confirmationTransactionHash, blockHash: entry.confirmationBlockHash }
     : undefined;
+}
+
+function validHash(value: unknown): value is string {
+  return typeof value === 'string' && /^0x[0-9a-fA-F]{64}$/.test(value);
+}
+
+/** One bounded budget for the complete validation pass; no unbounded RPC fan-out. */
+async function withReceiptDeadline<T>(read: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal): Promise<T | null> {
+  const abort = new AbortController();
+  const cancel = () => abort.abort(signal?.reason);
+  signal?.throwIfAborted();
+  signal?.addEventListener('abort', cancel, { once: true });
+  const timeout = setTimeout(() => abort.abort(), 2_000);
+  try { return await resolveWithinAbort(() => read(abort.signal), abort.signal); }
+  finally { clearTimeout(timeout); signal?.removeEventListener('abort', cancel); }
+}
+
+/** A captured receipt is an optimization only while its block remains canonical. */
+export async function revalidatePublishConfirmationBounds(
+  chain: ChainAdapter, bounds: readonly VerifiedPublishConfirmationBound[], signal?: AbortSignal,
+): Promise<boolean> {
+  if (bounds.length === 0) return true;
+  if (!chain.isReceiptBlockFinalAndCanonical) return false;
+  try {
+    const valid = await withReceiptDeadline(async readSignal => {
+      const checked = new Set<string>();
+      for (const bound of bounds) {
+        readSignal.throwIfAborted();
+        if (bound.chainId !== chain.chainId) return false;
+        const identity = `${bound.txHash}:${bound.blockNumber}:${bound.blockHash}`;
+        if (checked.has(identity)) continue;
+        if (!await resolveWithinAbort(s => chain.isReceiptBlockFinalAndCanonical!(bound, { signal: s }), readSignal)) return false;
+        checked.add(identity);
+      }
+      return true;
+    }, signal);
+    signal?.throwIfAborted();
+    return valid === true;
+  } catch {
+    signal?.throwIfAborted();
+    return false;
+  }
 }
 
 /** A peer's claimed height is not authority to skip chain history. */
@@ -30,14 +81,8 @@ export async function resolvePublishConfirmationBound(
 ): Promise<VerifiedPublishConfirmationBound | undefined> {
   if (!chain?.resolvePublishTransaction || chain.chainId !== request.chainId
     || !/^0x[0-9a-fA-F]{64}$/.test(request.txHash ?? '')) return undefined;
-  const abort = new AbortController();
-  let timeout: ReturnType<typeof setTimeout> | undefined;
   try {
-    timeout = setTimeout(() => abort.abort(), 2_000);
-    const resolution = await resolveWithinAbort(
-      signal => chain.resolvePublishTransaction!(request.txHash!, { signal }),
-      abort.signal,
-    );
+    const resolution = await withReceiptDeadline(signal => chain.resolvePublishTransaction!(request.txHash!, { signal }));
     // The receipt-only API proves inclusion, not configured confirmation depth/canonicality.
     // Older adapters without canonical evidence deliberately retain the history fallback.
     const receipt = resolution?.status === 'confirmed' ? resolution.canonicalReceipt : undefined;
@@ -46,11 +91,10 @@ export async function resolvePublishConfirmationBound(
       || receipt.publisherAddress.toLowerCase() !== request.publisherAddress.toLowerCase()
       || receipt.startKAId !== startKAId || receipt.endKAId !== endKAId
       || !receipt.merkleRoot || ethers.hexlify(receipt.merkleRoot) !== ethers.hexlify(merkleRoot)) return undefined;
-    return { kind: 'canonical-transaction-v1', blockNumber: receipt.blockNumber };
+    return { kind: 'canonical-transaction-v2', blockNumber: receipt.blockNumber,
+      chainId: chain.chainId, txHash: receipt.txHash, blockHash: receipt.blockHash };
   } catch {
     // Missing/old adapters, an RPC failure or a malformed receipt cannot narrow the scan.
     return undefined;
-  } finally {
-    if (timeout !== undefined) clearTimeout(timeout);
   }
 }

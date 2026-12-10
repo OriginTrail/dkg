@@ -28,6 +28,7 @@ export function makeChain({ head, eventScanLease, events = [], onListen, onHead 
   const filters: EventFilter[] = [];
   const adapter = {
     chainId: 'mock:0',
+    isReceiptBlockFinalAndCanonical: async () => true,
     getBlockNumber: async () => {
       onHead?.();
       return typeof head === 'function' ? head() : head;
@@ -77,7 +78,7 @@ export function markPending(handler: PublishHandler, restoredFromJournal: boolea
     expectedStartKAId: 1n, expectedEndKAId: 1n, expectedChainId: 'mock:0', rootEntities: [],
     createdAt: Date.now(), restoredFromJournal,
     confirmationBound: confirmationBlockLowerBound === undefined ? undefined
-      : { kind: 'canonical-transaction-v1', blockNumber: confirmationBlockLowerBound },
+      : fixtureReceiptBound(confirmationBlockLowerBound),
   };
   registry.set(ual, pending, { dueAt: pending.createdAt + 3_600_000,
     expire: async () => { registry.delete(ual); } });
@@ -95,11 +96,17 @@ export function journalEntry(overrides: Partial<JournalEntry> = {}): JournalEntr
     expectedChainId: 'mock:0',
     rootEntities: [],
     createdAt: Date.now(),
-    ...(overrides.confirmationBlockLowerBound !== undefined ? { confirmationBoundEvidence: 'canonical-transaction-v1' as const } : {}),
+    ...(overrides.confirmationBlockLowerBound !== undefined ? { confirmationBoundEvidence: 'canonical-transaction-v2' as const,
+      confirmationTransactionHash: '0x' + '22'.repeat(32), confirmationBlockHash: '0x' + 'ab'.repeat(32) } : {}),
     ...overrides,
   };
 }
 
 export function publishPeer(id = 'peer'): PeerId {
   return { toString: () => id, toBytes: () => new TextEncoder().encode(id) };
+}
+
+export function fixtureReceiptBound(blockNumber: number) {
+  return { kind: 'canonical-transaction-v2' as const, blockNumber, chainId: 'mock:0',
+    txHash: '0x' + '22'.repeat(32), blockHash: '0x' + 'ab'.repeat(32) };
 }
