@@ -87,7 +87,7 @@ describe('tab store', () => {
     // Recently closed: complete tabs, no open duplicates, no repeats.
     expect(restored.recentlyClosed).toEqual([{ id: 'settings', label: 'Settings', closable: true }]);
     for (const junk of ['null', '[]', '"x"', JSON.stringify({ tabs: 'x', activeTabId: 5, recentlyClosed: {} })]) {
-      expect(loadPersistedTabs({ getItem: () => junk }), junk).toEqual({ tabs: [DASHBOARD_TAB], activeTabId: 'dashboard', recentlyClosed: [], marketplacePage: null });
+      expect(loadPersistedTabs({ getItem: () => junk }), junk).toEqual({ tabs: [DASHBOARD_TAB], activeTabId: 'dashboard', recentlyClosed: [], locations: {} });
     }
   });
 });

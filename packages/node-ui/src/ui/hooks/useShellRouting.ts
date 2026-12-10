@@ -4,9 +4,9 @@ import { useTabsStore } from '../stores/tabs.js';
 import { useLayoutStore } from '../stores/layout.js';
 import { useProjectsStore } from '../stores/projects.js';
 import { isPassiveCatalogueGraph } from '../lib/contextGraphSidebar.js';
-import { pathToTab, tabIdToPath } from '../lib/tab-routes.js';
+import { pathToTab } from '../lib/tab-routes.js';
+import { createTabLocations } from '../lib/tabLocations.js';
 import { tabContextGraphId } from '../lib/tab-target.js';
-import { loadMarketplacePage, saveMarketplacePage } from '../marketplace/tabs.js';
 
 /**
  * The address owns the active centre tab.
@@ -29,10 +29,10 @@ import { loadMarketplacePage, saveMarketplacePage } from '../marketplace/tabs.js
  *   (lib/shellNavigation), which opens the tab.
  *
  *   Remembered locations: each tab's last address (an Observability tab's
- *   query string, a graph view, the marketplace page) is kept here, so
- *   switching back to a tab returns to where it was. The marketplace page is
- *   also saved in the browser, so the tab reopens on it after a reload.
- *   Route encoders stay pure.
+ *   query string, a graph view, the marketplace page) goes to lib/tabLocations,
+ *   so switching back to a tab returns to where it was. That module also
+ *   decides which tabs keep their address across a reload (the marketplace
+ *   tab). Route encoders stay pure.
  *
  *   Panels: going anywhere shows the page. Every address change, the path
  *   or only the query string, collapses the expanded right panel and closes a
@@ -52,16 +52,13 @@ export function useShellRouting(): void {
   const here = useRef(pathname);
   here.current = pathname;
   const restored = useRef(false);
-  const remembered = useRef(new Map<string, string>());
-  /** Where a tab opens: where it was last, else its own address (the marketplace tab: its saved page). */
-  const locationOf = (id: string): string => remembered.current.get(id) ?? tabIdToPath(id, loadMarketplacePage());
+  const locations = useRef<ReturnType<typeof createTabLocations> | null>(null);
+  locations.current ??= createTabLocations();
+  const locationOf = (id: string): string => locations.current!.of(id);
 
   // Remember where each tab was.
   useEffect(() => {
-    const route = pathToTab(pathname);
-    if (!route) return;
-    remembered.current.set(route.id, pathname + search);
-    if (route.page) saveMarketplacePage(route.page);
+    locations.current!.remember(pathname + search);
   }, [pathname, search]);
 
 

@@ -37,36 +37,6 @@ export function marketplacePageShown(activeTabId: string, pathname: string): Mar
   return activeTabId === MARKETPLACE_TAB.id ? marketplacePageAt(pathname) ?? 'overview' : null;
 }
 
-/** Where the marketplace tab's last page is kept in this browser, so it reopens there after a reload. */
-export const MARKETPLACE_PAGE_KEY = 'dkg-marketplace-page';
-
-/** The last page saved, or Overview when none is saved or the saved value isn't a page. */
-export function loadMarketplacePage(storage: Pick<Storage, 'getItem'> | null = safeStorage()): MarketplacePage {
-  try {
-    const saved = storage?.getItem(MARKETPLACE_PAGE_KEY);
-    return saved && (PAGES as string[]).includes(saved) ? (saved as MarketplacePage) : 'overview';
-  } catch {
-    return 'overview';
-  }
-}
-
-/** Keep the page the marketplace tab is on; hooks/useShellRouting calls it as the address changes. */
-export function saveMarketplacePage(page: MarketplacePage, storage: Pick<Storage, 'setItem'> | null = safeStorage()): void {
-  try {
-    storage?.setItem(MARKETPLACE_PAGE_KEY, page);
-  } catch {
-    // Storage full or blocked: the tab reopens on Overview after a reload.
-  }
-}
-
-function safeStorage(): Storage | null {
-  try {
-    return typeof localStorage !== 'undefined' ? localStorage : null;
-  } catch {
-    return null;
-  }
-}
-
 /** The section stays off unless enabled: opening any page with `?marketplace` turns it on in this browser. */
 export const MARKETPLACE_FLAG_KEY = 'dkg-marketplace-enabled';
 

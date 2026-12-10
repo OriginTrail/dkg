@@ -18,8 +18,7 @@ import { useShellRouting } from './hooks/useShellRouting.js';
 import { NodeUnavailableView } from './components/NodeUnavailableView.js';
 import { ApiTokenPrompt } from './components/ApiTokenPrompt.js';
 import { observabilityHref } from './lib/observabilityTab.js';
-import { tabIdToPath } from './lib/tab-routes.js';
-import { loadMarketplacePage } from './marketplace/tabs.js';
+import { tabLocation } from './lib/tabLocations.js';
 
 /**
  * Drag a resize handle along one axis. Every handle can mount after the
@@ -195,7 +194,7 @@ function NetworkRoute() {
 
 /** Old address: Agent hub is the right panel. AppShell opens it once it has mounted. */
 function AgentHubRoute() {
-  return <Navigate to={tabIdToPath(useTabsStore.getState().activeTabId, loadMarketplacePage())} replace state={{ openAgents: true }} />;
+  return <Navigate to={tabLocation(useTabsStore.getState().activeTabId)} replace state={{ openAgents: true }} />;
 }
 
 const MarketplaceGalleryRoute = React.lazy(() =>

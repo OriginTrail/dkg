@@ -4,7 +4,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { MARKETPLACE_FLAG_KEY, MARKETPLACE_PAGE_KEY, activateMarketplaceFromUrl, loadMarketplacePage, marketplaceEnabled, marketplacePageShown } from '../src/ui/marketplace/tabs.js';
+import { MARKETPLACE_FLAG_KEY, activateMarketplaceFromUrl, marketplaceEnabled, marketplacePageShown } from '../src/ui/marketplace/tabs.js';
 
 describe('marketplace activation', () => {
   afterEach(() => {
@@ -32,21 +32,6 @@ describe('marketplace activation', () => {
     const start = main.indexOf('activateMarketplaceFromUrl();');
     expect(start).toBeGreaterThan(-1);
     expect(start).toBeLessThan(main.indexOf('createRoot('));
-  });
-});
-
-describe('the marketplace tab\'s saved page', () => {
-  const storage = (value: string | null) => ({ getItem: (key: string) => (key === MARKETPLACE_PAGE_KEY ? value : null) });
-
-  it('reads back a saved page', () => {
-    expect(loadMarketplacePage(storage('access'))).toBe('access');
-  });
-
-  it('falls back to Overview when nothing, or something that isn\'t a page, is saved', () => {
-    expect(loadMarketplacePage(storage(null))).toBe('overview');
-    expect(loadMarketplacePage(storage('settings'))).toBe('overview');
-    expect(loadMarketplacePage(null)).toBe('overview');
-    expect(loadMarketplacePage({ getItem: () => { throw new Error('blocked'); } })).toBe('overview');
   });
 });
 
