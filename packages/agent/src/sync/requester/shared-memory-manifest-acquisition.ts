@@ -88,6 +88,7 @@ export function createSharedMemoryManifestAcquisition(options: {
     retainValidated(pages: ManifestPages, metadataCompleteFromZero: boolean): void {
       if (!metadataFetcher && !frozen && !freshSnapshot) manifestRun?.remember(scope, pages, metadataCompleteFromZero);
     },
+    discardInvalidData: () => manifestRun?.forget(scope),
     release: () => metadataFetcher?.release(scope.contextGraphId),
     snapshotWalk: snapshotWalk === undefined ? undefined
       : (manifest: readonly PublicSnapshotMetadata[]) => snapshotWalk(scope.contextGraphId, manifest),

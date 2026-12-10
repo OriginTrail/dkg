@@ -853,6 +853,11 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
                   // pass the raw transport rows solely to that fail-closed path.
                   fetchedDataQuads,
                   publicSnapshotStore,
+                }).catch(error => {
+                  // Graph-backed DATA failed its count/digest check. Keep
+                  // transient store failures outside this invalidation boundary.
+                  acquisition.discardInvalidData();
+                  throw error;
                 });
                 exactGraph = [...asset.quads];
                 await ensureContextGraphOnce();
@@ -1416,7 +1421,7 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
       }
       recordSnapshotCoverage(
         snapshotSync,
-        wsMetaResult.completed,
+        manifestComplete,
         descriptorsAuthoritativeForCg,
         materializationFailures,
         materializedRefs.size,
