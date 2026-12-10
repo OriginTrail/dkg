@@ -1,3 +1,5 @@
+import { normalizeRfc64PublicCatalogReceiverReconcilerV1 } from './public-catalog-reconciler-contract-v1.js';
+export { normalizeRfc64PublicCatalogReceiverReconcilerV1 } from './public-catalog-reconciler-contract-v1.js';
 // SPDX-License-Identifier: Apache-2.0
 
 /**
@@ -91,26 +93,6 @@ export interface Rfc64PublicCatalogLegacyReceiverReconcilerV1
 export type Rfc64PublicCatalogReceiverReconcilerV1 =
   | Rfc64PublicCatalogCurrentReceiverReconcilerV1
   | Rfc64PublicCatalogLegacyReceiverReconcilerV1;
-
-/** Normalize the compatibility union once at the ownership boundary. */
-export function normalizeRfc64PublicCatalogReceiverReconcilerV1(
-  reconciler: Rfc64PublicCatalogReceiverReconcilerV1,
-): Rfc64PublicCatalogCurrentReceiverReconcilerV1 {
-  if ('isHeadSatisfied' in reconciler) return reconciler;
-  if ('isHeadApplied' in reconciler) {
-    return Object.freeze({
-      reconcileHead: (
-        remotePeerId: string,
-        announcement: Rfc64PublicCatalogHeadAnnouncementV1,
-        signal: AbortSignal,
-      ) =>
-        reconciler.reconcileHead(remotePeerId, announcement, signal),
-      isHeadSatisfied: (announcement: Rfc64PublicCatalogHeadAnnouncementV1) =>
-        reconciler.isHeadApplied(announcement),
-    });
-  }
-  throw new TypeError('RFC-64 receiver reconciler requires a head satisfaction check');
-}
 
 export interface Rfc64PublicCatalogReceiverOptionsV1 {
   /** Max concurrent fetch/stage chains. Default 4. */

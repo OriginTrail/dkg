@@ -368,7 +368,7 @@ export class Rfc64BoundedPublicRootCatalogNativeReconcilerV1
 /** Construct the production scheduler adapter around one native receiver. */
 export function createRfc64BoundedPublicRootCatalogNativeReconcilerV1(
   options: Rfc64BoundedPublicRootCatalogNativeReconcilerOptionsV1,
-): Rfc64PublicCatalogCurrentReceiverReconcilerV1 {
+): Rfc64BoundedPublicRootCatalogNativeReconcilerV1 {
   return new Rfc64BoundedPublicRootCatalogNativeReconcilerV1(options);
 }
 

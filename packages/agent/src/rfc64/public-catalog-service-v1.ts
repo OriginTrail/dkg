@@ -667,11 +667,10 @@ export class Rfc64PublicCatalogServiceV1 {
         options.receiver?.onTerminalEvent?.(event);
       },
     });
+    const durableReconciler = nativeReconciler ?? normalizeRfc64PublicCatalogReceiverReconcilerV1(reconciler);
     this.#isAnnouncedHeadSatisfied = announcement =>
       this.#resolveContextGraphAuthority(announcement.contextGraphId, 'receiving').reconciliationLane === 'catalog-apply'
-        ? (nativeReconciler?.isHeadDurablySatisfied !== undefined
-          ? nativeReconciler.isHeadDurablySatisfied(announcement)
-          : normalizeRfc64PublicCatalogReceiverReconcilerV1(reconciler).isHeadSatisfied(announcement))
+        ? durableReconciler.isHeadDurablySatisfied(announcement)
         : Promise.resolve(false);
     // Same lane rule as the wrapped `isHeadSatisfied` above: only the
     // catalog-apply lane can ever report a head satisfied.

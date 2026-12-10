@@ -5192,7 +5192,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
           }),
           isHeadDurablySatisfied: announcement => {
             this.assertRfc64CatalogNetworkMatchesTrustedSourceV1(announcement.networkId);
-            return reconciler.isHeadDurablySatisfied!(announcement);
+            return reconciler.isHeadDurablySatisfied(announcement);
           },
           isHeadKnownSatisfied: (announcement) => {
             try {

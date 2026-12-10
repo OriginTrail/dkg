@@ -382,6 +382,7 @@ const blockedRfc64Modules = [
   'announced-current-head-retry-v1.js',
   'applied-head-replay-budget-v1.js',
   'public-catalog-receiver-v1.js',
+  'public-catalog-reconciler-contract-v1.js',
   'public-catalog-service-v1.js',
   'public-catalog-head-delivery-v1.js',
   'public-catalog-head-fanout-v1.js',
