@@ -291,6 +291,53 @@ describe('default pending publish recovery and expiry', () => {
     } finally { writing.release(); await initializing; await handler.pausePendingExpiry(); await store.close(); }
   });
 
+  it.each(['admission', 'removal', 'completion'] as const)('contains a failed background %s write and drains its successor at shutdown', async operation => {
+    const store = new OxigraphStore();
+    let rows: JournalEntry[] = []; let failNext = operation === 'admission'; let blockNext = false; let failures = 0;
+    const writing = gate(); const entered = gate(); const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    const nextTurn = () => new Promise<void>(resolve => setImmediate(resolve));
+    process.on('unhandledRejection', onUnhandled);
+    const handler = new PublishHandler(store, new TypedEventBus(), { confirmationRecovery: 'enabled',
+      journal: memoryPublishJournal({ load: async () => rows, save: async (next: JournalEntry[]) => {
+        if (failNext) { failNext = false; failures++; throw new Error('background disk failure'); }
+        if (blockNext) { entered.release(); await writing.promise; }
+        rows = next;
+      } }) });
+    const owner = new ChainEventPoller({ chain: new MockChainAdapter(), publishHandler: handler });
+    let stopping: Promise<void> | undefined;
+    try {
+      expect(decodePublishAck(await handler.handler(publish, publishPeer())).accepted).toBe(true);
+      await nextTurn();
+      if (operation !== 'admission') {
+        failNext = true;
+        if (operation === 'removal') expect(await handler.confirmPublish(ual)).toBe(true);
+        else pendingRegistry(handler).completeRecovery(pendingRegistry(handler).confirmationScan.revision);
+        await nextTurn();
+      }
+      expect(failures).toBe(1); expect(unhandled).toEqual([]);
+      blockNext = true;
+      const nextUal = `did:dkg:mock:0/${author}/2`;
+      if (operation === 'removal') {
+        const request = decodePublishRequest(publish);
+        const replacement = encodePublishRequest({ ...request, ual: nextUal, startKAId: 2n, endKAId: 2n,
+          nquads: new TextEncoder().encode('<urn:next-journal> <urn:p> "retained" .'),
+          kas: [{ ...request.kas[0], tokenId: 2, rootEntity: 'urn:next-journal' }] });
+        expect(decodePublishAck(await handler.handler(replacement, publishPeer())).accepted).toBe(true);
+      } else expect(await handler.confirmPublish(ual)).toBe(true);
+      await entered.promise;
+      let stopped = false;
+      stopping = owner.stop().then(() => { stopped = true; });
+      await nextTurn(); expect(stopped).toBe(false);
+      writing.release(); await stopping; await nextTurn();
+      expect(stopped).toBe(true); expect(unhandled).toEqual([]); expect(failures).toBe(1);
+      expect(rows.map(row => row.ual)).toEqual(operation === 'removal' ? [nextUal] : []);
+    } finally {
+      writing.release(); await stopping; await owner.stop(); await nextTurn();
+      process.off('unhandledRejection', onUnhandled); await store.close();
+    }
+  });
+
   it.each(['confirmation', 'expiry', 'transient-admission'] as const)('preserves completed recovery and remaining expiry after %s removal', async removal => {
     vi.useFakeTimers(); let now = 0; let head = 1_000_000;
     let rows = [journalEntry({ ual: 'urn:first', createdAt: Date.now() - 3_570_000 }),
