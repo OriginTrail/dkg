@@ -6,7 +6,8 @@ import { join } from 'node:path';
 
 // devnet.sh keeps one copy of the managed Oxigraph server binary for every node home, so a
 // `clean` + `start` does not download it from GitHub once per node. These tests source the
-// real script and call its helpers against temp folders; no node is started.
+// real script and call its helpers and start_node against temp folders, with a fake CLI and
+// API in place of the daemon; no real node is started.
 const devnetSh = join(import.meta.dirname, '../../scripts/devnet.sh');
 const BINARY = 'oxigraph-v0.5.8';
 
@@ -120,16 +121,49 @@ describe('devnet.sh keeps the managed Oxigraph binary for every node home', () =
     expect(readdirSync(root).sort()).toEqual(['devnet']);
   });
 
-  it('start_node copies the kept binary in before it launches the node and keeps the node\'s copy only once the node is up', () => {
-    const body = run('declare -f start_node');
-    const seed = body.indexOf('seed_node_oxigraph_cache "$node_num"');
-    const launch = body.indexOf('"$cli_entry" start');
-    const notReady = body.indexOf('not ready after');
-    const keep = body.indexOf('keep_node_oxigraph_cache "$node_num"');
+  // Runs the real start_node for node 2 with only the daemon and its API replaced. The fake
+  // CLI notes what the node home held when it was launched, then replaces the binary, as a
+  // daemon does when its copy fails the checksum check. curl either answers the status
+  // check or never does.
+  function startNode2(apiAnswers: boolean): string {
+    put(keptDir, BINARY, 'kept');
+    put(home(1), 'auth.token', 'test-token\n');
+    managedNode(2);
+    const cli = join(root, 'fake-cli.cjs');
+    writeFileSync(cli, [
+      "const fs = require('node:fs');",
+      "const { join } = require('node:path');",
+      `const binary = join(process.env.DKG_HOME, 'oxigraph', ${JSON.stringify(BINARY)});`,
+      "fs.writeFileSync(join(process.env.DKG_HOME, 'binary-at-launch'), fs.existsSync(binary) ? fs.readFileSync(binary, 'utf8') : 'none');",
+      "fs.mkdirSync(join(process.env.DKG_HOME, 'oxigraph'), { recursive: true });",
+      "fs.writeFileSync(binary, 'checked by the daemon', { mode: 0o755 });",
+    ].join('\n'));
+    return run([
+      `node_cli_entry() { printf '%s\\n' ${JSON.stringify(cli)}; }`,
+      'refresh_node_pidfile() { :; }',
+      'sleep() { :; }',
+      apiAnswers ? `curl() { printf '%s' '{"peerId":"12D3KooWtest"}'; }` : 'curl() { return 7; }',
+      'DEVNET_NODE_READY_TIMEOUT=2',
+      'start_node 2 || echo "start_node returned $?"',
+    ].join('\n'));
+  }
 
-    expect(seed).toBeGreaterThan(-1);
-    expect(seed).toBeLessThan(launch);
-    expect(keep).toBeGreaterThan(notReady);
-    expect(body.slice(notReady, keep)).toContain('else');
+  it('start_node copies the kept binary in before it launches the node, and keeps the node\'s copy once the node answers', () => {
+    const out = startNode2(true);
+
+    expect(read(home(2), 'binary-at-launch')).toBe('kept');
+    expect(out).toContain('Node 2 ready');
+    expect(out).toContain(`Node 2: kept ${BINARY}`);
+    expect(read(keptDir, BINARY)).toBe('checked by the daemon');
+    expect(out).not.toContain('start_node returned');
+  });
+
+  it('start_node keeps nothing from a node that never answers', () => {
+    const out = startNode2(false);
+
+    expect(read(home(2), 'binary-at-launch')).toBe('kept');
+    expect(out).toContain('Node 2 not ready after 2s');
+    expect(out).not.toContain('Node 2: kept');
+    expect(read(keptDir, BINARY)).toBe('kept');
   });
 });
