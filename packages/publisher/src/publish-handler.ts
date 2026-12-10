@@ -38,6 +38,7 @@ import {
 import { insertBoundedAgentRegistryMeta } from './agent-registry-meta-retention.js';
 import { skolemizeByEntity } from './auto-partition.js';
 import type { PublishJournalStore, JournalEntry } from './publish-journal.js';
+import { PublishJournalWriter } from './publish-journal-writer.js';
 
 
 interface GraphScopedPublishRequest {
@@ -144,6 +145,7 @@ export class PublishHandler {
   private readonly admissionLocks = new Map<string, Promise<void>>();
   private readonly log = new Logger('PublishHandler');
   private readonly journal?: PublishJournalStore;
+  private readonly journalWrites: PublishJournalWriter;
 
   private static readonly TENTATIVE_TIMEOUT_MS = 60 * 60 * 1000;
 
@@ -165,6 +167,9 @@ export class PublishHandler {
     this.signingKey = options?.signingKey;
     this.nodeIdentityId = options?.nodeIdentityId;
     this.journal = options?.journal;
+    this.journalWrites = new PublishJournalWriter(this.journal, err => this.log.warn(
+      createOperationContext('publish'), `Failed to persist journal: ${err instanceof Error ? err.message : String(err)}`,
+    ));
     this.pendingPublishes = new PendingPublishRegistry(options?.confirmationRecovery ?? 'automatic');
   }
 
@@ -200,15 +205,21 @@ export class PublishHandler {
   async initializePendingConfirmationRecovery(): Promise<void> {
     if (!this.pendingPublishes.initializeRecoveryPolicy()) return;
     this.persistJournal();
-    await this.journalWriteQueue;
+    await this.journalWrites.drain();
   }
 
   /** Stop only in-memory expiry work; durable recovery flags survive restart. */
   async pausePendingExpiry(): Promise<void> {
     await this.pendingPublishes.pauseExpiry();
-    await this.journalWriteQueue;
+    await this.journalWrites.drain();
   }
   resumePendingExpiry(): void { this.pendingPublishes.resumeExpiry(); }
+
+  /** Persist renewed expiry protection before a recovery cursor can rewind. */
+  async protectPendingConfirmationRecovery(revision: number): Promise<void> {
+    this.pendingPublishes.protectRecovery(revision);
+    await this.persistJournal();
+  }
 
   completePendingConfirmationRecovery(revision: number): void {
     if (this.pendingPublishes.completeRecovery(revision)) this.persistJournal();
@@ -780,19 +791,8 @@ export class PublishHandler {
     }
   }
 
-  private journalWriteQueue: Promise<void> = Promise.resolve();
-
-  private persistJournal(): void {
-    if (!this.journal) return;
-    const entries = this.pendingPublishes.journalSnapshot();
-    this.journalWriteQueue = this.journalWriteQueue
-      .then(() => this.journal!.save(entries))
-      .catch((err) => {
-        this.log.warn(
-          createOperationContext('publish'),
-          `Failed to persist journal: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      });
+  private persistJournal(): Promise<void> {
+    return this.journal ? this.journalWrites.save(this.pendingPublishes.journalSnapshot()) : Promise.resolve();
   }
 
   async restorePendingPublishes(): Promise<number> {

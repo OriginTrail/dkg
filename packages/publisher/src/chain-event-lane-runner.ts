@@ -435,7 +435,7 @@ export class ChainEventLaneRunner {
 
     // A lease horizon may lag the chain, so only a live head can prove a
     // cursor is past it (see eventScanBoundary).
-    const reset = head != null && lease === undefined && this.resetCursorPastHead(lane, head, ctx);
+    const reset = head != null && lease === undefined && await this.resetCursorPastHead(lane, head, ctx, signal);
 
     const lookback = lane.spec.replayLookbackBlocks ?? 0;
     // A lagging lease cannot certify the range already passed in memory.
@@ -578,15 +578,18 @@ export class ChainEventLaneRunner {
    * A live-tail lane reseeds as it would on a cold start; a full-history lane
    * keeps as much progress as the head allows.
    */
-  private resetCursorPastHead(
+  private async resetCursorPastHead(
     lane: ChainEventPollerLaneRuntime,
     head: number,
     ctx: OperationContext,
-  ): boolean {
+    signal?: AbortSignal,
+  ): Promise<boolean> {
     const state = lane.state;
     if (state.cursor.lastBlock <= head) return false;
     const pastHead = state.cursor.lastBlock;
-    state.cursor = lane.cursorPolicy.resetPastHead(state.cursor, head);
+    const reset = await lane.cursorPolicy.resetPastHead(state.cursor, head, signal);
+    signal?.throwIfAborted();
+    state.cursor = reset;
     this.log.warn(
       ctx,
       `Poll lane ${lane.spec.name} cursor ${pastHead} is past chain head ${head}; reset to ${state.cursor.lastBlock}`,

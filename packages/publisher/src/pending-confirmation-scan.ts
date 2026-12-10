@@ -62,24 +62,35 @@ function resetRecovery(cursor: PendingRecoveryCursor): PendingRecoveryCursor {
 /** Recovery transitions settle as one immutable cursor snapshot. */
 export function pendingConfirmationRecovery(
   scan: PendingConfirmationScan, onCaughtUp: (revision: number) => void, chain: ChainAdapter,
+  onProtect: (revision: number) => Promise<void>,
 ): ChainEventCursorPolicy {
+  const protect = async (cursor: PendingRecoveryCursor, signal?: AbortSignal) => {
+    signal?.throwIfAborted();
+    await onProtect(scan.revision);
+    signal?.throwIfAborted();
+    return cursor;
+  };
   return {
     legacyAggregateCursor: false,
     scanMode: 'live-head',
-    resetPastHead: cursor => {
+    resetPastHead: async (cursor, _head, signal) => {
       const checkpoint = cursor instanceof PendingRecoveryCursor ? cursor.checkpoint
         : planPendingConfirmationRecovery(scan, undefined, cursor.lastBlock).checkpoint;
-      return resetRecovery(new PendingRecoveryCursor(cursor.lastBlock, checkpoint));
+      return protect(resetRecovery(new PendingRecoveryCursor(cursor.lastBlock, checkpoint)), signal);
     },
     prepare: async (cursor, liveHead, _ctx, signal) => {
       const previous = cursor instanceof PendingRecoveryCursor ? cursor.checkpoint : undefined;
       const plan = planPendingConfirmationRecovery(scan, previous, cursor.lastBlock);
       const next = new PendingRecoveryCursor(plan.lastBlock, plan.checkpoint);
+      const plannedRewind = next.lastBlock < cursor.lastBlock;
+      if (plannedRewind) await protect(next, signal);
       if (!next.checkpoint.fallbackFromGenesis) {
         if (!await revalidatePublishConfirmationBounds(chain, scan.receiptBounds, signal)) {
+          if (!plannedRewind) await protect(next, signal);
           return { cursor: resetRecovery(next), seeded: false };
         }
         if (hasPublishConfirmationAboveHead(scan.receiptBounds, liveHead)) {
+          if (!plannedRewind) await protect(next, signal);
           // A still-canonical receipt proves this head sample is lagging. It
           // cannot certify absence or release expiry below that receipt.
           throw new Error('Canonical confirmation receipt is ahead of the sampled chain head');
@@ -93,7 +104,7 @@ export function pendingConfirmationRecovery(
       // Widening the scan is separate from proving this admission revision safe
       // to expire. Even genesis fallback must cover every saved receipt bound.
       if (!cursor.checkpoint.fallbackFromGenesis
-        && !await revalidatePublishConfirmationBounds(chain, scan.receiptBounds, signal)) return resetRecovery(cursor);
+        && !await revalidatePublishConfirmationBounds(chain, scan.receiptBounds, signal)) return protect(resetRecovery(cursor), signal);
       if (hasPublishConfirmationAboveHead(scan.receiptBounds, cursor.lastBlock)) return cursor;
       signal?.throwIfAborted();
       onCaughtUp(cursor.checkpoint.revision);

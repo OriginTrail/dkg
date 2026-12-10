@@ -152,7 +152,7 @@ describe('receipt identity across confirmation recovery', () => {
     const validate = vi.fn(async () => false); adapter.isReceiptBlockFinalAndCanonical = validate;
     const release = vi.fn();
     const policy = pendingConfirmationRecovery({ fromBlock: 150, revision: 1,
-      receiptBounds: [fixtureReceiptBound(150)], fromBlockAfter: () => undefined }, release, adapter);
+      receiptBounds: [fixtureReceiptBound(150)], fromBlockAfter: () => undefined }, release, adapter, async () => {});
     const prepared = await policy.prepare(new ChainEventCursorSnapshot(), 100, createOperationContext('publish'));
     expect(prepared.cursor.lastBlock).toBe(0); expect(validate).toHaveBeenCalledTimes(1);
     validate.mockClear();
@@ -167,11 +167,38 @@ describe('receipt identity across confirmation recovery', () => {
     expect(validate).not.toHaveBeenCalled();
   });
 
+  it.each(['prepare', 'completion', 'past-head', 'head-lag'] as const)('awaits durable protection before a %s recovery transition', async phase => {
+    const { adapter } = makeChain({ head: 200 });
+    let canonical = true; adapter.isReceiptBlockFinalAndCanonical = async () => canonical;
+    let unblock!: () => void;
+    const writing = new Promise<void>(resolve => { unblock = resolve; });
+    const protect = vi.fn(() => writing);
+    const policy = pendingConfirmationRecovery({ fromBlock: 100, revision: 1,
+      receiptBounds: [fixtureReceiptBound(100)], fromBlockAfter: () => undefined }, () => {}, adapter, protect);
+    const prepared = await policy.prepare(new ChainEventCursorSnapshot(), 200, createOperationContext('publish'));
+    const completed = await policy.complete!(prepared.cursor.withBlock(200));
+    canonical = phase === 'head-lag';
+    const pending = phase === 'head-lag'
+      ? Promise.resolve(policy.prepare(completed, 50, createOperationContext('publish'))).then(result => result.cursor)
+      : phase === 'prepare'
+      ? Promise.resolve(policy.prepare(completed, 200, createOperationContext('publish'))).then(result => result.cursor)
+      : phase === 'completion' ? Promise.resolve(policy.complete!(completed))
+        : Promise.resolve(policy.resetPastHead(completed, 50));
+    let settled = false; void pending.then(() => { settled = true; }, () => { settled = true; });
+    const deferred = phase === 'head-lag' ? expect(pending).rejects.toThrow('ahead of the sampled chain head') : undefined;
+    try {
+      await vi.waitFor(() => expect(protect).toHaveBeenCalledExactlyOnceWith(1));
+      expect(settled).toBe(false);
+      unblock();
+      if (deferred) await deferred; else expect((await pending).lastBlock).toBe(0);
+    } finally { unblock(); await pending.catch(() => {}); }
+  });
+
   it('does not release recovery if cancellation wins the completion await', async () => {
     const { adapter } = makeChain({ head: 110 });
     const release = vi.fn();
     const policy = pendingConfirmationRecovery({ fromBlock: 1, revision: 1,
-      receiptBounds: [], fromBlockAfter: () => undefined }, release, adapter);
+      receiptBounds: [], fromBlockAfter: () => undefined }, release, adapter, async () => {});
     const prepared = await policy.prepare(new ChainEventCursorSnapshot(), 110, createOperationContext('publish'));
     const controller = new AbortController();
     const completed = policy.complete!(prepared.cursor.withBlock(110), controller.signal);

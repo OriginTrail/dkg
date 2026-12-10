@@ -161,6 +161,13 @@ export class PendingPublishRegistry {
     this.arm(ual, record);
   }
   clear(): void { for (const ual of this.entries.keys()) this.delete(ual); }
+  protectRecovery(revision: number): void {
+    for (const record of this.entries.values()) {
+      if (record.admittedRevision > revision || !this.requiresRecovery(record.persistedRecovery)) continue;
+      record.recoveryCompleted = false;
+      this.clearExpiryTimer(record);
+    }
+  }
   completeRecovery(revision: number): boolean {
     let changed = false;
     for (const [ual, record] of this.entries) {

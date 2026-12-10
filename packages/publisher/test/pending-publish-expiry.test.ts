@@ -55,6 +55,65 @@ describe('default pending publish recovery and expiry', () => {
     } finally { await owner.stop(); await store.close(); }
   });
 
+  it.each(['normal', 'restart', 'write-error'] as const)('protects recovered work before a later admission rewinds history: %s', async mode => {
+    vi.useFakeTimers(); let head = 900_000; let now = 0;
+    let rows: JournalEntry[] = []; const writing = gate(); const entered = gate();
+    let blockProtection = false; let protectionAttempted = false;
+    const journal = memoryPublishJournal({ load: async () => rows, save: async (next: JournalEntry[]) => {
+      if (blockProtection && !protectionAttempted && next.find(row => row.ual === ual)?.awaitingConfirmationRecovery) {
+        protectionAttempted = true; entered.release(); await writing.promise;
+        if (mode === 'write-error') throw new Error('journal temporarily unavailable');
+      }
+      rows = next;
+    } });
+    const store = new OxigraphStore();
+    let handler = new PublishHandler(store, new TypedEventBus(), { journal });
+    const events: import('@origintrail-official/dkg-chain').ChainEvent[] = [];
+    const { adapter, filters } = makeChain({ head: () => head, events });
+    let owner = new ChainEventPoller({ chain: adapter, publishHandler: handler, clock: () => now });
+    const exists = () => store.query('ASK { GRAPH ?g { <urn:expiry> <urn:p> "retained" } }');
+    let rewinding: Promise<void> | undefined;
+    try {
+      expect(decodePublishAck(await handler.handler(publish, publishPeer())).accepted).toBe(true);
+      for (let page = 0; page < 100; page++) { await poll(owner); now += 12_000; }
+      expect(filters.at(-1)?.toBlock).toBe(900_000);
+      expect(rows.find(row => row.ual === ual)?.awaitingConfirmationRecovery).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(58 * 60_000);
+      const later = encodePublishRequest({ ...decodePublishRequest(publish), ual: `did:dkg:mock:0/${author}/2`,
+        startKAId: 2n, endKAId: 2n, nquads: new TextEncoder().encode('<urn:later> <urn:p> "new" .'),
+        kas: [{ tokenId: 2, rootEntity: 'urn:later', privateTripleCount: 0, privateMerkleRoot: new Uint8Array() }] });
+      expect(decodePublishAck(await handler.handler(later, publishPeer())).accepted).toBe(true);
+      head = 900_001;
+      events.push({ type: 'KCCreated', blockNumber: head, data: { merkleRoot: '0x' + Buffer.from(root).toString('hex'),
+        publisherAddress: author, startKAId: '1', endKAId: '1' } });
+      blockProtection = true;
+      rewinding = poll(owner);
+      // Protection must be written before any backward scan becomes visible.
+      await Promise.race([entered.promise, rewinding]);
+      await vi.advanceTimersByTimeAsync(120_001);
+      await expect(exists()).resolves.toMatchObject({ value: true });
+      expect(filters).toHaveLength(100);
+      writing.release(); await rewinding;
+      if (mode === 'write-error') {
+        expect(filters).toHaveLength(100);
+        now += 60_000; await poll(owner);
+      }
+      expect(filters[100]).toMatchObject({ fromBlock: 1, toBlock: 9_000 });
+      expect(rows.find(row => row.ual === ual)?.awaitingConfirmationRecovery).toBe(true);
+      if (mode === 'restart') {
+        await owner.stop();
+        handler = new PublishHandler(store, new TypedEventBus(), { journal, confirmationRecovery: 'preserve-persisted' });
+        expect(await handler.restorePendingPublishes()).toBe(2);
+        owner = new ChainEventPoller({ chain: adapter, publishHandler: handler, clock: () => now });
+      }
+      for (let page = 0; page < 102; page++) { now += 12_000; await poll(owner); }
+      await expect(store.query(`ASK { GRAPH <did:dkg:context-graph:cg/_meta> { <${ual}> <http://dkg.io/ontology/status> "confirmed" } }`))
+        .resolves.toMatchObject({ value: true });
+      await vi.advanceTimersByTimeAsync(60_000);
+      await expect(exists()).resolves.toMatchObject({ value: true });
+    } finally { writing.release(); await rewinding; await owner.stop(); await store.close(); }
+  });
+
   it('expires a two-argument handler with a headless poller', async () => {
     vi.useFakeTimers();
     const store = new OxigraphStore();
