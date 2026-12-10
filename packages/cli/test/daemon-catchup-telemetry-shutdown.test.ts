@@ -18,6 +18,16 @@ import type { DKGAgent, InspectedPrivateEmptyVmReadinessV1 } from '@origintrail-
 import type { CatchupJobResult } from '../src/catchup-runner.js';
 import { requestAuthentication } from './_helpers/request-authentication.js';
 
+function telemetryRunnerAgent(): DKGAgent {
+  return {
+    createSharedMemoryCatchupSession: RealDKGAgent.prototype.createSharedMemoryCatchupSession,
+    resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => ({ active: true, lane: 'selected-public' }),
+    canUseLegacySharedMemorySyncForContextGraphV1: async () => false,
+    syncSharedMemoryFromPeerDetailedExecution: sharedMemoryExecutionFromTestConvenienceMethods,
+    prepareContextGraphCatchupMetadata: async () => 'already-confirmed',
+  } as unknown as DKGAgent;
+}
+
 type Listener = (...args: unknown[]) => void;
 
 const workerControl = vi.hoisted(() => {
@@ -440,8 +450,7 @@ describe('I7 — one requests_total point per subscribe-route return', () => {
   it('reaches all eight `result` values, exactly one point per return', async () => {
     // A5. Requests and jobs are N:1 — this test alone produces eight request
     // points and only two job points (one walk, one synthetic).
-    daemonState.catchupRunner = createCatchupRunner({ createSharedMemoryCatchupSession: RealDKGAgent.prototype.createSharedMemoryCatchupSession,
-      syncSharedMemoryFromPeerDetailedExecution: sharedMemoryExecutionFromTestConvenienceMethods, prepareContextGraphCatchupMetadata: async () => 'already-confirmed' } as unknown as DKGAgent);
+    daemonState.catchupRunner = createCatchupRunner(telemetryRunnerAgent());
     const harness = await createHarness({
       subscriptions: {
         'cg-ready': { ...readySubscription },
@@ -747,8 +756,7 @@ describe('A21 — a subscribe crossing shutdown never names a job that does not 
   });
 
   it('still DEDUPES a running job while admission is closed', async () => {
-    daemonState.catchupRunner = createCatchupRunner({ createSharedMemoryCatchupSession: RealDKGAgent.prototype.createSharedMemoryCatchupSession,
-      syncSharedMemoryFromPeerDetailedExecution: sharedMemoryExecutionFromTestConvenienceMethods, prepareContextGraphCatchupMetadata: async () => 'already-confirmed' } as unknown as DKGAgent);
+    daemonState.catchupRunner = createCatchupRunner(telemetryRunnerAgent());
     const harness = await createHarness({
       subscriptions: { 'cg-running': { subscribed: true } },
     });
@@ -768,8 +776,7 @@ describe('A21 — a subscribe crossing shutdown never names a job that does not 
   });
 
   it('promotes on-demand lifetime while reusing a running catch-up job', async () => {
-    daemonState.catchupRunner = createCatchupRunner({ createSharedMemoryCatchupSession: RealDKGAgent.prototype.createSharedMemoryCatchupSession,
-      syncSharedMemoryFromPeerDetailedExecution: sharedMemoryExecutionFromTestConvenienceMethods, prepareContextGraphCatchupMetadata: async () => 'already-confirmed' } as unknown as DKGAgent);
+    daemonState.catchupRunner = createCatchupRunner(telemetryRunnerAgent());
     const harness = await createHarness({
       subscriptions: {
         'cg-running-promotion': { subscribed: true, syncMode: 'on-demand' },
@@ -831,8 +838,7 @@ describe('A21 — a subscribe crossing shutdown never names a job that does not 
   });
 
   it('refuses an on-demand-to-always-on promotion while admission is closed', async () => {
-    daemonState.catchupRunner = createCatchupRunner({ createSharedMemoryCatchupSession: RealDKGAgent.prototype.createSharedMemoryCatchupSession,
-      syncSharedMemoryFromPeerDetailedExecution: sharedMemoryExecutionFromTestConvenienceMethods, prepareContextGraphCatchupMetadata: async () => 'already-confirmed' } as unknown as DKGAgent);
+    daemonState.catchupRunner = createCatchupRunner(telemetryRunnerAgent());
     const harness = await createHarness({
       subscriptions: {
         'cg-running': { subscribed: true, syncMode: 'on-demand' },
@@ -868,8 +874,7 @@ describe('A21 — a subscribe crossing shutdown never names a job that does not 
 
 describe('A23/A13 — the grace drain runs while the catch-up worker is alive', () => {
   it('settles an in-flight job NORMALLY when the drain precedes termination', async () => {
-    const runner = createCatchupRunner({ createSharedMemoryCatchupSession: RealDKGAgent.prototype.createSharedMemoryCatchupSession,
-      syncSharedMemoryFromPeerDetailedExecution: sharedMemoryExecutionFromTestConvenienceMethods, prepareContextGraphCatchupMetadata: async () => 'already-confirmed' } as unknown as DKGAgent);
+    const runner = createCatchupRunner(telemetryRunnerAgent());
     daemonState.catchupRunner = runner;
     const harness = await createHarness({
       subscriptions: { 'cg-walk': { subscribed: true } },
@@ -908,8 +913,7 @@ describe('A23/A13 — the grace drain runs while the catch-up worker is alive', 
     // and its `exit` handler rejects every pending run, so "terminate, then
     // drain" grants no grace at all — it forces the `failed` path first and
     // the drain merely observes it. Same scenario, only the order changed.
-    const runner = createCatchupRunner({ createSharedMemoryCatchupSession: RealDKGAgent.prototype.createSharedMemoryCatchupSession,
-      syncSharedMemoryFromPeerDetailedExecution: sharedMemoryExecutionFromTestConvenienceMethods, prepareContextGraphCatchupMetadata: async () => 'already-confirmed' } as unknown as DKGAgent);
+    const runner = createCatchupRunner(telemetryRunnerAgent());
     daemonState.catchupRunner = runner;
     const harness = await createHarness({
       subscriptions: { 'cg-walk': { subscribed: true } },
@@ -938,8 +942,7 @@ describe('A4/A20 — exactly one jobs_total point per unique jobId', () => {
     // not on `catchupTracker.jobs` — whose 100-entry prune evicts by oldest
     // `queuedAt` regardless of status — and not on the map slot, which the
     // drain clears. A late `finally` must therefore find it already set.
-    const runner = createCatchupRunner({ createSharedMemoryCatchupSession: RealDKGAgent.prototype.createSharedMemoryCatchupSession,
-      syncSharedMemoryFromPeerDetailedExecution: sharedMemoryExecutionFromTestConvenienceMethods, prepareContextGraphCatchupMetadata: async () => 'already-confirmed' } as unknown as DKGAgent);
+    const runner = createCatchupRunner(telemetryRunnerAgent());
     daemonState.catchupRunner = runner;
     const harness = await createHarness({
       subscriptions: { 'cg-hang': { subscribed: true } },
@@ -974,8 +977,7 @@ describe('A4/A20 — exactly one jobs_total point per unique jobId', () => {
   });
 
   it('emits one point per jobId across many jobs, and none for dedupes or replays', async () => {
-    const runner = createCatchupRunner({ createSharedMemoryCatchupSession: RealDKGAgent.prototype.createSharedMemoryCatchupSession,
-      syncSharedMemoryFromPeerDetailedExecution: sharedMemoryExecutionFromTestConvenienceMethods, prepareContextGraphCatchupMetadata: async () => 'already-confirmed' } as unknown as DKGAgent);
+    const runner = createCatchupRunner(telemetryRunnerAgent());
     daemonState.catchupRunner = runner;
     const harness = await createHarness({
       subscriptions: {
@@ -1030,8 +1032,7 @@ describe('A11 — instrumentation never breaks the route or the drain', () => {
       vi.spyOn(m.contextGraphCatchupJobsTotal, 'add').mockImplementation(boom as any),
       vi.spyOn(m.contextGraphCatchupJobDurationMs, 'record').mockImplementation(boom as any),
     ];
-    const runner = createCatchupRunner({ createSharedMemoryCatchupSession: RealDKGAgent.prototype.createSharedMemoryCatchupSession,
-      syncSharedMemoryFromPeerDetailedExecution: sharedMemoryExecutionFromTestConvenienceMethods, prepareContextGraphCatchupMetadata: async () => 'already-confirmed' } as unknown as DKGAgent);
+    const runner = createCatchupRunner(telemetryRunnerAgent());
     daemonState.catchupRunner = runner;
     const harness = await createHarness({
       subscriptions: { 'cg-throw': { subscribed: true } },

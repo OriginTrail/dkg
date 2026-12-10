@@ -218,7 +218,7 @@ const unavailable = unavailableContextGraphReadAuthorityDecision;
 export async function resolveContextGraphReadAuthorityDecision(
   input: ContextGraphReadAuthorityInput,
 ): Promise<ContextGraphReadAuthorityDecision> {
-  return (await resolveAuthorityCore(input)).decision;
+  return (await resolveAuthorityCore(input, 'allow-local-public')).decision;
 }
 
 export interface ContextGraphSubscriptionAdmissionInput extends ContextGraphReadAuthorityInput {
@@ -229,13 +229,14 @@ export type ContextGraphSubscriptionAdmission = ContextGraphReadAuthorityDecisio
   | { outcome: 'denied' | 'unavailable'; registration?: never; metadataAuthority?: never }
 );
 
-type AuthorityCoreInput = ContextGraphReadAuthorityInput & Partial<Pick<ContextGraphSubscriptionAdmissionInput, 'subscriptionProvenance'>>;
+type LocalPublicReadPolicy = 'allow-local-public' | 'require-accepted-public-authority';
 
 /** The subscription boundary alone decorates the canonical read with bootstrap evidence. */
 export async function resolveContextGraphSubscriptionAdmission(
   input: ContextGraphSubscriptionAdmissionInput,
 ): Promise<ContextGraphSubscriptionAdmission> {
-  const { decision, registeredAuthority } = await resolveAuthorityCore(input);
+  const { decision, registeredAuthority } = await resolveAuthorityCore(input,
+    input.subscriptionProvenance === 'remote' ? 'require-accepted-public-authority' : 'allow-local-public');
   if (decision.outcome !== 'allowed') return decision;
   return {
     ...decision,
@@ -246,7 +247,7 @@ export async function resolveContextGraphSubscriptionAdmission(
   };
 }
 
-async function resolveAuthorityCore(input: AuthorityCoreInput): Promise<{
+async function resolveAuthorityCore(input: ContextGraphReadAuthorityInput, localPublicPolicy: LocalPublicReadPolicy): Promise<{
   decision: ContextGraphReadAuthorityDecision; registeredAuthority?: RegisteredContextGraphAuthority;
 }> {
   input.signal?.throwIfAborted();
@@ -255,13 +256,14 @@ async function resolveAuthorityCore(input: AuthorityCoreInput): Promise<{
     let registeredAuthority: RegisteredContextGraphAuthority;
     try { registeredAuthority = await readQueryAuthorityDependency(input.signal, () => input.getRegisteredAuthority()); }
     catch (error) { return { decision: unavailable('registered-chain', 'registered-authority-error', contextGraphReadAuthorityDependencyOf(error)) }; }
-    return { decision: await resolveReadAuthorityFromRegistration(input, registeredAuthority), registeredAuthority };
+    return { decision: await resolveReadAuthorityFromRegistration(input, registeredAuthority, localPublicPolicy), registeredAuthority };
   } finally { input.signal?.throwIfAborted(); }
 }
 
 async function resolveReadAuthorityFromRegistration(
-  input: AuthorityCoreInput,
+  input: ContextGraphReadAuthorityInput,
   registeredAuthority: RegisteredContextGraphAuthority,
+  localPublicPolicy: LocalPublicReadPolicy,
 ): Promise<ContextGraphReadAuthorityDecision> {
   if (registeredAuthority.kind === 'unavailable') {
     return unavailable(
@@ -334,7 +336,7 @@ async function resolveReadAuthorityFromRegistration(
     return unavailable('legacy-local', 'local-access-policy-unavailable', contextGraphReadAuthorityDependencyOf(error));
   }
   if (!isPrivate) {
-    if (input.subscriptionProvenance === 'remote') {
+    if (localPublicPolicy === 'require-accepted-public-authority') {
       return unavailable('legacy-local', 'remote-local-authority-unaccepted', 'local-state');
     }
     return allowedDecision({ source: 'legacy-local', reason: 'local-public', metadataBootstrap: 'eligible', grantScope: 'public' });
