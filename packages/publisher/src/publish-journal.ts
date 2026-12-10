@@ -27,6 +27,12 @@ export interface JournalEntry {
   awaitingConfirmationRecovery?: boolean;
 }
 
+/** Persistence contract consumed by publish recovery. */
+export interface PublishJournalStore {
+  load(): Promise<JournalEntry[]>;
+  save(entries: JournalEntry[]): Promise<void>;
+}
+
 const JOURNAL_FILENAME = 'pending-publishes.json';
 
 /**
@@ -36,7 +42,7 @@ const JOURNAL_FILENAME = 'pending-publishes.json';
  *
  * Uses atomic writes (temp file + rename) to avoid corruption.
  */
-export class PublishJournal {
+export class PublishJournal implements PublishJournalStore {
   private readonly filePath: string;
 
   constructor(dataDir: string) {

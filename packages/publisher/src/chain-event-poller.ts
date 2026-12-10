@@ -1,3 +1,5 @@
+import { fullHistoryCursorPolicy, liveTailCursorPolicy } from './chain-event-cursor-policy.js';
+import { pendingConfirmationRecovery } from './pending-confirmation-scan.js';
 import { prepareCollectionUpdateEvent, type NormalizedCollectionUpdateEvent } from './chain-event-boundary.js';
 import {
   withRpcRequestContext,
@@ -325,11 +327,8 @@ export class ChainEventPoller {
         name: 'publish',
         enabled: () => this.publishHandler.hasPendingPublishes,
         eventTypes: () => ['KCCreated'],
-        cursorStrategy: () => {
-          const scan = this.publishHandler.pendingConfirmationScan;
-          return { kind: 'pending-confirmations', legacyAggregateCursor: false, ...scan,
-            onCaughtUp: revision => this.publishHandler.completePendingConfirmationRecovery(revision) };
-        },
+        cursorPolicy: () => pendingConfirmationRecovery(this.publishHandler.pendingConfirmationScan,
+          revision => this.publishHandler.completePendingConfirmationRecovery(revision)),
         cadenceMs: this.intervalMs,
         dispatch: (event, ctx, signal) => this.handleBatchCreated(event, ctx, signal),
       },
@@ -337,8 +336,7 @@ export class ChainEventPoller {
         name: 'allocatorReconcile',
         enabled: () => !!this.onKnowledgeAssetCreated,
         eventTypes: () => ['KCCreated'],
-        cursorStrategy: () => ({
-          kind: 'full-history',
+        cursorPolicy: () => fullHistoryCursorPolicy({
           // A shared cursor that other live-tail lanes advanced near head would
           // skip the genesis backfill this lane exists to perform.
           legacyAggregateCursor: false,
@@ -357,7 +355,7 @@ export class ChainEventPoller {
         // This poller is the low-latency live tail for new context graphs.
         // Historical recovery is handled by the daemon's
         // discoverContextGraphsFromChain scan and incremental watermark.
-        cursorStrategy: () => ({ kind: 'live-tail', legacyAggregateCursor: true }),
+        cursorPolicy: () => liveTailCursorPolicy({ legacyAggregateCursor: true }),
         cadenceMs: this.intervalMs,
         dispatch: (event, ctx, signal) => this.handleContextGraphCreated(event, ctx, signal),
       },
@@ -365,7 +363,7 @@ export class ChainEventPoller {
         name: 'vmReconcile',
         enabled: () => !!this.onKARegisteredToContextGraph,
         eventTypes: () => ['KnowledgeAssetRegisteredToContextGraph'],
-        cursorStrategy: () => ({ kind: 'live-tail', legacyAggregateCursor: true }),
+        cursorPolicy: () => liveTailCursorPolicy({ legacyAggregateCursor: true }),
         cadenceMs: this.intervalMs,
         dispatch: (event, ctx, signal) => this.handleKARegistered(event, ctx, signal),
       },
@@ -373,7 +371,7 @@ export class ChainEventPoller {
         name: 'collectionUpdates',
         enabled: () => !!this.onCollectionUpdated,
         eventTypes: () => ['KnowledgeAssetUpdated'],
-        cursorStrategy: () => ({ kind: 'live-tail', legacyAggregateCursor: true }),
+        cursorPolicy: () => liveTailCursorPolicy({ legacyAggregateCursor: true }),
         // VM refresh is background recovery; avoid a head/log read every 12 seconds.
         cadenceMs: Math.max(this.intervalMs, 60_000),
         prepare: (incoming) => {
@@ -389,7 +387,7 @@ export class ChainEventPoller {
         name: 'allowListUpdates',
         enabled: () => !!this.onAllowListUpdated,
         eventTypes: () => ['AllowListUpdated'],
-        cursorStrategy: () => ({ kind: 'live-tail', legacyAggregateCursor: true }),
+        cursorPolicy: () => liveTailCursorPolicy({ legacyAggregateCursor: true }),
         cadenceMs: this.intervalMs,
         dispatch: (event, ctx, signal) => this.handleAllowListUpdated(event, ctx, signal),
       },
@@ -397,7 +395,7 @@ export class ChainEventPoller {
         name: 'profileEvents',
         enabled: () => !!this.onProfileEvent,
         eventTypes: () => ['ProfileCreated', 'ProfileUpdated'],
-        cursorStrategy: () => ({ kind: 'live-tail', legacyAggregateCursor: true }),
+        cursorPolicy: () => liveTailCursorPolicy({ legacyAggregateCursor: true }),
         cadenceMs: this.intervalMs,
         dispatch: (event, ctx, signal) => this.handleProfileEvent(event, ctx, signal),
       },

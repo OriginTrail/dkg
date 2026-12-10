@@ -51,7 +51,7 @@ describe('PublishHandler.restorePendingPublishes', () => {
       load: async () => { throw new Error('disk'); },
       save: async () => {},
     };
-    const h = new PublishHandler(store as any, bus, { journal: journal as any });
+    const h = new PublishHandler(store as any, bus, { journal: journal });
     expect(await h.restorePendingPublishes()).toBe(0);
   });
 
@@ -60,7 +60,7 @@ describe('PublishHandler.restorePendingPublishes', () => {
       load: async () => [baseEntry()],
       save: async () => {},
     };
-    const h = new PublishHandler(store as any, bus, { journal: journal as any });
+    const h = new PublishHandler(store as any, bus, { journal: journal });
     const n = await h.restorePendingPublishes();
     expect(n).toBe(1);
     expect(h.hasPendingPublishes).toBe(true);
@@ -72,7 +72,7 @@ describe('PublishHandler.restorePendingPublishes', () => {
       load: async () => [entry],
       save: async () => {},
     };
-    const h = new PublishHandler(store as any, bus, { journal: journal as any });
+    const h = new PublishHandler(store as any, bus, { journal: journal });
     expect(await h.restorePendingPublishes()).toBe(1);
     expect(await h.restorePendingPublishes()).toBe(0);
     expect(h.hasPendingPublishes).toBe(true);
@@ -86,7 +86,7 @@ describe('PublishHandler.restorePendingPublishes', () => {
       ],
       save: async () => { saveCalled = true; },
     };
-    const h = new PublishHandler(store as any, bus, { journal: journal as any });
+    const h = new PublishHandler(store as any, bus, { journal: journal });
     expect(await h.restorePendingPublishes()).toBe(0);
     expect(h.hasPendingPublishes).toBe(false);
     // Give async save a tick to complete
@@ -102,7 +102,7 @@ describe('PublishHandler.restorePendingPublishes', () => {
       ],
       save: async () => { saveCalled = true; },
     };
-    const h = new PublishHandler(store as any, bus, { journal: journal as any });
+    const h = new PublishHandler(store as any, bus, { journal: journal });
     expect(await h.restorePendingPublishes()).toBe(0);
     expect(h.hasPendingPublishes).toBe(false);
     await new Promise(r => setTimeout(r, 50));

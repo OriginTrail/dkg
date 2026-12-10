@@ -1,3 +1,4 @@
+import { memoryPublishJournal } from './helpers/publish-journal-fixture.js';
 import { describe, expect, it } from 'vitest';
 import {
   GRAPH_KA_CONTENT_SCOPE_VERSION,
@@ -7,11 +8,12 @@ import {
   decodePublishAck,
   encodePublishRequest,
   knowledgeAssetLayerGraphUri,
+  type PublishRequestMsg,
 } from '@origintrail-official/dkg-core';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { PublishHandler } from '../src/publish-handler.js';
 import { computeFlatKCRootV10 } from '../src/merkle.js';
-import { journalEntry } from './helpers/chain-event-lane-fixture.js';
+import { journalEntry, publishPeer } from './helpers/chain-event-lane-fixture.js';
 
 const CONTEXT_GRAPH = '42';
 const CHAIN_ID = 'otp:20430';
@@ -30,9 +32,10 @@ const SWM_GRAPH = knowledgeAssetLayerGraphUri(
   MemoryLayer.SharedWorkingMemory,
   SCOPE,
 );
-const PEER = { toString: () => '12D3KooWPublisher' };
+const PEER = publishPeer('12D3KooWPublisher');
 
-function request(graph = VM_GRAPH, overrides: Partial<Parameters<typeof encodePublishRequest>[0]> = {}): Uint8Array {
+function request(graph = VM_GRAPH, overrides: Omit<Partial<PublishRequestMsg>, 'accessPolicy'> & { accessPolicy?: string } = {}): Uint8Array {
+  const { accessPolicy = 'allowList', ...fields } = overrides;
   return encodePublishRequest({
     ual: UAL,
     nquads: new TextEncoder().encode(
@@ -51,9 +54,10 @@ function request(graph = VM_GRAPH, overrides: Partial<Parameters<typeof encodePu
     assertionVersion: '1',
     publicTripleCount: 1,
     privateTripleCount: 0,
-    accessPolicy: 'allowList',
+    // Negative protocol fixtures intentionally encode invalid policy strings.
+    accessPolicy: accessPolicy as PublishRequestMsg['accessPolicy'],
     allowedPeers: ['12D3KooWReader'],
-    ...overrides,
+    ...fields,
   });
 }
 
@@ -167,7 +171,7 @@ describe('PublishHandler graph-scoped protocol', () => {
       expectedStartKAId: KA_ID.toString(), expectedEndKAId: KA_ID.toString(), expectedChainId: CHAIN_ID,
       contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION, assertionVersion: '2' });
     const handler = new PublishHandler(store, new TypedEventBus(), {
-      journal: { load: async () => [entry], save: async () => {} } as never });
+      journal: memoryPublishJournal({ load: async () => [entry], save: async () => {} }) });
     try {
       await store.insert(quads);
       expect(await handler.restorePendingPublishes()).toBe(1);

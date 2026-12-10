@@ -37,7 +37,7 @@ import {
 } from './metadata.js';
 import { insertBoundedAgentRegistryMeta } from './agent-registry-meta-retention.js';
 import { skolemizeByEntity } from './auto-partition.js';
-import { PublishJournal, type JournalEntry } from './publish-journal.js';
+import type { PublishJournalStore, JournalEntry } from './publish-journal.js';
 
 
 interface GraphScopedPublishRequest {
@@ -143,7 +143,7 @@ export class PublishHandler {
   private readonly pendingPublishes: PendingPublishRegistry;
   private readonly admissionLocks = new Map<string, Promise<void>>();
   private readonly log = new Logger('PublishHandler');
-  private readonly journal?: PublishJournal;
+  private readonly journal?: PublishJournalStore;
 
   private static readonly TENTATIVE_TIMEOUT_MS = 60 * 60 * 1000;
 
@@ -154,7 +154,7 @@ export class PublishHandler {
       chainAdapter?: ChainAdapter;
       signingKey?: Uint8Array;
       nodeIdentityId?: bigint;
-      journal?: PublishJournal;
+      journal?: PublishJournalStore;
       confirmationRecovery?: PendingConfirmationRecoveryPolicy;
     },
   ) {

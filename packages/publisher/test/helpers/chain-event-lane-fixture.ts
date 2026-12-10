@@ -1,7 +1,7 @@
 import { afterEach } from 'vitest';
 import type { PendingPublishRegistry, PendingPublish } from '../../src/pending-publish.js';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
-import { TypedEventBus } from '@origintrail-official/dkg-core';
+import { TypedEventBus, type PeerId } from '@origintrail-official/dkg-core';
 import type {
   ChainAdapter,
   ChainEvent,
@@ -98,4 +98,8 @@ export function journalEntry(overrides: Partial<JournalEntry> = {}): JournalEntr
     ...(overrides.confirmationBlockLowerBound !== undefined ? { confirmationBoundEvidence: 'canonical-transaction-v1' as const } : {}),
     ...overrides,
   };
+}
+
+export function publishPeer(id = 'peer'): PeerId {
+  return { toString: () => id, toBytes: () => new TextEncoder().encode(id) };
 }

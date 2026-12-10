@@ -297,31 +297,29 @@ describe('ChainEventPoller cursor persistence', () => {
     const laneSpecs = (poller as unknown as {
       laneSpecs(): ChainEventPollerLaneSpec[];
     }).laneSpecs();
-    const contract = (): Record<string, { kind: string; legacyAggregateCursor: boolean }> =>
+    const contract = (): Record<string, { legacyAggregateCursor: boolean }> =>
       Object.fromEntries(laneSpecs.map((spec) => {
-        const strategy = spec.cursorStrategy();
+        const policy = spec.cursorPolicy();
         return [spec.name, {
-          kind: strategy.kind,
-          legacyAggregateCursor: strategy.legacyAggregateCursor,
+          legacyAggregateCursor: policy.legacyAggregateCursor,
         }];
       }));
 
     markPending(handler, false);
     expect(contract()).toEqual({
-      publish: { kind: 'pending-confirmations', legacyAggregateCursor: false },
-      allocatorReconcile: { kind: 'full-history', legacyAggregateCursor: false },
-      contextGraphDiscovery: { kind: 'live-tail', legacyAggregateCursor: true },
-      vmReconcile: { kind: 'live-tail', legacyAggregateCursor: true },
-      collectionUpdates: { kind: 'live-tail', legacyAggregateCursor: true },
-      allowListUpdates: { kind: 'live-tail', legacyAggregateCursor: true },
-      profileEvents: { kind: 'live-tail', legacyAggregateCursor: true },
+      publish: { legacyAggregateCursor: false },
+      allocatorReconcile: { legacyAggregateCursor: false },
+      contextGraphDiscovery: { legacyAggregateCursor: true },
+      vmReconcile: { legacyAggregateCursor: true },
+      collectionUpdates: { legacyAggregateCursor: true },
+      allowListUpdates: { legacyAggregateCursor: true },
+      profileEvents: { legacyAggregateCursor: true },
     });
 
     // Restored publications use the same per-pending evidence, with safe
     // history fallback when an older journal has no bound.
     markPending(handler, true);
     expect(contract()['publish']).toEqual({
-      kind: 'pending-confirmations',
       legacyAggregateCursor: false,
     });
   });

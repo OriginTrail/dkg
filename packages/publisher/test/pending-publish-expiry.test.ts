@@ -1,3 +1,4 @@
+import { memoryPublishJournal } from './helpers/publish-journal-fixture.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { TypedEventBus, decodePublishAck, decodePublishRequest, encodePublishRequest } from '@origintrail-official/dkg-core';
@@ -6,7 +7,7 @@ import { PublishHandler } from '../src/publish-handler.js';
 import { ChainEventPoller } from '../src/chain-event-poller.js';
 import { computeFlatKCRootV10 } from '../src/merkle.js';
 import type { JournalEntry } from '../src/publish-journal.js';
-import { journalEntry, makeChain } from './helpers/chain-event-lane-fixture.js';
+import { journalEntry, makeChain, publishPeer } from './helpers/chain-event-lane-fixture.js';
 
 const author = '0x' + '11'.repeat(20);
 const ual = `did:dkg:mock:0/${author}/1`;
@@ -36,7 +37,7 @@ describe('default pending publish recovery and expiry', () => {
       data: { merkleRoot: '0x' + Buffer.from(root).toString('hex'), publisherAddress: author, startKAId: '1', endKAId: '1' } }] });
     let now = 0;
     // Accept before binding: capability binding must cover existing admissions too.
-    expect(decodePublishAck(await handler.handlePublish(publish, 'peer')).accepted).toBe(true);
+    expect(decodePublishAck(await handler.handler(publish, publishPeer('peer'))).accepted).toBe(true);
     const owner = new ChainEventPoller({ chain: adapter, publishHandler: handler, clock: () => now });
     const exists = () => store.query('ASK { GRAPH ?g { <urn:expiry> <urn:p> "retained" } }');
     try {
@@ -60,7 +61,7 @@ describe('default pending publish recovery and expiry', () => {
     const handler = new PublishHandler(store, new TypedEventBus());
     const owner = new ChainEventPoller({ chain: new MockChainAdapter(), publishHandler: handler });
     try {
-      expect(decodePublishAck(await handler.handlePublish(publish, 'peer')).accepted).toBe(true);
+      expect(decodePublishAck(await handler.handler(publish, publishPeer('peer'))).accepted).toBe(true);
       await poll(owner); await vi.advanceTimersByTimeAsync(3_600_001);
       expect(handler.hasPendingPublishes).toBe(false);
       await expect(store.query('ASK { GRAPH ?g { <urn:expiry> <urn:p> "retained" } }')).resolves.toMatchObject({ value: false });
@@ -79,9 +80,9 @@ describe('default pending publish recovery and expiry', () => {
       kas: [{ tokenId: 1, rootEntity: 'urn:orphan', privateTripleCount: 0, privateMerkleRoot: new Uint8Array() }],
     });
     try {
-      const first = handler.handlePublish(publish, 'first');
+      const first = handler.handler(publish, publishPeer('first'));
       if (timing === 'sequential') await first;
-      const acks = await Promise.all([first, handler.handlePublish(second, 'second')]);
+      const acks = await Promise.all([first, handler.handler(second, publishPeer('second'))]);
       expect(acks.map(ack => decodePublishAck(ack).accepted)).toEqual([true, false]);
       expect(decodePublishAck(acks[1]).rejectionReason).toContain('already has a pending publish');
       await expect(store.query('ASK { GRAPH ?g { <urn:orphan> <urn:p> "second" } }')).resolves.toMatchObject({ value: false });
@@ -99,14 +100,14 @@ describe('default pending publish recovery and expiry', () => {
     const cleanup = gate(); const entered = gate();
     let replacement: Promise<Uint8Array> | undefined;
     try {
-      expect(decodePublishAck(await handler.handlePublish(publish, 'first')).accepted).toBe(true);
+      expect(decodePublishAck(await handler.handler(publish, publishPeer('first'))).accepted).toBe(true);
       const query = store.query.bind(store);
       vi.spyOn(store, 'query').mockImplementationOnce(async (...args) => {
         entered.release(); await cleanup.promise; return query(...args);
       });
       await vi.advanceTimersByTimeAsync(3_600_001); await entered.promise;
       let admitted = false;
-      replacement = handler.handlePublish(publish, 'replacement').then(ack => { admitted = true; return ack; });
+      replacement = handler.handler(publish, publishPeer('replacement')).then(ack => { admitted = true; return ack; });
       await vi.advanceTimersByTimeAsync(1); expect(admitted).toBe(false);
       cleanup.release();
       expect(decodePublishAck(await replacement).accepted).toBe(true);
@@ -122,7 +123,7 @@ describe('default pending publish recovery and expiry', () => {
     let rows = [journalEntry()];
     const save = vi.fn(async (next: JournalEntry[]) => { rows = next; });
     const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), {
-      journal: { load: async () => rows, save } as never });
+      journal: memoryPublishJournal({ load: async () => rows, save }) });
     await handler.restorePendingPublishes();
     const owner = new ChainEventPoller({ chain: makeChain({ head: 20_000_000 }).adapter, publishHandler: handler });
     try {
@@ -143,7 +144,7 @@ describe('default pending publish recovery and expiry', () => {
     vi.useFakeTimers();
     const store = new OxigraphStore();
     const handler = new PublishHandler(store, new TypedEventBus(), { confirmationRecovery: 'enabled',
-      journal: { load: async () => [journalEntry()], save: async () => {} } as never });
+      journal: memoryPublishJournal({ load: async () => [journalEntry()], save: async () => {} }) });
     const owner = new ChainEventPoller({ chain: makeChain({ head: 18_000 }).adapter, publishHandler: handler });
     try {
       await handler.restorePendingPublishes(); await poll(owner);
@@ -165,7 +166,7 @@ describe('default pending publish recovery and expiry', () => {
     const promotion = gate(); const entered = gate();
     let confirmation: Promise<boolean> | undefined;
     try {
-      expect(decodePublishAck(await handler.handlePublish(publish, 'peer')).accepted).toBe(true);
+      expect(decodePublishAck(await handler.handler(publish, publishPeer('peer'))).accepted).toBe(true);
       const remove = store.delete.bind(store);
       vi.spyOn(store, 'delete').mockImplementationOnce(async (...args) => {
         entered.release(); await promotion.promise; return remove(...args);
@@ -185,7 +186,7 @@ describe('default pending publish recovery and expiry', () => {
     const handler = new PublishHandler(store, new TypedEventBus());
     const owner = new ChainEventPoller({ chain: new MockChainAdapter(), publishHandler: handler });
     try {
-      expect(decodePublishAck(await handler.handlePublish(publish, 'peer')).accepted).toBe(true);
+      expect(decodePublishAck(await handler.handler(publish, publishPeer('peer'))).accepted).toBe(true);
       await owner.start(); await owner.waitForCurrentPoll();
       await vi.advanceTimersByTimeAsync(60_000); await owner.stop();
       expect(vi.getTimerCount()).toBe(0);
@@ -205,10 +206,10 @@ describe('default pending publish recovery and expiry', () => {
     const store = new OxigraphStore();
     let rows = [journalEntry()];
     const handler = new PublishHandler(store, new TypedEventBus(), { confirmationRecovery: 'disabled',
-      journal: { load: async () => rows, save: async (next: JournalEntry[]) => {
+      journal: memoryPublishJournal({ load: async () => rows, save: async (next: JournalEntry[]) => {
         if (blockJournal) { journalEntered.release(); await journal.promise; }
         rows = next;
-      } } as never });
+      } }) });
     const owner = new ChainEventPoller({ chain: new MockChainAdapter(), publishHandler: handler });
     let stopping: Promise<void> | undefined;
     try {

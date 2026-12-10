@@ -1,3 +1,4 @@
+import { liveTailCursorPolicy } from '../src/chain-event-cursor-policy.js';
 import { describe, expect, it, vi } from 'vitest';
 import type { ChainEvent } from '@origintrail-official/dkg-chain';
 import { StoreSchedulerBusyError } from '@origintrail-official/dkg-storage';
@@ -35,7 +36,7 @@ function updateLane(options: {
     chain: adapter,
     lanes: [{
       name: 'collectionUpdates', enabled: () => true, eventTypes: () => ['KnowledgeAssetUpdated'],
-      cursorStrategy: () => ({ kind: 'live-tail', legacyAggregateCursor: true }), cadenceMs: 20,
+      cursorPolicy: () => liveTailCursorPolicy({ legacyAggregateCursor: true }), cadenceMs: 20,
       dispatch: options.dispatch,
       ...(options.replayLookbackBlocks === undefined ? {} : { replayLookbackBlocks: options.replayLookbackBlocks }),
     }],

@@ -1,6 +1,4 @@
 import { ChainEventCursorSnapshot, type ChainEventCursorPolicy } from './chain-event-cursor-state.js';
-import { chainEventCursorPolicy, type ChainEventPollerLaneCursorStrategy } from './chain-event-cursor-policy.js';
-export type { ChainEventPollerLaneCursorStrategy } from './chain-event-cursor-policy.js';
 import { ChainEventScanReplayJournal } from './chain-event-scan-replay-journal.js';
 import {
   type ChainAdapter,
@@ -42,7 +40,7 @@ interface ChainEventPollerLaneSchedule {
   name: ChainEventPollerLane;
   enabled(): boolean;
   eventTypes(): readonly string[];
-  cursorStrategy(): ChainEventPollerLaneCursorStrategy;
+  cursorPolicy(): ChainEventCursorPolicy;
   cadenceMs: number;
   /**
    * Highest block this lane may persist as scanned, when its dispatched events
@@ -270,7 +268,7 @@ export class ChainEventLaneRunner {
         spec,
         state: this.stateFor(spec.name),
         eventTypes,
-        cursorPolicy: chainEventCursorPolicy(spec.cursorStrategy()),
+        cursorPolicy: spec.cursorPolicy(),
       }];
     });
   }

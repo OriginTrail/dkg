@@ -67,7 +67,7 @@ describe('ChainEventPoller publish', () => {
       load: async () => [journalEntry({ expectedMerkleRoot: merkleRoot })],
       save: async () => { /* sink */ },
     };
-    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), { journal: journal as any });
+    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), { journal: journal });
     const confirmed: unknown[] = [];
     (handler as unknown as { confirmByMerkleRoot: (...args: unknown[]) => Promise<boolean> }).confirmByMerkleRoot = async (...args) => {
       confirmed.push(args);
