@@ -266,7 +266,7 @@ export function fixtureWorld(nowMs = Date.now()) {
   };
   const plan = (renew: boolean): Plan => ({
     services: current.budgets.map((b) => ({ serviceId: b.serviceId, serviceClass: 'inference', ...amount('value', BigInt(b.value)), ...amount('maxPricePerUnit', BigInt(b.maxPricePerUnit)) })),
-    source: wallet, renew, ...(renew ? { renewUntilEpoch: epoch + 6 } : {}),
+    source: wallet, renew, ...(renew ? { renewUntilEpoch: epoch + 6 } : {}), topUpLimit: 1,
   });
   return {
     now, epoch, startsAt, endsAt, fx, offers, current, next, catalog, detail, storefront, accounts, funding, contracts,
@@ -314,6 +314,7 @@ function planOf(world: FixtureWorld, r: PlanRequest): Plan {
   return {
     services: r.services.map((s) => ({ serviceId: s.serviceId, serviceClass: s.serviceClass, ...amount('value', BigInt(s.value)), ...amount('maxPricePerUnit', BigInt(s.maxPricePerUnit)), ...(s.pinnedSeller !== undefined ? { pinnedSeller: s.pinnedSeller } : {}) })),
     source: sourceOf(world, r.source), renew: r.renew, ...(r.renewUntilEpoch !== undefined ? { renewUntilEpoch: r.renewUntilEpoch } : {}),
+    topUpLimit: r.topUpLimit ?? 1,
   };
 }
 

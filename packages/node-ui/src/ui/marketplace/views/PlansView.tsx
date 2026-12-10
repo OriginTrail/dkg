@@ -18,6 +18,7 @@ import { useMarketplaceDraftStore } from '../draftStore.js';
 import { FundFlow, WaitingConfirmation } from '../purchase/FundFlow.js';
 import { fundings } from '../purchase/fundings.js';
 import { lineFor, lineUnit, type Draft } from '../purchase/Composer.js';
+import { DEFAULT_TOP_UP_LIMIT } from '../purchase/model.js';
 import { Meters } from '../purchase/Meters.js';
 import { Activity, Reconciliation } from '../purchase/Ledger.js';
 import { ProgressSteps } from '../purchase/ProgressSteps.js';
@@ -63,6 +64,7 @@ function draftOf(catalog: CatalogAnswer, plan: Plan | null, epoch: 'current' | '
     lines: extra ? [...lines, lineFor(extra, epoch)] : lines,
     renew: plan?.renew ?? true,
     renewUntil: String(plan?.renewUntilEpoch ?? catalog.epoch + 6),
+    topUpLimit: String(plan?.topUpLimit ?? DEFAULT_TOP_UP_LIMIT),
   };
 }
 

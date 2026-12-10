@@ -132,6 +132,7 @@ export function FundFlow({ catalog, funding, initial, fundsEpoch, onboarding, on
 
   const planOf = (r: FundingRequest): PlanRequest => ({
     services: r.services, source: r.source, renew: draft.renew, ...(draft.renew ? { renewUntilEpoch: renewUntil } : {}),
+    topUpLimit: Number(draft.topUpLimit),
   });
   const toConfirm = () => {
     if (!canContinue || !request) return;
