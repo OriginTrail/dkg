@@ -57,4 +57,40 @@ describe('restoring old per-page marketplace tabs', () => {
     expect(useTabsStore.getState().activeTabId).toBe('marketplace');
     expect(loadMarketplacePage()).toBe('plans');
   });
+
+  it('keeps an active Overview tab on Overview when old per-page tabs are open too', async () => {
+    localStorage.setItem(TABS_KEY, JSON.stringify({
+      tabs: [{ id: 'marketplace', label: 'NS Marketplace' }, { id: 'marketplace-plans', label: 'Plans' }],
+      activeTabId: 'marketplace',
+    }));
+    const { useTabsStore, loadMarketplacePage } = await loadFresh();
+    expect(useTabsStore.getState().tabs.map((t) => t.id)).toEqual(['dashboard', 'marketplace']);
+    expect(useTabsStore.getState().activeTabId).toBe('marketplace');
+    expect(loadMarketplacePage()).toBe('overview');
+  });
+
+  it('lets only records the decoder accepts choose the page', async () => {
+    localStorage.setItem(TABS_KEY, JSON.stringify({
+      // No label: the decoder rejects it, so it can't pick Operate.
+      tabs: [{ id: 'marketplace-operate' }, { id: 'marketplace-plans', label: 'Plans' }],
+      activeTabId: 'marketplace-operate',
+    }));
+    const { useTabsStore, loadMarketplacePage } = await loadFresh();
+    expect(useTabsStore.getState().tabs.map((t) => t.id)).toEqual(['dashboard', 'marketplace']);
+    expect(useTabsStore.getState().activeTabId).toBe('dashboard');
+    expect(loadMarketplacePage()).toBe('plans');
+  });
+
+  it('migrates once: a page chosen after the migration survives the next start', async () => {
+    localStorage.setItem(TABS_KEY, JSON.stringify({ tabs: [{ id: 'marketplace-plans', label: 'Plans' }], activeTabId: 'marketplace-plans' }));
+    const first = await loadFresh();
+    expect(first.loadMarketplacePage()).toBe('plans');
+    // The migrated workspace replaced the old one in storage.
+    expect(JSON.parse(localStorage.getItem(TABS_KEY)!)).toMatchObject({ tabs: [{ id: 'marketplace' }], activeTabId: 'marketplace' });
+    // Going to Access saves its page; no tab action follows.
+    localStorage.setItem(PAGE_KEY, 'access');
+    const second = await loadFresh();
+    expect(second.useTabsStore.getState().activeTabId).toBe('marketplace');
+    expect(second.loadMarketplacePage()).toBe('access');
+  });
 });

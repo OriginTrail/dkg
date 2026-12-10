@@ -15,7 +15,7 @@ import { useProjectsStore } from '../src/ui/stores/projects.js';
 import { MARKETPLACE_FLAG_KEY, MARKETPLACE_PAGE_KEY, activateMarketplaceFromUrl } from '../src/ui/marketplace/tabs.js';
 import { useSubpages } from '../src/ui/marketplace/subpages.js';
 import { fixtureFetch } from '../src/ui/marketplace/api/fixture-node.js';
-import { byTestId, click, render, unmountAll } from './helpers/marketplace-render.js';
+import { byTestId, click, mount, unmountAll } from './helpers/marketplace-render.js';
 import { json, waitUntil } from './helpers/marketplace-nodes.js';
 
 // The shell opens on the dashboard, which has its own suites and reads half
@@ -129,7 +129,7 @@ describe('marketplace in the shell', () => {
   it('opens Overview, Browse, Plans, Access and Operate from their sidebar rows, each its own view in the one tab, and the address follows', async () => {
     localStorage.setItem(MARKETPLACE_FLAG_KEY, '1');
     const at = { current: '' };
-    const shell = await render(shellAt('/', at));
+    const shell = await mount(shellAt('/', at));
     expect(byTestId(shell, 'dashboard')).not.toBeNull();
     expect(at.current).toBe('/');
     for (const v of VIEWS) {
@@ -143,7 +143,7 @@ describe('marketplace in the shell', () => {
   it.each(VIEWS)('lands a deep link to $path on its view, once the section is enabled', async (v) => {
     localStorage.setItem(MARKETPLACE_FLAG_KEY, '1');
     const at = { current: '' };
-    const shell = await render(shellAt(v.path, at));
+    const shell = await mount(shellAt(v.path, at));
     await showsOnly(shell, v);
     expectAt(shell, at, v);
   });
@@ -151,7 +151,7 @@ describe('marketplace in the shell', () => {
   it('takes Back to the page before, in the same tab', async () => {
     localStorage.setItem(MARKETPLACE_FLAG_KEY, '1');
     const at: { current: string; back?: () => void } = { current: '' };
-    const shell = await render(shellAt('/', at));
+    const shell = await mount(shellAt('/', at));
     const [, , plans, access] = VIEWS;
     await click(row(shell, plans.row));
     await showsOnly(shell, plans);
@@ -168,7 +168,7 @@ describe('marketplace in the shell', () => {
     restoreSaved({ tabs: [{ id: 'marketplace-operate', label: 'Operate' }], activeTabId: 'marketplace-operate' });
     expect(useTabsStore.getState().tabs.map((t) => t.id)).toEqual(['dashboard', 'marketplace']);
     const at = { current: '' };
-    const shell = await render(shellAt('/', at));
+    const shell = await mount(shellAt('/', at));
     const operate = VIEWS[4];
     await showsOnly(shell, operate);
     expectAt(shell, at, operate);
@@ -178,7 +178,7 @@ describe('marketplace in the shell', () => {
     localStorage.setItem(MARKETPLACE_FLAG_KEY, '1');
     restoreSaved({ tabs: [{ id: 'marketplace-plans', label: 'Plans' }], activeTabId: 'dashboard' });
     const at = { current: '' };
-    const shell = await render(shellAt('/', at));
+    const shell = await mount(shellAt('/', at));
     expect(byTestId(shell, 'dashboard')).not.toBeNull();
     // What the tab bar does on a click.
     await act(async () => { useTabsStore.getState().setActiveTab('marketplace'); });
@@ -197,17 +197,27 @@ describe('marketplace in the shell', () => {
     // The closed one is the same tab, which is open: it isn't offered again.
     expect(useTabsStore.getState().recentlyClosed).toEqual([]);
     const at = { current: '' };
-    const shell = await render(shellAt('/', at));
+    const shell = await mount(shellAt('/', at));
     const access = VIEWS[3];
     await showsOnly(shell, access);
     expectAt(shell, at, access);
+  });
+
+  it('restores an active Overview tab on Overview, with an old per-page tab open beside it', async () => {
+    localStorage.setItem(MARKETPLACE_FLAG_KEY, '1');
+    restoreSaved({ tabs: [{ id: 'marketplace', label: 'NS Marketplace' }, { id: 'marketplace-plans', label: 'Plans' }], activeTabId: 'marketplace' });
+    const at = { current: '' };
+    const shell = await mount(shellAt('/', at));
+    const overview = VIEWS[0];
+    await showsOnly(shell, overview);
+    expectAt(shell, at, overview);
   });
 
   it('closes the one tab for good after restoring a saved per-page tab', async () => {
     localStorage.setItem(MARKETPLACE_FLAG_KEY, '1');
     restoreSaved({ tabs: [{ id: 'marketplace-plans', label: 'Plans' }], activeTabId: 'dashboard' });
     const at = { current: '' };
-    const shell = await render(shellAt('/marketplace/access', at));
+    const shell = await mount(shellAt('/marketplace/access', at));
     await showsOnly(shell, VIEWS[3]);
     await act(async () => { useTabsStore.getState().closeTab('marketplace'); });
     await waitUntil(() => at.current === '/', 'the address to go to the dashboard');
@@ -222,7 +232,7 @@ describe('marketplace in the shell', () => {
     localStorage.setItem(MARKETPLACE_PAGE_KEY, 'plans');
     useTabsStore.setState({ tabs: [{ id: 'dashboard', label: 'Dashboard', closable: false }, { id: 'marketplace', label: 'NS Marketplace', closable: true }], activeTabId: 'marketplace' });
     const at = { current: '' };
-    const shell = await render(shellAt('/', at));
+    const shell = await mount(shellAt('/', at));
     const plans = VIEWS[2];
     await showsOnly(shell, plans);
     expectAt(shell, at, plans);
@@ -231,7 +241,7 @@ describe('marketplace in the shell', () => {
   it('goes back to its page after another tab, and keeps it for a reload made from that tab', async () => {
     localStorage.setItem(MARKETPLACE_FLAG_KEY, '1');
     const at = { current: '' };
-    const shell = await render(shellAt('/marketplace', at));
+    const shell = await mount(shellAt('/marketplace', at));
     const plans = VIEWS[2];
     await click(row(shell, plans.row));
     await showsOnly(shell, plans);
@@ -248,7 +258,7 @@ describe('marketplace in the shell', () => {
     localStorage.setItem(MARKETPLACE_PAGE_KEY, 'plans');
     useTabsStore.setState({ tabs: [{ id: 'dashboard', label: 'Dashboard', closable: false }, { id: 'marketplace', label: 'NS Marketplace', closable: true }], activeTabId: 'dashboard' });
     const at = { current: '' };
-    const shell = await render(shellAt('/', at));
+    const shell = await mount(shellAt('/', at));
     expect(byTestId(shell, 'dashboard')).not.toBeNull();
     await act(async () => { useTabsStore.getState().setActiveTab('marketplace'); });
     const plans = VIEWS[2];
@@ -260,7 +270,7 @@ describe('marketplace in the shell', () => {
     localStorage.setItem(MARKETPLACE_FLAG_KEY, '1');
     localStorage.setItem(MARKETPLACE_PAGE_KEY, 'plans');
     const at = { current: '' };
-    const shell = await render(shellAt('/marketplace/access', at));
+    const shell = await mount(shellAt('/marketplace/access', at));
     const access = VIEWS[3];
     await showsOnly(shell, access);
     expectAt(shell, at, access);
@@ -270,7 +280,7 @@ describe('marketplace in the shell', () => {
     localStorage.setItem(MARKETPLACE_FLAG_KEY, '1');
     useSubpages.setState({ plans: 'history' });
     const at: { current: string; back?: () => void } = { current: '' };
-    const shell = await render(shellAt('/marketplace', at));
+    const shell = await mount(shellAt('/marketplace', at));
     const [overview, , plans] = VIEWS;
     await showsOnly(shell, overview);
     await click(byTestId(shell, 'mkt-ov-open-plans') as HTMLElement);
@@ -288,7 +298,7 @@ describe('marketplace in the shell', () => {
     window.history.replaceState({}, '', '/marketplace/access?marketplace');
     activateMarketplaceFromUrl();
     const at = { current: '' };
-    const shell = await render(shellAt('/marketplace/access?marketplace', at));
+    const shell = await mount(shellAt('/marketplace/access?marketplace', at));
     const access = VIEWS[3];
     await showsOnly(shell, access);
     expectAt(shell, at, access);
