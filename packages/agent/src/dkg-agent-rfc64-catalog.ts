@@ -5127,7 +5127,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
               observed,
             );
             if (evidence.appliedHeadStatus === 'applied' && evidence.activatedTripleCount > 0) {
-              this.recentSharedMemoryPulls?.noteActivity(trustedCatalogScope.contextGraphId);
+              this.eventBus.emit(DKGEvent.MEMORY_GRAPH_CHANGED, { contextGraphId: trustedCatalogScope.contextGraphId, layers: ['swm'] });
             }
             return evidence;
           };

@@ -1895,7 +1895,7 @@ ordinaryNativeWiringDescribe('RFC-64 DKGAgent production native catalog wiring',
       ownerAddress: AUTHOR,
     });
     const activity = vi.fn();
-    Reflect.set(provider, 'recentSharedMemoryPulls', { noteActivity: activity, close: async () => {} });
+    provider.eventBus.on(DKGEvent.MEMORY_GRAPH_CHANGED, activity);
     const providerPeerId = provider.peerId;
     const author = await startNativeAgentWithOptions({
       name: 'selected-public-author-lifecycle',
@@ -1977,7 +1977,7 @@ ordinaryNativeWiringDescribe('RFC-64 DKGAgent production native catalog wiring',
       catalogVersion: '1',
       inventoryRowCount: '1',
     });
-    expect(activity).toHaveBeenCalledExactlyOnceWith(CONTEXT_GRAPH_ID);
+    expect(activity).toHaveBeenCalledExactlyOnceWith({ contextGraphId: CONTEXT_GRAPH_ID, layers: ['swm'] });
     await provider.synchronizeRfc64PublicCatalogFromProviderV1({
       remotePeerId: author.peerId,
       scope: { networkId: NETWORK_ID, contextGraphId: CONTEXT_GRAPH_ID,

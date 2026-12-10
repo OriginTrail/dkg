@@ -275,20 +275,24 @@ describe('recent shared-memory pulls (#3251)', () => {
   });
 
   it('retains ownership during discovery when activity tries to evict its state', async () => {
-    let release!: () => void;
-    const h = scheduler({ maxGraphs: 1 });
-    h.state.sourcesGate = new Promise<void>(resolve => { release = resolve; });
+    let discover!: () => void; let deliver!: () => void;
+    const h = scheduler({ maxGraphs: 1, pullWaitMs: 1 });
+    h.state.sourcesGate = new Promise<void>(resolve => { discover = resolve; });
+    const delivery = new Promise<void>(resolve => { deliver = resolve; });
+    h.state.pull = async () => { await delivery; return 0; };
     h.state.others = ['peer']; h.state.eligible.add('slow');
     h.pulls$.noteActivity('slow'); h.advance(INTERVAL);
     const tick = h.pulls$.tick();
     try {
       await vi.waitFor(() => expect(h.calls.sources).toBe(1));
       h.pulls$.noteActivity('other'); h.pulls$.noteActivity('slow');
+      discover();
+      expect(await tick).toBe(1); // the bounded wait ends, but delivery is still active
       h.advance(INTERVAL);
       expect(await h.pulls$.tick()).toBe(0);
       expect(h.calls.sources).toBe(1);
-    } finally { release(); await tick; await h.pulls$.close(); }
-    expect(h.pulls).toEqual([['slow', 'peer']]);
+      expect(h.pulls).toEqual([['slow', 'peer']]);
+    } finally { discover(); deliver(); await tick; await h.pulls$.close(); }
   });
 
   it('runs one tick at a time', async () => {
