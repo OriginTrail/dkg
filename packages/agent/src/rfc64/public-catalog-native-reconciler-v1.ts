@@ -32,7 +32,7 @@ import {
 import type {
   Rfc64PublicCatalogCurrentReceiverReconcilerV1,
   Rfc64PublicCatalogReconcileResultV1,
-} from './public-catalog-receiver-v1.js';
+} from './public-catalog-reconciler-contract-v1.js';
 import type { Rfc64PublicCatalogHeadAnnouncementV1 } from './public-catalog-transport-v1.js';
 
 export interface Rfc64BoundedPublicRootCatalogNativeReceiverClientV1 {

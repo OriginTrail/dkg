@@ -1,4 +1,52 @@
-import type { Rfc64PublicCatalogCurrentReceiverReconcilerV1, Rfc64PublicCatalogHeadSatisfactionCheckV1, Rfc64PublicCatalogReceiverReconcilerV1 } from './public-catalog-receiver-v1.js';
+import type { Rfc64PublicCatalogHeadAnnouncementV1 } from './public-catalog-transport-v1.js';
+
+export type Rfc64PublicCatalogReconcileResultV1 = 'applied' | 'not-found' | 'staged-only';
+
+export type Rfc64PublicCatalogHeadSatisfactionCheckV1 = (
+  announcement: Rfc64PublicCatalogHeadAnnouncementV1,
+) => Promise<boolean>;
+
+export interface Rfc64PublicCatalogReceiverReconcilerBaseV1 {
+  /**
+   * Fetch, verify, activate, exact-post-read, then durably commit applied state.
+   * The operation must be idempotent so a restart can repair the semantic-store
+   * / SQLite crash gap by replaying it.
+   */
+  reconcileHead(
+    remotePeerId: string,
+    announcement: Rfc64PublicCatalogHeadAnnouncementV1,
+    signal: AbortSignal,
+  ): Promise<Rfc64PublicCatalogReconcileResultV1>;
+}
+
+/** Current full semantic reconciliation supplied by the wired service. */
+export interface Rfc64PublicCatalogCurrentReceiverReconcilerV1
+  extends Rfc64PublicCatalogReceiverReconcilerBaseV1 {
+  /** True for durable or superseded content; equal-version conflicts are never deduplicated. */
+  isHeadSatisfied: Rfc64PublicCatalogHeadSatisfactionCheckV1;
+  /** Applied/superseded durable content, independent of optional cleanup replay. */
+  isHeadDurablySatisfied?: Rfc64PublicCatalogHeadSatisfactionCheckV1;
+  /**
+   * Optional synchronous, I/O-free form of {@link isHeadSatisfied}: `true`
+   * only when that check would resolve `true` right now; `false` whenever it
+   * cannot tell cheaply. Never throws. An announcement for a head this proves
+   * satisfied needs no receiver or pull work.
+   */
+  isHeadKnownSatisfied?(announcement: Rfc64PublicCatalogHeadAnnouncementV1): boolean;
+}
+
+/** Constructor compatibility for implementations compiled against the V1 name. */
+export interface Rfc64PublicCatalogLegacyReceiverReconcilerV1
+  extends Rfc64PublicCatalogReceiverReconcilerBaseV1 {
+  /** @deprecated V1 compatibility name; use isHeadSatisfied in new code. */
+  isHeadApplied: Rfc64PublicCatalogHeadSatisfactionCheckV1;
+}
+
+/** Public V1 input accepts either the established or current method name. */
+export type Rfc64PublicCatalogReceiverReconcilerV1 =
+  | Rfc64PublicCatalogCurrentReceiverReconcilerV1
+  | Rfc64PublicCatalogLegacyReceiverReconcilerV1;
+
 
 /** Internal capabilities after compatibility is resolved exactly once. */
 export interface Rfc64PublicCatalogNormalizedReceiverReconcilerV1
