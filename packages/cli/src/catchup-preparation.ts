@@ -1,8 +1,8 @@
 import type { DKGAgent } from '@origintrail-official/dkg-agent';
-import type { CatchupRunner } from './catchup-runner.js';
+import type { CatchupRunner, CatchupExecutionRunner } from './catchup-runner.js';
 
 /** Preparation stays on the host: authority evidence never crosses Worker RPC. */
-export function withCatchupPreparation(agent: DKGAgent, runner: CatchupRunner): CatchupRunner {
+export function withCatchupPreparation(agent: DKGAgent, runner: CatchupExecutionRunner): CatchupRunner {
   const lifetime = new AbortController();
   const assertOpen = () => { if (lifetime.signal.aborted) throw new Error('Catch-up runner is closed'); };
   return {

@@ -6599,18 +6599,6 @@ export class LifecycleSyncMethods extends DKGAgentBase {
    * progress after a timeout remains attached to this promise and is never
    * charged as a failed peer attempt by the outer trigger.
    */
-  async syncDurableCatchup(this: DKGAgent, peerId: string, contextGraphId: string,
-    mode: 'ordinary' | 'recovery', options?: DurableSyncOptions,
-  ): Promise<DurableCatchupAttempt> {
-    if (mode === 'ordinary') {
-      return this.attemptDurableSyncFromPeer(peerId, [contextGraphId], undefined, undefined, undefined, options);
-    }
-    const recovery = await this.syncDurableRecoveryContextGraph(contextGraphId, {
-      candidatePeerIds: [peerId], candidatesAreSyncCapable: true,
-    });
-    return recovery;
-  }
-
   async syncDurableRecoveryContextGraph(this: DKGAgent,
     contextGraphId: string,
     options: {

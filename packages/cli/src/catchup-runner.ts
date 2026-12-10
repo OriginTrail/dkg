@@ -167,13 +167,16 @@ export interface CatchupJobResult {
   };
 }
 
-export interface CatchupRunRequest {
-  /** Host-local canonical admission evidence; omitted for background runs. */
-  admissionAuthority?: ContextGraphReadAuthorityDecision;
+export interface CatchupExecutionRequest {
   contextGraphId: string;
   includeSharedMemory: boolean;
   /** Host agent owns one durable transfer across every peer-shaped Worker round. */
   graphOwnedDurableRecovery?: boolean;
+}
+
+export interface CatchupRunRequest extends CatchupExecutionRequest {
+  /** Process-local evidence is consumed by host preparation, never Worker RPC. */
+  admissionAuthority?: ContextGraphReadAuthorityDecision;
 }
 
 /**
@@ -664,9 +667,13 @@ export function catchupPeerResponded(
   return phaseResponded(durable) || phaseResponded(shared);
 }
 
-export interface CatchupRunner {
-  run(request: CatchupRunRequest): Promise<CatchupJobResult>;
+export interface CatchupExecutionRunner {
+  run(request: CatchupExecutionRequest): Promise<CatchupJobResult>;
   close(): Promise<void>;
+}
+
+export interface CatchupRunner extends CatchupExecutionRunner {
+  run(request: CatchupRunRequest): Promise<CatchupJobResult>;
 }
 
 type PendingRun = {
@@ -707,7 +714,7 @@ async function waitForSyncProtocolFromPeerProtocols(
   return false;
 }
 
-class WorkerCatchupRunner implements CatchupRunner {
+class WorkerCatchupRunner implements CatchupExecutionRunner {
   private readonly worker: Worker;
   private nextRunId = 0;
   private readonly pendingRuns = new Map<number, PendingRun>();
@@ -757,7 +764,7 @@ class WorkerCatchupRunner implements CatchupRunner {
     for (const run of pending) run.reject(error);
   }
 
-  run(request: CatchupRunRequest): Promise<CatchupJobResult> {
+  run(request: CatchupExecutionRequest): Promise<CatchupJobResult> {
     if (this.workerFailure) return Promise.reject(this.workerFailure);
     const runId = this.nextRunId++;
     return new Promise<CatchupJobResult>((resolve, reject) => {
@@ -766,7 +773,8 @@ class WorkerCatchupRunner implements CatchupRunner {
         type: 'run',
         runId,
         request: {
-          ...request,
+          contextGraphId: request.contextGraphId,
+          includeSharedMemory: request.includeSharedMemory,
           graphOwnedDurableRecovery:
             typeof this.agent.syncDurableRecoveryContextGraph === 'function',
         },
@@ -888,7 +896,7 @@ class WorkerCatchupRunner implements CatchupRunner {
         const [peerId, contextGraphId, priority, source] = args as [
           string, string, number | undefined, unknown,
         ];
-        const attempt = await this.agent.syncDurableCatchup(peerId, contextGraphId, 'ordinary', {
+        const attempt = await this.agent.attemptDurableSyncFromPeer(peerId, [contextGraphId], undefined, undefined, undefined, {
           ...(priority === undefined ? {} : { priority }),
           // The RPC source is untrusted structured-clone data.
           source: normalizeSyncAdmissionSource(typeof source === 'string' ? source : undefined),
@@ -897,7 +905,9 @@ class WorkerCatchupRunner implements CatchupRunner {
       }
       case 'syncDurableRecovery': {
         const [peerId, contextGraphId] = args as [string, string];
-        const attempt = await this.agent.syncDurableCatchup(peerId, contextGraphId, 'recovery');
+        const attempt = await this.agent.syncDurableRecoveryContextGraph(contextGraphId, {
+          candidatePeerIds: [peerId], candidatesAreSyncCapable: true,
+        });
         return attempt.kind === 'not-attempted' ? this.durableNotAttempted(contextGraphId) : attempt.result;
       }
       case 'syncSharedMemory': {
@@ -1022,10 +1032,10 @@ class WorkerCatchupRunner implements CatchupRunner {
   }
 }
 
-class InlineCatchupRunner implements CatchupRunner {
+class InlineCatchupRunner implements CatchupExecutionRunner {
   constructor(private readonly agent: DKGAgent) {}
 
-  run(request: CatchupRunRequest): Promise<CatchupJobResult> {
+  run(request: CatchupExecutionRequest): Promise<CatchupJobResult> {
     return this.agent.syncContextGraphFromConnectedPeers(request.contextGraphId, {
       includeSharedMemory: request.includeSharedMemory,
       mode: 'foreground',

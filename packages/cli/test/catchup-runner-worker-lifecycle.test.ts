@@ -211,9 +211,8 @@ describe('WorkerCatchupRunner agent bridge', () => {
     let resolutionCalls = 0;
     const agent = {
       prepareContextGraphCatchupMetadata: async () => 'already-confirmed',
-      syncDurableCatchup: async (peerId: string, contextGraphId: string, mode: string, options?: unknown) => {
-        if (mode === 'recovery') return { kind: 'attempted', result: {} };
-        calls.durable.push([peerId, [contextGraphId], undefined, undefined, undefined, options]);
+      attemptDurableSyncFromPeer: async (...args: unknown[]) => {
+        calls.durable.push(args);
         return { kind: 'attempted', result: {} };
       },
       isPrivateContextGraph: async () => false,
@@ -913,7 +912,11 @@ describe('WorkerCatchupRunner agent bridge', () => {
     const { agent } = bridgeAgent({
       canUseLegacyDurableSyncForContextGraphV1: preflight,
       resolveRfc64CatalogReceiverAuthorityV1: preflight,
-      syncDurableCatchup: operation,
+      attemptDurableSyncFromPeer: (peer: string, graphs: string[]) => operation(peer, graphs[0]),
+      syncDurableRecoveryContextGraph: (graph: string, options: { candidatePeerIds: string[]; candidatesAreSyncCapable: boolean }) => {
+        expect(options).toEqual({ candidatePeerIds: ['peer'], candidatesAreSyncCapable: true });
+        return operation(options.candidatePeerIds[0], graph);
+      },
       log: { debug },
     });
     expect((await invokeThroughBridge(agent, method, ['peer', 'cg-refused'])).result)
@@ -921,9 +924,9 @@ describe('WorkerCatchupRunner agent bridge', () => {
     expect((await invokeThroughBridge(agent, method, ['peer', 'cg-approved'])).result)
       .toEqual({ insertedTriples: 2 });
     expect(operation).toHaveBeenCalledTimes(2);
-    expect(operation.mock.calls.map(call => call.slice(0, 3))).toEqual([
-      ['peer', 'cg-refused', method === 'syncDurable' ? 'ordinary' : 'recovery'],
-      ['peer', 'cg-approved', method === 'syncDurable' ? 'ordinary' : 'recovery'],
+    expect(operation.mock.calls.map(call => call.slice(0, 2))).toEqual([
+      ['peer', 'cg-refused'],
+      ['peer', 'cg-approved'],
     ]);
     expect(preflight).not.toHaveBeenCalled();
     expect(debug).toHaveBeenCalledWith(expect.anything(), expect.stringContaining('legacy durable sync not attempted'));

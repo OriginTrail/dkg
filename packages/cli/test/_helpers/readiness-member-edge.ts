@@ -219,8 +219,8 @@ export function memberEdge() {
     selectCatchupPeers: (peers: Array<{ toString(): string }>) => peers,
     waitForSyncProtocol: async () => true,
     canUseLegacyDurableSyncForContextGraphV1: async () => false,
-    syncDurableCatchup: async () => ({ kind: 'not-attempted', reason: 'catalog-authoritative', result: createIncompleteDurableSyncResult() }),
-    syncDurableRecoveryContextGraph: async () => ({ result: createIncompleteDurableSyncResult() }),
+    attemptDurableSyncFromPeer: async () => ({ kind: 'not-attempted', reason: 'catalog-authoritative', result: createIncompleteDurableSyncResult() }),
+    syncDurableRecoveryContextGraph: async () => ({ kind: 'not-attempted', reason: 'catalog-authoritative', result: createIncompleteDurableSyncResult() }),
     syncSelectedSharedMemoryFromPeerDetailed: async (peerId: string) => node.answer(peerId),
     syncSharedMemoryFromPeerDetailed: async () => {
       throw new Error('a catalog-authoritative graph has no ordinary shared-memory lane');

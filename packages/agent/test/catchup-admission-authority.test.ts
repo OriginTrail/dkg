@@ -89,10 +89,27 @@ function durableHost(legacy: boolean, privateMember: boolean) {
   return { host, policy, membership, physical, round };
 }
 
+function catchup(host: DKGAgent, peer: string, graph: string, mode: 'ordinary' | 'recovery') {
+  return mode === 'ordinary'
+    ? host.attemptDurableSyncFromPeer(peer, [graph])
+    : host.syncDurableRecoveryContextGraph(graph, { candidatePeerIds: [peer], candidatesAreSyncCapable: true });
+}
+
 describe('agent-owned durable catch-up admission', () => {
+  it('reports catalog refusal before recovery can exit for lack of admitted peers', async () => {
+    const f = durableHost(false, false);
+    const admission = vi.fn(async () => false);
+    Reflect.set(f.host, 'ensurePeerAdmittedForRecovery', admission);
+    expect(await catchup(f.host, 'peer', 'cg', 'recovery'))
+      .toMatchObject({ kind: 'not-attempted', reason: 'catalog-authoritative', slices: 0 });
+    expect(admission).not.toHaveBeenCalled();
+    expect(f.policy).toHaveBeenCalledOnce();
+    expect(f.physical).not.toHaveBeenCalled(); expect(f.round).not.toHaveBeenCalled();
+  });
+
   it.each(['ordinary', 'recovery'] as const)('%s refuses the catalog lane without physical sync, using one canonical decision', async mode => {
     const f = durableHost(false, false);
-    const attempt = await f.host.syncDurableCatchup('peer', 'cg', mode);
+    const attempt = await catchup(f.host, 'peer', 'cg', mode);
     expect(attempt).toMatchObject({ kind: 'not-attempted', reason: 'catalog-authoritative' });
     expect(f.policy).toHaveBeenCalledOnce();
     expect(f.membership).toHaveBeenCalledOnce();
@@ -101,7 +118,7 @@ describe('agent-owned durable catch-up admission', () => {
 
   it.each(['ordinary', 'recovery'] as const)('%s preserves the approved private member lane and distinguishes an empty attempt', async mode => {
     const f = durableHost(false, true);
-    expect(await f.host.syncDurableCatchup('peer', 'cg', mode)).toMatchObject({ kind: 'attempted', result: { complete: false } });
+    expect(await catchup(f.host, 'peer', 'cg', mode)).toMatchObject({ kind: 'attempted', result: { complete: false } });
     expect(f.policy).toHaveBeenCalledOnce(); expect(f.membership).toHaveBeenCalledOnce();
     expect(mode === 'ordinary' ? f.physical : f.round).toHaveBeenCalledOnce();
   });
@@ -109,7 +126,7 @@ describe('agent-owned durable catch-up admission', () => {
   it.each(['ordinary', 'recovery'] as const)('%s preserves catalog refusal with the legacy global switch disabled', async mode => {
     const f = durableHost(false, false);
     Reflect.get(f.host, 'config').durableSyncEnabled = false;
-    expect(await f.host.syncDurableCatchup('peer', 'cg', mode)).toMatchObject({ kind: 'not-attempted', reason: 'catalog-authoritative' });
+    expect(await catchup(f.host, 'peer', 'cg', mode)).toMatchObject({ kind: 'not-attempted', reason: 'catalog-authoritative' });
     expect(f.policy).toHaveBeenCalledOnce();
   });
 
@@ -117,16 +134,16 @@ describe('agent-owned durable catch-up admission', () => {
     const f = durableHost(true, false);
     f.round.mockResolvedValueOnce({ result: { ...createIncompleteDurableSyncResult(), deferredBackpressure: 1 },
       decision: { strategy: 'not-started' }, admission: 'local-admission-deferred' });
-    expect(await f.host.syncDurableCatchup('peer', 'cg', 'recovery')).toMatchObject({ kind: 'attempted', result: { deferredBackpressure: 1 } });
+    expect(await catchup(f.host, 'peer', 'cg', 'recovery')).toMatchObject({ kind: 'attempted', result: { deferredBackpressure: 1 } });
     f.policy.mockReturnValue({ legacySyncAllowed: false });
-    const [refused, joined] = await Promise.all([f.host.syncDurableCatchup('peer', 'cg', 'recovery'), f.host.syncDurableCatchup('peer', 'cg', 'recovery')]);
+    const [refused, joined] = await Promise.all([catchup(f.host, 'peer', 'cg', 'recovery'), catchup(f.host, 'peer', 'cg', 'recovery')]);
     expect(joined).toEqual(refused);
     expect(refused).toMatchObject({ kind: 'not-attempted', reason: 'catalog-authoritative' });
     expect(refused.result.deferredBackpressure ?? 0).toBe(0);
     expect(f.policy).toHaveBeenCalledTimes(2); expect(f.round).toHaveBeenCalledOnce();
     // Retirement removed the obsolete turn, so reactivation is not held by it.
     f.policy.mockReturnValue({ legacySyncAllowed: true });
-    await f.host.syncDurableCatchup('peer', 'cg', 'recovery');
+    await catchup(f.host, 'peer', 'cg', 'recovery');
     expect(f.round).toHaveBeenCalledTimes(2);
   });
 
@@ -134,7 +151,7 @@ describe('agent-owned durable catch-up admission', () => {
     const f = durableHost(false, false);
     f.policy.mockReturnValueOnce({ legacySyncAllowed: true });
     Reflect.get(f.host, 'node').libp2p.getConnections = () => [{ remotePeer: { toString: () => 'second-peer' } }];
-    const result = await f.host.syncDurableCatchup('peer', 'cg', 'recovery');
+    const result = await catchup(f.host, 'peer', 'cg', 'recovery');
     expect(result).toMatchObject({ kind: 'attempted', slices: 1 });
     expect(result).not.toHaveProperty('reason');
     expect(f.policy).toHaveBeenCalledTimes(2); expect(f.round).toHaveBeenCalledOnce();
@@ -142,7 +159,7 @@ describe('agent-owned durable catch-up admission', () => {
 
   it('shares the graph owner refusal with concurrent recovery callers', async () => {
     const f = durableHost(false, false);
-    const results = await Promise.all([f.host.syncDurableCatchup('peer', 'cg', 'recovery'), f.host.syncDurableCatchup('peer', 'cg', 'recovery')]);
+    const results = await Promise.all([catchup(f.host, 'peer', 'cg', 'recovery'), catchup(f.host, 'peer', 'cg', 'recovery')]);
     expect(results.map(result => result.kind)).toEqual(['not-attempted', 'not-attempted']);
     expect(f.policy).toHaveBeenCalledOnce();
   });

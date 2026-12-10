@@ -530,8 +530,17 @@ export class DurableRecoveryRunner {
       }
     };
 
+    // Refuse before discovery can return without an admitted candidate. This
+    // decision admits the first action; later physical actions recheck it.
+    const initialAdmission = await deps.authorize?.();
+    if (initialAdmission?.kind === 'refused') {
+      this.turns.retire(contextGraphId);
+      return finish('no-progress', initialAdmission);
+    }
+
     for (;;) {
       if (!deps.isRunning()) return finish('no-progress');
+
 
       // Exact batches are actions of this same owner loop; their order is retained
       // across admission releases without a nested execution/bookkeeping loop.
@@ -546,10 +555,12 @@ export class DurableRecoveryRunner {
         action = { kind: 'graph-round', peerId: candidate.peerId };
       }
 
-      const admission = await deps.authorize?.();
-      if (admission?.kind === 'refused') {
-        this.turns.retire(contextGraphId);
-        return finish('no-progress', admission);
+      if (slices > 0) {
+        const admission = await deps.authorize?.();
+        if (admission?.kind === 'refused') {
+          this.turns.retire(contextGraphId);
+          return finish('no-progress', admission);
+        }
       }
       slices += 1;
       lastPeerId = action.peerId;

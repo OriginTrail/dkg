@@ -1160,11 +1160,6 @@ describe('catch-up terminal status through the bridge and worker', () => {
     const agent = {
       prepareContextGraphCatchupMetadata: async () => 'already-confirmed',
       canUseLegacyDurableSyncForContextGraphV1: async () => node.legacySyncAllowed,
-      syncDurableCatchup: async () => {
-        if (!node.legacySyncAllowed) return { kind: 'not-attempted', reason: 'catalog-authoritative' };
-        calls.durable += 1;
-        return { kind: 'attempted', result: await node.durable() };
-      },
       isPrivateContextGraph: async () => node.isPrivate,
       // No local `_meta` means no curator to prefer.
       resolveSyncPeerWithProvenance: async () => ({ peerId: undefined, provenance: 'bootstrap-hint' }),
@@ -1189,8 +1184,9 @@ describe('catch-up terminal status through the bridge and worker', () => {
         return true;
       },
       syncDurableRecoveryContextGraph: async () => {
+        if (!node.legacySyncAllowed) return { kind: 'not-attempted', reason: 'catalog-authoritative' };
         calls.durable += 1;
-        return { result: await node.durable() };
+        return { kind: 'attempted', result: await node.durable() };
       },
       syncSelectedSharedMemoryFromPeerDetailed: async (peerId: string) => {
         calls.selectedSharedMemory += 1;
