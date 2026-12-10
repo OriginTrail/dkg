@@ -1,43 +1,49 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createSharedMemoryCatchupSession } from '../src/shared-memory-catchup-session.js';
 import { emptySharedMemorySyncResult } from '../src/sync/shared-memory-diagnostics.js';
-import type { SharedMemorySyncExecution } from '../src/sync/shared-memory-freshness.js';
+import { LifecycleSyncMethods } from '../src/dkg-agent-lifecycle.js';
+import type { DKGAgent } from '../src/dkg-agent.js';
+import type { SharedMemorySyncExecution, SelectedSharedMemorySyncResult } from '../src/sync/shared-memory-freshness.js';
 
 type Port = Parameters<typeof createSharedMemoryCatchupSession>[0];
 const admission = { priority: 2, source: 'catchup-foreground' as const };
 const ordinary: SharedMemorySyncExecution = { kind: 'ordinary-shared-memory', shared: emptySharedMemorySyncResult() };
-const selected: SharedMemorySyncExecution = { kind: 'selected-shared-memory', shared: emptySharedMemorySyncResult(),
+const selected: SelectedSharedMemorySyncResult = { kind: 'selected-shared-memory', shared: emptySharedMemorySyncResult(),
   scopeComplete: true, selectedScopeComplete: true,
   requestedScope: { kind: 'selected-public', targets: [{ contextGraphId: 'cg', lane: 'selected-public' }] },
   targetDiagnostics: { selectedPublic: { completed: 1, total: 1 }, ordinaryPrivate: { completed: 0, total: 0 } } };
 function fixture(active = true, legacy = false) {
   const state = { active, legacy };
-  const execute = vi.fn<Port['syncSharedMemoryFromPeerDetailedExecution']>(async (_peer, _ids, options) =>
-    options.selectedSwmPriority ? selected : ordinary);
+  const execute = vi.fn<Port['syncSelectedSharedMemoryFromPeerDetailed']>(async () => selected);
+  const ordinaryExecute = vi.fn<Port['syncSharedMemoryFromPeerDetailed']>(async () => ordinary.shared);
   const agent: Port = {
     resolveRfc64SwmRecoveryRuntimeAuthorityV1() { expect(this).toBe(agent); return { lane: 'selected-public', active: state.active }; },
     async canUseLegacySharedMemorySyncForContextGraphV1() { expect(this).toBe(agent); return state.legacy; },
-    syncSharedMemoryFromPeerDetailedExecution: execute,
+    syncSelectedSharedMemoryFromPeerDetailed: execute,
+    syncSharedMemoryFromPeerDetailed: ordinaryExecute,
   };
   const session = createSharedMemoryCatchupSession(agent);
-  return { state, execute, agent, session, run: (selectedLane = true) => session.run('peer', 'cg', admission, selectedLane) };
+  return { state, execute, ordinaryExecute, agent, session, run: (selectedLane = true) => session.run('peer', 'cg', admission, selectedLane) };
 }
 afterEach(() => vi.useRealTimers());
 describe('shared-memory catch-up session ownership', () => {
   it('passes admission to the requested ordinary or explicit selected scope', async () => {
     const f = fixture();
-    expect(await f.run(false)).toBe(ordinary);
-    expect(f.execute).toHaveBeenLastCalledWith('peer', ['cg'], expect.objectContaining(admission));
+    expect(await f.run(false)).toEqual(ordinary);
+    expect(f.ordinaryExecute).toHaveBeenLastCalledWith('peer', ['cg'], expect.objectContaining(admission));
     expect(await f.run()).toBe(selected);
     expect(f.execute).toHaveBeenLastCalledWith('peer', ['cg'], expect.objectContaining({ ...admission, selectedSwmPriority: true,
       requestedScope: selected.kind === 'selected-shared-memory' ? selected.requestedScope : undefined }));
     f.session.close(); f.session.begin('cg');
     expect(await f.run()).toMatchObject({ kind: 'catchup-plane-not-attempted' });
-    expect(f.execute).toHaveBeenCalledTimes(2);
+    expect(f.execute).toHaveBeenCalledOnce();
+    expect(f.ordinaryExecute.mock.contexts[0]).toBe(f.agent);
+    expect(f.execute.mock.contexts[0]).toBe(f.agent);
+    expect(f.execute.mock.calls[0][2].manifestRun).toBe(f.ordinaryExecute.mock.calls[0][2]?.manifestRun);
   });
   it('falls back only when the inactive selected lane admits ordinary recovery', async () => {
     const f = fixture(false, true);
-    expect(await f.run()).toBe(ordinary); f.session.close();
+    expect(await f.run()).toEqual(ordinary); f.session.close();
   });
   it.each([false, true])('waits for activation within its lifetime (close=%s)', async close => {
     vi.useFakeTimers(); const f = fixture(false); f.session.begin('cg');
@@ -64,14 +70,18 @@ describe('shared-memory catch-up session ownership', () => {
       throw Object.assign(new Error('revoked'), { code: 'RFC64_SWM_RECOVERY_TARGET_REVOKED' });
     });
     expect(await f.run()).toMatchObject({ kind: transition === 'fallback' ? 'ordinary-shared-memory' : 'catchup-plane-not-attempted' });
-    expect(f.execute).toHaveBeenCalledTimes(transition === 'fallback' ? 2 : 1); f.session.close();
+    expect(f.execute).toHaveBeenCalledOnce();
+    expect(f.ordinaryExecute).toHaveBeenCalledTimes(transition === 'fallback' ? 1 : 0); f.session.close();
   });
   it.each([new Error('transport failed'), 'thrown-string', null])('propagates unrelated failures: %s', async error => {
     const f = fixture(); f.execute.mockRejectedValueOnce(error);
     await expect(f.run()).rejects.toBe(error); f.session.close();
   });
   it('rejects an ordinary result from selected execution', async () => {
-    const f = fixture(); f.execute.mockResolvedValueOnce(ordinary);
+    const f = fixture();
+    const boundary = { syncSharedMemoryFromPeerDetailedExecution: async () => ordinary } as unknown as DKGAgent;
+    f.execute.mockImplementation((peer, ids, options) =>
+      LifecycleSyncMethods.prototype.syncSelectedSharedMemoryFromPeerDetailed.call(boundary, peer, ids, options));
     await expect(f.run()).rejects.toThrow('Selected shared-memory execution returned an ordinary result'); f.session.close();
   });
   it('does not dispatch after close while ordinary admission is awaiting', async () => {
