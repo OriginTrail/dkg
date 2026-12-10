@@ -8,23 +8,22 @@
  */
 import { useLayoutStore } from '../stores/layout.js';
 import { useTabsStore, type CenterTab } from '../stores/tabs.js';
-import { MARKETPLACE_TAB, MARKETPLACE_TABS, type MarketplacePage } from '../marketplace/tabs.js';
-
-/** Going to an address; the shell routing sets it while it's mounted. */
-let goToAddress: ((path: string) => void) | null = null;
-
-/** The shell routing registers how to go to an address, and clears it when it unmounts. */
-export function setShellNavigator(go: ((path: string) => void) | null): void {
-  goToAddress = go;
-}
+import { useLocation, useNavigate } from 'react-router-dom';
+import { MARKETPLACE_TABS, type MarketplacePage } from '../marketplace/tabs.js';
 
 /**
- * Show a marketplace page: go to its address, and the address opens the one
- * marketplace tab on that page. Without the shell (a view on its own) it opens the tab.
+ * Show a marketplace page from inside the router: go to its address, which opens the one
+ * marketplace tab on that page (hooks/useShellRouting). Choosing the page already on show
+ * leaves the address as it is and shows the page again.
  */
-export function openMarketplacePage(page: MarketplacePage): void {
-  if (goToAddress) goToAddress(MARKETPLACE_TABS[page].path);
-  else chooseTab({ ...MARKETPLACE_TAB, closable: true });
+export function useOpenMarketplacePage(): (page: MarketplacePage) => void {
+  const navigate = useNavigate();
+  const { pathname } = useLocation();
+  return (page) => {
+    const path = MARKETPLACE_TABS[page].path;
+    if (path === pathname) useLayoutStore.getState().revealCentre();
+    else navigate(path);
+  };
 }
 
 /** Open a tab, or show it again when it's the one already open. */

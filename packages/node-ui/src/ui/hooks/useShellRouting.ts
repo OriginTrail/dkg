@@ -6,7 +6,6 @@ import { useProjectsStore } from '../stores/projects.js';
 import { isPassiveCatalogueGraph } from '../lib/contextGraphSidebar.js';
 import { pathToTab, tabIdToPath } from '../lib/tab-routes.js';
 import { tabContextGraphId } from '../lib/tab-target.js';
-import { setShellNavigator } from '../lib/shellNavigation.js';
 import { loadMarketplacePage, saveMarketplacePage } from '../marketplace/tabs.js';
 
 /**
@@ -65,14 +64,6 @@ export function useShellRouting(): void {
     if (route.page) saveMarketplacePage(route.page);
   }, [pathname, search]);
 
-  // Choosing a marketplace page goes to its address; the same address only shows the page again.
-  useEffect(() => {
-    setShellNavigator((path) => {
-      if (path === here.current) useLayoutStore.getState().revealCentre();
-      else navigate(path);
-    });
-    return () => setShellNavigator(null);
-  }, [navigate]);
 
   // Going anywhere shows the page.
   useEffect(() => {

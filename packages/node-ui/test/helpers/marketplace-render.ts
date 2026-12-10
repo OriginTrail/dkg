@@ -4,6 +4,7 @@
 import './on-fixture-node.js';
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+import { MemoryRouter } from 'react-router-dom';
 import { vi } from 'vitest';
 import { type FixtureScenario } from '../../src/ui/marketplace/api/fixtures.js';
 import { createFixtureNode, fixtureFetch, fixtureNodeFetch, type FixtureNode } from '../../src/ui/marketplace/api/fixture-node.js';
@@ -43,7 +44,9 @@ export async function render(node: React.ReactElement): Promise<HTMLElement> {
   document.body.appendChild(container);
   const root = createRoot(container);
   mounted.push({ root, container });
-  await act(async () => { root.render(node); });
+  // The app mounts every view inside its router (links between pages go to an address); a view
+  // rendered on its own gets one too. A test that brings its own router keeps it.
+  await act(async () => { root.render(node.type === MemoryRouter ? node : React.createElement(MemoryRouter, null, node)); });
   await flush();
   await flush();
   return container;

@@ -9,7 +9,7 @@ import { isMarketplaceError } from './api/client.js';
 import { fmtTrac, fmtTracGrouped } from './amounts.js';
 import { MARKETPLACE_TABS } from './tabs.js';
 import { useSubpages, type Subpage, type SubpageParent } from './subpages.js';
-import { openMarketplacePage } from '../lib/shellNavigation.js';
+import { useOpenMarketplacePage } from '../lib/shellNavigation.js';
 import { PageHeader } from '../components/ds/PageHeader.js';
 import { EpochClock } from './parts/EpochClock.js';
 import { FixtureBanner } from './parts/FixtureBanner.js';
@@ -277,6 +277,7 @@ export const sellerName = (identityId: number): string => copy('seller.name', { 
 /** Open another marketplace tab in the centre panel, on one of its sub-pages when named. */
 export function useMarketplaceNav(): <T extends keyof typeof MARKETPLACE_TABS>(tab: T, sub?: T extends SubpageParent ? Subpage<T> : never) => void {
   const open = useSubpages((s) => s.open);
+  const openMarketplacePage = useOpenMarketplacePage();
   return (tab, sub) => {
     if (sub !== undefined && (tab === 'browse' || tab === 'plans' || tab === 'operate')) open(tab as SubpageParent, sub as never);
     openMarketplacePage(tab);
