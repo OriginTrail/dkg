@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { MARKETPLACE_TAB, marketplacePageOfLegacyTabId, saveMarketplacePage, type MarketplacePage } from '../marketplace/tabs.js';
 
 /**
  * Centre tabs — the things you're working on (DESIGN.md · Navigation).
@@ -41,6 +42,9 @@ const RECENT_LIMIT = 10;
 
 interface Persisted { tabs: CenterTab[]; activeTabId: string; recentlyClosed: CenterTab[] }
 
+/** A saved workspace, and the marketplace page its old per-page tabs pointed at, if it had any. */
+interface Restored extends Persisted { marketplacePage: MarketplacePage | null }
+
 /** Saved tabs for places that no longer exist. */
 const RETIRED_TAB_IDS = new Set(['agent-hub']);
 
@@ -55,6 +59,8 @@ export function decodePersistedTab(value: unknown): CenterTab | null {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
   const { id, label, icon } = value as Record<string, unknown>;
   if (typeof id !== 'string' || id === '' || id === DASHBOARD_TAB.id || RETIRED_TAB_IDS.has(id) || typeof label !== 'string') return null;
+  // A marketplace page's old tab is the one marketplace tab now.
+  if (marketplacePageOfLegacyTabId(id)) return { ...MARKETPLACE_TAB, closable: true };
   return { id, label, closable: true, ...(typeof icon === 'string' && icon !== '' ? { icon } : {}) };
 }
 
@@ -71,9 +77,15 @@ function decodeTabList(value: unknown, seen: Set<string>, limit = Infinity): Cen
   return out;
 }
 
-/** Read the saved workspace; always returns a valid state with the dashboard first. */
-export function loadPersistedTabs(storage: Pick<Storage, 'getItem'> | null = safeStorage()): Persisted {
-  const fallback: Persisted = { tabs: [DASHBOARD_TAB], activeTabId: 'dashboard', recentlyClosed: [] };
+/**
+ * Read the saved workspace; always returns a valid state with the dashboard first.
+ *
+ * Old per-page marketplace tabs (saved before the pages shared one tab) become the one
+ * marketplace tab, once, in the place of the first. Its page is the active old tab's, else the
+ * first open one's, else the most recently closed one's.
+ */
+export function loadPersistedTabs(storage: Pick<Storage, 'getItem'> | null = safeStorage()): Restored {
+  const fallback: Restored = { tabs: [DASHBOARD_TAB], activeTabId: 'dashboard', recentlyClosed: [], marketplacePage: null };
   if (!storage) return fallback;
   try {
     const raw = storage.getItem(TABS_STORAGE_KEY);
@@ -83,11 +95,15 @@ export function loadPersistedTabs(storage: Pick<Storage, 'getItem'> | null = saf
     const record = parsed as Record<string, unknown>;
     const seen = new Set<string>([DASHBOARD_TAB.id]);
     const tabs = [DASHBOARD_TAB, ...decodeTabList(record.tabs, seen)];
-    const active = record.activeTabId;
-    const activeTabId = typeof active === 'string' && tabs.some((t) => t.id === active) ? active : DASHBOARD_TAB.id;
+    const savedActive = typeof record.activeTabId === 'string' ? record.activeTabId : '';
+    const active = marketplacePageOfLegacyTabId(savedActive) ? MARKETPLACE_TAB.id : savedActive;
+    const activeTabId = tabs.some((t) => t.id === active) ? active : DASHBOARD_TAB.id;
     // A recently closed tab that is open again (or listed twice) is dropped.
     const recentlyClosed = decodeTabList(record.recentlyClosed, seen, RECENT_LIMIT);
-    return { tabs, activeTabId, recentlyClosed };
+    const legacyIds = (list: unknown) => (Array.isArray(list) ? list : []).map((t) => (t as { id?: unknown } | null)?.id).filter((id): id is string => typeof id === 'string');
+    const marketplacePage = [savedActive, ...legacyIds(record.tabs), ...legacyIds(record.recentlyClosed)]
+      .map(marketplacePageOfLegacyTabId).find((p): p is MarketplacePage => p !== null) ?? null;
+    return { tabs, activeTabId, recentlyClosed, marketplacePage };
   } catch {
     return fallback;
   }
@@ -120,7 +136,14 @@ function remember(recent: CenterTab[], closed: CenterTab[]): CenterTab[] {
   return [...closed, ...recent.filter((t) => !ids.has(t.id))].slice(0, RECENT_LIMIT);
 }
 
-const initial = loadPersistedTabs();
+/** Restore the saved workspace; old per-page marketplace tabs leave their page for the one tab to open on. */
+export function restoreWorkspace(storage: Pick<Storage, 'getItem'> | null = safeStorage()): Persisted {
+  const { marketplacePage, ...restored } = loadPersistedTabs(storage);
+  if (marketplacePage) saveMarketplacePage(marketplacePage);
+  return restored;
+}
+
+const initial = restoreWorkspace();
 
 export const useTabsStore = create<TabsState>((set, get) => ({
   tabs: initial.tabs,

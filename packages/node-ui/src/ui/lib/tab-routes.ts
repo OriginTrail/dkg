@@ -6,9 +6,10 @@
  * Anything else round-trips through `/open/<encoded tab id>`.
  */
 import { PLACES, decodeTabId, type PlaceId } from './tab-target.js';
-import { MARKETPLACE_TAB, MARKETPLACE_TABS, marketplaceEnabled, marketplacePageAt, marketplacePageOfTabId } from '../marketplace/tabs.js';
+import { MARKETPLACE_TAB, MARKETPLACE_TABS, marketplaceEnabled, marketplacePageAt, type MarketplacePage } from '../marketplace/tabs.js';
 
-export interface TabRoute { id: string; label: string }
+/** A tab and, for the marketplace tab, the page the address names. */
+export interface TabRoute { id: string; label: string; page?: MarketplacePage }
 
 const PLACE_BY_PATH = new Map<string, PlaceId>((Object.keys(PLACES) as PlaceId[]).map((id) => [PLACES[id].path, id]));
 /** Legacy paths that still land on a place. */
@@ -18,11 +19,12 @@ const ALIASES: Record<string, PlaceId> = { '/operations': 'operations' };
 const enc = (s: string) => encodeURIComponent(s).replace(/%3A/gi, ':');
 const dec = (s: string) => { try { return decodeURIComponent(s); } catch { return s; } };
 
-export function tabIdToPath(id: string): string {
-  // The marketplace tab's own address is Overview's; a page's old tab, saved before, has its page's.
-  // The shell routing remembers which page the tab was last on (hooks/useShellRouting).
-  const page = marketplacePageOfTabId(id);
-  if (page) return MARKETPLACE_TABS[page].path;
+/**
+ * A tab's address. The marketplace tab's depends on its page, given explicitly (Overview when
+ * none is); the shell routing supplies the page the tab was last on (hooks/useShellRouting).
+ */
+export function tabIdToPath(id: string, marketplacePage: MarketplacePage = 'overview'): string {
+  if (id === MARKETPLACE_TAB.id) return MARKETPLACE_TABS[marketplacePage].path;
   const t = decodeTabId(id);
   switch (t.kind) {
     case 'place': return PLACES[t.id].path;
@@ -40,7 +42,8 @@ export function pathToTab(pathname: string): TabRoute | null {
   const place = PLACE_BY_PATH.get(path) ?? ALIASES[path];
   if (place) return { id: place, label: PLACES[place].label };
   // Every marketplace page is the one marketplace tab; it routes only once the section is enabled.
-  if (marketplacePageAt(path)) return marketplaceEnabled() ? { ...MARKETPLACE_TAB } : null;
+  const page = marketplacePageAt(path);
+  if (page) return marketplaceEnabled() ? { ...MARKETPLACE_TAB, page } : null;
   let m = /^\/graph\/([^/]+)$/.exec(path);
   if (m) { const cg = dec(m[1]); return { id: `project:${cg}`, label: cg.slice(0, 16) }; }
   m = /^\/pca\/(\d+)$/.exec(path);

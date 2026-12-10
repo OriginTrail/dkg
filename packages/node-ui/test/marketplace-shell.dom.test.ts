@@ -9,7 +9,7 @@ import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-rou
 import { PanelLeft } from '../src/ui/components/Shell/PanelLeft.js';
 import { PanelCenter } from '../src/ui/components/Shell/PanelCenter.js';
 import { useShellRouting } from '../src/ui/hooks/useShellRouting.js';
-import { useTabsStore } from '../src/ui/stores/tabs.js';
+import { TABS_STORAGE_KEY, restoreWorkspace, useTabsStore } from '../src/ui/stores/tabs.js';
 import { useLayoutStore } from '../src/ui/stores/layout.js';
 import { useProjectsStore } from '../src/ui/stores/projects.js';
 import { MARKETPLACE_FLAG_KEY, MARKETPLACE_PAGE_KEY, activateMarketplaceFromUrl } from '../src/ui/marketplace/tabs.js';
@@ -76,6 +76,12 @@ function row(shell: HTMLElement, label: string): HTMLButtonElement {
   return found;
 }
 
+/** A workspace saved before the pages shared one tab, restored as the app restores it on load. */
+function restoreSaved(saved: { tabs: { id: string; label: string }[]; activeTabId: string; recentlyClosed?: { id: string; label: string }[] }): void {
+  localStorage.setItem(TABS_STORAGE_KEY, JSON.stringify(saved));
+  useTabsStore.setState(restoreWorkspace(localStorage));
+}
+
 /** The view is loaded from the node, and it is the only marketplace view on show. */
 async function showsOnly(shell: HTMLElement, v: (typeof VIEWS)[number]): Promise<void> {
   await waitUntil(() => byTestId(shell, v.view)?.getAttribute('data-state') === v.loaded, `${v.row} to show its view, loaded`);
@@ -106,6 +112,7 @@ describe('marketplace in the shell', () => {
   }, 30_000);
 
   beforeEach(() => {
+    localStorage.removeItem(TABS_STORAGE_KEY);
     useTabsStore.setState({ tabs: [{ id: 'dashboard', label: 'Dashboard', closable: false }], activeTabId: 'dashboard' });
     localStorage.removeItem(MARKETPLACE_PAGE_KEY);
     useSubpages.setState({ browse: 'services', plans: 'epoch', operate: 'services' });
@@ -155,30 +162,58 @@ describe('marketplace in the shell', () => {
     expectAt(shell, at, plans);
   });
 
-  it('restores a saved per-page tab from the root address on its own page', async () => {
+  it('restores a saved per-page tab as the one tab on its page, from the root address', async () => {
     localStorage.setItem(MARKETPLACE_FLAG_KEY, '1');
-    // A workspace saved before the pages shared one tab, reloaded at `/`: the address comes from the tab alone.
-    useTabsStore.setState({ tabs: [{ id: 'dashboard', label: 'Dashboard', closable: false }, { id: 'marketplace-operate', label: 'Operate', closable: true }], activeTabId: 'marketplace-operate' });
+    // Reloaded at `/`: the address comes from the restored workspace alone.
+    restoreSaved({ tabs: [{ id: 'marketplace-operate', label: 'Operate' }], activeTabId: 'marketplace-operate' });
+    expect(useTabsStore.getState().tabs.map((t) => t.id)).toEqual(['dashboard', 'marketplace']);
     const at = { current: '' };
     const shell = await render(shellAt('/', at));
     const operate = VIEWS[4];
     await showsOnly(shell, operate);
-    expect(at.current).toBe(operate.path);
-    expect(row(shell, operate.row).getAttribute('aria-current')).toBe('page');
+    expectAt(shell, at, operate);
   });
 
-  it('opens the page of an inactive saved per-page tab chosen in the tab bar, in the one tab', async () => {
+  it('opens the page of an inactive saved per-page tab chosen in the tab bar', async () => {
     localStorage.setItem(MARKETPLACE_FLAG_KEY, '1');
-    useTabsStore.setState({ tabs: [{ id: 'dashboard', label: 'Dashboard', closable: false }, { id: 'marketplace-plans', label: 'Plans', closable: true }], activeTabId: 'dashboard' });
+    restoreSaved({ tabs: [{ id: 'marketplace-plans', label: 'Plans' }], activeTabId: 'dashboard' });
     const at = { current: '' };
     const shell = await render(shellAt('/', at));
     expect(byTestId(shell, 'dashboard')).not.toBeNull();
     // What the tab bar does on a click.
-    await act(async () => { useTabsStore.getState().setActiveTab('marketplace-plans'); });
+    await act(async () => { useTabsStore.getState().setActiveTab('marketplace'); });
     const plans = VIEWS[2];
     await showsOnly(shell, plans);
-    expect(at.current).toBe(plans.path);
-    expect(useTabsStore.getState().activeTabId).toBe('marketplace');
+    expectAt(shell, at, plans);
+  });
+
+  it('merges several saved per-page tabs into one tab, on the active one\'s page', async () => {
+    localStorage.setItem(MARKETPLACE_FLAG_KEY, '1');
+    restoreSaved({
+      tabs: [{ id: 'marketplace-plans', label: 'Plans' }, { id: 'marketplace-access', label: 'Access' }],
+      activeTabId: 'marketplace-access',
+      recentlyClosed: [{ id: 'marketplace-operate', label: 'Operate' }],
+    });
+    // The closed one is the same tab, which is open: it isn't offered again.
+    expect(useTabsStore.getState().recentlyClosed).toEqual([]);
+    const at = { current: '' };
+    const shell = await render(shellAt('/', at));
+    const access = VIEWS[3];
+    await showsOnly(shell, access);
+    expectAt(shell, at, access);
+  });
+
+  it('closes the one tab for good after restoring a saved per-page tab', async () => {
+    localStorage.setItem(MARKETPLACE_FLAG_KEY, '1');
+    restoreSaved({ tabs: [{ id: 'marketplace-plans', label: 'Plans' }], activeTabId: 'dashboard' });
+    const at = { current: '' };
+    const shell = await render(shellAt('/marketplace/access', at));
+    await showsOnly(shell, VIEWS[3]);
+    await act(async () => { useTabsStore.getState().closeTab('marketplace'); });
+    await waitUntil(() => at.current === '/', 'the address to go to the dashboard');
+    expect(useTabsStore.getState().tabs.map((t) => t.id)).toEqual(['dashboard']);
+    expect(useTabsStore.getState().activeTabId).toBe('dashboard');
+    expect(byTestId(shell, 'dashboard')).not.toBeNull();
   });
 
   it('reopens the marketplace tab on the page it showed before a reload', async () => {

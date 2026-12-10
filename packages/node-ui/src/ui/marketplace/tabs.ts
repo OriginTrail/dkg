@@ -18,14 +18,12 @@ const PAGES = Object.keys(MARKETPLACE_TABS) as MarketplacePage[];
 export const MARKETPLACE_TAB = { id: MARKETPLACE_TABS.overview.id, label: MARKETPLACE_TABS.overview.label } as const;
 
 /**
- * Every id a marketplace tab has had. Before one tab, each page had its own:
- * a workspace saved then can still hold them, and they open their page.
+ * The page an old per-page tab id stands for, or null for any other id. Before one tab, each page
+ * had its own; a workspace saved then can still hold them. Restoring it turns them into the one
+ * tab (stores/tabs), so nothing past the restore sees these ids.
  */
-export const MARKETPLACE_TAB_IDS: readonly string[] = Object.values(MARKETPLACE_TABS).map((t) => t.id);
-
-/** The page a marketplace tab id stands for: a page's old tab, or null for any other tab. The one tab's id is Overview's. */
-export function marketplacePageOfTabId(id: string): MarketplacePage | null {
-  return PAGES.find((k) => MARKETPLACE_TABS[k].id === id) ?? null;
+export function marketplacePageOfLegacyTabId(id: string): MarketplacePage | null {
+  return PAGES.find((k) => k !== 'overview' && MARKETPLACE_TABS[k].id === id) ?? null;
 }
 
 /** The page a path stands for, or null when it isn't a marketplace path. */
@@ -34,14 +32,9 @@ export function marketplacePageAt(pathname: string): MarketplacePage | null {
   return PAGES.find((k) => MARKETPLACE_TABS[k].path === path) ?? null;
 }
 
-/**
- * The page the marketplace tab shows: the page the address names while the tab is active, or a
- * page's old tab's own page. Null when another tab is active. The address is the one source.
- */
+/** The page the marketplace tab shows: the page the address names while the tab is active, or null. The address is the one source. */
 export function marketplacePageShown(activeTabId: string, pathname: string): MarketplacePage | null {
-  const page = marketplacePageOfTabId(activeTabId);
-  if (page !== 'overview') return page;
-  return marketplacePageAt(pathname) ?? 'overview';
+  return activeTabId === MARKETPLACE_TAB.id ? marketplacePageAt(pathname) ?? 'overview' : null;
 }
 
 /** Where the marketplace tab's last page is kept in this browser, so it reopens there after a reload. */

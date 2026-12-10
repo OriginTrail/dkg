@@ -7,7 +7,7 @@ import { isPassiveCatalogueGraph } from '../lib/contextGraphSidebar.js';
 import { pathToTab, tabIdToPath } from '../lib/tab-routes.js';
 import { tabContextGraphId } from '../lib/tab-target.js';
 import { setShellNavigator } from '../lib/shellNavigation.js';
-import { MARKETPLACE_TAB, MARKETPLACE_TABS, loadMarketplacePage, marketplacePageAt, saveMarketplacePage } from '../marketplace/tabs.js';
+import { loadMarketplacePage, saveMarketplacePage } from '../marketplace/tabs.js';
 
 /**
  * The address owns the active centre tab.
@@ -55,16 +55,14 @@ export function useShellRouting(): void {
   const restored = useRef(false);
   const remembered = useRef(new Map<string, string>());
   /** Where a tab opens: where it was last, else its own address (the marketplace tab: its saved page). */
-  const locationOf = (id: string): string => remembered.current.get(id)
-    ?? (id === MARKETPLACE_TAB.id ? MARKETPLACE_TABS[loadMarketplacePage()].path : tabIdToPath(id));
+  const locationOf = (id: string): string => remembered.current.get(id) ?? tabIdToPath(id, loadMarketplacePage());
 
   // Remember where each tab was.
   useEffect(() => {
     const route = pathToTab(pathname);
     if (!route) return;
     remembered.current.set(route.id, pathname + search);
-    const page = route.id === MARKETPLACE_TAB.id ? marketplacePageAt(pathname) : null;
-    if (page) saveMarketplacePage(page);
+    if (route.page) saveMarketplacePage(route.page);
   }, [pathname, search]);
 
   // Choosing a marketplace page goes to its address; the same address only shows the page again.

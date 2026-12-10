@@ -13,7 +13,7 @@ import { Breadcrumbs } from '../ds/Breadcrumbs.js';
 import { useContextGraphCrumb } from '../../hooks/useContextGraphCrumb.js';
 import { Loading } from '../ds/Loading.js';
 import { useLocation } from 'react-router-dom';
-import { marketplacePageOfTabId, marketplacePageShown } from '../../marketplace/tabs.js';
+import { MARKETPLACE_TAB, marketplacePageShown } from '../../marketplace/tabs.js';
 
 
 const OperationsView = createRecoverableLazyView(() =>
@@ -237,7 +237,7 @@ export function DocumentViewer({ docRef, contentType: expectedContentType, conte
   );
 }
 
-/** The marketplace tab shows the page its address names; a page's old tab, saved before, its own page. */
+/** The marketplace tab shows the page its address names. */
 function MarketplacePageView({ activeTabId }: { activeTabId: string }) {
   const page = marketplacePageShown(activeTabId, useLocation().pathname);
   if (page === 'browse') return <MarketplaceView />;
@@ -252,7 +252,7 @@ function ViewContainer() {
 
   if (activeTabId === 'dashboard') return <DashboardView />;
 
-  if (marketplacePageOfTabId(activeTabId)) return <MarketplacePageView activeTabId={activeTabId} />;
+  if (activeTabId === MARKETPLACE_TAB.id) return <MarketplacePageView activeTabId={activeTabId} />;
 
   if (activeTabId === 'operations') {
     return <OperationsView />;

@@ -57,8 +57,7 @@ describe('the page the marketplace tab shows', () => {
     expect(marketplacePageShown('marketplace', '/')).toBe('overview');
   });
 
-  it('is a page\'s own page for its old tab, and null for any other tab', () => {
-    expect(marketplacePageShown('marketplace-operate', '/')).toBe('operate');
+  it('is null while any other tab is active', () => {
     expect(marketplacePageShown('dashboard', '/marketplace/plans')).toBeNull();
   });
 });
