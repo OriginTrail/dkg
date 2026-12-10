@@ -176,6 +176,13 @@ function realCuratorExchange(h: Harness, answer: PageAnswer) {
   return { exchanges, phases: () => pages.mock.calls.map((call) => call[4]) };
 }
 
+/** META as the page loop returns it when the curator completed it with no rows. */
+const completedEmptyMeta = (peerId: string): SyncPageResult => ({
+  quads: [], bytesReceived: 64, resumedFromOffset: 0, rawResumedFromOffset: 0, responderSessionStartedFresh: true,
+  nextOffset: 0, rawNextOffset: 0, checkpointKey: getSyncCheckpointKey(peerId, cg, false, 'meta'),
+  completed: true, timedOut: false,
+});
+
 /** META as the page loop returns it when the phase deadline passes after `rows` accepted rows. */
 const metaAtDeadline = (h: Harness, rows: number): PageAnswer => (phase, { peerId, graphUri }) => {
   if (phase !== 'meta') throw new Error(`no ${phase} phase after a META cut short`);
@@ -219,13 +226,26 @@ describe('private VM recovery after the requester saw a curator exchange interru
     const h = await harness();
     const curatorExchange = realCuratorExchange(h, (phase, { peerId, graphUri }) => {
       if (phase === 'data') throw toSyncTransportFailureError(new Error(`stream reset while reading ${graphUri}`));
-      return { quads: [], bytesReceived: 64, resumedFromOffset: 0, rawResumedFromOffset: 0,
-        responderSessionStartedFresh: true, nextOffset: 0, rawNextOffset: 0,
-        checkpointKey: getSyncCheckpointKey(peerId, cg, false, 'meta'), completed: true, timedOut: false };
+      return completedEmptyMeta(peerId);
     });
     await h.run();
     expect(curatorExchange.phases()).toEqual(['meta', 'data']);
     expect(curatorExchange.exchanges[0]).toMatchObject({ disposition: 'incomplete', interruption: 'transport-failed' });
+    await h.run();
+    expect(askedPeers(h)).toEqual([curator, curator]);
+    expect(h.recovered.has(0)).toBe(true);
+  });
+
+  it('keeps the turn when DATA returns at its deadline after the curator answered META', async () => {
+    const h = await harness();
+    const curatorExchange = realCuratorExchange(h, (phase, { peerId }) => phase === 'meta'
+      ? completedEmptyMeta(peerId)
+      : { quads: [], bytesReceived: 0, resumedFromOffset: 0, rawResumedFromOffset: 0, responderSessionStartedFresh: true,
+        nextOffset: 0, rawNextOffset: 0, checkpointKey: getSyncCheckpointKey(peerId, cg, false, 'data'),
+        completed: false, timedOut: true });
+    await h.run();
+    expect(curatorExchange.phases()).toEqual(['meta', 'data']);
+    expect(curatorExchange.exchanges[0]).toMatchObject({ disposition: 'incomplete', interruption: 'phase-timed-out' });
     await h.run();
     expect(askedPeers(h)).toEqual([curator, curator]);
     expect(h.recovered.has(0)).toBe(true);

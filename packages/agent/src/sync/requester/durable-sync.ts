@@ -544,8 +544,9 @@ async function executeDurableGraph(
   const accumulator = createDurableSyncAccumulator();
   let exactFetchDisposition: ExactDurableFetchDisposition | undefined;
   let exactResponderCapability: ExactAssetResponderCapability | undefined;
-  // How the exchange stopped early, decided where each phase returns or fails:
-  // a META cut short is rejected before any phase accounting runs.
+  // How the exchange stopped early, decided as each phase returns (in the phase
+  // fetcher) or fails (in the catch): a META cut short is rejected before any
+  // phase accounting runs.
   let exactExchangeInterruption: ExactExchangeInterruption | undefined;
   let responderAnswered = false;
   const notePhaseReturned = (phase: SyncPageResult) => {
@@ -678,11 +679,11 @@ async function executeDurableGraph(
     logInfo(ctx, `Syncing context graph "${pid}" from ${remotePeerId}`);
 
     const skipAgentsMeta = pid === SYSTEM_CONTEXT_GRAPHS.AGENTS && syncAgentsMeta === false;
-    const createPhaseFetcher = (durableMetaContinuation?: DurableMetaContinuation, durableResumeBoundary?: VerifiedDurableBoundary) => (
+    const createPhaseFetcher = (durableMetaContinuation?: DurableMetaContinuation, durableResumeBoundary?: VerifiedDurableBoundary) => async (
       request: DurableSyncPhaseRequest,
     ): Promise<SyncPageResult> => {
       const { phase } = request;
-      return fetchSyncPages({
+      const result = await fetchSyncPages({
         ...request,
         ctx,
         remotePeerId,
@@ -709,6 +710,9 @@ async function executeDurableGraph(
         ephemeralRequesterState: isProofOnlyChallengeFetch || undefined,
         fetchContext: fetchContext(phase === 'meta' ? metaFetchDeadline : deadline),
       });
+      // Each phase as it returned, before any projection or rejection.
+      notePhaseReturned(result);
+      return result;
     };
     // One graph scope owns phase order, accounting, checkpoint effects and finalization.
     const continuation = dataPolicy?.metaContinuation;
@@ -719,10 +723,7 @@ async function executeDurableGraph(
       ? { quads: [], bytesReceived: 0, resumedFromOffset: 0, nextOffset: 0,
         checkpointKey: getSyncCheckpointKey(remotePeerId, pid, false, 'meta'), completed: true, timedOut: false }
       : await createPhaseFetcher(continuation)({ phase: 'meta', graphUri: metaGraph });
-    if (!skipAgentsMeta) {
-      peerRespondedForContextGraph = true;
-      notePhaseReturned(rawMetaResult);
-    }
+    if (!skipAgentsMeta) peerRespondedForContextGraph = true;
     settlement.assertCurrent();
     const metaPhase = prepareDurableMetaPhase({ contextGraphId: pid, rawMetaResult,
       buildsManifest: sinceBatchId === undefined && !isSystemContextGraph, exactAssetSelection,
@@ -746,7 +747,7 @@ async function executeDurableGraph(
       isSystemContextGraph, exactAssetSelection, exactAssetUals, settlementSliceDeadline,
       requireCompleteSnapshot: onVerifiedFullSnapshot !== undefined,
       fetchData: createPhaseFetcher(undefined, dataPlan.kind === 'full' ? dataPlan.boundary : undefined),
-      settlement, events: { peerResponded: (data) => { peerRespondedForContextGraph = true; notePhaseReturned(data); },
+      settlement, events: { peerResponded: () => { peerRespondedForContextGraph = true; },
         rejectResume: offset => { rejectedResumeOffset = offset; } },
     });
     endPhase();
