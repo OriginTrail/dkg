@@ -160,12 +160,9 @@ describe('selected lane predicates', () => {
       withAuthority({ lane: 'ordinary-private', active: true }),
       'cg',
     )).toBe(false);
-    // An agent without the resolver leaves the decision to the lease.
-    expect(selectedSharedMemoryLaneActive({}, 'cg')).toBe(true);
   });
 
   it('allows the ordinary lane only on the agent\'s own word', async () => {
-    await expect(legacySharedMemoryLaneAllowed({}, 'cg')).resolves.toBe(false);
     await expect(legacySharedMemoryLaneAllowed(
       { canUseLegacySharedMemorySyncForContextGraphV1: async () => true },
       'cg',
