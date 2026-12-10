@@ -165,7 +165,7 @@ export function ServicesPanel({ status, addOpen, setAddOpen }: { status: Marketp
                 title={<strong title={s.target} data-copy="_data">{s.name}</strong>}
                 status={(
                   <>
-                    {s.kind !== 'model' && <Badge tone="neutral" size="sm" data-copy={KIND_KEY[s.kind]}>{copy(KIND_KEY[s.kind])}</Badge>}
+                    {s.kind !== 'model' && <Badge tone="neutral" data-copy={KIND_KEY[s.kind]}>{copy(KIND_KEY[s.kind])}</Badge>}
                     {st === 'saved' && <Badge tone="muted" data-copy="services.saved.tag">{copy('services.saved.tag')}</Badge>}
                     {st === 'listed' && <Badge tone="success" data-copy="services.listed">{copy('services.listed', { n: s.listing?.validUntilEpoch ?? '—' })}</Badge>}
                     {st === 'not-listed' && <Badge tone="danger" data-copy="services.notlisted">{copy('services.notlisted')}</Badge>}

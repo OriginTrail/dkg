@@ -180,7 +180,7 @@ describe('marketplace Access', () => {
     expect((byTestId(c, 'mkt-mint-agent') as HTMLSelectElement).value).toBe('hermes');
     expect((byTestId(c, 'mkt-mint-label') as HTMLInputElement).value).toBe('Hermes');
     expect((byTestId(c, 'mkt-mint-renews') as HTMLInputElement).checked).toBe(true);
-    expect(byTestId(c, 'mkt-mint')?.textContent).toBe('Make a key for Hermes');
+    expect(byTestId(c, 'mkt-mint')?.textContent).toBe('Create a key for Hermes');
     await click(byTestId(c, 'mkt-mint'));
     await waitForText(c, 'Paste these two lines into Hermes\'s settings, where it takes an OpenAI-compatible base URL and API key.');
     expect(node.writes).toHaveLength(1);

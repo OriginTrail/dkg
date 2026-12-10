@@ -230,7 +230,7 @@ export function DescribeStep({ d, set, picked }: { d: AddDraft; set: Set; picked
 export function PriceStep({ d, set, others, fx, next }: { d: AddDraft; set: Set; others: Array<{ seller: number; price: string }>; fx: Fx | null; next: number }): React.ReactElement {
   const unit = unitOf(d.kind);
   const wei = weiOfPrice(d.price, unit);
-  const usd = wei && fx?.tracUsd != null ? (unit === 'token' ? copy('catalog.fx.reference', { usd: usdPerMillion(wei, fx.tracUsd) ?? '' }) : `${usdOf(wei, fx.tracUsd)} · ${copy('catalog.fx.reference.short')}`) : '';
+  const usd = wei && fx?.tracUsd != null ? (unit === 'token' ? copy('catalog.fx.reference', { usd: usdPerMillion(wei, fx.tracUsd) ?? '' }) : `${usdOf(wei, fx.tracUsd)} at the ${copy('catalog.fx.reference.short')}`) : '';
   return (
     <div className="mkt-flow" data-testid="mkt-add-price">
       <Field label={unit === 'call' ? 'editor.price.call' : 'editor.price.token'}>

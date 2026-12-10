@@ -75,7 +75,7 @@ export function MintForm({ agents, funded, label: labelOf, fx, agentId: startAge
       <label className="mkt-field"><span data-copy="access.label">{copy('access.label')}</span><input className="ds-input mkt-input" data-testid="mkt-mint-label" value={label} onChange={(e) => setLabel(e.target.value)} /></label>
       <label className="mkt-field"><span data-copy={renews ? 'access.budget.epoch' : 'access.budget'}>{copy(renews ? 'access.budget.epoch' : 'access.budget')}</span>
         <span><input className="ds-input mkt-input mkt-mono" data-testid="mkt-mint-budget" inputMode="decimal" value={budget} onChange={(e) => setBudget(e.target.value)} />{' '}<span data-copy="composer.budget.trac">{copy('composer.budget.trac')}</span>
-          {' '}<span className="mkt-muted mkt-xs" data-copy="catalog.fx.reference.short">{wei && fx?.tracUsd != null ? `${usdOf(wei, fx.tracUsd)} · ${copy('catalog.fx.reference.short')}` : ''}</span></span></label>
+          {' '}<span className="mkt-muted mkt-xs" data-copy="catalog.fx.reference.short">{wei && fx?.tracUsd != null ? `${usdOf(wei, fx.tracUsd)} at the ${copy('catalog.fx.reference.short')}` : ''}</span></span></label>
       <label className="mkt-check" data-testid="mkt-mint-renews-row">
         <input type="checkbox" checked={renews} disabled={!renewable} onChange={(e) => setRenews(e.target.checked)} data-testid="mkt-mint-renews" />
         <span data-copy="access.renews">{copy('access.renews')}</span>

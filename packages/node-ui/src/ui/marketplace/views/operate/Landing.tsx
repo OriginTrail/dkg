@@ -143,7 +143,7 @@ export function LandingPanel(): React.ReactElement {
               <tbody>
                 {d.batches.map((b) => (
                   <tr key={b.tx} data-reverted={b.reverted}>
-                    <td>{tx(b.tx)}{b.reverted && <> <Badge tone="danger" size="sm" data-copy="landing.reverted">{copy('landing.reverted')}</Badge></>}</td>
+                    <td>{tx(b.tx)}{b.reverted && <> <Badge tone="danger" data-copy="landing.reverted">{copy('landing.reverted')}</Badge></>}</td>
                     <td className="mkt-muted">{fmtAt(b.at)}</td>
                     <td className="ds-num">{b.items.toLocaleString('en-US')}</td>
                     <td className="ds-num">{copy('ov.trac', { trac: fmtTrac(b.value) })}</td>

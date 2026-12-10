@@ -26,7 +26,8 @@ const WORDS: [RegExp, string][] = [
   [/\bcarried out\b/i, 'Done'],
   [/\bnot admitted\b/i, 'Refused'],
   [/\bContext Graphs?\b/, 'context graph'],
-  [/\b(?:neuro[ -]?[Ss]ymbolic|Neuro(?:[ -][Ss]ymbolic|symbolic))\b/, 'NeuroSymbolic Marketplace, or NS Marketplace'],
+  // Ana's spelling since 10 Dec 2026 (canary review d1): hyphenated, capital S. "NeuroSymbolic" was the one before.
+  [/\b(?:neuro[ -]?[Ss]ymbolic|Neuro(?: [Ss]ymbolic|[Ss]ymbolic|-symbolic))\b/, 'Neuro-Symbolic Marketplace, or NS Marketplace'],
   [/\bSPEC_[A-Z]/, 'no spec notes on screen'],
   // How the node loads memory stays out of messages (DESIGN.md · Writing: explain, don't name the mechanism).
   [/\bper-layer\b/i, 'the numbers for each memory layer'],
@@ -172,8 +173,9 @@ describe('writing rules', () => {
     expect(problemsIn(asLines(['Check the daemon'])).map((problem) => problem.use)).toEqual(['node']);
     expect(problemsIn(asLines(['2 · Commitment'])).map((problem) => problem.use)).toEqual(['a label and its detail take a colon']);
     expect(problemsIn(asLines(['Open the Context Graph'])).map((problem) => problem.use)).toEqual(['context graph']);
-    expect(problemsIn(asLines(['Neurosymbolic Marketplace'])).map((problem) => problem.use)).toEqual(['NeuroSymbolic Marketplace, or NS Marketplace']);
-    expect(problemsIn(asLines(['PDF · 8.4 MB', 'Check the node', 'Context graph size', 'My context graphs', 'NeuroSymbolic Marketplace', 'NS Marketplace']))).toEqual([]);
+    expect(problemsIn(asLines(['Neurosymbolic Marketplace'])).map((problem) => problem.use)).toEqual(['Neuro-Symbolic Marketplace, or NS Marketplace']);
+    expect(problemsIn(asLines(['NeuroSymbolic Marketplace'])).map((problem) => problem.use)).toEqual(['Neuro-Symbolic Marketplace, or NS Marketplace']);
+    expect(problemsIn(asLines(['PDF · 8.4 MB', 'Check the node', 'Context graph size', 'My context graphs', 'Neuro-Symbolic Marketplace', 'NS Marketplace']))).toEqual([]);
   });
 
   it('keeps UI text to the word list', () => {

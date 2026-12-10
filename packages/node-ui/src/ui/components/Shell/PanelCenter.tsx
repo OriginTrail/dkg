@@ -12,7 +12,7 @@ import { FileText } from 'lucide-react';
 import { Breadcrumbs } from '../ds/Breadcrumbs.js';
 import { useContextGraphCrumb } from '../../hooks/useContextGraphCrumb.js';
 import { Loading } from '../ds/Loading.js';
-import { MARKETPLACE_TABS } from '../../marketplace/tabs.js';
+import { MARKETPLACE_TAB, marketplacePageOfTabId, useMarketplacePage } from '../../marketplace/tabs.js';
 
 
 const OperationsView = createRecoverableLazyView(() =>
@@ -238,18 +238,17 @@ export function DocumentViewer({ docRef, contentType: expectedContentType, conte
 
 function ViewContainer() {
   const activeTabId = useTabsStore((s) => s.activeTabId);
+  const shownPage = useMarketplacePage((s) => s.page);
 
   if (activeTabId === 'dashboard') return <DashboardView />;
 
-  if (activeTabId === MARKETPLACE_TABS.overview.id) return <MarketplaceOverviewView />;
-
-  if (activeTabId === MARKETPLACE_TABS.browse.id) return <MarketplaceView />;
-
-  if (activeTabId === MARKETPLACE_TABS.plans.id) return <MarketplacePlansView />;
-
-  if (activeTabId === MARKETPLACE_TABS.access.id) return <MarketplaceAccessView />;
-
-  if (activeTabId === MARKETPLACE_TABS.operate.id) return <MarketplaceOperateView />;
+  // The marketplace tab shows the page chosen inside it; a page's old tab, saved before, its own page.
+  const marketPage = activeTabId === MARKETPLACE_TAB.id ? shownPage : marketplacePageOfTabId(activeTabId);
+  if (marketPage === 'overview') return <MarketplaceOverviewView />;
+  if (marketPage === 'browse') return <MarketplaceView />;
+  if (marketPage === 'plans') return <MarketplacePlansView />;
+  if (marketPage === 'access') return <MarketplaceAccessView />;
+  if (marketPage === 'operate') return <MarketplaceOperateView />;
 
   if (activeTabId === 'operations') {
     return <OperationsView />;

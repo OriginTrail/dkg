@@ -6,6 +6,7 @@ import { useProjectsStore } from '../stores/projects.js';
 import { isPassiveCatalogueGraph } from '../lib/contextGraphSidebar.js';
 import { pathToTab, tabIdToPath } from '../lib/tab-routes.js';
 import { tabContextGraphId } from '../lib/tab-target.js';
+import { MARKETPLACE_TAB, MARKETPLACE_TABS, marketplacePageAt, useMarketplacePage } from '../marketplace/tabs.js';
 
 /**
  * The address owns the active centre tab.
@@ -22,6 +23,9 @@ import { tabContextGraphId } from '../lib/tab-target.js';
  *   close, reopen) pushes that tab's address, one history entry each. When
  *   the address already shows the tab (it was the address that activated
  *   it) nothing is pushed. Paths that aren't tabs are left alone.
+ *
+ *   Marketplace: its pages share one tab, so switching page inside it pushes
+ *   that page's address too, and a marketplace address picks the page.
  *
  *   Remembered locations: each tab's last query string (an Observability
  *   tab, a graph view) is kept here, so switching back to a tab returns to
@@ -79,6 +83,15 @@ export function useShellRouting(): void {
     if (path !== here.current) navigate(path + (rememberedSearch.current.get(state.activeTabId) ?? ''));
   }), [navigate]);
 
+  // Marketplace page → address, while its tab is on show
+  useEffect(() => useMarketplacePage.subscribe((state, prev) => {
+    if (state.page === prev.page) return;
+    if (useTabsStore.getState().activeTabId !== MARKETPLACE_TAB.id) return;
+    if (!pathToTab(here.current)) return;
+    const path = MARKETPLACE_TABS[state.page].path;
+    if (path !== here.current) navigate(path);
+  }), [navigate]);
+
   // Address → tab (after restoring a saved workspace once)
   useEffect(() => {
     if (!restored.current) {
@@ -91,6 +104,8 @@ export function useShellRouting(): void {
     }
     const route = pathToTab(pathname);
     if (!route) return;
+    const page = route.id === MARKETPLACE_TAB.id ? marketplacePageAt(pathname) : null;
+    if (page) useMarketplacePage.getState().setPage(page);
     const { tabs, activeTabId: active, openTab } = useTabsStore.getState();
     if (route.id === active) return;
     openTab(tabs.find((t) => t.id === route.id) ?? { id: route.id, label: route.label, closable: true });

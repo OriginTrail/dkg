@@ -93,7 +93,7 @@ function Amounts({ line, fx, onChange }: { line: Line; fx: Fx; onChange: (l: Lin
         {' '}<span data-copy="composer.budget.trac">{copy('composer.budget.trac')}</span>
       </label>
       <span className="mkt-muted mkt-xs" data-copy="catalog.fx.reference.short">
-        {value ? `${usdOf(value, fx.tracUsd) ?? ''}${fx.tracUsd != null ? ` · ${copy('catalog.fx.reference.short')}` : ''}` : copy('composer.budget.zero')}
+        {value ? `${usdOf(value, fx.tracUsd) ?? ''}${fx.tracUsd != null ? ` at the ${copy('catalog.fx.reference.short')}` : ''}` : copy('composer.budget.zero')}
       </span>
       <label className="mkt-xs">
         <span data-copy="composer.cap">{copy('composer.cap')}</span>{' '}

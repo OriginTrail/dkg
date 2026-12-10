@@ -24,7 +24,7 @@ import {
   toSidebarIdentity,
   type AgentSidebarIdentity,
 } from '../../lib/contextGraphSidebar.js';
-import { MARKETPLACE_TABS, MARKETPLACE_TAB_IDS, marketplaceEnabled } from '../../marketplace/tabs.js';
+import { MARKETPLACE_TAB, marketplaceEnabled, marketplacePageOfTabId, useMarketplacePage, type MarketplacePage } from '../../marketplace/tabs.js';
 import { SidebarSection } from './SidebarSection.js';
 import { DASHBOARD_ICON, placeIcon } from './nav-icons.js';
 import { NODE_PLACE_IDS, PLACES } from '../../lib/tab-target.js';
@@ -223,17 +223,21 @@ export function PanelLeft() {
 
   // The marketplace section is still flagged: `?marketplace` once turns it on.
   const showMarketplace = marketplaceEnabled();
-  const marketplaceActive = MARKETPLACE_TAB_IDS.includes(activeTabId);
-  const openMarketplaceTab = (tab: { id: string; label: string }) => {
-    openTab({ id: tab.id, label: tab.label, closable: true });
+  // Its pages share one centre tab: a row picks the page and shows that tab.
+  const shownMarketPage = useMarketplacePage((s) => s.page);
+  const activeMarketPage = activeTabId === MARKETPLACE_TAB.id ? shownMarketPage : marketplacePageOfTabId(activeTabId);
+  const marketplaceActive = activeMarketPage !== null;
+  const openMarketplacePage = (page: MarketplacePage) => {
+    useMarketplacePage.getState().setPage(page);
+    openTab({ ...MARKETPLACE_TAB, closable: true });
     setActiveProject(null);
   };
-  const marketplaceRows = [
-    { tab: MARKETPLACE_TABS.overview, label: 'Overview', icon: <LayoutGrid size={14} aria-hidden="true" /> },
-    { tab: MARKETPLACE_TABS.browse, label: 'Browse', icon: <Store size={14} aria-hidden="true" /> },
-    { tab: MARKETPLACE_TABS.plans, label: 'Plans', icon: <ClipboardList size={14} aria-hidden="true" /> },
-    { tab: MARKETPLACE_TABS.access, label: 'Access', icon: <KeyRound size={14} aria-hidden="true" /> },
-    { tab: MARKETPLACE_TABS.operate, label: 'Operate', icon: <Activity size={14} aria-hidden="true" /> },
+  const marketplaceRows: { page: MarketplacePage; label: string; icon: React.ReactNode }[] = [
+    { page: 'overview', label: 'Overview', icon: <LayoutGrid size={14} aria-hidden="true" /> },
+    { page: 'browse', label: 'Browse', icon: <Store size={14} aria-hidden="true" /> },
+    { page: 'plans', label: 'Plans', icon: <ClipboardList size={14} aria-hidden="true" /> },
+    { page: 'access', label: 'Access', icon: <KeyRound size={14} aria-hidden="true" /> },
+    { page: 'operate', label: 'Operate', icon: <Activity size={14} aria-hidden="true" /> },
   ];
 
   // The create and join dialogs belong to the shell (ContextGraphDialogs), so
@@ -283,13 +287,13 @@ export function PanelLeft() {
             className="v10-sidebar-marketplace"
             bodyClassName="v10-sidebar-marketplace-items"
           >
-            {marketplaceRows.map(({ tab, label, icon }) => (
+            {marketplaceRows.map(({ page, label, icon }) => (
               <button
-                key={tab.id}
+                key={page}
                 type="button"
-                className={`v10-tree-dashboard v10-sidebar-place ${activeTabId === tab.id ? 'active' : ''}`}
-                aria-current={activeTabId === tab.id ? 'page' : undefined}
-                onClick={() => openMarketplaceTab(tab)}
+                className={`v10-tree-dashboard v10-sidebar-place ${activeMarketPage === page ? 'active' : ''}`}
+                aria-current={activeMarketPage === page ? 'page' : undefined}
+                onClick={() => openMarketplacePage(page)}
               >
                 <span className="v10-sidebar-place-icon">{icon}</span>
                 {label}

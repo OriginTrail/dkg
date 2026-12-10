@@ -227,6 +227,8 @@ A leading mark says "this opens":
 
 The NS Marketplace (`src/ui/marketplace`, styles in `31-marketplace-ui.css` and `32-marketplace-surfaces.css`) uses the app's tokens directly: spacing, type, line height and colour, with no layer of its own. Its own components keep the `mkt-` prefix: price lines, budget bars and sparklines, call and seller states, the purchase composer and top-up. Its buttons are the shared button. The component gallery at `/dev/gallery` shows them with fixture data.
 
+Its pages (Overview, Browse, Plans, Access, Operate) share one centre tab, "NS Marketplace": a sidebar row or an in-page link switches the page inside it, and the address follows the page (`/marketplace`, `/marketplace/plans` and so on), so Back returns to the page before. Overview's heading gives the full name, Neuro-Symbolic Marketplace; the tab and the sidebar keep the short one.
+
 ## Navigation and tabs
 
 The centre of the app works like browser tabs:

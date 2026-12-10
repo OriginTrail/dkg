@@ -12,8 +12,8 @@ describe('marketplace component gallery', () => {
     vi.stubGlobal('fetch', fetch);
     const c = await render(React.createElement(MarketplaceGalleryView));
     expect(c.textContent).toContain('Component gallery · fixture data · not live');
-    for (const text of ['held', 'landed', 'missed', 'Published weights', 'Seller-reported model', '2.16 TRAC left this epoch',
-      'Epoch 664: 27% of its value landed, 3% held', 'One confirmation: fund epoch 664', 'Try again in 120 s',
+    for (const text of ['held', 'used', 'missed', 'Published weights', 'Seller-reported model', '2.16 TRAC left this epoch',
+      'Epoch 664: 27% of its value used, 3% held', 'One confirmation: fund epoch 664', 'Try again in 120 s',
       'The seller\'s receipt failed this node\'s check', 'Selling is off on this node', 'The NS Marketplace isn\'t available on this node']) {
       expect(c.textContent).toContain(text);
     }

@@ -98,7 +98,7 @@ export function Meters({ subscription: s, catalog, plan, calls, onTopUp, nowMs =
                 <div className="mkt-muted mkt-xs" data-copy="meter.hit.why">{copy('meter.hit.why')}</div>
                 <button type="button" className="ds-btn ds-primary" data-testid={`mkt-topup-${b.serviceId}`} data-copy="fork.topup" onClick={() => onTopUp(b.serviceId)}>{copy('fork.topup')}</button>
                 <span className="mkt-sec mkt-sm" data-copy="meter.hit.wait">
-                  {copy('meter.hit.wait', { t: relAt(s.endsAt, nowMs) })}{others.length ? ` ${copy('meter.hit.switch', { alt: label(others[0].serviceId), pct: Math.round(100 - pctOf(BigInt(others[0].used) + BigInt(others[0].held), others[0].value)) })}` : ''}
+                  {copy('meter.hit.wait', { t: relAt(s.endsAt, nowMs) })}{others.length ? `${copy('meter.hit.switch', { alt: label(others[0].serviceId), pct: Math.round(100 - pctOf(BigInt(others[0].used) + BigInt(others[0].held), others[0].value)) })}` : ''}
                 </span>
               </div>
             ) : (

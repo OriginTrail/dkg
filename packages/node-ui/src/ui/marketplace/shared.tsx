@@ -7,7 +7,7 @@ import { Check, X } from 'lucide-react';
 import { copy, type CopyKey } from './copy.generated.js';
 import { isMarketplaceError } from './api/client.js';
 import { fmtTrac, fmtTracGrouped } from './amounts.js';
-import { MARKETPLACE_TABS } from './tabs.js';
+import { MARKETPLACE_TAB, MARKETPLACE_TABS, useMarketplacePage } from './tabs.js';
 import { useSubpages, type Subpage, type SubpageParent } from './subpages.js';
 import { chooseTab } from '../lib/shellNavigation.js';
 import { PageHeader } from '../components/ds/PageHeader.js';
@@ -52,14 +52,14 @@ export function CoreNodeChecks({ items }: { items: CoreNodeCheck[] }): React.Rea
   );
 }
 
-/** Each Marketplace page: its tab (for the title) and its one-line purpose. */
+/** Each Marketplace page: its tab (whose label is the title, unless the page names its own) and its one-line purpose. */
 const PAGES = {
-  overview: { testId: 'mkt-overview', tab: MARKETPLACE_TABS.overview, desc: 'page.overview.desc' },
+  overview: { testId: 'mkt-overview', tab: MARKETPLACE_TABS.overview, title: 'page.overview.title', desc: 'page.overview.desc' },
   browse: { testId: 'mkt-marketplace', tab: MARKETPLACE_TABS.browse, desc: 'page.browse.desc' },
   plans: { testId: 'mkt-plans', tab: MARKETPLACE_TABS.plans, desc: 'page.plans.desc' },
   access: { testId: 'mkt-access', tab: MARKETPLACE_TABS.access, desc: 'page.access.desc' },
   operate: { testId: 'mkt-operate', tab: MARKETPLACE_TABS.operate, desc: 'page.operate.desc' },
-} as const satisfies Record<string, { testId: string; tab: { label: string }; desc: CopyKey }>;
+} as const satisfies Record<string, { testId: string; tab: { label: string }; title?: CopyKey; desc: CopyKey }>;
 
 /**
  * A Marketplace page: its frame, its page title, the fixture strip on the fixture node, and the
@@ -72,7 +72,7 @@ export function MarketplacePage({ page, state, clock, children }: { page: keyof 
   return (
     <div className="mkt-frame" data-testid={p.testId} data-state={state}>
       <FixtureBanner />
-      <PageHeader title={p.tab.label} description={copy(p.desc)} />
+      <PageHeader title={'title' in p ? copy(p.title) : p.tab.label} description={copy(p.desc)} />
       <EpochClock note={clock} />
       <RestartNotice />
       {children}
@@ -195,7 +195,7 @@ export function ErrorCard({ err, onRetry, retryKey = 'ctl.retry', children }: {
         {onRetry && d.retryable && <button type="button" className="ds-btn" data-copy={retryKey} onClick={onRetry}>{copy(retryKey)}</button>}
         {children}
         {(d.code || d.detail) && (
-          <button type="button" className="ds-btn ds-ghost ds-sm" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
+          <button type="button" className="mkt-txlink mkt-sm" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
             <span data-copy="err.code">{copy('err.code')}</span>{' '}<span className="mkt-mono" data-copy="_data">{d.code ?? '—'}</span>
           </button>
         )}
@@ -279,7 +279,7 @@ export function useMarketplaceNav(): <T extends keyof typeof MARKETPLACE_TABS>(t
   const open = useSubpages((s) => s.open);
   return (tab, sub) => {
     if (sub !== undefined && (tab === 'browse' || tab === 'plans' || tab === 'operate')) open(tab as SubpageParent, sub as never);
-    const t = MARKETPLACE_TABS[tab];
-    chooseTab({ id: t.id, label: t.label, closable: true });
+    useMarketplacePage.getState().setPage(tab);
+    chooseTab({ ...MARKETPLACE_TAB, closable: true });
   };
 }

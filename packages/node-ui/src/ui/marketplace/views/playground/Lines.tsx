@@ -48,7 +48,7 @@ export function ErrorBubble({ error }: { error: SendError }): React.ReactElement
     <div className="mkt-bubble assistant error" role="alert" data-testid="mkt-error-bubble" data-code={error.code} data-outcome={error.outcome}>
       {error.outcome === 'busy' && (
         <span data-copy={error.copyKey}>
-          {copy(error.copyKey)}{error.retryAfter != null && <span data-copy="err.retry.after"> · {copy('err.retry.after', { n: error.retryAfter })}</span>}
+          {copy(error.copyKey)}{error.retryAfter != null && <span data-copy="err.retry.after">. {copy('err.retry.after', { n: error.retryAfter })}</span>}
         </span>
       )}
       {error.outcome === 'uncharged' && <span data-copy="play.error.bubble">{copy('play.error.bubble', { reason: copy(error.copyKey) })}</span>}

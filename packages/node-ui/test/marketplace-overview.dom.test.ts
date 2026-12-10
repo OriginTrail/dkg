@@ -28,7 +28,7 @@ describe('marketplace Overview', () => {
     expect(text(c, 'mkt-epoch-clock')).toContain('Base Sepolia');
     const buying = text(c, 'mkt-ov-buying');
     expect(buying).toContain('5 TRAC paid into the network\'s pool');
-    expect(buying).toContain('1.37 TRAC landed · 0.155 held · 3.475 left across 3 budgets');
+    expect(buying).toContain('1.37 TRAC used · 0.155 held · 3.475 left across 3 budgets');
     expect(text(c, 'mkt-ov-next')).toContain('Funded: 5 TRAC from the buyer wallet');
     expect(text(c, 'mkt-ov-renews')).toContain('Each epoch until 670: 25 TRAC still to pay');
     const selling = text(c, 'mkt-ov-selling');

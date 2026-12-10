@@ -61,7 +61,7 @@ describe('marketplace Operate: what selling needs', () => {
       ? Promise.resolve(new Response(JSON.stringify({ error: 'Not found' }), { status: 404 }))
       : node(input, init)));
     const c = await render(operate());
-    await waitForText(c, 'This node does not report what selling needs, its services, earnings, landing or wallets yet: that needs a newer node.');
+    await waitForText(c, 'This node does not report what selling needs, its services, earnings, settlement or wallets yet: that needs a newer node.');
     expect(byTestId(c, 'mkt-operate')?.getAttribute('data-state')).toBe('older-node');
     expect(c.textContent).not.toContain('isn\'t available on this node');
   });

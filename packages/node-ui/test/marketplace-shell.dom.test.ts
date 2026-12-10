@@ -3,16 +3,16 @@
 // address routing, mounted under the app's catch-all route, on the fixture
 // node. Each sidebar row opens its own view, loaded from the node, and the
 // address follows; a deep link to an enabled section lands on its view.
-import React from 'react';
+import React, { act } from 'react';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { PanelLeft } from '../src/ui/components/Shell/PanelLeft.js';
 import { PanelCenter } from '../src/ui/components/Shell/PanelCenter.js';
 import { useShellRouting } from '../src/ui/hooks/useShellRouting.js';
 import { useTabsStore } from '../src/ui/stores/tabs.js';
 import { useLayoutStore } from '../src/ui/stores/layout.js';
 import { useProjectsStore } from '../src/ui/stores/projects.js';
-import { MARKETPLACE_FLAG_KEY, activateMarketplaceFromUrl } from '../src/ui/marketplace/tabs.js';
+import { MARKETPLACE_FLAG_KEY, activateMarketplaceFromUrl, useMarketplacePage } from '../src/ui/marketplace/tabs.js';
 import { fixtureFetch } from '../src/ui/marketplace/api/fixture-node.js';
 import { byTestId, click, render, unmountAll } from './helpers/marketplace-render.js';
 import { json, waitUntil } from './helpers/marketplace-nodes.js';
@@ -23,12 +23,13 @@ vi.mock('../src/ui/views/DashboardView.js', () => ({
   DashboardView: () => React.createElement('div', { 'data-testid': 'dashboard' }, 'Dashboard'),
 }));
 
+// Every page opens in the one "NS Marketplace" centre tab; the address names the page.
 const VIEWS = [
-  { row: 'Overview', path: '/marketplace', tab: 'marketplace', label: 'NS Marketplace', view: 'mkt-overview', loaded: 'ok' },
-  { row: 'Browse', path: '/marketplace/browse', tab: 'marketplace-browse', label: 'Browse', view: 'mkt-marketplace', loaded: 'ok' },
-  { row: 'Plans', path: '/marketplace/plans', tab: 'marketplace-plans', label: 'Plans', view: 'mkt-plans', loaded: 'active' },
-  { row: 'Access', path: '/marketplace/access', tab: 'marketplace-access', label: 'Access', view: 'mkt-access', loaded: 'ok' },
-  { row: 'Operate', path: '/marketplace/operate', tab: 'marketplace-operate', label: 'Operate', view: 'mkt-operate', loaded: 'active' },
+  { row: 'Overview', path: '/marketplace', page: 'overview', view: 'mkt-overview', loaded: 'ok' },
+  { row: 'Browse', path: '/marketplace/browse', page: 'browse', view: 'mkt-marketplace', loaded: 'ok' },
+  { row: 'Plans', path: '/marketplace/plans', page: 'plans', view: 'mkt-plans', loaded: 'active' },
+  { row: 'Access', path: '/marketplace/access', page: 'access', view: 'mkt-access', loaded: 'ok' },
+  { row: 'Operate', path: '/marketplace/operate', page: 'operate', view: 'mkt-operate', loaded: 'active' },
 ] as const;
 
 /** The fixture node: its marketplace, and the little the sidebar reads besides (status, an empty graph list, the agent). */
@@ -55,9 +56,11 @@ function shellNode(): void {
 }
 
 /** What AppShell mounts for the address, with the path it ends up on kept in `at`. */
-function shellAt(path: string, at: { current: string }): React.ReactElement {
+function shellAt(path: string, at: { current: string; back?: () => void }): React.ReactElement {
   function Shell() {
     at.current = useLocation().pathname;
+    const navigate = useNavigate();
+    at.back = () => navigate(-1);
     useShellRouting();
     return React.createElement(React.Fragment, null, React.createElement(PanelLeft), React.createElement(PanelCenter));
   }
@@ -80,8 +83,11 @@ async function showsOnly(shell: HTMLElement, v: (typeof VIEWS)[number]): Promise
 
 function expectAt(shell: HTMLElement, at: { current: string }, v: (typeof VIEWS)[number]): void {
   expect(at.current).toBe(v.path);
-  expect(useTabsStore.getState().activeTabId).toBe(v.tab);
-  expect(shell.querySelector('.v10-center-tab.active')?.textContent).toBe(v.label);
+  expect(useTabsStore.getState().activeTabId).toBe('marketplace');
+  expect(useMarketplacePage.getState().page).toBe(v.page);
+  // One marketplace tab, whichever page it shows.
+  expect(useTabsStore.getState().tabs.map((t) => t.id)).toEqual(['dashboard', 'marketplace']);
+  expect(shell.querySelector('.v10-center-tab.active')?.textContent).toBe('NS Marketplace');
   for (const other of VIEWS) expect(row(shell, other.row).getAttribute('aria-current')).toBe(other === v ? 'page' : null);
 }
 
@@ -101,6 +107,7 @@ describe('marketplace in the shell', () => {
 
   beforeEach(() => {
     useTabsStore.setState({ tabs: [{ id: 'dashboard', label: 'Dashboard', closable: false }], activeTabId: 'dashboard' });
+    useMarketplacePage.setState({ page: 'overview' });
     useProjectsStore.setState({ activeProjectId: null });
     useLayoutStore.setState({ leftSectionMarketplaceOpen: true, leftSectionMyProjectsOpen: true, leftSectionContextOracleOpen: false, leftSectionIntegrationsOpen: false });
     shellNode();
@@ -111,7 +118,7 @@ describe('marketplace in the shell', () => {
     window.history.replaceState({}, '', '/');
   });
 
-  it('opens Overview, Browse, Plans, Access and Operate from their sidebar rows, each its own view, and the address follows', async () => {
+  it('opens Overview, Browse, Plans, Access and Operate from their sidebar rows, each its own view in the one tab, and the address follows', async () => {
     localStorage.setItem(MARKETPLACE_FLAG_KEY, '1');
     const at = { current: '' };
     const shell = await render(shellAt('/', at));
@@ -131,6 +138,31 @@ describe('marketplace in the shell', () => {
     const shell = await render(shellAt(v.path, at));
     await showsOnly(shell, v);
     expectAt(shell, at, v);
+  });
+
+  it('takes Back to the page before, in the same tab', async () => {
+    localStorage.setItem(MARKETPLACE_FLAG_KEY, '1');
+    const at: { current: string; back?: () => void } = { current: '' };
+    const shell = await render(shellAt('/', at));
+    const [, , plans, access] = VIEWS;
+    await click(row(shell, plans.row));
+    await showsOnly(shell, plans);
+    await click(row(shell, access.row));
+    await showsOnly(shell, access);
+    await act(async () => { at.back?.(); });
+    await showsOnly(shell, plans);
+    expectAt(shell, at, plans);
+  });
+
+  it('opens the page of a tab saved before the pages shared one', async () => {
+    localStorage.setItem(MARKETPLACE_FLAG_KEY, '1');
+    useTabsStore.setState({ tabs: [{ id: 'dashboard', label: 'Dashboard', closable: false }, { id: 'marketplace-operate', label: 'Operate', closable: true }], activeTabId: 'marketplace-operate' });
+    const at = { current: '' };
+    const shell = await render(shellAt('/marketplace/operate', at));
+    const operate = VIEWS[4];
+    await showsOnly(shell, operate);
+    expect(at.current).toBe(operate.path);
+    expect(row(shell, operate.row).getAttribute('aria-current')).toBe('page');
   });
 
   it('lands a first visit through a link that enables the section on the view it names', async () => {

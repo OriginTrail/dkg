@@ -105,7 +105,7 @@ export function AddService({ status, onClose, onAdded }: { status: MarketplaceSt
             <li key={k} className={`mkt-step ${state}`} aria-current={state === 'now' ? 'step' : undefined}>
               <span className="mkt-step-n" aria-hidden="true">{state === 'done' ? <Check size={12} /> : i + 1}</span>
               {state === 'done'
-                ? <button type="button" className="ds-btn ds-ghost ds-sm" data-copy={k} onClick={() => setStep(i)}>{copy(k)}</button>
+                ? <button type="button" className="mkt-txlink mkt-sm" data-copy={k} onClick={() => setStep(i)}>{copy(k)}</button>
                 : <span data-copy={k}>{copy(k)}</span>}
             </li>
           );

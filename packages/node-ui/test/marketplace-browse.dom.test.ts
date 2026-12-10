@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 // Browse after testnet: services first, with search, three filters and a sort;
 // models and knowledge (a saved query and a program, paid per call) in their
-// own sections; the sellers with stake, fee and what they landed; a service's
+// own sections; the sellers with stake, fee and what they settled; a service's
 // page with where each seller's price stands, and what a knowledge service
 // runs; a seller's page; and the Playground, opened on a chosen seller.
 import React from 'react';
@@ -50,11 +50,11 @@ describe('marketplace Browse: services, sellers, service and seller pages', () =
     expect(c.textContent).not.toContain(MISSING_COPY);
   });
 
-  it('lists the sellers with their own names and numbers, stake, operator fee and what they landed last epoch', async () => {
+  it('lists the sellers with their own names and numbers, stake, operator fee and what they settled last epoch', async () => {
     useFixtureNode('active');
     const c = await render(browse());
     await waitForText(c, 'hermes-core #31');
-    expect(text(c, 'mkt-sellers')).toContain('Landed in 663');
+    expect(text(c, 'mkt-sellers')).toContain('Settled in 663');
     const own = text(c, 'mkt-seller-12');
     expect(own).toContain('fixture-core-1 #12');
     expect(own).toContain('this node');

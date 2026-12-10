@@ -11,10 +11,12 @@ import { PlansView } from '../src/ui/marketplace/views/PlansView.js';
 import { AccessView } from '../src/ui/marketplace/views/AccessView.js';
 import { OperateView } from '../src/ui/marketplace/views/OperateView.js';
 import { MARKETPLACE_TABS } from '../src/ui/marketplace/tabs.js';
+import { copy } from '../src/ui/marketplace/copy.generated.js';
 import { flush, render, unmountAll, useFixtureNode } from './helpers/marketplace-render.js';
 
 const PAGES = [
-  { view: OverviewView, testId: 'mkt-overview', title: MARKETPLACE_TABS.overview.label },
+  // Overview's title is the section's full name; the tab and sidebar keep the short one.
+  { view: OverviewView, testId: 'mkt-overview', title: copy('page.overview.title') },
   { view: MarketplaceView, testId: 'mkt-marketplace', title: MARKETPLACE_TABS.browse.label },
   { view: PlansView, testId: 'mkt-plans', title: MARKETPLACE_TABS.plans.label },
   { view: AccessView, testId: 'mkt-access', title: MARKETPLACE_TABS.access.label },

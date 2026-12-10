@@ -63,7 +63,7 @@ export function WalletsPanel(): React.ReactElement {
         return (
           <ItemRow key={x.address} tone={v.tone} testId={`mkt-wallet-${x.address}`} state={v.tone}
             title={<span className="mkt-mono" title={x.address}>{fmtHex(x.address)}</span>}
-            status={x.roles.map((role) => <Badge key={role} tone="neutral" size="sm" data-copy={ROLE_KEY[role]}>{copy(ROLE_KEY[role])}</Badge>)}
+            status={x.roles.map((role) => <Badge key={role} tone="neutral" data-copy={ROLE_KEY[role]}>{copy(ROLE_KEY[role])}</Badge>)}
             reason={<span data-copy={v.key}>{copy(v.key, v.vars)}</span>}
             actions={(
               <>
