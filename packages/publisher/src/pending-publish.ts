@@ -1,5 +1,5 @@
 import type { PendingConfirmationScan } from './pending-confirmation-scan.js';
-import { validPublishConfirmationBound } from './publish-confirmation-bound.js';
+import type { VerifiedPublishConfirmationBound } from './publish-confirmation-bound.js';
 import { ethers } from 'ethers';
 import { GRAPH_KA_CONTENT_SCOPE_VERSION } from '@origintrail-official/dkg-core';
 import type { JournalEntry } from './publish-journal.js';
@@ -20,7 +20,7 @@ export interface PendingPublish {
   createdAt: number;
   /** @deprecated Compatibility diagnostic only; confirmation bounds own recovery. */
   restoredFromJournal: boolean;
-  confirmationBlockLowerBound?: number;
+  confirmationBound?: VerifiedPublishConfirmationBound;
   awaitingConfirmationRecovery?: boolean;
   graphScoped?: {
     assertionVersion: string;
@@ -48,8 +48,8 @@ export function pendingPublishJournalEntry(p: PendingPublish): JournalEntry {
         }
       : {}),
     createdAt: p.createdAt,
-    confirmationBlockLowerBound: p.confirmationBlockLowerBound,
-    ...(validPublishConfirmationBound(p.confirmationBlockLowerBound) ? { confirmationBoundEvidence: 'canonical-transaction-v1' as const } : {}),
+    ...(p.confirmationBound ? { confirmationBlockLowerBound: p.confirmationBound.blockNumber,
+      confirmationBoundEvidence: p.confirmationBound.kind } : {}),
     ...(p.awaitingConfirmationRecovery ? { awaitingConfirmationRecovery: true } : {}),
   };
 }
@@ -101,7 +101,7 @@ export class PendingPublishRegistry {
     // entries admitted before this snapshot; later admissions cannot starve them.
     const admitted = [...this.entries.values()].map(({ pending, admittedRevision }) => ({
       revision: admittedRevision,
-      bound: validPublishConfirmationBound(pending.confirmationBlockLowerBound) ? pending.confirmationBlockLowerBound : 1,
+      bound: pending.confirmationBound?.blockNumber ?? 1,
     }));
     const fromBlockAfter = (revision: number): number | undefined => {
       let bound: number | undefined;

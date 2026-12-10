@@ -1,5 +1,5 @@
 import { pendingPublishJournalEntry, PendingPublishRegistry } from './pending-publish.js';
-import { resolvePublishConfirmationBound, validPublishConfirmationBound } from './publish-confirmation-bound.js';
+import { resolvePublishConfirmationBound, decodePublishConfirmationBound } from './publish-confirmation-bound.js';
 import { hasValidGraphScopedContent, isGraphPublishAccessPolicy, resolveGraphPublishAccess } from './graph-publish-envelope.js';
 import type { TripleStore, Quad } from '@origintrail-official/dkg-storage';
 import { deleteByPatternWithoutCount, GraphManager, tryReplaceGraphAtomically } from '@origintrail-official/dkg-storage';
@@ -413,7 +413,7 @@ export class PublishHandler {
         }
       }
 
-      const confirmationBlockLowerBound = await resolvePublishConfirmationBound(
+      const confirmationBound = await resolvePublishConfirmationBound(
         this.chainAdapter, request, computedMerkleRoot, startKAId, endKAId,
       );
       this.log.info(ctx, `Merkle verification passed, storing ${quads.length} triples as tentative`);
@@ -478,7 +478,7 @@ export class PublishHandler {
         rootEntities: manifest.map(m => m.rootEntity),
         createdAt: Date.now(),
         restoredFromJournal: false,
-        confirmationBlockLowerBound,
+        confirmationBound,
       });
       this.persistJournal();
 
@@ -579,7 +579,7 @@ export class PublishHandler {
       { status: 'tentative' },
     );
     const metaGraph = this.graphManager.metaGraphUri(request.contextGraphId);
-    const confirmationBlockLowerBound = await resolvePublishConfirmationBound(
+    const confirmationBound = await resolvePublishConfirmationBound(
       this.chainAdapter, request, computedMerkleRoot, protoToBigInt(request.startKAId), protoToBigInt(request.endKAId),
     );
     const applyOutcome = await withMaterializationLock(
@@ -654,7 +654,7 @@ export class PublishHandler {
           rootEntities: [],
           createdAt: Date.now(),
           restoredFromJournal: false,
-          confirmationBlockLowerBound,
+          confirmationBound,
           graphScoped: {
             assertionVersion: graphPublish.scope.assertionVersion,
             vmGraph,
@@ -841,8 +841,7 @@ export class PublishHandler {
         createdAt: entry.createdAt,
         restoredFromJournal: true,
         awaitingConfirmationRecovery: entry.awaitingConfirmationRecovery === true,
-        ...(entry.confirmationBoundEvidence === 'canonical-transaction-v1' && validPublishConfirmationBound(entry.confirmationBlockLowerBound)
-          ? { confirmationBlockLowerBound: entry.confirmationBlockLowerBound } : {}),
+        confirmationBound: decodePublishConfirmationBound(entry),
         ...(entry.contentScopeVersion === GRAPH_KA_CONTENT_SCOPE_VERSION
           && entry.assertionVersion
           ? (() => {

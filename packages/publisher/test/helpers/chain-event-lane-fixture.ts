@@ -58,7 +58,8 @@ export function makeHandler(): PublishHandler {
 export function markPending(handler: PublishHandler, restoredFromJournal: boolean, confirmationBlockLowerBound?: number): void {
   (handler as unknown as { pendingPublishes: Map<string, unknown> }).pendingPublishes.set(
     restoredFromJournal ? 'restored' : 'live',
-    { expectedMerkleRoot: new Uint8Array(32), restoredFromJournal, confirmationBlockLowerBound },
+    { expectedMerkleRoot: new Uint8Array(32), restoredFromJournal, confirmationBound: confirmationBlockLowerBound === undefined ? undefined
+      : { kind: 'canonical-transaction-v1', blockNumber: confirmationBlockLowerBound } },
   );
 }
 

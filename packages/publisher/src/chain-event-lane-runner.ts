@@ -43,21 +43,23 @@ interface ChainEventPollerLaneState {
  * not. Pending confirmations own their lower bound and revision independently
  * of unrelated saved cursors or the time at which the lane first activates.
  */
-export type ChainEventPollerLaneCursorStrategy = {
-  /** Completion is owned by this immutable strategy snapshot. */
-  onCaughtUp?(): void;
-} & (
+export type ChainEventPollerLaneCursorStrategy = (
   | (PendingConfirmationScan & {
     kind: 'pending-confirmations';
+    /** Recovery completion is owned by this immutable strategy snapshot. */
+    onCaughtUp(): void;
     legacyAggregateCursor: false;
   })
   | {
     kind: 'full-history';
+    /** Optional observer; does not select recovery transport or expiry policy. */
+    onCaughtUp?(): void;
     legacyAggregateCursor: boolean;
     onBackfillFromGenesis?(ctx: OperationContext): void;
   }
   | {
     kind: 'live-tail';
+    onCaughtUp?(): void;
     legacyAggregateCursor: boolean;
     liveSeedLookbackBlocks?: number;
   });
@@ -220,7 +222,7 @@ export class ChainEventLaneRunner {
     signal?.throwIfAborted();
     // A conservative index horizon is not the live head. Expiry protection
     // must survive until the scan covers the chain, including a no-work page.
-    if (result.lease !== undefined) {
+    if (strategy.kind === 'pending-confirmations' && result.lease !== undefined) {
       const liveHead = await this.readLiveHead(signal);
       if (liveHead === undefined || result.blockNumber < liveHead) return;
     }
@@ -257,7 +259,7 @@ export class ChainEventLaneRunner {
         ) {
           // Pending recovery must reach a live boundary. A permanently lagging
           // index is an optimization, never a reason to retain data forever.
-          if (lane.cursorStrategy.onCaughtUp) {
+          if (lane.cursorStrategy.kind === 'pending-confirmations') {
             const liveHead = await readLiveHead();
             if (liveHead !== undefined && liveHead > lease.throughBlockNumber) return { head: liveHead };
           }

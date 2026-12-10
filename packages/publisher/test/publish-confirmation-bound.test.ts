@@ -3,8 +3,10 @@ import { MockChainAdapter, type ChainAdapter, type OnChainPublishResult } from '
 import { GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer, TypedEventBus, createGraphKnowledgeAssetScope,
   decodePublishAck, encodePublishRequest, knowledgeAssetLayerGraphUri, type PublishRequestMsg } from '@origintrail-official/dkg-core';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
-import { resolvePublishConfirmationBound } from '../src/publish-confirmation-bound.js';
+import { resolvePublishConfirmationBound, decodePublishConfirmationBound } from '../src/publish-confirmation-bound.js';
 import { PublishHandler } from '../src/publish-handler.js';
+import { ChainEventLaneRunner } from '../src/chain-event-lane-runner.js';
+import { Logger } from '@origintrail-official/dkg-core';
 import { ChainEventPoller } from '../src/chain-event-poller.js';
 import { computeFlatKCRootV10 } from '../src/merkle.js';
 import type { JournalEntry } from '../src/publish-journal.js';
@@ -26,7 +28,7 @@ afterEach(() => vi.useRealTimers());
 describe('pending publish receipt bounds', () => {
   it('uses one matching receipt and never the peer-supplied height', async () => {
     const adapter = chain();
-    expect(await resolvePublishConfirmationBound(adapter, request, root, 1n, 1n)).toBe(42);
+    expect(await resolvePublishConfirmationBound(adapter, request, root, 1n, 1n)).toEqual({ kind: 'canonical-transaction-v1', blockNumber: 42 });
     expect(adapter.resolvePublishTransaction).toHaveBeenCalledWith(txHash, { signal: expect.any(AbortSignal) });
     expect(adapter.resolvePublishByTxHash).not.toHaveBeenCalled();
   });
@@ -192,7 +194,7 @@ describe('publish confirmation range and journal', () => {
     adapter.resolvePublishTransaction = async () => ({ status: 'pending-awaiting-confirmation' });
     const bound = await resolvePublishConfirmationBound(adapter, request, root, 1n, 1n);
     expect(bound).toBeUndefined();
-    const entry = journalEntry({ confirmationBlockLowerBound: bound });
+    const entry = journalEntry({ confirmationBlockLowerBound: bound?.blockNumber });
     const store = new OxigraphStore();
     const handler = new PublishHandler(store, new TypedEventBus(), { journal: { load: async () => [entry] } as never });
     const canonicalChain = makeChain({ head: 110, events: [{ type: 'KCCreated', blockNumber: 99,
@@ -502,5 +504,32 @@ describe('publish confirmation range and journal', () => {
       await poll(new ChainEventPoller({ chain: adapter, publishHandler: handler }));
       expect(filters[0]).toMatchObject({ fromBlock: 1, toBlock: 9000 });
     } finally { clearPending(handler); }
+  });
+});
+
+describe('confirmation evidence and strategy ownership', () => {
+  it('decodes only marked valid bounds at the persistence boundary', () => {
+    expect(decodePublishConfirmationBound({ confirmationBoundEvidence: 'canonical-transaction-v1', confirmationBlockLowerBound: 42 }))
+      .toEqual({ kind: 'canonical-transaction-v1', blockNumber: 42 });
+    for (const confirmationBoundEvidence of [undefined, 'receipt-only', 'canonical-transaction-v2']) {
+      expect(decodePublishConfirmationBound({ confirmationBoundEvidence, confirmationBlockLowerBound: 42 })).toBeUndefined();
+    }
+    for (const confirmationBlockLowerBound of [undefined, '42', 0, -1, 1.5, Infinity, NaN, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(decodePublishConfirmationBound({ confirmationBoundEvidence: 'canonical-transaction-v1', confirmationBlockLowerBound })).toBeUndefined();
+    }
+  });
+  it.each([false, true])('full-history observer=%s preserves the leased scan boundary', async observe => {
+    const caughtUp = vi.fn();
+    const { adapter, filters } = makeChain({ head: 200,
+      eventScanLease: { throughBlockNumber: 150, holds: async () => true } });
+    const runner = new ChainEventLaneRunner({ chain: adapter, maxRange: 9000, clock: () => 0,
+      log: new Logger({ level: 'silent' }), lanes: [{ name: 'allocatorReconcile', enabled: () => true,
+        eventTypes: () => ['KnowledgeAssetCreated'], cadenceMs: 0, dispatch: async () => {},
+        cursorStrategy: () => ({ kind: 'full-history', legacyAggregateCursor: false,
+          ...(observe ? { onCaughtUp: caughtUp } : {}) }) }] });
+    await runner.poll();
+    expect(filters).toHaveLength(1);
+    expect(filters[0]).toMatchObject({ fromBlock: 1, toBlock: 150 });
+    expect(caughtUp).toHaveBeenCalledTimes(observe ? 1 : 0);
   });
 });
