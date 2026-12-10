@@ -19,7 +19,8 @@ A node with `marketplace.enabled` buys marketplace services for its agents from 
 
 - **When.** A service is topped up when what is left of its budget would last less than about a thirtieth of the epoch at its current rate, or would not fit its largest call. That is about a day on mainnet and about 48 minutes on testnet, and never less than 15 minutes. The rate is the higher of the epoch's so far and the last stretch's, so a sudden burst is seen at once.
 - **How much.** Enough for the rest of the epoch at that rate, plus that margin. It is never less than a tenth of the service's own amount, unless the rest of the epoch would not use that much at its rate. Services that are close to running out join the same transaction.
-- **Up to a limit.** The plan's `topUpLimit` is the most the top-ups add to each service in one epoch, as a multiple of its own amount (what the budget held before the first top-up).
+- **Paid from a Conviction Account.** Sellers take a subscription's calls only until the grant it was paid under ends. So for such a subscription, the rest of the epoch ends when its grant does: no top-up pays for time after that, and none is sent in the grant's last 15 minutes.
+- **Up to a limit.** The plan's `topUpLimit` is the most the top-ups add to each service in one epoch, as a multiple of its own amount (what the budget held before the first top-up). It has at most four decimals, such as `0.5` or `1.25`.
   - The default is `1`: a service can get its amount once more.
   - `0` turns automatic top-ups off. The most is `10`.
   - The limit applies at once, also to the epoch under way, while the plan renews. A plan that stops renewing stops the top-ups too.
@@ -63,5 +64,5 @@ A plan saved without `topUpLimit` gets the default, `1`. Every save of the plan 
 
 - `own` and `toppedUp`: what the budget held of its own, and what top-ups added;
 - `limit`: the most top-ups may add;
-- `runsOutAt` and `topUpAt`: when it is expected to run out and to be topped up at its current rate, `null` when it lasts the epoch or no top-up would come, as while a refusal or an unknown outcome stops them;
+- `runsOutAt` and `topUpAt`: when it is expected to run out and to be topped up at its current rate, `null` when it lasts until its calls stop (the epoch's end, or its grant's) or no top-up would come, as while a refusal or an unknown outcome stops them;
 - `refusal`: the last top-up's refusal, if it had one.
