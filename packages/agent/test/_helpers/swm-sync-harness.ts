@@ -12,6 +12,7 @@ import type { SyncPageResult } from '../../src/sync/requester/page-fetch.js';
 import {
   runSharedMemorySync,
   type SharedMemorySyncSummary,
+  type SharedMemorySyncContext,
 } from '../../src/sync/requester/shared-memory-sync.js';
 import { createSharedMemorySnapshotMaterializer } from '../../src/sync/requester/swm-snapshot-materializer.js';
 import { MemoryWorkspaceSnapshotStore } from './memory-workspace-snapshot-store.js';
@@ -34,6 +35,7 @@ interface SwmSyncHarnessBaseOptions {
   readonly store: TripleStore;
   readonly cachedSnapshots?: ReadonlyMap<string, readonly Quad[]>;
   readonly remotePeerId?: string;
+  readonly manifestRun?: SharedMemorySyncContext['manifestRun'];
   readonly fetchPage?: (
     input: SwmSyncHarnessFetchInput,
     fallback: SyncPageResult,
@@ -98,6 +100,7 @@ export function makeSwmSyncHarness(options: SwmSyncHarnessOptions) {
     }
     return runSharedMemorySync({
       mode: { kind: 'ordinary' },
+      manifestRun: options.manifestRun,
       ctx: options.ctx,
       remotePeerId: options.remotePeerId ?? 'peer-source',
       contextGraphIds: [options.contextGraphId],
