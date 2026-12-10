@@ -1,6 +1,6 @@
 import { STORE_BUSY_SCANS_BEFORE_ERROR } from './chain-event-lane-scan-failures.js';
 import { CollectionUpdateDispatchQueue } from './collection-update-dispatch-queue.js';
-import { prepareCollectionUpdateEvent, type NormalizedCollectionUpdateEvent } from './chain-event-boundary.js';
+import { prepareCollectionUpdateEvent, type OwnedCollectionUpdatePayload } from './chain-event-boundary.js';
 import {
   withRpcRequestContext,
   type KnowledgeAssetUpdateIdentity,
@@ -384,22 +384,25 @@ export class ChainEventPoller {
         cursorStrategy: () => ({ kind: 'live-tail', legacyAggregateCursor: true }),
         // VM refresh is background recovery; avoid a head/log read every 12 seconds.
         cadenceMs: Math.max(this.intervalMs, 60_000),
-        prepare: (incoming) => {
-          const prepared = prepareCollectionUpdateEvent(incoming);
-          return { ...prepared, dispatch: async (ctx) => {
-            return this.collectionUpdateQueue.record(prepared.replayKey, prepared.event, ctx) ? undefined : false;
-          } };
+        replay: {
+          // Includes the index's 50-block reorg repair overlap.
+          lookbackBlocks: 64,
+          retention: {
+            fromBlock: () => this.collectionUpdateQueue.replayFromBlock(),
+            beginScan: (from, to) => this.collectionUpdateQueue.beginReplayScan(from, to),
+          },
+          prepare: incoming => {
+            const prepared = prepareCollectionUpdateEvent(incoming);
+            return { ...prepared, dispatch: async ctx =>
+              this.collectionUpdateQueue.record(prepared.payload, ctx) ? undefined : false };
+          },
         },
         persistCeiling: () => {
           const ceilings = [this.collectionUpdateQueue.persistCeiling(), this.collectionUpdatesPersistCeiling?.()]
             .filter((ceiling): ceiling is number => ceiling !== undefined && Number.isSafeInteger(ceiling));
           return ceilings.length === 0 ? undefined : Math.min(...ceilings);
         },
-        // The chain index holds back 50 blocks for reorg repair. Revisiting
-        // 64 blocks also catches replacements already passed in the live cursor.
-        replayLookbackBlocks: 64,
-        replayFromBlock: () => this.collectionUpdateQueue.replayFromBlock(),
-        beginReplayScan: (from, to) => this.collectionUpdateQueue.beginReplayScan(from, to),
+
       },
       {
         name: 'allowListUpdates',
@@ -527,18 +530,12 @@ export class ChainEventPoller {
   }
 
   private async handleCollectionUpdated(
-    event: NormalizedCollectionUpdateEvent,
+    event: OwnedCollectionUpdatePayload,
     ctx: OperationContext,
     signal?: AbortSignal,
   ): Promise<void> {
     if (!this.onCollectionUpdated) return;
-    const { data } = event;
-    const merkleRoot = typeof data['merkleRoot'] === 'string'
-      ? ethers.getBytes(data['merkleRoot'] as string)
-      : data['merkleRoot'] as Uint8Array;
-    const batchId = BigInt(data['batchId'] as string ?? '0');
-
-    const eventIdentity = event.updateIdentity;
+    const { batchId, eventIdentity } = event;
 
     this.log.info(ctx,
       `Chain event: KnowledgeAssetUpdated block=${event.blockNumber} batchId=${batchId}`,
@@ -547,7 +544,7 @@ export class ChainEventPoller {
     // The queue retains this nudge and holds the durable cursor on failure.
     // No store/admission wait here can expire a scan's horizon lease.
     await this.onCollectionUpdated({
-      merkleRoot,
+      merkleRoot: new Uint8Array(event.merkleRoot),
       batchId,
       eventIdentity,
       blockNumber: eventIdentity.blockNumber ?? event.blockNumber,

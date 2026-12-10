@@ -47,6 +47,7 @@ function collectionUpdatesPoller(
   adapter: ChainAdapter,
   clock: () => number,
   onCollectionUpdated: OnCollectionUpdated,
+  lookbackBlocks = 64,
 ) {
   const saved: number[] = [];
   // Exercise scan replay directly. Production update callbacks now run after
@@ -60,7 +61,7 @@ function collectionUpdatesPoller(
     lanes: [{
       name: 'collectionUpdates', enabled: () => true, eventTypes: () => ['KnowledgeAssetUpdated'],
       cursorStrategy: () => ({ kind: 'live-tail', legacyAggregateCursor: true }),
-      cadenceMs: CADENCE_MS, replayLookbackBlocks: 64,
+      cadenceMs: CADENCE_MS, replay: { lookbackBlocks,
       prepare: incoming => {
         const prepared = prepareCollectionUpdateEvent(incoming);
         return { ...prepared, dispatch: async () => onCollectionUpdated({
@@ -68,7 +69,7 @@ function collectionUpdatesPoller(
           merkleRoot: ethers.getBytes(prepared.event.data.merkleRoot as string),
           eventIdentity: prepared.event.updateIdentity, blockNumber: prepared.event.blockNumber,
         }) };
-      },
+      } },
     }],
   });
   const poll = () => runner.poll();
@@ -76,14 +77,14 @@ function collectionUpdatesPoller(
 }
 
 describe('ChainEventLaneRunner replay across an expired scan lease', () => {
-  it('keeps the updates it dispatched when the index commits mid-scan and finishes the range next poll', async () => {
+  it.each([0, 64])('keeps delivered identities across lease expiry with overlap=%s', async lookbackBlocks => {
     const chain = indexedChain([update(50), update(51), update(52)]);
     const seen: number[] = [];
     let now = 0;
     const { poll, saved } = collectionUpdatesPoller(chain.adapter, () => now, async ({ blockNumber }) => {
       seen.push(blockNumber);
       if (seen.length === 2) chain.commit();
-    });
+    }, lookbackBlocks);
 
     await poll();
     expect(seen).toEqual([50, 51]);

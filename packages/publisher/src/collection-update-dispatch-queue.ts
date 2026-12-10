@@ -1,10 +1,10 @@
 import { isBackgroundStoreBusyFailure } from './chain-event-lane-scan-failures.js';
-import type { NormalizedCollectionUpdateEvent } from './chain-event-boundary.js';
+import type { OwnedCollectionUpdatePayload } from './chain-event-boundary.js';
 import type { OperationContext } from '@origintrail-official/dkg-core';
 
 /** In-memory nudges are covered by the durable cursor until their callback settles. */
 export class CollectionUpdateDispatchQueue {
-  private readonly pending = new Map<string, { event: NormalizedCollectionUpdateEvent; context: OperationContext }>();
+  private readonly pending = new Map<string, { event: OwnedCollectionUpdatePayload; context: OperationContext }>();
   private inFlightDrain: Promise<void> | undefined;
   private retryAt = 0;
   private failures = 0;
@@ -12,17 +12,12 @@ export class CollectionUpdateDispatchQueue {
   storeBusyDispatches(): number { return this.busyDeliveries; }
   constructor(private readonly capacity = 2_048, private readonly retryMs = 60_000) {}
 
-  record(key: string, event: NormalizedCollectionUpdateEvent, context: OperationContext): boolean {
-    if (!Number.isSafeInteger(event.blockNumber) || event.blockNumber < 0) {
-      throw new Error('Collection update requires a safe block number');
-    }
+  record(event: OwnedCollectionUpdatePayload, context: OperationContext): boolean {
     // Legacy unpositioned identities are unique only within their block.
-    const pendingKey = `${event.blockNumber}:${key}`;
+    const pendingKey = `${event.blockNumber}:${event.replayKey}`;
     if (this.pending.has(pendingKey)) return true;
     if (this.pending.size >= this.capacity) return false;
-    const data = { ...event.data };
-    if (data.merkleRoot instanceof Uint8Array) data.merkleRoot = new Uint8Array(data.merkleRoot);
-    this.pending.set(pendingKey, { event: { ...event, data }, context });
+    this.pending.set(pendingKey, { event, context });
     return true;
   }
 
@@ -61,7 +56,7 @@ export class CollectionUpdateDispatchQueue {
   async waitForIdle(): Promise<void> { await this.inFlightDrain; }
 
   /** Delivery is single-flight and independent of the poll interval. */
-  drain(now: number, deliver: (event: NormalizedCollectionUpdateEvent, context: OperationContext) => Promise<void>,
+  drain(now: number, deliver: (event: OwnedCollectionUpdatePayload, context: OperationContext) => Promise<void>,
     failed: (error: unknown, context: OperationContext, consecutive: number, storeBusy: boolean) => void,
     signal?: AbortSignal): Promise<void> {
     if (this.inFlightDrain) return this.inFlightDrain;
@@ -73,7 +68,7 @@ export class CollectionUpdateDispatchQueue {
   }
 
   /** Called only after scans and cursor writes have released their horizon leases. */
-  private async deliverPending(now: number, deliver: (event: NormalizedCollectionUpdateEvent, context: OperationContext) => Promise<void>,
+  private async deliverPending(now: number, deliver: (event: OwnedCollectionUpdatePayload, context: OperationContext) => Promise<void>,
     failed: (error: unknown, context: OperationContext, consecutive: number, storeBusy: boolean) => void, signal?: AbortSignal): Promise<void> {
     if (now < this.retryAt) return;
     for (const [key, entry] of this.pending) {

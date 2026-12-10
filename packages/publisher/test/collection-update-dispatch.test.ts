@@ -12,7 +12,7 @@ const update = (block: number): ChainEvent => ({ type: 'KnowledgeAssetUpdated', 
 const context = createOperationContext('sync');
 function record(queue: CollectionUpdateDispatchQueue, block: number) {
   const item = prepareCollectionUpdateEvent(update(block));
-  return queue.record(item.replayKey, item.event, context);
+  return queue.record(item.payload, context);
 }
 const poll = async (owner: ChainEventPoller) => {
   await (owner as unknown as { poll(): Promise<void> }).poll();
@@ -168,6 +168,34 @@ describe('collection update delivery outside scan leases', () => {
     expect(saved).toEqual([2_048, 2_100]);
   });
 
+  it('scans through a full failed orphan queue and delivers all canonical replacements', async () => {
+    const events = Array.from({ length: 2_048 }, (_, i) => update(i + 2));
+    const { adapter, filters } = makeChain({ head: 2_100, events });
+    const saved: number[] = []; const seen: string[] = [];
+    let now = 0;
+    const owner = new ChainEventPoller({ chain: adapter, publishHandler: makeHandler(), clock: () => now,
+      cursorPersistence: { loadLane: async () => 1, saveLane: async (_lane, block) => { saved.push(block); } },
+      onCollectionUpdated: async ({ txHash }) => {
+        seen.push(txHash!);
+        if (txHash === 'tx-2') throw new Error('orphan callback fails');
+      },
+    });
+    await poll(owner);
+    expect(seen).toEqual(['tx-2']); expect(saved).toEqual([1]);
+    events.splice(0, events.length, ...events.map(event => ({ ...event,
+      data: { ...event.data, txHash: `replacement-${event.blockNumber}`, blockHash: 'canonical-fork' },
+    })));
+    now = 60_000; await poll(owner);
+    // Admission is refused for the whole range, but a validated complete scan retires the old fork.
+    expect(filters[1]).toMatchObject({ fromBlock: 2, toBlock: 2_100 });
+    expect(seen).toEqual(['tx-2']); expect(saved).toEqual([1]);
+    now = 120_000; await poll(owner);
+    expect(seen).toEqual(['tx-2', ...events.map(event => event.data.txHash)]);
+    expect(saved).toEqual([1, 1]);
+    now = 180_000; await poll(owner);
+    expect(seen).toHaveLength(2_049); expect(saved.at(-1)).toBe(2_100);
+  });
+
   it('retries failed callbacks without rescanning their entire range and retains the external refresh ceiling', async () => {
     const { adapter, filters } = makeChain({ head: 100, events: [update(50)] });
     let now = 0; let attempts = 0;
@@ -257,24 +285,24 @@ describe('bounded retained update nudges', () => {
   it('refuses invalid cursor evidence instead of letting a pending nudge lose its ceiling', () => {
     const queue = new CollectionUpdateDispatchQueue();
     for (const block of [NaN, Infinity, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
-      const item = prepareCollectionUpdateEvent(update(50));
-      expect(() => queue.record(String(block), { ...item.event, blockNumber: block }, context)).toThrow('safe block');
+      expect(() => prepareCollectionUpdateEvent({ ...update(50), blockNumber: block })).toThrow('safe block');
     }
     expect(queue.persistCeiling()).toBeUndefined();
   });
 
   it('owns the delayed payload even if the adapter reuses its event object', async () => {
     const queue = new CollectionUpdateDispatchQueue();
-    const item = prepareCollectionUpdateEvent(update(50));
+    const incoming = update(50);
     const bytes = new Uint8Array(32).fill(7);
-    item.event.data.merkleRoot = bytes;
-    queue.record(item.replayKey, item.event, context);
-    item.event.data.batchId = 'wrong'; bytes.fill(9);
+    incoming.data.merkleRoot = bytes;
+    const item = prepareCollectionUpdateEvent(incoming);
+    queue.record(item.payload, context);
+    incoming.data.batchId = 'wrong'; bytes.fill(9);
     const deliver = vi.fn(async () => {});
     await queue.drain(0, deliver, vi.fn());
-    expect(deliver).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({
-      batchId: '50', merkleRoot: new Uint8Array(32).fill(7),
-    }) }), context);
+    expect(deliver).toHaveBeenCalledWith(expect.objectContaining({
+      batchId: 50n, merkleRoot: new Uint8Array(32).fill(7),
+    }), context);
   });
 
   it('retains an in-flight nudge if shutdown aborts its callback', async () => {

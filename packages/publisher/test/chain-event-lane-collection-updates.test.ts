@@ -129,7 +129,7 @@ describe('ChainEventPoller collection updates', () => {
       onCollectionUpdated: async (info) => { seen.push(info); } });
     await (poller as unknown as { poll(): Promise<void> }).poll();
     expect(seen[0]).toMatchObject({ blockNumber: 50, logIndex: 7, txHash: '0xab', blockHash: '0xcd' });
-    expect(seen[0].eventIdentity).toBe(eventIdentity);
+    expect(seen[0].eventIdentity).toStrictEqual(eventIdentity);
   });
 
   it('keeps legacy callback fields absent when the canonical adapter has no position evidence', async () => {
@@ -143,7 +143,7 @@ describe('ChainEventPoller collection updates', () => {
     await (poller as unknown as { poll(): Promise<void> }).poll();
     expect(seen).toHaveLength(1);
     expect(seen[0].blockNumber).toBe(50);
-    expect(seen[0].eventIdentity).toBe(eventIdentity);
+    expect(seen[0].eventIdentity).toStrictEqual(eventIdentity);
     for (const field of ['txHash', 'logIndex', 'blockHash']) expect(field in seen[0]).toBe(false);
   });
 
@@ -188,8 +188,8 @@ describe('ChainEventPoller collection updates', () => {
     const poll = () => (poller as unknown as { poll(): Promise<void> }).poll();
     await poll();
     expect(seen).toEqual(identities);
-    expect(seen[0]).toBe(identities[0]);
-    expect(seen[1]).toBe(identities[1]);
+    expect(seen[0]).toStrictEqual(identities[0]);
+    expect(seen[1]).toStrictEqual(identities[1]);
     now = 60_000;
     head = 201;
     await poll();
@@ -213,7 +213,7 @@ describe('ChainEventPoller collection updates', () => {
     const poll = () => (poller as unknown as { poll(): Promise<void> }).poll();
     await poll();
     expect(seen).toHaveLength(1);
-    expect(seen[0].eventIdentity).toBe(unpositioned);
+    expect(seen[0].eventIdentity).toStrictEqual(unpositioned);
     now = 60_000;
     head = 201;
     await poll();
@@ -223,8 +223,8 @@ describe('ChainEventPoller collection updates', () => {
     head = 202;
     await poll();
     expect(seen).toHaveLength(2);
-    expect(seen[0].eventIdentity).toBe(unpositioned);
-    expect(seen[1].eventIdentity).toBe(positioned);
+    expect(seen[0].eventIdentity).toStrictEqual(unpositioned);
+    expect(seen[1].eventIdentity).toStrictEqual(positioned);
     expect(seen.map((info) => info.blockNumber)).toEqual([160, 160]);
     now = 180_000;
     head = 203;
@@ -260,7 +260,7 @@ describe('ChainEventPoller collection updates', () => {
     head = 202;
     await poll();
     expect(seen).toEqual([oldIdentity, canonical]);
-    expect(seen[1]).toBe(canonical);
+    expect(seen[1]).toStrictEqual(canonical);
     now = 180_000;
     head = 203;
     await poll();

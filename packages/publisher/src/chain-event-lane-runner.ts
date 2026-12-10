@@ -75,22 +75,29 @@ interface ChainEventPollerLaneSchedule {
    * leaves the persisted cursor at the scanned block.
    */
   persistCeiling?(): number | undefined;
-  /** Revisit this many scanned blocks so replacement-fork logs are delivered. */
-  replayLookbackBlocks?: number;
-  replayFromBlock?(): number | undefined;
-  beginReplayScan?(fromBlock: number, toBlock: number): {
+}
+
+/** Retained replay cannot omit the floor or the canonical-range reconciliation. */
+interface RetainedReplayPolicy {
+  fromBlock(): number | undefined;
+  beginScan(fromBlock: number, toBlock: number): {
     observe(block: number, identity: string): void;
     complete(): void;
   };
 }
 
 export type ChainEventPollerLaneSpec = ChainEventPollerLaneSchedule & (
-  | { dispatch(event: ChainEvent, ctx: OperationContext, signal?: AbortSignal): Promise<void>; prepare?: never }
-  | { dispatch?: never; prepare(event: ChainEvent): {
-    readonly event: ChainEvent;
-    readonly replayKey: string;
-    dispatch(ctx: OperationContext, signal?: AbortSignal): Promise<void | false>;
-  } }
+  | { dispatch(event: ChainEvent, ctx: OperationContext, signal?: AbortSignal): Promise<void>;
+      replay?: { lookbackBlocks: number; identity(event: ChainEvent): string; retention?: never } }
+  | { dispatch?: never; replay: {
+      lookbackBlocks: number;
+      retention?: RetainedReplayPolicy;
+      prepare(event: ChainEvent): {
+        readonly event: ChainEvent;
+        readonly replayKey: string;
+        dispatch(ctx: OperationContext, signal?: AbortSignal): Promise<void | false>;
+      };
+    } }
 );
 
 interface ChainEventPollerLaneRuntime {
@@ -459,10 +466,10 @@ export class ChainEventLaneRunner {
     // cursor is past it (see eventScanBoundary).
     const reset = head != null && lease === undefined && this.resetCursorPastHead(lane, head, ctx);
 
-    const lookback = lane.spec.replayLookbackBlocks ?? 0;
+    const lookback = lane.spec.replay?.lookbackBlocks ?? 0;
     // A lagging lease cannot certify the range already passed in memory.
     // Wait for its horizon instead of persisting that old cursor under it.
-    const replayFloor = lane.spec.replayFromBlock?.();
+    const replayFloor = lane.spec.replay?.retention?.fromBlock();
     const usualFromBlock = justSeeded || (head !== undefined && head < state.lastBlock)
       ? state.lastBlock + 1
       : Math.max(1, state.lastBlock + 1 - lookback);
@@ -486,8 +493,8 @@ export class ChainEventLaneRunner {
     let advanced = false;
     let leaseExpired = false;
     let refused = false;
-    const reconciliation = lane.spec.beginReplayScan?.(fromBlock, upperBound);
-    const replay = lookback > 0 ? new ChainEventScanReplayJournal(
+    const reconciliation = lane.spec.replay?.retention?.beginScan(fromBlock, upperBound);
+    const replay = lane.spec.replay !== undefined ? new ChainEventScanReplayJournal(
       this.replayedEvents.get(lane.spec.name) ?? new Map<number, Set<string>>(), fromBlock,
     ) : undefined;
 
@@ -498,14 +505,14 @@ export class ChainEventLaneRunner {
         let event = incoming;
         let identity: string | undefined;
         let dispatch: () => Promise<void | false>;
-        if (spec.prepare !== undefined) {
-          const prepared = spec.prepare(incoming);
+        if (spec.dispatch === undefined) {
+          const prepared = spec.replay.prepare(incoming);
           event = prepared.event;
-          identity = lookback > 0 ? prepared.replayKey : undefined;
+          identity = prepared.replayKey;
           dispatch = () => prepared.dispatch(ctx, signal);
         } else {
           const handle = spec.dispatch;
-          identity = lookback > 0 ? this.replayIdentity(incoming) : undefined;
+          identity = spec.replay?.identity(incoming);
           dispatch = () => handle.call(spec, incoming, ctx, signal);
         }
         if (identity !== undefined) reconciliation?.observe(event.blockNumber, identity);
@@ -539,10 +546,14 @@ export class ChainEventLaneRunner {
       reconciliation?.complete();
       // Continue reading on capacity refusal so a full queue of orphaned events
       // cannot prevent the complete scan that proves they may be retired.
-      if (refused) throw new Error('Collection update dispatch queue is full');
+      if (refused) {
+        // Retirement can remove the old queue floor. Revisit refused canonical events too.
+        state.lastBlock = Math.min(state.lastBlock, fromBlock - 1);
+        throw new Error('Collection update dispatch queue is full');
+      }
       state.lastBlock = Math.max(state.lastBlock, upperBound);
       if (replay !== undefined) this.replayedEvents.set(lane.spec.name, replay.finish({
-        retainFromBlock: Math.min(Math.max(1, state.lastBlock + 1 - lookback), lane.spec.replayFromBlock?.() ?? Infinity),
+        retainFromBlock: Math.min(Math.max(1, state.lastBlock + 1 - lookback), lane.spec.replay?.retention?.fromBlock() ?? Infinity),
       }));
       advanced = true;
       this.scanFailures.succeeded(lane.spec.name);
@@ -588,18 +599,6 @@ export class ChainEventLaneRunner {
     };
   }
 
-  private replayIdentity(event: ChainEvent): string {
-    const data = event.data;
-    return [
-      event.type,
-      event.blockNumber,
-      data.blockHash,
-      data.logIndex,
-      data.txHash,
-      data.batchId,
-      data.merkleRoot,
-    ].map((part) => String(part ?? '')).join('\0');
-  }
 
 
   /**

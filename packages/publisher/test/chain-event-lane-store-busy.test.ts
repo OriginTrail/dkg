@@ -1,3 +1,4 @@
+import { chainEventReplayIdentity } from '../src/chain-event-boundary.js';
 import { describe, expect, it, vi } from 'vitest';
 import type { ChainEvent } from '@origintrail-official/dkg-chain';
 import { StoreSchedulerBusyError } from '@origintrail-official/dkg-storage';
@@ -37,7 +38,7 @@ function updateLane(options: {
       name: 'collectionUpdates', enabled: () => true, eventTypes: () => ['KnowledgeAssetUpdated'],
       cursorStrategy: () => ({ kind: 'live-tail', legacyAggregateCursor: true }), cadenceMs: 20,
       dispatch: options.dispatch,
-      ...(options.replayLookbackBlocks === undefined ? {} : { replayLookbackBlocks: options.replayLookbackBlocks }),
+      ...(options.replayLookbackBlocks === undefined ? {} : { replay: { lookbackBlocks: options.replayLookbackBlocks, identity: chainEventReplayIdentity } }),
     }],
     maxRange: 9_000,
     clock: () => now,
