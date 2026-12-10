@@ -15,7 +15,7 @@ import { marketplaceApi } from '../api/client.js';
 import type { CatalogAnswer, Funding, FundingRequest, PlanRequest, Source, Subscription } from '../api/types.js';
 import { fmtHex, fmtTrac } from '../amounts.js';
 import { ErrorCard } from '../shared.js';
-import { Composer, PreviewLine, fundingRequestOf, servicesOf, type Draft } from './Composer.js';
+import { Composer, PreviewLine, fundingRequestOf, servicesOf, topUpLimitOf, type Draft } from './Composer.js';
 import { ConfirmGate } from './ConfirmGate.js';
 import { fundings, type Confirmed } from './fundings.js';
 import { KeyStep } from './KeyStep.js';
@@ -127,12 +127,16 @@ export function FundFlow({ catalog, funding, initial, fundsEpoch, onboarding, on
   const shown = dryRun.shown?.preview ?? null;
   const renewUntil = Number(draft.renewUntil);
   const renewOk = !draft.renew || (Number.isInteger(renewUntil) && renewUntil >= catalog.epoch);
-  const continueKey = !services ? 'composer.empty' : fundsEpoch && !draft.epoch ? 'composer.epoch.pick' : !renewOk ? 'composer.renew.invalid' : fundsEpoch && shown?.refusal ? 'composer.refused' : null;
+  const topUpLimit = topUpLimitOf(draft);
+  const topUpOk = !draft.renew || topUpLimit !== null;
+  const continueKey = !services ? 'composer.empty' : fundsEpoch && !draft.epoch ? 'composer.epoch.pick' : !renewOk ? 'composer.renew.invalid'
+    : !topUpOk ? 'composer.topup.invalid' : fundsEpoch && shown?.refusal ? 'composer.refused' : null;
   const canContinue = !!request && !continueKey && (!fundsEpoch || !!dryRun.current);
 
   const planOf = (r: FundingRequest): PlanRequest => ({
     services: r.services, source: r.source, renew: draft.renew, ...(draft.renew ? { renewUntilEpoch: renewUntil } : {}),
-    topUpLimit: Number(draft.topUpLimit),
+    // Kept while the plan does not renew, as typed if it can be: renewing again later puts it back in force.
+    ...(topUpLimit !== null ? { topUpLimit } : {}),
   });
   const toConfirm = () => {
     if (!canContinue || !request) return;

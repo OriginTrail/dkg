@@ -4,7 +4,8 @@
 // and its ETH for gas, and how the plan renews. It names the pool, the amount
 // and the epoch it pays, and says nothing is refunded. A plan change starts
 // with the next epoch and pays nothing now, unless the user also adds it to
-// the running epoch, at the cost it names. Cancel, or Confirm, which sends
+// the running epoch, at the cost it names. It says whether the node tops the
+// budgets up automatically, and up to what. Cancel, or Confirm, which sends
 // that same request.
 import React, { useState } from 'react';
 import { copy } from '../copy.generated.js';
@@ -13,7 +14,7 @@ import { fmtHex, fmtTrac, modelName, sumWei, usdOf } from '../amounts.js';
 import { ErrorCard, refusalCopy, relAt, sellerName } from '../shared.js';
 import { StartChoiceField, type StartChoice } from '../parts/Confirm.js';
 import { priceText } from '../parts/price.js';
-import type { AddNow, Confirming } from './model.js';
+import { DEFAULT_TOP_UP_LIMIT, type AddNow, type Confirming } from './model.js';
 import { serviceName } from '../parts/names.js';
 
 /**
@@ -63,6 +64,9 @@ export function ConfirmGate({ catalog, funding, confirming, busy, err, onConfirm
     ? { cost: fmtTrac(nowCost), source: planSource, left: relAt(endsAt ?? current.endsAt).replace(/^in /, '') }
     : null;
   const canConfirm = !busy && !refusal;
+  // Automatic top-ups come with a plan that renews, up to its limit; 0 turns them off.
+  const topUpLimit = plan.topUpLimit ?? DEFAULT_TOP_UP_LIMIT;
+  const topsUp = plan.renew && topUpLimit > 0;
   const confirm = () => {
     if (confirming.kind === 'plan' && start === 'now' && current && now.length > 0) {
       const addNow: AddNow = { epoch: current.epoch, services: now, cost: nowCost.toString() };
@@ -111,6 +115,7 @@ export function ConfirmGate({ catalog, funding, confirming, busy, err, onConfirm
       )}
       {refusal && <div className="mkt-xs mkt-errline" data-copy={refusal.copyKey}>{refusal.message}</div>}
       <div className="mkt-muted mkt-xs" data-copy={plan.renew ? 'gate.renew' : 'gate.renew.off'}>{plan.renew ? copy('gate.renew', { n: plan.renewUntilEpoch ?? '—', from: confirming.fromEpoch }) : copy('gate.renew.off')}</div>
+      <div className="mkt-muted mkt-xs" data-testid="mkt-gate-topups" data-copy={topsUp ? 'gate.topups' : 'gate.topups.off'}>{topsUp ? copy('gate.topups', { times: topUpLimit }) : copy('gate.topups.off')}</div>
       <p className="mkt-muted mkt-xs" data-copy="gate.note">{copy('gate.note')}</p>
       {err ? <ErrorCard err={err} onRetry={confirm} /> : null}
       <div className="mkt-fork mkt-gate-actions">

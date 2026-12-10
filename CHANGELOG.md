@@ -64,6 +64,12 @@ All notable changes to the DKG V10 node are documented here. The format is based
   each budget's own amount, top-ups and limit, and when it is expected to
   run out and be topped up. See
   [Paying for Marketplace Services](docs/use-dkg/marketplace-buying.md).
+- The node UI sets the limit beside the plan's renewal (0 turns top-ups
+  off) and says that a budget keeps its price cap until its epoch ends. Its
+  confirmation says whether the node tops the plan up, and up to what. The
+  Plans page shows each budget's top-ups this epoch against its limit, when
+  the next is expected, when a budget gets no more, and why the last one was
+  refused.
 
 ### Fixed
 
