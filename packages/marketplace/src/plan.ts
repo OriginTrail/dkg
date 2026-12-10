@@ -14,11 +14,17 @@
  * router reads only the sellers: a change of them moves the calls, whichever
  * plan made it.
  *
+ * A plan pays each service's amount up front for an epoch, and its
+ * `topUpLimit` bounds the automatic top-ups of a budget that runs low before
+ * the epoch ends (`auto-top-up.ts`): unlike its services, the limit is in
+ * force at once, for the running epoch too.
+ *
  * In its wire form, as `GET` and `PUT /api/marketplace/plan` carry it, amounts
  * are decimal strings of TRAC wei and the class is `inference` or `query`.
  */
 import { ethers } from 'ethers';
 import { SERVICE_CLASS_INFERENCE, SERVICE_CLASS_QUERY, type ServiceBudget } from '@origintrail-official/dkg-chain';
+import { DEFAULT_TOP_UP_LIMIT, MAX_TOP_UP_LIMIT } from './auto-top-up.js';
 
 export type FundingSource = { kind: 'wallet' } | { kind: 'account'; accountId: bigint };
 
@@ -40,6 +46,11 @@ export interface StandingPlan {
   renew: boolean;
   /** The last epoch the node funds; required when `renew` is true. */
   renewUntilEpoch?: number;
+  /**
+   * The most the node's automatic top-ups add to a budget in an epoch, as a multiple of what it holds of its own; 0
+   * turns them off. Absent, `DEFAULT_TOP_UP_LIMIT`. In force at once.
+   */
+  topUpLimit?: number;
   /** The first epoch the node funds or adds to from this plan; absent, the plan is in force at once. */
   fromEpoch?: number;
   /** With `fromEpoch`: the sellers pinned when the plan was saved, which calls before `fromEpoch` are routed by. */
@@ -75,6 +86,7 @@ export interface StandingPlanWire {
   source: FundingSourceWire;
   renew: boolean;
   renewUntilEpoch?: number;
+  topUpLimit?: number;
   /** In `plan.json` only: a request's is not read (`parsePlan`). */
   fromEpoch?: number;
   /** In `plan.json` only, with `fromEpoch`. */
@@ -148,11 +160,16 @@ export function parsePlan(raw: unknown): StandingPlan {
     throw new PlanError('renewUntilEpoch must be a positive epoch');
   }
   if (plan.renew && until === undefined) throw new PlanError('a plan that renews needs renewUntilEpoch, the last epoch to fund');
+  const limit = plan.topUpLimit;
+  if (limit !== undefined && (typeof limit !== 'number' || !Number.isFinite(limit) || limit < 0 || limit > MAX_TOP_UP_LIMIT)) {
+    throw new PlanError(`topUpLimit must be a number from 0 to ${MAX_TOP_UP_LIMIT}`);
+  }
   return {
     services: parseServices(plan.services),
     source: parseSource(plan.source),
     renew: plan.renew,
     ...(until !== undefined ? { renewUntilEpoch: until } : {}),
+    ...(limit !== undefined ? { topUpLimit: limit } : {}),
   };
 }
 
@@ -241,6 +258,15 @@ export function planFunds(plan: StandingPlan, epoch: number): boolean {
   return plan.renew && plan.renewUntilEpoch !== undefined && epoch <= plan.renewUntilEpoch && epoch >= (plan.fromEpoch ?? epoch);
 }
 
+/**
+ * The limit of the automatic top-ups in `epoch` (`topUpLimit`): the plan's, or the default, while the plan renews
+ * through `epoch`; 0 otherwise. A plan saved for a later epoch sets it for the running one too.
+ */
+export function topUpLimitAt(plan: StandingPlan, epoch: number): number {
+  if (!plan.renew || plan.renewUntilEpoch === undefined || epoch > plan.renewUntilEpoch) return 0;
+  return plan.topUpLimit ?? DEFAULT_TOP_UP_LIMIT;
+}
+
 /** `current`, `next` or an epoch's number, against the chain's current epoch. */
 export function parseEpoch(raw: unknown, current: number): number {
   if (raw === 'current') return current;
@@ -270,6 +296,7 @@ export function planToWire(plan: StandingPlan): StandingPlanWire {
     source: sourceToWire(plan.source),
     renew: plan.renew,
     ...(plan.renewUntilEpoch !== undefined ? { renewUntilEpoch: plan.renewUntilEpoch } : {}),
+    ...(plan.topUpLimit !== undefined ? { topUpLimit: plan.topUpLimit } : {}),
     ...(plan.fromEpoch !== undefined ? { fromEpoch: plan.fromEpoch } : {}),
     ...(plan.pinnedBefore !== undefined ? { pinnedBefore: plan.pinnedBefore.map((p) => ({ serviceId: p.serviceId, seller: Number(p.seller) })) } : {}),
     ...(plan.pinnedSince !== undefined ? { pinnedSince: plan.pinnedSince } : {}),

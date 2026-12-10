@@ -162,12 +162,13 @@ export async function startMarketplaceGateway(options: MarketplaceGatewayOptions
   } catch (err) {
     options.log?.(`[marketplace] ${err instanceof Error ? err.message : String(err)}: the catalog shows no USD`);
   }
+  const keys = new AccessKeys(dir);
   const gateway = new Gateway({
     chain: buyer.chain,
     buyerWallet: buyer.buyerWallet,
     store: buyer.store,
     router,
-    keys: new AccessKeys(dir),
+    keys,
     send: (peerId, payload, messageId) => agent.sendMarketplaceMessage(peerId, 'serve', payload, {
       timeoutMs: PEER_LIMITS.serveTimeoutMs, maxReadBytes: PEER_LIMITS.serveResponseBytes, messageId,
     }),
@@ -176,6 +177,8 @@ export async function startMarketplaceGateway(options: MarketplaceGatewayOptions
     ...(options.log ? { log: options.log } : {}),
   });
   await gateway.load();
+  // The buyer's automatic top-ups read the node's calls from the keys' ledger, once it is loaded.
+  buyer.useCalls(keys.ledger);
   gateway.start(buyer.config.tickSeconds);
   if (contextGraphId) {
     try {

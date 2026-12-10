@@ -1,0 +1,269 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/**
+ * Automatic top-ups (OT-RFC-27): the plan pays each service's monthly amount
+ * up front, as it always has, and when a service spends faster than that, the
+ * node adds to its budget before it runs out, so its calls go on to the end
+ * of the epoch instead of waiting for the next one. Unused budget is not
+ * refunded, so the plan's amount is best set to what a month needs; the
+ * top-ups are for a month that needs more. This module decides, from what the
+ * chain and the node's own calls show, and sends nothing.
+ *
+ * - **When.** A budget is due when what is left of it would last less than
+ *   the lead time at its rate, or would not let its largest call through.
+ *   What is left is counted as the gateway counts it: its soft ceiling, less
+ *   what landed and what this node's calls not seen landed may still cost.
+ *   The rate is the higher of the subscription's so far and the last lead
+ *   time's, so a burst is seen at once. The lead time is a thirtieth of the
+ *   epoch (a day of a 30-day epoch), and at least 15 minutes.
+ * - **How much.** Enough for the rest of the epoch at that rate, and for one
+ *   lead time more (less near the end), less what is left. At least a tenth
+ *   of the budget's own amount, so it is never a trickle, and at least what
+ *   lets its largest call through. Budgets due within two lead times join a
+ *   top-up that goes anyway, so one transaction serves them all.
+ * - **Up to a limit.** A budget's automatic top-ups add at most `topUpLimit`
+ *   times its own amount in an epoch: what it held before the first of them,
+ *   so the limit does not grow with them. A top-up whose outcome is not known
+ *   counts against it. By default a budget can get its own amount once more;
+ *   0 turns automatic top-ups off.
+ * - **Not at the end.** Nothing is added within 15 minutes of the sellers'
+ *   stop time, when little could use it.
+ */
+import type { EpochTimes, MarketplaceChainAdapter, ServiceBudget } from '@origintrail-official/dkg-chain';
+import { exposureOf, type HeldReceipt } from './gateway-book.js';
+
+/** Calls stop at this share of a budget's value: the gateway's soft ceiling. */
+export const SOFT_CEILING_PERCENT = 95n;
+
+/** By default, a budget's automatic top-ups add at most its own amount once more in an epoch. */
+export const DEFAULT_TOP_UP_LIMIT = 1;
+/** The most a plan's `topUpLimit` can be. */
+export const MAX_TOP_UP_LIMIT = 10;
+/** The lead time is this share of the epoch: a day of a 30-day epoch. */
+export const TOP_UP_LEAD_SHARE = 1 / 30;
+/** The least lead time, and the least time before the sellers' stop that a top-up is sent with. */
+export const TOP_UP_MIN_SECONDS = 900;
+/** The least top-up of a budget, in basis points of its own amount. */
+export const TOP_UP_MIN_BPS = 1_000n;
+/** Budgets due within this many lead times join a top-up that goes anyway. */
+export const TOP_UP_JOIN_LEADS = 2;
+
+/** One budget of the running epoch's subscription as the decision reads it. Amounts are TRAC wei. */
+export interface BudgetUse {
+  serviceId: string;
+  /** What it holds on chain, every top-up's included. */
+  value: bigint;
+  /** What landed against it on chain: its value less what the chain says is left. */
+  used: bigint;
+  /** What this node's calls on it not seen landed may still cost. */
+  held: bigint;
+  /** What this node's calls on it issued within the last lead time may cost. */
+  recent: bigint;
+  /** The most one of this node's calls on it this epoch could cost; 0 when it had none. */
+  largestCall: bigint;
+  /** What it held of its own: before this node's first automatic top-up of it this epoch, or all of it without one. */
+  own: bigint;
+  /** What this node's automatic top-ups added to it this epoch, one whose outcome is not known included. */
+  toppedUp: bigint;
+}
+
+/** The chain's times a decision is made at, in seconds. */
+export interface TopUpTimes {
+  now: number;
+  /** When the epoch began. */
+  epochStartsAt: number;
+  /** When the epoch ends. */
+  endsAt: number;
+  /** When the subscription began: when it was funded, or its epoch's start for one funded before. */
+  startsAt: number;
+  /** When the sellers stop serving the epoch's calls. */
+  stopAt: number;
+}
+
+export interface TopUpDecision {
+  /** What to add to each budget, in one top-up; empty when none is due. */
+  additions: { serviceId: string; value: bigint }[];
+  /** The services whose budgets are due but have nothing left of the limit. */
+  capped: string[];
+}
+
+/** When a budget is expected to run out at its rate, and to be topped up; `null` when it lasts the epoch. */
+export interface TopUpOutlook {
+  runsOutAt: number;
+  /** `null` when the limit has nothing left for it. */
+  topUpAt: number | null;
+}
+
+/** A plan's `topUpLimit`, as basis points of a budget's own amount. */
+export function topUpLimitBps(limit: number | undefined): bigint {
+  return BigInt(Math.round((limit ?? DEFAULT_TOP_UP_LIMIT) * 10_000));
+}
+
+/** The lead time of an epoch `epochSeconds` long. */
+export function topUpLeadSeconds(epochSeconds: number): number {
+  return Math.max(TOP_UP_MIN_SECONDS, Math.round(epochSeconds * TOP_UP_LEAD_SHARE));
+}
+
+/** What its calls can still use: its soft ceiling, less what landed and what its calls not seen landed may cost. */
+export function roomOf(use: BudgetUse): bigint {
+  const left = (use.value * SOFT_CEILING_PERCENT) / 100n - use.used - use.held;
+  return left > 0n ? left : 0n;
+}
+
+/** What the limit still allows it: `limitBps` of its own amount, less the automatic top-ups it had. */
+export function limitLeft(use: BudgetUse, limitBps: bigint): bigint {
+  const most = (use.own * limitBps) / 10_000n;
+  return most > use.toppedUp ? most - use.toppedUp : 0n;
+}
+
+/** Its rate in wei a second: the higher of the subscription's so far, over at least a lead time, and the last lead time's. */
+export function rateOf(use: BudgetUse, times: TopUpTimes, lead: number): bigint {
+  const average = ceilDiv(use.used + use.held, BigInt(Math.max(times.now - times.startsAt, lead)));
+  const recent = ceilDiv(use.recent, BigInt(lead));
+  return average > recent ? average : recent;
+}
+
+/**
+ * Which budgets to top up now, by how much, in one top-up (the module comment). `limit` is the plan's `topUpLimit`;
+ * 0 adds nothing.
+ */
+export function decideTopUps(uses: readonly BudgetUse[], times: TopUpTimes, limit: number | undefined): TopUpDecision {
+  const none: TopUpDecision = { additions: [], capped: [] };
+  const limitBps = topUpLimitBps(limit);
+  const toStop = times.stopAt - times.now;
+  if (limitBps <= 0n || toStop < TOP_UP_MIN_SECONDS) return none;
+  const lead = topUpLeadSeconds(times.endsAt - times.epochStartsAt);
+  const rated = uses.map((use) => ({ use, rate: rateOf(use, times, lead) }));
+  if (!rated.some(({ use, rate }) => dueWithin(use, rate, lead, toStop))) return none;
+  const decision: TopUpDecision = { additions: [], capped: [] };
+  for (const { use, rate } of rated) {
+    if (!dueWithin(use, rate, lead * TOP_UP_JOIN_LEADS, toStop)) continue;
+    const value = sizeOf(use, rate, lead, toStop, limitBps);
+    if (value > 0n) decision.additions.push({ serviceId: use.serviceId, value });
+    else if (dueWithin(use, rate, lead, toStop)) decision.capped.push(use.serviceId);
+  }
+  return decision;
+}
+
+/** When a budget is expected to run out at its rate, and when it would be topped up (`TopUpOutlook`). */
+export function topUpOutlook(use: BudgetUse, times: TopUpTimes, limit: number | undefined): TopUpOutlook | null {
+  const lead = topUpLeadSeconds(times.endsAt - times.epochStartsAt);
+  const rate = rateOf(use, times, lead);
+  if (rate === 0n) return null;
+  const runsOutAt = times.now + Number(roomOf(use) / rate);
+  if (runsOutAt >= times.stopAt) return null;
+  // Due a lead time before it runs out; near the end, at once. A lead time is never shorter than the last top-up's margin.
+  const tops = limitLeft(use, topUpLimitBps(limit)) > 0n && times.now <= times.stopAt - TOP_UP_MIN_SECONDS;
+  return { runsOutAt, topUpAt: tops ? Math.max(times.now, runsOutAt - lead) : null };
+}
+
+/** Whether what is left of a budget would last less than `window` at `rate`, before the stop, or not take its largest call. */
+function dueWithin(use: BudgetUse, rate: bigint, window: number, toStop: number): boolean {
+  const room = roomOf(use);
+  return room < rate * BigInt(Math.min(window, toStop)) || room < use.largestCall;
+}
+
+/** What to add to a due budget: the rest of the epoch and some headroom, within the least and the limit. */
+function sizeOf(use: BudgetUse, rate: bigint, lead: number, toStop: number, limitBps: bigint): bigint {
+  const room = roomOf(use);
+  const target = rate * BigInt(toStop + Math.min(lead, toStop));
+  let value = target > room ? grossOf(target - room) : 0n;
+  const least = ceilDiv(use.own * TOP_UP_MIN_BPS, 10_000n);
+  if (value < least) value = least;
+  if (use.largestCall > room && value < grossOf(use.largestCall - room)) value = grossOf(use.largestCall - room);
+  const left = limitLeft(use, limitBps);
+  return value < left ? value : left;
+}
+
+/** What the buyer reads of its node's calls: the gateway's ledger. */
+export interface BuyerCalls {
+  /** What a budget's calls not seen landed may still cost; `budget` is its subscription id and index, `id:index`. */
+  heldValue(budget: string): bigint;
+  /** An epoch's calls not made final, those that landed included. */
+  callsOf(epoch: number): readonly HeldReceipt[];
+}
+
+/** This node's automatic top-ups of a subscription, by service: what they added, and what each held before the first. */
+export interface AutoTopUps {
+  added: ReadonlyMap<string, bigint>;
+  before: ReadonlyMap<string, bigint>;
+}
+
+/** The keys of automatic top-ups begin with this: a key a caller sends cannot hold a `/`. */
+export const AUTO_TOP_UP_KEY = 'auto/';
+
+/**
+ * An automatic top-up's key: the subscription's value before it. A top-up whose outcome is not known keeps its key
+ * sent, so none goes after it until the value moves, by that top-up landing or by another.
+ */
+export function autoTopUpKey(subscriptionId: string, budgets: readonly { value: bigint }[]): string {
+  return `${AUTO_TOP_UP_KEY}${subscriptionId.toLowerCase()}/${budgets.reduce((v, b) => v + b.value, 0n)}`;
+}
+
+/**
+ * The automatic top-ups of a subscription from the buyer's top-up keys, in the order sent: what each service had
+ * added, one not known to have gone counted, and what it held before the first.
+ */
+export function autoTopUpsOf(
+  keys: Iterable<[string, { subscriptionId: string; request: string; before: Record<string, string> }]>,
+  subscriptionId: string,
+): AutoTopUps {
+  const id = subscriptionId.toLowerCase();
+  const added = new Map<string, bigint>();
+  const before = new Map<string, bigint>();
+  for (const [key, k] of keys) {
+    if (!key.startsWith(AUTO_TOP_UP_KEY) || k.subscriptionId !== id) continue;
+    for (const s of (JSON.parse(k.request) as { services: { serviceId: string; value: string }[] }).services) {
+      added.set(s.serviceId, (added.get(s.serviceId) ?? 0n) + BigInt(s.value));
+      if (!before.has(s.serviceId)) before.set(s.serviceId, BigInt(k.before[s.serviceId] ?? '0'));
+    }
+  }
+  return { added, before };
+}
+
+/**
+ * A decision's times from the chain's and the subscription's start. The epoch's end stands for the sellers' stop,
+ * a few minutes before it: within the 15 minutes no top-up is sent in.
+ */
+export function topUpTimesOf(times: EpochTimes, startsAt: number): TopUpTimes {
+  return { now: times.now, epochStartsAt: times.startsAt, endsAt: times.endsAt, startsAt, stopAt: times.endsAt };
+}
+
+/**
+ * The budgets of a subscription of `epoch` as the decision reads them: what landed, as the chain says; what this
+ * node's calls hold, cost since `since`, and the most one could, as its ledger says; and its automatic top-ups.
+ */
+export async function budgetUses(
+  chain: Pick<MarketplaceChainAdapter, 'budgetLeft'>,
+  calls: BuyerCalls,
+  subscription: { id: string; epoch: number },
+  budgets: readonly ServiceBudget[],
+  topUps: AutoTopUps,
+  since: number,
+): Promise<BudgetUse[]> {
+  const id = subscription.id.toLowerCase();
+  const own = calls.callsOf(subscription.epoch).filter((c) => c.subscriptionId.toLowerCase() === id);
+  return Promise.all(budgets.map(async (b, index): Promise<BudgetUse> => {
+    const mine = own.filter((c) => c.budgetIndex === index);
+    const serviceId = b.serviceId.toLowerCase();
+    return {
+      serviceId,
+      value: b.value,
+      used: b.value - await chain.budgetLeft(id, index),
+      held: calls.heldValue(`${id}:${index}`),
+      recent: mine.filter((c) => c.request.issuedAt >= since).reduce((v, c) => v + exposureOf(c), 0n),
+      largestCall: mine.reduce((most, c) => (BigInt(c.request.maxValueWei) > most ? BigInt(c.request.maxValueWei) : most), 0n),
+      own: topUps.before.get(serviceId) ?? b.value,
+      toppedUp: topUps.added.get(serviceId) ?? 0n,
+    };
+  }));
+}
+
+/** What adding to a budget's value gives its calls `room` more: the soft ceiling keeps the rest. */
+function grossOf(room: bigint): bigint {
+  return ceilDiv(room * 100n, SOFT_CEILING_PERCENT);
+}
+
+function ceilDiv(a: bigint, b: bigint): bigint {
+  return a <= 0n ? 0n : (a + b - 1n) / b;
+}

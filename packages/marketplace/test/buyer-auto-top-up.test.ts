@@ -1,0 +1,375 @@
+// SPDX-License-Identifier: Apache-2.0
+/**
+ * The buyer's automatic top-ups against MockChainAdapter's marketplace: the
+ * plan's amount still paid up front, a budget that would run out topped up
+ * once, sized for the rest of the epoch, within the plan's limit, with each
+ * budget's own price cap; nothing twice across a restart; and a refusal, an
+ * unknown outcome or a limit reached raised as an alert, once.
+ */
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ethers } from 'ethers';
+import { MockChainAdapter, marketplaceChainOf, subscriptionIdOf, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
+import {
+  Buyer,
+  BuyerStore,
+  PlanError,
+  changePlan,
+  decideTopUps,
+  parsePlan,
+  parseStoredPlan,
+  planToWire,
+  planView,
+  topUpLimitAt,
+  type BudgetUse,
+  type BuyerAlert,
+  type BuyerCalls,
+  type ResolvedMarketplaceConfig,
+  type StandingPlanWire,
+} from '../src/index.js';
+import type { HeldReceipt } from '../src/gateway-book.js';
+
+const TRAC = 10n ** 18n;
+const DAY = 86_400;
+const SIGNER = new ethers.Wallet(`0x${'22'.repeat(32)}`);
+const A = `0x${'0a'.repeat(32)}`;
+const B = `0x${'0b'.repeat(32)}`;
+const CAP = 10n ** 9n;
+
+let dir: string;
+let mock: MockChainAdapter;
+let chain: MarketplaceChainAdapter;
+let store: BuyerStore;
+let alerts: BuyerAlert[];
+/** This node's calls, as the gateway's ledger would keep them. */
+let node: { held: Map<string, bigint>; calls: HeldReceipt[] };
+const calls: BuyerCalls = { heldValue: (budget) => node.held.get(budget) ?? 0n, callsOf: () => node.calls };
+
+function buyerWith(config: Partial<ResolvedMarketplaceConfig> = {}, attach = true): Buyer {
+  const buyer = new Buyer({
+    chain,
+    store,
+    config: { enabled: true, buyerWallet: SIGNER.address, prefundLeadSeconds: 7_200, tickSeconds: 300, ...config },
+    onAlert: (alert) => alerts.push(alert),
+  });
+  if (attach) buyer.useCalls(calls);
+  return buyer;
+}
+
+const planWire = (extra: Partial<StandingPlanWire> = {}): StandingPlanWire => ({
+  services: [{ serviceId: A, serviceClass: 'inference', value: String(100n * TRAC), maxPricePerUnit: String(CAP) }],
+  source: { kind: 'wallet' },
+  renew: true,
+  renewUntilEpoch: 3,
+  ...extra,
+});
+
+const twoServices = (b = 100n * TRAC) => planWire({
+  services: [...planWire().services, { serviceId: B, serviceClass: 'inference', value: String(b), maxPricePerUnit: String(CAP) }],
+});
+
+const subscriptionOf = (epoch = 1) => subscriptionIdOf(SIGNER.address, epoch).toLowerCase();
+
+/** `count` calls of `each` on a budget, issued evenly from `from` to `to`, none landed. */
+function spend(budgetIndex: number, count: number, each: bigint, from: number, to: number, epoch = 1): void {
+  const id = subscriptionOf(epoch);
+  for (let i = 0; i < count; i++) {
+    const issuedAt = from + Math.floor((i * (to - from)) / count);
+    node.calls.push({
+      callId: `${budgetIndex}-${node.calls.length}`, epoch, subscriptionId: id, budgetIndex, seller: '1', keyId: 'k',
+      request: { issuedAt, maxValueWei: each.toString() }, signature: '0x', state: 'open',
+    } as unknown as HeldReceipt);
+    node.held.set(`${id}:${budgetIndex}`, (node.held.get(`${id}:${budgetIndex}`) ?? 0n) + each);
+  }
+}
+
+/** The chain's clock, moved to `seconds` past the epoch's start (the mock's own reads the wall clock). */
+async function at(seconds: number): Promise<number> {
+  const { startsAt } = await chain.getEpochTimes();
+  vi.setSystemTime((startsAt + seconds) * 1_000);
+  return startsAt + seconds;
+}
+
+/** What the decision makes of budgets as given, at the chain's time now: what the job should send. */
+async function expected(uses: Omit<BudgetUse, 'used' | 'own' | 'toppedUp'>[], limit?: number) {
+  const times = await chain.getEpochTimes();
+  const { startsAt } = (await chain.getSubscription(subscriptionOf()))!;
+  return decideTopUps(
+    uses.map((u) => ({ used: 0n, own: u.value, toppedUp: 0n, ...u })),
+    { now: times.now, epochStartsAt: times.startsAt, endsAt: times.endsAt, startsAt, stopAt: times.endsAt },
+    limit,
+  );
+}
+
+const valuesOf = async (epoch = 1) => (await chain.getBudgets(subscriptionOf(epoch))).map((b) => [b.serviceId, b.value]);
+
+beforeEach(async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  dir = await mkdtemp(join(tmpdir(), 'marketplace-auto-top-up-'));
+  mock = new MockChainAdapter('mock:31337', SIGNER.address);
+  mock.setMockACKSigner(SIGNER);
+  chain = marketplaceChainOf(mock)!;
+  store = new BuyerStore(dir);
+  alerts = [];
+  node = { held: new Map(), calls: [] };
+});
+afterEach(async () => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  await rm(dir, { recursive: true, force: true });
+});
+
+describe('automatic top-ups', () => {
+  it('still pays the plan amount up front, and tops up a budget that would run out once, for the rest of the epoch', async () => {
+    const buyer = buyerWith();
+    await store.writePlan(parsePlan(planWire()));
+    await buyer.tick();
+    expect(await valuesOf()).toEqual([[A, 100n * TRAC]]);
+
+    // 18 days in, 91 TRAC spent at a steady rate: 4 TRAC left of its 95, under a day's spend.
+    const now = await at(18 * DAY);
+    const { startsAt } = await chain.getEpochTimes();
+    spend(0, 91, TRAC, startsAt, now);
+    const recent = BigInt(node.calls.filter((c) => c.request.issuedAt >= now - DAY).length) * TRAC;
+    const decision = await expected([{ serviceId: A, value: 100n * TRAC, held: 91n * TRAC, recent, largestCall: TRAC }]);
+    expect(decision.additions).toHaveLength(1);
+    const added = decision.additions[0]!.value;
+    // Sized for the 12 days left at about 5 TRAC a day and a day more, never a trickle, within the limit.
+    expect(added).toBeGreaterThan(60n * TRAC);
+    expect(added).toBeLessThan(70n * TRAC);
+
+    const send = vi.spyOn(chain, 'topUpFromWallet');
+    await buyer.tick();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(await valuesOf()).toEqual([[A, 100n * TRAC + added]]);
+    expect(buyer.topUps.get(1)).toEqual({ at: now, refusal: null });
+    // It lasts now: the next tick, and a restarted node, add nothing.
+    await buyer.tick();
+    await buyerWith().tick();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(alerts).toEqual([]);
+  });
+
+  it('adds nothing to a budget that lasts, nor without the node’s calls attached, nor with the limit at 0', async () => {
+    const buyer = buyerWith();
+    await store.writePlan(parsePlan(planWire()));
+    await buyer.tick();
+    const now = await at(18 * DAY);
+    const { startsAt } = await chain.getEpochTimes();
+    spend(0, 50, TRAC, startsAt, now);
+    const send = vi.spyOn(chain, 'topUpFromWallet');
+    await buyer.tick();
+    expect(send).not.toHaveBeenCalled();
+
+    spend(0, 41, TRAC, startsAt, now);
+    await buyerWith({}, false).tick();
+    await store.writePlan(parsePlan(planWire({ topUpLimit: 0 })));
+    await buyer.tick();
+    expect(send).not.toHaveBeenCalled();
+    // Nor once the plan stops renewing.
+    await store.writePlan(parsePlan(planWire({ renew: false, renewUntilEpoch: undefined })));
+    await buyer.tick();
+    expect(send).not.toHaveBeenCalled();
+    expect(alerts).toEqual([]);
+  });
+
+  it('tops up the running epoch under a plan saved for the next one, and not past the plan’s last epoch', async () => {
+    const buyer = buyerWith();
+    await store.writePlan(parsePlan(planWire()));
+    await buyer.tick();
+    const now = await at(18 * DAY);
+    const { startsAt } = await chain.getEpochTimes();
+    spend(0, 91, TRAC, startsAt, now);
+    await store.writePlan(parseStoredPlan({ ...planWire({ topUpLimit: 2 }), fromEpoch: 2 }));
+    await buyer.tick();
+    expect((await valuesOf())[0]![1]).toBeGreaterThan(100n * TRAC);
+
+    // Epoch 2, funded by hand while the plan ends at epoch 1: no top-up.
+    mock.__advanceEpoch();
+    const two = await chain.getEpochTimes();
+    await store.writePlan(parsePlan(planWire({ renewUntilEpoch: 1 })));
+    await buyer.fund({ epoch: 2, source: { kind: 'wallet' }, services: parsePlan(planWire()).services });
+    vi.setSystemTime((two.startsAt + 18 * DAY) * 1_000);
+    spend(0, 91, TRAC, two.startsAt, two.startsAt + 18 * DAY, 2);
+    const send = vi.spyOn(chain, 'topUpFromWallet');
+    await buyer.tick();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('sends one top-up for every budget due, each with its own price cap, though the plan’s has changed', async () => {
+    const buyer = buyerWith();
+    await store.writePlan(parsePlan(twoServices()));
+    await buyer.tick();
+    const now = await at(18 * DAY);
+    const { startsAt } = await chain.getEpochTimes();
+    spend(0, 91, TRAC, startsAt, now);
+    // B has under two days left at its rate: it joins A's top-up.
+    spend(1, 87, TRAC, startsAt, now);
+    const raised = twoServices();
+    raised.services = raised.services.map((s) => ({ ...s, maxPricePerUnit: String(5n * CAP) }));
+    await store.writePlan(parsePlan(raised));
+    const send = vi.spyOn(chain, 'topUpFromWallet');
+    await buyer.tick();
+    expect(send).toHaveBeenCalledTimes(1);
+    const additions = send.mock.calls[0]![1];
+    expect(additions.map((b) => [b.serviceId, b.maxPricePerUnit])).toEqual([[A, CAP], [B, CAP]]);
+    expect((await chain.getBudgets(subscriptionOf())).map((b) => b.maxPricePerUnit)).toEqual([CAP, CAP]);
+    expect(alerts).toEqual([]);
+  });
+
+  it('stays within the limit, which the top-ups do not raise, and alerts once when it is reached', async () => {
+    const buyer = buyerWith();
+    await store.writePlan(parsePlan(planWire()));
+    await buyer.tick();
+    let now = await at(18 * DAY);
+    const { startsAt } = await chain.getEpochTimes();
+    spend(0, 91, TRAC, startsAt, now);
+    await buyer.tick();
+    const first = (await valuesOf())[0]![1] as bigint;
+    // A burst then spends all of it: the second top-up is what the limit leaves of 100 TRAC.
+    now = await at(18 * DAY + 3_600);
+    spend(0, Number((first * 95n) / 100n / TRAC) - 91, TRAC, now - 3_600, now);
+    await buyer.tick();
+    expect(await valuesOf()).toEqual([[A, 200n * TRAC]]);
+    // Spent again: due, with nothing left of the limit.
+    now = await at(18 * DAY + 7_200);
+    spend(0, 95, TRAC, now - 3_600, now);
+    const send = vi.spyOn(chain, 'topUpFromWallet');
+    await buyer.tick();
+    await buyer.tick();
+    expect(send).not.toHaveBeenCalled();
+    expect(alerts).toEqual([{ epoch: 1, code: 'TopUpLimitReached', message: expect.stringContaining(`service ${A} reached the plan's limit`) }]);
+    // A higher limit lets it go on.
+    await store.writePlan(parsePlan(planWire({ topUpLimit: 2 })));
+    await buyer.tick();
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('never sends twice a top-up whose answer was lost, across a restart, and goes on once the value moves', async () => {
+    await store.writePlan(parsePlan(planWire()));
+    await buyerWith().tick();
+    const now = await at(18 * DAY);
+    const { startsAt } = await chain.getEpochTimes();
+    spend(0, 91, TRAC, startsAt, now);
+    const send = vi.spyOn(chain, 'topUpFromWallet').mockRejectedValueOnce(new Error('socket hang up'));
+    await buyerWith().tick();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(alerts.map((a) => a.code)).toEqual(['Error']);
+    expect(alerts[0]!.message).toContain('epoch 1 was not topped up');
+
+    // Restarted: the key is sent, its outcome unknown, so nothing is sent until the value moves; one alert.
+    const restarted = buyerWith();
+    await restarted.tick();
+    await restarted.tick();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(alerts.map((a) => a.code)).toEqual(['Error', 'TopUpOutcomeUnknown']);
+    expect(restarted.topUps.get(1)?.refusal?.code).toBe('TopUpOutcomeUnknown');
+
+    // A top-up by hand moves it: the next automatic one goes, and the lost one still counts against the limit.
+    const lost = JSON.parse((await readFile(join(dir, 'top-ups.jsonl'), 'utf8')).split('\n')[0]!) as { request: string };
+    const lostValue = BigInt((JSON.parse(lost.request) as { services: { value: string }[] }).services[0]!.value);
+    await restarted.topUp(subscriptionOf(), [{ serviceId: A, serviceClass: 1, value: TRAC, maxPricePerUnit: CAP }]);
+    await restarted.tick();
+    expect(send).toHaveBeenCalledTimes(3);
+    const second = send.mock.calls[2]![1][0]!.value;
+    expect(lostValue + second).toBeLessThanOrEqual(101n * TRAC);
+  });
+
+  it('sees a lost answer whose top-up landed by the value it moved, and sends no other', async () => {
+    await store.writePlan(parsePlan(planWire()));
+    await buyerWith().tick();
+    const now = await at(18 * DAY);
+    const { startsAt } = await chain.getEpochTimes();
+    spend(0, 91, TRAC, startsAt, now);
+    const original = chain.topUpFromWallet.bind(chain);
+    const send = vi.spyOn(chain, 'topUpFromWallet').mockImplementationOnce(async (...args) => {
+      await original(...args);
+      throw new Error('timeout');
+    });
+    await buyerWith().tick();
+    await buyerWith().tick();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect((await valuesOf())[0]![1]).toBeGreaterThan(160n * TRAC);
+    expect(alerts.map((a) => a.code)).toEqual(['Error']);
+  });
+
+  it('alerts once when an account refuses the top-up, and sends nothing', async () => {
+    const { accountId } = await mock.createPublishingConvictionAccount(120_000n * TRAC);
+    await chain.setServiceSpending(accountId, true);
+    const { now: t0 } = await chain.getEpochTimes();
+    await chain.addBuyer(
+      { accountId, buyer: SIGNER.address, maxCostPerEpoch: 100n * TRAC, expiresAt: t0 + 90 * DAY, nonce: await chain.grantNonce(accountId) },
+      '0x', '0x',
+    );
+    const buyer = buyerWith();
+    await store.writePlan(parsePlan(planWire({ source: { kind: 'account', accountId: String(accountId) } })));
+    await buyer.tick();
+    expect(await valuesOf()).toEqual([[A, 100n * TRAC]]);
+    const now = await at(18 * DAY);
+    const { startsAt } = await chain.getEpochTimes();
+    spend(0, 91, TRAC, startsAt, now);
+    const send = vi.spyOn(chain, 'topUpFromAccount');
+    await buyer.tick();
+    await buyer.tick();
+    expect(send).not.toHaveBeenCalled();
+    expect(alerts).toEqual([{ epoch: 1, code: 'LimitExceeded', message: expect.stringContaining('epoch 1 was not topped up: LimitExceeded(maxCostPerEpoch') }]);
+    expect(buyer.topUps.get(1)?.refusal?.code).toBe('LimitExceeded');
+  });
+});
+
+describe('the plan’s limit', () => {
+  it('is optional, from 0 to 10, kept in plan.json and by a plan change, and 0 past the plan’s last epoch', async () => {
+    expect(parsePlan(planWire()).topUpLimit).toBeUndefined();
+    expect(parsePlan(planWire({ topUpLimit: 2.5 })).topUpLimit).toBe(2.5);
+    expect(planToWire(parsePlan(planWire({ topUpLimit: 0 })))).toMatchObject({ topUpLimit: 0 });
+    expect(planToWire(parsePlan(planWire()))).not.toHaveProperty('topUpLimit');
+    for (const bad of [-1, 10.5, Number.NaN, '1', null]) {
+      expect(() => parsePlan({ ...planWire(), topUpLimit: bad as unknown as number })).toThrow(PlanError);
+    }
+    expect(parseStoredPlan({ ...planWire({ topUpLimit: 3 }), fromEpoch: 2 }).topUpLimit).toBe(3);
+    expect(topUpLimitAt(parsePlan(planWire()), 1)).toBe(1);
+    expect(topUpLimitAt(parsePlan(planWire({ topUpLimit: 0.5 })), 3)).toBe(0.5);
+    expect(topUpLimitAt(parsePlan(planWire()), 4)).toBe(0);
+    expect(topUpLimitAt(parsePlan(planWire({ renew: false, renewUntilEpoch: undefined })), 1)).toBe(0);
+
+    const answer = await changePlan(buyerWith(), { plan: planWire({ topUpLimit: 0 }), fromEpoch: 'next' });
+    expect((await store.readPlan())?.topUpLimit).toBe(0);
+    expect(answer.plan?.topUpLimit).toBe(0);
+  });
+
+  it('shows in the plan, with each budget’s top-ups this epoch and when the next is expected', async () => {
+    const buyer = buyerWith();
+    await store.writePlan(parsePlan(planWire()));
+    await buyer.tick();
+    const plan = (await store.readPlan())!;
+    const now = await at(18 * DAY);
+    const { startsAt } = await chain.getEpochTimes();
+    // 80 TRAC in 18 days: its 15 left last a little over three days.
+    spend(0, 80, TRAC, startsAt, now);
+    const view = await planView(buyer, plan);
+    expect(view.topUpLimit).toBe(1);
+    const shown = view.topUps!;
+    expect(shown).toEqual({
+      epoch: 1,
+      services: [{
+        serviceId: A, own: String(100n * TRAC), ownTrac: '100.0', toppedUp: '0', toppedUpTrac: '0.0',
+        limit: String(100n * TRAC), limitTrac: '100.0', runsOutAt: expect.any(Number), topUpAt: expect.any(Number),
+      }],
+    });
+    const [budget] = shown.services;
+    expect(budget!.runsOutAt! - now).toBeGreaterThan(3 * DAY);
+    expect(budget!.runsOutAt! - now).toBeLessThan(4 * DAY);
+    expect(budget!.topUpAt).toBe(budget!.runsOutAt! - DAY);
+    // With the limit at 0 no top-up comes; without the node's calls, nothing is shown.
+    expect((await planView(buyer, parsePlan(planWire({ topUpLimit: 0 })))).topUps?.services[0]?.topUpAt).toBeNull();
+    expect(await planView(buyerWith({}, false), plan)).not.toHaveProperty('topUps');
+
+    // A refused top-up is shown with the plan.
+    vi.spyOn(chain, 'getWalletBalances').mockResolvedValue({ eth: 10n ** 18n, trac: 0n } as Awaited<ReturnType<typeof chain.getWalletBalances>>);
+    spend(0, 12, TRAC, now - 3_600, now);
+    await buyer.tick();
+    expect((await planView(buyer, plan)).topUps).toMatchObject({ refusal: 'ERC20InsufficientBalance' });
+  });
+});

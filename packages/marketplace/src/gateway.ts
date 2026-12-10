@@ -76,6 +76,7 @@ import {
   type ServiceRequest,
   type Subscription,
 } from '@origintrail-official/dkg-chain';
+import { SOFT_CEILING_PERCENT } from './auto-top-up.js';
 import { NO_FX, type Fx } from './config.js';
 import type { BuyerLedger } from './buyer-ledger.js';
 import { exposureOf, isKept, type HeldReceipt, type OpenReceipt, type UnresolvedReceipt } from './gateway-book.js';
@@ -108,8 +109,6 @@ import {
   type ServeUsage,
 } from './wire.js';
 
-/** Calls stop at this share of a budget's value. */
-const SOFT_CEILING_PERCENT = 95n;
 /** How long a request may wait for its seller. */
 const REQUEST_LIFETIME_SECONDS = 600;
 /**

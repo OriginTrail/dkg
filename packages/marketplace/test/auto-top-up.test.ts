@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: Apache-2.0
+/**
+ * The automatic top-up's decision, as pure functions: when a budget is due,
+ * how much is added, which budgets join one top-up, and the limit per epoch,
+ * which does not grow with the top-ups it allows.
+ */
+import { describe, expect, it } from 'vitest';
+import {
+  DEFAULT_TOP_UP_LIMIT,
+  TOP_UP_MIN_SECONDS,
+  decideTopUps,
+  limitLeft,
+  rateOf,
+  roomOf,
+  topUpLeadSeconds,
+  topUpLimitBps,
+  topUpOutlook,
+  type BudgetUse,
+  type TopUpTimes,
+} from '../src/auto-top-up.js';
+
+const TRAC = 10n ** 18n;
+const DAY = 86_400;
+const A = `0x${'0a'.repeat(32)}`;
+const B = `0x${'0b'.repeat(32)}`;
+const C = `0x${'0c'.repeat(32)}`;
+/** A wei-a-second rate: 86.4 TRAC a day. */
+const RATE = 10n ** 15n;
+
+/** A 30-day epoch, 18 days in, the subscription funded at its start; the sellers stop 4 minutes before its end. */
+const times = (over: Partial<TopUpTimes> = {}): TopUpTimes =>
+  ({ now: 18 * DAY, epochStartsAt: 0, endsAt: 30 * DAY, startsAt: 0, stopAt: 30 * DAY - 240, ...over });
+
+/** A budget of `value` that spent `RATE` a second since its subscription began, all landed, no top-up yet. */
+const use = (over: Partial<BudgetUse> = {}): BudgetUse => ({
+  serviceId: A,
+  value: 1_700n * TRAC,
+  used: RATE * BigInt(18 * DAY),
+  held: 0n,
+  recent: 0n,
+  largestCall: TRAC,
+  own: over.value ?? 1_700n * TRAC,
+  toppedUp: 0n,
+  ...over,
+});
+
+const gross = (room: bigint) => (room * 100n + 94n) / 95n;
+
+describe('the automatic top-up decision', () => {
+  it('reads the limit as a share of the own amount, one by default, and scales the lead time to the epoch', () => {
+    expect(topUpLimitBps(undefined)).toBe(BigInt(DEFAULT_TOP_UP_LIMIT * 10_000));
+    expect(topUpLimitBps(0)).toBe(0n);
+    expect(topUpLimitBps(2.5)).toBe(25_000n);
+    expect(topUpLeadSeconds(30 * DAY)).toBe(DAY);
+    expect(topUpLeadSeconds(DAY)).toBe(2_880);
+    expect(topUpLeadSeconds(3_600)).toBe(TOP_UP_MIN_SECONDS);
+  });
+
+  it('counts what is left as the gateway does, and the limit from the own amount', () => {
+    expect(roomOf(use({ value: 100n * TRAC, used: 50n * TRAC, held: 20n * TRAC }))).toBe(25n * TRAC);
+    expect(roomOf(use({ value: 100n * TRAC, used: 90n * TRAC, held: 20n * TRAC }))).toBe(0n);
+    const topped = use({ value: 1_500n * TRAC, own: 1_000n * TRAC, toppedUp: 500n * TRAC });
+    expect(limitLeft(topped, 10_000n)).toBe(500n * TRAC);
+    expect(limitLeft(topped, 5_000n)).toBe(0n);
+    // One whose outcome is not known counts, though the value does not show it.
+    expect(limitLeft(use({ value: 1_001n * TRAC, own: 1_000n * TRAC, toppedUp: 600n * TRAC }), 10_000n)).toBe(400n * TRAC);
+  });
+
+  it('takes the higher of the rate so far and the last lead time’s, over at least a lead time', () => {
+    expect(rateOf(use(), times(), DAY)).toBe(RATE);
+    expect(rateOf(use({ recent: 3n * RATE * BigInt(DAY) }), times(), DAY)).toBe(3n * RATE);
+    // An hour into the subscription: its spend counts over a lead time, not the hour.
+    expect(rateOf(use({ used: RATE * 3_600n }), times({ now: 3_600 }), DAY)).toBe((RATE * 3_600n + BigInt(DAY) - 1n) / BigInt(DAY));
+  });
+
+  it('adds nothing to a budget that lasts the epoch at its rate', () => {
+    expect(decideTopUps([use({ value: 2_800n * TRAC })], times(), undefined)).toEqual({ additions: [], capped: [] });
+    // One with no calls, even empty.
+    expect(decideTopUps([use({ used: 0n, largestCall: 0n, value: TRAC })], times(), undefined).additions).toEqual([]);
+  });
+
+  it('tops up a budget that would run out within the lead time: the rest of the epoch and a lead time more', () => {
+    const b = use();
+    const room = roomOf(b);
+    expect(room).toBeLessThan(RATE * BigInt(DAY));
+    const toStop = BigInt(times().stopAt - times().now);
+    const target = RATE * (toStop + BigInt(DAY));
+    const { additions, capped } = decideTopUps([b], times(), undefined);
+    expect(capped).toEqual([]);
+    expect(additions).toEqual([{ serviceId: A, value: gross(target - room) }]);
+    // What its calls can use then lasts to the stop, at that rate, with a lead time to spare.
+    expect(roomOf({ ...b, value: b.value + additions[0]!.value })).toBeGreaterThanOrEqual(target);
+  });
+
+  it('sees a burst at once through the last lead time’s rate', () => {
+    const calm = use({ value: 2_000n * TRAC });
+    expect(decideTopUps([calm], times(), undefined).additions).toEqual([]);
+    const burst = { ...calm, recent: 400n * TRAC };
+    expect(decideTopUps([burst], times(), undefined).additions).toHaveLength(1);
+  });
+
+  it('never adds a trickle: at least a tenth of the own amount', () => {
+    // Two hours before the stop, short by a little.
+    const late = times({ now: 30 * DAY - 240 - 7_200 });
+    const b = use({ value: 3_000n * TRAC, used: 3_000n * TRAC * 95n / 100n - RATE * 3_600n });
+    const { additions } = decideTopUps([b], late, undefined);
+    expect(additions).toEqual([{ serviceId: A, value: 300n * TRAC }]);
+  });
+
+  it('lets the largest call through', () => {
+    // A slow budget with a large call: the rest of the epoch needs far less than the call.
+    const b = use({ value: 100n * TRAC, used: 94n * TRAC, largestCall: 400n * TRAC });
+    const { additions } = decideTopUps([b], times(), 10);
+    expect(additions).toEqual([{ serviceId: A, value: 420n * TRAC }]);
+    expect(roomOf({ ...b, value: b.value + additions[0]!.value })).toBe(400n * TRAC);
+  });
+
+  it('sends one top-up for every budget due, those due within two lead times joining it', () => {
+    const due = use({ serviceId: A });
+    // A day and a half left at its rate: not due alone, but it joins.
+    const used = RATE * BigInt(18 * DAY);
+    const soon = use({ serviceId: B, value: ((used + (RATE * BigInt(DAY) * 3n) / 2n) * 100n) / 95n });
+    expect(roomOf(soon)).toBeGreaterThan(RATE * BigInt(DAY));
+    const later = use({ serviceId: C, value: 3_000n * TRAC });
+    expect(decideTopUps([soon, later], times(), undefined).additions).toEqual([]);
+    const { additions } = decideTopUps([due, soon, later], times(), undefined);
+    expect(additions.map((a) => a.serviceId)).toEqual([A, B]);
+  });
+
+  it('stays within the limit, which does not grow with the top-ups it allows', () => {
+    const b = use({ value: 1_000n * TRAC, used: 910n * TRAC, recent: 0n });
+    const first = decideTopUps([b], times(), undefined).additions[0]!.value;
+    expect(first).toBeLessThanOrEqual(1_000n * TRAC);
+    // Spending then runs at ten times the rate: the second top-up is what the limit leaves.
+    const after: BudgetUse = { ...b, value: b.value + first, own: b.value, toppedUp: first, used: b.value + first - TRAC, recent: 10n * RATE * BigInt(DAY) };
+    const second = decideTopUps([after], times(), undefined);
+    expect(second.additions).toEqual([{ serviceId: A, value: 1_000n * TRAC - first }]);
+    const spent: BudgetUse = { ...after, value: after.value + (1_000n * TRAC - first), toppedUp: 1_000n * TRAC };
+    expect(decideTopUps([spent], times(), undefined)).toEqual({ additions: [], capped: [A] });
+    // A limit of two leaves room for more of the same budget.
+    expect(decideTopUps([spent], times(), 2).additions).toHaveLength(1);
+  });
+
+  it('adds nothing with the limit at 0, nor within 15 minutes of the stop', () => {
+    expect(decideTopUps([use()], times(), 0)).toEqual({ additions: [], capped: [] });
+    const nearlyOut = use({ used: 1_615n * TRAC - TRAC / 10n });
+    expect(decideTopUps([nearlyOut], times({ now: 30 * DAY - 240 - TOP_UP_MIN_SECONDS + 1 }), undefined)).toEqual({ additions: [], capped: [] });
+    expect(decideTopUps([nearlyOut], times({ now: 30 * DAY - 240 - TOP_UP_MIN_SECONDS }), undefined).additions).toHaveLength(1);
+  });
+
+  it('says when a budget runs out at its rate, and when it is topped up', () => {
+    expect(topUpOutlook(use({ used: 0n, recent: 0n }), times(), undefined)).toBeNull();
+    expect(topUpOutlook(use({ value: 2_800n * TRAC }), times(), undefined)).toBeNull();
+    const b = use({ value: 1_800n * TRAC });
+    const runsOutAt = times().now + Number(roomOf(b) / RATE);
+    expect(topUpOutlook(b, times(), undefined)).toEqual({ runsOutAt, topUpAt: runsOutAt - DAY });
+    expect(topUpOutlook(use(), times(), undefined)?.topUpAt).toBe(times().now);
+    expect(topUpOutlook(use({ own: 850n * TRAC, toppedUp: 850n * TRAC }), times(), undefined)?.topUpAt).toBeNull();
+    expect(topUpOutlook(use(), times(), 0)?.topUpAt).toBeNull();
+    const nearlyOut = use({ used: 1_615n * TRAC - TRAC / 10n });
+    expect(topUpOutlook(nearlyOut, times({ now: 30 * DAY - 600 }), undefined)).toEqual({ runsOutAt: expect.any(Number), topUpAt: null });
+  });
+});
