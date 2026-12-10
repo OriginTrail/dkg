@@ -59,7 +59,7 @@ const filter = ({ className, disabled }: Cell, selected: boolean) => (
 );
 
 const ROWS: MatrixRow[] = [
-  ...(['primary', 'secondary', 'ghost', 'danger', 'swm', 'vm'] as const).map(buttonRow),
+  ...(['primary', 'secondary', 'ghost', 'link', 'danger', 'swm', 'vm'] as const).map(buttonRow),
   {
     name: 'Button: icon',
     states: WITH_LOADING,

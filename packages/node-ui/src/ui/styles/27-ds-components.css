@@ -186,6 +186,24 @@
   border-color: color-mix(in srgb, var(--accent-primary) 86%, var(--bg-root));
 }
 
+/* Link — a button that reads as a link (DESIGN.md, Button): the link look, no box */
+.ds-btn.ds-link {
+  height: auto;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-link);
+  font-weight: inherit;
+  line-height: inherit;
+  text-decoration: underline;
+  text-decoration-color: var(--link-underline);
+}
+.ds-btn.ds-link:is(:hover, .dsp-hover):not(:disabled) {
+  background: transparent;
+  text-decoration-color: var(--text-link);
+}
+
 /* Ghost — no chrome until hover */
 .ds-btn.ds-ghost {
   background: transparent;

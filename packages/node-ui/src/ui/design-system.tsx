@@ -117,6 +117,7 @@ const BUTTONS: Array<[ButtonVariant, string, string]> = [
   ['primary', 'Create graph', 'The one main action in a view'],
   ['secondary', 'Import', 'Default'],
   ['ghost', 'Cancel', 'Low emphasis: toolbars, dismiss'],
+  ['link', 'Show details', 'Reads as a link: a disclosure or a step to go back to'],
   ['danger', 'Delete', 'Destructive: red outline, never a red fill'],
   ['swm', 'Share to SWM', 'Moves knowledge into Shared Memory'],
   ['vm', 'Publish to VM', 'The only purple fill: commits to Verifiable Memory'],

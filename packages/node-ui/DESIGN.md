@@ -145,18 +145,19 @@ Two parts of larger components sit off this scale on purpose: a tab's close mark
 
 ### Button
 
-`<Button variant size icon>`, the only button. Existing markup can use the classes it renders directly: `ds-btn` plus `ds-primary` / `ds-ghost` / `ds-danger` / `ds-swm` / `ds-vm`, and `ds-sm` / `ds-lg` / `ds-icon`.
+`<Button variant size icon>`, the only button. Existing markup can use the classes it renders directly: `ds-btn` plus `ds-primary` / `ds-ghost` / `ds-link` / `ds-danger` / `ds-swm` / `ds-vm`, and `ds-sm` / `ds-lg` / `ds-icon`.
 
 | Variant | Use |
 |---|---|
 | `primary` | The single main action in a view. At most one per view. |
 | `secondary` | Default. |
 | `ghost` | Low emphasis: toolbars, dismiss, icon buttons. |
+| `link` | A button that reads as a link: the link look (text colour, underline), no box. For a disclosure in a line of text (error details) or a finished step to go back to. |
 | `danger` | Destructive. Red outline, red tint on hover, never a red fill. |
 | `swm` | Share to Shared Working Memory (cyan tint). |
 | `vm` | Publish to Verifiable Memory (the one purple fill). |
 
-Sizes `sm` 24 (11px text), `md` 32 (default, 12px text), `lg` 40. `icon` makes it square; an icon-only button always has an `aria-label`. Text that acts like a button is a `ghost` button, not a bare `<button>`. A button keeps at least 8px from the text above or below it.
+Sizes `sm` 24 (11px text), `md` 32 (default, 12px text), `lg` 40. `icon` makes it square; an icon-only button always has an `aria-label`. Text that acts like a button is a `ghost` or `link` button, not a bare `<button>`. A button keeps at least 8px from the text above or below it.
 
 ### Icons
 
