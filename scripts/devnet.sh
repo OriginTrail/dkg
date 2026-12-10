@@ -56,6 +56,11 @@
 #                 Keep each node's shipped chain RPC request budget. By default
 #                 (`local`) nodes get a budget sized for the one local chain
 #                 they share: see devnet_chain_config_block.
+#   DEVNET_OXIGRAPH_CACHE_DIR
+#                 Folder that keeps the managed Oxigraph server binary for every
+#                 devnet on this machine, across `clean` (default:
+#                 ${XDG_CACHE_HOME:-~/.cache}/dkg-devnet/oxigraph). Set it to an
+#                 empty value to have each node download its own copy.
 #
 set -euo pipefail
 
@@ -66,6 +71,7 @@ NUM_NODES="${2:-6}"
 NUM_CORE_NODES="${NUM_CORE_NODES:-4}"
 API_PORT_BASE="${API_PORT_BASE:-9201}"
 LIBP2P_PORT_BASE="${LIBP2P_PORT_BASE:-10001}"
+DEVNET_OXIGRAPH_CACHE_DIR="${DEVNET_OXIGRAPH_CACHE_DIR-${XDG_CACHE_HOME:-$HOME/.cache}/dkg-devnet/oxigraph}"
 UI_PORT="${UI_PORT:-5173}"
 UI_NODE_ID="${UI_NODE_ID:-1}"
 UI_PIDFILE="$DEVNET_DIR/node-ui.pid"
@@ -1022,6 +1028,65 @@ cmd_prepare_version() {
   prepare_version "${2:-prev}"
 }
 
+# A node on the managed `oxigraph-server` backend runs the pinned Oxigraph
+# server binary from <home>/oxigraph. It downloads the binary from GitHub when
+# the file is missing, with a 120 s limit, and checks its SHA-256 before every
+# use. `clean` wipes the homes, so each run downloaded the binary once per node,
+# and a slow GitHub failed the devnet start. start_node copies the binaries kept
+# in DEVNET_OXIGRAPH_CACHE_DIR into a home before its node starts, and keeps the
+# node's copy once the node is up, by which time the node has checked it. A copy
+# that fails the node's check is downloaded again, as before.
+#
+# Prints the folder the node's managed server binary lives in, or nothing when
+# the node runs another backend or names its own cache folder.
+node_managed_oxigraph_dir() {
+  local node_dir="$DEVNET_DIR/node$1"
+  [ -f "$node_dir/config.json" ] || return 0
+  NODE_DIR="$node_dir" node -e '
+    const { join } = require("path");
+    const cfg = JSON.parse(require("fs").readFileSync(join(process.env.NODE_DIR, "config.json"), "utf8"));
+    if (cfg.store?.backend === "oxigraph-server" && !cfg.store.options?.cacheDir) {
+      console.log(join(process.env.NODE_DIR, "oxigraph"));
+    }
+  ' 2>/dev/null || true
+}
+
+seed_node_oxigraph_cache() {
+  local node_num="$1" dir file
+  [ -n "$DEVNET_OXIGRAPH_CACHE_DIR" ] || return 0
+  dir=$(node_managed_oxigraph_dir "$node_num")
+  [ -n "$dir" ] || return 0
+  for file in "$DEVNET_OXIGRAPH_CACHE_DIR"/oxigraph-v*; do
+    [ -f "$file" ] || continue
+    case "$file" in *.tmp) continue ;; esac
+    [ -e "$dir/${file##*/}" ] && continue
+    if mkdir -p "$dir" && cp "$file" "$dir/${file##*/}"; then
+      log "Node $node_num: copied ${file##*/} from $DEVNET_OXIGRAPH_CACHE_DIR"
+    fi
+  done
+}
+
+keep_node_oxigraph_cache() {
+  local node_num="$1" dir file kept tmp
+  [ -n "$DEVNET_OXIGRAPH_CACHE_DIR" ] || return 0
+  dir=$(node_managed_oxigraph_dir "$node_num")
+  [ -n "$dir" ] || return 0
+  for file in "$dir"/oxigraph-v*; do
+    [ -f "$file" ] || continue
+    case "$file" in *.tmp) continue ;; esac
+    kept="$DEVNET_OXIGRAPH_CACHE_DIR/${file##*/}"
+    cmp -s "$file" "$kept" && continue
+    # Copy beside the kept file, then rename, so another devnet never copies
+    # a half-written binary from the kept folder.
+    tmp="$DEVNET_OXIGRAPH_CACHE_DIR/.${file##*/}.$$.tmp"
+    if mkdir -p "$DEVNET_OXIGRAPH_CACHE_DIR" && cp "$file" "$tmp" && mv -f "$tmp" "$kept"; then
+      log "Node $node_num: kept ${file##*/} in $DEVNET_OXIGRAPH_CACHE_DIR"
+    else
+      rm -f "$tmp"
+    fi
+  done
+}
+
 start_node() {
   local node_num="$1"
   local node_dir="$DEVNET_DIR/node${node_num}"
@@ -1097,6 +1162,7 @@ start_node() {
 
   # Remove any stale daemon.pid so the CLI doesn't think it's already running
   rm -f "$node_dir/daemon.pid"
+  seed_node_oxigraph_cache "$node_num"
 
   log "Starting node $node_num..."
   # DKG_WALLETS_NO_MIGRATE=1: this harness writes a plaintext wallets.json with
@@ -1168,6 +1234,8 @@ start_node() {
 
   if [ "$ready" = false ]; then
     log "WARNING: Node $node_num not ready after ${max_wait}s (check $node_dir/daemon.log and $node_dir/console.log)"
+  else
+    keep_node_oxigraph_cache "$node_num"
   fi
 
   # Save THIS node's multiaddr so (a) node 1 serves as the universal relay and
