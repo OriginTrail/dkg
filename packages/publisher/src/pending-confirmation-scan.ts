@@ -16,10 +16,7 @@ export interface PendingConfirmationCheckpoint {
 export interface ConfirmationRecoveryPlan {
   readonly checkpoint: PendingConfirmationCheckpoint;
   readonly lastBlock: number;
-  readonly requiresLiveBoundary: boolean;
-  readonly requiresLiveCompletion: boolean;
-  readonly resetPastHead: number;
-  complete(): PendingConfirmationCheckpoint;
+
 }
 
 /** Own admission rewinds, sweep completion and expiry protection in one policy. */
@@ -27,7 +24,6 @@ export function planPendingConfirmationRecovery(
   scan: PendingConfirmationScan,
   previous: PendingConfirmationCheckpoint | undefined,
   lastBlock: number,
-  onCaughtUp: (revision: number) => void,
 ): ConfirmationRecoveryPlan {
   let checkpoint: PendingConfirmationCheckpoint;
   if (!previous || (previous.completed && previous.revision !== scan.revision)) {
@@ -44,11 +40,5 @@ export function planPendingConfirmationRecovery(
     lastBlock = Math.max(lastBlock, scan.fromBlock - 1);
     checkpoint = { ...previous, fromBlock, observedRevision: scan.revision };
   }
-  return {
-    checkpoint, lastBlock, requiresLiveBoundary: true, requiresLiveCompletion: true, resetPastHead: 0,
-    complete: () => {
-      onCaughtUp(checkpoint.revision);
-      return { ...checkpoint, completed: true };
-    },
-  };
+  return { checkpoint, lastBlock };
 }

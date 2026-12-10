@@ -94,12 +94,20 @@ export type ChainEventPollerLaneSpec = ChainEventPollerLaneSchedule & (
   } }
 );
 
+/** The pending input is normalized once; runtime has one cursor strategy. */
+type RuntimeCursorStrategy = Exclude<ChainEventPollerLaneCursorStrategy, { kind: 'pending-confirmations' }>
+  | {
+    readonly kind: 'pending-confirmations';
+    readonly legacyAggregateCursor: false;
+    readonly plan: ConfirmationRecoveryPlan;
+    onCaughtUp(revision: number): void;
+  };
+
 interface ChainEventPollerLaneRuntime {
   spec: ChainEventPollerLaneSpec;
   state: ChainEventPollerLaneState;
   eventTypes: string[];
-  cursorStrategy: ChainEventPollerLaneCursorStrategy;
-  recovery?: ConfirmationRecoveryPlan;
+  cursorStrategy: RuntimeCursorStrategy;
 }
 
 interface ChainEventPollerLaneScanResult {
@@ -206,7 +214,7 @@ export class ChainEventLaneRunner {
         // Independent cursors settle under their own lease before a later
         // lane's scan or validation can outlast this index revision.
         await this.persistLaneScanResult(result, now, ctx, signal);
-        await this.reportCaughtUp(result, signal);
+        await this.reportCaughtUp(result, now, ctx, signal);
       } else {
         scanResults.push(result);
       }
@@ -214,23 +222,30 @@ export class ChainEventLaneRunner {
     signal?.throwIfAborted();
     const currentResults = await this.revalidateScanResults(scanResults, now, ctx, signal);
     await this.persistAggregateScanResults(currentResults, activeLanes, now, ctx, signal);
-    for (const result of currentResults) await this.reportCaughtUp(result, signal);
+    for (const result of currentResults) await this.reportCaughtUp(result, now, ctx, signal);
   }
 
-  private async reportCaughtUp(result: ChainEventPollerLaneScanResult, signal?: AbortSignal): Promise<void> {
+  private async reportCaughtUp(result: ChainEventPollerLaneScanResult, now: number, ctx: OperationContext, signal?: AbortSignal): Promise<void> {
     const strategy = result.lane.cursorStrategy;
     if (!result.caughtUp || !strategy.onCaughtUp) return;
     signal?.throwIfAborted();
     // A conservative index horizon is not the live head. Expiry protection
     // must survive until the scan covers the chain, including a no-work page.
-    if (result.lane.recovery?.requiresLiveCompletion && result.lease !== undefined) {
+    let reachedLiveHead = true;
+    if (strategy.kind === 'pending-confirmations' && result.lease !== undefined) {
       const liveHead = await this.readLiveHead(signal);
-      if (liveHead === undefined || result.blockNumber < liveHead) return;
+      reachedLiveHead = liveHead !== undefined && result.blockNumber >= liveHead;
     }
-    if (result.lease !== undefined && !await this.eventScanLeaseHolds(result.lease)) return;
+    if (result.lease !== undefined && !await this.eventScanLeaseHolds(result.lease)) {
+      if (result.stateBefore) this.retireScanResult(result, result.stateBefore, now, ctx, 'recovery completion');
+      return;
+    }
+    if (!reachedLiveHead) return;
     signal?.throwIfAborted();
-    if (result.lane.recovery) result.lane.state.recoveryCheckpoint = result.lane.recovery.complete();
-    else if (strategy.kind !== 'pending-confirmations') strategy.onCaughtUp();
+    if (strategy.kind === 'pending-confirmations') {
+      strategy.onCaughtUp(strategy.plan.checkpoint.revision);
+      result.lane.state.recoveryCheckpoint = { ...strategy.plan.checkpoint, completed: true };
+    } else strategy.onCaughtUp();
   }
 
   private async readLiveHead(signal?: AbortSignal): Promise<number | undefined> {
@@ -261,7 +276,7 @@ export class ChainEventLaneRunner {
         ) {
           // Pending recovery must reach a live boundary. A permanently lagging
           // index is an optimization, never a reason to retain data forever.
-          if (lane.recovery?.requiresLiveBoundary) {
+          if (lane.cursorStrategy.kind === 'pending-confirmations') {
             const liveHead = await readLiveHead();
             if (liveHead !== undefined && liveHead > lease.throughBlockNumber) return { head: liveHead };
           }
@@ -288,21 +303,22 @@ export class ChainEventLaneRunner {
       if (!spec.enabled()) return [];
       const eventTypes = [...spec.eventTypes()];
       if (eventTypes.length === 0) return [];
-      const cursorStrategy = spec.cursorStrategy();
+      const input = spec.cursorStrategy();
       const state = this.stateFor(spec.name);
-      const recovery = cursorStrategy.kind === 'pending-confirmations'
-        ? planPendingConfirmationRecovery(cursorStrategy, state.recoveryCheckpoint, state.lastBlock, cursorStrategy.onCaughtUp)
-        : undefined;
+      const cursorStrategy: RuntimeCursorStrategy = input.kind === 'pending-confirmations'
+        ? { kind: input.kind, legacyAggregateCursor: false, onCaughtUp: input.onCaughtUp,
+          plan: planPendingConfirmationRecovery(input, state.recoveryCheckpoint, state.lastBlock) }
+        : input;
       return [{
         spec,
-        state, recovery,
+        state,
         eventTypes,
         cursorStrategy,
       }];
     });
   }
 
-  private liveSeedLookbackBlocks(strategy: ChainEventPollerLaneCursorStrategy): number {
+  private liveSeedLookbackBlocks(strategy: RuntimeCursorStrategy): number {
     const lookback = strategy.kind === 'live-tail'
       ? strategy.liveSeedLookbackBlocks ?? DEFAULT_LIVE_SEED_LOOKBACK_BLOCKS
       : DEFAULT_LIVE_SEED_LOOKBACK_BLOCKS;
@@ -472,10 +488,10 @@ export class ChainEventLaneRunner {
       return { lane, blockNumber: state.lastBlock, advanced: false };
     }
 
-    if (lane.recovery) {
-      state.lastBlock = lane.recovery.lastBlock;
+    if (lane.cursorStrategy.kind === 'pending-confirmations') {
+      state.lastBlock = lane.cursorStrategy.plan.lastBlock;
       state.headKnown = true;
-      state.recoveryCheckpoint = lane.recovery.checkpoint;
+      state.recoveryCheckpoint = lane.cursorStrategy.plan.checkpoint;
     }
 
     let justSeeded = false;
@@ -507,7 +523,7 @@ export class ChainEventLaneRunner {
     if (fromBlock > upperBound) {
       this.applyLaneSchedule(lane, { kind: 'noWork', now });
       return { lane, blockNumber: state.lastBlock, advanced: reset,
-        caughtUp: head !== undefined && state.lastBlock >= head, ...(lease ? { lease } : {}) };
+        caughtUp: head !== undefined && state.lastBlock >= head, ...(lease ? { lease, stateBefore } : {}) };
     }
 
     const filter: EventFilter = {
@@ -643,7 +659,7 @@ export class ChainEventLaneRunner {
     const pastHead = state.lastBlock;
     state.lastBlock = lane.cursorStrategy.kind === 'live-tail'
       ? Math.max(0, head - this.liveSeedLookbackBlocks(lane.cursorStrategy))
-      : lane.recovery?.resetPastHead ?? head;
+      : lane.cursorStrategy.kind === 'pending-confirmations' ? 0 : head;
     this.log.warn(
       ctx,
       `Poll lane ${lane.spec.name} cursor ${pastHead} is past chain head ${head}; reset to ${state.lastBlock}`,

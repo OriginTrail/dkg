@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { MockChainAdapter, type ChainAdapter, type OnChainPublishResult } from '@origintrail-official/dkg-chain';
+import { MockChainAdapter, type ChainAdapter, type OnChainPublishResult, type ChainEvent } from '@origintrail-official/dkg-chain';
 import { GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer, TypedEventBus, createGraphKnowledgeAssetScope,
   decodePublishAck, encodePublishRequest, knowledgeAssetLayerGraphUri, type PublishRequestMsg } from '@origintrail-official/dkg-core';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
@@ -478,28 +478,38 @@ describe('publish confirmation range and journal', () => {
     } finally { clearPending(handler); }
   });
 
-  it('keeps recovery protected if the lease retires during the final head read', async () => {
+  it('replays after lease retirement and confirms data visible only in the replacement revision', async () => {
     vi.useFakeTimers(); let valid = true; let reads = 0; let retire = true;
-    let rows = [journalEntry({ createdAt: Date.now() })];
-    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), {
+    const entry = journalEntry({ createdAt: Date.now(), rootEntities: ['urn:lease-data'] });
+    let rows = [entry]; const events: ChainEvent[] = [];
+    const store = new OxigraphStore();
+    const handler = new PublishHandler(store, new TypedEventBus(), {
       journal: { load: async () => rows, save: async (next: JournalEntry[]) => { rows = next; } } as never,
     });
-    const { adapter } = makeChain({ head: 200,
+    const { adapter, filters } = makeChain({ head: 200, events,
       eventScanLease: () => ({ throughBlockNumber: 200, holds: async () => valid }),
     });
     adapter.getBlockNumber = async () => { if (++reads === 2 && retire) valid = false; return 200; };
     const owner = new ChainEventPoller({ chain: adapter, publishHandler: handler });
     try {
+      await store.insert([{ subject: 'urn:lease-data', predicate: 'urn:p', object: '"retained"',
+        graph: `did:dkg:context-graph:${entry.contextGraphId}/data` }]);
       await handler.restorePendingPublishes(); await poll(owner);
       expect(reads).toBe(2);
       await vi.advanceTimersByTimeAsync(3_600_001);
       await (handler as unknown as { journalWriteQueue: Promise<void> }).journalWriteQueue;
       expect(rows[0].awaitingConfirmationRecovery).toBe(true);
       expect(handler.hasPendingPublishes).toBe(true);
+      events.push({ type: 'KCCreated', blockNumber: 150, data: { merkleRoot: entry.expectedMerkleRoot,
+        publisherAddress: entry.expectedPublisherAddress, startKAId: '1', endKAId: '1' } });
       retire = false; valid = true; await poll(owner);
-      await vi.advanceTimersByTimeAsync(60_000);
+      expect(filters[1]).toMatchObject({ fromBlock: 1, toBlock: 200 });
+      await expect(store.query(`ASK { GRAPH <did:dkg:context-graph:${entry.contextGraphId}/_meta> {
+        <${entry.ual}> <http://dkg.io/ontology/status> "confirmed" } }`)).resolves.toMatchObject({ value: true });
       expect(handler.hasPendingPublishes).toBe(false);
-    } finally { clearPending(handler); }
+      await vi.advanceTimersByTimeAsync(60_000);
+      await expect(store.query('ASK { GRAPH ?g { <urn:lease-data> <urn:p> "retained" } }')).resolves.toMatchObject({ value: true });
+    } finally { clearPending(handler); await store.close(); }
   });
 
   it('releases expiration only after the current admission revision reaches the head', async () => {
