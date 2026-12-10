@@ -1,4 +1,4 @@
-import { pendingPublishJournalEntry, type PendingPublish } from './pending-publish.js';
+import { pendingPublishJournalEntry, PendingPublishRegistry } from './pending-publish.js';
 import { resolvePublishConfirmationBound, validPublishConfirmationBound } from './publish-confirmation-bound.js';
 import { hasValidGraphScopedContent, isGraphPublishAccessPolicy, resolveGraphPublishAccess } from './graph-publish-envelope.js';
 import type { TripleStore, Quad } from '@origintrail-official/dkg-storage';
@@ -139,8 +139,7 @@ export class PublishHandler {
   private readonly chainAdapter?: ChainAdapter;
   private readonly signingKey?: Uint8Array;
   private readonly nodeIdentityId?: bigint;
-  private readonly pendingPublishes = new Map<string, PendingPublish>();
-  private pendingRevision = 0;
+  private readonly pendingPublishes = new PendingPublishRegistry();
   private readonly log = new Logger('PublishHandler');
   private readonly journal?: PublishJournal;
 
@@ -184,12 +183,16 @@ export class PublishHandler {
 
   /** New pending work invalidates any scan that ran before it was accepted. */
   get pendingConfirmationScan(): { fromBlock: number; revision: number } {
-    let fromBlock = Number.MAX_SAFE_INTEGER;
-    for (const pending of this.pendingPublishes.values()) {
-      const bound = pending.confirmationBlockLowerBound;
-      fromBlock = Math.min(fromBlock, validPublishConfirmationBound(bound) ? bound : 1);
-    }
-    return { fromBlock: fromBlock === Number.MAX_SAFE_INTEGER ? 1 : fromBlock, revision: this.pendingRevision };
+    return this.pendingPublishes.confirmationScan;
+  }
+
+  trackPendingConfirmationRecovery(): void {
+    this.pendingPublishes.trackRecovery();
+    if (this.hasPendingPublishes) this.persistJournal();
+  }
+
+  completePendingConfirmationRecovery(revision: number): void {
+    if (this.pendingPublishes.completeRecovery(revision)) this.persistJournal();
   }
 
   /**
@@ -245,7 +248,6 @@ export class PublishHandler {
       this.log.info(opCtx, `Publish ${ual} already confirmed, skipping duplicate confirmation`);
       clearTimeout(pending.timeout);
       this.pendingPublishes.delete(ual);
-      this.pendingRevision++;
       this.persistJournal();
       return true;
     }
@@ -332,7 +334,6 @@ export class PublishHandler {
     }
 
     this.pendingPublishes.delete(ual);
-    this.pendingRevision++;
     this.persistJournal();
     return true;
   }
@@ -478,7 +479,6 @@ export class PublishHandler {
         restoredFromJournal: false,
         confirmationBlockLowerBound,
       });
-      this.pendingRevision++;
       this.persistJournal();
 
       // Track owned entities
@@ -661,7 +661,6 @@ export class PublishHandler {
             subGraphName: graphPublish.subGraphName,
           },
         });
-        this.pendingRevision++;
         this.persistJournal();
         return 'applied' as const;
       },
@@ -740,9 +739,10 @@ export class PublishHandler {
     dataQuads: Quad[],
     metadataQuads: Quad[],
   ): Promise<void> {
+    if (this.pendingPublishes.deferExpiry(ual,
+      () => this.expireTentativePublish(ual, contextGraphId, dataQuads, metadataQuads))) return;
     const ctx = createOperationContext('publish');
     this.pendingPublishes.delete(ual);
-    this.pendingRevision++;
     this.persistJournal();
     try {
       if (await this.isPublishConfirmed(ual, contextGraphId)) {
@@ -801,7 +801,7 @@ export class PublishHandler {
 
       const elapsed = Date.now() - entry.createdAt;
       const remaining = PublishHandler.TENTATIVE_TIMEOUT_MS - elapsed;
-      if (remaining <= 0) {
+      if (remaining <= 0 && entry.awaitingConfirmationRecovery !== true) {
         this.log.info(ctx, `Journal entry expired, skipping: ${entry.ual}`);
         expired++;
         continue;
@@ -822,7 +822,7 @@ export class PublishHandler {
 
       const timeout = setTimeout(
         () => this.expireRestoredPublish(entry.ual),
-        remaining,
+        Math.max(1, remaining),
       );
 
       this.pendingPublishes.set(entry.ual, {
@@ -839,6 +839,7 @@ export class PublishHandler {
         rootEntities: entry.rootEntities ?? [],
         createdAt: entry.createdAt,
         restoredFromJournal: true,
+        awaitingConfirmationRecovery: entry.awaitingConfirmationRecovery === true,
         ...(validPublishConfirmationBound(entry.confirmationBlockLowerBound)
           ? { confirmationBlockLowerBound: entry.confirmationBlockLowerBound } : {}),
         ...(entry.contentScopeVersion === GRAPH_KA_CONTENT_SCOPE_VERSION
@@ -866,11 +867,10 @@ export class PublishHandler {
             })()
           : {}),
       });
-      this.pendingRevision++;
       restored++;
     }
 
-    if (expired > 0 || skippedInvalid > 0) {
+    if ((restored > 0 && this.pendingPublishes.tracksRecovery) || expired > 0 || skippedInvalid > 0) {
       this.persistJournal();
     }
 
@@ -881,10 +881,10 @@ export class PublishHandler {
   }
 
   private async expireRestoredPublish(ual: string): Promise<void> {
+    if (this.pendingPublishes.deferExpiry(ual, () => this.expireRestoredPublish(ual))) return;
     const ctx = createOperationContext('publish');
     const pending = this.pendingPublishes.get(ual);
     this.pendingPublishes.delete(ual);
-    this.pendingRevision++;
     this.persistJournal();
 
     if (pending) {

@@ -22,6 +22,8 @@ export interface JournalEntry {
   createdAt: number;
   /** Verified receipt height; absent legacy entries require a safe historical scan. */
   confirmationBlockLowerBound?: number;
+  /** Expiry waits for the interrupted confirmation scan, including across restart. */
+  awaitingConfirmationRecovery?: boolean;
 }
 
 const JOURNAL_FILENAME = 'pending-publishes.json';

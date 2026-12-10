@@ -30,7 +30,6 @@ interface ChainEventPollerLaneState {
   lastBlock: number;
   headKnown: boolean;
   pendingPublishRevision?: number;
-  cursorStrategyKind?: ChainEventPollerLaneCursorStrategy['kind'];
   nextRunAtMs?: number;
   failureBackoffMs?: number;
 }
@@ -71,6 +70,8 @@ interface ChainEventPollerLaneSchedule {
   eventTypes(): readonly string[];
   cursorStrategy(): ChainEventPollerLaneCursorStrategy;
   cadenceMs: number;
+  /** In-memory completion is reported only after a fresh horizon validation. */
+  onCaughtUp?(revision: number | undefined): void;
   /**
    * Highest block this lane may persist as scanned, when its dispatched events
    * left work that is not settled yet. The lane keeps scanning past it in
@@ -102,6 +103,7 @@ interface ChainEventPollerLaneScanResult {
   lane: ChainEventPollerLaneRuntime;
   blockNumber: number;
   advanced: boolean;
+  caughtUp?: boolean;
   lease?: EventScanHorizonLease;
   stateBefore?: ChainEventPollerLaneState;
 }
@@ -201,6 +203,7 @@ export class ChainEventLaneRunner {
         // Independent cursors settle under their own lease before a later
         // lane's scan or validation can outlast this index revision.
         await this.persistLaneScanResult(result, now, ctx, signal);
+        await this.reportCaughtUp(result, signal);
       } else {
         scanResults.push(result);
       }
@@ -208,6 +211,16 @@ export class ChainEventLaneRunner {
     signal?.throwIfAborted();
     const currentResults = await this.revalidateScanResults(scanResults, now, ctx, signal);
     await this.persistAggregateScanResults(currentResults, activeLanes, now, ctx, signal);
+    for (const result of currentResults) await this.reportCaughtUp(result, signal);
+  }
+
+  private async reportCaughtUp(result: ChainEventPollerLaneScanResult, signal?: AbortSignal): Promise<void> {
+    if (!result.caughtUp || !result.lane.spec.onCaughtUp) return;
+    signal?.throwIfAborted();
+    if (result.lease !== undefined && !await this.eventScanLeaseHolds(result.lease)) return;
+    signal?.throwIfAborted();
+    const strategy = result.lane.cursorStrategy;
+    result.lane.spec.onCaughtUp(strategy.kind === 'pending-confirmations' ? strategy.revision : undefined);
   }
 
   private async readLiveHead(signal?: AbortSignal): Promise<number | undefined> {
@@ -447,7 +460,6 @@ export class ChainEventLaneRunner {
       state.headKnown = true;
       state.pendingPublishRevision = lane.cursorStrategy.revision;
     }
-    this.applyCursorStrategyTransition(lane, head, ctx);
 
     let justSeeded = false;
     if (head != null && !state.headKnown) {
@@ -477,7 +489,8 @@ export class ChainEventLaneRunner {
 
     if (fromBlock > upperBound) {
       this.applyLaneSchedule(lane, { kind: 'noWork', now });
-      return { lane, blockNumber: state.lastBlock, advanced: reset };
+      return { lane, blockNumber: state.lastBlock, advanced: reset,
+        caughtUp: head !== undefined && state.lastBlock >= head, ...(lease ? { lease } : {}) };
     }
 
     const filter: EventFilter = {
@@ -579,6 +592,7 @@ export class ChainEventLaneRunner {
       // A reset cursor is saved even when its range then fails, so a restart
       // does not reload the one past the chain.
       advanced: advanced || reset,
+      caughtUp: advanced && caughtUp,
       ...(advanced && lease !== undefined ? { lease, stateBefore } : {}),
     };
   }
@@ -701,7 +715,7 @@ export class ChainEventLaneRunner {
   ): void {
     state.lastBlock = previous.lastBlock;
     state.headKnown = previous.headKnown;
-    state.cursorStrategyKind = previous.cursorStrategyKind;
+    state.pendingPublishRevision = previous.pendingPublishRevision;
     state.nextRunAtMs = previous.nextRunAtMs;
     state.failureBackoffMs = previous.failureBackoffMs;
   }
@@ -726,24 +740,4 @@ export class ChainEventLaneRunner {
     state.nextRunAtMs = outcome.now + next;
   }
 
-  private applyCursorStrategyTransition(
-    lane: ChainEventPollerLaneRuntime,
-    head: number | undefined,
-    ctx: OperationContext,
-  ): void {
-    const state = lane.state;
-    const previousStrategyKind = state.cursorStrategyKind;
-    state.cursorStrategyKind = lane.cursorStrategy.kind;
-
-    if (previousStrategyKind !== 'full-history' || lane.cursorStrategy.kind !== 'live-tail' || head == null) return;
-
-    const liveSeedBlock = Math.max(0, head - this.liveSeedLookbackBlocks(lane.cursorStrategy));
-    if (state.lastBlock >= liveSeedBlock) return;
-
-    state.lastBlock = liveSeedBlock;
-    this.log.info(
-      ctx,
-      `Re-seeded poller cursor after full-history lane cleared: lane=${lane.spec.name} head=${head} scanning from ${state.lastBlock}`,
-    );
-  }
 }

@@ -199,6 +199,7 @@ export class ChainEventPoller {
   constructor(config: ChainEventPollerConfig) {
     this.chain = config.chain;
     this.publishHandler = config.publishHandler;
+    this.publishHandler.trackPendingConfirmationRecovery();
     this.intervalMs = config.intervalMs ?? 12_000;
     this.clock = config.clock ?? (() => Date.now());
     this.onContextGraphCreated = config.onContextGraphCreated;
@@ -323,6 +324,7 @@ export class ChainEventPoller {
           kind: 'pending-confirmations', legacyAggregateCursor: false,
           ...this.publishHandler.pendingConfirmationScan,
         }),
+        onCaughtUp: revision => { if (revision !== undefined) this.publishHandler.completePendingConfirmationRecovery(revision); },
         cadenceMs: this.intervalMs,
         dispatch: (event, ctx, signal) => this.handleBatchCreated(event, ctx, signal),
       },

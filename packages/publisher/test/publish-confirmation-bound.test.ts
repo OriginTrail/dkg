@@ -100,7 +100,7 @@ describe('publish confirmation range and journal', () => {
     } finally { clearPending(handler); }
   });
 
-  it('rewinds for a later accepted publish even if the lane and persisted cursor passed its receipt', async () => {
+  it('rewinds for a later restored publish even if the lane and persisted cursor passed its receipt', async () => {
     let entries = [journalEntry({ confirmationBlockLowerBound: 100 })];
     const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), { journal: { load: async () => entries } as never });
     const { adapter, filters } = makeChain({ head: 200 });
@@ -113,6 +113,123 @@ describe('publish confirmation range and journal', () => {
       entries = [journalEntry({ ual: 'new-pending', confirmationBlockLowerBound: 50 })];
       await handler.restorePendingPublishes(); now = 12_000; await poll(owner);
       expect(filters[1].fromBlock).toBe(50);
+    } finally { clearPending(handler); }
+  });
+
+  it('restores the admission revision when a rewound scan loses its lease', async () => {
+    let entries = [journalEntry({ confirmationBlockLowerBound: 900 })];
+    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), { journal: { load: async () => entries } as never });
+    let valid = true; let expireNext = false; let now = 0;
+    const { adapter, filters } = makeChain({ head: 1_000,
+      eventScanLease: () => ({ throughBlockNumber: 1_000, holds: async () => valid }),
+      onListen: () => { if (expireNext) { expireNext = false; valid = false; } },
+      events: [{ type: 'KCCreated', blockNumber: 50, data: { merkleRoot: '0x' + '55'.repeat(32),
+        publisherAddress: author, startKAId: '1', endKAId: '1' } }],
+    });
+    const confirmed = vi.spyOn(handler, 'confirmByMerkleRoot').mockResolvedValue(true);
+    const owner = new ChainEventPoller({ chain: adapter, publishHandler: handler, clock: () => now,
+      cursorPersistence: { loadLane: async () => 999, saveLane: async () => {} } });
+    try {
+      await handler.restorePendingPublishes(); await poll(owner);
+      entries = [journalEntry({ ual: 'later-pending', confirmationBlockLowerBound: 50 })];
+      await handler.restorePendingPublishes(); now = 12_000; expireNext = true;
+      await poll(owner); expect(confirmed).not.toHaveBeenCalled();
+      valid = true; now += 60_000; await poll(owner);
+      expect(filters.map(filter => filter.fromBlock)).toEqual([900, 50, 50]);
+      expect(confirmed).toHaveBeenCalledOnce();
+    } finally { clearPending(handler); }
+  });
+
+  it.each(['legacy', 'graph'] as const)('rewinds for live %s acceptance after the same poller advanced', async kind => {
+    const id = kind === 'graph' ? (BigInt(author) << 96n) | 7n : 1n;
+    const ual = `did:dkg:mock:0/${author}/${kind === 'graph' ? 7 : 1}`;
+    const graph = kind === 'graph'
+      ? knowledgeAssetLayerGraphUri('cg', MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(ual, 1)) : '';
+    const quads = [{ subject: 'urn:live-rewind', predicate: 'urn:p', object: '"v"', graph }];
+    const merkleRoot = computeFlatKCRootV10(quads, []);
+    const { adapter, filters } = makeChain({ head: 200, events: [{ type: 'KCCreated', blockNumber: 50,
+      data: { merkleRoot: '0x' + Buffer.from(merkleRoot).toString('hex'), publisherAddress: author,
+        startKAId: id.toString(), endKAId: id.toString() } }] });
+    adapter.resolvePublishByTxHash = async () => ({ ...receipt, blockNumber: 50, merkleRoot, startKAId: id, endKAId: id });
+    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), {
+      chainAdapter: adapter, journal: { load: async () => [journalEntry({ confirmationBlockLowerBound: 100 })], save: async () => {} } as never,
+    });
+    let now = 0;
+    const owner = new ChainEventPoller({ chain: adapter, publishHandler: handler, clock: () => now });
+    const confirmed = vi.spyOn(handler, 'confirmByMerkleRoot');
+    try {
+      await handler.restorePendingPublishes(); await poll(owner);
+      expect(filters[0]).toMatchObject({ fromBlock: 100, toBlock: 200 });
+      const ack = decodePublishAck(await handler.handler(encodePublishRequest({
+        ...request, ual, contextGraphId: 'cg', startKAId: id, endKAId: id,
+        nquads: new TextEncoder().encode(`<urn:live-rewind> <urn:p> "v"${graph ? ` <${graph}>` : ''} .`),
+        kas: kind === 'graph' ? [] : [{ tokenId: 1, rootEntity: 'urn:live-rewind', privateTripleCount: 0, privateMerkleRoot: new Uint8Array() }],
+        publisherIdentity: new Uint8Array(32), publisherSignatureR: new Uint8Array(), publisherSignatureVs: new Uint8Array(),
+        ...(kind === 'graph' ? { contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION, assertionVersion: '1',
+          publicTripleCount: 1, privateTripleCount: 0, accessPolicy: 'public', allowedPeers: [] } : {}),
+      }), { toString: () => 'peer' } as never));
+      expect(ack.accepted).toBe(true);
+      expect(handler.pendingConfirmationScan.fromBlock).toBe(50);
+      now = 12_000; await poll(owner);
+      expect(filters[1].fromBlock).toBe(50);
+      expect(confirmed).toHaveBeenCalledOnce();
+      await expect(confirmed.mock.results[0]!.value).resolves.toBe(true);
+    } finally { clearPending(handler); }
+  });
+
+  it('retains a legacy publish beyond one hour until a high-block chain has been checked', async () => {
+    vi.useFakeTimers();
+    const entry = journalEntry({ createdAt: Date.now() });
+    let rows = [entry];
+    const journal = { load: async () => rows, save: async (next: JournalEntry[]) => { rows = next; } };
+    const store = new OxigraphStore();
+    const handler = new PublishHandler(store, new TypedEventBus(), { journal: journal as never });
+    const { adapter } = makeChain({ head: 20_000_000, events: [{ type: 'KCCreated', blockNumber: 19_999_999,
+      data: { merkleRoot: entry.expectedMerkleRoot, publisherAddress: entry.expectedPublisherAddress,
+        startKAId: '1', endKAId: '1' } }] });
+    const owner = new ChainEventPoller({ chain: adapter, publishHandler: handler,
+      cursorPersistence: { loadLane: async () => 19_999_990, saveLane: async () => {} } });
+    try {
+      await handler.restorePendingPublishes();
+      await vi.advanceTimersByTimeAsync(3_600_001);
+      expect(handler.hasPendingPublishes).toBe(true);
+      await (handler as unknown as { journalWriteQueue: Promise<void> }).journalWriteQueue;
+      // An interrupted recovery survives restart even after its original TTL.
+      expect(rows[0].awaitingConfirmationRecovery).toBe(true);
+      const restarted = new PublishHandler(new OxigraphStore(), new TypedEventBus(), { journal: journal as never });
+      expect(await restarted.restorePendingPublishes()).toBe(1); clearPending(restarted);
+      for (let page = 0; page < 2_223 && handler.hasPendingPublishes; page++) {
+        await poll(owner); await vi.advanceTimersByTimeAsync(12_000);
+      }
+      expect(handler.hasPendingPublishes).toBe(false);
+      const result = await store.query(`ASK { GRAPH <did:dkg:context-graph:${entry.contextGraphId}/_meta> { <${entry.ual}> <http://dkg.io/ontology/status> "confirmed" } }`);
+      expect(result).toMatchObject({ type: 'boolean', value: true });
+    } finally { clearPending(handler); await store.close(); }
+  });
+
+  it('releases expiration only after the current admission revision reaches the head', async () => {
+    vi.useFakeTimers();
+    let rows = [journalEntry({ createdAt: Date.now() })];
+    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), {
+      journal: { load: async () => rows, save: async (next: JournalEntry[]) => { rows = next; } } as never,
+    });
+    const { adapter } = makeChain({ head: 9_001 });
+    const owner = new ChainEventPoller({ chain: adapter, publishHandler: handler });
+    try {
+      await handler.restorePendingPublishes();
+      const admission = handler.pendingConfirmationScan;
+      handler.completePendingConfirmationRecovery(admission.revision - 1);
+      await vi.advanceTimersByTimeAsync(3_600_001);
+      expect(handler.hasPendingPublishes).toBe(true);
+      await poll(owner);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(handler.hasPendingPublishes).toBe(true);
+      await poll(owner);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(handler.hasPendingPublishes).toBe(false);
+      expect(handler.pendingConfirmationScan.revision).toBe(admission.revision + 1);
+      await (handler as unknown as { journalWriteQueue: Promise<void> }).journalWriteQueue;
+      expect(rows).toEqual([]);
     } finally { clearPending(handler); }
   });
 

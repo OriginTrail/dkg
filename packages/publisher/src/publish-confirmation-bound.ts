@@ -1,5 +1,5 @@
 import type { ChainAdapter } from '@origintrail-official/dkg-chain';
-import type { PublishRequestMsg } from '@origintrail-official/dkg-core';
+import { resolveWithinAbort, type PublishRequestMsg } from '@origintrail-official/dkg-core';
 import { ethers } from 'ethers';
 
 export function validPublishConfirmationBound(value: unknown): value is number {
@@ -16,10 +16,11 @@ export async function resolvePublishConfirmationBound(
   const abort = new AbortController();
   let timeout: ReturnType<typeof setTimeout> | undefined;
   try {
-    const receipt = await Promise.race([
-      chain.resolvePublishByTxHash(request.txHash!, { signal: abort.signal, skipBlockTimestamp: true }),
-      new Promise<undefined>(resolve => { timeout = setTimeout(() => { abort.abort(); resolve(undefined); }, 2_000); }),
-    ]);
+    timeout = setTimeout(() => abort.abort(), 2_000);
+    const receipt = await resolveWithinAbort(
+      signal => chain.resolvePublishByTxHash!(request.txHash!, { signal, skipBlockTimestamp: true }),
+      abort.signal,
+    );
     if (!receipt || !validPublishConfirmationBound(receipt.blockNumber)
       || receipt.txHash.toLowerCase() !== request.txHash!.toLowerCase()
       || receipt.publisherAddress.toLowerCase() !== request.publisherAddress.toLowerCase()
