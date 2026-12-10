@@ -8,7 +8,8 @@ import { Badge } from '../../../components/ds/Badge.js';
 import { copy } from '../../copy.generated.js';
 import type { Fx, Offer, Service } from '../../api/types.js';
 import { fmtMicro, fmtPrice, usdOf, usdPerMillion, type PriceUnit } from '../../amounts.js';
-import { sellerName, useMarketplaceNav } from '../../shared.js';
+import { sellerName } from '../../shared.js';
+import { useMarketplaceNav } from '../../navigation.js';
 import { useMarketplaceDraftStore } from '../../draftStore.js';
 
 /** `0.6 µTRAC/tok` and, with a reference rate, `~$0.17/1M at the reference rate`. */

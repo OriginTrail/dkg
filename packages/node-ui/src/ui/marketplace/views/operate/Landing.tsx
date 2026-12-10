@@ -13,7 +13,8 @@ import { receiptsOf, type LandingPage, type LandingSettings } from '../../api/pe
 import type { LandNowAnswer, LandingReport, LandingStop } from '../../api/types.js';
 import type { CopyKey } from '../../copy.generated.js';
 import { fmtAt, fmtHex, fmtTrac } from '../../amounts.js';
-import { ErrorCard, relAt, useLoad, useMarketplaceNav } from '../../shared.js';
+import { ErrorCard, relAt, useLoad } from '../../shared.js';
+import { useMarketplaceNav } from '../../navigation.js';
 import { rereadStatus } from '../../parts/status.js';
 import { ItemRow, StepFlow } from '../../parts/Item.js';
 import { ExternalMark } from '../../../components/ds/ExternalMark.js';

@@ -1,15 +1,13 @@
 // What the marketplace surfaces share: refusals in plain words (the code one
 // reveal deeper), the section's frame (title, fixture strip and epoch clock),
 // its off and admin-needed states, one loader hook, relative times, seller
-// names, and the hop to another marketplace tab or sub-page.
+// names. Going to another page or sub-page is navigation.ts.
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, X } from 'lucide-react';
 import { copy, type CopyKey } from './copy.generated.js';
 import { isMarketplaceError } from './api/client.js';
 import { fmtTrac, fmtTracGrouped } from './amounts.js';
 import { MARKETPLACE_PAGES } from './tabs.js';
-import { useSubpages, type Subpage, type SubpageParent } from './subpages.js';
-import { useOpenMarketplacePage } from '../lib/shellNavigation.js';
 import { PageHeader } from '../components/ds/PageHeader.js';
 import { EpochClock } from './parts/EpochClock.js';
 import { FixtureBanner } from './parts/FixtureBanner.js';
@@ -59,7 +57,7 @@ const PAGES = {
   plans: { testId: 'mkt-plans', page: MARKETPLACE_PAGES.plans, desc: 'page.plans.desc' },
   access: { testId: 'mkt-access', page: MARKETPLACE_PAGES.access, desc: 'page.access.desc' },
   operate: { testId: 'mkt-operate', page: MARKETPLACE_PAGES.operate, desc: 'page.operate.desc' },
-} as const satisfies Record<string, { testId: string; tab: { label: string }; title?: CopyKey; desc: CopyKey }>;
+} as const satisfies Record<string, { testId: string; page: { label: string }; title?: CopyKey; desc: CopyKey }>;
 
 /**
  * A Marketplace page: its frame, its page title, the fixture strip on the fixture node, and the
@@ -273,13 +271,3 @@ export function useLoad<T>(load: () => Promise<T>): Loaded<T> {
 
 /** A seller as the buyer sees it: by its identity on chain. */
 export const sellerName = (identityId: number): string => copy('seller.name', { id: identityId });
-
-/** Open another marketplace tab in the centre panel, on one of its sub-pages when named. */
-export function useMarketplaceNav(): <T extends keyof typeof MARKETPLACE_PAGES>(tab: T, sub?: T extends SubpageParent ? Subpage<T> : never) => void {
-  const open = useSubpages((s) => s.open);
-  const openMarketplacePage = useOpenMarketplacePage();
-  return (tab, sub) => {
-    if (sub !== undefined && (tab === 'browse' || tab === 'plans' || tab === 'operate')) open(tab as SubpageParent, sub as never);
-    openMarketplacePage(tab);
-  };
-}

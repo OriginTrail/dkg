@@ -4,7 +4,8 @@ import { RetryButton } from '../ds/RetryButton.js';
 import { INVENTORY_ERROR_SHORT } from '../../lib/inventory-copy.js';
 import { useLayoutStore } from '../../stores/layout.js';
 import { useTabsStore } from '../../stores/tabs.js';
-import { chooseOpenTab, chooseTab as openTab, useOpenMarketplacePage } from '../../lib/shellNavigation.js';
+import { chooseOpenTab, chooseTab as openTab } from '../../lib/shellNavigation.js';
+import { useMarketplaceNav } from '../../marketplace/navigation.js';
 import { useProjectsStore, type ContextGraph } from '../../stores/projects.js';
 import { useJourneyStore } from '../../stores/journey.js';
 import { useContextGraphDialogs } from '../../stores/contextGraphDialogs.js';
@@ -438,7 +439,7 @@ const MARKETPLACE_ROWS: { page: MarketplacePage; label: string; icon: React.Reac
 /** The NS Marketplace section. Its pages share one centre tab: a row goes to the page's address, which shows it there. */
 function MarketplaceSection({ activeTabId, open, onToggle, onOpen }: { activeTabId: string; open: boolean; onToggle: () => void; onOpen: () => void }) {
   const activePage = marketplacePageShown(activeTabId, useLocation().pathname);
-  const openMarketplacePage = useOpenMarketplacePage();
+  const openMarketplacePage = useMarketplaceNav();
   return (
     <SidebarSection
       label="NS Marketplace"

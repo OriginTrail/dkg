@@ -8,23 +8,6 @@
  */
 import { useLayoutStore } from '../stores/layout.js';
 import { useTabsStore, type CenterTab } from '../stores/tabs.js';
-import { useLocation, useNavigate } from 'react-router-dom';
-import { MARKETPLACE_PAGES, type MarketplacePage } from '../marketplace/tabs.js';
-
-/**
- * Show a marketplace page from inside the router: go to its address, which opens the one
- * marketplace tab on that page (hooks/useShellRouting). Choosing the page already on show
- * leaves the address as it is and shows the page again.
- */
-export function useOpenMarketplacePage(): (page: MarketplacePage) => void {
-  const navigate = useNavigate();
-  const { pathname } = useLocation();
-  return (page) => {
-    const path = MARKETPLACE_PAGES[page].path;
-    if (path === pathname) useLayoutStore.getState().revealCentre();
-    else navigate(path);
-  };
-}
 
 /** Open a tab, or show it again when it's the one already open. */
 export function chooseTab(tab: CenterTab): void {

@@ -14,7 +14,8 @@ import { isMarketplaceError, marketplaceApi, marketplaceGateway, needsNodeAdmin,
 import type { Budget, CatalogAnswer, Served } from '../api/types.js';
 import type { RouteStep } from '../api/pending-types.js';
 import { fmtCount, fmtTrac, pctOf } from '../amounts.js';
-import { AdminCard, ErrorCard, relAt, sellerName, useLoad, useMarketplaceNav } from '../shared.js';
+import { AdminCard, ErrorCard, relAt, sellerName, useLoad } from '../shared.js';
+import { useMarketplaceNav } from '../navigation.js';
 import { useMarketplaceDraftStore } from '../draftStore.js';
 import { priceText } from '../parts/price.js';
 import { isKnowledge, sellerLabel, serviceName, unitOf } from './browse/bits.js';

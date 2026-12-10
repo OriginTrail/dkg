@@ -79,49 +79,70 @@ export function decodePersistedTab(value: unknown): CenterTab | null {
   return { id, label, closable: true, ...(typeof icon === 'string' && icon !== '' ? { icon } : {}) };
 }
 
-/** Decode a saved list: valid records in order, each id once, ids in `seen` skipped (and added). */
-function decodeTabList(value: unknown, seen: Set<string>, limit = Infinity): CenterTab[] {
+/** A saved workspace, decoded once: typed, with valid records in order and duplicates kept. */
+interface DecodedWorkspace { tabs: CenterTab[]; activeTabId: string | null; recentlyClosed: CenterTab[]; locations: Record<string, string> }
+
+const validTabs = (value: unknown): CenterTab[] => (Array.isArray(value) ? value : [])
+  .map(decodePersistedTab).filter((tab): tab is CenterTab => tab !== null);
+
+function decodeWorkspace(record: Record<string, unknown>): DecodedWorkspace {
+  return {
+    tabs: validTabs(record.tabs),
+    activeTabId: typeof record.activeTabId === 'string' ? record.activeTabId : null,
+    recentlyClosed: validTabs(record.recentlyClosed),
+    locations: decodeLocations(record.locations),
+  };
+}
+
+/**
+ * The one migration of a workspace saved before the NS Marketplace pages shared one tab, run on
+ * the decoded workspace, before duplicates are dropped. Old per-page tabs (open and recently
+ * closed) become the one marketplace tab, which normalizing then keeps once, in the place of the
+ * first. Records the decoder rejected are already gone, so they can't count. The tab's saved
+ * address is the page of the active marketplace tab (the one tab's own id was Overview's), else
+ * of the first open one, else of the most recently closed one. A workspace with no old tab is
+ * returned as it is, so an address saved since then stands.
+ */
+function migrateMarketplaceTabs(workspace: DecodedWorkspace): DecodedWorkspace {
+  const { tabs: open, recentlyClosed: closed, activeTabId } = workspace;
+  if (![...open, ...closed].some((t) => legacyPage(t.id))) return workspace;
+  const pageOf = (id: string | null): MarketplacePage | null => (id === MARKETPLACE_TAB.id ? 'overview' : id === null ? null : legacyPage(id));
+  const activePage = open.some((t) => t.id === activeTabId) ? pageOf(activeTabId) : null;
+  const firstPage = (tabs: CenterTab[]) => tabs.map((t) => pageOf(t.id)).find((p): p is MarketplacePage => p !== null) ?? null;
+  const page = activePage ?? firstPage(open) ?? firstPage(closed) ?? 'overview';
+  const one = (t: CenterTab): CenterTab => (pageOf(t.id) ? { ...MARKETPLACE_TAB, closable: true } : t);
+  return {
+    tabs: open.map(one),
+    activeTabId: activePage ? MARKETPLACE_TAB.id : activeTabId,
+    recentlyClosed: closed.map(one),
+    locations: { ...workspace.locations, [MARKETPLACE_TAB.id]: MARKETPLACE_PAGES[page].path },
+  };
+}
+
+/** Each id once, in order; ids in `seen` are skipped (and added), and at most `limit` kept. */
+function uniqueTabs(tabs: CenterTab[], seen: Set<string>, limit = Infinity): CenterTab[] {
   const out: CenterTab[] = [];
-  for (const item of Array.isArray(value) ? value : []) {
+  for (const tab of tabs) {
     if (out.length >= limit) break;
-    const tab = decodePersistedTab(item);
-    if (!tab || seen.has(tab.id)) continue;
+    if (seen.has(tab.id)) continue;
     seen.add(tab.id);
     out.push(tab);
   }
   return out;
 }
 
-/** The valid records of a saved list, in order (duplicates kept: the generic decoder drops them). */
-const validTabs = (value: unknown): CenterTab[] => (Array.isArray(value) ? value : [])
-  .map(decodePersistedTab).filter((tab): tab is CenterTab => tab !== null);
-
-/**
- * The one migration of a workspace saved before the NS Marketplace pages shared one tab. Old
- * per-page tabs (open and recently closed) become the one marketplace tab, which the generic
- * decoder then keeps once, in the place of the first. Only records the decoder accepts count.
- * The tab's saved address, part of the same snapshot, is the page of the active marketplace tab
- * (the one tab's own id was Overview's), else of the first open one, else of the most recently
- * closed one. A workspace with no old tab is returned as it is, so an address saved since stands.
- */
-export function migrateMarketplaceTabs(record: Record<string, unknown>): Record<string, unknown> {
-  const open = validTabs(record.tabs);
-  const closed = validTabs(record.recentlyClosed);
-  if (![...open, ...closed].some((t) => legacyPage(t.id))) return record;
-  const pageOf = (id: string): MarketplacePage | null => (id === MARKETPLACE_TAB.id ? 'overview' : legacyPage(id));
-  const savedActive = typeof record.activeTabId === 'string' && open.some((t) => t.id === record.activeTabId) ? record.activeTabId : '';
-  const firstPage = (tabs: CenterTab[]) => tabs.map((t) => pageOf(t.id)).find((p): p is MarketplacePage => p !== null) ?? null;
-  const page = pageOf(savedActive) ?? firstPage(open) ?? firstPage(closed) ?? 'overview';
-  const one = (t: CenterTab): CenterTab => (pageOf(t.id) ? { ...MARKETPLACE_TAB, closable: true } : t);
-  return {
-    tabs: open.map(one),
-    activeTabId: pageOf(savedActive) ? MARKETPLACE_TAB.id : record.activeTabId,
-    recentlyClosed: closed.map(one),
-    locations: { ...decodeLocations(record.locations), [MARKETPLACE_TAB.id]: MARKETPLACE_PAGES[page].path },
-  };
+/** Normalize once: the dashboard first, each tab once, a valid active tab, the recently closed capped. */
+function normalizeWorkspace(workspace: DecodedWorkspace): Persisted {
+  const seen = new Set<string>([DASHBOARD_TAB.id]);
+  const tabs = [DASHBOARD_TAB, ...uniqueTabs(workspace.tabs, seen)];
+  const active = workspace.activeTabId;
+  const activeTabId = active !== null && tabs.some((t) => t.id === active) ? active : DASHBOARD_TAB.id;
+  // A recently closed tab that is open again (or listed twice) is dropped.
+  const recentlyClosed = uniqueTabs(workspace.recentlyClosed, seen, RECENT_LIMIT);
+  return { tabs, activeTabId, recentlyClosed, locations: workspace.locations };
 }
 
-/** Read the saved workspace, migrated (migrateMarketplaceTabs); always returns a valid state with the dashboard first. */
+/** Read the saved workspace: decoded once, migrated (migrateMarketplaceTabs), then normalized; always valid, with the dashboard first. */
 export function loadPersistedTabs(storage: Pick<Storage, 'getItem'> | null = safeStorage()): Persisted {
   const fallback: Persisted = { tabs: [DASHBOARD_TAB], activeTabId: 'dashboard', recentlyClosed: [], locations: {} };
   if (!storage) return fallback;
@@ -130,14 +151,7 @@ export function loadPersistedTabs(storage: Pick<Storage, 'getItem'> | null = saf
     if (!raw) return fallback;
     const parsed: unknown = JSON.parse(raw);
     if (typeof parsed !== 'object' || parsed === null) return fallback;
-    const record = migrateMarketplaceTabs(parsed as Record<string, unknown>);
-    const seen = new Set<string>([DASHBOARD_TAB.id]);
-    const tabs = [DASHBOARD_TAB, ...decodeTabList(record.tabs, seen)];
-    const active = record.activeTabId;
-    const activeTabId = typeof active === 'string' && tabs.some((t) => t.id === active) ? active : DASHBOARD_TAB.id;
-    // A recently closed tab that is open again (or listed twice) is dropped.
-    const recentlyClosed = decodeTabList(record.recentlyClosed, seen, RECENT_LIMIT);
-    return { tabs, activeTabId, recentlyClosed, locations: decodeLocations(record.locations) };
+    return normalizeWorkspace(migrateMarketplaceTabs(decodeWorkspace(parsed as Record<string, unknown>)));
   } catch {
     return fallback;
   }

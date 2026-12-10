@@ -26,7 +26,7 @@ import { tabContextGraphId } from '../lib/tab-target.js';
  *
  *   Marketplace: its pages share one tab, and the address alone says which
  *   page it shows. Choosing a page goes to that page's address
- *   (lib/shellNavigation), which opens the tab.
+ *   (marketplace/navigation), which opens the tab.
  *
  *   Remembered locations: each tab's last address (an Observability tab's
  *   query string, a graph view, the marketplace page) goes to lib/tabLocations,

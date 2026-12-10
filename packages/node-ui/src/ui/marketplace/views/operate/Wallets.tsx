@@ -10,7 +10,8 @@ import { copy, type CopyKey } from '../../copy.generated.js';
 import { pendingApi } from '../../api/pending-client.js';
 import type { NodeWallet, WalletRole } from '../../api/pending-types.js';
 import { fmtHex, fmtTrac } from '../../amounts.js';
-import { ErrorCard, useLoad, useMarketplaceNav } from '../../shared.js';
+import { ErrorCard, useLoad } from '../../shared.js';
+import { useMarketplaceNav } from '../../navigation.js';
 import { ItemRow, type Tone } from '../../parts/Item.js';
 import { CopyButton } from '../../parts/CopyButton.js';
 
