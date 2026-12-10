@@ -34,6 +34,8 @@ interface ExactFetchResult {
     insertedTriples: number;
     failedPeers: number;
     failedPhases: number;
+    /** A phase stopped early: it timed out, or its transport broke midway. */
+    timedOutPhases?: number;
     deferredBackpressure: number;
   };
   disposition: VmRecoveryUalDisposition;
@@ -163,6 +165,11 @@ export interface VmRecoveryExactFetch {
   readonly uals: readonly string[];
 }
 
+/** What a fixture peer answers: a disposition, or an exchange it cut short partway. */
+export type VmRecoveryFetchAnswer =
+  | VmRecoveryUalDisposition
+  | { readonly disposition: 'incomplete'; readonly cutShort: true };
+
 export interface VmRecoveryHostHarness<TTarget extends OrdinalRecoveryTarget> {
   readonly agent: DKGAgent;
   readonly chainAdapter: MockChainAdapter;
@@ -198,7 +205,7 @@ export interface VmRecoveryHostHarnessOptions<TTarget extends OrdinalRecoveryTar
     targets: readonly TTarget[],
     recovered: Set<number>,
     signal?: AbortSignal,
-  ) => VmRecoveryUalDisposition | Promise<VmRecoveryUalDisposition>;
+  ) => VmRecoveryFetchAnswer | Promise<VmRecoveryFetchAnswer>;
 }
 
 export async function createVmRecoveryHostHarness<
@@ -281,12 +288,13 @@ export async function createVmRecoveryHostHarness<
         return target;
       });
       fetched.push({ peerId, uals: [...uals] });
-      const disposition = await options.onFetch(
+      const answer = await options.onFetch(
         peerId,
         requested,
         recovered,
         requestOptions?.signal,
       );
+      const disposition = typeof answer === 'string' ? answer : answer.disposition;
       return {
         admission: 'work-started',
         result: {
@@ -295,6 +303,7 @@ export async function createVmRecoveryHostHarness<
           insertedTriples: disposition === 'found' ? requested.length * 9 : 0,
           failedPeers: disposition === 'incomplete' ? 1 : 0,
           failedPhases: 0,
+          timedOutPhases: typeof answer === 'string' ? 0 : 1,
           deferredBackpressure: 0,
         },
         disposition,
