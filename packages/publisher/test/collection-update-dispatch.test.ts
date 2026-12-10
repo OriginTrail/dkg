@@ -12,9 +12,12 @@ const update = (block: number): ChainEvent => ({ type: 'KnowledgeAssetUpdated', 
 const context = createOperationContext('sync');
 function record(queue: CollectionUpdateDispatchQueue, block: number) {
   const item = prepareCollectionUpdateEvent(update(block));
-  queue.record(item.replayKey, item.event, context);
+  return queue.record(item.replayKey, item.event, context);
 }
-const poll = (owner: ChainEventPoller) => (owner as unknown as { poll(): Promise<void> }).poll();
+const poll = async (owner: ChainEventPoller) => {
+  await (owner as unknown as { poll(): Promise<void> }).poll();
+  await owner.waitForCurrentPoll();
+};
 
 describe('collection update delivery outside scan leases', () => {
   it('persists a recoverable scan before a blocked callback can expire its lease', async () => {
@@ -43,6 +46,85 @@ describe('collection update delivery outside scan leases', () => {
     now = 60_000; await poll(owner);
     expect(seen).toEqual([50, 51]); // replay journal does not duplicate settled delivery
     expect(saved).toEqual([49, 100]);
+  });
+
+  it('keeps start-driven scans progressing while one callback spans multiple intervals', async () => {
+    vi.useFakeTimers();
+    const events = [update(160)];
+    let head = 200;
+    const { adapter, filters } = makeChain({ head: () => head, events });
+    const saved: number[] = []; const seen: number[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const owner = new ChainEventPoller({ chain: adapter, publishHandler: makeHandler(), intervalMs: 12_000,
+      cursorPersistence: { loadLane: async () => undefined, saveLane: async (_lane, block) => { saved.push(block); } },
+      onCollectionUpdated: async ({ blockNumber }) => { seen.push(blockNumber); if (blockNumber === 160) await gate; },
+    });
+    try {
+      await owner.start(); await vi.advanceTimersByTimeAsync(0);
+      expect(seen).toEqual([160]); expect(saved).toEqual([159]);
+      events.push(update(220)); head = 240;
+      await vi.advanceTimersByTimeAsync(60_000);
+      head = 300; await vi.advanceTimersByTimeAsync(60_000);
+      expect(filters).toHaveLength(3);
+      expect(filters[2].toBlock).toBe(300);
+      expect(filters[2].fromBlock).toBeLessThanOrEqual(160);
+      expect(saved).toEqual([159, 159, 159]);
+      expect(seen).toEqual([160]); // one physical delivery remains owned
+      release(); await owner.waitForCurrentPoll();
+      expect(seen).toEqual([160, 220]);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(saved.at(-1)).toBe(300);
+      expect(seen).toEqual([160, 220]);
+    } finally { release(); await owner.stop(); vi.useRealTimers(); }
+  });
+
+  it('retires an orphaned failed callback before delivering the replacement fork', async () => {
+    const events = [update(160)];
+    let head = 200; let now = 0;
+    const { adapter, filters } = makeChain({ head: () => head, events });
+    const seen: string[] = []; const saved: number[] = [];
+    const owner = new ChainEventPoller({ chain: adapter, publishHandler: makeHandler(), clock: () => now,
+      cursorPersistence: { loadLane: async () => undefined, saveLane: async (_lane, block) => { saved.push(block); } },
+      onCollectionUpdated: async ({ txHash }) => {
+        seen.push(txHash);
+        if (txHash === 'tx-160') throw new Error('orphan cannot refresh');
+      },
+    });
+    await poll(owner); expect(saved).toEqual([159]);
+    // Move beyond the normal 64-block overlap while the old callback stays failed.
+    head = 300; now = 60_000; await poll(owner);
+    events.splice(0, 1, { ...update(160), data: { ...update(160).data, txHash: 'replacement', blockHash: 'fork-160' } });
+    now = 120_000; await poll(owner);
+    expect(filters[2].fromBlock).toBe(160);
+    expect(seen).toEqual(['tx-160', 'tx-160', 'replacement']);
+    now = 180_000; await poll(owner);
+    expect(saved.at(-1)).toBe(300);
+  });
+
+  it('retains a missing callback when a rescan fails or its lease expires', async () => {
+    const events = [update(160)]; let now = 0; let leaseValid = true;
+    const { adapter } = makeChain({ head: 200, events,
+      eventScanLease: () => ({ throughBlockNumber: 200, holds: async () => leaseValid }) });
+    const saved: number[] = []; let attempts = 0;
+    const owner = new ChainEventPoller({ chain: adapter, publishHandler: makeHandler(), clock: () => now,
+      cursorPersistence: { loadLane: async () => undefined, saveLane: async (_lane, block) => { saved.push(block); } },
+      onCollectionUpdated: async () => { attempts++; throw new Error('temporarily unavailable'); },
+    });
+    await poll(owner); events.length = 0; leaseValid = false;
+    now = 60_000; await poll(owner);
+    expect(attempts).toBe(2); expect(saved).toEqual([159]);
+    leaseValid = true;
+    const listen = adapter.listenForEvents;
+    adapter.listenForEvents = async function* () {
+      yield* [];
+      throw new Error('incomplete RPC scan');
+    };
+    now = 180_000; await poll(owner);
+    expect(attempts).toBe(3); expect(saved).toEqual([159]);
+    adapter.listenForEvents = listen;
+    now = 420_000; await poll(owner);
+    expect(attempts).toBe(3); expect(saved.at(-1)).toBe(200);
   });
 
   it('delivers unpositioned updates from distinct blocks while suppressing exact replays', async () => {
@@ -122,7 +204,7 @@ describe('bounded retained update nudges', () => {
   it('deduplicates pending identities, refuses overflow, and admits the overflow on a later scan', async () => {
     const queue = new CollectionUpdateDispatchQueue(2);
     record(queue, 50); record(queue, 50); record(queue, 51);
-    expect(() => record(queue, 52)).toThrow('queue is full');
+    expect(record(queue, 52)).toBe(false);
     expect(queue.persistCeiling()).toBe(49);
     const delivered: number[] = [];
     await queue.drain(0, async event => { delivered.push(event.blockNumber); }, vi.fn());
@@ -130,6 +212,33 @@ describe('bounded retained update nudges', () => {
     record(queue, 52);
     await queue.drain(0, async event => { delivered.push(event.blockNumber); }, vi.fn());
     expect(delivered).toEqual([50, 51, 52]);
+  });
+
+  it('reconciles a full queue without dropping an unvisited or newly admitted callback', async () => {
+    const queue = new CollectionUpdateDispatchQueue(2);
+    record(queue, 50); record(queue, 51);
+    const scan = queue.beginReplayScan(50, 50);
+    expect(record(queue, 52)).toBe(false);
+    scan.complete();
+    expect(queue.persistCeiling()).toBe(50);
+    expect(record(queue, 52)).toBe(true);
+    const delivered: number[] = [];
+    await queue.drain(0, async event => { delivered.push(event.blockNumber); }, vi.fn());
+    expect(delivered).toEqual([51, 52]);
+  });
+
+  it('continues after an in-flight orphan fails following canonical retirement', async () => {
+    const queue = new CollectionUpdateDispatchQueue();
+    record(queue, 50);
+    let reject!: (error: Error) => void;
+    const gate = new Promise<void>((_resolve, fail) => { reject = fail; });
+    const seen: number[] = []; const failed = vi.fn();
+    const drain = queue.drain(0, async event => { seen.push(event.blockNumber); if (event.blockNumber === 50) await gate; }, failed);
+    queue.beginReplayScan(50, 50).complete(); record(queue, 51);
+    reject(new Error('removed fork'));
+    await drain;
+    expect(seen).toEqual([50, 51]); expect(failed).not.toHaveBeenCalled();
+    expect(queue.persistCeiling()).toBeUndefined();
   });
 
   it('retains failed and subsequent nudges, backs off, and releases the ceiling only after all settle', async () => {

@@ -276,6 +276,7 @@ export class ChainEventPoller {
   async waitForCurrentPoll(): Promise<void> {
     const pending = this.inFlightPoll;
     if (pending) await pending;
+    await this.collectionUpdateQueue.waitForIdle();
   }
 
   /**
@@ -314,6 +315,7 @@ export class ChainEventPoller {
       try { await pending; } catch { /* already logged or swallowed */ }
     }
 
+    try { await this.collectionUpdateQueue.waitForIdle(); } catch { /* shutdown retains the nudge */ }
     const ctx = createOperationContext('system');
     this.log.info(ctx, 'Chain event poller stopped');
   }
@@ -385,7 +387,7 @@ export class ChainEventPoller {
         prepare: (incoming) => {
           const prepared = prepareCollectionUpdateEvent(incoming);
           return { ...prepared, dispatch: async (ctx) => {
-            this.collectionUpdateQueue.record(prepared.replayKey, prepared.event, ctx);
+            return this.collectionUpdateQueue.record(prepared.replayKey, prepared.event, ctx) ? undefined : false;
           } };
         },
         persistCeiling: () => {
@@ -396,6 +398,8 @@ export class ChainEventPoller {
         // The chain index holds back 50 blocks for reorg repair. Revisiting
         // 64 blocks also catches replacements already passed in the live cursor.
         replayLookbackBlocks: 64,
+        replayFromBlock: () => this.collectionUpdateQueue.replayFromBlock(),
+        beginReplayScan: (from, to) => this.collectionUpdateQueue.beginReplayScan(from, to),
       },
       {
         name: 'allowListUpdates',
@@ -424,14 +428,18 @@ export class ChainEventPoller {
           await this.laneRunner.poll(this.pollLifecycle.signal);
         } finally {
           if (!this.pollLifecycle.signal.aborted) {
-            await this.collectionUpdateQueue.drain(this.clock(),
+            void this.collectionUpdateQueue.drain(this.clock(),
               (event, ctx) => this.handleCollectionUpdated(event, ctx, this.pollLifecycle.signal),
               (error, ctx, consecutive, storeBusy) => {
                 const message = `Collection update retained for retry: ${error instanceof Error ? error.message : String(error)}`;
                 if (storeBusy && consecutive < STORE_BUSY_SCANS_BEFORE_ERROR) this.log.warn(ctx, message);
                 else this.log.error(ctx, message);
               },
-              this.pollLifecycle.signal);
+              this.pollLifecycle.signal).catch((error: unknown) => {
+                if (!this.pollLifecycle.signal.aborted) {
+                  this.log.error(createOperationContext('system'), `Collection update delivery failed: ${String(error)}`);
+                }
+              });
           }
         }
       },
