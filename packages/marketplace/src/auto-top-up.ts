@@ -12,10 +12,10 @@
  * - **When.** A budget is due when what is left of it would last less than
  *   the lead time at its rate, or would not let its largest call through.
  *   What is left is its soft ceiling, as the gateway's, less what its calls
- *   cost: those this node made, at what each may cost, or what the chain
- *   shows landed when that is more. A call that landed counts once, whether
- *   or not the gateway has seen it land, and one it has seen land counts
- *   what the chain shows, not the most it could have cost.
+ *   cost: what the chain shows landed, and each call the gateway has not
+ *   seen land, at the most it may cost. The gateway looks which landed right
+ *   before the decision, so a call that landed counts once, as the chain
+ *   shows it, not the most it could have cost.
  *   The rate is the higher of the subscription's so far and the last lead
  *   time's, so a burst is seen at once. The lead time is a thirtieth of the
  *   epoch (a day of a 30-day epoch), and at least 15 minutes.
@@ -57,7 +57,10 @@ export interface BudgetUse {
   value: bigint;
   /** What landed against it on chain: its value less what the chain says is left. */
   used: bigint;
-  /** What this node's calls on it may cost beyond `used`: those the gateway has not seen land, each counted once. */
+  /**
+   * What this node's calls on it may cost beyond `used`: those the gateway has not seen land, each at its most when
+   * the gateway looked just before (`budgetUses`).
+   */
   held: bigint;
   /**
    * What this node's calls on it issued within the last lead time cost or may cost: those seen landed without a checked
@@ -215,10 +218,11 @@ export function topUpTimesOf(times: EpochTimes, startsAt: number, grantEnd?: num
 /**
  * The budgets of a subscription of `epoch` as the decision reads them: what landed, as the chain says; what this
  * node's calls may cost beyond it, cost since `since`, and the most one could, as its ledger says; and its automatic
- * top-ups. The ledger keeps every call of the epoch, landed or not, so one that landed counts once, though the
- * gateway has not seen it land yet: the gateway's own count holds it until then, which can only stop calls early.
- * One the gateway has seen land counts as the chain shows it, which can be less than its most: a call without an
- * answer is charged what it used.
+ * top-ups. One the gateway has seen land counts as the chain shows it, which can be less than its most: a call without
+ * an answer is charged what it used. `looked`: the gateway looked which calls landed just before, as it does before
+ * a top-up is decided, so each it has not seen land holds its whole most, whatever else the chain counts. Without it
+ * (the plan view), one may have landed since: those not seen land then count no more than all the calls less what
+ * landed, so a call that landed counts once, and the gateway's own count holds it until it looks.
  */
 export async function budgetUses(
   chain: Pick<MarketplaceChainAdapter, 'budgetLeft'>,
@@ -227,6 +231,7 @@ export async function budgetUses(
   budgets: readonly ServiceBudget[],
   topUps: AutoTopUps,
   since: number,
+  looked = false,
 ): Promise<BudgetUse[]> {
   const id = subscription.id.toLowerCase();
   const own = calls.callsOf(subscription.epoch).filter((c) => c.subscriptionId.toLowerCase() === id);
@@ -238,8 +243,9 @@ export async function budgetUses(
     const used = b.value - await chain.budgetLeft(id, index);
     const made = costOf(mine);
     const waiting = costOf(mine.filter((c) => unseen.has(c.callId)));
-    // All of them less what landed, and never more than those the gateway has not seen land.
-    const held = made <= used ? 0n : made - used < waiting ? made - used : waiting;
+    // Looked at just now, a call not seen land has not landed. Otherwise all of them less what landed, and never more
+    // than those the gateway has not seen land.
+    const held = looked ? waiting : made <= used ? 0n : made - used < waiting ? made - used : waiting;
     // A call seen landed without a checked receipt cost what the chain does not say: the last lead time's count
     // together no more than what landed beyond the receipts of the calls seen landed.
     const blind = (c: HeldReceipt) => !unseen.has(c.callId) && !isKept(c);

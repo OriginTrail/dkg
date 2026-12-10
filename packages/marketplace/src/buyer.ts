@@ -264,9 +264,10 @@ export class Buyer {
   /**
    * The running epoch's budgets as the automatic top-ups read them (`budgetUses`), with the decision's times, the next
    * top-up's key and what stops it: the refusal that closed that key, or one sent whose outcome is not known
-   * (`TopUpOutcomeUnknown`). None without the node's calls attached, or without a subscription.
+   * (`TopUpOutcomeUnknown`). None without the node's calls attached, or without a subscription. `looked`: the gateway
+   * looked which calls landed just before, so a call not seen land holds its whole most (`budgetUses`).
    */
-  async topUpUses(times: EpochTimes): Promise<{
+  async topUpUses(times: EpochTimes, looked = false): Promise<{
     id: string; key: string; times: TopUpTimes; budgets: ServiceBudget[]; uses: BudgetUse[]; blocked: { code: string; args: string[] } | null;
   } | null> {
     const calls = this.calls;
@@ -277,7 +278,7 @@ export class Buyer {
     const budgets = await this.chain.getBudgets(id);
     const since = times.now - topUpLeadSeconds(times.endsAt - times.startsAt);
     const keys = await this.topUpKeysNow();
-    const uses = await budgetUses(this.chain, calls, { id, epoch: times.epoch }, budgets, autoTopUpsOf(keys, id), since);
+    const uses = await budgetUses(this.chain, calls, { id, epoch: times.epoch }, budgets, autoTopUpsOf(keys, id), since, looked);
     const key = autoTopUpKey(id, budgets);
     const kept = keys.get(key);
     const blocked = kept?.closed ?? (kept && !kept.done ? { code: 'TopUpOutcomeUnknown', args: [key] } : null);
@@ -460,8 +461,9 @@ export class Buyer {
     if (!this.calls || limit <= 0) return;
     try {
       const sent = await this.exclusive(async () => {
-        await this.look?.();
-        const read = await this.topUpUses(times);
+        const look = this.look;
+        if (look) await look();
+        const read = await this.topUpUses(times, look !== undefined);
         if (!read) return undefined;
         const keys = await this.topUpKeysNow();
         // Answered: it went, and the chain read is behind. Refused, or sent without an answer: nothing more until the
