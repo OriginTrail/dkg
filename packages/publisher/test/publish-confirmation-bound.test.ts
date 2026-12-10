@@ -311,7 +311,7 @@ describe('publish confirmation range and journal', () => {
     } finally { clearPending(handler); }
   });
 
-  it.each([false, true])('retains a publish beyond TTL below its receipt (lease only: %s)', async leaseOnly => {
+  it('retains a publish beyond TTL below its receipt with live-head recovery', async () => {
     vi.useFakeTimers(); let horizon = 100;
     const entry = journalEntry({ createdAt: Date.now(), confirmationBlockLowerBound: 150 });
     let rows = [entry];
@@ -324,7 +324,6 @@ describe('publish confirmation range and journal', () => {
       events: [{ type: 'KCCreated', blockNumber: 150, data: { merkleRoot: entry.expectedMerkleRoot,
         publisherAddress: entry.expectedPublisherAddress, startKAId: '1', endKAId: '1' } }],
     });
-    if (leaseOnly) adapter.getBlockNumber = undefined;
     const owner = new ChainEventPoller({ chain: adapter, publishHandler: handler });
     try {
       await handler.restorePendingPublishes(); await poll(owner);
@@ -337,6 +336,70 @@ describe('publish confirmation range and journal', () => {
       expect(await store.query(`ASK { GRAPH <did:dkg:context-graph:${entry.contextGraphId}/_meta> { <${entry.ual}> <http://dkg.io/ontology/status> "confirmed" } }`))
         .toMatchObject({ type: 'boolean', value: true });
     } finally { clearPending(handler); await store.close(); }
+  });
+
+  it('expires unmatched pending publishes on an adapter with only a conservative scan lease', async () => {
+    vi.useFakeTimers();
+    let rows = [journalEntry({ createdAt: Date.now(), awaitingConfirmationRecovery: true, confirmationBlockLowerBound: 150 })];
+    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), {
+      journal: { load: async () => rows, save: async (next: JournalEntry[]) => { rows = next; } } as never,
+    });
+    const { adapter } = makeChain({ head: 200,
+      eventScanLease: () => ({ throughBlockNumber: 100, holds: async () => true }),
+    });
+    adapter.getBlockNumber = undefined;
+    const owner = new ChainEventPoller({ chain: adapter, publishHandler: handler });
+    try {
+      await handler.restorePendingPublishes(); await poll(owner);
+      await vi.advanceTimersByTimeAsync(3_600_001);
+      expect(handler.hasPendingPublishes).toBe(false);
+      await (handler as unknown as { journalWriteQueue: Promise<void> }).journalWriteQueue;
+      expect(rows).toEqual([]);
+    } finally { clearPending(handler); }
+  });
+
+  it('does not release a newly accepted earlier publish when an older in-flight scan completes', async () => {
+    vi.useFakeTimers();
+    const ual = `did:dkg:mock:0/${author}/1`;
+    const quads = [{ subject: 'urn:inflight', predicate: 'urn:p', object: '"stored"', graph: '' }];
+    const merkleRoot = computeFlatKCRootV10(quads, []);
+    const store = new OxigraphStore();
+    const { adapter, filters } = makeChain({ head: 200, events: [{ type: 'KCCreated', blockNumber: 50,
+      data: { merkleRoot: '0x' + Buffer.from(merkleRoot).toString('hex'), publisherAddress: author, startKAId: '1', endKAId: '1' } }] });
+    adapter.resolvePublishTransaction = chain({ ...receipt, blockNumber: 50, merkleRoot }).resolvePublishTransaction;
+    const handler = new PublishHandler(store, new TypedEventBus(), { chainAdapter: adapter,
+      journal: { load: async () => [journalEntry({ confirmationBlockLowerBound: 100, createdAt: Date.now() })], save: async () => {} } as never,
+    });
+    let entered!: () => void; let release!: () => void;
+    const listening = new Promise<void>(resolve => { entered = resolve; });
+    const released = new Promise<void>(resolve => { release = resolve; });
+    const listen = adapter.listenForEvents.bind(adapter);
+    adapter.listenForEvents = async function* (filter) {
+      if (filter.fromBlock === 100) { entered(); await released; }
+      yield* listen(filter);
+    };
+    const owner = new ChainEventPoller({ chain: adapter, publishHandler: handler });
+    let scanning: Promise<void> | undefined;
+    try {
+      await handler.restorePendingPublishes(); scanning = poll(owner); await listening;
+      const ack = decodePublishAck(await handler.handler(encodePublishRequest({
+        ...request, ual, contextGraphId: 'cg', startKAId: 1n, endKAId: 1n,
+        nquads: new TextEncoder().encode('<urn:inflight> <urn:p> "stored" .'),
+        kas: [{ tokenId: 1, rootEntity: 'urn:inflight', privateTripleCount: 0, privateMerkleRoot: new Uint8Array() }],
+        publisherIdentity: new Uint8Array(32), publisherSignatureR: new Uint8Array(), publisherSignatureVs: new Uint8Array(),
+      }), { toString: () => 'peer' } as never));
+      expect(ack.accepted).toBe(true);
+      release(); await scanning;
+      expect(filters[0]).toMatchObject({ fromBlock: 100, toBlock: 200 });
+      await vi.advanceTimersByTimeAsync(3_600_001);
+      expect(await store.query('ASK { GRAPH ?g { <urn:inflight> <urn:p> "stored" } }')).toMatchObject({ value: true });
+      expect(handler.pendingConfirmationScan.fromBlock).toBe(50);
+      const confirmed = vi.spyOn(handler, 'confirmByMerkleRoot');
+      await poll(owner);
+      expect(filters[1].fromBlock).toBe(50);
+      expect(confirmed).toHaveBeenCalledOnce();
+      await expect(confirmed.mock.results[0]!.value).resolves.toBe(true);
+    } finally { release(); await scanning; clearPending(handler); await store.close(); }
   });
 
   it('releases expiration only after the current admission revision reaches the head', async () => {

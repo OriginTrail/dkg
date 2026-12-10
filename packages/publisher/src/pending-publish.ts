@@ -55,51 +55,51 @@ export function pendingPublishJournalEntry(p: PendingPublish): JournalEntry {
 
 /** Owns admission invalidation together with pending entries. */
 export class PendingPublishRegistry {
-  private readonly entries = new Map<string, PendingPublish>();
+  private readonly entries = new Map<string, { pending: PendingPublish; admittedRevision: number }>();
   private revision = 0;
   private recoveryTracked: boolean | undefined;
-  private readonly admittedAt = new Map<string, number>();
   get tracksRecovery() { return this.recoveryTracked === true; }
   get size() { return this.entries.size; }
-  get(ual: string) { return this.entries.get(ual); }
+  get(ual: string) { return this.entries.get(ual)?.pending; }
   has(ual: string) { return this.entries.has(ual); }
-  values() { return this.entries.values(); }
-  [Symbol.iterator]() { return this.entries[Symbol.iterator](); }
+  *values() { for (const { pending } of this.entries.values()) yield pending; }
+  *[Symbol.iterator](): IterableIterator<[string, PendingPublish]> {
+    for (const [ual, { pending }] of this.entries) yield [ual, pending];
+  }
   set(ual: string, pending: PendingPublish): void {
     if (this.recoveryTracked !== undefined) pending.awaitingConfirmationRecovery = this.recoveryTracked;
-    this.entries.set(ual, pending); this.revision++;
-    this.admittedAt.set(ual, this.revision);
+    this.entries.set(ual, { pending, admittedRevision: ++this.revision });
   }
-  clear(): void { if (this.entries.size) { this.entries.clear(); this.admittedAt.clear(); this.revision++; } }
+  clear(): void { if (this.entries.size) { this.entries.clear(); this.revision++; } }
   trackRecovery(enabled: boolean): void {
     this.recoveryTracked = enabled;
-    for (const pending of this.entries.values()) pending.awaitingConfirmationRecovery = enabled;
+    for (const { pending } of this.entries.values()) pending.awaitingConfirmationRecovery = enabled;
   }
   completeRecovery(revision: number): boolean {
     if (revision !== this.revision) return false;
     let changed = false;
-    for (const pending of this.entries.values()) {
+    for (const { pending } of this.entries.values()) {
       changed ||= pending.awaitingConfirmationRecovery === true;
       pending.awaitingConfirmationRecovery = false;
     }
     return changed;
   }
   deferExpiry(ual: string, expire: () => Promise<void>): boolean {
-    const pending = this.entries.get(ual);
+    const pending = this.get(ual);
     if (!pending?.awaitingConfirmationRecovery) return false;
     pending.timeout = setTimeout(() => { void expire(); }, 60_000);
     return true;
   }
   delete(ual: string): boolean {
     const removed = this.entries.delete(ual);
-    if (removed) { this.admittedAt.delete(ual); this.revision++; }
+    if (removed) this.revision++;
     return removed;
   }
   get confirmationScan(): PendingConfirmationScan {
     // Capture admission evidence with this revision. Removals invalidate completion
     // but cannot rewind existing work; later-bound admissions cannot starve history.
-    const admitted = [...this.entries].map(([ual, pending]) => ({
-      revision: this.admittedAt.get(ual)!,
+    const admitted = [...this.entries.values()].map(({ pending, admittedRevision }) => ({
+      revision: admittedRevision,
       bound: validPublishConfirmationBound(pending.confirmationBlockLowerBound) ? pending.confirmationBlockLowerBound : 1,
     }));
     const fromBlockAfter = (revision: number): number | undefined => {

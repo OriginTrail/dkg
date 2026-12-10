@@ -199,9 +199,10 @@ export class ChainEventPoller {
   constructor(config: ChainEventPollerConfig) {
     this.chain = config.chain;
     this.publishHandler = config.publishHandler;
-    // Without any head capability, retain the adapter's existing bounded TTL.
+    // Recovery protection needs a live head to establish completion. A lease
+    // alone certifies a scan range, so headless adapters retain bounded TTL.
     this.publishHandler.trackPendingConfirmationRecovery(
-      this.chain.getBlockNumber !== undefined || this.chain.acquireEventScanHorizonLease !== undefined,
+      typeof this.chain.getBlockNumber === 'function',
     );
     this.intervalMs = config.intervalMs ?? 12_000;
     this.clock = config.clock ?? (() => Date.now());

@@ -207,7 +207,7 @@ describe('ChainEventPoller publish', () => {
     (handler as unknown as { confirmByMerkleRoot: (...args: unknown[]) => Promise<boolean> }).confirmByMerkleRoot = async (merkleRoot) => {
       const root = merkleRoot as Uint8Array;
       confirmed.push(root[0]);
-      if (root[0] === 0x11) { pending.delete('restored'); (handler as unknown as { pendingRevision: number }).pendingRevision++; }
+      if (root[0] === 0x11) pending.delete('restored');
       if (root[0] === 0x22) pending.delete('live');
       return true;
     };
