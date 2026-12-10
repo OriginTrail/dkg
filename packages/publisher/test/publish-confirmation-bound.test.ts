@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { ChainAdapter, OnChainPublishResult } from '@origintrail-official/dkg-chain';
+import { MockChainAdapter, type ChainAdapter, type OnChainPublishResult } from '@origintrail-official/dkg-chain';
 import { GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer, TypedEventBus, createGraphKnowledgeAssetScope,
   decodePublishAck, encodePublishRequest, knowledgeAssetLayerGraphUri, type PublishRequestMsg } from '@origintrail-official/dkg-core';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
@@ -204,6 +204,73 @@ describe('publish confirmation range and journal', () => {
       expect(handler.hasPendingPublishes).toBe(false);
       const result = await store.query(`ASK { GRAPH <did:dkg:context-graph:${entry.contextGraphId}/_meta> { <${entry.ual}> <http://dkg.io/ontology/status> "confirmed" } }`);
       expect(result).toMatchObject({ type: 'boolean', value: true });
+    } finally { clearPending(handler); await store.close(); }
+  });
+
+  it('preserves historical progress during later-bound admissions and removals', async () => {
+    let entries = [journalEntry()]; let now = 0;
+    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), {
+      journal: { load: async () => entries, save: async () => {} } as never,
+    });
+    const original = entries[0];
+    const { adapter, filters } = makeChain({ head: 100_000, events: [{ type: 'KCCreated', blockNumber: 50_000,
+      data: { merkleRoot: original.expectedMerkleRoot, publisherAddress: original.expectedPublisherAddress,
+        startKAId: '1', endKAId: '1' } }] });
+    const owner = new ChainEventPoller({ chain: adapter, publishHandler: handler, clock: () => now });
+    const confirmed = vi.spyOn(handler, 'confirmByMerkleRoot');
+    try {
+      await handler.restorePendingPublishes(); await poll(owner);
+      for (let turn = 1; turn <= 6; turn++) {
+        entries = [journalEntry({ ual: `new-${turn}`, confirmationBlockLowerBound: 90_000,
+          expectedMerkleRoot: '0x' + '99'.repeat(32) })];
+        await handler.restorePendingPublishes(); now += 12_000; await poll(owner);
+      }
+      expect(filters.map(filter => filter.fromBlock)).toEqual([1, 9_001, 18_001, 27_001, 36_001, 45_001, 90_000]);
+      expect(confirmed).toHaveBeenCalledOnce();
+      await expect(confirmed.mock.results[0]!.value).resolves.toBe(true);
+    } finally { clearPending(handler); }
+  });
+
+  it('preserves eventual expiry with the shipped headless MockChainAdapter', async () => {
+    vi.useFakeTimers();
+    let rows = [journalEntry({ createdAt: Date.now(), awaitingConfirmationRecovery: true })];
+    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), {
+      journal: { load: async () => rows, save: async (next: JournalEntry[]) => { rows = next; } } as never,
+    });
+    const owner = new ChainEventPoller({ chain: new MockChainAdapter(), publishHandler: handler });
+    try {
+      await handler.restorePendingPublishes(); await poll(owner);
+      await vi.advanceTimersByTimeAsync(3_600_001);
+      expect(handler.hasPendingPublishes).toBe(false);
+      await (handler as unknown as { journalWriteQueue: Promise<void> }).journalWriteQueue;
+      expect(rows).toEqual([]);
+    } finally { clearPending(handler); }
+  });
+
+  it('retains a publish beyond TTL while a valid index horizon is below its receipt', async () => {
+    vi.useFakeTimers(); let horizon = 100;
+    const entry = journalEntry({ createdAt: Date.now(), confirmationBlockLowerBound: 150 });
+    let rows = [entry];
+    const store = new OxigraphStore();
+    const handler = new PublishHandler(store, new TypedEventBus(), {
+      journal: { load: async () => rows, save: async (next: JournalEntry[]) => { rows = next; } } as never,
+    });
+    const { adapter, filters } = makeChain({ head: 200,
+      eventScanLease: () => ({ throughBlockNumber: horizon, holds: async () => true }),
+      events: [{ type: 'KCCreated', blockNumber: 150, data: { merkleRoot: entry.expectedMerkleRoot,
+        publisherAddress: entry.expectedPublisherAddress, startKAId: '1', endKAId: '1' } }],
+    });
+    const owner = new ChainEventPoller({ chain: adapter, publishHandler: handler });
+    try {
+      await handler.restorePendingPublishes(); await poll(owner);
+      expect(filters).toHaveLength(0); // the receipt is beyond the certified range
+      await vi.advanceTimersByTimeAsync(3_600_001); await poll(owner);
+      await (handler as unknown as { journalWriteQueue: Promise<void> }).journalWriteQueue;
+      expect(handler.hasPendingPublishes).toBe(true); expect(rows[0].awaitingConfirmationRecovery).toBe(true);
+      horizon = 200; await vi.advanceTimersByTimeAsync(12_000); await poll(owner);
+      expect(handler.hasPendingPublishes).toBe(false);
+      expect(await store.query(`ASK { GRAPH <did:dkg:context-graph:${entry.contextGraphId}/_meta> { <${entry.ual}> <http://dkg.io/ontology/status> "confirmed" } }`))
+        .toMatchObject({ type: 'boolean', value: true });
     } finally { clearPending(handler); await store.close(); }
   });
 

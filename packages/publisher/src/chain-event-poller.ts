@@ -199,7 +199,10 @@ export class ChainEventPoller {
   constructor(config: ChainEventPollerConfig) {
     this.chain = config.chain;
     this.publishHandler = config.publishHandler;
-    this.publishHandler.trackPendingConfirmationRecovery();
+    // Without any head capability, retain the adapter's existing bounded TTL.
+    this.publishHandler.trackPendingConfirmationRecovery(
+      this.chain.getBlockNumber !== undefined || this.chain.acquireEventScanHorizonLease !== undefined,
+    );
     this.intervalMs = config.intervalMs ?? 12_000;
     this.clock = config.clock ?? (() => Date.now());
     this.onContextGraphCreated = config.onContextGraphCreated;
@@ -320,11 +323,11 @@ export class ChainEventPoller {
         name: 'publish',
         enabled: () => this.publishHandler.hasPendingPublishes,
         eventTypes: () => ['KCCreated'],
-        cursorStrategy: () => ({
-          kind: 'pending-confirmations', legacyAggregateCursor: false,
-          ...this.publishHandler.pendingConfirmationScan,
-        }),
-        onCaughtUp: revision => { if (revision !== undefined) this.publishHandler.completePendingConfirmationRecovery(revision); },
+        cursorStrategy: () => {
+          const scan = this.publishHandler.pendingConfirmationScan;
+          return { kind: 'pending-confirmations', legacyAggregateCursor: false, ...scan,
+            onCaughtUp: () => this.publishHandler.completePendingConfirmationRecovery(scan.revision) };
+        },
         cadenceMs: this.intervalMs,
         dispatch: (event, ctx, signal) => this.handleBatchCreated(event, ctx, signal),
       },

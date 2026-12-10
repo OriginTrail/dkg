@@ -182,12 +182,12 @@ export class PublishHandler {
   }
 
   /** New pending work invalidates any scan that ran before it was accepted. */
-  get pendingConfirmationScan(): { fromBlock: number; revision: number } {
+  get pendingConfirmationScan() {
     return this.pendingPublishes.confirmationScan;
   }
 
-  trackPendingConfirmationRecovery(): void {
-    this.pendingPublishes.trackRecovery();
+  trackPendingConfirmationRecovery(enabled = true): void {
+    this.pendingPublishes.trackRecovery(enabled);
     if (this.hasPendingPublishes) this.persistJournal();
   }
 

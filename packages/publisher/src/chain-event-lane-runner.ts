@@ -42,12 +42,16 @@ interface ChainEventPollerLaneState {
  * not. Pending confirmations own their lower bound and revision independently
  * of unrelated saved cursors or the time at which the lane first activates.
  */
-export type ChainEventPollerLaneCursorStrategy =
+export type ChainEventPollerLaneCursorStrategy = {
+  /** Completion is owned by this immutable strategy snapshot. */
+  onCaughtUp?(): void;
+} & (
   | {
     kind: 'pending-confirmations';
     legacyAggregateCursor: false;
     fromBlock: number;
     revision: number;
+    fromBlockAfter?(revision: number): number | undefined;
   }
   | {
     kind: 'full-history';
@@ -58,7 +62,7 @@ export type ChainEventPollerLaneCursorStrategy =
     kind: 'live-tail';
     legacyAggregateCursor: boolean;
     liveSeedLookbackBlocks?: number;
-  };
+  });
 
 const DEFAULT_LIVE_SEED_LOOKBACK_BLOCKS = 500;
 const FAILURE_BACKOFF_INITIAL_MS = 60_000;
@@ -70,8 +74,6 @@ interface ChainEventPollerLaneSchedule {
   eventTypes(): readonly string[];
   cursorStrategy(): ChainEventPollerLaneCursorStrategy;
   cadenceMs: number;
-  /** In-memory completion is reported only after a fresh horizon validation. */
-  onCaughtUp?(revision: number | undefined): void;
   /**
    * Highest block this lane may persist as scanned, when its dispatched events
    * left work that is not settled yet. The lane keeps scanning past it in
@@ -215,12 +217,18 @@ export class ChainEventLaneRunner {
   }
 
   private async reportCaughtUp(result: ChainEventPollerLaneScanResult, signal?: AbortSignal): Promise<void> {
-    if (!result.caughtUp || !result.lane.spec.onCaughtUp) return;
+    const strategy = result.lane.cursorStrategy;
+    if (!result.caughtUp || !strategy.onCaughtUp) return;
     signal?.throwIfAborted();
+    // A conservative index horizon is not the live head. Expiry protection
+    // must survive until the scan covers the chain, including a no-work page.
+    if (result.lease !== undefined && this.chain.getBlockNumber !== undefined) {
+      const liveHead = await this.readLiveHead(signal);
+      if (liveHead === undefined || result.blockNumber < liveHead) return;
+    }
     if (result.lease !== undefined && !await this.eventScanLeaseHolds(result.lease)) return;
     signal?.throwIfAborted();
-    const strategy = result.lane.cursorStrategy;
-    result.lane.spec.onCaughtUp(strategy.kind === 'pending-confirmations' ? strategy.revision : undefined);
+    strategy.onCaughtUp();
   }
 
   private async readLiveHead(signal?: AbortSignal): Promise<number | undefined> {
@@ -454,9 +462,18 @@ export class ChainEventLaneRunner {
 
     if (lane.cursorStrategy.kind === 'pending-confirmations'
       && state.pendingPublishRevision !== lane.cursorStrategy.revision) {
-      // Acceptance/restoration can happen after this lane already passed the
-      // transaction. Never let an old cursor skip newly pending work.
-      state.lastBlock = Math.max(0, lane.cursorStrategy.fromBlock - 1);
+      const strategy = lane.cursorStrategy;
+      const rewind = state.pendingPublishRevision === undefined ? strategy.fromBlock
+        : strategy.fromBlockAfter?.(state.pendingPublishRevision);
+      // Initial evidence supersedes a restored cursor. Subsequent admissions
+      // rewind only earlier new work; removals preserve progress.
+      if (state.pendingPublishRevision === undefined) state.lastBlock = Math.max(0, strategy.fromBlock - 1);
+      else {
+        if (rewind !== undefined) state.lastBlock = Math.min(state.lastBlock, Math.max(0, rewind - 1));
+        // Confirmed/removed old work no longer requires scanning below the
+        // earliest remaining receipt. Preserve later progress above that floor.
+        state.lastBlock = Math.max(state.lastBlock, strategy.fromBlock - 1);
+      }
       state.headKnown = true;
       state.pendingPublishRevision = lane.cursorStrategy.revision;
     }
