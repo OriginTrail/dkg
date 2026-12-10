@@ -32,13 +32,6 @@ import { emptySwmRecoveryResult } from './sync/shared-memory-completion.js';
 import { createRandomSamplingEligibilityResolver } from './random-sampling-eligibility.js';
 import { RandomSamplingRuntime } from './random-sampling-runtime.js';
 import { startAuthorityIndexSnapshotRuntime } from './authority-index-snapshot-runtime.js';
-/**
- * Lifecycle + sync subsystem extracted from dkg-agent.ts as a mixin holder:
- * start() boot orchestration, random-sampling prover wiring, peer/CG sync
- * (warm-core, catchup, paged fetch, sync-verify worker), subscription-state
- * bookkeeping, and shared-memory TTL cleanup. 1:1 move; methods take
- * `this: DKGAgent` so cross-calls resolve against the composed class.
- */
 import {
   traverseBoundedCuratorRoster,
   curatorRosterResolution,
