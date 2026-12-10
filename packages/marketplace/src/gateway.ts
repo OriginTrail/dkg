@@ -269,11 +269,18 @@ export class Gateway {
   private domain: MarketplaceDomain | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
   private ticking: Promise<void> | undefined;
+  /**
+   * Settled once a tick has looked which of the running epoch's calls landed: the ledger's calls not seen landed
+   * are then those that had not. Until then, after a start, it holds every call.
+   */
+  readonly looked: Promise<void>;
+  private seenLanded!: () => void;
 
   constructor(private readonly deps: GatewayDeps) {
     this.ledger = deps.keys.ledger;
     this.turns = new Turns(deps.turns);
     this.clock = deps.clock ?? Date.now;
+    this.looked = new Promise((resolve) => { this.seenLanded = resolve; });
   }
 
   /** The access keys callers present. */
@@ -362,6 +369,7 @@ export class Gateway {
     const open = this.ledger.unlandedOf(epoch);
     const used = await this.usedOf(open);
     for (const r of open) if (used.has(r.callId)) this.ledger.landed(r);
+    this.seenLanded();
     // An ended epoch takes no more receipts: what did not land by then never will.
     const ended = this.ledger.keyHeldBefore(epoch);
     const landed = await this.usedOf(ended);

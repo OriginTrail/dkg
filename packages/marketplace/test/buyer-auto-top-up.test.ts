@@ -43,9 +43,9 @@ let mock: MockChainAdapter;
 let chain: MarketplaceChainAdapter;
 let store: BuyerStore;
 let alerts: BuyerAlert[];
-/** This node's calls, as the gateway's ledger would keep them. */
-let node: { calls: HeldReceipt[] };
-const calls: BuyerCalls = { callsOf: () => node.calls };
+/** This node's calls, as the gateway's ledger would keep them, and those the gateway saw land. */
+let node: { calls: HeldReceipt[]; seen: Set<string> };
+const calls: BuyerCalls = { callsOf: () => node.calls, unlandedOf: () => node.calls.filter((c) => !node.seen.has(c.callId)) };
 
 function buyerWith(config: Partial<ResolvedMarketplaceConfig> = {}, attach = true): Buyer {
   const buyer = new Buyer({
@@ -112,7 +112,7 @@ beforeEach(async () => {
   chain = marketplaceChainOf(mock)!;
   store = new BuyerStore(dir);
   alerts = [];
-  node = { calls: [] };
+  node = { calls: [], seen: new Set() };
 });
 afterEach(async () => {
   vi.useRealTimers();
@@ -175,6 +175,23 @@ describe('automatic top-ups', () => {
     await buyer.tick();
     expect(send).toHaveBeenCalledTimes(1);
     expect(await valuesOf()).toEqual([[A, 100n * TRAC + decision.additions[0]!.value]]);
+  });
+
+  it('counts a call the gateway saw land as the chain shows it, not at the most it could have cost', async () => {
+    const buyer = buyerWith();
+    await store.writePlan(parsePlan(planWire()));
+    await buyer.tick();
+    const { startsAt } = await chain.getEpochTimes();
+    // Two calls without an answer early on, each up to 45.5 TRAC, that landed for 4.55 TRAC each, as the gateway saw.
+    spend(0, 2, 455n * TRAC / 10n, startsAt + 3 * DAY, startsAt + 9 * DAY);
+    for (const c of node.calls) node.seen.add(c.callId);
+    vi.spyOn(chain, 'budgetLeft').mockImplementation(async () => 100n * TRAC - 91n * TRAC / 10n);
+    await at(18 * DAY);
+    const send = vi.spyOn(chain, 'topUpFromWallet');
+    // 9.1 TRAC in 18 days, with room for the largest call: nothing to add.
+    await buyer.tick();
+    expect(send).not.toHaveBeenCalled();
+    expect(alerts).toEqual([]);
   });
 
   it('adds nothing to a budget that lasts, nor without the node’s calls attached, nor with the limit at 0', async () => {
