@@ -61,7 +61,12 @@ describe('canonical catch-up metadata evidence', () => {
       .toMatchObject({ outcome: 'unavailable', reason: 'remote-local-authority-unaccepted' });
     expect((await resolveContextGraphSubscriptionAdmission({ ...input, subscriptionProvenance: 'local-create' })))
       .toMatchObject({ outcome: 'allowed', reason: 'local-public' });
-    expect((await resolveContextGraphReadAuthorityDecision(input)).outcome).toBe('allowed');
+    const remoteInput = { ...input, subscriptionProvenance: 'remote' as const };
+    const ordinary = await resolveContextGraphReadAuthorityDecision(input);
+    expect(ordinary).toMatchObject({ outcome: 'allowed', reason: 'local-public' });
+    expect(await resolveContextGraphReadAuthorityDecision(remoteInput)).toEqual(ordinary);
+    expect(await resolveContextGraphSubscriptionAdmission(remoteInput))
+      .toMatchObject({ outcome: 'unavailable', reason: 'remote-local-authority-unaccepted' });
   });
 
   it.each([
