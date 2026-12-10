@@ -612,17 +612,17 @@ describe('publish confirmation range and journal', () => {
     { bound: 50_001, leased: true, failedHeadRead: false },
     { bound: 60_000, leased: true, failedHeadRead: true },
   ])('keeps advancing after a chain reset below the persisted receipt bound: %j', async ({ bound, leased, failedHeadRead }) => {
-    vi.useFakeTimers();
+    vi.useFakeTimers(); let head = 50_000;
     const entry = journalEntry({ confirmationBlockLowerBound: bound, rootEntities: ['urn:chain-reset'] });
     const unmatched = journalEntry({ ...entry, ual: 'urn:unmatched-reset', expectedMerkleRoot: '0x' + '66'.repeat(32) });
     const store = new OxigraphStore();
     const handler = new PublishHandler(store, new TypedEventBus(), { confirmationRecovery: 'enabled',
       journal: memoryPublishJournal({ load: async () => [entry, unmatched], save: async () => {} }) });
-    const { adapter, filters } = makeChain({ head: 50_000,
+    const { adapter, filters } = makeChain({ head: () => head,
       eventScanLease: leased ? () => ({ throughBlockNumber: 50_000, holds: async () => true }) : undefined, events: [{ type: 'KCCreated', blockNumber: 40_000,
       data: { merkleRoot: entry.expectedMerkleRoot, publisherAddress: entry.expectedPublisherAddress,
         startKAId: '1', endKAId: '1' } }] });
-    if (failedHeadRead) { let reads = 0; adapter.getBlockNumber = async () => { if (++reads === 1) throw new Error('transient head RPC'); return 50_000; }; }
+    if (failedHeadRead) { let reads = 0; adapter.getBlockNumber = async () => { if (++reads === 1) throw new Error('transient head RPC'); return head; }; }
     adapter.isReceiptBlockFinalAndCanonical = async receipt => receipt.blockNumber <= 50_000;
     const owner = new ChainEventPoller({ chain: adapter, publishHandler: handler });
     try {
@@ -635,6 +635,10 @@ describe('publish confirmation range and journal', () => {
         [1, 9_000], [9_001, 18_000], [18_001, 27_000], [27_001, 36_000], [36_001, 45_000], [45_001, 50_000],
       ]);
       await vi.advanceTimersByTimeAsync(3_600_001);
+      // False finality cannot distinguish reset evidence from a lagging RPC.
+      expect(handler.hasPendingPublishes).toBe(true);
+      head = bound + 1;
+      for (let page = 0; page < 3; page++) { await poll(owner); await vi.advanceTimersByTimeAsync(12_000); }
       expect(handler.hasPendingPublishes).toBe(false);
       await expect(store.query('ASK { GRAPH ?g { <urn:chain-reset> <urn:p> "retained" } }')).resolves.toMatchObject({ value: true });
       await expect(store.query(`ASK { GRAPH ?g { <${entry.ual}> <http://dkg.io/ontology/status> "confirmed" } }`))
@@ -672,6 +676,10 @@ describe('publish confirmation range and journal', () => {
       }
       expect(filters.at(-1)).toMatchObject({ fromBlock: 1, toBlock: 500 });
       await vi.advanceTimersByTimeAsync(3_600_001);
+      // The next snapshot drops the now-confirmed above-head receipt; the
+      // remaining unmatched receipt is fully covered and may expire.
+      expect(handler.hasPendingPublishes).toBe(true);
+      await poll(owner); await vi.advanceTimersByTimeAsync(1);
       expect(handler.hasPendingPublishes).toBe(false);
       await expect(store.query('ASK { GRAPH ?g { <urn:mixed-reset-data> <urn:p> "retained" } }')).resolves.toMatchObject({ value: true });
       await expect(store.query(`ASK { GRAPH ?g { <${reset.ual}> <http://dkg.io/ontology/status> "confirmed" } }`))

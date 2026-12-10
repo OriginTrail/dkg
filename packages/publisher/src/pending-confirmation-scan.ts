@@ -90,7 +90,7 @@ export function pendingConfirmationRecovery(
       if (!(cursor instanceof PendingRecoveryCursor)) return cursor;
       const evidence = await revalidatePublishConfirmationBounds(chain, scan.receiptBounds, cursor.lastBlock, signal);
       // Widening the scan is separate from proving this admission revision safe
-      // to expire. Even genesis fallback must cover every canonical/unknown bound.
+      // to expire. Even genesis fallback must cover every saved receipt bound.
       if (!cursor.checkpoint.fallbackFromGenesis && !evidence.allCanonical) return resetRecovery(cursor);
       if (evidence.requiresHigherHead) return cursor;
       signal?.throwIfAborted();

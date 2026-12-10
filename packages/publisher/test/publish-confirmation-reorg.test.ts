@@ -66,15 +66,17 @@ describe('receipt identity across confirmation recovery', () => {
     },
   );
 
-  it('holds a canonical receipt above a lagging sampled head until that head catches up', async () => {
+  it.each([true, false])('holds an above-head receipt when finality returns %s until the endpoint catches up', async finalityWhileLagging => {
     vi.useFakeTimers(); let head = 100;
-    const entry = journalEntry({ confirmationBlockLowerBound: 150, rootEntities: ['urn:lagging-head'] });
+    const entry = journalEntry({ confirmationBlockLowerBound: 150, rootEntities: ['urn:lagging-head'], createdAt: Date.now() - 7_200_000 });
     let rows = [entry]; const store = new OxigraphStore();
     const handler = new PublishHandler(store, new TypedEventBus(), { confirmationRecovery: 'enabled',
       journal: memoryPublishJournal({ load: async () => rows, save: async (next: JournalEntry[]) => { rows = next; } }) });
     const { adapter, filters } = makeChain({ head: () => head,
       events: [{ type: 'KCCreated', blockNumber: 150, data: { merkleRoot: entry.expectedMerkleRoot,
         publisherAddress: entry.expectedPublisherAddress, startKAId: '1', endKAId: '1' } }] });
+    // The EVM adapter returns false for missing blocks/insufficient depth too.
+    adapter.isReceiptBlockFinalAndCanonical = async () => head >= 150 || finalityWhileLagging;
     const owner = new ChainEventPoller({ chain: adapter, publishHandler: handler });
     try {
       await store.insert([{ subject: 'urn:lagging-head', predicate: 'urn:p', object: '"retained"',
@@ -83,9 +85,9 @@ describe('receipt identity across confirmation recovery', () => {
       await vi.advanceTimersByTimeAsync(3_600_001);
       expect(handler.hasPendingPublishes).toBe(true);
       expect(rows[0].awaitingConfirmationRecovery).toBe(true);
-      expect(filters).toEqual([]);
+      expect(filters).toEqual(finalityWhileLagging ? [] : [expect.objectContaining({ fromBlock: 1, toBlock: 100 })]);
       head = 200; await poll(owner);
-      expect(filters[0]).toMatchObject({ fromBlock: 150, toBlock: 200 });
+      expect(filters.at(-1)).toMatchObject({ fromBlock: finalityWhileLagging ? 150 : 101, toBlock: 200 });
       expect(handler.hasPendingPublishes).toBe(false);
       await expect(store.query('ASK { GRAPH ?g { <urn:lagging-head> <urn:p> "retained" } }')).resolves.toMatchObject({ value: true });
     } finally { await owner.stop(); await store.close(); }

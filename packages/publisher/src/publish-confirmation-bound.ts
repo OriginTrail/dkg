@@ -49,7 +49,7 @@ async function withReceiptDeadline<T>(read: (signal: AbortSignal) => Promise<T>,
 
 export interface PublishConfirmationBoundsValidation {
   readonly allCanonical: boolean;
-  /** Canonical or still-unchecked evidence beyond this head cannot authorize expiry. */
+  /** Any saved receipt beyond this head prevents expiry; false finality is ambiguous. */
   readonly requiresHigherHead: boolean;
 }
 
@@ -83,7 +83,9 @@ export async function revalidatePublishConfirmationBounds(
   const results = [...checks.values()];
   return {
     allCanonical: results.every(check => check.canonical === true),
-    requiresHigherHead: head !== undefined && results.some(check => check.bound.blockNumber > head && check.canonical !== false),
+    // The boolean API also returns false for missing blocks or insufficient
+    // confirmation depth. It cannot prove an above-head receipt noncanonical.
+    requiresHigherHead: head !== undefined && results.some(check => check.bound.blockNumber > head),
   };
 }
 
