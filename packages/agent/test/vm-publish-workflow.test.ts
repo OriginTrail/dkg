@@ -58,6 +58,7 @@ describe('shared named KA VM publication', () => {
       onChainResult: { txHash: '0xtx', blockNumber: 10, blockTimestamp: 0, batchId: kaId,
         startKAId: kaId, endKAId: kaId, publisherAddress: author } };
     const update = vi.fn(async () => result);
+    const buildAttestation = vi.fn(async () => attestation);
     const host = Object.setPrototypeOf({
       store, chain: {}, peerId: 'peer', defaultAgentAddress: author,
       config: confirmedPublicationCatalogConfigV1(false),
@@ -66,7 +67,7 @@ describe('shared named KA VM publication', () => {
         clearSwmShareComplete: marker, clearRemainingSharedMemory: remainingClear },
       resolveFinalizedAssertionPublishAuthor: async () => author,
       _loadSelectedSWMQuads: async () => quads,
-      _buildPrecomputedUpdateAttestationForSeal: async () => attestation,
+      _buildPrecomputedUpdateAttestationForSeal: buildAttestation,
       update, retireLegacySwmAfterVerifiedVmTwin: async () => {},
       observeRfc64ConfirmedVmV1: async () => {},
       publishedNamedKaVmLifecycleWriter: (input: Parameters<typeof applyPublishedNamedKaVmLifecycle>[1]) =>
@@ -88,6 +89,8 @@ describe('shared named KA VM publication', () => {
         expect((await output).status).toBe('confirmed');
         expect(remainingClear).not.toHaveBeenCalled();
       }
+      expect(update.mock.contexts).toEqual([host]);
+      expect(buildAttestation.mock.contexts).toEqual([host]);
       expect(update).toHaveBeenCalledExactlyOnceWith(kaId, contextGraphId, quads, [], expect.objectContaining({
         precomputedUpdateAttestation: attestation, kaUal: ual, assertionVersion: '2', publicTripleCount: 1,
       }));

@@ -16,9 +16,15 @@ export interface SealedVmUpdateOptions extends PublishLifecycleHooks {
   [INTERNAL_QUEUED_UPDATE_OPERATION]?: Readonly<{ shareOperationId: string; publisherPeerId: string }>;
 }
 
+/** The update workflow retains the original receiver while requiring only its two capabilities. */
+export interface SealedVmUpdateHost {
+  _buildPrecomputedUpdateAttestationForSeal: OmitThisParameter<DKGAgent['_buildPrecomputedUpdateAttestationForSeal']>;
+  update: OmitThisParameter<DKGAgent['update']>;
+}
+
 /** Bind the shared sealed update envelope; each workflow owns its create/update decision. */
 export async function executeSealedKnowledgeAssetVmUpdate(input: {
-  host: DKGAgent;
+  host: SealedVmUpdateHost;
   publisher: DKGPublisher;
   seal: AssertionSeal;
   packedKaId: bigint;
