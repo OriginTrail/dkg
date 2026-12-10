@@ -45,3 +45,4 @@ packages:
   - "devnet/issue-2052-system-records"
   - "devnet/node-store-persistence"
   - "devnet/swm-host-store-durability"
+  - "devnet/marketplace-flows"
