@@ -257,6 +257,7 @@ describe('a catch-up job whose first metadata pull found no declaration', () => 
       [CG, expect.any(AbortSignal), REGISTERED_PUBLIC.metadataAuthority],
       [CG, expect.any(AbortSignal), REGISTERED_PUBLIC.metadataAuthority],
     ]);
+    for (const pull of pulls) expect(pull[2]).toBe(REGISTERED_PUBLIC.metadataAuthority);
   });
 
   it('leaves the second pull to the next job when local backpressure deferred this one', async () => {

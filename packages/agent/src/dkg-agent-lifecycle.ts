@@ -6608,9 +6608,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     const recovery = await this.syncDurableRecoveryContextGraph(contextGraphId, {
       candidatePeerIds: [peerId], candidatesAreSyncCapable: true,
     });
-    return recovery.notAttempted === 'catalog-authoritative'
-      ? { kind: 'not-attempted', reason: recovery.notAttempted, result: recovery.result }
-      : { kind: 'attempted', result: recovery.result };
+    return recovery;
   }
 
   async syncDurableRecoveryContextGraph(this: DKGAgent,
@@ -6654,10 +6652,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         isSyncCapable: (peerId) => this.waitForSyncProtocol({
           toString: () => peerId,
         }),
+        authorize: async () => await this.canUseLegacyDurableSyncForContextGraphV1(contextGraphId)
+          ? { kind: 'allowed' } : { kind: 'refused', reason: 'catalog-authoritative' },
         executeSlice: async (peerId, recovery) => {
-          if (!await this.canUseLegacyDurableSyncForContextGraphV1(contextGraphId)) {
-            return { result: createIncompleteDurableSyncResult(), decision: { strategy: 'not-started' }, admission: 'not-started', notAttempted: 'catalog-authoritative' };
-          }
           if (!durableSyncEnabled(this.config)) {
             return { result: createIncompleteDurableSyncResult(), decision: { strategy: 'not-started' }, admission: 'not-started' };
           }

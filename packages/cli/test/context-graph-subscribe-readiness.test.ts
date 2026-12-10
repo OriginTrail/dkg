@@ -531,6 +531,7 @@ describe('context graph subscribe readiness requires authoritative metadata', ()
     });
     expect(result.responseStatus).toBe(200);
     expect(result.metadataBootstrapProofs).toEqual(reason === 'chain-public' ? [proof] : []);
+    if (reason === 'chain-public') expect(result.metadataBootstrapProofs[0]).toBe(proof);
     if (reason === 'chain-public') expect(Date.now() - startedAt).toBeLessThan(4_000);
   });
 

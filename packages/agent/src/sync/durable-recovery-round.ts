@@ -20,5 +20,4 @@ export interface DurableRecoveryRoundOutcome {
 /** One slice as its graph owner receives it: the round's outcome, and whether local admission let it start. */
 export interface DurableRecoverySlice extends DurableRecoveryRoundOutcome {
   readonly admission: DurableSyncAdmissionOutcome;
-  readonly notAttempted?: 'catalog-authoritative';
 }

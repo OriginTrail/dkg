@@ -113,6 +113,33 @@ describe('agent-owned durable catch-up admission', () => {
     expect(f.policy).toHaveBeenCalledOnce();
   });
 
+  it('supersedes a queued legacy deferral immediately when catalog authority activates', async () => {
+    const f = durableHost(true, false);
+    f.round.mockResolvedValueOnce({ result: { ...createIncompleteDurableSyncResult(), deferredBackpressure: 1 },
+      decision: { strategy: 'not-started' }, admission: 'local-admission-deferred' });
+    expect(await f.host.syncDurableCatchup('peer', 'cg', 'recovery')).toMatchObject({ kind: 'attempted', result: { deferredBackpressure: 1 } });
+    f.policy.mockReturnValue({ legacySyncAllowed: false });
+    const [refused, joined] = await Promise.all([f.host.syncDurableCatchup('peer', 'cg', 'recovery'), f.host.syncDurableCatchup('peer', 'cg', 'recovery')]);
+    expect(joined).toEqual(refused);
+    expect(refused).toMatchObject({ kind: 'not-attempted', reason: 'catalog-authoritative' });
+    expect(refused.result.deferredBackpressure ?? 0).toBe(0);
+    expect(f.policy).toHaveBeenCalledTimes(2); expect(f.round).toHaveBeenCalledOnce();
+    // Retirement removed the obsolete turn, so reactivation is not held by it.
+    f.policy.mockReturnValue({ legacySyncAllowed: true });
+    await f.host.syncDurableCatchup('peer', 'cg', 'recovery');
+    expect(f.round).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps attempted classification when catalog authority refuses a later action', async () => {
+    const f = durableHost(false, false);
+    f.policy.mockReturnValueOnce({ legacySyncAllowed: true });
+    Reflect.get(f.host, 'node').libp2p.getConnections = () => [{ remotePeer: { toString: () => 'second-peer' } }];
+    const result = await f.host.syncDurableCatchup('peer', 'cg', 'recovery');
+    expect(result).toMatchObject({ kind: 'attempted', slices: 1 });
+    expect(result).not.toHaveProperty('reason');
+    expect(f.policy).toHaveBeenCalledTimes(2); expect(f.round).toHaveBeenCalledOnce();
+  });
+
   it('shares the graph owner refusal with concurrent recovery callers', async () => {
     const f = durableHost(false, false);
     const results = await Promise.all([f.host.syncDurableCatchup('peer', 'cg', 'recovery'), f.host.syncDurableCatchup('peer', 'cg', 'recovery')]);
