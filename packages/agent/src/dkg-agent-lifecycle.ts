@@ -1875,6 +1875,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     // is removed.
     const journal = this.config.dataDir ? new PublishJournal(this.config.dataDir) : undefined;
     const publishHandler = new PublishHandler(this.store, this.eventBus, { journal });
+    if (this.chain.chainId === 'none') publishHandler.trackPendingConfirmationRecovery(false);
     if (journal) {
       try {
         await publishHandler.restorePendingPublishes();

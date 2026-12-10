@@ -11,7 +11,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
-import { PROTOCOL_PUBLISH, PROTOCOL_SYNC, encodePublishRequest } from '@origintrail-official/dkg-core';
+import { PROTOCOL_PUBLISH, PROTOCOL_SYNC, contextGraphDataUri, encodePublishRequest } from '@origintrail-official/dkg-core';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { DKGAgent } from '../src/dkg-agent.js';
 
@@ -73,6 +73,36 @@ describe('the legacy publish protocol', () => {
     });
     await expect(edge.router.send(core.peerId, PROTOCOL_PUBLISH, request, 10_000))
       .rejects.toThrow(/protocol/i);
+  }, 60_000);
+
+  it('expires an interrupted recovery hold when restarted with blockchain disabled', async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), 'dkg-no-chain-publish-journal-'));
+    directories.push(dataDir);
+    const journalFile = join(dataDir, 'pending-publishes.json');
+    const store = new OxigraphStore();
+    const ual = 'did:dkg:mock:31337/0x0000000000000000000000000000000000000001/3';
+    await store.insert([{ subject: 'urn:interrupted:entity', predicate: 'urn:p', object: '"expired"',
+      graph: contextGraphDataUri('interrupted') }]);
+    await writeFile(journalFile, JSON.stringify([{
+      ual, contextGraphId: 'interrupted', expectedPublisherAddress: '0x0000000000000000000000000000000000000001',
+      expectedMerkleRoot: `0x${'ab'.repeat(32)}`, expectedStartKAId: '3', expectedEndKAId: '3',
+      expectedChainId: 'mock:31337', rootEntities: ['urn:interrupted:entity'],
+      createdAt: Date.now() - 2 * 60 * 60_000, awaitingConfirmationRecovery: true,
+    }]));
+    const agent = await DKGAgent.create({ name: 'NoChainPublishRecovery', nodeRole: 'edge',
+      listenHost: '127.0.0.1', listenPort: 0, chainAdapter: new MockChainAdapter('none'),
+      store, randomSamplingUseWorkerThread: false, dataDir });
+    agents.push(agent);
+    await agent.start();
+    let journal: unknown[] = [ual];
+    for (let attempt = 0; attempt < 200; attempt++) {
+      journal = JSON.parse(await readFile(journalFile, 'utf8')) as unknown[];
+      if (journal.length === 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    expect(journal).toEqual([]);
+    await expect(store.query('ASK { GRAPH ?g { <urn:interrupted:entity> <urn:p> "expired" } }'))
+      .resolves.toMatchObject({ value: false });
   }, 60_000);
 
   it('still restores tentative publishes journaled by an earlier version', async () => {

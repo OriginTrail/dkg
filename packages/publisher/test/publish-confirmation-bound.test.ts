@@ -425,6 +425,46 @@ describe('publish confirmation range and journal', () => {
     } finally { clearPending(handler); }
   });
 
+  it('protects a behind-cursor admission until the next sweep confirms its earlier event', async () => {
+    vi.useFakeTimers();
+    const ual = `did:dkg:mock:0/${author}/7`;
+    const store = new OxigraphStore();
+    const quads = [{ subject: 'urn:behind-cursor', predicate: 'urn:p', object: '"retained"', graph: '' }];
+    const merkleRoot = computeFlatKCRootV10(quads, []);
+    const { adapter, filters } = makeChain({ head: 18_000, events: [{ type: 'KCCreated', blockNumber: 5_000,
+      data: { merkleRoot: '0x' + Buffer.from(merkleRoot).toString('hex'), publisherAddress: author,
+        startKAId: '7', endKAId: '7' } }] });
+    adapter.resolvePublishTransaction = chain({ ...receipt, blockNumber: 5_000, merkleRoot, startKAId: 7n, endKAId: 7n }).resolvePublishTransaction;
+    const handler = new PublishHandler(store, new TypedEventBus(), { chainAdapter: adapter,
+      journal: { load: async () => [journalEntry()], save: async () => {} } as never });
+    const owner = new ChainEventPoller({ chain: adapter, publishHandler: handler });
+    const confirmed = vi.spyOn(handler, 'confirmByMerkleRoot');
+    try {
+      await handler.restorePendingPublishes(); await poll(owner);
+      expect(filters[0]).toMatchObject({ fromBlock: 1, toBlock: 9_000 });
+      await expect(confirmed.mock.results[0]!.value).resolves.toBe(false);
+      const ack = decodePublishAck(await handler.handler(encodePublishRequest({
+        ...request, ual, contextGraphId: 'cg', startKAId: 7n, endKAId: 7n,
+        nquads: new TextEncoder().encode('<urn:behind-cursor> <urn:p> "retained" .'),
+        kas: [{ tokenId: 7, rootEntity: 'urn:behind-cursor', privateTripleCount: 0, privateMerkleRoot: new Uint8Array() }],
+        publisherIdentity: new Uint8Array(32), publisherSignatureR: new Uint8Array(), publisherSignatureVs: new Uint8Array(),
+      }), { toString: () => 'peer' } as never));
+      expect(ack.accepted).toBe(true);
+      await vi.advanceTimersByTimeAsync(12_000); await poll(owner);
+      expect(filters[1]).toMatchObject({ fromBlock: 9_001, toBlock: 18_000 });
+      await vi.advanceTimersByTimeAsync(3_600_001);
+      expect(handler.hasPendingPublishes).toBe(true);
+      const exists = () => store.query('ASK { GRAPH ?g { <urn:behind-cursor> <urn:p> "retained" } }');
+      await expect(exists()).resolves.toMatchObject({ value: true });
+      await poll(owner);
+      expect(filters[2]).toMatchObject({ fromBlock: 5_000, toBlock: 13_999 });
+      await expect(confirmed.mock.results[1]!.value).resolves.toBe(true);
+      expect(handler.hasPendingPublishes).toBe(false);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await expect(exists()).resolves.toMatchObject({ value: true });
+    } finally { clearPending(handler); await store.close(); }
+  });
+
   it('finishes multi-page confirmation and expiry despite unbounded admissions during every page', async () => {
     vi.useFakeTimers();
     const original = journalEntry({ createdAt: Date.now(), ual: `did:dkg:mock:0/${author}/1`, confirmationBlockLowerBound: 50_000 });
