@@ -1,0 +1,136 @@
+import { describe, expect, it, vi } from 'vitest';
+import { createOperationContext } from '@origintrail-official/dkg-core';
+import type { ChainEvent } from '@origintrail-official/dkg-chain';
+import { ChainEventPoller } from '../src/chain-event-poller.js';
+import { CollectionUpdateDispatchQueue } from '../src/collection-update-dispatch-queue.js';
+import { prepareCollectionUpdateEvent } from '../src/chain-event-boundary.js';
+import { makeChain, makeHandler } from './helpers/chain-event-lane-fixture.js';
+
+const root = '0x' + '44'.repeat(32);
+const update = (block: number): ChainEvent => ({ type: 'KnowledgeAssetUpdated', blockNumber: block,
+  data: { batchId: String(block), merkleRoot: root, txHash: `tx-${block}`, logIndex: 0, blockHash: `block-${block}` } });
+const context = createOperationContext('sync');
+function record(queue: CollectionUpdateDispatchQueue, block: number) {
+  const item = prepareCollectionUpdateEvent(update(block));
+  queue.record(item.replayKey, item.event, context);
+}
+const poll = (owner: ChainEventPoller) => (owner as unknown as { poll(): Promise<void> }).poll();
+
+describe('collection update delivery outside scan leases', () => {
+  it('persists a recoverable scan before a blocked callback can expire its lease', async () => {
+    let revision = 0;
+    const { adapter, filters } = makeChain({ head: 100, events: [update(50), update(51)],
+      eventScanLease: () => { const issued = revision; return { throughBlockNumber: 100, holds: async () => issued === revision }; } });
+    const saved: number[] = [];
+    let release!: () => void; let entered!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const began = new Promise<void>(resolve => { entered = resolve; });
+    const seen: number[] = []; let now = 0;
+    const owner = new ChainEventPoller({ chain: adapter, publishHandler: makeHandler(), clock: () => now,
+      cursorPersistence: { loadLane: async () => undefined, saveLane: async (_lane, block) => { saved.push(block); } },
+      onCollectionUpdated: async ({ blockNumber }) => {
+        seen.push(blockNumber);
+        if (blockNumber === 50) { entered(); await gate; }
+        revision++;
+      },
+    });
+    const pending = poll(owner);
+    await began;
+    expect(saved).toEqual([49]); // restart must rediscover both retained nudges
+    expect(filters).toHaveLength(1);
+    release(); await pending;
+    expect(seen).toEqual([50, 51]);
+    now = 60_000; await poll(owner);
+    expect(seen).toEqual([50, 51]); // replay journal does not duplicate settled delivery
+    expect(saved).toEqual([49, 100]);
+  });
+
+  it('retries failed callbacks without rescanning their entire range and retains the external refresh ceiling', async () => {
+    const { adapter, filters } = makeChain({ head: 100, events: [update(50)] });
+    let now = 0; let attempts = 0;
+    const saved: number[] = [];
+    const owner = new ChainEventPoller({ chain: adapter, publishHandler: makeHandler(), clock: () => now,
+      cursorPersistence: { loadLane: async () => undefined, saveLane: async (_lane, block) => { saved.push(block); } },
+      collectionUpdatesPersistCeiling: () => 47,
+      onCollectionUpdated: async () => { if (++attempts === 1) throw new Error('background store busy'); },
+    });
+    await poll(owner); expect(saved).toEqual([47]); expect(attempts).toBe(1);
+    now = 59_999; await poll(owner); expect(attempts).toBe(1);
+    now = 60_000; await poll(owner); expect(attempts).toBe(2);
+    now = 120_000; await poll(owner);
+    expect(saved.every(block => block === 47)).toBe(true);
+    expect(filters[1].fromBlock).toBe(37); // normal bounded reorg overlap, not the failed callback's page
+  });
+
+  it('replays a queued nudge after restart from the held durable cursor', async () => {
+    const { adapter } = makeChain({ head: 100, events: [update(50)] });
+    let saved: number | undefined;
+    const persistence = { loadLane: async () => saved, saveLane: async (_lane: string, block: number) => { saved = block; } };
+    const first = new ChainEventPoller({ chain: adapter, publishHandler: makeHandler(), cursorPersistence: persistence,
+      onCollectionUpdated: async () => { throw new Error('store unavailable'); } });
+    await poll(first); expect(saved).toBe(49);
+    const received = vi.fn(async () => {});
+    const restarted = new ChainEventPoller({ chain: adapter, publishHandler: makeHandler(), cursorPersistence: persistence,
+      onCollectionUpdated: received });
+    await poll(restarted); expect(received).toHaveBeenCalledOnce();
+    expect(received.mock.calls[0]).toEqual([expect.objectContaining({ blockNumber: 50 })]);
+  });
+});
+
+describe('bounded retained update nudges', () => {
+  it('deduplicates pending identities, refuses overflow, and admits the overflow on a later scan', async () => {
+    const queue = new CollectionUpdateDispatchQueue(2);
+    record(queue, 50); record(queue, 50); record(queue, 51);
+    expect(() => record(queue, 52)).toThrow('queue is full');
+    expect(queue.persistCeiling()).toBe(49);
+    const delivered: number[] = [];
+    await queue.drain(0, async event => { delivered.push(event.blockNumber); }, vi.fn());
+    expect(queue.persistCeiling()).toBeUndefined();
+    record(queue, 52);
+    await queue.drain(0, async event => { delivered.push(event.blockNumber); }, vi.fn());
+    expect(delivered).toEqual([50, 51, 52]);
+  });
+
+  it('retains failed and subsequent nudges, backs off, and releases the ceiling only after all settle', async () => {
+    const queue = new CollectionUpdateDispatchQueue(3, 10);
+    record(queue, 50); record(queue, 51);
+    const failed = vi.fn(); const deliver = vi.fn(async () => { throw new Error('busy'); });
+    await queue.drain(0, deliver, failed);
+    await queue.drain(9, deliver, failed);
+    expect(deliver).toHaveBeenCalledOnce(); expect(failed).toHaveBeenCalledOnce();
+    expect(queue.persistCeiling()).toBe(49);
+    const delivered: number[] = [];
+    await queue.drain(10, async event => { delivered.push(event.blockNumber); }, failed);
+    expect(delivered).toEqual([50, 51]); expect(queue.persistCeiling()).toBeUndefined();
+  });
+
+  it('refuses invalid cursor evidence instead of letting a pending nudge lose its ceiling', () => {
+    const queue = new CollectionUpdateDispatchQueue();
+    for (const block of [NaN, Infinity, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      const item = prepareCollectionUpdateEvent(update(50));
+      expect(() => queue.record(String(block), { ...item.event, blockNumber: block }, context)).toThrow('safe block');
+    }
+    expect(queue.persistCeiling()).toBeUndefined();
+  });
+
+  it('owns the delayed payload even if the adapter reuses its event object', async () => {
+    const queue = new CollectionUpdateDispatchQueue();
+    const item = prepareCollectionUpdateEvent(update(50));
+    const bytes = new Uint8Array(32).fill(7);
+    item.event.data.merkleRoot = bytes;
+    queue.record(item.replayKey, item.event, context);
+    item.event.data.batchId = 'wrong'; bytes.fill(9);
+    const deliver = vi.fn(async () => {});
+    await queue.drain(0, deliver, vi.fn());
+    expect(deliver).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({
+      batchId: '50', merkleRoot: new Uint8Array(32).fill(7),
+    }) }), context);
+  });
+
+  it('retains an in-flight nudge if shutdown aborts its callback', async () => {
+    const queue = new CollectionUpdateDispatchQueue(); const lifetime = new AbortController();
+    record(queue, 50);
+    await expect(queue.drain(0, async () => { lifetime.abort(); }, vi.fn(), lifetime.signal)).rejects.toThrow();
+    expect(queue.persistCeiling()).toBe(49);
+  });
+});

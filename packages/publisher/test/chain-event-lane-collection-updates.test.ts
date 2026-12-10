@@ -88,7 +88,7 @@ describe('ChainEventPoller collection updates', () => {
     expect(seen[0].eventIdentity.blockNumber).toBe(50);
     expect(seen[0].blockNumber).toBe(50);
     for (const field of ['txHash', 'logIndex', 'blockHash']) expect(field in seen[0]).toBe(false);
-    expect(saveCalls).toEqual([{ lane: 'collectionUpdates', block: 100 }]);
+    expect(saveCalls).toEqual([{ lane: 'collectionUpdates', block: 49 }]);
   });
 
   it('passes the update\'s transaction and block/log identity to the callback', async () => {
@@ -167,7 +167,7 @@ describe('ChainEventPoller collection updates', () => {
     now = 60_000;
     await poll();
     expect(seen).toHaveLength(1);
-    expect(saved).toEqual([100]);
+    expect(saved).toEqual([49]);
   });
 
   it('delivers distinct canonical-only logs with the same root and suppresses their exact replays', async () => {
@@ -230,7 +230,7 @@ describe('ChainEventPoller collection updates', () => {
     head = 203;
     await poll();
     expect(seen).toHaveLength(2);
-    expect(saved).toEqual([200, 201, 202, 203]);
+    expect(saved).toEqual([159, 201, 159, 203]);
     expect(filters.at(-1)).toMatchObject({ fromBlock: 139, toBlock: 203 });
   });
 
@@ -337,7 +337,7 @@ describe('ChainEventPoller collection updates', () => {
     ]);
   });
 
-  it('holds the lane at a page whose callback fails and dispatches it again after the backoff', async () => {
+  it('holds the durable cursor while a retained callback waits for retry', async () => {
     const event: ChainEvent = {
       type: 'KnowledgeAssetUpdated',
       blockNumber: 50,
@@ -365,9 +365,9 @@ describe('ChainEventPoller collection updates', () => {
 
     await poll();
     expect(calls).toBe(1);
-    expect(saveCalls).toEqual([]);
+    expect(saveCalls).toEqual([{ lane: 'collectionUpdates', block: 49 }]);
 
-    // Still inside the lane's failure backoff: nothing is scanned.
+    // The callback retries on its own bounded backoff.
     now = 59_999;
     await poll();
     expect(calls).toBe(1);
@@ -375,6 +375,9 @@ describe('ChainEventPoller collection updates', () => {
     now = 60_000;
     await poll();
     expect(calls).toBe(2);
-    expect(saveCalls).toEqual([{ lane: 'collectionUpdates', block: 100 }]);
+    expect(saveCalls).toEqual([{ lane: 'collectionUpdates', block: 49 }, { lane: 'collectionUpdates', block: 49 }]);
+    now = 120_000;
+    await poll();
+    expect(saveCalls.at(-1)).toEqual({ lane: 'collectionUpdates', block: 100 });
   });
 });
