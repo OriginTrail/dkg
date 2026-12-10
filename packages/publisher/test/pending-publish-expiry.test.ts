@@ -199,6 +199,57 @@ describe('default pending publish recovery and expiry', () => {
     } finally { await owner.stop(); }
   });
 
+  it('retries failed initialization before scanning and preserves overdue recovery on restart', async () => {
+    vi.useFakeTimers(); let now = 0;
+    const entry = journalEntry({ rootEntities: ['urn:init-data'] });
+    let rows = [entry]; let writes = 0;
+    const journal = memoryPublishJournal({ load: async () => rows, save: async (next: JournalEntry[]) => {
+      if (++writes === 1) throw new Error('initial protection unavailable');
+      rows = next;
+    } });
+    const store = new OxigraphStore();
+    let handler = new PublishHandler(store, new TypedEventBus(), { journal });
+    const { adapter, filters } = makeChain({ head: 900_000, events: [{ type: 'KCCreated', blockNumber: 899_999,
+      data: { merkleRoot: entry.expectedMerkleRoot, publisherAddress: entry.expectedPublisherAddress, startKAId: '1', endKAId: '1' } }] });
+    await store.insert([{ subject: 'urn:init-data', predicate: 'urn:p', object: '"retained"',
+      graph: `did:dkg:context-graph:${entry.contextGraphId}/data` }]);
+    expect(await handler.restorePendingPublishes()).toBe(1);
+    let owner = new ChainEventPoller({ chain: adapter, publishHandler: handler, clock: () => now });
+    try {
+      await expect(poll(owner)).rejects.toThrow('initial protection unavailable');
+      expect(filters).toEqual([]); expect(writes).toBe(1);
+      await poll(owner);
+      expect(writes).toBe(2); expect(rows[0].awaitingConfirmationRecovery).toBe(true);
+      expect(filters[0]).toMatchObject({ fromBlock: 1, toBlock: 9_000 });
+      await vi.advanceTimersByTimeAsync(3_600_001); await owner.stop();
+      // Restore before constructing/binding the next poller, as on node startup.
+      handler = new PublishHandler(store, new TypedEventBus(), { journal });
+      expect(await handler.restorePendingPublishes()).toBe(1);
+      owner = new ChainEventPoller({ chain: adapter, publishHandler: handler, clock: () => now });
+      for (let page = 0; page < 100; page++) { now += 12_000; await poll(owner); }
+      expect(handler.hasPendingPublishes).toBe(false);
+      await expect(store.query('ASK { GRAPH ?g { <urn:init-data> <urn:p> "retained" } }')).resolves.toMatchObject({ value: true });
+      await expect(store.query(`ASK { GRAPH ?g { <${entry.ual}> <http://dkg.io/ontology/status> "confirmed" } }`))
+        .resolves.toMatchObject({ value: true });
+    } finally { await owner.stop(); await store.close(); }
+  });
+
+  it('does not acknowledge a newer capability binding when an earlier protection write settles', async () => {
+    vi.useFakeTimers(); let rows = [journalEntry()]; let writes = 0;
+    const writing = gate(); const entered = gate();
+    const store = new OxigraphStore();
+    const handler = new PublishHandler(store, new TypedEventBus(), { journal: memoryPublishJournal({ load: async () => rows,
+      save: async (next: JournalEntry[]) => { if (++writes === 1) { entered.release(); await writing.promise; } rows = next; } }) });
+    let initializing: Promise<void> | undefined;
+    try {
+      await handler.restorePendingPublishes(); handler.bindPendingConfirmationRecovery(true);
+      initializing = handler.initializePendingConfirmationRecovery(); await entered.promise;
+      handler.bindPendingConfirmationRecovery(false); writing.release(); await initializing;
+      await handler.initializePendingConfirmationRecovery();
+      expect(writes).toBe(2); expect(rows[0].awaitingConfirmationRecovery).toBeUndefined();
+    } finally { writing.release(); await initializing; await handler.pausePendingExpiry(); await store.close(); }
+  });
+
   it('arms recovery expiry at its original deadline without protected retry timers', async () => {
     vi.useFakeTimers();
     const store = new OxigraphStore();

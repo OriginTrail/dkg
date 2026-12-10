@@ -76,7 +76,8 @@ export class PendingPublishRegistry {
   private revision = 0;
   private paused = false;
   private liveHeadAvailable?: boolean;
-  private recoveryPolicyDirty = false;
+  private recoveryPolicyVersion = 0;
+  private persistedRecoveryPolicyVersion = 0;
   private readonly activeExpirations = new Set<Promise<void>>();
   constructor(private readonly recoveryPolicy: PendingConfirmationRecoveryPolicy) {}
   private get effectivePolicy() {
@@ -89,16 +90,19 @@ export class PendingPublishRegistry {
   bindLiveHead(available: boolean): void {
     if (this.recoveryPolicy !== 'automatic' || this.liveHeadAvailable === available) return;
     this.liveHeadAvailable = available;
-    this.recoveryPolicyDirty = true;
+    this.recoveryPolicyVersion++;
   }
-  initializeRecoveryPolicy(): boolean {
-    if (!this.recoveryPolicyDirty) return false;
-    this.recoveryPolicyDirty = false;
+  initializeRecoveryPolicy(): number | undefined {
+    if (this.recoveryPolicyVersion === this.persistedRecoveryPolicyVersion) return undefined;
     for (const [ual, record] of this.entries) {
       this.clearExpiryTimer(record);
+      if (this.requiresRecovery(record.persistedRecovery)) record.recoveryCompleted = false;
       this.arm(ual, record);
     }
-    return true;
+    return this.recoveryPolicyVersion;
+  }
+  markRecoveryPolicyPersisted(version: number): void {
+    this.persistedRecoveryPolicyVersion = Math.max(this.persistedRecoveryPolicyVersion, version);
   }
   requiresRecovery(persisted: boolean): boolean {
     return this.effectivePolicy === 'enabled' || (this.effectivePolicy === 'preserve-persisted' && persisted);
