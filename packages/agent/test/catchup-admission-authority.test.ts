@@ -61,6 +61,23 @@ describe('canonical catch-up metadata evidence', () => {
     expect(bootstrap).not.toHaveBeenCalled();
   });
 
+  it.each([true, false].flatMap(verifiedAlias => [true, false].map(authentic => ({ verifiedAlias, authentic }))))(
+    'rebinds only authentic evidence through a verified alias (verified=$verifiedAlias authentic=$authentic)', async ({ verifiedAlias, authentic }) => {
+      const issued = projectRegisteredPublicMetadataAuthority('name-hash', { kind: 'public', onChainId: 9n });
+      const evidence = authentic ? issued : structuredClone(issued);
+      const bootstrap = vi.fn<DKGAgent['bootstrapRfc64CatalogContextGraphMetadataFromPeersV1']>(async () => 'not-found' as const);
+      const resolveAlias = vi.fn((id: string) => verifiedAlias && id === 'name-hash' ? 'cleartext' : null);
+      const agent = { bootstrapRfc64CatalogContextGraphMetadataFromPeersV1: bootstrap,
+        resolveContextGraphIdAlias: resolveAlias } as unknown as DKGAgent;
+      await Rfc64MetaBootstrapMethods.prototype.prepareContextGraphCatchupMetadata.call(agent, 'cleartext', {
+        outcome: 'allowed', grantScope: 'public', source: 'registered-chain', reason: 'chain-public',
+        metadataBootstrap: 'eligible', metadataAuthority: evidence, registration: 'registered', onChainId: 9n,
+      });
+      const passed = readRegisteredPublicMetadataAuthority(bootstrap.mock.calls[0]?.[2]);
+      expect(passed).toEqual(authentic ? { contextGraphId: verifiedAlias ? 'cleartext' : 'name-hash', onChainId: '9' } : undefined);
+      expect(resolveAlias).toHaveBeenCalledTimes(authentic ? 1 : 0);
+    });
+
   it('rejects persisted or forged evidence at the process-local boundary', () => {
     const proof = projectRegisteredPublicMetadataAuthority('graph-a', { kind: 'public', onChainId: 9n });
     expect(readRegisteredPublicMetadataAuthority(JSON.parse(JSON.stringify(proof)))).toBeUndefined();
