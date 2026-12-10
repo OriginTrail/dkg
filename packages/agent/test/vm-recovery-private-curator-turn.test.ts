@@ -17,10 +17,11 @@ afterEach(async () => {
   await Promise.all(agents.splice(0).map((agent) => agent.stop()));
 });
 
-/** One missing asset. The curator gives `curatorAnswers` in turn, then serves it. */
+/** Missing assets (one by default). The curator gives `curatorAnswers` in turn, then serves them. */
 async function harness(options: {
   privateGraph?: boolean;
   peers?: readonly string[];
+  targetCount?: number;
   curatorAnswers?: readonly VmRecoveryFetchAnswer[];
   coreAnswer?: VmRecoveryFetchAnswer;
 } = {}) {
@@ -28,7 +29,7 @@ async function harness(options: {
   const curatorAnswers = [...(options.curatorAnswers ?? [])];
   const h = await createVmRecoveryHostHarness({
     name: 'VmPrivateCuratorTurn', localCgId: cg, peers: options.peers ?? [curator, ...cores],
-    targetCount: 1, sizingUnavailable: true, accessPolicy: privateGraph ? 1 : 0,
+    targetCount: options.targetCount ?? 1, sizingUnavailable: true, accessPolicy: privateGraph ? 1 : 0,
     targetForOrdinal: (ordinal) => ({ localCgId: cg, onChainCgId: '1', ordinal,
       kaId: String(ordinal), merkleRoot: `root-${ordinal}`, reason: 'no-swm' as const,
       ual: `did:dkg:base:84532/0x0000000000000000000000000000000000000001/${ordinal}` }),
@@ -55,6 +56,11 @@ type Harness = Awaited<ReturnType<typeof harness>>;
 const askedPeers = (h: Harness) => h.fetched.map(({ peerId }) => peerId);
 const rotationRecord = (h: Harness) =>
   h.internals.vmReconcileRotationState.get(h.internals.vmReconcileRotationSlotKey(h.targets[0]!));
+/** The next pass as the chain scan starts it: the missing assets from the continuation on. */
+const nextPassFrom = (h: Harness, ordinal: number) => h.internals.recoverVmReconcileBatch(
+  cg, 1n, h.targets.filter((target) => target.ordinal >= ordinal && !h.recovered.has(target.ordinal)),
+  100, () => true,
+);
 
 describe('private VM recovery after an interrupted curator transfer', () => {
   it('asks the curator again, with no Core in between', async () => {
@@ -79,6 +85,23 @@ describe('private VM recovery after an interrupted curator transfer', () => {
     await h.run();
     expect(askedPeers(h)).toEqual([curator, curator]);
     expect(h.recovered.has(0)).toBe(true);
+  });
+
+  it('yields the pass after one interrupted curator transfer and resumes at that asset', async () => {
+    // Every transfer from the curator is cut short, for each of the six missing assets.
+    const h = await harness({ targetCount: 6, curatorAnswers: Array<VmRecoveryFetchAnswer>(12).fill(cutShort) });
+    const first = await h.run();
+    expect(h.fetched).toEqual([{ peerId: curator, uals: [h.targets[0]!.ual] }]);
+    expect(first.attemptedOrdinals).toEqual([0]);
+    expect(first.outcomes.get(0)?.status).toBe('pending');
+    expect(first.continuationOrdinal).toBe(0);
+    expect(first.hasImmediateRecoveryWork).toBe(true);
+
+    await nextPassFrom(h, first.continuationOrdinal!);
+    expect(h.fetched[1]).toEqual({ peerId: curator, uals: [h.targets[0]!.ual] });
+    // The second cut-short transfer in a row spends the turn, and the pass goes on as before.
+    expect(askedPeers(h).filter((peer) => peer === curator)).toHaveLength(2);
+    expect(askedPeers(h).slice(2)).not.toContain(curator);
   });
 
   it('keeps the turn once in a row: a second cut-short transfer moves on as before', async () => {
