@@ -735,6 +735,16 @@ describe('unscoped queries while RFC-64 private authority is pending (#2564)', (
     expect(queryExecution).toHaveBeenCalledOnce();
   });
 
+  it('returns declared merged semantics for a registered public graph with no local data', async () => {
+    const { agent, registrations, queryExecution } = await fixture({ privateGraph: false, publicGraph: false });
+    const contextGraphId = `${OWNER}/unheld-public`;
+    registrations.set(contextGraphId, { onChainId: 8n, accessPolicy: 0, participantAgents: [] });
+    await expect(agent.query('SELECT ?s WHERE { ?s ?p ?o }', {
+      contextGraphId, callerAgentAddress: OUTSIDER, semantics: 'merged',
+    })).resolves.toEqual({ bindings: [], semantics: 'merged' });
+    expect(queryExecution).not.toHaveBeenCalled();
+  });
+
   it('preserves registered-public authority over stale local private metadata', async () => {
     const { agent, registrations, queryExecution } = await fixture({ publicGraph: false });
     registrations.get(PRIVATE_CG)!.accessPolicy = 0;
