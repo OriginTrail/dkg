@@ -490,6 +490,34 @@ async function ownerWithExactRequest(exact: ExactRecoveryActionOutcome) {
 }
 
 describe('durable recovery under local backpressure', () => {
+  it('keeps a retry that wakes after the cached deferral but before coordinator finalization', async () => {
+    const node = oneSlotNode({ a: ['done'], b: ['done'] });
+    const busy = node.run('b'); await settle(() => node.pending.length === 1);
+    expect((await node.run('a')).outcome).toBe('deferred');
+    const setRetry = node.turns.setRetry.bind(node.turns);
+    let woke = false;
+    node.turns.setRetry = (graph, retry) => {
+      setRetry(graph, retry);
+      if (graph === 'a' && !woke) {
+        woke = true;
+        // This queued handover lands after isDeferred succeeds, before the
+        // Promise.finally that normally releases the cached-result owner.
+        queueMicrotask(() => {
+          const busySlice = node.pending.shift()!;
+          expect(busySlice.graph).toBe('b');
+          busySlice.release(); node.freeSlot(); node.turns.roundEnded('b');
+        });
+      }
+    };
+    expect((await node.run('a')).outcome).toBe('deferred');
+    await node.release('a');
+    await busy;
+    await settle(() => node.ran.includes('a'));
+    expect(node.ran.filter(graph => graph === 'a')).toHaveLength(1);
+    node.advance(60_000); await macrotask();
+    expect(node.ran.filter(graph => graph === 'a')).toHaveLength(1);
+  });
+
   it('uses a retry turn that wakes while the existing owner awaits authorization', async () => {
     const { clock, advance } = manualClock();
     const turns = new DurableRecoveryTurns(clock);

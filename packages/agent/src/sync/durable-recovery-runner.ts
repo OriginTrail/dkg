@@ -208,6 +208,7 @@ export class DurableRecoveryRunner {
         }
         if (this.turns.isDeferred(contextGraphId)) {
           this.turns.setRetry(contextGraphId, retry);
+          owner.settle(); // Release before a slot handover can retry this deferred graph.
           return deferredExecution(input.options);
         }
         return this.runOwner(contextGraphId, input.options ?? {}, owner, dependencies, retry);
