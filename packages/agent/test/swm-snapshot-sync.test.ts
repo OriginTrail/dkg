@@ -34,9 +34,10 @@ describe('SWM snapshot catch-up sync', () => {
     const nodeADataDir = await tempDataDir(); const nodeBDataDir = await tempDataDir();
     const nodeA = await createAgent(nodeADataDir, 'MeasuredA'); const nodeB = await createAgent(nodeBDataDir, 'MeasuredB');
     const snapshots = new FileWorkspacePublicSnapshotStore(join(nodeADataDir, 'swm-public-snapshots'), undefined, TEST_SNAPSHOT_STORAGE);
-    await nodeA.publisher.writeToWorkspace(CONTEXT_GRAPH, Array.from({ length: 256 }, (_, i) => ({
+    const payload = Array.from({ length: 256 }, (_, i) => ({
       subject: ENTITY, predicate: `urn:field:${i}`, object: `"payload-${i}"`, graph: '',
-    })), { publisherPeerId: 'peer-a' });
+    }));
+    const write = await nodeA.publisher.writeToWorkspace(CONTEXT_GRAPH, payload, { publisherPeerId: 'peer-a' });
     const options = { omitSnapshots: true }; installSharedMemorySyncMock(nodeB, nodeA, snapshots, options);
     const manifestRun = frozen ? new FrozenSharedMemoryManifestRun() : undefined;
     const rounds = [];
@@ -46,6 +47,16 @@ describe('SWM snapshot catch-up sync', () => {
     }
     console.log('GH2078 measured replay/snapshot bytes', JSON.stringify(rounds.map(r => ({ replay: r.replayPhaseBytesReceived, snapshot: r.snapshotPhaseBytesReceived, coverage: r.swmCoverage }))));
     expect(rounds[2]!.snapshotPhaseBytesReceived).toBeGreaterThan(0);
+    expect(rounds[2]!.swmCoverage).toMatchObject({ manifestComplete: true,
+      snapshotsTotal: 1, snapshotsResolved: 1, missingCount: 0, materializationFailures: 0 });
+    expect(rounds[2]!.failedPeers).toBe(0);
+    expect(rounds[2]!.failedPhases).toBe(0);
+    const targetSnapshots = new FileWorkspacePublicSnapshotStore(join(nodeBDataDir, 'swm-public-snapshots'), undefined, TEST_SNAPSHOT_STORAGE);
+    const ref = await getSnapshotRef(nodeB, write.shareOperationId);
+    const recovered = await targetSnapshots.getSnapshot(ref);
+    expect(recovered).toHaveLength(payload.length);
+    expect(recovered).toEqual(expect.arrayContaining(payload));
+
     expect(rounds[0]!.replayPhaseBytesReceived).toBeGreaterThan(0);
     expect(rounds.slice(1).map(round => round.replayPhaseBytesReceived)).toEqual(frozen ? [0, 0] : [rounds[0]!.replayPhaseBytesReceived, rounds[0]!.replayPhaseBytesReceived]);
     if (manifestRun) {

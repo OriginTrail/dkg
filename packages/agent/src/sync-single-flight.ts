@@ -25,7 +25,7 @@ export function runSyncSingleFlight<T>(
   const joinerSource = normalizeSyncAdmissionSource(meta.source ?? activeSyncAdmissionSource());
   const existing = inFlight.get(key);
   if (existing && meta.fresh === true) {
-    const after = () => runSyncSingleFlight(agent, key, factory, { ...meta, fresh: false });
+    const after = () => runSyncSingleFlight(agent, key, factory, meta);
     return existing.promise.then(after, after);
   }
   if (existing) {

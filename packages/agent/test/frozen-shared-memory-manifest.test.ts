@@ -1,3 +1,4 @@
+import { runSyncSingleFlight } from '../src/sync-single-flight.js';
 import { describe, expect, it } from 'vitest';
 import { FrozenSharedMemoryManifestRun } from '../src/sync/requester/frozen-shared-memory-manifest.js';
 import type { SyncPageResult } from '../src/sync/requester/page-fetch.js';
@@ -61,5 +62,32 @@ describe('run-owned frozen SWM manifests', () => {
       const bounded = new FrozenSharedMemoryManifestRun(constrained);
       bounded.remember(scope, pages(), true); expect(bounded.read(scope)).toBeUndefined();
     }
+  });
+});
+
+describe('fresh single-flight ownership behind frozen replay', () => {
+  it('executes every queued fresh request rather than joining a different manifest run', async () => {
+    const agent = {}; const run = new FrozenSharedMemoryManifestRun();
+    run.remember(scope, pages(), true);
+    let releaseTransfer!: () => void; let releaseReplay!: () => void; let replayStarted!: () => void;
+    const transfer = new Promise<void>(resolve => { releaseTransfer = resolve; });
+    const replay = new Promise<void>(resolve => { releaseReplay = resolve; });
+    const started = new Promise<void>(resolve => { replayStarted = resolve; });
+    const meta = { scope: 'shared-memory' as const, fresh: true };
+    const first = runSyncSingleFlight(agent, 'same-peer-cg', async () => { await transfer; return 'initial'; }, meta);
+    const continuation = runSyncSingleFlight(agent, 'same-peer-cg', async () => {
+      replayStarted(); await replay; return run.read(scope)!.metadata.quads[0].object;
+    }, meta);
+    let fetches = 0;
+    const fresh = runSyncSingleFlight(agent, 'same-peer-cg', async () => {
+      run.forget(scope); fetches++; return 'newly-published-payload';
+    }, meta);
+    releaseTransfer(); await first; await started;
+    expect(fetches).toBe(0);
+    releaseReplay();
+    expect(await continuation).toBe('"value"');
+    expect(await fresh).toBe('newly-published-payload');
+    expect(fetches).toBe(1);
+    run.close();
   });
 });

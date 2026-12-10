@@ -863,10 +863,10 @@ async function runCatchup(request: CatchupExecutionRequest, invoke: CatchupInvok
 
 function bindInvoke(runId: number): CatchupInvoke {
   return function invoke<T>(method: string, ...args: unknown[]): Promise<T> {
-  const invokeId = nextInvokeId++;
-  return new Promise<T>((resolve, reject) => {
-    pendingInvokes.set(invokeId, { resolve, reject });
-    parentPort!.postMessage({ type: 'invoke', runId, invokeId, method, args });
-  });
-}
+    const invokeId = nextInvokeId++;
+    return new Promise<T>((resolve, reject) => {
+      pendingInvokes.set(invokeId, { resolve, reject });
+      parentPort!.postMessage({ type: 'invoke', runId, invokeId, method, args });
+    });
+  };
 }
