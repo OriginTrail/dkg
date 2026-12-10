@@ -1164,6 +1164,7 @@ describe('catch-up terminal status through the bridge and worker', () => {
       syncSharedMemoryFromPeerDetailedExecution: sharedMemoryExecutionFromTestConvenienceMethods,
       prepareContextGraphCatchupMetadata: async () => 'already-confirmed',
       canUseLegacyDurableSyncForContextGraphV1: async () => node.legacySyncAllowed,
+      canUseLegacySharedMemorySyncForContextGraphV1: async () => node.legacySyncAllowed,
       isPrivateContextGraph: async () => node.isPrivate,
       // No local `_meta` means no curator to prefer.
       resolveSyncPeerWithProvenance: async () => ({ peerId: undefined, provenance: 'bootstrap-hint' }),

@@ -78,6 +78,8 @@ const { Rfc64SwmRecoveryTargetRevokedErrorV1 } = await import(
 );
 
 const stubAgent = { createSharedMemoryCatchupSession: RealDKGAgent.prototype.createSharedMemoryCatchupSession,
+      resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => ({ active: true, lane: 'selected-public' }),
+      canUseLegacySharedMemorySyncForContextGraphV1: async () => false,
       syncSharedMemoryFromPeerDetailedExecution: sharedMemoryExecutionFromTestConvenienceMethods, prepareContextGraphCatchupMetadata: async () => 'already-confirmed' } as unknown as DKGAgent;
 
 /** Fail fast on a regression: an unsettled run must not burn the test timeout. */
@@ -241,6 +243,8 @@ describe('WorkerCatchupRunner agent bridge', () => {
     let resolutionCalls = 0;
     const agent = {
       createSharedMemoryCatchupSession: RealDKGAgent.prototype.createSharedMemoryCatchupSession,
+      resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => ({ active: true, lane: 'selected-public' }),
+      canUseLegacySharedMemorySyncForContextGraphV1: async () => false,
       syncSharedMemoryFromPeerDetailedExecution: sharedMemoryExecutionFromTestConvenienceMethods,
       prepareContextGraphCatchupMetadata: async () => 'already-confirmed',
       attemptDurableSyncFromPeer: async (...args: unknown[]) => {

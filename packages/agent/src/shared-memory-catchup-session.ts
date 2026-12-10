@@ -18,8 +18,8 @@ export type SharedMemoryCatchupExecution = SharedMemorySyncExecution
 /** One catch-up lifetime owns selected activation and selected-to-ordinary transitions. */
 export function createSharedMemoryCatchupSession(agent: SharedMemoryCatchupPort, log?: SelectedLaneAuthorityPort['log']) {
   const authority: SelectedLaneAuthorityPort = {
-    resolveRfc64SwmRecoveryRuntimeAuthorityV1: agent.resolveRfc64SwmRecoveryRuntimeAuthorityV1?.bind(agent),
-    canUseLegacySharedMemorySyncForContextGraphV1: agent.canUseLegacySharedMemorySyncForContextGraphV1?.bind(agent),
+    resolveRfc64SwmRecoveryRuntimeAuthorityV1: agent.resolveRfc64SwmRecoveryRuntimeAuthorityV1.bind(agent),
+    canUseLegacySharedMemorySyncForContextGraphV1: agent.canUseLegacySharedMemorySyncForContextGraphV1.bind(agent),
     log,
   };
   const wait = new SelectedLaneActivationWait();
