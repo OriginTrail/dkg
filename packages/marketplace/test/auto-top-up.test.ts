@@ -229,7 +229,7 @@ describe('what the decision reads of a budget', () => {
     [budget],
     { added: new Map(), before: new Map() },
     DAY,
-    looked,
+    looked ? async () => undefined : undefined,
   ))[0]!;
 
   it('counts a call once, landed or not, and what the chain shows landed beyond this node’s calls', async () => {
@@ -265,7 +265,25 @@ describe('what the decision reads of a budget', () => {
     expect(decideTopUps([seen], times(), undefined).additions).toEqual([]);
   });
 
-  it('holds each call the gateway has not seen land at its most once it looked just before, whatever else landed', async () => {
+  it('reads what landed before the gateway looks, so a call landing between the two is never counted twice', async () => {
+    // One call of this node's, up to 46 TRAC, lands right after the first of the two steps, whichever it is.
+    const calls = [call(DAY + 1, 46n * TRAC)];
+    const steps: string[] = [];
+    let seen = false;
+    const landedNow = () => steps.length > 0;
+    const [use] = await budgetUses(
+      { budgetLeft: async () => { const left = budget.value - (landedNow() ? 47n : 1n) * TRAC; steps.push('read'); return left; } },
+      { callsOf: () => calls, unlandedOf: () => (seen ? [] : calls) },
+      { id, epoch: 1 }, [budget], { added: new Map(), before: new Map() }, DAY,
+      async () => { seen = landedNow(); steps.push('look'); },
+    );
+    expect(steps).toEqual(['read', 'look']);
+    // Landed after the read: not in what it read, and seen land, so not held either; the next decision reads it.
+    expect(use).toMatchObject({ used: 1n * TRAC, held: 0n });
+    expect(decideTopUps([use!], times(), undefined).additions).toEqual([]);
+  });
+
+  it('holds each call the gateway has not seen land at its most once it looked, whatever else landed', async () => {
     // 89 TRAC landed that this node's ledger does not hold, and one call of its own, up to 5 TRAC, not landed.
     const calls = [call(DAY + 1, 5n * TRAC)];
     const looked = await read(89n * TRAC, calls, [], true);
