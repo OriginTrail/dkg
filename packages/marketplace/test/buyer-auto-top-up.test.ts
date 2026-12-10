@@ -319,7 +319,13 @@ describe('automatic top-ups', () => {
     await restarted.tick();
     expect(send).toHaveBeenCalledTimes(3);
     const second = send.mock.calls[2]![1][0]!.value;
-    expect(lostValue + second).toBeLessThanOrEqual(101n * TRAC);
+    // The limit is the budget's own 100 TRAC, before the first automatic top-up: the one by hand does not raise it.
+    expect(lostValue + second).toBe(100n * TRAC);
+    // Spent again and due, nothing more goes.
+    spend(0, 35, TRAC, startsAt, now);
+    await restarted.tick();
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(alerts.map((a) => a.code)).toEqual(['Error', 'TopUpOutcomeUnknown', 'TopUpLimitReached']);
   });
 
   it('sees a lost answer whose top-up landed by the value it moved, and sends no other', async () => {

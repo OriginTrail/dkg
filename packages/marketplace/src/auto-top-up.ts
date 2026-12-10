@@ -133,21 +133,20 @@ export function rateOf(use: BudgetUse, times: TopUpTimes, lead: number): bigint 
  * 0 adds nothing.
  */
 export function decideTopUps(uses: readonly BudgetUse[], times: TopUpTimes, limit: number | undefined): TopUpDecision {
-  const none: TopUpDecision = { additions: [], capped: [] };
   const limitBps = topUpLimitBps(limit);
   const toStop = times.stopAt - times.now;
-  if (limitBps <= 0n || toStop < TOP_UP_MIN_SECONDS) return none;
+  if (limitBps <= 0n || toStop < TOP_UP_MIN_SECONDS) return { additions: [], capped: [] };
   const lead = topUpLeadSeconds(times.endsAt - times.epochStartsAt);
-  const rated = uses.map((use) => ({ use, rate: rateOf(use, times, lead) }));
-  if (!rated.some(({ use, rate }) => dueWithin(use, rate, lead, toStop))) return none;
-  const decision: TopUpDecision = { additions: [], capped: [] };
-  for (const { use, rate } of rated) {
-    if (!dueWithin(use, rate, lead * TOP_UP_JOIN_LEADS, toStop)) continue;
-    const value = sizeOf(use, rate, lead, toStop, limitBps);
-    if (value > 0n) decision.additions.push({ serviceId: use.serviceId, value });
-    else if (dueWithin(use, rate, lead, toStop)) decision.capped.push(use.serviceId);
-  }
-  return decision;
+  const sized = uses.map((use) => {
+    const rate = rateOf(use, times, lead);
+    const joins = dueWithin(use, rate, lead * TOP_UP_JOIN_LEADS, toStop);
+    return { use, due: dueWithin(use, rate, lead, toStop), value: joins ? sizeOf(use, rate, lead, toStop, limitBps) : 0n };
+  });
+  // Due, with nothing left of the limit.
+  const capped = sized.filter((s) => s.due && s.value === 0n).map((s) => s.use.serviceId);
+  // A top-up goes for a budget due now that the limit lets grow: one the limit stops sends none for the others.
+  if (!sized.some((s) => s.due && s.value > 0n)) return { additions: [], capped };
+  return { additions: sized.filter((s) => s.value > 0n).map((s) => ({ serviceId: s.use.serviceId, value: s.value })), capped };
 }
 
 /** When a budget is expected to run out at its rate, and when it would be topped up (`TopUpOutlook`). */

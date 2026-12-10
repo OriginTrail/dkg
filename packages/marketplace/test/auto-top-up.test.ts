@@ -179,6 +179,18 @@ describe('the automatic top-up decision', () => {
     expect(topUpOutlook(nearlyOut, times({ now: 30 * DAY - 600 }), undefined)).toEqual({ runsOutAt: expect.any(Number), topUpAt: null });
   });
 
+  it('joins no budget to a top-up that the limit stops', () => {
+    // A is due, with nothing left of its limit; B would last more than a lead time, less than two.
+    const a = use({ value: 200n * TRAC, own: 100n * TRAC, toppedUp: 100n * TRAC, used: 186n * TRAC });
+    const b = use({ serviceId: B, value: 100n * TRAC, used: 87n * TRAC });
+    expect(decideTopUps([b], times(), undefined).additions).toEqual([]);
+    expect(decideTopUps([a, b], times(), undefined)).toEqual({ additions: [], capped: [A] });
+    // With a top-up that goes, B joins it.
+    const c = use({ serviceId: C, value: 100n * TRAC, used: 94n * TRAC });
+    const { additions, capped } = decideTopUps([a, b, c], times(), undefined);
+    expect([additions.map((x) => x.serviceId), capped]).toEqual([[B, C], [A]]);
+  });
+
   it('says a budget is topped up now when its largest call does not fit, as the decision has it', () => {
     // Room for the rest of the epoch at its rate, but not for its largest call.
     const b = use({ value: 3_000n * TRAC, largestCall: 1_300n * TRAC });
@@ -221,6 +233,19 @@ describe('what the decision reads of a budget', () => {
     expect(await read(91n * TRAC, calls)).toMatchObject({ used: 91n * TRAC, held: 0n });
     // More landed than this node's calls come to, as with a ledger that lost some: what the chain shows.
     expect(await read(91n * TRAC, calls.slice(0, 50))).toMatchObject({ used: 91n * TRAC, held: 0n });
+  });
+
+  it('counts an answered call at its receipt, and at its request’s most only as the largest call', async () => {
+    // Nine answered calls in the last lead time, each up to 10 TRAC, charged 1 TRAC.
+    const kept = (n: number) => ({ ...call(n, 10n * TRAC), state: 'held', receipt: { valueWei: TRAC.toString() } }) as unknown as HeldReceipt;
+    const calls = Array.from({ length: 9 }, (_, n) => kept(DAY + n));
+    const before = await read(0n, calls);
+    expect(before).toMatchObject({ used: 0n, held: 9n * TRAC, recent: 9n * TRAC, largestCall: 10n * TRAC });
+    // 9 TRAC a day on a 100 TRAC budget lasts the epoch; at their most it would be due.
+    expect(decideTopUps([before], times(), undefined).additions).toEqual([]);
+    expect(decideTopUps([{ ...before, held: 90n * TRAC }], times(), undefined).additions).toHaveLength(1);
+    // Landed and seen: the chain's 9 TRAC, nothing held.
+    expect(await read(9n * TRAC, calls, calls)).toMatchObject({ used: 9n * TRAC, held: 0n, recent: 9n * TRAC, largestCall: 10n * TRAC });
   });
 
   it('counts a call the gateway saw land as the chain shows it, not at the most it could have cost', async () => {
