@@ -4,7 +4,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { MARKETPLACE_FLAG_KEY, MARKETPLACE_PAGE_KEY, activateMarketplaceFromUrl, loadMarketplacePage, marketplaceEnabled } from '../src/ui/marketplace/tabs.js';
+import { MARKETPLACE_FLAG_KEY, MARKETPLACE_PAGE_KEY, activateMarketplaceFromUrl, loadMarketplacePage, marketplaceEnabled, marketplacePageShown } from '../src/ui/marketplace/tabs.js';
 
 describe('marketplace activation', () => {
   afterEach(() => {
@@ -47,5 +47,18 @@ describe('the marketplace tab\'s saved page', () => {
     expect(loadMarketplacePage(storage('settings'))).toBe('overview');
     expect(loadMarketplacePage(null)).toBe('overview');
     expect(loadMarketplacePage({ getItem: () => { throw new Error('blocked'); } })).toBe('overview');
+  });
+});
+
+describe('the page the marketplace tab shows', () => {
+  it('is the page the address names while the one tab is active', () => {
+    expect(marketplacePageShown('marketplace', '/marketplace/plans')).toBe('plans');
+    expect(marketplacePageShown('marketplace', '/marketplace')).toBe('overview');
+    expect(marketplacePageShown('marketplace', '/')).toBe('overview');
+  });
+
+  it('is a page\'s own page for its old tab, and null for any other tab', () => {
+    expect(marketplacePageShown('marketplace-operate', '/')).toBe('operate');
+    expect(marketplacePageShown('dashboard', '/marketplace/plans')).toBeNull();
   });
 });

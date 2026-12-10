@@ -8,7 +8,6 @@ import { MemoryRouter, Routes, Route, useLocation, useNavigate, type NavigateFun
 import { useShellRouting } from '../src/ui/hooks/useShellRouting.js';
 import { pathToTab, tabIdToPath } from '../src/ui/lib/tab-routes.js';
 import { useTabsStore } from '../src/ui/stores/tabs.js';
-import { useMarketplacePage } from '../src/ui/marketplace/tabs.js';
 import { useProjectsStore } from '../src/ui/stores/projects.js';
 import { encodeDocTabId } from '../src/ui/lib/doc-tab-id.js';
 
@@ -151,7 +150,7 @@ describe('useShellRouting (BUG-018 + Codex unmapped-tab follow-up)', () => {
         mountAtPath('/marketplace/plans', ref);
         // Every page opens in the one marketplace tab, on the page the address names.
         expect(useTabsStore.getState().activeTabId).toBe('marketplace');
-        expect(useMarketplacePage.getState().page).toBe('plans');
+        expect(ref.current).toBe('/marketplace/plans');
       } finally {
         localStorage.removeItem('dkg-marketplace-enabled');
       }

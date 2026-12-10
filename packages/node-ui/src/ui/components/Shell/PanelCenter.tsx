@@ -12,7 +12,8 @@ import { FileText } from 'lucide-react';
 import { Breadcrumbs } from '../ds/Breadcrumbs.js';
 import { useContextGraphCrumb } from '../../hooks/useContextGraphCrumb.js';
 import { Loading } from '../ds/Loading.js';
-import { MARKETPLACE_TAB, marketplacePageOfTabId, useMarketplacePage } from '../../marketplace/tabs.js';
+import { useLocation } from 'react-router-dom';
+import { marketplacePageOfTabId, marketplacePageShown } from '../../marketplace/tabs.js';
 
 
 const OperationsView = createRecoverableLazyView(() =>
@@ -236,19 +237,22 @@ export function DocumentViewer({ docRef, contentType: expectedContentType, conte
   );
 }
 
+/** The marketplace tab shows the page its address names; a page's old tab, saved before, its own page. */
+function MarketplacePageView({ activeTabId }: { activeTabId: string }) {
+  const page = marketplacePageShown(activeTabId, useLocation().pathname);
+  if (page === 'browse') return <MarketplaceView />;
+  if (page === 'plans') return <MarketplacePlansView />;
+  if (page === 'access') return <MarketplaceAccessView />;
+  if (page === 'operate') return <MarketplaceOperateView />;
+  return <MarketplaceOverviewView />;
+}
+
 function ViewContainer() {
   const activeTabId = useTabsStore((s) => s.activeTabId);
-  const shownPage = useMarketplacePage((s) => s.page);
 
   if (activeTabId === 'dashboard') return <DashboardView />;
 
-  // The marketplace tab shows the page chosen inside it; a page's old tab, saved before, its own page.
-  const marketPage = activeTabId === MARKETPLACE_TAB.id ? shownPage : marketplacePageOfTabId(activeTabId);
-  if (marketPage === 'overview') return <MarketplaceOverviewView />;
-  if (marketPage === 'browse') return <MarketplaceView />;
-  if (marketPage === 'plans') return <MarketplacePlansView />;
-  if (marketPage === 'access') return <MarketplaceAccessView />;
-  if (marketPage === 'operate') return <MarketplaceOperateView />;
+  if (marketplacePageOfTabId(activeTabId)) return <MarketplacePageView activeTabId={activeTabId} />;
 
   if (activeTabId === 'operations') {
     return <OperationsView />;

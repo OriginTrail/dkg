@@ -8,6 +8,24 @@
  */
 import { useLayoutStore } from '../stores/layout.js';
 import { useTabsStore, type CenterTab } from '../stores/tabs.js';
+import { MARKETPLACE_TAB, MARKETPLACE_TABS, type MarketplacePage } from '../marketplace/tabs.js';
+
+/** Going to an address; the shell routing sets it while it's mounted. */
+let goToAddress: ((path: string) => void) | null = null;
+
+/** The shell routing registers how to go to an address, and clears it when it unmounts. */
+export function setShellNavigator(go: ((path: string) => void) | null): void {
+  goToAddress = go;
+}
+
+/**
+ * Show a marketplace page: go to its address, and the address opens the one
+ * marketplace tab on that page. Without the shell (a view on its own) it opens the tab.
+ */
+export function openMarketplacePage(page: MarketplacePage): void {
+  if (goToAddress) goToAddress(MARKETPLACE_TABS[page].path);
+  else chooseTab({ ...MARKETPLACE_TAB, closable: true });
+}
 
 /** Open a tab, or show it again when it's the one already open. */
 export function chooseTab(tab: CenterTab): void {

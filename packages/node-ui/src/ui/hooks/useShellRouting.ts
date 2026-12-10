@@ -6,7 +6,8 @@ import { useProjectsStore } from '../stores/projects.js';
 import { isPassiveCatalogueGraph } from '../lib/contextGraphSidebar.js';
 import { pathToTab, tabIdToPath } from '../lib/tab-routes.js';
 import { tabContextGraphId } from '../lib/tab-target.js';
-import { MARKETPLACE_TAB, MARKETPLACE_TABS, marketplacePageAt, useMarketplacePage } from '../marketplace/tabs.js';
+import { setShellNavigator } from '../lib/shellNavigation.js';
+import { MARKETPLACE_TAB, MARKETPLACE_TABS, loadMarketplacePage, marketplacePageAt, saveMarketplacePage } from '../marketplace/tabs.js';
 
 /**
  * The address owns the active centre tab.
@@ -24,12 +25,15 @@ import { MARKETPLACE_TAB, MARKETPLACE_TABS, marketplacePageAt, useMarketplacePag
  *   the address already shows the tab (it was the address that activated
  *   it) nothing is pushed. Paths that aren't tabs are left alone.
  *
- *   Marketplace: its pages share one tab, so switching page inside it pushes
- *   that page's address too, and a marketplace address picks the page.
+ *   Marketplace: its pages share one tab, and the address alone says which
+ *   page it shows. Choosing a page goes to that page's address
+ *   (lib/shellNavigation), which opens the tab.
  *
- *   Remembered locations: each tab's last query string (an Observability
- *   tab, a graph view) is kept here, so switching back to a tab returns to
- *   where it was. Route encoders stay pure.
+ *   Remembered locations: each tab's last address (an Observability tab's
+ *   query string, a graph view, the marketplace page) is kept here, so
+ *   switching back to a tab returns to where it was. The marketplace page is
+ *   also saved in the browser, so the tab reopens on it after a reload.
+ *   Route encoders stay pure.
  *
  *   Panels: going anywhere shows the page. Every address change, the path
  *   or only the query string, collapses the expanded right panel and closes a
@@ -49,13 +53,28 @@ export function useShellRouting(): void {
   const here = useRef(pathname);
   here.current = pathname;
   const restored = useRef(false);
-  const rememberedSearch = useRef(new Map<string, string>());
+  const remembered = useRef(new Map<string, string>());
+  /** Where a tab opens: where it was last, else its own address (the marketplace tab: its saved page). */
+  const locationOf = (id: string): string => remembered.current.get(id)
+    ?? (id === MARKETPLACE_TAB.id ? MARKETPLACE_TABS[loadMarketplacePage()].path : tabIdToPath(id));
 
   // Remember where each tab was.
   useEffect(() => {
     const route = pathToTab(pathname);
-    if (route) rememberedSearch.current.set(route.id, search);
+    if (!route) return;
+    remembered.current.set(route.id, pathname + search);
+    const page = route.id === MARKETPLACE_TAB.id ? marketplacePageAt(pathname) : null;
+    if (page) saveMarketplacePage(page);
   }, [pathname, search]);
+
+  // Choosing a marketplace page goes to its address; the same address only shows the page again.
+  useEffect(() => {
+    setShellNavigator((path) => {
+      if (path === here.current) useLayoutStore.getState().revealCentre();
+      else navigate(path);
+    });
+    return () => setShellNavigator(null);
+  }, [navigate]);
 
   // Going anywhere shows the page.
   useEffect(() => {
@@ -78,18 +97,12 @@ export function useShellRouting(): void {
   // Tab → address
   useEffect(() => useTabsStore.subscribe((state, prev) => {
     if (state.activeTabId === prev.activeTabId) return;
-    if (!pathToTab(here.current)) return; // a path that isn't a tab
-    const path = tabIdToPath(state.activeTabId);
-    if (path !== here.current) navigate(path + (rememberedSearch.current.get(state.activeTabId) ?? ''));
-  }), [navigate]);
-
-  // Marketplace page → address, while its tab is on show
-  useEffect(() => useMarketplacePage.subscribe((state, prev) => {
-    if (state.page === prev.page) return;
-    if (useTabsStore.getState().activeTabId !== MARKETPLACE_TAB.id) return;
-    if (!pathToTab(here.current)) return;
-    const path = MARKETPLACE_TABS[state.page].path;
-    if (path !== here.current) navigate(path);
+    const current = pathToTab(here.current);
+    if (!current) return; // a path that isn't a tab
+    if (current.id === state.activeTabId) return; // the address already shows the tab
+    const target = locationOf(state.activeTabId);
+    if (target.split('?')[0] !== here.current) navigate(target);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }), [navigate]);
 
   // Address → tab (after restoring a saved workspace once)
@@ -98,14 +111,12 @@ export function useShellRouting(): void {
       restored.current = true;
       const saved = useTabsStore.getState().activeTabId;
       if (pathname === '/' && saved !== 'dashboard') {
-        navigate(tabIdToPath(saved), { replace: true });
+        navigate(locationOf(saved), { replace: true });
         return;
       }
     }
     const route = pathToTab(pathname);
     if (!route) return;
-    const page = route.id === MARKETPLACE_TAB.id ? marketplacePageAt(pathname) : null;
-    if (page) useMarketplacePage.getState().setPage(page);
     const { tabs, activeTabId: active, openTab } = useTabsStore.getState();
     if (route.id === active) return;
     openTab(tabs.find((t) => t.id === route.id) ?? { id: route.id, label: route.label, closable: true });

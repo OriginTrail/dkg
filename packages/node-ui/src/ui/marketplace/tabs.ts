@@ -1,10 +1,8 @@
 // The marketplace section's pages and their deep-link paths. Every page opens
 // in one centre tab, "NS Marketplace" (MARKETPLACE_TAB): the sidebar rows and
-// in-page links switch the page inside it, and the address follows the page
-// (hooks/useShellRouting). Overview is the section's own page, at its root;
+// in-page links go to the page's address, and the address alone decides the
+// page shown (hooks/useShellRouting remembers the last one for the tab). Overview is the section's own page, at its root;
 // Browse, Plans and Operate hold sub-pages (subpages.ts), tabs inside the page.
-import { create } from 'zustand';
-
 export const MARKETPLACE_TABS = {
   overview: { id: 'marketplace', label: 'NS Marketplace', path: '/marketplace' },
   browse: { id: 'marketplace-browse', label: 'Browse', path: '/marketplace/browse' },
@@ -36,16 +34,35 @@ export function marketplacePageAt(pathname: string): MarketplacePage | null {
   return PAGES.find((k) => MARKETPLACE_TABS[k].path === path) ?? null;
 }
 
-/** Where the marketplace tab's page is kept in this browser, beside the saved workspace (stores/tabs). */
+/**
+ * The page the marketplace tab shows: the page the address names while the tab is active, or a
+ * page's old tab's own page. Null when another tab is active. The address is the one source.
+ */
+export function marketplacePageShown(activeTabId: string, pathname: string): MarketplacePage | null {
+  const page = marketplacePageOfTabId(activeTabId);
+  if (page !== 'overview') return page;
+  return marketplacePageAt(pathname) ?? 'overview';
+}
+
+/** Where the marketplace tab's last page is kept in this browser, so it reopens there after a reload. */
 export const MARKETPLACE_PAGE_KEY = 'dkg-marketplace-page';
 
-/** The saved page, or Overview when none is saved or the saved value isn't a page. */
+/** The last page saved, or Overview when none is saved or the saved value isn't a page. */
 export function loadMarketplacePage(storage: Pick<Storage, 'getItem'> | null = safeStorage()): MarketplacePage {
   try {
     const saved = storage?.getItem(MARKETPLACE_PAGE_KEY);
     return saved && (PAGES as string[]).includes(saved) ? (saved as MarketplacePage) : 'overview';
   } catch {
     return 'overview';
+  }
+}
+
+/** Keep the page the marketplace tab is on; hooks/useShellRouting calls it as the address changes. */
+export function saveMarketplacePage(page: MarketplacePage, storage: Pick<Storage, 'setItem'> | null = safeStorage()): void {
+  try {
+    storage?.setItem(MARKETPLACE_PAGE_KEY, page);
+  } catch {
+    // Storage full or blocked: the tab reopens on Overview after a reload.
   }
 }
 
@@ -56,24 +73,6 @@ function safeStorage(): Storage | null {
     return null;
   }
 }
-
-/**
- * Which page the marketplace tab shows. The sidebar rows and in-page links set it; a marketplace
- * address sets it too, so a link wins over what was saved. It is saved with the workspace, so the
- * tab reopens on its page after a reload, even while another tab is active.
- */
-export const useMarketplacePage = create<{ page: MarketplacePage; setPage: (page: MarketplacePage) => void }>((set) => ({
-  page: loadMarketplacePage(),
-  setPage: (page) => set({ page }),
-}));
-useMarketplacePage.subscribe((state, prev) => {
-  if (state.page === prev.page) return;
-  try {
-    safeStorage()?.setItem(MARKETPLACE_PAGE_KEY, state.page);
-  } catch {
-    // Storage full or blocked: the tab reopens on Overview after a reload.
-  }
-});
 
 /** The section stays off unless enabled: opening any page with `?marketplace` turns it on in this browser. */
 export const MARKETPLACE_FLAG_KEY = 'dkg-marketplace-enabled';

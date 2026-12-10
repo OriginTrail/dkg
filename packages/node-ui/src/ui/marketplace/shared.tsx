@@ -7,9 +7,9 @@ import { Check, X } from 'lucide-react';
 import { copy, type CopyKey } from './copy.generated.js';
 import { isMarketplaceError } from './api/client.js';
 import { fmtTrac, fmtTracGrouped } from './amounts.js';
-import { MARKETPLACE_TAB, MARKETPLACE_TABS, useMarketplacePage } from './tabs.js';
+import { MARKETPLACE_TABS } from './tabs.js';
 import { useSubpages, type Subpage, type SubpageParent } from './subpages.js';
-import { chooseTab } from '../lib/shellNavigation.js';
+import { openMarketplacePage } from '../lib/shellNavigation.js';
 import { PageHeader } from '../components/ds/PageHeader.js';
 import { EpochClock } from './parts/EpochClock.js';
 import { FixtureBanner } from './parts/FixtureBanner.js';
@@ -279,7 +279,6 @@ export function useMarketplaceNav(): <T extends keyof typeof MARKETPLACE_TABS>(t
   const open = useSubpages((s) => s.open);
   return (tab, sub) => {
     if (sub !== undefined && (tab === 'browse' || tab === 'plans' || tab === 'operate')) open(tab as SubpageParent, sub as never);
-    useMarketplacePage.getState().setPage(tab);
-    chooseTab({ ...MARKETPLACE_TAB, closable: true });
+    openMarketplacePage(tab);
   };
 }

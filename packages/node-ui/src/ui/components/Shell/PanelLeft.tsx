@@ -4,7 +4,7 @@ import { RetryButton } from '../ds/RetryButton.js';
 import { INVENTORY_ERROR_SHORT } from '../../lib/inventory-copy.js';
 import { useLayoutStore } from '../../stores/layout.js';
 import { useTabsStore } from '../../stores/tabs.js';
-import { chooseOpenTab, chooseTab as openTab } from '../../lib/shellNavigation.js';
+import { chooseOpenTab, chooseTab as openTab, openMarketplacePage } from '../../lib/shellNavigation.js';
 import { useProjectsStore, type ContextGraph } from '../../stores/projects.js';
 import { useJourneyStore } from '../../stores/journey.js';
 import { useContextGraphDialogs } from '../../stores/contextGraphDialogs.js';
@@ -24,7 +24,8 @@ import {
   toSidebarIdentity,
   type AgentSidebarIdentity,
 } from '../../lib/contextGraphSidebar.js';
-import { MARKETPLACE_TAB, marketplaceEnabled, marketplacePageOfTabId, useMarketplacePage, type MarketplacePage } from '../../marketplace/tabs.js';
+import { useLocation } from 'react-router-dom';
+import { marketplaceEnabled, marketplacePageShown, type MarketplacePage } from '../../marketplace/tabs.js';
 import { SidebarSection } from './SidebarSection.js';
 import { DASHBOARD_ICON, placeIcon } from './nav-icons.js';
 import { NODE_PLACE_IDS, PLACES } from '../../lib/tab-target.js';
@@ -223,23 +224,6 @@ export function PanelLeft() {
 
   // The marketplace section is still flagged: `?marketplace` once turns it on.
   const showMarketplace = marketplaceEnabled();
-  // Its pages share one centre tab: a row picks the page and shows that tab.
-  const shownMarketPage = useMarketplacePage((s) => s.page);
-  const activeMarketPage = activeTabId === MARKETPLACE_TAB.id ? shownMarketPage : marketplacePageOfTabId(activeTabId);
-  const marketplaceActive = activeMarketPage !== null;
-  const openMarketplacePage = (page: MarketplacePage) => {
-    useMarketplacePage.getState().setPage(page);
-    openTab({ ...MARKETPLACE_TAB, closable: true });
-    setActiveProject(null);
-  };
-  const marketplaceRows: { page: MarketplacePage; label: string; icon: React.ReactNode }[] = [
-    { page: 'overview', label: 'Overview', icon: <LayoutGrid size={14} aria-hidden="true" /> },
-    { page: 'browse', label: 'Browse', icon: <Store size={14} aria-hidden="true" /> },
-    { page: 'plans', label: 'Plans', icon: <ClipboardList size={14} aria-hidden="true" /> },
-    { page: 'access', label: 'Access', icon: <KeyRound size={14} aria-hidden="true" /> },
-    { page: 'operate', label: 'Operate', icon: <Activity size={14} aria-hidden="true" /> },
-  ];
-
   // The create and join dialogs belong to the shell (ContextGraphDialogs), so
   // they outlive this panel closing on navigation or a resize.
   const openCreateModal = useContextGraphDialogs((s) => s.openCreate);
@@ -279,27 +263,12 @@ export function PanelLeft() {
         </button>
 
         {showMarketplace && (
-          <SidebarSection
-            label="NS Marketplace"
-            active={marketplaceActive}
+          <MarketplaceSection
+            activeTabId={activeTabId}
             open={leftSectionMarketplaceOpen}
             onToggle={toggleLeftSectionMarketplace}
-            className="v10-sidebar-marketplace"
-            bodyClassName="v10-sidebar-marketplace-items"
-          >
-            {marketplaceRows.map(({ page, label, icon }) => (
-              <button
-                key={page}
-                type="button"
-                className={`v10-tree-dashboard v10-sidebar-place ${activeMarketPage === page ? 'active' : ''}`}
-                aria-current={activeMarketPage === page ? 'page' : undefined}
-                onClick={() => openMarketplacePage(page)}
-              >
-                <span className="v10-sidebar-place-icon">{icon}</span>
-                {label}
-              </button>
-            ))}
-          </SidebarSection>
+            onOpen={() => setActiveProject(null)}
+          />
         )}
 
         <SidebarSection
@@ -455,5 +424,41 @@ export function PanelLeft() {
         ))}
       </nav>
     </div>
+  );
+}
+
+const MARKETPLACE_ROWS: { page: MarketplacePage; label: string; icon: React.ReactNode }[] = [
+  { page: 'overview', label: 'Overview', icon: <LayoutGrid size={14} aria-hidden="true" /> },
+  { page: 'browse', label: 'Browse', icon: <Store size={14} aria-hidden="true" /> },
+  { page: 'plans', label: 'Plans', icon: <ClipboardList size={14} aria-hidden="true" /> },
+  { page: 'access', label: 'Access', icon: <KeyRound size={14} aria-hidden="true" /> },
+  { page: 'operate', label: 'Operate', icon: <Activity size={14} aria-hidden="true" /> },
+];
+
+/** The NS Marketplace section. Its pages share one centre tab: a row goes to the page's address, which shows it there. */
+function MarketplaceSection({ activeTabId, open, onToggle, onOpen }: { activeTabId: string; open: boolean; onToggle: () => void; onOpen: () => void }) {
+  const activePage = marketplacePageShown(activeTabId, useLocation().pathname);
+  return (
+    <SidebarSection
+      label="NS Marketplace"
+      active={activePage !== null}
+      open={open}
+      onToggle={onToggle}
+      className="v10-sidebar-marketplace"
+      bodyClassName="v10-sidebar-marketplace-items"
+    >
+      {MARKETPLACE_ROWS.map(({ page, label, icon }) => (
+        <button
+          key={page}
+          type="button"
+          className={`v10-tree-dashboard v10-sidebar-place ${activePage === page ? 'active' : ''}`}
+          aria-current={activePage === page ? 'page' : undefined}
+          onClick={() => { openMarketplacePage(page); onOpen(); }}
+        >
+          <span className="v10-sidebar-place-icon">{icon}</span>
+          {label}
+        </button>
+      ))}
+    </SidebarSection>
   );
 }

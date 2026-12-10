@@ -12,7 +12,7 @@ import { useShellRouting } from '../src/ui/hooks/useShellRouting.js';
 import { useTabsStore } from '../src/ui/stores/tabs.js';
 import { useLayoutStore } from '../src/ui/stores/layout.js';
 import { useProjectsStore } from '../src/ui/stores/projects.js';
-import { MARKETPLACE_FLAG_KEY, MARKETPLACE_PAGE_KEY, activateMarketplaceFromUrl, loadMarketplacePage, useMarketplacePage } from '../src/ui/marketplace/tabs.js';
+import { MARKETPLACE_FLAG_KEY, MARKETPLACE_PAGE_KEY, activateMarketplaceFromUrl } from '../src/ui/marketplace/tabs.js';
 import { useSubpages } from '../src/ui/marketplace/subpages.js';
 import { fixtureFetch } from '../src/ui/marketplace/api/fixture-node.js';
 import { byTestId, click, render, unmountAll } from './helpers/marketplace-render.js';
@@ -85,7 +85,6 @@ async function showsOnly(shell: HTMLElement, v: (typeof VIEWS)[number]): Promise
 function expectAt(shell: HTMLElement, at: { current: string }, v: (typeof VIEWS)[number]): void {
   expect(at.current).toBe(v.path);
   expect(useTabsStore.getState().activeTabId).toBe('marketplace');
-  expect(useMarketplacePage.getState().page).toBe(v.page);
   // One marketplace tab, whichever page it shows.
   expect(useTabsStore.getState().tabs.map((t) => t.id)).toEqual(['dashboard', 'marketplace']);
   expect(shell.querySelector('.v10-center-tab.active')?.textContent).toBe('NS Marketplace');
@@ -108,7 +107,7 @@ describe('marketplace in the shell', () => {
 
   beforeEach(() => {
     useTabsStore.setState({ tabs: [{ id: 'dashboard', label: 'Dashboard', closable: false }], activeTabId: 'dashboard' });
-    useMarketplacePage.setState({ page: 'overview' });
+    localStorage.removeItem(MARKETPLACE_PAGE_KEY);
     useSubpages.setState({ browse: 'services', plans: 'epoch', operate: 'services' });
     useProjectsStore.setState({ activeProjectId: null });
     useLayoutStore.setState({ leftSectionMarketplaceOpen: true, leftSectionMyProjectsOpen: true, leftSectionContextOracleOpen: false, leftSectionIntegrationsOpen: false });
@@ -165,7 +164,6 @@ describe('marketplace in the shell', () => {
     const operate = VIEWS[4];
     await showsOnly(shell, operate);
     expect(at.current).toBe(operate.path);
-    expect(useMarketplacePage.getState().page).toBe('operate');
     expect(row(shell, operate.row).getAttribute('aria-current')).toBe('page');
   });
 
@@ -181,15 +179,12 @@ describe('marketplace in the shell', () => {
     await showsOnly(shell, plans);
     expect(at.current).toBe(plans.path);
     expect(useTabsStore.getState().activeTabId).toBe('marketplace');
-    expect(useMarketplacePage.getState().page).toBe('plans');
   });
 
   it('reopens the marketplace tab on the page it showed before a reload', async () => {
     localStorage.setItem(MARKETPLACE_FLAG_KEY, '1');
     // Plans was the page; the saved workspace has the one marketplace tab active.
-    useMarketplacePage.setState({ page: 'plans' });
-    expect(localStorage.getItem(MARKETPLACE_PAGE_KEY)).toBe('plans');
-    expect(loadMarketplacePage(localStorage)).toBe('plans');
+    localStorage.setItem(MARKETPLACE_PAGE_KEY, 'plans');
     useTabsStore.setState({ tabs: [{ id: 'dashboard', label: 'Dashboard', closable: false }, { id: 'marketplace', label: 'NS Marketplace', closable: true }], activeTabId: 'marketplace' });
     const at = { current: '' };
     const shell = await render(shellAt('/', at));
@@ -198,9 +193,37 @@ describe('marketplace in the shell', () => {
     expectAt(shell, at, plans);
   });
 
+  it('goes back to its page after another tab, and keeps it for a reload made from that tab', async () => {
+    localStorage.setItem(MARKETPLACE_FLAG_KEY, '1');
+    const at = { current: '' };
+    const shell = await render(shellAt('/marketplace', at));
+    const plans = VIEWS[2];
+    await click(row(shell, plans.row));
+    await showsOnly(shell, plans);
+    expect(localStorage.getItem(MARKETPLACE_PAGE_KEY)).toBe('plans');
+    await act(async () => { useTabsStore.getState().setActiveTab('dashboard'); });
+    expect(at.current).toBe('/');
+    await act(async () => { useTabsStore.getState().setActiveTab('marketplace'); });
+    await showsOnly(shell, plans);
+    expectAt(shell, at, plans);
+  });
+
+  it('opens the marketplace tab on its saved page when chosen after a reload on another tab', async () => {
+    localStorage.setItem(MARKETPLACE_FLAG_KEY, '1');
+    localStorage.setItem(MARKETPLACE_PAGE_KEY, 'plans');
+    useTabsStore.setState({ tabs: [{ id: 'dashboard', label: 'Dashboard', closable: false }, { id: 'marketplace', label: 'NS Marketplace', closable: true }], activeTabId: 'dashboard' });
+    const at = { current: '' };
+    const shell = await render(shellAt('/', at));
+    expect(byTestId(shell, 'dashboard')).not.toBeNull();
+    await act(async () => { useTabsStore.getState().setActiveTab('marketplace'); });
+    const plans = VIEWS[2];
+    await showsOnly(shell, plans);
+    expectAt(shell, at, plans);
+  });
+
   it('lets a marketplace address win over the saved page', async () => {
     localStorage.setItem(MARKETPLACE_FLAG_KEY, '1');
-    useMarketplacePage.setState({ page: 'plans' });
+    localStorage.setItem(MARKETPLACE_PAGE_KEY, 'plans');
     const at = { current: '' };
     const shell = await render(shellAt('/marketplace/access', at));
     const access = VIEWS[3];
