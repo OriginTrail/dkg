@@ -2,13 +2,19 @@
 import type { DKGAgent } from './dkg-agent.js';
 
 
-import type { AssertionSeal } from '@origintrail-official/dkg-core';
-import type { PublishResult, DKGPublisher } from '@origintrail-official/dkg-publisher';
+import type { AssertionSeal, OperationContext } from '@origintrail-official/dkg-core';
+import type { PublishResult, DKGPublisher, PublishLifecycleHooks, PublishOptions } from '@origintrail-official/dkg-publisher';
 import type { Quad } from '@origintrail-official/dkg-storage';
 import { GRAPH_KA_CONTENT_SCOPE_VERSION } from '@origintrail-official/dkg-core';
-import { INTERNAL_ROOTLESS_UPDATE_ORIGIN } from './vm-publish-workflow-helpers.js';
+import { INTERNAL_ROOTLESS_UPDATE_ORIGIN, INTERNAL_QUEUED_UPDATE_OPERATION } from './vm-publish-workflow-helpers.js';
 
-type UpdateOptions = NonNullable<Parameters<DKGAgent['update']>[4]>;
+export interface SealedVmUpdateOptions extends PublishLifecycleHooks {
+  operationCtx?: OperationContext;
+  subGraphName?: string;
+  accessPolicy?: PublishOptions['accessPolicy'];
+  allowedPeers?: PublishOptions['allowedPeers'];
+  [INTERNAL_QUEUED_UPDATE_OPERATION]?: Readonly<{ shareOperationId: string; publisherPeerId: string }>;
+}
 
 /** Bind the shared sealed update envelope; each workflow owns its create/update decision. */
 export async function executeSealedKnowledgeAssetVmUpdate(input: {
@@ -21,7 +27,7 @@ export async function executeSealedKnowledgeAssetVmUpdate(input: {
   privateQuads: Quad[];
   privateRoot?: Uint8Array;
   scope: { ual: string; assertionVersion: string };
-  updateOptions: UpdateOptions;
+  updateOptions: SealedVmUpdateOptions;
 }): Promise<PublishResult> {
   const precomputedUpdateAttestation = await input.host._buildPrecomputedUpdateAttestationForSeal(
     input.packedKaId, input.seal, input.publisher,

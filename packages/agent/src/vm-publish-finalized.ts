@@ -1,5 +1,4 @@
 import type { DKGAgent } from './dkg-agent.js';
-import { stampVmPublishProvenance } from './vm-publish-lifecycle.js';
 import { executeSealedKnowledgeAssetVmUpdate, validateVmPublishDeployment } from './vm-publish-workflow.js';
 import { retireLegacySwmAfterConfirmedLocalPublish } from './queued-publish-finalization.js';
 import { planKnowledgeAssetVmPublication, type FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
@@ -271,19 +270,6 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
         }
       }
 
-      // Stamp UPDATE provenance + re-stamp VM/WM pointers to the new merkle.
-      if (result.status === 'confirmed' || result.status === 'tentative') {
-        try {
-          await stampVmPublishProvenance(this, { lifecycleUri, metaGraph,
-            merkleRoot: newMerkleHexBare, priorAssertion: operationPlan.vmCurrentAssertion });
-        } catch (err) {
-          this.log.warn(
-            opts?.operationCtx ?? createOperationContext('publishFromSWM'),
-            `Failed to stamp update provenance for <${lifecycleUri}>: ` +
-              (err instanceof Error ? err.message : String(err)),
-          );
-        }
-      }
     } else {
         result = await this.publishFromSharedMemory(
         contextGraphId,
@@ -354,14 +340,13 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
     }
 
     // OT-RFC-43 A2 (decision 2) — stamp the VM pointer on the lifecycle URN
-    // whenever the publish/update is confirmed. (For the mint path this is the
-    // first VM pointer; for the update path the DELETE/INSERT above already set
-    // it, and this idempotent re-stamp is a no-op.)
+    // together with update lineage and WM convergence.
     if (result.status === 'confirmed' || result.status === 'tentative') {
       try {
         await this.publishedNamedKaVmLifecycleWriter({
           contextGraphId, agentAddress, name, subGraphName: opts?.subGraphName,
           publishedUal: result.ual || undefined, merkleRoot: newMerkleHexBare,
+          priorAssertion: operationPlan.kind === 'update' ? operationPlan.vmCurrentAssertion : undefined,
           // Tentative results do not yet own a durable VM graph.
           packedKaId: result.status === 'confirmed' && result.onChainResult ? packedKaId : undefined,
         });

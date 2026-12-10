@@ -12,7 +12,7 @@ import {
 import {
   type Quad,
 } from '@origintrail-official/dkg-storage';
-import { VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
+import { VM_CURRENT_ASSERTION_PRED, WM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
 
 const MEMORY_LAYER_PRED = 'http://dkg.io/ontology/memoryLayer';
 const STATE_PRED = 'http://dkg.io/ontology/state';
@@ -28,6 +28,8 @@ export interface PublishedNamedKaVmLifecycleInput {
   /** The chain-current root to materialize, which may supersede the queued root. */
   readonly merkleRoot: string;
   readonly packedKaId?: bigint;
+  /** An update appends lineage and converges WM in the same lifecycle mutation. */
+  readonly priorAssertion?: string;
   /** Incomplete-descriptor repair has already proved these fields; never replace its retry evidence. */
   readonly preserveVerifiedVmProof?: boolean;
 }
@@ -37,6 +39,8 @@ import type { StoreMutation } from './store-mutation.js';
 /** One validated source of truth for query scope and observer scope; no caller-supplied hints. */
 export function buildNamedKaVmLifecycleMutation(input: PublishedNamedKaVmLifecycleInput): {
   readonly replacements: readonly Quad[];
+  readonly appendOnly: readonly Quad[];
+  readonly deletions: readonly { graph: string; subject: string; predicate: string }[];
   readonly graph: string;
   readonly sparql: string;
   readonly mutation: StoreMutation;
@@ -88,6 +92,22 @@ export function buildNamedKaVmLifecycleMutation(input: PublishedNamedKaVmLifecyc
     );
   }
 
+  const appendOnly: Quad[] = [];
+  const deletions: { graph: string; subject: string; predicate: string }[] = [];
+  if (input.priorAssertion !== undefined) {
+    const prior = input.priorAssertion.toLowerCase().replace(/^0x/, '');
+    if (!/^[0-9a-f]{64}$/.test(prior)) throw new Error('Invalid prior assertion for named KA VM lifecycle');
+    const priorUri = `${lifecycleUri}#assertion-${prior}`;
+    appendOnly.push(replacement(lifecycleUri, 'http://www.w3.org/ns/prov#wasRevisionOf', priorUri),
+      replacement(priorUri, VM_CURRENT_ASSERTION_PRED, sparqlString(prior)));
+    deletions.push({ graph: metaGraph, subject: lifecycleUri, predicate: WM_CURRENT_ASSERTION_PRED });
+  }
+  const renderTriple = ({ subject, predicate, object }: Quad) =>
+    `${formatSparqlTerm(subject, { position: 'subject' })} ${formatSparqlTerm(predicate, { position: 'predicate' })} ${formatSparqlTerm(object, { position: 'object' })} .`;
+  const deletion = deletions.map(({ subject, predicate }) =>
+    `${formatSparqlTerm(subject, { position: 'subject' })} ${formatSparqlTerm(predicate, { position: 'predicate' })} ?priorWm .`).join('\n');
+  const additions = appendOnly.map(renderTriple).join('\n');
+
   // Validate every term before any mutation, including optional graph pointers.
   // Keep RDF Quad fields separate from rendered SPARQL so fallback uses the same terms.
   const graph = formatSparqlTerm(metaGraph, { position: 'graph' });
@@ -97,19 +117,20 @@ export function buildNamedKaVmLifecycleMutation(input: PublishedNamedKaVmLifecyc
     ${formatSparqlTerm(object, { position: 'object' })}
   )`).join('\n');
   return {
-    replacements,
+    replacements, appendOnly, deletions,
     graph: metaGraph,
     sparql: `
-      DELETE { GRAPH ${graph} { ?subject ?predicate ?previous } }
-      INSERT { GRAPH ${graph} { ?subject ?predicate ?replacement } }
+      DELETE { GRAPH ${graph} { ?subject ?predicate ?previous . ${deletion} } }
+      INSERT { GRAPH ${graph} { ?subject ?predicate ?replacement . ${additions} } }
       WHERE {
         VALUES (?subject ?predicate ?replacement) { ${values} }
         OPTIONAL { GRAPH ${graph} { ?subject ?predicate ?previous } }
+        ${deletion ? `OPTIONAL { GRAPH ${graph} { ${deletion} } }` : ''}
       }
     `,
     mutation: {
-      removals: replacements.map(({ subject, predicate }) => ({ graph: metaGraph, subject, predicate })),
-      quads: replacements,
+      removals: [...replacements.map(({ subject, predicate }) => ({ graph: metaGraph, subject, predicate })), ...deletions],
+      quads: [...replacements, ...appendOnly],
     },
   };
 }

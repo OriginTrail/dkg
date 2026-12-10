@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MemoryLayer, assertionLifecycleUri, contextGraphAssertionUri, contextGraphLayerUri, contextGraphMetaUri, sparqlString } from '@origintrail-official/dkg-core';
 import { GraphSetIndexStore, OxigraphStore, UnsupportedTripleStoreCapabilityError, quadToNQuad, type Quad, type TripleStore, type UpdateOptions } from '@origintrail-official/dkg-storage';
-import { VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
+import { VM_CURRENT_ASSERTION_PRED, WM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
 import { applyPublishedNamedKaVmLifecycle, createPublishedNamedKaVmLifecycleWriter, type PublishedNamedKaVmLifecycleInput } from '../src/named-ka-vm-lifecycle.js';
 import { createMutationObservedStore } from '../src/internal/context-graph-cache-invalidating-store.js';
 import { createObservedStoreMutation } from '../src/internal/observed-store-mutation.js';
@@ -239,5 +239,26 @@ describe('named KA VM lifecycle batching', () => {
     expect(update).toHaveBeenCalledTimes(1); expect(invalidate).toHaveBeenCalledTimes(1); expect(settle).toHaveBeenCalledExactlyOnceWith('changed');
     expect(await indexed.listGraphs()).toEqual([contextGraphMetaUri(input.contextGraphId)]);
     expect(await all(raw)).toEqual(rows().map(quadToNQuad).sort());
+  });
+});
+
+describe('atomic update provenance and WM convergence', () => {
+  it.each([true, false])('preserves accumulated lineage and removes WM in one lifecycle transition (atomic=%s)', async atomic => {
+    const raw = memory(); const graph = contextGraphMetaUri(input.contextGraphId);
+    const subject = assertionLifecycleUri(input.contextGraphId, input.agentAddress, input.name, input.subGraphName);
+    const prior = 'cd'.repeat(32); const older = 'ef'.repeat(32);
+    const revision = 'http://www.w3.org/ns/prov#wasRevisionOf';
+    const oldEdge = { graph, subject, predicate: revision, object: `${subject}#assertion-${older}` };
+    await raw.insert([oldEdge, { graph, subject, predicate: WM_CURRENT_ASSERTION_PRED, object: '"draft"' }]);
+    const update = vi.spyOn(raw, 'update'); const insert = vi.spyOn(raw, 'insert'); const query = vi.spyOn(raw, 'query');
+    const value = { ...input, priorAssertion: prior };
+    await (atomic ? fast(raw) : (v: PublishedNamedKaVmLifecycleInput) => applyPublishedNamedKaVmLifecycle(raw, v))(value);
+    if (atomic) { expect(update).toHaveBeenCalledOnce(); expect(insert).not.toHaveBeenCalled(); expect(query).not.toHaveBeenCalled(); }
+    const expected = [...rows(input), oldEdge,
+      { graph, subject, predicate: revision, object: `${subject}#assertion-${prior}` },
+      { graph, subject: `${subject}#assertion-${prior}`, predicate: VM_CURRENT_ASSERTION_PRED, object: `"${prior}"` }];
+    expect(await all(raw)).toEqual(expected.map(quadToNQuad).sort());
+    await (atomic ? fast(raw) : (v: PublishedNamedKaVmLifecycleInput) => applyPublishedNamedKaVmLifecycle(raw, v))(value);
+    expect(await all(raw)).toEqual(expected.map(quadToNQuad).sort());
   });
 });

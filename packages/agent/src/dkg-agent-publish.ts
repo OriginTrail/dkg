@@ -4159,6 +4159,7 @@ export class PublishMethods extends DKGAgentBase {
     packedKaId?: bigint,
     merkleRoot: string = request.sealMerkleRoot,
     preserveVerifiedVmProof = false,
+    priorAssertion?: string,
   ): Promise<void> {
     const agentAddress = request.agentAddress ?? this.defaultAgentAddress ?? this.peerId;
     await this.publishedNamedKaVmLifecycleWriter({
@@ -4168,7 +4169,7 @@ export class PublishMethods extends DKGAgentBase {
       subGraphName: request.subGraphName,
       publishedUal,
       merkleRoot,
-      packedKaId,
+      packedKaId, priorAssertion,
       ...(preserveVerifiedVmProof ? { preserveVerifiedVmProof: true } : {}),
     });
   }
