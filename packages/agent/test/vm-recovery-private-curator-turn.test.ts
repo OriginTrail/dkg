@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PROTOCOL_STORAGE_ACK } from '@origintrail-official/dkg-core';
 import { LifecycleSyncMethods } from '../src/dkg-agent-lifecycle.js';
-import type { ExactKnowledgeAssetSyncResult } from '../src/durable-recovery-types.js';
+import type {
+  ExactKnowledgeAssetRefreshSyncOptions,
+  ExactKnowledgeAssetSyncResult,
+} from '../src/durable-recovery-types.js';
 import { getSyncCheckpointKey } from '../src/sync/checkpoint/state.js';
 import { toSyncFailedAfterAnswerError, toSyncTransportFailureError } from '../src/sync/error-tags.js';
-import { exactAssetUalsForSelection } from '../src/sync/exact-assets.js';
 import type { SyncPageResult } from '../src/sync/requester/page-fetch.js';
 import { createVmRecoveryHostHarness, type VmRecoveryFetchAnswer } from './_helpers/vm-recovery-host.js';
 
@@ -52,7 +54,7 @@ async function harness(options: {
     peerIds: [curator], curatorIsLocal: false, legacyTripleResolved: false,
   });
   for (const core of cores) {
-    h.internals.peerCapabilityRegistry.observe(core, { source: 'identify', protocols: [PROTOCOL_STORAGE_ACK] });
+    h.internals.peerCapabilityRegistry.observe(core, { source: 'identify-snapshot', protocols: [PROTOCOL_STORAGE_ACK] });
   }
   vi.spyOn(h.agent, 'isPrivateContextGraph').mockResolvedValue(privateGraph);
   return h;
@@ -156,12 +158,16 @@ type PageAnswer = (phase: string, page: { peerId: string; graphUri: string }) =>
  */
 function realCuratorExchange(h: Harness, answer: PageAnswer) {
   const fixtureFetch = h.internals.syncExactKnowledgeAssetsFromPeerDetailed;
+  // The harness replaces the requester on the agent; this is the agent's own, by UAL as VM recovery asks.
+  const requester: (this: Harness['agent'], peerId: string, contextGraphId: string, assetUals: readonly string[],
+    options?: ExactKnowledgeAssetRefreshSyncOptions) => Promise<ExactKnowledgeAssetSyncResult> =
+    LifecycleSyncMethods.prototype.syncExactKnowledgeAssetsFromPeerDetailed;
   const exchanges: ExactKnowledgeAssetSyncResult[] = [];
   h.internals.syncExactKnowledgeAssetsFromPeerDetailed = async (peerId, contextGraphId, selection, options) => {
     if (peerId !== curator || exchanges.length > 0) return fixtureFetch(peerId, contextGraphId, selection, options);
-    h.fetched.push({ peerId, uals: 'kind' in selection ? exactAssetUalsForSelection(selection) : [...selection] });
-    const exchange = await LifecycleSyncMethods.prototype.syncExactKnowledgeAssetsFromPeerDetailed.call(
-      h.agent, peerId, contextGraphId, selection, options);
+    if ('kind' in selection) throw new Error('VM recovery asks the curator for its assets by UAL');
+    h.fetched.push({ peerId, uals: [...selection] });
+    const exchange = await requester.call(h.agent, peerId, contextGraphId, selection, options);
     exchanges.push(exchange);
     return exchange;
   };

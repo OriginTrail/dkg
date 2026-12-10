@@ -35,7 +35,7 @@ interface ExactFetchResult {
     insertedTriples: number;
     failedPeers: number;
     failedPhases: number;
-    deferredBackpressure: number;
+    deferredBackpressure?: number;
   };
   disposition: VmRecoveryUalDisposition;
   responderCapability?: 'legacy-filter-unsupported';
