@@ -199,11 +199,6 @@ export class ChainEventPoller {
   constructor(config: ChainEventPollerConfig) {
     this.chain = config.chain;
     this.publishHandler = config.publishHandler;
-    // Recovery protection needs a live head to establish completion. A lease
-    // alone certifies a scan range, so headless adapters retain bounded TTL.
-    this.publishHandler.trackPendingConfirmationRecovery(
-      typeof this.chain.getBlockNumber === 'function',
-    );
     this.intervalMs = config.intervalMs ?? 12_000;
     this.clock = config.clock ?? (() => Date.now());
     this.onContextGraphCreated = config.onContextGraphCreated;
@@ -229,6 +224,7 @@ export class ChainEventPoller {
       this.pollLifecycle = new AbortController();
     }
     const lifecycle = this.pollLifecycle;
+    this.publishHandler.resumePendingExpiry();
     this.running = true;
 
     const ctx = createOperationContext('system');
@@ -314,6 +310,7 @@ export class ChainEventPoller {
       try { await pending; } catch { /* already logged or swallowed */ }
     }
 
+    await this.publishHandler.pausePendingExpiry();
     const ctx = createOperationContext('system');
     this.log.info(ctx, 'Chain event poller stopped');
   }

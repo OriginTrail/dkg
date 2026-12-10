@@ -1,4 +1,4 @@
-import { pendingPublishJournalEntry, PendingPublishRegistry } from './pending-publish.js';
+import { pendingPublishJournalEntry, PendingPublishRegistry, type PendingConfirmationRecoveryPolicy } from './pending-publish.js';
 import { resolvePublishConfirmationBound, decodePublishConfirmationBound } from './publish-confirmation-bound.js';
 import { hasValidGraphScopedContent, isGraphPublishAccessPolicy, resolveGraphPublishAccess } from './graph-publish-envelope.js';
 import type { TripleStore, Quad } from '@origintrail-official/dkg-storage';
@@ -139,7 +139,7 @@ export class PublishHandler {
   private readonly chainAdapter?: ChainAdapter;
   private readonly signingKey?: Uint8Array;
   private readonly nodeIdentityId?: bigint;
-  private readonly pendingPublishes = new PendingPublishRegistry();
+  private readonly pendingPublishes: PendingPublishRegistry;
   private readonly log = new Logger('PublishHandler');
   private readonly journal?: PublishJournal;
 
@@ -153,6 +153,7 @@ export class PublishHandler {
       signingKey?: Uint8Array;
       nodeIdentityId?: bigint;
       journal?: PublishJournal;
+      confirmationRecovery?: PendingConfirmationRecoveryPolicy;
     },
   ) {
     this.store = store;
@@ -162,6 +163,7 @@ export class PublishHandler {
     this.signingKey = options?.signingKey;
     this.nodeIdentityId = options?.nodeIdentityId;
     this.journal = options?.journal;
+    this.pendingPublishes = new PendingPublishRegistry(options?.confirmationRecovery ?? 'preserve-persisted');
   }
 
   get handler(): StreamHandler {
@@ -187,10 +189,12 @@ export class PublishHandler {
     return this.pendingPublishes.confirmationScan;
   }
 
-  trackPendingConfirmationRecovery(enabled = true): void {
-    this.pendingPublishes.trackRecovery(enabled);
-    if (this.hasPendingPublishes) this.persistJournal();
+  /** Stop only in-memory expiry work; durable recovery flags survive restart. */
+  async pausePendingExpiry(): Promise<void> {
+    await this.pendingPublishes.pauseExpiry();
+    await this.journalWriteQueue;
   }
+  resumePendingExpiry(): void { this.pendingPublishes.resumeExpiry(); }
 
   completePendingConfirmationRecovery(revision: number): void {
     if (this.pendingPublishes.completeRecovery(revision)) this.persistJournal();
@@ -460,7 +464,7 @@ export class PublishHandler {
       });
 
       // ── Tentative lifecycle timeout ──
-      const timeout = setTimeout(
+      const timeout = this.pendingPublishes.scheduleExpiry(
         () => this.expireTentativePublish(request.ual, contextGraphId, normalized, metadataQuads),
         PublishHandler.TENTATIVE_TIMEOUT_MS,
       );
@@ -629,7 +633,7 @@ export class PublishHandler {
           graphPublish.scope.ual,
           { blockNumber: 0, txIndex: 0 },
         );
-        const timeout = setTimeout(
+        const timeout = this.pendingPublishes.scheduleExpiry(
           () => this.expireTentativePublish(
             graphPublish.scope.ual,
             request.contextGraphId,
@@ -821,7 +825,7 @@ export class PublishHandler {
         continue;
       }
 
-      const timeout = setTimeout(
+      const timeout = this.pendingPublishes.scheduleExpiry(
         () => this.expireRestoredPublish(entry.ual),
         Math.max(1, remaining),
       );
@@ -870,7 +874,7 @@ export class PublishHandler {
       restored++;
     }
 
-    if ((restored > 0 && this.pendingPublishes.tracksRecovery) || expired > 0 || skippedInvalid > 0) {
+    if ((restored > 0 && this.pendingPublishes.normalizesRecovery) || expired > 0 || skippedInvalid > 0) {
       this.persistJournal();
     }
 

@@ -8,6 +8,9 @@
  */
 import { afterEach, describe, expect, it } from 'vitest';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
@@ -74,6 +77,26 @@ describe('the legacy publish protocol', () => {
     await expect(edge.router.send(core.peerId, PROTOCOL_PUBLISH, request, 10_000))
       .rejects.toThrow(/protocol/i);
   }, 60_000);
+
+  it('exits naturally after stopping protected backfill and restores the hold on restart', async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), 'dkg-publish-shutdown-'));
+    directories.push(dataDir);
+    await writeFile(join(dataDir, 'pending-publishes.json'), JSON.stringify([{
+      ual: 'did:dkg:mock:31337/0x0000000000000000000000000000000000000001/4',
+      contextGraphId: 'shutdown-recovery', expectedPublisherAddress: '0x0000000000000000000000000000000000000001',
+      expectedMerkleRoot: `0x${'ab'.repeat(32)}`, expectedStartKAId: '4', expectedEndKAId: '4',
+      expectedChainId: 'mock:31337', rootEntities: [], createdAt: Date.now() - 7_200_000,
+      awaitingConfirmationRecovery: true,
+    }]));
+    const { stdout } = await promisify(execFile)(process.execPath,
+      ['--experimental-sqlite', '--import', 'tsx', fileURLToPath(new URL('./_helpers/pending-publish-shutdown-child.ts', import.meta.url)), dataDir],
+      { cwd: fileURLToPath(new URL('../../..', import.meta.url)), timeout: 20_000, maxBuffer: 4 * 1024 * 1024 });
+    expect(stdout).toContain('stopped-recovery-0');
+    expect(stdout).toContain('stopped-recovery-1');
+    const rows = JSON.parse(await readFile(join(dataDir, 'pending-publishes.json'), 'utf8'));
+    expect(rows).toHaveLength(1);
+    expect(rows[0].awaitingConfirmationRecovery).toBe(true);
+  }, 30_000);
 
   it('expires an interrupted recovery hold when restarted with blockchain disabled', async () => {
     const dataDir = await mkdtemp(join(tmpdir(), 'dkg-no-chain-publish-journal-'));

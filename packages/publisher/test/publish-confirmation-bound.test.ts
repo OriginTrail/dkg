@@ -76,10 +76,10 @@ describe('publish confirmation range and journal', () => {
     const merkleRoot = computeFlatKCRootV10(quads, []);
     let entries: JournalEntry[] = [];
     const journal = { load: async () => entries, save: async (rows: JournalEntry[]) => { entries = rows; } };
-    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), {
+    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), { confirmationRecovery: 'enabled',
       chainAdapter: chain({ ...receipt, merkleRoot, startKAId: id, endKAId: id }), journal: journal as never,
     });
-    const restored = new PublishHandler(new OxigraphStore(), new TypedEventBus(), { journal: journal as never });
+    const restored = new PublishHandler(new OxigraphStore(), new TypedEventBus(), { confirmationRecovery: 'preserve-persisted', journal: journal as never });
     try {
       const ack = decodePublishAck(await handler.handlePublish(encodePublishRequest({
         ...request, ual, contextGraphId: 'cg', startKAId: id, endKAId: id,
@@ -99,7 +99,7 @@ describe('publish confirmation range and journal', () => {
 
   it('finds a live confirmation more than one fixed lookback behind head', async () => {
     const entry = journalEntry({ confirmationBlockLowerBound: 42 });
-    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), { journal: { load: async () => [entry] } as never });
+    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), { confirmationRecovery: 'enabled', journal: { load: async () => [entry] } as never });
     await handler.restorePendingPublishes();
     // This is live accepted evidence with a delayed first scan, not a legacy restart fallback.
     const confirmed = vi.spyOn(handler, 'confirmByMerkleRoot').mockResolvedValue(true);
@@ -114,7 +114,7 @@ describe('publish confirmation range and journal', () => {
 
   it('rewinds for a later restored publish even if the lane and persisted cursor passed its receipt', async () => {
     let entries = [journalEntry({ confirmationBlockLowerBound: 100 })];
-    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), { journal: { load: async () => entries } as never });
+    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), { confirmationRecovery: 'enabled', journal: { load: async () => entries } as never });
     const { adapter, filters } = makeChain({ head: 200 });
     const owner = new ChainEventPoller({ chain: adapter, publishHandler: handler, clock: () => now,
       cursorPersistence: { loadLane: async () => 199, saveLane: async () => {} } });
@@ -130,7 +130,7 @@ describe('publish confirmation range and journal', () => {
 
   it('restores the admission revision when a rewound scan loses its lease', async () => {
     let entries = [journalEntry({ confirmationBlockLowerBound: 900 })];
-    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), { journal: { load: async () => entries } as never });
+    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), { confirmationRecovery: 'enabled', journal: { load: async () => entries } as never });
     let valid = true; let expireNext = false; let now = 0;
     const { adapter, filters } = makeChain({ head: 1_000,
       eventScanLease: () => ({ throughBlockNumber: 1_000, holds: async () => valid }),
@@ -163,7 +163,7 @@ describe('publish confirmation range and journal', () => {
       data: { merkleRoot: '0x' + Buffer.from(merkleRoot).toString('hex'), publisherAddress: author,
         startKAId: id.toString(), endKAId: id.toString() } }] });
     adapter.resolvePublishTransaction = chain({ ...receipt, blockNumber: 50, merkleRoot, startKAId: id, endKAId: id }).resolvePublishTransaction;
-    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), {
+    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), { confirmationRecovery: 'enabled',
       chainAdapter: adapter, journal: { load: async () => [journalEntry({ confirmationBlockLowerBound: 100 })], save: async () => {} } as never,
     });
     let now = 0;
@@ -196,7 +196,7 @@ describe('publish confirmation range and journal', () => {
     expect(bound).toBeUndefined();
     const entry = journalEntry({ confirmationBlockLowerBound: bound?.blockNumber });
     const store = new OxigraphStore();
-    const handler = new PublishHandler(store, new TypedEventBus(), { journal: { load: async () => [entry] } as never });
+    const handler = new PublishHandler(store, new TypedEventBus(), { confirmationRecovery: 'enabled', journal: { load: async () => [entry] } as never });
     const canonicalChain = makeChain({ head: 110, events: [{ type: 'KCCreated', blockNumber: 99,
       data: { merkleRoot: entry.expectedMerkleRoot, publisherAddress: entry.expectedPublisherAddress, startKAId: '1', endKAId: '1' } }] });
     try {
@@ -207,7 +207,7 @@ describe('publish confirmation range and journal', () => {
   });
 
   it('ignores receipt-only bounds written before canonical evidence was required', async () => {
-    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), {
+    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), { confirmationRecovery: 'enabled',
       journal: { load: async () => [journalEntry({ confirmationBlockLowerBound: 100, confirmationBoundEvidence: undefined })] } as never,
     });
     try { await handler.restorePendingPublishes(); expect(handler.pendingConfirmationScan.fromBlock).toBe(1); }
@@ -220,7 +220,7 @@ describe('publish confirmation range and journal', () => {
     const ual = `did:dkg:mock:0/${author}/${kind === 'graph' ? 7 : 1}`;
     const graph = kind === 'graph' ? knowledgeAssetLayerGraphUri('cg', MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(ual, 1)) : '';
     const store = new OxigraphStore();
-    const handler = new PublishHandler(store, new TypedEventBus());
+    const handler = new PublishHandler(store, new TypedEventBus(), { confirmationRecovery: 'enabled' });
     const { adapter } = makeChain({ head: 9_001 });
     const owner = new ChainEventPoller({ chain: adapter, publishHandler: handler });
     try {
@@ -248,7 +248,7 @@ describe('publish confirmation range and journal', () => {
     let rows = [entry];
     const journal = { load: async () => rows, save: async (next: JournalEntry[]) => { rows = next; } };
     const store = new OxigraphStore();
-    const handler = new PublishHandler(store, new TypedEventBus(), { journal: journal as never });
+    const handler = new PublishHandler(store, new TypedEventBus(), { confirmationRecovery: 'enabled', journal: journal as never });
     const { adapter } = makeChain({ head: 20_000_000, events: [{ type: 'KCCreated', blockNumber: 19_999_999,
       data: { merkleRoot: entry.expectedMerkleRoot, publisherAddress: entry.expectedPublisherAddress,
         startKAId: '1', endKAId: '1' } }] });
@@ -261,7 +261,7 @@ describe('publish confirmation range and journal', () => {
       await (handler as unknown as { journalWriteQueue: Promise<void> }).journalWriteQueue;
       // An interrupted recovery survives restart even after its original TTL.
       expect(rows[0].awaitingConfirmationRecovery).toBe(true);
-      const restarted = new PublishHandler(new OxigraphStore(), new TypedEventBus(), { journal: journal as never });
+      const restarted = new PublishHandler(new OxigraphStore(), new TypedEventBus(), { confirmationRecovery: 'preserve-persisted', journal: journal as never });
       expect(await restarted.restorePendingPublishes()).toBe(1); clearPending(restarted);
       for (let page = 0; page < 2_223 && handler.hasPendingPublishes; page++) {
         await poll(owner); await vi.advanceTimersByTimeAsync(12_000);
@@ -274,7 +274,7 @@ describe('publish confirmation range and journal', () => {
 
   it('preserves historical progress during later-bound admissions and removals', async () => {
     let entries = [journalEntry()]; let now = 0;
-    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), {
+    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), { confirmationRecovery: 'enabled',
       journal: { load: async () => entries, save: async () => {} } as never,
     });
     const original = entries[0];
@@ -296,10 +296,51 @@ describe('publish confirmation range and journal', () => {
     } finally { clearPending(handler); }
   });
 
+  it.each(['enabled', 'disabled', 'preserve-persisted'] as const)('normalizes %s recovery at restore, independently of poller construction', async confirmationRecovery => {
+    let rows = [journalEntry({ awaitingConfirmationRecovery: true })];
+    const save = vi.fn(async (next: JournalEntry[]) => { rows = next; });
+    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), { confirmationRecovery,
+      journal: { load: async () => rows, save } as never });
+    try {
+      await handler.restorePendingPublishes();
+      await (handler as unknown as { journalWriteQueue: Promise<void> }).journalWriteQueue;
+      expect(rows[0].awaitingConfirmationRecovery === true).toBe(confirmationRecovery !== 'disabled');
+      const writes = save.mock.calls.length;
+      new ChainEventPoller({ chain: new MockChainAdapter(), publishHandler: handler });
+      await (handler as unknown as { journalWriteQueue: Promise<void> }).journalWriteQueue;
+      expect(save).toHaveBeenCalledTimes(writes);
+      expect(rows[0].awaitingConfirmationRecovery === true).toBe(confirmationRecovery !== 'disabled');
+    } finally { await handler.pausePendingExpiry(); }
+  });
+
+  it('pauses recurring expiry on poller shutdown and resumes it on the same handler', async () => {
+    vi.useFakeTimers();
+    let rows = [journalEntry({ createdAt: Date.now() - 7_200_000, awaitingConfirmationRecovery: true })];
+    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), { confirmationRecovery: 'enabled',
+      journal: { load: async () => rows, save: async (next: JournalEntry[]) => { rows = next; } } as never });
+    const { adapter } = makeChain({ head: 18_000 });
+    const owner = new ChainEventPoller({ chain: adapter, publishHandler: handler });
+    try {
+      await handler.restorePendingPublishes(); await owner.start(); await owner.waitForCurrentPoll();
+      await vi.advanceTimersByTimeAsync(2);
+      expect(handler.hasPendingPublishes).toBe(true);
+      expect(vi.getTimerCount()).toBe(2); // poll interval plus deferred expiry
+      await owner.stop();
+      expect(vi.getTimerCount()).toBe(0);
+      expect(rows[0].awaitingConfirmationRecovery).toBe(true);
+      await owner.start(); await owner.waitForCurrentPoll();
+      await vi.advanceTimersByTimeAsync(60_001);
+      expect(handler.hasPendingPublishes).toBe(false);
+      await owner.stop();
+      expect(rows).toEqual([]);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { await owner.stop(); }
+  });
+
   it('preserves eventual expiry with the shipped headless MockChainAdapter', async () => {
     vi.useFakeTimers();
     let rows = [journalEntry({ createdAt: Date.now(), awaitingConfirmationRecovery: true })];
-    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), {
+    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), { confirmationRecovery: 'disabled',
       journal: { load: async () => rows, save: async (next: JournalEntry[]) => { rows = next; } } as never,
     });
     const owner = new ChainEventPoller({ chain: new MockChainAdapter(), publishHandler: handler });
@@ -317,7 +358,7 @@ describe('publish confirmation range and journal', () => {
     const entry = journalEntry({ createdAt: Date.now(), confirmationBlockLowerBound: 150 });
     let rows = [entry];
     const store = new OxigraphStore();
-    const handler = new PublishHandler(store, new TypedEventBus(), {
+    const handler = new PublishHandler(store, new TypedEventBus(), { confirmationRecovery: 'enabled',
       journal: { load: async () => rows, save: async (next: JournalEntry[]) => { rows = next; } } as never,
     });
     const { adapter, filters } = makeChain({ head: 200,
@@ -339,7 +380,7 @@ describe('publish confirmation range and journal', () => {
   it('expires unmatched pending publishes on an adapter with only a conservative scan lease', async () => {
     vi.useFakeTimers();
     let rows = [journalEntry({ createdAt: Date.now(), awaitingConfirmationRecovery: true, confirmationBlockLowerBound: 150 })];
-    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), {
+    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), { confirmationRecovery: 'disabled',
       journal: { load: async () => rows, save: async (next: JournalEntry[]) => { rows = next; } } as never,
     });
     const { adapter } = makeChain({ head: 200,
@@ -365,7 +406,7 @@ describe('publish confirmation range and journal', () => {
     const { adapter, filters } = makeChain({ head: 200, events: [{ type: 'KCCreated', blockNumber: 50,
       data: { merkleRoot: '0x' + Buffer.from(merkleRoot).toString('hex'), publisherAddress: author, startKAId: '1', endKAId: '1' } }] });
     adapter.resolvePublishTransaction = chain({ ...receipt, blockNumber: 50, merkleRoot }).resolvePublishTransaction;
-    const handler = new PublishHandler(store, new TypedEventBus(), { chainAdapter: adapter,
+    const handler = new PublishHandler(store, new TypedEventBus(), { confirmationRecovery: 'enabled', chainAdapter: adapter,
       journal: { load: async () => [journalEntry({ confirmationBlockLowerBound: 100, createdAt: Date.now() })], save: async () => {} } as never,
     });
     let entered!: () => void; let release!: () => void;
@@ -404,7 +445,7 @@ describe('publish confirmation range and journal', () => {
     vi.useFakeTimers();
     const original = journalEntry({ createdAt: Date.now(), ual: 'older' });
     let loaded = [original];
-    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), {
+    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), { confirmationRecovery: 'enabled',
       journal: { load: async () => loaded, save: async () => {} } as never,
     });
     const { adapter } = makeChain({ head: 200 });
@@ -435,7 +476,7 @@ describe('publish confirmation range and journal', () => {
       data: { merkleRoot: '0x' + Buffer.from(merkleRoot).toString('hex'), publisherAddress: author,
         startKAId: '7', endKAId: '7' } }] });
     adapter.resolvePublishTransaction = chain({ ...receipt, blockNumber: 5_000, merkleRoot, startKAId: 7n, endKAId: 7n }).resolvePublishTransaction;
-    const handler = new PublishHandler(store, new TypedEventBus(), { chainAdapter: adapter,
+    const handler = new PublishHandler(store, new TypedEventBus(), { confirmationRecovery: 'enabled', chainAdapter: adapter,
       journal: { load: async () => [journalEntry()], save: async () => {} } as never });
     const owner = new ChainEventPoller({ chain: adapter, publishHandler: handler });
     const confirmed = vi.spyOn(handler, 'confirmByMerkleRoot');
@@ -469,7 +510,7 @@ describe('publish confirmation range and journal', () => {
     vi.useFakeTimers();
     const original = journalEntry({ createdAt: Date.now(), ual: `did:dkg:mock:0/${author}/1`, confirmationBlockLowerBound: 50_000 });
     let loaded = [original, journalEntry({ createdAt: Date.now(), ual: 'urn:expire-original', expectedMerkleRoot: '0x' + 'ee'.repeat(32) })];
-    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), {
+    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), { confirmationRecovery: 'enabled',
       journal: { load: async () => loaded, save: async () => {} } as never,
     });
     const { adapter, filters } = makeChain({ head: 100_000, events: [{ type: 'KCCreated', blockNumber: 50_000,
@@ -501,7 +542,7 @@ describe('publish confirmation range and journal', () => {
 
   it('finishes recovery through the live path when the index always lags', async () => {
     vi.useFakeTimers(); let head = 200;
-    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), {
+    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), { confirmationRecovery: 'enabled',
       journal: { load: async () => [journalEntry({ createdAt: Date.now() })], save: async () => {} } as never,
     });
     const { adapter, filters } = makeChain({ head: 200,
@@ -523,7 +564,7 @@ describe('publish confirmation range and journal', () => {
     const entry = journalEntry({ createdAt: Date.now(), rootEntities: ['urn:lease-data'] });
     let rows = [entry]; const events: ChainEvent[] = [];
     const store = new OxigraphStore();
-    const handler = new PublishHandler(store, new TypedEventBus(), {
+    const handler = new PublishHandler(store, new TypedEventBus(), { confirmationRecovery: 'enabled',
       journal: { load: async () => rows, save: async (next: JournalEntry[]) => { rows = next; } } as never,
     });
     const { adapter, filters } = makeChain({ head: 200, events,
@@ -555,7 +596,7 @@ describe('publish confirmation range and journal', () => {
   it('releases expiration only after the current admission revision reaches the head', async () => {
     vi.useFakeTimers();
     let rows = [journalEntry({ createdAt: Date.now() })];
-    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), {
+    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), { confirmationRecovery: 'enabled',
       journal: { load: async () => rows, save: async (next: JournalEntry[]) => { rows = next; } } as never,
     });
     const { adapter } = makeChain({ head: 9_001 });
@@ -579,7 +620,7 @@ describe('publish confirmation range and journal', () => {
   });
 
   it.each([undefined, NaN, -1, 1.5])('falls back to paged history for unknown/invalid persisted bound %s', async bound => {
-    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), {
+    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), { confirmationRecovery: 'enabled',
       journal: { load: async () => [journalEntry({ confirmationBlockLowerBound: bound })] } as never,
     });
     try {

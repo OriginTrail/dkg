@@ -54,12 +54,46 @@ export function pendingPublishJournalEntry(p: PendingPublish): JournalEntry {
   };
 }
 
+export type PendingConfirmationRecoveryPolicy = 'enabled' | 'disabled' | 'preserve-persisted';
+
 /** Owns admission invalidation together with pending entries. */
 export class PendingPublishRegistry {
   private readonly entries = new Map<string, { pending: PendingPublish; admittedRevision: number }>();
   private revision = 0;
-  private recoveryTracked: boolean | undefined;
-  get tracksRecovery() { return this.recoveryTracked === true; }
+  private paused = false;
+  private readonly expirations = new Map<ReturnType<typeof setTimeout>, { expire: () => Promise<void>; dueAt: number }>();
+  private readonly activeExpirations = new Set<Promise<void>>();
+  constructor(private readonly recoveryPolicy: PendingConfirmationRecoveryPolicy) {}
+  get normalizesRecovery() { return this.recoveryPolicy !== 'preserve-persisted'; }
+  scheduleExpiry(expire: () => Promise<void>, delay: number): ReturnType<typeof setTimeout> {
+    const timer = setTimeout(() => {
+      if (this.paused) return;
+      this.expirations.delete(timer);
+      const running = expire();
+      this.activeExpirations.add(running);
+      void running.finally(() => this.activeExpirations.delete(running)).catch(() => {});
+    }, delay);
+    this.expirations.set(timer, { expire, dueAt: Date.now() + delay });
+    if (this.paused) clearTimeout(timer);
+    return timer;
+  }
+  async pauseExpiry(): Promise<void> {
+    this.paused = true;
+    for (const timer of this.expirations.keys()) clearTimeout(timer);
+    await Promise.allSettled(this.activeExpirations);
+  }
+  resumeExpiry(): void {
+    if (!this.paused) return;
+    this.paused = false;
+    const tasks = [...this.expirations];
+    this.expirations.clear();
+    const replacements = new Map<ReturnType<typeof setTimeout>, ReturnType<typeof setTimeout>>();
+    for (const [previous, task] of tasks) {
+      const timer = this.scheduleExpiry(task.expire, Math.max(1, task.dueAt - Date.now()));
+      replacements.set(previous, timer);
+    }
+    for (const { pending } of this.entries.values()) pending.timeout = replacements.get(pending.timeout) ?? pending.timeout;
+  }
   get size() { return this.entries.size; }
   get(ual: string) { return this.entries.get(ual)?.pending; }
   has(ual: string) { return this.entries.has(ual); }
@@ -68,14 +102,10 @@ export class PendingPublishRegistry {
     for (const [ual, { pending }] of this.entries) yield [ual, pending];
   }
   set(ual: string, pending: PendingPublish): void {
-    if (this.recoveryTracked !== undefined) pending.awaitingConfirmationRecovery = this.recoveryTracked;
+    if (this.normalizesRecovery) pending.awaitingConfirmationRecovery = this.recoveryPolicy === 'enabled';
     this.entries.set(ual, { pending, admittedRevision: ++this.revision });
   }
-  clear(): void { if (this.entries.size) { this.entries.clear(); this.revision++; } }
-  trackRecovery(enabled: boolean): void {
-    this.recoveryTracked = enabled;
-    for (const { pending } of this.entries.values()) pending.awaitingConfirmationRecovery = enabled;
-  }
+  clear(): void { for (const ual of this.entries.keys()) this.delete(ual); }
   completeRecovery(revision: number): boolean {
     let changed = false;
     for (const { pending, admittedRevision } of this.entries.values()) {
@@ -86,12 +116,15 @@ export class PendingPublishRegistry {
     return changed;
   }
   deferExpiry(ual: string, expire: () => Promise<void>): boolean {
+    if (this.paused) return true;
     const pending = this.get(ual);
     if (!pending?.awaitingConfirmationRecovery) return false;
-    pending.timeout = setTimeout(() => { void expire(); }, 60_000);
+    pending.timeout = this.scheduleExpiry(expire, 60_000);
     return true;
   }
   delete(ual: string): boolean {
+    const pending = this.get(ual);
+    if (pending) { clearTimeout(pending.timeout); this.expirations.delete(pending.timeout); }
     const removed = this.entries.delete(ual);
     if (removed) this.revision++;
     return removed;

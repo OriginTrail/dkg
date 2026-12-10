@@ -1874,8 +1874,10 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     // poller can still confirm them, and otherwise they expire and their data
     // is removed.
     const journal = this.config.dataDir ? new PublishJournal(this.config.dataDir) : undefined;
-    const publishHandler = new PublishHandler(this.store, this.eventBus, { journal });
-    if (this.chain.chainId === 'none') publishHandler.trackPendingConfirmationRecovery(false);
+    const publishHandler = this.legacyPublishHandler = new PublishHandler(this.store, this.eventBus, {
+      journal, confirmationRecovery: this.chain.chainId !== 'none'
+        && typeof this.chain.getBlockNumber === 'function' ? 'enabled' : 'disabled',
+    });
     if (journal) {
       try {
         await publishHandler.restorePendingPublishes();

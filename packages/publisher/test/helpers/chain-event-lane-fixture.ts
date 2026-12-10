@@ -52,7 +52,7 @@ export function makeChain({ head, eventScanLease, events = [], onListen, onHead 
 }
 
 export function makeHandler(): PublishHandler {
-  return new PublishHandler(new OxigraphStore(), new TypedEventBus());
+  return new PublishHandler(new OxigraphStore(), new TypedEventBus(), { confirmationRecovery: 'enabled' });
 }
 
 export function markPending(handler: PublishHandler, restoredFromJournal: boolean, confirmationBlockLowerBound?: number): void {
