@@ -402,12 +402,15 @@ describe('automatic top-ups', () => {
 });
 
 describe('the plan’s limit', () => {
-  it('is optional, from 0 to 10, kept in plan.json and by a plan change, and 0 past the plan’s last epoch', async () => {
+  it('is optional, from 0 to 10 with at most four decimals, kept in plan.json and by a plan change, and 0 past the plan’s last epoch', async () => {
     expect(parsePlan(planWire()).topUpLimit).toBeUndefined();
     expect(parsePlan(planWire({ topUpLimit: 2.5 })).topUpLimit).toBe(2.5);
     expect(planToWire(parsePlan(planWire({ topUpLimit: 0 })))).toMatchObject({ topUpLimit: 0 });
     expect(planToWire(parsePlan(planWire()))).not.toHaveProperty('topUpLimit');
-    for (const bad of [-1, 10.5, Number.NaN, '1', null]) {
+    expect(parsePlan(planWire({ topUpLimit: 0.0001 })).topUpLimit).toBe(0.0001);
+    expect(parsePlan(planWire({ topUpLimit: 0.29 })).topUpLimit).toBe(0.29);
+    // A limit finer than a basis point would be rounded, perhaps up: refused, not rounded.
+    for (const bad of [-1, 10.5, Number.NaN, Number.POSITIVE_INFINITY, '1', null, 0.00005, 0.12345, 1e-7]) {
       expect(() => parsePlan({ ...planWire(), topUpLimit: bad as unknown as number })).toThrow(PlanError);
     }
     expect(parseStoredPlan({ ...planWire({ topUpLimit: 3 }), fromEpoch: 2 }).topUpLimit).toBe(3);

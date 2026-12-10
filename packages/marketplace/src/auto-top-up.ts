@@ -95,7 +95,7 @@ export interface TopUpOutlook {
   topUpAt: number | null;
 }
 
-/** A plan's `topUpLimit`, as basis points of a budget's own amount. */
+/** A plan's `topUpLimit`, as basis points of a budget's own amount: exact, as a plan's has at most four decimals. */
 export function topUpLimitBps(limit: number | undefined): bigint {
   return BigInt(Math.round((limit ?? DEFAULT_TOP_UP_LIMIT) * 10_000));
 }

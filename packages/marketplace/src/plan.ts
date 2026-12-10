@@ -47,8 +47,8 @@ export interface StandingPlan {
   /** The last epoch the node funds; required when `renew` is true. */
   renewUntilEpoch?: number;
   /**
-   * The most the node's automatic top-ups add to a budget in an epoch, as a multiple of what it holds of its own; 0
-   * turns them off. Absent, `DEFAULT_TOP_UP_LIMIT`. In force at once.
+   * The most the node's automatic top-ups add to a budget in an epoch, as a multiple of what it holds of its own, with
+   * at most four decimals; 0 turns them off. Absent, `DEFAULT_TOP_UP_LIMIT`. In force at once.
    */
   topUpLimit?: number;
   /** The first epoch the node funds or adds to from this plan; absent, the plan is in force at once. */
@@ -161,8 +161,9 @@ export function parsePlan(raw: unknown): StandingPlan {
   }
   if (plan.renew && until === undefined) throw new PlanError('a plan that renews needs renewUntilEpoch, the last epoch to fund');
   const limit = plan.topUpLimit;
-  if (limit !== undefined && (typeof limit !== 'number' || !Number.isFinite(limit) || limit < 0 || limit > MAX_TOP_UP_LIMIT)) {
-    throw new PlanError(`topUpLimit must be a number from 0 to ${MAX_TOP_UP_LIMIT}`);
+  // At most four decimals: the node counts the limit in basis points, and a finer one would be rounded.
+  if (limit !== undefined && (typeof limit !== 'number' || limit < 0 || limit > MAX_TOP_UP_LIMIT || !/^\d+(\.\d{1,4})?$/.test(String(limit)))) {
+    throw new PlanError(`topUpLimit must be a number from 0 to ${MAX_TOP_UP_LIMIT}, with at most four decimals`);
   }
   return {
     services: parseServices(plan.services),
