@@ -1,5 +1,5 @@
 import { readRegisteredPublicMetadataAuthority, type RegisteredPublicMetadataAuthority } from './registered-public-metadata-authority.js';
-import type { ContextGraphReadAuthorityDecision } from './context-graph-read-authority.js';
+import type { ContextGraphSubscriptionAdmission } from './context-graph-read-authority.js';
 // SPDX-License-Identifier: Apache-2.0
 
 /**
@@ -93,7 +93,7 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
   prepareContextGraphCatchupMetadata(
     this: DKGAgent,
     contextGraphId: string,
-    admission?: ContextGraphReadAuthorityDecision,
+    admission?: ContextGraphSubscriptionAdmission,
     signal?: AbortSignal,
   ): Promise<Rfc64CatalogMetadataBootstrapOutcomeV1> {
     // An explicit private or unavailable read cannot borrow an older public policy.

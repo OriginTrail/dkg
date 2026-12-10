@@ -401,6 +401,7 @@ import {
   unavailableContextGraphReadAuthorityDecision,
   type ContextGraphReadAuthorityDecision,
   type ContextGraphReadAuthorityInput,
+  type ContextGraphSubscriptionAdmission,
 } from './context-graph-read-authority.js';
 import { observedReadAuthorityDecision } from './internal/context-graph-authority/unanswered-authority-read.js';
 import { runBoundedOperation } from './bounded-operation.js';
@@ -808,7 +809,7 @@ export class QueryMethods extends DKGAgentBase {
        */
       durableSubscriptionBinding?: Readonly<DurableContextGraphSubscriptionBinding>;
     } = {},
-  ): Promise<ContextGraphReadAuthorityDecision> {
+  ): Promise<ContextGraphSubscriptionAdmission> {
     try {
       return await runBoundedOperation(
         async (signal) => {
@@ -827,11 +828,9 @@ export class QueryMethods extends DKGAgentBase {
                     : undefined,
               },
             );
-            input.subscriptionProvenance = this.localContextGraphProvenance.hasLocalCreate(contextGraphId)
-              ? 'local-create' : 'remote';
-            // Applicability and public metadata preparation derive from this
-            // one bounded canonical read, including subscription provenance.
-            return resolveContextGraphSubscriptionAdmission(input);
+            return resolveContextGraphSubscriptionAdmission({ ...input,
+              subscriptionProvenance: this.localContextGraphProvenance.hasLocalCreate(contextGraphId) ? 'local-create' : 'remote',
+            });
           };
           const initial = await resolve();
           if (

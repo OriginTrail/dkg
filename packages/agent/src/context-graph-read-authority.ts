@@ -41,24 +41,18 @@ interface ContextGraphReadAuthorityDecisionFields {
   reason: string;
   metadataBootstrap: 'eligible' | 'forbidden';
   onChainId?: bigint;
-  /**
-   * Subscription bootstrap's canonical read established source-qualified VM
-   * non-applicability AND allowed the caller. A legacy 'unregistered' read
-   * fallback or a missing id cannot establish it. Transient, never persisted.
-   */
-  registration?: 'unregistered';
+
 }
 
 /** Authoritative grants and refusals cannot convey contradictory scope. */
 export type SettledContextGraphReadAuthorityDecision = ContextGraphReadAuthorityDecisionFields & (
-  | { outcome: 'allowed'; grantScope: 'public' | 'caller' | 'node'; metadataAuthority?: RegisteredPublicMetadataAuthority }
-  | { outcome: 'denied'; grantScope: 'none'; metadataAuthority?: never }
+  | { outcome: 'allowed'; grantScope: 'public' | 'caller' | 'node' }
+  | { outcome: 'denied'; grantScope: 'none' }
 );
 
 /** No authority source could answer; `dependency` says which one could not. */
 export interface UnavailableContextGraphReadAuthorityDecision extends ContextGraphReadAuthorityDecisionFields {
   outcome: 'unavailable';
-  metadataAuthority?: never;
   dependency: ContextGraphReadAuthorityDependency;
   /** The registered authority's classified detail, where it names one; for diagnostics only. */
   detailCode?: ContextGraphFinalizedAbsenceDetailCode;
@@ -183,8 +177,6 @@ export interface ContextGraphReadAuthorityInput {
   getLocalAgentGate(): Promise<string[] | null>;
   getLegacyParticipants(): Promise<string[] | null>;
   hasLegacySubscription: boolean;
-  /** Subscription admission must distinguish locally created graphs from remote hints. */
-  subscriptionProvenance?: 'local-create' | 'remote';
   getLocalIdentityId(): Promise<bigint>;
 }
 
@@ -226,57 +218,49 @@ const unavailable = unavailableContextGraphReadAuthorityDecision;
 export async function resolveContextGraphReadAuthorityDecision(
   input: ContextGraphReadAuthorityInput,
 ): Promise<ContextGraphReadAuthorityDecision> {
-  const { registration: _registration, metadataAuthority: _metadataAuthority, ...decision }
-    = await resolveContextGraphSubscriptionAdmission(input);
-  return decision;
+  return (await resolveAuthorityCore(input)).decision;
 }
 
-/** Complete subscription admission, including process-local metadata evidence. */
-export type ContextGraphSubscriptionAdmission = ContextGraphReadAuthorityDecision;
+export interface ContextGraphSubscriptionAdmissionInput extends ContextGraphReadAuthorityInput {
+  readonly subscriptionProvenance: 'local-create' | 'remote';
+}
+export type ContextGraphSubscriptionAdmission = ContextGraphReadAuthorityDecision & (
+  | { outcome: 'allowed'; registration?: 'unregistered'; metadataAuthority?: RegisteredPublicMetadataAuthority }
+  | { outcome: 'denied' | 'unavailable'; registration?: never; metadataAuthority?: never }
+);
 
-/** Authorize and derive applicability from one canonical registration read. */
+type AuthorityCoreInput = ContextGraphReadAuthorityInput & Partial<Pick<ContextGraphSubscriptionAdmissionInput, 'subscriptionProvenance'>>;
+
+/** The subscription boundary alone decorates the canonical read with bootstrap evidence. */
 export async function resolveContextGraphSubscriptionAdmission(
-  input: ContextGraphReadAuthorityInput,
+  input: ContextGraphSubscriptionAdmissionInput,
 ): Promise<ContextGraphSubscriptionAdmission> {
-  // Cancellation always rejects with the caller's reason at this boundary;
-  // domain-error classification below applies only to active requests.
-  input.signal?.throwIfAborted();
-  try {
-    return await resolveActiveContextGraphReadAuthority(input);
-  } finally {
-    input.signal?.throwIfAborted();
-  }
-}
-
-async function resolveActiveContextGraphReadAuthority(
-  input: ContextGraphReadAuthorityInput,
-): Promise<ContextGraphSubscriptionAdmission> {
-  if (input.isSystemContextGraph) {
-    return allowedDecision({ source: 'system', reason: 'system-context-graph', metadataBootstrap: 'eligible', grantScope: 'public' });
-  }
-
-  let registeredAuthority: RegisteredContextGraphAuthority;
-  try {
-    registeredAuthority = await readQueryAuthorityDependency(input.signal, () => input.getRegisteredAuthority());
-  } catch (error) {
-    return unavailable('registered-chain', 'registered-authority-error', contextGraphReadAuthorityDependencyOf(error));
-  }
-  const authority = await resolveReadAuthorityFromRegistration(input, registeredAuthority);
-  if (authority.outcome !== 'allowed') return authority;
+  const { decision, registeredAuthority } = await resolveAuthorityCore(input);
+  if (decision.outcome !== 'allowed') return decision;
   return {
-    ...authority,
-    ...(registeredAuthority.kind === 'public'
-      ? { metadataAuthority: projectRegisteredPublicMetadataAuthority(input.contextGraphId, registeredAuthority) }
-      : {}),
-    ...(registeredAuthority.kind === 'unregistered'
-      && registeredAuthority.unregisteredEvidence !== undefined
-      ? { registration: 'unregistered' as const }
-      : {}),
+    ...decision,
+    ...(registeredAuthority?.kind === 'public'
+      ? { metadataAuthority: projectRegisteredPublicMetadataAuthority(input.contextGraphId, registeredAuthority) } : {}),
+    ...(registeredAuthority?.kind === 'unregistered' && registeredAuthority.unregisteredEvidence !== undefined
+      ? { registration: 'unregistered' as const } : {}),
   };
 }
 
+async function resolveAuthorityCore(input: AuthorityCoreInput): Promise<{
+  decision: ContextGraphReadAuthorityDecision; registeredAuthority?: RegisteredContextGraphAuthority;
+}> {
+  input.signal?.throwIfAborted();
+  try {
+    if (input.isSystemContextGraph) return { decision: allowedDecision({ source: 'system', reason: 'system-context-graph', metadataBootstrap: 'eligible', grantScope: 'public' }) };
+    let registeredAuthority: RegisteredContextGraphAuthority;
+    try { registeredAuthority = await readQueryAuthorityDependency(input.signal, () => input.getRegisteredAuthority()); }
+    catch (error) { return { decision: unavailable('registered-chain', 'registered-authority-error', contextGraphReadAuthorityDependencyOf(error)) }; }
+    return { decision: await resolveReadAuthorityFromRegistration(input, registeredAuthority), registeredAuthority };
+  } finally { input.signal?.throwIfAborted(); }
+}
+
 async function resolveReadAuthorityFromRegistration(
-  input: ContextGraphReadAuthorityInput,
+  input: AuthorityCoreInput,
   registeredAuthority: RegisteredContextGraphAuthority,
 ): Promise<ContextGraphReadAuthorityDecision> {
   if (registeredAuthority.kind === 'unavailable') {

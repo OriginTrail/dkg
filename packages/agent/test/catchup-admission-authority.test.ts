@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { resolveContextGraphSubscriptionAdmission, resolveContextGraphReadAuthorityDecision, type ContextGraphReadAuthorityInput } from '../src/context-graph-read-authority.js';
+import { resolveContextGraphSubscriptionAdmission, resolveContextGraphReadAuthorityDecision, type ContextGraphSubscriptionAdmissionInput } from '../src/context-graph-read-authority.js';
 import { projectRegisteredPublicMetadataAuthority, readRegisteredPublicMetadataAuthority } from '../src/registered-public-metadata-authority.js';
 import { Rfc64MetaBootstrapMethods } from '../src/dkg-agent-rfc64-meta-bootstrap.js';
 import { LifecycleSyncMethods } from '../src/dkg-agent-lifecycle.js';
@@ -8,9 +8,9 @@ import { createIncompleteDurableSyncResult } from '../src/sync/durable-progress.
 import type { RegisteredContextGraphAuthority } from '../src/registered-context-graph-authority.js';
 import type { DKGAgent } from '../src/dkg-agent.js';
 
-function readInput(authority: RegisteredContextGraphAuthority): ContextGraphReadAuthorityInput {
+function readInput(authority: RegisteredContextGraphAuthority): ContextGraphSubscriptionAdmissionInput {
   return {
-    contextGraphId: 'catchup-authority', allowSubscriptionFallback: false, isSystemContextGraph: false,
+    subscriptionProvenance: 'local-create', contextGraphId: 'catchup-authority', allowSubscriptionFallback: false, isSystemContextGraph: false,
     getPeerId: () => 'self', getAllowedPeers: async () => null, getRegisteredAuthority: vi.fn(async () => authority),
     isAgentAllowed: () => true, hasLocalAgentInRoster: () => true, resolveRfc64PrivateRoster: () => undefined,
     hasAcceptedRfc64PublicPolicy: false, isPendingMetadata: false, isPrivateLocalGraph: async () => false,
@@ -61,7 +61,7 @@ describe('canonical catch-up metadata evidence', () => {
       .toMatchObject({ outcome: 'unavailable', reason: 'remote-local-authority-unaccepted' });
     expect((await resolveContextGraphSubscriptionAdmission({ ...input, subscriptionProvenance: 'local-create' })))
       .toMatchObject({ outcome: 'allowed', reason: 'local-public' });
-    expect((await resolveContextGraphSubscriptionAdmission(input)).outcome).toBe('allowed');
+    expect((await resolveContextGraphReadAuthorityDecision(input)).outcome).toBe('allowed');
   });
 
   it.each([
