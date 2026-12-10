@@ -236,6 +236,8 @@ describe('the catalog routes', () => {
     expect((await api('GET', '/api/marketplace/plan')).body).not.toHaveProperty('topUps');
     const agentStub = { sendMarketplaceMessage: vi.fn(), subscribeToContextGraph: vi.fn(), query: vi.fn(async () => ({ bindings: [] })) };
     const started = await startMarketplaceGateway({ config: { marketplace: {} }, agent: agentStub, buyer: buyer!, dataDir: dir, log: vi.fn() });
+    // Once the gateway has looked which of the node's calls landed.
+    await started.looked;
     expect((await api('GET', '/api/marketplace/plan')).body).toMatchObject({
       topUps: { epoch, services: [{ serviceId: A, own: String(10n * TRAC), toppedUp: '0', limit: String(10n * TRAC) }] },
     });

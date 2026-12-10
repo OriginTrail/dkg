@@ -14,7 +14,8 @@
  *   What is left is its soft ceiling, as the gateway's, less what its calls
  *   cost: those this node made, at what each may cost, or what the chain
  *   shows landed when that is more. A call that landed counts once, whether
- *   or not the gateway has seen it land.
+ *   or not the gateway has seen it land, and one it has seen land counts
+ *   what the chain shows, not the most it could have cost.
  *   The rate is the higher of the subscription's so far and the last lead
  *   time's, so a burst is seen at once. The lead time is a thirtieth of the
  *   epoch (a day of a 30-day epoch), and at least 15 minutes.
@@ -56,9 +57,9 @@ export interface BudgetUse {
   value: bigint;
   /** What landed against it on chain: its value less what the chain says is left. */
   used: bigint;
-  /** What this node's calls on it may cost beyond `used`: all of them this epoch, at what each may cost, less what landed. */
+  /** What this node's calls on it may cost beyond `used`: those the gateway has not seen land, each counted once. */
   held: bigint;
-  /** What this node's calls on it issued within the last lead time may cost. */
+  /** What this node's calls on it issued within the last lead time may cost, at most `used` and `held` together. */
   recent: bigint;
   /** The most one of this node's calls on it this epoch could cost; 0 when it had none. */
   largestCall: bigint;
@@ -88,7 +89,10 @@ export interface TopUpDecision {
   capped: string[];
 }
 
-/** When a budget is expected to run out at its rate, and to be topped up; `null` when it lasts the epoch. */
+/**
+ * When a budget is expected to run out at its rate, at once when its largest call does not fit, and to be topped up;
+ * `null` when it lasts the epoch.
+ */
 export interface TopUpOutlook {
   runsOutAt: number;
   /** `null` when the limit has nothing left for it. */
@@ -150,9 +154,10 @@ export function decideTopUps(uses: readonly BudgetUse[], times: TopUpTimes, limi
 export function topUpOutlook(use: BudgetUse, times: TopUpTimes, limit: number | undefined): TopUpOutlook | null {
   const lead = topUpLeadSeconds(times.endsAt - times.epochStartsAt);
   const rate = rateOf(use, times, lead);
-  if (rate === 0n) return null;
-  const runsOutAt = times.now + Number(roomOf(use) / rate);
-  if (runsOutAt >= times.stopAt) return null;
+  const room = roomOf(use);
+  // As the decision sees it: out now for a largest call that does not fit, otherwise when the rate uses what is left.
+  const runsOutAt = room < use.largestCall ? times.now : rate === 0n ? null : times.now + Number(room / rate);
+  if (runsOutAt === null || runsOutAt >= times.stopAt) return null;
   // Due a lead time before it runs out; near the end, at once. A lead time is never shorter than the last top-up's margin.
   const tops = limitLeft(use, topUpLimitBps(limit)) > 0n && times.now <= times.stopAt - TOP_UP_MIN_SECONDS;
   return { runsOutAt, topUpAt: tops ? Math.max(times.now, runsOutAt - lead) : null };
@@ -185,6 +190,8 @@ function sizeOf(use: BudgetUse, rate: bigint, lead: number, toStop: number, limi
 export interface BuyerCalls {
   /** An epoch's calls not made final, those that landed included. */
   callsOf(epoch: number): readonly HeldReceipt[];
+  /** An epoch's calls the gateway has not seen land. */
+  unlandedOf(epoch: number): readonly HeldReceipt[];
 }
 
 /** This node's automatic top-ups of a subscription, by service: what they added, and what each held before the first. */
@@ -208,6 +215,8 @@ export function topUpTimesOf(times: EpochTimes, startsAt: number, grantEnd?: num
  * node's calls may cost beyond it, cost since `since`, and the most one could, as its ledger says; and its automatic
  * top-ups. The ledger keeps every call of the epoch, landed or not, so one that landed counts once, though the
  * gateway has not seen it land yet: the gateway's own count holds it until then, which can only stop calls early.
+ * One the gateway has seen land counts as the chain shows it, which can be less than its most: a call without an
+ * answer is charged what it used.
  */
 export async function budgetUses(
   chain: Pick<MarketplaceChainAdapter, 'budgetLeft'>,
@@ -219,17 +228,23 @@ export async function budgetUses(
 ): Promise<BudgetUse[]> {
   const id = subscription.id.toLowerCase();
   const own = calls.callsOf(subscription.epoch).filter((c) => c.subscriptionId.toLowerCase() === id);
+  const unseen = new Set(calls.unlandedOf(subscription.epoch).map((c) => c.callId));
+  const costOf = (list: readonly HeldReceipt[]) => list.reduce((v, c) => v + exposureOf(c), 0n);
   return Promise.all(budgets.map(async (b, index): Promise<BudgetUse> => {
     const mine = own.filter((c) => c.budgetIndex === index);
     const serviceId = b.serviceId.toLowerCase();
     const used = b.value - await chain.budgetLeft(id, index);
-    const made = mine.reduce((v, c) => v + exposureOf(c), 0n);
+    const made = costOf(mine);
+    const waiting = costOf(mine.filter((c) => unseen.has(c.callId)));
+    // All of them less what landed, and never more than those the gateway has not seen land.
+    const held = made <= used ? 0n : made - used < waiting ? made - used : waiting;
+    const recent = costOf(mine.filter((c) => c.request.issuedAt >= since));
     return {
       serviceId,
       value: b.value,
       used,
-      held: made > used ? made - used : 0n,
-      recent: mine.filter((c) => c.request.issuedAt >= since).reduce((v, c) => v + exposureOf(c), 0n),
+      held,
+      recent: recent < used + held ? recent : used + held,
       largestCall: mine.reduce((most, c) => (BigInt(c.request.maxValueWei) > most ? BigInt(c.request.maxValueWei) : most), 0n),
       own: topUps.before.get(serviceId) ?? b.value,
       toppedUp: topUps.added.get(serviceId) ?? 0n,

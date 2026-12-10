@@ -178,6 +178,21 @@ describe('the automatic top-up decision', () => {
     const nearlyOut = use({ used: 1_615n * TRAC - TRAC / 10n });
     expect(topUpOutlook(nearlyOut, times({ now: 30 * DAY - 600 }), undefined)).toEqual({ runsOutAt: expect.any(Number), topUpAt: null });
   });
+
+  it('says a budget is topped up now when its largest call does not fit, as the decision has it', () => {
+    // Room for the rest of the epoch at its rate, but not for its largest call.
+    const b = use({ value: 3_000n * TRAC, largestCall: 1_300n * TRAC });
+    expect(decideTopUps([b], times(), undefined).additions).toEqual([{ serviceId: A, value: 300n * TRAC }]);
+    expect(topUpOutlook(b, times(), undefined)).toEqual({ runsOutAt: times().now, topUpAt: times().now });
+    // With nothing left of the limit, none comes.
+    const capped = { ...b, toppedUp: 3_000n * TRAC };
+    expect(decideTopUps([capped], times(), undefined)).toEqual({ additions: [], capped: [A] });
+    expect(topUpOutlook(capped, times(), undefined)).toEqual({ runsOutAt: times().now, topUpAt: null });
+    // Nor does a budget with no rate yet last, when its largest call does not fit.
+    const idle = use({ value: 100n * TRAC, used: 0n, largestCall: 200n * TRAC });
+    expect(decideTopUps([idle], times(), undefined).additions).toHaveLength(1);
+    expect(topUpOutlook(idle, times(), undefined)).toEqual({ runsOutAt: times().now, topUpAt: times().now });
+  });
 });
 
 describe('what the decision reads of a budget', () => {
@@ -188,10 +203,10 @@ describe('what the decision reads of a budget', () => {
     callId: `c${n}`, epoch: 1, subscriptionId: id, budgetIndex: 0, seller: '1', keyId: 'k',
     request: { issuedAt: n, maxValueWei: value.toString() }, signature: '0x', state: 'open',
   }) as unknown as HeldReceipt;
-  /** The budget as the decision reads it, with `landed` landed on chain and the node's calls `made`. */
-  const read = async (landed: bigint, made: readonly HeldReceipt[]) => (await budgetUses(
+  /** The budget as the decision reads it, with `landed` landed on chain, the node's calls `made`, and those the gateway saw land. */
+  const read = async (landed: bigint, made: readonly HeldReceipt[], seen: readonly HeldReceipt[] = []) => (await budgetUses(
     { budgetLeft: async () => budget.value - landed },
-    { callsOf: () => made },
+    { callsOf: () => made, unlandedOf: () => made.filter((c) => !seen.includes(c)) },
     { id, epoch: 1 },
     [budget],
     { added: new Map(), before: new Map() },
@@ -206,5 +221,18 @@ describe('what the decision reads of a budget', () => {
     expect(await read(91n * TRAC, calls)).toMatchObject({ used: 91n * TRAC, held: 0n });
     // More landed than this node's calls come to, as with a ledger that lost some: what the chain shows.
     expect(await read(91n * TRAC, calls.slice(0, 50))).toMatchObject({ used: 91n * TRAC, held: 0n });
+  });
+
+  it('counts a call the gateway saw land as the chain shows it, not at the most it could have cost', async () => {
+    // Two calls without an answer in the last lead time, each up to 45.5 TRAC, that landed for 4.55 TRAC each.
+    const most = 455n * TRAC / 10n;
+    const calls = [call(DAY, most), call(DAY + 1, most)];
+    const landed = 91n * TRAC / 10n;
+    // Before the gateway sees them land: each at its most, what landed counted once.
+    expect(await read(landed, calls)).toMatchObject({ used: landed, held: 2n * most - landed, recent: 2n * most });
+    // Once it has: what landed, and nothing more.
+    expect(await read(landed, calls, calls)).toMatchObject({ used: landed, held: 0n, recent: landed });
+    // One seen, the other not yet: that one at its most.
+    expect(await read(landed, calls, calls.slice(0, 1))).toMatchObject({ used: landed, held: most, recent: landed + most });
   });
 });

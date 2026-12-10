@@ -66,5 +66,5 @@ A plan saved without `topUpLimit` gets the default, `1`. Every save of the plan 
 
 - `own` and `toppedUp`: what the budget held of its own, and what top-ups added;
 - `limit`: the most top-ups may add;
-- `runsOutAt` and `topUpAt`: when it is expected to run out and to be topped up at its current rate, `null` when it lasts until its calls stop (the epoch's end, or its grant's) or no top-up would come, as while a refusal or an unknown outcome stops them;
+- `runsOutAt` and `topUpAt`: when it is expected to run out and to be topped up at its current rate (now, if its largest call no longer fits), `null` when it lasts until its calls stop (the epoch's end, or its grant's) or no top-up would come, as while a refusal or an unknown outcome stops them;
 - `refusal`: the last top-up's refusal, if it had one.

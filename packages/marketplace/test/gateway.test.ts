@@ -690,15 +690,21 @@ describe('landing, reconciliation and pruning', () => {
     expect(await restarted.reconciliation(epoch)).toEqual({ epoch, final: true, rows });
   });
 
-  it('runs its job at start and on a timer, and logs a tick that fails', async () => {
+  it('runs its job at start and on a timer, and logs a tick that fails, which has not looked which calls landed', async () => {
     await setUp();
     const logs: string[] = [];
     const job = new Gateway({ ...gatewayDeps, log: (m) => logs.push(m) });
     await job.load();
+    let looked = false;
+    void job.looked.then(() => { looked = true; });
     vi.spyOn(chain, 'getEpochTimes').mockRejectedValueOnce(new Error('socket hang up'));
     job.start(3_600);
     job.start(3_600);
     await vi.waitFor(() => expect(logs).toEqual([expect.stringMatching(/gateway tick failed: socket hang up/)]));
+    expect(looked).toBe(false);
+    await job.tick();
+    await job.looked;
+    expect(looked).toBe(true);
     await job.stop();
     await job.stop();
   });
