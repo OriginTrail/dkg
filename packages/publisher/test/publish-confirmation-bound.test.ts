@@ -592,6 +592,41 @@ describe('publish confirmation range and journal', () => {
     } finally { await clearPending(handler); await store.close(); }
   });
 
+  it.each([
+    { bound: 60_000, leased: false, failedHeadRead: false },
+    { bound: 50_001, leased: false, failedHeadRead: false },
+    { bound: 60_000, leased: true, failedHeadRead: false },
+    { bound: 50_001, leased: true, failedHeadRead: false },
+    { bound: 60_000, leased: true, failedHeadRead: true },
+  ])('keeps advancing after a chain reset below the persisted receipt bound: %j', async ({ bound, leased, failedHeadRead }) => {
+    vi.useFakeTimers();
+    const entry = journalEntry({ confirmationBlockLowerBound: bound, rootEntities: ['urn:chain-reset'] });
+    const unmatched = journalEntry({ ...entry, ual: 'urn:unmatched-reset', expectedMerkleRoot: '0x' + '66'.repeat(32) });
+    const store = new OxigraphStore();
+    const handler = new PublishHandler(store, new TypedEventBus(), { confirmationRecovery: 'enabled',
+      journal: { load: async () => [entry, unmatched], save: async () => {} } as never });
+    const { adapter, filters } = makeChain({ head: 50_000,
+      eventScanLease: leased ? () => ({ throughBlockNumber: 50_000, holds: async () => true }) : undefined, events: [{ type: 'KCCreated', blockNumber: 40_000,
+      data: { merkleRoot: entry.expectedMerkleRoot, publisherAddress: entry.expectedPublisherAddress,
+        startKAId: '1', endKAId: '1' } }] });
+    if (failedHeadRead) { let reads = 0; adapter.getBlockNumber = async () => { if (++reads === 1) throw new Error('transient head RPC'); return 50_000; }; }
+    const owner = new ChainEventPoller({ chain: adapter, publishHandler: handler });
+    try {
+      await store.insert([{ subject: 'urn:chain-reset', predicate: 'urn:p', object: '"retained"',
+        graph: `did:dkg:context-graph:${entry.contextGraphId}/data` }]);
+      await handler.restorePendingPublishes();
+      for (let page = 0; page < 6 + Number(failedHeadRead); page++) { await poll(owner); await vi.advanceTimersByTimeAsync(12_000); }
+      expect(filters.map(filter => [filter.fromBlock, filter.toBlock])).toEqual([
+        [1, 9_000], [9_001, 18_000], [18_001, 27_000], [27_001, 36_000], [36_001, 45_000], [45_001, 50_000],
+      ]);
+      await vi.advanceTimersByTimeAsync(3_600_001);
+      expect(handler.hasPendingPublishes).toBe(false);
+      await expect(store.query('ASK { GRAPH ?g { <urn:chain-reset> <urn:p> "retained" } }')).resolves.toMatchObject({ value: true });
+      await expect(store.query(`ASK { GRAPH ?g { <${entry.ual}> <http://dkg.io/ontology/status> "confirmed" } }`))
+        .resolves.toMatchObject({ value: true });
+    } finally { await owner.stop(); await store.close(); }
+  });
+
   it('releases expiration only after the current admission revision reaches the head', async () => {
     vi.useFakeTimers();
     let rows = [journalEntry({ createdAt: Date.now() })];

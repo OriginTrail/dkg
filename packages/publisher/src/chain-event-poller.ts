@@ -1,4 +1,3 @@
-import { pendingConfirmationRecovery } from './pending-confirmation-scan.js';
 import { prepareCollectionUpdateEvent, type NormalizedCollectionUpdateEvent } from './chain-event-boundary.js';
 import {
   withRpcRequestContext,
@@ -328,9 +327,8 @@ export class ChainEventPoller {
         eventTypes: () => ['KCCreated'],
         cursorStrategy: () => {
           const scan = this.publishHandler.pendingConfirmationScan;
-          return { kind: 'pending-confirmations', legacyAggregateCursor: false,
-            lifecycle: pendingConfirmationRecovery(scan,
-              revision => this.publishHandler.completePendingConfirmationRecovery(revision)) };
+          return { kind: 'pending-confirmations', legacyAggregateCursor: false, ...scan,
+            onCaughtUp: revision => this.publishHandler.completePendingConfirmationRecovery(revision) };
         },
         cadenceMs: this.intervalMs,
         dispatch: (event, ctx, signal) => this.handleBatchCreated(event, ctx, signal),

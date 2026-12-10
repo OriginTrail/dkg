@@ -6,7 +6,7 @@
  * version journaled are still restored at start, so they can be confirmed on
  * chain or expire and be removed.
  */
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -45,6 +45,16 @@ afterEach(async () => {
   await Promise.all(agents.splice(0).map((agent) => agent.stop().catch(() => undefined)));
   await Promise.all(directories.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
+
+function noChainEntry(createdAt: number, interrupted = false) {
+  return {
+    ual: 'did:dkg:mock:31337/0x0000000000000000000000000000000000000001/5',
+    contextGraphId: 'no-chain-shutdown', expectedPublisherAddress: '0x0000000000000000000000000000000000000001',
+    expectedMerkleRoot: `0x${'bc'.repeat(32)}`, expectedStartKAId: '5', expectedEndKAId: '5',
+    expectedChainId: 'mock:31337', rootEntities: ['urn:no-chain:pending'], createdAt,
+    ...(interrupted ? { awaitingConfirmationRecovery: true } : {}),
+  };
+}
 
 describe('the legacy publish protocol', () => {
   it.each(['core', 'edge'] as const)('is not served by a started %s node', async (nodeRole) => {
@@ -96,6 +106,58 @@ describe('the legacy publish protocol', () => {
     const rows = JSON.parse(await readFile(join(dataDir, 'pending-publishes.json'), 'utf8'));
     expect(rows).toHaveLength(1);
     expect(rows[0].awaitingConfirmationRecovery).toBe(true);
+  }, 30_000);
+
+  it('exits naturally with blockchain disabled and an unexpired pending journal', async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), 'dkg-no-chain-armed-shutdown-'));
+    directories.push(dataDir);
+    const entry = noChainEntry(Date.now());
+    await writeFile(join(dataDir, 'pending-publishes.json'), JSON.stringify([entry]));
+    const { stdout } = await promisify(execFile)(process.execPath,
+      ['--experimental-sqlite', '--import', 'tsx', fileURLToPath(new URL('./_helpers/pending-publish-shutdown-child.ts', import.meta.url)), dataDir, 'none'],
+      { cwd: fileURLToPath(new URL('../../..', import.meta.url)), timeout: 20_000, maxBuffer: 4 * 1024 * 1024 });
+    expect(stdout).toContain('stopped-no-chain-0');
+    expect(stdout).toContain('stopped-no-chain-1');
+    expect(JSON.parse(await readFile(join(dataDir, 'pending-publishes.json'), 'utf8'))).toEqual([entry]);
+  }, 30_000);
+
+  it('drains no-chain active expiry before closing the store', async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), 'dkg-no-chain-active-shutdown-'));
+    directories.push(dataDir);
+    const entry = noChainEntry(Date.now() - 7_200_000, true);
+    await writeFile(join(dataDir, 'pending-publishes.json'), JSON.stringify([entry]));
+    const store = new OxigraphStore();
+    await store.insert([{ subject: 'urn:no-chain:pending', predicate: 'urn:p', object: '"expired"',
+      graph: contextGraphDataUri(entry.contextGraphId) }]);
+    let release!: () => void; let entered!: () => void;
+    const cleanup = new Promise<void>(resolve => { release = resolve; });
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const query = store.query.bind(store); const close = store.close.bind(store);
+    vi.spyOn(store, 'query').mockImplementation(async (...args) => {
+      if (args[0].includes(entry.ual) && args[0].includes('SELECT ?status')) { entered(); await cleanup; }
+      return query(...args);
+    });
+    const presentAtClose: boolean[] = [];
+    const closed = vi.spyOn(store, 'close').mockImplementation(async () => {
+      const result = await query('ASK { GRAPH ?g { <urn:no-chain:pending> <urn:p> "expired" } }');
+      if (result.type === 'boolean') presentAtClose.push(result.value);
+      await close();
+    });
+    const agent = await DKGAgent.create({ name: 'NoChainActiveExpiryShutdown', nodeRole: 'edge',
+      listenHost: '127.0.0.1', listenPort: 0, chainAdapter: new MockChainAdapter('none'),
+      store, randomSamplingUseWorkerThread: false, dataDir });
+    agents.push(agent);
+    let stopping: Promise<void> | undefined;
+    try {
+      await agent.start(); await started;
+      let stopped = false;
+      stopping = agent.stop().then(() => { stopped = true; });
+      await new Promise(resolve => setTimeout(resolve, 100));
+      expect(stopped).toBe(false); expect(closed).not.toHaveBeenCalled();
+      release(); await stopping;
+      expect(presentAtClose).toEqual([false]);
+      expect(JSON.parse(await readFile(join(dataDir, 'pending-publishes.json'), 'utf8'))).toEqual([]);
+    } finally { release(); await stopping; }
   }, 30_000);
 
   it('expires an interrupted recovery hold when restarted with blockchain disabled', async () => {

@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { withKeyedLocks } from './keyed-lock.js';
 import { pendingPublishJournalEntry, PendingPublishRegistry, type PendingConfirmationRecoveryPolicy } from './pending-publish.js';
 import { resolvePublishConfirmationBound, decodePublishConfirmationBound } from './publish-confirmation-bound.js';
 import { hasValidGraphScopedContent, isGraphPublishAccessPolicy, resolveGraphPublishAccess } from './graph-publish-envelope.js';
@@ -141,7 +141,7 @@ export class PublishHandler {
   private readonly signingKey?: Uint8Array;
   private readonly nodeIdentityId?: bigint;
   private readonly pendingPublishes: PendingPublishRegistry;
-  private readonly admissionScope = `pending-publish:${randomUUID()}`;
+  private readonly admissionLocks = new Map<string, Promise<void>>();
   private readonly log = new Logger('PublishHandler');
   private readonly journal?: PublishJournal;
 
@@ -364,7 +364,7 @@ export class PublishHandler {
     const ctx = createOperationContext('publish');
     try {
       const request = decodePublishRequest(data);
-      return await withMaterializationLock(this.admissionScope, request.ual, async () => {
+      return await withKeyedLocks(this.admissionLocks, [request.ual], async () => {
         const pending = this.pendingPublishes.get(request.ual);
         if (pending && (pending.contextGraphId !== request.contextGraphId || !pending.graphScoped
           || request.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION)) {
@@ -498,7 +498,7 @@ export class PublishHandler {
           createdAt: Date.now(),
           restoredFromJournal: false,
           confirmationBound,
-        }, { expire: () => withMaterializationLock(this.admissionScope, request.ual,
+        }, { expire: () => withKeyedLocks(this.admissionLocks, [request.ual],
           () => this.expireTentativePublish(request.ual, contextGraphId, normalized, metadataQuads)),
           dueAt: Date.now() + PublishHandler.TENTATIVE_TIMEOUT_MS });
         this.persistJournal();
@@ -675,7 +675,7 @@ export class PublishHandler {
             swmGraph,
             subGraphName: graphPublish.subGraphName,
           },
-        }, { expire: () => withMaterializationLock(this.admissionScope, graphPublish.scope.ual,
+        }, { expire: () => withKeyedLocks(this.admissionLocks, [graphPublish.scope.ual],
             () => this.expireTentativePublish(graphPublish.scope.ual, request.contextGraphId, normalized, metadataQuads)),
           dueAt: Date.now() + PublishHandler.TENTATIVE_TIMEOUT_MS });
         this.persistJournal();
@@ -875,7 +875,7 @@ export class PublishHandler {
               };
             })()
           : {}),
-      }, { expire: () => withMaterializationLock(this.admissionScope, entry.ual, () => this.expireRestoredPublish(entry.ual)),
+      }, { expire: () => withKeyedLocks(this.admissionLocks, [entry.ual], () => this.expireRestoredPublish(entry.ual)),
         dueAt: Date.now() + Math.max(1, remaining) });
       restored++;
     }
