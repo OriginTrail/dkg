@@ -10,12 +10,12 @@
 // Cancel, or Confirm, which sends that same request.
 import React, { useState } from 'react';
 import { copy } from '../copy.generated.js';
-import type { CatalogAnswer, Funding, ServiceRequest, Source, SourceRequest, Subscription } from '../api/types.js';
+import type { CatalogAnswer, Funding, PlanTopUps, ServiceRequest, Source, SourceRequest, Subscription } from '../api/types.js';
 import { fmtHex, fmtTrac, modelName, sumWei, usdOf } from '../amounts.js';
 import { ErrorCard, refusalCopy, relAt, sellerName } from '../shared.js';
 import { StartChoiceField, type StartChoice } from '../parts/Confirm.js';
 import { priceText } from '../parts/price.js';
-import { DEFAULT_TOP_UP_LIMIT, topUpCostMost, type AddNow, type Confirming } from './model.js';
+import { DEFAULT_TOP_UP_LIMIT, runningTopUpCostMost, topUpCostMost, type AddNow, type Confirming } from './model.js';
 import { serviceName } from '../parts/names.js';
 
 /**
@@ -36,7 +36,7 @@ export function addNowOf(services: ServiceRequest[], current: Subscription | nul
 
 const sourceName = (s: Source | SourceRequest): string => (s.kind === 'account' ? copy('source.account', { id: s.accountId }) : copy('source.wallet'));
 
-export function ConfirmGate({ catalog, funding, confirming, busy, err, onConfirm, onCancel, current = null, endsAt = null }: {
+export function ConfirmGate({ catalog, funding, confirming, busy, err, onConfirm, onCancel, current = null, topUps = null, endsAt = null }: {
   catalog: CatalogAnswer;
   funding: Funding | null;
   /** What Confirm sends, as Continue fixed it: a funding with its dry run and the plan it saves, or the plan alone. */
@@ -48,6 +48,8 @@ export function ConfirmGate({ catalog, funding, confirming, busy, err, onConfirm
   onCancel: () => void;
   /** The running epoch's subscription, which a plan change may also add to. */
   current?: Subscription | null;
+  /** Its automatic top-ups as the node reports them: what each budget held of its own, and what they added. */
+  topUps?: PlanTopUps | null;
   endsAt?: number | null;
 }): React.ReactElement {
   const [start, setStart] = useState<StartChoice>(confirming.kind === 'plan' && confirming.addNow ? 'now' : 'next');
@@ -79,6 +81,8 @@ export function ConfirmGate({ catalog, funding, confirming, busy, err, onConfirm
   // The running epoch's subscription takes the limit at once, its top-ups paid from the source that funded it.
   const runningSource = current ? sourceName(current.source) : null;
   const nowKey = runningSource === planSource ? 'gate.topups.now' : 'gate.topups.now.source';
+  // The most the limit lets it add from now, as the node caps it: its own budgets, and what this change adds now, if chosen.
+  const runningMost = current ? runningTopUpCostMost(current, topUps, topUpLimit, start === 'now' && nowOffer ? now : []) : 0n;
   const confirm = () => {
     if (confirming.kind === 'plan' && start === 'now' && current && now.length > 0) {
       const addNow: AddNow = { epoch: current.epoch, services: now, cost: nowCost.toString() };
@@ -133,7 +137,10 @@ export function ConfirmGate({ catalog, funding, confirming, busy, err, onConfirm
           : copy('gate.topups.off')}
       </div>
       {topsUp && current && (
-        <div className="mkt-muted mkt-xs" data-testid="mkt-gate-topups-now" data-copy={nowKey}>{copy(nowKey, { n: current.epoch, source: runningSource ?? '' })}</div>
+        <div className="mkt-muted mkt-xs" data-testid="mkt-gate-topups-now" data-copy={nowKey}>
+          {copy(nowKey, { n: current.epoch, source: runningSource ?? '' })}{' '}
+          <span data-copy="gate.topups.now.most">{copy('gate.topups.now.most', { n: current.epoch, trac: fmtTrac(runningMost) })}</span>
+        </div>
       )}
       <p className="mkt-muted mkt-xs" data-copy={topsUp ? 'gate.note.topups' : 'gate.note'}>{copy(topsUp ? 'gate.note.topups' : 'gate.note')}</p>
       {err ? <ErrorCard err={err} onRetry={confirm} /> : null}

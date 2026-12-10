@@ -2,12 +2,14 @@
 // The node's automatic top-ups on the Plans page: the limit composed with the
 // renewal and saved with the plan, the cap kept for the epoch, the lines the
 // confirmation adds (who pays, the most an epoch then costs, the running epoch
-// taking the limit at once), the plan's own line and its schedule's, and each
+// taking the limit at once, and the most that lets its own budgets add), the
+// plan's own line and its schedule's, and each
 // budget's top-ups this epoch against its limit, with when the next is
 // expected, a budget that gets no more, top-ups turned off, and the last one's
 // refusal with what to do about it.
 import { afterEach, describe, expect, it } from 'vitest';
-import { topUpCostMost } from '../src/ui/marketplace/purchase/model.js';
+import { runningTopUpCostMost, topUpCostMost } from '../src/ui/marketplace/purchase/model.js';
+import type { PlanTopUps, Subscription } from '../src/ui/marketplace/api/types.js';
 import { useMarketplaceDraftStore } from '../src/ui/marketplace/draftStore.js';
 import { FIXTURE_IDS } from '../src/ui/marketplace/api/fixtures.js';
 import { MISSING_COPY, byTestId, click, flush, render, type, unmountAll, waitForText } from './helpers/marketplace-render.js';
@@ -146,6 +148,22 @@ describe('marketplace automatic top-ups', () => {
     expect(topUpCostMost(0n, 10, 500)).toBe(0n);
   });
 
+  it('caps the running epoch as the node does, at whole values where it has not reported, rounding the discount up', () => {
+    const running = (source: Subscription['source']) => ({ epoch: 664, source, budgets: [{ serviceId: '0xAA', value: wei(3) }, { serviceId: '0xBB', value: wei(1) }] }) as unknown as Subscription;
+    const report = (epoch: number) => ({ epoch, services: [{ serviceId: '0xaa', own: wei(2), toppedUp: wei(0.5) }] }) as unknown as PlanTopUps;
+    const wallet = running({ kind: 'wallet' });
+    // None read yet, or another epoch's: each budget at its whole value, with none had.
+    expect(runningTopUpCostMost(wallet, null, 1)).toBe(4n * TRAC);
+    expect(runningTopUpCostMost(wallet, report(663), 1)).toBe(4n * TRAC);
+    // This epoch's: 2 TRAC of its own less the 0.5 it had, whatever the case of its id, and the other one whole.
+    expect(runningTopUpCostMost(wallet, report(664), 1)).toBe(BigInt(wei(2.5)));
+    // Half the limit, with 1 TRAC a plan change adds now: (3 + 1 + 1) / 2.
+    expect(runningTopUpCostMost(wallet, null, 0.5, [{ serviceId: '0xCC', value: wei(1) } as never])).toBe(BigInt(wei(2.5)));
+    // From an account at 10% off, a wei's share is never cut.
+    const one = { epoch: 664, source: { kind: 'account', accountId: '7', discountBps: 1_000 }, budgets: [{ serviceId: '0xAA', value: '1' }] } as unknown as Subscription;
+    expect(runningTopUpCostMost(one, null, 1)).toBe(1n);
+  });
+
   it('names the limit by its own sentence, and marks one the node does not take as invalid, pointing to the reason', async () => {
     topUpsNode();
     const c = await render(plans());
@@ -182,7 +200,8 @@ describe('marketplace automatic top-ups', () => {
     await click(cont());
     // Who pays, and the most an epoch then costs; the running epoch takes the limit at once.
     expect(text(c, 'mkt-gate-topups')).toBe('If a budget runs low, the node tops it up from the buyer wallet, adding up to 2.5 times its value per epoch. With top-ups, an epoch costs at most 17.5 TRAC instead of 5 TRAC.');
-    expect(text(c, 'mkt-gate-topups-now')).toBe('The limit applies from now, epoch 664 included.');
+    // The running epoch's 5 TRAC of its own, at 2.5 times.
+    expect(text(c, 'mkt-gate-topups-now')).toBe('The limit applies from now, epoch 664 included. Epoch 664 can cost up to 12.5 TRAC more in top-ups.');
     expect(text(c, 'mkt-confirm-gate')).toContain('With top-ups on, the node tops a budget up as it nears 95%, up to the limit you set.');
     await click(byTestId(c, 'mkt-gate-cancel'));
     await type(byTestId(c, 'mkt-topup-limit'), '0');
@@ -223,6 +242,69 @@ describe('marketplace automatic top-ups', () => {
     await click(byTestId(c, 'mkt-compose-continue'));
     // Account 7 takes 10% off: 4.5 TRAC an epoch, and at most 4.5 more in top-ups.
     expect(text(c, 'mkt-gate-topups')).toBe('If a budget runs low, the node tops it up from account 7, adding up to 1 times its value per epoch. With top-ups, an epoch costs at most 9 TRAC instead of 4.5 TRAC.');
-    expect(text(c, 'mkt-gate-topups-now')).toBe('The limit applies from now, epoch 664 included, whose top-ups come from the buyer wallet.');
+    expect(text(c, 'mkt-gate-topups-now')).toBe('The limit applies from now, epoch 664 included, whose top-ups come from the buyer wallet. Epoch 664 can cost up to 5 TRAC more in top-ups.');
+  });
+
+  it('says what the limit lets the running epoch\'s own budgets add, however small the plan saved', async () => {
+    // The running epoch holds 100 TRAC with top-ups off; the plan saved holds 1 TRAC, and turns them on at 1 times.
+    const running: Record<string, number> = { [FIXTURE_IDS.qwen14b]: 60, [FIXTURE_IDS.qwen7b]: 30, [FIXTURE_IDS.llama8b]: 10 };
+    const saved: Record<string, number> = { [FIXTURE_IDS.qwen14b]: 0.6, [FIXTURE_IDS.qwen7b]: 0.3, [FIXTURE_IDS.llama8b]: 0.1 };
+    const trac = (to: Json, key: string, n: number) => Object.assign(to, { [key]: wei(n), [`${key}Trac`]: String(n) });
+    editedNode('active', (method, _url, body) => {
+      if (method !== 'GET') return;
+      if (Array.isArray(body.subscriptions)) {
+        for (const s of body.subscriptions as Json[]) if (s.epoch === 664) for (const b of s.budgets as Json[]) trac(b, 'value', running[b.serviceId as string]!);
+      }
+      if (Array.isArray(body.services) && body.topUps) {
+        body.topUpLimit = 0;
+        for (const s of body.services as Json[]) trac(s, 'value', saved[s.serviceId as string]!);
+        for (const t of (body.topUps as { services: Json[] }).services) trac(trac(t, 'own', running[t.serviceId as string]!), 'limit', 0);
+      }
+    });
+    const c = await render(plans());
+    await waitForText(c, 'Epoch 665 starts, already funded');
+    await click(byTestId(c, 'mkt-change-plan'));
+    await type(byTestId(c, 'mkt-topup-limit'), '1');
+    await click(byTestId(c, 'mkt-compose-continue'));
+    // An epoch of the plan saved costs at most 2 TRAC; the running one's own budgets take the limit now.
+    expect(text(c, 'mkt-gate-topups')).toBe('If a budget runs low, the node tops it up from the buyer wallet, adding up to 1 times its value per epoch. With top-ups, an epoch costs at most 2 TRAC instead of 1 TRAC.');
+    expect(text(c, 'mkt-gate-topups-now')).toBe('The limit applies from now, epoch 664 included. Epoch 664 can cost up to 100 TRAC more in top-ups.');
+  });
+
+  it('counts the top-ups the running epoch already had, at the discount of the account that funded it', async () => {
+    editedNode('active', (method, _url, body) => {
+      if (method !== 'GET') return;
+      if (Array.isArray(body.subscriptions)) {
+        for (const s of body.subscriptions as Json[]) if (s.epoch === 664) s.source = { kind: 'account', accountId: '7', discountBps: 1_000 };
+      }
+      if (Array.isArray(body.services) && body.topUps) {
+        const topUps = body.topUps as Json & { services: Json[] };
+        // 1 TRAC of 3 had, more than all 1.5 had, and one budget not read yet, which counts whole.
+        budget(topUps, FIXTURE_IDS.qwen14b, { toppedUp: 1 });
+        budget(topUps, FIXTURE_IDS.qwen7b, { toppedUp: 2 });
+        topUps.services = topUps.services.filter((s) => s.serviceId !== FIXTURE_IDS.llama8b);
+      }
+    });
+    const c = await render(plans());
+    await waitForText(c, 'Epoch 665 starts, already funded');
+    await click(byTestId(c, 'mkt-change-plan'));
+    await click(byTestId(c, 'mkt-compose-continue'));
+    // 2 + 0 + 0.5 TRAC, from account 7 at 10% off.
+    expect(text(c, 'mkt-gate-topups-now')).toBe('The limit applies from now, epoch 664 included, whose top-ups come from account 7. Epoch 664 can cost up to 2.25 TRAC more in top-ups.');
+  });
+
+  it('adds what a plan change pays into the running epoch to what its top-ups can add, only when that is chosen', async () => {
+    topUpsNode();
+    const c = await render(plans());
+    await waitForText(c, 'Not on your plan yet');
+    await click(byTestId(c, `mkt-addplan-${FIXTURE_IDS.mistral24b}`));
+    await click(byTestId(c, 'mkt-compose-continue'));
+    const most = (trac: number) => `The limit applies from now, epoch 664 included. Epoch 664 can cost up to ${trac} TRAC more in top-ups.`;
+    expect(text(c, 'mkt-gate-topups-now')).toBe(most(5));
+    // Added now, the new 1 TRAC budget takes the limit too.
+    await click(byTestId(c, 'mkt-gate-start-now')!.querySelector('input'));
+    expect(text(c, 'mkt-gate-topups-now')).toBe(most(6));
+    await click(byTestId(c, 'mkt-gate-start-next')!.querySelector('input'));
+    expect(text(c, 'mkt-gate-topups-now')).toBe(most(5));
   });
 });

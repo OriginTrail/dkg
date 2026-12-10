@@ -12,7 +12,7 @@
 import React, { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
 import { copy } from '../copy.generated.js';
 import { marketplaceApi } from '../api/client.js';
-import type { CatalogAnswer, Funding, FundingRequest, PlanRequest, Source, Subscription } from '../api/types.js';
+import type { CatalogAnswer, Funding, FundingRequest, PlanRequest, PlanTopUps, Source, Subscription } from '../api/types.js';
 import { fmtHex, fmtTrac } from '../amounts.js';
 import { ErrorCard } from '../shared.js';
 import { Composer, PreviewLine, fundingRequestOf, servicesOf, topUpLimitOf, type Draft } from './Composer.js';
@@ -99,11 +99,13 @@ export function WaitingConfirmation({ id, onDone }: { id: number; onDone: () => 
 /** The form's own part: composing, or the confirmation before Confirm; from then on, the coordinator's confirmation, by its id. */
 type Phase = { kind: 'compose' } | { kind: 'confirm'; confirming: Confirming } | { kind: 'held'; id: number };
 
-export function FundFlow({ catalog, funding, initial, fundsEpoch, onboarding, onDone, onCancel, onConfirmed, endsAt, current = null }: {
+export function FundFlow({ catalog, funding, initial, fundsEpoch, onboarding, onDone, onCancel, onConfirmed, endsAt, current = null, topUps = null }: {
   catalog: CatalogAnswer;
   funding: Funding | null;
   /** This epoch's subscription, which a plan change may also add to, when the user chooses so. */
   current?: Subscription | null;
+  /** Its automatic top-ups as the node reports them, for what a saved limit lets them add. */
+  topUps?: PlanTopUps | null;
   initial: Draft;
   fundsEpoch: boolean;
   onboarding: boolean;
@@ -212,7 +214,7 @@ export function FundFlow({ catalog, funding, initial, fundsEpoch, onboarding, on
         </>
       )}
       {gate && (
-        <ConfirmGate catalog={catalog} funding={funding} confirming={gate.confirming} busy={gate.busy} err={gate.err} current={current} endsAt={endsAt}
+        <ConfirmGate catalog={catalog} funding={funding} confirming={gate.confirming} busy={gate.busy} err={gate.err} current={current} topUps={topUps} endsAt={endsAt}
           onConfirm={(c) => confirm(c)} onCancel={backToCompose} />
       )}
       {held?.kind === 'unknown' && id !== null && (

@@ -271,6 +271,7 @@ export const COPY = {
   "gate.topups": "If a budget runs low, the node tops it up from {source}, adding up to {times} times its value per epoch. With top-ups, an epoch costs at most {max} TRAC instead of {cost} TRAC.",
   "gate.topups.now": "The limit applies from now, epoch {n} included.",
   "gate.topups.now.source": "The limit applies from now, epoch {n} included, whose top-ups come from {source}.",
+  "gate.topups.now.most": "Epoch {n} can cost up to {trac} TRAC more in top-ups.",
   "gate.topups.off": "Automatic top-ups are off: when a budget runs out, its calls stop until you top it up or the next epoch starts.",
   "gate.note": "The subscription holds this value for the epoch. Each budget stops at 95% of its value; what is not used expires with the epoch.",
   "gate.note.topups": "Calls stop when a budget reaches 95% of its value. With top-ups on, the node tops a budget up as it nears 95%, up to the limit you set. What isn't used, top-ups included, expires with the epoch and isn't refunded.",

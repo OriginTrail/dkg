@@ -275,7 +275,7 @@ export function PlansView(): React.ReactElement {
   if (shown?.kind === 'top-up') {
     flowNode = <TopUp key={shown.serviceId} catalog={catalog} subscription={current} serviceId={shown.serviceId} onDone={close} onCancel={() => setFlow(null)} />;
   } else if (shown?.kind === 'plan') {
-    flowNode = <FundFlow key={`plan:${shown.serviceId ?? ''}`} catalog={catalog} funding={funding.data} initial={draftOf(catalog, plan, 'next', shown.serviceId)} fundsEpoch={false} onboarding={false} endsAt={endsAt} current={current} onDone={close} onCancel={() => setFlow(null)} onConfirmed={confirmed} />;
+    flowNode = <FundFlow key={`plan:${shown.serviceId ?? ''}`} catalog={catalog} funding={funding.data} initial={draftOf(catalog, plan, 'next', shown.serviceId)} fundsEpoch={false} onboarding={false} endsAt={endsAt} current={current} topUps={plan?.topUps ?? null} onDone={close} onCancel={() => setFlow(null)} onConfirmed={confirmed} />;
   } else if (shown?.kind === 'fund') {
     flowNode = fundFlow(shown, false);
   }
