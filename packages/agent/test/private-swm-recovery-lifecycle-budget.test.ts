@@ -92,7 +92,7 @@ function harness(
     resolveRfc64CompleteSwmProviderPeerIdsV1: () => [],
     resolveRfc64CatalogReceiverAuthorityV1: () => ({ legacySyncAllowed: true }),
     rfc64LegacySwmGossipAllowedForContextGraph: () => true,
-    resolveSharedMemoryTransportLaneV1: async () => ({ kind: 'legacy' }),
+    canApplyLegacySharedMemoryForScopeV1: async () => true,
     createSwmTargetExecutorSessionV1: () => factory(),
     privateSnapshotWalks,
     syncSharedMemoryFromPeerDetailedExecution: LifecycleSyncMethods.prototype.syncSharedMemoryFromPeerDetailedExecution,

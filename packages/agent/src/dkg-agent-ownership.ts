@@ -405,18 +405,7 @@ export class OwnershipMethods extends DKGAgentBase {
     const callerDid = callerAgentAddress ? `did:dkg:agent:${callerAgentAddress}` : null;
     const selfDid = `did:dkg:agent:${this.peerId}`;
 
-    let authorized: boolean;
-    if (callerDid) {
-      // Explicit caller: check only their DID.
-      // Also allow through if the caller is the default agent and the owner
-      // is stored under the legacy peerId-based DID (pre-agent-model CGs).
-      authorized = owner === callerDid ||
-        (callerAgentAddress === this.defaultAgentAddress && owner === selfDid);
-    } else {
-      // No explicit caller (node-level token): allow peerId and default agent only
-      const defaultDid = this.defaultAgentAddress ? `did:dkg:agent:${this.defaultAgentAddress}` : null;
-      authorized = owner === selfDid || (defaultDid != null && owner === defaultDid);
-    }
+    const authorized = this.isCallerOrNodeOwner(owner, callerAgentAddress);
 
     if (!authorized) {
       throw new Error(
@@ -479,10 +468,9 @@ export class OwnershipMethods extends DKGAgentBase {
   isCallerOrNodeOwner(this: DKGAgent, ownerDid: string, callerAgentAddress?: string): boolean {
     const peerDid = `did:dkg:agent:${this.peerId}`;
     const didMatchesAddress = (did: string, address: string): boolean => {
-      const ownerPart = did.replace(/^did:dkg:agent:/, '');
-      if (ethers.isAddress(ownerPart) && ethers.isAddress(address)) {
-        return ownerPart.toLowerCase() === address.toLowerCase();
-      }
+      const ownerWallet = memberAgentAddress(did);
+      const callerWallet = memberAgentAddress(address);
+      if (ownerWallet !== undefined && callerWallet !== undefined) return ownerWallet === callerWallet;
       return did === `did:dkg:agent:${address}`;
     };
     const isDefaultAgent = (address: string): boolean =>

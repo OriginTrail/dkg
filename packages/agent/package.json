@@ -186,7 +186,6 @@
     "./dist/rfc64/secure-filesystem-policy-v1.js": null,
     "./dist/rfc64/swm-recovery-coordinator-v1.js": null,
     "./dist/rfc64/swm-recovery-plan-v1.js": null,
-    "./dist/rfc64/shared-memory-transport-lane-v1.js": null,
     "./dist/rfc64/*": null,
     "./dist/*": "./dist/*",
     "./dist/rfc64/legacy-swm-boundary-codec-v1.js": null,

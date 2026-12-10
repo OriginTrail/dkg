@@ -218,7 +218,7 @@ describe('agent gate decision: a roster that changes while it is read (GH#3069)'
   });
 });
 
-it('normalizes wallet DIDs before gate union and revocation', async () => {
-  const f = gate({ allowedAgents: [`did:dkg:agent:${MEMBER}`, MEMBER], participantAgents: [OTHER_MEMBER], revokedAgents: [`did:dkg:agent:${OTHER_MEMBER}`] });
+it.each([false, true])('normalizes wallet DIDs before gate union and revocation (bare alias=%s)', async aliasPresent => {
+  const f = gate({ allowedAgents: aliasPresent ? [`did:dkg:agent:${MEMBER}`, MEMBER] : [`did:dkg:agent:${MEMBER}`], participantAgents: [OTHER_MEMBER], revokedAgents: [`did:dkg:agent:${OTHER_MEMBER}`] });
   expect(await resolveContextGraphAgentGateAuthorityDecision(f.input)).toMatchObject({ kind: 'available', agentAddresses: [MEMBER] });
 });

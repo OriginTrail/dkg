@@ -49,7 +49,10 @@ describe('selected RFC-64 SWM lifecycle wiring', () => {
     const privateMember = vi.fn().mockResolvedValue(false);
     const agent = {
       rfc64LegacySwmGossipAllowedForContextGraph,
-      rfc64PrivateRootSwmOnLegacyLaneV1: privateMember,
+      canApplyLegacySharedMemoryForScopeV1: SwmSubstrateMethods.prototype.canApplyLegacySharedMemoryForScopeV1,
+      rfc64LegacySwmApplyAllowedForScope: SwmSubstrateMethods.prototype.rfc64LegacySwmApplyAllowedForScope,
+      rfc64PrivateRootLegacyLaneAuthorityIdV1: (id: string) => id,
+      resolvePrivateRootSwmLegacyLaneV1: async (id: string) => ({ outcome: await privateMember(id) ? 'allowed' : 'denied' }),
     };
     const allowed = LifecycleSyncMethods.prototype.canUseLegacySharedMemorySyncForContextGraphV1;
 
@@ -57,6 +60,7 @@ describe('selected RFC-64 SWM lifecycle wiring', () => {
     await expect(allowed.call(agent as never, 'cg-catalog-only')).resolves.toBe(false);
     expect(rfc64LegacySwmGossipAllowedForContextGraph.mock.calls).toEqual([
       ['cg-legacy'],
+      ['cg-catalog-only'],
       ['cg-catalog-only'],
     ]);
     expect(privateMember).toHaveBeenCalledExactlyOnceWith('cg-catalog-only');
@@ -66,7 +70,10 @@ describe('selected RFC-64 SWM lifecycle wiring', () => {
     const privateMember = vi.fn(async (contextGraphId: string) => contextGraphId === 'cg-member');
     const agent = {
       rfc64LegacySwmGossipAllowedForContextGraph: () => false,
-      rfc64PrivateRootSwmOnLegacyLaneV1: privateMember,
+      canApplyLegacySharedMemoryForScopeV1: SwmSubstrateMethods.prototype.canApplyLegacySharedMemoryForScopeV1,
+      rfc64LegacySwmApplyAllowedForScope: SwmSubstrateMethods.prototype.rfc64LegacySwmApplyAllowedForScope,
+      rfc64PrivateRootLegacyLaneAuthorityIdV1: (id: string) => id,
+      resolvePrivateRootSwmLegacyLaneV1: async (id: string) => ({ outcome: await privateMember(id) ? 'allowed' : 'denied' }),
     };
     const allowed = LifecycleSyncMethods.prototype.canUseLegacySharedMemorySyncForContextGraphV1;
 
@@ -88,6 +95,8 @@ describe('selected RFC-64 SWM lifecycle wiring', () => {
     });
     const agent = {
       config: { rfc64CatalogExecutionPlan: executionPlan },
+      canApplyLegacySharedMemoryForScopeV1: SwmSubstrateMethods.prototype.canApplyLegacySharedMemoryForScopeV1,
+      rfc64LegacySwmApplyAllowedForScope: SwmSubstrateMethods.prototype.rfc64LegacySwmApplyAllowedForScope,
       rfc64LegacySwmGossipAllowedForContextGraph:
         SwmSubstrateMethods.prototype.rfc64LegacySwmGossipAllowedForContextGraph,
     };

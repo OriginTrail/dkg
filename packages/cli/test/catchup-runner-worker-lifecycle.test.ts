@@ -612,6 +612,10 @@ describe('WorkerCatchupRunner agent bridge', () => {
       resolveRfc64CatalogReceiverAuthorityV1: rawReceiverAuthority,
       rfc64LegacySwmGossipAllowedForContextGraph:
         RealDKGAgent.prototype.rfc64LegacySwmGossipAllowedForContextGraph,
+      canApplyLegacySharedMemoryForScopeV1: RealDKGAgent.prototype.canApplyLegacySharedMemoryForScopeV1,
+      rfc64LegacySwmApplyAllowedForScope: RealDKGAgent.prototype.rfc64LegacySwmApplyAllowedForScope,
+      rfc64PrivateRootLegacyLaneAuthorityIdV1: () => 'cg-private-member',
+      resolvePrivateRootSwmLegacyLaneV1: async () => ({ outcome: 'denied' }),
       canUseLegacySharedMemorySyncForContextGraphV1:
         RealDKGAgent.prototype.canUseLegacySharedMemorySyncForContextGraphV1,
     });
@@ -639,6 +643,10 @@ describe('WorkerCatchupRunner agent bridge', () => {
     const { agent, calls } = bridgeAgent({
       resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => ({ lane: null, active: false }),
       rfc64LegacySwmGossipAllowedForContextGraph: () => false,
+      canApplyLegacySharedMemoryForScopeV1: RealDKGAgent.prototype.canApplyLegacySharedMemoryForScopeV1,
+      rfc64LegacySwmApplyAllowedForScope: RealDKGAgent.prototype.rfc64LegacySwmApplyAllowedForScope,
+      rfc64PrivateRootLegacyLaneAuthorityIdV1: () => 'cg-private-member',
+      resolvePrivateRootSwmLegacyLaneV1: async (id: string) => ({ outcome: await privateMember(id) ? 'allowed' : 'denied' }),
       canUseLegacySharedMemorySyncForContextGraphV1:
         RealDKGAgent.prototype.canUseLegacySharedMemorySyncForContextGraphV1,
       rfc64PrivateRootSwmOnLegacyLaneV1: privateMember,
@@ -663,6 +671,10 @@ describe('WorkerCatchupRunner agent bridge', () => {
     const { agent, calls } = bridgeAgent({
       resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => ({ lane: null, active: false }),
       rfc64LegacySwmGossipAllowedForContextGraph: legacyAdmission,
+      canApplyLegacySharedMemoryForScopeV1: RealDKGAgent.prototype.canApplyLegacySharedMemoryForScopeV1,
+      rfc64LegacySwmApplyAllowedForScope: RealDKGAgent.prototype.rfc64LegacySwmApplyAllowedForScope,
+      rfc64PrivateRootLegacyLaneAuthorityIdV1: () => 'cg-private-member',
+      resolvePrivateRootSwmLegacyLaneV1: async (id: string) => ({ outcome: await privateMember(id) ? 'allowed' : 'denied' }),
       canUseLegacySharedMemorySyncForContextGraphV1:
         RealDKGAgent.prototype.canUseLegacySharedMemorySyncForContextGraphV1,
       rfc64PrivateRootSwmOnLegacyLaneV1: privateMember,
@@ -806,6 +818,10 @@ describe('WorkerCatchupRunner agent bridge', () => {
     const { agent, calls } = bridgeAgent({
       resolveRfc64SwmRecoveryRuntimeAuthorityV1: selectedAuthority,
       rfc64LegacySwmGossipAllowedForContextGraph: legacyAdmission,
+      canApplyLegacySharedMemoryForScopeV1: RealDKGAgent.prototype.canApplyLegacySharedMemoryForScopeV1,
+      rfc64LegacySwmApplyAllowedForScope: RealDKGAgent.prototype.rfc64LegacySwmApplyAllowedForScope,
+      rfc64PrivateRootLegacyLaneAuthorityIdV1: () => 'cg-private-member',
+      resolvePrivateRootSwmLegacyLaneV1: async () => ({ outcome: 'denied' }),
       canUseLegacySharedMemorySyncForContextGraphV1:
         RealDKGAgent.prototype.canUseLegacySharedMemorySyncForContextGraphV1,
       syncSelectedSharedMemoryFromPeerDetailed: async (...args: unknown[]) => {
@@ -835,6 +851,10 @@ describe('WorkerCatchupRunner agent bridge', () => {
     const { agent, calls } = bridgeAgent({
       resolveRfc64SwmRecoveryRuntimeAuthorityV1: selectedAuthority,
       rfc64LegacySwmGossipAllowedForContextGraph: legacyAdmission,
+      canApplyLegacySharedMemoryForScopeV1: RealDKGAgent.prototype.canApplyLegacySharedMemoryForScopeV1,
+      rfc64LegacySwmApplyAllowedForScope: RealDKGAgent.prototype.rfc64LegacySwmApplyAllowedForScope,
+      rfc64PrivateRootLegacyLaneAuthorityIdV1: () => 'cg-private-member',
+      resolvePrivateRootSwmLegacyLaneV1: async () => ({ outcome: 'denied' }),
       canUseLegacySharedMemorySyncForContextGraphV1:
         RealDKGAgent.prototype.canUseLegacySharedMemorySyncForContextGraphV1,
       syncSelectedSharedMemoryFromPeerDetailed: async (...args: unknown[]) => {

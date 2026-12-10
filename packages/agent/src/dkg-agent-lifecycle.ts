@@ -1,4 +1,3 @@
-import { rfc64SharedMemoryLaneUsesLegacyTransportV1 } from './rfc64/shared-memory-transport-lane-v1.js';
 import { backgroundWorkRetirementOf } from './background-work-retirement.js';
 import { persistJoinApprovalTransaction } from './join-approval-persistence.js';
 import { exactRecoveryActionOutcome } from './sync/durable-recovery-action.js';
@@ -4952,7 +4951,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
   /** One agent-owned admission decision for the legacy shared-memory lane. */
   async canUseLegacySharedMemorySyncForContextGraphV1(this: DKGAgent, contextGraphId: string): Promise<boolean> {
     // The private predicate verifies local membership and current lane authority.
-    return rfc64SharedMemoryLaneUsesLegacyTransportV1(await this.resolveSharedMemoryTransportLaneV1(contextGraphId));
+    return await this.canApplyLegacySharedMemoryForScopeV1(contextGraphId);
   }
 
   /** One agent-owned admission decision for the legacy durable VM lane. */
@@ -6106,7 +6105,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       remotePeerId,
       contextGraphId,
       includeRootScope: requestedScope !== null
-        || rfc64SharedMemoryLaneUsesLegacyTransportV1(await this.resolveSharedMemoryTransportLaneV1(contextGraphId)),
+        || await this.canApplyLegacySharedMemoryForScopeV1(contextGraphId),
       recoveryGuard: recoveryLease,
       onRetry,
     });
@@ -6559,7 +6558,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         .recoverPrivateTarget({
           remotePeerId,
           contextGraphId,
-          includeRootScope: rfc64SharedMemoryLaneUsesLegacyTransportV1(await this.resolveSharedMemoryTransportLaneV1(contextGraphId)),
+          includeRootScope: await this.canApplyLegacySharedMemoryForScopeV1(contextGraphId),
         }),
       { source: 'swm-recovery' },
     );

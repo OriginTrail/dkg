@@ -1,4 +1,3 @@
-import { resolveRfc64SharedMemoryTransportLaneV1, rfc64SharedMemoryLaneUsesLegacyTransportV1 } from './rfc64/shared-memory-transport-lane-v1.js';
 import { resolvePrivateRootLegacyLaneAdmission, type PrivateRootLegacyLaneAdmission } from './swm-read-admission.js';
 // SPDX-License-Identifier: Apache-2.0
 
@@ -749,14 +748,14 @@ export class SwmSubstrateMethods extends DKGAgentBase {
       );
   }
 
-  resolveSharedMemoryTransportLaneV1(this: DKGAgent, contextGraphId: string, subGraphName: string | null = null) {
-    return resolveRfc64SharedMemoryTransportLaneV1({
-      legacyScopeAllowed: () => this.rfc64LegacySwmApplyAllowedForScope(contextGraphId, subGraphName),
-      rootScope: subGraphName === null,
-      privateMembership: () => this.resolvePrivateRootSwmLegacyLaneV1(contextGraphId),
-      catalogActive: () => projectRfc64CatalogTransportStateV1(this.resolveRfc64CatalogReceiverAuthorityV1(
-        this.rfc64AuthorityContextGraphIdV1(contextGraphId))) === 'catalog-active',
-    });
+  async canApplyLegacySharedMemoryForScopeV1(this: DKGAgent, contextGraphId: string, subGraphName: string | null = null): Promise<boolean> {
+    if (this.rfc64LegacySwmApplyAllowedForScope(contextGraphId, subGraphName)) return true;
+    if (subGraphName !== null) return false;
+    const authorityId = this.rfc64PrivateRootLegacyLaneAuthorityIdV1(contextGraphId);
+    const membership = await this.resolvePrivateRootSwmLegacyLaneV1(contextGraphId);
+    return this.rfc64LegacySwmApplyAllowedForScope(contextGraphId, subGraphName)
+      || (membership.outcome === 'allowed' && authorityId !== null
+        && this.rfc64PrivateRootLegacyLaneAuthorityIdV1(contextGraphId) === authorityId);
   }
 
   /** Member transport remains necessary for the named-subgraph lane. */
@@ -1324,7 +1323,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
         // A private graph's root scope keeps the legacy member lane while its
         // RFC-64 authority is not active (#2858).
         legacyApplyAllowedOracle: async (cgId: string, subGraphName: string | null) => (
-          rfc64SharedMemoryLaneUsesLegacyTransportV1(await this.resolveSharedMemoryTransportLaneV1(cgId, subGraphName))
+          await this.canApplyLegacySharedMemoryForScopeV1(cgId, subGraphName)
         ),
         resolveDurableRootAtomicCompanion: (input) => {
           if (this.config.dataDir === undefined) return;
