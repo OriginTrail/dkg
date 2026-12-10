@@ -131,8 +131,8 @@ describe('recent shared-memory pulls (#3251)', () => {
     open();
     await drain;
     expect(await tick).toBe(0);
-    // No lookup for the next graph, no source lookup, no pull.
-    expect(h.calls).toEqual({ eligible: 1, sources: 0 });
+    // Both due lookups began before close; neither starts routing or delivery after it.
+    expect(h.calls).toEqual({ eligible: 2, sources: 0 });
     expect(h.pulls).toEqual([]);
     expect(await h.pulls$.tick()).toBe(0);
     h.pulls$.noteActivity('urn:cg:c');
@@ -257,6 +257,38 @@ describe('recent shared-memory pulls (#3251)', () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     h.advance(INTERVAL);
     expect(await h.pulls$.tick()).toBe(2);
+  });
+
+  it('starts every due graph before any slow pull finishes', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const h = scheduler({ pullWaitMs: 20_000 });
+    h.state.others = ['peer'];
+    h.state.pull = async id => { if (id === 'slow') await gate; return 0; };
+    for (const id of ['slow', 'ready']) { h.state.eligible.add(id); h.pulls$.noteActivity(id); }
+    h.advance(INTERVAL);
+    const tick = h.pulls$.tick();
+    try {
+      await vi.waitFor(() => expect(h.pulls.map(([id]) => id)).toEqual(['slow', 'ready']));
+      expect(await h.pulls$.tick()).toBe(0);
+    } finally { release(); await tick; await h.pulls$.close(); }
+  });
+
+  it('retains ownership during discovery when activity tries to evict its state', async () => {
+    let release!: () => void;
+    const h = scheduler({ maxGraphs: 1 });
+    h.state.sourcesGate = new Promise<void>(resolve => { release = resolve; });
+    h.state.others = ['peer']; h.state.eligible.add('slow');
+    h.pulls$.noteActivity('slow'); h.advance(INTERVAL);
+    const tick = h.pulls$.tick();
+    try {
+      await vi.waitFor(() => expect(h.calls.sources).toBe(1));
+      h.pulls$.noteActivity('other'); h.pulls$.noteActivity('slow');
+      h.advance(INTERVAL);
+      expect(await h.pulls$.tick()).toBe(0);
+      expect(h.calls.sources).toBe(1);
+    } finally { release(); await tick; await h.pulls$.close(); }
+    expect(h.pulls).toEqual([['slow', 'peer']]);
   });
 
   it('runs one tick at a time', async () => {
@@ -583,7 +615,7 @@ describe('recent shared-memory pull runtime (#3251)', () => {
     expect(internals.recentSharedMemoryPulls).not.toBeNull();
     await internals.recentSharedMemoryPulls.close();
     let clock = Date.now();
-    const runtime = startRecentSharedMemoryPulls(agent, { now: () => clock, tickMs: 3_600_000 });
+    const runtime = startRecentSharedMemoryPulls(agent.recentSharedMemoryPullPortsV1(), { now: () => clock, tickMs: 3_600_000 });
     internals.recentSharedMemoryPulls = runtime;
     try {
       // Root scope owned by the catalog, as on a persistent 10.0.24 member.
@@ -629,7 +661,7 @@ describe('recent shared-memory pull runtime (#3251)', () => {
     expect(internals.recentSharedMemoryPulls).not.toBeNull();
     await internals.recentSharedMemoryPulls.close();
     let clock = Date.now();
-    const runtime = startRecentSharedMemoryPulls(agent, { now: () => clock, tickMs: 3_600_000 });
+    const runtime = startRecentSharedMemoryPulls(agent.recentSharedMemoryPullPortsV1(), { now: () => clock, tickMs: 3_600_000 });
     internals.recentSharedMemoryPulls = runtime;
     try {
       vi.spyOn(internals, 'rfc64LegacySwmGossipAllowedForContextGraph').mockReturnValue(true);
@@ -655,7 +687,7 @@ describe('recent shared-memory pull runtime (#3251)', () => {
     const { agent, internals, sharedPulls, rootReplays } = await startedMember('Rfc3251SelfHint');
     await internals.recentSharedMemoryPulls.close();
     let clock = Date.now();
-    const runtime = startRecentSharedMemoryPulls(agent, { now: () => clock, tickMs: 3_600_000 });
+    const runtime = startRecentSharedMemoryPulls(agent.recentSharedMemoryPullPortsV1(), { now: () => clock, tickMs: 3_600_000 });
     try {
       internals.subscribedContextGraphs.set(GRAPH, { subscribed: true, synced: true, syncMode: 'always-on' });
       vi.spyOn(internals, 'rfc64LegacySwmGossipAllowedForContextGraph').mockReturnValue(true);
@@ -675,7 +707,7 @@ describe('recent shared-memory pull runtime (#3251)', () => {
     const { agent, internals, sharedPulls, rootReplays } = await startedMember('CoreHostedOwnerPull');
     await internals.recentSharedMemoryPulls.close();
     let clock = Date.now();
-    const runtime = startRecentSharedMemoryPulls(agent, { now: () => clock, tickMs: 3_600_000 });
+    const runtime = startRecentSharedMemoryPulls(agent.recentSharedMemoryPullPortsV1(), { now: () => clock, tickMs: 3_600_000 });
     try {
       // A graph whose id names a wallet of this node's own.
       const ownWallet = '0xabcdefabcdefabcdefabcdefabcdefabcdefabcd';
@@ -700,7 +732,7 @@ describe('recent shared-memory pull runtime (#3251)', () => {
     const { agent, internals } = await startedMember('Rfc3421Member');
     await internals.recentSharedMemoryPulls.close();
     let clock = Date.now();
-    const runtime = startRecentSharedMemoryPulls(agent, { now: () => clock, tickMs: 3_600_000 });
+    const runtime = startRecentSharedMemoryPulls(agent.recentSharedMemoryPullPortsV1(), { now: () => clock, tickMs: 3_600_000 });
     internals.recentSharedMemoryPulls = runtime;
     try {
       const wallet = '0xabcdefabcdefabcdefabcdefabcdefabcdefabcd';
@@ -753,7 +785,7 @@ describe('recent shared-memory pull runtime (#3251)', () => {
     const { agent, internals } = await startedMember('Rfc3421OwnerRoute');
     await internals.recentSharedMemoryPulls.close();
     let clock = Date.now();
-    const runtime = startRecentSharedMemoryPulls(agent, { now: () => clock, tickMs: 3_600_000 });
+    const runtime = startRecentSharedMemoryPulls(agent.recentSharedMemoryPullPortsV1(), { now: () => clock, tickMs: 3_600_000 });
     internals.recentSharedMemoryPulls = runtime;
     try {
       vi.spyOn(internals, 'rfc64LegacySwmGossipAllowedForContextGraph').mockReturnValue(true);
@@ -807,7 +839,7 @@ describe('recent shared-memory pull runtime (#3251)', () => {
     const { agent, internals, sharedPulls } = await startedMember('Rfc3251Received');
     await internals.recentSharedMemoryPulls.close();
     let clock = Date.now();
-    const runtime = startRecentSharedMemoryPulls(agent, { now: () => clock, tickMs: 3_600_000 });
+    const runtime = startRecentSharedMemoryPulls(agent.recentSharedMemoryPullPortsV1(), { now: () => clock, tickMs: 3_600_000 });
     try {
       internals.subscribedContextGraphs.set(GRAPH, { subscribed: true, synced: true, syncMode: 'always-on' });
       agent.eventBus.emit(DKGEvent.MEMORY_GRAPH_CHANGED, { contextGraphId: GRAPH, layers: ['vm'] });
@@ -835,17 +867,17 @@ describe('recent shared-memory pull runtime (#3251)', () => {
     const { agent, internals, sharedPulls } = await startedMember('Rfc3251Subscribe');
     await internals.recentSharedMemoryPulls.close();
     let clock = Date.now();
-    const runtime = startRecentSharedMemoryPulls(agent, { now: () => clock, tickMs: 3_600_000 });
+    const runtime = startRecentSharedMemoryPulls(agent.recentSharedMemoryPullPortsV1(), { now: () => clock, tickMs: 3_600_000 });
     internals.recentSharedMemoryPulls = runtime;
     try {
       // What a restart does for a persisted subscription.
-      agent.subscribeToContextGraph(GRAPH, { syncMode: 'always-on', persist: false });
+      agent.subscribeToContextGraph(GRAPH, { syncMode: 'always-on', activity: false });
       await runtime.tick();
       clock += INTERVAL;
       expect(await runtime.tick()).toBe(0);
 
-      // An application that subscribes again, as the issue's client does.
-      agent.subscribeToContextGraph(GRAPH, { syncMode: 'always-on' });
+      // Activity is independent of whether this caller persists the subscription.
+      agent.subscribeToContextGraph(GRAPH, { syncMode: 'always-on', persist: false });
       clock += INTERVAL;
       expect(await runtime.tick()).toBe(1);
       expect(sharedPulls.map(({ peerId }) => peerId)).toEqual([OWNER]);
@@ -858,7 +890,7 @@ describe('recent shared-memory pull runtime (#3251)', () => {
     const { agent, internals, sharedPulls } = await startedMember('Rfc3251Shutdown');
     await internals.recentSharedMemoryPulls.close();
     let clock = Date.now();
-    const runtime = startRecentSharedMemoryPulls(agent, { now: () => clock, tickMs: 3_600_000 });
+    const runtime = startRecentSharedMemoryPulls(agent.recentSharedMemoryPullPortsV1(), { now: () => clock, tickMs: 3_600_000 });
     internals.recentSharedMemoryPulls = runtime;
     internals.subscribedContextGraphs.set(GRAPH, { subscribed: true, synced: true, syncMode: 'always-on' });
     let release!: () => void;
@@ -930,7 +962,7 @@ describe('recent shared-memory pull runtime (#3251)', () => {
       peerId: 'local-peer',
       node: { libp2p: { getPeers: () => [{ toString: () => OTHER }] } },
       subscribedContextGraphs: subscriptions,
-      preferredSyncPeers: new Map<string, string>(),
+      resolveOwnerPeer: async () => undefined,
       networkAdmissionCoordinator: { isAcceptedPeer: () => true },
       eventBus: { on: () => {}, off: () => {} },
       log: { debug },
@@ -979,7 +1011,7 @@ describe('recent shared-memory pull runtime (#3251)', () => {
       subscribedContextGraphs: subscriptions,
       localAgents: new Map(),
       isCuratorOf: async () => false,
-      preferredSyncPeers: new Map<string, string>(),
+      resolveOwnerPeer: async () => undefined,
       networkAdmissionCoordinator: { isAcceptedPeer: () => true },
       eventBus: { on: () => {}, off: () => {} },
       log: { debug: () => {} },

@@ -420,7 +420,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     const subscription = this.installContextGraphSubscription(contextGraphId, options);
     this.contextGraphSubscriptionActivations.replaceLiveIntent(contextGraphId, subscription);
     // An explicit subscribe, not a start-up restore: the graph is in use here (#3251).
-    if (options?.persist !== false) this.recentSharedMemoryPulls?.noteActivity(contextGraphId);
+    if (options?.activity !== false) this.recentSharedMemoryPulls?.noteActivity(contextGraphId);
     return subscription;
   }
 

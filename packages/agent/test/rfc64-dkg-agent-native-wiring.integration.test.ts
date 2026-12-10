@@ -1894,6 +1894,8 @@ ordinaryNativeWiringDescribe('RFC-64 DKGAgent production native catalog wiring',
       contextGraphId: CONTEXT_GRAPH_ID,
       ownerAddress: AUTHOR,
     });
+    const activity = vi.fn();
+    Reflect.set(provider, 'recentSharedMemoryPulls', { noteActivity: activity, close: async () => {} });
     const providerPeerId = provider.peerId;
     const author = await startNativeAgentWithOptions({
       name: 'selected-public-author-lifecycle',
@@ -1975,6 +1977,13 @@ ordinaryNativeWiringDescribe('RFC-64 DKGAgent production native catalog wiring',
       catalogVersion: '1',
       inventoryRowCount: '1',
     });
+    expect(activity).toHaveBeenCalledExactlyOnceWith(CONTEXT_GRAPH_ID);
+    await provider.synchronizeRfc64PublicCatalogFromProviderV1({
+      remotePeerId: author.peerId,
+      scope: { networkId: NETWORK_ID, contextGraphId: CONTEXT_GRAPH_ID,
+        subGraphName: null, authorAddress: AUTHOR, catalogEra: '0' },
+    });
+    expect(activity).toHaveBeenCalledTimes(1); // An unchanged applied head is not fresh data.
   }, 60_000);
 
   it('projects an ordinary selected-private SWM promotion through its exact complete providers', async () => {

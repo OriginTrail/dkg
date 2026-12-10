@@ -5126,6 +5126,9 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
               evidence.catalogHeadDigest,
               observed,
             );
+            if (evidence.appliedHeadStatus === 'applied' && evidence.activatedTripleCount > 0) {
+              this.recentSharedMemoryPulls?.noteActivity(trustedCatalogScope.contextGraphId);
+            }
             return evidence;
           };
         const nativeReceiverClient: Rfc64BoundedPublicRootCatalogNativeReceiverClientV1 =
