@@ -611,18 +611,20 @@ export class Rfc64PublicCatalogServiceV1 {
           transportTimeoutMs: this.#transportTimeoutMs,
         })),
       );
-    const reconciler: Rfc64PublicCatalogReceiverReconcilerV1 = nativeReconciler === undefined
+    const nativeKnownSatisfied = nativeReconciler?.isHeadKnownSatisfied;
+    const canSatisfyHead = (announcement: Rfc64PublicCatalogHeadAnnouncementV1) =>
+      this.#resolveContextGraphAuthority(announcement.contextGraphId, 'receiving').reconciliationLane === 'catalog-apply';
+    const reconciler = normalizeRfc64PublicCatalogReceiverReconcilerV1(nativeReconciler === undefined
       ? stagingReconciler
       : {
-        isHeadSatisfied: (announcement) => (
-          this.#resolveContextGraphAuthority(
-            announcement.contextGraphId,
-            'receiving',
-          ).reconciliationLane
-            === 'catalog-apply'
-            ? nativeReconciler.isHeadSatisfied(announcement)
-            : Promise.resolve(false)
-        ),
+        isHeadSatisfied: announcement => canSatisfyHead(announcement)
+          ? nativeReconciler.isHeadSatisfied(announcement) : Promise.resolve(false),
+        isHeadDurablySatisfied: announcement => canSatisfyHead(announcement)
+          ? nativeReconciler.isHeadDurablySatisfied(announcement) : Promise.resolve(false),
+        ...(nativeKnownSatisfied === undefined ? {} : {
+          isHeadKnownSatisfied: (announcement: Rfc64PublicCatalogHeadAnnouncementV1) =>
+            canSatisfyHead(announcement) && nativeKnownSatisfied(announcement),
+        }),
         reconcileHead: (remotePeerId, announcement, signal) => {
           const lane = this.#resolveContextGraphAuthority(
             announcement.contextGraphId,
@@ -656,7 +658,7 @@ export class Rfc64PublicCatalogServiceV1 {
               signal,
             );
         },
-      };
+      });
     this.#receiver = new Rfc64PublicCatalogReceiverV1(reconciler, {
       ...options.receiver,
       onTerminalEvent: (event) => {
@@ -667,20 +669,8 @@ export class Rfc64PublicCatalogServiceV1 {
         options.receiver?.onTerminalEvent?.(event);
       },
     });
-    const durableReconciler = nativeReconciler ?? normalizeRfc64PublicCatalogReceiverReconcilerV1(reconciler);
-    this.#isAnnouncedHeadSatisfied = announcement =>
-      this.#resolveContextGraphAuthority(announcement.contextGraphId, 'receiving').reconciliationLane === 'catalog-apply'
-        ? durableReconciler.isHeadDurablySatisfied(announcement)
-        : Promise.resolve(false);
-    // Same lane rule as the wrapped `isHeadSatisfied` above: only the
-    // catalog-apply lane can ever report a head satisfied.
-    this.#isAnnouncedHeadKnownSatisfied = nativeReconciler?.isHeadKnownSatisfied === undefined
-      ? undefined
-      : (announcement) => this.#resolveContextGraphAuthority(
-        announcement.contextGraphId,
-        'receiving',
-      ).reconciliationLane === 'catalog-apply'
-        && nativeReconciler.isHeadKnownSatisfied?.(announcement) === true;
+    this.#isAnnouncedHeadSatisfied = reconciler.isHeadDurablySatisfied;
+    this.#isAnnouncedHeadKnownSatisfied = reconciler.isHeadKnownSatisfied;
     this.#onAccelerationFailed = options.onAccelerationFailed;
     const maxPullAttempts = rfc64ReceiverPositiveIntV1(
       options.announcedCurrentHeadRetry?.maxAttempts,
