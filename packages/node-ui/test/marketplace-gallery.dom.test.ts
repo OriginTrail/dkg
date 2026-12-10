@@ -17,8 +17,10 @@ describe('marketplace component gallery', () => {
       'The seller\'s receipt failed this node\'s check', 'Selling is off on this node', 'The NS Marketplace isn\'t available on this node']) {
       expect(c.textContent).toContain(text);
     }
-    // The node can't check which weights a seller runs, so the published-weights label has no check mark.
-    expect(c.querySelector('[data-copy="prov.pinned"] svg')).toBeNull();
+    // The node can't check which weights a seller runs, so the published-weights label has a weight, not a check mark.
+    const mark = c.querySelector('[data-copy="prov.pinned"] svg');
+    expect(mark?.getAttribute('class')).toContain('lucide-weight');
+    expect(mark?.getAttribute('class')).not.toMatch(/check/);
     expect(c.querySelectorAll('.mkt-bar').length).toBe(3);
     // Each refusal reads as the client reads the node's answer.
     expect(Array.from(c.querySelectorAll('[data-testid="mkt-error-card"]'), (e) => e.getAttribute('data-code')))

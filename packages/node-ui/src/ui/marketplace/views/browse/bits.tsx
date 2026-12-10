@@ -3,7 +3,7 @@
 // provenance, where one seller's price stands against the others', the next
 // epoch's price, the way back up the page, and "Add to plan".
 import React from 'react';
-import { ChevronRight, Cloud } from 'lucide-react';
+import { ChevronRight, Cloud, Weight } from 'lucide-react';
 import { Badge } from '../../../components/ds/Badge.js';
 import { copy } from '../../copy.generated.js';
 import type { Fx, Offer, Service } from '../../api/types.js';
@@ -49,7 +49,7 @@ export function ProvBadge({ offers }: { offers: Offer[] }): React.ReactElement {
   const pinned = offers.length > 0 && offers.every((o) => o.provenance === 'weights-pinned');
   return (
     <span className="mkt-sm mkt-prov" data-copy={pinned ? 'prov.pinned' : 'prov.claimed'} title={copy(pinned ? 'prov.pinned.tip' : 'prov.claimed.tip')}>
-      {pinned ? copy('prov.pinned') : <><Cloud size={12} aria-hidden /> {copy('prov.claimed')}</>}
+      {pinned ? <><Weight size={12} aria-hidden /> {copy('prov.pinned')}</> : <><Cloud size={12} aria-hidden /> {copy('prov.claimed')}</>}
     </span>
   );
 }
