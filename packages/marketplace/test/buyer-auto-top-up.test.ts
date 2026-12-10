@@ -44,8 +44,8 @@ let chain: MarketplaceChainAdapter;
 let store: BuyerStore;
 let alerts: BuyerAlert[];
 /** This node's calls, as the gateway's ledger would keep them. */
-let node: { held: Map<string, bigint>; calls: HeldReceipt[] };
-const calls: BuyerCalls = { heldValue: (budget) => node.held.get(budget) ?? 0n, callsOf: () => node.calls };
+let node: { calls: HeldReceipt[] };
+const calls: BuyerCalls = { callsOf: () => node.calls };
 
 function buyerWith(config: Partial<ResolvedMarketplaceConfig> = {}, attach = true): Buyer {
   const buyer = new Buyer({
@@ -81,7 +81,6 @@ function spend(budgetIndex: number, count: number, each: bigint, from: number, t
       callId: `${budgetIndex}-${node.calls.length}`, epoch, subscriptionId: id, budgetIndex, seller: '1', keyId: 'k',
       request: { issuedAt, maxValueWei: each.toString() }, signature: '0x', state: 'open',
     } as unknown as HeldReceipt);
-    node.held.set(`${id}:${budgetIndex}`, (node.held.get(`${id}:${budgetIndex}`) ?? 0n) + each);
   }
 }
 
@@ -113,7 +112,7 @@ beforeEach(async () => {
   chain = marketplaceChainOf(mock)!;
   store = new BuyerStore(dir);
   alerts = [];
-  node = { held: new Map(), calls: [] };
+  node = { calls: [] };
 });
 afterEach(async () => {
   vi.useRealTimers();
@@ -150,6 +149,32 @@ describe('automatic top-ups', () => {
     await buyerWith().tick();
     expect(send).toHaveBeenCalledTimes(1);
     expect(alerts).toEqual([]);
+  });
+
+  it('counts a call that landed once, whether or not the gateway has seen it land', async () => {
+    const buyer = buyerWith();
+    await store.writePlan(parsePlan(planWire()));
+    await buyer.tick();
+    const now = await at(18 * DAY);
+    const { startsAt } = await chain.getEpochTimes();
+    // What the sellers landed, as the chain shows it: the budget's value less what it has left.
+    let landed = 0n;
+    vi.spyOn(chain, 'budgetLeft').mockImplementation(async () => 100n * TRAC - landed);
+    const send = vi.spyOn(chain, 'topUpFromWallet');
+    // 50 TRAC spent and landed: it lasts the epoch, though a restarted gateway holds every call again until it looks.
+    spend(0, 50, TRAC, startsAt, now);
+    landed = 50n * TRAC;
+    await buyer.tick();
+    await buyerWith().tick();
+    expect(send).not.toHaveBeenCalled();
+    // 91 TRAC spent, 80 of it landed: due, and topped up as for 91 TRAC, not 171.
+    spend(0, 41, TRAC, startsAt, now);
+    landed = 80n * TRAC;
+    const recent = BigInt(node.calls.filter((c) => c.request.issuedAt >= now - DAY).length) * TRAC;
+    const decision = await expected([{ serviceId: A, value: 100n * TRAC, used: 80n * TRAC, held: 11n * TRAC, recent, largestCall: TRAC }]);
+    await buyer.tick();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(await valuesOf()).toEqual([[A, 100n * TRAC + decision.additions[0]!.value]]);
   });
 
   it('adds nothing to a budget that lasts, nor without the node’s calls attached, nor with the limit at 0', async () => {
