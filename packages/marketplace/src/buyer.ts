@@ -222,7 +222,7 @@ export class Buyer {
   readonly topUps = new Map<number, { at: number; refusal: { code: string; args: string[] } | null }>();
   /** The node's calls, which automatic top-ups read; none until attached (`useCalls`). */
   private calls: BuyerCalls | undefined;
-  /** The gateway's look which of those calls landed, run before each automatic top-up is decided. */
+  /** The gateway's look which of those calls landed, run in each automatic top-up's decision once what landed is read. */
   private look: (() => Promise<void>) | undefined;
   /** The services of an epoch whose limit was reported reached. */
   private capped = { epoch: 0, services: new Set<string>() };
@@ -253,8 +253,8 @@ export class Buyer {
 
   /**
    * Attach the node's calls (the gateway's ledger): automatic top-ups read them, and wait for them. `look`, the
-   * gateway's own look which of them landed, runs right before each top-up is decided: a call that landed since the
-   * gateway's job last looked is then counted once, at what the chain shows.
+   * gateway's own look which of them landed, runs in each top-up's decision once what landed is read: a call that
+   * landed by then is counted once, at what the chain shows, and one not seen land at the most it may cost.
    */
   useCalls(calls: BuyerCalls, look?: () => Promise<void>): void {
     this.calls = calls;
@@ -264,10 +264,10 @@ export class Buyer {
   /**
    * The running epoch's budgets as the automatic top-ups read them (`budgetUses`), with the decision's times, the next
    * top-up's key and what stops it: the refusal that closed that key, or one sent whose outcome is not known
-   * (`TopUpOutcomeUnknown`). None without the node's calls attached, or without a subscription. `looked`: the gateway
-   * looked which calls landed just before, so a call not seen land holds its whole most (`budgetUses`).
+   * (`TopUpOutcomeUnknown`). None without the node's calls attached, or without a subscription. `look`: the gateway's
+   * look, run once what landed is read, so a call not seen land holds its whole most (`budgetUses`).
    */
-  async topUpUses(times: EpochTimes, looked = false): Promise<{
+  async topUpUses(times: EpochTimes, look?: () => Promise<void>): Promise<{
     id: string; key: string; times: TopUpTimes; budgets: ServiceBudget[]; uses: BudgetUse[]; blocked: { code: string; args: string[] } | null;
   } | null> {
     const calls = this.calls;
@@ -278,7 +278,7 @@ export class Buyer {
     const budgets = await this.chain.getBudgets(id);
     const since = times.now - topUpLeadSeconds(times.endsAt - times.startsAt);
     const keys = await this.topUpKeysNow();
-    const uses = await budgetUses(this.chain, calls, { id, epoch: times.epoch }, budgets, autoTopUpsOf(keys, id), since, looked);
+    const uses = await budgetUses(this.chain, calls, { id, epoch: times.epoch }, budgets, autoTopUpsOf(keys, id), since, look);
     const key = autoTopUpKey(id, budgets);
     const kept = keys.get(key);
     const blocked = kept?.closed ?? (kept && !kept.done ? { code: 'TopUpOutcomeUnknown', args: [key] } : null);
@@ -452,18 +452,16 @@ export class Buyer {
   }
 
   /**
-   * The running epoch's automatic top-up (the module comment), in the buyer's queue: which calls landed looked at
-   * first, its key looked up, the budgets and calls read, the decision made, and the top-up sent, with nothing between
-   * them.
+   * The running epoch's automatic top-up (the module comment), in the buyer's queue: its key looked up, what landed
+   * read and then which calls landed looked at, the calls read, the decision made, and the top-up sent, with nothing
+   * between them.
    */
   private async autoTopUp(plan: StandingPlan, times: EpochTimes): Promise<void> {
     const limit = topUpLimitAt(plan, times.epoch);
     if (!this.calls || limit <= 0) return;
     try {
       const sent = await this.exclusive(async () => {
-        const look = this.look;
-        if (look) await look();
-        const read = await this.topUpUses(times, look !== undefined);
+        const read = await this.topUpUses(times, this.look);
         if (!read) return undefined;
         const keys = await this.topUpKeysNow();
         // Answered: it went, and the chain read is behind. Refused, or sent without an answer: nothing more until the

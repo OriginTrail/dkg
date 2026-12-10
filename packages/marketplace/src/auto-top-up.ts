@@ -13,9 +13,10 @@
  *   the lead time at its rate, or would not let its largest call through.
  *   What is left is its soft ceiling, as the gateway's, less what its calls
  *   cost: what the chain shows landed, and each call the gateway has not
- *   seen land, at the most it may cost. The gateway looks which landed right
- *   before the decision, so a call that landed counts once, as the chain
- *   shows it, not the most it could have cost.
+ *   seen land, at the most it may cost. The decision reads what landed, then
+ *   has the gateway look which calls landed: one that landed by the read
+ *   counts once, as the chain shows it, not the most it could have cost, and
+ *   one that lands between the two counts from the next decision on.
  *   The rate is the higher of the subscription's so far and the last lead
  *   time's, so a burst is seen at once. The lead time is a thirtieth of the
  *   epoch (a day of a 30-day epoch), and at least 15 minutes.
@@ -59,7 +60,7 @@ export interface BudgetUse {
   used: bigint;
   /**
    * What this node's calls on it may cost beyond `used`: those the gateway has not seen land, each at its most when
-   * the gateway looked just before (`budgetUses`).
+   * the gateway looked once `used` was read (`budgetUses`).
    */
   held: bigint;
   /**
@@ -219,10 +220,12 @@ export function topUpTimesOf(times: EpochTimes, startsAt: number, grantEnd?: num
  * The budgets of a subscription of `epoch` as the decision reads them: what landed, as the chain says; what this
  * node's calls may cost beyond it, cost since `since`, and the most one could, as its ledger says; and its automatic
  * top-ups. One the gateway has seen land counts as the chain shows it, which can be less than its most: a call without
- * an answer is charged what it used. `looked`: the gateway looked which calls landed just before, as it does before
- * a top-up is decided, so each it has not seen land holds its whole most, whatever else the chain counts. Without it
- * (the plan view), one may have landed since: those not seen land then count no more than all the calls less what
- * landed, so a call that landed counts once, and the gateway's own count holds it until it looks.
+ * an answer is charged what it used. `look`, the gateway's look which calls landed, as a top-up's decision has it: run
+ * once what landed is read, so each call it has not seen land then had not landed by the read, and holds its whole
+ * most, whatever else the chain counts; one that lands between the two counts in neither, until the next decision.
+ * Looked at before the read, one landing between them would count twice. Without it (the plan view), one may have
+ * landed since the gateway last looked: those not seen land then count no more than all the calls less what landed,
+ * so a call that landed counts once, and the gateway's own count holds it until it looks.
  */
 export async function budgetUses(
   chain: Pick<MarketplaceChainAdapter, 'budgetLeft'>,
@@ -231,21 +234,24 @@ export async function budgetUses(
   budgets: readonly ServiceBudget[],
   topUps: AutoTopUps,
   since: number,
-  looked = false,
+  look?: () => Promise<void>,
 ): Promise<BudgetUse[]> {
   const id = subscription.id.toLowerCase();
+  // What landed, read before the gateway looks (the doc comment).
+  const spent = await Promise.all(budgets.map(async (b, index) => b.value - await chain.budgetLeft(id, index)));
+  if (look) await look();
   const own = calls.callsOf(subscription.epoch).filter((c) => c.subscriptionId.toLowerCase() === id);
   const unseen = new Set(calls.unlandedOf(subscription.epoch).map((c) => c.callId));
   const costOf = (list: readonly HeldReceipt[]) => list.reduce((v, c) => v + exposureOf(c), 0n);
-  return Promise.all(budgets.map(async (b, index): Promise<BudgetUse> => {
+  return budgets.map((b, index): BudgetUse => {
     const mine = own.filter((c) => c.budgetIndex === index);
     const serviceId = b.serviceId.toLowerCase();
-    const used = b.value - await chain.budgetLeft(id, index);
+    const used = spent[index]!;
     const made = costOf(mine);
     const waiting = costOf(mine.filter((c) => unseen.has(c.callId)));
-    // Looked at just now, a call not seen land has not landed. Otherwise all of them less what landed, and never more
-    // than those the gateway has not seen land.
-    const held = looked ? waiting : made <= used ? 0n : made - used < waiting ? made - used : waiting;
+    // Looked at once what landed was read, a call not seen land had not landed by the read. Otherwise all of them less
+    // what landed, and never more than those the gateway has not seen land.
+    const held = look ? waiting : made <= used ? 0n : made - used < waiting ? made - used : waiting;
     // A call seen landed without a checked receipt cost what the chain does not say: the last lead time's count
     // together no more than what landed beyond the receipts of the calls seen landed.
     const blind = (c: HeldReceipt) => !unseen.has(c.callId) && !isKept(c);
@@ -263,7 +269,7 @@ export async function budgetUses(
       own: topUps.before.get(serviceId) ?? b.value,
       toppedUp: topUps.added.get(serviceId) ?? 0n,
     };
-  }));
+  });
 }
 
 /** What adding to a budget's value gives its calls `room` more: the soft ceiling keeps the rest. */

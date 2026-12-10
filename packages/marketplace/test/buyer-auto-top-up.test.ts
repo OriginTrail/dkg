@@ -237,6 +237,53 @@ describe('automatic top-ups', () => {
     expect(alerts).toEqual([]);
   });
 
+  /**
+   * Receipts of this node's calls on budget 0 that land right after the first of a decision's two steps, reading what
+   * landed and the gateway's look, whichever comes first: what the chain shows landed of budget 0, before and after.
+   */
+  function landsMidDecision(buyer: Buyer, before: bigint, after: bigint): void {
+    let landed = false;
+    vi.spyOn(chain, 'budgetLeft').mockImplementation(async () => { const left = 100n * TRAC - (landed ? after : before); landed = true; return left; });
+    buyer.useCalls(calls, async () => { if (landed) for (const c of node.calls) node.seen.add(c.callId); landed = true; });
+  }
+
+  it('sends nothing for receipts that settle, far below their most, while it decides', async () => {
+    const buyer = buyerWith();
+    await store.writePlan(parsePlan(planWire()));
+    await buyer.tick();
+    const { startsAt } = await chain.getEpochTimes();
+    // Two calls of this node's on day 17.5, up to 45.5 TRAC each, settle for 4.55 TRAC each between the two steps.
+    spend(0, 2, 455n * TRAC / 10n, startsAt + 17 * DAY + DAY / 2, startsAt + 18 * DAY);
+    landsMidDecision(buyer, 0n, 91n * TRAC / 10n);
+    await at(18 * DAY);
+    const send = vi.spyOn(chain, 'topUpFromWallet');
+    await buyer.tick();
+    // Read first, they are in neither what landed nor what is held: nothing is due. Counted twice, 76.1 TRAC would go.
+    expect(send).not.toHaveBeenCalled();
+    expect(alerts).toEqual([]);
+  });
+
+  it('counts a receipt that lands between its two steps once, at the next decision', async () => {
+    const buyer = buyerWith();
+    await store.writePlan(parsePlan(planWire()));
+    await buyer.tick();
+    const { startsAt } = await chain.getEpochTimes();
+    // 40 TRAC landed, and a call of this node's on day 17.5, up to 50 TRAC, whose receipt (50 TRAC) lands between the
+    // first decision's two steps.
+    spend(0, 1, 50n * TRAC, startsAt + 17 * DAY + DAY / 2, startsAt + 18 * DAY);
+    landsMidDecision(buyer, 40n * TRAC, 90n * TRAC);
+    await at(18 * DAY);
+    const send = vi.spyOn(chain, 'topUpFromWallet');
+    await buyer.tick();
+    // Not in what was read, and seen land: 55 TRAC of room this time, enough for the call and the lead time.
+    expect(send).not.toHaveBeenCalled();
+    // The next decision reads it: 5 TRAC of room, less than the call may cost, and a top-up goes.
+    await at(18 * DAY + 60);
+    await buyer.tick();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(alerts).toEqual([]);
+  });
+
   it('adds nothing to a budget that lasts, nor without the node’s calls attached, nor with the limit at 0', async () => {
     const buyer = buyerWith();
     await store.writePlan(parsePlan(planWire()));
