@@ -104,7 +104,7 @@ export function JoinRequestRow({
           <ContextGraphChip id={item.cgId} name={cg} onOpen={onOpen} title={`Open ${cg}`} className="v10-notif-cg-link" />
         </div>
         <div className="v10-notif-row-sub">
-          <span className="v10-notif-addr" title={item.agentAddress}>{truncateAddress(item.agentAddress)},</span>
+          <span className="v10-notif-addr" title={item.agentAddress}>{truncateAddress(item.agentAddress)}</span>
           <span className="v10-notif-time" title={formatDateTime(item.ts)}>
             {formatNotificationTimestamp(item.ts)}
           </span>

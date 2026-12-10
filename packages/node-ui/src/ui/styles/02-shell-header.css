@@ -260,6 +260,8 @@ button.v10-notif-row:hover { background: var(--bg-hover); }
 }
 .v10-notif-cg-link:hover { color: var(--text-secondary); }
 .v10-notif-addr { font-size: var(--fs-micro); font-family: var(--font-mono); color: var(--text-tertiary); }
+/* The comma before the time; the address's own text stays the address. */
+.v10-notif-addr::after { content: ','; }
 .v10-notif-time { font-size: var(--fs-micro); font-family: var(--font-mono); color: var(--text-tertiary); white-space: nowrap; flex-shrink: 0; }
 /* Unread accent rail — colour-not-alone is covered by the row's text + glyph;
    this is a supplementary scan cue. */
