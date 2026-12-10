@@ -1,4 +1,4 @@
-import { planPendingConfirmationRecovery, type PendingConfirmationScan, type PendingConfirmationCheckpoint, type ConfirmationRecoveryPlan } from './pending-confirmation-scan.js';
+import { planPendingConfirmationRecovery, type PendingConfirmationScan, type PendingConfirmationCheckpoint } from './pending-confirmation-scan.js';
 import { ChainEventScanReplayJournal } from './chain-event-scan-replay-journal.js';
 import {
   type ChainAdapter,
@@ -94,20 +94,11 @@ export type ChainEventPollerLaneSpec = ChainEventPollerLaneSchedule & (
   } }
 );
 
-/** The pending input is normalized once; runtime has one cursor strategy. */
-type RuntimeCursorStrategy = Exclude<ChainEventPollerLaneCursorStrategy, { kind: 'pending-confirmations' }>
-  | {
-    readonly kind: 'pending-confirmations';
-    readonly legacyAggregateCursor: false;
-    readonly plan: ConfirmationRecoveryPlan;
-    onCaughtUp(revision: number): void;
-  };
-
 interface ChainEventPollerLaneRuntime {
   spec: ChainEventPollerLaneSpec;
   state: ChainEventPollerLaneState;
   eventTypes: string[];
-  cursorStrategy: RuntimeCursorStrategy;
+  cursorStrategy: ChainEventPollerLaneCursorStrategy;
 }
 
 interface ChainEventPollerLaneScanResult {
@@ -115,6 +106,8 @@ interface ChainEventPollerLaneScanResult {
   blockNumber: number;
   advanced: boolean;
   caughtUp?: boolean;
+  /** Scan-owned completion, invoked only after validating its final boundary. */
+  onCaughtUp?: () => void;
   lease?: EventScanHorizonLease;
   stateBefore?: ChainEventPollerLaneState;
 }
@@ -227,7 +220,7 @@ export class ChainEventLaneRunner {
 
   private async reportCaughtUp(result: ChainEventPollerLaneScanResult, now: number, ctx: OperationContext, signal?: AbortSignal): Promise<void> {
     const strategy = result.lane.cursorStrategy;
-    if (!result.caughtUp || !strategy.onCaughtUp) return;
+    if (!result.caughtUp || !result.onCaughtUp) return;
     signal?.throwIfAborted();
     // A conservative index horizon is not the live head. Expiry protection
     // must survive until the scan covers the chain, including a no-work page.
@@ -242,10 +235,7 @@ export class ChainEventLaneRunner {
     }
     if (!reachedLiveHead) return;
     signal?.throwIfAborted();
-    if (strategy.kind === 'pending-confirmations') {
-      strategy.onCaughtUp(strategy.plan.checkpoint.revision);
-      result.lane.state.recoveryCheckpoint = { ...strategy.plan.checkpoint, completed: true };
-    } else strategy.onCaughtUp();
+    result.onCaughtUp();
   }
 
   private async readLiveHead(signal?: AbortSignal): Promise<number | undefined> {
@@ -303,22 +293,16 @@ export class ChainEventLaneRunner {
       if (!spec.enabled()) return [];
       const eventTypes = [...spec.eventTypes()];
       if (eventTypes.length === 0) return [];
-      const input = spec.cursorStrategy();
-      const state = this.stateFor(spec.name);
-      const cursorStrategy: RuntimeCursorStrategy = input.kind === 'pending-confirmations'
-        ? { kind: input.kind, legacyAggregateCursor: false, onCaughtUp: input.onCaughtUp,
-          plan: planPendingConfirmationRecovery(input, state.recoveryCheckpoint, state.lastBlock) }
-        : input;
       return [{
         spec,
-        state,
+        state: this.stateFor(spec.name),
         eventTypes,
-        cursorStrategy,
+        cursorStrategy: spec.cursorStrategy(),
       }];
     });
   }
 
-  private liveSeedLookbackBlocks(strategy: RuntimeCursorStrategy): number {
+  private liveSeedLookbackBlocks(strategy: ChainEventPollerLaneCursorStrategy): number {
     const lookback = strategy.kind === 'live-tail'
       ? strategy.liveSeedLookbackBlocks ?? DEFAULT_LIVE_SEED_LOOKBACK_BLOCKS
       : DEFAULT_LIVE_SEED_LOOKBACK_BLOCKS;
@@ -488,10 +472,19 @@ export class ChainEventLaneRunner {
       return { lane, blockNumber: state.lastBlock, advanced: false };
     }
 
-    if (lane.cursorStrategy.kind === 'pending-confirmations') {
-      state.lastBlock = lane.cursorStrategy.plan.lastBlock;
+    const strategy = lane.cursorStrategy;
+    let onCaughtUp: (() => void) | undefined;
+    if (strategy.kind === 'pending-confirmations') {
+      const plan = planPendingConfirmationRecovery(strategy, state.recoveryCheckpoint, state.lastBlock);
+      state.lastBlock = plan.lastBlock;
       state.headKnown = true;
-      state.recoveryCheckpoint = lane.cursorStrategy.plan.checkpoint;
+      state.recoveryCheckpoint = plan.checkpoint;
+      onCaughtUp = () => {
+        strategy.onCaughtUp(plan.checkpoint.revision);
+        state.recoveryCheckpoint = { ...plan.checkpoint, completed: true };
+      };
+    } else if (strategy.onCaughtUp) {
+      onCaughtUp = () => strategy.onCaughtUp?.();
     }
 
     let justSeeded = false;
@@ -522,7 +515,7 @@ export class ChainEventLaneRunner {
 
     if (fromBlock > upperBound) {
       this.applyLaneSchedule(lane, { kind: 'noWork', now });
-      return { lane, blockNumber: state.lastBlock, advanced: reset,
+      return { lane, blockNumber: state.lastBlock, advanced: reset, onCaughtUp,
         caughtUp: head !== undefined && state.lastBlock >= head, ...(lease ? { lease, stateBefore } : {}) };
     }
 
@@ -626,6 +619,7 @@ export class ChainEventLaneRunner {
       // does not reload the one past the chain.
       advanced: advanced || reset,
       caughtUp: advanced && caughtUp,
+      onCaughtUp,
       ...(advanced && lease !== undefined ? { lease, stateBefore } : {}),
     };
   }
