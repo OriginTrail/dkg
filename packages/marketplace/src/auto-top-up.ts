@@ -18,9 +18,11 @@
  *   epoch (a day of a 30-day epoch), and at least 15 minutes.
  * - **How much.** Enough for the rest of the epoch at that rate, and for one
  *   lead time more (less near the end), less what is left. At least a tenth
- *   of the budget's own amount, so it is never a trickle, and at least what
- *   lets its largest call through. Budgets due within two lead times join a
- *   top-up that goes anyway, so one transaction serves them all.
+ *   of the budget's own amount, so it is never a trickle, unless the rest of
+ *   the epoch could not use that much at its rate (unused budget is not
+ *   refunded); and at least what lets its largest call through. Budgets due
+ *   within two lead times join a top-up that goes anyway, so one transaction
+ *   serves them all.
  * - **Up to a limit.** A budget's automatic top-ups add at most `topUpLimit`
  *   times its own amount in an epoch: what it held before the first of them,
  *   so the limit does not grow with them. A top-up whose outcome is not known
@@ -43,7 +45,7 @@ export const MAX_TOP_UP_LIMIT = 10;
 export const TOP_UP_LEAD_SHARE = 1 / 30;
 /** The least lead time, and the least time before the sellers' stop that a top-up is sent with. */
 export const TOP_UP_MIN_SECONDS = 900;
-/** The least top-up of a budget, in basis points of its own amount. */
+/** The least top-up of a budget, in basis points of its own amount, unless the rest of the epoch could not use it. */
 export const TOP_UP_MIN_BPS = 1_000n;
 /** Budgets due within this many lead times join a top-up that goes anyway. */
 export const TOP_UP_JOIN_LEADS = 2;
@@ -163,12 +165,17 @@ function dueWithin(use: BudgetUse, rate: bigint, window: number, toStop: number)
   return room < rate * BigInt(Math.min(window, toStop)) || room < use.largestCall;
 }
 
-/** What to add to a due budget: the rest of the epoch and some headroom, within the least and the limit. */
+/**
+ * What to add to a due budget: the rest of the epoch and some headroom, within the least and the limit. The least is
+ * a tenth of its own amount, or what the rest of the epoch could use at its rate when that is less.
+ */
 function sizeOf(use: BudgetUse, rate: bigint, lead: number, toStop: number, limitBps: bigint): bigint {
   const room = roomOf(use);
   const target = rate * BigInt(toStop + Math.min(lead, toStop));
   let value = target > room ? grossOf(target - room) : 0n;
-  const least = ceilDiv(use.own * TOP_UP_MIN_BPS, 10_000n);
+  const tenth = ceilDiv(use.own * TOP_UP_MIN_BPS, 10_000n);
+  const rest = grossOf(rate * BigInt(toStop));
+  const least = tenth < rest ? tenth : rest;
   if (value < least) value = least;
   if (use.largestCall > room && value < grossOf(use.largestCall - room)) value = grossOf(use.largestCall - room);
   const left = limitLeft(use, limitBps);

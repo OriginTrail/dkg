@@ -18,7 +18,7 @@ A node with `marketplace.enabled` buys marketplace services for its agents from 
 ## Automatic top-ups
 
 - **When.** A service is topped up when what is left of its budget would last less than about a thirtieth of the epoch at its current rate, or would not fit its largest call. That is about a day on mainnet and about 48 minutes on testnet, and never less than 15 minutes. The rate is the higher of the epoch's so far and the last stretch's, so a sudden burst is seen at once.
-- **How much.** Enough for the rest of the epoch at that rate, plus that margin, and never less than a tenth of the service's own amount. Services that are close to running out join the same transaction.
+- **How much.** Enough for the rest of the epoch at that rate, plus that margin. It is never less than a tenth of the service's own amount, unless the rest of the epoch would not use that much at its rate. Services that are close to running out join the same transaction.
 - **Up to a limit.** The plan's `topUpLimit` is the most the top-ups add to each service in one epoch, as a multiple of its own amount (what the budget held before the first top-up).
   - The default is `1`: a service can get its amount once more.
   - `0` turns automatic top-ups off. The most is `10`.
