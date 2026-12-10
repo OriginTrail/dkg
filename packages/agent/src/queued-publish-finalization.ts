@@ -158,8 +158,8 @@ export async function finalizeQueuedKnowledgeAssetVmPublish(
     }
     await required(() => agent._stampQueuedKnowledgeAssetVmPublishedLifecycle(
       request, result.ual,
-      packedKaId ?? seal.reservedKaId ?? result.onChainResult?.kaId ?? result.kaId,
-      request.sealMerkleRoot, false, operationPlan.kind === 'update' ? operationPlan.vmCurrentAssertion : undefined,
+      { packedKaId: packedKaId ?? seal.reservedKaId ?? result.onChainResult?.kaId ?? result.kaId,
+        priorAssertion: operationPlan.kind === 'update' ? operationPlan.vmCurrentAssertion : undefined },
     ), `Failed to stamp queued VM lifecycle marker for <${lifecycleUri}>`, 'lifecycleStamp');
     if (result.onChainResult) {
       // Graph lookup and message construction intentionally precede the best-effort gossip catch.

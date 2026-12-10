@@ -210,7 +210,7 @@ describe('the steps a queued executor reports after the confirmation', () => {
     const laterAuthor = `0x${'33'.repeat(20)}`;
     expect(writtenQuads.some(quad => quad.subject.includes(laterAuthor))).toBe(false);
     expect(lifecycleWrites.some(input => input.agentAddress === laterAuthor)).toBe(false);
-    expect(lifecycle).toHaveBeenCalledWith(expect.objectContaining({ ...queued, agentAddress: effectiveAuthor }), UAL, PACKED_KA_ID, queued.sealMerkleRoot, false, queued.vmCurrentAssertion);
+    expect(lifecycle).toHaveBeenCalledWith(expect.objectContaining({ ...queued, agentAddress: effectiveAuthor }), UAL, { packedKaId: PACKED_KA_ID, priorAssertion: queued.vmCurrentAssertion });
     expect(queued).toEqual(originalRequest);
     expect(catalog).toHaveBeenCalledWith(expect.objectContaining({
       contextGraphId: queued.contextGraphId, subGraphName: 'documents', assertionCoordinate: queued.name,

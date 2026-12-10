@@ -1,3 +1,4 @@
+import type { PublishedNamedKaVmLifecycleInput } from './named-ka-vm-lifecycle.js';
 // SPDX-License-Identifier: Apache-2.0
 import { updateAttestationNotCustodialError, versionGapError, normalizeOptionalContextGraphId, INTERNAL_ROOTLESS_UPDATE_ORIGIN, INTERNAL_QUEUED_UPDATE_OPERATION, resolveCuratedV2CatalogCapability } from './vm-publish-workflow-helpers.js';
 export { resolveCuratedV2CatalogCapability, prepareQueuedKnowledgeAssetVmPublishOptions, queuedKnowledgeAssetAccessEnvelope } from './vm-publish-workflow-helpers.js';
@@ -4156,10 +4157,8 @@ export class PublishMethods extends DKGAgentBase {
     this: DKGAgent,
     request: KnowledgeAssetVmPublishRequest,
     publishedUal: string,
-    packedKaId?: bigint,
-    merkleRoot: string = request.sealMerkleRoot,
-    preserveVerifiedVmProof = false,
-    priorAssertion?: string,
+    options: Pick<PublishedNamedKaVmLifecycleInput, 'packedKaId' | 'priorAssertion' | 'preserveVerifiedVmProof'>
+      & Partial<Pick<PublishedNamedKaVmLifecycleInput, 'merkleRoot'>> = {},
   ): Promise<void> {
     const agentAddress = request.agentAddress ?? this.defaultAgentAddress ?? this.peerId;
     await this.publishedNamedKaVmLifecycleWriter({
@@ -4168,9 +4167,8 @@ export class PublishMethods extends DKGAgentBase {
       name: request.name,
       subGraphName: request.subGraphName,
       publishedUal,
-      merkleRoot,
-      packedKaId, priorAssertion,
-      ...(preserveVerifiedVmProof ? { preserveVerifiedVmProof: true } : {}),
+      ...options,
+      merkleRoot: options.merkleRoot ?? request.sealMerkleRoot,
     });
   }
 
@@ -4515,7 +4513,8 @@ export class PublishMethods extends DKGAgentBase {
         if (lifecycleAuthor) {
           await this._stampQueuedKnowledgeAssetVmPublishedLifecycle(
             { ...request, agentAddress: lifecycleAuthor.author }, recovered.localUal,
-            recovered.reservedKaId, recovered.materialization.merkleRoot, lifecycleAuthor.incomplete,
+            { packedKaId: recovered.reservedKaId, merkleRoot: recovered.materialization.merkleRoot,
+              preserveVerifiedVmProof: lifecycleAuthor.incomplete },
           );
         } else {
           this.log.info(ctx, `Recovered receipt for "${request.name}" without lifecycle stamping because `

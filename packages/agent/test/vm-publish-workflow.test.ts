@@ -101,6 +101,24 @@ describe('shared named KA VM publication', () => {
 
 // Both entry points must reject a seal for another deployment before broadcast.
 describe('sealed publication deployment binding', () => {
+  it.each(['chain', 'deployment'] as const)('finalized entry point refuses a foreign %s before publication', async mismatch => {
+    const store = new OxigraphStore();
+    const update = vi.fn(); const publishFromSharedMemory = vi.fn();
+    const host = Object.setPrototypeOf({
+      store, config: confirmedPublicationCatalogConfigV1(false),
+      resolveFinalizedAssertionPublishAuthor: async () => author,
+      publisher: { publishFromSharedMemory, hasSwmShareComplete: async () => true }, update,
+      chain: { getEvmChainId: async () => mismatch === 'chain' ? 100n : 31337n,
+        getKnowledgeAssetsLifecycleAddress: async () => mismatch === 'deployment' ? `0x${'22'.repeat(20)}` : author },
+    }, PublishMethods.prototype) as unknown as DKGAgent;
+    try {
+      await store.insert(buildAssertionSealQuads({ ...seal,
+        assertionUri: contextGraphAssertionUri(contextGraphId, author, name), metaGraph: contextGraphMetaUri(contextGraphId) }));
+      await expect(FinalizedVmPublishMethods.prototype.publishFromFinalizedAssertion.call(host, contextGraphId, name))
+        .rejects.toThrow(mismatch === 'chain' ? 'seal binds chainId=31337' : 'seal binds KAv10=');
+      expect(publishFromSharedMemory).not.toHaveBeenCalled(); expect(update).not.toHaveBeenCalled();
+    } finally { await store.close(); }
+  });
   it.each(['publishQueuedKnowledgeAssetVmPublish', 'publishFromFinalizedAssertion'] as const)('%s rejects a foreign chain or deployment', async source => {
     const chain = { getEvmChainId: vi.fn(async () => 100n), getKnowledgeAssetsLifecycleAddress: vi.fn(async () => author) } as unknown as DKGAgent['chain'];
     await expect(validateVmPublishDeployment(chain, seal, source)).rejects.toThrow('seal binds chainId=31337');
