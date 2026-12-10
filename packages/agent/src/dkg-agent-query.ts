@@ -396,7 +396,7 @@ import {
   ContextGraphReadAuthorityUnavailableError,
   contextGraphReadAuthorityDependencyOf,
   resolveContextGraphReadAuthorityDecision,
-  resolveContextGraphReadAuthorityResolution,
+  resolveContextGraphSubscriptionAdmission,
   resolveScopedContextGraphQueryReadAuthority,
   unavailableContextGraphReadAuthorityDecision,
   type ContextGraphReadAuthorityDecision,
@@ -831,14 +831,7 @@ export class QueryMethods extends DKGAgentBase {
               ? 'local-create' : 'remote';
             // Applicability and public metadata preparation derive from this
             // one bounded canonical read, including subscription provenance.
-            const resolution = await resolveContextGraphReadAuthorityResolution(input);
-            const authority = resolution.decision;
-            if (authority.outcome !== 'allowed') return authority;
-            return {
-              ...authority,
-              ...(resolution.registration === undefined ? {} : { registration: resolution.registration }),
-              ...(resolution.metadataAuthority === undefined ? {} : { metadataAuthority: resolution.metadataAuthority }),
-            };
+            return resolveContextGraphSubscriptionAdmission(input);
           };
           const initial = await resolve();
           if (

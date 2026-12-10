@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { resolveContextGraphReadAuthorityResolution, type ContextGraphReadAuthorityInput } from '../src/context-graph-read-authority.js';
+import { resolveContextGraphSubscriptionAdmission, resolveContextGraphReadAuthorityDecision, type ContextGraphReadAuthorityInput } from '../src/context-graph-read-authority.js';
 import { projectRegisteredPublicMetadataAuthority, readRegisteredPublicMetadataAuthority } from '../src/registered-public-metadata-authority.js';
 import { Rfc64MetaBootstrapMethods } from '../src/dkg-agent-rfc64-meta-bootstrap.js';
 import { LifecycleSyncMethods } from '../src/dkg-agent-lifecycle.js';
@@ -22,9 +22,9 @@ function readInput(authority: RegisteredContextGraphAuthority): ContextGraphRead
 describe('canonical catch-up metadata evidence', () => {
   it('projects evidence from the same registered-public read, with no diagnostic-string reconstruction', async () => {
     const input = readInput({ kind: 'public', onChainId: 7n });
-    const resolution = await resolveContextGraphReadAuthorityResolution(input);
+    const resolution = await resolveContextGraphSubscriptionAdmission(input);
     expect(input.getRegisteredAuthority).toHaveBeenCalledOnce();
-    expect(resolution.decision.outcome).toBe('allowed');
+    expect(resolution.outcome).toBe('allowed');
     expect(readRegisteredPublicMetadataAuthority(resolution.metadataAuthority))
       .toEqual({ contextGraphId: input.contextGraphId, onChainId: '7' });
     expect(readRegisteredPublicMetadataAuthority({ contextGraphId: input.contextGraphId, onChainId: '7' })).toBeUndefined();
@@ -32,22 +32,36 @@ describe('canonical catch-up metadata evidence', () => {
     expect(readRegisteredPublicMetadataAuthority({ ...resolution.metadataAuthority })).toBeUndefined();
   });
 
+  it('keeps ordinary read compatibility at the owner and forwards the exact admission evidence', async () => {
+    const input = readInput({ kind: 'public', onChainId: 7n });
+    const admission = await resolveContextGraphSubscriptionAdmission(input);
+    const bootstrap = vi.fn<DKGAgent['bootstrapRfc64CatalogContextGraphMetadataFromPeersV1']>(async () => 'not-found' as const);
+    const agent = { bootstrapRfc64CatalogContextGraphMetadataFromPeersV1: bootstrap } as unknown as DKGAgent;
+    await Rfc64MetaBootstrapMethods.prototype.prepareContextGraphCatchupMetadata.call(agent, input.contextGraphId, admission);
+    expect(bootstrap.mock.calls[0]?.[2]).toBe(admission.metadataAuthority);
+    expect(input.getRegisteredAuthority).toHaveBeenCalledOnce();
+    expect(await resolveContextGraphReadAuthorityDecision(input)).toEqual({
+      outcome: 'allowed', source: 'registered-chain', reason: 'chain-public', onChainId: 7n,
+      metadataBootstrap: 'eligible', grantScope: 'public',
+    });
+  });
+
   it.each([
     { kind: 'private', onChainId: 7n, participantAgents: ['member'] },
     { kind: 'unavailable', reason: 'chain-name-binding-unavailable' },
     { kind: 'unregistered' },
   ] satisfies RegisteredContextGraphAuthority[])('does not project public evidence from $kind', async authority => {
-    const resolution = await resolveContextGraphReadAuthorityResolution(readInput(authority));
+    const resolution = await resolveContextGraphSubscriptionAdmission(readInput(authority));
     expect(resolution.metadataAuthority).toBeUndefined();
   });
 
   it('keeps unsigned remote public metadata out of subscription admission while retaining local-create admission', async () => {
     const input = readInput({ kind: 'unregistered' });
-    expect((await resolveContextGraphReadAuthorityResolution({ ...input, subscriptionProvenance: 'remote' })).decision)
+    expect((await resolveContextGraphSubscriptionAdmission({ ...input, subscriptionProvenance: 'remote' })))
       .toMatchObject({ outcome: 'unavailable', reason: 'remote-local-authority-unaccepted' });
-    expect((await resolveContextGraphReadAuthorityResolution({ ...input, subscriptionProvenance: 'local-create' })).decision)
+    expect((await resolveContextGraphSubscriptionAdmission({ ...input, subscriptionProvenance: 'local-create' })))
       .toMatchObject({ outcome: 'allowed', reason: 'local-public' });
-    expect((await resolveContextGraphReadAuthorityResolution(input)).decision.outcome).toBe('allowed');
+    expect((await resolveContextGraphSubscriptionAdmission(input)).outcome).toBe('allowed');
   });
 
   it.each([
