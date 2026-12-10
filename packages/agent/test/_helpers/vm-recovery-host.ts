@@ -16,6 +16,7 @@ import type { CuratorPeerIdsResolution } from '../../src/dkg-agent-lifecycle.js'
 import { DKGAgent } from '../../src/index.js';
 import { exactAssetUalsForSelection, type ExactAssetSelection } from '../../src/sync/exact-assets.js';
 import type { ExactBatchStreamOutcome, ExactRecoveryTransportMode } from '../../src/sync/requester/exact-recovery-transport.js';
+import type { ExactExchangeInterruption } from '../../src/sync/requester/exact-durable-fetch.js';
 import type {
   VmRecoveryProviderPolicy,
   VmRecoveryUalDisposition,
@@ -34,14 +35,14 @@ interface ExactFetchResult {
     insertedTriples: number;
     failedPeers: number;
     failedPhases: number;
-    /** A phase stopped early: it timed out, or its transport broke midway. */
-    timedOutPhases?: number;
     deferredBackpressure: number;
   };
   disposition: VmRecoveryUalDisposition;
   responderCapability?: 'legacy-filter-unsupported';
   /** Set by a fixture that plays the exact-batch stream; the default fixture never does. */
   streamOutcome?: ExactBatchStreamOutcome;
+  /** How a paged exchange stopped early once the peer had begun to answer it. */
+  interruption?: ExactExchangeInterruption;
 }
 
 /**
@@ -165,10 +166,10 @@ export interface VmRecoveryExactFetch {
   readonly uals: readonly string[];
 }
 
-/** What a fixture peer answers: a disposition, or an exchange it cut short partway. */
+/** What a fixture peer answers: a disposition, or an exchange interrupted after it began to answer. */
 export type VmRecoveryFetchAnswer =
   | VmRecoveryUalDisposition
-  | { readonly disposition: 'incomplete'; readonly cutShort: true };
+  | { readonly disposition: 'incomplete'; readonly interruption: ExactExchangeInterruption };
 
 export interface VmRecoveryHostHarness<TTarget extends OrdinalRecoveryTarget> {
   readonly agent: DKGAgent;
@@ -303,10 +304,10 @@ export async function createVmRecoveryHostHarness<
           insertedTriples: disposition === 'found' ? requested.length * 9 : 0,
           failedPeers: disposition === 'incomplete' ? 1 : 0,
           failedPhases: 0,
-          timedOutPhases: typeof answer === 'string' ? 0 : 1,
           deferredBackpressure: 0,
         },
         disposition,
+        ...(typeof answer === 'string' ? {} : { interruption: answer.interruption }),
       };
     } finally {
       activeFetches -= 1;

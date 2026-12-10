@@ -1,13 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PROTOCOL_STORAGE_ACK } from '@origintrail-official/dkg-core';
+import { LifecycleSyncMethods } from '../src/dkg-agent-lifecycle.js';
+import type { ExactKnowledgeAssetSyncResult } from '../src/durable-recovery-types.js';
+import { getSyncCheckpointKey } from '../src/sync/checkpoint/state.js';
+import { toSyncFailedAfterAnswerError, toSyncTransportFailureError } from '../src/sync/error-tags.js';
+import { exactAssetUalsForSelection } from '../src/sync/exact-assets.js';
+import type { SyncPageResult } from '../src/sync/requester/page-fetch.js';
 import { createVmRecoveryHostHarness, type VmRecoveryFetchAnswer } from './_helpers/vm-recovery-host.js';
 
 // A private graph's data stays with its curator: Cores never receive it.
 const curator = '12D3KooWAACuratorNode';
 const cores = ['12D3KooWCCCore1', '12D3KooWCCCore2', '12D3KooWCCCore3'] as const;
 const cg = '0x0000000000000000000000000000000000000001/private-curator-turn';
-// The curator started sending, then the transfer stopped partway.
-const cutShort: VmRecoveryFetchAnswer = { disposition: 'incomplete', cutShort: true };
+// The curator started sending, then the transfer stopped at the phase deadline.
+const cutShort: VmRecoveryFetchAnswer = { disposition: 'incomplete', interruption: 'phase-timed-out' };
 const agents: Array<{ stop(): Promise<void> }> = [];
 
 beforeEach(() => vi.stubEnv('DKG_EXACT_BATCH_STREAM_ENABLED', '0'));
@@ -138,5 +144,111 @@ describe('private VM recovery after an interrupted curator transfer', () => {
     await h.run();
     expect(askedPeers(h)).toEqual([curator, cores[0]]);
     expect(h.agent.isPrivateContextGraph).toHaveBeenCalledWith(cg);
+  });
+});
+
+/** One phase as the page loop returns it to the requester. */
+type PageAnswer = (phase: string, page: { peerId: string; graphUri: string }) => SyncPageResult;
+
+/**
+ * Sends the curator's first exchange through the real exact requester, whose
+ * page loop answers each phase with `answer`. Later exchanges go to the fixture.
+ */
+function realCuratorExchange(h: Harness, answer: PageAnswer) {
+  const fixtureFetch = h.internals.syncExactKnowledgeAssetsFromPeerDetailed;
+  const exchanges: ExactKnowledgeAssetSyncResult[] = [];
+  h.internals.syncExactKnowledgeAssetsFromPeerDetailed = async (peerId, contextGraphId, selection, options) => {
+    if (peerId !== curator || exchanges.length > 0) return fixtureFetch(peerId, contextGraphId, selection, options);
+    h.fetched.push({ peerId, uals: 'kind' in selection ? exactAssetUalsForSelection(selection) : [...selection] });
+    const exchange = await LifecycleSyncMethods.prototype.syncExactKnowledgeAssetsFromPeerDetailed.call(
+      h.agent, peerId, contextGraphId, selection, options);
+    exchanges.push(exchange);
+    return exchange;
+  };
+  const pages = vi.spyOn(h.agent, 'fetchSyncPages').mockImplementation(
+    async (_ctx, peerId, _contextGraphId, _sharedMemory, phase, graphUri) => answer(phase, { peerId, graphUri }));
+  return { exchanges, phases: () => pages.mock.calls.map((call) => call[4]) };
+}
+
+/** META as the page loop returns it when the phase deadline passes after `rows` accepted rows. */
+const metaAtDeadline = (h: Harness, rows: number): PageAnswer => (phase, { peerId, graphUri }) => {
+  if (phase !== 'meta') throw new Error(`no ${phase} phase after a META cut short`);
+  return {
+    quads: h.targets.slice(0, rows).map((target) => ({
+      subject: target.ual, predicate: 'http://dkg.io/ontology/kaUal', object: `"${target.ual}"`, graph: graphUri })),
+    bytesReceived: rows * 128, resumedFromOffset: 0, rawResumedFromOffset: 0, responderSessionStartedFresh: true,
+    nextOffset: rows, rawNextOffset: rows, checkpointKey: getSyncCheckpointKey(peerId, cg, false, 'meta'),
+    completed: false, timedOut: true,
+  };
+};
+
+describe('private VM recovery after the requester saw a curator exchange interrupted', () => {
+  it('keeps the turn when a real META phase is cut short at its deadline, and the next pass picks the curator', async () => {
+    const h = await harness();
+    const curatorExchange = realCuratorExchange(h, metaAtDeadline(h, 1));
+    const first = await h.run();
+    // The partial META is rejected before any phase accounting, so no phase counts as timed out:
+    // the requester says how the exchange ended instead.
+    expect(curatorExchange.phases()).toEqual(['meta']);
+    expect(curatorExchange.exchanges).toHaveLength(1);
+    expect(curatorExchange.exchanges[0]).toMatchObject({
+      admission: 'work-started', disposition: 'incomplete', interruption: 'phase-timed-out',
+      result: { failedPhases: 1, timedOutPhases: 0 },
+    });
+    expect(askedPeers(h)).toEqual([curator]);
+    const record = rotationRecord(h)!;
+    expect(record.attemptedPeerIds.has(curator)).toBe(false);
+    expect(record.streamSetbackPeerIds?.has(curator)).toBe(true);
+    expect(record.lastAttemptedPeerId).toBeUndefined();
+    expect(first.continuationOrdinal).toBe(0);
+    expect(first.hasImmediateRecoveryWork).toBe(true);
+
+    const second = await nextPassFrom(h, first.continuationOrdinal!);
+    expect(askedPeers(h)).toEqual([curator, curator]);
+    expect(second.outcomes.get(0)?.status).toBe('reconciled');
+    expect(h.recovered.has(0)).toBe(true);
+  });
+
+  it('keeps the turn when the DATA transport fails after the curator answered META', async () => {
+    const h = await harness();
+    const curatorExchange = realCuratorExchange(h, (phase, { peerId, graphUri }) => {
+      if (phase === 'data') throw toSyncTransportFailureError(new Error(`stream reset while reading ${graphUri}`));
+      return { quads: [], bytesReceived: 64, resumedFromOffset: 0, rawResumedFromOffset: 0,
+        responderSessionStartedFresh: true, nextOffset: 0, rawNextOffset: 0,
+        checkpointKey: getSyncCheckpointKey(peerId, cg, false, 'meta'), completed: true, timedOut: false };
+    });
+    await h.run();
+    expect(curatorExchange.phases()).toEqual(['meta', 'data']);
+    expect(curatorExchange.exchanges[0]).toMatchObject({ disposition: 'incomplete', interruption: 'transport-failed' });
+    await h.run();
+    expect(askedPeers(h)).toEqual([curator, curator]);
+    expect(h.recovered.has(0)).toBe(true);
+  });
+
+  it('keeps the turn when the META transport fails after the curator sent a page', async () => {
+    const h = await harness();
+    // As the page loop throws it when a reset follows a delivered page.
+    const curatorExchange = realCuratorExchange(h, () => {
+      throw toSyncFailedAfterAnswerError(toSyncTransportFailureError(new Error('The stream has been reset')));
+    });
+    await h.run();
+    expect(curatorExchange.exchanges[0]).toMatchObject({ disposition: 'incomplete', interruption: 'transport-failed' });
+    await h.run();
+    expect(askedPeers(h)).toEqual([curator, curator]);
+    expect(h.recovered.has(0)).toBe(true);
+  });
+
+  it.each<[string, (h: Harness) => PageAnswer]>([
+    ['reaches its deadline before any row arrives', (h) => metaAtDeadline(h, 0)],
+    ['resets before its first page',
+      () => () => { throw toSyncTransportFailureError(new Error('The stream has been reset')); }],
+  ])('moves on when the curator\'s META %s', async (_case, answer) => {
+    const h = await harness();
+    const curatorExchange = realCuratorExchange(h, answer(h));
+    await h.run();
+    expect(curatorExchange.exchanges[0]).toMatchObject({ disposition: 'incomplete' });
+    expect(curatorExchange.exchanges[0]).not.toHaveProperty('interruption');
+    await h.run();
+    expect(askedPeers(h)).toEqual([curator, cores[0]]);
   });
 });

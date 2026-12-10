@@ -7,7 +7,7 @@
 // first page.
 import { describe, expect, it } from 'vitest';
 import { MemorySyncCheckpointStore, type SyncCheckpointStore } from '../src/sync/checkpoint/state.js';
-import { didSyncPeerRespond, isSyncTransportFailure } from '../src/sync/error-tags.js';
+import { didSyncFailAfterAnswer, didSyncPeerRespond, isSyncTransportFailure } from '../src/sync/error-tags.js';
 import { fetchSyncPages } from '../src/sync/requester/page-fetch.js';
 import { runSharedMemorySync } from '../src/sync/requester/shared-memory-sync.js';
 import type { SyncWorkAdmission } from '../src/sync/work-admission.js';
@@ -127,6 +127,15 @@ describe('a shared-memory phase that fails before or after its first page', () =
     expect(peer.requestedOffsets).toEqual([0, 2]);
     expect(isSyncTransportFailure(error)).toBe(true);
     expect(didSyncPeerRespond(error)).toBe(false);
+    // Exact recovery still learns that the responder had answered a page.
+    expect(didSyncFailAfterAnswer(error)).toBe(true);
+  });
+
+  it('notes no answer for a durable phase that reset before its first page', async () => {
+    const error = await rejection(fetchPhase(peerServing(0), { includeSharedMemory: false }));
+
+    expect(isSyncTransportFailure(error)).toBe(true);
+    expect(didSyncFailAfterAnswer(error)).toBe(false);
   });
 });
 

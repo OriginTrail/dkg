@@ -25,6 +25,7 @@ import { Buffer } from 'node:buffer';
 import { VmRecoveryCoreTransportPreferencePolicy } from './vm-recovery-core-transport-preference.js';
 import { VmRecoveryPassAuthority, type VmRecoveryRegisteredPublicEvidence } from './vm-recovery-pass-authority.js';
 import type { ExactBatchStreamOutcome, ExactRecoveryTransportMode } from './sync/requester/exact-recovery-transport.js';
+import type { ExactExchangeInterruption } from './sync/requester/exact-durable-fetch.js';
 import { performance } from 'node:perf_hooks';
 import {
   DKGNode, ProtocolRouter, GossipSubManager, TypedEventBus, DKGEvent,
@@ -674,6 +675,16 @@ interface VmRecoveryBatchAttempt {
   readonly candidatePeerIds: readonly string[];
 }
 
+/**
+ * What a finished exact exchange leaves of the pending targets' turn at its peer.
+ * `settle`: the exchange was their attempt there. `retain-for-stream-retry`: a busy
+ * or broken stream gave no verdict on the peer's data, so this pass may ask it
+ * again once its hold-off has passed. `retain-for-next-pass`: a private graph's
+ * curator was interrupted mid-transfer; this pass has spent its attempt there,
+ * and the next pass asks the curator first.
+ */
+type VmRecoveryTurnDecision = 'settle' | 'retain-for-stream-retry' | 'retain-for-next-pass';
+
 type VmRecoveryBatchExecutionResult =
   | { readonly kind: 'not-started-stale' }
   | { readonly kind: 'stale-after-attempt' }
@@ -687,16 +698,7 @@ type VmRecoveryBatchExecutionResult =
     readonly perUalDispositions: readonly (
       readonly [string, VmRecoveryUalDisposition]
     )[];
-    /**
-     * The attempt ended without a verdict on the peer's data (it answered busy,
-     * or its stream broke) and the pending targets kept their turn at it.
-     */
-    readonly providerTurnKept: boolean;
-    /**
-     * A private graph's curator cut the transfer short. The pending targets
-     * kept their turn at it, but the pass has spent its attempt there.
-     */
-    readonly curatorTurnKept: boolean;
+    readonly turn: VmRecoveryTurnDecision;
   };
 
 
@@ -6169,31 +6171,32 @@ export class SwmHostModeMethods extends DKGAgentBase {
    * cycle cannot complete, and so cannot back off, without asking it. Removing
    * a mark is safe against any roster, which is why membership is not checked.
    * The setback is noted on the target, for candidate selection to order by.
-   * `restartRotation` sends the rotation back to the roster's head, where the
-   * curators are, so the next pass asks the curator before any other peer.
+   * A turn kept for the next pass also sends the rotation back to the roster's
+   * head, where the curators are, so that pass asks the curator before any other peer.
    */
   releaseVmReconcileRotationAttempt(
     this: DKGAgent,
     target: OrdinalRecoveryTarget,
     peerId: string,
     capturedRecord: VmReconcileRotationRecord,
-    restartRotation = false,
+    turn: Exclude<VmRecoveryTurnDecision, 'settle'>,
   ): void {
     if (this.vmReconcileRotationClosed) return;
     const slotKey = this.vmReconcileRotationSlotKey(target);
     if (this.vmReconcileRotationState.get(slotKey) !== capturedRecord) return;
     capturedRecord.attemptedPeerIds.delete(peerId);
     (capturedRecord.streamSetbackPeerIds ??= new Set()).add(peerId);
-    if (restartRotation) capturedRecord.lastAttemptedPeerId = undefined;
+    if (turn === 'retain-for-next-pass') capturedRecord.lastAttemptedPeerId = undefined;
     this.touchVmReconcileRotationRecord(slotKey, capturedRecord);
   }
 
   /**
-   * Whether the targets keep their turn at `peerId` after an exact exchange with
-   * it was cut short. Only for the curator of a private graph: Cores never receive
-   * a curated graph's data, so moving on would ask peers that cannot hold it, then
-   * back off, while the curator's transfer could resume at once. Once in a row: a
-   * second cut-short exchange with the curator spends the turn as before.
+   * Whether the targets keep their turn at `peerId` after the requester saw an
+   * exact exchange with it interrupted. Only for the curator of a private graph:
+   * Cores never receive a curated graph's data, so moving on would ask peers that
+   * cannot hold it, then back off, while the curator's transfer could resume at
+   * once. Once in a row: a second interrupted exchange with the curator spends the
+   * turn as before.
    */
   async vmReconcilePrivateCuratorKeepsTurn(
     this: DKGAgent,
@@ -6537,9 +6540,9 @@ export class SwmHostModeMethods extends DKGAgentBase {
     };
     let disposition: VmRecoveryUalDisposition = 'incomplete';
     let streamOutcome: ExactBatchStreamOutcome | undefined;
-    // The exact exchange itself stopped early (a phase timed out, or its transport broke
-    // after the peer had started answering). Never set by a legacy fallback.
-    let exactExchangeCutShort = false;
+    // How the exact exchange stopped early once the peer had begun to answer, as the
+    // requester saw it end. A legacy fallback is another exchange and never sets it.
+    let interruption: ExactExchangeInterruption | undefined;
     let localAdmissionDeferred = false;
     const legacyAttemptStartedAt = Date.now();
     const remainingLegacyAttemptMs = (): number | undefined => legacyAttemptTimeoutMs === undefined
@@ -6605,7 +6608,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         const { result } = detailed;
         disposition = detailed.disposition;
         streamOutcome = detailed.streamOutcome;
-        exactExchangeCutShort = result.timedOutPhases > 0 && detailed.responderCapability === undefined;
+        interruption = detailed.interruption;
         // A fresh capability response is physical peer evidence even when
         // its later ordinary fallback cannot acquire local capacity.
         if (detailed.admission === 'work-started' || detailed.responderCapability !== undefined) onWorkStarted();
@@ -6631,12 +6634,11 @@ export class SwmHostModeMethods extends DKGAgentBase {
     if (!isRecoveryCurrent()) return { kind: workStarted ? 'stale-after-attempt' : 'not-started-stale' };
     if (localAdmissionDeferred) return { kind: 'local-admission-deferred' };
 
-    // A stream that answered busy or broke says nothing about the peer's data.
-    // The policy decides whether the targets still pending keep their turn at it.
-    let providerTurnKept = false;
-    // A private graph's curator whose transfer was cut short keeps the targets'
-    // turn, so a later pass asks it first. This pass does not ask it again.
-    let curatorTurnKept = false;
+    // A stream that answered busy or broke says nothing about the peer's data: its
+    // setback policy decides whether the targets still pending keep their turn at it.
+    // A private graph's curator interrupted mid-transfer keeps the targets' turn for
+    // the next pass, which asks it first. This pass does not ask it again.
+    let turn: VmRecoveryTurnDecision = 'settle';
     if (workStarted && streamOutcome !== undefined) {
       if (streamOutcome === 'complete') {
         this.vmReconcileStreamSetbackPolicy.recordServed(localCgId, peerId, this.vmReconcileRotationNow());
@@ -6644,7 +6646,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         const setback = this.vmReconcileStreamSetbackPolicy.recordSetback(
           localCgId, peerId, streamOutcome, this.vmReconcileRotationNow(),
         );
-        providerTurnKept = setback.keepsTurn;
+        if (setback.keepsTurn) turn = 'retain-for-stream-retry';
         observeVmRecoveryTiming(() => this.log.info(
           ctx,
           `VM exact recovery stream setback for "${localCgId}" from ${peerId.slice(-8)}: `
@@ -6652,14 +6654,13 @@ export class SwmHostModeMethods extends DKGAgentBase {
             + `holdOffMs=${setback.holdOffMs}`,
         ));
       }
-    } else if (workStarted && exactExchangeCutShort && disposition === 'incomplete'
+    } else if (workStarted && interruption !== undefined && disposition === 'incomplete'
       && await this.vmReconcilePrivateCuratorKeepsTurn(localCgId, peerId, attempts)) {
       // Currency is checked again after the re-verification below, before any record changes.
-      curatorTurnKept = true;
+      turn = 'retain-for-next-pass';
       this.log.info(ctx, `VM exact recovery for private "${localCgId}" asks the curator ${peerId.slice(-8)} `
-        + `again after an interrupted transfer: assets=${attempts.length}`);
+        + `again after an interrupted transfer: reason=${interruption} assets=${attempts.length}`);
     }
-    const targetTurnKept = providerTurnKept || curatorTurnKept;
 
     const perUalDispositions = new Map<string, VmRecoveryUalDisposition>();
     // The batch's targets are re-verified side by side, with the scan's own
@@ -6705,9 +6706,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
           !== batchRecord
         ) continue;
         const candidateMembershipAfter = this.vmReconcileObservedCandidatePeerIds(localCgId);
-        if (targetTurnKept) {
-          this.releaseVmReconcileRotationAttempt(batchTarget, peerId, batchRecord, curatorTurnKept);
-        }
+        if (turn !== 'settle') this.releaseVmReconcileRotationAttempt(batchTarget, peerId, batchRecord, turn);
         if (!this.vmReconcilePeerMembershipMatches(
           batchRecord.candidatePeerIds,
           candidateMembershipAfter,
@@ -6717,7 +6716,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
             candidateMembershipAfter,
             this.vmReconcileRotationNow(),
           );
-        } else if (!targetTurnKept
+        } else if (turn === 'settle'
           && this.vmReconcileRecoveryTargetMatches(batchTarget, outcome.recovery)) {
           this.settleVmReconcileRotationAttempt(
             batchTarget,
@@ -6739,8 +6738,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       attemptedOrdinals,
       providerDisposition: disposition,
       perUalDispositions: [...perUalDispositions],
-      providerTurnKept,
-      curatorTurnKept,
+      turn,
     };
   }
 
@@ -7507,7 +7505,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       for (const [ordinal, outcome] of execution.outcomes) outcomes.set(ordinal, outcome);
       for (const ordinal of execution.handledOrdinals) handledBatchOrdinals.add(ordinal);
       for (const ordinal of execution.attemptedOrdinals) attemptedOrdinals.add(ordinal);
-      if (execution.providerTurnKept) {
+      if (execution.turn === 'retain-for-stream-retry') {
         // Busy or a broken stream: the peer is not spent for this slice. It is
         // asked again, with a fresh probe, once its hold-off has passed.
         providerPolicy.releaseAttempt(providerAttempt);
@@ -7532,7 +7530,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
           + `holderCreditPresent=${preferenceSettlement.holderCreditPresent}`);
         break;
       }
-      if (execution.curatorTurnKept) {
+      if (execution.turn === 'retain-for-next-pass') {
         // The curator's attempt is spent above, so this pass cannot wait on it
         // again. Other peers do not hold the graph's data: yield, and let the
         // scan resume at the interrupted assets so the next pass asks the curator first.

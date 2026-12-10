@@ -954,7 +954,7 @@ export interface VmReconcileRotationRecord {
   /**
    * Peers whose last attempt for this target ended without a verdict on their
    * data and left the target its turn at them (a busy answer, a broken
-   * stream, a private graph's curator whose transfer was cut short). Never
+   * stream, a private graph's curator interrupted mid-transfer). Never
    * read as attempted, present or absent; it orders candidates and stops the
    * curator from keeping its turn twice in a row.
    */

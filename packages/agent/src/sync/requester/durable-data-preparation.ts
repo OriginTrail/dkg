@@ -30,7 +30,8 @@ export async function prepareDurableDataInput(context: PreparationContext, input
   readonly requireCompleteSnapshot: boolean;
   readonly fetchData: (request: DurableSyncPhaseRequest) => Promise<SyncPageResult>;
   readonly settlement: DurableGraphSettlementGuard;
-  readonly events: { peerResponded(): void; rejectResume(offset: number): void };
+  /** `peerResponded` receives the DATA phase as it returned, before any projection or rejection. */
+  readonly events: { peerResponded(data: SyncPageResult): void; rejectResume(offset: number): void };
 }): Promise<PreparedDurableVerificationInput> {
   const { ctx, signal, deleteCheckpoint, logInfo, logWarn } = context;
   const { contextGraphId: pid, dataGraph, metaResult, preparedMeta, dataPlan, sinceBatchId,
@@ -66,7 +67,7 @@ export async function prepareDurableDataInput(context: PreparationContext, input
         : undefined,
     });
     settlement.assertCurrent();
-    events.peerResponded();
+    events.peerResponded(rawDataResult);
     const preparedPayload = prepareDurableVerificationPayload({
       rawDataResult,
       rawMetaResult: metaResult,
