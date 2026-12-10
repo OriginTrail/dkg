@@ -18,6 +18,7 @@ export default defineConfig({
     allowOnly: false,
     coverage: coverageForPackage("agent"),
     include: [
+      "test/catchup-selected-lane.test.ts",
       "test/catchup-admission-authority.test.ts",
       "test/encryption-key-enrollment.test.ts",
       "test/private-recipient-admission.test.ts",

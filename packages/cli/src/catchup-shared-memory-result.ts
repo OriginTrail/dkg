@@ -1,7 +1,7 @@
 import { classifyDurableProgress, classifySharedMemoryFreshness,
-  type DurableProgressClassification, type SharedMemorySyncResult, type SelectedSharedMemorySyncResult,
+  type DurableProgressClassification, type SharedMemorySyncResult, type SelectedSharedMemorySyncResult, type SharedMemoryCatchupExecution,
 } from '@origintrail-official/dkg-agent';
-import type { CatchupLegacySharedMemoryFallback, CatchupPlaneNotAttempted } from './catchup-runner.js';
+
 
 /**
  * One peer's shared-memory plane, as returned across the Worker RPC.
@@ -12,18 +12,21 @@ import type { CatchupLegacySharedMemoryFallback, CatchupPlaneNotAttempted } from
  * retain resolved voluntary yields. A typed legacy fallback preserves the
  * host's lane switch even when the worker requested selected scheduling.
  */
-export type CatchupSharedMemoryRpcResult =
-  | SharedMemorySyncResult
-  | SelectedSharedMemorySyncResult
-  | CatchupLegacySharedMemoryFallback
-  | CatchupPlaneNotAttempted;
+export type CatchupSharedMemoryRpcResult = SharedMemorySyncResult | SharedMemoryCatchupExecution;
 
-function selectedSharedMemoryResult(
-  result: CatchupSharedMemoryRpcResult | null | undefined,
-): SelectedSharedMemorySyncResult | undefined {
-  return result && 'kind' in result && result.kind === 'selected-shared-memory'
-    ? result
-    : undefined;
+function executionPayload(result: CatchupSharedMemoryRpcResult): {
+  payload: SharedMemorySyncResult; selected?: SelectedSharedMemorySyncResult; ordinary: boolean;
+} {
+  if (!('kind' in result)) return { payload: result, ordinary: false };
+  switch (result.kind) {
+    case 'selected-shared-memory': return { payload: result.shared, selected: result, ordinary: false };
+    case 'ordinary-shared-memory': return { payload: result.shared, ordinary: true };
+    case 'catchup-plane-not-attempted': throw new Error('Refused shared-memory execution has no payload');
+    default: {
+      const unexpected: never = result;
+      throw new Error(`Unexpected shared-memory execution: ${String(unexpected)}`);
+    }
+  }
 }
 
 /**
@@ -55,11 +58,8 @@ export function normalizeCatchupSharedMemoryResult(
   result: CatchupSharedMemoryRpcResult,
   policy: CatchupSharedMemoryPolicy,
 ): CatchupSharedMemoryPlane {
-  const selected = selectedSharedMemoryResult(result);
-  const legacyFallback = 'kind' in result && result.kind === 'legacy-shared-memory-fallback'
-    ? result
-    : undefined;
-  const payload = selected?.shared ?? legacyFallback?.shared ?? result as SharedMemorySyncResult;
+  const { payload, selected, ordinary } = executionPayload(result);
+  const legacyFallback = ordinary && policy.selectedSchedulingRequested;
   // Only an operator-pinned graph-complete provider may terminate the whole
   // selected SWM scope. Every explicitly subscribed PUBLIC CG still uses the
   // selected scheduler/continuation lane by default, but an ordinary peer's
@@ -80,7 +80,7 @@ export function normalizeCatchupSharedMemoryResult(
     selectedScopeProven: policy.terminalBoundaryRequired && !legacyFallback
       && selected?.scopeComplete === true
       && progress.completedWithoutFailure,
-    legacyFallback: legacyFallback !== undefined,
+    legacyFallback,
     deferredBackpressure: payload.deferredBackpressure,
   };
 }

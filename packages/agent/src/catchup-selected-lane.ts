@@ -3,7 +3,19 @@
 // The selected SWM lane of a catch-up job: whether it may run for a graph, and
 // the bounded wait of a job whose graph is about to get its RFC-64 authority.
 
-import { createOperationContext } from '@origintrail-official/dkg-core';
+import { createOperationContext, type OperationContext } from '@origintrail-official/dkg-core';
+
+export interface SelectedLaneAuthorityPort {
+  resolveRfc64SwmRecoveryRuntimeAuthorityV1?(contextGraphId: string): unknown;
+  canUseLegacySharedMemorySyncForContextGraphV1?(contextGraphId: string): Promise<boolean>;
+  log?: { info?(context: OperationContext, message: string): void };
+}
+
+function authorityOf(agent: Pick<SelectedLaneAuthorityPort, 'resolveRfc64SwmRecoveryRuntimeAuthorityV1'>, contextGraphId: string) {
+  const value = agent.resolveRfc64SwmRecoveryRuntimeAuthorityV1?.(contextGraphId);
+  return typeof value === 'object' && value !== null
+    ? value as { active?: unknown; lane?: unknown } : undefined;
+}
 
 /**
  * How long the shared-memory calls of one catch-up job wait, together, for the
@@ -25,9 +37,9 @@ const SELECTED_LANE_ACTIVATION_POLL_MS = 50;
  * `selected-public` lane (`Rfc64SwmRecoveryRuntimeV1.acquireTargetLease`).
  * An agent without the resolver leaves the decision to the lease itself.
  */
-export function selectedSharedMemoryLaneActive(agent: any, contextGraphId: string): boolean {
+export function selectedSharedMemoryLaneActive(agent: Pick<SelectedLaneAuthorityPort, 'resolveRfc64SwmRecoveryRuntimeAuthorityV1'>, contextGraphId: string): boolean {
   if (typeof agent.resolveRfc64SwmRecoveryRuntimeAuthorityV1 !== 'function') return true;
-  const authority = agent.resolveRfc64SwmRecoveryRuntimeAuthorityV1(contextGraphId);
+  const authority = authorityOf(agent, contextGraphId);
   return authority?.active === true && authority.lane === 'selected-public';
 }
 
@@ -36,15 +48,15 @@ export function selectedSharedMemoryLaneActive(agent: any, contextGraphId: strin
  * activates its lane is not committed yet. A graph without such a policy (one
  * the node is no member of, say) has nothing on its way to wait for.
  */
-function selectedSharedMemoryLanePending(agent: any, contextGraphId: string): boolean {
+function selectedSharedMemoryLanePending(agent: SelectedLaneAuthorityPort, contextGraphId: string): boolean {
   if (typeof agent.resolveRfc64SwmRecoveryRuntimeAuthorityV1 !== 'function') return false;
-  const authority = agent.resolveRfc64SwmRecoveryRuntimeAuthorityV1(contextGraphId);
+  const authority = authorityOf(agent, contextGraphId);
   return authority?.lane === 'selected-public' && authority.active !== true;
 }
 
 /** Delegate ordinary SWM admission to the agent's complete lane decision. */
 export async function legacySharedMemoryLaneAllowed(
-  agent: any,
+  agent: SelectedLaneAuthorityPort,
   contextGraphId: string,
 ): Promise<boolean> {
   return typeof agent.canUseLegacySharedMemorySyncForContextGraphV1 === 'function'
@@ -85,7 +97,7 @@ export class SelectedLaneActivationWait {
    * Resolves `true` as soon as the lane is active, and `false` once the job's
    * window has passed or the graph has no accepted public policy (any more).
    */
-  untilActive(agent: any, contextGraphId: string): Promise<boolean> {
+  untilActive(agent: SelectedLaneAuthorityPort, contextGraphId: string): Promise<boolean> {
     if (selectedSharedMemoryLaneActive(agent, contextGraphId)) return Promise.resolve(true);
     if (!selectedSharedMemoryLanePending(agent, contextGraphId)) {
       return Promise.resolve(false);
@@ -105,7 +117,7 @@ export class SelectedLaneActivationWait {
     this.#deadlines.clear();
   }
 
-  async #poll(agent: any, contextGraphId: string): Promise<boolean> {
+  async #poll(agent: SelectedLaneAuthorityPort, contextGraphId: string): Promise<boolean> {
     const startedAt = Date.now();
     let waited = false;
     for (;;) {

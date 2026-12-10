@@ -76,7 +76,7 @@ const { Rfc64SwmRecoveryTargetRevokedErrorV1 } = await import(
   '@origintrail-official/dkg-agent/dist/dkg-agent-rfc64-swm-recovery-runtime.js'
 );
 
-const stubAgent = { prepareContextGraphCatchupMetadata: async () => 'already-confirmed' } as unknown as DKGAgent;
+const stubAgent = { createSharedMemoryCatchupSession: RealDKGAgent.prototype.createSharedMemoryCatchupSession, prepareContextGraphCatchupMetadata: async () => 'already-confirmed' } as unknown as DKGAgent;
 
 /** Fail fast on a regression: an unsettled run must not burn the test timeout. */
 function withinTick<T>(promise: Promise<T>): Promise<T | 'still-pending'> {
@@ -210,6 +210,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
     const calls: Record<string, unknown[][]> = { durable: [], shared: [], selectedShared: [] };
     let resolutionCalls = 0;
     const agent = {
+      createSharedMemoryCatchupSession: RealDKGAgent.prototype.createSharedMemoryCatchupSession,
       prepareContextGraphCatchupMetadata: async () => 'already-confirmed',
       attemptDurableSyncFromPeer: async (...args: unknown[]) => {
         calls.durable.push(args);
@@ -633,7 +634,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
   it('falls back to legacy SWM catch-up when the kill switch restores legacy transfer', async () => {
     const rawReceiverAuthority = vi.fn(() => ({ legacySyncAllowed: false }));
     const { agent, calls } = bridgeAgent({
-      config: { rfc64CatalogExecutionPlan: { killSwitchActive: true } },
+      config: { rfc64CatalogExecutionPlan: { killSwitchActive: true, selectedAuthority: {}, contextGraphModes: {}, responsibilityDefaultMode: 'catalog' } },
       resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => ({ lane: null, active: false }),
       resolveRfc64CatalogReceiverAuthorityV1: rawReceiverAuthority,
       rfc64LegacySwmGossipAllowedForContextGraph:
@@ -649,7 +650,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
     );
 
     expect(posted.error).toBeUndefined();
-    expect(posted.result).toEqual({ kind: 'legacy-shared-memory-fallback', shared: {} });
+    expect(posted.result).toEqual({ kind: 'ordinary-shared-memory', shared: {} });
     expect(calls.selectedShared).toEqual([]);
     expect(rawReceiverAuthority).not.toHaveBeenCalled();
     expect(calls.shared).toHaveLength(1);
@@ -671,7 +672,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
     });
     const member = await invokeThroughBridge(agent, 'syncSharedMemory',
       ['peer-curator', 'cg-private-member', 2000, 'catchup-foreground', true]);
-    expect(member.result).toEqual({ kind: 'legacy-shared-memory-fallback', shared: {} });
+    expect(member.result).toEqual({ kind: 'ordinary-shared-memory', shared: {} });
     expect(calls.shared).toHaveLength(1);
     expect(calls.selectedShared).toEqual([]);
 
@@ -848,7 +849,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
     );
 
     expect(posted.error).toBeUndefined();
-    expect(posted.result).toEqual({ kind: 'legacy-shared-memory-fallback', shared: {} });
+    expect(posted.result).toEqual({ kind: 'ordinary-shared-memory', shared: {} });
     expect(calls.selectedShared).toHaveLength(1);
     expect(calls.shared).toHaveLength(1);
     expect(selectedAuthority).toHaveBeenCalledTimes(2);

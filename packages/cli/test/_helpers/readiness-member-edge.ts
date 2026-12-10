@@ -157,6 +157,7 @@ export function memberEdge() {
     aliases: new Map<string, string>(),
   };
   const agent = {
+    createSharedMemoryCatchupSession: DKGAgent.prototype.createSharedMemoryCatchupSession,
     resolveContextGraphSubscriptionBootstrapAuthority: async (
       _contextGraphId: string,
       options?: { callerAgentAddress?: string },

@@ -274,7 +274,6 @@ export default defineConfig({
           // The bounded wait of a catch-up job for its graph's selected SWM
           // lane, on its own with fake timers; the job-level cases stay in the
           // bridge suite above.
-          'test/catchup-selected-lane.test.ts',
           // W1 §6.6/§6.7 — catch-up request/job accounting (I7–I9) and the
           // producer-quiescent shutdown drain. Real WorkerCatchupRunner behind
           // a fake worker thread; no hardhat.

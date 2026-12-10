@@ -1,3 +1,4 @@
+import { createSharedMemoryCatchupSession } from './shared-memory-catchup-session.js';
 import { backgroundWorkRetirementOf } from './background-work-retirement.js';
 import { persistJoinApprovalTransaction } from './join-approval-persistence.js';
 import { exactRecoveryActionOutcome } from './sync/durable-recovery-action.js';
@@ -31,14 +32,6 @@ import { emptySwmRecoveryResult } from './sync/shared-memory-completion.js';
 import { createRandomSamplingEligibilityResolver } from './random-sampling-eligibility.js';
 import { RandomSamplingRuntime } from './random-sampling-runtime.js';
 import { startAuthorityIndexSnapshotRuntime } from './authority-index-snapshot-runtime.js';
-/**
- * Lifecycle + sync subsystem extracted from dkg-agent.ts as a mixin holder:
- * start() boot orchestration, random-sampling prover wiring, peer/CG sync
- * (warm-core, catchup, paged fetch, sync-verify worker), subscription-state
- * bookkeeping, and shared-memory TTL cleanup. 1:1 move; methods take
- * `this: DKGAgent` so cross-calls resolve against the composed class.
- */
-
 /**
  * Lifecycle + sync subsystem extracted from dkg-agent.ts as a mixin holder:
  * start() boot orchestration, random-sampling prover wiring, peer/CG sync
@@ -4960,9 +4953,6 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     this: DKGAgent,
     contextGraphId: string,
   ): Promise<boolean> {
-    // The global emergency stop restores the legacy VM lane even for a
-    // selected catalog graph whose persisted receiver policy remains catalog.
-    if (this.config.rfc64CatalogExecutionPlan.killSwitchActive) return true;
     if (this.resolveRfc64CatalogReceiverAuthorityV1(contextGraphId).legacySyncAllowed) {
       return true;
     }
@@ -6057,6 +6047,10 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     if (!curatorPeerId) return { peerIds: [], curatorIsLocal: false, legacyTripleResolved: true };
     if (curatorPeerId === this.peerId) return { peerIds: [], curatorIsLocal: true, legacyTripleResolved: true };
     return { peerIds: [curatorPeerId], curatorIsLocal: false, legacyTripleResolved: true };
+  }
+
+  createSharedMemoryCatchupSession(this: DKGAgent) {
+    return createSharedMemoryCatchupSession(this, this.log);
   }
 
   async syncSharedMemoryFromPeerDetailed(this: DKGAgent,

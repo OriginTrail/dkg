@@ -61,7 +61,7 @@
 // stalled, so the delayed repeats still cover peers and faults that pass.
 
 import { classifyDurableProgress, type ContextGraphReadAuthorityDecision } from '@origintrail-official/dkg-agent';
-import { selectedSharedMemoryLaneActive } from '../catchup-selected-lane.js';
+import { selectedSharedMemoryLaneActive } from '@origintrail-official/dkg-agent';
 import { classifyNameHashOnlyCatchup } from '../context-graph-readiness.js';
 import type { ContextGraphCatchupProgressSource } from './context-graph-catchup-progress.js';
 import {

@@ -500,7 +500,7 @@ describe('catchup-runner-worker-impl bounded fan-out (sync-storm mitigation C-1)
           case 'syncSharedMemory':
             expect(args[4]).toBe(true);
             return typed
-              ? { kind: 'legacy-shared-memory-fallback', shared: sharedResult() }
+              ? { kind: 'ordinary-shared-memory', shared: sharedResult() }
               : sharedResult();
           case 'finalizeCatchup':
             return null;
@@ -540,7 +540,7 @@ describe('catchup-runner-worker-impl bounded fan-out (sync-storm mitigation C-1)
           case 'syncSharedMemory':
             expect(args[4]).toBe(true);
             sharedCalls.push(String(args[0]));
-            return { kind: 'legacy-shared-memory-fallback', shared: sharedResult() };
+            return { kind: 'ordinary-shared-memory', shared: sharedResult() };
           case 'finalizeCatchup':
             return null;
           default:

@@ -1,3 +1,5 @@
+export { selectedSharedMemoryLaneActive } from './catchup-selected-lane.js';
+export { createSharedMemoryCatchupSession, type SharedMemoryCatchupExecution } from './shared-memory-catchup-session.js';
 export { parseFinalizeGuard, type FinalizeGuard } from './finalize-guard.js';
 export type { ContextGraphPartitionRead, ContextGraphNamedGraphStats } from '@origintrail-official/dkg-query';
 export type { ContextGraphPartitionInventoryOptions } from './internal/context-graph-partition-query.js';
