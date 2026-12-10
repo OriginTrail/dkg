@@ -7,7 +7,7 @@
 // follows a job through `settled` and starts the next one when it has to.
 
 import type {
-  ContextGraphReadAuthorityDecision,
+  ContextGraphSubscriptionAdmission,
   DKGAgent,
 } from '@origintrail-official/dkg-agent';
 import { DKGEvent } from '@origintrail-official/dkg-core';
@@ -32,7 +32,7 @@ export interface ContextGraphCatchupJobInput {
   readonly includeSharedMemory: boolean;
   readonly callerAgentAddress: string | undefined;
   /** The admission decision this job runs under; never `denied`. */
-  readonly admissionAuthority: ContextGraphReadAuthorityDecision;
+  readonly admissionAuthority: ContextGraphSubscriptionAdmission;
 }
 
 export interface StartedContextGraphCatchupJob {
