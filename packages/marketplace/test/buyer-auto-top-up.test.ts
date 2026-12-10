@@ -6,7 +6,7 @@
  * budget's own price cap; nothing twice across a restart; and a refusal, an
  * unknown outcome or a limit reached raised as an alert, once.
  */
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { appendFile, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -291,6 +291,9 @@ describe('automatic top-ups', () => {
     expect(send).toHaveBeenCalledTimes(1);
     expect(alerts.map((a) => a.code)).toEqual(['Error', 'TopUpOutcomeUnknown']);
     expect(restarted.topUps.get(1)?.refusal?.code).toBe('TopUpOutcomeUnknown');
+    // The plan says so, with no top-up to come until then.
+    expect((await planView(buyerWith(), (await store.readPlan())!)).topUps)
+      .toMatchObject({ refusal: 'TopUpOutcomeUnknown', services: [{ topUpAt: null }] });
 
     // A top-up by hand moves it: the next automatic one goes, and the lost one still counts against the limit.
     const lost = JSON.parse((await readFile(join(dir, 'top-ups.jsonl'), 'utf8')).split('\n')[0]!) as { request: string };
@@ -341,6 +344,60 @@ describe('automatic top-ups', () => {
     expect(send).not.toHaveBeenCalled();
     expect(alerts).toEqual([{ epoch: 1, code: 'LimitExceeded', message: expect.stringContaining('epoch 1 was not topped up: LimitExceeded(maxCostPerEpoch') }]);
     expect(buyer.topUps.get(1)?.refusal?.code).toBe('LimitExceeded');
+  });
+
+  it('never sends again a top-up the contract refused, across a tick and a restart, until one by hand moves the value', async () => {
+    const buyer = buyerWith();
+    await store.writePlan(parsePlan(planWire()));
+    await buyer.tick();
+    const now = await at(18 * DAY);
+    const { startsAt } = await chain.getEpochTimes();
+    spend(0, 91, TRAC, startsAt, now);
+    // The contract refuses it once: sent again, it would go through.
+    const iface = new ethers.Interface(['error ERC20InsufficientBalance(address sender, uint256 balance, uint256 needed)']);
+    const data = iface.encodeErrorResult('ERC20InsufficientBalance', [SIGNER.address, 0n, 70n * TRAC]);
+    const send = vi.spyOn(chain, 'topUpFromWallet')
+      .mockRejectedValueOnce(Object.assign(new Error('execution reverted (unknown custom error)'), { data }));
+    await buyer.tick();
+    await buyer.tick();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(alerts.map((a) => a.code)).toEqual(['ERC20InsufficientBalance']);
+
+    // Restarted, the journal dropping an ended epoch's key as it loads: the refusal is kept, and adds nothing.
+    const ended = { type: 'sent', key: 'ended', request: '{"services":[]}', subscriptionId: subscriptionOf(0), epoch: 0, before: {} };
+    await appendFile(join(dir, 'top-ups.jsonl'), `${JSON.stringify(ended)}\n`);
+    const restarted = buyerWith();
+    await restarted.tick();
+    expect(send).toHaveBeenCalledTimes(1);
+    const records = (await readFile(join(dir, 'top-ups.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as { type: string });
+    expect(records.map((r) => r.type)).toEqual(['closed']);
+    expect((await planView(restarted, (await store.readPlan())!)).topUps?.services[0]).toMatchObject({ toppedUp: '0', topUpAt: null });
+
+    // A top-up by hand moves the value: the automatic ones go on.
+    await restarted.topUp(subscriptionOf(), [{ serviceId: A, serviceClass: 1, value: TRAC / 2n, maxPricePerUnit: CAP }]);
+    await restarted.tick();
+    expect(send).toHaveBeenCalledTimes(3);
+    expect((await valuesOf())[0]![1]).toBeGreaterThan(100n * TRAC + TRAC / 2n);
+  });
+
+  it('sends nothing more once its checks refused it, though the refusal’s cause is gone', async () => {
+    const buyer = buyerWith();
+    await store.writePlan(parsePlan(planWire()));
+    await buyer.tick();
+    const now = await at(18 * DAY);
+    const { startsAt } = await chain.getEpochTimes();
+    spend(0, 91, TRAC, startsAt, now);
+    const balances = vi.spyOn(chain, 'getWalletBalances')
+      .mockResolvedValue({ eth: 10n ** 18n, trac: 0n } as Awaited<ReturnType<typeof chain.getWalletBalances>>);
+    const send = vi.spyOn(chain, 'topUpFromWallet');
+    await buyer.tick();
+    expect(alerts.map((a) => a.code)).toEqual(['ERC20InsufficientBalance']);
+    // The wallet holds TRAC again: nothing goes, from this node or a restarted one, which says so once more.
+    balances.mockRestore();
+    await buyer.tick();
+    await buyerWith().tick();
+    expect(send).not.toHaveBeenCalled();
+    expect(alerts.map((a) => a.code)).toEqual(['ERC20InsufficientBalance', 'ERC20InsufficientBalance']);
   });
 });
 
@@ -396,5 +453,7 @@ describe('the plan’s limit', () => {
     spend(0, 12, TRAC, now - 3_600, now);
     await buyer.tick();
     expect((await planView(buyer, plan)).topUps).toMatchObject({ refusal: 'ERC20InsufficientBalance' });
+    // And after a restart, from its closed key, with no top-up to come.
+    expect((await planView(buyerWith(), plan)).topUps).toMatchObject({ refusal: 'ERC20InsufficientBalance', services: [{ topUpAt: null }] });
   });
 });

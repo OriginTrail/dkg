@@ -47,9 +47,10 @@
  *   budget due, and repeats each one's class and price cap. Its key is the
  *   subscription's value before it, so it is sent once: a top-up whose outcome
  *   is not known blocks the next until the value moves, by that top-up landing
- *   or by one sent by hand. A refused top-up, an unknown outcome and a budget
- *   due past its limit raise an alert, once per epoch and code (per service
- *   for the limit).
+ *   or by one sent by hand, and so does a refused one, whose key is closed,
+ *   even once the refusal's cause is gone. A refused top-up, an unknown outcome
+ *   and a budget due past its limit raise an alert, once per epoch and code
+ *   (per service for the limit).
  * - **Top-ups once per key.** A top-up sent with a key (`topUpOnce`) is sent
  *   at most once for that key: a repeat gets the first answer. Its cost, what
  *   its transaction paid, is kept with the key (`topUpOnceWithCost`), so a
@@ -254,10 +255,13 @@ export class Buyer {
   }
 
   /**
-   * The running epoch's budgets as the automatic top-ups read them (`budgetUses`), with the decision's times and the
-   * next top-up's key; none without the node's calls attached, or without a subscription.
+   * The running epoch's budgets as the automatic top-ups read them (`budgetUses`), with the decision's times, the next
+   * top-up's key and what stops it: the refusal that closed that key, or one sent whose outcome is not known
+   * (`TopUpOutcomeUnknown`). None without the node's calls attached, or without a subscription.
    */
-  async topUpUses(times: EpochTimes): Promise<{ id: string; key: string; times: TopUpTimes; budgets: ServiceBudget[]; uses: BudgetUse[] } | null> {
+  async topUpUses(times: EpochTimes): Promise<{
+    id: string; key: string; times: TopUpTimes; budgets: ServiceBudget[]; uses: BudgetUse[]; blocked: { code: string; args: string[] } | null;
+  } | null> {
     const calls = this.calls;
     if (!calls) return null;
     const id = subscriptionIdOf(this.buyerWallet, times.epoch).toLowerCase();
@@ -265,8 +269,12 @@ export class Buyer {
     if (!subscription) return null;
     const budgets = await this.chain.getBudgets(id);
     const since = times.now - topUpLeadSeconds(times.endsAt - times.startsAt);
-    const uses = await budgetUses(this.chain, calls, { id, epoch: times.epoch }, budgets, autoTopUpsOf(await this.topUpKeysNow(), id), since);
-    return { id, key: autoTopUpKey(id, budgets), times: topUpTimesOf(times, subscription.startsAt), budgets, uses };
+    const keys = await this.topUpKeysNow();
+    const uses = await budgetUses(this.chain, calls, { id, epoch: times.epoch }, budgets, autoTopUpsOf(keys, id), since);
+    const key = autoTopUpKey(id, budgets);
+    const kept = keys.get(key);
+    const blocked = kept?.closed ?? (kept && !kept.done ? { code: 'TopUpOutcomeUnknown', args: [key] } : null);
+    return { id, key, times: topUpTimesOf(times, subscription.startsAt), budgets, uses, blocked };
   }
 
   // ------------------------------------------------------------- fundings
@@ -444,10 +452,11 @@ export class Buyer {
       const sent = await this.exclusive(async () => {
         const read = await this.topUpUses(times);
         if (!read) return undefined;
-        const kept = (await this.topUpKeysNow()).get(read.key);
-        // Answered: it went, and the chain read is behind. Sent without an answer: nothing more until the value moves.
-        if (kept?.done) return undefined;
-        if (kept) throw new MarketplaceRefusal('TopUpOutcomeUnknown', [read.key]);
+        const keys = await this.topUpKeysNow();
+        // Answered: it went, and the chain read is behind. Refused, or sent without an answer: nothing more until the
+        // value moves.
+        if (keys.get(read.key)?.done) return undefined;
+        if (read.blocked) throw new MarketplaceRefusal(read.blocked.code, read.blocked.args);
         const decision = decideTopUps(read.uses, read.times, limit);
         this.limitReached(times.epoch, decision.capped);
         if (decision.additions.length === 0) return undefined;
@@ -456,7 +465,20 @@ export class Buyer {
           const b = read.budgets.find((s) => s.serviceId.toLowerCase() === serviceId)!;
           return { serviceId, serviceClass: b.serviceClass, value, maxPricePerUnit: b.maxPricePerUnit };
         });
-        return { services, topUp: await this.keyedTopUp(read.id, services, read.key) };
+        try {
+          return { services, topUp: await this.keyedTopUp(read.id, services, read.key) };
+        } catch (err) {
+          // Refused by its checks or the contract, its key free: closed, so none goes for this value again. An answer
+          // lost or not recorded leaves the key sent, and an error that is no refusal leaves it to the next tick.
+          const refusal = refusalOf(err);
+          if (refusal && !keys.has(read.key)) {
+            await this.recordTopUp(keys, {
+              type: 'closed', key: read.key, request: topUpRequestOf(read.id, services), subscriptionId: read.id, epoch: times.epoch,
+              before: Object.fromEntries(read.budgets.map((b) => [b.serviceId.toLowerCase(), b.value.toString()])), ...refusal,
+            });
+          }
+          throw err;
+        }
       });
       if (!sent) return;
       this.topUps.set(times.epoch, { at: times.now, refusal: null });
