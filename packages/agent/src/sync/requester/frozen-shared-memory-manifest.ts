@@ -2,14 +2,14 @@ import type { Quad } from '@origintrail-official/dkg-storage';
 import { estimateQuadHeapBytes } from '../memory-telemetry.js';
 import type { SyncPageResult } from './page-fetch.js';
 
-interface ManifestScope {
+export interface ManifestScope {
   readonly peerId: string;
   readonly contextGraphId: string;
   readonly includeRootScope: boolean;
   readonly mode: 'ordinary' | 'selected-recovery';
   readonly authoritySignal?: AbortSignal;
 }
-interface ManifestPages { readonly metadata: SyncPageResult; readonly data: SyncPageResult }
+export interface ManifestPages { readonly metadata: SyncPageResult; readonly data: SyncPageResult }
 interface RetainedManifest extends ManifestPages {
   readonly authoritySignal?: AbortSignal;
   readonly expiresAt: number;
