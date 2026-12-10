@@ -193,7 +193,6 @@ export class PendingPublishRegistry {
       return bound;
     };
     return { fromBlock: fromBlockAfter(-1) ?? 1, revision: this.revision, fromBlockAfter,
-      receiptBounds: admitted.flatMap(entry => entry.receipt ? [entry.receipt] : []),
-      highestReceiptBlock: admitted.reduce((max, entry) => Math.max(max, entry.bound), 0) };
+      receiptBounds: admitted.flatMap(entry => entry.receipt ? [entry.receipt] : []) };
   }
 }

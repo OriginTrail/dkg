@@ -47,31 +47,44 @@ async function withReceiptDeadline<T>(read: (signal: AbortSignal) => Promise<T>,
   finally { clearTimeout(timeout); signal?.removeEventListener('abort', cancel); }
 }
 
-/** A captured receipt is an optimization only while its block remains canonical. */
+export interface PublishConfirmationBoundsValidation {
+  readonly allCanonical: boolean;
+  /** Canonical or still-unchecked evidence beyond this head cannot authorize expiry. */
+  readonly requiresHigherHead: boolean;
+}
+
+/** Evaluate every identity: one stale receipt must not hide another canonical receipt. */
 export async function revalidatePublishConfirmationBounds(
-  chain: ChainAdapter, bounds: readonly VerifiedPublishConfirmationBound[], signal?: AbortSignal,
-): Promise<boolean> {
-  if (bounds.length === 0) return true;
-  if (!chain.isReceiptBlockFinalAndCanonical) return false;
-  try {
-    const valid = await withReceiptDeadline(async readSignal => {
-      const checked = new Set<string>();
-      for (const bound of bounds) {
-        readSignal.throwIfAborted();
-        if (bound.chainId !== chain.chainId) return false;
-        const identity = `${bound.txHash}:${bound.blockNumber}:${bound.blockHash}`;
-        if (checked.has(identity)) continue;
-        if (!await resolveWithinAbort(s => chain.isReceiptBlockFinalAndCanonical!(bound, { signal: s }), readSignal)) return false;
-        checked.add(identity);
-      }
-      return true;
-    }, signal);
-    signal?.throwIfAborted();
-    return valid === true;
-  } catch {
-    signal?.throwIfAborted();
-    return false;
+  chain: ChainAdapter, bounds: readonly VerifiedPublishConfirmationBound[], head: number | undefined, signal?: AbortSignal,
+): Promise<PublishConfirmationBoundsValidation> {
+  const checks = new Map<string, { bound: VerifiedPublishConfirmationBound; canonical?: boolean }>();
+  for (const bound of bounds) checks.set(`${bound.chainId}:${bound.txHash}:${bound.blockNumber}:${bound.blockHash}`, { bound });
+  if (chain.isReceiptBlockFinalAndCanonical && checks.size > 0) {
+    try {
+      await withReceiptDeadline(async readSignal => {
+        for (const check of checks.values()) {
+          readSignal.throwIfAborted();
+          if (check.bound.chainId !== chain.chainId) { check.canonical = false; continue; }
+          try {
+            const canonical = await resolveWithinAbort(s => chain.isReceiptBlockFinalAndCanonical!(check.bound, { signal: s }), readSignal);
+            check.canonical = canonical ?? undefined;
+          } catch {
+            // Continue within the shared budget so an unavailable lower receipt
+            // cannot mask a canonical higher one. Unchecked heights stay protected.
+            readSignal.throwIfAborted();
+          }
+        }
+      }, signal);
+    } catch {
+      // Timeout/uncertainty leaves unvisited identities explicitly unknown.
+    }
   }
+  signal?.throwIfAborted();
+  const results = [...checks.values()];
+  return {
+    allCanonical: results.every(check => check.canonical === true),
+    requiresHigherHead: head !== undefined && results.some(check => check.bound.blockNumber > head && check.canonical !== false),
+  };
 }
 
 /** A peer's claimed height is not authority to skip chain history. */

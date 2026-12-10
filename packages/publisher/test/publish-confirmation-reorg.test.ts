@@ -43,7 +43,7 @@ describe('receipt identity across confirmation recovery', () => {
           graph: `did:dkg:context-graph:${entry.contextGraphId}/data` }]);
         await handler.restorePendingPublishes();
         const scanning = poll(owner);
-        if (mode === 'timeout') await vi.advanceTimersByTimeAsync(2_000);
+        if (mode === 'timeout') await vi.advanceTimersByTimeAsync(4_000);
         await scanning;
         if (mode === 'during-scan') {
           expect(filters[0]).toMatchObject({ fromBlock: 100, toBlock: 110 });
@@ -91,10 +91,49 @@ describe('receipt identity across confirmation recovery', () => {
     } finally { await owner.stop(); await store.close(); }
   });
 
+  it.each(['noncanonical', 'rpc-error', 'timeout', 'unsupported'] as const)(
+    'keeps a higher canonical receipt protected when another receipt forces genesis: %s', async failure => {
+      vi.useFakeTimers(); let head = 100;
+      const old = journalEntry({ confirmationBlockLowerBound: 50, createdAt: Date.now() - 7_200_000 });
+      const higher = journalEntry({ confirmationBlockLowerBound: 150, ual: 'urn:higher-receipt',
+        expectedMerkleRoot: '0x' + '66'.repeat(32), rootEntities: ['urn:higher-data'], createdAt: old.createdAt });
+      let rows = [old, higher]; const store = new OxigraphStore();
+      const handler = new PublishHandler(store, new TypedEventBus(), { confirmationRecovery: 'enabled',
+        journal: memoryPublishJournal({ load: async () => rows, save: async (next: JournalEntry[]) => { rows = next; } }) });
+      const { adapter, filters } = makeChain({ head: () => head,
+        events: ([[old, 40], [higher, 150]] as const).map(([entry, blockNumber]) => ({ type: 'KCCreated', blockNumber,
+          data: { merkleRoot: entry.expectedMerkleRoot, publisherAddress: entry.expectedPublisherAddress, startKAId: '1', endKAId: '1' } })) });
+      adapter.isReceiptBlockFinalAndCanonical = failure === 'unsupported' ? undefined : async receipt => {
+        if (receipt.blockNumber === 150) return true;
+        if (failure === 'rpc-error') throw new Error('old receipt RPC failed');
+        if (failure === 'timeout') return new Promise<boolean>(() => {});
+        return false;
+      };
+      const owner = new ChainEventPoller({ chain: adapter, publishHandler: handler });
+      try {
+        await store.insert([{ subject: 'urn:higher-data', predicate: 'urn:p', object: '"retained"',
+          graph: `did:dkg:context-graph:${higher.contextGraphId}/data` }]);
+        await handler.restorePendingPublishes();
+        const scanning = poll(owner);
+        if (failure === 'timeout') await vi.advanceTimersByTimeAsync(4_000);
+        await scanning; await vi.advanceTimersByTimeAsync(1);
+        expect(filters[0]).toMatchObject({ fromBlock: 1, toBlock: 100 });
+        expect(rows).toHaveLength(1);
+        expect(rows[0]).toMatchObject({ ual: higher.ual, awaitingConfirmationRecovery: true });
+        await expect(store.query(`ASK { GRAPH ?g { <${old.ual}> <http://dkg.io/ontology/status> "confirmed" } }`))
+          .resolves.toMatchObject({ value: true });
+        head = 200; await vi.advanceTimersByTimeAsync(12_000); await poll(owner);
+        expect(filters[1]).toMatchObject({ fromBlock: 101, toBlock: 200 });
+        expect(handler.hasPendingPublishes).toBe(false);
+        await expect(store.query('ASK { GRAPH ?g { <urn:higher-data> <urn:p> "retained" } }')).resolves.toMatchObject({ value: true });
+      } finally { await owner.stop(); await store.close(); }
+    },
+  );
+
   it('does not release recovery if cancellation wins the completion await', async () => {
     const { adapter } = makeChain({ head: 110 });
     const release = vi.fn();
-    const policy = pendingConfirmationRecovery({ fromBlock: 1, revision: 1, highestReceiptBlock: 0,
+    const policy = pendingConfirmationRecovery({ fromBlock: 1, revision: 1,
       receiptBounds: [], fromBlockAfter: () => undefined }, release, adapter);
     const prepared = await policy.prepare(new ChainEventCursorSnapshot(), 110, createOperationContext('publish'));
     const controller = new AbortController();
@@ -109,7 +148,7 @@ describe('receipt identity across confirmation recovery', () => {
     const { adapter } = makeChain({ head: 110 });
     adapter.isReceiptBlockFinalAndCanonical = () => new Promise<boolean>(() => {});
     const controller = new AbortController();
-    const validating = revalidatePublishConfirmationBounds(adapter, [fixtureReceiptBound(100)], controller.signal);
+    const validating = revalidatePublishConfirmationBounds(adapter, [fixtureReceiptBound(100)], 110, controller.signal);
     const rejected = expect(validating).rejects.toThrow();
     controller.abort();
     await rejected;

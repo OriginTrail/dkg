@@ -6,8 +6,6 @@ import { ChainEventCursorSnapshot, type ChainEventCursorPolicy } from './chain-e
 export interface PendingConfirmationScan {
   readonly fromBlock: number;
   readonly revision: number;
-  /** Maximum verified bound in this admission snapshot; a low bound cannot mask a reset. */
-  readonly highestReceiptBlock: number;
   readonly receiptBounds: readonly VerifiedPublishConfirmationBound[];
   fromBlockAfter(revision: number): number | undefined;
 }
@@ -78,10 +76,9 @@ export function pendingConfirmationRecovery(
       const plan = planPendingConfirmationRecovery(scan, previous, cursor.lastBlock);
       const next = new PendingRecoveryCursor(plan.lastBlock, plan.checkpoint);
       if (!next.checkpoint.fallbackFromGenesis) {
-        if (!await revalidatePublishConfirmationBounds(chain, scan.receiptBounds, signal)) {
-          return { cursor: resetRecovery(next), seeded: false };
-        }
-        if (liveHead !== undefined && scan.highestReceiptBlock > liveHead) {
+        const evidence = await revalidatePublishConfirmationBounds(chain, scan.receiptBounds, liveHead, signal);
+        if (!evidence.allCanonical) return { cursor: resetRecovery(next), seeded: false };
+        if (evidence.requiresHigherHead) {
           // A still-canonical receipt proves this head sample is lagging. It
           // cannot certify absence or release expiry below that receipt.
           throw new Error('Canonical confirmation receipt is ahead of the sampled chain head');
@@ -91,9 +88,11 @@ export function pendingConfirmationRecovery(
     },
     complete: async (cursor, signal) => {
       if (!(cursor instanceof PendingRecoveryCursor)) return cursor;
-      // A reorganization during the scan also invalidates excluded history.
-      if (!cursor.checkpoint.fallbackFromGenesis
-        && !await revalidatePublishConfirmationBounds(chain, scan.receiptBounds, signal)) return resetRecovery(cursor);
+      const evidence = await revalidatePublishConfirmationBounds(chain, scan.receiptBounds, cursor.lastBlock, signal);
+      // Widening the scan is separate from proving this admission revision safe
+      // to expire. Even genesis fallback must cover every canonical/unknown bound.
+      if (!cursor.checkpoint.fallbackFromGenesis && !evidence.allCanonical) return resetRecovery(cursor);
+      if (evidence.requiresHigherHead) return cursor;
       signal?.throwIfAborted();
       onCaughtUp(cursor.checkpoint.revision);
       return new PendingRecoveryCursor(cursor.lastBlock, { ...cursor.checkpoint, completed: true });
