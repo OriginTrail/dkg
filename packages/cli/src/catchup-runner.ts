@@ -172,6 +172,8 @@ export interface CatchupExecutionRequest {
 export interface CatchupRunRequest extends CatchupExecutionRequest {
   /** Process-local evidence is consumed by host preparation, never Worker RPC. */
   admissionAuthority?: ContextGraphSubscriptionAdmission;
+  /** Host-only job bookkeeping, invoked before the cleartext continuation starts. */
+  onContextGraphResolved?: (contextGraphId: string) => void;
 }
 
 /**
