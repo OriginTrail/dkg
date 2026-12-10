@@ -22,7 +22,8 @@ import {
   type Subscription,
   type TxResult,
 } from '@origintrail-official/dkg-chain';
-import { DEFAULT_TOP_UP_LIMIT, SOFT_CEILING_PERCENT, topUpLimitBps, topUpOutlook } from './auto-top-up.js';
+import { DEFAULT_TOP_UP_LIMIT, topUpLimitBps, topUpOutlook } from './auto-top-up.js';
+import { SOFT_CEILING_PERCENT } from './gateway-book.js';
 import { MarketplaceRefusal, accountStanding, renewsEpoch, type AccountStanding, type Buyer, type FundingCheck } from './buyer.js';
 import { serviceToWire, topUpLimitAt, type FundingSource, type StandingPlan } from './plan.js';
 

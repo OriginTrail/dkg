@@ -76,10 +76,9 @@ import {
   type ServiceRequest,
   type Subscription,
 } from '@origintrail-official/dkg-chain';
-import { SOFT_CEILING_PERCENT } from './auto-top-up.js';
 import { NO_FX, type Fx } from './config.js';
 import type { BuyerLedger } from './buyer-ledger.js';
-import { exposureOf, isKept, type HeldReceipt, type OpenReceipt, type UnresolvedReceipt } from './gateway-book.js';
+import { exposureOf, isKept, SOFT_CEILING_PERCENT, type HeldReceipt, type OpenReceipt, type UnresolvedReceipt } from './gateway-book.js';
 import { CallerGone, Turns, TurnsFull, type TurnLimits } from './gateway-turns.js';
 import type { AccessKey, AccessKeys } from './keys.js';
 import { serviceIdOf } from './offers.js';

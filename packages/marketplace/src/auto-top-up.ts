@@ -34,10 +34,7 @@
  *   stop time, when little could use it.
  */
 import type { EpochTimes, MarketplaceChainAdapter, ServiceBudget } from '@origintrail-official/dkg-chain';
-import { exposureOf, type HeldReceipt } from './gateway-book.js';
-
-/** Calls stop at this share of a budget's value: the gateway's soft ceiling. */
-export const SOFT_CEILING_PERCENT = 95n;
+import { exposureOf, SOFT_CEILING_PERCENT, type HeldReceipt } from './gateway-book.js';
 
 /** By default, a budget's automatic top-ups add at most its own amount once more in an epoch. */
 export const DEFAULT_TOP_UP_LIMIT = 1;
