@@ -144,15 +144,16 @@ export async function planView(buyer: Buyer, plan: StandingPlan) {
 
 /**
  * The running epoch's automatic top-ups, budget by budget (the module comment), and what stops the next (a refusal
- * that closed its key, or a top-up whose outcome is not known) or else the last one's refusal; none before the node's
- * calls are attached, or without a subscription. A time is null when the budget lasts until its calls stop (the
- * epoch's end, or its grant's) at its rate, or when no top-up would come.
+ * that closed its key, or a top-up whose outcome is not known) or else the last one's refusal, until a decision found
+ * nothing blocking; none before the node's calls are attached, or without a subscription. A time is null when the
+ * budget lasts until its calls stop (the epoch's end, or its grant's) at its rate, or when no top-up would come.
  */
 async function topUpsView(buyer: Buyer, plan: StandingPlan, times: EpochTimes) {
   const read = await buyer.topUpUses(times);
   if (!read) return undefined;
   const limit = topUpLimitAt(plan, times.epoch);
-  const refusal = read.blocked ?? buyer.topUps.get(times.epoch)?.refusal;
+  const last = buyer.topUps.get(times.epoch);
+  const refusal = read.blocked ?? (last?.past ? null : last?.refusal);
   return {
     epoch: times.epoch,
     ...(refusal ? { refusal: refusal.code, refusalArgs: refusal.args } : {}),
