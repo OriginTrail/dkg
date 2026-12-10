@@ -1,3 +1,4 @@
+import type { FinalizedAssertionVmPublishIntentOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import type { DKGAgent } from './dkg-agent.js';
 // SPDX-License-Identifier: Apache-2.0
 import { admitQueuedCatalogPublicationV1 } from './internal/queued-catalog-publication-admission.js';
@@ -5,38 +6,20 @@ import { planKnowledgeAssetVmPublication, type KnowledgeAssetVmPublishRequestWit
 import { assertConfirmedCatalogSealAdmissionV1 } from './internal/confirmed-catalog-obligation.js';
 import { contextGraphMetaUri, contextGraphAssertionUri, parseAssertionSealQuads, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope, ASYNC_PUBLISH_FOREIGN_AUTHOR_CODE, type ContextGraphIdV1 } from '@origintrail-official/dkg-core';
 import { controlStoreOptions, GraphManager } from '@origintrail-official/dkg-storage';
-import { DKGPublisher, resolveKnowledgeAssetWorkspaceHead, workspaceHeadIncludesShareOperationId, type PublishOptions, type LiftRequestAuthorSeal, type KnowledgeAssetVmPublishRequest, type AsyncKnowledgeAssetVmPublishPreflightResult } from '@origintrail-official/dkg-publisher';
+import { DKGPublisher, resolveKnowledgeAssetWorkspaceHead, workspaceHeadIncludesShareOperationId, type LiftRequestAuthorSeal, type KnowledgeAssetVmPublishRequest, type AsyncKnowledgeAssetVmPublishPreflightResult } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { resolveDurableGraphScopedAuthorSealCandidateV1 } from './durable-author-seal-resolver-v1.js';
 import { packKnowledgeAssetIdFromIdentity } from './ka-identity.js';
 import { updateAttestationNotCustodialError, versionGapError, latestShareOperationId } from './vm-publish-workflow-helpers.js';
-import type { VmPublishDependencies } from './vm-publish-workflow.js';
+import type { VmPublishCapabilities } from './vm-publish-workflow.js';
 
-type VmPublishIntentDependencies = VmPublishDependencies<
+type VmPublishIntentDependencies = VmPublishCapabilities<
   '_canReSignUpdateAttestationForAuthor' | '_nextUpdateVersionOrUndefined' | 'admitConfirmedCatalogPublicationV1' | 'assertion' | 'getCustodialAgentPrivateKey' | 'publisher' | 'resolveFinalizedAssertionPublishAuthor' | 'store'>;
 
 export async function resolveFinalizedAssertionVmPublishIntent(host: VmPublishIntentDependencies,
     contextGraphId: string,
     name: string,
-    opts?: {
-      subGraphName?: string;
-      agentAddress?: string;
-      /** GH#1778 — token/caller identity hint (routes); NOT an author selector. */
-      callerAgentAddress?: string;
-      /**
-       * GH#1786 — selects among the authors already resident at this coordinate.
-       * Coexists with `callerAgentAddress`; never becomes the persisted caller.
-       */
-      selectedAuthorAgentAddress?: string;
-      publishEpochs?: number;
-      pricingPolicy?: PublishOptions['pricingPolicy'];
-      clearSharedMemoryAfter?: boolean;
-      accessPolicy?: 'public' | 'ownerOnly' | 'allowList';
-      allowedPeers?: readonly string[];
-      entityProofs?: boolean;
-      publisherNodeIdentityIdOverride?: bigint | `${bigint}`;
-      publisherOverride?: DKGPublisher;
-    },
+    opts?: FinalizedAssertionVmPublishIntentOptions,
   ): Promise<KnowledgeAssetVmPublishRequest> {
     const catalogObligationRequired = host.admitConfirmedCatalogPublicationV1({ contextGraphId, assertionCoordinate: name, subGraphName: opts?.subGraphName });
     const agentAddress = await host.resolveFinalizedAssertionPublishAuthor(contextGraphId, name, opts);
@@ -291,7 +274,7 @@ export async function resolveFinalizedAssertionVmPublishIntent(host: VmPublishIn
   }
 
 interface VmPublishPreflightDependencies {
-  readonly agent: VmPublishDependencies<
+  readonly agent: VmPublishCapabilities<
     'admitConfirmedCatalogPublicationV1' | 'assertion' | 'peerId' | 'publisher' | 'store'>;
   readonly defaultAgentAddress: DKGAgent['defaultAgentAddress'];
 }

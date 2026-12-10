@@ -10,10 +10,10 @@ import { GraphManager, PrivateContentStore, type SharedMemoryGraphScope } from '
 import { computeFlatKCRootV10 as computeFlatKCRoot, computePrivateRootV10 as computePrivateRoot, skolemizeKnowledgeAssetParts, resolveKnowledgeAssetWorkspaceHead, type PublishResult, KA_ID_PRED, VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 
-import type { VmPublishDependencies } from './vm-publish-workflow.js';
+import type { VmPublishCapabilities } from './vm-publish-workflow.js';
 
-interface FinalizedVmPublishDependencies {
-  readonly agent: VmPublishDependencies<
+interface FinalizedVmPublishCapabilities {
+  readonly agent: VmPublishCapabilities<
     '_stampPointer' | '_stampPointerIfDivergedFromVm' | '_buildPrecomputedUpdateAttestationForSeal' | '_loadSelectedSWMQuads' | 'admitConfirmedCatalogPublicationV1' | 'publishFromSharedMemory' | 'publisher' | 'resolveFinalizedAssertionPublishAuthor' | 'retireLegacySwmAfterVerifiedVmTwin' | 'store' | 'update'>;
   readonly chain: DKGAgent['chain'];
   readonly afterConfirmedGraphScopedVmPublishV1: OmitThisParameter<DKGAgent['afterConfirmedGraphScopedVmPublishV1']>;
@@ -21,7 +21,7 @@ interface FinalizedVmPublishDependencies {
   readonly publishedNamedKaVmLifecycleWriter: DKGAgent['publishedNamedKaVmLifecycleWriter'];
 }
 
-export async function publishFromFinalizedAssertion(host: FinalizedVmPublishDependencies,
+export async function publishFromFinalizedAssertion(host: FinalizedVmPublishCapabilities,
     contextGraphId: string,
     name: string,
     opts?: FinalizedAssertionVmPublishOptions,

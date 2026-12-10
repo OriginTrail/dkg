@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { DKGAgent } from './dkg-agent.js';
 
-/** Each phase names only the capabilities it uses; the original object remains the method receiver. */
-export type VmPublishDependencies<K extends keyof DKGAgent> = {
+/** Phase-local values and callbacks bound to their production receiver by the caller. */
+export type VmPublishCapabilities<K extends keyof DKGAgent> = {
   readonly [P in K]: OmitThisParameter<DKGAgent[P]>;
 };
 
@@ -16,7 +16,7 @@ type UpdateOptions = NonNullable<Parameters<DKGAgent['update']>[4]>;
 
 /** Bind the shared sealed update envelope; each workflow owns its create/update decision. */
 export async function executeSealedKnowledgeAssetVmUpdate(input: {
-  host: VmPublishDependencies<'_buildPrecomputedUpdateAttestationForSeal' | 'update'>;
+  host: VmPublishCapabilities<'_buildPrecomputedUpdateAttestationForSeal' | 'update'>;
   publisher: DKGPublisher;
   seal: AssertionSeal;
   packedKaId: bigint;

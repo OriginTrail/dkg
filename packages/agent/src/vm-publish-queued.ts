@@ -1,18 +1,19 @@
+import type { QueuedKnowledgeAssetVmPublishExecutionOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import type { DKGAgent } from './dkg-agent.js';
 // SPDX-License-Identifier: Apache-2.0
 import { executeSealedKnowledgeAssetVmUpdate, validateVmPublishDeployment } from './vm-publish-workflow.js';
 import { admitQueuedCatalogPublicationV1 } from './internal/queued-catalog-publication-admission.js';
 import { finalizeQueuedKnowledgeAssetVmPublish } from './queued-publish-finalization.js';
 import { planKnowledgeAssetVmPublication, assertionSealFromQueuedKnowledgeAssetVmPublishRequest } from './internal/knowledge-asset-vm-publish-request.js';
-import { contextGraphMetaUri, assertionLifecycleUri, contextGraphAssertionUri, createOperationContext, type AssertionSeal, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope, type OperationContext } from '@origintrail-official/dkg-core';
-import { DKGPublisher, computeFlatKCRootV10 as computeFlatKCRoot, computePrivateRootV10 as computePrivateRoot, skolemizeKnowledgeAssetParts, type PublishOptions, type PublishResult, type AsyncKnowledgeAssetVmPublishExecutionResult, type PhaseCallback, KA_ID_PRED, VM_CURRENT_ASSERTION_PRED, type KnowledgeAssetVmPublishRequest } from '@origintrail-official/dkg-publisher';
-import { pickPublishLifecycleHooks, type LiftJobTailStepObserver, type PublishLifecycleHooks } from '@origintrail-official/dkg-publisher';
+import { contextGraphMetaUri, assertionLifecycleUri, contextGraphAssertionUri, createOperationContext, type AssertionSeal, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope } from '@origintrail-official/dkg-core';
+import { computeFlatKCRootV10 as computeFlatKCRoot, computePrivateRootV10 as computePrivateRoot, skolemizeKnowledgeAssetParts, type PublishOptions, type PublishResult, type AsyncKnowledgeAssetVmPublishExecutionResult, KA_ID_PRED, VM_CURRENT_ASSERTION_PRED, type KnowledgeAssetVmPublishRequest } from '@origintrail-official/dkg-publisher';
+import { pickPublishLifecycleHooks, type PublishLifecycleHooks } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { normalizeOptionalContextGraphId, prepareQueuedKnowledgeAssetVmPublishOptions, queuedKnowledgeAssetAccessEnvelope, INTERNAL_QUEUED_UPDATE_OPERATION } from './vm-publish-workflow-helpers.js';
-import type { VmPublishDependencies } from './vm-publish-workflow.js';
+import type { VmPublishCapabilities } from './vm-publish-workflow.js';
 
-interface QueuedVmPublishDependencies {
-  readonly agent: VmPublishDependencies<
+interface QueuedVmPublishCapabilities {
+  readonly agent: VmPublishCapabilities<
     '_buildPrecomputedUpdateAttestationForSeal' | '_resolveInlineEncryption' | '_stampPointer' | '_stampPointerIfDivergedFromVm' | '_stampQueuedKnowledgeAssetVmPublishedLifecycle' | '_writeQueuedKnowledgeAssetVmPublishReceipt' | 'admitConfirmedCatalogPublicationV1' | 'createV10ACKProvider' | 'getContextGraphOnChainId' | 'gossip' | 'peerId' | 'publisher' | 'retireLegacySwmAfterVerifiedVmTwin' | 'store' | 'update'>;
   readonly chain: DKGAgent['chain'];
   readonly afterConfirmedGraphScopedVmPublishV1: OmitThisParameter<DKGAgent['afterConfirmedGraphScopedVmPublishV1']>;
@@ -21,16 +22,10 @@ interface QueuedVmPublishDependencies {
 }
 
 export async function publishQueuedKnowledgeAssetVmPublish(
-    host: QueuedVmPublishDependencies,
+    host: QueuedVmPublishCapabilities,
     inputRequest: KnowledgeAssetVmPublishRequest,
     publishOptions: PublishOptions,
-    opts?: {
-      operationCtx?: OperationContext;
-      onPhase?: PhaseCallback;
-      publisherOverride?: DKGPublisher;
-      /** GH#3081 — observation only: where the queue hears of each step that ends after the confirmation. */
-      onPostConfirmationStep?: LiftJobTailStepObserver;
-    },
+    opts?: QueuedKnowledgeAssetVmPublishExecutionOptions,
   ): Promise<AsyncKnowledgeAssetVmPublishExecutionResult & { assertionUri: string; seal: AssertionSeal }> {
     const { graphScopedRequest: request } = admitQueuedCatalogPublicationV1(host.agent, inputRequest);
     const ctx = opts?.operationCtx ?? publishOptions.operationCtx ?? createOperationContext('publishFromSWM');
