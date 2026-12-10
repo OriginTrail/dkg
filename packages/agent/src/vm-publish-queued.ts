@@ -1,6 +1,5 @@
 import type { QueuedKnowledgeAssetVmPublishExecutionOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import type { DKGAgent } from './dkg-agent.js';
-// SPDX-License-Identifier: Apache-2.0
 import { executeSealedKnowledgeAssetVmUpdate, validateVmPublishDeployment } from './vm-publish-workflow.js';
 import { admitQueuedCatalogPublicationV1 } from './internal/queued-catalog-publication-admission.js';
 import { finalizeQueuedKnowledgeAssetVmPublish } from './queued-publish-finalization.js';
@@ -10,26 +9,18 @@ import { computeFlatKCRootV10 as computeFlatKCRoot, computePrivateRootV10 as com
 import { pickPublishLifecycleHooks, type PublishLifecycleHooks } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { normalizeOptionalContextGraphId, prepareQueuedKnowledgeAssetVmPublishOptions, queuedKnowledgeAssetAccessEnvelope, INTERNAL_QUEUED_UPDATE_OPERATION } from './vm-publish-workflow-helpers.js';
-import type { VmPublishCapabilities } from './vm-publish-workflow.js';
+import { DKGAgentBase } from './dkg-agent-base.js';
 
-interface QueuedVmPublishCapabilities {
-  readonly agent: VmPublishCapabilities<
-    '_buildPrecomputedUpdateAttestationForSeal' | '_resolveInlineEncryption' | '_stampPointer' | '_stampPointerIfDivergedFromVm' | '_stampQueuedKnowledgeAssetVmPublishedLifecycle' | '_writeQueuedKnowledgeAssetVmPublishReceipt' | 'admitConfirmedCatalogPublicationV1' | 'createV10ACKProvider' | 'getContextGraphOnChainId' | 'gossip' | 'peerId' | 'publisher' | 'retireLegacySwmAfterVerifiedVmTwin' | 'store' | 'update'>;
-  readonly chain: DKGAgent['chain'];
-  readonly afterConfirmedGraphScopedVmPublishV1: OmitThisParameter<DKGAgent['afterConfirmedGraphScopedVmPublishV1']>;
-  readonly defaultAgentAddress: DKGAgent['defaultAgentAddress'];
-  readonly log: DKGAgent['log'];
-}
-
-export async function publishQueuedKnowledgeAssetVmPublish(
-    host: QueuedVmPublishCapabilities,
+export class QueuedVmPublishMethods extends DKGAgentBase {
+  async publishQueuedKnowledgeAssetVmPublish(
+    this: DKGAgent,
     inputRequest: KnowledgeAssetVmPublishRequest,
     publishOptions: PublishOptions,
     opts?: QueuedKnowledgeAssetVmPublishExecutionOptions,
   ): Promise<AsyncKnowledgeAssetVmPublishExecutionResult & { assertionUri: string; seal: AssertionSeal }> {
-    const { graphScopedRequest: request } = admitQueuedCatalogPublicationV1(host.agent, inputRequest);
+    const { graphScopedRequest: request } = admitQueuedCatalogPublicationV1(this, inputRequest);
     const ctx = opts?.operationCtx ?? publishOptions.operationCtx ?? createOperationContext('publishFromSWM');
-    const publisher = opts?.publisherOverride ?? host.agent.publisher;
+    const publisher = opts?.publisherOverride ?? this.publisher;
     // GH#2270 PR-3 r4 — the cross-cutting execution hooks, gathered ONCE and threaded UNCHANGED
     // through whichever branch (create publish / update) executes the queued transaction. The
     // update branch used to name its forwarded fields one by one and simply omitted
@@ -65,7 +56,7 @@ export async function publishQueuedKnowledgeAssetVmPublish(
       request.kaUal,
       request.assertionVersion,
     );
-    const agentAddress = request.agentAddress ?? host.defaultAgentAddress ?? host.agent.peerId;
+    const agentAddress = request.agentAddress ?? this.defaultAgentAddress ?? this.peerId;
     const assertionUri = contextGraphAssertionUri(
       request.contextGraphId,
       agentAddress,
@@ -92,7 +83,7 @@ export async function publishQueuedKnowledgeAssetVmPublish(
       );
     }
 
-    await validateVmPublishDeployment(host, seal, 'publishQueuedKnowledgeAssetVmPublish');
+    await validateVmPublishDeployment(this.chain, seal, 'publishQueuedKnowledgeAssetVmPublish');
 
     const snapshotParts = await skolemizeKnowledgeAssetParts(
       publishOptions.quads.map((q) => ({ ...q, graph: '' })),
@@ -137,7 +128,7 @@ export async function publishQueuedKnowledgeAssetVmPublish(
       throw new Error(`Queued graph-scoped VM publish Merkle mismatch for ${graphScope.ual}`);
     }
 
-    const pointerRes = await host.agent.store.query(
+    const pointerRes = await this.store.query(
       `SELECT ?vm ?kaNum WHERE { GRAPH <${metaGraph}> {
         OPTIONAL { <${lifecycleUri}> <${VM_CURRENT_ASSERTION_PRED}> ?vm }
         OPTIONAL { <${lifecycleUri}> <${KA_ID_PRED}> ?kaNum }
@@ -177,18 +168,18 @@ export async function publishQueuedKnowledgeAssetVmPublish(
     }
     let result: PublishResult;
     const onChainCapable =
-      typeof host.chain.getEvmChainId === 'function' &&
-      typeof host.chain.getKnowledgeAssetsLifecycleAddress === 'function';
+      typeof this.chain.getEvmChainId === 'function' &&
+      typeof this.chain.getKnowledgeAssetsLifecycleAddress === 'function';
     let queuedOnChainContextGraphId: string | undefined;
 
     if (operationPlan.kind === 'update') {
     result = await executeSealedKnowledgeAssetVmUpdate({
-      host: host.agent, publisher, seal, packedKaId, contextGraphId: request.contextGraphId,
+      host: this, publisher, seal, packedKaId, contextGraphId: request.contextGraphId,
       publicQuads: snapshotQuads, privateQuads: snapshotPrivateQuads,
       privateRoot: snapshotPrivateRoot, scope: graphScope,
       updateOptions: { operationCtx: ctx, ...executionHooks, subGraphName: request.subGraphName,
         [INTERNAL_QUEUED_UPDATE_OPERATION]: { shareOperationId: request.shareOperationId,
-          publisherPeerId: publishOptions.publisherPeerId ?? host.agent.peerId },
+          publisherPeerId: publishOptions.publisherPeerId ?? this.peerId },
         ...queuedKnowledgeAssetAccessEnvelope(request) },
     });
     } else {
@@ -203,11 +194,11 @@ export async function publishQueuedKnowledgeAssetVmPublish(
       if (onChainCapable) {
         try {
           queuedOnChainContextGraphId = normalizeOptionalContextGraphId(
-            await host.agent.getContextGraphOnChainId(request.contextGraphId),
+            await this.getContextGraphOnChainId(request.contextGraphId),
           ) ?? queuedSnapshotOnChainContextGraphId;
         } catch (err) {
           if (!queuedSnapshotOnChainContextGraphId) throw err;
-          host.log.warn(
+          this.log.warn(
             ctx,
             `Could not verify queued on-chain cgId ${queuedSnapshotOnChainContextGraphId} for "${request.contextGraphId}" ` +
               `before async VM publish; using the immutable queued snapshot binding: ${
@@ -228,7 +219,7 @@ export async function publishQueuedKnowledgeAssetVmPublish(
       const publishBindingOptions = queuedOnChainContextGraphId
         ? { aeadBindingContextGraphId: queuedOnChainContextGraphId }
         : undefined;
-      const { encryptInlinePayload: resolvedEncryptInlinePayload, encryptInlineChunked: resolvedEncryptInlineChunked } = await host.agent._resolveInlineEncryption(
+      const { encryptInlinePayload: resolvedEncryptInlinePayload, encryptInlineChunked: resolvedEncryptInlineChunked } = await this._resolveInlineEncryption(
         request.contextGraphId, request.subGraphName, undefined, undefined, publishBindingOptions,
       );
       // #1670 — finalized V2 private assertions seal only the exact submitted
@@ -256,7 +247,7 @@ export async function publishQueuedKnowledgeAssetVmPublish(
         contextGraphId: request.contextGraphId,
         quads: queuedPublishPreparation.quads,
         privateQuads: snapshotPrivateQuads.length > 0 ? snapshotPrivateQuads : undefined,
-        publisherPeerId: publishOptions.publisherPeerId ?? host.agent.peerId,
+        publisherPeerId: publishOptions.publisherPeerId ?? this.peerId,
         subGraphName: request.subGraphName,
         contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
         kaUal: graphScope.ual,
@@ -271,9 +262,9 @@ export async function publishQueuedKnowledgeAssetVmPublish(
         // construction.
         ...executionHooks,
         skipContextGraphEnsure: true,
-        v10ACKProvider: publishOptions.v10ACKProvider ?? host.agent.createV10ACKProvider(request.contextGraphId, {
+        v10ACKProvider: publishOptions.v10ACKProvider ?? this.createV10ACKProvider(request.contextGraphId, {
           shareOperationId: request.shareOperationId,
-          publisherPeerId: publishOptions.publisherPeerId ?? host.agent.peerId,
+          publisherPeerId: publishOptions.publisherPeerId ?? this.peerId,
           kaUal: request.kaUal,
           assertionVersion: request.assertionVersion,
           accessPolicy: request.accessPolicy ?? 'ownerOnly',
@@ -307,10 +298,11 @@ export async function publishQueuedKnowledgeAssetVmPublish(
       request, seal, result, operationPlan, effectiveAuthor: agentAddress,
       snapshotPrivateRoot, queuedOnChainContextGraphId, onChainCapable, ctx,
     }, {
-      agent: host.agent, publisher, log: host.log,
-      observeConfirmedCatalog: host.afterConfirmedGraphScopedVmPublishV1,
+      agent: this, publisher, log: this.log,
+      observeConfirmedCatalog: input => this.afterConfirmedGraphScopedVmPublishV1(input),
       onPostConfirmationStep: opts?.onPostConfirmationStep,
     });
 
     return { ...finalized, assertionUri, seal };
   }
+}

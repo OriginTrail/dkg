@@ -1,5 +1,4 @@
 import type { DKGAgent } from './dkg-agent.js';
-// SPDX-License-Identifier: Apache-2.0
 import { stampVmPublishProvenance } from './vm-publish-lifecycle.js';
 import { executeSealedKnowledgeAssetVmUpdate, validateVmPublishDeployment } from './vm-publish-workflow.js';
 import { retireLegacySwmAfterConfirmedLocalPublish } from './queued-publish-finalization.js';
@@ -9,26 +8,17 @@ import { contextGraphMetaUri, assertionLifecycleUri, contextGraphAssertionUri, c
 import { GraphManager, PrivateContentStore, type SharedMemoryGraphScope } from '@origintrail-official/dkg-storage';
 import { computeFlatKCRootV10 as computeFlatKCRoot, computePrivateRootV10 as computePrivateRoot, skolemizeKnowledgeAssetParts, resolveKnowledgeAssetWorkspaceHead, type PublishResult, KA_ID_PRED, VM_CURRENT_ASSERTION_PRED } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
+import { DKGAgentBase } from './dkg-agent-base.js';
 
-import type { VmPublishCapabilities } from './vm-publish-workflow.js';
-
-interface FinalizedVmPublishCapabilities {
-  readonly agent: VmPublishCapabilities<
-    '_stampPointer' | '_stampPointerIfDivergedFromVm' | '_buildPrecomputedUpdateAttestationForSeal' | '_loadSelectedSWMQuads' | 'admitConfirmedCatalogPublicationV1' | 'publishFromSharedMemory' | 'publisher' | 'resolveFinalizedAssertionPublishAuthor' | 'retireLegacySwmAfterVerifiedVmTwin' | 'store' | 'update'>;
-  readonly chain: DKGAgent['chain'];
-  readonly afterConfirmedGraphScopedVmPublishV1: OmitThisParameter<DKGAgent['afterConfirmedGraphScopedVmPublishV1']>;
-  readonly log: DKGAgent['log'];
-  readonly publishedNamedKaVmLifecycleWriter: DKGAgent['publishedNamedKaVmLifecycleWriter'];
-}
-
-export async function publishFromFinalizedAssertion(host: FinalizedVmPublishCapabilities,
+export class FinalizedVmPublishMethods extends DKGAgentBase {
+  async publishFromFinalizedAssertion(this: DKGAgent,
     contextGraphId: string,
     name: string,
     opts?: FinalizedAssertionVmPublishOptions,
   ): Promise<PublishResult & { assertionUri: string; seal: AssertionSeal }> {
-    const catalogObligationRequired = host.agent.admitConfirmedCatalogPublicationV1({ contextGraphId, assertionCoordinate: name, subGraphName: opts?.subGraphName });
-    const agentAddress = await host.agent.resolveFinalizedAssertionPublishAuthor(contextGraphId, name, opts);
-    const publisher = opts?.publisherOverride ?? host.agent.publisher;
+    const catalogObligationRequired = this.admitConfirmedCatalogPublicationV1({ contextGraphId, assertionCoordinate: name, subGraphName: opts?.subGraphName });
+    const agentAddress = await this.resolveFinalizedAssertionPublishAuthor(contextGraphId, name, opts);
+    const publisher = opts?.publisherOverride ?? this.publisher;
     const assertionUri = contextGraphAssertionUri(
       contextGraphId,
       agentAddress,
@@ -38,7 +28,7 @@ export async function publishFromFinalizedAssertion(host: FinalizedVmPublishCapa
     const metaGraph = contextGraphMetaUri(contextGraphId);
 
     // 1. Read the seal from _meta.
-    const metaResult = await host.agent.store.query(
+    const metaResult = await this.store.query(
       `CONSTRUCT { <${assertionUri}> ?p ?o } WHERE { GRAPH <${metaGraph}> { <${assertionUri}> ?p ?o } }`,
       { source: 'agent.vmPublish.seal' },
     );
@@ -71,7 +61,7 @@ export async function publishFromFinalizedAssertion(host: FinalizedVmPublishCapa
     //    points at. This is the cross-deployment safety the EIP-712
     //    domain is buying us; surface as an early 4xx-equivalent
     //    rather than a tx revert.
-    await validateVmPublishDeployment(host, seal, 'publishFromFinalizedAssertion');
+    await validateVmPublishDeployment(this.chain, seal, 'publishFromFinalizedAssertion');
 
     // #1116 (round 9, reviewer 🔴 #1/#2) — MARKER GATE. A valid seal is no longer
     // SUFFICIENT to publish: it must be backed by a LIVE complete full share
@@ -101,8 +91,8 @@ export async function publishFromFinalizedAssertion(host: FinalizedVmPublishCapa
     // stores may not have a workspace head, so confirmation remains valid
     // without installing an over-broad tombstone for those records.
     const rfc64WorkspaceHead = await resolveKnowledgeAssetWorkspaceHead({
-      store: host.agent.store,
-      graphManager: new GraphManager(host.agent.store),
+      store: this.store,
+      graphManager: new GraphManager(this.store),
       contextGraphId,
       kaUal: graphScope.ual,
       subGraphName: opts?.subGraphName,
@@ -130,7 +120,7 @@ export async function publishFromFinalizedAssertion(host: FinalizedVmPublishCapa
     // "Complexity C" path (resolveUalByBatchId / update-handler.ts) is
     // untouched.
     const lifecycleUri = assertionLifecycleUri(contextGraphId, agentAddress, name, opts?.subGraphName);
-    const pointerRes = await host.agent.store.query(
+    const pointerRes = await this.store.query(
       `SELECT ?vm ?kaNum WHERE { GRAPH <${metaGraph}> {
         OPTIONAL { <${lifecycleUri}> <${VM_CURRENT_ASSERTION_PRED}> ?vm }
         OPTIONAL { <${lifecycleUri}> <${KA_ID_PRED}> ?kaNum }
@@ -177,13 +167,13 @@ export async function publishFromFinalizedAssertion(host: FinalizedVmPublishCapa
         kaNumber: BigInt(graphScope.kaNumber),
       },
     };
-    const scopedSwmQuads = await host.agent._loadSelectedSWMQuads(
+    const scopedSwmQuads = await this._loadSelectedSWMQuads(
       contextGraphId,
       'all',
       opts?.subGraphName,
       sharedMemoryScope,
     );
-    const privateStore = new PrivateContentStore(host.agent.store, new GraphManager(host.agent.store));
+    const privateStore = new PrivateContentStore(this.store, new GraphManager(this.store));
     const scopedPrivateQuads = await privateStore.getKnowledgeAssetPrivateTriples(
       contextGraphId,
       graphScope,
@@ -244,7 +234,7 @@ export async function publishFromFinalizedAssertion(host: FinalizedVmPublishCapa
     let result: PublishResult;
     if (operationPlan.kind === 'update') {
     result = await executeSealedKnowledgeAssetVmUpdate({
-      host: host.agent, publisher, seal, packedKaId, contextGraphId,
+      host: this, publisher, seal, packedKaId, contextGraphId,
       publicQuads: canonicalSwmQuads, privateQuads: canonicalPrivateQuads,
       privateRoot: privateMerkleRoot, scope: graphScope,
       updateOptions: { operationCtx: opts?.operationCtx, onPhase: opts?.onPhase, subGraphName: opts?.subGraphName },
@@ -265,7 +255,7 @@ export async function publishFromFinalizedAssertion(host: FinalizedVmPublishCapa
             graphScope.ual,
             graphScope.assertionVersion,
           );
-          await retireLegacySwmAfterConfirmedLocalPublish(host.agent, host.log,
+          await retireLegacySwmAfterConfirmedLocalPublish(this, this.log,
             contextGraphId,
             graphScope.ual,
             graphScope.assertionVersion,
@@ -273,7 +263,7 @@ export async function publishFromFinalizedAssertion(host: FinalizedVmPublishCapa
             opts?.operationCtx ?? createOperationContext('publishFromSWM'),
           );
         } catch (err) {
-          host.log.warn(
+          this.log.warn(
             opts?.operationCtx ?? createOperationContext('publishFromSWM'),
             `Failed to clear SWM after confirmed update of <${lifecycleUri}>: ` +
               (err instanceof Error ? err.message : String(err)),
@@ -284,10 +274,10 @@ export async function publishFromFinalizedAssertion(host: FinalizedVmPublishCapa
       // Stamp UPDATE provenance + re-stamp VM/WM pointers to the new merkle.
       if (result.status === 'confirmed' || result.status === 'tentative') {
         try {
-          await stampVmPublishProvenance(host.agent, { lifecycleUri, metaGraph,
+          await stampVmPublishProvenance(this, { lifecycleUri, metaGraph,
             merkleRoot: newMerkleHexBare, priorAssertion: operationPlan.vmCurrentAssertion });
         } catch (err) {
-          host.log.warn(
+          this.log.warn(
             opts?.operationCtx ?? createOperationContext('publishFromSWM'),
             `Failed to stamp update provenance for <${lifecycleUri}>: ` +
               (err instanceof Error ? err.message : String(err)),
@@ -295,7 +285,7 @@ export async function publishFromFinalizedAssertion(host: FinalizedVmPublishCapa
         }
       }
     } else {
-        result = await host.agent.publishFromSharedMemory(
+        result = await this.publishFromSharedMemory(
         contextGraphId,
         'all',
         {
@@ -341,9 +331,9 @@ export async function publishFromFinalizedAssertion(host: FinalizedVmPublishCapa
             blockNumber: BigInt(result.onChainResult.blockNumber ?? 0),
             kaId: result.onChainResult.batchId ?? 0n,
           });
-          await host.agent.store.insert(receiptQuads);
+          await this.store.insert(receiptQuads);
         } catch (err) {
-          host.log.warn(
+          this.log.warn(
             opts?.operationCtx ?? createOperationContext('publishFromSWM'),
             `Failed to write publish receipt for <${assertionUri}>: ` +
               (err instanceof Error ? err.message : String(err)),
@@ -369,14 +359,14 @@ export async function publishFromFinalizedAssertion(host: FinalizedVmPublishCapa
     // it, and this idempotent re-stamp is a no-op.)
     if (result.status === 'confirmed' || result.status === 'tentative') {
       try {
-        await host.publishedNamedKaVmLifecycleWriter({
+        await this.publishedNamedKaVmLifecycleWriter({
           contextGraphId, agentAddress, name, subGraphName: opts?.subGraphName,
           publishedUal: result.ual || undefined, merkleRoot: newMerkleHexBare,
           // Tentative results do not yet own a durable VM graph.
           packedKaId: result.status === 'confirmed' && result.onChainResult ? packedKaId : undefined,
         });
       } catch (err) {
-        host.log.warn(
+        this.log.warn(
           opts?.operationCtx ?? createOperationContext('publishFromSWM'),
           `Failed to stamp VM lifecycle marker for <${lifecycleUri}>: ` +
             (err instanceof Error ? err.message : String(err)),
@@ -396,7 +386,7 @@ export async function publishFromFinalizedAssertion(host: FinalizedVmPublishCapa
       try {
         await publisher.clearSwmShareComplete(contextGraphId, name, agentAddress, opts?.subGraphName);
       } catch (err) {
-        host.log.warn(
+        this.log.warn(
           opts?.operationCtx ?? createOperationContext('publishFromSWM'),
           `Failed to clear swmShareComplete after confirmed publish of <${lifecycleUri}>: ` +
             (err instanceof Error ? err.message : String(err)),
@@ -404,7 +394,7 @@ export async function publishFromFinalizedAssertion(host: FinalizedVmPublishCapa
       }
     }
 
-    await host.afterConfirmedGraphScopedVmPublishV1({
+    await this.afterConfirmedGraphScopedVmPublishV1({
       status: result.status,
       confirmedTransaction: result.onChainResult,
       contextGraphId, catalogObligationRequired,
@@ -419,3 +409,4 @@ export async function publishFromFinalizedAssertion(host: FinalizedVmPublishCapa
 
     return { ...result, assertionUri, seal };
   }
+}

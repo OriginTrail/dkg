@@ -1,8 +1,4 @@
-import type { FinalizedAssertionVmPublishIntentOptions, QueuedKnowledgeAssetVmPublishExecutionOptions } from './internal/knowledge-asset-vm-publish-request.js';
 // SPDX-License-Identifier: Apache-2.0
-import { resolveFinalizedAssertionVmPublishIntent, preflightQueuedKnowledgeAssetVmPublishExecution } from './vm-publish-intent.js';
-import { publishQueuedKnowledgeAssetVmPublish } from './vm-publish-queued.js';
-import { publishFromFinalizedAssertion } from './vm-publish-finalized.js';
 import { updateAttestationNotCustodialError, versionGapError, normalizeOptionalContextGraphId, INTERNAL_ROOTLESS_UPDATE_ORIGIN, INTERNAL_QUEUED_UPDATE_OPERATION, resolveCuratedV2CatalogCapability } from './vm-publish-workflow-helpers.js';
 export { resolveCuratedV2CatalogCapability, prepareQueuedKnowledgeAssetVmPublishOptions, queuedKnowledgeAssetAccessEnvelope } from './vm-publish-workflow-helpers.js';
 import { readFinalizeLifecycle, readFinalizeKaNumber } from './assertion-finalize-lifecycle.js';
@@ -31,7 +27,7 @@ import { retireLegacySwmAfterConfirmedLocalPublish } from './queued-publish-fina
 import { buildInlinePayload, buildInlineChunked } from './internal/curated-inline-encryption.js';
 import { createContextGraphAuthorityError } from './internal/context-graph-authority/context-graph-authority.js';
 import { isAdmittedContextGraphSubscription } from './context-graph-subscription-policy.js';
-import { isGraphScopedKnowledgeAssetVmPublishRequest, assertionSealFromQueuedKnowledgeAssetVmPublishRequest, type FinalizedAssertionVmPublishOptions } from './internal/knowledge-asset-vm-publish-request.js';
+import { isGraphScopedKnowledgeAssetVmPublishRequest, assertionSealFromQueuedKnowledgeAssetVmPublishRequest } from './internal/knowledge-asset-vm-publish-request.js';
 export { type KnowledgeAssetVmPublishRequestWithoutIntentKey, createKnowledgeAssetVmPublishIntentKey } from './internal/knowledge-asset-vm-publish-request.js';
 import { randomUUID } from 'node:crypto';
 import { assertConfirmedCatalogPublicationAdmissionV1 } from './internal/confirmed-catalog-obligation.js';
@@ -43,7 +39,7 @@ import { operationalSigningOf, type AuthorSigner, type CreateOnChainContextGraph
 import { signAuthorTypedDataCompact, type WorkspaceGossipSigner } from './external-author-signing.js';
 import { externalAuthorSignerFor, heldAuthorSigner, registeredAgentAuthorSigner } from './author-signer.js';
 import { nodeHeldAuthorEnabled, nodeHeldDefaultAuthor, nodeHeldRosterSender } from './node-held-author.js';
-import { DKGPublisher, computeFlatKCRootV10 as computeFlatKCRoot, computePrivateRootV10 as computePrivateRoot, skolemizeKnowledgeAssetParts, assertNoKnowledgeAssetPayloadNamedGraphs, assertValidPrecomputedUpdateAttestation, isReservedSubject, canonicalPublishPayload, generatedPrivateCatalogTripleKeys, resolveKnowledgeAssetOperationPublicQuads, KnowledgeAssetOperationPublicSnapshotNotFoundError, TripleStoreAsyncLiftPublisher, type PublishOptions, type UpdateOptions, type PublishResult, type AsyncKnowledgeAssetVmPublishExecutionResult, type PhaseCallback, type CASCondition, KA_ID_PRED, RESERVED_UAL_PRED, WM_CURRENT_ASSERTION_PRED, SWM_CURRENT_ASSERTION_PRED, VM_CURRENT_ASSERTION_PRED, type KnowledgeAssetVmPublishRequest, type AsyncKnowledgeAssetVmPublishPreflightResult, type AsyncKnowledgeAssetVmPublishRecoveryInput, createResolveCurrentWorkspaceGossipPayload, parseEncodedWorkspaceGossipPayload, type ConfirmWorkspaceGossipBeforeCommit, type EncodedWorkspaceGossipPayload, type PrepareWorkspaceGossip } from '@origintrail-official/dkg-publisher';
+import { DKGPublisher, computeFlatKCRootV10 as computeFlatKCRoot, computePrivateRootV10 as computePrivateRoot, skolemizeKnowledgeAssetParts, assertNoKnowledgeAssetPayloadNamedGraphs, assertValidPrecomputedUpdateAttestation, isReservedSubject, canonicalPublishPayload, generatedPrivateCatalogTripleKeys, resolveKnowledgeAssetOperationPublicQuads, KnowledgeAssetOperationPublicSnapshotNotFoundError, TripleStoreAsyncLiftPublisher, type PublishOptions, type UpdateOptions, type PublishResult, type PhaseCallback, type CASCondition, KA_ID_PRED, RESERVED_UAL_PRED, WM_CURRENT_ASSERTION_PRED, SWM_CURRENT_ASSERTION_PRED, VM_CURRENT_ASSERTION_PRED, type KnowledgeAssetVmPublishRequest, type AsyncKnowledgeAssetVmPublishRecoveryInput, createResolveCurrentWorkspaceGossipPayload, parseEncodedWorkspaceGossipPayload, type ConfirmWorkspaceGossipBeforeCommit, type EncodedWorkspaceGossipPayload, type PrepareWorkspaceGossip } from '@origintrail-official/dkg-publisher';
 import { pickPublishLifecycleHooks, type PublishLifecycleHooks } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { join } from 'node:path';
@@ -4109,41 +4105,6 @@ export class PublishMethods extends DKGAgentBase {
   }
 
   /**
-   * RFC-001 §9.x — publish a previously-finalized assertion to the
-   * verifiable-memory chain.
-   *
-   * Reads the seal from `_meta`, plumbs the seal's
-   * `(merkleRoot, authorAddress, signature, schemeVersion)` into the
-   * publisher as `precomputedAttestation`, and lets
-   * `publishFromSharedMemory` handle everything else (CG registration
-   * check, ACK collection, on-chain submission, post-confirmation
-   * cleanup).
-   *
-   * Pre-condition: the assertion's quads have already been promoted
-   * into SWM via `assertion.promote()`. The publisher pulls quads
-   * from the canonical CG `_shared-memory` graph; if the assertion
-   * hasn't been promoted yet, publish will see an empty/wrong quad
-   * set and the merkleRoot sanity check inside `publish()` will fire.
-   */
-  async resolveFinalizedAssertionVmPublishIntent(this: DKGAgent,
-    contextGraphId: string,
-    name: string,
-    opts?: FinalizedAssertionVmPublishIntentOptions,
-  ): Promise<KnowledgeAssetVmPublishRequest> {
-    const getAgent = () => this;
-    return resolveFinalizedAssertionVmPublishIntent({
-        _canReSignUpdateAttestationForAuthor: (...args) => this._canReSignUpdateAttestationForAuthor(...args),
-        _nextUpdateVersionOrUndefined: (...args) => this._nextUpdateVersionOrUndefined(...args),
-        admitConfirmedCatalogPublicationV1: (...args) => this.admitConfirmedCatalogPublicationV1(...args),
-        get assertion() { return getAgent().assertion; },
-        getCustodialAgentPrivateKey: (...args) => this.getCustodialAgentPrivateKey(...args),
-        get publisher() { return getAgent().publisher; },
-        resolveFinalizedAssertionPublishAuthor: (...args) => this.resolveFinalizedAssertionPublishAuthor(...args),
-        get store() { return getAgent().store; }
-      }, contextGraphId, name, opts);
-  }
-
-  /**
    * GH#2958 — the version a finalized update of this KA must carry, read from the SAME confirmed
    * record `update()` validates, so the number a draft is sealed with and the number `update()`
    * demands cannot disagree. `undefined` when that record cannot answer (not materialized here,
@@ -4183,21 +4144,6 @@ export class PublishMethods extends DKGAgentBase {
     return preflightKnowledgeAssetVmPublishSnapshot({
       store: this.store, publicSnapshotStore: this.publicSnapshotStore, log: this.log, request,
     });
-  }
-
-  async preflightQueuedKnowledgeAssetVmPublishExecution(
-    this: DKGAgent,
-    inputRequest: KnowledgeAssetVmPublishRequest,
-    opts?: { publisherOverride?: DKGPublisher },
-  ): Promise<AsyncKnowledgeAssetVmPublishPreflightResult> {
-    const getAgent = () => this;
-    return preflightQueuedKnowledgeAssetVmPublishExecution({ agent: {
-        admitConfirmedCatalogPublicationV1: (...args) => this.admitConfirmedCatalogPublicationV1(...args),
-        get assertion() { return getAgent().assertion; },
-        get peerId() { return getAgent().peerId; },
-        get publisher() { return getAgent().publisher; },
-        get store() { return getAgent().store; }
-      }, get defaultAgentAddress() { return getAgent().defaultAgentAddress; } }, inputRequest, opts);
   }
 
   async repairPublishedKnowledgeAssetDescriptor(this: DKGAgent, input: PublishedDescriptorRepairInput) {
@@ -4598,54 +4544,7 @@ export class PublishMethods extends DKGAgentBase {
     );
   }
 
-  async publishQueuedKnowledgeAssetVmPublish(
-    this: DKGAgent,
-    inputRequest: KnowledgeAssetVmPublishRequest,
-    publishOptions: PublishOptions,
-    opts?: QueuedKnowledgeAssetVmPublishExecutionOptions,
-  ): Promise<AsyncKnowledgeAssetVmPublishExecutionResult & { assertionUri: string; seal: AssertionSeal }> {
-    const getAgent = () => this;
-    return publishQueuedKnowledgeAssetVmPublish({ agent: {
-        _buildPrecomputedUpdateAttestationForSeal: (...args) => this._buildPrecomputedUpdateAttestationForSeal(...args),
-        _resolveInlineEncryption: (...args) => this._resolveInlineEncryption(...args),
-        _stampPointer: (...args) => this._stampPointer(...args),
-        _stampPointerIfDivergedFromVm: (...args) => this._stampPointerIfDivergedFromVm(...args),
-        _stampQueuedKnowledgeAssetVmPublishedLifecycle: (...args) => this._stampQueuedKnowledgeAssetVmPublishedLifecycle(...args),
-        _writeQueuedKnowledgeAssetVmPublishReceipt: (...args) => this._writeQueuedKnowledgeAssetVmPublishReceipt(...args),
-        admitConfirmedCatalogPublicationV1: (...args) => this.admitConfirmedCatalogPublicationV1(...args),
-        createV10ACKProvider: (...args) => this.createV10ACKProvider(...args),
-        getContextGraphOnChainId: (...args) => this.getContextGraphOnChainId(...args),
-        get gossip() { return getAgent().gossip; },
-        get peerId() { return getAgent().peerId; },
-        get publisher() { return getAgent().publisher; },
-        retireLegacySwmAfterVerifiedVmTwin: (...args) => this.retireLegacySwmAfterVerifiedVmTwin(...args),
-        get store() { return getAgent().store; },
-        update: (...args) => this.update(...args)
-      }, afterConfirmedGraphScopedVmPublishV1: (...args) => this.afterConfirmedGraphScopedVmPublishV1(...args), get chain() { return getAgent().chain; }, get defaultAgentAddress() { return getAgent().defaultAgentAddress; }, get log() { return getAgent().log; } }, inputRequest, publishOptions, opts);
-  }
-
-  async publishFromFinalizedAssertion(this: DKGAgent,
-    contextGraphId: string,
-    name: string,
-    opts?: FinalizedAssertionVmPublishOptions,
-  ): Promise<PublishResult & { assertionUri: string; seal: AssertionSeal }> {
-    const getAgent = () => this;
-    return publishFromFinalizedAssertion({ agent: {
-        _stampPointer: (...args) => this._stampPointer(...args),
-        _stampPointerIfDivergedFromVm: (...args) => this._stampPointerIfDivergedFromVm(...args),
-        _buildPrecomputedUpdateAttestationForSeal: (...args) => this._buildPrecomputedUpdateAttestationForSeal(...args),
-        _loadSelectedSWMQuads: (...args) => this._loadSelectedSWMQuads(...args),
-        admitConfirmedCatalogPublicationV1: (...args) => this.admitConfirmedCatalogPublicationV1(...args),
-        publishFromSharedMemory: (...args) => this.publishFromSharedMemory(...args),
-        get publisher() { return getAgent().publisher; },
-        resolveFinalizedAssertionPublishAuthor: (...args) => this.resolveFinalizedAssertionPublishAuthor(...args),
-        retireLegacySwmAfterVerifiedVmTwin: (...args) => this.retireLegacySwmAfterVerifiedVmTwin(...args),
-        get store() { return getAgent().store; },
-        update: (...args) => this.update(...args)
-      }, afterConfirmedGraphScopedVmPublishV1: (...args) => this.afterConfirmedGraphScopedVmPublishV1(...args), get chain() { return getAgent().chain; }, get log() { return getAgent().log; }, get publishedNamedKaVmLifecycleWriter() { return getAgent().publishedNamedKaVmLifecycleWriter; } }, contextGraphId, name, opts);
-  }
-
-  private async afterConfirmedGraphScopedVmPublishV1(
+  async afterConfirmedGraphScopedVmPublishV1(
     this: DKGAgent,
     input: ConfirmedCatalogObligationInputV1,
   ): Promise<void> {

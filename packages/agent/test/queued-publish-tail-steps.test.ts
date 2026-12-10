@@ -1,3 +1,4 @@
+import { QueuedVmPublishMethods } from '../src/vm-publish-queued.js';
 /**
  * GH#3081 — the queued executor reports each step of its work after the confirmation as it ends,
  * in the order it runs them, so the queue's timing line can say where the executor's tail went.
@@ -157,7 +158,7 @@ function harness(options: {
   } as unknown as PublishOptions;
   const onPostConfirmationStep = options.observer ?? ((step: LiftJobTailStep) => { calls.push(`ended:${step}`); });
   const execute = (queued: KnowledgeAssetVmPublishRequest = request()) => (
-    PublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(host, queued, publishOptions, { onPostConfirmationStep })
+    QueuedVmPublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(host, queued, publishOptions, { onPostConfirmationStep })
   );
   return { calls, passedOn, execute, host };
 }
@@ -464,7 +465,7 @@ describe('the steps a queued executor reports after the confirmation', () => {
     expect(throwing.calls).toEqual(tail);
 
     const silent = harness();
-    const withoutObserver = PublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(
+    const withoutObserver = QueuedVmPublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(
       silent.host, request(), { contextGraphId: 'tail-steps', quads: QUADS, v10ACKProvider: async () => [] } as unknown as PublishOptions,
     );
     await expect(withoutObserver).resolves.toEqual(expected);

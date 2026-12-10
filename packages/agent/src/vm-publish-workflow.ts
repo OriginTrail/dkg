@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { DKGAgent } from './dkg-agent.js';
 
-/** Phase-local values and callbacks bound to their production receiver by the caller. */
-export type VmPublishCapabilities<K extends keyof DKGAgent> = {
-  readonly [P in K]: OmitThisParameter<DKGAgent[P]>;
-};
 
 import type { AssertionSeal } from '@origintrail-official/dkg-core';
 import type { PublishResult, DKGPublisher } from '@origintrail-official/dkg-publisher';
@@ -16,7 +12,7 @@ type UpdateOptions = NonNullable<Parameters<DKGAgent['update']>[4]>;
 
 /** Bind the shared sealed update envelope; each workflow owns its create/update decision. */
 export async function executeSealedKnowledgeAssetVmUpdate(input: {
-  host: VmPublishCapabilities<'_buildPrecomputedUpdateAttestationForSeal' | 'update'>;
+  host: DKGAgent;
   publisher: DKGPublisher;
   seal: AssertionSeal;
   packedKaId: bigint;
@@ -47,11 +43,11 @@ export async function executeSealedKnowledgeAssetVmUpdate(input: {
 }
 
 /** Bind both live and queued seals to the same deployment before any transaction. */
-export async function validateVmPublishDeployment(host: { readonly chain: DKGAgent['chain'] },
+export async function validateVmPublishDeployment(chain: DKGAgent['chain'],
   seal: AssertionSeal, source: 'publishQueuedKnowledgeAssetVmPublish' | 'publishFromFinalizedAssertion'): Promise<void> {
-  if (!host.chain.getEvmChainId || !host.chain.getKnowledgeAssetsLifecycleAddress) return;
-  const chainId = await host.chain.getEvmChainId();
-  const address = await host.chain.getKnowledgeAssetsLifecycleAddress();
+  if (!chain.getEvmChainId || !chain.getKnowledgeAssetsLifecycleAddress) return;
+  const chainId = await chain.getEvmChainId();
+  const address = await chain.getKnowledgeAssetsLifecycleAddress();
   if (chainId !== seal.chainId) {
     throw new Error(`${source}: seal binds chainId=${seal.chainId} but daemon is configured for chainId=${chainId}. `
       + (source === 'publishFromFinalizedAssertion' ? 'The author signature is not valid against this chain. ' : '')

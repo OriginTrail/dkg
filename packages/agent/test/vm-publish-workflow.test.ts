@@ -1,3 +1,7 @@
+import { VmPublishIntentMethods } from '../src/vm-publish-intent.js';
+import { FinalizedVmPublishMethods } from '../src/vm-publish-finalized.js';
+import { validateVmPublishDeployment } from '../src/vm-publish-workflow.js';
+import { QueuedVmPublishMethods } from '../src/vm-publish-queued.js';
 import { describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer, assertionLifecycleUri, buildAssertionSealQuads,
@@ -73,8 +77,8 @@ describe('shared named KA VM publication', () => {
         { subject: lifecycle, predicate: VM_CURRENT_ASSERTION_PRED, object: `"${prior}"`, graph: meta },
       ]);
       const output = mode === 'direct'
-        ? await host.publishFromFinalizedAssertion(contextGraphId, name)
-        : await host.publishQueuedKnowledgeAssetVmPublish(queued, { contextGraphId, quads } as PublishOptions);
+        ? await FinalizedVmPublishMethods.prototype.publishFromFinalizedAssertion.call(host, contextGraphId, name)
+        : await QueuedVmPublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(host, queued, { contextGraphId, quads } as PublishOptions);
       expect(output.status).toBe('confirmed');
       expect(update).toHaveBeenCalledExactlyOnceWith(kaId, contextGraphId, quads, [], expect.objectContaining({
         precomputedUpdateAttestation: attestation, kaUal: ual, assertionVersion: '2', publicTripleCount: 1,
@@ -92,5 +96,55 @@ describe('shared named KA VM publication', () => {
           <http://www.w3.org/ns/prov#wasRevisionOf> <${lifecycle}#assertion-${prior}> .
       } }`)).toMatchObject({ type: 'boolean', value: true });
     } finally { await store.close(); }
+  });
+});
+
+// Both entry points must reject a seal for another deployment before broadcast.
+describe('sealed publication deployment binding', () => {
+  it.each(['publishQueuedKnowledgeAssetVmPublish', 'publishFromFinalizedAssertion'] as const)('%s rejects a foreign chain or deployment', async source => {
+    const chain = { getEvmChainId: vi.fn(async () => 100n), getKnowledgeAssetsLifecycleAddress: vi.fn(async () => author) } as unknown as DKGAgent['chain'];
+    await expect(validateVmPublishDeployment(chain, seal, source)).rejects.toThrow('seal binds chainId=31337');
+    vi.mocked(chain.getEvmChainId!).mockResolvedValue(31337n);
+    vi.mocked(chain.getKnowledgeAssetsLifecycleAddress!).mockResolvedValue(`0x${'22'.repeat(20)}`);
+    await expect(validateVmPublishDeployment(chain, seal, source)).rejects.toThrow('seal binds KAv10=');
+    vi.mocked(chain.getKnowledgeAssetsLifecycleAddress!).mockResolvedValue(author.toUpperCase());
+    await expect(validateVmPublishDeployment(chain, seal, source)).resolves.toBeUndefined();
+  });
+});
+
+describe('queued publication rejects stale work before transaction execution', () => {
+  function host(history: unknown, shared = true): DKGAgent {
+    return Object.setPrototypeOf({ config: confirmedPublicationCatalogConfigV1(false), chain: {},
+      assertion: { history: vi.fn(async () => history) },
+      publisher: { hasSwmShareComplete: vi.fn(async () => shared), publish: vi.fn() },
+    }, PublishMethods.prototype) as DKGAgent;
+  }
+  it.each([
+    { history: undefined, reason: 'lifecycle record is no longer available' },
+    { history: { swmCurrentAssertion: prior }, reason: 'SWM pointer is' },
+    { history: { wmCurrentAssertion: prior }, reason: 'WM pointer is' },
+    { history: { vmCurrentAssertion: 'ef'.repeat(32) }, reason: 'VM pointer is' },
+  ])('refuses stale intent: $reason', async ({ history, reason }) => {
+    const agent = host(history);
+    await expect(VmPublishIntentMethods.prototype.preflightQueuedKnowledgeAssetVmPublishExecution.call(agent, queued))
+      .rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE', message: expect.stringContaining(reason) });
+    expect(agent.publisher.publish).not.toHaveBeenCalled();
+  });
+  it('refuses a retired share marker before loading queued content', async () => {
+    const agent = host({}, false);
+    await expect(VmPublishIntentMethods.prototype.preflightQueuedKnowledgeAssetVmPublishExecution.call(agent, queued))
+      .rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE', message: expect.stringContaining('full-share marker is no longer active') });
+    expect(agent.publisher.publish).not.toHaveBeenCalled();
+  });
+  it.each([
+    { request: { ...queued, sealMerkleRoot: `0x${prior}` }, content: quads, reason: 'inconsistent seal roots' },
+    { request: queued, content: [], reason: 'No queued shared-memory snapshot' },
+    { request: { ...queued, publicTripleCount: 2 }, content: quads, reason: 'triple-count mismatch' },
+  ])('refuses malformed queued execution: $reason', async ({ request, content, reason }) => {
+    const agent = host({});
+    await expect(QueuedVmPublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(agent,
+      request as KnowledgeAssetVmPublishRequest, { contextGraphId, quads: content } as PublishOptions))
+      .rejects.toThrow(reason);
+    expect(agent.publisher.publish).not.toHaveBeenCalled();
   });
 });
