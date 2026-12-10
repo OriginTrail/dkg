@@ -281,7 +281,7 @@ describe('subscribing a Context Graph by its on-chain name hash', () => {
     await route.settled(body.catchup.jobId);
     expect(runs).toEqual([CLEARTEXT]);
     expect(agent.calls.metadataBootstrap).toEqual([
-      { id: CLEARTEXT, proof: { contextGraphId: CLEARTEXT, onChainId: '33' } },
+      { id: CLEARTEXT, proof: { contextGraphId: NAME_HASH, onChainId: '33' } },
     ]);
   });
 
@@ -307,7 +307,7 @@ describe('subscribing a Context Graph by its on-chain name hash', () => {
     expect(runs).toEqual([NAME_HASH, CLEARTEXT]);
     expect(agent.calls.metadataBootstrap).toEqual([
       { id: NAME_HASH, proof: { contextGraphId: NAME_HASH, onChainId: '33' } },
-      { id: CLEARTEXT, proof: { contextGraphId: CLEARTEXT, onChainId: '33' } },
+      { id: CLEARTEXT, proof: { contextGraphId: NAME_HASH, onChainId: '33' } },
     ]);
     expect(job.resolvedContextGraphId).toBe(CLEARTEXT);
     expect(route.catchupTracker.latestByContextGraph.get(CLEARTEXT)).toBe(body.catchup.jobId);

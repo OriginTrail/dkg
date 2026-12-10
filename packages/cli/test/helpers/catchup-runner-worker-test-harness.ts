@@ -129,7 +129,11 @@ export async function runWorkerCatchup(
           (result) => fakeCatchupParentPort.emitMessage({
             type: 'invoke-result',
             invokeId: message.invokeId,
-            result,
+            // Legacy convenience fixtures describe a raw ordinary peer payload;
+            // the simulated host always emits the production discriminated wire shape.
+            result: message.method === 'syncSharedMemory' && result !== null
+              && typeof result === 'object' && !('kind' in result)
+              ? { kind: 'ordinary-shared-memory', shared: result } : result,
           }),
           (error: unknown) => fakeCatchupParentPort.emitMessage({
             type: 'invoke-result',
