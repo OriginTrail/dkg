@@ -45,12 +45,13 @@ describe('shared named KA VM publication', () => {
     const moved = await import('../src/vm-publish-workflow-helpers.js');
     expect(resolveCuratedV2CatalogCapability).toBe(moved.resolveCuratedV2CatalogCapability);
   });
-  it.each(['direct', 'queued'] as const)('%s update stamps the same lifecycle, provenance and exact cleanup', async mode => {
+  it.each(['direct', 'queued', 'direct-cleanup-failure'] as const)('%s update stamps the same lifecycle, provenance and exact cleanup', async mode => {
     const store = new OxigraphStore();
     const lifecycle = assertionLifecycleUri(contextGraphId, author, name);
     const assertion = contextGraphAssertionUri(contextGraphId, author, name);
     const meta = contextGraphMetaUri(contextGraphId);
     const clear = vi.fn(async () => true); const marker = vi.fn(async () => {});
+    const remainingClear = vi.fn(async () => { throw new Error('remaining cleanup unavailable'); });
     const attestation = { expectedMerkleRoot: root, authorAddress: author,
       signature: { r: seal.authorAttestationR, vs: seal.authorAttestationVS }, schemeVersion: 1 };
     const result: PublishResult = { kaId, ual, merkleRoot: root, kaManifest: [], status: 'confirmed',
@@ -62,7 +63,7 @@ describe('shared named KA VM publication', () => {
       config: confirmedPublicationCatalogConfigV1(false),
       log: { warn: vi.fn(), info: vi.fn() }, gossip: { publish: vi.fn(async () => {}) },
       publisher: { hasSwmShareComplete: async () => true, clearPublishedKnowledgeAssetSwm: clear,
-        clearSwmShareComplete: marker },
+        clearSwmShareComplete: marker, clearRemainingSharedMemory: remainingClear },
       resolveFinalizedAssertionPublishAuthor: async () => author,
       _loadSelectedSWMQuads: async () => quads,
       _buildPrecomputedUpdateAttestationForSeal: async () => attestation,
@@ -76,17 +77,23 @@ describe('shared named KA VM publication', () => {
         ...buildAssertionSealQuads({ ...seal, assertionUri: assertion, metaGraph: meta }),
         { subject: lifecycle, predicate: VM_CURRENT_ASSERTION_PRED, object: `"${prior}"`, graph: meta },
       ]);
-      const output = mode === 'direct'
-        ? await FinalizedVmPublishMethods.prototype.publishFromFinalizedAssertion.call(host, contextGraphId, name)
-        : await QueuedVmPublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(host, queued, { contextGraphId, quads } as PublishOptions);
-      expect(output.status).toBe('confirmed');
+      const output = mode === 'queued'
+        ? QueuedVmPublishMethods.prototype.publishQueuedKnowledgeAssetVmPublish.call(host, queued, { contextGraphId, quads } as PublishOptions)
+        : FinalizedVmPublishMethods.prototype.publishFromFinalizedAssertion.call(host, contextGraphId, name,
+          { clearSharedMemoryAfter: mode === 'direct-cleanup-failure' });
+      if (mode === 'direct-cleanup-failure') {
+        await expect(output).rejects.toThrow('remaining cleanup unavailable');
+        expect(remainingClear).toHaveBeenCalledOnce();
+      } else {
+        expect((await output).status).toBe('confirmed');
+        expect(remainingClear).not.toHaveBeenCalled();
+      }
       expect(update).toHaveBeenCalledExactlyOnceWith(kaId, contextGraphId, quads, [], expect.objectContaining({
         precomputedUpdateAttestation: attestation, kaUal: ual, assertionVersion: '2', publicTripleCount: 1,
       }));
       expect(clear).toHaveBeenCalledExactlyOnceWith(contextGraphId, {
         kind: 'named-lifecycle', identity: { agentAddress: author, kaNumber: 7n },
       }, undefined, expect.any(Object), ual, '2');
-      expect(marker).toHaveBeenCalledExactlyOnceWith(contextGraphId, name, author, undefined);
       const expectedVm = contextGraphLayerUri(contextGraphId, MemoryLayer.VerifiableMemory, author, 7n);
       expect(await store.query(`ASK { GRAPH <${meta}> {
         <${lifecycle}> <${VM_CURRENT_ASSERTION_PRED}> "${ethers.hexlify(root).slice(2)}" ;
@@ -95,6 +102,7 @@ describe('shared named KA VM publication', () => {
           <http://dkg.io/ontology/assertionGraph> <${expectedVm}> ;
           <http://www.w3.org/ns/prov#wasRevisionOf> <${lifecycle}#assertion-${prior}> .
       } }`)).toMatchObject({ type: 'boolean', value: true });
+      expect(marker).toHaveBeenCalledExactlyOnceWith(contextGraphId, name, author, undefined);
     } finally { await store.close(); }
   });
 });

@@ -102,10 +102,6 @@ export function queuedKnowledgeAssetAccessEnvelope(
   };
 }
 
-export const INTERNAL_ROOTLESS_UPDATE_ORIGIN = Symbol('dkg-agent:internal-rootless-update-origin');
-
-export const INTERNAL_QUEUED_UPDATE_OPERATION = Symbol('dkg-agent:internal-queued-update-operation');
-
 export function resolveCuratedV2CatalogCapability(input: {
   contextGraphId: string;
   graphScoped: boolean;

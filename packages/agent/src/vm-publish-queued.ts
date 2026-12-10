@@ -8,7 +8,8 @@ import { contextGraphMetaUri, assertionLifecycleUri, contextGraphAssertionUri, c
 import { computeFlatKCRootV10 as computeFlatKCRoot, computePrivateRootV10 as computePrivateRoot, skolemizeKnowledgeAssetParts, type PublishOptions, type PublishResult, type AsyncKnowledgeAssetVmPublishExecutionResult, KA_ID_PRED, VM_CURRENT_ASSERTION_PRED, type KnowledgeAssetVmPublishRequest } from '@origintrail-official/dkg-publisher';
 import { pickPublishLifecycleHooks, type PublishLifecycleHooks } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
-import { normalizeOptionalContextGraphId, prepareQueuedKnowledgeAssetVmPublishOptions, queuedKnowledgeAssetAccessEnvelope, INTERNAL_QUEUED_UPDATE_OPERATION } from './vm-publish-workflow-helpers.js';
+import { normalizeOptionalContextGraphId, prepareQueuedKnowledgeAssetVmPublishOptions, queuedKnowledgeAssetAccessEnvelope } from './vm-publish-workflow-helpers.js';
+import { INTERNAL_QUEUED_UPDATE_OPERATION } from './internal/vm-update-markers.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
 
 export class QueuedVmPublishMethods extends DKGAgentBase {

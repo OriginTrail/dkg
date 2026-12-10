@@ -328,17 +328,6 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
       }
     }
 
-    // Exact scope owns published-root cleanup. A caller's explicit request to
-    // clear every remaining share is a separate family-wide destructive action
-    // that runs only after a confirmed publish/update.
-    if (result.status === 'confirmed' && opts?.clearSharedMemoryAfter === true) {
-      await publisher.clearRemainingSharedMemory(
-        contextGraphId,
-        opts?.subGraphName,
-        opts?.operationCtx ?? createOperationContext('publishFromSWM'),
-      );
-    }
-
     // OT-RFC-43 A2 (decision 2) — stamp the VM pointer on the lifecycle URN
     // together with update lineage and WM convergence.
     if (result.status === 'confirmed' || result.status === 'tentative') {
@@ -391,6 +380,17 @@ export class FinalizedVmPublishMethods extends DKGAgentBase {
       ctx: opts?.operationCtx ?? createOperationContext('publishFromSWM'),
       publicationLabel: 'publish',
     });
+
+    // Exact scope owns published-root cleanup. A caller's explicit request to
+    // clear every remaining share is a separate family-wide destructive action
+    // that runs only after a confirmed publish/update.
+    if (result.status === 'confirmed' && opts?.clearSharedMemoryAfter === true) {
+      await publisher.clearRemainingSharedMemory(
+        contextGraphId,
+        opts?.subGraphName,
+        opts?.operationCtx ?? createOperationContext('publishFromSWM'),
+      );
+    }
 
     return { ...result, assertionUri, seal };
   }

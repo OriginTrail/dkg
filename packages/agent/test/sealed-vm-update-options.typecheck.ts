@@ -1,6 +1,6 @@
 import type { SealedVmUpdateOptions } from '../src/vm-publish-workflow.js';
 import type { PublishLifecycleHooks } from '@origintrail-official/dkg-publisher';
-import { INTERNAL_QUEUED_UPDATE_OPERATION } from '../src/vm-publish-workflow-helpers.js';
+import { INTERNAL_QUEUED_UPDATE_OPERATION } from '../src/internal/vm-update-markers.js';
 declare const hooks: PublishLifecycleHooks;
 export const allowed: SealedVmUpdateOptions = { ...hooks, subGraphName: 'named', accessPolicy: 'ownerOnly',
   allowedPeers: [], [INTERNAL_QUEUED_UPDATE_OPERATION]: { shareOperationId: 'share', publisherPeerId: 'peer' } };
