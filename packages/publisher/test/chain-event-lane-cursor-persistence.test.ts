@@ -257,7 +257,7 @@ describe('ChainEventPoller cursor persistence', () => {
     const cursor = legacyCursorStore(5_000);
     const { adapter, filters } = makeChain({ head: 10_000, events: [] });
     const handler = makeHandler();
-    markPending(handler, false);
+    markPending(handler, false, 1_001);
     const poller = new ChainEventPoller({
       chain: adapter,
       publishHandler: handler,
@@ -269,14 +269,13 @@ describe('ChainEventPoller cursor persistence', () => {
     await poller.waitForCurrentPoll();
     await poller.stop();
 
-    // A live publish has no pre-restart history, so it must neither adopt the
-    // shared cursor (it would resume at 5_001 instead of one full RPC page back)
-    // nor advance it on behalf of lanes that do use it.
+    // The pending receipt owns its lower bound. An unrelated shared cursor
+    // must neither skip the receipt nor advance on behalf of other lanes.
     expect(cursor.loadCalls).toBe(0);
     expect(cursor.saved).toEqual([]);
     expect(filters).toHaveLength(1);
     expect(filters[0].eventTypes).toEqual(['KCCreated']);
-    // One full RPC page (MAX_RANGE = 9_000) back from head, not 5_001.
+    // The receipt bound, not the shared cursor plus one.
     expect(filters[0].fromBlock).toBe(1_001);
     expect(filters[0].toBlock).toBe(10_000);
   });
@@ -309,7 +308,7 @@ describe('ChainEventPoller cursor persistence', () => {
 
     markPending(handler, false);
     expect(contract()).toEqual({
-      publish: { kind: 'live-tail', legacyAggregateCursor: false },
+      publish: { kind: 'pending-confirmations', legacyAggregateCursor: false },
       allocatorReconcile: { kind: 'full-history', legacyAggregateCursor: false },
       contextGraphDiscovery: { kind: 'live-tail', legacyAggregateCursor: true },
       vmReconcile: { kind: 'live-tail', legacyAggregateCursor: true },
@@ -318,12 +317,12 @@ describe('ChainEventPoller cursor persistence', () => {
       profileEvents: { kind: 'live-tail', legacyAggregateCursor: true },
     });
 
-    // The publish lane is the reason the marker cannot be derived from `kind`:
-    // it flips both fields together when a restored journal entry appears.
+    // Restored publications use the same per-pending evidence, with safe
+    // history fallback when an older journal has no bound.
     markPending(handler, true);
     expect(contract()['publish']).toEqual({
-      kind: 'full-history',
-      legacyAggregateCursor: true,
+      kind: 'pending-confirmations',
+      legacyAggregateCursor: false,
     });
   });
 
@@ -373,7 +372,7 @@ describe('ChainEventPoller cursor persistence', () => {
     ]);
   });
 
-  it('lazy-restores a lane cursor when the lane becomes active after startup', async () => {
+  it('loads the newly active lane cursor but does not let it skip unknown pending work', async () => {
     const saved = new Map<ChainEventPollerLane, number>([
       ['publish', 12_000],
       ['contextGraphDiscovery', 50],
@@ -408,6 +407,6 @@ describe('ChainEventPoller cursor persistence', () => {
     expect(loadCalls).toContain('publish');
     const publishFilter = filters.find((f) => f.eventTypes.includes('KCCreated'));
     expect(publishFilter).toBeDefined();
-    expect(publishFilter!.fromBlock).toBe(12_001);
+    expect(publishFilter!.fromBlock).toBe(1);
   });
 });

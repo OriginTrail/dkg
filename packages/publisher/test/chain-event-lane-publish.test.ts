@@ -96,7 +96,7 @@ describe('ChainEventPoller publish', () => {
     expect(confirmed).toHaveLength(1);
   });
 
-  it('seeds a newly-active live publish lane near the current head after idle', async () => {
+  it('starts a newly-active live publish lane at its verified bound after idle', async () => {
     let head = 20_000_000;
     const { adapter, filters } = makeChain({
       head: () => head,
@@ -115,7 +115,7 @@ describe('ChainEventPoller publish', () => {
     ]);
 
     head = 20_000_050;
-    markPending(handler, false);
+    markPending(handler, false, 19_991_051);
     await (poller as unknown as { poll(): Promise<void> }).poll();
 
     const publishFilter = filters.find((f) => f.eventTypes.includes('KCCreated'));
@@ -124,7 +124,7 @@ describe('ChainEventPoller publish', () => {
     expect(publishFilter!.toBlock).toBe(20_000_050);
   });
 
-  it('scans a full page behind head for newly-active live publish confirmations', async () => {
+  it('scans from verified receipt evidence for newly-active live publish confirmations', async () => {
     const merkleRoot = '0x' + '00'.repeat(32);
     const oldCreate: ChainEvent = {
       type: 'KCCreated',
@@ -142,7 +142,7 @@ describe('ChainEventPoller publish', () => {
     };
     const { adapter, filters } = makeChain({ head: 10_000, events: [oldCreate] });
     const handler = makeHandler();
-    markPending(handler, false);
+    markPending(handler, false, 9000);
     const confirmed: unknown[] = [];
     (handler as unknown as { confirmByMerkleRoot: (...args: unknown[]) => Promise<boolean> }).confirmByMerkleRoot = async (...args) => {
       confirmed.push(args);
@@ -158,7 +158,7 @@ describe('ChainEventPoller publish', () => {
 
     expect(filters).toHaveLength(1);
     expect(filters[0].eventTypes).toEqual(['KCCreated']);
-    expect(filters[0].fromBlock).toBe(1001);
+    expect(filters[0].fromBlock).toBe(9000);
     expect(filters[0].toBlock).toBe(10_000);
     expect(confirmed).toHaveLength(1);
   });
@@ -199,7 +199,7 @@ describe('ChainEventPoller publish', () => {
     const { adapter, filters } = makeChain({ head: 2_000_000, events });
     const handler = makeHandler();
     markPending(handler, true);
-    markPending(handler, false);
+    markPending(handler, false, 1_999_950);
     const pending = (handler as unknown as {
       pendingPublishes: Map<string, { restoredFromJournal: boolean }>;
     }).pendingPublishes;
@@ -207,7 +207,7 @@ describe('ChainEventPoller publish', () => {
     (handler as unknown as { confirmByMerkleRoot: (...args: unknown[]) => Promise<boolean> }).confirmByMerkleRoot = async (merkleRoot) => {
       const root = merkleRoot as Uint8Array;
       confirmed.push(root[0]);
-      if (root[0] === 0x11) pending.delete('restored');
+      if (root[0] === 0x11) { pending.delete('restored'); (handler as unknown as { pendingRevision: number }).pendingRevision++; }
       if (root[0] === 0x22) pending.delete('live');
       return true;
     };
@@ -225,7 +225,7 @@ describe('ChainEventPoller publish', () => {
     expect(filters[0].fromBlock).toBe(1);
     expect(filters[0].toBlock).toBe(9000);
     expect(filters[1].eventTypes).toEqual(['KCCreated']);
-    expect(filters[1].fromBlock).toBe(1_991_001);
+    expect(filters[1].fromBlock).toBe(1_999_950);
     expect(filters[1].toBlock).toBe(2_000_000);
     expect(confirmed).toEqual([0x11, 0x22]);
   });

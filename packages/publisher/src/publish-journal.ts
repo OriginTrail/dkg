@@ -20,6 +20,8 @@ export interface JournalEntry {
   assertionVersion?: string;
   subGraphName?: string;
   createdAt: number;
+  /** Verified receipt height; absent legacy entries require a safe historical scan. */
+  confirmationBlockLowerBound?: number;
 }
 
 const JOURNAL_FILENAME = 'pending-publishes.json';

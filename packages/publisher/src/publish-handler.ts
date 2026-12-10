@@ -1,3 +1,5 @@
+import { pendingPublishJournalEntry, type PendingPublish } from './pending-publish.js';
+import { resolvePublishConfirmationBound, validPublishConfirmationBound } from './publish-confirmation-bound.js';
 import { hasValidGraphScopedContent, isGraphPublishAccessPolicy, resolveGraphPublishAccess } from './graph-publish-envelope.js';
 import type { TripleStore, Quad } from '@origintrail-official/dkg-storage';
 import { deleteByPatternWithoutCount, GraphManager, tryReplaceGraphAtomically } from '@origintrail-official/dkg-storage';
@@ -36,27 +38,6 @@ import { insertBoundedAgentRegistryMeta } from './agent-registry-meta-retention.
 import { skolemizeByEntity } from './auto-partition.js';
 import { PublishJournal, type JournalEntry } from './publish-journal.js';
 
-interface PendingPublish {
-  ual: string;
-  contextGraphId: string;
-  dataQuads: Quad[];
-  metadataQuads: Quad[];
-  timeout: ReturnType<typeof setTimeout>;
-  expectedPublisherAddress: string;
-  expectedMerkleRoot: Uint8Array;
-  expectedStartKAId: bigint;
-  expectedEndKAId: bigint;
-  expectedChainId: string;
-  rootEntities: string[];
-  createdAt: number;
-  restoredFromJournal: boolean;
-  graphScoped?: {
-    assertionVersion: string;
-    vmGraph: string;
-    swmGraph: string;
-    subGraphName?: string;
-  };
-}
 
 interface GraphScopedPublishRequest {
   scope: ReturnType<typeof createGraphKnowledgeAssetScope>;
@@ -159,6 +140,7 @@ export class PublishHandler {
   private readonly signingKey?: Uint8Array;
   private readonly nodeIdentityId?: bigint;
   private readonly pendingPublishes = new Map<string, PendingPublish>();
+  private pendingRevision = 0;
   private readonly log = new Logger('PublishHandler');
   private readonly journal?: PublishJournal;
 
@@ -198,6 +180,16 @@ export class PublishHandler {
       if (pending.restoredFromJournal) return true;
     }
     return false;
+  }
+
+  /** New pending work invalidates any scan that ran before it was accepted. */
+  get pendingConfirmationScan(): { fromBlock: number; revision: number } {
+    let fromBlock = Number.MAX_SAFE_INTEGER;
+    for (const pending of this.pendingPublishes.values()) {
+      const bound = pending.confirmationBlockLowerBound;
+      fromBlock = Math.min(fromBlock, validPublishConfirmationBound(bound) ? bound : 1);
+    }
+    return { fromBlock: fromBlock === Number.MAX_SAFE_INTEGER ? 1 : fromBlock, revision: this.pendingRevision };
   }
 
   /**
@@ -253,6 +245,7 @@ export class PublishHandler {
       this.log.info(opCtx, `Publish ${ual} already confirmed, skipping duplicate confirmation`);
       clearTimeout(pending.timeout);
       this.pendingPublishes.delete(ual);
+      this.pendingRevision++;
       this.persistJournal();
       return true;
     }
@@ -339,6 +332,7 @@ export class PublishHandler {
     }
 
     this.pendingPublishes.delete(ual);
+    this.pendingRevision++;
     this.persistJournal();
     return true;
   }
@@ -417,6 +411,9 @@ export class PublishHandler {
         }
       }
 
+      const confirmationBlockLowerBound = await resolvePublishConfirmationBound(
+        this.chainAdapter, request, computedMerkleRoot, startKAId, endKAId,
+      );
       this.log.info(ctx, `Merkle verification passed, storing ${quads.length} triples as tentative`);
       const dataGraph = this.graphManager.dataGraphUri(contextGraphId);
       const normalized = quads.map((q) => ({ ...q, graph: dataGraph }));
@@ -479,7 +476,9 @@ export class PublishHandler {
         rootEntities: manifest.map(m => m.rootEntity),
         createdAt: Date.now(),
         restoredFromJournal: false,
+        confirmationBlockLowerBound,
       });
+      this.pendingRevision++;
       this.persistJournal();
 
       // Track owned entities
@@ -579,6 +578,9 @@ export class PublishHandler {
       { status: 'tentative' },
     );
     const metaGraph = this.graphManager.metaGraphUri(request.contextGraphId);
+    const confirmationBlockLowerBound = await resolvePublishConfirmationBound(
+      this.chainAdapter, request, computedMerkleRoot, protoToBigInt(request.startKAId), protoToBigInt(request.endKAId),
+    );
     const applyOutcome = await withMaterializationLock(
       metaGraph,
       graphPublish.scope.ual,
@@ -651,6 +653,7 @@ export class PublishHandler {
           rootEntities: [],
           createdAt: Date.now(),
           restoredFromJournal: false,
+          confirmationBlockLowerBound,
           graphScoped: {
             assertionVersion: graphPublish.scope.assertionVersion,
             vmGraph,
@@ -658,6 +661,7 @@ export class PublishHandler {
             subGraphName: graphPublish.subGraphName,
           },
         });
+        this.pendingRevision++;
         this.persistJournal();
         return 'applied' as const;
       },
@@ -738,6 +742,7 @@ export class PublishHandler {
   ): Promise<void> {
     const ctx = createOperationContext('publish');
     this.pendingPublishes.delete(ual);
+    this.pendingRevision++;
     this.persistJournal();
     try {
       if (await this.isPublishConfirmed(ual, contextGraphId)) {
@@ -764,27 +769,7 @@ export class PublishHandler {
 
   private persistJournal(): void {
     if (!this.journal) return;
-    const entries: JournalEntry[] = [];
-    for (const p of this.pendingPublishes.values()) {
-      entries.push({
-        ual: p.ual,
-        contextGraphId: p.contextGraphId,
-        expectedPublisherAddress: p.expectedPublisherAddress,
-        expectedMerkleRoot: ethers.hexlify(p.expectedMerkleRoot),
-        expectedStartKAId: p.expectedStartKAId.toString(),
-        expectedEndKAId: p.expectedEndKAId.toString(),
-        expectedChainId: p.expectedChainId,
-        rootEntities: p.rootEntities,
-        ...(p.graphScoped
-          ? {
-              contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
-              assertionVersion: p.graphScoped.assertionVersion,
-              subGraphName: p.graphScoped.subGraphName,
-            }
-          : {}),
-        createdAt: p.createdAt,
-      });
-    }
+    const entries = [...this.pendingPublishes.values()].map(pendingPublishJournalEntry);
     this.journalWriteQueue = this.journalWriteQueue
       .then(() => this.journal!.save(entries))
       .catch((err) => {
@@ -854,6 +839,8 @@ export class PublishHandler {
         rootEntities: entry.rootEntities ?? [],
         createdAt: entry.createdAt,
         restoredFromJournal: true,
+        ...(validPublishConfirmationBound(entry.confirmationBlockLowerBound)
+          ? { confirmationBlockLowerBound: entry.confirmationBlockLowerBound } : {}),
         ...(entry.contentScopeVersion === GRAPH_KA_CONTENT_SCOPE_VERSION
           && entry.assertionVersion
           ? (() => {
@@ -879,6 +866,7 @@ export class PublishHandler {
             })()
           : {}),
       });
+      this.pendingRevision++;
       restored++;
     }
 
@@ -896,6 +884,7 @@ export class PublishHandler {
     const ctx = createOperationContext('publish');
     const pending = this.pendingPublishes.get(ual);
     this.pendingPublishes.delete(ual);
+    this.pendingRevision++;
     this.persistJournal();
 
     if (pending) {

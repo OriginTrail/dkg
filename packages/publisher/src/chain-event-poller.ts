@@ -319,18 +319,10 @@ export class ChainEventPoller {
         name: 'publish',
         enabled: () => this.publishHandler.hasPendingPublishes,
         eventTypes: () => ['KCCreated'],
-        cursorStrategy: () => this.publishHandler.hasRestoredPendingPublishes
-          ? { kind: 'full-history', legacyAggregateCursor: true }
-          : {
-            kind: 'live-tail',
-            // A live publish has no pre-restart history to recover, so it must
-            // stay out of the shared legacy cursor.
-            legacyAggregateCursor: false,
-            // A live publish can be activated after its KCCreated event is
-            // beyond the generic live-tail window on fast chains. Scan one
-            // full RPC page on activation without a genesis backfill.
-            liveSeedLookbackBlocks: ChainEventPoller.MAX_RANGE,
-          },
+        cursorStrategy: () => ({
+          kind: 'pending-confirmations', legacyAggregateCursor: false,
+          ...this.publishHandler.pendingConfirmationScan,
+        }),
         cadenceMs: this.intervalMs,
         dispatch: (event, ctx, signal) => this.handleBatchCreated(event, ctx, signal),
       },

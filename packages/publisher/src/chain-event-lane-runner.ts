@@ -29,6 +29,7 @@ export type ChainEventPollerLane =
 interface ChainEventPollerLaneState {
   lastBlock: number;
   headKnown: boolean;
+  pendingPublishRevision?: number;
   cursorStrategyKind?: ChainEventPollerLaneCursorStrategy['kind'];
   nextRunAtMs?: number;
   failureBackoffMs?: number;
@@ -37,16 +38,18 @@ interface ChainEventPollerLaneState {
 /**
  * Describes the cursor lifecycle for a lane as one explicit strategy.
  *
- * `legacyAggregateCursor` is required on both variants, and deliberately so.
- * It is not derivable from `kind`: the restored-publish lane is `full-history`
- * yet must keep reading the shared legacy cursor, while the live publish lane
- * is `live-tail` yet must stay out of it. It is also not safely omissible - an
- * omitted marker reads as opt-out in `loadPersistedLaneCursor`, and via the
- * `every(...)` in `legacyAggregateCursorToSave` a single opted-out lane zeroes
- * the aggregate save for every other active lane. Stating it per lane is what
- * makes that combination impossible to reach by accident.
+ * `legacyAggregateCursor` is explicit: a live tail can participate in the
+ * shared legacy cursor, while allocator history and pending confirmations do
+ * not. Pending confirmations own their lower bound and revision independently
+ * of unrelated saved cursors or the time at which the lane first activates.
  */
 export type ChainEventPollerLaneCursorStrategy =
+  | {
+    kind: 'pending-confirmations';
+    legacyAggregateCursor: false;
+    fromBlock: number;
+    revision: number;
+  }
   | {
     kind: 'full-history';
     legacyAggregateCursor: boolean;
@@ -436,6 +439,14 @@ export class ChainEventLaneRunner {
       return { lane, blockNumber: state.lastBlock, advanced: false };
     }
 
+    if (lane.cursorStrategy.kind === 'pending-confirmations'
+      && state.pendingPublishRevision !== lane.cursorStrategy.revision) {
+      // Acceptance/restoration can happen after this lane already passed the
+      // transaction. Never let an old cursor skip newly pending work.
+      state.lastBlock = Math.max(0, lane.cursorStrategy.fromBlock - 1);
+      state.headKnown = true;
+      state.pendingPublishRevision = lane.cursorStrategy.revision;
+    }
     this.applyCursorStrategyTransition(lane, head, ctx);
 
     let justSeeded = false;
@@ -601,7 +612,7 @@ export class ChainEventLaneRunner {
     const pastHead = state.lastBlock;
     state.lastBlock = lane.cursorStrategy.kind === 'live-tail'
       ? Math.max(0, head - this.liveSeedLookbackBlocks(lane.cursorStrategy))
-      : head;
+      : lane.cursorStrategy.kind === 'pending-confirmations' ? 0 : head;
     this.log.warn(
       ctx,
       `Poll lane ${lane.spec.name} cursor ${pastHead} is past chain head ${head}; reset to ${state.lastBlock}`,
@@ -724,7 +735,7 @@ export class ChainEventLaneRunner {
     const previousStrategyKind = state.cursorStrategyKind;
     state.cursorStrategyKind = lane.cursorStrategy.kind;
 
-    if (previousStrategyKind !== 'full-history' || lane.cursorStrategy.kind === 'full-history' || head == null) return;
+    if (previousStrategyKind !== 'full-history' || lane.cursorStrategy.kind !== 'live-tail' || head == null) return;
 
     const liveSeedBlock = Math.max(0, head - this.liveSeedLookbackBlocks(lane.cursorStrategy));
     if (state.lastBlock >= liveSeedBlock) return;

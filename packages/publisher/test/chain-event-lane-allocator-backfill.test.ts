@@ -51,7 +51,7 @@ describe('ChainEventPoller allocator backfill', () => {
     expect(cursor.saved).toEqual([]);
   });
 
-  it('restores a legacy pending-publish cursor without applying it to allocator backfill', async () => {
+  it('ignores an unrelated legacy cursor for unknown pending publishes and allocator backfill', async () => {
     const cursor = {
       loaded: 1_200_000 as number | undefined,
       saved: [] as number[],
@@ -80,8 +80,8 @@ describe('ChainEventPoller allocator backfill', () => {
       ['KCCreated'],
       ['KCCreated'],
     ]);
-    expect(filters[0].fromBlock).toBe(1_200_001);
-    expect(filters[0].toBlock).toBe(1_209_000);
+    expect(filters[0].fromBlock).toBe(1);
+    expect(filters[0].toBlock).toBe(9000);
     expect(filters[1].fromBlock).toBe(1);
     expect(filters[1].toBlock).toBe(9000);
     expect(cursor.saved).toEqual([]);

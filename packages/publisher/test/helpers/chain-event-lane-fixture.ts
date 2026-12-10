@@ -55,10 +55,10 @@ export function makeHandler(): PublishHandler {
   return new PublishHandler(new OxigraphStore(), new TypedEventBus());
 }
 
-export function markPending(handler: PublishHandler, restoredFromJournal: boolean): void {
+export function markPending(handler: PublishHandler, restoredFromJournal: boolean, confirmationBlockLowerBound?: number): void {
   (handler as unknown as { pendingPublishes: Map<string, unknown> }).pendingPublishes.set(
     restoredFromJournal ? 'restored' : 'live',
-    { expectedMerkleRoot: new Uint8Array(32), restoredFromJournal },
+    { expectedMerkleRoot: new Uint8Array(32), restoredFromJournal, confirmationBlockLowerBound },
   );
 }
 
