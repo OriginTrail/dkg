@@ -1,7 +1,8 @@
 /**
  * The daemon warns at start-up, before anything listens, when apiHost is not a
  * loopback address, and says so separately when that also opens CORS to every
- * origin.
+ * origin. On loopback it warns when CORS allows every origin while API
+ * authentication is off.
  *
  * Pattern: the shared mocked lifecycle fixture. `node:http`'s createServer is
  * mocked, so nothing really listens, and `DKGAgent.create` rejects with a
@@ -36,6 +37,18 @@ describe('apiExposureWarnings', () => {
     expect(apiExposureWarnings({ apiHost: '::' })).toHaveLength(1);
     const [, cors] = apiExposureWarnings({ apiHost: '192.168.1.20', corsOrigins: '*' });
     expect(cors).toMatch(/^corsOrigins is "\*"/);
+  });
+
+  it('warns on loopback only when CORS allows every origin while API authentication is off', () => {
+    const [only, ...rest] = apiExposureWarnings({ apiHost: '127.0.0.1', corsOrigins: '*', auth: { enabled: false } });
+    expect(only).toMatch(/^corsOrigins is "\*" and API authentication is off: any web page a browser opens may read/);
+    expect(rest).toEqual([]);
+    expect(apiExposureWarnings({ corsOrigins: '*', auth: { enabled: false } })).toHaveLength(1);
+    expect(apiExposureWarnings({ apiHost: '127.0.0.1', corsOrigins: '*', auth: { enabled: true } })).toEqual([]);
+    expect(apiExposureWarnings({ apiHost: '127.0.0.1', auth: { enabled: false } })).toEqual([]);
+    expect(apiExposureWarnings({
+      apiHost: 'localhost', corsOrigins: ['http://localhost:5173'], auth: { enabled: false },
+    })).toEqual([]);
   });
 });
 
@@ -83,5 +96,12 @@ describe('runDaemonInner with a public apiHost', () => {
     ]);
     expect(await warningsAtBoot({ apiHost: '127.0.0.1' })).toEqual([]);
     expect(await warningsAtBoot({})).toEqual([]);
+  });
+
+  it('logs the CORS warning on loopback when corsOrigins is "*" and API authentication is off', async () => {
+    expect(await warningsAtBoot({ apiHost: '127.0.0.1', corsOrigins: '*', auth: { enabled: false } })).toEqual([
+      expect.stringMatching(/^WARNING: corsOrigins is "\*" and API authentication is off/),
+    ]);
+    expect(await warningsAtBoot({ apiHost: '127.0.0.1', corsOrigins: '*' })).toEqual([]);
   });
 });

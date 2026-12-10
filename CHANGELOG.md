@@ -38,6 +38,34 @@ All notable changes to the DKG V10 node are documented here. The format is based
   which adds the consumer labels `publishingConviction.version` and
   `serviceSubscriptions.version`. Tools that pin its consumer labels should
   accept version 6.
+- The daemon refuses a request that can change state (any method but `GET`,
+  `HEAD` and `OPTIONS`) whose `Origin` header names an origin it doesn't
+  allow, with `403` and `code: "ORIGIN_NOT_ALLOWED"`. It allows an origin in
+  `corsOrigins`; the host the request was sent to, such as the node UI it
+  serves on any address; a page the browser marks `Sec-Fetch-Site:
+  same-origin`, such as the node UI behind a reverse proxy that rewrites
+  `Host`; and, with API authentication on or with `corsOrigins: "*"`, a
+  loopback page calling a loopback address, such as a development server on
+  another local port. `Origin: null` is refused. With `corsOrigins: "*"` and
+  API authentication on, every origin is allowed as before. Clients that send
+  no `Origin` header, such as the CLI, the SDKs, the MCP server and the agent
+  adapters, are not affected. A web page on another origin that changes state
+  through the API needs that origin in `corsOrigins`, and so does the node UI
+  behind a proxy that rewrites `Host` in a browser that doesn't send
+  `Sec-Fetch-Site`.
+- `corsOrigins` now decides which pages may change state through the API, as
+  well as which may read its answers. A `"null"` entry no longer allows
+  requests that change state. A browser extension that changes state through
+  the API needs its extension origin in `corsOrigins`.
+- With API authentication off, the daemon answers only requests whose `Host`
+  header names a loopback address (`localhost`, an address in 127.0.0.0/8 or
+  `[::1]`, with any port), whatever their method, and refuses any other with
+  `403` and `code: "HOST_NOT_LOOPBACK"`. A client that reaches such a node
+  under another name, such as `host.docker.internal` from a container or a
+  proxy that forwards its public `Host`, needs API authentication on.
+- With `corsOrigins: "*"` and API authentication off, the daemon logs a
+  `WARNING` at start-up: any web page may read the API's answers, and
+  requests that change state are accepted only as above.
 
 ### Fixed
 

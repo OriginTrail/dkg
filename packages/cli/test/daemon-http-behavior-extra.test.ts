@@ -397,6 +397,96 @@ describe('CLI-2 — CORS policy for /api/*', () => {
 });
 
 // ---------------------------------------------------------------------------
+// Origin and Host rules (src/daemon/request-origin-guard.ts). A truncated
+// JSON body answers 400 once a request reaches its route, so nothing changes.
+// ---------------------------------------------------------------------------
+
+const TRUNCATED_QUERY = Buffer.from('{"sparql":');
+
+describe('Origin rules for requests that change state, with API authentication on', () => {
+  it('refuses a POST from an origin that is not allowed, even with the node token', async () => {
+    const d = daemon!;
+    const res = await rawPost(d, '/api/query', TRUNCATED_QUERY, { Origin: 'https://other.example' });
+    expect(res.status).toBe(403);
+    expect(JSON.parse(res.body)).toMatchObject({ code: 'ORIGIN_NOT_ALLOWED' });
+    expect(res.headers['access-control-allow-origin']).toBeUndefined();
+    const fromNull = await rawPost(d, '/api/query', TRUNCATED_QUERY, { Origin: 'null' });
+    expect(fromNull.status).toBe(403);
+  });
+
+  it('passes POSTs without an Origin, from the node\'s own origin and from a loopback page', async () => {
+    const d = daemon!;
+    expect((await rawPost(d, '/api/query', TRUNCATED_QUERY)).status).toBe(400);
+    const own = await rawPost(d, '/api/query', TRUNCATED_QUERY, { Origin: `http://127.0.0.1:${d.apiPort}` });
+    expect(own.status).toBe(400);
+    expect(own.headers['access-control-allow-origin']).toBe(`http://127.0.0.1:${d.apiPort}`);
+    const devServer = await rawPost(d, '/api/query', TRUNCATED_QUERY, { Origin: 'http://localhost:5173' });
+    expect(devServer.status).toBe(400);
+  });
+
+  it('passes the node UI behind a proxy that rewrites Host when the browser marks it same-origin', async () => {
+    const d = daemon!;
+    const proxied = { Origin: 'https://node.example', Host: `127.0.0.1:${d.apiPort}` };
+    expect((await rawPost(d, '/api/query', TRUNCATED_QUERY, { ...proxied, 'Sec-Fetch-Site': 'same-origin' })).status)
+      .toBe(400);
+    expect((await rawPost(d, '/api/query', TRUNCATED_QUERY, { ...proxied, 'Sec-Fetch-Site': 'cross-site' })).status)
+      .toBe(403);
+    const sameHost = await rawPost(d, '/api/query', TRUNCATED_QUERY, { Origin: 'https://node.example', Host: 'node.example' });
+    expect(sameHost.status).toBe(400);
+  });
+
+  it('leaves GET from any origin, and Host, alone', async () => {
+    const d = daemon!;
+    const res = await fetch(urlFor(d, '/api/status'), { headers: { Origin: 'https://other.example' } });
+    expect(res.status).toBe(200);
+  });
+});
+
+describe('Origin and Host rules with API authentication off', () => {
+  let d: Daemon | undefined;
+  beforeAll(async () => {
+    d = await startDaemon({ authEnabled: false });
+  }, 60_000);
+  afterAll(async () => {
+    if (d) await stopDaemon(d, 'SIGTERM', 10_000);
+  });
+
+  /** A GET with exactly these headers, Host included. */
+  function rawGet(path: string, headers: Record<string, string>) {
+    return new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = request({ host: '127.0.0.1', port: d!.apiPort, method: 'GET', path, headers }, (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf-8') }));
+      });
+      req.on('error', reject);
+      req.end();
+    });
+  }
+
+  it('refuses requests whose Host names no loopback address, whatever the method', async () => {
+    const named = await rawGet('/api/status', { Host: `node.example:${d!.apiPort}` });
+    expect(named.status).toBe(403);
+    expect(JSON.parse(named.body)).toMatchObject({ code: 'HOST_NOT_LOOPBACK' });
+    expect((await rawGet('/ui', { Host: `node.example:${d!.apiPort}` })).status).toBe(403);
+    const post = await rawPost(d!, '/api/query', TRUNCATED_QUERY, { Host: `node.example:${d!.apiPort}` });
+    expect(post.status).toBe(403);
+    expect((await rawGet('/api/status', { Host: `localhost:${d!.apiPort}` })).status).toBe(200);
+    expect((await rawGet('/api/status', { Host: `[::1]:${d!.apiPort}` })).status).toBe(200);
+  });
+
+  it('refuses a POST from another origin and passes the node\'s own pages and programs', async () => {
+    const other = await rawPost(d!, '/api/query', TRUNCATED_QUERY, { Origin: 'https://other.example' });
+    expect(other.status).toBe(403);
+    expect(JSON.parse(other.body)).toMatchObject({ code: 'ORIGIN_NOT_ALLOWED' });
+    expect((await rawPost(d!, '/api/query', TRUNCATED_QUERY, { Origin: 'null' })).status).toBe(403);
+    expect((await rawPost(d!, '/api/query', TRUNCATED_QUERY)).status).toBe(400);
+    expect((await rawPost(d!, '/api/query', TRUNCATED_QUERY, { Origin: `http://localhost:${d!.apiPort}` })).status)
+      .toBe(400);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // CLI-4 — Malformed JSON → 400 (dup #78)
 // ---------------------------------------------------------------------------
 
