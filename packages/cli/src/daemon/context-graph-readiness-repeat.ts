@@ -60,8 +60,7 @@
 // was active, or whose work failed or was cut short is never counted as
 // stalled, so the delayed repeats still cover peers and faults that pass.
 
-import { classifyDurableProgress, type ContextGraphReadAuthorityDecision } from '@origintrail-official/dkg-agent';
-import { selectedSharedMemoryLaneActive } from '@origintrail-official/dkg-agent';
+import { classifyDurableProgress, selectedSharedMemoryLaneActive, type ContextGraphSubscriptionAdmission } from '@origintrail-official/dkg-agent';
 import { classifyNameHashOnlyCatchup } from '../context-graph-readiness.js';
 import type { ContextGraphCatchupProgressSource } from './context-graph-catchup-progress.js';
 import {
@@ -140,7 +139,7 @@ export const readinessRepeatProgress: ContextGraphCatchupProgressSource = Object
  * not. A private graph has proofs of its own (the member catalog, the empty-VM
  * proof).
  */
-function admitsRepeat(authority: ContextGraphReadAuthorityDecision): boolean {
+function admitsRepeat(authority: ContextGraphSubscriptionAdmission): boolean {
   return authority.outcome === 'allowed' && authority.grantScope === 'public';
 }
 
@@ -191,7 +190,7 @@ class ReadinessRepeatSequence {
     this.#caller = caller;
   }
 
-  follow(started: StartedContextGraphCatchupJob, authority: ContextGraphReadAuthorityDecision): void {
+  follow(started: StartedContextGraphCatchupJob, authority: ContextGraphSubscriptionAdmission): void {
     void started.settled.then(() => this.#afterAttempt(started.job, authority));
   }
 
@@ -230,7 +229,7 @@ class ReadinessRepeatSequence {
    * A denial is not cleared by asking again, and without shared memory
    * nothing could prove an unregistered graph.
    */
-  #afterAttempt(job: CatchupJob, authority: ContextGraphReadAuthorityDecision): void {
+  #afterAttempt(job: CatchupJob, authority: ContextGraphSubscriptionAdmission): void {
     if (this.#ended) return;
     try {
       const subscription = this.#caller.agent.getSubscribedContextGraphs().get(this.#caller.contextGraphId);

@@ -1,5 +1,5 @@
 import { withCatchupPreparation } from './catchup-preparation.js';
-import type { ContextGraphReadAuthorityDecision } from '@origintrail-official/dkg-agent';
+import type { ContextGraphSubscriptionAdmission } from '@origintrail-official/dkg-agent';
 import { Worker } from 'node:worker_threads';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -171,7 +171,7 @@ export interface CatchupExecutionRequest {
 
 export interface CatchupRunRequest extends CatchupExecutionRequest {
   /** Process-local evidence is consumed by host preparation, never Worker RPC. */
-  admissionAuthority?: ContextGraphReadAuthorityDecision;
+  admissionAuthority?: ContextGraphSubscriptionAdmission;
 }
 
 /**
