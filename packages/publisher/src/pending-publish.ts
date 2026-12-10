@@ -2,7 +2,8 @@ import type { PendingConfirmationScan } from './pending-confirmation-scan.js';
 import type { VerifiedPublishConfirmationBound } from './publish-confirmation-bound.js';
 import { ethers } from 'ethers';
 import { GRAPH_KA_CONTENT_SCOPE_VERSION } from '@origintrail-official/dkg-core';
-import type { JournalEntry } from './publish-journal.js';
+import type { JournalEntry, PublishJournalStore } from './publish-journal.js';
+import { PublishJournalWriter } from './publish-journal-writer.js';
 import type { Quad } from '@origintrail-official/dkg-storage';
 
 export interface PendingPublish {
@@ -79,7 +80,16 @@ export class PendingPublishRegistry {
   private recoveryPolicyVersion = 0;
   private persistedRecoveryPolicyVersion = 0;
   private readonly activeExpirations = new Set<Promise<void>>();
-  constructor(private readonly recoveryPolicy: PendingConfirmationRecoveryPolicy) {}
+  private readonly journalWrites: PublishJournalWriter;
+  private initialization?: Promise<void>;
+  constructor(
+    private readonly recoveryPolicy: PendingConfirmationRecoveryPolicy,
+    private readonly journal?: PublishJournalStore,
+    onJournalError: (error: unknown) => void = () => {},
+  ) { this.journalWrites = new PublishJournalWriter(journal, onJournalError); }
+  persist(): Promise<void> {
+    return this.journal ? this.journalWrites.save(this.journalSnapshot()) : Promise.resolve();
+  }
   private get effectivePolicy() {
     return this.recoveryPolicy !== 'automatic' ? this.recoveryPolicy
       : this.liveHeadAvailable === undefined ? 'preserve-persisted'
@@ -92,17 +102,21 @@ export class PendingPublishRegistry {
     this.liveHeadAvailable = available;
     this.recoveryPolicyVersion++;
   }
-  initializeRecoveryPolicy(): number | undefined {
-    if (this.recoveryPolicyVersion === this.persistedRecoveryPolicyVersion) return undefined;
-    for (const [ual, record] of this.entries) {
-      this.clearExpiryTimer(record);
-      if (this.requiresRecovery(record.persistedRecovery)) record.recoveryCompleted = false;
-      this.arm(ual, record);
-    }
-    return this.recoveryPolicyVersion;
+  initializeRecoveryPolicy(): Promise<void> {
+    this.initialization ??= this.initializeRecovery().finally(() => { this.initialization = undefined; });
+    return this.initialization;
   }
-  markRecoveryPolicyPersisted(version: number): void {
-    this.persistedRecoveryPolicyVersion = Math.max(this.persistedRecoveryPolicyVersion, version);
+  private async initializeRecovery(): Promise<void> {
+    while (this.recoveryPolicyVersion !== this.persistedRecoveryPolicyVersion) {
+      const version = this.recoveryPolicyVersion;
+      for (const [ual, record] of this.entries) {
+        this.clearExpiryTimer(record);
+        if (this.requiresRecovery(record.persistedRecovery)) record.recoveryCompleted = false;
+        this.arm(ual, record);
+      }
+      await this.persist();
+      this.persistedRecoveryPolicyVersion = version;
+    }
   }
   requiresRecovery(persisted: boolean): boolean {
     return this.effectivePolicy === 'enabled' || (this.effectivePolicy === 'preserve-persisted' && persisted);
@@ -133,7 +147,8 @@ export class PendingPublishRegistry {
   async pauseExpiry(): Promise<void> {
     this.paused = true;
     for (const record of this.entries.values()) this.clearExpiryTimer(record);
-    await Promise.allSettled(this.activeExpirations);
+    await Promise.allSettled([...this.activeExpirations, ...(this.initialization ? [this.initialization] : [])]);
+    await this.journalWrites.drain();
   }
   resumeExpiry(): void {
     if (!this.paused) return;
@@ -165,14 +180,15 @@ export class PendingPublishRegistry {
     this.arm(ual, record);
   }
   clear(): void { for (const ual of this.entries.keys()) this.delete(ual); }
-  protectRecovery(revision: number): void {
+  async protectRecovery(revision: number): Promise<void> {
     for (const record of this.entries.values()) {
       if (record.admittedRevision > revision || !this.requiresRecovery(record.persistedRecovery)) continue;
       record.recoveryCompleted = false;
       this.clearExpiryTimer(record);
     }
+    await this.persist();
   }
-  completeRecovery(revision: number): boolean {
+  completeRecovery(revision: number): void {
     let changed = false;
     for (const [ual, record] of this.entries) {
       if (record.admittedRevision > revision) continue;
@@ -180,7 +196,7 @@ export class PendingPublishRegistry {
       record.recoveryCompleted = true;
       this.arm(ual, record);
     }
-    return changed;
+    if (changed) void this.persist();
   }
   delete(ual: string): boolean {
     this.cancelExpiry(ual);

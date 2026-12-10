@@ -235,8 +235,17 @@ export class ChainEventPoller {
     const ctx = createOperationContext('system');
 
     // Restore cursor from persistent storage (spec §5.1: scan from last processed block)
-    await this.publishHandler.initializePendingConfirmationRecovery();
-    await this.laneRunner.restoreCurrentlyActive(ctx);
+    try {
+      await this.publishHandler.initializePendingConfirmationRecovery();
+      await this.laneRunner.restoreCurrentlyActive(ctx);
+    } catch (error) {
+      if (this.pollLifecycle === lifecycle) {
+        this.running = false;
+        lifecycle.abort(error);
+        await this.publishHandler.pausePendingExpiry();
+      }
+      throw error;
+    }
     if (!this.running || this.pollLifecycle !== lifecycle) return;
 
     this.log.info(ctx, `Starting chain event poller (interval=${this.intervalMs}ms)`);

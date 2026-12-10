@@ -234,6 +234,46 @@ describe('default pending publish recovery and expiry', () => {
     } finally { await owner.stop(); await store.close(); }
   });
 
+  it('retries public startup after a protection write fails without permitting an early scan', async () => {
+    vi.useFakeTimers(); let rows = [journalEntry()]; let writes = 0;
+    const store = new OxigraphStore();
+    const handler = new PublishHandler(store, new TypedEventBus(), { journal: memoryPublishJournal({ load: async () => rows,
+      save: async (next: JournalEntry[]) => { if (++writes === 1) throw new Error('startup write failed'); rows = next; } }) });
+    await handler.restorePendingPublishes();
+    const { adapter, filters } = makeChain({ head: 18_000 });
+    const owner = new ChainEventPoller({ chain: adapter, publishHandler: handler });
+    try {
+      await expect(owner.start()).rejects.toThrow('startup write failed');
+      await vi.advanceTimersByTimeAsync(24_000); expect(filters).toEqual([]); expect(writes).toBe(1);
+      await owner.start(); await owner.waitForCurrentPoll();
+      expect(filters[0]).toMatchObject({ fromBlock: 1, toBlock: 9_000 });
+      expect(rows[0].awaitingConfirmationRecovery).toBe(true);
+      await vi.advanceTimersByTimeAsync(12_000); await owner.waitForCurrentPoll();
+      expect(filters[1]).toMatchObject({ fromBlock: 9_001, toBlock: 18_000 });
+      expect(rows[0].awaitingConfirmationRecovery).toBeUndefined();
+    } finally { await owner.stop(); await store.close(); }
+  });
+
+  it('joins blocked startup protection during stop and then restarts cleanly', async () => {
+    vi.useFakeTimers(); let rows = [journalEntry()]; const writing = gate(); const entered = gate();
+    const store = new OxigraphStore();
+    const handler = new PublishHandler(store, new TypedEventBus(), { journal: memoryPublishJournal({ load: async () => rows,
+      save: async (next: JournalEntry[]) => { entered.release(); await writing.promise; rows = next; } }) });
+    await handler.restorePendingPublishes();
+    const { adapter, filters } = makeChain({ head: 18_000 });
+    const owner = new ChainEventPoller({ chain: adapter, publishHandler: handler });
+    let starting: Promise<void> | undefined; let stopping: Promise<void> | undefined;
+    try {
+      starting = owner.start(); await entered.promise;
+      let stopped = false; stopping = owner.stop().then(() => { stopped = true; });
+      await vi.advanceTimersByTimeAsync(1); expect(stopped).toBe(false); expect(filters).toEqual([]);
+      writing.release(); await Promise.all([starting, stopping]);
+      expect(filters).toEqual([]); expect(vi.getTimerCount()).toBe(0);
+      await owner.start(); await owner.waitForCurrentPoll();
+      expect(filters[0]).toMatchObject({ fromBlock: 1, toBlock: 9_000 });
+    } finally { writing.release(); await starting; await stopping; await owner.stop(); await store.close(); }
+  });
+
   it('does not acknowledge a newer capability binding when an earlier protection write settles', async () => {
     vi.useFakeTimers(); let rows = [journalEntry()]; let writes = 0;
     const writing = gate(); const entered = gate();
@@ -244,7 +284,8 @@ describe('default pending publish recovery and expiry', () => {
     try {
       await handler.restorePendingPublishes(); handler.bindPendingConfirmationRecovery(true);
       initializing = handler.initializePendingConfirmationRecovery(); await entered.promise;
-      handler.bindPendingConfirmationRecovery(false); writing.release(); await initializing;
+      const concurrent = handler.initializePendingConfirmationRecovery();
+      handler.bindPendingConfirmationRecovery(false); writing.release(); await Promise.all([initializing, concurrent]);
       await handler.initializePendingConfirmationRecovery();
       expect(writes).toBe(2); expect(rows[0].awaitingConfirmationRecovery).toBeUndefined();
     } finally { writing.release(); await initializing; await handler.pausePendingExpiry(); await store.close(); }

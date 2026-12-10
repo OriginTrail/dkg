@@ -38,7 +38,6 @@ import {
 import { insertBoundedAgentRegistryMeta } from './agent-registry-meta-retention.js';
 import { skolemizeByEntity } from './auto-partition.js';
 import type { PublishJournalStore, JournalEntry } from './publish-journal.js';
-import { PublishJournalWriter } from './publish-journal-writer.js';
 
 
 interface GraphScopedPublishRequest {
@@ -145,7 +144,6 @@ export class PublishHandler {
   private readonly admissionLocks = new Map<string, Promise<void>>();
   private readonly log = new Logger('PublishHandler');
   private readonly journal?: PublishJournalStore;
-  private readonly journalWrites: PublishJournalWriter;
 
   private static readonly TENTATIVE_TIMEOUT_MS = 60 * 60 * 1000;
 
@@ -167,10 +165,8 @@ export class PublishHandler {
     this.signingKey = options?.signingKey;
     this.nodeIdentityId = options?.nodeIdentityId;
     this.journal = options?.journal;
-    this.journalWrites = new PublishJournalWriter(this.journal, err => this.log.warn(
-      createOperationContext('publish'), `Failed to persist journal: ${err instanceof Error ? err.message : String(err)}`,
-    ));
-    this.pendingPublishes = new PendingPublishRegistry(options?.confirmationRecovery ?? 'automatic');
+    this.pendingPublishes = new PendingPublishRegistry(options?.confirmationRecovery ?? 'automatic', this.journal,
+      err => this.log.warn(createOperationContext('publish'), `Failed to persist journal: ${err instanceof Error ? err.message : String(err)}`));
   }
 
   get handler(): StreamHandler {
@@ -202,28 +198,21 @@ export class PublishHandler {
   }
 
   /** Explicitly persist deferred capability binding before any recovery scan. */
-  async initializePendingConfirmationRecovery(): Promise<void> {
-    const version = this.pendingPublishes.initializeRecoveryPolicy();
-    if (version === undefined) return;
-    await this.persistJournal();
-    this.pendingPublishes.markRecoveryPolicyPersisted(version);
+  initializePendingConfirmationRecovery(): Promise<void> {
+    return this.pendingPublishes.initializeRecoveryPolicy();
   }
 
   /** Stop only in-memory expiry work; durable recovery flags survive restart. */
-  async pausePendingExpiry(): Promise<void> {
-    await this.pendingPublishes.pauseExpiry();
-    await this.journalWrites.drain();
-  }
+  pausePendingExpiry(): Promise<void> { return this.pendingPublishes.pauseExpiry(); }
   resumePendingExpiry(): void { this.pendingPublishes.resumeExpiry(); }
 
   /** Persist renewed expiry protection before a recovery cursor can rewind. */
-  async protectPendingConfirmationRecovery(revision: number): Promise<void> {
-    this.pendingPublishes.protectRecovery(revision);
-    await this.persistJournal();
+  protectPendingConfirmationRecovery(revision: number): Promise<void> {
+    return this.pendingPublishes.protectRecovery(revision);
   }
 
   completePendingConfirmationRecovery(revision: number): void {
-    if (this.pendingPublishes.completeRecovery(revision)) this.persistJournal();
+    this.pendingPublishes.completeRecovery(revision);
   }
 
   /**
@@ -279,7 +268,7 @@ export class PublishHandler {
       this.log.info(opCtx, `Publish ${ual} already confirmed, skipping duplicate confirmation`);
       this.pendingPublishes.cancelExpiry(ual);
       this.pendingPublishes.delete(ual);
-      this.persistJournal();
+      this.pendingPublishes.persist();
       return true;
     }
 
@@ -365,7 +354,7 @@ export class PublishHandler {
     }
 
     this.pendingPublishes.delete(ual);
-    this.persistJournal();
+    this.pendingPublishes.persist();
     return true;
   }
 
@@ -513,7 +502,7 @@ export class PublishHandler {
         }, { expire: () => withKeyedLocks(this.admissionLocks, [request.ual],
           () => this.expireTentativePublish(request.ual, contextGraphId, normalized, metadataQuads)),
           dueAt: Date.now() + PublishHandler.TENTATIVE_TIMEOUT_MS });
-        this.persistJournal();
+        this.pendingPublishes.persist();
 
         // Track owned entities
         if (!this.ownedEntities.has(contextGraphId)) {
@@ -690,7 +679,7 @@ export class PublishHandler {
         }, { expire: () => withKeyedLocks(this.admissionLocks, [graphPublish.scope.ual],
             () => this.expireTentativePublish(graphPublish.scope.ual, request.contextGraphId, normalized, metadataQuads)),
           dueAt: Date.now() + PublishHandler.TENTATIVE_TIMEOUT_MS });
-        this.persistJournal();
+        this.pendingPublishes.persist();
         return 'applied' as const;
       },
     );
@@ -770,7 +759,7 @@ export class PublishHandler {
   ): Promise<void> {
     const ctx = createOperationContext('publish');
     this.pendingPublishes.delete(ual);
-    this.persistJournal();
+    this.pendingPublishes.persist();
     try {
       if (await this.isPublishConfirmed(ual, contextGraphId)) {
         this.log.info(ctx, `Publish already confirmed, skipping cleanup: ${ual}`);
@@ -790,10 +779,6 @@ export class PublishHandler {
     } catch (err) {
       this.log.error(ctx, `Failed to clean up expired publish: ${ual} — ${err instanceof Error ? err.message : String(err)}`);
     }
-  }
-
-  private persistJournal(): Promise<void> {
-    return this.journal ? this.journalWrites.save(this.pendingPublishes.journalSnapshot()) : Promise.resolve();
   }
 
   async restorePendingPublishes(): Promise<number> {
@@ -881,7 +866,7 @@ export class PublishHandler {
     }
 
     if ((restored > 0 && this.pendingPublishes.normalizesRecovery) || expired > 0 || skippedInvalid > 0) {
-      this.persistJournal();
+      this.pendingPublishes.persist();
     }
 
     if (restored > 0) {
@@ -894,7 +879,7 @@ export class PublishHandler {
     const ctx = createOperationContext('publish');
     const pending = this.pendingPublishes.get(ual);
     this.pendingPublishes.delete(ual);
-    this.persistJournal();
+    this.pendingPublishes.persist();
 
     if (pending) {
       try {
