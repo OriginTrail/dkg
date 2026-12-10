@@ -206,8 +206,11 @@ export class DurableRecoveryRunner {
             return { kind: 'not-attempted', reason: admission.reason, outcome: 'no-progress',
               result: createIncompleteDurableSyncResult(), peerResults: [], slices: 0, safeOffset: 0 };
           }
-          this.turns.setRetry(contextGraphId, retry);
-          return deferredExecution(input.options);
+          // Authorization yields: a retry or slot handoff may have woken this graph.
+          if (this.turns.isDeferred(contextGraphId)) {
+            this.turns.setRetry(contextGraphId, retry);
+            return deferredExecution(input.options);
+          }
         }
         return this.runOwner(contextGraphId, input.options ?? {}, owner, dependencies, retry);
       },

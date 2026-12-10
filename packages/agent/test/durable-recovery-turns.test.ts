@@ -488,6 +488,46 @@ async function ownerWithExactRequest(exact: ExactRecoveryActionOutcome) {
 }
 
 describe('durable recovery under local backpressure', () => {
+  it('uses a retry turn that wakes while the existing owner awaits authorization', async () => {
+    const { clock, advance } = manualClock();
+    const turns = new DurableRecoveryTurns(clock);
+    const runner = new DurableRecoveryRunner({ turns });
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let holdAuthorization = false;
+    let authorizationEntered = false;
+    let slices = 0;
+    const dependencies: DurableRecoveryRunnerDependencies = {
+      checkpointStore: new MemorySyncCheckpointStore(), isRunning: () => true,
+      resolvePreferredPeerId: async () => undefined, connectRequestedPeer: async () => {},
+      primeConnections: async () => {}, liveConnectionPeerIds: () => [PEERS[0]!],
+      admitPeer: async () => true, isPrivateContextGraph: async () => false,
+      orderPeerIds: peers => [...peers], isSyncCapable: async () => true,
+      authorize: async () => {
+        if (holdAuthorization) { authorizationEntered = true; await held; }
+        return { kind: 'allowed' };
+      },
+      executeSlice: async () => ++slices === 1
+        ? { result: { ...createIncompleteDurableSyncResult(), deferredBackpressure: 1 },
+          decision: { strategy: 'not-started' }, admission: 'local-admission-deferred' }
+        : inSlot({ result: { ...createIncompleteDurableSyncResult(), complete: true }, decision: { strategy: 'legacy' } }),
+      logDebug: () => {}, logInfo: () => {}, logWarn: () => {},
+    };
+    const run = () => runner.run({ contextGraphId: 'g', dependencies });
+    expect((await run()).outcome).toBe('deferred');
+    holdAuthorization = true;
+    const waiting = run();
+    await settle(() => authorizationEntered);
+    advance(1_000);
+    await macrotask(); // timer retry joins the owner waiting on authorization
+    expect(turns.isDeferred('g')).toBe(false);
+    holdAuthorization = false; release();
+    await expect(waiting).resolves.toMatchObject({ outcome: 'terminal', slices: 1 });
+    expect(slices).toBe(2);
+    advance(60_000); await macrotask();
+    expect(slices).toBe(2);
+  });
+
   it('skips ten thousand unsubscribed waiters without rejecting the completed owner or losing the next turn', async () => {
     const node = oneSlotNode({ healthy: ['done'], next: ['done'] });
     const healthy = node.run('healthy');
