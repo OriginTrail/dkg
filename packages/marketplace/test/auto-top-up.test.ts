@@ -99,12 +99,24 @@ describe('the automatic top-up decision', () => {
     expect(decideTopUps([burst], times(), undefined).additions).toHaveLength(1);
   });
 
-  it('never adds a trickle: at least a tenth of the own amount', () => {
+  it('never adds a trickle: at least a tenth of the own amount, where the rest of the epoch can use it', () => {
+    // Room for the rest of the epoch at its rate, but not for a call that large: what lets it through is a trickle.
+    const b = use({ value: 3_000n * TRAC, largestCall: 1_300n * TRAC });
+    expect(roomOf(b)).toBeGreaterThan(RATE * BigInt(13 * DAY));
+    expect(gross(b.largestCall - roomOf(b))).toBeLessThan(6n * TRAC);
+    expect(decideTopUps([b], times(), undefined).additions).toEqual([{ serviceId: A, value: 300n * TRAC }]);
+  });
+
+  it('adds no more than the rest of the epoch can use near its end, where a tenth would go unused', () => {
     // Two hours before the stop, short by a little.
     const late = times({ now: 30 * DAY - 240 - 7_200 });
     const b = use({ value: 3_000n * TRAC, used: 3_000n * TRAC * 95n / 100n - RATE * 3_600n });
     const { additions } = decideTopUps([b], late, undefined);
-    expect(additions).toEqual([{ serviceId: A, value: 300n * TRAC }]);
+    // The rest of the epoch and a lead time more, which near the end is the rest of the epoch again.
+    const elapsed = BigInt(late.now - late.startsAt);
+    const rate = (b.used + elapsed - 1n) / elapsed;
+    expect(additions).toEqual([{ serviceId: A, value: gross(rate * 2n * 7_200n - roomOf(b)) }]);
+    expect(additions[0]!.value).toBeLessThan(15n * TRAC);
   });
 
   it('lets the largest call through', () => {

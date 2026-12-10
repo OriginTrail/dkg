@@ -45,10 +45,10 @@ All notable changes to the DKG V10 node are documented here. The format is based
   - A budget is topped up when what is left would last less than a
     thirtieth of the epoch at its rate (at least 15 minutes), or would not
     fit its largest call.
-  - The top-up covers the rest of the epoch and that margin, and is never
-    less than a tenth of the service's own amount. Budgets close to running
-    out join one transaction. Each keeps its budget's price cap for the
-    epoch.
+  - The top-up covers the rest of the epoch and that margin. It is never
+    less than a tenth of the service's own amount, unless the rest of the
+    epoch would not use that much at its rate. Budgets close to running out
+    join one transaction. Each keeps its budget's price cap for the epoch.
 - The plan has a new optional `topUpLimit`: the most automatic top-ups add
   to each service in an epoch, as a multiple of what the budget held before
   them. It is 1 by default; `0` turns top-ups off, and the most is 10. It
