@@ -409,28 +409,20 @@ export function projectRfc64EffectiveAuthorityV1(
   const { contextGraphId, eligible, killSwitchActive, compatibilityTrack2 } = configured;
   const mode = compatibilityTrack2 && configured.mode === 'legacy' ? 'catalog' : configured.mode;
   const common = { contextGraphId, selected: eligible, eligible, mode, killSwitchActive };
-  if (killSwitchActive) {
-    return Object.freeze({ ...common, active: false, legacySyncAllowed: true,
-      track2Enabled: false, authoringAllowed: false, reconciliationLane: 'disabled' });
-  }
-  if (activity?.active === false) {
-    return Object.freeze({ ...common, active: false, legacySyncAllowed: false,
-      track2Enabled: false, authoringAllowed: false, reconciliationLane: 'disabled',
-      ...(activity.suspensionReason ? { suspensionReason: activity.suspensionReason } : {}) });
-  }
+  const gated = (policy: Rfc64CatalogAuthorityPolicyV1) => gateRfc64AuthorityCapabilitiesV1(policy, activity);
   if (mode === 'catalog') {
     return eligible
-      ? Object.freeze({ ...common, eligible: true, active: true, mode: 'catalog', legacySyncAllowed: false,
-        track2Enabled: true, authoringAllowed: true, reconciliationLane: 'catalog-apply' })
-      : Object.freeze({ ...common, eligible: false, active: true, mode: 'catalog', legacySyncAllowed: true,
-        track2Enabled: true, authoringAllowed: true, reconciliationLane: 'catalog-apply' });
+      ? gated(Object.freeze({ ...common, eligible: true, active: true, mode: 'catalog', legacySyncAllowed: false,
+        track2Enabled: true, authoringAllowed: true, reconciliationLane: 'catalog-apply' }))
+      : gated(Object.freeze({ ...common, eligible: false, active: true, mode: 'catalog', legacySyncAllowed: true,
+        track2Enabled: true, authoringAllowed: true, reconciliationLane: 'catalog-apply' }));
   }
   if (mode === 'shadow') {
-    return Object.freeze({ ...common, active: true, mode: 'shadow', legacySyncAllowed: true,
-      track2Enabled: true, authoringAllowed: true, reconciliationLane: 'shadow-stage' });
+    return gated(Object.freeze({ ...common, active: true, mode: 'shadow', legacySyncAllowed: true,
+      track2Enabled: true, authoringAllowed: true, reconciliationLane: 'shadow-stage' }));
   }
-  return Object.freeze({ ...common, active: activity?.active ?? eligible, mode: 'legacy', legacySyncAllowed: true,
-    track2Enabled: false, authoringAllowed: false, reconciliationLane: 'legacy' });
+  return gated(Object.freeze({ ...common, active: activity?.active ?? eligible, mode: 'legacy', legacySyncAllowed: true,
+    track2Enabled: false, authoringAllowed: false, reconciliationLane: 'legacy' }));
 }
 
 /** Resolve provider/author authority without applying edge receiver selection. */
@@ -452,12 +444,26 @@ export function projectRfc64CatalogReceiverAuthorityV1(
   authority: Rfc64CatalogAuthorityPolicyV1,
   activity: Readonly<Rfc64CatalogReceiverActivityV1>,
 ): Rfc64CatalogAuthorityPolicyV1 {
-  if (activity.active) return authority;
-  return projectRfc64EffectiveAuthorityV1({
-    contextGraphId: authority.contextGraphId, eligible: authority.eligible,
-    mode: authority.mode, killSwitchActive: authority.killSwitchActive,
-    compatibilityTrack2: !authority.eligible && authority.mode === 'catalog',
-  }, activity);
+  return gateRfc64AuthorityCapabilitiesV1(authority, activity);
+}
+
+/** Gate already-derived capabilities without reconstructing configuration. */
+function gateRfc64AuthorityCapabilitiesV1(
+  authority: Rfc64CatalogAuthorityPolicyV1,
+  activity?: Readonly<Rfc64CatalogReceiverActivityV1>,
+): Rfc64CatalogAuthorityPolicyV1 {
+  const { contextGraphId, selected, eligible, mode, killSwitchActive } = authority;
+  const common = { contextGraphId, selected, eligible, mode, killSwitchActive };
+  if (killSwitchActive) {
+    return Object.freeze({ ...common, active: false, legacySyncAllowed: true,
+      track2Enabled: false, authoringAllowed: false, reconciliationLane: 'disabled' });
+  }
+  if (activity?.active === false) {
+    return Object.freeze({ ...common, active: false, legacySyncAllowed: false,
+      track2Enabled: false, authoringAllowed: false, reconciliationLane: 'disabled',
+      ...(activity.suspensionReason ? { suspensionReason: activity.suspensionReason } : {}) });
+  }
+  return authority;
 }
 
 /** Dedicated Track-2 emergency stop; it never changes a CG's persisted mode. */

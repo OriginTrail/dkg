@@ -5,16 +5,12 @@
 
 import { createOperationContext, type OperationContext } from '@origintrail-official/dkg-core';
 
+import type { Rfc64SwmRecoveryRuntimeAuthorityV1 } from './rfc64/swm-recovery-plan-v1.js';
+
 export interface SelectedLaneAuthorityPort {
-  resolveRfc64SwmRecoveryRuntimeAuthorityV1?(contextGraphId: string): unknown;
+  resolveRfc64SwmRecoveryRuntimeAuthorityV1?(contextGraphId: string): Pick<Rfc64SwmRecoveryRuntimeAuthorityV1, 'active' | 'lane'>;
   canUseLegacySharedMemorySyncForContextGraphV1?(contextGraphId: string): Promise<boolean>;
   log?: { info?(context: OperationContext, message: string): void };
-}
-
-function authorityOf(agent: Pick<SelectedLaneAuthorityPort, 'resolveRfc64SwmRecoveryRuntimeAuthorityV1'>, contextGraphId: string) {
-  const value = agent.resolveRfc64SwmRecoveryRuntimeAuthorityV1?.(contextGraphId);
-  return typeof value === 'object' && value !== null
-    ? value as { active?: unknown; lane?: unknown } : undefined;
 }
 
 /**
@@ -39,7 +35,7 @@ const SELECTED_LANE_ACTIVATION_POLL_MS = 50;
  */
 export function selectedSharedMemoryLaneActive(agent: Pick<SelectedLaneAuthorityPort, 'resolveRfc64SwmRecoveryRuntimeAuthorityV1'>, contextGraphId: string): boolean {
   if (typeof agent.resolveRfc64SwmRecoveryRuntimeAuthorityV1 !== 'function') return true;
-  const authority = authorityOf(agent, contextGraphId);
+  const authority = agent.resolveRfc64SwmRecoveryRuntimeAuthorityV1(contextGraphId);
   return authority?.active === true && authority.lane === 'selected-public';
 }
 
@@ -50,7 +46,7 @@ export function selectedSharedMemoryLaneActive(agent: Pick<SelectedLaneAuthority
  */
 function selectedSharedMemoryLanePending(agent: SelectedLaneAuthorityPort, contextGraphId: string): boolean {
   if (typeof agent.resolveRfc64SwmRecoveryRuntimeAuthorityV1 !== 'function') return false;
-  const authority = authorityOf(agent, contextGraphId);
+  const authority = agent.resolveRfc64SwmRecoveryRuntimeAuthorityV1(contextGraphId);
   return authority?.lane === 'selected-public' && authority.active !== true;
 }
 

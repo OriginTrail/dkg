@@ -178,16 +178,18 @@ describe('WorkerCatchupRunner lifecycle', () => {
   it('rejects every pending run exactly once', async () => {
     const runner = createCatchupRunner(stubAgent);
     const first = runner.run({ contextGraphId: 'cg-a', includeSharedMemory: false })
-      .then(() => 'resolved' as const, () => 'rejected' as const);
+      .then(() => 'resolved' as const, (error: Error) => error);
     const second = runner.run({ contextGraphId: 'cg-b', includeSharedMemory: true })
-      .then(() => 'resolved' as const, () => 'rejected' as const);
+      .then(() => 'resolved' as const, (error: Error) => error);
 
+    await vi.waitFor(() => expect(workerControl.state.posted).toHaveLength(2));
+    expect(workerControl.state.posted).toEqual([expect.objectContaining({ type: 'run' }), expect.objectContaining({ type: 'run' })]);
     await runner.close();
     // A second close (or a late 'error' after 'exit') must not double-settle.
     await runner.close();
 
     await expect(withinTick(Promise.all([first, second])))
-      .resolves.toEqual(['rejected', 'rejected']);
+      .resolves.toEqual([expect.objectContaining({ message: expect.stringContaining('exited') }), expect.objectContaining({ message: expect.stringContaining('exited') })]);
   });
 });
 

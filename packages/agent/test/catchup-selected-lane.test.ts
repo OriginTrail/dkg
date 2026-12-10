@@ -11,7 +11,8 @@ import {
   selectedSharedMemoryLaneActive,
 } from '../src/catchup-selected-lane.js';
 
-type Authority = { lane: string | null; active: boolean };
+import type { SelectedLaneAuthorityPort } from '../src/catchup-selected-lane.js';
+type Authority = ReturnType<NonNullable<SelectedLaneAuthorityPort['resolveRfc64SwmRecoveryRuntimeAuthorityV1']>>;
 
 /** The public policy is accepted; the selection that activates the lane is not committed. */
 const PENDING: Authority = { lane: 'selected-public', active: false };
