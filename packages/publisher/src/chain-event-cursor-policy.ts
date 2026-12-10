@@ -16,7 +16,6 @@ export function chainEventCursorPolicy(strategy: ChainEventPollerLaneCursorStrat
   return {
     legacyAggregateCursor: strategy.legacyAggregateCursor,
     requiresLiveHead: false,
-    completionRequired: strategy.onCaughtUp !== undefined,
     prepare: (cursor, { head }, ctx) => {
       if (head === undefined || cursor.headKnown) return { cursor, seeded: false };
       const seeded = liveTail && cursor.lastBlock === 0;
@@ -24,6 +23,6 @@ export function chainEventCursorPolicy(strategy: ChainEventPollerLaneCursorStrat
       return { cursor: new ChainEventCursorSnapshot(seeded ? Math.max(0, head - lookback) : cursor.lastBlock, true), seeded };
     },
     resetPastHead: (cursor, head) => cursor.withBlock(liveTail ? Math.max(0, head - lookback) : head),
-    complete: cursor => { strategy.onCaughtUp?.(); return cursor; },
+    complete: strategy.onCaughtUp === undefined ? undefined : cursor => { strategy.onCaughtUp?.(); return cursor; },
   };
 }

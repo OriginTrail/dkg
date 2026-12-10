@@ -4,6 +4,8 @@ import { ChainEventCursorSnapshot, type ChainEventCursorPolicy } from './chain-e
 export interface PendingConfirmationScan {
   readonly fromBlock: number;
   readonly revision: number;
+  /** Maximum verified bound in this admission snapshot; a low bound cannot mask a reset. */
+  readonly highestReceiptBlock: number;
   fromBlockAfter(revision: number): number | undefined;
 }
 
@@ -56,8 +58,8 @@ function resetRecovery(cursor: PendingRecoveryCursor): PendingRecoveryCursor {
   return new PendingRecoveryCursor(0, { ...cursor.checkpoint, fromBlock: 1, completed: false, fallbackFromGenesis: true });
 }
 
-function receiptPastLiveHead(cursor: PendingRecoveryCursor, liveHead: number | undefined): boolean {
-  return liveHead !== undefined && !cursor.checkpoint.fallbackFromGenesis && cursor.checkpoint.fromBlock > liveHead;
+function receiptPastLiveHead(cursor: PendingRecoveryCursor, scan: PendingConfirmationScan, liveHead: number | undefined): boolean {
+  return liveHead !== undefined && !cursor.checkpoint.fallbackFromGenesis && scan.highestReceiptBlock > liveHead;
 }
 
 /** Recovery transitions settle as one immutable cursor snapshot. */
@@ -67,7 +69,6 @@ export function pendingConfirmationRecovery(
   return {
     legacyAggregateCursor: false,
     requiresLiveHead: true,
-    completionRequired: true,
     resetPastHead: cursor => {
       const checkpoint = cursor instanceof PendingRecoveryCursor ? cursor.checkpoint
         : planPendingConfirmationRecovery(scan, undefined, cursor.lastBlock).checkpoint;
@@ -77,13 +78,13 @@ export function pendingConfirmationRecovery(
       const previous = cursor instanceof PendingRecoveryCursor ? cursor.checkpoint : undefined;
       const plan = planPendingConfirmationRecovery(scan, previous, cursor.lastBlock);
       const next = new PendingRecoveryCursor(plan.lastBlock, plan.checkpoint);
-      return { cursor: receiptPastLiveHead(next, liveHead) ? resetRecovery(next) : next, seeded: false };
+      return { cursor: receiptPastLiveHead(next, scan, liveHead) ? resetRecovery(next) : next, seeded: false };
     },
     complete: (cursor, liveHead) => {
       if (!(cursor instanceof PendingRecoveryCursor)) return cursor;
       // The head read may only recover after a leased no-work page. Rewind
       // instead of releasing expiry for history this sweep never visited.
-      if (receiptPastLiveHead(cursor, liveHead)) return resetRecovery(cursor);
+      if (receiptPastLiveHead(cursor, scan, liveHead)) return resetRecovery(cursor);
       onCaughtUp(cursor.checkpoint.revision);
       return new PendingRecoveryCursor(cursor.lastBlock, { ...cursor.checkpoint, completed: true });
     },

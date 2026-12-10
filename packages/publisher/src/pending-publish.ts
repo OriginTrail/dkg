@@ -20,7 +20,6 @@ export interface PendingPublish {
   /** @deprecated Compatibility diagnostic only; confirmation bounds own recovery. */
   restoredFromJournal: boolean;
   confirmationBound?: VerifiedPublishConfirmationBound;
-  awaitingConfirmationRecovery?: boolean;
   graphScoped?: {
     assertionVersion: string;
     vmGraph: string;
@@ -29,7 +28,7 @@ export interface PendingPublish {
   };
 }
 
-export function pendingPublishJournalEntry(p: PendingPublish): JournalEntry {
+function pendingPublishJournalEntry(p: PendingPublish, awaitingConfirmationRecovery: boolean): JournalEntry {
   return {
     ual: p.ual,
     contextGraphId: p.contextGraphId,
@@ -49,7 +48,7 @@ export function pendingPublishJournalEntry(p: PendingPublish): JournalEntry {
     createdAt: p.createdAt,
     ...(p.confirmationBound ? { confirmationBlockLowerBound: p.confirmationBound.blockNumber,
       confirmationBoundEvidence: p.confirmationBound.kind } : {}),
-    ...(p.awaitingConfirmationRecovery ? { awaitingConfirmationRecovery: true } : {}),
+    ...(awaitingConfirmationRecovery ? { awaitingConfirmationRecovery: true } : {}),
   };
 }
 
@@ -66,6 +65,7 @@ interface PendingRecord {
   pending: PendingPublish;
   admittedRevision: number;
   recoveryCompleted: boolean;
+  readonly persistedRecovery: boolean;
   expiry: PendingExpiry;
 }
 
@@ -103,10 +103,11 @@ export class PendingPublishRegistry {
     return this.effectivePolicy === 'enabled' || (this.effectivePolicy === 'preserve-persisted' && persisted);
   }
   private protected(record: PendingRecord): boolean {
-    return !record.recoveryCompleted && this.requiresRecovery(record.pending.awaitingConfirmationRecovery === true);
+    return !record.recoveryCompleted && this.requiresRecovery(record.persistedRecovery);
   }
-  private value(record: PendingRecord): PendingPublish {
-    return { ...record.pending, awaitingConfirmationRecovery: this.protected(record) };
+  /** Serialize current protection only at the persistence boundary. */
+  journalSnapshot(): JournalEntry[] {
+    return [...this.entries.values()].map(record => pendingPublishJournalEntry(record.pending, this.protected(record)));
   }
   private arm(ual: string, record: PendingRecord): void {
     const expiry = record.expiry;
@@ -145,16 +146,16 @@ export class PendingPublishRegistry {
     record.expiry.timer = undefined;
   }
   get size() { return this.entries.size; }
-  get(ual: string) { const record = this.entries.get(ual); return record && this.value(record); }
+  get(ual: string) { return this.entries.get(ual)?.pending; }
   has(ual: string) { return this.entries.has(ual); }
-  *values() { for (const record of this.entries.values()) yield this.value(record); }
+  *values() { for (const record of this.entries.values()) yield record.pending; }
   *[Symbol.iterator](): IterableIterator<[string, PendingPublish]> {
-    for (const [ual, record] of this.entries) yield [ual, this.value(record)];
+    for (const [ual, record] of this.entries) yield [ual, record.pending];
   }
-  set(ual: string, pending: PendingPublish, expiry: Omit<PendingExpiry, 'timer' | 'running' | 'cancelled'>): void {
+  set(ual: string, pending: PendingPublish, expiry: Omit<PendingExpiry, 'timer' | 'running' | 'cancelled'>, persistedRecovery = false): void {
     this.cancelExpiry(ual);
     const record: PendingRecord = { pending, admittedRevision: ++this.revision,
-      recoveryCompleted: false, expiry: { ...expiry, running: false, cancelled: false } };
+      recoveryCompleted: false, persistedRecovery, expiry: { ...expiry, running: false, cancelled: false } };
     this.entries.set(ual, record);
     this.arm(ual, record);
   }
@@ -189,6 +190,7 @@ export class PendingPublishRegistry {
       }
       return bound;
     };
-    return { fromBlock: fromBlockAfter(-1) ?? 1, revision: this.revision, fromBlockAfter };
+    return { fromBlock: fromBlockAfter(-1) ?? 1, revision: this.revision, fromBlockAfter,
+      highestReceiptBlock: admitted.reduce((max, entry) => Math.max(max, entry.bound), 0) };
   }
 }

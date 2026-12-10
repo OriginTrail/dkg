@@ -11,11 +11,10 @@ export class ChainEventCursorSnapshot {
 export interface ChainEventCursorPolicy {
   readonly legacyAggregateCursor: boolean;
   readonly requiresLiveHead: boolean;
-  readonly completionRequired: boolean;
   prepare(cursor: ChainEventCursorSnapshot, boundary: { readonly head: number | undefined; readonly liveHead?: number }, ctx: OperationContext): {
     cursor: ChainEventCursorSnapshot;
     seeded: boolean;
   };
   resetPastHead(cursor: ChainEventCursorSnapshot, head: number): ChainEventCursorSnapshot;
-  complete(cursor: ChainEventCursorSnapshot, liveHead?: number): ChainEventCursorSnapshot;
+  complete?(cursor: ChainEventCursorSnapshot, liveHead?: number): ChainEventCursorSnapshot;
 }

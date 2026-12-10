@@ -76,8 +76,6 @@ interface ChainEventPollerLaneScanResult {
   blockNumber: number;
   advanced: boolean;
   caughtUp?: boolean;
-  /** Scan-owned completion, invoked only after validating its final boundary. */
-  onCaughtUp?: (liveHead?: number) => void;
   lease?: EventScanHorizonLease;
   stateBefore?: ChainEventPollerLaneState;
 }
@@ -191,7 +189,7 @@ export class ChainEventLaneRunner {
 
   private async reportCaughtUp(result: ChainEventPollerLaneScanResult, now: number, ctx: OperationContext, signal?: AbortSignal): Promise<void> {
     const strategy = result.lane.cursorPolicy;
-    if (!result.caughtUp || !result.onCaughtUp) return;
+    if (!result.caughtUp || !strategy.complete) return;
     signal?.throwIfAborted();
     // A conservative index horizon is not the live head. Expiry protection
     // must survive until the scan covers the chain, including a no-work page.
@@ -207,7 +205,8 @@ export class ChainEventLaneRunner {
     }
     if (!reachedLiveHead) return;
     signal?.throwIfAborted();
-    result.onCaughtUp(liveHead);
+    const state = result.lane.state;
+    state.cursor = strategy.complete(state.cursor, liveHead);
   }
 
   private async readLiveHead(signal?: AbortSignal): Promise<number | undefined> {
@@ -442,9 +441,6 @@ export class ChainEventLaneRunner {
     state.cursor = prepared.cursor;
     const justSeeded = prepared.seeded;
     if (justSeeded) this.log.info(ctx, `Seeded poller cursor near chain head: lane=${lane.spec.name} head=${head} scanning from ${state.cursor.lastBlock}`);
-    const onCaughtUp = policy.completionRequired
-      ? (liveHead?: number) => { state.cursor = policy.complete(state.cursor, liveHead); }
-      : undefined;
 
     // A lease horizon may lag the chain, so only a live head can prove a
     // cursor is past it (see eventScanBoundary).
@@ -462,7 +458,7 @@ export class ChainEventLaneRunner {
 
     if (fromBlock > upperBound) {
       this.applyLaneSchedule(lane, { kind: 'noWork', now });
-      return { lane, blockNumber: state.cursor.lastBlock, advanced: reset, onCaughtUp,
+      return { lane, blockNumber: state.cursor.lastBlock, advanced: reset,
         caughtUp: head !== undefined && state.cursor.lastBlock >= head, ...(lease ? { lease, stateBefore } : {}) };
     }
 
@@ -568,7 +564,6 @@ export class ChainEventLaneRunner {
       // does not reload the one past the chain.
       advanced: advanced || reset,
       caughtUp: advanced && caughtUp,
-      onCaughtUp,
       ...(advanced && lease !== undefined ? { lease, stateBefore } : {}),
     };
   }

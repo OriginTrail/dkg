@@ -1,5 +1,5 @@
 import { withKeyedLocks } from './keyed-lock.js';
-import { pendingPublishJournalEntry, PendingPublishRegistry, type PendingConfirmationRecoveryPolicy } from './pending-publish.js';
+import { PendingPublishRegistry, type PendingConfirmationRecoveryPolicy } from './pending-publish.js';
 import { resolvePublishConfirmationBound, decodePublishConfirmationBound } from './publish-confirmation-bound.js';
 import { hasValidGraphScopedContent, isGraphPublishAccessPolicy, resolveGraphPublishAccess } from './graph-publish-envelope.js';
 import type { TripleStore, Quad } from '@origintrail-official/dkg-storage';
@@ -784,7 +784,7 @@ export class PublishHandler {
 
   private persistJournal(): void {
     if (!this.journal) return;
-    const entries = [...this.pendingPublishes.values()].map(pendingPublishJournalEntry);
+    const entries = this.pendingPublishes.journalSnapshot();
     this.journalWriteQueue = this.journalWriteQueue
       .then(() => this.journal!.save(entries))
       .catch((err) => {
@@ -849,7 +849,6 @@ export class PublishHandler {
         rootEntities: entry.rootEntities ?? [],
         createdAt: entry.createdAt,
         restoredFromJournal: true,
-        awaitingConfirmationRecovery: entry.awaitingConfirmationRecovery === true,
         confirmationBound: decodePublishConfirmationBound(entry),
         ...(entry.contentScopeVersion === GRAPH_KA_CONTENT_SCOPE_VERSION
           && entry.assertionVersion
@@ -876,7 +875,7 @@ export class PublishHandler {
             })()
           : {}),
       }, { expire: () => withKeyedLocks(this.admissionLocks, [entry.ual], () => this.expireRestoredPublish(entry.ual)),
-        dueAt: Date.now() + Math.max(1, remaining) });
+        dueAt: Date.now() + Math.max(1, remaining) }, entry.awaitingConfirmationRecovery === true);
       restored++;
     }
 

@@ -10,7 +10,7 @@ import { Logger } from '@origintrail-official/dkg-core';
 import { ChainEventPoller } from '../src/chain-event-poller.js';
 import { computeFlatKCRootV10 } from '../src/merkle.js';
 import type { JournalEntry } from '../src/publish-journal.js';
-import { makeChain, journalEntry } from './helpers/chain-event-lane-fixture.js';
+import { makeChain, journalEntry, pendingRegistry } from './helpers/chain-event-lane-fixture.js';
 
 const author = '0x' + '11'.repeat(20); const txHash = '0x' + '22'.repeat(32); const root = new Uint8Array(32).fill(7);
 const request = { txHash, publisherAddress: author, chainId: 'mock:0', blockNumber: 99_999 } as PublishRequestMsg;
@@ -309,6 +309,16 @@ describe('publish confirmation range and journal', () => {
       await (handler as unknown as { journalWriteQueue: Promise<void> }).journalWriteQueue;
       expect(save).toHaveBeenCalledTimes(writes);
       expect(rows[0].awaitingConfirmationRecovery === true).toBe(confirmationRecovery !== 'disabled');
+      const registry = pendingRegistry(handler); const payload = registry.get(rows[0].ual)!;
+      expect(payload).not.toHaveProperty('awaitingConfirmationRecovery');
+      expect(registry.journalSnapshot()[0].awaitingConfirmationRecovery === true).toBe(confirmationRecovery !== 'disabled');
+      handler.completePendingConfirmationRecovery(registry.confirmationScan.revision);
+      await handler.pausePendingExpiry();
+      expect(registry.get(payload.ual)).toBe(payload);
+      expect([...registry.values()]).toEqual([payload]);
+      expect([...registry]).toEqual([[payload.ual, payload]]);
+      expect(registry.journalSnapshot()[0]).not.toHaveProperty('awaitingConfirmationRecovery');
+      expect(rows[0]).not.toHaveProperty('awaitingConfirmationRecovery');
     } finally { await handler.pausePendingExpiry(); }
   });
 
@@ -623,6 +633,42 @@ describe('publish confirmation range and journal', () => {
       expect(handler.hasPendingPublishes).toBe(false);
       await expect(store.query('ASK { GRAPH ?g { <urn:chain-reset> <urn:p> "retained" } }')).resolves.toMatchObject({ value: true });
       await expect(store.query(`ASK { GRAPH ?g { <${entry.ual}> <http://dkg.io/ontology/status> "confirmed" } }`))
+        .resolves.toMatchObject({ value: true });
+    } finally { await owner.stop(); await store.close(); }
+  });
+
+  it.each(['live', 'lease', 'lease-head-failure'])('recovers a reset receipt hidden by a lower pending bound: %s', async boundary => {
+    vi.useFakeTimers();
+    const low = journalEntry({ confirmationBlockLowerBound: 100 });
+    const reset = journalEntry({ confirmationBlockLowerBound: 600, ual: 'urn:mixed-reset',
+      expectedMerkleRoot: '0x' + '66'.repeat(32), rootEntities: ['urn:mixed-reset-data'] });
+    const unmatched = journalEntry({ confirmationBlockLowerBound: 300, ual: 'urn:mixed-unmatched', expectedMerkleRoot: '0x' + '77'.repeat(32) });
+    let rows = [low, reset, unmatched];
+    const store = new OxigraphStore();
+    const handler = new PublishHandler(store, new TypedEventBus(), { confirmationRecovery: 'enabled',
+      journal: { load: async () => rows, save: async (next: JournalEntry[]) => { rows = next; } } as never });
+    const { adapter, filters } = makeChain({ head: 500,
+      eventScanLease: boundary === 'live' ? undefined : () => ({ throughBlockNumber: 500, holds: async () => true }),
+      events: ([[reset, 50], [low, 200]] as const).map(([entry, blockNumber]) => ({ type: 'KCCreated', blockNumber,
+        data: { merkleRoot: entry.expectedMerkleRoot, publisherAddress: entry.expectedPublisherAddress, startKAId: '1', endKAId: '1' } })) });
+    if (boundary === 'lease-head-failure') {
+      let reads = 0; adapter.getBlockNumber = async () => { if (++reads === 1) throw new Error('transient head RPC'); return 500; };
+    }
+    const owner = new ChainEventPoller({ chain: adapter, publishHandler: handler });
+    try {
+      await store.insert([{ subject: 'urn:mixed-reset-data', predicate: 'urn:p', object: '"retained"',
+        graph: `did:dkg:context-graph:${reset.contextGraphId}/data` }]);
+      await handler.restorePendingPublishes(); await poll(owner);
+      if (boundary === 'lease-head-failure') {
+        await vi.advanceTimersByTimeAsync(3_600_001);
+        expect(rows.find(row => row.ual === reset.ual)?.awaitingConfirmationRecovery).toBe(true);
+        await poll(owner);
+      }
+      expect(filters.at(-1)).toMatchObject({ fromBlock: 1, toBlock: 500 });
+      await vi.advanceTimersByTimeAsync(3_600_001);
+      expect(handler.hasPendingPublishes).toBe(false);
+      await expect(store.query('ASK { GRAPH ?g { <urn:mixed-reset-data> <urn:p> "retained" } }')).resolves.toMatchObject({ value: true });
+      await expect(store.query(`ASK { GRAPH ?g { <${reset.ual}> <http://dkg.io/ontology/status> "confirmed" } }`))
         .resolves.toMatchObject({ value: true });
     } finally { await owner.stop(); await store.close(); }
   });
