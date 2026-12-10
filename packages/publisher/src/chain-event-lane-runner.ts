@@ -255,6 +255,12 @@ export class ChainEventLaneRunner {
           && Number.isSafeInteger(lease.throughBlockNumber)
           && lease.throughBlockNumber >= 0
         ) {
+          // Pending recovery must reach a live boundary. A permanently lagging
+          // index is an optimization, never a reason to retain data forever.
+          if (lane.cursorStrategy.onCaughtUp) {
+            const liveHead = await readLiveHead();
+            if (liveHead !== undefined && liveHead > lease.throughBlockNumber) return { head: liveHead };
+          }
           if (lane.state.lastBlock <= lease.throughBlockNumber) {
             return { head: lease.throughBlockNumber, lease };
           }

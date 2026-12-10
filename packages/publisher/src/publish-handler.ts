@@ -174,6 +174,7 @@ export class PublishHandler {
     return this.pendingPublishes.size > 0;
   }
 
+  /** @deprecated Diagnostic compatibility only. Use pendingConfirmationScan for recovery. */
   get hasRestoredPendingPublishes(): boolean {
     for (const pending of this.pendingPublishes.values()) {
       if (pending.restoredFromJournal) return true;

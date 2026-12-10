@@ -100,7 +100,6 @@ describe('publish confirmation range and journal', () => {
     const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), { journal: { load: async () => [entry] } as never });
     await handler.restorePendingPublishes();
     // This is live accepted evidence with a delayed first scan, not a legacy restart fallback.
-    for (const value of (handler as unknown as { pendingPublishes: Map<string, { restoredFromJournal: boolean }> }).pendingPublishes.values()) value.restoredFromJournal = false;
     const confirmed = vi.spyOn(handler, 'confirmByMerkleRoot').mockResolvedValue(true);
     const { adapter, filters } = makeChain({ head: 100_000, events: [{ type: 'KCCreated', blockNumber: 42,
       data: { merkleRoot: entry.expectedMerkleRoot, publisherAddress: author, startKAId: '1', endKAId: '1' } }] });
@@ -327,10 +326,7 @@ describe('publish confirmation range and journal', () => {
     const owner = new ChainEventPoller({ chain: adapter, publishHandler: handler });
     try {
       await handler.restorePendingPublishes(); await poll(owner);
-      expect(filters).toHaveLength(0); // the receipt is beyond the certified range
-      await vi.advanceTimersByTimeAsync(3_600_001); await poll(owner);
-      await (handler as unknown as { journalWriteQueue: Promise<void> }).journalWriteQueue;
-      expect(handler.hasPendingPublishes).toBe(true); expect(rows[0].awaitingConfirmationRecovery).toBe(true);
+      expect(filters[0]).toMatchObject({ fromBlock: 150, toBlock: 200 }); // live fallback covers the missing tail
       horizon = 200; await vi.advanceTimersByTimeAsync(12_000); await poll(owner);
       expect(handler.hasPendingPublishes).toBe(false);
       expect(await store.query(`ASK { GRAPH <did:dkg:context-graph:${entry.contextGraphId}/_meta> { <${entry.ual}> <http://dkg.io/ontology/status> "confirmed" } }`))
@@ -400,6 +396,74 @@ describe('publish confirmation range and journal', () => {
       expect(confirmed).toHaveBeenCalledOnce();
       await expect(confirmed.mock.results[0]!.value).resolves.toBe(true);
     } finally { release(); await scanning; clearPending(handler); await store.close(); }
+  });
+
+  it('allows older unmatched entries to expire despite an admission during every poll', async () => {
+    vi.useFakeTimers();
+    const original = journalEntry({ createdAt: Date.now(), ual: 'older' });
+    let loaded = [original];
+    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), {
+      journal: { load: async () => loaded, save: async () => {} } as never,
+    });
+    const { adapter } = makeChain({ head: 200 });
+    let admissions = 0;
+    adapter.listenForEvents = async function* () {
+      loaded = [journalEntry({ createdAt: Date.now(), ual: `new-${++admissions}` })];
+      await handler.restorePendingPublishes();
+      yield* [];
+    };
+    const owner = new ChainEventPoller({ chain: adapter, publishHandler: handler });
+    try {
+      await handler.restorePendingPublishes();
+      for (let i = 0; i < 3; i++) { await poll(owner); await vi.advanceTimersByTimeAsync(12_000); }
+      await vi.advanceTimersByTimeAsync(3_600_001);
+      const registry = (handler as unknown as { pendingPublishes: { has(key: string): boolean } }).pendingPublishes;
+      expect(registry.has('older')).toBe(false);
+      expect(registry.has(`new-${admissions}`)).toBe(true);
+    } finally { clearPending(handler); }
+  });
+
+  it('finishes recovery through the live path when the index always lags', async () => {
+    vi.useFakeTimers(); let head = 200;
+    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), {
+      journal: { load: async () => [journalEntry({ createdAt: Date.now() })], save: async () => {} } as never,
+    });
+    const { adapter, filters } = makeChain({ head: 200,
+      eventScanLease: () => ({ throughBlockNumber: head - 50, holds: async () => true }),
+    });
+    adapter.getBlockNumber = async () => head;
+    const owner = new ChainEventPoller({ chain: adapter, publishHandler: handler });
+    try {
+      await handler.restorePendingPublishes(); await poll(owner);
+      expect(filters[0]).toMatchObject({ fromBlock: 1, toBlock: 200 });
+      head += 50; await vi.advanceTimersByTimeAsync(12_000); await poll(owner);
+      await vi.advanceTimersByTimeAsync(3_600_001);
+      expect(handler.hasPendingPublishes).toBe(false);
+    } finally { clearPending(handler); }
+  });
+
+  it('keeps recovery protected if the lease retires during the final head read', async () => {
+    vi.useFakeTimers(); let valid = true; let reads = 0; let retire = true;
+    let rows = [journalEntry({ createdAt: Date.now() })];
+    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), {
+      journal: { load: async () => rows, save: async (next: JournalEntry[]) => { rows = next; } } as never,
+    });
+    const { adapter } = makeChain({ head: 200,
+      eventScanLease: () => ({ throughBlockNumber: 200, holds: async () => valid }),
+    });
+    adapter.getBlockNumber = async () => { if (++reads === 2 && retire) valid = false; return 200; };
+    const owner = new ChainEventPoller({ chain: adapter, publishHandler: handler });
+    try {
+      await handler.restorePendingPublishes(); await poll(owner);
+      expect(reads).toBe(2);
+      await vi.advanceTimersByTimeAsync(3_600_001);
+      await (handler as unknown as { journalWriteQueue: Promise<void> }).journalWriteQueue;
+      expect(rows[0].awaitingConfirmationRecovery).toBe(true);
+      expect(handler.hasPendingPublishes).toBe(true);
+      retire = false; valid = true; await poll(owner);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(handler.hasPendingPublishes).toBe(false);
+    } finally { clearPending(handler); }
   });
 
   it('releases expiration only after the current admission revision reaches the head', async () => {

@@ -18,6 +18,7 @@ export interface PendingPublish {
   expectedChainId: string;
   rootEntities: string[];
   createdAt: number;
+  /** @deprecated Compatibility diagnostic only; confirmation bounds own recovery. */
   restoredFromJournal: boolean;
   confirmationBlockLowerBound?: number;
   awaitingConfirmationRecovery?: boolean;
@@ -76,9 +77,9 @@ export class PendingPublishRegistry {
     for (const { pending } of this.entries.values()) pending.awaitingConfirmationRecovery = enabled;
   }
   completeRecovery(revision: number): boolean {
-    if (revision !== this.revision) return false;
     let changed = false;
-    for (const { pending } of this.entries.values()) {
+    for (const { pending, admittedRevision } of this.entries.values()) {
+      if (admittedRevision > revision) continue;
       changed ||= pending.awaitingConfirmationRecovery === true;
       pending.awaitingConfirmationRecovery = false;
     }
@@ -96,8 +97,8 @@ export class PendingPublishRegistry {
     return removed;
   }
   get confirmationScan(): PendingConfirmationScan {
-    // Capture admission evidence with this revision. Removals invalidate completion
-    // but cannot rewind existing work; later-bound admissions cannot starve history.
+    // Capture admission evidence with this revision. Completion releases only
+    // entries admitted before this snapshot; later admissions cannot starve them.
     const admitted = [...this.entries.values()].map(({ pending, admittedRevision }) => ({
       revision: admittedRevision,
       bound: validPublishConfirmationBound(pending.confirmationBlockLowerBound) ? pending.confirmationBlockLowerBound : 1,
