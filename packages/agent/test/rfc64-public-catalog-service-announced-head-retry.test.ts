@@ -822,6 +822,8 @@ class GatedDiscoveryRouter extends RecordingRouter {
     };
   }
 
+  pending(peerId: string): number { return this.#pending.get(peerId)?.length ?? 0; }
+
   hold(...peerIds: readonly string[]): void {
     for (const peerId of peerIds) this.#held.add(peerId);
   }
@@ -1290,15 +1292,20 @@ describe('RFC-64 announced head that no provider serves (T6)', () => {
 
 describe('RFC-64 durable announced head with late cleanup markers', () => {
   it('settles the acceleration and graph wait once durable content satisfies the hint', async () => {
+    let durable = false;
     const { router, service, onAccelerationFailed } = heldPassService({
-      maxAttempts: 3, isHeadDurablySatisfied: async () => true,
+      maxAttempts: 3, isHeadDurablySatisfied: async () => durable,
     });
     const policy = acceptPolicy(service); service.start();
     const head = announcement({ contextGraphId: CONTEXT_GRAPH_ID, authorAddress: AUTHOR,
       catalogVersion: '0', policyDigest: policy.policyDigest });
     router.hold('peer-a'); await deliverHint(router, head, 'peer-a');
+    await vi.waitFor(() => expect(router.pending('peer-a')).toBe(1));
+    durable = true;
+    await expect(Promise.race([service.whenReceiverIdleForContextGraph(CONTEXT_GRAPH_ID).then(() => 'durable'),
+      new Promise(resolve => setTimeout(() => resolve('still-waiting-for-discovery'), 1000))])).resolves.toBe('durable');
+    expect(router.pending('peer-a')).toBe(1);
     router.release('peer-a'); await service.whenReceiverIdle();
-    await expect(service.whenReceiverIdleForContextGraph(CONTEXT_GRAPH_ID)).resolves.toBeUndefined();
     expect(onAccelerationFailed).not.toHaveBeenCalled();
     expect(service.stats()).toMatchObject({ announcedCurrentHeadPendingScopes: 0, announcedCurrentHeadRetryArmed: false });
   });

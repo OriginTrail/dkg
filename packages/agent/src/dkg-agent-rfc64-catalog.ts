@@ -5172,11 +5172,13 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
           resolveTrustedCatalogScope: clients.resolveTrustedCatalogScope,
           resolveDeployment,
           // Only late-marker cleanup can be rate-limited. Private lifecycle proof must still complete.
-          appliedHeadReplayRevision: announcement => !requiresPrivatePrecommit(announcement)
-            && readRfc64LegacySwmBoundaryCountV1(this, announcement.contextGraphId) > 0
-            ? String(readRfc64LegacySwmBoundaryRevisionV1(this, announcement.contextGraphId)) : null,
-          requiresAppliedHeadPrecommit: announcement => requiresPrivatePrecommit(announcement)
-            || readRfc64LegacySwmBoundaryCountV1(this, announcement.contextGraphId) > 0,
+          resolveAppliedHeadReplay: announcement => {
+            if (requiresPrivatePrecommit(announcement)) return { kind: 'required' };
+            if (readRfc64LegacySwmBoundaryCountV1(this, announcement.contextGraphId) > 0) {
+              return { kind: 'cleanup', revision: String(readRfc64LegacySwmBoundaryRevisionV1(this, announcement.contextGraphId)) };
+            }
+            return { kind: 'none' };
+          },
           // Control objects are content-addressed and never rewritten or
           // removed, and an EIP-191 head verifies from its envelope alone, so
           // an exact staged head read and verified once is reused by the

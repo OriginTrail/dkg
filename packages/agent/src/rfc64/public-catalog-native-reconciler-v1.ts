@@ -172,16 +172,11 @@ export interface Rfc64BoundedPublicRootCatalogNativeReconcilerOptionsV1 {
    * Optional only for Gate-1 compatibility; a multi-row lane must provide it.
    */
   readonly stagedCatalogHeads?: Rfc64BoundedPublicRootCatalogStagedHeadsV1;
-  /**
-   * Force an exact durable replay through the native receiver's precommit.
-   * Private finalized catalogs use this to recheck the accepted policy/roster
-   * generation and current chain truth even when the head digest is unchanged.
-   */
-  readonly requiresAppliedHeadPrecommit?: (
-    announcement: Rfc64PublicCatalogHeadAnnouncementV1,
-  ) => boolean;
-  /** Cleanup-only generation; null preserves strict private precommit, including announced-head checks. */
-  readonly appliedHeadReplayRevision?: (announcement: Rfc64PublicCatalogHeadAnnouncementV1) => string | null;
+  /** One policy distinguishes required private lifecycle work from suppressible cleanup. */
+  readonly resolveAppliedHeadReplay?: (announcement: Rfc64PublicCatalogHeadAnnouncementV1) =>
+    | { readonly kind: 'none' }
+    | { readonly kind: 'required' }
+    | { readonly kind: 'cleanup'; readonly revision: string };
 }
 
 export class Rfc64BoundedPublicRootCatalogNativeReconcilerV1
@@ -205,11 +200,7 @@ export class Rfc64BoundedPublicRootCatalogNativeReconcilerV1
           )
         )
       )
-      || (options?.appliedHeadReplayRevision !== undefined && typeof options.appliedHeadReplayRevision !== 'function')
-      || (
-        options?.requiresAppliedHeadPrecommit !== undefined
-        && typeof options.requiresAppliedHeadPrecommit !== 'function'
-      )
+      || (options?.resolveAppliedHeadReplay !== undefined && typeof options.resolveAppliedHeadReplay !== 'function')
     ) {
       throw new TypeError('RFC-64 bounded public root native reconciler dependencies are incomplete');
     }
@@ -318,11 +309,10 @@ export class Rfc64BoundedPublicRootCatalogNativeReconcilerV1
     if (BigInt(current.catalogVersion) > BigInt(announcement.catalogVersion)) {
       return true;
     }
-    if (this.options.requiresAppliedHeadPrecommit?.(announcement) === true) {
-      const revision = this.options.appliedHeadReplayRevision?.(announcement);
-      if (revision == null) return false;
-      if (!durableOnly && !this.#replayBudget.suppressed(rfc64ReceiverHeadKeyV1(announcement), revision)) return false;
-    }
+    const policy = this.options.resolveAppliedHeadReplay?.(announcement) ?? { kind: 'none' };
+    if (policy.kind === 'required') return false;
+    if (policy.kind === 'cleanup' && !durableOnly
+      && !this.#replayBudget.suppressed(rfc64ReceiverHeadKeyV1(announcement), policy.revision)) return false;
     return Object.freeze({ trustedCatalogScope, current });
   }
 
@@ -348,8 +338,9 @@ export class Rfc64BoundedPublicRootCatalogNativeReconcilerV1
     throwIfAborted(signal);
     const trustedCatalogScope = this.options.resolveTrustedCatalogScope(announcement);
     throwIfAborted(signal);
-    const revision = this.options.appliedHeadReplayRevision?.(announcement);
-    const replay = revision != null && await this.isHeadDurablySatisfied(announcement);
+    const policy = this.options.resolveAppliedHeadReplay?.(announcement);
+    const revision = policy?.kind === 'cleanup' ? policy.revision : undefined;
+    const replay = revision !== undefined && await this.isHeadDurablySatisfied(announcement);
     const deployment = await this.options.resolveDeployment(announcement, signal);
     throwIfAborted(signal);
     try {
