@@ -19,6 +19,7 @@ export default defineConfig({
     coverage: coverageForPackage("agent"),
     include: [
       "test/frozen-shared-memory-manifest.test.ts",
+      "test/shared-memory-catchup-session.test.ts",
       "test/catchup-selected-lane.test.ts",
       "test/catchup-admission-authority.test.ts",
       "test/encryption-key-enrollment.test.ts",
