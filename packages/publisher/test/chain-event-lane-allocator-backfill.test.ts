@@ -63,7 +63,7 @@ describe('ChainEventPoller allocator backfill', () => {
     };
     const { adapter, filters } = makeChain({ head: 1_210_000, events: [] });
     const handler = makeHandler();
-    markPending(handler, true);
+    await markPending(handler, true);
     const poller = new ChainEventPoller({
       chain: adapter,
       publishHandler: handler,

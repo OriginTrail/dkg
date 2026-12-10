@@ -39,7 +39,7 @@ describe('ChainEventPoller — V10-only event subscriptions', () => {
     const { adapter, filters } = makeRecordingChain(1000);
     const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus());
     // sentinel pending publish forces a real poll
-    markPending(handler, false);
+    await markPending(handler, false);
 
     const poller = new ChainEventPoller({
       chain: adapter,

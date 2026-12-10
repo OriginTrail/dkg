@@ -1,5 +1,4 @@
-import { withKeyedLocks } from './keyed-lock.js';
-import { PendingPublishRegistry, type PendingConfirmationRecoveryPolicy } from './pending-publish.js';
+import { PendingPublishRegistry, type PendingConfirmationRecoveryPolicy, type AcceptPendingPublish, type PendingPublish } from './pending-publish.js';
 import { resolvePublishConfirmationBound, decodePublishConfirmationBound } from './publish-confirmation-bound.js';
 import { hasValidGraphScopedContent, isGraphPublishAccessPolicy, resolveGraphPublishAccess } from './graph-publish-envelope.js';
 import type { TripleStore, Quad } from '@origintrail-official/dkg-storage';
@@ -141,11 +140,8 @@ export class PublishHandler {
   private readonly signingKey?: Uint8Array;
   private readonly nodeIdentityId?: bigint;
   private readonly pendingPublishes: PendingPublishRegistry;
-  private readonly admissionLocks = new Map<string, Promise<void>>();
   private readonly log = new Logger('PublishHandler');
   private readonly journal?: PublishJournalStore;
-
-  private static readonly TENTATIVE_TIMEOUT_MS = 60 * 60 * 1000;
 
   constructor(
     store: TripleStore,
@@ -266,9 +262,7 @@ export class PublishHandler {
     // Dedup guard: if already confirmed (e.g. by FinalizationHandler), skip
     if (await this.isPublishConfirmed(ual, pending.contextGraphId)) {
       this.log.info(opCtx, `Publish ${ual} already confirmed, skipping duplicate confirmation`);
-      this.pendingPublishes.cancelExpiry(ual);
-      this.pendingPublishes.delete(ual);
-      this.pendingPublishes.persist();
+      this.pendingPublishes.remove(ual);
       return true;
     }
 
@@ -353,8 +347,7 @@ export class PublishHandler {
       this.log.warn(opCtx, `SWM cleanup after confirm failed: ${swmErr instanceof Error ? swmErr.message : String(swmErr)}`);
     }
 
-    this.pendingPublishes.delete(ual);
-    this.pendingPublishes.persist();
+    this.pendingPublishes.remove(ual);
     return true;
   }
 
@@ -365,7 +358,7 @@ export class PublishHandler {
     const ctx = createOperationContext('publish');
     try {
       const request = decodePublishRequest(data);
-      return await withKeyedLocks(this.admissionLocks, [request.ual], async () => {
+      return await this.pendingPublishes.admit(request.ual, async accept => {
         const pending = this.pendingPublishes.get(request.ual);
         if (pending && (pending.contextGraphId !== request.contextGraphId || !pending.graphScoped
           || request.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION)) {
@@ -380,7 +373,7 @@ export class PublishHandler {
         assertNoReceivedProtocolMetadata(quads);
         const graphPublish = resolveGraphScopedPublishRequest(request);
         if (graphPublish) {
-          return this.handleGraphScopedPublish(request, graphPublish, quads, fromPeerId, ctx);
+          return this.handleGraphScopedPublish(request, graphPublish, quads, fromPeerId, ctx, accept);
         }
 
         const manifest = request.kas.map((ka) => ({
@@ -485,7 +478,7 @@ export class PublishHandler {
         });
 
         // ── Tentative lifecycle timeout ──
-        this.pendingPublishes.set(request.ual, {
+        accept({
           ual: request.ual,
           contextGraphId,
           dataQuads: normalized,
@@ -499,10 +492,7 @@ export class PublishHandler {
           createdAt: Date.now(),
           restoredFromJournal: false,
           confirmationBound,
-        }, { expire: () => withKeyedLocks(this.admissionLocks, [request.ual],
-          () => this.expireTentativePublish(request.ual, contextGraphId, normalized, metadataQuads)),
-          dueAt: Date.now() + PublishHandler.TENTATIVE_TIMEOUT_MS });
-        this.pendingPublishes.persist();
+        }, () => this.expireTentativePublish(request.ual, contextGraphId, normalized, metadataQuads));
 
         // Track owned entities
         if (!this.ownedEntities.has(contextGraphId)) {
@@ -546,6 +536,7 @@ export class PublishHandler {
     quads: Quad[],
     fromPeerId: string,
     ctx: OperationContext,
+    accept: AcceptPendingPublish,
   ): Promise<Uint8Array> {
     if (graphPublish.subGraphName) {
       await this.graphManager.ensureSubGraph(request.contextGraphId, graphPublish.subGraphName);
@@ -656,7 +647,7 @@ export class PublishHandler {
         );
         const startKAId = protoToBigInt(request.startKAId);
         const endKAId = protoToBigInt(request.endKAId);
-        this.pendingPublishes.set(graphPublish.scope.ual, {
+        accept({
           ual: graphPublish.scope.ual,
           contextGraphId: request.contextGraphId,
           dataQuads: normalized,
@@ -676,10 +667,7 @@ export class PublishHandler {
             swmGraph,
             subGraphName: graphPublish.subGraphName,
           },
-        }, { expire: () => withKeyedLocks(this.admissionLocks, [graphPublish.scope.ual],
-            () => this.expireTentativePublish(graphPublish.scope.ual, request.contextGraphId, normalized, metadataQuads)),
-          dueAt: Date.now() + PublishHandler.TENTATIVE_TIMEOUT_MS });
-        this.pendingPublishes.persist();
+        }, () => this.expireTentativePublish(graphPublish.scope.ual, request.contextGraphId, normalized, metadataQuads));
         return 'applied' as const;
       },
     );
@@ -758,8 +746,6 @@ export class PublishHandler {
     metadataQuads: Quad[],
   ): Promise<void> {
     const ctx = createOperationContext('publish');
-    this.pendingPublishes.delete(ual);
-    this.pendingPublishes.persist();
     try {
       if (await this.isPublishConfirmed(ual, contextGraphId)) {
         this.log.info(ctx, `Publish already confirmed, skipping cleanup: ${ual}`);
@@ -794,21 +780,7 @@ export class PublishHandler {
 
     if (entries.length === 0) return 0;
 
-    let restored = 0;
-    let expired = 0;
-    let skippedInvalid = 0;
-    for (const entry of entries) {
-      if (this.pendingPublishes.has(entry.ual)) continue;
-
-      const elapsed = Date.now() - entry.createdAt;
-      const remaining = PublishHandler.TENTATIVE_TIMEOUT_MS - elapsed;
-      if (remaining <= 0 && entry.awaitingConfirmationRecovery !== true
-        && !this.pendingPublishes.requiresRecovery(false)) {
-        this.log.info(ctx, `Journal entry expired, skipping: ${entry.ual}`);
-        expired++;
-        continue;
-      }
-
+    const restored = await this.pendingPublishes.restoreBatch(entries, entry => {
       let merkleRoot: Uint8Array;
       let startKAId: bigint;
       let endKAId: bigint;
@@ -818,11 +790,10 @@ export class PublishHandler {
         endKAId = BigInt(entry.expectedEndKAId);
       } catch (parseErr) {
         this.log.warn(ctx, `Skipping malformed journal entry ${entry.ual}: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`);
-        skippedInvalid++;
-        continue;
+        return undefined;
       }
 
-      this.pendingPublishes.set(entry.ual, {
+      return {
         ual: entry.ual,
         contextGraphId: entry.contextGraphId,
         dataQuads: [],
@@ -860,14 +831,8 @@ export class PublishHandler {
               };
             })()
           : {}),
-      }, { expire: () => withKeyedLocks(this.admissionLocks, [entry.ual], () => this.expireRestoredPublish(entry.ual)),
-        dueAt: Date.now() + Math.max(1, remaining) }, entry.awaitingConfirmationRecovery === true);
-      restored++;
-    }
-
-    if ((restored > 0 && this.pendingPublishes.normalizesRecovery) || expired > 0 || skippedInvalid > 0) {
-      this.pendingPublishes.persist();
-    }
+      };
+    }, pending => this.expireRestoredPublish(pending));
 
     if (restored > 0) {
       this.log.info(ctx, `Restored ${restored} pending publish(es) from journal`);
@@ -875,37 +840,30 @@ export class PublishHandler {
     return restored;
   }
 
-  private async expireRestoredPublish(ual: string): Promise<void> {
+  private async expireRestoredPublish(pending: PendingPublish): Promise<void> {
     const ctx = createOperationContext('publish');
-    const pending = this.pendingPublishes.get(ual);
-    this.pendingPublishes.delete(ual);
-    this.pendingPublishes.persist();
-
-    if (pending) {
-      try {
-        if (await this.isPublishConfirmed(ual, pending.contextGraphId)) {
-          this.log.info(ctx, `Restored publish already confirmed, skipping cleanup: ${ual}`);
-          return;
-        }
-        const metaGraph = this.graphManager.metaGraphUri(pending.contextGraphId);
-        if (pending.graphScoped) {
-          await this.store.dropGraph(pending.graphScoped.vmGraph);
-          await this.store.dropGraph(pending.graphScoped.swmGraph);
-        } else {
-          const dataGraph = this.graphManager.dataGraphUri(pending.contextGraphId);
-          for (const rootEntity of pending.rootEntities) {
-            await deleteByPatternWithoutCount(this.store, { graph: dataGraph, subject: rootEntity });
-            await this.store.deleteBySubjectPrefix(dataGraph, rootEntity + '/.well-known/genid/');
-          }
-        }
-        await this.store.deleteBySubjectPrefix(metaGraph, ual);
-        await this.store.delete([getTentativeStatusQuad(ual, pending.contextGraphId)]);
-        this.log.info(ctx, `Restored tentative publish expired, data removed: ${ual} (${pending.rootEntities.length} root entities)`);
-      } catch (err) {
-        this.log.error(ctx, `Failed to clean up expired restored publish: ${ual} — ${err instanceof Error ? err.message : String(err)}`);
+    const { ual } = pending;
+    try {
+      if (await this.isPublishConfirmed(ual, pending.contextGraphId)) {
+        this.log.info(ctx, `Restored publish already confirmed, skipping cleanup: ${ual}`);
+        return;
       }
-    } else {
-      this.log.info(ctx, `Restored tentative publish expired: ${ual}`);
+      const metaGraph = this.graphManager.metaGraphUri(pending.contextGraphId);
+      if (pending.graphScoped) {
+        await this.store.dropGraph(pending.graphScoped.vmGraph);
+        await this.store.dropGraph(pending.graphScoped.swmGraph);
+      } else {
+        const dataGraph = this.graphManager.dataGraphUri(pending.contextGraphId);
+        for (const rootEntity of pending.rootEntities) {
+          await deleteByPatternWithoutCount(this.store, { graph: dataGraph, subject: rootEntity });
+          await this.store.deleteBySubjectPrefix(dataGraph, rootEntity + '/.well-known/genid/');
+        }
+      }
+      await this.store.deleteBySubjectPrefix(metaGraph, ual);
+      await this.store.delete([getTentativeStatusQuad(ual, pending.contextGraphId)]);
+      this.log.info(ctx, `Restored tentative publish expired, data removed: ${ual} (${pending.rootEntities.length} root entities)`);
+    } catch (err) {
+      this.log.error(ctx, `Failed to clean up expired restored publish: ${ual} — ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 

@@ -26,7 +26,7 @@ describe('ChainEventPoller publish', () => {
     };
     const { adapter, filters } = makeChain({ head: 10_000, events: [oldCreate] });
     const handler = makeHandler();
-    markPending(handler, true);
+    await markPending(handler, true);
     const confirmed: unknown[] = [];
     (handler as unknown as { confirmByMerkleRoot: (...args: unknown[]) => Promise<boolean> }).confirmByMerkleRoot = async (...args) => {
       confirmed.push(args);
@@ -112,7 +112,7 @@ describe('ChainEventPoller publish', () => {
     ]);
 
     head = 20_000_050;
-    markPending(handler, false, 19_991_051);
+    await markPending(handler, false, 19_991_051);
     await (poller as unknown as { poll(): Promise<void> }).poll();
 
     const publishFilter = filters.find((f) => f.eventTypes.includes('KCCreated'));
@@ -139,7 +139,7 @@ describe('ChainEventPoller publish', () => {
     };
     const { adapter, filters } = makeChain({ head: 10_000, events: [oldCreate] });
     const handler = makeHandler();
-    markPending(handler, false, 9000);
+    await markPending(handler, false, 9000);
     const confirmed: unknown[] = [];
     (handler as unknown as { confirmByMerkleRoot: (...args: unknown[]) => Promise<boolean> }).confirmByMerkleRoot = async (...args) => {
       confirmed.push(args);
@@ -195,15 +195,15 @@ describe('ChainEventPoller publish', () => {
     ];
     const { adapter, filters } = makeChain({ head: 2_000_000, events });
     const handler = makeHandler();
-    markPending(handler, true);
-    markPending(handler, false, 1_999_950);
+    await markPending(handler, true);
+    await markPending(handler, false, 1_999_950);
     const pending = pendingRegistry(handler);
     const confirmed: number[] = [];
     (handler as unknown as { confirmByMerkleRoot: (...args: unknown[]) => Promise<boolean> }).confirmByMerkleRoot = async (merkleRoot) => {
       const root = merkleRoot as Uint8Array;
       confirmed.push(root[0]);
-      if (root[0] === 0x11) pending.delete('restored');
-      if (root[0] === 0x22) pending.delete('live');
+      if (root[0] === 0x11) pending.remove('restored');
+      if (root[0] === 0x22) pending.remove('live');
       return true;
     };
     const poller = new ChainEventPoller({

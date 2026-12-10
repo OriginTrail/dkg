@@ -90,7 +90,7 @@ describe('publish confirmation range and journal', () => {
         privateTripleCount: 0, accessPolicy: 'public', allowedPeers: [],
       }), publishPeer('peer')));
       expect(ack.accepted).toBe(true);
-      await (handler as unknown as { journalWriteQueue: Promise<void> }).journalWriteQueue;
+      await handler.pausePendingExpiry(); handler.resumePendingExpiry();
       expect(entries[0].confirmationBlockLowerBound).toBe(42);
       expect(handler.pendingConfirmationScan.fromBlock).toBe(42);
       expect(await restored.restorePendingPublishes()).toBe(1);
@@ -259,7 +259,7 @@ describe('publish confirmation range and journal', () => {
       await handler.restorePendingPublishes();
       await vi.advanceTimersByTimeAsync(3_600_001);
       expect(handler.hasPendingPublishes).toBe(true);
-      await (handler as unknown as { journalWriteQueue: Promise<void> }).journalWriteQueue;
+      await handler.pausePendingExpiry(); handler.resumePendingExpiry();
       // An interrupted recovery survives restart even after its original TTL.
       expect(rows[0].awaitingConfirmationRecovery).toBe(true);
       const restarted = new PublishHandler(new OxigraphStore(), new TypedEventBus(), { confirmationRecovery: 'preserve-persisted', journal: journal });
@@ -304,11 +304,11 @@ describe('publish confirmation range and journal', () => {
       journal: memoryPublishJournal({ load: async () => rows, save }) });
     try {
       await handler.restorePendingPublishes();
-      await (handler as unknown as { journalWriteQueue: Promise<void> }).journalWriteQueue;
+      await handler.pausePendingExpiry(); handler.resumePendingExpiry();
       expect(rows[0].awaitingConfirmationRecovery === true).toBe(confirmationRecovery !== 'disabled');
       const writes = save.mock.calls.length;
       new ChainEventPoller({ chain: new MockChainAdapter(), publishHandler: handler });
-      await (handler as unknown as { journalWriteQueue: Promise<void> }).journalWriteQueue;
+      await handler.pausePendingExpiry(); handler.resumePendingExpiry();
       expect(save).toHaveBeenCalledTimes(writes);
       expect(rows[0].awaitingConfirmationRecovery === true).toBe(confirmationRecovery !== 'disabled');
       const registry = pendingRegistry(handler); const payload = registry.get(rows[0].ual)!;
@@ -359,7 +359,7 @@ describe('publish confirmation range and journal', () => {
       await handler.restorePendingPublishes(); await poll(owner);
       await vi.advanceTimersByTimeAsync(3_600_001);
       expect(handler.hasPendingPublishes).toBe(false);
-      await (handler as unknown as { journalWriteQueue: Promise<void> }).journalWriteQueue;
+      await handler.pausePendingExpiry(); handler.resumePendingExpiry();
       expect(rows).toEqual([]);
     } finally { await clearPending(handler); }
   });
@@ -403,7 +403,7 @@ describe('publish confirmation range and journal', () => {
       await handler.restorePendingPublishes(); await poll(owner);
       await vi.advanceTimersByTimeAsync(3_600_001);
       expect(handler.hasPendingPublishes).toBe(false);
-      await (handler as unknown as { journalWriteQueue: Promise<void> }).journalWriteQueue;
+      await handler.pausePendingExpiry(); handler.resumePendingExpiry();
       expect(rows).toEqual([]);
     } finally { await clearPending(handler); }
   });
@@ -590,7 +590,7 @@ describe('publish confirmation range and journal', () => {
       expect(reads).toBe(1);
       expect(filters).toEqual([]);
       await vi.advanceTimersByTimeAsync(3_600_001);
-      await (handler as unknown as { journalWriteQueue: Promise<void> }).journalWriteQueue;
+      await handler.pausePendingExpiry(); handler.resumePendingExpiry();
       expect(rows[0].awaitingConfirmationRecovery).toBe(true);
       expect(handler.hasPendingPublishes).toBe(true);
       events.push({ type: 'KCCreated', blockNumber: 150, data: { merkleRoot: entry.expectedMerkleRoot,
@@ -708,7 +708,7 @@ describe('publish confirmation range and journal', () => {
       await vi.advanceTimersByTimeAsync(60_000);
       expect(handler.hasPendingPublishes).toBe(false);
       expect(handler.pendingConfirmationScan.revision).toBe(admission.revision + 1);
-      await (handler as unknown as { journalWriteQueue: Promise<void> }).journalWriteQueue;
+      await handler.pausePendingExpiry(); handler.resumePendingExpiry();
       expect(rows).toEqual([]);
     } finally { await clearPending(handler); }
   });

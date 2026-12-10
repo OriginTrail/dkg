@@ -69,7 +69,7 @@ export function pendingRegistry(handler: PublishHandler): PendingPublishRegistry
   return (handler as unknown as { pendingPublishes: PendingPublishRegistry }).pendingPublishes;
 }
 
-export function markPending(handler: PublishHandler, restoredFromJournal: boolean, confirmationBlockLowerBound?: number): void {
+export async function markPending(handler: PublishHandler, restoredFromJournal: boolean, confirmationBlockLowerBound?: number): Promise<void> {
   const registry = pendingRegistry(handler);
   const ual = restoredFromJournal ? 'restored' : 'live';
   const pending: PendingPublish = {
@@ -80,8 +80,7 @@ export function markPending(handler: PublishHandler, restoredFromJournal: boolea
     confirmationBound: confirmationBlockLowerBound === undefined ? undefined
       : fixtureReceiptBound(confirmationBlockLowerBound),
   };
-  registry.set(ual, pending, { dueAt: pending.createdAt + 3_600_000,
-    expire: async () => { registry.delete(ual); } });
+  await registry.admit(ual, async accept => { accept(pending, async () => {}); });
   pendingFixtureHandlers.add(handler);
 }
 

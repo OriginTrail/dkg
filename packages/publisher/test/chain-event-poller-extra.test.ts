@@ -288,7 +288,7 @@ describe('ChainEventPoller — context graph live tail', () => {
     // Plant a live pending publish sentinel. The publish lane may become
     // active, but it must not change the context graph lane into a historical
     // backfill lane.
-    markPending(handler, false);
+    await markPending(handler, false);
     expect(handler.hasPendingPublishes).toBe(true);
 
     const beforeHead = await provider.getBlockNumber();
@@ -321,7 +321,7 @@ describe('ChainEventPoller — context graph live tail', () => {
     const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus());
 
     // Live pending publishes must not force unrelated context graph backfill.
-    markPending(handler, false);
+    await markPending(handler, false);
 
     // Emit an early event (current head + 1 after this tx).
     const earlyResult = await createV10Cg(chain);

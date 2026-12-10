@@ -257,7 +257,7 @@ describe('ChainEventPoller cursor persistence', () => {
     const cursor = legacyCursorStore(5_000);
     const { adapter, filters } = makeChain({ head: 10_000, events: [] });
     const handler = makeHandler();
-    markPending(handler, false, 1_001);
+    await markPending(handler, false, 1_001);
     const poller = new ChainEventPoller({
       chain: adapter,
       publishHandler: handler,
@@ -305,7 +305,7 @@ describe('ChainEventPoller cursor persistence', () => {
         }];
       }));
 
-    markPending(handler, false);
+    await markPending(handler, false);
     expect(contract()).toEqual({
       publish: { legacyAggregateCursor: false },
       allocatorReconcile: { legacyAggregateCursor: false },
@@ -318,7 +318,7 @@ describe('ChainEventPoller cursor persistence', () => {
 
     // Restored publications use the same per-pending evidence, with safe
     // history fallback when an older journal has no bound.
-    markPending(handler, true);
+    await markPending(handler, true);
     expect(contract()['publish']).toEqual({
       legacyAggregateCursor: false,
     });
@@ -397,7 +397,7 @@ describe('ChainEventPoller cursor persistence', () => {
 
     await poller.start();
     await poller.waitForCurrentPoll();
-    markPending(handler, true);
+    await markPending(handler, true);
     await new Promise((r) => setTimeout(r, 80));
     await poller.stop();
 

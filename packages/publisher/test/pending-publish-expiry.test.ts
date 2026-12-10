@@ -291,6 +291,28 @@ describe('default pending publish recovery and expiry', () => {
     } finally { writing.release(); await initializing; await handler.pausePendingExpiry(); await store.close(); }
   });
 
+  it.each(['enabled', 'disabled', 'preserve-persisted'] as const)('batches %s restoration and retains original expiry deadlines', async confirmationRecovery => {
+    vi.useFakeTimers();
+    const store = new OxigraphStore();
+    let rows = [1, 2].map(id => journalEntry({ ual: `urn:restored:${id}`, createdAt: Date.now() - 3_570_000 }));
+    const save = vi.fn(async (next: JournalEntry[]) => { rows = next; });
+    const handler = new PublishHandler(store, new TypedEventBus(), { confirmationRecovery,
+      journal: memoryPublishJournal({ load: async () => rows, save }) });
+    try {
+      expect(await handler.restorePendingPublishes()).toBe(2);
+      await handler.pausePendingExpiry(); handler.resumePendingExpiry();
+      expect(save).toHaveBeenCalledTimes(confirmationRecovery === 'preserve-persisted' ? 0 : 1);
+      expect(await handler.restorePendingPublishes()).toBe(0);
+      if (confirmationRecovery === 'enabled') handler.completePendingConfirmationRecovery(handler.pendingConfirmationScan.revision);
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(handler.hasPendingPublishes).toBe(true);
+      await vi.advanceTimersByTimeAsync(2);
+      await handler.pausePendingExpiry();
+      expect(handler.hasPendingPublishes).toBe(false); expect(rows).toEqual([]);
+      expect(save.mock.calls.slice(-2).map(([entries]) => entries.length)).toEqual([1, 0]);
+    } finally { await handler.pausePendingExpiry(); await store.close(); }
+  });
+
   it('arms recovery expiry at its original deadline without protected retry timers', async () => {
     vi.useFakeTimers();
     const store = new OxigraphStore();
