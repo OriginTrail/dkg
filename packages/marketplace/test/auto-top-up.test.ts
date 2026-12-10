@@ -218,14 +218,18 @@ describe('what the decision reads of a budget', () => {
   /** One of this node's calls answered, at most `most`, its checked receipt at `value`. */
   const kept = (n: number, most: bigint, value: bigint) =>
     ({ ...call(n, most), state: 'held', receipt: { valueWei: value.toString() } }) as unknown as HeldReceipt;
-  /** The budget as the decision reads it, with `landed` landed on chain, the node's calls `made`, and those the gateway saw land. */
-  const read = async (landed: bigint, made: readonly HeldReceipt[], seen: readonly HeldReceipt[] = []) => (await budgetUses(
+  /**
+   * The budget as the decision reads it, with `landed` landed on chain, the node's calls `made`, those the gateway saw
+   * land, and whether it looked just before.
+   */
+  const read = async (landed: bigint, made: readonly HeldReceipt[], seen: readonly HeldReceipt[] = [], looked = false) => (await budgetUses(
     { budgetLeft: async () => budget.value - landed },
     { callsOf: () => made, unlandedOf: () => made.filter((c) => !seen.includes(c)) },
     { id, epoch: 1 },
     [budget],
     { added: new Map(), before: new Map() },
     DAY,
+    looked,
   ))[0]!;
 
   it('counts a call once, landed or not, and what the chain shows landed beyond this node’s calls', async () => {
@@ -259,6 +263,17 @@ describe('what the decision reads of a budget', () => {
     expect(seen).toMatchObject({ used: landed, held: 0n, recent: TRAC / 5n, largestCall: 30n * TRAC });
     // It lasts the epoch at that rate: nothing to add.
     expect(decideTopUps([seen], times(), undefined).additions).toEqual([]);
+  });
+
+  it('holds each call the gateway has not seen land at its most once it looked just before, whatever else landed', async () => {
+    // 89 TRAC landed that this node's ledger does not hold, and one call of its own, up to 5 TRAC, not landed.
+    const calls = [call(DAY + 1, 5n * TRAC)];
+    const looked = await read(89n * TRAC, calls, [], true);
+    expect(looked).toMatchObject({ used: 89n * TRAC, held: 5n * TRAC });
+    // 1 TRAC of room, less than the call may cost: a top-up goes.
+    expect(decideTopUps([looked], times(), undefined).additions).toHaveLength(1);
+    // Read without that look, as the plan view reads it, the call may have landed since: the chain's count stands for it.
+    expect(await read(89n * TRAC, calls)).toMatchObject({ used: 89n * TRAC, held: 0n });
   });
 
   it('counts a call the gateway saw land as the chain shows it, not at the most it could have cost', async () => {

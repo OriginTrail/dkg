@@ -219,6 +219,24 @@ describe('automatic top-ups', () => {
     expect(alerts).toEqual([]);
   });
 
+  it('holds a call the gateway has not seen land at its most once it looked, though more landed than the ledger holds', async () => {
+    const buyer = buyerWith();
+    // The gateway's look: here, no call landed.
+    buyer.useCalls(calls, async () => undefined);
+    await store.writePlan(parsePlan(planWire()));
+    await buyer.tick();
+    const { startsAt } = await chain.getEpochTimes();
+    // 89 TRAC landed that this node's ledger does not hold, and one call of its own on day 17.5, up to 5 TRAC, not landed.
+    spend(0, 1, 5n * TRAC, startsAt + 17 * DAY + DAY / 2, startsAt + 18 * DAY);
+    vi.spyOn(chain, 'budgetLeft').mockImplementation(async () => 100n * TRAC - 89n * TRAC);
+    await at(18 * DAY);
+    const send = vi.spyOn(chain, 'topUpFromWallet');
+    await buyer.tick();
+    // 1 TRAC of room, less than the call may cost: a top-up goes.
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(alerts).toEqual([]);
+  });
+
   it('adds nothing to a budget that lasts, nor without the node’s calls attached, nor with the limit at 0', async () => {
     const buyer = buyerWith();
     await store.writePlan(parsePlan(planWire()));
