@@ -175,7 +175,7 @@ export class PublishHandler {
     return this.pendingPublishes.size > 0;
   }
 
-  /** @deprecated Diagnostic compatibility only. Use pendingConfirmationScan for recovery. */
+  /** @deprecated Diagnostic compatibility only. Recovery is owned by pendingConfirmationPolicy. */
   get hasRestoredPendingPublishes(): boolean {
     for (const pending of this.pendingPublishes.values()) {
       if (pending.restoredFromJournal) return true;
@@ -183,9 +183,9 @@ export class PublishHandler {
     return false;
   }
 
-  /** New pending work invalidates any scan that ran before it was accepted. */
-  get pendingConfirmationScan() {
-    return this.pendingPublishes.confirmationScan;
+  /** Obtain one recovery policy with its snapshot and lifecycle transitions bound together. */
+  pendingConfirmationPolicy(chain: ChainAdapter) {
+    return this.pendingPublishes.confirmationPolicy(chain);
   }
 
   /** Supply recovery capability without mutating pending entries or writing the journal. */
@@ -201,15 +201,6 @@ export class PublishHandler {
   /** Stop only in-memory expiry work; durable recovery flags survive restart. */
   pausePendingExpiry(): Promise<void> { return this.pendingPublishes.pauseExpiry(); }
   resumePendingExpiry(): void { this.pendingPublishes.resumeExpiry(); }
-
-  /** Persist renewed expiry protection before a recovery cursor can rewind. */
-  protectPendingConfirmationRecovery(revision: number): Promise<void> {
-    return this.pendingPublishes.protectRecovery(revision);
-  }
-
-  completePendingConfirmationRecovery(revision: number): void {
-    this.pendingPublishes.completeRecovery(revision);
-  }
 
   /**
    * Attempts to confirm a pending publish by matching the on-chain merkle root

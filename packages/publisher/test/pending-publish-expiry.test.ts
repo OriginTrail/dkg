@@ -2,12 +2,12 @@ import { memoryPublishJournal } from './helpers/publish-journal-fixture.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { TypedEventBus, decodePublishAck, decodePublishRequest, encodePublishRequest } from '@origintrail-official/dkg-core';
-import { OxigraphStore } from '@origintrail-official/dkg-storage';
+import { GraphManager, OxigraphStore } from '@origintrail-official/dkg-storage';
 import { PublishHandler } from '../src/publish-handler.js';
 import { ChainEventPoller } from '../src/chain-event-poller.js';
 import { computeFlatKCRootV10 } from '../src/merkle.js';
 import type { JournalEntry } from '../src/publish-journal.js';
-import { journalEntry, makeChain, publishPeer } from './helpers/chain-event-lane-fixture.js';
+import { journalEntry, makeChain, publishPeer, pendingRegistry } from './helpers/chain-event-lane-fixture.js';
 
 const author = '0x' + '11'.repeat(20);
 const ual = `did:dkg:mock:0/${author}/1`;
@@ -187,9 +187,9 @@ describe('default pending publish recovery and expiry', () => {
     const owner = new ChainEventPoller({ chain: makeChain({ head: 20_000_000 }).adapter, publishHandler: handler });
     try {
       expect(save).not.toHaveBeenCalled();
-      const before = handler.pendingConfirmationScan;
+      const before = pendingRegistry(handler).confirmationScan;
       expect(before.fromBlock).toBe(1);
-      expect(handler.pendingConfirmationScan.revision).toBe(before.revision);
+      expect(pendingRegistry(handler).confirmationScan.revision).toBe(before.revision);
       await Promise.resolve(); expect(save).not.toHaveBeenCalled();
       await handler.initializePendingConfirmationRecovery();
       expect(save).toHaveBeenCalledOnce();
@@ -291,6 +291,37 @@ describe('default pending publish recovery and expiry', () => {
     } finally { writing.release(); await initializing; await handler.pausePendingExpiry(); await store.close(); }
   });
 
+  it.each(['confirmation', 'expiry', 'transient-admission'] as const)('preserves completed recovery and remaining expiry after %s removal', async removal => {
+    vi.useFakeTimers(); let now = 0; let head = 1_000_000;
+    let rows = [journalEntry({ ual: 'urn:first', createdAt: Date.now() - 3_570_000 }),
+      journalEntry({ ual: 'urn:remaining', createdAt: Date.now() - 3_540_000, rootEntities: ['urn:remaining-data'] })];
+    const store = new OxigraphStore();
+    const handler = new PublishHandler(store, new TypedEventBus(), { confirmationRecovery: 'enabled',
+      journal: memoryPublishJournal({ load: async () => rows, save: async (next: JournalEntry[]) => { rows = next; } }) });
+    const { adapter, filters } = makeChain({ head: () => head });
+    const owner = new ChainEventPoller({ chain: adapter, publishHandler: handler, clock: () => now });
+    try {
+      await store.insert([{ subject: 'urn:remaining-data', predicate: 'urn:p', object: '"retained"',
+        graph: new GraphManager(store).dataGraphUri('contextGraph-1') }]);
+      await handler.restorePendingPublishes();
+      do { now += 12_000; await poll(owner); } while (filters.at(-1)!.toBlock! < head);
+      if (removal === 'confirmation') expect(await handler.confirmPublish('urn:first')).toBe(true);
+      if (removal === 'transient-admission') {
+        rows = [...rows, journalEntry({ ual: 'urn:transient' })];
+        expect(await handler.restorePendingPublishes()).toBe(1);
+        expect(await handler.confirmPublish('urn:transient')).toBe(true);
+      }
+      await vi.advanceTimersByTimeAsync(30_001);
+      expect(rows.map(row => row.ual)).toEqual(['urn:remaining']);
+      head++; now += 12_000; await poll(owner);
+      expect(filters.at(-1)).toMatchObject({ fromBlock: 1_000_001, toBlock: 1_000_001 });
+      expect(rows[0].awaitingConfirmationRecovery).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(handler.hasPendingPublishes).toBe(false); expect(rows).toEqual([]);
+      await expect(store.query('ASK { GRAPH ?g { <urn:remaining-data> <urn:p> "retained" } }')).resolves.toMatchObject({ value: false });
+    } finally { await owner.stop(); await store.close(); }
+  });
+
   it.each(['enabled', 'disabled', 'preserve-persisted'] as const)('batches %s restoration and retains original expiry deadlines', async confirmationRecovery => {
     vi.useFakeTimers();
     const store = new OxigraphStore();
@@ -303,7 +334,7 @@ describe('default pending publish recovery and expiry', () => {
       await handler.pausePendingExpiry(); handler.resumePendingExpiry();
       expect(save).toHaveBeenCalledTimes(confirmationRecovery === 'preserve-persisted' ? 0 : 1);
       expect(await handler.restorePendingPublishes()).toBe(0);
-      if (confirmationRecovery === 'enabled') handler.completePendingConfirmationRecovery(handler.pendingConfirmationScan.revision);
+      if (confirmationRecovery === 'enabled') pendingRegistry(handler).completeRecovery(pendingRegistry(handler).confirmationScan.revision);
       await vi.advanceTimersByTimeAsync(29_999);
       expect(handler.hasPendingPublishes).toBe(true);
       await vi.advanceTimersByTimeAsync(2);
@@ -345,7 +376,7 @@ describe('default pending publish recovery and expiry', () => {
         entered.release(); await promotion.promise; return remove(...args);
       });
       confirmation = handler.confirmPublish(ual); await entered.promise;
-      handler.completePendingConfirmationRecovery(handler.pendingConfirmationScan.revision);
+      pendingRegistry(handler).completeRecovery(pendingRegistry(handler).confirmationScan.revision);
       await vi.advanceTimersByTimeAsync(3_600_001);
       await expect(store.query('ASK { GRAPH ?g { <urn:expiry> <urn:p> "retained" } }')).resolves.toMatchObject({ value: true });
       promotion.release(); expect(await confirmation).toBe(true);

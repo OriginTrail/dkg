@@ -32,7 +32,8 @@ function planPendingConfirmationRecovery(
   lastBlock: number,
 ): ConfirmationRecoveryPlan {
   let checkpoint: PendingConfirmationCheckpoint;
-  if (!previous || (previous.completed && previous.revision !== scan.revision)) {
+  // Removed work needs no second sweep, even if it was admitted after the checkpoint.
+  if (!previous || (previous.completed && scan.fromBlockAfter(previous.revision) !== undefined)) {
     checkpoint = { revision: scan.revision, observedRevision: scan.revision,
       fromBlock: scan.fromBlock, completed: false };
     lastBlock = Math.max(0, scan.fromBlock - 1);

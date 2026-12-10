@@ -92,9 +92,9 @@ describe('publish confirmation range and journal', () => {
       expect(ack.accepted).toBe(true);
       await handler.pausePendingExpiry(); handler.resumePendingExpiry();
       expect(entries[0].confirmationBlockLowerBound).toBe(42);
-      expect(handler.pendingConfirmationScan.fromBlock).toBe(42);
+      expect(pendingRegistry(handler).confirmationScan.fromBlock).toBe(42);
       expect(await restored.restorePendingPublishes()).toBe(1);
-      expect(restored.pendingConfirmationScan.fromBlock).toBe(42);
+      expect(pendingRegistry(restored).confirmationScan.fromBlock).toBe(42);
     } finally { await clearPending(handler); await clearPending(restored); }
   });
 
@@ -182,7 +182,7 @@ describe('publish confirmation range and journal', () => {
           publicTripleCount: 1, privateTripleCount: 0, accessPolicy: 'public', allowedPeers: [] } : {}),
       }), publishPeer()));
       expect(ack.accepted).toBe(true);
-      expect(handler.pendingConfirmationScan.fromBlock).toBe(50);
+      expect(pendingRegistry(handler).confirmationScan.fromBlock).toBe(50);
       now = 12_000; await poll(owner);
       expect(filters[1].fromBlock).toBe(50);
       expect(confirmed).toHaveBeenCalledOnce();
@@ -211,7 +211,7 @@ describe('publish confirmation range and journal', () => {
     const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), { confirmationRecovery: 'enabled',
       journal: memoryPublishJournal({ load: async () => [journalEntry({ confirmationBlockLowerBound: 100, confirmationBoundEvidence: undefined })] }),
     });
-    try { await handler.restorePendingPublishes(); expect(handler.pendingConfirmationScan.fromBlock).toBe(1); }
+    try { await handler.restorePendingPublishes(); expect(pendingRegistry(handler).confirmationScan.fromBlock).toBe(1); }
     finally { await clearPending(handler); }
   });
 
@@ -314,7 +314,7 @@ describe('publish confirmation range and journal', () => {
       const registry = pendingRegistry(handler); const payload = registry.get(rows[0].ual)!;
       expect(payload).not.toHaveProperty('awaitingConfirmationRecovery');
       expect(registry.journalSnapshot()[0].awaitingConfirmationRecovery === true).toBe(confirmationRecovery !== 'disabled');
-      handler.completePendingConfirmationRecovery(registry.confirmationScan.revision);
+      pendingRegistry(handler).completeRecovery(registry.confirmationScan.revision);
       await handler.pausePendingExpiry();
       expect(registry.get(payload.ual)).toBe(payload);
       expect([...registry.values()]).toEqual([payload]);
@@ -443,7 +443,7 @@ describe('publish confirmation range and journal', () => {
       expect(filters[0]).toMatchObject({ fromBlock: 100, toBlock: 200 });
       await vi.advanceTimersByTimeAsync(3_600_001);
       expect(await store.query('ASK { GRAPH ?g { <urn:inflight> <urn:p> "stored" } }')).toMatchObject({ value: true });
-      expect(handler.pendingConfirmationScan.fromBlock).toBe(50);
+      expect(pendingRegistry(handler).confirmationScan.fromBlock).toBe(50);
       const confirmed = vi.spyOn(handler, 'confirmByMerkleRoot');
       await poll(owner);
       expect(filters[1].fromBlock).toBe(50);
@@ -697,8 +697,8 @@ describe('publish confirmation range and journal', () => {
     const owner = new ChainEventPoller({ chain: adapter, publishHandler: handler });
     try {
       await handler.restorePendingPublishes();
-      const admission = handler.pendingConfirmationScan;
-      handler.completePendingConfirmationRecovery(admission.revision - 1);
+      const admission = pendingRegistry(handler).confirmationScan;
+      pendingRegistry(handler).completeRecovery(admission.revision - 1);
       await vi.advanceTimersByTimeAsync(3_600_001);
       expect(handler.hasPendingPublishes).toBe(true);
       await poll(owner);
@@ -707,7 +707,7 @@ describe('publish confirmation range and journal', () => {
       await poll(owner);
       await vi.advanceTimersByTimeAsync(60_000);
       expect(handler.hasPendingPublishes).toBe(false);
-      expect(handler.pendingConfirmationScan.revision).toBe(admission.revision + 1);
+      expect(pendingRegistry(handler).confirmationScan.revision).toBe(admission.revision);
       await handler.pausePendingExpiry(); handler.resumePendingExpiry();
       expect(rows).toEqual([]);
     } finally { await clearPending(handler); }
@@ -718,7 +718,7 @@ describe('publish confirmation range and journal', () => {
       journal: memoryPublishJournal({ load: async () => [journalEntry({ confirmationBlockLowerBound: bound })] }),
     });
     try {
-      await handler.restorePendingPublishes(); expect(handler.pendingConfirmationScan.fromBlock).toBe(1);
+      await handler.restorePendingPublishes(); expect(pendingRegistry(handler).confirmationScan.fromBlock).toBe(1);
       const { adapter, filters } = makeChain({ head: 100_000 });
       await poll(new ChainEventPoller({ chain: adapter, publishHandler: handler }));
       expect(filters[0]).toMatchObject({ fromBlock: 1, toBlock: 9000 });

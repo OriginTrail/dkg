@@ -1,5 +1,7 @@
 import { withKeyedLocks } from './keyed-lock.js';
-import type { PendingConfirmationScan } from './pending-confirmation-scan.js';
+import { pendingConfirmationRecovery, type PendingConfirmationScan } from './pending-confirmation-scan.js';
+import type { ChainAdapter } from '@origintrail-official/dkg-chain';
+import type { ChainEventCursorPolicy } from './chain-event-cursor-state.js';
 import type { VerifiedPublishConfirmationBound } from './publish-confirmation-bound.js';
 import { ethers } from 'ethers';
 import { GRAPH_KA_CONTENT_SCOPE_VERSION } from '@origintrail-official/dkg-core';
@@ -80,7 +82,7 @@ interface PendingRecord {
 export class PendingPublishRegistry {
   private readonly admissionLocks = new Map<string, Promise<void>>();
   private readonly entries = new Map<string, PendingRecord>();
-  private revision = 0;
+  private admissionRevision = 0;
   private paused = false;
   private liveHeadAvailable?: boolean;
   private recoveryPolicyVersion = 0;
@@ -218,7 +220,7 @@ export class PendingPublishRegistry {
   }
   private register(pending: PendingPublish, cleanup: () => Promise<void>, persistedRecovery = false): void {
     this.cancelExpiry(pending.ual);
-    const record: PendingRecord = { pending, admittedRevision: ++this.revision,
+    const record: PendingRecord = { pending, admittedRevision: ++this.admissionRevision,
       recoveryCompleted: false, persistedRecovery,
       expiry: { expire: cleanup, dueAt: pending.createdAt + TENTATIVE_TIMEOUT_MS, running: false, cancelled: false } };
     this.entries.set(pending.ual, record);
@@ -246,8 +248,13 @@ export class PendingPublishRegistry {
   remove(ual: string): boolean {
     this.cancelExpiry(ual);
     const removed = this.entries.delete(ual);
-    if (removed) { this.revision++; void this.persist(); }
+    if (removed) void this.persist();
     return removed;
+  }
+  /** Keep each immutable snapshot paired with its matching lifecycle transitions. */
+  confirmationPolicy(chain: ChainAdapter): ChainEventCursorPolicy {
+    return pendingConfirmationRecovery(this.confirmationScan,
+      revision => this.completeRecovery(revision), chain, revision => this.protectRecovery(revision));
   }
   get confirmationScan(): PendingConfirmationScan {
     // Capture admission evidence with this revision. Completion releases only
@@ -264,7 +271,7 @@ export class PendingPublishRegistry {
       }
       return bound;
     };
-    return { fromBlock: fromBlockAfter(-1) ?? 1, revision: this.revision, fromBlockAfter,
+    return { fromBlock: fromBlockAfter(-1) ?? 1, revision: this.admissionRevision, fromBlockAfter,
       receiptBounds: admitted.flatMap(entry => entry.receipt ? [entry.receipt] : []) };
   }
 }
