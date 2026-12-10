@@ -219,12 +219,11 @@ describe('DKGAgent outbox shutdown lifecycle', () => {
 
   it('closes and drains membership persistence before network and store teardown', async () => {
     const persistence = new ContextGraphPersistenceCoordinator(() => false);
-    const membershipPersistence = persistence.membership;
     let releaseWrite!: () => void;
     let markWriteStarted!: () => void;
     const writeStarted = new Promise<void>((resolve) => { markWriteStarted = resolve; });
     const writeGate = new Promise<void>((resolve) => { releaseWrite = resolve; });
-    const write = membershipPersistence.enqueue('cg\0node\0peer', async () => {
+    const write = persistence.enqueueMembership('cg\0node\0peer', async () => {
       markWriteStarted();
       await writeGate;
     });
@@ -388,8 +387,7 @@ describe('DKGAgent outbox shutdown lifecycle', () => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
     const persistence = new ContextGraphPersistenceCoordinator(() => false);
-    const membershipPersistence = persistence.membership;
-    void membershipPersistence.enqueue('stuck', async () => gate);
+    void persistence.enqueueMembership('stuck', async () => gate);
     await Promise.resolve();
     const closeStore = vi.fn(async () => {});
     const stopNode = vi.fn(async () => {});
@@ -423,7 +421,7 @@ describe('DKGAgent outbox shutdown lifecycle', () => {
       );
 
       release();
-      await membershipPersistence.closeAndDrain();
+      await persistence.closeMembershipAndDrain();
       await expect(agent.start()).rejects.toBeInstanceOf(
         ContextGraphMembershipPersistShutdownTimeoutError,
       );
