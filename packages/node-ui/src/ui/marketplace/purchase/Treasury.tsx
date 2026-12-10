@@ -108,7 +108,7 @@ function AccountRow({ a, buyerWallet, onChanged, pick }: {
       </div>
       <div className="mkt-muted mkt-xs" data-copy={a.grant ? (a.grant.live ? 'treasury.grant' : 'treasury.grant.dead') : 'treasury.grant.none'}>
         {a.grant ? copy(a.grant.live ? 'treasury.grant' : 'treasury.grant.dead', { limit: fmtTrac(a.grant.maxCostPerEpoch), t: fmtAt(a.grant.expiresAt), rel: relAt(a.grant.expiresAt) }) : copy('treasury.grant.none')}
-        {' · '}<span data-copy={windowKey}>{copy(windowKey, { n: w.index, base: fmtTrac(w.baseRemaining), buffer: fmtTrac(w.topUpBuffer) })}</span>
+        {'. '}<span data-copy={windowKey}>{copy(windowKey, { n: w.index, base: fmtTrac(w.baseRemaining), buffer: fmtTrac(w.topUpBuffer) })}</span>
       </div>
       {!a.serviceCapable && spendingOff && !a.ownedByNode && <div className="mkt-errline mkt-xs" data-copy="treasury.fix.other">{copy('treasury.fix.other')}</div>}
       <div className="mkt-muted mkt-xs" data-copy="treasury.lists">

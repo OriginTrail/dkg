@@ -90,7 +90,7 @@ const Swatch: React.FC<{ token: string; note?: string; on?: string; theme: Theme
       <span className="dsp-chip" style={{ background: `var(${token})` }} />
       <span className="dsp-swatch-text">
         <code>{token}</code>
-        <span className="dsp-muted">{value}{ratio ? ` · ${ratio.toFixed(1)}:1` : ''}</span>
+        <span className="dsp-muted">{value}{ratio ? ` (${ratio.toFixed(1)}:1)` : ''}</span>
         {note ? <span className="dsp-muted">{note}</span> : null}
       </span>
     </div>
@@ -103,9 +103,9 @@ const Spec: React.FC<{ token: string; children: React.ReactNode }> = ({ token, c
 
 // ── Content ──────────────────────────────────────────────────────────
 const LAYERS = [
-  ['working', 'Working Memory · private drafts'],
-  ['shared', 'Shared Working Memory · shared with the graph'],
-  ['verified', 'Verifiable Memory · anchored on-chain'],
+  ['working', 'Working Memory: private drafts'],
+  ['shared', 'Shared Working Memory: shared with the graph'],
+  ['verified', 'Verifiable Memory: anchored on-chain'],
 ] as const;
 
 const BADGE_TONES: Array<[BadgeTone, string]> = [
@@ -136,7 +136,7 @@ const App: React.FC = () => {
       <style>{PAGE_CSS}</style>
       <header className="dsp-header">
         <div>
-          <div className="dsp-kicker">Node UI · development reference</div>
+          <div className="dsp-kicker">Node UI: development reference</div>
           <h1>Design system</h1>
           <p className="dsp-lead">Rendered from the live tokens and components. Rules and reasoning are in <code>packages/node-ui/DESIGN.md</code>. Dark is the primary theme; check everything in both.</p>
         </div>
@@ -164,7 +164,7 @@ const App: React.FC = () => {
           {['--text-primary', '--text-secondary', '--text-tertiary', '--text-ghost'].map((t) => <Swatch key={t} token={t} on="--bg-panel" theme={theme} />)}
         </Row>
         {LAYERS.map(([key, label]) => (
-          <Row key={key} label={label.split(' · ')[0]} note={label.split(' · ')[1]}>
+          <Row key={key} label={label.split(': ')[0]} note={label.split(': ')[1]}>
             <Swatch token={`--layer-${key}`} note="icon, dot, bar, underline" theme={theme} />
             <Swatch token={`--layer-${key}-text`} on={`--layer-${key}-bg`} note="text" theme={theme} />
             <Swatch token={`--layer-${key}-bg`} note="tint" theme={theme} />
@@ -195,16 +195,16 @@ const App: React.FC = () => {
 
       <Section id="type" title="Type" lead="Instrument Sans for the interface, JetBrains Mono for identifiers and code. Nothing below 10px.">
         {[
-          ['--fs-display', 24, 600, 'Display · page totals'],
-          ['--fs-heading', 18, 600, 'Heading · view titles'],
-          ['--fs-title', 15, 600, 'Title · card and section titles'],
-          ['--fs-body', 13, 400, 'Body · default reading text'],
-          ['--fs-control', 12, 500, 'Control · buttons, tabs, inputs'],
-          ['--fs-label', 11, 500, 'Label · badges, table headers'],
-          ['--fs-micro', 10, 600, 'Micro · small badges, counts'],
+          ['--fs-display', 24, 600, 'Display: page totals'],
+          ['--fs-heading', 18, 600, 'Heading: view titles'],
+          ['--fs-title', 15, 600, 'Title: card and section titles'],
+          ['--fs-body', 13, 400, 'Body: default reading text'],
+          ['--fs-control', 12, 500, 'Control: buttons, tabs, inputs'],
+          ['--fs-label', 11, 500, 'Label: badges, table headers'],
+          ['--fs-micro', 10, 600, 'Micro: small badges, counts'],
         ].map(([token, px, weight, text]) => (
           <div className="dsp-type" key={token as string}>
-            <code>{token} · {px}px</code>
+            <code>{token}: {px}px</code>
             <span style={{ fontSize: `var(${token})`, fontWeight: weight as number }}>{text}</span>
           </div>
         ))}
@@ -213,12 +213,12 @@ const App: React.FC = () => {
 
       <Section id="shape" title="Shape" lead="The corner says what something is. Read-only facts are pills; things you click are rectangles.">
         <Row label="Corners">
-          <Spec token="--radius-hair · 2"><span className="dsp-box" style={{ borderRadius: 'var(--radius-hair)' }}>Bar, track, swatch</span></Spec>
-          <Spec token="--radius-xs · 4"><span className="dsp-box" style={{ borderRadius: 'var(--radius-xs)' }}>Menu row, segment</span></Spec>
-          <Spec token="--radius-control · 6"><span className="dsp-box" style={{ borderRadius: 'var(--radius-control)' }}>Button, input, filter</span></Spec>
-          <Spec token="--radius-nested · 8"><span className="dsp-box" style={{ borderRadius: 'var(--radius-nested)' }}>Inside a card, menu</span></Spec>
-          <Spec token="--radius-card · 10"><span className="dsp-box" style={{ borderRadius: 'var(--radius-card)' }}>Card, panel</span></Spec>
-          <Spec token="--radius-overlay · 12"><span className="dsp-box" style={{ borderRadius: 'var(--radius-overlay)' }}>Dialog, overlay</span></Spec>
+          <Spec token="--radius-hair: 2"><span className="dsp-box" style={{ borderRadius: 'var(--radius-hair)' }}>Bar, track, swatch</span></Spec>
+          <Spec token="--radius-xs: 4"><span className="dsp-box" style={{ borderRadius: 'var(--radius-xs)' }}>Menu row, segment</span></Spec>
+          <Spec token="--radius-control: 6"><span className="dsp-box" style={{ borderRadius: 'var(--radius-control)' }}>Button, input, filter</span></Spec>
+          <Spec token="--radius-nested: 8"><span className="dsp-box" style={{ borderRadius: 'var(--radius-nested)' }}>Inside a card, menu</span></Spec>
+          <Spec token="--radius-card: 10"><span className="dsp-box" style={{ borderRadius: 'var(--radius-card)' }}>Card, panel</span></Spec>
+          <Spec token="--radius-overlay: 12"><span className="dsp-box" style={{ borderRadius: 'var(--radius-overlay)' }}>Dialog, overlay</span></Spec>
           <Spec token="--radius-pill"><span className="dsp-box" style={{ borderRadius: 'var(--radius-pill)' }}>Badge, count, chip</span></Spec>
         </Row>
         <Row label="Elevation" note="one shadow per kind of surface">
@@ -227,11 +227,11 @@ const App: React.FC = () => {
           ))}
         </Row>
         <Row label="Heights" note="controls side by side share a height">
-          <Spec token="--h-badge-sm · 18"><span className="dsp-bar" style={{ height: 'var(--h-badge-sm)' }} /></Spec>
-          <Spec token="--h-badge-md · 22"><span className="dsp-bar" style={{ height: 'var(--h-badge-md)' }} /></Spec>
-          <Spec token="--h-control-sm · 24"><span className="dsp-bar" style={{ height: 'var(--h-control-sm)' }} /></Spec>
-          <Spec token="--h-control-md · 32"><span className="dsp-bar" style={{ height: 'var(--h-control-md)' }} /></Spec>
-          <Spec token="--h-control-lg · 40"><span className="dsp-bar" style={{ height: 'var(--h-control-lg)' }} /></Spec>
+          <Spec token="--h-badge-sm: 18"><span className="dsp-bar" style={{ height: 'var(--h-badge-sm)' }} /></Spec>
+          <Spec token="--h-badge-md: 22"><span className="dsp-bar" style={{ height: 'var(--h-badge-md)' }} /></Spec>
+          <Spec token="--h-control-sm: 24"><span className="dsp-bar" style={{ height: 'var(--h-control-sm)' }} /></Spec>
+          <Spec token="--h-control-md: 32"><span className="dsp-bar" style={{ height: 'var(--h-control-md)' }} /></Spec>
+          <Spec token="--h-control-lg: 40"><span className="dsp-bar" style={{ height: 'var(--h-control-lg)' }} /></Spec>
         </Row>
       </Section>
 
@@ -319,12 +319,12 @@ const App: React.FC = () => {
 
       <Section id="surfaces" title="Surfaces" lead=".ds-overlay 12 for dialogs, .ds-card 10 for cards and panels, .ds-card-nested 8 for anything inside a card.">
         <div className="ds-overlay dsp-surface dsp-overlay">
-          <b>Overlay · 12</b>
+          <b>Overlay: 12</b>
           <div className="ds-card dsp-surface">
-            <b>Card · 10</b>
+            <b>Card: 10</b>
             <div className="dsp-nested-row">
-              <div className="ds-card-nested dsp-surface dsp-nested"><span className="dsp-muted">Nested · 8</span><b>1,284</b></div>
-              <div className="ds-card-nested dsp-surface dsp-nested"><span className="dsp-muted">Nested · 8</span><b>36</b></div>
+              <div className="ds-card-nested dsp-surface dsp-nested"><span className="dsp-muted">Nested: 8</span><b>1,284</b></div>
+              <div className="ds-card-nested dsp-surface dsp-nested"><span className="dsp-muted">Nested: 8</span><b>36</b></div>
             </div>
           </div>
         </div>
@@ -367,19 +367,19 @@ const App: React.FC = () => {
           <EmptyState compact tone="danger" title="Could not load peers" description="The node didn't respond." actions={[{ label: 'Retry', onClick: () => undefined }]} />
           <div><Button disabled>Disabled</Button></div>
         </div>
-        <Row label="Retry · beside or below its message">
+        <Row label="Retry: beside or below its message">
           <RetryButton onClick={() => undefined} />
           <RetryButton size="md" onClick={() => undefined} />
         </Row>
       </Section>
 
       <Section id="inputs" title="Inputs" lead="Same corners and heights as the buttons beside them; one focus ring.">
-        <Row label="Default · 32">
+        <Row label="Default: 32">
           <input className="ds-input" placeholder="Search entities" aria-label="Search entities" />
           <select className="ds-input" aria-label="Sort"><option>Newest first</option><option>Name</option></select>
           <Button variant="primary">Search</Button>
         </Row>
-        <Row label="Compact · 24">
+        <Row label="Compact: 24">
           <input className="ds-input ds-sm" placeholder="Filter logs" aria-label="Filter logs" />
           <Button size="sm">Apply</Button>
         </Row>

@@ -238,7 +238,7 @@ export function PriceStep({ d, set, others, fx, next }: { d: AddDraft; set: Set;
         <span className="mkt-muted mkt-xs">{priceUnitText(unit)}</span>{usd ? <span className="mkt-muted mkt-xs"> {usd}</span> : null}
       </Field>
       <p className="mkt-muted mkt-xs" data-copy="editor.others">
-        {others.length ? copy('editor.others', { list: others.map((o) => copy('editor.other', { seller: o.seller, price: priceText(o.price, unit) })).join(' · ') }) : copy('editor.others.none')} {copy('editor.route')}
+        {others.length ? copy('editor.others', { list: others.map((o) => copy('editor.other', { seller: o.seller, price: priceText(o.price, unit) })).join(', ') }) : copy('editor.others.none')} {copy('editor.route')}
       </p>
       <div className="mkt-choice on" data-testid="mkt-add-from">
         <span className="mkt-choice-text"><strong data-copy="editor.standing">{copy('editor.standing', { n: next })}</strong><span className="mkt-muted mkt-xs" data-copy="editor.standing.body">{copy('editor.standing.body')}</span></span>

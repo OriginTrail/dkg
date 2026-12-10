@@ -85,7 +85,7 @@ describe('marketplace Treasury', () => {
     const unknown: Account = { ...owned, accountId: '13', serviceCapable: false, capabilityUnknown: true, refusal: undefined };
     const c = await render(React.createElement(Treasury, { funding: fundingWith([capped, unknown]), onChanged: () => undefined }));
     const window = row(c, '12').querySelector('[data-copy="treasury.window.capped"]');
-    expect(window?.textContent).toBe(`Window ${owned.window.index}: 1 TRAC left, capped per window · 2.5 TRAC top-up buffer`);
+    expect(window?.textContent).toBe(`Window ${owned.window.index}: 1 TRAC left, capped per window, 2.5 TRAC top-up buffer`);
     expect(row(c, '12').querySelector('[data-copy="treasury.window"]')).toBeNull();
     expect(row(c, '12').querySelector('[data-copy="treasury.capable"]')).not.toBeNull();
     expect(row(c, '13').querySelector('[data-copy="treasury.unknown"]')?.textContent).toBe("Can't tell right now whether it can pay for services");

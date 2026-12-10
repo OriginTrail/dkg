@@ -90,7 +90,7 @@
 .v10-genui-stat-value { font: 600 var(--fs-title) var(--font-mono); color: var(--text-primary); font-variant-numeric: tabular-nums; }
 .v10-genui-stat-label { font-size: var(--fs-micro); font-weight: 600; text-transform: uppercase; letter-spacing: var(--ls-caps); color: var(--text-tertiary); }
 
-/* Label · value chips (neutral; info is neutral per the A2 decision) */
+/* Label and value chips (neutral; info is neutral per the A2 decision) */
 .v10-genui-chips { display: flex; flex-wrap: wrap; gap: var(--space-6); }
 .v10-genui-chip {
   display: inline-flex; align-items: baseline; gap: var(--space-4);

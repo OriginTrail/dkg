@@ -88,7 +88,7 @@ function NotOnPlan({ catalog, current, onPlan, onAdd }: { catalog: CatalogAnswer
         <div key={s.serviceId} className="mkt-mhead mkt-prow" data-testid={`mkt-addon-row-${s.serviceId}`}>
           <span>
             <strong title={s.label} data-copy="_data">{serviceName(s)}</strong>{' '}
-            <span className="mkt-muted mkt-xs" data-copy="catalog.via">{copy('catalog.via', { sellers: [...new Set(s.offers.map((o) => o.seller))].map(sellerName).join(' · ') })}</span>{' '}
+            <span className="mkt-muted mkt-xs" data-copy="catalog.via">{copy('catalog.via', { sellers: [...new Set(s.offers.map((o) => o.seller))].map(sellerName).join(', ') })}</span>{' '}
             <span className="mkt-mono mkt-sec" data-copy="_data">{priceText(s.priceMin, s.serviceClass === 'query' ? 'call' : 'token')}</span>
           </span>
           <span className="mkt-fork">

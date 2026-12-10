@@ -132,7 +132,6 @@
   gap: var(--space-6);
   margin-right: var(--space-16);
 }
-.v10-header-meta-sep { color: var(--text-ghost); }
 .v10-header-actions { display: flex; align-items: center; gap: var(--space-4); }
 .v10-header-icon-btn { width: 32px; position: relative; }
 .v10-header-notif-wrap { position: relative; }
@@ -261,7 +260,6 @@ button.v10-notif-row:hover { background: var(--bg-hover); }
 }
 .v10-notif-cg-link:hover { color: var(--text-secondary); }
 .v10-notif-addr { font-size: var(--fs-micro); font-family: var(--font-mono); color: var(--text-tertiary); }
-.v10-notif-dot { color: var(--text-tertiary); }
 .v10-notif-time { font-size: var(--fs-micro); font-family: var(--font-mono); color: var(--text-tertiary); white-space: nowrap; flex-shrink: 0; }
 /* Unread accent rail — colour-not-alone is covered by the row's text + glyph;
    this is a supplementary scan cue. */
@@ -336,7 +334,7 @@ button.v10-notif-row:hover { background: var(--bg-hover); }
 .v10-resize-handle-v.active { background: var(--border-prominent); height: 3px; }
 
 /* ── Responsive: narrow / split-screen viewports (F8) ──
-   The shell is a fixed three-column desktop layout (left tree · center ·
+   The shell is a fixed three-column desktop layout (left tree, center,
    right panel) whose side-panel widths are inline-styled from the layout
    store, so at narrow widths the center could be squeezed to nothing and
    the header controls could clip. These rules are purely presentational —
@@ -351,8 +349,8 @@ button.v10-notif-row:hover { background: var(--bg-hover); }
    IS open we lift it out of the flex flow and float it over the center as
    a drawer: the center reclaims the full width, while the panel stays fully
    reachable (and dismissable) via its existing toggle.
-     · ≤ 860px  float the side rails as overlay drawers; center goes full-width
-     · ≤ 600px  let the header scroll horizontally instead of clipping */
+     - ≤ 860px  float the side rails as overlay drawers; center goes full-width
+     - ≤ 600px  let the header scroll horizontally instead of clipping */
 @media (max-width: 860px) {
   .v10-app-body { position: relative; }
   .v10-app-body > .v10-panel-left,
@@ -389,8 +387,7 @@ button.v10-notif-row:hover { background: var(--bg-hover); }
 @media (max-width: 600px) {
   .v10-header { padding: 0 var(--space-8); }
   .v10-header-sep,
-  .v10-header-agent-switcher,
-  .v10-header-meta-sep { display: none; }
+  .v10-header-agent-switcher { display: none; }
   /* Connected shows as its icon and the peer count; screen readers keep the words. */
   .v10-header-compact-text {
     position: absolute;

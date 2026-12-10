@@ -24,7 +24,7 @@ async function openPlayground(): Promise<HTMLElement> {
   const c = await render(React.createElement(MarketplaceView));
   await waitForText(c, 'Playground');
   await click(Array.from(c.querySelectorAll('[role="tab"]')).find((t) => t.textContent === 'Playground'));
-  await waitForText(c, 'qwen2.5-14b-instruct · 72% left');
+  await waitForText(c, 'qwen2.5-14b-instruct: 72% left');
   return c;
 }
 
@@ -275,7 +275,7 @@ describe('marketplace playground key', () => {
     // Opened again, the playground reads the subscription as it is now.
     await click(Array.from(c.querySelectorAll('[role="tab"]')).find((t) => t.textContent === 'Services'));
     await click(Array.from(c.querySelectorAll('[role="tab"]')).find((t) => t.textContent === 'Playground'));
-    await waitForText(c, 'qwen2.5-14b-instruct ·');
+    await waitForText(c, 'qwen2.5-14b-instruct:');
     await type(byTestId(c, 'mkt-play-input'), 'second');
     await click(byTestId(c, 'mkt-play-send'));
     await waitUntilAnswers(c, 1);
@@ -300,7 +300,7 @@ describe('marketplace playground key', () => {
       // The playground goes and comes back, and the new one sends while that key is on its way.
       await click(Array.from(c.querySelectorAll('[role="tab"]')).find((t) => t.textContent === 'Services'));
       await click(Array.from(c.querySelectorAll('[role="tab"]')).find((t) => t.textContent === 'Playground'));
-      await waitForText(c, 'qwen2.5-14b-instruct ·');
+      await waitForText(c, 'qwen2.5-14b-instruct:');
       await type(byTestId(c, 'mkt-play-input'), 'second');
       await click(byTestId(c, 'mkt-play-send'));
       await flush(50);

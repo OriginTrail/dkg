@@ -80,7 +80,7 @@ describe('PrimaryNodePicker', () => {
     expect(picked.container.querySelector('[data-testid="pca-primary-node-selected"]')?.textContent)
       .toContain('Selected primary node');
     expect(picked.container.querySelector('[data-testid="pca-primary-node-selected"]')?.textContent)
-      .toContain('Node #22 · 120,000 TRAC staked');
+      .toContain('Node #22, 120,000 TRAC staked');
     await picked.unmount();
   });
 

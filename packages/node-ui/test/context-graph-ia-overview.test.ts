@@ -249,8 +249,8 @@ describe('Context Graph IA and Overview', () => {
     expect(typeBadge?.getAttribute('data-cg-type')).toBe('curated');
     expect(container.textContent).toContain('Agents with access');
 
-    // At a glance — 4 stats (§4.2.1): Entities · Triples · Subgraphs
-    // · Agents with access. Subgraph count is passed in by ProjectView.
+    // At a glance — 4 stats (§4.2.1): Entities, Triples, Subgraphs
+    // and Agents with access. Subgraph count is passed in by ProjectView.
     // ui-lead item 3 — the section block carries an "At a glance"
     // title so it matches the structure of the other peer sections.
     const atAGlance = container.querySelector('[data-section="at-a-glance"]');
@@ -278,11 +278,11 @@ describe('Context Graph IA and Overview', () => {
     expect(onSwitchLayer.mock.calls.map(call => call[0])).toEqual(['wm', 'swm', 'vm']);
 
     // Participant agents section (§4.2.1) — heading uniform across
-    // access policy. Self row carries ` · you · curator` suffix +
+    // access policy. Self row carries `(you) (curator)` suffix +
     // `.is-self.is-curator` for the CSS-driven ◆ glyph; the other
     // row stays bare with the default ◯ glyph supplied by CSS.
     // ui-lead item 2 — `you` / `curator` render as separate
-    // `.v10-po-participant-tag` spans with a CSS `::before` `·`
+    // `.v10-po-participant-tag` spans with CSS `::before` and `::after` brackets
     // separator; the DOM text reads the tag content only.
     expect(container.textContent).toContain('Participant agents');
     const participantRows = Array.from(container.querySelectorAll('.v10-po-participant'));

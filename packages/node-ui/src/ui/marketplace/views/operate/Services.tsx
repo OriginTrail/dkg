@@ -66,7 +66,7 @@ function priceLine(s: SellerService, next: number): string {
       : copy('services.position.other', { seller: s.others[0]!.seller, price: priceText(s.others[0]!.price, unit) });
   const demand = s.demand.calls === 0 ? copy('services.demand.none')
     : copy(s.demand.buyers === 1 ? 'services.demand.one' : 'services.demand', { calls: s.demand.calls.toLocaleString('en-US'), buyers: s.demand.buyers });
-  return `${head} · ${position} · ${demand}`;
+  return `${head}, ${position}, ${demand}`;
 }
 
 export function ServicesPanel({ status, addOpen, setAddOpen }: { status: MarketplaceStatus | null; addOpen: boolean; setAddOpen: (open: boolean) => void }): React.ReactElement {
@@ -178,7 +178,7 @@ export function ServicesPanel({ status, addOpen, setAddOpen }: { status: Marketp
                 )}
                 reason={reasonOf(s)}
                 actions={actionsOf(s)}>
-                <span className="mkt-muted mkt-xs" data-copy="_data">{describe(s)}{s.backend.state === 'down' && s.backend.lastAnsweredAt ? ` · ${copy('services.lastanswered', { t: fmtTime(s.backend.lastAnsweredAt) })}` : ''}</span>
+                <span className="mkt-muted mkt-xs" data-copy="_data">{describe(s)}{s.backend.state === 'down' && s.backend.lastAnsweredAt ? `, ${copy('services.lastanswered', { t: fmtTime(s.backend.lastAnsweredAt) })}` : ''}</span>
                 <span className="mkt-mono mkt-xs mkt-sec" data-testid={`mkt-svc-price-${s.serviceId}`} data-copy="_data">{priceLine(s, next)}</span>
                 {s.listing?.message && st === 'not-listed' ? <span className="mkt-muted mkt-xs mkt-mono" data-copy="_data">{s.listing.message}</span> : null}
                 {s.pendingSettings ? <span className="mkt-muted mkt-xs" data-testid={`mkt-svc-pending-${s.serviceId}`} data-copy="services.pending.line">{copy('services.pending.line')}</span> : null}

@@ -35,15 +35,15 @@ describe('marketplace Browse: services, sellers, service and seller pages', () =
     expect(cards(c, 'mkt-models')).toHaveLength(4);
     expect(cards(c, 'mkt-knowledge')).toEqual([I.savedQuery, I.program]);
     const qwen = text(c, `mkt-card-${I.qwen14b}`);
-    expect(qwen).toContain('text · tools · 2 sellers');
+    expect(qwen).toContain('text, tools, 2 sellers');
     // Tool support is known from a seller's quote: no seller of this one has been quoted yet.
-    expect(text(c, `mkt-card-${I.llama8b}`)).toContain('text · tools not known yet · 1 seller');
+    expect(text(c, `mkt-card-${I.llama8b}`)).toContain('text, tools not known yet, 1 seller');
     expect(text(c, `mkt-card-${I.mistral24b}`)).not.toContain('tools');
     expect(qwen).toContain('from 0.6 µTRAC/tok');
     expect(qwen).toContain('~$0.17/1M');
     expect(qwen).toContain('2.16 TRAC left this epoch');
     expect(byTestId(c, `mkt-add-${I.mistral24b}`)?.textContent).toBe('Add to plan');
-    expect(text(c, `mkt-card-${I.savedQuery}`)).toContain('saved query · pharma-drug-interactions · 1 seller');
+    expect(text(c, `mkt-card-${I.savedQuery}`)).toContain('saved query, pharma-drug-interactions, 1 seller');
     expect(text(c, `mkt-card-${I.savedQuery}`)).toContain('0.02 TRAC/call');
     expect(text(c, `mkt-card-${I.program}`)).toContain('from 0.05 TRAC/call');
     expect(text(c, 'mkt-epoch-clock')).toContain('Prices are fixed for the epoch');
@@ -203,13 +203,13 @@ describe('marketplace Playground', () => {
     const c = await render(browse());
     await waitForText(c, 'Playground');
     await click(playgroundTab(c));
-    await waitForText(c, 'qwen2.5-14b-instruct · 72% left');
+    await waitForText(c, 'qwen2.5-14b-instruct: 72% left');
     await type(byTestId(c, 'mkt-play-input') as HTMLInputElement, 'What is a knowledge graph?');
     await click(byTestId(c, 'mkt-play-send'));
     await waitForText(c, 'A knowledge graph links facts');
-    expect(byTestId(c, 'mkt-served')?.textContent).toBe('via seller 12 · 412 tokens · 0.0002 TRAC · 2.1597 TRAC left in this budget');
+    expect(byTestId(c, 'mkt-served')?.textContent).toBe('via seller 12: 412 tokens for 0.0002 TRAC. 2.1597 TRAC left in this budget.');
     expect(text(c, 'mkt-route')).toContain('Picked fixture-core-1 #12: the cheapest answering under your cap, at 0.6 µTRAC/tok');
-    expect(text(c, 'mkt-route')).toContain('skipped hermes-core #31: ranked after the seller picked, at 0.7 µTRAC/tok');
+    expect(text(c, 'mkt-route')).toContain('Skipped hermes-core #31: ranked after the seller picked, at 0.7 µTRAC/tok');
     expect(byTestId(c, 'mkt-play-key')?.textContent).toContain('dkgmk_01234567');
     expect(c.textContent).not.toContain(MISSING_COPY);
   });
@@ -221,13 +221,13 @@ describe('marketplace Playground', () => {
     await click(byTestId(c, `mkt-card-${I.qwen7b}`));
     await waitForText(c, 'Call this seller');
     await click(byTestId(c, 'mkt-try-31'));
-    await waitForText(c, 'qwen2.5-7b-instruct ·');
+    await waitForText(c, 'qwen2.5-7b-instruct:');
     expect(byTestId(c, `mkt-chip-${I.qwen7b}`)?.getAttribute('aria-checked')).toBe('true');
     expect((byTestId(c, 'mkt-play-seller') as HTMLSelectElement).value).toBe('31');
     await type(byTestId(c, 'mkt-play-input') as HTMLInputElement, 'hello');
     await click(byTestId(c, 'mkt-play-send'));
     await waitForText(c, 'Picked hermes-core #31: the seller this call named');
-    expect(text(c, 'mkt-route')).toContain('skipped fixture-core-1 #12: not the seller this call named');
+    expect(text(c, 'mkt-route')).toContain('Skipped fixture-core-1 #12: not the seller this call named');
     expect(byTestId(c, 'mkt-served')?.textContent).toContain('via seller 31');
     const chat = node.writes.find((w) => w.path === '/api/marketplace/v1/chat/completions');
     expect(chat?.body).toMatchObject({ model: I.qwen7b, marketplace: { seller: 31 } });
@@ -250,7 +250,7 @@ describe('marketplace Playground', () => {
       // No seller of its own to call: the node would send the call to the seller its router picks.
       expect(byTestId(c, 'mkt-try-31')).toBeNull();
       await click(byTestId(c, 'mkt-try'));
-      await waitForText(c, 'qwen2.5-7b-instruct ·');
+      await waitForText(c, 'qwen2.5-7b-instruct:');
       const seller = byTestId(c, 'mkt-play-seller') as HTMLSelectElement;
       expect(seller.disabled).toBe(true);
       expect(seller.value).toBe('');
@@ -270,7 +270,7 @@ describe('marketplace Playground', () => {
     const node = useNode('active');
     const c = await render(browse());
     await click(playgroundTab(c));
-    await waitForText(c, 'qwen2.5-14b-instruct ·');
+    await waitForText(c, 'qwen2.5-14b-instruct:');
     await click(byTestId(c, 'mkt-play-system-open'));
     await type(byTestId(c, 'mkt-play-system'), 'Answer in one line.');
     await type(byTestId(c, 'mkt-play-input') as HTMLInputElement, 'hello');
@@ -291,7 +291,7 @@ describe('marketplace Playground', () => {
     });
     const c = await render(browse());
     await click(playgroundTab(c));
-    await waitForText(c, 'qwen2.5-14b-instruct ·');
+    await waitForText(c, 'qwen2.5-14b-instruct:');
     await type(byTestId(c, 'mkt-play-input') as HTMLInputElement, 'a long answer, please');
     await click(byTestId(c, 'mkt-play-send'));
     await waitUntil(() => byTestId(c, 'mkt-play-stop') !== null, 'the Stop button');
@@ -306,7 +306,7 @@ describe('marketplace Playground', () => {
     const node = useNode('active', { extras: true });
     const c = await render(browse());
     await click(playgroundTab(c));
-    await waitForText(c, 'Interactions by compound ·');
+    await waitForText(c, 'Interactions by compound:');
     await click(byTestId(c, `mkt-chip-${I.savedQuery}`));
     expect(byTestId(c, 'mkt-playground')?.getAttribute('data-mode')).toBe('call');
     expect((byTestId(c, 'mkt-call-run') as HTMLButtonElement).disabled).toBe(true);
@@ -314,7 +314,7 @@ describe('marketplace Playground', () => {
     await click(byTestId(c, 'mkt-call-run'));
     await waitForText(c, 'warfarin');
     expect(byTestId(c, 'mkt-call-rows')?.querySelectorAll('tbody tr')).toHaveLength(3);
-    expect(text(c, 'mkt-call-served')).toBe('via seller 12 · 1 call · 0.02 TRAC · 0.4 TRAC left in this budget');
+    expect(text(c, 'mkt-call-served')).toBe('via seller 12: 1 call for 0.02 TRAC. 0.4 TRAC left in this budget.');
     // The saved query has one seller: nothing else ranked it first.
     expect(text(c, 'mkt-route')).toContain('Picked fixture-core-1 #12: the only seller left to call, at 0.02 TRAC/call');
     const run = node.writes.find((w) => w.path === '/api/marketplace/v1/calls/run');

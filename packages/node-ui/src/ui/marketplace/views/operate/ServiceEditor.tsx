@@ -59,7 +59,7 @@ export function ServiceEditor({ service: s, status, onClose, onSaved }: {
   };
   const others = s.others === null ? copy('services.position.unknown')
     : s.others.length
-      ? copy('editor.others', { list: s.others.map((o) => copy('editor.other', { seller: o.seller, price: priceText(o.price, s.unit) })).join(' · ') })
+      ? copy('editor.others', { list: s.others.map((o) => copy('editor.other', { seller: o.seller, price: priceText(o.price, s.unit) })).join(', ') })
       : copy('editor.others.none');
   return (
     <div className="ds-card-nested mkt-form mkt-editor" data-testid={`mkt-svc-editor-${s.serviceId}`}>

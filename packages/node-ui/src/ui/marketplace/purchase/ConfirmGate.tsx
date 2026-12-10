@@ -101,7 +101,7 @@ export function ConfirmGate({ catalog, funding, confirming, busy, err, onConfirm
         <>
           <div className="mkt-sec" data-testid="mkt-gate-total" data-copy="gate.total">
             {copy('gate.total', { value: fmtTrac(preview.value), cost: fmtTrac(preview.cost), usd: usdOf(preview.cost, catalog.fx.tracUsd) ?? '' })}
-            {preview.discountBps > 0 && <span className="mkt-muted mkt-xs" data-copy="gate.discount"> · {copy('gate.discount', { pct: preview.discountBps / 100 })}</span>}
+            {preview.discountBps > 0 && <span className="mkt-muted mkt-xs" data-copy="gate.discount"> {copy('gate.discount', { pct: preview.discountBps / 100 })}</span>}
           </div>
           <div className="mkt-sm" data-testid="mkt-gate-pool" data-copy="gate.pool">{copy('gate.pool', { cost: fmtTrac(preview.cost), n: preview.epoch, source })}</div>
         </>

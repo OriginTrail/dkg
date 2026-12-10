@@ -437,8 +437,8 @@ export function ProjectOverviewCard({
       </div>
       {/* Participant agents (§4.2.1) — uniform "Participant agents"
           heading regardless of access policy. The current user's
-          row carries the `· you` suffix; the curator (whether the
-          current user or someone else) gets `· curator`. Glyphs are
+          row carries the `(you)` suffix; the curator (whether the
+          current user or someone else) gets `(curator)`. Glyphs are
           applied in CSS via `.is-self` / `.is-curator` — never in the
           data string. */}
       <div className="v10-po-people" data-section="participants">
@@ -447,7 +447,7 @@ export function ProjectOverviewCard({
           // Codex review bug A — `/participants` returns `allowedAgents`
           // and does NOT include the curator on a private CG. Render
           // the de-duplicated UNION so the curator's own row is always
-          // present (and so the ` · curator` / ` · you · curator`
+          // present (and so the `(curator)` / `(you) (curator)`
           // markers actually have a row to attach to). On a public CG
           // where the curator may already be in `allowedAgents`, the
           // dedup makes this a no-op.
@@ -512,8 +512,8 @@ export function ProjectOverviewCard({
                 const isSelf = selfIds.has(canonical);
                 const isCurator = !!curatorCanonical && canonical === curatorCanonical;
                 // ui-lead item 2 — suffixes render as separate
-                // `.v10-po-participant-tag` spans so the spacing
-                // (the `·` separator) lives in CSS `::before`
+                // `.v10-po-participant-tag` spans so the
+                // brackets live in CSS `::before` and `::after`
                 // pseudo-content instead of the data string.
                 // `aria-label` preserves a screen-reader-friendly
                 // form, since the visible separators aren't in the

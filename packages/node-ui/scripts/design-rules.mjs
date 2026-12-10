@@ -39,7 +39,7 @@ import { attrText, attrsOf, classNames, opening, parseTsx, styleDeclarations, ta
  * @typedef {Hit['kind']} Kind
  */
 
-/** Font weights the type scale uses (DESIGN.md · Type). */
+/** Font weights the type scale uses (DESIGN.md, Type). */
 export const WEIGHTS = ['400', '500', '600', '700'];
 /** Layers up to this sit in a component's own stacking; above it, use a --z-* token. */
 export const LAYER_FREE_MAX = 10;
@@ -265,7 +265,7 @@ export function classify(prop, value) {
     if (px().some((n) => n >= 100)) out.push({ kind: 'corner', value: v, pill: true });
     for (const w of others()) out.push({ kind: 'corner', value: w, unit: true });
   } else if (/^(padding|margin|gap|row-gap|column-gap)(-[a-z]+)*$/.test(p)) {
-    // A negative margin is a space too, written calc(-1 * var(--space-*)) (DESIGN.md · Spacing),
+    // A negative margin is a space too, written calc(-1 * var(--space-*)) (DESIGN.md, Spacing),
     // so a negative literal fails in any unit. -1px stays: a hairline over a border.
     for (const n of px()) if (Math.abs(n) > 1) out.push({ kind: 'spacing', value: `${n}px`, n, up: p.startsWith('padding') });
     for (const w of others()) out.push({ kind: 'spacing', value: w, unit: true });

@@ -11,7 +11,7 @@ import { fmtMicro, fmtPrice, usdOf, usdPerMillion, type PriceUnit } from '../../
 import { sellerName, useMarketplaceNav } from '../../shared.js';
 import { useMarketplaceDraftStore } from '../../draftStore.js';
 
-/** `0.6 µTRAC/tok` and, with a reference rate, `~$0.17/1M · reference rate`. */
+/** `0.6 µTRAC/tok` and, with a reference rate, `~$0.17/1M at the reference rate`. */
 export function PriceLine({ min, max, fx }: { min: string; max?: string; fx: Fx }): React.ReactElement {
   const lo = fmtMicro(min);
   const hi = max !== undefined ? fmtMicro(max) : lo;
@@ -79,8 +79,8 @@ export function Standing({ offer, offers }: { offer: Offer; offers: Offer[] }): 
 export function NextPrice({ offer }: { offer: Offer }): React.ReactElement | null {
   const next = offer.nextPricePerUnit;
   if (!next || next === offer.pricePerUnit) return null;
-  if (offer.unit === 'call') return <span className="mkt-muted mkt-xs" data-copy="browse.next.call"> · {copy('browse.next.call', { price: fmtPrice(next, 'call') })}</span>;
-  return <span className="mkt-muted mkt-xs" data-copy="model.next.epoch"> · {copy('model.next.epoch', { price: fmtMicro(next) })}</span>;
+  if (offer.unit === 'call') return <span className="mkt-muted mkt-xs" data-copy="browse.next.call"> {copy('browse.next.call', { price: fmtPrice(next, 'call') })}</span>;
+  return <span className="mkt-muted mkt-xs" data-copy="model.next.epoch"> {copy('model.next.epoch', { price: fmtMicro(next) })}</span>;
 }
 
 /** Back up the page: Browse › Services (or Sellers) › this one. */

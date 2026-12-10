@@ -73,7 +73,6 @@
   text-overflow: ellipsis;
 }
 .v10-agent-chip-fw { font-weight: 700; color: var(--agent-color, var(--identity-fallback)); }
-.v10-agent-chip-sep { opacity: 0.5; }
 .v10-agent-chip-op { opacity: 0.85; }
 
 /* Size variants */
@@ -219,7 +218,7 @@
    * "pharmaceutical-derived-product-metadata"). Was `600` to
    * compensate for the `.v10-activity-feed-row-static` opacity dim;
    * with the dim gone (prior commit), `600` over-emphasised the row
-   * body relative to the surrounding chrome (`RECENT ACTIVITY · 7`
+   * body relative to the surrounding chrome (`RECENT ACTIVITY (7)`
    * title, `TODAY` bucket label, agent chips). Dropped one notch
    * to `500` to bring it inline with the chrome's body weight. */
   font-size: var(--fs-control); font-weight: 500;

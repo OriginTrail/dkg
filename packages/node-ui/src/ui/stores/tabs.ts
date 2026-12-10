@@ -2,7 +2,7 @@ import { create } from 'zustand';
 import { MARKETPLACE_TAB, marketplacePageOfLegacyTabId, saveMarketplacePage, type MarketplacePage } from '../marketplace/tabs.js';
 
 /**
- * Centre tabs — the things you're working on (DESIGN.md · Navigation).
+ * Centre tabs — the things you're working on (DESIGN.md, Navigation).
  *
  * Behaves like browser tabs:
  *  - persisted in this browser (open tabs, order, active, recently closed),

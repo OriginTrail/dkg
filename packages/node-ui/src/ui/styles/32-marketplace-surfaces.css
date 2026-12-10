@@ -49,7 +49,7 @@
 .mkt-snippet { background: var(--bg-panel); border: 1px solid var(--border-strong); border-radius: var(--radius-control); padding: var(--space-12); font-family: var(--font-mono); font-size: var(--fs-label); overflow-wrap: anywhere; }
 .mkt-warnonce { color: var(--text-warning); font-size: var(--fs-control); }
 .mkt-wallet { border: 1px solid var(--border-strong); border-radius: var(--radius-nested); padding: var(--space-12) var(--space-16); }
-/* ── purchase flow · degraded catalog · access form · operate ── */
+/* ── purchase flow, degraded catalog, access form, operate ── */
 .mkt-card h2, .mkt-card h3 { margin: 0; }
 .mkt-card h2 { font-size: var(--fs-title); }
 .mkt-card h3 { font-size: var(--fs-body); }

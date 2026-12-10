@@ -1,6 +1,6 @@
 /**
  * Web address ⇄ centre tab id. Every tab has an address, so refresh, back,
- * forward and bookmarks all land on the same tab (DESIGN.md · Navigation).
+ * forward and bookmarks all land on the same tab (DESIGN.md, Navigation).
  *
  * Places get short paths; things you open get readable paths with their id.
  * Anything else round-trips through `/open/<encoded tab id>`.

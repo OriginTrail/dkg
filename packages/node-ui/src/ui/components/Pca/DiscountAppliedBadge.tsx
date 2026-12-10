@@ -9,7 +9,7 @@ export type { ConvictionCostCovered };
 
 /**
  * The CONFIRMED discount in basis points, derived from the event (the bps
- * isn't in the event itself): `10000 · (baseCost − discountedCost) / baseCost`.
+ * isn't in the event itself): `10000 × (baseCost − discountedCost) / baseCost`.
  * BigInt math (uint96 wei can exceed `Number.MAX_SAFE_INTEGER`). Returns `null`
  * when the costs are missing/zero/un-parseable OR when there is NO actual discount
  * (`discounted >= base`) — a genuine 0% draw is reachable on-chain (the contract

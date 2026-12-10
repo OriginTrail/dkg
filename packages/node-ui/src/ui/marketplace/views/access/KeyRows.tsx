@@ -33,14 +33,14 @@ function KeyLines({ k, mix }: Pick<KeyRowProps, 'k' | 'mix'>): React.ReactElemen
   const scopes = [
     k.services ? copy('access.scope.models', { n: k.services.length }) : copy('access.models.all'),
     copy('access.scope.rps', { n: k.rps }),
-    k.expiresAt ? copy('access.expires', { t: relAt(k.expiresAt) }) : copy('access.expiry.never'),
+    k.expiresAt ? copy('access.expires', { t: relAt(k.expiresAt) }) : copy('access.expires.never'),
     k.lastUsedAt ? copy('access.used', { t: relAt(k.lastUsedAt) }) : copy('access.used.never'),
-  ].join(' · ');
+  ].join(', ');
   return (
     <>
       <div className="mkt-muted mkt-xs" data-copy={spentKey}>
         {copy(spentKey, { spent: fmtTrac(k.spent), reserved: fmtTrac(reserved), budget: fmtTrac(k.budget), left: fmtTrac(left > 0n ? left : 0n) })}
-        {mix ? ` · ${copy('access.mix.mostly', { top: mix.top })}${mix.other > 0 ? ` · ${copy('access.mix.other', { pct: mix.other })}` : ''}` : ''}
+        {mix ? `, ${copy('access.mix.mostly', { top: mix.top })}${mix.other > 0 ? `, ${copy('access.mix.other', { pct: mix.other })}` : ''}` : ''}
       </div>
       <div className="mkt-muted mkt-xs" data-copy="access.scopes">{scopes}</div>
     </>

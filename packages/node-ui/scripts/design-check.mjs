@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Checks a design against the node UI design system and says, for every value
 // that isn't on it, which token or component to use instead, or that the
-// system needs a new one (DESIGN.md · Adding to the system).
+// system needs a new one (DESIGN.md, Adding to the system).
 //
 // Works on node UI code (CSS, TSX) and on mock-ups (HTML with <style> blocks or
 // style attributes), so a new design can be checked before anyone builds it.

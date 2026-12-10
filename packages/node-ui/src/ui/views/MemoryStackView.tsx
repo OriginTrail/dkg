@@ -64,7 +64,7 @@ export function MemoryStackView() {
     <div className="ds-page v10-memstack">
       <PageHeader title="Memory stack" description={<>
           Every layer across every context graph, at a glance.
-          {(!inventoryLoading && !inventoryError || contextGraphs.length > 0) && <> {visible.length} visible context graph{visible.length === 1 ? '' : 's'} · hidden context graphs are skipped.</>}
+          {(!inventoryLoading && !inventoryError || contextGraphs.length > 0) && <> {visible.length} visible context graph{visible.length === 1 ? '' : 's'}. Hidden context graphs are skipped.</>}
       </>} />
 
       {inventoryError && <div className="v10-modal-warning ds-card-nested ds-retry-row v10-page-note" role="alert">
@@ -179,7 +179,7 @@ function MemoryStackRow({ cg }: { cg: ContextGraph }) {
             onOpenLayer={() =>
               openTab({
                 id: `${L.tabPrefix}:${cg.id}`,
-                label: `${L.short} · ${cg.name || cg.id.slice(0, 12)}`,
+                label: `${L.short}: ${cg.name || cg.id.slice(0, 12)}`,
                 closable: true,
               })
             }
@@ -217,9 +217,8 @@ function LayerCell({
       <div className="v10-memstack-cell-stats">
         <span className="v10-memstack-cell-n">{entityCount}</span>
         <span className="v10-memstack-cell-n-lbl">
-          {partial ? 'loaded ' : ''}entit{entityCount === 1 ? 'y' : 'ies'}
+          {partial ? 'loaded ' : ''}entit{entityCount === 1 ? 'y' : 'ies'},
         </span>
-        <span className="v10-memstack-cell-sep">·</span>
         <span className="v10-memstack-cell-t">{formatNumber(tripleCount)}</span>
         <span className="v10-memstack-cell-t-lbl">{partial ? 'loaded triples' : 'triples'}</span>
       </div>

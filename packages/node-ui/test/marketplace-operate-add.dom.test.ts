@@ -89,7 +89,7 @@ describe('marketplace Operate › Add a service', () => {
     await next(c);
     await type(byTestId(c, 'mkt-add-price-input'), '0.015');
     await next(c);
-    expect(text(c, 'mkt-add-preview')).toContain('Saved query · pharma-drug-interactions · 1 seller');
+    expect(text(c, 'mkt-add-preview')).toContain('Saved query on pharma-drug-interactions, 1 seller');
     await next(c);
     await click(byTestId(c, 'mkt-add-list-cta'));
     await waitForText(c, 'Saved to the node config. Compounds by class is served, and listed from epoch 665, once the node restarts.');

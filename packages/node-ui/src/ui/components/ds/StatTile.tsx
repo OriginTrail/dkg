@@ -11,7 +11,7 @@ export function StatTile({ label, value, sub, about, icon, children, className }
   value?: React.ReactNode;
   sub?: React.ReactNode;
   /** A longer explanation, shown under the card when the info button is pressed. Never a
-   *  tooltip: touch and keyboard users reach it the same way (DESIGN.md · Tooltips). */
+   *  tooltip: touch and keyboard users reach it the same way (DESIGN.md, Tooltips). */
   about?: React.ReactNode;
   icon?: React.ReactNode;
   /** Richer content under the value, such as the Dashboard's size breakdown. */

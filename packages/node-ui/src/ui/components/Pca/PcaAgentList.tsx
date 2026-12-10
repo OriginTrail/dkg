@@ -52,7 +52,7 @@ export function PcaAgentList({
           <div className="v10-pca-agent-row" data-testid="pca-agent-row" key={addr}>
             <WalletRow
               address={addr}
-              status={isNode ? 'approved · this node' : 'approved'}
+              status={isNode ? 'approved, this node' : 'approved'}
               statusTone="success"
               trailing={
                 confirming ? (

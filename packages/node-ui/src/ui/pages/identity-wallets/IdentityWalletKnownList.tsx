@@ -28,7 +28,7 @@ export function IdentityWalletKnownList({
             roles?.operational === true || wallet.registered === true ? 'operational' : null,
             roles?.admin === true ? 'admin' : null,
             wallet.registered === null ? 'chain status unknown' : null,
-          ].filter(Boolean).join(' · ') || 'not registered';
+          ].filter(Boolean).join(', ') || 'not registered';
           return (
             <WalletRow
               key={wallet.address}

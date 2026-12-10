@@ -18,7 +18,7 @@ describe('operation status badges', () => {
       React.createElement(StatusBadge, { status: 'cancelled' }),
     );
     expect(html).toContain('ds-tone-muted');
-    expect(html).toContain('Cancelled'); // sentence case (DESIGN.md · Type)
+    expect(html).toContain('Cancelled'); // sentence case (DESIGN.md, Type)
   });
 
   it('uses the nOS words Done and Failed', () => {

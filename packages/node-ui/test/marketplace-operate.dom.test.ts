@@ -84,7 +84,7 @@ describe('marketplace Operate › Services', () => {
     const row = (id: string) => byTestId(c, `mkt-svc-${id}`);
     expect(row(FIXTURE_IDS.qwen14b)?.getAttribute('data-state')).toBe('listed');
     expect(row(FIXTURE_IDS.qwen14b)?.textContent).toContain('Listed until epoch 666');
-    expect(text(c, `mkt-svc-price-${FIXTURE_IDS.qwen14b}`)).toBe('0.6 µTRAC/tok · cheapest of 2 sellers · 268 calls from 3 buyers this epoch');
+    expect(text(c, `mkt-svc-price-${FIXTURE_IDS.qwen14b}`)).toBe('0.6 µTRAC/tok, cheapest of 2 sellers, 268 calls from 3 buyers this epoch');
     expect(row(FIXTURE_IDS.qwen7b)?.getAttribute('data-state')).toBe('not-listed');
     expect(row(FIXTURE_IDS.qwen7b)?.textContent).toContain('No operational wallet holds the TRAC to publish this offer. The node tries again at');
     expect(text(c, `mkt-svc-price-${FIXTURE_IDS.qwen7b}`)).toContain('0.3 µTRAC/tok → 0.32 µTRAC/tok from epoch 665');
@@ -93,9 +93,9 @@ describe('marketplace Operate › Services', () => {
     expect(row(FIXTURE_IDS.mistral24b)?.textContent).toContain('Backend down');
     // Knowledge: a saved query and a program, priced per call.
     expect(row(FIXTURE_IDS.savedQuery)?.textContent).toContain('Saved query');
-    expect(text(c, `mkt-svc-price-${FIXTURE_IDS.savedQuery}`)).toBe('0.02 TRAC/call · the only seller · 41 calls from 2 buyers this epoch');
+    expect(text(c, `mkt-svc-price-${FIXTURE_IDS.savedQuery}`)).toBe('0.02 TRAC/call, the only seller, 41 calls from 2 buyers this epoch');
     expect(row(FIXTURE_IDS.program)?.textContent).toContain('Program');
-    expect(text(c, `mkt-svc-price-${FIXTURE_IDS.program}`)).toBe('0.05 TRAC/call · cheapest of 2 sellers · 12 calls from 1 buyer this epoch');
+    expect(text(c, `mkt-svc-price-${FIXTURE_IDS.program}`)).toBe('0.05 TRAC/call, cheapest of 2 sellers, 12 calls from 1 buyer this epoch');
     expect(c.textContent).not.toContain(MISSING_COPY);
   });
 

@@ -320,7 +320,7 @@ export const SubGraphBar: React.FC<SubGraphBarProps> = ({ contextGraphId, profil
   // disagrees with the Subgraph Explorer panel. Only matters in layer-
   // agnostic mode — that's the only branch that prints a triple count.
   const allChipTriples = allTriplesTotal ?? totalTriples;
-  const allTooltipCopy = `Total distinct entities — includes those in named subgraphs (some may belong to more than one), plus Root entities not in any subgraph · ${totalEntities} entities${scopeSuffix}${layerLabel ? '' : ` · ${allChipTriples} triples`}`;
+  const allTooltipCopy = `Total distinct entities — includes those in named subgraphs (some may belong to more than one), plus Root entities not in any subgraph. ${totalEntities} entities${scopeSuffix}${layerLabel ? '' : `, ${allChipTriples} triples`}`;
   const allAriaCopy = `All — total distinct entities. Includes those in named subgraphs (some may belong to more than one), plus Root entities not in any subgraph. ${totalEntities} entities${scopeSuffix}.`;
 
   return (
@@ -353,7 +353,7 @@ export const SubGraphBar: React.FC<SubGraphBarProps> = ({ contextGraphId, profil
                the Subgraphs page leaves `layer` undefined → no
                narrowing, default to all three. */
             onClick={() => onSelect(sg.slug, layer)}
-            title={`${sg.displayName}${sg.description ? ' · ' + sg.description : ''} · ${sg.entityCount} entities${scopeSuffix}${layerLabel ? '' : ` · ${sg.tripleCount} triples`}${badge ? ' · ' + badge.label : ''}`}
+            title={`${sg.displayName}${sg.description ? ': ' + sg.description : ''}. ${sg.entityCount} entities${scopeSuffix}${layerLabel ? '' : `, ${sg.tripleCount} triples`}${badge ? ` (${badge.label})` : ''}`}
             style={{
               '--sg-color': sg.color,
             } as React.CSSProperties}
@@ -387,7 +387,7 @@ export const SubGraphBar: React.FC<SubGraphBarProps> = ({ contextGraphId, profil
                just like the named chips so a click from a layer
                page keeps the layer scope when entering Root. */
             onClick={() => onSelect(ROOT_SLUG_SENTINEL, layer)}
-            title={`Entities not in any subgraph (context graph root) · ${displayCount} entities${scopeSuffix}`}
+            title={`Entities not in any subgraph (context graph root): ${displayCount} entities${scopeSuffix}`}
             aria-label="Entities not in any subgraph (context graph root)"
           >
             <span className="v10-subgraph-chip-icon">⊘</span>

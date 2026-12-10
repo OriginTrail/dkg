@@ -1,4 +1,4 @@
-// The design check (DESIGN.md · Checking a new design: scripts/design-core.mjs, with its
+// The design check (DESIGN.md, Checking a new design: scripts/design-core.mjs, with its
 // command line in scripts/design-check.mjs) reads the scale from 00-theme.css and says,
 // for each value that isn't on it, which token to use or that the system needs a new
 // one. These tests keep its suggestions right, and run it over the UI so a value off the

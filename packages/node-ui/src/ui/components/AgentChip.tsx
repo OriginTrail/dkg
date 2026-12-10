@@ -78,13 +78,8 @@ const AgentSubline: React.FC<{ agent: AgentSummary | null | undefined; identity:
   if (!agent?.operatorName && !framework) return null;
   return (
     <span className="v10-agent-chip-sub">
-      {framework && kind === 'ai' && <span className="v10-agent-chip-fw">{framework}</span>}
-      {agent?.operatorName && kind === 'ai' && (
-        <>
-          {framework && <span className="v10-agent-chip-sep">·</span>}
-          <span className="v10-agent-chip-op">driven by {agent.operatorName}</span>
-        </>
-      )}
+      {framework && kind === 'ai' && <span className="v10-agent-chip-fw">{framework}{agent?.operatorName ? ',' : ''}</span>}
+      {agent?.operatorName && kind === 'ai' && <span className="v10-agent-chip-op">driven by {agent.operatorName}</span>}
       {kind === 'human' && <span className="v10-agent-chip-fw">human</span>}
     </span>
   );
@@ -146,7 +141,7 @@ export const AgentChip: React.FC<AgentChipProps> = ({
         {size === 'lg' && <AgentSubline agent={agent} identity={identity} />}
         {size === 'md' && showOperator && agent?.operatorName && identity.kind === 'ai' && (
           <span className="v10-agent-chip-sub">
-            <span className="v10-agent-chip-op">· {agent.operatorName}</span>
+            <span className="v10-agent-chip-op">driven by {agent.operatorName}</span>
           </span>
         )}
       </span>

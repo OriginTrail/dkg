@@ -278,7 +278,7 @@ function checkColour(system, prop, text) {
     use = base && base.d < 2
       ? `a ${pct}% wash of var(${base.t.name}): use a tint token (--tint-*, --*-bg) if one fits, or color-mix(in srgb, var(${base.t.name}) ${pct}%, transparent)`
       : `no token is close. For a wash, use a tint token (--tint-*, --*-bg) or color-mix() on a token, ${ADD}`;
-  } else use = 'no token is close. If the colour has a job of its own, add a token with a value for both themes; if it only needs to stand out, use contrast and weight (DESIGN.md · Principles 2)';
+  } else use = 'no token is close. If the colour has a job of its own, add a token with a value for both themes; if it only needs to stand out, use contrast and weight (DESIGN.md, Principles 2)';
   // A colour written as a literal fails even when it is a token's value: the token is what to write.
   return { kind: 'colour', value: text, use, offScale: true };
 }
@@ -316,7 +316,7 @@ export function checkDeclaration(system, prop, value, { known, mockup = false } 
     }
   }
   // Tokens that don't exist (a mock-up's own variables, or a typo).
-  // A var() in a string or url() is text, so it reads nothing (css-value.mjs · varRefs).
+  // A var() in a string or url() is text, so it reads nothing (css-value.mjs, varRefs).
   for (const { name } of varRefs(nodes)) {
     if (!system.tokens.has(name) && !known?.has(name)) {
       out.push({ kind: 'token', value: name, use: 'not a node UI token: use one from 00-theme.css (see the reference page), or add it there and to DESIGN.md', offScale: true });
@@ -337,14 +337,14 @@ export function checkDeclaration(system, prop, value, { known, mockup = false } 
 // Components a mock-up rebuilds that the system already has. Each rule reads the whole
 // opening tag, so a tag that already has the shared class passes.
 
-/** An element as the component rules see it (design-rules.mjs · readSource). @typedef {import('./design-rules.mjs').Tag} Tag */
+/** An element as the component rules see it (design-rules.mjs, readSource). @typedef {import('./design-rules.mjs').Tag} Tag */
 
 /** A class named for the thing (card, stat-card), not one that only starts with it (card-body). @param {string[]} classes @param {string} words */
 const endsWith = (classes, words) => classes.some((c) => new RegExp(`(${words})$`).test(c));
 
 // The base class each shared component renders. Only that class makes an element the
 // component: another ds-* class (ds-btn on a tag) or a part of one (ds-card-header) doesn't.
-/** The card classes (DESIGN.md · Card padding). */
+/** The card classes (DESIGN.md, Card padding). */
 const CARD_BASES = new Set(['ds-card', 'ds-card-nested']);
 /** <Badge> and <LayerBadge>, <Count> and <ContextGraphChip> (components/ds/Badge.tsx, ContextGraphChip.tsx). */
 const LABEL_BASES = new Set(['ds-badge', 'ds-count', 'ds-entity-chip']);
@@ -353,23 +353,23 @@ const LABEL_BASES = new Set(['ds-badge', 'ds-count', 'ds-entity-chip']);
 const COMPONENT_RULES = [
   {
     flags: (t) => t.name === 'button' && !t.classes.some((c) => /^ds-(btn|tab|seg-item|filter)$/.test(c)),
-    use: '<Button> (or class="ds-btn"), see DESIGN.md · Button',
+    use: '<Button> (or class="ds-btn"), see DESIGN.md, Button',
   },
   {
     flags: (t) => /^(input|select|textarea)$/.test(t.name) && !/^(checkbox|radio|hidden|file|range)$/i.test(t.attrs.get('type') ?? '') && !t.classes.includes('ds-input'),
-    use: 'class="ds-input" (ds-sm in dense rows), see DESIGN.md · Inputs',
+    use: 'class="ds-input" (ds-sm in dense rows), see DESIGN.md, Inputs',
   },
   {
     flags: (t) => endsWith(t.classes, 'card') && !t.classes.some((c) => CARD_BASES.has(c)),
-    use: 'class="ds-card" (ds-card-nested inside a card), see DESIGN.md · Card padding',
+    use: 'class="ds-card" (ds-card-nested inside a card), see DESIGN.md, Card padding',
   },
   {
     flags: (t) => endsWith(t.classes, 'badge|pill|chip|tag') && !t.classes.some((c) => LABEL_BASES.has(c)),
-    use: '<Badge>, <LayerBadge>, <Count> or <ContextGraphChip>, see DESIGN.md · Labels',
+    use: '<Badge>, <LayerBadge>, <Count> or <ContextGraphChip>, see DESIGN.md, Labels',
   },
   {
     flags: (t) => /^(div|section)$/.test(t.name) && (t.attrs.get('role') === 'dialog' || t.classes.some((c) => /(modal|dialog)(-box)?$/.test(c))) && !t.classes.includes('ds-overlay'),
-    use: 'class="ds-overlay", see DESIGN.md · Layout and overlays',
+    use: 'class="ds-overlay", see DESIGN.md, Layout and overlays',
   },
 ];
 

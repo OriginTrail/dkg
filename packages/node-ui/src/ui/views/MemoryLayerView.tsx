@@ -724,7 +724,7 @@ export function PublishPanel({ contextGraphId, onPublished }: { contextGraphId: 
     <div className="v10-publish-panel ds-card">
       <div className="v10-publish-panel-header">
         <span className="v10-publish-panel-title">
-          Knowledge assets in Shared Working Memory ({assertions!.length} asset{assertions!.length === 1 ? '' : 's'} · {totalTriples} triples)
+          Knowledge assets in Shared Working Memory ({assertions!.length} asset{assertions!.length === 1 ? '' : 's'}, {totalTriples} triples)
         </span>
         <div className="v10-publish-panel-header-actions">
           <button className="v10-publish-panel-refresh ds-btn ds-ghost ds-sm ds-icon" onClick={refresh} title="Refresh" aria-label="Refresh"><RefreshCw size={12} /></button>

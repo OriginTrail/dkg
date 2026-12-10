@@ -1,5 +1,5 @@
 /**
- * The one wording for a context graph list that didn't load (DESIGN.md · Writing:
+ * The one wording for a context graph list that didn't load (DESIGN.md, Writing:
  * an error says what failed, with the detail when there is one). The sidebar
  * shows the short line; page banners add the detail and what is still shown.
  */

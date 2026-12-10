@@ -52,7 +52,7 @@ describe('marketplace Operate › Earnings', () => {
     expect(text(c, 'mkt-earn-split')).toContain('90.0%: about 0.45 TRAC, shared by stake');
     expect(byTestId(c, 'mkt-earn-ended')?.querySelectorAll('tbody tr')).toHaveLength(3);
     expect(text(c, 'mkt-earn-ended')).toContain('5.8%');
-    expect(text(c, 'mkt-earn-costs')).toContain('3 batches · 0.0012 ETH of gas from the operational wallet');
+    expect(text(c, 'mkt-earn-costs')).toContain('0.0012 ETH of gas for 3 batches, from the operational wallet');
     expect(c.textContent).not.toContain(MISSING_COPY);
   });
 
@@ -87,14 +87,14 @@ describe('marketplace Operate › Settlement', () => {
     expect(text(c, 'mkt-landing-gas')).toContain('Enough for about 114 batches at this epoch\'s gas. Each batch is sent from one that has gas.');
     const flow = text(c, 'mkt-landing-flow');
     // Each receipt in the state it is in now: not running totals.
-    for (const step of ['Waiting to be sent32served, in no batch yet', 'On their way20in a batch sent, not settled yet', 'Settled3600.23 TRAC · 3 batches', 'Not counted22 refused on chain · 0 missed']) expect(flow).toContain(step);
+    for (const step of ['Waiting to be sent32served, in no batch yet', 'On their way20in a batch sent, not settled yet', 'Settled3600.23 TRAC in 3 batches', 'Not counted22 refused on chain, 0 missed']) expect(flow).toContain(step);
     expect(text(c, 'mkt-landing-epoch')).toContain('Each of this epoch\'s 414 receipts is counted once, in the state it is in now.');
     const batches = byTestId(c, 'mkt-landing-batches')!;
     expect(batches.querySelectorAll('tbody tr')).toHaveLength(4);
     expect(batches.querySelector('tr[data-reverted="true"]')?.textContent).toContain('Reverted');
     expect(batches.querySelector('a[href^="https://base-sepolia.blockscout.com/tx/0x"]')).not.toBeNull();
     expect(text(c, 'mkt-landing-shutdown')).toContain('52 receipts worth 0.0213 TRAC are not settled. They count only if they settle before epoch 664 ends.');
-    expect(text(c, 'mkt-land-result')).toBe('Batches settled: 1 · 120 receipts · 0 refused');
+    expect(text(c, 'mkt-land-result')).toBe('Batches settled: 1, with 120 receipts. 0 refused.');
   });
 
   it('saves the landing settings to the node, from now', async () => {
@@ -122,7 +122,7 @@ describe('marketplace Operate › Settlement', () => {
     ['waiting', { sent: [], refused: 2, waiting: true }, 'Nothing settled yet: receipts are waiting to be ready. 2 refused.'],
     ['empty', { sent: [], refused: 1, waiting: false }, 'Nothing settled. 1 refused.'],
     ['sent', { sent: [{ txHash: tx, items: 120, value: '1', valueTrac: '0.0', counted: '1', countedTrac: '0.0' }, { txHash: tx, items: 30, value: '1', valueTrac: '0.0', counted: '1', countedTrac: '0.0' }], refused: 3, waiting: false },
-      'Batches settled: 2 · 150 receipts · 3 refused'],
+      'Batches settled: 2, with 150 receipts. 3 refused.'],
   ];
   for (const [what, lastLanding, words] of reports) {
     it(`words the last landing when it ${what === 'sent' ? 'sent batches' : `was ${what}`}`, async () => {

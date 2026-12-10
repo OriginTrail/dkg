@@ -38,7 +38,7 @@ export function RouteLine({ route, unit, names }: { route: RouteStep[] | undefin
   return (
     <div className="mkt-muted mkt-xs" data-testid="mkt-route" data-copy="play.route.picked">
       {[...picked.map((r) => copy('play.route.picked', { seller: who(r.seller), why: why(r) })),
-        ...skipped.map((r) => copy('play.route.skipped', { seller: who(r.seller), why: why(r) }))].join(' · ')}
+        ...skipped.map((r) => copy('play.route.skipped', { seller: who(r.seller), why: why(r) }))].join('. ')}
     </div>
   );
 }

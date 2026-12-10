@@ -193,7 +193,7 @@ export function testCall(r: TestCallRequest): TestCallResult {
     if (host.includes('down')) return { ok: false, latencyMs: 30_000, sample: '', size: {}, problem: 'The backend did not answer within 30 s.' };
     return { ok: true, latencyMs: 412, sample: 'A knowledge graph links facts as nodes and edges, so an answer can cite where each fact came from.', size: { tokens: 38 } };
   }
-  if (s.kind === 'catalog-query') return { ok: true, latencyMs: 85, sample: 'aspirin, warfarin: major · ibuprofen, warfarin: moderate · aspirin, heparin: major', size: { rows: 3, bytes: 612 } };
+  if (s.kind === 'catalog-query') return { ok: true, latencyMs: 85, sample: 'aspirin, warfarin: major; ibuprofen, warfarin: moderate; aspirin, heparin: major', size: { rows: 3, bytes: 612 } };
   return { ok: true, latencyMs: 1_840, sample: '{"risk":"high","pairs":2}', size: { bytes: 26 } };
 }
 

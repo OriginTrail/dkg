@@ -404,7 +404,7 @@ export function PanelLeft() {
       </div>
 
       {/* Node-level places: every destination lives in the sidebar
-          (DESIGN.md · Navigation); the header keeps only status and
+          (DESIGN.md, Navigation); the header keeps only status and
           global controls. */}
       <nav className="v10-sidebar-node" aria-label="Node">
         <div className="v10-sidebar-group-label">Node</div>

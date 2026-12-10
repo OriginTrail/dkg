@@ -116,12 +116,12 @@ export function ServicePage({ service, catalog, budget, onPlan, onSeller, onAdd,
                   </span>
                 )}
                 <span className="mkt-muted mkt-xs" data-copy="model.measured">
-                  {o && !knowledge ? <ProvBadge offers={[o]} /> : null}{o && !knowledge ? ' · ' : ''}
+                  {o && !knowledge ? <ProvBadge offers={[o]} /> : null}{o && !knowledge ? ', ' : ''}
                   {copy('model.measured', {
                     latency: o?.measured.latencyMs != null ? copy('model.latency', { ms: o.measured.latencyMs }) : copy('model.latency.none'),
                     tps: knowledge ? copy('browse.percall') : o?.measured.tokensPerSecond != null ? copy('model.tps', { n: o.measured.tokensPerSecond }) : copy('model.tps.none'),
                   })}
-                  {last ? ` · ${copy('model.served.last', { trac: fmtTrac(last.servedValue), epoch: last.epoch })}` : ''}
+                  {last ? `, ${copy('model.served.last', { trac: fmtTrac(last.servedValue), epoch: last.epoch })}` : ''}
                 </span>
               </span>
               <span className="mkt-item-actions">

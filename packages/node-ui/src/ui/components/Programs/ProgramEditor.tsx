@@ -363,7 +363,7 @@ export default function ProgramEditor({ contextGraphId, existing, onClose, onSav
           <label>Agent<select value={address} disabled={!!busy || !agents.length} onChange={event => {
             if (draftWrite.current?.() === false && source && dirty && !window.confirm('Draft could not be saved. Switch agent and lose these changes?')) return;
             setAddress(event.target.value);
-          }}>{!address && <option value="">{agents.length ? 'Select a node agent' : 'No node agent selected'}</option>}{agents.map(agent => <option key={agent.address} value={agent.address}>{agent.name} · {agent.address}</option>)}</select></label>
+          }}>{!address && <option value="">{agents.length ? 'Select a node agent' : 'No node agent selected'}</option>}{agents.map(agent => <option key={agent.address} value={agent.address}>{agent.name} ({agent.address})</option>)}</select></label>
           <p className="program-editor-help">Uses this agent’s key on the node. Graph access and execution permissions still apply.</p>
           {existing && <button type="button" onClick={() => loadSource()} disabled={!!busy || !address}>Reload stored source</button>}
           <label>Program name<input value={name} disabled={!!busy} onChange={event => setName(event.target.value)} /></label>
@@ -378,7 +378,7 @@ export default function ProgramEditor({ contextGraphId, existing, onClose, onSav
             try { window.localStorage.removeItem(draftKey); draftWrite.current = null; setDraftRevision(value => value + 1); }
             catch { setDraftError('The browser draft could not be removed.'); }
           }}>Discard draft</button>
-          <details><summary>Advanced · Program identifiers</summary><p className="program-editor-reference">Source graph: <code>{contextGraphId}</code></p>{saved && <p className="program-editor-reference">Saved Program: <code>{saved.program.programIri}</code></p>}</details>
+          <details><summary>Advanced: Program identifiers</summary><p className="program-editor-reference">Source graph: <code>{contextGraphId}</code></p>{saved && <p className="program-editor-reference">Saved Program: <code>{saved.program.programIri}</code></p>}</details>
           {error && saveAttempt.current && !saved && <p className="program-editor-reference">Last save attempt: <code>{saveAttempt.current.programIri}</code>. Verify this Program before retrying a failed save.</p>}
         </div>
         <aside className="program-editor-controls">
@@ -390,12 +390,12 @@ export default function ProgramEditor({ contextGraphId, existing, onClose, onSav
             </select></label>
             <p className="program-editor-help">All direct tools use this graph. The Program source stays in its original graph.</p>
             {graphError && <p className="program-editor-help">{graphError}</p>}
-            <details><summary>Advanced · operation graph ID</summary><label>Operation graph ID<input value={graphId} onChange={event => changeGraph(event.target.value)} /></label></details>
+            <details><summary>Advanced: operation graph ID</summary><label>Operation graph ID<input value={graphId} onChange={event => changeGraph(event.target.value)} /></label></details>
             {availableApprovals.length > 0 && <label>Existing operation<select value={availableApprovals.some(value => value.operationIri === operationIri) ? operationIri : ''}
               onChange={event => { permissionEdits.current = false; setOperationIri(event.target.value); setApprovalToLoad(availableApprovals.find(value => value.operationIri === event.target.value) ?? null); }}>
-              <option value="">Select an operation</option>{availableApprovals.map(value => <option key={value.operationIri} value={value.operationIri}>{`Approval ${availableApprovals.indexOf(value) + 1} · revision ${value.revision}`}{value.binding.enabled ? '' : ' (disabled)'}</option>)}
+              <option value="">Select an operation</option>{availableApprovals.map(value => <option key={value.operationIri} value={value.operationIri}>{`Approval ${availableApprovals.indexOf(value) + 1}, revision ${value.revision}`}{value.binding.enabled ? '' : ' (disabled)'}</option>)}
             </select></label>}
-            <details><summary>Advanced · operation identifier</summary><label>Operation IRI<input value={operationIri} placeholder="Assigned automatically" onChange={event => setOperationIri(event.target.value)} /></label><p className="program-editor-help">Generated automatically for new approvals. Keep it to update the same operation.</p></details>
+            <details><summary>Advanced: operation identifier</summary><label>Operation IRI<input value={operationIri} placeholder="Assigned automatically" onChange={event => setOperationIri(event.target.value)} /></label><p className="program-editor-help">Generated automatically for new approvals. Keep it to update the same operation.</p></details>
             {discoveryError && <p className="program-editor-help">{discoveryError}</p>}
             <label>Allowed caller addresses<textarea rows={3} value={callers} onChange={event => { setCallers(event.target.value); invalidate(); }} /></label>
             <h4>Requested tools</h4>
@@ -418,7 +418,7 @@ export default function ProgramEditor({ contextGraphId, existing, onClose, onSav
             previous={reviewed?.key === key ? reviewed.value : undefined} checked={reviewed?.key === key} graphs={graphs} agents={agents} invalid={permissionError} />
           <div className="program-editor-actions"><button type="button" disabled={!!busy || !address || !operationIri.trim()} onClick={inspect}>Check approval</button>
             <button type="button" disabled={!!busy || !address || dirty || reviewed?.key !== key} onClick={approve}>{reviewed?.value ? 'Replace approval' : 'Approve Program'}</button></div>
-          {reviewed?.value && <details><summary>Advanced · current approval · revision {reviewed.value.revision}</summary><JsonViewer value={reviewed.value.binding} label="Current approval" /></details>}
+          {reviewed?.value && <details><summary>Advanced: current approval, revision {reviewed.value.revision}</summary><JsonViewer value={reviewed.value.binding} label="Current approval" /></details>}
           <h3>Invoke</h3>
           <label>Arguments (JSON array)<textarea rows={4} value={inputs} disabled={!!busy} onChange={event => { setInputs(event.target.value); setResult(null); }} /></label>
           <p className="program-editor-help">Passed to run(...args). Use [] when the Program takes no arguments or provides defaults.</p>
@@ -426,11 +426,11 @@ export default function ProgramEditor({ contextGraphId, existing, onClose, onSav
           <div className="program-editor-actions"><button type="button" onClick={run} disabled={!!runUnavailable} aria-describedby={runUnavailable ? 'program-run-unavailable' : undefined}>{invocation ? 'Retry same invocation' : 'Run Program'}</button>
             {invocation && <button type="button" disabled={!!busy} onClick={() => { if (!result && !window.confirm('The previous invocation may have executed. Start a separate execution with a new ID?')) return;
               sessionStorage.removeItem(recoveryKey); setInvocation(null); setResult(null); setFailedTrace(null); }}>New execution</button>}</div>
-          {invocation && <details><summary>Advanced · invocation ID</summary><p className="program-editor-reference">Invocation: <code>{invocation.invocationId}</code></p></details>}
+          {invocation && <details><summary>Advanced: invocation ID</summary><p className="program-editor-reference">Invocation: <code>{invocation.invocationId}</code></p></details>}
           {(result?.trace || failedTrace) && <ExecutionTrace trace={(result?.trace ?? failedTrace)!} layer={result?.executionLayer ?? approved?.binding.executionLayer ?? 'wm'} onExecution={onExecution} />}
           {result && !result.trace && <p className="program-editor-help">Detailed trace is unavailable for this receipt. Intermediate results are visible only to the executor agent.</p>}
           {result && <section aria-label="Execution result"><JsonViewer value={result.outputs} label="Program output" />
-            <details><summary>Advanced · execution ID</summary><p className="program-editor-reference">Execution: <code>{result.executionIri}</code></p></details>
+            <details><summary>Advanced: execution ID</summary><p className="program-editor-reference">Execution: <code>{result.executionIri}</code></p></details>
             {onExecution && <button type="button" className="ds-btn ds-sm" onClick={() => onExecution(result.executionIri, result.executionLayer)}>Open execution</button>}</section>}
         </aside>
       </div>

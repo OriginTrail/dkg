@@ -359,7 +359,6 @@ select.input {
 }
 .obs-gantt-tip-line { white-space: nowrap; }
 .obs-gantt-tip-name { font-weight: 700; }
-.obs-gantt-tip-sep { margin: 0 var(--space-6); color: var(--text-secondary); }
 .obs-gantt-tip-time { color: var(--text-primary); }
 .obs-gantt-tip-after { margin-left: var(--space-6); }
 .obs-gantt-tip-failed { font-weight: 600; color: var(--text-danger); }

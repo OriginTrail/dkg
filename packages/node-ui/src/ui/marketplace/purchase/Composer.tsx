@@ -167,7 +167,7 @@ export function Composer({ catalog, funding, draft, onChange, fundsEpoch, endsAt
               <span data-copy="_data"><strong title={s.label}>{serviceName(s)}</strong></span>
               <span className="mkt-muted mkt-xs" data-copy="_data">
                 {s.priceMin === s.priceMax ? priceText(s.priceMin, lineUnit(s)) : `${priceText(s.priceMin, lineUnit(s))}–${priceText(s.priceMax, lineUnit(s))}`}
-                {' · '}{copy('catalog.via', { sellers: [...new Set(s.offers.map((o) => o.seller))].map(sellerName).join(' · ') })}
+                {', '}{copy('catalog.via', { sellers: [...new Set(s.offers.map((o) => o.seller))].map(sellerName).join(', ') })}
               </span>
             </label>
             {line && (

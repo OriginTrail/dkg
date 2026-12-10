@@ -90,7 +90,7 @@ export function Meters({ subscription: s, catalog, plan, calls, onTopUp, nowMs =
             </div>
             <div className="mkt-muted mkt-xs" data-copy="meter.amounts">
               {copy('meter.amounts', { used: fmtTrac(b.used), held: fmtTrac(b.held), left: fmtTrac(freeOf(b)), value: fmtTrac(b.value) })}
-              {' · '}{copy(callsOf(b) ? 'meter.units.calls' : 'meter.units', { n: fmtCount(unitsOf(freeOf(b), b.maxPricePerUnit)), price: priceText(b.maxPricePerUnit, callsOf(b) ? 'call' : 'token') })}
+              {', '}{copy(callsOf(b) ? 'meter.units.calls' : 'meter.units', { n: fmtCount(unitsOf(freeOf(b), b.maxPricePerUnit)), price: priceText(b.maxPricePerUnit, callsOf(b) ? 'call' : 'token') })}
             </div>
             {hit ? (
               <div className="mkt-fork">

@@ -235,7 +235,7 @@ function ReplicationTab() {
       <div className="obs-kpi-grid">
         <StatTile label="Promotions" value={summary?.promotes ?? '—'} sub="Landed in Verifiable Memory this period" />
         <StatTile label="Success rate" value={successPct} sub="Promoted out of all attempts" />
-        <StatTile label="Promotion latency" value={fmtMs(summary?.latencyP50Ms)} sub={<>Median · 95th percentile {fmtMs(summary?.latencyP95Ms)}</>} />
+        <StatTile label="Promotion latency" value={fmtMs(summary?.latencyP50Ms)} sub={<>Median. 95th percentile: {fmtMs(summary?.latencyP95Ms)}</>} />
         <StatTile label="Active fetches" value={summary?.fetches ?? '—'} sub="Missing Knowledge Assets pulled from Core nodes first" />
       </div>
 
@@ -869,9 +869,8 @@ function MiniGantt({ phases, totalMs }: { phases: any[]; totalMs: number }) {
           <div className="obs-gantt-tip">
             <div className="obs-gantt-tip-line">
               <span className="obs-gantt-tip-name" style={{ color: PHASE_COLORS[hoveredPhase] ?? PHASE_FALLBACK_COLOR }}>
-                {hoveredPhase}
+                {hoveredPhase}:
               </span>
-              <span className="obs-gantt-tip-sep">·</span>
               <span className="mono obs-gantt-tip-time">
                 {formatDuration(phases[hover].duration_ms)}
               </span>
