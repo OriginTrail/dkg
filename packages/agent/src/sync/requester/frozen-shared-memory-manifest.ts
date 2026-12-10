@@ -1,4 +1,5 @@
 import type { Quad } from '@origintrail-official/dkg-storage';
+import { estimateQuadHeapBytes } from '../memory-telemetry.js';
 import type { SyncPageResult } from './page-fetch.js';
 
 interface ManifestScope {
@@ -50,10 +51,10 @@ export class FrozenSharedMemoryManifestRun {
     if (!metadataCompleteFromZero || !metadata.completed || metadata.timedOut
       || !data.completed || data.timedOut || data.resumedFromOffset !== 0) return;
     if (metadata.quads.length + data.quads.length > this.limits.maxQuads) return;
-    // Conservative UTF-16 payload and per-row overhead bound; no serialization copy.
+    // Use the same row accounting as selected metadata retention.
     let bytes = 0;
     for (const page of [metadata, data]) for (const quad of page.quads) {
-      bytes += 128 + 2 * (quad.subject.length + quad.predicate.length + quad.object.length + quad.graph.length);
+      bytes += estimateQuadHeapBytes(quad);
       if (bytes > this.limits.maxBytes) return;
     }
     this.forget(scope);

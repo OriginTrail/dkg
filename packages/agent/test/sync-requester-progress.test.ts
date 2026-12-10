@@ -1,3 +1,4 @@
+import { FrozenSharedMemoryManifestRun } from '../src/sync/requester/frozen-shared-memory-manifest.js';
 import { describe, expect, it } from 'vitest';
 import { SYSTEM_CONTEXT_GRAPHS, type OperationContext } from '@origintrail-official/dkg-core';
 import { type Quad } from '@origintrail-official/dkg-storage';
@@ -1873,5 +1874,35 @@ describe('exact durable fetch disposition', () => {
     }).not.toThrow();
     await expect(publicResult).rejects.toThrow();
     await expect(detailedResult).rejects.toThrow();
+  });
+});
+
+
+describe('completed metadata suffixes at the requester boundary', () => {
+  it.each([false, true])('does not infer whole coverage or retain a completed suffix (nonempty=%s)', async nonempty => {
+    const manifestRun = new FrozenSharedMemoryManifestRun();
+    let metaFetches = 0;
+    const run = () => runSharedMemorySync({
+      mode: { kind: 'ordinary' }, manifestRun, ctx, remotePeerId: 'peer-suffix', contextGraphIds: ['cg-suffix'],
+      createContextGraphSyncDeadline: () => Date.now() + 60_000,
+      fetchSyncPages: async (_ctx, _peer, cg, _shared, phase) => {
+        if (phase === 'meta') metaFetches++;
+        return pageResult(cg, phase, phase === 'meta' ? {
+          resumedFromOffset: 4, nextOffset: nonempty ? 5 : 4, quads: nonempty ? [quad('urn:suffix')] : [],
+        } : {});
+      },
+      processSharedMemoryBatch: async (_data, meta) => ({ ...sharedMemoryProcessResult(),
+        verifiedMeta: meta, totalFetchedMetaQuads: meta.length }),
+      ensureContextGraph: async () => {}, storeInsert: async () => {},
+      deleteCheckpoint: () => {}, setCheckpoint: () => {}, ensureOwnedMap: () => new Map(),
+      logInfo: noop, logWarn: noop, logDebug: noop,
+    });
+    try {
+      const first = await run();
+      expect(first.swmCoverage?.manifestComplete).not.toBe(true);
+      const second = await run();
+      expect(second.swmCoverage?.manifestComplete).not.toBe(true);
+      expect(metaFetches).toBe(2);
+    } finally { manifestRun.close(); }
   });
 });

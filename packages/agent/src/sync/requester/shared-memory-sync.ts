@@ -536,7 +536,7 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
       const manifestScope = { peerId: remotePeerId, contextGraphId: pid, includeRootScope,
         mode: context.mode.kind, authoritySignal: recoveryBoundary.signal };
       if (context.freshSnapshot) context.manifestRun?.forget(manifestScope);
-      const frozen = context.freshSnapshot ? undefined : context.manifestRun?.read(manifestScope);
+      const frozen = context.freshSnapshot || metadataFetcher ? undefined : context.manifestRun?.read(manifestScope);
       const fetchStartedAt = Date.now();
       const metadataOutcome = frozen
         ? { result: frozen.metadata, continuationYielded: false, completeFromOffsetZero: true as const }
@@ -705,7 +705,7 @@ export const runSharedMemorySync = snapshotOperation<SharedMemorySyncContext, Sh
       const { graphBackedDescriptors, snapshotDescriptorsByRef,
         verifiedMetaForInsert, manifest } = recoveryPlan;
       descriptorsAuthoritativeForCg = recoveryPlan.descriptorsAuthoritative;
-      if (!frozen && !context.freshSnapshot && descriptorsAuthoritativeForCg && processed.droppedDataTriples === 0) {
+      if (!metadataFetcher && !frozen && !context.freshSnapshot && descriptorsAuthoritativeForCg && processed.droppedDataTriples === 0) {
         context.manifestRun?.remember(manifestScope, { metadata: wsMetaResult, data: wsDataResult }, metadataCompleteFromZero);
       }
       if (recoveryPlan.diagnostic) {
