@@ -8,8 +8,8 @@ import { createOperationContext, type OperationContext } from '@origintrail-offi
 import type { Rfc64SwmRecoveryRuntimeAuthorityV1 } from './rfc64/swm-recovery-plan-v1.js';
 
 export interface SelectedLaneAuthorityPort {
-  resolveRfc64SwmRecoveryRuntimeAuthorityV1?(contextGraphId: string): Pick<Rfc64SwmRecoveryRuntimeAuthorityV1, 'active' | 'lane'>;
-  canUseLegacySharedMemorySyncForContextGraphV1?(contextGraphId: string): Promise<boolean>;
+  resolveRfc64SwmRecoveryRuntimeAuthorityV1(contextGraphId: string): Pick<Rfc64SwmRecoveryRuntimeAuthorityV1, 'active' | 'lane'>;
+  canUseLegacySharedMemorySyncForContextGraphV1(contextGraphId: string): Promise<boolean>;
   log?: { info?(context: OperationContext, message: string): void };
 }
 
@@ -31,12 +31,10 @@ const SELECTED_LANE_ACTIVATION_POLL_MS = 50;
  * The selected SWM lane's own admission rule: its recovery lease is current
  * only while the graph's RFC-64 recovery authority is active on the
  * `selected-public` lane (`Rfc64SwmRecoveryRuntimeV1.acquireTargetLease`).
- * An agent without the resolver leaves the decision to the lease itself.
  */
 export function selectedSharedMemoryLaneActive(agent: Pick<SelectedLaneAuthorityPort, 'resolveRfc64SwmRecoveryRuntimeAuthorityV1'>, contextGraphId: string): boolean {
-  if (typeof agent.resolveRfc64SwmRecoveryRuntimeAuthorityV1 !== 'function') return true;
   const authority = agent.resolveRfc64SwmRecoveryRuntimeAuthorityV1(contextGraphId);
-  return authority?.active === true && authority.lane === 'selected-public';
+  return authority.active === true && authority.lane === 'selected-public';
 }
 
 /**
@@ -44,19 +42,17 @@ export function selectedSharedMemoryLaneActive(agent: Pick<SelectedLaneAuthority
  * activates its lane is not committed yet. A graph without such a policy (one
  * the node is no member of, say) has nothing on its way to wait for.
  */
-function selectedSharedMemoryLanePending(agent: SelectedLaneAuthorityPort, contextGraphId: string): boolean {
-  if (typeof agent.resolveRfc64SwmRecoveryRuntimeAuthorityV1 !== 'function') return false;
+function selectedSharedMemoryLanePending(agent: Pick<SelectedLaneAuthorityPort, 'resolveRfc64SwmRecoveryRuntimeAuthorityV1' | 'log'>, contextGraphId: string): boolean {
   const authority = agent.resolveRfc64SwmRecoveryRuntimeAuthorityV1(contextGraphId);
-  return authority?.lane === 'selected-public' && authority.active !== true;
+  return authority.lane === 'selected-public' && authority.active !== true;
 }
 
 /** Delegate ordinary SWM admission to the agent's complete lane decision. */
 export async function legacySharedMemoryLaneAllowed(
-  agent: SelectedLaneAuthorityPort,
+  agent: Pick<SelectedLaneAuthorityPort, 'canUseLegacySharedMemorySyncForContextGraphV1'>,
   contextGraphId: string,
 ): Promise<boolean> {
-  return typeof agent.canUseLegacySharedMemorySyncForContextGraphV1 === 'function'
-    && await agent.canUseLegacySharedMemorySyncForContextGraphV1(contextGraphId) === true;
+  return await agent.canUseLegacySharedMemorySyncForContextGraphV1(contextGraphId) === true;
 }
 
 /**
@@ -93,7 +89,7 @@ export class SelectedLaneActivationWait {
    * Resolves `true` as soon as the lane is active, and `false` once the job's
    * window has passed or the graph has no accepted public policy (any more).
    */
-  untilActive(agent: SelectedLaneAuthorityPort, contextGraphId: string): Promise<boolean> {
+  untilActive(agent: Pick<SelectedLaneAuthorityPort, 'resolveRfc64SwmRecoveryRuntimeAuthorityV1' | 'log'>, contextGraphId: string): Promise<boolean> {
     if (selectedSharedMemoryLaneActive(agent, contextGraphId)) return Promise.resolve(true);
     if (!selectedSharedMemoryLanePending(agent, contextGraphId)) {
       return Promise.resolve(false);
@@ -113,7 +109,7 @@ export class SelectedLaneActivationWait {
     this.#deadlines.clear();
   }
 
-  async #poll(agent: SelectedLaneAuthorityPort, contextGraphId: string): Promise<boolean> {
+  async #poll(agent: Pick<SelectedLaneAuthorityPort, 'resolveRfc64SwmRecoveryRuntimeAuthorityV1' | 'log'>, contextGraphId: string): Promise<boolean> {
     const startedAt = Date.now();
     let waited = false;
     for (;;) {

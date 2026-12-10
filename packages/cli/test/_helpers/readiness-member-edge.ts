@@ -222,6 +222,7 @@ export function memberEdge() {
     selectCatchupPeers: (peers: Array<{ toString(): string }>) => peers,
     waitForSyncProtocol: async () => true,
     canUseLegacyDurableSyncForContextGraphV1: async () => false,
+    canUseLegacySharedMemorySyncForContextGraphV1: async () => false,
     attemptDurableSyncFromPeer: async () => ({ kind: 'not-attempted', reason: 'catalog-authoritative', result: createIncompleteDurableSyncResult() }),
     syncDurableRecoveryContextGraph: async () => ({ kind: 'not-attempted', reason: 'catalog-authoritative', result: createIncompleteDurableSyncResult() }),
     syncSelectedSharedMemoryFromPeerDetailed: async (peerId: string) => node.answer(peerId),
