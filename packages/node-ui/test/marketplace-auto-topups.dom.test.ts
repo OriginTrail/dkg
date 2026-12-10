@@ -98,7 +98,7 @@ describe('marketplace automatic top-ups', () => {
     expect(text(c, 'mkt-topups-refused')).toBe('The node cannot tell yet whether the last automatic top-up went through: no other goes until it shows on chain, or until you top up by hand.');
   });
 
-  it('sets the limit with the renewal, refuses one out of range, says what the confirmation tops up, and saves 0 to turn them off', async () => {
+  it('sets the limit with the renewal, refuses one out of range or finer than four decimals, says what the confirmation tops up, and saves 0 to turn them off', async () => {
     const writes = topUpsNode();
     const c = await render(plans());
     await waitForText(c, 'Epoch 665 starts, already funded');
@@ -107,10 +107,10 @@ describe('marketplace automatic top-ups', () => {
     expect((byTestId(c, 'mkt-topup-limit') as HTMLInputElement).value).toBe('1');
     expect(text(c, 'mkt-cap-note')).toContain('a cap you change here applies from the next epoch');
     const cont = () => byTestId(c, 'mkt-compose-continue') as HTMLButtonElement;
-    for (const bad of ['11', '-1', 'x', '']) {
+    for (const bad of ['11', '-1', 'x', '', '0.00005']) {
       await type(byTestId(c, 'mkt-topup-limit'), bad);
       expect(cont().disabled).toBe(true);
-      expect(text(c, 'mkt-compose-actions')).toContain('The top-up limit is a number from 0 to 10');
+      expect(text(c, 'mkt-compose-actions')).toContain('The top-up limit is a number from 0 to 10, with at most four decimals');
     }
     await type(byTestId(c, 'mkt-topup-limit'), '2.5');
     await click(cont());

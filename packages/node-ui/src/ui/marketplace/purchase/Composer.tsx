@@ -58,10 +58,13 @@ export function servicesOf(draft: Draft): ServiceRequest[] | null {
   return out.length ? out : null;
 }
 
-/** The limit on automatic top-ups a draft asks for, or null while it is not a number from 0 to the most the node takes. */
+/**
+ * The limit on automatic top-ups a draft asks for, or null while it is not a number from 0 to the most the node takes,
+ * with at most four decimals, as the node takes it.
+ */
 export function topUpLimitOf(draft: Pick<Draft, 'topUpLimit'>): number | null {
   const text = draft.topUpLimit.trim();
-  if (!/^\d+(\.\d+)?$/.test(text)) return null;
+  if (!/^\d+(\.\d{1,4})?$/.test(text)) return null;
   const limit = Number(text);
   return limit <= MAX_TOP_UP_LIMIT ? limit : null;
 }

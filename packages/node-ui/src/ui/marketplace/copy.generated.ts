@@ -248,7 +248,7 @@ export const COPY = {
   "composer.topup.times": "times its amount per epoch",
   "composer.topup.limit": "The most automatic top-ups add per epoch, as a multiple of each budget's amount",
   "composer.topup.note": "Unused budget is not refunded, so set each budget to what a usual epoch needs: top-ups cover a busier one. 0 turns them off.",
-  "composer.topup.invalid": "The top-up limit is a number from 0 to 10",
+  "composer.topup.invalid": "The top-up limit is a number from 0 to 10, with at most four decimals",
   "composer.cap.note": "A budget keeps the cap it was paid with until its epoch ends, and so do its top-ups: a cap you change here applies from the next epoch.",
   "composer.note": "Funding sends one transaction from this node's buyer wallet, or from the account you pick. Sellers are never paid directly: they are paid from the epoch's pool for the receipts that land.",
   "composer.note.plan": "This saves the plan: the next renewal funds it. This epoch's subscription stays as it is.",
