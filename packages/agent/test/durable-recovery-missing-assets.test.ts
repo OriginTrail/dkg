@@ -51,6 +51,7 @@ function runner(
   const exactRequests: string[][] = [];
   const warnings: string[] = [];
   const dependencies: DurableRecoveryRunnerDependencies = {
+    authorize: async () => ({ kind: 'allowed' as const }),
     checkpointStore: store,
     isRunning,
     resolvePreferredPeerId: async () => undefined,
