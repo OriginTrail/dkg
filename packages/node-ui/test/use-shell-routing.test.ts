@@ -57,6 +57,7 @@ function resetTabsStore() {
   useTabsStore.setState({
     tabs: [{ id: 'dashboard', label: 'Dashboard', closable: false }],
     activeTabId: 'dashboard',
+    locations: {},
   });
   useProjectsStore.setState({ activeProjectId: null });
 }

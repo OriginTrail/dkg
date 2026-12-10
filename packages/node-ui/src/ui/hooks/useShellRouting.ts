@@ -5,7 +5,7 @@ import { useLayoutStore } from '../stores/layout.js';
 import { useProjectsStore } from '../stores/projects.js';
 import { isPassiveCatalogueGraph } from '../lib/contextGraphSidebar.js';
 import { pathToTab } from '../lib/tab-routes.js';
-import { createTabLocations } from '../lib/tabLocations.js';
+import { rememberLocation, tabLocation } from '../lib/tabLocations.js';
 import { tabContextGraphId } from '../lib/tab-target.js';
 
 /**
@@ -29,10 +29,10 @@ import { tabContextGraphId } from '../lib/tab-target.js';
  *   (marketplace/navigation), which opens the tab.
  *
  *   Remembered locations: each tab's last address (an Observability tab's
- *   query string, a graph view, the marketplace page) goes to lib/tabLocations,
- *   so switching back to a tab returns to where it was. That module also
- *   decides which tabs keep their address across a reload (the marketplace
- *   tab). Route encoders stay pure.
+ *   query string, a graph view, the marketplace page) is kept in the tabs
+ *   store through lib/tabLocations, so switching back to a tab returns to
+ *   where it was. The store saves only the marketplace tab's for a reload.
+ *   Route encoders stay pure.
  *
  *   Panels: going anywhere shows the page. Every address change, the path
  *   or only the query string, collapses the expanded right panel and closes a
@@ -52,13 +52,10 @@ export function useShellRouting(): void {
   const here = useRef(pathname);
   here.current = pathname;
   const restored = useRef(false);
-  const locations = useRef<ReturnType<typeof createTabLocations> | null>(null);
-  locations.current ??= createTabLocations();
-  const locationOf = (id: string): string => locations.current!.of(id);
 
   // Remember where each tab was.
   useEffect(() => {
-    locations.current!.remember(pathname + search);
+    rememberLocation(pathname + search);
   }, [pathname, search]);
 
 
@@ -86,7 +83,7 @@ export function useShellRouting(): void {
     const current = pathToTab(here.current);
     if (!current) return; // a path that isn't a tab
     if (current.id === state.activeTabId) return; // the address already shows the tab
-    const target = locationOf(state.activeTabId);
+    const target = tabLocation(state.activeTabId);
     if (target.split('?')[0] !== here.current) navigate(target);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }), [navigate]);
@@ -97,7 +94,7 @@ export function useShellRouting(): void {
       restored.current = true;
       const saved = useTabsStore.getState().activeTabId;
       if (pathname === '/' && saved !== 'dashboard') {
-        navigate(locationOf(saved), { replace: true });
+        navigate(tabLocation(saved), { replace: true });
         return;
       }
     }

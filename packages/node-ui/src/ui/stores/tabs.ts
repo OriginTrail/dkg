@@ -34,7 +34,10 @@ interface TabsState {
   closeTabsToRight: (id: string) => void;
   reopenTab: (id?: string) => void;
   renameTab: (id: string, label: string) => void;
-  /** Tab id → the address it reopens at after a reload; lib/tabLocations decides which tabs keep one. */
+  /**
+   * Tab id → where the tab was last (path and query string), the one record of it. Only the tabs
+   * in SAVED_LOCATION_TABS keep theirs across a reload; the rest last while the app runs.
+   */
   locations: Record<string, string>;
   rememberLocation: (id: string, location: string) => void;
 }
@@ -58,8 +61,14 @@ const LEGACY_MARKETPLACE_TABS: Readonly<Record<string, MarketplacePage>> = {
 };
 const legacyPage = (id: string): MarketplacePage | null => (Object.hasOwn(LEGACY_MARKETPLACE_TABS, id) ? LEGACY_MARKETPLACE_TABS[id] : null);
 
+/** Tabs whose last address is saved for a reload: the marketplace tab reopens on its page. */
+const SAVED_LOCATION_TABS: ReadonlySet<string> = new Set([MARKETPLACE_TAB.id]);
+/** The locations that cross the persistence boundary, either way. */
+const savedLocations = (locations: Record<string, string>): Record<string, string> =>
+  Object.fromEntries(Object.entries(locations).filter(([id]) => SAVED_LOCATION_TABS.has(id)));
+
 const decodeLocations = (value: unknown): Record<string, string> => (value && typeof value === 'object' && !Array.isArray(value)
-  ? Object.fromEntries(Object.entries(value).filter((e): e is [string, string] => typeof e[1] === 'string'))
+  ? savedLocations(Object.fromEntries(Object.entries(value).filter((e): e is [string, string] => typeof e[1] === 'string')))
   : {});
 
 /** Saved tabs for places that no longer exist. */
@@ -172,7 +181,7 @@ function persist(state: Persisted, storage: Pick<Storage, 'setItem'> | null = sa
       tabs: state.tabs.filter((t) => t.id !== 'dashboard'),
       activeTabId: state.activeTabId,
       recentlyClosed: state.recentlyClosed,
-      locations: state.locations,
+      locations: savedLocations(state.locations),
     }));
   } catch {
     // Storage full or blocked: the workspace just won't survive a refresh.

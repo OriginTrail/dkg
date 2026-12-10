@@ -9,7 +9,7 @@ import { observabilityHref, searchForTab, tabFromSearch } from '../src/ui/lib/ob
 import { useObservabilityTab } from '../src/ui/hooks/useObservabilityTab.js';
 import { useShellRouting } from '../src/ui/hooks/useShellRouting.js';
 import { tabIdToPath } from '../src/ui/lib/tab-routes.js';
-import { useTabsStore } from '../src/ui/stores/tabs.js';
+import { restoreWorkspace, useTabsStore } from '../src/ui/stores/tabs.js';
 
 describe('Observability tab in the address', () => {
   it('reads the tab, and ignores anything unknown', () => {
@@ -61,7 +61,7 @@ function mount(entries: string[], index = entries.length - 1) {
 
 describe('Observability tab routing', () => {
   beforeEach(() => {
-    useTabsStore.setState({ tabs: [{ id: 'dashboard', label: 'Dashboard', closable: false }], activeTabId: 'dashboard' });
+    useTabsStore.setState({ tabs: [{ id: 'dashboard', label: 'Dashboard', closable: false }], activeTabId: 'dashboard', locations: {} });
   });
   afterEach(() => { act(() => root?.unmount()); root = null; });
 
@@ -104,10 +104,12 @@ describe('Observability tab routing', () => {
     expect(seen.tab).toBe('errors');
   });
 
-  it('remembers each tab on its own, and a new shell starts clean', () => {
+  it('remembers each tab on its own, and a reload starts clean', () => {
     mount(['/observability?tab=errors']);
     act(() => { useTabsStore.getState().openTab({ id: 'settings', label: 'Settings', closable: true }); });
     act(() => { root?.unmount(); });
+    // A reload: the store comes back from what was saved, which keeps no Observability query string.
+    useTabsStore.setState(restoreWorkspace(localStorage));
     mount(['/settings']);
     act(() => { useTabsStore.getState().setActiveTab('operations'); });
     expect(seen.path).toBe('/observability');
