@@ -40,7 +40,7 @@ describe('marketplace Plans › This epoch', () => {
     expect(rows.map(([state]) => state)).toEqual(['paid', 'scheduled', 'none']);
     expect(rows[0]![1]).toContain('Epoch 665 starts, already funded');
     expect(rows[1]![1]).toContain('epochs 666–670');
-    expect(rows[1]![1]).toContain('5 TRAC each, 25 TRAC in all, from the buyer wallet, which holds 42.5 TRAC');
+    expect(rows[1]![1]).toContain('5 TRAC each, 25 TRAC in all, plus up to 25 TRAC in top-ups, from the buyer wallet, which holds 42.5 TRAC');
     expect(rows[2]![1]).toContain('after 670');
     expect(text(c, 'mkt-subscription')).toContain('paid into the network\'s pool from the buyer wallet. Unused value is not refunded');
     expect(c.textContent).not.toContain(MISSING_COPY);

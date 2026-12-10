@@ -22,3 +22,12 @@ export type FundConfirming = Extract<Confirming, { kind: 'fund' }>;
 /** The node's limit on automatic top-ups for a plan saved without one, and the most it takes (`topUpLimit`). */
 export const DEFAULT_TOP_UP_LIMIT = 1;
 export const MAX_TOP_UP_LIMIT = 10;
+
+/**
+ * The most automatic top-ups can cost in one epoch, in wei, rounded up: `limit` times the budgets' `value`, less the
+ * discount (in basis points) of the source that pays them, the one that funded their epoch.
+ */
+export function topUpCostMost(value: bigint, limit: number, discountBps = 0): bigint {
+  const paid = value * BigInt(Math.round(limit * 10_000)) * BigInt(10_000 - discountBps);
+  return (paid + 99_999_999n) / 100_000_000n;
+}

@@ -1,10 +1,13 @@
 // @vitest-environment happy-dom
 // The node's automatic top-ups on the Plans page: the limit composed with the
-// renewal and saved with the plan, the cap kept for the epoch, the line the
-// confirmation adds, and each budget's top-ups this epoch against its limit,
-// with when the next is expected, a budget that gets no more, top-ups turned
-// off, and the last one's refusal.
+// renewal and saved with the plan, the cap kept for the epoch, the lines the
+// confirmation adds (who pays, the most an epoch then costs, the running epoch
+// taking the limit at once), the plan's own line and its schedule's, and each
+// budget's top-ups this epoch against its limit, with when the next is
+// expected, a budget that gets no more, top-ups turned off, and the last one's
+// refusal with what to do about it.
 import { afterEach, describe, expect, it } from 'vitest';
+import { topUpCostMost } from '../src/ui/marketplace/purchase/model.js';
 import { useMarketplaceDraftStore } from '../src/ui/marketplace/draftStore.js';
 import { FIXTURE_IDS } from '../src/ui/marketplace/api/fixtures.js';
 import { MISSING_COPY, byTestId, click, flush, render, type, unmountAll, waitForText } from './helpers/marketplace-render.js';
@@ -78,24 +81,87 @@ describe('marketplace automatic top-ups', () => {
     });
     const c = await render(plans());
     await waitForText(c, 'Automatic top-ups are off');
-    expect(text(c, 'mkt-topups-off')).toBe('Automatic top-ups are off: a budget that runs out waits for a top-up you send, or for the next epoch.');
+    expect(text(c, 'mkt-topups-off')).toBe('Automatic top-ups are off: a budget that runs out stops its calls until you top it up or the next epoch starts. To turn them on, change the plan.');
     expect(c.querySelector('[data-testid^="mkt-topups-0x"]')).toBeNull();
     expect(byTestId(c, `mkt-topup-auto-${FIXTURE_IDS.llama8b}`)).toBeNull();
     expect(byTestId(c, `mkt-topup-${FIXTURE_IDS.llama8b}`)).toBeTruthy();
   });
 
-  it('says why the last automatic top-up was refused, in the words of its reason', async () => {
+  it('says why the last automatic top-up was refused, and that the node sends no other until a budget is topped up by hand', async () => {
     topUpsNode((t) => Object.assign(t, { refusal: 'ERC20InsufficientBalance', refusalArgs: [`0x${'ab'.repeat(20)}`, '0', wei(0.5)] }));
     const c = await render(plans());
     await waitForText(c, 'The last automatic top-up was refused');
-    expect(text(c, 'mkt-topups-refused')).toBe('The last automatic top-up was refused: The buyer wallet does not hold enough TRAC');
+    expect(text(c, 'mkt-topups-refused')).toBe('The last automatic top-up was refused: the buyer wallet doesn\'t hold enough TRAC. The node won\'t try again until you top a budget up yourself, so add TRAC to the wallet first.');
+  });
+
+  it('says another reason in its own words, mid-sentence', async () => {
+    topUpsNode((t) => Object.assign(t, { refusal: 'GrantRevoked', refusalArgs: ['7'] }));
+    const c = await render(plans());
+    await waitForText(c, 'The last automatic top-up was refused');
+    expect(text(c, 'mkt-topups-refused')).toBe('The last automatic top-up was refused: the account removed this node\'s buyer wallet. The node won\'t try again until you top a budget up yourself.');
   });
 
   it('says when the last automatic top-up went unanswered, not that it was refused', async () => {
     topUpsNode((t) => Object.assign(t, { refusal: 'TopUpOutcomeUnknown', refusalArgs: ['auto/0x01/1'] }));
     const c = await render(plans());
-    await waitForText(c, 'cannot tell yet');
-    expect(text(c, 'mkt-topups-refused')).toBe('The node cannot tell yet whether the last automatic top-up went through: no other goes until it shows on chain, or until you top up by hand.');
+    await waitForText(c, 'can\'t tell yet');
+    expect(text(c, 'mkt-topups-refused')).toBe('The node can\'t tell yet whether the last automatic top-up went through, so it won\'t send another until it knows. If a budget runs out meanwhile, top it up yourself.');
+  });
+
+  it('says top-ups are off because the plan does not renew', async () => {
+    editedNode('active', (method, url, body) => {
+      if (method !== 'GET' || url !== '/api/marketplace/plan') return;
+      body.renew = false;
+      for (const s of (body.topUps as { services: Json[] }).services) Object.assign(s, { limit: '0', limitTrac: '0', topUpAt: null });
+    });
+    const c = await render(plans());
+    await waitForText(c, 'Automatic top-ups are off');
+    expect(text(c, 'mkt-topups-off')).toBe('Automatic top-ups are off because the plan doesn\'t renew.');
+    expect(byTestId(c, 'mkt-plan-topups')).toBeNull();
+  });
+
+  it('says on the plan what top-ups may add, and what they may add to each scheduled epoch', async () => {
+    topUpsNode();
+    const c = await render(plans());
+    await waitForText(c, 'The node funds each epoch when it starts');
+    expect(text(c, 'mkt-plan-topups')).toBe('Automatic top-ups: up to 1 times each budget per epoch');
+    expect(text(c, 'mkt-pay-steps')).toContain('5 TRAC each, 25 TRAC in all, plus up to 25 TRAC in top-ups, from the buyer wallet, which holds 42.5 TRAC');
+  });
+
+  it('adds nothing for top-ups to a plan whose limit is 0', async () => {
+    editedNode('active', (method, url, body) => {
+      if (method === 'GET' && url === '/api/marketplace/plan') body.topUpLimit = 0;
+    });
+    const c = await render(plans());
+    await waitForText(c, 'The node funds each epoch when it starts');
+    expect(byTestId(c, 'mkt-plan-topups')).toBeNull();
+    expect(text(c, 'mkt-pay-steps')).toContain('5 TRAC each, 25 TRAC in all, from the buyer wallet, which holds 42.5 TRAC');
+  });
+
+  it('costs top-ups at most the limit times the value, less the paying source\'s discount, rounded up', () => {
+    expect(topUpCostMost(10n * TRAC, 1.5, 1_000)).toBe(135n * TRAC / 10n);
+    expect(topUpCostMost(5n * TRAC, 1)).toBe(5n * TRAC);
+    // A wei's share is never cut: 0.9999 of 3 wei is 3.
+    expect(topUpCostMost(3n, 0.9999)).toBe(3n);
+    expect(topUpCostMost(0n, 10, 500)).toBe(0n);
+  });
+
+  it('names the limit by its own sentence, and marks one the node does not take as invalid, pointing to the reason', async () => {
+    topUpsNode();
+    const c = await render(plans());
+    await waitForText(c, 'Epoch 665 starts, already funded');
+    await click(byTestId(c, 'mkt-change-plan'));
+    const input = () => byTestId(c, 'mkt-topup-limit') as HTMLInputElement;
+    expect(input().getAttribute('aria-label')).toBeNull();
+    expect(input().closest('label')?.textContent).toContain('Top up a budget automatically before it runs out, adding up to');
+    expect(input().getAttribute('aria-invalid')).toBeNull();
+    await type(input(), 'x');
+    expect(input().getAttribute('aria-invalid')).toBe('true');
+    const reason = c.ownerDocument.getElementById(input().getAttribute('aria-describedby') ?? '');
+    expect(reason?.textContent).toBe('The top-up limit is a number from 0 to 10, with at most four decimals');
+    await type(input(), '2');
+    expect(input().getAttribute('aria-invalid')).toBeNull();
+    expect(input().getAttribute('aria-describedby')).toBeNull();
   });
 
   it('sets the limit with the renewal, refuses one out of range or finer than four decimals, says what the confirmation tops up, and saves 0 to turn them off', async () => {
@@ -114,11 +180,16 @@ describe('marketplace automatic top-ups', () => {
     }
     await type(byTestId(c, 'mkt-topup-limit'), '2.5');
     await click(cont());
-    expect(text(c, 'mkt-gate-topups')).toBe('If this runs out, the node tops it up automatically, up to your monthly limit (2.5 times each budget\'s amount).');
+    // Who pays, and the most an epoch then costs; the running epoch takes the limit at once.
+    expect(text(c, 'mkt-gate-topups')).toBe('If a budget runs low, the node tops it up from the buyer wallet, adding up to 2.5 times its value per epoch. With top-ups, an epoch costs at most 17.5 TRAC instead of 5 TRAC.');
+    expect(text(c, 'mkt-gate-topups-now')).toBe('The limit applies from now, epoch 664 included.');
+    expect(text(c, 'mkt-confirm-gate')).toContain('With top-ups on, the node tops a budget up as it nears 95%, up to the limit you set.');
     await click(byTestId(c, 'mkt-gate-cancel'));
     await type(byTestId(c, 'mkt-topup-limit'), '0');
     await click(cont());
-    expect(text(c, 'mkt-gate-topups')).toBe('The node does not top it up automatically: when a budget runs out, its calls wait for a top-up you send, or for the next epoch.');
+    expect(text(c, 'mkt-gate-topups')).toBe('Automatic top-ups are off: when a budget runs out, its calls stop until you top it up or the next epoch starts.');
+    expect(byTestId(c, 'mkt-gate-topups-now')).toBeNull();
+    expect(text(c, 'mkt-confirm-gate')).toContain('Each budget stops at 95% of its value');
     await click(byTestId(c, 'mkt-gate-confirm'));
     await flush(50);
     const saved = savedPlans(writes);
@@ -136,11 +207,22 @@ describe('marketplace automatic top-ups', () => {
     await click(byTestId(c, 'mkt-renew')?.querySelector('input[type="checkbox"]'));
     expect(byTestId(c, 'mkt-topup-limit')).toBeNull();
     await click(byTestId(c, 'mkt-compose-continue'));
-    expect(text(c, 'mkt-gate-topups')).toBe('The node does not top it up automatically: when a budget runs out, its calls wait for a top-up you send, or for the next epoch.');
+    expect(text(c, 'mkt-gate-topups')).toBe('Automatic top-ups are off: when a budget runs out, its calls stop until you top it up or the next epoch starts.');
     await click(byTestId(c, 'mkt-gate-confirm'));
     await flush(50);
     const saved = savedPlans(writes);
     expect(saved).toHaveLength(1);
     expect((saved[0].body as { plan: Json }).plan).toMatchObject({ renew: false, topUpLimit: 3 });
+  });
+  it('costs a plan paid from an account at its discount, and names the source the running epoch\'s top-ups come from', async () => {
+    topUpsNode();
+    const c = await render(plans());
+    await waitForText(c, 'Epoch 665 starts, already funded');
+    await click(byTestId(c, 'mkt-change-plan'));
+    await click(byTestId(c, 'mkt-source-7'));
+    await click(byTestId(c, 'mkt-compose-continue'));
+    // Account 7 takes 10% off: 4.5 TRAC an epoch, and at most 4.5 more in top-ups.
+    expect(text(c, 'mkt-gate-topups')).toBe('If a budget runs low, the node tops it up from account 7, adding up to 1 times its value per epoch. With top-ups, an epoch costs at most 9 TRAC instead of 4.5 TRAC.');
+    expect(text(c, 'mkt-gate-topups-now')).toBe('The limit applies from now, epoch 664 included, whose top-ups come from the buyer wallet.');
   });
 });

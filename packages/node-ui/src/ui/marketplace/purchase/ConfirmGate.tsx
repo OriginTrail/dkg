@@ -5,16 +5,17 @@
 // and the epoch it pays, and says nothing is refunded. A plan change starts
 // with the next epoch and pays nothing now, unless the user also adds it to
 // the running epoch, at the cost it names. It says whether the node tops the
-// budgets up automatically, and up to what. Cancel, or Confirm, which sends
-// that same request.
+// budgets up automatically, up to what, from which source, and what an epoch
+// can then cost at most; a limit saved applies to the running epoch at once.
+// Cancel, or Confirm, which sends that same request.
 import React, { useState } from 'react';
 import { copy } from '../copy.generated.js';
-import type { CatalogAnswer, Funding, ServiceRequest, Subscription } from '../api/types.js';
+import type { CatalogAnswer, Funding, ServiceRequest, Source, SourceRequest, Subscription } from '../api/types.js';
 import { fmtHex, fmtTrac, modelName, sumWei, usdOf } from '../amounts.js';
 import { ErrorCard, refusalCopy, relAt, sellerName } from '../shared.js';
 import { StartChoiceField, type StartChoice } from '../parts/Confirm.js';
 import { priceText } from '../parts/price.js';
-import { DEFAULT_TOP_UP_LIMIT, type AddNow, type Confirming } from './model.js';
+import { DEFAULT_TOP_UP_LIMIT, topUpCostMost, type AddNow, type Confirming } from './model.js';
 import { serviceName } from '../parts/names.js';
 
 /**
@@ -32,6 +33,8 @@ export function addNowOf(services: ServiceRequest[], current: Subscription | nul
   }
   return out;
 }
+
+const sourceName = (s: Source | SourceRequest): string => (s.kind === 'account' ? copy('source.account', { id: s.accountId }) : copy('source.wallet'));
 
 export function ConfirmGate({ catalog, funding, confirming, busy, err, onConfirm, onCancel, current = null, endsAt = null }: {
   catalog: CatalogAnswer;
@@ -56,7 +59,7 @@ export function ConfirmGate({ catalog, funding, confirming, busy, err, onConfirm
   const preview = confirming.kind === 'fund' ? confirming.preview : null;
   const refusal = preview?.refusal ? refusalCopy(preview.refusal.code, preview.refusal.args) : null;
   const source = preview?.source.kind === 'account' ? copy('source.account', { id: preview.source.accountId }) : copy('source.wallet');
-  const planSource = plan.source.kind === 'account' ? copy('source.account', { id: plan.source.accountId }) : copy('source.wallet');
+  const planSource = sourceName(plan.source);
   // What a plan change could add now, at its value: an account's discount applies when the node sends it.
   const now = confirming.kind === 'plan' ? addNowOf(plan.services, current) : [];
   const nowCost = sumWei(now.map((s) => s.value));
@@ -67,6 +70,15 @@ export function ConfirmGate({ catalog, funding, confirming, busy, err, onConfirm
   // Automatic top-ups come with a plan that renews, up to its limit; 0 turns them off.
   const topUpLimit = plan.topUpLimit ?? DEFAULT_TOP_UP_LIMIT;
   const topsUp = plan.renew && topUpLimit > 0;
+  // What an epoch costs, and the most its top-ups add, at the discount of the source that pays both: the dry run's, or,
+  // for the plan alone, its account's as the node last read it (none read: the full value, the most it may cost).
+  const planAccount = plan.source.kind === 'account' ? plan.source.accountId : null;
+  const discountBps = preview ? preview.discountBps : (funding?.accounts.find((a) => a.accountId === planAccount)?.discountBps ?? 0);
+  const value = preview ? BigInt(preview.value) : sumWei(plan.services.map((s) => s.value));
+  const epochCost = preview ? BigInt(preview.cost) : topUpCostMost(value, 1, discountBps);
+  // The running epoch's subscription takes the limit at once, its top-ups paid from the source that funded it.
+  const runningSource = current ? sourceName(current.source) : null;
+  const nowKey = runningSource === planSource ? 'gate.topups.now' : 'gate.topups.now.source';
   const confirm = () => {
     if (confirming.kind === 'plan' && start === 'now' && current && now.length > 0) {
       const addNow: AddNow = { epoch: current.epoch, services: now, cost: nowCost.toString() };
@@ -115,8 +127,15 @@ export function ConfirmGate({ catalog, funding, confirming, busy, err, onConfirm
       )}
       {refusal && <div className="mkt-xs mkt-errline" data-copy={refusal.copyKey}>{refusal.message}</div>}
       <div className="mkt-muted mkt-xs" data-copy={plan.renew ? 'gate.renew' : 'gate.renew.off'}>{plan.renew ? copy('gate.renew', { n: plan.renewUntilEpoch ?? '—', from: confirming.fromEpoch }) : copy('gate.renew.off')}</div>
-      <div className="mkt-muted mkt-xs" data-testid="mkt-gate-topups" data-copy={topsUp ? 'gate.topups' : 'gate.topups.off'}>{topsUp ? copy('gate.topups', { times: topUpLimit }) : copy('gate.topups.off')}</div>
-      <p className="mkt-muted mkt-xs" data-copy="gate.note">{copy('gate.note')}</p>
+      <div className="mkt-muted mkt-xs" data-testid="mkt-gate-topups" data-copy={topsUp ? 'gate.topups' : 'gate.topups.off'}>
+        {topsUp
+          ? copy('gate.topups', { source: planSource, times: topUpLimit, max: fmtTrac(epochCost + topUpCostMost(value, topUpLimit, discountBps)), cost: fmtTrac(epochCost) })
+          : copy('gate.topups.off')}
+      </div>
+      {topsUp && current && (
+        <div className="mkt-muted mkt-xs" data-testid="mkt-gate-topups-now" data-copy={nowKey}>{copy(nowKey, { n: current.epoch, source: runningSource ?? '' })}</div>
+      )}
+      <p className="mkt-muted mkt-xs" data-copy={topsUp ? 'gate.note.topups' : 'gate.note'}>{copy(topsUp ? 'gate.note.topups' : 'gate.note')}</p>
       {err ? <ErrorCard err={err} onRetry={confirm} /> : null}
       <div className="mkt-fork mkt-gate-actions">
         <button type="button" className="ds-btn" data-copy="gate.cancel" data-testid="mkt-gate-cancel" onClick={onCancel} disabled={busy}>{copy('gate.cancel')}</button>

@@ -120,7 +120,7 @@ function Amounts({ line, fx, onChange }: { line: Line; fx: Fx; onChange: (l: Lin
   );
 }
 
-export function Composer({ catalog, funding, draft, onChange, fundsEpoch, endsAt }: {
+export function Composer({ catalog, funding, draft, onChange, fundsEpoch, endsAt, topUpReasonId }: {
   catalog: CatalogAnswer;
   funding: Funding | null;
   draft: Draft;
@@ -128,6 +128,8 @@ export function Composer({ catalog, funding, draft, onChange, fundsEpoch, endsAt
   /** False when the composer only saves the plan for its renewals. */
   fundsEpoch: boolean;
   endsAt: number | null;
+  /** The id of the reason Continue shows, while that reason is the top-up limit's. */
+  topUpReasonId?: string;
 }): React.ReactElement {
   const fx = catalog.fx;
   const set = (patch: Partial<Draft>) => onChange({ ...draft, ...patch });
@@ -233,8 +235,9 @@ export function Composer({ catalog, funding, draft, onChange, fundsEpoch, endsAt
         <>
           <label className="mkt-fork mkt-xs" data-testid="mkt-topup-limit-row">
             <span data-copy="composer.topup">{copy('composer.topup')}</span>{' '}
-            <input className="ds-input ds-sm mkt-input mkt-input--short mkt-mono" inputMode="decimal" value={draft.topUpLimit} aria-label={copy('composer.topup.limit')} data-testid="mkt-topup-limit"
-              onChange={(e) => set({ topUpLimit: e.target.value })} />{' '}
+            {/* Named by its label's own sentence; while it holds no limit the node takes, it says so, and points to the reason. */}
+            <input className="ds-input ds-sm mkt-input mkt-input--short mkt-mono" inputMode="decimal" value={draft.topUpLimit} data-testid="mkt-topup-limit"
+              aria-invalid={topUpLimitOf(draft) === null || undefined} aria-describedby={topUpReasonId} onChange={(e) => set({ topUpLimit: e.target.value })} />{' '}
             <span data-copy="composer.topup.times">{copy('composer.topup.times')}</span>
           </label>
           <p className="mkt-muted mkt-xs" data-copy="composer.topup.note">{copy('composer.topup.note')}</p>

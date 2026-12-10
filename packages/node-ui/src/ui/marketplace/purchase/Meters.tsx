@@ -4,7 +4,8 @@
 // fork: top up, or wait for the next epoch. Each budget's pace comes from
 // this node's own calls. With the node's automatic top-ups: each budget's
 // top-ups this epoch against its limit, when the next is expected, and the
-// last one's refusal.
+// last one's refusal, with what to do about it: the node sends no other until
+// a budget's value changes, as a top-up by hand changes it.
 import React, { useMemo } from 'react';
 import { copy, type CopyKey } from '../copy.generated.js';
 import type { Budget, BudgetTopUps, Call, CatalogAnswer, Plan, Subscription } from '../api/types.js';
@@ -21,6 +22,8 @@ const callsOf = (b: Budget): boolean => b.serviceClass === 'query';
 const atCeiling = (b: Budget): boolean => BigInt(b.used) + BigInt(b.held) >= BigInt(b.softCeiling);
 /** A top-up the node expects to send within the minute: one it is sending now. */
 const NOW_MS = 60_000;
+/** A reason set after a colon: lower-case, unless its first word is one such as TRAC. */
+const midSentence = (s: string): string => s.replace(/^[A-Z](?=[a-z])/, (c) => c.toLowerCase());
 
 function Spark({ series }: { series: number[] }): React.ReactElement {
   const max = Math.max(...series, 1);
@@ -52,7 +55,10 @@ export function Meters({ subscription: s, catalog, plan, calls, onTopUp, nowMs =
   const auto = plan?.topUps?.epoch === s.epoch ? plan.topUps : null;
   const autoOf = (serviceId: string): BudgetTopUps | null => auto?.services.find((t) => t.serviceId.toLowerCase() === serviceId.toLowerCase()) ?? null;
   const autoOff = !!auto && auto.services.every((t) => BigInt(t.limit) === 0n);
-  const autoRefusal = auto?.refusal ? refusalCopy(auto.refusal, auto.refusalArgs) : null;
+  // The last top-up's refusal: one whose outcome the node cannot tell yet, the buyer wallet short of TRAC, or another.
+  const refusedKey: CopyKey | null = !auto?.refusal ? null : auto.refusal === 'TopUpOutcomeUnknown' ? 'meter.topups.unknown'
+    : auto.refusal === 'ERC20InsufficientBalance' ? 'meter.topups.refused.trac' : 'meter.topups.refused';
+  const offKey: CopyKey = plan && !plan.renew ? 'meter.topups.off.renew' : 'meter.topups.off';
   const value = sumWei(s.budgets.map((b) => b.value));
   const landed = pctOf(sumWei(s.budgets.map((b) => b.used)), value);
   const held = pctOf(sumWei(s.budgets.map((b) => b.held)), value);
@@ -74,8 +80,12 @@ export function Meters({ subscription: s, catalog, plan, calls, onTopUp, nowMs =
         <span className="mkt-sec" data-copy="meter.resets">{copy('meter.resets', { t: relAt(s.endsAt, nowMs) })}</span>
       </div>
       <p className="mkt-muted mkt-xs" data-copy="meter.summary.note">{copy('meter.summary.note', { value: fmtTrac(value), cost: fmtTrac(s.cost), source: s.source.kind === 'account' ? copy('source.account', { id: s.source.accountId }) : copy('source.wallet') })}</p>
-      {autoOff && <p className="mkt-muted mkt-xs" data-testid="mkt-topups-off" data-copy="meter.topups.off">{copy('meter.topups.off')}</p>}
-      {autoRefusal && <div className="mkt-xs mkt-errline" data-testid="mkt-topups-refused" data-copy={autoRefusal.copyKey}>{auto?.refusal === 'TopUpOutcomeUnknown' ? copy('meter.topups.unknown') : copy('meter.topups.refused', { reason: autoRefusal.message })}</div>}
+      {autoOff && <p className="mkt-muted mkt-xs" data-testid="mkt-topups-off" data-copy={offKey}>{copy(offKey)}</p>}
+      {refusedKey && (
+        <div className="mkt-xs mkt-errline" data-testid="mkt-topups-refused" data-copy={refusedKey}>
+          {copy(refusedKey, { reason: midSentence(refusalCopy(auto?.refusal, auto?.refusalArgs).message) })}
+        </div>
+      )}
       {s.budgets.map((b) => {
         const usedPct = pctOf(b.used, b.value);
         const heldPct = pctOf(b.held, b.value);

@@ -9,7 +9,7 @@
 // plan in confirmation order, whether or not this form is still on show. The
 // form keeps its draft and shows what the coordinator holds for the
 // confirmation it made.
-import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import React, { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
 import { copy } from '../copy.generated.js';
 import { marketplaceApi } from '../api/client.js';
 import type { CatalogAnswer, Funding, FundingRequest, PlanRequest, Source, Subscription } from '../api/types.js';
@@ -132,6 +132,7 @@ export function FundFlow({ catalog, funding, initial, fundsEpoch, onboarding, on
   const continueKey = !services ? 'composer.empty' : fundsEpoch && !draft.epoch ? 'composer.epoch.pick' : !renewOk ? 'composer.renew.invalid'
     : !topUpOk ? 'composer.topup.invalid' : fundsEpoch && shown?.refusal ? 'composer.refused' : null;
   const canContinue = !!request && !continueKey && (!fundsEpoch || !!dryRun.current);
+  const reasonId = useId();
 
   const planOf = (r: FundingRequest): PlanRequest => ({
     services: r.services, source: r.source, renew: draft.renew, ...(draft.renew ? { renewUntilEpoch: renewUntil } : {}),
@@ -196,7 +197,8 @@ export function FundFlow({ catalog, funding, initial, fundsEpoch, onboarding, on
       {onboarding && <ProgressSteps step={view === 'done' ? 3 : 2} sub={gate?.busy || view === 'unknown' ? 'sending' : gate ? 'confirm' : null} />}
       {composing && (
         <>
-          <Composer catalog={catalog} funding={funding} draft={draft} onChange={setDraft} fundsEpoch={fundsEpoch} endsAt={endsAt} />
+          <Composer catalog={catalog} funding={funding} draft={draft} onChange={setDraft} fundsEpoch={fundsEpoch} endsAt={endsAt}
+            topUpReasonId={continueKey === 'composer.topup.invalid' ? reasonId : undefined} />
           <div className="ds-card mkt-card" data-testid="mkt-compose-actions">
             {fundsEpoch && <PreviewLine preview={shown} err={dryRun.err} busy={dryRun.busy} />}
             <div className="mkt-fork">
@@ -204,7 +206,7 @@ export function FundFlow({ catalog, funding, initial, fundsEpoch, onboarding, on
               <button type="button" className="ds-btn ds-primary" data-testid="mkt-compose-continue" data-copy="composer.continue"
                 disabled={!canContinue} title={continueKey ? copy(continueKey) : fundsEpoch && dryRun.busy ? copy('composer.preview.updating') : undefined}
                 onClick={toConfirm}>{copy('composer.continue')}</button>
-              {continueKey && <span className="mkt-muted mkt-xs" data-copy={continueKey}>{copy(continueKey)}</span>}
+              {continueKey && <span id={reasonId} className="mkt-muted mkt-xs" data-copy={continueKey}>{copy(continueKey)}</span>}
             </div>
           </div>
         </>
