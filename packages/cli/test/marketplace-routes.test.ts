@@ -224,7 +224,7 @@ describe('the catalog routes', () => {
     await refused.stop();
   });
 
-  it("give the buyer's automatic top-ups the gateway's calls when the gateway starts", async () => {
+  it("give the buyer's automatic top-ups the gateway's calls once the gateway has looked which landed", async () => {
     const { epoch } = await chain.getEpochTimes();
     await chain.approveServiceSubscriptionsWallet(10n ** 24n);
     await chain.fundFromWallet({
@@ -235,8 +235,15 @@ describe('the catalog routes', () => {
     // Without the node's calls, the buyer cannot tell when a budget runs low: the plan shows no top-ups.
     expect((await api('GET', '/api/marketplace/plan')).body).not.toHaveProperty('topUps');
     const agentStub = { sendMarketplaceMessage: vi.fn(), subscribeToContextGraph: vi.fn(), query: vi.fn(async () => ({ bindings: [] })) };
+    // The gateway's first tick waits: until it has looked which calls landed, the buyer has none of them.
+    let release!: () => void;
+    const first = vi.spyOn(Gateway.prototype, 'tick').mockImplementationOnce(() => new Promise<void>((resolve) => { release = resolve; }));
     const started = await startMarketplaceGateway({ config: { marketplace: {} }, agent: agentStub, buyer: buyer!, dataDir: dir, log: vi.fn() });
-    // Once the gateway has looked which of the node's calls landed.
+    expect(first).toHaveBeenCalledTimes(1);
+    expect((await api('GET', '/api/marketplace/plan')).body).not.toHaveProperty('topUps');
+    first.mockRestore();
+    release();
+    await started.tick();
     await started.looked;
     expect((await api('GET', '/api/marketplace/plan')).body).toMatchObject({
       topUps: { epoch, services: [{ serviceId: A, own: String(10n * TRAC), toppedUp: '0', limit: String(10n * TRAC) }] },

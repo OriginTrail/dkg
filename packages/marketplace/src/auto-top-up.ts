@@ -35,7 +35,7 @@
  *   stop time, when little could use it.
  */
 import type { EpochTimes, MarketplaceChainAdapter, ServiceBudget } from '@origintrail-official/dkg-chain';
-import { exposureOf, SOFT_CEILING_PERCENT, type HeldReceipt } from './gateway-book.js';
+import { exposureOf, isKept, SOFT_CEILING_PERCENT, type HeldReceipt } from './gateway-book.js';
 
 /** By default, a budget's automatic top-ups add at most its own amount once more in an epoch. */
 export const DEFAULT_TOP_UP_LIMIT = 1;
@@ -59,7 +59,10 @@ export interface BudgetUse {
   used: bigint;
   /** What this node's calls on it may cost beyond `used`: those the gateway has not seen land, each counted once. */
   held: bigint;
-  /** What this node's calls on it issued within the last lead time may cost, at most `used` and `held` together. */
+  /**
+   * What this node's calls on it issued within the last lead time cost or may cost: those seen landed without a checked
+   * receipt together no more than the chain shows landed beyond the receipts; all of them at most `used` and `held`.
+   */
   recent: bigint;
   /** The most one of this node's calls on it this epoch could cost; 0 when it had none. */
   largestCall: bigint;
@@ -237,7 +240,13 @@ export async function budgetUses(
     const waiting = costOf(mine.filter((c) => unseen.has(c.callId)));
     // All of them less what landed, and never more than those the gateway has not seen land.
     const held = made <= used ? 0n : made - used < waiting ? made - used : waiting;
-    const recent = costOf(mine.filter((c) => c.request.issuedAt >= since));
+    // A call seen landed without a checked receipt cost what the chain does not say: the last lead time's count
+    // together no more than what landed beyond the receipts of the calls seen landed.
+    const blind = (c: HeldReceipt) => !unseen.has(c.callId) && !isKept(c);
+    const beyond = used - costOf(mine.filter((c) => !unseen.has(c.callId) && isKept(c)));
+    const window = mine.filter((c) => c.request.issuedAt >= since);
+    const windowBlind = costOf(window.filter(blind));
+    const recent = costOf(window.filter((c) => !blind(c))) + (beyond <= 0n ? 0n : windowBlind < beyond ? windowBlind : beyond);
     return {
       serviceId,
       value: b.value,

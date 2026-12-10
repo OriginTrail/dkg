@@ -215,6 +215,9 @@ describe('what the decision reads of a budget', () => {
     callId: `c${n}`, epoch: 1, subscriptionId: id, budgetIndex: 0, seller: '1', keyId: 'k',
     request: { issuedAt: n, maxValueWei: value.toString() }, signature: '0x', state: 'open',
   }) as unknown as HeldReceipt;
+  /** One of this node's calls answered, at most `most`, its checked receipt at `value`. */
+  const kept = (n: number, most: bigint, value: bigint) =>
+    ({ ...call(n, most), state: 'held', receipt: { valueWei: value.toString() } }) as unknown as HeldReceipt;
   /** The budget as the decision reads it, with `landed` landed on chain, the node's calls `made`, and those the gateway saw land. */
   const read = async (landed: bigint, made: readonly HeldReceipt[], seen: readonly HeldReceipt[] = []) => (await budgetUses(
     { budgetLeft: async () => budget.value - landed },
@@ -237,8 +240,7 @@ describe('what the decision reads of a budget', () => {
 
   it('counts an answered call at its receipt, and at its request’s most only as the largest call', async () => {
     // Nine answered calls in the last lead time, each up to 10 TRAC, charged 1 TRAC.
-    const kept = (n: number) => ({ ...call(n, 10n * TRAC), state: 'held', receipt: { valueWei: TRAC.toString() } }) as unknown as HeldReceipt;
-    const calls = Array.from({ length: 9 }, (_, n) => kept(DAY + n));
+    const calls = Array.from({ length: 9 }, (_, n) => kept(DAY + n, 10n * TRAC, TRAC));
     const before = await read(0n, calls);
     expect(before).toMatchObject({ used: 0n, held: 9n * TRAC, recent: 9n * TRAC, largestCall: 10n * TRAC });
     // 9 TRAC a day on a 100 TRAC budget lasts the epoch; at their most it would be due.
@@ -246,6 +248,17 @@ describe('what the decision reads of a budget', () => {
     expect(decideTopUps([{ ...before, held: 90n * TRAC }], times(), undefined).additions).toHaveLength(1);
     // Landed and seen: the chain's 9 TRAC, nothing held.
     expect(await read(9n * TRAC, calls, calls)).toMatchObject({ used: 9n * TRAC, held: 0n, recent: 9n * TRAC, largestCall: 10n * TRAC });
+  });
+
+  it('counts the last lead time’s calls seen landed without a receipt at no more than landed beyond the receipts', async () => {
+    // 50 TRAC answered and landed before the last lead time; then two calls without an answer, each up to 30 TRAC,
+    // that landed for 0.1 TRAC each.
+    const calls = [...Array.from({ length: 50 }, (_, n) => kept(n, 10n * TRAC, TRAC)), call(DAY, 30n * TRAC), call(DAY + 1, 30n * TRAC)];
+    const landed = 50n * TRAC + TRAC / 5n;
+    const seen = await read(landed, calls, calls);
+    expect(seen).toMatchObject({ used: landed, held: 0n, recent: TRAC / 5n, largestCall: 30n * TRAC });
+    // It lasts the epoch at that rate: nothing to add.
+    expect(decideTopUps([seen], times(), undefined).additions).toEqual([]);
   });
 
   it('counts a call the gateway saw land as the chain shows it, not at the most it could have cost', async () => {
