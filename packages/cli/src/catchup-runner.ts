@@ -659,6 +659,7 @@ export interface CatchupRunner extends CatchupExecutionRunner {
 }
 
 type PendingRun = {
+  readonly sharedMemorySession: ReturnType<DKGAgent['createSharedMemoryCatchupSession']>;
   resolve: (value: CatchupJobResult) => void;
   reject: (error: Error) => void;
 };
@@ -670,7 +671,7 @@ type PendingInvoke = {
 
 type WorkerMessage =
   | { type: 'run-result'; runId: number; result?: CatchupJobResult; error?: string }
-  | { type: 'invoke'; invokeId: number; method: string; args: unknown[] };
+  | { type: 'invoke'; runId: number; invokeId: number; method: string; args: unknown[] };
 
 export function createCatchupRunner(agent: DKGAgent): CatchupRunner {
   return withCatchupPreparation(agent, new WorkerCatchupRunner(agent));
@@ -702,10 +703,8 @@ class WorkerCatchupRunner implements CatchupExecutionRunner {
   private readonly pendingRuns = new Map<number, PendingRun>();
   /** Set once the worker dies; every later run fails fast instead of hanging. */
   private workerFailure: Error | undefined;
-  private readonly sharedMemorySession: ReturnType<DKGAgent['createSharedMemoryCatchupSession']>;
 
   constructor(private readonly agent: DKGAgent) {
-    this.sharedMemorySession = agent.createSharedMemoryCatchupSession();
     const jsWorkerUrl = new URL('./catchup-runner-worker-impl.js', import.meta.url);
     const tsWorkerUrl = new URL('./catchup-runner-worker-impl.ts', import.meta.url);
     const workerUrl = existsSync(fileURLToPath(jsWorkerUrl)) ? jsWorkerUrl : tsWorkerUrl;
@@ -715,6 +714,7 @@ class WorkerCatchupRunner implements CatchupExecutionRunner {
         const pending = this.pendingRuns.get(message.runId);
         if (!pending) return;
         this.pendingRuns.delete(message.runId);
+        pending.sharedMemorySession.close();
         if (message.error) pending.reject(new Error(message.error));
         else pending.resolve(message.result as CatchupJobResult);
         return;
@@ -742,18 +742,19 @@ class WorkerCatchupRunner implements CatchupExecutionRunner {
   /** Latch the terminal failure and settle everything waiting on the worker. */
   private fail(error: Error): void {
     this.workerFailure ??= error;
-    this.sharedMemorySession.close();
     const pending = [...this.pendingRuns.values()];
     this.pendingRuns.clear();
-    for (const run of pending) run.reject(error);
+    for (const run of pending) { run.sharedMemorySession.close(); run.reject(error); }
   }
 
   run(request: CatchupExecutionRequest): Promise<CatchupJobResult> {
     if (this.workerFailure) return Promise.reject(this.workerFailure);
     const runId = this.nextRunId++;
     return new Promise<CatchupJobResult>((resolve, reject) => {
-      this.pendingRuns.set(runId, { resolve, reject });
-      this.worker.postMessage({
+      const sharedMemorySession = this.agent.createSharedMemoryCatchupSession();
+      this.pendingRuns.set(runId, { resolve, reject, sharedMemorySession });
+      try {
+        this.worker.postMessage({
         type: 'run',
         runId,
         request: {
@@ -762,18 +763,25 @@ class WorkerCatchupRunner implements CatchupExecutionRunner {
           graphOwnedDurableRecovery:
             typeof this.agent.syncDurableRecoveryContextGraph === 'function',
         },
-      });
+        });
+      } catch (error) {
+        this.pendingRuns.delete(runId);
+        sharedMemorySession.close();
+        reject(error);
+      }
     });
   }
 
   async close(): Promise<void> {
-    this.sharedMemorySession.close();
+    for (const pending of this.pendingRuns.values()) pending.sharedMemorySession.close();
     await this.worker.terminate();
   }
 
   private async handleInvoke(message: Extract<WorkerMessage, { type: 'invoke' }>): Promise<void> {
     try {
-      const result = await this.invokeAgent(message.method, message.args);
+      const pending = this.pendingRuns.get(message.runId);
+      if (!pending) throw new Error('Catch-up invocation has no active run');
+      const result = await this.invokeAgent(message.method, message.args, pending.sharedMemorySession);
       this.worker.postMessage({ type: 'invoke-result', invokeId: message.invokeId, result });
     } catch (error) {
       this.worker.postMessage({
@@ -784,12 +792,12 @@ class WorkerCatchupRunner implements CatchupExecutionRunner {
     }
   }
 
-  private async invokeAgent(method: string, args: unknown[]): Promise<unknown> {
+  private async invokeAgent(method: string, args: unknown[], sharedMemorySession: PendingRun['sharedMemorySession']): Promise<unknown> {
     const agent = this.agent as any;
     switch (method) {
       case 'prepareCatchup': {
         const [contextGraphId, includeSharedMemory = true] = args as [string, boolean?];
-        if (includeSharedMemory) this.sharedMemorySession.begin(contextGraphId);
+        if (includeSharedMemory) sharedMemorySession.begin(contextGraphId);
         const isPrivateContextGraph = await agent.isPrivateContextGraph(contextGraphId);
         // ONE resolution, two notions. Ranking uses whatever peer is available;
         // letting one peer's answer stand for the whole graph requires the
@@ -905,7 +913,7 @@ class WorkerCatchupRunner implements CatchupExecutionRunner {
           ),
         };
         // Structured-clone input selects a lane only with literal true.
-        return this.sharedMemorySession.run(peerId, contextGraphId, admission, selected === true);
+        return sharedMemorySession.run(peerId, contextGraphId, admission, selected === true);
       }
       case 'logCatchupPass': {
         // The pass loop runs inside the Worker, which has no logger of its own,

@@ -627,10 +627,11 @@ export function createSelectedSwmMetaFetcher(options: {
               timedOut: false,
             },
             continuationYielded: false,
+            completeFromOffsetZero: true,
           };
         }
         const result = await fetchRetained(request, state, true);
-        return { result, continuationYielded: !state.completed };
+        return { result, continuationYielded: !state.completed, ...(state.completed ? { completeFromOffsetZero: true as const } : {}) };
       } finally {
         activeContextGraphs.delete(request.contextGraphId);
         pruneExpiredStates();

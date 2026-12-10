@@ -124,6 +124,7 @@ export async function runWorkerCatchup(
   return new Promise<CatchupJobResult>((resolve, reject) => {
     fakeCatchupParentPort.onPosted = (message: any) => {
       if (message.type === 'invoke') {
+        if (message.runId !== runId) { reject(new Error('Worker invoke lost its owning run')); return; }
         handler(message.method, message.args).then(
           (result) => fakeCatchupParentPort.emitMessage({
             type: 'invoke-result',

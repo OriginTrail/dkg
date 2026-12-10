@@ -1,3 +1,4 @@
+import { FrozenSharedMemoryManifestRun } from './sync/requester/frozen-shared-memory-manifest.js';
 import { createSharedMemoryCatchupSession } from './shared-memory-catchup-session.js';
 import { backgroundWorkRetirementOf } from './background-work-retirement.js';
 import { persistJoinApprovalTransaction } from './join-approval-persistence.js';
@@ -636,6 +637,8 @@ function resolveAgentSyncGlobalBackpressure(config: ResolvedDKGAgentConfig) {
 }
 
 interface SharedMemorySyncFromPeerOptions {
+  /** Owned by one catch-up run; never shared across independent fresh snapshots. */
+  manifestRun?: FrozenSharedMemoryManifestRun;
   stopOnBackoffWorthyFailure?: boolean;
   sharedMemorySyncPlan?: SharedMemorySyncContextGraphPlan;
   /** Admission override for foreground catch-up. */
@@ -6276,6 +6279,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           stopOnBackoffWorthyFailure,
           mode,
           freshSnapshot: options?.freshSnapshot,
+          manifestRun: options?.manifestRun,
         });
       };
 
@@ -6536,7 +6540,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     ), {
       scope: 'shared-memory',
       source: options?.source,
-      fresh: options?.freshSnapshot,
+      // Run-owned manifests must never be shared with an independent catch-up.
+      fresh: options?.freshSnapshot || options?.manifestRun !== undefined,
     });
   }
 
@@ -6922,6 +6927,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         snapshotPhaseBytesReceived: 0,
       },
     };
+    const manifestRun = new FrozenSharedMemoryManifestRun();
+    try {
     const passTracker = new SwmCatchupPassTracker<SwmSnapshotCoverage>();
 
     if (DEBUG_SYNC_PROGRESS) {
@@ -7005,7 +7012,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
                 ({ priority, source }) => this.syncSharedMemoryFromPeerDetailed(
                   remotePeerId,
                   [contextGraphId],
-                  { ...(priority === undefined ? {} : { priority }), source },
+                  { ...(priority === undefined ? {} : { priority }), source, manifestRun },
                 ).catch(emptyShared),
                 { sourceOverride: stats?.sourceOverride },
               )
@@ -7034,7 +7041,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             syncSharedMemory: ({ priority, source }) => this.syncSharedMemoryFromPeerDetailed(
               remotePeerId,
               [contextGraphId],
-              { ...(priority === undefined ? {} : { priority }), source },
+              { ...(priority === undefined ? {} : { priority }), source, manifestRun },
             ).catch(emptyShared),
           });
         },
@@ -7258,7 +7265,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
                   ({ priority, source }) => this.syncSharedMemoryFromPeerDetailed(
                     remotePeerId,
                     [contextGraphId],
-                    { ...(priority === undefined ? {} : { priority }), source },
+                    { ...(priority === undefined ? {} : { priority }), source, manifestRun },
                   ).catch(emptyShared),
                   { sourceOverride: stats?.sourceOverride },
                 );
@@ -7336,6 +7343,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       deniedPeers: accessDeniedPeers.size,
       diagnostics,
     };
+    } finally { manifestRun.close(); }
   }
 
   async primeCatchupConnections(this: DKGAgent): Promise<void> {

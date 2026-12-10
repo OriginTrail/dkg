@@ -1,3 +1,4 @@
+import type { FrozenSharedMemoryManifestRun } from './frozen-shared-memory-manifest.js';
 // SPDX-License-Identifier: Apache-2.0
 
 /** Stable public/private target executor for graph-complete SWM recovery. */
@@ -106,6 +107,7 @@ export interface SwmTargetExecutorPortsV1 {
 }
 
 interface PublicSwmTargetBaseV1 {
+  readonly manifestRun?: FrozenSharedMemoryManifestRun;
   readonly ctx: OperationContext;
   readonly remotePeerId: string;
   readonly contextGraphId: string;
@@ -300,6 +302,7 @@ export class SwmTargetExecutorV1 {
     const snapshots = { wrote: false };
     return runSharedMemorySync({
       mode,
+      manifestRun: target.manifestRun,
       freshSnapshot: target.freshSnapshot,
       ctx: target.ctx,
       remotePeerId: target.remotePeerId,

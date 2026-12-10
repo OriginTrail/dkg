@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { normalizeCatchupSharedMemoryResult, type CatchupSharedMemoryRpcResult, type CatchupSharedMemoryPlane, type CatchupSharedMemoryPolicy } from './catchup-shared-memory-result.js';
 import { parentPort } from 'node:worker_threads';
 import {
@@ -47,6 +48,7 @@ type InvokeResultMessage = {
   error?: string;
 };
 
+const currentRun = new AsyncLocalStorage<number>();
 let nextInvokeId = 0;
 const pendingInvokes = new Map<number, {
   resolve: (value: any) => void;
@@ -56,7 +58,7 @@ const pendingInvokes = new Map<number, {
 parentPort!.on('message', async (message: any) => {
   if (message.type === 'run') {
     try {
-      const result = await runCatchup(message.request as CatchupExecutionRequest);
+      const result = await currentRun.run(message.runId, () => runCatchup(message.request as CatchupExecutionRequest));
       parentPort!.postMessage({ type: 'run-result', runId: message.runId, result });
     } catch (error) {
       parentPort!.postMessage({
@@ -860,9 +862,11 @@ async function runCatchup(request: CatchupExecutionRequest): Promise<CatchupJobR
 }
 
 function invoke<T>(method: string, ...args: unknown[]): Promise<T> {
+  const runId = currentRun.getStore();
+  if (runId === undefined) return Promise.reject(new Error('Catch-up RPC has no owning run'));
   const invokeId = nextInvokeId++;
   return new Promise<T>((resolve, reject) => {
     pendingInvokes.set(invokeId, { resolve, reject });
-    parentPort!.postMessage({ type: 'invoke', invokeId, method, args });
+    parentPort!.postMessage({ type: 'invoke', runId, invokeId, method, args });
   });
 }

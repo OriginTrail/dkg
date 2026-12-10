@@ -1,10 +1,11 @@
+import { FrozenSharedMemoryManifestRun } from './sync/requester/frozen-shared-memory-manifest.js';
 import type { SharedMemorySyncExecution, SelectedSharedMemoryRequestedScope } from './sync/shared-memory-freshness.js';
 import type { SyncAdmissionSource } from './sync/policy.js';
 import { SelectedLaneActivationWait, legacySharedMemoryLaneAllowed, selectedSharedMemoryLaneActive,
   type SelectedLaneAuthorityPort } from './catchup-selected-lane.js';
 
 type Admission = { readonly priority?: number; readonly source?: SyncAdmissionSource };
-type ExecutionOptions = Admission & (
+type ExecutionOptions = Admission & { readonly manifestRun?: FrozenSharedMemoryManifestRun } & (
   | { readonly selectedSwmPriority?: false }
   | { readonly selectedSwmPriority: true; readonly requestedScope: SelectedSharedMemoryRequestedScope }
 );
@@ -22,6 +23,7 @@ export function createSharedMemoryCatchupSession(agent: SharedMemoryCatchupPort,
     log,
   };
   const wait = new SelectedLaneActivationWait();
+  const manifestRun = new FrozenSharedMemoryManifestRun();
   let closed = false;
   const refused = (inactive = false): SharedMemoryCatchupExecution => ({
     kind: 'catchup-plane-not-attempted', reason: 'selected-lane-refused',
@@ -29,9 +31,9 @@ export function createSharedMemoryCatchupSession(agent: SharedMemoryCatchupPort,
   });
   return {
     begin: (contextGraphId: string) => { if (!closed) wait.begin(contextGraphId); },
-    close: () => { closed = true; wait.close(); },
+    close: () => { closed = true; wait.close(); manifestRun.close(); },
     async run(peerId: string, contextGraphId: string, admission: Admission, selected: boolean): Promise<SharedMemoryCatchupExecution> {
-      const ordinary = () => agent.syncSharedMemoryFromPeerDetailedExecution(peerId, [contextGraphId], admission);
+      const ordinary = () => agent.syncSharedMemoryFromPeerDetailedExecution(peerId, [contextGraphId], { ...admission, manifestRun });
       if (closed) return refused();
       if (!selected) return ordinary();
       if (!selectedSharedMemoryLaneActive(authority, contextGraphId)) {
@@ -41,7 +43,7 @@ export function createSharedMemoryCatchupSession(agent: SharedMemoryCatchupPort,
       if (closed) return refused();
       try {
         const execution = await agent.syncSharedMemoryFromPeerDetailedExecution(peerId, [contextGraphId], {
-          ...admission, selectedSwmPriority: true,
+          ...admission, manifestRun, selectedSwmPriority: true,
           requestedScope: { kind: 'selected-public', targets: [{ contextGraphId, lane: 'selected-public' }] },
         });
         if (execution.kind !== 'selected-shared-memory') throw new Error('Selected shared-memory execution returned an ordinary result');

@@ -1,3 +1,4 @@
+import { FrozenSharedMemoryManifestRun } from '../src/sync/requester/frozen-shared-memory-manifest.js';
 import { TEST_SNAPSHOT_STORAGE } from '../../../scripts/testing/snapshot-storage.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -27,6 +28,36 @@ describe('SWM snapshot catch-up sync', () => {
       await agent.store.close().catch(() => {});
     }));
     await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+  });
+
+  it.each([false, true])('measures continuation replay with a run-owned manifest (frozen=%s)', async frozen => {
+    const nodeADataDir = await tempDataDir(); const nodeBDataDir = await tempDataDir();
+    const nodeA = await createAgent(nodeADataDir, 'MeasuredA'); const nodeB = await createAgent(nodeBDataDir, 'MeasuredB');
+    const snapshots = new FileWorkspacePublicSnapshotStore(join(nodeADataDir, 'swm-public-snapshots'), undefined, TEST_SNAPSHOT_STORAGE);
+    await nodeA.publisher.writeToWorkspace(CONTEXT_GRAPH, Array.from({ length: 256 }, (_, i) => ({
+      subject: ENTITY, predicate: `urn:field:${i}`, object: `"payload-${i}"`, graph: '',
+    })), { publisherPeerId: 'peer-a' });
+    const options = { omitSnapshots: true }; installSharedMemorySyncMock(nodeB, nodeA, snapshots, options);
+    const manifestRun = frozen ? new FrozenSharedMemoryManifestRun() : undefined;
+    const rounds = [];
+    for (let pass = 0; pass < 3; pass++) {
+      if (pass === 2) options.omitSnapshots = false;
+      rounds.push(await nodeB.syncSharedMemoryFromPeerDetailed(REMOTE_PEER, [CONTEXT_GRAPH], { manifestRun }));
+    }
+    console.log('GH2078 measured replay/snapshot bytes', JSON.stringify(rounds.map(r => ({ replay: r.replayPhaseBytesReceived, snapshot: r.snapshotPhaseBytesReceived, coverage: r.swmCoverage }))));
+    expect(rounds[2]!.snapshotPhaseBytesReceived).toBeGreaterThan(0);
+    expect(rounds[0]!.replayPhaseBytesReceived).toBeGreaterThan(0);
+    expect(rounds.slice(1).map(round => round.replayPhaseBytesReceived)).toEqual(frozen ? [0, 0] : [rounds[0]!.replayPhaseBytesReceived, rounds[0]!.replayPhaseBytesReceived]);
+    if (manifestRun) {
+      const fresh = await nodeB.syncSharedMemoryFromPeerDetailed(REMOTE_PEER, [CONTEXT_GRAPH], { manifestRun, freshSnapshot: true });
+      expect(fresh.replayPhaseBytesReceived).toBeGreaterThan(0);
+      const afterFresh = await nodeB.syncSharedMemoryFromPeerDetailed(REMOTE_PEER, [CONTEXT_GRAPH], { manifestRun });
+      expect(afterFresh.replayPhaseBytesReceived).toBeGreaterThan(0); // a fresh call clears rather than repopulates the frozen walk
+      const otherRun = new FrozenSharedMemoryManifestRun();
+      const independent = await nodeB.syncSharedMemoryFromPeerDetailed(REMOTE_PEER, [CONTEXT_GRAPH], { manifestRun: otherRun });
+      expect(independent.replayPhaseBytesReceived).toBeGreaterThan(0); otherRun.close();
+    }
+    manifestRun?.close();
   });
 
   it('syncs disk public snapshots before inserting publicSnapshotRef metadata', async () => {

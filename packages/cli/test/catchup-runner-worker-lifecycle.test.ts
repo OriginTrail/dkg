@@ -106,6 +106,32 @@ describe('WorkerCatchupRunner lifecycle', () => {
     await run; await runner.close();
   });
 
+  it('owns a separate session for concurrent jobs and closes only the completed job', async () => {
+    const sessions: Array<{ begin: ReturnType<typeof vi.fn>; run: ReturnType<typeof vi.fn>; close: ReturnType<typeof vi.fn> }> = [];
+    const create = vi.fn(() => {
+      const session = { begin: vi.fn(), run: vi.fn(async () => ({ kind: 'ordinary-shared-memory', shared: {} })), close: vi.fn() };
+      sessions.push(session); return session;
+    });
+    const runner = createCatchupRunner({ ...stubAgent, createSharedMemoryCatchupSession: create } as unknown as DKGAgent);
+    const first = runner.run({ contextGraphId: 'same-cg', includeSharedMemory: true });
+    const second = runner.run({ contextGraphId: 'same-cg', includeSharedMemory: true });
+    await new Promise(resolve => setImmediate(resolve));
+    expect(sessions).toHaveLength(2);
+    for (const runId of [1, 0]) workerControl.FakeWorker.emitToRunner({
+      type: 'invoke', runId, invokeId: runId, method: 'syncSharedMemory', args: ['peer', 'same-cg', 2000, 'catchup-foreground'],
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    expect(sessions[0].run).toHaveBeenCalledOnce(); expect(sessions[1].run).toHaveBeenCalledOnce();
+    workerControl.FakeWorker.emitToRunner({ type: 'run-result', runId: 1, result: catchupReadinessResult() });
+    await second;
+    expect(sessions[1].close).toHaveBeenCalledOnce(); expect(sessions[0].close).not.toHaveBeenCalled();
+    workerControl.FakeWorker.emitToRunner({ type: 'invoke', runId: 1, invokeId: 3, method: 'syncSharedMemory', args: [] });
+    await new Promise(resolve => setImmediate(resolve));
+    expect(workerControl.state.posted).toContainEqual(expect.objectContaining({ invokeId: 3, error: 'Catch-up invocation has no active run' }));
+    const failed = first.catch(error => error); await runner.close();
+    expect(await failed).toBeInstanceOf(Error); expect(sessions[0].close).toHaveBeenCalled();
+  });
+
   it('starts the worker with the environment that keeps the native addon out of the thread', async () => {
     const runner = createCatchupRunner(stubAgent);
     expect(workerControl.state.options?.env?.WS_NO_BUFFER_UTIL).toBe('1');
@@ -255,13 +281,18 @@ describe('WorkerCatchupRunner agent bridge', () => {
 
   /** Drive one `invoke` through the real bridge and return what it posted back. */
   async function invokeThroughBridge(agent: DKGAgent, method: string, args: unknown[]) {
-    createCatchupRunner(agent);
+    const runner = createCatchupRunner(agent);
+    const pending = runner.run({ contextGraphId: 'fixture', includeSharedMemory: true }).catch(() => undefined);
+    await new Promise(resolve => setImmediate(resolve));
     const before = workerControl.state.posted.length;
-    workerControl.FakeWorker.emitToRunner({ type: 'invoke', invokeId: 1, method, args });
+    workerControl.FakeWorker.emitToRunner({ type: 'invoke', runId: 0, invokeId: 1, method, args });
     for (let i = 0; i < 50 && workerControl.state.posted.length === before; i += 1) {
       await new Promise((resolve) => setTimeout(resolve, 1));
     }
-    return workerControl.state.posted.at(-1) as { result?: any; error?: string };
+    const answer = workerControl.state.posted.at(-1) as { result?: any; error?: string };
+    workerControl.FakeWorker.emitToRunner({ type: 'run-result', runId: 0, result: {} });
+    await pending;
+    return answer;
   }
 
   it('does not report a bootstrap-hint peer as the catch-up authority', async () => {
@@ -662,7 +693,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
     expect(calls.shared[0]).toEqual([
       'peer-curator',
       ['cg-public-legacy'],
-      { priority: 2000, source: 'catchup-foreground' },
+      { priority: 2000, source: 'catchup-foreground', manifestRun: expect.any(Object) },
     ]);
   });
 
@@ -732,9 +763,11 @@ describe('WorkerCatchupRunner agent bridge', () => {
     });
     // One runner, as the daemon has: the job's window is opened by its
     // preparation and shared by the calls of its walk.
-    createCatchupRunner(agent);
+    const runner = createCatchupRunner(agent);
+    void runner.run({ contextGraphId: 'cg-first-subscribe', includeSharedMemory: true }).catch(() => undefined);
+    await new Promise(resolve => setImmediate(resolve));
     const post = (invokeId: number, method: string, args: unknown[]) => (
-      workerControl.FakeWorker.emitToRunner({ type: 'invoke', invokeId, method, args })
+      workerControl.FakeWorker.emitToRunner({ type: 'invoke', runId: 0, invokeId, method, args })
     );
     type Answer = { type: string; invokeId: number; result?: any; error?: string };
     const answers = () => new Map(

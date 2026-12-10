@@ -24,7 +24,7 @@
     "updated": 0,
     "didUpdate": false
   },
-  "startTime": 1796866790247,
+  "startTime": 1796867662537,
   "success": true,
   "testResults": [
     {
@@ -36,7 +36,7 @@
           "fullName": "follow-up pull of a peer's own agent profile a Core pulls the agents graph again when its connect-time pull lacked the peer's own profile",
           "status": "passed",
           "title": "a Core pulls the agents graph again when its connect-time pull lacked the peer's own profile",
-          "duration": 2685.9326250000004,
+          "duration": 2691.9257909999997,
           "failureMessages": [],
           "meta": {}
         },
@@ -51,8 +51,8 @@
           "meta": {}
         }
       ],
-      "startTime": 1796866797983,
-      "endTime": 1796866800668.9326,
+      "startTime": 1796867669171,
+      "endTime": 1796867671862.9258,
       "status": "passed",
       "message": "",
       "name": "<checkout>/packages/agent/test/peer-profile-follow-up-agent.test.ts"
