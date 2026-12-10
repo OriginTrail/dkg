@@ -6,7 +6,7 @@ import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { VM_CURRENT_ASSERTION_PRED, computeFlatKCRootV10, type KnowledgeAssetVmPublishRequest,
   type PublishOptions, type PublishResult } from '@origintrail-official/dkg-publisher';
 import type { DKGAgent } from '../src/dkg-agent.js';
-import { PublishMethods } from '../src/dkg-agent-publish.js';
+import { resolveCuratedV2CatalogCapability, PublishMethods } from '../src/dkg-agent-publish.js';
 import { applyPublishedNamedKaVmLifecycle } from '../src/named-ka-vm-lifecycle.js';
 import { confirmedPublicationCatalogConfigV1 } from './support/confirmed-publication-harness.js';
 
@@ -37,6 +37,10 @@ const queued: KnowledgeAssetVmPublishRequest = {
 };
 
 describe('shared named KA VM publication', () => {
+  it('preserves the historical catalog capability export', async () => {
+    const moved = await import('../src/vm-publish-workflow-helpers.js');
+    expect(resolveCuratedV2CatalogCapability).toBe(moved.resolveCuratedV2CatalogCapability);
+  });
   it.each(['direct', 'queued'] as const)('%s update stamps the same lifecycle, provenance and exact cleanup', async mode => {
     const store = new OxigraphStore();
     const lifecycle = assertionLifecycleUri(contextGraphId, author, name);

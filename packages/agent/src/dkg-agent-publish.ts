@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-import type { KnowledgeAssetVmPublishHost } from './vm-publish-workflow.js';
 import { resolveFinalizedAssertionVmPublishIntent, preflightQueuedKnowledgeAssetVmPublishExecution } from './vm-publish-intent.js';
 import { publishQueuedKnowledgeAssetVmPublish } from './vm-publish-queued.js';
 import { publishFromFinalizedAssertion } from './vm-publish-finalized.js';
 import { updateAttestationNotCustodialError, versionGapError, normalizeOptionalContextGraphId, INTERNAL_ROOTLESS_UPDATE_ORIGIN, INTERNAL_QUEUED_UPDATE_OPERATION, resolveCuratedV2CatalogCapability } from './vm-publish-workflow-helpers.js';
-export { prepareQueuedKnowledgeAssetVmPublishOptions, queuedKnowledgeAssetAccessEnvelope } from './vm-publish-workflow-helpers.js';
+export { resolveCuratedV2CatalogCapability, prepareQueuedKnowledgeAssetVmPublishOptions, queuedKnowledgeAssetAccessEnvelope } from './vm-publish-workflow-helpers.js';
 import { readFinalizeLifecycle, readFinalizeKaNumber } from './assertion-finalize-lifecycle.js';
 import type { AssertionFinalizeResult, InternalFinalizeOptions, WithFinalizeGuard, WithFinalizeOutcome } from './assertion-finalize-types.js';
 import { parseFinalizeGuard, readGuardedFinalizeLifecycle, requireFinalizeMatch } from './finalize-guard.js';
@@ -467,39 +466,6 @@ function normalizeWorkspaceGossipPublishInput(
 }
 
 export class PublishMethods extends DKGAgentBase {
-  private vmPublishWorkflowHost(this: DKGAgent): KnowledgeAssetVmPublishHost {
-    const getAgent = () => this;
-    return {
-      get store() { return getAgent().store; },
-      get chain() { return getAgent().chain; },
-      get publisher() { return getAgent().publisher; },
-      get defaultAgentAddress() { return getAgent().defaultAgentAddress; },
-      get peerId() { return getAgent().peerId; },
-      get log() { return getAgent().log; },
-      get assertion() { return getAgent().assertion; },
-      get gossip() { return getAgent().gossip; },
-      stampPublishedLifecycle: input => this.publishedNamedKaVmLifecycleWriter(input),
-      retireLegacySwmAfterVerifiedVmTwin: (...args) => this.retireLegacySwmAfterVerifiedVmTwin(...args),
-      _writeQueuedKnowledgeAssetVmPublishReceipt: (...args) => this._writeQueuedKnowledgeAssetVmPublishReceipt(...args),
-      _stampQueuedKnowledgeAssetVmPublishedLifecycle: (...args) => this._stampQueuedKnowledgeAssetVmPublishedLifecycle(...args),
-      admitConfirmedCatalogPublicationV1: (...args) => this.admitConfirmedCatalogPublicationV1(...args),
-      resolveFinalizedAssertionPublishAuthor: (...args) => this.resolveFinalizedAssertionPublishAuthor(...args),
-      getCustodialAgentPrivateKey: (...args) => this.getCustodialAgentPrivateKey(...args),
-      _canReSignUpdateAttestationForAuthor: (...args) => this._canReSignUpdateAttestationForAuthor(...args),
-      _nextUpdateVersionOrUndefined: (...args) => this._nextUpdateVersionOrUndefined(...args),
-      _buildPrecomputedUpdateAttestationForSeal: (...args) => this._buildPrecomputedUpdateAttestationForSeal(...args),
-      update: (...args) => this.update(...args),
-      getContextGraphOnChainId: (...args) => this.getContextGraphOnChainId(...args),
-      _resolveInlineEncryption: (...args) => this._resolveInlineEncryption(...args),
-      createV10ACKProvider: (...args) => this.createV10ACKProvider(...args),
-      afterConfirmedGraphScopedVmPublishV1: (...args) => this.afterConfirmedGraphScopedVmPublishV1(...args),
-      _loadSelectedSWMQuads: (...args) => this._loadSelectedSWMQuads(...args),
-      _stampPointer: (...args) => this._stampPointer(...args),
-      _stampPointerIfDivergedFromVm: (...args) => this._stampPointerIfDivergedFromVm(...args),
-      publishFromSharedMemory: (...args) => this.publishFromSharedMemory(...args),
-    };
-  }
-
   admitConfirmedCatalogPublicationV1(this: DKGAgent, identity: Parameters<typeof assertConfirmedCatalogPublicationAdmissionV1>[2]): boolean {
     return assertConfirmedCatalogPublicationAdmissionV1(this, { plan: this.config.rfc64CatalogExecutionPlan, authoring: this.config.rfc64CatalogAuthoringPolicy }, identity);
   }
@@ -4181,7 +4147,7 @@ export class PublishMethods extends DKGAgentBase {
       publisherOverride?: DKGPublisher;
     },
   ): Promise<KnowledgeAssetVmPublishRequest> {
-    return resolveFinalizedAssertionVmPublishIntent.call(PublishMethods.prototype.vmPublishWorkflowHost.call(this), contextGraphId, name, opts);
+    return resolveFinalizedAssertionVmPublishIntent(this, contextGraphId, name, opts);
   }
 
   /**
@@ -4231,7 +4197,8 @@ export class PublishMethods extends DKGAgentBase {
     inputRequest: KnowledgeAssetVmPublishRequest,
     opts?: { publisherOverride?: DKGPublisher },
   ): Promise<AsyncKnowledgeAssetVmPublishPreflightResult> {
-    return preflightQueuedKnowledgeAssetVmPublishExecution.call(PublishMethods.prototype.vmPublishWorkflowHost.call(this), inputRequest, opts);
+    const getAgent = () => this;
+    return preflightQueuedKnowledgeAssetVmPublishExecution({ agent: this, get defaultAgentAddress() { return getAgent().defaultAgentAddress; } }, inputRequest, opts);
   }
 
   async repairPublishedKnowledgeAssetDescriptor(this: DKGAgent, input: PublishedDescriptorRepairInput) {
@@ -4644,7 +4611,8 @@ export class PublishMethods extends DKGAgentBase {
       onPostConfirmationStep?: LiftJobTailStepObserver;
     },
   ): Promise<AsyncKnowledgeAssetVmPublishExecutionResult & { assertionUri: string; seal: AssertionSeal }> {
-    return publishQueuedKnowledgeAssetVmPublish.call(PublishMethods.prototype.vmPublishWorkflowHost.call(this), inputRequest, publishOptions, opts);
+    const getAgent = () => this;
+    return publishQueuedKnowledgeAssetVmPublish({ agent: this, afterConfirmedGraphScopedVmPublishV1: (...args) => this.afterConfirmedGraphScopedVmPublishV1(...args), get chain() { return getAgent().chain; }, get defaultAgentAddress() { return getAgent().defaultAgentAddress; }, get log() { return getAgent().log; } }, inputRequest, publishOptions, opts);
   }
 
   async publishFromFinalizedAssertion(this: DKGAgent,
@@ -4652,7 +4620,8 @@ export class PublishMethods extends DKGAgentBase {
     name: string,
     opts?: FinalizedAssertionVmPublishOptions,
   ): Promise<PublishResult & { assertionUri: string; seal: AssertionSeal }> {
-    return publishFromFinalizedAssertion.call(PublishMethods.prototype.vmPublishWorkflowHost.call(this), contextGraphId, name, opts);
+    const getAgent = () => this;
+    return publishFromFinalizedAssertion({ agent: this, afterConfirmedGraphScopedVmPublishV1: (...args) => this.afterConfirmedGraphScopedVmPublishV1(...args), get chain() { return getAgent().chain; }, get log() { return getAgent().log; }, get publishedNamedKaVmLifecycleWriter() { return getAgent().publishedNamedKaVmLifecycleWriter; } }, contextGraphId, name, opts);
   }
 
   private async afterConfirmedGraphScopedVmPublishV1(

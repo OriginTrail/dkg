@@ -1,3 +1,4 @@
+import type { DKGAgent } from './dkg-agent.js';
 // SPDX-License-Identifier: Apache-2.0
 import { admitQueuedCatalogPublicationV1 } from './internal/queued-catalog-publication-admission.js';
 import { planKnowledgeAssetVmPublication, type KnowledgeAssetVmPublishRequestWithoutIntentKey, createKnowledgeAssetVmPublishIntentKey } from './internal/knowledge-asset-vm-publish-request.js';
@@ -9,9 +10,12 @@ import { ethers } from 'ethers';
 import { resolveDurableGraphScopedAuthorSealCandidateV1 } from './durable-author-seal-resolver-v1.js';
 import { packKnowledgeAssetIdFromIdentity } from './ka-identity.js';
 import { updateAttestationNotCustodialError, versionGapError, latestShareOperationId } from './vm-publish-workflow-helpers.js';
-import type { KnowledgeAssetVmPublishHost } from './vm-publish-workflow.js';
+import type { VmPublishDependencies } from './vm-publish-workflow.js';
 
-export async function resolveFinalizedAssertionVmPublishIntent(this: KnowledgeAssetVmPublishHost,
+type VmPublishIntentDependencies = VmPublishDependencies<
+  '_canReSignUpdateAttestationForAuthor' | '_nextUpdateVersionOrUndefined' | 'admitConfirmedCatalogPublicationV1' | 'assertion' | 'getCustodialAgentPrivateKey' | 'publisher' | 'resolveFinalizedAssertionPublishAuthor' | 'store'>;
+
+export async function resolveFinalizedAssertionVmPublishIntent(host: VmPublishIntentDependencies,
     contextGraphId: string,
     name: string,
     opts?: {
@@ -34,8 +38,8 @@ export async function resolveFinalizedAssertionVmPublishIntent(this: KnowledgeAs
       publisherOverride?: DKGPublisher;
     },
   ): Promise<KnowledgeAssetVmPublishRequest> {
-    const catalogObligationRequired = this.admitConfirmedCatalogPublicationV1({ contextGraphId, assertionCoordinate: name, subGraphName: opts?.subGraphName });
-    const agentAddress = await this.resolveFinalizedAssertionPublishAuthor(contextGraphId, name, opts);
+    const catalogObligationRequired = host.admitConfirmedCatalogPublicationV1({ contextGraphId, assertionCoordinate: name, subGraphName: opts?.subGraphName });
+    const agentAddress = await host.resolveFinalizedAssertionPublishAuthor(contextGraphId, name, opts);
     // GH#1778 — the ENQUEUING caller (token holder for the route path, or an
     // explicit author selector for a direct caller), persisted alongside the
     // resolved author so the async worker stamps the CG curator with the caller
@@ -43,8 +47,8 @@ export async function resolveFinalizedAssertionVmPublishIntent(this: KnowledgeAs
     // for a tokenless enqueue so `stampAddressCurator` falls back to the node
     // default — again exactly as the sync lane does.
     const callerAgentAddress = opts?.callerAgentAddress ?? opts?.agentAddress;
-    const publisher = opts?.publisherOverride ?? this.publisher;
-    const history = await this.assertion.history(contextGraphId, name, {
+    const publisher = opts?.publisherOverride ?? host.publisher;
+    const history = await host.assertion.history(contextGraphId, name, {
       agentAddress,
       ...(opts?.subGraphName ? { subGraphName: opts.subGraphName } : {}),
     });
@@ -54,7 +58,7 @@ export async function resolveFinalizedAssertionVmPublishIntent(this: KnowledgeAs
       // record. This lane checks that record before and after it queues, so it
       // refuses the asset; the synchronous lane needs only the seal and share.
       const foreignSeal = await resolveDurableGraphScopedAuthorSealCandidateV1({
-        store: this.store,
+        store: host.store,
         contextGraphId: contextGraphId as ContextGraphIdV1,
         agentAddress,
         assertionCoordinate: name,
@@ -93,11 +97,11 @@ export async function resolveFinalizedAssertionVmPublishIntent(this: KnowledgeAs
       vmCurrentAssertion: history.vmCurrentAssertion,
       pricingPolicy: opts?.pricingPolicy,
     });
-    if (operationPlan.kind === 'update' && !this.getCustodialAgentPrivateKey(agentAddress)) {
+    if (operationPlan.kind === 'update' && !host.getCustodialAgentPrivateKey(agentAddress)) {
       let refuse = false;
       if (opts?.publisherOverride) {
         try {
-          refuse = !(await this._canReSignUpdateAttestationForAuthor(
+          refuse = !(await host._canReSignUpdateAttestationForAuthor(
             agentAddress, opts.publisherOverride,
           ));
         } catch {
@@ -119,7 +123,7 @@ export async function resolveFinalizedAssertionVmPublishIntent(this: KnowledgeAs
     const metaGraph = contextGraphMetaUri(contextGraphId);
     const assertionUri = contextGraphAssertionUri(contextGraphId, agentAddress, name, opts?.subGraphName);
     // This seal point read gates publisher admission; keep it off the bulk-read lane.
-    const metaResult = await this.store.query(
+    const metaResult = await host.store.query(
       `CONSTRUCT { <${assertionUri}> ?p ?o } WHERE { GRAPH <${metaGraph}> { <${assertionUri}> ?p ?o } }`,
       controlStoreOptions('publisher', 'agent.asyncVmPublish.seal'),
     );
@@ -161,8 +165,8 @@ export async function resolveFinalizedAssertionVmPublishIntent(this: KnowledgeAs
     }
 
     const head = await resolveKnowledgeAssetWorkspaceHead({
-      store: this.store,
-      graphManager: new GraphManager(this.store),
+      store: host.store,
+      graphManager: new GraphManager(host.store),
       contextGraphId,
       kaUal: seal.kaUal,
       subGraphName: opts?.subGraphName,
@@ -215,7 +219,7 @@ export async function resolveFinalizedAssertionVmPublishIntent(this: KnowledgeAs
       // error recommends (re-open from the shared copy) is possible whenever it is raised. A
       // confirmed record that cannot answer leaves the decision to `update()`.
       const sealScope = createGraphKnowledgeAssetScope(seal.kaUal, seal.assertionVersion);
-      const requiredVersion = await this._nextUpdateVersionOrUndefined(
+      const requiredVersion = await host._nextUpdateVersionOrUndefined(
         packKnowledgeAssetIdFromIdentity(sealScope),
         contextGraphId,
         opts?.subGraphName,
@@ -286,12 +290,18 @@ export async function resolveFinalizedAssertionVmPublishIntent(this: KnowledgeAs
     };
   }
 
+interface VmPublishPreflightDependencies {
+  readonly agent: VmPublishDependencies<
+    'admitConfirmedCatalogPublicationV1' | 'assertion' | 'peerId' | 'publisher' | 'store'>;
+  readonly defaultAgentAddress: DKGAgent['defaultAgentAddress'];
+}
+
 export async function preflightQueuedKnowledgeAssetVmPublishExecution(
-    this: KnowledgeAssetVmPublishHost,
+    host: VmPublishPreflightDependencies,
     inputRequest: KnowledgeAssetVmPublishRequest,
     opts?: { publisherOverride?: DKGPublisher },
   ): Promise<AsyncKnowledgeAssetVmPublishPreflightResult> {
-    const { graphScopedRequest: request } = admitQueuedCatalogPublicationV1(this, inputRequest);
+    const { graphScopedRequest: request } = admitQueuedCatalogPublicationV1(host.agent, inputRequest);
     if (!request) throw new LegacyKnowledgeAssetReadOnlyError();
     createGraphKnowledgeAssetScope(request.kaUal, request.assertionVersion);
     const bareRoot = (value?: string | null): string | undefined => {
@@ -307,9 +317,9 @@ export async function preflightQueuedKnowledgeAssetVmPublishExecution(
       throw stale(`Queued VM publish for "${request.name}" is missing a seal merkle root.`);
     }
 
-    const agentAddress = request.agentAddress ?? this.defaultAgentAddress ?? this.peerId;
-    const publisher = opts?.publisherOverride ?? this.publisher;
-    const history = await this.assertion.history(request.contextGraphId, request.name, {
+    const agentAddress = request.agentAddress ?? host.defaultAgentAddress ?? host.agent.peerId;
+    const publisher = opts?.publisherOverride ?? host.agent.publisher;
+    const history = await host.agent.assertion.history(request.contextGraphId, request.name, {
       agentAddress,
       ...(request.subGraphName ? { subGraphName: request.subGraphName } : {}),
     });
@@ -385,8 +395,8 @@ export async function preflightQueuedKnowledgeAssetVmPublishExecution(
     }
 
     const liveHead = await resolveKnowledgeAssetWorkspaceHead({
-      store: this.store,
-      graphManager: new GraphManager(this.store),
+      store: host.agent.store,
+      graphManager: new GraphManager(host.agent.store),
       contextGraphId: request.contextGraphId,
       kaUal: request.kaUal,
       subGraphName: request.subGraphName,
@@ -434,4 +444,3 @@ export async function preflightQueuedKnowledgeAssetVmPublishExecution(
 
     return { action: 'execute' };
   }
-

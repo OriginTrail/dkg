@@ -33,7 +33,7 @@ function rows(value = input): Quad[] {
   const result = [q(lifecycle, VM_CURRENT_ASSERTION_PRED, sparqlString(value.merkleRoot.toLowerCase().replace(/^0x/, ''))),
     q(lifecycle, `${DKG}memoryLayer`, sparqlString(MemoryLayer.VerifiableMemory)),
     q(assertion, `${DKG}memoryLayer`, sparqlString(MemoryLayer.VerifiableMemory)),
-    q(lifecycle, `${DKG}state`, '"published"'), q(lifecycle, `${DKG}publishedUal`, sparqlString(value.publishedUal))];
+    q(lifecycle, `${DKG}state`, '"published"'), ...(value.publishedUal === undefined ? [] : [q(lifecycle, `${DKG}publishedUal`, sparqlString(value.publishedUal))])];
   if (value.packedKaId !== undefined) {
     const author = `0x${(value.packedKaId >> 96n).toString(16).padStart(40, '0')}`;
     const id = value.packedKaId & ((1n << 96n) - 1n);
@@ -78,6 +78,16 @@ async function stack(options: { inner: (store: OxigraphStore) => TripleStore }) 
 }
 
 describe('named KA VM lifecycle batching', () => {
+  it.each([true, false].flatMap(atomic => [true, false].map(existing => ({ atomic, existing }))))(
+    'omitted published UAL preserves identity while updating lifecycle (atomic=$atomic existing=$existing)', async ({ atomic, existing }) => {
+      const raw = memory();
+      if (existing) await fast(raw)(input);
+      const next = { ...input, publishedUal: undefined, merkleRoot: 'cd'.repeat(32) };
+      await (atomic ? fast(raw) : (value: PublishedNamedKaVmLifecycleInput) => applyPublishedNamedKaVmLifecycle(raw, value))(next);
+      const identity = existing ? rows().filter(q => q.predicate === `${DKG}publishedUal`) : [];
+      expect(await all(raw)).toEqual([...rows(next), ...identity].map(quadToNQuad).sort());
+    });
+
   it.each([true, false])('replaces exact pairs, preserving unrelated metadata and optional pointers (packed=%s)', async packed => {
     const raw = memory(); const value = { ...input, packedKaId: packed ? input.packedKaId : undefined };
     const old = rows().flatMap(q => [{ ...q, object: '"old-a"' }, { ...q, object: '"old-b"' }]);
