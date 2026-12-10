@@ -45,7 +45,7 @@ import {
   type DevnetNode,
   type DevnetState,
 } from '../_bootstrap/harness';
-import { answerText, startBackendStub, type BackendStub } from './backend-stub';
+import { answerText, COMPLETION_TOKENS, PROMPT_TOKENS, startBackendStub, type BackendStub } from './backend-stub';
 import {
   MARKETPLACE as M,
   TRAC,
@@ -83,6 +83,8 @@ const BACKEND_KEY_B = `devnet-backend-key-${STAMP}`;
 /** Wei per token: what the seller asks, and the most the buyers pay. */
 const PRICE = 1_000_000_000_000n;
 const MAX_PRICE = 2n * PRICE;
+/** What the seller bills for each call: the stub's prompt and completion tokens (chat asks for more than the stub writes). */
+const UNITS_PER_CALL = PROMPT_TOKENS + COMPLETION_TOKENS;
 const BUDGET = 10n * TRAC;
 
 /** Generous: a devnet under a full sweep is slow. */
@@ -149,10 +151,11 @@ async function servedCall(node: DevnetNode, key: { secret: string }, model: stri
   const answer = ok(await chat(node, key.secret, model), `call ${model} through node${node.num}`);
   const serviceId = model.startsWith('0x') ? model.toLowerCase() : ethers.id(model).toLowerCase();
   expect(answer.marketplace).toMatchObject({ serviceId, seller: sellerId });
-  const units = Number(answer.marketplace.units);
-  expect(units).toBeGreaterThan(0);
-  expect(BigInt(answer.marketplace.value)).toBe(BigInt(units) * PRICE);
-  calls.push({ via, serviceId, callId: answer.marketplace.callId, units, value: BigInt(answer.marketplace.value) });
+  // The call carries the list price; a subscription's discount applies only when its receipts land (3b).
+  expect(Number(answer.marketplace.units), "the units billed: the stub's prompt and completion tokens").toBe(UNITS_PER_CALL);
+  const value = BigInt(UNITS_PER_CALL) * PRICE;
+  expect(BigInt(answer.marketplace.value), 'the value billed: those units at the listed price').toBe(value);
+  calls.push({ via, serviceId, callId: answer.marketplace.callId, units: UNITS_PER_CALL, value });
   return answer;
 }
 
