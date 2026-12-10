@@ -146,13 +146,9 @@ import {
 import {
   DEFAULT_ANNOUNCED_CURRENT_HEAD_MAX_PULL_ATTEMPTS_V1,
   DEFAULT_ANNOUNCED_CURRENT_HEAD_RETRY_INTERVAL_MS_V1,
-  Rfc64AnnouncedHeadRetryScheduleV1,
+  Rfc64AnnouncedCurrentHeadLaneV1,
   announcedCurrentHeadRetainCapacityErrorV1,
-  announcedCurrentHeadScopeKeyV1,
-  compareCatalogVersionsV1,
   exactHeadIdentityV1,
-  hintSettlesRetainedAnnouncedHeadV1,
-  retainAnnouncedCurrentHeadTargetV1,
   type AnnouncedCurrentHeadTargetV1,
 } from './announced-current-head-retry-v1.js';
 import { CoalescingRecurringTask } from '../coalescing-recurring-task.js';
@@ -477,18 +473,9 @@ export class Rfc64PublicCatalogServiceV1 {
     direction: Rfc64CatalogAuthorityDirectionV1,
   ) => Rfc64CatalogAuthorityPolicyV1;
   readonly #localPeerId: string | undefined;
-  readonly #announcedCurrentHeadTargets = new Map<string, AnnouncedCurrentHeadTargetV1>();
-  /**
-   * Targets a running pass has taken out of the map and not yet settled, by
-   * scope key; a key is present only while it holds a target. The pass
-   * empties the map on entry, so without this a target being pulled would be
-   * recorded nowhere until its admission lands at the receiver.
-   */
-  readonly #announcedCurrentHeadInFlight = new Map<string, Set<AnnouncedCurrentHeadTargetV1>>();
+  readonly #announcedCurrentHeadLane: Rfc64AnnouncedCurrentHeadLaneV1;
   readonly #announcedCurrentHeadWatches = new Map<string, Set<AnnouncedCurrentHeadWatchV1>>();
   readonly #announcedCurrentHeadSupervisor: CoalescingRecurringTask | undefined;
-  readonly #announcedCurrentHeadMaxPullAttempts: number;
-  readonly #announcedCurrentHeadRetry: Rfc64AnnouncedHeadRetryScheduleV1;
   readonly #isAnnouncedHeadSatisfied: Rfc64PublicCatalogHeadSatisfactionCheckV1;
   readonly #isAnnouncedHeadKnownSatisfied:
     ((announcement: Rfc64PublicCatalogHeadAnnouncementV1) => boolean) | undefined;
@@ -680,8 +667,12 @@ export class Rfc64PublicCatalogServiceV1 {
         options.receiver?.onTerminalEvent?.(event);
       },
     });
-    this.#isAnnouncedHeadSatisfied =
-      normalizeRfc64PublicCatalogReceiverReconcilerV1(reconciler).isHeadSatisfied;
+    this.#isAnnouncedHeadSatisfied = announcement =>
+      this.#resolveContextGraphAuthority(announcement.contextGraphId, 'receiving').reconciliationLane === 'catalog-apply'
+        ? (nativeReconciler?.isHeadDurablySatisfied !== undefined
+          ? nativeReconciler.isHeadDurablySatisfied(announcement)
+          : normalizeRfc64PublicCatalogReceiverReconcilerV1(reconciler).isHeadSatisfied(announcement))
+        : Promise.resolve(false);
     // Same lane rule as the wrapped `isHeadSatisfied` above: only the
     // catalog-apply lane can ever report a head satisfied.
     this.#isAnnouncedHeadKnownSatisfied = nativeReconciler?.isHeadKnownSatisfied === undefined
@@ -692,7 +683,7 @@ export class Rfc64PublicCatalogServiceV1 {
       ).reconciliationLane === 'catalog-apply'
         && nativeReconciler.isHeadKnownSatisfied?.(announcement) === true;
     this.#onAccelerationFailed = options.onAccelerationFailed;
-    this.#announcedCurrentHeadMaxPullAttempts = rfc64ReceiverPositiveIntV1(
+    const maxPullAttempts = rfc64ReceiverPositiveIntV1(
       options.announcedCurrentHeadRetry?.maxAttempts,
       DEFAULT_ANNOUNCED_CURRENT_HEAD_MAX_PULL_ATTEMPTS_V1,
     );
@@ -700,8 +691,9 @@ export class Rfc64PublicCatalogServiceV1 {
       options.announcedCurrentHeadRetry?.intervalMs,
       DEFAULT_ANNOUNCED_CURRENT_HEAD_RETRY_INTERVAL_MS_V1,
     );
-    this.#announcedCurrentHeadRetry = new Rfc64AnnouncedHeadRetryScheduleV1({
-      intervalMs: retryIntervalMs,
+    this.#announcedCurrentHeadLane = new Rfc64AnnouncedCurrentHeadLaneV1({
+      intervalMs: retryIntervalMs, maxAttempts: maxPullAttempts,
+      maxScopes: MAX_ANNOUNCED_CURRENT_HEAD_SCOPES_V1, maxProviders: MAX_FAILOVER_PROVIDERS_V1,
     });
     this.#announcedCurrentHeadSupervisor = (
       this.#currentHeadDiscoveryTransport === undefined || nativeReconciler === undefined
@@ -817,19 +809,14 @@ export class Rfc64PublicCatalogServiceV1 {
   /** Fence receiver scheduling and drain applied-head callbacks; keep authoring live. */
   async closeReceiverAdmissionAndDrain(): Promise<void> {
     await this.#announcedCurrentHeadSupervisor?.close();
-    this.#announcedCurrentHeadTargets.clear();
-    this.#announcedCurrentHeadInFlight.clear();
+    this.#announcedCurrentHeadLane.clear();
     this.#notifyAnnouncedCurrentHeadProgress();
     await this.#receiver.close();
   }
 
   /** Abort receiver work for a graph while retaining verified served data. */
   deactivateReceiverContextGraph(contextGraphId: string): void {
-    for (const [key, target] of this.#announcedCurrentHeadTargets) {
-      if (target.scope.contextGraphId === contextGraphId) {
-        this.#announcedCurrentHeadTargets.delete(key);
-      }
-    }
+    this.#announcedCurrentHeadLane.forget(contextGraphId);
     this.#notifyAnnouncedCurrentHeadProgress(contextGraphId);
     this.#receiver.cancelContextGraph(contextGraphId);
   }
@@ -1418,18 +1405,7 @@ export class Rfc64PublicCatalogServiceV1 {
   #outstandingAnnouncedCurrentHeadTargets(
     contextGraphId: string,
   ): AnnouncedCurrentHeadTargetV1[] {
-    const outstanding: AnnouncedCurrentHeadTargetV1[] = [];
-    for (const targets of this.#announcedCurrentHeadInFlight.values()) {
-      for (const target of targets) {
-        if (target.scope.contextGraphId === contextGraphId) outstanding.push(target);
-      }
-    }
-    for (const target of this.#announcedCurrentHeadTargets.values()) {
-      if (target.pullRequested && target.scope.contextGraphId === contextGraphId) {
-        outstanding.push(target);
-      }
-    }
-    return outstanding;
+    return this.#announcedCurrentHeadLane.outstanding(contextGraphId);
   }
 
   /**
@@ -1456,7 +1432,7 @@ export class Rfc64PublicCatalogServiceV1 {
       acceptedPolicies: this.#policies.size,
       receiver: this.#receiver.stats(),
       nativeReceiver: this.#readNativeResourceStats(),
-      announcedCurrentHeadPendingScopes: this.#announcedCurrentHeadTargets.size,
+      announcedCurrentHeadPendingScopes: this.#announcedCurrentHeadLane.size,
       announcedCurrentHeadRetryArmed: this.#announcedCurrentHeadSupervisor?.scheduled === true,
       announcedHeadsAlreadySatisfied: this.#announcedHeadsAlreadySatisfied,
     });
@@ -1496,22 +1472,11 @@ export class Rfc64PublicCatalogServiceV1 {
     const isKnownSatisfied = this.#isAnnouncedHeadKnownSatisfied;
     if (isKnownSatisfied === undefined || this.#closed) return false;
     if (!this.#receiver.hasNoPendingTaskForHead(announcement)) return false;
-    const key = announcedCurrentHeadScopeKeyV1(announcement);
-    const retained = this.#announcedCurrentHeadTargets.get(key);
-    if (
-      this.#announcedCurrentHeadInFlight.has(key)
-      || (retained !== undefined && !hintSettlesRetainedAnnouncedHeadV1(retained, announcement))
-    ) return false;
     let satisfied: boolean;
     try {
-      satisfied = isKnownSatisfied(announcement);
-    } catch {
-      return false;
-    }
-    if (satisfied && retained !== undefined) {
-      this.#announcedCurrentHeadTargets.delete(key);
-      this.#notifyAnnouncedCurrentHeadProgress(announcement.contextGraphId);
-    }
+      satisfied = this.#announcedCurrentHeadLane.settleSatisfied(announcement, () => isKnownSatisfied(announcement));
+    } catch { return false; }
+    if (satisfied) this.#notifyAnnouncedCurrentHeadProgress(announcement.contextGraphId);
     return satisfied;
   }
 
@@ -1532,52 +1497,7 @@ export class Rfc64PublicCatalogServiceV1 {
   ): void {
     const supervisor = this.#announcedCurrentHeadSupervisor;
     if (supervisor === undefined || supervisor.closed || this.#closed) return;
-    const key = announcedCurrentHeadScopeKeyV1(announcement);
-    let target = this.#announcedCurrentHeadTargets.get(key);
-    let fresh = target === undefined;
-    if (target === undefined) {
-      if (
-        this.#announcedCurrentHeadTargets.size >= MAX_ANNOUNCED_CURRENT_HEAD_SCOPES_V1
-        || this.#announcedCurrentHeadRetry.isQuiet(announcement, remotePeerId)
-      ) {
-        return;
-      }
-      target = {
-        scope: Object.freeze({
-          networkId: announcement.networkId,
-          contextGraphId: announcement.contextGraphId,
-          subGraphName: announcement.subGraphName,
-          authorAddress: announcement.authorAddress,
-          catalogEra: announcement.catalogEra,
-        }),
-        remotePeerIds: new Set<string>(),
-        announcement,
-        attempts: 0,
-        retryAt: 0,
-        pullRequested: true,
-      };
-      this.#announcedCurrentHeadTargets.set(key, target);
-    } else if (
-      compareCatalogVersionsV1(announcement.catalogVersion, target.announcement.catalogVersion)
-        > 0
-    ) {
-      // A strictly newer head is new work: it earns a fresh bounded budget.
-      target.announcement = announcement;
-      target.attempts = 0;
-      fresh = true;
-    }
-    if (
-      target.remotePeerIds.size < MAX_FAILOVER_PROVIDERS_V1
-      && !target.remotePeerIds.has(remotePeerId)
-    ) {
-      target.remotePeerIds.add(remotePeerId);
-      fresh = true;
-    }
-    if (!fresh) return;
-    // Also for a target retained from an earlier pass: this hint coalesces a
-    // pass that pulls it now, so a caller waiting on this graph waits for it.
-    target.pullRequested = true;
-    supervisor.request();
+    if (this.#announcedCurrentHeadLane.request(announcement, remotePeerId)) supervisor.request();
   }
 
   /**
@@ -1594,23 +1514,12 @@ export class Rfc64PublicCatalogServiceV1 {
    */
   async #synchronizeAnnouncedCurrentHeads(signal: AbortSignal): Promise<'rearm' | 'idle'> {
     // A hint asked for these, or their re-pull delay is over; the rest wait.
-    const targets = [...this.#announcedCurrentHeadTargets.entries()].filter(([, target]) => (
-      target.pullRequested || this.#announcedCurrentHeadRetry.isDue(target.retryAt)
-    ));
-    for (const [key] of targets) this.#announcedCurrentHeadTargets.delete(key);
-    // Same synchronous block as the removal, so a target is never recorded
-    // nowhere: a per-context-graph wait finds it here until its worker settles.
-    for (const [key, target] of targets) {
-      target.pullRequested = false;
-      const inFlight = this.#announcedCurrentHeadInFlight.get(key);
-      if (inFlight === undefined) this.#announcedCurrentHeadInFlight.set(key, new Set([target]));
-      else inFlight.add(target);
-    }
+    const targets = this.#announcedCurrentHeadLane.takeDue();
     let retained = false;
     await mapWithConcurrency(
       targets,
       MAX_CONCURRENT_PROVIDER_DISCOVERIES_V1,
-      this.#settlingAnnouncedCurrentHeadTarget(async ([key, target]) => {
+      this.#settlingAnnouncedCurrentHeadTarget(async ([, target]) => {
         const { scope, remotePeerIds } = target;
         if (signal.aborted || remotePeerIds.size === 0) return;
         let error: unknown = null;
@@ -1629,42 +1538,22 @@ export class Rfc64PublicCatalogServiceV1 {
         if (await this.#isAnnouncedHeadApplied(target.announcement)) return;
         const retryability = this.#announcedHeadRetryability(scope);
         if (retryability === 'inactive') return;
-        target.attempts += 1;
-        if (retryability !== 'retryable') {
-          this.#observeAccelerationFailure(target, true, retryability.error);
-          return;
+        const outcome = this.#announcedCurrentHeadLane.complete(target, retryability === 'retryable');
+        for (const victim of outcome.evicted) {
+          this.#notifyAnnouncedCurrentHeadProgress(victim.scope.contextGraphId);
+          this.#observeAccelerationFailure(victim, true, announcedCurrentHeadRetainCapacityErrorV1(null));
         }
-        if (target.attempts >= this.#announcedCurrentHeadMaxPullAttempts) {
-          this.#announcedCurrentHeadRetry.quiet(target.announcement, target.remotePeerIds);
-          // A repeat of the hint that came during this pull is quiet now as well.
-          const repeat = this.#announcedCurrentHeadTargets.get(key);
-          if (repeat !== undefined && this.#announcedCurrentHeadRetry.isQuietFromAll(
-            repeat.announcement,
-            repeat.remotePeerIds,
-          )) {
-            this.#announcedCurrentHeadTargets.delete(key);
-          }
-          this.#observeAccelerationFailure(target, true, error);
-          return;
-        }
-        target.retryAt = this.#announcedCurrentHeadRetry.retryAt(target.attempts);
-        if (!this.#retainAnnouncedCurrentHeadTarget(key, target)) {
-          this.#observeAccelerationFailure(
-            target,
-            true,
-            announcedCurrentHeadRetainCapacityErrorV1(error),
-          );
-          return;
-        }
-        this.#observeAccelerationFailure(target, false, error);
-        retained = true;
+        this.#observeAccelerationFailure(target, outcome.reason !== 'retained',
+          retryability !== 'retryable' ? retryability.error
+            : outcome.reason === 'capacity' ? announcedCurrentHeadRetainCapacityErrorV1(error) : error);
+        retained ||= outcome.reason === 'retained';
       }),
     ).finally(() => {
       // No step of a worker may throw, but a target stranded in flight would
       // park its graph's replay pass for good, so the pass never leaves one.
       for (const [, target] of targets) this.#settleAnnouncedCurrentHeadTarget(target);
     });
-    const waiting = retained || this.#announcedCurrentHeadTargets.size > 0;
+    const waiting = retained || this.#announcedCurrentHeadLane.size > 0;
     return waiting && !this.#closed ? 'rearm' : 'idle';
   }
 
@@ -1682,10 +1571,7 @@ export class Rfc64PublicCatalogServiceV1 {
   }
 
   #settleAnnouncedCurrentHeadTarget(target: AnnouncedCurrentHeadTargetV1): void {
-    const key = announcedCurrentHeadScopeKeyV1(target.scope);
-    const inFlight = this.#announcedCurrentHeadInFlight.get(key);
-    if (inFlight?.delete(target) !== true) return;
-    if (inFlight.size === 0) this.#announcedCurrentHeadInFlight.delete(key);
+    if (!this.#announcedCurrentHeadLane.settle(target)) return;
     this.#notifyAnnouncedCurrentHeadProgress(target.scope.contextGraphId);
   }
 
@@ -1720,24 +1606,6 @@ export class Rfc64PublicCatalogServiceV1 {
     }
   }
 
-  /** See {@link retainAnnouncedCurrentHeadTargetV1}; false when this target is the one that yields. */
-  #retainAnnouncedCurrentHeadTarget(key: string, target: AnnouncedCurrentHeadTargetV1): boolean {
-    return retainAnnouncedCurrentHeadTargetV1(
-      this.#announcedCurrentHeadTargets,
-      key,
-      target,
-      { maxScopes: MAX_ANNOUNCED_CURRENT_HEAD_SCOPES_V1, maxProviders: MAX_FAILOVER_PROVIDERS_V1 },
-      (victim) => {
-        this.#notifyAnnouncedCurrentHeadProgress(victim.scope.contextGraphId);
-        this.#observeAccelerationFailure(
-          victim,
-          true,
-          announcedCurrentHeadRetainCapacityErrorV1(null),
-        );
-      },
-    );
-  }
-
   #observeAccelerationFailure(
     target: AnnouncedCurrentHeadTargetV1,
     abandoned: boolean,
@@ -1752,7 +1620,7 @@ export class Rfc64PublicCatalogServiceV1 {
         announcedCatalogVersion: target.announcement.catalogVersion,
         catalogHeadObjectDigest: target.announcement.catalogHeadObjectDigest,
         attempt: target.attempts,
-        maxAttempts: this.#announcedCurrentHeadMaxPullAttempts,
+        maxAttempts: this.#announcedCurrentHeadLane.maxAttempts,
         abandoned,
         error,
       }));

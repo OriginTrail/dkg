@@ -611,6 +611,9 @@ export function createNativeGate1FixtureOwner(options: {
     return {
       announcement,
       authorBundleRead,
+      authorPersistence,
+      announcementFor,
+      alternateThirdSuccessor,
       authorObjectRead,
       authorObjects,
       alternateThirdAnnouncement,

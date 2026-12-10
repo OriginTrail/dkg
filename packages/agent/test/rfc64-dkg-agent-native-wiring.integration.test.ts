@@ -8725,7 +8725,9 @@ ordinaryNativeWiringDescribe('RFC-64 DKGAgent production native catalog wiring',
       providerAgentAddress,
       coldAgentAddress,
       authorizedColdAgentAddress,
-    ];
+      // Ordinary startup admission uses the configured operational identity.
+      new ethers.Wallet(`0x${'12'.repeat(32)}`).address.toLowerCase() as EvmAddressV1,
+    ].sort();
     const nameHash = ethers.keccak256(ethers.toUtf8Bytes(CONTEXT_GRAPH_ID)).toLowerCase();
     const firstAsset = Object.freeze({
       assertionRoot: ASSERTION_ROOT,
@@ -8991,6 +8993,7 @@ ordinaryNativeWiringDescribe('RFC-64 DKGAgent production native catalog wiring',
       },
     });
     providerPeerAddresses.set(authorizedCold.peerId, authorizedColdAgentAddress);
+    await connectBothWays(provider, authorizedCold);
     const bootstrapIdle = authorizedCold.whenRfc64PublicCatalogBootstrapIdleV1();
     let bootstrapIdleSettled = false;
     void bootstrapIdle.then(
@@ -9143,6 +9146,7 @@ ordinaryNativeWiringDescribe('RFC-64 DKGAgent production native catalog wiring',
       },
     });
     providerPeerAddresses.set(cold.peerId, coldAgentAddress);
+    await connectBothWays(provider, cold);
     await cold.whenRfc64PublicCatalogBootstrapIdleV1();
 
     expect(cold.readRfc64PublicCatalogBootstrapStatusV1()?.targets[0]).toMatchObject({

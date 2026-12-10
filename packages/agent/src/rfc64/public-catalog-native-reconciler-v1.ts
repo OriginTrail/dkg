@@ -1,3 +1,5 @@
+import { Rfc64AppliedHeadReplayBudgetV1 } from './applied-head-replay-budget-v1.js';
+import { rfc64ReceiverHeadKeyV1 } from './public-catalog-receiver-task-lifecycle-v1.js';
 // SPDX-License-Identifier: Apache-2.0
 
 /**
@@ -178,10 +180,13 @@ export interface Rfc64BoundedPublicRootCatalogNativeReconcilerOptionsV1 {
   readonly requiresAppliedHeadPrecommit?: (
     announcement: Rfc64PublicCatalogHeadAnnouncementV1,
   ) => boolean;
+  /** Cleanup-only generation; null preserves strict private precommit, including announced-head checks. */
+  readonly appliedHeadReplayRevision?: (announcement: Rfc64PublicCatalogHeadAnnouncementV1) => string | null;
 }
 
 export class Rfc64BoundedPublicRootCatalogNativeReconcilerV1
   implements Rfc64PublicCatalogCurrentReceiverReconcilerV1 {
+  readonly #replayBudget = new Rfc64AppliedHeadReplayBudgetV1();
   constructor(
     private readonly options: Rfc64BoundedPublicRootCatalogNativeReconcilerOptionsV1,
   ) {
@@ -200,6 +205,7 @@ export class Rfc64BoundedPublicRootCatalogNativeReconcilerV1
           )
         )
       )
+      || (options?.appliedHeadReplayRevision !== undefined && typeof options.appliedHeadReplayRevision !== 'function')
       || (
         options?.requiresAppliedHeadPrecommit !== undefined
         && typeof options.requiresAppliedHeadPrecommit !== 'function'
@@ -209,10 +215,17 @@ export class Rfc64BoundedPublicRootCatalogNativeReconcilerV1
     }
   }
 
-  async isHeadSatisfied(
+  isHeadSatisfied(announcement: Rfc64PublicCatalogHeadAnnouncementV1): Promise<boolean> {
+    return this.checkHeadSatisfied(announcement, false);
+  }
+  isHeadDurablySatisfied(announcement: Rfc64PublicCatalogHeadAnnouncementV1): Promise<boolean> {
+    return this.checkHeadSatisfied(announcement, true);
+  }
+  private async checkHeadSatisfied(
     announcement: Rfc64PublicCatalogHeadAnnouncementV1,
+    durableOnly: boolean,
   ): Promise<boolean> {
-    const applied = this.readAppliedHeadForSatisfaction(announcement);
+    const applied = this.readAppliedHeadForSatisfaction(announcement, durableOnly);
     if (typeof applied === 'boolean') return applied;
     const expectedInventoryRowCount = await this.readExpectedInventoryRowCount(
       announcement,
@@ -278,6 +291,7 @@ export class Rfc64BoundedPublicRootCatalogNativeReconcilerV1
    */
   private readAppliedHeadForSatisfaction(
     announcement: Rfc64PublicCatalogHeadAnnouncementV1,
+    durableOnly = false,
   ): boolean | Readonly<{
     trustedCatalogScope: Readonly<AuthorCatalogScopeV1>;
     current: AppliedCatalogHeadSnapshotV1;
@@ -305,7 +319,9 @@ export class Rfc64BoundedPublicRootCatalogNativeReconcilerV1
       return true;
     }
     if (this.options.requiresAppliedHeadPrecommit?.(announcement) === true) {
-      return false;
+      const revision = this.options.appliedHeadReplayRevision?.(announcement);
+      if (revision == null) return false;
+      if (!durableOnly && !this.#replayBudget.suppressed(rfc64ReceiverHeadKeyV1(announcement), revision)) return false;
     }
     return Object.freeze({ trustedCatalogScope, current });
   }
@@ -332,6 +348,8 @@ export class Rfc64BoundedPublicRootCatalogNativeReconcilerV1
     throwIfAborted(signal);
     const trustedCatalogScope = this.options.resolveTrustedCatalogScope(announcement);
     throwIfAborted(signal);
+    const revision = this.options.appliedHeadReplayRevision?.(announcement);
+    const replay = revision != null && await this.isHeadDurablySatisfied(announcement);
     const deployment = await this.options.resolveDeployment(announcement, signal);
     throwIfAborted(signal);
     try {
@@ -342,6 +360,7 @@ export class Rfc64BoundedPublicRootCatalogNativeReconcilerV1
         deployment,
         signal,
       );
+      if (replay && revision != null) this.#replayBudget.complete(rfc64ReceiverHeadKeyV1(announcement), revision);
       return 'applied';
     } catch (cause) {
       if (

@@ -67,11 +67,10 @@ interface Rfc64PublicCatalogReceiverReconcilerBaseV1 {
 /** Current full semantic reconciliation supplied by the wired service. */
 export interface Rfc64PublicCatalogCurrentReceiverReconcilerV1
   extends Rfc64PublicCatalogReceiverReconcilerBaseV1 {
-  /**
-   * True when this exact head is durable or a newer same-scope durable head
-   * strictly supersedes it. Equal-version conflicts are never deduplicated.
-   */
+  /** True for durable or superseded content; equal-version conflicts are never deduplicated. */
   isHeadSatisfied: Rfc64PublicCatalogHeadSatisfactionCheckV1;
+  /** Applied/superseded durable content, independent of optional cleanup replay. */
+  isHeadDurablySatisfied?: Rfc64PublicCatalogHeadSatisfactionCheckV1;
   /**
    * Optional synchronous, I/O-free form of {@link isHeadSatisfied}: `true`
    * only when that check would resolve `true` right now; `false` whenever it

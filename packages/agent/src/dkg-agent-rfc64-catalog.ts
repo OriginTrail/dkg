@@ -95,7 +95,7 @@ import { Rfc64CatalogResponsibilityRosterV1 } from './internal/rfc64-catalog-res
 import { projectRfc64CatalogTransportStateV1, rfc64CatalogResponsibilityOwnsAuthorityWorkloadV1, type Rfc64CatalogRolloutModeV1 } from './rfc64/catalog-rollout-authority-v1.js';
 import { isRfc64AuthorityRpcCircuitOpenErrorV1, type Rfc64AuthorityReadCoordinatorSnapshotV1, type Rfc64AuthorityReadRunOptionsV1 } from './rfc64/authority-rpc-circuit-breaker-v1.js';
 import { composeRfc64FinalizedCatalogAuthorityV1, composeRfc64RegisteredRosterVersionV1, composeRfc64UnregisteredCatalogAuthorityV1, parseRfc64AuthoritySnapshotV1, type Rfc64ReleaseNativeAuthoritySnapshotV1 } from './rfc64/release-native-catalog-authority-v1.js';
-import { acquireRfc64LegacySwmBoundaryReceiverLeaseV1, readRfc64LegacySwmBoundaryCountV1 } from './rfc64/legacy-swm-boundary-v1.js';
+import { acquireRfc64LegacySwmBoundaryReceiverLeaseV1, readRfc64LegacySwmBoundaryCountV1, readRfc64LegacySwmBoundaryRevisionV1 } from './rfc64/legacy-swm-boundary-v1.js';
 import type { Rfc64CatalogMutationCoordinatorV1 } from './rfc64/catalog-mutation-runtime-v1.js';
 import { Rfc64CatalogReplaySnapshotRuntimeV1 } from './rfc64/catalog-replay-snapshot-runtime-v1.js';
 import { assertRfc64ReplayManifestScopesUniqueV1, isRfc64CatalogHeadOfAcceptedGenerationV1 } from './rfc64/catalog-replay-generation-v1.js';
@@ -5159,35 +5159,24 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
             });
           },
         );
+        const requiresPrivatePrecommit = (announcement: Rfc64PublicCatalogHeadAnnouncementV1) => {
+          const accepted = this.requireRfc64PublicCatalogServiceV1().acceptedPolicySnapshotForCatalogScope(
+            clients.resolveTrustedCatalogScope(announcement),
+          );
+          return accepted.policy.accessPolicy === 1 && accepted.policy.source.kind === 'finalized-chain'
+            && !this.rfc64PublicCatalogSynchronizationEvidenceV1.has(announcement.catalogHeadObjectDigest);
+        };
         const reconciler = createRfc64BoundedPublicRootCatalogNativeReconcilerV1({
           nativeReceiver: nativeReceiverClient,
           inventory: persistence.inventory,
           resolveTrustedCatalogScope: clients.resolveTrustedCatalogScope,
           resolveDeployment,
-          requiresAppliedHeadPrecommit: (announcement) => {
-            // An exact applied head can precede a late legacy SWM root marker.
-            // Replaying that authenticated head retires the marker under the
-            // native receiver lease; treating the head as satisfied would
-            // leave the graph permanently known-incomplete despite row parity.
-            if (readRfc64LegacySwmBoundaryCountV1(
-              this,
-              announcement.contextGraphId,
-            ) > 0) return true;
-            const accepted = this.requireRfc64PublicCatalogServiceV1()
-              .acceptedPolicySnapshotForCatalogScope(
-                clients.resolveTrustedCatalogScope(announcement),
-              );
-            return accepted.policy.accessPolicy === 1
-              && accepted.policy.source.kind === 'finalized-chain'
-              // A durable head alone cannot prove that finalized VM/SWM
-              // post-commit work finished on a prior process, so restart must
-              // replay it. Within this process, however, synchronization
-              // evidence is recorded only after that lifecycle succeeds and
-              // safely closes the scheduler's check/lock race for this head.
-              && !this.rfc64PublicCatalogSynchronizationEvidenceV1.has(
-                announcement.catalogHeadObjectDigest,
-              );
-          },
+          // Only late-marker cleanup can be rate-limited. Private lifecycle proof must still complete.
+          appliedHeadReplayRevision: announcement => !requiresPrivatePrecommit(announcement)
+            && readRfc64LegacySwmBoundaryCountV1(this, announcement.contextGraphId) > 0
+            ? String(readRfc64LegacySwmBoundaryRevisionV1(this, announcement.contextGraphId)) : null,
+          requiresAppliedHeadPrecommit: announcement => requiresPrivatePrecommit(announcement)
+            || readRfc64LegacySwmBoundaryCountV1(this, announcement.contextGraphId) > 0,
           // Control objects are content-addressed and never rewritten or
           // removed, and an EIP-191 head verifies from its envelope alone, so
           // an exact staged head read and verified once is reused by the
@@ -5199,6 +5188,10 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
             this.assertRfc64CatalogNetworkMatchesTrustedSourceV1(announcement.networkId);
             return reconciler.isHeadSatisfied(announcement);
           }),
+          isHeadDurablySatisfied: announcement => {
+            this.assertRfc64CatalogNetworkMatchesTrustedSourceV1(announcement.networkId);
+            return reconciler.isHeadDurablySatisfied!(announcement);
+          },
           isHeadKnownSatisfied: (announcement) => {
             try {
               this.assertRfc64CatalogNetworkMatchesTrustedSourceV1(announcement.networkId);

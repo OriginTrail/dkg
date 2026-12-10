@@ -27,6 +27,7 @@ import {
   prepareRfc64LateLegacySwmBoundaryV1,
   markRfc64LegacySwmRepublishedV1,
   readRfc64LegacySwmBoundaryCountV1,
+  readRfc64LegacySwmBoundaryRevisionV1,
   retireRfc64LegacySwmAfterFinalizedVmV1,
   resolveRfc64LegacySwmColdBootstrapOmissionsV1,
 } from '../src/rfc64/legacy-swm-boundary-v1.js';
@@ -67,6 +68,23 @@ describe('RFC-64 10.0.16 legacy SWM boundary', () => {
       recursive: true,
       force: true,
     })));
+  });
+
+  it('changes marker generation when a retired graph receives an equal-count replacement', async () => {
+    const root = await secureTempRoot(roots);
+    const store = new OxigraphStore();
+    const owner = {};
+    await initializeRfc64LegacySwmBoundaryV1(owner, root, store);
+    const first = prepareRfc64LateLegacySwmBoundaryV1(owner, CONTEXT_GRAPH_ID, UAL_ONE, 'first', '1');
+    await store.insert(first.quads); first.settle(true);
+    const revision = readRfc64LegacySwmBoundaryRevisionV1(owner, CONTEXT_GRAPH_ID);
+    expect(revision).toBeGreaterThan(0);
+    expect(await retireRfc64LegacySwmAfterFinalizedVmV1(owner, CONTEXT_GRAPH_ID, UAL_ONE, '1')).toBe('retired');
+    expect(readRfc64LegacySwmBoundaryRevisionV1(owner, CONTEXT_GRAPH_ID)).toBe(0);
+    const replacement = prepareRfc64LateLegacySwmBoundaryV1(owner, CONTEXT_GRAPH_ID, UAL_TWO, 'replacement', '1');
+    await store.insert(replacement.quads); replacement.settle(true);
+    expect(readRfc64LegacySwmBoundaryCountV1(owner, CONTEXT_GRAPH_ID)).toBe(1);
+    expect(readRfc64LegacySwmBoundaryRevisionV1(owner, CONTEXT_GRAPH_ID)).toBeGreaterThan(revision);
   });
 
   it('retires a finalized VM twin marker only after its physical SWM root and head are gone', async () => {

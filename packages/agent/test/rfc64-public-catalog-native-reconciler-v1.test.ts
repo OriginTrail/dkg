@@ -561,6 +561,40 @@ describe('RFC-64 bounded public root native reconciler v1', () => {
     await expect(reconciler.isHeadSatisfied(applied)).resolves.toBe(true);
   });
 
+  it('bounds successful cleanup replays until the marker generation changes or a minute passes', async () => {
+    const applied = announcement('1');
+    let revision = 'one';
+    const synchronize = vi.fn(async () => ({ inventoryRowCount: 1 }) as never);
+    const reconciler = createRfc64BoundedPublicRootCatalogNativeReconcilerV1({
+      nativeReceiver: receiver(synchronize), inventory: { readAppliedCatalogHeadV1: () => snapshot(applied) },
+      resolveTrustedCatalogScope, resolveDeployment: async () => DEPLOYMENT,
+      requiresAppliedHeadPrecommit: () => true, appliedHeadReplayRevision: () => revision,
+    });
+    vi.useFakeTimers();
+    try {
+      await expect(reconciler.isHeadDurablySatisfied!(applied)).resolves.toBe(true);
+      await expect(reconciler.isHeadSatisfied(applied)).resolves.toBe(false);
+      await reconciler.reconcileHead('peer', applied, new AbortController().signal);
+      for (let hint = 0; hint < 50; hint++) {
+        expect(reconciler.isHeadKnownSatisfied!(applied)).toBe(true);
+        await expect(reconciler.isHeadSatisfied(applied)).resolves.toBe(true);
+      }
+      // A same-count replacement is new work, not a count-based cache hit.
+      revision = 'two';
+      await expect(reconciler.isHeadSatisfied(applied)).resolves.toBe(false);
+      synchronize.mockRejectedValueOnce(new Error('failed cleanup'));
+      await expect(reconciler.reconcileHead('peer', applied, new AbortController().signal)).rejects.toThrow('failed cleanup');
+      await expect(reconciler.isHeadSatisfied(applied)).resolves.toBe(false);
+      await reconciler.reconcileHead('peer', applied, new AbortController().signal);
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(reconciler.isHeadKnownSatisfied!(applied)).toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(reconciler.isHeadKnownSatisfied!(applied)).toBe(false);
+      const conflicting = announcement('1', { catalogHeadObjectDigest: `0x${'19'.repeat(32)}` as Digest32V1 });
+      await expect(reconciler.isHeadDurablySatisfied!(conflicting)).resolves.toBe(false);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('remembers only exact verified staged heads, within its bound', async () => {
     const first = announcement('1');
     const second = announcement('1', {
