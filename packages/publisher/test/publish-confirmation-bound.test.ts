@@ -425,6 +425,40 @@ describe('publish confirmation range and journal', () => {
     } finally { clearPending(handler); }
   });
 
+  it('finishes multi-page confirmation and expiry despite unbounded admissions during every page', async () => {
+    vi.useFakeTimers();
+    const original = journalEntry({ createdAt: Date.now(), ual: `did:dkg:mock:0/${author}/1`, confirmationBlockLowerBound: 50_000 });
+    let loaded = [original, journalEntry({ createdAt: Date.now(), ual: 'urn:expire-original', expectedMerkleRoot: '0x' + 'ee'.repeat(32) })];
+    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), {
+      journal: { load: async () => loaded, save: async () => {} } as never,
+    });
+    const { adapter, filters } = makeChain({ head: 100_000, events: [{ type: 'KCCreated', blockNumber: 50_000,
+      data: { merkleRoot: original.expectedMerkleRoot, publisherAddress: original.expectedPublisherAddress,
+        startKAId: '1', endKAId: '1' } }] });
+    const listen = adapter.listenForEvents.bind(adapter);
+    let admissions = 0;
+    adapter.listenForEvents = async function* (filter) {
+      loaded = [journalEntry({ createdAt: Date.now(), ual: `urn:continuous-${++admissions}`, expectedMerkleRoot: '0x' + admissions.toString(16).padStart(64, '0') })];
+      await handler.restorePendingPublishes();
+      yield* listen(filter);
+    };
+    const owner = new ChainEventPoller({ chain: adapter, publishHandler: handler });
+    const confirmed = vi.spyOn(handler, 'confirmByMerkleRoot');
+    try {
+      await handler.restorePendingPublishes();
+      for (let i = 0; i < 24; i++) { await poll(owner); await vi.advanceTimersByTimeAsync(12_000); }
+      expect(filters.some(filter => filter.fromBlock! <= 50_000 && filter.toBlock! >= 50_000)).toBe(true);
+      expect(confirmed).toHaveBeenCalled();
+      expect((await Promise.all(confirmed.mock.results.map(result => result.value))).some(Boolean)).toBe(true);
+      expect(filters.some(filter => filter.toBlock === 100_000)).toBe(true);
+      await vi.advanceTimersByTimeAsync(3_600_001);
+      const registry = (handler as unknown as { pendingPublishes: { has(key: string): boolean } }).pendingPublishes;
+      expect(registry.has(original.ual)).toBe(false);
+      expect(registry.has('urn:expire-original')).toBe(false);
+      expect(registry.has(`urn:continuous-${admissions}`)).toBe(true);
+    } finally { clearPending(handler); }
+  });
+
   it('finishes recovery through the live path when the index always lags', async () => {
     vi.useFakeTimers(); let head = 200;
     const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), {

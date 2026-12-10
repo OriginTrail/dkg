@@ -327,7 +327,7 @@ export class ChainEventPoller {
         cursorStrategy: () => {
           const scan = this.publishHandler.pendingConfirmationScan;
           return { kind: 'pending-confirmations', legacyAggregateCursor: false, ...scan,
-            onCaughtUp: () => this.publishHandler.completePendingConfirmationRecovery(scan.revision) };
+            onCaughtUp: revision => this.publishHandler.completePendingConfirmationRecovery(revision) };
         },
         cadenceMs: this.intervalMs,
         dispatch: (event, ctx, signal) => this.handleBatchCreated(event, ctx, signal),

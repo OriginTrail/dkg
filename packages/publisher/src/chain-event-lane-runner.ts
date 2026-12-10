@@ -1,4 +1,4 @@
-import type { PendingConfirmationScan } from './pending-confirmation-scan.js';
+import { planPendingConfirmationRecovery, type PendingConfirmationScan, type PendingConfirmationCheckpoint, type ConfirmationRecoveryPlan } from './pending-confirmation-scan.js';
 import { ChainEventScanReplayJournal } from './chain-event-scan-replay-journal.js';
 import {
   type ChainAdapter,
@@ -30,7 +30,7 @@ export type ChainEventPollerLane =
 interface ChainEventPollerLaneState {
   lastBlock: number;
   headKnown: boolean;
-  pendingPublishRevision?: number;
+  recoveryCheckpoint?: PendingConfirmationCheckpoint;
   nextRunAtMs?: number;
   failureBackoffMs?: number;
 }
@@ -47,7 +47,7 @@ export type ChainEventPollerLaneCursorStrategy = (
   | (PendingConfirmationScan & {
     kind: 'pending-confirmations';
     /** Recovery completion is owned by this immutable strategy snapshot. */
-    onCaughtUp(): void;
+    onCaughtUp(revision: number): void;
     legacyAggregateCursor: false;
   })
   | {
@@ -99,6 +99,7 @@ interface ChainEventPollerLaneRuntime {
   state: ChainEventPollerLaneState;
   eventTypes: string[];
   cursorStrategy: ChainEventPollerLaneCursorStrategy;
+  recovery?: ConfirmationRecoveryPlan;
 }
 
 interface ChainEventPollerLaneScanResult {
@@ -222,13 +223,14 @@ export class ChainEventLaneRunner {
     signal?.throwIfAborted();
     // A conservative index horizon is not the live head. Expiry protection
     // must survive until the scan covers the chain, including a no-work page.
-    if (strategy.kind === 'pending-confirmations' && result.lease !== undefined) {
+    if (result.lane.recovery?.requiresLiveCompletion && result.lease !== undefined) {
       const liveHead = await this.readLiveHead(signal);
       if (liveHead === undefined || result.blockNumber < liveHead) return;
     }
     if (result.lease !== undefined && !await this.eventScanLeaseHolds(result.lease)) return;
     signal?.throwIfAborted();
-    strategy.onCaughtUp();
+    if (result.lane.recovery) result.lane.state.recoveryCheckpoint = result.lane.recovery.complete();
+    else if (strategy.kind !== 'pending-confirmations') strategy.onCaughtUp();
   }
 
   private async readLiveHead(signal?: AbortSignal): Promise<number | undefined> {
@@ -259,7 +261,7 @@ export class ChainEventLaneRunner {
         ) {
           // Pending recovery must reach a live boundary. A permanently lagging
           // index is an optimization, never a reason to retain data forever.
-          if (lane.cursorStrategy.kind === 'pending-confirmations') {
+          if (lane.recovery?.requiresLiveBoundary) {
             const liveHead = await readLiveHead();
             if (liveHead !== undefined && liveHead > lease.throughBlockNumber) return { head: liveHead };
           }
@@ -287,9 +289,13 @@ export class ChainEventLaneRunner {
       const eventTypes = [...spec.eventTypes()];
       if (eventTypes.length === 0) return [];
       const cursorStrategy = spec.cursorStrategy();
+      const state = this.stateFor(spec.name);
+      const recovery = cursorStrategy.kind === 'pending-confirmations'
+        ? planPendingConfirmationRecovery(cursorStrategy, state.recoveryCheckpoint, state.lastBlock, cursorStrategy.onCaughtUp)
+        : undefined;
       return [{
         spec,
-        state: this.stateFor(spec.name),
+        state, recovery,
         eventTypes,
         cursorStrategy,
       }];
@@ -466,22 +472,10 @@ export class ChainEventLaneRunner {
       return { lane, blockNumber: state.lastBlock, advanced: false };
     }
 
-    if (lane.cursorStrategy.kind === 'pending-confirmations'
-      && state.pendingPublishRevision !== lane.cursorStrategy.revision) {
-      const strategy = lane.cursorStrategy;
-      const rewind = state.pendingPublishRevision === undefined ? strategy.fromBlock
-        : strategy.fromBlockAfter(state.pendingPublishRevision);
-      // Initial evidence supersedes a restored cursor. Subsequent admissions
-      // rewind only earlier new work; removals preserve progress.
-      if (state.pendingPublishRevision === undefined) state.lastBlock = Math.max(0, strategy.fromBlock - 1);
-      else {
-        if (rewind !== undefined) state.lastBlock = Math.min(state.lastBlock, Math.max(0, rewind - 1));
-        // Confirmed/removed old work no longer requires scanning below the
-        // earliest remaining receipt. Preserve later progress above that floor.
-        state.lastBlock = Math.max(state.lastBlock, strategy.fromBlock - 1);
-      }
+    if (lane.recovery) {
+      state.lastBlock = lane.recovery.lastBlock;
       state.headKnown = true;
-      state.pendingPublishRevision = lane.cursorStrategy.revision;
+      state.recoveryCheckpoint = lane.recovery.checkpoint;
     }
 
     let justSeeded = false;
@@ -649,7 +643,7 @@ export class ChainEventLaneRunner {
     const pastHead = state.lastBlock;
     state.lastBlock = lane.cursorStrategy.kind === 'live-tail'
       ? Math.max(0, head - this.liveSeedLookbackBlocks(lane.cursorStrategy))
-      : lane.cursorStrategy.kind === 'pending-confirmations' ? 0 : head;
+      : lane.recovery?.resetPastHead ?? head;
     this.log.warn(
       ctx,
       `Poll lane ${lane.spec.name} cursor ${pastHead} is past chain head ${head}; reset to ${state.lastBlock}`,
@@ -738,7 +732,7 @@ export class ChainEventLaneRunner {
   ): void {
     state.lastBlock = previous.lastBlock;
     state.headKnown = previous.headKnown;
-    state.pendingPublishRevision = previous.pendingPublishRevision;
+    state.recoveryCheckpoint = previous.recoveryCheckpoint;
     state.nextRunAtMs = previous.nextRunAtMs;
     state.failureBackoffMs = previous.failureBackoffMs;
   }
