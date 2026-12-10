@@ -1,3 +1,4 @@
+import type { PendingConfirmationScan } from './pending-confirmation-scan.js';
 import { ChainEventScanReplayJournal } from './chain-event-scan-replay-journal.js';
 import {
   type ChainAdapter,
@@ -46,13 +47,10 @@ export type ChainEventPollerLaneCursorStrategy = {
   /** Completion is owned by this immutable strategy snapshot. */
   onCaughtUp?(): void;
 } & (
-  | {
+  | (PendingConfirmationScan & {
     kind: 'pending-confirmations';
     legacyAggregateCursor: false;
-    fromBlock: number;
-    revision: number;
-    fromBlockAfter?(revision: number): number | undefined;
-  }
+  })
   | {
     kind: 'full-history';
     legacyAggregateCursor: boolean;
@@ -222,7 +220,7 @@ export class ChainEventLaneRunner {
     signal?.throwIfAborted();
     // A conservative index horizon is not the live head. Expiry protection
     // must survive until the scan covers the chain, including a no-work page.
-    if (result.lease !== undefined && this.chain.getBlockNumber !== undefined) {
+    if (result.lease !== undefined) {
       const liveHead = await this.readLiveHead(signal);
       if (liveHead === undefined || result.blockNumber < liveHead) return;
     }
@@ -464,7 +462,7 @@ export class ChainEventLaneRunner {
       && state.pendingPublishRevision !== lane.cursorStrategy.revision) {
       const strategy = lane.cursorStrategy;
       const rewind = state.pendingPublishRevision === undefined ? strategy.fromBlock
-        : strategy.fromBlockAfter?.(state.pendingPublishRevision);
+        : strategy.fromBlockAfter(state.pendingPublishRevision);
       // Initial evidence supersedes a restored cursor. Subsequent admissions
       // rewind only earlier new work; removals preserve progress.
       if (state.pendingPublishRevision === undefined) state.lastBlock = Math.max(0, strategy.fromBlock - 1);

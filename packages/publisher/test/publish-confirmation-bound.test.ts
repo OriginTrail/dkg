@@ -14,8 +14,12 @@ const author = '0x' + '11'.repeat(20); const txHash = '0x' + '22'.repeat(32); co
 const request = { txHash, publisherAddress: author, chainId: 'mock:0', blockNumber: 99_999 } as PublishRequestMsg;
 const receipt: OnChainPublishResult = { batchId: 1n, txHash, blockNumber: 42, blockTimestamp: 0,
   publisherAddress: author, startKAId: 1n, endKAId: 1n, merkleRoot: root };
+function canonical(answer: OnChainPublishResult) {
+  return { ...answer, blockHash: '0x' + 'ab'.repeat(32), txIndex: 0, kaId: answer.batchId, merkleRoot: answer.merkleRoot! };
+}
 function chain(answer: OnChainPublishResult | null = receipt) {
-  return { chainId: 'mock:0', resolvePublishByTxHash: vi.fn(async () => answer) } as unknown as ChainAdapter;
+  return { chainId: 'mock:0', resolvePublishByTxHash: vi.fn(async () => answer),
+    resolvePublishTransaction: vi.fn(async () => answer ? { status: 'confirmed', publish: answer, canonicalReceipt: canonical(answer) } : { status: 'not-found' }) } as unknown as ChainAdapter;
 }
 afterEach(() => vi.useRealTimers());
 
@@ -23,7 +27,8 @@ describe('pending publish receipt bounds', () => {
   it('uses one matching receipt and never the peer-supplied height', async () => {
     const adapter = chain();
     expect(await resolvePublishConfirmationBound(adapter, request, root, 1n, 1n)).toBe(42);
-    expect(adapter.resolvePublishByTxHash).toHaveBeenCalledWith(txHash, { signal: expect.any(AbortSignal), skipBlockTimestamp: true });
+    expect(adapter.resolvePublishTransaction).toHaveBeenCalledWith(txHash, { signal: expect.any(AbortSignal) });
+    expect(adapter.resolvePublishByTxHash).not.toHaveBeenCalled();
   });
   it.each([
     { txHash: '0xwrong' }, { publisherAddress: 'wrong' }, { startKAId: 2n }, { endKAId: 2n },
@@ -40,10 +45,16 @@ describe('pending publish receipt bounds', () => {
     expect(await resolvePublishConfirmationBound(adapter, { ...request, chainId: 'other' }, root, 1n, 1n)).toBeUndefined();
     expect(adapter.resolvePublishByTxHash).not.toHaveBeenCalled();
   });
+  it.each(['pending-awaiting-confirmation', 'confirmed-without-canonical'])('does not freeze an unfinalized receipt into history: %s', async status => {
+    const adapter = chain();
+    adapter.resolvePublishTransaction = vi.fn(async () => status === 'confirmed-without-canonical'
+      ? { status: 'confirmed', publish: receipt } : { status: 'pending-awaiting-confirmation' });
+    expect(await resolvePublishConfirmationBound(adapter, request, root, 1n, 1n)).toBeUndefined();
+  });
   it('bounds an adapter that ignores cancellation without holding publish acceptance', async () => {
     vi.useFakeTimers();
     const adapter = chain(); let signal: AbortSignal | undefined;
-    adapter.resolvePublishByTxHash = vi.fn((_hash, options) => { signal = options?.signal; return new Promise(() => {}); });
+    adapter.resolvePublishTransaction = vi.fn((_hash, options) => { signal = options?.signal; return new Promise(() => {}); });
     const pending = resolvePublishConfirmationBound(adapter, request, root, 1n, 1n);
     await vi.advanceTimersByTimeAsync(2_000);
     expect(await pending).toBeUndefined(); expect(signal?.aborted).toBe(true);
@@ -150,7 +161,7 @@ describe('publish confirmation range and journal', () => {
     const { adapter, filters } = makeChain({ head: 200, events: [{ type: 'KCCreated', blockNumber: 50,
       data: { merkleRoot: '0x' + Buffer.from(merkleRoot).toString('hex'), publisherAddress: author,
         startKAId: id.toString(), endKAId: id.toString() } }] });
-    adapter.resolvePublishByTxHash = async () => ({ ...receipt, blockNumber: 50, merkleRoot, startKAId: id, endKAId: id });
+    adapter.resolvePublishTransaction = chain({ ...receipt, blockNumber: 50, merkleRoot, startKAId: id, endKAId: id }).resolvePublishTransaction;
     const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), {
       chainAdapter: adapter, journal: { load: async () => [journalEntry({ confirmationBlockLowerBound: 100 })], save: async () => {} } as never,
     });
@@ -175,6 +186,59 @@ describe('publish confirmation range and journal', () => {
       expect(confirmed).toHaveBeenCalledOnce();
       await expect(confirmed.mock.results[0]!.value).resolves.toBe(true);
     } finally { clearPending(handler); }
+  });
+
+  it('finds a transaction re-included before its initial unfinalized receipt', async () => {
+    const adapter = chain({ ...receipt, blockNumber: 100 });
+    adapter.resolvePublishTransaction = async () => ({ status: 'pending-awaiting-confirmation' });
+    const bound = await resolvePublishConfirmationBound(adapter, request, root, 1n, 1n);
+    expect(bound).toBeUndefined();
+    const entry = journalEntry({ confirmationBlockLowerBound: bound });
+    const store = new OxigraphStore();
+    const handler = new PublishHandler(store, new TypedEventBus(), { journal: { load: async () => [entry] } as never });
+    const canonicalChain = makeChain({ head: 110, events: [{ type: 'KCCreated', blockNumber: 99,
+      data: { merkleRoot: entry.expectedMerkleRoot, publisherAddress: entry.expectedPublisherAddress, startKAId: '1', endKAId: '1' } }] });
+    try {
+      await handler.restorePendingPublishes(); await poll(new ChainEventPoller({ chain: canonicalChain.adapter, publishHandler: handler }));
+      expect(canonicalChain.filters[0].fromBlock).toBe(1);
+      expect(handler.hasPendingPublishes).toBe(false);
+    } finally { clearPending(handler); await store.close(); }
+  });
+
+  it('ignores receipt-only bounds written before canonical evidence was required', async () => {
+    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), {
+      journal: { load: async () => [journalEntry({ confirmationBlockLowerBound: 100, confirmationBoundEvidence: undefined })] } as never,
+    });
+    try { await handler.restorePendingPublishes(); expect(handler.pendingConfirmationScan.fromBlock).toBe(1); }
+    finally { clearPending(handler); }
+  });
+
+  it.each(['graph', 'legacy'] as const)('protects newly accepted %s data past TTL, then expires after complete recovery', async kind => {
+    vi.useFakeTimers();
+    const id = kind === 'graph' ? (BigInt(author) << 96n) | 7n : 1n;
+    const ual = `did:dkg:mock:0/${author}/${kind === 'graph' ? 7 : 1}`;
+    const graph = kind === 'graph' ? knowledgeAssetLayerGraphUri('cg', MemoryLayer.VerifiableMemory, createGraphKnowledgeAssetScope(ual, 1)) : '';
+    const store = new OxigraphStore();
+    const handler = new PublishHandler(store, new TypedEventBus());
+    const { adapter } = makeChain({ head: 9_001 });
+    const owner = new ChainEventPoller({ chain: adapter, publishHandler: handler });
+    try {
+      const ack = decodePublishAck(await handler.handler(encodePublishRequest({
+        ...request, ual, contextGraphId: 'cg', startKAId: id, endKAId: id,
+        nquads: new TextEncoder().encode(`<urn:live-ttl> <urn:p> "stored"${graph ? ` <${graph}>` : ''} .`),
+        kas: kind === 'graph' ? [] : [{ tokenId: 1, rootEntity: 'urn:live-ttl', privateTripleCount: 0, privateMerkleRoot: new Uint8Array() }],
+        publisherIdentity: new Uint8Array(32), publisherSignatureR: new Uint8Array(), publisherSignatureVs: new Uint8Array(),
+        ...(kind === 'graph' ? { contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION, assertionVersion: '1',
+          publicTripleCount: 1, privateTripleCount: 0, accessPolicy: 'public', allowedPeers: [] } : {}),
+      }), { toString: () => 'peer' } as never));
+      expect(ack.accepted).toBe(true);
+      const exists = () => store.query('ASK { GRAPH ?g { <urn:live-ttl> <urn:p> "stored" } }');
+      await expect(exists()).resolves.toMatchObject({ value: true });
+      await vi.advanceTimersByTimeAsync(3_600_001); await poll(owner);
+      expect(handler.hasPendingPublishes).toBe(true); await expect(exists()).resolves.toMatchObject({ value: true });
+      await vi.advanceTimersByTimeAsync(60_000); await poll(owner); await vi.advanceTimersByTimeAsync(60_000);
+      expect(handler.hasPendingPublishes).toBe(false); await expect(exists()).resolves.toMatchObject({ value: false });
+    } finally { clearPending(handler); await store.close(); }
   });
 
   it('retains a legacy publish beyond one hour until a high-block chain has been checked', async () => {
@@ -247,7 +311,7 @@ describe('publish confirmation range and journal', () => {
     } finally { clearPending(handler); }
   });
 
-  it('retains a publish beyond TTL while a valid index horizon is below its receipt', async () => {
+  it.each([false, true])('retains a publish beyond TTL below its receipt (lease only: %s)', async leaseOnly => {
     vi.useFakeTimers(); let horizon = 100;
     const entry = journalEntry({ createdAt: Date.now(), confirmationBlockLowerBound: 150 });
     let rows = [entry];
@@ -260,6 +324,7 @@ describe('publish confirmation range and journal', () => {
       events: [{ type: 'KCCreated', blockNumber: 150, data: { merkleRoot: entry.expectedMerkleRoot,
         publisherAddress: entry.expectedPublisherAddress, startKAId: '1', endKAId: '1' } }],
     });
+    if (leaseOnly) adapter.getBlockNumber = undefined;
     const owner = new ChainEventPoller({ chain: adapter, publishHandler: handler });
     try {
       await handler.restorePendingPublishes(); await poll(owner);

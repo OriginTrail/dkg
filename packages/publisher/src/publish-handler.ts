@@ -840,7 +840,7 @@ export class PublishHandler {
         createdAt: entry.createdAt,
         restoredFromJournal: true,
         awaitingConfirmationRecovery: entry.awaitingConfirmationRecovery === true,
-        ...(validPublishConfirmationBound(entry.confirmationBlockLowerBound)
+        ...(entry.confirmationBoundEvidence === 'canonical-transaction-v1' && validPublishConfirmationBound(entry.confirmationBlockLowerBound)
           ? { confirmationBlockLowerBound: entry.confirmationBlockLowerBound } : {}),
         ...(entry.contentScopeVersion === GRAPH_KA_CONTENT_SCOPE_VERSION
           && entry.assertionVersion

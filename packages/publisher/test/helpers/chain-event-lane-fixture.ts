@@ -73,6 +73,7 @@ export function journalEntry(overrides: Partial<JournalEntry> = {}): JournalEntr
     expectedChainId: 'mock:0',
     rootEntities: [],
     createdAt: Date.now(),
+    ...(overrides.confirmationBlockLowerBound !== undefined ? { confirmationBoundEvidence: 'canonical-transaction-v1' as const } : {}),
     ...overrides,
   };
 }

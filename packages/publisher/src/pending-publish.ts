@@ -1,3 +1,4 @@
+import type { PendingConfirmationScan } from './pending-confirmation-scan.js';
 import { validPublishConfirmationBound } from './publish-confirmation-bound.js';
 import { ethers } from 'ethers';
 import { GRAPH_KA_CONTENT_SCOPE_VERSION } from '@origintrail-official/dkg-core';
@@ -47,6 +48,7 @@ export function pendingPublishJournalEntry(p: PendingPublish): JournalEntry {
       : {}),
     createdAt: p.createdAt,
     confirmationBlockLowerBound: p.confirmationBlockLowerBound,
+    ...(validPublishConfirmationBound(p.confirmationBlockLowerBound) ? { confirmationBoundEvidence: 'canonical-transaction-v1' as const } : {}),
     ...(p.awaitingConfirmationRecovery ? { awaitingConfirmationRecovery: true } : {}),
   };
 }
@@ -93,7 +95,7 @@ export class PendingPublishRegistry {
     if (removed) { this.admittedAt.delete(ual); this.revision++; }
     return removed;
   }
-  get confirmationScan() {
+  get confirmationScan(): PendingConfirmationScan {
     // Capture admission evidence with this revision. Removals invalidate completion
     // but cannot rewind existing work; later-bound admissions cannot starve history.
     const admitted = [...this.entries].map(([ual, pending]) => ({
