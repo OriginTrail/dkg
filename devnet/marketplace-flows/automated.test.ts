@@ -145,6 +145,20 @@ const statementOf = async (node: DevnetNode, epoch: number) =>
 const sum = (values: bigint[]): bigint => values.reduce((a, b) => a + b, 0n);
 const valueOf = (via: 'wallet' | 'account', serviceId?: string): bigint =>
   sum(calls.filter((c) => c.via === via && (serviceId === undefined || c.serviceId === serviceId)).map((c) => c.value));
+/** A buyer's reconciliation for an epoch: subscription, service, seller, held receipts and value, landed, matched, landed value. */
+const reconciledRows = async (node: DevnetNode, epoch: number) =>
+  (ok(await api(node, 'GET', `${M}/reconciliation?epoch=${epoch}`), `GET /reconciliation on node${node.num}`).rows as any[])
+    .map((r) => [r.subscriptionId.toLowerCase(), r.serviceId.toLowerCase(), Number(r.seller), r.held.count, r.held.value,
+      r.landed.count, r.landed.matched, r.landed.value])
+    .sort();
+/** What `reconciledRows` shows once every call the suite made through `via` has landed and matched a receipt the buyer holds. */
+const reconciledFromCalls = (via: 'wallet' | 'account', subscriptionId: string) => {
+  const made = calls.filter((c) => c.via === via);
+  return [...new Set(made.map((c) => c.serviceId))].map((serviceId) => {
+    const n = made.filter((c) => c.serviceId === serviceId).length;
+    return [subscriptionId.toLowerCase(), serviceId, Number(sellerId), 0, '0', n, n, String(valueOf(via, serviceId))];
+  }).sort();
+};
 
 /** A call through `node`'s gateway that the seller serves, recorded for the checks that follow. */
 async function servedCall(node: DevnetNode, key: { secret: string }, model: string, via: 'wallet' | 'account'): Promise<any> {
@@ -448,8 +462,18 @@ describe.sequential('the marketplace on devnet nodes', () => {
   step("3c. the buyer's reconciliation and statement, and the seller's earnings, show the calls", async () => {
     const landed = await receiptsLanded(chain.qs, firstBlock, [walletSubscription]);
     const counted = sum(landed.map((l) => l.counted));
-    const reconciliation = ok(await api(buyer, 'GET', `${M}/reconciliation?epoch=${E + 1}`), 'reconciliation');
-    expect(JSON.stringify(reconciliation)).toContain(SERVICE_A);
+    // Each buyer matches every receipt that landed to a call it made: a row per service it called, none held.
+    const buyers = [[buyer, 'wallet', walletSubscription], [accountBuyer, 'account', accountSubscription]] as const;
+    for (const [node, via, subscriptionId] of buyers) {
+      const expected = reconciledFromCalls(via, subscriptionId);
+      let rows = await reconciledRows(node, E + 1);
+      for (const until = Date.now() + 30_000; JSON.stringify(rows) !== JSON.stringify(expected) && Date.now() < until;) {
+        await new Promise((resolve) => setTimeout(resolve, 3_000));
+        rows = await reconciledRows(node, E + 1);
+      }
+      expect(rows, `the ${via} buyer's reconciliation: subscription, service, seller, held, held value, landed, matched, landed value`)
+        .toEqual(expected);
+    }
     const statement = await statementOf(buyer, E + 1);
     expect(statement).toMatchObject({ final: false, calls: 3, counted: String(counted), held: '0' });
     expect(statement.lines.map((l: any) => [l.serviceId.toLowerCase(), l.seller, l.calls]).sort())
