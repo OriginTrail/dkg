@@ -64,6 +64,28 @@ describe('collection update delivery outside scan leases', () => {
     expect(seen).toEqual([50, 51]);
   });
 
+  it('recovers queue overflow through the next scan without losing or repeating a callback', async () => {
+    const events = Array.from({ length: 2_049 }, (_, i) => update(i + 1));
+    const { adapter, filters } = makeChain({ head: 2_100, events });
+    const saved: number[] = [];
+    const delivered: number[] = [];
+    let now = 0;
+    const owner = new ChainEventPoller({ chain: adapter, publishHandler: makeHandler(), clock: () => now,
+      cursorPersistence: { loadLane: async () => 1, saveLane: async (_lane, block) => { saved.push(block); } },
+      onCollectionUpdated: async ({ blockNumber }) => { delivered.push(blockNumber); },
+    });
+    await poll(owner);
+    expect(delivered).toHaveLength(2_048);
+    expect(saved).toEqual([]); // the failed range remains recoverable from its previous cursor
+    now = 60_000; await poll(owner);
+    expect(filters[1].fromBlock).toBe(1);
+    expect(delivered).toEqual(events.map(event => event.blockNumber));
+    expect(saved).toEqual([2_048]); // callback 2,049 was still pending when the cursor was saved
+    now = 120_000; await poll(owner);
+    expect(delivered).toHaveLength(2_049);
+    expect(saved).toEqual([2_048, 2_100]);
+  });
+
   it('retries failed callbacks without rescanning their entire range and retains the external refresh ceiling', async () => {
     const { adapter, filters } = makeChain({ head: 100, events: [update(50)] });
     let now = 0; let attempts = 0;
