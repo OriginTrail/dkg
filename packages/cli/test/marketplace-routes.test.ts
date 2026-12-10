@@ -223,6 +223,24 @@ describe('the catalog routes', () => {
     expect(log).toHaveBeenCalledWith(expect.stringMatching(/tracUsd .*no USD/));
     await refused.stop();
   });
+
+  it("give the buyer's automatic top-ups the gateway's calls when the gateway starts", async () => {
+    const { epoch } = await chain.getEpochTimes();
+    await chain.approveServiceSubscriptionsWallet(10n ** 24n);
+    await chain.fundFromWallet({
+      epoch, sessionKey: OTHER, planDigest: ethers.ZeroHash,
+      budgets: [{ serviceId: A, serviceClass: 1, value: 10n * TRAC, maxPricePerUnit: 1000n }],
+    });
+    expect((await api('PUT', '/api/marketplace/plan', plan)).status).toBe(200);
+    // Without the node's calls, the buyer cannot tell when a budget runs low: the plan shows no top-ups.
+    expect((await api('GET', '/api/marketplace/plan')).body).not.toHaveProperty('topUps');
+    const agentStub = { sendMarketplaceMessage: vi.fn(), subscribeToContextGraph: vi.fn(), query: vi.fn(async () => ({ bindings: [] })) };
+    const started = await startMarketplaceGateway({ config: { marketplace: {} }, agent: agentStub, buyer: buyer!, dataDir: dir, log: vi.fn() });
+    expect((await api('GET', '/api/marketplace/plan')).body).toMatchObject({
+      topUps: { epoch, services: [{ serviceId: A, own: String(10n * TRAC), toppedUp: '0', limit: String(10n * TRAC) }] },
+    });
+    await started.stop();
+  });
 });
 
 describe('the seller routes', () => {
