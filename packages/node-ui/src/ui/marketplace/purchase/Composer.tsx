@@ -29,6 +29,8 @@ export interface Draft {
   lines: Line[];
   renew: boolean;
   renewUntil: string;
+  /** The plan's limit on automatic top-ups, as typed: a multiple of each budget's amount, 0 for none. */
+  topUpLimit: string;
 }
 
 /** The prices that hold in the epoch being funded: the next one's where a seller has set it. */

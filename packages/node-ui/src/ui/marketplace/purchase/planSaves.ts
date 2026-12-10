@@ -18,7 +18,7 @@
 // so one confirmation never pays the running epoch twice.
 import { isMarketplaceError, marketplaceApi } from '../api/client.js';
 import { pendingApi } from '../api/pending-client.js';
-import type { AddNow } from './model.js';
+import { DEFAULT_TOP_UP_LIMIT, type AddNow } from './model.js';
 import type { Plan, PlanRequest } from '../api/types.js';
 
 let confirmations = 0;
@@ -55,7 +55,10 @@ async function addedShows(addNow: AddNow, plan: PlanRequest): Promise<boolean> {
   });
 }
 
-/** A plan's terms, as the node keeps them: each service by id with its class, value, cap and pinned seller; the source; the renewal. */
+/**
+ * A plan's terms, as the node keeps them: each service by id with its class, value, cap and pinned seller; the
+ * source; the renewal; the limit on automatic top-ups, which the node shows at its default when a plan has none.
+ */
 function termsOf(p: PlanRequest | Plan): string {
   const services = p.services
     .map((s) => ({
@@ -64,7 +67,7 @@ function termsOf(p: PlanRequest | Plan): string {
     }))
     .sort((a, b) => (a.serviceId < b.serviceId ? -1 : 1));
   const source = p.source.kind === 'account' ? { kind: 'account', accountId: p.source.accountId } : { kind: 'wallet' };
-  return JSON.stringify({ services, source, renew: p.renew, renewUntilEpoch: p.renewUntilEpoch ?? null });
+  return JSON.stringify({ services, source, renew: p.renew, renewUntilEpoch: p.renewUntilEpoch ?? null, topUpLimit: p.topUpLimit ?? DEFAULT_TOP_UP_LIMIT });
 }
 
 /** The node took the plan of confirmation `ticket`: no older save may go, and no older unsettled one matters. */
