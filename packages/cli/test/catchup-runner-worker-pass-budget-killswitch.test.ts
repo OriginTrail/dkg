@@ -2,6 +2,7 @@
 // Configuration is resolved at job start, so this suite shares the canonical
 // worker harness and no longer depends on module-import order.
 import {
+  selectedSharedExecution,
   durableCatchupResult as durableResult,
   runWorkerCatchup,
   sharedCatchupResult as sharedResult,
@@ -78,9 +79,9 @@ describe('#2050 continuation-pass kill switch (DKG_SWM_CATCHUP_PASS_BUDGET_MS=0)
             // never happen, so the branch is deliberately unreachable — and its
             // presence is what makes the env var the ONLY difference between the
             // two fixtures.
-            return sharedCalls.length === 1
+            return selectedSharedExecution(sharedCalls.length === 1
               ? partialSharedRound(2, 3)
-              : partialSharedRound(3, 3);
+              : partialSharedRound(3, 3), false);
           }
           case 'logCatchupPass':
             passLines.push(String(args[0]));

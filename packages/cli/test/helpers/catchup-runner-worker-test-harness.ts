@@ -113,6 +113,15 @@ export function sharedCatchupResult() {
   };
 }
 
+/** Explicit ordinary execution, including a selected request's ordinary fallback. */
+export function ordinarySharedExecution<T>(shared: T) {
+  return { kind: 'ordinary-shared-memory' as const, shared };
+}
+
+export function selectedSharedExecution<T>(shared: T, scopeComplete: boolean) {
+  return { kind: 'selected-shared-memory' as const, shared, scopeComplete };
+}
+
 let nextRunId = 1;
 
 export async function runWorkerCatchup(
@@ -126,15 +135,14 @@ export async function runWorkerCatchup(
       if (message.type === 'invoke') {
         if (message.runId !== runId) { reject(new Error('Worker invoke lost its owning run')); return; }
         handler(message.method, message.args).then(
-          (result) => fakeCatchupParentPort.emitMessage({
-            type: 'invoke-result',
-            invokeId: message.invokeId,
-            // Legacy convenience fixtures describe a raw ordinary peer payload;
-            // the simulated host always emits the production discriminated wire shape.
-            result: message.method === 'syncSharedMemory' && result !== null
-              && typeof result === 'object' && !('kind' in result)
-              ? { kind: 'ordinary-shared-memory', shared: result } : result,
-          }),
+          (result) => {
+            if (message.method === 'syncSharedMemory' && (result === null
+              || typeof result !== 'object' || !('kind' in result))) {
+              reject(new Error('SWM fixtures must return an explicit execution discriminant'));
+              return;
+            }
+            fakeCatchupParentPort.emitMessage({ type: 'invoke-result', invokeId: message.invokeId, result });
+          },
           (error: unknown) => fakeCatchupParentPort.emitMessage({
             type: 'invoke-result',
             invokeId: message.invokeId,

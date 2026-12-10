@@ -15,6 +15,8 @@
 //     clean round settles nothing — it can neither stop the walk nor narrow a
 //     later peer to one plane.
 import {
+  ordinarySharedExecution,
+  selectedSharedExecution,
   durableCatchupResult as durableResult,
   runWorkerCatchup,
   sharedCatchupResult as sharedResult,
@@ -178,7 +180,7 @@ describe('catchup-runner-worker-impl bounded fan-out (sync-storm mitigation C-1)
           return durableResult();
         case 'syncSharedMemory':
           sharedCalls.push(args[0] as string);
-          return sharedResult();
+          return selectedSharedExecution(sharedResult(), false);
         case 'finalizeCatchup':
           return null;
         default:
@@ -1013,7 +1015,7 @@ describe('catchup-runner-worker-impl bounded fan-out (sync-storm mitigation C-1)
         case 'syncSharedMemory':
           expect(args[4]).toBe(true);
           sharedCalls.push(args[0] as string);
-          return sharedResult();
+          return selectedSharedExecution(sharedResult(), false);
         case 'finalizeCatchup':
           return null;
         default:
@@ -1115,7 +1117,7 @@ describe('catchup-runner-worker-impl bounded fan-out (sync-storm mitigation C-1)
           sharedCalls.push(args[0] as string);
           // The curator has nothing; a later member holds the rows.
           if (args[0] === 'peer-0') {
-            return {
+            return selectedSharedExecution({
               ...sharedResult(),
               insertedTriples: 0,
               fetchedDataTriples: 0,
@@ -1123,9 +1125,9 @@ describe('catchup-runner-worker-impl bounded fan-out (sync-storm mitigation C-1)
               bytesReceived: 0,
               completedPhases: 2,
               emptyResponses: 1,
-            };
+            }, false);
           }
-          return sharedResult();
+          return selectedSharedExecution(sharedResult(), false);
         case 'finalizeCatchup':
           return null;
         default:
@@ -1169,7 +1171,7 @@ describe('catchup-runner-worker-impl bounded fan-out (sync-storm mitigation C-1)
           sharedSources.push(args[3] as string | undefined);
           // The curator engages and fails (so SWM is never settled); every
           // fallback peer transport-fails, delivering nothing at all.
-          return args[0] === 'peer-0'
+          return selectedSharedExecution(args[0] === 'peer-0'
             ? {
               ...sharedResult(),
               insertedTriples: 0,
@@ -1185,7 +1187,7 @@ describe('catchup-runner-worker-impl bounded fan-out (sync-storm mitigation C-1)
               bytesReceived: 0,
               completedPhases: 0,
               failedPeers: 1,
-            };
+            }, false);
         case 'finalizeCatchup':
           return null;
         default:
@@ -1338,14 +1340,14 @@ describe('catchup-runner-worker-impl bounded fan-out (sync-storm mitigation C-1)
         case 'syncSharedMemory':
           expect(args[4]).toBe(false);
           sharedCalls.push(args[0] as string);
-          return {
+          return ordinarySharedExecution({
             ...sharedResult(),
             insertedTriples: 0,
             fetchedDataTriples: 0,
             insertedDataTriples: 0,
             bytesReceived: 0,
             emptyResponses: 1,
-          };
+          });
         case 'finalizeCatchup':
           return null;
         default:
@@ -1543,7 +1545,7 @@ describe('catchup-runner-worker-impl bounded fan-out (sync-storm mitigation C-1)
           return durableResult();
         case 'syncSharedMemory':
           sharedCalls.push(args[0] as string);
-          return {
+          return selectedSharedExecution({
             ...sharedResult(),
             insertedTriples: 5,
             insertedMetaTriples: 5,
@@ -1552,7 +1554,7 @@ describe('catchup-runner-worker-impl bounded fan-out (sync-storm mitigation C-1)
             bytesReceived: 0,
             emptyResponses: 0,
             completedPhases: 2,
-          };
+          }, false);
         case 'finalizeCatchup':
           return null;
         default:
@@ -1896,7 +1898,7 @@ describe('catchup-runner-worker-impl bounded fan-out (sync-storm mitigation C-1)
         }
         case 'syncSharedMemory':
           sharedCalls += 1;
-          return sharedResult();
+          return selectedSharedExecution(sharedResult(), false);
         case 'finalizeCatchup':
           return null;
         default:
@@ -2002,7 +2004,7 @@ describe('catchup-runner-worker-impl bounded fan-out (sync-storm mitigation C-1)
           return durableResult();
         case 'syncSharedMemory': {
           sharedCalls += 1;
-          return sharedCalls === 1
+          return selectedSharedExecution(sharedCalls === 1
             ? {
                 ...sharedResult(),
                 insertedTriples: 0,
@@ -2012,7 +2014,7 @@ describe('catchup-runner-worker-impl bounded fan-out (sync-storm mitigation C-1)
                 completedPhases: 0,
                 deferredBackpressure: 1,
               }
-            : sharedResult();
+            : sharedResult(), false);
         }
         case 'finalizeCatchup':
           finalizeCalls.push([]);
@@ -2061,7 +2063,7 @@ describe('catchup-runner-worker-impl bounded fan-out (sync-storm mitigation C-1)
           case 'syncSharedMemory':
             sharedCalls += 1;
             callOrder.push('shared');
-            return sharedResult();
+            return selectedSharedExecution(sharedResult(), false);
           case 'finalizeCatchup':
             return null;
           default:
@@ -2102,7 +2104,7 @@ describe('catchup-runner-worker-impl bounded fan-out (sync-storm mitigation C-1)
             };
           case 'syncSharedMemory':
             sharedCalls += 1;
-            return sharedResult();
+            return selectedSharedExecution(sharedResult(), false);
           case 'finalizeCatchup':
             finalizeCalls.push([]);
             return null;
@@ -2142,7 +2144,7 @@ describe('catchup-runner-worker-impl bounded fan-out (sync-storm mitigation C-1)
           case 'syncDurable':
             return { ...durableResult(), deniedPhases: 1 };
           case 'syncSharedMemory':
-            return { ...sharedResult(), deniedPhases: 1 };
+            return selectedSharedExecution({ ...sharedResult(), deniedPhases: 1 }, false);
           case 'finalizeCatchup':
             return null;
           default:
@@ -2390,7 +2392,7 @@ describe('catchup-runner-worker-impl bounded fan-out (sync-storm mitigation C-1)
               emptyResponses: 2,
             };
           case 'syncSharedMemory':
-            return {
+            return selectedSharedExecution({
               ...sharedResult(),
               insertedTriples: 0,
               fetchedDataTriples: 0,
@@ -2398,7 +2400,7 @@ describe('catchup-runner-worker-impl bounded fan-out (sync-storm mitigation C-1)
               bytesReceived: 0,
               completedPhases: 2,
               emptyResponses: 2,
-            };
+            }, false);
           case 'finalizeCatchup':
             return null;
           default:
@@ -2497,9 +2499,9 @@ describe('#2050 continuation loop — a failed-but-productive pass earns another
             sharedCalls.push(String(args[0]));
             // Pass 1 resolved 2 of 3 and did not finish; pass 2 finishes the
             // manifest, which takes the peer out of the capable set.
-            return sharedCalls.length === 1
+            return selectedSharedExecution(sharedCalls.length === 1
               ? partialSharedRound(2, 3)
-              : partialSharedRound(3, 3);
+              : partialSharedRound(3, 3), false);
           }
           default:
             return null;
@@ -2568,17 +2570,19 @@ describe('#2050 continuation loop — a failed-but-productive pass earns another
             };
           case 'syncSharedMemory':
             sharedCalls.push(peerId);
-            if (peerId === CURATOR) return sharedResult();
+            if (peerId === CURATOR) return { kind: 'selected-shared-memory', shared: sharedResult(), scopeComplete: true };
             otherSharedCalls += 1;
-            return otherSharedCalls === 1
+            return { kind: 'selected-shared-memory', scopeComplete: false, shared: otherSharedCalls === 1
               ? partialSharedRound(2, 3)
-              : partialSharedRound(3, 3);
+              : partialSharedRound(3, 3) };
           default:
             return null;
         }
       },
     );
 
+    expect(result.diagnostics?.sharedMemory?.authorityUnanswered).toBe(false);
+    expect(result.cleanPlaneCompletions?.sharedMemory.verifiedDataPeers).toBe(1);
     expect(sharedCalls.filter((peerId) => peerId === CURATOR)).toHaveLength(1);
     expect(sharedCalls.filter((peerId) => peerId === OTHER)).toHaveLength(2);
     expect(durableCalls.filter((peerId) => peerId === OTHER)).toHaveLength(1);
@@ -2611,9 +2615,9 @@ describe('#2050 continuation loop — a failed-but-productive pass earns another
             return durableResult();
           case 'syncSharedMemory': {
             sharedCalls.push(String(args[0]));
-            return sharedCalls.length === 1
+            return selectedSharedExecution(sharedCalls.length === 1
               ? partialSharedRound(2, 3)
-              : partialSharedRound(3, 3);
+              : partialSharedRound(3, 3), false);
           }
           case 'logCatchupPass':
             passLines.push(String(args[0]));
@@ -2662,7 +2666,7 @@ describe('#2050 continuation loop — a failed-but-productive pass earns another
             return durableResult();
           case 'syncSharedMemory':
             sharedCalls.push(String(args[0]));
-            return truncatedSharedRound(0, 3);
+            return selectedSharedExecution(truncatedSharedRound(0, 3), false);
           default:
             return null;
         }
@@ -2706,7 +2710,7 @@ describe('#2050 continuation loop — a failed-but-productive pass earns another
             sharedCalls.push(String(args[0]));
             const resolved = seen;
             seen += 1;
-            return partialSharedRound(resolved, 3);
+            return selectedSharedExecution(partialSharedRound(resolved, 3), false);
           }
           default:
             return null;
@@ -2772,11 +2776,11 @@ describe('#2050 capability gate — which peers earn a second pass', () => {
           case 'syncSharedMemory': {
             const peerId = String(args[0]);
             shared.push(peerId);
-            if (peerId !== PRODUCTIVE) return otherRound();
+            if (peerId !== PRODUCTIVE) return selectedSharedExecution(otherRound(), false);
             // Advances coverage every pass, so the loop keeps reaching the gate
             // instead of stopping at `coverage-stalled`.
             const seen = shared.filter((p) => p === PRODUCTIVE).length;
-            return round(PRODUCTIVE, seen, 9);
+            return selectedSharedExecution(round(PRODUCTIVE, seen, 9), false);
           }
           default:
             return null;
@@ -2895,14 +2899,14 @@ describe('#2050 coverage retention across a failed round', () => {
               // gate is now a sum over each peer's OWN high-water
               // (`totalPeerProgress`), which rises whenever ANY peer advances.
               // The margin is kept as belt-and-braces, not as a workaround.
-              return {
+              return selectedSharedExecution({
                 ...sharedResult(),
                 failedPhases: 1,
                 swmCoverage: cov(STEADY, steadySeen * 10, 99),
-              };
+              }, false);
             }
             otherSeen += 1;
-            return otherRound(otherSeen);
+            return selectedSharedExecution(otherRound(otherSeen), false);
           }
           default:
             return null;
