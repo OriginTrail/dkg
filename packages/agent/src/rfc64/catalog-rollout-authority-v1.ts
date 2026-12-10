@@ -411,10 +411,10 @@ export function projectRfc64EffectiveAuthorityV1(
   const common = { contextGraphId, selected: eligible, eligible, mode, killSwitchActive };
   const gated = (policy: Rfc64CatalogAuthorityPolicyV1) => gateRfc64AuthorityCapabilitiesV1(policy, activity);
   if (mode === 'catalog') {
-    // Preserve the eligible/legacy discriminant while defining catalog capabilities once.
+    // Preserve the type-level correlation without duplicating catalog capabilities.
     const eligibility = eligible
-      ? { eligible: true as const, legacySyncAllowed: false as const }
-      : { eligible: false as const, legacySyncAllowed: true as const };
+      ? { eligible: true, legacySyncAllowed: false } as const
+      : { eligible: false, legacySyncAllowed: true } as const;
     return gated(Object.freeze({ ...common, ...eligibility, active: true, mode: 'catalog',
       track2Enabled: true, authoringAllowed: true, reconciliationLane: 'catalog-apply' }));
   }
