@@ -1,3 +1,4 @@
+import { PendingConfirmationRecovery } from './pending-confirmation-scan.js';
 import { prepareCollectionUpdateEvent, type NormalizedCollectionUpdateEvent } from './chain-event-boundary.js';
 import {
   withRpcRequestContext,
@@ -199,6 +200,9 @@ export class ChainEventPoller {
   constructor(config: ChainEventPollerConfig) {
     this.chain = config.chain;
     this.publishHandler = config.publishHandler;
+    this.publishHandler.bindPendingConfirmationRecovery(
+      this.chain.chainId !== 'none' && typeof this.chain.getBlockNumber === 'function',
+    );
     this.intervalMs = config.intervalMs ?? 12_000;
     this.clock = config.clock ?? (() => Date.now());
     this.onContextGraphCreated = config.onContextGraphCreated;
@@ -316,6 +320,7 @@ export class ChainEventPoller {
   }
 
   private laneSpecs(): ChainEventPollerLaneSpec[] {
+    const pendingRecovery = new PendingConfirmationRecovery();
     return [
       {
         name: 'publish',
@@ -323,8 +328,9 @@ export class ChainEventPoller {
         eventTypes: () => ['KCCreated'],
         cursorStrategy: () => {
           const scan = this.publishHandler.pendingConfirmationScan;
-          return { kind: 'pending-confirmations', legacyAggregateCursor: false, ...scan,
-            onCaughtUp: revision => this.publishHandler.completePendingConfirmationRecovery(revision) };
+          return { kind: 'pending-confirmations', legacyAggregateCursor: false,
+            lifecycle: pendingRecovery.snapshot(scan,
+              revision => this.publishHandler.completePendingConfirmationRecovery(revision)) };
         },
         cadenceMs: this.intervalMs,
         dispatch: (event, ctx, signal) => this.handleBatchCreated(event, ctx, signal),

@@ -63,9 +63,8 @@ describe('pending publish receipt bounds', () => {
   });
 });
 
-function clearPending(handler: PublishHandler) {
-  for (const item of (handler as unknown as { pendingPublishes: Map<string, { timeout: ReturnType<typeof setTimeout> }> }).pendingPublishes.values()) clearTimeout(item.timeout);
-}
+const clearPending = (handler: PublishHandler) => handler.pausePendingExpiry();
+
 const poll = (owner: ChainEventPoller) => (owner as unknown as { poll(): Promise<void> }).poll();
 
 describe('publish confirmation range and journal', () => {
@@ -94,7 +93,7 @@ describe('publish confirmation range and journal', () => {
       expect(handler.pendingConfirmationScan.fromBlock).toBe(42);
       expect(await restored.restorePendingPublishes()).toBe(1);
       expect(restored.pendingConfirmationScan.fromBlock).toBe(42);
-    } finally { clearPending(handler); clearPending(restored); }
+    } finally { await clearPending(handler); await clearPending(restored); }
   });
 
   it('finds a live confirmation more than one fixed lookback behind head', async () => {
@@ -109,7 +108,7 @@ describe('publish confirmation range and journal', () => {
       await poll(new ChainEventPoller({ chain: adapter, publishHandler: handler }));
       expect(filters[0]).toMatchObject({ fromBlock: 42, toBlock: 9041 });
       expect(confirmed).toHaveBeenCalledOnce();
-    } finally { clearPending(handler); }
+    } finally { await clearPending(handler); }
   });
 
   it('rewinds for a later restored publish even if the lane and persisted cursor passed its receipt', async () => {
@@ -125,7 +124,7 @@ describe('publish confirmation range and journal', () => {
       entries = [journalEntry({ ual: 'new-pending', confirmationBlockLowerBound: 50 })];
       await handler.restorePendingPublishes(); now = 12_000; await poll(owner);
       expect(filters[1].fromBlock).toBe(50);
-    } finally { clearPending(handler); }
+    } finally { await clearPending(handler); }
   });
 
   it('restores the admission revision when a rewound scan loses its lease', async () => {
@@ -149,7 +148,7 @@ describe('publish confirmation range and journal', () => {
       valid = true; now += 60_000; await poll(owner);
       expect(filters.map(filter => filter.fromBlock)).toEqual([900, 50, 50]);
       expect(confirmed).toHaveBeenCalledOnce();
-    } finally { clearPending(handler); }
+    } finally { await clearPending(handler); }
   });
 
   it.each(['legacy', 'graph'] as const)('rewinds for live %s acceptance after the same poller advanced', async kind => {
@@ -186,7 +185,7 @@ describe('publish confirmation range and journal', () => {
       expect(filters[1].fromBlock).toBe(50);
       expect(confirmed).toHaveBeenCalledOnce();
       await expect(confirmed.mock.results[0]!.value).resolves.toBe(true);
-    } finally { clearPending(handler); }
+    } finally { await clearPending(handler); }
   });
 
   it('finds a transaction re-included before its initial unfinalized receipt', async () => {
@@ -203,7 +202,7 @@ describe('publish confirmation range and journal', () => {
       await handler.restorePendingPublishes(); await poll(new ChainEventPoller({ chain: canonicalChain.adapter, publishHandler: handler }));
       expect(canonicalChain.filters[0].fromBlock).toBe(1);
       expect(handler.hasPendingPublishes).toBe(false);
-    } finally { clearPending(handler); await store.close(); }
+    } finally { await clearPending(handler); await store.close(); }
   });
 
   it('ignores receipt-only bounds written before canonical evidence was required', async () => {
@@ -211,7 +210,7 @@ describe('publish confirmation range and journal', () => {
       journal: { load: async () => [journalEntry({ confirmationBlockLowerBound: 100, confirmationBoundEvidence: undefined })] } as never,
     });
     try { await handler.restorePendingPublishes(); expect(handler.pendingConfirmationScan.fromBlock).toBe(1); }
-    finally { clearPending(handler); }
+    finally { await clearPending(handler); }
   });
 
   it.each(['graph', 'legacy'] as const)('protects newly accepted %s data past TTL, then expires after complete recovery', async kind => {
@@ -239,7 +238,7 @@ describe('publish confirmation range and journal', () => {
       expect(handler.hasPendingPublishes).toBe(true); await expect(exists()).resolves.toMatchObject({ value: true });
       await vi.advanceTimersByTimeAsync(60_000); await poll(owner); await vi.advanceTimersByTimeAsync(60_000);
       expect(handler.hasPendingPublishes).toBe(false); await expect(exists()).resolves.toMatchObject({ value: false });
-    } finally { clearPending(handler); await store.close(); }
+    } finally { await clearPending(handler); await store.close(); }
   });
 
   it('retains a legacy publish beyond one hour until a high-block chain has been checked', async () => {
@@ -262,14 +261,14 @@ describe('publish confirmation range and journal', () => {
       // An interrupted recovery survives restart even after its original TTL.
       expect(rows[0].awaitingConfirmationRecovery).toBe(true);
       const restarted = new PublishHandler(new OxigraphStore(), new TypedEventBus(), { confirmationRecovery: 'preserve-persisted', journal: journal as never });
-      expect(await restarted.restorePendingPublishes()).toBe(1); clearPending(restarted);
+      expect(await restarted.restorePendingPublishes()).toBe(1); await clearPending(restarted);
       for (let page = 0; page < 2_223 && handler.hasPendingPublishes; page++) {
         await poll(owner); await vi.advanceTimersByTimeAsync(12_000);
       }
       expect(handler.hasPendingPublishes).toBe(false);
       const result = await store.query(`ASK { GRAPH <did:dkg:context-graph:${entry.contextGraphId}/_meta> { <${entry.ual}> <http://dkg.io/ontology/status> "confirmed" } }`);
       expect(result).toMatchObject({ type: 'boolean', value: true });
-    } finally { clearPending(handler); await store.close(); }
+    } finally { await clearPending(handler); await store.close(); }
   });
 
   it('preserves historical progress during later-bound admissions and removals', async () => {
@@ -293,7 +292,7 @@ describe('publish confirmation range and journal', () => {
       expect(filters.map(filter => filter.fromBlock)).toEqual([1, 9_001, 18_001, 27_001, 36_001, 45_001, 90_000]);
       expect(confirmed).toHaveBeenCalledOnce();
       await expect(confirmed.mock.results[0]!.value).resolves.toBe(true);
-    } finally { clearPending(handler); }
+    } finally { await clearPending(handler); }
   });
 
   it.each(['enabled', 'disabled', 'preserve-persisted'] as const)('normalizes %s recovery at restore, independently of poller construction', async confirmationRecovery => {
@@ -350,7 +349,7 @@ describe('publish confirmation range and journal', () => {
       expect(handler.hasPendingPublishes).toBe(false);
       await (handler as unknown as { journalWriteQueue: Promise<void> }).journalWriteQueue;
       expect(rows).toEqual([]);
-    } finally { clearPending(handler); }
+    } finally { await clearPending(handler); }
   });
 
   it('retains a publish beyond TTL below its receipt with live-head recovery', async () => {
@@ -374,7 +373,7 @@ describe('publish confirmation range and journal', () => {
       expect(handler.hasPendingPublishes).toBe(false);
       expect(await store.query(`ASK { GRAPH <did:dkg:context-graph:${entry.contextGraphId}/_meta> { <${entry.ual}> <http://dkg.io/ontology/status> "confirmed" } }`))
         .toMatchObject({ type: 'boolean', value: true });
-    } finally { clearPending(handler); await store.close(); }
+    } finally { await clearPending(handler); await store.close(); }
   });
 
   it('expires unmatched pending publishes on an adapter with only a conservative scan lease', async () => {
@@ -394,7 +393,7 @@ describe('publish confirmation range and journal', () => {
       expect(handler.hasPendingPublishes).toBe(false);
       await (handler as unknown as { journalWriteQueue: Promise<void> }).journalWriteQueue;
       expect(rows).toEqual([]);
-    } finally { clearPending(handler); }
+    } finally { await clearPending(handler); }
   });
 
   it('does not release a newly accepted earlier publish when an older in-flight scan completes', async () => {
@@ -438,7 +437,7 @@ describe('publish confirmation range and journal', () => {
       expect(filters[1].fromBlock).toBe(50);
       expect(confirmed).toHaveBeenCalledOnce();
       await expect(confirmed.mock.results[0]!.value).resolves.toBe(true);
-    } finally { release(); await scanning; clearPending(handler); await store.close(); }
+    } finally { release(); await scanning; await clearPending(handler); await store.close(); }
   });
 
   it('allows older unmatched entries to expire despite an admission during every poll', async () => {
@@ -463,7 +462,7 @@ describe('publish confirmation range and journal', () => {
       const registry = (handler as unknown as { pendingPublishes: { has(key: string): boolean } }).pendingPublishes;
       expect(registry.has('older')).toBe(false);
       expect(registry.has(`new-${admissions}`)).toBe(true);
-    } finally { clearPending(handler); }
+    } finally { await clearPending(handler); }
   });
 
   it('protects a behind-cursor admission until the next sweep confirms its earlier event', async () => {
@@ -503,7 +502,7 @@ describe('publish confirmation range and journal', () => {
       expect(handler.hasPendingPublishes).toBe(false);
       await vi.advanceTimersByTimeAsync(60_000);
       await expect(exists()).resolves.toMatchObject({ value: true });
-    } finally { clearPending(handler); await store.close(); }
+    } finally { await clearPending(handler); await store.close(); }
   });
 
   it('finishes multi-page confirmation and expiry despite unbounded admissions during every page', async () => {
@@ -537,7 +536,7 @@ describe('publish confirmation range and journal', () => {
       expect(registry.has(original.ual)).toBe(false);
       expect(registry.has('urn:expire-original')).toBe(false);
       expect(registry.has(`urn:continuous-${admissions}`)).toBe(true);
-    } finally { clearPending(handler); }
+    } finally { await clearPending(handler); }
   });
 
   it('finishes recovery through the live path when the index always lags', async () => {
@@ -556,7 +555,7 @@ describe('publish confirmation range and journal', () => {
       head += 50; await vi.advanceTimersByTimeAsync(12_000); await poll(owner);
       await vi.advanceTimersByTimeAsync(3_600_001);
       expect(handler.hasPendingPublishes).toBe(false);
-    } finally { clearPending(handler); }
+    } finally { await clearPending(handler); }
   });
 
   it('replays after lease retirement and confirms data visible only in the replacement revision', async () => {
@@ -590,7 +589,7 @@ describe('publish confirmation range and journal', () => {
       expect(handler.hasPendingPublishes).toBe(false);
       await vi.advanceTimersByTimeAsync(60_000);
       await expect(store.query('ASK { GRAPH ?g { <urn:lease-data> <urn:p> "retained" } }')).resolves.toMatchObject({ value: true });
-    } finally { clearPending(handler); await store.close(); }
+    } finally { await clearPending(handler); await store.close(); }
   });
 
   it('releases expiration only after the current admission revision reaches the head', async () => {
@@ -616,7 +615,7 @@ describe('publish confirmation range and journal', () => {
       expect(handler.pendingConfirmationScan.revision).toBe(admission.revision + 1);
       await (handler as unknown as { journalWriteQueue: Promise<void> }).journalWriteQueue;
       expect(rows).toEqual([]);
-    } finally { clearPending(handler); }
+    } finally { await clearPending(handler); }
   });
 
   it.each([undefined, NaN, -1, 1.5])('falls back to paged history for unknown/invalid persisted bound %s', async bound => {
@@ -628,7 +627,7 @@ describe('publish confirmation range and journal', () => {
       const { adapter, filters } = makeChain({ head: 100_000 });
       await poll(new ChainEventPoller({ chain: adapter, publishHandler: handler }));
       expect(filters[0]).toMatchObject({ fromBlock: 1, toBlock: 9000 });
-    } finally { clearPending(handler); }
+    } finally { await clearPending(handler); }
   });
 });
 

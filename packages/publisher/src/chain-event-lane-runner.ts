@@ -1,4 +1,4 @@
-import { planPendingConfirmationRecovery, type PendingConfirmationScan, type PendingConfirmationCheckpoint } from './pending-confirmation-scan.js';
+import type { ChainEventCursorLifecycle } from './pending-confirmation-scan.js';
 import { ChainEventScanReplayJournal } from './chain-event-scan-replay-journal.js';
 import {
   type ChainAdapter,
@@ -30,7 +30,6 @@ export type ChainEventPollerLane =
 interface ChainEventPollerLaneState {
   lastBlock: number;
   headKnown: boolean;
-  recoveryCheckpoint?: PendingConfirmationCheckpoint;
   nextRunAtMs?: number;
   failureBackoffMs?: number;
 }
@@ -44,14 +43,15 @@ interface ChainEventPollerLaneState {
  * of unrelated saved cursors or the time at which the lane first activates.
  */
 export type ChainEventPollerLaneCursorStrategy = (
-  | (PendingConfirmationScan & {
+  | {
     kind: 'pending-confirmations';
-    /** Recovery completion is owned by this immutable strategy snapshot. */
-    onCaughtUp(revision: number): void;
+    lifecycle: ChainEventCursorLifecycle;
+    onCaughtUp?: never;
     legacyAggregateCursor: false;
-  })
+  }
   | {
     kind: 'full-history';
+    lifecycle?: never;
     /** Optional observer; does not select recovery transport or expiry policy. */
     onCaughtUp?(): void;
     legacyAggregateCursor: boolean;
@@ -59,6 +59,7 @@ export type ChainEventPollerLaneCursorStrategy = (
   }
   | {
     kind: 'live-tail';
+    lifecycle?: never;
     onCaughtUp?(): void;
     legacyAggregateCursor: boolean;
     liveSeedLookbackBlocks?: number;
@@ -108,6 +109,7 @@ interface ChainEventPollerLaneScanResult {
   caughtUp?: boolean;
   /** Scan-owned completion, invoked only after validating its final boundary. */
   onCaughtUp?: () => void;
+  rollback?: () => void;
   lease?: EventScanHorizonLease;
   stateBefore?: ChainEventPollerLaneState;
 }
@@ -225,7 +227,7 @@ export class ChainEventLaneRunner {
     // A conservative index horizon is not the live head. Expiry protection
     // must survive until the scan covers the chain, including a no-work page.
     let reachedLiveHead = true;
-    if (strategy.kind === 'pending-confirmations' && result.lease !== undefined) {
+    if (strategy.lifecycle?.requiresLiveHead && result.lease !== undefined) {
       const liveHead = await this.readLiveHead(signal);
       reachedLiveHead = liveHead !== undefined && result.blockNumber >= liveHead;
     }
@@ -266,7 +268,7 @@ export class ChainEventLaneRunner {
         ) {
           // Pending recovery must reach a live boundary. A permanently lagging
           // index is an optimization, never a reason to retain data forever.
-          if (lane.cursorStrategy.kind === 'pending-confirmations') {
+          if (lane.cursorStrategy.lifecycle?.requiresLiveHead) {
             const liveHead = await readLiveHead();
             if (liveHead !== undefined && liveHead > lease.throughBlockNumber) return { head: liveHead };
           }
@@ -473,19 +475,13 @@ export class ChainEventLaneRunner {
     }
 
     const strategy = lane.cursorStrategy;
-    let onCaughtUp: (() => void) | undefined;
-    if (strategy.kind === 'pending-confirmations') {
-      const plan = planPendingConfirmationRecovery(strategy, state.recoveryCheckpoint, state.lastBlock);
-      state.lastBlock = plan.lastBlock;
+    const prepared = strategy.lifecycle?.prepare(state.lastBlock);
+    if (prepared) {
+      state.lastBlock = prepared.lastBlock;
       state.headKnown = true;
-      state.recoveryCheckpoint = plan.checkpoint;
-      onCaughtUp = () => {
-        strategy.onCaughtUp(plan.checkpoint.revision);
-        state.recoveryCheckpoint = { ...plan.checkpoint, completed: true };
-      };
-    } else if (strategy.onCaughtUp) {
-      onCaughtUp = () => strategy.onCaughtUp?.();
     }
+    const onCaughtUp = prepared?.complete ?? strategy.onCaughtUp;
+    const rollback = prepared?.rollback;
 
     let justSeeded = false;
     if (head != null && !state.headKnown) {
@@ -515,7 +511,7 @@ export class ChainEventLaneRunner {
 
     if (fromBlock > upperBound) {
       this.applyLaneSchedule(lane, { kind: 'noWork', now });
-      return { lane, blockNumber: state.lastBlock, advanced: reset, onCaughtUp,
+      return { lane, blockNumber: state.lastBlock, advanced: reset, onCaughtUp, rollback,
         caughtUp: head !== undefined && state.lastBlock >= head, ...(lease ? { lease, stateBefore } : {}) };
     }
 
@@ -583,7 +579,10 @@ export class ChainEventLaneRunner {
       this.applyLaneSchedule(lane, { kind: 'success', now, caughtUp });
     } catch (err) {
       if (signal?.aborted) signal.throwIfAborted();
-      if (leaseExpired) this.restoreLaneState(state, stateBefore);
+      if (leaseExpired) {
+        this.restoreLaneState(state, stateBefore);
+        rollback?.();
+      }
       const message = err instanceof Error ? err.message : String(err);
       // The cursor stays put; only the replay memory learns what was delivered.
       // A lease lasts one chain index revision, so a range whose dispatches
@@ -619,7 +618,7 @@ export class ChainEventLaneRunner {
       // does not reload the one past the chain.
       advanced: advanced || reset,
       caughtUp: advanced && caughtUp,
-      onCaughtUp,
+      onCaughtUp, rollback,
       ...(advanced && lease !== undefined ? { lease, stateBefore } : {}),
     };
   }
@@ -653,7 +652,7 @@ export class ChainEventLaneRunner {
     const pastHead = state.lastBlock;
     state.lastBlock = lane.cursorStrategy.kind === 'live-tail'
       ? Math.max(0, head - this.liveSeedLookbackBlocks(lane.cursorStrategy))
-      : lane.cursorStrategy.kind === 'pending-confirmations' ? 0 : head;
+      : lane.cursorStrategy.lifecycle?.resetPastHead(head) ?? head;
     this.log.warn(
       ctx,
       `Poll lane ${lane.spec.name} cursor ${pastHead} is past chain head ${head}; reset to ${state.lastBlock}`,
@@ -715,6 +714,7 @@ export class ChainEventLaneRunner {
     phase: string,
   ): ChainEventPollerLaneScanResult {
     this.restoreLaneState(result.lane.state, stateBefore);
+    result.rollback?.();
     this.replayedEvents.delete(result.lane.spec.name);
     this.applyLaneSchedule(result.lane, { kind: 'failure', now });
     this.log.warn(
@@ -742,7 +742,6 @@ export class ChainEventLaneRunner {
   ): void {
     state.lastBlock = previous.lastBlock;
     state.headKnown = previous.headKnown;
-    state.recoveryCheckpoint = previous.recoveryCheckpoint;
     state.nextRunAtMs = previous.nextRunAtMs;
     state.failureBackoffMs = previous.failureBackoffMs;
   }

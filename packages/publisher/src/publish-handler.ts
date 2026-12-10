@@ -163,7 +163,7 @@ export class PublishHandler {
     this.signingKey = options?.signingKey;
     this.nodeIdentityId = options?.nodeIdentityId;
     this.journal = options?.journal;
-    this.pendingPublishes = new PendingPublishRegistry(options?.confirmationRecovery ?? 'preserve-persisted');
+    this.pendingPublishes = new PendingPublishRegistry(options?.confirmationRecovery ?? 'automatic');
   }
 
   get handler(): StreamHandler {
@@ -186,7 +186,13 @@ export class PublishHandler {
 
   /** New pending work invalidates any scan that ran before it was accepted. */
   get pendingConfirmationScan() {
+    if (this.pendingPublishes.consumePolicyChange()) this.persistJournal();
     return this.pendingPublishes.confirmationScan;
+  }
+
+  /** Supply recovery capability without mutating pending entries or writing the journal. */
+  bindPendingConfirmationRecovery(liveHeadAvailable: boolean): void {
+    this.pendingPublishes.bindLiveHead(liveHeadAvailable);
   }
 
   /** Stop only in-memory expiry work; durable recovery flags survive restart. */
@@ -251,7 +257,7 @@ export class PublishHandler {
     // Dedup guard: if already confirmed (e.g. by FinalizationHandler), skip
     if (await this.isPublishConfirmed(ual, pending.contextGraphId)) {
       this.log.info(opCtx, `Publish ${ual} already confirmed, skipping duplicate confirmation`);
-      clearTimeout(pending.timeout);
+      this.pendingPublishes.cancelExpiry(ual);
       this.pendingPublishes.delete(ual);
       this.persistJournal();
       return true;
@@ -287,7 +293,7 @@ export class PublishHandler {
     }
 
     this.log.info(opCtx, `Confirmed publish for ${ual}`);
-    clearTimeout(pending.timeout);
+    this.pendingPublishes.cancelExpiry(ual);
 
     // Promote in graph: remove tentative status, add confirmed (clean model:
     // either tentative or confirmed, never both). Rootless receivers share the
@@ -464,16 +470,11 @@ export class PublishHandler {
       });
 
       // ── Tentative lifecycle timeout ──
-      const timeout = this.pendingPublishes.scheduleExpiry(
-        () => this.expireTentativePublish(request.ual, contextGraphId, normalized, metadataQuads),
-        PublishHandler.TENTATIVE_TIMEOUT_MS,
-      );
       this.pendingPublishes.set(request.ual, {
         ual: request.ual,
         contextGraphId,
         dataQuads: normalized,
         metadataQuads,
-        timeout,
         expectedPublisherAddress: request.publisherAddress ?? '',
         expectedMerkleRoot: computedMerkleRoot,
         expectedStartKAId: startKAId,
@@ -483,7 +484,8 @@ export class PublishHandler {
         createdAt: Date.now(),
         restoredFromJournal: false,
         confirmationBound,
-      });
+      }, { expire: () => this.expireTentativePublish(request.ual, contextGraphId, normalized, metadataQuads),
+        dueAt: Date.now() + PublishHandler.TENTATIVE_TIMEOUT_MS });
       this.persistJournal();
 
       // Track owned entities
@@ -633,15 +635,6 @@ export class PublishHandler {
           graphPublish.scope.ual,
           { blockNumber: 0, txIndex: 0 },
         );
-        const timeout = this.pendingPublishes.scheduleExpiry(
-          () => this.expireTentativePublish(
-            graphPublish.scope.ual,
-            request.contextGraphId,
-            normalized,
-            metadataQuads,
-          ),
-          PublishHandler.TENTATIVE_TIMEOUT_MS,
-        );
         const startKAId = protoToBigInt(request.startKAId);
         const endKAId = protoToBigInt(request.endKAId);
         this.pendingPublishes.set(graphPublish.scope.ual, {
@@ -649,7 +642,6 @@ export class PublishHandler {
           contextGraphId: request.contextGraphId,
           dataQuads: normalized,
           metadataQuads,
-          timeout,
           expectedPublisherAddress: request.publisherAddress ?? '',
           expectedMerkleRoot: computedMerkleRoot,
           expectedStartKAId: startKAId,
@@ -665,7 +657,8 @@ export class PublishHandler {
             swmGraph,
             subGraphName: graphPublish.subGraphName,
           },
-        });
+        }, { expire: () => this.expireTentativePublish(graphPublish.scope.ual, request.contextGraphId, normalized, metadataQuads),
+          dueAt: Date.now() + PublishHandler.TENTATIVE_TIMEOUT_MS });
         this.persistJournal();
         return 'applied' as const;
       },
@@ -744,8 +737,6 @@ export class PublishHandler {
     dataQuads: Quad[],
     metadataQuads: Quad[],
   ): Promise<void> {
-    if (this.pendingPublishes.deferExpiry(ual,
-      () => this.expireTentativePublish(ual, contextGraphId, dataQuads, metadataQuads))) return;
     const ctx = createOperationContext('publish');
     this.pendingPublishes.delete(ual);
     this.persistJournal();
@@ -806,7 +797,8 @@ export class PublishHandler {
 
       const elapsed = Date.now() - entry.createdAt;
       const remaining = PublishHandler.TENTATIVE_TIMEOUT_MS - elapsed;
-      if (remaining <= 0 && entry.awaitingConfirmationRecovery !== true) {
+      if (remaining <= 0 && entry.awaitingConfirmationRecovery !== true
+        && !this.pendingPublishes.requiresRecovery(false)) {
         this.log.info(ctx, `Journal entry expired, skipping: ${entry.ual}`);
         expired++;
         continue;
@@ -825,17 +817,11 @@ export class PublishHandler {
         continue;
       }
 
-      const timeout = this.pendingPublishes.scheduleExpiry(
-        () => this.expireRestoredPublish(entry.ual),
-        Math.max(1, remaining),
-      );
-
       this.pendingPublishes.set(entry.ual, {
         ual: entry.ual,
         contextGraphId: entry.contextGraphId,
         dataQuads: [],
         metadataQuads: [],
-        timeout,
         expectedPublisherAddress: entry.expectedPublisherAddress,
         expectedMerkleRoot: merkleRoot,
         expectedStartKAId: startKAId,
@@ -870,7 +856,8 @@ export class PublishHandler {
               };
             })()
           : {}),
-      });
+      }, { expire: () => this.expireRestoredPublish(entry.ual),
+        dueAt: Date.now() + Math.max(1, remaining) });
       restored++;
     }
 
@@ -885,7 +872,6 @@ export class PublishHandler {
   }
 
   private async expireRestoredPublish(ual: string): Promise<void> {
-    if (this.pendingPublishes.deferExpiry(ual, () => this.expireRestoredPublish(ual))) return;
     const ctx = createOperationContext('publish');
     const pending = this.pendingPublishes.get(ual);
     this.pendingPublishes.delete(ual);
