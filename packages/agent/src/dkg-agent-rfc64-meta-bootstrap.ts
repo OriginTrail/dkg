@@ -1,4 +1,4 @@
-import { readRegisteredPublicMetadataAuthority, type RegisteredPublicMetadataAuthority } from './registered-public-metadata-authority.js';
+import { projectRegisteredPublicMetadataAuthority, readRegisteredPublicMetadataAuthority, type RegisteredPublicMetadataAuthority } from './registered-public-metadata-authority.js';
 import type { ContextGraphReadAuthorityDecision } from './context-graph-read-authority.js';
 // SPDX-License-Identifier: Apache-2.0
 
@@ -101,9 +101,16 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
     if (admission !== undefined && (admission.outcome !== 'allowed' || admission.grantScope !== 'public')) {
       return Promise.resolve('no-accepted-public-policy');
     }
-    return this.bootstrapRfc64CatalogContextGraphMetadataFromPeersV1(
-      contextGraphId, signal, admission?.outcome === 'allowed' ? admission.metadataAuthority : undefined,
-    );
+    let evidence = admission?.outcome === 'allowed' ? admission.metadataAuthority : undefined;
+    const binding = readRegisteredPublicMetadataAuthority(evidence);
+    // Only the agent's verified alias may carry a registration proof to its cleartext ID.
+    if (binding && binding.contextGraphId !== contextGraphId
+      && this.resolveContextGraphIdAlias(binding.contextGraphId) === contextGraphId) {
+      evidence = projectRegisteredPublicMetadataAuthority(contextGraphId, {
+        kind: 'public', onChainId: BigInt(binding.onChainId),
+      });
+    }
+    return this.bootstrapRfc64CatalogContextGraphMetadataFromPeersV1(contextGraphId, signal, evidence);
   }
 
   /**

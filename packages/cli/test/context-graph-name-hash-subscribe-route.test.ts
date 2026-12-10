@@ -1,3 +1,6 @@
+import { DKGAgent } from '@origintrail-official/dkg-agent';
+import { projectRegisteredPublicMetadataAuthority, readRegisteredPublicMetadataAuthority } from '@origintrail-official/dkg-agent/dist/registered-public-metadata-authority.js';
+import { withCatchupPreparation } from '../src/catchup-preparation.js';
 /**
  * `POST /api/context-graph/subscribe` for a Context Graph known only by its
  * on-chain name hash (Base-mainnet #33, 2026-09-23). Before this change the
@@ -54,6 +57,7 @@ type AuthorityDecision = {
   reason: string;
   onChainId?: bigint;
   metadataBootstrap: 'eligible';
+  grantScope?: 'public';
 };
 
 const ALLOWED: AuthorityDecision = {
@@ -63,7 +67,7 @@ const ALLOWED: AuthorityDecision = {
   onChainId: 33n,
   metadataBootstrap: 'eligible',
 };
-const PUBLIC_ADMISSION: AuthorityDecision = { ...ALLOWED, reason: 'chain-public' };
+const PUBLIC_ADMISSION: AuthorityDecision = { ...ALLOWED, reason: 'chain-public', grantScope: 'public' };
 
 interface NameHashAgentOptions {
   /** What the bounded pre-resolution returns. */
@@ -93,7 +97,11 @@ function nameHashAgent(options: NameHashAgentOptions = {}) {
     resolveContextGraphSubscriptionBootstrapAuthority: async (contextGraphId: string, opts?: unknown) => {
       calls.authority.push(contextGraphId);
       calls.authorityOptions.push(opts);
-      return options.authority ? options.authority(contextGraphId) : ALLOWED;
+      const decision = options.authority ? await options.authority(contextGraphId) : ALLOWED;
+      return decision.outcome === 'allowed' && decision.grantScope === 'public'
+        ? { ...decision, metadataAuthority: projectRegisteredPublicMetadataAuthority(
+          contextGraphId, { kind: 'public', onChainId: decision.onChainId! },
+        ) } : decision;
     },
     resolveContextGraphIdAlias: (id: string) => (id === NAME_HASH && isResolved() ? CLEARTEXT : null),
     contextGraphNameTargetFor: (id: string) => (
@@ -127,10 +135,11 @@ function nameHashAgent(options: NameHashAgentOptions = {}) {
     isPrivateContextGraph: async () => false,
     markContextGraphSubscriptionState: () => { calls.markState += 1; },
     reconcileRfc64CatalogResponsibilityV1: async () => undefined,
+    prepareContextGraphCatchupMetadata: DKGAgent.prototype.prepareContextGraphCatchupMetadata,
     bootstrapRfc64CatalogContextGraphMetadataFromPeersV1: async (
       id: string, _signal: AbortSignal | undefined, proof: unknown,
     ) => {
-      calls.metadataBootstrap.push({ id, proof });
+      calls.metadataBootstrap.push({ id, proof: readRegisteredPublicMetadataAuthority(proof) });
       return 'no-accepted-public-policy' as const;
     },
     resolveAgentByToken: () => undefined,
@@ -155,6 +164,9 @@ async function startRoute(
   agent: ReturnType<typeof nameHashAgent>,
   authentication = requestAuthentication({ kind: 'nodeOperator' }),
 ) {
+  if (daemonState.catchupRunner) {
+    daemonState.catchupRunner = withCatchupPreparation(agent as unknown as DKGAgent, daemonState.catchupRunner);
+  }
   const catchupTracker = { jobs: new Map<string, any>(), latestByContextGraph: new Map<string, string>() };
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
