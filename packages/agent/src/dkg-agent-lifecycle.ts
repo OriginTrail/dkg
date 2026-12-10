@@ -252,6 +252,7 @@ import {
 import type {
   SelectedSharedMemoryRequestedScope,
   SelectedSharedMemorySyncResult,
+  SharedMemorySyncExecution,
 } from './sync/shared-memory-freshness.js';
 import {
   formatPrivateRecoverySkip,
@@ -661,15 +662,6 @@ SharedMemorySyncFromPeerOptions,
   /** Exact scope whose terminal verdict generic retry accounting consumes. */
   requestedScope: SelectedSharedMemoryRequestedScope;
 }
-
-interface OrdinarySharedMemorySyncExecution {
-  readonly kind: 'ordinary-shared-memory';
-  readonly shared: SharedMemorySyncResult;
-}
-
-type SharedMemorySyncExecution =
-  | OrdinarySharedMemorySyncExecution
-  | SelectedSharedMemorySyncResult;
 
 function sharedMemoryRecoveryTargetKey(
   target: Readonly<Rfc64SwmRecoveryTargetV1>,

@@ -1,3 +1,4 @@
+import { sharedMemoryExecutionFromTestConvenienceMethods } from './shared-memory-execution.js';
 // Fixtures for the catch-up readiness tests: a member Edge whose agent double
 // answers the subscribe route, the production readiness inspection and the
 // agent side of the catch-up bridge, over eight sync-capable peers, and the
@@ -158,6 +159,7 @@ export function memberEdge() {
   };
   const agent = {
     createSharedMemoryCatchupSession: DKGAgent.prototype.createSharedMemoryCatchupSession,
+    syncSharedMemoryFromPeerDetailedExecution: sharedMemoryExecutionFromTestConvenienceMethods,
     resolveContextGraphSubscriptionBootstrapAuthority: async (
       _contextGraphId: string,
       options?: { callerAgentAddress?: string },

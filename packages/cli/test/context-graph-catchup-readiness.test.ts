@@ -1,3 +1,4 @@
+import { sharedMemoryExecutionFromTestConvenienceMethods } from './_helpers/shared-memory-execution.js';
 import { DKGAgent as RealDKGAgent } from '@origintrail-official/dkg-agent';
 // First: it mocks `node:worker_threads` for the bridge + worker round trip at
 // the end of this file, before `catchup-runner.ts` is loaded below.
@@ -1160,6 +1161,7 @@ describe('catch-up terminal status through the bridge and worker', () => {
     const calls = { durable: 0, selectedSharedMemory: 0, ordinarySharedMemory: 0 };
     const agent = {
       createSharedMemoryCatchupSession: RealDKGAgent.prototype.createSharedMemoryCatchupSession,
+      syncSharedMemoryFromPeerDetailedExecution: sharedMemoryExecutionFromTestConvenienceMethods,
       prepareContextGraphCatchupMetadata: async () => 'already-confirmed',
       canUseLegacyDurableSyncForContextGraphV1: async () => node.legacySyncAllowed,
       isPrivateContextGraph: async () => node.isPrivate,

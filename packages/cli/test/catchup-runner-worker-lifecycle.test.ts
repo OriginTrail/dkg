@@ -1,3 +1,4 @@
+import { sharedMemoryExecutionFromTestConvenienceMethods } from './_helpers/shared-memory-execution.js';
 import { catchupReadinessResult } from './_helpers/catchup-readiness-fixtures.js';
 // The daemon's subscribe job awaits `catchupRunner.run(...)` in a
 // fire-and-forget async IIFE with no timeout of its own. `close()` terminates
@@ -76,7 +77,8 @@ const { Rfc64SwmRecoveryTargetRevokedErrorV1 } = await import(
   '@origintrail-official/dkg-agent/dist/dkg-agent-rfc64-swm-recovery-runtime.js'
 );
 
-const stubAgent = { createSharedMemoryCatchupSession: RealDKGAgent.prototype.createSharedMemoryCatchupSession, prepareContextGraphCatchupMetadata: async () => 'already-confirmed' } as unknown as DKGAgent;
+const stubAgent = { createSharedMemoryCatchupSession: RealDKGAgent.prototype.createSharedMemoryCatchupSession,
+      syncSharedMemoryFromPeerDetailedExecution: sharedMemoryExecutionFromTestConvenienceMethods, prepareContextGraphCatchupMetadata: async () => 'already-confirmed' } as unknown as DKGAgent;
 
 /** Fail fast on a regression: an unsettled run must not burn the test timeout. */
 function withinTick<T>(promise: Promise<T>): Promise<T | 'still-pending'> {
@@ -213,6 +215,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
     let resolutionCalls = 0;
     const agent = {
       createSharedMemoryCatchupSession: RealDKGAgent.prototype.createSharedMemoryCatchupSession,
+      syncSharedMemoryFromPeerDetailedExecution: sharedMemoryExecutionFromTestConvenienceMethods,
       prepareContextGraphCatchupMetadata: async () => 'already-confirmed',
       attemptDurableSyncFromPeer: async (...args: unknown[]) => {
         calls.durable.push(args);
