@@ -187,6 +187,7 @@ async function recoverWithSpentSlices(peer: ReturnType<typeof servingPeer>) {
     logDebug: () => {},
   });
   const dependencies: DurableRecoveryRunnerDependencies = {
+    authorize: async () => ({ kind: 'allowed' as const }),
     checkpointStore,
     isRunning: () => true,
     resolvePreferredPeerId: async () => undefined,

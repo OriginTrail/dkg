@@ -64,7 +64,7 @@ export type DurableRecoveryRunAdmission = { readonly kind: 'allowed' }
 
 export interface DurableRecoveryRunnerDependencies {
   /** Current lane authority, checked before a queued shortcut and each physical action. */
-  authorize?(): Promise<DurableRecoveryRunAdmission>;
+  authorize(): Promise<DurableRecoveryRunAdmission>;
   readonly checkpointStore: SyncCheckpointStore;
   isRunning(): boolean;
   resolvePreferredPeerId(): Promise<string | undefined>;
@@ -199,8 +199,8 @@ export class DurableRecoveryRunner {
       runOwner: async owner => {
         // Admission belongs to the graph owner, before either a cached deferral
         // or peer discovery. Physical actions check it again after async work.
-        const admission = await dependencies.authorize?.();
-        if (admission?.kind === 'refused') {
+        const admission = await dependencies.authorize();
+        if (admission.kind === 'refused') {
           this.turns.retire(contextGraphId);
           owner.settle();
           return { kind: 'not-attempted', reason: admission.reason, outcome: 'no-progress',
@@ -542,8 +542,8 @@ export class DurableRecoveryRunner {
         action = { kind: 'graph-round', peerId: candidate.peerId };
       }
 
-      const admission = await deps.authorize?.();
-      if (admission?.kind === 'refused') {
+      const admission = await deps.authorize();
+      if (admission.kind === 'refused') {
         this.turns.retire(contextGraphId);
         const result = finish('no-progress');
         return slices === 0 ? { ...result, kind: 'not-attempted', reason: admission.reason } : result;

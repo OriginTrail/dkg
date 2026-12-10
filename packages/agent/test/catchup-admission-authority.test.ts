@@ -76,7 +76,7 @@ describe('canonical catch-up metadata evidence', () => {
   });
 
   it.each([true, false].flatMap(verifiedAlias => [true, false].map(authentic => ({ verifiedAlias, authentic }))))(
-    'rebinds only authentic evidence through a verified alias (verified=$verifiedAlias authentic=$authentic)', async ({ verifiedAlias, authentic }) => {
+    'forwards evidence unchanged for bootstrap validation (verified=$verifiedAlias authentic=$authentic)', async ({ verifiedAlias, authentic }) => {
       const issued = projectRegisteredPublicMetadataAuthority('name-hash', { kind: 'public', onChainId: 9n });
       const evidence = authentic ? issued : structuredClone(issued);
       const bootstrap = vi.fn<DKGAgent['bootstrapRfc64CatalogContextGraphMetadataFromPeersV1']>(async () => 'not-found' as const);
@@ -88,9 +88,29 @@ describe('canonical catch-up metadata evidence', () => {
         metadataBootstrap: 'eligible', metadataAuthority: evidence, registration: 'registered', onChainId: 9n,
       });
       const passed = readRegisteredPublicMetadataAuthority(bootstrap.mock.calls[0]?.[2]);
-      expect(passed).toEqual(authentic ? { contextGraphId: verifiedAlias ? 'cleartext' : 'name-hash', onChainId: '9' } : undefined);
-      expect(resolveAlias).toHaveBeenCalledTimes(authentic ? 1 : 0);
+      expect(passed).toEqual(authentic ? { contextGraphId: 'name-hash', onChainId: '9' } : undefined);
+      expect(bootstrap.mock.calls[0]?.[2]).toBe(evidence);
+      expect(resolveAlias).not.toHaveBeenCalled();
     });
+
+  it('coalesces direct and prepared alias evidence with equivalent cleartext authority', async () => {
+    const hash = 'name-hash'; const graph = 'cleartext';
+    const evidence = projectRegisteredPublicMetadataAuthority(hash, { kind: 'public', onChainId: 9n });
+    const canonical = projectRegisteredPublicMetadataAuthority(graph, { kind: 'public', onChainId: 9n });
+    let release!: (value: 'not-found') => void;
+    const run = vi.fn(() => new Promise<'not-found'>(resolve => { release = resolve; }));
+    const agent = Object.assign(Object.create(Rfc64MetaBootstrapMethods.prototype), {
+      resolveContextGraphIdAlias: (id: string) => id === hash ? graph : undefined,
+      runRfc64CatalogContextGraphMetadataBootstrapV1: run,
+    }) as DKGAgent;
+    const direct = agent.bootstrapRfc64CatalogContextGraphMetadataFromPeersV1(graph, undefined, evidence);
+    const prepared = agent.prepareContextGraphCatchupMetadata(graph, { outcome: 'allowed', grantScope: 'public',
+      source: 'registered-chain', reason: 'chain-public', metadataBootstrap: 'eligible', metadataAuthority: evidence });
+    const normalized = agent.bootstrapRfc64CatalogContextGraphMetadataFromPeersV1(graph, undefined, canonical);
+    expect(prepared).toBe(direct); expect(normalized).toBe(direct); expect(run).toHaveBeenCalledOnce();
+    expect(run).toHaveBeenCalledWith(graph, undefined, { contextGraphId: graph, onChainId: '9' });
+    release('not-found'); await direct;
+  });
 
   it('rejects persisted or forged evidence at the process-local boundary', () => {
     const proof = projectRegisteredPublicMetadataAuthority('graph-a', { kind: 'public', onChainId: 9n });

@@ -387,6 +387,7 @@ function oneSlotNode(steps: Record<string, Step[]>, options: { selected?: readon
   const deferredResult = () => ({ ...createIncompleteDurableSyncResult(), deferredBackpressure: 1 });
 
   const dependencies = (graph: string): DurableRecoveryRunnerDependencies => ({
+    authorize: async () => ({ kind: 'allowed' as const }),
     checkpointStore: store,
     isRunning: () => true,
     resolvePreferredPeerId: async () => undefined,
@@ -471,6 +472,7 @@ async function ownerWithExactRequest(exact: ExactRecoveryActionOutcome) {
   const warnings: string[] = [];
   let exactRequests = 0;
   const execution = await runner.run({ contextGraphId: 'g', dependencies: {
+      authorize: async () => ({ kind: 'allowed' as const }),
     checkpointStore: new MemorySyncCheckpointStore(), isRunning: () => true, resolvePreferredPeerId: async () => undefined,
     connectRequestedPeer: async () => {}, primeConnections: async () => {}, liveConnectionPeerIds: () => PEERS,
     admitPeer: async () => true, isPrivateContextGraph: async () => false, orderPeerIds: (peerIds) => [...peerIds],
@@ -699,6 +701,7 @@ describe('durable recovery under local backpressure', () => {
     ];
     const peers: string[] = [];
     const execution = await runner.run({ contextGraphId: 'g', dependencies: {
+      authorize: async () => ({ kind: 'allowed' as const }),
       checkpointStore: new MemorySyncCheckpointStore(), isRunning: () => true, resolvePreferredPeerId: async () => undefined,
       connectRequestedPeer: async () => {}, primeConnections: async () => {}, liveConnectionPeerIds: () => PEERS,
       admitPeer: async () => true, isPrivateContextGraph: async () => false, orderPeerIds: (peerIds) => [...peerIds],
@@ -717,6 +720,7 @@ describe('durable recovery under local backpressure', () => {
     const runner = new DurableRecoveryRunner({ turns: new DurableRecoveryTurns(manualClock().clock) });
     const peers: string[] = [];
     const execution = await runner.run({ contextGraphId: 'g', dependencies: {
+      authorize: async () => ({ kind: 'allowed' as const }),
       checkpointStore: new MemorySyncCheckpointStore(), isRunning: () => true, resolvePreferredPeerId: async () => undefined,
       connectRequestedPeer: async () => {}, primeConnections: async () => {}, liveConnectionPeerIds: () => PEERS,
       admitPeer: async () => true, isPrivateContextGraph: async () => false, orderPeerIds: (peerIds) => [...peerIds],

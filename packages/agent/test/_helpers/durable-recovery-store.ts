@@ -75,6 +75,7 @@ export function createRequesterHarness(serving: RecoveryPeers, options: Requeste
   const start = (startOptions: { exactRequests?: boolean; sliceSpent?: boolean | (() => boolean); isRunning?: () => boolean; peerIds?: () => string[]; afterSlice?: () => void } = {}) => {
     const checkpointStore = new MemorySyncCheckpointStore();
     const dependencies: DurableRecoveryRunnerDependencies = {
+    authorize: async () => ({ kind: 'allowed' as const }),
       checkpointStore,
       isRunning: startOptions.isRunning ?? (() => true),
       resolvePreferredPeerId: async () => undefined,

@@ -1,4 +1,4 @@
-import { projectRegisteredPublicMetadataAuthority, readRegisteredPublicMetadataAuthority, type RegisteredPublicMetadataAuthority } from './registered-public-metadata-authority.js';
+import { readRegisteredPublicMetadataAuthority, type RegisteredPublicMetadataAuthority } from './registered-public-metadata-authority.js';
 import type { ContextGraphReadAuthorityDecision } from './context-graph-read-authority.js';
 // SPDX-License-Identifier: Apache-2.0
 
@@ -101,15 +101,7 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
     if (admission !== undefined && (admission.outcome !== 'allowed' || admission.grantScope !== 'public')) {
       return Promise.resolve('no-accepted-public-policy');
     }
-    let evidence = admission?.outcome === 'allowed' ? admission.metadataAuthority : undefined;
-    const binding = readRegisteredPublicMetadataAuthority(evidence);
-    // Only the agent's verified alias may carry a registration proof to its cleartext ID.
-    if (binding && binding.contextGraphId !== contextGraphId
-      && this.resolveContextGraphIdAlias(binding.contextGraphId) === contextGraphId) {
-      evidence = projectRegisteredPublicMetadataAuthority(contextGraphId, {
-        kind: 'public', onChainId: BigInt(binding.onChainId),
-      });
-    }
+    const evidence = admission?.outcome === 'allowed' ? admission.metadataAuthority : undefined;
     return this.bootstrapRfc64CatalogContextGraphMetadataFromPeersV1(contextGraphId, signal, evidence);
   }
 
@@ -131,7 +123,12 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
       inFlight = new Map();
       rfc64MetadataBootstrapsInFlightV1.set(this, inFlight);
     }
-    const binding = readRegisteredPublicMetadataAuthority(registeredPublicProof);
+    const originalBinding = readRegisteredPublicMetadataAuthority(registeredPublicProof);
+    // Authentic evidence is normalized exactly once, before both coalescing and policy checks.
+    const binding = originalBinding !== undefined && /^[1-9][0-9]*$/.test(originalBinding.onChainId)
+      && (originalBinding.contextGraphId === contextGraphId
+        || this.resolveContextGraphIdAlias(originalBinding.contextGraphId) === contextGraphId)
+      ? { contextGraphId, onChainId: originalBinding.onChainId } : undefined;
     const proofKey = binding === undefined ? undefined : `${binding.contextGraphId}\0${binding.onChainId}`;
     const existing = inFlight.get(contextGraphId);
     if (existing !== undefined) {
@@ -145,7 +142,7 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
         ));
     }
     const run = this.runRfc64CatalogContextGraphMetadataBootstrapV1(
-      contextGraphId, signal, registeredPublicProof,
+      contextGraphId, signal, binding,
     )
       .finally(() => {
         if (inFlight!.get(contextGraphId)?.promise === run) inFlight!.delete(contextGraphId);
@@ -158,7 +155,7 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
     this: DKGAgent,
     contextGraphId: string,
     signal?: AbortSignal,
-    registeredPublicProof?: Readonly<RegisteredPublicMetadataBootstrapProofV1>,
+    binding?: ReturnType<typeof readRegisteredPublicMetadataAuthority>,
   ): Promise<Rfc64CatalogMetadataBootstrapOutcomeV1> {
     signal?.throwIfAborted();
     if ((Object.values(SYSTEM_CONTEXT_GRAPHS) as string[]).includes(contextGraphId)) {
@@ -178,11 +175,7 @@ export class Rfc64MetaBootstrapMethods extends DKGAgentBase {
     // never starts a chain read here.
     const accepted = this.readAcceptedRfc64CatalogAccessSnapshotV1(contextGraphId);
     if (accepted?.policy.accessPolicy === 1) return 'no-accepted-public-policy';
-    const binding = readRegisteredPublicMetadataAuthority(registeredPublicProof);
-    const provedRegisteredPublic = binding !== undefined
-      && (binding.contextGraphId === contextGraphId
-        || this.resolveContextGraphIdAlias(binding.contextGraphId) === contextGraphId)
-      && /^[1-9][0-9]*$/.test(binding.onChainId);
+    const provedRegisteredPublic = binding !== undefined;
     if (accepted === null && !provedRegisteredPublic) return 'no-accepted-public-policy';
     // Chain evidence that the graph is registered and public: only then may a
     // miss below read the chain for the definition itself.
