@@ -91,13 +91,13 @@ async function at(seconds: number): Promise<number> {
   return startsAt + seconds;
 }
 
-/** What the decision makes of budgets as given, at the chain's time now: what the job should send. */
-async function expected(uses: Omit<BudgetUse, 'used' | 'own' | 'toppedUp'>[], limit?: number) {
+/** What the decision makes of budgets as given, at the chain's time now, calls stopping at `stopAt`: what the job should send. */
+async function expected(uses: Omit<BudgetUse, 'used' | 'own' | 'toppedUp'>[], limit?: number, stopAt?: number) {
   const times = await chain.getEpochTimes();
   const { startsAt } = (await chain.getSubscription(subscriptionOf()))!;
   return decideTopUps(
     uses.map((u) => ({ used: 0n, own: u.value, toppedUp: 0n, ...u })),
-    { now: times.now, epochStartsAt: times.startsAt, endsAt: times.endsAt, startsAt, stopAt: times.endsAt },
+    { now: times.now, epochStartsAt: times.startsAt, endsAt: times.endsAt, startsAt, stopAt: stopAt ?? times.endsAt },
     limit,
   );
 }
@@ -344,6 +344,44 @@ describe('automatic top-ups', () => {
     expect(send).not.toHaveBeenCalled();
     expect(alerts).toEqual([{ epoch: 1, code: 'LimitExceeded', message: expect.stringContaining('epoch 1 was not topped up: LimitExceeded(maxCostPerEpoch') }]);
     expect(buyer.topUps.get(1)?.refusal?.code).toBe('LimitExceeded');
+  });
+
+  it('tops up a subscription paid from an account only for what is left of its grant, and not in its last 15 minutes', async () => {
+    const { accountId } = await mock.createPublishingConvictionAccount(120_000n * TRAC);
+    await chain.setServiceSpending(accountId, true);
+    const { startsAt } = await chain.getEpochTimes();
+    // The grant ends 20 days into the 30-day epoch: its sellers refuse calls from then.
+    const grantEnd = startsAt + 20 * DAY;
+    await chain.addBuyer(
+      { accountId, buyer: SIGNER.address, maxCostPerEpoch: 1_000n * TRAC, expiresAt: grantEnd, nonce: await chain.grantNonce(accountId) },
+      '0x', '0x',
+    );
+    const buyer = buyerWith();
+    const plan = parsePlan(planWire({ source: { kind: 'account', accountId: String(accountId) } }));
+    await store.writePlan(plan);
+    await buyer.tick();
+    expect(await valuesOf()).toEqual([[A, 100n * TRAC]]);
+
+    // 18 days in, 91 TRAC spent: due, with calls for 2 more days, not 12.
+    const now = await at(18 * DAY);
+    spend(0, 91, TRAC, startsAt, now);
+    const recent = BigInt(node.calls.filter((c) => c.request.issuedAt >= now - DAY).length) * TRAC;
+    const budget = { serviceId: A, value: 100n * TRAC, held: 91n * TRAC, recent, largestCall: TRAC };
+    const toGrantEnd = (await expected([budget], undefined, grantEnd)).additions[0]!.value;
+    const toEpochEnd = (await expected([budget])).additions[0]!.value;
+    expect(toGrantEnd).toBeLessThan(toEpochEnd / 2n);
+    const send = vi.spyOn(chain, 'topUpFromAccount');
+    await buyer.tick();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(await valuesOf()).toEqual([[A, 100n * TRAC + toGrantEnd]]);
+
+    // Ten minutes before the grant ends, spent to under one call of its ceiling: due, but nothing is sent, nor alerted.
+    const late = await at(20 * DAY - 600);
+    spend(0, 15, TRAC, now, late);
+    await buyer.tick();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(alerts).toEqual([]);
+    expect((await planView(buyer, plan)).topUps?.services[0]?.topUpAt).toBeNull();
   });
 
   it('never sends again a top-up the contract refused, across a tick and a restart, until one by hand moves the value', async () => {

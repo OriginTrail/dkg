@@ -77,7 +77,7 @@ export interface TopUpTimes {
   endsAt: number;
   /** When the subscription began: when it was funded, or its epoch's start for one funded before. */
   startsAt: number;
-  /** When the sellers stop serving the epoch's calls. */
+  /** When the sellers stop serving the subscription's calls: at the epoch's end, or its grant's if sooner. */
   stopAt: number;
 }
 
@@ -195,10 +195,12 @@ export interface AutoTopUps {
 
 /**
  * A decision's times from the chain's and the subscription's start. The epoch's end stands for the sellers' stop,
- * a few minutes before it: within the 15 minutes no top-up is sent in.
+ * a few minutes before it: within the 15 minutes no top-up is sent in. A subscription paid from an account stops
+ * sooner when the grant it was funded under ends (`grantEnd`): its sellers refuse calls from then.
  */
-export function topUpTimesOf(times: EpochTimes, startsAt: number): TopUpTimes {
-  return { now: times.now, epochStartsAt: times.startsAt, endsAt: times.endsAt, startsAt, stopAt: times.endsAt };
+export function topUpTimesOf(times: EpochTimes, startsAt: number, grantEnd?: number): TopUpTimes {
+  const stopAt = grantEnd !== undefined && grantEnd < times.endsAt ? grantEnd : times.endsAt;
+  return { now: times.now, epochStartsAt: times.startsAt, endsAt: times.endsAt, startsAt, stopAt };
 }
 
 /**
