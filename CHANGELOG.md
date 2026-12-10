@@ -11,6 +11,33 @@ All notable changes to the DKG V10 node are documented here. The format is based
   `GET /api/marketplace/seller/earnings` (an epoch's operator fee, and the
   split a claim made of the node's reward) and the `EpochStorageV8` Hub
   lookup (#4077). A tool that pins those labels should accept version 5.
+- The marketplace is ready for a Conviction Account that
+  `PublishingConviction` 10.0.8 or 10.1.0 scheduled in full to pay for
+  services from its current window's base, up to a cap per window that the
+  Hub owner sets, once `ServiceSubscriptions` 1.4.0 and
+  `PublishingConviction` 10.4.0 are deployed. The node reads the
+  `ServiceSubscriptions` version, then the `PublishingConviction` version;
+  while either is older (1.3.0 and 10.3.0 were never released), the Hub names
+  no such contract, or its `version()` call reverts, the node refuses such an
+  account as before (`EmissionAlreadyScheduled`). Any other error reading a
+  version, such as a rate limit a provider answers as a JSON-RPC error, is an
+  error, not a refusal: the accounts view shows `capabilityUnknown` for the
+  account until a later read answers. Such an account whose lock has ended no
+  longer counts as scheduled in full, and no version is read for it: the node
+  refuses it as the contracts do, as expired (`AccountExpired`) once its
+  opt-in and grant checks pass, no longer `EmissionAlreadyScheduled`.
+- With those contracts, a service funding that costs more than the cap
+  leaves of the base, with the buffer, is refused (`InsufficientAllowance`,
+  with `baseCapped` as its last argument): the node and the node UI say how
+  much the account has left this window and that its base is capped per
+  window, and the accounts view marks its window `baseCapped`, its
+  `baseRemaining` being what the cap leaves.
+- The plan view's next renewal carries its refusal's arguments
+  (`refusalArgs`) beside its code.
+- `GET /api/diagnostics/rpc-usage` reports `consumerVocabularyVersion` 6,
+  which adds the consumer labels `publishingConviction.version` and
+  `serviceSubscriptions.version`. Tools that pin its consumer labels should
+  accept version 6.
 
 ### Fixed
 
