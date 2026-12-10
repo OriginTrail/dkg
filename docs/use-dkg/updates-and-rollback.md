@@ -128,6 +128,15 @@ dkg publisher clear failed
 
 It keeps failed jobs that may still have a transaction on chain.
 
+### Marketplace plans with automatic top-ups
+
+An earlier release ignores a plan's `topUpLimit` and makes no automatic
+top-ups: each service gets its monthly amount, and a budget that runs out
+waits for a top-up you send, or for the next epoch. A plan that release
+saves has no limit, so after you update again it gets the default limit,
+`1`. If you had turned automatic top-ups off with `topUpLimit: 0`, save it
+again. See [Paying for Marketplace Services](marketplace-buying.md).
+
 ## Updating from 10.0.27
 
 10.1.0 needs no new setting. A node that does not opt in to the marketplace

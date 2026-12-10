@@ -39,19 +39,24 @@ A top-up can be refused, for example by the account's limits or because the buye
 
 ## Setting the limit
 
-Save the plan with `topUpLimit` beside its other fields. `PUT /api/marketplace/plan` puts it in force at once; a plan change (`POST /api/marketplace/plan/changes`) saves it with the plan for the next epoch, but the limit itself applies at once.
+Save `topUpLimit` beside the plan's other fields, in a plan change from the next epoch (`POST /api/marketplace/plan/changes`), as the node UI does. The plan's other terms start with that epoch, but the limit applies at once, to the running epoch too.
 
 ```json
 {
-  "services": [
-    { "serviceId": "0x…", "serviceClass": "inference", "value": "100000000000000000000", "maxPricePerUnit": "1000000000" }
-  ],
-  "source": { "kind": "wallet" },
-  "renew": true,
-  "renewUntilEpoch": 42,
-  "topUpLimit": 0.5
+  "plan": {
+    "services": [
+      { "serviceId": "0x…", "serviceClass": "inference", "value": "100000000000000000000", "maxPricePerUnit": "1000000000" }
+    ],
+    "source": { "kind": "wallet" },
+    "renew": true,
+    "renewUntilEpoch": 48,
+    "topUpLimit": 0.5
+  },
+  "fromEpoch": 43
 }
 ```
+
+A plan saved without `topUpLimit` gets the default, `1`. Every save of the plan sends the whole plan, so keep the limit in each one: a save without it puts the default back.
 
 `GET /api/marketplace/plan` shows the limit in force (`topUpLimit`). For the running epoch it also shows `topUps`, budget by budget:
 
