@@ -275,75 +275,10 @@ export interface Rfc64CatalogResponsibilityAuthorityInputV1 {
 export function resolveRfc64CatalogResponsibilityAuthorityV1(
   input: Rfc64CatalogResponsibilityAuthorityInputV1,
 ): Rfc64CatalogAuthorityPolicyV1 {
-  const common = {
-    contextGraphId: input.contextGraphId,
-    selected: input.responsible,
-    eligible: input.responsible,
-    mode: input.mode,
-    killSwitchActive: input.killSwitchActive,
-  } as const;
-  if (!input.responsible) {
-    return Object.freeze({
-      ...common,
-      active: false,
-      legacySyncAllowed: false,
-      track2Enabled: false,
-      authoringAllowed: false,
-      reconciliationLane: 'disabled',
-    });
-  }
-  if (input.killSwitchActive) {
-    return Object.freeze({
-      ...common,
-      active: false,
-      legacySyncAllowed: true,
-      track2Enabled: false,
-      authoringAllowed: false,
-      reconciliationLane: 'disabled',
-    });
-  }
-  if (!input.active) {
-    return Object.freeze({
-      ...common,
-      active: false,
-      legacySyncAllowed: false,
-      track2Enabled: false,
-      authoringAllowed: false,
-      reconciliationLane: 'disabled',
-    });
-  }
-  if (input.mode === 'catalog') {
-    return Object.freeze({
-      ...common,
-      eligible: true,
-      active: true,
-      mode: 'catalog',
-      legacySyncAllowed: false,
-      track2Enabled: true,
-      authoringAllowed: true,
-      reconciliationLane: 'catalog-apply',
-    });
-  }
-  if (input.mode === 'shadow') {
-    return Object.freeze({
-      ...common,
-      active: true,
-      mode: 'shadow',
-      legacySyncAllowed: true,
-      track2Enabled: true,
-      authoringAllowed: true,
-      reconciliationLane: 'shadow-stage',
-    });
-  }
-  return Object.freeze({
-    ...common,
-    active: true,
-    mode: 'legacy',
-    legacySyncAllowed: true,
-    track2Enabled: false,
-    authoringAllowed: false,
-    reconciliationLane: 'legacy',
-  });
+  return projectRfc64EffectiveAuthorityV1({
+    contextGraphId: input.contextGraphId, eligible: input.responsible, mode: input.mode,
+    killSwitchActive: input.killSwitchActive, compatibilityTrack2: false,
+  }, { active: input.responsible && input.active });
 }
 
 const RFC64_CATALOG_ROLLOUT_FIELDS_V1 = new Set([
@@ -457,107 +392,78 @@ export function resolveRfc64CatalogAuthorityDecisionV1(
     : projectRfc64CatalogReceiverAuthorityV1(configured, receiverActivity);
 }
 
+/** Configured intent survives a kill switch; capabilities are derived separately. */
+export interface Rfc64CatalogConfiguredAuthorityV1 {
+  readonly contextGraphId: string;
+  readonly eligible: boolean;
+  readonly mode: Rfc64CatalogRolloutModeV1;
+  readonly killSwitchActive: boolean;
+  readonly compatibilityTrack2: boolean;
+}
+
+/** One projection of configured intent and live activity into runtime capabilities. */
+export function projectRfc64EffectiveAuthorityV1(
+  configured: Rfc64CatalogConfiguredAuthorityV1,
+  activity?: Readonly<Rfc64CatalogReceiverActivityV1>,
+): Rfc64CatalogAuthorityPolicyV1 {
+  const { contextGraphId, eligible, killSwitchActive, compatibilityTrack2 } = configured;
+  const mode = compatibilityTrack2 && configured.mode === 'legacy' ? 'catalog' : configured.mode;
+  const common = { contextGraphId, selected: eligible, eligible, mode, killSwitchActive };
+  const gated = (policy: Rfc64CatalogAuthorityPolicyV1) => gateRfc64AuthorityCapabilitiesV1(policy, activity);
+  if (mode === 'catalog') {
+    return eligible
+      ? gated(Object.freeze({ ...common, eligible: true, active: true, mode: 'catalog', legacySyncAllowed: false,
+        track2Enabled: true, authoringAllowed: true, reconciliationLane: 'catalog-apply' }))
+      : gated(Object.freeze({ ...common, eligible: false, active: true, mode: 'catalog', legacySyncAllowed: true,
+        track2Enabled: true, authoringAllowed: true, reconciliationLane: 'catalog-apply' }));
+  }
+  if (mode === 'shadow') {
+    return gated(Object.freeze({ ...common, active: true, mode: 'shadow', legacySyncAllowed: true,
+      track2Enabled: true, authoringAllowed: true, reconciliationLane: 'shadow-stage' }));
+  }
+  return gated(Object.freeze({ ...common, active: activity?.active ?? eligible, mode: 'legacy', legacySyncAllowed: true,
+    track2Enabled: false, authoringAllowed: false, reconciliationLane: 'legacy' }));
+}
+
 /** Resolve provider/author authority without applying edge receiver selection. */
 export function resolveRfc64CatalogConfiguredAuthorityDecisionV1(
   activation: Rfc64CatalogAuthorityActivationV1 | undefined,
   contextGraphId: string,
 ): Rfc64CatalogAuthorityPolicyV1 {
   const eligible = activation?.selectedContextGraphs.includes(contextGraphId) ?? false;
-  const mode = rfc64CatalogRolloutModeForContextGraphV1(activation, contextGraphId);
-  const killSwitchActive = activation?.rollout.killSwitch ?? false;
-  // The disabled activation preserves the pre-activation direct catalog API
-  // for unselected callers. Selected CGs always have exactly one authority.
-  const compatibilityTrack2 = activation?.enabled === false && !eligible;
-  const active = compatibilityTrack2 || eligible;
-  if (killSwitchActive && (compatibilityTrack2 || mode !== 'legacy')) {
-    return Object.freeze({
-      contextGraphId,
-      selected: eligible,
-      eligible,
-      active: false,
-      mode: mode === 'legacy' ? 'catalog' : mode,
-      killSwitchActive: true,
-      legacySyncAllowed: !eligible || mode !== 'catalog',
-      track2Enabled: false,
-      authoringAllowed: false,
-      reconciliationLane: 'disabled',
-    });
-  }
-  if (compatibilityTrack2) {
-    return Object.freeze({
-      contextGraphId,
-      selected: false,
-      eligible: false,
-      active: true,
-      mode: 'catalog',
-      killSwitchActive: false,
-      legacySyncAllowed: true,
-      track2Enabled: true,
-      authoringAllowed: true,
-      reconciliationLane: 'catalog-apply',
-    });
-  }
-  if (mode === 'catalog') {
-    return Object.freeze({
-      contextGraphId,
-      selected: true,
-      eligible: true,
-      active: true,
-      mode: 'catalog',
-      killSwitchActive: false,
-      legacySyncAllowed: false,
-      track2Enabled: true,
-      authoringAllowed: true,
-      reconciliationLane: 'catalog-apply',
-    });
-  }
-  if (mode === 'shadow') {
-    return Object.freeze({
-      contextGraphId,
-      selected: eligible,
-      eligible,
-      active: true,
-      mode: 'shadow',
-      killSwitchActive: false,
-      legacySyncAllowed: true,
-      track2Enabled: true,
-      authoringAllowed: true,
-      reconciliationLane: 'shadow-stage',
-    });
-  }
-  return Object.freeze({
-    contextGraphId,
-    selected: eligible,
-    eligible,
-    active,
-    mode: 'legacy',
-    killSwitchActive,
-    legacySyncAllowed: true,
-    track2Enabled: false,
-    authoringAllowed: false,
-    reconciliationLane: 'legacy',
+  return projectRfc64EffectiveAuthorityV1({
+    contextGraphId, eligible,
+    mode: rfc64CatalogRolloutModeForContextGraphV1(activation, contextGraphId),
+    killSwitchActive: activation?.rollout.killSwitch ?? false,
+    compatibilityTrack2: activation?.enabled === false && !eligible,
   });
 }
 
-/** Apply canonical live receiver selection to an immutable configured policy. */
+/** Apply live receiver selection without reinterpreting the emergency-stop capability. */
 export function projectRfc64CatalogReceiverAuthorityV1(
-  configured: Rfc64CatalogAuthorityPolicyV1,
+  authority: Rfc64CatalogAuthorityPolicyV1,
   activity: Readonly<Rfc64CatalogReceiverActivityV1>,
 ): Rfc64CatalogAuthorityPolicyV1 {
-  if (activity.active) return configured;
-  return Object.freeze({
-    contextGraphId: configured.contextGraphId,
-    selected: configured.selected,
-    eligible: configured.eligible,
-    active: false,
-    mode: configured.mode,
-    killSwitchActive: configured.killSwitchActive,
-    legacySyncAllowed: false,
-    track2Enabled: false,
-    authoringAllowed: false,
-    reconciliationLane: 'disabled',
-    ...(activity.suspensionReason ? { suspensionReason: activity.suspensionReason } : {}),
-  });
+  return gateRfc64AuthorityCapabilitiesV1(authority, activity);
+}
+
+/** Gate already-derived capabilities without reconstructing configuration. */
+function gateRfc64AuthorityCapabilitiesV1(
+  authority: Rfc64CatalogAuthorityPolicyV1,
+  activity?: Readonly<Rfc64CatalogReceiverActivityV1>,
+): Rfc64CatalogAuthorityPolicyV1 {
+  const { contextGraphId, selected, eligible, mode, killSwitchActive } = authority;
+  const common = { contextGraphId, selected, eligible, mode, killSwitchActive };
+  if (killSwitchActive) {
+    return Object.freeze({ ...common, active: false, legacySyncAllowed: true,
+      track2Enabled: false, authoringAllowed: false, reconciliationLane: 'disabled' });
+  }
+  if (activity?.active === false) {
+    return Object.freeze({ ...common, active: false, legacySyncAllowed: false,
+      track2Enabled: false, authoringAllowed: false, reconciliationLane: 'disabled',
+      ...(activity.suspensionReason ? { suspensionReason: activity.suspensionReason } : {}) });
+  }
+  return authority;
 }
 
 /** Dedicated Track-2 emergency stop; it never changes a CG's persisted mode. */
@@ -680,15 +586,10 @@ export function resolveRfc64CatalogExecutionPlanV1(input: Readonly<{
     ...input.configuredContextGraphs,
     ...input.activation.selectedPublicContextGraphs,
   ])].filter((contextGraphId) => {
-    // The global stop restores ordinary sync for every configured graph,
-    // including a selected catalog graph whose raw policy remains catalog.
-    if (rollout.killSwitch) return true;
-    const configuredAuthority = selectedAuthority[contextGraphId];
-    if (configuredAuthority !== undefined) {
-      return configuredAuthority.legacySyncAllowed;
-    }
-    const mode = contextGraphModes[contextGraphId] ?? responsibilityDefaultMode;
-    return rollout.killSwitch || mode !== 'catalog';
+    return (selectedAuthority[contextGraphId] ?? projectRfc64EffectiveAuthorityV1({
+      contextGraphId, eligible: true, mode: contextGraphModes[contextGraphId] ?? responsibilityDefaultMode,
+      killSwitchActive: rollout.killSwitch, compatibilityTrack2: false,
+    })).legacySyncAllowed;
   }));
   return Object.freeze({
     killSwitchActive: rollout.killSwitch,
@@ -709,10 +610,10 @@ export function rfc64ExecutionPlanAllowsLegacySyncV1(
   plan: Rfc64CatalogExecutionPlanV1,
   contextGraphId: string,
 ): boolean {
-  if (plan.killSwitchActive) return true;
-  const configuredAuthority = plan.selectedAuthority[contextGraphId];
-  return configuredAuthority?.legacySyncAllowed
-    ?? resolveRfc64CatalogExecutionPlanModeV1(plan, contextGraphId) !== 'catalog';
+  return (plan.selectedAuthority[contextGraphId] ?? projectRfc64EffectiveAuthorityV1({
+    contextGraphId, eligible: true, mode: resolveRfc64CatalogExecutionPlanModeV1(plan, contextGraphId),
+    killSwitchActive: plan.killSwitchActive, compatibilityTrack2: false,
+  })).legacySyncAllowed;
 }
 
 function assertRolloutInputV1(

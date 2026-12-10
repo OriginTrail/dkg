@@ -615,6 +615,10 @@ describe('runDaemonInner StorageACK timing wiring', () => {
       query: vi.fn(async () => ({ type: 'bindings', bindings: [] })),
       createContextGraph: vi.fn(),
       listContextGraphs: vi.fn(async () => []),
+      createSharedMemoryCatchupSession: vi.fn(() => ({
+        begin: vi.fn(), close: vi.fn(),
+        run: vi.fn(async () => { throw new Error('This boot fixture does not model Shared Memory execution'); }),
+      })),
       createACKTransportFactory,
       getChainEventLogBinding,
       drainRpcUsage: vi.fn(() => ({

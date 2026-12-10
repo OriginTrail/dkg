@@ -703,9 +703,6 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     this: DKGAgent,
     contextGraphId: string,
   ): boolean {
-    // The global emergency stop is the one plan-authorized exception that
-    // restores ordinary legacy transfer while keeping catalog state intact.
-    if (this.config.rfc64CatalogExecutionPlan.killSwitchActive) return true;
     const wireContextGraphId = /^0x[0-9a-fA-F]{64}$/.test(contextGraphId)
       ? contextGraphId.toLowerCase()
       : null;

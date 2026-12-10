@@ -218,3 +218,12 @@ export function classifySharedMemoryFreshness(
       : normalized;
   return classifyDurableProgress(metadataNormalized, options);
 }
+
+export interface OrdinarySharedMemorySyncExecution {
+  readonly kind: 'ordinary-shared-memory';
+  readonly shared: SharedMemorySyncResult;
+}
+
+export type SharedMemorySyncExecution =
+  | OrdinarySharedMemorySyncExecution
+  | SelectedSharedMemorySyncResult;

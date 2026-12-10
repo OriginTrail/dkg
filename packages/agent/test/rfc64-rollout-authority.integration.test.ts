@@ -7441,7 +7441,7 @@ describe('RFC-64 rollout authority integration', () => {
       },
     });
     expect(stopped.resolveRfc64CatalogReceiverAuthorityV1(CONTEXT_GRAPH_ID)
-      .legacySyncAllowed).toBe(false);
+      .legacySyncAllowed).toBe(true);
     await expect(stopped.canUseLegacySharedMemorySyncForContextGraphV1(CONTEXT_GRAPH_ID)).resolves.toBe(true);
     await expect(stopped.canUseLegacyDurableSyncForContextGraphV1(CONTEXT_GRAPH_ID)).resolves.toBe(true);
     expect(stopped.getSyncContextGraphIds()).toContain(CONTEXT_GRAPH_ID);
