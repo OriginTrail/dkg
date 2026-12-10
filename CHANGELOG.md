@@ -38,6 +38,32 @@ All notable changes to the DKG V10 node are documented here. The format is based
   which adds the consumer labels `publishingConviction.version` and
   `serviceSubscriptions.version`. Tools that pin its consumer labels should
   accept version 6.
+- The marketplace buyer tops up the running epoch's budgets automatically
+  before they run out, so a service that spends faster than its monthly
+  amount keeps answering to the end of the epoch. The plan still pays each
+  service's amount up front, and the next epoch is still paid ahead.
+  - A budget is topped up when what is left would last less than a
+    thirtieth of the epoch at its rate (at least 15 minutes), or would not
+    fit its largest call.
+  - The top-up covers the rest of the epoch and that margin, and is never
+    less than a tenth of the service's own amount. Budgets close to running
+    out join one transaction. Each keeps its budget's price cap for the
+    epoch.
+- The plan has a new optional `topUpLimit`: the most automatic top-ups add
+  to each service in an epoch, as a multiple of what the budget held before
+  them. It is 1 by default; `0` turns top-ups off, and the most is 10. It
+  applies at once, for the running epoch too, while the plan renews.
+  **Existing plans get automatic top-ups by default.** To keep paying the
+  plan amount alone, save `topUpLimit: 0`. A release before this one
+  ignores `topUpLimit` and does not top up.
+- A top-up that is refused, or whose outcome is unknown, raises an alert and
+  is not sent again. The service's calls go on until its budget is used up,
+  then are refused (402 `soft_ceiling`) until a top-up by hand or the next
+  epoch's payment.
+- `GET /api/marketplace/plan` shows the limit and, for the running epoch,
+  each budget's own amount, top-ups and limit, and when it is expected to
+  run out and be topped up. See
+  [Paying for Marketplace Services](docs/use-dkg/marketplace-buying.md).
 
 ### Fixed
 

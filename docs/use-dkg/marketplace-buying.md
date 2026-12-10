@@ -1,0 +1,61 @@
+---
+status: current
+version: v10
+audience: human+agent
+doc_type: how-to
+---
+
+# Paying for Marketplace Services
+
+A node with `marketplace.enabled` buys marketplace services for its agents from a standing plan: each service, its monthly amount, the most it pays per unit, and where the TRAC comes from, the buyer wallet or a Conviction Account that granted it. An epoch is 30 days on mainnet and 1 day on testnet.
+
+## How the node pays
+
+- **Up front, for each epoch.** The plan pays each service's monthly amount when the epoch starts, or when the plan is saved during one. It pays for the next epoch shortly before that epoch begins.
+- **Unused budget is not refunded.** What a budget has left when its epoch ends is gone. Set each service's amount to what a normal month needs, not to the most a month could ever need.
+- **Pay as you go when a month needs more.** When a service spends faster than its amount allows, the node tops up its budget before it runs out, so its calls go on to the end of the epoch.
+
+## Automatic top-ups
+
+- **When.** A service is topped up when what is left of its budget would last less than about a thirtieth of the epoch at its current rate, or would not fit its largest call. That is about a day on mainnet and about 48 minutes on testnet, and never less than 15 minutes. The rate is the higher of the epoch's so far and the last stretch's, so a sudden burst is seen at once.
+- **How much.** Enough for the rest of the epoch at that rate, plus that margin, and never less than a tenth of the service's own amount. Services that are close to running out join the same transaction.
+- **Up to a limit.** The plan's `topUpLimit` is the most the top-ups add to each service in one epoch, as a multiple of its own amount (what the budget held before the first top-up).
+  - The default is `1`: a service can get its amount once more.
+  - `0` turns automatic top-ups off. The most is `10`.
+  - The limit applies at once, also to the epoch under way, while the plan renews. A plan that stops renewing stops the top-ups too.
+  - It covers the running epoch's subscription however it was paid: by the plan, from the node UI, or by an agent's purchase.
+- **Same source.** A top-up comes from the same source as its subscription. For a Conviction Account, the grant's limit per epoch and the account's allowance apply, as they do to any payment.
+
+## The price cap
+
+Each budget keeps the price cap it was paid with until its epoch ends, and a top-up repeats it. A higher cap saved in the plan applies from the next epoch. A seller who raises its price above your cap is not used for that service until then.
+
+## When a top-up cannot be made
+
+A top-up can be refused, for example by the account's limits or because the buyer wallet lacks TRAC. Its outcome can also be unknown, for example when the chain's answer is lost. In either case the node raises an alert and does not retry blindly:
+
+- The service's calls go on until its budget is used up. After that they are refused with HTTP 402 `soft_ceiling` until a top-up or the next epoch's payment.
+- A top-up you send by hand, from the node UI or `POST /api/marketplace/subscriptions/{id}/top-up`, unblocks one whose outcome is unknown. If the lost one landed after all, the node sees it on chain and carries on by itself.
+
+## Setting the limit
+
+Save the plan with `topUpLimit` beside its other fields. `PUT /api/marketplace/plan` puts it in force at once; a plan change (`POST /api/marketplace/plan/changes`) saves it with the plan for the next epoch, but the limit itself applies at once.
+
+```json
+{
+  "services": [
+    { "serviceId": "0x…", "serviceClass": "inference", "value": "100000000000000000000", "maxPricePerUnit": "1000000000" }
+  ],
+  "source": { "kind": "wallet" },
+  "renew": true,
+  "renewUntilEpoch": 42,
+  "topUpLimit": 0.5
+}
+```
+
+`GET /api/marketplace/plan` shows the limit in force (`topUpLimit`). For the running epoch it also shows `topUps`, budget by budget:
+
+- `own` and `toppedUp`: what the budget held of its own, and what top-ups added;
+- `limit`: the most top-ups may add;
+- `runsOutAt` and `topUpAt`: when it is expected to run out and to be topped up at its current rate, `null` when it lasts the epoch or no top-up would come;
+- `refusal`: the last top-up's refusal, if it had one.
