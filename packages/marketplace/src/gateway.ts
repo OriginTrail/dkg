@@ -180,12 +180,20 @@ export interface CallView {
   value: string;
   valueTrac: string;
   state: 'held' | 'landed' | 'missed';
+  outcome: 'answered' | 'sent' | 'unanswered' | 'seller_refused' | 'bad_receipt';
   /**
    * Set on a call with no receipt the node relies on: its seller's refusal code, `unanswered`, `sent` (the node
    * stopped while it waited), or the check its receipt failed. Its `units` and `value` are then the most its request
    * allows, which it holds until it lands or its epoch ends.
    */
   problem?: string;
+}
+
+function activityOutcomeWithoutCheckedReceipt(row: HeldReceipt): Exclude<CallView['outcome'], 'answered'> {
+  if (row.state === 'refused') return 'bad_receipt';
+  if (row.problem === 'unanswered') return 'unanswered';
+  if (row.problem === 'sent' || row.problem === undefined) return 'sent';
+  return 'seller_refused';
 }
 
 /** A seller's answer read as one kind of call reads it: a refusal, or a result of that kind with its receipt as it came. */
@@ -309,6 +317,11 @@ export class Gateway {
     return this.ledger.heldValue(`${subscriptionId.toLowerCase()}:${budgetIndex}`);
   }
 
+  /** Split the unlanded budget exposure into checked receipts and reserved request ceilings. */
+  budgetExposure(subscriptionId: string, budgetIndex: number) {
+    return this.ledger.budgetExposure(`${subscriptionId.toLowerCase()}:${budgetIndex}`);
+  }
+
   /**
    * An epoch's calls (`Call`), newest first, at most `ACTIVITY_LIMIT`, or one
    * access key's: held while the chain shows its nonce unused, landed once it
@@ -325,10 +338,11 @@ export class Gateway {
     const calls: CallView[] = kept.map((r) => {
       const state = used.has(r.callId) ? 'landed' : asked < times.epoch ? 'missed' : 'held';
       const of = { callId: r.callId, serviceId: r.request.serviceId, seller: Number(r.seller), keyId: r.keyId, state } as const;
-      if (isKept(r)) return { ...of, at: r.receipt.completedAt, units: Number(r.receipt.units), ...amount('value', BigInt(r.receipt.valueWei)) };
+      if (isKept(r)) return { ...of, outcome: 'answered', at: r.receipt.completedAt, units: Number(r.receipt.units), ...amount('value', BigInt(r.receipt.valueWei)) };
       return {
         ...of, at: r.request.issuedAt, units: Number(r.request.maxUnits), ...amount('value', BigInt(r.request.maxValueWei)),
         problem: r.problem ?? r.state,
+        outcome: activityOutcomeWithoutCheckedReceipt(r),
       };
     });
     return { calls: calls.sort((a, b) => b.at - a.at).slice(0, ACTIVITY_LIMIT) };

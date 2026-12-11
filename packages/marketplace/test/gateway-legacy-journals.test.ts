@@ -81,14 +81,15 @@ describe('buyer journals written before the ledger', () => {
     expect(keys.reservedOf(MAIN)).toBe(4n * MOST);
     expect(keys.reservedOf(REVOKED)).toBe(0n);
     expect(gateway.heldValue(SUB3, 0)).toBe(COST + 4n * MOST);
+    expect(gateway.budgetExposure(SUB3, 0).reserved).toBe(4n * MOST);
     expect(gateway.heldValue(SUB1, 0)).toBe(0n);
     const { calls } = await gateway.activity(3);
-    expect(calls.map((c) => ({ state: c.state, value: c.value, problem: c.problem }))).toEqual([
-      { state: 'held', value: '120', problem: undefined },
-      { state: 'held', value: '620', problem: 'BudgetExhausted' },
-      { state: 'held', value: '620', problem: 'unanswered' },
-      { state: 'held', value: '620', problem: 'bad_signature' },
-      { state: 'held', value: '620', problem: 'sent' },
+    expect(calls.map((c) => ({ state: c.state, value: c.value, problem: c.problem, outcome: c.outcome }))).toEqual([
+      { state: 'held', value: '120', problem: undefined, outcome: 'answered' },
+      { state: 'held', value: '620', problem: 'BudgetExhausted', outcome: 'seller_refused' },
+      { state: 'held', value: '620', problem: 'unanswered', outcome: 'unanswered' },
+      { state: 'held', value: '620', problem: 'bad_signature', outcome: 'bad_receipt' },
+      { state: 'held', value: '620', problem: 'sent', outcome: 'sent' },
     ]);
     expect(await gateway.reconciliation(1)).toEqual({ epoch: 1, final: true, rows: await finalRowsOf(1) });
   });

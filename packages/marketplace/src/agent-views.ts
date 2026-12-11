@@ -77,7 +77,7 @@ async function modelsOf(gateway: Gateway | undefined, epochs: number[]): Promise
 export async function agentStatusView(buyer: Buyer, gateway: Gateway | undefined, settings: AgentSettings) {
   const times = await buyer.chain.getEpochTimes();
   const epochs = [times.epoch, times.epoch + 1];
-  const held = gateway ? (id: string, index: number) => gateway.heldValue(id, index) : undefined;
+  const held = gateway ? (id: string, index: number) => gateway.budgetExposure(id, index) : undefined;
   const [spending, calls, { subscriptions }, models] = await Promise.all([
     Promise.all(epochs.map((e) => spendingOn(buyer, settings, e))),
     callsView(gateway, settings, times.now, times.epoch),
