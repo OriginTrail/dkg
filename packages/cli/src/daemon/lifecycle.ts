@@ -223,12 +223,10 @@ import {
   type ContextGraphReadinessStore,
 } from '../context-graph-readiness.js';
 import { registerJoinMetadataEmptyVmSettlement } from '../context-graph-empty-vm-readiness.js';
-import { startActivationCatchups } from './context-graph-activation-catchup.js';
-import { cancelContextGraphReadinessRepeats } from './context-graph-readiness-repeat.js';
+import { startBackgroundContextGraphCatchups } from './context-graph-background-catchups.js';
 import { endContextGraphWriteReadinessWaits } from './context-graph-write-readiness.js';
 import { daemonCpuProfiles } from './cpu-profile.js';
 import { daemonReadGraphRequests } from './routes/read-graphs.js';
-import { startContextGraphCatchupProgress } from './context-graph-catchup-progress-sources.js';
 import { observeShareConnections } from './share-connection-timing.js';
 import { beginAsyncAdmissionTrace } from './async-admission-trace.js';
 import { authenticateHttpRequest, canAdministerNode, loadTokens } from '../auth.js';
@@ -3458,17 +3456,7 @@ async function runDaemonInnerWithStartupOwnership(
 
   let corsAllowed: CorsAllowlist = "*";
   daemonState.catchupRunner = createCatchupRunner(agent);
-  // A persisted subscription the agent restores unsynced (at start, or later
-  // when its authority recovers) gets the subscribe route's catch-up job.
-  const stopActivationCatchups = startActivationCatchups({ agent, store: dashDb, catchupTracker, log });
-  // A write that finds its graph unsynced waits while a catch-up job or a
-  // readiness repeat catches the graph up (context-graph-write-readiness.ts).
-  const stopCatchupProgress = startContextGraphCatchupProgress();
-  stopCatchupTriggers = () => {
-    stopActivationCatchups();
-    stopCatchupProgress();
-    cancelContextGraphReadinessRepeats();
-  };
+  stopCatchupTriggers = startBackgroundContextGraphCatchups({ agent, store: dashDb, catchupTracker, log });
 
   const server = createServer(async (req, res) => {
     try {

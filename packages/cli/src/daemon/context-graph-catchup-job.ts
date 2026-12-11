@@ -24,6 +24,8 @@ import {
 import { daemonState, DEBUG_SYNC_TRACE } from './state.js';
 import type { CatchupJob, CatchupTracker } from './types.js';
 
+export type ContextGraphCatchupAdmission = Extract<ContextGraphReadAuthorityDecision, { outcome: 'allowed' }>;
+
 export interface ContextGraphCatchupJobInput {
   readonly agent: DKGAgent;
   readonly store: Partial<ContextGraphReadinessStore>;
@@ -31,8 +33,8 @@ export interface ContextGraphCatchupJobInput {
   readonly contextGraphId: string;
   readonly includeSharedMemory: boolean;
   readonly callerAgentAddress: string | undefined;
-  /** The admission decision this job runs under; never `denied`. */
-  readonly admissionAuthority: ContextGraphReadAuthorityDecision;
+  /** The admission decision this job runs under; always `allowed`. */
+  readonly admissionAuthority: ContextGraphCatchupAdmission;
 }
 
 export interface StartedContextGraphCatchupJob {
