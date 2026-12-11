@@ -307,6 +307,91 @@ describe('a root share declined for now', () => {
       + '.*op=op-burst-998 .*op=op-burst-999 .*op=op-during-0 .*; and 97 more$'));
   });
 
+  it('leaves a share kept again for its operation to its own sends, whatever an older send of it answers', async () => {
+    // Room for one share. A pass sends op-a to CURATOR and waits on the answer;
+    // meanwhile op-b makes room, and op-a is kept again, for MEMBER, whose
+    // answer came later. The older send's end is not the new record's.
+    for (const olderAnswer of ['delivered', 'rejected'] as const) {
+      let answerCurator!: (outcome: OwedShareSendOutcome) => void;
+      const h = harness({
+        maxBytes: 30,
+        answer: (peerId) => (peerId === CURATOR
+          ? new Promise<OwedShareSendOutcome>((resolve) => { answerCurator = resolve; })
+          : 'retryable'),
+      });
+      h.keep('op-a');
+      const pass = h.store.tick();
+      expect(h.sent).toEqual([expect.objectContaining({ peerId: CURATOR, shareOperationId: 'op-a', attempt: 1 })]);
+      h.keep('op-b');
+      h.keep('op-a', { peers: [MEMBER] });
+      answerCurator(olderAnswer);
+      await pass;
+      expect(h.store.snapshot()).toMatchObject([{ shareOperationId: 'op-a', peers: [MEMBER] }]);
+      await h.fire();
+      expect(h.sent.at(-1)).toEqual(expect.objectContaining({ peerId: MEMBER, shareOperationId: 'op-a', attempt: 1 }));
+    }
+
+    // The same while the older record waits on a signing that fails for the last time.
+    let failSigning!: (error: Error) => void;
+    let signings = 0;
+    const signing = harness({
+      maxBytes: 30,
+      answer: () => 'retryable',
+      resign: () => {
+        signings += 1;
+        return signings < PENDING_ROOT_SHARE_RESIGN_FAILURES_MAX
+          ? Promise.reject(new Error('signer unavailable'))
+          : new Promise<Uint8Array>((_resolve, reject) => { failSigning = reject; });
+      },
+    });
+    signing.keep('op-a', { signedAt: signing.clock.now - PENDING_ROOT_SHARE_RESIGN_AFTER_MS });
+    for (let failed = 1; failed < PENDING_ROOT_SHARE_RESIGN_FAILURES_MAX; failed += 1) {
+      signing.clock.now += PENDING_ROOT_SHARE_RETRY_MS;
+      await signing.fire();
+    }
+    const lastSigning = signing.store.tick();
+    expect(signing.resigned).toHaveLength(PENDING_ROOT_SHARE_RESIGN_FAILURES_MAX);
+    signing.keep('op-b');
+    signing.keep('op-a', { peers: [MEMBER] });
+    failSigning(new Error('signer unavailable'));
+    await lastSigning;
+    expect(signing.store.snapshot()).toMatchObject([{ shareOperationId: 'op-a', peers: [MEMBER] }]);
+    expect(signing.warnings.join('\n')).not.toContain('not signed again after');
+    await signing.fire();
+    expect(signing.sent).toEqual([expect.objectContaining({ peerId: MEMBER, shareOperationId: 'op-a', attempt: 1 })]);
+  });
+
+  it('keeps a peer added while a send of the share waits, and a share kept after a close that a send outlasted', async () => {
+    let answerCurator!: (outcome: OwedShareSendOutcome) => void;
+    const h = harness({
+      answer: (peerId) => (peerId === CURATOR
+        ? new Promise<OwedShareSendOutcome>((resolve) => { answerCurator = resolve; })
+        : 'retryable'),
+    });
+    // Kept again for another peer while its send waits: the same record waits for that peer once the send ends.
+    h.keep('op-a');
+    let pass = h.store.tick();
+    h.keep('op-a', { peers: [MEMBER] });
+    answerCurator('delivered');
+    await pass;
+    expect(h.store.snapshot()).toMatchObject([{ shareOperationId: 'op-a', peers: [MEMBER] }]);
+    await h.fire();
+    expect(h.sent.at(-1)).toEqual(expect.objectContaining({ peerId: MEMBER, shareOperationId: 'op-a', attempt: 2 }));
+
+    // Closed and reopened while a send waits: the older pass changes nothing once its send ends.
+    h.keep('op-c');
+    pass = h.store.tick();
+    expect(h.sent.at(-1)).toEqual(expect.objectContaining({ peerId: CURATOR, shareOperationId: 'op-c' }));
+    h.store.close();
+    h.store.reopen();
+    h.keep('op-c', { peers: [MEMBER] });
+    answerCurator('delivered');
+    await pass;
+    expect(h.store.snapshot()).toMatchObject([{ shareOperationId: 'op-c', peers: [MEMBER], attempts: 0 }]);
+    await h.fire();
+    expect(h.sent.at(-1)).toEqual(expect.objectContaining({ peerId: MEMBER, shareOperationId: 'op-c', attempt: 1 }));
+  });
+
   it('sends nothing once closed, keeps none until reopened, and is one store per agent', async () => {
     let open = true;
     const h = harness({ answer: () => 'retryable', open: () => open });

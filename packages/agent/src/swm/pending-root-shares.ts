@@ -324,7 +324,18 @@ export class PendingRootShares<S> {
         this.#ports.logInfo(`${describeShare(share)} declined for good by peer ${peerId.slice(-8)} on attempt ${share.attempts}`);
       }
     });
-    if (share.waiting.size === 0) this.#shares.delete(share.shareOperationId);
+    if (share.waiting.size === 0) this.#forget(share);
+  }
+
+  /**
+   * Let go of `share`, if the store still holds it: while a pass waited on its
+   * send or signing, it may have made room for newer shares, and its operation
+   * may have been kept again since, for peers whose answer came later. That
+   * newer record is not `share`'s to drop. True if `share` was let go.
+   */
+  #forget(share: PendingRecord<S>): boolean {
+    if (this.#shares.get(share.shareOperationId) !== share) return false;
+    return this.#shares.delete(share.shareOperationId);
   }
 
   /** Sign the share again; false when that failed, the share then kept for a later pass or given up. */
@@ -344,8 +355,7 @@ export class PendingRootShares<S> {
       const reason = error instanceof Error ? error.message : String(error);
       if (share.resignFailures < PENDING_ROOT_SHARE_RESIGN_FAILURES_MAX) {
         this.#ports.logInfo(`${describeShare(share)} not signed again, kept for the next pass: ${reason}`);
-      } else {
-        this.#shares.delete(share.shareOperationId);
+      } else if (this.#forget(share)) {
         this.#ports.logWarn(`${describeShare(share)} given up: not signed again after ${share.resignFailures} tries: ${reason}`);
       }
       return false;
