@@ -187,22 +187,21 @@ function uint72ToBytes(value: bigint): Uint8Array {
 
 /**
  * Strict-positive `tokenAmount` floor applied at every off-chain boundary
- * that hashes or sends a V10 publish/update payload.
+ * that hashes or sends a V10 publish payload.
  *
  * KAV10 10.1.1 added a `tokenAmount > 0` check inside `_validateTokenAmount`,
- * so `0n` is now an unconditional contract revert. Pre-10.1.1, the contract
+ * so a `0n` publish is now an unconditional contract revert. Pre-10.1.1, the contract
  * silently rounded a 0-cost publish up to 1 wei-TRAC inside the direct-spend
  * branch (`transferFrom(..., 1n)`); free-publish flows on devnets where
  * `ask == 0` relied on that round-up. To keep those flows working without
  * loosening the 10.1.1 hardening, the off-chain stack floors `tokenAmount`
  * to `1n` at two boundaries:
  *
- *   1. Here, inside the canonical ACK-digest helpers, so every signer hashes
- *      the same value the chain will later see in `_executePublishCore` /
- *      `_executeUpdateCore`. Without the floor, an ACK signed over a `0n`
- *      digest would be unverifiable against the on-chain payload (which
+ *   1. Here, inside the canonical publish ACK-digest helper, so every signer
+ *      hashes the value the chain sees in `_executePublishCore`. Without the
+ *      floor, an ACK signed over `0n` would not verify against the payload (which
  *      now carries `1n`).
- *   2. Inside `evm-adapter.ts` at the publish/update struct construction
+ *   2. Inside `evm-adapter.ts` at the publish struct construction
  *      site, so the on-chain `_validateTokenAmount` floor is never tripped
  *      by an integrator who somehow bypasses the digest helpers.
  *
@@ -359,15 +358,8 @@ export function computeUpdateACKDigest(
     throw new Error(`newCatalogRoot must be 32 bytes, got ${newCatalogRoot.length}`);
   }
   const addrBytes = addressToBytes(kav10Address);
-  // KAV10 10.1.1 — kept in lockstep with the adapter's update struct so the
-  // signed digest matches the on-chain `newTokenAmount`. NOTE: this floor is
-  // redundant for any KC that can exist on a V10 chain — the publish-time
-  // floor + on-chain `_validateTokenAmount` guarantee `currentTokenAmount
-  // >= 1`, and metadata-only updates skip `_validateTokenAmount` entirely.
-  // It only changes a legacy `tokenAmount == 0` KC (which a fresh V10 chain
-  // cannot produce). Removing it is tracked as a post-testnet follow-up
-  // (#781; issue #803); see the matching note in evm-adapter.ts.
-  const flooredNewTokenAmount = floorPublishTokenAmount(newTokenAmount);
+  // Updates sign the exact cumulative amount, including zero for a legacy
+  // zero-cost asset. Only publish establishes the strict-positive invariant.
 
   // keccak256(abi.encodePacked(burnTokenIds)) — empty uint256[] encodes to
   // zero bytes, so keccak256("") matches Solidity (verified vs ethers).
@@ -388,7 +380,7 @@ export function computeUpdateACKDigest(
   packed.set(uint256ToBytes(preUpdateMerkleRootCount), offset); offset += 32;
   packed.set(newMerkleRoot, offset); offset += 32;
   packed.set(uint256ToBytes(newByteSize), offset); offset += 32;
-  packed.set(uint256ToBytes(flooredNewTokenAmount), offset); offset += 32;
+  packed.set(uint256ToBytes(newTokenAmount), offset); offset += 32;
   packed.set(uint256ToBytes(mintAmount), offset); offset += 32;
   packed.set(burnHash, offset); offset += 32;
   packed.set(uint256ToBytes(newMerkleLeafCount), offset); offset += 32;
