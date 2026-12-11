@@ -72,3 +72,22 @@ test('publish body preserves pending subgraph unless explicitly overridden and l
     contextGraphId: 'cg', subGraphName: 'other', options: { clearAfter: true },
   });
 });
+
+test('preserves JSON transport defaults, newline formats and command-specific failure contracts', () => {
+  const raw = (command, input) => spawnSync(process.execPath, [helper, command], { input, encoding: 'utf8' });
+  assert.equal(ok(raw('pending-count', '')), '0\n');
+  assert.equal(ok(raw('pending-roots', '')), '[]\n');
+  for (const input of ['', 'not-json', '{}']) assert.equal(ok(raw('publish-count', input)), 'PARSE_ERR\n');
+  for (const command of ['accept-share', 'retry-share']) {
+    for (const input of ['', 'not-json', '{}']) {
+      const result = raw(command, input);
+      assert.equal(result.status, 1);
+      assert.equal(result.stdout, '');
+      assert.equal(result.stderr, '');
+    }
+  }
+  assert.equal(raw('asset-body', '{}').status, 1);
+  assert.equal(raw('plan-count', '').status, 1);
+  assert.equal(ok(run('plan-count', { count: 3 })), '3\n');
+  assert.equal(ok(run('asset-body', { body: { text: '🙂 café' } })), '{"text":"🙂 café"}');
+});

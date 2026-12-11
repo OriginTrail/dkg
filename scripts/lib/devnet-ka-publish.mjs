@@ -1,289 +1,157 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: Apache-2.0
-// Named-KA planning, response validation and legacy-compatible pending-state I/O.
-// The shell owns API calls and bounded retries. Commands read JSON on stdin or
-// explicit arguments/environment; JavaScript is never interpolated into shell text.
+// The shell owns API calls and retries. This boundary owns JSON transport;
+// planning/validation receive parsed inputs and explicit options.
 import fs from 'node:fs';
 
-const command = process.argv[2];
-// Preserve the old node -e argument numbering at this compatibility boundary.
-const argv = [process.argv[0], ...process.argv.slice(3)];
-const commands = {
-  'append-pending': () => {
-
-    const stateFile = process.env.STATE_FILE;
-    const state = fs.existsSync(stateFile)
-      ? JSON.parse(fs.readFileSync(stateFile, "utf8"))
-      : {};
-    const newAssets = fs.readFileSync(process.env.ASSETS_FILE, "utf8")
-      .split(/\n+/)
-      .filter(Boolean)
-      .map((line) => JSON.parse(line));
-    const pendingAssets = (state.pendingAssets || []).concat(newAssets);
-    fs.writeFileSync(stateFile, JSON.stringify({
-      ...state,
-      allResponses: state.allResponses || [],
-      rootEntities: state.rootEntities || [],
-      publishNode: state.publishNode || "",
-      assetNames: pendingAssets.map((asset) => asset.name),
-      pendingAssets,
-    }));
-  },
-  'plan-create': () => {
-
-    let input = "";
-    process.stdin.on("data", c => input += c);
-    process.stdin.on("end", () => {
-      const payload = JSON.parse(input);
-      const extra = process.env.EXTRA_FIELDS ? JSON.parse("{" + process.env.EXTRA_FIELDS + "}") : {};
-      const quads = Array.isArray(payload.quads) ? payload.quads : [];
-      const rootOf = (subject) => String(subject || "").split("/.well-known/genid/")[0];
-      const slug = (value) => String(value || "ka")
-        .toLowerCase()
-        .replace(/[^a-z0-9._-]+/g, "-")
-        .replace(/^-+|-+$/g, "")
-        .slice(0, 48) || "ka";
-      const prefix = slug(process.env.NAME_PREFIX || "devnet-ka");
-      const roots = [...new Set(quads.map(q => rootOf(q.subject)).filter(Boolean))];
-      const effectiveRoots = roots.length > 0 ? roots : [prefix];
-      const preserveBatch = process.env.DEVNET_PUBLISH_PRESERVE_BATCH === "1";
-      const assetRoots = preserveBatch ? [effectiveRoots[0]] : effectiveRoots;
-      const fd = fs.openSync(process.env.PLAN_FILE, "w");
-      try {
-        fs.writeSync(fd, JSON.stringify({
-          contextGraphId: payload.contextGraphId,
-          totalQuads: quads.length,
-          count: assetRoots.length,
-        }) + "\n");
-        for (let index = 0; index < assetRoots.length; index++) {
-          const root = assetRoots[index];
-          const rootQuads = roots.length > 0
-            ? (preserveBatch ? quads : quads.filter(q => rootOf(q.subject) === root))
-            : quads;
-          const name = `${prefix}-${process.env.NONCE}-${index + 1}-${slug(root).slice(0, 24)}`;
-          fs.writeSync(fd, JSON.stringify({
-            name,
-            root,
-            rootEntities: preserveBatch ? effectiveRoots : [root],
-            preserveBatch,
-            ...(extra.subGraphName || payload.subGraphName ? { subGraphName: extra.subGraphName || payload.subGraphName } : {}),
-            body: {
-              contextGraphId: payload.contextGraphId,
-              name,
-              quads: rootQuads,
-              finalize: true,
-              alsoShareSwm: true,
-              ...(payload.subGraphName ? { subGraphName: payload.subGraphName } : {}),
-              ...extra,
-            },
-          }) + "\n");
-        }
-      } finally {
-        fs.closeSync(fd);
-      }
-    });
-  },
-  'plan-count': () => {
-    let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>console.log(JSON.parse(d).count));
-  },
-  'asset-body': () => {
-    let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>process.stdout.write(JSON.stringify(JSON.parse(d).body)));
-  },
-  'share-path': () => {
-    let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>process.stdout.write("/api/knowledge-assets/"+encodeURIComponent(JSON.parse(d).name)+"/swm/share"));
-  },
-  'share-body': () => {
-    let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>{
-      const b=JSON.parse(d);
-      process.stdout.write(JSON.stringify({
-        contextGraphId:b.contextGraphId,
-        ...(b.subGraphName ? {subGraphName:b.subGraphName} : {}),
-        ...(typeof b.awaitCuratorAck === "boolean" ? {awaitCuratorAck:b.awaitCuratorAck} : {}),
-      }));
-    });
-  },
-  'accept-share': () => {
-
-    let d=""; process.stdin.on("data", c => d += c);
-    process.stdin.on("end", () => {
-      try {
-        const j = JSON.parse(d);
-        if (j.error || (Array.isArray(j.errors) && j.errors.length > 0)) process.exit(1);
-        if (j.swmShared !== true) process.exit(1);
-        if (j.publishReady !== true) process.exit(1);
-        if (typeof j.shareOperationId !== "string" || j.shareOperationId.trim().length === 0) process.exit(1);
-        const promoted = Number(j.promotedCount);
-        if (!Number.isFinite(promoted) || promoted < (process.env.RESUME_SHARE === "1" ? 0 : 1)) process.exit(1);
-        fs.appendFileSync(process.env.RESPONSES_FILE, JSON.stringify(j) + "\n");
-      } catch {
-        process.exit(1);
-      }
-    });
-  },
-  'retry-share': () => {
-    let d=""; process.stdin.on("data", c => d += c);
-    process.stdin.on("end", () => {
-      try {
-        const j = JSON.parse(d);
-        // A sealed asset can safely retry the share transition by name;
-        // never re-run create or depend on human-readable error wording.
-        // The loop remains bounded and accepts only a publish-ready share.
-        const retryable = process.env.RESUME_SHARE === "1"
-          ? typeof j.error === "string" && j.error.length > 0
-          : j.created === true && j.status === "wm-sealed"
-            && !j.error && Array.isArray(j.errors) && j.errors.length > 0
-            && j.errors.every((entry) => entry?.phase === "swm-share" && typeof entry.error === "string");
-        process.exit(retryable ? 0 : 1);
-      } catch { process.exit(1); }
-    });
-  },
-  'record-pending': () => {
-
-    let input = "";
-    process.stdin.on("data", c => input += c);
-    process.stdin.on("end", () => {
-      const asset = JSON.parse(input);
-      fs.appendFileSync(process.env.ASSETS_FILE, JSON.stringify({
-        name: asset.name,
-        root: asset.root,
-        rootEntities: asset.rootEntities || [asset.root],
-        preserveBatch: Boolean(asset.preserveBatch),
-        ...(asset.subGraphName ? { subGraphName: asset.subGraphName } : {}),
-      }) + "\n");
-    });
-  },
-  'create-response': () => {
-
-    const readJsonLines = (file) => fs.readFileSync(file, "utf8")
-      .split(/\n+/)
-      .filter(Boolean)
-      .map((line) => JSON.parse(line));
-    const [meta] = readJsonLines(process.env.PLAN_FILE);
-    const responses = readJsonLines(process.env.RESPONSES_FILE);
-    const assets = readJsonLines(process.env.ASSETS_FILE);
-    const names = assets.map((asset) => asset.name);
-    const roots = [...new Set(assets.flatMap((asset) => asset.rootEntities || [asset.root]))];
-    process.stdout.write(JSON.stringify({
-      triplesWritten: Number(meta.totalQuads),
-      shareOperationId: "knowledge-assets:" + names.join(","),
-      names,
-      rootEntities: roots,
-      responses,
-    }));
-  },
-  'persist-state': () => {
-    fs.writeFileSync(
-      argv[1],
-      JSON.stringify({
-        allResponses: JSON.parse(argv[2]),
-        rootEntities: JSON.parse(argv[3]),
-        publishNode: argv[4],
-        assetNames: JSON.parse(argv[5]),
-        pendingAssets: JSON.parse(argv[6]),
-      }),
-    );
-  },
-  'load-responses': () => {
-    const s = JSON.parse(fs.readFileSync(argv[1], 'utf8'));
-    process.stdout.write(JSON.stringify(s.allResponses || []));
-  },
-  'load-roots': () => {
-    const s = JSON.parse(fs.readFileSync(argv[1], 'utf8'));
-    process.stdout.write(JSON.stringify(s.rootEntities || []));
-  },
-  'load-node': () => {
-    const s = JSON.parse(fs.readFileSync(argv[1], 'utf8'));
-    process.stdout.write(s.publishNode || '');
-  },
-  'load-names': () => {
-    const s = JSON.parse(fs.readFileSync(argv[1], 'utf8'));
-    process.stdout.write(JSON.stringify(s.assetNames || []));
-  },
-  'load-pending': () => {
-    const s = JSON.parse(fs.readFileSync(argv[1], 'utf8'));
-    process.stdout.write(JSON.stringify(s.pendingAssets || []));
-  },
-  'publish-count': () => {
-    let d=""; process.stdin.on("data",c=>d+=c);
-    process.stdin.on("end",()=>{
-      try {
-        const arr = JSON.parse(d);
-        // Honest count — never fabricate 1. An empty batch (0 roots) and a
-        // corrupt/unparseable state file are real failures the caller must
-        // see, not silently paper over with a phantom single root (same
-        // class as the publish-status-gating fix).
-        console.log(Array.isArray(arr) ? arr.length : "PARSE_ERR");
-      } catch {
-        console.log("PARSE_ERR");
-      }
-    });
-  },
-  'publish-id-at': () => {
-    let d=''; process.stdin.on('data',c=>d+=c);
-    process.stdin.on('end',()=>console.log(JSON.parse(d)[Number(argv[1])].kaId));
-  },
-  'publish-id-for-root': () => {
-    const all = JSON.parse(process.env.ALL || "[]");
-    const roots = JSON.parse(process.env.ROOTS || "[]");
-    const root = process.env.ROOT;
-    if (roots.length === 0) {
-      console.error(
-        "no root->batch mapping recorded for " + root +
-        " (single-root publish records no subject; use devnet_publish_ka_id_at instead)",
-      );
-      process.exit(1);
-    }
-    const idx = roots.indexOf(root);
-    if (idx < 0 || !all[idx]) {
-      console.error("no published batch for root " + root);
-      process.exit(1);
-    }
-    console.log(all[idx].kaId);
-  },
-  'pending-count': () => {
-    let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>console.log(JSON.parse(d || "[]").length))
-  },
-  'pending-roots': () => {
-    let d=""; process.stdin.on("data",c=>d+=c);
-    process.stdin.on("end",()=>{
-      const assets = JSON.parse(d || "[]");
-      if (assets.some(a => a.preserveBatch)) {
-        console.log("[]");
-        return;
-      }
-      console.log(JSON.stringify(assets.map(a => a.root)));
-    });
-  },
-  'pending-names': () => {
-    let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>console.log(JSON.stringify(JSON.parse(d).map(a=>a.name))))
-  },
-  'pending-name-at': () => {
-    let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>console.log(JSON.parse(d)[Number(argv[1])].name))
-  },
-  'pending-subgraph-at': () => {
-    let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>console.log(JSON.parse(d)[Number(argv[1])].subGraphName || ''))
-  },
-  'publish-body': () => {
-    const cg = argv[1];
-    const clearAfter = argv[2] === 'true';
-    const extra = argv[3] ? JSON.parse('{' + argv[3] + '}') : {};
-    const pendingSubGraphName = argv[4] || '';
-    const { subGraphName, ...publishOptions } = extra;
-    const resolvedSubGraphName = subGraphName || pendingSubGraphName;
-    console.log(JSON.stringify({
-      contextGraphId: cg,
-      ...(resolvedSubGraphName ? { subGraphName: resolvedSubGraphName } : {}),
-      options: {
-        clearAfter,
-        ...publishOptions,
-      },
-    }));
-  },
-  'append-response': () => {
-    const arr = JSON.parse(argv[1]);
-    arr.push(JSON.parse(argv[2]));
-    console.log(JSON.stringify(arr));
-  },
+const readJsonLines = file => fs.readFileSync(file, 'utf8').split(/\n+/).filter(Boolean).map(line => JSON.parse(line));
+const readState = file => JSON.parse(fs.readFileSync(file, 'utf8'));
+const json = value => {
+  const stdout = JSON.stringify(value);
+  if (stdout === undefined) throw new TypeError('Expected a JSON-serializable command result');
+  return { stdout };
 };
+const line = value => ({ stdout: `${value}\n` });
+const status = accepted => ({ exitCode: accepted ? 0 : 1 });
+const fields = value => value ? JSON.parse(`{${value}}`) : {};
+
+function planAssets(payload, { extra, namePrefix, nonce, preserveBatch }) {
+  const quads = Array.isArray(payload.quads) ? payload.quads : [];
+  const rootOf = subject => String(subject || '').split('/.well-known/genid/')[0];
+  const slug = value => String(value || 'ka').toLowerCase().replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '').slice(0, 48) || 'ka';
+  const prefix = slug(namePrefix || 'devnet-ka');
+  const roots = [...new Set(quads.map(q => rootOf(q.subject)).filter(Boolean))];
+  const effectiveRoots = roots.length > 0 ? roots : [prefix];
+  const assetRoots = preserveBatch ? [effectiveRoots[0]] : effectiveRoots;
+  const assets = assetRoots.map((root, index) => {
+    const name = `${prefix}-${nonce}-${index + 1}-${slug(root).slice(0, 24)}`;
+    const rootQuads = roots.length > 0 && !preserveBatch ? quads.filter(q => rootOf(q.subject) === root) : quads;
+    return {
+      name, root, rootEntities: preserveBatch ? effectiveRoots : [root], preserveBatch,
+      ...(extra.subGraphName || payload.subGraphName ? { subGraphName: extra.subGraphName || payload.subGraphName } : {}),
+      body: { contextGraphId: payload.contextGraphId, name, quads: rootQuads, finalize: true, alsoShareSwm: true,
+        ...(payload.subGraphName ? { subGraphName: payload.subGraphName } : {}), ...extra },
+    };
+  });
+  return [{ contextGraphId: payload.contextGraphId, totalQuads: quads.length, count: assets.length }, ...assets];
+}
+
+function acceptsShare(response, resume) {
+  return !response.error && !(Array.isArray(response.errors) && response.errors.length > 0)
+    && response.swmShared === true && response.publishReady === true
+    && typeof response.shareOperationId === 'string' && response.shareOperationId.trim().length > 0
+    && Number.isFinite(Number(response.promotedCount)) && Number(response.promotedCount) >= (resume ? 0 : 1);
+}
+
+function retriesShare(response, resume) {
+  // Retry only the sealed share transition; never recreate an asset.
+  return resume ? typeof response.error === 'string' && response.error.length > 0
+    : response.created === true && response.status === 'wm-sealed' && !response.error
+      && Array.isArray(response.errors) && response.errors.length > 0
+      && response.errors.every(entry => entry?.phase === 'swm-share' && typeof entry.error === 'string');
+}
+
+function pendingAsset(asset) {
+  return { name: asset.name, root: asset.root, rootEntities: asset.rootEntities || [asset.root],
+    preserveBatch: Boolean(asset.preserveBatch), ...(asset.subGraphName ? { subGraphName: asset.subGraphName } : {}) };
+}
+
+function publishBody([cg, clearAfter, extraFields, pendingSubGraphName]) {
+  const { subGraphName, ...publishOptions } = fields(extraFields);
+  const resolvedSubGraphName = subGraphName || pendingSubGraphName;
+  return { contextGraphId: cg, ...(resolvedSubGraphName ? { subGraphName: resolvedSubGraphName } : {}),
+    options: { clearAfter: clearAfter === 'true', ...publishOptions } };
+}
+
+// Small command adapters own file I/O and stdout shape. Domain helpers above
+// neither read process globals nor terminate the process.
+const commands = {
+  'append-pending': { run: (_, { env }) => {
+    const state = fs.existsSync(env.STATE_FILE) ? readState(env.STATE_FILE) : {};
+    const pendingAssets = (state.pendingAssets || []).concat(readJsonLines(env.ASSETS_FILE));
+    fs.writeFileSync(env.STATE_FILE, JSON.stringify({ ...state, allResponses: state.allResponses || [],
+      rootEntities: state.rootEntities || [], publishNode: state.publishNode || '',
+      assetNames: pendingAssets.map(asset => asset.name), pendingAssets }));
+  } },
+  'plan-create': { input: true, run: (payload, { env }) => {
+    const plan = planAssets(payload, { extra: fields(env.EXTRA_FIELDS), namePrefix: env.NAME_PREFIX,
+      nonce: env.NONCE, preserveBatch: env.DEVNET_PUBLISH_PRESERVE_BATCH === '1' });
+    fs.writeFileSync(env.PLAN_FILE, plan.map(row => JSON.stringify(row) + '\n').join(''));
+  } },
+  'plan-count': { input: true, run: plan => line(plan.count) },
+  'asset-body': { input: true, run: asset => json(asset.body) },
+  'share-path': { input: true, run: asset => ({ stdout: `/api/knowledge-assets/${encodeURIComponent(asset.name)}/swm/share` }) },
+  'share-body': { input: true, run: body => json({ contextGraphId: body.contextGraphId,
+    ...(body.subGraphName ? { subGraphName: body.subGraphName } : {}),
+    ...(typeof body.awaitCuratorAck === 'boolean' ? { awaitCuratorAck: body.awaitCuratorAck } : {}) }) },
+  'accept-share': { input: true, onError: () => status(false), run: (response, { env }) => {
+    if (!acceptsShare(response, env.RESUME_SHARE === '1')) return status(false);
+    fs.appendFileSync(env.RESPONSES_FILE, JSON.stringify(response) + '\n');
+  } },
+  'retry-share': { input: true, onError: () => status(false), run: (response, { env }) => status(retriesShare(response, env.RESUME_SHARE === '1')) },
+  'record-pending': { input: true, run: (asset, { env }) => {
+    fs.appendFileSync(env.ASSETS_FILE, JSON.stringify(pendingAsset(asset)) + '\n');
+  } },
+  'create-response': { run: (_, { env }) => {
+    const [meta] = readJsonLines(env.PLAN_FILE);
+    const responses = readJsonLines(env.RESPONSES_FILE);
+    const assets = readJsonLines(env.ASSETS_FILE);
+    const names = assets.map(asset => asset.name);
+    return json({ triplesWritten: Number(meta.totalQuads), shareOperationId: 'knowledge-assets:' + names.join(','),
+      names, rootEntities: [...new Set(assets.flatMap(asset => asset.rootEntities || [asset.root]))], responses });
+  } },
+  'persist-state': { run: (_, { args }) => {
+    fs.writeFileSync(args[0], JSON.stringify({ allResponses: JSON.parse(args[1]), rootEntities: JSON.parse(args[2]),
+      publishNode: args[3], assetNames: JSON.parse(args[4]), pendingAssets: JSON.parse(args[5]) }));
+  } },
+  'load-responses': { run: (_, { args }) => json(readState(args[0]).allResponses || []) },
+  'load-roots': { run: (_, { args }) => json(readState(args[0]).rootEntities || []) },
+  'load-node': { run: (_, { args }) => ({ stdout: readState(args[0]).publishNode || '' }) },
+  'load-names': { run: (_, { args }) => json(readState(args[0]).assetNames || []) },
+  'load-pending': { run: (_, { args }) => json(readState(args[0]).pendingAssets || []) },
+  // Malformed state is an explicit sentinel, never a fabricated single root.
+  'publish-count': { input: true, onError: () => line('PARSE_ERR'), run: arr => line(Array.isArray(arr) ? arr.length : 'PARSE_ERR') },
+  'publish-id-at': { input: true, run: (arr, { args }) => line(arr[Number(args[0])].kaId) },
+  'publish-id-for-root': { run: (_, { env }) => {
+    const all = JSON.parse(env.ALL || '[]');
+    const roots = JSON.parse(env.ROOTS || '[]');
+    if (roots.length === 0) return { exitCode: 1, stderr: `no root->batch mapping recorded for ${env.ROOT} (single-root publish records no subject; use devnet_publish_ka_id_at instead)\n` };
+    const index = roots.indexOf(env.ROOT);
+    if (index < 0 || !all[index]) return { exitCode: 1, stderr: `no published batch for root ${env.ROOT}\n` };
+    return line(all[index].kaId);
+  } },
+  'pending-count': { input: true, empty: '[]', run: assets => line(assets.length) },
+  'pending-roots': { input: true, empty: '[]', run: assets => line(JSON.stringify(assets.some(a => a.preserveBatch) ? [] : assets.map(a => a.root))) },
+  'pending-names': { input: true, run: assets => line(JSON.stringify(assets.map(a => a.name))) },
+  'pending-name-at': { input: true, run: (assets, { args }) => line(assets[Number(args[0])].name) },
+  'pending-subgraph-at': { input: true, run: (assets, { args }) => line(assets[Number(args[0])].subGraphName || '') },
+  'publish-body': { run: (_, { args }) => line(JSON.stringify(publishBody(args))) },
+  'append-response': { run: (_, { args }) => {
+    const responses = JSON.parse(args[0]);
+    responses.push(JSON.parse(args[1]));
+    return line(JSON.stringify(responses));
+  } },
+};
+
+async function readInput(empty) {
+  let input = '';
+  process.stdin.setEncoding('utf8');
+  for await (const chunk of process.stdin) input += chunk;
+  return JSON.parse(input || empty);
+}
+
+const command = process.argv[2];
 if (!Object.hasOwn(commands, command)) throw new Error(`Unknown devnet publish command: ${command}`);
-commands[command]();
+const adapter = commands[command];
+let result;
+try {
+  const input = adapter.input ? await readInput(adapter.empty) : undefined;
+  result = await adapter.run(input, { args: process.argv.slice(3), env: process.env });
+} catch (error) {
+  if (!adapter.onError) throw error;
+  result = adapter.onError(error);
+}
+if (result?.stdout !== undefined) process.stdout.write(result.stdout);
+if (result?.stderr !== undefined) process.stderr.write(result.stderr);
+process.exitCode = result?.exitCode ?? 0;
