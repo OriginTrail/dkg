@@ -125,6 +125,33 @@ describe('a prices file', () => {
   });
 });
 
+describe('seller activity replay', () => {
+  it('keeps legacy receipts without a buyer and ignores malformed buyer metadata', async () => {
+    const seller = await started();
+    const subscription = await fund();
+    const refused = await serveOne(seller, subscription);
+    const landed = await serveOne(seller, subscription, 1n);
+    const { epoch } = await chain.getEpochTimes();
+    await seller.ledger.recordRefused(refused, 'BadSignature');
+    await seller.ledger.recordLanded(null, null, [landed], { [landed]: '200' });
+    const entries = (await readFile(journalFile(), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+    for (const entry of entries) {
+      if (entry.requestDigest === refused) delete entry.buyer;
+      if (entry.requestDigest === landed) entry.buyer = { untrusted: 'ignored' };
+    }
+    await writeFile(journalFile(), entries.map(entry => JSON.stringify(entry)).join('\n')+'\n');
+
+    const ledger = new SellerLedger(dir);
+    await ledger.load();
+    expect(ledger.activity(epoch).calls).toMatchObject([
+      { callId: landed, buyer: null, state: 'landed', tx: null, counted: '200' },
+      { callId: refused, buyer: null, state: 'refused', fault: 'BadSignature', tx: null, counted: null },
+    ]);
+    await ledger.prune(epoch + 1);
+    expect(ledger.activity(epoch)).toEqual({ epoch, pruned: true, calls: [] });
+  });
+});
+
 describe("the ledger's journal", () => {
   it('that it may not read stays where it is and fails the load, so selling stays off until it reads', async () => {
     const seller = await started();

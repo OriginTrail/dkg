@@ -551,12 +551,12 @@ export class Seller {
       const unitCap = minBig(request.maxUnits, request.maxValueWei / request.pricePerUnit);
       if (definition) {
         if (unitCap < 1n) return refusal('UnitsTooFew');
-        const at = { requestDigest, signature: call.signature, budgetIndex, epoch: times.epoch, from, startedAt, inTime };
+        const at = { requestDigest, signature: call.signature, budgetIndex, buyer: subscription.buyer, epoch: times.epoch, from, startedAt, inTime };
         return this.calls.serve(callService!, definition, request, inputs!, at, this.domain!);
       }
       const room = unitCap - inputUnitsBound(call.body as InferenceBody);
       if (room <= 0n) return refusal('UnitsTooFew');
-      return this.run(model!, request, call as { signature: string; body: InferenceBody }, { requestDigest, budgetIndex, epoch: times.epoch, unitCap, room, from });
+      return this.run(model!, request, call as { signature: string; body: InferenceBody }, { requestDigest, budgetIndex, buyer: subscription.buyer, epoch: times.epoch, unitCap, room, from });
     });
   }
 
@@ -568,7 +568,7 @@ export class Seller {
     service: SellerService,
     request: ServiceRequest,
     call: { signature: string; body: InferenceBody },
-    at: { requestDigest: string; budgetIndex: number; epoch: number; unitCap: bigint; room: bigint; from: string },
+    at: { requestDigest: string; budgetIndex: number; buyer: string; epoch: number; unitCap: bigint; room: bigint; from: string },
   ): Promise<ServeResponse> {
     const { requestDigest, unitCap } = at;
     let completion;
@@ -606,6 +606,7 @@ export class Seller {
       const served: ServedCall & { result: ServeResult } = {
         requestDigest,
         subscriptionId: request.subscriptionId,
+        buyer: at.buyer,
         budgetIndex: at.budgetIndex,
         epoch: at.epoch,
         request: requestToWire(request),
@@ -748,7 +749,6 @@ export class Seller {
     return refused;
   }
 
-  /** The service's backend: one per service, made with the seller. */
   private backendFor(service: SellerService): ServiceBackend {
     return this.backends.get(service.serviceId.toLowerCase())!;
   }

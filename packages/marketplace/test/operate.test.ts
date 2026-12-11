@@ -173,6 +173,24 @@ describe('Operate', () => {
       refused: 0, waiting: false,
     });
     expect(await landNowView(seller)).toEqual({ batches: [], stopped: 'nothing-ready' });
+    const { epoch } = await chain.getEpochTimes();
+    const activity = seller.ledger.activity(epoch);
+    expect(activity).toMatchObject({ epoch, pruned: false, calls: Array.from({ length: 2 }, () => ({
+      buyer: BUYER, subscriptionId, budgetIndex: 0, serviceId: A,
+      units: 20, value: '200', state: 'landed',
+      counted: '200', tx: landed.batches[0]!.tx,
+    })) });
+    // The same answer is reconstructed from the journal, without exposing the signed call.
+    expect((await started()).ledger.activity(epoch)).toEqual(activity);
+    for (const row of activity.calls) {
+      expect(Object.keys(row).sort()).toEqual([
+        'at', 'budgetIndex', 'buyer', 'callId', 'counted', 'countedTrac', 'serviceId',
+        'state', 'subscriptionId', 'tx', 'units', 'value', 'valueTrac',
+      ]);
+    }
+    expect(JSON.stringify(activity)).not.toContain('synthetic answer');
+    expect(JSON.stringify(activity)).not.toContain(JSON.stringify(BODY));
+
 
     next = new UpstreamError('the backend answered 500');
     expect(await serve(seller, 1, 2)).toEqual(['UpstreamError']);
