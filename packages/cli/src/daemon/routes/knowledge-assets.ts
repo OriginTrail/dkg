@@ -1,3 +1,4 @@
+import { renderAssertionFailure } from './assertion-failure-response.js';
 import { admitShareWhileConnected } from '../share-admission-lifetime.js';
 import { handleKnowledgeAssetPullFrom } from './knowledge-asset-pull-from.js';
 import { handleShareJobCollection } from './share-job-collection.js';
@@ -927,7 +928,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
           const decision = synchronousShareFailureDecision(e, { contextGraphId: resolvedContextGraphId, name, subGraphName, phase: 'swm-share' });
           if (decision.partialDisposition === 'respond') {
             const failure = decision.response;
-            return jsonResponse(res, failure.status, partialDurableShareFailure(result, failure.body, name), undefined, failure.headers);
+            return renderAssertionFailure(res, failure, partialDurableShareFailure(result, failure.body, name));
           }
           Object.assign(result, decision.recovery);
           errors.push({ phase: "swm-share", error: decision.message });
@@ -1274,7 +1275,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         return jsonResponse(res, 200, synchronousShareSuccessBody(share));
       } catch (e: any) {
         const failure = classifySynchronousShareFailure(e, { contextGraphId, name, subGraphName, phase: 'swm-share' });
-        return jsonResponse(res, failure.status, failure.body, undefined, failure.headers);
+        return renderAssertionFailure(res, failure);
       }
     }
 
