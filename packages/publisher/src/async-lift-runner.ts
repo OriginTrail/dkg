@@ -135,6 +135,8 @@ export class AsyncLiftRunner {
       throw error;
     }
 
+    // Startup recovery can outlive a synchronous shutdown fence.
+    if (this.stopped) return;
     this.started = true;
     this.pollEpochMs = Date.now();
     // The usage line's worker-free pick-up needs the wallets that run workers.
@@ -162,7 +164,8 @@ export class AsyncLiftRunner {
     ).then(() => undefined);
   }
 
-  async stop(): Promise<void> {
+  /** Fence new work synchronously; the startup owner drains recovery before final stop. */
+  beginShutdown(): void {
     this.stopped = true;
     asyncAdmissionUsage.setLiftWallets([]);
     if (this.recoveryTimer) {
@@ -179,6 +182,10 @@ export class AsyncLiftRunner {
     for (const wake of this.walletSleepers.values()) wake();
     this.walletSleepers.clear();
     this.walletWakePending.clear();
+  }
+
+  async stop(): Promise<void> {
+    this.beginShutdown();
     await this.running;
     await this.recoveryInFlight;
     await this.config.publisher.drainDetachedExecutions?.();

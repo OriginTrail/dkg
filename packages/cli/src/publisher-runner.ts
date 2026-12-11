@@ -5,14 +5,10 @@ import { join } from 'node:path';
 import { ethers } from 'ethers';
 import { DKGAgentWallet } from '@origintrail-official/dkg-agent';
 import {
-  EVMChainAdapter,
-  NoChainAdapter,
   RpcRequestGovernor,
   buildKnowledgeAssetUal,
   mergeRpcUsageWindows,
-  withRpcUsageAdapterRole,
   type CanonicalFinalizationReceipt,
-  type ChainAdapter,
   type ChainEventLogBindingSource,
   type OnChainPublishResult,
 } from '@origintrail-official/dkg-chain';
@@ -87,21 +83,8 @@ import { createPublisherWalletBalanceReader } from './publisher-wallet-balances.
 
 export type { ACKTransportFactory } from '@origintrail-official/dkg-publisher';
 
-/** Single construction boundary for every async-publisher wallet adapter. */
-export function createPublisherWalletChain(
-  chainBase: RuntimeEvmChainConfig | undefined,
-  privateKey: string,
-  chainEventLogBindingSource?: ChainEventLogBindingSource,
-): ChainAdapter {
-  return chainBase
-    ? withRpcUsageAdapterRole('publisher_wallet', () => new EVMChainAdapter({
-      ...chainBase,
-      privateKey,
-      allowNoAdminSigner: true,
-      chainEventLogBindingSource,
-    }))
-    : new NoChainAdapter();
-}
+import { acquirePublisherWalletResources, type PublisherWalletResources } from './publisher-wallet-resources.js';
+export { createPublisherWalletChain } from './publisher-wallet-resources.js';
 
 export type AsyncPublisherUnavailableReason =
   | 'publisher_disabled'
@@ -202,12 +185,6 @@ type PublishEncryptionFactory = (publishOptions: PublishOptions) =>
   | Pick<PublishOptions, 'encryptInlinePayload' | 'encryptInlineChunked'>
   | undefined;
 
-interface ConfiguredPublisherWallet extends PublisherRuntimeWallet {
-  readonly publisher: DKGPublisher;
-  /** The wallet's own chain adapter — also the wallet's RpcUsageDrainable source. */
-  readonly chain: ChainAdapter;
-}
-
 /** Resolve the operator maintenance switch once at a CLI/daemon boundary. */
 export function resolvePublisherStartPaused(value: string | undefined): boolean {
   return value === '1';
@@ -247,9 +224,9 @@ export async function startPublisherRuntimeIfEnabled(args: {
 
   let runtime: PublisherRuntime | undefined;
   const stopStartingRunner = () => {
-    // stop() latches stopping synchronously, including during start's recovery
-    // await. Final stop/adapter cleanup follows once start has settled.
-    void runtime?.runner.stop().catch(() => {});
+    // Cancellation only fences claims here. The startup owner awaits recovery
+    // before the runtime's one memoized stop drains and releases resources.
+    runtime?.runner.beginShutdown();
   };
   try {
     args.startupSignal?.throwIfAborted();
@@ -629,7 +606,7 @@ export function scopeKnowledgeAssetVmPublishHandler(
 
 async function createPublisherRuntimeFromBase(args: PublisherRuntimeBaseArgs): Promise<PublisherRuntime> {
   const startup = new PublisherStartupAdmission(args.startupSignal);
-  const ownedChains: ChainAdapter[] = [];
+  let resources: PublisherWalletResources<DKGPublisher> | undefined;
   try {
     startup.assertActive();
     const publisherWallets = await loadPublisherWallets(args.dataDir);
@@ -638,33 +615,23 @@ async function createPublisherRuntimeFromBase(args: PublisherRuntimeBaseArgs): P
     }
 
     const eventBus = new TypedEventBus();
-    const wallets: ConfiguredPublisherWallet[] = [];
-
-    for (const wallet of publisherWallets.wallets) {
-      startup.assertActive();
-      const chain = createPublisherWalletChain(
-        args.chainBase,
-        wallet.privateKey,
-        args.chainEventLogBindingSource,
-      );
-      ownedChains.push(chain);
-      const identityId = await startup.readIdentity(() => chain.getIdentityId());
-      wallets.push({
-        address: wallet.address,
-        identityId,
+    resources = await acquirePublisherWalletResources({
+      wallets: publisherWallets.wallets,
+      startup,
+      chainBase: args.chainBase,
+      chainEventLogBindingSource: args.chainEventLogBindingSource,
+      createPublisher: (wallet, chain, identityId) => new DKGPublisher({
+        store: args.store,
         chain,
-        publisher: new DKGPublisher({
-          store: args.store,
-          chain,
-          eventBus,
-          keypair: args.keypair,
-          publisherNodeIdentityId: identityId,
-          publisherPrivateKey: wallet.privateKey,
-          publicSnapshotStore: args.publicSnapshotStore,
-          storageAckCopyCleanupWriter: args.storageAckCopyCleanup,
-        }),
-      });
-    }
+        eventBus,
+        keypair: args.keypair,
+        publisherNodeIdentityId: identityId,
+        publisherPrivateKey: wallet.privateKey,
+        publicSnapshotStore: args.publicSnapshotStore,
+        storageAckCopyCleanupWriter: args.storageAckCopyCleanup,
+      }),
+    });
+    const { wallets, dispose } = resources;
 
     const publishers = new Map<string, DKGPublisher>(wallets.map((wallet) => [wallet.address, wallet.publisher]));
     // Recovery factories use the adapters owned by these wallet runtimes.
@@ -750,6 +717,7 @@ async function createPublisherRuntimeFromBase(args: PublisherRuntimeBaseArgs): P
 
     const control = await createPublisherLiveControl(runner.claimControl, validWalletIds, args.dataDir, args.startPaused);
     startup.assertActive();
+    let stopping: Promise<void> | undefined;
     return {
       runner,
       control,
@@ -762,39 +730,27 @@ async function createPublisherRuntimeFromBase(args: PublisherRuntimeBaseArgs): P
       // The SAME question the runtime's own publisher answers, from the same adapter map, so the
       // daemon's admission instance and the lane that would do the work cannot disagree.
       canSettleHeldJob,
-      stop: async () => {
-        try {
-          await control.close();
-          await runner.stop();
-        } finally {
-          // Wallet adapters borrow the agent's binding but own their own Hub
-          // pollers and providers. Stopping one releases only those local
-          // resources; it cannot stop the borrowed runtime or close its store.
-          destroyPublisherChains(ownedChains);
-          if (args.closeStoreOnStop) {
-            await args.store.close();
-          }
+      stop: () => stopping ??= (async () => {
+        // Stop every owner even if an earlier cleanup fails. Normal shutdown
+        // reports failures; startup rollback below preserves its original error.
+        const errors: unknown[] = [];
+        for (const release of [
+          () => control.close(),
+          () => runner.stop(),
+          dispose,
+          ...args.closeStoreOnStop ? [() => args.store.close()] : [],
+        ]) {
+          try { await release(); } catch (error) { errors.push(error); }
         }
-      },
+        if (errors.length > 0) throw new AggregateError(errors, 'Publisher runtime cleanup failed');
+      })(),
     };
   } catch (error) {
-    destroyPublisherChains(ownedChains);
+    try { resources?.dispose(); } catch { /* Preserve the startup failure. */ }
     if (args.closeStoreOnStop) await args.store.close().catch(() => {});
     throw error;
   } finally {
     startup.dispose();
-  }
-}
-
-function destroyPublisherChains(chains: readonly ChainAdapter[]): void {
-  for (const chain of chains) {
-    try {
-      const destroy = (chain as { destroy?: () => void }).destroy;
-      if (typeof destroy === 'function') destroy.call(chain);
-    } catch {
-      // Retire every owned adapter even if one cleanup fails. In particular,
-      // preserve the original bootstrap error and the daemon's borrowed store.
-    }
   }
 }
 
