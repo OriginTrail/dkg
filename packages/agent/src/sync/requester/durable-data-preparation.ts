@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { createDurableGraphOrderObserver } from '../durable-prefix.js';
 import type { DurableResumeRejection } from '../durable-recovery-round.js';
 import type { DurableSyncContext, DurableSyncPhaseRequest } from './durable-sync.js';
 import type { PreparedDurableMeta } from './durable-meta-phase.js';
@@ -50,6 +51,7 @@ export async function prepareDurableDataInput(context: PreparationContext, input
             `Durable data round for "${pid}" reached its hard limit at ${acceptedQuads} rows `
               + `(offset ${resumedFromOffset}->${nextOffset}) without a complete graph to checkpoint`) })
       : undefined;
+    const graphOrder = graphScopedManifest ? createDurableGraphOrderObserver() : undefined;
     const rawDataResult = await fetchPhase({
       phase: 'data',
       graphUri: dataGraph,
@@ -62,11 +64,12 @@ export async function prepareDurableDataInput(context: PreparationContext, input
         )?.prefixDigest
         : undefined,
       forceFreshSession: preparedMeta.forceFreshUnboundDataSession || (graphScopedManifest !== null && !context.contentProofs),
-      shouldStopAfterPage: roundBoundary?.afterPage,
+      shouldStopAfterPage: graphOrder ? (progress) =>
+        !graphOrder.observe(progress.pageQuads) || (roundBoundary?.afterPage(progress) ?? false) : undefined,
     });
     settlement.assertCurrent();
     events.peerResponded();
-    if (roundBoundary?.invalidGraphOrder) {
+    if (graphOrder && !graphOrder.valid) {
       // Finish transport before invalidating both its saved checkpoint and responder token.
       deleteCheckpoint(rawDataResult.checkpointKey);
       if (rawDataResult.resumedFromOffset > 0) events.rejectResume({

@@ -262,23 +262,9 @@ describe('full-graph durable data round boundary', () => {
       .toMatchObject({ safeNextOffset: 4, safeRawNextOffset: 4, completedGraphCount: 1 });
   });
 
-  it('refuses complete B,A,C partitions within the budget before committing a misleading raw cursor', () => {
-    const manifest = manifestOfSizes([100, 50, 50]);
-    // Repeating the same response cannot turn its unsafe ordering into a checkpoint.
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      const onHardLimit = vi.fn();
-      const boundary = createDurableDataRoundBoundary({
-        manifest, budget: { ...ROW_BUDGET, maxRows: 60 }, onHardLimit,
-      });
-      const page = roundOf(boundary);
-      expect(page(rowsOf(1, 50))).toBe(false);
-      expect(page(rowsOf(0, 25))).toBe(true);
-      expect(boundary.invalidGraphOrder).toBe(true);
-      expect(onHardLimit).not.toHaveBeenCalled();
-    }
-    // With a tighter allowance the hard bound refuses the leading B even sooner.
+  it('bounds a non-leading graph without borrowing the first graph allowance', () => {
     const hard = vi.fn();
-    const page = roundOf(createDurableDataRoundBoundary({ manifest, budget: ROW_BUDGET, onHardLimit: hard }));
+    const page = roundOf(createDurableDataRoundBoundary({ manifest: manifestOfSizes([100, 50, 50]), budget: ROW_BUDGET, onHardLimit: hard }));
     expect(page(rowsOf(1, 30))).toBe(true);
     expect(hard).toHaveBeenCalledOnce();
   });

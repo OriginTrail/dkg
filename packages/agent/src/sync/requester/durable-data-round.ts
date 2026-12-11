@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { isGraphScopedDurableManifestBoundary, type GraphScopedDurableManifestPlan } from '../durable-integrity.js';
 import { manifestGraphsAfter } from '../durable-prefix.js';
-import { compareCodePoint } from '../code-point-order.js';
 export { manifestGraphsAfter } from '../durable-prefix.js';
 import { estimateQuadHeapBytes } from '../memory-telemetry.js';
 import type { SyncPageProgress } from './page-fetch.js';
@@ -38,11 +37,10 @@ export const DEFAULT_DURABLE_DATA_ROUND_BUDGET: DurableDataRoundBudget = Object.
 /**
  * Track only the first remaining graph's allowance. The final planner owns the
  * complete prefix and authentication. Once all remaining rows could be present,
- * read to EOF instead of checkpointing the manifest end. Out-of-order partitions
- * are refused: a raw cursor after A cannot skip an earlier B that must be replayed.
+ * read to EOF instead of checkpointing the manifest end. The prefix layer owns
+ * partition validity; this callback only selects a resource boundary.
  */
 export interface DurableDataRoundBoundary {
-  readonly invalidGraphOrder: boolean;
   afterPage(progress: SyncPageProgress): boolean;
 }
 
@@ -61,13 +59,10 @@ export function createDurableDataRoundBoundary(input: {
   let first: { graph: string; rows: number; end: number } | undefined;
   let remainingRows = 0;
   let retainedRows = 0;
-  let lastGraph: string | undefined;
   let validBoundary = false;
   let firstGraphRows = 0;
   let firstGraphHeapBytes = 0;
-  let invalidGraphOrder = false;
-  return { get invalidGraphOrder() { return invalidGraphOrder; }, afterPage: (progress) => {
-    if (invalidGraphOrder) return true;
+  return { afterPage: (progress) => {
     if (!initialized) {
       initialized = true;
       const offset = progress.resumedFromOffset;
@@ -78,11 +73,6 @@ export function createDurableDataRoundBoundary(input: {
     }
     retainedRows += progress.pageQuads.length;
     for (const quad of progress.pageQuads) {
-      if (lastGraph !== undefined && compareCodePoint(quad.graph, lastGraph) < 0) {
-        invalidGraphOrder = true;
-        return true;
-      }
-      lastGraph = quad.graph;
       if (quad.graph === first?.graph) { firstGraphRows += 1; firstGraphHeapBytes += estimateQuadHeapBytes(quad); }
     }
     const checkpointable = validBoundary && first !== undefined && firstGraphRows === first.rows

@@ -115,6 +115,7 @@ function processBatch(
 }
 
 interface Round {
+  readonly requireCompleteSnapshot?: boolean;
   readonly meta: Quad[];
   readonly dataPage: (offset: number) => Quad[] | Error;
 }
@@ -142,6 +143,7 @@ function createTwoRoundHarness(
   const parsedResponses = new Map<string, Quad[]>();
   const dataRequests: DataRequestEvidence[] = [];
   const storedAssetUals: string[] = [];
+  const warnings: string[] = [];
   const heldAssetUals = new Set<string>();
 
   const fetch = async (request: DurableSyncFetchRequest): Promise<SyncPageResult> => fetchSyncPages({
@@ -161,6 +163,7 @@ function createTwoRoundHarness(
     protocolSync: '/test/durable-manifest-continuation',
     checkpointStore,
     forceFreshSession: request.forceFreshSession,
+    shouldStopAfterPage: request.shouldStopAfterPage,
     manifestDigest: request.manifestDigest,
     manifestPrefixDigestAtOffset: request.manifestPrefixDigestAtOffset,
     durableResumeBoundary: request.durableResumeBoundary,
@@ -212,6 +215,7 @@ function createTwoRoundHarness(
     currentRound = round;
     const context = {
       ctx,
+      onVerifiedFullSnapshot: round.requireCompleteSnapshot ? async () => {} : undefined,
       remotePeerId,
       contextGraphIds: [contextGraphId],
       durableSyncBudget: uniformDurableSyncBudget(() => Date.now() + 60_000),
@@ -247,7 +251,7 @@ function createTwoRoundHarness(
         );
       },
       logInfo: () => {},
-      logWarn: () => {},
+      logWarn: (_ctx, message) => { warnings.push(message); },
       logDebug: () => {},
     } satisfies DurableSyncContext;
     if (durableMetaContinuation || durableResumeBoundary) {
@@ -259,7 +263,7 @@ function createTwoRoundHarness(
   };
 
   const run = async (...args: Parameters<typeof runDetailed>) => (await runDetailed(...args)).result;
-  return { checkpointStore, dataRequests, storedAssetUals, heldAssetUals, run, runDetailed };
+  return { checkpointStore, dataRequests, storedAssetUals, heldAssetUals, warnings, run, runDetailed };
 }
 
 function makeScenario(
@@ -555,7 +559,7 @@ describe('manifest-bound durable DATA continuation', () => {
   });
 
   it.each([
-    [false, false], [true, false], [false, true], [true, true],
+    [false, false], [true, false],
   ])('reports the refused current generation after a primed jump (rebound: %s, out of order: %s)', async (rebound, outOfOrder) => {
     const { contextGraphId, remotePeerId, x, y } = makeScenario('responder-misaligned', (cg) => ({
       x: ordered([asset(cg, 1), asset(cg, 3)]),
@@ -601,6 +605,62 @@ describe('manifest-bound durable DATA continuation', () => {
       dataPage: (offset) => offset === 0 ? [...prefix, ...current.slice(1).flatMap(entry => entry.payload)] : [],
     });
     expect(harness.dataRequests.map(({ offset }) => offset)).toEqual([0]);
+    expect(harness.dataRequests[0]?.syncSessionId).not.toBe(rejectedSession);
+    expect(restarted.complete).toBe(true);
+  });
+
+  it.each([false, true].flatMap(rebound => [false, true].flatMap(acrossPages => [false, true].map(fullSnapshot =>
+    ({ rebound, acrossPages, fullSnapshot })))))('rejects eligible descending partitions after a primed jump: $rebound/$acrossPages/$fullSnapshot', async ({ rebound, acrossPages, fullSnapshot }) => {
+    const { contextGraphId, remotePeerId, x, y } = makeScenario('responder-misaligned', (cg) => ({
+      x: ordered([asset(cg, 1), asset(cg, 3), asset(cg, 5, { tripleCount: acrossPages ? SYNC_PAGE_SIZE : 4 }), asset(cg, 7)]),
+      y: ordered([asset(cg, 1), asset(cg, 3), asset(cg, 5, { tripleCount: acrossPages ? SYNC_PAGE_SIZE : 4 }), asset(cg, 7), asset(cg, 9)]),
+    }));
+    const harness = createTwoRoundHarness(contextGraphId, remotePeerId);
+    const meta = x.flatMap((entry) => entry.meta);
+    const prefix = x[0]!.payload;
+
+    await harness.run({ meta, dataPage: () => prefix });
+    const key = getSyncCheckpointKey(remotePeerId, contextGraphId, false, 'data');
+    const established = harness.checkpointStore.get(key)!;
+    deleteSyncPageCheckpoint(harness.checkpointStore, key);
+    harness.checkpointStore.setManifestBoundOffset(
+      key,
+      established.offset,
+      established.manifestDigest!,
+      Date.now(),
+      established.manifestPrefixDigest,
+    );
+
+    const current = rebound ? y : x;
+    const currentMeta = current.flatMap(entry => entry.meta);
+    const currentDigest = createGraphScopedDurableManifestPlan(currentMeta, contextGraphId)!.manifestDigest;
+    expect(currentDigest === established.manifestDigest).toBe(!rebound);
+
+    // C then B are both after the resumed A boundary: only the ordering guard refuses them.
+    harness.storedAssetUals.length = 0;
+    const continuation: DurableMetaContinuation = { requesterScope: 'durable-recovery-meta:misaligned' };
+    const misaligned = await harness.runDetailed({
+      meta: currentMeta, requireCompleteSnapshot: fullSnapshot,
+      dataPage: (offset) => offset === 0 ? [...prefix, ...current.slice(1).flatMap(entry => entry.payload)]
+        : offset === prefix.length ? (acrossPages ? current[2]!.payload : [...current[2]!.payload, ...current[1]!.payload])
+        : acrossPages && offset === prefix.length + current[2]!.payload.length ? current[1]!.payload : [],
+    }, continuation);
+    expect(misaligned.result.complete).toBe(false);
+    expect(harness.warnings).toContainEqual(expect.stringContaining('Durable DATA partitions are not in manifest order'));
+    expect(harness.storedAssetUals).toEqual([]);
+    expect(harness.checkpointStore.get(key)).toBeUndefined();
+    // The round tells the recovery owner which boundary the peer's rows refused.
+    expect('decision' in misaligned ? misaligned.decision.resumeRejection : undefined)
+      .toEqual({ manifestDigest: currentDigest, offset: prefix.length });
+
+    const rejectedSession = harness.dataRequests.at(-1)?.syncSessionId;
+    harness.dataRequests.length = 0;
+    const restarted = await harness.run({
+      meta: currentMeta,
+      dataPage: (offset) => offset === 0 ? [...prefix, ...current.slice(1).flatMap(entry => entry.payload)] : [],
+    });
+    expect(harness.dataRequests.map(({ offset }) => offset)).toEqual(acrossPages
+      ? [0, current.reduce((rows, entry) => rows + entry.payload.length, 0)] : [0]);
     expect(harness.dataRequests[0]?.syncSessionId).not.toBe(rejectedSession);
     expect(restarted.complete).toBe(true);
   });
