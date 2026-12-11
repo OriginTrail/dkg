@@ -19,6 +19,8 @@ function planWithUnlisted(): { writes: Array<{ method: string; url: string; body
     (body.services as Json[]).push({
       serviceId: UNLISTED, serviceClass: 'query', value: '400000000000000000', valueTrac: '0.4', maxPricePerUnit: '2000000000000', maxPricePerUnitTrac: '0.000002', pinnedSeller: FIXTURE_IDS.sellerB,
     });
+    // A limit on automatic top-ups other than the default, which a save keeps as read.
+    body.topUpLimit = 2.5;
     reads.push(JSON.parse(JSON.stringify(body)) as Json);
   });
   return { writes, reads };
@@ -94,7 +96,7 @@ describe('marketplace plan composition and funding', () => {
     await flush(50);
     const saved = savedPlans(writes);
     expect(saved).toHaveLength(1);
-    const read = reads[0] as unknown as { services: Json[]; source: Json; renew: boolean; renewUntilEpoch?: number };
+    const read = reads[0] as unknown as { services: Json[]; source: Json; renew: boolean; renewUntilEpoch?: number; topUpLimit: number };
     expect(read.services.map((s) => s.serviceId)).toContain(UNLISTED);
     expect(saved[0].body).toMatchObject({ fromEpoch: 665 });
     expect(planOf(saved[0])).toEqual({
@@ -104,7 +106,9 @@ describe('marketplace plan composition and funding', () => {
       source: read.source.kind === 'account' ? { kind: 'account', accountId: read.source.accountId } : { kind: 'wallet' },
       renew: read.renew,
       ...(read.renewUntilEpoch !== undefined ? { renewUntilEpoch: read.renewUntilEpoch } : {}),
+      topUpLimit: 2.5,
     });
+    expect(read.topUpLimit).toBe(2.5);
     expect(c.textContent).not.toContain(MISSING_COPY);
   });
 

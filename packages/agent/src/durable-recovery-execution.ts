@@ -7,7 +7,10 @@ import { type ChallengePinnedGraphScopedAsset } from './sync/requester/graph-sco
 import { type PhaseCallback } from '@origintrail-official/dkg-publisher';
 import { exactAssetUalsForSelection } from './sync/exact-assets.js';
 import { type ExactAssetResponderCapability } from './sync/requester/durable-sync.js';
-import { mergeExactAssetResponderCapability, mergeExactDurableFetchDisposition, type ExactDurableFetchDisposition } from './sync/requester/exact-durable-fetch.js';
+import {
+  mergeExactAssetResponderCapability, mergeExactDurableFetchDisposition, mergeExactExchangeInterruption,
+  type ExactDurableFetchDisposition, type ExactExchangeInterruption,
+} from './sync/requester/exact-durable-fetch.js';
 import { resolveSyncAgentsMeta } from './sync/agents-meta-policy.js';
 import { runOrderedContextGraphSyncs } from './sync/requester/ordered-sync.js';
 
@@ -60,6 +63,7 @@ export async function runDurableRecovery(request: DurableRecoveryRequest): Promi
   // What the stream established about this peer for one graph. A run over
   // several graphs has no single answer, so it reports none.
   let exactStreamOutcome: ExactBatchStreamOutcome | undefined;
+  let exactExchangeInterruption: ExactExchangeInterruption | undefined;
   const markExactFetchIncomplete = () => {
     if (exactAssetUals === undefined) return;
     exactFetchDisposition = mergeExactDurableFetchDisposition(
@@ -89,6 +93,10 @@ export async function runDurableRecovery(request: DurableRecoveryRequest): Promi
           exactResponderCapability = mergeExactAssetResponderCapability(
             exactResponderCapability,
             detailed.exactResponderCapability,
+          );
+          exactExchangeInterruption = mergeExactExchangeInterruption(
+            exactExchangeInterruption,
+            detailed.exactExchangeInterruption,
           );
           if (detailed.authenticatedExactAssets !== undefined) {
             authenticatedExactAssets.push(...detailed.authenticatedExactAssets);
@@ -153,6 +161,7 @@ export async function runDurableRecovery(request: DurableRecoveryRequest): Promi
         ? {}
         : { committedExactAssetUals: Object.freeze([...committedExactAssetUals]) }),
       ...(exactStreamOutcome === undefined ? {} : { exactStreamOutcome }),
+      ...(exactExchangeInterruption === undefined ? {} : { exactExchangeInterruption }),
     };
   };
 

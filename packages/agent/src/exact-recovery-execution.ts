@@ -51,5 +51,8 @@ export async function runExactRecovery(request: ExactRecoveryRequest): Promise<E
     ...(detailed.exactStreamOutcome === undefined
       ? {}
       : { streamOutcome: detailed.exactStreamOutcome }),
+    ...(detailed.exactExchangeInterruption === undefined
+      ? {}
+      : { interruption: detailed.exactExchangeInterruption }),
   };
 }

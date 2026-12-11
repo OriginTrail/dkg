@@ -18,6 +18,7 @@ import { useMarketplaceDraftStore } from '../draftStore.js';
 import { FundFlow, WaitingConfirmation } from '../purchase/FundFlow.js';
 import { fundings } from '../purchase/fundings.js';
 import { lineFor, lineUnit, type Draft } from '../purchase/Composer.js';
+import { DEFAULT_TOP_UP_LIMIT } from '../purchase/model.js';
 import { Meters } from '../purchase/Meters.js';
 import { Activity, Reconciliation } from '../purchase/Ledger.js';
 import { ProgressSteps } from '../purchase/ProgressSteps.js';
@@ -63,6 +64,7 @@ function draftOf(catalog: CatalogAnswer, plan: Plan | null, epoch: 'current' | '
     lines: extra ? [...lines, lineFor(extra, epoch)] : lines,
     renew: plan?.renew ?? true,
     renewUntil: String(plan?.renewUntilEpoch ?? catalog.epoch + 6),
+    topUpLimit: String(plan?.topUpLimit ?? DEFAULT_TOP_UP_LIMIT),
   };
 }
 
@@ -215,9 +217,10 @@ export function PlansView(): React.ReactElement {
     </>
   );
   const planErr = planRead.state === 'failed' ? <PlanUnread err={planRead.err} onRetry={planned.reload} /> : null;
+  // A funding saves the plan too: the running epoch's subscription, when there is one, takes its limit at once.
   const fundFlow = (f: Extract<Flow, { kind: 'fund' }>, onboarding: boolean) => (
     <FundFlow key={`${f.epoch}:${f.serviceId ?? ''}`} catalog={catalog} funding={funding.data} initial={draftOf(catalog, plan, f.epoch, f.serviceId)}
-      fundsEpoch onboarding={onboarding} endsAt={endsAt} onDone={close} onCancel={onboarding ? undefined : () => setFlow(null)} onConfirmed={confirmed} />
+      fundsEpoch onboarding={onboarding} endsAt={endsAt} current={current} topUps={plan?.topUps ?? null} onDone={close} onCancel={onboarding ? undefined : () => setFlow(null)} onConfirmed={confirmed} />
   );
   const tabs = <SubTabs tabs={TABS} value={sub} onChange={(t) => openSub('plans', t)} label="plans.tabs" testId="mkt-plans-tabs" />;
 
@@ -273,7 +276,7 @@ export function PlansView(): React.ReactElement {
   if (shown?.kind === 'top-up') {
     flowNode = <TopUp key={shown.serviceId} catalog={catalog} subscription={current} serviceId={shown.serviceId} onDone={close} onCancel={() => setFlow(null)} />;
   } else if (shown?.kind === 'plan') {
-    flowNode = <FundFlow key={`plan:${shown.serviceId ?? ''}`} catalog={catalog} funding={funding.data} initial={draftOf(catalog, plan, 'next', shown.serviceId)} fundsEpoch={false} onboarding={false} endsAt={endsAt} current={current} onDone={close} onCancel={() => setFlow(null)} onConfirmed={confirmed} />;
+    flowNode = <FundFlow key={`plan:${shown.serviceId ?? ''}`} catalog={catalog} funding={funding.data} initial={draftOf(catalog, plan, 'next', shown.serviceId)} fundsEpoch={false} onboarding={false} endsAt={endsAt} current={current} topUps={plan?.topUps ?? null} onDone={close} onCancel={() => setFlow(null)} onConfirmed={confirmed} />;
   } else if (shown?.kind === 'fund') {
     flowNode = fundFlow(shown, false);
   }

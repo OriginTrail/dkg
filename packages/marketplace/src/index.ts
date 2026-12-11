@@ -13,6 +13,7 @@ export * from './settings.js';
 export * from './plan.js';
 export * from './store.js';
 export * from './buyer.js';
+export * from './auto-top-up.js';
 export * from './accounts.js';
 export * from './consents.js';
 export * from './account-access.js';

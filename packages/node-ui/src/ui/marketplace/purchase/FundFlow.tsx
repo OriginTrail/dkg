@@ -9,13 +9,13 @@
 // plan in confirmation order, whether or not this form is still on show. The
 // form keeps its draft and shows what the coordinator holds for the
 // confirmation it made.
-import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import React, { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
 import { copy } from '../copy.generated.js';
 import { marketplaceApi } from '../api/client.js';
-import type { CatalogAnswer, Funding, FundingRequest, PlanRequest, Source, Subscription } from '../api/types.js';
+import type { CatalogAnswer, Funding, FundingRequest, PlanRequest, PlanTopUps, Source, Subscription } from '../api/types.js';
 import { fmtHex, fmtTrac } from '../amounts.js';
 import { ErrorCard } from '../shared.js';
-import { Composer, PreviewLine, fundingRequestOf, servicesOf, type Draft } from './Composer.js';
+import { Composer, PreviewLine, fundingRequestOf, servicesOf, topUpLimitOf, type Draft } from './Composer.js';
 import { ConfirmGate } from './ConfirmGate.js';
 import { fundings, type Confirmed } from './fundings.js';
 import { KeyStep } from './KeyStep.js';
@@ -99,11 +99,13 @@ export function WaitingConfirmation({ id, onDone }: { id: number; onDone: () => 
 /** The form's own part: composing, or the confirmation before Confirm; from then on, the coordinator's confirmation, by its id. */
 type Phase = { kind: 'compose' } | { kind: 'confirm'; confirming: Confirming } | { kind: 'held'; id: number };
 
-export function FundFlow({ catalog, funding, initial, fundsEpoch, onboarding, onDone, onCancel, onConfirmed, endsAt, current = null }: {
+export function FundFlow({ catalog, funding, initial, fundsEpoch, onboarding, onDone, onCancel, onConfirmed, endsAt, current = null, topUps = null }: {
   catalog: CatalogAnswer;
   funding: Funding | null;
-  /** This epoch's subscription, which a plan change may also add to, when the user chooses so. */
+  /** This epoch's subscription, whose top-ups take the limit the plan saves at once, and which a plan change may also add to, when the user chooses so. */
   current?: Subscription | null;
+  /** Its automatic top-ups as the node reports them, for what a saved limit lets them add. */
+  topUps?: PlanTopUps | null;
   initial: Draft;
   fundsEpoch: boolean;
   onboarding: boolean;
@@ -127,11 +129,17 @@ export function FundFlow({ catalog, funding, initial, fundsEpoch, onboarding, on
   const shown = dryRun.shown?.preview ?? null;
   const renewUntil = Number(draft.renewUntil);
   const renewOk = !draft.renew || (Number.isInteger(renewUntil) && renewUntil >= catalog.epoch);
-  const continueKey = !services ? 'composer.empty' : fundsEpoch && !draft.epoch ? 'composer.epoch.pick' : !renewOk ? 'composer.renew.invalid' : fundsEpoch && shown?.refusal ? 'composer.refused' : null;
+  const topUpLimit = topUpLimitOf(draft);
+  const topUpOk = !draft.renew || topUpLimit !== null;
+  const continueKey = !services ? 'composer.empty' : fundsEpoch && !draft.epoch ? 'composer.epoch.pick' : !renewOk ? 'composer.renew.invalid'
+    : !topUpOk ? 'composer.topup.invalid' : fundsEpoch && shown?.refusal ? 'composer.refused' : null;
   const canContinue = !!request && !continueKey && (!fundsEpoch || !!dryRun.current);
+  const reasonId = useId();
 
   const planOf = (r: FundingRequest): PlanRequest => ({
     services: r.services, source: r.source, renew: draft.renew, ...(draft.renew ? { renewUntilEpoch: renewUntil } : {}),
+    // Kept while the plan does not renew, as typed if it can be: renewing again later puts it back in force.
+    ...(topUpLimit !== null ? { topUpLimit } : {}),
   });
   const toConfirm = () => {
     if (!canContinue || !request) return;
@@ -191,7 +199,8 @@ export function FundFlow({ catalog, funding, initial, fundsEpoch, onboarding, on
       {onboarding && <ProgressSteps step={view === 'done' ? 3 : 2} sub={gate?.busy || view === 'unknown' ? 'sending' : gate ? 'confirm' : null} />}
       {composing && (
         <>
-          <Composer catalog={catalog} funding={funding} draft={draft} onChange={setDraft} fundsEpoch={fundsEpoch} endsAt={endsAt} />
+          <Composer catalog={catalog} funding={funding} draft={draft} onChange={setDraft} fundsEpoch={fundsEpoch} endsAt={endsAt}
+            topUpReasonId={continueKey === 'composer.topup.invalid' ? reasonId : undefined} />
           <div className="ds-card mkt-card" data-testid="mkt-compose-actions">
             {fundsEpoch && <PreviewLine preview={shown} err={dryRun.err} busy={dryRun.busy} />}
             <div className="mkt-fork">
@@ -199,13 +208,13 @@ export function FundFlow({ catalog, funding, initial, fundsEpoch, onboarding, on
               <button type="button" className="ds-btn ds-primary" data-testid="mkt-compose-continue" data-copy="composer.continue"
                 disabled={!canContinue} title={continueKey ? copy(continueKey) : fundsEpoch && dryRun.busy ? copy('composer.preview.updating') : undefined}
                 onClick={toConfirm}>{copy('composer.continue')}</button>
-              {continueKey && <span className="mkt-muted mkt-xs" data-copy={continueKey}>{copy(continueKey)}</span>}
+              {continueKey && <span id={reasonId} className="mkt-muted mkt-xs" data-copy={continueKey}>{copy(continueKey)}</span>}
             </div>
           </div>
         </>
       )}
       {gate && (
-        <ConfirmGate catalog={catalog} funding={funding} confirming={gate.confirming} busy={gate.busy} err={gate.err} current={current} endsAt={endsAt}
+        <ConfirmGate catalog={catalog} funding={funding} confirming={gate.confirming} busy={gate.busy} err={gate.err} current={current} topUps={topUps} endsAt={endsAt}
           onConfirm={(c) => confirm(c)} onCancel={backToCompose} />
       )}
       {held?.kind === 'unknown' && id !== null && (

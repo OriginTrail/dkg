@@ -38,6 +38,46 @@ All notable changes to the DKG V10 node are documented here. The format is based
   which adds the consumer labels `publishingConviction.version` and
   `serviceSubscriptions.version`. Tools that pin its consumer labels should
   accept version 6.
+- The marketplace buyer tops up the running epoch's budgets automatically
+  before they run out, so a service that spends faster than its monthly
+  amount keeps answering to the end of the epoch. The plan still pays each
+  service's amount up front, and the next epoch is still paid ahead.
+  - A budget is topped up when what is left would last less than a
+    thirtieth of the epoch at its rate (at least 15 minutes), or would not
+    fit its largest call.
+  - The top-up covers the rest of the epoch and that margin. It is never
+    less than a tenth of the service's own amount, unless the rest of the
+    epoch would not use that much at its rate. Budgets close to running out
+    join one transaction. Each keeps its budget's price cap for the epoch.
+  - A subscription paid from a Conviction Account is topped up only for
+    the time left until its grant ends, as sellers stop its calls then.
+- The plan has a new optional `topUpLimit`: the most automatic top-ups add
+  to each service in an epoch, as a multiple of what the budget held before
+  them, with at most four decimals. It is 1 by default; `0` turns top-ups
+  off, and the most is 10. It applies at once, for the running epoch too,
+  while the plan renews.
+  **Existing plans get automatic top-ups by default.** To keep paying the
+  plan amount alone, save `topUpLimit: 0`. A release before this one
+  ignores `topUpLimit` and does not top up.
+- A top-up that is refused, or whose outcome is unknown, raises an alert, and
+  the node sends no other that epoch until a top-up by hand changes the
+  budgets, even once the cause is fixed. The service's calls go on until its
+  budget is used up, then are refused (402 `soft_ceiling`) until a top-up by
+  hand or the next epoch's payment.
+- `GET /api/marketplace/plan` shows the limit and, for the running epoch,
+  each budget's own amount, top-ups and limit, and when it is expected to
+  run out and be topped up. See
+  [Paying for Marketplace Services](docs/use-dkg/marketplace-buying.md).
+- The node UI sets the limit beside the plan's renewal (0 turns top-ups
+  off) and says that a budget keeps its price cap until its epoch ends. Its
+  confirmation says which source pays for top-ups, the most an epoch can
+  then cost (at an account's discount where one pays), and that a saved
+  limit applies to the running epoch at once, with the most that epoch's
+  top-ups can then cost, from its own budgets. The Plans page says top-ups
+  are on and what they may add to each scheduled epoch. It shows each
+  budget's top-ups this epoch against its limit, when the next is expected
+  and when a budget gets no more, and says what to do when the last one was
+  refused or its outcome is not known yet.
 
 ### Fixed
 
@@ -64,6 +104,17 @@ All notable changes to the DKG V10 node are documented here. The format is based
   retries that replaced them, which could keep the store saturated after the
   load had passed. The node's read deadline (30 seconds by default,
   `DKG_BLAZEGRAPH_OPERATION_TIMEOUT_MS`) is unchanged.
+
+### Security
+
+- The Node.js release that `dkg start`, daemon start, auto-update slot
+  activation and the `node-security` check of `dkg doctor` expect is now the
+  [2026-12-09 Node.js security release](https://nodejs.org/en/blog/vulnerability/december-2026-security-releases):
+  22.24.0, 24.24.0 or 26.15.0 (was 22.23.5, 24.22.3 or 26.13.1). Older
+  releases log a `WARNING` and the node still starts. Upgrade Node.js on every
+  host that runs a node and restart the node. The README, the quickstart and
+  [Updates and rollback](docs/use-dkg/updates-and-rollback.md#nodejs-security-releases)
+  name the new releases.
 
 ## [10.1.4] - 2026-12-09
 

@@ -73,6 +73,7 @@ function planOf(world: FixtureWorld, r: PlanRequest): Plan {
       ...(s.pinnedSeller !== undefined ? { pinnedSeller: s.pinnedSeller } : {}),
     })),
     source: sourceOf(world, r.source), renew: r.renew, ...(r.renewUntilEpoch !== undefined ? { renewUntilEpoch: r.renewUntilEpoch } : {}),
+    topUpLimit: r.topUpLimit ?? 1,
   };
 }
 

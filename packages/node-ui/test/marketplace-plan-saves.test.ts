@@ -17,11 +17,15 @@ const planOf = (value: string, source: PlanRequest['source'] = { kind: 'wallet' 
   services: [{ serviceId: SERVICE, serviceClass: 'inference', value, maxPricePerUnit: '700000000000' }],
   source, renew, ...(renew ? { renewUntilEpoch: 670 } : {}),
 });
-/** The plan as the node answers it, with the `…Trac` siblings and the account's discount. */
+/**
+ * The plan as the node answers it, with the `…Trac` siblings and the account's discount, and its limit on automatic
+ * top-ups, the default for a plan saved without one.
+ */
 const asNode = (p: PlanRequest): Plan => ({
   services: p.services.map((s) => ({ ...s, valueTrac: '0.0', maxPricePerUnitTrac: '0.0' })),
   source: p.source.kind === 'account' ? { ...p.source, discountBps: 1_000 } : p.source,
   renew: p.renew, ...(p.renewUntilEpoch !== undefined ? { renewUntilEpoch: p.renewUntilEpoch } : {}),
+  topUpLimit: p.topUpLimit ?? 1,
 });
 const offline = () => new MarketplaceError({ status: 0, code: 'Offline', message: 'Failed to fetch', retryable: true });
 const refused = () => new MarketplaceError({ status: 400, code: 'InvalidRequest', message: 'bad plan', retryable: false });
@@ -160,6 +164,24 @@ describe('marketplace plan saves', () => {
     await expect(savePlanFor(older, planOf('1000000000000000000'), 665)).resolves.toBe('superseded');
     expect(node.puts).toEqual([b]);
     expect(node.plan).toEqual(b);
+  });
+
+  it('fails a save that only turns automatic top-ups off when its answer was lost and the plan shows the limit it had', async () => {
+    const { node, settle } = planNode();
+    node.answerAtOnce = false;
+    // Saved without a limit: the node shows its default.
+    node.plan = planOf('1000000000000000000');
+    const off: PlanRequest = { ...planOf('1000000000000000000'), topUpLimit: 0 };
+    const save = savePlanFor(confirmationTicket(), off, 665);
+    await tick();
+    settle(0, offline());
+    await expect(save).rejects.toMatchObject({ code: 'Offline' });
+    // The same save, landed: the plan shows it.
+    const again = savePlanFor(confirmationTicket(), off, 665);
+    await tick();
+    settle(1, offline(), true);
+    await expect(again).resolves.toBe('saved');
+    expect(node.plan).toEqual(off);
   });
 
   it('holds an older save back while a newer one\'s lost answer cannot be settled, and drops it once the plan shows the newer one', async () => {
