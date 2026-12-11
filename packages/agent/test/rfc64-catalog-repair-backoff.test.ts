@@ -103,10 +103,10 @@ describe('RFC-64 unchanged repair backoff', () => {
 
   it('does not impose a stale integrity cooldown after a lane transition', () => {
     const retry = new CatalogRepairRetryV1();
-    retry.observe({ scopeIdentity: 'scope-1', headRevision: 'head-1' });
+    retry.observe({ kind: 'active', revision: { scopeIdentity: 'scope-1', headRevision: 'head-1' } });
     const generation = retry.generation;
-    retry.observe(null);
-    retry.observe({ scopeIdentity: 'scope-1', headRevision: 'head-2' });
+    retry.observe({ kind: 'inactive' });
+    retry.observe({ kind: 'active', revision: { scopeIdentity: 'scope-1', headRevision: 'head-2' } });
     expect(retry.fail(generation, 0, 5_000, 'integrity')).toBe(false);
     expect(retry.nextAttemptAtMs).toBeNull();
   });
@@ -221,9 +221,9 @@ describe('RFC-64 unchanged repair backoff', () => {
 
   it('retains cooldown for production head hints within the same authoring scope', () => {
     const retry = new CatalogRepairRetryV1();
-    retry.observe({ scopeIdentity: 'scope-1', headRevision: 'head-1' });
+    retry.observe({ kind: 'active', revision: { scopeIdentity: 'scope-1', headRevision: 'head-1' } });
     retry.fail(retry.generation, 0, 0, 'integrity');
-    retry.observe({ scopeIdentity: 'scope-1', headRevision: 'head-2' });
+    retry.observe({ kind: 'active', revision: { scopeIdentity: 'scope-1', headRevision: 'head-2' } });
     expect(retry.nextAttemptAtMs).toBe(5_000);
     expect(retry.consecutiveFailures).toBe(1);
   });
@@ -808,4 +808,17 @@ it.each(['unknown', 'catalog_full'] as const)('durable lane reset fences an in-f
   } finally {
     rejectOld(); releaseFollowup(); await request.whenAttempted; await f.owner.whenIdle();
   }
+});
+
+
+it('an unavailable scheduling observation retains the prior lane and cooldown', () => {
+  const retry = new CatalogRepairRetryV1();
+  retry.observe({ kind: 'active', revision: { scopeIdentity: 'scope', headRevision: 'head' } });
+  retry.fail(retry.generation, 0, 5_000);
+  const generation = retry.generation;
+  expect(retry.observe({ kind: 'unavailable' })).toBe(false);
+  expect(retry.generation).toBe(generation);
+  expect(retry.nextAttemptAtMs).toBe(5_000);
+  expect(retry.observe({ kind: 'inactive' })).toBe(true);
+  expect(retry.nextAttemptAtMs).toBeNull();
 });

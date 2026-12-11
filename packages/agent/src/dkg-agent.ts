@@ -1055,18 +1055,18 @@ export class DKGAgent extends DKGAgentBase {
         },
         readFinalizedPlacementAuthority: (contextGraphId) => this.resolveRfc64FinalizedPlacementAuthorityV1(contextGraphId),
         readFinalizedRowHealCounts: () => finalizedRowHealCountsV1(this),
-        readRepairRevision: (contextGraphId, authorAddress) => {
+        readRepairObservation: (contextGraphId, authorAddress) => {
           const lane = this.resolveRfc64CatalogAuthoringLaneV1(contextGraphId, null);
-          if (lane === null) return null;
+          if (lane === null) return { kind: 'inactive' };
           const scopeDigest = computeSwmAuthorInventoryScopeDigestV1({
             ...lane.scopeBase, authorAddress,
           });
           const headDigest = this.rfc64PersistenceV1?.swmAuthorInventory
             .readSwmAuthorInventoryHeadDigestV1(scopeDigest, authorAddress) ?? null;
-          return {
+          return { kind: 'active', revision: {
             scopeIdentity: JSON.stringify([lane.kind, lane.projectionTargetPolicy, scopeDigest]),
             headRevision: headDigest,
-          };
+          } };
         },
         listFinalizedPrivateRepairsAsync: async signal => this.rfc64PersistenceV1?.finalizedPrivatePlacementRepairs.listAsync(signal) ?? [],
         listFinalizedPrivateRepairs: () => this.rfc64PersistenceV1?.finalizedPrivatePlacementRepairs.list() ?? [],

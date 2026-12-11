@@ -306,7 +306,7 @@ it('restores real SQLite failure age, cooldown and parking, then retries only by
       resolvePartition: () => ({ retryIntervalMs: 5000, track2Policies: [], track2Targets: [], recoveryProviderPeerIds: [] }),
       listDurableInventoryScopes: () => [],
       listLocalAuthorAddresses: () => [], acceptsPublicRootLane: () => true,
-      readFinalizedPlacementAuthority: () => pinnedPrivatePlacementAuthorityV1(repair), readRepairRevision: () => null,
+      readFinalizedPlacementAuthority: () => pinnedPrivatePlacementAuthorityV1(repair), readRepairObservation: () => ({ kind: 'inactive' }),
       listFinalizedPrivateRepairs: () => store.list(),
       listFinalizedPrivateRepairsAsync: signal => store.listAsync(signal), readPrivateFailure: row => store.readFailure(row),
       writePrivateFailures: entries => store.writeFailures(entries),
@@ -399,7 +399,7 @@ it.each(['availability', 'refused request'] as const)('persists a %s lane reset 
     const owner = new Rfc64SwmCatalogProjectionOwnerV1({
       resolvePartition: () => ({ retryIntervalMs: 5000, track2Policies: [], track2Targets: [], recoveryProviderPeerIds: [] }),
       listDurableInventoryScopes: () => [], listLocalAuthorAddresses: () => [], acceptsPublicRootLane: () => true,
-      readFinalizedPlacementAuthority: () => pinnedPrivatePlacementAuthorityV1(repair, laneActive), readRepairRevision: () => null,
+      readFinalizedPlacementAuthority: () => pinnedPrivatePlacementAuthorityV1(repair, laneActive), readRepairObservation: () => ({ kind: 'inactive' }),
       listFinalizedPrivateRepairs: () => store.list(),
       listFinalizedPrivateRepairsAsync: signal => store.listAsync(signal), readPrivateFailure: row => store.readFailure(row),
       writePrivateFailures: entries => store.writeFailures(entries),
@@ -442,7 +442,7 @@ it('keeps all lane observations unchanged when SQLite rejects the reset batch, t
   const owner = new Rfc64SwmCatalogProjectionOwnerV1({
     resolvePartition: () => ({ retryIntervalMs: 0, track2Policies: [], track2Targets: [], recoveryProviderPeerIds: [] }),
     listDurableInventoryScopes: () => [], listLocalAuthorAddresses: () => [], acceptsPublicRootLane: () => true,
-    readFinalizedPlacementAuthority: () => pinnedPrivatePlacementAuthorityV1(repair, laneActive), readRepairRevision: () => null,
+    readFinalizedPlacementAuthority: () => pinnedPrivatePlacementAuthorityV1(repair, laneActive), readRepairObservation: () => ({ kind: 'inactive' }),
     listFinalizedPrivateRepairs: () => store.list(),
       listFinalizedPrivateRepairsAsync: signal => store.listAsync(signal), readPrivateFailure: row => store.readFailure(row),
     writePrivateFailures: entries => store.writeFailures(entries),
@@ -493,7 +493,7 @@ it.each(['availability', 'refused request'] as const)(
     const owner = new Rfc64SwmCatalogProjectionOwnerV1({
       resolvePartition: () => ({ retryIntervalMs: 0, track2Policies: [], track2Targets: [], recoveryProviderPeerIds: [] }),
       listDurableInventoryScopes: () => [], listLocalAuthorAddresses: () => [], acceptsPublicRootLane: () => true,
-      readFinalizedPlacementAuthority: () => pinnedPrivatePlacementAuthorityV1(repair, laneActive), readRepairRevision: () => null,
+      readFinalizedPlacementAuthority: () => pinnedPrivatePlacementAuthorityV1(repair, laneActive), readRepairObservation: () => ({ kind: 'inactive' }),
       listFinalizedPrivateRepairs: () => store.list(),
       listFinalizedPrivateRepairsAsync: signal => store.listAsync(signal), readPrivateFailure: row => store.readFailure(row),
       writePrivateFailures: entries => store.writeFailures(entries),
@@ -548,7 +548,7 @@ it.each([
     const owner = new Rfc64SwmCatalogProjectionOwnerV1({
       resolvePartition: () => ({ retryIntervalMs: 0, track2Policies: [], track2Targets: [], recoveryProviderPeerIds: [] }),
       listDurableInventoryScopes: () => [], listLocalAuthorAddresses: () => [], acceptsPublicRootLane: () => true,
-      readFinalizedPlacementAuthority: () => pinnedPrivatePlacementAuthorityV1(repair, laneActive), readRepairRevision: () => null,
+      readFinalizedPlacementAuthority: () => pinnedPrivatePlacementAuthorityV1(repair, laneActive), readRepairObservation: () => ({ kind: 'inactive' }),
       listFinalizedPrivateRepairs: () => store.list(),
       listFinalizedPrivateRepairsAsync: signal => store.listAsync(signal),
       readPrivateFailure: row => { if (readUnavailable) throw new Error('diagnostic read unavailable'); return store.readFailure(row); },
@@ -593,7 +593,7 @@ it('keeps unread SQLite history intact while runtime backoff continues, until op
   const owner = new Rfc64SwmCatalogProjectionOwnerV1({
     resolvePartition: () => ({ retryIntervalMs: 0, track2Policies: [], track2Targets: [], recoveryProviderPeerIds: [] }),
     listDurableInventoryScopes: () => [], listLocalAuthorAddresses: () => [], acceptsPublicRootLane: () => true,
-    readFinalizedPlacementAuthority: () => pinnedPrivatePlacementAuthorityV1(repair), readRepairRevision: () => null,
+    readFinalizedPlacementAuthority: () => pinnedPrivatePlacementAuthorityV1(repair), readRepairObservation: () => ({ kind: 'inactive' }),
     listFinalizedPrivateRepairs: () => store.list(),
       listFinalizedPrivateRepairsAsync: signal => store.listAsync(signal),
     readPrivateFailure: row => { if (readUnavailable) throw new Error('diagnostic read unavailable'); return store.readFailure(row); },

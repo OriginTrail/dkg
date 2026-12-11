@@ -6,7 +6,7 @@ import {
   type AuthorCatalogScopeV1,
   type SwmAuthorInventoryScopeV1,
 } from '@origintrail-official/dkg-core';
-import type { CatalogRepairRevisionHintV1 } from '../rfc64/catalog-repair-retry-v1.js';
+import type { CatalogRepairObservationV1 } from '../rfc64/catalog-repair-retry-v1.js';
 import type { Rfc64FinalizedPrivatePlacementRepairV1 } from '../rfc64/finalized-private-placement-repair-store-v1.js';
 import type { PlacementLaneV1, CatalogAuthoringLaneDecisionV1 } from './catalog-lane-types.js';
 export type { PlacementLaneV1 } from './catalog-lane-types.js';
@@ -86,12 +86,12 @@ export function readFinalizedPlacementAuthorityV1(read: () => FinalizedPlacement
  * Lane resets compare this, and a marker keeps its placement decision while it stays the same
  * (GH#3134), so it names everything `resolveFinalizedPlacementDecisionV1` reads of the lane.
  */
-export function finalizedPlacementAuthorityRevisionV1(authority: FinalizedPlacementAuthorityV1): CatalogRepairRevisionHintV1 | null | undefined {
-  if (authority.status === 'unavailable') return undefined;
-  if (authority.status === 'inactive') return null;
+export function finalizedPlacementAuthorityObservationV1(authority: FinalizedPlacementAuthorityV1): CatalogRepairObservationV1 {
+  if (authority.status === 'unavailable') return { kind: 'unavailable' };
+  if (authority.status === 'inactive') return { kind: 'inactive' };
   const { lane } = authority;
   const scope = lane.scopeBase;
-  return { scopeIdentity: JSON.stringify([lane.kind, lane.acceptsFinalizedVmRepair,
+  return { kind: 'active', revision: { scopeIdentity: JSON.stringify([lane.kind, lane.acceptsFinalizedVmRepair,
     scope.networkId, scope.contextGraphId, scope.governanceChainId, scope.governanceContractAddress,
-    scope.ownershipTransitionDigest, scope.subGraphName, scope.era]), headRevision: 'active' };
+    scope.ownershipTransitionDigest, scope.subGraphName, scope.era]), headRevision: 'active' } };
 }

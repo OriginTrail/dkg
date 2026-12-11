@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { computeCanonicalGraphScopedAuthorSealDigestV1 } from '@origintrail-official/dkg-core';
-import { finalizedPlacementAuthorityRevisionV1, resolveFinalizedPlacementAdmissionDecisionV1, resolveFinalizedPlacementDecisionV1, type PlacementLaneV1 } from '../src/internal/finalized-placement-decision.js';
+import { finalizedPlacementAuthorityObservationV1, resolveFinalizedPlacementAdmissionDecisionV1, resolveFinalizedPlacementDecisionV1, type PlacementLaneV1 } from '../src/internal/finalized-placement-decision.js';
 import type { Rfc64FinalizedPrivatePlacementRepairV1 } from '../src/rfc64/finalized-private-placement-repair-store-v1.js';
 import { authorSealV1 } from './support/rfc64-local-catalog-repair-fixture.js';
 import { privateRepair } from './support/catalog-repair-backoff-fixture.js';
@@ -72,7 +72,7 @@ describe('canonical placement decision', () => {
     // A field added here belongs in the revision as well, or a marker keeps a stale decision.
     expect([...read].sort()).toEqual(['acceptsFinalizedVmRepair', 'kind', 'scopeBase']);
 
-    const revision = (lane: object) => JSON.stringify(finalizedPlacementAuthorityRevisionV1({ status: 'active', lane: lane as PlacementLaneV1 }));
+    const revision = (lane: object) => JSON.stringify(finalizedPlacementAuthorityObservationV1({ status: 'active', lane: lane as PlacementLaneV1 }));
     const lane = lanes[0]!;
     expect(new Set(lanes.map(revision)).size).toBe(lanes.length);
     for (const field of Object.keys(scopeBase)) {
@@ -80,7 +80,7 @@ describe('canonical placement decision', () => {
     }
     // The same scope is the same revision, however it was built.
     expect(revision({ ...lane, scopeBase: Object.fromEntries(Object.entries(scopeBase).reverse()) })).toBe(revision(lane));
-    expect(finalizedPlacementAuthorityRevisionV1({ status: 'inactive' })).toBeNull();
-    expect(finalizedPlacementAuthorityRevisionV1({ status: 'unavailable', error: new Error('unavailable') })).toBeUndefined();
+    expect(finalizedPlacementAuthorityObservationV1({ status: 'inactive' })).toEqual({ kind: 'inactive' });
+    expect(finalizedPlacementAuthorityObservationV1({ status: 'unavailable', error: new Error('unavailable') })).toEqual({ kind: 'unavailable' });
   });
 });

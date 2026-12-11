@@ -574,7 +574,7 @@ describe('catalog placement timing through the finalized-private supervisor', ()
       listLocalAuthorAddresses: () => [AUTHOR],
       acceptsPublicRootLane: () => true,
       readFinalizedPlacementAuthority: () => pinnedPrivatePlacementAuthorityV1(repairMarker()),
-      readRepairRevision: () => ({ scopeIdentity: 'scope-1', headRevision: 'head-1' }),
+      readRepairObservation: () => ({ kind: 'active', revision: { scopeIdentity: 'scope-1', headRevision: 'head-1' } }),
       readPrivateFailure: () => null,
       writePrivateFailures: () => {},
       listFinalizedPrivateRepairs: () => markers,
