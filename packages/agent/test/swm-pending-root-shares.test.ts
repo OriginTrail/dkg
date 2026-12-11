@@ -1,0 +1,269 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/**
+ * Root writes into a private graph that a peer declined for now, kept and
+ * offered to it again after the share's tracking ended
+ * (`swm/pending-root-shares.ts`). The agent's wiring is in
+ * `swm-pending-root-share-wiring.test.ts`.
+ */
+import { describe, expect, it } from 'vitest';
+import {
+  GOSSIP_ENVELOPE_VERSION,
+  GOSSIP_TYPE_WORKSPACE_PUBLISH,
+  encodeGossipEnvelope,
+} from '@origintrail-official/dkg-core';
+import type { OwedShareSendOutcome } from '../src/swm/owed-public-shares.js';
+import {
+  PENDING_ROOT_SHARE_RESIGN_AFTER_MS,
+  PENDING_ROOT_SHARE_RESIGN_FAILURES_MAX,
+  PENDING_ROOT_SHARE_RETRY_MS,
+  PENDING_ROOT_SHARE_TTL_MS,
+  PENDING_ROOT_SHARES_MAX,
+  PENDING_ROOT_SHARES_PER_PASS,
+  PendingRootShares,
+  peekPendingRootShares,
+  pendingRootSharesOf,
+  type PendingRootShare,
+  type PendingRootShareInput,
+  type PendingRootSharePorts,
+} from '../src/swm/pending-root-shares.js';
+
+const GRAPH = '0x1111111111111111111111111111111111111111/pending-root';
+const CURATOR = '12D3KooWCuratorOfTheGraph';
+const MEMBER = '12D3KooWAnotherMember';
+
+interface Sent {
+  readonly peerId: string;
+  readonly shareOperationId: string;
+  readonly wire: string;
+  readonly attempt: number;
+}
+
+/** An envelope signed at `signedAtMs`, as the agent's signer makes it. */
+function envelopeAt(signedAtMs: number, tag: string): Uint8Array {
+  return encodeGossipEnvelope({
+    version: GOSSIP_ENVELOPE_VERSION,
+    type: GOSSIP_TYPE_WORKSPACE_PUBLISH,
+    contextGraphId: GRAPH,
+    agentAddress: '0x2222222222222222222222222222222222222222',
+    timestamp: new Date(signedAtMs).toISOString(),
+    signature: new Uint8Array(65),
+    payload: new TextEncoder().encode(tag),
+  });
+}
+
+/** A store with fake ports, a clock the test moves, and a timer the test fires. */
+function harness(options: {
+  answer?: (peerId: string, share: PendingRootShare<string>) => OwedShareSendOutcome | Promise<OwedShareSendOutcome>;
+  resign?: (share: PendingRootShare<string>) => Promise<Uint8Array>;
+  open?: () => boolean;
+  maxBytes?: number;
+} = {}) {
+  const clock = { now: 1_000_000 };
+  const sent: Sent[] = [];
+  const resigned: string[] = [];
+  const warnings: string[] = [];
+  const infos: string[] = [];
+  let pending: (() => void) | null = null;
+  const scheduledAfter: number[] = [];
+  const ports: PendingRootSharePorts<string> = {
+    resign: async (share) => {
+      resigned.push(share.shareOperationId);
+      return (options.resign ?? (async () => envelopeAt(clock.now, `resigned-${share.shareOperationId}`)))(share);
+    },
+    send: async (peerId, share) => {
+      sent.push({ peerId, shareOperationId: share.shareOperationId, wire: new TextDecoder().decode(share.wire), attempt: share.attempts });
+      return (options.answer ?? (() => 'delivered'))(peerId, share);
+    },
+    isOpen: options.open ?? (() => true),
+    logInfo: (message) => infos.push(message),
+    logWarn: (message) => warnings.push(message),
+  };
+  const store = new PendingRootShares(ports, {
+    ...(options.maxBytes === undefined ? {} : { maxBytes: options.maxBytes }),
+    now: () => clock.now,
+    schedule: (run, ms) => {
+      scheduledAfter.push(ms);
+      pending = run;
+      return { cancel: () => { pending = null; } };
+    },
+  });
+  const keep = (shareOperationId: string, input: Partial<PendingRootShareInput<string>> = {}): void => {
+    store.keep({
+      shareOperationId,
+      contextGraphId: GRAPH,
+      message: new TextEncoder().encode(`message-${shareOperationId}`),
+      wire: new TextEncoder().encode(`wire-${shareOperationId}`),
+      signedAt: clock.now,
+      signer: 'signer',
+      peers: [CURATOR],
+      ...input,
+    });
+  };
+  return {
+    store,
+    clock,
+    sent,
+    resigned,
+    warnings,
+    infos,
+    keep,
+    scheduledAfter,
+    /** Run the pass the timer would run, as the timer would. */
+    fire: async () => {
+      const run = pending;
+      expect(run, 'a pass is scheduled').not.toBeNull();
+      pending = null;
+      run!();
+      await store.whenIdle();
+    },
+    isScheduled: () => pending !== null,
+  };
+}
+
+describe('a root share declined for now', () => {
+  it('is offered again until the peer takes it, and is then forgotten', async () => {
+    let settled = false;
+    const h = harness({ answer: () => (settled ? 'delivered' : 'retryable') });
+    h.keep('op-1');
+    expect(h.store.size).toBe(1);
+    expect(h.infos.join('\n')).toContain('declined for now by 1 peer');
+    for (let pass = 1; pass <= 3; pass += 1) {
+      h.clock.now += PENDING_ROOT_SHARE_RETRY_MS;
+      await h.fire();
+    }
+    expect(h.sent.map((sent) => [sent.peerId, sent.attempt])).toEqual([[CURATOR, 1], [CURATOR, 2], [CURATOR, 3]]);
+    expect(h.store.size).toBe(1);
+
+    // The peer's authority settled with the root scope on its member lane.
+    settled = true;
+    h.clock.now += PENDING_ROOT_SHARE_RETRY_MS;
+    await h.fire();
+    expect(h.sent).toHaveLength(4);
+    expect(h.store.size).toBe(0);
+    expect(h.infos.join('\n')).toContain(`reached peer ${CURATOR.slice(-8)} on attempt 4`);
+    expect(h.isScheduled()).toBe(false);
+    expect(h.scheduledAfter.every((ms) => ms === PENDING_ROOT_SHARE_RETRY_MS)).toBe(true);
+  });
+
+  it('stops for a peer that declines it for good, and keeps trying one that cannot be reached', async () => {
+    const answers = new Map<string, OwedShareSendOutcome[]>([
+      [CURATOR, ['failed', 'failed', 'delivered']],
+      [MEMBER, ['rejected']],
+    ]);
+    const h = harness({ answer: (peerId) => answers.get(peerId)!.shift()! });
+    h.keep('op-2', { peers: [CURATOR, MEMBER] });
+    h.clock.now += PENDING_ROOT_SHARE_RETRY_MS;
+    await h.fire();
+    expect(h.sent.map((sent) => sent.peerId).sort()).toEqual([CURATOR, MEMBER].sort());
+    expect(h.store.snapshot()[0]?.peers).toEqual([CURATOR]);
+    expect(h.infos.join('\n')).toContain(`declined for good by peer ${MEMBER.slice(-8)}`);
+
+    // A node that restarts cannot be reached for a while; it is asked again.
+    for (let pass = 0; pass < 2; pass += 1) {
+      h.clock.now += PENDING_ROOT_SHARE_RETRY_MS;
+      await h.fire();
+    }
+    expect(h.sent.filter((sent) => sent.peerId === CURATOR)).toHaveLength(3);
+    expect(h.sent.filter((sent) => sent.peerId === MEMBER)).toHaveLength(1);
+    expect(h.store.size).toBe(0);
+  });
+
+  it('is signed again once its envelope grows old, so that receivers do not refuse it as too old', async () => {
+    const h = harness({ answer: () => 'retryable' });
+    h.keep('op-3', { wire: envelopeAt(h.clock.now, 'original'), signedAt: h.clock.now });
+    h.clock.now += PENDING_ROOT_SHARE_RETRY_MS;
+    await h.fire();
+    expect(h.resigned).toEqual([]);
+    expect(h.sent[0]?.wire).toContain('original');
+
+    h.clock.now += PENDING_ROOT_SHARE_RESIGN_AFTER_MS;
+    await h.fire();
+    expect(h.resigned).toEqual(['op-3']);
+    expect(h.sent[1]?.wire).toContain('resigned-op-3');
+
+    // The fresh envelope is used until it grows old in turn.
+    h.clock.now += PENDING_ROOT_SHARE_RETRY_MS;
+    await h.fire();
+    expect(h.resigned).toEqual(['op-3']);
+  });
+
+  it('is given up after failed signings, and after its time, with a warning', async () => {
+    const h = harness({
+      answer: () => 'retryable',
+      resign: async () => { throw new Error('signer unavailable'); },
+    });
+    h.keep('op-4', { signedAt: h.clock.now - PENDING_ROOT_SHARE_RESIGN_AFTER_MS });
+    for (let pass = 1; pass <= PENDING_ROOT_SHARE_RESIGN_FAILURES_MAX; pass += 1) {
+      h.clock.now += PENDING_ROOT_SHARE_RETRY_MS;
+      await h.fire();
+    }
+    expect(h.sent).toEqual([]);
+    expect(h.store.size).toBe(0);
+    expect(h.warnings.join('\n')).toContain(`not signed again after ${PENDING_ROOT_SHARE_RESIGN_FAILURES_MAX} tries`);
+
+    const timed = harness({ answer: () => 'retryable' });
+    timed.keep('op-5');
+    timed.clock.now += PENDING_ROOT_SHARE_TTL_MS - 1;
+    await timed.fire();
+    expect(timed.store.size).toBe(1);
+    timed.clock.now += 1;
+    await timed.fire();
+    expect(timed.store.size).toBe(0);
+    expect(timed.warnings.join('\n')).toContain(`given up after ${PENDING_ROOT_SHARE_TTL_MS / 60_000} min`);
+  });
+
+  it('is kept within bounds: peers merge, the oldest makes room, and a pass offers a bounded number', async () => {
+    const h = harness({ answer: () => 'retryable' });
+    h.keep('op-merge', { peers: [CURATOR] });
+    h.keep('op-merge', { peers: [MEMBER, CURATOR] });
+    expect([...(h.store.snapshot()[0]?.peers ?? [])].sort()).toEqual([CURATOR, MEMBER].sort());
+    h.keep('op-none', { peers: [] });
+    expect(h.store.size).toBe(1);
+
+    for (let index = 0; index < PENDING_ROOT_SHARES_MAX; index += 1) h.keep(`op-room-${index}`);
+    expect(h.store.size).toBe(PENDING_ROOT_SHARES_MAX);
+    expect(h.store.snapshot().some((share) => share.shareOperationId === 'op-merge')).toBe(false);
+
+    h.clock.now += PENDING_ROOT_SHARE_RETRY_MS;
+    await h.fire();
+    expect(new Set(h.sent.map((sent) => sent.shareOperationId)).size).toBe(PENDING_ROOT_SHARES_PER_PASS);
+    expect(h.warnings.join('\n')).toContain('dropped to make room for newer ones');
+
+    const small = harness({ maxBytes: 16 });
+    small.keep('op-big');
+    expect(small.store.size).toBe(0);
+    expect(small.warnings.join('\n')).toContain('not kept to be offered again');
+  });
+
+  it('sends nothing once closed, keeps none until reopened, and is one store per agent', async () => {
+    let open = true;
+    const h = harness({ answer: () => 'retryable', open: () => open });
+    h.keep('op-6');
+    open = false;
+    h.clock.now += PENDING_ROOT_SHARE_RETRY_MS;
+    await h.fire();
+    expect(h.sent).toEqual([]);
+    h.store.close();
+    expect(h.store.closed).toBe(true);
+    expect(h.store.size).toBe(0);
+    h.keep('op-7');
+    expect(h.store.size).toBe(0);
+    h.store.reopen();
+    h.keep('op-7');
+    expect(h.store.size).toBe(1);
+
+    const agent = {};
+    expect(peekPendingRootShares(agent)).toBeUndefined();
+    const ports = (): PendingRootSharePorts<string> => ({
+      resign: async () => new Uint8Array(),
+      send: async () => 'delivered',
+      isOpen: () => true,
+      logInfo: () => undefined,
+      logWarn: () => undefined,
+    });
+    const store = pendingRootSharesOf(agent, ports);
+    expect(pendingRootSharesOf(agent, ports)).toBe(store);
+    expect(peekPendingRootShares(agent)).toBe(store);
+  });
+});

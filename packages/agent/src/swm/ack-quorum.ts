@@ -192,6 +192,12 @@ export interface TrackInput {
    */
   deadlineHardMs?: number;
   /**
+   * Called once when the record ends, completed or reaped, with the members
+   * that neither acknowledged the share nor were dropped from it. Best-effort,
+   * like the observers: it must not throw.
+   */
+  onEnded?: (missingPeers: readonly string[]) => void;
+  /**
    * Enumeration source that produced `expectedMembers`. Surfaced
    * on the observer callbacks so /api/slo can break down
    * completion / watchdog / deadline counts by allowlist vs
@@ -313,6 +319,7 @@ interface TrackedRecord {
   watchdogFired: boolean;
   enumerationSource: CGMemberEnumeration['source'];
   directMembers: readonly string[];
+  onEnded?: (missingPeers: readonly string[]) => void;
 }
 
 export function createSwmAckQuorum(deps: SwmAckQuorumDeps): SwmAckQuorum {
@@ -362,12 +369,18 @@ export function createSwmAckQuorum(deps: SwmAckQuorumDeps): SwmAckQuorum {
       ackPct: ackPctOf(record),
       enumerationSource: record.enumerationSource,
     }));
+    safeInvoke(() => record.onEnded?.(missingPeersOf(record)));
+  }
+
+  /** Members that neither acknowledged the share nor were dropped from it. */
+  function missingPeersOf(record: TrackedRecord): string[] {
+    return [...record.expectedMembers].filter((peerId) => !record.acked.has(peerId));
   }
 
   function expireRecord(record: TrackedRecord): void {
     if (!records.delete(record.shareOperationId)) return;
     deadlineExpiredCount += 1;
-    const missingPeers = [...record.expectedMembers].filter((peerId) => !record.acked.has(peerId));
+    const missingPeers = missingPeersOf(record);
     safeInvoke(() => observers.onDeadlineExpired?.({
       shareOperationId: record.shareOperationId,
       cgId: record.cgId,
@@ -377,6 +390,7 @@ export function createSwmAckQuorum(deps: SwmAckQuorumDeps): SwmAckQuorum {
       missingPeers,
       enumerationSource: record.enumerationSource,
     }));
+    safeInvoke(() => record.onEnded?.(missingPeers));
   }
 
   function fireWatchdog(record: TrackedRecord): void {
@@ -435,6 +449,7 @@ export function createSwmAckQuorum(deps: SwmAckQuorumDeps): SwmAckQuorum {
         watchdogFired: false,
         enumerationSource: input.enumerationSource,
         directMembers: (input.directMembers ?? []).filter((peerId) => expectedMembers.has(peerId)),
+        ...(input.onEnded === undefined ? {} : { onEnded: input.onEnded }),
       };
       records.set(record.shareOperationId, record);
       trackedCount += 1;

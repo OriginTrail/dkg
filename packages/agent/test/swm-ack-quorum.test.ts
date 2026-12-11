@@ -1193,3 +1193,72 @@ describe('createSwmAckQuorum: direct members', () => {
     expect(q.inspect('op-stray')).toBeUndefined();
   });
 });
+
+// A share's tracking hands the members it still waits for to its caller when it
+// ends: a root write that a member declined for now is then offered to that
+// member again (`swm/pending-root-shares.ts`), past the hard deadline.
+describe('createSwmAckQuorum: onEnded hands over the members still waited for', () => {
+  function trackEnded(now: { t: number }, input: { expectedMembers: string[]; quorumThreshold?: number }) {
+    const ended: string[][] = [];
+    const q = makeQuorum({ now: () => now.t });
+    q.track({
+      shareOperationId: 'op-ended',
+      cgId: 'cg-1',
+      expectedMembers: input.expectedMembers,
+      payload: PAYLOAD,
+      enumerationSource: 'allowlist',
+      quorumThreshold: input.quorumThreshold ?? 1,
+      onEnded: (missingPeers) => { ended.push([...missingPeers]); },
+    });
+    return { q, ended };
+  }
+
+  it('reports the members that never acknowledged when the hard deadline reaps the record', () => {
+    const now = { t: 0 };
+    const { q, ended } = trackEnded(now, { expectedMembers: ['curator', 'member'] });
+    q.onAck('op-ended', 'member');
+    now.t = 5 * 60_000;
+    q.tick();
+    expect(q.inspect('op-ended')).toBeUndefined();
+    expect(ended).toEqual([['curator']]);
+    q.tick();
+    expect(ended).toHaveLength(1);
+  });
+
+  it('reports nobody when every member acknowledged, and leaves out a dropped member', () => {
+    const now = { t: 0 };
+    const { q, ended } = trackEnded(now, { expectedMembers: ['curator', 'member', 'gone'] });
+    q.dropPeer('op-ended', 'gone');
+    q.onAck('op-ended', 'member');
+    expect(ended).toEqual([]);
+    q.onAck('op-ended', 'curator');
+    expect(ended).toEqual([[]]);
+  });
+
+  it('reports the members a quorum below one left out when it completes', () => {
+    const now = { t: 0 };
+    const { q, ended } = trackEnded(now, { expectedMembers: ['a', 'b'], quorumThreshold: 0.5 });
+    q.onAck('op-ended', 'a');
+    expect(ended).toEqual([['b']]);
+  });
+
+  it('reports nobody when every member was dropped, and survives a callback that throws', () => {
+    const q = makeQuorum();
+    const ended: string[][] = [];
+    q.track({
+      shareOperationId: 'op-throws',
+      cgId: 'cg-1',
+      expectedMembers: ['only'],
+      payload: PAYLOAD,
+      enumerationSource: 'allowlist',
+      quorumThreshold: 1,
+      onEnded: (missingPeers) => {
+        ended.push([...missingPeers]);
+        throw new Error('caller failed');
+      },
+    });
+    expect(() => q.dropPeer('op-throws', 'only')).not.toThrow();
+    expect(ended).toEqual([[]]);
+    expect(q.stats()).toMatchObject({ pending: 0, deadlineExpired: 1 });
+  });
+});
