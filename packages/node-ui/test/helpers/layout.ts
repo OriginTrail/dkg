@@ -4,7 +4,8 @@
 // over the UI and over deliberate mistakes.
 import postcss from 'postcss';
 import ts from 'typescript';
-import { classNames, parseTsx, tagName, walkJsx, type Jsx } from '../../scripts/jsx.mjs';
+import { isSharedButton } from '../../scripts/design-core.mjs';
+import { classNames, classText, parseTsx, tagName, walkJsx, type Jsx } from '../../scripts/jsx.mjs';
 
 /** A file as the rules read it: its place in src/ui, and its text. */
 export interface Source { file: string; text: string }
@@ -32,26 +33,65 @@ function cssRules(sources: Source[]): Rule[] {
   return out;
 }
 
-/** The classes on the element a selector styles, not on its ancestors or in :not(). */
-function subjectClasses(selector: string): string[] {
-  const plain = selector.replace(/:not\([^)]*\)/g, '');
-  let depth = 0; let start = 0;
-  for (let i = 0; i < plain.length; i++) {
-    if (plain[i] === '(' || plain[i] === '[') depth++;
-    else if (plain[i] === ')' || plain[i] === ']') depth--;
-    else if (!depth && /[\s>+~]/.test(plain[i]!)) start = i + 1;
+/** One element's part of a selector: the classes it must have, and those it must not. */
+interface Compound { has: string[]; not: string[] }
+
+/** Splits at `at` outside brackets. */
+function splitTop(text: string, at: RegExp): string[] {
+  const parts = ['']; let depth = 0;
+  for (const ch of text) {
+    if (ch === ')' || ch === ']') depth--;
+    if (!depth && at.test(ch)) parts.push('');
+    else parts[parts.length - 1] += ch;
+    if (ch === '(' || ch === '[') depth++;
   }
-  return [...plain.slice(start).matchAll(/\.([\w-]+)/g)].map((m) => m[1]!);
+  return parts;
 }
 
-interface Element { file: string; line: number; node: Jsx; tag: string; classes: string[] }
+/** A selector with each :is() and :where() written out, one selector per choice. */
+function choices(selector: string): string[] {
+  const open = /:(?:is|where)\(/.exec(selector);
+  if (!open) return [selector];
+  const start = open.index + open[0].length;
+  let end = start;
+  for (let depth = 1; end < selector.length; end++) {
+    if (selector[end] === '(') depth++;
+    else if (selector[end] === ')' && --depth === 0) break;
+  }
+  return splitTop(selector.slice(start, end), /,/).flatMap((c) => choices(selector.slice(0, open.index) + c.trim() + selector.slice(end + 1)));
+}
+
+/** A selector's parts, the styled element last. What's inside :has() is about other elements, so it's left out. */
+function compounds(selector: string): Compound[] {
+  return splitTop(selector, /[\s>+~]/).filter(Boolean).map((part) => {
+    const not = [...part.matchAll(/:not\(([^)]*)\)/g)].flatMap((m) => /^\.[\w-]+$/.test(m[1]!) ? [m[1]!.slice(1)] : []);
+    return { has: [...part.replace(/:[\w-]+\([^)]*\)/g, '').matchAll(/\.([\w-]+)/g)].map((m) => m[1]!), not };
+  });
+}
+
+/**
+ * Whether a selector styles this element, by the classes on the element itself. A class it
+ * shares with others, such as `active`, isn't enough for a selector that names a place
+ * (`.menu .active`): then the element has to be in that place too.
+ */
+function styles(selector: string, e: Element, shared: ReadonlySet<string>): boolean {
+  return choices(selector).some((choice) => {
+    const parts = compounds(choice);
+    const own = parts.pop();
+    if (!own?.has.length || !own.has.every((c) => e.classes.includes(c)) || own.not.some((c) => e.classes.includes(c))) return false;
+    if (!own.has.every((c) => shared.has(c))) return true;
+    return parts.every((part) => part.has.every((c) => e.around.has(c)));
+  });
+}
+
+interface Element { file: string; line: number; node: Jsx; tag: string; classes: string[]; /** The classes on the elements around it in its file. */ around: ReadonlySet<string> }
 
 function elements(sources: Source[]): Element[] {
   const out: Element[] = [];
   for (const { file, text } of sources.filter(isTsx)) {
     const tree = parseTsx(text, file);
-    walkJsx(tree, (node) => {
-      out.push({ file, line: tree.getLineAndCharacterOfPosition(node.getStart(tree)).line + 1, node, tag: tagName(node), classes: classNames(node) });
+    walkJsx(tree, (node, ancestors) => {
+      out.push({ file, line: tree.getLineAndCharacterOfPosition(node.getStart(tree)).line + 1, node, tag: tagName(node), classes: classNames(node), around: new Set(ancestors.flatMap(classNames)) });
     });
   }
   return out;
@@ -60,23 +100,36 @@ function elements(sources: Source[]): Element[] {
 /** An element's name in a finding: its classes, or its tag when it has none. */
 const named = (e: Element) => `${e.file}: <${e.tag}${e.classes.length ? ` ${e.classes.join(' ')}` : ''}>`;
 
-/** The components that draw a card; a class on one is a class on the card. */
-const CARDS = new Set(['Card', 'StatTile']);
+const isSurface = (classes: readonly string[]) => classes.includes('ds-card') || classes.includes('ds-card-nested');
+
+/**
+ * The components that draw a surface and put the className they're given on it, such as
+ * <Card> and <EmptyState>, with the classes they add: a class on one is a class on the card.
+ */
+function surfaceComponents(all: Element[]): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  for (const e of all) {
+    if (!isSurface(e.classes) || !/(?<![\w.'"`-])className(?![\w-])/.test(classText(e.node))) continue;
+    for (let n: ts.Node | undefined = e.node; n; n = n.parent) {
+      const name = ts.isFunctionDeclaration(n) || ts.isVariableDeclaration(n) ? n.name?.getText() : undefined;
+      if (name && /^[A-Z]/.test(name)) { out.set(name, e.classes); break; }
+    }
+  }
+  return out;
+}
 
 /** A card pads with --pad-card or --pad-compact, and what sits inside one with --pad-nested or --pad-nested-sm; 0 when its parts pad themselves. */
 export function cardPadding(sources: Source[]): Finding[] {
-  const card = new Set(['ds-card']);
-  const nested = new Set(['ds-card-nested']);
-  for (const { tag, classes } of elements(sources)) {
-    if (CARDS.has(tag) || classes.includes('ds-card')) classes.forEach((c) => card.add(c));
-    if (tag === 'Note' || classes.includes('ds-card-nested')) classes.forEach((c) => nested.add(c));
-  }
-  return cssRules(sources).filter((r) => !r.selector.includes('::')).flatMap((r) => {
-    const classes = subjectClasses(r.selector);
-    // A menu shares the nested corners, but pads its rows instead.
-    const isNested = classes.some((c) => nested.has(c)) && !classes.some((c) => /-(menu|popover)$/.test(c));
-    const isCard = classes.some((c) => card.has(c)) && !/:not\(\.ds-card(-stack)?\)/.test(r.selector);
-    if (!isNested && !isCard) return [];
+  const written = elements(sources);
+  const components = surfaceComponents(written);
+  const all = written.map((e) => ({ ...e, classes: [...(components.get(e.tag) ?? []), ...e.classes] }));
+  // A menu shares the nested corners, but pads its rows instead.
+  const surfaces = all.filter((e) => isSurface(e.classes) && !e.classes.some((c) => /-(menu|popover)$/.test(c)));
+  const shared = new Set(all.filter((e) => !isSurface(e.classes)).flatMap((e) => e.classes));
+  return cssRules(sources).filter((r) => !r.selector.includes('::') && r.decls.some((d) => /^padding(-|$)/.test(d.prop))).flatMap((r) => {
+    const styled = surfaces.filter((e) => styles(r.selector, e, shared));
+    if (!styled.length) return [];
+    const isNested = styled.some((e) => e.classes.includes('ds-card-nested'));
     const allowed = isNested ? /^(0|var\(--pad-nested(-sm)?\))$/ : /^(0|var\(--pad-(card|compact)\))$/;
     return r.decls.filter((d) => /^padding(-|$)/.test(d.prop) && !allowed.test(d.value)).map((d) => ({
       id: `${r.file}: ${r.selector} { ${d.prop}: ${d.value} }`, line: r.line,
@@ -91,12 +144,9 @@ export function tables(sources: Source[]): Finding[] {
     .map((e) => ({ id: named(e), line: e.line, use: 'add the data-table class, inside a ds-table-scroll, with column headings' }));
 }
 
-/** The shared classes that give a <button> its look. */
-const BUTTON_LOOK = /^ds-(btn|tab|seg-item|filter|toggle|row-open|entity-chip|crumb)$/;
-
 /** Every <button> takes its look from the system. */
 export function bareButtons(sources: Source[]): Finding[] {
-  return elements(sources).filter((e) => e.tag === 'button' && !e.classes.some((c) => BUTTON_LOOK.test(c)))
+  return elements(sources).filter((e) => e.tag === 'button' && !isSharedButton(e.classes))
     .map((e) => ({ id: named(e), line: e.line, use: 'use <Button>, or ds-btn with ds-ghost or ds-link when it reads as text' }));
 }
 
@@ -105,8 +155,9 @@ const FIGURE = /^(fmtTrac\w*|fmtUsd\w*|fmtAt|fmtTime\w*|relAt|formatNumber|forma
 
 /** Mono is for identifiers, queries and code: a figure in it reads as one of those. */
 export function monoFigures(sources: Source[]): Finding[] {
-  const mono = new Set(cssRules(sources).filter((r) => r.decls.some((d) => /^font(-family)?$/.test(d.prop) && d.value.includes('--font-mono'))).flatMap((r) => subjectClasses(r.selector)));
-  return elements(sources).filter((e) => e.classes.some((c) => mono.has(c)) && ts.isJsxElement(e.node) && callsIn(e.node, true).some((c) => FIGURE.test(c.name)))
+  const mono = cssRules(sources).filter((r) => r.decls.some((d) => /^font(-family)?$/.test(d.prop) && d.value.includes('--font-mono')));
+  const none = new Set<string>();
+  return elements(sources).filter((e) => mono.some((r) => styles(r.selector, e, none)) && ts.isJsxElement(e.node) && callsIn(e.node, true).some((c) => FIGURE.test(c.name)))
     .map((e) => ({ id: named(e), line: e.line, use: 'figures use the interface type with tabular numbers (ds-num, mkt-figure); keep mono for the identifier beside them' }));
 }
 

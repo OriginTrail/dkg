@@ -5,7 +5,6 @@ export const KNOWN = {
   // Cards and nested surfaces with a padding of their own.
   cardPadding: [
     'styles/02-shell-header.css: .v10-stale-banner { padding: var(--space-4) var(--space-12) }',
-    'styles/04-right-core.css: .v10-agent-subtab-group.active > .v10-agent-subtab.active { padding-right: var(--space-8) }',
     'styles/13-modals-import.css: .v10-import-dropzone { padding: var(--space-24) }',
     'styles/14-memory-layer.css: .v10-mlv-node-panel { padding: var(--space-16) var(--space-16) }',
     'styles/15-trust-vm.css: .v10-empty-state.v10-vm-empty-state { padding: var(--space-16) }',
@@ -16,8 +15,6 @@ export const KNOWN = {
     'styles/16-genui-graphview.css: .v10-genui-vm-panel { padding: var(--space-12) var(--space-16) }',
     'styles/17-layer-switcher.css: .v10-empty-state { padding: var(--space-24) }',
     'styles/17-layer-switcher.css: .v10-empty-state.compact { padding: var(--space-16) }',
-    'styles/19-entities-layer-detail.css: .v10-entity-list.empty { padding: var(--space-32) var(--space-16) }',
-    'styles/19-entities-layer-detail.css: .v10-layer-widgets-strip.empty { padding: var(--space-24) var(--space-16) }',
     'styles/23-agent-activity-profile.css: .v10-agent-profile-stat { padding: var(--space-6) var(--space-12) }',
     'styles/24-memory-stack-identity-primer.css: .v10-memstack-cell { padding: var(--space-12) var(--space-12) }',
     'styles/24-memory-stack-identity-primer.css: .v10-memstack-empty { padding: var(--space-32) 0 }',
@@ -127,7 +124,6 @@ export const KNOWN = {
   monoFigures: [
     'components/Modals/FilePreviewModal.tsx: <span v10-file-preview-meta-item>',
     'components/Modals/ImportFilesModal.tsx: <span v10-import-file-size>',
-    'components/OnChainProvenanceCard.tsx: <span v10-vm-identity-val>',
     'components/Workspace/WireWorkspacePanel.tsx: <pre v10-wire-pre>',
     'pages/Operations.tsx: <span mono obs-meta>',
     'pages/Settings.tsx: <span mono settings-meta>',

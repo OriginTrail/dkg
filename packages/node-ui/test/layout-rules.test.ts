@@ -77,8 +77,25 @@ describe('layout rules catch the mistake they are for', () => {
     expect(cardPadding(page('<div className="ds-card-nested sort-menu" />', '.sort-menu { padding: var(--space-4); }'))).toEqual([]);
   });
 
-  it('a padding put on <Card> or <Note>, which pad themselves', () => {
-    expect(ids(cardPadding(page('<Card className="gate" /><Note className="tip" />', '.gate { padding: var(--space-24); } .tip { padding: var(--space-4); } .gate:not(.ds-card-stack) { padding: var(--space-4); }')))).toHaveLength(2);
+  it('a padding put on a component that draws a card: <Card>, <Note> or <EmptyState>', () => {
+    const components = ui.filter((s) => /\/(Card|Note|ContextGraphPrimitives)\.tsx$/.test(s.file));
+    const found = (tsx: string, css: string) => ids(cardPadding([...components, ...page(tsx, css)]));
+    expect(found('<EmptyState className="none" />', '.none { padding: var(--space-24); }')).toHaveLength(1);
+    expect(found('<Card className="gate" /><Note className="tip" />', '.gate { padding: var(--space-24); } .tip { padding: var(--space-4); } .gate:not(.ds-card-stack) { padding: var(--space-4); }')).toHaveLength(2);
+  });
+
+  it('a class a card shares with other elements doesn\'t make them cards', () => {
+    const tsx = '<div className="ds-card-nested profile active text-quiet" /><nav className="tabs"><button className="ds-tab sub active text-quiet" /></nav>';
+    const css = '.tabs .sub.active { padding: var(--space-8); } .tabs .active { padding: var(--space-8); } .tabs > .text-quiet { padding: var(--space-4); }';
+    expect(cardPadding(page(tsx, css))).toEqual([]);
+    expect(ids(cardPadding(page(tsx, '.profile.active { padding: var(--space-8); }')))).toHaveLength(1);
+    // With no place named it styles the card too, and so it does when the card is in that place.
+    expect(ids(cardPadding(page(tsx, '.active { padding: var(--space-8); }')))).toHaveLength(1);
+    expect(ids(cardPadding(page('<nav className="tabs"><div className="ds-card active" /></nav><i className="active" />', css)))).toEqual(['page.css: .tabs .active { padding: var(--space-8) }']);
+  });
+
+  it('a card named inside :is()', () => {
+    expect(ids(cardPadding(page('<div className="ds-card offer" />', '.x :is(.row, .offer) { padding: var(--space-24); }')))).toHaveLength(1);
   });
 
   it('a table without the shared look', () => {

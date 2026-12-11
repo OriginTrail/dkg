@@ -349,10 +349,18 @@ const CARD_BASES = new Set(['ds-card', 'ds-card-nested']);
 /** <Badge> and <LayerBadge>, <Count> and <ContextGraphChip> (components/ds/Badge.tsx, ContextGraphChip.tsx). */
 const LABEL_BASES = new Set(['ds-badge', 'ds-count', 'ds-entity-chip']);
 
+/**
+ * The shared classes a <button> can take its look from. The mock-up check below and the
+ * check on shipped code (test/layout-rules.test.ts) both ask here.
+ */
+const BUTTON_BASES = new Set(['ds-btn', 'ds-tab', 'ds-seg-item', 'ds-filter', 'ds-toggle', 'ds-row-open', 'ds-entity-chip', 'ds-crumb']);
+/** @param {readonly string[]} classes @returns {boolean} */
+export const isSharedButton = (classes) => classes.some((c) => BUTTON_BASES.has(c));
+
 /** @type {{ flags: (t: Tag) => boolean, use: string }[]} */
 const COMPONENT_RULES = [
   {
-    flags: (t) => t.name === 'button' && !t.classes.some((c) => /^ds-(btn|tab|seg-item|filter)$/.test(c)),
+    flags: (t) => t.name === 'button' && !isSharedButton(t.classes),
     use: '<Button> (or class="ds-btn"), see DESIGN.md, Button',
   },
   {
