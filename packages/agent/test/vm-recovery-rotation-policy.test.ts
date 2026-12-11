@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { VmRecoveryRotationPolicy, type VmRecoveryRotationTarget } from '../src/vm-recovery-rotation-policy.js';
 
 function fixture(clock: { now: number }, maxEntries = 1000) {
-  return new VmRecoveryRotationPolicy(new Map(), { now: () => clock.now, closed: () => false,
+  return new VmRecoveryRotationPolicy({ now: () => clock.now, closed: () => false,
     peerId: () => 'local-peer', maxEntries, baseBackoffMs: 60_000, maxBackoffMs: 600_000 });
 }
 function vmRecoveryTarget(localCgId: string, ordinal: number, kaId = String(ordinal)): VmRecoveryRotationTarget {

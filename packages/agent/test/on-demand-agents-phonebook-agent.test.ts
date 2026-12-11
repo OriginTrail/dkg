@@ -336,11 +336,11 @@ describe('on-demand agents phonebook on a fresh Edge', () => {
     });
     const now = Date.now();
     for (const target of edge.targets) {
-      edge.internals.vmReconcileRotationState.set(edge.internals.vmReconcileRotationPolicy().slotKey(target), {
+      Object.assign(edge.internals.vmReconcileRotationPolicy.prepare(target, [CORE], now).record!, {
         localCgId: CG,
         onChainCgId: target.onChainCgId,
         ordinal: target.ordinal,
-        fingerprint: edge.internals.vmReconcileRotationPolicy().fingerprint(target),
+        fingerprint: edge.internals.vmReconcileRotationPolicy.fingerprint(target),
         phase: 'backoff',
         backoffKind: 'clean-absence',
         candidatePeerIds: new Set([CORE]),
@@ -535,9 +535,9 @@ describe('on-demand agents phonebook on a fresh Edge', () => {
     const edge = await createFreshEdge('PhonebookRescheduleState');
     agents.push(edge.agent);
     const target = edge.targets[0]!;
-    const slotKey = edge.internals.vmReconcileRotationPolicy().slotKey(target);
+    const slotKey = edge.internals.vmReconcileRotationPolicy.slotKey(target);
     edge.internals.subscribedContextGraphs.set(CG, { subscribed: true, synced: false, syncMode: 'always-on' });
-    edge.internals.vmReconcileRotationState.set(slotKey, {
+    Object.assign(edge.internals.vmReconcileRotationPolicy.prepare(target, [CORE], Date.now()).record!, {
       localCgId: CG,
       onChainCgId: target.onChainCgId,
       ordinal: target.ordinal,
@@ -557,7 +557,7 @@ describe('on-demand agents phonebook on a fresh Edge', () => {
 
     edge.agent.scheduleVmRecoveryForResolvedCurators([CG, 'not-subscribed']);
 
-    expect(edge.internals.vmReconcileRotationState.has(slotKey)).toBe(false);
+    expect(edge.internals.vmReconcileRotationPolicy.inspection.has(slotKey)).toBe(false);
     expect(edge.internals.readVmReconcileActiveFetchCooldown(CG)).toBeUndefined();
     expect(edge.internals.vmReconcileCuratorPeersByCg.has(CG)).toBe(false);
     expect(edge.scheduling.releaseLiveHold).toHaveBeenCalledWith(CG);

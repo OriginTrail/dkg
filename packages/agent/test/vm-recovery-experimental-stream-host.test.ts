@@ -162,7 +162,7 @@ describe('experimental public Core streaming recovery host', () => {
     for (let attempt = 0; attempt < 3; attempt += 1) {
       h.internals.vmReconcileTransportBudgetPolicy.recordAdmitted(h.targets[1]!, older);
     }
-    h.internals.vmReconcileRotationState.clear();
+    h.internals.vmReconcileRotationPolicy.clear();
     expect(h.internals.vmReconcileTransportBudgetPolicy.attemptOrdinal(h.targets[1]!, older)).toBe(3);
     await h.run();
     expect(h.attemptTimeouts.some((attempt) => attempt.peerId === older
@@ -190,8 +190,7 @@ describe('experimental public Core streaming recovery host', () => {
     for (let pass = 0; pass < 4; pass += 1) {
       // The absence-proof record can expire or be evicted between sweeps; the
       // admitted physical-attempt cadence remains independent of that record.
-      h.internals.vmReconcileRotationState.clear();
-      h.internals.vmReconcileRotationAdmissionCursorByCg.set(cg, 0);
+      h.internals.vmReconcileRotationPolicy.clear();
       h.internals.clearVmReconcileActiveFetchCooldown(cg);
       await h.run();
     }
@@ -218,7 +217,7 @@ describe('experimental public Core streaming recovery host', () => {
     expect(result.outcomes.size).toBe(11); expect(result.continuationOrdinal).toBe(11);
     expect(h.internals.preferredSyncPeers.get(cg)).toBe(older);
     for (const ordinal of [11, 12]) {
-      const record = h.internals.vmReconcileRotationState.get(h.internals.vmReconcileRotationPolicy().slotKey(h.targets[ordinal]!))!;
+      const record = h.internals.vmReconcileRotationPolicy.inspection.get(h.internals.vmReconcileRotationPolicy.slotKey(h.targets[ordinal]!))!;
       expect([...record.candidatePeerIds]).toEqual([older, core]);
       expect(record.attemptedPeerIds.size).toBe(0); expect(record.cleanAbsentPeerIds.size).toBe(0);
     }
@@ -360,8 +359,8 @@ async function streamHolderHarness(options: {
         h.targets.filter(target => !h.recovered.has(target.ordinal)), 100, () => true);
       return asked.slice(before);
     },
-    record: (ordinal: number) => h.internals.vmReconcileRotationState.get(
-      h.internals.vmReconcileRotationPolicy().slotKey(h.targets[ordinal]!)),
+    record: (ordinal: number) => h.internals.vmReconcileRotationPolicy.inspection.get(
+      h.internals.vmReconcileRotationPolicy.slotKey(h.targets[ordinal]!)),
     /** The peers asked for one target, in order. */
     askedFor: (ordinal: number) => h.fetched.filter(({ uals }) => uals.includes(h.targets[ordinal]!.ual)).map(({ peerId }) => peerId),
     setbackLines: () => info.mock.calls.map(([, message]) => String(message))

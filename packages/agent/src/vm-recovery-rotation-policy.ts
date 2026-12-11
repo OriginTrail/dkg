@@ -62,7 +62,19 @@ interface RotationOptions {
 
 /** Bounded process-local rotation evidence. Network and chain work remain with the host. */
 export class VmRecoveryRotationPolicy {
-  constructor(private readonly records: Map<string, VmReconcileRotationRecord>, private readonly options: RotationOptions, private readonly admissionCursors = new Map<string, number>()) {}
+  private readonly records = new Map<string, VmReconcileRotationRecord>();
+  private readonly admissionCursors = new Map<string, number>();
+  readonly inspection: Pick<ReadonlyMap<string, Readonly<VmReconcileRotationRecord>>, 'size' | 'get' | 'has' | 'values' | 'entries'>;
+
+  constructor(private readonly options: RotationOptions) {
+    const records = this.records;
+    // A live inspection surface exposes no map mutation operations.
+    this.inspection = Object.freeze({
+      get size() { return records.size; },
+      get: (key: string) => records.get(key), has: (key: string) => records.has(key),
+      values: () => records.values(), entries: () => records.entries(),
+    });
+  }
 
   /** Snapshot admission before network work; finish once the authoritative roster is known. */
   beginBatch(currentTargets: readonly VmRecoveryRotationTarget[], observedCandidatePeerIds: readonly string[]): {
