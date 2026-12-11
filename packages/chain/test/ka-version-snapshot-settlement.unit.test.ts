@@ -5,6 +5,7 @@
  * requests. This drives the actual snapshot, vendored ABI and canonical ethers
  * providers against loopback servers; only Hub initialization is bypassed.
  */
+import type { ServerResponse } from 'node:http';
 import { Contract, Interface, ZeroAddress, type JsonRpcProvider } from 'ethers';
 import { describe, expect, it } from 'vitest';
 import { EVMChainAdapter } from '../src/evm-adapter.js';
@@ -16,6 +17,8 @@ import {
   createLoopbackJsonRpcTestHarness,
   sendJsonRpcError,
   sendJsonRpcResult,
+  type LoopbackJsonRpcRequest,
+  type LoopbackJsonRpcTestHarness,
 } from './loopback-rpc-harness.js';
 
 const KA_ID = 7n;
@@ -53,6 +56,66 @@ function resultFor(method: string): string {
   }
 }
 
+interface SnapshotEndpointOptions {
+  onDispatch?: () => void;
+  block?: (tag: unknown) => ReturnType<typeof blockResult>;
+  onCall?: (
+    method: string,
+    request: LoopbackJsonRpcRequest,
+    response: ServerResponse,
+  ) => boolean | Promise<boolean>;
+}
+
+function startSnapshotEndpoint(
+  harness: LoopbackJsonRpcTestHarness,
+  options: SnapshotEndpointOptions = {},
+) {
+  return harness.start(async (request, response) => {
+    options.onDispatch?.();
+    if (request.method === 'eth_chainId') {
+      sendJsonRpcResult(response, request, CHAIN_ID_HEX);
+      return;
+    }
+    if (request.method === 'eth_getBlockByNumber') {
+      sendJsonRpcResult(response, request, options.block?.(request.params[0]) ?? blockResult());
+      return;
+    }
+    if (request.method !== 'eth_call') throw new Error(`Unexpected RPC ${request.method}`);
+    const call = request.params[0] as { data: string };
+    const method = iface.parseTransaction({ data: call.data })!.name;
+    if (await options.onCall?.(method, request, response)) return;
+    sendJsonRpcResult(response, request, resultFor(method));
+  });
+}
+
+function snapshotAdapter(
+  primaryUrl: string,
+  fallbackUrl: string,
+  options: { finalityConfirmations: number; staticNetwork?: boolean; rpcRequestAdmission?: RpcRequestGovernor },
+) {
+  const adapter = new EVMChainAdapter({
+    rpcUrl: primaryUrl,
+    rpcUrls: [primaryUrl, fallbackUrl],
+    // Public local development key; the loopback endpoints implement reads only.
+    privateKey: '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80',
+    hubAddress: `0x${'11'.repeat(20)}`,
+    chainId: 'evm:31337',
+    staticNetwork: false,
+    ...options,
+  });
+  // Bypass Hub setup only. All tuple reads still use actual ethers providers.
+  const mutable = adapter as unknown as {
+    initialized: boolean;
+    providers: JsonRpcProvider[];
+    contracts: { knowledgeAssetStorage: Contract };
+    rebindContract: (contract: Contract, provider: JsonRpcProvider) => Contract;
+    ensureConfiguredStaticChainIdValidated: (provider: JsonRpcProvider) => Promise<bigint>;
+  };
+  mutable.initialized = true;
+  mutable.contracts.knowledgeAssetStorage = new Contract(KAS_ADDRESS, ABI, mutable.providers[0]);
+  return { adapter, mutable };
+}
+
 describe('coherent snapshot tuple settlement over real HTTP', () => {
   it('keeps a failed tuple under its deadline until a hung sibling is cancelled before recovery completes', async () => {
     const harness = createLoopbackJsonRpcTestHarness();
@@ -64,65 +127,30 @@ describe('coherent snapshot tuple settlement over real HTTP', () => {
     const fallbackMethods: string[] = [];
 
     try {
-      const primary = await harness.start(async (request, response) => {
-        if (request.method === 'eth_chainId') {
-          sendJsonRpcResult(response, request, CHAIN_ID_HEX);
-          return;
-        }
-        if (request.method === 'eth_getBlockByNumber') {
-          sendJsonRpcResult(response, request, blockResult());
-          return;
-        }
-        if (request.method !== 'eth_call') throw new Error(`Unexpected RPC ${request.method}`);
-        const call = request.params[0] as { data: string };
-        const method = iface.parseTransaction({ data: call.data })!.name;
-        primaryMethods.push(method);
-        if (method === 'getKnowledgeAssetUpdateContext') {
-          response.once('close', () => { if (!response.writableEnded) hungAborts += 1; });
-          markHungStarted();
-          return; // A real physical request remains open until its attempt is cancelled.
-        }
-        if (method === 'getLatestMerkleRoot') {
-          // Ensure the sibling really reached HTTP before the fast failed slot
-          // rejects. Returning an immediate error without this handshake could
-          // race the sibling's dispatch and fail to demonstrate abandonment.
-          await hungStarted;
-          sendJsonRpcError(response, request, 3, 'execution reverted: unusable pinned state', '0x');
-          return;
-        }
-        sendJsonRpcResult(response, request, resultFor(method));
+      const primary = await startSnapshotEndpoint(harness, {
+        async onCall(method, request, response) {
+          primaryMethods.push(method);
+          if (method === 'getKnowledgeAssetUpdateContext') {
+            response.once('close', () => { if (!response.writableEnded) hungAborts += 1; });
+            markHungStarted();
+            return true; // A physical request stays open until its attempt is cancelled.
+          }
+          if (method === 'getLatestMerkleRoot') {
+            // Wait for the sibling to reach HTTP before the fast slot fails.
+            await hungStarted;
+            sendJsonRpcError(response, request, 3, 'execution reverted: unusable pinned state', '0x');
+            return true;
+          }
+          return false;
+        },
       });
-      const fallback = await harness.start((request, response) => {
-        if (request.method === 'eth_chainId') {
-          sendJsonRpcResult(response, request, CHAIN_ID_HEX);
-          return;
-        }
-        if (request.method === 'eth_getBlockByNumber') {
-          sendJsonRpcResult(response, request, blockResult());
-          return;
-        }
-        if (request.method !== 'eth_call') throw new Error(`Unexpected RPC ${request.method}`);
-        const call = request.params[0] as { data: string };
-        const method = iface.parseTransaction({ data: call.data })!.name;
-        fallbackMethods.push(method);
-        sendJsonRpcResult(response, request, resultFor(method));
+      const fallback = await startSnapshotEndpoint(harness, {
+        onCall(method) {
+          fallbackMethods.push(method);
+          return false;
+        },
       });
-
-      adapter = new EVMChainAdapter({
-        rpcUrl: primary.url,
-        rpcUrls: [primary.url, fallback.url],
-        // Public local development key; these loopback servers implement reads only.
-        privateKey: '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80',
-        hubAddress: `0x${'11'.repeat(20)}`,
-        chainId: 'evm:31337', staticNetwork: false, finalityConfirmations: 1,
-      });
-      const mutable = adapter as unknown as {
-        initialized: boolean;
-        providers: JsonRpcProvider[];
-        contracts: { knowledgeAssetStorage: Contract };
-      };
-      mutable.initialized = true;
-      mutable.contracts.knowledgeAssetStorage = new Contract(KAS_ADDRESS, ABI, mutable.providers[0]);
+      ({ adapter } = snapshotAdapter(primary.url, fallback.url, { finalityConfirmations: 1 }));
 
       const startedAt = performance.now();
       const snapshot = await adapter.readKnowledgeAssetVersionSnapshot(KA_ID);
@@ -175,57 +203,19 @@ describe('coherent snapshot tuple settlement over real HTTP', () => {
     const primaryMethods: string[] = [];
 
     try {
-      const primary = await harness.start((request, response) => {
-        if (request.method === 'eth_chainId') {
-          sendJsonRpcResult(response, request, CHAIN_ID_HEX);
-          return;
-        }
-        if (request.method === 'eth_getBlockByNumber') {
-          sendJsonRpcResult(response, request, blockResult());
-          return;
-        }
-        if (request.method !== 'eth_call') throw new Error(`Unexpected RPC ${request.method}`);
-        const call = request.params[0] as { data: string };
-        const method = iface.parseTransaction({ data: call.data })!.name;
-        primaryMethods.push(method);
-        if (method === 'getKnowledgeAssetUpdateContext') {
+      const primary = await startSnapshotEndpoint(harness, {
+        onCall(method, _request, response) {
+          primaryMethods.push(method);
+          if (method !== 'getKnowledgeAssetUpdateContext') return false;
           response.once('close', () => { if (!response.writableEnded) hungAborts += 1; });
           markHungStarted();
-          return; // Physical HTTP stays open; only operation cancellation can retire it promptly.
-        }
-        sendJsonRpcResult(response, request, resultFor(method));
+          return true; // Only operation cancellation can retire this open request promptly.
+        },
       });
-      const fallback = await harness.start((request, response) => {
-        if (request.method === 'eth_chainId') {
-          sendJsonRpcResult(response, request, CHAIN_ID_HEX);
-          return;
-        }
-        if (request.method === 'eth_getBlockByNumber') {
-          sendJsonRpcResult(response, request, blockResult());
-          return;
-        }
-        if (request.method !== 'eth_call') throw new Error(`Unexpected RPC ${request.method}`);
-        const call = request.params[0] as { data: string };
-        const method = iface.parseTransaction({ data: call.data })!.name;
-        sendJsonRpcResult(response, request, resultFor(method));
-      });
-
-      adapter = new EVMChainAdapter({
-        rpcUrl: primary.url,
-        rpcUrls: [primary.url, fallback.url],
-        // Public local development key; the actual servers expose reads only.
-        privateKey: '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80',
-        hubAddress: `0x${'11'.repeat(20)}`,
-        chainId: 'evm:31337', staticNetwork: false, finalityConfirmations: 1,
-      });
-      const mutable = adapter as unknown as {
-        initialized: boolean;
-        providers: JsonRpcProvider[];
-        contracts: { knowledgeAssetStorage: Contract };
-        rebindContract: (contract: Contract, provider: JsonRpcProvider) => Contract;
-      };
-      mutable.initialized = true;
-      mutable.contracts.knowledgeAssetStorage = new Contract(KAS_ADDRESS, ABI, mutable.providers[0]);
+      const fallback = await startSnapshotEndpoint(harness);
+      const fixture = snapshotAdapter(primary.url, fallback.url, { finalityConfirmations: 1 });
+      adapter = fixture.adapter;
+      const { mutable } = fixture;
       const originalRebind = mutable.rebindContract.bind(adapter);
       mutable.rebindContract = (contract, provider) => {
         const bound = originalRebind(contract, provider);
@@ -303,42 +293,22 @@ describe('coherent snapshot tuple settlement over real HTTP', () => {
     const primaryDispatchTimes: number[] = [];
     const anchorNumber = BLOCK_NUMBER - 3 + 1;
     const anchorHash = `0x${'77'.repeat(32)}`;
-    const healthy = (times: number[]) => harness.start((request, response) => {
-      times.push(performance.now());
-      if (request.method === 'eth_chainId') {
-        sendJsonRpcResult(response, request, CHAIN_ID_HEX);
-        return;
-      }
-      if (request.method === 'eth_getBlockByNumber') {
-        const latest = request.params[0] === 'latest';
-        sendJsonRpcResult(response, request, { ...blockResult(),
-          number: `0x${(latest ? BLOCK_NUMBER : anchorNumber).toString(16)}`,
-          hash: latest ? BLOCK_HASH : anchorHash });
-        return;
-      }
-      if (request.method !== 'eth_call') throw new Error(`Unexpected RPC ${request.method}`);
-      const call = request.params[0] as { data: string };
-      const method = iface.parseTransaction({ data: call.data })!.name;
-      sendJsonRpcResult(response, request, resultFor(method));
-    });
+    const block = (tag: unknown) => tag === 'latest' ? blockResult() : {
+      ...blockResult(), number: `0x${anchorNumber.toString(16)}`, hash: anchorHash,
+    };
     try {
-      const primary = await healthy(primaryDispatchTimes);
-      const fallback = await healthy([]);
-      adapter = new EVMChainAdapter({
-        rpcUrl: primary.url, rpcUrls: [primary.url, fallback.url],
-        // Public local development key; the real loopback servers implement reads only.
-        privateKey: '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80',
-        hubAddress: `0x${'11'.repeat(20)}`, chainId: 'evm:31337',
-        staticNetwork: true, finalityConfirmations: 3, rpcRequestAdmission: governor,
+      const primary = await startSnapshotEndpoint(harness, {
+        block,
+        onDispatch: () => { primaryDispatchTimes.push(performance.now()); },
       });
-      const mutable = adapter as unknown as {
-        initialized: boolean;
-        providers: JsonRpcProvider[];
-        contracts: { knowledgeAssetStorage: Contract };
-        ensureConfiguredStaticChainIdValidated: (provider: JsonRpcProvider) => Promise<bigint>;
-      };
-      mutable.initialized = true;
-      mutable.contracts.knowledgeAssetStorage = new Contract(KAS_ADDRESS, ABI, mutable.providers[0]);
+      const fallback = await startSnapshotEndpoint(harness, { block });
+      const fixture = snapshotAdapter(primary.url, fallback.url, {
+        staticNetwork: true,
+        finalityConfirmations: 3,
+        rpcRequestAdmission: governor,
+      });
+      adapter = fixture.adapter;
+      const { mutable } = fixture;
       // Populate the actual configured-chain cache via real RPC, outside the
       // measured resolution. No fake providers, clocks, governor or validation.
       await mutable.ensureConfiguredStaticChainIdValidated(mutable.providers[0]);
