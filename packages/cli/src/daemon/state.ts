@@ -1,3 +1,4 @@
+import { ContextGraphCatchupCoordinator } from './context-graph-catchup-coordinator.js';
 // Shared module-level mutable state for the split `daemon` modules.
 //
 // The original single-file `daemon.ts` kept a handful of module-level
@@ -43,6 +44,7 @@ export const DEBUG_SYNC_TRACE =
 export const daemonState: {
   /** Populated in `runDaemonInner` once the DKGAgent is ready. */
   catchupRunner: CatchupRunner | null;
+  backgroundCatchups: ContextGraphCatchupCoordinator;
   /** Set to `true` while a package or git slot update is in flight. */
   isUpdating: boolean;
   /** Most recent "is this daemon up to date?" result; polled by `/status`. */
@@ -102,6 +104,7 @@ export const daemonState: {
   openClawBridgeHealth: { ok: boolean; ts: number } | null;
 } = {
   catchupRunner: null,
+  backgroundCatchups: new ContextGraphCatchupCoordinator(),
   isUpdating: false,
   lastUpdateCheck: {
     upToDate: true,

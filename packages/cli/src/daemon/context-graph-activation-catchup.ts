@@ -148,12 +148,7 @@ export function startActivationCatchups(input: ActivationCatchupInput): () => vo
     if (typeof contextGraphId === 'string') activated(contextGraphId);
   };
 
-  agent.eventBus.on(DKGEvent.CONTEXT_GRAPH_SUBSCRIPTION_ACTIVATED, onActivated);
-  // Subscriptions the agent restored before this listener existed.
-  for (const [contextGraphId, subscription] of agent.getSubscribedContextGraphs()) {
-    if (subscription.subscribed === true && subscription.synced !== true) activated(contextGraphId);
-  }
-  return () => {
+  const stop = () => {
     stopped = true;
     unregisterProgress();
     queue.length = 0;
@@ -163,6 +158,17 @@ export function startActivationCatchups(input: ActivationCatchupInput): () => vo
     retries.clear();
     agent.eventBus.off(DKGEvent.CONTEXT_GRAPH_SUBSCRIPTION_ACTIVATED, onActivated);
   };
+  try {
+    agent.eventBus.on(DKGEvent.CONTEXT_GRAPH_SUBSCRIPTION_ACTIVATED, onActivated);
+    // Subscriptions the agent restored before this listener existed.
+    for (const [contextGraphId, subscription] of agent.getSubscribedContextGraphs()) {
+      if (subscription.subscribed === true && subscription.synced !== true) activated(contextGraphId);
+    }
+  } catch (error) {
+    stop();
+    throw error;
+  }
+  return stop;
 }
 
 /**

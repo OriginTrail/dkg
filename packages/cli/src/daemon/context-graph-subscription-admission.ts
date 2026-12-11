@@ -11,7 +11,9 @@
 // apply this rule, and answer a refused caller as they answer an id they
 // hold nothing for.
 
-import type { DKGAgent } from '@origintrail-official/dkg-agent';
+import type { ContextGraphReadAuthorityDecision, DKGAgent } from '@origintrail-official/dkg-agent';
+
+export type AllowedContextGraphSubscriptionAuthority = Extract<ContextGraphReadAuthorityDecision, { outcome: 'allowed' }>;
 
 /**
  * The read-authority decision that admits a caller to a Context Graph's
@@ -56,7 +58,7 @@ export type ContextGraphSubscriptionAdmission = Awaited<ReturnType<typeof readCo
 export async function readLocalAgentSubscriptionAdmission(
   agent: DKGAgent,
   contextGraphId: string,
-): Promise<ContextGraphSubscriptionAdmission | 'unavailable' | 'denied'> {
+): Promise<(Omit<ContextGraphSubscriptionAdmission, 'authority'> & { authority: AllowedContextGraphSubscriptionAuthority }) | 'unavailable' | 'denied'> {
   const named = await agent.findLocalAgentForContextGraph(contextGraphId).catch(() => undefined);
   const localAgents = new Map<string, string>();
   for (const address of [named, ...agent.listLocalAgents().map((local) => local.agentAddress)]) {
@@ -70,7 +72,7 @@ export async function readLocalAgentSubscriptionAdmission(
     const admission = await readContextGraphSubscriptionAdmission(agent, contextGraphId, caller)
       .catch(() => undefined);
     if (admission === undefined || admission.authority.outcome === 'unavailable') return 'unavailable';
-    if (admission.authority.outcome === 'allowed') return admission;
+    if (admission.authority.outcome === 'allowed') return { ...admission, authority: admission.authority };
   }
   return 'denied';
 }
