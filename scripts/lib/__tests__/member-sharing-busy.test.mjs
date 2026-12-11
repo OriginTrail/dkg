@@ -28,7 +28,7 @@ import { busyMember } from '../member-sharing/busy-member.mjs';
  */
 async function runCase6(t, {
   runsMs, afterwards = 'nothing', readmitRunsMs = 60_000, receivedAt, slot = 'general', lostRelease = false,
-  policy = { limit: 1, queueLimit: 0, partitioned: false }, writesTrace = true, attempts, transfers, connect = async () => {},
+  policy = { limit: 1, queueLimit: 0, partitioned: false }, writesTrace = true, attempts, transfers, connect = async () => {}, subscribeFails = false, unsubscribeFails = false, followedAfterFailure = true,
 }) {
   const dir = mkdtempSync(join(tmpdir(), 'dkg-case6-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -56,9 +56,16 @@ async function runCase6(t, {
   };
   const asked = [];
   const unsubscribed = [];
+  const followReads = [];
+  const following = new Set();
   const graphs = {
     async subscribe(node, graph) {
       attempt += 1;
+      if (attempt === 1 && subscribeFails) {
+        following.add(graph.key);
+        throw new Error('subscribe reply lost after commit');
+      }
+      following.add(graph.key);
       const plan1 = plan[Math.min(attempt, plan.length) - 1];
       const { afterwards: after = 'nothing', readmitRunsMs: again = 60_000, slot: slotOf = 'general', lostRelease: lost = false } = plan1;
       transfer = { ...plan1, endsAt: Date.now() + plan1.runsMs };
@@ -88,7 +95,15 @@ async function runCase6(t, {
       }, plan1.runsMs));
       return Date.now();
     },
-    async unsubscribe(node, graph) { unsubscribed.push(graph.key); },
+    async unsubscribe(node, graph) {
+      unsubscribed.push(graph.key);
+      if (!unsubscribeFails || !followedAfterFailure) following.delete(graph.key);
+      if (unsubscribeFails) throw new Error('unsubscribe reply lost');
+    },
+    async following(node, graph) {
+      followReads.push(graph.key);
+      return { state: following.has(graph.key) ? 'following' : 'not-following' };
+    },
   };
   const io = {
     async writeAndWatch(caseId, author, graph, sub, what, nodes) {
@@ -113,7 +128,7 @@ async function runCase6(t, {
     devnet, edges: { owner, member1, member2 }, graphs, io, report, precondition: async () => true, boundMs: 60_000, sub: 's', admitMs: 2_000,
     attempts, largeGraph, connect: async () => { dialed += 1; await connect(dialed); },
   }, pub, first);
-  return Object.assign(lines, { asked, unsubscribed, dialed });
+  return Object.assign(lines, { asked, unsubscribed, dialed, followReads });
 }
 
 const notExercised = (lines, reason) => {
@@ -262,4 +277,23 @@ test('case 6: an attempt count below one makes one attempt', async t => {
   const lines = await runCase6(t, { attempts: 0, ...tooShort, afterwards: 'pull' });
   notExercised(lines, 'the transfer gave up the slot');
   assert.equal(lines.asked.length, 0);
+});
+
+test('an unconfirmed subscribe cannot advance while the member still follows the old graph', async t => {
+  const lines = await runCase6(t, { attempts: 2, subscribeFails: true, unsubscribeFails: true });
+  assert.deepEqual(lines.asked, []);
+  assert.deepEqual(lines.unsubscribed, ['large']);
+  assert.deepEqual(lines.followReads, ['large']);
+  assert.ok(lines.some(line => line[0] === 'FAIL' && line[2].includes('cannot confirm node9 (member2) stopped following large')));
+});
+
+test('a lost unsubscribe reply permits retry only after the listing confirms cleanup', async t => {
+  const lines = await runCase6(t, {
+    attempts: 2, subscribeFails: true, unsubscribeFails: true, followedAfterFailure: false,
+    runsMs: 800, receivedAt: () => Date.now(),
+  });
+  assert.deepEqual(lines.asked, [[2, { assets: 64, triples: 2000 }]]);
+  assert.deepEqual(lines.followReads, ['large']);
+  assert.equal(lines.filter(line => line[0] === 'FAIL').length, 0);
+  assert.equal(lines.filter(line => line[0] === 'PAIR').length, 3);
 });
