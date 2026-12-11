@@ -8,7 +8,7 @@ import { mockQuietNode } from './mock-node.js';
  * preview cell's, in both themes.
  */
 
-const LOOK = ['background-color', 'border-color', 'color', 'outline-style', 'outline-color', 'outline-width', 'box-shadow'] as const;
+const LOOK = ['background-color', 'border-color', 'color', 'outline-style', 'outline-color', 'outline-width', 'box-shadow', 'text-decoration-line', 'text-decoration-color'] as const;
 
 const look = (page: Page, row: string, state: string) =>
   page.locator('table.dsp-matrix tr', { has: page.locator(`th b:text-is("${row}")`) })
@@ -36,9 +36,12 @@ for (const theme of ['dark', 'light'] as const) {
     await page.addStyleTag({ content: '*, *::before, *::after { transition: none !important; animation: none !important; }' });
 
     for (const row of ['Button: primary', 'Button: secondary', 'Button: ghost', 'Button: link', 'Button: danger', 'Button: swm', 'Button: vm', 'Tab', 'Segment', 'Filter chip', 'Context graph chip']) {
+      const rest = await look(page, row, 'Default');
       await control(page, row).hover();
       const real = await look(page, row, 'Default');
       await page.mouse.move(0, 0);
+      // A link's hover is only its underline, so the comparison below has to see it change.
+      if (row === 'Button: link') expect(real['text-decoration-color'], `${row} underline`).not.toBe(rest['text-decoration-color']);
       expect(await look(page, row, 'Hover'), `${row} hover`).toEqual(real);
     }
 
