@@ -186,7 +186,7 @@ describe('DKGQueryEngine', () => {
       expect(options).toMatchObject({
         priority: 'background',
         source: 'api.query',
-        maxResponseBytes: 8 * 1024 * 1024,
+        maxResponseBytes: 256 * 1024 * 1024,
       });
       expect(options.signal).toBeUndefined();
     }

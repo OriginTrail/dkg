@@ -181,11 +181,17 @@ describe('a caller pays for, and is bounded by, what it receives', () => {
     await inner.insert([q(visible), q(hidden)]);
     const store = new ChangelogStore(new GraphSetIndexStore(inner, { enabled }), { reservedGraphs: [hidden] });
     try {
-      expect((await readGraphInventory(store, { maxResponseBytes: bytes([visible]) })).graphs).toEqual([visible]);
-      await expect(readGraphInventory(store, { maxResponseBytes: bytes([visible]) - 1 }))
-        .rejects.toMatchObject({ code: 'STORE_RESPONSE_TOO_LARGE' });
+      const reads = [
+        async (options?: QueryOptions) => (await readGraphInventory(store, options)).graphs,
+        (options?: QueryOptions) => store.listGraphsSorted(options),
+      ];
+      for (const read of reads) {
+        expect(await read({ maxResponseBytes: bytes([visible]) })).toEqual([visible]);
+        await expect(read({ maxResponseBytes: bytes([visible]) - 1 }))
+          .rejects.toMatchObject({ code: 'STORE_RESPONSE_TOO_LARGE' });
+      }
       setCeiling(bytes([visible]) + 1);
-      await expect(readGraphInventory(store)).rejects.toMatchObject({ code: 'STORE_INTERNAL_LIMIT' });
+      for (const read of reads) await expect(read()).rejects.toMatchObject({ code: 'STORE_INTERNAL_LIMIT' });
     } finally { await store.close(); }
   });
 
