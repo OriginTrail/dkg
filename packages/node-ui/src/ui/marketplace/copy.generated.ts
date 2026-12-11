@@ -699,7 +699,7 @@ export const COPY = {
   "add.cant.select": "Not for sale: it does not return rows, and only a query that does can be sold.",
   "add.cant.view": "Not for sale: it does not run on Verifiable Memory, and only Verifiable Memory is sold.",
   "add.invokeas": "Runs as",
-  "add.test.body": "One call to the backend, as a buyer's would go. It charges nothing and lists nothing.",
+  "add.test.body": "Check that your service answers before you list it. No TRAC is spent, and buyers can't see the service yet.",
   "add.test.inputs": "Inputs (JSON list)",
   "add.test.run": "Make a test call",
   "add.test.ok": "Answered in {ms} ms: {size}",
