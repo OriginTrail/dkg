@@ -84,7 +84,7 @@ export interface DurableMetaPlan {
   readonly totalRows: number;
   /** Estimated retained heap bytes of the scalars above. */
   readonly bytesEstimate: number;
-  /** Admission of `?s` in `?g`, asked again by every page read and by the non-IRI tail read. */
+  /** Admission of `?s` in this graph, written as a constant; asked again by every page read and by the non-IRI tail read. */
   readonly admissionExpression: string;
 }
 
@@ -198,7 +198,10 @@ export async function buildDurableMetaPlan(params: {
   const rawRows = countOf(counted[0], 'the row count');
   if (rawRows > limits.maxRows) throw refuse('snapshot_rows', rawRows, limits.maxRows);
 
-  // One unsorted scan of the one metadata graph, one row per subject. Its bound
+  // One unsorted scan of the one metadata graph, one row per subject. The graph
+  // is a constant in the scan and in the admission it is filtered by: no
+  // variable stands for it anywhere in the query (see
+  // durableMetaSubjectAdmissionExpression for what was measured). Its bound
   // is twice the row cap, not the cap: the count above already refused a larger
   // graph, so the bound can only bind if the graph doubles between the two
   // reads. The same query counts the rows the scan covers, so a scan that did
@@ -212,7 +215,6 @@ export async function buildDurableMetaPlan(params: {
       { SELECT (COUNT(*) AS ?scanned) WHERE { ${scannedRows} } }
       UNION
       {
-        VALUES ?g { <${graph}> }
         { SELECT ?s (COUNT(*) AS ?count) WHERE { ${scannedRows} } GROUP BY ?s }
         FILTER${durableMetaJoinRequestExclusionExpression()}
         FILTER${filter}
@@ -316,11 +318,17 @@ function subjectIndexAt(rowsBefore: readonly number[], offset: number): number {
  * subject comes whole from one query, so a response page never mixes two
  * versions of a subject.
  *
- * The same query decides admission again, once per subject, before it reads
- * the rows: a subject that is no longer admitted comes back without rows. Its
- * row count then differs from the plan and ends the session, exactly as a
- * subject that changed size does. For a subject a promoted assertion names,
- * the question is put to the lifecycle record that named it.
+ * The same query decides admission again for the subjects it reads: a subject
+ * that is no longer admitted comes back without rows. Its row count then
+ * differs from the plan and ends the session, exactly as a subject that
+ * changed size does. For a subject a promoted assertion names, the question is
+ * put to the lifecycle record that named it.
+ *
+ * One group on purpose: the subjects, the row pattern and the admission as its
+ * filter, with the graph as a constant. The subjects then drive the read on
+ * both stores. Another spelling returns the same rows and costs more on one
+ * store. Measured on Blazegraph 2.1.5 and 2.1.6 and on Oxigraph 0.5.8 (100
+ * subjects of metadata graphs of 200,000 to 400,000 rows).
  */
 async function readPlanSubjectRows(
   store: TripleStore,
@@ -353,12 +361,9 @@ async function readPlanSubjectRows(
   };
   await read(subjects.filter((entry) => entry.namedBy === undefined), (chunk) => `
       SELECT ?s ?p ?o WHERE {
-        { SELECT ?s WHERE {
-          VALUES ?g { <${plan.graph}> }
-          VALUES ?s { ${chunk.map((entry) => `<${assertSafeIri(entry.subject)}>`).join(' ')} }
-          FILTER${plan.admissionExpression}
-        } }
+        VALUES ?s { ${chunk.map((entry) => `<${assertSafeIri(entry.subject)}>`).join(' ')} }
         GRAPH <${plan.graph}> { ?s ?p ?o }
+        FILTER${plan.admissionExpression}
       }
     `);
   await read(subjects.filter((entry) => entry.namedBy !== undefined), (chunk) =>
@@ -384,6 +389,12 @@ async function readPlanSubjectRows(
  * whole tail is read by one query and its subjects are ordered by content,
  * which does not depend on labels. Conforming writers emit IRI subjects only;
  * this serves metadata a peer ingested before that was enforced (#1921).
+ *
+ * The blank-node test is a filter of its own, ahead of the admission, and the
+ * graph is a constant: a store can then drop the rows of IRI subjects before
+ * it evaluates the admission, which is all of them in a conforming graph.
+ * Measured on Blazegraph 2.1.5 and 2.1.6 and on Oxigraph on a metadata graph
+ * of 87,000 rows.
  */
 async function readPlanBlankNodeRows(
   store: TripleStore,
@@ -392,9 +403,9 @@ async function readPlanBlankNodeRows(
 ): Promise<SyncRow[]> {
   const result = await store.query(`
     SELECT ?s ?p ?o WHERE {
-      VALUES ?g { <${plan.graph}> }
-      GRAPH ?g { ?s ?p ?o }
-      FILTER(isBlank(?s) && ${plan.admissionExpression})
+      GRAPH <${plan.graph}> { ?s ?p ?o }
+      FILTER(isBlank(?s))
+      FILTER${plan.admissionExpression}
     }
     LIMIT ${plan.blankNodeRows + 1}
   `, {

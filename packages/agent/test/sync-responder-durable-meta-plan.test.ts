@@ -859,4 +859,80 @@ describe('durable-meta session plan', () => {
       .rejects.toThrow(/sync session superseded.*non-IRI subjects: expected 2 rows, found 3/);
     await store.close();
   });
+
+  it('writes the metadata graph as a constant in every read, and reads a page in one group led by its subjects', async () => {
+    // The spelling of these reads was chosen by measurement (Blazegraph 2.1.5
+    // and 2.1.6, Oxigraph 0.5.8, metadata graphs of 200,000 to 400,000 rows):
+    // see durableMetaSubjectAdmissionExpression and readPlanSubjectRows. Other
+    // spellings are valid SPARQL with the same answer and a cost that can grow
+    // with the store on one engine, so the text itself is pinned here.
+    const cgId = 'meta-plan-query-shapes';
+    const graph = contextGraphMetaGraphUri(cgId);
+    const cgEntity = `did:dkg:context-graph:${cgId}`;
+    const q = (subject: string, predicate: string, object: string): Quad => ({ graph, subject, predicate, object });
+    const store = await storeWithDescriptors(cgId, 3);
+    await store.insert([
+      // A promoted assertion and the subject it names, a delegation of a
+      // member, a registered sub-graph and an admitted non-IRI subject, so
+      // every read of the plan runs.
+      q('urn:lifecycle:promoted', `${DKG_NS}memoryLayer`, VM),
+      q('urn:lifecycle:promoted', `${DKG_NS}assertionName`, '"notes"'),
+      q(`${cgEntity}/assertion/0xabc/notes`, `${DKG_NS}label`, '"named"'),
+      q(cgEntity, DKG_ONTOLOGY.DKG_ALLOWED_AGENT, '"0xMember"'),
+      q(`did:dkg:agent-delegation:${cgId}:0xmember`, DKG_ONTOLOGY.DKG_DELEGATION_AGENT, '"0xmember"'),
+      q(`${cgEntity}/sub`, `${DKG_NS}label`, '"registered sub-graph"'),
+      q('_:legacy', `${DKG_NS}memoryLayer`, VM),
+    ]);
+    const queries = observeQueries(store);
+    const plan = await buildDurableMetaPlan({ store, contextGraphId: cgId, registeredSubGraphNames: ['sub'], budgetKey: 'query-shapes' });
+    const rows = await readDurableMetaPlanWindow(store, plan, 0, plan.totalRows);
+    // The entity (2 rows), three descriptors, the lifecycle record (2), the
+    // subject it names, the delegation, the sub-graph and the non-IRI subject.
+    expect(rows).toHaveLength(2 + 3 * DESCRIPTOR_ROWS + 2 + 1 + 1 + 1 + 1);
+
+    expect(new Set(queries.map((query) => query.source))).toEqual(new Set([
+      'sync.responder.countDurableMetaPlanRows',
+      'sync.responder.readDurableMetaPlanSubjects',
+      'sync.responder.readDurableMetaPlanAssertionNames',
+      'sync.responder.readDurableMetaPlanAssertionSubjects',
+      'sync.responder.readDurableMetaPlanSubjectRows',
+      'sync.responder.readDurableMetaPlanBlankNodeRows',
+    ]));
+    for (const query of queries) {
+      // No variable stands for the graph, however it would be bound.
+      expect(query.sparql).not.toMatch(/GRAPH \?/);
+      expect(query.sparql).not.toMatch(/\?g\b/);
+      expect(query.sparql).toContain(`GRAPH <${graph}>`);
+    }
+
+    // The subject scan: the count of the rows scanned UNION the admitted
+    // subjects, with nothing but the grouped scan and its filters in that branch.
+    const scans = queries.filter((query) => query.source === 'sync.responder.readDurableMetaPlanSubjects');
+    expect(scans).toHaveLength(1);
+    expect(scans[0]!.sparql.startsWith(
+      `SELECT ?scanned ?s ?count WHERE { { SELECT (COUNT(*) AS ?scanned) WHERE { { SELECT ?s WHERE { GRAPH <${graph}> { ?s ?p ?o } } LIMIT `,
+    )).toBe(true);
+    expect(scans[0]!.sparql).toMatch(/\} UNION \{ \{ SELECT \?s \(COUNT\(\*\) AS \?count\) WHERE \{ .* \} GROUP BY \?s \} FILTER\(/);
+    expect(scans[0]!.sparql).not.toMatch(/\b(VALUES|BIND)\b/);
+
+    // A page of plain subjects: one group, the subjects first, the row pattern,
+    // the admission as its filter; no sub-select.
+    const pageReads = queries.filter((query) =>
+      query.source === 'sync.responder.readDurableMetaPlanSubjectRows' && !/STRENDS/.test(query.sparql));
+    expect(pageReads).toHaveLength(1);
+    expect(pageReads[0]!.sparql.startsWith('SELECT ?s ?p ?o WHERE { VALUES ?s { <')).toBe(true);
+    expect(pageReads[0]!.sparql).toContain(`> } GRAPH <${graph}> { ?s ?p ?o } FILTER(`);
+    expect(pageReads[0]!.sparql.match(/\bSELECT\b/g)).toHaveLength(1);
+    expect(pageReads[0]!.sparql.match(/\bVALUES\b/g)).toHaveLength(1);
+
+    // The non-IRI tail: the rows of the graph, the blank-node test as a filter
+    // of its own, then the admission.
+    const tail = queries.filter((query) => query.source === 'sync.responder.readDurableMetaPlanBlankNodeRows');
+    expect(tail).toHaveLength(1);
+    expect(tail[0]!.sparql.startsWith(
+      `SELECT ?s ?p ?o WHERE { GRAPH <${graph}> { ?s ?p ?o } FILTER(isBlank(?s)) FILTER(`,
+    )).toBe(true);
+    expect(tail[0]!.sparql.match(/\bSELECT\b/g)).toHaveLength(1);
+    await store.close();
+  });
 });

@@ -4,6 +4,7 @@ import {
   MemoryLayer,
   assertSafeIri,
   contextGraphDataGraphUri,
+  contextGraphMetaGraphUri,
   sparqlString,
   validateSubGraphName,
 } from '@origintrail-official/dkg-core';
@@ -25,9 +26,13 @@ const DKG_JOIN_REQUEST_SUBJECT_PREFIX = 'did:dkg:join-request:';
  * responder embed this exact expression. Keeping the active-member test here
  * prevents the two paths from independently reimplementing the allow/revoke
  * semantics as JavaScript sets versus SPARQL EXISTS clauses.
+ *
+ * `graph` is the metadata graph as a SPARQL term: a variable the embedding
+ * query binds (the default), or a constant `<iri>`.
  */
 export function durableMetaDelegationSubjectAdmissionExpression(
   contextGraphId: string,
+  graph = '?g',
 ): string {
   const cgEntity = assertSafeIri(contextGraphDataGraphUri(contextGraphId));
   const subjectPrefix = `did:dkg:agent-delegation:${contextGraphId}:`;
@@ -37,7 +42,7 @@ export function durableMetaDelegationSubjectAdmissionExpression(
   return `(
     STRSTARTS(STR(?s), ${sparqlString(subjectPrefix)})
     && EXISTS {
-      GRAPH ?g {
+      GRAPH ${graph} {
         ?s <${DKG_ONTOLOGY.DKG_DELEGATION_AGENT}> ?delegatedAgent .
         <${cgEntity}> (<${DKG_ONTOLOGY.DKG_ALLOWED_AGENT}>|<${DKG_ONTOLOGY.DKG_PARTICIPANT_AGENT}>) ?memberAgent .
         FILTER(LCASE(STR(?delegatedAgent)) = LCASE(STR(?memberAgent)))
@@ -60,9 +65,18 @@ export function durableMetaJoinRequestExclusionExpression(): string {
 }
 
 /**
- * Store-side durable-meta admission of the subject `?s` in the metadata graph
- * `?g`. Admission is decided per subject: every row of an admitted subject is
- * durable metadata.
+ * Store-side durable-meta admission of the subject `?s` in the context graph's
+ * metadata graph. Admission is decided per subject: every row of an admitted
+ * subject is durable metadata.
+ *
+ * The metadata graph is written into every pattern as a constant IRI, never as
+ * a variable the embedding query binds. The two spellings mean the same, but a
+ * store may plan them differently: with the constant, each rule is evaluated
+ * from the pattern that `?s` binds, whatever else the store holds. Measured on
+ * Blazegraph 2.1.5 and 2.1.6 and on Oxigraph 0.5.8, on metadata graphs of
+ * 200,000 to 400,000 rows of asset descriptors and of promoted named
+ * assertions, alone in the store and beside other context graphs.
+ * sync-responder-durable-meta-plan.test.ts pins the spelling.
  *
  * Every test here is an exact lookup from `?s`, so its cost follows the number
  * of subjects it is asked about. The one admission rule that is not such a
@@ -84,6 +98,7 @@ export function durableMetaSubjectAdmissionExpression(
   registeredSubGraphNames: readonly string[],
 ): string {
   const cgEntity = contextGraphDataGraphUri(contextGraphId);
+  const graph = `<${assertSafeIri(contextGraphMetaGraphUri(contextGraphId))}>`;
   const notWorking = `FILTER(?ml != ${sparqlString(MemoryLayer.WorkingMemory)})`;
   const registeredSubGraphSubjects = [...new Set(registeredSubGraphNames)]
     .filter((name) => validateSubGraphName(name).valid)
@@ -93,21 +108,21 @@ export function durableMetaSubjectAdmissionExpression(
     : '';
   return `(
         ?s = <${assertSafeIri(cgEntity)}>
-        || ${durableMetaDelegationSubjectAdmissionExpression(contextGraphId)}
+        || ${durableMetaDelegationSubjectAdmissionExpression(contextGraphId, graph)}
         ${registeredSubGraphClause}
         || STRSTARTS(STR(?s), "did:dkg:activity:")
         || EXISTS {
-             GRAPH ?g {
+             GRAPH ${graph} {
                ?s <${DKG_CONTENT_SCOPE_VERSION}> ?scopeVersion ;
                   <${DKG_STATUS}> ${sparqlString('confirmed')} .
              }
              FILTER(STR(?scopeVersion) = ${sparqlString(String(GRAPH_KA_CONTENT_SCOPE_VERSION))})
              FILTER(REGEX(STR(?s), "^did:dkg:[^/]+/0x[0-9A-Fa-f]{40}/[0-9]+$"))
            }
-        || EXISTS { GRAPH ?g { ?s <${DKG_MEMORY_LAYER}> ?ml } ${notWorking} }
-        || EXISTS { GRAPH ?g { ?agLifecycle <${DKG_ASSERTION_GRAPH}> ?s ; <${DKG_MEMORY_LAYER}> ?ml } ${notWorking} }
+        || EXISTS { GRAPH ${graph} { ?s <${DKG_MEMORY_LAYER}> ?ml } ${notWorking} }
+        || EXISTS { GRAPH ${graph} { ?agLifecycle <${DKG_ASSERTION_GRAPH}> ?s ; <${DKG_MEMORY_LAYER}> ?ml } ${notWorking} }
         || EXISTS {
-             GRAPH ?g { ?s (<${PROV_GENERATED}>|<${PROV_USED}>) ?evLifecycle . ?evLifecycle <${DKG_MEMORY_LAYER}> ?ml }
+             GRAPH ${graph} { ?s (<${PROV_GENERATED}>|<${PROV_USED}>) ?evLifecycle . ?evLifecycle <${DKG_MEMORY_LAYER}> ?ml }
              ${notWorking}
            }
       )`;
