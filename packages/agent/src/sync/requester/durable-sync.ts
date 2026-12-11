@@ -9,7 +9,7 @@ import type { DurableMetaContinuation } from './durable-meta-continuation.js';
 import type { GraphOwnedRecoveryContext } from './graph-owned-recovery.js';
 import { verifyDurablePage } from './durable-verified-page.js';
 export type { DurableMetaContinuation, DurableMetaContinuationState } from './durable-meta-continuation.js';
-import type { DurableRecoveryRoundDecision, DurableRecoveryRoundOutcome } from '../durable-recovery-round.js';
+import type { DurableResumeRejection, DurableRecoveryRoundDecision, DurableRecoveryRoundOutcome } from '../durable-recovery-round.js';
 import type { VerifiedDurableBoundary } from '../durable-recovery-boundary-seed.js';
 import type { DetailedDurableSyncResult } from './durable-sync-result.js';
 import { randomUUID } from 'node:crypto';
@@ -376,7 +376,7 @@ interface DurableGraphExecutionResult extends Omit<DurableSyncExecutionResult, '
   readonly progress: DurableSyncAccumulator;
   readonly dataStrategy?: DurableDataStrategy<unknown, {
     readonly graphScoped: boolean; readonly continuation: 'full-graph' | 'reconsider-holdings' }>;
-  readonly rejectedResumeOffset?: number;
+  readonly resumeRejection?: DurableResumeRejection;
   readonly continueFanout: boolean;
 }
 interface DurableGraphExecutionContext extends Omit<InternalDurableSyncContext, 'contextGraphIds'> {
@@ -433,8 +433,8 @@ export async function runGraphOwnedDurableSyncDetailed(
     : strategy.kind === 'held' ? { strategy: 'held' }
     : { strategy: 'exact-missing', batches: strategy.batches };
   return { result: finishDurableSync(sharedContext, graph.progress),
-    decision: graph.rejectedResumeOffset === undefined ? decision
-      : { ...decision, rejectedResumeOffset: graph.rejectedResumeOffset } };
+    decision: graph.resumeRejection === undefined ? decision
+      : { ...decision, resumeRejection: graph.resumeRejection } };
 }
 
 export async function runChallengeExactAssetFetch(
@@ -614,7 +614,7 @@ async function executeDurableGraph(
   const settlement = new DurableGraphSettlementGuard(() => {
     if (signal?.aborted) throw normalizeDurableSyncAbortReason(signal.reason);
   }, context.contentProofs);
-  let rejectedResumeOffset: number | undefined;
+  let resumeRejection: DurableResumeRejection | undefined;
   let graphDataStrategy: DurableGraphExecutionResult['dataStrategy'];
   let activePhase: 'fetch' | 'verify' | 'store' | undefined;
   let peerRespondedForContextGraph = false;
@@ -629,7 +629,7 @@ async function executeDurableGraph(
   };
 
   const finishGraph = (continueFanout = true): DurableGraphExecutionResult => ({
-    progress: accumulator, dataStrategy: graphDataStrategy, rejectedResumeOffset, continueFanout,
+    progress: accumulator, dataStrategy: graphDataStrategy, resumeRejection, continueFanout,
     ...(exactFetchDisposition ? { exactFetchDisposition } : {}),
     ...(exactResponderCapability ? { exactResponderCapability } : {}),
     // A cancelled exchange was not interrupted by its responder, whatever it saw first.
@@ -748,7 +748,7 @@ async function executeDurableGraph(
       requireCompleteSnapshot: onVerifiedFullSnapshot !== undefined,
       fetchData: createPhaseFetcher(undefined, dataPlan.kind === 'full' ? dataPlan.boundary : undefined),
       settlement, events: { peerResponded: () => { peerRespondedForContextGraph = true; },
-        rejectResume: offset => { rejectedResumeOffset = offset; } },
+        rejectResume: rejection => { resumeRejection = rejection; } },
     });
     endPhase();
     const fetchDurationMs = Date.now() - fetchStartedAt;

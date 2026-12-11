@@ -6,6 +6,7 @@ import { MemorySyncCheckpointStore, getSyncCheckpointKey } from '../src/sync/che
 import type { GraphScopedDurableManifestPlan } from '../src/sync/durable-integrity.js';
 import {
   createDurableDataRoundBoundary,
+
   DEFAULT_DURABLE_DATA_ROUND_BUDGET,
   manifestGraphsAfter,
 } from '../src/sync/requester/durable-data-round.js';
@@ -54,7 +55,7 @@ function rowsOf(index: number, count: number, literalLength = 1): Quad[] {
  * Feed one round's pages to its boundary. Each page retains `quads` and moves
  * the responder's raw offset past them and past `filtered` rows it dropped.
  */
-function roundOf(stop: (progress: SyncPageProgress) => boolean, resumedFromOffset = 0) {
+function roundOf(boundary: ReturnType<typeof createDurableDataRoundBoundary>, resumedFromOffset = 0) {
   let nextOffset = resumedFromOffset;
   let acceptedQuads = 0;
   let acceptedHeapBytesEstimate = 0;
@@ -62,7 +63,7 @@ function roundOf(stop: (progress: SyncPageProgress) => boolean, resumedFromOffse
     nextOffset += quads.length + filtered;
     acceptedQuads += quads.length;
     acceptedHeapBytesEstimate += quads.reduce((total, quad) => total + estimateQuadHeapBytes(quad), 0);
-    return stop({ resumedFromOffset, nextOffset, acceptedQuads, acceptedHeapBytesEstimate, pageQuads: quads });
+    return boundary({ resumedFromOffset, nextOffset, acceptedQuads, acceptedHeapBytesEstimate, pageQuads: quads });
   };
 }
 
@@ -259,6 +260,13 @@ describe('full-graph durable data round boundary', () => {
     const rawOffsets = [0, 1, 2, 3, ...Array.from({ length: 8 }, (_, index) => 5 + index)];
     expect(planBoundedGraphScopedDurableBatch(rows, manifestOfSizes([4, 8]), 0, 13, false, 0, rawOffsets))
       .toMatchObject({ safeNextOffset: 4, safeRawNextOffset: 4, completedGraphCount: 1 });
+  });
+
+  it('bounds a non-leading graph without borrowing the first graph allowance', () => {
+    const hard = vi.fn();
+    const page = roundOf(createDurableDataRoundBoundary({ manifest: manifestOfSizes([100, 50, 50]), budget: ROW_BUDGET, onHardLimit: hard }));
+    expect(page(rowsOf(1, 30))).toBe(true);
+    expect(hard).toHaveBeenCalledOnce();
   });
 
   it('lists the graphs with rows a round reads after its resume offset', () => {
