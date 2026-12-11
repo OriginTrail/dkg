@@ -95,7 +95,7 @@ const refuseResume: Slice = async (peerId, store) => {
   const resumedAt = store.get(dataKey(peerId))?.offset ?? 0;
   store.delete(dataKey(peerId));
   return { result: { ...createIncompleteDurableSyncResult(), failedPhases: 1 },
-    decision: { strategy: 'full', continuation: 'full-graph', rejectedResumeOffset: resumedAt } };
+    decision: { strategy: 'full', continuation: 'full-graph', resumeRejection: { manifestDigest: GENERATION, offset: resumedAt } } };
 };
 const noProgress: Slice = async () => ({ result: createIncompleteDurableSyncResult(), decision: { strategy: 'not-started' } });
 

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import type { DurableResumeRejection } from '../durable-recovery-round.js';
 import type { DurableSyncContext, DurableSyncPhaseRequest } from './durable-sync.js';
 import type { PreparedDurableMeta } from './durable-meta-phase.js';
 import type { PreparedDurableDataStrategy } from './durable-holdings-phase.js';
@@ -30,7 +31,7 @@ export async function prepareDurableDataInput(context: PreparationContext, input
   readonly requireCompleteSnapshot: boolean;
   readonly fetchData: (request: DurableSyncPhaseRequest) => Promise<SyncPageResult>;
   readonly settlement: DurableGraphSettlementGuard;
-  readonly events: { peerResponded(): void; rejectResume(offset: number): void };
+  readonly events: { peerResponded(): void; rejectResume(rejection: DurableResumeRejection): void };
 }): Promise<PreparedDurableVerificationInput> {
   const { ctx, signal, deleteCheckpoint, logInfo, logWarn } = context;
   const { contextGraphId: pid, dataGraph, metaResult, preparedMeta, dataPlan, sinceBatchId,
@@ -165,7 +166,7 @@ export async function prepareDurableDataInput(context: PreparationContext, input
         : null;
       if (!bounded && graphScopedManifest) {
         deleteCheckpoint(dataResult.checkpointKey);
-        if (dataResult.resumedFromOffset > 0) events.rejectResume(dataResult.resumedFromOffset);
+        if (dataResult.resumedFromOffset > 0) events.rejectResume({ manifestDigest: graphScopedManifest.manifestDigest, offset: dataResult.resumedFromOffset });
         throw Object.assign(
           new Error(
             `Discarding rootless durable response for "${pid}": responder and manifest coordinates cannot be reconciled`,
@@ -213,7 +214,7 @@ export async function prepareDurableDataInput(context: PreparationContext, input
       await settlement.acquire(graphScopedManifest, dataResult.resumedFromOffset, () => {
         deleteCheckpoint(dataResult.checkpointKey);
         deleteCheckpoint(metaResult.checkpointKey);
-        events.rejectResume(dataResult.resumedFromOffset);
+        events.rejectResume({ manifestDigest: graphScopedManifest.manifestDigest, offset: dataResult.resumedFromOffset });
       }, signal);
     } else settlement.releaseUnneededHoldings();
 

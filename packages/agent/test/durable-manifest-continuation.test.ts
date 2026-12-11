@@ -584,7 +584,8 @@ describe('manifest-bound durable DATA continuation', () => {
     expect(misaligned.result.complete).toBe(false);
     expect(harness.checkpointStore.get(key)).toBeUndefined();
     // The round tells the recovery owner which boundary the peer's rows refused.
-    expect('decision' in misaligned ? misaligned.decision.rejectedResumeOffset : undefined).toBe(prefix.length);
+    expect('decision' in misaligned ? misaligned.decision.resumeRejection : undefined)
+      .toEqual({ manifestDigest: established.manifestDigest, offset: prefix.length });
 
     harness.dataRequests.length = 0;
     const restarted = await harness.run({
