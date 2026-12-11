@@ -731,7 +731,9 @@ describe('bounded rootless durable progress', () => {
     const snapshot = await roundBoundary('peer-round-snapshot', async () => {});
     expect(snapshot).toBeDefined();
     expect(snapshot!(page(firstGraph.length, DEFAULT_DURABLE_DATA_ROUND_BUDGET.maxRows + 1, firstGraph))).toBe(false);
-    expect(snapshot!(page(data.length, data.length, data.slice(firstGraph.length)))).toBe(false);
+    // The same partial-page soft limit above stops a bounded round, but not a snapshot.
+    expect(snapshot!(page(data.length - 1, DEFAULT_DURABLE_DATA_ROUND_BUDGET.softRows, data.slice(firstGraph.length, -1)))).toBe(false);
+    expect(snapshot!(page(data.length, data.length, data.slice(-1)))).toBe(false);
   });
 
   it('waits for adjacent zero-public descriptors before checkpointing their shared offset', async () => {
