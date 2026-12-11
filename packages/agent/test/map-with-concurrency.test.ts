@@ -163,6 +163,11 @@ describe('mapWithConcurrency', () => {
 });
 
 describe('mapWithConcurrencyDrained', () => {
+  it.each([0, -1, NaN, Infinity, 1.5, Number.MAX_VALUE])('retains the legacy limit normalization for %s', async limit => {
+    expect(await mapWithConcurrencyDrained([3, 1, 2], limit, async n => n * 2)).toEqual([6, 2, 4]);
+    expect(await mapWithConcurrencyDrained([], limit, async () => 0)).toEqual([]);
+  });
+
   it('preserves input order and the concurrency bound', async () => {
     let inFlight = 0;
     let peak = 0;

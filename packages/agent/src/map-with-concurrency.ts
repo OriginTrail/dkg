@@ -39,31 +39,10 @@ export async function mapWithConcurrencyDrained<T, R>(
   limit: number,
   fn: (item: T, index: number) => Promise<R>,
 ): Promise<R[]> {
-  const results = Array.from<R>({ length: items.length });
+  if (items.length === 0) return [];
   const workerCount = !Number.isInteger(limit) || limit <= 0
-    ? items.length
-    : Math.min(limit, items.length);
-  let nextIndex = 0;
-  let failed = false;
-  let failure: unknown;
-  const worker = async (): Promise<void> => {
-    while (!failed) {
-      const i = nextIndex++;
-      if (i >= items.length) return;
-      try {
-        results[i] = await fn(items[i], i);
-      } catch (error) {
-        if (!failed) {
-          failed = true;
-          failure = error;
-        }
-        return;
-      }
-    }
-  };
-  await Promise.all(Array.from({ length: workerCount }, () => worker()));
-  if (failed) throw failure;
-  return results;
+    ? items.length : Math.min(limit, items.length);
+  return mapWithConcurrencyAbortAndDrain(items, workerCount, (item, index) => fn(item, index));
 }
 
 /**
