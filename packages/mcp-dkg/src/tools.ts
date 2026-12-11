@@ -1,3 +1,4 @@
+import { validateSubGraphName, validateAssertionName } from '@origintrail-official/dkg-core';
 /**
  * DKG MCP read-tool registrations. Every tool:
  *   - Takes a `DkgClient` + resolved `DkgConfig` so it can honour the
@@ -32,7 +33,7 @@ import {
 } from './sparql.js';
 import { EXISTING_CONTEXT_GRAPH_ID_DESCRIPTION } from './tools/context-graph-description.js';
 import { listContextGraphsForScope } from './tools/context-graph-scope.js';
-import { resolveWorkingMemoryAgentAddress } from './tools/working-memory-identity.js';
+import { resolveWorkingMemoryAgentAddress, unwrapAgentAddress } from './tools/working-memory-identity.js';
 import { contextGraphDisplayName } from './project-row.js';
 
 type ToolResult = {
@@ -198,6 +199,9 @@ export function registerReadTools(
           .optional()
           .describe(`${EXISTING_CONTEXT_GRAPH_ID_DESCRIPTION} Defaults to .dkg/config.yaml.`),
         subGraphName: z.string().optional().describe('Limit the query to a single sub-graph'),
+        assertionName: z.string().optional().describe('Exact assertion within working-memory view.'),
+        verifiedGraph: z.string().optional().describe('Exact graph within verifiable-memory view.'),
+        agentAddress: z.string().optional().describe('Optional WM owner; defaults to the daemon identity.'),
         view: z
           .enum(['working-memory', 'shared-working-memory', 'verifiable-memory'])
           .optional()
@@ -213,18 +217,24 @@ export function registerReadTools(
         limit: z.number().optional().describe('Row cap when rendering to markdown; does NOT modify the query'),
       },
     },
-    async ({ sparql, projectId, subGraphName, view, semantics, includeSharedMemory, includeContextGraphPartitions, includeSharedMemoryMeta, limit }): Promise<ToolResult> => {
+    async ({ sparql, projectId, subGraphName, assertionName, verifiedGraph, agentAddress: requestedAgentAddress, view, semantics, includeSharedMemory, includeContextGraphPartitions, includeSharedMemoryMeta, limit }): Promise<ToolResult> => {
       const pid = resolveProject(projectId, config);
       if (!pid) return projectErr();
+      if (subGraphName !== undefined && !validateSubGraphName(subGraphName).valid) return err('Invalid subGraphName');
+      if (assertionName !== undefined && (view !== 'working-memory' || !validateAssertionName(assertionName).valid)) return err('assertionName requires working-memory and a valid name');
+      if (verifiedGraph !== undefined && (view !== 'verifiable-memory' || !verifiedGraph.trim())) return err('verifiedGraph requires verifiable-memory and a non-empty graph');
+      if (requestedAgentAddress !== undefined && !requestedAgentAddress.trim()) return err('agentAddress must be non-empty');
       const fullSparql = sparql.startsWith('PREFIX') ? sparql : `${PREFIXES}\n${sparql}`;
       try {
         const agentAddress = view === 'working-memory'
-          ? await resolveWorkingMemoryAgentAddress(client)
+          ? requestedAgentAddress === undefined ? await resolveWorkingMemoryAgentAddress(client) : unwrapAgentAddress(requestedAgentAddress)
           : undefined;
         const result = await client.query({
           sparql: fullSparql,
           contextGraphId: pid,
           subGraphName,
+          assertionName,
+          verifiedGraph,
           view,
           semantics,
           includeSharedMemory,

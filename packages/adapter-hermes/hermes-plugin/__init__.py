@@ -895,6 +895,15 @@ DKG_SUB_GRAPH_LIST_SCHEMA = {
     },
 }
 
+def _sub_graph_scope_error(args: Dict[str, Any]) -> Optional[str]:
+    if "sub_graph_name" not in args:
+        return None
+    name = args["sub_graph_name"]
+    if not isinstance(name, str) or not name or name.startswith("_") or name in ("context", "assertion", "draft") or re.search(r'[<>"{}|^`\\\s/]', name):
+        return '"sub_graph_name" must be a non-empty, non-reserved flat name safe for IRIs.'
+    return None
+
+
 MEMORY_SEARCH_SCHEMA = {
     "name": "memory_search",
     "description": (
@@ -905,6 +914,7 @@ MEMORY_SEARCH_SCHEMA = {
         "type": "object",
         "properties": {
             "query": {"type": "string", "description": "Free-text search query."},
+            "sub_graph_name": {"type": "string", "description": "Restrict only the project memory layers to this subgraph; agent-context recall keeps its scope."},
             "limit": {"type": "integer", "description": "Max results, default 20, capped at 100."},
             "context_graph_id": {"type": "string", "description": "Optional context graph override. " + EXISTING_CONTEXT_GRAPH_ID_DESCRIPTION},
         },
@@ -1635,8 +1645,11 @@ class DKGMemoryProvider(MemoryProvider):
             return tool_error('"semantics" must be merged or per-asset.')
         if view and not _first_text(args, "context_graph_id"):
             return tool_error(f'"view: {view}" requires "context_graph_id".')
-        if view and _first_text(args, "sub_graph_name"):
-            return tool_error('"sub_graph_name" cannot be combined with view-based dkg_query routing.')
+        scope_error = _sub_graph_scope_error(args)
+        if scope_error:
+            return tool_error(scope_error)
+        if args.get("assertion_name") is not None and view != "working-memory":
+            return tool_error('"assertion_name" requires view: working-memory.')
         if args.get("agent_address") is not None and not isinstance(args.get("agent_address"), str):
             return tool_error('"agent_address" must be a string.')
         if isinstance(args.get("agent_address"), str) and not args.get("agent_address", "").strip():
@@ -1663,6 +1676,15 @@ class DKGMemoryProvider(MemoryProvider):
         return json.dumps(result)
 
     def _handle_memory_search(self, args: Dict[str, Any]) -> str:
+        scope_error = _sub_graph_scope_error(args)
+        if scope_error:
+            return tool_error(scope_error)
+        sub_graph_name = args.get("sub_graph_name")
+        project = _first_text(args, "context_graph_id") or self._context_graph
+        if sub_graph_name is not None and (not project or project == "agent-context"):
+            return tool_error('"sub_graph_name" requires a project context graph distinct from agent-context.')
+        if sub_graph_name is not None and (self._offline or not self._client):
+            return tool_error("Project subgraph recall is unavailable while the daemon is offline.")
         query = _first_text(args, "query")
         if len(query) < 2:
             return tool_error("query must be at least 2 characters.")
@@ -1698,6 +1720,7 @@ class DKGMemoryProvider(MemoryProvider):
                     sparql,
                     cg,
                     view=view,
+                    **({"sub_graph_name": sub_graph_name} if sub_graph_name is not None and cg == project_context_graph and cg != "agent-context" else {}),
                     agent_address=agent_address if view == "working-memory" else None,
                 )
                 if _client_result_failed(result):
@@ -1723,6 +1746,8 @@ class DKGMemoryProvider(MemoryProvider):
                     })
 
         if not hits and successful_queries == 0:
+            if sub_graph_name is not None:
+                return tool_error("All memory query layers failed; project subgraph recall is unavailable.")
             fallback = _cache_memory_search(query, self._cache, limit)
             fallback["scope"] = project_context_graph if project_context_graph != "agent-context" else None
             return json.dumps(fallback)

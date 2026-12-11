@@ -1,3 +1,4 @@
+import { validateSubGraphName } from '@origintrail-official/dkg-core';
 /**
  * `dkg_memory_search` — trust-weighted, multi-tier, multi-CG-fan-out
  * recall over agent-context WM/SWM/VM (and the project CG's matching
@@ -193,6 +194,7 @@ export function registerMemorySearchTool(
           .optional()
           .default(20)
           .describe('Maximum hits to return after ranking + dedup'),
+        subGraphName: z.string().optional().describe('Restrict project layers to this subgraph; agent-context recall keeps its scope.'),
         projectId: z
           .string()
           .optional()
@@ -202,7 +204,10 @@ export function registerMemorySearchTool(
           ),
       },
     },
-    async ({ query, limit, projectId }): Promise<ToolResult> => {
+    async ({ query, limit, projectId, subGraphName }): Promise<ToolResult> => {
+      if (subGraphName !== undefined && (!validateSubGraphName(subGraphName).valid || !projectId || projectId === AGENT_CONTEXT_GRAPH)) {
+        return errResult('A valid subGraphName requires a projectId distinct from agent-context.');
+      }
       const trimmed = query.trim();
       if (trimmed.length < 2) {
         return errResult('"query" is required (non-empty string, ≥2 chars).');
@@ -281,18 +286,21 @@ LIMIT ${cap}`;
             .query({
               sparql,
               contextGraphId: plan.contextGraphId,
+              ...(plan.layer.startsWith('project-') && subGraphName !== undefined ? { subGraphName } : {}),
               view: plan.view,
               agentAddress,
             })
-            .then((r) => ({ plan, bindings: r.bindings ?? [] }))
+            .then((r) => ({ plan, bindings: r.bindings ?? [], succeeded: true }))
             .catch((err) => {
               process.stderr.write(
                 `[dkg-mcp] memory-search ${plan.layer} failed (cg=${plan.contextGraphId}, view=${plan.view}): ${formatError(err)}\n`,
               );
-              return { plan, bindings: [] as Array<Record<string, unknown>> };
+              return { plan, bindings: [] as Array<Record<string, unknown>>, succeeded: false };
             }),
         ),
       );
+
+      if (!settled.some(result => result.succeeded)) return errResult('All memory query layers failed; recall is unavailable.');
 
       // Dedup by (contextGraphId, uri-or-text-hash). Keep the highest-
       // trust hit; tie-break on raw score. Source: `DkgMemoryPlugin.ts:381-433`.

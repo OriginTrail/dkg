@@ -1,0 +1,62 @@
+"""Public adapter scope validation and project-only recall fan-out."""
+import json
+import pytest
+
+
+def tool(provider, name, args):
+    return json.loads(provider.handle_tool_call(name, args))
+
+
+@pytest.mark.parametrize("view", ["working-memory", "shared-working-memory", "verifiable-memory"])
+def test_view_subgraph_forwarding(provider_factory, view):
+    provider = provider_factory()
+    provider_factory.get.return_value = {"agentAddress": "0x" + "1" * 40}
+    args = {"sparql": "ASK {}", "context_graph_id": "team", "view": view, "sub_graph_name": "code"}
+    if view == "working-memory":
+        args["assertion_name"] = "one"
+    if view == "verifiable-memory":
+        args["verified_graph"] = "urn:exact"
+    assert "error" not in tool(provider, "dkg_query", args)
+    payload = provider_factory.post.call_args.args[1]
+    assert payload["subGraphName"] == "code" and payload["view"] == view
+    if view == "working-memory":
+        assert payload["assertionName"] == "one" and payload["agentAddress"] == "0x" + "1" * 40
+    if view == "verifiable-memory":
+        assert payload["verifiedGraph"] == "urn:exact"
+
+
+@pytest.mark.parametrize("scope", ["", " ", "code/child", "_private", "assertion", "bad\\name", None])
+def test_invalid_scope_never_queries(provider_factory, scope):
+    provider = provider_factory({"context_graph": "team"})
+    provider_factory.post.reset_mock()
+    assert "error" in tool(provider, "dkg_query", {"sparql": "ASK {}", "sub_graph_name": scope})
+    assert "error" in tool(provider, "memory_search", {"query": "tea leaves", "sub_graph_name": scope})
+    provider_factory.post.assert_not_called()
+
+
+def test_project_recall_keeps_agent_context_unscoped(provider_factory):
+    provider = provider_factory({"context_graph": "team"})
+    provider_factory.get.return_value = {"agentAddress": "0x" + "1" * 40}
+    provider_factory.post.return_value = {"bindings": []}
+    provider_factory.post.reset_mock()
+    assert "error" not in tool(provider, "memory_search", {"query": "tea leaves", "sub_graph_name": "code"})
+    assert provider_factory.post.call_count == 6
+    for call in provider_factory.post.call_args_list:
+        payload = call.args[1]
+        assert payload.get("subGraphName") == ("code" if payload["contextGraphId"] == "team" else None)
+
+
+@pytest.mark.parametrize("offline", [False, True])
+def test_failed_scoped_search_cannot_use_unscoped_cache(provider_factory, offline):
+    provider = provider_factory({"context_graph": "team"})
+    provider._offline = offline
+    provider._cache = {"memory": [{"content": "tea leaves outside this subgraph"}]}
+    provider_factory.post.return_value = {"success": False}
+    assert "error" in tool(provider, "memory_search", {"query": "tea leaves", "sub_graph_name": "code"})
+
+
+def test_assertion_selector_requires_working_memory(provider_factory):
+    provider = provider_factory()
+    provider_factory.post.reset_mock()
+    assert "error" in tool(provider, "dkg_query", {"sparql": "ASK {}", "assertion_name": "one", "view": "verifiable-memory", "context_graph_id": "team"})
+    provider_factory.post.assert_not_called()

@@ -1,0 +1,55 @@
+import { describe, it, expect } from 'vitest';
+import { registerReadTools } from '../src/tools.js';
+import { registerMemorySearchTool } from '../src/tools/memory-search.js';
+import { FakeServer, FakeClient, makeConfig } from './harness.js';
+
+function setup(client = new FakeClient()) {
+  const server = new FakeServer();
+  registerReadTools(server.asMcpServer(), client.asDkgClient(), makeConfig());
+  registerMemorySearchTool(server.asMcpServer(), client.asDkgClient(), makeConfig());
+  return { server, client };
+}
+describe('subgraph query and recall boundaries', () => {
+  it.each(['working-memory', 'shared-working-memory', 'verifiable-memory'])('forwards %s with a subgraph and exact selectors', async view => {
+    const { server, client } = setup();
+    const exact = view === 'working-memory' ? { assertionName: 'one' } : view === 'verifiable-memory' ? { verifiedGraph: 'urn:exact' } : {};
+    const result = await server.call('dkg_query', { sparql: 'ASK {}', projectId: 'team', subGraphName: 'code', view, ...exact });
+    expect(result.isError).toBeFalsy();
+    expect(client.queryCalls.at(-1)).toMatchObject({ contextGraphId: 'team', subGraphName: 'code', view, ...exact });
+    if (view === 'working-memory') expect(client.queryCalls.at(-1)?.agentAddress).toBe('peer-test');
+  });
+  it.each(['', ' ', 'code/child', '_private', 'assertion', 'bad\\name'])('rejects invalid scope %j without query IO', async subGraphName => {
+    const { server, client } = setup();
+    expect((await server.call('dkg_query', { sparql: 'ASK {}', projectId: 'team', subGraphName })).isError).toBe(true);
+    expect((await server.call('dkg_memory_search', { query: 'tea leaves', projectId: 'team', subGraphName })).isError).toBe(true);
+    expect(client.queryCalls).toHaveLength(0);
+  });
+  it('rejects assertion selectors outside WM', async () => {
+    const { server, client } = setup();
+    expect((await server.call('dkg_query', { sparql: 'ASK {}', view: 'verifiable-memory', assertionName: 'one' })).isError).toBe(true);
+    expect(client.queryCalls).toHaveLength(0);
+  });
+  it('forwards normalized explicit WM owner and preserves daemon authorization errors', async () => {
+    const { server, client } = setup(new FakeClient({ query: async () => { throw new Error('foreign WM forbidden'); } }));
+    const result = await server.call('dkg_query', { sparql: 'ASK {}', projectId: 'team', view: 'working-memory', agentAddress: 'did:dkg:agent:peer-foreign', subGraphName: 'code' });
+    expect(client.queryCalls.at(-1)?.agentAddress).toBe('peer-foreign');
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('foreign WM forbidden');
+  });
+  it('scopes only the three project recall requests', async () => {
+    const { server, client } = setup();
+    expect((await server.call('dkg_memory_search', { query: 'tea leaves', projectId: 'team', subGraphName: 'code' })).isError).toBeFalsy();
+    expect(client.queryCalls).toHaveLength(6);
+    for (const call of client.queryCalls) expect(call.subGraphName).toBe(call.contextGraphId === 'team' ? 'code' : undefined);
+  });
+  it('requires a distinct project for scoped recall', async () => {
+    const { server, client } = setup();
+    expect((await server.call('dkg_memory_search', { query: 'tea leaves', projectId: 'agent-context', subGraphName: 'code' })).isError).toBe(true);
+    expect(client.queryCalls).toHaveLength(0);
+  });
+  it('reports total backend failure rather than a successful empty search', async () => {
+    const { server } = setup(new FakeClient({ query: async () => { throw new Error('unavailable'); } }));
+    const result = await server.call('dkg_memory_search', { query: 'tea leaves', projectId: 'team', subGraphName: 'code' });
+    expect(result.isError).toBe(true);
+  });
+});
