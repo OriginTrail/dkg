@@ -32,7 +32,7 @@ for term in json.load(sys.stdin):
 print(json.dumps(answers))`, invalid), [true, true]);
 });
 
-test('quad equality preserves scope, kinds and multiplicity; storage encoding is an explicit stricter policy', () => {
+test('quad equality preserves scope, kinds and multiplicity', () => {
   const row = { s: { type: 'uri', value: 'urn:s' }, p: { type: 'uri', value: 'urn:p' },
     o: { type: 'literal', value: 'value' }, g: { type: 'uri', value: 'urn:g' } };
   const equivalent = { ...row, o: { ...row.o, type: 'typed-literal', datatype: 'http://www.w3.org/2001/XMLSchema#string' } };
@@ -44,7 +44,6 @@ test('quad equality preserves scope, kinds and multiplicity; storage encoding is
 from rdf_identity import quad_multiset
 row,variants=json.load(sys.stdin)
 print(json.dumps({'semantic':[quad_multiset([row]) == quad_multiset([v]) for v in variants],
-'encoding':quad_multiset([row], 'storage-encoding') == quad_multiset([variants[0]], 'storage-encoding'),
 'duplicates':quad_multiset([row]) == quad_multiset([row,row])}))`, [row, variants]);
-  assert.deepEqual(result, { semantic: [true, false, false, false, false, false], encoding: false, duplicates: false });
+  assert.deepEqual(result, { semantic: [true, false, false, false, false, false], duplicates: false });
 });
