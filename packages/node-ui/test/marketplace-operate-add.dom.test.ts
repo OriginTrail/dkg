@@ -2,8 +2,9 @@
 // Add a service in six steps, without the config file: a model behind its
 // API, or a saved query or approved Graph Computer program of a graph this
 // node may sell. What is saved is the node's own settings shape; a pasted
-// backend key never goes with a test call; a query the node may not sell says
-// why; and listing the first service is what starts selling.
+// backend key goes with the test call, which keeps nothing, and with the
+// listing, which keeps it; a query the node may not sell says why; and listing
+// the first service is what starts selling.
 import React from 'react';
 import { afterEach, describe, expect, it } from 'vitest';
 import { OperateView } from '../src/ui/marketplace/views/OperateView.js';
@@ -20,7 +21,7 @@ const QUERY = 'urn:dkg:profile:pharma-drug-interactions:query:compounds-by-class
 describe('marketplace Operate › Add a service', () => {
   afterEach(async () => { await unmountAll(); useSubpages.setState({ operate: 'services' }); });
 
-  it('adds a model in six steps and saves it as the node\'s settings take it, with the key only on listing', async () => {
+  it('adds a model in six steps and saves it as the node\'s settings take it, testing the backend with its key', async () => {
     const node = useNode('active');
     const c = await render(operate());
     await waitForText(c, 'qwen2.5-14b-instruct');
@@ -51,7 +52,8 @@ describe('marketplace Operate › Add a service', () => {
 
     const [test, add] = node.writes;
     expect(test!.path).toBe('/api/marketplace/seller/offerings/test');
-    expect(JSON.stringify(test!.body)).not.toContain('sk-test-only');
+    // A backend that needs its key answers a test call only with it.
+    expect(test!.body).toMatchObject({ setup: { kind: 'model', backendKey: 'sk-test-only' } });
     expect(add).toEqual({
       method: 'POST', path: '/api/marketplace/seller/offerings',
       body: {

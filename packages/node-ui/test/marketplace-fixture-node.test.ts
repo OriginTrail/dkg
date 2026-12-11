@@ -1,12 +1,12 @@
 // @vitest-environment happy-dom
 // The fixture node these pages run on in the dev server: it answers every
-// route the node lacks yet (pending-routes.ts), keeps what simulated writes
-// change, and answers every /api request itself. And this build's guard: a
-// write goes only to the fixture node, never to a node.
+// route in pending-routes.ts, keeps what simulated writes change, and answers
+// every /api request itself. And this build's guard: a write to a route the
+// node does not have yet goes only to the fixture node, never to a node.
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { marketplaceApi, marketplaceGateway, nodeCall } from '../src/ui/marketplace/api/client.js';
 import { pendingApi } from '../src/ui/marketplace/api/pending-client.js';
-import { PENDING_ROUTES, matchPending, pendingPath, type PendingRouteId } from '../src/ui/marketplace/api/pending-routes.js';
+import { PENDING_ROUTES, matchPending, pendingPath, routeOnNode, type PendingRouteId } from '../src/ui/marketplace/api/pending-routes.js';
 import { createFixtureNode, fixtureNodeFetch } from '../src/ui/marketplace/api/fixture-node.js';
 import { fixtureApi, type ServerRequest, type ServerResponse } from '../src/ui/marketplace/api/fixture-server.js';
 import { FIXTURE_IDS, FIXTURE_SCENARIOS, FIXTURE_SECRET, fixtureWorld } from '../src/ui/marketplace/api/fixtures.js';
@@ -21,7 +21,7 @@ function paramsOf(id: PendingRouteId): Record<string, string> {
 describe('the fixture node', () => {
   afterEach(() => { vi.unstubAllGlobals(); window.__DKG_MARKETPLACE_FIXTURE__ = true; });
 
-  it('answers every route the node lacks yet, and matches each by its own path', () => {
+  it('answers every route in the pending list, and matches each by its own path', () => {
     const node = createFixtureNode('active');
     for (const id of Object.keys(PENDING_ROUTES) as PendingRouteId[]) {
       const route = PENDING_ROUTES[id];
@@ -79,33 +79,56 @@ describe('the fixture node', () => {
 describe('what the pages send to a node', () => {
   afterEach(() => { vi.unstubAllGlobals(); window.__DKG_MARKETPLACE_FIXTURE__ = true; });
 
-  it('sends reads, dry runs, writes to the routes the node has and gateway calls, and no write to a route it lacks', async () => {
+  it('sends reads, dry runs, writes to the routes the node has and gateway calls, and never PUT /plan', async () => {
     window.__DKG_MARKETPLACE_FIXTURE__ = false;
     const sent: string[] = [];
     const node = fixtureNodeFetch(createFixtureNode('active'));
     vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => { sent.push(`${init?.method ?? 'GET'} ${String(input)}`); return node(input, init); });
-    // A route the node does not have yet waits for the PR that adds it: nothing is sent, and the page says it needs a newer node.
     const world = fixtureWorld();
     const plan = { services: [], source: { kind: 'wallet' as const }, renew: false };
-    await expect(pendingApi.saveSettings({ buying: false })).rejects.toMatchObject({ code: 'NeedsNewerNode' });
-    await expect(pendingApi.changePlan({ plan, fromEpoch: world.epoch + 1 })).rejects.toMatchObject({ code: 'NeedsNewerNode' });
     // PUT /plan is never sent: it could pay for the running epoch.
     await expect(nodeCall('PUT', '/plan', plan)).rejects.toMatchObject({ code: 'PlanStartsInRunningEpoch' });
     expect(sent).toEqual([]);
-    // The routes it has take their writes, reads and dry runs go as before, and the gateway takes its calls.
+    // The routes it has take their writes, those it added after its first ones included; reads and dry runs go as
+    // before, and the gateway takes its calls.
     await marketplaceApi.catalog();
     await marketplaceApi.preview({ epoch: 'next', source: { kind: 'wallet' }, services: [] });
     await marketplaceApi.landNow();
     await marketplaceApi.revokeKey('dkgmk_9c0d1e2f');
     await marketplaceGateway.chat(FIXTURE_SECRET, { model: FIXTURE_IDS.qwen14b, messages: [{ role: 'user', content: 'hello' }] });
     await pendingApi.landing();
+    await pendingApi.saveSettings({ buying: true });
+    await pendingApi.changePlan({ plan, fromEpoch: world.epoch + 1 });
+    await pendingApi.pauseService(FIXTURE_IDS.qwen14b);
     expect(sent).toEqual([
       'GET /api/marketplace/catalog', 'POST /api/marketplace/subscriptions/preview', 'POST /api/marketplace/seller/land',
       'POST /api/marketplace/keys/dkgmk_9c0d1e2f/revoke', 'POST /api/marketplace/v1/chat/completions', 'GET /api/marketplace/seller/landing',
+      'PUT /api/marketplace/settings', 'POST /api/marketplace/plan/changes', `POST /api/marketplace/seller/offerings/${FIXTURE_IDS.qwen14b}/pause`,
     ]);
   });
 
-  it('sends no field the node would ignore: the seller to call, or a key that renews or is for an agent', async () => {
+  it('sends a write to every route the node answers, and none to a route it lacks', async () => {
+    window.__DKG_MARKETPLACE_FIXTURE__ = false;
+    const sent: string[] = [];
+    const node = fixtureNodeFetch(createFixtureNode('active'));
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => { sent.push(`${init?.method ?? 'GET'} ${String(input)}`); return node(input, init); });
+    for (const id of Object.keys(PENDING_ROUTES) as PendingRouteId[]) {
+      const route = PENDING_ROUTES[id];
+      if (route.method === 'GET') continue;
+      const path = pendingPath(id, paramsOf(id));
+      const before = sent.length;
+      const call = nodeCall(route.method, path, {});
+      if (routeOnNode(id)) {
+        await call.catch(() => undefined);
+        expect(sent.slice(before), id).toEqual([`${route.method} /api/marketplace${path}`]);
+      } else {
+        await expect(call, id).rejects.toMatchObject({ code: 'NeedsNewerNode', unsent: true });
+        expect(sent.slice(before), id).toEqual([]);
+      }
+    }
+  });
+
+  it('sends no field the node would ignore, the seller to call, and sends a key that renews or is for an agent', async () => {
     window.__DKG_MARKETPLACE_FIXTURE__ = false;
     const sent: Array<{ what: string; body: unknown }> = [];
     const node = fixtureNodeFetch(createFixtureNode('active'));
@@ -116,14 +139,16 @@ describe('what the pages send to a node', () => {
     const chat = { model: FIXTURE_IDS.qwen14b, messages: [{ role: 'user' as const, content: 'hello' }] };
     const key = { label: 'claude-code', budget: '1000000000000000000', services: null, rps: 5, expiresAt: null };
     await expect(marketplaceGateway.chat(FIXTURE_SECRET, { ...chat, marketplace: { seller: 31 } })).rejects.toMatchObject({ code: 'NeedsNewerNode', unsent: true });
-    await expect(marketplaceApi.makeKey({ ...key, renewsWithPlan: true })).rejects.toMatchObject({ code: 'NeedsNewerNode', unsent: true });
-    await expect(marketplaceApi.makeKey({ ...key, agentId: 'claude-code' })).rejects.toMatchObject({ code: 'NeedsNewerNode', unsent: true });
     expect(sent).toEqual([]);
-    // Without them the same requests go: the router picks the seller, and the key has one budget for its whole life.
+    // Without it the same call goes, and the router picks the seller. The node takes a key that renews with the plan
+    // and one for an agent, so those go as asked.
     await marketplaceGateway.chat(FIXTURE_SECRET, chat);
-    await marketplaceApi.makeKey({ ...key, renewsWithPlan: false });
-    expect(sent.map((r) => r.what)).toEqual(['POST /api/marketplace/v1/chat/completions', 'POST /api/marketplace/keys']);
+    await marketplaceApi.makeKey({ ...key, renewsWithPlan: true });
+    await marketplaceApi.makeKey({ ...key, agentId: 'claude-code' });
+    expect(sent.map((r) => r.what)).toEqual(['POST /api/marketplace/v1/chat/completions', 'POST /api/marketplace/keys', 'POST /api/marketplace/keys']);
     expect(sent[0]!.body).not.toHaveProperty('marketplace');
+    expect(sent[1]!.body).toMatchObject({ renewsWithPlan: true });
+    expect(sent[2]!.body).toMatchObject({ agentId: 'claude-code' });
   });
 
   it('never sends PUT /plan, on the fixture node either', async () => {

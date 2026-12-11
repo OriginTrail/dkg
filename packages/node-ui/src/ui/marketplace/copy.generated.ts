@@ -755,7 +755,7 @@ export const COPY = {
   "add.list.offer.value": "About {cost} TRAC from an operational wallet; the best-funded holds {trac} TRAC",
   "add.list.from": "Buyers can call it",
   "add.list.from.value": "From epoch {n}",
-  "add.list.key": "The backend key goes to the node once and is kept in a protected file.",
+  "add.list.key": "The node keeps the backend key in a protected file and never shows it again.",
   "add.list.short": "No operational wallet holds the {cost} TRAC an offer costs: the best-funded holds {trac} TRAC. The node saves the service and lists it once one has TRAC.",
   "add.list.cta": "List the service",
   "add.unnamed": "New service",

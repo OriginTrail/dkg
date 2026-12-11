@@ -230,14 +230,11 @@ describe('marketplace plan saves', () => {
     const p = planOf((2n * TRAC).toString());
     node.plan = p;
     node.running = TRAC;
-    // Away from the sample node, the client refuses a write to a route the node does not have, before sending it.
-    vi.mocked(pendingApi.changePlan).mockRestore();
-    window.__DKG_MARKETPLACE_FIXTURE__ = false;
-    try {
-      await expect(savePlanFor(confirmationTicket(), p, 665, addOne())).rejects.toMatchObject({ code: 'NeedsNewerNode', unsent: true });
-    } finally {
-      window.__DKG_MARKETPLACE_FIXTURE__ = true;
-    }
+    // The client refused it before sending it, as it does a write to a route the node does not have yet.
+    vi.mocked(pendingApi.changePlan).mockRejectedValueOnce(new MarketplaceError({
+      status: 0, code: 'NeedsNewerNode', message: 'POST /plan/changes needs a newer node', retryable: false, unsent: true,
+    }));
+    await expect(savePlanFor(confirmationTicket(), p, 665, addOne())).rejects.toMatchObject({ code: 'NeedsNewerNode', unsent: true });
     expect(marketplaceApi.plan).not.toHaveBeenCalled();
     expect(node.running).toBe(TRAC);
   });
