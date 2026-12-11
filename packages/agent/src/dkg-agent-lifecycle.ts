@@ -1,3 +1,4 @@
+import { runSyncSendAttempt } from './sync/send-attempt.js';
 import { backgroundWorkRetirementOf } from './background-work-retirement.js';
 import { persistJoinApprovalTransaction } from './join-approval-persistence.js';
 import { exactRecoveryActionOutcome } from './sync/durable-recovery-action.js';
@@ -331,16 +332,12 @@ import {
 import {
   activeSyncAdmissionSource,
   monotonicNowMs,
-  recordSyncAttempt,
-  recordSyncAttemptRequestBytes,
-  recordSyncAttemptResponseBytes,
   recordSyncOperationDuration,
   recordSyncOperationRejected,
   recordSyncSingleFlightJoin,
   syncAttemptAttributes,
   syncOperationRejectionReason,
   withSyncAdmissionSource,
-  type SyncAttemptOutcome,
   type SyncOperationLane,
   type SyncOperationOutcome,
 } from './sync/attempt-telemetry.js';
@@ -5364,78 +5361,17 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         // attempt to a fabricated `transport_error` failure. `ProtocolRouter`
         // caches the same way for the same reason.
         const stopSignal = this.node.stopSignal;
-        // PRE-SEND BOUNDARY, mirroring `sync-transport.ts`'s `throwIfAborted`
-        // before `sendStarted = true`. An already-aborted signal is rejected by
-        // `ProtocolRouter.sendInner` in its preflight — BEFORE peer admission,
-        // before any dial, before a stream is opened — so nothing is physically
-        // invoked and no bytes cross the boundary. Recording there would mint an
-        // attempt and request bytes for work that never happened, violating I1's
-        // stated contract ("exactly one terminal point per physically invoked
-        // send") and inflating the very denominators W1 exists to make
-        // decision-grade. It is concentrated on the shutdown path: the changelog
-        // driver is abort-unaware, so a stop landing inside `applyPage` surfaces
-        // as the next round's pre-aborted send.
-        //
-        // Throw the COERCED form rather than `stopSignal.throwIfAborted()`: that
-        // throws `reason` raw, and a non-`AbortError` reason would then reach
-        // callers with the wrong `name`, breaking `isSyncOperationCancellation`
-        // and turning a cancellation into an error. `asSyncFetchAbortError`
-        // returns an `AbortError` reason by identity and wraps anything else
-        // with `cause`, which is what the router itself does.
-        if (stopSignal?.aborted === true) throw asSyncFetchAbortError(stopSignal.reason);
-        const attributes = syncAttemptAttributes({
-          transport: 'changelog',
-          plane: 'durable',
-          phase: 'delta',
+        return runSyncSendAttempt({
+          attributes: syncAttemptAttributes({ transport: 'changelog', plane: 'durable', phase: 'delta' }),
+          signal: stopSignal ?? undefined,
+          checkpoint: () => { if (stopSignal?.aborted) throw asSyncFetchAbortError(stopSignal.reason); },
+          request: bytes,
+          admit: (request) => () => this.messenger.sendToPeer(remotePeerId, PROTOCOL_SYNC_CHANGELOG, request, {
+            timeoutMs: SYNC_PAGE_TIMEOUT_MS, signal: stopSignal ?? undefined,
+          }),
+          // The changelog decoder owns validation after delivery; it has no page validator or outer retry.
+          response: 'delivered',
         });
-        recordSyncAttemptRequestBytes(attributes, bytes.byteLength);
-        let outcome: SyncAttemptOutcome = 'transport_error';
-        let responseByteLength: number | undefined;
-        try {
-          const response = await this.messenger.sendToPeer(remotePeerId, PROTOCOL_SYNC_CHANGELOG, bytes, {
-            timeoutMs: SYNC_PAGE_TIMEOUT_MS,
-            signal: stopSignal ?? undefined,
-          });
-          responseByteLength = response.byteLength;
-          outcome = 'response';
-          return response;
-        } catch (error) {
-          // Terminal state, not message text — the same reasoning as the legacy
-          // bracket. This lane has no in-transport validator, so it can never
-          // produce `validation_rejected`: a `denied` changelog response is a
-          // successfully DELIVERED response that the decoder classifies later.
-          //
-          // Classified from the CAPTURED signal — not from the error class, and
-          // not by re-reading `this.node.stopSignal`.
-          //
-          // Not the error class: the router coerces a deadline `TimeoutError`
-          // into an `AbortError` (`asAbortError`), so any predicate keyed on
-          // `name === 'AbortError'` / `code === 'ABORT_ERR'` reports a 45 s
-          // transport timeout as a caller cancellation. That is the rule this
-          // file states twice — `attempt-telemetry.ts`: "Any pre-response
-          // rejection that is not caller cancellation is `transport_error`",
-          // and `sync-transport.ts`: "the caller's own signal is the only
-          // non-textual evidence of caller cancellation that exists".
-          //
-          // Not a re-read: `node.stopSignal` is a getter over a controller
-          // `stop()` nulls in its finally, so a shutdown completing between the
-          // rejection and this line would read "not aborted" and file a real
-          // cancellation as a fabricated FAILURE.
-          //
-          // The captured `AbortSignal` is the durable causal evidence: once
-          // aborted it stays aborted for the object's lifetime, even after the
-          // node clears the controller behind the getter. `Boolean(...)` rather
-          // than `=== true` because the pre-send guard above narrows this to
-          // `false | undefined`, and that narrowing is unsound — the signal
-          // genuinely flips mid-flight, which the control test proves.
-          outcome = Boolean(stopSignal?.aborted) ? 'cancelled' : 'transport_error';
-          throw error;
-        } finally {
-          recordSyncAttempt(attributes, outcome);
-          if (responseByteLength !== undefined) {
-            recordSyncAttemptResponseBytes(attributes, responseByteLength, outcome);
-          }
-        }
       },
       // Resync = the legacy verified lane for just this CG (no re-entry into the changelog
       // branch). Fold its result in, and report completeness so the driver only advances

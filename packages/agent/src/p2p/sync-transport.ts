@@ -1,3 +1,4 @@
+import { runSyncSendAttempt } from '../sync/send-attempt.js';
 import { assertSyncWorkAdmission, SyncWorkAdmissionExhaustedError, UNRESTRICTED_SYNC_WORK, type SyncWorkAdmission } from '../sync/work-admission.js';
 import { randomUUID } from 'node:crypto';
 import {
@@ -9,15 +10,9 @@ import {
 import {
   toSyncLocalRequestFailureError,
   toSyncTransportFailureError,
-  toSyncValidationRejectionError,
-  isSyncValidationRejection,
 } from '../sync/error-tags.js';
 import {
-  recordSyncAttempt,
-  recordSyncAttemptRequestBytes,
-  recordSyncAttemptResponseBytes,
   syncAttemptAttributes,
-  type SyncAttemptOutcome,
   type SyncAttemptPhase,
   type SyncAttemptPlane,
 } from '../sync/attempt-telemetry.js';
@@ -151,101 +146,25 @@ export async function sendSyncRequest(params: SyncSendParams): Promise<Uint8Arra
       try {
         const out = await withRetryContext(
     async (attempt) => {
-      // Resolved once per attempt so all three W1 points describe the same
-      // send, and so the ambient source is read once rather than three times.
-      const attributes = syncAttemptAttributes({
-        transport: 'legacy',
-        plane: params.plane,
-        phase: params.phase,
+      return runSyncSendAttempt({
+        attributes: syncAttemptAttributes({ transport: 'legacy', plane: params.plane, phase: params.phase }),
+        signal: params.signal,
+        checkpoint: () => throwIfAborted(params.signal),
+        request: async () => {
+          assertSyncWorkAdmission(workAdmission);
+          try { return await params.requestFactory(); }
+          catch (error) { throw toSyncLocalRequestFailureError(error); }
+        },
+        admit: (requestBytes) => {
+          const requestedTimeoutMs = params.attemptTimeoutMs?.(attempt)
+            ?? (typeof params.timeoutMs === 'function' ? params.timeoutMs(attempt.remainingAttempts) : params.timeoutMs);
+          const timeoutMs = workAdmission.admitTimeout(requestedTimeoutMs);
+          const messageId = randomUUID();
+          return () => params.send(params.remotePeerId, params.protocolId, requestBytes, timeoutMs, messageId, params.signal);
+        },
+        mapSendFailure: toSyncTransportFailureError,
+        response: 'validate', validate: params.validateResponse,
       });
-      // `sendStarted` is what makes this an ATTEMPT counter rather than a
-      // closure counter. A `finally` on the whole retry closure would fire on
-      // five distinct states, three of which move zero bytes (abort before the
-      // factory, a factory/signing throw, abort after the factory) — so a
-      // signing failure would be reported as a network attempt.
-      let sendStarted = false;
-      let responded = false;
-      let responseByteLength = 0;
-      let outcome: SyncAttemptOutcome | undefined;
-      try {
-        throwIfAborted(params.signal);
-        assertSyncWorkAdmission(workAdmission);
-        let requestBytes: Uint8Array;
-        try {
-          requestBytes = await params.requestFactory();
-        } catch (error) {
-          // A request factory may perform chain reads and signing. Preserve
-          // that local boundary so a generic timeout message cannot later be
-          // mistaken for an untagged libp2p/router interruption.
-          throw toSyncLocalRequestFailureError(error);
-        }
-        throwIfAborted(params.signal);
-        const requestedTimeoutMs = params.attemptTimeoutMs?.(attempt)
-          ?? (typeof params.timeoutMs === 'function'
-            ? params.timeoutMs(attempt.remainingAttempts)
-            : params.timeoutMs);
-        const timeoutMs = workAdmission.admitTimeout(requestedTimeoutMs);
-        const messageId = randomUUID();
-        let responseBytes: Uint8Array;
-        sendStarted = true;
-        recordSyncAttemptRequestBytes(attributes, requestBytes.byteLength);
-        try {
-          responseBytes = await params.send(
-            params.remotePeerId,
-            params.protocolId,
-            requestBytes,
-            timeoutMs,
-            messageId,
-            params.signal,
-          );
-        } catch (error) {
-          // Classified by TERMINAL STATE, never by message text: a deadline
-          // `TimeoutError` and a caller cancel reach here as the same
-          // `AbortError` shape, and `PooledStreamResetError('request timeout')`
-          // is the same class as 'pool closed'. The caller's own signal is the
-          // only non-textual evidence of caller cancellation that exists.
-          outcome = params.signal?.aborted === true ? 'cancelled' : 'transport_error';
-          throw toSyncTransportFailureError(error);
-        }
-        responded = true;
-        responseByteLength = responseBytes.byteLength;
-        // Cancellation requested AFTER receipt is still a delivered response:
-        // the bytes crossed the wire and cost exactly what a used page costs.
-        throwIfAborted(params.signal);
-        try {
-          await params.validateResponse?.(responseBytes);
-        } catch (error) {
-          // Preserve object identity; primitive throws are normalized once
-          // with the same message/cause so downstream classification can carry
-          // the response boundary without weakening backoff accounting.
-          throw toSyncValidationRejectionError(error);
-        }
-        throwIfAborted(params.signal);
-        outcome = 'response';
-        return responseBytes;
-      } catch (error) {
-        if (outcome === undefined && responded) {
-          // The send resolved, so this is a post-receipt failure. Only the
-          // validator's own rejection is `validation_rejected`; everything else
-          // (a post-receipt abort, a caller-side throw) is still `response`.
-          // No message fallback: an untagged error is never guessed from text.
-          outcome = isSyncValidationRejection(error) ? 'validation_rejected' : 'response';
-        }
-        throw error;
-      } finally {
-        // I1 is finalized HERE, in the surrounding per-attempt `finally`, after
-        // validation and cancellation classification. An outcome fixed at send
-        // resolution could never later become `validation_rejected`.
-        if (sendStarted) {
-          const terminal = outcome ?? 'transport_error';
-          recordSyncAttempt(attributes, terminal);
-          // I3 exists only if the send RESOLVED — including a response the
-          // validator rejected, whose bytes were still received and paid for.
-          if (responded) {
-            recordSyncAttemptResponseBytes(attributes, responseByteLength, terminal);
-          }
-        }
-      }
     },
     {
       maxAttempts: params.retryAttempts,
