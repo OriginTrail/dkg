@@ -1,3 +1,5 @@
+import type { EventScanHorizonLease } from './event-scan-capabilities.js';
+export type { EventScanHorizonLease } from './event-scan-capabilities.js';
 import type { CanonicalFinalizationReceiptReadOptions } from './canonical-finalization-receipt-options.js';
 export type { CanonicalFinalizationReceiptReadOptions } from './canonical-finalization-receipt-options.js';
 import type { PreBroadcastSignal, ReplacementBroadcastSignal } from './transaction-broadcast-types.js';
@@ -505,17 +507,6 @@ export interface KAUpdateVerification {
   txIndex?: number;
   /** Chain-truth Merkle-root array length after this update. */
   merkleRootCount?: bigint;
-}
-
-/**
- * A process-local, non-serializable lease over one conservative background
- * event-scan boundary. It has no chain-head, finality or authorization
- * meaning. Consumers must re-check `holds()` after every awaited dispatch and
- * immediately before advancing or persisting their cursor.
- */
-export interface EventScanHorizonLease {
-  readonly throughBlockNumber: number;
-  holds(): Promise<boolean>;
 }
 
 /**
@@ -1708,6 +1699,9 @@ export interface ChainAdapter extends MarketplaceCapability {
     eventTypes: readonly string[],
   ): Promise<EventScanHorizonLease | undefined>;
 
+  /** Opaque live-event source epoch. Undefined disables poll-local scan reuse.
+   * Must change when contract bindings reset; indexed reads need their own lease. */
+  getEventScanSourceId?(): string | undefined;
   // Events
   listenForEvents(filter: EventFilter): AsyncIterable<ChainEvent>;
 
