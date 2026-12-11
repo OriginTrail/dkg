@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { beforeEach, describe, expect, it } from 'vitest';
-import { useTabsStore, loadPersistedTabs, decodePersistedTab, TABS_STORAGE_KEY, DASHBOARD_TAB } from '../src/ui/stores/tabs.js';
+import { useTabsStore, DASHBOARD_TAB } from '../src/ui/stores/tabs.js';
+import { loadPersistedTabs, decodePersistedTab, TABS_STORAGE_KEY } from '../src/ui/stores/tabsWorkspace.js';
 import { pathToTab, tabIdToPath } from '../src/ui/lib/tab-routes.js';
 
 // Tabs behave like browser tabs: saved across refresh, reorderable, closable

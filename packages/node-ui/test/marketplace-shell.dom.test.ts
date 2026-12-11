@@ -9,7 +9,8 @@ import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-rou
 import { PanelLeft } from '../src/ui/components/Shell/PanelLeft.js';
 import { PanelCenter } from '../src/ui/components/Shell/PanelCenter.js';
 import { useShellRouting } from '../src/ui/hooks/useShellRouting.js';
-import { TABS_STORAGE_KEY, restoreWorkspace, useTabsStore } from '../src/ui/stores/tabs.js';
+import { useTabsStore } from '../src/ui/stores/tabs.js';
+import { TABS_STORAGE_KEY, restoreWorkspace } from '../src/ui/stores/tabsWorkspace.js';
 import { useLayoutStore } from '../src/ui/stores/layout.js';
 import { useProjectsStore } from '../src/ui/stores/projects.js';
 import { MARKETPLACE_FLAG_KEY, activateMarketplaceFromUrl } from '../src/ui/marketplace/tabs.js';

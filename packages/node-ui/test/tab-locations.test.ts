@@ -7,7 +7,8 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { rememberLocation, tabLocation } from '../src/ui/lib/tabLocations.js';
 import { MARKETPLACE_FLAG_KEY } from '../src/ui/marketplace/tabs.js';
-import { TABS_STORAGE_KEY, useTabsStore } from '../src/ui/stores/tabs.js';
+import { useTabsStore } from '../src/ui/stores/tabs.js';
+import { TABS_STORAGE_KEY } from '../src/ui/stores/tabsWorkspace.js';
 
 describe('tab locations', () => {
   beforeEach(() => {

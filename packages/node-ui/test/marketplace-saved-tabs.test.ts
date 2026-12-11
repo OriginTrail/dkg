@@ -97,7 +97,7 @@ describe('restoring old per-page marketplace tabs', () => {
   });
 
   it('reads and writes only the storage it is given', async () => {
-    const { restoreWorkspace } = await import('../src/ui/stores/tabs.js');
+    const { restoreWorkspace } = await import('../src/ui/stores/tabsWorkspace.js');
     const own = new Map<string, string>([[TABS_KEY, JSON.stringify({ tabs: [{ id: 'marketplace-access', label: 'Access' }], activeTabId: 'marketplace-access' })]]);
     const storage = { getItem: (k: string) => own.get(k) ?? null, setItem: (k: string, v: string) => { own.set(k, v); } };
     localStorage.removeItem(TABS_KEY);
@@ -110,7 +110,7 @@ describe('restoring old per-page marketplace tabs', () => {
   });
 
   it('keeps the old snapshot whole when saving the migrated one fails, and migrates it again next time', async () => {
-    const { restoreWorkspace } = await import('../src/ui/stores/tabs.js');
+    const { restoreWorkspace } = await import('../src/ui/stores/tabsWorkspace.js');
     const old = JSON.stringify({ tabs: [{ id: 'marketplace-plans', label: 'Plans' }], activeTabId: 'marketplace-plans' });
     const full = { getItem: () => old, setItem: () => { throw new Error('full'); } };
     const first = restoreWorkspace(full);

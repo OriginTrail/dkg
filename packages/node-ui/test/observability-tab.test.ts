@@ -9,7 +9,8 @@ import { observabilityHref, searchForTab, tabFromSearch } from '../src/ui/lib/ob
 import { useObservabilityTab } from '../src/ui/hooks/useObservabilityTab.js';
 import { useShellRouting } from '../src/ui/hooks/useShellRouting.js';
 import { tabIdToPath } from '../src/ui/lib/tab-routes.js';
-import { restoreWorkspace, useTabsStore } from '../src/ui/stores/tabs.js';
+import { useTabsStore } from '../src/ui/stores/tabs.js';
+import { restoreWorkspace } from '../src/ui/stores/tabsWorkspace.js';
 
 describe('Observability tab in the address', () => {
   it('reads the tab, and ignores anything unknown', () => {
