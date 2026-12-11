@@ -119,7 +119,9 @@ export class DurableGraphResumePolicy {
         this.remember(store, candidates);
       },
       seed: (peerId: string, checkpointKey: string): { kind: 'candidate'; boundary: VerifiedDurableBoundary } | { kind: 'own-checkpoint' } => {
-        const boundary = seedingRefused ? undefined : this.boundary;
+        // A rebound refusal belongs to the current generation, but its immediate retry
+        // must still use the cleared own checkpoint instead of re-offering the old seed.
+        const boundary = seedingRefused || rejectedPeer === peerId ? undefined : this.boundary;
         if (boundary && this.refusedByPeer.get(peerId) !== durableBoundaryIdentity(boundary.manifestDigest, boundary.offset)
           && eligibleDurableBoundarySource(store, checkpointKey, boundary)) {
           return { kind: 'candidate', boundary };

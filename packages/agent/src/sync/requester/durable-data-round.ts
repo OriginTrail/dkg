@@ -40,10 +40,6 @@ export const DEFAULT_DURABLE_DATA_ROUND_BUDGET: DurableDataRoundBudget = Object.
  * read to EOF instead of checkpointing the manifest end. The prefix layer owns
  * partition validity; this callback only selects a resource boundary.
  */
-export interface DurableDataRoundBoundary {
-  afterPage(progress: SyncPageProgress): boolean;
-}
-
 export function createDurableDataRoundBoundary(input: {
   readonly manifest: GraphScopedDurableManifestPlan;
   /** Soft wall-clock end of a recovery slice, when the caller has one. */
@@ -52,7 +48,7 @@ export function createDurableDataRoundBoundary(input: {
   /** Called once, when a hard limit ends the round. */
   readonly onHardLimit?: (progress: SyncPageProgress) => void;
   readonly now?: () => number;
-}): DurableDataRoundBoundary {
+}): (progress: SyncPageProgress) => boolean {
   const budget = input.budget ?? DEFAULT_DURABLE_DATA_ROUND_BUDGET;
   const now = input.now ?? Date.now;
   let initialized = false;
@@ -62,7 +58,7 @@ export function createDurableDataRoundBoundary(input: {
   let validBoundary = false;
   let firstGraphRows = 0;
   let firstGraphHeapBytes = 0;
-  return { afterPage: (progress) => {
+  return (progress) => {
     if (!initialized) {
       initialized = true;
       const offset = progress.resumedFromOffset;
@@ -89,5 +85,5 @@ export function createDurableDataRoundBoundary(input: {
     ) return false;
     input.onHardLimit?.(progress);
     return true;
-  } };
+  };
 }

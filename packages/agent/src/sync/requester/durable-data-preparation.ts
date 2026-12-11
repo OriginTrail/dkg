@@ -65,7 +65,7 @@ export async function prepareDurableDataInput(context: PreparationContext, input
         : undefined,
       forceFreshSession: preparedMeta.forceFreshUnboundDataSession || (graphScopedManifest !== null && !context.contentProofs),
       shouldStopAfterPage: graphOrder ? (progress) =>
-        !graphOrder.observe(progress.pageQuads) || (roundBoundary?.afterPage(progress) ?? false) : undefined,
+        !graphOrder.observe(progress.pageQuads) || (roundBoundary?.(progress) ?? false) : undefined,
     });
     settlement.assertCurrent();
     events.peerResponded();

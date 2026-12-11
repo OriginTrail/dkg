@@ -727,8 +727,11 @@ describe('bounded rootless durable progress', () => {
       ),
     ]);
 
-    // A caller that needs one complete snapshot from row 0 keeps a single round.
-    expect(await roundBoundary('peer-round-snapshot', async () => {})).toBeUndefined();
+    // Full snapshots keep graph-order validation but do not use resource round limits.
+    const snapshot = await roundBoundary('peer-round-snapshot', async () => {});
+    expect(snapshot).toBeDefined();
+    expect(snapshot!(page(firstGraph.length, DEFAULT_DURABLE_DATA_ROUND_BUDGET.maxRows + 1, firstGraph))).toBe(false);
+    expect(snapshot!(page(data.length, data.length, data.slice(firstGraph.length)))).toBe(false);
   });
 
   it('waits for adjacent zero-public descriptors before checkpointing their shared offset', async () => {
