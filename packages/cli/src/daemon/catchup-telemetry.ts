@@ -23,7 +23,7 @@
 //      unhandled rejection rather than a failed metric.
 
 import { getMetrics } from '@origintrail-official/dkg-core';
-import type { CatchupJob, CatchupJobState, CatchupTracker } from './types.js';
+import type { CatchupJob, CatchupJobState } from './types.js';
 import { isTerminalCatchupJobState } from '../catchup-status.js';
 
 /**
@@ -249,35 +249,4 @@ export function catchupJobInFlightFor(contextGraphId: string): boolean {
     if (job.contextGraphId === contextGraphId || job.resolvedContextGraphId === contextGraphId) return true;
   }
   return false;
-}
-
-/** Retain the complete walk lifetime for shutdown; terminal accounting and release cannot be separated. */
-export function runWalkCatchupJob(job: CatchupJob, work: () => Promise<void>): Promise<void> {
-  const entry = beginWalkCatchupJob(job);
-  const task = (async () => {
-    try { await work(); }
-    catch (error) {
-      job.error = error instanceof Error ? error.message : String(error);
-      job.status = 'failed';
-      console.error(`[catchup] job=${job.jobId} continuation failed: ${job.error}`);
-    } finally {
-      job.finishedAt ??= Date.now();
-      recordTerminalOnce(entry);
-      releaseCatchupJob(entry);
-    }
-  })();
-  entry.task = task;
-  return task;
-}
-
-/** Called synchronously inside the route's already-guarded, await-free mint window. */
-export function createSyntheticCatchupJob(tracker: CatchupTracker,
-  input: Pick<CatchupJob, 'contextGraphId' | 'includeWorkspace' | 'durablePlane'>): CatchupJob {
-  const now = Date.now();
-  const job: CatchupJob = { ...input, jobId: `${now.toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
-    status: 'done', queuedAt: now, startedAt: now, finishedAt: now };
-  tracker.jobs.set(job.jobId, job);
-  tracker.latestByContextGraph.set(job.contextGraphId, job.jobId);
-  recordSyntheticCatchupJob(job);
-  return job;
 }

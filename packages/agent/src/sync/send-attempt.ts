@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { recordSyncAttempt, recordSyncAttemptRequestBytes, recordSyncAttemptResponseBytes,
   type SyncAttemptOutcome, syncAttemptAttributes } from './attempt-telemetry.js';
-import { isSyncValidationRejection, toSyncValidationRejectionError } from './error-tags.js';
+import { toSyncValidationRejectionError } from './error-tags.js';
 
 interface AttemptInput {
   readonly attributes: ReturnType<typeof syncAttemptAttributes>;
@@ -19,40 +19,34 @@ type ResponsePolicy =
 
 /** One physical attempt, with optional preparation and validation; retries stay with the lane. */
 export async function runSyncSendAttempt(input: AttemptInput & ResponsePolicy): Promise<Uint8Array> {
-  let started = false, responded = false;
-  let responseBytes = 0;
-  let outcome: SyncAttemptOutcome | undefined;
+  input.checkpoint();
+  const bytes = typeof input.request === 'function' ? await input.request() : input.request;
+  input.checkpoint();
+  const send = input.admit(bytes);
+  let outcome: SyncAttemptOutcome = 'transport_error';
+  let responseBytes: number | undefined;
+  recordSyncAttemptRequestBytes(input.attributes, bytes.byteLength);
   try {
-    input.checkpoint();
-    const bytes = typeof input.request === 'function' ? await input.request() : input.request;
-    input.checkpoint();
-    const send = input.admit(bytes);
-    started = true;
-    recordSyncAttemptRequestBytes(input.attributes, bytes.byteLength);
     let response: Uint8Array;
     try { response = await send(); }
     catch (error) {
       outcome = input.signal?.aborted === true ? 'cancelled' : 'transport_error';
       throw input.mapSendFailure ? input.mapSendFailure(error) : error;
     }
-    responded = true;
+    outcome = 'response';
     responseBytes = response.byteLength;
     if (input.response === 'validate') {
       input.checkpoint();
       try { await input.validate?.(response); }
-      catch (error) { throw toSyncValidationRejectionError(error); }
+      catch (error) {
+        outcome = 'validation_rejected';
+        throw toSyncValidationRejectionError(error);
+      }
       input.checkpoint();
     }
-    outcome = 'response';
     return response;
-  } catch (error) {
-    if (outcome === undefined && responded) outcome = isSyncValidationRejection(error) ? 'validation_rejected' : 'response';
-    throw error;
   } finally {
-    if (started) {
-      const terminal = outcome ?? 'transport_error';
-      recordSyncAttempt(input.attributes, terminal);
-      if (responded) recordSyncAttemptResponseBytes(input.attributes, responseBytes, terminal);
-    }
+    recordSyncAttempt(input.attributes, outcome);
+    if (responseBytes !== undefined) recordSyncAttemptResponseBytes(input.attributes, responseBytes, outcome);
   }
 }

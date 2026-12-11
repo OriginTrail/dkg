@@ -187,9 +187,8 @@ import {
 } from '../types.js';
 import {
   recordCatchupRequest,
-  createSyntheticCatchupJob,
 } from '../catchup-telemetry.js';
-import { startContextGraphCatchupJob } from '../context-graph-catchup-job.js';
+import { startContextGraphCatchupJob, createSyntheticCatchupJob } from '../context-graph-catchup-job.js';
 import { followContextGraphCatchupJob } from '../context-graph-readiness-repeat.js';
 import { createStoreQueryRequestLifecycle } from '../store-query-lifecycle.js';
 import { mayFollowOnChainIdToRow } from '../context-graph-on-chain-id-gate.js';
