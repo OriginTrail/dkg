@@ -14,7 +14,8 @@ import { generateKeyPair } from '@libp2p/crypto/keys';
 import { peerIdFromPrivateKey } from '@libp2p/peer-id';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { PROTOCOL_STORAGE_ACK, SYSTEM_CONTEXT_GRAPHS } from '@origintrail-official/dkg-core';
-import type { OrdinalRecoveryTarget } from '../src/chain-reconciler.js';
+import type { VmRecoveryRotationTarget } from '../src/vm-recovery-rotation-policy.js';
+import { establishCleanAbsenceBackoff } from './_helpers/vm-recovery-rotation.js';
 import type { DurableSyncResult } from '../src/dkg-agent-types.js';
 import { DKGAgent } from '../src/index.js';
 import { buildAgentProfile } from '../src/profile.js';
@@ -30,7 +31,7 @@ const PUBLISHER_EDGE = '12D3KooWPublisherOwnEdge';
 // through a relay circuit.
 const RELAY = '/ip4/203.0.113.7/tcp/9090/p2p/12D3KooWRelayPeerForPublisher';
 
-interface RecoveryTarget extends OrdinalRecoveryTarget {
+interface RecoveryTarget extends VmRecoveryRotationTarget {
   readonly reason: 'no-swm';
 }
 
@@ -334,23 +335,11 @@ describe('on-demand agents phonebook on a fresh Edge', () => {
       syncMode: 'always-on',
       onChainId: '1',
     });
-    const now = Date.now();
+    edge.internals.vmReconcileRotationNow = () => 1_000;
     for (const target of edge.targets) {
-      edge.internals.vmReconcileRotationState.set(edge.internals.vmReconcileRotationSlotKey(target), {
-        localCgId: CG,
-        onChainCgId: target.onChainCgId,
-        ordinal: target.ordinal,
-        fingerprint: edge.internals.vmReconcileRotationFingerprint(target),
-        phase: 'backoff',
-        backoffKind: 'clean-absence',
-        candidatePeerIds: new Set([CORE]),
-        attemptedPeerIds: new Set([CORE]),
-        cleanAbsentPeerIds: new Set([CORE]),
-        curatorRosterConfirmed: true,
-        collectionDeadlineAt: now,
-        failures: 4,
-        nextRetryAt: now + 10 * 60_000,
-      });
+      const record = establishCleanAbsenceBackoff(edge.internals.vmReconcileRotationPolicy, target, [CORE]);
+      expect(record).toMatchObject({ phase: 'backoff', backoffKind: 'clean-absence' });
+      expect(record.nextRetryAt).toBeGreaterThan(1_000);
     }
     await edge.agent.store.insert(publisherProfileQuads());
 
@@ -535,29 +524,17 @@ describe('on-demand agents phonebook on a fresh Edge', () => {
     const edge = await createFreshEdge('PhonebookRescheduleState');
     agents.push(edge.agent);
     const target = edge.targets[0]!;
-    const slotKey = edge.internals.vmReconcileRotationSlotKey(target);
+    const slotKey = edge.internals.vmReconcileRotationPolicy.slotKey(target);
     edge.internals.subscribedContextGraphs.set(CG, { subscribed: true, synced: false, syncMode: 'always-on' });
-    edge.internals.vmReconcileRotationState.set(slotKey, {
-      localCgId: CG,
-      onChainCgId: target.onChainCgId,
-      ordinal: target.ordinal,
-      fingerprint: 'stale',
-      phase: 'backoff',
-      backoffKind: 'clean-absence',
-      candidatePeerIds: new Set([CORE]),
-      attemptedPeerIds: new Set([CORE]),
-      cleanAbsentPeerIds: new Set([CORE]),
-      curatorRosterConfirmed: true,
-      collectionDeadlineAt: 0,
-      failures: 3,
-      nextRetryAt: Date.now() + 10 * 60_000,
-    });
+    edge.internals.vmReconcileRotationNow = () => 1_000;
+    const record = establishCleanAbsenceBackoff(edge.internals.vmReconcileRotationPolicy, target, [CORE]);
+    expect(record.phase).toBe('backoff');
     edge.internals.installVmReconcileActiveFetchCooldown(CG, Date.now());
     edge.internals.vmReconcileCuratorPeersByCg.set(CG, ['12D3KooWStaleCurator']);
 
     edge.agent.scheduleVmRecoveryForResolvedCurators([CG, 'not-subscribed']);
 
-    expect(edge.internals.vmReconcileRotationState.has(slotKey)).toBe(false);
+    expect(edge.internals.vmReconcileRotationPolicy.inspection.has(slotKey)).toBe(false);
     expect(edge.internals.readVmReconcileActiveFetchCooldown(CG)).toBeUndefined();
     expect(edge.internals.vmReconcileCuratorPeersByCg.has(CG)).toBe(false);
     expect(edge.scheduling.releaseLiveHold).toHaveBeenCalledWith(CG);

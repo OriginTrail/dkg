@@ -52,8 +52,6 @@ export type OrdinalOutcome =
   | { status: 'skip' };
 
 export interface OrdinalRecoveryTarget {
-  localCgId: string;
-  onChainCgId: string;
   ordinal: number;
   ual: string;
   merkleRoot: string;

@@ -256,8 +256,8 @@ describe('VM recovery microbatch host — adversarial integration', () => {
     expect(result.outcomes.get(0)).toEqual({ status: 'reconciled', blockNumber: 100 });
     for (const target of harness.targets.slice(1)) {
       expect(result.outcomes.get(target.ordinal)?.status).toBe('pending');
-      const record = harness.internals.vmReconcileRotationState.get(
-        harness.internals.vmReconcileRotationSlotKey(target),
+      const record = harness.internals.vmReconcileRotationPolicy.inspection.get(
+        harness.internals.vmReconcileRotationPolicy.slotKey(target),
       );
       expect(record).toMatchObject({
         phase: 'backoff',
@@ -680,8 +680,8 @@ describe('VM recovery microbatch host — adversarial integration', () => {
     expect([...finished].sort((a, b) => a - b)).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
     for (const target of harness.targets) {
       const outcome = result.outcomes.get(target.ordinal);
-      const record = harness.internals.vmReconcileRotationState.get(
-        harness.internals.vmReconcileRotationSlotKey(target),
+      const record = harness.internals.vmReconcileRotationPolicy.inspection.get(
+        harness.internals.vmReconcileRotationPolicy.slotKey(target),
       );
       if (served.has(target.ordinal)) {
         expect(outcome).toEqual({ status: 'reconciled', blockNumber: 100 });
@@ -736,7 +736,7 @@ describe('VM recovery microbatch host — adversarial integration', () => {
         entry: {
           index,
           target,
-          prepared: { slotKey: harness.internals.vmReconcileRotationSlotKey(target), suppressed: false },
+          prepared: { slotKey: harness.internals.vmReconcileRotationPolicy.slotKey(target), suppressed: false },
         },
         installedRecord: undefined,
         candidatePeerIds: [peerId],
@@ -790,7 +790,7 @@ describe('VM recovery microbatch host — adversarial integration', () => {
         entry: {
           index,
           target,
-          prepared: { slotKey: harness.internals.vmReconcileRotationSlotKey(target), suppressed: false },
+          prepared: { slotKey: harness.internals.vmReconcileRotationPolicy.slotKey(target), suppressed: false },
         },
         installedRecord: undefined,
         candidatePeerIds: [peerId],
@@ -818,7 +818,7 @@ describe('VM recovery microbatch host — adversarial integration', () => {
     });
     agents.push(harness.agent);
     const target = harness.targets[0]!;
-    const slotKey = harness.internals.vmReconcileRotationSlotKey(target);
+    const slotKey = harness.internals.vmReconcileRotationPolicy.slotKey(target);
     const replication = vi.spyOn(
       harness.agent as unknown as { emitReplication(event: unknown): void },
       'emitReplication',
@@ -845,7 +845,7 @@ describe('VM recovery microbatch host — adversarial integration', () => {
 
     expect(result).toEqual({ kind: 'not-started-stale' });
     expect(harness.fetched).toEqual([]);
-    expect(harness.internals.vmReconcileRotationState.size).toBe(0);
+    expect(harness.internals.vmReconcileRotationPolicy.inspection.size).toBe(0);
     expect(replication).not.toHaveBeenCalled();
   });
 

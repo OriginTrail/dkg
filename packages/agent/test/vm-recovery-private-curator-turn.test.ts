@@ -63,7 +63,7 @@ async function harness(options: {
 type Harness = Awaited<ReturnType<typeof harness>>;
 const askedPeers = (h: Harness) => h.fetched.map(({ peerId }) => peerId);
 const rotationRecord = (h: Harness) =>
-  h.internals.vmReconcileRotationState.get(h.internals.vmReconcileRotationSlotKey(h.targets[0]!));
+  h.internals.vmReconcileRotationPolicy.inspection.get(h.internals.vmReconcileRotationPolicy.slotKey(h.targets[0]!));
 /** The next pass as the chain scan starts it: the missing assets from the continuation on. */
 const nextPassFrom = (h: Harness, ordinal: number) => h.internals.recoverVmReconcileBatch(
   cg, 1n, h.targets.filter((target) => target.ordinal >= ordinal && !h.recovered.has(target.ordinal)),
