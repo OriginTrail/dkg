@@ -236,13 +236,13 @@ describe('marketplace automatic top-ups', () => {
     expect(text(c, 'mkt-gate-topups')).toBe('If a budget runs low, the node tops it up from the buyer wallet, adding up to 2.5 times its value per epoch. With top-ups, an epoch costs at most 17.5 TRAC instead of 5 TRAC.');
     // The running epoch's 5 TRAC of its own, at 2.5 times.
     expect(text(c, 'mkt-gate-topups-now')).toBe('The limit applies from now, epoch 664 included. Epoch 664 can cost up to 12.5 TRAC more in top-ups.');
-    expect(text(c, 'mkt-confirm-gate')).toContain('With top-ups on, the node tops a budget up as it nears 95%, up to the limit you set.');
+    expect(text(c, 'mkt-confirm-gate')).toContain('With top-ups on, the node adds to the budget as it nears 95%, up to the limit you set.');
     await click(byTestId(c, 'mkt-gate-cancel'));
     await type(byTestId(c, 'mkt-topup-limit'), '0');
     await click(cont());
     expect(text(c, 'mkt-gate-topups')).toBe('Automatic top-ups are off: when a budget runs out, its calls stop until you top it up or the next epoch starts.');
     expect(byTestId(c, 'mkt-gate-topups-now')).toBeNull();
-    expect(text(c, 'mkt-confirm-gate')).toContain('Each budget stops at 95% of its value');
+    expect(text(c, 'mkt-confirm-gate')).toContain('Once 95% of that budget is used, calls to that service stop');
     await click(byTestId(c, 'mkt-gate-confirm'));
     await flush(50);
     const saved = savedPlans(writes);

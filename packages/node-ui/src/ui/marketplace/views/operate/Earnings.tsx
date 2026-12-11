@@ -67,17 +67,17 @@ export function EarningsPanel({ stakingUrl }: { stakingUrl: string | null }): Re
       <div className="ds-card mkt-card" data-testid="mkt-earn-share">
         <h2 data-copy="earn.share.title">{copy('earn.share.title')}</h2>
         <div className="mkt-sharerow">
-          <span data-copy="earn.byvalue">{copy('earn.byvalue')}</span><span className="mkt-mono">{copy('earn.pct', { pct: pct(d.share.byValueBps) })}</span>
+          <span data-copy="earn.byvalue">{copy('earn.byvalue')}</span><span className="mkt-figure">{copy('earn.pct', { pct: pct(d.share.byValueBps) })}</span>
           <span className="mkt-sharecol"><ShareBar pct={d.share.byValueBps / 10} label={copy('earn.pct', { pct: pct(d.share.byValueBps) })} />
             <span className="mkt-muted mkt-xs" data-copy="earn.byvalue.sub">{copy('earn.byvalue.sub', { counted: fmtTrac(d.share.counted), network: fmtTrac(d.share.networkCounted) })}</span></span>
         </div>
         <div className="mkt-sharerow">
-          <span data-copy="earn.byweighted">{copy('earn.byweighted')}</span><span className="mkt-mono">{copy('earn.pct', { pct: pct(d.share.byWeightedBps) })}</span>
+          <span data-copy="earn.byweighted">{copy('earn.byweighted')}</span><span className="mkt-figure">{copy('earn.pct', { pct: pct(d.share.byWeightedBps) })}</span>
           <span className="mkt-sharecol"><ShareBar pct={d.share.byWeightedBps / 10} label={copy('earn.pct', { pct: pct(d.share.byWeightedBps) })} />
             <span className="mkt-muted mkt-xs" data-copy="earn.byweighted.sub">{copy('earn.byweighted.sub', { weighted: fmtTrac(d.share.weighted), network: fmtTrac(d.share.networkWeighted) })}</span></span>
         </div>
         <div className="mkt-sharerow">
-          <strong data-copy="earn.used">{copy('earn.used')}</strong><span className="mkt-mono">{copy('earn.pct', { pct: pct(d.share.blendedBps) })}</span>
+          <strong data-copy="earn.used">{copy('earn.used')}</strong><span className="mkt-figure">{copy('earn.pct', { pct: pct(d.share.blendedBps) })}</span>
           <span className="mkt-muted mkt-xs" data-copy="earn.used.sub">{copy('earn.used.sub', { value: pct(10_000 - d.share.lambdaBps), weighted: pct(d.share.lambdaBps) })}</span>
         </div>
         <p className="mkt-muted mkt-xs" data-copy="earn.share.note">{copy('earn.share.note')}</p>
@@ -109,7 +109,7 @@ export function EarningsPanel({ stakingUrl }: { stakingUrl: string | null }): Re
               <tbody>
                 {d.ended.map((x) => (
                   <tr key={x.epoch}>
-                    <td className="mkt-mono">{x.epoch}</td>
+                    <td>{x.epoch}</td>
                     <td className="ds-num">{copy('ov.trac', { trac: fmtTrac(x.pool) })}</td>
                     <td className="ds-num">{copy('ov.trac', { trac: fmtTrac(x.landed) })}</td>
                     <td className="ds-num">{copy('earn.pct', { pct: pct(x.shareBps) })}</td>

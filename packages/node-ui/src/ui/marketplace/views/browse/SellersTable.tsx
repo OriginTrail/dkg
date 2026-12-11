@@ -24,7 +24,7 @@ export function SellersTable({ rows, epoch, partial, servicesOf, onOpen }: {
     <div className="ds-card mkt-card" data-testid="mkt-sellers">
       {rows.length === 0 ? <div className="mkt-muted mkt-sm" data-copy="catalog.empty.sellers">{copy('catalog.empty.sellers')}</div> : (
         <div className="ds-table-scroll">
-          <table className="data-table ds-table-pin mkt-sellers-table">
+          <table className="data-table ds-table-pin mkt-rows">
             <thead><tr>
               <th data-copy="browse.col.seller">{copy('browse.col.seller')}</th>
               <th data-copy="browse.col.status">{copy('browse.col.status')}</th>
@@ -37,7 +37,7 @@ export function SellersTable({ rows, epoch, partial, servicesOf, onOpen }: {
               {rows.map((r) => (
                 <tr key={r.identityId} data-testid={`mkt-seller-${r.identityId}`} data-state={r.available === true ? 'ok' : r.available === false ? 'unreachable' : 'unquoted'}>
                   <td>
-                    <button type="button" className="mkt-sellerlink" data-testid={`mkt-open-seller-row-${r.identityId}`} data-copy="_data" onClick={() => onOpen(r.identityId)}>
+                    <button type="button" className="ds-btn ds-link" data-testid={`mkt-open-seller-row-${r.identityId}`} data-copy="_data" onClick={() => onOpen(r.identityId)}>
                       <strong>{sellerLabel(r.identityId, r.name)}</strong>
                     </button>
                     {r.summary?.thisNode && <>{' '}<span className="mkt-muted mkt-xs" data-copy="browse.thisnode">{copy('browse.thisnode')}</span></>}

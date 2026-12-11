@@ -6,6 +6,8 @@
 // seller's page what it offers and served; both lead to the Playground.
 // "Add to plan" hands the service to Plans, which saves it from the next epoch.
 import React, { useMemo, useState } from 'react';
+import { Breadcrumbs } from '../../components/ds/Breadcrumbs.js';
+import { RefreshCw } from 'lucide-react';
 import { copy, type CopyKey } from '../copy.generated.js';
 import { isMarketplaceAbsent, isMarketplaceOff, marketplaceApi } from '../api/client.js';
 import { pendingApi } from '../api/pending-client.js';
@@ -15,7 +17,8 @@ import { SubTabs } from '../parts/SubTabs.js';
 import { useSubpages } from '../subpages.js';
 import { useMarketplaceDraftStore } from '../draftStore.js';
 import { Playground } from './Playground.js';
-import { Crumbs, serviceName, sellerLabel, useAddToPlan } from './browse/bits.js';
+import { MARKETPLACE_PAGES } from '../tabs.js';
+import { serviceName, sellerLabel, useAddToPlan } from './browse/bits.js';
 import { FILTERS, listing, sellerMatches, sellerRows, sellersOf, type Filter, type Sort } from './browse/listing.js';
 import { ServiceCard } from './browse/ServiceCard.js';
 import { SellersTable } from './browse/SellersTable.js';
@@ -68,7 +71,7 @@ export function MarketplaceView(): React.ReactElement {
       <MarketplacePage page="browse" state="error" clock="clock.note.browse">
         <div className="ds-card mkt-card">
           <div data-copy="catalog.error">{copy('catalog.error')}</div>
-          <ErrorCard err={cat.err} onRetry={cat.reload} retryKey="catalog.retry" />
+          <ErrorCard err={cat.err} onRetry={cat.reload} />
         </div>
       </MarketplacePage>
     );
@@ -84,7 +87,7 @@ export function MarketplaceView(): React.ReactElement {
     const row = rows.find((r) => r.identityId === seller);
     return (
       <MarketplacePage page="browse" state="seller" clock="clock.note.browse">
-        <Crumbs onBack={toList} trail={[{ key: 'browse.crumb.sellers', onClick: toList }]} here={sellerLabel(seller, row?.name)} />
+        <div data-testid="mkt-crumbs" data-copy="_data"><Breadcrumbs items={[{ label: MARKETPLACE_PAGES.browse.label, onClick: toList }, { label: copy('browse.crumb.sellers'), onClick: toList }, { label: sellerLabel(seller, row?.name) }]} /></div>
         <SellerPage identityId={seller} summary={row?.summary ?? null} catalog={catalog} onService={openService} />
       </MarketplacePage>
     );
@@ -93,7 +96,7 @@ export function MarketplaceView(): React.ReactElement {
   if (service) {
     return (
       <MarketplacePage page="browse" state="service" clock="clock.note.browse">
-        <Crumbs onBack={toList} trail={[{ key: 'browse.crumb.services', onClick: toList }]} here={serviceName(service)} />
+        <div data-testid="mkt-crumbs" data-copy="_data"><Breadcrumbs items={[{ label: MARKETPLACE_PAGES.browse.label, onClick: toList }, { label: copy('browse.crumb.services'), onClick: toList }, { label: serviceName(service) }]} /></div>
         <ServicePage service={service} catalog={catalog} budget={budgetOf(service.serviceId)} onPlan={onPlan.has(service.serviceId)}
           onSeller={setSeller} onAdd={() => addToPlan(service.serviceId)} onTry={(from) => tryIt(service.serviceId, from)} />
       </MarketplacePage>
@@ -121,15 +124,15 @@ export function MarketplaceView(): React.ReactElement {
                   data-testid={`mkt-filter-${f.id}`} data-copy={f.key} onClick={() => setFilter(f.id)}>{copy(f.key)}</button>
               ))}
             </span>
-            <select className="ds-input ds-sm mkt-sort" value={sort} onChange={(e) => setSort(e.target.value as Sort)} aria-label={copy('browse.sort')} data-testid="mkt-browse-sort">
+            <select className="ds-input mkt-sort" value={sort} onChange={(e) => setSort(e.target.value as Sort)} aria-label={copy('browse.sort')} data-testid="mkt-browse-sort">
               {SORTS.map((s) => <option key={s.id} value={s.id}>{copy(s.key)}</option>)}
             </select>
-            <button type="button" className="ds-btn ds-ghost ds-sm" data-testid="mkt-catalog-retry" data-copy="browse.refresh" onClick={() => { cat.reload(); summaries.reload(); subs.reload(); }}
+            <button type="button" className="ds-btn ds-ghost" data-testid="mkt-catalog-retry" data-copy="browse.refresh" onClick={() => { cat.reload(); summaries.reload(); subs.reload(); }}
               disabled={cat.loading} title={cat.loading ? copy('catalog.refreshing') : undefined}>
-              {cat.loading ? copy('catalog.refreshing') : copy('browse.refresh')}
+              <RefreshCw size={14} aria-hidden="true" />{cat.loading ? copy('catalog.refreshing') : copy('browse.refresh')}
             </button>
           </div>
-          {cat.err ? <ErrorCard err={cat.err} onRetry={cat.reload} retryKey="catalog.retry" /> : null}
+          {cat.err ? <ErrorCard err={cat.err} onRetry={cat.reload} /> : null}
           {catalog.services.length === 0 && (
             <div className="ds-card mkt-card mkt-muted" data-testid="mkt-catalog-empty"><span data-copy="catalog.empty.offers">{copy('catalog.empty.offers')}</span></div>
           )}

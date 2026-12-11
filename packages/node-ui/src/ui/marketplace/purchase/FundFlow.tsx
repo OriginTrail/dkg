@@ -10,6 +10,7 @@
 // form keeps its draft and shows what the coordinator holds for the
 // confirmation it made.
 import React, { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
+import { ArrowRight, RefreshCw } from 'lucide-react';
 import { copy } from '../copy.generated.js';
 import { marketplaceApi } from '../api/client.js';
 import type { CatalogAnswer, Funding, FundingRequest, PlanRequest, PlanTopUps, Source, Subscription } from '../api/types.js';
@@ -52,17 +53,14 @@ export function FundingUnknown({ id, held, onBack, onDone }: {
           {copy(`flow.unknown.${read.state}`, { n, value: found ? fmtTrac(found.value) : '', source: found ? sourceName(found.source) : '' })}
         </span>
       </div>
-      {read.state === 'unread' && <ErrorCard err={read.err} />}
+      {read.state === 'unread' && <ErrorCard err={read.err} onRetry={() => fundings.readAgain(id)} always retryTestId="mkt-funding-check" />}
       {err ? <ErrorCard err={err} /> : null}
       <div className="mkt-fork mkt-gate-actions">
         {read.state === 'absent' && (
           <>
             <button type="button" className="ds-btn" data-copy="gate.cancel" onClick={onBack}>{copy('gate.cancel')}</button>
-            <button type="button" className="ds-btn ds-primary" data-testid="mkt-funding-retry" data-copy="ctl.retry" onClick={() => fundings.retryFunding(id)}>{copy('ctl.retry')}</button>
+            <button type="button" className="ds-btn ds-primary" data-testid="mkt-funding-retry" data-copy="ctl.retry" onClick={() => fundings.retryFunding(id)}><RefreshCw size={14} aria-hidden="true" />{copy('ctl.retry')}</button>
           </>
-        )}
-        {read.state === 'unread' && (
-          <button type="button" className="ds-btn ds-primary" data-testid="mkt-funding-check" data-copy="flow.unknown.again" onClick={() => fundings.readAgain(id)}>{copy('flow.unknown.again')}</button>
         )}
         {read.state === 'other' && <button type="button" className="ds-btn" data-testid="mkt-funding-done" data-copy="ctl.done" onClick={onDone}>{copy('ctl.done')}</button>}
       </div>
@@ -88,9 +86,8 @@ export function WaitingConfirmation({ id, onDone }: { id: number; onDone: () => 
       {held.funded && (
         <strong data-copy="flow.funded">{copy('flow.funded', { n: subscription?.epoch ?? preview?.epoch ?? '—', trac: fmtTrac(subscription?.value ?? preview?.value ?? '0') })}</strong>
       )}
-      <ErrorCard err={held.err}>
+      <ErrorCard err={held.err} onRetry={() => fundings.retryPlan(id)} always retryTestId="mkt-plan-retry">
         <span className="mkt-xs" data-testid="mkt-plan-unsaved" data-copy={unsaved}>{copy(unsaved)}</span>
-        <button type="button" className="ds-btn" data-testid="mkt-plan-retry" data-copy="flow.plan.retry" onClick={() => fundings.retryPlan(id)}>{copy('flow.plan.retry')}</button>
       </ErrorCard>
     </div>
   );
@@ -203,12 +200,12 @@ export function FundFlow({ catalog, funding, initial, fundsEpoch, onboarding, on
             topUpReasonId={continueKey === 'composer.topup.invalid' ? reasonId : undefined} />
           <div className="ds-card mkt-card" data-testid="mkt-compose-actions">
             {fundsEpoch && <PreviewLine preview={shown} err={dryRun.err} busy={dryRun.busy} />}
-            <div className="mkt-fork">
+            <div className="mkt-fork mkt-gate-actions">
+              {continueKey && <span id={reasonId} className="mkt-muted mkt-xs" data-copy={continueKey}>{copy(continueKey)}</span>}
               {onCancel && <button type="button" className="ds-btn" data-copy="gate.cancel" onClick={onCancel}>{copy('gate.cancel')}</button>}
               <button type="button" className="ds-btn ds-primary" data-testid="mkt-compose-continue" data-copy="composer.continue"
                 disabled={!canContinue} title={continueKey ? copy(continueKey) : fundsEpoch && dryRun.busy ? copy('composer.preview.updating') : undefined}
-                onClick={toConfirm}>{copy('composer.continue')}</button>
-              {continueKey && <span id={reasonId} className="mkt-muted mkt-xs" data-copy={continueKey}>{copy(continueKey)}</span>}
+                onClick={toConfirm}>{copy('composer.continue')}<ArrowRight size={14} aria-hidden="true" /></button>
             </div>
           </div>
         </>
@@ -227,9 +224,8 @@ export function FundFlow({ catalog, funding, initial, fundsEpoch, onboarding, on
             {funded.funded.tx && <span className="mkt-muted mkt-xs mkt-mono" data-copy="flow.tx">{copy('flow.tx', { tx: fmtHex(funded.funded.tx.txHash), block: funded.funded.tx.blockNumber })}</span>}
           </div>
           {funded.save === 'failed' ? (
-            <ErrorCard err={funded.err}>
+            <ErrorCard err={funded.err} onRetry={() => fundings.retryPlan(id)} always retryTestId="mkt-plan-retry">
               <span className="mkt-xs" data-testid="mkt-plan-unsaved" data-copy="flow.plan.failed">{copy('flow.plan.failed')}</span>
-              <button type="button" className="ds-btn" data-testid="mkt-plan-retry" data-copy="flow.plan.retry" onClick={() => fundings.retryPlan(id)}>{copy('flow.plan.retry')}</button>
             </ErrorCard>
           ) : null}
           {onboarding

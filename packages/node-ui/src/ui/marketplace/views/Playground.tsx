@@ -9,6 +9,7 @@
 // it cost; at the soft ceiling, the fork inline: top up, or wait for the next
 // epoch.
 import React, { useEffect, useRef, useState } from 'react';
+import { ChevronDown, ChevronRight } from 'lucide-react';
 import { copy } from '../copy.generated.js';
 import { isMarketplaceError, marketplaceApi, marketplaceGateway, needsNodeAdmin, nodeTakes, type ChatRequest } from '../api/client.js';
 import type { Budget, CatalogAnswer, Served } from '../api/types.js';
@@ -231,7 +232,6 @@ export function Playground({ catalog, names = new Map() }: { catalog: CatalogAns
     <div className="ds-card mkt-card" data-testid="mkt-playground" data-mode={knowledge ? 'call' : 'chat'}>
       <div className="mkt-mhead">
         <span className="mkt-sec mkt-sm" data-copy="play.epoch">{copy('play.epoch', { n: current.epoch, t: relAt(current.endsAt) })}</span>
-        <span className="mkt-muted mkt-xs" data-copy="play.service">{copy('play.service')}</span>
       </div>
       {asked && (
         <div className="mkt-forkinline" data-testid="mkt-play-unfunded">
@@ -267,7 +267,7 @@ export function Playground({ catalog, names = new Map() }: { catalog: CatalogAns
         {!sellerChoice && <span className="mkt-muted mkt-xs" data-testid="mkt-play-seller-newer" data-copy="play.seller.newer">{copy('play.seller.newer')}</span>}
         {!knowledge && (
           <button type="button" className="ds-btn ds-ghost ds-sm" aria-expanded={systemOpen} data-testid="mkt-play-system-open" data-copy="play.system"
-            onClick={() => setSystemOpen((o) => !o)}>{copy(system.trim() ? 'play.system.set' : 'play.system')}</button>
+            onClick={() => setSystemOpen((o) => !o)}>{systemOpen ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronRight size={12} aria-hidden="true" />}{copy(system.trim() ? 'play.system.set' : 'play.system')}</button>
         )}
       </div>
       {!knowledge && systemOpen && (

@@ -13,6 +13,7 @@
 // first send sends nothing: the top-up waits, with its key, for a Retry. The
 // form owns only its draft, and what its own sends came to.
 import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { RefreshCw } from 'lucide-react';
 import { copy } from '../copy.generated.js';
 import { marketplaceApi } from '../api/client.js';
 import type { CatalogAnswer, ServiceRequest, Subscription, TopUpAnswer } from '../api/types.js';
@@ -154,7 +155,7 @@ export function TopUp({ catalog, subscription, serviceId, onDone, onCancel }: {
             {copy(`topup.unknown.${seen}`, { now: fmtTrac(held.read.state === 'read' ? held.read.now : 0n), before: fmtTrac(held.attempt.before) })}
           </span>{' '}
           {seen !== 'checking' && (
-            <button type="button" className="ds-btn ds-ghost ds-sm" data-testid="mkt-topup-check" data-copy="topup.unknown.again" onClick={() => topUpAttempts.readAgain(subscriptionId, serviceId)}>{copy('topup.unknown.again')}</button>
+            <button type="button" className="ds-btn ds-ghost ds-sm" data-testid="mkt-topup-check" data-copy="topup.unknown.again" onClick={() => topUpAttempts.readAgain(subscriptionId, serviceId)}><RefreshCw size={12} aria-hidden="true" />{copy('topup.unknown.again')}</button>
           )}
           {held.read.state === 'unread' && <ErrorCard err={held.read.err} />}
           {held.err ? <ErrorCard err={held.err} /> : null}
@@ -164,7 +165,7 @@ export function TopUp({ catalog, subscription, serviceId, onDone, onCancel }: {
         <button type="button" className="ds-btn" data-copy="gate.cancel" onClick={onCancel} disabled={sending}>{copy('gate.cancel')}</button>
         {fixed ? (
           <button type="button" className="ds-btn ds-primary" data-testid="mkt-topup-retry" data-copy="topup.unknown.retry" onClick={() => { void retry(); }} disabled={sending}>
-            {sending ? copy('state.working') : copy('topup.unknown.retry')}
+            {sending ? copy('state.working') : <><RefreshCw size={14} aria-hidden="true" />{copy('topup.unknown.retry')}</>}
           </button>
         ) : (
           <button type="button" className="ds-btn ds-primary" data-testid="mkt-topup-confirm" data-copy="topup.cta" onClick={() => { void confirm(); }} disabled={sending || !ready}>

@@ -40,7 +40,7 @@ function Body({ store, summary, catalog, onService }: { store: Storefront; summa
           return (
             <div key={o.serviceId} className="mkt-mhead mkt-prow" data-testid={`mkt-store-offer-${o.serviceId}`}>
               <span className="mkt-item-main">
-                <button type="button" className="mkt-sellerlink" data-testid={`mkt-store-open-${o.serviceId}`} data-copy="_data" title={svc?.label} onClick={() => onService(o.serviceId)}>
+                <button type="button" className="ds-btn ds-link" data-testid={`mkt-store-open-${o.serviceId}`} data-copy="_data" title={svc?.label} onClick={() => onService(o.serviceId)}>
                   <strong>{serviceName(svc, o.serviceId)}</strong>
                 </button>
                 <span className="mkt-fork">
@@ -59,13 +59,14 @@ function Body({ store, summary, catalog, onService }: { store: Storefront; summa
       <div className="ds-card mkt-card">
         <h2 data-copy="store.served">{copy('store.served')}</h2>
         <div className="ds-table-scroll">
-          <table className="mkt-act" data-testid="mkt-store-served">
+          <table className="data-table mkt-rows" data-testid="mkt-store-served">
+            <thead><tr><th data-copy="earn.col.epoch">{copy('earn.col.epoch')}</th><th className="ds-num" data-copy="store.col.served">{copy('store.col.served')}</th><th className="ds-num" data-copy="store.col.weighted">{copy('store.col.weighted')}</th></tr></thead>
             <tbody>
               {store.recent.map((r) => (
                 <tr key={r.epoch}>
-                  <td className="mkt-mono" data-copy="store.epoch">{copy('store.epoch', { n: r.epoch })}</td>
-                  <td data-copy="store.served.value">{copy('store.served.value', { trac: fmtTrac(r.servedValue) })}</td>
-                  <td className="mkt-muted" data-copy="store.weighted.value">{copy('store.weighted.value', { trac: fmtTrac(r.weightedValue) })}</td>
+                  <td data-copy="_data">{r.epoch}</td>
+                  <td className="ds-num" data-copy="ov.trac">{copy('ov.trac', { trac: fmtTrac(r.servedValue) })}</td>
+                  <td className="ds-num" data-copy="ov.trac">{copy('ov.trac', { trac: fmtTrac(r.weightedValue) })}</td>
                 </tr>
               ))}
             </tbody>

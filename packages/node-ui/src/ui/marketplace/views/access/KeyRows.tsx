@@ -4,6 +4,7 @@
 // that budget is spent, in epochs that are paid. Revoking says what it stops
 // before the click that does it.
 import React from 'react';
+import { Plus } from 'lucide-react';
 import { Badge } from '../../../components/ds/Badge.js';
 import { copy } from '../../copy.generated.js';
 import type { Key, KeyAgent, Plan } from '../../api/types.js';
@@ -71,14 +72,14 @@ export function AppKeyRow({ k, mix, busy, revokeErr, onRevoke, onMake }: KeyRowP
   const state = stateOf(k, Math.floor(Date.now() / 1000));
   const tone: Tone = state === 'active' ? 'success' : state === 'revoked' ? 'neutral' : 'danger';
   return (
-    <div className={`mkt-krow${k.revoked ? ' revoked' : ''}`} data-testid={`mkt-key-${k.keyId}`} data-revoked={k.revoked} data-state={state}>
+    <div className={`mkt-keyrow${k.revoked ? ' revoked' : ''}`} data-testid={`mkt-key-${k.keyId}`} data-revoked={k.revoked} data-state={state}>
       <ItemRow tone={tone} state={state}
         title={<><strong data-copy="_data">{k.label}</strong> <span className="mkt-mono mkt-muted mkt-xs" data-copy="_data">{k.keyId}…</span></>}
         status={state === 'revoked' ? <Badge tone="neutral" data-copy="key.revoked">{copy('key.revoked')}</Badge> : <>{capBadge(k)}<Badge tone={tone === 'success' ? 'success' : 'danger'} data-copy={STATE_KEY[state]}>{copy(STATE_KEY[state])}</Badge></>}
         reason={state === 'expired' ? copy('access.reason.expired') : state === 'spent' ? copy('access.reason.spent') : undefined}
         actions={state === 'revoked' ? undefined : (
           <>
-            {(state === 'expired' || state === 'spent') && <button type="button" className="ds-btn ds-sm" data-testid={`mkt-key-remake-${k.keyId}`} data-copy="access.fix.remake" onClick={onMake}>{copy('access.fix.remake')}</button>}
+            {(state === 'expired' || state === 'spent') && <button type="button" className="ds-btn" data-testid={`mkt-key-remake-${k.keyId}`} data-copy="access.fix.remake" onClick={onMake}>{copy('access.fix.remake')}</button>}
             <Revoke k={k} agent={null} busy={busy} onRevoke={onRevoke} />
           </>
         )}>
@@ -105,7 +106,7 @@ export function AgentRow({ agent, k, mix, plan, epoch, busy, revokeErr, onRevoke
       <ItemRow tone="neutral" state="none" testId={`mkt-agent-${agent.id}`} title={title}
         status={<Badge tone="neutral" data-copy="access.agent.nokey">{copy('access.agent.nokey')}</Badge>}
         reason={copy('access.agent.nokey.reason', { agent: agent.name })}
-        actions={<button type="button" className="ds-btn ds-sm ds-primary" data-testid={`mkt-agent-make-${agent.id}`} data-copy="access.agent.make" onClick={onMake}>{copy('access.agent.make')}</button>} />
+        actions={<button type="button" className="ds-btn" data-testid={`mkt-agent-make-${agent.id}`} data-copy="access.agent.make" onClick={onMake}><Plus size={14} aria-hidden="true" />{copy('access.agent.make')}</button>} />
     );
   }
   const state = stateOf(k, Math.floor(Date.now() / 1000));
@@ -119,7 +120,7 @@ export function AgentRow({ agent, k, mix, plan, epoch, busy, revokeErr, onRevoke
         : k.renewsWithPlan ? copy(until ? 'access.agent.renews' : 'access.agent.renews.open', { until: until ?? '' })
           : copy('access.agent.once', { n: epoch });
   return (
-    <div className={`mkt-krow${k.revoked ? ' revoked' : ''}`} data-testid={`mkt-key-${k.keyId}`} data-revoked={k.revoked} data-state={stuck ? 'not-renewing' : state}>
+    <div className={`mkt-keyrow${k.revoked ? ' revoked' : ''}`} data-testid={`mkt-key-${k.keyId}`} data-revoked={k.revoked} data-state={stuck ? 'not-renewing' : state}>
       <ItemRow tone={tone} state={stuck ? 'not-renewing' : state} testId={`mkt-agent-${agent.id}`}
         title={<>{title} <span className="mkt-muted mkt-xs" data-copy="_data">{k.label}</span> <span className="mkt-mono mkt-muted mkt-xs" data-copy="_data">{k.keyId}…</span></>}
         status={<>{capBadge(k)}{k.revoked
@@ -127,11 +128,11 @@ export function AgentRow({ agent, k, mix, plan, epoch, busy, revokeErr, onRevoke
           : <Badge tone={k.renewsWithPlan ? 'success' : 'warning'} data-copy={k.renewsWithPlan ? 'access.renews.on' : 'access.renews.off'}>{copy(k.renewsWithPlan ? 'access.renews.on' : 'access.renews.off')}</Badge>}</>}
         reason={k.revoked ? undefined : reason}
         actions={k.revoked ? (
-          <button type="button" className="ds-btn ds-sm" data-testid={`mkt-agent-make-${agent.id}`} data-copy="access.agent.make" onClick={onMake}>{copy('access.agent.make')}</button>
+          <button type="button" className="ds-btn" data-testid={`mkt-agent-make-${agent.id}`} data-copy="access.agent.make" onClick={onMake}><Plus size={14} aria-hidden="true" />{copy('access.agent.make')}</button>
         ) : (
           <>
             {!k.renewsWithPlan && (
-              <button type="button" className={stuck || state === 'spent' ? 'ds-btn ds-sm ds-primary' : 'ds-btn ds-sm'} data-testid={`mkt-renew-${k.keyId}`} data-copy="access.fix.renew"
+              <button type="button" className="ds-btn" data-testid={`mkt-renew-${k.keyId}`} data-copy="access.fix.renew"
                 disabled={busy === `renew-${k.keyId}`} onClick={() => onRenew(k.keyId)}>{busy === `renew-${k.keyId}` ? copy('state.working') : copy('access.fix.renew')}</button>
             )}
             <Revoke k={k} agent={agent} busy={busy} onRevoke={onRevoke} />

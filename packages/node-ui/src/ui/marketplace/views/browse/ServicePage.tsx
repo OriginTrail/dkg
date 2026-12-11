@@ -5,7 +5,6 @@
 // the saved query or operation, its inputs and its limits. Each seller can be
 // called from the Playground; the node otherwise picks the seller per call.
 import React from 'react';
-import { Check } from 'lucide-react';
 import { Badge } from '../../../components/ds/Badge.js';
 import { copy, type CopyKey } from '../../copy.generated.js';
 import { marketplaceApi, nodeTakes } from '../../api/client.js';
@@ -103,7 +102,7 @@ export function ServicePage({ service, catalog, budget, onPlan, onSeller, onAdd,
             <div key={store.identityId} className={`mkt-mhead mkt-prow${off ? ' off' : ''}`} data-testid={`mkt-provider-${store.identityId}`} data-available={o?.available ?? 'unknown'}>
               <span className="mkt-item-main">
                 <span className="mkt-fork">
-                  <button type="button" className="mkt-sellerlink" data-testid={`mkt-open-seller-${store.identityId}`} data-copy="_data" onClick={() => onSeller(store.identityId)}>
+                  <button type="button" className="ds-btn ds-link" data-testid={`mkt-open-seller-${store.identityId}`} data-copy="_data" onClick={() => onSeller(store.identityId)}>
                     <strong>{sellerLabel(store.identityId, store.name)}</strong>
                   </button>
                   <SellerChip available={o?.available ?? store.available} />
@@ -125,10 +124,10 @@ export function ServicePage({ service, catalog, budget, onPlan, onSeller, onAdd,
                 </span>
               </span>
               <span className="mkt-item-actions">
-                {sellerChoice && <button type="button" className="ds-btn ds-sm" data-testid={`mkt-try-${store.identityId}`} data-copy="browse.try.seller" disabled={off} onClick={() => onTry(store.identityId)}>{copy('browse.try.seller')}</button>}
+                {sellerChoice && <button type="button" className="ds-btn" data-testid={`mkt-try-${store.identityId}`} data-copy="browse.try.seller" disabled={off} onClick={() => onTry(store.identityId)}>{copy('browse.try.seller')}</button>}
                 {covered
-                  ? <span className="mkt-yours" data-copy="model.covered">{copy('model.covered')} <Check size={12} aria-hidden /></span>
-                  : !onPlan && <button type="button" className="ds-btn ds-sm" data-testid={`mkt-add-${store.identityId}`} data-copy="catalog.add" onClick={onAdd}>{copy('catalog.add')}</button>}
+                  ? <Badge tone="success" data-copy="model.covered">{copy('model.covered')}</Badge>
+                  : !onPlan && <button type="button" className="ds-btn" data-testid={`mkt-add-${store.identityId}`} data-copy="catalog.add" onClick={onAdd}>{copy('catalog.add')}</button>}
               </span>
             </div>
           );

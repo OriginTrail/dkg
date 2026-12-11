@@ -40,7 +40,7 @@ function ReconciledRows({ catalog, epoch }: { catalog: CatalogAnswer; epoch: num
   const landed = rows.reduce((s, x) => s + x.landed.count, 0);
   const matched = rows.reduce((s, x) => s + x.landed.matched, 0);
   return (
-    <div data-testid="mkt-recon-body" data-final={r.data?.final ?? false}>
+    <div className="mkt-callpanel" data-testid="mkt-recon-body" data-final={r.data?.final ?? false}>
       {r.err && !r.data ? <ErrorCard err={r.err} onRetry={r.reload} /> : null}
       {r.data && (
         <div className={r.data.final ? 'mkt-stmtline' : 'mkt-muted mkt-xs'} data-copy={r.data.final ? 'recon.line.final' : 'recon.line.open'}>
@@ -50,7 +50,8 @@ function ReconciledRows({ catalog, epoch }: { catalog: CatalogAnswer; epoch: num
       {r.data && rows.length === 0 && <div className="mkt-muted mkt-xs" data-copy="recon.none">{copy('recon.none')}</div>}
       {rows.length > 0 && (
         <div className="ds-table-scroll">
-        <table className="mkt-act" data-testid="mkt-recon-rows">
+        <table className="data-table ds-table-pin mkt-rows" data-testid="mkt-recon-rows">
+          <thead><tr><th data-copy="history.col.service">{copy('history.col.service')}</th><th data-copy="history.col.seller">{copy('history.col.seller')}</th><th data-copy="recon.col.held">{copy('recon.col.held')}</th><th data-copy="recon.col.landed">{copy('recon.col.landed')}</th><th data-copy="history.col.txs">{copy('history.col.txs')}</th></tr></thead>
           <tbody>
             {rows.map((x) => (
               <tr key={`${x.subscriptionId}:${x.budgetIndex}:${x.seller}`}>
@@ -87,11 +88,12 @@ export function Activity({ catalog, calls, err }: { catalog: CatalogAnswer; call
       </div>
       {needsNodeAdmin(err) ? <div className="mkt-muted mkt-xs" data-copy="activity.admin">{copy('activity.admin')}</div> : err ? <ErrorCard err={err} /> : null}
       <div className="ds-table-scroll">
-      <table className="mkt-act">
+      <table className="data-table mkt-rows">
+        <thead><tr><th data-copy="activity.col.at">{copy('activity.col.at')}</th><th data-copy="history.col.service">{copy('history.col.service')}</th><th data-copy="history.col.seller">{copy('history.col.seller')}</th><th data-copy="activity.col.usage">{copy('activity.col.usage')}</th><th data-copy="activity.col.status">{copy('activity.col.status')}</th><th data-copy="activity.col.key">{copy('activity.col.key')}</th></tr></thead>
         <tbody>
           {shown.slice(0, 20).map((c) => (
             <tr key={c.callId} data-state={c.state}>
-              <td className="mkt-mono" data-copy="_data">{fmtTime(c.at)}</td>
+              <td data-copy="_data">{fmtTime(c.at)}</td>
               <td data-copy="_data">{label(c.serviceId)}</td>
               <td className="mkt-muted" data-copy="_data">{sellerName(c.seller)}</td>
               <td data-copy="activity.units">{copy(isCall(c.serviceId) ? (c.units === 1 ? 'activity.units.call' : 'activity.units.calls') : 'activity.units', { n: c.units.toLocaleString('en-US'), trac: fmtTrac(c.value) })}</td>

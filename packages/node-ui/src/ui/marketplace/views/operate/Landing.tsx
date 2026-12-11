@@ -51,7 +51,7 @@ function SettingsForm({ settings, pending, epoch, onSaved }: { settings: Landing
     pendingApi.saveLanding(next).then((l) => { setSaved(l.restartNeeded ? 'restart' : 'now'); rereadStatus(); onSaved(); }).catch(setErr).finally(() => setBusy(false));
   };
   const field = (value: string, set: (v: string) => void, label: string, testId: string) => (
-    <input className="ds-input mkt-input mkt-input--short mkt-mono" inputMode="numeric" value={value} aria-label={label} aria-invalid={value !== '' && Number.isNaN(Number(value))} data-testid={testId} onChange={(e) => set(e.target.value)} />
+    <input className="ds-input mkt-input mkt-input--short" inputMode="numeric" value={value} aria-label={label} aria-invalid={value !== '' && Number.isNaN(Number(value))} data-testid={testId} onChange={(e) => set(e.target.value)} />
   );
   return (
     <div className="ds-card mkt-card" data-testid="mkt-landing-settings">

@@ -71,9 +71,8 @@ function draftOf(catalog: CatalogAnswer, plan: Plan | null, epoch: 'current' | '
 /** The plan could not be read: why, and a read again, which is always safe to ask for. */
 function PlanUnread({ err, onRetry }: { err: unknown; onRetry: () => void }): React.ReactElement {
   return (
-    <ErrorCard err={err}>
+    <ErrorCard err={err} onRetry={onRetry} always retryTestId="mkt-plan-reload">
       <span className="mkt-xs" data-testid="mkt-plan-unread" data-copy="plan.unread">{copy('plan.unread')}</span>
-      <button type="button" className="ds-btn" data-testid="mkt-plan-reload" data-copy="ctl.retry" onClick={onRetry}>{copy('ctl.retry')}</button>
     </ErrorCard>
   );
 }
@@ -83,7 +82,7 @@ function NotOnPlan({ catalog, current, onPlan, onAdd }: { catalog: CatalogAnswer
   const missing = catalog.services.filter((s) => !current.budgets.some((b) => b.serviceId === s.serviceId) && s.offers.some((o) => o.available !== false));
   return (
     <div className="ds-card mkt-card" data-testid="mkt-addon-list">
-      <h3 data-copy="plans.addon.section">{copy('plans.addon.section')}</h3>
+      <h2 data-copy="plans.addon.section">{copy('plans.addon.section')}</h2>
       <p className="mkt-muted mkt-xs" data-copy="plans.addon.section.note">{copy('plans.addon.section.note', { n: current.epoch, next: current.epoch + 1, t: relAt(current.endsAt) })}</p>
       {missing.length === 0 && <div className="mkt-muted mkt-xs" data-copy="plans.addon.none">{copy('plans.addon.none')}</div>}
       {missing.map((s) => (
@@ -91,7 +90,7 @@ function NotOnPlan({ catalog, current, onPlan, onAdd }: { catalog: CatalogAnswer
           <span>
             <strong title={s.label} data-copy="_data">{serviceName(s)}</strong>{' '}
             <span className="mkt-muted mkt-xs" data-copy="catalog.via">{copy('catalog.via', { sellers: [...new Set(s.offers.map((o) => o.seller))].map(sellerName).join(', ') })}</span>{' '}
-            <span className="mkt-mono mkt-sec" data-copy="_data">{priceText(s.priceMin, s.serviceClass === 'query' ? 'call' : 'token')}</span>
+            <span className="mkt-figure mkt-sec" data-copy="_data">{priceText(s.priceMin, s.serviceClass === 'query' ? 'call' : 'token')}</span>
           </span>
           <span className="mkt-fork">
             {onPlan && <button type="button" className="ds-btn" data-testid={`mkt-addplan-${s.serviceId}`} data-copy="catalog.add" onClick={() => onPlan(s.serviceId)}>{copy('catalog.add')}</button>}

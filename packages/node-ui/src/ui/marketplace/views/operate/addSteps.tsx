@@ -187,7 +187,7 @@ function sizeText(r: TestCallResult): string {
 export function DescribeStep({ d, set, picked }: { d: AddDraft; set: Set; picked: SellableQuery | SellableOperation | null }): React.ReactElement {
   const limit = (label: CopyKey, key: 'capacity' | 'timeoutS' | 'maxRows' | 'maxKiB', unit: CopyKey | null, testId: string) => (
     <Field label={label}>
-      <input className="ds-input mkt-input mkt-input--short mkt-mono" inputMode="numeric" aria-label={copy(label)} value={d[key]} data-testid={testId} onChange={(e) => set({ [key]: e.target.value } as Partial<AddDraft>)} />
+      <input className="ds-input mkt-input mkt-input--short" inputMode="numeric" aria-label={copy(label)} value={d[key]} data-testid={testId} onChange={(e) => set({ [key]: e.target.value } as Partial<AddDraft>)} />
       {unit ? <> <span className="mkt-muted mkt-xs" data-copy={unit}>{copy(unit)}</span></> : null}
     </Field>
   );
@@ -234,7 +234,7 @@ export function PriceStep({ d, set, others, fx, next }: { d: AddDraft; set: Set;
   return (
     <div className="mkt-flow" data-testid="mkt-add-price">
       <Field label={unit === 'call' ? 'editor.price.call' : 'editor.price.token'}>
-        <input className="ds-input mkt-input mkt-input--short mkt-mono" inputMode="decimal" aria-label={copy(unit === 'call' ? 'editor.price.call' : 'editor.price.token')} value={d.price} aria-invalid={d.price !== '' && !wei} data-testid="mkt-add-price-input" onChange={(e) => set({ price: e.target.value })} />{' '}
+        <input className="ds-input mkt-input mkt-input--short" inputMode="decimal" aria-label={copy(unit === 'call' ? 'editor.price.call' : 'editor.price.token')} value={d.price} aria-invalid={d.price !== '' && !wei} data-testid="mkt-add-price-input" onChange={(e) => set({ price: e.target.value })} />{' '}
         <span className="mkt-muted mkt-xs">{priceUnitText(unit)}</span>{usd ? <span className="mkt-muted mkt-xs"> {usd}</span> : null}
       </Field>
       <p className="mkt-muted mkt-xs" data-copy="editor.others">
@@ -263,7 +263,7 @@ export function PreviewStep({ d, name, sellers, provenance }: { d: AddDraft; nam
           </span>
           {d.kind === 'model' && <Badge tone="neutral" data-copy={provenance === 'weights-pinned' ? 'prov.pinned' : 'prov.claimed'}>{copy(provenance === 'weights-pinned' ? 'prov.pinned' : 'prov.claimed')}</Badge>}
         </div>
-        <span className="mkt-mono mkt-sec" data-copy="add.preview.price">{copy('add.preview.price', { price: priceText(wei, unit) })}</span>
+        <span className="mkt-figure mkt-sec" data-copy="add.preview.price">{copy('add.preview.price', { price: priceText(wei, unit) })}</span>
       </div>
     </div>
   );

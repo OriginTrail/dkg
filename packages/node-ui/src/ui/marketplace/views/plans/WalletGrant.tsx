@@ -7,6 +7,7 @@
 // prepare it again. The node never holds the wallet's key; this build
 // connects only the fixture node's sample wallet.
 import React, { useState } from 'react';
+import { RefreshCw, Wallet } from 'lucide-react';
 import { copy, type CopyKey } from '../../copy.generated.js';
 import { pendingApi } from '../../api/pending-client.js';
 import type { WalletAccountsAnswer, WalletGrantPrepared, WalletTx } from '../../api/pending-types.js';
@@ -106,7 +107,7 @@ export function WalletGrant({ onAdded }: { onAdded: () => void }): React.ReactEl
         <div className="ds-card-nested mkt-form" data-testid="mkt-wallet-grant-form" data-step={step.kind}>
           {!owner ? (
             <div className="mkt-fork">
-              <button type="button" className="ds-btn" data-testid="mkt-wallet-connect" data-copy="wallet.connect" disabled={busy} onClick={connect}>{busy ? copy('state.working') : copy('wallet.connect')}</button>
+              <button type="button" className="ds-btn" data-testid="mkt-wallet-connect" data-copy="wallet.connect" disabled={busy} onClick={connect}>{busy ? copy('state.working') : <><Wallet size={14} aria-hidden="true" />{copy('wallet.connect')}</>}</button>
               {onFixtureNode() && <span className="mkt-muted mkt-xs" data-copy="wallet.sample">{copy('wallet.sample')}</span>}
             </div>
           ) : (
@@ -153,14 +154,14 @@ export function WalletGrant({ onAdded }: { onAdded: () => void }): React.ReactEl
               {step.kind === 'stale' && (
                 <div className="mkt-notice" role="note" data-testid="mkt-wallet-stale">
                   <span data-copy="wallet.stale">{copy('wallet.stale', { id: step.accountId })}</span>
-                  <button type="button" className="ds-btn ds-sm" data-testid="mkt-wallet-prepare-again" data-copy="wallet.prepare.again" disabled={busy} onClick={prepare}>{busy ? copy('state.working') : copy('wallet.prepare.again')}</button>
+                  <button type="button" className="ds-btn ds-sm" data-testid="mkt-wallet-prepare-again" data-copy="wallet.prepare.again" disabled={busy} onClick={prepare}>{busy ? copy('state.working') : <><RefreshCw size={12} aria-hidden="true" />{copy('wallet.prepare.again')}</>}</button>
                 </div>
               )}
               {step.kind === 'notyet' && (
                 <div className="mkt-notice" role="note" data-testid="mkt-wallet-notyet">
                   <span data-copy="wallet.notyet">{copy('wallet.notyet', { id: step.prepared.accountId })}</span>
                   <button type="button" className="ds-btn ds-sm" data-testid="mkt-wallet-check" data-copy="wallet.check" disabled={busy}
-                    onClick={() => { const p = step.prepared; setBusy(true); check(p).catch(setErr).finally(() => setBusy(false)); }}>{copy('wallet.check')}</button>
+                    onClick={() => { const p = step.prepared; setBusy(true); check(p).catch(setErr).finally(() => setBusy(false)); }}><RefreshCw size={12} aria-hidden="true" />{copy('wallet.check')}</button>
                 </div>
               )}
             </>

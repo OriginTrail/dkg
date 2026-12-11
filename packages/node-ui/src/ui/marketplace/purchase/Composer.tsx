@@ -226,7 +226,7 @@ export function Composer({ catalog, funding, draft, onChange, fundsEpoch, endsAt
         <input type="checkbox" checked={draft.renew} onChange={(e) => set({ renew: e.target.checked })} />{' '}
         <span data-copy="composer.renew">{copy('composer.renew')}</span>{' '}
         {draft.renew && (
-          <input className="ds-input ds-sm mkt-input mkt-input--short mkt-mono" inputMode="numeric" value={draft.renewUntil} aria-label={copy('composer.renew.until')} data-testid="mkt-renew-until"
+          <input className="ds-input ds-sm mkt-input mkt-input--short" inputMode="numeric" value={draft.renewUntil} aria-label={copy('composer.renew.until')} data-testid="mkt-renew-until"
             onChange={(e) => set({ renewUntil: e.target.value })} />
         )}
       </label>
@@ -236,7 +236,7 @@ export function Composer({ catalog, funding, draft, onChange, fundsEpoch, endsAt
           <label className="mkt-fork mkt-xs" data-testid="mkt-topup-limit-row">
             <span data-copy="composer.topup">{copy('composer.topup')}</span>{' '}
             {/* Named by its label's own sentence; while it holds no limit the node takes, it says so, and points to the reason. */}
-            <input className="ds-input ds-sm mkt-input mkt-input--short mkt-mono" inputMode="decimal" value={draft.topUpLimit} data-testid="mkt-topup-limit"
+            <input className="ds-input ds-sm mkt-input mkt-input--short" inputMode="decimal" value={draft.topUpLimit} data-testid="mkt-topup-limit"
               aria-invalid={topUpLimitOf(draft) === null || undefined} aria-describedby={topUpReasonId} onChange={(e) => set({ topUpLimit: e.target.value })} />{' '}
             <span data-copy="composer.topup.times">{copy('composer.topup.times')}</span>
           </label>

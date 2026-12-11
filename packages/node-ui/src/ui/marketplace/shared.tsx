@@ -3,7 +3,8 @@
 // its off and admin-needed states, one loader hook, relative times, seller
 // names. Going to another page or sub-page is navigation.ts.
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Check, X } from 'lucide-react';
+import { RetryButton } from '../components/ds/RetryButton.js';
+import { Check, ChevronDown, ChevronRight, X } from 'lucide-react';
 import { copy, type CopyKey } from './copy.generated.js';
 import { isMarketplaceError } from './api/client.js';
 import { fmtTrac, fmtTracGrouped } from './amounts.js';
@@ -179,26 +180,31 @@ export function describeError(e: unknown): DescribedError {
   return { copyKey: 'err.generic', message: copy('err.generic'), code: null, detail: e instanceof Error ? e.message : String(e), retryable: true, retryAfter: null };
 }
 
-/** One error card: plain words first, the code one reveal deeper, Retry when the node says it may pass. */
-export function ErrorCard({ err, onRetry, retryKey = 'ctl.retry', children }: {
-  err: unknown; onRetry?: () => void; retryKey?: CopyKey; children?: React.ReactNode;
+/**
+ * One error: the note says it in plain words, with `children` adding what it means here and the code one reveal
+ * deeper. Retry sits below the note (DESIGN.md, Feedback states), when the node says it may pass, or `always`.
+ */
+export function ErrorCard({ err, onRetry, always = false, retryTestId, children }: {
+  err: unknown; onRetry?: () => void; always?: boolean; retryTestId?: string; children?: React.ReactNode;
 }): React.ReactElement {
   const d = describeError(err);
   const [open, setOpen] = useState(false);
   return (
-    <div className="mkt-errcard" role="alert" data-testid="mkt-error-card" data-code={d.code ?? ''}>
-      <div className="mkt-errcard-line" data-copy={d.copyKey}>{d.message}</div>
-      {d.retryAfter != null && <div className="mkt-muted mkt-xs" data-copy="err.retry.after">{copy('err.retry.after', { n: d.retryAfter })}</div>}
-      <div className="mkt-fork">
-        {onRetry && d.retryable && <button type="button" className="ds-btn" data-copy={retryKey} onClick={onRetry}>{copy(retryKey)}</button>}
+    <div className="mkt-error" data-testid="mkt-error-card" data-code={d.code ?? ''}>
+      <div className="mkt-errcard" role="alert">
+        <div className="mkt-errcard-line" data-copy={d.copyKey}>{d.message}</div>
+        {d.retryAfter != null && <div className="mkt-muted mkt-xs" data-copy="err.retry.after">{copy('err.retry.after', { n: d.retryAfter })}</div>}
         {children}
         {(d.code || d.detail) && (
-          <button type="button" className="ds-btn ds-link" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
-            <span data-copy="err.code">{copy('err.code')}</span>{' '}<span className="mkt-mono" data-copy="_data">{d.code ?? '—'}</span>
-          </button>
+          <div className="mkt-fork">
+            <button type="button" className="ds-btn ds-link" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
+              {open ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}<span data-copy="err.code">{copy('err.code')}</span>{' '}<span className="mkt-mono" data-copy="_data">{d.code ?? '—'}</span>
+            </button>
+          </div>
         )}
+        {open && d.detail && <div className="mkt-muted mkt-xs mkt-mono" data-copy="_data">{d.detail}</div>}
       </div>
-      {open && d.detail && <div className="mkt-muted mkt-xs mkt-mono" data-copy="_data">{d.detail}</div>}
+      {onRetry && (always || d.retryable) && <div className="ds-retry-row" data-copy="ctl.retry"><RetryButton onClick={onRetry} data-testid={retryTestId} /></div>}
     </div>
   );
 }

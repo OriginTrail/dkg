@@ -102,12 +102,13 @@ export function ConfirmGate({ catalog, funding, confirming, busy, err, onConfirm
         </div>
       )}
       <div className="ds-table-scroll">
-      <table className="mkt-act" data-testid="mkt-gate-lines">
+      <table className="data-table mkt-rows" data-testid="mkt-gate-lines">
+        <thead><tr><th data-copy="history.col.service">{copy('history.col.service')}</th><th data-copy="gate.col.budget">{copy('gate.col.budget')}</th><th data-copy="gate.col.cap">{copy('gate.col.cap')}</th><th data-copy="history.col.seller">{copy('history.col.seller')}</th></tr></thead>
         <tbody>
           {plan.services.map((s) => (
             <tr key={s.serviceId}>
               <td data-copy="_data"><strong>{label(s.serviceId)}</strong></td>
-              <td className="mkt-mono" data-copy="gate.line.value">{copy('gate.line.value', { trac: fmtTrac(s.value) })}</td>
+              <td data-copy="gate.line.value">{copy('gate.line.value', { trac: fmtTrac(s.value) })}</td>
               <td className="mkt-muted" data-copy="gate.line.cap">{copy('gate.line.cap', { price: priceText(s.maxPricePerUnit, unitOf(s.serviceId)) })}</td>
               <td className="mkt-muted" data-copy={s.pinnedSeller !== undefined ? 'gate.line.pinned' : 'gate.line.any'}>
                 {s.pinnedSeller !== undefined ? copy('gate.line.pinned', { seller: sellerName(s.pinnedSeller) }) : copy('gate.line.any')}

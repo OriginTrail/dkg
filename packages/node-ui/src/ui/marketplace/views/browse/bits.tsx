@@ -3,7 +3,7 @@
 // provenance, where one seller's price stands against the others', the next
 // epoch's price, the way back up the page, and "Add to plan".
 import React from 'react';
-import { ChevronRight, Cloud, Weight } from 'lucide-react';
+import { Cloud, Weight } from 'lucide-react';
 import { Badge } from '../../../components/ds/Badge.js';
 import { copy } from '../../copy.generated.js';
 import type { Fx, Offer, Service } from '../../api/types.js';
@@ -20,7 +20,7 @@ export function PriceLine({ min, max, fx }: { min: string; max?: string; fx: Fx 
   const usdHi = max !== undefined ? usdPerMillion(max, fx.tracUsd) : usdLo;
   return (
     <>
-      <span className="mkt-mono mkt-sec" data-copy="catalog.price.micro">{copy('catalog.price.micro', { micro: lo === hi ? lo : `${lo}–${hi}`, unit: 'tok' })}</span>
+      <span className="mkt-figure mkt-sec" data-copy="catalog.price.micro">{copy('catalog.price.micro', { micro: lo === hi ? lo : `${lo}–${hi}`, unit: 'tok' })}</span>
       {usdLo !== null && <>{' '}<span className="mkt-muted mkt-xs" data-copy="catalog.fx.reference">{copy('catalog.fx.reference', { usd: usdLo === usdHi ? usdLo : `${usdLo}–${usdHi}` })}</span></>}
     </>
   );
@@ -32,7 +32,7 @@ export function UnitPrice({ price, unit, fx, from = false }: { price: string; un
   const usd = unit === 'call' ? usdOf(price, fx.tracUsd) : usdPerMillion(price, fx.tracUsd);
   return (
     <span className="mkt-fork mkt-nowrap">
-      <span className="mkt-mono mkt-sec" data-copy={key}>{copy(key, { price: fmtPrice(price, unit) })}</span>
+      <span className="mkt-figure mkt-sec" data-copy={key}>{copy(key, { price: fmtPrice(price, unit) })}</span>
       {usd !== null && <span className="mkt-muted mkt-xs" data-copy={unit === 'call' ? 'browse.usd.call' : 'browse.usd.token'}>{copy(unit === 'call' ? 'browse.usd.call' : 'browse.usd.token', { usd })}</span>}
     </span>
   );
@@ -82,27 +82,6 @@ export function NextPrice({ offer }: { offer: Offer }): React.ReactElement | nul
   if (!next || next === offer.pricePerUnit) return null;
   if (offer.unit === 'call') return <span className="mkt-muted mkt-xs" data-copy="browse.next.call"> {copy('browse.next.call', { price: fmtPrice(next, 'call') })}</span>;
   return <span className="mkt-muted mkt-xs" data-copy="model.next.epoch"> {copy('model.next.epoch', { price: fmtMicro(next) })}</span>;
-}
-
-/** Back up the page: Browse › Services (or Sellers) › this one. */
-export function Crumbs({ trail, onBack, here }: {
-  trail: ReadonlyArray<{ key: 'browse.crumb.services' | 'browse.crumb.sellers'; onClick: () => void }>;
-  onBack: () => void;
-  here: string;
-}): React.ReactElement {
-  return (
-    <nav className="mkt-crumbs" aria-label={copy('browse.crumbs')} data-testid="mkt-crumbs">
-      <button type="button" className="mkt-sellerlink" data-copy="browse.crumb.browse" data-testid="mkt-crumb-browse" onClick={onBack}>{copy('browse.crumb.browse')}</button>
-      {trail.map((t) => (
-        <React.Fragment key={t.key}>
-          <ChevronRight size={12} aria-hidden />
-          <button type="button" className="mkt-sellerlink" data-copy={t.key} onClick={t.onClick}>{copy(t.key)}</button>
-        </React.Fragment>
-      ))}
-      <ChevronRight size={12} aria-hidden />
-      <span className="mkt-sec" aria-current="page" data-copy="_data">{here}</span>
-    </nav>
-  );
 }
 
 /** "Add to plan": the service goes to Plans' composer, which saves it from the next epoch on. */

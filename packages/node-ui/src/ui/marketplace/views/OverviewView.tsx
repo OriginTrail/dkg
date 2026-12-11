@@ -3,6 +3,7 @@
 // action that deals with it), and the node's marketplace settings, which the
 // UI writes instead of the config file.
 import React, { useState } from 'react';
+import { RefreshCw } from 'lucide-react';
 import { Badge, Count } from '../../components/ds/Badge.js';
 import { copy } from '../copy.generated.js';
 import { isMarketplaceAbsent, isMarketplaceOff, marketplaceApi, needsNodeAdmin } from '../api/client.js';
@@ -136,7 +137,7 @@ function NeedsYou({ alerts, err, catalog, onChanged }: { alerts: Alert[] | null;
           action: <button type="button" className="ds-btn" data-testid={`mkt-ov-fix-${a.id}`} data-copy="ov.alert.addtrac" onClick={() => go('operate', 'wallets')}>{copy('ov.alert.addtrac')}</button> };
       case 'backend-down':
         return { title: copy('ov.alert.backend', { name: n, time: fmtTime(Number(a.facts.since)) }), reason: checked[a.id] ?? copy('ov.alert.backend.body'),
-          action: <button type="button" className="ds-btn" data-testid={`mkt-ov-fix-${a.id}`} data-copy="ov.alert.check" disabled={busy === a.id} onClick={() => check(a)}>{busy === a.id ? copy('state.working') : copy('ov.alert.check')}</button> };
+          action: <button type="button" className="ds-btn" data-testid={`mkt-ov-fix-${a.id}`} data-copy="ov.alert.check" disabled={busy === a.id} onClick={() => check(a)}>{busy === a.id ? copy('state.working') : <><RefreshCw size={14} aria-hidden="true" />{copy('ov.alert.check')}</>}</button> };
       case 'renewal-refused':
         return { title: copy('ov.alert.renewal', { n: a.facts.epoch ?? '—' }), reason: copy('ov.alert.renewal.body'),
           action: <button type="button" className="ds-btn" data-testid={`mkt-ov-fix-${a.id}`} data-copy="ov.open.funding" onClick={() => go('plans', 'funding')}>{copy('ov.open.funding')}</button> };

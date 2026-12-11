@@ -222,13 +222,13 @@ describe('marketplace playground key', () => {
       const c = await openPlayground();
       await type(byTestId(c, 'mkt-play-input'), 'hello');
       await click(byTestId(c, 'mkt-play-send'));
-      await waitForText(c, { uncharged: 'nothing was charged', unknown: 'is not known', busy: 'try again in a moment' }[outcome]);
+      await waitForText(c, { uncharged: 'nothing was charged', unknown: 'can\'t tell whether you were charged', busy: 'try again in a moment' }[outcome]);
       const bubble = byTestId(c, 'mkt-error-bubble');
       expect(bubble?.getAttribute('data-code')).toBe(code);
       expect(bubble?.getAttribute('data-outcome')).toBe(outcome);
       if (outcome === 'unknown') {
         expect(bubble?.textContent).not.toContain('nothing was charged');
-        expect(bubble?.textContent).toContain('check Recent calls in Plans before sending it again');
+        expect(bubble?.textContent).toContain('Check Recent calls in Plans before you send it again');
       }
       if (outcome === 'busy') {
         expect(bubble?.textContent).not.toContain('nothing was charged');
@@ -248,7 +248,7 @@ describe('marketplace playground key', () => {
     await click(byTestId(c, 'mkt-play-send'));
     await waitForText(c, 'The key\'s budget is spent — nothing was charged');
     expect(byTestId(c, 'mkt-error-bubble')?.getAttribute('data-code')).toBe('key_budget');
-    expect(byTestId(c, 'mkt-play-key')?.textContent).toContain('your next message makes a new key');
+    expect(byTestId(c, 'mkt-play-key')?.textContent).toContain('Your next message creates a new one');
     // This epoch's subscription is topped up; the next message makes a key from it, revoking the spent one.
     node.topUp(500_000_000_000_000_000n);
     await flush(50);

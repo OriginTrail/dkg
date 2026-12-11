@@ -176,7 +176,7 @@ describe('marketplace Operate › Wallets', () => {
     useNode('ended');
     on('wallets');
     const c = await render(operate());
-    await waitForText(c, 'is also an operational wallet');
+    await waitForText(c, 'can also use it to publish offers and settle receipts');
     expect(byTestId(c, `mkt-wallet-${FIXTURE_IDS.buyerWallet}`)?.textContent).toContain('Operational');
   });
 });

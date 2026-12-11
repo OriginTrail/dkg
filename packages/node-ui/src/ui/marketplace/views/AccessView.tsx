@@ -7,6 +7,7 @@
 // its status, why, and the action that changes it; revoking says what it
 // stops first. Keys are the node admin's alone.
 import React, { useMemo, useState } from 'react';
+import { Plus } from 'lucide-react';
 import { copy } from '../copy.generated.js';
 import { isMarketplaceAbsent, isMarketplaceOff, localAgents, marketplaceApi, needsNodeAdmin } from '../api/client.js';
 import { pendingApi } from '../api/pending-client.js';
@@ -113,7 +114,7 @@ export function AccessView(): React.ReactElement {
       <div className="ds-card mkt-card" data-testid="mkt-app-keys">
         <div className="mkt-cardhead">
           <h2 data-copy={agentList.length > 0 ? 'access.apps' : 'access.keys'}>{copy(agentList.length > 0 ? 'access.apps' : 'access.keys')}</h2>
-          <button type="button" className="ds-btn" data-testid="mkt-mint-open" data-copy="access.mint" aria-expanded={!!form && form.agentId === ''} onClick={() => setForm((f) => (f && f.agentId === '' ? null : { agentId: '' }))}>{copy('access.mint')}</button>
+          <button type="button" className="ds-btn" data-testid="mkt-mint-open" data-copy="access.mint" aria-expanded={!!form && form.agentId === ''} onClick={() => setForm((f) => (f && f.agentId === '' ? null : { agentId: '' }))}><Plus size={14} aria-hidden="true" />{copy('access.mint')}</button>
         </div>
         {keys.err ? <ErrorCard err={keys.err} onRetry={keys.reload} /> : null}
         {funded.length === 0 && subs.data && <div className="mkt-muted mkt-xs" data-copy="access.nomodels">{copy('access.nomodels')}</div>}

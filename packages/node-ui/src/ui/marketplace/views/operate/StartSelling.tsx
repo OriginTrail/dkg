@@ -5,6 +5,7 @@
 // each send from one that has what it needs), and a first service. The proof
 // stands apart: a node lists without it, and needs it only to land receipts.
 import React, { useState } from 'react';
+import { ChevronDown, ChevronRight, Plus, RefreshCw } from 'lucide-react';
 import { copy, type CopyKey } from '../../copy.generated.js';
 import type { Readiness } from '../../api/pending-types.js';
 import { fmtTrac, fmtTracGrouped } from '../../amounts.js';
@@ -35,7 +36,7 @@ function stepsOf(r: Readiness, onAdd: () => void, onRecheck: () => void, checkin
     { id: 'table', done: r.shardingTable, title: copy('start.table'), body: r.shardingTable ? undefined : copy('start.table.body') },
     {
       id: 'graph', done: r.graph?.admitted ?? false, title: copy('start.graph'), body: copy(r.graph?.admitted ? 'start.graph.body' : 'start.graph.waiting', { graph: r.graph?.id ?? '—' }),
-      actions: <button type="button" className="ds-btn" data-testid="mkt-start-recheck" data-copy="start.recheck" disabled={checking} onClick={onRecheck}>{checking ? copy('state.working') : copy('start.recheck')}</button>,
+      actions: <button type="button" className="ds-btn" data-testid="mkt-start-recheck" data-copy="start.recheck" disabled={checking} onClick={onRecheck}>{checking ? copy('state.working') : <><RefreshCw size={14} aria-hidden="true" />{copy('start.recheck')}</>}</button>,
     },
     {
       id: 'gas', done: gasOk, title: copy('start.gas', { eth: ethTogether(wallets), n: wallets.length }), body: copy('start.gas.body', { n: r.operational.batches }),
@@ -47,7 +48,7 @@ function stepsOf(r: Readiness, onAdd: () => void, onRecheck: () => void, checkin
     },
     {
       id: 'service', done: r.services > 0 ? true : null, title: copy('start.service'), body: copy('start.service.body'),
-      actions: r.services > 0 ? undefined : <button type="button" className="ds-btn ds-primary" data-testid="mkt-start-add" data-copy="services.add" onClick={onAdd}>{copy('services.add')}</button>,
+      actions: r.services > 0 ? undefined : <button type="button" className="ds-btn ds-primary" data-testid="mkt-start-add" data-copy="services.add" onClick={onAdd}><Plus size={14} aria-hidden="true" />{copy('services.add')}</button>,
     },
   ];
 }
@@ -77,7 +78,7 @@ export function StartSelling({ readiness: r, onAdd, onRecheck, checking, collaps
         <h2 data-copy="start.title">{copy('start.title')}</h2>
         <span className="mkt-fork">
           <span className="mkt-sec mkt-sm" data-copy={leftKey}>{copy(leftKey, { n: left })}</span>
-          {collapsible && <button type="button" className="ds-btn ds-ghost ds-sm" aria-expanded={open} data-testid="mkt-start-toggle" data-copy={open ? 'start.hide' : 'start.show'} onClick={() => setOpen((o) => !o)}>{copy(open ? 'start.hide' : 'start.show')}</button>}
+          {collapsible && <button type="button" className="ds-btn ds-ghost ds-sm" aria-expanded={open} data-testid="mkt-start-toggle" data-copy={open ? 'start.hide' : 'start.show'} onClick={() => setOpen((o) => !o)}>{open ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronRight size={12} aria-hidden="true" />}{copy(open ? 'start.hide' : 'start.show')}</button>}
         </span>
       </div>
       {open && (

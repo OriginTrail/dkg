@@ -115,7 +115,7 @@ describe('marketplace Browse: services, sellers, service and seller pages', () =
     expect(c.textContent).toContain('Model, text with tool calls, paid per token');
     expect(c.textContent).toContain('your subscription covers this');
     // The mark is an icon, not a character.
-    expect(c.querySelector('[data-copy="model.covered"] svg.lucide-check')).toBeTruthy();
+    expect(c.querySelector('[data-copy="model.covered"] svg')).toBeTruthy();
     expect(c.textContent).not.toMatch(/[✓✗]/);
     await click(byTestId(c, 'mkt-open-seller-31'));
     await waitForText(c, 'Served value by epoch');
@@ -123,7 +123,7 @@ describe('marketplace Browse: services, sellers, service and seller pages', () =
     expect(text(c, 'mkt-storefront')).toContain('Stake factor 1.25');
     expect(text(c, 'mkt-store-facts')).toContain('8%');
     expect(text(c, `mkt-store-offer-${I.program}`)).toContain('+20% over the cheapest');
-    await click(byTestId(c, 'mkt-crumb-browse'));
+    await click(byTestId(c, 'mkt-crumbs')!.querySelector('button'));
     await waitUntil(() => byTestId(c, 'mkt-models') !== null, 'the Browse list');
     expect(byTestId(c, 'mkt-models')).not.toBeNull();
     expect(c.textContent).not.toContain(MISSING_COPY);
@@ -297,7 +297,7 @@ describe('marketplace Playground', () => {
     await waitUntil(() => byTestId(c, 'mkt-play-stop') !== null, 'the Stop button');
     expect(byTestId(c, 'mkt-play-send')).toBeNull();
     await click(byTestId(c, 'mkt-play-stop'));
-    await waitForText(c, 'Stopped — whether this call was served and charged is not known');
+    await waitForText(c, "Stopped. This node can't tell whether you were charged.");
     expect(byTestId(c, 'mkt-error-bubble')?.getAttribute('data-outcome')).toBe('unknown');
     expect(byTestId(c, 'mkt-play-send')).not.toBeNull();
   });

@@ -107,7 +107,7 @@ export function Meters({ subscription: s, catalog, plan, calls, onTopUp, nowMs =
                 <span className="mkt-muted mkt-xs" data-copy={pinned !== undefined ? 'meter.pinned' : 'meter.routed'}>{pinned !== undefined ? copy('meter.pinned', { seller: sellerName(pinned) }) : copy('meter.routed')}</span>
                 {' — '}{copy('meter.line', { landed: Math.round(usedPct), held: Math.round(heldPct) })}
               </span>
-              <span className="mkt-mono mkt-sec" data-copy="chip.left">{copy('chip.left', { pct: leftPct })}</span>
+              <span className="mkt-figure mkt-sec" data-copy="chip.left">{copy('chip.left', { pct: leftPct })}</span>
             </div>
             <div className={`mkt-bar${hit ? ' hit' : usedPct + heldPct >= 85 ? ' warn' : ''}`} role="img" aria-label={copy('meter.bar', { landed: Math.round(usedPct), held: Math.round(heldPct) })}>
               <Fill pct={usedPct} />

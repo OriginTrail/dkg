@@ -168,7 +168,7 @@ describe('marketplace Treasury', () => {
       { method: 'POST', url: '/api/marketplace/accounts/9/buyer-consent', body: { maxCostPerEpoch: '250000000000000000', expiresAt: NOW_S + 7 * DAY } },
     ]);
     const consent = byTestId(c, 'mkt-consent')?.textContent ?? '';
-    expect(consent).toContain('Give this to account 9\'s owner');
+    expect(consent).toContain('Send this request to the owner of account 9');
     expect(consent).toContain('"maxCostPerEpoch": "250000000000000000"');
     expect(consent).toContain(`"expiresAt": ${NOW_S + 7 * DAY}`);
     expect(onChanged).not.toHaveBeenCalled();

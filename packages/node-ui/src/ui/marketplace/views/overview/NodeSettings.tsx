@@ -53,7 +53,7 @@ export function NodeSettings({ status, onSaved }: { status: MarketplaceStatus; o
           <label className="mkt-check"><input type="checkbox" checked={!edge && selling} disabled={edge} data-testid="mkt-settings-selling" onChange={(e) => setSelling(e.target.checked)} />{' '}<span data-copy="settings.selling">{copy('settings.selling')}</span></label>
           {edge && <div className="mkt-muted mkt-xs" data-copy="settings.selling.edge">{copy('settings.selling.edge')}</div>}
           <label className="mkt-field"><span data-copy="settings.rate">{copy('settings.rate')}</span>
-            <span><input className="ds-input mkt-input mkt-input--short mkt-mono" inputMode="decimal" value={rate} data-testid="mkt-settings-rate" aria-invalid={!rateOk} onChange={(e) => setRate(e.target.value)} />{' '}<span className="mkt-muted mkt-xs" data-copy="settings.rate.unit">{copy('settings.rate.unit')}</span></span>
+            <span><input className="ds-input mkt-input mkt-input--short" inputMode="decimal" value={rate} data-testid="mkt-settings-rate" aria-invalid={!rateOk} onChange={(e) => setRate(e.target.value)} />{' '}<span className="mkt-muted mkt-xs" data-copy="settings.rate.unit">{copy('settings.rate.unit')}</span></span>
           </label>
           {!rateOk && <div className="mkt-errline mkt-xs" data-copy="settings.rate.invalid">{copy('settings.rate.invalid')}</div>}
           {stops.map((k) => <div key={k} className="mkt-notice" role="note" data-copy={k}>{copy(k, { n: status.epoch })}</div>)}

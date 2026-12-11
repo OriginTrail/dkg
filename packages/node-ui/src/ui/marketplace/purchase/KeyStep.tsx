@@ -42,7 +42,7 @@ export function KeyStep({ budgetTrac, onPlans }: { budgetTrac: string; onPlans: 
           <label className="mkt-xs"><span data-copy="key.name.label">{copy('key.name.label')}</span>{' '}
             <input className="ds-input mkt-input mkt-mono" value={label} onChange={(e) => setLabel(e.target.value)} data-testid="mkt-key-label" /></label>
           <label className="mkt-xs"><span data-copy="key.cap.label">{copy('key.cap.label')}</span>{' '}
-            <input className="ds-input mkt-input mkt-mono" inputMode="decimal" value={budget} onChange={(e) => setBudget(e.target.value)} data-testid="mkt-key-budget" />{' '}
+            <input className="ds-input mkt-input" inputMode="decimal" value={budget} onChange={(e) => setBudget(e.target.value)} data-testid="mkt-key-budget" />{' '}
             <span data-copy="composer.budget.trac">{copy('composer.budget.trac')}</span></label>
           <button type="button" className="ds-btn ds-primary" data-testid="mkt-mint" data-copy="key.mint" onClick={mint} disabled={busy || !wei || !label.trim()}>
             {busy ? copy('state.working') : copy('key.mint')}

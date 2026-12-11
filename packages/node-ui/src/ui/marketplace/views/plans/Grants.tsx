@@ -7,13 +7,14 @@
 // be out of date, and can be signed again. Using an account a browser wallet
 // owns is in WalletGrant.tsx.
 import React, { useState } from 'react';
+import { Plus } from 'lucide-react';
 import { Badge } from '../../../components/ds/Badge.js';
 import { copy, type CopyKey } from '../../copy.generated.js';
 import { marketplaceApi } from '../../api/client.js';
 import type { Consent, ConsentSigned, Grant } from '../../api/types.js';
 import { fmtAt, fmtHex, fmtTrac, tracOfWei, weiOfTrac } from '../../amounts.js';
 import { ErrorCard, useLoad } from '../../shared.js';
-import { DestructiveAction } from '../../parts/Confirm.js';
+import { Consequence } from '../../parts/Confirm.js';
 import { CopyButton } from '../../parts/CopyButton.js';
 import { Facts } from '../../parts/Item.js';
 
@@ -27,10 +28,10 @@ export function LimitFields({ limit, days, setLimit, setDays }: { limit: string;
   return (
     <span className="mkt-fork">
       <label className="mkt-xs"><span data-copy="treasury.limit">{copy('treasury.limit')}</span>{' '}
-        <input className="ds-input mkt-input mkt-input--short mkt-mono" inputMode="decimal" value={limit} data-testid="mkt-grant-limit" onChange={(e) => setLimit(e.target.value)} />{' '}
+        <input className="ds-input mkt-input mkt-input--short" inputMode="decimal" value={limit} data-testid="mkt-grant-limit" onChange={(e) => setLimit(e.target.value)} />{' '}
         <span data-copy="treasury.limit.unit">{copy('treasury.limit.unit')}</span></label>
       <label className="mkt-xs"><span data-copy="treasury.expiry">{copy('treasury.expiry')}</span>{' '}
-        <input className="ds-input mkt-input mkt-input--short mkt-mono" inputMode="numeric" value={days} data-testid="mkt-grant-days" onChange={(e) => setDays(e.target.value)} />{' '}
+        <input className="ds-input mkt-input mkt-input--short" inputMode="numeric" value={days} data-testid="mkt-grant-days" onChange={(e) => setDays(e.target.value)} />{' '}
         <span data-copy="treasury.expiry.unit">{copy('treasury.expiry.unit')}</span></label>
     </span>
   );
@@ -120,7 +121,7 @@ function GrantForm({ accounts, initial, onDone, onCancel }: {
           {consent && !problem && (
             <>
               <Facts testId="mkt-grant-terms" rows={[
-                { key: 'grants.account', value: <span className="mkt-mono">{consent.terms.accountId}</span> },
+                { key: 'grants.account', value: consent.terms.accountId },
                 { key: 'grants.buyer', value: <span className="mkt-mono">{consent.terms.buyer}</span> },
                 { key: 'grants.col.limit', value: copy('ov.trac', { trac: tracOfWei(consent.terms.maxCostPerEpoch) }) },
                 { key: 'grants.col.until', value: fmtAt(consent.terms.expiresAt) },
@@ -145,6 +146,7 @@ function GrantForm({ accounts, initial, onDone, onCancel }: {
 export function GrantsPanel({ ownedAccounts, epoch }: { ownedAccounts: string[]; epoch: number }): React.ReactElement {
   const a = useLoad(() => marketplaceApi.accounts());
   const [form, setForm] = useState<{ edit?: Given } | null>(null);
+  const [removing, setRemoving] = useState<Given | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<unknown>(null);
   // The grants on accounts this node owns, but for the one to its own buyer wallet.
@@ -168,7 +170,7 @@ export function GrantsPanel({ ownedAccounts, epoch }: { ownedAccounts: string[];
       <div className="ds-card mkt-card" data-testid="mkt-grants-given">
         <div className="mkt-cardhead">
           <h2 data-copy="grants.given">{copy('grants.given')}</h2>
-          {ownedAccounts.length > 0 && !form && <button type="button" className="ds-btn" data-testid="mkt-grant-add" data-copy="grants.add" onClick={() => setForm({})}>{copy('grants.add')}</button>}
+          {ownedAccounts.length > 0 && !form && <button type="button" className="ds-btn" data-testid="mkt-grant-add" data-copy="grants.add" onClick={() => setForm({})}><Plus size={14} aria-hidden="true" />{copy('grants.add')}</button>}
         </div>
         <p className="mkt-muted mkt-xs" data-copy="grants.given.intro">{copy('grants.given.intro')}</p>
         {/* One form per grant: Change on another row opens that row's grant, not the last one's terms. */}
@@ -178,7 +180,7 @@ export function GrantsPanel({ ownedAccounts, epoch }: { ownedAccounts: string[];
         {a.data && given.length === 0 && <div className="mkt-muted mkt-sm" data-copy="grants.given.none">{copy('grants.given.none')}</div>}
         {a.data && given.length > 0 && (
           <div className="ds-table-scroll">
-            <table className="data-table">
+            <table className="data-table mkt-rows">
               <thead><tr>
                 {(['grants.col.buyer', 'grants.col.account', 'grants.col.limit', 'grants.col.until', 'grants.col.used'] as const).map((k) => <th key={k} className={k === 'grants.col.limit' || k === 'grants.col.used' ? 'ds-num' : undefined} data-copy={k}>{copy(k, { n: epoch })}</th>)}
                 <th><span className="v10-sr-only" data-copy="grants.col.actions">{copy('grants.col.actions')}</span></th>
@@ -186,16 +188,17 @@ export function GrantsPanel({ ownedAccounts, epoch }: { ownedAccounts: string[];
               <tbody>
                 {given.map((x) => (
                   <tr key={`${x.accountId}:${x.buyer}`} data-testid={`mkt-grant-${x.buyer}`}>
-                    <td>{x.buyerName ? <>{x.buyerName} </> : null}<span className="mkt-mono mkt-muted" title={x.buyer}>{fmtHex(x.buyer)}</span></td>
-                    <td className="mkt-mono">{x.accountId}</td>
+                    <td>{x.buyerName ? <div>{x.buyerName}</div> : null}<span className="mkt-mono mkt-muted" title={x.buyer}>{fmtHex(x.buyer)}</span></td>
+                    <td>{x.accountId}</td>
                     <td className="ds-num">{copy('ov.trac', { trac: fmtTrac(x.maxCostPerEpoch) })}</td>
-                    <td>{fmtAt(x.expiresAt)}</td>
+                    <td className="mkt-wrap">{fmtAt(x.expiresAt)}</td>
                     <td className="ds-num">{x.usedThisEpoch !== undefined ? copy('ov.trac', { trac: fmtTrac(x.usedThisEpoch) }) : <span className="mkt-muted" data-copy="grants.used.unknown">{copy('grants.used.unknown')}</span>}</td>
                     <td>
                       <span className="mkt-fork mkt-nowrap">
                         <button type="button" className="ds-btn ds-sm" data-testid={`mkt-grant-change-${x.buyer}`} data-copy="grants.change" onClick={() => setForm({ edit: x })}>{copy('grants.change')}</button>
-                        <DestructiveAction testId={`mkt-grant-remove-${x.buyer}`} label="grants.remove" confirm="grants.remove.yes" consequence="grants.remove.consequence"
-                          vars={{ name: x.buyerName ?? fmtHex(x.buyer), id: x.accountId }} busy={busy === `${x.accountId}:${x.buyer}`} onConfirm={() => remove(x)} />
+                        <button type="button" className="ds-btn ds-danger ds-sm" data-testid={`mkt-grant-remove-${x.buyer}`} data-copy="grants.remove" disabled={busy === `${x.accountId}:${x.buyer}`} onClick={() => setRemoving(x)}>
+                            {busy === `${x.accountId}:${x.buyer}` ? copy('state.working') : copy('grants.remove')}
+                          </button>
                       </span>
                     </td>
                   </tr>
@@ -203,6 +206,10 @@ export function GrantsPanel({ ownedAccounts, epoch }: { ownedAccounts: string[];
               </tbody>
             </table>
           </div>
+        )}
+        {removing && (
+          <Consequence testId={`mkt-grant-remove-${removing.buyer}`} label="grants.remove" confirm="grants.remove.yes" consequence="grants.remove.consequence"
+            vars={{ name: removing.buyerName ?? fmtHex(removing.buyer), id: removing.accountId }} onCancel={() => setRemoving(null)} onConfirm={() => { setRemoving(null); remove(removing); }} />
         )}
         {err ? <ErrorCard err={err} /> : null}
         <p className="mkt-muted mkt-xs" data-copy="grants.given.note">{copy('grants.given.note')}</p>
@@ -214,7 +221,7 @@ export function GrantsPanel({ ownedAccounts, epoch }: { ownedAccounts: string[];
         {asked && asked.length === 0 && <div className="mkt-muted mkt-sm" data-copy="grants.asked.none">{copy('grants.asked.none')}</div>}
         {asked?.map((x) => (
           <div key={`${x.accountId}:${x.at}`} className="mkt-payrow" data-testid={`mkt-asked-${x.accountId}`} data-state={x.state}>
-            <span className="mkt-mono mkt-muted">{fmtAt(x.at)}</span>
+            <span className="mkt-figure mkt-muted">{fmtAt(x.at)}</span>
             <span className="mkt-payrow-main">
               <strong data-copy="treasury.account">{copy('treasury.account', { id: x.accountId })}</strong>
               <span className="mkt-muted mkt-xs" data-copy={askedKey(x)}>{copy(askedKey(x), { limit: fmtTrac(x.maxCostPerEpoch), t: fmtAt(x.expiresAt) })}</span>
