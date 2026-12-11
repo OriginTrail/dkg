@@ -11,6 +11,25 @@ function vmRecoveryTarget(localCgId: string, ordinal: number, kaId = String(ordi
 }
 
 describe('VM recovery rotation policy', () => {
+  it('uses its injected clock for collection deadlines and backoff admission', () => {
+    const clock = { now: 1_000 };
+    const policy = fixture(clock);
+    const target = vmRecoveryTarget('clock', 0);
+    const record = policy.prepare(target, ['peer']).record!;
+    expect(record.collectionDeadlineAt).toBe(601_000);
+    clock.now = 2_000;
+    policy.recordAttempt(target, 'peer', record);
+    expect(record.collectionDeadlineAt).toBe(602_000);
+    policy.settle(target, 'peer', 'clean-absent', ['peer'], record);
+    expect(record.nextRetryAt).toBeGreaterThanOrEqual(50_000);
+    expect(record.nextRetryAt).toBeLessThanOrEqual(74_000);
+    const retryAt = record.nextRetryAt;
+    clock.now = retryAt - 1;
+    expect(policy.prepare(target, ['peer']).suppressed).toBe(true);
+    clock.now = retryAt;
+    expect(policy.prepare(target, ['peer']).suppressed).toBe(false);
+  });
+
   it('does not exponentially amplify incomplete recovery as the peer roster grows', async () => {
     const clock = { now: 100 };
     const policy = fixture(clock);
@@ -20,7 +39,7 @@ describe('VM recovery rotation policy', () => {
     const peerC = '12D3KooWIncompleteGrowthC';
 
     const initial = policy.prepare(
-      target, [peerA], 100,
+      target, [peerA],
     ).record;
     policy.settle(
       target, peerA, 'incomplete', [peerA], initial,
@@ -30,7 +49,7 @@ describe('VM recovery rotation policy', () => {
     });
 
     const grownOnce = policy.prepare(
-      target, [peerA, peerB], 101,
+      target, [peerA, peerB],
     ).record;
     expect(grownOnce).toBe(initial);
     expect(grownOnce).toMatchObject({ phase: 'collecting', failures: 0, nextRetryAt: 0 });
@@ -43,7 +62,7 @@ describe('VM recovery rotation policy', () => {
     });
 
     const grownTwice = policy.prepare(
-      target, [peerA, peerB, peerC], 102,
+      target, [peerA, peerB, peerC],
     ).record;
     expect(grownTwice).toBe(initial);
     expect(grownTwice).toMatchObject({ phase: 'collecting', failures: 0, nextRetryAt: 0 });
@@ -66,7 +85,7 @@ describe('VM recovery rotation policy', () => {
     const peerD = '12D3KooWRotationReplacementD';
 
     const initial = policy.prepare(
-      target, [peerA, peerB, peerC], clock.now,
+      target, [peerA, peerB, peerC],
     ).record;
     for (const peerId of [peerA, peerB, peerC]) {
       policy.settle(
@@ -77,7 +96,7 @@ describe('VM recovery rotation policy', () => {
 
     clock.now += 1;
     const replaced = policy.prepare(
-      target, [peerA, peerC, peerD], clock.now,
+      target, [peerA, peerC, peerD],
     ).record;
     expect(replaced).toBe(initial);
     expect(replaced).toMatchObject({ phase: 'collecting', failures: 1, nextRetryAt: 0 });
@@ -92,7 +111,7 @@ describe('VM recovery rotation policy', () => {
 
     clock.now += 1;
     const rejoined = policy.prepare(
-      target, [peerA, peerB, peerC], clock.now,
+      target, [peerA, peerB, peerC],
     ).record;
     expect(rejoined).toBe(initial);
     expect(rejoined).toMatchObject({ phase: 'collecting', failures: 1, nextRetryAt: 0 });
@@ -110,7 +129,7 @@ describe('VM recovery rotation policy', () => {
 
     const partialTarget = vmRecoveryTarget('rotation-shrink', 0, '87');
     const partial = policy.prepare(
-      partialTarget, [peerA, peerB], 100,
+      partialTarget, [peerA, peerB],
     ).record;
     policy.settle(
       partialTarget, peerA, 'incomplete', [peerA, peerB], partial,
@@ -118,7 +137,7 @@ describe('VM recovery rotation policy', () => {
     expect([...partial.attemptedPeerIds]).toEqual([peerA]);
 
     const shrunkPartial = policy.prepare(
-      partialTarget, [peerA], 101,
+      partialTarget, [peerA],
     );
     expect(shrunkPartial.suppressed).toBe(false);
     expect(shrunkPartial.record).toMatchObject({ phase: 'collecting', failures: 0 });
@@ -132,7 +151,7 @@ describe('VM recovery rotation policy', () => {
 
     const backoffTarget = vmRecoveryTarget('rotation-shrink', 1, '88');
     const backoff = policy.prepare(
-      backoffTarget, [peerA, peerB], 200,
+      backoffTarget, [peerA, peerB],
     ).record;
     for (const peerId of [peerA, peerB]) {
       policy.settle(
@@ -141,7 +160,7 @@ describe('VM recovery rotation policy', () => {
     }
     expect(backoff.phase).toBe('backoff');
     const shrunkBackoff = policy.prepare(
-      backoffTarget, [peerA], 201,
+      backoffTarget, [peerA],
     );
     expect(shrunkBackoff.suppressed).toBe(false);
     expect(shrunkBackoff.record).toMatchObject({ phase: 'collecting', failures: 1 });
@@ -156,7 +175,7 @@ describe('VM recovery rotation policy', () => {
     const ordinaryPeer = '12D3KooWUnconfirmedOrdinary';
     const target = vmRecoveryTarget(localCgId, 0, 'unconfirmed');
     const first = policy.prepare(
-      target, [ordinaryPeer], 100, false,
+      target, [ordinaryPeer], false,
     );
     policy.settle(
       target, ordinaryPeer, 'clean-absent', [ordinaryPeer], first.record,
@@ -167,7 +186,7 @@ describe('VM recovery rotation policy', () => {
     });
 
     const retry = policy.prepare(
-      target, [ordinaryPeer], 101, false,
+      target, [ordinaryPeer], false,
     );
     expect(retry.suppressed).toBe(false);
     expect(retry.record).toBe(first.record);
@@ -180,7 +199,7 @@ describe('VM recovery rotation policy', () => {
       target, ordinaryPeer, 'clean-absent', [ordinaryPeer], retry.record,
     );
     const confirmed = policy.prepare(
-      target, [ordinaryPeer], 102, true,
+      target, [ordinaryPeer], true,
     );
     expect(confirmed.suppressed).toBe(false);
     expect(confirmed.record).toBe(retry.record);
@@ -190,7 +209,7 @@ describe('VM recovery rotation policy', () => {
       target, ordinaryPeer, 'clean-absent', [ordinaryPeer], confirmed.record,
     );
     expect(policy.prepare(
-      target, [ordinaryPeer], 103, true,
+      target, [ordinaryPeer], true,
     ).suppressed).toBe(true);
   });
 
@@ -202,7 +221,7 @@ describe('VM recovery rotation policy', () => {
     const curatorPeer = '12D3KooWProofGrowthCurator';
     const target = vmRecoveryTarget(localCgId, 0, 'proof-growth');
     const unconfirmed = policy.prepare(
-      target, [ordinaryPeer], 100, false,
+      target, [ordinaryPeer], false,
     );
     policy.settle(
       target, ordinaryPeer, 'clean-absent', [ordinaryPeer], unconfirmed.record,
@@ -210,7 +229,7 @@ describe('VM recovery rotation policy', () => {
     expect([...unconfirmed.record.cleanAbsentPeerIds]).toEqual([ordinaryPeer]);
 
     const confirmed = policy.prepare(
-      target, [ordinaryPeer, curatorPeer], 101, true,
+      target, [ordinaryPeer, curatorPeer], true,
     );
     expect(confirmed.suppressed).toBe(false);
     expect(confirmed.record).toBe(unconfirmed.record);

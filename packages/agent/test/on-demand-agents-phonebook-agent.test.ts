@@ -336,7 +336,7 @@ describe('on-demand agents phonebook on a fresh Edge', () => {
     });
     const now = Date.now();
     for (const target of edge.targets) {
-      Object.assign(edge.internals.vmReconcileRotationPolicy.prepare(target, [CORE], now).record!, {
+      Object.assign(edge.internals.vmReconcileRotationPolicy.prepare(target, [CORE]).record!, {
         localCgId: CG,
         onChainCgId: target.onChainCgId,
         ordinal: target.ordinal,
@@ -537,7 +537,7 @@ describe('on-demand agents phonebook on a fresh Edge', () => {
     const target = edge.targets[0]!;
     const slotKey = edge.internals.vmReconcileRotationPolicy.slotKey(target);
     edge.internals.subscribedContextGraphs.set(CG, { subscribed: true, synced: false, syncMode: 'always-on' });
-    Object.assign(edge.internals.vmReconcileRotationPolicy.prepare(target, [CORE], Date.now()).record!, {
+    Object.assign(edge.internals.vmReconcileRotationPolicy.prepare(target, [CORE]).record!, {
       localCgId: CG,
       onChainCgId: target.onChainCgId,
       ordinal: target.ordinal,

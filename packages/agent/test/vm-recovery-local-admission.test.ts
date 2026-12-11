@@ -282,7 +282,7 @@ describe('VM recovery under node-local admission pressure', () => {
         cleanAbsentPeerIds: new Set([fallback]), lastAttemptedPeerId: fallback,
         collectionDeadlineAt: old.collectionDeadlineAt + 100, failures: 7 };
       h.internals.vmReconcileRotationPolicy.forgetSlot(key);
-      const installed = h.internals.vmReconcileRotationPolicy.prepare(h.targets[0]!, [...newer.candidatePeerIds], 100).record!;
+      const installed = h.internals.vmReconcileRotationPolicy.prepare(h.targets[0]!, [...newer.candidatePeerIds]).record!;
       Object.assign(installed, newer);
       replacement = installed;
       return { admission: 'local-admission-deferred', disposition: 'incomplete', result: emptyResult() };

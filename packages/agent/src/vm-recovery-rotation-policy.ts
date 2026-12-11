@@ -157,7 +157,7 @@ export class VmRecoveryRotationPolicy {
         return {
           index,
           target,
-          prepared: this.prepare(
+          prepared: this.prepareAt(
             target,
             observedCandidatePeerIds,
             now,
@@ -187,7 +187,6 @@ export class VmRecoveryRotationPolicy {
           prepared: this.prepare(
             target,
             orderedPeerIds,
-            this.options.now(),
             curatorRosterConfirmed,
           ),
         }))
@@ -292,7 +291,11 @@ export class VmRecoveryRotationPolicy {
     this.records.set(slotKey, record);
   }
 
-  prepare(target: VmRecoveryRotationTarget, candidatePeerIds: readonly string[], now: number, curatorRosterConfirmed = true): {
+  prepare(target: VmRecoveryRotationTarget, candidatePeerIds: readonly string[], curatorRosterConfirmed = true) {
+    return this.prepareAt(target, candidatePeerIds, this.options.now(), curatorRosterConfirmed);
+  }
+
+  private prepareAt(target: VmRecoveryRotationTarget, candidatePeerIds: readonly string[], now: number, curatorRosterConfirmed: boolean): {
     slotKey: string;
     record?: VmReconcileRotationRecord;
     suppressed: boolean;

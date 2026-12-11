@@ -7,7 +7,7 @@ const current = policy.current(target)!;
 current.phase = 'backoff';
 // @ts-expect-error peer evidence is read-only too.
 current.attemptedPeerIds.clear();
-const prepared = policy.prepare(target, ['peer'], 0).record!;
+const prepared = policy.prepare(target, ['peer']).record!;
 // @ts-expect-error preparations retain identity without granting mutation authority.
 prepared.failures = 10;
 // @ts-expect-error callers cannot add clean-absence evidence.
