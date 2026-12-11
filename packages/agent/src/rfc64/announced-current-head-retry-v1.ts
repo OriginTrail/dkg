@@ -26,7 +26,7 @@
 
 import type { Rfc64PublicCatalogCurrentHeadScopeV1 } from './public-catalog-current-head-discovery-v1.js';
 import type { Rfc64PublicCatalogHeadAnnouncementV1 } from './public-catalog-transport-v1.js';
-import { rfc64ReceiverHeadKeyV1 } from './public-catalog-receiver-task-lifecycle-v1.js';
+import { rfc64ReceiverHeadKeyV1, rfc64ReceiverCatalogScopeKeyV1 } from './public-catalog-receiver-task-lifecycle-v1.js';
 
 /**
  * Delay armed AFTER a re-pull pass completes, before the next pass may start.
@@ -267,14 +267,92 @@ export function compareCatalogVersionsV1(left: string, right: string): -1 | 0 | 
   return l < r ? -1 : l > r ? 1 : 0;
 }
 
-export function announcedCurrentHeadScopeKeyV1(
-  scope: Readonly<Rfc64PublicCatalogCurrentHeadScopeV1>,
-): string {
-  return [
-    scope.networkId,
-    scope.contextGraphId,
-    scope.subGraphName ?? '',
-    scope.authorAddress,
-    scope.catalogEra,
-  ].join('\n');
+/** Discovery and delivered announcements share exactly the receiver scope identity. */
+export const announcedCurrentHeadScopeKeyV1 = rfc64ReceiverCatalogScopeKeyV1;
+
+/** Own every pending/in-flight transition; the service owns I/O and observation. */
+export class Rfc64AnnouncedCurrentHeadLaneV1 {
+  readonly #targets = new Map<string, AnnouncedCurrentHeadTargetV1>();
+  readonly #inFlight = new Map<string, Set<AnnouncedCurrentHeadTargetV1>>();
+  readonly #retry: Rfc64AnnouncedHeadRetryScheduleV1;
+  constructor(private readonly options: {
+    intervalMs: number; maxScopes: number; maxProviders: number; maxAttempts: number;
+  }) { this.#retry = new Rfc64AnnouncedHeadRetryScheduleV1(options); }
+
+  get maxAttempts(): number { return this.options.maxAttempts; }
+  get size(): number { return this.#targets.size; }
+  clear(): void { this.#targets.clear(); this.#inFlight.clear(); }
+  forget(contextGraphId: string): void {
+    for (const [key, target] of this.#targets) {
+      if (target.scope.contextGraphId === contextGraphId) this.#targets.delete(key);
+    }
+  }
+  outstanding(contextGraphId: string): AnnouncedCurrentHeadTargetV1[] {
+    return [...this.#inFlight.values()].flatMap(targets => [...targets])
+      .concat([...this.#targets.values()].filter(target => target.pullRequested))
+      .filter(target => target.scope.contextGraphId === contextGraphId);
+  }
+  settleSatisfied(announcement: Rfc64PublicCatalogHeadAnnouncementV1, isSatisfied: () => boolean): boolean {
+    const key = announcedCurrentHeadScopeKeyV1(announcement);
+    const retained = this.#targets.get(key);
+    if (this.#inFlight.has(key)
+      || (retained !== undefined && !hintSettlesRetainedAnnouncedHeadV1(retained, announcement))) return false;
+    if (!isSatisfied()) return false;
+    this.#targets.delete(key);
+    return true;
+  }
+  request(announcement: Rfc64PublicCatalogHeadAnnouncementV1, remotePeerId: string): boolean {
+    const key = announcedCurrentHeadScopeKeyV1(announcement);
+    let target = this.#targets.get(key);
+    let fresh = target === undefined;
+    if (target === undefined) {
+      if (this.#targets.size >= this.options.maxScopes || this.#retry.isQuiet(announcement, remotePeerId)) return false;
+      target = { scope: Object.freeze({ networkId: announcement.networkId,
+        contextGraphId: announcement.contextGraphId, subGraphName: announcement.subGraphName,
+        authorAddress: announcement.authorAddress, catalogEra: announcement.catalogEra }),
+        remotePeerIds: new Set(), announcement, attempts: 0, retryAt: 0, pullRequested: true };
+      this.#targets.set(key, target);
+    } else if (compareCatalogVersionsV1(announcement.catalogVersion, target.announcement.catalogVersion) > 0) {
+      target.announcement = announcement; target.attempts = 0; fresh = true;
+    }
+    if (target.remotePeerIds.size < this.options.maxProviders && !target.remotePeerIds.has(remotePeerId)) {
+      target.remotePeerIds.add(remotePeerId); fresh = true;
+    }
+    if (fresh) target.pullRequested = true;
+    return fresh;
+  }
+  takeDue(): [string, AnnouncedCurrentHeadTargetV1][] {
+    const due = [...this.#targets.entries()].filter(([, target]) => target.pullRequested || this.#retry.isDue(target.retryAt));
+    for (const [key, target] of due) {
+      this.#targets.delete(key); target.pullRequested = false;
+      let running = this.#inFlight.get(key);
+      if (running === undefined) { running = new Set(); this.#inFlight.set(key, running); }
+      running.add(target);
+    }
+    return due;
+  }
+  complete(target: AnnouncedCurrentHeadTargetV1, retryable: boolean): {
+    reason: 'retained' | 'budget' | 'capacity' | 'nonretryable'; evicted: AnnouncedCurrentHeadTargetV1[];
+  } {
+    target.attempts += 1;
+    const evicted: AnnouncedCurrentHeadTargetV1[] = [];
+    if (!retryable) return { reason: 'nonretryable', evicted };
+    const key = announcedCurrentHeadScopeKeyV1(target.scope);
+    if (target.attempts >= this.options.maxAttempts) {
+      this.#retry.quiet(target.announcement, target.remotePeerIds);
+      const repeat = this.#targets.get(key);
+      if (repeat !== undefined && this.#retry.isQuietFromAll(repeat.announcement, repeat.remotePeerIds)) this.#targets.delete(key);
+      return { reason: 'budget', evicted };
+    }
+    target.retryAt = this.#retry.retryAt(target.attempts);
+    const retained = retainAnnouncedCurrentHeadTargetV1(this.#targets, key, target, this.options, victim => evicted.push(victim));
+    return { reason: retained ? 'retained' : 'capacity', evicted };
+  }
+  settle(target: AnnouncedCurrentHeadTargetV1): boolean {
+    const key = announcedCurrentHeadScopeKeyV1(target.scope);
+    const running = this.#inFlight.get(key);
+    if (running?.delete(target) !== true) return false;
+    if (running.size === 0) this.#inFlight.delete(key);
+    return true;
+  }
 }
