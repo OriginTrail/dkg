@@ -74,8 +74,6 @@
 }
 .v10-agent-chip-fw { font-weight: 700; color: var(--agent-color, var(--identity-fallback)); }
 .v10-agent-chip-op { opacity: 0.85; }
-/* The comma between the framework and "driven by …"; the framework's own text stays its name. */
-.v10-agent-chip-fw:has(+ .v10-agent-chip-op)::after { content: ','; font-weight: 400; color: var(--text-tertiary); }
 
 /* Size variants */
 /* Avatars 20 / 24 / 32 on the shared scale; chip heights match the controls. */

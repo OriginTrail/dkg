@@ -216,8 +216,8 @@ function LayerCell({
     >
       <div className="v10-memstack-cell-stats">
         <span className="v10-memstack-cell-n">{entityCount}</span>
-        <span className="v10-memstack-cell-n-lbl">
-          {partial ? 'loaded ' : ''}entit{entityCount === 1 ? 'y' : 'ies'}
+        <span className="v10-memstack-cell-n-part">
+          <span className="v10-memstack-cell-n-lbl">{partial ? 'loaded ' : ''}entit{entityCount === 1 ? 'y' : 'ies'}</span>,
         </span>
         <span className="v10-memstack-cell-t">{formatNumber(tripleCount)}</span>
         <span className="v10-memstack-cell-t-lbl">{partial ? 'loaded triples' : 'triples'}</span>
