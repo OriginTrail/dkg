@@ -6,7 +6,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { marketplaceApi, marketplaceGateway, nodeCall } from '../src/ui/marketplace/api/client.js';
 import { pendingApi } from '../src/ui/marketplace/api/pending-client.js';
-import { PENDING_ROUTES, matchPending, pendingPath, routeOnNode, type PendingRouteId } from '../src/ui/marketplace/api/pending-routes.js';
+import { PENDING_ROUTES, matchPending, pendingPath, type PendingRoute, type PendingRouteId } from '../src/ui/marketplace/api/pending-routes.js';
 import { createFixtureNode, fixtureNodeFetch } from '../src/ui/marketplace/api/fixture-node.js';
 import { fixtureApi, type ServerRequest, type ServerResponse } from '../src/ui/marketplace/api/fixture-server.js';
 import { FIXTURE_IDS, FIXTURE_SCENARIOS, FIXTURE_SECRET, fixtureWorld } from '../src/ui/marketplace/api/fixtures.js';
@@ -112,20 +112,26 @@ describe('what the pages send to a node', () => {
     const sent: string[] = [];
     const node = fixtureNodeFetch(createFixtureNode('active'));
     vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => { sent.push(`${init?.method ?? 'GET'} ${String(input)}`); return node(input, init); });
+    const refused: PendingRouteId[] = [];
     for (const id of Object.keys(PENDING_ROUTES) as PendingRouteId[]) {
-      const route = PENDING_ROUTES[id];
+      const route = PENDING_ROUTES[id] as PendingRoute;
       if (route.method === 'GET') continue;
       const path = pendingPath(id, paramsOf(id));
       const before = sent.length;
       const call = nodeCall(route.method, path, {});
-      if (routeOnNode(id)) {
+      // By the route's own mark in the list, not by the client's helper that reads it.
+      if (route.onNode === true) {
         await call.catch(() => undefined);
         expect(sent.slice(before), id).toEqual([`${route.method} /api/marketplace${path}`]);
       } else {
+        refused.push(id);
         await expect(call, id).rejects.toMatchObject({ code: 'NeedsNewerNode', unsent: true });
         expect(sent.slice(before), id).toEqual([]);
       }
     }
+    // The one write the node lacks, named here: a call run through this node.
+    expect(refused).toEqual(['callsRun']);
+    expect(sent).not.toContain('POST /api/marketplace/v1/calls/run');
   });
 
   it('sends no field the node would ignore, the seller to call, and sends a key that renews or is for an agent', async () => {

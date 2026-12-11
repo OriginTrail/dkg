@@ -102,6 +102,8 @@ describe('marketplace Plans › This epoch', () => {
     expect(node.writes[0]!.body).toMatchObject({
       fromEpoch: 665,
       addNow: { epoch: 664, services: [{ serviceId: FIXTURE_IDS.mistral24b, serviceClass: 'inference', value: '1000000000000000000' }] },
+      // The key the node sends the addition at most once for.
+      idempotencyKey: expect.stringMatching(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/),
     });
   });
 

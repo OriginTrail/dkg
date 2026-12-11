@@ -1,8 +1,8 @@
 // @vitest-environment happy-dom
 // Plan saves in confirmation order, run for real with only the node's routes
 // stubbed: POST /plan/changes (changePlan), which saves a plan from a named
-// epoch on and may add to the running epoch; GET /plan (plan); and the
-// running epoch's subscription (subscriptions).
+// epoch on and may add to the running epoch, with a key; GET /plan (plan);
+// and the running epoch's subscription (subscriptions).
 import './helpers/on-fixture-node.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MarketplaceError, marketplaceApi } from '../src/ui/marketplace/api/client.js';
@@ -41,12 +41,13 @@ const addOne = (): AddNow => ({
  * The node's plan routes and the running epoch's subscription: each save
  * waits for `settle(i)` (the i-th request) unless `answerAtOnce`; `failReads`
  * reads fail first. `plan` is what the node holds; `running`, the running
- * epoch's budget for the service, which an addition raises.
+ * epoch's budget for the service, which an addition raises; `keys`, the key
+ * each request sent, which the node asks for with every addition.
  */
 function planNode() {
   const node = {
     plan: null as PlanRequest | null, running: 0n, puts: [] as PlanRequest[], from: [] as number[], adds: [] as Array<PlanChangeRequest['addNow']>,
-    failReads: 0, answerAtOnce: true,
+    keys: [] as Array<string | undefined>, failReads: 0, answerAtOnce: true,
   };
   const requests: PlanChangeRequest[] = [];
   const pending: Array<{ resolve: () => void; reject: (e: unknown) => void }> = [];
@@ -63,10 +64,15 @@ function planNode() {
   vi.spyOn(pendingApi, 'changePlan').mockImplementation((r: PlanChangeRequest) => {
     // As the route: a plan saved without the epoch it starts from is refused.
     if (!Number.isInteger(r.fromEpoch)) return Promise.reject(new MarketplaceError({ status: 400, code: 'InvalidRequest', message: 'fromEpoch is required', retryable: false }));
+    // So is an addition without a key: nothing is sent or written.
+    if (r.addNow && r.idempotencyKey === undefined) {
+      return Promise.reject(new MarketplaceError({ status: 400, code: 'IdempotencyKeyRequired', message: 'IdempotencyKeyRequired()', retryable: false }));
+    }
     requests.push(r);
     node.puts.push(r.plan);
     node.from.push(r.fromEpoch);
     node.adds.push(r.addNow);
+    node.keys.push(r.idempotencyKey);
     const answer = (): PlanChangeAnswer => {
       land(r);
       return { plan: asNode(r.plan), fromEpoch: r.fromEpoch, schedule: { epoch: RUNNING, renew: r.plan.renew, renewUntilEpoch: r.plan.renewUntilEpoch ?? null, steps: [], sourceHolds: null } };
@@ -277,5 +283,31 @@ describe('marketplace plan saves', () => {
     await expect(savePlanFor(ticket, p, 665, addOne())).resolves.toBe('saved');
     expect(node.adds).toEqual([expect.objectContaining({ epoch: RUNNING }), undefined]);
     expect(node.running).toBe(2n * TRAC);
+  });
+
+  it('sends an addition with a key of its confirmation, the same on every try, and a plan alone with none', async () => {
+    const { node, settle } = planNode();
+    node.answerAtOnce = false;
+    const p = planOf((2n * TRAC).toString());
+    node.running = TRAC;
+    const ticket = confirmationTicket();
+    const first = savePlanFor(ticket, p, 665, addOne());
+    await tick();
+    // Nothing landed and no answer came: the next try sends the addition again, with the same key.
+    settle(0, offline());
+    await expect(first).rejects.toMatchObject({ code: 'Offline' });
+    node.answerAtOnce = true;
+    await expect(savePlanFor(ticket, p, 665, addOne())).resolves.toBe('saved');
+    // A later confirmation's addition goes with a key of its own; a plan saved alone goes with none.
+    await expect(savePlanFor(confirmationTicket(), planOf((3n * TRAC).toString()), 665, addOne())).resolves.toBe('saved');
+    await expect(savePlanFor(confirmationTicket(), planOf((3n * TRAC).toString(), { kind: 'wallet' }, false), 665)).resolves.toBe('saved');
+    expect(node.keys).toHaveLength(4);
+    const [key, again, next, alone] = node.keys;
+    // A key as the node takes one: 1 to 128 letters, digits or ._:-
+    expect(key).toMatch(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/);
+    expect(again).toBe(key);
+    expect(next).toMatch(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/);
+    expect(next).not.toBe(key);
+    expect(alone).toBeUndefined();
   });
 });

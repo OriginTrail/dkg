@@ -97,6 +97,11 @@ export interface PlanChangeRequest {
   plan: PlanRequest;
   fromEpoch: number;
   addNow?: { epoch: number; services: ServiceRequest[] };
+  /**
+   * Needed with `addNow`: the node sends an addition at most once for its key, so a retry with the same key cannot pay
+   * it twice. One without is refused as `IdempotencyKeyRequired`, before anything is sent.
+   */
+  idempotencyKey?: string;
 }
 
 export interface PlanChangeAnswer {

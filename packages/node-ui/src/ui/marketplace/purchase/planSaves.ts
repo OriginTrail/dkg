@@ -15,7 +15,10 @@
 // show: that epoch's subscription is read as well, and a lost answer counts as
 // saved only when it shows the addition too. Until then, each try of that
 // save reads the running epoch first and sends no addition it shows already,
-// so one confirmation never pays the running epoch twice.
+// so one confirmation never pays the running epoch twice. An addition also
+// goes with its confirmation's key, the same on every try, and the node sends
+// an addition at most once for its key.
+import { randomUUID } from '../../lib/randomUUID.js';
 import { isMarketplaceError, marketplaceApi } from '../api/client.js';
 import { pendingApi } from '../api/pending-client.js';
 import { DEFAULT_TOP_UP_LIMIT, type AddNow } from './model.js';
@@ -28,6 +31,8 @@ let newestSaved = 0;
 const unsettled = new Map<number, PlanRequest>();
 /** Saves whose addition to the running epoch went out without an answer: their next try reads that epoch first. */
 const addMayStand = new Set<number>();
+/** By confirmation, the key its addition goes with on every try. */
+const addKeys = new Map<number, string>();
 /** The saves asked for so far, each after the one before. */
 let line: Promise<unknown> = Promise.resolve();
 
@@ -96,6 +101,13 @@ async function newerStands(ticket: number): Promise<boolean> {
   return false;
 }
 
+/** The key the addition of confirmation `ticket` goes with: one of its own, kept for every try of it. */
+function addKeyOf(ticket: number): string {
+  const key = addKeys.get(ticket) ?? randomUUID();
+  addKeys.set(ticket, key);
+  return key;
+}
+
 /** A confirmation's place in line, taken when Confirm is pressed. */
 export function confirmationTicket(): number {
   confirmations += 1;
@@ -119,7 +131,9 @@ export function savePlanFor(ticket: number, plan: PlanRequest, fromEpoch: number
     const add = addNow && addMayStand.has(ticket) && (await addedShows(addNow, plan)) ? undefined : addNow;
     try {
       // A plan from a named epoch on: the node pays nothing for the running epoch unless `addNow` names it.
-      await pendingApi.changePlan({ plan, fromEpoch, ...(add ? { addNow: { epoch: add.epoch, services: add.services } } : {}) });
+      await pendingApi.changePlan({
+        plan, fromEpoch, ...(add ? { addNow: { epoch: add.epoch, services: add.services }, idempotencyKey: addKeyOf(ticket) } : {}),
+      });
     } catch (e) {
       if (!mayHaveLanded(e)) throw e;
       if (add) addMayStand.add(ticket);
@@ -142,6 +156,7 @@ export function savePlanFor(ticket: number, plan: PlanRequest, fromEpoch: number
       }
     }
     addMayStand.delete(ticket);
+    addKeys.delete(ticket);
     settled(ticket);
     return 'saved' as const;
   });
@@ -155,5 +170,6 @@ export function forgetPlanSaves(): void {
   newestSaved = 0;
   unsettled.clear();
   addMayStand.clear();
+  addKeys.clear();
   line = Promise.resolve();
 }
