@@ -9,35 +9,15 @@
 import { keepsAnyReadGraph } from '@origintrail-official/dkg-storage';
 import { QueryConfigError, resolveQueryConfig, type ResolvedQueryConfig } from '../read-graphs-config.js';
 import { compareSemver } from './npm-registry.js';
-import { readRollbackTarget } from './rollback-target.js';
+import { readRollbackTarget, type RollbackTarget } from './rollback-target.js';
 
 /** The first release that recognizes read graphs. A prerelease counts as older than its release. */
 export const READ_GRAPHS_FIRST_RECOGNIZING_RELEASE = '10.1.1';
 
-export type ReadGraphRollbackTarget =
-  | { readonly kind: 'none' }
-  | {
-    readonly kind: 'release';
-    /** Where the target is recorded, for messages. */
-    readonly source: string;
-    /** `null` when the version cannot be read. */
-    readonly version: string | null;
-    readonly readGraphPartition?: unknown;
-  };
-
-/** What a rollback would activate on this node, or `none` when `dkg rollback` has nothing to roll back to. */
-export async function readGraphRollbackTarget(role: 'core' | 'edge'): Promise<ReadGraphRollbackTarget> {
-  const target = await readRollbackTarget(role);
-  return target.kind === 'none' ? { kind: 'none' } : {
-    kind: 'release', source: target.source, version: target.version,
-    readGraphPartition: target.kind === 'core' ? target.readGraphPartition : undefined,
-  };
-}
-
 /** Whether a rollback target recognizes read graphs. A version that cannot be read or compared does not. */
-export function rollbackTargetRecognizesReadGraphs(target: ReadGraphRollbackTarget): boolean {
+export function rollbackTargetRecognizesReadGraphs(target: RollbackTarget): boolean {
   if (target.kind === 'none') return true;
-  if (target.readGraphPartition !== undefined) return target.readGraphPartition === 1;
+  if (target.kind === 'core' && target.readGraphPartition !== undefined) return target.readGraphPartition === 1;
   if (target.version === null) return false;
   const order = compareSemver(target.version, READ_GRAPHS_FIRST_RECOGNIZING_RELEASE);
   return !Number.isNaN(order) && order >= 0;
@@ -49,12 +29,12 @@ export function rollbackTargetRecognizesReadGraphs(target: ReadGraphRollbackTarg
  */
 export async function assertRollbackTargetRecognizesReadGraphs(config: ResolvedQueryConfig, role: 'core' | 'edge'): Promise<void> {
   if (!keepsAnyReadGraph(config.readGraphs)) return;
-  const target = await readGraphRollbackTarget(role);
+  const target = await readRollbackTarget(role);
   if (target.kind === 'none' || rollbackTargetRecognizesReadGraphs(target)) return;
   throw new QueryConfigError([{
     key: 'query.readGraphs',
     message: `must be "off" while the rollback target (${target.source}: ${target.version ?? 'version unknown'}) `
-      + (target.readGraphPartition !== undefined
+      + (target.kind === 'core' && target.readGraphPartition !== undefined
         ? 'does not declare read-graph partition capability version 1'
         : `is older than ${READ_GRAPHS_FIRST_RECOGNIZING_RELEASE}, the first release that recognizes read graphs`),
   }]);

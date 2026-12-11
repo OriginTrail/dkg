@@ -1,3 +1,4 @@
+import { readRollbackTarget } from '../src/update/rollback-target.js';
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,7 +8,6 @@ import {
   READ_GRAPHS_FIRST_RECOGNIZING_RELEASE,
   assertQueryConfigFitsNode,
   assertRollbackTargetRecognizesReadGraphs,
-  readGraphRollbackTarget,
   resolveQueryConfigOrExit,
   rollbackTargetRecognizesReadGraphs,
 } from '../src/update/read-graph-rollback-target.js';
@@ -79,9 +79,9 @@ describe('read graphs and the Edge rollback target', () => {
   });
 
   it('accepts read graphs when nothing is recorded to roll back to', async () => {
-    expect(await readGraphRollbackTarget('edge')).toEqual({ kind: 'none' });
+    expect(await readRollbackTarget('edge')).toMatchObject({ kind: 'none' });
     await writeFile(join(home, 'previous-version'), '  \n');
-    expect(await readGraphRollbackTarget('edge')).toEqual({ kind: 'none' });
+    expect(await readRollbackTarget('edge')).toMatchObject({ kind: 'none' });
     expect(await refusal('edge')).toBeUndefined();
   });
 });
@@ -90,7 +90,7 @@ describe('read graphs and the Core rollback target', () => {
   it('reads the other slot, and refuses read graphs while it holds an older release', async () => {
     await activate('a');
     await slot('b', '10.1.0');
-    expect(await readGraphRollbackTarget('core')).toEqual({ kind: 'release', source: 'slot b', version: '10.1.0', readGraphPartition: undefined });
+    expect(await readRollbackTarget('core')).toMatchObject({ kind: 'core', source: 'slot b', version: '10.1.0' });
     expect((await refusal('core'))?.issues[0]?.message).toContain('(slot b: 10.1.0)');
   });
 
@@ -98,7 +98,7 @@ describe('read graphs and the Core rollback target', () => {
     await activate('a');
     await slot('b', '10.1.0', { layout, capability: 1 });
     expect(await refusal('core')).toBeUndefined();
-    expect(await readGraphRollbackTarget('core')).toMatchObject({ readGraphPartition: 1, version: '10.1.0' });
+    expect(await readRollbackTarget('core')).toMatchObject({ readGraphPartition: 1, version: '10.1.0' });
   });
 
   it('fails closed on an unsupported declared capability even at a newer version', async () => {
@@ -118,13 +118,13 @@ describe('read graphs and the Core rollback target', () => {
   });
 
   it('accepts read graphs when the slots are not set up or the other slot has no build', async () => {
-    expect(await readGraphRollbackTarget('core')).toEqual({ kind: 'none' });
+    expect(await readRollbackTarget('core')).toMatchObject({ kind: 'none' });
     await activate('b');
-    expect(await readGraphRollbackTarget('core')).toEqual({ kind: 'none' });
+    expect(await readRollbackTarget('core')).toMatchObject({ kind: 'none' });
     await mkdir(join(home, 'releases', 'a'), { recursive: true });
     expect(await refusal('core')).toBeUndefined();
     await slot('a', '10.1.1');
-    expect(rollbackTargetRecognizesReadGraphs(await readGraphRollbackTarget('core'))).toBe(true);
+    expect(rollbackTargetRecognizesReadGraphs(await readRollbackTarget('core'))).toBe(true);
   });
 });
 
