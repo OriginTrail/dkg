@@ -11,6 +11,8 @@ import { OxigraphStore } from '@origintrail-official/dkg-storage';
 const wiring = vi.hoisted(() => ({
   root: '',
   role: 'core' as 'core' | 'edge',
+  active: 'a' as 'a' | 'b' | null,
+  built: true,
   store: undefined as Record<string, unknown> | undefined,
   install: 'updated' as string,
   stops: true,
@@ -38,10 +40,10 @@ vi.mock('../src/config.js', async (importOriginal) => {
   return {
     ...actual,
     loadConfig: async () => ({ nodeRole: wiring.role, ...(wiring.store ? { store: wiring.store } : {}) }),
-    activeSlot: async () => 'a',
+    activeSlot: async () => wiring.active,
     releasesDir: () => `${wiring.root}/releases`,
     dkgDir: () => wiring.root,
-    slotEntryPoint: (slotDir: string) => `${slotDir}/dist/cli.js`,
+    slotEntryPoint: (slotDir: string) => wiring.built ? `${slotDir}/dist/cli.js` : null,
     swapSlot: async (target: 'a' | 'b') => { wiring.calls.push(`swap:${target}`, leaseState()); },
   };
 });
@@ -162,6 +164,8 @@ async function rollback(...args: string[]): Promise<number | undefined> {
 beforeEach(async () => {
   wiring.root = await mkdtemp(join(tmpdir(), 'dkg-rollback-stores-'));
   wiring.role = 'core';
+  wiring.active = 'a';
+  wiring.built = true;
   wiring.store = undefined;
   wiring.install = 'updated';
   wiring.stops = true;
@@ -183,6 +187,26 @@ afterEach(async () => {
 });
 
 describe('dkg rollback readies the local stores for the target version', () => {
+  it.each([
+    ['edge-missing', 'No rollback target recorded'],
+    ['edge-empty', 'previous-version is empty'],
+    ['slots-uninitialized', 'Blue-green slots not initialized'],
+    ['slot-missing', 'Slot b does not exist'],
+    ['slot-unbuilt', 'Slot b has no build output'],
+  ])('refuses %s before stopping the node or changing stores', async (reason, message) => {
+    if (reason.startsWith('edge-')) wiring.role = 'edge';
+    if (reason === 'edge-empty') await writeFile(join(wiring.root, 'previous-version'), '  \n');
+    if (reason === 'slots-uninitialized') wiring.active = null;
+    if (reason === 'slot-unbuilt') {
+      await mkdir(join(wiring.root, 'releases', 'b'), { recursive: true });
+      wiring.built = false;
+    }
+    expect(await rollback()).toBe(1);
+    expect(output.error.join(' ')).toContain(message);
+    expect(wiring.calls).toEqual([]);
+    expect(existsSync(inventoryPath())).toBe(false);
+  });
+
   it('refuses a persisted V2 signed inventory before stopping or preparing stores for an old binary', async () => {
     await writeInventoryV6();
     const database = new DatabaseSync(inventoryPath());
