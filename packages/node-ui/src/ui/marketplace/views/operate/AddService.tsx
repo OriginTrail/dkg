@@ -49,9 +49,12 @@ export function setupOf(d: AddDraft): ServiceSetup | null {
   return { kind: 'graph-operation', config: { kind: 'graph-operation', contextGraphId: d.graphId, operationIri: d.operationIri, invokeAs: d.invokeAs, ...limits } };
 }
 
-/** What a test call sends: the setup with a placeholder price, since Test comes before Price. */
+/**
+ * What a test call sends: the setup with a placeholder price, since Test comes before Price. A pasted backend key goes
+ * with it, since the node calls the backend as a buyer's call would; it keeps nothing from a test call.
+ */
 function testSetupOf(d: AddDraft): ServiceSetup | null {
-  return setupOf({ ...d, price: d.kind === 'model' ? '1' : '1', key: '' });
+  return setupOf({ ...d, price: '1' });
 }
 
 export function AddService({ status, onClose, onAdded }: { status: MarketplaceStatus | null; onClose: () => void; onAdded: (s: SellerService) => void }): React.ReactElement {
@@ -67,8 +70,8 @@ export function AddService({ status, onClose, onAdded }: { status: MarketplaceSt
   const next = (status?.epoch ?? 0) + 1;
   const set = (patch: Partial<AddDraft>) => {
     setD((x) => ({ ...x, ...patch }));
-    // A changed backend or target needs a new test call.
-    if (['kind', 'baseUrl', 'backendModel', 'urn', 'backendKind', 'graphId', 'queryIri', 'operationIri', 'invokeAs'].some((k) => k in patch)) setTest(null);
+    // A changed backend, backend key or target needs a new test call: a test passed with one key says nothing of another.
+    if (['kind', 'baseUrl', 'backendModel', 'key', 'urn', 'backendKind', 'graphId', 'queryIri', 'operationIri', 'invokeAs'].some((k) => k in patch)) setTest(null);
   };
   const sold = useMemo(() => new Set((services.data?.services ?? []).map((s) => s.target)), [services.data]);
   const graph = sellable.data?.graphs.find((g) => g.id === d.graphId) ?? null;

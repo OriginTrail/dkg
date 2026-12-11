@@ -5,7 +5,7 @@
 // one on a gateway call.
 import { authHeaders } from '../../http.js';
 import { onFixtureNode, onlyReads } from './fixture-mode.js';
-import { PENDING_FIELDS, matchPending, pendingFieldIn, type PendingFieldId } from './pending-routes.js';
+import { PENDING_FIELDS, fieldOnNode, matchPending, pendingFieldIn, routeOnNode, type PendingFieldId } from './pending-routes.js';
 import type {
   AccountsAnswer, ActivityAnswer, BuyerLimits, CatalogAnswer, ChatCompletion, Consent, Contracts, FundedAnswer,
   Funding, FundingRequest, GatewayModels, GatewayRefusalBody, Key, KeyRequest, KeysAnswer, LandNowAnswer, MadeKey,
@@ -126,9 +126,9 @@ async function answerOf<T>(res: Response, { nodeRoute = false }: { nodeRoute?: b
 /** The code of a write to a route the node does not have yet, refused before it is sent. */
 export const NEEDS_NEWER_NODE = 'NeedsNewerNode';
 
-/** Whether the node takes a field still on the pending list (pending-routes.ts): only the fixture node does. */
+/** Whether the node takes a field of the pending list (pending-routes.ts): one marked onNode, and any on the fixture node. */
 export function nodeTakes(field: PendingFieldId): boolean {
-  return !(field in PENDING_FIELDS) || onFixtureNode();
+  return !(field in PENDING_FIELDS) || fieldOnNode(field) || onFixtureNode();
 }
 
 const needsNewer = (what: string): MarketplaceError =>
@@ -145,7 +145,7 @@ function fieldNotTaken(method: string, route: string, body: unknown): Marketplac
  * A request these pages do not send. `PUT /plan`, never: a node that takes it can pay for the running epoch, and the
  * pages save a plan from the next epoch through `POST /plan/changes`. And, away from the fixture node, a write to a
  * route the node does not have yet, or one that sets a field it does not take yet (pending-routes.ts), until the PR
- * that adds it takes it off that list. Reads, dry runs and the writes to the routes the node has are sent.
+ * that adds it marks it onNode. Reads, dry runs and the writes to the routes the node has are sent.
  */
 function notSent(method: string, path: string, body: unknown): MarketplaceError | null {
   const route = path.split('?')[0] ?? path;
@@ -154,8 +154,9 @@ function notSent(method: string, path: string, body: unknown): MarketplaceError 
   }
   const field = fieldNotTaken(method, route, body);
   if (field) return field;
-  if (onlyReads(method, path) || onFixtureNode() || !matchPending(method, route)) return null;
-  return needsNewer(`${method} ${route}`);
+  if (onlyReads(method, path) || onFixtureNode()) return null;
+  const pending = matchPending(method, route);
+  return pending && !routeOnNode(pending.id) ? needsNewer(`${method} ${route}`) : null;
 }
 
 /** One request to the node's marketplace routes, with this page's token. The pending client (pending-client.ts) sends through it too. */
