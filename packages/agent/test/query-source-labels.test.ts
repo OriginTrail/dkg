@@ -491,7 +491,7 @@ it.each([
     });
     const query = () => QueryMethods.prototype.query.call(fixture.agent as never,
       'SELECT ?s WHERE { ?s ?p ?o }', { contextGraphId: 'absent-graph' });
-    await expect(query()).resolves.toEqual({ bindings: [] });
+    await expect(query()).resolves.toEqual({ bindings: [], semantics: 'per-asset' });
     await expect(QueryMethods.prototype.query.call(fixture.agent as never,
       'SELECT ?s WHERE { ?s ?p ?o }', { contextGraphId: 'absent-graph', accessDenied: 'error' }))
       .rejects.toMatchObject(strict);

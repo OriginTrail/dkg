@@ -370,14 +370,14 @@ describe('P-13: resolveViewGraphs handles minTrust for verifiable-memory', () =>
         view: 'verifiable-memory',
         minTrust: TrustLevel.Endorsed,
       });
-      expect(select).toEqual({ bindings: [] });
+      expect(select).toEqual({ bindings: [], semantics: 'per-asset' });
 
       const ask = await engine.query('ASK { ?s ?p ?o }', {
         contextGraphId: CG,
         view: 'verifiable-memory',
         minTrust: TrustLevel.Endorsed,
       });
-      expect(ask).toEqual({ bindings: [{ result: 'false' }] });
+      expect(ask).toEqual({ bindings: [{ result: 'false' }], semantics: 'per-asset' });
 
       const construct = await engine.query(
         'CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }',

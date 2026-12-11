@@ -156,7 +156,7 @@ describe('a query for a context graph this node holds nothing of', () => {
   it('keeps refusals informative for a caller who may read the context graph', async () => {
     const { agent: target } = await fixture('local-fallback');
     for (const contextGraphId of [CHAIN_PRIVATE_CG, LOCAL_PRIVATE_CG]) {
-      expect(await ask(target, contextGraphId, SELECT, {}, OWNER)).toEqual({ answer: { bindings: [{ s: MARKER }] } });
+      expect(await ask(target, contextGraphId, SELECT, {}, OWNER)).toEqual({ answer: { bindings: [{ s: MARKER }], semantics: 'per-asset' } });
       for (const mode of [{}, { accessDenied: 'error' }]) {
         expect(await ask(target, contextGraphId, REQUESTS[5][1], mode, OWNER)).toMatchObject(
           { error: { message: 'SPARQL rejected: SERVICE clauses are not allowed' } });
@@ -169,7 +169,7 @@ describe('a query for a context graph this node holds nothing of', () => {
   it('reads a context graph that holds data without a declaration, and refuses its requests as before', async () => {
     const { agent: target, execution } = await fixture('local-fallback');
     for (const mode of [{}, { accessDenied: 'error' }]) {
-      expect(await ask(target, UNDECLARED_CG, SELECT, { ...mode, view: 'verifiable-memory' })).toEqual({ answer: { bindings: [{ s: MARKER }] } });
+      expect(await ask(target, UNDECLARED_CG, SELECT, { ...mode, view: 'verifiable-memory' })).toEqual({ answer: { bindings: [{ s: MARKER }], semantics: 'per-asset' } });
       expect(await ask(target, UNDECLARED_CG, REQUESTS[5][1], mode)).toMatchObject(
         { error: { message: 'SPARQL rejected: SERVICE clauses are not allowed' } });
     }

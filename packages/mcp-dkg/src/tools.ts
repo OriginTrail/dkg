@@ -1,3 +1,4 @@
+import { VIEW_QUERY_SEMANTICS } from '@origintrail-official/dkg-core/query-result';
 /**
  * DKG MCP read-tool registrations. Every tool:
  *   - Takes a `DkgClient` + resolved `DkgConfig` so it can honour the
@@ -202,7 +203,7 @@ export function registerReadTools(
           .enum(['working-memory', 'shared-working-memory', 'verifiable-memory'])
           .optional()
           .describe('Memory tier: working-memory (default, private), shared-working-memory (team), verifiable-memory (on-chain).'),
-        semantics: z.enum(['merged', 'per-asset']).optional()
+        semantics: z.enum(VIEW_QUERY_SEMANTICS).optional()
           .describe('With a view: "merged" matches patterns outside GRAPH across the view\'s assets; "per-asset" (the default) inside one asset at a time.'),
         includeSharedMemory: z
           .boolean()

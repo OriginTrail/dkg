@@ -103,7 +103,7 @@ describe('view semantics for a caller who may not read the context graph', () =>
     ] as const)('answers as for a context graph that does not exist (default %s, request %s)', async (defaultSemantics, semantics) => {
       const { agent: target, execution, readGraphs } = await fixture(state, defaultSemantics);
       const denied = await outcome(ask(target, PRIVATE_CG, semantics));
-      expect(denied).toEqual({ answer: { bindings: [] } });
+      expect(denied).toEqual({ answer: { bindings: [], semantics: semantics ?? 'per-asset' } });
       // Authority decides before the query runs or anything about read graphs is consulted.
       expect(execution).not.toHaveBeenCalled();
       for (const consulted of [readGraphs.keeps, readGraphs.state, readGraphs.defaultSemantics]) expect(consulted).not.toHaveBeenCalled();
@@ -129,7 +129,7 @@ describe('view semantics for a caller who may not read the context graph', () =>
     const sampler = new ViewSemanticsDeltaSampler({ sampleRate: 1 });
     const { agent: target } = await fixture('ready', 'per-asset', sampler);
     // Per asset the marker is in no asset; merged, the read graph holds it.
-    await expect(ask(target, PRIVATE_CG, undefined, OWNER)).resolves.toEqual({ bindings: [] });
+    await expect(ask(target, PRIVATE_CG, undefined, OWNER)).resolves.toEqual({ bindings: [], semantics: 'per-asset' });
     await sampler.idle();
     await expect(readableViewSemanticsDeltaReport(target, { callerAgentAddress: OWNER })).resolves.toMatchObject([{
       contextGraphId: PRIVATE_CG, samples: 1, skipped: 0, kinds: { 'rows-added': 1 },
@@ -143,11 +143,11 @@ describe('view semantics for a caller who may not read the context graph', () =>
     // Readable without a local policy; its asset graphs count as held, so its read graph is read.
     await expect(ask(target, UNDECLARED_CG, 'merged')).resolves.toEqual({ bindings: [{ s: MARKER }], semantics: 'merged' });
     // A child context graph's graphs under the parent's root do not change the parent's answer.
-    await expect(ask(target, CHILD_ONLY_PARENT, 'merged')).resolves.toEqual({ bindings: [] });
+    await expect(ask(target, CHILD_ONLY_PARENT, 'merged')).resolves.toEqual({ bindings: [], semantics: 'merged' });
     // An id that only begins like it holds nothing.
-    await expect(ask(target, UNDECLARED_CG.slice(0, -1), 'merged')).resolves.toEqual({ bindings: [] });
+    await expect(ask(target, UNDECLARED_CG.slice(0, -1), 'merged')).resolves.toEqual({ bindings: [], semantics: 'merged' });
     // So does a parent that is not itself a context graph here, whatever its children hold.
-    await expect(ask(target, OWNER, 'merged')).resolves.toEqual({ bindings: [] });
+    await expect(ask(target, OWNER, 'merged')).resolves.toEqual({ bindings: [], semantics: 'merged' });
   });
 
   it('consults the read graph for a caller who may read the context graph (control)', async () => {

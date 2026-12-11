@@ -1,10 +1,11 @@
-import { QueryAccessDeniedError } from '@origintrail-official/dkg-core';
+import { QueryAccessDeniedError, type ViewQuerySemantics } from '@origintrail-official/dkg-core';
 import { emptyQueryResultForKind } from '@origintrail-official/dkg-query';
 
-/** Explicit mode is opt-in; existing callers retain their empty-per-form contract. */
-export function deniedResult(sparql: string, mode?: 'empty' | 'error') {
-  if (mode === 'error') {
+/** Denials never consult stored view defaults: missing and unreadable graphs remain indistinguishable. */
+export function deniedResult(sparql: string, options: { contextGraphId?: string; accessDenied?: 'empty' | 'error'; semantics?: ViewQuerySemantics }) {
+  if (options.accessDenied === 'error') {
     throw new QueryAccessDeniedError();
   }
-  return emptyQueryResultForKind(sparql);
+  const result = emptyQueryResultForKind(sparql);
+  return options.contextGraphId ? { ...result, semantics: options.semantics ?? 'per-asset' } : result;
 }

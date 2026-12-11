@@ -117,8 +117,8 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
     expect(merged.bindings).toEqual([{ p: 'urn:p1', x: '"5"' }]);
     expect(merged.semantics).toBe('merged');
     for (const options of [VM, { ...VM, semantics: 'per-asset' as const }]) {
-      // A per-asset answer is today's answer, without a mark.
-      expect(await engine.query(JOIN, options)).toEqual({ bindings: [] });
+      // The execution plan reports per-asset semantics on both explicit and defaulted requests.
+      expect(await engine.query(JOIN, options)).toEqual({ bindings: [], semantics: 'per-asset' });
     }
   });
 
@@ -288,7 +288,7 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
     await expect(engine.query(JOIN, VM)).rejects.toBeInstanceOf(ViewNotReadyError);
     expect(sent).not.toHaveBeenCalled();
     // Per asset, nothing changes.
-    expect(await engine.query(JOIN, { ...VM, semantics: 'per-asset' })).toEqual({ bindings: [] });
+    expect(await engine.query(JOIN, { ...VM, semantics: 'per-asset' })).toEqual({ bindings: [], semantics: 'per-asset' });
   });
 
   it('drops an answer whose read graph changed while it ran, and plans once more', async () => {
@@ -359,7 +359,7 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
     await expect(engine.query(JOIN, { ...endorsed, semantics: 'merged' })).rejects.toBeInstanceOf(SemanticsUnsupportedError);
     readGraphs.defaultSemantics = () => 'merged';
     const defaulted = await engine.query(JOIN, endorsed);
-    expect(defaulted.semantics).toBeUndefined();
+    expect(defaulted.semantics).toBe('per-asset');
     expect((await engine.query(JOIN, VM)).semantics).toBe('merged');
   });
 
@@ -377,7 +377,7 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
     await expect(engine.query(JOIN, { contextGraphId: id, semantics: 'merged' })).rejects.toBeInstanceOf(SemanticsUnsupportedError);
     await expect(engine.query('SELECT ?s WHERE { ?s ?p ?o } LIMIT 1', { semantics: 'merged' }))
       .rejects.toBeInstanceOf(SemanticsUnsupportedError);
-    expect((await engine.query(JOIN, { contextGraphId: id })).semantics).toBeUndefined();
+    expect((await engine.query(JOIN, { contextGraphId: id })).semantics).toBe('per-asset');
     expect((await engine.query('SELECT ?s WHERE { ?s ?p ?o } LIMIT 1')).semantics).toBeUndefined();
   });
 
@@ -438,7 +438,7 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
     const sampler = new ViewSemanticsDeltaSampler({ sampleRate: 1 });
     const sampling = new DKGQueryEngine(store, { readGraphs, viewSemanticsDelta: sampler });
     await expect(sampling.query(JOIN, MERGED)).rejects.toBeInstanceOf(SemanticsUnsupportedError);
-    expect(await sampling.query(JOIN, VM)).toEqual({ bindings: [] });
+    expect(await sampling.query(JOIN, VM)).toEqual({ bindings: [], semantics: 'per-asset' });
     await sampler.idle();
     expect(sampling.viewSemanticsDeltaReport([id])).toMatchObject([{ samples: 1, skipped: 0,
       kinds: { 'none': 0, 'copies-removed': 0, 'rows-added': 1, 'rows-removed-or-changed': 0 } }]);
@@ -454,6 +454,6 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
   it('answers merged requests as unsupported on a node that keeps no read graphs', async () => {
     const plain = new DKGQueryEngine(store);
     await expect(plain.query(JOIN, MERGED)).rejects.toBeInstanceOf(SemanticsUnsupportedError);
-    expect((await plain.query(JOIN, VM)).semantics).toBeUndefined();
+    expect((await plain.query(JOIN, VM)).semantics).toBe('per-asset');
   });
 });

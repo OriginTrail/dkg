@@ -99,7 +99,7 @@ describe('merged view queries on a private context graph, over built read graphs
   it('answers a member from the built read graphs: the join across assets merged, and nothing per asset', async () => {
     const { agent: node } = await privateGraph('serve');
     expect(await ask(node, PRIVATE_CG, 'verifiable-memory', 'merged', OWNER)).toEqual({ bindings: [{ price: '"5"' }], semantics: 'merged' });
-    expect(await ask(node, PRIVATE_CG, 'verifiable-memory', 'per-asset', OWNER)).toEqual({ bindings: [] });
+    expect(await ask(node, PRIVATE_CG, 'verifiable-memory', 'per-asset', OWNER)).toEqual({ bindings: [], semantics: 'per-asset' });
     expect(await ask(node, PRIVATE_CG, 'shared-working-memory', 'merged', OWNER)).toEqual({ bindings: [{ price: '"7"' }], semantics: 'merged' });
   });
 
@@ -124,7 +124,7 @@ describe('merged view queries on a private context graph, over built read graphs
       for (const view of VIEWS) {
         for (const semantics of SEMANTICS) {
           const denied = await outcome(ask(node, PRIVATE_CG, view, semantics, OUTSIDER));
-          expect(denied, `${view}, semantics ${semantics}`).toEqual({ answer: { bindings: [] } });
+          expect(denied, `${view}, semantics ${semantics}`).toEqual({ answer: { bindings: [], semantics: semantics ?? 'per-asset' } });
           // Authority decides before the query runs or any read-graph state is read.
           expect(execution).not.toHaveBeenCalled();
           expect(states).not.toHaveBeenCalled();
@@ -197,7 +197,7 @@ describe('merged working-memory queries through the agent, over built read graph
   it('joins one agent\'s drafts merged, and not per asset; another agent\'s read graph has none of them', async () => {
     const { agent: node } = await notes();
     expect(await drafts(node, JOIN, { agentAddress: DEFAULT_AGENT, semantics: 'merged' })).toEqual({ bindings: [{ price: '"5"' }], semantics: 'merged' });
-    expect(await drafts(node, JOIN, { agentAddress: DEFAULT_AGENT, semantics: 'per-asset' })).toEqual({ bindings: [] });
+    expect(await drafts(node, JOIN, { agentAddress: DEFAULT_AGENT, semantics: 'per-asset' })).toEqual({ bindings: [], semantics: 'per-asset' });
     expect(await drafts(node, JOIN, { agentAddress: OTHER_AGENT, semantics: 'merged' })).toEqual({ bindings: [], semantics: 'merged' });
   });
 
@@ -257,7 +257,7 @@ describe('merged working-memory queries through the agent, over built read graph
     for (const agentAddress of [DEFAULT_AGENT, NODE_PEER]) {
       for (const semantics of ['merged', 'per-asset'] as const) {
         expect(await drafts(node, NOTES_QUERY, { callerAgentAddress: OTHER_AGENT, agentAddress, semantics }), `${agentAddress} ${semantics}`)
-          .toEqual({ bindings: [] });
+          .toEqual({ bindings: [], semantics });
       }
     }
     expect(execution).not.toHaveBeenCalled();

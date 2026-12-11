@@ -10,7 +10,7 @@ import type { QueryMaterializationBudget } from './query-store-read-context.js';
 export interface QueryResult {
   bindings: Array<Record<string, string>>;
   quads?: Quad[];
-  /** `merged` when a view query was answered from its read graph; absent when it was matched per asset, or had no view. */
+  /** The actual execution policy for a view query; absent for a query without a view. */
   semantics?: ViewQuerySemantics;
 }
 

@@ -16,7 +16,7 @@
  *     which the agent reads from `GET /.well-known/skill.md` on startup.
  */
 import {
-  GET_VIEWS,
+  GET_VIEWS, VIEW_QUERY_SEMANTICS, isViewQuerySemantics,
   type GetView,
   createDkgPublisherExtension,
   type DkgPublisherExtension,
@@ -2889,7 +2889,7 @@ export class DkgNodePlugin {
       if (resolvedAgentAddress.error) return resolvedAgentAddress.error;
       const agentAddress = resolvedAgentAddress.value;
       const { semantics } = args;
-      if (semantics !== undefined && semantics !== 'merged' && semantics !== 'per-asset') return this.error('"semantics" must be one of: merged, per-asset.');
+      if (semantics !== undefined && !isViewQuerySemantics(semantics)) return this.error(`"semantics" must be one of: ${VIEW_QUERY_SEMANTICS.join(', ')}.`);
       return this.json(await this.client.query(sparql, { contextGraphId, view, semantics, agentAddress }));
     } catch (err: any) {
       return this.daemonError(err);
