@@ -202,6 +202,18 @@ describe("the seller's services and landing", () => {
     expect((await api('GET', '/api/marketplace/seller/offerings')).body.services[0].others).toEqual([]);
   });
 
+  it('shows seller activity only to the node admin and only while selling runs', async () => {
+    const path = '/api/marketplace/seller/activity';
+    expect(await api('GET', path, agentToken)).toMatchObject({ status: 403, body: { code: 'NodeAdminRequired' } });
+    expect(await api('GET', path)).toMatchObject({ status: 503, body: { code: 'MarketplaceOff' } });
+    parts = { marketplaceSeller: await startedSeller() };
+    const { epoch } = await chain!.getEpochTimes();
+    expect(await api('GET', path)).toEqual({ status: 200, body: { epoch, pruned: false, calls: [] } });
+    expect(await api('GET', `${path}?epoch=${epoch + 1}`)).toEqual({
+      status: 200, body: { epoch: epoch + 1, pruned: false, calls: [] },
+    });
+  });
+
   it("show landing to the node admin alone, with the chain's explorer", async () => {
     parts = { marketplaceSeller: await startedSeller() };
     expect(await api('GET', '/api/marketplace/seller/landing', agentToken)).toEqual({

@@ -38,6 +38,7 @@ import {
   receiptSignerOf,
   requestToWire,
   sellerStatusView,
+  sellerActivityView,
   setNextPriceView,
   type OfferAssets,
   type OfferQuad,
@@ -152,7 +153,7 @@ function holdThread(ms: number): number {
 
 /** What a call that passed the seller's checks brings to its run, taken `ago` ms before now. */
 const at = (requestDigest: string, { inTime = true, ago = 0 } = {}) =>
-  ({ requestDigest, signature: '0x01', budgetIndex: 0, epoch: 1, from: 'p', startedAt: Date.now() - ago, inTime: () => inTime });
+  ({ requestDigest, signature: '0x01', buyer: BUYER, budgetIndex: 0, epoch: 1, from: 'p', startedAt: Date.now() - ago, inTime: () => inTime });
 const offerOf = (quads: OfferQuad[]) => {
   const row: Record<string, string> = { offer: quads[0]!.subject };
   for (const q of quads) if (q.predicate.startsWith(MARKETPLACE_NS)) row[q.predicate.slice(MARKETPLACE_NS.length)] = q.object;
@@ -769,6 +770,9 @@ describe("a call service's ledger and Operate", () => {
     const seller = await ready();
     const answer = await seller.serve(wire(await requestFor(await fund())), 'buyer-peer');
     const digest = receiptFromWire((answer as { receipt: unknown }).receipt).requestDigest;
+    const { epoch } = await chain.getEpochTimes();
+    const activity = sellerActivityView(seller.ledger, epoch);
+    expect(activity.calls).toMatchObject([{ callId: digest, buyer: BUYER, serviceId: CALL, units: 1, state: 'served' }]);
     const file = join(dir, 'seller-ledger.jsonl');
     const [line] = (await readFile(file, 'utf8')).trim().split('\n').map((l) => JSON.parse(l));
     const broken = [
@@ -781,6 +785,7 @@ describe("a call service's ledger and Operate", () => {
     const ledger = new SellerLedger(dir, (m) => logs.push(m));
     await ledger.load();
     expect(ledger.served(digest)?.call).toEqual(line.call);
+    expect(sellerActivityView(ledger, epoch)).toEqual(activity);
     for (const d of ['a', 'b', 'c', 'd']) expect(ledger.served(d)).toBeUndefined();
     expect(logs.some((l) => l.includes('4 entries'))).toBe(true);
   });

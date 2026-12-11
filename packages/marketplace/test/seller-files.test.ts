@@ -28,6 +28,7 @@ import {
   Journal,
   Seller,
   SellerLedger,
+  sellerActivityView,
   requestToWire,
   serviceIdOf,
   type Connector,
@@ -122,6 +123,69 @@ describe('a prices file', () => {
     expect((await seller.quote({ services: [A] })).offers).toMatchObject([{ pricePerUnit: String(PRICE) }]);
     const { epoch } = await chain.getEpochTimes();
     expect(JSON.parse(await readFile(pricesFile(), 'utf8'))).toEqual({ [A]: { [String(epoch)]: String(PRICE) } });
+  });
+});
+
+describe('seller activity replay', () => {
+  it('retains only the newest 200 calls in the requested epoch, including after replay', async () => {
+    const seller = await started();
+    const subscription = await fund();
+    const sample = await serveOne(seller, subscription);
+    const call = seller.ledger.served(sample)!;
+    const { epoch } = await chain.getEpochTimes();
+    const times = [
+      ...Array.from({ length: 100 }, (_, i) => 2 * i + 2),
+      ...Array.from({ length: 100 }, (_, i) => 2 * i + 1),
+    ];
+    for (const time of times) {
+      const requestDigest = ethers.id(`call-${time}`);
+      await seller.ledger.recordServed({
+        ...call,
+        requestDigest,
+        request: { ...call.request, nonce: String(time) },
+        receipt: { ...call.receipt, requestDigest, completedAt: call.receipt.completedAt + time },
+      });
+    }
+    const other = ethers.id('other epoch');
+    await seller.ledger.recordServed({
+      ...call,
+      epoch: epoch + 1,
+      requestDigest: other,
+      request: { ...call.request, nonce: '201' },
+      receipt: { ...call.receipt, requestDigest: other, completedAt: call.receipt.completedAt + 500 },
+    });
+
+    const newest = Array.from({ length: 200 }, (_, i) => ethers.id(`call-${200 - i}`));
+    expect(sellerActivityView(seller.ledger, epoch).calls.map(row => row.callId)).toEqual(newest);
+    const restarted = new SellerLedger(dir);
+    await restarted.load();
+    expect(sellerActivityView(restarted, epoch).calls.map(row => row.callId)).toEqual(newest);
+    expect(sellerActivityView(restarted, epoch + 1).calls.map(row => row.callId)).toEqual([other]);
+  });
+
+  it('keeps legacy receipts without a buyer and ignores malformed buyer metadata', async () => {
+    const seller = await started();
+    const subscription = await fund();
+    const refused = await serveOne(seller, subscription);
+    const landed = await serveOne(seller, subscription, 1n);
+    const { epoch } = await chain.getEpochTimes();
+    await seller.ledger.recordRefused(refused, 'BadSignature');
+    await seller.ledger.recordLanded(null, null, [landed], { [landed]: '200' });
+    const entries = (await readFile(journalFile(), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+    for (const entry of entries) {
+      if (entry.requestDigest === refused) delete entry.buyer;
+      if (entry.requestDigest === landed) entry.buyer = { untrusted: 'ignored' };
+    }
+    await writeFile(journalFile(), entries.map(entry => JSON.stringify(entry)).join('\n')+'\n');
+
+    const ledger = new SellerLedger(dir);
+    await ledger.load();
+    expect(sellerActivityView(ledger, epoch).calls).toMatchObject([
+      { callId: landed, buyer: null, state: 'landed', tx: null, counted: '200' },
+      { callId: refused, buyer: null, state: 'refused', fault: 'BadSignature', tx: null, counted: null },
+    ]);
+    await ledger.prune(epoch + 1);
+    expect(sellerActivityView(ledger, epoch)).toEqual({ epoch, pruned: true, calls: [] });
   });
 });
 
