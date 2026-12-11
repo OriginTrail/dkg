@@ -1,9 +1,13 @@
+import type { PublishedNamedKaVmLifecycleInput } from './named-ka-vm-lifecycle.js';
+// SPDX-License-Identifier: Apache-2.0
+import { updateAttestationNotCustodialError, versionGapError, normalizeOptionalContextGraphId, resolveCuratedV2CatalogCapability } from './vm-publish-workflow-helpers.js';
+import { INTERNAL_ROOTLESS_UPDATE_ORIGIN, INTERNAL_QUEUED_UPDATE_OPERATION } from './internal/vm-update-markers.js';
+export { resolveCuratedV2CatalogCapability, prepareQueuedKnowledgeAssetVmPublishOptions, queuedKnowledgeAssetAccessEnvelope } from './vm-publish-workflow-helpers.js';
 import { readFinalizeLifecycle, readFinalizeKaNumber } from './assertion-finalize-lifecycle.js';
 import type { AssertionFinalizeResult, InternalFinalizeOptions, WithFinalizeGuard, WithFinalizeOutcome } from './assertion-finalize-types.js';
 import { parseFinalizeGuard, readGuardedFinalizeLifecycle, requireFinalizeMatch } from './finalize-guard.js';
 import { admitQueuedCatalogPublicationV1 } from './internal/queued-catalog-publication-admission.js';
 import { ConfirmedCatalogObligationErrorV1, type ConfirmedCatalogObligationInputV1 } from './confirmed-catalog-obligation-error.js';
-// SPDX-License-Identifier: Apache-2.0
 import { repairPublishedDescriptor, type PublishedDescriptorRepairInput } from './published-descriptor-repair.js';
 import { incompleteNamedKaLifecycleOwner } from './incomplete-named-ka-lifecycle.js';
 import { tryWithKeyedLocks, assertionLifecycleWriteLockKey, type PromoteExecutionAuthority } from '@origintrail-official/dkg-publisher';
@@ -11,7 +15,7 @@ import { tryWithKeyedLocks, assertionLifecycleWriteLockKey, type PromoteExecutio
 import { createPromoteRetryableFailure, rejectUserAuthoredProtocolMetadata } from '@origintrail-official/dkg-publisher';
 import { isTransientInventorySignerFailure } from './internal/promote/share-inventory-signing-capability.js';
 import { resolvePromoteRecipientsWithinBound } from './internal/promote/assertion-promote-precommit.js';
-import { finalizeQueuedKnowledgeAssetVmPublish, retireLegacySwmAfterConfirmedLocalPublish } from './queued-publish-finalization.js';
+import { retireLegacySwmAfterConfirmedLocalPublish } from './queued-publish-finalization.js';
 
 /**
  * Publish / share write-pipeline extracted from dkg-agent.ts as a mixin
@@ -25,200 +29,28 @@ import { finalizeQueuedKnowledgeAssetVmPublish, retireLegacySwmAfterConfirmedLoc
 import { buildInlinePayload, buildInlineChunked } from './internal/curated-inline-encryption.js';
 import { createContextGraphAuthorityError } from './internal/context-graph-authority/context-graph-authority.js';
 import { isAdmittedContextGraphSubscription } from './context-graph-subscription-policy.js';
-import { planKnowledgeAssetVmPublication, isGraphScopedKnowledgeAssetVmPublishRequest, assertionSealFromQueuedKnowledgeAssetVmPublishRequest, type KnowledgeAssetVmPublishRequestWithoutIntentKey, type FinalizedAssertionVmPublishOptions, createKnowledgeAssetVmPublishIntentKey } from './internal/knowledge-asset-vm-publish-request.js';
+import { isGraphScopedKnowledgeAssetVmPublishRequest, assertionSealFromQueuedKnowledgeAssetVmPublishRequest } from './internal/knowledge-asset-vm-publish-request.js';
 export { type KnowledgeAssetVmPublishRequestWithoutIntentKey, createKnowledgeAssetVmPublishIntentKey } from './internal/knowledge-asset-vm-publish-request.js';
 import { randomUUID } from 'node:crypto';
-import { assertConfirmedCatalogPublicationAdmissionV1, assertConfirmedCatalogSealAdmissionV1 } from './internal/confirmed-catalog-obligation.js';
+import { assertConfirmedCatalogPublicationAdmissionV1 } from './internal/confirmed-catalog-obligation.js';
 import { preflightKnowledgeAssetVmPublishSnapshot } from './vm-publish-snapshot-preflight.js';
-import {
-  DKGNode, ProtocolRouter, GossipSubManager, TypedEventBus, DKGEvent,
-  LibP2PNetwork, PeerResolver, StubNetworkStateRegistry,
-  PROTOCOL_ACCESS, PROTOCOL_PUBLISH, PROTOCOL_SYNC, PROTOCOL_QUERY_REMOTE, PROTOCOL_STORAGE_ACK, PROTOCOL_STORAGE_ACK_V2, PROTOCOL_GET_CIPHERTEXT_CHUNK, PROTOCOL_VERIFY_PROPOSAL, PROTOCOL_JOIN_REQUEST,
-  PROTOCOL_SWM_SENDER_KEY, PROTOCOL_SWM_UPDATE, PROTOCOL_SWM_SHARE_ACK, PROTOCOL_SWM_HOST_CATCHUP, PROTOCOL_MESSAGE,
-  contextGraphPublishTopic, contextGraphWorkspaceTopic, contextGraphAppTopic, contextGraphUpdateTopic, contextGraphFinalizationTopic,
-  contextGraphDataGraphUri, contextGraphMetaGraphUri, contextGraphWorkspaceGraphUri,
-  contextGraphSharedMemoryUri,
-  contextGraphVerifiableMemoryUri, contextGraphVerifiableMemoryMetaUri,
-  contextGraphDataUri, contextGraphMetaUri, assertionLifecycleUri, contextGraphAssertionUri,
-  contextGraphCatalogUri,
-  contextGraphLayerUri,
-  deriveCuratorDidFromCgId,
-  MemoryLayer,
-  computeACKDigest,
-  encodePublishRequest,
-  encodeKAUpdateRequest,
-  computeGossipSigningPayload,
-  GOSSIP_TYPE_WORKSPACE_PUBLISH,
-  encodeFinalizationMessage, type FinalizationMessageMsg,
-  decodeGossipEnvelope, type GossipEnvelopeMsg,
-  decodeEncryptedWorkspacePayload, ENCRYPTED_WORKSPACE_ENVELOPE_TYPE,
-  decodeSwmSenderKeyMessage, SWM_SENDER_KEY_MESSAGE_TYPE,
-  getGenesisQuads, computeNetworkId, SYSTEM_CONTEXT_GRAPHS, DKG_ONTOLOGY,
-  Logger, createOperationContext, sparqlString, escapeSparqlLiteral, assertSafeIri,
-  TrustLevel,
-  TRUST_LEVEL_PREDICATE,
-  buildTrustLevelQuads,
-  isTrustLevelQuad,
-  buildAuthorAttestationTypedData, buildUpdateAuthorAttestationTypedData, AUTHOR_SCHEME_VERSION_V1,
-  buildAssertionSealQuads, buildAssertionPublishReceiptQuads,
-  parseAssertionSealQuads, type AssertionSeal,
-  ASSERTION_SEAL_PREDICATES,
-  GRAPH_KA_CONTENT_SCOPE_VERSION,
-  LegacyKnowledgeAssetReadOnlyError,
-  createGraphKnowledgeAssetScope,
-  knowledgeAssetLayerGraphUri,
-  WORKSPACE_AGENT_ENCRYPTION_KEY_ALGORITHM_X25519,
-  WORKSPACE_RECIPIENT_ENCRYPTION_KEY_PURPOSE,
-  computeWorkspaceAgentEncryptionKeyProofPayload,
-  computeWorkspaceAgentEncryptionKeyRevocationPayload,
-  decodeWorkspaceEncryptionKey,
-  encodeWorkspaceEncryptionKey,
-  workspaceAgentEncryptionKeyId,
-  SWM_SENDER_KEY_PACKAGE_ACK_TYPE,
-  SWM_SENDER_KEY_PACKAGE_ACK_RETRYABLE_REASON_CODES,
-  SWM_SENDER_KEY_PACKAGE_VERSION,
-  computeSwmSenderKeyMembershipHash,
-  computeSwmSenderKeyPackageAAD,
-  decodeWorkspacePublishRequest,
-  decodeSwmSenderKeyPackage,
-  decodeSwmSenderKeyPackageAck,
-  decryptSwmSenderKeyMessage,
-  decryptSwmSenderKeyPackage,
-  encodeSwmSenderKeyMessage,
-  encodeSwmSenderKeyPackage,
-  encodeSwmSenderKeyPackageAck,
-  encodeSwmShareAck,
-  decodeSwmShareAck,
-  encryptSwmSenderKeyMessage,
-  encryptSwmSenderKeyPackage,
-  generateEd25519Keypair,
-  generateSwmSenderChainKey,
-  generateSwmSenderEpochId,
-  ratchetSwmSenderChainKey,
-  uint64ForProto,
-  SWM_SENDER_KEY_SKIPPED_MESSAGE_CACHE_LIMIT,
-  type DKGNodeConfig, type OperationContext, type GetView, type AssertionDescriptor, type AssertionEvent, type AssertionState,
-  type SwmSenderKeyMessageMsg,
-  type SwmSenderKeyPackageAckReasonCode,
-  type SwmSenderKeyPackageMsg,
-  type WorkspaceRecipientEncryptionKey, type EvmAddressV1,
-  InMemoryMessageIdempotencyStore,
-  InMemoryProtocolOutboxStore,
-  type MessageIdempotencyStore,
-  type ProtocolOutboxStore,
-  type ProtocolOutboxEntry,
-  type SubscriptionSource,
-  SUBSCRIPTION_SOURCES,
-  pickNetworkTunables,
-  withSpan,
-  getMetrics,
-  assertQuadLiteralsMutf8Safe,
-  PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE,
-  PUBLISH_AUTHOR_SELECTION_CONFLICT_CODE,
-  ASYNC_PUBLISH_FOREIGN_AUTHOR_CODE,
-  type ContextGraphIdV1,
-  formatPublishAuthorNotCustodialMessage,
-} from '@origintrail-official/dkg-core';
+import { PROTOCOL_SWM_UPDATE, contextGraphPublishTopic, contextGraphWorkspaceTopic, contextGraphUpdateTopic, contextGraphFinalizationTopic, contextGraphDataGraphUri, contextGraphMetaGraphUri, contextGraphSharedMemoryUri, contextGraphDataUri, contextGraphMetaUri, assertionLifecycleUri, contextGraphAssertionUri, contextGraphCatalogUri, deriveCuratorDidFromCgId, MemoryLayer, encodeKAUpdateRequest, encodeFinalizationMessage, type FinalizationMessageMsg, SYSTEM_CONTEXT_GRAPHS, DKG_ONTOLOGY, createOperationContext, escapeSparqlLiteral, assertSafeIri, isTrustLevelQuad, buildAuthorAttestationTypedData, buildUpdateAuthorAttestationTypedData, AUTHOR_SCHEME_VERSION_V1, buildAssertionSealQuads, buildAssertionPublishReceiptQuads, parseAssertionSealQuads, type AssertionSeal, ASSERTION_SEAL_PREDICATES, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri, computeSwmSenderKeyMembershipHash, type OperationContext, type EvmAddressV1, withSpan, getMetrics, assertQuadLiteralsMutf8Safe, PUBLISH_AUTHOR_SELECTION_CONFLICT_CODE } from '@origintrail-official/dkg-core';
 import { SpanStatusCode } from '@opentelemetry/api';
-import {
-  controlStoreOptions,
-  deleteByPatternWithoutCount,
-  GraphManager,
-  PrivateContentStore,
-  createTripleStore,
-  loadSharedMemoryQuadsForScope,
-  type SharedMemoryGraphScope,
-  type TripleStore,
-  type TripleStoreConfig,
-  type Quad,
-  type LargeLiteralStorageConfig,
-} from '@origintrail-official/dkg-storage';
-import { EVMChainAdapter, NoChainAdapter, enrichEvmError, buildKnowledgeAssetUal, operationalSigningOf, type AuthorSigner, type EVMAdapterConfig, type ChainAdapter, type CreateContextGraphParams, type CreateOnChainContextGraphParams, type CreateOnChainContextGraphResult, type TxResult, type V10PublishingConvictionAccountInfo } from '@origintrail-official/dkg-chain';
+import { deleteByPatternWithoutCount, GraphManager, PrivateContentStore, loadSharedMemoryQuadsForScope, type SharedMemoryGraphScope, type Quad } from '@origintrail-official/dkg-storage';
+import { operationalSigningOf, type AuthorSigner, type CreateOnChainContextGraphParams, type CreateOnChainContextGraphResult } from '@origintrail-official/dkg-chain';
 import { signAuthorTypedDataCompact, type WorkspaceGossipSigner } from './external-author-signing.js';
 import { externalAuthorSignerFor, heldAuthorSigner, registeredAgentAuthorSigner } from './author-signer.js';
 import { nodeHeldAuthorEnabled, nodeHeldDefaultAuthor, nodeHeldRosterSender } from './node-held-author.js';
-import  {
-  DKGPublisher,
-  PublishHandler,
-  SharedMemoryHandler,
-  UpdateHandler,
-  ChainEventPoller,
-  AccessHandler,
-  AccessClient,
-  PublishJournal,
-  StaleWriteError,
-  ACKCollector,
-  StorageACKHandler,
-  VerifyCollector,
-  VerifyProposalHandler,
-  buildVerificationMetadata,
-  computeTripleHashV10 as computeTripleHash,
-  computeFlatKCRootV10 as computeFlatKCRoot,
-  computePrivateRootV10 as computePrivateRoot,
-  skolemizeByEntity,
-  skolemizeKnowledgeAsset,
-  skolemizeKnowledgeAssetParts,
-  assertNoKnowledgeAssetPayloadNamedGraphs,
-  assertValidPrecomputedUpdateAttestation,
-  isReservedSubject,
-  canonicalPublishPayload,
-  generatedPrivateCatalogTripleKeys,
-  resolveKnowledgeAssetOperationPublicQuads,
-  resolveKnowledgeAssetWorkspaceHead,
-  workspaceHeadIncludesShareOperationId,
-  KnowledgeAssetOperationPublicSnapshotNotFoundError,
-  subtractFinalizedExactQuads,
-  TripleStoreAsyncLiftPublisher,
-  TripleStoreAsyncPromoteQueue,
-  FileWorkspacePublicSnapshotStore,
-  parseWorkspacePublicSnapshotNQuads,
-  type AsyncPromoteQueue,
-  type AsyncPromoteQueueConfig,
-  type PromoteJob,
-  type PromoteListFilter,
-  wrapAsRpcPreconditionIfApplicable,
-  type PublishOptions,
-  type UpdateOptions,
-  type PublishResult,
-  type AsyncKnowledgeAssetVmPublishExecutionResult,
-  type PhaseCallback,
-  type KAMetadata,
-  type CASCondition,
-  KA_ID_PRED,
-  RESERVED_UAL_PRED,
-  WM_CURRENT_ASSERTION_PRED,
-  SWM_CURRENT_ASSERTION_PRED,
-  VM_CURRENT_ASSERTION_PRED,
-  type CollectedACK,
-  type LiftRequestAuthorSeal,
-  type KnowledgeAssetVmPublishRequest,
-  type AsyncKnowledgeAssetVmPublishPreflightResult,
-  type AsyncKnowledgeAssetVmPublishRecoveryInput,
-  type WorkspaceAgentRecipient,
-  type WorkspaceAgentRecipientResolution,
-  type WorkspaceAgentRecipientResolverInput,
-  type WorkspaceSenderKeyEncryptInput,
-  createResolveCurrentWorkspaceGossipPayload,
-  parseEncodedWorkspaceGossipPayload,
-  type ConfirmWorkspaceGossipBeforeCommit,
-  type EncodedWorkspaceGossipPayload,
-  type PrepareWorkspaceGossip,
-  type SharedMemoryPublicSnapshotStorageConfig,
-} from '@origintrail-official/dkg-publisher';
-import { pickPublishLifecycleHooks, type LiftJobTailStepObserver, type PublishLifecycleHooks } from '@origintrail-official/dkg-publisher';
+import { DKGPublisher, computeFlatKCRootV10 as computeFlatKCRoot, computePrivateRootV10 as computePrivateRoot, skolemizeKnowledgeAssetParts, assertNoKnowledgeAssetPayloadNamedGraphs, assertValidPrecomputedUpdateAttestation, isReservedSubject, canonicalPublishPayload, generatedPrivateCatalogTripleKeys, resolveKnowledgeAssetOperationPublicQuads, KnowledgeAssetOperationPublicSnapshotNotFoundError, TripleStoreAsyncLiftPublisher, type PublishOptions, type UpdateOptions, type PublishResult, type PhaseCallback, type CASCondition, KA_ID_PRED, RESERVED_UAL_PRED, WM_CURRENT_ASSERTION_PRED, SWM_CURRENT_ASSERTION_PRED, VM_CURRENT_ASSERTION_PRED, type KnowledgeAssetVmPublishRequest, type AsyncKnowledgeAssetVmPublishRecoveryInput, createResolveCurrentWorkspaceGossipPayload, parseEncodedWorkspaceGossipPayload, type ConfirmWorkspaceGossipBeforeCommit, type EncodedWorkspaceGossipPayload, type PrepareWorkspaceGossip } from '@origintrail-official/dkg-publisher';
+import { pickPublishLifecycleHooks, type PublishLifecycleHooks } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 import { join } from 'node:path';
-import {
-  DKGQueryEngine, QueryHandler,
-  emptyQueryResultForKind,
-  validateReadOnlySparql,
-  type QueryRequest, type QueryResponse, type QueryAccessConfig, type LookupType,
-} from '@origintrail-official/dkg-query';
-import { DKGAgentWallet, type AgentWallet } from './agent-wallet.js';
+
+
 import { buildAuthoritativePublicMetaQuads } from './context-graph-public-meta-proof.js';
-import { sharedMemoryScopeForFinalizedLifecycle } from './finalized-lifecycle-scope.js';
+
 import { resolveFinalizedAssertionAuthor } from './finalized-assertion-author.js';
-import { resolveDurableGraphScopedAuthorSealCandidateV1 } from './durable-author-seal-resolver-v1.js';
+
 
 /**
  * Public options for {@link DKGAgentPublishMixin.resolveAssertionAuthor}. Declared
@@ -235,39 +67,20 @@ export interface ResolveAssertionAuthorOptions {
 }
 import { RootlessUpdateError, isRootlessUpdateError, type RootlessUpdateErrorCode } from './rootless-update-error.js';
 
-import { ProfileManager } from './profile-manager.js';
-import { DiscoveryClient, type SkillSearchOptions, type DiscoveredAgent, type DiscoveredOffering } from './discovery.js';
-import { MessageHandler, type SkillHandler, type SkillRequest, type SkillResponse, type ChatHandler, type ChatAclCheck } from './messaging.js';
-import { ed25519ToX25519Private, ed25519ToX25519Public } from './encryption.js';
-import { AGENT_REGISTRY_CONTEXT_GRAPH, canonicalAgentDidSubject, collectPublishableMultiaddrs, type AgentProfileConfig } from './profile.js';
-import {
-  signAgentDelegation,
-  verifyAgentDelegation,
-  type SignedAgentDelegation,
-} from './auth/agent-delegation.js';
-import { SyncVerifyWorker } from './sync-verify-worker.js';
+
+
+
+
+
+
+
 import { emitPublicProjection, buildPublicProjection } from './context-graph-public-projection.js';
-import { bindRandomSampling, type RandomSamplingHandle, type RandomSamplingStatus } from './random-sampling-bind.js';
-import { connectToMultiaddr, ensurePeerConnected as ensurePeerConnectedAtom, primeCatchupConnections as primeCatchupConnectionsAtom } from './p2p/peer-connect.js';
-import { Messenger, type SloProtocolStats } from './p2p/messenger.js';
-import {
-  createCGMemberEnumerator,
-  type CGMemberEnumerator,
-} from './swm/enumerate-cg-members.js';
-import {
-  chooseFanOutTier,
-  executeSubstrateFanOut,
-  classifySendResult,
-  FANOUT_RESPONSE_REJECTED,
-  FANOUT_RESPONSE_RETRYABLE,
-  type FanOutBookkeeper,
-  type FanOutPeerRecord,
-  type FanOutPlan,
-} from './swm/substrate-fanout.js';
-import {
-  createSwmAckQuorum,
-  type SwmAckQuorum,
-} from './swm/ack-quorum.js';
+
+
+
+
+import { chooseFanOutTier, executeSubstrateFanOut, classifySendResult, type FanOutPeerRecord, type FanOutPlan } from './swm/substrate-fanout.js';
+import { type SwmAckQuorum } from './swm/ack-quorum.js';
 import {
   classifySwmFanoutPeerOutcome,
   type SelectSwmFanoutPeersResult,
@@ -280,74 +93,30 @@ import {
   envelopeSignedAtMs, owedPublicSharesOf, owedShareOutcomeOf, peekOwedPublicShares,
   type OwedPublicShare, type OwedPublicShares, type OwedShareSendOutcome,
 } from './swm/owed-public-shares.js';
-import { SwmHostModeStore, type SwmHostModeStoreLimits } from './swm/host-mode-store.js';
+
 import { ownerTieOffersOf } from './swm/owner-tie-offer.js';
-import {
-  BEACON_ACCESS_POLICY_CURATED,
-  BEACON_REANNOUNCE_INTERVAL_MS,
-  DKG_CG_DISCOVERY_TOPIC,
-  decodeCgDiscoveryBeacon,
-  encodeCgDiscoveryBeacon,
-  mintCgDiscoveryBeacon,
-  verifyCgDiscoveryBeacon,
-} from './swm/cg-discovery-beacon.js';
-import { DiscoveryRateLimit } from './swm/discovery-rate-limit.js';
-import {
-  decodeSwmHostCatchupRequest,
-  encodeSwmHostCatchupRequest,
-  encodeSwmHostCatchupResponse,
-  decodeSwmHostCatchupResponse,
-  DEFAULT_MAX_BYTES as SWM_HOST_CATCHUP_DEFAULT_MAX_BYTES,
-  DEFAULT_MAX_ENTRIES as SWM_HOST_CATCHUP_DEFAULT_MAX_ENTRIES,
-  SWM_HOST_CATCHUP_WIRE_VERSION,
-  type SwmHostCatchupResponseEntry,
-} from './swm/host-catchup-wire.js';
-import {
-  CatchupReplayGuard,
-  mintSignedCatchupRequest,
-  verifySignedCatchupRequest,
-} from './swm/host-catchup-sign.js';
-import {
-  createCiphertextChunkCatchupReplayGuard,
-  decodeCiphertextChunkCatchupRequest,
-  encodeCiphertextChunkCatchupRequest,
-  encodeCiphertextChunkCatchupResponse,
-  decodeCiphertextChunkCatchupResponse,
-  mintSignedCiphertextChunkCatchupRequest,
-  verifySignedCiphertextChunkCatchupRequest,
-  CIPHERTEXT_CHUNK_CATCHUP_WIRE_VERSION,
-  type CiphertextChunkCatchupRequest,
-  type CiphertextChunkCatchupResponse,
-} from './swm/ciphertext-chunk-catchup.js';
+
+
+
+
+
 import { waitForPeerProtocol } from './p2p/protocol-readiness.js';
-import { orderCatchupPeers } from './p2p/peer-selection.js';
-import { reconcileWarmCoreConnections, type WarmCoreAgent } from './p2p/warm-core-connections.js';
-import { fetchSyncPages, type SyncPageResult } from './sync/requester/page-fetch.js';
-import { getSyncCheckpointKey } from './sync/checkpoint/state.js';
-import { runDurableSync } from './sync/requester/durable-sync.js';
-import { runSharedMemorySync } from './sync/requester/shared-memory-sync.js';
-import { buildSyncRequestEnvelope, type SyncPhase } from './sync/auth/request-build.js';
-import { authorizePrivateSyncRequest } from './sync/auth/request-authorize.js';
-import { registerSyncHandler } from './sync/responder/sync-handler.js';
-import { runSyncOnConnect } from './sync/on-connect/sync-on-connect.js';
-import {
-  generateCustodialAgent, registerSelfSovereignAgent, agentFromPrivateKey,
-  ensureWorkspaceEncryptionKey,
-  hashAgentToken,
-  activeWorkspaceEncryptionKeys,
-  appendCustodialWorkspaceEncryptionKey,
-  revokeCustodialWorkspaceEncryptionKey,
-  attachRevocationToWorkspaceEncryptionKey,
-  migrateLegacyWorkspaceEncryptionFields,
-  refreshDefaultEncryptionKeyView,
-  type KeystoreEntry,
-  type WorkspaceEncryptionKeyEntry,
-} from './agent-keystore.js';
-import { GossipPublishHandler } from './gossip-publish-handler.js';
-import { FinalizationHandler } from './finalization-handler.js';
-import { reconcileContextGraph, RecentUalSet, type ChainReconcilerDeps, type OrdinalOutcome } from './chain-reconciler.js';
-import { createCursorState, type CursorState } from './reconcile-cursor.js';
-import { packKnowledgeAssetIdFromIdentity } from './ka-identity.js';
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 import {
   normalizeRecoveredNamedKaPublish,
   throwIfRecoveryDeadlineReached,
@@ -366,133 +135,19 @@ type JoinApprovalRetryEntry = {
   nextAttemptAt: number;
   lastError: string;
 };
-import { multiaddr } from '@multiformats/multiaddr';
-import { buildCclPolicyQuads, buildPolicyApprovalQuads, buildPolicyRevocationQuads, hashCclPolicy, type CclPolicyRecord, type PolicyApprovalBinding } from './ccl-policy.js';
-import { CclEvaluator, parseCclPolicy, validateCclPolicy, type CclEvaluationResult, type CclFactTuple } from './ccl-evaluator.js';
-import { buildCclEvaluationQuads } from './ccl-evaluation-publish.js';
-import { buildManualCclFacts, resolveFactsFromSnapshot, type CclFactResolutionMode } from './ccl-fact-resolution.js';
-import {
-  strip, stripLiteral, jsonLdToQuads,
-  type JsonLdContent,
-} from './dkg-agent-utils.js';
-import {
-  PRIVATE_DATA_ANCHOR,
-  SYNC_PAGE_SIZE,
-  SYNC_PAGE_RETRY_ATTEMPTS,
-  SYNC_TOTAL_TIMEOUT_MS,
-  SYNC_PAGE_TIMEOUT_MS,
-  SYNC_ROUTER_ATTEMPTS,
-  SYNC_PROTOCOL_CHECK_ATTEMPTS,
-  SYNC_PROTOCOL_CHECK_DELAY_MS,
-  SYNC_AUTH_MAX_AGE_MS,
-  JOIN_DELEGATION_VALIDITY_MS,
-  JOIN_REQUEST_SEND_TIMEOUT_MS,
-  SYNC_ACCESS_DENIED_MARKER,
-  LOCAL_ACCESS_OPEN,
-  LOCAL_ACCESS_CURATED,
-  EVM_PUBLISH_CURATED,
-  EVM_PUBLISH_OPEN,
-  MAX_CONTEXT_GRAPH_PARTICIPANT_AGENTS,
-  META_REFRESH_COOLDOWN_MS,
-  SYNC_MIN_GRAPH_BUDGET_MS,
-  DEBUG_SYNC_PROGRESS,
-  DEFAULT_SWM_TTL_MS,
-  SWM_CLEANUP_INTERVAL_MS,
-  SYNC_DENIED_RESPONSE,
-  GOSSIP_DIAL_COOLDOWN_MS,
-  GOSSIP_DIAL_TIMEOUT_MS,
-  CATCHUP_ON_CONNECT_COOLDOWN_MS,
-  SYNC_RECONCILER_INTERVAL_MS,
-  SYNC_STALENESS_THRESHOLD_MS,
-  RANDOM_SAMPLING_BIND_RETRY_MS,
-  STORAGE_ACK_REGISTRATION_RETRY_MS,
-  JOIN_APPROVAL_RETRY_TICK_MS,
-  MESSAGE_OUTBOX_TICK_MS,
-  AGENT_PROFILE_HEARTBEAT_MS,
-  AGENT_PROFILE_STALE_THRESHOLD_MS,
-  WARM_CORE_CONNECTIONS_ENABLED,
-  WARM_CORE_RECONCILE_INTERVAL_MS,
-  WARM_CORE_MAX,
-  WARM_CORE_KEEPALIVE_TAG,
-  WARM_CORE_DIAL_TIMEOUT_MS,
-  CIPHERTEXT_CHUNK_SIZE_BYTES,
-  BOOT_CHAIN_IDENTITY_TIMEOUT_MS,
-  MIN_STORAGE_ACK_REGISTRATION_RETRY_MS,
-  TIMEOUT_SENTINEL,
-  ON_CHAIN_PUBLISH_POLICY_CACHE_TTL_MS,
-  CHAIN_POLICY_READ_TIMEOUT_MS,
-  SWM_SENDER_KEY_PENDING_DRAIN_LOG_CTX,
-} from './dkg-agent-constants.js';
-import { raceWithBootTimeout, isTransientBootChainError } from './dkg-agent-boot.js';
-import * as diagnostics from './dkg-agent-diagnostics.js';
-import {
-  ContextGraphNotFoundError,
-  InvalidContentError,
-  StaleSenderKeyTargetError,
-  SwmSenderKeySetupRejectionError,
-  SyncAccessDeniedError,
-  type PreSignedAuthorAttestation,
-  type LocalSwmSenderKeySendState,
-  type LocalSwmSenderKeyReceiveState,
-  type PendingSenderKeyEntry,
-  type ACKSignerResolution,
-  type SyncRequestEnvelope,
-  type CclPublishedResultEntry,
-  type CclPublishedEvaluationRecord,
-  type PublishOpts,
-  type PublishAsyncOpts,
-  type PublishAsyncQuadEnvelope,
-  type PublishAsyncContent,
-  type PeerHealth,
-  type PeerConnectionSnapshot,
-  type PeerDiagnostics,
-  type ChatSendResult,
-  type ContextGraphSub,
-  type ContextGraphSubscriptionRecord,
-  type ContextGraphSubscriptionStore,
-  type ContextGraphMemberPrincipalType,
-  type ContextGraphMemberStatus,
-  type ContextGraphMembershipRecord,
-  type ContextGraphMembershipStore,
-  type DurableSyncDiagnostics,
-  type SharedMemorySyncDiagnostics,
-  type CatchupSyncDiagnostics,
-  type DurableSyncResult,
-  type SharedMemorySyncResult,
-  type DKGAgentConfig,
-  type ReplicationEvent,
-} from './dkg-agent-types.js';
-import {
-  normalizePublishContextGraphId,
-  isPublishAsyncQuadEnvelope,
-  assertQuadArray,
-  normalizeAgentDid,
-  joinDelegationScope,
-  normalizeSyncPhase,
-  normalizeAdapterPublisherAddress,
-  recoverCompactSigner,
-  adapterOperationalPrivateKeyAddress,
-  adapterHasOperationalPrivateKey,
-  adapterGenericSignMessageMatchesAddress,
-  adapterAdvertisesPublisherSigner,
-  privateKeyAddress,
-  inferAdapterPublisherAddress,
-  defaultLargeLiteralStorage,
-  createPublicSnapshotStore,
-  applyDefaultLargeLiteralStorage,
-  isLocalOxigraphConfig,
-} from './dkg-agent-helpers.js';
-import { reconcileAndAllocateKaNumber, readMaxKaNumberWithRetry, isTransientChainError } from './allocator.js';
-import {
-  swmSenderKeyRecipientHashes, computeSwmSenderKeyRecipientRouteHash,
-  swmReceiverStateKey,
-  serializeSwmSenderSendState,
-  serializeSwmSenderReceiveState,
-  serializePendingSenderKeyEntry,
-  deserializeSwmSenderSendState,
-  deserializeSwmSenderReceiveState,
-  deserializePendingSenderKeyEntry,
-} from './dkg-agent-swm-state.js';
+
+
+
+
+
+import { stripLiteral, jsonLdToQuads, type JsonLdContent } from './dkg-agent-utils.js';
+import { PRIVATE_DATA_ANCHOR } from './dkg-agent-constants.js';
+
+
+import { ContextGraphNotFoundError, InvalidContentError, type PreSignedAuthorAttestation, type PublishOpts, type PublishAsyncOpts, type PublishAsyncContent } from './dkg-agent-types.js';
+import { normalizePublishContextGraphId, isPublishAsyncQuadEnvelope, assertQuadArray } from './dkg-agent-helpers.js';
+import { readMaxKaNumberWithRetry, isTransientChainError } from './allocator.js';
+import { swmSenderKeyRecipientHashes, computeSwmSenderKeyRecipientRouteHash } from './dkg-agent-swm-state.js';
 import { DKGAgentBase } from './dkg-agent-base.js';
 import type { DKGAgent } from './dkg-agent.js';
 import {
@@ -536,20 +191,7 @@ const ROOTLESS_UPDATE_XSD_INTEGER = 'http://www.w3.org/2001/XMLSchema#integer';
  * and raised from one place so the sync signer and the async pre-enqueue preflight
  * report it identically.
  */
-function updateAttestationNotCustodialError(authorAddress: string): Error {
-  // CONDITION from the shared core formatter, not inline text: the publisher's async-job
-  // classifier keys its code-stripped fallback off the same marker, so a re-wording there
-  // cannot silently drop the failure back into the retryable `rpc_unavailable` default.
-  // REMEDIATION is composed here, because naming a route is presentation and core is shared
-  // with non-HTTP consumers — it is this API surface's contract, not the error contract's.
-  return Object.assign(
-    new Error(
-      `${formatPublishAuthorNotCustodialMessage(authorAddress)} Use the /api/update route `
-        + `with a pre-signed UpdateAuthorAttestation instead.`,
-    ),
-    { code: PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE },
-  );
-}
+
 
 function rootlessUpdateError(code: RootlessUpdateErrorCode, message: string): Error {
   return new RootlessUpdateError(code, message);
@@ -564,30 +206,9 @@ function rootlessUpdateError(code: RootlessUpdateErrorCode, message: string): Er
  * number is off: a draft numbered too high keeps its shared content, a draft numbered too low
  * means the published version moved on, so it is re-based on that.
  */
-function versionGapError(kaUal: string, sealVersion: bigint | string | number, requiredVersion: bigint): Error {
-  const sealed = BigInt(sealVersion);
-  const recovery = sealed > requiredVersion
-    ? 'Re-open the draft with wm/pull-from (layer "swm" keeps the shared content), then finalize and share it again.'
-    : 'The published version has moved on since this draft was finalized: re-base it with wm/pull-from '
-      + '(layer "vm"), re-apply your edits, then finalize and share it again.';
-  return Object.assign(
-    new Error(
-      `Cannot publish the update of ${kaUal}: this finalized version is numbered ${sealed}, but the next `
-        + `publishable version is ${requiredVersion} (the confirmed version is ${requiredVersion - 1n}). ${recovery}`,
-    ),
-    { code: 'PUBLISH_INTENT_STALE' as const },
-  );
-}
 
-function latestShareOperationId(history: {
-  events: readonly AssertionEvent[];
-  currentShareOperationId?: string;
-}): string | undefined {
-  const promoted = [...history.events]
-    .reverse()
-    .find((event) => event.type === 'promoted' && event.shareOperationId);
-  return promoted?.shareOperationId?.trim() || history.currentShareOperationId?.trim() || undefined;
-}
+
+
 
 function distinctMetadataObjects(
   rows: readonly Quad[],
@@ -737,10 +358,7 @@ export type ResolveCuratedChainKeyContextOptions = {
 /** How many sender-key setups one resolution may run before it gives the publish attempt back. */
 const CURATED_KEY_CONTEXT_SETUP_ROUNDS = 3;
 
-function normalizeOptionalContextGraphId(value: string | null | undefined): string | undefined {
-  const trimmed = value?.trim();
-  return trimmed ? trimmed : undefined;
-}
+
 
 function rejectOversizedRdfLiterals(quads: Quad[] | undefined, label: string): void {
   if (!quads || quads.length === 0) return;
@@ -765,79 +383,11 @@ export function buildPrivateCatalogDefaultGraphQuads(cgDid: string, assertionUri
  * not custody curated ciphertext) can only decline the StorageACK with
  * `MERKLE_MISMATCH_IN_SWM`.
  */
-export function resolveCuratedV2CatalogCapability(input: {
-  contextGraphId: string;
-  graphScoped: boolean;
-  onChainContextGraphId?: string | bigint;
-  encryptInlinePayload: PublishOptions['encryptInlinePayload'];
-}): PublishOptions['trustedNonManifestCatalogTriples'] {
-  const hasOnChainContextGraphId = typeof input.onChainContextGraphId === 'bigint'
-    ? input.onChainContextGraphId > 0n
-    : typeof input.onChainContextGraphId === 'string'
-      && input.onChainContextGraphId.trim().length > 0;
-  if (
-    !input.graphScoped
-    || !hasOnChainContextGraphId
-    || typeof input.encryptInlinePayload !== 'function'
-  ) {
-    return undefined;
-  }
-  return generatedPrivateCatalogTripleKeys(input.contextGraphId);
-}
 
-export function prepareQueuedKnowledgeAssetVmPublishOptions(input: {
-  contextGraphId: string;
-  snapshotQuads: readonly Quad[];
-  onChainContextGraphId?: string;
-  resolvedEncryptInlinePayload: PublishOptions['encryptInlinePayload'];
-  resolvedEncryptInlineChunked: PublishOptions['encryptInlineChunked'];
-  queuedEncryptInlinePayload: PublishOptions['encryptInlinePayload'];
-  queuedEncryptInlineChunked: PublishOptions['encryptInlineChunked'];
-}): Pick<
-  PublishOptions,
-  | 'quads'
-  | 'encryptInlinePayload'
-  | 'encryptInlineChunked'
-  | 'trustedNonManifestCatalogTriples'
-> {
-  const encryptionOptions = {
-    encryptInlinePayload:
-      input.onChainContextGraphId
-        ? input.resolvedEncryptInlinePayload
-        : input.queuedEncryptInlinePayload,
-    encryptInlineChunked:
-      input.onChainContextGraphId
-        ? input.resolvedEncryptInlineChunked
-        : input.queuedEncryptInlineChunked,
-  };
-  const trustedNonManifestCatalogTriples = resolveCuratedV2CatalogCapability({
-    contextGraphId: input.contextGraphId,
-    graphScoped: true,
-    onChainContextGraphId: input.onChainContextGraphId,
-    encryptInlinePayload: input.resolvedEncryptInlinePayload,
-  });
-  if (!trustedNonManifestCatalogTriples) {
-    return { quads: [...input.snapshotQuads], ...encryptionOptions };
-  }
 
-  return {
-    // The snapshot is already the immutable V2 KA payload. Catalog proof
-    // material travels as a detached trusted capability and is generated by
-    // the publisher; never append it to a queued snapshot.
-    quads: [...input.snapshotQuads],
-    ...encryptionOptions,
-    trustedNonManifestCatalogTriples,
-  };
-}
 
-export function queuedKnowledgeAssetAccessEnvelope(
-  request: Pick<KnowledgeAssetVmPublishRequest, 'accessPolicy' | 'allowedPeers'>,
-): Pick<PublishOptions, 'accessPolicy' | 'allowedPeers'> {
-  return {
-    accessPolicy: request.accessPolicy,
-    allowedPeers: request.allowedPeers ? [...request.allowedPeers] : undefined,
-  };
-}
+
+
 
 /**
  * Record the publish outcome metric (total + duration) for BOTH publish entry
@@ -862,9 +412,9 @@ function recordPublishOutcome(
 // that already contain our canonical `urn:dkg:ka-skolem:c14nN` terms. The
 // symbol is module-private so a public `agent.update(...)` caller cannot opt
 // into the retry allowance and author protocol-reserved skolem IRIs.
-const INTERNAL_ROOTLESS_UPDATE_ORIGIN = Symbol('dkg-agent:internal-rootless-update-origin');
+
 // Only queued execution can reuse the share snapshot frozen in its job request.
-const INTERNAL_QUEUED_UPDATE_OPERATION = Symbol('dkg-agent:internal-queued-update-operation');
+
 
 // Serialize the full "validate current V2 head -> stage exact SWM replacement
 // -> submit update" sequence per KA. Without this, two concurrent HTTP calls
@@ -4557,298 +4107,6 @@ export class PublishMethods extends DKGAgentBase {
   }
 
   /**
-   * RFC-001 §9.x — publish a previously-finalized assertion to the
-   * verifiable-memory chain.
-   *
-   * Reads the seal from `_meta`, plumbs the seal's
-   * `(merkleRoot, authorAddress, signature, schemeVersion)` into the
-   * publisher as `precomputedAttestation`, and lets
-   * `publishFromSharedMemory` handle everything else (CG registration
-   * check, ACK collection, on-chain submission, post-confirmation
-   * cleanup).
-   *
-   * Pre-condition: the assertion's quads have already been promoted
-   * into SWM via `assertion.promote()`. The publisher pulls quads
-   * from the canonical CG `_shared-memory` graph; if the assertion
-   * hasn't been promoted yet, publish will see an empty/wrong quad
-   * set and the merkleRoot sanity check inside `publish()` will fire.
-   */
-  async resolveFinalizedAssertionVmPublishIntent(this: DKGAgent,
-    contextGraphId: string,
-    name: string,
-    opts?: {
-      subGraphName?: string;
-      agentAddress?: string;
-      /** GH#1778 — token/caller identity hint (routes); NOT an author selector. */
-      callerAgentAddress?: string;
-      /**
-       * GH#1786 — selects among the authors already resident at this coordinate.
-       * Coexists with `callerAgentAddress`; never becomes the persisted caller.
-       */
-      selectedAuthorAgentAddress?: string;
-      publishEpochs?: number;
-      pricingPolicy?: PublishOptions['pricingPolicy'];
-      clearSharedMemoryAfter?: boolean;
-      accessPolicy?: 'public' | 'ownerOnly' | 'allowList';
-      allowedPeers?: readonly string[];
-      entityProofs?: boolean;
-      publisherNodeIdentityIdOverride?: bigint | `${bigint}`;
-      publisherOverride?: DKGPublisher;
-    },
-  ): Promise<KnowledgeAssetVmPublishRequest> {
-    const catalogObligationRequired = this.admitConfirmedCatalogPublicationV1({ contextGraphId, assertionCoordinate: name, subGraphName: opts?.subGraphName });
-    const agentAddress = await this.resolveFinalizedAssertionPublishAuthor(contextGraphId, name, opts);
-    // GH#1778 — the ENQUEUING caller (token holder for the route path, or an
-    // explicit author selector for a direct caller), persisted alongside the
-    // resolved author so the async worker stamps the CG curator with the caller
-    // (matching the sync lane), NOT the resolved member author. Left undefined
-    // for a tokenless enqueue so `stampAddressCurator` falls back to the node
-    // default — again exactly as the sync lane does.
-    const callerAgentAddress = opts?.callerAgentAddress ?? opts?.agentAddress;
-    const publisher = opts?.publisherOverride ?? this.publisher;
-    const history = await this.assertion.history(contextGraphId, name, {
-      agentAddress,
-      ...(opts?.subGraphName ? { subGraphName: opts.subGraphName } : {}),
-    });
-    if (!history) {
-      // GH#3294 — a node that is not the author (a curator) keeps the author's
-      // seal and share when the share arrives, never the author's lifecycle
-      // record. This lane checks that record before and after it queues, so it
-      // refuses the asset; the synchronous lane needs only the seal and share.
-      const foreignSeal = await resolveDurableGraphScopedAuthorSealCandidateV1({
-        store: this.store,
-        contextGraphId: contextGraphId as ContextGraphIdV1,
-        agentAddress,
-        assertionCoordinate: name,
-        subGraphName: opts?.subGraphName,
-        source: 'agent.asyncVmPublish.foreignSeal',
-      });
-      if (foreignSeal !== undefined) {
-        throw Object.assign(
-          new Error(
-            `Cannot publish "${name}" in context graph "${contextGraphId}" asynchronously: this node holds ` +
-              `the seal of author ${agentAddress} but not that author's lifecycle record, which the queued ` +
-              `lane checks. A seal kept from another author's share is published with ` +
-              `POST /api/knowledge-assets/${encodeURIComponent(name)}/vm/publish.`,
-          ),
-          { code: ASYNC_PUBLISH_FOREIGN_AUTHOR_CODE },
-        );
-      }
-      throw new Error(
-        `publishFromFinalizedAssertion: assertion "${name}" in context graph "${contextGraphId}" is not finalized or does not exist.`,
-      );
-    }
-    // GH#1786 — an UPDATE of an author this node cannot re-sign for is a permanent caller
-    // condition that the async worker only discovers AFTER the job is accepted (the client
-    // would get 202 and then a doomed job). Refuse it here instead — but ONLY on evidence
-    // that is sound at ENQUEUE time.
-    //
-    // Custodial keys are node-global (`localAgents`), so their ABSENCE is sound here. The
-    // publisher-EOA fallback is NOT: the async lane defers wallet selection, so whichever
-    // wallet later claims the job brings its own scoped publisher with its own EOA. Judging
-    // capability from this node's default publisher would both accept jobs a different
-    // wallet cannot sign AND — worse — reject updates that the claiming wallet could have
-    // signed. So the EOA arm is only consulted when the caller named the publisher that
-    // will actually execute (`publisherOverride`); otherwise capability is INDETERMINATE and
-    // the enqueue proceeds with the worker authoritative, exactly as when the lookup fails.
-    const operationPlan = planKnowledgeAssetVmPublication({
-      vmCurrentAssertion: history.vmCurrentAssertion,
-      pricingPolicy: opts?.pricingPolicy,
-    });
-    if (operationPlan.kind === 'update' && !this.getCustodialAgentPrivateKey(agentAddress)) {
-      let refuse = false;
-      if (opts?.publisherOverride) {
-        try {
-          refuse = !(await this._canReSignUpdateAttestationForAuthor(
-            agentAddress, opts.publisherOverride,
-          ));
-        } catch {
-          refuse = false; // undeterminable — do not block the enqueue
-        }
-      }
-      if (refuse) throw updateAttestationNotCustodialError(agentAddress);
-    }
-    if (!(await publisher.hasSwmShareComplete(contextGraphId, name, agentAddress, opts?.subGraphName))) {
-      throw Object.assign(
-        new Error(
-          `Cannot publish "${name}" in context graph "${contextGraphId}": it is not a complete full share ` +
-            `resident in Shared Memory. Seal and share the full asset before publishing.`,
-        ),
-        { code: 'PUBLISH_NOT_FULL_SHARE' },
-      );
-    }
-
-    const metaGraph = contextGraphMetaUri(contextGraphId);
-    const assertionUri = contextGraphAssertionUri(contextGraphId, agentAddress, name, opts?.subGraphName);
-    // This seal point read gates publisher admission; keep it off the bulk-read lane.
-    const metaResult = await this.store.query(
-      `CONSTRUCT { <${assertionUri}> ?p ?o } WHERE { GRAPH <${metaGraph}> { <${assertionUri}> ?p ?o } }`,
-      controlStoreOptions('publisher', 'agent.asyncVmPublish.seal'),
-    );
-    const metaQuads = metaResult.type === 'quads' ? metaResult.quads : [];
-    const seal = parseAssertionSealQuads(metaQuads, assertionUri);
-    if (!seal) {
-      throw Object.assign(
-        new Error(
-          `Cannot publish "${name}" asynchronously: the current SWM share is not sealed. ` +
-            `Finalize and share the full asset before publishing.`,
-        ),
-        { code: 'PUBLISH_INTENT_STALE' },
-      );
-    }
-    if (seal.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION) {
-      throw new LegacyKnowledgeAssetReadOnlyError();
-    }
-    assertConfirmedCatalogSealAdmissionV1(catalogObligationRequired, seal);
-    if (
-      seal.kaUal === undefined
-      || seal.assertionVersion === undefined
-      || seal.publicTripleCount === undefined
-      || seal.privateTripleCount === undefined
-    ) {
-      throw new Error(`Graph-scoped assertion seal for <${assertionUri}> is incomplete`);
-    }
-    if (opts?.entityProofs === true) {
-      throw new Error('Graph-scoped async publish does not support entityProofs');
-    }
-    const shareOperationId = latestShareOperationId(history);
-    if (!shareOperationId) {
-      throw Object.assign(
-        new Error(
-          `Cannot publish "${name}" asynchronously: the current SWM share is missing a shareOperationId. ` +
-            `Re-share the asset through /api/knowledge-assets/${encodeURIComponent(name)}/swm/share before publishing.`,
-        ),
-        { code: 'PUBLISH_INTENT_STALE' },
-      );
-    }
-
-    const head = await resolveKnowledgeAssetWorkspaceHead({
-      store: this.store,
-      graphManager: new GraphManager(this.store),
-      contextGraphId,
-      kaUal: seal.kaUal,
-      subGraphName: opts?.subGraphName,
-    });
-    if (
-      !head
-      || !workspaceHeadIncludesShareOperationId(head, shareOperationId)
-      || head.assertionVersion !== seal.assertionVersion
-      || head.access.kind !== 'persisted'
-    ) {
-      throw Object.assign(
-        new Error(
-          `Cannot publish "${name}" asynchronously: the current SWM head does not match the sealed share operation. ` +
-            'Re-share the knowledge asset before publishing.',
-        ),
-        { code: 'PUBLISH_INTENT_STALE' },
-      );
-    }
-    const accessPolicy = head.access.accessPolicy;
-    const allowedPeers = [...new Set(head.access.allowedPeers.map((peerId) => peerId.trim()).filter(Boolean))].sort();
-    const explicitAllowedPeers = [...new Set(
-      (opts?.allowedPeers ?? []).map((peerId) => peerId.trim()).filter(Boolean),
-    )].sort();
-    if (
-      (opts?.accessPolicy !== undefined && opts.accessPolicy !== accessPolicy)
-      || (opts?.allowedPeers !== undefined
-        && JSON.stringify(explicitAllowedPeers) !== JSON.stringify(allowedPeers))
-    ) {
-      throw Object.assign(
-        new Error(
-          `Cannot publish "${name}" asynchronously: the requested access envelope does not match the immutable SWM share.`,
-        ),
-        { code: 'PUBLISH_INTENT_STALE' },
-      );
-    }
-
-    const merkleBare = ethers.hexlify(seal.merkleRoot).slice(2);
-    if (!merkleBare) {
-      throw Object.assign(
-        new Error(
-          `Cannot publish "${name}" asynchronously: the current SWM share has no sealed assertion pointer. ` +
-            `Finalize and share the full asset before publishing.`,
-        ),
-        { code: 'PUBLISH_INTENT_STALE' },
-      );
-    }
-    if (operationPlan.kind === 'update') {
-      // GH#2958 — refuse a finalized update `update()` is going to refuse, here, before a job
-      // exists, so the client learns it at the moment it can act. Last, so every recovery this
-      // error recommends (re-open from the shared copy) is possible whenever it is raised. A
-      // confirmed record that cannot answer leaves the decision to `update()`.
-      const sealScope = createGraphKnowledgeAssetScope(seal.kaUal, seal.assertionVersion);
-      const requiredVersion = await this._nextUpdateVersionOrUndefined(
-        packKnowledgeAssetIdFromIdentity(sealScope),
-        contextGraphId,
-        opts?.subGraphName,
-      );
-      if (requiredVersion !== undefined && requiredVersion !== BigInt(seal.assertionVersion)) {
-        throw versionGapError(seal.kaUal, seal.assertionVersion, requiredVersion);
-      }
-    }
-    const sealMerkleRoot = (merkleBare.startsWith('0x') ? merkleBare : `0x${merkleBare}`) as `0x${string}`;
-    const queuedSeal: LiftRequestAuthorSeal = {
-      merkleRoot: ethers.hexlify(seal.merkleRoot) as `0x${string}`,
-      authorAddress: ethers.getAddress(seal.authorAddress) as `0x${string}`,
-      signature: {
-        r: ethers.hexlify(seal.authorAttestationR) as `0x${string}`,
-        vs: ethers.hexlify(seal.authorAttestationVS) as `0x${string}`,
-      },
-      schemeVersion: seal.authorSchemeVersion,
-      ...(seal.reservedKaId !== undefined ? { reservedKaId: seal.reservedKaId.toString() as `${bigint}` } : {}),
-    };
-    const publisherOverrideString = opts?.publisherNodeIdentityIdOverride !== undefined
-      ? opts.publisherNodeIdentityIdOverride.toString() as `${bigint}`
-      : undefined;
-    const request = {
-      contextGraphId,
-      name,
-      agentAddress,
-      // GH#1778 — caller identity is persisted for execution but deliberately
-      // excluded from the canonical projection so dedup remains first-writer-wins.
-      ...(callerAgentAddress ? { callerAgentAddress } : {}),
-      ...(opts?.subGraphName ? { subGraphName: opts.subGraphName } : {}),
-      shareOperationId,
-      catalogObligationRequired,
-      roots: [],
-      contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
-      kaUal: seal.kaUal,
-      assertionVersion: seal.assertionVersion,
-      publicTripleCount: seal.publicTripleCount,
-      ...(seal.privateMerkleRoot
-        ? { privateMerkleRoot: ethers.hexlify(seal.privateMerkleRoot) as `0x${string}` }
-        : {}),
-      privateTripleCount: seal.privateTripleCount,
-      accessPolicy,
-      ...(allowedPeers.length > 0 ? { allowedPeers } : {}),
-      ...(opts?.entityProofs !== undefined ? { entityProofs: opts.entityProofs } : {}),
-      seal: queuedSeal,
-      sealChainId: seal.chainId.toString() as `${bigint}`,
-      sealKav10Address: ethers.getAddress(seal.kav10Address) as `0x${string}`,
-      sealFinalizedAtIso: seal.finalizedAtIso,
-      sealMerkleRoot,
-      ...(history.wmCurrentAssertion ? { wmCurrentAssertion: history.wmCurrentAssertion } : {}),
-      ...(history.swmCurrentAssertion ? { swmCurrentAssertion: history.swmCurrentAssertion } : {}),
-      ...(operationPlan.kind === 'update'
-        ? { vmCurrentAssertion: operationPlan.vmCurrentAssertion }
-        : {}),
-      ...(history.kaNumber ? { kaNumber: history.kaNumber } : {}),
-      ...(history.reservedUal ? { reservedUal: history.reservedUal } : {}),
-      ...(opts?.publishEpochs !== undefined ? { publishEpochs: opts.publishEpochs } : {}),
-      ...(operationPlan.kind === 'initial' && operationPlan.pricingPolicy !== undefined
-        ? { pricingPolicy: operationPlan.pricingPolicy }
-        : {}),
-      ...(opts?.clearSharedMemoryAfter !== undefined ? { clearSharedMemoryAfter: opts.clearSharedMemoryAfter } : {}),
-      ...(publisherOverrideString !== undefined ? { publisherNodeIdentityIdOverride: publisherOverrideString } : {}),
-    } satisfies KnowledgeAssetVmPublishRequestWithoutIntentKey;
-
-    return {
-      ...request,
-      intentKey: createKnowledgeAssetVmPublishIntentKey(request),
-    };
-  }
-
-  /**
    * GH#2958 — the version a finalized update of this KA must carry, read from the SAME confirmed
    * record `update()` validates, so the number a draft is sealed with and the number `update()`
    * demands cannot disagree. `undefined` when that record cannot answer (not materialized here,
@@ -4890,155 +4148,6 @@ export class PublishMethods extends DKGAgentBase {
     });
   }
 
-  async preflightQueuedKnowledgeAssetVmPublishExecution(
-    this: DKGAgent,
-    inputRequest: KnowledgeAssetVmPublishRequest,
-    opts?: { publisherOverride?: DKGPublisher },
-  ): Promise<AsyncKnowledgeAssetVmPublishPreflightResult> {
-    const { graphScopedRequest: request } = admitQueuedCatalogPublicationV1(this, inputRequest);
-    if (!request) throw new LegacyKnowledgeAssetReadOnlyError();
-    createGraphKnowledgeAssetScope(request.kaUal, request.assertionVersion);
-    const bareRoot = (value?: string | null): string | undefined => {
-      const trimmed = value?.trim().toLowerCase();
-      if (!trimmed) return undefined;
-      return trimmed.startsWith('0x') ? trimmed.slice(2) : trimmed;
-    };
-    const stale = (message: string): Error & { code: 'PUBLISH_INTENT_STALE' } =>
-      Object.assign(new Error(message), { code: 'PUBLISH_INTENT_STALE' as const });
-
-    const queuedSealBare = bareRoot(request.sealMerkleRoot);
-    if (!queuedSealBare) {
-      throw stale(`Queued VM publish for "${request.name}" is missing a seal merkle root.`);
-    }
-
-    const agentAddress = request.agentAddress ?? this.defaultAgentAddress ?? this.peerId;
-    const publisher = opts?.publisherOverride ?? this.publisher;
-    const history = await this.assertion.history(request.contextGraphId, request.name, {
-      agentAddress,
-      ...(request.subGraphName ? { subGraphName: request.subGraphName } : {}),
-    });
-    if (!history) {
-      throw stale(
-        `Knowledge asset VM publish intent for "${request.name}" changed after enqueue: ` +
-          `the named lifecycle record is no longer available.`,
-      );
-    }
-
-    const liveVmBare = bareRoot(history.vmCurrentAssertion);
-    const liveSwmBare = bareRoot(history.swmCurrentAssertion);
-    if (liveSwmBare && liveSwmBare !== queuedSealBare) {
-      throw stale(
-        `Knowledge asset VM publish intent for "${request.name}" changed after enqueue: ` +
-          `SWM pointer is ${liveSwmBare}, queued seal is ${queuedSealBare}.`,
-      );
-    }
-
-    const liveWmBare = bareRoot(history.wmCurrentAssertion);
-    const queuedWmBare = bareRoot(request.wmCurrentAssertion) ?? queuedSealBare;
-    if (liveWmBare && liveWmBare !== queuedWmBare) {
-      throw stale(
-        `Knowledge asset VM publish intent for "${request.name}" changed after enqueue: ` +
-          `WM pointer is ${liveWmBare}, queued WM pointer was ${queuedWmBare}.`,
-      );
-    }
-
-    if (liveVmBare === queuedSealBare) {
-      return { action: 'noop', reason: 'already-published' };
-    }
-
-    const queuedVmBare = bareRoot(request.vmCurrentAssertion);
-    if (liveVmBare && (!queuedVmBare || liveVmBare !== queuedVmBare)) {
-      throw stale(
-        `Knowledge asset VM publish intent for "${request.name}" changed after enqueue: ` +
-        `VM pointer is ${liveVmBare}, queued VM pointer was ${queuedVmBare ?? 'none'}.`,
-      );
-    }
-
-    const liveShareComplete = await publisher.hasSwmShareComplete(
-      request.contextGraphId,
-      request.name,
-      agentAddress,
-      request.subGraphName,
-    );
-    if (!liveShareComplete) {
-      throw stale(
-        `Knowledge asset VM publish intent for "${request.name}" changed after enqueue: ` +
-          `the queued full-share marker is no longer active for shareOperationId ${request.shareOperationId}.`,
-      );
-    }
-
-    if (!liveWmBare) {
-      throw stale(
-        `Knowledge asset VM publish intent for "${request.name}" changed after enqueue: ` +
-          `WM pointer is none, queued WM pointer was ${queuedWmBare}.`,
-      );
-    }
-
-    // Completed graph-scoped promotions intentionally consume the temporary
-    // lifecycle-level operation row. The durable operation identity remains
-    // on the canonical promoted event and immutable SWM head. Read the same
-    // metadata shapes used when the intent was enqueued so a valid queued job
-    // cannot become stale merely because redundant lifecycle metadata was
-    // trimmed after the promote commit.
-    const liveShareOperationId = latestShareOperationId(history);
-    if (!liveShareOperationId || liveShareOperationId !== request.shareOperationId.trim()) {
-      throw stale(
-        `Knowledge asset VM publish intent for "${request.name}" changed after enqueue: ` +
-          `shareOperationId is ${liveShareOperationId ?? 'none'}, queued shareOperationId was ${request.shareOperationId}.`,
-      );
-    }
-
-    const liveHead = await resolveKnowledgeAssetWorkspaceHead({
-      store: this.store,
-      graphManager: new GraphManager(this.store),
-      contextGraphId: request.contextGraphId,
-      kaUal: request.kaUal,
-      subGraphName: request.subGraphName,
-    });
-    const queuedAllowedPeers = [...new Set(
-      (request.allowedPeers ?? []).map((peerId) => peerId.trim()).filter(Boolean),
-    )].sort();
-    const liveAllowedPeers = [...new Set(
-      (liveHead?.access.allowedPeers ?? []).map((peerId) => peerId.trim()).filter(Boolean),
-    )].sort();
-    if (
-      !liveHead
-      || !workspaceHeadIncludesShareOperationId(liveHead, request.shareOperationId)
-      || liveHead.assertionVersion !== request.assertionVersion
-      || liveHead.access.kind !== 'persisted'
-      || liveHead.access.accessPolicy !== request.accessPolicy
-      || JSON.stringify(liveAllowedPeers) !== JSON.stringify(queuedAllowedPeers)
-    ) {
-      throw stale(
-        `Knowledge asset VM publish intent for "${request.name}" changed after enqueue: ` +
-          'the immutable SWM access envelope no longer matches the queued request.',
-      );
-    }
-
-    // The swm pointer is a divergence-only projection, and `publishAsync`
-    // keeps its stamp best-effort. The lifecycle row can therefore be absent
-    // even though the complete-share marker and immutable graph-scoped head
-    // both committed. Absence alone is not proof that the queued content
-    // changed: the exact operation id, assertion version, access envelope and
-    // queued WM root above are the durable authority. A present-but-different
-    // SWM pointer remains terminally stale via the comparison above.
-
-    if (history.kaNumber && request.kaNumber && history.kaNumber !== request.kaNumber) {
-      throw stale(
-        `Knowledge asset VM publish intent for "${request.name}" changed after enqueue: ` +
-          `KA number is ${history.kaNumber}, queued KA number was ${request.kaNumber}.`,
-      );
-    }
-    if (history.reservedUal && request.reservedUal && history.reservedUal !== request.reservedUal) {
-      throw stale(
-        `Knowledge asset VM publish intent for "${request.name}" changed after enqueue: ` +
-          `reserved UAL is ${history.reservedUal}, queued reserved UAL was ${request.reservedUal}.`,
-      );
-    }
-
-    return { action: 'execute' };
-  }
-
   async repairPublishedKnowledgeAssetDescriptor(this: DKGAgent, input: PublishedDescriptorRepairInput) {
     return repairPublishedDescriptor({ store: this.store, chain: this.chain, writeLocks: this.writeLocks,
       getContextGraphOnChainId: this.getContextGraphOnChainId.bind(this),
@@ -5049,9 +4158,8 @@ export class PublishMethods extends DKGAgentBase {
     this: DKGAgent,
     request: KnowledgeAssetVmPublishRequest,
     publishedUal: string,
-    packedKaId?: bigint,
-    merkleRoot: string = request.sealMerkleRoot,
-    preserveVerifiedVmProof = false,
+    options: Pick<PublishedNamedKaVmLifecycleInput, 'packedKaId' | 'priorAssertion' | 'preserveVerifiedVmProof'>
+      & Partial<Pick<PublishedNamedKaVmLifecycleInput, 'merkleRoot'>> = {},
   ): Promise<void> {
     const agentAddress = request.agentAddress ?? this.defaultAgentAddress ?? this.peerId;
     await this.publishedNamedKaVmLifecycleWriter({
@@ -5060,9 +4168,8 @@ export class PublishMethods extends DKGAgentBase {
       name: request.name,
       subGraphName: request.subGraphName,
       publishedUal,
-      merkleRoot,
-      packedKaId,
-      ...(preserveVerifiedVmProof ? { preserveVerifiedVmProof: true } : {}),
+      ...options,
+      merkleRoot: options.merkleRoot ?? request.sealMerkleRoot,
     });
   }
 
@@ -5407,7 +4514,8 @@ export class PublishMethods extends DKGAgentBase {
         if (lifecycleAuthor) {
           await this._stampQueuedKnowledgeAssetVmPublishedLifecycle(
             { ...request, agentAddress: lifecycleAuthor.author }, recovered.localUal,
-            recovered.reservedKaId, recovered.materialization.merkleRoot, lifecycleAuthor.incomplete,
+            { packedKaId: recovered.reservedKaId, merkleRoot: recovered.materialization.merkleRoot,
+              preserveVerifiedVmProof: lifecycleAuthor.incomplete },
           );
         } else {
           this.log.info(ctx, `Recovered receipt for "${request.name}" without lifecycle stamping because `
@@ -5437,935 +4545,7 @@ export class PublishMethods extends DKGAgentBase {
     );
   }
 
-  async publishQueuedKnowledgeAssetVmPublish(
-    this: DKGAgent,
-    inputRequest: KnowledgeAssetVmPublishRequest,
-    publishOptions: PublishOptions,
-    opts?: {
-      operationCtx?: OperationContext;
-      onPhase?: PhaseCallback;
-      publisherOverride?: DKGPublisher;
-      /** GH#3081 — observation only: where the queue hears of each step that ends after the confirmation. */
-      onPostConfirmationStep?: LiftJobTailStepObserver;
-    },
-  ): Promise<AsyncKnowledgeAssetVmPublishExecutionResult & { assertionUri: string; seal: AssertionSeal }> {
-    const { graphScopedRequest: request } = admitQueuedCatalogPublicationV1(this, inputRequest);
-    const ctx = opts?.operationCtx ?? publishOptions.operationCtx ?? createOperationContext('publishFromSWM');
-    const publisher = opts?.publisherOverride ?? this.publisher;
-    // GH#2270 PR-3 r4 — the cross-cutting execution hooks, gathered ONCE and threaded UNCHANGED
-    // through whichever branch (create publish / update) executes the queued transaction. The
-    // update branch used to name its forwarded fields one by one and simply omitted
-    // `onBeforeBroadcast` — so every named-KA update sent its transaction with no durable
-    // write-ahead. One object, spread into both branches, makes "the branch dropped a hook" a
-    // structural impossibility rather than a review item; computed per-branch fields stay
-    // explicit where they are.
-    // r10 (3877910013) — ONE typed extraction of the lifecycle hooks (adding a hook happens
-    // in the shared type + picker, never in per-boundary field lists); only the queued
-    // onPhase override precedence is applied on top.
-    const executionHooks: PublishLifecycleHooks = {
-      ...pickPublishLifecycleHooks(publishOptions),
-      onPhase: opts?.onPhase ?? publishOptions.onPhase,
-    };
-    const capturedPricingPolicy = inputRequest.pricingPolicy ?? 'network-visible';
-    const executionPricingPolicy = publishOptions.pricingPolicy ?? capturedPricingPolicy;
-    if (executionPricingPolicy !== capturedPricingPolicy) {
-      throw Object.assign(
-        new Error(
-          `Queued VM publish for "${inputRequest.name}" has pricingPolicy=${executionPricingPolicy}, `
-            + `but its immutable request captured pricingPolicy=${capturedPricingPolicy}.`,
-        ),
-        { code: 'PUBLISH_INTENT_STALE' },
-      );
-    }
-    if (inputRequest.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION) {
-      throw new LegacyKnowledgeAssetReadOnlyError();
-    }
-    if (!request) {
-      throw new Error('Queued graph-scoped VM publish has an incomplete KA content envelope');
-    }
-    const graphScope = createGraphKnowledgeAssetScope(
-      request.kaUal,
-      request.assertionVersion,
-    );
-    const agentAddress = request.agentAddress ?? this.defaultAgentAddress ?? this.peerId;
-    const assertionUri = contextGraphAssertionUri(
-      request.contextGraphId,
-      agentAddress,
-      request.name,
-      request.subGraphName,
-    );
-    const lifecycleUri = assertionLifecycleUri(
-      request.contextGraphId,
-      agentAddress,
-      request.name,
-      request.subGraphName,
-    );
-    const metaGraph = contextGraphMetaUri(request.contextGraphId);
-
-    const seal = assertionSealFromQueuedKnowledgeAssetVmPublishRequest(request);
-    const queuedMerkleRoot = ethers.hexlify(seal.merkleRoot).toLowerCase();
-    if (queuedMerkleRoot !== request.sealMerkleRoot.toLowerCase()) {
-      throw Object.assign(
-        new Error(
-          `Queued VM publish for "${request.name}" has inconsistent seal roots: ` +
-            `${request.sealMerkleRoot} != ${queuedMerkleRoot}.`,
-        ),
-        { code: 'PUBLISH_INTENT_STALE' },
-      );
-    }
-
-    if (
-      typeof this.chain.getEvmChainId === 'function' &&
-      typeof this.chain.getKnowledgeAssetsLifecycleAddress === 'function'
-    ) {
-      const liveChainId = await this.chain.getEvmChainId();
-      const liveKav10 = await this.chain.getKnowledgeAssetsLifecycleAddress();
-      if (liveChainId !== seal.chainId) {
-        throw new Error(
-          `publishQueuedKnowledgeAssetVmPublish: seal binds chainId=${seal.chainId.toString()} but daemon ` +
-            `is configured for chainId=${liveChainId.toString()}. Re-finalize the assertion against the target chain.`,
-        );
-      }
-      if (liveKav10.toLowerCase() !== seal.kav10Address.toLowerCase()) {
-        throw new Error(
-          `publishQueuedKnowledgeAssetVmPublish: seal binds KAv10=${seal.kav10Address} but daemon ` +
-            `is configured for KAv10=${liveKav10}.`,
-        );
-      }
-    }
-
-    const snapshotParts = await skolemizeKnowledgeAssetParts(
-      publishOptions.quads.map((q) => ({ ...q, graph: '' })),
-      (publishOptions.privateQuads ?? []).map((q) => ({ ...q, graph: '' })),
-      { allowCanonicalSkolemTerms: true },
-    );
-    const snapshotQuads = snapshotParts.publicQuads;
-    const snapshotPrivateQuads = snapshotParts.privateQuads;
-    if (snapshotQuads.length === 0 && snapshotPrivateQuads.length === 0) {
-      throw new Error(
-        `No queued shared-memory snapshot quads for context graph ${request.contextGraphId} ` +
-          `share operation ${request.shareOperationId}`,
-      );
-    }
-    if (
-      snapshotQuads.length !== seal.publicTripleCount
-      || snapshotPrivateQuads.length !== seal.privateTripleCount
-    ) {
-      throw new Error(
-        `Queued graph-scoped VM publish triple-count mismatch for ${graphScope.ual}: ` +
-          `seal=${seal.publicTripleCount}/${seal.privateTripleCount}, ` +
-          `snapshot=${snapshotQuads.length}/${snapshotPrivateQuads.length}`,
-      );
-    }
-    const snapshotPrivateRoot = computePrivateRoot(snapshotPrivateQuads);
-    const privateRootMatches = seal.privateMerkleRoot === undefined
-      ? snapshotPrivateRoot === undefined
-      : snapshotPrivateRoot !== undefined
-        && seal.privateMerkleRoot.length === snapshotPrivateRoot.length
-        && seal.privateMerkleRoot.every((byte, index) => byte === snapshotPrivateRoot[index]);
-    if (!privateRootMatches) {
-      throw new Error(`Queued graph-scoped VM publish private Merkle mismatch for ${graphScope.ual}`);
-    }
-    const snapshotMerkleRoot = computeFlatKCRoot(
-      snapshotQuads,
-      snapshotPrivateRoot ? [snapshotPrivateRoot] : [],
-    );
-    if (
-      snapshotMerkleRoot.length !== seal.merkleRoot.length
-      || !snapshotMerkleRoot.every((byte, index) => byte === seal.merkleRoot[index])
-    ) {
-      throw new Error(`Queued graph-scoped VM publish Merkle mismatch for ${graphScope.ual}`);
-    }
-
-    const pointerRes = await this.store.query(
-      `SELECT ?vm ?kaNum WHERE { GRAPH <${metaGraph}> {
-        OPTIONAL { <${lifecycleUri}> <${VM_CURRENT_ASSERTION_PRED}> ?vm }
-        OPTIONAL { <${lifecycleUri}> <${KA_ID_PRED}> ?kaNum }
-      } } LIMIT 1`,
-      { source: 'agent.asyncVmPublish.lifecyclePointer' },
-    );
-    const stripLit = (v?: string) => v?.replace(/^"/, '').replace(/"(\^\^<[^>]+>)?$/, '');
-    const pointerRow = pointerRes.type === 'bindings' ? pointerRes.bindings[0] : undefined;
-    const vmCurrent = request.vmCurrentAssertion ?? stripLit(pointerRow?.['vm']);
-    const operationPlan = planKnowledgeAssetVmPublication({
-      vmCurrentAssertion: vmCurrent,
-      pricingPolicy: request.pricingPolicy,
-    });
-    const stampedNumberStr = request.kaNumber ?? stripLit(pointerRow?.['kaNum']);
-
-    if (graphScope.agentAddress.toLowerCase() !== seal.authorAddress.toLowerCase()) {
-      throw new Error(
-        `Queued graph-scoped seal author ${seal.authorAddress} does not match UAL author ${graphScope.agentAddress}`,
-      );
-    }
-    if (
-      stampedNumberStr !== undefined
-      && stampedNumberStr !== ''
-      && BigInt(stampedNumberStr) !== BigInt(graphScope.kaNumber)
-    ) {
-      throw new Error(
-        `Queued lifecycle kaId number ${stampedNumberStr} does not match UAL number ${graphScope.kaNumber}`,
-      );
-    }
-    const packedKaId =
-      (BigInt(graphScope.agentAddress) << 96n)
-      | BigInt(graphScope.kaNumber);
-    if (seal.reservedKaId !== undefined && seal.reservedKaId !== packedKaId) {
-      throw new Error(
-        `Queued seal reservedKaId ${seal.reservedKaId} does not match UAL-derived kaId ${packedKaId}`,
-      );
-    }
-    let result: PublishResult;
-    const onChainCapable =
-      typeof this.chain.getEvmChainId === 'function' &&
-      typeof this.chain.getKnowledgeAssetsLifecycleAddress === 'function';
-    let queuedOnChainContextGraphId: string | undefined;
-
-    if (operationPlan.kind === 'update') {
-      const updateAttestation = await this._buildPrecomputedUpdateAttestationForSeal(
-        packedKaId,
-        seal,
-        publisher,
-      );
-      result = await this.update(
-        packedKaId,
-        request.contextGraphId,
-        snapshotQuads,
-        snapshotPrivateQuads,
-        {
-          operationCtx: ctx,
-          // GH#2270 PR-3 r3/r4 — this branch used to name its hooks field by field and dropped
-          // `onBeforeBroadcast` entirely: the pre-send write-ahead never fired for a named-KA
-          // update and its transaction went out with no durable record. The ONE hooks object is
-          // now spread through both branches, so neither can drop a hook the other carries.
-          ...executionHooks,
-          precomputedUpdateAttestation: updateAttestation,
-          publisherOverride: publisher,
-          subGraphName: request.subGraphName,
-          contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
-          kaUal: graphScope.ual,
-          assertionVersion: graphScope.assertionVersion,
-          publicTripleCount: seal.publicTripleCount,
-          ...(snapshotPrivateRoot ? { privateMerkleRoot: snapshotPrivateRoot } : {}),
-          privateTripleCount: seal.privateTripleCount,
-          [INTERNAL_ROOTLESS_UPDATE_ORIGIN]: true,
-          [INTERNAL_QUEUED_UPDATE_OPERATION]: {
-            shareOperationId: request.shareOperationId,
-            publisherPeerId: publishOptions.publisherPeerId ?? this.peerId,
-          },
-          ...queuedKnowledgeAssetAccessEnvelope(request),
-        },
-      );
-    } else {
-      const recoveredReservedKaId = seal.reservedKaId ?? packedKaId;
-      if (recoveredReservedKaId === undefined && onChainCapable) {
-        throw new Error(
-          `publishQueuedKnowledgeAssetVmPublish: cannot recover the reservedKaId for <${assertionUri}>. ` +
-            `Re-finalize the assertion before publishing asynchronously.`,
-        );
-      }
-      const queuedSnapshotOnChainContextGraphId = normalizeOptionalContextGraphId(publishOptions.publishContextGraphId);
-      if (onChainCapable) {
-        try {
-          queuedOnChainContextGraphId = normalizeOptionalContextGraphId(
-            await this.getContextGraphOnChainId(request.contextGraphId),
-          ) ?? queuedSnapshotOnChainContextGraphId;
-        } catch (err) {
-          if (!queuedSnapshotOnChainContextGraphId) throw err;
-          this.log.warn(
-            ctx,
-            `Could not verify queued on-chain cgId ${queuedSnapshotOnChainContextGraphId} for "${request.contextGraphId}" ` +
-              `before async VM publish; using the immutable queued snapshot binding: ${
-                err instanceof Error ? err.message : String(err)
-              }`,
-          );
-          queuedOnChainContextGraphId = queuedSnapshotOnChainContextGraphId;
-        }
-      }
-      if (onChainCapable && !queuedOnChainContextGraphId) {
-        throw Object.assign(
-          new Error(`Context graph "${request.contextGraphId}" is not registered on-chain.`),
-          { code: 'CG_NOT_REGISTERED' },
-        );
-      }
-      const publisherPublishOptions = { ...publishOptions };
-      delete publisherPublishOptions.publishContextGraphId;
-      const publishBindingOptions = queuedOnChainContextGraphId
-        ? { aeadBindingContextGraphId: queuedOnChainContextGraphId }
-        : undefined;
-      const { encryptInlinePayload: resolvedEncryptInlinePayload, encryptInlineChunked: resolvedEncryptInlineChunked } = await this._resolveInlineEncryption(
-        request.contextGraphId, request.subGraphName, undefined, undefined, publishBindingOptions,
-      );
-      // #1670 — finalized V2 private assertions seal only the exact submitted
-      // RDF. Queued execution must still supply the deterministic catalog
-      // capability so the publisher can build independent catalog commitment
-      // and staging bytes; it must not append those rows to the snapshot.
-      //
-      // The queued preparation boundary requires both a verified on-chain CG binding
-      // and a live curated-policy encryption result. That keeps local-only and
-      // public CGs untouched and prevents queued mapper placeholders from
-      // manufacturing trusted catalog triples. The shared preparation boundary
-      // returns the unchanged snapshot and exact trust allow-list together so
-      // queued/update/sync paths cannot drift independently.
-      const queuedPublishPreparation = prepareQueuedKnowledgeAssetVmPublishOptions({
-        contextGraphId: request.contextGraphId,
-        snapshotQuads,
-        onChainContextGraphId: queuedOnChainContextGraphId,
-        resolvedEncryptInlinePayload,
-        resolvedEncryptInlineChunked,
-        queuedEncryptInlinePayload: publishOptions.encryptInlinePayload,
-        queuedEncryptInlineChunked: publishOptions.encryptInlineChunked,
-      });
-      result = await publisher.publish({
-        ...publisherPublishOptions,
-        contextGraphId: request.contextGraphId,
-        quads: queuedPublishPreparation.quads,
-        privateQuads: snapshotPrivateQuads.length > 0 ? snapshotPrivateQuads : undefined,
-        publisherPeerId: publishOptions.publisherPeerId ?? this.peerId,
-        subGraphName: request.subGraphName,
-        contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
-        kaUal: graphScope.ual,
-        assertionVersion: graphScope.assertionVersion,
-        publicTripleCount: seal.publicTripleCount,
-        ...(snapshotPrivateRoot ? { privateMerkleRoot: snapshotPrivateRoot } : {}),
-        privateTripleCount: seal.privateTripleCount,
-        operationCtx: ctx,
-        // GH#2270 PR-3 r4 — the same ONE hooks object the update branch spreads. This branch used
-        // to get `onBeforeBroadcast` for free through `publisherPublishOptions` and only re-derive
-        // `onPhase`; spreading the shared object makes the two branches' hook wiring identical by
-        // construction.
-        ...executionHooks,
-        skipContextGraphEnsure: true,
-        v10ACKProvider: publishOptions.v10ACKProvider ?? this.createV10ACKProvider(request.contextGraphId, {
-          shareOperationId: request.shareOperationId,
-          publisherPeerId: publishOptions.publisherPeerId ?? this.peerId,
-          kaUal: request.kaUal,
-          assertionVersion: request.assertionVersion,
-          accessPolicy: request.accessPolicy ?? 'ownerOnly',
-          allowedPeers: request.allowedPeers ?? [],
-        }),
-        publishEpochs: request.publishEpochs ?? publishOptions.publishEpochs,
-        pricingPolicy: operationPlan.pricingPolicy,
-        publisherNodeIdentityIdOverride: request.publisherNodeIdentityIdOverride !== undefined
-          ? BigInt(request.publisherNodeIdentityIdOverride)
-          : publishOptions.publisherNodeIdentityIdOverride,
-        precomputedAttestation: {
-          expectedMerkleRoot: seal.merkleRoot,
-          authorAddress: seal.authorAddress,
-          signature: { r: seal.authorAttestationR, vs: seal.authorAttestationVS },
-          schemeVersion: seal.authorSchemeVersion,
-          reservedKaId: recoveredReservedKaId ?? 0n,
-        },
-        onChainContextGraphId: queuedOnChainContextGraphId,
-        encryptInlinePayload: queuedPublishPreparation.encryptInlinePayload,
-        encryptInlineChunked: queuedPublishPreparation.encryptInlineChunked,
-        ...(queuedPublishPreparation.trustedNonManifestCatalogTriples
-          ? {
-              trustedNonManifestCatalogTriples:
-                queuedPublishPreparation.trustedNonManifestCatalogTriples,
-            }
-          : {}),
-      });
-    }
-
-    const finalized = await finalizeQueuedKnowledgeAssetVmPublish({
-      request, seal, result, operationPlan, effectiveAuthor: agentAddress,
-      snapshotPrivateRoot, queuedOnChainContextGraphId, onChainCapable, ctx,
-    }, {
-      agent: this, publisher, log: this.log,
-      observeConfirmedCatalog: this.afterConfirmedGraphScopedVmPublishV1.bind(this),
-      onPostConfirmationStep: opts?.onPostConfirmationStep,
-    });
-
-    return { ...finalized, assertionUri, seal };
-  }
-
-  async publishFromFinalizedAssertion(this: DKGAgent,
-    contextGraphId: string,
-    name: string,
-    opts?: FinalizedAssertionVmPublishOptions,
-  ): Promise<PublishResult & { assertionUri: string; seal: AssertionSeal }> {
-    const catalogObligationRequired = this.admitConfirmedCatalogPublicationV1({ contextGraphId, assertionCoordinate: name, subGraphName: opts?.subGraphName });
-    const agentAddress = await this.resolveFinalizedAssertionPublishAuthor(contextGraphId, name, opts);
-    const publisher = opts?.publisherOverride ?? this.publisher;
-    const assertionUri = contextGraphAssertionUri(
-      contextGraphId,
-      agentAddress,
-      name,
-      opts?.subGraphName,
-    );
-    const metaGraph = contextGraphMetaUri(contextGraphId);
-
-    // 1. Read the seal from _meta.
-    const metaResult = await this.store.query(
-      `CONSTRUCT { <${assertionUri}> ?p ?o } WHERE { GRAPH <${metaGraph}> { <${assertionUri}> ?p ?o } }`,
-      { source: 'agent.vmPublish.seal' },
-    );
-    const metaQuads = metaResult.type === 'quads' ? metaResult.quads : [];
-    const seal = parseAssertionSealQuads(metaQuads, assertionUri);
-    if (!seal) {
-      throw new Error(
-        `publishFromFinalizedAssertion: assertion <${assertionUri}> is not finalized. ` +
-          `Call /api/knowledge-assets/${name}/wm/finalize before publishing.`,
-      );
-    }
-    if (seal.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION) {
-      throw new LegacyKnowledgeAssetReadOnlyError();
-    }
-    assertConfirmedCatalogSealAdmissionV1(catalogObligationRequired, seal);
-    if (
-      seal.kaUal === undefined
-      || seal.assertionVersion === undefined
-      || seal.publicTripleCount === undefined
-    ) {
-      throw new Error(`Graph-scoped assertion seal for <${assertionUri}> is incomplete`);
-    }
-    const graphScope = createGraphKnowledgeAssetScope(
-      seal.kaUal,
-      seal.assertionVersion,
-    );
-
-    // 2. Cross-check chain target — refuse to publish a sig signed
-    //    against a different deployment than this daemon currently
-    //    points at. This is the cross-deployment safety the EIP-712
-    //    domain is buying us; surface as an early 4xx-equivalent
-    //    rather than a tx revert.
-    if (
-      typeof this.chain.getEvmChainId === 'function' &&
-      typeof this.chain.getKnowledgeAssetsLifecycleAddress === 'function'
-    ) {
-      const liveChainId = await this.chain.getEvmChainId();
-      const liveKav10 = await this.chain.getKnowledgeAssetsLifecycleAddress();
-      if (liveChainId !== seal.chainId) {
-        throw new Error(
-          `publishFromFinalizedAssertion: seal binds chainId=${seal.chainId.toString()} but daemon ` +
-            `is configured for chainId=${liveChainId.toString()}. The author signature is not valid ` +
-            `against this chain. Re-finalize the assertion against the target chain.`,
-        );
-      }
-      if (liveKav10.toLowerCase() !== seal.kav10Address.toLowerCase()) {
-        throw new Error(
-          `publishFromFinalizedAssertion: seal binds KAv10=${seal.kav10Address} but daemon ` +
-            `is configured for KAv10=${liveKav10}. The signature is not valid against this deployment.`,
-        );
-      }
-    }
-
-    // #1116 (round 9, reviewer 🔴 #1/#2) — MARKER GATE. A valid seal is no longer
-    // SUFFICIENT to publish: it must be backed by a LIVE complete full share
-    // resident in SWM (the swmShareComplete marker). This closes the whole
-    // seal-staleness class at the consumer: a stale full seal that survived a
-    // subset re-share (subset never re-seals) or an already-consumed share
-    // (confirmed publish drains SWM + clears the marker, round 9 step 3) would
-    // otherwise be publishable via the merkle-still-matches path under the KA
-    // name. Placed AFTER the seal-read (so a genuinely-unfinalized asset still
-    // throws "is not finalized" — preserving that precondition) and BEFORE the
-    // create-vs-update routing + SWM gather, so it covers BOTH the MINT and UPDATE
-    // paths. A legitimate full-share publish has the marker (assertionPromote set
-    // it on the full share); an UPDATE re-publish re-sets it via the required
-    // re-promote (a confirmed publish drained SWM, so a re-publish MUST re-share).
-    if (!(await publisher.hasSwmShareComplete(contextGraphId, name, agentAddress, opts?.subGraphName))) {
-      throw Object.assign(
-        new Error(
-          `Cannot publish "${name}" in context graph "${contextGraphId}": it is not a complete full share ` +
-            `resident in Shared Memory (a subset/partial share, an explicitly-unsealed share, or an ` +
-            `already-consumed/published share). Seal and share the full asset (entities:"all") before publishing.`,
-        ),
-        { code: 'PUBLISH_NOT_FULL_SHARE' },
-      );
-    }
-    // Current graph-scoped shares retain the operation identity needed to
-    // fence an exact late SWM replay. Older finalized fixtures and migrated
-    // stores may not have a workspace head, so confirmation remains valid
-    // without installing an over-broad tombstone for those records.
-    const rfc64WorkspaceHead = await resolveKnowledgeAssetWorkspaceHead({
-      store: this.store,
-      graphManager: new GraphManager(this.store),
-      contextGraphId,
-      kaUal: graphScope.ual,
-      subGraphName: opts?.subGraphName,
-    });
-    // Merge note (PR #1107 ← main): #1097's "auto-promote a sealed-but-unstaged
-    // assertion before publish" was dropped here. main reworked the memory
-    // model so that publishing a finalized-but-unshared assertion is an
-    // explicit caller precondition — `publishFromFinalizedAssertion` surfaces
-    // the actionable "No quads in shared memory" error and the vm/publish route
-    // maps it to a clean 409 VM_PUBLISH_PRECONDITION (see
-    // packages/cli/test/knowledge-assets-route.test.ts). Auto-promoting here
-    // defeats that precondition (it stages the data, so the publish proceeds
-    // instead of returning 409), so main's explicit share→publish contract
-    // supersedes the PR's auto-promote approach to the same issue.
-
-    // ── OT-RFC-43 A2 (decision 3) — CREATE-VS-UPDATE ROUTING ──
-    //
-    // BEFORE minting, read the per-layer VM pointer + the stamped kaId off the
-    // LIFECYCLE URN. If dkg:vmCurrentAssertion is SET this name has already
-    // been confirmed on-chain → this is an UPDATE (publish the SAME name
-    // twice), so call the update path with the existing kaId instead of a
-    // fresh mint. Otherwise → MINT, reusing the finalize-stamped kaId.
-    //
-    // This is the LOCAL named-lifecycle path only; the gossip-receiver
-    // "Complexity C" path (resolveUalByBatchId / update-handler.ts) is
-    // untouched.
-    const lifecycleUri = assertionLifecycleUri(contextGraphId, agentAddress, name, opts?.subGraphName);
-    const xsdInt = 'http://www.w3.org/2001/XMLSchema#integer';
-    const pointerRes = await this.store.query(
-      `SELECT ?vm ?kaNum WHERE { GRAPH <${metaGraph}> {
-        OPTIONAL { <${lifecycleUri}> <${VM_CURRENT_ASSERTION_PRED}> ?vm }
-        OPTIONAL { <${lifecycleUri}> <${KA_ID_PRED}> ?kaNum }
-      } } LIMIT 1`,
-      { source: 'agent.vmPublish.lifecyclePointer' },
-    );
-    const stripLit = (v?: string) => v?.replace(/^"/, '').replace(/"(\^\^<[^>]+>)?$/, '');
-    const pointerRow = pointerRes.type === 'bindings' ? pointerRes.bindings[0] : undefined;
-    const vmCurrent = stripLit(pointerRow?.['vm']);
-    const operationPlan = planKnowledgeAssetVmPublication({
-      vmCurrentAssertion: vmCurrent,
-      pricingPolicy: opts?.pricingPolicy,
-    });
-    const stampedNumberStr = stripLit(pointerRow?.['kaNum']);
-
-    if (graphScope.agentAddress.toLowerCase() !== seal.authorAddress.toLowerCase()) {
-      throw new Error(
-        `Graph-scoped seal author ${seal.authorAddress} does not match UAL author ${graphScope.agentAddress}`,
-      );
-    }
-    const packedKaId =
-      (BigInt(graphScope.agentAddress) << 96n)
-      | BigInt(graphScope.kaNumber);
-    if (
-      stampedNumberStr !== undefined
-      && stampedNumberStr !== ''
-      && BigInt(stampedNumberStr) !== BigInt(graphScope.kaNumber)
-    ) {
-      throw new Error(
-        `Lifecycle kaId number ${stampedNumberStr} does not match graph-scoped UAL number ${graphScope.kaNumber}`,
-      );
-    }
-    const newMerkleHexBare = ethers.hexlify(seal.merkleRoot).slice(2);
-    const recoveredReservedKaId = seal.reservedKaId ?? packedKaId;
-    if (recoveredReservedKaId !== packedKaId) {
-      throw new Error(
-        `Graph-scoped seal reservedKaId ${recoveredReservedKaId} does not match UAL-derived kaId ${packedKaId}`,
-      );
-    }
-    const sharedMemoryScope: SharedMemoryGraphScope = {
-      kind: 'named-lifecycle',
-      identity: {
-        agentAddress: graphScope.agentAddress,
-        kaNumber: BigInt(graphScope.kaNumber),
-      },
-    };
-    const scopedSwmQuads = await this._loadSelectedSWMQuads(
-      contextGraphId,
-      'all',
-      opts?.subGraphName,
-      sharedMemoryScope,
-    );
-    const privateStore = new PrivateContentStore(this.store, new GraphManager(this.store));
-    const scopedPrivateQuads = await privateStore.getKnowledgeAssetPrivateTriples(
-      contextGraphId,
-      graphScope,
-      opts?.subGraphName,
-    );
-    if (scopedSwmQuads.length === 0 && scopedPrivateQuads.length === 0) {
-      throw new Error(
-        `No quads in shared memory for context graph ${contextGraphId} matching graph-scoped ` +
-          `KA ${graphScope.ual} (neither public nor private content is present)`,
-      );
-    }
-    const canonicalParts = await skolemizeKnowledgeAssetParts(
-      scopedSwmQuads,
-      scopedPrivateQuads,
-      { allowCanonicalSkolemTerms: true },
-    );
-    const canonicalSwmQuads = canonicalParts.publicQuads;
-    const canonicalPrivateQuads = canonicalParts.privateQuads;
-    if (canonicalSwmQuads.length !== seal.publicTripleCount) {
-      throw new Error(
-        `Graph-scoped SWM triple count mismatch for ${graphScope.ual}: ` +
-          `seal=${seal.publicTripleCount}, store=${canonicalSwmQuads.length}`,
-      );
-    }
-    if (canonicalPrivateQuads.length !== seal.privateTripleCount) {
-      throw new Error(
-        `Graph-scoped private triple count mismatch for ${graphScope.ual}: ` +
-          `seal=${seal.privateTripleCount}, store=${canonicalPrivateQuads.length}`,
-      );
-    }
-    const privateMerkleRoot = computePrivateRoot(canonicalPrivateQuads);
-    const privateRootMatches = seal.privateMerkleRoot === undefined
-      ? privateMerkleRoot === undefined
-      : privateMerkleRoot !== undefined
-        && seal.privateMerkleRoot.length === privateMerkleRoot.length
-        && seal.privateMerkleRoot.every((byte, index) => byte === privateMerkleRoot[index]);
-    if (!privateRootMatches) {
-      throw new Error(
-        `Graph-scoped private Merkle root mismatch for ${graphScope.ual}: ` +
-          `seal=${seal.privateMerkleRoot ? ethers.hexlify(seal.privateMerkleRoot) : '(none)'}, ` +
-          `store=${privateMerkleRoot ? ethers.hexlify(privateMerkleRoot) : '(none)'}`,
-      );
-    }
-    const swmMerkleRoot = computeFlatKCRoot(
-      canonicalSwmQuads,
-      privateMerkleRoot ? [privateMerkleRoot] : [],
-    );
-    if (
-      swmMerkleRoot.length !== seal.merkleRoot.length
-      || !swmMerkleRoot.every((byte, index) => byte === seal.merkleRoot[index])
-    ) {
-      throw new Error(
-        `Graph-scoped SWM Merkle root mismatch for ${graphScope.ual}: ` +
-          `seal=${ethers.hexlify(seal.merkleRoot)}, store=${ethers.hexlify(swmMerkleRoot)}`,
-      );
-    }
-
-    let result: PublishResult;
-    if (operationPlan.kind === 'update') {
-      // ── UPDATE PATH ──
-      // The name already has a confirmed VM version. Reuse its kaId and call
-      // the on-chain update primitive. The publisher's update path recomputes
-      // the merkle from the SWM-selected quads and requires a
-      // precomputedUpdateAttestation over (kaId, newMerkleRoot, author); we
-      // mint it here from the seal's merkle using the seal's author signer.
-      const updateQuads = canonicalSwmQuads;
-      const updateAttestation = await this._buildPrecomputedUpdateAttestationForSeal(
-        packedKaId,
-        seal,
-        publisher,
-      );
-      result = await this.update(
-        packedKaId,
-        contextGraphId,
-        updateQuads.map((q) => ({ ...q, graph: '' })),
-        canonicalPrivateQuads.map((q) => ({ ...q, graph: '' })),
-        {
-          operationCtx: opts?.operationCtx,
-          onPhase: opts?.onPhase,
-          precomputedUpdateAttestation: updateAttestation,
-          publisherOverride: publisher,
-          subGraphName: opts?.subGraphName,
-          contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
-          kaUal: graphScope.ual,
-          assertionVersion: graphScope.assertionVersion,
-          publicTripleCount: seal.publicTripleCount,
-          ...(privateMerkleRoot ? { privateMerkleRoot } : {}),
-          privateTripleCount: seal.privateTripleCount,
-          [INTERNAL_ROOTLESS_UPDATE_ORIGIN]: true,
-        },
-      );
-
-      // #1099: the update primitive (`publisher.update`) has no SWM-drain of
-      // its own — only the mint path's `publishFromSharedMemory` cleans SWM
-      // after chain confirmation. Without this, every edit-loop update left
-      // the re-shared SWM copy in place forever (locally AND on every replica
-      // that mirrored the share), so SWM and VM permanently disagreed.
-      if (result.status === 'confirmed') {
-        try {
-          await publisher.clearPublishedKnowledgeAssetSwm(
-            contextGraphId,
-            sharedMemoryScope,
-            opts?.subGraphName,
-            opts?.operationCtx ?? createOperationContext('publishFromSWM'),
-            graphScope.ual,
-            graphScope.assertionVersion,
-          );
-          await retireLegacySwmAfterConfirmedLocalPublish(this, this.log,
-            contextGraphId,
-            graphScope.ual,
-            graphScope.assertionVersion,
-            opts?.subGraphName,
-            opts?.operationCtx ?? createOperationContext('publishFromSWM'),
-          );
-        } catch (err) {
-          this.log.warn(
-            opts?.operationCtx ?? createOperationContext('publishFromSWM'),
-            `Failed to clear SWM after confirmed update of <${lifecycleUri}>: ` +
-              (err instanceof Error ? err.message : String(err)),
-          );
-        }
-      }
-
-      // Stamp UPDATE provenance + re-stamp VM/WM pointers to the new merkle.
-      if (result.status === 'confirmed' || result.status === 'tentative') {
-        try {
-          const priorBare = operationPlan.vmCurrentAssertion.startsWith('0x')
-            ? operationPlan.vmCurrentAssertion.slice(2)
-            : operationPlan.vmCurrentAssertion;
-          const priorUri = `${lifecycleUri}#assertion-${priorBare}`;
-          // Re-point VM to the new merkle (drop-then-set), then record the
-          // revision chain via prov:wasRevisionOf <prior>. RFC ka-metadata-trim
-          // Phase 2: WM converges back to VM after the update mint, so the
-          // divergence-only stamp DELETES any stale WM row instead of
-          // duplicating the new merkle (readers COALESCE missing wm → vm).
-          await this._stampPointer(lifecycleUri, VM_CURRENT_ASSERTION_PRED, newMerkleHexBare, metaGraph);
-          await this._stampPointerIfDivergedFromVm(lifecycleUri, WM_CURRENT_ASSERTION_PRED, newMerkleHexBare, metaGraph);
-          await this.store.insert([
-            { subject: lifecycleUri, predicate: 'http://www.w3.org/ns/prov#wasRevisionOf', object: priorUri, graph: metaGraph },
-            { subject: priorUri, predicate: VM_CURRENT_ASSERTION_PRED, object: `"${priorBare}"`, graph: metaGraph },
-          ]);
-        } catch (err) {
-          this.log.warn(
-            opts?.operationCtx ?? createOperationContext('publishFromSWM'),
-            `Failed to stamp update provenance for <${lifecycleUri}>: ` +
-              (err instanceof Error ? err.message : String(err)),
-          );
-        }
-      }
-    } else {
-      // ── MINT PATH ──
-      // Round 4 review §9 — scope the SWM CONSTRUCT to the seal's
-      // `rootEntities` instead of `'all'`. The seal's rootEntities were
-      // captured at finalize time so this selection deterministically yields
-      // the post-promote SWM slice the seal commits to.
-      //
-      // OT-RFC-43 A2 (decision 1) — REUSE the finalize-stamped kaId. We thread
-      // `reservedKaId: packedKaId` down so ensureReservedKaId short-circuits
-      // (no second allocation). When no allocator stamped one (mock/no-chain),
-      // packedKaId is undefined and the publisher keeps its existing behavior.
-      // §F2 / OT-RFC-43 A2 — recover the packed id the seal's signature
-      // committed to: prefer the persisted seal.reservedKaId, else the
-      // lifecycle-URN kaId re-packed above. Both are undefined only for a
-      // legacy seal that predates the §F2 binding AND was never stamped with a
-      // lifecycle kaId.
-      // #1116 (round 5) — no-data preflight BEFORE the inner publisher's
-      // CG-not-registered guard. `publishFromSharedMemory` checks registration
-      // (throws CG_NOT_REGISTERED) BEFORE its own no-quads check, so an
-      // UNregistered CG + valid seal + EMPTY sealed SWM would surface
-      // CG_NOT_REGISTERED first — the /vm/publish route then auto-registers
-      // (burning mint gas) and only the retry hits the no-quads 409. The legacy
-      // memory.ts publish path had a SWM preflight to avoid exactly this; mirror
-      // it here so the no-data precondition fires for ALL callers regardless of
-      // registration. Match the publisher's wording so the route's existing 409
-      // mapping (/No quads in shared memory/) still applies.
-      result = await this.publishFromSharedMemory(
-        contextGraphId,
-        'all',
-        {
-          operationCtx: opts?.operationCtx,
-          onPhase: opts?.onPhase,
-          subGraphName: opts?.subGraphName,
-          publisherNodeIdentityIdOverride: opts?.publisherNodeIdentityIdOverride,
-          publishEpochs: opts?.publishEpochs,
-          pricingPolicy: operationPlan.pricingPolicy,
-          reservedKaId: recoveredReservedKaId,
-          sharedMemoryScope,
-          contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
-          kaUal: graphScope.ual,
-          assertionVersion: graphScope.assertionVersion,
-          publicTripleCount: seal.publicTripleCount,
-          ...(privateMerkleRoot ? { privateMerkleRoot } : {}),
-          privateTripleCount: seal.privateTripleCount,
-          // Wired through to the inner publisher.publish() via
-          // publishFromSharedMemory's `precomputedAttestation` option.
-          // Skips the publisher's signing entirely.
-          precomputedAttestation: {
-            expectedMerkleRoot: seal.merkleRoot,
-            authorAddress: seal.authorAddress,
-            signature: { r: seal.authorAttestationR, vs: seal.authorAttestationVS },
-            schemeVersion: seal.authorSchemeVersion,
-            // §F2 — the exact packed id the seal's signature committed to. The
-            // throw above guarantees this is defined whenever the publish is
-            // going on-chain; the `?? 0n` only survives for mock/no-chain runs
-            // where it is never submitted.
-            reservedKaId: recoveredReservedKaId ?? 0n,
-          },
-          publisherOverride: publisher,
-        },
-      );
-
-      // On confirmed mint, stamp VM pointer + publish receipt on _meta.
-      if (result.status === 'confirmed' && result.onChainResult) {
-        try {
-          const receiptQuads = buildAssertionPublishReceiptQuads({
-            assertionUri,
-            metaGraph,
-            txHash: result.onChainResult.txHash ?? '',
-            blockNumber: BigInt(result.onChainResult.blockNumber ?? 0),
-            kaId: result.onChainResult.batchId ?? 0n,
-          });
-          await this.store.insert(receiptQuads);
-        } catch (err) {
-          this.log.warn(
-            opts?.operationCtx ?? createOperationContext('publishFromSWM'),
-            `Failed to write publish receipt for <${assertionUri}>: ` +
-              (err instanceof Error ? err.message : String(err)),
-          );
-        }
-      }
-    }
-
-    // Exact scope owns published-root cleanup. A caller's explicit request to
-    // clear every remaining share is a separate family-wide destructive action
-    // that runs only after a confirmed publish/update.
-    if (result.status === 'confirmed' && opts?.clearSharedMemoryAfter === true) {
-      await publisher.clearRemainingSharedMemory(
-        contextGraphId,
-        opts?.subGraphName,
-        opts?.operationCtx ?? createOperationContext('publishFromSWM'),
-      );
-    }
-
-    // OT-RFC-43 A2 (decision 2) — stamp the VM pointer on the lifecycle URN
-    // whenever the publish/update is confirmed. (For the mint path this is the
-    // first VM pointer; for the update path the DELETE/INSERT above already set
-    // it, and this idempotent re-stamp is a no-op.)
-    if (result.status === 'confirmed' || result.status === 'tentative') {
-      try {
-        await this._stampPointer(lifecycleUri, VM_CURRENT_ASSERTION_PRED, newMerkleHexBare, metaGraph);
-        // OT-RFC-44 Design B — the assertion now lives at Verifiable Memory, so
-        // make its lifecycle marker match the on-chain reality: flip
-        // dkg:memoryLayer -> "VM" and dkg:state -> "published". The VM record is
-        // thus equivalent to the WM/SWM ones, with the extra transaction metadata
-        // (dkg:vmCurrentAssertion + dkg:kaId + the on-chain UAL) layered on top.
-        // Promote stamps memoryLayer "SWM" on BOTH the lifecycle-URN and the
-        // data-graph-URI forms, so flip both — otherwise the published assertion
-        // lingers in the Shared-Memory layer (the dedicated published-metadata
-        // flip never fired: its trigger gate joins on dkg:rootEntity/dkg:agent
-        // predicates the lifecycle record does not carry).
-        const MEMORY_LAYER_PRED = 'http://dkg.io/ontology/memoryLayer';
-        const STATE_PRED = 'http://dkg.io/ontology/state';
-        for (const subj of [lifecycleUri, assertionUri]) {
-          await deleteByPatternWithoutCount(this.store, { subject: subj, predicate: MEMORY_LAYER_PRED, graph: metaGraph });
-          await this.store.insert([
-            { subject: subj, predicate: MEMORY_LAYER_PRED, object: `"${MemoryLayer.VerifiableMemory}"`, graph: metaGraph },
-          ]);
-        }
-        await deleteByPatternWithoutCount(this.store, { subject: lifecycleUri, predicate: STATE_PRED, graph: metaGraph });
-        await this.store.insert([
-          { subject: lifecycleUri, predicate: STATE_PRED, object: '"published"', graph: metaGraph },
-        ]);
-        // #1104: reconcile the KA's dual identity. `dkg:reservedUal`
-        // (chain/author/kaNumber, stamped at finalize) and the published
-        // UAL (chain/contract/tokenId, returned by vm/publish) are both
-        // permanent — record the published UAL on the lifecycle URN
-        // (drop-then-set, so updates re-point to the latest published UAL).
-        //
-        // Merge note (PR #1107 ← main): #1095's separate `published`
-        // prov:Activity EVENT minting was dropped here — main's RFC
-        // ka-metadata-trim deliberately removed `generateAssertionPublishedMetadata`,
-        // and main already stamps `dkg:state="published"` above (which
-        // `deriveStatus` maps to `vm-confirmed`), so the lifecycle STATE fix
-        // #1095 targeted is satisfied without the trimmed event entity.
-        if (result.ual) {
-          try {
-            const PUBLISHED_UAL_PRED = 'http://dkg.io/ontology/publishedUal';
-            await deleteByPatternWithoutCount(this.store, { subject: lifecycleUri, predicate: PUBLISHED_UAL_PRED, graph: metaGraph });
-            await this.store.insert([
-              { subject: lifecycleUri, predicate: PUBLISHED_UAL_PRED, object: `"${result.ual}"`, graph: metaGraph },
-            ]);
-          } catch (err) {
-            this.log.warn(
-              opts?.operationCtx ?? createOperationContext('publishFromSWM'),
-              `Failed to record publishedUal for <${lifecycleUri}>: ` +
-                (err instanceof Error ? err.message : String(err)),
-            );
-          }
-        }
-        // SUBSTRATE-2 — re-point dkg:assertionGraph to the per-KA verifiable-
-        // memory graph this publish actually wrote
-        // (…/_verifiable_memory/{author}/{number}). promote() left the pointer on
-        // the SWM graph, which the post-confirm SWM cleanup then empties — so
-        // without this re-stamp the _meta index follows a stale pointer to an
-        // empty graph instead of the live VM data. Mirrors the wm→swm re-stamp
-        // in generateAssertionPromotedMetadata, for the swm→vm transition. The
-        // graph URI is derived from the minted kaId exactly as the data write
-        // (publishFromSharedMemory at dkg-publisher.ts: VerifiableMemory layer,
-        // {kaId>>96}, {kaId & 2^96-1}, subGraphName) derives it, so the pointer
-        // and the data always name the same graph.
-        //
-        // Gated on confirmed + onChainResult: that's the exact branch that ran
-        // the post-confirmation VM data write, so the graph is guaranteed to
-        // exist. A `tentative` publish (no on-chain result yet) hasn't written
-        // VM data, so we leave the pointer alone rather than aim it at a graph
-        // that doesn't exist yet.
-        if (result.status === 'confirmed' && result.onChainResult) {
-          const ASSERTION_GRAPH_PRED = 'http://dkg.io/ontology/assertionGraph';
-          // Derive the VM graph URI from the packed KA id (author<<96 | number)
-          // that named the …/_verifiable_memory/{author}/{number} graph. Prefer
-          // the finalize-reserved id we threaded down as `reservedKaId`, then an
-          // explicit on-chain `kaId` if the adapter reports one. Only fall back
-          // to `result.kaId` for legacy/no-chain shapes. Do NOT use
-          // `onChainResult.batchId`: on some adapters batchId is batch metadata,
-          // not the packed KA id.
-          const vmKaId = packedKaId ?? result.onChainResult.kaId ?? result.kaId;
-          if (vmKaId !== undefined && vmKaId !== null) {
-            const vmKaIdBig = BigInt(vmKaId);
-            const vmAuthor = '0x' + (vmKaIdBig >> 96n).toString(16).padStart(40, '0');
-            const vmNumber = vmKaIdBig & ((1n << 96n) - 1n);
-            const vmGraph = contextGraphLayerUri(contextGraphId, MemoryLayer.VerifiableMemory, vmAuthor, vmNumber, opts?.subGraphName);
-            await deleteByPatternWithoutCount(this.store, { subject: lifecycleUri, predicate: ASSERTION_GRAPH_PRED, graph: metaGraph });
-            await this.store.insert([
-              { subject: lifecycleUri, predicate: ASSERTION_GRAPH_PRED, object: vmGraph, graph: metaGraph },
-            ]);
-            // RFC ka-metadata-trim Phase 2 (corrected by adversarial review
-            // F4) — WM-graph marker flip at the VM transition.
-            // `assertionCreate` stamps `<wmGraph> dkg:memoryLayer "WM"` on the
-            // per-KA number-keyed WM graph URI (assertionPromote flips it in
-            // place to "SWM"). The flip above only covers the lifecycle URN
-            // and the legacy name-keyed assertion URI; the data-graph-URI
-            // marker would otherwise read "SWM" forever — misleading, since
-            // the data now lives at VM. We UPDATE it to "VM" rather than
-            // DELETE it: `assertAssertionDataPersisted` (dkg-publisher.ts)
-            // reads this exact row as its "already promoted → harmless no-op"
-            // witness, so deleting it would make a stale re-promote after a
-            // successful publish misfire AssertionNotPersistedError when the
-            // preserved extraction markers are present (Codex #898 case).
-            // Any non-"WM" value short-circuits that guard, so "VM" keeps the
-            // no-op witness AND tells the truth about the layer.
-            const wmGraph = contextGraphLayerUri(contextGraphId, MemoryLayer.WorkingMemory, vmAuthor, vmNumber, opts?.subGraphName);
-            await deleteByPatternWithoutCount(this.store, { subject: wmGraph, predicate: MEMORY_LAYER_PRED, graph: metaGraph });
-            await this.store.insert([
-              { subject: wmGraph, predicate: MEMORY_LAYER_PRED, object: `"${MemoryLayer.VerifiableMemory}"`, graph: metaGraph },
-            ]);
-          }
-        }
-      } catch (err) {
-        this.log.warn(
-          opts?.operationCtx ?? createOperationContext('publishFromSWM'),
-          `Failed to stamp VM lifecycle marker for <${lifecycleUri}>: ` +
-            (err instanceof Error ? err.message : String(err)),
-        );
-      }
-    }
-
-    // #1116 (round 9, reviewer 🔴 #2) — a CONFIRMED publish CONSUMES the SWM full
-    // share: the mint path (publishFromSharedMemory) and the update path both
-    // DRAIN the published roots from SWM after on-chain confirmation. The
-    // swmShareComplete marker asserts "a complete full share is resident in SWM",
-    // which no longer holds once SWM is drained. Clear it (best-effort, after the
-    // chain commit) so a post-publish finalize(layer:"swm") can't pass the gate
-    // against an empty SWM, and the next publish requires a fresh full share (which
-    // re-sets the marker via assertionPromote). Covers BOTH MINT and UPDATE.
-    if (result.status === 'confirmed') {
-      try {
-        await publisher.clearSwmShareComplete(contextGraphId, name, agentAddress, opts?.subGraphName);
-      } catch (err) {
-        this.log.warn(
-          opts?.operationCtx ?? createOperationContext('publishFromSWM'),
-          `Failed to clear swmShareComplete after confirmed publish of <${lifecycleUri}>: ` +
-            (err instanceof Error ? err.message : String(err)),
-        );
-      }
-    }
-
-    await this.afterConfirmedGraphScopedVmPublishV1({
-      status: result.status,
-      confirmedTransaction: result.onChainResult,
-      contextGraphId, catalogObligationRequired,
-      subGraphName: opts?.subGraphName,
-      assertionCoordinate: name,
-      shareOperationId: rfc64WorkspaceHead?.shareOperationId,
-      seal,
-      assertionUri,
-      ctx: opts?.operationCtx ?? createOperationContext('publishFromSWM'),
-      publicationLabel: 'publish',
-    });
-
-    return { ...result, assertionUri, seal };
-  }
-
-  private async afterConfirmedGraphScopedVmPublishV1(
+  async afterConfirmedGraphScopedVmPublishV1(
     this: DKGAgent,
     input: ConfirmedCatalogObligationInputV1,
   ): Promise<void> {

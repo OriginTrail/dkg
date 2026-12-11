@@ -3,15 +3,13 @@
 import {
   GRAPH_KA_CONTENT_SCOPE_VERSION, contextGraphFinalizationTopic, encodeFinalizationMessage,
   type AssertionSeal, type FinalizationMessageMsg, type Logger, type OperationContext,
-  createGraphKnowledgeAssetScope, contextGraphAssertionUri, assertionLifecycleUri, contextGraphMetaUri,
+  createGraphKnowledgeAssetScope, contextGraphAssertionUri, assertionLifecycleUri,
 } from '@origintrail-official/dkg-core';
 import {
-  VM_CURRENT_ASSERTION_PRED, WM_CURRENT_ASSERTION_PRED,
   type AsyncKnowledgeAssetVmPublishExecutionResult, type DKGPublisher,
   type LiftJobTailStep, type LiftJobTailStepObserver, type PublishResult,
 } from '@origintrail-official/dkg-publisher';
-import type { SharedMemoryGraphScope, TripleStore } from '@origintrail-official/dkg-storage';
-import { ethers } from 'ethers';
+import type { SharedMemoryGraphScope } from '@origintrail-official/dkg-storage';
 import type { DKGAgent } from './dkg-agent.js';
 import type {
   GraphScopedKnowledgeAssetVmPublishRequest, planKnowledgeAssetVmPublication,
@@ -60,14 +58,13 @@ interface QueuedPublishFinalizationContext {
 
 type FinalizationAgentMethod =
   | '_writeQueuedKnowledgeAssetVmPublishReceipt' | '_stampQueuedKnowledgeAssetVmPublishedLifecycle'
-  | '_stampPointer' | '_stampPointerIfDivergedFromVm' | 'retireLegacySwmAfterVerifiedVmTwin'
+  | 'retireLegacySwmAfterVerifiedVmTwin'
   | 'getContextGraphOnChainId';
 
 /** Keep the original receiver and lazy access to capabilities that some branches never use. */
 type FinalizationAgentCapabilities = {
   readonly [Method in FinalizationAgentMethod]: OmitThisParameter<DKGAgent[Method]>;
 } & {
-  readonly store: Pick<TripleStore, 'insert'>;
   readonly gossip: Pick<DKGAgent['gossip'], 'publish'>;
 };
 
@@ -98,7 +95,6 @@ export async function finalizeQueuedKnowledgeAssetVmPublish(
   const graphScope = createGraphKnowledgeAssetScope(request.kaUal, request.assertionVersion);
   const assertionUri = contextGraphAssertionUri(request.contextGraphId, agentAddress, request.name, request.subGraphName);
   const lifecycleUri = assertionLifecycleUri(request.contextGraphId, agentAddress, request.name, request.subGraphName);
-  const metaGraph = contextGraphMetaUri(request.contextGraphId);
   const packedKaId = (BigInt(graphScope.agentAddress) << 96n) | BigInt(graphScope.kaNumber);
   const sharedMemoryScope: SharedMemoryGraphScope = {
     kind: 'named-lifecycle',
@@ -160,25 +156,10 @@ export async function finalizeQueuedKnowledgeAssetVmPublish(
         request.contextGraphId, request.subGraphName, ctx,
       ), `Failed to clear remaining SWM after confirmed queued publish of <${lifecycleUri}>`, 'remainingSwmClear');
     }
-    if (operationPlan.kind === 'update') {
-      // Provenance has historically been part of the update tail without its own observation.
-      await required(async () => {
-        const newMerkleHexBare = ethers.hexlify(seal.merkleRoot).slice(2);
-        const priorBare = operationPlan.vmCurrentAssertion.startsWith('0x')
-          ? operationPlan.vmCurrentAssertion.slice(2)
-          : operationPlan.vmCurrentAssertion;
-        const priorUri = `${lifecycleUri}#assertion-${priorBare}`;
-        await agent._stampPointer(lifecycleUri, VM_CURRENT_ASSERTION_PRED, newMerkleHexBare, metaGraph);
-        await agent._stampPointerIfDivergedFromVm(lifecycleUri, WM_CURRENT_ASSERTION_PRED, newMerkleHexBare, metaGraph);
-        await agent.store.insert([
-          { subject: lifecycleUri, predicate: 'http://www.w3.org/ns/prov#wasRevisionOf', object: priorUri, graph: metaGraph },
-          { subject: priorUri, predicate: VM_CURRENT_ASSERTION_PRED, object: `"${priorBare}"`, graph: metaGraph },
-        ]);
-      }, `Failed to stamp queued update provenance for <${lifecycleUri}>`);
-    }
     await required(() => agent._stampQueuedKnowledgeAssetVmPublishedLifecycle(
       request, result.ual,
-      packedKaId ?? seal.reservedKaId ?? result.onChainResult?.kaId ?? result.kaId,
+      { packedKaId: packedKaId ?? seal.reservedKaId ?? result.onChainResult?.kaId ?? result.kaId,
+        priorAssertion: operationPlan.kind === 'update' ? operationPlan.vmCurrentAssertion : undefined },
     ), `Failed to stamp queued VM lifecycle marker for <${lifecycleUri}>`, 'lifecycleStamp');
     if (result.onChainResult) {
       // Graph lookup and message construction intentionally precede the best-effort gossip catch.
