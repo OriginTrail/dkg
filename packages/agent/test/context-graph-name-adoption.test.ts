@@ -786,6 +786,7 @@ describe('retiring the hash id after adoption (Base #34 canary)', () => {
     await internals.adoptVerifiedContextGraphCleartext(target, CLEARTEXT, 'peer-ontology');
     const warn = vi.spyOn(internals.log, 'warn');
     const authorize = vi.spyOn(internals, 'canUseSharedMemoryForContextGraph');
+    const gossipAuthority = vi.spyOn(internals, 'resolveSharedMemoryReadAdmission');
 
     const plan = await internals.planSharedMemorySyncContextGraphs(
       undefined,
@@ -796,6 +797,7 @@ describe('retiring the hash id after adoption (Base #34 canary)', () => {
     await internals.reconcileSharedMemoryGossipSubscription(NAME_HASH);
 
     expect(authorize.mock.calls.filter(([id]) => id === NAME_HASH)).toEqual([]);
+    expect(gossipAuthority.mock.calls.filter(([id]) => id === NAME_HASH)).toEqual([]);
     expect(internals.sharedMemoryGossipRegistered.has(NAME_HASH)).toBe(false);
     expect(misleadingWarningsAbout(warn, NAME_HASH)).toEqual([]);
   });

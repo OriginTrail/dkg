@@ -574,3 +574,47 @@ describe('gossip authority work during shutdown drain', () => {
     }
   });
 });
+
+
+describe('gossip admission at the daemon shutdown boundary', () => {
+  it('closes repeats and all reconcile entry points before SDK stop starts', async () => {
+    const host = await subscribedHost([notAdmitted, publicGraph]);
+    useFakeClock();
+    try {
+      await host.reconcile();
+      expect(host.waiting()).toBe(1);
+      host.h.agent.beginShutdown();
+      expect(host.internals.graphScopedStoreClosed).toBe(false);
+      expect(host.internals.gossipSession.active).toBe(true);
+      expect(host.waiting()).toBe(0);
+      await host.reconcile();
+      host.internals.queueSharedMemoryGossipSubscription(localCgId);
+      await vi.advanceTimersByTimeAsync(RECHECK_MS * 2);
+      await host.settled();
+      expect(host.authorityReads).toHaveBeenCalledOnce();
+      expect(host.manager.subscribe).not.toHaveBeenCalled();
+    } finally { await host.close(); }
+  });
+
+  it('discards an allowed read that completes during the HTTP drain before stop', async () => {
+    let answer!: (value: ContextGraphLiveAuthority) => void;
+    const held = new Promise<ContextGraphLiveAuthority>(resolve => { answer = resolve; });
+    const host = await subscribedHost([() => held]);
+    useFakeClock();
+    const checking = host.reconcile();
+    try {
+      await host.settled();
+      expect(host.authorityReads).toHaveBeenCalledOnce();
+      host.h.agent.beginShutdown();
+      answer({ active: true, accessPolicy: 0, participantAgents: [] });
+      await checking;
+      expect(host.manager.subscribe).not.toHaveBeenCalled();
+      expect(host.manager.onMessage).not.toHaveBeenCalled();
+      expect(host.hostModeReconciles).not.toHaveBeenCalled();
+    } finally {
+      answer({ active: false, accessPolicy: 0, participantAgents: [] });
+      await checking;
+      await host.close();
+    }
+  });
+});

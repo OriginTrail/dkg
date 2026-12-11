@@ -12,7 +12,15 @@ export class GossipSession {
   readonly swmHostModeHandlers = new Map<string, (topic: string, data: Uint8Array, from: string) => void>();
   /** Live intents snapshotted before the durable startup plan is read. */
   readonly startupLiveIntents = new Map<string, Pick<ContextGraphSub, 'syncMode'>>();
+  readonly authorityRecheck = new UnansweredAuthorityRecheck();
+  #acceptingReconciles = true;
   #retired = false;
+
+  get acceptingReconciles(): boolean { return this.#acceptingReconciles && this.active; }
+  stopReconciles(): void {
+    this.#acceptingReconciles = false;
+    this.authorityRecheck.close();
+  }
 
   readonly #manager: GossipSubManager | undefined;
   constructor(manager?: GossipSubManager) { this.#manager = manager; }
@@ -56,23 +64,11 @@ export class GossipSession {
 
   retire(): void {
     this.#retired = true;
-    sharedMemoryAuthorityRechecks.get(this)?.close();
+    this.stopReconciles();
   }
 }
 
-const sharedMemoryAuthorityRechecks = new WeakMap<object, UnansweredAuthorityRecheck>();
-
-/**
- * The shared-memory subscriptions of one gossip session whose authority check
- * got no answer. It is looked up by the session and not kept on it, so the
- * reconcile needs nothing more of a session than it did; a session that
- * retires closes its own.
- */
-export function sharedMemoryAuthorityRecheckOf(session: object): UnansweredAuthorityRecheck {
-  let recheck = sharedMemoryAuthorityRechecks.get(session);
-  if (recheck === undefined) {
-    recheck = new UnansweredAuthorityRecheck();
-    sharedMemoryAuthorityRechecks.set(session, recheck);
-  }
-  return recheck;
+/** The retry queue belongs to the live session, including in test stand-ins. */
+export function sharedMemoryAuthorityRecheckOf(session: Pick<GossipSession, 'authorityRecheck'>): UnansweredAuthorityRecheck {
+  return session.authorityRecheck;
 }

@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: Apache-2.0
+
+interface Waiter {
+  readonly admissionPriority?: 'authority';
+  readonly enqueuedAtMs: number;
+}
+
+/** Separate FIFO lanes own background selection, fairness and startup eligibility. */
+export class BackgroundRpcQueue<T extends Waiter> {
+  readonly #authority: T[] = [];
+  readonly #ordinary: T[] = [];
+  #authorityPasses = 0;
+
+  constructor(private readonly notBeforeMs: number, private readonly graceMs: number,
+    private readonly maxAuthorityPasses: number) {}
+
+  get length(): number { return this.#authority.length + this.#ordinary.length; }
+
+  enqueue(waiter: T): void {
+    (waiter.admissionPriority === 'authority' ? this.#authority : this.#ordinary).push(waiter);
+  }
+
+  remove(waiter: T): boolean {
+    const lane = waiter.admissionPriority === 'authority' ? this.#authority : this.#ordinary;
+    const index = lane.indexOf(waiter);
+    if (index < 0) return false;
+    lane.splice(index, 1);
+    return true;
+  }
+
+  private agedOrdinary(now: number): T | undefined {
+    const first = this.#ordinary[0];
+    return now >= this.notBeforeMs && first !== undefined && now - first.enqueuedAtMs >= this.graceMs
+      ? first : undefined;
+  }
+
+  next(now: number): T | undefined {
+    if (this.#authority.length === 0) return now >= this.notBeforeMs ? this.#ordinary[0] : undefined;
+    return this.#authorityPasses >= this.maxAuthorityPasses
+      ? this.agedOrdinary(now) ?? this.#authority[0] : this.#authority[0];
+  }
+
+  hasAged(now: number): boolean {
+    const authority = this.#authority[0];
+    return (authority !== undefined && now - authority.enqueuedAtMs >= this.graceMs)
+      || this.agedOrdinary(now) !== undefined;
+  }
+
+  admitted(authority: boolean, now: number): void {
+    this.#authorityPasses = authority && this.agedOrdinary(now) !== undefined
+      ? this.#authorityPasses + 1 : 0;
+  }
+
+  startupDelay(now: number): number {
+    return this.#authority.length > 0 ? 0 : this.notBeforeMs - now;
+  }
+}

@@ -1,3 +1,4 @@
+import { UnansweredAuthorityRecheck } from '../src/internal/unanswered-authority-recheck.js';
 // SPDX-License-Identifier: Apache-2.0
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -507,7 +508,7 @@ describe('accepted private RFC-64 SWM authority precedence', () => {
     // the reconcile refreshes the policy view, re-checks access and returns.
     const reconcileHost = {
       gossipSession: {
-        active: true,
+        active: true, acceptingReconciles: true, authorityRecheck: new UnansweredAuthorityRecheck(),
         live: () => ({ manager: {} }),
         sharedMemoryGossipRegistered: new Set([CONTEXT_GRAPH_ID]),
       },
@@ -515,7 +516,7 @@ describe('accepted private RFC-64 SWM authority precedence', () => {
       contextGraphMetaProjection: projection,
       gossipWireIdFor: (contextGraphId: string) => contextGraphId,
       rfc64LegacySwmMemberTransportAllowedForContextGraph: () => true,
-      canUseSharedMemoryForContextGraph: vi.fn(async () => true),
+      resolveSharedMemoryReadAdmission: vi.fn(async () => ({ outcome: 'allowed' as const })),
     };
     const reconciles: Promise<void>[] = [];
     const reconcile = (): void => {
@@ -582,7 +583,7 @@ describe('accepted private RFC-64 SWM authority precedence', () => {
     expect(host.resolveSwmTransportAuthority).toHaveBeenCalledTimes(2);
     expect(host.getContextGraphAllowedPeers).toHaveBeenCalledTimes(1);
     expect(reconciles).toHaveLength(2);
-    expect(reconcileHost.canUseSharedMemoryForContextGraph).toHaveBeenCalledTimes(2);
+    expect(reconcileHost.resolveSharedMemoryReadAdmission).toHaveBeenCalledTimes(2);
     expect(projection.readAuthorityFactsRevision).toBe(nodeWide);
     expect(projection.readContextGraphAuthorityFactsRevision(CONTEXT_GRAPH_ID)).toBe(perGraph);
   });
@@ -1140,7 +1141,7 @@ describe('accepted private RFC-64 SWM authority precedence', () => {
     };
 
     await expect(WorkspaceCryptoMethods.prototype.getMemberRecoveryRosterSource.call(
-      host as never,
+      { ...host, readMemberRecoveryRoster: WorkspaceCryptoMethods.prototype.readMemberRecoveryRoster } as never,
       CONTEXT_GRAPH_ID,
     )).resolves.toEqual([member.address]);
     expect(getLocalMetadataMemberRecoveryGate).not.toHaveBeenCalled();
@@ -1168,7 +1169,7 @@ describe('accepted private RFC-64 SWM authority precedence', () => {
     };
 
     await expect(WorkspaceCryptoMethods.prototype.getMemberRecoveryRosterSource.call(
-      host as never,
+      { ...host, readMemberRecoveryRoster: WorkspaceCryptoMethods.prototype.readMemberRecoveryRoster } as never,
       CONTEXT_GRAPH_ID,
     )).resolves.toEqual([invitedMember.address]);
     expect(getLocalMetadataMemberRecoveryGate).toHaveBeenCalledOnce();
@@ -1203,7 +1204,7 @@ describe('accepted private RFC-64 SWM authority precedence', () => {
     };
 
     await expect(WorkspaceCryptoMethods.prototype.getMemberRecoveryRosterSource.call(
-      host as never,
+      { ...host, readMemberRecoveryRoster: WorkspaceCryptoMethods.prototype.readMemberRecoveryRoster } as never,
       CONTEXT_GRAPH_ID,
     )).resolves.toEqual([chainMember.address]);
     expect(resolveRegisteredContextGraphAuthority).toHaveBeenCalledTimes(2);
