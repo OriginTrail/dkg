@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { VmRecoveryRotationPolicy, type VmRecoveryRotationTarget } from '../src/vm-recovery-rotation-policy.js';
 
-function fixture(clock: { now: number }, maxEntries = 1000) {
+function fixture(clock: { now: number }, maxEntries = 1000, maxAdmissionCursors = 1000) {
   return new VmRecoveryRotationPolicy({ now: () => clock.now, closed: () => false,
-    peerId: () => 'local-peer', maxEntries, baseBackoffMs: 60_000, maxBackoffMs: 600_000 });
+    peerId: () => 'local-peer', maxEntries, maxAdmissionCursors, baseBackoffMs: 60_000, maxBackoffMs: 600_000 });
 }
 function vmRecoveryTarget(localCgId: string, ordinal: number, kaId = String(ordinal)): VmRecoveryRotationTarget {
   return { localCgId, onChainCgId: '1', ordinal, ual: 'did:dkg:base:84532/0x1/'+kaId,
@@ -28,6 +28,24 @@ describe('VM recovery rotation policy', () => {
     expect(policy.prepare(target, ['peer']).suppressed).toBe(true);
     clock.now = retryAt;
     expect(policy.prepare(target, ['peer']).suppressed).toBe(false);
+  });
+
+  it('bounds admission cursors internally and preserves recency and overflow fairness', () => {
+    const clock = { now: 0 };
+    const policy = fixture(clock, 1, 2);
+    const admit = (graph: string) => {
+      clock.now += 600_001; // A previous graph's single rotation slot can now be donated.
+      const targets = [0, 1, 2].map(ordinal => vmRecoveryTarget(graph, ordinal));
+      const entries = policy.beginBatch(targets, ['peer']).finish(['peer'], true);
+      expect(entries).toHaveLength(1);
+      return entries[0]!.target.ordinal;
+    };
+    expect(admit('graph-a')).toBe(0);
+    expect(admit('graph-b')).toBe(0);
+    expect(admit('graph-a')).toBe(1); // Retain and refresh A's cursor.
+    expect(admit('graph-c')).toBe(0); // The two-cursor bound evicts older B.
+    expect(admit('graph-a')).toBe(2); // A still advances fairly through overflow.
+    expect(admit('graph-b')).toBe(0); // Evicted B starts a fresh admission cycle.
   });
 
   it('does not exponentially amplify incomplete recovery as the peer roster grows', async () => {

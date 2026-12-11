@@ -5916,7 +5916,6 @@ export class SwmHostModeMethods extends DKGAgentBase {
       if (oldestKey === undefined) break;
       this.vmReconcileCuratorPageCursorByCg.delete(oldestKey);
     }
-    this.vmReconcileRotationPolicy.pruneAdmissionCursors(DKGAgentBase.VM_RECONCILE_CG_STATE_MAX_ENTRIES);
   }
 
   clearVmReconcileStateForContextGraph(this: DKGAgent, localCgId: string): void {

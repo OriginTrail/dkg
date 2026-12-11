@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { rememberBounded } from './bounded-map.js';
 import type { OrdinalRecoveryTarget } from './chain-reconciler.js';
 
 export interface VmRecoveryRotationTarget extends OrdinalRecoveryTarget {
@@ -62,6 +63,7 @@ interface RotationOptions {
   now(): number;
   peerId(): string;
   maxEntries: number;
+  maxAdmissionCursors: number;
   maxBackoffMs: number;
   baseBackoffMs: number;
 }
@@ -178,11 +180,8 @@ export class VmRecoveryRotationPolicy {
         const lastAdmitted = newlyAdmitted.reduce((latest, entry) => (
           admissionDistance(entry.index) > admissionDistance(latest.index) ? entry : latest
         ));
-        this.admissionCursors.delete(localCgId);
-        this.admissionCursors.set(
-          localCgId,
-          (lastAdmitted.index + 1) % currentTargets.length,
-        );
+        rememberBounded(this.admissionCursors, localCgId,
+          (lastAdmitted.index + 1) % currentTargets.length, this.options.maxAdmissionCursors);
       }
       const eligible = preparedEntries
         .map((entry) => {
@@ -226,14 +225,6 @@ export class VmRecoveryRotationPolicy {
   }
 
   forget(target: Pick<VmRecoveryRotationTarget, 'localCgId' | 'onChainCgId' | 'ordinal'>): void { this.forgetSlot(this.slotKey(target)); }
-
-  pruneAdmissionCursors(maxEntries: number): void {
-    while (this.admissionCursors.size > maxEntries) {
-      const oldest = this.admissionCursors.keys().next().value;
-      if (oldest === undefined) break;
-      this.admissionCursors.delete(oldest);
-    }
-  }
 
   forgetSlot(key: string): void { this.records.delete(key); }
   forgetGraph(localCgId: string): void {

@@ -1333,7 +1333,7 @@ export class DKGAgentBase {
   protected readonly vmReconcileRotationPolicy = new VmRecoveryRotationPolicy({
     closed: () => this.vmReconcileRotationClosed,
     now: () => this.vmReconcileRotationNow(), peerId: () => this.node.peerId.toString(),
-    maxEntries: DKGAgentBase.VM_RECONCILE_CACHE_MAX_ENTRIES,
+    maxEntries: DKGAgentBase.VM_RECONCILE_CACHE_MAX_ENTRIES, maxAdmissionCursors: DKGAgentBase.VM_RECONCILE_CG_STATE_MAX_ENTRIES,
     maxBackoffMs: DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_MAX_MS, baseBackoffMs: DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_BASE_MS,
   });
   protected readonly vmReconcileTransportBudgetPolicy = new VmRecoveryTransportBudgetPolicy();
