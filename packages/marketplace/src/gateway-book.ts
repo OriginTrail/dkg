@@ -50,6 +50,16 @@ export type KeptReceipt = HeldReceipt & { state: 'held'; receipt: ReceiptWire };
 
 export const isKept = (r: HeldReceipt): r is KeptReceipt => r.state === 'held' && r.receipt !== undefined;
 
+export type CallOutcome = 'answered' | 'sent' | 'unanswered' | 'seller_refused' | 'bad_receipt';
+
+export function callOutcome(row: HeldReceipt): CallOutcome {
+  if (isKept(row)) return 'answered';
+  if (row.state === 'refused') return 'bad_receipt';
+  if (row.problem === 'unanswered') return 'unanswered';
+  if (row.problem === 'sent' || row.problem === undefined) return 'sent';
+  return 'seller_refused';
+}
+
 /** Calls on a budget stop at this share of its value: the gateway's soft ceiling. */
 export const SOFT_CEILING_PERCENT = 95n;
 

@@ -78,7 +78,7 @@ import {
 } from '@origintrail-official/dkg-chain';
 import { NO_FX, type Fx } from './config.js';
 import type { BuyerLedger } from './buyer-ledger.js';
-import { exposureOf, isKept, SOFT_CEILING_PERCENT, type HeldReceipt, type OpenReceipt, type UnresolvedReceipt } from './gateway-book.js';
+import { callOutcome, exposureOf, isKept, SOFT_CEILING_PERCENT, type HeldReceipt, type OpenReceipt, type CallOutcome, type UnresolvedReceipt } from './gateway-book.js';
 import { CallerGone, Turns, TurnsFull, type TurnLimits } from './gateway-turns.js';
 import type { AccessKey, AccessKeys } from './keys.js';
 import { serviceIdOf } from './offers.js';
@@ -180,20 +180,13 @@ export interface CallView {
   value: string;
   valueTrac: string;
   state: 'held' | 'landed' | 'missed';
-  outcome: 'answered' | 'sent' | 'unanswered' | 'seller_refused' | 'bad_receipt';
+  outcome: CallOutcome;
   /**
    * Set on a call with no receipt the node relies on: its seller's refusal code, `unanswered`, `sent` (the node
    * stopped while it waited), or the check its receipt failed. Its `units` and `value` are then the most its request
    * allows, which it holds until it lands or its epoch ends.
    */
   problem?: string;
-}
-
-function activityOutcomeWithoutCheckedReceipt(row: HeldReceipt): Exclude<CallView['outcome'], 'answered'> {
-  if (row.state === 'refused') return 'bad_receipt';
-  if (row.problem === 'unanswered') return 'unanswered';
-  if (row.problem === 'sent' || row.problem === undefined) return 'sent';
-  return 'seller_refused';
 }
 
 /** A seller's answer read as one kind of call reads it: a refusal, or a result of that kind with its receipt as it came. */
@@ -342,7 +335,7 @@ export class Gateway {
       return {
         ...of, at: r.request.issuedAt, units: Number(r.request.maxUnits), ...amount('value', BigInt(r.request.maxValueWei)),
         problem: r.problem ?? r.state,
-        outcome: activityOutcomeWithoutCheckedReceipt(r),
+        outcome: callOutcome(r),
       };
     });
     return { calls: calls.sort((a, b) => b.at - a.at).slice(0, ACTIVITY_LIMIT) };
