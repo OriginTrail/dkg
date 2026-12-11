@@ -57,7 +57,7 @@ const outputs = [
   [new URL('../src/object-normalization.generated.ts', import.meta.url), ts],
   [new URL('../../adapter-hermes/hermes-plugin/rdf_object_normalization.py', import.meta.url), py],
 ];
-for (const [path, contents] of outputs) {
+for (const [path, contents] of (process.argv.includes('--typescript-only') ? outputs.slice(0, 1) : outputs)) {
   if (process.argv.includes('--check')) {
     if (readFileSync(path, 'utf8').replace(/\r\n/g, '\n') !== contents) throw new Error(`Stale generated RDF policy: ${fileURLToPath(path)}`);
   } else writeFileSync(path, contents);

@@ -12,3 +12,5 @@ The build and generation test reject stale output. Keep the independent MCP and
 Hermes golden tests green: already-formed RDF terms, whitespace, Unicode and
 ASCII control escaping are part of the existing wire contract. Adapter-specific
 input validation and JavaScript/Python value coercion remain at their adapters.
+
+The leaf build checks only its TypeScript output (`--typescript-only`) and needs no Hermes checkout. Run `pnpm check:rdf-normalization` at the workspace root to validate both runtimes; the workspace lint gate also runs it.

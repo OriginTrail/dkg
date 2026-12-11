@@ -24,8 +24,14 @@ describe('shared RDF normalization policy', () => {
       }
       const check = () => execFileSync(process.execPath, [join(root, paths[0]), '--check'], { stdio: 'pipe' });
       expect(check).not.toThrow();
+      const ts = readFileSync(join(root, paths[1]), 'utf8');
       writeFileSync(join(root, paths[1]), '// stale policy\r\n');
       expect(check).toThrow();
+      writeFileSync(join(root, paths[1]), ts);
+      writeFileSync(join(root, paths[2]), '# stale Python policy\r\n');
+      expect(check).toThrow();
+      rmSync(join(root, 'adapter-hermes'), { recursive: true });
+      expect(() => execFileSync(process.execPath, [join(root, paths[0]), '--check', '--typescript-only'], { stdio: 'pipe' })).not.toThrow();
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
