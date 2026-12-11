@@ -17,7 +17,6 @@ import {
   type ContextGraphLiveAuthority,
 } from '@origintrail-official/dkg-chain';
 import { contextGraphSharedMemoryTopic, type GossipSubManager } from '@origintrail-official/dkg-core';
-import { sharedMemoryAuthorityRecheckOf } from '../src/gossip-session.js';
 import { UNANSWERED_AUTHORITY_RECHECK_MS as RECHECK_MS } from '../src/internal/unanswered-authority-recheck.js';
 import { createVmRecoveryHostHarness } from './_helpers/vm-recovery-host.js';
 
@@ -98,7 +97,7 @@ async function subscribedHost(script: readonly LiveAuthorityRead[]) {
     h, internals, authorityReads, readClasses, manager, hostModeReconciles, logged,
     subscribed: () => subscribedTopics.has(topic)
       && (internals.sharedMemoryGossipRegistered.has(localCgId) as boolean),
-    waiting: () => sharedMemoryAuthorityRecheckOf(internals.gossipSession).size,
+    waiting: () => internals.gossipSession.authorityRecheck.size,
     /** What a subscription, metadata or responsibility event does. */
     reconcile: () => internals.reconcileSharedMemoryGossipSubscription(localCgId) as Promise<void>,
     /** Let the reconcile the wait started run to its end. */
@@ -482,7 +481,7 @@ describe('shared-memory gossip reconcile whose authority check gets no answer', 
 
       // What stop() does to the session before a restart builds a new one.
       internals.retireGossipSession();
-      expect(sharedMemoryAuthorityRecheckOf(retired).size).toBe(0);
+      expect(retired.authorityRecheck.size).toBe(0);
       await vi.advanceTimersByTimeAsync(10 * RECHECK_MS);
       await host.settled();
       expect(authorityReads).toHaveBeenCalledTimes(2);

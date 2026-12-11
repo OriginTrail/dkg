@@ -67,8 +67,3 @@ export class GossipSession {
     this.stopReconciles();
   }
 }
-
-/** The retry queue belongs to the live session, including in test stand-ins. */
-export function sharedMemoryAuthorityRecheckOf(session: Pick<GossipSession, 'authorityRecheck'>): UnansweredAuthorityRecheck {
-  return session.authorityRecheck;
-}

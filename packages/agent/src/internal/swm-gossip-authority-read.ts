@@ -17,7 +17,7 @@
  */
 
 import type { Logger, OperationContext } from '@origintrail-official/dkg-core';
-import { sharedMemoryAuthorityRecheckOf, type GossipSession } from '../gossip-session.js';
+import type { GossipSession } from '../gossip-session.js';
 import { isUnansweredChainReadAuthorityDecision } from './context-graph-authority/unanswered-authority-read.js';
 import { sharedMemoryAdmissionFailsClosed, sharedMemoryAdmissionError, type SwmReadAdmission } from '../swm-read-admission.js';
 import {
@@ -83,7 +83,7 @@ export class SharedMemoryGossipAuthorityRead {
     /** Reconcile the graph's subscription again. */
     askAgain(): void;
   }): boolean {
-    const recheck = sharedMemoryAuthorityRecheckOf(pass.session);
+    const recheck = pass.session.authorityRecheck;
     const unanswered = this.#unanswered;
     if (pass.canUseSharedMemory || unanswered === undefined) {
       recheck.settle(this.contextGraphId);
