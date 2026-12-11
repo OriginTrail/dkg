@@ -194,6 +194,7 @@ describe('the offer job', () => {
     // The existing signed schedule prices both of the following epochs. No new offer is needed.
     mock.__advanceEpoch();
     await settle(seller);
+    expect(offersOf(A)).toHaveLength(4);
     expect(offersOf(A).at(-1)).toMatchObject({ pricePerUnit: PRICE, priceEpoch: epoch, nextPricePerUnit: 30n });
     expect(offersOf(B)).toHaveLength(1);
     mock.__advanceEpoch();

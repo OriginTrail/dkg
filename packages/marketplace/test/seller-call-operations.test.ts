@@ -154,6 +154,21 @@ describe('an operation offered', () => {
     await seller.stop();
   });
 
+  it('keeps an operation price when its approval read fails during startup', async () => {
+    const seller = await ready();
+    await seller.setNextPrice(OP, 80n);
+    await seller.stop();
+    const describe = vi.spyOn(backend, 'describe').mockRejectedValue(new Error('backend temporarily unavailable'));
+    const restarted = await ready();
+    expect(restarted.calls.listed()).toEqual([]);
+    describe.mockRestore();
+    mock.__advanceEpoch();
+    await restarted.tick();
+    await restarted.calls.refresh();
+    expect((await restarted.quote({ services: [OP] })).offers).toMatchObject([{ serviceId: OP, pricePerUnit: '80' }]);
+    expect(await restarted.pricesOf(OP)).toMatchObject({ price: 80n, nextPrice: 80n, nextPriceSource: 'set' });
+  });
+
   it('is sold under its new id once what its approval runs changes, its old offer withdrawn and its old calls still answered', async () => {
     const seller = await ready({ offers: true });
     await seller.callOffers!.run();

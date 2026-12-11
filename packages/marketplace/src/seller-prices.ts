@@ -9,29 +9,43 @@ import { pricesFrom } from './seller-results.js';
 interface ServicePrice {
   readonly serviceId: string;
   readonly pricePerUnit: bigint;
+  readonly operation?: OperationIdentity;
 }
 
-interface StandingPrice {
+interface OperationIdentity {
+  readonly contextGraphId: string;
+  readonly operationIri: string;
+}
+
+interface PriceChange {
   readonly fromEpoch: number;
   readonly price: string;
-  readonly configured: string;
-  /** An older release may already have stored a quote for the next epoch. */
-  readonly replacedLegacyPrice?: string;
 }
 
-type StandingPrices = Record<string, StandingPrice>;
+interface PriceSchedule {
+  readonly configured: string;
+  readonly operation?: OperationIdentity;
+  readonly standing?: PriceChange;
+  readonly change: PriceChange & { readonly standing: boolean };
+}
+
+type StandingPrices = Record<string, PriceSchedule>;
 type FrozenPrices = Record<string, Record<string, string>>;
-type ResolvedPrice = { readonly price: bigint; readonly source: 'config' | 'set' };
+type ResolvedPrice = { readonly price: bigint; readonly source: 'config' | 'set'; readonly standing: boolean };
 
 function standingPricesFrom(text: string): StandingPrices | null {
   let value: unknown;
   try { value = JSON.parse(text); } catch { return null; }
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const wei = (raw: unknown): raw is string => typeof raw === 'string' && /^\d+$/.test(raw);
+  const change = (raw: Partial<PriceChange> | undefined): boolean =>
+    typeof raw?.fromEpoch === 'number' && Number.isSafeInteger(raw.fromEpoch) && raw.fromEpoch >= 0 && wei(raw.price);
   for (const [serviceId, row] of Object.entries(value)) {
     if (!/^0x[0-9a-f]{64}$/.test(serviceId) || !row || typeof row !== 'object' || Array.isArray(row)
-      || !Number.isSafeInteger(row.fromEpoch) || row.fromEpoch < 0 || !wei(row.price) || !wei(row.configured)
-      || (row.replacedLegacyPrice !== undefined && !wei(row.replacedLegacyPrice))) return null;
+      || !wei(row.configured) || !change(row.change) || typeof row.change.standing !== 'boolean'
+      || (row.standing !== undefined && !change(row.standing))
+      || (row.operation !== undefined && (typeof row.operation?.contextGraphId !== 'string'
+        || typeof row.operation?.operationIri !== 'string'))) return null;
   }
   return value as StandingPrices;
 }
@@ -49,30 +63,56 @@ export class SellerPrices {
     this.standingFile = join(dir, 'seller-standing-prices.json');
   }
 
-  async load(services: readonly ServicePrice[]): Promise<void> {
+  async load(
+    services: readonly ServicePrice[],
+    unresolved: readonly { operation: OperationIdentity; pricePerUnit: bigint }[],
+  ): Promise<void> {
     this.frozen = await this.read(this.frozenFile, pricesFrom);
     const previous = await this.read(this.standingFile, standingPricesFrom);
-    const configured = new Map(services.map(service => [service.serviceId, service.pricePerUnit.toString()]));
-    this.standing = Object.fromEntries(Object.entries(previous).filter(([id, price]) => configured.get(id) === price.configured));
-    if (Object.keys(previous).length !== Object.keys(this.standing).length) {
-      await this.write(this.standingFile, this.standing);
+    this.standing = {};
+    const configured = new Map(services.map(service => [service.serviceId.toLowerCase(), service.pricePerUnit.toString()]));
+    const discarded: Array<[string, PriceSchedule]> = [];
+    for (const [id, schedule] of Object.entries(previous)) {
+      const kept = configured.has(id)
+        ? configured.get(id) === schedule.configured
+        : unresolved.some(({ operation, pricePerUnit }) => pricePerUnit.toString() === schedule.configured
+          && operation.contextGraphId === schedule.operation?.contextGraphId && operation.operationIri === schedule.operation.operationIri);
+      if (kept) this.standing[id] = schedule;
+      else discarded.push([id, schedule]);
     }
+    if (discarded.length === 0) return;
+    // A future legacy quote superseded by the change must not surface again.
+    // Keep a current or past quote already frozen at the price buyers paid.
+    let current: number | undefined;
+    let changed = false;
+    for (const [id, { change: { fromEpoch, price } }] of discarded) {
+      const byEpoch = this.frozen[id];
+      if (!byEpoch) continue;
+      const frozen = byEpoch[String(fromEpoch)];
+      if (frozen === undefined) continue;
+      if (frozen === price && fromEpoch <= (current ??= await this.epoch())) continue;
+      delete byEpoch[String(fromEpoch)];
+      changed = true;
+    }
+    if (changed) await this.write(this.frozenFile, this.frozen);
+    await this.write(this.standingFile, this.standing);
   }
 
-  async at(service: ServicePrice, epoch: number, current: number): Promise<bigint> {
-    if (epoch !== current) return this.resolve(service, epoch).price;
+  async at(service: ServicePrice, epoch: number): Promise<bigint> {
     return this.lock.run('prices', () => this.freeze(service, epoch));
   }
 
-  async pair(service: ServicePrice, epoch: number): Promise<{ price: bigint; nextPrice: bigint; nextPriceSource: 'config' | 'set' }> {
+  async pair(service: ServicePrice, epoch: number): Promise<{
+    price: bigint; nextPrice: bigint; nextPriceSource: 'config' | 'set'; standing: boolean;
+  }> {
     return this.lock.run('prices', async () => {
       const price = await this.freeze(service, epoch);
       const next = this.resolve(service, epoch + 1);
-      return { price, nextPrice: next.price, nextPriceSource: next.source };
+      return { price, nextPrice: next.price, nextPriceSource: next.source, standing: next.standing };
     });
   }
 
-  async setNext(service: ServicePrice, price: bigint): Promise<void> {
+  async setNext(service: ServicePrice, price: bigint, standing: boolean): Promise<void> {
     const next = await this.epoch() + 1;
     await this.lock.run('prices', async () => {
       const current = await this.epoch();
@@ -82,29 +122,34 @@ export class SellerPrices {
       await this.freeze(service, current);
       if (await this.epoch() >= next) throw new MarketplaceRefusal('EpochStarted', [service.serviceId, String(next)]);
       const configured = service.pricePerUnit.toString();
-      const legacy = this.frozen[service.serviceId]?.[String(next)];
-      const standing = { ...this.standing };
-      if (price === service.pricePerUnit && legacy === undefined) {
-        delete standing[service.serviceId];
-      } else {
-        standing[service.serviceId] = {
-          fromEpoch: next, price: price.toString(), configured,
-          ...(legacy === undefined ? {} : { replacedLegacyPrice: legacy }),
-        };
-      }
-      await this.write(this.standingFile, standing);
-      this.standing = standing;
+      const previous = this.standing[service.serviceId];
+      const prior = previous?.change.standing && previous.change.fromEpoch <= current ? previous.change : previous?.standing;
+      const schedule: PriceSchedule = {
+        configured,
+        operation: service.operation,
+        standing: prior && prior.price !== configured ? { fromEpoch: prior.fromEpoch, price: prior.price } : undefined,
+        change: { fromEpoch: next, price: price.toString(), standing },
+      };
+      const schedules = { ...this.standing, [service.serviceId]: schedule };
+      await this.write(this.standingFile, schedules);
+      this.standing = schedules;
     });
   }
 
   private resolve(service: ServicePrice, epoch: number): ResolvedPrice {
     const frozen = this.frozen[service.serviceId]?.[String(epoch)];
-    const setting = this.standing[service.serviceId];
-    const active = setting && setting.configured === service.pricePerUnit.toString() && setting.fromEpoch <= epoch;
-    const settingApplies = active && (frozen === undefined || (epoch === setting.fromEpoch && frozen === setting.replacedLegacyPrice));
-    if (settingApplies) return { price: BigInt(setting.price), source: setting.price === setting.configured ? 'config' : 'set' };
-    if (frozen !== undefined) return { price: BigInt(frozen), source: 'set' };
-    return { price: service.pricePerUnit, source: 'config' };
+    const schedule = this.standing[service.serviceId];
+    const active = schedule?.configured === service.pricePerUnit.toString() ? schedule : undefined;
+    const change = active?.change;
+    if (change?.fromEpoch === epoch) {
+      return { price: BigInt(change.price), source: change.standing && change.price === active?.configured ? 'config' : 'set', standing: change.standing };
+    }
+    if (frozen !== undefined) return { price: BigInt(frozen), source: 'set', standing: false };
+    const standing = change?.standing && change.fromEpoch < epoch ? change : active?.standing;
+    if (standing && standing.fromEpoch <= epoch && standing.price !== active?.configured) {
+      return { price: BigInt(standing.price), source: 'set', standing: true };
+    }
+    return { price: service.pricePerUnit, source: 'config', standing: true };
   }
 
   private async freeze(service: ServicePrice, epoch: number): Promise<bigint> {

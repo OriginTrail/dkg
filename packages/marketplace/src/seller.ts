@@ -11,8 +11,8 @@
  *   keeps what the last one read.
  * - **Prices.** A service's price per unit, in wei, is set per epoch. The
  *   current epoch's is frozen the first time it is used and kept on disk. The
- *   next epoch's can be set ahead of it, until that epoch starts; the settings'
- *   price applies to epochs neither frozen nor set.
+ *   next epoch's can be set ahead of it, until that epoch starts. A set price
+ *   stands until changed unless it is explicitly for one epoch.
  * - **Offers.** Each service's offer is a Knowledge Asset in the Marketplace
  *   Context Graph's Verifiable Memory, kept by the offer job (offer-job.ts):
  *   it names the node's peer id, and the receipts' operational wallet signs
@@ -300,9 +300,9 @@ export class Seller {
     return this.prices.pair(service, (await this.deps.chain.getEpochTimes()).epoch);
   }
 
-  /** Keep a price from the next epoch on without changing the current one. */
-  async setNextPrice(serviceId: string, price: bigint): Promise<void> {
-    await this.prices.setNext(this.serviceOf(serviceId), price);
+  /** Schedule a price without changing the current epoch. */
+  async setNextPrice(serviceId: string, price: bigint, standing = true): Promise<void> {
+    await this.prices.setNext(this.serviceOf(serviceId), price, standing);
   }
 
   /** Read the ledger, the offers published and both price files before serving. */
@@ -311,7 +311,7 @@ export class Seller {
     await this.offers?.load();
     await this.callOffers?.load();
     await this.calls.refresh();
-    await this.prices.load([...this.services.values(), ...this.calls.services.values()]);
+    await this.prices.load([...this.services.values(), ...this.calls.services.values()], this.calls.unresolvedOperations());
   }
 
   /** The gate, then landing, beside the offer jobs and the call services' definitions read. Returns the seconds to the next tick. */
@@ -401,10 +401,10 @@ export class Seller {
     for (const id of services) {
       const s = this.services.get(id);
       const c = this.calls.definitionOf(id) ? this.calls.services.get(id) : undefined;
-      if (c) offers.push({ serviceId: c.serviceId, pricePerUnit: (await this.prices.at(c, times.epoch, times.epoch)).toString(), available, capacity: c.capacity });
+      if (c) offers.push({ serviceId: c.serviceId, pricePerUnit: (await this.prices.at(c, times.epoch)).toString(), available, capacity: c.capacity });
       if (!s) continue;
       offers.push({
-        serviceId: s.serviceId, pricePerUnit: (await this.prices.at(s, times.epoch, times.epoch)).toString(), available: available && this.offers?.states.serves(id) !== false, capacity: s.capacity,
+        serviceId: s.serviceId, pricePerUnit: (await this.prices.at(s, times.epoch)).toString(), available: available && this.offers?.states.serves(id) !== false, capacity: s.capacity,
         ...(this.backendFor(s).takesTools ? { tools: true as const } : {}),
       });
     }
@@ -470,7 +470,7 @@ export class Seller {
       // A buyer sends a call with tools only to a seller whose quote says it takes them.
       return refusal('BadRequest', 'this service takes no tool calls');
     }
-    if (request.pricePerUnit !== await this.prices.at(service, times.epoch, times.epoch)) return refusal('WrongPrice');
+    if (request.pricePerUnit !== await this.prices.at(service, times.epoch)) return refusal('WrongPrice');
     // 2. A signature with a low s, from some key: the subscription's session key is checked once it is read.
     const signer = recoverSigner(requestDigest, call.signature);
     if (!signer) return refusal('BadSignature');

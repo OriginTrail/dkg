@@ -305,7 +305,7 @@ describe('the services the node sells', () => {
     next = new UpstreamError('the backend answered 500', 500);
     expect(await serve(seller, second, 1, 1)).toEqual(['UpstreamError']);
     hostClock.mockRestore();
-    await seller.setNextPrice(A, 25n);
+    await seller.setNextPrice(A, 25n, false);
     answer = await sellerServicesView(seller);
     const service = answer.services[0]!;
     expect(service).toMatchObject({ backend: { state: 'down' }, price: '10', nextPrice: '25', standing: false, demand: { calls: 3, buyers: 2 } });

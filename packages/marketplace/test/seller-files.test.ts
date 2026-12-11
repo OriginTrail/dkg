@@ -53,16 +53,16 @@ const pricesFile = () => join(dir, 'seller-prices.json');
 const journalFile = () => join(dir, 'seller-ledger.jsonl');
 const asideOf = async (name: string) => (await readdir(dir)).filter((f) => f.startsWith(`${name}.bad-`)).map((f) => join(dir, f));
 
-function sellerWith(): Seller {
+function sellerWith(pricePerUnit = PRICE): Seller {
   return new Seller({
     chain, dir, signer: SELLER.address, peerId: 'seller-peer', stopServingSeconds: 180, tickSeconds: 300,
-    services: [{ model: MODEL, serviceId: A, pricePerUnit: PRICE, capacity: null, provenance: 'upstream-claimed', connector: backend }],
+    services: [{ model: MODEL, serviceId: A, pricePerUnit, capacity: null, provenance: 'upstream-claimed', connector: backend }],
     log: (m) => logs.push(m),
   });
 }
 
-async function started(): Promise<Seller> {
-  const seller = sellerWith();
+async function started(configuredPrice = PRICE): Promise<Seller> {
+  const seller = sellerWith(configuredPrice);
   await seller.load();
   await seller.tick();
   return seller;
@@ -185,10 +185,23 @@ describe('the prices file', () => {
     const { epoch } = await chain.getEpochTimes();
     await writeFile(pricesFile(), JSON.stringify({ [A]: { [epoch + 1]: '33' } }));
     const seller = await started();
-    expect(await seller.pricesOf(A)).toEqual({ price: PRICE, nextPrice: 33n, nextPriceSource: 'set' });
+    expect(await seller.pricesOf(A)).toEqual({ price: PRICE, nextPrice: 33n, nextPriceSource: 'set', standing: false });
     await seller.setNextPrice(A, 21n);
     const restarted = await started();
-    expect(await restarted.pricesOf(A)).toEqual({ price: PRICE, nextPrice: 21n, nextPriceSource: 'set' });
+    expect(await restarted.pricesOf(A)).toEqual({ price: PRICE, nextPrice: 21n, nextPriceSource: 'set', standing: true });
+  });
+
+  it('does not restore a superseded legacy quote after a configuration edit', async () => {
+    const { epoch } = await chain.getEpochTimes();
+    await writeFile(pricesFile(), JSON.stringify({ [A]: { [epoch + 1]: '33' } }));
+    const seller = await started();
+    await seller.setNextPrice(A, 21n);
+    const edited = await started(18n);
+    expect(await edited.pricesOf(A)).toMatchObject({ price: PRICE, nextPrice: 18n, nextPriceSource: 'config' });
+    const prices = JSON.parse(await readFile(pricesFile(), 'utf8'));
+    expect(prices[A]).toEqual({ [epoch]: '10' });
+    vi.mocked(chain.getEpochTimes).mockResolvedValue({ ...(await chain.getEpochTimes()), epoch: epoch + 1 });
+    expect(await edited.pricesOf(A)).toMatchObject({ price: 18n, nextPrice: 18n, nextPriceSource: 'config' });
   });
 
   it('is on disk before it is renamed over the old one', async () => {
