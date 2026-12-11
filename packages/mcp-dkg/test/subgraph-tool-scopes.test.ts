@@ -29,6 +29,13 @@ describe('subgraph query and recall boundaries', () => {
     expect((await server.call('dkg_query', { sparql: 'ASK {}', view: 'verifiable-memory', assertionName: 'one' })).isError).toBe(true);
     expect(client.queryCalls).toHaveLength(0);
   });
+  it.each(['did:dkg:agent:', ' did:dkg:agent:  '])('rejects empty normalized explicit WM owner %j without querying', async agentAddress => {
+    const { server, client } = setup();
+    const result = await server.call('dkg_query', { sparql: 'ASK {}', projectId: 'team', view: 'working-memory', agentAddress });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('agentAddress must be non-empty');
+    expect(client.queryCalls).toHaveLength(0);
+  });
   it('forwards normalized explicit WM owner and preserves daemon authorization errors', async () => {
     const { server, client } = setup(new FakeClient({ query: async () => { throw new Error('foreign WM forbidden'); } }));
     const result = await server.call('dkg_query', { sparql: 'ASK {}', projectId: 'team', view: 'working-memory', agentAddress: 'did:dkg:agent:peer-foreign', subGraphName: 'code' });

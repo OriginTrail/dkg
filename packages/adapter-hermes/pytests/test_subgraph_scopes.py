@@ -60,3 +60,13 @@ def test_assertion_selector_requires_working_memory(provider_factory):
     provider_factory.post.reset_mock()
     assert "error" in tool(provider, "dkg_query", {"sparql": "ASK {}", "assertion_name": "one", "view": "verifiable-memory", "context_graph_id": "team"})
     provider_factory.post.assert_not_called()
+
+
+@pytest.mark.parametrize("project", [None, "agent-context"])
+def test_scoped_recall_requires_distinct_project(provider_factory, project):
+    provider = provider_factory({"context_graph": project} if project is not None else {})
+    provider_factory.get.return_value = {"agentAddress": "0x" + "1" * 40}
+    provider_factory.post.reset_mock()
+    response = tool(provider, "memory_search", {"query": "tea leaves", "sub_graph_name": "code"})
+    assert "project context graph" in response["error"]
+    provider_factory.post.assert_not_called()

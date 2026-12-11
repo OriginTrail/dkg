@@ -34,6 +34,14 @@ describe('subgraph query and recall forwarding', () => {
     expect((await call('dkg_query', { sparql: 'ASK {}', sub_graph_name: 'code', context_graph_id })).details?.error).toBeTruthy();
     expect(internal.client.query).not.toHaveBeenCalled();
   });
+  it.each([undefined, 'agent-context'])('rejects scoped recall without a distinct project: %j', async projectContextGraphId => {
+    const { call, internal } = setup();
+    internal.memorySessionResolver.getSession = () => ({ projectContextGraphId, agentAddress: 'peer-self' });
+    const result = await call('memory_search', { query: 'tea leaves', sub_graph_name: 'code' });
+    expect(result.details?.error).toBeTruthy();
+    expect(result.details.error).toContain('project distinct from agent-context');
+    expect(internal.client.query).not.toHaveBeenCalled();
+  });
   it('keeps the agent-context requests unscoped during project recall', async () => {
     const { call, internal } = setup();
     expect((await call('memory_search', { query: 'tea leaves', sub_graph_name: 'code' })).details?.error).toBeFalsy();
