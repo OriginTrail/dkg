@@ -1,3 +1,4 @@
+import { createSharedMemoryCatchupSession } from './shared-memory-catchup-session.js';
 import { backgroundWorkRetirementOf } from './background-work-retirement.js';
 import { persistJoinApprovalTransaction } from './join-approval-persistence.js';
 import { exactRecoveryActionOutcome } from './sync/durable-recovery-action.js';
@@ -14,7 +15,7 @@ import { runExactRecovery } from './exact-recovery-execution.js';
 import { runAdmittedDurableGraph } from './durable-recovery-graph.js';
 import { runSyncSingleFlight, syncSingleFlightKey } from './sync-single-flight.js';
 import { DURABLE_RECOVERY_HARD_TIMEOUT_MS } from './durable-recovery-scheduling.js';
-import type { ExactKnowledgeAssetSyncOptions, ExactKnowledgeAssetRefreshSyncOptions, DurableSyncOptions, ExactKnowledgeAssetSyncResult, PhysicalDurableSyncResult, AdmittedDurableSyncResult, LegacyDurableContextGraphOptions } from './durable-recovery-types.js';
+import type { DurableCatchupAttempt, ExactKnowledgeAssetSyncOptions, ExactKnowledgeAssetRefreshSyncOptions, DurableSyncOptions, ExactKnowledgeAssetSyncResult, PhysicalDurableSyncResult, AdmittedDurableSyncResult, LegacyDurableContextGraphOptions } from './durable-recovery-types.js';
 export type { DurableSyncOptions, ExactKnowledgeAssetSyncResult } from './durable-recovery-types.js';
 import { registerPublicBulkGraph } from './sync/responder/bulk-graph-stream.js';
 import { createAbortError as asSyncFetchAbortError } from './bounded-operation.js';
@@ -31,14 +32,6 @@ import { emptySwmRecoveryResult } from './sync/shared-memory-completion.js';
 import { createRandomSamplingEligibilityResolver } from './random-sampling-eligibility.js';
 import { RandomSamplingRuntime } from './random-sampling-runtime.js';
 import { startAuthorityIndexSnapshotRuntime } from './authority-index-snapshot-runtime.js';
-/**
- * Lifecycle + sync subsystem extracted from dkg-agent.ts as a mixin holder:
- * start() boot orchestration, random-sampling prover wiring, peer/CG sync
- * (warm-core, catchup, paged fetch, sync-verify worker), subscription-state
- * bookkeeping, and shared-memory TTL cleanup. 1:1 move; methods take
- * `this: DKGAgent` so cross-calls resolve against the composed class.
- */
-
 /**
  * Lifecycle + sync subsystem extracted from dkg-agent.ts as a mixin holder:
  * start() boot orchestration, random-sampling prover wiring, peer/CG sync
@@ -259,6 +252,7 @@ import {
 import type {
   SelectedSharedMemoryRequestedScope,
   SelectedSharedMemorySyncResult,
+  SharedMemorySyncExecution,
 } from './sync/shared-memory-freshness.js';
 import {
   formatPrivateRecoverySkip,
@@ -668,15 +662,6 @@ SharedMemorySyncFromPeerOptions,
   /** Exact scope whose terminal verdict generic retry accounting consumes. */
   requestedScope: SelectedSharedMemoryRequestedScope;
 }
-
-interface OrdinarySharedMemorySyncExecution {
-  readonly kind: 'ordinary-shared-memory';
-  readonly shared: SharedMemorySyncResult;
-}
-
-type SharedMemorySyncExecution =
-  | OrdinarySharedMemorySyncExecution
-  | SelectedSharedMemorySyncResult;
 
 function sharedMemoryRecoveryTargetKey(
   target: Readonly<Rfc64SwmRecoveryTargetV1>,
@@ -4960,9 +4945,6 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     this: DKGAgent,
     contextGraphId: string,
   ): Promise<boolean> {
-    // The global emergency stop restores the legacy VM lane even for a
-    // selected catalog graph whose persisted receiver policy remains catalog.
-    if (this.config.rfc64CatalogExecutionPlan.killSwitchActive) return true;
     if (this.resolveRfc64CatalogReceiverAuthorityV1(contextGraphId).legacySyncAllowed) {
       return true;
     }
@@ -4983,11 +4965,27 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     sinceBatchIdFor?: (contextGraphId: string) => string | undefined,
     options?: DurableSyncOptions,
   ): Promise<DurableSyncResult> {
-    const ctx = createOperationContext('sync');
     if (!durableSyncEnabled(this.config)) {
-      this.log.warn(ctx, `Skipping durable sync from ${remotePeerId.slice(-8)} (DKG_DURABLE_SYNC_ENABLED=0)`);
+      this.log.warn(createOperationContext('sync'), `Skipping durable sync from ${remotePeerId.slice(-8)} (DKG_DURABLE_SYNC_ENABLED=0)`);
       return createIncompleteDurableSyncResult();
     }
+    return (await LifecycleSyncMethods.prototype.attemptDurableSyncFromPeer.call(
+      this, remotePeerId, contextGraphIds, onPhase, onAccessDenied, sinceBatchIdFor, options,
+    )).result;
+  }
+
+  /** One admission and physical operation; callers never preflight this lane. */
+  async attemptDurableSyncFromPeer(this: DKGAgent,
+    remotePeerId: string,
+    contextGraphIds: string[],
+    onPhase?: PhaseCallback,
+    onAccessDenied?: (contextGraphId: string) => void,
+    // Phase C — optional gap-safe per-CG delta high-water mark resolver. Backed
+    // by a CONTIGUOUS watermark when supplied; omitted ⇒ full scan (default).
+    sinceBatchIdFor?: (contextGraphId: string) => string | undefined,
+    options?: DurableSyncOptions,
+  ): Promise<DurableCatchupAttempt> {
+    const ctx = createOperationContext('sync');
     const requestedContextGraphCount = contextGraphIds.length;
     const legacyDurableAllowed = await Promise.all(contextGraphIds.map((contextGraphId) =>
       LifecycleSyncMethods.prototype.canUseLegacyDurableSyncForContextGraphV1.call(
@@ -5000,7 +4998,11 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         `Skipped ${requestedContextGraphCount - contextGraphIds.length} catalog-authoritative CG(s) from legacy durable sync`,
       );
     }
-    if (contextGraphIds.length === 0) return createIncompleteDurableSyncResult();
+    if (contextGraphIds.length === 0) return { kind: 'not-attempted', reason: 'catalog-authoritative', result: createIncompleteDurableSyncResult() };
+    if (!durableSyncEnabled(this.config)) {
+      this.log.warn(ctx, `Skipping durable sync from ${remotePeerId.slice(-8)} (DKG_DURABLE_SYNC_ENABLED=0)`);
+      return { kind: 'attempted', result: createIncompleteDurableSyncResult() };
+    }
     // OT-RFC-59 — peel off the public CGs this peer serves via the O(delta) changelog
     // lane; the rest fall through to the legacy full-scan lane below. STRICTLY ADDITIVE:
     // gated on this node's `store.changelog` flag, and ANY failure returns every CG to
@@ -5034,7 +5036,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         changelogResult = lane.result;
         legacyContextGraphIds = lane.remainingLegacyCgs;
         if (changelogResult && (changelogResult.deferredBackpressure ?? 0) > 0) {
-          return changelogResult;
+          return { kind: 'attempted', result: changelogResult };
         }
       } catch (err) {
         this.log.warn(ctx, `Changelog sync lane failed for ${remotePeerId.slice(-8)}; using legacy sync: ${String(err)}`);
@@ -5043,18 +5045,18 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       }
     }
     if (legacyContextGraphIds.length === 0) {
-      return changelogResult ?? createIncompleteDurableSyncResult();
+      return { kind: 'attempted', result: changelogResult ?? createIncompleteDurableSyncResult() };
     }
     const legacyResult = await this.runLegacyDurableSync(
       ctx, remotePeerId, legacyContextGraphIds, onPhase, onAccessDenied, sinceBatchIdFor, options,
     );
-    if (!changelogResult) return legacyResult;
+    if (!changelogResult) return { kind: 'attempted', result: legacyResult };
     const accumulator = durableSyncAccumulatorFromResult(changelogResult);
     mergeDurableSyncAccumulatorInto(
       accumulator,
       durableSyncAccumulatorFromResult(legacyResult),
     );
-    return finalizeDurableSyncCompletion(accumulator);
+    return { kind: 'attempted', result: finalizeDurableSyncCompletion(accumulator) };
   }
 
   /**
@@ -6039,6 +6041,10 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     return { peerIds: [curatorPeerId], curatorIsLocal: false, legacyTripleResolved: true };
   }
 
+  createSharedMemoryCatchupSession(this: DKGAgent) {
+    return createSharedMemoryCatchupSession(this, this.log);
+  }
+
   async syncSharedMemoryFromPeerDetailed(this: DKGAgent,
     remotePeerId: string,
     contextGraphIds: string[],
@@ -6620,8 +6626,10 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         isSyncCapable: (peerId) => this.waitForSyncProtocol({
           toString: () => peerId,
         }),
+        authorize: async () => await this.canUseLegacyDurableSyncForContextGraphV1(contextGraphId)
+          ? { kind: 'allowed' } : { kind: 'refused', reason: 'catalog-authoritative' },
         executeSlice: async (peerId, recovery) => {
-          if (!durableSyncEnabled(this.config) || !await this.canUseLegacyDurableSyncForContextGraphV1(contextGraphId)) {
+          if (!durableSyncEnabled(this.config)) {
             return { result: createIncompleteDurableSyncResult(), decision: { strategy: 'not-started' }, admission: 'not-started' };
           }
           return this.runGraphOwnedDurableRecoveryRound({ ctx, remotePeerId: peerId, contextGraphId,

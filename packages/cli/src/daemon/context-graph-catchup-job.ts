@@ -7,7 +7,7 @@
 // follows a job through `settled` and starts the next one when it has to.
 
 import type {
-  ContextGraphReadAuthorityDecision,
+  ContextGraphSubscriptionAdmission,
   DKGAgent,
 } from '@origintrail-official/dkg-agent';
 import { DKGEvent } from '@origintrail-official/dkg-core';
@@ -32,7 +32,7 @@ export interface ContextGraphCatchupJobInput {
   readonly includeSharedMemory: boolean;
   readonly callerAgentAddress: string | undefined;
   /** The admission decision this job runs under; never `denied`. */
-  readonly admissionAuthority: ContextGraphReadAuthorityDecision;
+  readonly admissionAuthority: ContextGraphSubscriptionAdmission;
 }
 
 export interface StartedContextGraphCatchupJob {
@@ -53,11 +53,6 @@ export function startContextGraphCatchupJob(
   const store = input.store;
   const shouldSyncSharedMemory = input.includeSharedMemory;
   const readAuthority = input.admissionAuthority;
-  const registeredPublicProofFor = (verifiedContextGraphId: string) => readAuthority.source === 'registered-chain'
-    && readAuthority.reason === 'chain-public'
-    && readAuthority.onChainId !== undefined
-    ? { contextGraphId: verifiedContextGraphId, onChainId: readAuthority.onChainId.toString(10) }
-    : undefined;
 
   const jobId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   const job: CatchupJob = {
@@ -103,52 +98,16 @@ export function startContextGraphCatchupJob(
     if (DEBUG_SYNC_TRACE) console.log(`[catchup] job=${jobId} contextGraph=${jobContextGraphId} started`);
     try {
       let targetContextGraphId = jobContextGraphId;
-      // The first subscribe may activate the catalog receiver before its
-      // finalized public policy is accepted. That transition's one-shot
-      // metadata pull then declines, while subsequent catch-up retries skip
-      // legacy durable sync and cannot acquire the graph declaration.
-      // Retry the policy-gated public metadata pull for every explicit
-      // catch-up; it is a cheap no-op once the declaration is confirmed.
-      const pullMetadata = async (id: string) => {
-        if (typeof agent.bootstrapRfc64CatalogContextGraphMetadataFromPeersV1 !== 'function') return undefined;
-        return agent.bootstrapRfc64CatalogContextGraphMetadataFromPeersV1(
-          id,
-          undefined,
-          registeredPublicProofFor(id),
-        ).catch(() => undefined);
-      };
-      let metadataPull = await pullMetadata(targetContextGraphId);
-      let result = await daemonState.catchupRunner!.run({
+      const result = await daemonState.catchupRunner!.run({
         contextGraphId: targetContextGraphId,
         includeSharedMemory: shouldSyncSharedMemory,
+        admissionAuthority: readAuthority,
+        onContextGraphResolved: resolvedContextGraphId => {
+          targetContextGraphId = resolvedContextGraphId;
+          job.resolvedContextGraphId = resolvedContextGraphId;
+          catchupTracker.latestByContextGraph.set(resolvedContextGraphId, jobId);
+        },
       });
-      // The name hash may have been resolved to its verified cleartext id
-      // while this job ran; the graph syncs only under that id, so continue
-      // there. Still one job with one terminal status.
-      const resolvedContextGraphId = agent.resolveContextGraphIdAlias?.(targetContextGraphId);
-      if (resolvedContextGraphId) {
-        targetContextGraphId = resolvedContextGraphId;
-        job.resolvedContextGraphId = resolvedContextGraphId;
-        catchupTracker.latestByContextGraph.set(resolvedContextGraphId, jobId);
-        metadataPull = await pullMetadata(targetContextGraphId);
-        result = await daemonState.catchupRunner!.run({
-          contextGraphId: targetContextGraphId,
-          includeSharedMemory: shouldSyncSharedMemory,
-        });
-      }
-      // The pull asks only the peers connected when it starts. The peer that
-      // holds the declaration can be away just then, for instance while a
-      // relayed connection that reached its time limit reconnects, and back
-      // long before the run above ends. Ask the peers connected now once
-      // more; otherwise this job can report the graph synced while every
-      // local write to it is refused as an unknown graph. A job that local
-      // backpressure deferred runs again, and pulls at its start then.
-      if (
-        (metadataPull === 'not-found' || metadataPull === 'no-connected-peers')
-        && !(result.deferredBackpressure > 0)
-      ) {
-        await pullMetadata(targetContextGraphId);
-      }
       // The run's inactivity flag is job state (set below), not part of the
       // run summary that the catch-up status view publishes.
       const { selectedLaneFoundInactive: runFoundSelectedLaneInactive, ...runSummary } = result;

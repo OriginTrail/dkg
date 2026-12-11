@@ -1,3 +1,4 @@
+import { projectRegisteredPublicMetadataAuthority } from '../src/registered-public-metadata-authority.js';
 // SPDX-License-Identifier: Apache-2.0
 
 /**
@@ -474,7 +475,7 @@ describe('RFC-64 _meta bootstrap from connected peers: chain-binding guard (two 
     replica.subscribeToContextGraph(contextGraphId, { syncMode: 'always-on' });
 
     const outcome = await replica.bootstrapRfc64CatalogContextGraphMetadataFromPeersV1(
-      contextGraphId, undefined, { contextGraphId, onChainId: '7' },
+      contextGraphId, undefined, projectRegisteredPublicMetadataAuthority(contextGraphId, { kind: 'public', onChainId: BigInt('7') }),
     );
     expect(outcome).toBe('fetched');
     await expect(replica.getExplicitAccessPolicy(contextGraphId)).resolves.toBe('public');
@@ -492,7 +493,7 @@ describe('RFC-64 _meta bootstrap from connected peers: chain-binding guard (two 
       }));
       vi.spyOn(replica, 'readAcceptedRfc64CatalogAccessSnapshotV1').mockReturnValue(null);
       replica.subscribeToContextGraph(contextGraphId, { syncMode: 'always-on' });
-      const proof = { contextGraphId, onChainId: '7' };
+      const proof = projectRegisteredPublicMetadataAuthority(contextGraphId, { kind: 'public', onChainId: BigInt('7') });
       const unproved = () => replica.bootstrapRfc64CatalogContextGraphMetadataFromPeersV1(contextGraphId);
       const proved = () => replica.bootstrapRfc64CatalogContextGraphMetadataFromPeersV1(
         contextGraphId, undefined, proof,
