@@ -53,7 +53,7 @@ class ChargeMeter extends QueryMaterializationBudget {
   }
 }
 
-const CATALOG_READS = new Set(['acquireGraphInventory', 'acquireSortedGraphInventory', 'readGraphInventory', 'listGraphs', 'listGraphsByPrefix', 'listGraphsSorted']);
+const CATALOG_READS = new Set(['readGraphInventory', 'acquireSortedGraphInventory', 'listGraphs', 'listGraphsByPrefix', 'listGraphsSorted']);
 
 /** The store unchanged, except that it counts the graph-list reads made through it, and those finished. */
 function countingCatalogReads(store: TripleStore) {

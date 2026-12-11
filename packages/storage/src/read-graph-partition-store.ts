@@ -113,7 +113,6 @@ export class ReadGraphPartitionStore implements TripleStoreDecorator {
   readonly replaceSubjectAndInsert?: TripleStore['replaceSubjectAndInsert'];
   readonly rfc64AuthorCommitCasV1?: TripleStore['rfc64AuthorCommitCasV1'];
   readonly update?: TripleStore['update'];
-  readonly acquireGraphInventory?: TripleStore['acquireGraphInventory'];
   readonly readGraphInventory?: TripleStore['readGraphInventory'];
   readonly listGraphsByPrefix?: TripleStore['listGraphsByPrefix'];
   readonly flush?: TripleStore['flush'];
@@ -171,7 +170,6 @@ export class ReadGraphPartitionStore implements TripleStoreDecorator {
       refuseSparql(inner, sparql, 'update');
       return inner.update!(sparql, options);
     };
-    if (inner.acquireGraphInventory) this.acquireGraphInventory = (prefix, options) => inner.acquireGraphInventory!(prefix, options);
     if (inner.readGraphInventory) this.readGraphInventory = (prefix, options) => inner.readGraphInventory!(prefix, options);
     if (inner.listGraphsByPrefix) this.listGraphsByPrefix = (prefix, options) => inner.listGraphsByPrefix!(prefix, options);
     if (inner.flush) this.flush = (options) => inner.flush!(options);

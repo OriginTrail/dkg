@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { acquireGraphInventory, readGraphInventory, readGraphInventoryByPrefix } from '@origintrail-official/dkg-storage';
+import { readGraphInventory, readGraphInventoryByPrefix } from '@origintrail-official/dkg-storage';
 
 import { isSparqlUpdateOperation } from '@origintrail-official/dkg-core';
 import {
@@ -195,7 +195,6 @@ export function createMutationObservedStore(
           'rfc64AuthorCommitCasV1',
         )
       : undefined,
-    acquireGraphInventory: (prefix, options) => acquireGraphInventory(innerStore, prefix, options),
     // Preserve the source inventory's measured cost through the outer agent boundary.
     readGraphInventory(prefix, options) {
       return prefix === undefined ? readGraphInventory(innerStore, options)

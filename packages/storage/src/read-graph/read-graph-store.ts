@@ -190,7 +190,6 @@ export class ReadGraphStore implements TripleStoreDecorator {
   readonly replaceSubjectAndInsert?: TripleStore['replaceSubjectAndInsert'];
   readonly rfc64AuthorCommitCasV1?: TripleStore['rfc64AuthorCommitCasV1'];
   readonly update?: TripleStore['update'];
-  readonly acquireGraphInventory?: TripleStore['acquireGraphInventory'];
   readonly readGraphInventory?: TripleStore['readGraphInventory'];
   readonly listGraphsByPrefix?: TripleStore['listGraphsByPrefix'];
   readonly flush?: TripleStore['flush'];
@@ -241,7 +240,6 @@ export class ReadGraphStore implements TripleStoreDecorator {
       this.maintain('rfc64AuthorCommitCasV1', replaceOf(authorCommitGraphs(input), []), options, (sent) => inner.rfc64AuthorCommitCasV1!(input, sent),
         { kind: 'opaque', graphs: authorCommitGraphs(input) });
     if (inner.update) this.update = (sparql, options) => this.declaredUpdate(options, (sent) => inner.update!(sparql, sent));
-    if (inner.acquireGraphInventory) this.acquireGraphInventory = (prefix, options) => inner.acquireGraphInventory!(prefix, options);
     if (inner.readGraphInventory) this.readGraphInventory = (prefix, options) => inner.readGraphInventory!(prefix, options);
     if (inner.listGraphsByPrefix) this.listGraphsByPrefix = (prefix, options) => inner.listGraphsByPrefix!(prefix, options);
     if (inner.flush) this.flush = (options) => inner.flush!(options);

@@ -33,7 +33,7 @@ function recordingStore(inner: TripleStore, onDiscovery?: (prefix: string) => Pr
     await onDiscovery?.(prefix);
   };
   const store = new Proxy(inner, { get(target, key) {
-    if (key === 'acquireGraphInventory' || key === 'readGraphInventory') {
+    if (key === 'readGraphInventory') {
       const read = target[key];
       return read && (async (prefix: string, ...rest: unknown[]) => {
         await discovered(prefix);

@@ -26,7 +26,6 @@ export function boundGraphInventory<T extends readonly string[]>(inventory: Meas
 /** Acquire node-owned inventory under its internal ceiling; apply caller limits only after all visibility projections. */
 export async function acquireGraphInventory(store: TripleStore, prefix?: string, options?: QueryOptions): Promise<MeasuredGraphInventory> {
   const inventory = await readCompleteGraphCatalog(options, async internal => {
-    if (store.acquireGraphInventory) return store.acquireGraphInventory(prefix, internal);
     if (store.readGraphInventory) return store.readGraphInventory(prefix, internal);
     if (prefix !== undefined && store.listGraphsByPrefix) return measureGraphInventory(await store.listGraphsByPrefix(prefix, internal));
     const complete = measureGraphInventory(await store.listGraphs(internal));

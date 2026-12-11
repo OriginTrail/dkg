@@ -1,5 +1,5 @@
 import { acquireSortedGraphInventory } from './sorted-graph-inventory.js';
-import { acquireGraphInventory, measureGraphInventory, filterGraphInventory, readGraphInventory, readGraphInventoryByPrefix, type MeasuredGraphInventory } from './graph-inventory-materialization.js';
+import { acquireGraphInventory, measureGraphInventory, filterGraphInventory, boundGraphInventory, type MeasuredGraphInventory } from './graph-inventory-materialization.js';
 import { composeGraphEnumerationVisibility } from './graph-enumeration-visibility.js';
 import { parseIntTerm, stripIri, stripLiteral } from "./changelog-terms.js";
 import type { AtomicAssetReplacement } from './atomic-asset-group.js';
@@ -596,11 +596,8 @@ export class ChangelogStore implements TripleStoreDecorator, ChangelogReader, So
   }
 
   async readGraphInventory(prefix: string | undefined, options?: QueryOptions): Promise<MeasuredGraphInventory> {
-    return prefix === undefined ? readGraphInventory(this, options) : readGraphInventoryByPrefix(this, prefix, options);
-  }
-
-  async acquireGraphInventory(prefix: string | undefined, options?: QueryOptions): Promise<MeasuredGraphInventory> {
-    return filterGraphInventory(await acquireGraphInventory(this.inner, prefix, options), g => !this.reservedGuard.isReservedGraph(g));
+    const visible = filterGraphInventory(await acquireGraphInventory(this.inner, prefix, options), g => !this.reservedGuard.isReservedGraph(g));
+    return boundGraphInventory(visible, options);
   }
 
   async countQuads(graphUri?: string, options?: QueryOptions): Promise<number> {

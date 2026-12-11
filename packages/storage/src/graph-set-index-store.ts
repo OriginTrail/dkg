@@ -1,4 +1,4 @@
-import { acquireGraphInventory, filterGraphInventory, measureGraphInventory, readCompleteGraphInventory, readGraphInventory, readGraphInventoryByPrefix, type MeasuredGraphInventory } from './graph-inventory-materialization.js';
+import { acquireGraphInventory, filterGraphInventory, measureGraphInventory, readCompleteGraphInventory, boundGraphInventory, type MeasuredGraphInventory } from './graph-inventory-materialization.js';
 import { graphCatalogFlightKey } from './graph-catalog-flight-key.js';
 import { internalCatalogReadOptions, isStoreInternalLimitError } from './graph-catalog-internal-limit.js';
 import { graphCatalogRefreshKind, recordGraphCatalogSize, timeGraphCatalogRefresh } from './graph-catalog-metrics.js';
@@ -478,29 +478,25 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
 
   async acquireSortedGraphInventory(options?: QueryOptions): Promise<MeasuredGraphInventory<SortedGraphCatalog>> {
     if (this.enabled) return this.loadCurrentSortedGraphs(options);
-    return measureGraphInventory(createSortedUniqueStringCatalog((await this.acquireGraphInventory(undefined, options)).graphs.filter(Boolean)));
+    return measureGraphInventory(createSortedUniqueStringCatalog((await acquireGraphInventory(this, undefined, options)).graphs.filter(Boolean)));
   }
 
   async listGraphsByPrefix(prefix: string, options?: QueryOptions): Promise<string[]> {
     return [...(await this.readGraphInventory(prefix, options)).graphs];
   }
 
-  readGraphInventory(prefix: string | undefined, options?: QueryOptions): Promise<MeasuredGraphInventory> {
-    return prefix === undefined ? readGraphInventory(this, options) : readGraphInventoryByPrefix(this, prefix, options);
-  }
-
-  async acquireGraphInventory(prefix: string | undefined, options?: QueryOptions): Promise<MeasuredGraphInventory> {
-    if (!this.enabled) return filterGraphInventory(await acquireGraphInventory(this.inner, prefix, options), graph => !isStorageHiddenGraph(graph));
+  async readGraphInventory(prefix: string | undefined, options?: QueryOptions): Promise<MeasuredGraphInventory> {
+    if (!this.enabled) return boundGraphInventory(filterGraphInventory(await acquireGraphInventory(this.inner, prefix, options), graph => !isStorageHiddenGraph(graph)), options);
     const inventory = await this.loadCurrentSortedGraphs(options);
-    if (prefix === undefined) return inventory;
-    if (endsWithHighSurrogate(prefix)) return filterGraphInventory(inventory, graph => graph.startsWith(prefix));
+    if (prefix === undefined) return boundGraphInventory(inventory, options);
+    if (endsWithHighSurrogate(prefix)) return boundGraphInventory(filterGraphInventory(inventory, graph => graph.startsWith(prefix)), options);
     const matches: string[] = [];
     for (let index = codePointLowerBound(inventory.graphs, prefix); index < inventory.graphs.length; index += 1) {
       const graph = inventory.graphs[index]!;
       if (!graph.startsWith(prefix)) break;
       matches.push(graph);
     }
-    return measureGraphInventory(matches);
+    return boundGraphInventory(measureGraphInventory(matches), options);
   }
 
   async deleteBySubjectPrefix(graphUri: string, prefix: string, options?: QueryOptions): Promise<number> {
