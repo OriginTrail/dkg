@@ -112,8 +112,8 @@ it.each(['policy', 'inventory'] as const)('answers an admission %s read over its
     }
     return query(sparql, options);
   });
-  const inventory = agent.store.readGraphInventory!.bind(agent.store);
-  const inventorySpy = vi.spyOn(agent.store, 'readGraphInventory').mockImplementation((prefix, options) => {
+  const inventory = agent.store.acquireGraphInventory!.bind(agent.store);
+  const inventorySpy = vi.spyOn(agent.store, 'acquireGraphInventory').mockImplementation((prefix, options) => {
     if (prefix === 'did:dkg:context-graph:') {
       seen.push(options?.maxResponseBytes);
       if (kind === 'inventory') throw error;

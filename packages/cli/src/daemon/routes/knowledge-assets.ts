@@ -47,7 +47,6 @@ import {
   validateRequiredContextGraphId,
   respondIfReconcileUnavailable,
   respondIfStoreUnavailable,
-  classifyStoreUnavailable,
   respondIfChainRpcTransportError,
   sanitizeRpcMessage,
   resolveRequiredWriteContextGraphId,
@@ -895,23 +894,10 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         error: unknown,
         phase: 'swm-share' | 'vm-publish',
       ): boolean => {
-        const classified = classifyStoreUnavailable(error);
-        if (!classified) return false;
-        jsonResponse(
-          res,
-          503,
-          {
-            created: true,
-            ...result,
-            phase,
-            ...classified.body,
-            retryAction: 'retry_same_knowledge_asset',
-            retryKnowledgeAssetName: name,
-          },
-          undefined,
-          { 'Retry-After': '1' },
-        );
-        return true;
+        return respondIfStoreUnavailable(res, error, (response, body, headers) => {
+          jsonResponse(response, 503, { created: true, ...result, phase, ...body,
+            retryAction: 'retry_same_knowledge_asset', retryKnowledgeAssetName: name }, undefined, headers);
+        }) !== null;
       };
       if (alsoShareSwm === true) {
         try {

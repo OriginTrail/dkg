@@ -65,7 +65,7 @@ const recordStoreInternalLimit = createStoreInternalLimitDiagnostics();
 
 /**
  * Pure classification: the retryable body carries the diagnostic fields.
- * The JSON rendering boundary records them once, including partial answers.
+ * The store-failure rendering boundary records them once, including partial answers.
  */
 export function storeInternalLimitResponseBody(err: StoreInternalLimitLike): Record<string, unknown> {
   const fields = readStoreInternalLimit(err) ?? { limitName: 'unknown' };
@@ -80,8 +80,6 @@ export function storeInternalLimitResponseBody(err: StoreInternalLimitLike): Rec
 }
 
 /** Called only after a 503 body was rendered, never while classifying a failure. */
-export function recordStoreInternalLimitResponse(body: unknown): void {
-  const fields = readStoreInternalLimit(body);
-  if (fields === null) return;
+export function recordStoreInternalLimitDiagnostic(fields: StoreInternalLimitFields): void {
   try { recordStoreInternalLimit(fields); } catch { /* diagnostics cannot alter an answer */ }
 }

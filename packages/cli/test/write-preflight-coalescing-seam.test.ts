@@ -161,7 +161,7 @@ function routeStoreReads(store: any, shared: StorePriorityScheduler): string[] {
   };
   const query = store.query.bind(store);
   store.query = (sparql: string, options?: QueryOptions) => route(options?.source ?? 'query', options, () => query(sparql, options));
-  for (const name of ['listGraphs', 'listGraphsByPrefix', 'hasGraph']) {
+  for (const name of ['listGraphs', 'listGraphsByPrefix', 'readGraphInventory', 'acquireGraphInventory', 'hasGraph']) {
     const original = typeof store[name] === 'function' ? store[name].bind(store) : undefined;
     if (original) store[name] = (...args: unknown[]) => route(name, args.at(-1), () => original(...args));
   }

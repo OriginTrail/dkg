@@ -1,3 +1,4 @@
+import { respondIfStoreUnavailable } from '../http-utils.js';
 /**
  * Query-error classification policy for `/api/query`.
  *
@@ -148,6 +149,7 @@ function viewSemanticsFailure(err: unknown): { code: string; message: string; hi
  *   a 500. The sentence is the one the agent throws.
  */
 export function respondToQueryFailure(res: ServerResponse, err: unknown): boolean {
+  if (respondIfStoreUnavailable(res, err) !== null) return true;
   if (isQueryResultTooLargeError(err)) {
     jsonResponse(res, 413, { error: err.message, code: err.code,
       limitBytes: err.maxBytes, actualBytes: err.actualBytes });

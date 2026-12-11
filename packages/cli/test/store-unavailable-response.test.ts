@@ -381,6 +381,13 @@ it('classifies internal limits without logging and logs once when rendering a pa
     classifyStoreUnavailable(failure);
     expect(records).toEqual([]);
     jsonResponse(mockResponse(), 503, { ...classified.body, committed: true });
+    expect(records).toEqual([]); // Generic JSON has no store policy.
+    const res = mockResponse();
+    respondIfStoreUnavailable(res, failure, (response, body, headers) =>
+      jsonResponse(response, 503, { ...body, committed: true }, undefined, headers));
+    expect(JSON.parse(res.body ?? '{}')).toMatchObject({ committed: true, code: 'STORE_INTERNAL_LIMIT' });
     expect(records.filter(message => message.includes('TEST_CLASSIFIER_LIMIT'))).toHaveLength(1);
+    respondIfStoreUnavailable(mockResponse(), failure);
+    expect(records.filter(message => message.includes('TEST_CLASSIFIER_LIMIT'))).toHaveLength(2);
   } finally { Logger.setSink(null); stderr.mockRestore(); }
 });

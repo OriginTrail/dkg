@@ -115,7 +115,7 @@ describe('query caller-provided store labels', () => {
 
     expect(listGraphsByPrefix).toHaveBeenCalledWith(
       'did:dkg:context-graph:',
-      { source: 'agent.swmHostMode.listContextGraphs' },
+      expect.objectContaining({ source: 'agent.swmHostMode.listContextGraphs' }),
     );
   });
 

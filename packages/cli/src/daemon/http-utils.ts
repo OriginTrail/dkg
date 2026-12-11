@@ -1,3 +1,5 @@
+import { classifyStoreUnavailable, type StoreUnavailableOutcome } from './store-unavailable.js';
+export { classifyStoreUnavailable, type StoreUnavailableOutcome, type StoreUnavailableClassification } from './store-unavailable.js';
 import { classifyWritePreflightFailure } from '@origintrail-official/dkg-agent/write-preflight-attribution';
 import { recordWritePreflightUnavailable, type WritePreflightDiagnosticFailure, type WritePreflightDiagnostics, type WritePreflightRescueOutcome } from './write-preflight-diagnostics.js';
 import { evaluateExactWritePreflight, rescueWriteTargetWithoutStore } from './write-context-graph-preflight.js';
@@ -32,11 +34,6 @@ import {
 import { enrichEvmError, isChainRpcTransportError } from '@origintrail-official/dkg-chain';
 import type { DKGAgent } from '@origintrail-official/dkg-agent';
 import { isListContextGraphsBudgetExceeded } from '@origintrail-official/dkg-agent/context-graph-list-budget-error';
-import {
-  STORE_OPERATION_TIMEOUT_CODE,
-  isStoreSchedulerBusyError,
-  isStoreOperationTimeoutError,
-} from '@origintrail-official/dkg-storage';
 import type { DkgConfig } from '../config.js';
 import {
   createReadAuthorityDiagnostics,
@@ -47,7 +44,7 @@ import { enforceSignedRequestPostBody } from '../auth.js';
 import { knownNotWritableAnswer, resolveAwaitingWriteReadiness, type ContextGraphSubscriptionReader, type KnownNotWritable, type WriteReadinessOutcome } from './context-graph-write-readiness.js';
 import type { CorsAllowlist } from './state.js';
 import { admissionStep, noteAdmissionResponse } from './async-admission-trace.js';
-import { isStoreInternalLimit, storeInternalLimitResponseBody, recordStoreInternalLimitResponse } from './store-internal-limit.js';
+import { recordStoreInternalLimitDiagnostic } from './store-internal-limit.js';
 
 export function isPayloadTooLargeError(err: unknown): err is PayloadTooLargeError {
   if (err instanceof PayloadTooLargeError) return true;
@@ -75,59 +72,6 @@ export function payloadTooLargeResponseBody(err: unknown): Record<string, unknow
   const hint = shaped.hint;
   if (typeof hint === 'string' && hint.length > 0) body.hint = hint;
   return body;
-}
-
-/**
- * Map transient triple-store pressure to one retryable HTTP contract across
- * query and lifecycle routes. Scheduler shedding is known not to have started;
- * a dispatched write timeout is indeterminate and clients must retry the same
- * idempotency key / Knowledge Asset name rather than minting a new asset.
- */
-export type StoreUnavailableOutcome = 'not_started' | 'indeterminate';
-
-export interface StoreUnavailableClassification {
-  outcome: StoreUnavailableOutcome;
-  body: Record<string, unknown>;
-}
-
-/**
- * Pure store-failure classification. Partial-success routes can extend the
- * body before rendering; only rendering records a diagnostic.
- */
-export function classifyStoreUnavailable(
-  err: unknown,
-): StoreUnavailableClassification | null {
-  if (isStoreSchedulerBusyError(err)) {
-    return {
-      outcome: 'not_started',
-      body: {
-        error: err.message ?? 'Store scheduler is temporarily busy; retry the request',
-        code: err.code,
-        reason: err.reason,
-        priority: err.priority,
-        retryable: true,
-        outcome: 'not_started',
-      },
-    };
-  }
-
-  if (isStoreInternalLimit(err)) return { outcome: 'indeterminate', body: storeInternalLimitResponseBody(err) };
-  if (!isStoreOperationTimeoutError(err)) return null;
-  const outcome = err.outcome ?? 'indeterminate';
-  return {
-    outcome,
-    body: {
-      error: typeof err.message === 'string'
-        ? err.message
-        : 'Triple-store operation exceeded its deadline',
-      code: STORE_OPERATION_TIMEOUT_CODE,
-      retryable: true,
-      outcome,
-      ...(typeof err.backend === 'string' ? { backend: err.backend } : {}),
-      ...(typeof err.operation === 'string' ? { operation: err.operation } : {}),
-      ...(typeof err.timeoutMs === 'number' ? { timeoutMs: err.timeoutMs } : {}),
-    },
-  };
 }
 
 /**
@@ -211,6 +155,7 @@ export function respondIfStoreUnavailable(
   const classified = classifyStoreUnavailable(err);
   if (!classified) return null;
   renderUnavailable(res, classified.body, { 'Retry-After': '1' });
+  if (classified.diagnostic) recordStoreInternalLimitDiagnostic(classified.diagnostic);
   return classified.outcome;
 }
 
@@ -574,7 +519,6 @@ export function jsonResponse(
   extraHeaders?: Record<string, string>,
 ): void {
   sendSerializedJsonResponse(res, status, serializeJsonResponse(status, data), corsOrigin, extraHeaders);
-  if (status === 503) recordStoreInternalLimitResponse(data);
 }
 
 /** The body {@link jsonResponse} sends, for a route that must finish its answer before it decides to send it. */
