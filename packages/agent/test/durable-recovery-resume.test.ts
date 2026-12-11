@@ -10,6 +10,7 @@ import {
 } from '../src/sync/checkpoint/state.js';
 import {
   durableBoundaryIdentity,
+  DurableGraphResumePolicy,
   liveDurableBoundarySource,
   preferVerifiedDurableBoundary,
   eligibleDurableBoundarySource,
@@ -230,6 +231,33 @@ describe('durable recovery continues a verified prefix with another peer', () =>
         ['peer-bbbbbbbb', undefined],
         ['peer-cccccccc', undefined],
       ]);
+  });
+
+  it('keeps X eligible when DATA rebinds to Y and remembers only the refused Y boundary', () => {
+    const store = new MemorySyncCheckpointStore();
+    const policy = new DurableGraphResumePolicy();
+    const sourceKey = dataKey('source');
+    store.setManifestBoundOffset(sourceKey, 10, GENERATION, undefined, PREFIX_10);
+    const run = policy.startRun(store);
+    run.discover([{ checkpointKey: sourceKey, checkpoint: store.get(sourceKey) }]);
+    const offered = run.seed('refusing', dataKey('refusing'));
+    expect(offered.kind).toBe('candidate');
+    if (offered.kind !== 'candidate') throw new Error('missing candidate');
+    run.recordSlice({ peerId: 'refusing', checkpointKey: dataKey('refusing'),
+      before: store.get(sourceKey), after: undefined, candidate: offered.boundary,
+      rejection: { manifestDigest: NEWER_GENERATION, offset: 10 } });
+    expect(run.seed('other', dataKey('other'))).toMatchObject({ kind: 'candidate',
+      boundary: { manifestDigest: GENERATION, offset: 10 } });
+    expect(run.retryRejectedSlice('refusing')).toBe(true);
+    expect(run.retryRejectedSlice('refusing')).toBe(false);
+    // A later run can still offer X to this peer; Y at the same offset is refused.
+    expect(policy.startRun(store).seed('refusing', dataKey('refusing'))).toMatchObject({ kind: 'candidate' });
+    store.setManifestBoundOffset(sourceKey, 10, NEWER_GENERATION, Date.now() + 1, PREFIX_10);
+    const later = policy.startRun(store);
+    later.discover([{ checkpointKey: sourceKey, checkpoint: store.get(sourceKey) }]);
+    expect(later.seed('refusing', dataKey('refusing'))).toEqual({ kind: 'own-checkpoint' });
+    expect(later.seed('other', dataKey('other'))).toMatchObject({ kind: 'candidate',
+      boundary: { manifestDigest: NEWER_GENERATION, offset: 10 } });
   });
 
   it('retries a peer from row 0 after its rows refuse the boundary it resumed at', async () => {

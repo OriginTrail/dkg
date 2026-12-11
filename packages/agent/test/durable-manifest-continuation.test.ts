@@ -554,10 +554,10 @@ describe('manifest-bound durable DATA continuation', () => {
     expect(second.complete).toBe(true);
   });
 
-  it('restarts from row 0 when the rows after a primed jump do not start the next graph', async () => {
-    const { contextGraphId, remotePeerId, x } = makeScenario('responder-misaligned', (cg) => ({
+  it.each([false, true])('reports the refused current generation after a primed jump (rebound: %s)', async rebound => {
+    const { contextGraphId, remotePeerId, x, y } = makeScenario('responder-misaligned', (cg) => ({
       x: ordered([asset(cg, 1), asset(cg, 3)]),
-      y: [],
+      y: ordered([asset(cg, 1), asset(cg, 3), asset(cg, 5)]),
     }));
     const harness = createTwoRoundHarness(contextGraphId, remotePeerId);
     const meta = x.flatMap((entry) => entry.meta);
@@ -575,22 +575,27 @@ describe('manifest-bound durable DATA continuation', () => {
       established.manifestPrefixDigest,
     );
 
+    const current = rebound ? y : x;
+    const currentMeta = current.flatMap(entry => entry.meta);
+    const currentDigest = createGraphScopedDurableManifestPlan(currentMeta, contextGraphId)!.manifestDigest;
+    expect(currentDigest === established.manifestDigest).toBe(!rebound);
+
     // This responder's rows at the boundary belong to the graph before it.
     const continuation: DurableMetaContinuation = { requesterScope: 'durable-recovery-meta:misaligned' };
     const misaligned = await harness.runDetailed({
-      meta,
-      dataPage: (offset) => offset === 0 ? [...prefix, ...x[1]!.payload] : offset === prefix.length ? prefix : [],
+      meta: currentMeta,
+      dataPage: (offset) => offset === 0 ? [...prefix, ...current.slice(1).flatMap(entry => entry.payload)] : offset === prefix.length ? prefix : [],
     }, continuation);
     expect(misaligned.result.complete).toBe(false);
     expect(harness.checkpointStore.get(key)).toBeUndefined();
     // The round tells the recovery owner which boundary the peer's rows refused.
     expect('decision' in misaligned ? misaligned.decision.resumeRejection : undefined)
-      .toEqual({ manifestDigest: established.manifestDigest, offset: prefix.length });
+      .toEqual({ manifestDigest: currentDigest, offset: prefix.length });
 
     harness.dataRequests.length = 0;
     const restarted = await harness.run({
-      meta,
-      dataPage: (offset) => offset === 0 ? [...prefix, ...x[1]!.payload] : [],
+      meta: currentMeta,
+      dataPage: (offset) => offset === 0 ? [...prefix, ...current.slice(1).flatMap(entry => entry.payload)] : [],
     });
     expect(harness.dataRequests.map(({ offset }) => offset)).toEqual([0]);
     expect(restarted.complete).toBe(true);

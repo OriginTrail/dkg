@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-import type { GraphScopedDurableManifestPlan } from '../durable-integrity.js';
+import { isGraphScopedDurableManifestBoundary, type GraphScopedDurableManifestPlan } from '../durable-integrity.js';
+import { manifestGraphsAfter } from '../durable-prefix.js';
 import { compareCodePoint } from '../code-point-order.js';
 export { manifestGraphsAfter } from '../durable-prefix.js';
 import { estimateQuadHeapBytes } from '../memory-telemetry.js';
@@ -62,18 +63,11 @@ export function createDurableDataRoundBoundary(input: {
   return (progress) => {
     if (!initialized) {
       initialized = true;
-      let offset = 0;
-      validBoundary = progress.resumedFromOffset === 0;
-      for (const descriptor of input.manifest.descriptors) {
-        offset += descriptor.publicTripleCount;
-        if (offset === progress.resumedFromOffset) validBoundary = true;
-        if (offset > progress.resumedFromOffset && descriptor.publicTripleCount > 0) {
-          first ??= { graph: descriptor.assertionGraph, rows: descriptor.publicTripleCount, end: offset };
-          remainingRows += descriptor.publicTripleCount;
-        }
-      }
-      validBoundary &&= Number.isSafeInteger(offset) && Number.isSafeInteger(progress.resumedFromOffset)
-        && progress.resumedFromOffset >= 0;
+      const offset = progress.resumedFromOffset;
+      const [next] = manifestGraphsAfter(input.manifest, offset);
+      first = next && { ...next, end: offset + next.rows };
+      remainingRows = input.manifest.manifestRowCount - offset;
+      validBoundary = isGraphScopedDurableManifestBoundary(input.manifest, offset);
     }
     retainedRows += progress.pageQuads.length;
     for (const quad of progress.pageQuads) {
