@@ -91,18 +91,15 @@ export interface PaySchedule {
 /**
  * `POST /plan/changes`: a plan from an epoch on, never the running one, and,
  * only when asked, what to add to the running epoch now. The node pays
- * nothing for the running epoch unless `addNow` names it.
+ * nothing for the running epoch unless `addNow` names it. An addition goes
+ * with a key (`idempotencyKey`): the node sends it at most once for its key,
+ * so a retry with the same key cannot pay it twice, and refuses one without
+ * as `IdempotencyKeyRequired`, before anything is sent.
  */
-export interface PlanChangeRequest {
-  plan: PlanRequest;
-  fromEpoch: number;
-  addNow?: { epoch: number; services: ServiceRequest[] };
-  /**
-   * Needed with `addNow`: the node sends an addition at most once for its key, so a retry with the same key cannot pay
-   * it twice. One without is refused as `IdempotencyKeyRequired`, before anything is sent.
-   */
-  idempotencyKey?: string;
-}
+export type PlanChangeRequest = { plan: PlanRequest; fromEpoch: number } & (
+  | { addNow?: undefined; idempotencyKey?: undefined }
+  | { addNow: { epoch: number; services: ServiceRequest[] }; idempotencyKey: string }
+);
 
 export interface PlanChangeAnswer {
   plan: Plan;

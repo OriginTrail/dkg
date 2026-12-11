@@ -70,8 +70,8 @@ export function AddService({ status, onClose, onAdded }: { status: MarketplaceSt
   const next = (status?.epoch ?? 0) + 1;
   const set = (patch: Partial<AddDraft>) => {
     setD((x) => ({ ...x, ...patch }));
-    // A changed backend or target needs a new test call.
-    if (['kind', 'baseUrl', 'backendModel', 'urn', 'backendKind', 'graphId', 'queryIri', 'operationIri', 'invokeAs'].some((k) => k in patch)) setTest(null);
+    // A changed backend, backend key or target needs a new test call: a test passed with one key says nothing of another.
+    if (['kind', 'baseUrl', 'backendModel', 'key', 'urn', 'backendKind', 'graphId', 'queryIri', 'operationIri', 'invokeAs'].some((k) => k in patch)) setTest(null);
   };
   const sold = useMemo(() => new Set((services.data?.services ?? []).map((s) => s.target)), [services.data]);
   const graph = sellable.data?.graphs.find((g) => g.id === d.graphId) ?? null;
