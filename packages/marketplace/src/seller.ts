@@ -237,7 +237,10 @@ export class Seller {
   private read: Promise<void> = Promise.resolve();
 
   constructor(private readonly deps: SellerDeps) {
-    this.services = new Map(deps.services.map((s) => [s.serviceId.toLowerCase(), s]));
+    this.services = new Map(deps.services.map((service) => {
+      const serviceId = service.serviceId.toLowerCase();
+      return [serviceId, serviceId === service.serviceId ? service : { ...service, serviceId }];
+    }));
     this.backends = new Map(deps.services.map((s) => [
       s.serviceId.toLowerCase(),
       new ServiceBackend(s.connector, { model: s.model, takesTools: s.tools === true, timeoutMs: s.backendTimeoutMs ?? DEFAULT_BACKEND_TIMEOUT_MS }, deps.log),

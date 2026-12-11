@@ -202,6 +202,25 @@ describe('the offer job', () => {
     expect(assets.published).toHaveLength(5);
   });
 
+  it('publishes the fallback for a one-epoch price when it becomes current', async () => {
+    const seller = sellerWith();
+    await seller.load();
+    await settle(seller);
+    const { epoch } = await chain.getEpochTimes();
+    await seller.setNextPrice(A, 30n, false);
+    await settle(seller);
+    expect(offersOf(A).at(-1)).toMatchObject({ priceEpoch: epoch, pricePerUnit: PRICE, nextPricePerUnit: 30n });
+    mock.__advanceEpoch();
+    await settle(seller);
+    const { price, nextPrice } = await seller.pricesOf(A);
+    expect([price, nextPrice]).toEqual([30n, PRICE]);
+    expect(offersOf(A)).toHaveLength(3);
+    expect(offersOf(A).at(-1)).toMatchObject({ priceEpoch: epoch + 1, pricePerUnit: price, nextPricePerUnit: nextPrice });
+    mock.__advanceEpoch();
+    await settle(seller);
+    expect(await seller.pricesOf(A)).toMatchObject({ price: PRICE, nextPrice: PRICE });
+  });
+
   it('extends an asset with two epochs or fewer left, and publishes its new last epoch', async () => {
     const seller = sellerWith();
     await seller.load();

@@ -7,7 +7,7 @@
  * now, the epoch's ledger and next landing, its batches, and its ended epochs'
  * pool and gross.
  */
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, open, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -165,11 +165,18 @@ describe('Operate', () => {
     await seller.setNextPrice(A, 25n);
     mock.__advanceEpoch();
     const current = await chain.getEpochTimes();
-    mock.__advanceEpoch();
-    vi.mocked(chain.getEpochTimes).mockResolvedValueOnce(current).mockResolvedValueOnce(current);
+    const probe = await open(join(dir, 'probe'), 'w');
+    const fileHandle = Object.getPrototypeOf(probe) as { sync(): Promise<void> };
+    const originalSync = fileHandle.sync;
+    await probe.close();
+    const sync = vi.spyOn(fileHandle, 'sync').mockImplementationOnce(async function (this: unknown) {
+      mock.__advanceEpoch();
+      return originalSync.call(this);
+    });
     await expect(seller.setNextPrice(A, 40n)).rejects.toMatchObject({
       code: 'EpochStarted', args: [A, String(current.epoch + 1)],
     });
+    sync.mockRestore();
     const restarted = await started();
     // The attempted update froze the previous epoch and left the schedule at 25.
     const frozenFile = join(dir, 'seller-prices.json');

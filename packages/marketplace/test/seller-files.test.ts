@@ -53,10 +53,10 @@ const pricesFile = () => join(dir, 'seller-prices.json');
 const journalFile = () => join(dir, 'seller-ledger.jsonl');
 const asideOf = async (name: string) => (await readdir(dir)).filter((f) => f.startsWith(`${name}.bad-`)).map((f) => join(dir, f));
 
-function sellerWith(pricePerUnit = PRICE): Seller {
+function sellerWith(pricePerUnit = PRICE, ids = [{ model: MODEL, serviceId: A }]): Seller {
   return new Seller({
     chain, dir, signer: SELLER.address, peerId: 'seller-peer', stopServingSeconds: 180, tickSeconds: 300,
-    services: [{ model: MODEL, serviceId: A, pricePerUnit, capacity: null, provenance: 'upstream-claimed', connector: backend }],
+    services: ids.map(service => ({ ...service, pricePerUnit, capacity: null, provenance: 'upstream-claimed', connector: backend })),
     log: (m) => logs.push(m),
   });
 }
@@ -181,6 +181,23 @@ describe("the ledger's journal", () => {
 });
 
 describe('the prices file', () => {
+  it('keeps mixed-case service prices and legacy frozen quotes across restart', async () => {
+    const { epoch } = await chain.getEpochTimes();
+    const mixed = `0x${A.slice(2).toUpperCase()}`;
+    const other = { model: 'urn:test:model:other', serviceId: serviceIdOf('urn:test:model:other') };
+    const ids = [{ model: MODEL, serviceId: mixed }, other];
+    await writeFile(pricesFile(), JSON.stringify({ [mixed]: { [epoch]: '12' } }));
+    const seller = sellerWith(PRICE, ids);
+    await seller.load();
+    await seller.setNextPrice(mixed, 21n);
+    await seller.setNextPrice(other.serviceId, 31n);
+    const restarted = sellerWith(PRICE, ids);
+    await restarted.load();
+    expect(await restarted.pricesOf(A)).toMatchObject({ price: 12n, nextPrice: 21n, nextPriceSource: 'set' });
+    expect(await restarted.pricesOf(other.serviceId)).toMatchObject({ price: PRICE, nextPrice: 31n, nextPriceSource: 'set' });
+    expect(await asideOf('seller-standing-prices.json')).toEqual([]);
+  });
+
   it('keeps an older scheduled price until a new PUT supersedes it', async () => {
     const { epoch } = await chain.getEpochTimes();
     await writeFile(pricesFile(), JSON.stringify({ [A]: { [epoch + 1]: '33' } }));
@@ -191,11 +208,27 @@ describe('the prices file', () => {
     expect(await restarted.pricesOf(A)).toEqual({ price: PRICE, nextPrice: 21n, nextPriceSource: 'set', standing: true });
   });
 
-  it('does not restore a superseded legacy quote after a configuration edit', async () => {
+  it.each([false, true])('does not restore a superseded legacy quote after a config edit (interrupted write: %s)', async (interrupt) => {
     const { epoch } = await chain.getEpochTimes();
     await writeFile(pricesFile(), JSON.stringify({ [A]: { [epoch + 1]: '33' } }));
     const seller = await started();
     await seller.setNextPrice(A, 21n);
+    if (interrupt) {
+      const probe = await open(join(dir, 'probe'), 'w');
+      const proto = Object.getPrototypeOf(probe) as { sync(): Promise<void> };
+      const originalSync = proto.sync;
+      await probe.close();
+      const sync = vi.spyOn(proto, 'sync').mockImplementation(async function (this: unknown) {
+        const files = await readdir(dir);
+        if (files.some(file => file.startsWith('seller-standing-prices.json.') && file.endsWith('.tmp'))) {
+          throw new Error('schedule write interrupted');
+        }
+        return originalSync.call(this);
+      });
+      await expect(started(18n)).rejects.toThrow('schedule write interrupted');
+      sync.mockRestore();
+      expect(JSON.parse(await readFile(pricesFile(), 'utf8'))[A]).toEqual({ [epoch]: '10' });
+    }
     const edited = await started(18n);
     expect(await edited.pricesOf(A)).toMatchObject({ price: PRICE, nextPrice: 18n, nextPriceSource: 'config' });
     const prices = JSON.parse(await readFile(pricesFile(), 'utf8'));

@@ -94,6 +94,9 @@ export class SellerPrices {
       delete byEpoch[String(fromEpoch)];
       changed = true;
     }
+    // Keep the legacy quote file readable on rollback. If the second write
+    // fails, retrying load still sees the old schedule and cannot revive a
+    // superseded quote.
     if (changed) await this.write(this.frozenFile, this.frozen);
     await this.write(this.standingFile, this.standing);
   }
