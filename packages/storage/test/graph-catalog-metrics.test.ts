@@ -4,6 +4,7 @@ import { Logger, rebuildMetrics, type LogRecord } from '@origintrail-official/dk
 import {
   GraphSetIndexStore,
   OxigraphStore,
+  OxigraphWorkerStore,
   QUERY_CATALOG_LIMIT_NAME,
   STORE_GRAPH_CATALOG_LIMIT_NAME,
   STORE_GRAPH_CATALOG_MAX_BYTES_ENV,
@@ -127,16 +128,27 @@ describe('graph catalog metrics', () => {
       .toEqual(failures.map(([, reason]) => ({ kind: 'rebuild', reason })));
   });
 
-  it('counts each node-side limit hit once, including one raised behind the worker boundary', async () => {
-    const error = new StoreInternalLimitError(STORE_GRAPH_CATALOG_LIMIT_NAME, 1, 2);
-    const envelope = serializeWorkerErrorV1(error);
+  it('decodes worker errors without counting an operation refusal', async () => {
+    const envelope = serializeWorkerErrorV1(new StoreInternalLimitError(STORE_GRAPH_CATALOG_LIMIT_NAME, 1, 2));
     const recorded = await captureMetrics(() => {
       expect(deserializeWorkerErrorV1(envelope)).toBeInstanceOf(StoreInternalLimitError);
-      expect(deserializeWorkerErrorV1({ ...envelope, limitName: 'UNLISTED_LIMIT' } as never)).toBeInstanceOf(StoreInternalLimitError);
+      expect(deserializeWorkerErrorV1(envelope)).toBeInstanceOf(StoreInternalLimitError);
     });
-    expect(named(recorded, 'dkg.query.internal_limit_total').map(entry => entry.attributes)).toEqual([
-      { limit: STORE_GRAPH_CATALOG_LIMIT_NAME }, { limit: 'other' },
-    ]);
+    expect(named(recorded, 'dkg.query.internal_limit_total')).toEqual([]);
+  });
+
+  it('counts one live worker catalog refusal once at operation rejection', async () => {
+    vi.stubEnv(STORE_GRAPH_CATALOG_MAX_BYTES_ENV, '10');
+    const store = new OxigraphWorkerStore();
+    try {
+      await store.insert([q(`${CG}too-large/a`)]);
+      const recorded = await captureMetrics(async () => {
+        await expect(store.listGraphs()).rejects.toMatchObject({ code: 'STORE_INTERNAL_LIMIT' });
+      });
+      expect(named(recorded, 'dkg.query.internal_limit_total')).toEqual([{
+        metric: 'dkg.query.internal_limit_total', value: 1, attributes: { limit: STORE_GRAPH_CATALOG_LIMIT_NAME },
+      }]);
+    } finally { await store.close(); }
   });
 
   it('labels a refusal by the query package\'s catalog bound with that bound\'s name', async () => {

@@ -45,8 +45,8 @@ export async function handleEntityRoutes(ctx: RequestContext): Promise<void> {
     if (signal.aborted || performance.now() >= deadline) { jsonResponse(res, 503, { code: 'QUERY_DEADLINE_EXCEEDED' }); return; }
     if (error instanceof EntitySearchError) { jsonResponse(res, error.status, { code: error.code }); return; }
     if ((error as { code?: string })?.code === 'QUERY_ACCESS_DENIED') { jsonResponse(res, 403, { code: 'QUERY_ACCESS_DENIED' }); return; }
-    if (respondToQueryFailure(res, error)) return;
     if (respondIfStoreUnavailable(res, error) !== null || respondIfContextGraphReadAuthorityUnavailable(res, error)) return;
+    if (respondToQueryFailure(res, error)) return;
     jsonResponse(res, 503, { code: 'ENTITY_SEARCH_UNAVAILABLE' });
   } finally { lifecycle.dispose(); }
 }

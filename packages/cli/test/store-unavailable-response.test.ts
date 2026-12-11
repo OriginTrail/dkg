@@ -1,3 +1,4 @@
+import { Logger } from '@origintrail-official/dkg-core';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { handleContextGraphRoutes } from '../src/daemon/routes/context-graph.js';
@@ -12,6 +13,7 @@ import {
 } from '@origintrail-official/dkg-storage';
 import {
   classifyStoreUnavailable,
+  jsonResponse,
   respondIfStoreUnavailable,
   respondWithDaemonError,
 } from '../src/daemon/http-utils.js';
@@ -366,4 +368,19 @@ it('GET /api/context-graph/list returns 503 during a bounded scan and 200 on the
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
   }
+});
+
+
+it('classifies internal limits without logging and logs once when rendering a partial 503', () => {
+  const records: string[] = [];
+  Logger.setSink(record => { records.push(record.message); });
+  const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+  try {
+    const failure = { code: 'STORE_INTERNAL_LIMIT', limitName: 'TEST_CLASSIFIER_LIMIT', limitBytes: 1, actualBytes: 2 };
+    const classified = classifyStoreUnavailable(failure)!;
+    classifyStoreUnavailable(failure);
+    expect(records).toEqual([]);
+    jsonResponse(mockResponse(), 503, { ...classified.body, committed: true });
+    expect(records.filter(message => message.includes('TEST_CLASSIFIER_LIMIT'))).toHaveLength(1);
+  } finally { Logger.setSink(null); stderr.mockRestore(); }
 });

@@ -1,3 +1,4 @@
+import { readGraphInventoryByPrefix } from '@origintrail-official/dkg-storage';
 import { backgroundWorkRetirementOf } from './background-work-retirement.js';
 import { persistJoinApprovalTransaction } from './join-approval-persistence.js';
 import { exactRecoveryActionOutcome } from './sync/durable-recovery-action.js';
@@ -9894,9 +9895,7 @@ async function listGraphFamily(store: TripleStore, rootGraph: string): Promise<s
 }
 
 async function listGraphsByPrefix(store: TripleStore, prefix: string): Promise<string[]> {
-  return store.listGraphsByPrefix
-    ? store.listGraphsByPrefix(prefix)
-    : (await store.listGraphs()).filter((graph) => graph.startsWith(prefix));
+  return [...(await readGraphInventoryByPrefix(store, prefix)).graphs];
 }
 
 /**

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   BlazegraphStore,
+  ChangelogStore,
   DEFAULT_STORE_GRAPH_CATALOG_MAX_BYTES,
   GraphSetIndexStore,
   OxigraphStore,
@@ -171,6 +172,38 @@ describe('a caller pays for, and is bounded by, what it receives', () => {
         () => store.listGraphsSorted({ maxResponseBytes: callerLimit }),
       ]) await expect(read()).rejects.toMatchObject({ code: 'STORE_RESPONSE_TOO_LARGE', maxBytes: callerLimit });
     } finally { await inner.close(); }
+  });
+
+  it.each([true, false])('applies caller limits after changelog visibility (index enabled=%s)', async enabled => {
+    const inner = new OxigraphStore();
+    const visible = 'urn:visible';
+    const hidden = `urn:hidden:${'x'.repeat(400)}`;
+    await inner.insert([q(visible), q(hidden)]);
+    const store = new ChangelogStore(new GraphSetIndexStore(inner, { enabled }), { reservedGraphs: [hidden] });
+    try {
+      expect((await readGraphInventory(store, { maxResponseBytes: bytes([visible]) })).graphs).toEqual([visible]);
+      await expect(readGraphInventory(store, { maxResponseBytes: bytes([visible]) - 1 }))
+        .rejects.toMatchObject({ code: 'STORE_RESPONSE_TOO_LARGE' });
+      setCeiling(bytes([visible]) + 1);
+      await expect(readGraphInventory(store)).rejects.toMatchObject({ code: 'STORE_INTERNAL_LIMIT' });
+    } finally { await store.close(); }
+  });
+
+  it('reuses the measured sorted catalog across warm reads', async () => {
+    const inner = await seeded();
+    const store = new GraphSetIndexStore(inner, { revalidateMs: 60_000 });
+    try {
+      const measured = await store.acquireSortedGraphInventory();
+      expect((await store.acquireSortedGraphInventory()).graphs).toBe(measured.graphs);
+      const graphs = new Proxy(measured.graphs, { get(target, key, receiver) {
+        if (key === Symbol.iterator || (typeof key === 'string' && /^\d+$/.test(key))) {
+          throw new Error('cached catalog was remeasured');
+        }
+        return Reflect.get(target, key, receiver);
+      } });
+      vi.spyOn(store, 'acquireSortedGraphInventory').mockResolvedValue({ ...measured, graphs });
+      expect(await loadSortedGraphCatalog(store)).toBe(graphs);
+    } finally { await store.close(); }
   });
 
   it('charges a prefix that splits a surrogate pair for its own matches', async () => {

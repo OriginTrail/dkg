@@ -98,6 +98,7 @@ export const READ_GRAPH_METHOD_MAINTENANCE = Object.freeze({
   rfc64AuthorCommitCasV1: 'reference',
   graphEnumerationVisibility: 'read',
   listGraphs: 'read',
+  acquireGraphInventory: 'read',
   readGraphInventory: 'read',
   listGraphsByPrefix: 'read',
   deleteBySubjectPrefix: 'delete-matching',
