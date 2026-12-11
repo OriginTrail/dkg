@@ -45,6 +45,12 @@ export interface VmReconcileRotationRecord {
   nextRetryAt: number;
 }
 
+export interface VmRecoveryPreparedEntry {
+  index: number;
+  target: VmRecoveryRotationTarget;
+  prepared: { slotKey: string; record?: VmReconcileRotationRecord; suppressed: boolean };
+}
+
 interface RotationOptions {
   closed(): boolean;
   now(): number;
@@ -56,14 +62,189 @@ interface RotationOptions {
 
 /** Bounded process-local rotation evidence. Network and chain work remain with the host. */
 export class VmRecoveryRotationPolicy {
-  constructor(private readonly records: Map<string, VmReconcileRotationRecord>, private readonly options: RotationOptions) {}
+  constructor(private readonly records: Map<string, VmReconcileRotationRecord>, private readonly options: RotationOptions, private readonly admissionCursors = new Map<string, number>()) {}
+
+  /** Snapshot admission before network work; finish once the authoritative roster is known. */
+  beginBatch(currentTargets: readonly VmRecoveryRotationTarget[], observedCandidatePeerIds: readonly string[]): {
+    initialPreparations: VmRecoveryPreparedEntry[];
+    finish(orderedPeerIds: readonly string[], curatorRosterConfirmed: boolean): VmRecoveryPreparedEntry[];
+  } {
+    if (currentTargets.length === 0) return { initialPreparations: [], finish: () => [] };
+    const localCgId = currentTargets[0]!.localCgId;
+    const admissionCursor = (
+      this.admissionCursors.get(localCgId) ?? 0
+    ) % currentTargets.length;
+    const admissionDistance = (index: number) => (
+      index - admissionCursor + currentTargets.length
+    ) % currentTargets.length;
+
+    // Suppression consults only the already-observed, capped connection view.
+    // This is intentionally before curator resolution, dialing, protocol waits,
+    // and admission probes. Every target reached this method only after the
+    // production ordinal/finalization check proved it still pending locally.
+    const now = this.options.now();
+    const initiallyOwnedSlotKeys = new Set(currentTargets.flatMap((target) => {
+      const slotKey = this.slotKey(target);
+      const record = this.records.get(slotKey);
+      return record?.fingerprint === this.fingerprint(target)
+        ? [slotKey]
+        : [];
+    }));
+    const hasUnownedTarget = currentTargets.some((target) =>
+      !initiallyOwnedSlotKeys.has(this.slotKey(target)));
+    const reservedReplacementSlotKey = hasUnownedTarget
+      ? this.replacement(localCgId)?.[0]
+      : undefined;
+    const initialPreparations = currentTargets
+      .map((target, index) => ({
+        index,
+        target,
+        hasOwnedRecord: initiallyOwnedSlotKeys.has(this.slotKey(target)),
+      }))
+      // Use the same fair admission order before network work. Besides handing
+      // expired capacity to a waiter, this makes an all-live saturated cache
+      // return below without paying curator-resolution cost for work that
+      // cannot retain its retry state.
+      .sort((left, right) => Number(left.hasOwnedRecord) - Number(right.hasOwnedRecord)
+        || admissionDistance(left.index) - admissionDistance(right.index))
+      .map(({ index, target }) => {
+        const slotKey = this.slotKey(target);
+        const existing = this.records.get(slotKey);
+        if (!existing || existing.fingerprint !== this.fingerprint(target)) {
+          // The pre-network pass only consults already-earned suppression. A new
+          // cycle is installed after curator resolution so its first roster is
+          // authoritative-first; a stale fingerprint is invalidated immediately.
+          if (existing) this.forgetSlot(slotKey);
+          const capacityAvailable = this.canInstall(localCgId);
+          return {
+            index,
+            target,
+            prepared: {
+              slotKey,
+              record: undefined,
+              suppressed: this.options.closed() || !capacityAvailable,
+            },
+          };
+        }
+        if (slotKey === reservedReplacementSlotKey) {
+          // Keep the donor intact, but do not renew it before the waiter reaches
+          // post-resolution installation. An earlier lifecycle exit leaves the
+          // original record untouched; a successful install replaces it atomically.
+          return {
+            index,
+            target,
+            prepared: { slotKey, record: existing, suppressed: true },
+          };
+        }
+        return {
+          index,
+          target,
+          prepared: this.prepare(
+            target,
+            observedCandidatePeerIds,
+            now,
+            existing.curatorRosterConfirmed,
+          ),
+        };
+      })
+      .sort((left, right) => left.index - right.index);
+    let finished = false;
+    return { initialPreparations, finish: (orderedPeerIds, curatorRosterConfirmed) => {
+      if (finished) throw new Error('VM recovery batch admission already finished');
+      finished = true;
+      const preparedEntries = currentTargets
+        .map((target, index) => ({
+          index,
+          target,
+          hasOwnedRecord: initiallyOwnedSlotKeys.has(this.slotKey(target)),
+        }))
+        // At a full cap, give deferred targets first claim on an expired slot.
+        // Otherwise an expired owner encountered first would renew itself before
+        // any waiter could enter, starving stable-order overflow indefinitely.
+        .sort((left, right) => Number(left.hasOwnedRecord) - Number(right.hasOwnedRecord)
+          || admissionDistance(left.index) - admissionDistance(right.index))
+        .map(({ index, target }) => ({
+          index,
+          target,
+          prepared: this.prepare(
+            target,
+            orderedPeerIds,
+            this.options.now(),
+            curatorRosterConfirmed,
+          ),
+        }))
+        .sort((left, right) => left.index - right.index);
+      const newlyAdmitted = preparedEntries
+        .filter(({ target, prepared }) => prepared.record
+          && !initiallyOwnedSlotKeys.has(this.slotKey(target)));
+      if (newlyAdmitted.length > 0) {
+        const lastAdmitted = newlyAdmitted.reduce((latest, entry) => (
+          admissionDistance(entry.index) > admissionDistance(latest.index) ? entry : latest
+        ));
+        this.admissionCursors.delete(localCgId);
+        this.admissionCursors.set(
+          localCgId,
+          (lastAdmitted.index + 1) % currentTargets.length,
+        );
+      }
+      const eligible = preparedEntries
+        .map((entry) => {
+          const { record } = entry.prepared;
+          if (
+            record
+            && this.records.get(entry.prepared.slotKey) !== record
+          ) {
+            // A later slot may have replaced an expired record while the batch
+            // was prepared. Defer the now-unowned target: elevated transport
+            // without retained retry state would violate the pressure bound.
+            return {
+              ...entry,
+              prepared: { slotKey: entry.prepared.slotKey, suppressed: true },
+            };
+          }
+          return entry;
+        })
+        .filter((entry) => !entry.prepared.suppressed)
+        // Installed collecting records get first use of the bounded peer set so
+        // overflow cannot consume the one peer they still need to complete. The
+        // original target order remains stable within each class.
+        .sort((left, right) => {
+          const leftInstalled = left.prepared.record
+            && this.records.get(left.prepared.slotKey) === left.prepared.record
+            ? 1 : 0;
+          const rightInstalled = right.prepared.record
+            && this.records.get(right.prepared.slotKey) === right.prepared.record
+            ? 1 : 0;
+          return rightInstalled - leftInstalled || left.index - right.index;
+        });
+      return eligible;
+    } };
+  }
+
+  /** Only the installed record for this exact target can carry attempt evidence. */
+  current(target: VmRecoveryRotationTarget, captured?: VmReconcileRotationRecord): VmReconcileRotationRecord | undefined {
+    const record = this.records.get(this.slotKey(target));
+    return record && (!captured || captured === record) && record.fingerprint === this.fingerprint(target)
+      ? record : undefined;
+  }
+
+  forget(target: VmRecoveryRotationTarget): void { this.forgetSlot(this.slotKey(target)); }
+
+  pruneAdmissionCursors(maxEntries: number): void {
+    while (this.admissionCursors.size > maxEntries) {
+      const oldest = this.admissionCursors.keys().next().value;
+      if (oldest === undefined) break;
+      this.admissionCursors.delete(oldest);
+    }
+  }
 
   forgetSlot(key: string): void { this.records.delete(key); }
   forgetGraph(localCgId: string): void {
+    this.admissionCursors.delete(localCgId);
     const prefix = `${localCgId}\0`;
     for (const key of this.records.keys()) if (key.startsWith(prefix)) this.records.delete(key);
   }
-  clear(): void { this.records.clear(); }
+  clear(): void { this.records.clear(); this.admissionCursors.clear(); }
 
   recordAttempt(target: VmRecoveryRotationTarget, peerId: string, record: VmReconcileRotationRecord): void {
     const key = this.slotKey(target);

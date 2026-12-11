@@ -763,7 +763,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         maxEntries: DKGAgentBase.VM_RECONCILE_CACHE_MAX_ENTRIES,
         maxBackoffMs: DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_MAX_MS,
         baseBackoffMs: DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_BASE_MS,
-      });
+      }, this.vmReconcileRotationAdmissionCursorByCg);
       vmRotationPolicies.set(this, policy);
     }
     return policy;
@@ -5787,7 +5787,6 @@ export class SwmHostModeMethods extends DKGAgentBase {
     this.vmReconcileRotationPolicy().forgetGraph(localCgId);
     this.vmReconcileTransportBudgetPolicy.forgetContextGraph(localCgId);
     this.vmReconcileStreamSetbackPolicy.forgetContextGraph(localCgId);
-    this.vmReconcileRotationAdmissionCursorByCg.delete(localCgId);
     this.vmReconcilePublicCoreTransportPreferencePolicy?.forgetContextGraph(localCgId);
     existingVmRecoveryPreparation(this)?.discard(localCgId);
   }
@@ -5801,7 +5800,6 @@ export class SwmHostModeMethods extends DKGAgentBase {
     if (this.vmReconcileRotationState) this.vmReconcileRotationPolicy().clear();
     this.vmReconcileTransportBudgetPolicy?.clear();
     this.vmReconcileStreamSetbackPolicy?.clear();
-    this.vmReconcileRotationAdmissionCursorByCg?.clear();
     this.vmReconcileCuratorPeersByCg?.clear();
     this.vmReconcileCuratorPageCursorByCg?.clear();
     this.vmReconcileExactPeerCapabilities?.clear();
@@ -5938,14 +5936,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       if (oldestKey === undefined) break;
       this.vmReconcileCuratorPageCursorByCg.delete(oldestKey);
     }
-    while (
-      this.vmReconcileRotationAdmissionCursorByCg.size
-      > DKGAgentBase.VM_RECONCILE_CG_STATE_MAX_ENTRIES
-    ) {
-      const oldestKey = this.vmReconcileRotationAdmissionCursorByCg.keys().next().value;
-      if (oldestKey === undefined) break;
-      this.vmReconcileRotationAdmissionCursorByCg.delete(oldestKey);
-    }
+    this.vmReconcileRotationPolicy().pruneAdmissionCursors(DKGAgentBase.VM_RECONCILE_CG_STATE_MAX_ENTRIES);
   }
 
   clearVmReconcileStateForContextGraph(this: DKGAgent, localCgId: string): void {
@@ -6334,8 +6325,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         const batchRecord = attempt.installedRecord;
         if (!batchRecord || this.vmReconcileRotationClosed) continue;
         if (
-          this.vmReconcileRotationState.get(this.vmReconcileRotationPolicy().slotKey(batchTarget))
-          !== batchRecord
+          !this.vmReconcileRotationPolicy().current(batchTarget, batchRecord)
         ) continue;
         const candidateMembershipAfter = this.vmReconcileObservedCandidatePeerIds(localCgId);
         if (turn !== 'settle') this.vmReconcileRotationPolicy().release(batchTarget, peerId, batchRecord, turn);
@@ -6360,7 +6350,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
           );
         }
       } else {
-        this.vmReconcileRotationPolicy().forgetSlot(this.vmReconcileRotationPolicy().slotKey(batchTarget));
+        this.vmReconcileRotationPolicy().forget(batchTarget);
       }
     }
     return {
@@ -6451,84 +6441,10 @@ export class SwmHostModeMethods extends DKGAgentBase {
       && (!('onChainCgId' in target) || target.onChainCgId === expectedOnChainCgId))
       .map(target => ({ ...target, localCgId, onChainCgId: expectedOnChainCgId }));
     if (currentTargets.length === 0) return noRecovery();
-    const admissionCursor = (
-      this.vmReconcileRotationAdmissionCursorByCg.get(localCgId) ?? 0
-    ) % currentTargets.length;
-    const admissionDistance = (index: number) => (
-      index - admissionCursor + currentTargets.length
-    ) % currentTargets.length;
-
-    // Suppression consults only the already-observed, capped connection view.
-    // This is intentionally before curator resolution, dialing, protocol waits,
-    // and admission probes. Every target reached this method only after the
-    // production ordinal/finalization check proved it still pending locally.
     const observedCandidatePeerIds = this.vmReconcileObservedCandidatePeerIds(localCgId);
     const now = this.vmReconcileRotationNow();
-    const initiallyOwnedSlotKeys = new Set(currentTargets.flatMap((target) => {
-      const slotKey = this.vmReconcileRotationPolicy().slotKey(target);
-      const record = this.vmReconcileRotationState.get(slotKey);
-      return record?.fingerprint === this.vmReconcileRotationPolicy().fingerprint(target)
-        ? [slotKey]
-        : [];
-    }));
-    const hasUnownedTarget = currentTargets.some((target) =>
-      !initiallyOwnedSlotKeys.has(this.vmReconcileRotationPolicy().slotKey(target)));
-    const reservedReplacementSlotKey = hasUnownedTarget
-      ? this.vmReconcileRotationPolicy().replacement(localCgId)?.[0]
-      : undefined;
-    const initialPreparations = currentTargets
-      .map((target, index) => ({
-        index,
-        target,
-        hasOwnedRecord: initiallyOwnedSlotKeys.has(this.vmReconcileRotationPolicy().slotKey(target)),
-      }))
-      // Use the same fair admission order before network work. Besides handing
-      // expired capacity to a waiter, this makes an all-live saturated cache
-      // return below without paying curator-resolution cost for work that
-      // cannot retain its retry state.
-      .sort((left, right) => Number(left.hasOwnedRecord) - Number(right.hasOwnedRecord)
-        || admissionDistance(left.index) - admissionDistance(right.index))
-      .map(({ index, target }) => {
-        const slotKey = this.vmReconcileRotationPolicy().slotKey(target);
-        const existing = this.vmReconcileRotationState.get(slotKey);
-        if (!existing || existing.fingerprint !== this.vmReconcileRotationPolicy().fingerprint(target)) {
-          // The pre-network pass only consults already-earned suppression. A new
-          // cycle is installed after curator resolution so its first roster is
-          // authoritative-first; a stale fingerprint is invalidated immediately.
-          if (existing) this.vmReconcileRotationPolicy().forgetSlot(slotKey);
-          const capacityAvailable = this.vmReconcileRotationPolicy().canInstall(localCgId);
-          return {
-            index,
-            target,
-            prepared: {
-              slotKey,
-              record: undefined,
-              suppressed: this.vmReconcileRotationClosed || !capacityAvailable,
-            },
-          };
-        }
-        if (slotKey === reservedReplacementSlotKey) {
-          // Keep the donor intact, but do not renew it before the waiter reaches
-          // post-resolution installation. An earlier lifecycle exit leaves the
-          // original record untouched; a successful install replaces it atomically.
-          return {
-            index,
-            target,
-            prepared: { slotKey, record: existing, suppressed: true },
-          };
-        }
-        return {
-          index,
-          target,
-          prepared: this.vmReconcileRotationPolicy().prepare(
-            target,
-            observedCandidatePeerIds,
-            now,
-            existing.curatorRosterConfirmed,
-          ),
-        };
-      })
-      .sort((left, right) => left.index - right.index);
+    const admission = this.vmReconcileRotationPolicy().beginBatch(currentTargets, observedCandidatePeerIds);
+    const { initialPreparations } = admission;
     const initiallyEligible = initialPreparations
       .filter(({ prepared }) => !prepared.suppressed)
       .map(({ target }) => target);
@@ -6772,71 +6688,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     // Curator preparation may have grown or shrunk the connected candidate
     // set. Re-evaluate every target against that observed change. Any roster
     // change breaks backoff and starts a fresh proof cycle.
-    const preparedEntries = currentTargets
-      .map((target, index) => ({
-        index,
-        target,
-        hasOwnedRecord: initiallyOwnedSlotKeys.has(this.vmReconcileRotationPolicy().slotKey(target)),
-      }))
-      // At a full cap, give deferred targets first claim on an expired slot.
-      // Otherwise an expired owner encountered first would renew itself before
-      // any waiter could enter, starving stable-order overflow indefinitely.
-      .sort((left, right) => Number(left.hasOwnedRecord) - Number(right.hasOwnedRecord)
-        || admissionDistance(left.index) - admissionDistance(right.index))
-      .map(({ index, target }) => ({
-        index,
-        target,
-        prepared: this.vmReconcileRotationPolicy().prepare(
-          target,
-          orderedPeerIds,
-          this.vmReconcileRotationNow(),
-          resolutionSucceeded,
-        ),
-      }))
-      .sort((left, right) => left.index - right.index);
-    const newlyAdmitted = preparedEntries
-      .filter(({ target, prepared }) => prepared.record
-        && !initiallyOwnedSlotKeys.has(this.vmReconcileRotationPolicy().slotKey(target)));
-    if (newlyAdmitted.length > 0) {
-      const lastAdmitted = newlyAdmitted.reduce((latest, entry) => (
-        admissionDistance(entry.index) > admissionDistance(latest.index) ? entry : latest
-      ));
-      this.vmReconcileRotationAdmissionCursorByCg.delete(localCgId);
-      this.vmReconcileRotationAdmissionCursorByCg.set(
-        localCgId,
-        (lastAdmitted.index + 1) % currentTargets.length,
-      );
-    }
-    const eligible = preparedEntries
-      .map((entry) => {
-        const { record } = entry.prepared;
-        if (
-          record
-          && this.vmReconcileRotationState.get(entry.prepared.slotKey) !== record
-        ) {
-          // A later slot may have replaced an expired record while the batch
-          // was prepared. Defer the now-unowned target: elevated transport
-          // without retained retry state would violate the pressure bound.
-          return {
-            ...entry,
-            prepared: { slotKey: entry.prepared.slotKey, suppressed: true },
-          };
-        }
-        return entry;
-      })
-      .filter((entry) => !entry.prepared.suppressed)
-      // Installed collecting records get first use of the bounded peer set so
-      // overflow cannot consume the one peer they still need to complete. The
-      // original target order remains stable within each class.
-      .sort((left, right) => {
-        const leftInstalled = left.prepared.record
-          && this.vmReconcileRotationState.get(left.prepared.slotKey) === left.prepared.record
-          ? 1 : 0;
-        const rightInstalled = right.prepared.record
-          && this.vmReconcileRotationState.get(right.prepared.slotKey) === right.prepared.record
-          ? 1 : 0;
-        return rightInstalled - leftInstalled || left.index - right.index;
-      });
+    const eligible = admission.finish(orderedPeerIds, resolutionSucceeded);
 
     const outcomes = new Map<number, OrdinalOutcome>();
     const attemptedOrdinals = new Set<number>();
@@ -6858,10 +6710,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       if (handledBatchOrdinals.has(target.ordinal)) continue;
       const batchTiming = timing.beginBatch();
       const record = entry.prepared.record;
-      const installedRecord = record
-        && this.vmReconcileRotationState.get(this.vmReconcileRotationPolicy().slotKey(target)) === record
-        ? record
-        : undefined;
+      const installedRecord = record ? this.vmReconcileRotationPolicy().current(target, record) : undefined;
       const candidatePeerIds = installedRecord
         ? [...installedRecord.candidatePeerIds]
         : orderedPeerIds;
@@ -6975,12 +6824,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
           const candidateTarget = candidateEntry.target;
           if (handledBatchOrdinals.has(candidateTarget.ordinal)) continue;
           const candidateRecord = candidateEntry.prepared.record;
-          const candidateInstalledRecord = candidateRecord
-            && this.vmReconcileRotationState.get(
-              this.vmReconcileRotationPolicy().slotKey(candidateTarget),
-            ) === candidateRecord
-            ? candidateRecord
-            : undefined;
+          const candidateInstalledRecord = candidateRecord ? this.vmReconcileRotationPolicy().current(candidateTarget, candidateRecord) : undefined;
           // The current target already passed connection/network admission.
           // Later candidates must still prove
           // this peer remains uncredited in their independent rotation record.
@@ -7178,12 +7022,9 @@ export class SwmHostModeMethods extends DKGAgentBase {
       eligibleOrdinals.has(target.ordinal) && !attemptedOrdinals.has(target.ordinal))?.ordinal;
     const hasImmediateRecoveryWork = eligible.some(({ target }) => {
       const outcome = outcomes.get(target.ordinal);
-      const record = this.vmReconcileRotationState.get(
-        this.vmReconcileRotationPolicy().slotKey(target),
-      );
+      const record = this.vmReconcileRotationPolicy().current(target);
       if (
         record?.phase !== 'collecting'
-        || record.fingerprint !== this.vmReconcileRotationPolicy().fingerprint(target)
         || this.vmReconcileRotationPolicy().uncreditedOrder(record).length === 0
       ) return false;
       // When revalidation ran, it must still describe the same pending target.
