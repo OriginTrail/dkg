@@ -5,7 +5,7 @@ import type { WorkerLiftJobClaimSession } from './lift-job-transition-scope.js';
 import { AsyncLiftJournalCompletion, type JournalOperation, type JournalSection } from './async-lift-journal-completion.js';
 import { completionTrace } from './async-lift-completion-trace.js';
 import { traceProcessNext } from './async-lift-claim-trace.js';
-import { LiftJobListingSelectors } from './lift-job-listing-selectors.js';
+import { LiftJobStoreSelectors } from './lift-job-store-selectors.js';
 import { clearTerminalJobsGuarded, LIFT_CLEAR_SIBLINGS_SOURCE, LIFT_CLEAR_KEYS_SOURCE } from './async-lift-guarded-clear.js';
 import { createLiftRetentionAccess, type LiftRetentionAccess } from './async-lift-retention-access.js';
 import { lifecycleKeyOfJob } from './lift-job-store-selectors.js';
@@ -565,7 +565,7 @@ export class TripleStoreAsyncLiftPublisher
    * consumption, invalidation (hash mismatch / terminal disposition), or eviction.
    */
   private readonly chainObservations: LiftJobChainObservations;
-  private readonly jobSelectors: LiftJobListingSelectors;
+  private readonly jobSelectors: LiftJobStoreSelectors;
   private readonly executorProofHints = new Map<string, {
     readonly txHash: string;
     proof?: {
@@ -663,7 +663,7 @@ export class TripleStoreAsyncLiftPublisher
     this.graphUri = config.graphUri ?? DEFAULT_GRAPH_URI;
     this.queueScheduler = new AsyncLiftQueueScheduler(store, this.graphUri);
     this.chainObservations = LiftJobChainObservations.shared(store, this.graphUri);
-    this.jobSelectors = new LiftJobListingSelectors(store, this.graphUri, (job) => this.chainObservations.project(job));
+    this.jobSelectors = new LiftJobStoreSelectors(store, this.graphUri, (job) => this.chainObservations.project(job));
     this.journalGraphUri = DEFAULT_JOURNAL_GRAPH_URI;
     this.journalWrites = config.journalWrites ?? false;
     this.maxRetries = config.maxRetries ?? TripleStoreAsyncLiftPublisher.DEFAULT_MAX_RETRIES;

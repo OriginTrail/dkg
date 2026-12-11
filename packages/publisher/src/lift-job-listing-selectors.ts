@@ -15,7 +15,8 @@ import { expectBindings, projectListedLiftJobs } from './async-lift-publisher-ut
 import { countByState } from './async-queue-depth.js';
 import type { PersistedLiftJob } from './lift-job.js';
 import { LIFT_JOB_STATES, type LiftJobState } from './lift-job-states.js';
-import { LiftJobStoreSelectors, parseInventoryPayload } from './lift-job-store-selectors.js';
+import { parseInventoryPayload } from './lift-job-payload-codec.js';
+import type { TripleStore } from '@origintrail-official/dkg-storage';
 import {
   LiftJobPageError,
   compareLiftJobPageKeys,
@@ -131,32 +132,32 @@ interface PageRow {
   readonly payloads: Array<string | undefined>;
 }
 
-/** Selectors plus the bounded reads. The complete reads and the control-path reads are inherited unchanged. */
-export class LiftJobListingSelectors extends LiftJobStoreSelectors {
-  /** One page of jobs after the cursor, in key order (see the module comment for what it holds and when it is last). */
-  async page(request: LiftJobPageRequest = {}): Promise<LiftJobPage> {
-    const limit = liftJobPageLimit(request.limit);
-    const after = request.cursor === undefined ? undefined : decodeLiftJobPageCursor(request.cursor);
-    const result = await this.store.query(
-      buildLiftJobPageQuery(this.graphUri, { status: request.status, contextGraphId: request.contextGraphId, after, limit }),
-      { source: LIFT_JOB_PAGE_SOURCE },
-    );
-    const rows = orderedJobRows(expectBindings(result).map(readPageRow), after);
-    const more = rows.length > limit;
-    const pageRows = more ? rows.slice(0, limit) : rows;
-    const jobs = pageRows.flatMap((row) => {
-      const job = firstDecodedJob(row.payloads);
-      return job === null ? [] : projectListedLiftJobs([job], request.contextGraphId, this.project);
-    });
-    // The cursor names the last row the page SCANNED, not the last job it returned: skipped rows must not be read twice.
-    const nextCursor = more ? encodeLiftJobPageCursor(pageRows[pageRows.length - 1]!.key) : null;
-    return { jobs, nextCursor, complete: nextCursor === null };
-  }
+/** One page of jobs after the cursor, in key order (see the module comment for what it holds and when it is last). */
+export async function readLiftJobPage(
+store: Pick<TripleStore, 'query'>, graphUri: string,
+project: (job: PersistedLiftJob) => PersistedLiftJob, request: LiftJobPageRequest,
+): Promise<LiftJobPage> {
+  const limit = liftJobPageLimit(request.limit);
+  const after = request.cursor === undefined ? undefined : decodeLiftJobPageCursor(request.cursor);
+  const result = await store.query(
+    buildLiftJobPageQuery(graphUri, { status: request.status, contextGraphId: request.contextGraphId, after, limit }),
+    { source: LIFT_JOB_PAGE_SOURCE },
+  );
+  const rows = orderedJobRows(expectBindings(result).map(readPageRow), after);
+  const more = rows.length > limit;
+  const pageRows = more ? rows.slice(0, limit) : rows;
+  const jobs = pageRows.flatMap((row) => {
+    const job = firstDecodedJob(row.payloads);
+    return job === null ? [] : projectListedLiftJobs([job], request.contextGraphId, project);
+  });
+  // The cursor names the last row the page SCANNED, not the last job it returned: skipped rows must not be read twice.
+  const nextCursor = more ? encodeLiftJobPageCursor(pageRows[pageRows.length - 1]!.key) : null;
+  return { jobs, nextCursor, complete: nextCursor === null };
+}
 
-  /** Jobs per state, from one `COUNT ... GROUP BY`; every state is present, with 0 when none. */
-  async stats(): Promise<Record<LiftJobState, number>> {
-    return countByState(this.store, LIFT_JOB_STATES, CONTROL_STATUS, this.graphUri, { source: LIFT_JOB_STATS_SOURCE });
-  }
+/** Jobs per state, from one `COUNT ... GROUP BY`; every state is present, with 0 when none. */
+export async function readLiftJobStats(store: Pick<TripleStore, 'query'>, graphUri: string): Promise<Record<LiftJobState, number>> {
+  return countByState(store, LIFT_JOB_STATES, CONTROL_STATUS, graphUri, { source: LIFT_JOB_STATS_SOURCE });
 }
 
 function readPageRow(row: Record<string, string>): PageRow {
