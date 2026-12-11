@@ -18,6 +18,7 @@ export function requestOf(plan: Plan): PlanRequest {
     services: plan.services.map((s) => ({ serviceId: s.serviceId, serviceClass: s.serviceClass, value: s.value, maxPricePerUnit: s.maxPricePerUnit, ...(s.pinnedSeller !== undefined ? { pinnedSeller: s.pinnedSeller } : {}) })),
     source: plan.source.kind === 'account' ? { kind: 'account', accountId: plan.source.accountId } : { kind: 'wallet' },
     renew: plan.renew, ...(plan.renewUntilEpoch !== undefined ? { renewUntilEpoch: plan.renewUntilEpoch } : {}),
+    ...(plan.topUpLimit !== undefined ? { topUpLimit: plan.topUpLimit } : {}),
   };
 }
 

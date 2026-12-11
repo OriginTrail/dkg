@@ -513,6 +513,7 @@ export default defineConfig({
           'test/daemon-context-graph-bootstrap.test.ts',
           'test/daemon-sync-agents-meta-wiring.test.ts',
           'test/daemon-storage-ack-timing-wiring.test.ts',
+          'test/daemon-wallet-rpc-wiring.test.ts',
           'test/daemon-managed-boot-wiring.test.ts',
           // OT-RFC-73 P14 — the store control path's default and its store.controlReservedSlots setting: the
           // config type and loader, and the daemon configuring the path before any store call. No hardhat.

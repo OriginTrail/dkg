@@ -18,3 +18,7 @@ export type Confirming =
 export interface AddNow { epoch: number; services: ServiceRequest[]; cost: string }
 
 export type FundConfirming = Extract<Confirming, { kind: 'fund' }>;
+
+/** The node's limit on automatic top-ups for a plan saved without one, and the most it takes (`topUpLimit`). */
+export const DEFAULT_TOP_UP_LIMIT = 1;
+export const MAX_TOP_UP_LIMIT = 10;

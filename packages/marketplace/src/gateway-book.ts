@@ -50,6 +50,9 @@ export type KeptReceipt = HeldReceipt & { state: 'held'; receipt: ReceiptWire };
 
 export const isKept = (r: HeldReceipt): r is KeptReceipt => r.state === 'held' && r.receipt !== undefined;
 
+/** Calls on a budget stop at this share of its value: the gateway's soft ceiling. */
+export const SOFT_CEILING_PERCENT = 95n;
+
 /** What a call may still cost: its receipt's value once checked, otherwise the most its request allows. */
 export const exposureOf = (r: HeldReceipt): bigint => (isKept(r) ? BigInt(r.receipt.valueWei) : BigInt(r.request.maxValueWei));
 

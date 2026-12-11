@@ -12,10 +12,7 @@ import {
   kaVmPublishRequest,
 } from '../../../scripts/testing/ka-vm-publish.js';
 
-const endpoint = process.env.BLAZEGRAPH_TEST_URL;
-
-// test-disable-allow: D1 #3274 -- owner=Jurij89 lane=tornado-blazegraph expires=2027-01-07 Requires BLAZEGRAPH_TEST_URL; the required Blazegraph CI lane supplies it.
-describe.skipIf(!endpoint)('async publisher wallet ownership (live Blazegraph)', () => {
+describe('async publisher wallet ownership (live Blazegraph)', () => {
   const id = randomUUID();
   const namespace = `publisher-wallet-ownership-${id}`;
   const graphUri = `urn:test:publisher-wallet-ownership:${id}`;
@@ -26,13 +23,15 @@ describe.skipIf(!endpoint)('async publisher wallet ownership (live Blazegraph)',
   let store: BlazegraphStore | undefined;
 
   beforeAll(async () => {
+    const endpoint = process.env.BLAZEGRAPH_TEST_URL;
+    if (!endpoint) throw new Error('The required publisher Blazegraph lane needs BLAZEGRAPH_TEST_URL; run the ordinary publisher suite for tests without a live backend.');
     manager = new BlazegraphNamespaceManager({
-      namespaceApiUrl: blazegraphNamespaceApiUrlFromSparqlEndpoint(endpoint!),
+      namespaceApiUrl: blazegraphNamespaceApiUrlFromSparqlEndpoint(endpoint),
       requestTimeoutMs: 10_000,
     });
     // Wallet locks and journals use fixed graph names. Own an entire fresh namespace so
     // setup and teardown cannot touch another publisher's state in the supplied endpoint.
-    expect(new URL(manager.sparqlUrl(namespace)).pathname).not.toBe(new URL(endpoint!).pathname);
+    expect(new URL(manager.sparqlUrl(namespace)).pathname).not.toBe(new URL(endpoint).pathname);
     handles = await manager.acquireMany([namespace]);
     store = new BlazegraphStore(handles[0]!.sparqlUrl, { timeout: 10_000 });
   }, 30_000);

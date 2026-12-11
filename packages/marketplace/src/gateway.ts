@@ -78,7 +78,7 @@ import {
 } from '@origintrail-official/dkg-chain';
 import { NO_FX, type Fx } from './config.js';
 import type { BuyerLedger } from './buyer-ledger.js';
-import { exposureOf, isKept, type HeldReceipt, type OpenReceipt, type UnresolvedReceipt } from './gateway-book.js';
+import { exposureOf, isKept, SOFT_CEILING_PERCENT, type HeldReceipt, type OpenReceipt, type UnresolvedReceipt } from './gateway-book.js';
 import { CallerGone, Turns, TurnsFull, type TurnLimits } from './gateway-turns.js';
 import type { AccessKey, AccessKeys } from './keys.js';
 import { serviceIdOf } from './offers.js';
@@ -108,8 +108,6 @@ import {
   type ServeUsage,
 } from './wire.js';
 
-/** Calls stop at this share of a budget's value. */
-const SOFT_CEILING_PERCENT = 95n;
 /** How long a request may wait for its seller. */
 const REQUEST_LIFETIME_SECONDS = 600;
 /**
@@ -271,11 +269,18 @@ export class Gateway {
   private domain: MarketplaceDomain | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
   private ticking: Promise<void> | undefined;
+  /**
+   * Settled once a tick has looked which of the running epoch's calls landed: the ledger's calls not seen landed
+   * are then those that had not. Until then, after a start, it holds every call.
+   */
+  readonly looked: Promise<void>;
+  private seenLanded!: () => void;
 
   constructor(private readonly deps: GatewayDeps) {
     this.ledger = deps.keys.ledger;
     this.turns = new Turns(deps.turns);
     this.clock = deps.clock ?? Date.now;
+    this.looked = new Promise((resolve) => { this.seenLanded = resolve; });
   }
 
   /** The access keys callers present. */
@@ -361,14 +366,27 @@ export class Gateway {
    */
   async tick(): Promise<void> {
     const { epoch } = await this.deps.chain.getEpochTimes();
-    const open = this.ledger.unlandedOf(epoch);
-    const used = await this.usedOf(open);
-    for (const r of open) if (used.has(r.callId)) this.ledger.landed(r);
+    await this.landedIn(epoch);
     // An ended epoch takes no more receipts: what did not land by then never will.
     const ended = this.ledger.keyHeldBefore(epoch);
     const landed = await this.usedOf(ended);
     for (const r of ended) if (!landed.has(r.callId)) this.ledger.releaseCall(r);
     for (const e of this.ledger.epochsBefore(epoch - 1)) await this.finalize(e);
+  }
+
+  /**
+   * Which of the running epoch's calls landed, read now from their nonces: the job's first step, and what the buyer
+   * has the gateway do before it decides an automatic top-up, so a call that landed since the job looked counts once.
+   */
+  async look(): Promise<void> {
+    await this.landedIn((await this.deps.chain.getEpochTimes()).epoch);
+  }
+
+  private async landedIn(epoch: number): Promise<void> {
+    const open = this.ledger.unlandedOf(epoch);
+    const used = await this.usedOf(open);
+    for (const r of open) if (used.has(r.callId)) this.ledger.landed(r);
+    this.seenLanded();
   }
 
   /**

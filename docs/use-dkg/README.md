@@ -27,6 +27,7 @@ Use these routes when you want a node running, an agent connected, memory operat
 | Import, export, and verify OKF bundles | [OKF Import, Export, and Verify](okf.md) |
 | Fund testnet wallets | [Funding](funding.md) |
 | Manage Publishing Conviction Accounts | [Publishing Conviction](publishing-conviction.md) |
+| Pay for marketplace services: monthly amounts and automatic top-ups | [Paying for Marketplace Services](marketplace-buying.md) |
 | Configure relays and peer reachability | [Relays and Peers](relays-and-peers.md) |
 | Bootstrap an edge's registry index from network relays or pinned cores | [Authority Index Snapshots](authority-index-snapshots.md) |
 | Choose and configure a store backend | [Storage Backends](storage-sparql-http.md) |

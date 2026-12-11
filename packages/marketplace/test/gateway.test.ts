@@ -690,17 +690,51 @@ describe('landing, reconciliation and pruning', () => {
     expect(await restarted.reconciliation(epoch)).toEqual({ epoch, final: true, rows });
   });
 
-  it('runs its job at start and on a timer, and logs a tick that fails', async () => {
+  it('runs its job at start and on a timer, and logs a tick that fails, which has not looked which calls landed', async () => {
     await setUp();
     const logs: string[] = [];
     const job = new Gateway({ ...gatewayDeps, log: (m) => logs.push(m) });
     await job.load();
+    let looked = false;
+    void job.looked.then(() => { looked = true; });
     vi.spyOn(chain, 'getEpochTimes').mockRejectedValueOnce(new Error('socket hang up'));
     job.start(3_600);
     job.start(3_600);
     await vi.waitFor(() => expect(logs).toEqual([expect.stringMatching(/gateway tick failed: socket hang up/)]));
+    expect(looked).toBe(false);
+    await job.tick();
+    await job.looked;
+    expect(looked).toBe(true);
     await job.stop();
     await job.stop();
+  });
+
+  it('has looked which calls landed only once a tick has read their nonces', async () => {
+    await setUp();
+    expect((await call()).status).toBe(200);
+    let looked = false;
+    void gateway.looked.then(() => { looked = true; });
+    vi.spyOn(chain, 'nonceWord').mockRejectedValueOnce(new Error('socket hang up'));
+    await expect(gateway.tick()).rejects.toThrow('socket hang up');
+    expect(looked).toBe(false);
+    await gateway.tick();
+    await gateway.looked;
+    expect(looked).toBe(true);
+  });
+
+  it('looks which calls landed when asked, the first step of its tick, without the rest of it', async () => {
+    // 1,000 wei: the soft ceiling is 950, and a call costs 120 and may cost 620.
+    await setUp(1_000n);
+    expect((await call()).status).toBe(200);
+    expect((await call()).status).toBe(200);
+    laterBy(31);
+    await landAll();
+    expect(body(await call()).error.code).toBe('soft_ceiling');
+    const tick = vi.spyOn(gateway, 'tick');
+    await gateway.look();
+    // The two that landed leave the held value: a call fits again.
+    expect((await call()).status).toBe(200);
+    expect(tick).not.toHaveBeenCalled();
   });
 
   it('keeps a revocation when it folds the keys', async () => {

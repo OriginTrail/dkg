@@ -88,21 +88,21 @@ describe('node runtime preflight', () => {
 
 describe('node security advisory', () => {
   it('flags releases older than the patched one on each supported line', () => {
-    expect(nodeSecurityAdvisory('v22.23.4')).toContain('Upgrade to Node.js 22.23.5 or later');
+    expect(nodeSecurityAdvisory('v22.23.5')).toContain('Upgrade to Node.js 22.24.0 or later');
     expect(nodeSecurityAdvisory('v22.13.0')).toContain(`missing the ${NODE_SECURITY_RELEASE_DATE} Node.js security release`);
     expect(nodeSecurityAdvisory('v22.13.0')).toContain(NODE_SECURITY_ADVISORY_URL);
-    expect(nodeSecurityAdvisory('v24.22.2')).toContain('24.22.3');
-    expect(nodeSecurityAdvisory('v24.22.1')).toContain('24.22.3');
-    expect(nodeSecurityAdvisory('v24.9.5')).toContain('24.22.3');
-    expect(nodeSecurityAdvisory('v26.13.0')).toContain('26.13.1');
-    expect(nodeSecurityAdvisory('v26.12.1')).toContain('26.13.1');
+    expect(nodeSecurityAdvisory('v24.23.0')).toContain('24.24.0');
+    expect(nodeSecurityAdvisory('v24.22.3')).toContain('24.24.0');
+    expect(nodeSecurityAdvisory('v24.9.5')).toContain('24.24.0');
+    expect(nodeSecurityAdvisory('v26.14.0')).toContain('26.15.0');
+    expect(nodeSecurityAdvisory('v26.13.1')).toContain('26.15.0');
   });
 
-  it('pins the 2026-11-11 security release on every supported line', () => {
-    expect(NODE_SECURITY_RELEASES).toEqual({ 22: '22.23.5', 24: '24.22.3', 26: '26.13.1' });
-    expect(NODE_SECURITY_RELEASE_DATE).toBe('2026-11-11');
+  it('pins the 2026-12-09 security release on every supported line', () => {
+    expect(NODE_SECURITY_RELEASES).toEqual({ 22: '22.24.0', 24: '24.24.0', 26: '26.15.0' });
+    expect(NODE_SECURITY_RELEASE_DATE).toBe('2026-12-09');
     expect(NODE_SECURITY_ADVISORY_URL).toBe(
-      'https://nodejs.org/en/blog/vulnerability/november-2026-security-releases',
+      'https://nodejs.org/en/blog/vulnerability/december-2026-security-releases',
     );
   });
 
@@ -110,17 +110,19 @@ describe('node security advisory', () => {
     for (const release of Object.values(NODE_SECURITY_RELEASES)) {
       expect(nodeSecurityAdvisory(`v${release}`)).toBeNull();
     }
-    expect(nodeSecurityAdvisory('v22.24.0')).toBeNull();
-    expect(nodeSecurityAdvisory('v24.22.10')).toBeNull();
-    expect(nodeSecurityAdvisory('v26.13.2')).toBeNull();
-    expect(nodeSecurityAdvisory('v26.14.0')).toBeNull();
+    expect(nodeSecurityAdvisory('v22.24.1')).toBeNull();
+    expect(nodeSecurityAdvisory('v24.24.10')).toBeNull();
+    // Numeric, not string, comparison: minor 100 is newer than minor 24.
+    expect(nodeSecurityAdvisory('v24.100.0')).toBeNull();
+    expect(nodeSecurityAdvisory('v26.15.1')).toBeNull();
+    expect(nodeSecurityAdvisory('v26.16.0')).toBeNull();
   });
 
   it('calls out end-of-life lines and leaves newer lines and unparsable versions alone', () => {
     for (const version of ['v20.19.2', 'v23.11.0', 'v25.1.0']) {
       expect(nodeSecurityAdvisory(version)).toContain('end-of-life');
     }
-    expect(nodeSecurityAdvisory('v23.11.0')).toContain('22.23.5+, 24.22.3+ or 26.13.1+');
+    expect(nodeSecurityAdvisory('v23.11.0')).toContain('22.24.0+, 24.24.0+ or 26.15.0+');
     expect(nodeSecurityAdvisory('v28.0.0')).toBeNull();
     expect(nodeSecurityAdvisory('unknown')).toBeNull();
   });
@@ -130,13 +132,13 @@ describe('node security advisory', () => {
     const sqlite = vi.fn(() => ({ DatabaseSync: class {} }));
     expect(assertNodeRuntimeSupported(log, { version: 'v22.20.0', getBuiltinModule: sqlite })).toBe(true);
     expect(log).toHaveBeenCalledTimes(1);
-    expect(log).toHaveBeenCalledWith(expect.stringMatching(/^WARNING: .*22\.23\.5/));
+    expect(log).toHaveBeenCalledWith(expect.stringMatching(/^WARNING: .*22\.24\.0/));
 
     // Releases from before the latest security release now warn too.
     const stale: ReadonlyArray<readonly [string, string]> = [
-      ['v22.23.4', '22.23.5'],
-      ['v24.22.2', '24.22.3'],
-      ['v26.13.0', '26.13.1'],
+      ['v22.23.5', '22.24.0'],
+      ['v24.23.0', '24.24.0'],
+      ['v26.14.0', '26.15.0'],
     ];
     for (const [version, patched] of stale) {
       log.mockClear();
@@ -145,7 +147,7 @@ describe('node security advisory', () => {
       expect(log).toHaveBeenCalledWith(expect.stringContaining(`Upgrade to Node.js ${patched} or later`));
     }
 
-    for (const version of ['v22.23.5', 'v24.22.3', 'v26.13.1']) {
+    for (const version of ['v22.24.0', 'v24.24.0', 'v26.15.0']) {
       log.mockClear();
       expect(assertNodeRuntimeSupported(log, { version, getBuiltinModule: sqlite })).toBe(true);
       expect(log).not.toHaveBeenCalled();
@@ -163,10 +165,10 @@ describe('node security advisory', () => {
       check: 'node-security',
       severity: 'warning',
       subject: 'v22.20.0',
-      details: { patchedReleases: { 22: '22.23.5', 24: '24.22.3', 26: '26.13.1' } },
+      details: { patchedReleases: { 22: '22.24.0', 24: '24.24.0', 26: '26.15.0' } },
     });
     expect(runNodeSecurityCheck(stateFor({
-      nodeVersion: 'v24.22.3',
+      nodeVersion: 'v24.24.0',
       nodeSqliteAvailable: true,
       probe: 'getBuiltinModule',
     }))).toEqual([]);
