@@ -22,28 +22,27 @@ import { proveRegisteredPrivateEmptyVmV1 } from './rfc64/registered-private-empt
  * An attempt that proved nothing grants nothing, and says only when it is worth
  * making again. The proof below still needs every condition on every attempt.
  *
- * - `retryable`: the cause passes in moments; the caller may ask again within
+ * - `soon`: the cause passes in moments; the caller may ask again within
  *   its own deadline.
- * - `final`: nothing a later attempt can see changes the answer.
- * - neither: not soon, but a later attempt may answer differently.
+ * - `never`: nothing a later attempt can see changes the answer.
+ * - `later`: a later settlement may answer differently.
  *
  * `stage` says where the attempt ended, for the settlement's log line.
  */
 export type RegisteredPrivateEmptyVmAttemptV1 =
   | {
       readonly proven: false;
-      readonly retryable?: boolean;
-      readonly final?: boolean;
+      readonly retry: 'soon' | 'later' | 'never';
       readonly stage?: string;
     }
   | { readonly proven: true; readonly metadataRevision: string; readonly onChainId: bigint };
 
-export const UNPROVEN_PRIVATE_EMPTY_VM = { proven: false } as const;
-export const RETRYABLE_PRIVATE_EMPTY_VM = { proven: false, retryable: true } as const;
+export const UNPROVEN_PRIVATE_EMPTY_VM = { proven: false, retry: 'later' } as const;
+export const RETRYABLE_PRIVATE_EMPTY_VM = { proven: false, retry: 'soon' } as const;
 
-const unproven = (stage: string, disposition?: 'retryable' | 'final'): RegisteredPrivateEmptyVmAttemptV1 => {
+const unproven = (stage: string, retry: 'soon' | 'later' | 'never' = 'later'): RegisteredPrivateEmptyVmAttemptV1 => {
   tracePrivateEmptyVm(stage);
-  return { proven: false, stage, ...(disposition === undefined ? {} : { [disposition]: true }) };
+  return { proven: false, stage, retry };
 };
 
 /** Finalized-read failures that say the endpoints could not answer, not what the chain holds. */
@@ -108,46 +107,46 @@ export async function attemptRegisteredPrivateEmptyVmV1(
   try {
     if (signal?.aborted) return UNPROVEN_PRIVATE_EMPTY_VM;
     const caller = callerAgentAddress.toLowerCase();
-    if (!ethers.isAddress(caller) || !bindings.isSubscribed()) return unproven('not-subscribed', 'final');
+    if (!ethers.isAddress(caller) || !bindings.isSubscribed()) return unproven('not-subscribed', 'never');
     const metadataRevision = bindings.readMetadataRevision();
     const confirmedBefore = await agent.hasConfirmedMetaState(contextGraphId, { signal }).catch(() => false);
-    if (!confirmedBefore) return unproven('metadata-not-yet-confirmed', 'retryable');
+    if (!confirmedBefore) return unproven('metadata-not-yet-confirmed', 'soon');
     const privateBefore = await agent.isPrivateContextGraph(contextGraphId).catch(() => undefined);
-    if (privateBefore === undefined) return unproven('private-policy-unavailable', 'retryable');
-    if (!privateBefore) return unproven('not-private', 'final');
+    if (privateBefore === undefined) return unproven('private-policy-unavailable', 'soon');
+    if (!privateBefore) return unproven('not-private', 'never');
     if (bindings.readMetadataRevision() !== metadataRevision) {
-      return unproven('metadata-not-stable-before-proof', 'retryable');
+      return unproven('metadata-not-stable-before-proof', 'soon');
     }
     const before = await agent.resolveContextGraphSubscriptionBootstrapAuthority(contextGraphId, {
       callerAgentAddress: caller, allowSubscriptionFallback: false, signal,
     });
-    if (before.outcome === 'unavailable') return unproven('authority-unavailable-before-proof', 'retryable');
+    if (before.outcome === 'unavailable') return unproven('authority-unavailable-before-proof', 'soon');
     if (before.outcome !== 'allowed' || before.source !== 'registered-chain'
       || before.onChainId === undefined || before.registration === 'unregistered') {
       // Without the curator's approval this answer is the caller's. With it, the
       // approval can have reached this node before the chain's roster reached its
       // index, and only asking again tells the two apart. A graph that is not
       // registered may stay so, so that answer waits for the later attempts.
-      if (!bindings.holdsLocalApproval()) return unproven('authority-not-registered-allowed', 'final');
-      return unproven('authority-not-registered-allowed', before.registration === 'unregistered' ? undefined : 'retryable');
+      if (!bindings.holdsLocalApproval()) return unproven('authority-not-registered-allowed', 'never');
+      return unproven('authority-not-registered-allowed', before.registration === 'unregistered' ? undefined : 'soon');
     }
     const chainConfig = bindings.readChainConfig();
     if (chainConfig === undefined || !bindings.hasAuthorityReader()) {
-      return unproven('chain-capability-absent', 'final');
+      return unproven('chain-capability-absent', 'never');
     }
     const endpoints = resolveRpcUrls(chainConfig.rpcUrl ?? '', chainConfig.rpcUrls);
-    if (endpoints.length === 0) return unproven('rpc-endpoints-absent', 'final');
+    if (endpoints.length === 0) return unproven('rpc-endpoints-absent', 'never');
     // The adapter's own reading of a configured chain: a decimal id behind any
     // namespace. The network files name theirs `base:8453`, `gnosis:100`, and
     // so on; only a local chain is `evm:31337`.
     const configuredChainId = numericChainIdOf(chainConfig.chainId);
     if ((chainConfig.chainId !== undefined && configuredChainId === undefined)
       || !ethers.isAddress(chainConfig.hubAddress)) {
-      return unproven('chain-binding-absent', 'final');
+      return unproven('chain-binding-absent', 'never');
     }
     const adapterChainId = await bindings.readAdapterEvmChainId();
     if (configuredChainId !== undefined && configuredChainId !== adapterChainId) {
-      return unproven('chain-binding-mismatch', 'final');
+      return unproven('chain-binding-mismatch', 'never');
     }
     const chainId = adapterChainId.toString();
     // Normalize external bindings once. The registry supplies the graph name;
@@ -157,7 +156,7 @@ export async function attemptRegisteredPrivateEmptyVmV1(
     assertCanonicalEvmAddress(caller);
     assertCanonicalEvmAddress(hubAddress);
     const indexAbsent = () => unproven(
-      'indexed-private-authority-absent', bindings.holdsLocalApproval() ? 'retryable' : undefined,
+      'indexed-private-authority-absent', bindings.holdsLocalApproval() ? 'soon' : undefined,
     );
     const registered = await agent.readRfc64RegisteredAuthoritySnapshotV1(contextGraphId, signal);
     if (registered === null || registered.expectedOnChainId !== before.onChainId) return indexAbsent();
@@ -185,11 +184,11 @@ export async function attemptRegisteredPrivateEmptyVmV1(
       }),
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(45_000)]) : AbortSignal.timeout(45_000),
     });
-    if (proof === 'not-empty') return unproven('finalized-not-empty', 'final');
+    if (proof === 'not-empty') return unproven('finalized-not-empty', 'never');
     if (proof !== 'proven') return unproven('finalized-zero-proof-false');
     return { proven: true, metadataRevision, onChainId: before.onChainId };
   } catch (error) {
     const stage = `proof-error:${error instanceof Error ? error.name : 'unknown'}`;
-    return unproven(stage, !signal?.aborted && isTransientAttemptFailure(error) ? 'retryable' : undefined);
+    return unproven(stage, !signal?.aborted && isTransientAttemptFailure(error) ? 'soon' : undefined);
   }
 }

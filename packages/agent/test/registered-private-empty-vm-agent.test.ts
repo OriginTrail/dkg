@@ -238,7 +238,7 @@ describe('registered private empty-VM agent guard', () => {
     const state = fixture();
     const commit = vi.fn();
     state.isPrivate.mockResolvedValueOnce(true).mockRejectedValueOnce(new Error('policy unavailable'));
-    expect(await complete(state.agent, commit)).toMatchObject({ proven: false });
+    expect(await complete(state.agent, commit)).toMatchObject({ proven: false, retry: 'later' });
     expect(commit).not.toHaveBeenCalled();
   });
 
@@ -311,7 +311,7 @@ describe('registered private empty-VM agent guard', () => {
     state.authority.mockResolvedValueOnce({
       outcome: 'denied', source: 'registered-chain', onChainId: 3n,
     });
-    expect(await complete(state.agent)).toMatchObject({ proven: false });
+    expect(await complete(state.agent)).toMatchObject({ proven: false, retry: 'never' });
     expect(mocks.proof).not.toHaveBeenCalled();
   });
 
@@ -319,7 +319,7 @@ describe('registered private empty-VM agent guard', () => {
     const state = fixture();
     vi.mocked(state.agent.hasConfirmedMetaState).mockResolvedValueOnce(false);
     const commit = vi.fn();
-    expect(await complete(state.agent, commit)).toMatchObject({ proven: false, retryable: true });
+    expect(await complete(state.agent, commit)).toMatchObject({ proven: false, retry: 'soon' });
     expect(state.authority).toHaveBeenCalledOnce();
     expect(state.authority).toHaveBeenCalledWith(CG, expect.objectContaining({ freshness: 'live' }));
     expect(mocks.proof).not.toHaveBeenCalled();
@@ -332,8 +332,8 @@ describe('registered private empty-VM agent guard', () => {
     state.authority.mockResolvedValueOnce({ outcome: 'denied' });
     const commit = vi.fn();
     const denial = await complete(state.agent, commit);
-    expect(denial).toMatchObject({ proven: false });
-    if (!denial.proven) expect(denial.retryable).not.toBe(true);
+    expect(denial).toMatchObject({ proven: false, retry: 'never' });
+    if (!denial.proven) expect(denial.retry === 'soon').not.toBe(true);
     expect(state.authority).toHaveBeenCalledOnce();
     expect(commit).not.toHaveBeenCalled();
   });
@@ -342,11 +342,11 @@ describe('registered private empty-VM agent guard', () => {
     const state = fixture();
     const commit = vi.fn();
     state.authority.mockResolvedValueOnce({ outcome: 'unavailable' });
-    expect(await complete(state.agent, commit)).toMatchObject({ proven: false, retryable: true });
+    expect(await complete(state.agent, commit)).toMatchObject({ proven: false, retry: 'soon' });
     state.authority.mockResolvedValueOnce({ outcome: 'denied' });
     const denial = await complete(state.agent, commit);
-    expect(denial).toMatchObject({ proven: false });
-    if (!denial.proven) expect(denial.retryable).not.toBe(true);
+    expect(denial).toMatchObject({ proven: false, retry: 'never' });
+    if (!denial.proven) expect(denial.retry === 'soon').not.toBe(true);
     expect(mocks.proof).not.toHaveBeenCalled();
     expect(commit).not.toHaveBeenCalled();
   });
@@ -359,7 +359,7 @@ describe('registered private empty-VM agent guard', () => {
       state.invalidateMetadata();
       return true;
     });
-    expect(await complete(state.agent)).toMatchObject({ proven: false, retryable: true });
+    expect(await complete(state.agent)).toMatchObject({ proven: false, retry: 'soon' });
     expect(state.authority).toHaveBeenCalledTimes(2);
     expect(state.authority).toHaveBeenCalledWith(CG, expect.objectContaining({ freshness: 'live' }));
     expect(mocks.proof).not.toHaveBeenCalled();
@@ -507,7 +507,7 @@ describe('registered private empty-VM agent guard', () => {
       expect(refusal).toBeInstanceOf(Error);
       mocks.proof.mockRejectedValueOnce(refusal);
       const commit = vi.fn();
-      expect(await complete(state.agent, commit)).toMatchObject({ proven: false, retryable: true });
+      expect(await complete(state.agent, commit)).toMatchObject({ proven: false, retry: 'soon' });
       expect(commit).not.toHaveBeenCalled();
     } finally {
       release();
@@ -520,7 +520,7 @@ describe('registered private empty-VM agent guard', () => {
     const state = fixture();
     const commit = vi.fn();
     mocks.proof.mockResolvedValueOnce('unproven');
-    expect(await complete(state.agent, commit)).toMatchObject({ proven: false });
+    expect(await complete(state.agent, commit)).toMatchObject({ proven: false, retry: 'later' });
     expect(mocks.proof).toHaveBeenCalledTimes(1);
     expect(commit).not.toHaveBeenCalled();
   });
@@ -542,8 +542,7 @@ describe('registered private empty-VM agent guard', () => {
       inspection: expect.objectContaining({
         kind: 'current', authority: { outcome: 'denied' },
       }),
-      proven: false,
-      final: true,
+      proven: false, retry: 'never',
       stage: 'authority-denied',
     });
   });
@@ -572,7 +571,7 @@ describe('registered private empty-VM agent guard', () => {
       state.invalidateMetadata();
       return 'proven';
     });
-    expect(await complete(state.agent, commit)).toMatchObject({ proven: false, retryable: true });
+    expect(await complete(state.agent, commit)).toMatchObject({ proven: false, retry: 'soon' });
     expect(commit).not.toHaveBeenCalled();
   });
 
@@ -580,7 +579,7 @@ describe('registered private empty-VM agent guard', () => {
     const state = fixture();
     const commit = vi.fn();
     state.isPrivate.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
-    expect(await complete(state.agent, commit)).toMatchObject({ proven: false });
+    expect(await complete(state.agent, commit)).toMatchObject({ proven: false, retry: 'later' });
     expect(mocks.proof).toHaveBeenCalledTimes(1);
     expect(commit).not.toHaveBeenCalled();
   });
@@ -600,7 +599,7 @@ describe('registered private empty-VM agent guard', () => {
       }
       return true;
     });
-    expect(await complete(state.agent, commit)).toMatchObject({ proven: false });
+    expect(await complete(state.agent, commit)).toMatchObject({ proven: false, retry: 'later' });
     expect(commit).not.toHaveBeenCalled();
   });
 
@@ -617,7 +616,7 @@ describe('registered private empty-VM agent guard', () => {
       removedOnChain = true;
       return 'proven';
     });
-    expect(await complete(state.agent, commit)).toMatchObject({ proven: false });
+    expect(await complete(state.agent, commit)).toMatchObject({ proven: false, retry: 'later' });
     expect(state.authority).toHaveBeenCalledWith(CG, expect.objectContaining({ freshness: 'live' }));
     expect(commit).not.toHaveBeenCalled();
   });
@@ -667,7 +666,7 @@ describe('registered private empty-VM agent guard', () => {
       deadline.abort();
       return 'proven';
     });
-    expect(await complete(state.agent, commit, deadline.signal)).toMatchObject({ proven: false });
+    expect(await complete(state.agent, commit, deadline.signal)).toMatchObject({ proven: false, retry: 'later' });
     expect(commit).not.toHaveBeenCalled();
     expect(state.authority).toHaveBeenCalledWith(CG, expect.objectContaining({ signal: deadline.signal }));
     expect(state.chainSnapshot).toHaveBeenCalledWith(CG, deadline.signal);
@@ -693,7 +692,7 @@ describe('registered private empty-VM agent guard', () => {
       mocks.proof.mockRejectedValueOnce(failure());
       const commit = vi.fn();
       const end = await complete(state.agent, commit);
-      expect(end).toMatchObject({ proven: false, retryable: true });
+      expect(end).toMatchObject({ proven: false, retry: 'soon' });
       expect(commit).not.toHaveBeenCalled();
     });
 
@@ -701,10 +700,10 @@ describe('registered private empty-VM agent guard', () => {
       const state = fixture();
       state.isPrivate.mockRejectedValueOnce(new Error('store unavailable'));
       expect(await complete(state.agent)).toMatchObject({
-        proven: false, retryable: true, stage: 'private-policy-unavailable',
+        proven: false, retry: 'soon', stage: 'private-policy-unavailable',
       });
       state.chainSnapshot.mockRejectedValueOnce(new StoreOperationTimeoutError({ backend: 'store', operation: 'query', timeoutMs: 1_000 }));
-      expect(await complete(state.agent)).toMatchObject({ proven: false, retryable: true });
+      expect(await complete(state.agent)).toMatchObject({ proven: false, retry: 'soon' });
       expect(mocks.proof).not.toHaveBeenCalled();
     });
 
@@ -718,9 +717,9 @@ describe('registered private empty-VM agent guard', () => {
       const state = fixture();
       mocks.proof.mockRejectedValueOnce(failure());
       const end = await complete(state.agent);
-      expect(end).toMatchObject({ proven: false });
+      expect(end).toMatchObject({ proven: false, retry: 'later' });
       if (!end.proven) {
-        expect(end.retryable).not.toBe(true);
+        expect(end.retry === 'soon').not.toBe(true);
         expect(end.final).not.toBe(true);
         expect(end.stage).toMatch(/^proof-error:/);
       }
@@ -734,9 +733,9 @@ describe('registered private empty-VM agent guard', () => {
         throw new RpcRequestGovernorQueueFullError(10);
       });
       const end = await complete(state.agent, () => undefined, deadline.signal);
-      expect(end).toMatchObject({ proven: false });
+      expect(end).toMatchObject({ proven: false, retry: 'later' });
       if (!end.proven) {
-        expect(end.retryable).not.toBe(true);
+        expect(end.retry === 'soon').not.toBe(true);
         expect(end.final).not.toBe(true);
       }
     });
@@ -746,7 +745,7 @@ describe('registered private empty-VM agent guard', () => {
       mocks.proof.mockResolvedValueOnce('not-empty');
       const commit = vi.fn();
       expect(await complete(state.agent, commit)).toMatchObject({
-        proven: false, final: true, stage: 'finalized-not-empty',
+        proven: false, retry: 'never', stage: 'finalized-not-empty',
       });
       expect(commit).not.toHaveBeenCalled();
     });
@@ -755,9 +754,9 @@ describe('registered private empty-VM agent guard', () => {
       const state = fixture();
       mocks.proof.mockResolvedValueOnce('unproven');
       const end = await complete(state.agent);
-      expect(end).toMatchObject({ proven: false, stage: 'finalized-zero-proof-false' });
+      expect(end).toMatchObject({ proven: false, retry: 'later', stage: 'finalized-zero-proof-false' });
       if (!end.proven) {
-        expect(end.retryable).not.toBe(true);
+        expect(end.retry === 'soon').not.toBe(true);
         expect(end.final).not.toBe(true);
       }
     });
@@ -773,8 +772,8 @@ describe('registered private empty-VM agent guard', () => {
       });
       const attempt = await preparation.inspectAndCommit({ inspectMetadata: true }, (end) => end);
       expect(attempt.proven).toBe(false);
-      if (stage === 'not-private') expect(attempt).toMatchObject({ final: true, stage });
-      else expect(attempt).toMatchObject({ proven: false });
+      if (stage === 'not-private') expect(attempt).toMatchObject({ retry: 'never', stage });
+      else expect(attempt).toMatchObject({ proven: false, retry: 'later' });
     });
   });
 
@@ -794,9 +793,9 @@ describe('registered private empty-VM agent guard', () => {
       approved(state);
       state.authority.mockResolvedValue(UNREGISTERED as never);
       const end = await complete(state.agent);
-      expect(end).toMatchObject({ proven: false, stage: 'authority-not-registered-allowed' });
+      expect(end).toMatchObject({ proven: false, retry: 'later', stage: 'authority-not-registered-allowed' });
       if (!end.proven) {
-        expect(end.retryable).not.toBe(true);
+        expect(end.retry === 'soon').not.toBe(true);
         expect(end.final).not.toBe(true);
       }
       expect(mocks.proof).not.toHaveBeenCalled();
@@ -805,7 +804,7 @@ describe('registered private empty-VM agent guard', () => {
     it('without the approval, a graph that is not registered is that caller\'s answer', async () => {
       const state = fixture();
       state.authority.mockResolvedValue(UNREGISTERED as never);
-      expect(await complete(state.agent)).toMatchObject({ proven: false, final: true });
+      expect(await complete(state.agent)).toMatchObject({ proven: false, retry: 'never' });
     });
 
     it.each(notSettled)('asks again when the authority is %s, and proves nothing', async (_label, decision) => {
@@ -814,7 +813,7 @@ describe('registered private empty-VM agent guard', () => {
       state.authority.mockResolvedValue(decision as never);
       const commit = vi.fn();
       expect(await complete(state.agent, commit)).toMatchObject({
-        proven: false, retryable: true, stage: 'authority-not-registered-allowed',
+        proven: false, retry: 'soon', stage: 'authority-not-registered-allowed',
       });
       expect(mocks.proof).not.toHaveBeenCalled();
       expect(commit).not.toHaveBeenCalled();
@@ -823,7 +822,7 @@ describe('registered private empty-VM agent guard', () => {
     it.each(notSettled)('without the approval, %s is that caller\'s answer', async (_label, decision) => {
       const state = fixture();
       state.authority.mockResolvedValue(decision as never);
-      expect(await complete(state.agent)).toMatchObject({ proven: false, final: true });
+      expect(await complete(state.agent)).toMatchObject({ proven: false, retry: 'never' });
       expect(mocks.proof).not.toHaveBeenCalled();
     });
 
@@ -831,7 +830,7 @@ describe('registered private empty-VM agent guard', () => {
       const state = fixture();
       approved(state, `0x${'99'.repeat(20)}`);
       state.authority.mockResolvedValue({ outcome: 'denied' } as never);
-      expect(await complete(state.agent)).toMatchObject({ proven: false, final: true });
+      expect(await complete(state.agent)).toMatchObject({ proven: false, retry: 'never' });
     });
 
     it('asks again when the indexed authority is missing or does not match', async () => {
@@ -839,14 +838,14 @@ describe('registered private empty-VM agent guard', () => {
       approved(state);
       state.chainSnapshot.mockResolvedValueOnce(null as never);
       expect(await complete(state.agent)).toMatchObject({
-        proven: false, retryable: true, stage: 'indexed-private-authority-absent',
+        proven: false, retry: 'soon', stage: 'indexed-private-authority-absent',
       });
       state.chainSnapshot.mockResolvedValueOnce({
         expectedNameHash: NAME_HASH, expectedOnChainId: 3n,
         snapshot: { chainId: '31337', contextGraphId: '3', active: true, accessPolicy: 0, governanceContract: `0x${'22'.repeat(20)}`, nameHash: NAME_HASH },
       } as never);
       expect(await complete(state.agent)).toMatchObject({
-        proven: false, retryable: true, stage: 'indexed-private-authority-absent',
+        proven: false, retry: 'soon', stage: 'indexed-private-authority-absent',
       });
       expect(mocks.proof).not.toHaveBeenCalled();
     });
@@ -855,9 +854,9 @@ describe('registered private empty-VM agent guard', () => {
       const state = fixture();
       state.chainSnapshot.mockResolvedValueOnce(null as never);
       const end = await complete(state.agent);
-      expect(end).toMatchObject({ proven: false, stage: 'indexed-private-authority-absent' });
+      expect(end).toMatchObject({ proven: false, retry: 'later', stage: 'indexed-private-authority-absent' });
       if (!end.proven) {
-        expect(end.retryable).not.toBe(true);
+        expect(end.retry === 'soon').not.toBe(true);
         expect(end.final).not.toBe(true);
       }
     });
@@ -867,7 +866,7 @@ describe('registered private empty-VM agent guard', () => {
       approved(state);
       state.authority.mockResolvedValue({ outcome: 'denied' } as never);
       const commit = vi.fn();
-      expect(await complete(state.agent, commit)).toMatchObject({ proven: false, retryable: true });
+      expect(await complete(state.agent, commit)).toMatchObject({ proven: false, retry: 'soon' });
       expect(commit).not.toHaveBeenCalled();
     });
 
@@ -878,7 +877,7 @@ describe('registered private empty-VM agent guard', () => {
         .mockResolvedValueOnce({ outcome: 'denied' } as never);
       const commit = vi.fn();
       const end = await complete(state.agent, commit);
-      expect(end).toMatchObject({ proven: false, stage: 'post-proof-authority-changed' });
+      expect(end).toMatchObject({ proven: false, retry: 'later', stage: 'post-proof-authority-changed' });
       expect(commit).not.toHaveBeenCalled();
       expect(mocks.proof).toHaveBeenCalledOnce();
     });

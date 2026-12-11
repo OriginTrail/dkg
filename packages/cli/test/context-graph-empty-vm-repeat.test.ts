@@ -26,8 +26,8 @@ const INSPECTION = {
   authority: CANDIDATE,
 } as const;
 
-type ProofAnswer = { proven: true } | { proven: false; retryable?: boolean; final?: boolean; stage?: string };
-const TRY_LATER: ProofAnswer = { proven: false, stage: 'finalized-zero-proof-false' };
+type ProofAnswer = { proven: true } | { proven: false; retry: 'soon' | 'later' | 'never'; stage?: string };
+const TRY_LATER: ProofAnswer = { proven: false, retry: 'later', stage: 'finalized-zero-proof-false' };
 
 /** A member's node as the settlement sees it: subscribed, unsynced, with a scripted proof. */
 function memberNode(answer: (attempt: number, signal?: AbortSignal) => ProofAnswer | Promise<ProofAnswer> = () => TRY_LATER) {
@@ -148,7 +148,7 @@ describe('the repeat of the empty-VM proof', () => {
     let metadataArrived = false;
     const node = memberNode(() => (metadataArrived
       ? { proven: true }
-      : { proven: false, stage: 'finalized-zero-proof-false' }));
+      : { proven: false, retry: 'later', stage: 'finalized-zero-proof-false' }));
     expect(await node.settleAfterJoin()).toBe(false);
     await fireRepeat();
     expect(node.subscription().synced).toBe(false);
@@ -163,7 +163,7 @@ describe('the repeat of the empty-VM proof', () => {
   });
 
   it('makes one pass per repeat, leaving a transient answer to its schedule', async () => {
-    const node = memberNode((attempt) => (attempt === 1 ? TRY_LATER : { proven: false, retryable: true, stage: 'proof-error:TimeoutError' }));
+    const node = memberNode((attempt) => (attempt === 1 ? TRY_LATER : { proven: false, retry: 'soon', stage: 'proof-error:TimeoutError' }));
     await node.settleAfterJoin();
 
     await fireRepeat();
@@ -207,7 +207,7 @@ describe('the repeat of the empty-VM proof', () => {
   });
 
   it('ends on an attempt that answers finally', async () => {
-    const node = memberNode((attempt) => (attempt === 1 ? TRY_LATER : { proven: false, final: true, stage: 'finalized-not-empty' }));
+    const node = memberNode((attempt) => (attempt === 1 ? TRY_LATER : { proven: false, retry: 'never', stage: 'finalized-not-empty' }));
     await node.settleAfterJoin();
 
     await fireRepeat();
@@ -304,7 +304,7 @@ describe('the repeat of the empty-VM proof', () => {
   it('does not take one caller\'s final answer as another\'s schedule', async () => {
     const denied = `0x${'33'.repeat(20)}`;
     const node = memberNode((attempt) => (node.callers[attempt - 1] === denied
-      ? { proven: false, final: true, stage: 'authority-not-registered-allowed' }
+      ? { proven: false, retry: 'never', stage: 'authority-not-registered-allowed' }
       : TRY_LATER));
     await node.settleAfterJoin();
     await settlePrivateEmptyVmAfterJoinMetadata(node.agent, node.dashboard, GRAPH, denied);
@@ -316,7 +316,7 @@ describe('the repeat of the empty-VM proof', () => {
 
   it.each([
     ['a proven settlement', { proven: true } as ProofAnswer],
-    ['a final answer', { proven: false, final: true, stage: 'not-private' } as ProofAnswer],
+    ['a final answer', { proven: false, retry: 'never', stage: 'not-private' } as ProofAnswer],
   ])('arms nothing after %s', async (_label, answer) => {
     const node = memberNode(() => answer);
     await node.settleAfterJoin();
@@ -367,7 +367,7 @@ describe('the repeat of the empty-VM proof', () => {
   it('arms after a catch-up job whose own proof ended unproven, and logs its end', async () => {
     const node = memberNode();
 
-    await expect(attemptAtCatchup(node, { proven: false, stage: 'indexed-private-authority-absent' })).resolves.toBe('classified');
+    await expect(attemptAtCatchup(node, { proven: false, retry: 'later', stage: 'indexed-private-authority-absent' })).resolves.toBe('classified');
 
     expect(armed.map((repeat) => repeat.delayMs)).toEqual([15_000]);
     expect(settlementLines()).toEqual([
@@ -377,8 +377,8 @@ describe('the repeat of the empty-VM proof', () => {
 
   it.each([
     ['a proven one', { proven: true }, 'vm-ready'],
-    ['a final one', { proven: false, final: true, stage: 'finalized-not-empty' }, 'finalized-not-empty'],
-    ['one that names no stage', { proven: false, final: true }, 'proof-false'],
+    ['a final one', { proven: false, retry: 'never', stage: 'finalized-not-empty' }, 'finalized-not-empty'],
+    ['one that names no stage', { proven: false, retry: 'never' }, 'proof-false'],
   ])('arms nothing after %s at catch-up', async (_label, completion, stage) => {
     const node = memberNode();
 
@@ -391,7 +391,7 @@ describe('the repeat of the empty-VM proof', () => {
   it('reports a catch-up attempt that fails to its job, and leaves the graph free for the next', async () => {
     const node = memberNode();
 
-    await expect(attemptAtCatchup(node, { proven: false }, async () => { throw new Error('commit failed'); }))
+    await expect(attemptAtCatchup(node, { proven: false, retry: 'later' }, async () => { throw new Error('commit failed'); }))
       .rejects.toThrow('commit failed');
 
     expect(armed).toEqual([]);
@@ -446,7 +446,7 @@ describe('the repeat of the empty-VM proof', () => {
       const first = node.settleAfterJoin();
       const second = node.settleAtSubscribe();
       await settled();
-      answerAll({ proven: false, stage: 'finalized-zero-proof-false' });
+      answerAll({ proven: false, retry: 'later', stage: 'finalized-zero-proof-false' });
       await Promise.all([first, second]);
 
       expect(settlementLines()).toEqual([
@@ -468,7 +468,7 @@ describe('the repeat of the empty-VM proof', () => {
         await settled();
         expect(node.attempts()).toBe(1);
 
-        answerAll({ proven: false, final: true, stage: 'authority-denied' });
+        answerAll({ proven: false, retry: 'never', stage: 'authority-denied' });
 
         await expect(denied).resolves.toBe(false);
         await expect(other).resolves.toBe(true);
@@ -610,7 +610,7 @@ describe('the repeat of the empty-VM proof', () => {
       await settled();
       const attempt = vi.fn(async () => 'classified');
 
-      const atCatchup = attemptAtCatchup(node, { proven: false, stage: 'finalized-zero-proof-false' }, attempt);
+      const atCatchup = attemptAtCatchup(node, { proven: false, retry: 'later', stage: 'finalized-zero-proof-false' }, attempt);
       await settled();
       expect(attempt).not.toHaveBeenCalled();
 
@@ -735,7 +735,7 @@ describe('the repeat of the empty-VM proof', () => {
         const deadline = AbortSignal.timeout(40);
         return { signal: deadline, deadline, release: () => {} };
       });
-      const node = memberNode(() => ({ proven: false, retryable: true, stage: 'metadata-not-yet-confirmed' }));
+      const node = memberNode(() => ({ proven: false, retry: 'soon', stage: 'metadata-not-yet-confirmed' }));
 
       await node.settleAtSubscribe();
 
