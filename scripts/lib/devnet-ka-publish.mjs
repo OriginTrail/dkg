@@ -57,11 +57,22 @@ function pendingAsset(asset) {
     preserveBatch: Boolean(asset.preserveBatch), ...(asset.subGraphName ? { subGraphName: asset.subGraphName } : {}) };
 }
 
-function publishBody([cg, clearAfter, extraFields, pendingSubGraphName]) {
-  const { subGraphName, ...publishOptions } = fields(extraFields);
-  const resolvedSubGraphName = subGraphName || pendingSubGraphName;
-  return { contextGraphId: cg, ...(resolvedSubGraphName ? { subGraphName: resolvedSubGraphName } : {}),
-    options: { clearAfter: clearAfter === 'true', ...publishOptions } };
+/** Plan every request and its persisted batch metadata before shell-side execution. */
+function planPublish(assets, { contextGraphId, clearAfter, extra }) {
+  const { subGraphName, ...publishOptions } = extra;
+  return {
+    count: assets.length,
+    roots: assets.some(asset => asset.preserveBatch) ? [] : assets.map(asset => asset.root),
+    names: assets.map(asset => asset.name),
+    requests: assets.map((asset, index) => {
+      const resolvedSubGraphName = subGraphName || asset.subGraphName;
+      return {
+        endpoint: `/api/knowledge-assets/${encodeURIComponent(asset.name)}/vm/publish`,
+        body: { contextGraphId, ...(resolvedSubGraphName ? { subGraphName: resolvedSubGraphName } : {}),
+          options: { clearAfter: clearAfter && index === assets.length - 1, ...publishOptions } },
+      };
+    }),
+  };
 }
 
 // Small command adapters own file I/O and stdout shape. Domain helpers above
@@ -121,12 +132,15 @@ const commands = {
     if (index < 0 || !all[index]) return { exitCode: 1, stderr: `no published batch for root ${env.ROOT}\n` };
     return line(all[index].kaId);
   } },
-  'pending-count': { input: true, empty: '[]', run: assets => line(assets.length) },
-  'pending-roots': { input: true, empty: '[]', run: assets => line(JSON.stringify(assets.some(a => a.preserveBatch) ? [] : assets.map(a => a.root))) },
-  'pending-names': { input: true, run: assets => line(JSON.stringify(assets.map(a => a.name))) },
-  'pending-name-at': { input: true, run: (assets, { args }) => line(assets[Number(args[0])].name) },
-  'pending-subgraph-at': { input: true, run: (assets, { args }) => line(assets[Number(args[0])].subGraphName || '') },
-  'publish-body': { run: (_, { args }) => line(JSON.stringify(publishBody(args))) },
+  'plan-publish': { input: true, empty: '[]', run: (assets, { args }) => {
+    const plan = planPublish(assets, { contextGraphId: args[0], clearAfter: args[1] === 'true', extra: fields(args[2]) });
+    // One metadata record, then endpoint/body records. URI encoding and JSON
+    // escaping keep tabs/newlines inside input values out of this framing.
+    return line([
+      [plan.count, JSON.stringify(plan.roots), JSON.stringify(plan.names)].join('\t'),
+      ...plan.requests.map(request => `${request.endpoint}\t${JSON.stringify(request.body)}`),
+    ].join('\n'));
+  } },
   'append-response': { run: (_, { args }) => {
     const responses = JSON.parse(args[0]);
     responses.push(JSON.parse(args[1]));

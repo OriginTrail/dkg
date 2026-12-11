@@ -73,12 +73,12 @@ mkdir -p "$DEVNET_DIR/lib"
 cp scripts/lib/devnet-ka-publish.mjs "$DEVNET_DIR/lib/"
 source "$DEVNET_DIR/devnet-publish-helpers.sh"
 
-payload='{"contextGraphId":"cg-smoke","quads":[{"subject":"urn:root:a","predicate":"http://schema.org/name","object":"\"A\""},{"subject":"urn:root:b","predicate":"http://schema.org/name","object":"\"B\""}]}'
+payload='{"contextGraphId":"cg-smoke","subGraphName":"pending-part","quads":[{"subject":"urn:root:a","predicate":"http://schema.org/name","object":"\"A\""},{"subject":"urn:root:b","predicate":"http://schema.org/name","object":"\"B\""}]}'
 create_resp="$(devnet_create_shared_ka node-a "$payload" smoke)"
 devnet_publish_load_state
-publish_resp="$(devnet_publish_swm_all_roots node-a cg-smoke true)"
+publish_resp="$(devnet_publish_swm_all_roots node-a cg-smoke true '"publishEpochs":3,"nested":{"flag":true}')"
 
-CREATE_RESP="$create_resp" PUBLISH_RESP="$publish_resp" node <<'NODE'
+STATE_FILE="$DEVNET_PUBLISH_STATE_FILE" CREATE_RESP="$create_resp" PUBLISH_RESP="$publish_resp" node <<'NODE'
 const fs = require('fs');
 const calls = fs.readFileSync(process.env.CALLS_FILE, 'utf8')
   .trim()
@@ -106,6 +106,25 @@ if (publishCalls[0].data.options.clearAfter !== false) {
 }
 if (publishCalls[1].data.options.clearAfter !== true) {
   throw new Error('last publish should honor caller clearAfter=true: ' + JSON.stringify(publishCalls[1]));
+}
+const persisted = JSON.parse(fs.readFileSync(process.env.STATE_FILE, 'utf8'));
+if (JSON.stringify(persisted.pendingAssets) !== '[]' || persisted.publishNode !== 'node-a') {
+  throw new Error('completed publish state was not persisted: ' + JSON.stringify(persisted));
+}
+if (JSON.stringify(persisted.rootEntities) !== JSON.stringify(['urn:root:a', 'urn:root:b'])) {
+  throw new Error('root order was not persisted');
+}
+for (let i = 0; i < publishCalls.length; i++) {
+  const call = publishCalls[i];
+  if (call.path !== '/api/knowledge-assets/' + encodeURIComponent(createCalls[i].data.name) + '/vm/publish') {
+    throw new Error('publish order changed');
+  }
+  if (call.data.subGraphName !== 'pending-part' || call.data.options.publishEpochs !== 3 || call.data.options.nested.flag !== true) {
+    throw new Error('planned subgraph/options were not executed: ' + JSON.stringify(call));
+  }
+  if (persisted.assetNames[i] !== createCalls[i].data.name || persisted.allResponses[i].status !== 'confirmed') {
+    throw new Error('ordered publish responses/names were not persisted');
+  }
 }
 const create = JSON.parse(process.env.CREATE_RESP);
 if (create.triplesWritten !== 2 || create.names.length !== 2 || create.rootEntities.length !== 2) {

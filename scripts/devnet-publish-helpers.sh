@@ -464,37 +464,27 @@ devnet_publish_swm_all_roots() {
   _devnet_publish_init_state_file
   devnet_publish_load_state
 
-  local pending_json count roots_json names_json i name pending_subgraph ca body last_resp st all_resps
-  pending_json="$DEVNET_PUBLISH_PENDING_ASSETS"
-  count=$(printf '%s' "$pending_json" | _devnet_ka_publish pending-count)
-  if [ "$count" -eq 0 ]; then
-    echo "devnet_publish_swm_all_roots: no pending named KAs; use devnet_create_shared_ka before publishing" >&2
-    return 1
-  fi
-
-  roots_json=$(printf '%s' "$pending_json" | _devnet_ka_publish pending-roots)
-  names_json=$(printf '%s' "$pending_json" | _devnet_ka_publish pending-names)
-  all_resps="[]"
-  i=0
-  last_resp=""
-  while [ "$i" -lt "$count" ]; do
-    name=$(printf '%s' "$pending_json" | _devnet_ka_publish pending-name-at "$i")
-    pending_subgraph=$(printf '%s' "$pending_json" | _devnet_ka_publish pending-subgraph-at "$i")
-    ca="$clear_after"
-    if [ "$clear_after" = "true" ] && [ "$i" -lt $((count - 1)) ]; then
-      ca="false"
-    fi
-    body=$(_devnet_ka_publish publish-body "$cg" "$ca" "$extra_fields" "$pending_subgraph")
-    last_resp=$(api_call "$node" POST "/api/knowledge-assets/${name}/vm/publish" "$body")
-    st=$(devnet_json_field "$last_resp" '.status')
-    if ! _devnet_publish_status_ok "$st"; then
-      printf '%s' "$last_resp" >&2
+  local plan count roots_json names_json endpoint body last_resp st all_resps
+  plan=$(printf '%s' "$DEVNET_PUBLISH_PENDING_ASSETS" | _devnet_ka_publish plan-publish "$cg" "$clear_after" "$extra_fields") || return 1
+  {
+    IFS=$'\t' read -r count roots_json names_json
+    if [ "$count" -eq 0 ]; then
+      echo "devnet_publish_swm_all_roots: no pending named KAs; use devnet_create_shared_ka before publishing" >&2
       return 1
     fi
-    all_resps=$(_devnet_ka_publish append-response "$all_resps" "$last_resp")
-    i=$((i + 1))
-    sleep 1
-  done
+    all_resps="[]"
+    last_resp=""
+    while IFS=$'\t' read -r endpoint body; do
+      last_resp=$(api_call "$node" POST "$endpoint" "$body")
+      st=$(devnet_json_field "$last_resp" '.status')
+      if ! _devnet_publish_status_ok "$st"; then
+        printf '%s' "$last_resp" >&2
+        return 1
+      fi
+      all_resps=$(_devnet_ka_publish append-response "$all_resps" "$last_resp")
+      sleep 1
+    done
+  } <<< "$plan"
   _devnet_publish_persist_state "$all_resps" "$roots_json" "$node" "$names_json" "[]"
   printf '%s' "$last_resp"
   return 0

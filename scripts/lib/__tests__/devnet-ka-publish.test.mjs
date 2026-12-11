@@ -11,6 +11,12 @@ const run = (command, value, env = {}, args = []) => spawnSync(process.execPath,
 });
 const ok = result => { assert.equal(result.status, 0, result.stderr); return result.stdout; };
 const temporary = fn => { const dir = mkdtempSync(join(tmpdir(), 'dkg-ka-plan-')); try { fn(dir); } finally { rmSync(dir, { recursive: true, force: true }); } };
+const publishPlan = (assets, clearAfter = 'true', extra = '') => {
+  const [metadata, ...requests] = ok(run('plan-publish', assets, {}, ['cg', clearAfter, extra])).trimEnd().split('\n');
+  const [count, roots, names] = metadata.split('\t');
+  return { count: Number(count), roots: JSON.parse(roots), names: JSON.parse(names),
+    requests: requests.map(record => { const [endpoint, body] = record.split('\t'); return { endpoint, body: JSON.parse(body) }; }) };
+};
 const q = subject => ({ subject, predicate: 'urn:p', object: '"value"' });
 
 test('plans ordered per-root assets, keeps generated children with their root and preserves subgraphs', () => temporary(dir => {
@@ -31,7 +37,7 @@ test('preserve-batch keeps the complete multi-root payload in one named asset', 
   const [meta, asset] = readFileSync(file, 'utf8').trim().split('\n').map(JSON.parse);
   assert.equal(meta.count, 1); assert.deepEqual(asset.body.quads, quads);
   assert.deepEqual(asset.rootEntities, ['urn:a', 'urn:b']); assert.equal(asset.preserveBatch, true);
-  assert.deepEqual(JSON.parse(ok(run('pending-roots', [asset]))), []);
+  assert.deepEqual(publishPlan([asset]).roots, []);
 }));
 
 test('accepts only publish-ready shares and permits zero promoted rows only on share replay', () => temporary(dir => {
@@ -64,19 +70,31 @@ test('appends to legacy pending state without dropping prior metadata or complet
   assert.equal(ok(run('load-node', undefined, {}, [state])), '2');
 }));
 
-test('publish body preserves pending subgraph unless explicitly overridden and leaves options nested', () => {
-  assert.deepEqual(JSON.parse(ok(run('publish-body', undefined, {}, ['cg', 'false', '"publishEpochs":3', 'part']))), {
-    contextGraphId: 'cg', subGraphName: 'part', options: { clearAfter: false, publishEpochs: 3 },
-  });
-  assert.deepEqual(JSON.parse(ok(run('publish-body', undefined, {}, ['cg', 'true', '"subGraphName":"other"', 'part']))), {
-    contextGraphId: 'cg', subGraphName: 'other', options: { clearAfter: true },
-  });
+test('plans ordered publish requests and batch metadata, with only the final asset clearing SWM', () => {
+  const assets = [{ name: 'first', root: 'urn:a', subGraphName: 'part' }, { name: 'second', root: 'urn:b' }];
+  const plan = publishPlan(assets, 'true', '"publishEpochs":3,"nested":{"flag":true}');
+  assert.deepEqual(plan, { count: 2, roots: ['urn:a', 'urn:b'], names: ['first', 'second'], requests: [
+    { endpoint: '/api/knowledge-assets/first/vm/publish', body: { contextGraphId: 'cg', subGraphName: 'part',
+      options: { clearAfter: false, publishEpochs: 3, nested: { flag: true } } } },
+    { endpoint: '/api/knowledge-assets/second/vm/publish', body: { contextGraphId: 'cg',
+      options: { clearAfter: true, publishEpochs: 3, nested: { flag: true } } } },
+  ] });
+  assert.deepEqual(publishPlan(assets, 'false').requests.map(r => r.body.options.clearAfter), [false, false]);
+  assert.deepEqual(publishPlan([assets[0]], 'true').requests[0].body.options, { clearAfter: true });
+});
+
+test('preserves subgraph and option precedence, escaping record delimiters and endpoint names', () => {
+  const assets = [{ name: 'asset/with \tnewline\n', root: 'urn:a', subGraphName: 'pending' }];
+  const request = publishPlan(assets, 'false', '"subGraphName":"override","clearAfter":true').requests[0];
+  assert.equal(request.endpoint, '/api/knowledge-assets/asset%2Fwith%20%09newline%0A/vm/publish');
+  assert.deepEqual(request.body, { contextGraphId: 'cg', subGraphName: 'override', options: { clearAfter: true } });
+  assert.equal(publishPlan(assets, 'false', '"subGraphName":""').requests[0].body.subGraphName, 'pending');
+  assert.deepEqual(publishPlan([]), { count: 0, roots: [], names: [], requests: [] });
 });
 
 test('preserves JSON transport defaults, newline formats and command-specific failure contracts', () => {
   const raw = (command, input) => spawnSync(process.execPath, [helper, command], { input, encoding: 'utf8' });
-  assert.equal(ok(raw('pending-count', '')), '0\n');
-  assert.equal(ok(raw('pending-roots', '')), '[]\n');
+  assert.equal(ok(raw('plan-publish', '')), '0\t[]\t[]\n');
   for (const input of ['', 'not-json', '{}']) assert.equal(ok(raw('publish-count', input)), 'PARSE_ERR\n');
   for (const command of ['accept-share', 'retry-share']) {
     for (const input of ['', 'not-json', '{}']) {
