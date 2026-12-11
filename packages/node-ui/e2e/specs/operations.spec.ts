@@ -108,9 +108,9 @@ test.describe('Operations View (rc.12 Observability)', () => {
 
   test('Logs sub-tab has level filter dropdown', async ({ page }) => {
     await page.locator('button').filter({ hasText: 'Logs' }).click();
-    const levelSelect = page.locator('select').first();
+    const levelSelect = page.getByRole('combobox', { name: 'Log level', exact: true });
     await expect(levelSelect).toBeVisible();
-    expect(await levelSelect.innerHTML()).toContain('All levels');
+    await expect(levelSelect.locator('option[value="all"]')).toHaveText('All levels');
   });
 
   test('Logs sub-tab has refresh button', async ({ page }) => {

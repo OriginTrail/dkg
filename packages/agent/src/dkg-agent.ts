@@ -1,3 +1,4 @@
+import { defaultEmbeddedStoreConfig } from '@origintrail-official/dkg-storage';
 import { sharedMemoryAuthorityRecheckOf } from './gossip-session.js';
 import type { PublicFinalizeOptions, PublicFinalizeResult, WithFinalizeGuard, WithFinalizeOutcome } from './assertion-finalize-types.js';
 import { queryAssertionHistory } from './assertion-history-query.js';
@@ -1413,14 +1414,12 @@ export class DKGAgent extends DKGAgentBase {
       store = await createTripleStore(applyDefaultLargeLiteralStorage(config.storeConfig, config.dataDir, config.largeLiteralStorage));
       log.info(ctx, `Triple store backend: ${config.storeConfig.backend}`);
     } else if (config.dataDir) {
-      const { join } = await import('node:path');
-      const persistPath = join(config.dataDir, 'store.nq');
+      const embeddedStore = defaultEmbeddedStoreConfig(config.dataDir);
       store = await createTripleStore({
-        backend: 'oxigraph-worker',
-        options: { path: persistPath },
+        ...embeddedStore,
         largeLiteralStorage: defaultLargeLiteralStorage(config.dataDir, config.largeLiteralStorage),
       });
-      log.info(ctx, `Persistent triple store (worker thread): ${persistPath}`);
+      log.info(ctx, `Persistent triple store (worker thread): ${embeddedStore.options?.path}`);
     } else {
       store = await createTripleStore({ backend: 'oxigraph' });
       log.warn(ctx, `No dataDir — triple store is in-memory (data will be lost on restart)`);
