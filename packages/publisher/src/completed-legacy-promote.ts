@@ -47,9 +47,10 @@ async function verifyExactCompletedPromote(
   }
   const source = knowledgeAssetLayerGraphUri(contextGraphId,
     isVm ? MemoryLayer.VerifiableMemory : MemoryLayer.SharedWorkingMemory, scope, subGraphName);
+  const publicPayload = payload(await host.scopedQuads(source));
+  const privatePayload = payload(await host.privateStore.getKnowledgeAssetPrivateTriples(contextGraphId, scope, subGraphName));
   try {
-    await validateGraphScopedPayloadAgainstSeal(seal, payload(await host.scopedQuads(source)),
-      payload(await host.privateStore.getKnowledgeAssetPrivateTriples(contextGraphId, scope, subGraphName)), 'completed-memory');
+    await validateGraphScopedPayloadAgainstSeal(seal, publicPayload, privatePayload, 'completed-memory');
   } catch (error) { await host.clearMarker(); throw error; }
   if (isVm) {
     await host.cleanupVm(knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.WorkingMemory, scope, subGraphName));

@@ -52,7 +52,7 @@ import { createPublisherRuntimeFromAgent, type AsyncPublisherAvailability } from
 import { createKnowledgeAssetVmPublishHandler } from '../src/daemon/lifecycle.js';
 import { requestAuthentication } from './_helpers/request-authentication.js';
 import { classifyPromoteError } from '../src/daemon/worker/async-promote-worker.js';
-import { attachCommittedShare, inventoryHandoffPendingFailure } from '../../agent/src/internal/promote/inventory-recovery-failure.js';
+import { attachCommittedShare, inventoryHandoffPendingFailure } from '../../agent/dist/internal/promote/inventory-recovery-failure.js';
 
 const CG_ID = 'issue-1116-cg';
 const ASSERTION_NAME = 'seal-asset';

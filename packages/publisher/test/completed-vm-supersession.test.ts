@@ -17,6 +17,7 @@ import { confirmedVmSupersedesSeal } from '../src/completed-legacy-promote.js';
 import { SWM_SHARE_COMPLETE_PRED } from '../src/shared-memory-author-seal.js';
 import { finalizeRootlessAssertionForTest } from './_helpers/rootless-lifecycle.js';
 
+const PROMOTE_OPERATION_INTENT_PREDICATE = 'http://dkg.io/ontology/promoteOperationIntent';
 const CG = 'vm-supersession-cg';
 const NAME = 'superseded-asset';
 const AGENT = '0x1234567890abcdef1234567890abcdef12345678';
@@ -109,6 +110,53 @@ describe('bound replay after a confirmed VM update', () => {
     expect(await graphContent(store, contextGraphMetaUri(CG))).toEqual(meta);
     expect(await publisher.hasSwmShareComplete(CG, NAME, AGENT)).toBe(false);
     await store.close();
+  });
+
+  it.each(['public', 'private'] as const)('keeps a completed legacy SWM marker across a one-shot %s payload read failure', async read => {
+    const { store, publisher, finalized, opts } = await publishedBoundShare();
+    try {
+      const meta = contextGraphMetaUri(CG), lifecycle = assertionLifecycleUri(CG, AGENT, NAME);
+      await store.deleteByPattern({ graph: meta, subject: lifecycle, predicate: MEMORY_LAYER });
+      await store.insert([{ graph: meta, subject: lifecycle, predicate: MEMORY_LAYER, object: '"SWM"' }]);
+      await store.deleteByPattern({ graph: meta, subject: lifecycle, predicate: PROMOTE_OPERATION_INTENT_PREDICATE });
+      await publisher.markSwmShareComplete(CG, NAME, AGENT);
+      const busy = new StoreSchedulerBusyError('queue_wait_timeout', 'normal', 'test.completedPayload');
+      if (read === 'public') {
+        const scoped = (publisher as any).assertionScopedQuads.bind(publisher);
+        let failed = false;
+        vi.spyOn(publisher as any, 'assertionScopedQuads').mockImplementation(async (graph: string) => {
+          if (graph === finalized.sharedGraphUri && !failed) { failed = true; throw busy; }
+          return scoped(graph);
+        });
+      } else vi.spyOn((publisher as any).privateStore, 'getKnowledgeAssetPrivateTriples').mockRejectedValueOnce(busy);
+      await expect(publisher.prepareAssertionPromoteRecovery(CG, NAME, AGENT, opts, false)).rejects.toBe(busy);
+      expect(await publisher.hasSwmShareComplete(CG, NAME, AGENT)).toBe(true);
+      await expect(publisher.prepareAssertionPromoteRecovery(CG, NAME, AGENT, opts, false))
+        .resolves.toMatchObject({ completedResult: { promotedCount: 0 } });
+      expect(await publisher.hasSwmShareComplete(CG, NAME, AGENT)).toBe(true);
+    } finally { await store.close(); }
+  });
+
+  it('preserves the completed VM marker when execution authority expires during payload verification', async () => {
+    const { store, publisher, binding, opts, vm } = await publishedBoundShare();
+    try {
+      await publisher.markSwmShareComplete(CG, NAME, AGENT);
+      let release!: () => void, entered!: () => void, revoked = false;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const reading = new Promise<void>(resolve => { entered = resolve; });
+      const scoped = (publisher as any).assertionScopedQuads.bind(publisher);
+      vi.spyOn(publisher as any, 'assertionScopedQuads').mockImplementation(async (graph: string) => {
+        if (graph === vm) { entered(); await gate; }
+        return scoped(graph);
+      });
+      const error = new Error('execution claim expired');
+      const replay = publisher.assertionPromote(CG, NAME, AGENT, { ...opts, recoveryBinding: binding,
+        executionAuthority: { run: work => work(), assertCurrent: async () => { if (revoked) throw error; } } });
+      const rejected = expect(replay).rejects.toBe(error);
+      await reading; revoked = true; release();
+      await rejected;
+      expect(await publisher.hasSwmShareComplete(CG, NAME, AGENT)).toBe(true);
+    } finally { await store.close(); }
   });
 
   it('keeps the bound replay failing while a stale share-complete marker cannot be cleared, then completes', async () => {

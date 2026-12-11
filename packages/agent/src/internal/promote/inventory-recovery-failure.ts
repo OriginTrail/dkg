@@ -34,14 +34,18 @@ export async function throwInventoryRecoveryFailure(error: unknown): Promise<nev
   throw cause;
 }
 
+type RetryableHandoffFailure = ReturnType<typeof createPromoteRetryableFailure>;
+
 /** Explicit normalization result; private fields do not change queue diagnostics. */
-export class InventoryHandoffFailure extends Error {
+export class InventoryHandoffFailure extends Error implements Pick<RetryableHandoffFailure, 'code'> {
+  readonly code = 'PROMOTE_RETRYABLE_FAILURE' as const;
   readonly #step: 'inventory' | 'confirmed-ownership';
   readonly #committed?: CommittedSharePendingCatalogHandoff;
 
-  constructor(failure: Error, step: 'inventory' | 'confirmed-ownership', committed?: CommittedSharePendingCatalogHandoff) {
+  constructor(failure: RetryableHandoffFailure, step: 'inventory' | 'confirmed-ownership', committed?: CommittedSharePendingCatalogHandoff) {
     super(failure.message, { cause: failure.cause });
-    Object.defineProperties(this, Object.getOwnPropertyDescriptors(failure));
+    this.name = failure.name;
+    this.stack = failure.stack;
     this.#step = step;
     this.#committed = committed;
   }
@@ -58,8 +62,8 @@ export async function throwConfirmedOwnershipFailure(error: unknown): Promise<ne
 }
 
 /** The queue's retryable marker, read by its code as the publisher's own guard does. */
-function retryableFailure(error: unknown): error is Error {
-  return error instanceof Error && Reflect.get(error, 'code') === 'PROMOTE_RETRYABLE_FAILURE';
+function retryableFailure(error: unknown): error is RetryableHandoffFailure {
+  return error instanceof Error && 'code' in error && error.code === 'PROMOTE_RETRYABLE_FAILURE';
 }
 
 /** The typed waiting step of a retryable handoff failure; anything else has none. */
@@ -97,7 +101,7 @@ export function committedSharePendingReason(error: unknown): CommittedShareCatal
 /** Normalize once to an explicit failure carrying the step and committed result. */
 export function attachCommittedShare<E>(error: E, result: CommittedSharePendingCatalogHandoff['result']): E | InventoryHandoffFailure {
   const reason = committedSharePendingReason(error);
-  if (reason === undefined || !(error instanceof Error)) return error;
+  if (reason === undefined || !retryableFailure(error)) return error;
   if (error instanceof InventoryHandoffFailure && error.committedShare) return error;
   return new InventoryHandoffFailure(error, 'inventory', Object.freeze({ reason, result: Object.freeze({ ...result }) }));
 }
