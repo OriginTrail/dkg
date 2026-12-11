@@ -64,10 +64,10 @@ const backend: Connector = {
   },
 };
 
-async function started(): Promise<Seller> {
+async function started(configuredPrice = PRICE): Promise<Seller> {
   const seller = new Seller({
     chain, dir, signer: SELLER.address, peerId: 'seller-peer', wallets: [SELLER.address], stopServingSeconds: 180, tickSeconds: 300,
-    services: [{ model: MODEL, serviceId: A, pricePerUnit: PRICE, capacity: null, provenance: 'upstream-claimed', connector: backend }],
+    services: [{ model: MODEL, serviceId: A, pricePerUnit: configuredPrice, capacity: null, provenance: 'upstream-claimed', connector: backend }],
   });
   await seller.load();
   await seller.tick();
@@ -137,12 +137,12 @@ describe('Operate', () => {
     // The next landing time: two hours from the epoch's start.
     expect(status.nextLandingAt - (await chain.getEpochTimes()).startsAt).toBe(2 * HOUR);
 
-    expect(await setNextPriceView(seller, A, 25n)).toMatchObject({ serviceId: A, price: '10', nextPrice: '25', nextPriceTrac: ethers.formatEther(25n) });
+    expect(await setNextPriceView(seller, A, 25n)).toMatchObject({ serviceId: A, price: '10', nextPrice: '25', nextPriceSource: 'set', nextPriceTrac: ethers.formatEther(25n) });
     await expect(setNextPriceView(seller, `0x${'99'.repeat(32)}`, 1n)).rejects.toBeInstanceOf(MarketplaceRefusal);
     // A call this epoch still pays this epoch's price; the next epoch's is the one set, frozen once it starts.
     expect(await serve(seller, 1)).toEqual(['ok']);
     mock.__advanceEpoch();
-    expect(await seller.pricesOf(A)).toEqual({ price: 25n, nextPrice: 10n });
+    expect(await seller.pricesOf(A)).toEqual({ price: 25n, nextPrice: 25n, nextPriceSource: 'set' });
     expect((await chain.getEpochTimes()).epoch).toBe(epoch + 1);
   });
 
@@ -150,14 +150,40 @@ describe('Operate', () => {
     const seller = await started();
     const stale = await chain.getEpochTimes();
     mock.__advanceEpoch();
-    expect(await seller.pricesOf(A)).toEqual({ price: PRICE, nextPrice: PRICE });
+    expect(await seller.pricesOf(A)).toEqual({ price: PRICE, nextPrice: PRICE, nextPriceSource: 'config' });
     // The setting's first read is from before the epoch turned; the read under the prices lock is not.
     vi.mocked(chain.getEpochTimes).mockResolvedValueOnce(stale);
     await expect(seller.setNextPrice(A, 25n)).rejects.toMatchObject({ code: 'EpochStarted', args: [A, String(stale.epoch + 1)] });
-    expect(await seller.pricesOf(A)).toEqual({ price: PRICE, nextPrice: PRICE });
+    expect(await seller.pricesOf(A)).toEqual({ price: PRICE, nextPrice: PRICE, nextPriceSource: 'config' });
     // Set again, it is the new next epoch's.
     await seller.setNextPrice(A, 25n);
-    expect(await seller.pricesOf(A)).toEqual({ price: PRICE, nextPrice: 25n });
+    expect(await seller.pricesOf(A)).toEqual({ price: PRICE, nextPrice: 25n, nextPriceSource: 'set' });
+  });
+
+  it('keeps a standing price across restart and changes the future without changing an unread current epoch', async () => {
+    const seller = await started();
+    await seller.setNextPrice(A, 25n);
+    mock.__advanceEpoch();
+    await seller.setNextPrice(A, 40n); // No quote has frozen this epoch yet.
+    expect(await seller.pricesOf(A)).toEqual({ price: 25n, nextPrice: 40n, nextPriceSource: 'set' });
+    mock.__advanceEpoch();
+    const restarted = await started();
+    expect(await restarted.pricesOf(A)).toEqual({ price: 40n, nextPrice: 40n, nextPriceSource: 'set' });
+    await restarted.setNextPrice(A, PRICE);
+    expect(await restarted.pricesOf(A)).toEqual({ price: 40n, nextPrice: PRICE, nextPriceSource: 'config' });
+  });
+
+  it('honors a configuration edit on restart once the frozen epoch ends', async () => {
+    const seller = await started();
+    await seller.setNextPrice(A, 25n);
+    mock.__advanceEpoch();
+    expect((await seller.pricesOf(A)).price).toBe(25n);
+    const edited = await started(18n);
+    expect(await edited.pricesOf(A)).toEqual({ price: 25n, nextPrice: 18n, nextPriceSource: 'config' });
+    mock.__advanceEpoch();
+    expect(await edited.pricesOf(A)).toEqual({ price: 18n, nextPrice: 18n, nextPriceSource: 'config' });
+    const reverted = await started();
+    expect(await reverted.pricesOf(A)).toEqual({ price: 18n, nextPrice: PRICE, nextPriceSource: 'config' });
   });
 
   it('lands now, lists the batch with its gas, counts it in the ledger and the served value, and shows a failing backend', async () => {

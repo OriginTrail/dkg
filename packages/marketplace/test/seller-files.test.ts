@@ -181,7 +181,18 @@ describe("the ledger's journal", () => {
 });
 
 describe('the prices file', () => {
+  it('keeps an older scheduled price until a new PUT supersedes it', async () => {
+    const { epoch } = await chain.getEpochTimes();
+    await writeFile(pricesFile(), JSON.stringify({ [A]: { [epoch + 1]: '33' } }));
+    const seller = await started();
+    expect(await seller.pricesOf(A)).toEqual({ price: PRICE, nextPrice: 33n, nextPriceSource: 'set' });
+    await seller.setNextPrice(A, 21n);
+    const restarted = await started();
+    expect(await restarted.pricesOf(A)).toEqual({ price: PRICE, nextPrice: 21n, nextPriceSource: 'set' });
+  });
+
   it('is on disk before it is renamed over the old one', async () => {
+    const standingFile = join(dir, 'seller-standing-prices.json');
     const probe = await open(join(dir, 'probe'), 'w');
     const proto = Object.getPrototypeOf(probe) as { sync(): Promise<void> };
     await probe.close();
@@ -189,17 +200,20 @@ describe('the prices file', () => {
     // What the prices file holds when each file is synced: the old prices, until the rename.
     const seen: string[] = [];
     vi.spyOn(proto, 'sync').mockImplementation(async function (this: unknown) {
-      seen.push(await readFile(pricesFile(), 'utf8').catch(() => 'none'));
+      seen.push(await readFile(standingFile, 'utf8').catch(() => 'none'));
       return original.call(this);
     });
     const seller = await started();
     await seller.quote({ services: [A] });
     const frozen = await readFile(pricesFile(), 'utf8');
+    await seller.setNextPrice(A, 15n);
+    const previous = await readFile(standingFile, 'utf8');
     seen.length = 0;
     await seller.setNextPrice(A, 20n);
     expect(seen.length).toBeGreaterThan(0);
-    expect(seen[0]).toBe(frozen);
-    expect(await readFile(pricesFile(), 'utf8')).toMatch(/"20"/);
+    expect(seen[0]).toBe(previous);
+    expect(await readFile(pricesFile(), 'utf8')).toBe(frozen);
+    expect(await readFile(standingFile, 'utf8')).toMatch(/"20"/);
     expect((await readdir(dir)).filter((f) => f.endsWith('.tmp'))).toEqual([]);
   });
 });

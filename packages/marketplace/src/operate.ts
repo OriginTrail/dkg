@@ -62,9 +62,9 @@ export function landingView(report: LandingReport) {
  * in Verifiable Memory (`listing`: listed or not, its asset and last epoch, and why a run failed); `null` without one.
  */
 export async function offeringView(seller: Seller, serviceId: string) {
-  const { price, nextPrice } = await seller.pricesOf(serviceId);
+  const { price, nextPrice, nextPriceSource } = await seller.pricesOf(serviceId);
   const listing = seller.listingOf(serviceId, (await seller.chain.getEpochTimes()).epoch);
-  return { serviceId: serviceId.toLowerCase(), connector: seller.backendOf(serviceId), ...amount('price', price), ...amount('nextPrice', nextPrice), listing };
+  return { serviceId: serviceId.toLowerCase(), connector: seller.backendOf(serviceId), ...amount('price', price), ...amount('nextPrice', nextPrice), nextPriceSource, listing };
 }
 
 /** Operate (`SellerStatus`), with the last landing tick's report beside it. */
