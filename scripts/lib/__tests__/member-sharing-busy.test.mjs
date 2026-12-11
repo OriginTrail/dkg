@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { busyMember } from '../member-sharing/busy-member.mjs';
+import { SettledSubscribeRefusal } from '../member-sharing/graphs.mjs';
 
 /**
  * Case 6 against a fake member 2, in real time. Each attempt subscribes it to
@@ -28,7 +29,7 @@ import { busyMember } from '../member-sharing/busy-member.mjs';
  */
 async function runCase6(t, {
   runsMs, afterwards = 'nothing', readmitRunsMs = 60_000, receivedAt, slot = 'general', lostRelease = false,
-  policy = { limit: 1, queueLimit: 0, partitioned: false }, writesTrace = true, attempts, transfers, connect = async () => {}, subscribeFails = false, unsubscribeFails = false, followedAfterFailure = true,
+  policy = { limit: 1, queueLimit: 0, partitioned: false }, writesTrace = true, attempts, transfers, connect = async () => {}, subscribeFails = false, unsubscribeFails = false, followedAfterFailure = true, listingUnknown = false, subscribeUnsettled = false,
 }) {
   const dir = mkdtempSync(join(tmpdir(), 'dkg-case6-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -61,9 +62,13 @@ async function runCase6(t, {
   const graphs = {
     async subscribe(node, graph) {
       attempt += 1;
+      if (attempt === 1 && subscribeUnsettled) {
+        timers.push(setTimeout(() => following.add(graph.key), 10));
+        throw new Error('subscribe transport timed out before commit');
+      }
       if (attempt === 1 && subscribeFails) {
         following.add(graph.key);
-        throw new Error('subscribe reply lost after commit');
+        throw new SettledSubscribeRefusal('subscribe handler returned a refusal after committing');
       }
       following.add(graph.key);
       const plan1 = plan[Math.min(attempt, plan.length) - 1];
@@ -102,6 +107,7 @@ async function runCase6(t, {
     },
     async following(node, graph) {
       followReads.push(graph.key);
+      if (listingUnknown) return { state: 'unknown', reason: 'HTTP 503' };
       return { state: following.has(graph.key) ? 'following' : 'not-following' };
     },
   };
@@ -296,4 +302,19 @@ test('a lost unsubscribe reply permits retry only after the listing confirms cle
   assert.deepEqual(lines.followReads, ['large']);
   assert.equal(lines.filter(line => line[0] === 'FAIL').length, 0);
   assert.equal(lines.filter(line => line[0] === 'PAIR').length, 3);
+});
+
+test('an unreadable follow listing after cleanup blocks a retry', async t => {
+  const lines = await runCase6(t, { attempts: 2, subscribeFails: true, unsubscribeFails: true, listingUnknown: true });
+  assert.deepEqual(lines.asked, []);
+  assert.deepEqual(lines.followReads, ['large']);
+  assert.ok(lines.some(line => line[0] === 'FAIL' && line[2].includes('HTTP 503')));
+});
+
+test('a subscribe that may still commit cannot be followed by cleanup and a retry', async t => {
+  const lines = await runCase6(t, { attempts: 2, subscribeUnsettled: true });
+  assert.deepEqual(lines.asked, []);
+  assert.deepEqual(lines.unsubscribed, []);
+  assert.deepEqual(lines.followReads, []);
+  assert.ok(lines.some(line => line[0] === 'FAIL' && line[2].includes('the subscribe did not settle')));
 });

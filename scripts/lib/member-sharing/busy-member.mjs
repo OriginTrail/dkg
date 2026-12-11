@@ -8,6 +8,7 @@
 
 import { readFileSync } from 'node:fs';
 import { waitFor } from './devnet.mjs';
+import { SettledSubscribeRefusal } from './graphs.mjs';
 import { heldAt, watched } from './observation.mjs';
 import { traceAdmissions } from '../qa/admission-trace.mjs';
 import {
@@ -147,6 +148,12 @@ async function busyAttempt(ctx, pub, big, { attempt, attempts }) {
   } catch (error) {
     const why = `member2 did not confirm its subscription to ${big.key}: ${error?.message ?? error}`;
     const judge = () => report.fail(6, `not exercised: ${why}${of}`);
+    if (!(error instanceof SettledSubscribeRefusal)) {
+      // The abandoned request may still commit. Cleanup cannot fence it,
+      // even if an unsubscribe or a listing would currently show no follow.
+      report.fail(6, `not exercised: ${why}${of}; the subscribe did not settle`);
+      return { again: false };
+    }
     if (!last) return { again: true, subscription: 'unconfirmed', why, judge };
     judge();
     return { again: false };
