@@ -2610,6 +2610,7 @@ export class DKGAgent extends DKGAgentBase {
   /** End admission waits synchronously before the daemon drains HTTP or SDK stop drains work. */
   beginShutdown(): void {
     endRfc64LegacySwmBoundaryAdmissionWaitsV1(this);
+    this.rfc64BackgroundWorkDispatcherV1.close();
   }
   /** @deprecated Call the lifecycle boundary beginShutdown(). */
   endLegacySwmShareAdmissionWaits(): void { this.beginShutdown(); }

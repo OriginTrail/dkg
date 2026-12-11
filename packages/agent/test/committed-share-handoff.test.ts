@@ -6,12 +6,11 @@ import { Rfc64SwmAuthorInventoryProducerErrorV1 } from '../src/rfc64/swm-author-
 import { SwmCatalogAuthorityNotReady, SwmInventoryWriteFailure } from '../src/internal/swm-inventory-write.js';
 import { ConfirmedVmOwnershipFailure } from '../src/internal/confirmed-vm-catalog-observer.js';
 import {
-  attachCommittedShare, committedSharePendingCatalogHandoff, committedSharePendingReason,
+  InventoryHandoffFailure, attachCommittedShare, committedSharePendingCatalogHandoff, committedSharePendingReason,
   inventoryHandoffPendingFailure, inventoryHandoffPendingReason, throwConfirmedOwnershipFailure, throwInventoryRecoveryFailure,
 } from '../src/internal/promote/inventory-recovery-failure.js';
 import { committedSharePendingCatalogHandoff as exportedReader } from '../src/index.js';
 
-const HANDOFF = Symbol.for('dkg.agent.committedSharePendingCatalogHandoff.v1');
 const committed = { promotedCount: 1, sealed: true, publishReady: true, shareOperationId: 'original-operation' } as const;
 
 function transientSignerFailure(): Error {
@@ -26,11 +25,13 @@ describe('committed share on a pending catalog handoff', () => {
     ['authority-transition', () => inventoryHandoffPendingFailure('authority-transition', 'Durable share inventory remains pending: authority-transition')],
     ['projection-admission', () => inventoryHandoffPendingFailure('projection-admission', 'Durable share catalog projection admission remains pending')],
     ['authority-not-ready', () => createPromoteRetryableFailure(new SwmCatalogAuthorityNotReady('service-unavailable'))],
-  ] as const)('carries a committed share on a pending %s handoff failure without changing it', (reason, make) => {
-    const error = make() as Error & { code?: string };
-    const before = { json: JSON.stringify(error), keys: Object.keys(error), message: error.message, code: error.code, cause: error.cause };
+  ] as const)('normalizes a pending %s handoff while preserving queue diagnostics', (reason, make) => {
+    const original = make() as Error & { code?: string };
+    const error = attachCommittedShare(original, committed) as InventoryHandoffFailure & { code?: string };
+    const before = { json: JSON.stringify(original), keys: Object.keys(original), message: original.message, code: original.code, cause: original.cause };
     expect(committedSharePendingReason(error)).toBe(reason);
-    expect(attachCommittedShare(error, committed)).toBe(error);
+    expect(error).toBeInstanceOf(InventoryHandoffFailure);
+    expect(error.step).toBe('inventory');
     expect(committedSharePendingCatalogHandoff(error)).toEqual({ reason, result: committed });
     expect(exportedReader(error)).toEqual({ reason, result: committed });
     expect(JSON.stringify(error)).toBe(before.json);
@@ -38,10 +39,9 @@ describe('committed share on a pending catalog handoff', () => {
     expect({ message: error.message, code: error.code, cause: error.cause })
       .toEqual({ message: before.message, code: before.code, cause: before.cause });
     expect(error.cause).toBe(before.cause);
-    const descriptor = Object.getOwnPropertyDescriptor(error, HANDOFF)!;
-    expect(descriptor).toMatchObject({ writable: false, enumerable: false, configurable: false });
-    expect(Object.isFrozen(descriptor.value)).toBe(true);
-    expect(Object.isFrozen(descriptor.value.result)).toBe(true);
+    expect(Object.isFrozen(error.committedShare)).toBe(true);
+    expect(Object.isFrozen(error.committedShare?.result)).toBe(true);
+    expect(committedSharePendingCatalogHandoff(original)).toBeUndefined();
     // The first committed result stays; a later attach cannot replace it.
     expect(attachCommittedShare(error, { ...committed, promotedCount: 2 })).toBe(error);
     expect(committedSharePendingCatalogHandoff(error)?.result.promotedCount).toBe(1);
@@ -57,7 +57,6 @@ describe('committed share on a pending catalog handoff', () => {
     const error = make();
     expect(committedSharePendingReason(error)).toBeUndefined();
     expect(attachCommittedShare(error, committed)).toBe(error);
-    expect(Object.getOwnPropertySymbols(error)).not.toContain(HANDOFF);
     expect(committedSharePendingCatalogHandoff(error)).toBeUndefined();
   });
 
@@ -69,7 +68,6 @@ describe('committed share on a pending catalog handoff', () => {
     expect(failure.cause).toBe(notReady);
     expect(committedSharePendingReason(failure)).toBeUndefined();
     expect(attachCommittedShare(failure, committed)).toBe(failure);
-    expect(Object.getOwnPropertySymbols(failure)).not.toContain(HANDOFF);
     expect(committedSharePendingCatalogHandoff(failure)).toBeUndefined();
     // The same cause from the shared-memory inventory step still qualifies.
     const inventoryStep = await throwInventoryRecoveryFailure(new SwmInventoryWriteFailure('authority', null, notReady)).catch(e => e);
@@ -92,18 +90,18 @@ describe('committed share on a pending catalog handoff', () => {
     }
   });
 
-  it('leaves a frozen failure unchanged', () => {
-    const error = Object.freeze(inventoryHandoffPendingFailure('inactive-lane', 'pending'));
-    expect(attachCommittedShare(error, committed)).toBe(error);
-    expect(committedSharePendingCatalogHandoff(error)).toBeUndefined();
+  it('normalizes a frozen failure without mutating its diagnostics', () => {
+    const original = Object.freeze(inventoryHandoffPendingFailure('inactive-lane', 'pending'));
+    const normalized = attachCommittedShare(original, committed);
+    expect(normalized).toBeInstanceOf(InventoryHandoffFailure);
+    expect(committedSharePendingCatalogHandoff(original)).toBeUndefined();
+    expect(committedSharePendingCatalogHandoff(normalized)).toEqual({ reason: 'inactive-lane', result: committed });
+    expect(JSON.stringify(normalized)).toBe(JSON.stringify(original));
   });
 
-  it('ignores a value under the key whose reason or shape does not match the typed cause', () => {
-    const mismatched = inventoryHandoffPendingFailure('confirmed-ownership', 'pending');
-    Object.defineProperty(mismatched, HANDOFF, { value: { reason: 'inactive-lane', result: committed } });
-    expect(committedSharePendingCatalogHandoff(mismatched)).toBeUndefined();
-    const malformed = inventoryHandoffPendingFailure('inactive-lane', 'pending');
-    Object.defineProperty(malformed, HANDOFF, { value: { reason: 'inactive-lane', result: { promotedCount: 1 } } });
-    expect(committedSharePendingCatalogHandoff(malformed)).toBeUndefined();
+  it('does not trust a structural lookalike carrying a committed result', () => {
+    const error = Object.assign(inventoryHandoffPendingFailure('inactive-lane', 'pending'),
+      { step: 'inventory', committedShare: { reason: 'inactive-lane', result: committed } });
+    expect(committedSharePendingCatalogHandoff(error)).toBeUndefined();
   });
 });

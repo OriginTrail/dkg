@@ -101,8 +101,10 @@ describe('bound replay after a confirmed VM update', () => {
     expect(await confirmedVmSupersedesSeal(host, CG, seal)).toBe(true);
     // A stale share-complete marker is cleared by the failed exact check, as on the VM no-op; nothing else changes.
     await publisher.markSwmShareComplete(CG, NAME, AGENT);
+    const reads = vi.spyOn(publisher as any, 'assertionScopedQuads');
     expect(await publisher.assertionPromote(CG, NAME, AGENT, { ...opts, recoveryBinding: binding }))
       .toEqual({ promotedCount: 0, promotedAllRoots: false });
+    expect(reads.mock.calls.filter(([graph]) => graph === vm)).toHaveLength(1);
     expect(await graphContent(store, vm)).toEqual(updated);
     expect(await graphContent(store, contextGraphMetaUri(CG))).toEqual(meta);
     expect(await publisher.hasSwmShareComplete(CG, NAME, AGENT)).toBe(false);
