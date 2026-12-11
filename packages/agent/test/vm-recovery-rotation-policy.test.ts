@@ -1,0 +1,222 @@
+import { describe, expect, it } from 'vitest';
+import { VmRecoveryRotationPolicy, type VmRecoveryRotationTarget } from '../src/vm-recovery-rotation-policy.js';
+
+function fixture(clock: { now: number }, maxEntries = 1000) {
+  return new VmRecoveryRotationPolicy(new Map(), { now: () => clock.now, closed: () => false,
+    peerId: () => 'local-peer', maxEntries, baseBackoffMs: 60_000, maxBackoffMs: 600_000 });
+}
+function vmRecoveryTarget(localCgId: string, ordinal: number, kaId = String(ordinal)): VmRecoveryRotationTarget {
+  return { localCgId, onChainCgId: '1', ordinal, ual: 'did:dkg:base:84532/0x1/'+kaId,
+    merkleRoot: 'root-'+kaId, kaId, reason: 'no-swm' };
+}
+
+describe('VM recovery rotation policy', () => {
+  it('does not exponentially amplify incomplete recovery as the peer roster grows', async () => {
+    const clock = { now: 100 };
+    const policy = fixture(clock);
+    const target = vmRecoveryTarget('incomplete-roster-growth', 0, 'growth');
+    const peerA = '12D3KooWIncompleteGrowthA';
+    const peerB = '12D3KooWIncompleteGrowthB';
+    const peerC = '12D3KooWIncompleteGrowthC';
+
+    const initial = policy.prepare(
+      target, [peerA], 100,
+    ).record;
+    policy.settle(
+      target, peerA, 'incomplete', [peerA], initial,
+    );
+    expect(initial).toMatchObject({
+      phase: 'backoff', backoffKind: 'incomplete-cycle', failures: 1,
+    });
+
+    const grownOnce = policy.prepare(
+      target, [peerA, peerB], 101,
+    ).record;
+    expect(grownOnce).toBe(initial);
+    expect(grownOnce).toMatchObject({ phase: 'collecting', failures: 0, nextRetryAt: 0 });
+    expect([...grownOnce.attemptedPeerIds]).toEqual([peerA]);
+    policy.settle(
+      target, peerB, 'clean-absent', [peerA, peerB], grownOnce,
+    );
+    expect(grownOnce).toMatchObject({
+      phase: 'backoff', backoffKind: 'incomplete-cycle', failures: 1,
+    });
+
+    const grownTwice = policy.prepare(
+      target, [peerA, peerB, peerC], 102,
+    ).record;
+    expect(grownTwice).toBe(initial);
+    expect(grownTwice).toMatchObject({ phase: 'collecting', failures: 0, nextRetryAt: 0 });
+    expect([...grownTwice.attemptedPeerIds]).toEqual([peerA, peerB]);
+    policy.settle(
+      target, peerC, 'clean-absent', [peerA, peerB, peerC], grownTwice,
+    );
+    expect(grownTwice).toMatchObject({
+      phase: 'backoff', backoffKind: 'incomplete-cycle', failures: 1,
+    });
+  });
+
+  it('clears the complete proof cycle across capped-roster replacement and rejoin', async () => {
+    const clock = { now: 100 };
+    const policy = fixture(clock);
+    const target = vmRecoveryTarget('rotation-replacement', 0, '81');
+    const peerA = '12D3KooWRotationReplacementA';
+    const peerB = '12D3KooWRotationReplacementB';
+    const peerC = '12D3KooWRotationReplacementC';
+    const peerD = '12D3KooWRotationReplacementD';
+
+    const initial = policy.prepare(
+      target, [peerA, peerB, peerC], clock.now,
+    ).record;
+    for (const peerId of [peerA, peerB, peerC]) {
+      policy.settle(
+        target, peerId, 'clean-absent', [peerA, peerB, peerC], initial,
+      );
+    }
+    expect(initial).toMatchObject({ phase: 'backoff', failures: 1 });
+
+    clock.now += 1;
+    const replaced = policy.prepare(
+      target, [peerA, peerC, peerD], clock.now,
+    ).record;
+    expect(replaced).toBe(initial);
+    expect(replaced).toMatchObject({ phase: 'collecting', failures: 1, nextRetryAt: 0 });
+    expect([...replaced.attemptedPeerIds]).toEqual([]);
+    expect([...replaced.cleanAbsentPeerIds]).toEqual([]);
+    expect(policy.uncreditedOrder(replaced))
+      .toEqual([peerA, peerC, peerD]);
+    policy.settle(
+      target, peerA, 'clean-absent', [peerA, peerC, peerD], replaced,
+    );
+    expect([...replaced.cleanAbsentPeerIds]).toEqual([peerA]);
+
+    clock.now += 1;
+    const rejoined = policy.prepare(
+      target, [peerA, peerB, peerC], clock.now,
+    ).record;
+    expect(rejoined).toBe(initial);
+    expect(rejoined).toMatchObject({ phase: 'collecting', failures: 1, nextRetryAt: 0 });
+    expect([...rejoined.attemptedPeerIds]).toEqual([]);
+    expect([...rejoined.cleanAbsentPeerIds]).toEqual([]);
+    expect(policy.uncreditedOrder(rejoined))
+      .toEqual([peerA, peerB, peerC]);
+  });
+
+  it('clears partial and active-backoff evidence on roster shrink', async () => {
+    const clock = { now: 100 };
+    const policy = fixture(clock);
+    const peerA = '12D3KooWRotationShrinkA';
+    const peerB = '12D3KooWRotationShrinkB';
+
+    const partialTarget = vmRecoveryTarget('rotation-shrink', 0, '87');
+    const partial = policy.prepare(
+      partialTarget, [peerA, peerB], 100,
+    ).record;
+    policy.settle(
+      partialTarget, peerA, 'incomplete', [peerA, peerB], partial,
+    );
+    expect([...partial.attemptedPeerIds]).toEqual([peerA]);
+
+    const shrunkPartial = policy.prepare(
+      partialTarget, [peerA], 101,
+    );
+    expect(shrunkPartial.suppressed).toBe(false);
+    expect(shrunkPartial.record).toMatchObject({ phase: 'collecting', failures: 0 });
+    expect([...shrunkPartial.record.attemptedPeerIds]).toEqual([]);
+    expect([...shrunkPartial.record.cleanAbsentPeerIds]).toEqual([]);
+    // A response captured against the old roster is inert after shrink.
+    policy.settle(
+      partialTarget, peerB, 'clean-absent', [peerA, peerB], partial,
+    );
+    expect([...shrunkPartial.record.cleanAbsentPeerIds]).toEqual([]);
+
+    const backoffTarget = vmRecoveryTarget('rotation-shrink', 1, '88');
+    const backoff = policy.prepare(
+      backoffTarget, [peerA, peerB], 200,
+    ).record;
+    for (const peerId of [peerA, peerB]) {
+      policy.settle(
+        backoffTarget, peerId, 'clean-absent', [peerA, peerB], backoff,
+      );
+    }
+    expect(backoff.phase).toBe('backoff');
+    const shrunkBackoff = policy.prepare(
+      backoffTarget, [peerA], 201,
+    );
+    expect(shrunkBackoff.suppressed).toBe(false);
+    expect(shrunkBackoff.record).toMatchObject({ phase: 'collecting', failures: 1 });
+    expect([...shrunkBackoff.record.attemptedPeerIds]).toEqual([]);
+    expect([...shrunkBackoff.record.cleanAbsentPeerIds]).toEqual([]);
+  });
+
+  it('does not let an unconfirmed curator roster suppress the next discovery attempt', async () => {
+    const clock = { now: 100 };
+    const policy = fixture(clock);
+    const localCgId = '0x0000000000000000000000000000000000000001/unconfirmed-curator';
+    const ordinaryPeer = '12D3KooWUnconfirmedOrdinary';
+    const target = vmRecoveryTarget(localCgId, 0, 'unconfirmed');
+    const first = policy.prepare(
+      target, [ordinaryPeer], 100, false,
+    );
+    policy.settle(
+      target, ordinaryPeer, 'clean-absent', [ordinaryPeer], first.record,
+    );
+    expect(first.record).toMatchObject({
+      phase: 'collecting',
+      curatorRosterConfirmed: false,
+    });
+
+    const retry = policy.prepare(
+      target, [ordinaryPeer], 101, false,
+    );
+    expect(retry.suppressed).toBe(false);
+    expect(retry.record).toBe(first.record);
+    expect(retry.record).toMatchObject({
+      phase: 'collecting',
+      curatorRosterConfirmed: false,
+    });
+
+    policy.settle(
+      target, ordinaryPeer, 'clean-absent', [ordinaryPeer], retry.record,
+    );
+    const confirmed = policy.prepare(
+      target, [ordinaryPeer], 102, true,
+    );
+    expect(confirmed.suppressed).toBe(false);
+    expect(confirmed.record).toBe(retry.record);
+    expect(confirmed.record.curatorRosterConfirmed).toBe(true);
+    expect([...confirmed.record.attemptedPeerIds]).toEqual([]);
+    policy.settle(
+      target, ordinaryPeer, 'clean-absent', [ordinaryPeer], confirmed.record,
+    );
+    expect(policy.prepare(
+      target, [ordinaryPeer], 103, true,
+    ).suppressed).toBe(true);
+  });
+
+  it('reprobes retained peers when curator proof arrives with roster growth', async () => {
+    const clock = { now: 100 };
+    const policy = fixture(clock);
+    const localCgId = '0x0000000000000000000000000000000000000001/proof-growth';
+    const ordinaryPeer = '12D3KooWProofGrowthOrdinary';
+    const curatorPeer = '12D3KooWProofGrowthCurator';
+    const target = vmRecoveryTarget(localCgId, 0, 'proof-growth');
+    const unconfirmed = policy.prepare(
+      target, [ordinaryPeer], 100, false,
+    );
+    policy.settle(
+      target, ordinaryPeer, 'clean-absent', [ordinaryPeer], unconfirmed.record,
+    );
+    expect([...unconfirmed.record.cleanAbsentPeerIds]).toEqual([ordinaryPeer]);
+
+    const confirmed = policy.prepare(
+      target, [ordinaryPeer, curatorPeer], 101, true,
+    );
+    expect(confirmed.suppressed).toBe(false);
+    expect(confirmed.record).toBe(unconfirmed.record);
+    expect(confirmed.record.curatorRosterConfirmed).toBe(true);
+    expect([...confirmed.record.candidatePeerIds]).toEqual([ordinaryPeer, curatorPeer]);
+    expect([...confirmed.record.attemptedPeerIds]).toEqual([]);
+    expect([...confirmed.record.cleanAbsentPeerIds]).toEqual([]);
+  });
+});

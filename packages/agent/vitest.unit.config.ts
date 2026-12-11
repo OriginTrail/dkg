@@ -290,6 +290,7 @@ export default defineConfig({
       "test/durable-progress.test.ts",
       "test/gossip-publish-handler.test.ts",
       "test/discovery-subscription-boundary.test.ts",
+      "test/vm-recovery-rotation-policy.test.ts",
       "test/core-fills-gap.test.ts",
       "test/regression-on-demand-cursor.test.ts",
       "test/regression-peer-store-repair.test.ts",

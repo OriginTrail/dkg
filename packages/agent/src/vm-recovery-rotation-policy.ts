@@ -1,0 +1,389 @@
+import { createHash } from 'node:crypto';
+import type { OrdinalRecoveryTarget } from './chain-reconciler.js';
+
+export interface VmRecoveryRotationTarget extends OrdinalRecoveryTarget {
+  readonly localCgId: string;
+  readonly onChainCgId: string;
+}
+
+export type VmRecoveryTurnDecision = 'settle' | 'retain-for-stream-retry' | 'retain-for-next-pass';
+export interface VmReconcileRotationRecord {
+  localCgId: string;
+  onChainCgId: string;
+  ordinal: number;
+  fingerprint: string;
+  phase: 'collecting' | 'backoff';
+  /** Retry suppression is distinct from authenticated clean-absence proof. */
+  backoffKind?: 'clean-absence' | 'incomplete-cycle';
+  candidatePeerIds: Set<string>;
+  /** Peers physically attempted during the current proof cycle. */
+  attemptedPeerIds: Set<string>;
+  cleanAbsentPeerIds: Set<string>;
+  /**
+   * A process-local curator lookup completed (or its bounded cached roster was
+   * reused). This is not cryptographic or network-wide completeness evidence;
+   * observed roster changes invalidate the cycle and backoff is time-bounded.
+   */
+  curatorRosterConfirmed: boolean;
+  /** Monotonic bound after which a partial clean-absence proof restarts. */
+  collectionDeadlineAt: number;
+  /**
+   * Cursor only; every physical attempt advances it, regardless of outcome. A
+   * private graph's curator that keeps its turn clears it, so the rotation
+   * starts again at the curators.
+   */
+  lastAttemptedPeerId?: string;
+  /**
+   * Peers whose last attempt for this target ended without a verdict on their
+   * data and left the target its turn at them (a busy answer, a broken
+   * stream, a private graph's curator interrupted mid-transfer). Never
+   * read as attempted, present or absent; it orders candidates and stops the
+   * curator from keeping its turn twice in a row.
+   */
+  streamSetbackPeerIds?: Set<string>;
+  failures: number;
+  nextRetryAt: number;
+}
+
+interface RotationOptions {
+  closed(): boolean;
+  now(): number;
+  peerId(): string;
+  maxEntries: number;
+  maxBackoffMs: number;
+  baseBackoffMs: number;
+}
+
+/** Bounded process-local rotation evidence. Network and chain work remain with the host. */
+export class VmRecoveryRotationPolicy {
+  constructor(private readonly records: Map<string, VmReconcileRotationRecord>, private readonly options: RotationOptions) {}
+
+  forgetSlot(key: string): void { this.records.delete(key); }
+  forgetGraph(localCgId: string): void {
+    const prefix = `${localCgId}\0`;
+    for (const key of this.records.keys()) if (key.startsWith(prefix)) this.records.delete(key);
+  }
+  clear(): void { this.records.clear(); }
+
+  recordAttempt(target: VmRecoveryRotationTarget, peerId: string, record: VmReconcileRotationRecord): void {
+    const key = this.slotKey(target);
+    if (this.options.closed() || this.records.get(key) !== record || record.fingerprint !== this.fingerprint(target)) return;
+    record.lastAttemptedPeerId = peerId;
+    record.attemptedPeerIds.add(peerId);
+    record.collectionDeadlineAt = this.options.now() + this.options.maxBackoffMs;
+    this.touch(key, record);
+  }
+
+  slotKey(target: VmRecoveryRotationTarget): string {
+    return `${target.localCgId}\0${target.onChainCgId}\0${target.ordinal}`;
+  }
+
+  fingerprint(target: VmRecoveryRotationTarget): string {
+    return `${target.ual}\0${target.merkleRoot.toLowerCase()}`;
+  }
+
+  membershipMatches(left: ReadonlySet<string>, right: readonly string[]): boolean {
+    return left.size === right.length && right.every((peerId) => left.has(peerId));
+  }
+
+  touch(slotKey: string, record: VmReconcileRotationRecord): void {
+    if (this.records.get(slotKey) !== record) return;
+    this.records.delete(slotKey);
+    this.records.set(slotKey, record);
+  }
+
+  prepare(target: VmRecoveryRotationTarget, candidatePeerIds: readonly string[], now: number, curatorRosterConfirmed = true): {
+    slotKey: string;
+    record?: VmReconcileRotationRecord;
+    suppressed: boolean;
+  } {
+    const slotKey = this.slotKey(target);
+    if (this.options.closed()) return { slotKey, suppressed: true };
+
+    const fingerprint = this.fingerprint(target);
+    let record = this.records.get(slotKey);
+    if (record && record.fingerprint !== fingerprint) {
+      this.records.delete(slotKey);
+      record = undefined;
+    }
+    if (
+      record?.phase === 'backoff'
+      && record.backoffKind === 'clean-absence'
+      && (!record.curatorRosterConfirmed || !curatorRosterConfirmed)
+    ) {
+      // Absence gathered while curator discovery was unavailable must not
+      // suppress the next lookup: that lookup may reveal the only holder.
+      this.records.delete(slotKey);
+      record = undefined;
+    }
+    if (candidatePeerIds.length === 0) {
+      // A transient empty socket view cannot invalidate a completed proof: doing
+      // so would redial and refetch every sweep after ordinary disconnects.
+      // Partial evidence is different and remains fail-open; drop it so the next
+      // non-empty roster starts a genuinely fresh cycle.
+      if (record?.phase === 'backoff' && now < record.nextRetryAt) {
+        this.touch(slotKey, record);
+        return { slotKey, record, suppressed: true };
+      }
+      this.records.delete(slotKey);
+      return { slotKey, suppressed: false };
+    }
+
+    if (!record) {
+      const nextRecord: VmReconcileRotationRecord = {
+        localCgId: target.localCgId,
+        onChainCgId: target.onChainCgId,
+        ordinal: target.ordinal,
+        fingerprint,
+        phase: 'collecting',
+        candidatePeerIds: new Set(candidatePeerIds),
+        attemptedPeerIds: new Set(),
+        cleanAbsentPeerIds: new Set(),
+        curatorRosterConfirmed,
+        collectionDeadlineAt: now + this.options.maxBackoffMs,
+        failures: 0,
+        nextRetryAt: 0,
+      };
+      if (!this.install(slotKey, nextRecord)) {
+        // Preserve the pressure bound at cap: an unowned target cannot retain
+        // exponential retry state, so running elevated exact transport here
+        // would replay it every sweep. Defer until an expired/resolved slot is
+        // available; this is process-local scheduling, never absence evidence.
+        return { slotKey, suppressed: true };
+      }
+      return {
+        slotKey,
+        record: nextRecord,
+        suppressed: false,
+      };
+    }
+
+    const membershipUnchanged = this.membershipMatches(
+      record.candidatePeerIds,
+      candidatePeerIds,
+    );
+    const rosterProofUpgraded = !record.curatorRosterConfirmed && curatorRosterConfirmed;
+    if (!membershipUnchanged) {
+      const priorCycleWasIncomplete = record.backoffKind === 'incomplete-cycle'
+        || [...record.attemptedPeerIds]
+          .some((peerId) => !record.cleanAbsentPeerIds.has(peerId));
+      const previousCandidatePeerIds = record.candidatePeerIds;
+      const nextCandidatePeerIds = new Set(candidatePeerIds);
+      record.candidatePeerIds = new Set(candidatePeerIds);
+      record.curatorRosterConfirmed = curatorRosterConfirmed;
+      const removedPeer = [...previousCandidatePeerIds]
+        .some((peerId) => !nextCandidatePeerIds.has(peerId));
+      if (removedPeer) {
+        // A proof roster is a set, not an accumulation of surviving credits.
+        // Any removal/replacement invalidates the whole cycle so shrink can
+        // never manufacture exhaustion or preserve an active suppression.
+        record.phase = 'collecting';
+        record.backoffKind = undefined;
+        record.nextRetryAt = 0;
+        record.attemptedPeerIds.clear();
+        record.cleanAbsentPeerIds.clear();
+        record.lastAttemptedPeerId = undefined;
+        record.collectionDeadlineAt = now
+          + this.options.maxBackoffMs;
+      } else if (!rosterProofUpgraded) {
+        // Pure growth preserves valid credits for retained identities, but the
+        // newly observed peer is uncredited and immediately breaks backoff.
+        // Do not let a publication-window incomplete response compound into
+        // multi-minute suppression merely because startup discovers the same
+        // recovery roster one peer at a time. Clean-absence history still
+        // keeps its exponential damping; only transport/timing uncertainty
+        // starts a fresh base-delay epoch when the evidence universe grows.
+        record.phase = 'collecting';
+        record.backoffKind = undefined;
+        record.nextRetryAt = 0;
+        if (priorCycleWasIncomplete) record.failures = 0;
+        record.collectionDeadlineAt = now
+          + this.options.maxBackoffMs;
+      }
+    } else {
+      record.curatorRosterConfirmed = curatorRosterConfirmed;
+    }
+    if (rosterProofUpgraded) {
+      // A peer response gathered while curator discovery was unconfirmed is
+      // useful transport evidence, not authoritative absence proof. Reprobe
+      // the complete now-authoritative roster even when that roster also grew.
+      record.phase = 'collecting';
+      record.backoffKind = undefined;
+      record.nextRetryAt = 0;
+      record.attemptedPeerIds.clear();
+      record.cleanAbsentPeerIds.clear();
+      record.lastAttemptedPeerId = undefined;
+      record.collectionDeadlineAt = now
+        + this.options.maxBackoffMs;
+    }
+    if (record.phase === 'backoff') {
+      if (now < record.nextRetryAt) {
+        this.touch(slotKey, record);
+        return { slotKey, record, suppressed: true };
+      }
+      // A deadline only opens a new collection cycle. It never earns another
+      // failure/backoff without fresh clean-absence evidence from every peer.
+      record.phase = 'collecting';
+      record.backoffKind = undefined;
+      record.attemptedPeerIds.clear();
+      record.cleanAbsentPeerIds.clear();
+      record.collectionDeadlineAt = now
+        + this.options.maxBackoffMs;
+      record.nextRetryAt = 0;
+    } else if (now >= record.collectionDeadlineAt) {
+      // Expired partial evidence fails open and releases its cache slot. Return
+      // evidence-free for this pass so a repeatedly ineligible roster cannot
+      // refresh all collecting entries just before capacity admission runs.
+      this.records.delete(slotKey);
+      return { slotKey, suppressed: false };
+    }
+
+    this.touch(slotKey, record);
+    return { slotKey, record, suppressed: false };
+  }
+
+  enterBackoff(slotKey: string, record: VmReconcileRotationRecord, kind: NonNullable<VmReconcileRotationRecord['backoffKind']> = 'clean-absence'): void {
+    record.failures += 1;
+    const exponentialBackoff = Math.min(
+      this.options.maxBackoffMs,
+      this.options.baseBackoffMs
+        * 2 ** Math.max(0, record.failures - 1),
+    );
+    const jitterSample = createHash('sha256')
+      .update(`${this.options.peerId()}\0${slotKey}\0${record.fingerprint}\0${record.failures}`)
+      .digest()
+      .readUInt32BE(0) / 0x1_0000_0000;
+    const backoff = Math.min(
+      this.options.maxBackoffMs,
+      Math.max(1, Math.round(exponentialBackoff * (0.8 + jitterSample * 0.4))),
+    );
+    record.phase = 'backoff';
+    record.backoffKind = kind;
+    record.collectionDeadlineAt = 0;
+    record.nextRetryAt = this.options.now() + backoff;
+  }
+
+  uncreditedOrder(record: VmReconcileRotationRecord): string[] {
+    const candidates = [...record.candidatePeerIds];
+    if (candidates.length === 0) return candidates;
+    const lastIndex = record.lastAttemptedPeerId === undefined
+      ? -1
+      : candidates.indexOf(record.lastAttemptedPeerId);
+    const start = lastIndex < 0 ? 0 : (lastIndex + 1) % candidates.length;
+    return [
+      ...candidates.slice(start),
+      ...candidates.slice(0, start),
+    ].filter((peerId) => !record.attemptedPeerIds.has(peerId));
+  }
+
+  replacement(requestingCgId?: string): [string, VmReconcileRotationRecord] | undefined {
+    if (this.records.size < this.options.maxEntries) {
+      return undefined;
+    }
+    const now = this.options.now();
+    for (const entry of this.records) {
+      const [, record] = entry;
+      if (
+        (record.phase === 'backoff' && now < record.nextRetryAt)
+        || (record.phase === 'collecting' && now < record.collectionDeadlineAt)
+      ) continue;
+      return entry;
+    }
+    if (!requestingCgId) return undefined;
+    const countsByCg = new Map<string, number>();
+    for (const record of this.records.values()) {
+      countsByCg.set(record.localCgId, (countsByCg.get(record.localCgId) ?? 0) + 1);
+    }
+    if ((countsByCg.get(requestingCgId) ?? 0) !== 0) return undefined;
+    for (const entry of this.records) {
+      if ((countsByCg.get(entry[1].localCgId) ?? 0) > 1) return entry;
+    }
+    return undefined;
+  }
+
+  canInstall(requestingCgId?: string): boolean {
+    if (this.records.size < this.options.maxEntries) {
+      return true;
+    }
+    return this.replacement(requestingCgId) !== undefined;
+  }
+
+  install(slotKey: string, record: VmReconcileRotationRecord): boolean {
+    if (this.options.closed() || this.records.has(slotKey)) {
+      return false;
+    }
+    const replacement = this.replacement(record.localCgId);
+    if (!replacement) {
+      if (this.records.size >= this.options.maxEntries) {
+        return false;
+      }
+      this.records.set(slotKey, record);
+      return this.records.get(slotKey) === record;
+    }
+
+    // Donation and requester installation are one synchronous state transition.
+    // Restore the donor if installation exits or throws before ownership moves.
+    const [replacementKey, replacementRecord] = replacement;
+    let installed = false;
+    this.records.delete(replacementKey);
+    try {
+      if (this.options.closed() || this.records.has(slotKey)) {
+        return false;
+      }
+      this.records.set(slotKey, record);
+      installed = this.records.get(slotKey) === record;
+      return installed;
+    } finally {
+      if (!installed && !this.records.has(replacementKey)) {
+        this.records.set(replacementKey, replacementRecord);
+      }
+    }
+  }
+
+  settle(target: VmRecoveryRotationTarget, peerId: string | undefined, disposition: 'found' | 'clean-absent' | 'incomplete', expectedCandidatePeerIds: readonly string[], capturedRecord: VmReconcileRotationRecord, unavailablePeerIds: ReadonlySet<string> = new Set()): void {
+    if (this.options.closed()) return;
+    const slotKey = this.slotKey(target);
+    if (this.records.get(slotKey) !== capturedRecord) return;
+    if (!this.membershipMatches(
+      capturedRecord.candidatePeerIds,
+      expectedCandidatePeerIds,
+    )) return;
+    if (peerId !== undefined && !capturedRecord.candidatePeerIds.has(peerId)) return;
+
+    if (peerId !== undefined) {
+      capturedRecord.attemptedPeerIds.add(peerId);
+      // This attempt gave a verdict: an earlier setback with the peer is history.
+      capturedRecord.streamSetbackPeerIds?.delete(peerId);
+      if (disposition === 'clean-absent') capturedRecord.cleanAbsentPeerIds.add(peerId);
+      // Preserve fairly accumulated proof progress while other targets share
+      // the bounded peer budget. A cycle expires only after this slot itself
+      // stops making physical progress for the effective maximum.
+      capturedRecord.collectionDeadlineAt = this.options.now()
+        + this.options.maxBackoffMs;
+    }
+    const scheduledEveryPeer = [...capturedRecord.candidatePeerIds]
+      .every((candidatePeerId) => capturedRecord.attemptedPeerIds.has(candidatePeerId)
+        || unavailablePeerIds.has(candidatePeerId));
+    const cleanAbsentFromEveryPeer = [...capturedRecord.candidatePeerIds]
+      .every((candidatePeerId) => capturedRecord.cleanAbsentPeerIds.has(candidatePeerId));
+    if (cleanAbsentFromEveryPeer && capturedRecord.curatorRosterConfirmed) {
+      this.enterBackoff(slotKey, capturedRecord, 'clean-absence');
+    } else if (scheduledEveryPeer && capturedRecord.curatorRosterConfirmed) {
+      // This is retry suppression only, never absence proof. It prevents a
+      // legacy peer that ignores the exact filter from replaying the same
+      // bounded prefix at elevated priority every sweep.
+      this.enterBackoff(slotKey, capturedRecord, 'incomplete-cycle');
+    }
+    this.touch(slotKey, capturedRecord);
+  }
+
+  release(target: VmRecoveryRotationTarget, peerId: string, capturedRecord: VmReconcileRotationRecord, turn: Exclude<VmRecoveryTurnDecision, 'settle'>): void {
+    if (this.options.closed()) return;
+    const slotKey = this.slotKey(target);
+    if (this.records.get(slotKey) !== capturedRecord) return;
+    capturedRecord.attemptedPeerIds.delete(peerId);
+    (capturedRecord.streamSetbackPeerIds ??= new Set()).add(peerId);
+    if (turn === 'retain-for-next-pass') capturedRecord.lastAttemptedPeerId = undefined;
+    this.touch(slotKey, capturedRecord);
+  }
+}

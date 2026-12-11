@@ -1,3 +1,4 @@
+import { VmRecoveryRotationPolicy, type VmRecoveryTurnDecision, type VmRecoveryRotationTarget } from './vm-recovery-rotation-policy.js';
 import type { SwmHostCatchupOptions, SwmHostCatchupResult, SwmHostCatchupEntryReport, SwmConnectedHostCatchupOptions, SwmConnectedHostCatchupResult } from './swm/host-catchup-types.js';
 // SPDX-License-Identifier: Apache-2.0
 
@@ -661,7 +662,7 @@ const VM_RECONCILE_UNREAD_MERKLE_ROOT = '';
 
 interface VmRecoveryPreparedEntry {
   readonly index: number;
-  readonly target: OrdinalRecoveryTarget;
+  readonly target: VmRecoveryRotationTarget;
   readonly prepared: {
     readonly slotKey: string;
     readonly record?: VmReconcileRotationRecord;
@@ -683,7 +684,6 @@ interface VmRecoveryBatchAttempt {
  * curator was interrupted mid-transfer; this pass has spent its attempt there,
  * and the next pass asks the curator first.
  */
-type VmRecoveryTurnDecision = 'settle' | 'retain-for-stream-retry' | 'retain-for-next-pass';
 
 type VmRecoveryBatchExecutionResult =
   | { readonly kind: 'not-started-stale' }
@@ -751,7 +751,23 @@ function rotatePeerIds(peerIds: readonly string[], offset: number): string[] {
   return [...peerIds.slice(start), ...peerIds.slice(0, start)];
 }
 
+const vmRotationPolicies = new WeakMap<DKGAgent, VmRecoveryRotationPolicy>();
+
 export class SwmHostModeMethods extends DKGAgentBase {
+  vmReconcileRotationPolicy(this: DKGAgent): VmRecoveryRotationPolicy {
+    let policy = vmRotationPolicies.get(this);
+    if (!policy) {
+      policy = new VmRecoveryRotationPolicy(this.vmReconcileRotationState, {
+        closed: () => this.vmReconcileRotationClosed,
+        now: () => this.vmReconcileRotationNow(), peerId: () => this.peerId,
+        maxEntries: DKGAgentBase.VM_RECONCILE_CACHE_MAX_ENTRIES,
+        maxBackoffMs: DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_MAX_MS,
+        baseBackoffMs: DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_BASE_MS,
+      });
+      vmRotationPolicies.set(this, policy);
+    }
+    return policy;
+  }
   /**
    * OT-RFC-38 LU-6 — initialize the on-disk opaque ciphertext store
    * for hosting curated CG SWM substrate. No-op on edges and on
@@ -5623,9 +5639,9 @@ export class SwmHostModeMethods extends DKGAgentBase {
 
   vmReconcileRotationSlotKey(
     this: DKGAgent,
-    target: OrdinalRecoveryTarget,
+    target: VmRecoveryRotationTarget,
   ): string {
-    return `${target.localCgId}\0${target.onChainCgId}\0${target.ordinal}`;
+    return this.vmReconcileRotationPolicy().slotKey(target);
   }
 
   clearVmReconcileRotationStateForSlot(
@@ -5634,14 +5650,14 @@ export class SwmHostModeMethods extends DKGAgentBase {
     onChainCgId: bigint,
     ordinal: number,
   ): void {
-    this.vmReconcileRotationState.delete(`${localCgId}\0${onChainCgId.toString()}\0${ordinal}`);
+    this.vmReconcileRotationPolicy().forgetSlot(`${localCgId}\0${onChainCgId.toString()}\0${ordinal}`);
   }
 
   vmReconcileRotationFingerprint(
     this: DKGAgent,
-    target: OrdinalRecoveryTarget,
+    target: VmRecoveryRotationTarget,
   ): string {
-    return `${target.ual}\0${target.merkleRoot.toLowerCase()}`;
+    return this.vmReconcileRotationPolicy().fingerprint(target);
   }
 
   vmReconcileObservedCandidatePeerIds(
@@ -5699,7 +5715,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     left: ReadonlySet<string>,
     right: readonly string[],
   ): boolean {
-    return left.size === right.length && right.every((peerId) => left.has(peerId));
+    return this.vmReconcileRotationPolicy().membershipMatches(left, right);
   }
 
   touchVmReconcileRotationRecord(
@@ -5707,14 +5723,12 @@ export class SwmHostModeMethods extends DKGAgentBase {
     slotKey: string,
     record: VmReconcileRotationRecord,
   ): void {
-    if (this.vmReconcileRotationState.get(slotKey) !== record) return;
-    this.vmReconcileRotationState.delete(slotKey);
-    this.vmReconcileRotationState.set(slotKey, record);
+    return this.vmReconcileRotationPolicy().touch(slotKey, record);
   }
 
   prepareVmReconcileRotationTarget(
     this: DKGAgent,
-    target: OrdinalRecoveryTarget,
+    target: VmRecoveryRotationTarget,
     candidatePeerIds: readonly string[],
     now: number,
     curatorRosterConfirmed = true,
@@ -5723,149 +5737,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     record?: VmReconcileRotationRecord;
     suppressed: boolean;
   } {
-    const slotKey = this.vmReconcileRotationSlotKey(target);
-    if (this.vmReconcileRotationClosed) return { slotKey, suppressed: true };
-
-    const fingerprint = this.vmReconcileRotationFingerprint(target);
-    let record = this.vmReconcileRotationState.get(slotKey);
-    if (record && record.fingerprint !== fingerprint) {
-      this.vmReconcileRotationState.delete(slotKey);
-      record = undefined;
-    }
-    if (
-      record?.phase === 'backoff'
-      && record.backoffKind === 'clean-absence'
-      && (!record.curatorRosterConfirmed || !curatorRosterConfirmed)
-    ) {
-      // Absence gathered while curator discovery was unavailable must not
-      // suppress the next lookup: that lookup may reveal the only holder.
-      this.vmReconcileRotationState.delete(slotKey);
-      record = undefined;
-    }
-    if (candidatePeerIds.length === 0) {
-      // A transient empty socket view cannot invalidate a completed proof: doing
-      // so would redial and refetch every sweep after ordinary disconnects.
-      // Partial evidence is different and remains fail-open; drop it so the next
-      // non-empty roster starts a genuinely fresh cycle.
-      if (record?.phase === 'backoff' && now < record.nextRetryAt) {
-        this.touchVmReconcileRotationRecord(slotKey, record);
-        return { slotKey, record, suppressed: true };
-      }
-      this.vmReconcileRotationState.delete(slotKey);
-      return { slotKey, suppressed: false };
-    }
-
-    if (!record) {
-      const nextRecord: VmReconcileRotationRecord = {
-        localCgId: target.localCgId,
-        onChainCgId: target.onChainCgId,
-        ordinal: target.ordinal,
-        fingerprint,
-        phase: 'collecting',
-        candidatePeerIds: new Set(candidatePeerIds),
-        attemptedPeerIds: new Set(),
-        cleanAbsentPeerIds: new Set(),
-        curatorRosterConfirmed,
-        collectionDeadlineAt: now + DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_MAX_MS,
-        failures: 0,
-        nextRetryAt: 0,
-      };
-      if (!this.installVmReconcileRotationRecord(slotKey, nextRecord)) {
-        // Preserve the pressure bound at cap: an unowned target cannot retain
-        // exponential retry state, so running elevated exact transport here
-        // would replay it every sweep. Defer until an expired/resolved slot is
-        // available; this is process-local scheduling, never absence evidence.
-        return { slotKey, suppressed: true };
-      }
-      return {
-        slotKey,
-        record: nextRecord,
-        suppressed: false,
-      };
-    }
-
-    const membershipUnchanged = this.vmReconcilePeerMembershipMatches(
-      record.candidatePeerIds,
-      candidatePeerIds,
-    );
-    const rosterProofUpgraded = !record.curatorRosterConfirmed && curatorRosterConfirmed;
-    if (!membershipUnchanged) {
-      const priorCycleWasIncomplete = record.backoffKind === 'incomplete-cycle'
-        || [...record.attemptedPeerIds]
-          .some((peerId) => !record.cleanAbsentPeerIds.has(peerId));
-      const previousCandidatePeerIds = record.candidatePeerIds;
-      const nextCandidatePeerIds = new Set(candidatePeerIds);
-      record.candidatePeerIds = new Set(candidatePeerIds);
-      record.curatorRosterConfirmed = curatorRosterConfirmed;
-      const removedPeer = [...previousCandidatePeerIds]
-        .some((peerId) => !nextCandidatePeerIds.has(peerId));
-      if (removedPeer) {
-        // A proof roster is a set, not an accumulation of surviving credits.
-        // Any removal/replacement invalidates the whole cycle so shrink can
-        // never manufacture exhaustion or preserve an active suppression.
-        record.phase = 'collecting';
-        record.backoffKind = undefined;
-        record.nextRetryAt = 0;
-        record.attemptedPeerIds.clear();
-        record.cleanAbsentPeerIds.clear();
-        record.lastAttemptedPeerId = undefined;
-        record.collectionDeadlineAt = now
-          + DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_MAX_MS;
-      } else if (!rosterProofUpgraded) {
-        // Pure growth preserves valid credits for retained identities, but the
-        // newly observed peer is uncredited and immediately breaks backoff.
-        // Do not let a publication-window incomplete response compound into
-        // multi-minute suppression merely because startup discovers the same
-        // recovery roster one peer at a time. Clean-absence history still
-        // keeps its exponential damping; only transport/timing uncertainty
-        // starts a fresh base-delay epoch when the evidence universe grows.
-        record.phase = 'collecting';
-        record.backoffKind = undefined;
-        record.nextRetryAt = 0;
-        if (priorCycleWasIncomplete) record.failures = 0;
-        record.collectionDeadlineAt = now
-          + DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_MAX_MS;
-      }
-    } else {
-      record.curatorRosterConfirmed = curatorRosterConfirmed;
-    }
-    if (rosterProofUpgraded) {
-      // A peer response gathered while curator discovery was unconfirmed is
-      // useful transport evidence, not authoritative absence proof. Reprobe
-      // the complete now-authoritative roster even when that roster also grew.
-      record.phase = 'collecting';
-      record.backoffKind = undefined;
-      record.nextRetryAt = 0;
-      record.attemptedPeerIds.clear();
-      record.cleanAbsentPeerIds.clear();
-      record.lastAttemptedPeerId = undefined;
-      record.collectionDeadlineAt = now
-        + DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_MAX_MS;
-    }
-    if (record.phase === 'backoff') {
-      if (now < record.nextRetryAt) {
-        this.touchVmReconcileRotationRecord(slotKey, record);
-        return { slotKey, record, suppressed: true };
-      }
-      // A deadline only opens a new collection cycle. It never earns another
-      // failure/backoff without fresh clean-absence evidence from every peer.
-      record.phase = 'collecting';
-      record.backoffKind = undefined;
-      record.attemptedPeerIds.clear();
-      record.cleanAbsentPeerIds.clear();
-      record.collectionDeadlineAt = now
-        + DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_MAX_MS;
-      record.nextRetryAt = 0;
-    } else if (now >= record.collectionDeadlineAt) {
-      // Expired partial evidence fails open and releases its cache slot. Return
-      // evidence-free for this pass so a repeatedly ineligible roster cannot
-      // refresh all collecting entries just before capacity admission runs.
-      this.vmReconcileRotationState.delete(slotKey);
-      return { slotKey, suppressed: false };
-    }
-
-    this.touchVmReconcileRotationRecord(slotKey, record);
-    return { slotKey, record, suppressed: false };
+    return this.vmReconcileRotationPolicy().prepare(target, candidatePeerIds, now, curatorRosterConfirmed);
   }
 
   enterVmReconcileRotationBackoff(
@@ -5874,40 +5746,14 @@ export class SwmHostModeMethods extends DKGAgentBase {
     record: VmReconcileRotationRecord,
     kind: NonNullable<VmReconcileRotationRecord['backoffKind']> = 'clean-absence',
   ): void {
-    record.failures += 1;
-    const exponentialBackoff = Math.min(
-      DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_MAX_MS,
-      DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_BASE_MS
-        * 2 ** Math.max(0, record.failures - 1),
-    );
-    const jitterSample = createHash('sha256')
-      .update(`${this.peerId}\0${slotKey}\0${record.fingerprint}\0${record.failures}`)
-      .digest()
-      .readUInt32BE(0) / 0x1_0000_0000;
-    const backoff = Math.min(
-      DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_MAX_MS,
-      Math.max(1, Math.round(exponentialBackoff * (0.8 + jitterSample * 0.4))),
-    );
-    record.phase = 'backoff';
-    record.backoffKind = kind;
-    record.collectionDeadlineAt = 0;
-    record.nextRetryAt = this.vmReconcileRotationNow() + backoff;
+    return this.vmReconcileRotationPolicy().enterBackoff(slotKey, record, kind);
   }
 
   vmReconcileUncreditedCandidateOrder(
     this: DKGAgent,
     record: VmReconcileRotationRecord,
   ): string[] {
-    const candidates = [...record.candidatePeerIds];
-    if (candidates.length === 0) return candidates;
-    const lastIndex = record.lastAttemptedPeerId === undefined
-      ? -1
-      : candidates.indexOf(record.lastAttemptedPeerId);
-    const start = lastIndex < 0 ? 0 : (lastIndex + 1) % candidates.length;
-    return [
-      ...candidates.slice(start),
-      ...candidates.slice(0, start),
-    ].filter((peerId) => !record.attemptedPeerIds.has(peerId));
+    return this.vmReconcileRotationPolicy().uncreditedOrder(record);
   }
 
   /** Return whether a peer's current connection is known to ignore exact filters. */
@@ -5998,35 +5844,11 @@ export class SwmHostModeMethods extends DKGAgentBase {
     this: DKGAgent,
     requestingCgId?: string,
   ): [string, VmReconcileRotationRecord] | undefined {
-    if (this.vmReconcileRotationState.size < DKGAgentBase.VM_RECONCILE_CACHE_MAX_ENTRIES) {
-      return undefined;
-    }
-    const now = this.vmReconcileRotationNow();
-    for (const entry of this.vmReconcileRotationState) {
-      const [, record] = entry;
-      if (
-        (record.phase === 'backoff' && now < record.nextRetryAt)
-        || (record.phase === 'collecting' && now < record.collectionDeadlineAt)
-      ) continue;
-      return entry;
-    }
-    if (!requestingCgId) return undefined;
-    const countsByCg = new Map<string, number>();
-    for (const record of this.vmReconcileRotationState.values()) {
-      countsByCg.set(record.localCgId, (countsByCg.get(record.localCgId) ?? 0) + 1);
-    }
-    if ((countsByCg.get(requestingCgId) ?? 0) !== 0) return undefined;
-    for (const entry of this.vmReconcileRotationState) {
-      if ((countsByCg.get(entry[1].localCgId) ?? 0) > 1) return entry;
-    }
-    return undefined;
+    return this.vmReconcileRotationPolicy().replacement(requestingCgId);
   }
 
   canInstallVmReconcileRotationRecord(this: DKGAgent, requestingCgId?: string): boolean {
-    if (this.vmReconcileRotationState.size < DKGAgentBase.VM_RECONCILE_CACHE_MAX_ENTRIES) {
-      return true;
-    }
-    return this.findVmReconcileRotationReplacement(requestingCgId) !== undefined;
+    return this.vmReconcileRotationPolicy().canInstall(requestingCgId);
   }
 
   installVmReconcileRotationRecord(
@@ -6034,45 +5856,14 @@ export class SwmHostModeMethods extends DKGAgentBase {
     slotKey: string,
     record: VmReconcileRotationRecord,
   ): boolean {
-    if (this.vmReconcileRotationClosed || this.vmReconcileRotationState.has(slotKey)) {
-      return false;
-    }
-    const replacement = this.findVmReconcileRotationReplacement(record.localCgId);
-    if (!replacement) {
-      if (this.vmReconcileRotationState.size >= DKGAgentBase.VM_RECONCILE_CACHE_MAX_ENTRIES) {
-        return false;
-      }
-      this.vmReconcileRotationState.set(slotKey, record);
-      return this.vmReconcileRotationState.get(slotKey) === record;
-    }
-
-    // Donation and requester installation are one synchronous state transition.
-    // Restore the donor if installation exits or throws before ownership moves.
-    const [replacementKey, replacementRecord] = replacement;
-    let installed = false;
-    this.vmReconcileRotationState.delete(replacementKey);
-    try {
-      if (this.vmReconcileRotationClosed || this.vmReconcileRotationState.has(slotKey)) {
-        return false;
-      }
-      this.vmReconcileRotationState.set(slotKey, record);
-      installed = this.vmReconcileRotationState.get(slotKey) === record;
-      return installed;
-    } finally {
-      if (!installed && !this.vmReconcileRotationState.has(replacementKey)) {
-        this.vmReconcileRotationState.set(replacementKey, replacementRecord);
-      }
-    }
+    return this.vmReconcileRotationPolicy().install(slotKey, record);
   }
 
   clearVmReconcileRotationStateForContextGraph(
     this: DKGAgent,
     localCgId: string,
   ): void {
-    const prefix = `${localCgId}\0`;
-    for (const key of this.vmReconcileRotationState.keys()) {
-      if (key.startsWith(prefix)) this.vmReconcileRotationState.delete(key);
-    }
+    this.vmReconcileRotationPolicy().forgetGraph(localCgId);
     this.vmReconcileTransportBudgetPolicy.forgetContextGraph(localCgId);
     this.vmReconcileStreamSetbackPolicy.forgetContextGraph(localCgId);
     this.vmReconcileRotationAdmissionCursorByCg.delete(localCgId);
@@ -6086,7 +5877,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     // Some lifecycle tests intentionally construct a narrow partial agent
     // without running the base constructor. Shutdown must remain best-effort
     // for that supported test seam and never mask later teardown failures.
-    this.vmReconcileRotationState?.clear();
+    if (this.vmReconcileRotationState) this.vmReconcileRotationPolicy().clear();
     this.vmReconcileTransportBudgetPolicy?.clear();
     this.vmReconcileStreamSetbackPolicy?.clear();
     this.vmReconcileRotationAdmissionCursorByCg?.clear();
@@ -6110,59 +5901,24 @@ export class SwmHostModeMethods extends DKGAgentBase {
 
   vmReconcileRecoveryTargetMatches(
     this: DKGAgent,
-    expected: OrdinalRecoveryTarget,
+    expected: VmRecoveryRotationTarget,
     actual: OrdinalRecoveryTarget,
   ): boolean {
-    return expected.localCgId === actual.localCgId
-      && expected.onChainCgId === actual.onChainCgId
-      && expected.ordinal === actual.ordinal
+    return expected.ordinal === actual.ordinal
       && expected.ual === actual.ual
       && expected.merkleRoot.toLowerCase() === actual.merkleRoot.toLowerCase();
   }
 
   settleVmReconcileRotationAttempt(
     this: DKGAgent,
-    target: OrdinalRecoveryTarget,
+    target: VmRecoveryRotationTarget,
     peerId: string | undefined,
     disposition: 'found' | 'clean-absent' | 'incomplete',
     expectedCandidatePeerIds: readonly string[],
     capturedRecord: VmReconcileRotationRecord,
     unavailablePeerIds: ReadonlySet<string> = new Set(),
   ): void {
-    if (this.vmReconcileRotationClosed) return;
-    const slotKey = this.vmReconcileRotationSlotKey(target);
-    if (this.vmReconcileRotationState.get(slotKey) !== capturedRecord) return;
-    if (!this.vmReconcilePeerMembershipMatches(
-      capturedRecord.candidatePeerIds,
-      expectedCandidatePeerIds,
-    )) return;
-    if (peerId !== undefined && !capturedRecord.candidatePeerIds.has(peerId)) return;
-
-    if (peerId !== undefined) {
-      capturedRecord.attemptedPeerIds.add(peerId);
-      // This attempt gave a verdict: an earlier setback with the peer is history.
-      capturedRecord.streamSetbackPeerIds?.delete(peerId);
-      if (disposition === 'clean-absent') capturedRecord.cleanAbsentPeerIds.add(peerId);
-      // Preserve fairly accumulated proof progress while other targets share
-      // the bounded peer budget. A cycle expires only after this slot itself
-      // stops making physical progress for the effective maximum.
-      capturedRecord.collectionDeadlineAt = this.vmReconcileRotationNow()
-        + DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_MAX_MS;
-    }
-    const scheduledEveryPeer = [...capturedRecord.candidatePeerIds]
-      .every((candidatePeerId) => capturedRecord.attemptedPeerIds.has(candidatePeerId)
-        || unavailablePeerIds.has(candidatePeerId));
-    const cleanAbsentFromEveryPeer = [...capturedRecord.candidatePeerIds]
-      .every((candidatePeerId) => capturedRecord.cleanAbsentPeerIds.has(candidatePeerId));
-    if (cleanAbsentFromEveryPeer && capturedRecord.curatorRosterConfirmed) {
-      this.enterVmReconcileRotationBackoff(slotKey, capturedRecord, 'clean-absence');
-    } else if (scheduledEveryPeer && capturedRecord.curatorRosterConfirmed) {
-      // This is retry suppression only, never absence proof. It prevents a
-      // legacy peer that ignores the exact filter from replaying the same
-      // bounded prefix at elevated priority every sweep.
-      this.enterVmReconcileRotationBackoff(slotKey, capturedRecord, 'incomplete-cycle');
-    }
-    this.touchVmReconcileRotationRecord(slotKey, capturedRecord);
+    return this.vmReconcileRotationPolicy().settle(target, peerId, disposition, expectedCandidatePeerIds, capturedRecord, unavailablePeerIds);
   }
 
   /**
@@ -6176,18 +5932,12 @@ export class SwmHostModeMethods extends DKGAgentBase {
    */
   releaseVmReconcileRotationAttempt(
     this: DKGAgent,
-    target: OrdinalRecoveryTarget,
+    target: VmRecoveryRotationTarget,
     peerId: string,
     capturedRecord: VmReconcileRotationRecord,
     turn: Exclude<VmRecoveryTurnDecision, 'settle'>,
   ): void {
-    if (this.vmReconcileRotationClosed) return;
-    const slotKey = this.vmReconcileRotationSlotKey(target);
-    if (this.vmReconcileRotationState.get(slotKey) !== capturedRecord) return;
-    capturedRecord.attemptedPeerIds.delete(peerId);
-    (capturedRecord.streamSetbackPeerIds ??= new Set()).add(peerId);
-    if (turn === 'retain-for-next-pass') capturedRecord.lastAttemptedPeerId = undefined;
-    this.touchVmReconcileRotationRecord(slotKey, capturedRecord);
+    return this.vmReconcileRotationPolicy().release(target, peerId, capturedRecord, turn);
   }
 
   /**
@@ -6211,7 +5961,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
 
   creditVmReconcileCleanAbsence(
     this: DKGAgent,
-    target: OrdinalRecoveryTarget,
+    target: VmRecoveryRotationTarget,
     peerId: string,
     expectedCandidatePeerIds: readonly string[],
     capturedRecord: VmReconcileRotationRecord,
@@ -6516,15 +6266,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         handledOrdinals.push(batchTarget.ordinal);
         attemptedOrdinals.push(batchTarget.ordinal);
         const record = attempt.installedRecord;
-        const slotKey = this.vmReconcileRotationSlotKey(batchTarget);
-        if (record && this.vmReconcileRotationState.get(slotKey) === record
-          && record.fingerprint === this.vmReconcileRotationFingerprint(batchTarget)) {
-          record.lastAttemptedPeerId = peerId;
-          record.attemptedPeerIds.add(peerId);
-          record.collectionDeadlineAt = this.vmReconcileRotationNow()
-            + DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_MAX_MS;
-          this.touchVmReconcileRotationRecord(slotKey, record);
-        }
+        if (record) this.vmReconcileRotationPolicy().recordAttempt(batchTarget, peerId, record);
         this.emitReplication({
           contextGraphId: localCgId,
           onChainCgId: onChainCgId.toString(),
@@ -6712,7 +6454,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
           candidateMembershipAfter,
         )) {
           this.prepareVmReconcileRotationTarget(
-            outcome.recovery,
+            { ...outcome.recovery, localCgId, onChainCgId: onChainCgId.toString() },
             candidateMembershipAfter,
             this.vmReconcileRotationNow(),
           );
@@ -6728,7 +6470,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
           );
         }
       } else {
-        this.vmReconcileRotationState.delete(this.vmReconcileRotationSlotKey(batchTarget));
+        this.vmReconcileRotationPolicy().forgetSlot(this.vmReconcileRotationSlotKey(batchTarget));
       }
     }
     return {
@@ -6812,8 +6554,12 @@ export class SwmHostModeMethods extends DKGAgentBase {
     if (targets.length === 0) return noRecovery();
 
     const expectedOnChainCgId = onChainCgId.toString();
-    const currentTargets = targets.filter((target) =>
-      target.localCgId === localCgId && target.onChainCgId === expectedOnChainCgId);
+    // Graph identity is owned by this batch, not duplicated on ordinal-engine targets.
+    // Refuse malformed legacy callers that still supply contradictory coordinates.
+    const currentTargets: VmRecoveryRotationTarget[] = targets.filter(target =>
+      (!('localCgId' in target) || target.localCgId === localCgId)
+      && (!('onChainCgId' in target) || target.onChainCgId === expectedOnChainCgId))
+      .map(target => ({ ...target, localCgId, onChainCgId: expectedOnChainCgId }));
     if (currentTargets.length === 0) return noRecovery();
     const admissionCursor = (
       this.vmReconcileRotationAdmissionCursorByCg.get(localCgId) ?? 0
@@ -6859,7 +6605,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
           // The pre-network pass only consults already-earned suppression. A new
           // cycle is installed after curator resolution so its first roster is
           // authoritative-first; a stale fingerprint is invalidated immediately.
-          if (existing) this.vmReconcileRotationState.delete(slotKey);
+          if (existing) this.vmReconcileRotationPolicy().forgetSlot(slotKey);
           const capacityAvailable = this.canInstallVmReconcileRotationRecord(localCgId);
           return {
             index,
@@ -7306,11 +7052,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         if (candidatePeerId) {
           attemptedOrdinals.add(target.ordinal);
           if (installedRecord) {
-            installedRecord.lastAttemptedPeerId = candidatePeerId;
-            installedRecord.attemptedPeerIds.add(candidatePeerId);
-            installedRecord.collectionDeadlineAt = this.vmReconcileRotationNow()
-              + DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_MAX_MS;
-            this.touchVmReconcileRotationRecord(this.vmReconcileRotationSlotKey(target), installedRecord);
+            this.vmReconcileRotationPolicy().recordAttempt(target, candidatePeerId, installedRecord);
           }
         }
         if (installedRecord) {
@@ -7728,8 +7470,6 @@ export class SwmHostModeMethods extends DKGAgentBase {
       return {
         status: 'pending',
         recovery: {
-          localCgId,
-          onChainCgId: onChainCgId.toString(),
           ordinal,
           ual,
           merkleRoot: VM_RECONCILE_UNREAD_MERKLE_ROOT,
@@ -7856,8 +7596,6 @@ export class SwmHostModeMethods extends DKGAgentBase {
       return {
         status: 'pending',
         recovery: {
-          localCgId,
-          onChainCgId: onChainCgId.toString(),
           ordinal,
           ual,
           merkleRoot: Array.from(
