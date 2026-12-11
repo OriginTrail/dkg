@@ -232,7 +232,8 @@ import { startContextGraphCatchupProgress } from './context-graph-catchup-progre
 import { observeShareConnections } from './share-connection-timing.js';
 import { beginAsyncAdmissionTrace } from './async-admission-trace.js';
 import { authenticateHttpRequest, canAdministerNode, loadTokens } from '../auth.js';
-import { AGENT_HTTP_HEADERS, isKnownAgentKeySigner, normalizeOperatorAgentAddresses } from '../agent-http-auth.js';
+import { isKnownAgentKeySigner, normalizeOperatorAgentAddresses } from '../agent-http-auth.js';
+import { answerRequestOriginRules } from './request-origin-guard.js';
 import { SqliteAgentHttpNonceStore } from '../agent-http-nonce-store.js';
 import { ExtractionPipelineRegistry } from '@origintrail-official/dkg-core';
 import { MarkItDownConverter, isMarkItDownAvailable, extractFromMarkdown, extractWithLlm } from '../extraction/index.js';
@@ -3506,22 +3507,8 @@ async function runDaemonInnerWithStartupOwnership(
       // (admitRequest registers slot release on the response's `close` event —
       // covers streaming/plugin responses; nothing to release here.)
 
-      // CORS preflight
-      if (req.method === "OPTIONS") {
-        if (!reqCorsOrigin && corsAllowed !== "*") {
-          res.writeHead(403).end();
-          return;
-        }
-        res.writeHead(204, {
-          ...(reqCorsOrigin
-            ? { "Access-Control-Allow-Origin": reqCorsOrigin }
-            : {}),
-          "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-          "Access-Control-Allow-Headers": AGENT_HTTP_HEADERS,
-        });
-        res.end();
-        return;
-      }
+      // CORS preflight, and the Origin and Host rules (request-origin-guard.ts)
+      if (answerRequestOriginRules(req, res, { allowlist: corsAllowed, authEnabled, corsOrigin: reqCorsOrigin })) return;
 
       // Auth guard — rejects with 401 if token is invalid/missing
       const authentication = await authenticateHttpRequest({
