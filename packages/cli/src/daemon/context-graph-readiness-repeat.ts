@@ -67,10 +67,9 @@ import type { ContextGraphCatchupProgressSource } from './context-graph-catchup-
 import {
   startContextGraphCatchupJob,
   type ContextGraphCatchupJobInput,
-  type ContextGraphCatchupAdmission,
   type StartedContextGraphCatchupJob,
 } from './context-graph-catchup-job.js';
-import { readContextGraphSubscriptionAdmission } from './context-graph-subscription-admission.js';
+import { readContextGraphSubscriptionAdmission, type AllowedContextGraphSubscriptionAuthority } from './context-graph-subscription-admission.js';
 import { daemonState } from './state.js';
 import type { ContextGraphCatchupCoordinator } from './context-graph-catchup-coordinator.js';
 import type { CatchupJob } from './types.js';
@@ -137,7 +136,7 @@ export const readinessRepeatProgress: ContextGraphCatchupProgressSource = Object
  * not. A private graph has proofs of its own (the member catalog, the empty-VM
  * proof).
  */
-function admitsRepeat(authority: ContextGraphReadAuthorityDecision): authority is ContextGraphCatchupAdmission {
+function admitsRepeat(authority: ContextGraphReadAuthorityDecision): authority is AllowedContextGraphSubscriptionAuthority {
   return authority.outcome === 'allowed' && authority.grantScope === 'public';
 }
 

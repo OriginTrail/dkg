@@ -113,25 +113,30 @@ describe('a subscription restored unsynced is caught up', () => {
     return { catchupTracker, logs, stop };
   }
 
-  it('disposes background triggers while an already minted job drains normally', async () => {
+  it.each([true, false])('a draining unproven job repeats only while its owner is live (disposed=%s)', async (disposed) => {
     const member = memberEdge();
     member.restore({ ...RESTORED_UNSYNCED });
     let release!: () => void;
     const held = new Promise<void>(resolve => { release = resolve; });
-    const runs = runner([cleanEmptyRound], held);
+    const runs = runner([lossyEmptyRound], held);
     const { catchupTracker, stop } = start(member);
     try {
       await waitUntil(() => runs.length === 1 ? true : undefined, 'the minted job to run');
       const job = [...catchupTracker.jobs.values()][0];
       expect(job.status).toBe('running');
-      stop();
-      expect(armed()).toHaveLength(0);
-      expect(daemonState.backgroundCatchups.catchingUp(CG)).toBe(false);
-      member.agent.eventBus.emit(DKGEvent.CONTEXT_GRAPH_SUBSCRIPTION_ACTIVATED, { contextGraphId: CG });
+      if (disposed) {
+        stop();
+        expect(armed()).toHaveLength(0);
+        expect(daemonState.backgroundCatchups.catchingUp(CG)).toBe(false);
+        member.agent.eventBus.emit(DKGEvent.CONTEXT_GRAPH_SUBSCRIPTION_ACTIVATED, { contextGraphId: CG });
+      }
       release();
-      await waitUntil(() => job.status === 'done' ? true : undefined, 'the existing job to drain');
+      await waitUntil(() => job.finishedAt !== undefined ? true : undefined, 'the existing job to drain');
+      expect(job.status).toBe('unreachable');
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(member.subscription()?.synced).toBe(false);
       expect(runs).toEqual([CG]);
-      expect(armed()).toHaveLength(0);
+      expect(armed()).toHaveLength(disposed ? 0 : 1);
     } finally { release(); }
   });
 
