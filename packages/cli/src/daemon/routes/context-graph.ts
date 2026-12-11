@@ -182,13 +182,12 @@ import {
 } from '../state.js';
 import {
   type CatchupJobState,
-  type CatchupJob,
   type CatchupTracker,
   toCatchupStatusResponse,
 } from '../types.js';
 import {
   recordCatchupRequest,
-  recordSyntheticCatchupJob,
+  createSyntheticCatchupJob,
 } from '../catchup-telemetry.js';
 import { startContextGraphCatchupJob } from '../context-graph-catchup-job.js';
 import { followContextGraphCatchupJob } from '../context-graph-readiness-repeat.js';
@@ -2136,24 +2135,10 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
           return catchupShuttingDownResponse(res, shouldSyncSharedMemory);
         }
         effectiveSyncMode = lifetimeMutation.syncMode;
-        const jobId = reusableDoneJob?.jobId ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-        if (!reusableDoneJob) {
-          const syntheticJob: CatchupJob = {
-            jobId,
-            contextGraphId,
-            includeWorkspace: shouldSyncSharedMemory,
-            status: "done",
-            durablePlane: readAuthority.registration === 'unregistered' ? 'not-applicable' : 'required',
-            queuedAt: Date.now(),
-            startedAt: Date.now(),
-            finishedAt: Date.now(),
-          };
-          catchupTracker.jobs.set(jobId, syntheticJob);
-          catchupTracker.latestByContextGraph.set(contextGraphId, jobId);
-          // Born terminal, so its I8 point is owed right here — there is no
-          // continuation that could later emit it. No I9: it never ran.
-          recordSyntheticCatchupJob(syntheticJob);
-        }
+        const jobId = (reusableDoneJob ?? createSyntheticCatchupJob(catchupTracker, {
+          contextGraphId, includeWorkspace: shouldSyncSharedMemory,
+          durablePlane: readAuthority.registration === 'unregistered' ? 'not-applicable' : 'required',
+        })).jobId;
         recordCatchupRequest(
           reusableDoneJob ? 'ready_replay' : 'ready_synthetic',
           shouldSyncSharedMemory,

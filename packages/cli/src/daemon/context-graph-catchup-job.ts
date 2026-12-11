@@ -17,9 +17,7 @@ import {
 } from '../context-graph-readiness.js';
 import { classifyAndCommitContextGraphCatchup } from '../context-graph-catchup-readiness-owner.js';
 import {
-  beginWalkCatchupJob,
-  recordTerminalOnce,
-  releaseCatchupJob,
+  runWalkCatchupJob,
 } from './catchup-telemetry.js';
 import { daemonState, DEBUG_SYNC_TRACE } from './state.js';
 import type { CatchupJob, CatchupTracker } from './types.js';
@@ -90,14 +88,8 @@ export function startContextGraphCatchupJob(
     }
   }
 
-  // Retain the continuation so graceful shutdown can drain it, and hold the
-  // ENTRY (not the jobId) in the closure below: the ledger slot is released
-  // as soon as the job settles, and looking the entry up by id afterwards
-  // would find nothing and re-emit its terminal point.
-  const ledgerEntry = beginWalkCatchupJob(job);
-
   const jobContextGraphId = contextGraphId;
-  const settled = (async () => {
+  const settled = runWalkCatchupJob(job, async () => {
     job.status = "running";
     job.startedAt = Date.now();
     if (DEBUG_SYNC_TRACE) console.log(`[catchup] job=${jobId} contextGraph=${jobContextGraphId} started`);
@@ -226,21 +218,8 @@ export function startContextGraphCatchupJob(
       if (DEBUG_SYNC_TRACE) console.log(`[catchup] job=${jobId} contextGraph=${jobContextGraphId} threw: ${job.error}`);
     } finally {
       job.finishedAt = Date.now();
-      // Synchronous, guarded, and inside the retained task's `finally` so it
-      // runs before the task settles and the shutdown drain observes it. Not
-      // "before any await" — a terminal status only exists after the work.
-      recordTerminalOnce(ledgerEntry);
-      releaseCatchupJob(ledgerEntry);
     }
-  })().catch((err: unknown) => {
-    // The body above catches everything into `job.error`, so this is a
-    // backstop for the `finally` itself. Without it a throw here would be an
-    // unhandled rejection on a detached task.
-    console.error(
-      `[catchup] job=${jobId} continuation failed: ${err instanceof Error ? err.message : String(err)}`,
-    );
   });
-  ledgerEntry.task = settled;
   return { job, settled };
 }
 
