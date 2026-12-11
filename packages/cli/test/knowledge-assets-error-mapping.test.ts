@@ -81,6 +81,38 @@ describe('knowledge-assets mutation error mapping', () => {
     expect(error.message).toBe(originalMessage);
   });
 
+  it('preserves one sanitized stage in a terminal one-shot HTTP 207 response', async () => {
+    const error = new Error('Scoped assertion read failed at https://rpc.example/private-token');
+    const originalMessage = error.message;
+    tagPromoteError('assertionScopedQuads', error);
+    const promote = vi.fn(async () => { throw error; });
+    const agent = withDurableShareOwner({
+      probeContextGraphWritePreflight: async () => ({ storeAvailable: true, exists: true,
+        hasLocalContent: true, declarationFound: true, accessPolicy: 'public', callerAuthorized: true }),
+      assertion: {
+        history: async () => null, create: async () => 'urn:assertion', write: async () => {},
+        finalize: async () => ({ merkleRoot: new Uint8Array(32), authorAddress: `0x${'11'.repeat(20)}` }),
+        promote,
+      },
+    }, shareStores);
+    const { record, res } = fakeResponse();
+    const url = new URL('http://localhost/api/knowledge-assets');
+    await handleKnowledgeAssetsRoutes({ url, path: url.pathname, res, agent,
+      req: { method: 'POST', url: url.pathname, __dkgPrebufferedBody: Buffer.from(JSON.stringify({
+        contextGraphId: 'cg-1', name: 'one-shot', alsoShareSwm: true,
+        quads: [{ subject: 'urn:s', predicate: 'urn:p', object: '"value"' }],
+      })) }, authentication: requestAuthentication({ kind: 'anonymous' }),
+    } as unknown as RequestContext);
+    expect(promote).toHaveBeenCalledOnce();
+    expect(record.status, record.body).toBe(207);
+    expect(JSON.parse(record.body)).toMatchObject({ status: 'wm-sealed',
+      recoveryState: 'inspection-required', retryable: false,
+      errors: [{ phase: 'swm-share', error: '[promote:assertionScopedQuads] Scoped assertion read failed at [rpc]' }],
+    });
+    expect(record.body).not.toContain('private-token');
+    expect(error.message).toBe(originalMessage);
+  });
+
   it.each(['KA_ASSERTION_ALREADY_FINALIZED', 'ASSERTION_EMPTY', 'KA_SLOT_ALREADY_CLAIMED', 'KA_RESERVED_ID_MISMATCH'])('keeps the %s conflict mapping', (code) => {
     const { record, res } = fakeResponse();
     respondAssertionError(res, { code, message: 'caller precondition' });
