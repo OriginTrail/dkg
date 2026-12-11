@@ -626,7 +626,7 @@ export const COPY = {
   "services.problem.error": "Publishing the offer failed.",
   "services.problem.none": "The offer is not published yet.",
   "services.retry": "The node tries again at {t}.",
-  "services.withdrawn": "Withdrawn: buyers' nodes no longer route calls to it.",
+  "services.withdrawn": "You withdrew this service, so buyers can't use it any more.",
   "services.paused.body": "You paused this service, so buyers can't use it. Its offer stays listed, and this node still pays TRAC when it needs extending. To stop that, withdraw it.",
   "services.down.body": "The backend is not answering: buyers see the service as unavailable, and nothing is charged for calls it does not serve.",
   "services.edit": "Edit",
