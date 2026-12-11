@@ -22,29 +22,19 @@ export function isPromoteStepName(value: string): value is PromoteStepName {
   return PROMOTE_STEP_NAME_SET.has(value);
 }
 
-export interface PromoteStepMetadata { readonly promoteStep: PromoteStepName }
-
-// Frozen errors cannot accept a field. Retain their identity too, without wrapping
-// typed storage/curator failures or changing their retry classification.
-const frozenSteps = new WeakMap<object, PromoteStepName>();
+// One process-local owner preserves typed/frozen error identity without mutating errors.
+const promoteSteps = new WeakMap<object, PromoteStepName>();
 
 export function getPromoteStep(err: unknown): PromoteStepName | undefined {
-  if (err === null || (typeof err !== 'object' && typeof err !== 'function')) return undefined;
-  const frozen = frozenSteps.get(err);
-  if (frozen !== undefined) return frozen;
-  try {
-    const step = Reflect.get(err, 'promoteStep');
-    return typeof step === 'string' && isPromoteStepName(step) ? step : undefined;
-  } catch { return undefined; }
+  return err !== null && (typeof err === 'object' || typeof err === 'function')
+    ? promoteSteps.get(err) : undefined;
 }
 
 /** Innermost stage wins. A primitive rejection is wrapped once, with its cause. */
 export function tagPromoteError(step: PromoteStepName, err: unknown): unknown {
   const error = err !== null && (typeof err === 'object' || typeof err === 'function')
     ? err : new Error(String(err), { cause: err });
-  if (getPromoteStep(error) !== undefined) return error;
-  try { Object.defineProperty(error, 'promoteStep', { value: step }); }
-  catch { frozenSteps.set(error, step); }
+  if (!promoteSteps.has(error)) promoteSteps.set(error, step);
   return error;
 }
 

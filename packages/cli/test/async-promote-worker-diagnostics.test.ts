@@ -34,6 +34,24 @@ describe('runPromoteJob diagnostics', () => {
     ({ queue, logs, enqueueAndClaim } = fixture);
   });
 
+  it('persists one stage prefix on a retryable timeout without changing classification', async () => {
+    const job = await enqueueAndClaim();
+    const error = new Error('rate limit exceeded — request timed out');
+    tagPromoteError('encodeWorkspaceGossipPayload', error);
+    tagPromoteError('assertionScopedQuads', error);
+    const result = await runPromoteJob({ job, queue, workerId: 'worker-test',
+      runPromote: async () => { throw error; }, now: fixture.clock.now,
+      heartbeatIntervalMs: 0, log: message => { logs.push(message); } });
+    expect(result).toMatchObject({ outcome: 'failed_retrying', error: { classification: 'transient', retryable: true } });
+    const stored = await queue.getStatus(job.jobId);
+    expect(stored).toMatchObject({ state: 'failed_retrying', attempt: { lastError: {
+      classification: 'transient', retryable: true,
+      message: '[promote:encodeWorkspaceGossipPayload] rate limit exceeded — request timed out',
+    } } });
+    expect(error.message).toBe('rate limit exceeded — request timed out');
+    expect(promoteFailureDiagnostics(logs)[0]).toMatchObject({ stage: 'encodeWorkspaceGossipPayload' });
+  });
+
   it('logs bounded tagged failure evidence that survives terminal cleanup without leaking the message', async () => {
     const job = await enqueueAndClaim();
     const sensitiveMessage = 'query failed for secret-sentinel and https://rpc.example/private-key';
