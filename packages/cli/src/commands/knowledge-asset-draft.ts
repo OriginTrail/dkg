@@ -63,9 +63,8 @@ export function registerKnowledgeAssetDraftCommands(kaCmd: Command): void {
       const contextGraphId = requiredContextGraphId(opts);
       const { quads } = await loadWritableInput(opts);
       const client = await ApiClient.connect();
-      const result = await client.knowledgeAssetWrite(contextGraphId, name, quads, {
-        ...(subGraphName(opts) ? { subGraphName: subGraphName(opts) } : {}),
-      });
+      const subGraph = subGraphName(opts);
+      const result = await client.knowledgeAssetWrite(contextGraphId, name, quads, subGraph ? { subGraphName: subGraph } : {});
       console.log('Knowledge asset write complete:');
       console.log(`  Name:           ${name}`);
       console.log(`  Context graph:  ${contextGraphId}`);
@@ -188,9 +187,8 @@ export function registerKnowledgeAssetDraftRecoveryCommands(kaCmd: Command): voi
   ))
     .action(async (name: string, opts: ActionOpts) => runAction(async () => {
       const client = await ApiClient.connect();
-      const result = await client.knowledgeAssetDiscard(requiredContextGraphId(opts), name, {
-        ...(subGraphName(opts) ? { subGraphName: subGraphName(opts) } : {}),
-      });
+      const subGraph = subGraphName(opts);
+      const result = await client.knowledgeAssetDiscard(requiredContextGraphId(opts), name, subGraph ? { subGraphName: subGraph } : {});
       if (opts.json) {
         console.log(JSON.stringify(result, null, 2));
         return;

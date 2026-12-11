@@ -42,9 +42,8 @@ export function registerKnowledgeAssetShareCommands(kaCmd: Command): void {
   ))
     .action(async (name: string, opts: ActionOpts) => runAction(async () => {
       const client = await ApiClient.connect();
-      const result = await client.knowledgeAssetShareAsync(requiredContextGraphId(opts), name, {
-        ...(subGraphName(opts) ? { subGraphName: subGraphName(opts) } : {}),
-      });
+      const subGraph = subGraphName(opts);
+      const result = await client.knowledgeAssetShareAsync(requiredContextGraphId(opts), name, subGraph ? { subGraphName: subGraph } : {});
       console.log('Knowledge asset share job accepted:');
       console.log(`  Job ID:  ${result.jobId}`);
       console.log(`  State:   ${result.state}`);
