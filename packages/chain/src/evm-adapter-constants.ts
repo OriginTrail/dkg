@@ -55,8 +55,8 @@ export const RPC_READ_STALL_TIMEOUT_MS = 4_000;
 export const RPC_SECURITY_GATE_ATTEMPT_TIMEOUT_MS = 1_000;
 
 /**
- * Per-attempt deadline for the configured-chainId identity gate
- * (`ensureConfiguredStaticChainIdValidated`) and its caller-side wrappers.
+ * Per-attempt deadline for the configured-chainId identity gate owned by
+ * ValidatedRpcEndpoint and enforced during provider acquisition.
  *
  * Deliberately ALWAYS capped: unlike the `pointRead` policy this does NOT
  * relax to uncapped on a single-RPC node (`resolveCapMs`,

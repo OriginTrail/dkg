@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { ValidatedRpcEndpointPool, type RpcEndpoint } from './validated-rpc-endpoint.js';
 
 import { captureRpcActivityObserver, withRpcActivityObserver } from './rpc-activity-observer.js';
 import { readTip } from './rpc-tip-read.js';
@@ -68,7 +69,6 @@ import {
   activeRpcRequestAbortSignal,
   activeRpcRequestContext,
   withDetachedRpcRequestContext,
-  withOwnedRpcRequestContext,
   withRpcRequestContext,
   withRpcRequestTimeout,
   waitForActiveRpcRequest,
@@ -95,7 +95,6 @@ import { computeApprovalAction, effectivePublishAllowance, V10_PUBLISH_ONCHAIN_M
 import { prepareV10WriteWithAllowanceRecovery } from './evm-v10-write-preparation.js';
 import { formatProviderContext } from './evm-adapter-types.js';
 import {
-  AbortableKeyedSingleFlight,
   ReadThroughTtlCache,
 } from './keyed-ttl-single-flight-cache.js';
 import { SharedAdapterInitialization, initializationBinder } from './evm-adapter-shared-init.js';
@@ -1036,22 +1035,7 @@ export class EVMChainAdapterBase {
 
   protected cachedChainId: { value: bigint; cachedAt: number } | undefined;
 
-  protected readonly configuredStaticChainIdsByProvider = new Map<
-    JsonRpcProvider,
-    { value: bigint; cachedAt: number }
-  >();
-
-  /**
-   * Keep shared validation work inside the caller's admission class. A
-   * background validation must not borrow the foreground reserve, while a
-   * foreground caller must not wait behind lower-priority physical work.
-   */
-  protected readonly configuredStaticChainIdValidationsByProvider: Readonly<
-    Record<RpcRequestClass, AbortableKeyedSingleFlight<JsonRpcProvider, bigint>>
-  > = Object.freeze({
-    foreground: new AbortableKeyedSingleFlight<JsonRpcProvider, bigint>(),
-    background: new AbortableKeyedSingleFlight<JsonRpcProvider, bigint>(),
-  });
+  private readonly rpcEndpointPool: ValidatedRpcEndpointPool;
 
   protected cachedKav10Address: { value: string; cachedAt: number } | undefined;
 
@@ -1093,8 +1077,7 @@ export class EVMChainAdapterBase {
         providers: () => this.providers,
         rpcUrls: () => this.rpcUrls,
         scanPageSize: () => this.cgRegistryScanPageSize,
-        ensureConfiguredStaticChainIdValidated: (provider) =>
-          this.ensureConfiguredStaticChainIdValidated(provider),
+        endpointFor: (provider) => this.validatedRpcEndpoint(provider),
         rebindContract: (contract, provider) => this.rebindContract(contract, provider),
         readLatestBlock: () => this.readTipProvider(
           'resolveContextGraphIdByNameHash current-slot anchor',
@@ -1181,12 +1164,7 @@ export class EVMChainAdapterBase {
    */
   invalidatePublishPreflightCache(): void {
     this.cachedChainId = undefined;
-    this.configuredStaticChainIdsByProvider.clear();
-    for (const validation of Object.values(
-      this.configuredStaticChainIdValidationsByProvider,
-    )) {
-      validation.invalidateAll('Configured chainId validation was invalidated');
-    }
+    this.rpcEndpointPool.invalidate();
     this.cachedKav10Address = undefined;
     this.cachedMinRequiredSignatures = undefined;
     this.cachedContractDeployBlocks.clear();
@@ -1397,6 +1375,7 @@ export class EVMChainAdapterBase {
     // attempt at `_send` + every ethers-internal retry attempt) to the tracker —
     // see createRpcRequestProvider for the invariant.
     this.configuredStaticChainId = configuredStaticChainId(config);
+    this.rpcEndpointPool = new ValidatedRpcEndpointPool(this.configuredStaticChainId, EVMChainAdapterBase.PREFLIGHT_TTL_MS);
     const staticNetwork = this.configuredStaticChainId == null
       ? undefined
       : ethers.Network.from(this.configuredStaticChainId);
@@ -1443,13 +1422,12 @@ export class EVMChainAdapterBase {
       // `(a as any).providers` / `(a as any).rpcUrls` after construction still
       // propagates live. `providers`/`rpcUrls` are built in lockstep
       // (`providers = rpcUrls.map(...)`), so index i pairs provider[i]↔rpcUrl[i].
-      () => this.providers.map((provider, i) => ({ provider, rpcUrl: this.rpcUrls[i] })),
+      () => this.providers.map((provider) => this.validatedRpcEndpoint(provider)),
       // `this.chainId` is assigned later in this constructor (after the client is
       // built), so pass a LIVE thunk — resolved at metric-record time — rather
       // than capturing the still-undefined field value here.
       () => this.chainId,
       {
-        validateEndpoint: async (endpoint) => { await this.ensureConfiguredStaticChainIdValidated(endpoint.provider); },
         prepareForSigning: (signer, populated) => this.prepareSignerTransaction(signer, populated),
         // Endpoint-stickiness config. The kill-switch is resolved HERE at the config
         // boundary (LIVE per-check so flipping the env + restart disables it) so the
@@ -3609,12 +3587,12 @@ export class EVMChainAdapterBase {
               ]
             : eligible;
         let pageError: unknown;
-        for (const { provider } of ordered) {
+        for (const { provider: candidate } of ordered) {
           try {
-            await withRpcRequestTimeout(
+            const provider = await withRpcRequestTimeout(
               CONFIGURED_CHAIN_ID_VALIDATION_TIMEOUT_MS,
               `${label} chainId validation`,
-              () => this.ensureConfiguredStaticChainIdValidated(provider),
+              () => this.validatedRpcEndpoint(candidate).providerForRequest(),
             );
             let contract = connected.get(provider);
             if (!contract) {
@@ -3728,12 +3706,12 @@ export class EVMChainAdapterBase {
   }> {
     let probeError: unknown;
     const reachable: ScanProvider[] = [];
-    for (const provider of this.providers) {
+    for (const candidate of this.providers) {
       try {
-        await withRpcRequestTimeout(
+        const provider = await withRpcRequestTimeout(
           CONFIGURED_CHAIN_ID_VALIDATION_TIMEOUT_MS,
           `${operationLabel} chainId validation`,
-          () => this.ensureConfiguredStaticChainIdValidated(provider),
+          () => this.validatedRpcEndpoint(candidate).providerForRequest(),
         );
         const backendHead = await withRpcRequestTimeout(
           RPC_READ_STALL_TIMEOUT_MS,
@@ -3803,12 +3781,12 @@ export class EVMChainAdapterBase {
     //    when a reachable (e.g. pruned) backend could still degrade to the scan.
     let probeError: unknown;
     const reachable: ScanProvider[] = [];
-    for (const provider of this.providers) {
+    for (const candidate of this.providers) {
       try {
-        await withRpcRequestTimeout(
+        const provider = await withRpcRequestTimeout(
           CONFIGURED_CHAIN_ID_VALIDATION_TIMEOUT_MS,
           `${operationLabel} chainId validation`,
-          () => this.ensureConfiguredStaticChainIdValidated(provider),
+          () => this.validatedRpcEndpoint(candidate).providerForRequest(),
         );
         // Bound the probe: these are direct per-backend reads (not via the
         // FallbackProvider), so without a timeout a hung `getBlockNumber()` would
@@ -3998,53 +3976,15 @@ export class EVMChainAdapterBase {
       ? (await this.readProvider('getNetwork (chainId)', (p) => p.getNetwork())).chainId
       : await this.rpcFailover.read(
           createRpcReadDescriptor('validate configured chainId'),
-          (p) => this.ensureConfiguredStaticChainIdValidated(p),
+          async () => this.configuredStaticChainId!,
         );
     this.cachedChainId = { value: chainId, cachedAt: now };
     return chainId;
   }
 
-  protected async ensureConfiguredStaticChainIdValidated(provider: JsonRpcProvider): Promise<bigint> {
-    if (this.configuredStaticChainId == null) return 0n;
-    const now = Date.now();
-    const cached = this.configuredStaticChainIdsByProvider.get(provider);
-    if (EVMChainAdapterBase.preflightCacheFresh(cached, now)) {
-      return cached!.value;
-    }
-
-    const requestClass = activeRpcRequestContext().requestClass;
-    return this.configuredStaticChainIdValidationsByProvider[requestClass].run(
-      provider,
-      (sharedSignal) => withOwnedRpcRequestContext(
-        {
-          requestClass,
-          signal: sharedSignal,
-        },
-        () => withRpcRequestTimeout(
-          CONFIGURED_CHAIN_ID_VALIDATION_TIMEOUT_MS,
-          'configured chainId validation',
-          async () => {
-            const raw = await provider.send('eth_chainId', []);
-            const live = BigInt(raw);
-            if (live !== this.configuredStaticChainId) {
-              throw new Error(
-                `Configured chainId ${this.configuredStaticChainId} does not match RPC chainId ${live}`,
-              );
-            }
-            return live;
-          },
-        ),
-      ),
-      activeRpcRequestAbortSignal(),
-      (live) => {
-        this.configuredStaticChainIdsByProvider.set(provider, {
-          value: live,
-          cachedAt: Date.now(),
-        });
-        this.cachedChainId = { value: live, cachedAt: Date.now() };
-      },
-      'Configured chainId validation has no active waiters',
-    );
+  protected validatedRpcEndpoint(provider: JsonRpcProvider): RpcEndpoint {
+    const index = this.providers.indexOf(provider);
+    return this.rpcEndpointPool.get(provider, this.rpcUrls[index] ?? 'dkg-rpc://detached-provider');
   }
 
   /**

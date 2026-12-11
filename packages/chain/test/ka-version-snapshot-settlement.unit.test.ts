@@ -335,14 +335,14 @@ describe('coherent snapshot tuple settlement over real HTTP', () => {
         initialized: boolean;
         providers: JsonRpcProvider[];
         contracts: { knowledgeAssetStorage: Contract };
-        ensureConfiguredStaticChainIdValidated: (provider: JsonRpcProvider) => Promise<bigint>;
+        validatedRpcEndpoint(provider: JsonRpcProvider): { providerForRequest(): Promise<JsonRpcProvider> };
       };
       mutable.initialized = true;
       mutable.contracts.knowledgeAssetStorage = new Contract(KAS_ADDRESS, ABI, mutable.providers[0]);
       // Populate the actual configured-chain cache via real RPC, outside the
       // measured resolution. No fake providers, clocks, governor or validation.
-      await mutable.ensureConfiguredStaticChainIdValidated(mutable.providers[0]);
-      await mutable.ensureConfiguredStaticChainIdValidated(mutable.providers[1]);
+      await mutable.validatedRpcEndpoint(mutable.providers[0]).providerForRequest();
+      await mutable.validatedRpcEndpoint(mutable.providers[1]).providerForRequest();
       expect(primary.calls.map((call) => call.method)).toEqual(['eth_chainId']);
       expect(fallback.calls.map((call) => call.method)).toEqual(['eth_chainId']);
       primary.calls.length = 0; fallback.calls.length = 0; primaryDispatchTimes.length = 0;

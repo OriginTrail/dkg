@@ -8,8 +8,8 @@
  *
  * SAFETY BOUNDARY: this module holds NO transaction-safety state — no WAL, no
  * per-wallet serializer, no approval latch. The adapter's tx-orchestration owns
- * all of that and calls into this surface. The ONLY mutable state it owns is a
- * TRANSPORT-ORDERING preference (endpoint stickiness), fully delegated to the
+ * all of that and calls into this surface. Endpoint identity validation belongs
+ * to `ValidatedRpcEndpoint`; ordering preferences are delegated to the
  * `EndpointStickiness` state machine (see endpoint-stickiness.ts): a "prefer the
  * last-good backend, re-probe the primary at most once per TTL" model, keyed on
  * `rpcUrl` (survives a live pool rebind), that also tracks whether the preference
@@ -24,9 +24,9 @@
  * module never references the adapter; it is constructed with one required
  * capability and optional hooks (`RpcFailoverClientOptions`):
  *   1. `getEndpoints()` — a LIVE thunk over the RPC endpoints, each a
- *      `{ provider, rpcUrl }` pair. One object per endpoint keeps the
- *      `provider ↔ rpcUrl` pairing explicit inside every failover loop (not an
- *      index invariant across two parallel arrays); reading it live lets a
+ *      capability supplying its URL and a validated provider for each request.
+ *      Endpoint construction owns static validation or dynamic network detection.
+ *      Reading the capabilities live lets a
  *      mid-flight rebind of the pool take effect. The `rpcUrl` is
  *      host-only-reduced before it reaches any log or error message.
  *   2. `prepareForSigning` — the adapter's signer-side preparation (nonce, gas
@@ -94,17 +94,8 @@ import {
   STICKY_PREFERRED_TTL_MS,
 } from './evm-adapter-constants.js';
 
-/**
- * One RPC endpoint as a SINGLE boundary: the bare per-endpoint provider paired
- * with its configured URL. Modeling the pair as one object (instead of two
- * parallel `providers[]` / `rpcUrls[]` arrays indexed in lockstep) makes the
- * `provider ↔ rpcUrl` invariant explicit and unbreakable inside every failover
- * loop. The `rpcUrl` is host-only-reduced before it reaches any log / error.
- */
-export interface RpcEndpoint {
-  provider: JsonRpcProvider;
-  rpcUrl: string;
-}
+import type { RpcEndpoint } from './validated-rpc-endpoint.js';
+export { type RpcEndpoint } from './validated-rpc-endpoint.js';
 
 /** Optional absolute deadline and low-cardinality label for one receipt pass. */
 export interface ReceiptLookupOptions {
@@ -163,17 +154,12 @@ export interface PreparedTransaction {
   readonly signer: EvmSigner;
 }
 
-/** Optional per-endpoint transport preflight, e.g. static-network chain-id validation. */
-export type ValidateEndpointFn = (endpoint: RpcEndpoint) => Promise<void>;
-
 /**
  * Optional transport hooks + config for `RpcFailoverClient`, grouped in ONE
  * object so the constructor boundary stays readable as knobs are added (no
  * positional `undefined` placeholders for unrelated optional concerns).
  */
 export interface RpcFailoverClientOptions {
-  /** Optional per-endpoint transport preflight, e.g. static-network chain-id validation. */
-  validateEndpoint?: ValidateEndpointFn;
   /** Signer-side preparation run by `prepareTransaction` (see `PrepareForSigningFn`). */
   prepareForSigning?: PrepareForSigningFn;
   /** Endpoint-stickiness configuration (Mechanism B). */
@@ -220,8 +206,6 @@ export class RpcFailoverClient {
   private readonly stickiness: EndpointStickiness;
   /** Which endpoint refused which read (see endpoint-read-refusals.ts). */
   private readonly readRefusals: EndpointReadRefusals;
-  /** Optional per-endpoint transport preflight (from `options.validateEndpoint`). */
-  private readonly validateEndpoint?: ValidateEndpointFn;
   /** Signer-side preparation (from `options.prepareForSigning`). */
   private readonly prepareForSigning: PrepareForSigningFn;
   private readonly readThrottleRetries: number;
@@ -234,12 +218,11 @@ export class RpcFailoverClient {
     // construct this client BEFORE its own `chainId` field is assigned and still
     // have the label resolve correctly at metric-record time.
     private readonly chainId: () => string,
-    // Optional transport hooks/config in ONE object (preflight, signer-side
+    // Optional transport hooks/config in ONE object (signer-side
     // preparation, stickiness) so adding a knob never appends another positional
     // `undefined`.
     options?: RpcFailoverClientOptions,
   ) {
-    this.validateEndpoint = options?.validateEndpoint;
     this.prepareForSigning = options?.prepareForSigning ?? ((signer, populated) => signer.populateTransaction(populated));
     this.readThrottleRetries = options?.readThrottleRetries ?? 2;
     this.readThrottleBackoffMs = options?.readThrottleBackoffMs ?? 250;
@@ -475,12 +458,12 @@ export class RpcFailoverClient {
       const attempt = attempts[i];
       const endpoint = attempt.endpoint;
       try {
-        await this.validateEndpointForAttempt(
+        const provider = await this.providerForAttempt(
           endpoint,
           RPC_TRANSACTION_POPULATION_ATTEMPT_TIMEOUT_MS,
           `${label} chainId validation via RPC #${i + 1}`,
         );
-        const rpcSigner = this.rebindSigner(signer, endpoint.provider);
+        const rpcSigner = this.rebindSigner(signer, provider);
         const connected = this.rebindContract(contract, rpcSigner) as any;
         const populated = await withRpcRequestTimeout<ethers.TransactionRequest>(
           RPC_TRANSACTION_POPULATION_ATTEMPT_TIMEOUT_MS,
@@ -591,9 +574,9 @@ export class RpcFailoverClient {
     for (let i = 0; i < attempts.length; i += 1) {
       const { endpoint } = attempts[i];
       try {
-        await this.validateEndpointForAttempt(endpoint, RPC_TRANSACTION_POPULATION_ATTEMPT_TIMEOUT_MS, `${label} chainId validation via RPC #${i + 1}`);
+        const provider = await this.providerForAttempt(endpoint, RPC_TRANSACTION_POPULATION_ATTEMPT_TIMEOUT_MS, `${label} chainId validation via RPC #${i + 1}`);
         return await withRpcRequestTimeout<number>(RPC_TRANSACTION_POPULATION_ATTEMPT_TIMEOUT_MS, `${label} via RPC #${i + 1}`,
-          () => endpoint.provider.getTransactionCount(address, 'pending'));
+          () => provider.getTransactionCount(address, 'pending'));
       } catch (err) {
         if (!isRpcEndpointFailoverEligible(err)) throw err;
         lastRetryable = err;
@@ -630,11 +613,10 @@ export class RpcFailoverClient {
           for (let i = 0; i < attempts.length; i += 1) {
             const attempt = attempts[i];
             const endpoint = attempt.endpoint;
-            const provider = endpoint.provider;
             let sendStarted = false;
             span.addEvent('broadcast.attempt', { attempt: i + 1 });
             try {
-              await this.validateEndpointForAttempt(
+              const provider = await this.providerForAttempt(
                 endpoint,
                 RPC_BROADCAST_ATTEMPT_TIMEOUT_MS,
                 `${label} chainId validation via RPC #${i + 1}`,
@@ -844,15 +826,13 @@ export class RpcFailoverClient {
         : attemptStartedAt + attemptBudgetMs;
       return async () => {
         const endpoint = attempt.endpoint;
-        if (this.validateEndpoint) {
-          await this.runProviderAttemptStage(
-            () => { attempt.recordStart(); return this.validateEndpoint!(endpoint); },
-            attemptDeadlineMs,
-            `${label} chainId validation via RPC #${index + 1}`,
-          );
-        }
+        const provider = await this.runProviderAttemptStage(
+          () => { attempt.recordStart(); return endpoint.providerForRequest(); },
+          attemptDeadlineMs,
+          `${label} chainId validation via RPC #${index + 1}`,
+        );
         return this.runProviderAttemptStage(
-          () => { attempt.recordStart(); return fn(endpoint.provider); },
+          () => { attempt.recordStart(); return fn(provider); },
           attemptDeadlineMs,
           `${label} via RPC #${index + 1}`,
         );
@@ -994,21 +974,13 @@ export class RpcFailoverClient {
     return contract.connect(runner) as Contract;
   }
 
-  private async validateEndpointForAttempt(
+  private async providerForAttempt(
     endpoint: RpcEndpoint,
     timeoutMs: number | undefined,
     timeoutLabel: string,
-  ): Promise<void> {
-    if (!this.validateEndpoint) return;
-    if (timeoutMs == null) {
-      await this.validateEndpoint(endpoint);
-      return;
-    }
-    await withRpcRequestTimeout(
-      timeoutMs,
-      timeoutLabel,
-      () => this.validateEndpoint!(endpoint),
-    );
+  ): Promise<JsonRpcProvider> {
+    if (timeoutMs == null) return endpoint.providerForRequest();
+    return withRpcRequestTimeout(timeoutMs, timeoutLabel, () => endpoint.providerForRequest());
   }
 
   /** Rebind a SIGNER to `provider` for one per-endpoint preparation attempt. */
