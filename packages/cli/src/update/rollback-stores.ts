@@ -1,4 +1,3 @@
-import { readSlotRelease } from './rollback-target.js';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import {
@@ -41,9 +40,6 @@ export const consoleRollbackStoresIo: RollbackStoresIo = {
   log: (message) => console.log(message),
   error: (message) => console.error(message),
 };
-
-/** The release in a blue-green slot, from the shared target reader. */
-export function readSlotVersion(slotDir: string): string | null { return readSlotRelease(slotDir).version; }
 
 /**
  * The newest inventory schema `release` opens: 0 for releases before the

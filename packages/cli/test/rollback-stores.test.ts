@@ -1,3 +1,4 @@
+import { readSlotRelease } from '../src/update/rollback-target.js';
 import { appendFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -90,7 +91,6 @@ import {
   checkRollbackStores,
   inventoryUserVersionForRelease,
   MARKETPLACE_BUYER_LEDGER_FIRST_RELEASE,
-  readSlotVersion,
   readsLegacyBuyerJournals,
   readsOnlyLegacyPlacementRepairs,
 } from '../src/update/rollback-stores.js';
@@ -816,9 +816,9 @@ describe('rollback store helpers', () => {
       JSON.stringify({ version: '10.0.24' }),
     );
 
-    expect(readSlotVersion(gitSlot)).toBe('10.0.25');
-    expect(readSlotVersion(npmSlot)).toBe('10.0.24');
-    expect(readSlotVersion(join(wiring.root, 'empty-slot'))).toBeNull();
+    expect(readSlotRelease(gitSlot).version).toBe('10.0.25');
+    expect(readSlotRelease(npmSlot).version).toBe('10.0.24');
+    expect(readSlotRelease(join(wiring.root, 'empty-slot')).version).toBeNull();
   });
 
   it('maps release versions to the newest inventory schema they open, as update selection orders them', () => {
