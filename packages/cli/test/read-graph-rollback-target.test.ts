@@ -31,18 +31,13 @@ const BUILD = resolveQueryConfig({ readGraphs: { contextGraphs: { notes: { layer
 const OFF = resolveQueryConfig({ readGraphs: 'off', viewSemantics: 'merged' });
 
 /** A built slot in the git layout: `releases/<slot>` with the CLI entry point and its package version. */
-async function slot(name: 'a' | 'b', version: string, options: { guard?: 'git' | 'npm' } = {}): Promise<string> {
+async function slot(name: 'a' | 'b', version: string, options: { layout?: 'git' | 'npm'; capability?: unknown } = {}): Promise<string> {
   const dir = join(home, 'releases', name);
-  await mkdir(join(dir, 'packages', 'cli', 'dist'), { recursive: true });
-  await writeFile(join(dir, 'packages', 'cli', 'dist', 'cli.js'), '');
-  await writeFile(join(dir, 'packages', 'cli', 'package.json'), JSON.stringify({ version }));
-  const guard = options.guard === 'git'
-    ? join(dir, 'packages', 'storage', 'dist')
-    : options.guard === 'npm' ? join(dir, 'node_modules', '@origintrail-official', 'dkg-storage', 'dist') : undefined;
-  if (guard) {
-    await mkdir(guard, { recursive: true });
-    await writeFile(join(guard, 'read-graph-partition-store.js'), '');
-  }
+  const cli = options.layout === 'npm' ? join(dir, 'node_modules', '@origintrail-official', 'dkg') : join(dir, 'packages', 'cli');
+  await mkdir(join(cli, 'dist'), { recursive: true });
+  await writeFile(join(cli, 'dist', 'cli.js'), '');
+  await writeFile(join(cli, 'package.json'), JSON.stringify({ version,
+    ...(options.capability === undefined ? {} : { dkgCapabilities: { readGraphPartition: options.capability } }) }));
   return dir;
 }
 
@@ -95,17 +90,31 @@ describe('read graphs and the Core rollback target', () => {
   it('reads the other slot, and refuses read graphs while it holds an older release', async () => {
     await activate('a');
     await slot('b', '10.1.0');
-    expect(await readGraphRollbackTarget('core')).toEqual({ kind: 'release', source: 'slot b', version: '10.1.0', holdsPartitionGuard: false });
+    expect(await readGraphRollbackTarget('core')).toEqual({ kind: 'release', source: 'slot b', version: '10.1.0', readGraphPartition: undefined });
     expect((await refusal('core'))?.issues[0]?.message).toContain('(slot b: 10.1.0)');
   });
 
-  it('accepts a slot whose build holds the partition guard, whatever version it reports', async () => {
+  it.each(['git', 'npm'] as const)('reads explicit recognition from the %s CLI package beside its version', async (layout) => {
     await activate('a');
-    await slot('b', '10.1.0', { guard: 'git' });
+    await slot('b', '10.1.0', { layout, capability: 1 });
     expect(await refusal('core')).toBeUndefined();
-    await rm(join(home, 'releases', 'b'), { recursive: true });
-    await slot('b', '10.1.0', { guard: 'npm' });
-    expect(await refusal('core')).toBeUndefined();
+    expect(await readGraphRollbackTarget('core')).toMatchObject({ readGraphPartition: 1, version: '10.1.0' });
+  });
+
+  it('fails closed on an unsupported declared capability even at a newer version', async () => {
+    await activate('a');
+    for (const capability of [0, 2, '1', null, false]) {
+      await slot('b', '10.9.0', { capability });
+      expect((await refusal('core'))?.issues[0]?.message).toContain('capability version 1');
+    }
+  });
+
+  it('does not infer recognition from an arbitrary built file', async () => {
+    await activate('a');
+    const dir = await slot('b', '10.1.0');
+    await mkdir(join(dir, 'packages', 'storage', 'dist'), { recursive: true });
+    await writeFile(join(dir, 'packages', 'storage', 'dist', 'read-graph-partition-store.js'), '');
+    expect(await refusal('core')).toBeDefined();
   });
 
   it('accepts read graphs when the slots are not set up or the other slot has no build', async () => {

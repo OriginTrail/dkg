@@ -1,4 +1,5 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { readSlotRelease } from './rollback-target.js';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   INVENTORY_SCHEMA_FIRST_RELEASES_V1,
@@ -41,19 +42,8 @@ export const consoleRollbackStoresIo: RollbackStoresIo = {
   error: (message) => console.error(message),
 };
 
-/** The release in a blue-green slot, from its git or npm layout. */
-export function readSlotVersion(slotDir: string): string | null {
-  for (const pkgPath of [
-    join(slotDir, 'packages', 'cli', 'package.json'),
-    join(slotDir, 'node_modules', '@origintrail-official', 'dkg', 'package.json'),
-  ]) {
-    try {
-      const version = String((JSON.parse(readFileSync(pkgPath, 'utf-8')) as { version?: string }).version ?? '').trim();
-      if (version) return version;
-    } catch { /* try next */ }
-  }
-  return null;
-}
+/** The release in a blue-green slot, from the shared target reader. */
+export function readSlotVersion(slotDir: string): string | null { return readSlotRelease(slotDir).version; }
 
 /**
  * The newest inventory schema `release` opens: 0 for releases before the

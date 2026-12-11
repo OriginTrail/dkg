@@ -177,6 +177,8 @@ export default defineConfig({
           'test/cpu-profile-live.test.ts',
           // Node-admin read-graph commands: routes on a real read-graph layer, command and client.
           'test/read-graphs-route.test.ts',
+          'test/daemon-read-graph-rollback-wiring.test.ts',
+          'test/start-read-graph-rollback-wiring.test.ts',
           'test/read-graphs-command.test.ts',
           'test/private-access-route.test.ts',
           // R8 — #1085 /register policy-matrix route tests, extracted from
