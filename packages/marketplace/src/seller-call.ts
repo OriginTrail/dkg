@@ -398,6 +398,12 @@ export class CallServices {
     return this.entries.flatMap((e) => (e.service ? [e.service.serviceId] : []));
   }
 
+  /** Configured operations whose backend has yet to report a service ID. */
+  unresolvedOperations() {
+    return this.entries.flatMap(({ service, setting }) => !service && setting.operation
+      ? [{ operation: setting.operation, pricePerUnit: setting.pricePerUnit }] : []);
+  }
+
   /** What the call services offer now: those whose definition can be sold. */
   offered(): OfferedCall[] {
     return this.entries.flatMap(({ service, definition }) =>

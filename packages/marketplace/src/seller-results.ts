@@ -54,7 +54,15 @@ export function pricesFrom(text: string): Record<string, Record<string, string>>
       if (!/^\d+$/.test(epoch) || typeof price !== 'string' || !/^\d+$/.test(price)) return null;
     }
   }
-  return parsed as Record<string, Record<string, string>>;
+  const prices = parsed as Record<string, Record<string, string>>;
+  const canonical = new Map<string, Record<string, string>>();
+  for (const [serviceId, byEpoch] of Object.entries(prices)) {
+    const id = serviceId.toLowerCase();
+    // A canonical key wins if a legacy file has both spellings.
+    const previous = canonical.get(id);
+    canonical.set(id, serviceId === id ? { ...previous, ...byEpoch } : { ...byEpoch, ...previous });
+  }
+  return Object.fromEntries(canonical);
 }
 
 export const minBig = (a: bigint, b: bigint) => (a < b ? a : b);

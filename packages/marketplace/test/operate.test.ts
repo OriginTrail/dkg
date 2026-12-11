@@ -7,7 +7,7 @@
  * now, the epoch's ledger and next landing, its batches, and its ended epochs'
  * pool and gross.
  */
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, open, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -64,10 +64,10 @@ const backend: Connector = {
   },
 };
 
-async function started(): Promise<Seller> {
+async function started(configuredPrice = PRICE): Promise<Seller> {
   const seller = new Seller({
     chain, dir, signer: SELLER.address, peerId: 'seller-peer', wallets: [SELLER.address], stopServingSeconds: 180, tickSeconds: 300,
-    services: [{ model: MODEL, serviceId: A, pricePerUnit: PRICE, capacity: null, provenance: 'upstream-claimed', connector: backend }],
+    services: [{ model: MODEL, serviceId: A, pricePerUnit: configuredPrice, capacity: null, provenance: 'upstream-claimed', connector: backend }],
   });
   await seller.load();
   await seller.tick();
@@ -137,12 +137,12 @@ describe('Operate', () => {
     // The next landing time: two hours from the epoch's start.
     expect(status.nextLandingAt - (await chain.getEpochTimes()).startsAt).toBe(2 * HOUR);
 
-    expect(await setNextPriceView(seller, A, 25n)).toMatchObject({ serviceId: A, price: '10', nextPrice: '25', nextPriceTrac: ethers.formatEther(25n) });
+    expect(await setNextPriceView(seller, A, 25n)).toMatchObject({ serviceId: A, price: '10', nextPrice: '25', nextPriceSource: 'set', nextPriceTrac: ethers.formatEther(25n) });
     await expect(setNextPriceView(seller, `0x${'99'.repeat(32)}`, 1n)).rejects.toBeInstanceOf(MarketplaceRefusal);
     // A call this epoch still pays this epoch's price; the next epoch's is the one set, frozen once it starts.
     expect(await serve(seller, 1)).toEqual(['ok']);
     mock.__advanceEpoch();
-    expect(await seller.pricesOf(A)).toEqual({ price: 25n, nextPrice: 10n });
+    expect(await seller.pricesOf(A)).toEqual({ price: 25n, nextPrice: 25n, nextPriceSource: 'set', standing: true });
     expect((await chain.getEpochTimes()).epoch).toBe(epoch + 1);
   });
 
@@ -150,14 +150,91 @@ describe('Operate', () => {
     const seller = await started();
     const stale = await chain.getEpochTimes();
     mock.__advanceEpoch();
-    expect(await seller.pricesOf(A)).toEqual({ price: PRICE, nextPrice: PRICE });
+    expect(await seller.pricesOf(A)).toEqual({ price: PRICE, nextPrice: PRICE, nextPriceSource: 'config', standing: true });
     // The setting's first read is from before the epoch turned; the read under the prices lock is not.
     vi.mocked(chain.getEpochTimes).mockResolvedValueOnce(stale);
     await expect(seller.setNextPrice(A, 25n)).rejects.toMatchObject({ code: 'EpochStarted', args: [A, String(stale.epoch + 1)] });
-    expect(await seller.pricesOf(A)).toEqual({ price: PRICE, nextPrice: PRICE });
+    expect(await seller.pricesOf(A)).toEqual({ price: PRICE, nextPrice: PRICE, nextPriceSource: 'config', standing: true });
     // Set again, it is the new next epoch's.
     await seller.setNextPrice(A, 25n);
-    expect(await seller.pricesOf(A)).toEqual({ price: PRICE, nextPrice: 25n });
+    expect(await seller.pricesOf(A)).toEqual({ price: PRICE, nextPrice: 25n, nextPriceSource: 'set', standing: true });
+  });
+
+  it('refuses a price update if the epoch turns while freezing the old price', async () => {
+    const seller = await started();
+    await seller.setNextPrice(A, 25n);
+    mock.__advanceEpoch();
+    const current = await chain.getEpochTimes();
+    const probe = await open(join(dir, 'probe'), 'w');
+    const fileHandle = Object.getPrototypeOf(probe) as { sync(): Promise<void> };
+    const originalSync = fileHandle.sync;
+    await probe.close();
+    const sync = vi.spyOn(fileHandle, 'sync').mockImplementationOnce(async function (this: unknown) {
+      mock.__advanceEpoch();
+      return originalSync.call(this);
+    });
+    await expect(seller.setNextPrice(A, 40n)).rejects.toMatchObject({
+      code: 'EpochStarted', args: [A, String(current.epoch + 1)],
+    });
+    sync.mockRestore();
+    const restarted = await started();
+    // The attempted update froze the previous epoch and left the schedule at 25.
+    const frozenFile = join(dir, 'seller-prices.json');
+    expect(JSON.parse(await readFile(frozenFile, 'utf8'))[A][current.epoch]).toBe('25');
+    expect(await restarted.pricesOf(A)).toMatchObject({ price: 25n, nextPrice: 25n, nextPriceSource: 'set', standing: true });
+  });
+
+  it('restores the standing price after a one-epoch change across restart', async () => {
+    const seller = await started();
+    await seller.setNextPrice(A, 25n);
+    mock.__advanceEpoch();
+    await seller.setNextPrice(A, 40n);
+    expect(await setNextPriceView(seller, A, 35n, false)).toMatchObject({
+      price: '25', nextPrice: '35', nextPriceSource: 'set', standing: false,
+    });
+    mock.__advanceEpoch();
+    const restarted = await started();
+    expect(await restarted.pricesOf(A)).toEqual({ price: 35n, nextPrice: 25n, nextPriceSource: 'set', standing: true });
+    mock.__advanceEpoch();
+    expect(await restarted.pricesOf(A)).toEqual({ price: 25n, nextPrice: 25n, nextPriceSource: 'set', standing: true });
+  });
+
+  it('preserves an already committed price when the setter reads an older chain epoch', async () => {
+    const seller = await started();
+    const stale = await chain.getEpochTimes();
+    mock.__advanceEpoch();
+    expect(await seller.pricesOf(A)).toMatchObject({ price: PRICE });
+    vi.mocked(chain.getEpochTimes).mockResolvedValueOnce(stale).mockResolvedValueOnce(stale);
+    await expect(seller.setNextPrice(A, 25n)).rejects.toMatchObject({
+      code: 'EpochStarted', args: [A, String(stale.epoch + 1)],
+    });
+    expect(await seller.pricesOf(A)).toMatchObject({ price: PRICE, nextPrice: PRICE, nextPriceSource: 'config' });
+  });
+
+  it('keeps a standing price across restart and changes the future without changing an unread current epoch', async () => {
+    const seller = await started();
+    await seller.setNextPrice(A, 25n);
+    mock.__advanceEpoch();
+    await seller.setNextPrice(A, 40n); // No quote has frozen this epoch yet.
+    expect(await seller.pricesOf(A)).toEqual({ price: 25n, nextPrice: 40n, nextPriceSource: 'set', standing: true });
+    mock.__advanceEpoch();
+    const restarted = await started();
+    expect(await restarted.pricesOf(A)).toEqual({ price: 40n, nextPrice: 40n, nextPriceSource: 'set', standing: true });
+    await restarted.setNextPrice(A, PRICE);
+    expect(await restarted.pricesOf(A)).toEqual({ price: 40n, nextPrice: PRICE, nextPriceSource: 'config', standing: true });
+  });
+
+  it('honors a configuration edit on restart once the frozen epoch ends', async () => {
+    const seller = await started();
+    await seller.setNextPrice(A, 25n);
+    mock.__advanceEpoch();
+    expect((await seller.pricesOf(A)).price).toBe(25n);
+    const edited = await started(18n);
+    expect(await edited.pricesOf(A)).toEqual({ price: 25n, nextPrice: 18n, nextPriceSource: 'config', standing: true });
+    mock.__advanceEpoch();
+    expect(await edited.pricesOf(A)).toEqual({ price: 18n, nextPrice: 18n, nextPriceSource: 'config', standing: true });
+    const reverted = await started();
+    expect(await reverted.pricesOf(A)).toEqual({ price: 18n, nextPrice: PRICE, nextPriceSource: 'config', standing: true });
   });
 
   it('lands now, lists the batch with its gas, counts it in the ledger and the served value, and shows a failing backend', async () => {
