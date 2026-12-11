@@ -1,3 +1,4 @@
+import { BackgroundRpcQueue } from './background-rpc-queue.js';
 // SPDX-License-Identifier: Apache-2.0
 
 import { ChainRpcTransportError } from './chain-rpc-transport-error.js';
@@ -295,12 +296,10 @@ export class RpcRequestGovernor {
   readonly #backgroundQueueLimit: number;
   readonly #backgroundNotBeforeMs: number;
   readonly #foregroundQueue: RpcRequestWaiter[] = [];
-  readonly #backgroundQueue: RpcRequestWaiter[] = [];
+  readonly #backgroundQueue: BackgroundRpcQueue<RpcRequestWaiter>;
   #availableTokens: number;
   #backgroundAvailableTokens: number;
   #lastRefillMs: number;
-  /** See {@link RpcRequestGovernor.#nextBackgroundWaiter}. */
-  #backgroundAuthorityPasses = 0;
   /**
    * The kind the last contended permit went to; see {@link RpcRequestGovernor.#nextTurn}.
    * It starts behind an authority read, which therefore goes first.
@@ -335,6 +334,8 @@ export class RpcRequestGovernor {
     this.#lastRefillMs = this.#clock.now();
     this.#backgroundNotBeforeMs = this.#lastRefillMs
       + Math.floor(this.#clock.random() * this.#policy.startupJitterMs);
+    this.#backgroundQueue = new BackgroundRpcQueue(this.#backgroundNotBeforeMs,
+      RpcRequestGovernor.BACKGROUND_FAIRNESS_GRACE_MS, BACKGROUND_AUTHORITY_MAX_PASSES);
   }
 
   async acquireActiveRequest(signal = activeRpcRequestContext().signal): Promise<void> {
@@ -447,16 +448,12 @@ export class RpcRequestGovernor {
       };
       if (waiter.onAbort) signal!.addEventListener('abort', waiter.onAbort, { once: true });
       if (authorityReserveSlot) this.#authorityReserveSlotsInUse += 1;
-      const queue = requestClass === 'foreground' ? this.#foregroundQueue : this.#backgroundQueue;
-      if (authorityPriority) {
-        const firstOrdinary = queue.findIndex(
-          (queued) => queued.admissionPriority !== 'authority',
-        );
-        if (firstOrdinary < 0) queue.push(waiter);
-        else queue.splice(firstOrdinary, 0, waiter);
-      } else {
-        queue.push(waiter);
-      }
+      if (requestClass === 'background') this.#backgroundQueue.enqueue(waiter);
+      else if (authorityPriority) {
+        const firstOrdinary = this.#foregroundQueue.findIndex(queued => queued.admissionPriority !== 'authority');
+        if (firstOrdinary < 0) this.#foregroundQueue.push(waiter);
+        else this.#foregroundQueue.splice(firstOrdinary, 0, waiter);
+      } else this.#foregroundQueue.push(waiter);
       // A wake-up set for ordinary background work can be as far away as the
       // start-up delay; an authority waiter is not bound by that.
       if (requestClass === 'foreground' || authorityPriority) this.#cancelScheduledWakeup();
@@ -521,51 +518,13 @@ export class RpcRequestGovernor {
    * A background authority read is admitted at once when no queued waiter is
    * due the permit: the queues are empty, or the background queue holds only
    * ordinary work waiting out the start-up delay. Otherwise it queues at the
-   * front and {@link RpcRequestGovernor.#nextBackgroundWaiter} decides.
+   * front and the background lanes choose the next waiter.
    */
   #canAdmitBackgroundAuthorityImmediately(): boolean {
     return this.#availableTokens >= 1
       && this.#backgroundAvailableTokens >= 1
       && this.#foregroundQueue.length === 0
-      && this.#nextBackgroundWaiter() < 0;
-  }
-
-  /**
-   * Index of the background waiter the next background permit goes to, or -1
-   * when none may take one yet.
-   *
-   * Authority waiters sit at the front and go first, also during the start-up
-   * delay. Ordinary background work must still make progress under a stream of
-   * them: an ordinary waiter that has waited the fairness grace period is
-   * passed by at most {@link BACKGROUND_AUTHORITY_MAX_PASSES} authority
-   * admissions in a row, then takes a permit itself.
-   */
-  #nextBackgroundWaiter(): number {
-    const head = this.#backgroundQueue[0];
-    if (head === undefined) return -1;
-    if (head.admissionPriority !== 'authority') {
-      return this.#clock.now() >= this.#backgroundNotBeforeMs ? 0 : -1;
-    }
-    if (this.#backgroundAuthorityPasses < BACKGROUND_AUTHORITY_MAX_PASSES) return 0;
-    const passed = this.#passedBackgroundWaiter();
-    return passed < 0 ? 0 : passed;
-  }
-
-  /**
-   * Index of the first ordinary background waiter that could take a permit
-   * now and has waited the fairness grace period, or -1.
-   */
-  #passedBackgroundWaiter(): number {
-    const now = this.#clock.now();
-    if (now < this.#backgroundNotBeforeMs) return -1;
-    const firstOrdinary = this.#backgroundQueue.findIndex(
-      (queued) => queued.admissionPriority !== 'authority',
-    );
-    return firstOrdinary >= 0
-      && now - this.#backgroundQueue[firstOrdinary]!.enqueuedAtMs
-        >= RpcRequestGovernor.BACKGROUND_FAIRNESS_GRACE_MS
-      ? firstOrdinary
-      : -1;
+      && this.#backgroundQueue.next(this.#clock.now()) === undefined;
   }
 
   /**
@@ -583,69 +542,51 @@ export class RpcRequestGovernor {
    * So no kind waits for more than one admission of each other kind, a kind
    * alone takes every permit, and background work stays inside its bucket.
    */
-  #nextTurn(): { readonly turn: RpcRequestTurn; readonly index: number } | null {
-    const background = this.#nextBackgroundWaiter();
-    const waiting: Record<RpcRequestTurn, number> = {
-      authority: this.#foregroundQueue[0]?.admissionPriority === 'authority' ? 0 : -1,
-      ordinary: this.#foregroundQueue.findIndex((queued) => queued.admissionPriority !== 'authority'),
-      background: background >= 0
+  #nextTurn(): { readonly turn: RpcRequestTurn; readonly waiter: RpcRequestWaiter } | null {
+    const background = this.#backgroundQueue.next(this.#clock.now());
+    const waiting: Record<RpcRequestTurn, RpcRequestWaiter | undefined> = {
+      authority: this.#foregroundQueue[0]?.admissionPriority === 'authority' ? this.#foregroundQueue[0] : undefined,
+      ordinary: this.#foregroundQueue.find(queued => queued.admissionPriority !== 'authority'),
+      background: background !== undefined
         && this.#backgroundAvailableTokens >= 1
-        && (this.#foregroundQueue.length === 0 || this.#backgroundWorkHasWaited())
+        && (this.#foregroundQueue.length === 0 || this.#backgroundQueue.hasAged(this.#clock.now()))
         ? background
-        : -1,
+        : undefined,
     };
     const last = TURN_ORDER.indexOf(this.#lastTurn);
     for (let step = 1; step <= TURN_ORDER.length; step += 1) {
       const turn = TURN_ORDER[(last + step) % TURN_ORDER.length]!;
-      if (waiting[turn] >= 0) return { turn, index: waiting[turn] };
+      const waiter = waiting[turn];
+      if (waiter !== undefined) return { turn, waiter };
     }
     return null;
-  }
-
-  /**
-   * Whether the background class is owed its turn past foreground work: one of
-   * its waiters has waited the fairness grace period for a permit it could
-   * take now. Which waiter the turn goes to is a separate question
-   * ({@link RpcRequestGovernor.#nextBackgroundWaiter}), so an authority read
-   * that queued a moment ago does not undo what ordinary work behind it has
-   * already waited.
-   */
-  #backgroundWorkHasWaited(): boolean {
-    const head = this.#backgroundQueue[0];
-    const authorityHasWaited = head?.admissionPriority === 'authority'
-      && this.#clock.now() - head.enqueuedAtMs >= RpcRequestGovernor.BACKGROUND_FAIRNESS_GRACE_MS;
-    return authorityHasWaited || this.#passedBackgroundWaiter() >= 0;
   }
 
   #admit(requestClass: RpcRequestClass, authorityPriority = false): void {
     this.#availableTokens -= 1;
     if (requestClass === 'background') {
       this.#backgroundAvailableTokens -= 1;
-      this.#backgroundAuthorityPasses = authorityPriority && this.#passedBackgroundWaiter() >= 0
-        ? this.#backgroundAuthorityPasses + 1
-        : 0;
+      this.#backgroundQueue.admitted(authorityPriority, this.#clock.now());
     }
     this.#window[requestClass === 'foreground' ? 'foregroundAdmitted' : 'backgroundAdmitted'] += 1;
   }
 
-  /** Take a waiter out of its queue and give back the slot it held there. */
-  #dequeue(queue: RpcRequestWaiter[], index: number): RpcRequestWaiter {
-    const [waiter] = queue.splice(index, 1) as [RpcRequestWaiter];
+  /** Remove one waiter and release its cancellation listener and reserve slot. */
+  #removeWaiter(waiter: RpcRequestWaiter): boolean {
+    if (waiter.requestClass === 'background') {
+      if (!this.#backgroundQueue.remove(waiter)) return false;
+    } else {
+      const index = this.#foregroundQueue.indexOf(waiter);
+      if (index < 0) return false;
+      this.#foregroundQueue.splice(index, 1);
+    }
     waiter.signal?.removeEventListener('abort', waiter.onAbort!);
     if (waiter.authorityReserveSlot) this.#authorityReserveSlotsInUse -= 1;
-    return waiter;
-  }
-
-  #removeWaiter(waiter: RpcRequestWaiter): boolean {
-    const queue = waiter.requestClass === 'foreground' ? this.#foregroundQueue : this.#backgroundQueue;
-    const index = queue.indexOf(waiter);
-    if (index < 0) return false;
-    this.#dequeue(queue, index);
     return true;
   }
 
-  #resolveWaiter(queue: RpcRequestWaiter[], index = 0): void {
-    const waiter = this.#dequeue(queue, index);
+  #resolveWaiter(waiter: RpcRequestWaiter): void {
+    this.#removeWaiter(waiter);
     this.#admit(waiter.requestClass, waiter.admissionPriority === 'authority');
     waiter.resolve();
   }
@@ -657,10 +598,7 @@ export class RpcRequestGovernor {
       const next = this.#nextTurn();
       if (next === null) break;
       this.#lastTurn = next.turn;
-      this.#resolveWaiter(
-        next.turn === 'background' ? this.#backgroundQueue : this.#foregroundQueue,
-        next.index,
-      );
+      this.#resolveWaiter(next.waiter);
     }
     this.#schedule();
   };
@@ -681,9 +619,7 @@ export class RpcRequestGovernor {
     } else {
       const totalDelay = ((1 - this.#availableTokens) / this.#policy.maxRequestsPerSecond) * 1000;
       const backgroundDelay = ((1 - this.#backgroundAvailableTokens) / this.#backgroundRate) * 1000;
-      const startupDelay = this.#backgroundQueue[0]?.admissionPriority === 'authority'
-        ? 0
-        : this.#backgroundNotBeforeMs - this.#clock.now();
+      const startupDelay = this.#backgroundQueue.startupDelay(this.#clock.now());
       delayMs = Math.max(1, totalDelay, backgroundDelay, startupDelay);
     }
     this.#timer = this.#clock.setTimeout(this.#processQueues, Math.ceil(delayMs));

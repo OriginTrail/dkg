@@ -22,8 +22,7 @@ import { createAbortError as asSyncFetchAbortError } from './bounded-operation.j
 export { authenticateChallengePinnedGraphScopedAssetWithinDeadline } from './durable-recovery-authentication.js';
 
 import { createRemoteQueryHandler } from "./remote-query-handler.js";
-import { observedReadAuthorityDecision } from './internal/context-graph-authority/unanswered-authority-read.js';
-import { resolveSharedMemoryAdmission, sharedMemoryAdmissionError, sharedMemoryAdmissionFailsClosed, type SwmReadAdmission } from './swm-read-admission.js';
+import { resolveSharedMemoryAdmission, sharedMemoryAdmissionAllowed, type SwmReadAdmission } from './swm-read-admission.js';
 import { syncReconcilerEnabled, syncOnConnectEnabled, durableSyncEnabled } from './internal/lifecycle-sync-policy.js';
 import { startRecentSharedMemoryPullsIfEnabled } from './recent-shared-memory-pull-runtime.js';
 import { emptySwmRecoveryResult } from './sync/shared-memory-completion.js';
@@ -9518,13 +9517,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
   ): Promise<boolean> {
     const admission = await this.resolveSharedMemoryReadAdmission(contextGraphId, opts);
     opts.signal?.throwIfAborted();
-    // Existing lifecycle boolean callers fail closed while observations retain outages.
-    if (admission.outcome === 'unavailable' && admission.source === 'read-authority' && opts.readAuthority === undefined) {
-      observedReadAuthorityDecision(contextGraphId, admission.decision);
-      return false;
-    }
-    if (admission.outcome === 'unavailable' && !sharedMemoryAdmissionFailsClosed(admission)) throw sharedMemoryAdmissionError(contextGraphId, admission);
-    return admission.outcome === 'allowed';
+    return sharedMemoryAdmissionAllowed(contextGraphId, admission, {
+      callerSuppliedReadAuthority: opts.readAuthority !== undefined,
+    });
   }
 
   async resolveSharedMemoryReadAdmission(this: DKGAgent, contextGraphId: string,
