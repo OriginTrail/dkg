@@ -122,10 +122,9 @@ describe('durable metadata paged from a session plan (live Blazegraph)', () => {
     expect(delegations.filter((subject) => subject !== ACTIVE_DELEGATION)).toEqual([]);
   });
 
-  // Known difference of this store, the same before the plan lane: its
-  // store-side delegation test admits no subject (#3186). This case becomes an
-  // ordinary one when the two stores agree.
-  it.fails('plans the delegation of an active member (#3186)', async () => {
+  // The store-side delegation test admits the same subject on this store as on
+  // Oxigraph (#3186), and the plan embeds that test.
+  it('plans the delegation of an active member (#3186)', async () => {
     const delegations = (await buildPlan()).subjects.map((entry) => entry.subject).filter(isDelegation);
     expect(delegations).toEqual([ACTIVE_DELEGATION]);
   });
