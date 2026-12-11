@@ -22,6 +22,11 @@ import { withRpcRequestTimeout } from './rpc-request-transport.js';
 type ParsedLogLike = { topics: readonly string[]; data: string; blockNumber: number; blockHash: string; transactionHash: string; logIndex: number };
 
 export class EventsMethods extends EVMChainAdapterBase {
+  getEventScanSourceId(): string | undefined {
+    return this.initialized && this.chainEventLogBinding === undefined
+      ? String(this.hubBindingGeneration) : undefined;
+  }
+
   /**
    * Rows for `[fromBlock, toBlock]` out of the one log, or `undefined` when
    * this reader must keep its own `eth_getLogs`.

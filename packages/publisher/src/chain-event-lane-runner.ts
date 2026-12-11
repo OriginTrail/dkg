@@ -1,4 +1,5 @@
 import { ChainEventScanReplayJournal } from './chain-event-scan-replay-journal.js';
+import { SharedChainEventScans } from './chain-event-shared-scan.js';
 import {
   type ChainAdapter,
   type ChainEvent,
@@ -179,6 +180,9 @@ export class ChainEventLaneRunner {
     };
 
     const scanResults: ChainEventPollerLaneScanResult[] = [];
+    const scans = new SharedChainEventScans(filter => this.chain.listenForEvents(filter),
+      dueLanes.map(lane => ({ eventTypes: lane.eventTypes, cadenceMs: lane.spec.cadenceMs })),
+      () => this.chain.getEventScanSourceId?.());
     // A legacy aggregate cursor refuses two leased results in one poll (see
     // persistAggregateScanResults) and replays them both, so every later poll would
     // repeat the same ranges. There, only one lane per poll scans under a
@@ -193,7 +197,7 @@ export class ChainEventLaneRunner {
         this.cursorStore?.kind !== 'legacy' || !leasedThisPoll,
       );
       if (boundary.lease !== undefined) leasedThisPoll = true;
-      const result = await this.scanLane(lane, boundary, now, ctx, signal);
+      const result = await this.scanLane(lane, boundary, now, ctx, scans, signal);
       if (this.cursorStore?.kind === 'lane') {
         // Independent cursors settle under their own lease before a later
         // lane's scan or validation can outlast this index revision.
@@ -419,6 +423,7 @@ export class ChainEventLaneRunner {
     boundary: ChainEventLaneBoundary,
     now: number,
     ctx: OperationContext,
+    scans: SharedChainEventScans,
     signal?: AbortSignal,
   ): Promise<ChainEventPollerLaneScanResult> {
     const state = lane.state;
@@ -482,7 +487,8 @@ export class ChainEventLaneRunner {
     ) : undefined;
 
     try {
-      for await (const incoming of this.chain.listenForEvents(filter)) {
+      const events = lease === undefined ? scans.read(filter, lane.spec.cadenceMs) : this.chain.listenForEvents(filter);
+      for await (const incoming of events) {
         signal?.throwIfAborted();
         const spec = lane.spec;
         let event = incoming;
