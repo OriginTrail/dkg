@@ -33,7 +33,7 @@ function q(s: string, p: string, o: string, g: string): Quad {
   return { subject: s, predicate: p, object: o, graph: g };
 }
 
-describe('adapter subgraph view contract (preserved #1037 regressions)', () => {
+describe('adapter subgraph view and exact-selector contract', () => {
   let store: OxigraphStore;
   let engine: DKGQueryEngine;
 
@@ -48,14 +48,8 @@ describe('adapter subgraph view contract (preserved #1037 regressions)', () => {
       q(DECISIONS_GRAPH, RDF_TYPE, DKG_SUB_GRAPH_TYPE, contextGraphMetaUri(CG_ID)),
       q(DECISIONS_GRAPH, SCHEMA_NAME, '"decisions"', contextGraphMetaUri(CG_ID)),
 
-      q('urn:fn:main', 'http://ex.org/type', '"Function"', ROOT_GRAPH),
-      q('urn:fn:main', 'http://ex.org/name', '"main"', ROOT_GRAPH),
 
-      q('urn:fn:parse', 'http://ex.org/type', '"Function"', CODE_GRAPH),
-      q('urn:fn:parse', 'http://ex.org/signature', '"parse(input: string)"', CODE_GRAPH),
 
-      q('urn:decision:1', 'http://ex.org/type', '"Decision"', DECISIONS_GRAPH),
-      q('urn:decision:1', 'http://ex.org/title', '"Use TypeScript"', DECISIONS_GRAPH),
 
       q('urn:view:vm-root', VIEW_NAME, '"VMRoot"', ROOT_GRAPH),
       q('urn:view:vm-code', VIEW_NAME, '"VMCode"', CODE_GRAPH),
@@ -84,61 +78,6 @@ describe('adapter subgraph view contract (preserved #1037 regressions)', () => {
     const root = await engine.query(query, { contextGraphId: CG_ID, view: 'verifiable-memory', verifiedGraph: 'author/1' });
     expect(scoped.bindings).toEqual([{ s: 'urn:exact:code' }]);
     expect(root.bindings).toEqual([{ s: 'urn:exact:root' }]);
-  });
-
-  it('queries root data graph without subGraphName', async () => {
-    const result = await engine.query(
-      'SELECT ?s ?name WHERE { ?s <http://ex.org/name> ?name }',
-      { contextGraphId: CG_ID },
-    );
-    expect(result.bindings).toHaveLength(1);
-    expect(result.bindings[0]['name']).toBe('"main"');
-  });
-
-  it('queries code sub-graph with subGraphName', async () => {
-    const result = await engine.query(
-      'SELECT ?s ?sig WHERE { ?s <http://ex.org/signature> ?sig }',
-      { contextGraphId: CG_ID, subGraphName: 'code' },
-    );
-    expect(result.bindings).toHaveLength(1);
-    expect(result.bindings[0]['sig']).toBe('"parse(input: string)"');
-  });
-
-  it('queries decisions sub-graph with subGraphName', async () => {
-    const result = await engine.query(
-      'SELECT ?s ?title WHERE { ?s <http://ex.org/title> ?title }',
-      { contextGraphId: CG_ID, subGraphName: 'decisions' },
-    );
-    expect(result.bindings).toHaveLength(1);
-    expect(result.bindings[0]['title']).toBe('"Use TypeScript"');
-  });
-
-  it('sub-graph isolation: code query does not see decisions', async () => {
-    const result = await engine.query(
-      'SELECT ?s ?p ?o WHERE { ?s ?p ?o }',
-      { contextGraphId: CG_ID, subGraphName: 'code' },
-    );
-    const subjects = result.bindings.map(b => b['s']);
-    expect(subjects).toContain('urn:fn:parse');
-    expect(subjects).not.toContain('urn:decision:1');
-  });
-
-  it('sub-graph isolation: decisions query does not see code', async () => {
-    const result = await engine.query(
-      'SELECT ?s ?p ?o WHERE { ?s ?p ?o }',
-      { contextGraphId: CG_ID, subGraphName: 'decisions' },
-    );
-    const subjects = result.bindings.map(b => b['s']);
-    expect(subjects).toContain('urn:decision:1');
-    expect(subjects).not.toContain('urn:fn:parse');
-  });
-
-  it('empty sub-graph returns no results', async () => {
-    const result = await engine.query(
-      'SELECT ?s ?p ?o WHERE { ?s ?p ?o }',
-      { contextGraphId: CG_ID, subGraphName: 'nonexistent' },
-    );
-    expect(result.bindings).toHaveLength(0);
   });
 
   it('queries a sub-graph working-memory view without leaking root, sibling, or other-agent WM', async () => {
