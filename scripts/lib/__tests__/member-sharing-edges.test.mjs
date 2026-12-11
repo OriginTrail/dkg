@@ -268,7 +268,9 @@ test('cancelling the real devnet.sh call stops the script while the node comes u
   const cancel = new AbortController();
   const began = Date.now();
   const adding = devnet.devnetSh(['addnode', '7', 'edge'], { DEVNET_ADDNODE_MARK_TEXT: 'S member2 starting' }, 30_000, { signal: cancel.signal });
-  for (let i = 0; i < 200 && !existsSync(join(dir, 'node7', MARK)); i++) await new Promise(resolve => { setTimeout(resolve, 10); });
+  // The shell creates the mark before it writes the line into it: wait for the whole line, not only the file.
+  const marked = () => existsSync(join(dir, 'node7', MARK)) && readFileSync(join(dir, 'node7', MARK), 'utf8').endsWith('\n');
+  for (let i = 0; i < 200 && !marked(); i++) await new Promise(resolve => { setTimeout(resolve, 10); });
   assert.equal(readFileSync(join(dir, 'node7', MARK), 'utf8'), 'S member2 starting\n');
   cancel.abort();
   const added = await adding;
