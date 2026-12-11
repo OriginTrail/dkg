@@ -8,6 +8,7 @@
 
 import { readFileSync } from 'node:fs';
 import { waitFor } from './devnet.mjs';
+import { SettledSubscribeRefusal } from './graphs.mjs';
 import { heldAt, watched } from './observation.mjs';
 import { traceAdmissions } from '../qa/admission-trace.mjs';
 import {
@@ -83,13 +84,15 @@ export async function busyMember(ctx, pub, big) {
   for (let attempt = 1; ; attempt += 1) {
     const outcome = await busyAttempt(ctx, pub, big, { attempt, attempts });
     if (!outcome.again) return undefined;
-    // Without a window to size it for (the transfer was over before the writes), the next graph is twice as large.
-    const size = nextLargeSize(big.size, outcome.measured, { ...(outcome.measured.neededMs === null ? { minGrowth: 2 } : {}), ...ctx.sizing });
-    const sizing = size.expectedHoldMs === null ? 'no rate was measured' : `sized to hold the slot about ${seconds(size.expectedHoldMs)} s at the rate measured`;
+    // A lost subscribe is no evidence about graph size. Grow only following an observed transfer attempt.
+    const size = outcome.subscription === 'unconfirmed' ? big.size : nextLargeSize(
+      big.size, outcome.measured, { ...(outcome.measured.neededMs === null ? { minGrowth: 2 } : {}), ...ctx.sizing },
+    );
+    const sizing = size.expectedHoldMs == null ? 'no rate was measured' : `sized to hold the slot about ${seconds(size.expectedHoldMs)} s at the rate measured`;
     report.note(`case 6, attempt ${attempt} of ${attempts}: ${outcome.why}; attempt ${attempt + 1} transfers a large graph of ${sizeText(size)}, ${sizing}`);
     try {
       // Member 2 stops following the last large graph: its periodic pulls of it would hold a reserved slot.
-      await graphs.unsubscribe(edges.member2, big);
+      await retireAttemptSubscription(graphs, edges.member2, big, outcome.subscription, report);
       big = await largeGraph(attempt + 1, size);
     } catch (error) {
       outcome.judge();
@@ -98,10 +101,24 @@ export async function busyMember(ctx, pub, big) {
   }
 }
 
+/** A failed request may have taken effect; require explicit evidence before reusing the slot. */
+async function retireAttemptSubscription(graphs, member, graph, subscription, report) {
+  try {
+    await graphs.unsubscribe(member, graph);
+  } catch (error) {
+    if (subscription === 'confirmed') throw error;
+    const observed = await graphs.following(member, graph);
+    if (observed.state !== 'not-following') {
+      throw new Error(`cannot confirm ${member.label} stopped following ${graph.key}: ${observed.reason ?? observed.state}`, { cause: error });
+    }
+    report.note(`case 6: ${member.label} is confirmed not following ${graph.key} after an unconfirmed unsubscribe`);
+  }
+}
+
 /**
  * One attempt of case 6 (see busyMember). Reports the attempt and returns
- * { again: false } when it is judged as the case; returns { again: true, why,
- * measured: { heldMs, neededMs }, judge } when another attempt is to follow:
+ * { again: false } when it is judged as the case. A retry has an explicit
+ * subscription state; only a confirmed subscription carries transfer measurements.
  * `judge` reports it as the case after all (when the next one cannot start).
  */
 async function busyAttempt(ctx, pub, big, { attempt, attempts }) {
@@ -126,7 +143,21 @@ async function busyAttempt(ctx, pub, big, { attempt, attempts }) {
   // temporary-edges.mjs): the pull from the node that holds the large graph
   // is the transfer, and the other peers' empty pulls of it continue it.
   await waitFor(() => ({ ok: generalSlotIdleFor(readTrace(member2.trace), Date.now()) >= idleMs }), 60_000, 250);
-  await ctx.graphs.subscribe(member2, big);
+  try {
+    await ctx.graphs.subscribe(member2, big);
+  } catch (error) {
+    const why = `member2 did not confirm its subscription to ${big.key}: ${error?.message ?? error}`;
+    const judge = () => report.fail(6, `not exercised: ${why}${of}`);
+    if (!(error instanceof SettledSubscribeRefusal)) {
+      // The abandoned request may still commit. Cleanup cannot fence it,
+      // even if an unsubscribe or a listing would currently show no follow.
+      report.fail(6, `not exercised: ${why}${of}; the subscribe did not settle`);
+      return { again: false };
+    }
+    if (!last) return { again: true, subscription: 'unconfirmed', why, judge };
+    judge();
+    return { again: false };
+  }
   const admitted = await waitFor(() => {
     const held = heldTransfer(readTrace(member2.trace), isTransfer, { now: Date.now() });
     return { ok: Boolean(held.transfer), ...held };
@@ -139,7 +170,7 @@ async function busyAttempt(ctx, pub, big, { attempt, attempts }) {
       const first = admissions.find(admission => isTransfer(admission) && admission.slot === 'general');
       const chain = first ? transferChain(first, admissions, { isTransfer }) : [];
       const heldMs = chain.length ? chain.at(-1).heldUntil - chain[0].startedAt : null;
-      return { again: true, why, measured: { heldMs, neededMs: null }, judge: () => report.fail(6, `not exercised: ${why}`) };
+      return { again: true, subscription: 'confirmed', why, measured: { heldMs, neededMs: null }, judge: () => report.fail(6, `not exercised: ${why}`) };
     }
     report.fail(6, `not exercised: ${why}${last && attempts > 1 ? ` in the last of ${attempts} attempts` : ''}`);
     return { again: false };
@@ -194,5 +225,5 @@ async function busyAttempt(ctx, pub, big, { attempt, attempts }) {
   report.note(noteText);
   const neededMs = Math.max(...verdict.late.map(i => receipts[i])) - start;
   const why = `${verdict.late.length} of its writes reached member2 only after the last trace line that shows the transfer holding the slot (${busy.reason ?? 'no trace'}), up to ${seconds(neededMs)} s after the transfer took it: not exercised`;
-  return { again: true, why, measured: { heldMs, neededMs }, judge };
+  return { again: true, subscription: 'confirmed', why, measured: { heldMs, neededMs }, judge };
 }
