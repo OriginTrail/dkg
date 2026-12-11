@@ -662,10 +662,15 @@ describe('landing, reconciliation and pruning', () => {
     tamper = (answer) => (answer.ok ? { ...answer, receiptSignature: '0x00' } : answer);
     expect(body(await call())).toMatchObject({ problem: 'bad_signature' });
     tamper = undefined;
+    const { epoch } = await chain.getEpochTimes();
+    const id = subscriptionIdOf(NODE.address, epoch);
+    expect(gateway.budgetExposure(id, 0)).toEqual({ held: 740n, reserved: 620n });
     laterBy(31);
     await landAll();
     await gateway.tick();
-    const { epoch } = await chain.getEpochTimes();
+    expect(gateway.budgetExposure(id, 0)).toEqual({ held: 0n, reserved: 0n });
+    await gateway.tick();
+    expect(gateway.budgetExposure(id, 0)).toEqual({ held: 0n, reserved: 0n });
     const rows = (await gateway.reconciliation()).rows;
     expect(rows).toMatchObject([{ held: { count: 0 }, landed: { count: 2, matched: 0, value: '240' } }]);
 

@@ -206,8 +206,8 @@ describe('the catalog routes', () => {
       epoch, sessionKey: OTHER, planDigest: ethers.ZeroHash,
       budgets: [{ serviceId: A, serviceClass: 1, value: 10n ** 6n, maxPricePerUnit: 100n }],
     });
-    vi.spyOn(gateway!, 'heldValue').mockReturnValue(7n);
-    expect((await api('GET', '/api/marketplace/subscriptions?epoch=current')).body.subscriptions[0].budgets[0]).toMatchObject({ held: '7', left: String(10n ** 6n) });
+    vi.spyOn(gateway!, 'budgetExposure').mockReturnValue({ held: 7n, reserved: 3n });
+    expect((await api('GET', '/api/marketplace/subscriptions?epoch=current')).body.subscriptions[0].budgets[0]).toMatchObject({ held: '7', heldReserved: '3', heldReservedTrac: '0.000000000000000003', left: String(10n ** 6n) });
     gateway = undefined;
     expect((await api('GET', '/api/marketplace/subscriptions?epoch=current')).body.subscriptions[0].budgets[0]).toMatchObject({ held: '0' });
   });

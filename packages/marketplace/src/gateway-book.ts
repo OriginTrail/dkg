@@ -50,11 +50,32 @@ export type KeptReceipt = HeldReceipt & { state: 'held'; receipt: ReceiptWire };
 
 export const isKept = (r: HeldReceipt): r is KeptReceipt => r.state === 'held' && r.receipt !== undefined;
 
+export type CallOutcome = 'answered' | 'sent' | 'unanswered' | 'seller_refused' | 'bad_receipt';
+
+export function callOutcome(row: HeldReceipt): CallOutcome {
+  if (isKept(row)) return 'answered';
+  if (row.state === 'refused') return 'bad_receipt';
+  if (row.problem === 'unanswered') return 'unanswered';
+  if (row.problem === 'sent' || row.problem === undefined) return 'sent';
+  return 'seller_refused';
+}
+
 /** Calls on a budget stop at this share of its value: the gateway's soft ceiling. */
 export const SOFT_CEILING_PERCENT = 95n;
 
 /** What a call may still cost: its receipt's value once checked, otherwise the most its request allows. */
 export const exposureOf = (r: HeldReceipt): bigint => (isKept(r) ? BigInt(r.receipt.valueWei) : BigInt(r.request.maxValueWei));
+
+export interface BudgetExposure {
+  readonly held: bigint;
+  readonly reserved: bigint;
+}
+
+const EMPTY_EXPOSURE: BudgetExposure = Object.freeze({ held: 0n, reserved: 0n });
+
+function reservedValueOf(row: HeldReceipt): bigint {
+  return isKept(row) ? 0n : BigInt(row.request.maxValueWei);
+}
 
 const budgetOf = (r: HeldReceipt): string => `${r.subscriptionId}:${r.budgetIndex}`;
 
@@ -64,7 +85,7 @@ export class CallBook {
   /** The calls not seen landed, by call id. */
   private readonly unlanded = new Map<string, HeldReceipt>();
   /** subscription id and budget index => what its calls not seen landed may still cost. */
-  private readonly held = new Map<string, bigint>();
+  private readonly held = new Map<string, BudgetExposure>();
   /** The refused and open calls whose most value their key still reserves, by call id. */
   private readonly keyHolds = new Map<string, HeldReceipt>();
   /** Epoch and seller => the calls that seller refused or never answered in it. */
@@ -72,7 +93,19 @@ export class CallBook {
 
   /** What a budget's calls not seen landed may still cost; `budget` is its subscription id and index. */
   heldValue(budget: string): bigint {
-    return this.held.get(budget) ?? 0n;
+    return this.budgetExposure(budget).held;
+  }
+
+  budgetExposure(budget: string): BudgetExposure {
+    return this.held.get(budget) ?? EMPTY_EXPOSURE;
+  }
+
+  private updateExposure(budget: string, remove: HeldReceipt | undefined, add: HeldReceipt | undefined): void {
+    const current = this.budgetExposure(budget);
+    this.held.set(budget, {
+      held: current.held - (remove ? exposureOf(remove) : 0n) + (add ? exposureOf(add) : 0n),
+      reserved: current.reserved - (remove ? reservedValueOf(remove) : 0n) + (add ? reservedValueOf(add) : 0n),
+    });
   }
 
   /** The calls of an epoch not made final, in the order sent. */
@@ -107,10 +140,10 @@ export class CallBook {
     const budget = budgetOf(r);
     if (!before) {
       this.unlanded.set(r.callId, r);
-      this.held.set(budget, (this.held.get(budget) ?? 0n) + exposureOf(r));
+      this.updateExposure(budget, undefined, r);
     } else if (this.unlanded.has(r.callId)) {
       this.unlanded.set(r.callId, r);
-      this.held.set(budget, (this.held.get(budget) ?? 0n) - exposureOf(before) + exposureOf(r));
+      this.updateExposure(budget, before, r);
     }
     if (isKept(r)) this.keyHolds.delete(r.callId);
     else if (!before || this.keyHolds.has(r.callId)) this.keyHolds.set(r.callId, r);
@@ -122,7 +155,7 @@ export class CallBook {
     if (!kept) return;
     this.unlanded.delete(r.callId);
     const budget = budgetOf(kept);
-    this.held.set(budget, (this.held.get(budget) ?? 0n) - exposureOf(kept));
+    this.updateExposure(budget, kept, undefined);
   }
 
   /**

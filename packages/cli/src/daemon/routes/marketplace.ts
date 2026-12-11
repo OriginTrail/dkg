@@ -172,7 +172,7 @@ function gatewayOf(ctx: RequestContext): Gateway {
 /** The gateway's held value of a budget, while the gateway runs. */
 function heldOf(ctx: RequestContext): HeldValue | undefined {
   const gateway = ctx.marketplaceGateway;
-  return gateway ? (subscriptionId, budgetIndex) => gateway.heldValue(subscriptionId, budgetIndex) : undefined;
+  return gateway ? (subscriptionId, budgetIndex) => gateway.budgetExposure(subscriptionId, budgetIndex) : undefined;
 }
 
 /** The subscription a funding or top-up just changed; `null` while the read lags the send, which succeeded. */
