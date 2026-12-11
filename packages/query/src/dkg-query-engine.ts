@@ -1,4 +1,5 @@
-import { resolveViewGraphs } from './view-graph-resolution.js';
+import { memoryViewDiscoveredGraph } from '@origintrail-official/dkg-core';
+import { resolveViewGraphs, type ViewResolution } from './view-graph-resolution.js';
 export { resolveViewGraphs, type ViewResolution } from './view-graph-resolution.js';
 import { heldGraphDataset, heldGraphSelection, requiresHeldGraphDataset } from './held-graph-dataset.js';
 import type { ContextGraphPartitionRead, ContextGraphPartitionReadOptions } from './query-types.js';
@@ -524,13 +525,18 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       minTrust: options.minTrust ?? options._minTrust,
     });
 
-    const allGraphs = [...resolution.graphs];
-    for (const graph of resolution.graphs) fixedGraphs.add(graph);
-
-    for (const prefix of resolution.graphPrefixes) {
-      const discovered = await this.discoverGraphsByPrefix(prefix, reads);
-      allGraphs.push(...discovered);
-    }
+    const allGraphs: string[] = [];
+    const appendResolution = async (selection: ViewResolution): Promise<void> => {
+      allGraphs.push(...selection.graphs);
+      for (const graph of selection.graphs) fixedGraphs.add(graph);
+      for (const prefix of selection.graphPrefixes) {
+        allGraphs.push(...(await this.discoverGraphsByPrefix(prefix, reads)));
+      }
+      for (const prefix of selection.oneSegmentPrefixes) {
+        allGraphs.push(...(await reads.listGraphsByPrefix(prefix)).filter(graph => memoryViewDiscoveredGraph(graph, prefix, true)));
+      }
+    };
+    await appendResolution(resolution);
 
     // A by-name WM read is pinned to one assertion root to avoid sibling leaks,
     // but named-graph draft content is stored under child graphs of that exact
@@ -560,30 +566,8 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
           agentAddress: options.agentAddress,
           subGraphName: sub,
         });
-        allGraphs.push(...subResolution.graphs);
-        for (const graph of subResolution.graphs) fixedGraphs.add(graph);
-        for (const prefix of subResolution.graphPrefixes) {
-          allGraphs.push(...(await this.discoverGraphsByPrefix(prefix, reads)));
-        }
+        await appendResolution(subResolution);
       }
-    }
-
-    // GH #1098 — include the per-cgId VM data graph(s) `<cg>/context/<onChainId>`.
-    // Chain-driven VM reconcile (and any per-cgId-only materialisation — e.g. a
-    // peer that subscribed BEFORE publish and recovered via the reconcile sweep,
-    // which writes confirmed data into the per-cgId graph WITHOUT the root-label
-    // dual-write copy) lands confirmed data ONLY in `<cg>/context/<id>`. The base
-    // `verifiable-memory` resolution above only reads the root content graph +
-    // `_verifiable_memory/*`, so that data was invisible to a VM read (the
-    // observable symptom of #1098: a pre-subscribed peer never "saw" the
-    // published KA even though it had materialised it). Union the per-cgId DATA
-    // graphs (resolved from the store, so no subscription state is needed) into
-    // the allow-set for an unscoped VM read.
-    if (view === 'verifiable-memory' && !options.verifiedGraph && !options.subGraphName) {
-      allGraphs.push(...(await this.discoverContextGraphPerCgIdDataGraphs(
-        contextGraphId,
-        reads,
-      )));
     }
 
     // Parent authorization never grants access to a registered child context graph.
@@ -806,28 +790,6 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
   ): Promise<string[]> {
     const allGraphs = await reads.listGraphsByPrefix(prefix);
     return filterRouteGraphsByPrefix(allGraphs, prefix);
-  }
-
-  /**
-   * GH #1098 — discover the per-cgId VM DATA graphs `<cg>/context/<onChainId>`
-   * for a context graph. Chain-reconciled / per-cgId-only publishes materialise
-   * confirmed VM content here rather than in the root content graph. We keep
-   * ONLY the bare `<cg>/context/<id>` data graphs: `discoverGraphsByPrefix`
-   * already drops `/_meta` + `/staging/`, and the extra `!rest.includes('/')`
-   * guard excludes any nested per-cgId sub-partition (`…/context/<id>/_private`,
-   * `…/context/<id>/_shared_memory`, …) so a VM content read never pulls
-   * private/SWM rows.
-   */
-  private async discoverContextGraphPerCgIdDataGraphs(
-    contextGraphId: string,
-    reads: StoreReadLane,
-  ): Promise<string[]> {
-    const base = `did:dkg:context-graph:${contextGraphId}/context/`;
-    const discovered = await this.discoverGraphsByPrefix(base, reads);
-    return discovered.filter((g) => {
-      const rest = g.slice(base.length);
-      return rest.length > 0 && !rest.includes('/');
-    });
   }
 
   /**
@@ -1300,5 +1262,5 @@ function hasCrossGraphUnsafeModifier(scope: PreparedGraphScope): boolean {
 
 /** Route visibility is derived from inventory, independently of content authority. */
 function filterRouteGraphsByPrefix(graphs: readonly string[], prefix: string): string[] {
-  return graphs.filter(g => g.startsWith(prefix) && !g.includes('/_meta') && !g.includes('/staging/'));
+  return graphs.filter(graph => memoryViewDiscoveredGraph(graph, prefix));
 }
