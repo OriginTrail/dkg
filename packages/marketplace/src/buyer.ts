@@ -218,8 +218,11 @@ export class Buyer {
   readonly nodeWallets: readonly string[];
   /** The last renewal outcome per epoch: `null` for success. */
   readonly renewals = new Map<number, { at: number; refusal: { code: string; args: string[] } | null }>();
-  /** The last automatic top-up outcome per epoch: `null` for one sent. */
-  readonly topUps = new Map<number, { at: number; refusal: { code: string; args: string[] } | null }>();
+  /**
+   * The last automatic top-up outcome per epoch: `null` for one sent. A refusal is `past` once a later decision found
+   * nothing blocking: no longer what stops the next, though kept, so that its alert is not raised again.
+   */
+  readonly topUps = new Map<number, { at: number; refusal: { code: string; args: string[] } | null; past?: true }>();
   /** The node's calls, which automatic top-ups read; none until attached (`useCalls`). */
   private calls: BuyerCalls | undefined;
   /** The gateway's look which of those calls landed, run in each automatic top-up's decision once what landed is read. */
@@ -463,6 +466,8 @@ export class Buyer {
       const sent = await this.exclusive(async () => {
         const read = await this.topUpUses(times, this.look);
         if (!read) return undefined;
+        const last = this.topUps.get(times.epoch);
+        if (!read.blocked && last?.refusal && !last.past) this.topUps.set(times.epoch, { ...last, past: true });
         const keys = await this.topUpKeysNow();
         // Answered: it went, and the chain read is behind. Refused, or sent without an answer: nothing more until the
         // value moves.

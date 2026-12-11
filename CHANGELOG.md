@@ -68,6 +68,16 @@ All notable changes to the DKG V10 node are documented here. The format is based
   each budget's own amount, top-ups and limit, and when it is expected to
   run out and be topped up. See
   [Paying for Marketplace Services](docs/use-dkg/marketplace-buying.md).
+- The node UI sets the limit beside the plan's renewal (0 turns top-ups
+  off) and says that a budget keeps its price cap until its epoch ends. Its
+  confirmation says which source pays for top-ups, the most an epoch can
+  then cost (at an account's discount where one pays), and that a saved
+  limit applies to the running epoch at once, with the most that epoch's
+  top-ups can then cost, from its own budgets. The Plans page says top-ups
+  are on and what they may add to each scheduled epoch. It shows each
+  budget's top-ups this epoch against its limit, when the next is expected
+  and when a budget gets no more, and says what to do when the last one was
+  refused or its outcome is not known yet.
 - The daemon refuses a request that can change state (any method but `GET`,
   `HEAD` and `OPTIONS`) whose `Origin` header names an origin it doesn't
   allow, with `403` and `code: "ORIGIN_NOT_ALLOWED"`. It allows an origin in

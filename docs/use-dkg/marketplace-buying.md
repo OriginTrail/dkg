@@ -41,7 +41,9 @@ A top-up can be refused, for example by the account's limits or because the buye
 
 ## Setting the limit
 
-Save `topUpLimit` beside the plan's other fields, in a plan change from the next epoch (`POST /api/marketplace/plan/changes`), as the node UI does. The plan's other terms start with that epoch, but the limit applies at once, to the running epoch too.
+In the node UI, the limit sits beside the plan's renewal when you compose or change a plan, and the confirmation says whether the node tops the plan up. On the Plans page, each budget of the running epoch shows its top-ups against its limit and when the next one is expected.
+
+Through the API, save `topUpLimit` beside the plan's other fields, in a plan change from the next epoch (`POST /api/marketplace/plan/changes`), as the node UI does. The plan's other terms start with that epoch, but the limit applies at once, to the running epoch too.
 
 ```json
 {

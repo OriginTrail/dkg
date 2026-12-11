@@ -27,6 +27,7 @@ import {
   type BuyerAlert,
   type BuyerCalls,
   type ResolvedMarketplaceConfig,
+  type StandingPlan,
   type StandingPlanWire,
 } from '../src/index.js';
 import type { HeldReceipt } from '../src/gateway-book.js';
@@ -609,5 +610,99 @@ describe('the plan’s limit', () => {
     expect((await planView(buyer, plan)).topUps).toMatchObject({ refusal: 'ERC20InsufficientBalance' });
     // And after a restart, from its closed key, with no top-up to come.
     expect((await planView(buyerWith(), plan)).topUps).toMatchObject({ refusal: 'ERC20InsufficientBalance', services: [{ topUpAt: null }] });
+  });
+
+  /** Day 18 of the epoch, with the node's calls about to use up its one budget: a top-up is due. */
+  async function dueTopUp(buyer: Buyer): Promise<StandingPlan> {
+    await store.writePlan(parsePlan(planWire()));
+    await buyer.tick();
+    const now = await at(18 * DAY);
+    const { startsAt } = await chain.getEpochTimes();
+    spend(0, 91, TRAC, startsAt, now);
+    return (await store.readPlan())!;
+  }
+
+  /** A top-up whose answer is lost before it lands: its outcome unknown from the next tick on, until `land` sends it. */
+  async function unknownTopUp(buyer: Buyer) {
+    const plan = await dueTopUp(buyer);
+    const original = chain.topUpFromWallet.bind(chain);
+    let land: () => Promise<unknown> = async () => undefined;
+    const send = vi.spyOn(chain, 'topUpFromWallet').mockImplementationOnce(async (...args) => {
+      land = () => original(...args);
+      throw new Error('timeout');
+    });
+    await buyer.tick();
+    await buyer.tick();
+    expect((await planView(buyer, plan)).topUps).toMatchObject({ refusal: 'TopUpOutcomeUnknown' });
+    return { plan, send, land: () => land() };
+  }
+
+  /** A top-up the contract refuses: the wallet holds too little TRAC. */
+  async function refusedTopUp(buyer: Buyer) {
+    const plan = await dueTopUp(buyer);
+    const iface = new ethers.Interface(['error ERC20InsufficientBalance(address sender, uint256 balance, uint256 needed)']);
+    const data = iface.encodeErrorResult('ERC20InsufficientBalance', [SIGNER.address, 0n, 70n * TRAC]);
+    const send = vi.spyOn(chain, 'topUpFromWallet')
+      .mockRejectedValueOnce(Object.assign(new Error('execution reverted (unknown custom error)'), { data }));
+    await buyer.tick();
+    expect((await planView(buyer, plan)).topUps).toMatchObject({ refusal: 'ERC20InsufficientBalance' });
+    return { plan, send };
+  }
+
+  it('drops an unknown outcome from the plan once its top-up lands and nothing is due, and sends no other', async () => {
+    const buyer = buyerWith();
+    const { plan, send, land } = await unknownTopUp(buyer);
+    // It lands, with enough for the rest of the epoch: nothing blocks and nothing is due.
+    await land();
+    await buyer.tick();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect((await planView(buyer, plan)).topUps).not.toHaveProperty('refusal');
+    // Kept for its alert, which is not raised again.
+    expect(buyer.topUps.get(1)).toMatchObject({ refusal: { code: 'TopUpOutcomeUnknown' }, past: true });
+    expect(alerts.map((a) => a.code)).toEqual(['Error', 'TopUpOutcomeUnknown']);
+  });
+
+  it('keeps an unknown outcome in the plan, and sends nothing, while its top-up has not landed', async () => {
+    const buyer = buyerWith();
+    const { plan, send } = await unknownTopUp(buyer);
+    await buyer.tick();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect((await planView(buyer, plan)).topUps).toMatchObject({ refusal: 'TopUpOutcomeUnknown', services: [{ topUpAt: null }] });
+    expect(buyer.topUps.get(1)).not.toHaveProperty('past');
+  });
+
+  it('drops a refusal from the plan once a top-up by hand covers the budget, with nothing more due', async () => {
+    const buyer = buyerWith();
+    const { plan, send } = await refusedTopUp(buyer);
+    // Topped up by hand with 100 TRAC, the budget lasts the epoch.
+    await buyer.topUp(subscriptionOf(), [{ serviceId: A, serviceClass: 1, value: 100n * TRAC, maxPricePerUnit: CAP }]);
+    await buyer.tick();
+    expect(send).toHaveBeenCalledTimes(2);
+    expect((await planView(buyer, plan)).topUps).not.toHaveProperty('refusal');
+    expect(alerts.map((a) => a.code)).toEqual(['ERC20InsufficientBalance']);
+  });
+
+  it('shows the last failure in the plan, though nothing blocks, until the next decision', async () => {
+    const buyer = buyerWith();
+    const plan = await dueTopUp(buyer);
+    // The chain read fails: the top-up waits for the next tick, which nothing blocks.
+    vi.spyOn(chain, 'budgetLeft').mockRejectedValueOnce(new Error('rpc unavailable'));
+    const send = vi.spyOn(chain, 'topUpFromWallet');
+    await buyer.tick();
+    expect(send).not.toHaveBeenCalled();
+    expect((await planView(buyer, plan)).topUps).toMatchObject({ refusal: 'Error', refusalArgs: ['rpc unavailable'] });
+    await buyer.tick();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect((await planView(buyer, plan)).topUps).not.toHaveProperty('refusal');
+  });
+
+  it('keeps a refusal in the plan while it still blocks', async () => {
+    const buyer = buyerWith();
+    const { plan, send } = await refusedTopUp(buyer);
+    await buyer.tick();
+    await buyer.tick();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect((await planView(buyer, plan)).topUps).toMatchObject({ refusal: 'ERC20InsufficientBalance', services: [{ topUpAt: null }] });
+    expect(buyer.topUps.get(1)).not.toHaveProperty('past');
   });
 });
