@@ -41,7 +41,7 @@ function fixture(rows: readonly Rfc64FinalizedPrivatePlacementRepairV1[], listin
     resolvePartition: () => ({ retryIntervalMs: 0, track2Policies: [], track2Targets: [], recoveryProviderPeerIds: [] }),
     listDurableInventoryScopes: () => [], listLocalAuthorAddresses: () => [], acceptsPublicRootLane: () => true,
     readFinalizedPlacementAuthority: contextGraphId => pinnedPrivatePlacementAuthorityV1(repair('authority', contextGraphId as ContextGraphIdV1), contextGraphId === graph ? active : true, refuseAuthority && contextGraphId === graph ? new CatalogRepairConditionErrorV1('policy_conflict', 'authority unavailable') : undefined),
-    readRepairRevision: () => null, listFinalizedPrivateRepairs: syncList,
+    readRepairObservation: () => ({ kind: 'inactive' }), listFinalizedPrivateRepairs: syncList,
     listFinalizedPrivateRepairsAsync: list,
     readPrivateFailure: row => records.get(row.assertionCoordinate) ?? null, writePrivateFailures: write,
     repairFinalizedPrivatePlacement: attempt, reconcile: async () => null, warn: vi.fn(),

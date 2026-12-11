@@ -132,7 +132,7 @@ export function parkedBacklogNodeV1(markers: Marker[], options: { full?: readonl
     listLocalAuthorAddresses: () => [],
     acceptsPublicRootLane: () => true,
     readFinalizedPlacementAuthority: calls.authority,
-    readRepairRevision: () => null,
+    readRepairObservation: () => ({ kind: 'inactive' }),
     listFinalizedPrivateRepairs: () => state.markers,
     listFinalizedPrivateRepairsAsync: async () => { state.listings += 1; return state.markers; },
     readPrivateFailure: calls.failureReads,
