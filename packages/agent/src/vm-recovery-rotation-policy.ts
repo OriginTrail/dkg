@@ -7,7 +7,7 @@ export interface VmRecoveryRotationTarget extends OrdinalRecoveryTarget {
 }
 
 export type VmRecoveryTurnDecision = 'settle' | 'retain-for-stream-retry' | 'retain-for-next-pass';
-export interface VmReconcileRotationRecord {
+interface MutableRotationRecord {
   localCgId: string;
   onChainCgId: string;
   ordinal: number;
@@ -45,6 +45,12 @@ export interface VmReconcileRotationRecord {
   nextRetryAt: number;
 }
 
+type ReadonlyRotationField<T> = T extends Set<infer Value> ? ReadonlySet<Value> : T;
+/** Captured identity is stable, while only the policy may mutate fields or peer evidence. */
+export type VmReconcileRotationRecord = {
+  readonly [Key in keyof MutableRotationRecord]: ReadonlyRotationField<MutableRotationRecord[Key]>;
+};
+
 export interface VmRecoveryPreparedEntry {
   index: number;
   target: VmRecoveryRotationTarget;
@@ -62,9 +68,9 @@ interface RotationOptions {
 
 /** Bounded process-local rotation evidence. Network and chain work remain with the host. */
 export class VmRecoveryRotationPolicy {
-  private readonly records = new Map<string, VmReconcileRotationRecord>();
+  private readonly records = new Map<string, MutableRotationRecord>();
   private readonly admissionCursors = new Map<string, number>();
-  readonly inspection: Pick<ReadonlyMap<string, Readonly<VmReconcileRotationRecord>>, 'size' | 'get' | 'has' | 'values' | 'entries'>;
+  readonly inspection: Pick<ReadonlyMap<string, VmReconcileRotationRecord>, 'size' | 'get' | 'has' | 'values' | 'entries'>;
 
   constructor(private readonly options: RotationOptions) {
     const records = this.records;
@@ -240,7 +246,7 @@ export class VmRecoveryRotationPolicy {
       ? record : undefined;
   }
 
-  forget(target: VmRecoveryRotationTarget): void { this.forgetSlot(this.slotKey(target)); }
+  forget(target: Pick<VmRecoveryRotationTarget, 'localCgId' | 'onChainCgId' | 'ordinal'>): void { this.forgetSlot(this.slotKey(target)); }
 
   pruneAdmissionCursors(maxEntries: number): void {
     while (this.admissionCursors.size > maxEntries) {
@@ -258,16 +264,17 @@ export class VmRecoveryRotationPolicy {
   }
   clear(): void { this.records.clear(); this.admissionCursors.clear(); }
 
-  recordAttempt(target: VmRecoveryRotationTarget, peerId: string, record: VmReconcileRotationRecord): void {
+  recordAttempt(target: VmRecoveryRotationTarget, peerId: string, capturedRecord: VmReconcileRotationRecord): void {
     const key = this.slotKey(target);
-    if (this.options.closed() || this.records.get(key) !== record || record.fingerprint !== this.fingerprint(target)) return;
+    const record = this.records.get(key);
+    if (this.options.closed() || !record || record !== capturedRecord || record.fingerprint !== this.fingerprint(target)) return;
     record.lastAttemptedPeerId = peerId;
     record.attemptedPeerIds.add(peerId);
     record.collectionDeadlineAt = this.options.now() + this.options.maxBackoffMs;
     this.touch(key, record);
   }
 
-  slotKey(target: VmRecoveryRotationTarget): string {
+  slotKey(target: Pick<VmRecoveryRotationTarget, 'localCgId' | 'onChainCgId' | 'ordinal'>): string {
     return `${target.localCgId}\0${target.onChainCgId}\0${target.ordinal}`;
   }
 
@@ -279,7 +286,7 @@ export class VmRecoveryRotationPolicy {
     return left.size === right.length && right.every((peerId) => left.has(peerId));
   }
 
-  private touch(slotKey: string, record: VmReconcileRotationRecord): void {
+  private touch(slotKey: string, record: MutableRotationRecord): void {
     if (this.records.get(slotKey) !== record) return;
     this.records.delete(slotKey);
     this.records.set(slotKey, record);
@@ -323,7 +330,7 @@ export class VmRecoveryRotationPolicy {
     }
 
     if (!record) {
-      const nextRecord: VmReconcileRotationRecord = {
+      const nextRecord: MutableRotationRecord = {
         localCgId: target.localCgId,
         onChainCgId: target.onChainCgId,
         ordinal: target.ordinal,
@@ -435,7 +442,7 @@ export class VmRecoveryRotationPolicy {
     return { slotKey, record, suppressed: false };
   }
 
-  private enterBackoff(slotKey: string, record: VmReconcileRotationRecord, kind: NonNullable<VmReconcileRotationRecord['backoffKind']> = 'clean-absence'): void {
+  private enterBackoff(slotKey: string, record: MutableRotationRecord, kind: NonNullable<VmReconcileRotationRecord['backoffKind']> = 'clean-absence'): void {
     record.failures += 1;
     const exponentialBackoff = Math.min(
       this.options.maxBackoffMs,
@@ -469,7 +476,7 @@ export class VmRecoveryRotationPolicy {
     ].filter((peerId) => !record.attemptedPeerIds.has(peerId));
   }
 
-  replacement(requestingCgId?: string): [string, VmReconcileRotationRecord] | undefined {
+  private replacement(requestingCgId?: string): [string, MutableRotationRecord] | undefined {
     if (this.records.size < this.options.maxEntries) {
       return undefined;
     }
@@ -494,14 +501,14 @@ export class VmRecoveryRotationPolicy {
     return undefined;
   }
 
-  canInstall(requestingCgId?: string): boolean {
+  private canInstall(requestingCgId?: string): boolean {
     if (this.records.size < this.options.maxEntries) {
       return true;
     }
     return this.replacement(requestingCgId) !== undefined;
   }
 
-  private install(slotKey: string, record: VmReconcileRotationRecord): boolean {
+  private install(slotKey: string, record: MutableRotationRecord): boolean {
     if (this.options.closed() || this.records.has(slotKey)) {
       return false;
     }
@@ -536,47 +543,49 @@ export class VmRecoveryRotationPolicy {
   settle(target: VmRecoveryRotationTarget, peerId: string | undefined, disposition: 'found' | 'clean-absent' | 'incomplete', expectedCandidatePeerIds: readonly string[], capturedRecord: VmReconcileRotationRecord, unavailablePeerIds: ReadonlySet<string> = new Set()): void {
     if (this.options.closed()) return;
     const slotKey = this.slotKey(target);
-    if (this.records.get(slotKey) !== capturedRecord) return;
+    const record = this.records.get(slotKey);
+    if (!record || record !== capturedRecord) return;
     if (!this.membershipMatches(
-      capturedRecord.candidatePeerIds,
+      record.candidatePeerIds,
       expectedCandidatePeerIds,
     )) return;
-    if (peerId !== undefined && !capturedRecord.candidatePeerIds.has(peerId)) return;
+    if (peerId !== undefined && !record.candidatePeerIds.has(peerId)) return;
 
     if (peerId !== undefined) {
-      capturedRecord.attemptedPeerIds.add(peerId);
+      record.attemptedPeerIds.add(peerId);
       // This attempt gave a verdict: an earlier setback with the peer is history.
-      capturedRecord.streamSetbackPeerIds?.delete(peerId);
-      if (disposition === 'clean-absent') capturedRecord.cleanAbsentPeerIds.add(peerId);
+      record.streamSetbackPeerIds?.delete(peerId);
+      if (disposition === 'clean-absent') record.cleanAbsentPeerIds.add(peerId);
       // Preserve fairly accumulated proof progress while other targets share
       // the bounded peer budget. A cycle expires only after this slot itself
       // stops making physical progress for the effective maximum.
-      capturedRecord.collectionDeadlineAt = this.options.now()
+      record.collectionDeadlineAt = this.options.now()
         + this.options.maxBackoffMs;
     }
-    const scheduledEveryPeer = [...capturedRecord.candidatePeerIds]
-      .every((candidatePeerId) => capturedRecord.attemptedPeerIds.has(candidatePeerId)
+    const scheduledEveryPeer = [...record.candidatePeerIds]
+      .every((candidatePeerId) => record.attemptedPeerIds.has(candidatePeerId)
         || unavailablePeerIds.has(candidatePeerId));
-    const cleanAbsentFromEveryPeer = [...capturedRecord.candidatePeerIds]
-      .every((candidatePeerId) => capturedRecord.cleanAbsentPeerIds.has(candidatePeerId));
-    if (cleanAbsentFromEveryPeer && capturedRecord.curatorRosterConfirmed) {
-      this.enterBackoff(slotKey, capturedRecord, 'clean-absence');
-    } else if (scheduledEveryPeer && capturedRecord.curatorRosterConfirmed) {
+    const cleanAbsentFromEveryPeer = [...record.candidatePeerIds]
+      .every((candidatePeerId) => record.cleanAbsentPeerIds.has(candidatePeerId));
+    if (cleanAbsentFromEveryPeer && record.curatorRosterConfirmed) {
+      this.enterBackoff(slotKey, record, 'clean-absence');
+    } else if (scheduledEveryPeer && record.curatorRosterConfirmed) {
       // This is retry suppression only, never absence proof. It prevents a
       // legacy peer that ignores the exact filter from replaying the same
       // bounded prefix at elevated priority every sweep.
-      this.enterBackoff(slotKey, capturedRecord, 'incomplete-cycle');
+      this.enterBackoff(slotKey, record, 'incomplete-cycle');
     }
-    this.touch(slotKey, capturedRecord);
+    this.touch(slotKey, record);
   }
 
   release(target: VmRecoveryRotationTarget, peerId: string, capturedRecord: VmReconcileRotationRecord, turn: Exclude<VmRecoveryTurnDecision, 'settle'>): void {
     if (this.options.closed()) return;
     const slotKey = this.slotKey(target);
-    if (this.records.get(slotKey) !== capturedRecord) return;
-    capturedRecord.attemptedPeerIds.delete(peerId);
-    (capturedRecord.streamSetbackPeerIds ??= new Set()).add(peerId);
-    if (turn === 'retain-for-next-pass') capturedRecord.lastAttemptedPeerId = undefined;
-    this.touch(slotKey, capturedRecord);
+    const record = this.records.get(slotKey);
+    if (!record || record !== capturedRecord) return;
+    record.attemptedPeerIds.delete(peerId);
+    (record.streamSetbackPeerIds ??= new Set()).add(peerId);
+    if (turn === 'retain-for-next-pass') record.lastAttemptedPeerId = undefined;
+    this.touch(slotKey, record);
   }
 }

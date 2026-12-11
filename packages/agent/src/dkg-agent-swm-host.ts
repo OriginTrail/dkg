@@ -5627,7 +5627,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     onChainCgId: bigint,
     ordinal: number,
   ): void {
-    this.vmReconcileRotationPolicy.forgetSlot(`${localCgId}\0${onChainCgId.toString()}\0${ordinal}`);
+    this.vmReconcileRotationPolicy.forget({ localCgId, onChainCgId: onChainCgId.toString(), ordinal });
   }
 
   vmReconcileObservedCandidatePeerIds(
