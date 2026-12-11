@@ -36,7 +36,7 @@ import {
   isCatchupPlaneNotAttempted,
   type CatchupJobResult,
   type CatchupPlaneNotAttempted,
-  type CatchupRunRequest,
+  type CatchupExecutionRequest,
 } from './catchup-runner.js';
 import { CatchupDurableRequests } from './catchup-durable-lane.js';
 
@@ -56,7 +56,7 @@ const pendingInvokes = new Map<number, {
 parentPort!.on('message', async (message: any) => {
   if (message.type === 'run') {
     try {
-      const result = await runCatchup(message.request as CatchupRunRequest);
+      const result = await runCatchup(message.request as CatchupExecutionRequest);
       parentPort!.postMessage({ type: 'run-result', runId: message.runId, result });
     } catch (error) {
       parentPort!.postMessage({
@@ -153,7 +153,7 @@ function emptyShared(): SharedMemorySyncResult {
   return emptySharedMemorySyncResult(1);
 }
 
-async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult> {
+async function runCatchup(request: CatchupExecutionRequest): Promise<CatchupJobResult> {
   let selectedLaneFoundInactive = false;
   const prepared = await invoke<{
     preferredPeerId?: string;
