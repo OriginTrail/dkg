@@ -126,6 +126,7 @@ export default defineConfig({
       'test/status-route-store-quads.test.ts',
       'test/store-reachability.test.ts',
       'test/query-route-lifecycle.test.ts',
+      'test/query-internal-limit-route.test.ts',
       'test/bounded-query.test.ts',
       'test/query-route-unheld-context-graph.test.ts',
       'test/entity-search.test.ts',

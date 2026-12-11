@@ -3,7 +3,7 @@ import { GraphSetIndexStore, noteStoreMayHoldReadGraphPartitions, OxigraphStore,
 import { MemoryLayer, READ_GRAPH_SEGMENT, readGraphIri, readGraphStateGraphIri, readScope } from '@origintrail-official/dkg-core';
 import { DKGQueryEngine } from '../src/dkg-query-engine.js';
 import { classifyScopedContentGraph, describeScopedContentGraph, isExcludedContentGraph } from '../src/scoped-content-partition.js';
-import { createScopedContentGraphRoutePolicy, selectLegacyScopedRouteGraphs } from '../src/scoped-content-graph-policy.js';
+import { createScopedContentGraphRoutePolicy, selectLegacyScopedRouteCandidates } from '../src/scoped-content-graph-policy.js';
 import { prepareSparql } from '@origintrail-official/dkg-rdf-utils/sparql';
 import { ScopedQueryViolationError } from '../src/scoped-query-error.js';
 import { prepareGraphScope, rewriteGraphSet } from '../src/sparql-graph-scope.js';
@@ -83,10 +83,10 @@ describe('read-graph partitions in content classification', () => {
 
   it('keeps them out of a route that lists graphs by prefix', () => {
     const policy = createScopedContentGraphRoutePolicy(CG, { includeSharedMemory: true });
-    const selected = selectLegacyScopedRouteGraphs(policy, new Map([
+    const selected = selectLegacyScopedRouteCandidates(policy, new Map([
       [`${ROOT}/_shared_memory`, [SHARED, UNDER_SHARED]],
       [ROOT, [VERIFIED, UNDER_VERIFIED]],
-    ]));
+    ])).map(candidate => candidate.graph);
     expect(selected).toEqual(expect.arrayContaining([SHARED, VERIFIED]));
     for (const graph of [UNDER_SHARED, UNDER_VERIFIED]) expect(selected, graph).not.toContain(graph);
   });

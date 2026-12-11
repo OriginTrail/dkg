@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { graphCandidateIris, type GraphCandidate } from './graph-candidates.js';
 import { isSparqlKeyword, type PreparedSparqlQuery, type SparqlLexicalToken } from '@origintrail-official/dkg-rdf-utils/sparql';
 import { hasCallerGraphAssignmentsInside } from './sparql-caller-graph-read.js';
 import { hasOwnTriplePattern, isSubqueryGroup } from './sparql-graph-block.js';
@@ -12,19 +13,19 @@ import type { StoreReadLane } from './query-store-read-context.js';
  * otherwise synthesize missing empty graphs. Authority is checked separately.
  */
 export async function heldGraphDataset(
-  authorized: readonly string[], fixed: ReadonlySet<string>, catalog: StoreReadLane, signal?: AbortSignal,
+  candidates: readonly GraphCandidate[], catalog: StoreReadLane, signal?: AbortSignal,
 ): Promise<string[]> {
   signal?.throwIfAborted();
-  const held = new Set(await raceAgainstCallerAbort(readStoredGraphs(catalog, authorized.filter(graph => fixed.has(graph))), signal));
-  return authorized.filter(graph => !fixed.has(graph) || held.has(graph));
+  const held = new Set(await raceAgainstCallerAbort(readStoredGraphs(catalog, graphCandidateIris(candidates.filter(candidate => candidate.origin !== 'inventory'))), signal));
+  return graphCandidateIris(candidates.filter(candidate => candidate.origin === 'inventory' || held.has(candidate.graph)));
 }
 
 /** Confirmed absence is distinct from an unresolved empty list that may use legacy fallback. */
 export async function heldGraphSelection(
-  authorized: readonly string[], fixed: ReadonlySet<string>, catalog: StoreReadLane, signal?: AbortSignal,
+  candidates: readonly GraphCandidate[], catalog: StoreReadLane, signal?: AbortSignal,
 ): Promise<GraphRouteSelection> {
-  const held = await heldGraphDataset(authorized, fixed, catalog, signal);
-  const [absentGraph] = authorized;
+  const held = await heldGraphDataset(candidates, catalog, signal);
+  const absentGraph = candidates[0]?.graph;
   return held.length || absentGraph === undefined ? held : { kind: 'empty', absentGraph };
 }
 

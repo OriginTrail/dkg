@@ -1,3 +1,4 @@
+import type { MeasuredDiscovery } from '../src/query-store-read-context.js';
 import { createQueryStoreReadContext, QueryMaterializationBudget } from '../src/query-store-read-context.js';
 import type { ScopedContentGraphDiscoverySnapshot } from '../src/scoped-content-graph-discovery-memo.js';
 import { describe, it, expect, beforeEach, expectTypeOf, vi } from 'vitest';
@@ -2260,7 +2261,7 @@ describe('DKGQueryEngine', () => {
     // Wrap the memoized partition-discovery routine directly — that is
     // what the in-flight cache de-dupes across concurrent scans.
     const discoveryTarget = engine as unknown as {
-      discoverScopedContentGraphDiscovery: (...args: unknown[]) => Promise<ScopedContentGraphDiscoverySnapshot>;
+      discoverScopedContentGraphDiscovery: (...args: unknown[]) => Promise<MeasuredDiscovery<ScopedContentGraphDiscoverySnapshot>>;
     };
     const origDiscovery = discoveryTarget.discoverScopedContentGraphDiscovery.bind(engine);
     const partitionDiscoverySpy = recorder((...a: unknown[]) => origDiscovery(...a));
@@ -2294,7 +2295,7 @@ describe('DKGQueryEngine', () => {
     ]);
 
     const discoveryTarget = engine as unknown as {
-      discoverScopedContentGraphDiscovery: (...args: unknown[]) => Promise<ScopedContentGraphDiscoverySnapshot>;
+      discoverScopedContentGraphDiscovery: (...args: unknown[]) => Promise<MeasuredDiscovery<ScopedContentGraphDiscoverySnapshot>>;
     };
     const original = discoveryTarget.discoverScopedContentGraphDiscovery.bind(engine);
     const discoverySpy = recorder((...args: unknown[]) => original(...args));
@@ -2340,7 +2341,7 @@ describe('DKGQueryEngine', () => {
     // discovery routine directly to pin "discovered once per completed
     // scan, re-discovered after the in-flight promise settles".
     const discoveryTarget = engine as unknown as {
-      discoverScopedContentGraphDiscovery: (...args: unknown[]) => Promise<ScopedContentGraphDiscoverySnapshot>;
+      discoverScopedContentGraphDiscovery: (...args: unknown[]) => Promise<MeasuredDiscovery<ScopedContentGraphDiscoverySnapshot>>;
     };
     const origDiscovery = discoveryTarget.discoverScopedContentGraphDiscovery.bind(engine);
     const partitionDiscoverySpy = recorder((...a: unknown[]) => origDiscovery(...a));
@@ -2404,7 +2405,7 @@ describe('DKGQueryEngine', () => {
     }) as unknown as OxigraphStore;
     const externalWriterEngine = new DKGQueryEngine(maskedRevisionStore);
     const discoveryTarget = externalWriterEngine as unknown as {
-      discoverScopedContentGraphDiscovery: (...args: unknown[]) => Promise<ScopedContentGraphDiscoverySnapshot>;
+      discoverScopedContentGraphDiscovery: (...args: unknown[]) => Promise<MeasuredDiscovery<ScopedContentGraphDiscoverySnapshot>>;
     };
     const original = discoveryTarget.discoverScopedContentGraphDiscovery.bind(externalWriterEngine);
     const discoverySpy = recorder((...args: unknown[]) => original(...args));
@@ -2491,7 +2492,7 @@ describe('DKGQueryEngine', () => {
       await workerStore.flush();
       const workerEngine = new DKGQueryEngine(workerStore);
       const discoveryTarget = workerEngine as unknown as {
-        discoverScopedContentGraphDiscovery: (...args: unknown[]) => Promise<ScopedContentGraphDiscoverySnapshot>;
+        discoverScopedContentGraphDiscovery: (...args: unknown[]) => Promise<MeasuredDiscovery<ScopedContentGraphDiscoverySnapshot>>;
       };
       const original = discoveryTarget.discoverScopedContentGraphDiscovery.bind(workerEngine);
       const discoverySpy = recorder((...args: unknown[]) => original(...args));
@@ -2528,8 +2529,8 @@ describe('DKGQueryEngine', () => {
   }, 15_000);
 
   it('does not retain a discovery crossed by a local generation change', async () => {
-    const firstDiscovery = deferred<ScopedContentGraphDiscoverySnapshot>();
-    const secondDiscovery = deferred<ScopedContentGraphDiscoverySnapshot>();
+    const firstDiscovery = deferred<MeasuredDiscovery<ScopedContentGraphDiscoverySnapshot>>();
+    const secondDiscovery = deferred<MeasuredDiscovery<ScopedContentGraphDiscoverySnapshot>>();
     let discoveryCalls = 0;
     const target = engine as unknown as {
       resolveScopedContentGraphDiscovery: (
@@ -2537,7 +2538,7 @@ describe('DKGQueryEngine', () => {
         reads: object,
         subGraphName?: string,
       ) => Promise<ScopedContentGraphDiscoverySnapshot>;
-      discoverScopedContentGraphDiscovery: (...args: unknown[]) => Promise<ScopedContentGraphDiscoverySnapshot>;
+      discoverScopedContentGraphDiscovery: (...args: unknown[]) => Promise<MeasuredDiscovery<ScopedContentGraphDiscoverySnapshot>>;
     };
     target.discoverScopedContentGraphDiscovery = async () => {
       discoveryCalls += 1;
@@ -2551,9 +2552,9 @@ describe('DKGQueryEngine', () => {
     const afterWrite = target.resolveScopedContentGraphDiscovery(CONTEXT_GRAPH, reads);
     expect(discoveryCalls).toBe(2);
 
-    secondDiscovery.resolve({ inventory: ['urn:graph:fresh'], partitions: [] });
+    secondDiscovery.resolve({ snapshot: { inventory: ['urn:graph:fresh'], partitions: [] }, byteCount: 32 });
     await expect(afterWrite).resolves.toEqual({ inventory: ['urn:graph:fresh'], partitions: [] });
-    firstDiscovery.resolve({ inventory: ['urn:graph:stale'], partitions: [] });
+    firstDiscovery.resolve({ snapshot: { inventory: ['urn:graph:stale'], partitions: [] }, byteCount: 32 });
     await expect(beforeWrite).resolves.toEqual({ inventory: ['urn:graph:stale'], partitions: [] });
 
     await expect(target.resolveScopedContentGraphDiscovery(CONTEXT_GRAPH, reads))
@@ -2562,8 +2563,8 @@ describe('DKGQueryEngine', () => {
   });
 
   it('keeps concurrent discovery isolated across execution lanes', async () => {
-    const laneA = deferred<ScopedContentGraphDiscoverySnapshot>();
-    const laneB = deferred<ScopedContentGraphDiscoverySnapshot>();
+    const laneA = deferred<MeasuredDiscovery<ScopedContentGraphDiscoverySnapshot>>();
+    const laneB = deferred<MeasuredDiscovery<ScopedContentGraphDiscoverySnapshot>>();
     let discoveryCalls = 0;
     const target = engine as unknown as {
       resolveScopedContentGraphDiscovery: (
@@ -2571,7 +2572,7 @@ describe('DKGQueryEngine', () => {
         reads: object,
         subGraphName?: string,
       ) => Promise<ScopedContentGraphDiscoverySnapshot>;
-      discoverScopedContentGraphDiscovery: (...args: unknown[]) => Promise<ScopedContentGraphDiscoverySnapshot>;
+      discoverScopedContentGraphDiscovery: (...args: unknown[]) => Promise<MeasuredDiscovery<ScopedContentGraphDiscoverySnapshot>>;
     };
     target.discoverScopedContentGraphDiscovery = async () => {
       discoveryCalls += 1;
@@ -2581,8 +2582,8 @@ describe('DKGQueryEngine', () => {
     const first = target.resolveScopedContentGraphDiscovery(CONTEXT_GRAPH, createQueryStoreReadContext(store, { source: 'dashboard.wm' }));
     const second = target.resolveScopedContentGraphDiscovery(CONTEXT_GRAPH, createQueryStoreReadContext(store, { source: 'dashboard.vm' }));
     expect(discoveryCalls).toBe(2);
-    laneA.resolve({ inventory: ['urn:graph:a'], partitions: [] });
-    laneB.resolve({ inventory: ['urn:graph:b'], partitions: [] });
+    laneA.resolve({ snapshot: { inventory: ['urn:graph:a'], partitions: [] }, byteCount: 32 });
+    laneB.resolve({ snapshot: { inventory: ['urn:graph:b'], partitions: [] }, byteCount: 32 });
     await Promise.all([first, second]);
   });
 
