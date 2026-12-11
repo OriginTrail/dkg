@@ -392,6 +392,63 @@ describe('a root share declined for now', () => {
     expect(h.sent.at(-1)).toEqual(expect.objectContaining({ peerId: MEMBER, shareOperationId: 'op-c', attempt: 1 }));
   });
 
+  it('sends a share signed again only while the store is open and still holds it', async () => {
+    // The store closes, or closes and reopens, right after the signing finished.
+    for (const reopen of [false, true]) {
+      let closeAfterSigning = true;
+      const h = harness({
+        open: () => {
+          if (closeAfterSigning && h.resigned.length === 1) {
+            closeAfterSigning = false;
+            queueMicrotask(() => {
+              h.store.close();
+              if (reopen) h.store.reopen();
+            });
+          }
+          return true;
+        },
+      });
+      h.keep('op-a', { signedAt: h.clock.now - PENDING_ROOT_SHARE_RESIGN_AFTER_MS });
+      await h.store.tick();
+      expect(h.resigned).toEqual(['op-a']);
+      expect(h.sent).toEqual([]);
+    }
+
+    // The share makes room for a newer one while it is signed again: it is not sent.
+    let finishSigning!: (wire: Uint8Array) => void;
+    const h = harness({ maxBytes: 30, resign: () => new Promise((resolve) => { finishSigning = resolve; }) });
+    h.keep('op-a', { signedAt: h.clock.now - PENDING_ROOT_SHARE_RESIGN_AFTER_MS });
+    const pass = h.store.tick();
+    await new Promise((resolve) => { setImmediate(resolve); });
+    expect(h.resigned).toEqual(['op-a']);
+    h.keep('op-b');
+    finishSigning(envelopeAt(h.clock.now, 'resigned-op-a'));
+    await pass;
+    expect(h.sent).toEqual([]);
+    await h.fire();
+    expect(h.sent).toEqual([expect.objectContaining({ peerId: CURATOR, shareOperationId: 'op-b', attempt: 1 })]);
+  });
+
+  it('keeps nothing by a keeper taken before the store closed, even once it reopened', () => {
+    const h = harness();
+    const input = (shareOperationId: string): PendingRootShareInput<string> => ({
+      shareOperationId,
+      contextGraphId: GRAPH,
+      message: new TextEncoder().encode(`message-${shareOperationId}`),
+      wire: new TextEncoder().encode(`wire-${shareOperationId}`),
+      signedAt: h.clock.now,
+      signer: 'signer',
+      peers: [CURATOR],
+    });
+    const keepLater = h.store.keeper();
+    h.store.close();
+    h.store.reopen();
+    keepLater(input('op-a'));
+    expect(h.store.size).toBe(0);
+    h.store.keeper()(input('op-b'));
+    expect(h.store.snapshot()).toMatchObject([{ shareOperationId: 'op-b', peers: [CURATOR] }]);
+  });
+
   it('sends nothing once closed, keeps none until reopened, and is one store per agent', async () => {
     let open = true;
     const h = harness({ answer: () => 'retryable', open: () => open });

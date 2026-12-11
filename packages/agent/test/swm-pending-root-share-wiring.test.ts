@@ -10,8 +10,16 @@
  * `workspace-handler-legacy-apply-pending.test.ts`.
  */
 import { describe, expect, it, vi } from 'vitest';
+import { ethers } from 'ethers';
 import { createCapturedWorkspaceGossipPayload } from '@origintrail-official/dkg-publisher';
-import { createOperationContext } from '@origintrail-official/dkg-core';
+import {
+  GOSSIP_ENVELOPE_FRESHNESS_MS,
+  GOSSIP_TYPE_WORKSPACE_PUBLISH,
+  computeGossipSigningPayload,
+  createOperationContext,
+  decodeGossipEnvelope,
+} from '@origintrail-official/dkg-core';
+import { localGossipSigner } from '../src/external-author-signing.js';
 import { peekPendingRootShares } from '../src/swm/pending-root-shares.js';
 import {
   DELIVERED, PEER_A, PEER_B, PEER_C, QUEUED, REFUSED, RETRY_LATER, agentWith, type ShareAnswer,
@@ -39,9 +47,12 @@ async function privateGraphAuthor(answer: (peerId: string) => ShareAnswer | Prom
   wired.isPrivateContextGraph = isPrivate;
   // A kept share is sent apart from the fan-out, by a send that never queues.
   const resent: Array<{ peerId: string; messageId: string }> = [];
+  /** The envelopes those sends carried, in order. */
+  const resentWires: Uint8Array[] = [];
   const send = wired.messenger.sendReliable;
-  wired.messenger.sendRequestOwned = async (peerId, protocolId, _payload, opts) => {
+  wired.messenger.sendRequestOwned = async (peerId, protocolId, payload, opts) => {
     resent.push({ peerId, messageId: opts?.messageId ?? '' });
+    resentWires.push(payload);
     return send(peerId, protocolId);
   };
   wired.started = true;
@@ -80,7 +91,7 @@ async function privateGraphAuthor(answer: (peerId: string) => ShareAnswer | Prom
     wired.getOrCreateSwmAckQuorum().tick(Date.now() + TRACKING_ENDS_MS);
     await new Promise((resolve) => { setImmediate(resolve); });
   };
-  return { ...target, wired, isPrivate, resent, start, write, endTracking };
+  return { ...target, wired, isPrivate, resent, resentWires, start, write, endTracking };
 }
 
 /** An answer the test gives later. */
@@ -293,6 +304,80 @@ describe('a root write into a private graph that a member declined for now', () 
       agent.reopenOwedPublicSharesV1();
       expect(peekPendingRootShares(agent)?.closed).toBe(false);
     } finally {
+      agent.stopOwedPublicSharesV1();
+      wired.started = false;
+    }
+  });
+
+  it('is not kept when the node stops, or stops and starts again, while the graph\'s policy is read', async () => {
+    const { agent, wired, isPrivate, write, endTracking } = await privateGraphAuthor(() => RETRY_LATER);
+    try {
+      for (const startsAgain of [false, true]) {
+        agent.reopenOwedPublicSharesV1();
+        await write([PEER_A]);
+        let policyRead!: (isPrivate: boolean) => void;
+        isPrivate.mockImplementationOnce(() => new Promise((resolve) => { policyRead = resolve; }));
+        await endTracking();
+        expect(isPrivate).toHaveBeenCalledTimes(1);
+        agent.stopOwedPublicSharesV1();
+        if (startsAgain) agent.reopenOwedPublicSharesV1();
+        policyRead(true);
+        await new Promise((resolve) => { setImmediate(resolve); });
+        expect(peekPendingRootShares(agent)?.size ?? 0).toBe(0);
+      }
+    } finally {
+      agent.stopOwedPublicSharesV1();
+      wired.started = false;
+    }
+  });
+
+  it('is signed again by its author once its envelope grows old: the envelope sent is fresh, carries the same payload and verifies as the author\'s', async () => {
+    let settled = false;
+    const { agent, wired, resentWires, endTracking } = await privateGraphAuthor(
+      (peerId) => (peerId === PEER_A && !settled ? RETRY_LATER : DELIVERED),
+    );
+    const wallet = ethers.Wallet.createRandom();
+    const signer = localGossipSigner(wallet.address, wallet.privateKey);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const sharedAt = Date.parse('2026-12-11T23:30:00.000Z');
+      vi.setSystemTime(sharedAt);
+      await agent.publishWorkspaceGossip(
+        PRIVATE_GRAPH,
+        createCapturedWorkspaceGossipPayload(
+          new Uint8Array([7, 8, 9]),
+          { source: 'agent-roster', members: [PEER_A], complete: true },
+          { kind: 'known', subGraphName: null },
+        ),
+        createOperationContext('share'),
+        signer,
+        'signed-root-write',
+      );
+      await agent.awaitInFlightSubstrateFanOuts();
+      await endTracking();
+      await vi.waitFor(() => expect(peekPendingRootShares(agent)?.snapshot()).toMatchObject([
+        { shareOperationId: 'signed-root-write', signedAt: sharedAt, peers: [PEER_A] },
+      ]));
+      const kept = peekPendingRootShares(agent)!;
+      const shared = decodeGossipEnvelope(kept.snapshot()[0]!.wire);
+      expect(shared.agentAddress).toBe(wallet.address);
+
+      // PEER_A settles its authority after the envelope grew too old for receivers.
+      settled = true;
+      const sentAt = sharedAt + 6 * 60_000;
+      vi.setSystemTime(sentAt);
+      await kept.tick();
+      expect(resentWires).toHaveLength(1);
+      const envelope = decodeGossipEnvelope(resentWires[0]!);
+      expect(Date.parse(envelope.timestamp)).toBe(sentAt);
+      expect(sentAt - sharedAt).toBeGreaterThan(GOSSIP_ENVELOPE_FRESHNESS_MS);
+      expect([...envelope.payload]).toEqual([...shared.payload]);
+      expect(envelope.agentAddress).toBe(wallet.address);
+      const signingPayload = computeGossipSigningPayload(GOSSIP_TYPE_WORKSPACE_PUBLISH, PRIVATE_GRAPH, envelope.timestamp, envelope.payload);
+      expect(ethers.verifyMessage(signingPayload, ethers.hexlify(envelope.signature))).toBe(wallet.address);
+      expect(kept.size).toBe(0);
+    } finally {
+      vi.useRealTimers();
       agent.stopOwedPublicSharesV1();
       wired.started = false;
     }

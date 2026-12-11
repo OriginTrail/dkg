@@ -1094,9 +1094,11 @@ export class PublishMethods extends DKGAgentBase {
     readonly peers: readonly string[];
   }): void {
     if (!this.started || share.peers.length === 0) return;
+    // The node may stop, or restart, while the graph's policy is read: a share is kept only if it has not.
+    const keep = this.pendingRootSharesV1().keeper();
     // A graph whose access policy cannot be read counts as private, as for the fan-out.
     void this.isPrivateContextGraph(share.contextGraphId).catch(() => true).then((isPrivate) => {
-      if (isPrivate) this.pendingRootSharesV1().keep({ ...share, signedAt: envelopeSignedAtMs(share.wire, Date.now()) });
+      if (isPrivate) keep({ ...share, signedAt: envelopeSignedAtMs(share.wire, Date.now()) });
     }).catch(() => undefined);
   }
 

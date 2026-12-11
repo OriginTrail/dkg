@@ -218,6 +218,17 @@ export class PendingRootShares<S> {
     this.#arm();
   }
 
+  /**
+   * {@link keep}, for a share found worth keeping only after an await: it keeps
+   * nothing once the store has closed since, even if it reopened.
+   */
+  keeper(): (input: PendingRootShareInput<S>) => void {
+    const generation = this.#generation;
+    return (input) => {
+      if (generation === this.#generation) this.keep(input);
+    };
+  }
+
   /** One pass now; a pass that is running is joined, never doubled. */
   tick(): Promise<void> {
     if (this.#running !== undefined) return this.#running;
@@ -308,7 +319,9 @@ export class PendingRootShares<S> {
     share.attempts += 1;
     this.#tries += 1;
     share.lastTry = this.#tries;
-    if (this.#now() - share.signedAt >= PENDING_ROOT_SHARE_RESIGN_AFTER_MS && !(await this.#resign(share, generation))) return;
+    // While the share was signed again, the store may have closed, or let go of it.
+    if (this.#now() - share.signedAt >= PENDING_ROOT_SHARE_RESIGN_AFTER_MS
+      && !(await this.#resign(share, generation) && this.#holds(share, generation))) return;
     const peers = [...share.waiting];
     const outcomes = await Promise.all(peers.map((peerId) => settled(() => this.#ports.send(peerId, share), 'failed')));
     if (!this.#open(generation)) return;
@@ -325,6 +338,11 @@ export class PendingRootShares<S> {
       }
     });
     if (share.waiting.size === 0) this.#forget(share);
+  }
+
+  /** Whether the store is open in `generation` and still holds `share` itself, not a newer record of its operation. */
+  #holds(share: PendingRecord<S>, generation: number): boolean {
+    return this.#open(generation) && this.#shares.get(share.shareOperationId) === share;
   }
 
   /**

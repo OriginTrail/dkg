@@ -804,11 +804,11 @@ export class SwmSubstrateMethods extends DKGAgentBase {
   }
 
   async resolvePrivateRootSwmLegacyLaneV1(this: DKGAgent, contextGraphId: string,
-    options: { signal?: AbortSignal } = {}, heldByRefresh = false): Promise<PrivateRootLegacyLaneAdmission> {
+    options: { signal?: AbortSignal } = {}, orHeldByRefresh = false): Promise<PrivateRootLegacyLaneAdmission> {
     const localAgents = [this.defaultAgentAddress, ...this.listLocalAgents().map(({ agentAddress }) => agentAddress)];
     return resolvePrivateRootLegacyLaneAdmission({
       signal: options.signal,
-      authorityId: () => this.rfc64PrivateRootLegacyLaneAuthorityIdV1(contextGraphId, heldByRefresh),
+      authorityId: () => this.rfc64PrivateRootLegacyLaneAuthorityIdV1(contextGraphId, orHeldByRefresh),
       mergedMembership: async id => isLocalPrivateMember(await this.getCgMeta(id, options), localAgents),
       ownMembership: async id => isLocalPrivateMember(await this.getOwnCgMetaFacts(id, options), localAgents),
     });
@@ -818,12 +818,12 @@ export class SwmSubstrateMethods extends DKGAgentBase {
    * The RFC-64 half of {@link rfc64PrivateRootSwmOnLegacyLaneV1}: the graph's
    * authority id when RFC-64 cannot deliver its private root SWM on this node,
    * otherwise `null`. Synchronous, so the caller can repeat it after an await.
-   * With `heldByRefresh`: the id only while just an authority kept through an unfinished refresh closes it.
+   * With `orHeldByRefresh`: the id also while just an authority kept through an unfinished refresh closes it.
    */
   protected rfc64PrivateRootLegacyLaneAuthorityIdV1(
     this: DKGAgent,
     contextGraphId: string,
-    heldByRefresh = false,
+    orHeldByRefresh = false,
   ): string | null {
     if (this.rfc64LegacySwmGossipAllowedForContextGraph(contextGraphId)) return null;
     const authorityContextGraphId = this.rfc64AuthorityContextGraphIdV1(contextGraphId);
@@ -845,8 +845,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     if (transport === 'legacy') return null;
     const closedByCatalog = transport === 'catalog-active'
       && this.config.rfc64CatalogAccessPolicyAuthority !== undefined;
-    return closedByCatalog === heldByRefresh
-      && (!heldByRefresh || rfc64CatalogAuthorityRetainedDuringRefreshV1(this, authorityContextGraphId))
+    return !closedByCatalog || (orHeldByRefresh && rfc64CatalogAuthorityRetainedDuringRefreshV1(this, authorityContextGraphId))
       ? authorityContextGraphId : null;
   }
 
@@ -1338,7 +1337,8 @@ export class SwmSubstrateMethods extends DKGAgentBase {
         legacyApplyAllowedOracle: async (cgId: string, subGraphName: string | null) => (
           this.rfc64LegacySwmApplyAllowedForScope(cgId, subGraphName)
           || (subGraphName === null && await resolvePrivateRootLegacyApply(
-            (heldByRefresh) => this.resolvePrivateRootSwmLegacyLaneV1(cgId, {}, heldByRefresh),
+            () => this.resolvePrivateRootSwmLegacyLaneV1(cgId, {}, true),
+            (orHeldByRefresh) => this.rfc64PrivateRootLegacyLaneAuthorityIdV1(cgId, orHeldByRefresh) !== null,
           ))
         ),
         resolveDurableRootAtomicCompanion: (input) => {

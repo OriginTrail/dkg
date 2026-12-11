@@ -218,6 +218,24 @@ describe('a member root write into a private graph whose creator cannot settle i
     await expect(curator.decide()).resolves.toBe(true);
   });
 
+  it('is admitted on the member lane when the refresh ends without the authority while the node reads its membership', async () => {
+    const curator = await curatorWithAcceptedAuthority('pending-root-lane-opens-during-read');
+    curator.roster.mockResolvedValue(null);
+    await expect(curator.refresh()).rejects.toMatchObject({ code: 'registered-private-roster-unresolved' });
+    await expect(curator.decide()).resolves.toBeNull();
+
+    // The refresh fails for good while the node reads its own `_meta` for the
+    // next write: the write is decided by the lane as it is once that is read.
+    curator.getOwnCgMetaFacts.mockImplementationOnce(async () => {
+      curator.roster.mockRejectedValue(new Error('roster read failed'));
+      await expect(curator.refresh()).rejects.toThrow('roster read failed');
+      curator.setTransport('catalog-blocked');
+      return privateGraphMeta([AUTHOR, MEMBER]);
+    });
+    await expect(curator.decide()).resolves.toBe(true);
+    await expect(curator.decide()).resolves.toBe(true);
+  });
+
   it('is declined for now while the node cannot read its own membership of the graph', async () => {
     const curator = await curatorWithAcceptedAuthority('pending-root-membership-unread');
     // The authority is parked: the member lane decides the graph's root writes.

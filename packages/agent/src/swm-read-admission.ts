@@ -59,15 +59,19 @@ export function resolvePrivateRootLegacyLaneAdmission(reads: {
  * (declined for good) or the lane is open (applied). A write whose membership
  * facts cannot be read is declined for now too. Every other decline is for good.
  *
- * `lane(heldByRefresh)` is the member lane; with `heldByRefresh` it admits only
- * a member whose lane nothing but such an unfinished refresh keeps closed.
+ * `lane()` is the member lane, which also admits a member whose lane nothing
+ * but such an unfinished refresh keeps closed; `laneOpen(orHeldByRefresh)` says
+ * at once whether the lane is open (or closed only by such a refresh). An
+ * admitted write is decided by the lane as it is after its membership reads:
+ * a refresh may end while they run.
  */
 export async function resolvePrivateRootLegacyApply(
-  lane: (heldByRefresh: boolean) => Promise<PrivateRootLegacyLaneAdmission>,
+  lane: () => Promise<PrivateRootLegacyLaneAdmission>,
+  laneOpen: (orHeldByRefresh: boolean) => boolean,
 ): Promise<boolean | null> {
-  const admission = await lane(false);
-  if (admission.outcome !== 'denied') return admission.outcome === 'allowed' ? true : null;
-  return (await lane(true)).outcome === 'denied' ? false : null;
+  const admission = await lane();
+  if (admission.outcome !== 'allowed') return admission.outcome === 'denied' ? false : null;
+  return laneOpen(false) ? true : laneOpen(true) ? null : false;
 }
 
 export async function resolveSharedMemoryAdmission(reads: {
