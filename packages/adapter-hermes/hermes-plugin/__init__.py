@@ -30,6 +30,7 @@ from urllib.parse import urlencode
 
 from agent.memory_provider import MemoryProvider
 from tools.registry import tool_error
+from .rdf_object_normalization import is_rdf_term as _is_rdf_term, quote_literal as _quote_literal
 
 logger = logging.getLogger(__name__)
 
@@ -2718,27 +2719,10 @@ def _is_uri(value: str) -> bool:
     return bool(value) and any(value.startswith(prefix) for prefix in ("http://", "https://", "urn:", "did:"))
 
 
-# #1265 cross-adapter create/write one-shot quad-object contract. Shares the
-# URI/blank-node/literal CLASSIFICATION and angle-bracket stripping with MCP's
-# normalizeRdfObject/isRdfTerm (mcp-dkg assertions.ts) and core's
-# normalizeDkgPublisherObject/isDkgRdfTerm (publisher-extension.ts) — keep that
-# classification in sync. NOTE: literal escaping is Hermes-local (_quote_literal
-# also UCHAR-escapes ASCII control bytes; MCP/core escape only the ECHAR set), so
-# this is not a byte-for-byte parity guarantee for control-byte literals.
-_RDF_URI_SCHEME_RE = re.compile(r"^(?:https?://|urn:|did:)", re.IGNORECASE)
-
-
 def _strip_angle_brackets(term: str) -> str:
     """`<urn:foo>` -> `urn:foo`. Mirrors the MCP/OpenClaw bracket strip applied to
     subject/predicate/object before classification, so a bracketed URI stays a URI."""
     return term[1:-1] if len(term) >= 2 and term.startswith("<") and term.endswith(">") else term
-
-
-def _is_rdf_term(value: str) -> bool:
-    """Object-term predicate for the create/write one-shot (parity with MCP isRdfTerm /
-    core isDkgRdfTerm): a CASE-INSENSITIVE http(s)/urn/did URI, a blank node (`_:`), or an
-    already-quoted literal (`"`). Anything else is a bare literal to quote + ECHAR-escape."""
-    return bool(_RDF_URI_SCHEME_RE.match(value)) or value.startswith("_:") or value.startswith('"')
 
 
 def _escape_sparql(text: str) -> str:
@@ -2863,44 +2847,6 @@ def _normalize_wm_agent_address(agent_address: str) -> str:
 
 def _required_cg_and_name(args: Dict[str, Any]) -> tuple[str, str]:
     return _first_text(args, "context_graph_id"), _first_text(args, "name")
-
-
-_ECHAR_REPLACEMENTS = {
-    "\b": "\\b",
-    "\t": "\\t",
-    "\n": "\\n",
-    "\f": "\\f",
-    "\r": "\\r",
-}
-
-
-def _quote_literal(value: str) -> str:
-    """
-    Wrap a free-text string as an N-Triples literal.
-
-    Escapes the full set the daemon's storage parser requires:
-    * the two structural ECHARs (`\\` and `"`) first, so subsequent
-      escape introducers don't get themselves doubled;
-    * the five common ECHAR control bytes (`\\b`, `\\t`, `\\n`, `\\f`, `\\r`);
-    * every remaining ASCII control byte (0x00-0x1F and 0x7F) as a
-      `\\uXXXX` UCHAR escape — without this, inputs containing NUL,
-      VT, DEL, etc. produce an invalid literal that the parser rejects.
-
-    Mirrors the OpenClaw side of the parity hardening (PR #413, defensive
-    post-pass over `escapeDkgRdfLiteral`). The TypeScript canonical helper
-    has the same gap upstream — see issue #416.
-    """
-    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
-    out: List[str] = []
-    for ch in escaped:
-        code = ord(ch)
-        if ch in _ECHAR_REPLACEMENTS:
-            out.append(_ECHAR_REPLACEMENTS[ch])
-        elif code < 0x20 or code == 0x7F:
-            out.append(f"\\u{code:04X}")
-        else:
-            out.append(ch)
-    return '"' + "".join(out) + '"'
 
 
 def _uri_segment(value: Any, fallback: str) -> str:
