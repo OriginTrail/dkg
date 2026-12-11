@@ -1,3 +1,5 @@
+import { PendingPublishRegistry, type PendingConfirmationRecoveryPolicy, type AcceptPendingPublish, type PendingPublish } from './pending-publish.js';
+import { resolvePublishConfirmationBound } from './publish-confirmation-bound.js';
 import { hasValidGraphScopedContent, isGraphPublishAccessPolicy, resolveGraphPublishAccess } from './graph-publish-envelope.js';
 import type { TripleStore, Quad } from '@origintrail-official/dkg-storage';
 import { deleteByPatternWithoutCount, GraphManager, tryReplaceGraphAtomically } from '@origintrail-official/dkg-storage';
@@ -34,29 +36,8 @@ import {
 } from './metadata.js';
 import { insertBoundedAgentRegistryMeta } from './agent-registry-meta-retention.js';
 import { skolemizeByEntity } from './auto-partition.js';
-import { PublishJournal, type JournalEntry } from './publish-journal.js';
+import type { PublishJournalStore, JournalEntry } from './publish-journal.js';
 
-interface PendingPublish {
-  ual: string;
-  contextGraphId: string;
-  dataQuads: Quad[];
-  metadataQuads: Quad[];
-  timeout: ReturnType<typeof setTimeout>;
-  expectedPublisherAddress: string;
-  expectedMerkleRoot: Uint8Array;
-  expectedStartKAId: bigint;
-  expectedEndKAId: bigint;
-  expectedChainId: string;
-  rootEntities: string[];
-  createdAt: number;
-  restoredFromJournal: boolean;
-  graphScoped?: {
-    assertionVersion: string;
-    vmGraph: string;
-    swmGraph: string;
-    subGraphName?: string;
-  };
-}
 
 interface GraphScopedPublishRequest {
   scope: ReturnType<typeof createGraphKnowledgeAssetScope>;
@@ -158,11 +139,9 @@ export class PublishHandler {
   private readonly chainAdapter?: ChainAdapter;
   private readonly signingKey?: Uint8Array;
   private readonly nodeIdentityId?: bigint;
-  private readonly pendingPublishes = new Map<string, PendingPublish>();
+  private readonly pendingPublishes: PendingPublishRegistry;
   private readonly log = new Logger('PublishHandler');
-  private readonly journal?: PublishJournal;
-
-  private static readonly TENTATIVE_TIMEOUT_MS = 60 * 60 * 1000;
+  private readonly journal?: PublishJournalStore;
 
   constructor(
     store: TripleStore,
@@ -171,7 +150,8 @@ export class PublishHandler {
       chainAdapter?: ChainAdapter;
       signingKey?: Uint8Array;
       nodeIdentityId?: bigint;
-      journal?: PublishJournal;
+      journal?: PublishJournalStore;
+      confirmationRecovery?: PendingConfirmationRecoveryPolicy;
     },
   ) {
     this.store = store;
@@ -181,6 +161,8 @@ export class PublishHandler {
     this.signingKey = options?.signingKey;
     this.nodeIdentityId = options?.nodeIdentityId;
     this.journal = options?.journal;
+    this.pendingPublishes = new PendingPublishRegistry(options?.confirmationRecovery ?? 'automatic', this.journal,
+      err => this.log.warn(createOperationContext('publish'), `Failed to persist journal: ${err instanceof Error ? err.message : String(err)}`));
   }
 
   get handler(): StreamHandler {
@@ -193,12 +175,32 @@ export class PublishHandler {
     return this.pendingPublishes.size > 0;
   }
 
+  /** @deprecated Diagnostic compatibility only. Recovery is owned by pendingConfirmationPolicy. */
   get hasRestoredPendingPublishes(): boolean {
     for (const pending of this.pendingPublishes.values()) {
       if (pending.restoredFromJournal) return true;
     }
     return false;
   }
+
+  /** Obtain one recovery policy with its snapshot and lifecycle transitions bound together. */
+  pendingConfirmationPolicy(chain: ChainAdapter) {
+    return this.pendingPublishes.confirmationPolicy(chain);
+  }
+
+  /** Supply recovery capability without mutating pending entries or writing the journal. */
+  bindPendingConfirmationRecovery(liveHeadAvailable: boolean): void {
+    this.pendingPublishes.bindLiveHead(liveHeadAvailable);
+  }
+
+  /** Explicitly persist deferred capability binding before any recovery scan. */
+  initializePendingConfirmationRecovery(): Promise<void> {
+    return this.pendingPublishes.initializeRecoveryPolicy();
+  }
+
+  /** Stop only in-memory expiry work; durable recovery flags survive restart. */
+  pausePendingExpiry(): Promise<void> { return this.pendingPublishes.pauseExpiry(); }
+  resumePendingExpiry(): void { this.pendingPublishes.resumeExpiry(); }
 
   /**
    * Attempts to confirm a pending publish by matching the on-chain merkle root
@@ -251,9 +253,7 @@ export class PublishHandler {
     // Dedup guard: if already confirmed (e.g. by FinalizationHandler), skip
     if (await this.isPublishConfirmed(ual, pending.contextGraphId)) {
       this.log.info(opCtx, `Publish ${ual} already confirmed, skipping duplicate confirmation`);
-      clearTimeout(pending.timeout);
-      this.pendingPublishes.delete(ual);
-      this.persistJournal();
+      this.pendingPublishes.remove(ual);
       return true;
     }
 
@@ -287,7 +287,7 @@ export class PublishHandler {
     }
 
     this.log.info(opCtx, `Confirmed publish for ${ual}`);
-    clearTimeout(pending.timeout);
+    this.pendingPublishes.cancelExpiry(ual);
 
     // Promote in graph: remove tentative status, add confirmed (clean model:
     // either tentative or confirmed, never both). Rootless receivers share the
@@ -338,8 +338,7 @@ export class PublishHandler {
       this.log.warn(opCtx, `SWM cleanup after confirm failed: ${swmErr instanceof Error ? swmErr.message : String(swmErr)}`);
     }
 
-    this.pendingPublishes.delete(ual);
-    this.persistJournal();
+    this.pendingPublishes.remove(ual);
     return true;
   }
 
@@ -350,166 +349,171 @@ export class PublishHandler {
     const ctx = createOperationContext('publish');
     try {
       const request = decodePublishRequest(data);
-      const contextGraphId = request.contextGraphId;
-      this.log.info(ctx, `Received publish request from ${fromPeerId} for context graph ${contextGraphId}`);
-      await this.graphManager.ensureContextGraph(contextGraphId);
-
-      const nquadsStr = new TextDecoder().decode(request.nquads);
-      const quads = assertWritableQuadTerms(parseSimpleNQuads(nquadsStr), request.kas.map((ka) => ka.rootEntity));
-      assertNoReceivedProtocolMetadata(quads);
-      const graphPublish = resolveGraphScopedPublishRequest(request);
-      if (graphPublish) {
-        return this.handleGraphScopedPublish(request, graphPublish, quads, fromPeerId, ctx);
-      }
-
-      const manifest = request.kas.map((ka) => ({
-        tokenId: protoToBigInt(ka.tokenId),
-        rootEntity: ka.rootEntity,
-        privateTripleCount: ka.privateTripleCount,
-      }));
-
-      const existing = this.ownedEntities.get(contextGraphId) ?? new Set();
-      const validation = validatePublishRequest(quads, manifest, contextGraphId, existing);
-
-      if (!validation.valid) {
-        return this.rejectAck(validation.errors.join('; '));
-      }
-
-      // ── Merkle verification (flat mode: triple hashes + private root anchors) ──
-      const privateRoots = (request.kas ?? [])
-        .filter(ka => ka.privateMerkleRoot?.length)
-        .map(ka => new Uint8Array(ka.privateMerkleRoot));
-      const computedMerkleRoot = computeFlatKCRoot(quads, privateRoots);
-
-      const partitioned = skolemizeByEntity(quads);
-
-      // ── UAL consistency ──
-      const startKAId = protoToBigInt(request.startKAId);
-      const endKAId = protoToBigInt(request.endKAId);
-
-      if (startKAId > 0n || endKAId > 0n) {
-        const ualErrors = verifyUALConsistency(quads, startKAId, endKAId);
-        if (ualErrors.length > 0) {
-          return this.rejectAck(ualErrors.join('; '));
+      return await this.pendingPublishes.admit(request.ual, async accept => {
+        const pending = this.pendingPublishes.get(request.ual);
+        if (pending && (pending.contextGraphId !== request.contextGraphId || !pending.graphScoped
+          || request.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION)) {
+          return this.rejectAck(`UAL ${request.ual} already has a pending publish`);
         }
-      }
+        const contextGraphId = request.contextGraphId;
+        this.log.info(ctx, `Received publish request from ${fromPeerId} for context graph ${contextGraphId}`);
+        await this.graphManager.ensureContextGraph(contextGraphId);
 
-      // Publisher identity is verified on-chain via msg.sender — no separate
-      // signature needed in the P2P message. The contract derives the publisher's
-      // identity from IdentityStorage.getIdentityId(msg.sender).
+        const nquadsStr = new TextDecoder().decode(request.nquads);
+        const quads = assertWritableQuadTerms(parseSimpleNQuads(nquadsStr), request.kas.map((ka) => ka.rootEntity));
+        assertNoReceivedProtocolMetadata(quads);
+        const graphPublish = resolveGraphScopedPublishRequest(request);
+        if (graphPublish) {
+          return this.handleGraphScopedPublish(request, graphPublish, quads, fromPeerId, ctx, accept);
+        }
 
-      // ── On-chain range check: reject if publisher does not own startKAId..endKAId ──
-      if (
-        startKAId > 0n &&
-        endKAId > 0n &&
-        request.publisherAddress &&
-        this.chainAdapter?.verifyPublisherOwnsRange
-      ) {
-        const owns = await this.chainAdapter.verifyPublisherOwnsRange(
-          request.publisherAddress,
-          startKAId,
-          endKAId,
-        );
-        if (!owns) {
-          return this.rejectAck(
-            `Publisher ${request.publisherAddress} does not own UAL range ${startKAId}..${endKAId} on-chain`,
+        const manifest = request.kas.map((ka) => ({
+          tokenId: protoToBigInt(ka.tokenId),
+          rootEntity: ka.rootEntity,
+          privateTripleCount: ka.privateTripleCount,
+        }));
+
+        const existing = this.ownedEntities.get(contextGraphId) ?? new Set();
+        const validation = validatePublishRequest(quads, manifest, contextGraphId, existing);
+
+        if (!validation.valid) {
+          return this.rejectAck(validation.errors.join('; '));
+        }
+
+        // ── Merkle verification (flat mode: triple hashes + private root anchors) ──
+        const privateRoots = (request.kas ?? [])
+          .filter(ka => ka.privateMerkleRoot?.length)
+          .map(ka => new Uint8Array(ka.privateMerkleRoot));
+        const computedMerkleRoot = computeFlatKCRoot(quads, privateRoots);
+
+        const partitioned = skolemizeByEntity(quads);
+
+        // ── UAL consistency ──
+        const startKAId = protoToBigInt(request.startKAId);
+        const endKAId = protoToBigInt(request.endKAId);
+
+        if (startKAId > 0n || endKAId > 0n) {
+          const ualErrors = verifyUALConsistency(quads, startKAId, endKAId);
+          if (ualErrors.length > 0) {
+            return this.rejectAck(ualErrors.join('; '));
+          }
+        }
+
+        // Publisher identity is verified on-chain via msg.sender — no separate
+        // signature needed in the P2P message. The contract derives the publisher's
+        // identity from IdentityStorage.getIdentityId(msg.sender).
+
+        // ── On-chain range check: reject if publisher does not own startKAId..endKAId ──
+        if (
+          startKAId > 0n &&
+          endKAId > 0n &&
+          request.publisherAddress &&
+          this.chainAdapter?.verifyPublisherOwnsRange
+        ) {
+          const owns = await this.chainAdapter.verifyPublisherOwnsRange(
+            request.publisherAddress,
+            startKAId,
+            endKAId,
           );
+          if (!owns) {
+            return this.rejectAck(
+              `Publisher ${request.publisherAddress} does not own UAL range ${startKAId}..${endKAId} on-chain`,
+            );
+          }
         }
-      }
 
-      this.log.info(ctx, `Merkle verification passed, storing ${quads.length} triples as tentative`);
-      const dataGraph = this.graphManager.dataGraphUri(contextGraphId);
-      const normalized = quads.map((q) => ({ ...q, graph: dataGraph }));
-      await this.store.insert(normalized);
+        const confirmationBound = await resolvePublishConfirmationBound(
+          this.chainAdapter, request, computedMerkleRoot, startKAId, endKAId,
+        );
+        this.log.info(ctx, `Merkle verification passed, storing ${quads.length} triples as tentative`);
+        const dataGraph = this.graphManager.dataGraphUri(contextGraphId);
+        const normalized = quads.map((q) => ({ ...q, graph: dataGraph }));
+        await this.store.insert(normalized);
 
-      const kaMetadata: KAMetadata[] = manifest.map((m, i) => ({
-        rootEntity: m.rootEntity,
-        kcUal: request.ual,
-        tokenId: BigInt(i + 1),
-        publicTripleCount: (partitioned.get(m.rootEntity) ?? []).length,
-        privateTripleCount: m.privateTripleCount ?? 0,
-        privateMerkleRoot: request.kas[i].privateMerkleRoot?.length
-          ? new Uint8Array(request.kas[i].privateMerkleRoot)
-          : undefined,
-      }));
+        const kaMetadata: KAMetadata[] = manifest.map((m, i) => ({
+          rootEntity: m.rootEntity,
+          kcUal: request.ual,
+          tokenId: BigInt(i + 1),
+          publicTripleCount: (partitioned.get(m.rootEntity) ?? []).length,
+          privateTripleCount: m.privateTripleCount ?? 0,
+          privateMerkleRoot: request.kas[i].privateMerkleRoot?.length
+            ? new Uint8Array(request.kas[i].privateMerkleRoot)
+            : undefined,
+        }));
 
-      const metadataQuads = generateTentativeMetadata(
-        {
+        const metadataQuads = generateTentativeMetadata(
+          {
+            ual: request.ual,
+            contextGraphId,
+            merkleRoot: computedMerkleRoot,
+            publisherPeerId: fromPeerId,
+            timestamp: new Date(),
+          },
+          kaMetadata,
+        );
+        // #1233 follow-up — bound agents/_meta: this direct-protocol receive path
+        // is load-bearing (the `metadataQuads` we insert are the SAME object the
+        // tentative lifecycle expires/pends on below), so it cannot be skipped for
+        // the agents CG. INSERT then PRUNE (insert-first) via the helper: the
+        // just-inserted UAL is `recordUal` so the prune protects it, and a
+        // post-insert prune failure is swallowed (warned) inside the helper so it
+        // can never abort this ACK / orphan the pending publish below. The agents
+        // system CG (never confirms on-chain) keeps at most one live record per
+        // agent; no-op prune for every other CG (so it just inserts).
+        await insertBoundedAgentRegistryMeta({
+          store: this.store,
+          contextGraphId,
+          metaGraph: `did:dkg:context-graph:${contextGraphId}/_meta`,
+          recordUal: request.ual,
+          metadataQuads,
+        });
+
+        // ── Tentative lifecycle timeout ──
+        accept({
           ual: request.ual,
           contextGraphId,
+          dataQuads: normalized,
+          metadataQuads,
+          expectedPublisherAddress: request.publisherAddress ?? '',
+          expectedMerkleRoot: computedMerkleRoot,
+          expectedStartKAId: startKAId,
+          expectedEndKAId: endKAId,
+          expectedChainId: request.chainId ?? '',
+          rootEntities: manifest.map(m => m.rootEntity),
+          createdAt: Date.now(),
+          restoredFromJournal: false,
+          confirmationBound,
+        }, () => this.expireTentativePublish(request.ual, contextGraphId, normalized, metadataQuads));
+
+        // Track owned entities
+        if (!this.ownedEntities.has(contextGraphId)) {
+          this.ownedEntities.set(contextGraphId, new Set());
+        }
+        for (const m of manifest) {
+          this.ownedEntities.get(contextGraphId)!.add(m.rootEntity);
+        }
+
+        this.eventBus.emit(DKGEvent.KC_PUBLISHED, {
+          ual: request.ual,
+          from: fromPeerId,
+          contextGraphId,
+          subGraphName: request.subGraphName || undefined,
+          tripleCount: normalized.length,
+        });
+
+        const publicByteSize = request.nquads.length;
+        const { signatureR, signatureVs } = await this.signMerkleRootAndByteSize(computedMerkleRoot, publicByteSize);
+        this.log.info(ctx, `Sending signed ack for ${request.ual} (publicByteSize=${publicByteSize})`);
+
+        return encodePublishAck({
           merkleRoot: computedMerkleRoot,
-          publisherPeerId: fromPeerId,
-          timestamp: new Date(),
-        },
-        kaMetadata,
-      );
-      // #1233 follow-up — bound agents/_meta: this direct-protocol receive path
-      // is load-bearing (the `metadataQuads` we insert are the SAME object the
-      // tentative lifecycle expires/pends on below), so it cannot be skipped for
-      // the agents CG. INSERT then PRUNE (insert-first) via the helper: the
-      // just-inserted UAL is `recordUal` so the prune protects it, and a
-      // post-insert prune failure is swallowed (warned) inside the helper so it
-      // can never abort this ACK / orphan the pending publish below. The agents
-      // system CG (never confirms on-chain) keeps at most one live record per
-      // agent; no-op prune for every other CG (so it just inserts).
-      await insertBoundedAgentRegistryMeta({
-        store: this.store,
-        contextGraphId,
-        metaGraph: `did:dkg:context-graph:${contextGraphId}/_meta`,
-        recordUal: request.ual,
-        metadataQuads,
-      });
-
-      // ── Tentative lifecycle timeout ──
-      const timeout = setTimeout(
-        () => this.expireTentativePublish(request.ual, contextGraphId, normalized, metadataQuads),
-        PublishHandler.TENTATIVE_TIMEOUT_MS,
-      );
-      this.pendingPublishes.set(request.ual, {
-        ual: request.ual,
-        contextGraphId,
-        dataQuads: normalized,
-        metadataQuads,
-        timeout,
-        expectedPublisherAddress: request.publisherAddress ?? '',
-        expectedMerkleRoot: computedMerkleRoot,
-        expectedStartKAId: startKAId,
-        expectedEndKAId: endKAId,
-        expectedChainId: request.chainId ?? '',
-        rootEntities: manifest.map(m => m.rootEntity),
-        createdAt: Date.now(),
-        restoredFromJournal: false,
-      });
-      this.persistJournal();
-
-      // Track owned entities
-      if (!this.ownedEntities.has(contextGraphId)) {
-        this.ownedEntities.set(contextGraphId, new Set());
-      }
-      for (const m of manifest) {
-        this.ownedEntities.get(contextGraphId)!.add(m.rootEntity);
-      }
-
-      this.eventBus.emit(DKGEvent.KC_PUBLISHED, {
-        ual: request.ual,
-        from: fromPeerId,
-        contextGraphId,
-        subGraphName: request.subGraphName || undefined,
-        tripleCount: normalized.length,
-      });
-
-      const publicByteSize = request.nquads.length;
-      const { signatureR, signatureVs } = await this.signMerkleRootAndByteSize(computedMerkleRoot, publicByteSize);
-      this.log.info(ctx, `Sending signed ack for ${request.ual} (publicByteSize=${publicByteSize})`);
-
-      return encodePublishAck({
-        merkleRoot: computedMerkleRoot,
-        identityId: this.nodeIdentityId ? Number(this.nodeIdentityId) : 0,
-        signatureR,
-        signatureVs,
-        accepted: true,
-        rejectionReason: '',
-        publicByteSize,
+          identityId: this.nodeIdentityId ? Number(this.nodeIdentityId) : 0,
+          signatureR,
+          signatureVs,
+          accepted: true,
+          rejectionReason: '',
+          publicByteSize,
+        });
       });
     } catch (err) {
       this.log.error(ctx, `Publish handling failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -523,6 +527,7 @@ export class PublishHandler {
     quads: Quad[],
     fromPeerId: string,
     ctx: OperationContext,
+    accept: AcceptPendingPublish,
   ): Promise<Uint8Array> {
     if (graphPublish.subGraphName) {
       await this.graphManager.ensureSubGraph(request.contextGraphId, graphPublish.subGraphName);
@@ -579,6 +584,9 @@ export class PublishHandler {
       { status: 'tentative' },
     );
     const metaGraph = this.graphManager.metaGraphUri(request.contextGraphId);
+    const confirmationBound = await resolvePublishConfirmationBound(
+      this.chainAdapter, request, computedMerkleRoot, protoToBigInt(request.startKAId), protoToBigInt(request.endKAId),
+    );
     const applyOutcome = await withMaterializationLock(
       metaGraph,
       graphPublish.scope.ual,
@@ -589,7 +597,9 @@ export class PublishHandler {
         const existingPending = this.pendingPublishes.get(graphPublish.scope.ual);
         if (existingPending) {
           const exactReplay =
-            ethers.hexlify(existingPending.expectedMerkleRoot) === ethers.hexlify(computedMerkleRoot)
+            existingPending.graphScoped?.assertionVersion === graphPublish.scope.assertionVersion
+            && existingPending.graphScoped?.subGraphName === graphPublish.subGraphName
+            && ethers.hexlify(existingPending.expectedMerkleRoot) === ethers.hexlify(computedMerkleRoot)
             && existingPending.expectedPublisherAddress.toLowerCase()
               === (request.publisherAddress ?? '').toLowerCase()
             && existingPending.expectedStartKAId === protoToBigInt(request.startKAId)
@@ -626,23 +636,13 @@ export class PublishHandler {
           graphPublish.scope.ual,
           { blockNumber: 0, txIndex: 0 },
         );
-        const timeout = setTimeout(
-          () => this.expireTentativePublish(
-            graphPublish.scope.ual,
-            request.contextGraphId,
-            normalized,
-            metadataQuads,
-          ),
-          PublishHandler.TENTATIVE_TIMEOUT_MS,
-        );
         const startKAId = protoToBigInt(request.startKAId);
         const endKAId = protoToBigInt(request.endKAId);
-        this.pendingPublishes.set(graphPublish.scope.ual, {
+        accept({
           ual: graphPublish.scope.ual,
           contextGraphId: request.contextGraphId,
           dataQuads: normalized,
           metadataQuads,
-          timeout,
           expectedPublisherAddress: request.publisherAddress ?? '',
           expectedMerkleRoot: computedMerkleRoot,
           expectedStartKAId: startKAId,
@@ -651,14 +651,14 @@ export class PublishHandler {
           rootEntities: [],
           createdAt: Date.now(),
           restoredFromJournal: false,
+          confirmationBound,
           graphScoped: {
             assertionVersion: graphPublish.scope.assertionVersion,
             vmGraph,
             swmGraph,
             subGraphName: graphPublish.subGraphName,
           },
-        });
-        this.persistJournal();
+        }, () => this.expireTentativePublish(graphPublish.scope.ual, request.contextGraphId, normalized, metadataQuads));
         return 'applied' as const;
       },
     );
@@ -737,8 +737,6 @@ export class PublishHandler {
     metadataQuads: Quad[],
   ): Promise<void> {
     const ctx = createOperationContext('publish');
-    this.pendingPublishes.delete(ual);
-    this.persistJournal();
     try {
       if (await this.isPublishConfirmed(ual, contextGraphId)) {
         this.log.info(ctx, `Publish already confirmed, skipping cleanup: ${ual}`);
@@ -760,41 +758,6 @@ export class PublishHandler {
     }
   }
 
-  private journalWriteQueue: Promise<void> = Promise.resolve();
-
-  private persistJournal(): void {
-    if (!this.journal) return;
-    const entries: JournalEntry[] = [];
-    for (const p of this.pendingPublishes.values()) {
-      entries.push({
-        ual: p.ual,
-        contextGraphId: p.contextGraphId,
-        expectedPublisherAddress: p.expectedPublisherAddress,
-        expectedMerkleRoot: ethers.hexlify(p.expectedMerkleRoot),
-        expectedStartKAId: p.expectedStartKAId.toString(),
-        expectedEndKAId: p.expectedEndKAId.toString(),
-        expectedChainId: p.expectedChainId,
-        rootEntities: p.rootEntities,
-        ...(p.graphScoped
-          ? {
-              contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION,
-              assertionVersion: p.graphScoped.assertionVersion,
-              subGraphName: p.graphScoped.subGraphName,
-            }
-          : {}),
-        createdAt: p.createdAt,
-      });
-    }
-    this.journalWriteQueue = this.journalWriteQueue
-      .then(() => this.journal!.save(entries))
-      .catch((err) => {
-        this.log.warn(
-          createOperationContext('publish'),
-          `Failed to persist journal: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      });
-  }
-
   async restorePendingPublishes(): Promise<number> {
     if (!this.journal) return 0;
     const ctx = createOperationContext('publish');
@@ -808,83 +771,9 @@ export class PublishHandler {
 
     if (entries.length === 0) return 0;
 
-    let restored = 0;
-    let expired = 0;
-    let skippedInvalid = 0;
-    for (const entry of entries) {
-      if (this.pendingPublishes.has(entry.ual)) continue;
-
-      const elapsed = Date.now() - entry.createdAt;
-      const remaining = PublishHandler.TENTATIVE_TIMEOUT_MS - elapsed;
-      if (remaining <= 0) {
-        this.log.info(ctx, `Journal entry expired, skipping: ${entry.ual}`);
-        expired++;
-        continue;
-      }
-
-      let merkleRoot: Uint8Array;
-      let startKAId: bigint;
-      let endKAId: bigint;
-      try {
-        merkleRoot = ethers.getBytes(entry.expectedMerkleRoot);
-        startKAId = BigInt(entry.expectedStartKAId);
-        endKAId = BigInt(entry.expectedEndKAId);
-      } catch (parseErr) {
-        this.log.warn(ctx, `Skipping malformed journal entry ${entry.ual}: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`);
-        skippedInvalid++;
-        continue;
-      }
-
-      const timeout = setTimeout(
-        () => this.expireRestoredPublish(entry.ual),
-        remaining,
-      );
-
-      this.pendingPublishes.set(entry.ual, {
-        ual: entry.ual,
-        contextGraphId: entry.contextGraphId,
-        dataQuads: [],
-        metadataQuads: [],
-        timeout,
-        expectedPublisherAddress: entry.expectedPublisherAddress,
-        expectedMerkleRoot: merkleRoot,
-        expectedStartKAId: startKAId,
-        expectedEndKAId: endKAId,
-        expectedChainId: entry.expectedChainId,
-        rootEntities: entry.rootEntities ?? [],
-        createdAt: entry.createdAt,
-        restoredFromJournal: true,
-        ...(entry.contentScopeVersion === GRAPH_KA_CONTENT_SCOPE_VERSION
-          && entry.assertionVersion
-          ? (() => {
-              const scope = createGraphKnowledgeAssetScope(entry.ual, entry.assertionVersion!);
-              return {
-                graphScoped: {
-                  assertionVersion: scope.assertionVersion,
-                  vmGraph: knowledgeAssetLayerGraphUri(
-                    entry.contextGraphId,
-                    MemoryLayer.VerifiableMemory,
-                    scope,
-                    entry.subGraphName,
-                  ),
-                  swmGraph: knowledgeAssetLayerGraphUri(
-                    entry.contextGraphId,
-                    MemoryLayer.SharedWorkingMemory,
-                    scope,
-                    entry.subGraphName,
-                  ),
-                  subGraphName: entry.subGraphName,
-                },
-              };
-            })()
-          : {}),
-      });
-      restored++;
-    }
-
-    if (expired > 0 || skippedInvalid > 0) {
-      this.persistJournal();
-    }
+    const restored = await this.pendingPublishes.restoreBatch(entries,
+      pending => this.expireRestoredPublish(pending),
+      (ual, error) => this.log.warn(ctx, `Skipping malformed journal entry ${ual}: ${error instanceof Error ? error.message : String(error)}`));
 
     if (restored > 0) {
       this.log.info(ctx, `Restored ${restored} pending publish(es) from journal`);
@@ -892,37 +781,30 @@ export class PublishHandler {
     return restored;
   }
 
-  private async expireRestoredPublish(ual: string): Promise<void> {
+  private async expireRestoredPublish(pending: PendingPublish): Promise<void> {
     const ctx = createOperationContext('publish');
-    const pending = this.pendingPublishes.get(ual);
-    this.pendingPublishes.delete(ual);
-    this.persistJournal();
-
-    if (pending) {
-      try {
-        if (await this.isPublishConfirmed(ual, pending.contextGraphId)) {
-          this.log.info(ctx, `Restored publish already confirmed, skipping cleanup: ${ual}`);
-          return;
-        }
-        const metaGraph = this.graphManager.metaGraphUri(pending.contextGraphId);
-        if (pending.graphScoped) {
-          await this.store.dropGraph(pending.graphScoped.vmGraph);
-          await this.store.dropGraph(pending.graphScoped.swmGraph);
-        } else {
-          const dataGraph = this.graphManager.dataGraphUri(pending.contextGraphId);
-          for (const rootEntity of pending.rootEntities) {
-            await deleteByPatternWithoutCount(this.store, { graph: dataGraph, subject: rootEntity });
-            await this.store.deleteBySubjectPrefix(dataGraph, rootEntity + '/.well-known/genid/');
-          }
-        }
-        await this.store.deleteBySubjectPrefix(metaGraph, ual);
-        await this.store.delete([getTentativeStatusQuad(ual, pending.contextGraphId)]);
-        this.log.info(ctx, `Restored tentative publish expired, data removed: ${ual} (${pending.rootEntities.length} root entities)`);
-      } catch (err) {
-        this.log.error(ctx, `Failed to clean up expired restored publish: ${ual} — ${err instanceof Error ? err.message : String(err)}`);
+    const { ual } = pending;
+    try {
+      if (await this.isPublishConfirmed(ual, pending.contextGraphId)) {
+        this.log.info(ctx, `Restored publish already confirmed, skipping cleanup: ${ual}`);
+        return;
       }
-    } else {
-      this.log.info(ctx, `Restored tentative publish expired: ${ual}`);
+      const metaGraph = this.graphManager.metaGraphUri(pending.contextGraphId);
+      if (pending.graphScoped) {
+        await this.store.dropGraph(pending.graphScoped.vmGraph);
+        await this.store.dropGraph(pending.graphScoped.swmGraph);
+      } else {
+        const dataGraph = this.graphManager.dataGraphUri(pending.contextGraphId);
+        for (const rootEntity of pending.rootEntities) {
+          await deleteByPatternWithoutCount(this.store, { graph: dataGraph, subject: rootEntity });
+          await this.store.deleteBySubjectPrefix(dataGraph, rootEntity + '/.well-known/genid/');
+        }
+      }
+      await this.store.deleteBySubjectPrefix(metaGraph, ual);
+      await this.store.delete([getTentativeStatusQuad(ual, pending.contextGraphId)]);
+      this.log.info(ctx, `Restored tentative publish expired, data removed: ${ual} (${pending.rootEntities.length} root entities)`);
+    } catch (err) {
+      this.log.error(ctx, `Failed to clean up expired restored publish: ${ual} — ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 

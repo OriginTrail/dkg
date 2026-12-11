@@ -2673,6 +2673,7 @@ export class DKGAgent extends DKGAgentBase {
     // ignores cancellation must quarantine shutdown instead of preventing the
     // retirement timeout from ever being reached.
     const chainPollerDrain = chainPoller?.stop();
+    const pendingPublishDrain = this.legacyPublishHandler?.pausePendingExpiry();
     if (this.swmCleanupTimer) {
       clearInterval(this.swmCleanupTimer);
       this.swmCleanupTimer = null;
@@ -2734,6 +2735,7 @@ export class DKGAgent extends DKGAgentBase {
     if (authorityRetryDrain) drains.push(authorityRetryDrain);
     if (rehydrationPromotionDrain) drains.push(rehydrationPromotionDrain);
     if (chainPollerDrain) drains.push(chainPollerDrain);
+    if (pendingPublishDrain) drains.push(pendingPublishDrain);
     if (dispatcherDrain) drains.push(dispatcherDrain);
 
     const retirement = retirementOwner.retire('graph', drains, async () => {
