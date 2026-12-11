@@ -38,7 +38,7 @@ function fixture(options: { failSecond?: boolean; events?: number; lease?: boole
       : { loadLane: async lane => saved.get(lane), saveLane: async (lane, block) => { saved.set(lane, block); } },
   });
   return { makeRunner, saved, scans, delivered, lanes, chain,
-    advance() { now += 60_000; head += 10; }, recover() { failSecond = false; } };
+    advance() { now += 60_000; head += 10; }, tick() { now += 60_000; }, recover() { failSecond = false; } };
 }
 
 describe('compatible chain event scans', () => {
@@ -62,13 +62,30 @@ describe('compatible chain event scans', () => {
     expect([...f.saved.values()]).toEqual([110, 110]);
   });
 
-  it('does not retain a scan across polls', async () => {
+  it('re-reads identical replay bounds after a reorg instead of retaining a scan across polls', async () => {
     const f = fixture();
+    let blockHash = '0xold';
+    const seen: string[] = [];
+    const scan = f.chain.listenForEvents;
+    f.chain.listenForEvents = async function* (filter) {
+      for await (const event of scan(filter)) {
+        event.data.blockHash = blockHash;
+        yield event;
+      }
+    };
+    for (const lane of f.lanes) {
+      f.saved.set(lane.name, 110);
+      lane.replayLookbackBlocks = 10;
+      lane.dispatch = async event => { seen.push(`${lane.name}:${event.data.blockHash}`); };
+    }
     const runner = f.makeRunner();
     await runner.poll();
-    f.advance();
+    blockHash = '0xreplacement';
+    f.tick(); // Same head and exact filter/range; only time and upstream evidence change.
     await runner.poll();
-    expect(f.scans.map(scan => [scan.fromBlock, scan.toBlock])).toEqual([[101, 110], [111, 120]]);
+    expect(f.scans).toEqual(Array.from({ length: 2 }, () => ({ eventTypes: ['KCCreated'], fromBlock: 101, toBlock: 110 })));
+    expect(seen).toEqual(['publish:0xold', 'allocatorReconcile:0xold', 'publish:0xreplacement', 'allocatorReconcile:0xreplacement']);
+    expect([...f.saved.values()]).toEqual([110, 110]);
   });
 
   it('keeps distinct cadences, ranges and filters independent', async () => {
