@@ -186,13 +186,13 @@ export class SellerPrices {
     return price;
   }
 
-  private async read<T extends object>(file: string, parse: (text: string) => T | null): Promise<T> {
+  private async read<Value>(file: string, parse: (text: string) => Record<string, Value> | null): Promise<Record<string, Value>> {
     let text: string;
     try {
       text = await readFile(file, 'utf8');
     } catch (error) {
       if ((error as { code?: string }).code !== 'ENOENT') throw error;
-      return {} as T;
+      return {};
     }
     const read = parse(text);
     if (read !== null) return read;
@@ -200,7 +200,7 @@ export class SellerPrices {
     try { where = `it was moved to ${await setAside(file)}`; }
     catch (error) { where = `it could not be moved aside (${error instanceof Error ? error.message : String(error)})`; }
     this.log?.(`[marketplace] the seller's prices ${file} could not be read; ${where}`);
-    return {} as T;
+    return {};
   }
 
   private write(file: string, data: object): Promise<void> {
