@@ -1500,10 +1500,6 @@ export class PublishMethods extends DKGAgentBase {
     const ackQuorumActive = !!shareOperationId
       && ackMembers.length > 0;
     let trackedQuorum: SwmAckQuorum | null = null;
-    // A root write a peer declines for now (it cannot settle its authority over
-    // the graph yet) may outlast this tracking: the peers that declined it and
-    // never took it are kept to be offered it again (`swm/pending-root-shares.ts`).
-    const declinedForNow = new Set<string>();
     if (ackQuorumActive && shareOperationId) {
       trackedQuorum = this.getOrCreateSwmAckQuorum();
       trackedQuorum.track({
@@ -1515,10 +1511,13 @@ export class PublishMethods extends DKGAgentBase {
         payload: wireMessage,
         enumerationSource: plan.enumerationSource,
         ...(!plan.useGossip ? { quorumThreshold: 1 } : {}),
+        // A root write a peer declines for now (it cannot settle its authority
+        // over the graph yet) may outlast this tracking: the peers that declined
+        // it, on the first send or a top-up, and never took it are kept to be
+        // offered it again (`swm/pending-root-shares.ts`).
         ...(subGraphName === null ? {
-          onEnded: (missingPeers: readonly string[]) => this.keepPendingRootShareV1({
-            shareOperationId, contextGraphId, message, wire: wireMessage, signer: resolvedSigner,
-            peers: missingPeers.filter((peerId) => declinedForNow.has(peerId)),
+          onEnded: (_missingPeers: readonly string[], declinedForNow: readonly string[]) => this.keepPendingRootShareV1({
+            shareOperationId, contextGraphId, message, wire: wireMessage, signer: resolvedSigner, peers: declinedForNow,
           }),
         } : {}),
       });
@@ -1552,10 +1551,11 @@ export class PublishMethods extends DKGAgentBase {
             substrate: this.messenger,
             bookkeeper: {
               recordOutcome: (cgId, record) => {
-                if (record.outcome === 'retryable') declinedForNow.add(record.peerId);
                 if (trackedQuorum && shareOperationId) {
                   if (record.outcome === 'delivered') {
                     trackedQuorum.onAck(shareOperationId, record.peerId);
+                  } else if (record.outcome === 'retryable') {
+                    trackedQuorum.noteDeclinedForNow(shareOperationId, record.peerId);
                   } else if (
                     !plan.useGossip
                     && (record.outcome === 'rejected' || record.outcome === 'failed')

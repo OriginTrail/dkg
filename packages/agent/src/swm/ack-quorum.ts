@@ -193,10 +193,11 @@ export interface TrackInput {
   deadlineHardMs?: number;
   /**
    * Called once when the record ends, completed or reaped, with the members
-   * that neither acknowledged the share nor were dropped from it. Best-effort,
-   * like the observers: it must not throw.
+   * that neither acknowledged the share nor were dropped from it, and those of
+   * them that declined it for now ({@link SwmAckQuorum.noteDeclinedForNow}).
+   * Best-effort, like the observers: it must not throw.
    */
-  onEnded?: (missingPeers: readonly string[]) => void;
+  onEnded?: (missingPeers: readonly string[], declinedForNow: readonly string[]) => void;
   /**
    * Enumeration source that produced `expectedMembers`. Surfaced
    * on the observer callbacks so /api/slo can break down
@@ -273,6 +274,13 @@ export interface SwmAckQuorum {
    * rejected peers.
    */
   dropPeer(shareOperationId: string, peerId: string): void;
+  /**
+   * Note that a member answered the share "retryable", from the first send or
+   * a watchdog top-up: it declined it for now. Kept until the record ends, for
+   * {@link TrackInput.onEnded}. No-op if the record is unknown or the peer is
+   * not one of its expected members.
+   */
+  noteDeclinedForNow(shareOperationId: string, peerId: string): void;
 }
 
 /** Read-only snapshot returned by {@link SwmAckQuorum.inspect}. */
@@ -319,7 +327,9 @@ interface TrackedRecord {
   watchdogFired: boolean;
   enumerationSource: CGMemberEnumeration['source'];
   directMembers: readonly string[];
-  onEnded?: (missingPeers: readonly string[]) => void;
+  /** Members that answered the share "retryable"; see {@link SwmAckQuorum.noteDeclinedForNow}. */
+  declinedForNow: Set<string>;
+  onEnded?: (missingPeers: readonly string[], declinedForNow: readonly string[]) => void;
 }
 
 export function createSwmAckQuorum(deps: SwmAckQuorumDeps): SwmAckQuorum {
@@ -369,12 +379,16 @@ export function createSwmAckQuorum(deps: SwmAckQuorumDeps): SwmAckQuorum {
       ackPct: ackPctOf(record),
       enumerationSource: record.enumerationSource,
     }));
-    safeInvoke(() => record.onEnded?.(missingPeersOf(record)));
+    reportEnded(record, missingPeersOf(record));
   }
 
   /** Members that neither acknowledged the share nor were dropped from it. */
   function missingPeersOf(record: TrackedRecord): string[] {
     return [...record.expectedMembers].filter((peerId) => !record.acked.has(peerId));
+  }
+
+  function reportEnded(record: TrackedRecord, missingPeers: readonly string[]): void {
+    safeInvoke(() => record.onEnded?.(missingPeers, missingPeers.filter((peerId) => record.declinedForNow.has(peerId))));
   }
 
   function expireRecord(record: TrackedRecord): void {
@@ -390,7 +404,7 @@ export function createSwmAckQuorum(deps: SwmAckQuorumDeps): SwmAckQuorum {
       missingPeers,
       enumerationSource: record.enumerationSource,
     }));
-    safeInvoke(() => record.onEnded?.(missingPeers));
+    reportEnded(record, missingPeers);
   }
 
   function fireWatchdog(record: TrackedRecord): void {
@@ -449,6 +463,7 @@ export function createSwmAckQuorum(deps: SwmAckQuorumDeps): SwmAckQuorum {
         watchdogFired: false,
         enumerationSource: input.enumerationSource,
         directMembers: (input.directMembers ?? []).filter((peerId) => expectedMembers.has(peerId)),
+        declinedForNow: new Set<string>(),
         ...(input.onEnded === undefined ? {} : { onEnded: input.onEnded }),
       };
       records.set(record.shareOperationId, record);
@@ -557,6 +572,11 @@ export function createSwmAckQuorum(deps: SwmAckQuorumDeps): SwmAckQuorum {
       if (isSettled(record)) {
         completeRecord(record);
       }
+    },
+
+    noteDeclinedForNow(shareOperationId: string, peerId: string): void {
+      const record = records.get(shareOperationId);
+      if (record?.expectedMembers.has(peerId)) record.declinedForNow.add(peerId);
     },
   };
 }

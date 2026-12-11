@@ -6,6 +6,8 @@
  * (`swm/pending-root-shares.ts`). The agent's wiring is in
  * `swm-pending-root-share-wiring.test.ts`.
  */
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 import { describe, expect, it } from 'vitest';
 import {
   GOSSIP_ENVELOPE_VERSION,
@@ -50,6 +52,41 @@ function envelopeAt(signedAtMs: number, tag: string): Uint8Array {
     signature: new Uint8Array(65),
     payload: new TextEncoder().encode(tag),
   });
+}
+
+/** A full garbage collection, as `--expose-gc` offers it: what is collected then, nothing holds. */
+function garbageCollector(): () => void {
+  setFlagsFromString('--expose-gc');
+  return runInNewContext('gc') as () => void;
+}
+
+/** A kept share's payloads, held weakly: whether anything else still holds them. */
+interface HeldWeakly {
+  readonly shareOperationId: string;
+  readonly message: WeakRef<Uint8Array>;
+  readonly wire: WeakRef<Uint8Array>;
+}
+
+/** Keep `count` shares of 8 KiB of new payloads each, which only the store holds. */
+function keepNew(store: PendingRootShares<string>, prefix: string, count: number, signedAt: number): HeldWeakly[] {
+  const kept: HeldWeakly[] = [];
+  for (let index = 0; index < count; index += 1) {
+    const shareOperationId = `${prefix}-${index}`;
+    const message = new Uint8Array(4096).fill(index % 251);
+    const wire = new Uint8Array(4096).fill((index + 1) % 251);
+    kept.push({ shareOperationId, message: new WeakRef(message), wire: new WeakRef(wire) });
+    store.keep({ shareOperationId, contextGraphId: GRAPH, message, wire, signedAt, signer: 'signer', peers: [CURATOR] });
+  }
+  return kept;
+}
+
+/** The shares whose payloads something still holds, after a full collection. */
+async function stillHeld(collect: () => void, shares: readonly HeldWeakly[]): Promise<string[]> {
+  // A weak reference made or read in this job holds its target until the job ends.
+  await new Promise((resolve) => { setImmediate(resolve); });
+  collect();
+  return shares.filter((share) => share.message.deref() !== undefined || share.wire.deref() !== undefined)
+    .map((share) => share.shareOperationId);
 }
 
 /** A store with fake ports, a clock the test moves, and a timer the test fires. */
@@ -234,6 +271,40 @@ describe('a root share declined for now', () => {
     small.keep('op-big');
     expect(small.store.size).toBe(0);
     expect(small.warnings.join('\n')).toContain('not kept to be offered again');
+  });
+
+  it('lets go of a share that made room at once, and still warns of it', async () => {
+    const collect = garbageCollector();
+    let sending: Promise<OwedShareSendOutcome> | undefined;
+    // Room for two shares of 8 KiB.
+    const h = harness({ maxBytes: 16 * 1024, answer: () => sending ?? 'retryable' });
+
+    // Many shares before a pass: the store holds the two newest only.
+    const burst = keepNew(h.store, 'op-burst', 1_000, h.clock.now);
+    expect(h.store.size).toBe(2);
+    expect(await stillHeld(collect, burst)).toEqual(['op-burst-998', 'op-burst-999']);
+    h.clock.now += PENDING_ROOT_SHARE_RETRY_MS;
+    await h.fire();
+    expect(h.warnings).toHaveLength(1);
+    expect(h.warnings[0]).toMatch(new RegExp('^998 SWM root shares declined for now dropped to make room for newer ones: '
+      + '.*op=op-burst-0 .*op=op-burst-1 .*op=op-burst-2 .*; and 995 more$'));
+
+    // While a pass waits on a send, a share that makes room is let go as well:
+    // only the share being sent is held, until its send ends.
+    let sent!: (outcome: OwedShareSendOutcome) => void;
+    sending = new Promise((resolve) => { sent = resolve; });
+    h.clock.now += PENDING_ROOT_SHARE_RETRY_MS;
+    const pass = h.store.tick();
+    expect(h.sent.at(-1)).toMatchObject({ shareOperationId: 'op-burst-998', attempt: 2 });
+    const during = keepNew(h.store, 'op-during', 100, h.clock.now);
+    expect(await stillHeld(collect, [...burst.slice(-2), ...during])).toEqual(['op-burst-998', 'op-during-98', 'op-during-99']);
+    sent('retryable');
+    await pass;
+    expect(h.store.snapshot().map((share) => share.shareOperationId)).toEqual(['op-during-98', 'op-during-99']);
+    h.clock.now += PENDING_ROOT_SHARE_RETRY_MS;
+    await h.fire();
+    expect(h.warnings.at(-1)).toMatch(new RegExp('^100 SWM root shares declined for now dropped to make room for newer ones: '
+      + '.*op=op-burst-998 .*op=op-burst-999 .*op=op-during-0 .*; and 97 more$'));
   });
 
   it('sends nothing once closed, keeps none until reopened, and is one store per agent', async () => {

@@ -1639,9 +1639,8 @@ export class SwmSubstrateMethods extends DKGAgentBase {
    *     top-up never moves the peer into `acked` and the
    *     share stays `pending` until `deadlineHardMs` even
    *     after the actual delivery succeeded.
-   *   - `retryable` (0x02 sentinel) → no-op; next watchdog
-   *     tick fires another top-up, giving upstream state more
-   *     time to converge.
+   *   - `retryable` (0x02 sentinel) → `noteDeclinedForNow`; the next watchdog
+   *     tick fires another top-up, giving upstream state time to converge.
    *   - `rejected` (0x01 sentinel) → no-op; receiver
    *     permanently rejected the share, retrying won't help.
    *     (Pre-PR-D receivers that fell back to the throw path
@@ -1775,6 +1774,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
           case 'retryable':
           case 'queued':
           case 'inFlight':
+            if (classified.outcome === 'retryable') this.swmAckQuorum?.noteDeclinedForNow(shareOperationId, peerId);
             rearmCount += 1;
             break;
         }

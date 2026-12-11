@@ -122,14 +122,27 @@ function bytesOf(share: { message: Uint8Array; wire: Uint8Array }): number {
   return share.message.byteLength + share.wire.byteLength;
 }
 
-/** One warning for the shares given up in a pass, naming a few. */
-function warnGivenUp(warn: (message: string) => void, shares: readonly PendingRecord<unknown>[], why: string): void {
-  if (shares.length === 0) return;
-  const named = shares.slice(0, NAMED_MAX)
-    .map((share) => `${describeShare(share)} (waiting for ${share.waiting.size} peer${share.waiting.size === 1 ? '' : 's'})`);
-  const more = shares.length - named.length;
-  warn(`${shares.length} SWM root share${shares.length === 1 ? '' : 's'} declined for now ${why}: `
-    + named.join('; ') + (more > 0 ? `; and ${more} more` : ''));
+/**
+ * Shares given up for one reason, for one warning: every one counted, a few
+ * described. It holds no share, so a share given up is let go at once.
+ */
+class GivenUp {
+  #count = 0;
+  readonly #named: string[] = [];
+
+  add(share: PendingRecord<unknown>): void {
+    this.#count += 1;
+    if (this.#named.length < NAMED_MAX) {
+      this.#named.push(`${describeShare(share)} (waiting for ${share.waiting.size} peer${share.waiting.size === 1 ? '' : 's'})`);
+    }
+  }
+
+  warn(warn: (message: string) => void, why: string): void {
+    if (this.#count === 0) return;
+    const more = this.#count - this.#named.length;
+    warn(`${this.#count} SWM root share${this.#count === 1 ? '' : 's'} declined for now ${why}: `
+      + this.#named.join('; ') + (more > 0 ? `; and ${more} more` : ''));
+  }
 }
 
 /** One agent's kept root shares; see the module comment. */
@@ -141,7 +154,7 @@ export class PendingRootShares<S> {
   /** By operation id, in insertion order: the first record is the oldest. */
   readonly #shares = new Map<string, PendingRecord<S>>();
   /** Shares that made room for newer ones since the last pass. */
-  #droppedForRoom: PendingRecord<S>[] = [];
+  #droppedForRoom = new GivenUp();
   /** Shares tried so far, over all passes: a share's {@link PendingRecord.lastTry} orders the next pass. */
   #tries = 0;
   #timer: { cancel(): void } | undefined;
@@ -189,7 +202,7 @@ export class PendingRootShares<S> {
       if (this.#shares.size < PENDING_ROOT_SHARES_MAX && keptBytes + bytes <= this.#maxBytes) break;
       this.#shares.delete(oldest.shareOperationId);
       keptBytes -= bytesOf(oldest);
-      this.#droppedForRoom.push(oldest);
+      this.#droppedForRoom.add(oldest);
     }
     this.#shares.set(input.shareOperationId, {
       ...input,
@@ -235,7 +248,7 @@ export class PendingRootShares<S> {
     this.#timer = undefined;
     this.#running = undefined;
     this.#shares.clear();
-    this.#droppedForRoom = [];
+    this.#droppedForRoom = new GivenUp();
   }
 
   /** Keep shares again after a restart; the store starts with none. */
@@ -256,27 +269,39 @@ export class PendingRootShares<S> {
   }
 
   async #pass(generation: number): Promise<void> {
-    const now = this.#now();
-    const expired: PendingRecord<S>[] = [];
-    for (const share of this.#shares.values()) {
-      if (now - share.createdAt < PENDING_ROOT_SHARE_TTL_MS) continue;
-      this.#shares.delete(share.shareOperationId);
-      expired.push(share);
-    }
-    const warn = (message: string) => this.#ports.logWarn(message);
-    warnGivenUp(warn, expired, `given up after ${PENDING_ROOT_SHARE_TTL_MS / 60_000} min`);
-    warnGivenUp(warn, this.#droppedForRoom, 'dropped to make room for newer ones');
-    this.#droppedForRoom = [];
-    // The share tried longest ago goes first, so shares that keep waiting take
-    // turns with the others; the sort keeps equals oldest first.
-    const shares = [...this.#shares.values()].sort((left, right) => left.lastTry - right.lastTry);
     let sent = 0;
-    for (const share of shares) {
+    for (const shareOperationId of this.#sweep()) {
       if (sent >= PENDING_ROOT_SHARES_PER_PASS || !this.#open(generation)) return;
-      if (this.#shares.get(share.shareOperationId) !== share) continue;
+      const share = this.#shares.get(shareOperationId);
+      if (share === undefined) continue;
       await this.#offer(share, generation);
       sent += 1;
     }
+  }
+
+  /**
+   * A pass's start: the shares past their time are given up, and those and
+   * the shares dropped to make room since the last pass are warned of. Returns
+   * the ids of the shares left, the one tried longest ago first, so that
+   * shares that keep waiting take turns with the others (the sort keeps equals
+   * oldest first). Ids only, and from a function that has returned: while a
+   * pass waits on a send it holds no share but the one being sent, and a share
+   * dropped meanwhile to make room is let go.
+   */
+  #sweep(): string[] {
+    const now = this.#now();
+    const expired = new GivenUp();
+    for (const share of this.#shares.values()) {
+      if (now - share.createdAt < PENDING_ROOT_SHARE_TTL_MS) continue;
+      this.#shares.delete(share.shareOperationId);
+      expired.add(share);
+    }
+    const warn = (message: string) => this.#ports.logWarn(message);
+    expired.warn(warn, `given up after ${PENDING_ROOT_SHARE_TTL_MS / 60_000} min`);
+    this.#droppedForRoom.warn(warn, 'dropped to make room for newer ones');
+    this.#droppedForRoom = new GivenUp();
+    return [...this.#shares.values()].sort((left, right) => left.lastTry - right.lastTry)
+      .map((share) => share.shareOperationId);
   }
 
   async #offer(share: PendingRecord<S>, generation: number): Promise<void> {

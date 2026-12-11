@@ -1235,6 +1235,31 @@ describe('createSwmAckQuorum: onEnded hands over the members still waited for', 
     expect(ended).toEqual([[]]);
   });
 
+  it('reports which of them declined the share for now, on the first send or a top-up', () => {
+    const now = { t: 0 };
+    const reported: string[][] = [];
+    const q = makeQuorum({ now: () => now.t });
+    q.track({
+      shareOperationId: 'op-declined',
+      cgId: 'cg-1',
+      expectedMembers: ['curator', 'late', 'refused', 'took', 'silent'],
+      payload: PAYLOAD,
+      enumerationSource: 'allowlist',
+      quorumThreshold: 1,
+      onEnded: (missingPeers, declinedForNow) => { reported.push([...missingPeers], [...declinedForNow]); },
+    });
+    // The first send: three members decline it for now; one that is not a member, and an unknown share, change nothing.
+    for (const peerId of ['curator', 'refused', 'took', 'stranger']) q.noteDeclinedForNow('op-declined', peerId);
+    q.noteDeclinedForNow('op-unknown', 'silent');
+    // Top-ups: one declines it for good, one takes it, and one that was not reached before declines it for now.
+    q.dropPeer('op-declined', 'refused');
+    q.onAck('op-declined', 'took');
+    q.noteDeclinedForNow('op-declined', 'late');
+    now.t = 5 * 60_000;
+    q.tick();
+    expect(reported).toEqual([['curator', 'late', 'silent'], ['curator', 'late']]);
+  });
+
   it('reports the members a quorum below one left out when it completes', () => {
     const now = { t: 0 };
     const { q, ended } = trackEnded(now, { expectedMembers: ['a', 'b'], quorumThreshold: 0.5 });

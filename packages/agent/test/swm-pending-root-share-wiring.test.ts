@@ -13,7 +13,9 @@ import { describe, expect, it, vi } from 'vitest';
 import { createCapturedWorkspaceGossipPayload } from '@origintrail-official/dkg-publisher';
 import { createOperationContext } from '@origintrail-official/dkg-core';
 import { peekPendingRootShares } from '../src/swm/pending-root-shares.js';
-import { DELIVERED, PEER_A, PEER_B, REFUSED, RETRY_LATER, agentWith, type ShareAnswer } from './_helpers/swm-share-fanout-agent.js';
+import {
+  DELIVERED, PEER_A, PEER_B, PEER_C, QUEUED, REFUSED, RETRY_LATER, agentWith, type ShareAnswer,
+} from './_helpers/swm-share-fanout-agent.js';
 
 const PRIVATE_GRAPH = 'test-cg/private-root-declined-for-now';
 /** The ack quorum's hard deadline: a share's delivery tracking ends then at the latest. */
@@ -105,6 +107,38 @@ describe('a root write into a private graph that a member declined for now', () 
       expect(kept.size).toBe(0);
       await agent.awaitInFlightSubstrateFanOuts();
       expect(agent.getSwmSubstrateFanoutStats().delivered[PRIVATE_GRAPH]).toBe(delivered + 1);
+    } finally {
+      agent.stopOwedPublicSharesV1();
+      wired.started = false;
+    }
+  });
+
+  it('is kept for a member that declined it for now only when the tracking sent it again', async () => {
+    // PEER_A cannot be reached at first and PEER_B not at all: the outbox holds
+    // the write for both. PEER_C declines it for now. Sent again by the
+    // tracking, the write reaches PEER_A, which declines it for now, and PEER_C
+    // declines it for good.
+    let sentAgain = false;
+    const { agent, wired, write, endTracking } = await privateGraphAuthor((peerId) => {
+      if (peerId === PEER_B) return QUEUED;
+      if (peerId === PEER_A) return sentAgain ? RETRY_LATER : QUEUED;
+      return sentAgain ? REFUSED : RETRY_LATER;
+    });
+    try {
+      const op = await write([PEER_A, PEER_B, PEER_C]);
+      expect(agent.getSwmAckQuorumRecordSnapshotForTests(op)).toMatchObject({ acked: [] });
+      sentAgain = true;
+      await agent.invokeSwmSubstrateTopUpForTests({
+        shareOperationId: op,
+        cgId: PRIVATE_GRAPH,
+        payload: new Uint8Array([4, 5, 6, 1]),
+        missingPeers: [PEER_A, PEER_B, PEER_C],
+      });
+      expect(agent.getSwmAckQuorumRecordSnapshotForTests(op)).toMatchObject({ expectedMembers: [PEER_A, PEER_B], acked: [] });
+      await endTracking();
+      await vi.waitFor(() => expect(peekPendingRootShares(agent)?.snapshot()).toMatchObject([
+        { shareOperationId: op, contextGraphId: PRIVATE_GRAPH, peers: [PEER_A] },
+      ]));
     } finally {
       agent.stopOwedPublicSharesV1();
       wired.started = false;

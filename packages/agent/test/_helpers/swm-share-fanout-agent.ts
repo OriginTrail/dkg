@@ -29,7 +29,9 @@ export const DELIVERED = { delivered: true as const, response: new Uint8Array(),
 export const REFUSED = { delivered: true as const, response: FANOUT_RESPONSE_REJECTED, attempts: 1, messageId: 'm' };
 /** The receiver's answer for a share it cannot apply now. */
 export const RETRY_LATER = { delivered: true as const, response: FANOUT_RESPONSE_RETRYABLE, attempts: 1, messageId: 'm' };
-export type ShareAnswer = typeof DELIVERED | typeof REFUSED | typeof RETRY_LATER;
+/** The send's outcome while the receiver cannot be reached: the outbox holds it. */
+export const QUEUED = { delivered: false as const, queued: true as const, attempts: 1, messageId: 'm', error: 'unreachable', nextAttemptAtMs: 0 };
+export type ShareAnswer = typeof DELIVERED | typeof REFUSED | typeof RETRY_LATER | typeof QUEUED;
 
 /**
  * An agent with GossipSub subscribers `subscribers` and followers `followers`
