@@ -1,3 +1,4 @@
+import { ContextGraphPersistenceCoordinator } from '../src/context-graph-persistence-coordinator.js';
 // SPDX-License-Identifier: Apache-2.0
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
@@ -23,12 +24,12 @@ const subject = contextGraphDataGraphUri(LOCAL);
 const meta = contextGraphMetaGraphUri(LOCAL);
 const ontology = contextGraphDataGraphUri(SYSTEM_CONTEXT_GRAPHS.ONTOLOGY);
 interface Internals {
+  contextGraphPersistence: ContextGraphPersistenceCoordinator;
   subscribedContextGraphs: Map<string, ContextGraphSub>;
   reconcileCursors: Map<string, CursorState>;
   contextGraphBindingState: ContextGraphBindingState;
   wireIdToLocalCgId: Map<string, string>;
   setContextGraphSubscription(id: string, next: ContextGraphSubInput, options?: { persist?: boolean }): ContextGraphSub;
-  enqueueContextGraphSubscriptionPersistWrite(id: string, write: () => Promise<void>): Promise<void>;
   scheduleRfc64CatalogResponsibilityReconciliationV1(id: string): boolean;
 }
 const agents: DKGAgent[] = [];
@@ -84,7 +85,7 @@ async function fixture(active: boolean, bound = true) {
       accessPolicy: 0, publishPolicy: 1, active: true, observedAtBlock: 100,
     }, { source: 'checkpoint' });
   }
-  const drain = () => state.enqueueContextGraphSubscriptionPersistWrite(LOCAL, async () => undefined);
+  const drain = () => state.contextGraphPersistence.enqueueSubscription(LOCAL, async () => undefined);
   await drain(); save.mockClear(); remove.mockClear();
   const cursor: CursorState = { watermark: 7, ahead: new Map([[9, 150]]), scanOrdinal: 10 };
   state.reconcileCursors.set(LOCAL, cursor);

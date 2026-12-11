@@ -1,3 +1,4 @@
+import { ContextGraphPersistenceCoordinator } from '../src/context-graph-persistence-coordinator.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
@@ -13,10 +14,9 @@ interface State {
   node: unknown;
   gossip: unknown;
   config: { syncContextGraphs?: string[] };
-  contextGraphSubscriptionPersistPendingRevisions: Map<string, Set<number>>;
+  contextGraphPersistence: ContextGraphPersistenceCoordinator;
   subscribedContextGraphs: Map<string, ContextGraphSub>;
   setContextGraphSubscription(id: string, sub: ContextGraphSubInput, opts?: { persist?: boolean }): ContextGraphSub;
-  enqueueContextGraphSubscriptionPersistWrite(id: string, write: () => Promise<void>): Promise<void>;
   persistContextGraphSubscription(id: string): Promise<void>;
   cancelContextGraphSubscriptionPersistRevisions(id: string): void;
   recordContextGraphSubscriptionPersistence: DKGAgent['recordContextGraphSubscriptionPersistence'];
@@ -70,7 +70,7 @@ async function fixture(hosted = false, missingHash = false) {
     expect(state.subscribedContextGraphs.get(LOCAL)?.onChainHash).toBeUndefined();
   } else await agent.rehydrateContextGraphSubscriptions(null);
   save.mockClear(); remove.mockClear();
-  const drain = () => state.enqueueContextGraphSubscriptionPersistWrite(LOCAL, async () => undefined);
+  const drain = () => state.contextGraphPersistence.enqueueSubscription(LOCAL, async () => undefined);
   const discover = () => agent.recordDiscoveredContextGraph(LOCAL, {
     name: 'passively enriched name', onChainId: ID, onChainHash: HASH,
     participantAgents: ['0x1111111111111111111111111111111111111111'],
@@ -80,7 +80,7 @@ async function fixture(hosted = false, missingHash = false) {
 async function hold(f: Awaited<ReturnType<typeof fixture>>, window: Window) {
   const entered = deferred(); const release = deferred();
   if (window === 'before-lane') {
-    void f.state.enqueueContextGraphSubscriptionPersistWrite(LOCAL, async () => {
+    void f.state.contextGraphPersistence.enqueueSubscription(LOCAL, async () => {
       entered.resolve(); await release.promise;
     });
     await entered.promise;
@@ -105,12 +105,12 @@ describe('passive discovery while explicit unsubscribe is queued', () => {
     try {
       if (window === 'hosting-read') await gate.entered.promise;
       const pointer = f.state.subscribedContextGraphs.get(LOCAL)!;
-      const pending = [...f.state.contextGraphSubscriptionPersistPendingRevisions.get(LOCAL)!];
-      expect(pending).toHaveLength(1);
+      const revision = f.state.contextGraphPersistence.revision(LOCAL);
+      expect(f.state.contextGraphPersistence.hasSubscriptionLane(LOCAL)).toBe(true);
       f.discover();
       expect(f.state.subscribedContextGraphs.get(LOCAL)).not.toBe(pointer);
       expect(f.state.subscribedContextGraphs.get(LOCAL)).toMatchObject({ onChainId: ID, onChainHash: HASH, subscribed: false });
-      expect([...f.state.contextGraphSubscriptionPersistPendingRevisions.get(LOCAL)!]).toEqual(pending);
+      expect(f.state.contextGraphPersistence.revision(LOCAL)).toBe(revision);
     } finally { gate.release.resolve(); }
     await f.drain();
     if (hosted) {
@@ -182,12 +182,12 @@ describe('passive discovery while explicit unsubscribe is queued', () => {
       if (window === 'hosting-read') await gate.entered.promise;
       const pointer = f.state.subscribedContextGraphs.get(LOCAL)!;
       expect(pointer).toEqual(captured);
-      const pending = [...f.state.contextGraphSubscriptionPersistPendingRevisions.get(LOCAL)!];
-      expect(pending).toHaveLength(1);
+      const revision = f.state.contextGraphPersistence.revision(LOCAL);
+      expect(f.state.contextGraphPersistence.hasSubscriptionLane(LOCAL)).toBe(true);
       f.agent.markContextGraphSubscriptionState(LOCAL, patch);
       expect(f.state.subscribedContextGraphs.get(LOCAL)).not.toBe(pointer);
       expect(f.state.subscribedContextGraphs.get(LOCAL)).toMatchObject(patch);
-      expect([...f.state.contextGraphSubscriptionPersistPendingRevisions.get(LOCAL)!]).toEqual(pending);
+      expect(f.state.contextGraphPersistence.revision(LOCAL)).toBe(revision);
     } finally { gate.release.resolve(); }
     await f.drain();
     if (hosted) {

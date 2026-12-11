@@ -2659,7 +2659,7 @@ export class DKGAgent extends DKGAgentBase {
     const rfc64BackgroundDrain = this.rfc64BackgroundWorkDispatcherV1.closeAndDrain();
     // Fence membership persistence before any network callback can enqueue
     // more work; the physical drain below completes before store teardown.
-    const membershipPersistDrain = this.contextGraphMembershipPersistence?.closeAndDrain()
+    const membershipPersistDrain = this.contextGraphPersistence?.closeMembershipAndDrain()
       ?? Promise.resolve();
     // Invalidate VM reconcile callbacks before waiting for the chain poller.
     // A poll can be inside the KACG nudge's self-prime lookup; aborting the
@@ -2800,7 +2800,7 @@ export class DKGAgent extends DKGAgentBase {
     // The drain has the same bounded budget as membership's, and a timeout
     // blocks store teardown until stop() is retried.
     await retirementOwner.drainWithTimeout('subscription',
-      this.contextGraphSubscriptionPersistence.closeAndDrain(),
+      this.contextGraphPersistence.closeSubscriptionsAndDrain(),
       DKGAgentBase.CONTEXT_GRAPH_SUBSCRIPTION_PERSIST_SHUTDOWN_TIMEOUT_MS,
       () => new ContextGraphSubscriptionPersistShutdownTimeoutError(
         DKGAgentBase.CONTEXT_GRAPH_SUBSCRIPTION_PERSIST_SHUTDOWN_TIMEOUT_MS),

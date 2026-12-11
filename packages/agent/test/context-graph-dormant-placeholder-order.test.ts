@@ -1,3 +1,4 @@
+import { ContextGraphPersistenceCoordinator } from '../src/context-graph-persistence-coordinator.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
@@ -11,10 +12,10 @@ const SLOT = '582';
 const ORDERS = ['cleartext-first', 'placeholder-first'] as const;
 type Order = typeof ORDERS[number];
 interface Internals {
+  contextGraphPersistence: ContextGraphPersistenceCoordinator;
   subscribedContextGraphs: Map<string, ContextGraphSub>;
   wireIdToLocalCgId: Map<string, string>;
   setContextGraphSubscription(id: string, next: ContextGraphSubInput, options: { persist: false }): ContextGraphSub;
-  enqueueContextGraphSubscriptionPersistWrite(id: string, write: () => Promise<void>): Promise<void>;
   config: { syncContextGraphs?: string[] };
 }
 const agents: DKGAgent[] = [];
@@ -65,7 +66,7 @@ async function fixture(rows: ContextGraphSubscriptionRecord[], admitted?: 'membe
   const originalSnapshot = original && { ...original };
   const authority = vi.spyOn(agent, 'resolveContextGraphSubscriptionBootstrapAuthority');
   await agent.rehydrateContextGraphSubscriptions(null);
-  for (const id of [LOCAL, HASH]) await state.enqueueContextGraphSubscriptionPersistWrite(id, async () => undefined);
+  for (const id of [LOCAL, HASH]) await state.contextGraphPersistence.enqueueSubscription(id, async () => undefined);
   expect(retained).toEqual(rows);
   expect(save).not.toHaveBeenCalled();
   expect(remove).not.toHaveBeenCalled();

@@ -1,3 +1,4 @@
+import { ContextGraphPersistenceCoordinator } from '../src/context-graph-persistence-coordinator.js';
 import { backgroundWorkRetirementOf } from '../src/background-work-retirement.js';
 import { AgentWorkLifetime } from '../src/agent-work-lifetime.js';
 import { RandomSamplingRuntime } from '../src/random-sampling-runtime.js';
@@ -13,10 +14,8 @@ import { RandomSamplingShutdownTimeoutError } from '../src/random-sampling-bind.
 import { VmReconcileSchedulingRuntime } from '../src/chain-reconciler.js';
 import { FinalizationRuntime } from '../src/finalization-runtime.js';
 import {
-  ContextGraphMembershipPersistScheduler,
   ContextGraphMembershipPersistShutdownTimeoutError,
 } from '../src/context-graph-membership-persist-scheduler.js';
-import { ContextGraphSubscriptionPersistScheduler } from '../src/context-graph-subscription-persist-scheduler.js';
 import {
   VmReconcileQueueClosedError,
   VmReconcileShutdownTimeoutError,
@@ -46,7 +45,7 @@ function syntheticShutdownAgent(): any {
   agent.storageACKRegistrationRuntime = new StorageACKRegistrationRuntime();
   // stop() closes and drains this scheduler unconditionally: production always
   // constructs it, so the fixture does too.
-  agent.contextGraphSubscriptionPersistence = new ContextGraphSubscriptionPersistScheduler();
+  agent.contextGraphPersistence = new ContextGraphPersistenceCoordinator(() => false);
   return agent;
 }
 
@@ -219,12 +218,12 @@ describe('DKGAgent outbox shutdown lifecycle', () => {
   });
 
   it('closes and drains membership persistence before network and store teardown', async () => {
-    const membershipPersistence = new ContextGraphMembershipPersistScheduler();
+    const persistence = new ContextGraphPersistenceCoordinator(() => false);
     let releaseWrite!: () => void;
     let markWriteStarted!: () => void;
     const writeStarted = new Promise<void>((resolve) => { markWriteStarted = resolve; });
     const writeGate = new Promise<void>((resolve) => { releaseWrite = resolve; });
-    const write = membershipPersistence.enqueue('cg\0node\0peer', async () => {
+    const write = persistence.enqueueMembership('cg\0node\0peer', async () => {
       markWriteStarted();
       await writeGate;
     });
@@ -235,7 +234,7 @@ describe('DKGAgent outbox shutdown lifecycle', () => {
     Object.assign(agent, {
       started: true,
       chainPoller: null,
-      contextGraphMembershipPersistence: membershipPersistence,
+      contextGraphPersistence: persistence,
       coreHostRecordingsClosed: false,
       drainCoreHostRecordings: vi.fn(async () => {}),
       messenger: { stopOutboxDrain: vi.fn(async () => {}) },
@@ -387,8 +386,8 @@ describe('DKGAgent outbox shutdown lifecycle', () => {
     });
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
-    const membershipPersistence = new ContextGraphMembershipPersistScheduler();
-    void membershipPersistence.enqueue('stuck', async () => gate);
+    const persistence = new ContextGraphPersistenceCoordinator(() => false);
+    void persistence.enqueueMembership('stuck', async () => gate);
     await Promise.resolve();
     const closeStore = vi.fn(async () => {});
     const stopNode = vi.fn(async () => {});
@@ -396,7 +395,7 @@ describe('DKGAgent outbox shutdown lifecycle', () => {
     Object.assign(agent, {
       started: true,
       chainPoller: null,
-      contextGraphMembershipPersistence: membershipPersistence,
+      contextGraphPersistence: persistence,
       coreHostRecordingsClosed: false,
       drainCoreHostRecordings: vi.fn(async () => {}),
       messenger: { stopOutboxDrain: vi.fn(async () => {}) },
@@ -422,7 +421,7 @@ describe('DKGAgent outbox shutdown lifecycle', () => {
       );
 
       release();
-      await membershipPersistence.closeAndDrain();
+      await persistence.closeMembershipAndDrain();
       await expect(agent.start()).rejects.toBeInstanceOf(
         ContextGraphMembershipPersistShutdownTimeoutError,
       );

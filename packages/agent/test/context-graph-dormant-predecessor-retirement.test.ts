@@ -1,3 +1,4 @@
+import { ContextGraphPersistenceCoordinator } from '../src/context-graph-persistence-coordinator.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
@@ -9,10 +10,9 @@ const LOCAL = 'dormant-predecessor-retirement';
 const HASH = ethers.keccak256(ethers.toUtf8Bytes(LOCAL)).toLowerCase();
 const SLOT = '582';
 interface Internals {
+  contextGraphPersistence: ContextGraphPersistenceCoordinator;
   subscribedContextGraphs: Map<string, ContextGraphSub>;
   setContextGraphSubscription(id: string, row: ContextGraphSubInput, options?: { persist?: boolean; deferWireAdoption?: boolean }): ContextGraphSub;
-  enqueueContextGraphSubscriptionPersistWrite(id: string, write: () => Promise<void>): Promise<void>;
-  enqueueContextGraphMembershipPersistWrite(key: string, write: () => Promise<void>, options?: { strict?: boolean }): Promise<void>;
 }
 class Gossip {
   subscribe() {} unsubscribe() {} onMessage() {} offMessage() {}
@@ -62,8 +62,8 @@ async function fixture(initial: ContextGraphSubscriptionRecord[] = [predecessor(
   const state = agent as unknown as Internals;
   const drain = async () => {
     for (const id of [LOCAL, HASH, ...initial.map(row => row.id)]) {
-      await state.enqueueContextGraphSubscriptionPersistWrite(id, async () => undefined);
-      await state.enqueueContextGraphMembershipPersistWrite(memberKey(id, agent.peerId), async () => undefined, { strict: true });
+      await state.contextGraphPersistence.enqueueSubscription(id, async () => undefined);
+      await state.contextGraphPersistence.enqueueMembership(memberKey(id, agent.peerId), async () => undefined, { strict: true });
     }
   };
   return { agent, state, store, chain, save, remove, loadAll, events, create, drain, members, membershipStore, rows: () => rows.map(row => ({ ...row })), fail: () => { failDestination = true; } };
@@ -248,12 +248,12 @@ describe('durable dormant name predecessor retirement', () => {
     let entered!: () => void; let release!: () => void; let queued!: () => void;
     const started = new Promise<void>(resolve => { entered = resolve; }); const held = new Promise<void>(resolve => { release = resolve; });
     const retirementQueued = new Promise<void>(resolve => { queued = resolve; });
-    const blocker = f.state.enqueueContextGraphMembershipPersistWrite(key, async () => { entered(); await held; }, { strict: true });
+    const blocker = f.state.contextGraphPersistence.enqueueMembership(key, async () => { entered(); await held; }, { strict: true });
     await started;
     const update = f.agent.upsertContextGraphMember({ contextGraphId: HASH, principalType: 'node', principalId: f.agent.peerId,
       status: 'active', role: 'subscriber', metadata: { onChainId: '323' } });
-    const enqueue = f.state.enqueueContextGraphMembershipPersistWrite.bind(f.state);
-    vi.spyOn(f.state, 'enqueueContextGraphMembershipPersistWrite').mockImplementation((id, write, options) => {
+    const enqueue = f.state.contextGraphPersistence.enqueueMembership.bind(f.state.contextGraphPersistence);
+    vi.spyOn(f.state.contextGraphPersistence, 'enqueueMembership').mockImplementation((id, write, options) => {
       const result = enqueue(id, write, options); if (id === key) queued(); return result;
     });
     f.agent.subscribeToContextGraph(LOCAL, { deferSharedMemoryGossipSubscribe: true });

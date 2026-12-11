@@ -235,7 +235,7 @@ async function startAndConnect(edge: DKGAgent, curator: DKGAgent, label: string)
     `curator is not connected to ${label}`,
   ).toContain(edge.peerId);
   expect(edge.node.libp2p.getPeers().length, `${label} has no peers`).toBeGreaterThanOrEqual(1);
-  expect((edge as any).contextGraphSubscriptionPersistence.status().closed, `${label} admits subscription writes after start`).toBe(false);
+  expect((edge as any).contextGraphPersistence.subscriptionStatus().closed, `${label} admits subscription writes after start`).toBe(false);
 }
 
 /** `label` is how the agent is called in assertion messages. */
@@ -300,7 +300,7 @@ async function expectApprovalDurable(node: DKGAgent, stores: SlowStores, joinAdd
   expect(membershipRows.find((row) =>
     row.contextGraphId === CG && String(row.principalId).toLowerCase() === joinAddr.toLowerCase()))
     .toMatchObject({ contextGraphId: CG, status: 'active' });
-  expect((node as any).contextGraphSubscriptionPersistence.status()).toEqual({
+  expect((node as any).contextGraphPersistence.subscriptionStatus()).toEqual({
     closed: true, lanes: 0, active: 0, pending: 0,
   });
 }
@@ -338,7 +338,7 @@ async function churnThenStop(churner: DKGAgent, churnStores: SlowStores, churner
 
   // Writes are admitted, and most have not reached the slow store yet, when stop() is called.
   expect(
-    (churner as any).contextGraphSubscriptionPersistence.status().lanes,
+    (churner as any).contextGraphPersistence.subscriptionStatus().lanes,
     'subscription writes must be outstanding when stop() is called',
   ).toBeGreaterThan(0);
   await churner.stop();
@@ -368,7 +368,7 @@ async function churnThenStop(churner: DKGAgent, churnStores: SlowStores, churner
       member.contextGraphId === id && member.principalType === 'node' && member.principalId === churnerPeerId);
     expect(Boolean(row), `${id} node membership row`).toBe(!unsubscribed.has(id));
   }
-  expect((churner as any).contextGraphSubscriptionPersistence.status()).toEqual({
+  expect((churner as any).contextGraphPersistence.subscriptionStatus()).toEqual({
     closed: true, lanes: 0, active: 0, pending: 0,
   });
 
@@ -381,7 +381,7 @@ async function churnThenStop(churner: DKGAgent, churnStores: SlowStores, churner
 /** The same agent restarts with admission reopened, and stop() drains its first write too. */
 async function restartThenStop(churner: DKGAgent, churnStores: SlowStores): Promise<void> {
   await churner.start();
-  expect((churner as any).contextGraphSubscriptionPersistence.status().closed, 'the restarted agent admits subscription writes').toBe(false);
+  expect((churner as any).contextGraphPersistence.subscriptionStatus().closed, 'the restarted agent admits subscription writes').toBe(false);
 
   // One write is all there is, and the rest of stop() takes longer than a
   // fast write does, so a stop() that did not wait for it would still look
@@ -389,7 +389,7 @@ async function restartThenStop(churner: DKGAgent, churnStores: SlowStores): Prom
   churnStores.subscriptions.delayMs = RESTART_WRITE_DELAY_MS;
   churner.subscribeToContextGraph(restartId);
   expect(
-    (churner as any).contextGraphSubscriptionPersistence.status().lanes,
+    (churner as any).contextGraphPersistence.subscriptionStatus().lanes,
     'the first write after the restart must be outstanding when stop() is called',
   ).toBeGreaterThan(0);
   try {
@@ -424,7 +424,7 @@ async function rehydrateOnSameStores(scope: Scope, churnStores: SlowStores): Pro
       expect(live.get(id)?.subscribed === true, `${id} rehydrated`).toBe(!unsubscribed.has(id));
     }
     expect(live.get(restartId)?.subscribed, 'the post-restart subscription rehydrated').toBe(true);
-    expect((reader as any).contextGraphSubscriptionPersistence.status().closed).toBe(false);
+    expect((reader as any).contextGraphPersistence.subscriptionStatus().closed).toBe(false);
   } finally {
     await reader.stop().catch(() => {});
   }
@@ -445,7 +445,7 @@ async function bootHost(scope: Scope) {
   // and a peer could sync into these stores while the test asserts they are empty.
   const host = await createEdgeAgent(scope, { name: 'SubPersistCoreHost', stores: hostStores });
   await host.start();
-  expect((host as any).contextGraphSubscriptionPersistence.status().closed, 'host admits subscription writes after start').toBe(false);
+  expect((host as any).contextGraphPersistence.subscriptionStatus().closed, 'host admits subscription writes after start').toBe(false);
   return { host, hostStores };
 }
 
@@ -483,7 +483,7 @@ async function stopWhileRecordingPaused(host: DKGAgent, release: () => void): Pr
   ).toBe(true);
   await sleep(WRITE_DELAY_MS);
   // stop() waits on the tracked recording, and the queue still takes its write.
-  expect(internals.contextGraphSubscriptionPersistence.status().closed).toBe(false);
+  expect(internals.contextGraphPersistence.subscriptionStatus().closed).toBe(false);
   release();
   await stopping;
 }
@@ -502,7 +502,7 @@ async function expectHostRowDurable(
     coreHosted: true,
     onChainId,
   });
-  expect((host as any).contextGraphSubscriptionPersistence.status()).toEqual({
+  expect((host as any).contextGraphPersistence.subscriptionStatus()).toEqual({
     closed: true, lanes: 0, active: 0, pending: 0,
   });
 }

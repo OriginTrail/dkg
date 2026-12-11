@@ -267,7 +267,7 @@ export interface RollingSubscriptionPromotionPorts {
   readonly contextGraphSubscriptionRehydrationPendingIds: ReadonlySet<string>;
   readonly contextGraphSubscriptionRehydrationSlotIds: ReadonlySet<string>;
   readonly contextGraphSubscriptionDormancyById: ReadonlyMap<string, ContextGraphDormancyReason>;
-  readonly contextGraphSubscriptionPersistRevisions: ReadonlyMap<string, number>;
+  revision(id: string): number | undefined;
   readonly subscribedContextGraphs: ReadonlyMap<string, ContextGraphSub>;
   readonly log: { warn(ctx: OperationContext, message: string): void; info(ctx: OperationContext, message: string): void; debug(ctx: OperationContext, message: string): void };
   transitionDormancy(id: string, reason: ContextGraphDormancyReason | undefined): void;
@@ -336,8 +336,7 @@ export async function promoteDormantContextGraphSubscriptions(
         continue;
       }
 
-      const candidateRevision = ports.contextGraphSubscriptionPersistRevisions
-        .get(contextGraphId) ?? 0;
+      const candidateRevision = ports.revision(contextGraphId) ?? 0;
       const candidateBinding: Readonly<DurableContextGraphSubscriptionBinding> = {
         contextGraphId: row.id,
         onChainId: row.onChainId,
@@ -379,7 +378,7 @@ export async function promoteDormantContextGraphSubscriptions(
         continue;
       }
       if (
-        (ports.contextGraphSubscriptionPersistRevisions.get(contextGraphId) ?? 0)
+        (ports.revision(contextGraphId) ?? 0)
           !== candidateRevision
         || freshRow.id !== candidateBinding.contextGraphId
         || freshRow.onChainId !== candidateBinding.onChainId
@@ -407,7 +406,7 @@ export async function promoteDormantContextGraphSubscriptions(
         ports.isCurrent(signal)
         && ports.contextGraphSubscriptionRehydrationPendingIds.has(contextGraphId)
         && ports.contextGraphSubscriptionDormancyById.get(contextGraphId) === 'activationCap'
-        && (ports.contextGraphSubscriptionPersistRevisions.get(contextGraphId) ?? 0)
+        && (ports.revision(contextGraphId) ?? 0)
           === candidateRevision
         && ports.subscribedContextGraphs.get(contextGraphId) === subscription
       );
