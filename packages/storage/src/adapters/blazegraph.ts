@@ -87,34 +87,43 @@ const READ_GRAPH_CAPABILITIES: ReadGraphAdapterCapabilities = Object.freeze({
 const MAX_QUERY_MILLIS_HEADER = 'X-BIGDATA-MAX-QUERY-MILLIS';
 
 /**
- * Multiplier applied to the client deadline to derive the server-side bound.
+ * Slack added to the client deadline to derive the server-side bound.
  *
- * This is deliberately > 1: the server deadline must be WIDER than the
- * client's, never tighter. Two reasons, and the second is a correctness trap:
+ * The server deadline must be WIDER than the client's, never tighter. Two
+ * reasons, and the second is a correctness trap:
  *
  * 1. The problem being solved is *abandoned* work. When the client aborts at
  *    its deadline the HTTP connection goes away but Blazegraph keeps executing
  *    the query — observed on mainnet running 10-32+ minutes past a 30s client
  *    abort, with `queryErrorCount = 0` across 20,953 queries confirming the
  *    server never cancelled anything. A handful of these saturate a core. Any
- *    finite server bound fixes that; it does not need to be tight.
+ *    finite server bound caps that work.
  *
  * 2. A tight bound introduces silent data loss. Blazegraph commits `200 OK`
  *    and begins streaming before the deadline fires, then appends its error
  *    into the already-committed body. A CONSTRUCT killed mid-stream therefore
- *    returns a SHORT BUT STRUCTURALLY VALID n-quads document. Since the client
- *    is still reading at that point, it parses the truncated result as a
- *    complete one — a sync page that looks whole and is not. Keeping the
- *    server bound comfortably above the client deadline means the client
- *    always aborts first, so no caller is ever parsing a truncated body.
+ *    returns a SHORT BUT STRUCTURALLY VALID n-quads document. If the client
+ *    were still reading at that point, it would parse the truncated result as
+ *    a complete one — a sync page that looks whole and is not. The server
+ *    bound must therefore expire after the client deadline, so the client
+ *    always aborts first and no caller ever parses a truncated body.
  *    ({@link parseBlazegraphConstructNQuads} is the belt-and-braces guard for the
  *    residual case.)
  *
- * With the 30s default this yields a 120s server bound: orphan lifetime drops
- * from unbounded to at most 2 minutes, while the truncation path stays
- * unreachable.
+ * A fixed slack is enough for that ordering. The client deadline starts before
+ * store admission and covers every request sent under it, while Blazegraph
+ * starts its own clock only when a request arrives, so any server bound of at
+ * least the client budget expires after the client has aborted; a body that
+ * completes later is rejected by the deadline check. Width beyond that only
+ * buys abandoned work: a read the client gave up on keeps running until the
+ * server bound, and under overload those reads pile up behind the retries
+ * that replace them (a loop retrying the same read every 30s can keep up to
+ * four copies running under a 4x bound), which can keep a degraded store
+ * saturated. With the slack, an abandoned read outlives its client by roughly
+ * its admission wait plus five seconds, whatever the configured timeout; the
+ * 30s default yields a 35s server bound.
  */
-const SERVER_QUERY_DEADLINE_FACTOR = 4;
+const SERVER_QUERY_DEADLINE_SLACK_MS = 5_000;
 
 interface StoreOperationDeadline extends AdmittedReadDeadline {
   markStarted(): void;
@@ -668,11 +677,11 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
 
   /**
    * Server-side query bound sent with every read. See
-   * {@link SERVER_QUERY_DEADLINE_FACTOR} for why this is wider than the
-   * client deadline rather than tighter.
+   * {@link SERVER_QUERY_DEADLINE_SLACK_MS} for why this is wider than the
+   * client deadline, and by a fixed slack rather than a multiple.
    */
   private serverQueryDeadlineMs(): number {
-    return this.operationTimeoutMs * SERVER_QUERY_DEADLINE_FACTOR;
+    return this.operationTimeoutMs + SERVER_QUERY_DEADLINE_SLACK_MS;
   }
 
   /**
