@@ -56,9 +56,12 @@ export class SellerPrices {
   private readonly lock = new KeyedLock();
   private readonly frozenFile: string;
   private readonly standingFile: string;
-  private frozen: FrozenPrices = {};
+  private quotesOnDisk: FrozenPrices = {};
   private standing: StandingPrices = {};
-  private updating: { serviceId: string; fromEpoch: number } | undefined;
+  // The latest price verified against the schedule for each service. The
+  // legacy file can also contain pending quotes, so load does not promote
+  // records until a caller supplies an observed current epoch.
+  private readonly committed = new Map<string, { epoch: number; price: bigint }>();
 
   constructor(dir: string, private readonly epoch: () => Promise<number>, private readonly log?: (line: string) => void) {
     this.frozenFile = join(dir, 'seller-prices.json');
@@ -69,7 +72,8 @@ export class SellerPrices {
     services: readonly ServicePrice[],
     unresolved: readonly { operation: OperationIdentity; pricePerUnit: bigint }[],
   ): Promise<void> {
-    this.frozen = await this.read(this.frozenFile, pricesFrom);
+    this.quotesOnDisk = await this.read(this.frozenFile, pricesFrom);
+    this.committed.clear();
     const previous = await this.read(this.standingFile, standingPricesFrom);
     this.standing = {};
     const configured = new Map(services.map(service => [service.serviceId.toLowerCase(), service.pricePerUnit.toString()]));
@@ -88,7 +92,7 @@ export class SellerPrices {
     let current: number | undefined;
     let changed = false;
     for (const [id, { change: { fromEpoch, price } }] of discarded) {
-      const byEpoch = this.frozen[id];
+      const byEpoch = this.quotesOnDisk[id];
       if (!byEpoch) continue;
       const frozen = byEpoch[String(fromEpoch)];
       if (frozen === undefined) continue;
@@ -99,7 +103,7 @@ export class SellerPrices {
     // Keep the legacy quote file readable on rollback. If the second write
     // fails, retrying load still sees the old schedule and cannot revive a
     // superseded quote.
-    if (changed) await this.write(this.frozenFile, this.frozen);
+    if (changed) await this.write(this.frozenFile, this.quotesOnDisk);
     await this.write(this.standingFile, this.standing);
   }
 
@@ -116,41 +120,32 @@ export class SellerPrices {
   async setNext(service: ServicePrice, price: bigint, standing: boolean): Promise<void> {
     const next = await this.epoch() + 1;
     await this.lock.run('prices', async () => {
-      this.updating = { serviceId: service.serviceId, fromEpoch: next };
-      try { await this.storeNext(service, next, price, standing); }
-      finally { this.updating = undefined; }
+      const current = await this.epoch();
+      if (current >= next || (this.committed.get(service.serviceId)?.epoch ?? -1) >= next) {
+        throw new MarketplaceRefusal('EpochStarted', [service.serviceId, String(next)]);
+      }
+      // Materialize today's previous schedule before replacing it, even if
+      // nobody has asked for a quote yet this epoch.
+      await this.freeze(service, current);
+      if (await this.epoch() >= next) throw new MarketplaceRefusal('EpochStarted', [service.serviceId, String(next)]);
+      const configured = service.pricePerUnit.toString();
+      const previous = this.standing[service.serviceId];
+      const prior = previous?.change.standing && previous.change.fromEpoch <= current ? previous.change : previous?.standing;
+      const schedule: PriceSchedule = {
+        configured,
+        operation: service.operation,
+        standing: prior && prior.price !== configured ? { fromEpoch: prior.fromEpoch, price: prior.price } : undefined,
+        change: { fromEpoch: next, price: price.toString(), standing },
+      };
+      const schedules = { ...this.standing, [service.serviceId]: schedule };
+      await this.write(this.standingFile, schedules);
+      this.standing = schedules;
     });
   }
 
-  private async storeNext(service: ServicePrice, next: number, price: bigint, standing: boolean): Promise<void> {
-    const current = await this.epoch();
-    if (current >= next) throw new MarketplaceRefusal('EpochStarted', [service.serviceId, String(next)]);
-    // Materialize today's previous schedule before replacing it, even if
-    // nobody has asked for a quote yet this epoch.
-    await this.freeze(service, current);
-    if (await this.epoch() >= next) throw new MarketplaceRefusal('EpochStarted', [service.serviceId, String(next)]);
-    const configured = service.pricePerUnit.toString();
-    const previous = this.standing[service.serviceId];
-    const prior = previous?.change.standing && previous.change.fromEpoch <= current ? previous.change : previous?.standing;
-    const schedule: PriceSchedule = {
-      configured,
-      operation: service.operation,
-      standing: prior && prior.price !== configured ? { fromEpoch: prior.fromEpoch, price: prior.price } : undefined,
-      change: { fromEpoch: next, price: price.toString(), standing },
-    };
-    const schedules = { ...this.standing, [service.serviceId]: schedule };
-    await this.write(this.standingFile, schedules);
-    this.standing = schedules;
-  }
-
   private frozenAt(service: ServicePrice, epoch: number): bigint | undefined {
-    const stored = this.frozen[service.serviceId]?.[String(epoch)];
-    if (stored === undefined) return undefined;
-    // A legacy quote at the activation epoch may still be superseded by a
-    // write in progress. Only that service and affected epochs need to wait.
-    if (this.updating?.serviceId === service.serviceId && epoch >= this.updating.fromEpoch) return undefined;
-    const { price } = this.resolve(service, epoch);
-    return price.toString() === stored ? price : undefined;
+    const current = this.committed.get(service.serviceId);
+    return current?.epoch === epoch ? current.price : undefined;
   }
 
   private withNext(service: ServicePrice, epoch: number, price: bigint): PricePair {
@@ -159,7 +154,7 @@ export class SellerPrices {
   }
 
   private resolve(service: ServicePrice, epoch: number): ResolvedPrice {
-    const frozen = this.frozen[service.serviceId]?.[String(epoch)];
+    const frozen = this.quotesOnDisk[service.serviceId]?.[String(epoch)];
     const schedule = this.standing[service.serviceId];
     const active = schedule?.configured === service.pricePerUnit.toString() ? schedule : undefined;
     const change = active?.change;
@@ -175,12 +170,18 @@ export class SellerPrices {
   }
 
   private async freeze(service: ServicePrice, epoch: number): Promise<bigint> {
+    const cached = this.frozenAt(service, epoch);
+    if (cached !== undefined) return cached;
     const { price } = this.resolve(service, epoch);
-    const byEpoch = this.frozen[service.serviceId];
+    const byEpoch = this.quotesOnDisk[service.serviceId];
     if (byEpoch?.[String(epoch)] !== price.toString()) {
-      const frozen = { ...this.frozen, [service.serviceId]: { ...byEpoch, [String(epoch)]: price.toString() } };
+      const frozen = { ...this.quotesOnDisk, [service.serviceId]: { ...byEpoch, [String(epoch)]: price.toString() } };
       await this.write(this.frozenFile, frozen);
-      this.frozen = frozen;
+      this.quotesOnDisk = frozen;
+    }
+    const retained = this.committed.get(service.serviceId);
+    if (!retained || retained.epoch < epoch) {
+      this.committed.set(service.serviceId, { epoch, price });
     }
     return price;
   }

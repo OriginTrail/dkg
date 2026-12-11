@@ -199,6 +199,18 @@ describe('Operate', () => {
     expect(await restarted.pricesOf(A)).toEqual({ price: 25n, nextPrice: 25n, nextPriceSource: 'set', standing: true });
   });
 
+  it('preserves an already committed price when the setter reads an older chain epoch', async () => {
+    const seller = await started();
+    const stale = await chain.getEpochTimes();
+    mock.__advanceEpoch();
+    expect(await seller.pricesOf(A)).toMatchObject({ price: PRICE });
+    vi.mocked(chain.getEpochTimes).mockResolvedValueOnce(stale).mockResolvedValueOnce(stale);
+    await expect(seller.setNextPrice(A, 25n)).rejects.toMatchObject({
+      code: 'EpochStarted', args: [A, String(stale.epoch + 1)],
+    });
+    expect(await seller.pricesOf(A)).toMatchObject({ price: PRICE, nextPrice: PRICE, nextPriceSource: 'config' });
+  });
+
   it('keeps a standing price across restart and changes the future without changing an unread current epoch', async () => {
     const seller = await started();
     await seller.setNextPrice(A, 25n);
