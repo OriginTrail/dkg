@@ -91,3 +91,9 @@ Memory flows exclusively through `api.registerMemoryCapability` for slot-backed 
 - The DKG node serves the canonical `SKILL.md` at `GET /.well-known/skill.md`.
 - Connected-agent chat in DKG V10 belongs in the right-side shell chat surface, not the legacy Agent Hub tab.
 - The adapter package includes a lightweight `setup-entry.mjs` so newer OpenClaw setup/runtime flows can load setup-safe surfaces separately from the full runtime.
+
+### Sub-graph query and recall scope
+
+`dkg_query` supports a sub-graph together with any memory view. Use `sub_graph_name` in Hermes/OpenClaw or `subGraphName` in MCP. Exact assertion selectors require the working-memory view; exact verified-graph selectors require verifiable-memory. Omitting the WM owner keeps the daemon identity default, and explicit owners remain subject to daemon authorization.
+
+Memory search accepts the same sub-graph option only with a project distinct from `agent-context`. It scopes the three project layers while leaving the three agent-context layers unchanged. Names must be non-empty, non-reserved flat names. A failed scoped search never falls back to an unscoped cache.

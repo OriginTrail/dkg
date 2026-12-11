@@ -25,6 +25,7 @@ import {
   resolveDkgHome,
   toEip55Checksum,
   validateAssertionName,
+  validateSubGraphName,
 } from '@origintrail-official/dkg-core';
 import {
   DkgDaemonClient,
@@ -2773,7 +2774,7 @@ export class DkgNodePlugin {
         resolver: this.memorySessionResolver,
         logger: this.memoryResolverApi?.logger,
       });
-      const hits = await manager.search(query, { maxResults: limit, caller: 'tool' });
+      const hits = await manager.search(query, { maxResults: limit, caller: 'tool', subGraphName: args.sub_graph_name as string | undefined });
       return this.json({
         query,
         count: hits.length,
@@ -2864,33 +2865,20 @@ export class DkgNodePlugin {
             'single CG; omit `view` for an unscoped cross-graph query.',
         );
       }
-      // For WM reads the daemon requires an agentAddress (see
-      // `resolveViewGraphs:60`). Accept an explicit `agent_address` on the
-      // tool and fall back to this node's agent address — the same default
-      // the memory plugin uses for its own WM reads (see
-      // `memorySessionResolver.getDefaultAgentAddress` above). Without the
-      // fallback, callers without an explicit address would get "agentAddress
-      // is required for the working-memory view" from the engine.
-      //
-      // B43: normalize DID-form addresses (`did:dkg:agent:<peerId>`) to raw
-      // peer IDs for WM routing, same as `DkgMemoryPlugin` does at its
-      // boundary. The daemon's WM view scopes graphs by the bare peer ID;
-      // forwarding a DID-prefixed value lands the query in a non-existent
-      // namespace and returns empty bindings. Apply to both the explicit
-      // arg and the node-peerId fallback (the latter is typically already
-      // bare, but normalize defensively in case the source ever changes).
-      // Strict validation on `agent_address`: anything *present but bogus*
-      // (non-string, or empty/whitespace-only) must fail fast, not silently
-      // fall through to the node-peerId default. A caller intending a
-      // cross-agent WM read with a malformed value would otherwise get the
-      // node's own WM back — wrong namespace, wrong data, no error.
-      // `undefined` (field genuinely absent) still takes the default.
+      // Default WM ownership to the node identity. Explicit malformed identities must fail
+      // instead of falling back to another namespace; normalize legacy DID wrappers.
       const resolvedAgentAddress = await this.resolveQueryAgentAddress(args.agent_address, view);
       if (resolvedAgentAddress.error) return resolvedAgentAddress.error;
       const agentAddress = resolvedAgentAddress.value;
       const { semantics } = args;
       if (semantics !== undefined && semantics !== 'merged' && semantics !== 'per-asset') return this.error('"semantics" must be one of: merged, per-asset.');
-      return this.json(await this.client.query(sparql, { contextGraphId, view, semantics, agentAddress }));
+      const subGraphName = args.sub_graph_name;
+      if (subGraphName !== undefined && (typeof subGraphName !== 'string' || !validateSubGraphName(subGraphName).valid)) return this.error('Invalid sub_graph_name');
+      if (subGraphName !== undefined && contextGraphId === undefined) return this.error('sub_graph_name requires a concrete context_graph_id');
+      const assertionName = args.assertion_name, verifiedGraph = args.verified_graph;
+      if (assertionName !== undefined && (view !== 'working-memory' || typeof assertionName !== 'string' || !validateAssertionName(assertionName).valid)) return this.error('assertion_name requires working-memory and a valid assertion name');
+      if (verifiedGraph !== undefined && (view !== 'verifiable-memory' || typeof verifiedGraph !== 'string' || !verifiedGraph.trim())) return this.error('verified_graph requires verifiable-memory and a non-empty graph');
+      return this.json(await this.client.query(sparql, { contextGraphId, view, semantics, agentAddress, subGraphName, assertionName, verifiedGraph }));
     } catch (err: any) {
       return this.daemonError(err);
     }

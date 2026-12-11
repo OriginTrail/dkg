@@ -1,3 +1,4 @@
+import { validateSubGraphName } from '@origintrail-official/dkg-core';
 /**
  * `dkg_memory_search` — trust-weighted, multi-tier, multi-CG-fan-out
  * recall over agent-context WM/SWM/VM (and the project CG's matching
@@ -95,6 +96,7 @@ function unwrapAgentAddress(agentAddress: string): string {
 }
 
 interface LayerPlan {
+  subGraphName?: string;
   layer: MemoryLayer;
   contextGraphId: string;
   view: 'working-memory' | 'shared-working-memory' | 'verifiable-memory';
@@ -193,6 +195,7 @@ export function registerMemorySearchTool(
           .optional()
           .default(20)
           .describe('Maximum hits to return after ranking + dedup'),
+        subGraphName: z.string().optional().describe('Restrict project layers to this subgraph; agent-context recall keeps its scope.'),
         projectId: z
           .string()
           .optional()
@@ -202,7 +205,10 @@ export function registerMemorySearchTool(
           ),
       },
     },
-    async ({ query, limit, projectId }): Promise<ToolResult> => {
+    async ({ query, limit, projectId, subGraphName }): Promise<ToolResult> => {
+      if (subGraphName !== undefined && (!validateSubGraphName(subGraphName).valid || !projectId || projectId === AGENT_CONTEXT_GRAPH)) {
+        return errResult('A valid subGraphName requires a projectId distinct from agent-context.');
+      }
       const trimmed = query.trim();
       if (trimmed.length < 2) {
         return errResult('"query" is required (non-empty string, ≥2 chars).');
@@ -257,18 +263,14 @@ export function registerMemorySearchTool(
 }
 LIMIT ${cap}`;
 
-      const plans: LayerPlan[] = [
-        { layer: 'agent-context-wm', contextGraphId: AGENT_CONTEXT_GRAPH, view: 'working-memory' },
-        { layer: 'agent-context-swm', contextGraphId: AGENT_CONTEXT_GRAPH, view: 'shared-working-memory' },
-        { layer: 'agent-context-vm', contextGraphId: AGENT_CONTEXT_GRAPH, view: 'verifiable-memory' },
+      const scopes: Array<{ prefix: 'agent-context' | 'project'; contextGraphId: string; subGraphName?: string }> = [
+        { prefix: 'agent-context', contextGraphId: AGENT_CONTEXT_GRAPH },
       ];
-      if (projectId) {
-        plans.push(
-          { layer: 'project-wm', contextGraphId: projectId, view: 'working-memory' },
-          { layer: 'project-swm', contextGraphId: projectId, view: 'shared-working-memory' },
-          { layer: 'project-vm', contextGraphId: projectId, view: 'verifiable-memory' },
-        );
-      }
+      if (projectId) scopes.push({ prefix: 'project', contextGraphId: projectId, subGraphName });
+      const views = [ ['wm', 'working-memory'], ['swm', 'shared-working-memory'], ['vm', 'verifiable-memory'] ] as const;
+      const plans: LayerPlan[] = scopes.flatMap(scope => views.map(([suffix, view]) => ({
+        layer: `${scope.prefix}-${suffix}` as const, contextGraphId: scope.contextGraphId, view, subGraphName: scope.subGraphName,
+      })));
       const searchedLayers: MemoryLayer[] = plans.map((p) => p.layer);
 
       // Per-layer fan-out. A single layer's failure must NOT propagate —
@@ -281,18 +283,21 @@ LIMIT ${cap}`;
             .query({
               sparql,
               contextGraphId: plan.contextGraphId,
+              ...(plan.subGraphName !== undefined ? { subGraphName: plan.subGraphName } : {}),
               view: plan.view,
               agentAddress,
             })
-            .then((r) => ({ plan, bindings: r.bindings ?? [] }))
+            .then((r) => ({ plan, bindings: r.bindings ?? [], succeeded: true }))
             .catch((err) => {
               process.stderr.write(
                 `[dkg-mcp] memory-search ${plan.layer} failed (cg=${plan.contextGraphId}, view=${plan.view}): ${formatError(err)}\n`,
               );
-              return { plan, bindings: [] as Array<Record<string, unknown>> };
+              return { plan, bindings: [] as Array<Record<string, unknown>>, succeeded: false };
             }),
         ),
       );
+
+      if (!settled.some(result => result.succeeded)) return errResult('All memory query layers failed; recall is unavailable.');
 
       // Dedup by (contextGraphId, uri-or-text-hash). Keep the highest-
       // trust hit; tie-break on raw score. Source: `DkgMemoryPlugin.ts:381-433`.
