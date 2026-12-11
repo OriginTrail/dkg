@@ -4,7 +4,7 @@
 // legacy durable lane, or the graph's RFC-64 catalog receiver. The host bridge
 // asks the agent; the worker keeps the answers of one run.
 
-import type { DurableSyncResult } from '@origintrail-official/dkg-agent';
+import type { DKGAgent, DurableSyncResult } from '@origintrail-official/dkg-agent';
 import type { CatchupPlaneNotAttempted } from './catchup-runner.js';
 
 /**
@@ -23,34 +23,19 @@ export interface CatchupPlanesNotAttempted {
 }
 
 /**
- * Ask the agent for its canonical durable-lane decision. The compatibility
- * fallback below is only for an older agent that does not expose this method.
- */
-export async function legacyDurableSyncAllowed(agent: any, contextGraphId: string): Promise<boolean> {
-  if (typeof agent.canUseLegacyDurableSyncForContextGraphV1 === 'function') {
-    return agent.canUseLegacyDurableSyncForContextGraphV1(contextGraphId);
-  }
-  if (typeof agent.resolveRfc64CatalogReceiverAuthorityV1 !== 'function'
-    || agent.resolveRfc64CatalogReceiverAuthorityV1(contextGraphId).legacySyncAllowed) return true;
-  // An approved private member can use the legacy member lane for root SWM
-  // while RFC-64 has no private receiver authority. Its finalized VM must be
-  // allowed through the same member proof; otherwise catch-up permanently
-  // leaves the durable plane unverified even when the curator can serve it.
-  return typeof agent.rfc64PrivateRootSwmOnLegacyLaneV1 === 'function'
-    && await agent.rfc64PrivateRootSwmOnLegacyLaneV1(contextGraphId) === true;
-}
-
-/**
  * Whether the graph's VM belongs to its RFC-64 catalog receiver on this node
  * now: the agent refuses the legacy durable lane for it, and catalog authority
  * governs its transport (`isRfc64CatalogTransportAuthorityActiveV1`). The lane
  * is also refused while that authority is still resolving, blocked or
  * inactive, and then nothing delivers the VM; that is not this.
  */
-export async function catalogOwnsDurablePlane(agent: any, contextGraphId: string): Promise<boolean> {
+export async function catalogOwnsDurablePlane(agent: {
+  canUseLegacyDurableSyncForContextGraphV1: OmitThisParameter<DKGAgent['canUseLegacyDurableSyncForContextGraphV1']>;
+  isRfc64CatalogTransportAuthorityActiveV1?: OmitThisParameter<DKGAgent['isRfc64CatalogTransportAuthorityActiveV1']>;
+}, contextGraphId: string): Promise<boolean> {
   return typeof agent.isRfc64CatalogTransportAuthorityActiveV1 === 'function'
     && agent.isRfc64CatalogTransportAuthorityActiveV1(contextGraphId) === true
-    && !(await legacyDurableSyncAllowed(agent, contextGraphId));
+    && !(await agent.canUseLegacyDurableSyncForContextGraphV1(contextGraphId));
 }
 
 /** One durable answer across the Worker RPC: a peer's result, or the host's refusal. */

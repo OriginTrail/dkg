@@ -12,6 +12,8 @@ export default defineConfig({
     include: runsDaemonHttpBehavior
       ? ['test/daemon-http-behavior-extra.test.ts']
       : [
+          'test/catchup-preparation.test.ts',
+          'test/context-graph-catchup-metadata-retry.test.ts',
           'test/async-share-bound-recovery.test.ts',
           'test/async-share-completion-lock.test.ts',
           'test/write-preflight-diagnostics.test.ts',
@@ -269,10 +271,10 @@ export default defineConfig({
           'test/catchup-runner.test.ts',
           'test/catchup-runner-worker-impl.test.ts',
           'test/catchup-runner-worker-lifecycle.test.ts',
+          'test/catchup-runner-worker-bridge.test.ts',
           // The bounded wait of a catch-up job for its graph's selected SWM
           // lane, on its own with fake timers; the job-level cases stay in the
           // bridge suite above.
-          'test/catchup-selected-lane.test.ts',
           // W1 §6.6/§6.7 — catch-up request/job accounting (I7–I9) and the
           // producer-quiescent shutdown drain. Real WorkerCatchupRunner behind
           // a fake worker thread; no hardhat.

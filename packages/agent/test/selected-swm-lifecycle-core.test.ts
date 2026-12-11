@@ -1,3 +1,6 @@
+import { ethers } from 'ethers';
+import { Rfc64CatalogMethods } from '../src/dkg-agent-rfc64-catalog.js';
+import { projectRfc64CatalogTransportStateV1 } from '../src/rfc64/catalog-rollout-authority-v1.js';
 import { PeerSyncSession } from '../src/sync/peer-sync-session.js';
 import { describe, expect, it, vi } from 'vitest';
 import { PeerCapabilityRegistry } from '../src/p2p/peer-capability.js';
@@ -92,14 +95,44 @@ describe('selected RFC-64 SWM lifecycle wiring', () => {
         SwmSubstrateMethods.prototype.rfc64LegacySwmGossipAllowedForContextGraph,
     };
 
-    expect(executionPlan.selectedAuthority[contextGraphId]?.legacySyncAllowed).toBe(false);
+    expect(executionPlan.selectedAuthority[contextGraphId]?.legacySyncAllowed).toBe(true);
     expect(executionPlan.legacyContextGraphs).toContain(contextGraphId);
     await expect(LifecycleSyncMethods.prototype.canUseLegacySharedMemorySyncForContextGraphV1
       .call(agent as never, contextGraphId)).resolves.toBe(true);
   });
 
+  it.each([true, false])('agrees across effective receiver, SWM, durable, wire-ID and plan authority (kill=%s)', async killSwitch => {
+    const contextGraphId = 'cg-effective-authority';
+    const rollout = { killSwitch, defaultMode: 'catalog' as const, contextGraphModes: { [contextGraphId]: 'catalog' as const } };
+    const before = JSON.stringify(rollout);
+    const plan = resolveRfc64CatalogExecutionPlanV1({ configuredContextGraphs: [contextGraphId], activation: {
+      enabled: true, selectedContextGraphs: [contextGraphId], selectedPublicContextGraphs: [contextGraphId], rollout,
+    } });
+    const wireId = ethers.keccak256(ethers.toUtf8Bytes(contextGraphId));
+    for (const subscribed of [true, false]) {
+      const agent = {
+        config: { nodeRole: 'edge', rfc64CatalogExecutionPlan: plan },
+        subscribedContextGraphs: new Map([[contextGraphId, { subscribed }]]), wireIdToLocalCgId: new Map(),
+        resolveRfc64CatalogReceiverAuthorityV1: Rfc64CatalogMethods.prototype.resolveRfc64CatalogReceiverAuthorityV1,
+        rfc64LegacySwmGossipAllowedForContextGraph: SwmSubstrateMethods.prototype.rfc64LegacySwmGossipAllowedForContextGraph,
+        rfc64PrivateRootSwmOnLegacyLaneV1: async () => false,
+      };
+      const receiver = agent.resolveRfc64CatalogReceiverAuthorityV1.call(agent as never, contextGraphId);
+      expect(receiver.legacySyncAllowed).toBe(killSwitch);
+      expect(receiver.mode).toBe('catalog');
+      expect(receiver.track2Enabled).toBe(!killSwitch && subscribed);
+      expect(projectRfc64CatalogTransportStateV1(receiver)).toBe(killSwitch ? 'legacy' : subscribed ? 'catalog-active' : 'catalog-blocked');
+      expect(plan.selectedAuthorityByWireId[wireId].legacySyncAllowed).toBe(killSwitch);
+      expect(plan.legacyContextGraphs.includes(contextGraphId)).toBe(killSwitch);
+      expect(agent.rfc64LegacySwmGossipAllowedForContextGraph.call(agent as never, wireId)).toBe(killSwitch);
+      await expect(LifecycleSyncMethods.prototype.canUseLegacySharedMemorySyncForContextGraphV1.call(agent as never, contextGraphId)).resolves.toBe(killSwitch);
+      await expect(LifecycleSyncMethods.prototype.canUseLegacyDurableSyncForContextGraphV1.call(agent as never, contextGraphId)).resolves.toBe(killSwitch);
+    }
+    expect(JSON.stringify(rollout)).toBe(before);
+  });
+
   it('restores durable VM admission under the global kill switch', async () => {
-    const resolveRfc64CatalogReceiverAuthorityV1 = vi.fn(() => ({ legacySyncAllowed: false }));
+    const resolveRfc64CatalogReceiverAuthorityV1 = vi.fn(() => ({ legacySyncAllowed: true }));
     const agent = {
       config: { rfc64CatalogExecutionPlan: { killSwitchActive: true } },
       resolveRfc64CatalogReceiverAuthorityV1,
@@ -107,7 +140,7 @@ describe('selected RFC-64 SWM lifecycle wiring', () => {
 
     await expect(LifecycleSyncMethods.prototype.canUseLegacyDurableSyncForContextGraphV1
       .call(agent as never, 'cg-configured-catalog')).resolves.toBe(true);
-    expect(resolveRfc64CatalogReceiverAuthorityV1).not.toHaveBeenCalled();
+    expect(resolveRfc64CatalogReceiverAuthorityV1).toHaveBeenCalledExactlyOnceWith('cg-configured-catalog');
   });
 
   it('accounts a real complete private-only no-op without reconciler backoff', async () => {

@@ -217,7 +217,7 @@ describe('DKGAgent config — syncContextGraphs and queryAccess warning', () => 
         expect(syncSharedMemoryFromPeerDetailed.calls.at(-1)).toEqual([
           remotePeer.toString(),
           ['runtime-contextGraph'],
-          { source: 'catchup-background' },
+          expect.objectContaining({ source: 'catchup-background', manifestRun: expect.any(Object) }),
         ]);
         expect(result.connectedPeers).toBe(1);
         expect(result.syncCapablePeers).toBe(1);

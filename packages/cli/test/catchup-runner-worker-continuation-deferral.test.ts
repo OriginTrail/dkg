@@ -5,6 +5,7 @@
 // visible in the terminal record — they are visible only in the two scalars the
 // daemon route branches on. See the deferral gate in `accumulate`.
 import {
+  selectedSharedExecution,
   durableCatchupResult as durableResult,
   runWorkerCatchup,
   sharedCatchupResult as sharedResult,
@@ -75,9 +76,9 @@ describe('#2050 continuation passes must not demote a successful job', () => {
             return durableResult();
           case 'syncSharedMemory': {
             sharedCalls.push(String(args[0]));
-            return sharedCalls.length === 1
+            return selectedSharedExecution(sharedCalls.length === 1
               ? partialSharedRound(2, 3)
-              : { ...partialSharedRound(2, 3), deferredBackpressure: 1 };
+              : { ...partialSharedRound(2, 3), deferredBackpressure: 1 }, false);
           }
           default:
             return null;
@@ -115,7 +116,7 @@ describe('#2050 continuation passes must not demote a successful job', () => {
           case 'syncDurable':
             return durableResult();
           case 'syncSharedMemory':
-            return { ...sharedResult(), deferredBackpressure: 1 };
+            return selectedSharedExecution({ ...sharedResult(), deferredBackpressure: 1 }, false);
           default:
             return null;
         }
@@ -144,7 +145,7 @@ describe('#2050 continuation passes must not demote a successful job', () => {
             return durableResult();
           case 'syncSharedMemory': {
             sharedCalls.push(String(args[0]));
-            return { ...partialSharedRound(2, 3), deniedPhases: 1 };
+            return selectedSharedExecution({ ...partialSharedRound(2, 3), deniedPhases: 1 }, false);
           }
           default:
             return null;

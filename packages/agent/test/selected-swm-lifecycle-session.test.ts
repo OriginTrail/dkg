@@ -1,3 +1,4 @@
+import { FrozenSharedMemoryManifestRun } from '../src/sync/requester/frozen-shared-memory-manifest.js';
 import { describe, expect, it, vi } from 'vitest';
 import type { SharedMemorySyncResult } from '../src/dkg-agent-types.js';
 import { classifySharedMemoryFreshness } from '../src/sync/shared-memory-freshness.js';
@@ -234,10 +235,12 @@ describe('selected RFC-64 SWM lifecycle retained sessions', () => {
       recoveryTargets: [{ contextGraphId: publicCg, lane: 'selected-public' as const }],
     };
 
+    const firstRun = new FrozenSharedMemoryManifestRun();
+    const secondRun = new FrozenSharedMemoryManifestRun();
     try {
       // The first job reads the manifest, and its continuation pass replays
       // it: the snapshot is asked for twice and never served.
-      const first = await callSelectedSharedMemorySummary(harness.agent, [publicCg], options);
+      const first = await callSelectedSharedMemorySummary(harness.agent, [publicCg], { ...options, manifestRun: firstRun });
       expect(harness.probes.metaFetches()).toBe(1);
       expect(first.continuationPasses).toBe(1);
       expect(harness.probes.snapshotFetches).toHaveLength(2);
@@ -245,11 +248,12 @@ describe('selected RFC-64 SWM lifecycle retained sessions', () => {
       expect(classifySharedMemoryFreshness(first).phaseFailed).toBe(true);
 
       // The next job reads the peer's current manifest instead of the kept one.
-      const second = await callSelectedSharedMemorySummary(harness.agent, [publicCg], options);
+      const second = await callSelectedSharedMemorySummary(harness.agent, [publicCg], { ...options, manifestRun: secondRun });
       expect(harness.probes.metaFetches()).toBe(2);
       expect(harness.probes.snapshotFetches).toHaveLength(2);
       expect(classifySharedMemoryFreshness(second).phaseFailed).toBe(false);
     } finally {
+      firstRun.close(); secondRun.close();
       await harness.close();
     }
   });

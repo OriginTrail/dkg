@@ -1,4 +1,4 @@
-import { normalizeCatchupSharedMemoryResult, type CatchupSharedMemoryRpcResult, type CatchupSharedMemoryPlane, type CatchupSharedMemoryPolicy } from './catchup-shared-memory-result.js';
+import { normalizeCatchupSharedMemoryResult, failedCatchupSharedMemoryPlane, type CatchupSharedMemoryPlane, type CatchupSharedMemoryPolicy } from './catchup-shared-memory-result.js';
 import { parentPort } from 'node:worker_threads';
 import {
   CATCHUP_MAX_CONCURRENT_PEER_SYNCS,
@@ -16,6 +16,7 @@ import {
   type CatchupPlaneContext,
   type DurableSyncResult,
   type SharedMemorySyncResult,
+  type SharedMemoryCatchupExecution,
   type SwmSnapshotCoverage,
 } from '@origintrail-official/dkg-agent';
 import {
@@ -36,7 +37,7 @@ import {
   isCatchupPlaneNotAttempted,
   type CatchupJobResult,
   type CatchupPlaneNotAttempted,
-  type CatchupRunRequest,
+  type CatchupExecutionRequest,
 } from './catchup-runner.js';
 import { CatchupDurableRequests } from './catchup-durable-lane.js';
 
@@ -47,6 +48,7 @@ type InvokeResultMessage = {
   error?: string;
 };
 
+type CatchupInvoke = <T>(method: string, ...args: unknown[]) => Promise<T>;
 let nextInvokeId = 0;
 const pendingInvokes = new Map<number, {
   resolve: (value: any) => void;
@@ -56,7 +58,7 @@ const pendingInvokes = new Map<number, {
 parentPort!.on('message', async (message: any) => {
   if (message.type === 'run') {
     try {
-      const result = await runCatchup(message.request as CatchupRunRequest);
+      const result = await runCatchup(message.request as CatchupExecutionRequest, bindInvoke(message.runId));
       parentPort!.postMessage({ type: 'run-result', runId: message.runId, result });
     } catch (error) {
       parentPort!.postMessage({
@@ -131,7 +133,7 @@ interface CatchupPassContext {
  * double that rejects unknown invokes) from turning observability into a
  * dependency.
  */
-async function logPassLine(message: string): Promise<void> {
+async function logPassLine(invoke: CatchupInvoke, message: string): Promise<void> {
   await invoke<null>('logCatchupPass', message).catch(() => {});
 }
 
@@ -153,7 +155,7 @@ function emptyShared(): SharedMemorySyncResult {
   return emptySharedMemorySyncResult(1);
 }
 
-async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult> {
+async function runCatchup(request: CatchupExecutionRequest, invoke: CatchupInvoke): Promise<CatchupJobResult> {
   let selectedLaneFoundInactive = false;
   const prepared = await invoke<{
     preferredPeerId?: string;
@@ -410,7 +412,7 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
           && !prepared.isPrivateContextGraph,
         terminalBoundaryRequired: authoritativeSharedMemoryPeerIds.has(peerId),
       };
-      return invoke<CatchupSharedMemoryRpcResult>(
+      return invoke<SharedMemoryCatchupExecution>(
         'syncSharedMemory',
         peerId,
         request.contextGraphId,
@@ -425,7 +427,7 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
           }
           return normalizeCatchupSharedMemoryResult(result, policy);
         })
-        .catch(() => normalizeCatchupSharedMemoryResult(emptyShared(), policy));
+        .catch(() => failedCatchupSharedMemoryPlane(emptyShared(), policy));
     };
 
     // Narrow each fallback peer to the planes the AUTHORITY has not already
@@ -779,7 +781,7 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
         // partial catch-up raises, and the answer is otherwise only reconstructable
         // from counters — `no-capable-peers` after a converged walk and after an
         // abandoned one look identical in the numbers.
-        await logPassLine(`Catch-up SWM pass loop for "${request.contextGraphId}" `
+        await logPassLine(invoke, `Catch-up SWM pass loop for "${request.contextGraphId}" `
           + `stopped after ${1 + stop.continuationPasses} pass(es): ${stop.reason}; `
           + `${describeCoverage(diagnostics.sharedMemory.swmCoverage)}`);
       },
@@ -802,7 +804,7 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
           // peer invite being read as a fleet total. Two different quantities on one
           // line need the more surprising one named, or the reader will assume both
           // describe the record at the end of the sentence.
-          await logPassLine(`Catch-up SWM pass ${1 + pass.continuationPass} for `
+          await logPassLine(invoke, `Catch-up SWM pass ${1 + pass.continuationPass} for `
             + `"${request.contextGraphId}": ${pass.peers.length} capable peer(s), progress `
             + `${pass.progressBefore} -> ${pass.progress()} resolved `
             + 'summed across peers, '
@@ -859,10 +861,12 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
   };
 }
 
-function invoke<T>(method: string, ...args: unknown[]): Promise<T> {
-  const invokeId = nextInvokeId++;
-  return new Promise<T>((resolve, reject) => {
-    pendingInvokes.set(invokeId, { resolve, reject });
-    parentPort!.postMessage({ type: 'invoke', invokeId, method, args });
-  });
+function bindInvoke(runId: number): CatchupInvoke {
+  return function invoke<T>(method: string, ...args: unknown[]): Promise<T> {
+    const invokeId = nextInvokeId++;
+    return new Promise<T>((resolve, reject) => {
+      pendingInvokes.set(invokeId, { resolve, reject });
+      parentPort!.postMessage({ type: 'invoke', runId, invokeId, method, args });
+    });
+  };
 }

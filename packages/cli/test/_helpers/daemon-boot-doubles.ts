@@ -94,6 +94,10 @@ export function createFakeDaemonAgent<Libp2pExtras extends object = object>(
   const libp2p = { getMultiaddrs: vi.fn(() => []), ...libp2pExtras };
   return {
     configurePromoteQueue: vi.fn(),
+    createSharedMemoryCatchupSession: vi.fn(() => ({
+      begin: vi.fn(), close: vi.fn(),
+      run: vi.fn(async () => { throw new Error('This boot fixture does not model Shared Memory execution'); }),
+    })),
     peerId: 'self-peer',
     multiaddrs: [],
     wallet: { keypair: { publicKey: new Uint8Array([1]), secretKey: new Uint8Array([2]) } },
