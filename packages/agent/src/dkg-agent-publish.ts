@@ -1500,6 +1500,7 @@ export class PublishMethods extends DKGAgentBase {
     const ackQuorumActive = !!shareOperationId
       && ackMembers.length > 0;
     let trackedQuorum: SwmAckQuorum | null = null;
+    let noteDeclinedForNow: ((peerId: string) => void) | undefined;
     if (ackQuorumActive && shareOperationId) {
       trackedQuorum = this.getOrCreateSwmAckQuorum();
       trackedQuorum.track({
@@ -1513,14 +1514,16 @@ export class PublishMethods extends DKGAgentBase {
         ...(!plan.useGossip ? { quorumThreshold: 1 } : {}),
         // A root write a peer declines for now (it cannot settle its authority
         // over the graph yet) may outlast this tracking: the peers that declined
-        // it, on the first send or a top-up, and never took it are kept to be
-        // offered it again (`swm/pending-root-shares.ts`).
+        // it, on the first send or a top-up, before the tracking ended or after,
+        // and never took it are kept to be offered it again
+        // (`swm/pending-root-shares.ts`).
         ...(subGraphName === null ? {
           onEnded: (_missingPeers: readonly string[], declinedForNow: readonly string[]) => this.keepPendingRootShareV1({
             shareOperationId, contextGraphId, message, wire: wireMessage, signer: resolvedSigner, peers: declinedForNow,
           }),
         } : {}),
       });
+      noteDeclinedForNow = trackedQuorum.declinedForNowNoter(shareOperationId);
     }
 
     // rc.9 PR-G #G2: substrate fan-out is detached from the
@@ -1555,7 +1558,7 @@ export class PublishMethods extends DKGAgentBase {
                   if (record.outcome === 'delivered') {
                     trackedQuorum.onAck(shareOperationId, record.peerId);
                   } else if (record.outcome === 'retryable') {
-                    trackedQuorum.noteDeclinedForNow(shareOperationId, record.peerId);
+                    noteDeclinedForNow?.(record.peerId);
                   } else if (
                     !plan.useGossip
                     && (record.outcome === 'rejected' || record.outcome === 'failed')

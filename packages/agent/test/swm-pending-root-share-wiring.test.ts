@@ -3,8 +3,8 @@
 /**
  * What the agent wires into its store of root writes into a private graph that
  * a peer declined for now (`swm/pending-root-shares.ts`): which peers of a
- * share are kept once its delivery tracking ends, how a kept share is sent,
- * and when nothing is kept. The store itself is in
+ * share are kept once its delivery tracking ends, or when their answer comes
+ * after it ended, how a kept share is sent, and when nothing is kept. The store itself is in
  * `swm-pending-root-shares.test.ts`; the receiver's side is in
  * `rfc64-private-root-apply-pending.test.ts` and, in the publisher,
  * `workspace-handler-legacy-apply-pending.test.ts`.
@@ -32,7 +32,7 @@ interface Wired {
 }
 
 /** A running author of a private graph whose members' peers answer its shares as `answer` says. */
-async function privateGraphAuthor(answer: (peerId: string) => ShareAnswer) {
+async function privateGraphAuthor(answer: (peerId: string) => ShareAnswer | Promise<ShareAnswer>) {
   const target = await agentWith({ subscribers: [], followers: [], graph: PRIVATE_GRAPH, answer });
   const wired = target.host as unknown as Wired;
   const isPrivate = vi.fn(async (_contextGraphId: string) => true);
@@ -46,21 +46,31 @@ async function privateGraphAuthor(answer: (peerId: string) => ShareAnswer) {
   };
   wired.started = true;
   let shares = 0;
-  /** A write into the graph's root (or `subGraphName`) for the members on `peers`; resolves with its operation id. */
-  const write = async (peers: string[], subGraphName: string | null = null): Promise<string> => {
+  /**
+   * Start a write into the graph's root (or `subGraphName`) for the members on
+   * `peers`, by a roster that names every member's peer unless `complete` is
+   * false (the write then goes by gossip as well); resolves with its operation
+   * id while its sends may still wait for answers.
+   */
+  const start = async (peers: string[], subGraphName: string | null = null, complete = true): Promise<string> => {
     shares += 1;
     const shareOperationId = `root-write-${shares}`;
     await target.agent.publishWorkspaceGossip(
       PRIVATE_GRAPH,
       createCapturedWorkspaceGossipPayload(
         new Uint8Array([4, 5, 6, shares]),
-        { source: 'agent-roster', members: peers, complete: true },
+        { source: 'agent-roster', members: peers, complete },
         { kind: 'known', subGraphName },
       ),
       createOperationContext('share'),
       null,
       shareOperationId,
     );
+    return shareOperationId;
+  };
+  /** A write, as {@link start} makes it; resolves with its operation id once its sends are answered. */
+  const write = async (peers: string[], subGraphName: string | null = null): Promise<string> => {
+    const shareOperationId = await start(peers, subGraphName);
     await target.agent.awaitInFlightSubstrateFanOuts();
     return shareOperationId;
   };
@@ -70,7 +80,14 @@ async function privateGraphAuthor(answer: (peerId: string) => ShareAnswer) {
     wired.getOrCreateSwmAckQuorum().tick(Date.now() + TRACKING_ENDS_MS);
     await new Promise((resolve) => { setImmediate(resolve); });
   };
-  return { ...target, wired, isPrivate, resent, write, endTracking };
+  return { ...target, wired, isPrivate, resent, start, write, endTracking };
+}
+
+/** An answer the test gives later. */
+function laterAnswer(): { promise: Promise<ShareAnswer>; give(answer: ShareAnswer): void } {
+  let give!: (answer: ShareAnswer) => void;
+  const promise = new Promise<ShareAnswer>((resolve) => { give = resolve; });
+  return { promise, give };
 }
 
 describe('a root write into a private graph that a member declined for now', () => {
@@ -139,6 +156,72 @@ describe('a root write into a private graph that a member declined for now', () 
       await vi.waitFor(() => expect(peekPendingRootShares(agent)?.snapshot()).toMatchObject([
         { shareOperationId: op, contextGraphId: PRIVATE_GRAPH, peers: [PEER_A] },
       ]));
+    } finally {
+      agent.stopOwedPublicSharesV1();
+      wired.started = false;
+    }
+  });
+
+  it('is kept for a member whose answer to the first send comes after the tracking completed', async () => {
+    // A roster that does not name every member's peer: the write goes by gossip
+    // as well, and its tracking completes once nine members in ten took it.
+    // The tenth declines it for now only after that.
+    const roster = [PEER_A, PEER_B, ...Array.from({ length: 8 }, (_, index) => `${PEER_C.slice(0, -1)}${index + 1}`)];
+    const tenth = roster[9]!;
+    const late = laterAnswer();
+    let askedTenth = 0;
+    const { agent, wired, resent, start } = await privateGraphAuthor((peerId) => {
+      if (peerId !== tenth) return DELIVERED;
+      askedTenth += 1;
+      return askedTenth === 1 ? late.promise : DELIVERED;
+    });
+    try {
+      const op = await start(roster, null, false);
+      await vi.waitFor(() => expect(agent.getSwmAckQuorumRecordSnapshotForTests(op)).toBeUndefined());
+      expect(askedTenth).toBe(1);
+      await new Promise((resolve) => { setImmediate(resolve); });
+      expect(peekPendingRootShares(agent)?.size ?? 0).toBe(0);
+      late.give(RETRY_LATER);
+      await agent.awaitInFlightSubstrateFanOuts();
+      await vi.waitFor(() => expect(peekPendingRootShares(agent)?.snapshot()).toMatchObject([
+        { shareOperationId: op, contextGraphId: PRIVATE_GRAPH, peers: [tenth] },
+      ]));
+      const kept = peekPendingRootShares(agent)!;
+      await kept.tick();
+      expect(resent).toEqual([{ peerId: tenth, messageId: `swm-owed-${op}-${tenth}-1` }]);
+      expect(kept.size).toBe(0);
+    } finally {
+      agent.stopOwedPublicSharesV1();
+      wired.started = false;
+    }
+  });
+
+  it('is kept for a member whose answer to a resend of the tracking comes after its hard deadline', async () => {
+    // PEER_A cannot be reached at first. The tracking's resend reaches it, and
+    // it declines the write for now, but its answer comes only after the
+    // tracking ended.
+    const late = laterAnswer();
+    let asked = 0;
+    const { agent, wired, resent, write, endTracking } = await privateGraphAuthor(() => {
+      asked += 1;
+      if (asked === 1) return QUEUED;
+      return asked === 2 ? late.promise : DELIVERED;
+    });
+    try {
+      const op = await write([PEER_A]);
+      wired.getOrCreateSwmAckQuorum().tick(Date.now() + 30_000);
+      await vi.waitFor(() => expect(asked).toBe(2));
+      await endTracking();
+      expect(agent.getSwmAckQuorumRecordSnapshotForTests(op)).toBeUndefined();
+      expect(peekPendingRootShares(agent)?.size ?? 0).toBe(0);
+      late.give(RETRY_LATER);
+      await vi.waitFor(() => expect(peekPendingRootShares(agent)?.snapshot()).toMatchObject([
+        { shareOperationId: op, contextGraphId: PRIVATE_GRAPH, peers: [PEER_A] },
+      ]));
+      const kept = peekPendingRootShares(agent)!;
+      await kept.tick();
+      expect(resent).toEqual([{ peerId: PEER_A, messageId: `swm-owed-${op}-${PEER_A}-1` }]);
+      expect(kept.size).toBe(0);
     } finally {
       agent.stopOwedPublicSharesV1();
       wired.started = false;

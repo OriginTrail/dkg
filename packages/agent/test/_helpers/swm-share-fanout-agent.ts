@@ -44,7 +44,7 @@ export async function agentWith(options: {
   subscribers: string[];
   followers: string[];
   members?: string[];
-  answer?: (peerId: string) => ShareAnswer;
+  answer?: (peerId: string) => ShareAnswer | Promise<ShareAnswer>;
   graph?: string;
 }) {
   const graph = options.graph ?? GRAPH;

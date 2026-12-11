@@ -1639,8 +1639,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
    *     top-up never moves the peer into `acked` and the
    *     share stays `pending` until `deadlineHardMs` even
    *     after the actual delivery succeeded.
-   *   - `retryable` (0x02 sentinel) → `noteDeclinedForNow`; the next watchdog
-   *     tick fires another top-up, giving upstream state time to converge.
+   *   - `retryable` (0x02 sentinel) → noted as declined for now; the next tick sends again.
    *   - `rejected` (0x01 sentinel) → no-op; receiver
    *     permanently rejected the share, retrying won't help.
    *     (Pre-PR-D receivers that fell back to the throw path
@@ -1658,6 +1657,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     missingPeers: readonly string[];
   }): Promise<void> {
     const ctx = createOperationContext('share', shareOperationId);
+    const noteDeclinedForNow = this.swmAckQuorum?.declinedForNowNoter(shareOperationId);
     // PR-J round 2: ackQuorum's `expectedMembers` is now the FULL
     // enumerated set (gossip-eligible) per codex RED #3 on #584.
     // `missingPeers` therefore includes peers ackQuorum tracks but
@@ -1774,7 +1774,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
           case 'retryable':
           case 'queued':
           case 'inFlight':
-            if (classified.outcome === 'retryable') this.swmAckQuorum?.noteDeclinedForNow(shareOperationId, peerId);
+            if (classified.outcome === 'retryable') noteDeclinedForNow?.(peerId);
             rearmCount += 1;
             break;
         }
