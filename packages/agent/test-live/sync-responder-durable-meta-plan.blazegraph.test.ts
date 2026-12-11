@@ -177,3 +177,85 @@ describe('durable metadata paged from a session plan (live Blazegraph)', () => {
     await expect(windowOf(REOPENED_NAMED)).rejects.toThrow(`subject ${REOPENED_NAMED}: expected 1 rows, found 0`);
   });
 });
+
+/**
+ * The plan and its page reads on a metadata graph of several thousand
+ * lifecycle records, in a namespace that holds a second context graph as well.
+ * Every read has to come back inside this store's deadline, a third of the
+ * adapter's default.
+ */
+describe('durable metadata plan at size (live Blazegraph)', () => {
+  const SCALE_CG = `durable-meta-plan-scale-${randomUUID()}`;
+  const SCALE_ENTITY = `did:dkg:context-graph:${SCALE_CG}`;
+  const SCALE_GRAPH = contextGraphMetaGraphUri(SCALE_CG);
+  const OTHER_GRAPH = contextGraphMetaGraphUri(`${SCALE_CG}-other`);
+  const LIFECYCLES = 3_000;
+  const DRAFTS = 3_000;
+  const OTHER_DESCRIPTORS = 4_000;
+  const DEADLINE_MS = 10_000;
+  let store: BlazegraphStore;
+  let manager: BlazegraphNamespaceManager;
+  let handles: Awaited<ReturnType<BlazegraphNamespaceManager['acquireMany']>>;
+
+  beforeAll(async () => {
+    if (!URL) throw new Error('BLAZEGRAPH_TEST_URL is required for the live Blazegraph suite');
+    manager = new BlazegraphNamespaceManager({ namespaceApiUrl: blazegraphNamespaceApiUrlFromSparqlEndpoint(URL) });
+    handles = await manager.acquireMany([SCALE_CG]);
+    store = new BlazegraphStore(handles[0]!.sparqlUrl, { timeout: DEADLINE_MS });
+    const quads: Quad[] = [];
+    for (let index = 0; index < OTHER_DESCRIPTORS; index += 1) {
+      quads.push({
+        graph: OTHER_GRAPH,
+        subject: `did:dkg:base:84532/0x${'2'.repeat(40)}/${index + 1}`,
+        predicate: `${DKG}assertionGraph`,
+        object: `urn:assertion-graph:other:${index}`,
+      });
+    }
+    for (let index = 0; index < LIFECYCLES; index += 1) {
+      const lifecycle = `urn:lifecycle:scale:${index}`;
+      quads.push(
+        { graph: SCALE_GRAPH, subject: lifecycle, predicate: `${DKG}memoryLayer`, object: VM },
+        { graph: SCALE_GRAPH, subject: lifecycle, predicate: `${DKG}assertionName`, object: `"name-${index}"` },
+        { graph: SCALE_GRAPH, subject: `${SCALE_ENTITY}/assertion/0xabc/name-${index}`, predicate: `${DKG}label`, object: `"named ${index}"` },
+      );
+    }
+    for (let index = 0; index < DRAFTS; index += 1) {
+      quads.push({
+        graph: SCALE_GRAPH,
+        subject: `${SCALE_ENTITY}/assertion/0xabc/draft-${index}`,
+        predicate: `${DKG}label`,
+        object: `"draft ${index}"`,
+      });
+    }
+    for (let offset = 0; offset < quads.length; offset += 4_000) await store.insert(quads.slice(offset, offset + 4_000));
+  }, 120_000);
+
+  afterAll(async () => {
+    if (store) await store.close();
+    if (handles) await manager.disposeAll(handles);
+  });
+
+  it('builds the plan and reads every page inside the store deadline', async () => {
+    const plan = await buildDurableMetaPlan({
+      store,
+      contextGraphId: SCALE_CG,
+      registeredSubGraphNames: [],
+      budgetKey: 'live-scale',
+    });
+    // The lifecycle records and the subjects they name; no draft.
+    expect(plan.subjects).toHaveLength(2 * LIFECYCLES);
+    expect(plan.subjects.filter((entry) => entry.namedBy !== undefined)).toHaveLength(LIFECYCLES);
+    expect(plan.totalRows).toBe(3 * LIFECYCLES);
+
+    const rows: Array<{ s: string; p: string; o: string }> = [];
+    for (let offset = 0, guard = 0; offset < plan.totalRows && guard < 100; guard += 1) {
+      const window = await readDurableMetaPlanWindow(store, plan, offset, 1_500);
+      expect(window.length).toBeGreaterThan(0);
+      for (const { s, p, o } of window) rows.push({ s, p, o });
+      offset += window.length;
+    }
+    expect(rows).toHaveLength(3 * LIFECYCLES);
+    expect(new Set(rows.map(({ s, p, o }) => JSON.stringify([s, p, o]))).size).toBe(rows.length);
+    expect(rows.some((row) => row.s.includes('/draft-'))).toBe(false);
+  }, 60_000);
+});
