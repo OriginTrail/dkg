@@ -37,9 +37,9 @@ import { withDefaultStoreWorkPriority } from '../store-priority-scheduler.js';
 import { findTripleStoreCapability, type QueryOptions, type TripleStore } from '../triple-store.js';
 import { matchesGraphNameTest, readGraphMembership } from './membership.js';
 import { readGraphLayerOf, type ReadGraphStore } from './read-graph-store.js';
-import { noteUnstoredReadGraphMark } from './mark-journal.js';
+import { markReadGraphDirtyUnderLock } from './dirty-mark.js';
 import { readReadGraphRegistry } from './registry.js';
-import { nextReadGraphState, readGraphStateCompareAndSet, type ReadGraphStateRow } from './state.js';
+import type { ReadGraphStateRow } from './state.js';
 import {
   readGraphFirstHolderCountQuery,
   readGraphMissingTripleAsk,
@@ -170,6 +170,13 @@ async function sampled(context: CheckContext, options: ReadGraphCheckOptions): P
         if (probe && await ask(context, probe)) return mismatch(context, 'unheld', 'sampled', options);
       }
     }
+    // Probe rows from the read graph itself too: a vanished subject cannot be
+    // selected from any member. No DISTINCT, ordering or offset: at most this
+    // many rows are consumed, even when one subject has millions of triples.
+    for (const subject of await readGraphSubjects(context, options.sampleSubjects ?? DEFAULTS.sampleSubjects)) {
+      const probe = unheldProbe(context, subject);
+      if (probe && await ask(context, probe)) return mismatch(context, 'unheld', 'sampled', options);
+    }
     return 'consistent';
   });
 }
@@ -243,15 +250,10 @@ async function markUnderLock(context: CheckContext, direction: ReadGraphCheckDir
 
 /** Under the read graph's lock: mark it dirty, in the mirror first, then in the store, and alert. */
 async function mismatch(context: CheckContext, direction: ReadGraphCheckDirection, mode: ReadGraphCheckMode, options: ReadGraphCheckOptions): Promise<Verdict> {
-  const dirty = nextReadGraphState(context.row, { kind: 'mark-dirty' })!;
-  context.layer.runtime.mirror.set(dirty);
-  let stored = 'it is marked dirty';
-  try {
-    await context.target.update?.(readGraphStateCompareAndSet(context.row, dirty), { ...context.options });
-  } catch (error) {
-    stored = `it is marked dirty in this process, but its stored state could not be changed (${error instanceof Error ? error.message : String(error)})`;
-    noteUnstoredReadGraphMark(context.layer.runtime, context.readGraph, context.row.generation);
-  }
+  const mark = await markReadGraphDirtyUnderLock(context.layer.runtime, context.target, context.row, context.options);
+  const stored = mark.stored
+    ? 'it is marked dirty'
+    : `it is marked dirty in this process, but its stored state could not be changed (${mark.error instanceof Error ? mark.error.message : String(mark.error)})`;
   const what = direction === 'missing'
     ? 'a member graph holds a triple it lacks'
     : 'it holds a triple that no member graph holds';
@@ -317,6 +319,17 @@ async function subjects(context: CheckContext, graph: string, limit: number): Pr
   );
   if (result.type !== 'bindings') return [];
   return result.bindings.map((row) => row['s']).filter((value): value is string => typeof value === 'string');
+}
+
+/** A bounded row sample; duplicates reduce coverage but never increase scan work. */
+async function readGraphSubjects(context: CheckContext, limit: number): Promise<string[]> {
+  if (!Number.isFinite(limit) || limit < 1) return [];
+  const result = await context.target.query(
+    `SELECT ?s WHERE { GRAPH <${assertSafeIri(context.readGraph)}> { ?s ?p ?o } } LIMIT ${Math.floor(limit)}`,
+    context.options,
+  );
+  if (result.type !== 'bindings') throw new Error('A read-graph subject sample expected bindings');
+  return [...new Set(result.bindings.map((row) => row['s']).filter((value): value is string => typeof value === 'string'))];
 }
 
 /** The unheld probe of a subject, or `undefined` for one the probe cannot name (a blank node, an unsafe IRI). */
