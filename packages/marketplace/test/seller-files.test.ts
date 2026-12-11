@@ -181,6 +181,85 @@ describe("the ledger's journal", () => {
 });
 
 describe('the prices file', () => {
+  it('returns frozen quotes and price pairs while another service updates its schedule', async () => {
+    const otherModel = 'urn:test:model:other';
+    const otherId = serviceIdOf(otherModel);
+    const seller = sellerWith(PRICE, [{ model: MODEL, serviceId: A }, { model: otherModel, serviceId: otherId }]);
+    await seller.load();
+    await seller.tick();
+    await seller.pricesOf(A);
+    const times = await chain.getEpochTimes();
+    const entered = Promise.withResolvers<void>();
+    const unpause = Promise.withResolvers<void>();
+    vi.mocked(chain.getEpochTimes).mockResolvedValueOnce(times).mockImplementationOnce(async () => {
+      entered.resolve();
+      await unpause.promise;
+      return times;
+    });
+    const update = seller.setNextPrice(otherId, 21n);
+    await entered.promise;
+    try {
+      const reads = Promise.all([seller.quote({ services: [A] }), seller.pricesOf(A)]);
+      const nextTurn = new Promise(resolve => setImmediate(() => resolve('queued behind the update')));
+      expect(await Promise.race([reads, nextTurn])).toMatchObject([
+        { offers: [{ serviceId: A, pricePerUnit: String(PRICE) }] },
+        { price: PRICE, nextPrice: PRICE },
+      ]);
+    } finally {
+      unpause.resolve();
+      await update;
+    }
+  });
+
+  it('waits for a schedule write that can supersede a legacy quote in the requested epoch', async () => {
+    const times = await chain.getEpochTimes();
+    await writeFile(pricesFile(), JSON.stringify({ [A]: { [times.epoch + 1]: '33' } }));
+    const seller = await started();
+    await seller.pricesOf(A);
+    const probe = await open(join(dir, 'probe'), 'w');
+    const proto = Object.getPrototypeOf(probe) as { sync(): Promise<void> };
+    const originalSync = proto.sync;
+    await probe.close();
+    const entered = Promise.withResolvers<void>();
+    const unpause = Promise.withResolvers<void>();
+    vi.spyOn(proto, 'sync').mockImplementationOnce(async function (this: unknown) {
+      entered.resolve();
+      await unpause.promise;
+      return originalSync.call(this);
+    });
+    const update = seller.setNextPrice(A, 21n);
+    await entered.promise;
+    vi.mocked(chain.getEpochTimes).mockResolvedValue({ ...times, epoch: times.epoch + 1 });
+    const read = seller.pricesOf(A);
+    try {
+      const nextTurn = new Promise(resolve => setImmediate(() => resolve('waiting for the update')));
+      expect(await Promise.race([read, nextTurn])).toBe('waiting for the update');
+    } finally {
+      unpause.resolve();
+      await update;
+      await read;
+    }
+    expect(await read).toMatchObject({ price: 21n, nextPrice: 21n, nextPriceSource: 'set' });
+  });
+
+  it.each([
+    ['empty', ''],
+    ['not JSON', '{"0xab'],
+    ['not a price schedule', JSON.stringify({ [A]: { configured: '10', change: { fromEpoch: -1, price: '21', standing: true } } })],
+  ])('quarantines a standing price file that is %s and keeps frozen quotes', async (_kind, contents) => {
+    const times = await chain.getEpochTimes();
+    const name = 'seller-standing-prices.json';
+    await writeFile(pricesFile(), JSON.stringify({ [A]: { [times.epoch]: '25' } }));
+    await writeFile(join(dir, name), contents);
+    const seller = await started();
+    const [aside] = await asideOf(name);
+    expect(await readFile(aside!, 'utf8')).toBe(contents);
+    expect(logs).toContainEqual(expect.stringMatching(/prices .*seller-standing-prices\.json.*could not be read/));
+    expect(await seller.pricesOf(A)).toMatchObject({ price: 25n, nextPrice: PRICE, nextPriceSource: 'config' });
+    vi.mocked(chain.getEpochTimes).mockResolvedValue({ ...times, epoch: times.epoch + 1 });
+    expect(await seller.pricesOf(A)).toMatchObject({ price: PRICE, nextPrice: PRICE, nextPriceSource: 'config' });
+  });
+
   it('keeps mixed-case service prices and legacy frozen quotes across restart', async () => {
     const { epoch } = await chain.getEpochTimes();
     const mixed = `0x${A.slice(2).toUpperCase()}`;

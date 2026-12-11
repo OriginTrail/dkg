@@ -32,6 +32,7 @@ interface PriceSchedule {
 type StandingPrices = Record<string, PriceSchedule>;
 type FrozenPrices = Record<string, Record<string, string>>;
 type ResolvedPrice = { readonly price: bigint; readonly source: 'config' | 'set'; readonly standing: boolean };
+type PricePair = { price: bigint; nextPrice: bigint; nextPriceSource: 'config' | 'set'; standing: boolean };
 
 function standingPricesFrom(text: string): StandingPrices | null {
   let value: unknown;
@@ -57,6 +58,7 @@ export class SellerPrices {
   private readonly standingFile: string;
   private frozen: FrozenPrices = {};
   private standing: StandingPrices = {};
+  private updating: { serviceId: string; fromEpoch: number } | undefined;
 
   constructor(dir: string, private readonly epoch: () => Promise<number>, private readonly log?: (line: string) => void) {
     this.frozenFile = join(dir, 'seller-prices.json');
@@ -102,41 +104,58 @@ export class SellerPrices {
   }
 
   async at(service: ServicePrice, epoch: number): Promise<bigint> {
-    return this.lock.run('prices', () => this.freeze(service, epoch));
+    return this.frozenAt(service, epoch) ?? this.lock.run('prices', () => this.freeze(service, epoch));
   }
 
-  async pair(service: ServicePrice, epoch: number): Promise<{
-    price: bigint; nextPrice: bigint; nextPriceSource: 'config' | 'set'; standing: boolean;
-  }> {
-    return this.lock.run('prices', async () => {
-      const price = await this.freeze(service, epoch);
-      const next = this.resolve(service, epoch + 1);
-      return { price, nextPrice: next.price, nextPriceSource: next.source, standing: next.standing };
-    });
+  async pair(service: ServicePrice, epoch: number): Promise<PricePair> {
+    const price = this.frozenAt(service, epoch);
+    if (price !== undefined) return this.withNext(service, epoch, price);
+    return this.lock.run('prices', async () => this.withNext(service, epoch, await this.freeze(service, epoch)));
   }
 
   async setNext(service: ServicePrice, price: bigint, standing: boolean): Promise<void> {
     const next = await this.epoch() + 1;
     await this.lock.run('prices', async () => {
-      const current = await this.epoch();
-      if (current >= next) throw new MarketplaceRefusal('EpochStarted', [service.serviceId, String(next)]);
-      // Materialize today's previous schedule before replacing it, even if
-      // nobody has asked for a quote yet this epoch.
-      await this.freeze(service, current);
-      if (await this.epoch() >= next) throw new MarketplaceRefusal('EpochStarted', [service.serviceId, String(next)]);
-      const configured = service.pricePerUnit.toString();
-      const previous = this.standing[service.serviceId];
-      const prior = previous?.change.standing && previous.change.fromEpoch <= current ? previous.change : previous?.standing;
-      const schedule: PriceSchedule = {
-        configured,
-        operation: service.operation,
-        standing: prior && prior.price !== configured ? { fromEpoch: prior.fromEpoch, price: prior.price } : undefined,
-        change: { fromEpoch: next, price: price.toString(), standing },
-      };
-      const schedules = { ...this.standing, [service.serviceId]: schedule };
-      await this.write(this.standingFile, schedules);
-      this.standing = schedules;
+      this.updating = { serviceId: service.serviceId, fromEpoch: next };
+      try { await this.storeNext(service, next, price, standing); }
+      finally { this.updating = undefined; }
     });
+  }
+
+  private async storeNext(service: ServicePrice, next: number, price: bigint, standing: boolean): Promise<void> {
+    const current = await this.epoch();
+    if (current >= next) throw new MarketplaceRefusal('EpochStarted', [service.serviceId, String(next)]);
+    // Materialize today's previous schedule before replacing it, even if
+    // nobody has asked for a quote yet this epoch.
+    await this.freeze(service, current);
+    if (await this.epoch() >= next) throw new MarketplaceRefusal('EpochStarted', [service.serviceId, String(next)]);
+    const configured = service.pricePerUnit.toString();
+    const previous = this.standing[service.serviceId];
+    const prior = previous?.change.standing && previous.change.fromEpoch <= current ? previous.change : previous?.standing;
+    const schedule: PriceSchedule = {
+      configured,
+      operation: service.operation,
+      standing: prior && prior.price !== configured ? { fromEpoch: prior.fromEpoch, price: prior.price } : undefined,
+      change: { fromEpoch: next, price: price.toString(), standing },
+    };
+    const schedules = { ...this.standing, [service.serviceId]: schedule };
+    await this.write(this.standingFile, schedules);
+    this.standing = schedules;
+  }
+
+  private frozenAt(service: ServicePrice, epoch: number): bigint | undefined {
+    const stored = this.frozen[service.serviceId]?.[String(epoch)];
+    if (stored === undefined) return undefined;
+    // A legacy quote at the activation epoch may still be superseded by a
+    // write in progress. Only that service and affected epochs need to wait.
+    if (this.updating?.serviceId === service.serviceId && epoch >= this.updating.fromEpoch) return undefined;
+    const { price } = this.resolve(service, epoch);
+    return price.toString() === stored ? price : undefined;
+  }
+
+  private withNext(service: ServicePrice, epoch: number, price: bigint): PricePair {
+    const next = this.resolve(service, epoch + 1);
+    return { price, nextPrice: next.price, nextPriceSource: next.source, standing: next.standing };
   }
 
   private resolve(service: ServicePrice, epoch: number): ResolvedPrice {
@@ -179,7 +198,7 @@ export class SellerPrices {
     let where: string;
     try { where = `it was moved to ${await setAside(file)}`; }
     catch (error) { where = `it could not be moved aside (${error instanceof Error ? error.message : String(error)})`; }
-    this.log?.(`[marketplace] the seller's prices ${file} could not be read; ${where}, and this epoch's prices are frozen again from the settings`);
+    this.log?.(`[marketplace] the seller's prices ${file} could not be read; ${where}`);
     return {} as T;
   }
 
