@@ -26,6 +26,7 @@ import {
   readinessView,
   refusalOf,
   sellerServicesView,
+  sellerActivityView,
   waitingServicesOf,
   walletsView,
   type LandingPageInput,
@@ -209,14 +210,11 @@ const wallets: SellerRead = async (ctx) => {
 };
 
 const activity: SellerRead = async (ctx) => {
-  if (!canAdministerNode(ctx.actor.authentication)) {
-    throw new SellerRouteRefusal(403, 'NodeAdminRequired', 'A node-admin token is required to read seller activity');
-  }
-  const seller = ctx.marketplaceSeller;
-  if (!seller) throw new SellerRouteRefusal(503, 'MarketplaceOff', 'Selling is off on this node');
+  adminOnly(ctx, 'read seller activity');
+  const seller = sellerOf(ctx);
   const { epoch } = await seller.chain.getEpochTimes();
   const asked = ctx.url.searchParams.get('epoch');
-  return seller.ledger.activity(asked === null ? epoch : parseEpoch(asked, epoch));
+  return sellerActivityView(seller.ledger, asked === null ? epoch : parseEpoch(asked, epoch));
 };
 
 const SELLER_READS: Readonly<Record<string, SellerRead>> = {

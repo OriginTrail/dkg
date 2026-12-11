@@ -21,7 +21,7 @@
  * copy of the journal as it was. Each is logged.
  */
 import { join } from 'node:path';
-import { formatEther, isAddress } from 'ethers';
+import { isAddress } from 'ethers';
 import { Journal, KeyedLock, setAside } from './journal.js';
 import { receiptFromWire, requestFromWire, serveResultFromWire, serveUsageFromWire, type ReceiptWire, type ServeResult, type ServeUsage, type ServiceRequestWire } from './wire.js';
 
@@ -119,6 +119,29 @@ type Entry =
   | { type: 'missed'; digests: string[] }
   | { type: 'summary'; summary: EpochSummary; batches: BatchRecord[] };
 
+export interface SellerReceiptActivitySnapshot {
+  readonly epoch: number;
+  readonly pruned: boolean;
+  readonly receipts: readonly SellerReceiptActivity[];
+}
+
+export interface SellerReceiptActivity {
+  readonly requestDigest: string;
+  readonly completedAt: number;
+  readonly serviceId: string;
+  readonly subscriptionId: string;
+  readonly budgetIndex: number;
+  readonly buyer?: string;
+  readonly units: string;
+  readonly valueWei: string;
+  readonly state: ReceiptState;
+  readonly tx?: string;
+  readonly counted?: bigint;
+  readonly fault?: string;
+}
+
+const ACTIVITY_LIMIT = 200;
+
 interface CallState {
   call: ServedCall;
   state: ReceiptState;
@@ -207,31 +230,29 @@ export class SellerLedger {
     return [...this.calls.values()].filter((c) => c.state === state && (epoch === undefined || c.call.epoch === epoch)).map((c) => c.call);
   }
 
-  /** Bounded activity view of receipts. No request body, result, signature or peer data. */
-  activity(epoch: number) {
-    if (this.summaries.has(epoch)) return { epoch, pruned: true, calls: [] };
-    const calls = [...this.calls.values()]
+  /** Newest retained receipt states from one epoch. */
+  activitySnapshot(epoch: number): SellerReceiptActivitySnapshot {
+    if (this.summaries.has(epoch)) return { epoch, pruned: true, receipts: [] };
+    const receipts = [...this.calls.values()]
       .filter(row => row.call.epoch === epoch)
       .reverse()
       .sort((a, b) => b.call.receipt.completedAt - a.call.receipt.completedAt)
-      .slice(0, 200)
+      .slice(0, ACTIVITY_LIMIT)
       .map(({ call, state, fault, counted, tx }) => ({
-        callId: call.requestDigest,
-        at: call.receipt.completedAt,
+        requestDigest: call.requestDigest,
+        completedAt: call.receipt.completedAt,
         serviceId: call.request.serviceId,
         subscriptionId: call.subscriptionId,
         budgetIndex: call.budgetIndex,
-        buyer: call.buyer ?? null,
-        units: Number(call.receipt.units),
-        value: call.receipt.valueWei,
-        valueTrac: formatEther(call.receipt.valueWei),
+        buyer: call.buyer,
+        units: call.receipt.units,
+        valueWei: call.receipt.valueWei,
         state,
-        tx: state === 'landed' ? tx ?? null : null,
-        counted: counted?.toString() ?? null,
-        countedTrac: counted === undefined ? null : formatEther(counted),
-        ...(state === 'refused' && fault !== undefined ? { fault } : {}),
+        tx,
+        counted,
+        fault,
       }));
-    return { epoch, pruned: false, calls };
+    return { epoch, pruned: false, receipts };
   }
 
   pendingBatches(): BatchRecord[] {
