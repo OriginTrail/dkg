@@ -15,8 +15,8 @@
  * envelope as too old.
  *
  * So the agent keeps such a share here, by its operation id, for what it owes:
- *  - `holder`: the share reached no peer at all, or only Cores that refused
- *    it. Any connected Core that takes it settles this; the others then pull
+ *  - `holder`: the share reached no peer at all, or no Core confirmed
+ *    application. Any connected Core that takes it settles this; the others then pull
  *    it from that Core.
  *  - `owner`: the graph's owner, on another node, did not get it. The owner
  *    needs the share itself, not a pulled copy, because only the share carries
@@ -112,7 +112,7 @@ export interface OwedPublicShareInput<S> {
   readonly signedAt: number;
   /** What signs `message` again; opaque here. */
   readonly signer: S;
-  /** The share reached no peer at all, or only Cores that refused it. */
+  /** The share reached no peer at all, or no Core confirmed application. */
   readonly holder: boolean;
   /** The graph's owner, on another node, did not get the share. */
   readonly owner: boolean;
@@ -364,13 +364,15 @@ export class OwedPublicShares<S> {
   async #pass(generation: number): Promise<void> {
     const now = this.#now();
     const expired = new DroppedShares();
+    const ownerOnlyExpired = new DroppedShares();
     for (const share of this.#shares.values()) {
       if (now - share.createdAt < OWED_PUBLIC_SHARE_TTL_MS) continue;
       this.#shares.delete(share.shareOperationId);
-      expired.add(share);
+      (share.holder ? expired : ownerOnlyExpired).add(share);
     }
     const warn = (message: string) => this.#ports.logWarn(message);
     expired.flush(warn, `given up after ${OWED_PUBLIC_SHARE_TTL_MS / 60_000} min`);
+    ownerOnlyExpired.flush(message => this.#ports.logInfo(message), `given up after ${OWED_PUBLIC_SHARE_TTL_MS / 60_000} min`);
     this.#droppedForRoom.flush(warn, 'dropped to make room for newer owed shares');
     const lookups: PassLookups = { publicGraphs: new Map(), owners: new Map(), unreadableLogged: new Set() };
     // A share that reached nobody goes first. Within each kind the share tried

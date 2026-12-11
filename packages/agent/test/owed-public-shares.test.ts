@@ -563,8 +563,8 @@ describe('the store of owed shares', () => {
     expect(h.warnings[0]).toMatch(/; and 2 more$/);
     h.clock.now += OWED_PUBLIC_SHARE_TTL_MS;
     await h.store.tick();
-    expect(h.warnings).toHaveLength(2);
-    expect(h.warnings[1]).toMatch(new RegExp(`^${OWED_PUBLIC_SHARES_MAX} SWM shares given up after 30 min`));
+    expect(h.warnings).toHaveLength(1);
+    expect(h.infos).toContainEqual(expect.stringMatching(new RegExp(`^${OWED_PUBLIC_SHARES_MAX} SWM shares given up after 30 min`)));
     expect(h.store.size).toBe(0);
   });
 
