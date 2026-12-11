@@ -69,7 +69,7 @@ function buildTurnCtx(body: unknown, agent: Record<string, any>, requestAgentAdd
 }
 
 describe('/api/memory/turn route', () => {
-  it('writes lifecycle-backed turns in the authenticated agent lane', async () => {
+  it.each([undefined, 'wm'])('writes layer %s only to the authenticated WM lane', async (layer) => {
     const requestAgentAddress = '0x00000000000000000000000000000000000000aa';
     const create = vi.fn(async (
       _contextGraphId: string,
@@ -92,6 +92,7 @@ describe('/api/memory/turn route', () => {
     const { ctx, res } = buildTurnCtx({
       contextGraphId: 'cg',
       markdown: '# Agent lane turn',
+      layer,
       subGraphName: 'team-memory',
       turnId: 'turn-1',
     }, agent, requestAgentAddress);
@@ -100,6 +101,7 @@ describe('/api/memory/turn route', () => {
 
     expect(res.statusCode).toBe(200);
     const body = JSON.parse(res.body);
+    expect(body.layer).toBe('wm');
     expect(body.graph).toBe(`graph:${requestAgentAddress}:team-memory`);
     expect(create).toHaveBeenCalledWith(
       'cg',
@@ -155,4 +157,18 @@ describe('/api/memory/turn route', () => {
     });
     expect(write).not.toHaveBeenCalled();
   });
+  it.each(['swm', 'vm', null, 'shared'])('rejects layer %s before file or lifecycle writes', async layer => {
+    const address = '0x00000000000000000000000000000000000000aa';
+    const create = vi.fn(); const write = vi.fn();
+    const agent = { peerId: 'peer', contextGraphExists: async () => true,
+      listContextGraphs: async () => [{ id: 'cg', subscribed: true, synced: true }],
+      assertion: { create, write } };
+    const { ctx, res } = buildTurnCtx({ contextGraphId: 'cg', markdown: '# Turn', layer }, agent, address);
+    await handleMemoryRoutes(ctx);
+    expect(res.statusCode).toBe(400);
+    expect(JSON.parse(res.body).error).toContain('only supports layer:"wm"');
+    expect(ctx.fileStore.put).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled(); expect(write).not.toHaveBeenCalled();
+  });
+
 });
