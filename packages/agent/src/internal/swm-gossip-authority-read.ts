@@ -19,7 +19,7 @@
 import type { Logger, OperationContext } from '@origintrail-official/dkg-core';
 import type { GossipSession } from '../gossip-session.js';
 import { isUnansweredChainReadAuthorityDecision } from './context-graph-authority/unanswered-authority-read.js';
-import { sharedMemoryAdmissionFailsClosed, sharedMemoryAdmissionError, type SwmReadAdmission } from '../swm-read-admission.js';
+import { sharedMemoryAdmissionAllowed, type SwmReadAdmission } from '../swm-read-admission.js';
 import {
   describeSharedMemoryAuthorityWait,
   sharedMemoryAuthorityWaitsOf,
@@ -54,11 +54,9 @@ export class SharedMemoryGossipAuthorityRead {
       if (admission.source === 'read-authority' && isUnansweredChainReadAuthorityDecision(admission.decision)) {
         const { source, reason, dependency } = admission.decision;
         this.#unanswered = `${source}/${reason}/${dependency}`;
-      } else if (admission.source !== 'read-authority' && !sharedMemoryAdmissionFailsClosed(admission)) {
-        throw sharedMemoryAdmissionError(this.contextGraphId, admission);
       }
     }
-    return admission.outcome === 'allowed';
+    return sharedMemoryAdmissionAllowed(this.contextGraphId, admission);
   }
 
   /** The member intent this check started for has been withdrawn. */

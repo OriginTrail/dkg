@@ -77,6 +77,18 @@ export function sharedMemoryAdmissionFailsClosed(admission: SwmReadAdmission): b
     || (admission.source === 'confirmed-metadata' && admission.confirmation.source === 'chain-proof'));
 }
 
+/** Legacy boolean policy, stricter when the caller supplied read authority. */
+export function sharedMemoryAdmissionAllowed(contextGraphId: string, admission: SwmReadAdmission,
+  options: { readonly callerSuppliedReadAuthority?: boolean } = {},
+): boolean {
+  if (admission.outcome === 'unavailable' && admission.source === 'read-authority'
+    && !options.callerSuppliedReadAuthority) return false;
+  if (admission.outcome === 'unavailable' && !sharedMemoryAdmissionFailsClosed(admission)) {
+    throw sharedMemoryAdmissionError(contextGraphId, admission);
+  }
+  return admission.outcome === 'allowed';
+}
+
 /** Boolean/query adapters choose error presentation without discarding the evidence. */
 export function sharedMemoryAdmissionError(contextGraphId: string,
   admission: Extract<SwmReadAdmission, { outcome: 'unavailable' }>,
