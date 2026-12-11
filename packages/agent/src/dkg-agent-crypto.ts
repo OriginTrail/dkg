@@ -1,3 +1,4 @@
+import { projectMemberAgents } from './internal/local-private-member.js';
 // SPDX-License-Identifier: Apache-2.0
 /**
  * Workspace-encryption / sender-key subsystem extracted from dkg-agent.ts as
@@ -562,25 +563,9 @@ export class WorkspaceCryptoMethods extends DKGAgentBase {
     options: { signal?: AbortSignal } = {},
   ): Promise<string[] | null> {
 
-    const seen = new Set<string>();
-    const agents: string[] = [];
     const meta = await this.getCgMeta(contextGraphId, { signal: options.signal });
-    if (meta.allowedAgents.length === 0 && meta.participantAgents.length === 0) {
-      return null; // no projected agent gate ⇒ hard-deny at the recovery gate
-    }
-    const revoked = new Set(meta.revokedAgents.map((addr) => addr.toLowerCase()));
-    const add = (value: string | undefined) => {
-      if (!value || !ethers.isAddress(value)) return;
-      const checksum = ethers.getAddress(value);
-      const key = checksum.toLowerCase();
-      if (revoked.has(key)) return;
-      if (seen.has(key)) return;
-      seen.add(key);
-      agents.push(checksum);
-    };
-    for (const agent of meta.allowedAgents) add(agent);
-    for (const agent of meta.participantAgents) add(agent);
-    return agents;
+    if (meta.allowedAgents.length === 0 && meta.participantAgents.length === 0) return null;
+    return projectMemberAgents([...meta.allowedAgents, ...meta.participantAgents], meta.revokedAgents);
   }
 
   /**

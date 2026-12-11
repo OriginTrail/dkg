@@ -96,6 +96,7 @@ describe('private root SWM on the legacy member lane (#2858)', () => {
       curators: [],
       creators: [],
       revokedAgents: [],
+      participantIdentityIds: [],
       ...overrides,
     };
   }
@@ -322,6 +323,86 @@ describe('private root SWM on the legacy member lane (#2858)', () => {
   });
 
   it.each([
+    ['legacy', { legacyAllowed: true }, true],
+    ['member-root-fallback', {}, true],
+    ['blocked', { meta: meta({ allowedAgents: [OTHER] }) }, false],
+    ['catalog-active', { state: 'catalog-active', meta: meta({ allowedAgents: [OTHER] }) }, false],
+  ] as const)('uses the same %s decision for ordinary on-connect recovery and apply', async (_kind, setup, includeRootScope) => {
+    const reads = stubAuthority(setup as never);
+    const host = agent as unknown as { canApplyLegacySharedMemoryForScopeV1(id: string): Promise<boolean>; canUseLegacySharedMemorySyncForContextGraphV1(id: string): Promise<boolean> };
+    await expect(host.canApplyLegacySharedMemoryForScopeV1(PRIVATE_CG)).resolves.toBe(includeRootScope);
+    await expect(host.canUseLegacySharedMemorySyncForContextGraphV1(PRIVATE_CG)).resolves.toBe(includeRootScope);
+    const handler = internals.getOrCreateSharedMemoryHandler() as unknown as { legacyApplyAllowedOracle(id: string, scope: null): Promise<boolean> };
+    await expect(handler.legacyApplyAllowedOracle(PRIVATE_CG, null)).resolves.toBe(includeRootScope);
+    const recoverPrivateTarget = vi.fn(async (_input: { includeRootScope: boolean }) => ({
+      insertedDataQuads: 0, insertedMetaQuads: 0, droppedDataTriples: 0, completed: true,
+    }));
+    vi.spyOn(internals, 'createSwmTargetExecutorSessionV1').mockReturnValue({ recoverPrivateTarget });
+    vi.spyOn(internals, 'runContextGraphSyncWithBackpressure').mockImplementation(async (...args: unknown[]) => (args[4] as () => Promise<unknown>)());
+    const execution = await agent.syncSharedMemoryFromPeerDetailedExecution(PEER, [PRIVATE_CG], {
+      sharedMemorySyncPlan: { targets: [{ contextGraphId: PRIVATE_CG, lane: 'ordinary-private' }] },
+    });
+    expect(execution.kind).toBe('ordinary-shared-memory');
+    expect(execution.shared.failedPeers).toBe(0);
+    expect(recoverPrivateTarget).toHaveBeenCalledOnce();
+    expect(recoverPrivateTarget.mock.calls[0][0]).toMatchObject({ includeRootScope });
+    expect(reads.transport).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('normalizes DID members across consumers (bare alias present=%s)', async aliasPresent => {
+    const DID = `did:dkg:agent:${LOCAL}`;
+    stubAuthority({ meta: meta({ allowedAgents: aliasPresent ? [DID, LOCAL] : [DID], participantAgents: [OTHER], revokedAgents: [`did:dkg:agent:${OTHER}`] }) });
+    const host = agent as unknown as {
+      getLocalMetadataMemberRecoveryGate(id: string): Promise<string[]>;
+      getPrivateContextGraphParticipants(id: string): Promise<string[]>;
+      getContextGraphParticipantAgentAddresses(id: string): Promise<string[]>;
+      curatorDidMatchesChecksumAgent(value: string, address: string): boolean;
+    };
+    await expect(internals.rfc64PrivateRootSwmOnLegacyLaneV1(PRIVATE_CG)).resolves.toBe(true);
+    await expect(host.getLocalMetadataMemberRecoveryGate(PRIVATE_CG)).resolves.toEqual([LOCAL]);
+    await expect(host.getPrivateContextGraphParticipants(PRIVATE_CG)).resolves.toEqual([LOCAL]);
+    await expect(host.getContextGraphParticipantAgentAddresses(PRIVATE_CG)).resolves.toEqual([LOCAL]);
+    expect(host.curatorDidMatchesChecksumAgent(LOCAL, LOCAL)).toBe(true);
+    expect(host.curatorDidMatchesChecksumAgent(DID, LOCAL)).toBe(true);
+  });
+
+  it.each(['bare-first', 'DID-only', 'checksum-first', 'foreign-then-bare', 'foreign-then-mixed-DID'] as const)('preserves invite and rename authorization for %s curator metadata', async spelling => {
+    const wallet = '0xabcdefabcdefabcdefabcdefabcdefabcdefabcd';
+    const checksum = '0x' + wallet.slice(2).toUpperCase();
+    const did = `did:dkg:agent:${wallet}`;
+    const curators = spelling === 'bare-first' ? [wallet, did]
+      : spelling === 'DID-only' ? [did]
+      : spelling === 'foreign-then-bare' ? [`did:dkg:agent:${OTHER}`, wallet]
+      : spelling === 'foreign-then-mixed-DID' ? [`did:dkg:agent:${OTHER}`, `did:dkg:agent:${checksum}`]
+      : [`did:dkg:agent:${checksum}`, did];
+    stubAuthority({ meta: meta({ curators }) });
+    const before = internals.defaultAgentAddress; internals.defaultAgentAddress = wallet;
+    vi.spyOn(agent, 'peerId', 'get').mockReturnValue('12D3KooWGNPd8FXsAzBt4iK8UiF4znPKnCEvA459JiQpB5BfM5hU');
+    vi.spyOn(agent, 'contextGraphExists').mockResolvedValue(true);
+    vi.spyOn(agent, 'getContextGraphAllowedPeers').mockResolvedValue([agent.peerId]);
+    vi.spyOn(agent, 'isPrivateContextGraph').mockResolvedValue(false);
+    try {
+      expect(await agent.getContextGraphCurator(PRIVATE_CG)).toBe(curators[spelling.startsWith('foreign-') ? 1 : 0]);
+      await expect(agent.inviteToContextGraph(PRIVATE_CG, agent.peerId, wallet)).resolves.toBeUndefined();
+      await expect(agent.renameContextGraph(PRIVATE_CG, 'Mixed curator aliases', wallet)).resolves.toBeUndefined();
+      await expect(agent.renameContextGraph(PRIVATE_CG, 'Node owner')).resolves.toBeUndefined();
+      await expect(agent.inviteToContextGraph(PRIVATE_CG, agent.peerId, OTHER)).rejects.toThrow('Only the context graph creator');
+      await expect(agent.renameContextGraph(PRIVATE_CG, 'Not owned', OTHER)).rejects.toThrow('Only the context graph creator');
+      expect(agent.isCallerOrNodeOwner(`did:dkg:agent:${agent.peerId}`)).toBe(true);
+      expect(agent.isCallerOrNodeOwner(`did:dkg:agent:${agent.peerId.toLowerCase()}`)).toBe(false);
+    } finally { internals.defaultAgentAddress = before; }
+  });
+
+  it('rechecks authority after an admitted membership result resumes at the scope boundary', async () => {
+    stubAuthority({});
+    vi.spyOn(internals, 'resolvePrivateRootSwmLegacyLaneV1').mockImplementation(async () => {
+      vi.mocked(internals.resolveRfc64AcceptedCompatibilityAuthorityV1).mockReturnValue({});
+      return { outcome: 'allowed' };
+    });
+    await expect(agent.canApplyLegacySharedMemoryForScopeV1(PRIVATE_CG)).resolves.toBe(false);
+  });
+
+  it.each([
     [false, true, true],
     [false, false, false],
     [true, false, true],
@@ -334,7 +415,7 @@ describe('private root SWM on the legacy member lane (#2858)', () => {
       .mockReturnValue(receiverAuthority('catalog-blocked'));
     vi.spyOn(internals, 'rfc64LegacySwmGossipAllowedForContextGraph')
       .mockReturnValue(legacySwmAllowed);
-    vi.spyOn(internals, 'rfc64PrivateRootSwmOnLegacyLaneV1').mockResolvedValue(onLane);
+    vi.spyOn(internals, 'resolvePrivateRootSwmLegacyLaneV1').mockResolvedValue({ outcome: onLane ? 'allowed' : 'denied' });
     const recoverPrivateTarget = vi.fn(async (_input: { includeRootScope: boolean }) => ({}));
     vi.spyOn(internals, 'createSwmTargetExecutorSessionV1')
       .mockReturnValue({ recoverPrivateTarget });

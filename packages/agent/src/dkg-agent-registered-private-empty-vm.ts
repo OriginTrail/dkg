@@ -7,7 +7,7 @@ import { resolveChainFinalityConfirmationsV1 } from './chain-finality-confirmati
 import {
   contextGraphReadAuthorityDependencyOf,
   unavailableContextGraphReadAuthorityDecision,
-  type ContextGraphReadAuthorityDecision,
+  type ContextGraphSubscriptionAdmission,
 } from './context-graph-read-authority.js';
 import {
   attemptRegisteredPrivateEmptyVmV1,
@@ -30,17 +30,17 @@ export type InspectedContextGraphReadinessV1 =
   | {
       readonly kind: 'current';
       readonly metadata: ContextGraphReadinessMetadataV1;
-      readonly authority: ContextGraphReadAuthorityDecision;
+      readonly authority: ContextGraphSubscriptionAdmission;
     }
   | {
       readonly kind: 'invalidated';
-      readonly authority: ContextGraphReadAuthorityDecision;
+      readonly authority: ContextGraphSubscriptionAdmission;
     };
 
 export type ProvenRegisteredPrivateEmptyVmInspectionV1 = {
   readonly kind: 'current';
   readonly metadata: { readonly kind: 'confirmed'; readonly accessPolicy: 'private' };
-  readonly authority: ContextGraphReadAuthorityDecision & {
+  readonly authority: ContextGraphSubscriptionAdmission & {
     readonly outcome: 'allowed';
     readonly source: 'registered-chain';
     readonly onChainId: bigint;
@@ -62,7 +62,7 @@ export interface PreparedPrivateEmptyVmReadinessV1 {
 
 /** One canonical policy owner for deciding whether the zero-VM exception applies. */
 export function isRegisteredPrivateEmptyVmReadinessCandidateV1(
-  authority: ContextGraphReadAuthorityDecision,
+  authority: ContextGraphSubscriptionAdmission,
   callerAgentAddress: string | undefined,
 ): callerAgentAddress is string {
   return authority.outcome === 'allowed'
@@ -176,7 +176,7 @@ export class RegisteredPrivateEmptyVmMethods extends DKGAgentBase {
         }
       }
     }
-    const authority: ContextGraphReadAuthorityDecision =
+    const authority: ContextGraphSubscriptionAdmission =
       await this.resolveContextGraphSubscriptionBootstrapAuthority(contextGraphId, {
         callerAgentAddress: input.callerAgentAddress,
         allowSubscriptionFallback: false,

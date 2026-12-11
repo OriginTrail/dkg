@@ -1,3 +1,4 @@
+import { decodeWorkspaceGossipMessage, type WorkspaceGossipDecodeResult } from './workspace-gossip-decoding.js';
 import type { TripleStore, Quad } from '@origintrail-official/dkg-storage';
 import {
   deleteByPatternWithoutCount,
@@ -12,9 +13,6 @@ import {
   type DurableRootAtomicCompanionResolver,
 } from './durable-root-atomic-companion.js';
 import {
-  decodeGossipEnvelope,
-  decodeEncryptedWorkspacePayload,
-  decodeSwmSenderKeyMessage as decodeSwmSenderKeyMessageWire,
   decryptWorkspacePayload,
   decodeWorkspacePublishRequest,
   computeGossipSigningPayload,
@@ -24,12 +22,10 @@ import {
   validateSubGraphName,
   GOSSIP_ENVELOPE_FRESHNESS_MS,
   GOSSIP_ENVELOPE_VERSION,
-  ENCRYPTED_WORKSPACE_ENVELOPE_TYPE,
   GOSSIP_TYPE_WORKSPACE_PUBLISH,
   GOSSIP_TYPE_WORKSPACE_PUBLISH_CHUNKED,
-  SWM_SENDER_KEY_MESSAGE_TYPE,
 } from '@origintrail-official/dkg-core';
-import type { EncryptedWorkspacePayloadMsg, GossipEnvelopeMsg, OperationContext, SwmSenderKeyMessageMsg, WorkspaceCASConditionMsg, WorkspacePublishRequestMsg, WorkspaceRecipientEncryptionKey } from '@origintrail-official/dkg-core';
+import type { EncryptedWorkspacePayloadMsg, GossipEnvelopeMsg, OperationContext, SwmSenderKeyMessageMsg, WorkspaceCASConditionMsg, WorkspaceRecipientEncryptionKey } from '@origintrail-official/dkg-core';
 import { ethers } from 'ethers';
 import { validateCanonicalGraphScopedKnowledgeAssetPayload } from './validation.js';
 import { assertNoReceivedProtocolMetadata } from './protocol-metadata.js';
@@ -59,14 +55,6 @@ import {
   withRpcUsageSite,
 } from '@origintrail-official/dkg-chain';
 
-interface WorkspaceGossipDecodeResult {
-  request?: WorkspacePublishRequestMsg;
-  envelope?: GossipEnvelopeMsg;
-  signedPayload: Uint8Array;
-  encryptedPayload?: EncryptedWorkspacePayloadMsg;
-  senderKeyMessage?: SwmSenderKeyMessageMsg;
-  encrypted: boolean;
-}
 
 export type WorkspaceSenderKeyDecryptor = (
   message: SwmSenderKeyMessageMsg,
@@ -1047,7 +1035,7 @@ export class SharedMemoryHandler {
     let decoded: WorkspaceGossipDecodeResult;
     try {
       onPhase?.('decode', 'start');
-      decoded = this.decodeWorkspaceGossipMessage(data);
+      decoded = decodeWorkspaceGossipMessage(data);
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       this.log.warn(ctx, `SWM write rejected: protobuf decode failed: ${reason}`);
@@ -1072,20 +1060,21 @@ export class SharedMemoryHandler {
     ): SwmWriteDecision => ({ applied: false, kind, ...(reason === undefined ? {} : { reason }) });
     let verifiedLifecycleFields: SharedMemoryLifecycleFields | undefined;
     try {
+      switch (decoded.kind) {
+        case 'host-chunk': {
+          const reason = `chunked envelope for context graph "${decoded.envelope.contextGraphId}" is for host-mode ingest`;
+          this.log.debug(ctx, `SWM write skipped: ${reason}`);
+          return { applied: false, reason, retryable: false };
+        }
+        case 'publish': break;
+        default: { const unreachable: never = decoded; return unreachable; }
+      }
       const { envelope, signedPayload } = decoded;
       let request = decoded.request;
       let contextGraphId = request?.contextGraphId ?? decoded.senderKeyMessage?.contextGraphId ?? envelope?.contextGraphId;
       if (!contextGraphId) {
         const reason = 'missing context graph id';
         this.log.warn(ctx, `SWM write rejected: ${reason}`);
-        return { applied: false, reason, retryable: false };
-      }
-      // An LU-11 chunk envelope feeds host-mode ingest, which verifies it
-      // elsewhere. A member receives it on the same topic and has nothing to
-      // apply from it.
-      if (envelope?.type === GOSSIP_TYPE_WORKSPACE_PUBLISH_CHUNKED) {
-        const reason = `chunked envelope for context graph "${contextGraphId}" is for host-mode ingest`;
-        this.log.debug(ctx, `SWM write skipped: ${reason}`);
         return { applied: false, reason, retryable: false };
       }
 
@@ -1889,78 +1878,6 @@ export class SharedMemoryHandler {
     }
   }
 
-  private decodeWorkspaceGossipMessage(data: Uint8Array): WorkspaceGossipDecodeResult {
-    let envelope: GossipEnvelopeMsg | undefined;
-    try {
-      envelope = decodeGossipEnvelope(data);
-    } catch {
-      // Legacy raw workspace messages are still valid for non-agent-gated CGs.
-    }
-    if (
-      envelope?.version === GOSSIP_ENVELOPE_VERSION &&
-      envelope.type === GOSSIP_TYPE_WORKSPACE_PUBLISH &&
-      envelope.payload &&
-      envelope.payload.length > 0
-    ) {
-      const signedPayload = new Uint8Array(envelope.payload);
-      const encryptedPayload = this.decodeEncryptedWorkspacePayload(signedPayload);
-      const senderKeyMessage = encryptedPayload ? undefined : this.decodeSwmSenderKeyMessage(signedPayload);
-      return {
-        request: encryptedPayload || senderKeyMessage ? undefined : decodeWorkspacePublishRequest(signedPayload),
-        envelope,
-        signedPayload,
-        encryptedPayload,
-        senderKeyMessage,
-        encrypted: encryptedPayload !== undefined || senderKeyMessage !== undefined,
-      };
-    }
-    // OT-RFC-38 LU-11 chunked curated publish envelope. The payload is
-    // `[32-byte batchId][ciphertext]` and is NEVER a WorkspacePublishRequest
-    // — pre-LU-11 cores would (correctly) drop this in the legacy decoder.
-    // We surface it here as `signedPayload = envelope.payload` so the
-    // chunked-aware ingest path can run its own [batchId|ct] split AND so
-    // `verifyHostModeEnvelopeAuthority` can pick the V2 signing helper
-    // via the envelope's `type` discriminator. `request` stays undefined
-    // — callers MUST inspect `envelope.type` before treating
-    // `signedPayload` as a publish request.
-    if (
-      envelope?.version === GOSSIP_ENVELOPE_VERSION &&
-      envelope.type === GOSSIP_TYPE_WORKSPACE_PUBLISH_CHUNKED &&
-      envelope.payload &&
-      envelope.payload.length > 0
-    ) {
-      return {
-        request: undefined,
-        envelope,
-        signedPayload: new Uint8Array(envelope.payload),
-        encrypted: true,
-      };
-    }
-    return {
-      request: decodeWorkspacePublishRequest(data),
-      signedPayload: data,
-      encrypted: false,
-    };
-  }
-
-  private decodeEncryptedWorkspacePayload(payload: Uint8Array): EncryptedWorkspacePayloadMsg | undefined {
-    try {
-      const encrypted = decodeEncryptedWorkspacePayload(payload);
-      return encrypted.type === ENCRYPTED_WORKSPACE_ENVELOPE_TYPE ? encrypted : undefined;
-    } catch {
-      return undefined;
-    }
-  }
-
-  private decodeSwmSenderKeyMessage(payload: Uint8Array): SwmSenderKeyMessageMsg | undefined {
-    try {
-      const message = decodeSwmSenderKeyMessageWire(payload);
-      return message.type === SWM_SENDER_KEY_MESSAGE_TYPE ? message : undefined;
-    } catch {
-      return undefined;
-    }
-  }
-
   private async decryptEncryptedWorkspacePayload(
     encrypted: EncryptedWorkspacePayloadMsg,
     contextGraphId: string,
@@ -2026,7 +1943,7 @@ export class SharedMemoryHandler {
     const ctx = createOperationContext('share');
     let decoded: WorkspaceGossipDecodeResult;
     try {
-      decoded = this.decodeWorkspaceGossipMessage(rawBytes);
+      decoded = decodeWorkspaceGossipMessage(rawBytes);
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       return { accepted: false, reasonCode: 'DECODE_FAILED', reason: `decode failed: ${reason}` };

@@ -1,3 +1,5 @@
+import { sharedMemoryExecutionFromTestConvenienceMethods } from './_helpers/shared-memory-execution.js';
+import { catchupReadinessResult } from './_helpers/catchup-readiness-fixtures.js';
 // The daemon's subscribe job awaits `catchupRunner.run(...)` in a
 // fire-and-forget async IIFE with no timeout of its own. `close()` terminates
 // the Worker, and a terminated worker emits 'exit' — never 'error' — so before
@@ -9,6 +11,7 @@
 // spawning a real thread: nesting a real worker inside vitest's multi-file pool
 // does not boot reliably, and the contract under test is this file's own
 // handler wiring, not Node's (documented) 'exit'-on-terminate behaviour.
+import { swmAdmissionFixture } from './helpers/swm-admission-fixture.js';
 import { describe, expect, it, vi } from 'vitest';
 import type { DKGAgent } from '@origintrail-official/dkg-agent';
 import { PROTOCOL_NETWORK_IDENTITY, PROTOCOL_SYNC_POOLED } from '@origintrail-official/dkg-core';
@@ -75,7 +78,10 @@ const { Rfc64SwmRecoveryTargetRevokedErrorV1 } = await import(
   '@origintrail-official/dkg-agent/dist/dkg-agent-rfc64-swm-recovery-runtime.js'
 );
 
-const stubAgent = {} as unknown as DKGAgent;
+const stubAgent = { createSharedMemoryCatchupSession: RealDKGAgent.prototype.createSharedMemoryCatchupSession,
+      resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => ({ active: true, lane: 'selected-public' }),
+      canUseLegacySharedMemorySyncForContextGraphV1: async () => false,
+      syncSharedMemoryFromPeerDetailedExecution: sharedMemoryExecutionFromTestConvenienceMethods, prepareContextGraphCatchupMetadata: async () => 'already-confirmed' } as unknown as DKGAgent;
 
 /** Fail fast on a regression: an unsettled run must not burn the test timeout. */
 function withinTick<T>(promise: Promise<T>): Promise<T | 'still-pending'> {
@@ -86,6 +92,23 @@ function withinTick<T>(promise: Promise<T>): Promise<T | 'still-pending'> {
 }
 
 describe('WorkerCatchupRunner lifecycle', () => {
+  it('prepares on the host before dispatch and never clones its admission evidence into the worker', async () => {
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const prepare = vi.fn(async () => { await held; return 'already-confirmed' as const; });
+    const runner = createCatchupRunner({ ...stubAgent, prepareContextGraphCatchupMetadata: prepare });
+    const authority = { outcome: 'allowed', grantScope: 'public', source: 'system', reason: 'test', metadataBootstrap: 'eligible' } as const;
+    const run = runner.run({ contextGraphId: 'cg-preparation', includeSharedMemory: false, admissionAuthority: authority });
+    expect(prepare).toHaveBeenCalledWith('cg-preparation', authority, expect.any(AbortSignal));
+    expect(workerControl.state.posted).toEqual([]);
+    release(); await new Promise(resolve => setImmediate(resolve));
+    const message = workerControl.state.posted[0] as { runId: number; request: Record<string, unknown> };
+    expect(message.request.contextGraphId).toBe('cg-preparation');
+    expect(message.request).not.toHaveProperty('admissionAuthority');
+    workerControl.FakeWorker.emitToRunner({ type: 'run-result', runId: message.runId, result: catchupReadinessResult() });
+    await run; await runner.close();
+  });
+
   it('starts the worker with the environment that keeps the native addon out of the thread', async () => {
     const runner = createCatchupRunner(stubAgent);
     expect(workerControl.state.options?.env?.WS_NO_BUFFER_UTIL).toBe('1');
@@ -95,6 +118,7 @@ describe('WorkerCatchupRunner lifecycle', () => {
   it('rejects an in-flight run when the worker exits instead of leaving it pending forever', async () => {
     const runner = createCatchupRunner(stubAgent);
     const run = runner.run({ contextGraphId: 'cg-hang', includeSharedMemory: false });
+    await new Promise(resolve => setImmediate(resolve));
     const settled = run.then(() => 'resolved' as const, (error: Error) => error);
 
     // The run was dispatched and is awaiting a `run-result` that will never come.
@@ -113,7 +137,7 @@ describe('WorkerCatchupRunner lifecycle', () => {
     // per daemon, and `postMessage` to a dead worker neither throws nor
     // delivers, so without the latch every LATER subscribe hung too.
     const runner = createCatchupRunner(stubAgent);
-    await runner.close();
+    workerControl.FakeWorker.emitEvent('exit', 1);
     const postedBeforeLaterRun = workerControl.state.posted.length;
 
     const later = runner.run({ contextGraphId: 'cg-later', includeSharedMemory: false })
@@ -124,6 +148,7 @@ describe('WorkerCatchupRunner lifecycle', () => {
     expect((outcome as Error).message).toContain('exited');
     // …and it must not have queued work onto the dead worker.
     expect(workerControl.state.posted).toHaveLength(postedBeforeLaterRun);
+    await runner.close();
   });
 
   it('latches a worker `error` for the in-flight run AND every later one', async () => {
@@ -136,6 +161,7 @@ describe('WorkerCatchupRunner lifecycle', () => {
     const runner = createCatchupRunner(stubAgent);
     const inFlight = runner.run({ contextGraphId: 'cg-crash', includeSharedMemory: false })
       .then(() => 'resolved' as const, (error: Error) => error);
+    await new Promise(resolve => setImmediate(resolve));
     expect(workerControl.state.posted).toHaveLength(1);
 
     workerControl.FakeWorker.emitEvent('error', new Error('boom'));
@@ -157,16 +183,18 @@ describe('WorkerCatchupRunner lifecycle', () => {
   it('rejects every pending run exactly once', async () => {
     const runner = createCatchupRunner(stubAgent);
     const first = runner.run({ contextGraphId: 'cg-a', includeSharedMemory: false })
-      .then(() => 'resolved' as const, () => 'rejected' as const);
+      .then(() => 'resolved' as const, (error: Error) => error);
     const second = runner.run({ contextGraphId: 'cg-b', includeSharedMemory: true })
-      .then(() => 'resolved' as const, () => 'rejected' as const);
+      .then(() => 'resolved' as const, (error: Error) => error);
 
+    await vi.waitFor(() => expect(workerControl.state.posted).toHaveLength(2));
+    expect(workerControl.state.posted).toEqual([expect.objectContaining({ type: 'run' }), expect.objectContaining({ type: 'run' })]);
     await runner.close();
     // A second close (or a late 'error' after 'exit') must not double-settle.
     await runner.close();
 
     await expect(withinTick(Promise.all([first, second])))
-      .resolves.toEqual(['rejected', 'rejected']);
+      .resolves.toEqual([expect.objectContaining({ message: expect.stringContaining('exited') }), expect.objectContaining({ message: expect.stringContaining('exited') })]);
   });
 });
 
@@ -189,6 +217,15 @@ describe('WorkerCatchupRunner agent bridge', () => {
     const calls: Record<string, unknown[][]> = { durable: [], shared: [], selectedShared: [] };
     let resolutionCalls = 0;
     const agent = {
+      createSharedMemoryCatchupSession: RealDKGAgent.prototype.createSharedMemoryCatchupSession,
+      resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => ({ active: true, lane: 'selected-public' }),
+      canUseLegacySharedMemorySyncForContextGraphV1: async () => false,
+      syncSharedMemoryFromPeerDetailedExecution: sharedMemoryExecutionFromTestConvenienceMethods,
+      prepareContextGraphCatchupMetadata: async () => 'already-confirmed',
+      attemptDurableSyncFromPeer: async (...args: unknown[]) => {
+        calls.durable.push(args);
+        return { kind: 'attempted', result: {} };
+      },
       isPrivateContextGraph: async () => false,
       resolveSyncPeerWithProvenance: async () => {
         resolutionCalls += 1;
@@ -607,13 +644,12 @@ describe('WorkerCatchupRunner agent bridge', () => {
   it('falls back to legacy SWM catch-up when the kill switch restores legacy transfer', async () => {
     const rawReceiverAuthority = vi.fn(() => ({ legacySyncAllowed: false }));
     const { agent, calls } = bridgeAgent({
-      config: { rfc64CatalogExecutionPlan: { killSwitchActive: true } },
+      config: { rfc64CatalogExecutionPlan: { killSwitchActive: true, selectedAuthority: {}, contextGraphModes: {}, responsibilityDefaultMode: 'catalog' } },
       resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => ({ lane: null, active: false }),
       resolveRfc64CatalogReceiverAuthorityV1: rawReceiverAuthority,
       rfc64LegacySwmGossipAllowedForContextGraph:
         RealDKGAgent.prototype.rfc64LegacySwmGossipAllowedForContextGraph,
-      canUseLegacySharedMemorySyncForContextGraphV1:
-        RealDKGAgent.prototype.canUseLegacySharedMemorySyncForContextGraphV1,
+      ...swmAdmissionFixture(),
     });
 
     const posted = await invokeThroughBridge(
@@ -623,7 +659,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
     );
 
     expect(posted.error).toBeUndefined();
-    expect(posted.result).toEqual({ kind: 'legacy-shared-memory-fallback', shared: {} });
+    expect(posted.result).toEqual({ kind: 'ordinary-shared-memory', shared: {} });
     expect(calls.selectedShared).toEqual([]);
     expect(rawReceiverAuthority).not.toHaveBeenCalled();
     expect(calls.shared).toHaveLength(1);
@@ -639,13 +675,11 @@ describe('WorkerCatchupRunner agent bridge', () => {
     const { agent, calls } = bridgeAgent({
       resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => ({ lane: null, active: false }),
       rfc64LegacySwmGossipAllowedForContextGraph: () => false,
-      canUseLegacySharedMemorySyncForContextGraphV1:
-        RealDKGAgent.prototype.canUseLegacySharedMemorySyncForContextGraphV1,
-      rfc64PrivateRootSwmOnLegacyLaneV1: privateMember,
+      ...swmAdmissionFixture(privateMember),
     });
     const member = await invokeThroughBridge(agent, 'syncSharedMemory',
       ['peer-curator', 'cg-private-member', 2000, 'catchup-foreground', true]);
-    expect(member.result).toEqual({ kind: 'legacy-shared-memory-fallback', shared: {} });
+    expect(member.result).toEqual({ kind: 'ordinary-shared-memory', shared: {} });
     expect(calls.shared).toHaveLength(1);
     expect(calls.selectedShared).toEqual([]);
 
@@ -663,9 +697,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
     const { agent, calls } = bridgeAgent({
       resolveRfc64SwmRecoveryRuntimeAuthorityV1: () => ({ lane: null, active: false }),
       rfc64LegacySwmGossipAllowedForContextGraph: legacyAdmission,
-      canUseLegacySharedMemorySyncForContextGraphV1:
-        RealDKGAgent.prototype.canUseLegacySharedMemorySyncForContextGraphV1,
-      rfc64PrivateRootSwmOnLegacyLaneV1: privateMember,
+      ...swmAdmissionFixture(privateMember),
     });
 
     const posted = await invokeThroughBridge(
@@ -806,8 +838,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
     const { agent, calls } = bridgeAgent({
       resolveRfc64SwmRecoveryRuntimeAuthorityV1: selectedAuthority,
       rfc64LegacySwmGossipAllowedForContextGraph: legacyAdmission,
-      canUseLegacySharedMemorySyncForContextGraphV1:
-        RealDKGAgent.prototype.canUseLegacySharedMemorySyncForContextGraphV1,
+      ...swmAdmissionFixture(),
       syncSelectedSharedMemoryFromPeerDetailed: async (...args: unknown[]) => {
         calls.selectedShared.push(args);
         selectedActive = false;
@@ -822,7 +853,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
     );
 
     expect(posted.error).toBeUndefined();
-    expect(posted.result).toEqual({ kind: 'legacy-shared-memory-fallback', shared: {} });
+    expect(posted.result).toEqual({ kind: 'ordinary-shared-memory', shared: {} });
     expect(calls.selectedShared).toHaveLength(1);
     expect(calls.shared).toHaveLength(1);
     expect(selectedAuthority).toHaveBeenCalledTimes(2);
@@ -835,8 +866,7 @@ describe('WorkerCatchupRunner agent bridge', () => {
     const { agent, calls } = bridgeAgent({
       resolveRfc64SwmRecoveryRuntimeAuthorityV1: selectedAuthority,
       rfc64LegacySwmGossipAllowedForContextGraph: legacyAdmission,
-      canUseLegacySharedMemorySyncForContextGraphV1:
-        RealDKGAgent.prototype.canUseLegacySharedMemorySyncForContextGraphV1,
+      ...swmAdmissionFixture(),
       syncSelectedSharedMemoryFromPeerDetailed: async (...args: unknown[]) => {
         calls.selectedShared.push(args);
         throw new Rfc64SwmRecoveryTargetRevokedErrorV1('cg-refreshed');
@@ -877,84 +907,33 @@ describe('WorkerCatchupRunner agent bridge', () => {
     expect(posted.error).toBe('stream reset by peer');
   });
 
-  it('does not run legacy durable sync for a catalog-authoritative graph', async () => {
-    const recoveryCalls: unknown[][] = [];
-    const legacySyncAllowed = new Map([['cg-catalog', false], ['cg-legacy', true]]);
-    const { agent, calls } = bridgeAgent({
-      resolveRfc64CatalogReceiverAuthorityV1: (contextGraphId: string) => ({
-        contextGraphId,
-        legacySyncAllowed: legacySyncAllowed.get(contextGraphId),
-      }),
-      syncDurableRecoveryContextGraph: async (...args: unknown[]) => {
-        recoveryCalls.push(args);
-        return { result: { insertedTriples: 3 } };
+  it.each(['syncDurable', 'syncDurableRecovery'] as const)('preserves the agent attempt/refusal and diagnostic through %s without a second admission', async method => {
+    const preflight = vi.fn(() => { throw new Error('bridge must not preflight'); });
+    const operation = vi.fn(async (_peer: string, graph: string) => graph === 'cg-refused'
+      ? { kind: 'not-attempted', reason: 'catalog-authoritative', result: {} }
+      : { kind: 'attempted', result: { insertedTriples: 2 } });
+    const debug = vi.fn();
+    const { agent } = bridgeAgent({
+      canUseLegacyDurableSyncForContextGraphV1: preflight,
+      resolveRfc64CatalogReceiverAuthorityV1: preflight,
+      attemptDurableSyncFromPeer: (peer: string, graphs: string[]) => operation(peer, graphs[0]),
+      syncDurableRecoveryContextGraph: (graph: string, options: { candidatePeerIds: string[]; candidatesAreSyncCapable: boolean }) => {
+        expect(options).toEqual({ candidatePeerIds: ['peer'], candidatesAreSyncCapable: true });
+        return operation(options.candidatePeerIds[0], graph);
       },
+      log: { debug },
     });
-
-    const notAttempted = { kind: 'catchup-plane-not-attempted', reason: 'catalog-authoritative' };
-    expect((await invokeThroughBridge(agent, 'syncDurable', ['peer-a', 'cg-catalog'])).result)
-      .toEqual(notAttempted);
-    expect((await invokeThroughBridge(agent, 'syncDurableRecovery', ['peer-a', 'cg-catalog'])).result)
-      .toEqual(notAttempted);
-    expect(calls.durable).toEqual([]);
-    expect(recoveryCalls).toEqual([]);
-
-    await invokeThroughBridge(agent, 'syncDurable', ['peer-a', 'cg-legacy']);
-    const recovered = await invokeThroughBridge(agent, 'syncDurableRecovery', ['peer-a', 'cg-legacy']);
-    expect(calls.durable).toHaveLength(1);
-    expect(recoveryCalls).toHaveLength(1);
-    expect(recovered.result).toEqual({ insertedTriples: 3 });
-  });
-
-  it('runs both durable bridge paths for an approved private member on the legacy lane', async () => {
-    const privateMember = vi.fn(async (id: string) => id === 'cg-private-member');
-    const recoveryCalls: unknown[][] = [];
-    const { agent, calls } = bridgeAgent({
-      resolveRfc64CatalogReceiverAuthorityV1: () => ({ legacySyncAllowed: false }),
-      rfc64PrivateRootSwmOnLegacyLaneV1: privateMember,
-      syncDurableRecoveryContextGraph: async (...args: unknown[]) => {
-        recoveryCalls.push(args);
-        return { result: { insertedTriples: 2 } };
-      },
-    });
-
-    await invokeThroughBridge(agent, 'syncDurable', ['peer-curator', 'cg-private-member']);
-    const recovered = await invokeThroughBridge(
-      agent, 'syncDurableRecovery', ['peer-curator', 'cg-private-member'],
-    );
-    expect(calls.durable).toHaveLength(1);
-    expect(recoveryCalls).toHaveLength(1);
-    expect(recovered.result).toEqual({ insertedTriples: 2 });
-
-    const outsider = await invokeThroughBridge(agent, 'syncDurable', ['peer-curator', 'cg-outsider']);
-    expect(outsider.result).toEqual({ kind: 'catchup-plane-not-attempted', reason: 'catalog-authoritative' });
-    expect(calls.durable).toHaveLength(1);
-    expect(privateMember).toHaveBeenCalledWith('cg-outsider');
-  });
-
-  it('uses the agent-owned durable admission decision for both worker paths', async () => {
-    const admission = vi.fn(async (id: string) => id === 'cg-approved');
-    const recovery = vi.fn(async () => ({ result: { insertedTriples: 2 } }));
-    const { agent, calls } = bridgeAgent({
-      canUseLegacyDurableSyncForContextGraphV1: admission,
-      // A stale bridge-side projection would allow both graphs. The agent's
-      // current authenticated decision must win for both worker operations.
-      resolveRfc64CatalogReceiverAuthorityV1: () => ({ legacySyncAllowed: true }),
-      syncDurableRecoveryContextGraph: recovery,
-    });
-
-    const refused = await invokeThroughBridge(agent, 'syncDurable', ['peer', 'cg-refused']);
-    const refusedRecovery = await invokeThroughBridge(agent, 'syncDurableRecovery', ['peer', 'cg-refused']);
-    expect(refused.result).toEqual({ kind: 'catchup-plane-not-attempted', reason: 'catalog-authoritative' });
-    expect(refusedRecovery.result).toEqual(refused.result);
-    expect(calls.durable).toEqual([]);
-    expect(recovery).not.toHaveBeenCalled();
-
-    await invokeThroughBridge(agent, 'syncDurable', ['peer', 'cg-approved']);
-    await invokeThroughBridge(agent, 'syncDurableRecovery', ['peer', 'cg-approved']);
-    expect(calls.durable).toHaveLength(1);
-    expect(recovery).toHaveBeenCalledOnce();
-    expect(admission).toHaveBeenCalledTimes(4);
+    expect((await invokeThroughBridge(agent, method, ['peer', 'cg-refused'])).result)
+      .toEqual({ kind: 'catchup-plane-not-attempted', reason: 'catalog-authoritative' });
+    expect((await invokeThroughBridge(agent, method, ['peer', 'cg-approved'])).result)
+      .toEqual({ insertedTriples: 2 });
+    expect(operation).toHaveBeenCalledTimes(2);
+    expect(operation.mock.calls.map(call => call.slice(0, 2))).toEqual([
+      ['peer', 'cg-refused'],
+      ['peer', 'cg-approved'],
+    ]);
+    expect(preflight).not.toHaveBeenCalled();
+    expect(debug).toHaveBeenCalledWith(expect.anything(), expect.stringContaining('legacy durable sync not attempted'));
   });
 
   it('emits worker pass diagnostics through the parent logger bridge', async () => {

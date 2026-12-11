@@ -1,3 +1,4 @@
+import { projectMemberAgents } from './internal/local-private-member.js';
 // SPDX-License-Identifier: Apache-2.0
 /**
  * Context-graph resolution subsystem extracted from dkg-agent.ts as a mixin
@@ -1899,38 +1900,11 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
     contextGraphId: string,
     options: { signal?: AbortSignal } = {},
   ): Promise<string[] | null> {
-    // the participant set is read from the in-memory meta projection
-    // (getCgMeta), NOT a direct store query — the projection is the only place
-    // that applies revokedAgents filtering, so a store-only read (main's A2
-    // form) would silently re-authorize revoked agents. `options.signal` is
-    // accepted for caller parity with the abort-hardened siblings but the
-    // projection read is in-memory and has no I/O to cancel.
-    void options;
-    const merged: string[] = [];
-    const seen = new Set<string>();
-    const add = (value: string | undefined) => {
-      if (!value) return;
-      const key = value.toLowerCase();
-      if (seen.has(key)) return;
-      seen.add(key);
-      merged.push(value);
-    };
     const meta = await this.getCgMeta(contextGraphId, { signal: options.signal });
-    const revoked = new Set(meta.revokedAgents.map((agent) => agent.toLowerCase()));
-    const addAgent = (value: string | undefined) => {
-      if (!value || revoked.has(value.toLowerCase())) return;
-      add(value);
-    };
-
-    const localAgentParticipants = this.subscribedContextGraphs.get(contextGraphId)?.participantAgents;
-    if (localAgentParticipants) {
-      for (const p of localAgentParticipants) addAgent(p);
-    }
-
-    for (const agent of meta.allowedAgents) addAgent(agent);
-    for (const agent of meta.participantAgents) addAgent(agent);
-    for (const identityId of meta.participantIdentityIds) add(identityId);
-
+    const local = this.subscribedContextGraphs.get(contextGraphId)?.participantAgents ?? [];
+    const agents = projectMemberAgents([...local, ...meta.allowedAgents, ...meta.participantAgents], meta.revokedAgents);
+    // Numeric chain identity membership is a distinct proof, never a wallet alias.
+    const merged = [...new Set([...agents, ...meta.participantIdentityIds])];
     if (merged.length > 0) return merged;
 
     // LU-2: on-chain CGs no longer expose `getContextGraphParticipants`.

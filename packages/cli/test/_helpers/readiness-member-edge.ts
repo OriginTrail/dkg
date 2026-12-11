@@ -1,3 +1,4 @@
+import { sharedMemoryExecutionFromTestConvenienceMethods } from './shared-memory-execution.js';
 // Fixtures for the catch-up readiness tests: a member Edge whose agent double
 // answers the subscribe route, the production readiness inspection and the
 // agent side of the catch-up bridge, over eight sync-capable peers, and the
@@ -157,6 +158,8 @@ export function memberEdge() {
     aliases: new Map<string, string>(),
   };
   const agent = {
+    createSharedMemoryCatchupSession: DKGAgent.prototype.createSharedMemoryCatchupSession,
+    syncSharedMemoryFromPeerDetailedExecution: sharedMemoryExecutionFromTestConvenienceMethods,
     resolveContextGraphSubscriptionBootstrapAuthority: async (
       _contextGraphId: string,
       options?: { callerAgentAddress?: string },
@@ -187,6 +190,7 @@ export function memberEdge() {
     },
     // The graph's definition is installed; the job's metadata pull is a no-op.
     bootstrapRfc64CatalogContextGraphMetadataFromPeersV1: async () => 'already-confirmed',
+    prepareContextGraphCatchupMetadata: DKGAgent.prototype.prepareContextGraphCatchupMetadata,
     hasConfirmedMetaState: async () => node.confirmedMeta,
     isPrivateContextGraph: async () => false,
     reconcileRfc64CatalogResponsibilityV1: async () => {},
@@ -217,7 +221,10 @@ export function memberEdge() {
     listAdmittedConnectedPeers: async () => PEERS.map((peerId) => ({ toString: () => peerId })),
     selectCatchupPeers: (peers: Array<{ toString(): string }>) => peers,
     waitForSyncProtocol: async () => true,
-    syncDurableRecoveryContextGraph: async () => ({ result: createIncompleteDurableSyncResult() }),
+    canUseLegacyDurableSyncForContextGraphV1: async () => false,
+    canUseLegacySharedMemorySyncForContextGraphV1: async () => false,
+    attemptDurableSyncFromPeer: async () => ({ kind: 'not-attempted', reason: 'catalog-authoritative', result: createIncompleteDurableSyncResult() }),
+    syncDurableRecoveryContextGraph: async () => ({ kind: 'not-attempted', reason: 'catalog-authoritative', result: createIncompleteDurableSyncResult() }),
     syncSelectedSharedMemoryFromPeerDetailed: async (peerId: string) => node.answer(peerId),
     syncSharedMemoryFromPeerDetailed: async () => {
       throw new Error('a catalog-authoritative graph has no ordinary shared-memory lane');

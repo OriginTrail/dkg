@@ -447,7 +447,7 @@ describe('RFC-64 private catalog activation', () => {
     });
   });
 
-  it('projects one legacy sync authority and never uses the kill switch as fallback', () => {
+  it('restores legacy admission under the kill switch while keeping Track-2 disabled', () => {
     const publicEnvelope = policyEnvelope(policy(PUBLIC_CG, 0));
     const activation = resolveRfc64CatalogActivationsV1({
       catalog: {
@@ -469,9 +469,9 @@ describe('RFC-64 private catalog activation', () => {
     expect(resolveRfc64LegacySyncContextGraphsV1({
       configuredContextGraphs: ['ordinary-cg', PRIVATE_CG],
       activation,
-    })).toEqual(['ordinary-cg', PUBLIC_CG]);
+    })).toEqual(['ordinary-cg', PRIVATE_CG, PUBLIC_CG]);
     expect(rfc64LegacySyncAuthorityActiveForContextGraphV1(activation, PRIVATE_CG))
-      .toBe(false);
+      .toBe(true);
     expect(rfc64CatalogKillSwitchActiveV1(activation)).toBe(true);
     const shadow = resolveRfc64CatalogConfiguredAuthorityDecisionV1(
       activation,
@@ -492,7 +492,7 @@ describe('RFC-64 private catalog activation', () => {
       active: false,
       mode: 'shadow',
       track2Enabled: false,
-      legacySyncAllowed: false,
+      legacySyncAllowed: true,
     });
   });
 

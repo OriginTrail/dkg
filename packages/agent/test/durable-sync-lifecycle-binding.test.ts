@@ -1,3 +1,4 @@
+import { SwmSubstrateMethods } from '../src/dkg-agent-swm-substrate.js';
 import { DurableRecoveryRunner, type DurableRecoveryRunnerDependencies } from '../src/sync/durable-recovery-runner.js';
 import { createIncompleteDurableSyncResult } from '../src/sync/durable-progress.js';
 import { DURABLE_RECOVERY_HARD_TIMEOUT_MS } from '../src/durable-recovery-scheduling.js';
@@ -956,7 +957,10 @@ describe('durable sync lifecycle chain binding', () => {
         contextGraphMetaProjection: { markDirtyFromQuads: vi.fn() },
         resolveRfc64CatalogReceiverAuthorityV1: vi.fn(() => ({ legacySyncAllowed })),
         rfc64LegacySwmGossipAllowedForContextGraph: vi.fn(() => legacySwmAllowed),
-        rfc64PrivateRootSwmOnLegacyLaneV1: vi.fn(() => onPrivateLane),
+        canApplyLegacySharedMemoryForScopeV1: SwmSubstrateMethods.prototype.canApplyLegacySharedMemoryForScopeV1,
+        rfc64LegacySwmApplyAllowedForScope: SwmSubstrateMethods.prototype.rfc64LegacySwmApplyAllowedForScope,
+        rfc64PrivateRootLegacyLaneAuthorityIdV1: (id: string) => id,
+        resolvePrivateRootSwmLegacyLaneV1: async () => ({ outcome: onPrivateLane ? 'allowed' : 'denied' }),
         runContextGraphSyncWithBackpressure: async (
           _ctx: unknown,
           _contextGraphId: string,
@@ -996,7 +1000,9 @@ describe('durable sync lifecycle chain binding', () => {
       resolveRfc64CompleteSwmProviderPeerIdsV1: () => [],
       resolveRfc64CatalogReceiverAuthorityV1: () => ({ legacySyncAllowed: false }),
       rfc64LegacySwmGossipAllowedForContextGraph: () => true,
-      rfc64PrivateRootSwmOnLegacyLaneV1: privateRootLane,
+      canApplyLegacySharedMemoryForScopeV1: SwmSubstrateMethods.prototype.canApplyLegacySharedMemoryForScopeV1,
+      rfc64LegacySwmApplyAllowedForScope: SwmSubstrateMethods.prototype.rfc64LegacySwmApplyAllowedForScope,
+      resolvePrivateRootSwmLegacyLaneV1: privateRootLane,
       createSwmTargetExecutorSessionV1: () => ({ recoverPrivateTarget }),
       runContextGraphSyncWithBackpressure: async (
         _ctx: unknown,

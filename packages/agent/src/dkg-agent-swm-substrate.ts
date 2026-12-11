@@ -703,9 +703,6 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     this: DKGAgent,
     contextGraphId: string,
   ): boolean {
-    // The global emergency stop is the one plan-authorized exception that
-    // restores ordinary legacy transfer while keeping catalog state intact.
-    if (this.config.rfc64CatalogExecutionPlan.killSwitchActive) return true;
     const wireContextGraphId = /^0x[0-9a-fA-F]{64}$/.test(contextGraphId)
       ? contextGraphId.toLowerCase()
       : null;
@@ -748,6 +745,16 @@ export class SwmSubstrateMethods extends DKGAgentBase {
       );
   }
 
+  async canApplyLegacySharedMemoryForScopeV1(this: DKGAgent, contextGraphId: string, subGraphName: string | null = null): Promise<boolean> {
+    if (this.rfc64LegacySwmApplyAllowedForScope(contextGraphId, subGraphName)) return true;
+    if (subGraphName !== null) return false;
+    const authorityId = this.rfc64PrivateRootLegacyLaneAuthorityIdV1(contextGraphId);
+    const membership = await this.resolvePrivateRootSwmLegacyLaneV1(contextGraphId);
+    return this.rfc64LegacySwmApplyAllowedForScope(contextGraphId, subGraphName)
+      || (membership.outcome === 'allowed' && authorityId !== null
+        && this.rfc64PrivateRootLegacyLaneAuthorityIdV1(contextGraphId) === authorityId);
+  }
+
   /** Member transport remains necessary for the named-subgraph lane. */
   rfc64LegacySwmMemberTransportAllowedForContextGraph(
     this: DKGAgent,
@@ -774,28 +781,9 @@ export class SwmSubstrateMethods extends DKGAgentBase {
       );
   }
 
-  /**
-   * Whether a private graph's root-scope SWM stays on the legacy member lane
-   * (#2858). RFC-64 closed legacy root-scope apply, admission and recovery for
-   * every catalog-mode graph, so that its selected-private lane carries root
-   * SWM on its own. That lane needs private authority a node may not have, so
-   * a member's RFC-64 authority for the graph can stay blocked or resolving
-   * indefinitely. Nothing then delivers the curator's root writes: they are
-   * declined for good, recovery skips the root scope, and a Knowledge Asset's
-   * updates never reach the member.
-   *
-   * The same holds while that authority is active on a node without private
-   * access-policy authority: the selected-private lane then delivers nothing.
-   *
-   * So unless RFC-64 can deliver private root SWM on this node, a private
-   * graph this node is a member of keeps the legacy member lane. Membership
-   * is read from the graph's own `_meta` on this node: a join approval
-   * delivers it before the curator's first share, and it survives a restart,
-   * whereas RFC-64 responsibility needs chain reads that can lag for a long
-   * time. The lane's own checks (allowlist, envelope, sender key, the
-   * curator's authorization) still apply. Public graphs, explicitly selected
-   * or accepted graphs, and nodes with private access-policy authority keep
-   * their RFC-64 behaviour.
+  /** Compatibility predicate for private roots whose authenticated local member
+   * lane must remain available while RFC-64 cannot deliver private SWM here.
+   * The transport resolver composes this with ordinary and named-scope authority.
    */
   async rfc64PrivateRootSwmOnLegacyLaneV1(this: DKGAgent, contextGraphId: string,
     options: { signal?: AbortSignal } = {}): Promise<boolean> {
@@ -828,7 +816,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     if (/^0x[0-9a-fA-F]{64}$/.test(authorityContextGraphId)) return null;
     if (
       this.config.rfc64CatalogExecutionPlan.selectedAuthority[authorityContextGraphId] !== undefined
-      || this.hasRfc64AcceptedCompatibilityAuthorityV1(authorityContextGraphId)
+      || this.resolveRfc64AcceptedCompatibilityAuthorityV1(authorityContextGraphId) !== null
       || (this.config.rfc64CatalogBootstrap?.acceptedPolicies ?? []).some(
         ({ policyEnvelope }) => policyEnvelope.payload.contextGraphId === authorityContextGraphId,
       )
@@ -1332,8 +1320,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
         // A private graph's root scope keeps the legacy member lane while its
         // RFC-64 authority is not active (#2858).
         legacyApplyAllowedOracle: async (cgId: string, subGraphName: string | null) => (
-          this.rfc64LegacySwmApplyAllowedForScope(cgId, subGraphName)
-          || (subGraphName === null && await this.rfc64PrivateRootSwmOnLegacyLaneV1(cgId))
+          await this.canApplyLegacySharedMemoryForScopeV1(cgId, subGraphName)
         ),
         resolveDurableRootAtomicCompanion: (input) => {
           if (this.config.dataDir === undefined) return;

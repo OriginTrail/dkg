@@ -1,4 +1,4 @@
-import { normalizeCatchupSharedMemoryResult, type CatchupSharedMemoryRpcResult, type CatchupSharedMemoryPlane, type CatchupSharedMemoryPolicy } from './catchup-shared-memory-result.js';
+import { normalizeCatchupSharedMemoryResult, failedCatchupSharedMemoryPlane, type CatchupSharedMemoryPlane, type CatchupSharedMemoryPolicy } from './catchup-shared-memory-result.js';
 import { parentPort } from 'node:worker_threads';
 import {
   CATCHUP_MAX_CONCURRENT_PEER_SYNCS,
@@ -16,6 +16,7 @@ import {
   type CatchupPlaneContext,
   type DurableSyncResult,
   type SharedMemorySyncResult,
+  type SharedMemoryCatchupExecution,
   type SwmSnapshotCoverage,
 } from '@origintrail-official/dkg-agent';
 import {
@@ -36,7 +37,7 @@ import {
   isCatchupPlaneNotAttempted,
   type CatchupJobResult,
   type CatchupPlaneNotAttempted,
-  type CatchupRunRequest,
+  type CatchupExecutionRequest,
 } from './catchup-runner.js';
 import { CatchupDurableRequests } from './catchup-durable-lane.js';
 
@@ -56,7 +57,7 @@ const pendingInvokes = new Map<number, {
 parentPort!.on('message', async (message: any) => {
   if (message.type === 'run') {
     try {
-      const result = await runCatchup(message.request as CatchupRunRequest);
+      const result = await runCatchup(message.request as CatchupExecutionRequest);
       parentPort!.postMessage({ type: 'run-result', runId: message.runId, result });
     } catch (error) {
       parentPort!.postMessage({
@@ -153,7 +154,7 @@ function emptyShared(): SharedMemorySyncResult {
   return emptySharedMemorySyncResult(1);
 }
 
-async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult> {
+async function runCatchup(request: CatchupExecutionRequest): Promise<CatchupJobResult> {
   let selectedLaneFoundInactive = false;
   const prepared = await invoke<{
     preferredPeerId?: string;
@@ -410,7 +411,7 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
           && !prepared.isPrivateContextGraph,
         terminalBoundaryRequired: authoritativeSharedMemoryPeerIds.has(peerId),
       };
-      return invoke<CatchupSharedMemoryRpcResult>(
+      return invoke<SharedMemoryCatchupExecution>(
         'syncSharedMemory',
         peerId,
         request.contextGraphId,
@@ -425,7 +426,7 @@ async function runCatchup(request: CatchupRunRequest): Promise<CatchupJobResult>
           }
           return normalizeCatchupSharedMemoryResult(result, policy);
         })
-        .catch(() => normalizeCatchupSharedMemoryResult(emptyShared(), policy));
+        .catch(() => failedCatchupSharedMemoryPlane(emptyShared(), policy));
     };
 
     // Narrow each fallback peer to the planes the AUTHORITY has not already

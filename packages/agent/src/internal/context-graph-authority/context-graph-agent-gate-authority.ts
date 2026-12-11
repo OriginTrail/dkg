@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { ethers } from 'ethers';
+import { projectMemberAgents } from '../local-private-member.js';
 
 import type {
   ContextGraphAgentGateAuthority,
@@ -40,16 +40,7 @@ function conclusiveTransportGate(
   transportAuthority: SwmTransportAuthority,
 ): ContextGraphAgentGateAuthority | null {
   if (transportAuthority.kind === 'private-roster') {
-    const seen = new Set<string>();
-    const accepted: string[] = [];
-    for (const value of transportAuthority.participantAgents) {
-      if (!ethers.isAddress(value)) continue;
-      const checksum = ethers.getAddress(value);
-      const key = checksum.toLowerCase();
-      if (seen.has(key)) continue;
-      seen.add(key);
-      accepted.push(checksum);
-    }
+    const accepted = projectMemberAgents(transportAuthority.participantAgents);
     return { kind: 'available', agentAddresses: accepted, conclusive: true };
   }
   if (transportAuthority.kind === 'unavailable') {
@@ -80,26 +71,9 @@ export async function resolveContextGraphAgentGateAuthorityDecision(
     if (currentConclusiveGate !== null) return currentConclusiveGate;
     if (input.readRosterRevision() !== rosterRevision) continue;
 
-    const seen = new Set<string>();
-    const agents: string[] = [];
-    let sawAgentGate = false;
-    const revoked = new Set(meta.revokedAgents.map((address) => address.toLowerCase()));
-    const add = (value: string | undefined) => {
-      if (!value || !ethers.isAddress(value)) return;
-      const checksum = ethers.getAddress(value);
-      const key = checksum.toLowerCase();
-      if (revoked.has(key) || seen.has(key)) return;
-      seen.add(key);
-      agents.push(checksum);
-    };
-
     const subscriptionAgents = input.getSubscriptionAgents();
-    if (subscriptionAgents.length > 0) sawAgentGate = true;
-    for (const agentAddress of subscriptionAgents) add(agentAddress);
-
-    if (meta.allowedAgents.length > 0 || meta.participantAgents.length > 0) sawAgentGate = true;
-    for (const agentAddress of meta.allowedAgents) add(agentAddress);
-    for (const agentAddress of meta.participantAgents) add(agentAddress);
+    const sawAgentGate = subscriptionAgents.length + meta.allowedAgents.length + meta.participantAgents.length > 0;
+    const agents = projectMemberAgents([...subscriptionAgents, ...meta.allowedAgents, ...meta.participantAgents], meta.revokedAgents);
 
     return sawAgentGate
       ? { kind: 'available', agentAddresses: agents }

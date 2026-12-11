@@ -1,3 +1,4 @@
+import { computeGossipSigningPayloadV2 } from '@origintrail-official/dkg-core';
 // #2858: the agent keeps a private graph's root-scope SWM on the legacy member
 // lane while its RFC-64 authority is not active, by answering `true` from the
 // handler's legacy-apply oracle for that graph's root scope. This pins the
@@ -131,6 +132,27 @@ describe('SharedMemoryHandler private root scope on the legacy member lane (#285
     expect(outcome.applied).toBe(applied);
     if (!applied) expect(outcome).toMatchObject({ reason: expect.stringContaining('not authoritative') });
     expect(await storedRootWrites()).toBe(applied ? 1 : 0);
+  });
+
+  it('authenticates the host chunk with V2 while refusing it on member apply', async () => {
+    const member = ethers.Wallet.createRandom();
+    await store.insert([
+      { subject: DATA_GRAPH, predicate: DKG_ONTOLOGY.DKG_ACCESS_POLICY, object: '"private"', graph: META_GRAPH },
+      { subject: DATA_GRAPH, predicate: DKG_ONTOLOGY.DKG_ALLOWED_AGENT, object: `"${member.address}"`, graph: META_GRAPH },
+    ]);
+    const handler = new SharedMemoryHandler(store, new TypedEventBus(), { sharedMemoryOwnedEntities: new Map(), localAgentAddresses: () => [member.address] });
+    const payload = new Uint8Array([...new Uint8Array(32).fill(7), 1, 2, 3]);
+    const timestamp = new Date().toISOString();
+    const signature = ethers.getBytes(await member.signMessage(computeGossipSigningPayloadV2(
+      GOSSIP_TYPE_WORKSPACE_PUBLISH_CHUNKED, CONTEXT_GRAPH_ID, timestamp, payload, 7,
+    )));
+    const envelope = { version: GOSSIP_ENVELOPE_VERSION, type: GOSSIP_TYPE_WORKSPACE_PUBLISH_CHUNKED,
+      contextGraphId: CONTEXT_GRAPH_ID, agentAddress: member.address, timestamp, payload, signature, swmMessageIndex: 7 };
+    const wire = encodeGossipEnvelope(envelope);
+    await expect(handler.verifyHostModeEnvelopeAuthority(wire, CONTEXT_GRAPH_ID, CURATOR_PEER_ID)).resolves.toMatchObject({ accepted: true });
+    await expect(handler.verifyHostModeEnvelopeAuthority(encodeGossipEnvelope({ ...envelope, swmMessageIndex: 8 }), CONTEXT_GRAPH_ID, CURATOR_PEER_ID)).resolves.toMatchObject({ accepted: false });
+    await expect(handler.handle(wire, CURATOR_PEER_ID)).resolves.toMatchObject({ applied: false, retryable: false, reason: expect.stringContaining('host-mode ingest') });
+    expect(await storedRootWrites()).toBe(0);
   });
 
   it('skips a chunked host-mode envelope on the member path without applying it', async () => {

@@ -1,3 +1,4 @@
+import { memberAgentAddress, projectMemberAgents } from './internal/local-private-member.js';
 // SPDX-License-Identifier: Apache-2.0
 
 /**
@@ -404,18 +405,7 @@ export class OwnershipMethods extends DKGAgentBase {
     const callerDid = callerAgentAddress ? `did:dkg:agent:${callerAgentAddress}` : null;
     const selfDid = `did:dkg:agent:${this.peerId}`;
 
-    let authorized: boolean;
-    if (callerDid) {
-      // Explicit caller: check only their DID.
-      // Also allow through if the caller is the default agent and the owner
-      // is stored under the legacy peerId-based DID (pre-agent-model CGs).
-      authorized = owner === callerDid ||
-        (callerAgentAddress === this.defaultAgentAddress && owner === selfDid);
-    } else {
-      // No explicit caller (node-level token): allow peerId and default agent only
-      const defaultDid = this.defaultAgentAddress ? `did:dkg:agent:${this.defaultAgentAddress}` : null;
-      authorized = owner === selfDid || (defaultDid != null && owner === defaultDid);
-    }
+    const authorized = this.isCallerOrNodeOwner(owner, callerAgentAddress);
 
     if (!authorized) {
       throw new Error(
@@ -478,10 +468,9 @@ export class OwnershipMethods extends DKGAgentBase {
   isCallerOrNodeOwner(this: DKGAgent, ownerDid: string, callerAgentAddress?: string): boolean {
     const peerDid = `did:dkg:agent:${this.peerId}`;
     const didMatchesAddress = (did: string, address: string): boolean => {
-      const ownerPart = did.replace(/^did:dkg:agent:/, '');
-      if (ethers.isAddress(ownerPart) && ethers.isAddress(address)) {
-        return ownerPart.toLowerCase() === address.toLowerCase();
-      }
+      const ownerWallet = memberAgentAddress(did);
+      const callerWallet = memberAgentAddress(address);
+      if (ownerWallet !== undefined && callerWallet !== undefined) return ownerWallet === callerWallet;
       return did === `did:dkg:agent:${address}`;
     };
     const isDefaultAgent = (address: string): boolean =>
@@ -756,7 +745,11 @@ export class OwnershipMethods extends DKGAgentBase {
     for (const addr of this.localAgents.keys()) {
       localAgentDids.add(`did:dkg:agent:${addr}`);
     }
-    const localOwner = owners.find((o) => localAgentDids.has(o));
+    const localWallets = new Set([...localAgentDids].map(memberAgentAddress).filter(address => address !== undefined));
+    const localOwner = owners.find(o => {
+      const wallet = memberAgentAddress(o);
+      return localAgentDids.has(o) || (wallet !== undefined && localWallets.has(wallet));
+    });
     return localOwner ?? owners[0];
   }
 
@@ -767,8 +760,8 @@ export class OwnershipMethods extends DKGAgentBase {
     if (!curatorRaw?.trim()) return false;
     let t = curatorRaw.trim().replace(/^["']|["']$/g, '');
     if (t.startsWith('<') && t.endsWith('>')) t = t.slice(1, -1);
-    const expected = `did:dkg:agent:${checksumAddress.toLowerCase()}`;
-    return t.toLowerCase() === expected;
+    const curator = memberAgentAddress(t);
+    return curator !== undefined && curator === memberAgentAddress(checksumAddress);
   }
 
   /**
@@ -801,8 +794,9 @@ export class OwnershipMethods extends DKGAgentBase {
 
     for (const raw of participants) {
       const p = String(raw).replace(/^["']|["']$/g, '');
-      if (ethers.isAddress(p)) {
-        if (ethers.getAddress(p).toLowerCase() === checksumAddress.toLowerCase()) return true;
+      const wallet = memberAgentAddress(p);
+      if (wallet !== undefined) {
+        if (wallet === memberAgentAddress(checksumAddress)) return true;
         continue;
       }
       if (/^\d+$/.test(p) && this.chain.isOperationalWalletRegistered) {
@@ -818,53 +812,12 @@ export class OwnershipMethods extends DKGAgentBase {
   }
 
   async getContextGraphParticipantAgentAddresses(this: DKGAgent, contextGraphId: string): Promise<string[]> {
-    const merged: string[] = [];
-    const seen = new Set<string>();
-    const add = (value: string | undefined) => {
-      if (!value) return;
-      const normalized = value.replace(/^"|"$/g, '');
-      if (!ethers.isAddress(normalized)) return;
-      const checksumAddress = ethers.getAddress(normalized);
-      if (checksumAddress === ethers.ZeroAddress) {
-        throw new Error('Invalid Ethereum address in participantAgents: zero address is not allowed.');
-      }
-      const key = normalized.toLowerCase();
-      if (seen.has(key)) return;
-      seen.add(key);
-      merged.push(checksumAddress);
-    };
-
-    // OT-RFC-38 / LU-6 Phase B — the on-chain participant-agent list
-    // is now the authoritative source for the host-mode envelope
-    // authority check on cores (see `resolveOnChainParticipantAgents`
-    // + `chainAgentGateOracle` in the publisher). For cores hosting
-    // CGs they didn't create or join, the local `_meta` allowlist is
-    // unreachable, so the chain list MUST contain every wallet that
-    // will sign envelopes — otherwise valid ciphertext gets rejected
-    // and pre-registration auto-host can't bootstrap.
-    //
-    // Pre-Phase-B, `DKG_PARTICIPANT_AGENT` and `DKG_ALLOWED_AGENT`
-    // were semantically distinct: PARTICIPANT was the chain-side
-    // allowlist (for KA publish + attestation signing), ALLOWED was
-    // the local-side allowlist (for SWM decrypt). Cores never needed
-    // ALLOWED because they didn't subscribe to curated SWM. With
-    // Phase B they do, so the chain list MUST be a SUPERSET of the
-    // local list. We merge `DKG_ALLOWED_AGENT` into the result here.
-    //
-    // Backward-compat: callers that explicitly passed
-    // `participantAgents` on `createContextGraph` keep their values
-    // (those are persisted as PARTICIPANT triples). The merge below
-    // is a UNION so any per-CG explicit list survives and just gets
-    // augmented with whatever local allowlist exists.
     const meta = await this.getCgMeta(contextGraphId);
-    const revoked = new Set(meta.revokedAgents.map((agent) => agent.toLowerCase()));
-    for (const agent of meta.participantAgents) {
-      if (!revoked.has(agent.toLowerCase())) add(agent);
+    const agents = projectMemberAgents([...meta.participantAgents, ...meta.allowedAgents], meta.revokedAgents);
+    if (agents.includes(ethers.ZeroAddress)) {
+      throw new Error('Invalid Ethereum address in participantAgents: zero address is not allowed.');
     }
-    for (const agent of meta.allowedAgents) {
-      if (!revoked.has(agent.toLowerCase())) add(agent);
-    }
-    return merged;
+    return agents;
   }
 
   /**
