@@ -59,6 +59,6 @@ const outputs = [
 ];
 for (const [path, contents] of outputs) {
   if (process.argv.includes('--check')) {
-    if (readFileSync(path, 'utf8') !== contents) throw new Error(`Stale generated RDF policy: ${fileURLToPath(path)}`);
+    if (readFileSync(path, 'utf8').replace(/\r\n/g, '\n') !== contents) throw new Error(`Stale generated RDF policy: ${fileURLToPath(path)}`);
   } else writeFileSync(path, contents);
 }
