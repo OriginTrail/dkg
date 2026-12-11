@@ -101,6 +101,34 @@ describe('read graphs and the Core rollback target', () => {
     expect(await readRollbackTarget('core')).toMatchObject({ readGraphPartition: 1, version: '10.1.0' });
   });
 
+  it('does not borrow recognition from an unbuilt git package when rollback executes npm', async () => {
+    await activate('a');
+    const dir = await slot('b', '10.1.0', { capability: 1 });
+    await rm(join(dir, 'packages', 'cli', 'dist', 'cli.js'));
+    await slot('b', '10.0.27', { layout: 'npm' });
+    expect(await readRollbackTarget('core')).toMatchObject({ kind: 'core', version: '10.0.27' });
+    expect(await refusal('core')).toBeDefined();
+  });
+
+  it('keeps git executable precedence when both slot layouts are built', async () => {
+    await activate('a');
+    await slot('b', '10.0.27');
+    await slot('b', '10.1.0', { layout: 'npm', capability: 1 });
+    expect(await readRollbackTarget('core')).toMatchObject({ kind: 'core', version: '10.0.27' });
+    expect(await refusal('core')).toBeDefined();
+  });
+
+  it.each(['missing', 'malformed'] as const)('fails closed when the selected executable manifest is %s', async (manifest) => {
+    await activate('a');
+    const dir = await slot('b', '10.1.0', { capability: 1 });
+    await slot('b', '10.1.0', { layout: 'npm', capability: 1 });
+    const selectedManifest = join(dir, 'packages', 'cli', 'package.json');
+    if (manifest === 'missing') await rm(selectedManifest);
+    else await writeFile(selectedManifest, '{');
+    expect(await readRollbackTarget('core')).toMatchObject({ kind: 'core', version: null });
+    expect(await refusal('core')).toBeDefined();
+  });
+
   it('fails closed on an unsupported declared capability even at a newer version', async () => {
     await activate('a');
     for (const capability of [0, 2, '1', null, false]) {

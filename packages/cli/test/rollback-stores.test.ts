@@ -44,7 +44,7 @@ vi.mock('../src/config.js', async (importOriginal) => {
     activeSlot: async () => wiring.active,
     releasesDir: () => `${wiring.root}/releases`,
     dkgDir: () => wiring.root,
-    slotEntryPoint: (slotDir: string) => wiring.built ? `${slotDir}/dist/cli.js` : null,
+    slotEntryPoint: (slotDir: string) => wiring.built ? actual.slotEntryPoint(slotDir) : null,
     swapSlot: async (target: 'a' | 'b') => { wiring.calls.push(`swap:${target}`, leaseState()); },
   };
 });
@@ -145,8 +145,10 @@ function confirmedPlacementCount(): number {
 }
 
 async function writeTargetSlot(version: string): Promise<void> {
-  await mkdir(join(wiring.root, 'releases', 'b', 'packages', 'cli'), { recursive: true });
-  await writeFile(join(wiring.root, 'releases', 'b', 'packages', 'cli', 'package.json'), JSON.stringify({ version }));
+  const cli = join(wiring.root, 'releases', 'b', 'packages', 'cli');
+  await mkdir(join(cli, 'dist'), { recursive: true });
+  await writeFile(join(cli, 'dist', 'cli.js'), '');
+  await writeFile(join(cli, 'package.json'), JSON.stringify({ version }));
 }
 
 async function rollback(...args: string[]): Promise<number | undefined> {
@@ -816,9 +818,9 @@ describe('rollback store helpers', () => {
       JSON.stringify({ version: '10.0.24' }),
     );
 
-    expect(readSlotRelease(gitSlot).version).toBe('10.0.25');
-    expect(readSlotRelease(npmSlot).version).toBe('10.0.24');
-    expect(readSlotRelease(join(wiring.root, 'empty-slot')).version).toBeNull();
+    expect(readSlotRelease(join(gitSlot, 'packages', 'cli', 'dist', 'cli.js')).version).toBe('10.0.25');
+    expect(readSlotRelease(join(npmSlot, 'node_modules', '@origintrail-official', 'dkg', 'dist', 'cli.js')).version).toBe('10.0.24');
+    expect(readSlotRelease(join(wiring.root, 'empty-slot', 'dist', 'cli.js')).version).toBeNull();
   });
 
   it('maps release versions to the newest inventory schema they open, as update selection orders them', () => {
