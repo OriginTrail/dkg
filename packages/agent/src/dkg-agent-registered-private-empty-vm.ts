@@ -122,6 +122,22 @@ function finalizePrivateEmptyVmEvidence(
 }
 
 export class RegisteredPrivateEmptyVmMethods extends DKGAgentBase {
+  /** Restored approvals whose metadata arrived before their readiness proof completed. */
+  getPendingApprovedMemberReadiness(this: DKGAgent): ReadonlyArray<Readonly<{
+    contextGraphId: string;
+    agentAddress: string;
+  }>> {
+    const candidates: Array<{ contextGraphId: string; agentAddress: string }> = [];
+    for (const [contextGraphId, agentAddress] of this.localApprovedAgentByCG) {
+      const row = this.subscribedContextGraphs.get(contextGraphId);
+      if (row?.subscribed === true && row.synced !== true
+        && row.metaSynced === true && row.pendingMeta !== true) {
+        candidates.push({ contextGraphId, agentAddress });
+      }
+    }
+    return candidates;
+  }
+
   /**
    * The curator metadata of a graph this node's agent was approved to join has
    * just become authoritative here. A readiness proof that needs it cannot

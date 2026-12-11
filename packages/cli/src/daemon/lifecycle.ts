@@ -223,6 +223,7 @@ import {
   type ContextGraphReadinessStore,
 } from '../context-graph-readiness.js';
 import { registerJoinMetadataEmptyVmSettlement } from '../context-graph-empty-vm-readiness.js';
+import { recoverApprovedMemberReadinessAtStartup } from '../context-graph-empty-vm-startup.js';
 import { startActivationCatchups } from './context-graph-activation-catchup.js';
 import { cancelContextGraphReadinessRepeats } from './context-graph-readiness-repeat.js';
 import { endContextGraphWriteReadinessWaits } from './context-graph-write-readiness.js';
@@ -2266,25 +2267,22 @@ async function runDaemonInnerWithStartupOwnership(
     log(`CHAT IN  [${shortId(senderPeerId)}]${cgTag}: ${text}`);
   });
 
-  // Register before network startup. A queued join approval can arrive as
-  // soon as the messenger is live, before the later UI/SSE listeners are
-  // installed, and its automatic catch-up proof must survive restart.
+  // Register before network startup: approvals can arrive as soon as the messenger is live.
   registerProjectSyncedReadinessPersistence({
     agent,
     store: dashDb,
     log,
   });
-  // The same holds for the metadata a join approval fetches: it can arrive
-  // after the member's own subscribe call has finished its readiness attempts.
+  // Metadata may arrive after subscribe-time readiness attempts finish.
   registerJoinMetadataEmptyVmSettlement({ agent, dashboard: dashDb, log });
 
   await agent.start();
+  void recoverApprovedMemberReadinessAtStartup({ agent, dashboard: dashDb, log })
+    .catch((error) => log(`[warn] Startup approved-member readiness recovery failed: ${String(error)}`));
   if (checkpointStartup) {
     const coverage = await checkpointStartup.complete();
     log(`[bootstrap] Current public coverage: ${coverage.committed}/${coverage.assets}`);
   }
-
-
   const localLlm = createDaemonLocalLlmService({
     dkgHome: dkgDir(), cwd: process.cwd(),
     stderr: (line) => log(`[dkg-mcp] ${line}`),

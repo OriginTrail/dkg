@@ -901,3 +901,26 @@ describe('registered private empty-VM agent guard', () => {
     });
   });
 });
+
+
+describe('restored approved-member readiness candidates', () => {
+  it('selects only active, confirmed, unsynced approvals without reading remote authority', () => {
+    const rows = new Map([
+      ['pending', { subscribed: true, metaSynced: true, synced: false }],
+      ['ready', { subscribed: true, metaSynced: true, synced: true }],
+      ['inactive', { subscribed: false, metaSynced: true }],
+      ['missing-meta', { subscribed: true, metaSynced: false }],
+      ['pending-meta', { subscribed: true, metaSynced: true, pendingMeta: true }],
+      ['not-approved', { subscribed: true, metaSynced: true }],
+    ]);
+    const owner = {
+      subscribedContextGraphs: rows,
+      localApprovedAgentByCG: new Map(['pending', 'ready', 'inactive', 'missing-meta', 'pending-meta', 'missing-row']
+        .map(id => [id, CALLER])),
+    } as unknown as DKGAgent;
+    expect(RegisteredPrivateEmptyVmMethods.prototype.getPendingApprovedMemberReadiness.call(owner))
+      .toEqual([{ contextGraphId: 'pending', agentAddress: CALLER }]);
+    rows.delete('pending');
+    expect(RegisteredPrivateEmptyVmMethods.prototype.getPendingApprovedMemberReadiness.call(owner)).toEqual([]);
+  });
+});
