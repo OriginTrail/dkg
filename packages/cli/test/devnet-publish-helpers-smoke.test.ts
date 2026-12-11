@@ -69,6 +69,8 @@ api_call() {
 }
 
 tr -d '\r' < scripts/devnet-publish-helpers.sh > "$DEVNET_DIR/devnet-publish-helpers.sh"
+mkdir -p "$DEVNET_DIR/lib"
+cp scripts/lib/devnet-ka-publish.mjs "$DEVNET_DIR/lib/"
 source "$DEVNET_DIR/devnet-publish-helpers.sh"
 
 payload='{"contextGraphId":"cg-smoke","quads":[{"subject":"urn:root:a","predicate":"http://schema.org/name","object":"\"A\""},{"subject":"urn:root:b","predicate":"http://schema.org/name","object":"\"B\""}]}'
@@ -167,6 +169,8 @@ api_call() {
 }
 
 tr -d '\r' < scripts/devnet-publish-helpers.sh > "$DEVNET_DIR/devnet-publish-helpers.sh"
+mkdir -p "$DEVNET_DIR/lib"
+cp scripts/lib/devnet-ka-publish.mjs "$DEVNET_DIR/lib/"
 source "$DEVNET_DIR/devnet-publish-helpers.sh"
 
 payload="$(node <<'NODE'
@@ -311,6 +315,8 @@ api_call() {
 }
 
 tr -d '\r' < scripts/devnet-publish-helpers.sh > "$DEVNET_DIR/devnet-publish-helpers.sh"
+mkdir -p "$DEVNET_DIR/lib"
+cp scripts/lib/devnet-ka-publish.mjs "$DEVNET_DIR/lib/"
 source "$DEVNET_DIR/devnet-publish-helpers.sh"
 
 payload='{"contextGraphId":"cg-verify","quads":[{"subject":"urn:root:a","predicate":"http://schema.org/name","object":"\"A\""},{"subject":"urn:root:b","predicate":"http://schema.org/name","object":"\"B\""}]}'

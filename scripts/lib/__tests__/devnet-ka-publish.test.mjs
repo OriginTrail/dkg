@@ -1,0 +1,74 @@
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+const helper = fileURLToPath(new URL('../devnet-ka-publish.mjs', import.meta.url));
+const run = (command, value, env = {}, args = []) => spawnSync(process.execPath, [helper, command, ...args], {
+  input: value === undefined ? undefined : JSON.stringify(value), encoding: 'utf8', env: { ...process.env, ...env },
+});
+const ok = result => { assert.equal(result.status, 0, result.stderr); return result.stdout; };
+const temporary = fn => { const dir = mkdtempSync(join(tmpdir(), 'dkg-ka-plan-')); try { fn(dir); } finally { rmSync(dir, { recursive: true, force: true }); } };
+const q = subject => ({ subject, predicate: 'urn:p', object: '"value"' });
+
+test('plans ordered per-root assets, keeps generated children with their root and preserves subgraphs', () => temporary(dir => {
+  const file = join(dir, 'plan');
+  ok(run('plan-create', { contextGraphId: 'cg', subGraphName: 'part', quads: [q('urn:a'), q('urn:a/.well-known/genid/1'), q('urn:b')] },
+    { PLAN_FILE: file, NAME_PREFIX: 'Demo', NONCE: 'stable', EXTRA_FIELDS: '' }));
+  const [meta, a, b] = readFileSync(file, 'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(meta, { contextGraphId: 'cg', totalQuads: 3, count: 2 });
+  assert.equal(a.name, 'demo-stable-1-urn-a'); assert.equal(b.name, 'demo-stable-2-urn-b');
+  assert.equal(a.body.quads.length, 2); assert.equal(b.body.quads.length, 1);
+  assert.equal(a.body.subGraphName, 'part'); assert.equal(a.subGraphName, 'part');
+  assert.equal(a.body.finalize, true); assert.equal(a.body.alsoShareSwm, true);
+}));
+
+test('preserve-batch keeps the complete multi-root payload in one named asset', () => temporary(dir => {
+  const file = join(dir, 'plan'); const quads = [q('urn:a'), q('urn:b')];
+  ok(run('plan-create', { contextGraphId: 'cg', quads }, { PLAN_FILE: file, NONCE: 'stable', EXTRA_FIELDS: '', DEVNET_PUBLISH_PRESERVE_BATCH: '1' }));
+  const [meta, asset] = readFileSync(file, 'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(meta.count, 1); assert.deepEqual(asset.body.quads, quads);
+  assert.deepEqual(asset.rootEntities, ['urn:a', 'urn:b']); assert.equal(asset.preserveBatch, true);
+  assert.deepEqual(JSON.parse(ok(run('pending-roots', [asset]))), []);
+}));
+
+test('accepts only publish-ready shares and permits zero promoted rows only on share replay', () => temporary(dir => {
+  const file = join(dir, 'responses'); writeFileSync(file, '');
+  const valid = { swmShared: true, publishReady: true, shareOperationId: 'operation', promotedCount: 1 };
+  for (const bad of [{ ...valid, error: 'failure' }, { ...valid, publishReady: false }, { ...valid, shareOperationId: '' }, { ...valid, promotedCount: 0 }]) {
+    assert.equal(run('accept-share', bad, { RESPONSES_FILE: file, RESUME_SHARE: '0' }).status, 1);
+  }
+  assert.equal(readFileSync(file, 'utf8'), '');
+  ok(run('accept-share', valid, { RESPONSES_FILE: file, RESUME_SHARE: '0' }));
+  ok(run('accept-share', { ...valid, promotedCount: 0 }, { RESPONSES_FILE: file, RESUME_SHARE: '1' }));
+  assert.equal(readFileSync(file, 'utf8').trim().split('\n').length, 2);
+}));
+
+test('only a sealed create with share-phase failures switches to share replay', () => {
+  const sealed = { created: true, status: 'wm-sealed', errors: [{ phase: 'swm-share', error: 'busy' }] };
+  ok(run('retry-share', sealed, { RESUME_SHARE: '0' }));
+  for (const bad of [{ ...sealed, created: false }, { ...sealed, errors: [{ phase: 'write', error: 'busy' }] }, { error: 'busy' }]) {
+    assert.equal(run('retry-share', bad, { RESUME_SHARE: '0' }).status, 1);
+  }
+  ok(run('retry-share', { error: 'busy' }, { RESUME_SHARE: '1' }));
+});
+
+test('appends to legacy pending state without dropping prior metadata or completed responses', () => temporary(dir => {
+  const state = join(dir, 'state'); const assets = join(dir, 'assets');
+  const old = { allResponses: [{ kaId: '1' }], rootEntities: ['urn:a'], publishNode: '2', pendingAssets: [{ name: 'old', root: 'urn:a' }], custom: true };
+  writeFileSync(state, JSON.stringify(old)); writeFileSync(assets, JSON.stringify({ name: 'new', root: 'urn:b' }) + '\n');
+  ok(run('append-pending', undefined, { STATE_FILE: state, ASSETS_FILE: assets }));
+  assert.deepEqual(JSON.parse(readFileSync(state, 'utf8')), { ...old, pendingAssets: [...old.pendingAssets, { name: 'new', root: 'urn:b' }], assetNames: ['old', 'new'] });
+  assert.equal(ok(run('load-node', undefined, {}, [state])), '2');
+}));
+
+test('publish body preserves pending subgraph unless explicitly overridden and leaves options nested', () => {
+  assert.deepEqual(JSON.parse(ok(run('publish-body', undefined, {}, ['cg', 'false', '"publishEpochs":3', 'part']))), {
+    contextGraphId: 'cg', subGraphName: 'part', options: { clearAfter: false, publishEpochs: 3 },
+  });
+  assert.deepEqual(JSON.parse(ok(run('publish-body', undefined, {}, ['cg', 'true', '"subGraphName":"other"', 'part']))), {
+    contextGraphId: 'cg', subGraphName: 'other', options: { clearAfter: true },
+  });
+});
