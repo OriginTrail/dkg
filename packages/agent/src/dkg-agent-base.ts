@@ -1328,13 +1328,13 @@ export class DKGAgentBase {
   }
   /** StorageACK declines per minute bucket and code, for the last hour. */
   protected readonly storageAckDeclineBuckets = new Map<number, Map<string, number>>();
+  vmReconcileRotationNow(): number { return performance.now(); }
   /** Bounded, process-local clean-absence rotations for production VM recovery. */
   protected readonly vmReconcileRotationPolicy = new VmRecoveryRotationPolicy({
     closed: () => this.vmReconcileRotationClosed,
-    now: () => (this as unknown as DKGAgent).vmReconcileRotationNow(), peerId: () => (this as unknown as DKGAgent).peerId,
+    now: () => this.vmReconcileRotationNow(), peerId: () => this.node.peerId.toString(),
     maxEntries: DKGAgentBase.VM_RECONCILE_CACHE_MAX_ENTRIES,
-    maxBackoffMs: DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_MAX_MS,
-    baseBackoffMs: DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_BASE_MS,
+    maxBackoffMs: DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_MAX_MS, baseBackoffMs: DKGAgentBase.VM_RECONCILE_NEGATIVE_BACKOFF_BASE_MS,
   });
   protected readonly vmReconcileTransportBudgetPolicy = new VmRecoveryTransportBudgetPolicy();
   /** What a busy or broken exact-batch stream costs its peer in a graph's recovery. */

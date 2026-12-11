@@ -5617,10 +5617,6 @@ export class SwmHostModeMethods extends DKGAgentBase {
     });
   }
 
-  vmReconcileRotationNow(this: DKGAgent): number {
-    return performance.now();
-  }
-
   clearVmReconcileRotationStateForSlot(
     this: DKGAgent,
     localCgId: string,

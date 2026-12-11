@@ -101,32 +101,22 @@ export class VmRecoveryRotationPolicy {
     // and admission probes. Every target reached this method only after the
     // production ordinal/finalization check proved it still pending locally.
     const now = this.options.now();
-    const initiallyOwnedSlotKeys = new Set(currentTargets.flatMap((target) => {
+    // Both stages use one ownership snapshot and fair admission order. Deferred
+    // targets get first claim on expired capacity before an owner can renew it.
+    const admissionPlan = currentTargets.map((target, index) => {
       const slotKey = this.slotKey(target);
       const record = this.records.get(slotKey);
-      return record?.fingerprint === this.fingerprint(target)
-        ? [slotKey]
-        : [];
-    }));
-    const hasUnownedTarget = currentTargets.some((target) =>
-      !initiallyOwnedSlotKeys.has(this.slotKey(target)));
-    const reservedReplacementSlotKey = hasUnownedTarget
+      return { target, index, slotKey,
+        hasOwnedRecord: record?.fingerprint === this.fingerprint(target) };
+    }).sort((left, right) => Number(left.hasOwnedRecord) - Number(right.hasOwnedRecord)
+      || admissionDistance(left.index) - admissionDistance(right.index));
+    const initiallyOwnedSlotKeys = new Set(admissionPlan
+      .filter(entry => entry.hasOwnedRecord).map(entry => entry.slotKey));
+    const reservedReplacementSlotKey = admissionPlan.some(entry => !entry.hasOwnedRecord)
       ? this.replacement(localCgId)?.[0]
       : undefined;
-    const initialPreparations = currentTargets
-      .map((target, index) => ({
-        index,
-        target,
-        hasOwnedRecord: initiallyOwnedSlotKeys.has(this.slotKey(target)),
-      }))
-      // Use the same fair admission order before network work. Besides handing
-      // expired capacity to a waiter, this makes an all-live saturated cache
-      // return below without paying curator-resolution cost for work that
-      // cannot retain its retry state.
-      .sort((left, right) => Number(left.hasOwnedRecord) - Number(right.hasOwnedRecord)
-        || admissionDistance(left.index) - admissionDistance(right.index))
-      .map(({ index, target }) => {
-        const slotKey = this.slotKey(target);
+    const initialPreparations = admissionPlan
+      .map(({ index, target, slotKey }) => {
         const existing = this.records.get(slotKey);
         if (!existing || existing.fingerprint !== this.fingerprint(target)) {
           // The pre-network pass only consults already-earned suppression. A new
@@ -170,17 +160,7 @@ export class VmRecoveryRotationPolicy {
     return { initialPreparations, finish: (orderedPeerIds, curatorRosterConfirmed) => {
       if (finished) throw new Error('VM recovery batch admission already finished');
       finished = true;
-      const preparedEntries = currentTargets
-        .map((target, index) => ({
-          index,
-          target,
-          hasOwnedRecord: initiallyOwnedSlotKeys.has(this.slotKey(target)),
-        }))
-        // At a full cap, give deferred targets first claim on an expired slot.
-        // Otherwise an expired owner encountered first would renew itself before
-        // any waiter could enter, starving stable-order overflow indefinitely.
-        .sort((left, right) => Number(left.hasOwnedRecord) - Number(right.hasOwnedRecord)
-          || admissionDistance(left.index) - admissionDistance(right.index))
+      const preparedEntries = admissionPlan
         .map(({ index, target }) => ({
           index,
           target,
@@ -192,8 +172,8 @@ export class VmRecoveryRotationPolicy {
         }))
         .sort((left, right) => left.index - right.index);
       const newlyAdmitted = preparedEntries
-        .filter(({ target, prepared }) => prepared.record
-          && !initiallyOwnedSlotKeys.has(this.slotKey(target)));
+        .filter(({ prepared }) => prepared.record
+          && !initiallyOwnedSlotKeys.has(prepared.slotKey));
       if (newlyAdmitted.length > 0) {
         const lastAdmitted = newlyAdmitted.reduce((latest, entry) => (
           admissionDistance(entry.index) > admissionDistance(latest.index) ? entry : latest
