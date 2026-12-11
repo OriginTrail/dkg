@@ -6,6 +6,25 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ### Fixed
 
+- A node now serves the Verifiable Memory metadata of a large context
+  graph to a syncing peer from a plan it builds once per sync session.
+  Each page looks up only the subjects it covers, so the work for a page
+  follows the page and not the graph. A plan covers up to 2,000,000
+  metadata rows and 250,000 subjects; the node refuses a larger walk as
+  too large to page.
+- A node that could not serve a sync request within its store deadline or
+  its paging bounds now waits before it runs the same kind of request for
+  that context graph again: 10 minutes at first, doubling up to an hour
+  while the request keeps failing. Meanwhile it answers such requests as
+  a busy responder and logs `Sync responder will not run … requests for
+  "<context graph>"` with the period. One served request clears it. Other
+  context graphs and other kinds of request are served as usual.
+- When a peer answers that it cannot serve a whole-graph sync of a context
+  graph, a node now holds that fetch for that peer, for 10 minutes at
+  first and doubling up to an hour, and logs once that the graph `is not
+  syncable from peer … right now` and when it will ask again. The peer's
+  other context graphs and the graph's other peers sync as usual, and the
+  held graph is not reported as synced.
 - A node on Blazegraph now limits each read on the store to the node's own
   read deadline plus 5 seconds, so a read the node has stopped waiting for
   ends on the store soon after. The node's read deadline (30 seconds by
