@@ -6,7 +6,15 @@
 // fails, and so does a line that has been fixed but is still listed.
 import { describe, expect, it } from 'vitest';
 import { COPY } from '../src/ui/marketplace/copy.generated.js';
-import { bareButtons, buttonIcons, cardPadding, monoFigures, opacities, pageWidths, report, tables, type Finding, type Source } from './helpers/layout.js';
+import { createElement, type ComponentType } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { EmptyState } from '../src/ui/components/ContextGraphPrimitives.js';
+import { Card } from '../src/ui/components/ds/Card.js';
+import { Note } from '../src/ui/components/ds/Note.js';
+import { StatTile } from '../src/ui/components/ds/StatTile.js';
+import { EligibilityVerdictBanner } from '../src/ui/components/Pca/EligibilityVerdictBanner.js';
+import { WalletRow } from '../src/ui/components/Wallet/WalletRow.js';
+import { SURFACE_COMPONENTS, bareButtons, buttonIcons, cardPadding, monoFigures, opacities, pageWidths, report, tables, type Finding, type Source } from './helpers/layout.js';
 import { read, uiFiles, where } from './helpers/source.js';
 import { KNOWN } from './layout-known.js';
 
@@ -60,6 +68,19 @@ it('a status tone is coloured only on its badge, so no other rule recolours ever
   expect(loose, 'use .ds-badge.ds-tone-… for a badge, or .ds-text-… for text').toEqual([]);
 });
 
+describe('the components that draw a card', () => {
+  const PROPS: Record<string, [ComponentType<any>, object]> = {
+    Card: [Card, {}], Note: [Note, {}], StatTile: [StatTile, { label: 'Peers' }], EmptyState: [EmptyState, { title: 'Nothing yet' }],
+    WalletRow: [WalletRow, { address: '0x1111111111111111111111111111111111111111' }], EligibilityVerdictBanner: [EligibilityVerdictBanner, { verdict: 'unknown' }],
+  };
+  it.each(Object.entries(SURFACE_COMPONENTS))('<%s> puts its className on the card, with the classes listed', (name, classes) => {
+    const [component, props] = PROPS[name]!;
+    const html = renderToStaticMarkup(createElement(component, { ...props, className: 'given' }));
+    const card = [...html.matchAll(/class="([^"]*)"/g)].map((m) => m[1]!.split(' ')).find((c) => c.includes('given'));
+    expect(card).toEqual(expect.arrayContaining([...classes]));
+  });
+});
+
 /** One file of each kind, so a rule that reads both sees both. */
 const page = (tsx: string, css = ''): Source[] => [{ file: 'page.tsx', text: `export const Page = () => <>${tsx}</>;` }, { file: 'page.css', text: css }];
 const ids = (findings: Finding[]) => findings.map((f) => f.id);
@@ -78,8 +99,7 @@ describe('layout rules catch the mistake they are for', () => {
   });
 
   it('a padding put on a component that draws a card: <Card>, <Note> or <EmptyState>', () => {
-    const components = ui.filter((s) => /\/(Card|Note|ContextGraphPrimitives)\.tsx$/.test(s.file));
-    const found = (tsx: string, css: string) => ids(cardPadding([...components, ...page(tsx, css)]));
+    const found = (tsx: string, css: string) => ids(cardPadding(page(tsx, css)));
     expect(found('<EmptyState className="none" />', '.none { padding: var(--space-24); }')).toHaveLength(1);
     expect(found('<Card className="gate" /><Note className="tip" />', '.gate { padding: var(--space-24); } .tip { padding: var(--space-4); } .gate:not(.ds-card-stack) { padding: var(--space-4); }')).toHaveLength(2);
   });

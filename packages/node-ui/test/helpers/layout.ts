@@ -5,7 +5,7 @@
 import postcss from 'postcss';
 import ts from 'typescript';
 import { isSharedButton } from '../../scripts/design-core.mjs';
-import { classNames, classText, parseTsx, tagName, walkJsx, type Jsx } from '../../scripts/jsx.mjs';
+import { classNames, parseTsx, tagName, walkJsx, type Jsx } from '../../scripts/jsx.mjs';
 
 /** A file as the rules read it: its place in src/ui, and its text. */
 export interface Source { file: string; text: string }
@@ -107,26 +107,22 @@ const named = (e: Element) => `${e.file}: <${e.tag}${e.classes.length ? ` ${e.cl
 const isSurface = (classes: readonly string[]) => classes.includes('ds-card') || classes.includes('ds-card-nested');
 
 /**
- * The components that draw a surface and put the className they're given on it, such as
- * <Card> and <EmptyState>, with the classes they add: a class on one is a class on the card.
+ * The components that draw a surface and put the className they're given on it, with the
+ * classes they add: a class on one is a class on the card. Add a new one here; the test
+ * renders each and compares.
  */
-function surfaceComponents(all: Element[]): Map<string, string[]> {
-  const out = new Map<string, string[]>();
-  for (const e of all) {
-    if (!isSurface(e.classes) || !/(?<![\w.'"`-])className(?![\w-])/.test(classText(e.node))) continue;
-    for (let n: ts.Node | undefined = e.node; n; n = n.parent) {
-      const name = ts.isFunctionDeclaration(n) || ts.isVariableDeclaration(n) ? n.name?.getText() : undefined;
-      if (name && /^[A-Z]/.test(name)) { out.set(name, e.classes); break; }
-    }
-  }
-  return out;
-}
+export const SURFACE_COMPONENTS: Readonly<Record<string, readonly string[]>> = {
+  Card: ['ds-card', 'ds-card-stack'],
+  StatTile: ['ds-card', 'stat-card'],
+  EmptyState: ['ds-card', 'v10-empty-state'],
+  Note: ['ds-card-nested', 'ds-note'],
+  WalletRow: ['ds-card-nested', 'v10-wallet-row'],
+  EligibilityVerdictBanner: ['ds-card-nested', 'v10-pca-verdict-banner'],
+};
 
 /** A card pads with --pad-card or --pad-compact, and what sits inside one with --pad-nested or --pad-nested-sm; 0 when its parts pad themselves. */
 export function cardPadding(sources: Source[]): Finding[] {
-  const written = elements(sources);
-  const components = surfaceComponents(written);
-  const all = written.map((e) => ({ ...e, classes: [...(components.get(e.tag) ?? []), ...e.classes] }));
+  const all = elements(sources).map((e) => ({ ...e, classes: [...(SURFACE_COMPONENTS[e.tag] ?? []), ...e.classes] }));
   // A menu shares the nested corners, but pads its rows instead.
   const surfaces = all.filter((e) => isSurface(e.classes) && !e.classes.some((c) => /-(menu|popover)$/.test(c)));
   return cssRules(sources).filter((r) => !r.selector.includes('::') && r.decls.some((d) => /^padding(-|$)/.test(d.prop))).flatMap((r) => {
