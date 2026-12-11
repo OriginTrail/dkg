@@ -127,7 +127,7 @@ export class DurableGraphResumePolicy {
         return { kind: 'own-checkpoint' };
       },
       recordSlice: (input: {
-        peerId: string; checkpointKey: string; before: SyncCheckpointEntry | undefined;
+        peerId: string; checkpointKey: string;
         after: SyncCheckpointEntry | undefined; rejection: DurableResumeRejection | undefined; candidate?: VerifiedDurableBoundary;
       }) => {
         rejectedPeer = input.rejection?.offset === undefined ? undefined : input.peerId;

@@ -244,7 +244,7 @@ describe('durable recovery continues a verified prefix with another peer', () =>
     expect(offered.kind).toBe('candidate');
     if (offered.kind !== 'candidate') throw new Error('missing candidate');
     run.recordSlice({ peerId: 'refusing', checkpointKey: dataKey('refusing'),
-      before: store.get(sourceKey), after: undefined, candidate: offered.boundary,
+      after: undefined, candidate: offered.boundary,
       rejection: { manifestDigest: NEWER_GENERATION, offset: 10 } });
     expect(run.seed('other', dataKey('other'))).toMatchObject({ kind: 'candidate',
       boundary: { manifestDigest: GENERATION, offset: 10 } });

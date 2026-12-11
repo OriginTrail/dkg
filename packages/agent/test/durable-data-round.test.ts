@@ -6,6 +6,7 @@ import { MemorySyncCheckpointStore, getSyncCheckpointKey } from '../src/sync/che
 import type { GraphScopedDurableManifestPlan } from '../src/sync/durable-integrity.js';
 import {
   createDurableDataRoundBoundary,
+  type DurableDataRoundBoundary,
   DEFAULT_DURABLE_DATA_ROUND_BUDGET,
   manifestGraphsAfter,
 } from '../src/sync/requester/durable-data-round.js';
@@ -54,7 +55,7 @@ function rowsOf(index: number, count: number, literalLength = 1): Quad[] {
  * Feed one round's pages to its boundary. Each page retains `quads` and moves
  * the responder's raw offset past them and past `filtered` rows it dropped.
  */
-function roundOf(stop: (progress: SyncPageProgress) => boolean, resumedFromOffset = 0) {
+function roundOf(boundary: DurableDataRoundBoundary, resumedFromOffset = 0) {
   let nextOffset = resumedFromOffset;
   let acceptedQuads = 0;
   let acceptedHeapBytesEstimate = 0;
@@ -62,7 +63,7 @@ function roundOf(stop: (progress: SyncPageProgress) => boolean, resumedFromOffse
     nextOffset += quads.length + filtered;
     acceptedQuads += quads.length;
     acceptedHeapBytesEstimate += quads.reduce((total, quad) => total + estimateQuadHeapBytes(quad), 0);
-    return stop({ resumedFromOffset, nextOffset, acceptedQuads, acceptedHeapBytesEstimate, pageQuads: quads });
+    return boundary.afterPage({ resumedFromOffset, nextOffset, acceptedQuads, acceptedHeapBytesEstimate, pageQuads: quads });
   };
 }
 
@@ -266,11 +267,13 @@ describe('full-graph durable data round boundary', () => {
     // Repeating the same response cannot turn its unsafe ordering into a checkpoint.
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const onHardLimit = vi.fn();
-      const page = roundOf(createDurableDataRoundBoundary({
+      const boundary = createDurableDataRoundBoundary({
         manifest, budget: { ...ROW_BUDGET, maxRows: 60 }, onHardLimit,
-      }));
+      });
+      const page = roundOf(boundary);
       expect(page(rowsOf(1, 50))).toBe(false);
-      expect(() => page(rowsOf(0, 25))).toThrowError('not in manifest order');
+      expect(page(rowsOf(0, 25))).toBe(true);
+      expect(boundary.invalidGraphOrder).toBe(true);
       expect(onHardLimit).not.toHaveBeenCalled();
     }
     // With a tighter allowance the hard bound refuses the leading B even sooner.
@@ -302,7 +305,7 @@ describe('full-graph durable data round boundary', () => {
       checkpointStore,
       manifestDigest: DIGEST,
       manifestPrefixDigestAtOffset: () => PREFIX,
-      shouldStopAfterPage: createDurableDataRoundBoundary({ manifest }),
+      shouldStopAfterPage: createDurableDataRoundBoundary({ manifest }).afterPage,
     }));
 
     // The round read the whole asset and stopped on the next page.
@@ -328,7 +331,7 @@ describe('full-graph durable data round boundary', () => {
       checkpointStore,
       manifestDigest: DIGEST,
       manifestPrefixDigestAtOffset: () => PREFIX,
-      shouldStopAfterPage: createDurableDataRoundBoundary({ manifest }),
+      shouldStopAfterPage: createDurableDataRoundBoundary({ manifest }).afterPage,
     }));
     expect(second.resumedFromOffset).toBe(largeRows);
     expect(responder.requests[0]!.offset).toBe(largeRows);
@@ -348,7 +351,7 @@ describe('full-graph durable data round boundary', () => {
     const round = await fetchSyncPages(dataFetchParams(responder, {
       shouldStopAfterPage: (page) => {
         observed.push(page);
-        return boundary(page);
+        return boundary.afterPage(page);
       },
     }));
 
@@ -369,7 +372,7 @@ describe('full-graph durable data round boundary', () => {
     expect(planned?.completedGraphCount).toBeGreaterThan(0);
     // Replayed page by page, the same boundary decides to stop only on the last page.
     const replay = createDurableDataRoundBoundary({ manifest });
-    expect(observed.map((page) => replay(page))).toEqual([...observed.slice(1).map(() => false), true]);
+    expect(observed.map((page) => replay.afterPage(page))).toEqual([...observed.slice(1).map(() => false), true]);
     expect(responder.requests.at(-1)!.offset + responder.requests.at(-1)!.limit)
       .toBeLessThan(manifest.manifestRowCount);
   });

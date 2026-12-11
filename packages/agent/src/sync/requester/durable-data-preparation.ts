@@ -44,6 +44,12 @@ export async function prepareDurableDataInput(context: PreparationContext, input
       mode: { kind: 'heldMetadata', descriptors: dataPlan.descriptors },
       holdings: dataPlan };
   } else {
+    const roundBoundary = graphScopedManifest && exactAssetUals === undefined && !requireCompleteSnapshot
+      ? createDurableDataRoundBoundary({ manifest: graphScopedManifest, settlementSliceDeadline,
+          onHardLimit: ({ resumedFromOffset, nextOffset, acceptedQuads }) => logWarn(ctx,
+            `Durable data round for "${pid}" reached its hard limit at ${acceptedQuads} rows `
+              + `(offset ${resumedFromOffset}->${nextOffset}) without a complete graph to checkpoint`) })
+      : undefined;
     const rawDataResult = await fetchPhase({
       phase: 'data',
       graphUri: dataGraph,
@@ -56,18 +62,19 @@ export async function prepareDurableDataInput(context: PreparationContext, input
         )?.prefixDigest
         : undefined,
       forceFreshSession: preparedMeta.forceFreshUnboundDataSession || (graphScopedManifest !== null && !context.contentProofs),
-      // A full-graph round holds what it fetched until it is verified and
-      // stored, so it ends at a checkpointable graph within a row/heap budget.
-      // A caller that needs one complete snapshot from row 0 keeps one round.
-      shouldStopAfterPage: graphScopedManifest && exactAssetUals === undefined && !requireCompleteSnapshot
-        ? createDurableDataRoundBoundary({ manifest: graphScopedManifest, settlementSliceDeadline,
-            onHardLimit: ({ resumedFromOffset, nextOffset, acceptedQuads }) => logWarn(ctx,
-              `Durable data round for "${pid}" reached its hard limit at ${acceptedQuads} rows `
-                + `(offset ${resumedFromOffset}->${nextOffset}) without a complete graph to checkpoint`) })
-        : undefined,
+      shouldStopAfterPage: roundBoundary?.afterPage,
     });
     settlement.assertCurrent();
     events.peerResponded();
+    if (roundBoundary?.invalidGraphOrder) {
+      // Finish transport before invalidating both its saved checkpoint and responder token.
+      deleteCheckpoint(rawDataResult.checkpointKey);
+      if (rawDataResult.resumedFromOffset > 0) events.rejectResume({
+        manifestDigest: graphScopedManifest!.manifestDigest, offset: rawDataResult.resumedFromOffset,
+      });
+      throw Object.assign(new Error('Durable DATA partitions are not in manifest order'),
+        { code: 'SYNC_DATA_GRAPH_ORDER' });
+    }
     const preparedPayload = prepareDurableVerificationPayload({
       rawDataResult,
       rawMetaResult: metaResult,

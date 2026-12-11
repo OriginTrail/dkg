@@ -41,6 +41,11 @@ export const DEFAULT_DURABLE_DATA_ROUND_BUDGET: DurableDataRoundBudget = Object.
  * read to EOF instead of checkpointing the manifest end. Out-of-order partitions
  * are refused: a raw cursor after A cannot skip an earlier B that must be replayed.
  */
+export interface DurableDataRoundBoundary {
+  readonly invalidGraphOrder: boolean;
+  afterPage(progress: SyncPageProgress): boolean;
+}
+
 export function createDurableDataRoundBoundary(input: {
   readonly manifest: GraphScopedDurableManifestPlan;
   /** Soft wall-clock end of a recovery slice, when the caller has one. */
@@ -49,7 +54,7 @@ export function createDurableDataRoundBoundary(input: {
   /** Called once, when a hard limit ends the round. */
   readonly onHardLimit?: (progress: SyncPageProgress) => void;
   readonly now?: () => number;
-}): (progress: SyncPageProgress) => boolean {
+}): DurableDataRoundBoundary {
   const budget = input.budget ?? DEFAULT_DURABLE_DATA_ROUND_BUDGET;
   const now = input.now ?? Date.now;
   let initialized = false;
@@ -60,7 +65,9 @@ export function createDurableDataRoundBoundary(input: {
   let validBoundary = false;
   let firstGraphRows = 0;
   let firstGraphHeapBytes = 0;
-  return (progress) => {
+  let invalidGraphOrder = false;
+  return { get invalidGraphOrder() { return invalidGraphOrder; }, afterPage: (progress) => {
+    if (invalidGraphOrder) return true;
     if (!initialized) {
       initialized = true;
       const offset = progress.resumedFromOffset;
@@ -72,8 +79,8 @@ export function createDurableDataRoundBoundary(input: {
     retainedRows += progress.pageQuads.length;
     for (const quad of progress.pageQuads) {
       if (lastGraph !== undefined && compareCodePoint(quad.graph, lastGraph) < 0) {
-        throw Object.assign(new Error('Durable DATA partitions are not in manifest order'),
-          { code: 'SYNC_DATA_GRAPH_ORDER' });
+        invalidGraphOrder = true;
+        return true;
       }
       lastGraph = quad.graph;
       if (quad.graph === first?.graph) { firstGraphRows += 1; firstGraphHeapBytes += estimateQuadHeapBytes(quad); }
@@ -92,5 +99,5 @@ export function createDurableDataRoundBoundary(input: {
     ) return false;
     input.onHardLimit?.(progress);
     return true;
-  };
+  } };
 }

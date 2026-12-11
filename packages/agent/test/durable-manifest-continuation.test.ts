@@ -554,7 +554,9 @@ describe('manifest-bound durable DATA continuation', () => {
     expect(second.complete).toBe(true);
   });
 
-  it.each([false, true])('reports the refused current generation after a primed jump (rebound: %s)', async rebound => {
+  it.each([
+    [false, false], [true, false], [false, true], [true, true],
+  ])('reports the refused current generation after a primed jump (rebound: %s, out of order: %s)', async (rebound, outOfOrder) => {
     const { contextGraphId, remotePeerId, x, y } = makeScenario('responder-misaligned', (cg) => ({
       x: ordered([asset(cg, 1), asset(cg, 3)]),
       y: ordered([asset(cg, 1), asset(cg, 3), asset(cg, 5)]),
@@ -584,7 +586,7 @@ describe('manifest-bound durable DATA continuation', () => {
     const continuation: DurableMetaContinuation = { requesterScope: 'durable-recovery-meta:misaligned' };
     const misaligned = await harness.runDetailed({
       meta: currentMeta,
-      dataPage: (offset) => offset === 0 ? [...prefix, ...current.slice(1).flatMap(entry => entry.payload)] : offset === prefix.length ? prefix : [],
+      dataPage: (offset) => offset === 0 ? [...prefix, ...current.slice(1).flatMap(entry => entry.payload)] : offset === prefix.length ? (outOfOrder ? [...current[1]!.payload, ...prefix] : prefix) : [],
     }, continuation);
     expect(misaligned.result.complete).toBe(false);
     expect(harness.checkpointStore.get(key)).toBeUndefined();
@@ -592,12 +594,14 @@ describe('manifest-bound durable DATA continuation', () => {
     expect('decision' in misaligned ? misaligned.decision.resumeRejection : undefined)
       .toEqual({ manifestDigest: currentDigest, offset: prefix.length });
 
+    const rejectedSession = harness.dataRequests.at(-1)?.syncSessionId;
     harness.dataRequests.length = 0;
     const restarted = await harness.run({
       meta: currentMeta,
       dataPage: (offset) => offset === 0 ? [...prefix, ...current.slice(1).flatMap(entry => entry.payload)] : [],
     });
     expect(harness.dataRequests.map(({ offset }) => offset)).toEqual([0]);
+    expect(harness.dataRequests[0]?.syncSessionId).not.toBe(rejectedSession);
     expect(restarted.complete).toBe(true);
   });
 
