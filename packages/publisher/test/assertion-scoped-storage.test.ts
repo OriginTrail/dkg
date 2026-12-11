@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
+import { OxigraphStore, GraphSetIndexStore, SharedMemoryLiteralBlobStore, type Quad } from '@origintrail-official/dkg-storage';
 import {
   assertionScopedGraphUri, assertionScopedHasQuads, createAssertionScopedGraphReplacement,
   deleteAssertionScopedQuads, dropAssertionScopedGraphs, readAssertionScopedQuads,
@@ -23,6 +23,24 @@ beforeEach(async () => {
 afterEach(async () => { vi.restoreAllMocks(); await store.close(); });
 
 describe('assertion-scoped draft storage', () => {
+  it('reads only the assertion family through the literal-blob wrapper, without global inventory', async () => {
+    await store.insert(Array.from({ length: 200 }, (_, i) => ({
+      subject: 'urn:s', predicate: 'urn:p', object: '"unrelated"', graph: `urn:other:${i}`,
+    })));
+    const indexed = new GraphSetIndexStore(store);
+    await indexed.listGraphs(); // Production index warm-up is node work, not per-promote work.
+    const global = vi.spyOn(store, 'listGraphs').mockRejectedValue(new Error('global inventory forbidden'));
+    const prefix = vi.spyOn(indexed, 'readGraphInventory');
+    const has = vi.spyOn(store, 'hasGraph');
+    // These draft reads never write blobs, so no blob-directory creation is needed.
+    const wrapped = new SharedMemoryLiteralBlobStore(indexed, { blobDir: '/unused-draft-read-blobs', thresholdBytes: 1000 });
+    expect(sorted(await readAssertionScopedQuads(wrapped, root))).toEqual(sorted(logical));
+    expect(global).not.toHaveBeenCalled();
+    expect(prefix).toHaveBeenCalledTimes(1);
+    expect(prefix.mock.calls[0][0]).toContain(root);
+    expect(has).toHaveBeenCalledWith(root, undefined);
+  });
+
   it('restores logical graph names on reads and physical names in rollback snapshots', async () => {
     expect(sorted(await readAssertionScopedQuads(store, root))).toEqual(sorted(logical));
     const snapshot = await snapshotAssertionScopedGraphs(store, root);

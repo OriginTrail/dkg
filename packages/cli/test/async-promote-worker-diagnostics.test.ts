@@ -7,6 +7,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('@origintrail-official/dkg-publisher', () => import('../../publisher/src/index.js'));
 import {
+  tagPromoteError,
   type AsyncPromoteQueue,
   type PromoteTerminalJobClearer,
 } from '@origintrail-official/dkg-publisher';
@@ -37,7 +38,7 @@ describe('runPromoteJob diagnostics', () => {
     const job = await enqueueAndClaim();
     const sensitiveMessage = 'query failed for secret-sentinel and https://rpc.example/private-key';
     const failure = Object.assign(
-      new Error(`[promote:assertionScopedQuads] ${sensitiveMessage}`),
+      tagPromoteError('assertionScopedQuads', new Error(sensitiveMessage)),
       { name: 'CuratorRejectedError', code: 'CURATOR_REJECTED' },
     );
     const order: string[] = [];
@@ -138,7 +139,7 @@ describe('runPromoteJob diagnostics', () => {
       workerId: 'worker-test',
       runPromote: async (_request) => {
 
-        throw new Error('[promote:assertionScopedQuads] unknown fatal failure');
+        throw tagPromoteError('assertionScopedQuads', new Error('unknown fatal failure'));
       },
       now: fixture.clock.now,
       heartbeatIntervalMs: 0,
@@ -176,7 +177,7 @@ describe('runPromoteJob diagnostics', () => {
       workerId: 'worker-test',
       runPromote: async (_request) => {
 
-        throw new Error('[promote:assertionScopedQuads] unknown fatal failure');
+        throw tagPromoteError('assertionScopedQuads', new Error('unknown fatal failure'));
       },
       now: fixture.clock.now,
       heartbeatIntervalMs: 0,
@@ -223,7 +224,7 @@ describe('runPromoteJob diagnostics', () => {
         workerId: 'worker-test',
         runPromote: async (_request) => {
 
-          throw new Error('[promote:assertionScopedQuads] unknown fatal failure');
+          throw tagPromoteError('assertionScopedQuads', new Error('unknown fatal failure'));
         },
         now: fixture.clock.now,
         heartbeatIntervalMs: 0,
