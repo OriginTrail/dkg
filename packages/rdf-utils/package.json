@@ -18,7 +18,7 @@
     "./package.json": "./package.json"
   },
   "scripts": {
-    "build": "node scripts/generate-object-normalization.mjs --check --typescript-only && tsc",
+    "build": "node scripts/generate-object-normalization.mjs --check && tsc",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage && node ../../scripts/ci/check-coverage.mjs rdf-utils",
     "clean": "rm -rf dist tsconfig.tsbuildinfo"

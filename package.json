@@ -33,7 +33,7 @@
     "bench:swm-triple-volume": "pnpm --filter @origintrail-official/dkg benchmark:swm-triple-volume --",
     "bench:baseline": "pnpm --filter @origintrail-official/dkg-storage build && ESBENCH_RESULT=bench/results/baseline.json ESBENCH_HTML=1 ESBENCH_HTML_FILE=bench/results/baseline.html esbench --config bench/esbench.config.mjs",
     "bench:compare": "pnpm --filter @origintrail-official/dkg-storage build && ESBENCH_DIFF=bench/results/baseline.json ESBENCH_RESULT=bench/results/compare.json ESBENCH_HTML=1 ESBENCH_HTML_FILE=bench/results/compare.html esbench --config bench/esbench.config.mjs",
-    "check:rdf-normalization": "node packages/rdf-utils/scripts/generate-object-normalization.mjs --check",
+    "check:rdf-normalization": "node scripts/generate-rdf-normalization.mjs --check",
     "lint": "pnpm run check:rdf-normalization && node scripts/ci/check-tracked-text-nul.mjs && node scripts/ci/check-oxlint-baseline.mjs && node scripts/ci/check-incoming-copy-boundary.mjs && node scripts/check-libp2p-pins.mjs && pnpm run lint:tests",
     "check:file-size": "node scripts/audit-file-size.mjs",
     "lint:nul": "node scripts/ci/check-tracked-text-nul.mjs",
