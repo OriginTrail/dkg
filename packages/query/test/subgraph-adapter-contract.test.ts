@@ -73,6 +73,19 @@ describe('adapter subgraph view contract (preserved #1037 regressions)', () => {
     ]);
   });
 
+  it('keeps the same exact VM selector inside its requested subgraph', async () => {
+    await store.insert([
+      q('urn:exact:root', VIEW_NAME, '"root"', `did:dkg:context-graph:${CG_ID}/_verifiable_memory/author/1`),
+      q('urn:exact:code', VIEW_NAME, '"code"', `did:dkg:context-graph:${CG_ID}/code/_verifiable_memory/author/1`),
+      q('urn:exact:other', VIEW_NAME, '"other"', `did:dkg:context-graph:${CG_ID}/decisions/_verifiable_memory/author/1`),
+    ]);
+    const query = `SELECT ?s WHERE { ?s <${VIEW_NAME}> ?value }`;
+    const scoped = await engine.query(query, { contextGraphId: CG_ID, view: 'verifiable-memory', verifiedGraph: 'author/1', subGraphName: 'code' });
+    const root = await engine.query(query, { contextGraphId: CG_ID, view: 'verifiable-memory', verifiedGraph: 'author/1' });
+    expect(scoped.bindings).toEqual([{ s: 'urn:exact:code' }]);
+    expect(root.bindings).toEqual([{ s: 'urn:exact:root' }]);
+  });
+
   it('queries root data graph without subGraphName', async () => {
     const result = await engine.query(
       'SELECT ?s ?name WHERE { ?s <http://ex.org/name> ?name }',

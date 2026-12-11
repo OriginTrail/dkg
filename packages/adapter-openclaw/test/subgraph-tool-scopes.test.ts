@@ -29,6 +29,11 @@ describe('subgraph query and recall forwarding', () => {
     expect((await call('memory_search', { query: 'tea leaves', sub_graph_name })).details?.error).toBeTruthy();
     expect(internal.client.query).not.toHaveBeenCalled();
   });
+  it.each([undefined, '', '  '])('refuses subgraph queries without a concrete context graph: %j', async context_graph_id => {
+    const { call, internal } = setup();
+    expect((await call('dkg_query', { sparql: 'ASK {}', sub_graph_name: 'code', context_graph_id })).details?.error).toBeTruthy();
+    expect(internal.client.query).not.toHaveBeenCalled();
+  });
   it('keeps the agent-context requests unscoped during project recall', async () => {
     const { call, internal } = setup();
     expect((await call('memory_search', { query: 'tea leaves', sub_graph_name: 'code' })).details?.error).toBeFalsy();

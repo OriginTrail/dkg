@@ -277,6 +277,7 @@ export class DkgMemorySearchManager implements MemorySearchManager {
     // one failing (cg, view) pair emits exactly one warn and the
     // surviving layers continue to contribute results.
     interface LayerPlan {
+      subGraphName?: string;
       layer: MemoryLayer;
       source: MemorySource;
       trustWeight: number;
@@ -284,67 +285,22 @@ export class DkgMemorySearchManager implements MemorySearchManager {
       view: 'working-memory' | 'shared-working-memory' | 'verifiable-memory';
       sparql: string;
     }
-    const plans: LayerPlan[] = [
-      {
-        layer: 'agent-context-wm',
-        source: 'sessions',
-        trustWeight: 1.0,
-        contextGraphId: AGENT_CONTEXT_GRAPH,
-        view: 'working-memory',
-        sparql: permissiveSparql,
-      },
-      {
-        layer: 'agent-context-swm',
-        source: 'sessions',
-        trustWeight: 1.15,
-        contextGraphId: AGENT_CONTEXT_GRAPH,
-        view: 'shared-working-memory',
-        sparql: permissiveSparql,
-      },
-      {
-        layer: 'agent-context-vm',
-        source: 'sessions',
-        trustWeight: 1.3,
-        contextGraphId: AGENT_CONTEXT_GRAPH,
-        view: 'verifiable-memory',
-        sparql: permissiveSparql,
-      },
+    const scopes: Array<{ prefix: 'agent-context' | 'project'; source: MemorySource; contextGraphId: string; subGraphName?: string }> = [
+      { prefix: 'agent-context', source: 'sessions', contextGraphId: AGENT_CONTEXT_GRAPH },
     ];
-    if (projectContextGraphId) {
-      plans.push(
-        {
-          layer: 'project-wm',
-          source: 'memory',
-          trustWeight: 1.0,
-          contextGraphId: projectContextGraphId,
-          view: 'working-memory',
-          sparql: permissiveSparql,
-        },
-        {
-          layer: 'project-swm',
-          source: 'memory',
-          trustWeight: 1.15,
-          contextGraphId: projectContextGraphId,
-          view: 'shared-working-memory',
-          sparql: permissiveSparql,
-        },
-        {
-          layer: 'project-vm',
-          source: 'memory',
-          trustWeight: 1.3,
-          contextGraphId: projectContextGraphId,
-          view: 'verifiable-memory',
-          sparql: permissiveSparql,
-        },
-      );
-    }
+    if (projectContextGraphId) scopes.push({ prefix: 'project', source: 'memory', contextGraphId: projectContextGraphId, subGraphName });
+    const views = [ ['wm', 'working-memory', 1.0], ['swm', 'shared-working-memory', 1.15], ['vm', 'verifiable-memory', 1.3] ] as const;
+    const plans: LayerPlan[] = scopes.flatMap(scope => views.map(([suffix, view, trustWeight]) => ({
+      layer: `${scope.prefix}-${suffix}` as const, source: scope.source, contextGraphId: scope.contextGraphId,
+      subGraphName: scope.subGraphName, view, trustWeight, sparql: permissiveSparql,
+    })));
 
     const settled = await Promise.all(
       plans.map(plan =>
         this.deps.client
           .query(plan.sparql, {
             contextGraphId: plan.contextGraphId,
-            ...(plan.layer.startsWith('project-') && subGraphName !== undefined ? { subGraphName } : {}),
+            ...(plan.subGraphName !== undefined ? { subGraphName: plan.subGraphName } : {}),
             view: plan.view,
             agentAddress,
           })

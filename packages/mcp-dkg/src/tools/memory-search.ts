@@ -96,6 +96,7 @@ function unwrapAgentAddress(agentAddress: string): string {
 }
 
 interface LayerPlan {
+  subGraphName?: string;
   layer: MemoryLayer;
   contextGraphId: string;
   view: 'working-memory' | 'shared-working-memory' | 'verifiable-memory';
@@ -262,18 +263,14 @@ export function registerMemorySearchTool(
 }
 LIMIT ${cap}`;
 
-      const plans: LayerPlan[] = [
-        { layer: 'agent-context-wm', contextGraphId: AGENT_CONTEXT_GRAPH, view: 'working-memory' },
-        { layer: 'agent-context-swm', contextGraphId: AGENT_CONTEXT_GRAPH, view: 'shared-working-memory' },
-        { layer: 'agent-context-vm', contextGraphId: AGENT_CONTEXT_GRAPH, view: 'verifiable-memory' },
+      const scopes: Array<{ prefix: 'agent-context' | 'project'; contextGraphId: string; subGraphName?: string }> = [
+        { prefix: 'agent-context', contextGraphId: AGENT_CONTEXT_GRAPH },
       ];
-      if (projectId) {
-        plans.push(
-          { layer: 'project-wm', contextGraphId: projectId, view: 'working-memory' },
-          { layer: 'project-swm', contextGraphId: projectId, view: 'shared-working-memory' },
-          { layer: 'project-vm', contextGraphId: projectId, view: 'verifiable-memory' },
-        );
-      }
+      if (projectId) scopes.push({ prefix: 'project', contextGraphId: projectId, subGraphName });
+      const views = [ ['wm', 'working-memory'], ['swm', 'shared-working-memory'], ['vm', 'verifiable-memory'] ] as const;
+      const plans: LayerPlan[] = scopes.flatMap(scope => views.map(([suffix, view]) => ({
+        layer: `${scope.prefix}-${suffix}` as const, contextGraphId: scope.contextGraphId, view, subGraphName: scope.subGraphName,
+      })));
       const searchedLayers: MemoryLayer[] = plans.map((p) => p.layer);
 
       // Per-layer fan-out. A single layer's failure must NOT propagate —
@@ -286,7 +283,7 @@ LIMIT ${cap}`;
             .query({
               sparql,
               contextGraphId: plan.contextGraphId,
-              ...(plan.layer.startsWith('project-') && subGraphName !== undefined ? { subGraphName } : {}),
+              ...(plan.subGraphName !== undefined ? { subGraphName: plan.subGraphName } : {}),
               view: plan.view,
               agentAddress,
             })

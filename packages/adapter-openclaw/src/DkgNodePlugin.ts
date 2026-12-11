@@ -2874,6 +2874,7 @@ export class DkgNodePlugin {
       if (semantics !== undefined && semantics !== 'merged' && semantics !== 'per-asset') return this.error('"semantics" must be one of: merged, per-asset.');
       const subGraphName = args.sub_graph_name;
       if (subGraphName !== undefined && (typeof subGraphName !== 'string' || !validateSubGraphName(subGraphName).valid)) return this.error('Invalid sub_graph_name');
+      if (subGraphName !== undefined && contextGraphId === undefined) return this.error('sub_graph_name requires a concrete context_graph_id');
       const assertionName = args.assertion_name, verifiedGraph = args.verified_graph;
       if (assertionName !== undefined && (view !== 'working-memory' || typeof assertionName !== 'string' || !validateAssertionName(assertionName).valid)) return this.error('assertion_name requires working-memory and a valid assertion name');
       if (verifiedGraph !== undefined && (view !== 'verifiable-memory' || typeof verifiedGraph !== 'string' || !verifiedGraph.trim())) return this.error('verified_graph requires verifiable-memory and a non-empty graph');
