@@ -1,5 +1,5 @@
 /**
- * The centre tab bar (DESIGN.md · Navigation). Tabs behave like browser tabs:
+ * The centre tab bar (DESIGN.md, Navigation). Tabs behave like browser tabs:
  * marks show what each tab is, Dashboard is pinned first, tabs reorder by
  * drag or Ctrl+Shift+←/→, close with ×, middle-click or the context menu,
  * and the ⌄ menu lists every open tab plus recently closed ones.

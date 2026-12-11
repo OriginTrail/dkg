@@ -29,12 +29,12 @@ import { WEIGHTS } from './design-rules.mjs';
 /** Whether a finding fails the check: everything but a height. @param {Finding} f @returns {f is BlockingFinding} */
 export const fails = (f) => f.kind !== 'height';
 
-export const ADD = 'or, if this is a new rule, add a token (DESIGN.md · Adding to the system)';
+export const ADD = 'or, if this is a new rule, add a token (DESIGN.md, Adding to the system)';
 
 const WEIGHT_LIST = `${WEIGHTS.slice(0, -1).join(', ')} or ${WEIGHTS[WEIGHTS.length - 1]}`;
 
 /**
- * The closest step. On a tie, `up` picks the larger one (DESIGN.md · Spacing: padding rounds up, gaps and margins down).
+ * The closest step. On a tie, `up` picks the larger one (DESIGN.md, Spacing: padding rounds up, gaps and margins down).
  * @param {Step[]} scale @param {number} value @param {boolean} [up]
  * @returns {Step | null}
  */
@@ -76,7 +76,7 @@ export function suggest(scales, hit) {
       if ('unit' in hit) return { kind: hit.kind, value, use: `corners are px tokens (--radius-*): work out ${value} in px and use the nearest, ${ADD}`, offScale: true };
       return { value, ...scaleRule(hit.kind, scales.radius, hit.n) };
     case 'spacing': {
-      // A negative margin is the step it pulls back by, negated (DESIGN.md · Spacing).
+      // A negative margin is the step it pulls back by, negated (DESIGN.md, Spacing).
       const negative = 'unit' in hit ? value.startsWith('-') : hit.n < 0;
       if ('unit' in hit) {
         return negative

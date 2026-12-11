@@ -85,7 +85,7 @@ describe('marketplace Treasury', () => {
     const unknown: Account = { ...owned, accountId: '13', serviceCapable: false, capabilityUnknown: true, refusal: undefined };
     const c = await render(React.createElement(Treasury, { funding: fundingWith([capped, unknown]), onChanged: () => undefined }));
     const window = row(c, '12').querySelector('[data-copy="treasury.window.capped"]');
-    expect(window?.textContent).toBe(`Window ${owned.window.index}: 1 TRAC left, capped per window · 2.5 TRAC top-up buffer`);
+    expect(window?.textContent).toBe(`Window ${owned.window.index}: 1 TRAC left, capped per window, 2.5 TRAC top-up buffer`);
     expect(row(c, '12').querySelector('[data-copy="treasury.window"]')).toBeNull();
     expect(row(c, '12').querySelector('[data-copy="treasury.capable"]')).not.toBeNull();
     expect(row(c, '13').querySelector('[data-copy="treasury.unknown"]')?.textContent).toBe("Can't tell right now whether it can pay for services");
@@ -141,7 +141,7 @@ describe('marketplace Treasury', () => {
     ]);
     expect(sent[1].body).toEqual({ maxCostPerEpoch: '250000000000000000', expiresAt: NOW_S + 7 * DAY });
     expect(onChanged).toHaveBeenCalledTimes(1);
-    expect(row(c, '12').textContent).toContain('Sent · tx 0xd2d2…d2d2');
+    expect(row(c, '12').textContent).toContain('Sent: tx 0xd2d2…d2d2');
     expect(byTestId(c, 'mkt-limits-form')).toBeNull();
   });
 
@@ -168,7 +168,7 @@ describe('marketplace Treasury', () => {
       { method: 'POST', url: '/api/marketplace/accounts/9/buyer-consent', body: { maxCostPerEpoch: '250000000000000000', expiresAt: NOW_S + 7 * DAY } },
     ]);
     const consent = byTestId(c, 'mkt-consent')?.textContent ?? '';
-    expect(consent).toContain('Give this to account 9\'s owner');
+    expect(consent).toContain('Send this request to the owner of account 9');
     expect(consent).toContain('"maxCostPerEpoch": "250000000000000000"');
     expect(consent).toContain(`"expiresAt": ${NOW_S + 7 * DAY}`);
     expect(onChanged).not.toHaveBeenCalled();
@@ -200,7 +200,7 @@ describe('marketplace Treasury', () => {
     await click(byTestId(c, 'mkt-remove-buyer-7-yes'));
     expect(writes(sent)).toEqual([{ method: 'DELETE', url: `/api/marketplace/accounts/7/buyers/${grant.buyer}`, body: undefined }]);
     expect(onChanged).toHaveBeenCalledTimes(1);
-    expect(row(c, '7').textContent).toContain('Sent · tx 0xd2d2…d2d2');
+    expect(row(c, '7').textContent).toContain('Sent: tx 0xd2d2…d2d2');
   });
 
   it('turns service spending off wherever it is on, and on only where the refusal is that it is off', async () => {

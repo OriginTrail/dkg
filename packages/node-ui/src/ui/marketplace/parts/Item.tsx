@@ -1,63 +1,13 @@
-// The building blocks of the section's rows and summaries: a row with its
-// status, the reason, and the action that fixes it; a list of facts; a flow
-// of steps with the amount at each; and a share bar.
+// What the section's summaries share: facts labelled from the text table, a flow of
+// steps with the amount at each, and a share bar. Rows are the shared ItemRow.
 import React from 'react';
-import { ChevronRight, Circle } from 'lucide-react';
-import { StatusGlyph } from '../../components/ds/Badge.js';
+import { ChevronRight } from 'lucide-react';
+import { Facts as FactList } from '../../components/ds/Facts.js';
 import { copy, type CopyKey } from '../copy.generated.js';
 
-export type Tone = 'success' | 'warning' | 'danger' | 'pending' | 'neutral';
-
-/** A status mark: the status glyph in its colour, or an open circle for a step not taken yet. */
-export function Mark({ tone }: { tone: Tone }): React.ReactElement {
-  return (
-    <span className={`mkt-mark mkt-tone-${tone}`} aria-hidden="true">
-      {tone === 'neutral' ? <Circle size={14} /> : <StatusGlyph tone={tone} />}
-    </span>
-  );
-}
-
-/**
- * One row: its mark, its title and status, what it is, why it is in that state
- * (in the status's colour), and the actions that change it.
- */
-export function ItemRow({ tone, title, status, children, reason, actions, testId, state }: {
-  tone: Tone;
-  title: React.ReactNode;
-  /** Badges or short states after the title. */
-  status?: React.ReactNode;
-  /** Lines under the title. */
-  children?: React.ReactNode;
-  reason?: React.ReactNode;
-  actions?: React.ReactNode;
-  testId?: string;
-  state?: string;
-}): React.ReactElement {
-  return (
-    <div className="mkt-item" data-testid={testId} data-state={state}>
-      <Mark tone={tone} />
-      <div className="mkt-item-main">
-        <div className="mkt-item-title">{title}{status ? <span className="mkt-item-status">{status}</span> : null}</div>
-        {children}
-        {reason ? <div className={`mkt-item-reason mkt-tone-${tone}`}>{reason}</div> : null}
-      </div>
-      {actions ? <div className="mkt-item-actions">{actions}</div> : null}
-    </div>
-  );
-}
-
-/** Label and value rows, as a card's facts. */
+/** A card's facts, with each label from the text table. */
 export function Facts({ rows, testId }: { rows: ReadonlyArray<{ key: CopyKey; value: React.ReactNode; testId?: string }>; testId?: string }): React.ReactElement {
-  return (
-    <dl className="mkt-facts" data-testid={testId}>
-      {rows.map((r) => (
-        <div key={r.key} className="mkt-fact" data-testid={r.testId}>
-          <dt className="mkt-muted" data-copy={r.key}>{copy(r.key)}</dt>
-          <dd>{r.value}</dd>
-        </div>
-      ))}
-    </dl>
-  );
+  return <FactList testId={testId} rows={rows.map((r) => ({ id: r.key, label: <span data-copy={r.key}>{copy(r.key)}</span>, value: r.value, testId: r.testId }))} />;
 }
 
 /** Steps from one amount to the next: the label, the amount, and what it is. */

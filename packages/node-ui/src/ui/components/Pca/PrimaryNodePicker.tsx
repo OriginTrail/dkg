@@ -126,7 +126,7 @@ export function PrimaryNodePicker({
   const selectedStake = selectedNode ? formatWeiToTrac(selectedNode.stake) : null;
   const selectedSummary =
     value !== ''
-      ? `Selected node #${value}${selectedStake ? ` · ${selectedStake} TRAC staked` : ''}${pickedOwn ? ' · this node' : ''}`
+      ? `Selected node #${value}${selectedStake ? `, ${selectedStake} TRAC staked` : ''}${pickedOwn ? ' (this node)' : ''}`
       : null;
   const selectedSummaryId = selectedSummary ? `${listboxId}-selected` : undefined;
 
@@ -241,8 +241,8 @@ export function PrimaryNodePicker({
               <span>Selected primary node</span>
               <strong>
                 Node #{value}
-                {selectedStake ? ` · ${selectedStake} TRAC staked` : ''}
-                {pickedOwn ? ' · this node' : ''}
+                {selectedStake ? `, ${selectedStake} TRAC staked` : ''}
+                {pickedOwn ? ' (this node)' : ''}
               </strong>
             </div>
           )}

@@ -81,7 +81,7 @@ export default function PermissionSummary({ scope, previous, checked, graphs, ag
     {!checked ? <p>Checking the current approval…</p> : !previous ? <p>New approval. The permissions above will be granted when you approve.</p>
       : !previous.binding.enabled ? <p>The previous approval is disabled. Approving enables execution again.</p> : null}
     {before && (changed.length ? <ul>{changed.map(label => <li key={label}>{describeChange(label)}.</li>)}</ul> : <p>No permission or Program version changes.</p>)}
-    {before && changed.length > 0 && <details><summary>Advanced · exact approval changes</summary><JsonViewer value={Object.fromEntries(changed.map(k => [k, { previous: before[k], requested: now[k] }]))} label="Approval changes" /></details>}
+    {before && changed.length > 0 && <details><summary>Advanced: exact approval changes</summary><JsonViewer value={Object.fromEntries(changed.map(k => [k, { previous: before[k], requested: now[k] }]))} label="Approval changes" /></details>}
     <p className="program-editor-help">Approval pins this saved version and the selected child approvals. Saving a draft or Program does not grant access.</p>
   </section>;
 }

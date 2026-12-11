@@ -3,6 +3,7 @@
 // factor, what it offers this epoch with where each price stands against the
 // other sellers' of that service, and the value it served by epoch.
 import React from 'react';
+import { Card } from '../../../components/ds/Card.js';
 import { copy, type CopyKey } from '../../copy.generated.js';
 import { marketplaceApi } from '../../api/client.js';
 import type { CatalogAnswer, Storefront } from '../../api/types.js';
@@ -19,7 +20,7 @@ function Body({ store, summary, catalog, onService }: { store: Storefront; summa
   const fee = store.operatorFeeBps ?? summary?.operatorFeeBps;
   return (
     <>
-      <div className="ds-card mkt-card" data-testid="mkt-store-facts">
+      <Card data-testid="mkt-store-facts">
         <Facts rows={[
           { key: 'browse.col.stake', value: copy('ov.trac', { trac: fmtTracGrouped(store.gate.stake) }) },
           { key: 'browse.col.fee', value: fee !== undefined ? copy('earn.pct', { pct: pct(fee) }) : copy('browse.unknown') },
@@ -29,8 +30,8 @@ function Body({ store, summary, catalog, onService }: { store: Storefront; summa
         <p className="mkt-muted mkt-xs" data-copy="gate.core" data-testid="mkt-store-gate">
           <CoreNodeChecks items={[...coreNodeBasics(store.gate), { label: copy('gate.factor', { factor }) }]} />
         </p>
-      </div>
-      <div className="ds-card mkt-card" data-testid="mkt-store-offers">
+      </Card>
+      <Card data-testid="mkt-store-offers">
         <h2 data-copy="store.offers">{copy('store.offers')}</h2>
         {store.offers.length === 0 && <div className="mkt-muted mkt-xs" data-copy="store.offers.none">{copy('store.offers.none')}</div>}
         {store.offers.map((o) => {
@@ -39,8 +40,8 @@ function Body({ store, summary, catalog, onService }: { store: Storefront; summa
           const unit = svc ? unitOf(svc) : o.unit;
           return (
             <div key={o.serviceId} className="mkt-mhead mkt-prow" data-testid={`mkt-store-offer-${o.serviceId}`}>
-              <span className="mkt-item-main">
-                <button type="button" className="mkt-sellerlink" data-testid={`mkt-store-open-${o.serviceId}`} data-copy="_data" title={svc?.label} onClick={() => onService(o.serviceId)}>
+              <span className="ds-item-main">
+                <button type="button" className="ds-btn ds-link" data-testid={`mkt-store-open-${o.serviceId}`} data-copy="_data" title={svc?.label} onClick={() => onService(o.serviceId)}>
                   <strong>{serviceName(svc, o.serviceId)}</strong>
                 </button>
                 <span className="mkt-fork">
@@ -55,24 +56,25 @@ function Body({ store, summary, catalog, onService }: { store: Storefront; summa
             </div>
           );
         })}
-      </div>
-      <div className="ds-card mkt-card">
+      </Card>
+      <Card>
         <h2 data-copy="store.served">{copy('store.served')}</h2>
         <div className="ds-table-scroll">
-          <table className="mkt-act" data-testid="mkt-store-served">
+          <table className="data-table mkt-rows" data-testid="mkt-store-served">
+            <thead><tr><th data-copy="earn.col.epoch">{copy('earn.col.epoch')}</th><th className="ds-num" data-copy="store.col.served">{copy('store.col.served')}</th><th className="ds-num" data-copy="store.col.weighted">{copy('store.col.weighted')}</th></tr></thead>
             <tbody>
               {store.recent.map((r) => (
                 <tr key={r.epoch}>
-                  <td className="mkt-mono" data-copy="store.epoch">{copy('store.epoch', { n: r.epoch })}</td>
-                  <td data-copy="store.served.value">{copy('store.served.value', { trac: fmtTrac(r.servedValue) })}</td>
-                  <td className="mkt-muted" data-copy="store.weighted.value">{copy('store.weighted.value', { trac: fmtTrac(r.weightedValue) })}</td>
+                  <td data-copy="_data">{r.epoch}</td>
+                  <td className="ds-num" data-copy="ov.trac">{copy('ov.trac', { trac: fmtTrac(r.servedValue) })}</td>
+                  <td className="ds-num" data-copy="ov.trac">{copy('ov.trac', { trac: fmtTrac(r.weightedValue) })}</td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
         <p className="mkt-muted mkt-xs" data-copy="store.note">{copy('store.note')}</p>
-      </div>
+      </Card>
     </>
   );
 }
@@ -82,7 +84,7 @@ export function SellerPage({ identityId, summary, catalog, onService }: { identi
   const name = s.data?.name ?? summary?.name ?? null;
   return (
     <div className="mkt-frame" data-testid="mkt-storefront" data-seller={identityId}>
-      <div className="ds-card mkt-card">
+      <Card>
         <div className="mkt-cardhead">
           <h2 data-copy="_data">{sellerLabel(identityId, name)}</h2>
           <span className="mkt-fork">
@@ -93,7 +95,7 @@ export function SellerPage({ identityId, summary, catalog, onService }: { identi
         <p className="mkt-muted mkt-xs" data-copy="browse.seller.note">{copy('browse.seller.note')}</p>
         {s.err && !s.data ? <ErrorCard err={s.err} onRetry={s.reload} /> : null}
         {!s.data && !s.err && <div className="mkt-muted" data-copy="state.loading">{copy('state.loading')}</div>}
-      </div>
+      </Card>
       {s.data && <Body store={s.data} summary={summary} catalog={catalog} onService={onService} />}
     </div>
   );

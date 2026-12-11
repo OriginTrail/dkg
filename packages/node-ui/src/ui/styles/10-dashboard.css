@@ -142,7 +142,7 @@
 .v10-cg-colhead, .v10-cg-row {
   display: grid;
   /* Reverted from the round-2 over-flex: a fully-flexible Size column
-     wrapped the inline "N entities · M triples" onto multiple lines on
+     wrapped the inline "N entities, M triples" onto multiple lines on
      narrow widths, which read worse than a slightly-truncated name
      (round-3 feedback). Back to the pre-round-2 fixed-ish Size width
      and 1fr Name (Name truncates with ellipsis when squeezed). */

@@ -112,7 +112,7 @@
   background: var(--bg-surface); border: 1px solid var(--border-default); color: var(--text-primary);
 }
 /* Each participant leads with its agent avatar (AgentDot), the same
-   circle agents have in the graphs. "You" is bold (plus the ` · you`
+   circle agents have in the graphs. "You" is bold (plus the `(you)`
    tag); a curator also carries the diamond role mark. */
 .v10-po-participant.is-self { font-weight: 700; }
 .v10-po-participant-role { order: 2; color: var(--role-text); }
@@ -121,8 +121,8 @@
 .v10-po-participant-name {
   white-space: nowrap;
 }
-/* ui-lead item 2 — suffix tags render as separate spans with a
-   CSS-driven `·` separator. Keeps the data string semantic-free
+/* ui-lead item 2 — suffix tags render as separate spans, in CSS-driven
+   brackets. Keeps the data string semantic-free
    (the tag text is just "you" / "curator" — no glyphs or
    punctuation in the DOM textContent). */
 .v10-po-participant-tag {
@@ -130,10 +130,11 @@
   color: var(--text-secondary);
 }
 .v10-po-participant-tag::before {
-  content: "·";
-  margin: 0 var(--space-6);
-  color: var(--text-ghost);
-  font-weight: 400;
+  content: "(";
+  margin-left: var(--space-6);
+}
+.v10-po-participant-tag::after {
+  content: ")";
 }
 /* Pending join requests — peer section under Participant agents,
    curator-only. */

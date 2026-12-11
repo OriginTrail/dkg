@@ -3,10 +3,10 @@
 // this pins the financial-correctness invariants directly on approveBatch.ts —
 // no React, no DOM — so a regression in the sequential loop / error taxonomy /
 // #9 accounting is caught in isolation:
-//   #9 confirmed≠submitted · owner-gate(403) abort · cap abort · cooperative stop
-//   finalization · N5-conflict (conflict only on positive registered===false) ·
-//   stranded honesty · sponsor vs dead-sponsor · mid-batch error CONTINUES ·
-//   onApproved fires after BATCH_DONE · sequential ordering.
+//   #9 confirmed≠submitted, owner-gate(403) abort, cap abort, cooperative stop
+//   finalization, N5-conflict (conflict only on positive registered===false),
+//   stranded honesty, sponsor vs dead-sponsor, mid-batch error CONTINUES,
+//   onApproved fires after BATCH_DONE, sequential ordering.
 
 import { describe, expect, it, vi } from 'vitest';
 import { ContractFunctionRevertedError } from 'viem';

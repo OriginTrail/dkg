@@ -1,5 +1,5 @@
 // Edge and Core name the role a node performs, so they keep their capitals in
-// anything a person reads (DESIGN.md · Type). Comments and role values in code are fine.
+// anything a person reads (DESIGN.md, Type). Comments and role values in code are fine.
 import { describe, expect, it } from 'vitest';
 import { read, tsxFiles, where } from './helpers/source.js';
 import { shownLines } from './helpers/visible-text.js';

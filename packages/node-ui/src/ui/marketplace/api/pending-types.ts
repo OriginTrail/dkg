@@ -119,7 +119,7 @@ export interface Earnings {
   /**
    * This node's share of the pool, as the chain computes it (QueryInferenceSettlement.queryInferenceGross): its counted
    * value R against every node's ΣR, and its value at its stake factor (QueryInferenceScore) against every node's,
-   * blended by the epoch's λ: (1 − λ) · R/ΣR + λ · QIS/ΣQIS. With no value at a stake factor on the network, the
+   * blended by the epoch's λ: (1 − λ) × R/ΣR + λ × QIS/ΣQIS. With no value at a stake factor on the network, the
    * second part takes the first's share.
    */
   share: {

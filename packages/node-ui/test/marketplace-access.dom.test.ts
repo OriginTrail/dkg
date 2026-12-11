@@ -56,11 +56,11 @@ describe('marketplace Access', () => {
     const c = await render(access());
     await waitForText(c, 'my-agent');
     const agent = byTestId(c, 'mkt-key-dkgmk_1a2b3c4d');
-    expect(agent?.textContent).toContain('0.61 of 2 TRAC spent · 1.39 TRAC left');
-    expect(agent?.textContent).toContain('Every service this epoch\'s subscription funds · 5 rps · never · last used 5 min ago');
+    expect(agent?.textContent).toContain('0.61 of 2 TRAC spent, 1.39 TRAC left');
+    expect(agent?.textContent).toContain('Every service this epoch\'s subscription funds, 5 rps, never expires, last used 5 min ago');
     expect(agent?.textContent).toContain('31% of budget');
     expect(agent?.textContent).toContain('mostly qwen2.5-14b-instruct');
-    expect(byTestId(c, 'mkt-key-dkgmk_5e6f7a8b')?.textContent).toContain('2 services · 2 rps · expires in 23 d');
+    expect(byTestId(c, 'mkt-key-dkgmk_5e6f7a8b')?.textContent).toContain('2 services, 2 rps, expires in 23 d');
     expect(byTestId(c, 'mkt-key-dkgmk_9c0d1e2f')?.getAttribute('data-revoked')).toBe('true');
     expect(c.textContent).not.toContain(MISSING_COPY);
   });
@@ -71,11 +71,11 @@ describe('marketplace Access', () => {
     await waitForText(c, 'ci-bot');
     // 0.09 spent and 0.2 reserved of 0.5: the gateway takes calls only within the 0.21 left.
     const bot = byTestId(c, 'mkt-key-dkgmk_5e6f7a8b');
-    expect(bot?.textContent).toContain('0.09 of 0.5 TRAC spent · 0.2 TRAC reserved · 0.21 TRAC left');
+    expect(bot?.textContent).toContain('0.09 of 0.5 TRAC spent, 0.2 TRAC reserved, 0.21 TRAC left');
     expect(bot?.textContent).toContain('58% of budget');
     // A key with nothing reserved reads as before.
-    expect(byTestId(c, 'mkt-key-dkgmk_1a2b3c4d')?.textContent).toContain('0.61 of 2 TRAC spent · 1.39 TRAC left');
-    expect(byTestId(c, 'mkt-reserved-note')?.textContent).toContain('Reserved is held for calls not yet settled');
+    expect(byTestId(c, 'mkt-key-dkgmk_1a2b3c4d')?.textContent).toContain('0.61 of 2 TRAC spent, 1.39 TRAC left');
+    expect(byTestId(c, 'mkt-reserved-note')?.textContent).toContain('Reserved is set aside for calls that haven\'t settled yet');
   });
 
   it('mints a key with the budget, services, rate and expiry entered, and shows its secret once, with the gateway\'s base URL', async () => {
@@ -162,7 +162,7 @@ describe('marketplace Access', () => {
     await waitForText(c, 'Keys for agents');
     const agent = () => byTestId(c, 'mkt-agent-openclaw');
     expect(agent()?.getAttribute('data-state')).toBe('not-renewing');
-    expect(agent()?.textContent).toContain('Its 2 TRAC budget covers epoch 664 only, but the plan pays until epoch 670: once it is spent, OpenClaw is refused in epochs that are paid.');
+    expect(agent()?.textContent).toContain('This key\'s 2 TRAC budget is for epoch 664 only, but your plan runs until epoch 670. Once it\'s spent, OpenClaw can\'t make calls, even in epochs you\'ve paid for.');
     expect(agent()?.textContent).toContain('does not renew');
     await click(byTestId(c, 'mkt-renew-dkgmk_1a2b3c4d'));
     await waitForText(c, 'The budget starts again each epoch the plan pays for, until epoch 670.');
@@ -180,7 +180,7 @@ describe('marketplace Access', () => {
     expect((byTestId(c, 'mkt-mint-agent') as HTMLSelectElement).value).toBe('hermes');
     expect((byTestId(c, 'mkt-mint-label') as HTMLInputElement).value).toBe('Hermes');
     expect((byTestId(c, 'mkt-mint-renews') as HTMLInputElement).checked).toBe(true);
-    expect(byTestId(c, 'mkt-mint')?.textContent).toBe('Make a key for Hermes');
+    expect(byTestId(c, 'mkt-mint')?.textContent).toBe('Create a key for Hermes');
     await click(byTestId(c, 'mkt-mint'));
     await waitForText(c, 'Paste these two lines into Hermes\'s settings, where it takes an OpenAI-compatible base URL and API key.');
     expect(node.writes).toHaveLength(1);

@@ -472,7 +472,7 @@ describe('ConvictionDetailView B3 — live approved-wallet table', () => {
     const rows = container.querySelectorAll('[data-testid="pca-agent-row"]');
     expect(rows.length).toBe(2); // includes the EXTERNAL wallet the node can't probe
     // The node's own wallet is badged; the caveat is gone once the full list renders.
-    expect(container.textContent).toContain('approved · this node');
+    expect(container.textContent).toContain('approved, this node');
     expect(container.textContent).not.toContain('not the full list');
     await unmount();
   });

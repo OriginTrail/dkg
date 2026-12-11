@@ -453,15 +453,15 @@ describe('marketplace Plans › History', () => {
     expect(byTestId(c, 'mkt-history')?.querySelector('[data-testid="mkt-error-card"]')).toBeNull();
   });
 
-  it('gives a statement per epoch: paid, landed and counted, unused, by service, with an export', async () => {
+  it('gives a statement per epoch: paid, used, unused, by service, with an export', async () => {
     useNode('active');
     useSubpages.setState({ plans: 'history' });
     const c = await render(plans());
     await waitForText(c, 'Statements');
     await waitForText(c, 'Epoch 663');
     expect(byTestId(c, 'mkt-statement-664')?.getAttribute('data-final')).toBe('false');
-    expect(text(c, 'mkt-statement-664')).toContain('1.37 TRAC landed and counted so far · 0.155 TRAC held · 8 calls');
-    expect(text(c, 'mkt-statement-663')).toContain('4.62 TRAC landed and counted · 0.38 TRAC stayed in the pool unused · 214 calls');
+    expect(text(c, 'mkt-statement-664')).toContain('8 calls so far: 1.37 TRAC used, 0.155 TRAC held');
+    expect(text(c, 'mkt-statement-663')).toContain('214 calls: 4.62 TRAC used, 0.38 TRAC unused');
     expect(text(c, 'mkt-statement-662')).toContain('Paid 4.5 TRAC from account 7 for 5 TRAC of service');
     await click(byTestId(c, 'mkt-statement-open-663'));
     expect(byTestId(c, 'mkt-statement-lines-663')?.querySelectorAll('tbody tr')).toHaveLength(3);

@@ -5,7 +5,7 @@ import { RetryButton } from './ds/RetryButton.js';
 
 /** A continuation surface for views that consume the bounded memory preview.
  *  A strip at the top of a view by default; `inset` makes it a note inside a card or
- *  column (DESIGN.md · Feedback states: notices). */
+ *  column (DESIGN.md, Feedback states: notices). */
 export function MemoryReadStatus({ memory, inset = false }: { memory: MemoryData; inset?: boolean }) {
   if (!memory.partial && !memory.pageError) return null;
   return <div className={inset ? 'v10-modal-warning ds-card-nested v10-inset-note' : 'v10-stale-banner'} role="status">

@@ -1,5 +1,5 @@
 /**
- * Label formatting shared across the UI (DESIGN.md · Type: sentence case).
+ * Label formatting shared across the UI (DESIGN.md, Type: sentence case).
  * Pure functions with no component dependencies, so shell, pages and
  * project views can use them without importing a feature component.
  */

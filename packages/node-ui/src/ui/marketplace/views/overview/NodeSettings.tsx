@@ -4,6 +4,8 @@
 // from its config when it starts, so a save says when it applies: the
 // answer's restartNeeded, until the node restarts, keeps the saved values.
 import React, { useState } from 'react';
+import { Card } from '../../../components/ds/Card.js';
+import { Note } from '../../../components/ds/Note.js';
 import { copy } from '../../copy.generated.js';
 import { pendingApi } from '../../api/pending-client.js';
 import type { MarketplaceStatus } from '../../api/pending-types.js';
@@ -35,7 +37,7 @@ export function NodeSettings({ status, onSaved }: { status: MarketplaceStatus; o
   };
   const fx = status.fx;
   return (
-    <div className="ds-card mkt-card" data-testid="mkt-ov-node">
+    <Card data-testid="mkt-ov-node">
       <div className="mkt-cardhead">
         <h2 data-copy="ov.node">{copy('ov.node')}</h2>
         <button type="button" className="ds-btn" data-testid="mkt-ov-settings" data-copy="ov.settings" aria-expanded={open} onClick={() => setOpen((o) => !o)}>{copy('ov.settings')}</button>
@@ -53,11 +55,10 @@ export function NodeSettings({ status, onSaved }: { status: MarketplaceStatus; o
           <label className="mkt-check"><input type="checkbox" checked={!edge && selling} disabled={edge} data-testid="mkt-settings-selling" onChange={(e) => setSelling(e.target.checked)} />{' '}<span data-copy="settings.selling">{copy('settings.selling')}</span></label>
           {edge && <div className="mkt-muted mkt-xs" data-copy="settings.selling.edge">{copy('settings.selling.edge')}</div>}
           <label className="mkt-field"><span data-copy="settings.rate">{copy('settings.rate')}</span>
-            <span><input className="ds-input mkt-input mkt-input--short mkt-mono" inputMode="decimal" value={rate} data-testid="mkt-settings-rate" aria-invalid={!rateOk} onChange={(e) => setRate(e.target.value)} />{' '}<span className="mkt-muted mkt-xs" data-copy="settings.rate.unit">{copy('settings.rate.unit')}</span></span>
+            <span><input className="ds-input mkt-input mkt-input--short" inputMode="decimal" value={rate} data-testid="mkt-settings-rate" aria-invalid={!rateOk} onChange={(e) => setRate(e.target.value)} />{' '}<span className="mkt-muted mkt-xs" data-copy="settings.rate.unit">{copy('settings.rate.unit')}</span></span>
           </label>
           {!rateOk && <div className="mkt-errline mkt-xs" data-copy="settings.rate.invalid">{copy('settings.rate.invalid')}</div>}
-          {stops.map((k) => <div key={k} className="mkt-notice" role="note" data-copy={k}>{copy(k, { n: status.epoch })}</div>)}
-          <div className="mkt-muted mkt-xs" data-copy="settings.note">{copy('settings.note')}</div>
+          {stops.map((k) => <Note key={k} role="note" data-copy={k}>{copy(k, { n: status.epoch })}</Note>)}
           {err ? <ErrorCard err={err} onRetry={save} /> : null}
           <div className="mkt-fork mkt-gate-actions">
             <button type="button" className="ds-btn" data-copy="ctl.cancel" onClick={() => setOpen(false)}>{copy('ctl.cancel')}</button>
@@ -65,6 +66,6 @@ export function NodeSettings({ status, onSaved }: { status: MarketplaceStatus; o
           </div>
         </div>
       )}
-    </div>
+    </Card>
   );
 }

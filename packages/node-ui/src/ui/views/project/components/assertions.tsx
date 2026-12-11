@@ -191,7 +191,7 @@ export function AssertionsList({ contextGraphId, layer, includeQueryCatalog = fa
   return (
     <div className="v10-assertion-scroll" data-cg-scroll-key={scrollKey}>
       <div className="v10-wm-bar">
-        <span className="v10-wm-bar-label">Page {pageIndex + 1} · {assertions.length} assertion{assertions.length !== 1 ? 's' : ''}</span>
+        <span className="v10-wm-bar-label">Page {pageIndex + 1}: {assertions.length} assertion{assertions.length !== 1 ? 's' : ''}</span>
         {bulkVisibleAssertionCount > 0 && (
           <button
             className={`v10-layer-expand-footer-btn ds-btn ds-sm ${layer === 'wm' ? 'promote ds-swm' : 'publish ds-vm'}`}

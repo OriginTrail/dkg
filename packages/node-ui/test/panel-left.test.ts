@@ -9,6 +9,7 @@
 import React, { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
+import { MemoryRouter } from 'react-router-dom';
 
 const fetchCurrentAgentMock = vi.fn();
 const fetchLocalAgentIntegrationsMock = vi.fn();
@@ -147,7 +148,8 @@ describe('PanelLeft — sidebar cleanup + collapsible sections', () => {
     mountedRoots.push(root);
     mountedContainers.push(container);
     await act(async () => {
-      root.render(React.createElement(React.Fragment, null, React.createElement(PanelLeft), React.createElement(ContextGraphDialogs)));
+      // The shell mounts the sidebar inside its router; the Marketplace rows read the address.
+      root.render(React.createElement(MemoryRouter, null, React.createElement(PanelLeft), React.createElement(ContextGraphDialogs)));
     });
     await flush();
     await flush();
@@ -498,7 +500,6 @@ describe('PanelLeft — sidebar cleanup + collapsible sections', () => {
   it('keeps Browse passive with the routing hook mounted, while picking a working graph still targets it', async () => {
     const { PanelLeft } = await import('../src/ui/components/Shell/PanelLeft.js');
     const { useShellRouting } = await import('../src/ui/hooks/useShellRouting.js');
-    const { MemoryRouter } = await import('react-router-dom');
     const { useProjectsStore } = await import('../src/ui/stores/projects.js');
     const { useTabsStore } = await import('../src/ui/stores/tabs.js');
     const { useLayoutStore } = await import('../src/ui/stores/layout.js');

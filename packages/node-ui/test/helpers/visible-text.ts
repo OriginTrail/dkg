@@ -1,4 +1,4 @@
-// The text a person can read in the node UI, for the writing checks (DESIGN.md · Writing).
+// The text a person can read in the node UI, for the writing checks (DESIGN.md, Writing).
 // visibleLines reads one source file; shownLines is every piece of shown text in src/ui,
 // with the file and line it is on. Checks that look at code syntax read the source instead.
 import ts from 'typescript';

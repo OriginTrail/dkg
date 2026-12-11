@@ -13,6 +13,9 @@
 // first send sends nothing: the top-up waits, with its key, for a Retry. The
 // form owns only its draft, and what its own sends came to.
 import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { Card } from '../../components/ds/Card.js';
+import { Note } from '../../components/ds/Note.js';
+import { RefreshCw } from 'lucide-react';
 import { copy } from '../copy.generated.js';
 import { marketplaceApi } from '../api/client.js';
 import type { CatalogAnswer, ServiceRequest, Subscription, TopUpAnswer } from '../api/types.js';
@@ -41,10 +44,10 @@ export function WaitingTopUp({ catalog, subscription, serviceId, onOpen }: {
   if (!held) return null;
   const name = nameIn(catalog.services, serviceId);
   return (
-    <div className="mkt-notice" role="status" data-testid={`mkt-topup-waiting-${serviceId}`} data-phase={held.kind === 'reserving' ? 'sending' : held.kind}>
+    <Note role="status" data-testid={`mkt-topup-waiting-${serviceId}`} data-phase={held.kind === 'reserving' ? 'sending' : held.kind}>
       <span data-copy="topup.waiting">{copy('topup.waiting', { name, n: subscription.epoch, trac: fmtTrac(held.attempt.service.value) })}</span>{' '}
       <button type="button" className="ds-btn ds-ghost ds-sm" data-testid={`mkt-topup-open-${serviceId}`} data-copy="topup.waiting.open" onClick={onOpen}>{copy('topup.waiting.open')}</button>
-    </div>
+    </Note>
   );
 }
 
@@ -113,12 +116,12 @@ export function TopUp({ catalog, subscription, serviceId, onDone, onCancel }: {
 
   if (answer) {
     return (
-      <div className="mkt-notice" role="status" data-testid="mkt-topup-sent">
+      <Note role="status" data-testid="mkt-topup-sent">
         {answer.txHash
           ? <span data-copy="topup.sent">{copy('topup.sent', { name, tx: fmtHex(answer.txHash) })}</span>
           : <span data-copy="topup.sent.shown">{copy('topup.sent.shown', { name })}</span>}{' '}
         <button type="button" className="ds-btn ds-ghost ds-sm" data-copy="ctl.done" onClick={onDone}>{copy('ctl.done')}</button>
-      </div>
+      </Note>
     );
   }
   // The terms on show: the held top-up's as it was sent, or the form's own draft.
@@ -131,7 +134,7 @@ export function TopUp({ catalog, subscription, serviceId, onDone, onCancel }: {
     seen = read.state !== 'read' ? read.state : read.now >= BigInt(attempt.before) + BigInt(attempt.service.value) ? 'shows' : 'missing';
   }
   return (
-    <div className="ds-card mkt-card mkt-gate" data-testid="mkt-topup" data-phase={held ? (held.kind === 'reserving' ? 'sending' : held.kind) : 'compose'}>
+    <Card className="mkt-gate" data-testid="mkt-topup" data-phase={held ? (held.kind === 'reserving' ? 'sending' : held.kind) : 'compose'}>
       <h2 data-copy={budget ? 'topup.title' : 'topup.title.new'}>{copy(budget ? 'topup.title' : 'topup.title.new', { name, n: subscription.epoch })}</h2>
       <p className="mkt-muted mkt-xs" data-copy="topup.body">{copy('topup.body', { source, n: subscription.epoch })}</p>
       <div className="mkt-alloc">
@@ -148,23 +151,23 @@ export function TopUp({ catalog, subscription, serviceId, onDone, onCancel }: {
       {!held && <PreviewLine preview={dryRun.shown?.preview ?? null} err={dryRun.err} busy={dryRun.busy} />}
       {!held && err ? <ErrorCard err={err} /> : null}
       {held?.kind === 'unknown' && seen && (
-        <div className="mkt-notice" role="status" data-testid="mkt-topup-unsure" data-state={seen}>
+        <Note role="status" data-testid="mkt-topup-unsure" data-state={seen}>
           <span data-copy="topup.unknown">{copy('topup.unknown')}</span>{' '}
           <span data-copy={`topup.unknown.${seen}`}>
             {copy(`topup.unknown.${seen}`, { now: fmtTrac(held.read.state === 'read' ? held.read.now : 0n), before: fmtTrac(held.attempt.before) })}
           </span>{' '}
           {seen !== 'checking' && (
-            <button type="button" className="ds-btn ds-ghost ds-sm" data-testid="mkt-topup-check" data-copy="topup.unknown.again" onClick={() => topUpAttempts.readAgain(subscriptionId, serviceId)}>{copy('topup.unknown.again')}</button>
+            <button type="button" className="ds-btn ds-ghost ds-sm" data-testid="mkt-topup-check" data-copy="topup.unknown.again" onClick={() => topUpAttempts.readAgain(subscriptionId, serviceId)}><RefreshCw size={12} aria-hidden="true" />{copy('topup.unknown.again')}</button>
           )}
           {held.read.state === 'unread' && <ErrorCard err={held.read.err} />}
           {held.err ? <ErrorCard err={held.err} /> : null}
-        </div>
+        </Note>
       )}
       <div className="mkt-fork mkt-gate-actions">
         <button type="button" className="ds-btn" data-copy="gate.cancel" onClick={onCancel} disabled={sending}>{copy('gate.cancel')}</button>
         {fixed ? (
           <button type="button" className="ds-btn ds-primary" data-testid="mkt-topup-retry" data-copy="topup.unknown.retry" onClick={() => { void retry(); }} disabled={sending}>
-            {sending ? copy('state.working') : copy('topup.unknown.retry')}
+            {sending ? copy('state.working') : <><RefreshCw size={14} aria-hidden="true" />{copy('topup.unknown.retry')}</>}
           </button>
         ) : (
           <button type="button" className="ds-btn ds-primary" data-testid="mkt-topup-confirm" data-copy="topup.cta" onClick={() => { void confirm(); }} disabled={sending || !ready}>
@@ -172,6 +175,6 @@ export function TopUp({ catalog, subscription, serviceId, onDone, onCancel }: {
           </button>
         )}
       </div>
-    </div>
+    </Card>
   );
 }

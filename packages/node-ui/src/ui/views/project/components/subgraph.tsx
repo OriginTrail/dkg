@@ -593,7 +593,7 @@ export function SubGraphOverviewGrid({
             count's scope and applies regardless of Root
             presence. */}
         <div className="v10-sgov-sub">
-          {cards.length} named subgraphs · {memory.counts.total} entities · {subtitleTripleCount} triples
+          {cards.length} named subgraphs, {memory.counts.total} entities, {subtitleTripleCount} triples
         </div>
       </div>
       <div className="v10-sgov-grid">
@@ -943,7 +943,7 @@ export function SubGraphTimeline({
                   key={entity.uri}
                   className="v10-subgraph-timeline-item"
                   onClick={() => onSelectEntity(entity.uri)}
-                  title={`${entity.label} · ${date.toISOString().slice(0, 10)}`}
+                  title={`${entity.label} (${date.toISOString().slice(0, 10)})`}
                 >
                   <span className="v10-subgraph-timeline-item-icon">{icon}</span>
                   <span className="v10-subgraph-timeline-item-label">{entity.label}</span>
@@ -1361,10 +1361,10 @@ export function SubGraphDetailView({
   }, [filteredEntities, entitySort, timelinePredicate]);
 
   const sortLabel =
-    entitySort === 'created-desc' ? 'newest first · click to open'
-    : entitySort === 'created-asc' ? 'oldest first · click to open'
-    : entitySort === 'label' ? 'A → Z · click to open'
-    : 'sorted by triples · click to open';
+    entitySort === 'created-desc' ? 'newest first, click to open'
+    : entitySort === 'created-asc' ? 'oldest first, click to open'
+    : entitySort === 'label' ? 'A → Z, click to open'
+    : 'sorted by triples, click to open';
 
   const toggleLayer = useCallback((layer: TrustLevel) => {
     setEnabledLayers(prev => {

@@ -30,7 +30,7 @@ export default function ChildProgramPicker({ address, graphId, graphs, children,
       <div className="program-tool-heading"><strong className="program-editor-reference">{child.programIri || 'Child Program'}</strong><button type="button" aria-label={`Remove child ${index + 1}`} onClick={() => onChange(children.filter((_, i) => i !== index))}>Remove</button></div>
       <p className="program-editor-reference">{graphs.find(graph => graph.id === child.graphId)?.name ?? child.graphId}<br />{child.operationIri || 'Select the child’s approved operation before approval.'}</p>
       <CopyCall code={`import { invoke_program } from '@origintrail-official/dkg-graph-computer/program';\n\n// Inside your async run() function; replace [] with the child’s arguments:\nconst result = await invoke_program(${JSON.stringify(child.programIri)}, []);`} />
-      <details><summary>Advanced · child identifiers</summary>{(['programIri', 'graphId', 'operationIri'] as const).map(field => <label key={field}>{field === 'programIri' ? 'Child Program IRI' : field === 'graphId' ? 'Child graph' : 'Child operation IRI'}
+      <details><summary>Advanced: child identifiers</summary>{(['programIri', 'graphId', 'operationIri'] as const).map(field => <label key={field}>{field === 'programIri' ? 'Child Program IRI' : field === 'graphId' ? 'Child graph' : 'Child operation IRI'}
         <input value={child[field]} onChange={event => onChange(children.map((row, i) => i === index ? { ...row, [field]: event.target.value } : row))} /></label>)}</details>
     </section>)}
     <button type="button" disabled={!address || children.length >= 32} onClick={() => setOpen(!open)}>+ Add child Program</button>
@@ -47,7 +47,7 @@ export default function ChildProgramPicker({ address, graphId, graphs, children,
         const selected = index >= 0 && children[index].graphId === child.graphId && children[index].operationIri === child.operationIri;
         return <button type="button" className="program-tool-option" key={value.operationIri} disabled={selected} onClick={() => {
           onChange(index >= 0 ? children.map((old, i) => i === index ? child : old) : [...children, child]); setOpen(false);
-        }}><strong>{child.programIri}</strong><span>{child.operationIri} · revision {value.revision}{selected ? ' · selected' : ''}</span></button>;
+        }}><strong>{child.programIri}</strong><span>{child.operationIri}, revision {value.revision}{selected ? ' (selected)' : ''}</span></button>;
       })}
       <details><summary>Enter identifiers manually</summary><button type="button" onClick={() => { onChange([...children, { graphId: selectedGraph, operationIri: '', programIri: '' }]); setOpen(false); }}>Add manually</button></details>
     </div>}

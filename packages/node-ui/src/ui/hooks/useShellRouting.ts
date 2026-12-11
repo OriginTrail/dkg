@@ -4,7 +4,8 @@ import { useTabsStore } from '../stores/tabs.js';
 import { useLayoutStore } from '../stores/layout.js';
 import { useProjectsStore } from '../stores/projects.js';
 import { isPassiveCatalogueGraph } from '../lib/contextGraphSidebar.js';
-import { pathToTab, tabIdToPath } from '../lib/tab-routes.js';
+import { pathToTab } from '../lib/tab-routes.js';
+import { rememberLocation, tabLocation } from '../lib/tabLocations.js';
 import { tabContextGraphId } from '../lib/tab-target.js';
 
 /**
@@ -23,9 +24,15 @@ import { tabContextGraphId } from '../lib/tab-target.js';
  *   the address already shows the tab (it was the address that activated
  *   it) nothing is pushed. Paths that aren't tabs are left alone.
  *
- *   Remembered locations: each tab's last query string (an Observability
- *   tab, a graph view) is kept here, so switching back to a tab returns to
- *   where it was. Route encoders stay pure.
+ *   Marketplace: its pages share one tab, and the address alone says which
+ *   page it shows. Choosing a page goes to that page's address
+ *   (marketplace/navigation), which opens the tab.
+ *
+ *   Remembered locations: each tab's last address (an Observability tab's
+ *   query string, a graph view, the marketplace page) is kept in the tabs
+ *   store through lib/tabLocations, so switching back to a tab returns to
+ *   where it was. The store saves only the marketplace tab's for a reload.
+ *   Route encoders stay pure.
  *
  *   Panels: going anywhere shows the page. Every address change, the path
  *   or only the query string, collapses the expanded right panel and closes a
@@ -45,13 +52,12 @@ export function useShellRouting(): void {
   const here = useRef(pathname);
   here.current = pathname;
   const restored = useRef(false);
-  const rememberedSearch = useRef(new Map<string, string>());
 
   // Remember where each tab was.
   useEffect(() => {
-    const route = pathToTab(pathname);
-    if (route) rememberedSearch.current.set(route.id, search);
+    rememberLocation(pathname + search);
   }, [pathname, search]);
+
 
   // Going anywhere shows the page.
   useEffect(() => {
@@ -74,9 +80,12 @@ export function useShellRouting(): void {
   // Tab → address
   useEffect(() => useTabsStore.subscribe((state, prev) => {
     if (state.activeTabId === prev.activeTabId) return;
-    if (!pathToTab(here.current)) return; // a path that isn't a tab
-    const path = tabIdToPath(state.activeTabId);
-    if (path !== here.current) navigate(path + (rememberedSearch.current.get(state.activeTabId) ?? ''));
+    const current = pathToTab(here.current);
+    if (!current) return; // a path that isn't a tab
+    if (current.id === state.activeTabId) return; // the address already shows the tab
+    const target = tabLocation(state.activeTabId);
+    if (target.split('?')[0] !== here.current) navigate(target);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }), [navigate]);
 
   // Address → tab (after restoring a saved workspace once)
@@ -85,7 +94,7 @@ export function useShellRouting(): void {
       restored.current = true;
       const saved = useTabsStore.getState().activeTabId;
       if (pathname === '/' && saved !== 'dashboard') {
-        navigate(tabIdToPath(saved), { replace: true });
+        navigate(tabLocation(saved), { replace: true });
         return;
       }
     }

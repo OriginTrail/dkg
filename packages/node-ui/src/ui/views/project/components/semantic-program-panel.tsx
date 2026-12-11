@@ -132,7 +132,7 @@ export function SemanticProgramPanel({
           </div>
           <div className="v10-ka-prop">
             <span className="v10-ka-prop-key">Operator Policy</span>
-            <span className="v10-ka-prop-val mono">{resolution.selectedPolicy.iri} · v{resolution.selectedPolicy.version}</span>
+            <span className="v10-ka-prop-val mono">{resolution.selectedPolicy.iri}, v{resolution.selectedPolicy.version}</span>
           </div>
           <div className="v10-ka-section-title semantic-program-gap">Required tools</div>
           {resolution.requiredTools.map((tool) => (
@@ -142,7 +142,7 @@ export function SemanticProgramPanel({
                   : <><X size={12} aria-hidden /> Unavailable</>}</span>
               <span className="v10-ka-prop-val">
                 <span className="mono">{tool.toolIri}</span><br />
-                requested · {tool.offered ? 'offered' : 'not offered'} · {tool.policyAllowed ? 'policy allowed' : 'policy denied'} · {tool.locallyInstalled ? 'installed' : 'not installed'} · {tool.locallyEnabled ? 'enabled' : 'disabled'}
+                requested, {tool.offered ? 'offered' : 'not offered'}, {tool.policyAllowed ? 'policy allowed' : 'policy denied'}, {tool.locallyInstalled ? 'installed' : 'not installed'}, {tool.locallyEnabled ? 'enabled' : 'disabled'}
                 {tool.unavailableReason && <><br />{tool.unavailableReason}</>}
               </span>
             </div>

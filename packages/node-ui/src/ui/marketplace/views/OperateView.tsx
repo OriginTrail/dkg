@@ -5,6 +5,7 @@
 // to add its first service. A node without the checklist route is told that
 // these need a newer node, unless it has no marketplace routes at all.
 import React, { useState } from 'react';
+import { Card } from '../../components/ds/Card.js';
 import { copy } from '../copy.generated.js';
 import { isMarketplaceAbsent, isMarketplaceOff, marketplaceApi } from '../api/client.js';
 import { pendingApi } from '../api/pending-client.js';
@@ -31,10 +32,10 @@ function WithoutChecklist(): React.ReactElement {
   const seller = useLoad(() => marketplaceApi.sellerStatus());
   if (isMarketplaceAbsent(seller.err)) return <MarketplacePage page="operate" state="absent"><OffCard absent /></MarketplacePage>;
   if (isMarketplaceOff(seller.err)) return <MarketplacePage page="operate" state="inactive" clock="clock.note.operate"><OffCard selling testId="mkt-operate-inactive" /></MarketplacePage>;
-  if (!seller.data && !seller.err) return <MarketplacePage page="operate" state="loading" clock="clock.note.operate"><div className="ds-card mkt-card mkt-muted" data-copy="state.loading">{copy('state.loading')}</div></MarketplacePage>;
+  if (!seller.data && !seller.err) return <MarketplacePage page="operate" state="loading" clock="clock.note.operate"><Card className="mkt-muted" data-copy="state.loading">{copy('state.loading')}</Card></MarketplacePage>;
   return (
     <MarketplacePage page="operate" state="older-node" clock="clock.note.operate">
-      <div className="ds-card mkt-card mkt-muted" data-testid="mkt-operate-older" data-copy="operate.older">{copy('operate.older')}</div>
+      <Card className="mkt-muted" data-testid="mkt-operate-older" data-copy="operate.older">{copy('operate.older')}</Card>
     </MarketplacePage>
   );
 }
@@ -52,11 +53,11 @@ export function OperateView(): React.ReactElement {
   if (ready.err && !r) {
     return (
       <MarketplacePage page="operate" state="error" clock="clock.note.operate">
-        <div className="ds-card mkt-card"><div data-copy="operate.error">{copy('operate.error')}</div><ErrorCard err={ready.err} onRetry={ready.reload} /></div>
+        <Card><div data-copy="operate.error">{copy('operate.error')}</div><ErrorCard err={ready.err} onRetry={ready.reload} /></Card>
       </MarketplacePage>
     );
   }
-  if (!r) return <MarketplacePage page="operate" state="loading" clock="clock.note.operate"><div className="ds-card mkt-card mkt-muted" data-copy="state.loading">{copy('state.loading')}</div></MarketplacePage>;
+  if (!r) return <MarketplacePage page="operate" state="loading" clock="clock.note.operate"><Card className="mkt-muted" data-copy="state.loading">{copy('state.loading')}</Card></MarketplacePage>;
 
   const startSelling = <StartSelling readiness={r} collapsible={r.selling} checking={ready.loading} onRecheck={ready.reload} onAdd={() => { setAddOpen(true); open('operate', 'services'); }} />;
   if (r.role === 'edge') return <MarketplacePage page="operate" state="edge" clock="clock.note.operate">{startSelling}</MarketplacePage>;

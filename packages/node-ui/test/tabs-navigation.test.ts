@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { beforeEach, describe, expect, it } from 'vitest';
-import { useTabsStore, loadPersistedTabs, decodePersistedTab, TABS_STORAGE_KEY, DASHBOARD_TAB } from '../src/ui/stores/tabs.js';
+import { useTabsStore, DASHBOARD_TAB } from '../src/ui/stores/tabs.js';
+import { loadPersistedTabs, decodePersistedTab, TABS_STORAGE_KEY } from '../src/ui/stores/tabsWorkspace.js';
 import { pathToTab, tabIdToPath } from '../src/ui/lib/tab-routes.js';
 
 // Tabs behave like browser tabs: saved across refresh, reorderable, closable
@@ -87,7 +88,7 @@ describe('tab store', () => {
     // Recently closed: complete tabs, no open duplicates, no repeats.
     expect(restored.recentlyClosed).toEqual([{ id: 'settings', label: 'Settings', closable: true }]);
     for (const junk of ['null', '[]', '"x"', JSON.stringify({ tabs: 'x', activeTabId: 5, recentlyClosed: {} })]) {
-      expect(loadPersistedTabs({ getItem: () => junk }), junk).toEqual({ tabs: [DASHBOARD_TAB], activeTabId: 'dashboard', recentlyClosed: [] });
+      expect(loadPersistedTabs({ getItem: () => junk }), junk).toEqual({ tabs: [DASHBOARD_TAB], activeTabId: 'dashboard', recentlyClosed: [], locations: {} });
     }
   });
 });

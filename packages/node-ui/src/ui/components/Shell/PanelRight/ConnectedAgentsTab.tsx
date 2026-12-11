@@ -487,7 +487,7 @@ export function ConnectedAgentsTab(props: {
                   options={selected.liveSessions!.map((session, index) => ({
                     value: session.sessionId,
                     label: session.sessionName?.trim()
-                      || `${index === 0 ? 'Most recent' : `Session ${index + 1}`} · ${session.sessionId.slice(0, 8)}…`,
+                      || `${index === 0 ? 'Most recent' : `Session ${index + 1}`} (${session.sessionId.slice(0, 8)}…)`,
                   }))}
                   ariaLabel="Prime Agent session"
                   disabled={localSending || selected.busy === true}
@@ -593,7 +593,7 @@ export function ConnectedAgentsTab(props: {
                       {message.toolCalls?.length
                         ? `Tools: ${message.toolCalls.map((call) => call.name).join(', ')}`
                         : 'Tools: none'}
-                      {message.traceFile ? ` · Trace: ${message.traceFile}` : ''}
+                      {message.traceFile ? `. Trace: ${message.traceFile}` : ''}
                     </div>
                   )}
                   {message.ts && (
@@ -637,7 +637,7 @@ export function ConnectedAgentsTab(props: {
                           ? 'Importing…'
                           : attachment.status === 'completed'
                             ? triples != null
-                              ? `Ready · ${triples} triples`
+                              ? `Ready, ${triples} triples`
                               : 'Ready'
                             : attachment.status === 'skipped'
                               ? 'Stored only'
@@ -657,8 +657,7 @@ export function ConnectedAgentsTab(props: {
                               {attachment.file.name}
                             </div>
                             <div className="v10-attachment-chip-meta">
-                              <span>{formatFileSize(attachment.file.size)}</span>
-                              <span aria-hidden="true">·</span>
+                              <span>{formatFileSize(attachment.file.size)},</span>
                               <span className="v10-attachment-chip-status">{statusLabel}</span>
                             </div>
                           </div>

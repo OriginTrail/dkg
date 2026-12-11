@@ -5,7 +5,7 @@
 // the saved query or operation, its inputs and its limits. Each seller can be
 // called from the Playground; the node otherwise picks the seller per call.
 import React from 'react';
-import { Check } from 'lucide-react';
+import { Card } from '../../../components/ds/Card.js';
 import { Badge } from '../../../components/ds/Badge.js';
 import { copy, type CopyKey } from '../../copy.generated.js';
 import { marketplaceApi, nodeTakes } from '../../api/client.js';
@@ -29,7 +29,7 @@ function Definition({ call }: { call: CallFacts }): React.ReactElement {
     ? call.parameters.map((p) => copy(p.required ? 'browse.def.param.required' : 'browse.def.param', { name: p.name, type: p.type })).join(', ')
     : copy('browse.def.inputs.list');
   return (
-    <div className="ds-card mkt-card" data-testid="mkt-service-definition">
+    <Card data-testid="mkt-service-definition">
       <h2 data-copy="browse.def.title">{copy('browse.def.title')}</h2>
       {call.description && <p className="mkt-sec mkt-sm" data-copy="_data">{call.description}</p>}
       <Facts rows={[
@@ -40,7 +40,7 @@ function Definition({ call }: { call: CallFacts }): React.ReactElement {
         { key: 'browse.def.limits', value: limits, testId: 'mkt-def-limits' },
       ]} />
       <p className="mkt-muted mkt-xs" data-copy="browse.def.note">{copy('browse.def.note')}</p>
-    </div>
+    </Card>
   );
 }
 
@@ -72,7 +72,7 @@ export function ServicePage({ service, catalog, budget, onPlan, onSeller, onAdd,
       : onPlan ? copy('browse.budget.onplan', { n: catalog.epoch + 1 }) : copy('browse.budget.none');
   return (
     <>
-      <div className="ds-card mkt-card" data-testid="mkt-model-page" data-service={service.serviceId} data-kind={knowledge ? 'knowledge' : 'model'}>
+      <Card data-testid="mkt-model-page" data-service={service.serviceId} data-kind={knowledge ? 'knowledge' : 'model'}>
         <div className="mkt-cardhead">
           <h2 title={s.label} data-copy="_data">{serviceName(s)}</h2>
           <span className="mkt-fork">
@@ -89,9 +89,9 @@ export function ServicePage({ service, catalog, budget, onPlan, onSeller, onAdd,
           { key: 'browse.fact.budget', value: budgetText, testId: 'mkt-service-budget' },
           ...(knowledge ? [] : [{ key: 'browse.fact.urn' as CopyKey, value: <span className="mkt-mono mkt-wrapall">{s.label}</span> }]),
         ]} />
-      </div>
+      </Card>
       {knowledge && s.call && <Definition call={s.call} />}
-      <div className="ds-card mkt-card" data-testid="mkt-service-sellers">
+      <Card data-testid="mkt-service-sellers">
         <h2 data-copy="browse.sellers.of">{copy('browse.sellers.of')}</h2>
         {d.err && !detail ? <ErrorCard err={d.err} onRetry={d.reload} /> : null}
         {!detail && !d.err && <div className="mkt-muted" data-copy="state.loading">{copy('state.loading')}</div>}
@@ -101,9 +101,9 @@ export function ServicePage({ service, catalog, budget, onPlan, onSeller, onAdd,
           const off = o?.available === false;
           return (
             <div key={store.identityId} className={`mkt-mhead mkt-prow${off ? ' off' : ''}`} data-testid={`mkt-provider-${store.identityId}`} data-available={o?.available ?? 'unknown'}>
-              <span className="mkt-item-main">
+              <span className="ds-item-main">
                 <span className="mkt-fork">
-                  <button type="button" className="mkt-sellerlink" data-testid={`mkt-open-seller-${store.identityId}`} data-copy="_data" onClick={() => onSeller(store.identityId)}>
+                  <button type="button" className="ds-btn ds-link" data-testid={`mkt-open-seller-${store.identityId}`} data-copy="_data" onClick={() => onSeller(store.identityId)}>
                     <strong>{sellerLabel(store.identityId, store.name)}</strong>
                   </button>
                   <SellerChip available={o?.available ?? store.available} />
@@ -116,25 +116,25 @@ export function ServicePage({ service, catalog, budget, onPlan, onSeller, onAdd,
                   </span>
                 )}
                 <span className="mkt-muted mkt-xs" data-copy="model.measured">
-                  {o && !knowledge ? <ProvBadge offers={[o]} /> : null}{o && !knowledge ? ' · ' : ''}
+                  {o && !knowledge ? <ProvBadge offers={[o]} /> : null}{o && !knowledge ? ', ' : ''}
                   {copy('model.measured', {
                     latency: o?.measured.latencyMs != null ? copy('model.latency', { ms: o.measured.latencyMs }) : copy('model.latency.none'),
                     tps: knowledge ? copy('browse.percall') : o?.measured.tokensPerSecond != null ? copy('model.tps', { n: o.measured.tokensPerSecond }) : copy('model.tps.none'),
                   })}
-                  {last ? ` · ${copy('model.served.last', { trac: fmtTrac(last.servedValue), epoch: last.epoch })}` : ''}
+                  {last ? `, ${copy('model.served.last', { trac: fmtTrac(last.servedValue), epoch: last.epoch })}` : ''}
                 </span>
               </span>
-              <span className="mkt-item-actions">
-                {sellerChoice && <button type="button" className="ds-btn ds-sm" data-testid={`mkt-try-${store.identityId}`} data-copy="browse.try.seller" disabled={off} onClick={() => onTry(store.identityId)}>{copy('browse.try.seller')}</button>}
+              <span className="ds-item-actions">
+                {sellerChoice && <button type="button" className="ds-btn" data-testid={`mkt-try-${store.identityId}`} data-copy="browse.try.seller" disabled={off} onClick={() => onTry(store.identityId)}>{copy('browse.try.seller')}</button>}
                 {covered
-                  ? <span className="mkt-yours" data-copy="model.covered">{copy('model.covered')} <Check size={12} aria-hidden /></span>
-                  : !onPlan && <button type="button" className="ds-btn ds-sm" data-testid={`mkt-add-${store.identityId}`} data-copy="catalog.add" onClick={onAdd}>{copy('catalog.add')}</button>}
+                  ? <Badge tone="success" data-copy="model.covered">{copy('model.covered')}</Badge>
+                  : !onPlan && <button type="button" className="ds-btn" data-testid={`mkt-add-${store.identityId}`} data-copy="catalog.add" onClick={onAdd}>{copy('catalog.add')}</button>}
               </span>
             </div>
           );
         })}
         <p className="mkt-muted mkt-xs" data-copy="model.route.note">{copy('model.route.note')}</p>
-      </div>
+      </Card>
     </>
   );
 }

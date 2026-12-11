@@ -6,14 +6,17 @@
 // change saved to the node config that applies once the node restarts says
 // so; backend checks and publishing retries count from when it last started.
 import React, { useState } from 'react';
+import { Card } from '../../../components/ds/Card.js';
+import { Plus, RefreshCw } from 'lucide-react';
 import { Badge } from '../../../components/ds/Badge.js';
 import { copy, type CopyKey } from '../../copy.generated.js';
 import { pendingApi } from '../../api/pending-client.js';
 import type { MarketplaceStatus, SellerService } from '../../api/pending-types.js';
 import { fmtHex, fmtTime } from '../../amounts.js';
-import { ErrorCard, useLoad, useMarketplaceNav } from '../../shared.js';
+import { ErrorCard, useLoad } from '../../shared.js';
+import { useMarketplaceNav } from '../../navigation.js';
 import { fmtAt } from '../../amounts.js';
-import { ItemRow, type Tone } from '../../parts/Item.js';
+import { ItemRow, type ItemTone as Tone } from '../../../components/ds/ItemRow.js';
 import { DestructiveAction } from '../../parts/Confirm.js';
 import { priceText } from '../../parts/price.js';
 import { ServiceEditor, ViewOffer, type SavedLine } from './ServiceEditor.js';
@@ -66,7 +69,7 @@ function priceLine(s: SellerService, next: number): string {
       : copy('services.position.other', { seller: s.others[0]!.seller, price: priceText(s.others[0]!.price, unit) });
   const demand = s.demand.calls === 0 ? copy('services.demand.none')
     : copy(s.demand.buyers === 1 ? 'services.demand.one' : 'services.demand', { calls: s.demand.calls.toLocaleString('en-US'), buyers: s.demand.buyers });
-  return `${head} · ${position} · ${demand}`;
+  return `${head}, ${position}, ${demand}`;
 }
 
 export function ServicesPanel({ status, addOpen, setAddOpen }: { status: MarketplaceStatus | null; addOpen: boolean; setAddOpen: (open: boolean) => void }): React.ReactElement {
@@ -88,7 +91,7 @@ export function ServicesPanel({ status, addOpen, setAddOpen }: { status: Marketp
     const st = stateOf(s);
     const b = busy === s.serviceId;
     const edit = <button type="button" className="ds-btn" data-testid={`mkt-svc-edit-${s.serviceId}`} data-copy="services.edit" onClick={() => setPanel({ kind: 'edit', serviceId: s.serviceId })}>{copy('services.edit')}</button>;
-    const check = <button type="button" className="ds-btn" data-testid={`mkt-svc-check-${s.serviceId}`} data-copy="ov.alert.check" disabled={b} onClick={() => act(s.serviceId, () => pendingApi.checkService(s.serviceId))}>{copy('ov.alert.check')}</button>;
+    const check = <button type="button" className="ds-btn" data-testid={`mkt-svc-check-${s.serviceId}`} data-copy="ov.alert.check" disabled={b} onClick={() => act(s.serviceId, () => pendingApi.checkService(s.serviceId))}><RefreshCw size={14} aria-hidden="true" />{copy('ov.alert.check')}</button>;
     const withdraw = (
       <DestructiveAction testId={`mkt-svc-withdraw-${s.serviceId}`} label="services.withdraw" confirm="services.withdraw.yes" consequence="services.withdraw.consequence" vars={{ name: s.name }} busy={b}
         onConfirm={() => act(s.serviceId, () => pendingApi.withdrawService(s.serviceId), { key: 'services.withdrawn.done', vars: { name: s.name } })} />
@@ -107,7 +110,7 @@ export function ServicesPanel({ status, addOpen, setAddOpen }: { status: Marketp
       return (
         <>
           {s.listing?.problem === 'no-trac' && <button type="button" className="ds-btn" data-testid={`mkt-svc-addtrac-${s.serviceId}`} data-copy="ov.alert.addtrac" onClick={() => go('operate', 'wallets')}>{copy('ov.alert.addtrac')}</button>}
-          <button type="button" className="ds-btn" data-testid={`mkt-svc-publish-${s.serviceId}`} data-copy="services.publish" disabled={b} onClick={() => act(s.serviceId, () => pendingApi.publishService(s.serviceId), { key: 'services.publish.done', vars: { name: s.name } })}>{copy('services.publish')}</button>
+          <button type="button" className="ds-btn" data-testid={`mkt-svc-publish-${s.serviceId}`} data-copy="services.publish" disabled={b} onClick={() => act(s.serviceId, () => pendingApi.publishService(s.serviceId), { key: 'services.publish.done', vars: { name: s.name } })}><RefreshCw size={14} aria-hidden="true" />{copy('services.publish')}</button>
           {edit}
         </>
       );
@@ -144,10 +147,10 @@ export function ServicesPanel({ status, addOpen, setAddOpen }: { status: Marketp
           setNotice([{ key: s.waitsForRestart ? 'services.added.restart' : s.listing?.listed ? 'services.added' : 'services.added.unlisted', vars: { name: s.name, n: next } }]);
         }} />
       )}
-      <div className="ds-card mkt-card" data-testid="mkt-services">
+      <Card data-testid="mkt-services">
         <div className="mkt-cardhead">
           <h2 data-copy="services.title">{copy('services.title')}</h2>
-          {!addOpen && <button type="button" className="ds-btn ds-primary" data-testid="mkt-services-add" data-copy="services.add" onClick={() => setAddOpen(true)}>{copy('services.add')}</button>}
+          {!addOpen && <button type="button" className="ds-btn ds-primary" data-testid="mkt-services-add" data-copy="services.add" onClick={() => setAddOpen(true)}><Plus size={14} aria-hidden="true" />{copy('services.add')}</button>}
         </div>
         <p className="mkt-muted mkt-xs" data-copy="services.note">{copy('services.note', { next })} {copy('services.memory.note')}</p>
         {notice && notice.length > 0 && (
@@ -165,7 +168,7 @@ export function ServicesPanel({ status, addOpen, setAddOpen }: { status: Marketp
                 title={<strong title={s.target} data-copy="_data">{s.name}</strong>}
                 status={(
                   <>
-                    {s.kind !== 'model' && <Badge tone="neutral" size="sm" data-copy={KIND_KEY[s.kind]}>{copy(KIND_KEY[s.kind])}</Badge>}
+                    {s.kind !== 'model' && <Badge tone="neutral" data-copy={KIND_KEY[s.kind]}>{copy(KIND_KEY[s.kind])}</Badge>}
                     {st === 'saved' && <Badge tone="muted" data-copy="services.saved.tag">{copy('services.saved.tag')}</Badge>}
                     {st === 'listed' && <Badge tone="success" data-copy="services.listed">{copy('services.listed', { n: s.listing?.validUntilEpoch ?? '—' })}</Badge>}
                     {st === 'not-listed' && <Badge tone="danger" data-copy="services.notlisted">{copy('services.notlisted')}</Badge>}
@@ -178,9 +181,9 @@ export function ServicesPanel({ status, addOpen, setAddOpen }: { status: Marketp
                 )}
                 reason={reasonOf(s)}
                 actions={actionsOf(s)}>
-                <span className="mkt-muted mkt-xs" data-copy="_data">{describe(s)}{s.backend.state === 'down' && s.backend.lastAnsweredAt ? ` · ${copy('services.lastanswered', { t: fmtTime(s.backend.lastAnsweredAt) })}` : ''}</span>
-                <span className="mkt-mono mkt-xs mkt-sec" data-testid={`mkt-svc-price-${s.serviceId}`} data-copy="_data">{priceLine(s, next)}</span>
-                {s.listing?.message && st === 'not-listed' ? <span className="mkt-muted mkt-xs mkt-mono" data-copy="_data">{s.listing.message}</span> : null}
+                <span className="mkt-muted mkt-xs" data-copy="_data">{describe(s)}{s.backend.state === 'down' && s.backend.lastAnsweredAt ? `, ${copy('services.lastanswered', { t: fmtTime(s.backend.lastAnsweredAt) })}` : ''}</span>
+                <span className="mkt-figure mkt-sec" data-testid={`mkt-svc-price-${s.serviceId}`} data-copy="_data">{priceLine(s, next)}</span>
+                {s.listing?.message && st === 'not-listed' ? <span className="mkt-muted mkt-xs" data-copy="_data">{s.listing.message}</span> : null}
                 {s.pendingSettings ? <span className="mkt-muted mkt-xs" data-testid={`mkt-svc-pending-${s.serviceId}`} data-copy="services.pending.line">{copy('services.pending.line')}</span> : null}
               </ItemRow>
               {err?.id === s.serviceId ? <ErrorCard err={err.err} /> : null}
@@ -191,7 +194,7 @@ export function ServicesPanel({ status, addOpen, setAddOpen }: { status: Marketp
             </React.Fragment>
           );
         })}
-      </div>
+      </Card>
     </>
   );
 }

@@ -69,15 +69,15 @@ export interface VerifiableMemoryAnchorsResult {
 /** Short label for an anchor: `tx mo3e0z…` + finalize time when known. */
 function anchorLabel(r: VmReceipt): string {
   const short = r.tx ? r.tx.slice(0, 10) : 'confirmed';
-  return r.finalizedAt ? `anchor ${short} · ${r.finalizedAt.slice(11, 16)}UTC` : `anchor ${short}`;
+  return r.finalizedAt ? `anchor ${short} at ${r.finalizedAt.slice(11, 16)} UTC` : `anchor ${short}`;
 }
 
 /** Why an anchored KA shows no transaction, if it doesn't. */
 function noTxNote(r: VmReceipt): string {
   if (r.tx) return '';
   return r.confirmation === 'finalized-materialization'
-    ? ' · confirmed by finalized materialization (no local transaction hash)'
-    : ' · published more than once; the current transaction is not recorded';
+    ? '. Confirmed by finalized materialization (no local transaction hash)'
+    : '. Published more than once; the current transaction is not recorded';
 }
 
 /** One synthetic node per Knowledge Asset: by its tx, else by its UAL or
@@ -131,7 +131,7 @@ export function buildDecorationTriples(
     out.push({
       subject: anchorUri,
       predicate: SCHEMA_DESC,
-      object: `"Published ${r.members.length} KA${r.members.length === 1 ? '' : 's'}${r.finalizedAt ? ` · finalized ${r.finalizedAt}` : ' · finalize time unknown'}${noTxNote(r)}"`,
+      object: `"Published ${r.members.length} KA${r.members.length === 1 ? '' : 's'}${r.finalizedAt ? `, finalized ${r.finalizedAt}` : ', finalize time unknown'}${noTxNote(r)}"`,
       subGraph: r.subGraph,
     });
 

@@ -1,5 +1,5 @@
 // A page's sub-pages, as a sub-bar of underline tabs inside the page
-// (DESIGN.md · Navigation): where you are on the page, not a place of its own.
+// (DESIGN.md, Navigation): where you are on the page, not a place of its own.
 import React from 'react';
 import { copy, type CopyKey } from '../copy.generated.js';
 

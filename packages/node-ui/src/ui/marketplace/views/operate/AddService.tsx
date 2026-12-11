@@ -6,6 +6,8 @@
 // settings (in the shapes of marketplace.seller.services and .calls) and
 // publishes its offer from the next epoch, which costs TRAC.
 import React, { useMemo, useState } from 'react';
+import { Card } from '../../../components/ds/Card.js';
+import { Note } from '../../../components/ds/Note.js';
 import { Check } from 'lucide-react';
 import { copy, type CopyKey } from '../../copy.generated.js';
 import { marketplaceApi } from '../../api/client.js';
@@ -96,7 +98,7 @@ export function AddService({ status, onClose, onAdded }: { status: MarketplaceSt
   const r = readiness.data;
   const short = r ? !canPayOffer(r.operational.wallets, r.offerCost) : false;
   return (
-    <div className="ds-card mkt-card mkt-gate" data-testid="mkt-add-service" data-step={step}>
+    <Card className="mkt-gate" data-testid="mkt-add-service" data-step={step}>
       <h2 data-copy="add.title">{copy('add.title')}</h2>
       <ol className="mkt-steps" aria-label={copy('add.title')}>
         {STEPS.map((k, i) => {
@@ -105,7 +107,7 @@ export function AddService({ status, onClose, onAdded }: { status: MarketplaceSt
             <li key={k} className={`mkt-step ${state}`} aria-current={state === 'now' ? 'step' : undefined}>
               <span className="mkt-step-n" aria-hidden="true">{state === 'done' ? <Check size={12} /> : i + 1}</span>
               {state === 'done'
-                ? <button type="button" className="ds-btn ds-ghost ds-sm" data-copy={k} onClick={() => setStep(i)}>{copy(k)}</button>
+                ? <button type="button" className="ds-btn ds-link" data-copy={k} onClick={() => setStep(i)}>{copy(k)}</button>
                 : <span data-copy={k}>{copy(k)}</span>}
             </li>
           );
@@ -126,7 +128,7 @@ export function AddService({ status, onClose, onAdded }: { status: MarketplaceSt
             { key: 'add.list.from', value: copy('add.list.from.value', { n: next }) },
           ]} />
           {d.kind === 'model' && d.key ? <p className="mkt-muted mkt-xs" data-copy="add.list.key">{copy('add.list.key')}</p> : null}
-          {short && <div className="mkt-notice" role="note" data-testid="mkt-add-short" data-copy="add.list.short">{copy('add.list.short', { trac: fmtTrac(bestTrac(r!.operational.wallets)), cost: fmtTrac(r!.offerCost) })}</div>}
+          {short && <Note role="note" data-testid="mkt-add-short" data-copy="add.list.short">{copy('add.list.short', { trac: fmtTrac(bestTrac(r!.operational.wallets)), cost: fmtTrac(r!.offerCost) })}</Note>}
         </div>
       )}
       {err ? <ErrorCard err={err} /> : null}
@@ -137,6 +139,6 @@ export function AddService({ status, onClose, onAdded }: { status: MarketplaceSt
           ? <button type="button" className="ds-btn ds-primary" data-testid="mkt-add-next" data-copy={`add.next.${step}`} disabled={!can[step]} onClick={() => setStep((s) => s + 1)}>{copy(`add.next.${step}` as CopyKey)}</button>
           : <button type="button" className="ds-btn ds-primary" data-testid="mkt-add-list-cta" data-copy="add.list.cta" disabled={!setup || busy} onClick={list}>{busy ? copy('state.working') : copy('add.list.cta')}</button>}
       </div>
-    </div>
+    </Card>
   );
 }

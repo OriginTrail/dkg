@@ -1,4 +1,4 @@
-// Every page has one title style, one gutter and one width (DESIGN.md · Layout).
+// Every page has one title style, one gutter and one width (DESIGN.md, Layout).
 import { describe, expect, it } from 'vitest';
 import { cssFiles, read, where } from './helpers/source.js';
 const PAGES = [

@@ -3,6 +3,7 @@
 // labeled as such. Nothing on this page sends a request.
 import { Badge } from '../components/ds/Badge.js';
 import React, { useState } from 'react';
+import { Card } from '../components/ds/Card.js';
 import { PageHeader } from '../components/ds/PageHeader.js';
 import { copy } from './copy.generated.js';
 import { errorOf } from './api/client.js';
@@ -77,11 +78,11 @@ export function MarketplaceGalleryView(): React.ReactElement {
         </Sect>
 
         <Sect title={copy('gallery.sect.prices')}>
-          <div className="ds-card mkt-card">
+          <Card>
             <div><strong>{modelName(qwen.label)}</strong>{' '}<PriceLine min={qwen.priceMin} max={qwen.priceMax} fx={catalog.fx} /></div>
             <div><strong>{modelName(qwen.label)}</strong>{' '}<PriceLine min={qwen.priceMin} max={qwen.priceMax} fx={noFx} /></div>
             <Badge tone="success">{copy('catalog.covered', { trac: fmtTrac(qwen.covered!.left) })}</Badge>
-          </div>
+          </Card>
         </Sect>
 
         <Sect title={copy('gallery.sect.budgets')}>
@@ -89,11 +90,11 @@ export function MarketplaceGalleryView(): React.ReactElement {
         </Sect>
 
         <Sect title={copy('gallery.sect.served')}>
-          <div className="ds-card mkt-card mkt-chat">
+          <Card className="mkt-chat">
             <div className="mkt-bubble assistant">{world.chat('', FIXTURE_IDS.qwen14b).choices[0].message.content}</div>
             <div className="mkt-muted mkt-xs">{copy('play.servedby', { seller: sellerName(served.seller), units: fmtCount(served.units), trac: fmtTrac(served.value), left: fmtTrac(served.budgetLeft) })}</div>
             <div className="mkt-bubble assistant error" role="alert">{copy('play.error.bubble', { reason: copy(refusalKey('soft_ceiling')) })}</div>
-          </div>
+          </Card>
         </Sect>
 
         <Sect title={copy('gallery.sect.steps')}>
@@ -119,7 +120,7 @@ export function MarketplaceGalleryView(): React.ReactElement {
         <Sect title={copy('gallery.sect.states')}>
           <OffCard /><OffCard selling /><OffCard absent /><AdminCard what="admin.access" />
           {(['empty.activity', 'empty.keys', 'recon.none', 'catalog.empty.offers'] as const).map((k) => (
-            <div key={k} className="ds-card mkt-card mkt-card-centred mkt-muted">{copy(k)}</div>
+            <Card key={k} className="mkt-card-centred mkt-muted">{copy(k)}</Card>
           ))}
         </Sect>
       </div>

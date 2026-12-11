@@ -4,7 +4,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { MARKETPLACE_FLAG_KEY, activateMarketplaceFromUrl, marketplaceEnabled } from '../src/ui/marketplace/tabs.js';
+import { MARKETPLACE_FLAG_KEY, activateMarketplaceFromUrl, marketplaceEnabled, marketplacePageShown } from '../src/ui/marketplace/tabs.js';
 
 describe('marketplace activation', () => {
   afterEach(() => {
@@ -32,5 +32,17 @@ describe('marketplace activation', () => {
     const start = main.indexOf('activateMarketplaceFromUrl();');
     expect(start).toBeGreaterThan(-1);
     expect(start).toBeLessThan(main.indexOf('createRoot('));
+  });
+});
+
+describe('the page the marketplace tab shows', () => {
+  it('is the page the address names while the one tab is active', () => {
+    expect(marketplacePageShown('marketplace', '/marketplace/plans')).toBe('plans');
+    expect(marketplacePageShown('marketplace', '/marketplace')).toBe('overview');
+    expect(marketplacePageShown('marketplace', '/')).toBe('overview');
+  });
+
+  it('is null while any other tab is active', () => {
+    expect(marketplacePageShown('dashboard', '/marketplace/plans')).toBeNull();
   });
 });

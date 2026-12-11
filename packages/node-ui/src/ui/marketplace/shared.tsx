@@ -1,15 +1,15 @@
 // What the marketplace surfaces share: refusals in plain words (the code one
 // reveal deeper), the section's frame (title, fixture strip and epoch clock),
 // its off and admin-needed states, one loader hook, relative times, seller
-// names, and the hop to another marketplace tab or sub-page.
+// names. Going to another page or sub-page is navigation.ts.
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Check, X } from 'lucide-react';
+import { Card } from '../components/ds/Card.js';
+import { ErrorNote } from '../components/ds/ErrorNote.js';
+import { Check, ChevronDown, ChevronRight, X } from 'lucide-react';
 import { copy, type CopyKey } from './copy.generated.js';
 import { isMarketplaceError } from './api/client.js';
 import { fmtTrac, fmtTracGrouped } from './amounts.js';
-import { MARKETPLACE_TABS } from './tabs.js';
-import { useSubpages, type Subpage, type SubpageParent } from './subpages.js';
-import { chooseTab } from '../lib/shellNavigation.js';
+import { MARKETPLACE_PAGES } from './tabs.js';
 import { PageHeader } from '../components/ds/PageHeader.js';
 import { EpochClock } from './parts/EpochClock.js';
 import { FixtureBanner } from './parts/FixtureBanner.js';
@@ -52,14 +52,14 @@ export function CoreNodeChecks({ items }: { items: CoreNodeCheck[] }): React.Rea
   );
 }
 
-/** Each Marketplace page: its tab (for the title) and its one-line purpose. */
+/** Each Marketplace page: its tab (whose label is the title, unless the page names its own) and its one-line purpose. */
 const PAGES = {
-  overview: { testId: 'mkt-overview', tab: MARKETPLACE_TABS.overview, desc: 'page.overview.desc' },
-  browse: { testId: 'mkt-marketplace', tab: MARKETPLACE_TABS.browse, desc: 'page.browse.desc' },
-  plans: { testId: 'mkt-plans', tab: MARKETPLACE_TABS.plans, desc: 'page.plans.desc' },
-  access: { testId: 'mkt-access', tab: MARKETPLACE_TABS.access, desc: 'page.access.desc' },
-  operate: { testId: 'mkt-operate', tab: MARKETPLACE_TABS.operate, desc: 'page.operate.desc' },
-} as const satisfies Record<string, { testId: string; tab: { label: string }; desc: CopyKey }>;
+  overview: { testId: 'mkt-overview', page: MARKETPLACE_PAGES.overview, title: 'page.overview.title', desc: 'page.overview.desc' },
+  browse: { testId: 'mkt-marketplace', page: MARKETPLACE_PAGES.browse, desc: 'page.browse.desc' },
+  plans: { testId: 'mkt-plans', page: MARKETPLACE_PAGES.plans, desc: 'page.plans.desc' },
+  access: { testId: 'mkt-access', page: MARKETPLACE_PAGES.access, desc: 'page.access.desc' },
+  operate: { testId: 'mkt-operate', page: MARKETPLACE_PAGES.operate, desc: 'page.operate.desc' },
+} as const satisfies Record<string, { testId: string; page: { label: string }; title?: CopyKey; desc: CopyKey }>;
 
 /**
  * A Marketplace page: its frame, its page title, the fixture strip on the fixture node, and the
@@ -70,9 +70,9 @@ const PAGES = {
 export function MarketplacePage({ page, state, clock, children }: { page: keyof typeof PAGES; state: string; clock?: CopyKey; children: React.ReactNode }): React.ReactElement {
   const p = PAGES[page];
   return (
-    <div className="mkt-frame" data-testid={p.testId} data-state={state}>
+    <div className="ds-page ds-page-narrow mkt-frame" data-testid={p.testId} data-state={state}>
       <FixtureBanner />
-      <PageHeader title={p.tab.label} description={copy(p.desc)} />
+      <PageHeader title={'title' in p ? copy(p.title) : p.page.label} description={copy(p.desc)} />
       <EpochClock note={clock} />
       <RestartNotice />
       {children}
@@ -181,27 +181,29 @@ export function describeError(e: unknown): DescribedError {
   return { copyKey: 'err.generic', message: copy('err.generic'), code: null, detail: e instanceof Error ? e.message : String(e), retryable: true, retryAfter: null };
 }
 
-/** One error card: plain words first, the code one reveal deeper, Retry when the node says it may pass. */
-export function ErrorCard({ err, onRetry, retryKey = 'ctl.retry', children }: {
-  err: unknown; onRetry?: () => void; retryKey?: CopyKey; children?: React.ReactNode;
+/**
+ * One error: the note says it in plain words, with `children` adding what it means here and the code one reveal
+ * deeper. Retry sits below the note (DESIGN.md, Feedback states), when the node says it may pass, or `always`.
+ */
+export function ErrorCard({ err, onRetry, always = false, retryTestId, children }: {
+  err: unknown; onRetry?: () => void; always?: boolean; retryTestId?: string; children?: React.ReactNode;
 }): React.ReactElement {
   const d = describeError(err);
   const [open, setOpen] = useState(false);
   return (
-    <div className="mkt-errcard" role="alert" data-testid="mkt-error-card" data-code={d.code ?? ''}>
+    <ErrorNote data-testid="mkt-error-card" data-code={d.code ?? ''} onRetry={always || d.retryable ? onRetry : undefined} retryTestId={retryTestId}>
       <div className="mkt-errcard-line" data-copy={d.copyKey}>{d.message}</div>
       {d.retryAfter != null && <div className="mkt-muted mkt-xs" data-copy="err.retry.after">{copy('err.retry.after', { n: d.retryAfter })}</div>}
-      <div className="mkt-fork">
-        {onRetry && d.retryable && <button type="button" className="ds-btn" data-copy={retryKey} onClick={onRetry}>{copy(retryKey)}</button>}
-        {children}
-        {(d.code || d.detail) && (
-          <button type="button" className="ds-btn ds-ghost ds-sm" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
-            <span data-copy="err.code">{copy('err.code')}</span>{' '}<span className="mkt-mono" data-copy="_data">{d.code ?? '—'}</span>
+      {children}
+      {(d.code || d.detail) && (
+        <div className="mkt-fork">
+          <button type="button" className="ds-btn ds-link" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
+            {open ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}<span data-copy="err.code">{copy('err.code')}</span>{' '}<span className="mkt-mono" data-copy="_data">{d.code ?? '—'}</span>
           </button>
-        )}
-      </div>
+        </div>
+      )}
       {open && d.detail && <div className="mkt-muted mkt-xs mkt-mono" data-copy="_data">{d.detail}</div>}
-    </div>
+    </ErrorNote>
   );
 }
 
@@ -212,20 +214,20 @@ export function ErrorCard({ err, onRetry, retryKey = 'ctl.retry', children }: {
 export function OffCard({ selling = false, absent = false, testId }: { selling?: boolean; absent?: boolean; testId?: string }): React.ReactElement {
   const k = absent ? 'off.absent' : selling ? 'off.seller' : 'off.buyer';
   return (
-    <div className="ds-card mkt-card mkt-seatcard" data-testid={testId ?? 'mkt-off'}>
+    <Card className="mkt-seatcard" data-testid={testId ?? 'mkt-off'}>
       <h2 data-copy={`${k}.title`}>{copy(`${k}.title`)}</h2>
       <p className="mkt-sec mkt-sm" data-copy={`${k}.body`}>{copy(`${k}.body`)}</p>
-    </div>
+    </Card>
   );
 }
 
 /** A surface that needs the node-admin token, opened with another one. */
 export function AdminCard({ what }: { what: CopyKey }): React.ReactElement {
   return (
-    <div className="ds-card mkt-card mkt-seatcard" data-testid="mkt-admin-needed">
+    <Card className="mkt-seatcard" data-testid="mkt-admin-needed">
       <h2 data-copy="admin.title">{copy('admin.title')}</h2>
       <p className="mkt-sec mkt-sm" data-copy={what}>{copy(what)}</p>
-    </div>
+    </Card>
   );
 }
 
@@ -273,13 +275,3 @@ export function useLoad<T>(load: () => Promise<T>): Loaded<T> {
 
 /** A seller as the buyer sees it: by its identity on chain. */
 export const sellerName = (identityId: number): string => copy('seller.name', { id: identityId });
-
-/** Open another marketplace tab in the centre panel, on one of its sub-pages when named. */
-export function useMarketplaceNav(): <T extends keyof typeof MARKETPLACE_TABS>(tab: T, sub?: T extends SubpageParent ? Subpage<T> : never) => void {
-  const open = useSubpages((s) => s.open);
-  return (tab, sub) => {
-    if (sub !== undefined && (tab === 'browse' || tab === 'plans' || tab === 'operate')) open(tab as SubpageParent, sub as never);
-    const t = MARKETPLACE_TABS[tab];
-    chooseTab({ id: t.id, label: t.label, closable: true });
-  };
-}

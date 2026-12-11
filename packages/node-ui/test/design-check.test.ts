@@ -1,4 +1,4 @@
-// The design check (DESIGN.md · Checking a new design: scripts/design-core.mjs, with its
+// The design check (DESIGN.md, Checking a new design: scripts/design-core.mjs, with its
 // command line in scripts/design-check.mjs) reads the scale from 00-theme.css and says,
 // for each value that isn't on it, which token to use or that the system needs a new
 // one. These tests keep its suggestions right, and run it over the UI so a value off the
@@ -13,6 +13,7 @@ import { classify } from '../scripts/design-rules.mjs';
 import { fails } from '../scripts/design-suggest.mjs';
 import { parseValue, readValue, varRefs } from '../scripts/css-value.mjs';
 import { customPropertyNames } from '../scripts/jsx.mjs';
+import { bareButtons } from './helpers/layout.js';
 import { cssFiles, read, where } from './helpers/source.js';
 
 const SCRIPT = join(__dirname, '../scripts/design-check.mjs');
@@ -68,6 +69,15 @@ describe('design check', { timeout: 60_000 }, () => {
     expect(hints('<span class="tag">VM</span>')).toBe(1);
     expect(hints('<div class="modal ds-overlay"></div>')).toBe(0);
     expect(hints('<div role="dialog"></div>')).toBe(1);
+  });
+
+  it('accepts the same buttons in a mock-up as in shipped code', () => {
+    const bases = ['ds-btn', 'ds-tab', 'ds-seg-item', 'ds-filter', 'ds-toggle', 'ds-row-open', 'ds-entity-chip', 'ds-crumb'];
+    for (const cls of [...bases, 'plain', 'ds-btn-label']) {
+      const mockup = checkText(system, `<button class="${cls}">A</button>`, 'mock.html', { known: new Set(), mockup: true }).length;
+      const shipped = bareButtons([{ file: 'page.tsx', text: `export const A = () => <button className="${cls}">A</button>;` }]).length;
+      expect([mockup, shipped], cls).toEqual(bases.includes(cls) ? [0, 0] : [1, 1]);
+    }
   });
 
   it('keeps the opacity of a colour', () => {

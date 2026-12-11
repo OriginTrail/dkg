@@ -104,8 +104,7 @@ export function JoinRequestRow({
           <ContextGraphChip id={item.cgId} name={cg} onOpen={onOpen} title={`Open ${cg}`} className="v10-notif-cg-link" />
         </div>
         <div className="v10-notif-row-sub">
-          <span className="v10-notif-addr" title={item.agentAddress}>{truncateAddress(item.agentAddress)}</span>
-          <span className="v10-notif-dot">·</span>
+          <span className="v10-notif-addr-part"><span className="v10-notif-addr" title={item.agentAddress}>{truncateAddress(item.agentAddress)}</span>,</span>
           <span className="v10-notif-time" title={formatDateTime(item.ts)}>
             {formatNotificationTimestamp(item.ts)}
           </span>
@@ -238,7 +237,7 @@ export function ActivityDigestRow({
       type="button"
       className={`v10-notif-row v10-notif-row-activity v10-notif-activity-${item.event}${item.bySelf ? ' v10-notif-by-self' : ''}${item.read ? '' : ' v10-notif-unread'}`}
       onClick={() => onOpen(item.cgId)}
-      title={`Open ${cg} · recent activity`}
+      title={`Open ${cg}: recent activity`}
       aria-label={ariaLabel}
     >
       <span className={`v10-notif-glyph v10-notif-glyph-${item.event}`} aria-hidden="true">
@@ -350,7 +349,7 @@ export function PcaCostCoveredRow({
   const title = pct != null ? 'Publishing discount applied' : 'Publishing fee covered';
   const detail =
     pct != null
-      ? `−${pct}% via ${pca}${saved ? ` · saved ${saved} TRAC` : ''}${where}`
+      ? `−${pct}% via ${pca}${saved ? `, saving ${saved} TRAC` : ''}${where}`
       : `via ${pca}${where}`;
   const when = formatNotificationTimestamp(item.ts);
   return (

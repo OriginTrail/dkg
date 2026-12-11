@@ -28,15 +28,15 @@ describe('marketplace Overview', () => {
     expect(text(c, 'mkt-epoch-clock')).toContain('Base Sepolia');
     const buying = text(c, 'mkt-ov-buying');
     expect(buying).toContain('5 TRAC paid into the network\'s pool');
-    expect(buying).toContain('1.37 TRAC landed · 0.155 held · 3.475 left across 3 budgets');
+    expect(buying).toContain('1.37 TRAC used, 0.155 held, 3.475 left across 3 budgets');
     expect(text(c, 'mkt-ov-next')).toContain('Funded: 5 TRAC from the buyer wallet');
     expect(text(c, 'mkt-ov-renews')).toContain('Each epoch until 670: 25 TRAC still to pay');
     const selling = text(c, 'mkt-ov-selling');
     expect(selling).toContain('4 of 5 services listed');
     expect(selling).toContain('≈ 0.5 TRAC estimated reward this epoch');
-    expect(selling).toContain('4% of a 12.5 TRAC pool so far · operator fee 10%, about 0.05 TRAC');
-    expect(selling).toContain('414 calls · 0.25 TRAC of receipts');
-    expect(selling).toContain('360 receipts · 52 waiting');
+    expect(selling).toContain('4% of a 12.5 TRAC pool so far. Operator fee: 10%, about 0.05 TRAC');
+    expect(selling).toContain('414 calls for 0.25 TRAC of receipts');
+    expect(selling).toContain('360 receipts, 52 waiting');
     expect(c.textContent).not.toContain(MISSING_COPY);
   });
 
@@ -45,7 +45,7 @@ describe('marketplace Overview', () => {
     const c = await render(overview());
     await waitForText(c, 'is at its soft ceiling');
     const needs = byTestId(c, 'mkt-ov-needs')!;
-    expect(needs.querySelectorAll('.mkt-item')).toHaveLength(3);
+    expect(needs.querySelectorAll('.ds-item')).toHaveLength(3);
     expect(text(c, 'mkt-ov-alert-budget-ceiling')).toContain('llama-3.1-8b-instruct is at its soft ceiling.');
     expect(text(c, 'mkt-ov-alert-offer-unlisted')).toContain('No operational wallet holds the TRAC to publish its offer.');
     expect(text(c, 'mkt-ov-alert-backend-down')).toContain('Nothing is charged for calls it does not serve.');
@@ -66,10 +66,10 @@ describe('marketplace Overview', () => {
     let c = await render(overview());
     await waitForText(c, 'Marketplace on this node');
     expect(text(c, 'mkt-ov-node-facts')).toContain('On: Core node, identity 12');
-    expect(text(c, 'mkt-ov-node-facts')).toContain('Base Sepolia · Marketplace graph testnet-marketplace, admitted');
+    expect(text(c, 'mkt-ov-node-facts')).toContain('Base Sepolia. Marketplace graph testnet-marketplace: admitted');
     await click(byTestId(c, 'mkt-ov-settings'));
     await click(byTestId(c, 'mkt-settings-buying'));
-    expect(text(c, 'mkt-ov-settings-form')).toContain('Turning buying off refuses calls through this node\'s gateway once it applies.');
+    expect(text(c, 'mkt-ov-settings-form')).toContain('If you turn buying off, your agents can\'t use marketplace services through this node, and your plan stops renewing.');
     await type(byTestId(c, 'mkt-settings-rate'), '0.3');
     await click(byTestId(c, 'mkt-settings-save'));
     // The node reads its marketplace config when it starts: until it restarts, it runs as before.
