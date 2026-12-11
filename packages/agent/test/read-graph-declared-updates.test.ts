@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { MemoryLayer, readGraphIri, readScope } from '@origintrail-official/dkg-core';
 import { STORAGE_ACK_LEDGER_GRAPH, STORAGE_ACK_LEDGER_PREDICATES } from '@origintrail-official/dkg-publisher';
 import { CURRENT_READ_GRAPH_VERSIONS, createTripleStore, readGraphLayerOf, type TripleStore } from '@origintrail-official/dkg-storage';
+import { createAgentStoreComposition } from '../src/internal/agent-store-composition.js';
 import { applyStorageAckLedgerTimestamp } from '../src/internal/storage-ack-ledger-timestamp-writer.js';
 import { pruneTerminalJoinRequestRecords } from '../src/join-request-retention.js';
 import { LocalContextGraphRegistrationStatusStore } from '../src/local-context-graph-registration-status.js';
@@ -61,6 +62,22 @@ describe('agent updates while a read graph exists', () => {
     await deleteSwmOperationMetadata(store, meta, operation, true, {});
     expect(await holds(store, meta, operation, 'urn:declared:state')).toBe(false);
     await expectReadGraphUnchanged(store);
+  });
+
+  it('SWM catch-up: an operation\'s metadata is replaced through the agent\'s observed store', async () => {
+    const raw = await nodeStoreWithReadGraph();
+    const { store } = createAgentStoreComposition(raw, () => {}, { begin: () => () => {} });
+    const meta = `${ROOT}/_shared_memory_meta`;
+    const operation = 'urn:declared:operation';
+    const publishedAt = 'http://dkg.io/ontology/publishedAt';
+    await store.insert([
+      { subject: operation, predicate: 'urn:declared:state', object: '"old"', graph: meta },
+      { subject: operation, predicate: publishedAt, object: '"2026-11-11T00:00:00Z"', graph: meta },
+    ]);
+    await deleteSwmOperationMetadata(store, meta, operation, true, {});
+    expect(await holds(store, meta, operation, 'urn:declared:state')).toBe(false);
+    expect(await holds(store, meta, operation, publishedAt)).toBe(true);
+    await expectReadGraphUnchanged(raw);
   });
 
   it('StorageACK ledger: a timestamp is marked', async () => {

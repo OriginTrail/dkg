@@ -21,6 +21,8 @@ import { assertSafeIri, formatSparqlTerm, isSafeIri } from '@origintrail-officia
 import { deleteByPatternWithoutCount, tryUpdateWithTouchedGraphs, type Quad, type QueryOptions, type TripleStore } from '@origintrail-official/dkg-storage';
 import { decodeWorkspaceOperationTimestamp, isResolverWorkspaceOperationTimestamp } from '@origintrail-official/dkg-publisher';
 
+import type { ObservedStoreMutation } from '../internal/observed-store-mutation.js';
+import type { StoreMutation } from '../internal/store-mutation.js';
 import { filterOversizedSyncQuads, insertPrefilteredSyncQuads, type OversizeGuardHooks } from './oversize-filter.js';
 
 const PUBLISHED_AT = 'http://dkg.io/ontology/publishedAt';
@@ -30,6 +32,46 @@ const RETIREMENT_TUPLES = 100;
 const RETIREMENT_BYTES = 256 * 1024;
 
 export { operationPublishedAtMs } from './swm-operation-timestamp-reader.js';
+
+/** One update this module plans, with everything it can remove. */
+interface OperationMetadataUpdate {
+  readonly graph: string;
+  readonly sparql: string;
+  readonly mutation: StoreMutation;
+}
+
+type OperationMetadataUpdateRunner = (update: OperationMetadataUpdate, options: QueryOptions) => Promise<boolean>;
+
+const observedRunners = new WeakMap<TripleStore, OperationMetadataUpdateRunner>();
+
+/**
+ * Observe this module's updates on `store`, the agent's observed store over
+ * `raw`, by what each one removes. Through `store.update()` any update is a
+ * write that may change anything: it moves the authority-facts revision of
+ * every context graph, and an access check that was reading a graph's metadata
+ * starts over. Recovery replaces the metadata of every operation it recovers,
+ * a copy the store already holds included, and catch-up does so when it
+ * rewrites a head, so a round over a few graphs issues several of these updates
+ * in a row. Each one removes rows of named share operations in one
+ * shared-memory metadata graph. Only updates planned in this module run this way.
+ */
+export function registerSwmOperationMetadataUpdates(
+  store: TripleStore, raw: TripleStore, executeMutation: ObservedStoreMutation,
+): void {
+  observedRunners.set(store, ({ graph, sparql, mutation }, options) => executeMutation(
+    () => tryUpdateWithTouchedGraphs(raw, sparql, [graph], { ...options, writtenGraphs: [graph] }),
+    (ran) => ran, mutation, 'update',
+  ));
+}
+
+/** False when the store cannot run an update, and nothing was written. */
+function runOperationMetadataUpdate(
+  store: TripleStore, update: OperationMetadataUpdate, options: QueryOptions,
+): Promise<boolean> {
+  const observed = observedRunners.get(store);
+  if (observed) return observed(update, options);
+  return tryUpdateWithTouchedGraphs(store, update.sparql, [update.graph], { ...options, writtenGraphs: [update.graph] });
+}
 
 export interface OperationPublishedAtPlan {
   /** The rows to write, including every selected winner even when it was already stored. */
@@ -140,9 +182,9 @@ export async function insertKeepingOnePublishedAt(
   // A recovery can replace all operation rows after our insert; an unconditional
   // delete based on the earlier read would then remove its only restored stamp.
   // Backends without UPDATE keep harmless duplicate stamps for a later repair.
-  for (const { graph, sparql } of retirementUpdates(plan.retirements)) {
-    const supported = await tryUpdateWithTouchedGraphs(store, sparql, [graph],
-      { priority: 'background', source: `${source}.retirePublishedAt`, writtenGraphs: [graph] });
+  for (const update of retirementUpdates(plan.retirements)) {
+    const supported = await runOperationMetadataUpdate(store, update,
+      { priority: 'background', source: `${source}.retirePublishedAt` });
     if (!supported) break;
   }
   return inserted;
@@ -160,38 +202,46 @@ export async function deleteSwmOperationMetadata(store: TripleStore, graph: stri
   }
   graph = assertSafeIri(graph); subject = assertSafeIri(subject);
   const where = `GRAPH <${graph}> { <${subject}> ?p ?o } FILTER (?p != <${PUBLISHED_AT}>)`;
-  if (await tryUpdateWithTouchedGraphs(store,
-    `DELETE { GRAPH <${graph}> { <${subject}> ?p ?o } } WHERE { ${where} }`, [graph], { ...options, writtenGraphs: [graph] })) return;
+  if (await runOperationMetadataUpdate(store, {
+    graph, sparql: `DELETE { GRAPH <${graph}> { <${subject}> ?p ?o } } WHERE { ${where} }`,
+    mutation: { removals: [{ graph, subject }] },
+  }, options)) return;
   const result = await store.query(`CONSTRUCT { <${subject}> ?p ?o } WHERE { ${where} }`, options);
   if (result.type !== 'quads') throw new Error('Cannot read operation metadata for replacement');
   if (result.quads.length) await store.delete(result.quads.map(row => ({ ...row, graph })), options);
 }
 
 /** Bounded set-based cleanup; every tuple retains its own operation's winner guard. */
-function* retirementUpdates(retirements: OperationPublishedAtPlan['retirements']) {
-  const graphs = new Map<string, string[]>();
+function* retirementUpdates(retirements: OperationPublishedAtPlan['retirements']): Generator<OperationMetadataUpdate> {
+  const graphs = new Map<string, { subject: string; tuple: string }[]>();
   for (const { rows: losers, winner } of retirements) {
     const graph = assertSafeIri(winner.graph), subject = assertSafeIri(winner.subject);
     const winnerTerm = formatSparqlTerm(winner.object, { position: 'object' });
     let tuples = graphs.get(graph);
     if (!tuples) { tuples = []; graphs.set(graph, tuples); }
-    for (const loser of losers) tuples.push(
-      `(<${subject}> ${winnerTerm} ${formatSparqlTerm(loser.object, { position: 'object' })})`);
+    for (const loser of losers) tuples.push({ subject,
+      tuple: `(<${subject}> ${winnerTerm} ${formatSparqlTerm(loser.object, { position: 'object' })})` });
   }
   for (const [graph, tuples] of graphs) {
     const prefix = `DELETE { GRAPH <${graph}> { ?subject <${PUBLISHED_AT}> ?loser } } WHERE { `
       + `GRAPH <${graph}> { ?subject <${PUBLISHED_AT}> ?winner . ?subject <${PUBLISHED_AT}> ?loser } `
       + 'FILTER(!sameTerm(?loser, ?winner)) VALUES (?subject ?winner ?loser) { ';
-    let batch: string[] = [], bytes = Buffer.byteLength(prefix) + 3;
-    for (const tuple of tuples) {
-      const tupleBytes = Buffer.byteLength(tuple) + 1;
+    // A batch removes only publishedAt stamps of the operations it names.
+    const update = (entries: readonly { subject: string; tuple: string }[]): OperationMetadataUpdate => ({
+      graph, sparql: prefix + entries.map(({ tuple }) => tuple).join(' ') + ' } }',
+      mutation: { removals: [...new Set(entries.map(({ subject }) => subject))]
+        .map(subject => ({ graph, subject, predicate: PUBLISHED_AT })) },
+    });
+    let batch: { subject: string; tuple: string }[] = [], bytes = Buffer.byteLength(prefix) + 3;
+    for (const entry of tuples) {
+      const tupleBytes = Buffer.byteLength(entry.tuple) + 1;
       if (batch.length && (batch.length >= RETIREMENT_TUPLES || bytes + tupleBytes > RETIREMENT_BYTES)) {
-        yield { graph, sparql: prefix + batch.join(' ') + ' } }' };
+        yield update(batch);
         batch = []; bytes = Buffer.byteLength(prefix) + 3;
       }
-      batch.push(tuple); bytes += tupleBytes;
+      batch.push(entry); bytes += tupleBytes;
     }
-    if (batch.length) yield { graph, sparql: prefix + batch.join(' ') + ' } }' };
+    if (batch.length) yield update(batch);
   }
 }
 
