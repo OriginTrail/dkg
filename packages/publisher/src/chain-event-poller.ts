@@ -1,4 +1,6 @@
-import { prepareCollectionUpdateEvent, type NormalizedCollectionUpdateEvent } from './chain-event-boundary.js';
+import { STORE_BUSY_SCANS_BEFORE_ERROR } from './chain-event-lane-scan-failures.js';
+import { CollectionUpdateDispatchQueue } from './collection-update-dispatch-queue.js';
+import { prepareCollectionUpdateEvent, type OwnedCollectionUpdatePayload } from './chain-event-boundary.js';
 import {
   withRpcRequestContext,
   type KnowledgeAssetUpdateIdentity,
@@ -42,9 +44,9 @@ export type OnContextGraphCreated = (info: {
 }) => Promise<void>;
 
 /**
- * Callback for KnowledgeAssetUpdated events (spec §5.1). A rejection holds the
- * collectionUpdates lane at the event's page, which is dispatched again after
- * the lane's failure backoff, so the callback must be idempotent.
+ * Callback for KnowledgeAssetUpdated events (spec §5.1), delivered after scans
+ * release their leases. Rejection retains the nudge and its cursor ceiling for
+ * a later retry; callbacks must be idempotent.
  */
 export type OnCollectionUpdated = (info: {
   merkleRoot: Uint8Array;
@@ -162,6 +164,7 @@ export class ChainEventPoller {
   private readonly onKARegisteredToContextGraph?: OnKARegisteredToContextGraph;
   private readonly onKnowledgeAssetCreated?: OnKnowledgeAssetCreated;
   private readonly laneRunner: ChainEventLaneRunner;
+  private readonly collectionUpdateQueue = new CollectionUpdateDispatchQueue();
   private readonly log = new Logger('ChainEventPoller');
   private timer: ReturnType<typeof setInterval> | null = null;
   private running = false;
@@ -264,13 +267,16 @@ export class ChainEventPoller {
    * kept its cursor and scanned each such range again.
    */
   storeBusyScans(lane: ChainEventPollerLane): number {
-    return this.laneRunner.storeBusyScans(lane);
+    // Preserve the public total across the move of callbacks out of scans.
+    return this.laneRunner.storeBusyScans(lane)
+      + (lane === 'collectionUpdates' ? this.collectionUpdateQueue.storeBusyDispatches() : 0);
   }
 
   /** Wait for the startup/current poll without exposing poller internals. */
   async waitForCurrentPoll(): Promise<void> {
     const pending = this.inFlightPoll;
     if (pending) await pending;
+    await this.collectionUpdateQueue.waitForIdle();
   }
 
   /**
@@ -309,6 +315,7 @@ export class ChainEventPoller {
       try { await pending; } catch { /* already logged or swallowed */ }
     }
 
+    try { await this.collectionUpdateQueue.waitForIdle(); } catch { /* shutdown retains the nudge */ }
     const ctx = createOperationContext('system');
     this.log.info(ctx, 'Chain event poller stopped');
   }
@@ -377,14 +384,25 @@ export class ChainEventPoller {
         cursorStrategy: () => ({ kind: 'live-tail', legacyAggregateCursor: true }),
         // VM refresh is background recovery; avoid a head/log read every 12 seconds.
         cadenceMs: Math.max(this.intervalMs, 60_000),
-        prepare: (incoming) => {
-          const prepared = prepareCollectionUpdateEvent(incoming);
-          return { ...prepared, dispatch: (ctx, signal) => this.handleCollectionUpdated(prepared.event, ctx, signal) };
+        replay: {
+          // Includes the index's 50-block reorg repair overlap.
+          lookbackBlocks: 64,
+          retention: {
+            fromBlock: () => this.collectionUpdateQueue.replayFromBlock(),
+            beginScan: (from, to) => this.collectionUpdateQueue.beginReplayScan(from, to),
+          },
+          prepare: incoming => {
+            const prepared = prepareCollectionUpdateEvent(incoming);
+            return { ...prepared, dispatch: async ctx =>
+              this.collectionUpdateQueue.record(prepared.payload, ctx) ? undefined : false };
+          },
         },
-        persistCeiling: () => this.collectionUpdatesPersistCeiling?.(),
-        // The chain index holds back 50 blocks for reorg repair. Revisiting
-        // 64 blocks also catches replacements already passed in the live cursor.
-        replayLookbackBlocks: 64,
+        persistCeiling: () => {
+          const ceilings = [this.collectionUpdateQueue.persistCeiling(), this.collectionUpdatesPersistCeiling?.()]
+            .filter((ceiling): ceiling is number => ceiling !== undefined && Number.isSafeInteger(ceiling));
+          return ceilings.length === 0 ? undefined : Math.min(...ceilings);
+        },
+
       },
       {
         name: 'allowListUpdates',
@@ -408,7 +426,26 @@ export class ChainEventPoller {
   private async poll(): Promise<void> {
     await withRpcRequestContext(
       { requestClass: 'background', signal: this.pollLifecycle.signal },
-      () => this.laneRunner.poll(this.pollLifecycle.signal),
+      async () => {
+        try {
+          await this.laneRunner.poll(this.pollLifecycle.signal);
+        } finally {
+          if (!this.pollLifecycle.signal.aborted) {
+            void this.collectionUpdateQueue.drain(this.clock(),
+              (event, ctx) => this.handleCollectionUpdated(event, ctx, this.pollLifecycle.signal),
+              (error, ctx, consecutive, storeBusy) => {
+                const message = `Collection update retained for retry: ${error instanceof Error ? error.message : String(error)}`;
+                if (storeBusy && consecutive < STORE_BUSY_SCANS_BEFORE_ERROR) this.log.warn(ctx, message);
+                else this.log.error(ctx, message);
+              },
+              this.pollLifecycle.signal).catch((error: unknown) => {
+                if (!this.pollLifecycle.signal.aborted) {
+                  this.log.error(createOperationContext('system'), `Collection update delivery failed: ${String(error)}`);
+                }
+              });
+          }
+        }
+      },
     );
   }
 
@@ -493,28 +530,21 @@ export class ChainEventPoller {
   }
 
   private async handleCollectionUpdated(
-    event: NormalizedCollectionUpdateEvent,
+    event: OwnedCollectionUpdatePayload,
     ctx: OperationContext,
     signal?: AbortSignal,
   ): Promise<void> {
     if (!this.onCollectionUpdated) return;
-    const { data } = event;
-    const merkleRoot = typeof data['merkleRoot'] === 'string'
-      ? ethers.getBytes(data['merkleRoot'] as string)
-      : data['merkleRoot'] as Uint8Array;
-    const batchId = BigInt(data['batchId'] as string ?? '0');
-
-    const eventIdentity = event.updateIdentity;
+    const { batchId, eventIdentity } = event;
 
     this.log.info(ctx,
       `Chain event: KnowledgeAssetUpdated block=${event.blockNumber} batchId=${batchId}`,
     );
 
-    // A failure propagates: the lane holds this page and dispatches it again
-    // after its failure backoff, so an update the callback could not record
-    // is never skipped by the persisted cursor.
+    // The queue retains this nudge and holds the durable cursor on failure.
+    // No store/admission wait here can expire a scan's horizon lease.
     await this.onCollectionUpdated({
-      merkleRoot,
+      merkleRoot: new Uint8Array(event.merkleRoot),
       batchId,
       eventIdentity,
       blockNumber: eventIdentity.blockNumber ?? event.blockNumber,

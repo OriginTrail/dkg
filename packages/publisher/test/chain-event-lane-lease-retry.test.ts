@@ -6,8 +6,12 @@ import {
   type EventScanHorizonLease,
 } from '@origintrail-official/dkg-chain';
 import { describe, expect, it } from 'vitest';
-import { ChainEventPoller, type OnCollectionUpdated } from '../src/chain-event-poller.js';
-import { makeChain, makeHandler } from './helpers/chain-event-lane-fixture.js';
+import type { OnCollectionUpdated } from '../src/chain-event-poller.js';
+import { ChainEventLaneRunner } from '../src/chain-event-lane-runner.js';
+import { prepareCollectionUpdateEvent } from '../src/chain-event-boundary.js';
+import { Logger } from '@origintrail-official/dkg-core';
+import { ethers } from 'ethers';
+import { makeChain } from './helpers/chain-event-lane-fixture.js';
 
 const CADENCE_MS = 60_000;
 
@@ -43,32 +47,44 @@ function collectionUpdatesPoller(
   adapter: ChainAdapter,
   clock: () => number,
   onCollectionUpdated: OnCollectionUpdated,
+  lookbackBlocks = 64,
 ) {
   const saved: number[] = [];
-  const poller = new ChainEventPoller({
-    chain: adapter,
-    publishHandler: makeHandler(),
-    intervalMs: CADENCE_MS,
-    clock,
+  // Exercise scan replay directly. Production update callbacks now run after
+  // scans, so they cannot expire a lease from inside the delivery window.
+  const runner = new ChainEventLaneRunner({
+    chain: adapter, clock, maxRange: 9_000, log: new Logger('lease-replay-test'),
     cursorPersistence: {
       async loadLane() { return undefined; },
       async saveLane(_lane, block) { saved.push(block); },
     },
-    onCollectionUpdated,
+    lanes: [{
+      name: 'collectionUpdates', enabled: () => true, eventTypes: () => ['KnowledgeAssetUpdated'],
+      cursorStrategy: () => ({ kind: 'live-tail', legacyAggregateCursor: true }),
+      cadenceMs: CADENCE_MS, replay: { lookbackBlocks,
+      prepare: incoming => {
+        const prepared = prepareCollectionUpdateEvent(incoming);
+        return { ...prepared, dispatch: async () => onCollectionUpdated({
+          batchId: BigInt(prepared.event.data.batchId as string),
+          merkleRoot: ethers.getBytes(prepared.event.data.merkleRoot as string),
+          eventIdentity: prepared.event.updateIdentity, blockNumber: prepared.event.blockNumber,
+        }) };
+      } },
+    }],
   });
-  const poll = () => (poller as unknown as { poll(): Promise<void> }).poll();
+  const poll = () => runner.poll();
   return { poll, saved };
 }
 
-describe('ChainEventPoller collection updates across an expired scan lease', () => {
-  it('keeps the updates it dispatched when the index commits mid-scan and finishes the range next poll', async () => {
+describe('ChainEventLaneRunner replay across an expired scan lease', () => {
+  it.each([0, 64])('keeps delivered identities across lease expiry with overlap=%s', async lookbackBlocks => {
     const chain = indexedChain([update(50), update(51), update(52)]);
     const seen: number[] = [];
     let now = 0;
     const { poll, saved } = collectionUpdatesPoller(chain.adapter, () => now, async ({ blockNumber }) => {
       seen.push(blockNumber);
       if (seen.length === 2) chain.commit();
-    });
+    }, lookbackBlocks);
 
     await poll();
     expect(seen).toEqual([50, 51]);
