@@ -336,11 +336,11 @@ describe('on-demand agents phonebook on a fresh Edge', () => {
     });
     const now = Date.now();
     for (const target of edge.targets) {
-      edge.internals.vmReconcileRotationState.set(edge.internals.vmReconcileRotationSlotKey(target), {
+      edge.internals.vmReconcileRotationState.set(edge.internals.vmReconcileRotationPolicy().slotKey(target), {
         localCgId: CG,
         onChainCgId: target.onChainCgId,
         ordinal: target.ordinal,
-        fingerprint: edge.internals.vmReconcileRotationFingerprint(target),
+        fingerprint: edge.internals.vmReconcileRotationPolicy().fingerprint(target),
         phase: 'backoff',
         backoffKind: 'clean-absence',
         candidatePeerIds: new Set([CORE]),
@@ -535,7 +535,7 @@ describe('on-demand agents phonebook on a fresh Edge', () => {
     const edge = await createFreshEdge('PhonebookRescheduleState');
     agents.push(edge.agent);
     const target = edge.targets[0]!;
-    const slotKey = edge.internals.vmReconcileRotationSlotKey(target);
+    const slotKey = edge.internals.vmReconcileRotationPolicy().slotKey(target);
     edge.internals.subscribedContextGraphs.set(CG, { subscribed: true, synced: false, syncMode: 'always-on' });
     edge.internals.vmReconcileRotationState.set(slotKey, {
       localCgId: CG,

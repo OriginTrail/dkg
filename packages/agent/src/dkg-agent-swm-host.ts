@@ -5623,7 +5623,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         && !this.vmReconcileRotationClosed
         && this.contextGraphBindingState.capture(localCgId) === scope.bindingGeneration
         && this.selectedVmReconcileCursors.get(localCgId)?.bindingGeneration === scope.selectedBindingGeneration
-        && this.vmReconcilePeerMembershipMatches(
+        && this.vmReconcileRotationPolicy().membershipMatches(
           new Set(scope.candidatePeerIds),
           this.vmReconcileObservedCandidatePeerIds(localCgId),
         ),
@@ -5637,13 +5637,6 @@ export class SwmHostModeMethods extends DKGAgentBase {
     return performance.now();
   }
 
-  vmReconcileRotationSlotKey(
-    this: DKGAgent,
-    target: VmRecoveryRotationTarget,
-  ): string {
-    return this.vmReconcileRotationPolicy().slotKey(target);
-  }
-
   clearVmReconcileRotationStateForSlot(
     this: DKGAgent,
     localCgId: string,
@@ -5651,13 +5644,6 @@ export class SwmHostModeMethods extends DKGAgentBase {
     ordinal: number,
   ): void {
     this.vmReconcileRotationPolicy().forgetSlot(`${localCgId}\0${onChainCgId.toString()}\0${ordinal}`);
-  }
-
-  vmReconcileRotationFingerprint(
-    this: DKGAgent,
-    target: VmRecoveryRotationTarget,
-  ): string {
-    return this.vmReconcileRotationPolicy().fingerprint(target);
   }
 
   vmReconcileObservedCandidatePeerIds(
@@ -5708,52 +5694,6 @@ export class SwmHostModeMethods extends DKGAgentBase {
       .filter((peerId) => !curatorSet.has(peerId))
       .slice(0, ordinaryBudget);
     return [...boundedCurators, ...boundedOrdinary];
-  }
-
-  vmReconcilePeerMembershipMatches(
-    this: DKGAgent,
-    left: ReadonlySet<string>,
-    right: readonly string[],
-  ): boolean {
-    return this.vmReconcileRotationPolicy().membershipMatches(left, right);
-  }
-
-  touchVmReconcileRotationRecord(
-    this: DKGAgent,
-    slotKey: string,
-    record: VmReconcileRotationRecord,
-  ): void {
-    return this.vmReconcileRotationPolicy().touch(slotKey, record);
-  }
-
-  prepareVmReconcileRotationTarget(
-    this: DKGAgent,
-    target: VmRecoveryRotationTarget,
-    candidatePeerIds: readonly string[],
-    now: number,
-    curatorRosterConfirmed = true,
-  ): {
-    slotKey: string;
-    record?: VmReconcileRotationRecord;
-    suppressed: boolean;
-  } {
-    return this.vmReconcileRotationPolicy().prepare(target, candidatePeerIds, now, curatorRosterConfirmed);
-  }
-
-  enterVmReconcileRotationBackoff(
-    this: DKGAgent,
-    slotKey: string,
-    record: VmReconcileRotationRecord,
-    kind: NonNullable<VmReconcileRotationRecord['backoffKind']> = 'clean-absence',
-  ): void {
-    return this.vmReconcileRotationPolicy().enterBackoff(slotKey, record, kind);
-  }
-
-  vmReconcileUncreditedCandidateOrder(
-    this: DKGAgent,
-    record: VmReconcileRotationRecord,
-  ): string[] {
-    return this.vmReconcileRotationPolicy().uncreditedOrder(record);
   }
 
   /** Return whether a peer's current connection is known to ignore exact filters. */
@@ -5814,7 +5754,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     binding?: { localCgId: string; onChainCgId: string; experimentalStreamPeerIds?: ReadonlySet<string> },
   ): string | undefined {
     const uncreditedCandidateOrder = record
-      ? this.vmReconcileUncreditedCandidateOrder(record)
+      ? this.vmReconcileRotationPolicy().uncreditedOrder(record)
       : fallbackCandidatePeerIds;
     const preferredPeerId = binding
       ? this.vmReconcilePublicCoreTransportPreferencePolicy.preferredPeer(
@@ -5838,25 +5778,6 @@ export class SwmHostModeMethods extends DKGAgentBase {
       DKGAgentBase.VM_RECONCILE_EXACT_PEER_MAX,
       heldOffPeerIds,
     );
-  }
-
-  findVmReconcileRotationReplacement(
-    this: DKGAgent,
-    requestingCgId?: string,
-  ): [string, VmReconcileRotationRecord] | undefined {
-    return this.vmReconcileRotationPolicy().replacement(requestingCgId);
-  }
-
-  canInstallVmReconcileRotationRecord(this: DKGAgent, requestingCgId?: string): boolean {
-    return this.vmReconcileRotationPolicy().canInstall(requestingCgId);
-  }
-
-  installVmReconcileRotationRecord(
-    this: DKGAgent,
-    slotKey: string,
-    record: VmReconcileRotationRecord,
-  ): boolean {
-    return this.vmReconcileRotationPolicy().install(slotKey, record);
   }
 
   clearVmReconcileRotationStateForContextGraph(
@@ -5909,37 +5830,6 @@ export class SwmHostModeMethods extends DKGAgentBase {
       && expected.merkleRoot.toLowerCase() === actual.merkleRoot.toLowerCase();
   }
 
-  settleVmReconcileRotationAttempt(
-    this: DKGAgent,
-    target: VmRecoveryRotationTarget,
-    peerId: string | undefined,
-    disposition: 'found' | 'clean-absent' | 'incomplete',
-    expectedCandidatePeerIds: readonly string[],
-    capturedRecord: VmReconcileRotationRecord,
-    unavailablePeerIds: ReadonlySet<string> = new Set(),
-  ): void {
-    return this.vmReconcileRotationPolicy().settle(target, peerId, disposition, expectedCandidatePeerIds, capturedRecord, unavailablePeerIds);
-  }
-
-  /**
-   * Hand a target its turn at `peerId` back after an attempt that ended
-   * without a verdict on the peer's data. The peer is uncredited again, so the
-   * cycle cannot complete, and so cannot back off, without asking it. Removing
-   * a mark is safe against any roster, which is why membership is not checked.
-   * The setback is noted on the target, for candidate selection to order by.
-   * A turn kept for the next pass also sends the rotation back to the roster's
-   * head, where the curators are, so that pass asks the curator before any other peer.
-   */
-  releaseVmReconcileRotationAttempt(
-    this: DKGAgent,
-    target: VmRecoveryRotationTarget,
-    peerId: string,
-    capturedRecord: VmReconcileRotationRecord,
-    turn: Exclude<VmRecoveryTurnDecision, 'settle'>,
-  ): void {
-    return this.vmReconcileRotationPolicy().release(target, peerId, capturedRecord, turn);
-  }
-
   /**
    * Whether the targets keep their turn at `peerId` after the requester saw an
    * exact exchange with it interrupted. Only for the curator of a private graph:
@@ -5966,7 +5856,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     expectedCandidatePeerIds: readonly string[],
     capturedRecord: VmReconcileRotationRecord,
   ): void {
-    this.settleVmReconcileRotationAttempt(
+    this.vmReconcileRotationPolicy().settle(
       target,
       peerId,
       'clean-absent',
@@ -6444,23 +6334,23 @@ export class SwmHostModeMethods extends DKGAgentBase {
         const batchRecord = attempt.installedRecord;
         if (!batchRecord || this.vmReconcileRotationClosed) continue;
         if (
-          this.vmReconcileRotationState.get(this.vmReconcileRotationSlotKey(batchTarget))
+          this.vmReconcileRotationState.get(this.vmReconcileRotationPolicy().slotKey(batchTarget))
           !== batchRecord
         ) continue;
         const candidateMembershipAfter = this.vmReconcileObservedCandidatePeerIds(localCgId);
-        if (turn !== 'settle') this.releaseVmReconcileRotationAttempt(batchTarget, peerId, batchRecord, turn);
-        if (!this.vmReconcilePeerMembershipMatches(
+        if (turn !== 'settle') this.vmReconcileRotationPolicy().release(batchTarget, peerId, batchRecord, turn);
+        if (!this.vmReconcileRotationPolicy().membershipMatches(
           batchRecord.candidatePeerIds,
           candidateMembershipAfter,
         )) {
-          this.prepareVmReconcileRotationTarget(
+          this.vmReconcileRotationPolicy().prepare(
             { ...outcome.recovery, localCgId, onChainCgId: onChainCgId.toString() },
             candidateMembershipAfter,
             this.vmReconcileRotationNow(),
           );
         } else if (turn === 'settle'
           && this.vmReconcileRecoveryTargetMatches(batchTarget, outcome.recovery)) {
-          this.settleVmReconcileRotationAttempt(
+          this.vmReconcileRotationPolicy().settle(
             batchTarget,
             peerId,
             perTargetDisposition,
@@ -6470,7 +6360,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
           );
         }
       } else {
-        this.vmReconcileRotationPolicy().forgetSlot(this.vmReconcileRotationSlotKey(batchTarget));
+        this.vmReconcileRotationPolicy().forgetSlot(this.vmReconcileRotationPolicy().slotKey(batchTarget));
       }
     }
     return {
@@ -6575,22 +6465,22 @@ export class SwmHostModeMethods extends DKGAgentBase {
     const observedCandidatePeerIds = this.vmReconcileObservedCandidatePeerIds(localCgId);
     const now = this.vmReconcileRotationNow();
     const initiallyOwnedSlotKeys = new Set(currentTargets.flatMap((target) => {
-      const slotKey = this.vmReconcileRotationSlotKey(target);
+      const slotKey = this.vmReconcileRotationPolicy().slotKey(target);
       const record = this.vmReconcileRotationState.get(slotKey);
-      return record?.fingerprint === this.vmReconcileRotationFingerprint(target)
+      return record?.fingerprint === this.vmReconcileRotationPolicy().fingerprint(target)
         ? [slotKey]
         : [];
     }));
     const hasUnownedTarget = currentTargets.some((target) =>
-      !initiallyOwnedSlotKeys.has(this.vmReconcileRotationSlotKey(target)));
+      !initiallyOwnedSlotKeys.has(this.vmReconcileRotationPolicy().slotKey(target)));
     const reservedReplacementSlotKey = hasUnownedTarget
-      ? this.findVmReconcileRotationReplacement(localCgId)?.[0]
+      ? this.vmReconcileRotationPolicy().replacement(localCgId)?.[0]
       : undefined;
     const initialPreparations = currentTargets
       .map((target, index) => ({
         index,
         target,
-        hasOwnedRecord: initiallyOwnedSlotKeys.has(this.vmReconcileRotationSlotKey(target)),
+        hasOwnedRecord: initiallyOwnedSlotKeys.has(this.vmReconcileRotationPolicy().slotKey(target)),
       }))
       // Use the same fair admission order before network work. Besides handing
       // expired capacity to a waiter, this makes an all-live saturated cache
@@ -6599,14 +6489,14 @@ export class SwmHostModeMethods extends DKGAgentBase {
       .sort((left, right) => Number(left.hasOwnedRecord) - Number(right.hasOwnedRecord)
         || admissionDistance(left.index) - admissionDistance(right.index))
       .map(({ index, target }) => {
-        const slotKey = this.vmReconcileRotationSlotKey(target);
+        const slotKey = this.vmReconcileRotationPolicy().slotKey(target);
         const existing = this.vmReconcileRotationState.get(slotKey);
-        if (!existing || existing.fingerprint !== this.vmReconcileRotationFingerprint(target)) {
+        if (!existing || existing.fingerprint !== this.vmReconcileRotationPolicy().fingerprint(target)) {
           // The pre-network pass only consults already-earned suppression. A new
           // cycle is installed after curator resolution so its first roster is
           // authoritative-first; a stale fingerprint is invalidated immediately.
           if (existing) this.vmReconcileRotationPolicy().forgetSlot(slotKey);
-          const capacityAvailable = this.canInstallVmReconcileRotationRecord(localCgId);
+          const capacityAvailable = this.vmReconcileRotationPolicy().canInstall(localCgId);
           return {
             index,
             target,
@@ -6630,7 +6520,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
         return {
           index,
           target,
-          prepared: this.prepareVmReconcileRotationTarget(
+          prepared: this.vmReconcileRotationPolicy().prepare(
             target,
             observedCandidatePeerIds,
             now,
@@ -6886,7 +6776,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       .map((target, index) => ({
         index,
         target,
-        hasOwnedRecord: initiallyOwnedSlotKeys.has(this.vmReconcileRotationSlotKey(target)),
+        hasOwnedRecord: initiallyOwnedSlotKeys.has(this.vmReconcileRotationPolicy().slotKey(target)),
       }))
       // At a full cap, give deferred targets first claim on an expired slot.
       // Otherwise an expired owner encountered first would renew itself before
@@ -6896,7 +6786,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       .map(({ index, target }) => ({
         index,
         target,
-        prepared: this.prepareVmReconcileRotationTarget(
+        prepared: this.vmReconcileRotationPolicy().prepare(
           target,
           orderedPeerIds,
           this.vmReconcileRotationNow(),
@@ -6906,7 +6796,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       .sort((left, right) => left.index - right.index);
     const newlyAdmitted = preparedEntries
       .filter(({ target, prepared }) => prepared.record
-        && !initiallyOwnedSlotKeys.has(this.vmReconcileRotationSlotKey(target)));
+        && !initiallyOwnedSlotKeys.has(this.vmReconcileRotationPolicy().slotKey(target)));
     if (newlyAdmitted.length > 0) {
       const lastAdmitted = newlyAdmitted.reduce((latest, entry) => (
         admissionDistance(entry.index) > admissionDistance(latest.index) ? entry : latest
@@ -6969,7 +6859,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       const batchTiming = timing.beginBatch();
       const record = entry.prepared.record;
       const installedRecord = record
-        && this.vmReconcileRotationState.get(this.vmReconcileRotationSlotKey(target)) === record
+        && this.vmReconcileRotationState.get(this.vmReconcileRotationPolicy().slotKey(target)) === record
         ? record
         : undefined;
       const candidatePeerIds = installedRecord
@@ -7056,7 +6946,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
           }
         }
         if (installedRecord) {
-          this.settleVmReconcileRotationAttempt(
+          this.vmReconcileRotationPolicy().settle(
             target,
             undefined,
             'incomplete',
@@ -7087,7 +6977,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
           const candidateRecord = candidateEntry.prepared.record;
           const candidateInstalledRecord = candidateRecord
             && this.vmReconcileRotationState.get(
-              this.vmReconcileRotationSlotKey(candidateTarget),
+              this.vmReconcileRotationPolicy().slotKey(candidateTarget),
             ) === candidateRecord
             ? candidateRecord
             : undefined;
@@ -7096,7 +6986,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
           // this peer remains uncredited in their independent rotation record.
           const peerEligible = candidateIndex === eligibleIndex
             || (candidateInstalledRecord
-              ? this.vmReconcileUncreditedCandidateOrder(candidateInstalledRecord).includes(peerId)
+              ? this.vmReconcileRotationPolicy().uncreditedOrder(candidateInstalledRecord).includes(peerId)
               : orderedPeerIds.includes(peerId));
           if (!peerEligible) break;
           candidateAttempts.push({
@@ -7166,7 +7056,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
             + `ordinal=${target.ordinal} selectorCap=${VM_EXACT_MICROBATCH_LIMITS.maxSelectorBytes}`,
         );
         if (installedRecord) {
-          this.settleVmReconcileRotationAttempt(
+          this.vmReconcileRotationPolicy().settle(
             target,
             undefined,
             'incomplete',
@@ -7289,12 +7179,12 @@ export class SwmHostModeMethods extends DKGAgentBase {
     const hasImmediateRecoveryWork = eligible.some(({ target }) => {
       const outcome = outcomes.get(target.ordinal);
       const record = this.vmReconcileRotationState.get(
-        this.vmReconcileRotationSlotKey(target),
+        this.vmReconcileRotationPolicy().slotKey(target),
       );
       if (
         record?.phase !== 'collecting'
-        || record.fingerprint !== this.vmReconcileRotationFingerprint(target)
-        || this.vmReconcileUncreditedCandidateOrder(record).length === 0
+        || record.fingerprint !== this.vmReconcileRotationPolicy().fingerprint(target)
+        || this.vmReconcileRotationPolicy().uncreditedOrder(record).length === 0
       ) return false;
       // When revalidation ran, it must still describe the same pending target.
       // A protocol/admission failure can consume an attempt before producing

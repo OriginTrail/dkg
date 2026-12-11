@@ -93,7 +93,7 @@ describe('verified public Core transport preference', () => {
     expect(first.attemptedOrdinals).toEqual([0, 1, 2]);
     expect(first.continuationOrdinal).toBe(3);
     expect(first.outcomes.get(0)?.status).toBe('pending');
-    const record = h.internals.vmReconcileRotationState.get(h.internals.vmReconcileRotationSlotKey(h.targets[0]!))!;
+    const record = h.internals.vmReconcileRotationState.get(h.internals.vmReconcileRotationPolicy().slotKey(h.targets[0]!))!;
     expect([...record.candidatePeerIds]).toEqual([older, core, third]);
     expect([...record.cleanAbsentPeerIds]).toEqual([older]);
     const second = await next(h);
@@ -107,7 +107,7 @@ describe('verified public Core transport preference', () => {
     expect(second.outcomes.has(4)).toBe(false);
     expect(h.internals.preferredSyncPeers.get(cg)).toBe(originalCurator);
     for (const pending of [4, 5, 6]) {
-      const untouched = h.internals.vmReconcileRotationState.get(h.internals.vmReconcileRotationSlotKey(h.targets[pending]!))!;
+      const untouched = h.internals.vmReconcileRotationState.get(h.internals.vmReconcileRotationPolicy().slotKey(h.targets[pending]!))!;
       expect([...untouched.candidatePeerIds]).toEqual([older, core, third]);
       expect(untouched.attemptedPeerIds.size).toBe(0);
       expect(untouched.cleanAbsentPeerIds.size).toBe(0);
@@ -133,7 +133,7 @@ describe('verified public Core transport preference', () => {
     expect(h.fetched.slice(3).map(({ peerId }) => peerId)).toEqual([older]);
     expect(result.outcomes.has(0)).toBe(false);
     expect(h.recovered.has(0)).toBe(false);
-    const record = h.internals.vmReconcileRotationState.get(h.internals.vmReconcileRotationSlotKey(h.targets[0]!))!;
+    const record = h.internals.vmReconcileRotationState.get(h.internals.vmReconcileRotationPolicy().slotKey(h.targets[0]!))!;
     expect(record.attemptedPeerIds.has(core)).toBe(true);
     expect(record.cleanAbsentPeerIds.has(core)).toBe(false);
     expect(preferenceEntries(h).has(cg)).toBe(false);
@@ -149,7 +149,7 @@ describe('verified public Core transport preference', () => {
     const result = await next(h);
     expect(h.fetched.slice(3).map(({ peerId }) => peerId)).toEqual([core, older, older]);
     expect(result.outcomes.get(0)?.status).toBe('pending');
-    const record = h.internals.vmReconcileRotationState.get(h.internals.vmReconcileRotationSlotKey(h.targets[0]!))!;
+    const record = h.internals.vmReconcileRotationState.get(h.internals.vmReconcileRotationPolicy().slotKey(h.targets[0]!))!;
     expect(record.cleanAbsentPeerIds.has(core)).toBe(false);
     expect(h.recovered.has(0)).toBe(false);
     expect(preferenceEntries(h).has(cg)).toBe(false);
@@ -170,7 +170,7 @@ describe('verified public Core transport preference', () => {
       expect(result.continuationOrdinal).toBe(3);
       expect(h.recovered.size).toBe(0);
       for (const target of h.targets) {
-        const record = h.internals.vmReconcileRotationState.get(h.internals.vmReconcileRotationSlotKey(target))!;
+        const record = h.internals.vmReconcileRotationState.get(h.internals.vmReconcileRotationPolicy().slotKey(target))!;
         expect([...record.candidatePeerIds]).toEqual(peers);
         expect(record.cleanAbsentPeerIds.size).toBe(0);
       }
@@ -293,7 +293,7 @@ describe('verified public Core transport preference', () => {
   it('preserves the verified hint and ordinal evidence across real queue-zero refusal with no wire work', async () => {
     const h = await harness(); await h.run();
     const preference = preferenceEntries(h).get(cg);
-    const retainedRecord = h.internals.vmReconcileRotationState.get(h.internals.vmReconcileRotationSlotKey(h.targets[0]!))!;
+    const retainedRecord = h.internals.vmReconcileRotationState.get(h.internals.vmReconcileRotationPolicy().slotKey(h.targets[0]!))!;
     const retainedDeadline = retainedRecord.collectionDeadlineAt;
     const wirePeers: string[] = [];
     const empty = () => ({ fetchedDataTriples: 0, fetchedMetaTriples: 0, insertedTriples: 0,
@@ -325,7 +325,7 @@ describe('verified public Core transport preference', () => {
       expect(wirePeers).toEqual([]);
       expect(refused).toMatchObject({ attemptedOrdinals: [], localAdmissionDeferred: true, continuationOrdinal: 0 });
       expect(preferenceEntries(h).get(cg)).toBe(preference);
-      const record = h.internals.vmReconcileRotationState.get(h.internals.vmReconcileRotationSlotKey(h.targets[0]!))!;
+      const record = h.internals.vmReconcileRotationState.get(h.internals.vmReconcileRotationPolicy().slotKey(h.targets[0]!))!;
       expect(record).toBe(retainedRecord);
       expect(record.collectionDeadlineAt).toBe(retainedDeadline);
       expect([...record.attemptedPeerIds]).toEqual([older]);
@@ -380,7 +380,7 @@ describe('experimental Core ordering without holder credit', () => {
     expect(result.outcomes.get(0)?.status).toBe('pending');
     expect(h.recovered.has(0)).toBe(false);
     expect(preferenceEntries(h).has(cg)).toBe(false);
-    const record = h.internals.vmReconcileRotationState.get(h.internals.vmReconcileRotationSlotKey(h.targets[0]!))!;
+    const record = h.internals.vmReconcileRotationState.get(h.internals.vmReconcileRotationPolicy().slotKey(h.targets[0]!))!;
     expect([...record.candidatePeerIds]).toEqual([older, core, third]);
     expect(record.cleanAbsentPeerIds.has(core)).toBe(failure === 'clean-absent');
     expect(new Set(h.fetched.slice(3).map(({ peerId }) => peerId)).size).toBe(DKGAgentBase.VM_RECONCILE_EXACT_PEER_MAX);
@@ -576,7 +576,7 @@ describe('experimental carried public Core holder', () => {
     expect(second.attemptedOrdinals).toEqual(batch.map(({ ordinal }) => ordinal));
     expect(second.continuationOrdinal).toBe(17);
     expect(preferenceEntries(h).get(cg)?.token).not.toBe(prior.token);
-    const untouched = h.internals.vmReconcileRotationState.get(h.internals.vmReconcileRotationSlotKey(h.targets[17]!))!;
+    const untouched = h.internals.vmReconcileRotationState.get(h.internals.vmReconcileRotationPolicy().slotKey(h.targets[17]!))!;
     expect([...untouched.candidatePeerIds]).toEqual([older, core, third]);
     expect(untouched.attemptedPeerIds.size).toBe(0);
     expect(untouched.cleanAbsentPeerIds.size).toBe(0);
@@ -735,7 +735,7 @@ describe('experimental carried public Core holder', () => {
     expect(refused).toMatchObject({ attemptedOrdinals: [], localAdmissionDeferred: true });
     expect(h.fetched).toHaveLength(3);
     expect(preferenceEntries(h).get(cg)).toBe(prior);
-    const record = h.internals.vmReconcileRotationState.get(h.internals.vmReconcileRotationSlotKey(h.targets[0]!))!;
+    const record = h.internals.vmReconcileRotationState.get(h.internals.vmReconcileRotationPolicy().slotKey(h.targets[0]!))!;
     expect([...record.attemptedPeerIds]).toEqual([older]);
     expect([...record.cleanAbsentPeerIds]).toEqual([older]);
     h.internals.syncExactKnowledgeAssetsFromPeerDetailed = fetch;

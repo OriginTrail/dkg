@@ -218,7 +218,7 @@ describe('experimental public Core streaming recovery host', () => {
     expect(result.outcomes.size).toBe(11); expect(result.continuationOrdinal).toBe(11);
     expect(h.internals.preferredSyncPeers.get(cg)).toBe(older);
     for (const ordinal of [11, 12]) {
-      const record = h.internals.vmReconcileRotationState.get(h.internals.vmReconcileRotationSlotKey(h.targets[ordinal]!))!;
+      const record = h.internals.vmReconcileRotationState.get(h.internals.vmReconcileRotationPolicy().slotKey(h.targets[ordinal]!))!;
       expect([...record.candidatePeerIds]).toEqual([older, core]);
       expect(record.attemptedPeerIds.size).toBe(0); expect(record.cleanAbsentPeerIds.size).toBe(0);
     }
@@ -361,7 +361,7 @@ async function streamHolderHarness(options: {
       return asked.slice(before);
     },
     record: (ordinal: number) => h.internals.vmReconcileRotationState.get(
-      h.internals.vmReconcileRotationSlotKey(h.targets[ordinal]!)),
+      h.internals.vmReconcileRotationPolicy().slotKey(h.targets[ordinal]!)),
     /** The peers asked for one target, in order. */
     askedFor: (ordinal: number) => h.fetched.filter(({ uals }) => uals.includes(h.targets[ordinal]!.ual)).map(({ peerId }) => peerId),
     setbackLines: () => info.mock.calls.map(([, message]) => String(message))

@@ -1528,8 +1528,8 @@ describe('Phase D - local-first VM reconcile and batch recovery', () => {
         ...vmRecoveryTarget(localCgId, 0, kaId.toString()),
         onChainCgId: onChainCgId.toString(),
       };
-      const slotKey = (internals as any).vmReconcileRotationSlotKey(target);
-      (internals as any).prepareVmReconcileRotationTarget(
+      const slotKey = (internals as any).vmReconcileRotationPolicy().slotKey(target);
+      (internals as any).vmReconcileRotationPolicy().prepare(
         target, [`12D3KooWDirectTerminal${graphOrdinal}`], 100,
       );
       (internals as any).getOrCreateFinalizationHandler = () => ({
@@ -1662,8 +1662,8 @@ describe('Phase D - local-first VM reconcile and batch recovery', () => {
         ...vmRecoveryTarget(localCgId, 0, kaId.toString()),
         onChainCgId: localCgId,
       };
-      const slotKey = (internals as any).vmReconcileRotationSlotKey(target);
-      (internals as any).prepareVmReconcileRotationTarget(target, ['12D3KooWSettledPeer'], 100);
+      const slotKey = (internals as any).vmReconcileRotationPolicy().slotKey(target);
+      (internals as any).vmReconcileRotationPolicy().prepare(target, ['12D3KooWSettledPeer'], 100);
       await expect(internals.reconcileChainOrdinal(localCgId, contextGraphId, 0, 101))
         .resolves.toEqual({ status: 'already', blockNumber: 101 });
       expect(reads.getLatestMerkleRoot.calls).toHaveLength(rootReads);
@@ -1764,7 +1764,7 @@ describe('Phase D - local-first VM reconcile and batch recovery', () => {
     fetchCooldown.set('cleanup-cg', { startedAt: now, owner: Symbol('cleanup-cg') });
     peerCursor.set('cleanup-cg', 7);
     peerOrder.set('cleanup-cg', { orderedPeers: ['peer-a'], nextPeerId: 'peer-a' });
-    const cleanupRotationKey = (internals as any).vmReconcileRotationSlotKey(
+    const cleanupRotationKey = (internals as any).vmReconcileRotationPolicy().slotKey(
       vmRecoveryTarget('cleanup-cg', 0),
     );
     rotationState.set(cleanupRotationKey, {});
@@ -1781,7 +1781,7 @@ describe('Phase D - local-first VM reconcile and batch recovery', () => {
     fetchCooldown.set('hosted-cg', now);
     peerCursor.set('hosted-cg', 3);
     peerOrder.set('hosted-cg', { orderedPeers: ['peer-b'], nextPeerId: 'peer-b' });
-    const hostedRotationKey = (internals as any).vmReconcileRotationSlotKey(
+    const hostedRotationKey = (internals as any).vmReconcileRotationPolicy().slotKey(
       vmRecoveryTarget('hosted-cg', 0),
     );
     rotationState.set(hostedRotationKey, {});
@@ -2235,7 +2235,7 @@ describe('Phase D — reconcile gate + core-fill telemetry', () => {
       );
       expect(result.outcomes.get(0)).toMatchObject({ status: 'pending' });
       expect((internals as any).vmReconcileRotationState.get(
-        (internals as any).vmReconcileRotationSlotKey(target),
+        (internals as any).vmReconcileRotationPolicy().slotKey(target),
       )).toMatchObject({ phase: 'collecting' });
       (internals as any).vmReconcileFetchCooldowns.delete(localCgId);
     }
@@ -2344,7 +2344,7 @@ describe('Phase D — reconcile gate + core-fill telemetry', () => {
           localCgId, 1n, [target], 100, () => true,
         );
         if (pass < 5) {
-          const slotKey = (internals as any).vmReconcileRotationSlotKey(target);
+          const slotKey = (internals as any).vmReconcileRotationPolicy().slotKey(target);
           expect((internals as any).vmReconcileRotationState.get(slotKey)).toMatchObject({
             phase: 'collecting', curatorRosterConfirmed: false,
           });
@@ -2439,7 +2439,7 @@ describe('Phase D — reconcile gate + core-fill telemetry', () => {
       );
       if (pass < 2) {
         expect((internals as any).vmReconcileRotationState.get(
-          (internals as any).vmReconcileRotationSlotKey(target),
+          (internals as any).vmReconcileRotationPolicy().slotKey(target),
         )).toMatchObject({ phase: 'collecting', curatorRosterConfirmed: false });
         (internals as any).vmReconcileFetchCooldowns.delete(localCgId);
       }
@@ -3058,7 +3058,7 @@ describe('Phase D — reconcile gate + core-fill telemetry', () => {
     expect(rotationState.size).toBe(2);
     for (const target of targets) {
       expect(rotationState.get(
-        (internals as any).vmReconcileRotationSlotKey(target),
+        (internals as any).vmReconcileRotationPolicy().slotKey(target),
       )).toMatchObject({ phase: 'backoff', backoffKind: 'incomplete-cycle' });
     }
     (internals as any).vmReconcileFetchCooldowns.delete(localCgId);
@@ -3267,7 +3267,7 @@ describe('Phase D — reconcile gate + core-fill telemetry', () => {
     (internals as any).vmReconcileFetchCooldowns.delete(localCgId);
     await internals.recoverVmReconcileBatch(localCgId, 1n, [activeTarget], 100, () => true);
     expect(attemptsByUal.get(activeTarget.ual)).toEqual([peerA, peerB]);
-    const slotKey = (internals as any).vmReconcileRotationSlotKey(activeTarget);
+    const slotKey = (internals as any).vmReconcileRotationPolicy().slotKey(activeTarget);
     const incompleteBackoff = (internals as any).vmReconcileRotationState.get(slotKey);
     expect(incompleteBackoff).toMatchObject({
       phase: 'backoff', backoffKind: 'incomplete-cycle', failures: 1,
@@ -3339,7 +3339,7 @@ describe('Phase D — reconcile gate + core-fill telemetry', () => {
     (internals as any).vmReconcileFetchCooldowns.delete(localCgId);
     await internals.recoverVmReconcileBatch(localCgId, 1n, [target], 100, () => true);
 
-    const slotKey = (internals as any).vmReconcileRotationSlotKey(target);
+    const slotKey = (internals as any).vmReconcileRotationPolicy().slotKey(target);
     const firstBackoff = (internals as any).vmReconcileRotationState.get(slotKey);
     expect(networkAttempts).toEqual([peerA, peerB]);
     expect(firstBackoff).toMatchObject({ phase: 'backoff', failures: 1 });
@@ -3412,7 +3412,7 @@ describe('Phase D — reconcile gate + core-fill telemetry', () => {
     const result = await internals.recoverVmReconcileBatch(
       localCgId, 1n, [target], 100, () => true,
     );
-    const slotKey = (internals as any).vmReconcileRotationSlotKey(target);
+    const slotKey = (internals as any).vmReconcileRotationPolicy().slotKey(target);
     expect(networkAttempts).toEqual([incompletePeer]);
     expect(result.attemptedOrdinals).toEqual([0]);
     const incompleteBackoff = (internals as any).vmReconcileRotationState.get(slotKey);
@@ -3445,12 +3445,12 @@ describe('Phase D — reconcile gate + core-fill telemetry', () => {
     for (const peerId of peers) {
       for (const target of targets) {
         now += 25_000;
-        const prepared = (internals as any).prepareVmReconcileRotationTarget(
+        const prepared = (internals as any).vmReconcileRotationPolicy().prepare(
           target, peers, now,
         );
         expect(prepared.suppressed).toBe(false);
         expect(prepared.record).toBeDefined();
-        (internals as any).settleVmReconcileRotationAttempt(
+        (internals as any).vmReconcileRotationPolicy().settle(
           target, peerId, 'clean-absent', peers, prepared.record,
         );
       }
@@ -3459,7 +3459,7 @@ describe('Phase D — reconcile gate + core-fill telemetry', () => {
     expect(now).toBeGreaterThan(DKGAgent.VM_RECONCILE_NEGATIVE_BACKOFF_MAX_MS);
     for (const target of targets) {
       expect((internals as any).vmReconcileRotationState.get(
-        (internals as any).vmReconcileRotationSlotKey(target),
+        (internals as any).vmReconcileRotationPolicy().slotKey(target),
       )).toMatchObject({ phase: 'backoff', failures: 1 });
     }
   });
@@ -3530,7 +3530,7 @@ describe('Phase D — reconcile gate + core-fill telemetry', () => {
     await internals.recoverVmReconcileBatch(localCgId, 1n, [target], 100, () => true);
     expect(networkAttempts).toEqual([peerA, peerD, peerB, peerC]);
     expect(curatorResolutions).toBe(4);
-    const slotKey = (internals as any).vmReconcileRotationSlotKey(target);
+    const slotKey = (internals as any).vmReconcileRotationPolicy().slotKey(target);
     expect((internals as any).vmReconcileRotationState.get(slotKey)).toMatchObject({
       phase: 'backoff', backoffKind: 'clean-absence', failures: 1,
     });
@@ -3711,7 +3711,7 @@ describe('Phase D — reconcile gate + core-fill telemetry', () => {
     (internals as any).vmReconcileFetchCooldowns.delete(localCgId);
     await internals.recoverVmReconcileBatch(localCgId, 1n, [target], 100, () => true);
 
-    const slotKey = (internals as any).vmReconcileRotationSlotKey(target);
+    const slotKey = (internals as any).vmReconcileRotationPolicy().slotKey(target);
     expect(networkAttempts).toEqual([peerA, peerB]);
     const incompleteBackoff = (internals as any).vmReconcileRotationState.get(slotKey);
     expect(incompleteBackoff).toMatchObject({
@@ -3799,9 +3799,9 @@ describe('Phase D — reconcile gate + core-fill telemetry', () => {
         string,
         { phase: string; cleanAbsentPeerIds: Set<string> }
       >;
-      const firstKey = (internals as any).vmReconcileRotationSlotKey(first);
-      const overflowKey = (internals as any).vmReconcileRotationSlotKey(overflow);
-      const secondOverflowKey = (internals as any).vmReconcileRotationSlotKey(secondOverflow);
+      const firstKey = (internals as any).vmReconcileRotationPolicy().slotKey(first);
+      const overflowKey = (internals as any).vmReconcileRotationPolicy().slotKey(overflow);
+      const secondOverflowKey = (internals as any).vmReconcileRotationPolicy().slotKey(secondOverflow);
 
       await internals.recoverVmReconcileBatch(
         localCgId, 1n, targets, 100, () => true,
@@ -3903,7 +3903,7 @@ describe('Phase D — reconcile gate + core-fill telemetry', () => {
       const dominantTargets = [0, 1, 2]
         .map((ordinal) => vmRecoveryTarget(dominantCg, ordinal, `dominant-${ordinal}`));
       for (const target of dominantTargets) {
-        expect((internals as any).prepareVmReconcileRotationTarget(
+        expect((internals as any).vmReconcileRotationPolicy().prepare(
           target,
           [peer],
           100,
@@ -3917,7 +3917,7 @@ describe('Phase D — reconcile gate + core-fill telemetry', () => {
       expect([...state.values()].filter((record) => record.localCgId === dominantCg)).toHaveLength(3);
 
       const waiting = vmRecoveryTarget(waitingCg, 0, 'waiting');
-      const admitted = (internals as any).prepareVmReconcileRotationTarget(
+      const admitted = (internals as any).vmReconcileRotationPolicy().prepare(
         waiting,
         [peer],
         100,
@@ -3957,7 +3957,7 @@ describe('Phase D — reconcile gate + core-fill telemetry', () => {
       (internals as any).vmReconcileRotationNow = () => 100;
       for (let ordinal = 0; ordinal < 3; ordinal += 1) {
         const target = vmRecoveryTarget(dominantCg, ordinal, `donor-${ordinal}`);
-        expect((internals as any).prepareVmReconcileRotationTarget(
+        expect((internals as any).vmReconcileRotationPolicy().prepare(
           target,
           [peer],
           100,
@@ -3984,7 +3984,7 @@ describe('Phase D — reconcile gate + core-fill telemetry', () => {
       );
 
       expect([...state.entries()]).toEqual(before);
-      expect(state.has((internals as any).vmReconcileRotationSlotKey(waiting))).toBe(false);
+      expect(state.has((internals as any).vmReconcileRotationPolicy().slotKey(waiting))).toBe(false);
     } finally {
       Object.defineProperty(
         DKGAgentBase,
@@ -4011,22 +4011,22 @@ describe('Phase D — reconcile gate + core-fill telemetry', () => {
       const peer = '12D3KooWNoProgressCapacityPeer';
       const first = vmRecoveryTarget('no-progress-capacity', 0, 'first');
       const second = vmRecoveryTarget('no-progress-capacity', 1, 'second');
-      const firstKey = (internals as any).vmReconcileRotationSlotKey(first);
-      const secondKey = (internals as any).vmReconcileRotationSlotKey(second);
+      const firstKey = (internals as any).vmReconcileRotationPolicy().slotKey(first);
+      const secondKey = (internals as any).vmReconcileRotationPolicy().slotKey(second);
       let now = 100;
       (internals as any).vmReconcileRotationNow = () => now;
-      const firstRecord = (internals as any).prepareVmReconcileRotationTarget(
+      const firstRecord = (internals as any).vmReconcileRotationPolicy().prepare(
         first, [peer], now,
       ).record;
 
-      (internals as any).settleVmReconcileRotationAttempt(
+      (internals as any).vmReconcileRotationPolicy().settle(
         first, peer, 'incomplete', [peer], firstRecord,
       );
       expect((internals as any).vmReconcileRotationState.get(firstKey)).toMatchObject({
         phase: 'backoff', backoffKind: 'incomplete-cycle', failures: 1,
       });
 
-      const secondRecord = (internals as any).prepareVmReconcileRotationTarget(
+      const secondRecord = (internals as any).vmReconcileRotationPolicy().prepare(
         second, [peer], now + 1,
       ).record;
       expect(secondRecord).toBeUndefined();
@@ -4034,7 +4034,7 @@ describe('Phase D — reconcile gate + core-fill telemetry', () => {
       expect((internals as any).vmReconcileRotationState.has(secondKey)).toBe(false);
 
       now = (internals as any).vmReconcileRotationState.get(firstKey).nextRetryAt + 1;
-      const admittedAfterExpiry = (internals as any).prepareVmReconcileRotationTarget(
+      const admittedAfterExpiry = (internals as any).vmReconcileRotationPolicy().prepare(
         second, [peer], now,
       ).record;
       expect(admittedAfterExpiry).toBeDefined();
@@ -4069,14 +4069,14 @@ describe('Phase D — reconcile gate + core-fill telemetry', () => {
       const second = vmRecoveryTarget('expired-capacity', 1, 'second');
       let now = 100;
       (internals as any).vmReconcileRotationNow = () => now;
-      const firstKey = (internals as any).vmReconcileRotationSlotKey(first);
-      const secondKey = (internals as any).vmReconcileRotationSlotKey(second);
-      expect((internals as any).prepareVmReconcileRotationTarget(
+      const firstKey = (internals as any).vmReconcileRotationPolicy().slotKey(first);
+      const secondKey = (internals as any).vmReconcileRotationPolicy().slotKey(second);
+      expect((internals as any).vmReconcileRotationPolicy().prepare(
         first, [peer], now,
       ).record).toBeDefined();
 
       now += DKGAgent.VM_RECONCILE_NEGATIVE_BACKOFF_MAX_MS + 1;
-      const secondRecord = (internals as any).prepareVmReconcileRotationTarget(
+      const secondRecord = (internals as any).vmReconcileRotationPolicy().prepare(
         second, [peer], now,
       ).record;
       expect(secondRecord).toBeDefined();
@@ -4101,7 +4101,7 @@ describe('Phase D — reconcile gate + core-fill telemetry', () => {
     const peerB = '12D3KooWRotationIdentityB';
     const peerC = '12D3KooWRotationIdentityC';
 
-    const initial = (internals as any).prepareVmReconcileRotationTarget(
+    const initial = (internals as any).vmReconcileRotationPolicy().prepare(
       target, [peerA, peerB], 0,
     );
     (internals as any).creditVmReconcileCleanAbsence(
@@ -4109,7 +4109,7 @@ describe('Phase D — reconcile gate + core-fill telemetry', () => {
     );
     expect([...initial.record.cleanAbsentPeerIds]).toEqual([peerA]);
 
-    const grown = (internals as any).prepareVmReconcileRotationTarget(
+    const grown = (internals as any).vmReconcileRotationPolicy().prepare(
       target, [peerA, peerB, peerC], 1,
     );
     expect(grown.record).toBe(initial.record);
@@ -4117,7 +4117,7 @@ describe('Phase D — reconcile gate + core-fill telemetry', () => {
     expect([...grown.record.cleanAbsentPeerIds]).toEqual([peerA]);
     expect([...grown.record.attemptedPeerIds]).toEqual([peerA]);
 
-    const slotKey = (internals as any).vmReconcileRotationSlotKey(target);
+    const slotKey = (internals as any).vmReconcileRotationPolicy().slotKey(target);
     (internals as any).vmReconcileRotationState.delete(slotKey);
     (internals as any).creditVmReconcileCleanAbsence(
       target, peerA, [peerA, peerB, peerC], grown.record,
@@ -4125,11 +4125,11 @@ describe('Phase D — reconcile gate + core-fill telemetry', () => {
     expect((internals as any).vmReconcileRotationState.has(slotKey)).toBe(false);
 
     const rootB = { ...target, merkleRoot: 'root-b' };
-    const replacement = (internals as any).prepareVmReconcileRotationTarget(
+    const replacement = (internals as any).vmReconcileRotationPolicy().prepare(
       rootB, [peerA], 2,
     ).record;
     expect(replacement).not.toBe(grown.record);
-    const rootAAgain = (internals as any).prepareVmReconcileRotationTarget(
+    const rootAAgain = (internals as any).vmReconcileRotationPolicy().prepare(
       target, [peerA], 2,
     ).record;
     expect(rootAAgain).not.toBe(initial.record);
@@ -4141,7 +4141,7 @@ describe('Phase D — reconcile gate + core-fill telemetry', () => {
     );
     expect((internals as any).vmReconcileRotationState.has(slotKey)).toBe(false);
 
-    const shutdownRecord = (internals as any).prepareVmReconcileRotationTarget(
+    const shutdownRecord = (internals as any).vmReconcileRotationPolicy().prepare(
       target, [peerA], 3,
     ).record;
     (internals as any).workLifetime.close(); (internals as any).closeVmReconcileRotationState();
@@ -4166,7 +4166,7 @@ describe('Phase D — reconcile gate + core-fill telemetry', () => {
       stop: vi.fn(async () => undefined),
     };
     (internals as any).messenger = { stopOutboxDrain: vi.fn(async () => undefined) };
-    const record = (internals as any).prepareVmReconcileRotationTarget(
+    const record = (internals as any).vmReconcileRotationPolicy().prepare(
       target, [peer], 100,
     ).record;
     expect((internals as any).vmReconcileRotationState.size).toBe(1);
@@ -4175,7 +4175,7 @@ describe('Phase D — reconcile gate + core-fill telemetry', () => {
 
     expect((internals as any).vmReconcileRotationClosed).toBe(true);
     expect((internals as any).vmReconcileRotationState.size).toBe(0);
-    (internals as any).settleVmReconcileRotationAttempt(
+    (internals as any).vmReconcileRotationPolicy().settle(
       target, peer, 'clean-absent', [peer], record,
     );
     expect((internals as any).vmReconcileRotationState.size).toBe(0);
@@ -4201,30 +4201,30 @@ describe('Phase D — reconcile gate + core-fill telemetry', () => {
     (internals as any).vmReconcileRotationNow = () => now;
 
     const partialTarget = vmRecoveryTarget(localCgId, 0, 'partial-empty');
-    const partial = (internals as any).prepareVmReconcileRotationTarget(
+    const partial = (internals as any).vmReconcileRotationPolicy().prepare(
       partialTarget, [peer, otherPeer], now,
     ).record;
-    (internals as any).settleVmReconcileRotationAttempt(
+    (internals as any).vmReconcileRotationPolicy().settle(
       partialTarget, peer, 'incomplete', [peer, otherPeer], partial,
     );
     expect([...partial.attemptedPeerIds]).toEqual([peer]);
-    const partialKey = (internals as any).vmReconcileRotationSlotKey(partialTarget);
-    const emptyPartial = (internals as any).prepareVmReconcileRotationTarget(
+    const partialKey = (internals as any).vmReconcileRotationPolicy().slotKey(partialTarget);
+    const emptyPartial = (internals as any).vmReconcileRotationPolicy().prepare(
       partialTarget, [], now + 1,
     );
     expect(emptyPartial.suppressed).toBe(false);
     expect((internals as any).vmReconcileRotationState.has(partialKey)).toBe(false);
-    const rejoinedPartial = (internals as any).prepareVmReconcileRotationTarget(
+    const rejoinedPartial = (internals as any).vmReconcileRotationPolicy().prepare(
       partialTarget, [peer], now + 2,
     ).record;
     expect([...rejoinedPartial.attemptedPeerIds]).toEqual([]);
     expect([...rejoinedPartial.cleanAbsentPeerIds]).toEqual([]);
 
     const backoffTarget = vmRecoveryTarget(localCgId, 1, 'backoff-empty');
-    const backoff = (internals as any).prepareVmReconcileRotationTarget(
+    const backoff = (internals as any).vmReconcileRotationPolicy().prepare(
       backoffTarget, [peer], now,
     ).record;
-    (internals as any).settleVmReconcileRotationAttempt(
+    (internals as any).vmReconcileRotationPolicy().settle(
       backoffTarget, peer, 'clean-absent', [peer], backoff,
     );
     expect(backoff.phase).toBe('backoff');
@@ -4241,7 +4241,7 @@ describe('Phase D — reconcile gate + core-fill telemetry', () => {
     expect(resolveCurators).not.toHaveBeenCalled();
     expect(fetch).not.toHaveBeenCalled();
     expect((internals as any).vmReconcileRotationState.get(
-      (internals as any).vmReconcileRotationSlotKey(backoffTarget),
+      (internals as any).vmReconcileRotationPolicy().slotKey(backoffTarget),
     )).toBe(backoff);
   });
 
@@ -4287,7 +4287,7 @@ describe('Phase D — reconcile gate + core-fill telemetry', () => {
     (internals as any).reconcileChainOrdinal = async () => ({ status: 'pending', recovery: target });
 
     await internals.recoverVmReconcileBatch(localCgId, 1n, [target], 100, () => true);
-    const slotKey = (internals as any).vmReconcileRotationSlotKey(target);
+    const slotKey = (internals as any).vmReconcileRotationPolicy().slotKey(target);
     expect((internals as any).vmReconcileRotationState.get(slotKey)).toMatchObject({
       phase: 'collecting', curatorRosterConfirmed: false,
     });
@@ -4697,7 +4697,7 @@ describe('Phase D — reconcile gate + core-fill telemetry', () => {
       localCgId, 1n, [target], 100, () => true,
     );
     await fetchStarted;
-    const slotKey = (internals as any).vmReconcileRotationSlotKey(target);
+    const slotKey = (internals as any).vmReconcileRotationPolicy().slotKey(target);
     expect((internals as any).vmReconcileRotationState.has(slotKey)).toBe(true);
     (internals as any).vmReconcileRotationState.delete(slotKey);
     releaseFetch();

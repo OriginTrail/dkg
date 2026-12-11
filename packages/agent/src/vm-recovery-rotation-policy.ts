@@ -86,7 +86,7 @@ export class VmRecoveryRotationPolicy {
     return left.size === right.length && right.every((peerId) => left.has(peerId));
   }
 
-  touch(slotKey: string, record: VmReconcileRotationRecord): void {
+  private touch(slotKey: string, record: VmReconcileRotationRecord): void {
     if (this.records.get(slotKey) !== record) return;
     this.records.delete(slotKey);
     this.records.set(slotKey, record);
@@ -242,7 +242,7 @@ export class VmRecoveryRotationPolicy {
     return { slotKey, record, suppressed: false };
   }
 
-  enterBackoff(slotKey: string, record: VmReconcileRotationRecord, kind: NonNullable<VmReconcileRotationRecord['backoffKind']> = 'clean-absence'): void {
+  private enterBackoff(slotKey: string, record: VmReconcileRotationRecord, kind: NonNullable<VmReconcileRotationRecord['backoffKind']> = 'clean-absence'): void {
     record.failures += 1;
     const exponentialBackoff = Math.min(
       this.options.maxBackoffMs,
@@ -308,7 +308,7 @@ export class VmRecoveryRotationPolicy {
     return this.replacement(requestingCgId) !== undefined;
   }
 
-  install(slotKey: string, record: VmReconcileRotationRecord): boolean {
+  private install(slotKey: string, record: VmReconcileRotationRecord): boolean {
     if (this.options.closed() || this.records.has(slotKey)) {
       return false;
     }
