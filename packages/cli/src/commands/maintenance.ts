@@ -159,22 +159,34 @@ program
     const rollbackRole = rollbackConfig?.nodeRole ?? 'edge';
 
     const selected = await readRollbackTarget(rollbackRole);
-    if (rollbackRole === 'edge') {
-      if (selected.kind === 'none' && selected.reason === 'edge-missing') {
-        console.error(
-          "No rollback target recorded. ~/.dkg/previous-version is absent — either this is the first install, or a previous 'dkg update' did not record a target.\n",
-        );
-        console.error(
-          'To roll back manually, run:\n' +
-            `  npm install -g @origintrail-official/dkg@<version>\n\n` +
-            'See https://www.npmjs.com/package/@origintrail-official/dkg?activeTab=versions for available versions.',
-        );
-        process.exit(1);
+    if (selected.kind === 'none') {
+      switch (selected.reason) {
+        case 'edge-missing':
+          console.error("No rollback target recorded. ~/.dkg/previous-version is absent — either this is the first install, or a previous 'dkg update' did not record a target.\n");
+          console.error('To roll back manually, run:\n' +
+            '  npm install -g @origintrail-official/dkg@<version>\n\n' +
+            'See https://www.npmjs.com/package/@origintrail-official/dkg?activeTab=versions for available versions.');
+          break;
+        case 'edge-empty':
+          console.error('~/.dkg/previous-version is empty; cannot determine rollback target.');
+          break;
+        case 'slots-uninitialized':
+          console.error('Blue-green slots not initialized. Nothing to roll back.');
+          break;
+        case 'slot-missing':
+          console.error(`Slot ${selected.slot} does not exist. Cannot roll back.`);
+          break;
+        case 'slot-unbuilt':
+          console.error(`Slot ${selected.slot} has no build output. Run "dkg update" first to prepare it.`);
+          break;
+        default: {
+          const unreachable: never = selected;
+          throw new Error(`Unknown rollback target: ${String(unreachable)}`);
+        }
       }
-      if (selected.kind !== 'edge') {
-        console.error('~/.dkg/previous-version is empty; cannot determine rollback target.');
-        process.exit(1);
-      }
+      process.exit(1);
+    }
+    if (selected.kind === 'edge') {
       const targetVersion = selected.version;
 
       // An Edge activates the rollback target by reinstalling it, with the
@@ -200,13 +212,6 @@ program
     }
 
     // Core path: activate exactly the target the startup guard inspects.
-    if (selected.kind !== 'core') {
-      const reason = selected.kind === 'none' ? selected.reason : 'slots-uninitialized';
-      console.error(reason === 'slot-missing' ? `Slot ${selected.kind === 'none' ? selected.slot : ''} does not exist. Cannot roll back.`
-        : reason === 'slot-unbuilt' ? `Slot ${selected.kind === 'none' ? selected.slot : ''} has no build output. Run "dkg update" first to prepare it.`
-        : 'Blue-green slots not initialized. Nothing to roll back.');
-      process.exit(1);
-    }
     const target = selected.slot;
     const targetDir = selected.directory;
     if (!ensureRollbackNodeUiBundle(targetDir, target)) {

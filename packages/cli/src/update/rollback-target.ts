@@ -18,7 +18,8 @@ export function readSlotRelease(slotDir: string): { version: string | null; read
 }
 
 export type RollbackTarget =
-  | { kind: 'none'; reason: 'edge-missing' | 'edge-empty' | 'slots-uninitialized' | 'slot-missing' | 'slot-unbuilt'; slot?: 'a' | 'b' }
+  | { kind: 'none'; reason: 'edge-missing' | 'edge-empty' | 'slots-uninitialized' }
+  | { kind: 'none'; reason: 'slot-missing' | 'slot-unbuilt'; slot: 'a' | 'b' }
   | { kind: 'edge'; source: string; version: string }
   | { kind: 'core'; source: string; slot: 'a' | 'b'; directory: string; version: string | null; readGraphPartition?: unknown };
 
