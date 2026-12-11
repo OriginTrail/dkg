@@ -2459,9 +2459,9 @@ describe('listContextGraphs merge', () => {
       const listGraphsOrig = (result.store as any).listGraphs.bind(result.store);
       const listGraphsSpy = recorder((...a: unknown[]) => listGraphsOrig(...a));
       (result.store as any).listGraphs = listGraphsSpy;
-      const listGraphsByPrefixOrig = (result.store as any).listGraphsByPrefix.bind(result.store);
-      const listGraphsByPrefixSpy = recorder((...a: unknown[]) => listGraphsByPrefixOrig(...a));
-      (result.store as any).listGraphsByPrefix = listGraphsByPrefixSpy;
+      const readGraphInventoryOrig = (result.store as any).readGraphInventory.bind(result.store);
+      const readGraphInventorySpy = recorder((...a: unknown[]) => readGraphInventoryOrig(...a));
+      (result.store as any).readGraphInventory = readGraphInventorySpy;
       const queryOrig = (result.store as any).query.bind(result.store);
       const querySpy = recorder((...a: unknown[]) => queryOrig(...a));
       (result.store as any).query = querySpy;
@@ -2477,13 +2477,13 @@ describe('listContextGraphs merge', () => {
 
       await agent.listContextGraphs({ callerAgentAddress: owner });
       const firstListGraphsCalls = listGraphsSpy.calls.length;
-      const firstPrefixCalls = listGraphsByPrefixSpy.calls.length;
+      const firstPrefixCalls = readGraphInventorySpy.calls.length;
       const firstProjectionRecordQueries = projectionRecordQueries();
 
       await agent.listContextGraphs({ callerAgentAddress: owner });
 
       expect(firstPrefixCalls).toBeGreaterThan(0);
-      expect(listGraphsByPrefixSpy.calls.length).toBeGreaterThan(firstPrefixCalls);
+      expect(readGraphInventorySpy.calls.length).toBeGreaterThan(firstPrefixCalls);
       expect(listGraphsSpy.calls.length).toBe(firstListGraphsCalls);
       expect(projectionRecordQueries()).toBe(firstProjectionRecordQueries);
       expect(unboundMetaDiscoveryScans()).toBe(0);

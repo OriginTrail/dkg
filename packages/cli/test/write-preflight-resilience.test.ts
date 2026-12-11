@@ -180,12 +180,12 @@ afterAll(async () => {
 describe('probeContextGraphWritePreflight — store-failure resilience (real probe, real closed store)', () => {
   it('detects local content from indexed graph names while ignoring bookkeeping-only graphs', async () => {
     const store = await createTripleStore({ backend: 'oxigraph' });
-    const listGraphsByPrefix = store.listGraphsByPrefix?.bind(store);
-    expect(typeof listGraphsByPrefix).toBe('function');
+    const readGraphInventory = store.readGraphInventory?.bind(store);
+    expect(typeof readGraphInventory).toBe('function');
     const prefixCalls: string[] = [];
-    store.listGraphsByPrefix = async (prefix, options) => {
-      prefixCalls.push(prefix);
-      return listGraphsByPrefix!(prefix, options);
+    store.readGraphInventory = async (prefix, options) => {
+      prefixCalls.push(prefix ?? '');
+      return readGraphInventory!(prefix, options);
     };
     const metaOnly = 'local-content-meta-only';
     const withContent = 'local-content-data';

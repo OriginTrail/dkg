@@ -1,6 +1,6 @@
-import { boundGraphInventory, filterGraphInventory, measureGraphInventory, readCompleteGraphInventory, readGraphInventory, readGraphInventoryByPrefix, type MeasuredGraphInventory } from './graph-inventory-materialization.js';
+import { acquireGraphInventory, filterGraphInventory, measureGraphInventory, readCompleteGraphInventory, boundGraphInventory, type MeasuredGraphInventory } from './graph-inventory-materialization.js';
 import { graphCatalogFlightKey } from './graph-catalog-flight-key.js';
-import { assertGraphCatalogWithinInternalLimit, internalCatalogReadOptions, isStoreInternalLimitError, readCompleteGraphCatalog } from './graph-catalog-internal-limit.js';
+import { internalCatalogReadOptions, isStoreInternalLimitError } from './graph-catalog-internal-limit.js';
 import { graphCatalogRefreshKind, recordGraphCatalogSize, timeGraphCatalogRefresh } from './graph-catalog-metrics.js';
 import { composeGraphEnumerationVisibility, isStorageHiddenGraph } from './graph-enumeration-visibility.js';
 import { namedGraphsFromQuads, endsWithHighSurrogate, normalizeGraphUris, queryOptionsFromUpdateOptions } from "./graph-set-index-utils.js";
@@ -13,7 +13,6 @@ import {
   codePointLowerBound,
   createSortedUniqueStringCatalog,
   isSparqlUpdateOperation,
-  type SortedUniqueStringCatalog,
 } from '@origintrail-official/dkg-core';
 import type {
   Quad,
@@ -41,7 +40,6 @@ import {
 } from './rfc64-author-commit-cas.js';
 import { isStoreOperationNotStarted } from './store-operation-outcome.js';
 import { raceStoreWorkAgainstAbort } from './abortable-store-work-lifecycle.js';
-import { assertGraphCatalogWithinResponseLimit } from './graph-catalog-response-limit.js';
 import { graphSetRevalidationDelayMs, type GraphSetRevalidation } from './graph-set-refresh.js';
 
 export const DEFAULT_GRAPH_SET_REVALIDATE_MS = 30_000;
@@ -83,36 +81,8 @@ export interface GraphSetIndexStoreOptions {
   onMutation?: (event: GraphSetMutationEvent) => void;
 }
 
-/** Immutable graph catalog maintained in Unicode code-point order. */
-export interface SortedGraphSetSource {
-  listGraphsSorted(options?: QueryOptions): Promise<SortedGraphCatalog>;
-}
-
-export type SortedGraphCatalog = SortedUniqueStringCatalog;
-
-/**
- * Load one immutable, unique, code-point-sorted catalog at the supplied store
- * boundary. Capability discovery deliberately does not traverse decorators:
- * an outer store may own graph-visibility semantics that its inner store does
- * not, so only the supplied object may provide the sorted fast path.
- */
-export async function loadSortedGraphCatalog(
-  store: TripleStore,
-  options?: QueryOptions,
-): Promise<SortedGraphCatalog> {
-  const sortedSource = typeof (store as Partial<SortedGraphSetSource>).listGraphsSorted
-    === 'function'
-    ? store as TripleStore & SortedGraphSetSource
-    : null;
-  const graphs = await readCompleteGraphCatalog(options, async internal => sortedSource
-    ? sortedSource.listGraphsSorted(internal)
-    : createSortedUniqueStringCatalog(await store.listGraphs(internal)));
-  // The ceiling bounds the list even if a store ignores byte options. The caller receives the complete
-  // list, so its own limit bounds that list too.
-  assertGraphCatalogWithinInternalLimit(graphs);
-  assertGraphCatalogWithinResponseLimit(graphs, options?.maxResponseBytes);
-  return graphs;
-}
+import { loadSortedGraphCatalog, type SortedGraphCatalog } from './sorted-graph-inventory.js';
+export { loadSortedGraphCatalog, type SortedGraphCatalog, type SortedGraphSetSource } from './sorted-graph-inventory.js';
 
 /** Internal/test-only observation seam; intentionally absent from the package API. */
 type GraphSetIndexStoreInternalOptions = GraphSetIndexStoreOptions & {
@@ -504,9 +474,11 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
     return [...(await this.readGraphInventory(undefined, options)).graphs];
   }
 
-  async listGraphsSorted(options?: QueryOptions): Promise<SortedGraphCatalog> {
-    if (this.enabled) return boundGraphInventory(await this.loadCurrentSortedGraphs(options), options).graphs;
-    return createSortedUniqueStringCatalog((await this.readGraphInventory(undefined, options)).graphs.filter(Boolean));
+  async listGraphsSorted(options?: QueryOptions): Promise<SortedGraphCatalog> { return loadSortedGraphCatalog(this, options); }
+
+  async acquireSortedGraphInventory(options?: QueryOptions): Promise<MeasuredGraphInventory<SortedGraphCatalog>> {
+    if (this.enabled) return this.loadCurrentSortedGraphs(options);
+    return measureGraphInventory(createSortedUniqueStringCatalog((await acquireGraphInventory(this, undefined, options)).graphs.filter(Boolean)));
   }
 
   async listGraphsByPrefix(prefix: string, options?: QueryOptions): Promise<string[]> {
@@ -514,14 +486,9 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
   }
 
   async readGraphInventory(prefix: string | undefined, options?: QueryOptions): Promise<MeasuredGraphInventory> {
-    // A caller pays for, and is bounded by, what it receives; the full read under it is node work.
-    if (!this.enabled) {
-      const inventory = prefix === undefined ? await readGraphInventory(this.inner, options) : await readGraphInventoryByPrefix(this.inner, prefix, options);
-      return filterGraphInventory(inventory, graph => !isStorageHiddenGraph(graph));
-    }
+    if (!this.enabled) return boundGraphInventory(filterGraphInventory(await acquireGraphInventory(this.inner, prefix, options), graph => !isStorageHiddenGraph(graph)), options);
     const inventory = await this.loadCurrentSortedGraphs(options);
     if (prefix === undefined) return boundGraphInventory(inventory, options);
-    // A split surrogate need not occupy a contiguous code-point-sorted range.
     if (endsWithHighSurrogate(prefix)) return boundGraphInventory(filterGraphInventory(inventory, graph => graph.startsWith(prefix)), options);
     const matches: string[] = [];
     for (let index = codePointLowerBound(inventory.graphs, prefix); index < inventory.graphs.length; index += 1) {

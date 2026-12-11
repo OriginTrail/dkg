@@ -331,7 +331,7 @@ export interface TripleStore {
    */
   readonly graphEnumerationVisibility?: (graph: string) => boolean;
   listGraphs(options?: QueryOptions): Promise<string[]>;
-  /** Measured enumeration: the graphs returned, sized as returned; its full reads run under the internal ceiling. */
+  /** Caller-facing measured enumeration; full internal reads use the node ceiling. */
   readGraphInventory?(prefix: string | undefined, options?: QueryOptions): Promise<MeasuredGraphInventory>;
   listGraphsByPrefix?(prefix: string, options?: QueryOptions): Promise<string[]>;
 

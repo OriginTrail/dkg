@@ -23,26 +23,26 @@ export function boundGraphInventory<T extends readonly string[]>(inventory: Meas
   if (options?.maxResponseBytes !== undefined) assertMeasuredGraphCatalogWithinResponseLimit(inventory.materializedBytes, options.maxResponseBytes);
   return inventory;
 }
-/**
- * Every read below bounds what the store returned, whether or not the store honoured the byte
- * options: a complete list by the internal ceiling, and anything returned by the caller's limit.
- */
-export async function readGraphInventory(store: TripleStore, options?: QueryOptions): Promise<MeasuredGraphInventory> {
-  return boundGraphInventory(await readCompleteGraphInventory(store, options), options);
+/** Acquire node-owned inventory under its internal ceiling; apply caller limits only after all visibility projections. */
+export async function acquireGraphInventory(store: TripleStore, prefix?: string, options?: QueryOptions): Promise<MeasuredGraphInventory> {
+  const inventory = await readCompleteGraphCatalog(options, async internal => {
+    if (store.readGraphInventory) return store.readGraphInventory(prefix, internal);
+    if (prefix !== undefined && store.listGraphsByPrefix) return measureGraphInventory(await store.listGraphsByPrefix(prefix, internal));
+    const complete = measureGraphInventory(await store.listGraphs(internal));
+    assertMeasuredGraphCatalogWithinInternalLimit(complete.materializedBytes);
+    return prefix === undefined ? complete : filterGraphInventory(complete, graph => graph.startsWith(prefix));
+  });
+  assertMeasuredGraphCatalogWithinInternalLimit(inventory.materializedBytes);
+  return inventory;
 }
-/** One complete inventory read as node work: the internal ceiling is its only byte limit. */
-export async function readCompleteGraphInventory(store: TripleStore, options?: QueryOptions): Promise<MeasuredGraphInventory> {
-  const complete = await readCompleteGraphCatalog(options, async internal => store.readGraphInventory
-    ? store.readGraphInventory(undefined, internal)
-    : measureGraphInventory(await store.listGraphs(internal)));
-  assertMeasuredGraphCatalogWithinInternalLimit(complete.materializedBytes);
-  return complete;
+/** Caller-facing complete inventory: bound the final visible projection once. */
+export async function readGraphInventory(store: TripleStore, options?: QueryOptions): Promise<MeasuredGraphInventory> {
+  return boundGraphInventory(await acquireGraphInventory(store, undefined, options), options);
+}
+/** One complete inventory acquisition; its ceiling is independent of a caller's requested slice. */
+export function readCompleteGraphInventory(store: TripleStore, options?: QueryOptions): Promise<MeasuredGraphInventory> {
+  return acquireGraphInventory(store, undefined, options);
 }
 export async function readGraphInventoryByPrefix(store: TripleStore, prefix: string, options?: QueryOptions): Promise<MeasuredGraphInventory> {
-  if (store.readGraphInventory) return boundGraphInventory(await store.readGraphInventory(prefix, options), options);
-  if (store.listGraphsByPrefix) return boundGraphInventory(measureGraphInventory(await store.listGraphsByPrefix(prefix, options)), options);
-  // No prefix listing: the complete list is node work under the ceiling; the caller pays for, and is
-  // bounded by, its slice.
-  const complete = await readCompleteGraphInventory(store, options);
-  return boundGraphInventory(filterGraphInventory(complete, graph => graph.startsWith(prefix)), options);
+  return boundGraphInventory(await acquireGraphInventory(store, prefix, options), options);
 }
