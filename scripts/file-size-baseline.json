@@ -115,7 +115,7 @@
     "packages/node-ui/src/api.ts": 814,
     "packages/node-ui/src/chat-memory.ts": 1410,
     "packages/node-ui/src/db.ts": 3859,
-    "packages/node-ui/src/ui/api.ts": 3412,
+    "packages/node-ui/src/ui/api.ts": 2804,
     "packages/node-ui/src/ui/components/Shell/PanelRight/ConnectedAgentsTab.tsx": 877,
     "packages/node-ui/src/ui/components/Shell/PanelRight/PanelRightContainer.tsx": 963,
     "packages/node-ui/src/ui/pages/Operations.tsx": 1731,
