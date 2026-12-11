@@ -244,3 +244,7 @@ export class QueryAccessDeniedError extends Error {
 export function isQueryAccessDeniedError(error: unknown): error is { code: typeof QUERY_ACCESS_DENIED_CODE } {
   return typeof error === 'object' && error !== null && 'code' in error && error.code === QUERY_ACCESS_DENIED_CODE;
 }
+
+export const CG_NOT_REGISTERED_CODE = 'CG_NOT_REGISTERED';
+export const PUBLISH_NOT_FULL_SHARE_CODE = 'PUBLISH_NOT_FULL_SHARE';
+export const KA_VM_RECOVERY_INCONSISTENT_CODE = 'KA_VM_RECOVERY_INCONSISTENT';
