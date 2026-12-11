@@ -94,8 +94,23 @@ describe('layout rules catch the mistake they are for', () => {
     expect(ids(cardPadding(page('<nav className="tabs"><div className="ds-card active" /></nav><i className="active" />', css)))).toEqual(['page.css: .tabs .active { padding: var(--space-8) }']);
   });
 
+  it('a place in the selector counts the same whatever other markup there is', () => {
+    const css = '.section .offer { padding: var(--space-24); }';
+    const outside = '<div className="ds-card offer" />';
+    const inside = `<div className="section">${outside}</div>`;
+    for (const unrelated of ['', '<span className="offer" />']) {
+      expect(cardPadding(page(outside + unrelated, css)), `outside ${unrelated}`).toEqual([]);
+      expect(ids(cardPadding(page(inside + unrelated, css))), `inside ${unrelated}`).toEqual(['page.css: .section .offer { padding: var(--space-24) }']);
+    }
+  });
+
+  it('a card in a narrow centre panel or the light theme, which are around every view', () => {
+    const css = '.v10-center-content[data-narrow] .offer { padding: var(--space-8); } body.light .offer { padding: var(--space-8); }';
+    expect(ids(cardPadding(page('<div className="ds-card offer" />', css)))).toHaveLength(2);
+  });
+
   it('a card named inside :is()', () => {
-    expect(ids(cardPadding(page('<div className="ds-card offer" />', '.x :is(.row, .offer) { padding: var(--space-24); }')))).toHaveLength(1);
+    expect(ids(cardPadding(page('<div className="x"><div className="ds-card offer" /></div>', '.x :is(.row, .offer) { padding: var(--space-24); }')))).toHaveLength(1);
   });
 
   it('a table without the shared look', () => {

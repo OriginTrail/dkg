@@ -69,18 +69,22 @@ function compounds(selector: string): Compound[] {
   });
 }
 
+/** What the app puts around every view, always in another file: the theme and the centre panel. */
+const AROUND_EVERY_VIEW = ['light', 'v10-center-content'];
+
 /**
- * Whether a selector styles this element, by the classes on the element itself. A class it
- * shares with others, such as `active`, isn't enough for a selector that names a place
- * (`.menu .active`): then the element has to be in that place too.
+ * Whether a selector styles this element, from the selector and the element alone: its
+ * last part by the classes on the element, and every part before it by the classes on the
+ * elements around it in its file. A part counts by its classes: tags, states and
+ * attributes are ignored, and so is whether it's a direct child. A place that only another
+ * file names doesn't count, except what's around every view.
  */
-function styles(selector: string, e: Element, shared: ReadonlySet<string>): boolean {
+function styles(selector: string, e: Element): boolean {
   return choices(selector).some((choice) => {
     const parts = compounds(choice);
     const own = parts.pop();
-    if (!own?.has.length || !own.has.every((c) => e.classes.includes(c)) || own.not.some((c) => e.classes.includes(c))) return false;
-    if (!own.has.every((c) => shared.has(c))) return true;
-    return parts.every((part) => part.has.every((c) => e.around.has(c)));
+    return !!own?.has.length && own.has.every((c) => e.classes.includes(c)) && !own.not.some((c) => e.classes.includes(c))
+      && parts.every((part) => part.has.every((c) => e.around.has(c)));
   });
 }
 
@@ -91,7 +95,7 @@ function elements(sources: Source[]): Element[] {
   for (const { file, text } of sources.filter(isTsx)) {
     const tree = parseTsx(text, file);
     walkJsx(tree, (node, ancestors) => {
-      out.push({ file, line: tree.getLineAndCharacterOfPosition(node.getStart(tree)).line + 1, node, tag: tagName(node), classes: classNames(node), around: new Set(ancestors.flatMap(classNames)) });
+      out.push({ file, line: tree.getLineAndCharacterOfPosition(node.getStart(tree)).line + 1, node, tag: tagName(node), classes: classNames(node), around: new Set([...AROUND_EVERY_VIEW, ...ancestors.flatMap(classNames)]) });
     });
   }
   return out;
@@ -125,9 +129,8 @@ export function cardPadding(sources: Source[]): Finding[] {
   const all = written.map((e) => ({ ...e, classes: [...(components.get(e.tag) ?? []), ...e.classes] }));
   // A menu shares the nested corners, but pads its rows instead.
   const surfaces = all.filter((e) => isSurface(e.classes) && !e.classes.some((c) => /-(menu|popover)$/.test(c)));
-  const shared = new Set(all.filter((e) => !isSurface(e.classes)).flatMap((e) => e.classes));
   return cssRules(sources).filter((r) => !r.selector.includes('::') && r.decls.some((d) => /^padding(-|$)/.test(d.prop))).flatMap((r) => {
-    const styled = surfaces.filter((e) => styles(r.selector, e, shared));
+    const styled = surfaces.filter((e) => styles(r.selector, e));
     if (!styled.length) return [];
     const isNested = styled.some((e) => e.classes.includes('ds-card-nested'));
     const allowed = isNested ? /^(0|var\(--pad-nested(-sm)?\))$/ : /^(0|var\(--pad-(card|compact)\))$/;
@@ -156,8 +159,7 @@ const FIGURE = /^(fmtTrac\w*|fmtUsd\w*|fmtAt|fmtTime\w*|relAt|formatNumber|forma
 /** Mono is for identifiers, queries and code: a figure in it reads as one of those. */
 export function monoFigures(sources: Source[]): Finding[] {
   const mono = cssRules(sources).filter((r) => r.decls.some((d) => /^font(-family)?$/.test(d.prop) && d.value.includes('--font-mono')));
-  const none = new Set<string>();
-  return elements(sources).filter((e) => mono.some((r) => styles(r.selector, e, none)) && ts.isJsxElement(e.node) && callsIn(e.node, true).some((c) => FIGURE.test(c.name)))
+  return elements(sources).filter((e) => mono.some((r) => styles(r.selector, e)) && ts.isJsxElement(e.node) && callsIn(e.node, true).some((c) => FIGURE.test(c.name)))
     .map((e) => ({ id: named(e), line: e.line, use: 'figures use the interface type with tabular numbers (ds-num, mkt-figure); keep mono for the identifier beside them' }));
 }
 
