@@ -4,6 +4,7 @@
 // seller with the batches; and an export. The reconciliation of this and the
 // last epoch follows, receipt by receipt.
 import React, { useState } from 'react';
+import { Card } from '../../../components/ds/Card.js';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { Badge } from '../../../components/ds/Badge.js';
 import { copy } from '../../copy.generated.js';
@@ -30,7 +31,7 @@ export function HistoryPanel({ catalog }: { catalog: CatalogAnswer }): React.Rea
   ));
   return (
     <>
-      <div className="ds-card mkt-card" data-testid="mkt-history">
+      <Card data-testid="mkt-history">
         <div className="mkt-cardhead">
           <h2 data-copy="history.title">{copy('history.title')}</h2>
           {list.length > 0 && <button type="button" className="ds-btn" data-testid="mkt-history-export" data-copy="ctl.export" onClick={exportAll}>{copy('ctl.export')}</button>}
@@ -78,7 +79,7 @@ export function HistoryPanel({ catalog }: { catalog: CatalogAnswer }): React.Rea
           </div>
         ))}
         <p className="mkt-muted mkt-xs" data-copy="history.note">{copy('history.note')}</p>
-      </div>
+      </Card>
       <Reconciliation catalog={catalog} epoch={catalog.epoch} />
     </>
   );

@@ -24,7 +24,7 @@ export const COPY = {
   "nav.playground": "Playground",
   "play.composer": "Message…",
   "treasury.confirm.cta": "Confirm transfer",
-  "key.mint": "+ Create key",
+  "key.mint": "Create key",
   "key.mint.title": "Create a key",
   "onboard.p5.title": "Three steps to your first answer",
   "composer.title": "Compose your plan",

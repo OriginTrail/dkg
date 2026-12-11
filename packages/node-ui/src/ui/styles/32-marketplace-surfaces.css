@@ -4,16 +4,15 @@
 /* A price, share or time: figures that line up, in the interface type. Mono is for identifiers and code. */
 .mkt-figure { font-size: var(--fs-label); font-variant-numeric: tabular-nums; }
 /* The page shell sets the gutter, as on every other page. */
-.mkt-frame { max-width: var(--page-max-narrow); display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-20); }
+.mkt-frame { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-20); }
 /* With the frame's gap, the content starts one page gutter below the header, as on every page. */
 .mkt-frame > .ds-page-header { margin-bottom: var(--space-4); }
-.mkt-card { background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: var(--radius-card); padding: var(--pad-card); display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-16); }
-/* A row in a card: the card's gap is the space under it, so a line sits midway between two rows. */
-.mkt-card > :is(.mkt-item, .mkt-mrow, .mkt-sharerow, .mkt-statement, .mkt-payrow, .mkt-source, .mkt-prow), .mkt-keyrow > .mkt-item { padding: var(--space-16) 0 0; }
+/* The section's own rows in a card take the spacing of the shared row (ds-item). */
+.ds-card-stack > :is(.mkt-mrow, .mkt-sharerow, .mkt-statement, .mkt-payrow, .mkt-source, .mkt-prow), .mkt-keyrow > .ds-item { padding: var(--space-16) 0 0; }
 .mkt-muted { color: var(--text-tertiary); }
 /* The component gallery: a sticky "fixture data" banner, and centred placeholder cards. */
 .mkt-gallery-banner { position: sticky; top: 0; z-index: 10; background: color-mix(in srgb, var(--text-warning) 14%, var(--bg-panel)); color: var(--text-warning); border-bottom: 1px solid var(--border-subtle); font-size: var(--fs-label); font-weight: 600; letter-spacing: var(--ls-caps); text-transform: uppercase; padding: var(--space-8) var(--space-16); }
-.mkt-card.mkt-card-centred { text-align: center; }
+.ds-card.mkt-card-centred { text-align: center; }
 .mkt-sec { color: var(--text-secondary); }
 .mkt-xs { font-size: var(--fs-label); }
 .mkt-sm { font-size: var(--fs-control); }
@@ -56,9 +55,6 @@
 .mkt-warnonce { color: var(--text-warning); font-size: var(--fs-control); }
 .mkt-wallet { border: 1px solid var(--border-default); border-radius: var(--radius-nested); padding: var(--pad-nested); }
 /* ── purchase flow, degraded catalog, access form, operate ── */
-.mkt-card h2, .mkt-card h3 { margin: 0; }
-.mkt-card h2 { font-size: var(--fs-title); }
-.mkt-card h3 { font-size: var(--fs-body); }
 .mkt-flow { display: grid; gap: var(--space-16); }
 .mkt-wrap { flex-wrap: wrap; }
 /* A Core node line: separate requirements, each with its check; the gaps separate them. */
@@ -74,10 +70,6 @@
 .mkt-step.now .mkt-step-n { border-color: var(--border-prominent); color: var(--text-primary); }
 .mkt-step.done .mkt-step-n { border-color: var(--text-success); }
 .mkt-step-sub { font-weight: 400; }
-/* Error card and notice: the system's note look (DESIGN.md, Notice), a soft border on a light fill. */
-.mkt-error { display: grid; gap: var(--space-8); }
-.mkt-errcard { border: 1px solid var(--danger-border); border-radius: var(--radius-nested); background: var(--danger-bg); padding: var(--pad-nested); display: grid; gap: var(--space-8); font-size: var(--fs-control); }
-.mkt-notice { border: 1px solid var(--warning-border); border-radius: var(--radius-nested); background: var(--warning-bg); padding: var(--pad-nested); font-size: var(--fs-control); display: flex; gap: var(--space-8); align-items: center; flex-wrap: wrap; }
 /* composer */
 .mkt-orow { display: grid; gap: var(--space-4); padding: var(--space-8) 0; font-size: var(--fs-control); }
 .mkt-orow.off { opacity: var(--opacity-disabled); }
@@ -105,7 +97,7 @@
 /* access form */
 .mkt-form { background: var(--bg-elevated); }
 /* A form opened inside a card. One that is a card itself keeps the card's padding and gap. */
-.mkt-form:not(.mkt-card) { display: grid; gap: var(--space-12); padding: var(--pad-nested); border-radius: var(--radius-nested); }
+.mkt-form:not(.ds-card-stack) { display: grid; gap: var(--space-12); padding: var(--pad-nested); border-radius: var(--radius-nested); }
 .mkt-field { display: grid; grid-template-columns: minmax(12ch, 18ch) 1fr; gap: var(--space-12); align-items: center; font-size: var(--fs-control); border: 0; margin: 0; padding: 0; }
 .mkt-field legend { padding: 0; }
 .mkt-keyrow.revoked { opacity: var(--opacity-disabled); }
@@ -124,31 +116,12 @@
 .mkt-cardhead { display: flex; justify-content: space-between; align-items: center; gap: var(--space-12); flex-wrap: wrap; }
 .mkt-big { display: flex; align-items: baseline; gap: var(--space-8); flex-wrap: wrap; }
 .mkt-big strong { font-size: var(--fs-display); font-weight: 600; line-height: var(--lh-tight); }
-.mkt-facts { display: grid; margin: 0; }
-.mkt-fact { display: flex; justify-content: space-between; gap: var(--space-16); padding: var(--space-12) 0; border-top: 1px solid var(--border-subtle); font-size: var(--fs-control); }
-.mkt-fact:last-child { padding-bottom: 0; }
-.mkt-card > .mkt-facts:first-child > .mkt-fact:first-child { border-top: 0; padding-top: 0; }
-.mkt-fact dt { margin: 0; }
-.mkt-fact dd { margin: 0; text-align: right; color: var(--text-primary); }
 .mkt-ov-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: var(--space-20); }
-/* a row with its status, the reason and the action that fixes it */
-.mkt-item { display: grid; grid-template-columns: auto 1fr auto; gap: var(--space-12); align-items: start; padding: var(--space-16) 0; border-top: 1px solid var(--border-subtle); font-size: var(--fs-control); }
-.mkt-item-main > .ds-link { justify-self: start; }
-.mkt-item-main { display: grid; gap: var(--space-4); min-width: 0; }
-.mkt-item-title { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-8); }
-.mkt-item-status { display: inline-flex; flex-wrap: wrap; gap: var(--space-8); align-items: center; }
-.mkt-item-reason { font-size: var(--fs-label); }
-.mkt-item-actions { display: flex; flex-wrap: wrap; gap: var(--space-8); justify-content: flex-end; }
 /* A confirmation takes the row's width, under what it's about. */
-.mkt-item:has(> .mkt-item-actions > .mkt-consequence) { grid-template-columns: auto minmax(0, 1fr); }
-.mkt-item-actions:has(> .mkt-consequence) { grid-column: 2; justify-content: flex-start; }
+.ds-item:has(> .ds-item-actions > .mkt-consequence) { grid-template-columns: auto minmax(0, 1fr); }
+.ds-item-actions:has(> .mkt-consequence) { grid-column: 2; justify-content: flex-start; }
 /* The buttons beside it stay on one line, with the confirmation below them. */
-.mkt-item-actions > .mkt-consequence { order: 1; flex-basis: 100%; }
-.mkt-mark { display: inline-flex; padding-top: var(--space-2); }
-.mkt-tone-success { color: var(--text-success); }
-.mkt-tone-warning { color: var(--text-warning); }
-.mkt-tone-danger { color: var(--text-danger); }
-.mkt-tone-pending, .mkt-tone-neutral { color: var(--text-tertiary); }
+.ds-item-actions > .mkt-consequence { order: 1; flex-basis: 100%; }
 /* steps from served to reward, and share bars */
 .mkt-flowsteps { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: var(--space-2); list-style: none; margin: 0; padding: 0; border-radius: var(--radius-nested); overflow: hidden; }
 .mkt-flowstep { position: relative; display: grid; gap: var(--space-4); padding: var(--pad-nested); background: var(--bg-elevated); }
@@ -175,7 +148,6 @@
 .mkt-choices--row { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
 .mkt-choice.off { cursor: default; opacity: var(--opacity-disabled); }
 /* Operate: a passed test call, a share row, a batch's transaction link */
-.mkt-notice--ok { border-color: var(--success-border); background: var(--success-bg); }
 .mkt-preview-card { max-width: 360px; }
 .mkt-sharerow { display: grid; grid-template-columns: minmax(16ch, 2fr) 6ch 5fr; gap: var(--space-12); align-items: center; padding: var(--space-12) 0; border-top: 1px solid var(--border-subtle); font-size: var(--fs-control); }
 .mkt-sharecol { display: grid; gap: var(--space-4); }
@@ -194,7 +166,7 @@
 .mkt-source--pick > .mkt-pick { align-self: start; margin-top: var(--space-4); }
 .mkt-source-body > .mkt-mhead { align-items: flex-start; margin-bottom: var(--space-4); }
 .mkt-source-actions { margin-top: var(--space-4); }
-.mkt-source-body > :is(.mkt-form, .mkt-error) { margin-top: var(--space-8); }
+.mkt-source-body > :is(.mkt-form, .ds-error-note) { margin-top: var(--space-8); }
 .mkt-pick { margin: 0; }
 .mkt-walletgrant { display: grid; gap: var(--space-8); padding-top: var(--space-12); border-top: 1px solid var(--border-subtle); }
 .mkt-nowrap { flex-wrap: nowrap; }
@@ -215,11 +187,6 @@
   .mkt-payrow { grid-template-columns: 1fr; }
   .mkt-sort { margin-left: 0; }
   .mkt-payrow-end { justify-content: flex-start; }
-  /* Too narrow for a column of buttons: they go under the text they belong to. */
-  .mkt-item { grid-template-columns: auto minmax(0, 1fr); }
-  .mkt-item-actions { grid-column: 2; justify-content: flex-start; }
   .mkt-mhead.mkt-prow { flex-wrap: wrap; }
 }
-.v10-center-content[data-narrow] .mkt-item { grid-template-columns: auto minmax(0, 1fr); }
-.v10-center-content[data-narrow] .mkt-item-actions { grid-column: 2; justify-content: flex-start; }
 .v10-center-content[data-narrow] .mkt-mhead.mkt-prow { flex-wrap: wrap; }

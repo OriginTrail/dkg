@@ -3,6 +3,7 @@
 // action that deals with it), and the node's marketplace settings, which the
 // UI writes instead of the config file.
 import React, { useState } from 'react';
+import { Card } from '../../components/ds/Card.js';
 import { RefreshCw } from 'lucide-react';
 import { Badge, Count } from '../../components/ds/Badge.js';
 import { copy } from '../copy.generated.js';
@@ -14,7 +15,8 @@ import { fmtHex, fmtTrac, pctOf, sumWei } from '../amounts.js';
 import { ErrorCard, MarketplacePage, OffCard, relAt, useLoad } from '../shared.js';
 import { useMarketplaceNav } from '../navigation.js';
 import { useMarketplaceDraftStore } from '../draftStore.js';
-import { Facts, Fill, ItemRow, ShareBar } from '../parts/Item.js';
+import { Facts, Fill, ShareBar } from '../parts/Item.js';
+import { ItemRow } from '../../components/ds/ItemRow.js';
 import { useMarketplaceStatus } from '../parts/status.js';
 import { fmtTime } from '../amounts.js';
 import { NodeSettings } from './overview/NodeSettings.js';
@@ -29,11 +31,11 @@ function BuyingCard({ current, next, plan, schedule, calls, keys }: {
   const go = useMarketplaceNav();
   if (!current && !plan) {
     return (
-      <div className="ds-card mkt-card" data-testid="mkt-ov-buying" data-state="none">
+      <Card data-testid="mkt-ov-buying" data-state="none">
         <div className="mkt-cardhead"><h2 data-copy="ov.buying">{copy('ov.buying')}</h2><Badge tone="neutral" data-copy="ov.buying.none">{copy('ov.buying.none')}</Badge></div>
         <p className="mkt-sec mkt-sm" data-copy="ov.buying.none.body">{copy('ov.buying.none.body')}</p>
         <div className="mkt-fork"><button type="button" className="ds-btn" data-testid="mkt-ov-open-plans" data-copy="ov.buying.start" onClick={() => go('plans', 'epoch')}>{copy('ov.buying.start')}</button></div>
-      </div>
+      </Card>
     );
   }
   const value = current ? sumWei(current.budgets.map((b) => b.value)) : 0n;
@@ -43,7 +45,7 @@ function BuyingCard({ current, next, plan, schedule, calls, keys }: {
   const renews = schedule?.steps.find((s) => s.state === 'scheduled');
   const source = (s: { kind: string; accountId?: string } | undefined) => (s?.kind === 'account' ? copy('source.account', { id: s.accountId ?? '' }) : copy('source.wallet'));
   return (
-    <div className="ds-card mkt-card" data-testid="mkt-ov-buying" data-state={current ? 'funded' : 'unfunded'}>
+    <Card data-testid="mkt-ov-buying" data-state={current ? 'funded' : 'unfunded'}>
       <div className="mkt-cardhead">
         <h2 data-copy="ov.buying">{copy('ov.buying')}</h2>
         {current
@@ -65,7 +67,7 @@ function BuyingCard({ current, next, plan, schedule, calls, keys }: {
         { key: 'ov.renews', value: renews ? copy('ov.renews.value', { n: renews.toEpoch ?? '—', trac: fmtTrac(renews.total ?? '0') }) : copy('ov.renews.none'), testId: 'mkt-ov-renews' },
       ]} />
       <div className="mkt-fork"><button type="button" className="ds-btn" data-testid="mkt-ov-open-plans" data-copy="ov.open.plans" onClick={() => go('plans', 'epoch')}>{copy('ov.open.plans')}</button></div>
-    </div>
+    </Card>
   );
 }
 
@@ -76,11 +78,11 @@ function SellingCard({ status, seller, services, earnings, notSelling }: {
   if (notSelling || !seller) {
     const edge = status?.role === 'edge';
     return (
-      <div className="ds-card mkt-card" data-testid="mkt-ov-selling" data-state={edge ? 'edge' : 'off'}>
+      <Card data-testid="mkt-ov-selling" data-state={edge ? 'edge' : 'off'}>
         <div className="mkt-cardhead"><h2 data-copy="ov.selling">{copy('ov.selling')}</h2><Badge tone="neutral" data-copy="ov.selling.none">{copy('ov.selling.none')}</Badge></div>
         <p className="mkt-sec mkt-sm" data-copy={edge ? 'ov.selling.edge' : 'ov.selling.off'}>{copy(edge ? 'ov.selling.edge' : 'ov.selling.off')}</p>
         <div className="mkt-fork"><button type="button" className="ds-btn" data-testid="mkt-ov-open-operate" data-copy={edge ? 'ov.open.operate' : 'ov.selling.start'} onClick={() => go('operate', 'services')}>{copy(edge ? 'ov.open.operate' : 'ov.selling.start')}</button></div>
-      </div>
+      </Card>
     );
   }
   // The services as Operate lists them; the seller status's offerings where the node can't list them yet.
@@ -89,7 +91,7 @@ function SellingCard({ status, seller, services, earnings, notSelling }: {
   const all = listed === listing.length;
   const l = seller.ledger;
   return (
-    <div className="ds-card mkt-card" data-testid="mkt-ov-selling" data-state="selling">
+    <Card data-testid="mkt-ov-selling" data-state="selling">
       <div className="mkt-cardhead">
         <h2 data-copy="ov.selling">{copy('ov.selling')}</h2>
         <Badge tone={all ? 'success' : 'warning'} data-copy="ov.selling.listed">{copy('ov.selling.listed', { n: listed, of: listing.length })}</Badge>
@@ -108,7 +110,7 @@ function SellingCard({ status, seller, services, earnings, notSelling }: {
         { key: 'ov.landing', value: relAt(seller.nextLandingAt) },
       ]} />
       <div className="mkt-fork"><button type="button" className="ds-btn" data-testid="mkt-ov-open-operate" data-copy="ov.open.operate" onClick={() => go('operate', 'services')}>{copy('ov.open.operate')}</button></div>
-    </div>
+    </Card>
   );
 }
 
@@ -150,7 +152,7 @@ function NeedsYou({ alerts, err, catalog, onChanged }: { alerts: Alert[] | null;
     }
   };
   return (
-    <div className="ds-card mkt-card" data-testid="mkt-ov-needs">
+    <Card data-testid="mkt-ov-needs">
       <div className="mkt-cardhead">
         <h2 data-copy="ov.needs">{copy('ov.needs')}</h2>
         {alerts && alerts.length > 0 ? <Count value={alerts.length} tone="attention" aria-label={copy('ov.needs.count', { n: alerts.length })} /> : null}
@@ -162,7 +164,7 @@ function NeedsYou({ alerts, err, catalog, onChanged }: { alerts: Alert[] | null;
         return <ItemRow key={a.id} tone={a.tone} testId={`mkt-ov-alert-${a.kind}`} state={a.kind} title={<strong>{r.title}</strong>} reason={r.reason} actions={r.action} />;
       })}
       {actionErr ? <ErrorCard err={actionErr} /> : null}
-    </div>
+    </Card>
   );
 }
 
@@ -181,7 +183,7 @@ export function OverviewView(): React.ReactElement {
   const reloadAll = () => { reloadStatus(); subs.reload(); planned.reload(); schedule.reload(); seller.reload(); earnings.reload(); services.reload(); alerts.reload(); };
 
   if (isMarketplaceAbsent(statusErr) && isMarketplaceAbsent(subs.err)) return <MarketplacePage page="overview" state="absent"><OffCard absent /></MarketplacePage>;
-  if (!status && !statusErr) return <MarketplacePage page="overview" state="loading"><div className="ds-card mkt-card mkt-muted" data-copy="state.loading">{copy('state.loading')}</div></MarketplacePage>;
+  if (!status && !statusErr) return <MarketplacePage page="overview" state="loading"><Card className="mkt-muted" data-copy="state.loading">{copy('state.loading')}</Card></MarketplacePage>;
   const off = status ? !status.buying : isMarketplaceOff(subs.err);
   if (off) {
     return (

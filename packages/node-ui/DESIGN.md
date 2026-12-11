@@ -124,7 +124,13 @@ Styles belong in a stylesheet. A `style` attribute is only for a value worked ou
 | `--pad-nested` | 10 / 14 | Anything inside a card |
 | `--pad-nested-sm` | 8 / 10 | Small nested rows and notes |
 
-`ds-card` sets the corner, not the padding, because a card with a header or a table pads its parts instead: use `padding: 0` on the card and `--pad-card` on the parts. Never write a card's padding as a number.
+A card of headings, text, rows and forms is a `<Card>`: it sets the surface, `--pad-card` and the 16px between its parts, so a page adds neither. Its parts are:
+
+- **`<ItemRow tone title status reason actions />`**: a thing with a state, such as a service or a key. A status mark, the title and its badges, lines of detail, why it's in that state, and its buttons, which go under the text when there's no room beside it.
+- **`<Facts rows />`**: label and value rows, such as a node's stake and fee.
+- **`<Note tone stack>`** and **`<ErrorNote onRetry>`**: see [Feedback states](#feedback-states).
+
+`ds-card` on its own sets the corner, not the padding, because a card whose header or table reaches its edges pads its parts instead: use `padding: 0` on the card and `--pad-card` on the parts. Never write a card's padding as a number or a `--space-*` step.
 
 ### Heights
 
@@ -226,7 +232,7 @@ A leading mark says "this opens":
 
 ## NS Marketplace
 
-The NS Marketplace (`src/ui/marketplace`, styles in `31-marketplace-ui.css` and `32-marketplace-surfaces.css`) uses the app's tokens directly: spacing, type, line height and colour, with no layer of its own. Its own components keep the `mkt-` prefix: price lines, budget bars and sparklines, call and seller states, the purchase composer and top-up. Its pages have the width of a page of text and forms (`--page-max-narrow`). Prices, shares and times line up with `mkt-figure`, in the interface type; `mkt-mono` is for addresses, hashes, keys and code. Its buttons are the shared button. The component gallery at `/dev/gallery` shows them with fixture data.
+The NS Marketplace (`src/ui/marketplace`, styles in `31-marketplace-ui.css` and `32-marketplace-surfaces.css`) uses the app's tokens directly: spacing, type, line height and colour, with no layer of its own. Its own components keep the `mkt-` prefix: price lines, budget bars and sparklines, call and seller states, the purchase composer and top-up. Its cards, rows, facts, notes and errors are the shared `<Card>`, `<ItemRow>`, `<Facts>`, `<Note>` and `<ErrorNote>`. Its pages are `ds-page ds-page-narrow`. Prices, shares and times line up with `mkt-figure`, in the interface type; `mkt-mono` is for addresses, hashes, keys and code. Its buttons are the shared button. The component gallery at `/dev/gallery` shows them with fixture data.
 
 Its pages (Overview, Browse, Plans, Access, Operate) share one centre tab, "NS Marketplace": a sidebar row or an in-page link switches the page inside it, and the address follows the page (`/marketplace`, `/marketplace/plans` and so on), so Back returns to the page before. Overview's heading gives the full name, Neuro-Symbolic Marketplace; the tab and the sidebar keep the short one.
 
@@ -277,6 +283,17 @@ It uses the design check's own rules (below), so the two never disagree: stylesh
 - `test/feedback-states.test.ts`: loading copy, empty states, the disabled look and form errors.
 - `test/data-format.test.ts`: shared formats and table scrolling.
 - `test/layout-tokens.test.ts`: layers, breakpoints, motion and line height.
+- `test/layout-rules.test.ts`: what a value is for, not only whether it's on the scale. 24px is a valid space, so the value checks pass a card padded with it; this one doesn't. It fails on:
+  - a card, or something inside one, that doesn't use the padding tokens;
+  - a table that isn't a `data-table`;
+  - a `<button>` with no shared class;
+  - an amount, a count or a time in the mono type;
+  - fading with a number instead of `--opacity-disabled`;
+  - a page with a width of its own;
+  - Retry or Refresh without its icon, or a typed plus or arrow on a button, also when the words come from the Marketplace text table;
+  - a `ds-tone-*` colour set outside its badge, which would recolour every badge. Text in a status colour takes `ds-text-*`.
+
+  Each failure names what to use. `test/layout-known.ts` lists what was off before the check existed, and only gets shorter: fix a line's cause, then take the line off. It reads the source, so it can't see a gap that's too small or two buttons of different heights; look at the screen for those.
 - `test/retired-names.test.ts`: stylesheet classes no markup uses, tokens nothing reads, and e2e selectors for classes that are gone.
 - `test/design-check.test.ts`: runs the design check (below) over the stylesheets, so a value off the system fails with the token to use instead. It also fails on a `var(--name)` that nothing defines.
 - `test/design-docs.test.ts`: every token and component is described here, and every component in `components/ds/` is on the reference page.
@@ -288,7 +305,7 @@ It uses the design check's own rules (below), so the two never disagree: stylesh
 1. Check the reference page first: most needs are covered by an existing token or component.
 2. A new colour or size is a new token in `00-theme.css`, with a value for both themes and a line in this file saying what job it does.
 3. A new component goes in `components/ds/` with its CSS in `27-ds-components.css`, a section on the reference page, and a row in the page's state matrix (`design-system-states.tsx`) if it's interactive.
-4. Put the shared classes on the element (`ds-btn ds-primary ds-sm`, `ds-tab`, `ds-seg-item`, `ds-filter`, `ds-card`, `ds-card-nested`, `ds-input ds-sm`, or render `<Button>`) and keep the screen's own class only for layout. `27-ds-components.css` holds the shared rules and never lists screen classes; a screen that needs a variation refines it in its own stylesheet (`test/button-classes.test.ts` and `test/ds-classes.test.ts` check both directions).
+4. Put the shared classes on the element (`ds-btn ds-primary ds-sm`, `ds-tab`, `ds-seg-item`, `ds-filter`, `ds-card`, `ds-card-nested`, `ds-input ds-sm`, or render `<Button>`, `<Card>` and `<Note>`) and keep the screen's own class only for layout. `27-ds-components.css` holds the shared rules and never lists screen classes; a screen that needs a variation refines it in its own stylesheet (`test/button-classes.test.ts` and `test/ds-classes.test.ts` check both directions).
 
 ## Checking a new design
 
@@ -364,8 +381,8 @@ Every view that waits on data shows one of four states, and says which.
 | --- | --- | --- |
 | Loading | `<Loading label="Loading peers…" />`, `block` to fill a view | Name what's loading and end with `…`. `EmptyState busy` when a sentence of context helps. |
 | Empty | `<EmptyState title description actions />`, `compact inline` inside a card | Centre it when it fills a view or pane; align it left inside a card or sidebar. Say what will appear, or what to do next. One line of text is enough inside a list. |
-| Error | `EmptyState tone="danger"` for a view, `role="alert"` on `v10-modal-error` inside a form, `aria-invalid` on a field | Say what failed and offer a way forward. Retry is `<RetryButton size>` (small by default, `md` beside a default-size button). It says "Retry": the message names what failed. It sits outside the message, below it or beside it in a `ds-retry-row` (8px gap, wrapping when narrow), never inside the sentence. A button that reloads the whole page says so ("Reload page") and is not a Retry. Never leave a view loading after a failure. |
-| Notice | A strip (`v10-stale-banner`) directly under a view's header; a note (`v10-modal-warning ds-card-nested`) anywhere else | A strip spans the view under its header. Inside a page, card or column a notice is a note: full border, nested corners, `--pad-nested`, 16px from what follows on a page, 8px from the text above in a card or column (`v10-inset-note`), where its buttons go under the text. On a page row the text takes the space and its actions follow (`v10-page-note`). |
+| Error | `EmptyState tone="danger"` for a view, `<ErrorNote onRetry>` in a page or card (the message, with Retry under it), `role="alert"` on `v10-modal-error` inside a form, `aria-invalid` on a field | Say what failed and offer a way forward. Retry is `<RetryButton size>` (small by default, `md` beside a default-size button). It says "Retry": the message names what failed. It sits outside the message, below it or beside it in a `ds-retry-row` (8px gap, wrapping when narrow), never inside the sentence. A button that reloads the whole page says so ("Reload page") and is not a Retry. Never leave a view loading after a failure. |
+| Notice | A strip (`v10-stale-banner`) directly under a view's header; a note (`<Note tone>`) anywhere else | A strip spans the view under its header. Inside a page, card or column a notice is a note: full border, nested corners, `--pad-nested`, 16px from what follows on a page, 8px from the text above in a card or column (`v10-inset-note`), where its buttons go under the text. On a page row the text takes the space and its actions follow (`v10-page-note`). |
 | Disabled | `disabled` on the control | `--opacity-disabled`, the one disabled look. Say why nearby when the reason isn't obvious. |
 
 ## Accessibility

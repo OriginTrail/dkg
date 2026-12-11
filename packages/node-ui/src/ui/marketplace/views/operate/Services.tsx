@@ -6,6 +6,7 @@
 // change saved to the node config that applies once the node restarts says
 // so; backend checks and publishing retries count from when it last started.
 import React, { useState } from 'react';
+import { Card } from '../../../components/ds/Card.js';
 import { Plus, RefreshCw } from 'lucide-react';
 import { Badge } from '../../../components/ds/Badge.js';
 import { copy, type CopyKey } from '../../copy.generated.js';
@@ -15,7 +16,7 @@ import { fmtHex, fmtTime } from '../../amounts.js';
 import { ErrorCard, useLoad } from '../../shared.js';
 import { useMarketplaceNav } from '../../navigation.js';
 import { fmtAt } from '../../amounts.js';
-import { ItemRow, type Tone } from '../../parts/Item.js';
+import { ItemRow, type ItemTone as Tone } from '../../../components/ds/ItemRow.js';
 import { DestructiveAction } from '../../parts/Confirm.js';
 import { priceText } from '../../parts/price.js';
 import { ServiceEditor, ViewOffer, type SavedLine } from './ServiceEditor.js';
@@ -146,7 +147,7 @@ export function ServicesPanel({ status, addOpen, setAddOpen }: { status: Marketp
           setNotice([{ key: s.waitsForRestart ? 'services.added.restart' : s.listing?.listed ? 'services.added' : 'services.added.unlisted', vars: { name: s.name, n: next } }]);
         }} />
       )}
-      <div className="ds-card mkt-card" data-testid="mkt-services">
+      <Card data-testid="mkt-services">
         <div className="mkt-cardhead">
           <h2 data-copy="services.title">{copy('services.title')}</h2>
           {!addOpen && <button type="button" className="ds-btn ds-primary" data-testid="mkt-services-add" data-copy="services.add" onClick={() => setAddOpen(true)}><Plus size={14} aria-hidden="true" />{copy('services.add')}</button>}
@@ -193,7 +194,7 @@ export function ServicesPanel({ status, addOpen, setAddOpen }: { status: Marketp
             </React.Fragment>
           );
         })}
-      </div>
+      </Card>
     </>
   );
 }

@@ -7,6 +7,7 @@
 // last one's refusal, with what to do about it: the node sends no other until
 // a budget's value changes, as a top-up by hand changes it.
 import React, { useMemo } from 'react';
+import { Card } from '../../components/ds/Card.js';
 import { copy, type CopyKey } from '../copy.generated.js';
 import type { Budget, BudgetTopUps, Call, CatalogAnswer, Plan, Subscription } from '../api/types.js';
 import { fmtCount, fmtTrac, pctOf, sumWei, unitsOf } from '../amounts.js';
@@ -74,7 +75,7 @@ export function Meters({ subscription: s, catalog, plan, calls, onTopUp, nowMs =
   }, [s, calls]);
 
   return (
-    <div className="ds-card mkt-card" data-testid="mkt-subscription" data-epoch={s.epoch}>
+    <Card data-testid="mkt-subscription" data-epoch={s.epoch}>
       <div className="mkt-planhead">
         <h2 data-copy="meter.summary">{copy('meter.summary', { n: s.epoch, pct: Math.round(landed), held: Math.round(held) })}</h2>
         <span className="mkt-sec" data-copy="meter.resets">{copy('meter.resets', { t: relAt(s.endsAt, nowMs) })}</span>
@@ -148,6 +149,6 @@ export function Meters({ subscription: s, catalog, plan, calls, onTopUp, nowMs =
         );
       })}
       <p className="mkt-muted mkt-xs" data-copy="meter.held.note">{copy('meter.held.note')}</p>
-    </div>
+    </Card>
   );
 }

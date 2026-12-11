@@ -9,6 +9,7 @@
 // source changes from the next epoch on: the running epoch is paid already.
 import { Badge } from '../../components/ds/Badge.js';
 import React, { useState } from 'react';
+import { Card } from '../../components/ds/Card.js';
 import { copy } from '../copy.generated.js';
 import { marketplaceApi } from '../api/client.js';
 import { pendingApi } from '../api/pending-client.js';
@@ -184,7 +185,7 @@ export function Treasury({ funding, onChanged, choose, children }: {
   const pickFor = (key: string) => (choose && plan ? { on: chosen === key, onPick: () => setPicked(key) } : undefined);
   const walletPick = pickFor('wallet');
   return (
-    <div className="ds-card mkt-card" data-testid="mkt-treasury">
+    <Card data-testid="mkt-treasury">
       <h2 data-copy="treasury.title">{copy('treasury.title')}</h2>
       <div className={walletPick ? 'mkt-source mkt-source--pick' : 'mkt-source'} data-testid="mkt-buyer-wallet">
         {walletPick && <Pick on={walletPick.on} disabled={false} onPick={walletPick.onPick} testId="mkt-pick-wallet" />}
@@ -216,6 +217,6 @@ export function Treasury({ funding, onChanged, choose, children }: {
       {saved && <div className="mkt-yours" role="status" data-testid="mkt-source-saved" data-copy="treasury.changed">{copy('treasury.changed', { n: next })}</div>}
       {err ? <ErrorCard err={err} /> : null}
       <p className="mkt-muted mkt-xs" data-copy="treasury.note">{copy('treasury.note')}</p>
-    </div>
+    </Card>
   );
 }

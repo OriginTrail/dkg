@@ -5,6 +5,7 @@
 // node keeps the agent a key is for. On any other node a key has one budget
 // for its whole life and is listed with the apps, and the form says so.
 import React, { useState } from 'react';
+import { Card } from '../../../components/ds/Card.js';
 import { copy } from '../../copy.generated.js';
 import { marketplaceApi, nodeTakes } from '../../api/client.js';
 import type { Fx, KeyAgent, KeyRequest, MadeKey } from '../../api/types.js';
@@ -63,7 +64,7 @@ export function MintForm({ agents, funded, label: labelOf, fx, agentId: startAge
   };
 
   return (
-    <div className="ds-card mkt-card mkt-form" data-testid="mkt-mint-form">
+    <Card className="mkt-form" data-testid="mkt-mint-form">
       <h2 data-copy="key.mint.title">{copy('key.mint.title')}</h2>
       {agents.length > 0 && (
         <label className="mkt-field"><span data-copy="access.for">{copy('access.for')}</span>
@@ -108,6 +109,6 @@ export function MintForm({ agents, funded, label: labelOf, fx, agentId: startAge
           {busy ? copy('state.working') : agent ? copy('access.mint.agent', { agent: agent.name }) : copy('access.mint.cta')}
         </button>
       </div>
-    </div>
+    </Card>
   );
 }

@@ -5,6 +5,8 @@
 // transactions, the landing settings in the node config's own terms, and what
 // would be lost if the node shut down now.
 import React, { useState } from 'react';
+import { Card } from '../../../components/ds/Card.js';
+import { Note } from '../../../components/ds/Note.js';
 import { Badge } from '../../../components/ds/Badge.js';
 import { copy } from '../../copy.generated.js';
 import { marketplaceApi } from '../../api/client.js';
@@ -16,7 +18,8 @@ import { fmtAt, fmtHex, fmtTrac } from '../../amounts.js';
 import { ErrorCard, relAt, useLoad } from '../../shared.js';
 import { useMarketplaceNav } from '../../navigation.js';
 import { rereadStatus } from '../../parts/status.js';
-import { ItemRow, StepFlow } from '../../parts/Item.js';
+import { StepFlow } from '../../parts/Item.js';
+import { ItemRow } from '../../../components/ds/ItemRow.js';
 import { ExternalMark } from '../../../components/ds/ExternalMark.js';
 
 /** What a landing came to, in the fields the last landing's report and a Land now answer share. */
@@ -54,7 +57,7 @@ function SettingsForm({ settings, pending, epoch, onSaved }: { settings: Landing
     <input className="ds-input mkt-input mkt-input--short" inputMode="numeric" value={value} aria-label={label} aria-invalid={value !== '' && Number.isNaN(Number(value))} data-testid={testId} onChange={(e) => set(e.target.value)} />
   );
   return (
-    <div className="ds-card mkt-card" data-testid="mkt-landing-settings">
+    <Card data-testid="mkt-landing-settings">
       <h2 data-copy="landing.settings">{copy('landing.settings')}</h2>
       <div className="mkt-field"><span data-copy="landing.batch">{copy('landing.batch')}</span>
         <span className="mkt-fork mkt-sm">{copy('landing.every')} {field(every, setEvery, copy('landing.every.label'), 'mkt-landing-every')} {copy('landing.every.rest')}</span></div>
@@ -69,7 +72,7 @@ function SettingsForm({ settings, pending, epoch, onSaved }: { settings: Landing
       <div className="mkt-fork mkt-gate-actions">
         <button type="button" className="ds-btn" data-testid="mkt-landing-save" data-copy="landing.save" disabled={!changed || busy} onClick={save}>{busy ? copy('state.working') : copy('landing.save')}</button>
       </div>
-    </div>
+    </Card>
   );
 }
 
@@ -79,8 +82,8 @@ export function LandingPanel(): React.ReactElement {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<unknown>(null);
   const [landed, setLanded] = useState<LandNowAnswer | null>(null);
-  if (l.err && !l.data) return <div className="ds-card mkt-card"><ErrorCard err={l.err} onRetry={l.reload} /></div>;
-  if (!l.data) return <div className="ds-card mkt-card mkt-muted" data-copy="state.loading">{copy('state.loading')}</div>;
+  if (l.err && !l.data) return <Card><ErrorCard err={l.err} onRetry={l.reload} /></Card>;
+  if (!l.data) return <Card className="mkt-muted" data-copy="state.loading">{copy('state.loading')}</Card>;
   const d: LandingPage = l.data;
   const land = () => {
     if (busy) return;
@@ -97,7 +100,7 @@ export function LandingPanel(): React.ReactElement {
     : <span className="mkt-mono" title={hash}>{fmtHex(hash)}</span>;
   return (
     <>
-      <div className="ds-card mkt-card" data-testid="mkt-landing-waiting" data-waiting={d.waiting.receipts}>
+      <Card data-testid="mkt-landing-waiting" data-waiting={d.waiting.receipts}>
         <div className="mkt-cardhead">
           <h2 data-copy={d.waiting.receipts > 0 ? 'landing.title' : 'landing.title.none'}>{copy(d.waiting.receipts > 0 ? 'landing.title' : 'landing.title.none', { n: d.waiting.receipts })}</h2>
           <span className="mkt-sec mkt-sm" data-copy="landing.ends">{copy('landing.ends', { n: d.epoch, t: relAt(d.endsAt) })}</span>
@@ -118,9 +121,9 @@ export function LandingPanel(): React.ReactElement {
           actions={<button type="button" className="ds-btn" data-testid="mkt-landing-wallets" data-copy="op.wallets" onClick={() => go('operate', 'wallets')}>{copy('op.wallets')}</button>}>
           <span className="mkt-muted mkt-xs" data-copy="landing.gas.body">{copy('landing.gas.body', { n: d.gas.batches })}</span>
         </ItemRow>
-      </div>
+      </Card>
 
-      <div className="ds-card mkt-card" data-testid="mkt-landing-epoch">
+      <Card data-testid="mkt-landing-epoch">
         <h2 data-copy="operate.epoch.title">{copy('operate.epoch.title')}</h2>
         <StepFlow testId="mkt-landing-flow" steps={[
           { key: 'landing.served', value: t.receipts.served.toLocaleString('en-US'), sub: copy('landing.served.sub') },
@@ -131,9 +134,9 @@ export function LandingPanel(): React.ReactElement {
         ]} />
         <p className="mkt-muted mkt-xs" data-copy="landing.states.note">{copy('landing.states.note', { n: receiptsOf(t.receipts).toLocaleString('en-US') })}</p>
         <p className="mkt-muted mkt-xs" data-copy="landing.counted.note">{copy('landing.counted.note')}</p>
-      </div>
+      </Card>
 
-      <div className="ds-card mkt-card" data-testid="mkt-landing-batches">
+      <Card data-testid="mkt-landing-batches">
         <h2 data-copy="landing.batches">{copy('landing.batches')}</h2>
         {d.batches.length === 0 ? <div className="mkt-muted mkt-sm" data-copy="operate.batches.none">{copy('operate.batches.none')}</div> : (
           <div className="ds-table-scroll">
@@ -157,16 +160,16 @@ export function LandingPanel(): React.ReactElement {
           </div>
         )}
         {d.batches.some((b) => b.reverted) && <p className="mkt-muted mkt-xs" data-copy="landing.reverted.note">{copy('landing.reverted.note')}</p>}
-      </div>
+      </Card>
 
       {/* The form starts from what is saved to the node config, which applies when the node restarts. */}
       <SettingsForm settings={d.pendingSettings ?? d.settings} pending={!!d.pendingSettings} epoch={d.epoch} onSaved={l.reload} />
 
       {d.waiting.receipts > 0 && (
-        <div className="mkt-notice" role="note" data-testid="mkt-landing-shutdown">
+        <Note role="note" data-testid="mkt-landing-shutdown">
           <span><strong data-copy="landing.shutdown">{copy('landing.shutdown')}</strong>{' '}<span data-copy="landing.shutdown.body">{copy('landing.shutdown.body', { n: d.waiting.receipts, trac: fmtTrac(d.waiting.value), epoch: d.epoch })}</span></span>
           <button type="button" className="ds-btn ds-sm" data-testid="mkt-landing-land-first" data-copy="landing.shutdown.cta" disabled={busy} onClick={land}>{copy('landing.shutdown.cta')}</button>
-        </div>
+        </Note>
       )}
     </>
   );

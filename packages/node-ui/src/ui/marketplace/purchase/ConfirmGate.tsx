@@ -9,6 +9,7 @@
 // can then cost at most; a limit saved applies to the running epoch at once.
 // Cancel, or Confirm, which sends that same request.
 import React, { useState } from 'react';
+import { Card } from '../../components/ds/Card.js';
 import { copy } from '../copy.generated.js';
 import type { CatalogAnswer, Funding, PlanTopUps, ServiceRequest, Source, SourceRequest, Subscription } from '../api/types.js';
 import { fmtHex, fmtTrac, modelName, sumWei, usdOf } from '../amounts.js';
@@ -92,7 +93,7 @@ export function ConfirmGate({ catalog, funding, confirming, busy, err, onConfirm
     onConfirm(confirming.kind === 'plan' ? { kind: 'plan', plan: confirming.plan, fromEpoch: confirming.fromEpoch } : confirming);
   };
   return (
-    <div className="ds-card mkt-card mkt-gate" data-testid="mkt-confirm-gate">
+    <Card className="mkt-gate" data-testid="mkt-confirm-gate">
       <h2 data-copy={preview ? 'gate.title' : 'gate.title.plan'}>{preview ? copy('gate.title', { n: preview.epoch }) : copy('gate.title.plan', { n: confirming.fromEpoch })}</h2>
       {preview && (
         <div className="mkt-wallet" data-testid="mkt-gate-source">
@@ -151,6 +152,6 @@ export function ConfirmGate({ catalog, funding, confirming, busy, err, onConfirm
           {busy ? copy('state.working') : preview ? copy('gate.confirm', { cost: fmtTrac(preview.cost) }) : start === 'now' && nowOffer ? copy('gate.confirm.plan.now', { cost: nowOffer.cost }) : copy('gate.confirm.plan')}
         </button>
       </div>
-    </div>
+    </Card>
   );
 }

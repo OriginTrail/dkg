@@ -10,6 +10,8 @@
 // form keeps its draft and shows what the coordinator holds for the
 // confirmation it made.
 import React, { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
+import { Card } from '../../components/ds/Card.js';
+import { Note } from '../../components/ds/Note.js';
 import { ArrowRight, RefreshCw } from 'lucide-react';
 import { copy } from '../copy.generated.js';
 import { marketplaceApi } from '../api/client.js';
@@ -46,13 +48,13 @@ export function FundingUnknown({ id, held, onBack, onDone }: {
   const n = held.confirming.request.epoch;
   const found = read.state === 'other' ? read.subscription : null;
   return (
-    <div className="ds-card mkt-card mkt-gate" data-testid="mkt-funding-unknown" data-state={read.state}>
+    <Card className="mkt-gate" data-testid="mkt-funding-unknown" data-state={read.state}>
       <p className="mkt-sec mkt-sm" data-copy="flow.unknown">{copy('flow.unknown', { n })}</p>
-      <div className="mkt-notice" role="status">
+      <Note role="status">
         <span data-copy={`flow.unknown.${read.state}`}>
           {copy(`flow.unknown.${read.state}`, { n, value: found ? fmtTrac(found.value) : '', source: found ? sourceName(found.source) : '' })}
         </span>
-      </div>
+      </Note>
       {read.state === 'unread' && <ErrorCard err={read.err} onRetry={() => fundings.readAgain(id)} always retryTestId="mkt-funding-check" />}
       {err ? <ErrorCard err={err} /> : null}
       <div className="mkt-fork mkt-gate-actions">
@@ -64,7 +66,7 @@ export function FundingUnknown({ id, held, onBack, onDone }: {
         )}
         {read.state === 'other' && <button type="button" className="ds-btn" data-testid="mkt-funding-done" data-copy="ctl.done" onClick={onDone}>{copy('ctl.done')}</button>}
       </div>
-    </div>
+    </Card>
   );
 }
 
@@ -82,14 +84,14 @@ export function WaitingConfirmation({ id, onDone }: { id: number; onDone: () => 
   const subscription = held.funded?.subscription ?? null;
   const unsaved = held.funded ? 'flow.plan.failed' : 'flow.plan.unsaved';
   return (
-    <div className="ds-card mkt-card" data-testid="mkt-plan-waiting" data-confirmation={id}>
+    <Card data-testid="mkt-plan-waiting" data-confirmation={id}>
       {held.funded && (
         <strong data-copy="flow.funded">{copy('flow.funded', { n: subscription?.epoch ?? preview?.epoch ?? '—', trac: fmtTrac(subscription?.value ?? preview?.value ?? '0') })}</strong>
       )}
       <ErrorCard err={held.err} onRetry={() => fundings.retryPlan(id)} always retryTestId="mkt-plan-retry">
         <span className="mkt-xs" data-testid="mkt-plan-unsaved" data-copy={unsaved}>{copy(unsaved)}</span>
       </ErrorCard>
-    </div>
+    </Card>
   );
 }
 
@@ -198,7 +200,7 @@ export function FundFlow({ catalog, funding, initial, fundsEpoch, onboarding, on
         <>
           <Composer catalog={catalog} funding={funding} draft={draft} onChange={setDraft} fundsEpoch={fundsEpoch} endsAt={endsAt}
             topUpReasonId={continueKey === 'composer.topup.invalid' ? reasonId : undefined} />
-          <div className="ds-card mkt-card" data-testid="mkt-compose-actions">
+          <Card data-testid="mkt-compose-actions">
             {fundsEpoch && <PreviewLine preview={shown} err={dryRun.err} busy={dryRun.busy} />}
             <div className="mkt-fork mkt-gate-actions">
               {continueKey && <span id={reasonId} className="mkt-muted mkt-xs" data-copy={continueKey}>{copy(continueKey)}</span>}
@@ -207,7 +209,7 @@ export function FundFlow({ catalog, funding, initial, fundsEpoch, onboarding, on
                 disabled={!canContinue} title={continueKey ? copy(continueKey) : fundsEpoch && dryRun.busy ? copy('composer.preview.updating') : undefined}
                 onClick={toConfirm}>{copy('composer.continue')}<ArrowRight size={14} aria-hidden="true" /></button>
             </div>
-          </div>
+          </Card>
         </>
       )}
       {gate && (
@@ -219,10 +221,10 @@ export function FundFlow({ catalog, funding, initial, fundsEpoch, onboarding, on
       )}
       {funded && funded.funded && id !== null && (
         <>
-          <div className="mkt-notice" role="status" data-testid="mkt-funded">
+          <Note role="status" data-testid="mkt-funded">
             <strong data-copy="flow.funded">{copy('flow.funded', { n: funded.funded.subscription?.epoch ?? preview?.epoch ?? '—', trac: fmtTrac(funded.funded.subscription?.value ?? preview?.value ?? '0') })}</strong>{' '}
             {funded.funded.tx && <span className="mkt-muted mkt-xs mkt-mono" data-copy="flow.tx">{copy('flow.tx', { tx: fmtHex(funded.funded.tx.txHash), block: funded.funded.tx.blockNumber })}</span>}
-          </div>
+          </Note>
           {funded.save === 'failed' ? (
             <ErrorCard err={funded.err} onRetry={() => fundings.retryPlan(id)} always retryTestId="mkt-plan-retry">
               <span className="mkt-xs" data-testid="mkt-plan-unsaved" data-copy="flow.plan.failed">{copy('flow.plan.failed')}</span>

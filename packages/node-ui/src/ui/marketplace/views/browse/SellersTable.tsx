@@ -4,6 +4,7 @@
 // last ended epoch. A node that does not report those yet shows the sellers
 // from its catalog, and says what is missing.
 import React from 'react';
+import { Card } from '../../../components/ds/Card.js';
 import { copy } from '../../copy.generated.js';
 import { fmtTracGrouped, fmtTrac } from '../../amounts.js';
 import { SellerChip, sellerLabel } from './bits.js';
@@ -21,7 +22,7 @@ export function SellersTable({ rows, epoch, partial, servicesOf, onOpen }: {
   onOpen: (identityId: number) => void;
 }): React.ReactElement {
   return (
-    <div className="ds-card mkt-card" data-testid="mkt-sellers">
+    <Card data-testid="mkt-sellers">
       {rows.length === 0 ? <div className="mkt-muted mkt-sm" data-copy="catalog.empty.sellers">{copy('catalog.empty.sellers')}</div> : (
         <div className="ds-table-scroll">
           <table className="data-table ds-table-pin mkt-rows">
@@ -54,6 +55,6 @@ export function SellersTable({ rows, epoch, partial, servicesOf, onOpen }: {
         </div>
       )}
       {partial && rows.length > 0 && <p className="mkt-muted mkt-xs" data-testid="mkt-sellers-partial" data-copy="browse.sellers.partial">{copy('browse.sellers.partial')}</p>}
-    </div>
+    </Card>
   );
 }

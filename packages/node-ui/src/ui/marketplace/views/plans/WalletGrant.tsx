@@ -7,6 +7,7 @@
 // prepare it again. The node never holds the wallet's key; this build
 // connects only the fixture node's sample wallet.
 import React, { useState } from 'react';
+import { Note } from '../../../components/ds/Note.js';
 import { RefreshCw, Wallet } from 'lucide-react';
 import { copy, type CopyKey } from '../../copy.generated.js';
 import { pendingApi } from '../../api/pending-client.js';
@@ -152,17 +153,17 @@ export function WalletGrant({ onAdded }: { onAdded: () => void }): React.ReactEl
                 </>
               )}
               {step.kind === 'stale' && (
-                <div className="mkt-notice" role="note" data-testid="mkt-wallet-stale">
+                <Note role="note" data-testid="mkt-wallet-stale">
                   <span data-copy="wallet.stale">{copy('wallet.stale', { id: step.accountId })}</span>
                   <button type="button" className="ds-btn ds-sm" data-testid="mkt-wallet-prepare-again" data-copy="wallet.prepare.again" disabled={busy} onClick={prepare}>{busy ? copy('state.working') : <><RefreshCw size={12} aria-hidden="true" />{copy('wallet.prepare.again')}</>}</button>
-                </div>
+                </Note>
               )}
               {step.kind === 'notyet' && (
-                <div className="mkt-notice" role="note" data-testid="mkt-wallet-notyet">
+                <Note role="note" data-testid="mkt-wallet-notyet">
                   <span data-copy="wallet.notyet">{copy('wallet.notyet', { id: step.prepared.accountId })}</span>
                   <button type="button" className="ds-btn ds-sm" data-testid="mkt-wallet-check" data-copy="wallet.check" disabled={busy}
                     onClick={() => { const p = step.prepared; setBusy(true); check(p).catch(setErr).finally(() => setBusy(false)); }}><RefreshCw size={12} aria-hidden="true" />{copy('wallet.check')}</button>
-                </div>
+                </Note>
               )}
             </>
           )}

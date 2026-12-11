@@ -38,14 +38,14 @@ for (const theme of THEMES) {
     await stubNode(page);
     await page.addInitScript((t) => localStorage.setItem('dkg-theme', t), theme);
     await page.goto('dev/gallery');
-    await page.locator('.mktx .mkt-card').first().waitFor();
+    await page.locator('.mktx .ds-card-stack').first().waitFor();
 
     const root = page.locator('html');
     await expect(root).toHaveAttribute('data-theme', theme);
     if (theme === 'light') await expect(root).toHaveClass(/(^|\s)light(\s|$)/);
     else await expect(root).not.toHaveClass(/(^|\s)light(\s|$)/);
 
-    const card = page.locator('.mktx .mkt-card').first();
+    const card = page.locator('.mktx .ds-card-stack').first();
     await expect(card).toHaveCSS('background-color', await resolved(page, '--bg-surface'));
 
     const primary = page.locator('.mktx .ds-btn.ds-primary').first();
@@ -63,7 +63,7 @@ test('the gallery card changes with the theme', async ({ page }) => {
   for (const theme of THEMES) {
     await page.addInitScript((t) => localStorage.setItem('dkg-theme', t), theme);
     await page.goto('dev/gallery');
-    const card = page.locator('.mktx .mkt-card').first();
+    const card = page.locator('.mktx .ds-card-stack').first();
     await card.waitFor();
     backgrounds.push(await card.evaluate((el) => getComputedStyle(el).backgroundColor));
   }

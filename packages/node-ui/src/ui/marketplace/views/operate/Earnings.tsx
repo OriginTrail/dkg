@@ -6,6 +6,8 @@
 // proof without which the chain pays nothing, who receives the reward, the
 // ended epochs, and what selling cost this epoch.
 import React, { useState } from 'react';
+import { Card } from '../../../components/ds/Card.js';
+import { Note } from '../../../components/ds/Note.js';
 import { copy } from '../../copy.generated.js';
 import { marketplaceApi } from '../../api/client.js';
 import { pendingApi } from '../../api/pending-client.js';
@@ -28,18 +30,18 @@ export function LandNotice({ receipts, value, onLanded }: { receipts: number; va
     marketplaceApi.landNow().then(onLanded).catch(setErr).finally(() => setBusy(false));
   };
   return (
-    <div className="mkt-notice" role="note" data-testid="mkt-earn-waiting">
+    <Note role="note" data-testid="mkt-earn-waiting">
       <span data-copy="earn.waiting">{copy('earn.waiting', { n: receipts, trac: fmtTrac(value) })}</span>
       <button type="button" className="ds-btn ds-sm" data-testid="mkt-earn-land" data-copy="operate.land.cta" disabled={busy} onClick={land}>{busy ? copy('state.working') : copy('operate.land.cta')}</button>
       {err ? <ErrorCard err={err} /> : null}
-    </div>
+    </Note>
   );
 }
 
 export function EarningsPanel({ stakingUrl }: { stakingUrl: string | null }): React.ReactElement {
   const e = useLoad(() => pendingApi.earnings());
-  if (e.err && !e.data) return <div className="ds-card mkt-card"><ErrorCard err={e.err} onRetry={e.reload} /></div>;
-  if (!e.data) return <div className="ds-card mkt-card mkt-muted" data-copy="state.loading">{copy('state.loading')}</div>;
+  if (e.err && !e.data) return <Card><ErrorCard err={e.err} onRetry={e.reload} /></Card>;
+  if (!e.data) return <Card className="mkt-muted" data-copy="state.loading">{copy('state.loading')}</Card>;
   const d: Earnings = e.data;
   const exportEnded = () => downloadCsv(`earnings-epochs-${d.ended.at(-1)?.epoch ?? ''}-${d.ended[0]?.epoch ?? ''}.csv`, csvOf(
     ['epoch', 'pool_trac', 'landed_trac', 'share_pct', 'reward_trac', 'operator_fee_trac', 'landing_gas_eth'],
@@ -47,7 +49,7 @@ export function EarningsPanel({ stakingUrl }: { stakingUrl: string | null }): Re
   ));
   return (
     <>
-      <div className="ds-card mkt-card" data-testid="mkt-earn-steps">
+      <Card data-testid="mkt-earn-steps">
         <div className="mkt-cardhead">
           <h2 data-copy="earn.title">{copy('earn.title', { n: d.epoch })}</h2>
           <span className="mkt-sec mkt-sm" data-copy="earn.estimate">{copy('earn.estimate', { t: relAt(d.endsAt) })}</span>
@@ -60,11 +62,11 @@ export function EarningsPanel({ stakingUrl }: { stakingUrl: string | null }): Re
           { key: 'earn.share', value: copy('earn.pct', { pct: pct(d.share.blendedBps) }), sub: copy('earn.share.sub', { pool: fmtTrac(d.pool.value) }) },
           { key: 'earn.reward', value: copy('ov.trac.about', { trac: fmtTrac(d.reward.value) }), sub: copy('earn.reward.sub'), tone: 'strong' },
         ]} />
-        {!d.proved && <div className="mkt-notice" role="note" data-testid="mkt-earn-noproof" data-copy="earn.noproof">{copy('earn.noproof', { n: d.epoch })}</div>}
+        {!d.proved && <Note role="note" data-testid="mkt-earn-noproof" data-copy="earn.noproof">{copy('earn.noproof', { n: d.epoch })}</Note>}
         <LandNotice receipts={d.waiting.receipts} value={d.waiting.value} onLanded={e.reload} />
-      </div>
+      </Card>
 
-      <div className="ds-card mkt-card" data-testid="mkt-earn-share">
+      <Card data-testid="mkt-earn-share">
         <h2 data-copy="earn.share.title">{copy('earn.share.title')}</h2>
         <div className="mkt-sharerow">
           <span data-copy="earn.byvalue">{copy('earn.byvalue')}</span><span className="mkt-figure">{copy('earn.pct', { pct: pct(d.share.byValueBps) })}</span>
@@ -81,9 +83,9 @@ export function EarningsPanel({ stakingUrl }: { stakingUrl: string | null }): Re
           <span className="mkt-muted mkt-xs" data-copy="earn.used.sub">{copy('earn.used.sub', { value: pct(10_000 - d.share.lambdaBps), weighted: pct(d.share.lambdaBps) })}</span>
         </div>
         <p className="mkt-muted mkt-xs" data-copy="earn.share.note">{copy('earn.share.note')}</p>
-      </div>
+      </Card>
 
-      <div className="ds-card mkt-card" data-testid="mkt-earn-split">
+      <Card data-testid="mkt-earn-split">
         <div className="mkt-cardhead">
           <h2 data-copy="earn.split">{copy('earn.split')}</h2>
           {stakingUrl && <a className="ds-btn" href={stakingUrl} target="_blank" rel="noreferrer" data-copy="start.staking">{copy('start.staking')}<ExternalMark /></a>}
@@ -93,9 +95,9 @@ export function EarningsPanel({ stakingUrl }: { stakingUrl: string | null }): Re
           { key: 'earn.delegators', value: copy('earn.delegators.value', { pct: pct(10_000 - d.operatorFeeBps), trac: fmtTrac(d.delegators.value) }) },
         ]} />
         <p className="mkt-muted mkt-xs" data-copy="earn.split.note">{copy('earn.split.note')}</p>
-      </div>
+      </Card>
 
-      <div className="ds-card mkt-card" data-testid="mkt-earn-ended">
+      <Card data-testid="mkt-earn-ended">
         <div className="mkt-cardhead">
           <h2 data-copy="operate.ended">{copy('operate.ended')}</h2>
           {d.ended.length > 0 && <button type="button" className="ds-btn" data-testid="mkt-earn-export" data-copy="ctl.export" onClick={exportEnded}>{copy('ctl.export')}</button>}
@@ -122,15 +124,15 @@ export function EarningsPanel({ stakingUrl }: { stakingUrl: string | null }): Re
             </table>
           </div>
         )}
-      </div>
+      </Card>
 
-      <div className="ds-card mkt-card" data-testid="mkt-earn-costs">
+      <Card data-testid="mkt-earn-costs">
         <h2 data-copy="earn.costs">{copy('earn.costs')}</h2>
         <Facts rows={[
           { key: 'earn.costs.landing', value: copy('earn.costs.landing.value', { n: d.costs.landing.batches, eth: d.costs.landing.gasEther }) },
           { key: 'earn.costs.offers', value: copy('earn.costs.offers.value', { n: d.costs.offers.extended, trac: fmtTrac(d.costs.offers.trac) }) },
         ]} />
-      </div>
+      </Card>
     </>
   );
 }

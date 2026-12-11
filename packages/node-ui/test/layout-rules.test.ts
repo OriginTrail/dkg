@@ -1,0 +1,126 @@
+// Layout rules (DESIGN.md, Checks): a card pads like a card, a table looks like a table, a
+// button like a button. The value checks can't see these, because a wrong value here is
+// usually a valid one somewhere else. The rules are in helpers/layout.ts.
+//
+// KNOWN holds what was off before the rules existed, and only gets shorter: a new mistake
+// fails, and so does a line that has been fixed but is still listed.
+import { describe, expect, it } from 'vitest';
+import { COPY } from '../src/ui/marketplace/copy.generated.js';
+import { bareButtons, buttonIcons, cardPadding, monoFigures, opacities, pageWidths, report, tables, type Finding, type Source } from './helpers/layout.js';
+import { read, uiFiles, where } from './helpers/source.js';
+import { KNOWN } from './layout-known.js';
+
+/** The UI's own styles and screens; not the reference page, test pages or sample data. */
+const ui: Source[] = uiFiles
+  .filter((f) => /\.(css|tsx)$/.test(f))
+  .map((f) => ({ file: where(f), text: '', path: f }))
+  .filter(({ file }) => !/^design-system|(^|\/)__|^mocks\//.test(file))
+  .map(({ file, path }) => ({ file, text: read(path) }));
+
+const copy: Readonly<Record<string, string>> = COPY;
+const RULES: Record<keyof typeof KNOWN, (sources: Source[]) => Finding[]> = {
+  cardPadding, tables, bareButtons, monoFigures, opacities, pageWidths,
+  buttonIcons: (sources) => buttonIcons(sources, copy),
+};
+const NAMES: Record<keyof typeof KNOWN, string> = {
+  cardPadding: 'cards and what sits inside them use the padding tokens',
+  tables: 'every table is a data-table',
+  bareButtons: 'every button takes its look from the system',
+  monoFigures: 'amounts, counts and times are not in the mono type',
+  opacities: 'fading uses the opacity token',
+  pageWidths: 'pages use the page widths',
+  buttonIcons: 'Retry and Refresh have the refresh icon, and no button has a typed plus or arrow',
+};
+
+/** How many times each id appears: the same mistake twice in a file is two, so a second one can't hide behind the first. */
+function count(list: readonly string[]): Map<string, number> {
+  const n = new Map<string, number>();
+  for (const id of list) n.set(id, (n.get(id) ?? 0) + 1);
+  return n;
+}
+
+describe('layout rules', () => {
+  for (const rule of Object.keys(RULES) as (keyof typeof KNOWN)[]) {
+    const found = RULES[rule](ui);
+    it(NAMES[rule], () => {
+      const left = count(KNOWN[rule]);
+      const fresh = found.filter(({ id }) => { const n = left.get(id) ?? 0; left.set(id, n - 1); return n <= 0; });
+      expect(fresh.map(report)).toEqual([]);
+    });
+    it(`${NAMES[rule]}: the list of known cases holds only open ones`, () => {
+      const open = count(found.map((f) => f.id));
+      const fixed = KNOWN[rule].filter((id) => { const n = open.get(id) ?? 0; open.set(id, n - 1); return n <= 0; });
+      expect(fixed, 'fixed: take these lines off layout-known.ts').toEqual([]);
+    });
+  }
+});
+
+it('a status tone is coloured only on its badge, so no other rule recolours every badge', () => {
+  const loose = ui.filter((s) => s.file.endsWith('.css')).flatMap((s) => [...s.text.matchAll(/(?:^|[\s,}])(\.ds-tone-[\w-]+)(?=[\s,{])/g)].map((m) => `${s.file}: ${m[1]}`));
+  expect(loose, 'use .ds-badge.ds-tone-… for a badge, or .ds-text-… for text').toEqual([]);
+});
+
+/** One file of each kind, so a rule that reads both sees both. */
+const page = (tsx: string, css = ''): Source[] => [{ file: 'page.tsx', text: `export const Page = () => <>${tsx}</>;` }, { file: 'page.css', text: css }];
+const ids = (findings: Finding[]) => findings.map((f) => f.id);
+
+describe('layout rules catch the mistake they are for', () => {
+  it('a card padded with a space token, though the space is on the scale', () => {
+    const css = '.offer { padding: var(--space-24); } .offer.flush { padding: 0; } .offer .text { padding: var(--space-4); }';
+    expect(ids(cardPadding(page('<div className="ds-card offer" />', css)))).toEqual(['page.css: .offer { padding: var(--space-24) }']);
+    expect(cardPadding(page('<div className="ds-card offer" />', '.offer { padding: var(--pad-card); }'))).toEqual([]);
+    expect(cardPadding(page('<div className="offer" />', css))).toEqual([]);
+  });
+
+  it('something inside a card padded like the card', () => {
+    expect(ids(cardPadding(page('<div className="ds-card-nested tip" />', '.tip { padding: var(--pad-card); }')))).toEqual(['page.css: .tip { padding: var(--pad-card) }']);
+    expect(cardPadding(page('<div className="ds-card-nested sort-menu" />', '.sort-menu { padding: var(--space-4); }'))).toEqual([]);
+  });
+
+  it('a padding put on <Card> or <Note>, which pad themselves', () => {
+    expect(ids(cardPadding(page('<Card className="gate" /><Note className="tip" />', '.gate { padding: var(--space-24); } .tip { padding: var(--space-4); } .gate:not(.ds-card-stack) { padding: var(--space-4); }')))).toHaveLength(2);
+  });
+
+  it('a table without the shared look', () => {
+    expect(ids(tables(page('<table className="rows" /><table className="data-table rows" />')))).toEqual(['page.tsx: <table rows>']);
+  });
+
+  it('a button with no shared class', () => {
+    expect(ids(bareButtons(page('<button className="seller">A</button><button>B</button><button className={on ? "ds-tab on" : "ds-tab"}>C</button>')))).toEqual(['page.tsx: <button seller>', 'page.tsx: <button>']);
+  });
+
+  it('an amount in the mono type, but not an identifier, nor a figure with its own class', () => {
+    const css = '.code { font-family: var(--font-mono); }';
+    expect(ids(monoFigures(page('<b className="code">{fmtTrac(x)} TRAC</b>', css)))).toEqual(['page.tsx: <b code>']);
+    expect(monoFigures(page('<b className="code">{fmtHex(x)}</b><p className="code">{id}<i className="fig">{fmtTrac(x)}</i></p>', css))).toEqual([]);
+  });
+
+  it('a faded row with its own opacity, but not a hidden one or an animation', () => {
+    const css = '.row.off { opacity: .6; } .tip { opacity: 0; } .ok { opacity: var(--opacity-disabled); } @keyframes in { 50% { opacity: .5; } }';
+    expect(ids(opacities(page('', css)))).toEqual(['page.css: .row.off { opacity: .6 }']);
+  });
+
+  it('a page with a width of its own', () => {
+    expect(ids(pageWidths(page('', '.frame { max-width: 1040px; } .field { max-width: 360px; } .ok { max-width: var(--page-max-narrow); }')))).toEqual(['page.css: .frame { max-width: 1040px }']);
+  });
+
+  it('Retry or Refresh without its icon, also when the words come from the text table', () => {
+    const table = { 'load.retry': 'Retry', 'load.now': 'Check now', 'state.working': 'Working…' };
+    const found = (tsx: string) => ids(buttonIcons(page(tsx), table));
+    expect(found('<button>Retry</button>')).toHaveLength(1);
+    expect(found("<button>{copy('load.retry')}</button>")).toEqual(['page.tsx: "Retry" without the refresh icon']);
+    expect(found("<Button>{busy ? copy('state.working') : copy('load.now')}</Button>")).toHaveLength(1);
+    expect(found("<button>{copy(busy ? 'state.working' : 'load.now')}</button>")).toHaveLength(1);
+    expect(found("<button><RefreshCw />{copy('load.retry')}</button><button>Reload page</button><button>Sign it again</button>")).toEqual([]);
+  });
+
+  it('a count that ends in a plus isn\'t a typed icon', () => {
+    expect(buttonIcons(page('<button>{n}{more ? "+" : ""} entities</button>'), {})).toEqual([]);
+  });
+
+  it('a plus or an arrow typed on a button', () => {
+    expect(ids(buttonIcons(page("<button>+ Add a buyer</button><button>{copy('next')}</button><button>A → B</button>"), { next: 'Continue →' }))).toEqual([
+      'page.tsx: "+ Add a buyer" typed on a button', 'page.tsx: "Continue →" typed on a button',
+    ]);
+  });
+});

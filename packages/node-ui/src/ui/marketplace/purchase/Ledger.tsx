@@ -4,6 +4,7 @@
 // gateway's recent calls, by key.
 import { Badge } from '../../components/ds/Badge.js';
 import React, { useState } from 'react';
+import { Card } from '../../components/ds/Card.js';
 import { copy } from '../copy.generated.js';
 import { marketplaceApi, needsNodeAdmin } from '../api/client.js';
 import type { Call, CatalogAnswer, ReconciliationAnswer } from '../api/types.js';
@@ -14,7 +15,7 @@ import { nameIn } from '../parts/names.js';
 export function Reconciliation({ catalog, epoch }: { catalog: CatalogAnswer; epoch: number }): React.ReactElement {
   const [asked, setAsked] = useState(epoch);
   return (
-    <div className="ds-card mkt-card" data-testid="mkt-reconciliation" data-epoch={asked}>
+    <Card data-testid="mkt-reconciliation" data-epoch={asked}>
       <div className="mkt-mhead">
         <h2 data-copy="recon.title">{copy('recon.title', { n: asked })}</h2>
         <span className="mkt-fchips">
@@ -27,7 +28,7 @@ export function Reconciliation({ catalog, epoch }: { catalog: CatalogAnswer; epo
       </div>
       <ReconciledRows key={asked} catalog={catalog} epoch={asked} />
       <div className="mkt-muted mkt-xs" data-copy="recon.note">{copy('recon.note')}</div>
-    </div>
+    </Card>
   );
 }
 
@@ -78,7 +79,7 @@ export function Activity({ catalog, calls, err }: { catalog: CatalogAnswer; call
   const shown = all.filter((c) => !keyFilter || c.keyId === keyFilter);
   const isCall = (id: string) => catalog.services.find((x) => x.serviceId === id)?.serviceClass === 'query';
   return (
-    <div className="ds-card mkt-card" data-testid="mkt-activity">
+    <Card data-testid="mkt-activity">
       <div className="mkt-mhead">
         <h2 data-copy="activity.title">{copy('activity.title')}</h2>
         <span className="mkt-fchips">
@@ -106,6 +107,6 @@ export function Activity({ catalog, calls, err }: { catalog: CatalogAnswer; call
       </div>
       {calls && shown.length === 0 && <div className="mkt-muted mkt-xs" data-copy="empty.activity">{copy('empty.activity')}</div>}
       <div className="mkt-muted mkt-xs" data-copy="activity.note">{copy('activity.note')}</div>
-    </div>
+    </Card>
   );
 }

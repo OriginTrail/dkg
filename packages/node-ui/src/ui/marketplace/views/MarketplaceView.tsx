@@ -6,6 +6,7 @@
 // seller's page what it offers and served; both lead to the Playground.
 // "Add to plan" hands the service to Plans, which saves it from the next epoch.
 import React, { useMemo, useState } from 'react';
+import { Card } from '../../components/ds/Card.js';
 import { Breadcrumbs } from '../../components/ds/Breadcrumbs.js';
 import { RefreshCw } from 'lucide-react';
 import { copy, type CopyKey } from '../copy.generated.js';
@@ -69,14 +70,14 @@ export function MarketplaceView(): React.ReactElement {
   if (cat.err && !catalog) {
     return (
       <MarketplacePage page="browse" state="error" clock="clock.note.browse">
-        <div className="ds-card mkt-card">
+        <Card>
           <div data-copy="catalog.error">{copy('catalog.error')}</div>
           <ErrorCard err={cat.err} onRetry={cat.reload} />
-        </div>
+        </Card>
       </MarketplacePage>
     );
   }
-  if (!catalog || !list) return <MarketplacePage page="browse" state="loading" clock="clock.note.browse"><div className="ds-card mkt-card mkt-muted" data-copy="state.loading">{copy('state.loading')}</div></MarketplacePage>;
+  if (!catalog || !list) return <MarketplacePage page="browse" state="loading" clock="clock.note.browse"><Card className="mkt-muted" data-copy="state.loading">{copy('state.loading')}</Card></MarketplacePage>;
 
   const budgetOf = (id: string) => budgets.find((b) => b.serviceId === id);
   const toList = () => { setSelected(null); setSeller(null); };
@@ -134,7 +135,7 @@ export function MarketplaceView(): React.ReactElement {
           </div>
           {cat.err ? <ErrorCard err={cat.err} onRetry={cat.reload} /> : null}
           {catalog.services.length === 0 && (
-            <div className="ds-card mkt-card mkt-muted" data-testid="mkt-catalog-empty"><span data-copy="catalog.empty.offers">{copy('catalog.empty.offers')}</span></div>
+            <Card className="mkt-muted" data-testid="mkt-catalog-empty"><span data-copy="catalog.empty.offers">{copy('catalog.empty.offers')}</span></Card>
           )}
 
           <section className="mkt-section" data-testid="mkt-models" aria-labelledby="mkt-models-h">
@@ -153,10 +154,10 @@ export function MarketplaceView(): React.ReactElement {
               <span className="mkt-muted mkt-sm" data-copy="browse.knowledge.sub">{copy('browse.knowledge.sub')}</span>
             </div>
             {!anyKnowledge && (
-              <div className="ds-card mkt-card" data-testid="mkt-knowledge-none">
+              <Card data-testid="mkt-knowledge-none">
                 <strong data-copy="browse.knowledge.none">{copy('browse.knowledge.none')}</strong>
                 <span className="mkt-muted mkt-sm" data-copy="browse.knowledge.none.body">{copy('browse.knowledge.none.body')}</span>
-              </div>
+              </Card>
             )}
             {anyKnowledge && (list.knowledge.length > 0
               ? <div className="mkt-grid">{list.knowledge.map(card)}</div>

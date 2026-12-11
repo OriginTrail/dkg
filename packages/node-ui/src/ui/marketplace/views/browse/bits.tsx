@@ -71,7 +71,7 @@ export function Standing({ offer, offers }: { offer: Offer; offers: Offer[] }): 
   const prices = offers.map((o) => BigInt(o.pricePerUnit));
   const min = prices.reduce((a, b) => (b < a ? b : a));
   const mine = BigInt(offer.pricePerUnit);
-  if (mine === min) return <span className="mkt-xs mkt-tone-success" data-copy="browse.standing.cheapest">{copy('browse.standing.cheapest', { n: offers.length })}</span>;
+  if (mine === min) return <span className="mkt-xs ds-text-success" data-copy="browse.standing.cheapest">{copy('browse.standing.cheapest', { n: offers.length })}</span>;
   const pct = min > 0n ? Number(((mine - min) * 1000n) / min) / 10 : 0;
   return <span className="mkt-muted mkt-xs" data-copy="browse.standing.over">{copy('browse.standing.over', { pct: Number.isInteger(pct) ? pct : pct.toFixed(1) })}</span>;
 }

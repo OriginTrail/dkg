@@ -7,6 +7,7 @@
 // its status, why, and the action that changes it; revoking says what it
 // stops first. Keys are the node admin's alone.
 import React, { useMemo, useState } from 'react';
+import { Card } from '../../components/ds/Card.js';
 import { Plus } from 'lucide-react';
 import { copy } from '../copy.generated.js';
 import { isMarketplaceAbsent, isMarketplaceOff, localAgents, marketplaceApi, needsNodeAdmin } from '../api/client.js';
@@ -72,11 +73,11 @@ export function AccessView(): React.ReactElement {
   if (keys.err && !keys.data) {
     return (
       <MarketplacePage page="access" state="error" clock="clock.note.access">
-        <div className="ds-card mkt-card"><div data-copy="empty.error">{copy('empty.error')}</div><ErrorCard err={keys.err} onRetry={keys.reload} /></div>
+        <Card><div data-copy="empty.error">{copy('empty.error')}</div><ErrorCard err={keys.err} onRetry={keys.reload} /></Card>
       </MarketplacePage>
     );
   }
-  if (!keys.data) return <MarketplacePage page="access" state="loading" clock="clock.note.access"><div className="ds-card mkt-card mkt-muted" data-copy="state.loading">{copy('state.loading')}</div></MarketplacePage>;
+  if (!keys.data) return <MarketplacePage page="access" state="loading" clock="clock.note.access"><Card className="mkt-muted" data-copy="state.loading">{copy('state.loading')}</Card></MarketplacePage>;
 
   // An older node, or one whose list cannot be read, shows no agents: every key is listed as an app's.
   const agentList = agents.data ?? [];
@@ -99,7 +100,7 @@ export function AccessView(): React.ReactElement {
       {made && <KeyOnce made={made.key} agent={made.agent} onDone={() => setMade(null)} />}
 
       {agentList.length > 0 && (
-        <div className="ds-card mkt-card" data-testid="mkt-agent-keys">
+        <Card data-testid="mkt-agent-keys">
           <div className="mkt-cardhead">
             <h2 data-copy="access.agents">{copy('access.agents')}</h2>
           </div>
@@ -108,10 +109,10 @@ export function AccessView(): React.ReactElement {
             <AgentRow key={a.id} agent={a} k={keyOf(a)} mix={keyOf(a) ? mixOf(keyOf(a)!.keyId) : null} plan={plan.data ?? null} epoch={epoch ?? 0}
               onMake={() => setForm({ agentId: a.id })} onRenew={renew} renewErr={renewErr} {...rowProps} />
           ))}
-        </div>
+        </Card>
       )}
 
-      <div className="ds-card mkt-card" data-testid="mkt-app-keys">
+      <Card data-testid="mkt-app-keys">
         <div className="mkt-cardhead">
           <h2 data-copy={agentList.length > 0 ? 'access.apps' : 'access.keys'}>{copy(agentList.length > 0 ? 'access.apps' : 'access.keys')}</h2>
           <button type="button" className="ds-btn" data-testid="mkt-mint-open" data-copy="access.mint" aria-expanded={!!form && form.agentId === ''} onClick={() => setForm((f) => (f && f.agentId === '' ? null : { agentId: '' }))}><Plus size={14} aria-hidden="true" />{copy('access.mint')}</button>
@@ -122,7 +123,7 @@ export function AccessView(): React.ReactElement {
         {appKeys.map((k) => <AppKeyRow key={k.keyId} k={k} mix={mixOf(k.keyId)} onMake={() => setForm({ agentId: '' })} {...rowProps} />)}
         {keys.data.keys.some((k) => reservedOf(k) > 0n) && <p className="mkt-muted mkt-xs" data-testid="mkt-reserved-note" data-copy="access.reserved.note">{copy('access.reserved.note')}</p>}
         <p className="mkt-muted mkt-xs" data-copy="access.revoke">{copy('access.revoke')}</p>
-      </div>
+      </Card>
     </MarketplacePage>
   );
 }

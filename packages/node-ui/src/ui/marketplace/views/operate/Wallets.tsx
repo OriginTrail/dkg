@@ -5,6 +5,8 @@
 // an operational wallet is warned about: landings and offers can spend what
 // the plan needs, and the other way round.
 import React from 'react';
+import { Card } from '../../../components/ds/Card.js';
+import { Note } from '../../../components/ds/Note.js';
 import { Badge } from '../../../components/ds/Badge.js';
 import { copy, type CopyKey } from '../../copy.generated.js';
 import { pendingApi } from '../../api/pending-client.js';
@@ -12,7 +14,7 @@ import type { NodeWallet, WalletRole } from '../../api/pending-types.js';
 import { fmtHex, fmtTrac } from '../../amounts.js';
 import { ErrorCard, useLoad } from '../../shared.js';
 import { useMarketplaceNav } from '../../navigation.js';
-import { ItemRow, type Tone } from '../../parts/Item.js';
+import { ItemRow, type ItemTone as Tone } from '../../../components/ds/ItemRow.js';
 import { CopyButton } from '../../parts/CopyButton.js';
 
 const ROLE_KEY: Record<WalletRole, CopyKey> = {
@@ -40,8 +42,8 @@ export function WalletsPanel(): React.ReactElement {
   const r = useLoad(() => pendingApi.readiness());
   const s = useLoad(() => pendingApi.schedule());
   const go = useMarketplaceNav();
-  if (w.err && !w.data) return <div className="ds-card mkt-card"><ErrorCard err={w.err} onRetry={w.reload} /></div>;
-  if (!w.data) return <div className="ds-card mkt-card mkt-muted" data-copy="state.loading">{copy('state.loading')}</div>;
+  if (w.err && !w.data) return <Card><ErrorCard err={w.err} onRetry={w.reload} /></Card>;
+  if (!w.data) return <Card className="mkt-muted" data-copy="state.loading">{copy('state.loading')}</Card>;
   const offerCost = BigInt(r.data?.offerCost ?? '0');
   const each = s.data?.steps.find((x) => x.state === 'scheduled')?.each;
   const perEpoch = each ? BigInt(each) : null;
@@ -50,14 +52,14 @@ export function WalletsPanel(): React.ReactElement {
   const operational = w.data.wallets.filter((x) => x.roles.includes('operational'));
   const offersBlocked = offerCost > 0n && operational.length > 0 && !operational.some((x) => BigInt(x.eth) > 0n && BigInt(x.trac) >= offerCost);
   return (
-    <div className="ds-card mkt-card" data-testid="mkt-wallets">
+    <Card data-testid="mkt-wallets">
       <h2 data-copy="op.wallets">{copy('op.wallets')}</h2>
       <p className="mkt-muted mkt-xs" data-copy="wallets.intro">{copy('wallets.intro')}</p>
       {shared && (
-        <div className="mkt-notice" role="note" data-testid="mkt-wallets-shared" data-copy="wallets.shared">{copy('wallets.shared', { wallet: fmtHex(shared.address) })}</div>
+        <Note role="note" data-testid="mkt-wallets-shared" data-copy="wallets.shared">{copy('wallets.shared', { wallet: fmtHex(shared.address) })}</Note>
       )}
       {offersBlocked && (
-        <div className="mkt-notice" role="note" data-testid="mkt-wallets-offers" data-copy="wallets.offers.none">{copy('wallets.offers.none', { cost: fmtTrac(offerCost) })}</div>
+        <Note role="note" data-testid="mkt-wallets-offers" data-copy="wallets.offers.none">{copy('wallets.offers.none', { cost: fmtTrac(offerCost) })}</Note>
       )}
       {w.data.wallets.map((x) => {
         const v = verdict(x, offerCost, perEpoch);
@@ -77,6 +79,6 @@ export function WalletsPanel(): React.ReactElement {
         );
       })}
       <p className="mkt-muted mkt-xs" data-copy="wallets.fund">{copy('wallets.fund')}</p>
-    </div>
+    </Card>
   );
 }

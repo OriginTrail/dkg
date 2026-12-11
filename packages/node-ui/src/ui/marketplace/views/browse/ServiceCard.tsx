@@ -3,6 +3,7 @@
 // epoch's budget has left for it, or "Add to plan". A knowledge card names
 // its graph and whether it is a saved query or a program.
 import React from 'react';
+import { Card } from '../../../components/ds/Card.js';
 import { AlertTriangle, CheckCircle2 } from 'lucide-react';
 import { copy } from '../../copy.generated.js';
 import type { Budget, Fx, Service } from '../../api/types.js';
@@ -27,7 +28,7 @@ export function ServiceCard({ service: s, fx, budget, onPlan, onOpen, onAdd }: {
   const ceiling = budget ? atCeiling(budget) : false;
   const kind = knowledge ? (s.call?.kind === 'graph-operation' ? 'browse.kind.program' : 'browse.kind.query') : 'catalog.cardtype.text';
   return (
-    <div className={`ds-card mkt-card mkt-mcard${off ? ' off' : ''}`} role="button" tabIndex={0} data-testid={`mkt-card-${s.serviceId}`} data-available={!off}
+    <Card className={`mkt-mcard${off ? ' off' : ''}`} role="button" tabIndex={0} data-testid={`mkt-card-${s.serviceId}`} data-available={!off}
       data-kind={knowledge ? 'knowledge' : 'model'} onClick={onOpen} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onOpen(); } }}>
       <h3 title={knowledge ? s.call?.target ?? s.label : s.label} data-copy="_data">{serviceName(s)}</h3>
       <div className="mkt-mhead">
@@ -39,12 +40,12 @@ export function ServiceCard({ service: s, fx, budget, onPlan, onOpen, onAdd }: {
       <UnitPrice price={s.priceMin} unit={unitOf(s)} fx={fx} from={s.priceMin !== s.priceMax} />
       <div className="mkt-mhead">
         {s.covered && ceiling && (
-          <span className="mkt-fork mkt-tone-warning mkt-sm" data-testid={`mkt-ceiling-${s.serviceId}`} data-copy="browse.ceiling">
+          <span className="mkt-fork ds-text-warning mkt-sm" data-testid={`mkt-ceiling-${s.serviceId}`} data-copy="browse.ceiling">
             <AlertTriangle size={14} aria-hidden /> {copy('browse.ceiling')}
           </span>
         )}
         {s.covered && !ceiling && (
-          <span className="mkt-fork mkt-tone-success mkt-sm" data-testid={`mkt-covered-${s.serviceId}`} data-copy="catalog.covered">
+          <span className="mkt-fork ds-text-success mkt-sm" data-testid={`mkt-covered-${s.serviceId}`} data-copy="catalog.covered">
             <CheckCircle2 size={14} aria-hidden /> {copy('catalog.covered', { trac: fmtTrac(s.covered.left) })}
           </span>
         )}
@@ -55,6 +56,6 @@ export function ServiceCard({ service: s, fx, budget, onPlan, onOpen, onAdd }: {
         )}
       </div>
       {off && <div className="mkt-muted mkt-xs" data-copy="catalog.unavailable.all">{copy('catalog.unavailable.all')}</div>}
-    </div>
+    </Card>
   );
 }

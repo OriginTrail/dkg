@@ -3,6 +3,7 @@
 // extend, change), each from the next epoch on. Nothing here pays for the
 // running epoch.
 import React, { useState } from 'react';
+import { Card } from '../../../components/ds/Card.js';
 import { Badge } from '../../../components/ds/Badge.js';
 import { copy, type CopyKey } from '../../copy.generated.js';
 import { pendingApi } from '../../api/pending-client.js';
@@ -66,7 +67,7 @@ export function PayNext({ catalog, next, plan, planUnknown, schedule, scheduleEr
     : s.state === 'scheduled' ? <Badge tone="neutral" data-copy="next.state.scheduled">{copy('next.state.scheduled')}</Badge>
       : s.state === 'refused' ? <Badge tone="danger" data-copy="next.state.refused">{copy('next.state.refused')}</Badge> : null);
   return (
-    <div className="ds-card mkt-card" data-testid="mkt-next-epoch" data-funded={!!next}>
+    <Card data-testid="mkt-next-epoch" data-funded={!!next}>
       <div className="mkt-cardhead">
         <h2 data-copy="next.title.pay">{copy('next.title.pay')}</h2>
         <span className="mkt-fork">
@@ -118,6 +119,6 @@ export function PayNext({ catalog, next, plan, planUnknown, schedule, scheduleEr
       {topUpLimit !== null && <div className="mkt-muted mkt-xs" data-testid="mkt-plan-topups" data-copy="plan.topups">{copy('plan.topups', { times: topUpLimit })}</div>}
       {saved && <div className="mkt-yours" role="status" data-testid="mkt-plan-changed" data-copy={saved.key}>{copy(saved.key, saved.vars)}</div>}
       {err ? <ErrorCard err={err} /> : null}
-    </div>
+    </Card>
   );
 }

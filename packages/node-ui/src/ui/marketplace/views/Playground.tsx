@@ -9,6 +9,7 @@
 // it cost; at the soft ceiling, the fork inline: top up, or wait for the next
 // epoch.
 import React, { useEffect, useRef, useState } from 'react';
+import { Card } from '../../components/ds/Card.js';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { copy } from '../copy.generated.js';
 import { isMarketplaceError, marketplaceApi, marketplaceGateway, needsNodeAdmin, nodeTakes, type ChatRequest } from '../api/client.js';
@@ -174,16 +175,16 @@ export function Playground({ catalog, names = new Map() }: { catalog: CatalogAns
   const topUp = (id: string) => { askPlans({ kind: 'top-up', serviceId: id }); go('plans'); };
   const addToPlan = (id: string) => { askPlans({ kind: 'compose', serviceId: id }); go('plans', 'epoch'); };
 
-  if (subs.err && !subs.data) return <div className="ds-card mkt-card" data-testid="mkt-playground" data-state="error"><ErrorCard err={subs.err} onRetry={subs.reload} /></div>;
-  if (!subs.data) return <div className="ds-card mkt-card mkt-muted" data-testid="mkt-playground" data-state="loading" data-copy="state.loading">{copy('state.loading')}</div>;
+  if (subs.err && !subs.data) return <Card data-testid="mkt-playground" data-state="error"><ErrorCard err={subs.err} onRetry={subs.reload} /></Card>;
+  if (!subs.data) return <Card className="mkt-muted" data-testid="mkt-playground" data-state="loading" data-copy="state.loading">{copy('state.loading')}</Card>;
   if (!current || budgets.length === 0) {
     return (
-      <div className="ds-card mkt-card" data-testid="mkt-playground" data-state="no-plan">
+      <Card data-testid="mkt-playground" data-state="no-plan">
         <div data-copy="play.nosub">{copy('play.nosub')}</div>
         <div className="mkt-fork">
           <button type="button" className="ds-btn ds-primary" data-testid="mkt-play-fund" data-copy="play.fund.cta" onClick={fund}>{copy('play.fund.cta')}</button>
         </div>
-      </div>
+      </Card>
     );
   }
   if (keyErr) return <div data-testid="mkt-playground" data-state="admin"><AdminCard what="admin.playground" /></div>;
@@ -229,7 +230,7 @@ export function Playground({ catalog, names = new Map() }: { catalog: CatalogAns
   );
 
   return (
-    <div className="ds-card mkt-card" data-testid="mkt-playground" data-mode={knowledge ? 'call' : 'chat'}>
+    <Card data-testid="mkt-playground" data-mode={knowledge ? 'call' : 'chat'}>
       <div className="mkt-mhead">
         <span className="mkt-sec mkt-sm" data-copy="play.epoch">{copy('play.epoch', { n: current.epoch, t: relAt(current.endsAt) })}</span>
       </div>
@@ -322,6 +323,6 @@ export function Playground({ catalog, names = new Map() }: { catalog: CatalogAns
       <span className="mkt-muted mkt-xs" data-testid="mkt-play-key" data-copy={!keyId ? 'play.key.first' : keySpent ? 'play.key.spent' : 'play.key.note'}>
         {!keyId ? copy('play.key.first') : keySpent ? copy('play.key.spent', { key: keyId }) : copy('play.key.note', { key: keyId })}
       </span>
-    </div>
+    </Card>
   );
 }

@@ -6,6 +6,7 @@
 // run says what it would cost and what it would refuse. Nothing here is sent
 // to a seller.
 import React from 'react';
+import { Card } from '../../components/ds/Card.js';
 import { copy } from '../copy.generated.js';
 import { needsNodeAdmin } from '../api/client.js';
 import type { CatalogAnswer, Funding, FundingRequest, Fx, Offer, Preview, Service, ServiceRequest, SourceRequest } from '../api/types.js';
@@ -139,7 +140,7 @@ export function Composer({ catalog, funding, draft, onChange, fundsEpoch, endsAt
   const sourceKey = draft.source.kind === 'wallet' ? 'wallet' : draft.source.accountId;
 
   return (
-    <div className="ds-card mkt-card" data-testid="mkt-composer">
+    <Card data-testid="mkt-composer">
       <h2 data-copy="composer.title">{copy('composer.title')}</h2>
 
       {fundsEpoch && (
@@ -245,6 +246,6 @@ export function Composer({ catalog, funding, draft, onChange, fundsEpoch, endsAt
       )}
       {!fundsEpoch && <p className="mkt-muted mkt-xs" data-testid="mkt-cap-note" data-copy="composer.cap.note">{copy('composer.cap.note')}</p>}
       <p className="mkt-muted mkt-xs" data-copy={fundsEpoch ? 'composer.note' : 'composer.note.plan'}>{copy(fundsEpoch ? 'composer.note' : 'composer.note.plan')}</p>
-    </div>
+    </Card>
   );
 }

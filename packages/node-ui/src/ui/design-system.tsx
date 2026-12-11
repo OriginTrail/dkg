@@ -25,6 +25,11 @@ import { StateMatrix } from './design-system-states.js';
 import { PageHeader } from './components/ds/PageHeader.js';
 import { Breadcrumbs } from './components/ds/Breadcrumbs.js';
 import { StatTile } from './components/ds/StatTile.js';
+import { Card } from './components/ds/Card.js';
+import { ItemRow } from './components/ds/ItemRow.js';
+import { Facts } from './components/ds/Facts.js';
+import { Note } from './components/ds/Note.js';
+import { ErrorNote } from './components/ds/ErrorNote.js';
 import { ExternalMark } from './components/ds/ExternalMark.js';
 
 type Theme = 'dark' | 'light';
@@ -333,6 +338,16 @@ const App: React.FC = () => {
           <StatTile label="Total connections" value="1,284" sub="Stat tile: label, value, optional line of context" />
           <StatTile label="Relayed" value="36" />
         </div>
+        <Card>
+          <h3>A card of rows</h3>
+          <ItemRow tone="success" title={<strong>Answer questions</strong>} status={<Badge tone="success">Ready</Badge>} actions={<Button>Edit</Button>}>
+            <span>Runs on this node</span>
+          </ItemRow>
+          <ItemRow tone="danger" title={<strong>Summarise documents</strong>} reason="The last check failed at 10:33." actions={<Button><RefreshCw size={14} aria-hidden="true" />Check now</Button>} />
+          <Facts rows={[{ id: 'stake', label: 'Stake', value: '50,000 TRAC' }, { id: 'fee', label: 'Operator fee', value: '10%' }]} />
+          <Note>Add TRAC to keep this going. <Button size="sm">Add TRAC</Button></Note>
+          <ErrorNote onRetry={() => undefined}>Couldn't reach the node.</ErrorNote>
+        </Card>
       </Section>
 
       <Section id="toggle" title="Toggle" lead="An on/off setting that takes effect straight away.">

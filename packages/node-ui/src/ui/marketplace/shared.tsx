@@ -3,7 +3,8 @@
 // its off and admin-needed states, one loader hook, relative times, seller
 // names. Going to another page or sub-page is navigation.ts.
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { RetryButton } from '../components/ds/RetryButton.js';
+import { Card } from '../components/ds/Card.js';
+import { ErrorNote } from '../components/ds/ErrorNote.js';
 import { Check, ChevronDown, ChevronRight, X } from 'lucide-react';
 import { copy, type CopyKey } from './copy.generated.js';
 import { isMarketplaceError } from './api/client.js';
@@ -69,7 +70,7 @@ const PAGES = {
 export function MarketplacePage({ page, state, clock, children }: { page: keyof typeof PAGES; state: string; clock?: CopyKey; children: React.ReactNode }): React.ReactElement {
   const p = PAGES[page];
   return (
-    <div className="mkt-frame" data-testid={p.testId} data-state={state}>
+    <div className="ds-page ds-page-narrow mkt-frame" data-testid={p.testId} data-state={state}>
       <FixtureBanner />
       <PageHeader title={'title' in p ? copy(p.title) : p.page.label} description={copy(p.desc)} />
       <EpochClock note={clock} />
@@ -190,22 +191,19 @@ export function ErrorCard({ err, onRetry, always = false, retryTestId, children 
   const d = describeError(err);
   const [open, setOpen] = useState(false);
   return (
-    <div className="mkt-error" data-testid="mkt-error-card" data-code={d.code ?? ''}>
-      <div className="mkt-errcard" role="alert">
-        <div className="mkt-errcard-line" data-copy={d.copyKey}>{d.message}</div>
-        {d.retryAfter != null && <div className="mkt-muted mkt-xs" data-copy="err.retry.after">{copy('err.retry.after', { n: d.retryAfter })}</div>}
-        {children}
-        {(d.code || d.detail) && (
-          <div className="mkt-fork">
-            <button type="button" className="ds-btn ds-link" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
-              {open ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}<span data-copy="err.code">{copy('err.code')}</span>{' '}<span className="mkt-mono" data-copy="_data">{d.code ?? '—'}</span>
-            </button>
-          </div>
-        )}
-        {open && d.detail && <div className="mkt-muted mkt-xs mkt-mono" data-copy="_data">{d.detail}</div>}
-      </div>
-      {onRetry && (always || d.retryable) && <div className="ds-retry-row" data-copy="ctl.retry"><RetryButton onClick={onRetry} data-testid={retryTestId} /></div>}
-    </div>
+    <ErrorNote data-testid="mkt-error-card" data-code={d.code ?? ''} onRetry={always || d.retryable ? onRetry : undefined} retryTestId={retryTestId}>
+      <div className="mkt-errcard-line" data-copy={d.copyKey}>{d.message}</div>
+      {d.retryAfter != null && <div className="mkt-muted mkt-xs" data-copy="err.retry.after">{copy('err.retry.after', { n: d.retryAfter })}</div>}
+      {children}
+      {(d.code || d.detail) && (
+        <div className="mkt-fork">
+          <button type="button" className="ds-btn ds-link" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
+            {open ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}<span data-copy="err.code">{copy('err.code')}</span>{' '}<span className="mkt-mono" data-copy="_data">{d.code ?? '—'}</span>
+          </button>
+        </div>
+      )}
+      {open && d.detail && <div className="mkt-muted mkt-xs mkt-mono" data-copy="_data">{d.detail}</div>}
+    </ErrorNote>
   );
 }
 
@@ -216,20 +214,20 @@ export function ErrorCard({ err, onRetry, always = false, retryTestId, children 
 export function OffCard({ selling = false, absent = false, testId }: { selling?: boolean; absent?: boolean; testId?: string }): React.ReactElement {
   const k = absent ? 'off.absent' : selling ? 'off.seller' : 'off.buyer';
   return (
-    <div className="ds-card mkt-card mkt-seatcard" data-testid={testId ?? 'mkt-off'}>
+    <Card className="mkt-seatcard" data-testid={testId ?? 'mkt-off'}>
       <h2 data-copy={`${k}.title`}>{copy(`${k}.title`)}</h2>
       <p className="mkt-sec mkt-sm" data-copy={`${k}.body`}>{copy(`${k}.body`)}</p>
-    </div>
+    </Card>
   );
 }
 
 /** A surface that needs the node-admin token, opened with another one. */
 export function AdminCard({ what }: { what: CopyKey }): React.ReactElement {
   return (
-    <div className="ds-card mkt-card mkt-seatcard" data-testid="mkt-admin-needed">
+    <Card className="mkt-seatcard" data-testid="mkt-admin-needed">
       <h2 data-copy="admin.title">{copy('admin.title')}</h2>
       <p className="mkt-sec mkt-sm" data-copy={what}>{copy(what)}</p>
-    </div>
+    </Card>
   );
 }
 

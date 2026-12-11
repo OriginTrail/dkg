@@ -7,6 +7,7 @@
 // be out of date, and can be signed again. Using an account a browser wallet
 // owns is in WalletGrant.tsx.
 import React, { useState } from 'react';
+import { Card } from '../../../components/ds/Card.js';
 import { Plus } from 'lucide-react';
 import { Badge } from '../../../components/ds/Badge.js';
 import { copy, type CopyKey } from '../../copy.generated.js';
@@ -167,7 +168,7 @@ export function GrantsPanel({ ownedAccounts, epoch }: { ownedAccounts: string[];
   const askedKey = (x: ConsentSigned) => (x.state === 'added' ? 'grants.asked.added' : x.state === 'stale' ? 'grants.asked.stale' : 'grants.asked.waiting');
   return (
     <>
-      <div className="ds-card mkt-card" data-testid="mkt-grants-given">
+      <Card data-testid="mkt-grants-given">
         <div className="mkt-cardhead">
           <h2 data-copy="grants.given">{copy('grants.given')}</h2>
           {ownedAccounts.length > 0 && !form && <button type="button" className="ds-btn" data-testid="mkt-grant-add" data-copy="grants.add" onClick={() => setForm({})}><Plus size={14} aria-hidden="true" />{copy('grants.add')}</button>}
@@ -213,9 +214,9 @@ export function GrantsPanel({ ownedAccounts, epoch }: { ownedAccounts: string[];
         )}
         {err ? <ErrorCard err={err} /> : null}
         <p className="mkt-muted mkt-xs" data-copy="grants.given.note">{copy('grants.given.note')}</p>
-      </div>
+      </Card>
 
-      <div className="ds-card mkt-card" data-testid="mkt-grants-asked">
+      <Card data-testid="mkt-grants-asked">
         <h2 data-copy="grants.asked">{copy('grants.asked')}</h2>
         {a.data && !asked && <div className="mkt-muted mkt-sm" data-testid="mkt-asked-absent" data-copy="grants.asked.absent">{copy('grants.asked.absent')}</div>}
         {asked && asked.length === 0 && <div className="mkt-muted mkt-sm" data-copy="grants.asked.none">{copy('grants.asked.none')}</div>}
@@ -240,7 +241,7 @@ export function GrantsPanel({ ownedAccounts, epoch }: { ownedAccounts: string[];
             </span>
           </div>
         ))}
-      </div>
+      </Card>
     </>
   );
 }

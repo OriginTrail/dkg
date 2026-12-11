@@ -10,7 +10,7 @@ import { copy } from '../../copy.generated.js';
 import type { Key, KeyAgent, Plan } from '../../api/types.js';
 import { fmtTrac, pctOf } from '../../amounts.js';
 import { ErrorCard, relAt } from '../../shared.js';
-import { ItemRow, type Tone } from '../../parts/Item.js';
+import { ItemRow, type ItemTone as Tone } from '../../../components/ds/ItemRow.js';
 import { DestructiveAction } from '../../parts/Confirm.js';
 
 /** What a key holds for calls not yet settled; a node from before reserved values answers without one. */

@@ -415,6 +415,63 @@ body.light .ds-seg-item[aria-pressed="true"] {
 .ds-card { border-radius: var(--radius-card); }
 .ds-card-nested { border-radius: var(--radius-nested); }
 
+/* A card of headings, text, rows and forms (<Card>): it owns its padding and the space
+   between its parts. A card whose header or table reaches its edges is a plain ds-card. */
+.ds-card-stack {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-16); padding: var(--pad-card);
+  border: 1px solid var(--border-subtle); background: var(--bg-surface);
+}
+.ds-card-stack :is(h2, h3) { margin: 0; }
+.ds-card-stack h2 { font-size: var(--fs-title); }
+.ds-card-stack h3 { font-size: var(--fs-body); }
+
+/* A row with its status, the reason and the action that fixes it (<ItemRow>). */
+.ds-item {
+  display: grid; grid-template-columns: auto 1fr auto; gap: var(--space-12); align-items: start;
+  padding: var(--space-16) 0; border-top: 1px solid var(--border-subtle); font-size: var(--fs-control);
+}
+/* In a card, the card's gap is the space under the row, so a line sits midway between two rows. */
+.ds-card-stack > .ds-item { padding-bottom: 0; }
+.ds-item-mark { display: inline-flex; padding-top: var(--space-2); }
+.ds-item-main { display: grid; gap: var(--space-4); min-width: 0; }
+.ds-item-main > .ds-link { justify-self: start; }
+.ds-item-title { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-8); }
+.ds-item-status { display: inline-flex; flex-wrap: wrap; gap: var(--space-8); align-items: center; }
+.ds-item-reason { font-size: var(--fs-label); }
+.ds-item-actions { display: flex; flex-wrap: wrap; gap: var(--space-8); justify-content: flex-end; }
+.ds-text-success { color: var(--text-success); }
+.ds-text-warning { color: var(--text-warning); }
+.ds-text-danger { color: var(--text-danger); }
+.ds-text-pending, .ds-text-neutral { color: var(--text-tertiary); }
+/* Too narrow for a column of buttons: they go under the text they belong to. */
+@media (max-width: 600px) {
+  .ds-item { grid-template-columns: auto minmax(0, 1fr); }
+  .ds-item-actions { grid-column: 2; justify-content: flex-start; }
+}
+.v10-center-content[data-narrow] .ds-item { grid-template-columns: auto minmax(0, 1fr); }
+.v10-center-content[data-narrow] .ds-item-actions { grid-column: 2; justify-content: flex-start; }
+
+/* Label and value rows (<Facts>). */
+.ds-facts { display: grid; margin: 0; }
+.ds-fact {
+  display: flex; justify-content: space-between; gap: var(--space-16);
+  padding: var(--space-12) 0; border-top: 1px solid var(--border-subtle); font-size: var(--fs-control);
+}
+.ds-fact:last-child { padding-bottom: 0; }
+.ds-card-stack > .ds-facts:first-child > .ds-fact:first-child { border-top: 0; padding-top: 0; }
+.ds-fact dt { margin: 0; color: var(--text-tertiary); }
+.ds-fact dd { margin: 0; text-align: right; color: var(--text-primary); }
+
+/* A note (<Note>): a soft border on a light fill. <ErrorNote> puts Retry below one. */
+.ds-note {
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-8);
+  padding: var(--pad-nested); border: 1px solid var(--warning-border); background: var(--warning-bg); font-size: var(--fs-control);
+}
+.ds-note-stack { display: grid; align-items: stretch; }
+.ds-note-danger { border-color: var(--danger-border); background: var(--danger-bg); }
+.ds-note-success { border-color: var(--success-border); background: var(--success-bg); }
+.ds-error-note { display: grid; gap: var(--space-8); }
+
 /* ══ Inputs ════════════════════════════════════════════════════════════
    Text fields, selects and textareas: 6px corners like buttons, the same
    heights as the buttons beside them (32 default, 24 compact), 12px text,

@@ -45,7 +45,7 @@ describe('marketplace Overview', () => {
     const c = await render(overview());
     await waitForText(c, 'is at its soft ceiling');
     const needs = byTestId(c, 'mkt-ov-needs')!;
-    expect(needs.querySelectorAll('.mkt-item')).toHaveLength(3);
+    expect(needs.querySelectorAll('.ds-item')).toHaveLength(3);
     expect(text(c, 'mkt-ov-alert-budget-ceiling')).toContain('llama-3.1-8b-instruct is at its soft ceiling.');
     expect(text(c, 'mkt-ov-alert-offer-unlisted')).toContain('No operational wallet holds the TRAC to publish its offer.');
     expect(text(c, 'mkt-ov-alert-backend-down')).toContain('Nothing is charged for calls it does not serve.');

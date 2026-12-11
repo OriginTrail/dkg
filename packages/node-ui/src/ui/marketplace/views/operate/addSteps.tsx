@@ -3,6 +3,8 @@
 // call, describe it, price it, and preview the buyer's card. AddService.tsx
 // holds the draft and the List step.
 import React from 'react';
+import { Note } from '../../../components/ds/Note.js';
+import { Card } from '../../../components/ds/Card.js';
 import { Badge } from '../../../components/ds/Badge.js';
 import { copy, type CopyKey } from '../../copy.generated.js';
 import type { CallParameter, SellableAnswer, SellableOperation, SellableQuery, SellerService, TestCallResult } from '../../api/pending-types.js';
@@ -167,12 +169,12 @@ export function TestStep({ d, set, parameters, result, busy, onTest }: {
         <button type="button" className="ds-btn" data-testid="mkt-add-test-run" data-copy="add.test.run" disabled={busy} onClick={onTest}>{busy ? copy('state.working') : copy('add.test.run')}</button>
       </div>
       {result && (
-        <div className={result.ok ? 'mkt-notice mkt-notice--ok' : 'mkt-errcard'} role="status" data-testid="mkt-add-test-result" data-ok={result.ok}>
+        <Note tone={result.ok ? 'success' : 'danger'} stack={!result.ok} role="status" data-testid="mkt-add-test-result" data-ok={result.ok}>
           <strong data-copy={result.ok ? 'add.test.ok' : 'add.test.failed'}>
             {copy(result.ok ? 'add.test.ok' : 'add.test.failed', { ms: result.latencyMs.toLocaleString('en-US'), size: sizeText(result) })}
           </strong>
           {result.ok ? <span className="mkt-mono mkt-xs" data-copy="_data">{result.sample}</span> : <span className="mkt-xs" data-copy="_data">{result.problem}</span>}
-        </div>
+        </Note>
       )}
     </div>
   );
@@ -255,7 +257,7 @@ export function PreviewStep({ d, name, sellers, provenance }: { d: AddDraft; nam
   return (
     <div className="mkt-flow" data-testid="mkt-add-preview">
       <p className="mkt-sec mkt-sm" data-copy="add.preview.body">{copy('add.preview.body')}</p>
-      <div className="ds-card mkt-card mkt-mcard mkt-preview-card">
+      <Card className="mkt-mcard mkt-preview-card">
         <h3 data-copy="_data">{name}</h3>
         <div className="mkt-mhead">
           <span className="mkt-sec mkt-sm" data-copy="add.preview.meta">
@@ -264,7 +266,7 @@ export function PreviewStep({ d, name, sellers, provenance }: { d: AddDraft; nam
           {d.kind === 'model' && <Badge tone="neutral" data-copy={provenance === 'weights-pinned' ? 'prov.pinned' : 'prov.claimed'}>{copy(provenance === 'weights-pinned' ? 'prov.pinned' : 'prov.claimed')}</Badge>}
         </div>
         <span className="mkt-figure mkt-sec" data-copy="add.preview.price">{copy('add.preview.price', { price: priceText(wei, unit) })}</span>
-      </div>
+      </Card>
     </div>
   );
 }

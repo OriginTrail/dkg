@@ -25,10 +25,9 @@ export function DestructiveAction({ label, consequence, vars = {}, confirm, onCo
   tone?: 'danger' | 'secondary';
 }): React.ReactElement {
   const [open, setOpen] = useState(false);
-  const cls = tone === 'danger' ? 'ds-btn ds-danger' : 'ds-btn';
   if (!open) {
     return (
-      <button type="button" className={cls} data-testid={testId} data-copy={label} disabled={busy} onClick={() => setOpen(true)}>
+      <button type="button" className={tone === 'danger' ? 'ds-btn ds-danger' : 'ds-btn'} data-testid={testId} data-copy={label} disabled={busy} onClick={() => setOpen(true)}>
         {busy ? copy('state.working') : copy(label, vars)}
       </button>
     );
