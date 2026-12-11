@@ -56,9 +56,12 @@ api_call() {
   if [ "$method" = "POST" ] && [[ "$path" == /api/knowledge-assets/*/vm/publish ]]; then
     BODY="$data" node -e '
       const body = JSON.parse(process.env.BODY);
+      const calls = require("fs").readFileSync(process.env.CALLS_FILE, "utf8").trim().split("\n").map(JSON.parse);
+      const kaId = String(100 + calls.filter(call => call.path.endsWith("/vm/publish")).length);
       console.log(JSON.stringify({
         status: "confirmed",
-        ual: "did:dkg:31337/0x1111111111111111111111111111111111111111/1",
+        kaId,
+        ual: "did:dkg:31337/0x1111111111111111111111111111111111111111/" + kaId,
         contextGraphId: body.contextGraphId,
       }));
     '
@@ -131,7 +134,13 @@ if (create.triplesWritten !== 2 || create.names.length !== 2 || create.rootEntit
   throw new Error('unexpected create response: ' + process.env.CREATE_RESP);
 }
 const publish = JSON.parse(process.env.PUBLISH_RESP);
-if (publish.status !== 'confirmed') throw new Error('unexpected publish response: ' + process.env.PUBLISH_RESP);
+const expectedResponses = ['101', '102'].map(kaId => ({ status: 'confirmed', kaId,
+  ual: 'did:dkg:31337/0x1111111111111111111111111111111111111111/' + kaId, contextGraphId: 'cg-smoke' }));
+const assert = require('node:assert/strict');
+assert.deepEqual(persisted.allResponses, expectedResponses);
+assert.deepEqual(persisted.assetNames, create.names);
+assert.deepEqual(persisted.rootEntities, create.rootEntities);
+assert.deepEqual(publish, expectedResponses[1]);
 NODE
 `;
 

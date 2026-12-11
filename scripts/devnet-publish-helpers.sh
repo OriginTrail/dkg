@@ -54,7 +54,7 @@ _devnet_append_pending_assets_file() {
 # `triplesWritten` assertions while exercising the named KA lifecycle path.
 devnet_create_shared_ka() {
   local node_id="$1" payload="$2" name_prefix="${3:-devnet-ka}" extra_fields="${4:-}"
-  local nonce plan_file responses_file assets_file count i asset body resp status
+  local nonce plan_file responses_file assets_file metadata body share_path share_body pending resp status
 
   _devnet_publish_init_state_file
   nonce="$(date +%s)-$$-${RANDOM:-0}"
@@ -72,49 +72,45 @@ devnet_create_shared_ka() {
     return 1
   fi
 
-  count=$(sed -n '1p' "$plan_file" | _devnet_ka_publish plan-count)
-  i=0
-  while [ "$i" -lt "$count" ]; do
-    asset=$(sed -n "$((i + 2))p" "$plan_file")
-    body=$(printf '%s' "$asset" | _devnet_ka_publish asset-body)
-    local attempt accepted=0 resume_share=0 share_path share_body
-    share_path=$(printf '%s' "$asset" | _devnet_ka_publish share-path)
-    share_body=$(printf '%s' "$body" | _devnet_ka_publish share-body)
-    for attempt in 1 2 3 4; do
-      if [ "$resume_share" -eq 1 ]; then
-        resp=$(api_call "$node_id" POST "$share_path" "$share_body") || {
+  {
+    IFS= read -r metadata
+    while IFS=$'\t' read -r body share_path share_body pending; do
+      local attempt accepted=0 resume_share=0
+      for attempt in 1 2 3 4; do
+        if [ "$resume_share" -eq 1 ]; then
+          resp=$(api_call "$node_id" POST "$share_path" "$share_body") || {
+            rm -f "$plan_file" "$responses_file" "$assets_file"
+            return 1
+          }
+        elif ! resp=$(api_call "$node_id" POST /api/knowledge-assets "$body"); then
           rm -f "$plan_file" "$responses_file" "$assets_file"
           return 1
-        }
-      elif ! resp=$(api_call "$node_id" POST /api/knowledge-assets "$body"); then
+        fi
+        if printf '%s' "$resp" | RESPONSES_FILE="$responses_file" RESUME_SHARE="$resume_share" _devnet_ka_publish accept-share; then
+          accepted=1
+          break
+        fi
+        # The one-shot create sealed this named KA before its SWM promotion
+        # failed. Resume only the share transition; repeating create would try
+        # to write into an already sealed draft.
+        if [ "$attempt" -lt 4 ] && printf '%s' "$resp" | RESUME_SHARE="$resume_share" _devnet_ka_publish retry-share; then
+          resume_share=1
+          sleep "$((1 << (attempt - 1)))"
+          continue
+        fi
+        break
+      done
+      if [ "$accepted" -ne 1 ]; then
+        printf 'devnet_create_shared_ka: /api/knowledge-assets did not return a publish-ready SWM share\n%s\n' "$resp" >&2
         rm -f "$plan_file" "$responses_file" "$assets_file"
         return 1
       fi
-      if printf '%s' "$resp" | RESPONSES_FILE="$responses_file" RESUME_SHARE="$resume_share" _devnet_ka_publish accept-share; then
-        accepted=1
-        break
+      if ! printf '%s\n' "$pending" >> "$assets_file"; then
+        rm -f "$plan_file" "$responses_file" "$assets_file"
+        return 1
       fi
-      # The one-shot create sealed this named KA before its SWM promotion
-      # failed. Resume only the share transition; repeating create would try
-      # to write into an already sealed draft.
-      if [ "$attempt" -lt 4 ] && printf '%s' "$resp" | RESUME_SHARE="$resume_share" _devnet_ka_publish retry-share; then
-        resume_share=1
-        sleep "$((1 << (attempt - 1)))"
-        continue
-      fi
-      break
     done
-    if [ "$accepted" -ne 1 ]; then
-      printf 'devnet_create_shared_ka: /api/knowledge-assets did not return a publish-ready SWM share\n%s\n' "$resp" >&2
-      rm -f "$plan_file" "$responses_file" "$assets_file"
-      return 1
-    fi
-    if ! printf '%s' "$asset" | ASSETS_FILE="$assets_file" _devnet_ka_publish record-pending; then
-      rm -f "$plan_file" "$responses_file" "$assets_file"
-      return 1
-    fi
-    i=$((i + 1))
-  done
+  } < "$plan_file"
 
   if ! _devnet_append_pending_assets_file "$assets_file"; then
     rm -f "$plan_file" "$responses_file" "$assets_file"

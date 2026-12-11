@@ -34,7 +34,17 @@ function planAssets(payload, { extra, namePrefix, nonce, preserveBatch }) {
         ...(payload.subGraphName ? { subGraphName: payload.subGraphName } : {}), ...extra },
     };
   });
-  return [{ contextGraphId: payload.contextGraphId, totalQuads: quads.length, count: assets.length }, ...assets];
+  return {
+    metadata: { contextGraphId: payload.contextGraphId, totalQuads: quads.length, count: assets.length },
+    requests: assets.map(asset => ({
+      createBody: asset.body,
+      shareEndpoint: `/api/knowledge-assets/${encodeURIComponent(asset.name)}/swm/share`,
+      shareBody: { contextGraphId: asset.body.contextGraphId,
+        ...(asset.body.subGraphName ? { subGraphName: asset.body.subGraphName } : {}),
+        ...(typeof asset.body.awaitCuratorAck === 'boolean' ? { awaitCuratorAck: asset.body.awaitCuratorAck } : {}) },
+      pending: pendingAsset(asset),
+    })),
+  };
 }
 
 function acceptsShare(response, resume) {
@@ -88,24 +98,18 @@ const commands = {
   'plan-create': { input: true, run: (payload, { env }) => {
     const plan = planAssets(payload, { extra: fields(env.EXTRA_FIELDS), namePrefix: env.NAME_PREFIX,
       nonce: env.NONCE, preserveBatch: env.DEVNET_PUBLISH_PRESERVE_BATCH === '1' });
-    fs.writeFileSync(env.PLAN_FILE, plan.map(row => JSON.stringify(row) + '\n').join(''));
+    fs.writeFileSync(env.PLAN_FILE, [JSON.stringify(plan.metadata),
+      ...plan.requests.map(request => [JSON.stringify(request.createBody), request.shareEndpoint,
+        JSON.stringify(request.shareBody), JSON.stringify(request.pending)].join('\t')),
+    ].join('\n') + '\n');
   } },
-  'plan-count': { input: true, run: plan => line(plan.count) },
-  'asset-body': { input: true, run: asset => json(asset.body) },
-  'share-path': { input: true, run: asset => ({ stdout: `/api/knowledge-assets/${encodeURIComponent(asset.name)}/swm/share` }) },
-  'share-body': { input: true, run: body => json({ contextGraphId: body.contextGraphId,
-    ...(body.subGraphName ? { subGraphName: body.subGraphName } : {}),
-    ...(typeof body.awaitCuratorAck === 'boolean' ? { awaitCuratorAck: body.awaitCuratorAck } : {}) }) },
   'accept-share': { input: true, onError: () => status(false), run: (response, { env }) => {
     if (!acceptsShare(response, env.RESUME_SHARE === '1')) return status(false);
     fs.appendFileSync(env.RESPONSES_FILE, JSON.stringify(response) + '\n');
   } },
   'retry-share': { input: true, onError: () => status(false), run: (response, { env }) => status(retriesShare(response, env.RESUME_SHARE === '1')) },
-  'record-pending': { input: true, run: (asset, { env }) => {
-    fs.appendFileSync(env.ASSETS_FILE, JSON.stringify(pendingAsset(asset)) + '\n');
-  } },
   'create-response': { run: (_, { env }) => {
-    const [meta] = readJsonLines(env.PLAN_FILE);
+    const meta = JSON.parse(fs.readFileSync(env.PLAN_FILE, 'utf8').split('\n', 1)[0]);
     const responses = readJsonLines(env.RESPONSES_FILE);
     const assets = readJsonLines(env.ASSETS_FILE);
     const names = assets.map(asset => asset.name);

@@ -17,27 +17,50 @@ const publishPlan = (assets, clearAfter = 'true', extra = '') => {
   return { count: Number(count), roots: JSON.parse(roots), names: JSON.parse(names),
     requests: requests.map(record => { const [endpoint, body] = record.split('\t'); return { endpoint, body: JSON.parse(body) }; }) };
 };
+const readCreatePlan = file => {
+  const [metadata, ...records] = readFileSync(file, 'utf8').trimEnd().split('\n');
+  return [JSON.parse(metadata), ...records.map(record => {
+    const [body, shareEndpoint, shareBody, pending] = record.split('\t');
+    return { body: JSON.parse(body), shareEndpoint, shareBody: JSON.parse(shareBody), ...JSON.parse(pending) };
+  })];
+};
 const q = subject => ({ subject, predicate: 'urn:p', object: '"value"' });
 
 test('plans ordered per-root assets, keeps generated children with their root and preserves subgraphs', () => temporary(dir => {
   const file = join(dir, 'plan');
   ok(run('plan-create', { contextGraphId: 'cg', subGraphName: 'part', quads: [q('urn:a'), q('urn:a/.well-known/genid/1'), q('urn:b')] },
     { PLAN_FILE: file, NAME_PREFIX: 'Demo', NONCE: 'stable', EXTRA_FIELDS: '' }));
-  const [meta, a, b] = readFileSync(file, 'utf8').trim().split('\n').map(JSON.parse);
+  const [meta, a, b] = readCreatePlan(file);
   assert.deepEqual(meta, { contextGraphId: 'cg', totalQuads: 3, count: 2 });
   assert.equal(a.name, 'demo-stable-1-urn-a'); assert.equal(b.name, 'demo-stable-2-urn-b');
   assert.equal(a.body.quads.length, 2); assert.equal(b.body.quads.length, 1);
   assert.equal(a.body.subGraphName, 'part'); assert.equal(a.subGraphName, 'part');
   assert.equal(a.body.finalize, true); assert.equal(a.body.alsoShareSwm, true);
+  assert.equal(a.shareEndpoint, `/api/knowledge-assets/${encodeURIComponent(a.name)}/swm/share`);
+  assert.deepEqual(a.shareBody, { contextGraphId: 'cg', subGraphName: 'part' });
 }));
 
 test('preserve-batch keeps the complete multi-root payload in one named asset', () => temporary(dir => {
   const file = join(dir, 'plan'); const quads = [q('urn:a'), q('urn:b')];
   ok(run('plan-create', { contextGraphId: 'cg', quads }, { PLAN_FILE: file, NONCE: 'stable', EXTRA_FIELDS: '', DEVNET_PUBLISH_PRESERVE_BATCH: '1' }));
-  const [meta, asset] = readFileSync(file, 'utf8').trim().split('\n').map(JSON.parse);
+  const [meta, asset] = readCreatePlan(file);
   assert.equal(meta.count, 1); assert.deepEqual(asset.body.quads, quads);
   assert.deepEqual(asset.rootEntities, ['urn:a', 'urn:b']); assert.equal(asset.preserveBatch, true);
   assert.deepEqual(publishPlan([asset]).roots, []);
+}));
+
+test('complete create records preserve explicit options, share retries and escaped delimiters', () => temporary(dir => {
+  const file = join(dir, 'plan');
+  const quad = { ...q('urn:root'), object: JSON.stringify('tabs\tand newlines\n🙂') };
+  ok(run('plan-create', { contextGraphId: 'cg', subGraphName: 'original', quads: [quad] },
+    { PLAN_FILE: file, NONCE: 'fixed', EXTRA_FIELDS: '"subGraphName":"override","awaitCuratorAck":false,"extra":{"nested":true}' }));
+  const [meta, asset] = readCreatePlan(file);
+  assert.equal(meta.count, 1);
+  assert.deepEqual(asset.body, { contextGraphId: 'cg', name: asset.name, quads: [quad],
+    finalize: true, alsoShareSwm: true, subGraphName: 'override', awaitCuratorAck: false, extra: { nested: true } });
+  assert.deepEqual(asset.shareBody, { contextGraphId: 'cg', subGraphName: 'override', awaitCuratorAck: false });
+  assert.equal(asset.subGraphName, 'override');
+  assert.deepEqual(asset.rootEntities, ['urn:root']);
 }));
 
 test('accepts only publish-ready shares and permits zero promoted rows only on share replay', () => temporary(dir => {
@@ -104,8 +127,4 @@ test('preserves JSON transport defaults, newline formats and command-specific fa
       assert.equal(result.stderr, '');
     }
   }
-  assert.equal(raw('asset-body', '{}').status, 1);
-  assert.equal(raw('plan-count', '').status, 1);
-  assert.equal(ok(run('plan-count', { count: 3 })), '3\n');
-  assert.equal(ok(run('asset-body', { body: { text: '🙂 café' } })), '{"text":"🙂 café"}');
 });
