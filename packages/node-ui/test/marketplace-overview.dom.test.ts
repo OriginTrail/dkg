@@ -69,7 +69,7 @@ describe('marketplace Overview', () => {
     expect(text(c, 'mkt-ov-node-facts')).toContain('Base Sepolia. Marketplace graph testnet-marketplace: admitted');
     await click(byTestId(c, 'mkt-ov-settings'));
     await click(byTestId(c, 'mkt-settings-buying'));
-    expect(text(c, 'mkt-ov-settings-form')).toContain('Turning buying off refuses calls through this node\'s gateway once it applies.');
+    expect(text(c, 'mkt-ov-settings-form')).toContain('If you turn buying off, your agents can\'t use marketplace services through this node, and your plan stops renewing.');
     await type(byTestId(c, 'mkt-settings-rate'), '0.3');
     await click(byTestId(c, 'mkt-settings-save'));
     // The node reads its marketplace config when it starts: until it restarts, it runs as before.

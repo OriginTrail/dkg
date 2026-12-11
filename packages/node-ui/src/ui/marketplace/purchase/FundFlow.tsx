@@ -51,9 +51,9 @@ export function FundingUnknown({ id, held, onBack, onDone }: {
         <span data-copy={`flow.unknown.${read.state}`}>
           {copy(`flow.unknown.${read.state}`, { n, value: found ? fmtTrac(found.value) : '', source: found ? sourceName(found.source) : '' })}
         </span>
-        {read.state === 'unread' && <ErrorCard err={read.err} />}
-        {err ? <ErrorCard err={err} /> : null}
       </div>
+      {read.state === 'unread' && <ErrorCard err={read.err} />}
+      {err ? <ErrorCard err={err} /> : null}
       <div className="mkt-fork mkt-gate-actions">
         {read.state === 'absent' && (
           <>

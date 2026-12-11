@@ -75,7 +75,7 @@ describe('marketplace Access', () => {
     expect(bot?.textContent).toContain('58% of budget');
     // A key with nothing reserved reads as before.
     expect(byTestId(c, 'mkt-key-dkgmk_1a2b3c4d')?.textContent).toContain('0.61 of 2 TRAC spent, 1.39 TRAC left');
-    expect(byTestId(c, 'mkt-reserved-note')?.textContent).toContain('Reserved is held for calls not yet settled');
+    expect(byTestId(c, 'mkt-reserved-note')?.textContent).toContain('Reserved is set aside for calls that haven\'t settled yet');
   });
 
   it('mints a key with the budget, services, rate and expiry entered, and shows its secret once, with the gateway\'s base URL', async () => {
@@ -162,7 +162,7 @@ describe('marketplace Access', () => {
     await waitForText(c, 'Keys for agents');
     const agent = () => byTestId(c, 'mkt-agent-openclaw');
     expect(agent()?.getAttribute('data-state')).toBe('not-renewing');
-    expect(agent()?.textContent).toContain('Its 2 TRAC budget covers epoch 664 only, but the plan pays until epoch 670: once it is spent, OpenClaw is refused in epochs that are paid.');
+    expect(agent()?.textContent).toContain('This key\'s 2 TRAC budget is for epoch 664 only, but your plan runs until epoch 670. Once it\'s spent, OpenClaw can\'t make calls, even in epochs you\'ve paid for.');
     expect(agent()?.textContent).toContain('does not renew');
     await click(byTestId(c, 'mkt-renew-dkgmk_1a2b3c4d'));
     await waitForText(c, 'The budget starts again each epoch the plan pays for, until epoch 670.');

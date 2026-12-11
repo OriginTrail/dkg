@@ -146,7 +146,7 @@ function AccountRow({ a, buyerWallet, onChanged, pick }: {
         <div className="mkt-form" data-testid="mkt-consent">
           <div className="mkt-muted mkt-xs" data-copy="treasury.consent.body">{copy('treasury.consent.body', { id: consent.terms.accountId })}</div>
           <div className="mkt-snippet" data-copy="_data">{JSON.stringify(consent, null, 1)}</div>
-          <CopyButton value={JSON.stringify(consent)} label="treasury.consent.copy" />
+          <div className="mkt-fork"><CopyButton value={JSON.stringify(consent)} label="treasury.consent.copy" /></div>
         </div>
       )}
       {err ? <ErrorCard err={err} /> : null}

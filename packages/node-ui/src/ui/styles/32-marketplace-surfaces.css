@@ -68,9 +68,9 @@
 .mkt-step.now .mkt-step-n { border-color: var(--border-prominent); color: var(--text-primary); }
 .mkt-step.done .mkt-step-n { border-color: var(--text-success); }
 .mkt-step-sub { font-weight: 400; }
-/* error card / notice */
-.mkt-errcard { border: 1px solid var(--text-danger); border-radius: var(--radius-nested); padding: var(--space-12) var(--space-16); display: grid; gap: var(--space-8); font-size: var(--fs-control); }
-.mkt-notice { border: 1px solid var(--text-warning); border-radius: var(--radius-nested); padding: var(--space-12) var(--space-16); font-size: var(--fs-control); display: flex; gap: var(--space-8); align-items: center; flex-wrap: wrap; }
+/* Error card and notice: the system's note look (DESIGN.md, Notice), a soft border on a light fill. */
+.mkt-errcard { border: 1px solid var(--danger-border); border-radius: var(--radius-nested); background: var(--danger-bg); padding: var(--pad-nested); display: grid; gap: var(--space-8); font-size: var(--fs-control); }
+.mkt-notice { border: 1px solid var(--warning-border); border-radius: var(--radius-nested); background: var(--warning-bg); padding: var(--pad-nested); font-size: var(--fs-control); display: flex; gap: var(--space-8); align-items: center; flex-wrap: wrap; }
 /* composer */
 .mkt-orow { display: grid; gap: var(--space-4); padding: var(--space-8) 0; font-size: var(--fs-control); }
 .mkt-orow.off { opacity: .55; }
@@ -95,13 +95,15 @@ button.mkt-sellerlink:hover { text-decoration: underline; }
 .mkt-prov { color: var(--text-secondary); }
 /* Models / Playground: a sub-bar of underline tabs inside the view */
 .mkt-tabs { display: flex; height: var(--h-control-md); border-bottom: 1px solid var(--border-subtle); }
-.mkt-bubble.error { border-color: var(--text-danger); color: var(--text-danger); }
+.mkt-bubble.error { border-color: var(--danger-border); color: var(--text-danger); }
 /* access form */
 .mkt-form { background: var(--bg-elevated); }
+/* A form opened inside a card. One that is a card itself keeps the card's padding and gap. */
+.mkt-form:not(.mkt-card) { display: grid; gap: var(--space-12); padding: var(--pad-nested); border-radius: var(--radius-nested); }
 .mkt-field { display: grid; grid-template-columns: minmax(12ch, 18ch) 1fr; gap: var(--space-12); align-items: center; font-size: var(--fs-control); border: 0; margin: 0; padding: 0; }
 .mkt-field legend { padding: 0; }
 .mkt-krow.revoked { opacity: .6; }
-.mkt-seatcard { border-color: var(--text-warning); }
+.mkt-seatcard { border-color: var(--warning-border); }
 /* One line of an error card: long node messages wrap instead of widening the card. */
 .mkt-errcard-line { overflow-wrap: anywhere; }
 
@@ -155,9 +157,8 @@ button.mkt-sellerlink:hover { text-decoration: underline; }
 .mkt-consequence--undo { border-color: var(--border-default); background: var(--bg-elevated); }
 .mkt-choices--row { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
 .mkt-choice.off { cursor: default; opacity: var(--opacity-disabled); }
-/* Operate: an editor or offer opened under its row, a share row, a batch's transaction link */
-.mkt-editor { display: grid; gap: var(--space-12); }
-.mkt-notice--ok { border-color: var(--success-border); }
+/* Operate: a passed test call, a share row, a batch's transaction link */
+.mkt-notice--ok { border-color: var(--success-border); background: var(--success-bg); }
 .mkt-preview-card { max-width: 360px; }
 .mkt-sharerow { display: grid; grid-template-columns: minmax(16ch, 2fr) 6ch 5fr; gap: var(--space-12); align-items: center; padding: var(--space-12) 0; border-top: 1px solid var(--border-subtle); font-size: var(--fs-control); }
 .mkt-sharecol { display: grid; gap: var(--space-4); }
@@ -169,6 +170,7 @@ button.mkt-sellerlink:hover { text-decoration: underline; }
 .mkt-payrow-end { display: flex; gap: var(--space-8); align-items: center; justify-content: flex-end; }
 .mkt-statement { display: grid; gap: var(--space-4); padding: var(--space-12) 0; border-top: 1px solid var(--border-subtle); }
 .mkt-source { display: grid; gap: var(--space-4); }
+.mkt-source > .mkt-form { margin-top: var(--space-8); }
 .mkt-pick { accent-color: var(--text-primary); margin: 0; }
 .mkt-walletgrant { display: grid; gap: var(--space-8); padding-top: var(--space-12); border-top: 1px solid var(--border-subtle); }
 .mkt-nowrap { flex-wrap: nowrap; }

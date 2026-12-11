@@ -62,7 +62,7 @@ export function ServiceEditor({ service: s, status, onClose, onSaved }: {
       ? copy('editor.others', { list: s.others.map((o) => copy('editor.other', { seller: o.seller, price: priceText(o.price, s.unit) })).join(', ') })
       : copy('editor.others.none');
   return (
-    <div className="ds-card-nested mkt-form mkt-editor" data-testid={`mkt-svc-editor-${s.serviceId}`}>
+    <div className="ds-card-nested mkt-form" data-testid={`mkt-svc-editor-${s.serviceId}`}>
       <h3 data-copy="editor.title">{copy('editor.title', { name: s.name })}</h3>
       <label className="mkt-field">
         <span data-copy={s.unit === 'call' ? 'editor.price.call' : 'editor.price.token'}>{copy(s.unit === 'call' ? 'editor.price.call' : 'editor.price.token')}</span>

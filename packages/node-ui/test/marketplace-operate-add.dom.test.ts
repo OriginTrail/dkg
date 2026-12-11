@@ -84,7 +84,7 @@ describe('marketplace Operate › Add a service', () => {
     await click(byTestId(c, 'mkt-add-test-run'));
     await waitForText(c, 'Answered in 85 ms: 3 rows, 612 bytes');
     await next(c);
-    expect(text(c, 'mkt-add-describe')).toContain('A saved query\'s name, description and parameters are part of what is sold.');
+    expect(text(c, 'mkt-add-describe')).toContain('Buyers see this name, description and these parameters.');
     await type(byTestId(c, 'mkt-add-timeout'), '20');
     await next(c);
     await type(byTestId(c, 'mkt-add-price-input'), '0.015');

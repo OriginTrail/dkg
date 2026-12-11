@@ -78,7 +78,7 @@ export function EarningsPanel({ stakingUrl }: { stakingUrl: string | null }): Re
         </div>
         <div className="mkt-sharerow">
           <strong data-copy="earn.used">{copy('earn.used')}</strong><span className="mkt-mono">{copy('earn.pct', { pct: pct(d.share.blendedBps) })}</span>
-          <span className="mkt-muted mkt-xs" data-copy="earn.used.sub">{copy('earn.used.sub', { lambda: (d.share.lambdaBps / 10_000).toLocaleString('en-US', { maximumFractionDigits: 4 }), value: pct(10_000 - d.share.lambdaBps), weighted: pct(d.share.lambdaBps) })}</span>
+          <span className="mkt-muted mkt-xs" data-copy="earn.used.sub">{copy('earn.used.sub', { value: pct(10_000 - d.share.lambdaBps), weighted: pct(d.share.lambdaBps) })}</span>
         </div>
         <p className="mkt-muted mkt-xs" data-copy="earn.share.note">{copy('earn.share.note')}</p>
       </div>

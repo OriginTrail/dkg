@@ -257,11 +257,11 @@ select.input {
 .obs-failed-detail { padding: var(--space-4) var(--space-20) var(--space-16); }
 .obs-failed-nologs { padding: var(--space-4) 0; font-size: var(--fs-label); color: var(--text-tertiary); }
 .obs-error-note {
-  padding: var(--space-6) var(--space-8);
+  padding: var(--pad-nested);
   margin-bottom: var(--space-8);
   background: var(--danger-bg);
   border: 1px solid var(--danger-border);
-  border-radius: var(--radius-control);
+  border-radius: var(--radius-nested);
   font-size: var(--fs-label);
   color: var(--text-danger);
 }
@@ -402,11 +402,11 @@ select.input {
 .obs-detail-facts { display: flex; flex-wrap: wrap; gap: var(--space-20); font-size: var(--fs-control); color: var(--text-secondary); }
 .obs-detail-facts b { color: var(--text-secondary); }
 .obs-detail-error {
-  padding: var(--space-8) var(--space-12);
+  padding: var(--pad-nested);
   margin-top: var(--space-8);
   background: var(--danger-bg);
   border: 1px solid var(--danger-border);
-  border-radius: var(--radius-control);
+  border-radius: var(--radius-nested);
   font-size: var(--fs-control);
   color: var(--text-danger);
 }
@@ -515,9 +515,9 @@ select.input {
 .settings-block { margin-bottom: var(--space-8); }
 .settings-meta-row { display: flex; gap: var(--space-16); margin-top: calc(-1 * var(--space-6)); }
 .settings-meta { font-size: var(--fs-label); color: var(--text-secondary); }
-.settings-danger-note { padding: var(--space-8) var(--space-12); border-radius: var(--radius-nested); background: var(--danger-bg); border: 1px solid var(--danger-border); }
+.settings-danger-note { padding: var(--pad-nested); border-radius: var(--radius-nested); background: var(--danger-bg); border: 1px solid var(--danger-border); }
 .settings-danger-title { font-size: var(--fs-micro); font-weight: 700; color: var(--text-danger); margin-bottom: var(--space-2); }
-.settings-warn-note { padding: var(--space-8) var(--space-12); border-radius: var(--radius-nested); background: var(--warning-bg); border: 1px solid var(--warning-border); }
+.settings-warn-note { padding: var(--pad-nested); border-radius: var(--radius-nested); background: var(--warning-bg); border: 1px solid var(--warning-border); }
 .settings-warn-title { font-size: var(--fs-micro); font-weight: 700; color: var(--text-warning); margin-bottom: var(--space-2); }
 .card.ds-card.settings-danger-card { border-color: var(--danger-border); background: var(--danger-bg); }
 .card-title.settings-danger-heading { color: var(--text-danger); }

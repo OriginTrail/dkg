@@ -41,10 +41,10 @@ describe('marketplace Operate › Earnings', () => {
     }
     expect(text(c, 'mkt-earn-waiting')).toContain('52 receipts worth 0.0213 TRAC wait to settle.');
     const share = text(c, 'mkt-earn-share');
-    expect(share).toContain('By value settled5.0%');
-    expect(share).toContain('By value at the stake factor3.0%');
-    expect(share).toContain('0.12 of the 4 TRAC counted across the network, each node\'s value at its stake factor');
-    expect(share).toContain('The chain blends the two by the epoch\'s λ of 0.5: 50.0% by value, 50.0% at the stake factor.');
+    expect(share).toContain('By value5.0%');
+    expect(share).toContain('By value and stake factor3.0%');
+    expect(share).toContain('0.12 of 4 TRAC, after each seller\'s value is multiplied by its stake factor');
+    expect(share).toContain('50.0% of the pool is split by value, and 50.0% by value and stake factor.');
     expect(share).not.toContain('average');
     expect(byTestId(c, 'mkt-earn-noproof')).toBeNull();
     expect(share).toContain('Share used for the reward4.0%');
@@ -84,11 +84,11 @@ describe('marketplace Operate › Settlement', () => {
     await waitForText(c, '52 receipts wait to settle');
     expect(text(c, 'mkt-landing-proof')).toContain('Proved this epoch');
     expect(text(c, 'mkt-landing-gas')).toContain('The 2 operational wallets hold 0.048 ETH');
-    expect(text(c, 'mkt-landing-gas')).toContain('Enough for about 114 batches at this epoch\'s gas. Each batch is sent from one that has gas.');
+    expect(text(c, 'mkt-landing-gas')).toContain('Enough to settle about 114 more batches at the current gas price.');
     const flow = text(c, 'mkt-landing-flow');
     // Each receipt in the state it is in now: not running totals.
     for (const step of ['Waiting to be sent32served, in no batch yet', 'On their way20in a batch sent, not settled yet', 'Settled3600.23 TRAC in 3 batches', 'Not counted22 refused on chain, 0 missed']) expect(flow).toContain(step);
-    expect(text(c, 'mkt-landing-epoch')).toContain('Each of this epoch\'s 414 receipts is counted once, in the state it is in now.');
+    expect(text(c, 'mkt-landing-epoch')).toContain('All 414 receipts from this epoch, by where they are now.');
     const batches = byTestId(c, 'mkt-landing-batches')!;
     expect(batches.querySelectorAll('tbody tr')).toHaveLength(4);
     expect(batches.querySelector('tr[data-reverted="true"]')?.textContent).toContain('Reverted');
@@ -160,7 +160,7 @@ describe('marketplace Operate › Wallets', () => {
     useNode('active');
     on('wallets');
     const c = await render(operate());
-    await waitForText(c, 'No wallet is fixed for gas or for offers');
+    await waitForText(c, 'Operational wallets pay for settlements and offers');
     const row = (address: string) => byTestId(c, `mkt-wallet-${address}`);
     expect(row(FIXTURE_IDS.sellerWallet)?.textContent).toContain('Operational');
     expect(row(FIXTURE_IDS.sellerWallet)?.textContent).toContain('Can pay the gas for settlements, not offers: an offer costs about 0.4 TRAC.');

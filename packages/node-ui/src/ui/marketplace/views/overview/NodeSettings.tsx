@@ -57,7 +57,6 @@ export function NodeSettings({ status, onSaved }: { status: MarketplaceStatus; o
           </label>
           {!rateOk && <div className="mkt-errline mkt-xs" data-copy="settings.rate.invalid">{copy('settings.rate.invalid')}</div>}
           {stops.map((k) => <div key={k} className="mkt-notice" role="note" data-copy={k}>{copy(k, { n: status.epoch })}</div>)}
-          <div className="mkt-muted mkt-xs" data-copy="settings.note">{copy('settings.note')}</div>
           {err ? <ErrorCard err={err} onRetry={save} /> : null}
           <div className="mkt-fork mkt-gate-actions">
             <button type="button" className="ds-btn" data-copy="ctl.cancel" onClick={() => setOpen(false)}>{copy('ctl.cancel')}</button>
