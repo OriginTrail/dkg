@@ -171,6 +171,7 @@ describe('compatible chain event scans', () => {
       };
       await f.makeRunner().poll();
       expect(f.scans).toHaveLength(2);
+      expect(f.delivered).toEqual(['publish:original', 'allocatorReconcile:original']);
       expect([...f.saved.values()]).toEqual([110, 110]);
     }
   });
