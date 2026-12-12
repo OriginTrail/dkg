@@ -280,6 +280,7 @@ import {
   envelopeSignedAtMs, owedPublicSharesOf, owedShareOutcomeOf, peekOwedPublicShares,
   type OwedPublicShare, type OwedPublicShares, type OwedShareSendOutcome,
 } from './swm/owed-public-shares.js';
+import { peekPendingRootShares, pendingRootSharesOf, type PendingRootShares } from './swm/pending-root-shares.js';
 import { SwmHostModeStore, type SwmHostModeStoreLimits } from './swm/host-mode-store.js';
 import { ownerTieOffersOf } from './swm/owner-tie-offer.js';
 import {
@@ -1080,15 +1081,49 @@ export class PublishMethods extends DKGAgentBase {
   }
 
   /**
-   * One send of an owed share, drained by `stop()` like a fan-out; counted
-   * like one. It never queues in the durable outbox: the store of owed shares
-   * owns its retries, and an outbox row would replay an envelope that grows
-   * too old for receivers. A send that fails or times out counts as failed.
+   * A root write into a private graph that peers declined for now, and had not
+   * taken when its tracking ended, is kept to be offered to them again
+   * (`swm/pending-root-shares.ts`) on a running node. Never throws.
+   */
+  keepPendingRootShareV1(this: DKGAgent, share: {
+    readonly shareOperationId: string;
+    readonly contextGraphId: string;
+    readonly message: Uint8Array;
+    readonly wire: Uint8Array;
+    readonly signer: WorkspaceGossipSigner | null | undefined;
+    readonly peers: readonly string[];
+  }): void {
+    if (!this.started || share.peers.length === 0) return;
+    // The node may stop, or restart, while the graph's policy is read: a share is kept only if it has not.
+    const keep = this.pendingRootSharesV1().keeper();
+    // A graph whose access policy cannot be read counts as private, as for the fan-out.
+    void this.isPrivateContextGraph(share.contextGraphId).catch(() => true).then((isPrivate) => {
+      if (isPrivate) keep({ ...share, signedAt: envelopeSignedAtMs(share.wire, Date.now()) });
+    }).catch(() => undefined);
+  }
+
+  /** This agent's root shares declined for now, wired to its signer and its sends. */
+  pendingRootSharesV1(this: DKGAgent): PendingRootShares<WorkspaceGossipSigner | null | undefined> {
+    return pendingRootSharesOf(this, () => ({
+      resign: (share) => this.encodeWorkspaceGossipMessage(share.contextGraphId, share.message, share.signer),
+      send: (peerId, share) => this.sendOwedPublicShareV1(peerId, share),
+      isOpen: () => this.started,
+      logInfo: (message) => this.log.info(createOperationContext('share'), message),
+      logWarn: (message) => this.log.warn(createOperationContext('share'), message),
+    }));
+  }
+
+  /**
+   * One send of a kept share (owed, or declined for now), drained by `stop()`
+   * like a fan-out; counted like one. It never queues in the durable outbox:
+   * the store that keeps the share owns its retries, and an outbox row would
+   * replay an envelope that grows too old for receivers. A send that fails or
+   * times out counts as failed.
    */
   async sendOwedPublicShareV1(
     this: DKGAgent,
     peerId: string,
-    share: OwedPublicShare<WorkspaceGossipSigner | null | undefined>,
+    share: Pick<OwedPublicShare<unknown>, 'shareOperationId' | 'contextGraphId' | 'wire' | 'attempts'>,
   ): Promise<OwedShareSendOutcome> {
     const sending = this.messenger.sendRequestOwned(peerId, PROTOCOL_SWM_UPDATE, share.wire, {
       messageId: `swm-owed-${share.shareOperationId}-${peerId}-${share.attempts}`,
@@ -1140,16 +1175,19 @@ export class PublishMethods extends DKGAgentBase {
   }
 
   /**
-   * Shutdown: owed shares are not sent again, and a share made while the agent
-   * stops is not kept. Made here if need be, so that such a share finds it closed.
+   * Shutdown: owed shares and root shares declined for now are not sent again,
+   * and a share made while the agent stops is not kept. Made here if need be,
+   * so that such a share finds them closed.
    */
   stopOwedPublicSharesV1(this: DKGAgent): void {
     this.owedPublicSharesV1().close();
+    this.pendingRootSharesV1().close();
   }
 
-  /** Start: shares are kept again; a restarted agent owes none. */
+  /** Start: shares are kept again; a restarted agent keeps none. */
   reopenOwedPublicSharesV1(this: DKGAgent): void {
     peekOwedPublicShares(this)?.reopen();
+    peekPendingRootShares(this)?.reopen();
   }
 
   publishWorkspaceGossip(this: DKGAgent,
@@ -1464,6 +1502,7 @@ export class PublishMethods extends DKGAgentBase {
     const ackQuorumActive = !!shareOperationId
       && ackMembers.length > 0;
     let trackedQuorum: SwmAckQuorum | null = null;
+    let noteDeclinedForNow: ((peerId: string) => void) | undefined;
     if (ackQuorumActive && shareOperationId) {
       trackedQuorum = this.getOrCreateSwmAckQuorum();
       trackedQuorum.track({
@@ -1475,7 +1514,18 @@ export class PublishMethods extends DKGAgentBase {
         payload: wireMessage,
         enumerationSource: plan.enumerationSource,
         ...(!plan.useGossip ? { quorumThreshold: 1 } : {}),
+        // A root write a peer declines for now (it cannot settle its authority
+        // over the graph yet) may outlast this tracking: the peers that declined
+        // it, on the first send or a top-up, before the tracking ended or after,
+        // and never took it are kept to be offered it again
+        // (`swm/pending-root-shares.ts`).
+        ...(subGraphName === null ? {
+          onEnded: (_missingPeers: readonly string[], declinedForNow: readonly string[]) => this.keepPendingRootShareV1({
+            shareOperationId, contextGraphId, message, wire: wireMessage, signer: resolvedSigner, peers: declinedForNow,
+          }),
+        } : {}),
       });
+      noteDeclinedForNow = trackedQuorum.declinedForNowNoter(shareOperationId);
     }
 
     // rc.9 PR-G #G2: substrate fan-out is detached from the
@@ -1509,6 +1559,8 @@ export class PublishMethods extends DKGAgentBase {
                 if (trackedQuorum && shareOperationId) {
                   if (record.outcome === 'delivered') {
                     trackedQuorum.onAck(shareOperationId, record.peerId);
+                  } else if (record.outcome === 'retryable') {
+                    noteDeclinedForNow?.(record.peerId);
                   } else if (
                     !plan.useGossip
                     && (record.outcome === 'rejected' || record.outcome === 'failed')

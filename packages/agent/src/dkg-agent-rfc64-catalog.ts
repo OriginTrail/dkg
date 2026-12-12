@@ -357,6 +357,9 @@ const rfc64CatalogResponsibilityRevisionsV1 =
   new WeakMap<DKGAgent, Map<string, number>>();
 const rfc64CatalogAuthorityProgressV1 =
   new WeakMap<DKGAgent, Map<string, Rfc64CatalogAuthorityProgressV1>>();
+/** Whether a graph's accepted authority on `agent` is kept only until a refresh that has not finished ends. */
+export const rfc64CatalogAuthorityRetainedDuringRefreshV1 = (agent: DKGAgent, contextGraphId: string): boolean =>
+  rfc64CatalogAuthorityProgressV1.get(agent)?.get(contextGraphId)?.retainsAcceptedAuthorityDuringRefresh === true;
 const rfc64CatalogAuthorityRevisionsV1 =
   new WeakMap<DKGAgent, Map<string, number>>();
 const rfc64AuthorityAcceptedCatchupBatchesV1 =

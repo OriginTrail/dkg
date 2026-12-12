@@ -43,6 +43,37 @@ export function resolvePrivateRootLegacyLaneAdmission(reads: {
   }, reads.signal);
 }
 
+/**
+ * A legacy root-scope SWM write into a private graph (#2858): `true` applies it
+ * on the member lane, `false` declines it for good, and `null` declines it for
+ * now (the publisher's `LegacyApplyDecision`), so that its sender offers it again.
+ *
+ * On a node with private access-policy authority the member lane is closed
+ * while the graph's catalog authority is active: the catalog carries the root
+ * scope then. The node that created the graph keeps its accepted authority
+ * active through a refresh that has not finished, for instance while its
+ * member roster cannot be read from the chain. Until that refresh ends, its
+ * catalog cannot take a write from a member that joined since, and the lane
+ * must not take it either, as the node cannot confirm that member yet. Such a
+ * write is declined for now: once the refresh has ended, the catalog owns it
+ * (declined for good) or the lane is open (applied). A write whose membership
+ * facts cannot be read is declined for now too. Every other decline is for good.
+ *
+ * `lane()` is the member lane, which also admits a member whose lane nothing
+ * but such an unfinished refresh keeps closed; `laneOpen(orHeldByRefresh)` says
+ * at once whether the lane is open (or closed only by such a refresh). An
+ * admitted write is decided by the lane as it is after its membership reads:
+ * a refresh may end while they run.
+ */
+export async function resolvePrivateRootLegacyApply(
+  lane: () => Promise<PrivateRootLegacyLaneAdmission>,
+  laneOpen: (orHeldByRefresh: boolean) => boolean,
+): Promise<boolean | null> {
+  const admission = await lane();
+  if (admission.outcome !== 'allowed') return admission.outcome === 'denied' ? false : null;
+  return laneOpen(false) ? true : laneOpen(true) ? null : false;
+}
+
 export async function resolveSharedMemoryAdmission(reads: {
   readonly authority: Rfc64SharedMemoryAuthority;
   legacyLane(): Promise<PrivateRootLegacyLaneAdmission>;
