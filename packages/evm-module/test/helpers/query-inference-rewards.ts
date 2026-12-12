@@ -6,7 +6,7 @@
 // its beforeEach builds the helpers from that fixture.
 
 import { SignerWithAddress } from '@nomicfoundation/hardhat-ethers/signers';
-import { mine, time } from '@nomicfoundation/hardhat-network-helpers';
+import { time } from '@nomicfoundation/hardhat-network-helpers';
 import { BaseContract, ethers } from 'ethers';
 import hre from 'hardhat';
 
@@ -26,6 +26,7 @@ import {
   StakingV10Ledger,
 } from '../../typechain';
 import { deployAccountStack } from './account-stack';
+import { startFreshProofPeriod } from './random-sampling-helpers';
 import { ACCOUNT_STACK_TAGS, BPS, CLASS_INFERENCE, Domain, TRAC, budget, subscriptionIdOf, walletRequestOf } from './conviction-service';
 import { SCALE18, signedItems } from './query-inference';
 
@@ -211,8 +212,7 @@ export function rewardsHelpers({ f, domain, firstAccount, key }: RewardsContext)
     await values.addCGValueForEpochRange(graph, now, 5n, 1_000n);
     await tree.settle(graph);
     return async (node: Seller) => {
-      await mine(await rs.getActiveProofingPeriodDurationInBlocks());
-      await rs.updateAndGetActiveProofPeriodStartBlock();
+      await startFreshProofPeriod(rs);
       await rs.connect(node.operational).createChallenge();
       await rs.connect(node.operational).submitProof(content, [noPrivateData]);
     };
