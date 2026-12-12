@@ -244,7 +244,7 @@
     "@origintrail-official/dkg-random-sampling": "workspace:*",
     "@origintrail-official/dkg-storage": "workspace:*",
     "ethers": "^6",
-    "js-yaml": "^4.1.1",
+    "js-yaml": "^4.3.2",
     "jsonld": "^8.3.3"
   },
   "devDependencies": {
