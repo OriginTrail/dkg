@@ -186,6 +186,7 @@ export interface CallServeAnswer {
 export interface CallAt {
   requestDigest: string;
   signature: string;
+  buyer: string;
   budgetIndex: number;
   epoch: number;
   from: string;
@@ -447,6 +448,7 @@ export class CallServices {
         const served: ServedCall = {
           requestDigest: at.requestDigest,
           subscriptionId: request.subscriptionId,
+          buyer: at.buyer,
           budgetIndex: at.budgetIndex,
           epoch: at.epoch,
           request: requestToWire(request),
