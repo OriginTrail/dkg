@@ -53,6 +53,10 @@ const ADMITTED: Quad[] = [
   q('urn:lifecycle:vm', `${DKG}assertionName`, '"named"'),
   q('urn:assertion-graph:1', `${DKG}label`, '"assertion graph row"'),
   q('urn:event:generated', 'http://www.w3.org/ns/prov#generated', 'urn:lifecycle:vm'),
+  q('urn:event:used', 'http://www.w3.org/ns/prov#used', 'urn:lifecycle:vm'),
+  // A record in working memory and in another layer is not a working-memory record.
+  q('urn:lifecycle:two-layers', `${DKG}memoryLayer`, WM),
+  q('urn:lifecycle:two-layers', `${DKG}memoryLayer`, VM),
   q(`${CG_ENTITY}/assertion/0xabc/named`, `${DKG}label`, '"assertion name row"'),
   q(REOPENED_LIFECYCLE, `${DKG}memoryLayer`, VM),
   q(REOPENED_LIFECYCLE, `${DKG}assertionName`, '"reopened"'),
@@ -74,6 +78,7 @@ const NOT_ADMITTED: Quad[] = [
   q('urn:lifecycle:wm', `${DKG}assertionName`, '"working"'),
   q('urn:assertion-graph:wm', `${DKG}label`, '"assertion graph of a working-memory lifecycle"'),
   q('urn:event:working', 'http://www.w3.org/ns/prov#generated', 'urn:lifecycle:wm'),
+  q('urn:event:used-working', 'http://www.w3.org/ns/prov#used', 'urn:lifecycle:wm'),
   q(`${CG_ENTITY}/assertion/0xabc/working`, `${DKG}label`, '"named only by a working-memory lifecycle"'),
   q(`${CG_ENTITY}/assertion/0xabc/unnamed`, `${DKG}label`, '"no lifecycle has this name"'),
   q('urn:noise', `${DKG}label`, '"noise"'),
@@ -180,9 +185,9 @@ describe('durable metadata paged from a session plan (live Blazegraph)', () => {
 
 /**
  * The plan and its page reads on a metadata graph of several thousand
- * lifecycle records, in a namespace that holds a second context graph as well.
- * Every read has to come back inside this store's deadline, a third of the
- * adapter's default.
+ * lifecycle records and some non-IRI subjects, in a namespace that holds a
+ * second context graph as well. Every read has to come back inside this
+ * store's deadline, a third of the adapter's default.
  */
 describe('durable metadata plan at size (live Blazegraph)', () => {
   const SCALE_CG = `durable-meta-plan-scale-${randomUUID()}`;
@@ -192,6 +197,8 @@ describe('durable metadata plan at size (live Blazegraph)', () => {
   const LIFECYCLES = 3_000;
   const DRAFTS = 3_000;
   const OTHER_DESCRIPTORS = 4_000;
+  /** Non-IRI subjects of each kind: beside a memory layer other than working memory, and in working memory. */
+  const NON_IRI_SUBJECTS = 40;
   const DEADLINE_MS = 10_000;
   let store: BlazegraphStore;
   let manager: BlazegraphNamespaceManager;
@@ -228,6 +235,18 @@ describe('durable metadata plan at size (live Blazegraph)', () => {
       });
     }
     for (let offset = 0; offset < quads.length; offset += 4_000) await store.insert(quads.slice(offset, offset + 4_000));
+    // Metadata from before writers were held to IRI subjects. One insert, so
+    // that a label names one node in all of its rows.
+    const nonIri: Quad[] = [];
+    for (let index = 0; index < NON_IRI_SUBJECTS; index += 1) {
+      nonIri.push(
+        { graph: SCALE_GRAPH, subject: `_:kept${index}`, predicate: `${DKG}memoryLayer`, object: VM },
+        { graph: SCALE_GRAPH, subject: `_:kept${index}`, predicate: `${DKG}label`, object: `"kept ${index}"` },
+        { graph: SCALE_GRAPH, subject: `_:working${index}`, predicate: `${DKG}memoryLayer`, object: WM },
+        { graph: SCALE_GRAPH, subject: `_:working${index}`, predicate: `${DKG}label`, object: `"working ${index}"` },
+      );
+    }
+    await store.insert(nonIri);
   }, 120_000);
 
   afterAll(async () => {
@@ -242,10 +261,12 @@ describe('durable metadata plan at size (live Blazegraph)', () => {
       registeredSubGraphNames: [],
       budgetKey: 'live-scale',
     });
-    // The lifecycle records and the subjects they name; no draft.
+    // The lifecycle records and the subjects they name; no draft. Then the
+    // rows of the non-IRI subjects that are not in working memory.
     expect(plan.subjects).toHaveLength(2 * LIFECYCLES);
     expect(plan.subjects.filter((entry) => entry.namedBy !== undefined)).toHaveLength(LIFECYCLES);
-    expect(plan.totalRows).toBe(3 * LIFECYCLES);
+    expect(plan.blankNodeRows).toBe(2 * NON_IRI_SUBJECTS);
+    expect(plan.totalRows).toBe(3 * LIFECYCLES + 2 * NON_IRI_SUBJECTS);
 
     const rows: Array<{ s: string; p: string; o: string }> = [];
     for (let offset = 0, guard = 0; offset < plan.totalRows && guard < 100; guard += 1) {
@@ -254,8 +275,15 @@ describe('durable metadata plan at size (live Blazegraph)', () => {
       for (const { s, p, o } of window) rows.push({ s, p, o });
       offset += window.length;
     }
-    expect(rows).toHaveLength(3 * LIFECYCLES);
+    expect(rows).toHaveLength(3 * LIFECYCLES + 2 * NON_IRI_SUBJECTS);
     expect(new Set(rows.map(({ s, p, o }) => JSON.stringify([s, p, o]))).size).toBe(rows.length);
     expect(rows.some((row) => row.s.includes('/draft-'))).toBe(false);
+    // The non-IRI rows are the tail, whole subjects, and none of working memory.
+    const tail = rows.slice(3 * LIFECYCLES);
+    expect(rows.slice(0, 3 * LIFECYCLES).every((row) => !row.s.startsWith('_:'))).toBe(true);
+    expect(tail.every((row) => row.s.startsWith('_:'))).toBe(true);
+    expect(new Set(tail.map((row) => row.s)).size).toBe(NON_IRI_SUBJECTS);
+    expect(tail.filter((row) => row.p === `${DKG}label`).map((row) => row.o).sort())
+      .toEqual(Array.from({ length: NON_IRI_SUBJECTS }, (_, index) => `"kept ${index}"`).sort());
   }, 60_000);
 });

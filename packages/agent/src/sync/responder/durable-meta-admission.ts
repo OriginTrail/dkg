@@ -79,7 +79,12 @@ export function durableMetaJoinRequestExclusionExpression(): string {
  * sync-responder-durable-meta-plan.test.ts pins the spelling.
  *
  * Every test here is an exact lookup from `?s`, so its cost follows the number
- * of subjects it is asked about. The one admission rule that is not such a
+ * of subjects it is asked about. The three rules that end at a memory layer
+ * are one property path from `?s` for that reason: every step of a path is
+ * followed from the term the step before it reached. Measured on Blazegraph
+ * 2.1.5, on a managed Oxigraph 0.5.8 and on the embedded Oxigraph, on a
+ * metadata graph of 200,000 rows of lifecycle, publication and activity
+ * records. The one admission rule that is not such a
  * lookup, a subject named by a promoted assertion, is decided in process with
  * {@link createAssertionNameMatcher} from the lifecycle records
  * {@link durableMetaPromotedAssertionsQuery} reads, and asked again per subject
@@ -100,6 +105,12 @@ export function durableMetaSubjectAdmissionExpression(
   const cgEntity = contextGraphDataGraphUri(contextGraphId);
   const graph = `<${assertSafeIri(contextGraphMetaGraphUri(contextGraphId))}>`;
   const notWorking = `FILTER(?ml != ${sparqlString(MemoryLayer.WorkingMemory)})`;
+  // The memory layers a subject is admitted by: its own, that of the record
+  // whose assertion graph it is, and that of a record it generated or used.
+  const reachesMemoryLayer = `(<${DKG_MEMORY_LAYER}>`
+    + ` | (^<${DKG_ASSERTION_GRAPH}>/<${DKG_MEMORY_LAYER}>)`
+    + ` | (<${PROV_GENERATED}>/<${DKG_MEMORY_LAYER}>)`
+    + ` | (<${PROV_USED}>/<${DKG_MEMORY_LAYER}>))`;
   const registeredSubGraphSubjects = [...new Set(registeredSubGraphNames)]
     .filter((name) => validateSubGraphName(name).valid)
     .map((name) => `<${assertSafeIri(`${cgEntity}/${name}`)}>`);
@@ -119,12 +130,7 @@ export function durableMetaSubjectAdmissionExpression(
              FILTER(STR(?scopeVersion) = ${sparqlString(String(GRAPH_KA_CONTENT_SCOPE_VERSION))})
              FILTER(REGEX(STR(?s), "^did:dkg:[^/]+/0x[0-9A-Fa-f]{40}/[0-9]+$"))
            }
-        || EXISTS { GRAPH ${graph} { ?s <${DKG_MEMORY_LAYER}> ?ml } ${notWorking} }
-        || EXISTS { GRAPH ${graph} { ?agLifecycle <${DKG_ASSERTION_GRAPH}> ?s ; <${DKG_MEMORY_LAYER}> ?ml } ${notWorking} }
-        || EXISTS {
-             GRAPH ${graph} { ?s (<${PROV_GENERATED}>|<${PROV_USED}>) ?evLifecycle . ?evLifecycle <${DKG_MEMORY_LAYER}> ?ml }
-             ${notWorking}
-           }
+        || EXISTS { GRAPH ${graph} { ?s ${reachesMemoryLayer} ?ml } ${notWorking} }
       )`;
 }
 

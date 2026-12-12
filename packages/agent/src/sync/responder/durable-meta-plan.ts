@@ -37,6 +37,12 @@ export const DURABLE_META_PLAN_MAX_BYTES_ESTIMATE = 64 * 1024 * 1024;
  */
 export const DURABLE_META_PLAN_SUBJECT_MAX_ROWS = 64_000;
 const DURABLE_META_PLAN_SUBJECT_CHUNK = 100;
+/**
+ * Rows of the metadata graph one read may cover under the production row cap:
+ * twice the cap and one more. A plan is refused at the cap, so a read reaches
+ * this bound only if the graph more than doubles after the plan's row count.
+ */
+const DURABLE_META_PLAN_ROW_SCAN_BOUND = 2 * DURABLE_META_PLAN_MAX_ROWS + 1;
 
 export interface DurableMetaPlanLimits {
   maxRows: number;
@@ -324,11 +330,13 @@ function subjectIndexAt(rowsBefore: readonly number[], offset: number): number {
  * changed size does. For a subject a promoted assertion names, the question is
  * put to the lifecycle record that named it.
  *
- * One group on purpose: the subjects, the row pattern and the admission as its
- * filter, with the graph as a constant. The subjects then drive the read on
- * both stores. Another spelling returns the same rows and costs more on one
- * store. Measured on Blazegraph 2.1.5 and 2.1.6 and on Oxigraph 0.5.8 (100
- * subjects of metadata graphs of 200,000 to 400,000 rows).
+ * The subjects and the admission are a group of their own, and the row pattern
+ * is joined to that group; the graph is a constant. The admission is then
+ * asked once per subject, and the admitted subjects drive the read of their
+ * rows. Two other spellings return the same rows and cost more on one store
+ * or the other. Measured on Blazegraph 2.1.5 and 2.1.6, on a managed Oxigraph
+ * 0.5.8 and on the embedded Oxigraph (100 subjects of metadata graphs of
+ * 87,000 to 200,000 rows).
  */
 async function readPlanSubjectRows(
   store: TripleStore,
@@ -361,9 +369,11 @@ async function readPlanSubjectRows(
   };
   await read(subjects.filter((entry) => entry.namedBy === undefined), (chunk) => `
       SELECT ?s ?p ?o WHERE {
-        VALUES ?s { ${chunk.map((entry) => `<${assertSafeIri(entry.subject)}>`).join(' ')} }
+        {
+          VALUES ?s { ${chunk.map((entry) => `<${assertSafeIri(entry.subject)}>`).join(' ')} }
+          FILTER${plan.admissionExpression}
+        }
         GRAPH <${plan.graph}> { ?s ?p ?o }
-        FILTER${plan.admissionExpression}
       }
     `);
   await read(subjects.filter((entry) => entry.namedBy !== undefined), (chunk) =>
@@ -390,11 +400,13 @@ async function readPlanSubjectRows(
  * which does not depend on labels. Conforming writers emit IRI subjects only;
  * this serves metadata a peer ingested before that was enforced (#1921).
  *
- * The blank-node test is a filter of its own, ahead of the admission, and the
- * graph is a constant: a store can then drop the rows of IRI subjects before
- * it evaluates the admission, which is all of them in a conforming graph.
- * Measured on Blazegraph 2.1.5 and 2.1.6 and on Oxigraph on a metadata graph
- * of 87,000 rows.
+ * The rows of non-IRI subjects come from a sub-select with a LIMIT of its own,
+ * and the admission is a filter outside it, so the admission is asked for
+ * those rows only, which is none in a conforming graph. The inner LIMIT bounds
+ * the rows the admission is asked for on every store. It is the row bound of
+ * the subject scan, which no graph a plan accepted reaches. Measured on
+ * Blazegraph 2.1.5 and 2.1.6, on a managed Oxigraph 0.5.8 and on the embedded
+ * Oxigraph (metadata graphs of 87,000 to 260,000 rows).
  */
 async function readPlanBlankNodeRows(
   store: TripleStore,
@@ -403,8 +415,10 @@ async function readPlanBlankNodeRows(
 ): Promise<SyncRow[]> {
   const result = await store.query(`
     SELECT ?s ?p ?o WHERE {
-      GRAPH <${plan.graph}> { ?s ?p ?o }
-      FILTER(isBlank(?s))
+      {
+        SELECT ?s ?p ?o WHERE { GRAPH <${plan.graph}> { ?s ?p ?o } FILTER(isBlank(?s)) }
+        LIMIT ${DURABLE_META_PLAN_ROW_SCAN_BOUND}
+      }
       FILTER${plan.admissionExpression}
     }
     LIMIT ${plan.blankNodeRows + 1}

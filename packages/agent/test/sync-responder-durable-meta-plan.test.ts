@@ -9,6 +9,7 @@ import {
 import {
   buildDurableMetaPlan,
   createResponderDurableMetaPlanMemo,
+  DURABLE_META_PLAN_MAX_ROWS,
   readDurableMetaPlanWindow,
   type DurableMetaPlan,
 } from '../src/sync/responder/durable-meta-plan.js';
@@ -860,12 +861,13 @@ describe('durable-meta session plan', () => {
     await store.close();
   });
 
-  it('writes the metadata graph as a constant in every read, and reads a page in one group led by its subjects', async () => {
+  it('writes each read of the plan in the spelling that was measured', async () => {
     // The spelling of these reads was chosen by measurement (Blazegraph 2.1.5
-    // and 2.1.6, Oxigraph 0.5.8, metadata graphs of 200,000 to 400,000 rows):
-    // see durableMetaSubjectAdmissionExpression and readPlanSubjectRows. Other
-    // spellings are valid SPARQL with the same answer and a cost that can grow
-    // with the store on one engine, so the text itself is pinned here.
+    // and 2.1.6, a managed Oxigraph 0.5.8 and the embedded Oxigraph, metadata
+    // graphs of 87,000 to 260,000 rows): see durableMetaSubjectAdmissionExpression,
+    // readPlanSubjectRows and readPlanBlankNodeRows. Other spellings are valid
+    // SPARQL with the same answer and a cost that can grow with the graph or
+    // the store on one engine, so the text itself is pinned here.
     const cgId = 'meta-plan-query-shapes';
     const graph = contextGraphMetaGraphUri(cgId);
     const cgEntity = `did:dkg:context-graph:${cgId}`;
@@ -915,24 +917,36 @@ describe('durable-meta session plan', () => {
     expect(scans[0]!.sparql).toMatch(/\} UNION \{ \{ SELECT \?s \(COUNT\(\*\) AS \?count\) WHERE \{ .* \} GROUP BY \?s \} FILTER\(/);
     expect(scans[0]!.sparql).not.toMatch(/\b(VALUES|BIND)\b/);
 
-    // A page of plain subjects: one group, the subjects first, the row pattern,
-    // the admission as its filter; no sub-select.
+    // The admission: the rules that end at a memory layer are one property
+    // path from the subject, and no other pattern reads a memory layer.
+    const admission = plan.admissionExpression.replace(/\s+/g, ' ');
+    expect(admission).toContain(
+      `EXISTS { GRAPH <${graph}> { ?s (<${DKG_NS}memoryLayer>`
+      + ` | (^<${DKG_NS}assertionGraph>/<${DKG_NS}memoryLayer>)`
+      + ` | (<http://www.w3.org/ns/prov#generated>/<${DKG_NS}memoryLayer>)`
+      + ` | (<http://www.w3.org/ns/prov#used>/<${DKG_NS}memoryLayer>)) ?ml } FILTER(?ml != "WM") }`,
+    );
+    expect(admission.match(/<[^>]*memoryLayer>/g)).toHaveLength(4);
+    expect(scans[0]!.sparql).toContain(admission);
+
+    // A page of plain subjects: the subjects and the admission in a group of
+    // their own, then the row pattern; no sub-select.
     const pageReads = queries.filter((query) =>
       query.source === 'sync.responder.readDurableMetaPlanSubjectRows' && !/STRENDS/.test(query.sparql));
     expect(pageReads).toHaveLength(1);
-    expect(pageReads[0]!.sparql.startsWith('SELECT ?s ?p ?o WHERE { VALUES ?s { <')).toBe(true);
-    expect(pageReads[0]!.sparql).toContain(`> } GRAPH <${graph}> { ?s ?p ?o } FILTER(`);
+    expect(pageReads[0]!.sparql.startsWith('SELECT ?s ?p ?o WHERE { { VALUES ?s { <')).toBe(true);
+    expect(pageReads[0]!.sparql).toContain(`> } FILTER${admission} } GRAPH <${graph}> { ?s ?p ?o } }`);
     expect(pageReads[0]!.sparql.match(/\bSELECT\b/g)).toHaveLength(1);
     expect(pageReads[0]!.sparql.match(/\bVALUES\b/g)).toHaveLength(1);
 
-    // The non-IRI tail: the rows of the graph, the blank-node test as a filter
-    // of its own, then the admission.
+    // The non-IRI tail: the rows of non-IRI subjects from a sub-select with a
+    // LIMIT of its own, and the admission as a filter outside it.
     const tail = queries.filter((query) => query.source === 'sync.responder.readDurableMetaPlanBlankNodeRows');
     expect(tail).toHaveLength(1);
-    expect(tail[0]!.sparql.startsWith(
-      `SELECT ?s ?p ?o WHERE { GRAPH <${graph}> { ?s ?p ?o } FILTER(isBlank(?s)) FILTER(`,
-    )).toBe(true);
-    expect(tail[0]!.sparql.match(/\bSELECT\b/g)).toHaveLength(1);
+    expect(tail[0]!.sparql).toBe(
+      `SELECT ?s ?p ?o WHERE { { SELECT ?s ?p ?o WHERE { GRAPH <${graph}> { ?s ?p ?o } FILTER(isBlank(?s)) }`
+      + ` LIMIT ${2 * DURABLE_META_PLAN_MAX_ROWS + 1} } FILTER${admission} } LIMIT ${plan.blankNodeRows + 1}`,
+    );
     await store.close();
   });
 });
