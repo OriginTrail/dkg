@@ -23,7 +23,7 @@ import {
   type TxResult,
 } from '@origintrail-official/dkg-chain';
 import { DEFAULT_TOP_UP_LIMIT, topUpLimitBps, topUpOutlook } from './auto-top-up.js';
-import { SOFT_CEILING_PERCENT } from './gateway-book.js';
+import { SOFT_CEILING_PERCENT, type BudgetExposure } from './gateway-book.js';
 import { MarketplaceRefusal, accountStanding, renewsEpoch, type AccountStanding, type Buyer, type FundingCheck } from './buyer.js';
 import { serviceToWire, topUpLimitAt, type FundingSource, type StandingPlan } from './plan.js';
 
@@ -52,7 +52,7 @@ export async function sourceView(chain: MarketplaceChainAdapter, source: Funding
 }
 
 /** A budget's receipts this node holds and has not seen landed, as the gateway counts them. */
-export type HeldValue = (subscriptionId: string, budgetIndex: number) => bigint;
+export type HeldValue = (subscriptionId: string, budgetIndex: number) => bigint | BudgetExposure;
 
 /** A subscription and its budgets: what each used and has left on chain, what the node holds, and its soft ceiling. */
 export async function subscriptionView(chain: MarketplaceChainAdapter, s: Subscription, held?: HeldValue) {
@@ -72,6 +72,7 @@ export async function subscriptionView(chain: MarketplaceChainAdapter, s: Subscr
         chain.budgetUsed(s.subscriptionId, budgetIndex),
         chain.budgetLeft(s.subscriptionId, budgetIndex),
       ]);
+      const exposure = held?.(s.subscriptionId, budgetIndex) ?? 0n;
       return {
         budgetIndex,
         serviceId: b.serviceId,
@@ -80,7 +81,8 @@ export async function subscriptionView(chain: MarketplaceChainAdapter, s: Subscr
         ...amount('value', b.value),
         ...amount('maxPricePerUnit', b.maxPricePerUnit),
         ...amount('used', used),
-        ...amount('held', held?.(s.subscriptionId, budgetIndex) ?? 0n),
+        ...amount('held', typeof exposure === 'bigint' ? exposure : exposure.held),
+        ...amount('heldReserved', typeof exposure === 'bigint' ? 0n : exposure.reserved),
         ...amount('left', left),
         ...amount('softCeiling', (b.value * SOFT_CEILING_PERCENT) / 100n),
       };
