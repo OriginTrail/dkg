@@ -186,7 +186,11 @@ async function sellerAnswer(seller: Seller, method: string, route: string, req: 
   if (method === 'GET' && route === '/seller') return sellerStatusView(seller);
   if (method === 'POST' && route === '/seller/land') return landNowView(seller);
   const price = /^\/seller\/offerings\/(0x[0-9a-fA-F]{64})\/price$/.exec(route);
-  if (method === 'PUT' && price) return setNextPriceView(seller, price[1]!.toLowerCase(), parseWei((await bodyOf(req)).price, 'price'));
+  if (method === 'PUT' && price) {
+    const body = await bodyOf(req);
+    if (body.standing !== undefined && typeof body.standing !== 'boolean') throw new PlanError('standing must be a boolean');
+    return setNextPriceView(seller, price[1]!.toLowerCase(), parseWei(body.price, 'price'), body.standing !== false);
+  }
   return undefined;
 }
 

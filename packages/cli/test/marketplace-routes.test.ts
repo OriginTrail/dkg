@@ -287,10 +287,22 @@ describe('the seller routes', () => {
     expect(await api('POST', '/api/marketplace/seller/land', {})).toMatchObject({ status: 200, body: { batches: [], stopped: 'nothing-ready' } });
     const price = `/api/marketplace/seller/offerings/${SERVICE}/price`;
     expect(await api('PUT', price, { price: '25' }, agent)).toMatchObject({ status: 403, body: { code: 'NodeAdminRequired' } });
-    expect(await api('PUT', price, { price: '25' })).toMatchObject({ status: 200, body: { serviceId: SERVICE, price: '10', nextPrice: '25' } });
-    for (const bad of [{ price: '0' }, { price: 25 }, {}]) expect(await api('PUT', price, bad)).toMatchObject({ status: 400, body: { code: 'InvalidRequest' } });
+    expect(await api('PUT', price, { price: '25' })).toMatchObject({ status: 200, body: { serviceId: SERVICE, price: '10', nextPrice: '25', standing: true } });
+    for (const bad of [{ price: '0' }, { price: 25 }, { price: '25', standing: 'false' }, {}]) expect(await api('PUT', price, bad)).toMatchObject({ status: 400, body: { code: 'InvalidRequest' } });
     expect(await api('PUT', `/api/marketplace/seller/offerings/0x${'99'.repeat(32)}/price`, { price: '5' })).toMatchObject({ status: 404, body: { code: 'ServiceNotFound' } });
     expect((await api('GET', '/api/marketplace/seller/elsewhere')).status).toBe(404);
+  });
+
+  it('keeps an explicit one-epoch price separate from the standing price', async () => {
+    const price = `/api/marketplace/seller/offerings/${SERVICE}/price`;
+    await api('PUT', price, { price: '25', standing: true });
+    mock.__advanceEpoch();
+    expect(await api('PUT', price, { price: '30', standing: false })).toMatchObject({
+      status: 200, body: { price: '25', nextPrice: '30', nextPriceSource: 'set', standing: false },
+    });
+    expect((await api('GET', '/api/marketplace/seller')).body.offerings).toMatchObject([{ nextPrice: '30', standing: false }]);
+    mock.__advanceEpoch();
+    expect((await api('GET', '/api/marketplace/seller')).body.offerings).toMatchObject([{ price: '30', nextPrice: '25', standing: true }]);
   });
 
   it('refuse a next price with 409 once its epoch has started, and keep the price that epoch froze', async () => {

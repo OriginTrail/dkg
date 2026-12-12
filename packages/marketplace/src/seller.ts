@@ -11,8 +11,8 @@
  *   keeps what the last one read.
  * - **Prices.** A service's price per unit, in wei, is set per epoch. The
  *   current epoch's is frozen the first time it is used and kept on disk. The
- *   next epoch's can be set ahead of it, until that epoch starts; the settings'
- *   price applies to epochs neither frozen nor set.
+ *   next epoch's can be set ahead of it, until that epoch starts. A set price
+ *   stands until changed unless it is explicitly for one epoch.
  * - **Offers.** Each service's offer is a Knowledge Asset in the Marketplace
  *   Context Graph's Verifiable Memory, kept by the offer job (offer-job.ts):
  *   it names the node's peer id, and the receipts' operational wallet signs
@@ -70,8 +70,6 @@
  *   waits for, beside landing, each on its own. A tick that fails as a whole
  *   is tried again soon, and never past the final tick.
  */
-import { join } from 'node:path';
-import { readFile } from 'node:fs/promises';
 import { ethers } from 'ethers';
 import {
   QUERY_INFERENCE_RECEIPT_TYPES,
@@ -86,9 +84,9 @@ import {
   type ServiceRequest,
   type Subscription,
 } from '@origintrail-official/dkg-chain';
-import { MarketplaceRefusal } from './buyer.js';
 import { UpstreamError, type Connector } from './connector.js';
-import { KeyedLock, setAside, writeDurably } from './journal.js';
+import { KeyedLock } from './journal.js';
+import { SellerPrices } from './seller-prices.js';
 import { DEFAULT_LANDING, Lander, nextLandingAt, secondsToNextTick, secondsToRetry, type LandingReport, type LandingSettings } from './landing.js';
 import { callInputsOf, type CallInputs } from './calls.js';
 import { SellerLedger, type ServedCall } from './ledger.js';
@@ -97,7 +95,7 @@ import { CALL_OFFERS, type CallServiceOffer, type OfferedCall } from './offers-c
 import { ServiceBackend } from './seller-backend.js';
 import { inputUnitsBound } from './seller-bounds.js';
 import { CallServices, type CallServeAnswer, type SellerCallService, type SellerCallSetting } from './seller-call.js';
-import { answerOf, minBig, pricesFrom, resultOf } from './seller-results.js';
+import { answerOf, minBig, resultOf } from './seller-results.js';
 import {
   PEER_LIMITS,
   WireError,
@@ -208,7 +206,7 @@ export class Seller {
   lastLanding: LandingReport | undefined;
   readonly landing: LandingSettings;
   private readonly lock = new KeyedLock();
-  private prices: Record<string, Record<string, string>> = {};
+  private readonly prices: SellerPrices;
   private identityId = 0n;
   private open = false;
   private domain: MarketplaceDomain | undefined;
@@ -239,7 +237,10 @@ export class Seller {
   private read: Promise<void> = Promise.resolve();
 
   constructor(private readonly deps: SellerDeps) {
-    this.services = new Map(deps.services.map((s) => [s.serviceId.toLowerCase(), s]));
+    this.services = new Map(deps.services.map((service) => {
+      const serviceId = service.serviceId.toLowerCase();
+      return [serviceId, serviceId === service.serviceId ? service : { ...service, serviceId }];
+    }));
     this.backends = new Map(deps.services.map((s) => [
       s.serviceId.toLowerCase(),
       new ServiceBackend(s.connector, { model: s.model, takesTools: s.tools === true, timeoutMs: s.backendTimeoutMs ?? DEFAULT_BACKEND_TIMEOUT_MS }, deps.log),
@@ -255,10 +256,8 @@ export class Seller {
       chain: deps.chain, dir: deps.dir, signer: deps.signer, peerId: deps.peerId, tickSeconds: deps.tickSeconds, ...(deps.log ? { log: deps.log } : {}),
     };
     const gate = () => ({ identityId: this.identityId, open: this.open, domain: this.domain });
-    const prices = async (serviceId: string, epoch: number) => {
-      const service = this.serviceOf(serviceId);
-      return { price: await this.priceFor(service, epoch, epoch), nextPrice: await this.priceFor(service, epoch + 1, epoch) };
-    };
+    this.prices = new SellerPrices(deps.dir, async () => (await deps.chain.getEpochTimes()).epoch, deps.log);
+    const prices = (serviceId: string, epoch: number) => this.prices.pair(this.serviceOf(serviceId), epoch);
     this.offers = deps.offers && new OfferJob({
       ...job, assets: deps.offers, kind: MODEL_OFFERS, seller: { gate, services: () => [...this.services.values()], prices },
     });
@@ -298,62 +297,24 @@ export class Seller {
     return this.lastLanding;
   }
 
-  /** A service's price this epoch, which freezes it, and the next epoch's. */
-  async pricesOf(serviceId: string): Promise<{ price: bigint; nextPrice: bigint }> {
+  /** A service's current frozen price and where its next price comes from. */
+  async pricesOf(serviceId: string) {
     const service = this.serviceOf(serviceId);
-    const { epoch } = await this.deps.chain.getEpochTimes();
-    return { price: await this.priceFor(service, epoch, epoch), nextPrice: await this.priceFor(service, epoch + 1, epoch) };
+    return this.prices.pair(service, (await this.deps.chain.getEpochTimes()).epoch);
   }
 
-  /**
-   * Set a service's price for the next epoch; this epoch's stays as it is
-   * frozen. Refused with `EpochStarted` when that epoch starts before the
-   * price is kept: its price may be frozen by then.
-   */
-  async setNextPrice(serviceId: string, price: bigint): Promise<void> {
-    const service = this.serviceOf(serviceId);
-    const next = (await this.deps.chain.getEpochTimes()).epoch + 1;
-    await this.lock.run('prices', async () => {
-      // Read again under the lock: the epoch may have turned while this waited for it.
-      if ((await this.deps.chain.getEpochTimes()).epoch >= next) throw new MarketplaceRefusal('EpochStarted', [service.serviceId, String(next)]);
-      await this.storePrice(service.serviceId, next, price);
-    });
+  /** Schedule a price without changing the current epoch. */
+  async setNextPrice(serviceId: string, price: bigint, standing = true): Promise<void> {
+    await this.prices.setNext(this.serviceOf(serviceId), price, standing);
   }
 
-  /**
-   * Read the ledger, the offers published and the frozen prices. Call once
-   * before serving. A prices file that is empty or not prices, as a power loss
-   * during a write can leave it, is moved aside and logged, and the seller
-   * starts with none: this epoch's prices are frozen again from the settings.
-   * A ledger that cannot be read starts empty (`SellerLedger.load`). A prices
-   * file it cannot read at all, a read error that may pass, or a record of the
-   * offers published that cannot be read (`OfferJob.load`) fails the load.
-   */
+  /** Read the ledger, the offers published and both price files before serving. */
   async load(): Promise<void> {
     await this.ledger.load();
     await this.offers?.load();
     await this.callOffers?.load();
     await this.calls.refresh();
-    const file = join(this.deps.dir, 'seller-prices.json');
-    let text: string;
-    try {
-      text = await readFile(file, 'utf8');
-    } catch (err) {
-      if ((err as { code?: string }).code !== 'ENOENT') throw err;
-      return;
-    }
-    const prices = pricesFrom(text);
-    if (prices) {
-      this.prices = prices;
-      return;
-    }
-    let where: string;
-    try {
-      where = `it was moved to ${await setAside(file)}`;
-    } catch (err) {
-      where = `it could not be moved aside (${messageOf(err)})`;
-    }
-    this.deps.log?.(`[marketplace] the seller's prices ${file} could not be read; ${where}, and this epoch's prices are frozen again from the settings`);
+    await this.prices.load([...this.services.values(), ...this.calls.services.values()], this.calls.unresolvedOperations());
   }
 
   /** The gate, then landing, beside the offer jobs and the call services' definitions read. Returns the seconds to the next tick. */
@@ -443,10 +404,10 @@ export class Seller {
     for (const id of services) {
       const s = this.services.get(id);
       const c = this.calls.definitionOf(id) ? this.calls.services.get(id) : undefined;
-      if (c) offers.push({ serviceId: c.serviceId, pricePerUnit: (await this.priceFor(c, times.epoch, times.epoch)).toString(), available, capacity: c.capacity });
+      if (c) offers.push({ serviceId: c.serviceId, pricePerUnit: (await this.prices.at(c, times.epoch)).toString(), available, capacity: c.capacity });
       if (!s) continue;
       offers.push({
-        serviceId: s.serviceId, pricePerUnit: (await this.priceFor(s, times.epoch, times.epoch)).toString(), available: available && this.offers?.states.serves(id) !== false, capacity: s.capacity,
+        serviceId: s.serviceId, pricePerUnit: (await this.prices.at(s, times.epoch)).toString(), available: available && this.offers?.states.serves(id) !== false, capacity: s.capacity,
         ...(this.backendFor(s).takesTools ? { tools: true as const } : {}),
       });
     }
@@ -512,7 +473,7 @@ export class Seller {
       // A buyer sends a call with tools only to a seller whose quote says it takes them.
       return refusal('BadRequest', 'this service takes no tool calls');
     }
-    if (request.pricePerUnit !== await this.priceFor(service, times.epoch, times.epoch)) return refusal('WrongPrice');
+    if (request.pricePerUnit !== await this.prices.at(service, times.epoch)) return refusal('WrongPrice');
     // 2. A signature with a low s, from some key: the subscription's session key is checked once it is read.
     const signer = recoverSigner(requestDigest, call.signature);
     if (!signer) return refusal('BadSignature');
@@ -757,24 +718,6 @@ export class Seller {
   private expiresTooSoon(service: SellerService | SellerCallService, request: ServiceRequest, now: number): boolean {
     const timeoutMs = 'connector' in service ? service.backendTimeoutMs ?? DEFAULT_BACKEND_TIMEOUT_MS : service.timeoutMs;
     return request.expiry - now < Math.ceil(timeoutMs / 1_000) + RECEIPT_SECONDS;
-  }
-
-  /** The price of `service` in `epoch`, frozen and stored once the epoch is current. */
-  private async priceFor(service: { serviceId: string; pricePerUnit: bigint }, epoch: number, current: number): Promise<bigint> {
-    const stored = () => this.prices[service.serviceId]?.[String(epoch)];
-    if (stored() !== undefined) return BigInt(stored()!);
-    if (epoch !== current) return service.pricePerUnit;
-    return this.lock.run('prices', async () => {
-      if (stored() === undefined) await this.storePrice(service.serviceId, epoch, service.pricePerUnit);
-      return BigInt(stored()!);
-    });
-  }
-
-  /** Keep a price for an epoch on disk: written beside the prices file, synced, then renamed over it. Under the prices lock. */
-  private async storePrice(serviceId: string, epoch: number, price: bigint): Promise<void> {
-    const prices = { ...this.prices, [serviceId]: { ...this.prices[serviceId], [String(epoch)]: price.toString() } };
-    await writeDurably(join(this.deps.dir, 'seller-prices.json'), `${JSON.stringify(prices, null, 2)}\n`);
-    this.prices = prices;
   }
 
   private serviceOf(serviceId: string): SellerService | SellerCallService {
