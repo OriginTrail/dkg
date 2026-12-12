@@ -1,10 +1,11 @@
 import { getEventListeners } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ethers } from 'ethers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  ChainRpcTransportError,
   RpcEndpointsExhaustedError,
   RpcRequestGovernorQueueFullError,
   createRpcTimeoutError,
@@ -20,7 +21,7 @@ import {
   type PublisherState,
 } from '../src/publisher-runner.js';
 import { PublisherStartupAdmission, PublisherWalletBootstrapStalledError } from '../src/publisher-startup-admission.js';
-import { addPublisherWallet } from '../src/publisher-wallets.js';
+import { addPublisherWallet, publisherWalletsPath } from '../src/publisher-wallets.js';
 import {
   PUBLISHER_STARTUP_RETRY_INITIAL_DELAY_MS,
   PUBLISHER_STARTUP_RETRY_MAX_DELAY_MS,
@@ -35,6 +36,11 @@ const STARTUP_FAILED = {
   available: false, reason: 'publisher_startup_failed', retryable: false, operatorActionRequired: true,
 } as const;
 const ENABLED_CONFIG = { publisher: { enabled: true } } as DkgConfig;
+// Local failures whose text a message heuristic would take for a 5xx or a timeout.
+const ADDRESS_500 = '0x0000000000000000000000000000000000000500';
+const ADDRESS_MISMATCH_500 = 'Address mismatch in publisher-wallets.json: expected '
+  + `0x0000000000000000000000000000000000000001 but got ${ADDRESS_500}`;
+const LOCAL_TIMEOUT = 'Publisher store recovery query timeout after 30000ms';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -104,10 +110,30 @@ describe('isTransientPublisherStartupFailure', () => {
     ['wallet bootstrap made no RPC progress', new PublisherWalletBootstrapStalledError(
       'Publisher wallet bootstrap made no RPC progress for 60000ms',
     )],
-    ['a raw refused connection', Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' })],
-    ['a rate-limited provider', Object.assign(new Error('too many requests'), { status: 429 })],
+    ['a transport code survived a plain-object re-wrap', { code: 'RPC_ENDPOINTS_EXHAUSTED', message: 'fetch failed' }],
   ])('retries when %s', (_label, error) => {
     expect(isTransientPublisherStartupFailure(error)).toBe(true);
+  });
+
+  // Only the chain transport code counts: the same failures without one, and local errors whose
+  // text looks like a network, timeout or 5xx problem, are not retried.
+  it.each([
+    ['an uncoded refused connection', Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' })],
+    ['an uncoded 429 response', Object.assign(new Error('too many requests'), { status: 429 })],
+    ['an uncoded 5xx response', Object.assign(new Error('server response 503 Service Unavailable'), {
+      code: 'SERVER_ERROR', status: 503,
+    })],
+    ['a generic TIMEOUT code', Object.assign(new Error('request timeout'), { code: 'TIMEOUT' })],
+    ['a wallet address mismatch whose address contains 500', new Error(ADDRESS_MISMATCH_500)],
+    ['a local error whose message says timeout', new Error(LOCAL_TIMEOUT)],
+    ['a timed-out transport failure that names a transaction', createRpcTimeoutError('receipt wait timed out', {
+      txHash: `0x${'ab'.repeat(32)}`,
+    })],
+    ['a receipt lookup failure', new ChainRpcTransportError(
+      'RPC_RECEIPT_LOOKUP_FAILED', 'receipt lookup failed on all configured RPC endpoints',
+    )],
+  ])('settles %s as permanent', (_label, error) => {
+    expect(isTransientPublisherStartupFailure(error)).toBe(false);
   });
 
   it.each([
@@ -121,6 +147,11 @@ describe('isTransientPublisherStartupFailure', () => {
     ['an error whose fields throw', { get code(): string { throw new Error('unreadable'); } }],
   ])('does not retry %s', (_label, error) => {
     expect(isTransientPublisherStartupFailure(error)).toBe(false);
+  });
+
+  it('reads a value whose prototype cannot be read as permanent', () => {
+    const unreadable = new Proxy({}, { getPrototypeOf: () => { throw new Error('unreadable'); } });
+    expect(isTransientPublisherStartupFailure(unreadable)).toBe(false);
   });
 });
 
@@ -314,14 +345,19 @@ describe('runPublisherStartupWithRetry', () => {
     expect(maxInFlight).toBe(1);
   });
 
-  it('keeps a permanent failure as publisher_startup_failed with the existing log line and no retry', async () => {
-    const error = new Error('Publisher wallets file is not valid JSON');
+  it.each([
+    ['a wallet file error', 'Publisher wallets file is not valid JSON'],
+    // Neither text is a chain outage, although one contains `500` and the other names a timeout.
+    ['a wallet address mismatch whose address contains 500', ADDRESS_MISMATCH_500],
+    ['a local error whose message says timeout', LOCAL_TIMEOUT],
+  ])('keeps %s as publisher_startup_failed with the existing log line and no second attempt', async (_label, message) => {
+    const error = new Error(message);
     const start = vi.fn(async () => failed(error));
     const h = harness(start);
     await macrotask();
     expect(h.settled()).toBe(true);
     expect(h.state()).toEqual({ runtime: null, availability: STARTUP_FAILED, error });
-    expect(h.log.mock.calls).toEqual([['Async publisher startup failed: Publisher wallets file is not valid JSON']]);
+    expect(h.log.mock.calls).toEqual([[`Async publisher startup failed: ${message}`]]);
     expect(vi.getTimerCount()).toBe(0);
     await vi.advanceTimersByTimeAsync(PUBLISHER_STARTUP_RETRY_MAX_DELAY_MS * 4);
     expect(start).toHaveBeenCalledTimes(1);
@@ -387,16 +423,13 @@ describe('a real publisher startup against unreachable chain endpoints', () => {
     dataDir = undefined;
   });
 
-  // The incident's shape: with several endpoints the message names every one; with one it is the raw failure.
-  it.each([
-    ['two endpoints', ['http://127.0.0.1:1', 'http://127.0.0.1:2'], /read failed on all configured RPC endpoints \(127\.0\.0\.1:1, 127\.0\.0\.1:2\): /],
-    ['one endpoint', ['http://127.0.0.1:1'], /fetch failed/],
-  ])('with %s, fails with endpoint exhaustion, keeps publisher_starting and schedules a retry', async (_label, rpcUrls, message) => {
+  /** Real startup attempts against `rpcUrls`, where nothing listens: every endpoint refuses the connection. */
+  async function realStartup(rpcUrls: string[]) {
     vi.stubEnv('DKG_PUBLISHER_START_PAUSED', '');
-    dataDir = await mkdtemp(join(tmpdir(), 'dkg-publisher-startup-retry-'));
+    const dir = await mkdtemp(join(tmpdir(), 'dkg-publisher-startup-retry-'));
+    dataDir = dir;
     const store = await createTripleStore({ backend: 'oxigraph' });
     closeStore = () => store.close();
-    await addPublisherWallet(dataDir, ethers.Wallet.createRandom().privateKey);
     const controller = new AbortController();
     const config = {
       name: 'publisher-startup-retry-test',
@@ -406,32 +439,42 @@ describe('a real publisher startup against unreachable chain endpoints', () => {
       publisher: { enabled: true, pollIntervalMs: 600_000 },
     } as DkgConfig;
     const attemptLog = vi.fn<(message: string) => void>();
+    const outcomes: PublisherStartupOutcome[] = [];
+    const start = async () => {
+      const outcome = await startPublisherRuntimeWithOutcome({
+        dataDir: dir,
+        config,
+        store,
+        keypair: await generateEd25519Keypair(),
+        chainBase: {
+          rpcUrl: rpcUrls[0],
+          rpcUrls,
+          hubAddress: '0x1111111111111111111111111111111111111111',
+          chainId: 'evm:31337',
+        },
+        startupSignal: controller.signal,
+        log: attemptLog,
+      });
+      outcomes.push(outcome);
+      return outcome;
+    };
+    return { dir, config, controller, attemptLog, outcomes, start };
+  }
+
+  // The incident's shape: with several endpoints the message names every one; with one it is the raw failure.
+  it.each([
+    ['two endpoints', ['http://127.0.0.1:1', 'http://127.0.0.1:2'], /read failed on all configured RPC endpoints \(127\.0\.0\.1:1, 127\.0\.0\.1:2\): /],
+    ['one endpoint', ['http://127.0.0.1:1'], /fetch failed/],
+  ])('with %s, fails with endpoint exhaustion, keeps publisher_starting and schedules a retry', async (_label, rpcUrls, message) => {
+    const { dir, config, controller, attemptLog, outcomes, start } = await realStartup(rpcUrls);
+    await addPublisherWallet(dir, ethers.Wallet.createRandom().privateKey);
     const retryScheduled = deferred<string>();
     let state: PublisherState = createInitialPublisherState(config);
-    const outcomes: PublisherStartupOutcome[] = [];
     const run = runPublisherStartupWithRetry({
       signal: controller.signal,
       setState: (outcome) => { state = outcome; },
       log: (line) => { if (line.includes('retrying in')) retryScheduled.resolve(line); },
-      start: async () => {
-        const outcome = await startPublisherRuntimeWithOutcome({
-          dataDir: dataDir!,
-          config,
-          store,
-          keypair: await generateEd25519Keypair(),
-          // Nothing listens on these ports: every endpoint refuses the connection.
-          chainBase: {
-            rpcUrl: rpcUrls[0],
-            rpcUrls,
-            hubAddress: '0x1111111111111111111111111111111111111111',
-            chainId: 'evm:31337',
-          },
-          startupSignal: controller.signal,
-          log: attemptLog,
-        });
-        outcomes.push(outcome);
-        return outcome;
-      },
+      start,
     });
 
     // A startup that settles without scheduling a retry ends the race instead of timing out.
@@ -440,7 +483,9 @@ describe('a real publisher startup against unreachable chain endpoints', () => {
     const [outcome] = outcomes;
     expect(outcome.availability).toEqual(STARTUP_FAILED);
     const error = 'error' in outcome ? outcome.error : undefined;
+    // The code is on the error itself, with one endpoint as with two: no `cause` needs reading.
     expect(error).toMatchObject({ code: 'RPC_ENDPOINTS_EXHAUSTED' });
+    expect((error as { txHash?: string }).txHash).toBeUndefined();
     expect((error as Error).message).toMatch(message);
     expect(line).toBe(`Async publisher startup attempt 1 failed: ${(error as Error).message}; retrying in 15s`);
     expect(state).toEqual({ runtime: null, availability: STARTING });
@@ -450,5 +495,29 @@ describe('a real publisher startup against unreachable chain endpoints', () => {
     await run;
     expect(outcomes).toHaveLength(1);
     expect(state).toEqual({ runtime: null, availability: STARTING });
+  }, 60_000);
+
+  it('settles a wallet entry whose recorded address contains 500 as publisher_startup_failed, logged once and never retried', async () => {
+    const { dir, config, controller, outcomes, start } = await realStartup(['http://127.0.0.1:1']);
+    const wallet = ethers.Wallet.createRandom();
+    await writeFile(
+      publisherWalletsPath(dir),
+      JSON.stringify({ wallets: [{ address: ADDRESS_500, privateKey: wallet.privateKey }] }),
+      { mode: 0o600 },
+    );
+    const retryScheduled = deferred<string>();
+    const log = vi.fn((line: string) => { if (line.includes('retrying in')) retryScheduled.resolve(line); });
+    let state: PublisherState = createInitialPublisherState(config);
+    const run = runPublisherStartupWithRetry({ signal: controller.signal, setState: (outcome) => { state = outcome; }, log, start });
+
+    // The loop must end on its own, before any retry is scheduled.
+    const ended = await Promise.race([run.then(() => 'settled without a retry'), retryScheduled.promise]);
+    controller.abort(new Error('Daemon is shutting down'));
+    await run;
+    expect(ended).toBe('settled without a retry');
+    const message = `Address mismatch in publisher-wallets.json: expected ${wallet.address} but got ${ADDRESS_500}`;
+    expect(outcomes).toHaveLength(1);
+    expect(state).toEqual({ runtime: null, availability: STARTUP_FAILED, error: expect.objectContaining({ message }) });
+    expect(log.mock.calls).toEqual([[`Async publisher startup failed: ${message}`]]);
   }, 60_000);
 });

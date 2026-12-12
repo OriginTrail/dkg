@@ -1,4 +1,4 @@
-import { isRetryableRpcError } from '@origintrail-official/dkg-chain';
+import { isTransientRpcTransportFailureWithoutTransaction } from '@origintrail-official/dkg-chain';
 import type { PublisherStartupOutcome } from '../publisher-runner.js';
 import { PublisherWalletBootstrapStalledError } from '../publisher-startup-admission.js';
 
@@ -8,22 +8,24 @@ export const PUBLISHER_STARTUP_RETRY_INITIAL_DELAY_MS = 15_000;
 export const PUBLISHER_STARTUP_RETRY_MAX_DELAY_MS = 300_000;
 
 /**
- * Whether a failed async-publisher startup came from the chain being unreachable, slow or
- * rate-limited, so the same startup can succeed later without operator action.
- *
- * Delegates to the chain package's caller-level RPC classifier, the one the agent's boot-time
- * chain retry uses. It accepts the typed transport errors the failover client raises
- * (`RPC_ENDPOINTS_EXHAUSTED`, i.e. "... failed on all configured RPC endpoints", `RPC_TIMEOUT`,
- * `RPC_REQUEST_GOVERNOR_QUEUE_FULL`) and raw network, timeout, 429 and 5xx shapes, and rejects
- * reverts, invalid arguments and nonce errors. A wallet identity read that made no RPC progress
- * for its inactivity bound qualifies too: it hung with no per-attempt cap (a node with one RPC
- * endpoint) or the local RPC queue refused it throughout.
- * Anything else (wallet files, configuration, recovery invariants) stays a permanent
- * `publisher_startup_failed`. Throw-safe: a classifier failure reads as permanent.
+ * Whether a failed async-publisher startup came from the chain being unreachable, so the same
+ * startup can succeed later without operator action. Only typed signals count, never message text:
+ *   - a chain transport failure that names no transaction, as the chain package's
+ *     `isTransientRpcTransportFailureWithoutTransaction` defines it (`RPC_ENDPOINTS_EXHAUSTED`,
+ *     i.e. "... failed on all configured RPC endpoints", `RPC_TIMEOUT`,
+ *     `RPC_REQUEST_GOVERNOR_QUEUE_FULL`). The failover client raises `RPC_ENDPOINTS_EXHAUSTED` once a
+ *     read failed on every endpoint, one or several, and chain initialisation wraps raw transport
+ *     errors the same way;
+ *   - a wallet identity read that made no RPC progress for its inactivity bound: it hung with no
+ *     per-attempt cap (a node with one RPC endpoint) or the local RPC queue refused it throughout.
+ * Everything else stays a permanent `publisher_startup_failed`, including uncoded network errors and
+ * local errors whose text happens to mention a timeout or a status number (a wallet address
+ * containing `500`). Throw-safe: a check that throws reads as permanent.
  */
 export function isTransientPublisherStartupFailure(error: unknown): boolean {
   try {
-    return error instanceof PublisherWalletBootstrapStalledError || isRetryableRpcError(error);
+    return error instanceof PublisherWalletBootstrapStalledError
+      || isTransientRpcTransportFailureWithoutTransaction(error);
   } catch {
     return false;
   }
