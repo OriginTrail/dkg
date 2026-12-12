@@ -215,6 +215,7 @@ import { createContextGraphJoinPolicyStore } from './join-policy-store.js';
 
 import { createAdmissionRecoveryCapabilityProbe, createInitialPublisherState, createPublicSnapshotStore, createPublisherControlFromStore, startPublisherRuntimeWithOutcome, type PublisherState } from '../publisher-runner.js';
 import { backfillVmPublishIntentIndexOnBoot } from './vm-publish-intent-backfill.js';
+import { runPublisherStartupWithRetry } from './publisher-startup-retry.js';
 import { createCatchupRunner, type CatchupJobResult, type CatchupRunner } from '../catchup-runner.js';
 import {
   reconcileConfiguredContextGraphMetadata,
@@ -2517,8 +2518,13 @@ async function runDaemonInnerWithStartupOwnership(
 
     publisherStartupTimer = setTimeout(() => {
       if (publisherStartupController.signal.aborted) return;
-      publisherStartup = (async () => {
-        const outcome = await startPublisherRuntimeWithOutcome({
+      // A chain-unavailable failure is retried with capped backoff (state stays `publisher_starting`);
+      // shutdown's abort ends the retries, and a runtime that starts after it is stopped.
+      publisherStartup = runPublisherStartupWithRetry({
+        signal: publisherStartupController.signal,
+        log,
+        setState: (outcome) => { publisherState = outcome; },
+        start: () => startPublisherRuntimeWithOutcome({
           dataDir: dkgDir(),
           config,
           store: agent.store,
@@ -2538,19 +2544,8 @@ async function runDaemonInnerWithStartupOwnership(
           publicSnapshotStore,
           log,
           startupSignal: publisherStartupController.signal,
-        });
-        if (publisherStartupController.signal.aborted) {
-          await outcome.runtime?.stop();
-          return;
-        }
-        publisherState = outcome;
-        if (!outcome.availability.available
-          && outcome.availability.reason === 'publisher_startup_failed'
-          && 'error' in outcome) {
-          const err = outcome.error as any;
-          log(`Async publisher startup failed: ${err?.message ?? String(err)}`);
-        }
-      })().catch((error) => {
+        }),
+      }).catch((error) => {
         log(`Publisher startup cleanup error: ${error instanceof Error ? error.message : String(error)}`);
       });
     }, 0);
