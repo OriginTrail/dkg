@@ -52,7 +52,7 @@ func.dependencies = [
   // 10.1.0 — a claim reads `QueryInferenceSettlement` (OT-RFC-27) from the
   // Hub, and the activation epoch from the storage it uses, where the Hub
   // holds a settlement, and skips the pool where it does not. They are not
-  // dependencies here: a staking-only deploy runs without the pool, as on
-  // mainnet, where 052c to 052f are skipped. `998b` activates the pool once
-  // this contract reads it.
+  // dependencies here: a staking-only deploy runs without the pool, as on a
+  // mainnet network other than Base and Gnosis, where 052c to 052f are
+  // skipped. `998b` activates the pool once this contract reads it.
 ];

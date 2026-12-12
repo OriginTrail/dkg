@@ -1,6 +1,8 @@
 import { HardhatRuntimeEnvironment } from 'hardhat/types';
 import { DeployFunction } from 'hardhat-deploy/types';
 
+import { SERVICE_SPENDING_MAINNETS, skipsServiceSpending } from '../../utils/conviction-service-deploy';
+
 /**
  * V10 — deploys `QueryInferenceSettlement`, the stateless settlement of the
  * query/inference pool (OT-RFC-27): receipt batches from Core Node sellers,
@@ -45,13 +47,14 @@ import { DeployFunction } from 'hardhat-deploy/types';
  *     `initialize()`, not the removed address, which can revert
  *     `AddressAlreadyInSet`.
  *
- * On a mainnet network the step is skipped, as are 052c, 052d and 052e.
+ * It is skipped where 052c is: on a mainnet network other than Base and Gnosis
+ * (`skipsServiceSpending`).
  */
 const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
-  if (hre.network.config.environment === 'mainnet') {
+  if (skipsServiceSpending(hre)) {
     console.log(
-      `[QueryInferenceSettlement] ${hre.network.name}: the query/inference pool is not deployed on mainnet yet, ` +
-        'so this step is skipped.',
+      `[QueryInferenceSettlement] ${hre.network.name}: the query/inference pool is not deployed on this mainnet ` +
+        `network (only on ${SERVICE_SPENDING_MAINNETS.join(' and ')}), so this step is skipped.`,
     );
     return;
   }

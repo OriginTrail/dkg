@@ -1,19 +1,23 @@
 // Unit tests for the deploy steps of subscriptions (OT-RFC-27) and for
 // the Hub transaction step they end in:
+//   - skipsServiceSpending in utils/conviction-service-deploy.ts: of the
+//     mainnet networks, Base and Gnosis run these steps, and every other one,
+//     NeuroWeb mainnet among them, skips them;
 //   - deploy/active/000_check_service_spending_builds.ts, which refuses, ahead
 //     of every deployment of a run of every step or by any single tag, to keep a
 //     PublishingConviction 10.1.x, which would count an account funding twice, or
 //     a StakingV10 below 10.1.0, which would split every epoch without the pool,
 //     so such a refused run strands nothing;
 //   - deploy/active/052c_deploy_service_subscriptions_storage.ts, which deploys
-//     ServiceSubscriptionsStorage and sets its parameters everywhere but on
-//     mainnet;
+//     ServiceSubscriptionsStorage and sets its parameters everywhere but on a
+//     mainnet network other than Base and Gnosis;
 //   - deploy/active/052d_deploy_service_subscriptions.ts, which deploys
 //     ServiceSubscriptions and ServiceSubscriptionsWallet;
 //   - deploy/active/052e_deploy_query_inference_storage.ts, which deploys the
 //     storage and warns loudly against a StakingKPI below 10.1.0;
 //   - deploy/active/052f_deploy_query_inference_settlement.ts, which deploys
-//     QueryInferenceSettlement everywhere but on mainnet;
+//     QueryInferenceSettlement everywhere but on a mainnet network other than
+//     Base and Gnosis;
 //   - deploy/active/998_initialize_contracts.ts, which sends
 //     Hub.setAndReinitializeContracts only when the deployer may, and
 //     otherwise prints the transaction for the Hub owner;
@@ -30,6 +34,7 @@ import * as path from 'path';
 
 import { expect } from 'chai';
 import { ethers, Interface } from 'ethers';
+import hardhat from 'hardhat';
 import { DeployFunction } from 'hardhat-deploy/types';
 
 import checkBuilds from '../deploy/active/000_check_service_spending_builds';
@@ -39,6 +44,7 @@ import deployQueryInferenceStorage from '../deploy/active/052e_deploy_query_infe
 import deployQueryInferenceSettlement from '../deploy/active/052f_deploy_query_inference_settlement';
 import initializeContracts from '../deploy/active/998_initialize_contracts';
 import activateQueryInference from '../deploy/active/998b_activate_query_inference';
+import { SERVICE_SPENDING_MAINNETS, skipsServiceSpending } from '../utils/conviction-service-deploy';
 import { Helpers } from '../utils/helpers';
 
 const abiOf = (name: string) =>
@@ -97,6 +103,36 @@ function storageHre(opts: { network?: string; environment?: string }) {
   };
   return { hre, deployed, updates };
 }
+
+describe('@unit skipsServiceSpending — the mainnet networks that run service spending and the pool', () => {
+  const on = (name: string, environment: string) => ({ network: { name, config: { environment } } }) as never;
+
+  it('runs them on Base and Gnosis mainnet, on a testnet and on development, and skips them on every other mainnet network', () => {
+    expect(SERVICE_SPENDING_MAINNETS).to.deep.equal(['base_mainnet', 'gnosis_mainnet']);
+    for (const name of SERVICE_SPENDING_MAINNETS) expect(skipsServiceSpending(on(name, 'mainnet')), name).to.equal(false);
+    for (const [name, environment] of [
+      ['base_sepolia_v10', 'testnet'],
+      ['hardhat', 'development'],
+      ['localhost', 'development'],
+    ]) {
+      expect(skipsServiceSpending(on(name, environment)), name).to.equal(false);
+    }
+    for (const name of ['neuroweb_mainnet', 'another_mainnet']) expect(skipsServiceSpending(on(name, 'mainnet')), name).to.equal(true);
+  });
+
+  it('names the Hardhat networks of Base and Gnosis mainnet, each with its deployments file, and leaves NeuroWeb mainnet out', () => {
+    const networks = hardhat.config.networks as Record<string, { environment?: string; chainId?: number }>;
+    const chainIds: Record<string, number> = { base_mainnet: 8453, gnosis_mainnet: 100 };
+    for (const name of SERVICE_SPENDING_MAINNETS) {
+      expect(networks[name]?.environment, name).to.equal('mainnet');
+      expect(networks[name]?.chainId, name).to.equal(chainIds[name]);
+      expect(fs.existsSync(path.join(__dirname, '..', 'deployments', `${name}_contracts.json`)), name).to.equal(true);
+    }
+    expect(networks.neuroweb_mainnet?.environment).to.equal('mainnet');
+    expect(networks.neuroweb_mainnet?.chainId).to.equal(2043);
+    expect(skipsServiceSpending({ network: { name: 'neuroweb_mainnet', config: networks.neuroweb_mainnet } } as never)).to.equal(true);
+  });
+});
 
 describe("@unit deploy/000 — the builds service spending needs, checked ahead of a run's deployments", () => {
   const STAKING_V10 = '0x1000000000000000000000000000000000000009';
@@ -159,12 +195,44 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
     }
   });
 
-  it('on a mainnet network, refuses nothing and reads nothing', async () => {
-    for (const network of ['base_mainnet', 'gnosis_mainnet']) {
-      const { hre, read } = buildsHre({ PublishingConviction: '10.1.0', StakingV10: '10.0.5' }, { network, environment: 'mainnet' });
-      expect(await failureOf(() => checkBuilds(hre as never))).to.equal(undefined);
-      expect(read).to.have.length(0);
+  it('on Base and Gnosis mainnet, refuses what it refuses on a testnet, and names the network and its deployments file', async () => {
+    for (const network of SERVICE_SPENDING_MAINNETS) {
+      const at = { network, environment: 'mainnet' };
+      const kept = buildsHre({ PublishingConviction: '10.2.0', StakingV10: '10.1.0' }, at);
+      expect(await failureOf(() => checkBuilds(kept.hre as never))).to.equal(undefined);
+      expect(kept.read).to.have.members(['PublishingConviction', 'StakingV10']);
+
+      const publishing = await failureOf(() => checkBuilds(buildsHre({ PublishingConviction: '10.1.0' }, at).hre as never));
+      expect(publishing?.message).to.contain(`needs PublishingConviction 10.2.0 or later on ${network}`);
+      expect(publishing?.message).to.contain(`contracts.PublishingConviction.deployed to false in deployments/${network}_contracts.json`);
+
+      const staking = await failureOf(() => checkBuilds(buildsHre({ StakingV10: '10.0.5' }, at).hre as never));
+      expect(staking?.message).to.contain(`needs StakingV10 10.1.0 or later on ${network}`);
+      expect(staking?.message).to.contain(`contracts.StakingV10.deployed to false in deployments/${network}_contracts.json`);
     }
+  });
+
+  it('lets the committed Base and Gnosis mainnet records through: each redeploys, or keeps a build the pool can run on', async () => {
+    for (const network of SERVICE_SPENDING_MAINNETS) {
+      const record = JSON.parse(
+        fs.readFileSync(path.join(__dirname, '..', 'deployments', `${network}_contracts.json`), 'utf-8'),
+      ).contracts as Record<string, { evmAddress: string; version: string; deployed: boolean }>;
+      const hre = {
+        network: { name: network, config: { environment: 'mainnet' } },
+        ethers: { getContractAt: async (name: string) => ({ version: async () => record[name].version }) },
+        helpers: { isDeployed: (name: string) => record[name]?.deployed === true, contractDeployments: { contracts: record } },
+      };
+      expect(await failureOf(() => checkBuilds(hre as never)), network).to.equal(undefined);
+    }
+  });
+
+  it('on any other mainnet network, NeuroWeb mainnet among them, refuses nothing and reads nothing', async () => {
+    const { hre, read } = buildsHre(
+      { PublishingConviction: '10.1.0', StakingV10: '10.0.5' },
+      { network: 'neuroweb_mainnet', environment: 'mainnet' },
+    );
+    expect(await failureOf(() => checkBuilds(hre as never))).to.equal(undefined);
+    expect(read).to.have.length(0);
   });
 
   it('on a development network, refuses nothing and reads nothing, whatever a leftover file records: that run reuses nothing', async () => {
@@ -376,22 +444,23 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
 });
 
 describe('@unit deploy/052c — ServiceSubscriptionsStorage', () => {
-  it('on a mainnet network, deploys nothing and sets no parameters', async () => {
-    for (const network of ['base_mainnet', 'gnosis_mainnet']) {
-      const { hre, deployed, updates } = storageHre({ network, environment: 'mainnet' });
-      const lines = await captured(() => deployStorage(hre as never));
-      expect(deployed).to.have.length(0);
-      expect(updates).to.have.length(0);
-      expect(lines.join('\n')).to.match(
-        new RegExp(`${network}: Conviction Account service spending is not deployed on mainnet yet`),
-      );
-    }
+  it('on NeuroWeb mainnet, as on any mainnet network but Base and Gnosis, deploys nothing and sets no parameters', async () => {
+    const { hre, deployed, updates } = storageHre({ network: 'neuroweb_mainnet', environment: 'mainnet' });
+    const lines = await captured(() => deployStorage(hre as never));
+    expect(deployed).to.have.length(0);
+    expect(updates).to.have.length(0);
+    expect(lines.join('\n')).to.contain(
+      'neuroweb_mainnet: Conviction Account service spending is not deployed on this mainnet network ' +
+        '(only on base_mainnet and gnosis_mainnet), so this step is skipped.',
+    );
   });
 
-  it('elsewhere, deploys and sets the parameters, with no reads of any other contract', async () => {
+  it('elsewhere, Base and Gnosis mainnet included, deploys and sets the parameters, with no reads of any other contract', async () => {
     for (const where of [
       { network: 'base_sepolia_v10', environment: 'testnet' },
       { network: 'hardhat', environment: 'development' },
+      { network: 'base_mainnet', environment: 'mainnet' },
+      { network: 'gnosis_mainnet', environment: 'mainnet' },
     ]) {
       const { hre, deployed, updates } = storageHre(where);
       const lines = await captured(() => deployStorage(hre as never));
@@ -428,25 +497,30 @@ describe('@unit deploy/052d — ServiceSubscriptions and PublishingConviction 10
     return { hre, deployed };
   };
 
-  it('deploys ServiceSubscriptions, then ServiceSubscriptionsWallet, against 10.2.0 or later', async () => {
+  it('deploys ServiceSubscriptions, then ServiceSubscriptionsWallet, against 10.2.0 or later, on a testnet and on Base and Gnosis mainnet', async () => {
     for (const version of ['10.2.0', '10.2.3', '10.10.0', '11.0.0']) {
-      const { hre, deployed } = ssHre(version);
-      const lines = await captured(() => deployServiceSubscriptions(hre as never));
-      expect(deployed).to.deep.equal(['ServiceSubscriptions', 'ServiceSubscriptionsWallet']);
-      expect(lines).to.have.length(0);
+      for (const where of [
+        { network: 'base_sepolia_v10', environment: 'testnet' },
+        { network: 'base_mainnet', environment: 'mainnet' },
+        { network: 'gnosis_mainnet', environment: 'mainnet' },
+      ]) {
+        const { hre, deployed } = ssHre(version, where);
+        const lines = await captured(() => deployServiceSubscriptions(hre as never));
+        expect(deployed).to.deep.equal(['ServiceSubscriptions', 'ServiceSubscriptionsWallet']);
+        expect(lines).to.have.length(0);
+      }
     }
   });
 
-  it('on a mainnet network, deploys nothing, whatever build the run leaves', async () => {
+  it('on NeuroWeb mainnet, deploys nothing, whatever build the run leaves', async () => {
     for (const version of ['10.0.7', '10.1.0', '10.2.0']) {
-      for (const network of ['base_mainnet', 'gnosis_mainnet']) {
-        const { hre, deployed } = ssHre(version, { network, environment: 'mainnet' });
-        const lines = await captured(() => deployServiceSubscriptions(hre as never));
-        expect(deployed).to.have.length(0);
-        expect(lines.join('\n')).to.match(
-          new RegExp(`${network}: Conviction Account service spending is not deployed on mainnet yet`),
-        );
-      }
+      const { hre, deployed } = ssHre(version, { network: 'neuroweb_mainnet', environment: 'mainnet' });
+      const lines = await captured(() => deployServiceSubscriptions(hre as never));
+      expect(deployed).to.have.length(0);
+      expect(lines.join('\n')).to.contain(
+        'neuroweb_mainnet: Conviction Account service spending is not deployed on this mainnet network ' +
+          '(only on base_mainnet and gnosis_mainnet), so this step, and ServiceSubscriptionsWallet with it, is skipped.',
+      );
     }
   });
 
@@ -503,6 +577,8 @@ describe('@unit deploy/052e — QueryInferenceStorage, and the StakingV10 and St
       for (const [network, environment] of [
         ['hardhat', 'development'],
         ['base_sepolia_v10', 'testnet'],
+        ['base_mainnet', 'mainnet'],
+        ['gnosis_mainnet', 'mainnet'],
       ]) {
         const { hre, deployed, updates } = qisHre({ network, environment, reused });
         const lines = await captured(() => deployQueryInferenceStorage(hre as never));
@@ -524,17 +600,18 @@ describe('@unit deploy/052e — QueryInferenceStorage, and the StakingV10 and St
     expect(lines.join('\n')).to.match(/WARNING.*StakingKPI 10\.0\.2.*leave the query\/inference pool out.*contracts\.StakingKPI\.deployed to false/s);
   });
 
-  it('on a mainnet network, deploys nothing, sets nothing and reads nothing', async () => {
-    for (const network of ['base_mainnet', 'gnosis_mainnet']) {
-      const { hre, deployed, updates } = qisHre({ network, environment: 'mainnet', reused: { StakingV10: '10.0.5' } });
-      const lines = await captured(() => deployQueryInferenceStorage(hre as never));
-      expect(deployed).to.have.length(0);
-      expect(updates).to.have.length(0);
-      expect(lines.join('\n')).to.match(new RegExp(`${network}: the query/inference pool is not deployed on mainnet yet`));
-    }
+  it('on NeuroWeb mainnet, deploys nothing, sets nothing and reads nothing', async () => {
+    const { hre, deployed, updates } = qisHre({ network: 'neuroweb_mainnet', environment: 'mainnet', reused: { StakingV10: '10.0.5' } });
+    const lines = await captured(() => deployQueryInferenceStorage(hre as never));
+    expect(deployed).to.have.length(0);
+    expect(updates).to.have.length(0);
+    expect(lines.join('\n')).to.contain(
+      'neuroweb_mainnet: the query/inference pool is not deployed on this mainnet network ' +
+        '(only on base_mainnet and gnosis_mainnet), so this step is skipped.',
+    );
   });
 
-  it('the parameters of each environment that deploys it are the batch bounds and λ, each with its getter and setter, so a run of the step finds them all', () => {
+  it('the parameters of development and testnet are the batch bounds and λ, each with its getter and setter, so a run of the step finds them all', () => {
     const parameters = JSON.parse(
       fs.readFileSync(path.join(__dirname, '..', 'deployments', 'parameters.json'), 'utf-8'),
     ) as Record<string, Record<string, Record<string, string>>>;
@@ -546,6 +623,15 @@ describe('@unit deploy/052e — QueryInferenceStorage, and the StakingV10 and St
         expect(qis.getFunction(getter), getter).to.not.equal(null);
         expect(qis.getFunction(`set${getter[0].toUpperCase()}${getter.slice(1)}`), getter).to.not.equal(null);
       }
+    }
+  });
+
+  it('mainnet sets none of the parameters of the two storages: λ stays unset, and initialize() seeds the bounds', () => {
+    const mainnet = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'deployments', 'parameters.json'), 'utf-8'))
+      .mainnet as Record<string, unknown> & { overrides?: Record<string, Record<string, unknown>> };
+    for (const scope of [mainnet, ...Object.values(mainnet.overrides ?? {})]) {
+      expect(scope).to.not.have.property('QueryInferenceStorage');
+      expect(scope).to.not.have.property('ServiceSubscriptionsStorage');
     }
   });
 });
@@ -597,18 +683,29 @@ describe('@unit deploy/998b — the activation of the query/inference pool', () 
     expect(forwarded).to.have.length(0);
   });
 
-  it('on a testnet, leaves the activation epoch unset and says how to set it', async () => {
-    const { hre, forwarded } = activationHre({ network: 'base_sepolia_v10', environment: 'testnet' });
-    const lines = await captured(() => activateQueryInference(hre as never));
-    expect(forwarded).to.have.length(0);
-    expect(lines.join('\n')).to.match(/base_sepolia_v10: activationEpoch stays unset.*setActivationEpoch\(currentEpoch \+ 1\)/);
+  it('on a testnet, and on Base and Gnosis mainnet, leaves the activation epoch unset and says how to set it', async () => {
+    for (const [network, environment] of [
+      ['base_sepolia_v10', 'testnet'],
+      ['base_mainnet', 'mainnet'],
+      ['gnosis_mainnet', 'mainnet'],
+    ]) {
+      const { hre, forwarded } = activationHre({ network, environment });
+      const lines = await captured(() => activateQueryInference(hre as never));
+      expect(forwarded).to.have.length(0);
+      const said = lines.join('\n');
+      expect(said).to.match(new RegExp(`${network}: activationEpoch stays unset`));
+      expect(said).to.include('setActivationEpoch accepts the current epoch or a later one, once.');
+      expect(said).to.include('The current epoch opens the marketplace now; current + 1 waits for the next epoch');
+      expect(said).not.to.include('currentEpoch + 1');
+    }
   });
 
-  it('does nothing where the pool is not deployed: on mainnet, and in a run without it', async () => {
-    for (const opts of [{ network: 'base_mainnet', environment: 'mainnet' }, { deployed: false }]) {
+  it('does nothing where the pool is not deployed: on NeuroWeb mainnet, and in a run without it', async () => {
+    for (const opts of [{ network: 'neuroweb_mainnet', environment: 'mainnet' }, { deployed: false }]) {
       const { hre, forwarded } = activationHre(opts);
-      await captured(() => activateQueryInference(hre as never));
+      const lines = await captured(() => activateQueryInference(hre as never));
       expect(forwarded).to.have.length(0);
+      expect(lines).to.have.length(0);
     }
   });
 });
@@ -627,11 +724,13 @@ describe('@unit deploy/052f — QueryInferenceSettlement', () => {
     return { hre, deployed };
   };
 
-  it('deploys it on development and on a testnet, with no parameters of its own', async () => {
+  it('deploys it on development, on a testnet, and on Base and Gnosis mainnet, with no parameters of its own', async () => {
     for (const where of [
       { network: 'hardhat', environment: 'development' },
       { network: 'localhost', environment: 'development' },
       { network: 'base_sepolia_v10', environment: 'testnet' },
+      { network: 'base_mainnet', environment: 'mainnet' },
+      { network: 'gnosis_mainnet', environment: 'mainnet' },
     ]) {
       const { hre, deployed } = qsHre(where);
       const lines = await captured(() => deployQueryInferenceSettlement(hre as never));
@@ -640,13 +739,14 @@ describe('@unit deploy/052f — QueryInferenceSettlement', () => {
     }
   });
 
-  it('on a mainnet network, deploys nothing', async () => {
-    for (const network of ['base_mainnet', 'gnosis_mainnet']) {
-      const { hre, deployed } = qsHre({ network, environment: 'mainnet' });
-      const lines = await captured(() => deployQueryInferenceSettlement(hre as never));
-      expect(deployed).to.have.length(0);
-      expect(lines.join('\n')).to.match(new RegExp(`${network}: the query/inference pool is not deployed on mainnet yet`));
-    }
+  it('on NeuroWeb mainnet, deploys nothing', async () => {
+    const { hre, deployed } = qsHre({ network: 'neuroweb_mainnet', environment: 'mainnet' });
+    const lines = await captured(() => deployQueryInferenceSettlement(hre as never));
+    expect(deployed).to.have.length(0);
+    expect(lines.join('\n')).to.contain(
+      'neuroweb_mainnet: the query/inference pool is not deployed on this mainnet network ' +
+        '(only on base_mainnet and gnosis_mainnet), so this step is skipped.',
+    );
   });
 
   it('runs after every storage it wires', () => {

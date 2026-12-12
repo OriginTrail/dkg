@@ -1,7 +1,12 @@
 import { HardhatRuntimeEnvironment } from 'hardhat/types';
 import { DeployFunction } from 'hardhat-deploy/types';
 
-import { reusedDeployment, versionAtLeast } from '../../utils/conviction-service-deploy';
+import {
+  SERVICE_SPENDING_MAINNETS,
+  reusedDeployment,
+  skipsServiceSpending,
+  versionAtLeast,
+} from '../../utils/conviction-service-deploy';
 
 /**
  * V10 — deploys `QueryInferenceStorage`, the state store of the query/inference
@@ -35,13 +40,14 @@ import { reusedDeployment, versionAtLeast } from '../../utils/conviction-service
  * needs a migration, which no step here runs; the contract's NatSpec says
  * what one must do. Redeploy the settlement instead to change the logic.
  *
- * On a mainnet network the step is skipped, as are 052c and 052d.
+ * It is skipped where 052c is: on a mainnet network other than Base and Gnosis
+ * (`skipsServiceSpending`).
  */
 const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
-  if (hre.network.config.environment === 'mainnet') {
+  if (skipsServiceSpending(hre)) {
     console.log(
-      `[QueryInferenceStorage] ${hre.network.name}: the query/inference pool is not deployed on mainnet yet, ` +
-        'so this step is skipped.',
+      `[QueryInferenceStorage] ${hre.network.name}: the query/inference pool is not deployed on this mainnet ` +
+        `network (only on ${SERVICE_SPENDING_MAINNETS.join(' and ')}), so this step is skipped.`,
     );
     return;
   }
