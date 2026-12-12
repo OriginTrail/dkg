@@ -533,6 +533,33 @@ describe('the router', () => {
     }
   });
 
+  it('returns to the pinned seller once it can take calls after a hold-out', async () => {
+    list = [offer(1n, 10n), offer(2n, 20n)];
+    const router = routerWith([2n]);
+    expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 2n });
+
+    router.unreachable(2n);
+    expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 1n });
+    clock += UNREACHABLE_MS;
+    expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 2n });
+
+    router.demote(2n);
+    expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 1n });
+    clock += UNREACHABLE_MS;
+    expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 2n });
+  });
+
+  it('tries the pinned seller again in a new epoch after receipt failure', async () => {
+    list = [offer(1n, 10n), offer(2n, 20n)];
+    const router = routerWith([2n]);
+    expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 2n });
+
+    router.failed(2n, 1);
+    expect(await router.pick(SERVICE, 1, 100n)).toMatchObject({ seller: 1n });
+    quotedEpoch = 2;
+    expect(await router.pick(SERVICE, 2, 100n)).toMatchObject({ seller: 2n });
+  });
+
   it('no longer stays with a seller it demoted, once the demotion is over', async () => {
     list = [offer(2n, 20n)];
     const router = routerWith();
