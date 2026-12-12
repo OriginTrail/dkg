@@ -306,6 +306,7 @@ contract DKGKnowledgeAssets is INamed, IVersioned, HubDependent, ERC721, Guardia
 
         _safeMint(author, knowledgeAssetId);
 
+        emit KnowledgeAssetPublisherUpdated(knowledgeAssetId, publisher);
         emit KnowledgeAssetCreated(
             knowledgeAssetId,
             author,
@@ -411,6 +412,7 @@ contract DKGKnowledgeAssets is INamed, IVersioned, HubDependent, ERC721, Guardia
             );
         }
 
+        emit KnowledgeAssetPublisherUpdated(id, publisher);
         emit KnowledgeAssetUpdated(id, author, updateOperationId, merkleRoot, byteSize, tokenAmount);
     }
 
@@ -576,6 +578,7 @@ contract DKGKnowledgeAssets is INamed, IVersioned, HubDependent, ERC721, Guardia
         }
         knowledgeAssets[id].merkleRoots = _merkleRoots;
 
+        emit KnowledgeAssetPublisherUpdated(id, newLen == 0 ? address(0) : _merkleRoots[newLen - 1].publisher);
         emit KnowledgeAssetMerkleRootsUpdated(id, _merkleRoots);
     }
 
@@ -648,6 +651,7 @@ contract DKGKnowledgeAssets is INamed, IVersioned, HubDependent, ERC721, Guardia
         // always zero the parallel slot.
         delete merkleRootAuthors[id][knowledgeAssets[id].merkleRoots.length - 1];
 
+        emit KnowledgeAssetPublisherUpdated(id, publisher);
         emit KnowledgeAssetMerkleRootAdded(id, merkleRoot);
     }
 
@@ -665,6 +669,7 @@ contract DKGKnowledgeAssets is INamed, IVersioned, HubDependent, ERC721, Guardia
             delete merkleRootAuthors[id][oldLen - 1];
         }
 
+        emit KnowledgeAssetPublisherUpdated(id, oldLen > 1 ? knowledgeAssets[id].merkleRoots[oldLen - 2].publisher : address(0));
         emit KnowledgeAssetMerkleRootRemoved(id, latestMerkleRoot);
     }
 
