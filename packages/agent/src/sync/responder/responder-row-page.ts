@@ -52,7 +52,7 @@ export function createSessionPlanGetter<T>(
   loadPlan: (signal?: AbortSignal) => Promise<T>,
   expiredMessage: string,
   /** The session generation of the request; see {@link SessionPlanMemo.get}. */
-  generation?: string,
+  refreshGeneration?: string,
 ): (pageOffset: number, pageSignal: AbortSignal | undefined) => Promise<T> {
   let planRefreshPending = initialRefreshPending;
   return async (pageOffset, pageSignal) => {
@@ -61,9 +61,9 @@ export function createSessionPlanGetter<T>(
     const plan = memo && cacheKey
       ? await memo.get(cacheKey, () => loadPlan(pageSignal), {
         refresh: refreshPlan,
+        refreshGeneration,
         requireExisting: pageOffset > 0,
         signal: pageSignal,
-        generation,
       })
       : await loadPlan(pageSignal);
     if (!plan) throw new Error(expiredMessage);

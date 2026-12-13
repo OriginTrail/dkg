@@ -76,6 +76,26 @@ describe('marketplace Treasury', () => {
     expect(c.textContent).not.toContain(MISSING_COPY);
   });
 
+  it("says an account's base is capped per window, and that the node could not tell for another", async () => {
+    recordNode();
+    const capped: Account = {
+      ...owned, accountId: '12',
+      window: { ...owned.window, baseRemaining: '1000000000000000000', baseRemainingTrac: '1.0', topUpBuffer: '2500000000000000000', topUpBufferTrac: '2.5', baseCapped: true },
+    };
+    const unknown: Account = { ...owned, accountId: '13', serviceCapable: false, capabilityUnknown: true, refusal: undefined };
+    const c = await render(React.createElement(Treasury, { funding: fundingWith([capped, unknown]), onChanged: () => undefined }));
+    const window = row(c, '12').querySelector('[data-copy="treasury.window.capped"]');
+    expect(window?.textContent).toBe(`Window ${owned.window.index}: 1 TRAC left, capped per window · 2.5 TRAC top-up buffer`);
+    expect(row(c, '12').querySelector('[data-copy="treasury.window"]')).toBeNull();
+    expect(row(c, '12').querySelector('[data-copy="treasury.capable"]')).not.toBeNull();
+    expect(row(c, '13').querySelector('[data-copy="treasury.unknown"]')?.textContent).toBe("Can't tell right now whether it can pay for services");
+    expect(row(c, '13').querySelector('[data-copy="err.generic"]')).toBeNull();
+    // Spending may be on or off: the node offers neither way until it can tell.
+    expect(byTestId(c, 'mkt-spending-13')).toBeNull();
+    expect(byTestId(c, 'mkt-spending-12')).not.toBeNull();
+    expect(c.textContent).not.toContain(MISSING_COPY);
+  });
+
   it('says the accounts are still being looked up while the node reads the list, not that there are none', async () => {
     recordNode();
     const pending = await render(React.createElement(Treasury, { funding: { ...fundingWith([]), accountsPending: true }, onChanged: () => undefined }));
@@ -183,16 +203,35 @@ describe('marketplace Treasury', () => {
     expect(row(c, '7').textContent).toContain('Sent · tx 0xd2d2…d2d2');
   });
 
-  it('turns service spending on where it is off, and off where it is on', async () => {
+  it('turns service spending off wherever it is on, and on only where the refusal is that it is off', async () => {
     const sent = recordNode();
-    const c = await render(React.createElement(Treasury, { funding: fundingWith([owned, ownedSpendingOff]), onChanged: () => undefined }));
+    const expired: Account = { ...owned, accountId: '14', serviceCapable: false, refusal: 'AccountExpired', serviceSpending: false, window: { ...owned.window, expired: true } };
+    // An account scheduled in full with its spending off, once the builds serve it: at a cap of 0 its base has nothing left this window.
+    const scheduledOff: Account = { ...owned, accountId: '15', serviceCapable: false, refusal: 'ServiceSpendingDisabled', serviceSpending: false, window: { ...owned.window, baseRemaining: '0', baseRemainingTrac: '0.0', baseCapped: true } };
+    // The same account under builds that don't serve it yet, and an account while a treasury is wired: turning spending on would revert.
+    const olderBuilds: Account = { ...owned, accountId: '16', serviceCapable: false, refusal: 'EmissionAlreadyScheduled', serviceSpending: false };
+    const treasuryWired: Account = { ...owned, accountId: '17', serviceCapable: false, refusal: 'ServiceFundingPausedTreasuryWired', serviceSpending: false };
+    // Where spending is on, the owner can turn it off under any refusal.
+    const treasuryWiredOn: Account = { ...treasuryWired, accountId: '18', serviceSpending: true };
+    const expiredOn: Account = { ...expired, accountId: '19', serviceSpending: true };
+    const olderBuildsOn: Account = { ...olderBuilds, accountId: '20', serviceSpending: true };
+    // And where the node could not tell whether the account can pay, but read that its spending is on.
+    const unknownOn: Account = { ...owned, accountId: '21', serviceCapable: false, capabilityUnknown: true, refusal: undefined, serviceSpending: true };
+    const c = await render(React.createElement(Treasury, {
+      funding: fundingWith([owned, ownedSpendingOff, expired, scheduledOff, olderBuilds, treasuryWired, treasuryWiredOn, expiredOn, olderBuildsOn, unknownOn]), onChanged: () => undefined,
+    }));
     expect(byTestId(c, 'mkt-spending-5')?.textContent).toBe('Turn service spending on');
     expect(byTestId(c, 'mkt-spending-7')?.textContent).toBe('Turn service spending off');
+    expect(byTestId(c, 'mkt-spending-15')?.textContent).toBe('Turn service spending on');
+    for (const id of ['18', '19', '20', '21']) expect(byTestId(c, `mkt-spending-${id}`)?.textContent, id).toBe('Turn service spending off');
+    for (const id of ['14', '16', '17']) expect(byTestId(c, `mkt-spending-${id}`), id).toBeNull();
     await click(byTestId(c, 'mkt-spending-5'));
     await click(byTestId(c, 'mkt-spending-7'));
+    await click(byTestId(c, 'mkt-spending-18'));
     expect(writes(sent)).toEqual([
       { method: 'POST', url: '/api/marketplace/accounts/5/service-spending', body: { enabled: true } },
       { method: 'POST', url: '/api/marketplace/accounts/7/service-spending', body: { enabled: false } },
+      { method: 'POST', url: '/api/marketplace/accounts/18/service-spending', body: { enabled: false } },
     ]);
   });
 });

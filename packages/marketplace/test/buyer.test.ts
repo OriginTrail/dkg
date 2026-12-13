@@ -9,8 +9,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
-import { MockChainAdapter, marketplaceChainOf, subscriptionIdOf, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
+import { HubContractNotFoundError, MockChainAdapter, marketplaceChainOf, subscriptionIdOf, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
 import {
+  BASE_CAPPED,
   Buyer,
   BuyerStore,
   MarketplaceRefusal,
@@ -21,6 +22,7 @@ import {
   type ResolvedMarketplaceConfig,
   type StandingPlanWire,
 } from '../src/index.js';
+import { versionCallError } from './fixtures/rpc-errors.js';
 
 const TRAC = 10n ** 18n;
 const DAY = 86_400;
@@ -222,16 +224,133 @@ describe('funding from an account', () => {
     expect((await buyer.dryRun(request(accountId))).refusal?.code).toBe('GrantRevoked');
   });
 
-  it('refuses an account its contract scheduled in full', async () => {
+  /** The account as the chain reads it once its contract scheduled it in full: live, its cursor at the 12-epoch lock. */
+  async function scheduledInFull(accountId: bigint, expiresIn = 30 * DAY): Promise<void> {
+    const info = (await chain.getPublishingConvictionAccountInfo(accountId))!;
+    const { now } = await chain.getEpochTimes();
+    vi.spyOn(chain, 'getPublishingConvictionAccountInfo').mockResolvedValue({ ...info, lastSettledWindow: 12, expiresAtTimestamp: now + expiresIn });
+  }
+  const notRegistered = (name: string) => new HubContractNotFoundError(name, '0xhub');
+  // A revert means an older build: with its data, or with the data stripped and the provider saying it reverted.
+  const reverted = () => versionCallError({ code: 3, message: 'execution reverted', data: '0x' });
+  const revertedStripped = () => versionCallError({ code: -32000, message: 'execution reverted' });
+  // None of these says the call reverted: no data and no provider message, a rate limit, a block the provider lacks.
+  const missingRevertData = () => ethers.makeError('missing revert data', 'CALL_EXCEPTION', { action: 'call', data: null, reason: null, transaction: { to: null, data: '0x' }, invocation: null, revert: null });
+  const rateLimited = () => versionCallError({ code: -32005, message: 'rate limit exceeded' });
+  const headerNotFound = () => versionCallError({ code: -32000, message: 'header not found' });
+
+  it('refuses a live account its contract scheduled in full unless ServiceSubscriptions 1.4.0 and PublishingConviction 10.4.0 or later are registered', async () => {
     const accountId = await grantedAccount();
+    await scheduledInFull(accountId);
     const buyer = buyerWith();
     const { epoch } = await chain.getEpochTimes();
-    const info = (await chain.getPublishingConvictionAccountInfo(accountId))!;
-    vi.spyOn(chain, 'getPublishingConvictionAccountInfo').mockResolvedValue({ ...info, lastSettledWindow: 12 });
+    const subscriptions = vi.spyOn(chain, 'getServiceSubscriptionsVersion');
+    const publishing = vi.spyOn(chain, 'getPublishingConvictionVersion').mockResolvedValue('10.4.0');
     const send = vi.spyOn(chain, 'fundFromAccount');
-    expect(await refusal(buyer.fund({ epoch, source: { kind: 'account', accountId }, services: [service(A, TRAC)] })))
-      .toEqual({ code: 'EmissionAlreadyScheduled', args: [String(accountId)] });
+    const fund = () => refusal(buyer.fund({ epoch, source: { kind: 'account', accountId }, services: [service(A, TRAC)] }));
+    const scheduled = { code: 'EmissionAlreadyScheduled', args: [String(accountId)] };
+    // An older ServiceSubscriptions (1.3.0 was never released), one the Hub does not name, one whose version()
+    // reverts, or a version that is not major.minor.patch: PublishingConviction is not read.
+    for (const older of ['1.3.0', '1.3.99', '1.2.0', '0.9.0', '', '1.4', '1.4.0-rc.1', 'v1.4.0', ' 1.4.0']) {
+      subscriptions.mockResolvedValueOnce(older);
+      expect(await fund(), JSON.stringify(older)).toEqual(scheduled);
+    }
+    for (const err of [notRegistered('ServiceSubscriptions'), reverted(), revertedStripped()]) {
+      subscriptions.mockRejectedValueOnce(err);
+      expect(await fund(), String(err)).toEqual(scheduled);
+    }
+    expect(subscriptions).toHaveBeenCalledTimes(12);
+    expect(publishing).not.toHaveBeenCalled();
+    // ServiceSubscriptions 1.4.0 beside an older PublishingConviction (10.3.0 was never released), which still refuses the account.
+    subscriptions.mockResolvedValue('1.4.0');
+    for (const older of ['10.3.0', '10.3.99', '10.2.0', '10.1.0', '10.0.8', '9.9.9', '10.4', 'v10.4.0']) {
+      publishing.mockResolvedValueOnce(older);
+      expect(await fund(), JSON.stringify(older)).toEqual(scheduled);
+    }
+    for (const err of [notRegistered('PublishingConviction'), reverted(), revertedStripped()]) {
+      publishing.mockRejectedValueOnce(err);
+      expect(await fund(), String(err)).toEqual(scheduled);
+    }
+    expect(publishing).toHaveBeenCalledTimes(11);
     expect(send).not.toHaveBeenCalled();
+  });
+
+  it('pays for a live account its contract scheduled in full from its base within the cap and its top-up buffer once both builds serve it, and says the base is capped when they fall short', async () => {
+    const accountId = await grantedAccount();
+    await scheduledInFull(accountId);
+    const buyer = buyerWith();
+    const { epoch } = await chain.getEpochTimes();
+    const subscriptions = vi.spyOn(chain, 'getServiceSubscriptionsVersion');
+    const publishing = vi.spyOn(chain, 'getPublishingConvictionVersion');
+    // What ServiceSubscriptions 1.4.0 reports for such an account: the base the cap leaves in this window, 2 TRAC,
+    // and its 5 TRAC buffer.
+    vi.spyOn(chain, 'currentWindowAllowance').mockResolvedValue({ window: 3, baseRemaining: 2n * TRAC, topUpBuffer: 5n * TRAC, expired: false });
+    const request = (value: bigint) => ({ epoch, source: { kind: 'account' as const, accountId }, services: [service(A, value)] });
+    for (const [ss, pc] of [['1.4.0', '10.4.0'], ['1.4.1', '10.4.1'], ['1.10.0', '10.10.0'], ['2.0.0', '11.0.0']]) {
+      subscriptions.mockResolvedValue(ss);
+      publishing.mockResolvedValue(pc);
+      // 10 TRAC at a 30% discount is 7 TRAC; 10 TRAC and a wei is a wei more.
+      expect((await buyer.dryRun(request(10n * TRAC))).refusal, `${ss} ${pc}`).toBeUndefined();
+      expect((await buyer.dryRun(request(10n * TRAC + 2n))).refusal, `${ss} ${pc}`).toEqual({
+        code: 'InsufficientAllowance',
+        args: [String(accountId), String(epoch), String(7n * TRAC + 1n), String(7n * TRAC), BASE_CAPPED],
+      });
+    }
+  });
+
+  it('reads neither version for an account that is not scheduled in full, nor the lock for one that has expired', async () => {
+    const accountId = await grantedAccount();
+    const subscriptions = vi.spyOn(chain, 'getServiceSubscriptionsVersion');
+    const publishing = vi.spyOn(chain, 'getPublishingConvictionVersion');
+    const lock = vi.spyOn(chain, 'getConvictionAccountLockDurationEpochs');
+    const { epoch, now } = await chain.getEpochTimes();
+    const request = { epoch, source: { kind: 'account' as const, accountId }, services: [service(A, TRAC)] };
+    const info = (await chain.getPublishingConvictionAccountInfo(accountId))!;
+    const account = vi.spyOn(chain, 'getPublishingConvictionAccountInfo');
+    // Live, its cursor short of the lock: the lock is read, and no version.
+    account.mockResolvedValue({ ...info, lastSettledWindow: 11, expiresAtTimestamp: now + DAY });
+    expect((await buyerWith().dryRun(request)).refusal).toBeUndefined();
+    expect(lock).toHaveBeenCalledTimes(1);
+    // Expired, its cursor at the lock, as the sweep leaves any account: refused as expired, with nothing read.
+    for (const expiresAtTimestamp of [now, now - DAY]) {
+      account.mockResolvedValue({ ...info, lastSettledWindow: 12, expiresAtTimestamp });
+      vi.spyOn(chain, 'currentWindowAllowance').mockResolvedValueOnce({ window: 12, baseRemaining: 0n, topUpBuffer: 0n, expired: true });
+      expect((await buyerWith().dryRun(request)).refusal).toEqual({ code: 'AccountExpired', args: [String(accountId), String(info.expiresAtEpoch)] });
+    }
+    expect(lock).toHaveBeenCalledTimes(1);
+    expect(subscriptions).not.toHaveBeenCalled();
+    expect(publishing).not.toHaveBeenCalled();
+  });
+
+  it('throws a version read that fails for any other reason, as no refusal, and sends nothing', async () => {
+    const accountId = await grantedAccount();
+    await scheduledInFull(accountId);
+    const buyer = buyerWith();
+    const { epoch } = await chain.getEpochTimes();
+    const request = { epoch, source: { kind: 'account' as const, accountId }, services: [service(A, TRAC)] };
+    const subscriptions = vi.spyOn(chain, 'getServiceSubscriptionsVersion');
+    const publishing = vi.spyOn(chain, 'getPublishingConvictionVersion');
+    const send = vi.spyOn(chain, 'fundFromAccount');
+    const timeout = ethers.makeError('request timeout', 'TIMEOUT', { operation: 'call' });
+    subscriptions.mockRejectedValueOnce(timeout);
+    await expect(buyer.dryRun(request)).rejects.toBe(timeout);
+    const fault = new Error('fetch failed');
+    subscriptions.mockResolvedValue('1.4.0');
+    publishing.mockRejectedValueOnce(fault);
+    await expect(buyer.fund(request)).rejects.toBe(fault);
+    expect(refusalOf(fault)).toBeNull();
+    // A CALL_EXCEPTION that does not say the call reverted, from either read: a rate limit or a block the
+    // provider lacks, answered inside an HTTP 200, or one with neither revert data nor a provider message.
+    for (const err of [missingRevertData(), rateLimited(), headerNotFound()]) {
+      subscriptions.mockRejectedValueOnce(err);
+      await expect(buyer.dryRun(request), String(err)).rejects.toBe(err);
+      publishing.mockRejectedValueOnce(err);
+      await expect(buyer.fund(request), String(err)).rejects.toBe(err);
+      expect(refusalOf(err), String(err)).toBeNull();
+    }
+    expect(send).not.toHaveBeenCalled();
+    // The next read that answers decides.
+    expect((await buyer.dryRun(request)).refusal).toBeUndefined();
   });
 });
 
@@ -297,6 +416,23 @@ describe('topping up', () => {
 
     for (const send of sends) expect(send).not.toHaveBeenCalled();
     expect(await state()).toEqual(before);
+  });
+
+  it('sends nothing for a keyed top-up whose version read fails, and leaves its key free', async () => {
+    const accountId = await grantedAccount();
+    const buyer = buyerWith();
+    const { epoch } = await chain.getEpochTimes();
+    const info = (await chain.getPublishingConvictionAccountInfo(accountId))!;
+    const { now } = await chain.getEpochTimes();
+    vi.spyOn(chain, 'getPublishingConvictionAccountInfo').mockResolvedValue({ ...info, lastSettledWindow: 12, expiresAtTimestamp: now + 30 * DAY });
+    const { subscriptionId } = await buyer.fund({ epoch, source: { kind: 'account', accountId }, services: [service(A, TRAC)] });
+    const sends = vi.spyOn(chain, 'topUpFromAccount');
+    const fault = new Error('fetch failed');
+    vi.spyOn(chain, 'getServiceSubscriptionsVersion').mockRejectedValueOnce(fault);
+    await expect(buyer.topUpOnce(subscriptionId, [service(A, TRAC)], 'k')).rejects.toBe(fault);
+    expect(sends).not.toHaveBeenCalled();
+    expect((await buyer.topUpOnce(subscriptionId, [service(A, TRAC)], 'k')).txHash).toEqual(expect.any(String));
+    expect(sends).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -372,6 +508,22 @@ describe('the job', () => {
     await buyer.tick();
     expect(alerts.map((a) => a.code)).toEqual(['ServiceSpendingDisabled', 'NotABuyer', 'Error']);
     expect(alerts[2]!.message).toContain('socket hang up (1)');
+  });
+
+  it('alerts a renewal whose version read fails as an error, not a refusal, and funds at the next tick', async () => {
+    const accountId = await grantedAccount();
+    const info = (await chain.getPublishingConvictionAccountInfo(accountId))!;
+    const { now } = await chain.getEpochTimes();
+    vi.spyOn(chain, 'getPublishingConvictionAccountInfo').mockResolvedValue({ ...info, lastSettledWindow: 12, expiresAtTimestamp: now + 30 * DAY });
+    const buyer = buyerWith();
+    await store.writePlan(parsePlan(planWire({ source: { kind: 'account', accountId: String(accountId) } })));
+    vi.spyOn(chain, 'getPublishingConvictionVersion').mockRejectedValueOnce(new Error('fetch failed'));
+    await buyer.tick();
+    expect(alerts).toEqual([{ epoch: 1, code: 'Error', message: expect.stringContaining('fetch failed') }]);
+    expect(buyer.renewals.get(1)?.refusal).toEqual({ code: 'Error', args: ['fetch failed'] });
+    await buyer.tick();
+    expect(buyer.renewals.get(1)?.refusal).toBeNull();
+    expect(await chain.subscriptionExists(subscriptionIdOf(SIGNER.address, 1))).toBe(true);
   });
 
   it('start runs a tick at once and stop waits for it', async () => {

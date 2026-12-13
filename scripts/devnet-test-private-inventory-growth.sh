@@ -28,6 +28,14 @@
 # seconds (default 300; the queue's first retry runs about a minute after the
 # failure).
 #
+# A share can also answer before its inventory row is written at all: one
+# admitted while the node's catalog authority for the graph cannot author yet
+# (a restart or a new registration not yet settled) completes and leaves a
+# durable owed row (rfc64-sync/owed-share-inventory-v1), which the node writes
+# once the authority is ready. Before it counts paged inventories or checks the
+# inventory, the suite waits until none of the graph's rows is owed, and fails
+# when one still is after PRIVATE_INVENTORY_HANDOFF_TIMEOUT seconds.
+#
 # The inventory check, scripts/devnet-private-inventory-check.mjs, reads the
 # node's inventory database read-only. The context graph's paged inventory must
 # have a valid signed head that belongs to the node's agent and counts exactly
@@ -80,6 +88,7 @@ node_up "$TARGET" || skip "node${TARGET} API not responding on $(node_port "$TAR
 
 NODE_HOME="$DEVNET_DIR/node${TARGET}"
 INVENTORY_DB="$NODE_HOME/rfc64-sync/inventory-v1.sqlite3"
+OWED_DIR="$NODE_HOME/rfc64-sync/owed-share-inventory-v1"
 SQLITE=(node --experimental-sqlite --no-warnings=ExperimentalWarning)
 
 # paged_inventories: how many inventories on the node are paged ("0" before the schema has the table).
@@ -153,6 +162,33 @@ follow_handoff() {
   done
   HANDOFF_SECONDS=$((HANDOFF_SECONDS + SECONDS - started))
   say "asset $n: inventory handoff done after $((SECONDS - started))s"
+}
+
+# owed_rows: how many of the graph's shares still owe their inventory row (one
+# durable marker per share, removed once the node has written the row).
+owed_rows() {
+  [ -d "$OWED_DIR" ] || { echo 0; return 0; }
+  { grep -l -F "\"$CG_ID\"" "$OWED_DIR"/*.json 2>/dev/null || true; } | wc -l | tr -d ' '
+}
+
+OWED=0
+OWED_SECONDS=0
+# wait_owed <step>: wait until the node has written every row the graph's shares still owe.
+wait_owed() {
+  local started="$SECONDS" owed
+  owed="$(owed_rows)"
+  [ "$owed" = 0 ] && return 0
+  OWED=$((OWED + owed))
+  say "$1: ${owed} shares answered before the node could write their inventory rows; waiting for the owed rows"
+  while :; do
+    owed="$(owed_rows)"
+    [ "$owed" = 0 ] && break
+    [ $((SECONDS - started)) -lt "$HANDOFF_TIMEOUT" ] \
+      || fail "$1: ${owed} inventory rows were still owed after ${HANDOFF_TIMEOUT}s"
+    sleep 2
+  done
+  OWED_SECONDS=$((OWED_SECONDS + SECONDS - started))
+  say "$1: the owed inventory rows were written after $((SECONDS - started))s"
 }
 
 SHARE_TIMES=()
@@ -230,6 +266,7 @@ say "registered private context graph ${CG_ID} (on-chain id ${on_chain_id})"
 say "step 1: sharing ${SHARES} assets"
 for n in $(seq 1 "$SHARES"); do share "$n"; done
 summary "before the restart" 0
+wait_owed "step 1"
 after="$(paged_inventories)"
 [ "$after" -gt "$before" ] || fail "no inventory was moved to pages (paged inventories: ${before} before, ${after} after)"
 say "the node moved the inventory to pages (paged inventories: ${before} before, ${after} after)"
@@ -239,12 +276,16 @@ say "step 2: restarting node${TARGET} and sharing ${AFTER_RESTART} more"
 restart_node "$FROM_BYTES" || fail "node${TARGET} did not come back after the restart"
 for n in $(seq $((SHARES + 1)) $((SHARES + AFTER_RESTART))); do share "$n"; done
 summary "after the restart" "$SHARES"
+wait_owed "step 2"
 [ "$(paged_inventories)" = "$after" ] || fail "the paged inventories changed across the restart"
 inventory_check
 if [ "$HANDOFFS" = 0 ]; then
   say "no share answered with a pending inventory handoff"
 else
   say "${HANDOFFS} shares answered with a pending inventory handoff; every one finished (${HANDOFF_SECONDS}s of waiting)"
+fi
+if [ "$OWED" != 0 ]; then
+  say "${OWED} shares answered before the node could write their inventory rows; every owed row was written (${OWED_SECONDS}s of waiting)"
 fi
 
 say "step 3: the read-only rollback check"

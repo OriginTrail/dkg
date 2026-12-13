@@ -10,6 +10,7 @@
   },
   "include": [
     "test/**/*.typecheck.ts",
+    "test/helpers/wallet-rpc-init-boundary.ts",
     "test/_helpers/catchup-readiness-fixtures.ts",
     "test/context-graph-route-read-authority.test.ts",
     "test/genui-read-authority.test.ts",

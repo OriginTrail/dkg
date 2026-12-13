@@ -18,6 +18,7 @@ import {
   AccessKeys,
   AgentPurchases,
   AgentRefusal,
+  BASE_CAPPED,
   Buyer,
   BuyerStore,
   Gateway,
@@ -335,6 +336,11 @@ describe('a purchase', () => {
     });
     expect(agentRefusalOf(new MarketplaceRefusal('SubscriptionAlreadyFunded', ['0x']))?.detail).toBe("the epoch's subscription was funded meanwhile; ask for a new quote");
     expect(agentRefusalOf(new MarketplaceRefusal('SomethingElse', ['1']))?.detail).toBe('the chain would refuse it: SomethingElse(1)');
+    const short = ['7', '1', String(8n * TRAC), String(5n * TRAC)];
+    expect(agentRefusalOf(new MarketplaceRefusal('InsufficientAllowance', short))?.detail)
+      .toBe('the account has 5.0 TRAC left to spend in this window; buy less');
+    expect(agentRefusalOf(new MarketplaceRefusal('InsufficientAllowance', [...short, BASE_CAPPED]))?.detail)
+      .toBe("the account has 5.0 TRAC left for services in this window, its base capped per window; buy less, wait for the next window, or the account's owner tops it up");
     expect(agentRefusalOf(new Error('socket hang up'))).toBeNull();
     const purchases = agentPurchasesOf(buyer);
     const quote = await purchases.quote(gateway, OFF, ask());

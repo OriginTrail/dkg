@@ -21,7 +21,7 @@ Bridge TRAC from Ethereum to Gnosis with the [official Gnosis bridge](https://br
 
 NeuroWeb is a permissionless, EVM-enabled Polkadot parachain; its native token is **NEURO** (used for gas). It evolved from the original OriginTrail Parachain via a December 2023 community governance vote. Dedicated docs live at [docs.neuroweb.ai](https://docs.neuroweb.ai/).
 
-Bridge TRAC between Ethereum and NeuroWeb via [Snowbridge](https://app.snowbridge.network/). Step-by-step instructions are in the [NeuroWeb documentation](https://docs.neuroweb.ai/ethereum-neuroweb-trac-bridge).
+Bridging TRAC between Ethereum and NeuroWeb is no longer supported. In December 2026, the TRAC held on NeuroWeb was moved to a custody wallet on Ethereum. If you held TRAC on NeuroWeb, you'll claim it on Ethereum. See [Towards a quantum-resistant OriginTrail](towards-a-quantum-resistant-origintrail.md).
 
 ### Adding TRAC on NeuroWeb to your wallet
 
@@ -32,5 +32,3 @@ The TRAC token address is the same on NeuroWeb mainnet and testnet:
 ```
 
 In MetaMask (connected to NeuroWeb): open **Assets → Import tokens** → paste the address above (the other fields auto-populate) → **Add custom token**. Your TRAC balance will then display.
-
-For the latest update on TRAC held on NeuroWeb, its transfer to Ethereum custody and OriginTrail's preparations for quantum resistance, see [Towards a quantum-resistant OriginTrail](towards-a-quantum-resistant-origintrail.md).

@@ -589,17 +589,17 @@ describe('durable-meta session plan', () => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
 
-    const first = memo.get('key', async () => { await gate; return earlier; }, { generation: 'earlier' });
+    const first = memo.get('key', async () => { await gate; return earlier; }, { refreshGeneration: 'earlier' });
     // A request of a later session arrives while the earlier build is running.
-    const second = memo.get('key', async () => later, { generation: 'later' });
+    const second = memo.get('key', async () => later, { refreshGeneration: 'later' });
     release();
     expect(await first).toBe(earlier);
     expect(await second).toBe(later);
 
     // The later session's plan is the one kept for it.
-    expect(await memo.get('key', async () => unused, { generation: 'later' })).toBe(later);
+    expect(await memo.get('key', async () => unused, { refreshGeneration: 'later' })).toBe(later);
     // To the earlier session its plan is gone: a later page of it cannot go on.
-    expect(await memo.get('key', async () => unused, { generation: 'earlier', requireExisting: true })).toBeNull();
+    expect(await memo.get('key', async () => unused, { refreshGeneration: 'earlier', requireExisting: true })).toBeNull();
   });
 
   it('keeps building a session plan after the request that started it has left', async () => {
