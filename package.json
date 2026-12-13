@@ -1,6 +1,6 @@
 {
   "name": "dkg-v10",
-  "version": "10.1.4",
+  "version": "10.2.0",
   "private": true,
   "packageManager": "pnpm@10.28.1",
   "dkgBuild": {
