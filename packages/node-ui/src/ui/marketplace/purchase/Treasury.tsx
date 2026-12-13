@@ -86,8 +86,12 @@ function AccountRow({ a, buyerWallet, onChanged, pick }: {
     else { setDone(r.txHash); onChanged(); }
   };
   const spendingOff = a.refusal === 'ServiceSpendingDisabled';
+  // An account that can pay has its spending on; a view that doesn't say whether it is on reads so only then.
+  const spendingOn = a.serviceSpending ?? a.serviceCapable;
   const usable = a.serviceCapable && !!a.grant?.live;
   const w = a.window;
+  // An account scheduled in full pays for services from its base only up to a cap per window: say what the cap leaves.
+  const windowKey = w.expired ? 'treasury.window.expired' : w.baseCapped ? 'treasury.window.capped' : 'treasury.window';
   return (
     <div className="mkt-prow mkt-source" data-testid={`mkt-account-${a.accountId}`} data-capable={a.serviceCapable}>
       <div className="mkt-mhead">
@@ -97,12 +101,14 @@ function AccountRow({ a, buyerWallet, onChanged, pick }: {
           <span className="mkt-muted mkt-xs" data-copy={a.ownedByNode ? 'treasury.owned' : 'treasury.owned.other'}>{copy(a.ownedByNode ? 'treasury.owned' : 'treasury.owned.other')}</span>
           {a.serviceCapable
             ? <Badge tone="success" data-copy="treasury.capable">{copy('treasury.capable', { pct: a.discountBps / 100 })}</Badge>
-            : <Badge tone="danger" data-copy={refusalKey(a.refusal)}>{copy(refusalKey(a.refusal))}</Badge>}
+            : a.capabilityUnknown
+              ? <Badge tone="warning" data-copy="treasury.unknown">{copy('treasury.unknown')}</Badge>
+              : <Badge tone="danger" data-copy={refusalKey(a.refusal)}>{copy(refusalKey(a.refusal))}</Badge>}
         </span>
       </div>
       <div className="mkt-muted mkt-xs" data-copy={a.grant ? (a.grant.live ? 'treasury.grant' : 'treasury.grant.dead') : 'treasury.grant.none'}>
         {a.grant ? copy(a.grant.live ? 'treasury.grant' : 'treasury.grant.dead', { limit: fmtTrac(a.grant.maxCostPerEpoch), t: fmtAt(a.grant.expiresAt), rel: relAt(a.grant.expiresAt) }) : copy('treasury.grant.none')}
-        {' · '}<span data-copy={w.expired ? 'treasury.window.expired' : 'treasury.window'}>{copy(w.expired ? 'treasury.window.expired' : 'treasury.window', { n: w.index, base: fmtTrac(w.baseRemaining), buffer: fmtTrac(w.topUpBuffer) })}</span>
+        {' · '}<span data-copy={windowKey}>{copy(windowKey, { n: w.index, base: fmtTrac(w.baseRemaining), buffer: fmtTrac(w.topUpBuffer) })}</span>
       </div>
       {!a.serviceCapable && spendingOff && !a.ownedByNode && <div className="mkt-errline mkt-xs" data-copy="treasury.fix.other">{copy('treasury.fix.other')}</div>}
       <div className="mkt-muted mkt-xs" data-copy="treasury.lists">
@@ -120,8 +126,14 @@ function AccountRow({ a, buyerWallet, onChanged, pick }: {
               <DestructiveAction testId={`mkt-remove-buyer-${a.accountId}`} label="treasury.remove" confirm="treasury.remove.yes" consequence="treasury.remove.consequence" vars={{ id: a.accountId }} busy={busy}
                 onConfirm={() => run(marketplaceApi.removeBuyer(a.accountId, a.grant!.buyer))} />
             )}
-            <button type="button" className="ds-btn" data-testid={`mkt-spending-${a.accountId}`} data-copy={spendingOff ? 'treasury.spending.on' : 'treasury.spending.off'}
-              onClick={() => run(marketplaceApi.serviceSpending(a.accountId, spendingOff))} disabled={busy}>{copy(spendingOff ? 'treasury.spending.on' : 'treasury.spending.off')}</button>
+            {/* Turn spending off wherever it is on: the contracts let the owner do that under any refusal (expired, a treasury wired, a build that
+                doesn't serve an account scheduled in full yet), and the node reads it apart from them. Turn it on only where the refusal is that it is
+                off: under any other refusal the contracts would revert it, or the node would still refuse the account. Where the node could read
+                neither, neither is offered. */}
+            {(spendingOn || spendingOff) && (
+              <button type="button" className="ds-btn" data-testid={`mkt-spending-${a.accountId}`} data-copy={spendingOn ? 'treasury.spending.off' : 'treasury.spending.on'}
+                onClick={() => run(marketplaceApi.serviceSpending(a.accountId, !spendingOn))} disabled={busy}>{copy(spendingOn ? 'treasury.spending.off' : 'treasury.spending.on')}</button>
+            )}
           </>
         ) : (
           !a.grant?.live && <button type="button" className="ds-btn" data-testid={`mkt-consent-${a.accountId}`} data-copy="treasury.consent" onClick={() => setAction({ kind: 'consent', accountId: a.accountId })}>{copy('treasury.consent')}</button>

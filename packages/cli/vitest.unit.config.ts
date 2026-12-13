@@ -64,6 +64,7 @@ export default defineConfig({
           'test/async-admission-usage-retention.test.ts',
           // #1828 — durable-admission recovery lookup route (pure handler, no hardhat).
           'test/publisher-job-by-intent-route.test.ts',
+          'test/publisher-job-failure-routes.test.ts',
           'test/publisher-journal-route.test.ts',
           'test/publisher-clear-job-route.test.ts',
           'test/clear-job-cli.test.ts',
@@ -243,6 +244,7 @@ export default defineConfig({
           // paying the 2-minute hardhat-boot tax of the default config.
           'test/resolve-standalone-install.test.ts',
           'test/auto-update.test.ts',
+          'test/auto-update-lock.test.ts',
           'test/auto-update-jitter.test.ts',
           'test/auto-update-holdoff-gate.test.ts',
           'test/auto-update-holdoff-store.test.ts',
@@ -341,6 +343,8 @@ export default defineConfig({
           'test/publisher-startup-admission.test.ts',
           'test/publisher-startup-lifecycle.test.ts',
           'test/daemon-publisher-startup-cancellation.test.ts',
+          // Deferred publisher startup retried after chain-unavailable failures, incl. real attempts against refused endpoints.
+          'test/publisher-startup-retry.test.ts',
           'test/daemon-checkpoint-startup.test.ts',
           'test/publisher-availability.test.ts',
           'test/log-sink.test.ts',
@@ -511,12 +515,14 @@ export default defineConfig({
           'test/daemon-context-graph-bootstrap.test.ts',
           'test/daemon-sync-agents-meta-wiring.test.ts',
           'test/daemon-storage-ack-timing-wiring.test.ts',
+          'test/daemon-wallet-rpc-wiring.test.ts',
           'test/daemon-managed-boot-wiring.test.ts',
           // OT-RFC-73 P14 — the store control path's default and its store.controlReservedSlots setting: the
           // config type and loader, and the daemon configuring the path before any store call. No hardhat.
           'test/store-control-path-config.test.ts',
           'test/daemon-store-control-path-wiring.test.ts',
           'test/daemon-api-bind-guard.test.ts',
+          'test/request-origin-guard.test.ts',
         ],
     testTimeout: runsDaemonHttpBehavior ? 120_000 : 60_000,
     globalSetup: runsDaemonHttpBehavior ? ['../chain/test/hardhat-global-setup.ts'] : [],

@@ -122,15 +122,17 @@ export function syncRefusalReporter(
   summary: ControlPlaneRefusalSummary | undefined,
   logInfo: (ctx: OperationContext, message: string) => void,
   stop?: AbortSignal,
-): (ctx: OperationContext, error: SyncBackpressureBusyError) => void {
+): (ctx: OperationContext, error: SyncBackpressureBusyError) => SyncBackpressureBusyError['reported'] {
   const label = admission.source === 'control-plane'
     ? admission.label
     : admission.lane === 'durable' ? `durable:${normalizeSyncAdmissionSource(admission.source)}` : undefined;
   return (ctx, error) => {
     if (summary && label !== undefined && error.state !== undefined) {
       summary.note(label, error.state, admission.contextGraphId, stop);
+      return 'summary';
     } else {
       logInfo(ctx, error.message);
+      return 'logged';
     }
   };
 }

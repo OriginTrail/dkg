@@ -1,6 +1,6 @@
 import type { ShareInventorySizeFilterV1, ShareInventorySizeViewV1 } from '@origintrail-official/dkg-agent';
 import type { ShareReconciliationInput } from '@origintrail-official/dkg-publisher';
-import type { KnowledgeAssetShareJobState, KnowledgeAssetShareJobView } from './api-client.js';
+import type { KnowledgeAssetShareJobState, KnowledgeAssetShareJobView } from './knowledge-asset-client-types.js';
 
 export type { ShareInventorySizeFilterV1 } from '@origintrail-official/dkg-agent';
 

@@ -25,11 +25,16 @@ it.each<DurableRecoveryRoundDecision>([
   expect(physical.mock.calls[0]![0]).toMatchObject({ contextGraphId: input.contextGraphId, recovery: input.recovery });
 });
 it.each([
-  ['refused at once', new SyncBackpressureBusyError('Sync backpressure rejected durable:owned-cg:peer', 'queue_full', 'global inflight=1/1, queued=0/0'), 0],
-  ['displaced', new SyncBackpressureBusyError('Sync backpressure displaced owned-cg', 'displaced'), 1],
-] as const)('defers a round %s, logging it only when the admission did not report it', async (_case, refusal, lines) => {
+  ['summary with diagnostics', 'summary', 'queue_full', 'slots=full', 0],
+  ['summary without diagnostics', 'summary', 'queue_full', undefined, 0],
+  ['logged without diagnostics', 'logged', 'queue_full', undefined, 0],
+  ['unreported with diagnostics', 'not-reported', 'queue_full', 'slots=full', 1],
+  ['displaced with diagnostics', 'not-reported', 'displaced', 'slots=full', 1],
+  ['timed out', 'not-reported', 'queue_timeout', undefined, 1],
+] as const)('defers a round %s according to its reporting disposition', async (_case, reported, reason, state, lines) => {
   const input = request();
-  vi.mocked(input.host.admission.run).mockRejectedValue(refusal);
+  const refusal = Object.assign(new SyncBackpressureBusyError('busy', reason, state), { reported });
+  vi.mocked(input.host.admission.run).mockRejectedValue(new Error('wrapped refusal', { cause: refusal }));
   const outcome = await runGraphOwnedDurableRecovery(input);
   expect(outcome).toMatchObject({ decision: { strategy: 'not-started' }, admission: 'local-admission-deferred', result: { deferredBackpressure: 1 } });
   expect(input.host.log.info).toHaveBeenCalledTimes(lines);

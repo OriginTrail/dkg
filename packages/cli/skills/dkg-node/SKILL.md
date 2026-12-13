@@ -21,20 +21,12 @@ If the Node UI injects a target context graph for the turn, use that target dire
 
 ### Context Graph IDs
 
-For write or mutation routes, always pass the injected target context graph id,
-an exact existing context graph id from `dkg_list_context_graphs` /
-`GET /api/context-graph/list`, or the full `did:dkg:context-graph:<id>` URI.
+For writes and mutations, pass the injected target, an exact context graph ID from `dkg_list_context_graphs` / `GET /api/context-graph/list`, or its full `did:dkg:context-graph:<id>` URI.
 
-- A context graph created locally can have a bare canonical id, for example
-  `local-notes`, with full URI `did:dkg:context-graph:local-notes`.
-- A joined or curated context graph can have a curator-scoped canonical id, for
-  example `0x1234567890abcdef1234567890abcdef12345678/team-notes`, with full
-  URI `did:dkg:context-graph:0x1234567890abcdef1234567890abcdef12345678/team-notes`.
+- Local graphs can have bare IDs: `local-notes`, with URI `did:dkg:context-graph:local-notes`.
+- Joined or curated graphs can have curator-scoped IDs: `0x1234567890abcdef1234567890abcdef12345678/team-notes`, with URI `did:dkg:context-graph:0x1234567890abcdef1234567890abcdef12345678/team-notes`.
 
-Do not guess from the display name, shorten a curator-scoped id, or pass only a
-suffix slug such as `team-notes` when the listed id is
-`0x.../team-notes`. Write routes reject unknown, ambiguous, or non-canonical
-targets before writing so they cannot accidentally create shadow context graphs.
+Do not guess from display names, shorten curator-scoped IDs, or pass `team-notes` for `0x.../team-notes`. Write routes reject unknown, ambiguous, or non-canonical targets before writing to prevent shadow context graphs.
 
 ## 1a. Operating the node (install, update, troubleshoot)
 
@@ -230,6 +222,8 @@ Drop to HTTP when the operation isn't in the table — participant self-service 
 | `dkg_marketplace_call` | `POST /api/marketplace/agent/chat` | Call a model service through the node, charged to the access key the node operator named; the agent never holds a key |
 | `dkg_marketplace_budget` | `GET /api/marketplace/agent` | What each budget of the running and the next epoch used and has left, what agents may still spend, and the calls' key |
 
+**Paying for marketplace services.** The node's plan pays each service's monthly amount up front for every epoch, and unused budget is not refunded. So when you help set a plan, suggest a reasonable monthly amount, not the most a month could need. While a renewing plan is saved, the node tops up a budget of the running epoch automatically before it runs out. The top-up covers the rest of the epoch, up to the plan's `topUpLimit` (by default one more monthly amount per service and epoch; `0` turns it off; at most `10`, with up to four decimals). A refused top-up raises an alert, and the node sends no other that epoch until someone tops the budget up by hand, even once the cause is fixed. A budget keeps its price cap until its epoch ends: a higher cap in the plan applies from the next epoch, and a seller priced above the old cap waits until then.
+
 P2P tools fail gracefully when the peer is offline. **Publishing to Verifiable Memory has exactly one
 agent tool:** `dkg_knowledge_asset_publish` (`/vm/publish`) — it publishes one sealed assertion by name, takes
 **no selector** (the seal commits the whole assertion), is multi-root-safe, auto-registers the CG on first
@@ -296,6 +290,10 @@ SWM is for knowledge you've shared from WM and want peers to see. Agents put dat
 
 - `POST /api/knowledge-assets/{name}/swm/share` — the canonical way an agent puts a named assertion into SWM (after `create` → `write`); a full share seals by default and is publish-ready. **This is the agent path** — see §5 WM and the lifecycle in §3.
 - `POST /api/knowledge-assets/{name}/swm/share-async` — enqueue the same WM→SWM share for the in-daemon worker. Use this for bulk importers that should not block on the synchronous share round.
+
+A successful synchronous share (or one-shot create with `alsoShareSwm: true`) may include `catalogHandoff: { state: "pending", reason, recoveryJobId, recoveryStatusUrl }` alongside `swmShared: true`, `sealed: true`, and `publishReady: true`. The share is already committed, but its durable recovery job still owes the catalog handoff. Follow `GET recoveryStatusUrl` or `dkg ka share-job <recoveryJobId>` until it succeeds; inspect a stopped job using the share recovery operations. Do not resend the share or create another asset for the same content.
+
+Until that original job releases the asset, write, discard and reopen can return `409 KA_PROMOTE_RECOVERY_REQUIRED` with the recovery job details. Wait for recovery before editing. `publishReady: true` does not assert completed catalog delivery.
 
 > **No loose SWM writes.** Agent-facing producers must author a named knowledge
 > asset and move it through WM→SWM→VM. The legacy loose-write SWM routes were
@@ -945,13 +943,9 @@ This entire surface was empirically driven by [PR #720](https://github.com/Origi
 5. **Share** to SWM when ready for peers (`POST /api/knowledge-assets/{name}/swm/share`, `entities: "all"`)
 6. **Publish** the sealed assertion to VM (`POST /api/knowledge-assets/{name}/vm/publish`) — mints on chain and returns the **UAL** in the response body (`{ kaId, ual, txHash, ... }`); store the UAL to reference the asset later. **On a brand-new project** the CG isn't registered on-chain yet — `vm/publish` now **auto-registers** it on first publish (no flag needed; see §5 "Registering the CG for VM").
 
-> Shortcut: a full `swm/share` **seals by default**, so steps 4–5 collapse into a single
-> `swm/share` for the common case (see §5 VM). The explicit finalize in step 4 is still
-> available when you want custom attestation options. You can also pass `quads` directly to
-> `dkg_knowledge_asset_create` (step 2) to write+seal in one call (stops at a sealed WM
-> draft) — add **`alsoShareSwm:true`** to also share to SWM in the same call, landing a
-> publish-ready KA (`dkg_knowledge_asset_create({ quads, alsoShareSwm:true })`). It stops at
-> SWM; mint with `dkg_knowledge_asset_publish` (which auto-registers a never-registered CG).
+> Shortcut: a full `swm/share` **seals by default**, combining steps 4–5 (see §5 VM). Explicit finalize remains available for custom attestation options.
+> Pass `quads` to `dkg_knowledge_asset_create` to write and seal in one call, stopping at a sealed WM draft. Add **`alsoShareSwm:true`** to also share it: `dkg_knowledge_asset_create({ quads, alsoShareSwm:true })`.
+> This stops at SWM; mint with `dkg_knowledge_asset_publish`, which auto-registers a never-registered CG.
 
 **Private project for me alone (the default):**
 

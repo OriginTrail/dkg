@@ -197,8 +197,11 @@ describe('publish journey of a node that signs through an external signer', () =
     (core as unknown as { swmHostModeStore?: SwmHostModeStore }).swmHostModeStore = hostStore;
     // The core admits plaintext only once it reads the graph's open policy on
     // chain; until then it drops shares (fail-closed) and catch-up heals them.
-    const policyDeadline = Date.now() + 20_000;
-    while (!(await core.isConfirmedPublicForHostMode(OPEN_CG)) && Date.now() < policyDeadline) await sleep(250);
+    // The core hears of the graph by gossip before its registration is mined,
+    // and a name lookup made in that window is cached as a miss for 30 s. Its
+    // chain poller records the graph a tick or two later (12 s each); read the
+    // registry now rather than race the poller.
+    await core.discoverContextGraphsFromStorage();
     expect(await core.isConfirmedPublicForHostMode(OPEN_CG)).toBe(true);
     await core.ingestSwmHostModeEnvelope(OPEN_CG, envelopes[0], edge.peerId);
     expect((await hostStore.iterate(OPEN_CG, 0)).map((entry) => ethers.hexlify(entry.envelopeBytes))).toEqual([ethers.hexlify(envelopes[0])]);
