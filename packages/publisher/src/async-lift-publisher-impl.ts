@@ -6,7 +6,7 @@ import { AsyncLiftJournalCompletion, type JournalOperation, type JournalSection 
 import { completionTrace } from './async-lift-completion-trace.js';
 import { traceProcessNext } from './async-lift-claim-trace.js';
 import { LiftJobListingSelectors } from './lift-job-listing-selectors.js';
-import { clearTerminalJobsGuarded, LIFT_CLEAR_SIBLINGS_SOURCE, readStoredLifecycleKeys } from './async-lift-guarded-clear.js';
+import { clearTerminalJobsGuarded, LIFT_CLEAR_SIBLINGS_SOURCE, LIFT_CLEAR_KEYS_SOURCE } from './async-lift-guarded-clear.js';
 import { createLiftRetentionAccess, type LiftRetentionAccess } from './async-lift-retention-access.js';
 import { lifecycleKeyOfJob } from './lift-job-store-selectors.js';
 import { AsyncLiftQueueScheduler } from './async-lift-queue-scheduler.js';
@@ -2848,7 +2848,7 @@ export class TripleStoreAsyncLiftPublisher
           if (transaction.kind !== 'missing') await work(transaction.current, transaction.scope);
         }),
         siblings: (key) => this.jobSelectors.vmPublishCandidates(key, controlStoreOptions('publisher', LIFT_CLEAR_SIBLINGS_SOURCE), true),
-        storedKeys: (jobId) => readStoredLifecycleKeys(this.store, this.graphUri, jobId),
+        storedKeys: (jobId) => this.jobSelectors.readStoredLifecycleKeys(jobId, controlStoreOptions('publisher', LIFT_CLEAR_KEYS_SOURCE)),
       });
     });
   }

@@ -50,7 +50,7 @@ import {
   type ExactDataPageParams,
   type LegacyDurableDataPageParams,
 } from './exact-data-session.js';
-import { createSessionPlanMemo, createPageOnlySessionPlanMemo } from './session-plan-memo.js';
+import { createSessionPlanMemo, createPageOnlySessionPlanMemo, type SessionPlanMemo } from './session-plan-memo.js';
 import type { ExactPageReadResult } from './exact-page-reader.js';
 import {
   buildExactGraphPagePlan,
@@ -143,13 +143,7 @@ interface FreshSwmDataGraphPlan {
   totalRows: number;
 }
 
-export interface FreshSwmDataGraphPlanMemo {
-  get(
-    key: string,
-    load: () => Promise<FreshSwmDataGraphPlan>,
-    options?: { refresh?: boolean; requireExisting?: boolean; signal?: AbortSignal },
-  ): Promise<FreshSwmDataGraphPlan | null>;
-}
+export type FreshSwmDataGraphPlanMemo = SessionPlanMemo<FreshSwmDataGraphPlan>;
 
 interface FreshSwmMetaSubjectEntry {
   readonly subject: string;
@@ -215,13 +209,7 @@ function sessionDigestBindingsFor(plan: FreshSwmMetaPlan): Map<string, string> {
   return bindings;
 }
 
-export interface FreshSwmMetaPlanMemo {
-  get(
-    key: string,
-    load: () => Promise<FreshSwmMetaPlan>,
-    options?: { refresh?: boolean; requireExisting?: boolean; signal?: AbortSignal },
-  ): Promise<FreshSwmMetaPlan | null>;
-}
+export type FreshSwmMetaPlanMemo = SessionPlanMemo<FreshSwmMetaPlan>;
 
 
 export function createResponderGraphListMemo(
@@ -745,6 +733,7 @@ export async function readSwmMetaPage(params: {
       signal,
     ),
     'Shared-memory meta sync session graph plan expired before page completion',
+    params.refreshGeneration,
   );
   const loadStoreBoundedPage: StorePageLoader = async (offset, limit, signal) =>
     readFreshSwmMetaRowsPageFromPlan(
@@ -835,6 +824,7 @@ export async function readSwmDataPage(params: {
     const plan = params.freshGraphPlanMemo && params.rowListCacheKey
       ? await params.freshGraphPlanMemo.get(params.rowListCacheKey, loadPlan, {
         refresh: offset === 0 ? params.refreshRowList : false,
+        refreshGeneration: params.refreshGeneration,
         requireExisting: offset > 0,
         signal,
       })
@@ -1384,6 +1374,7 @@ async function readPagedRowsFromExactGraphPlanLoader(
     cache?.refresh === true,
     (planSignal) => loadExactGraphPlan(planSignal),
     'Sync session exact-graph plan expired before page completion',
+    cache?.refreshGeneration,
   );
   const loadPage: StorePageLoader = async (pageOffset, pageLimit, pageSignal) => {
     const plan = await getPlan(pageOffset, pageSignal);

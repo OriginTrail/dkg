@@ -228,11 +228,9 @@ async function withoutWrites<T>(context: CheckContext, attempts: number, work: (
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     // Wait for the writes that hold or wait for the lock now.
     await locks.withLocks([context.readGraph], async () => undefined);
-    if (locks.isLocked(context.readGraph)) continue;
-    const turns = locks.turns(context.readGraph);
-    const value = await work();
+    const observed = await locks.observe(context.readGraph, work);
     if (!unchanged(context)) return 'skipped';
-    if (!locks.isLocked(context.readGraph) && locks.turns(context.readGraph) === turns) return value;
+    if (!observed.overlapped) return observed.value;
   }
   return INTERRUPTED;
 }
