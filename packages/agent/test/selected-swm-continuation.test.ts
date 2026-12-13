@@ -385,4 +385,169 @@ describe('selected RFC-64 SWM continuation', () => {
 
     expect(summary.continuationPasses).toBe(1);
   });
+
+  describe('when another peer already covered the graph', () => {
+    /** A round that accepted part of a manifest and stored nothing, as a resetting relay leaves it. */
+    const unfinishedManifestRound = () => ({
+      ...cleanDurableResult(),
+      timedOutPhases: 1,
+      metadataContinuationYields: 1,
+    });
+    const failedAfterManifestRound = () => ({
+      ...cleanDurableResult(),
+      failedPhases: 1,
+      backoffWorthyFailures: 1,
+    });
+
+    const continueWalk = (
+      unit: ReturnType<typeof selectedUnit>,
+      options: Pick<
+        Parameters<typeof runSelectedSwmContinuations>[0],
+        'coveredElsewhere' | 'onStop'
+      >,
+    ) => runSelectedSwmContinuations({
+      providerPeerId: PEER,
+      units: [unit],
+      passConfig: { maxPasses: 4, budgetMs: 600_000 },
+      nowMs: () => 1,
+      emptyResult: cleanDurableResult,
+      runWithAdmission: async (_item, work) => work(),
+      merge,
+      markDeferred: (current) => current,
+      ...options,
+    });
+
+    it('gives no further pass to a provider that stored nothing on an unfinished manifest', async () => {
+      const contextGraphId = 'selected-covered-unfinished-manifest';
+      const run = vi.fn(async () => cleanDurableResult());
+      const coveredElsewhere = vi.fn((id: string) => id === contextGraphId);
+      const stop = vi.fn();
+
+      const execution = await continueWalk(
+        selectedUnit(contextGraphId, unfinishedManifestRound(), run, {
+          initial: { progress: 1_000, generation: 0, completed: false },
+        }),
+        { coveredElsewhere, onStop: stop },
+      );
+
+      expect(coveredElsewhere).toHaveBeenCalledWith(contextGraphId);
+      expect(run).not.toHaveBeenCalled();
+      expect(execution.summary.continuationPasses).toBe(0);
+      expect(stop).toHaveBeenCalledWith({
+        contextGraphId,
+        continuationPasses: 0,
+        reason: 'plane-proven',
+      });
+      // This provider's own verdict does not change: its manifest is unfinished.
+      expect(execution.incompleteContextGraphIds).toEqual([contextGraphId]);
+    });
+
+    it.each([
+      ['no other peer covered it yet', () => false],
+      ['the caller does not say', undefined],
+    ] as const)('still continues that manifest when %s', async (_case, coveredElsewhere) => {
+      const contextGraphId = 'selected-uncovered-unfinished-manifest';
+      const run = vi.fn(async () => failedAfterManifestRound());
+      const stop = vi.fn();
+
+      const execution = await continueWalk(
+        selectedUnit(contextGraphId, unfinishedManifestRound(), run, {
+          initial: { progress: 1_000, generation: 0, completed: false },
+          afterRun: () => ({ progress: 1_000, generation: 0, completed: false }),
+        }),
+        { ...(coveredElsewhere ? { coveredElsewhere } : {}), onStop: stop },
+      );
+
+      expect(run).toHaveBeenCalledOnce();
+      expect(execution.summary.continuationPasses).toBe(1);
+      expect(stop).toHaveBeenCalledWith({
+        contextGraphId,
+        continuationPasses: 1,
+        reason: 'coverage-stalled',
+      });
+    });
+
+    it('gives no further pass to a provider whose round failed after its manifest and stored nothing', async () => {
+      const contextGraphId = 'selected-covered-post-metadata-failure';
+      const run = vi.fn(async () => cleanDurableResult());
+      const stop = vi.fn();
+
+      const execution = await continueWalk(
+        selectedUnit(contextGraphId, failedAfterManifestRound(), run, {
+          initial: { progress: 12, generation: 0, completed: true },
+        }),
+        { coveredElsewhere: () => true, onStop: stop },
+      );
+
+      expect(run).not.toHaveBeenCalled();
+      expect(execution.summary.continuationPasses).toBe(0);
+      expect(stop).toHaveBeenCalledWith({
+        contextGraphId,
+        continuationPasses: 0,
+        reason: 'plane-proven',
+      });
+    });
+
+    it('still walks a provider whose failed round stored data', async () => {
+      const contextGraphId = 'selected-covered-post-metadata-progress';
+      const run = vi.fn(async () => result(contextGraphId, 3, 3, { insertedDataTriples: 3 }));
+
+      const execution = await continueWalk(
+        selectedUnit(contextGraphId, {
+          ...failedAfterManifestRound(),
+          insertedTriples: 12,
+          insertedMetaTriples: 12,
+        }, run, {
+          initial: { progress: 12, generation: 0, completed: true },
+        }),
+        { coveredElsewhere: () => true },
+      );
+
+      expect(run).toHaveBeenCalledOnce();
+      expect(execution.summary.continuationPasses).toBe(1);
+      expect(execution.incompleteContextGraphIds).toEqual([]);
+    });
+
+    it('still walks a provider whose complete manifest names snapshots missing here', async () => {
+      const contextGraphId = 'selected-covered-snapshot-domain';
+      const run = vi.fn(async () => result(contextGraphId, 3, 3));
+
+      const execution = await continueWalk(
+        selectedUnit(contextGraphId, result(contextGraphId, 0, 3), run),
+        { coveredElsewhere: () => true },
+      );
+
+      expect(run).toHaveBeenCalledOnce();
+      expect(execution.summary.continuationPasses).toBe(1);
+      expect(execution.incompleteContextGraphIds).toEqual([]);
+    });
+
+    it('asks before every pass, so a graph covered mid-walk ends it after a pass that stored nothing', async () => {
+      const contextGraphId = 'selected-covered-mid-walk';
+      let covered = false;
+      let offset = 1_000;
+      const run = vi.fn(async () => {
+        covered = true;
+        offset += 1_000;
+        return unfinishedManifestRound();
+      });
+      const stop = vi.fn();
+
+      const execution = await continueWalk(
+        selectedUnit(contextGraphId, unfinishedManifestRound(), run, {
+          initial: { progress: offset, generation: 0, completed: false },
+          afterRun: () => ({ progress: offset, generation: 0, completed: false }),
+        }),
+        { coveredElsewhere: () => covered, onStop: stop },
+      );
+
+      expect(run).toHaveBeenCalledOnce();
+      expect(execution.summary.continuationPasses).toBe(1);
+      expect(stop).toHaveBeenCalledWith({
+        contextGraphId,
+        continuationPasses: 1,
+        reason: 'plane-proven',
+      });
+    });
+  });
 });

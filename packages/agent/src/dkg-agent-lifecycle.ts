@@ -667,6 +667,8 @@ SharedMemorySyncFromPeerOptions,
   selectedSwmPriority: true;
   /** Exact scope whose terminal verdict generic retry accounting consumes. */
   requestedScope: SelectedSharedMemoryRequestedScope;
+  /** The caller already holds the graph's shared memory from another peer (`runSelectedSwmContinuations`). */
+  coveredElsewhere?: (contextGraphId: string) => boolean;
 }
 
 interface OrdinarySharedMemorySyncExecution {
@@ -6450,6 +6452,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         isPeerTransportFailure: (part) => Boolean(
           stopOnBackoffWorthyFailure && part.failedPeers > 0,
         ),
+        coveredElsewhere: options?.selectedSwmPriority === true ? options.coveredElsewhere : undefined,
         onDeferred: (item, error) => this.log.info(
           ctx,
           `Deferring ${item.lane} at CG ${item.contextGraphId} due to local backpressure: ${error.message}`,

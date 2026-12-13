@@ -136,3 +136,34 @@ export class SelectedLaneActivationWait {
     }
   }
 }
+
+/**
+ * The graphs of running catch-up jobs whose shared memory one peer has already
+ * given whole: its selected round wrote every snapshot of its complete
+ * manifest and ended clean (`scopeComplete`).
+ *
+ * The job's other selected calls ask this before each further pass of their
+ * own peer (`coveredElsewhere`). A peer that stored nothing and left only an
+ * unfinished manifest, or a round that failed after it, is then not walked
+ * again: a relay that keeps resetting its streams no longer holds the job for
+ * another full round. One peer's verdict speaks only for its own manifest, so
+ * it ends no walk and replaces no union of peers: a peer that stores data, or
+ * whose complete manifest names snapshots still missing here, is still walked.
+ */
+export class SelectedLaneCoverage {
+  readonly #covered = new Set<string>();
+
+  /** A job for this graph starts: no peer of it has given the graph yet. */
+  begin(contextGraphId: string): void {
+    this.#covered.delete(contextGraphId);
+  }
+
+  /** One selected call of the job returned. */
+  note(contextGraphId: string, result: { readonly scopeComplete?: unknown } | undefined): void {
+    if (result?.scopeComplete === true) this.#covered.add(contextGraphId);
+  }
+
+  covered(contextGraphId: string): boolean {
+    return this.#covered.has(contextGraphId);
+  }
+}

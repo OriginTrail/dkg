@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   SELECTED_LANE_ACTIVATION_WAIT_MS,
   SelectedLaneActivationWait,
+  SelectedLaneCoverage,
   legacySharedMemoryLaneAllowed,
   selectedSharedMemoryLaneActive,
 } from '../src/catchup-selected-lane.js';
@@ -173,5 +174,38 @@ describe('selected lane predicates', () => {
       { canUseLegacySharedMemorySyncForContextGraphV1: async () => false },
       'cg',
     )).resolves.toBe(false);
+  });
+});
+
+describe('SelectedLaneCoverage', () => {
+  it('counts a graph as covered once one selected call of its job returned it whole', () => {
+    const coverage = new SelectedLaneCoverage();
+    coverage.begin('cg');
+    expect(coverage.covered('cg')).toBe(false);
+
+    coverage.note('cg', { scopeComplete: false });
+    expect(coverage.covered('cg')).toBe(false);
+    coverage.note('cg', { scopeComplete: true });
+    expect(coverage.covered('cg')).toBe(true);
+    // A later peer that did not finish takes nothing back.
+    coverage.note('cg', { scopeComplete: false });
+    expect(coverage.covered('cg')).toBe(true);
+    expect(coverage.covered('other-cg')).toBe(false);
+  });
+
+  it('reads only a strict true, whatever shape an agent returns', () => {
+    const coverage = new SelectedLaneCoverage();
+    coverage.note('cg', undefined);
+    coverage.note('cg', {});
+    coverage.note('cg', { scopeComplete: 'true' });
+    coverage.note('cg', { scopeComplete: 1 });
+    expect(coverage.covered('cg')).toBe(false);
+  });
+
+  it('starts every job of a graph uncovered', () => {
+    const coverage = new SelectedLaneCoverage();
+    coverage.note('cg', { scopeComplete: true });
+    coverage.begin('cg');
+    expect(coverage.covered('cg')).toBe(false);
   });
 });

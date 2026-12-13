@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
+import { contextGraphWorkspaceMetaGraphUri } from '@origintrail-official/dkg-core';
 import type { SharedMemorySyncResult } from '../src/dkg-agent-types.js';
 import { classifySharedMemoryFreshness } from '../src/sync/shared-memory-freshness.js';
 import {
+  DKG,
   PEER,
   callSelectedSharedMemoryFromPeerDetailed,
   callSelectedSharedMemorySummary,
@@ -613,5 +615,128 @@ describe('selected RFC-64 SWM lifecycle retained sessions', () => {
       releaseFirst();
       await harness.close();
     }
+  });
+
+  describe('when the caller already holds the graph from another peer', () => {
+    const selectedPublic = (contextGraphId: string) => ({
+      selectedSwmPriority: true as const,
+      priority: 2_000,
+      recoveryTargets: [{ contextGraphId, lane: 'selected-public' as const }],
+    });
+
+    it.each([
+      { covered: true, metaFetches: 1, continuationPasses: 0, stored: 0 },
+      { covered: false, metaFetches: 2, continuationPasses: 1, stored: 1 },
+    ])(
+      'resumes a manifest the peer stopped sending only while uncovered (covered: $covered)',
+      async ({ covered, metaFetches, continuationPasses, stored }) => {
+        const publicCg = `selected-interrupted-manifest-covered-${covered}`;
+        const manifest = snapshotManifest(publicCg, 2);
+        const prefix = manifest.meta.slice(0, 2);
+        const coveredElsewhere = vi.fn(() => covered);
+        const harness = createSelectedSwmLifecycleHarness({
+          contextGraphs: { public: publicCg },
+          manifest,
+          clock: { now: () => 1_000, deadline: () => 61_000 },
+          metaPages: [
+            {
+              // The stream reset after two rows: an accepted prefix, no EOF.
+              quads: prefix,
+              resumedFromOffset: 0,
+              nextOffset: prefix.length,
+              completed: false,
+              timedOut: true,
+            },
+            {
+              quads: manifest.meta.slice(prefix.length),
+              resumedFromOffset: prefix.length,
+              nextOffset: manifest.meta.length,
+              completed: true,
+              timedOut: false,
+            },
+          ],
+        });
+
+        try {
+          const summary = await callSelectedSharedMemorySummary(harness.agent, [publicCg], {
+            ...selectedPublic(publicCg),
+            coveredElsewhere,
+          });
+
+          expect(coveredElsewhere).toHaveBeenCalledWith(publicCg);
+          expect(harness.probes.metaFetches()).toBe(metaFetches);
+          expect(summary.continuationPasses).toBe(continuationPasses);
+          expect(summary.metadataContinuationYields).toBe(1);
+          expect(harness.probes.processedMetaBatches).toHaveLength(stored);
+        } finally {
+          await harness.close();
+        }
+      },
+    );
+
+    it('does not retry the aggregate data of a peer whose round failed after its manifest', async () => {
+      const publicCg = 'selected-covered-post-metadata-failure';
+      const snapshots = snapshotManifest(publicCg, 3);
+      // A legacy root makes the round fetch aggregate data after the manifest (#3421).
+      const manifest = {
+        ...snapshots,
+        meta: [...snapshots.meta, {
+          subject: 'urn:selected-swm-legacy-op',
+          predicate: `${DKG}rootEntity`,
+          object: 'urn:selected-swm-legacy-root',
+          graph: contextGraphWorkspaceMetaGraphUri(publicCg),
+        }],
+      };
+      const harness = createSelectedSwmLifecycleHarness({
+        contextGraphs: { public: publicCg },
+        manifest,
+        clock: { now: () => 1_000, deadline: () => 61_000 },
+        dataFailuresBeforeSuccess: 1,
+      });
+
+      try {
+        const summary = await callSelectedSharedMemorySummary(harness.agent, [publicCg], {
+          ...selectedPublic(publicCg),
+          coveredElsewhere: () => true,
+        });
+
+        expect(harness.probes.publicAdmissions()).toBe(1);
+        expect(harness.probes.dataFetches()).toBe(1);
+        expect(harness.probes.processedMetaBatches).toEqual([]);
+        expect(summary.continuationPasses).toBe(0);
+      } finally {
+        await harness.close();
+      }
+    });
+
+    it('still continues a peer whose first round stored its manifest and yielded in snapshots', async () => {
+      const publicCg = 'selected-covered-snapshot-yield';
+      const manifest = snapshotManifest(publicCg, 3);
+      let wallNow = 1_000;
+      const harness = createSelectedSwmLifecycleHarness({
+        contextGraphs: { public: publicCg },
+        manifest,
+        clock: { now: () => wallNow, deadline: () => wallNow + 1 },
+        onSnapshotRead: ({ publicAdmission, snapshotRead }) => {
+          if (publicAdmission === 1 && snapshotRead === 1) wallNow += 120_000;
+        },
+      });
+
+      try {
+        const summary = await callSelectedSharedMemorySummary(harness.agent, [publicCg], {
+          ...selectedPublic(publicCg),
+          coveredElsewhere: () => true,
+        });
+
+        expect(harness.probes.publicAdmissions()).toBe(2);
+        expect(summary.continuationPasses).toBe(1);
+        expect(summary.swmCoverage).toMatchObject({
+          snapshotsResolved: 3,
+          snapshotsTotal: 3,
+        });
+      } finally {
+        await harness.close();
+      }
+    });
   });
 });

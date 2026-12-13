@@ -72,6 +72,14 @@ export interface RunSelectedSwmContinuationsOptions {
   ) => SharedMemorySyncResult;
   readonly markDeferred: (summary: SharedMemorySyncResult) => SharedMemorySyncResult;
   readonly isPeerTransportFailure?: (part: SharedMemorySyncResult) => boolean;
+  /**
+   * Whether the caller already holds this graph's shared memory from another
+   * peer, asked before each continuation pass. While it does, a provider whose
+   * latest round stored nothing gets no further pass on an unfinished manifest
+   * or on a round that failed after its manifest. Its own complete manifest
+   * naming snapshots still missing here keeps its pass.
+   */
+  readonly coveredElsewhere?: (contextGraphId: string) => boolean;
   readonly onDeferred?: (
     item: ContextGraphSyncWork<SharedMemorySyncResult>,
     error: Error,
@@ -121,7 +129,12 @@ class SelectedSwmContinuationLedger implements SwmCatchupProgressLedger {
 
   private completedPasses = 0;
 
-  constructor(private readonly providerPeerId: string) {}
+  private latestRoundStoredNothing = false;
+
+  constructor(
+    private readonly providerPeerId: string,
+    private readonly coveredElsewhere: () => boolean = () => false,
+  ) {}
 
   recordRound(input: {
     coverage: SwmSnapshotCoverage | undefined;
@@ -129,12 +142,15 @@ class SelectedSwmContinuationLedger implements SwmCatchupProgressLedger {
     metadataProgress: number | undefined;
     metadataGeneration: number;
     metadataCompleted: boolean;
+    /** Triples the round wrote to the store, metadata and data. */
+    insertedTriples: number;
   }): void {
     this.snapshotTracker.recordPeerRound(
       this.providerPeerId,
       input.coverage,
       input.completedWithoutFailure,
     );
+    this.latestRoundStoredNothing = input.insertedTriples === 0;
 
     if (!Number.isSafeInteger(input.metadataGeneration) || input.metadataGeneration < 0) {
       throw new Error(
@@ -213,14 +229,32 @@ class SelectedSwmContinuationLedger implements SwmCatchupProgressLedger {
     maxPasses: number;
     planeProven: boolean;
   }): CatchupPassDecision {
+    const leftToOtherPeers = this.leftToOtherPeers();
     return shouldRunAnotherCatchupPass({
       ...input,
+      planeProven: input.planeProven || leftToOtherPeers,
       passesRun: 1 + this.completedPasses,
       coverageHighWaterMark: this.progressBaseline,
       lastPassCoverage: this.progress(),
       progressBaselineEstablished: this.progressBaselineEstablished,
-      capablePeers: this.capablePeers(),
+      capablePeers: leftToOtherPeers ? [] : this.capablePeers(),
     });
+  }
+
+  /**
+   * Another peer already gave the caller this graph's shared memory, and all
+   * this provider has shown is a manifest it did not finish sending, or a
+   * round that failed after it, with nothing stored. A relay that resets its
+   * streams looks exactly like this, and a further pass of it would hold the
+   * caller for a full round to add nothing. The plane counts as proven and the
+   * provider as no longer capable, so the walk ends `plane-proven`. Its own
+   * complete manifest naming snapshots still missing here is evidence that it
+   * holds more, so the `snapshot` domain keeps its pass.
+   */
+  private leftToOtherPeers(): boolean {
+    return this.latestRoundStoredNothing
+      && (this.domain.startsWith('metadata:') || this.domain.startsWith('post-metadata:'))
+      && this.coveredElsewhere();
   }
 
   startContinuationPass(): number {
@@ -266,13 +300,17 @@ export async function runSelectedSwmContinuations(
       initialResult,
     );
     const metadataCompleted = metadataContinuation.completed;
-    const ledger = new SelectedSwmContinuationLedger(options.providerPeerId);
+    const ledger = new SelectedSwmContinuationLedger(
+      options.providerPeerId,
+      () => options.coveredElsewhere?.(contextGraphId) === true,
+    );
     ledger.recordRound({
       coverage: initialResult.swmCoverage,
       completedWithoutFailure: progress.completedWithoutFailure,
       metadataProgress: metadataContinuation.progress,
       metadataGeneration: metadataContinuation.generation,
       metadataCompleted,
+      insertedTriples: initialResult.insertedTriples,
     });
     stateByContextGraph.set(contextGraphId, {
       unit,
@@ -332,6 +370,7 @@ export async function runSelectedSwmContinuations(
                 metadataProgress: metadataContinuation.progress,
                 metadataGeneration: metadataContinuation.generation,
                 metadataCompleted: state.metadataCompleted,
+                insertedTriples: result.insertedTriples,
               });
               state.completed = freshness.snapshotPlaneComplete;
               state.planeProven = state.planeProven || (
