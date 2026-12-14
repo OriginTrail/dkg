@@ -6258,6 +6258,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       const syncPublicContextGraph = async (
         contextGraphId: string,
         remainingContextGraphs: number,
+        maxRoundMs?: number,
       ): Promise<SharedMemorySyncResult> => {
         const mode = selectedSwmEnabled
           ? (() => {
@@ -6279,6 +6280,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           remotePeerId,
           contextGraphId,
           remainingContextGraphs,
+          ...(maxRoundMs === undefined ? {} : { maxRoundMs }),
           includeRootScope: requestedScope !== null
             || this.rfc64LegacySwmGossipAllowedForContextGraph(contextGraphId),
           stopOnBackoffWorthyFailure,
@@ -6389,8 +6391,13 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             selectedContinuationUnits.push({
               work: {
                 ...item,
-                run: async (remainingContextGraphs) => {
-                  const nextResult = await item.run(remainingContextGraphs);
+                run: async (remainingContextGraphs, pass) => {
+                  // The same round as `item.run`, within the pass's own limit.
+                  const nextResult = await syncPublicContextGraph(
+                    item.contextGraphId,
+                    remainingContextGraphs,
+                    pass?.maxDurationMs,
+                  );
                   return {
                     result: nextResult,
                     metadataContinuation: selectedMetaFetcher!.continuation(

@@ -13,7 +13,9 @@ import {
   recordSharedMemoryPhaseFailure,
 } from '@origintrail-official/dkg-agent/dist/sync/shared-memory-diagnostics.js';
 import {
+  SELECTED_SWM_COVERED_RETRY_BUDGET_MS,
   runSelectedSwmContinuations,
+  type SelectedSwmContinuationPass,
   type SelectedSwmContinuationRound,
   type SelectedSwmContinuationStop,
 } from '@origintrail-official/dkg-agent/dist/sync/selected-swm-continuation.js';
@@ -107,6 +109,8 @@ function failedRound(storedTriples: number): SharedMemorySyncResult {
 interface RelayPasses {
   readonly first: SelectedSwmContinuationRound;
   readonly second: SelectedSwmContinuationRound;
+  /** How long the second pass needs when nothing limits it; 97 s unless said. */
+  readonly secondPassMs?: number;
 }
 
 /** The relay's stream reset six times; it kept part of its manifest and then failed to resume it. */
@@ -119,6 +123,23 @@ const RESETTING_RELAY: RelayPasses = {
     result: failedRound(0),
     metadataContinuation: { progress: 1_024, generation: 0, completed: false, transportInterruptions: 3 },
   },
+};
+
+/**
+ * A provider that alone holds the graph's snapshots. Its stream broke three
+ * times in the first pass and works again in the second, which brings the rest
+ * of its manifest and every snapshot within a few seconds.
+ */
+const RECOVERING_PROVIDER: RelayPasses = {
+  first: {
+    result: unfinishedManifestRound(),
+    metadataContinuation: { progress: 1_024, generation: 0, completed: false, transportInterruptions: 3 },
+  },
+  second: {
+    result: wholeRound(RELAY, 40),
+    metadataContinuation: { progress: 2_048, generation: 0, completed: true },
+  },
+  secondPassMs: 8_000,
 };
 
 /**
@@ -156,7 +177,7 @@ function catchupNode(node: {
   quietPeersSendEmptyManifest?: boolean;
 }) {
   const asked: string[] = [];
-  const relaySecondPasses: number[] = [];
+  const relaySecondPasses: Array<{ readonly limitMs: number | undefined }> = [];
   const relayStops: SelectedSwmContinuationStop[] = [];
   let durableCalls = 0;
   const selected = (shared: SharedMemorySyncResult, scopeComplete: boolean) => (
@@ -213,9 +234,11 @@ function catchupNode(node: {
             contextGraphId,
             lane: 'shared_memory',
             operationId: contextGraphId,
-            run: async () => {
-              relaySecondPasses.push(Date.now());
-              await sleep(RELAY_SECOND_PASS_MS);
+            run: async (_remainingContextGraphs: number, pass?: SelectedSwmContinuationPass) => {
+              relaySecondPasses.push({ limitMs: pass?.maxDurationMs });
+              // A round ends at its own limit at the latest.
+              const needsMs = node.relay.secondPassMs ?? RELAY_SECOND_PASS_MS;
+              await sleep(Math.min(needsMs, pass?.maxDurationMs ?? needsMs));
               return node.relay.second;
             },
           },
@@ -314,16 +337,17 @@ describe('a catch-up job past a relay that resets its streams', () => {
     vi.useRealTimers();
   });
 
-  it('ends with the relay\'s first pass once the publisher gave the graph whole', async () => {
+  it('gives the resetting relay a short retry, not a full round, once the publisher gave the graph', async () => {
     const node = catchupNode({ publisherCovers: true, relay: RESETTING_RELAY });
 
     const { result, endedAfterMs } = await runJob(node);
 
     expect(node.asked.sort()).toEqual([...PEERS].sort());
-    expect(node.relaySecondPasses).toEqual([]);
-    expect(node.relayStops).toEqual([{ contextGraphId: CG, continuationPasses: 0, reason: 'plane-proven' }]);
-    expect(endedAfterMs).toBeGreaterThanOrEqual(RELAY_FIRST_PASS_MS);
-    expect(endedAfterMs).toBeLessThan(RELAY_FIRST_PASS_MS + 5_000);
+    expect(node.relaySecondPasses).toEqual([{ limitMs: SELECTED_SWM_COVERED_RETRY_BUDGET_MS }]);
+    expect(node.relayStops).toEqual([{ contextGraphId: CG, continuationPasses: 1, reason: 'coverage-stalled' }]);
+    // The job ends with the short retry: 20 s after the relay's first pass, not 97 s.
+    expect(endedAfterMs).toBeGreaterThanOrEqual(RELAY_FIRST_PASS_MS + SELECTED_SWM_COVERED_RETRY_BUDGET_MS);
+    expect(endedAfterMs).toBeLessThan(RELAY_FIRST_PASS_MS + SELECTED_SWM_COVERED_RETRY_BUDGET_MS + 5_000);
     expect(node.durableCalls()).toBe(0);
     expect(result.planesNotAttempted).toEqual({ durable: 'catalog-owned' });
     expect(result).toMatchObject({ peersTried: 4, peersSucceeded: 3 });
@@ -338,7 +362,7 @@ describe('a catch-up job past a relay that resets its streams', () => {
 
     const { result, endedAfterMs } = await runJob(node);
 
-    expect(node.relaySecondPasses).toHaveLength(1);
+    expect(node.relaySecondPasses).toEqual([{ limitMs: undefined }]);
     expect(node.relayStops).toEqual([{ contextGraphId: CG, continuationPasses: 1, reason: 'plane-proven' }]);
     expect(endedAfterMs).toBeGreaterThanOrEqual(RELAY_FIRST_PASS_MS + RELAY_SECOND_PASS_MS);
     expect(endedAfterMs).toBeLessThan(RELAY_FIRST_PASS_MS + RELAY_SECOND_PASS_MS + 5_000);
@@ -351,7 +375,7 @@ describe('a catch-up job past a relay that resets its streams', () => {
 
     const { endedAfterMs } = await runJob(node);
 
-    expect(node.relaySecondPasses).toHaveLength(1);
+    expect(node.relaySecondPasses).toEqual([{ limitMs: undefined }]);
     expect(node.relayStops).toEqual([{ contextGraphId: CG, continuationPasses: 1, reason: 'coverage-stalled' }]);
     expect(endedAfterMs).toBeGreaterThanOrEqual(RELAY_FIRST_PASS_MS + RELAY_SECOND_PASS_MS);
   });
@@ -365,9 +389,25 @@ describe('a catch-up job past a relay that resets its streams', () => {
 
     const { endedAfterMs } = await runJob(node);
 
-    expect(node.relaySecondPasses).toHaveLength(1);
+    expect(node.relaySecondPasses).toEqual([{ limitMs: undefined }]);
     expect(node.relayStops).toEqual([{ contextGraphId: CG, continuationPasses: 1, reason: 'coverage-stalled' }]);
     expect(endedAfterMs).toBeGreaterThanOrEqual(RELAY_FIRST_PASS_MS + RELAY_SECOND_PASS_MS);
+  });
+
+  it('lets a provider that alone holds the snapshots finish in its short retry, although another peer covered the graph', async () => {
+    // Two peers with different manifests: the publisher's ends clean, and the
+    // fourth peer's stream breaks in its first pass and works in its second.
+    const node = catchupNode({ publisherCovers: true, relay: RECOVERING_PROVIDER });
+
+    const { result, endedAfterMs } = await runJob(node);
+
+    expect(node.relaySecondPasses).toEqual([{ limitMs: SELECTED_SWM_COVERED_RETRY_BUDGET_MS }]);
+    expect(node.relayStops).not.toContainEqual(expect.objectContaining({ continuationPasses: 0 }));
+    expect(endedAfterMs).toBeGreaterThanOrEqual(RELAY_FIRST_PASS_MS + 8_000);
+    expect(endedAfterMs).toBeLessThan(RELAY_FIRST_PASS_MS + SELECTED_SWM_COVERED_RETRY_BUDGET_MS);
+    // Its snapshots arrived in this job: every peer ended clean.
+    expect(result).toMatchObject({ peersTried: 4, peersSucceeded: 4 });
+    expect(classify(result)).toMatchObject({ jobStatus: 'done' });
   });
 
   it('still walks a provider whose manifest ran out of round time, although the publisher gave the graph', async () => {
@@ -376,7 +416,7 @@ describe('a catch-up job past a relay that resets its streams', () => {
     const { result, endedAfterMs } = await runJob(node);
 
     // Its second pass brings the rest of its manifest and the snapshots.
-    expect(node.relaySecondPasses).toHaveLength(1);
+    expect(node.relaySecondPasses).toEqual([{ limitMs: undefined }]);
     expect(node.relayStops).not.toContainEqual(expect.objectContaining({ continuationPasses: 0 }));
     expect(endedAfterMs).toBeGreaterThanOrEqual(RELAY_FIRST_PASS_MS + RELAY_SECOND_PASS_MS);
     expect(result).toMatchObject({ peersTried: 4, peersSucceeded: 4 });
@@ -392,7 +432,7 @@ describe('a catch-up job past a relay that resets its streams', () => {
 
     const { result, endedAfterMs } = await runJob(node);
 
-    expect(node.relaySecondPasses).toHaveLength(1);
+    expect(node.relaySecondPasses).toEqual([{ limitMs: undefined }]);
     expect(endedAfterMs).toBeGreaterThanOrEqual(RELAY_FIRST_PASS_MS + RELAY_SECOND_PASS_MS);
     // The provider's second round stored the graph: the job ends with its shared memory verified.
     expect(classify(result)).toMatchObject({

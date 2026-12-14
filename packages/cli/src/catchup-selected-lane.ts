@@ -142,9 +142,10 @@ export class SelectedLaneActivationWait {
 export type SelectedLaneCallVerdict = Pick<SelectedSharedMemorySyncResult, 'scopeComplete' | 'shared'>;
 
 /**
- * One selected call gave the graph's shared memory: it ended clean on its
- * peer's complete manifest (`scopeComplete`), the manifest names at least one
- * snapshot, and every snapshot it names is held here.
+ * One selected call gave the graph's shared memory. `scopeComplete` is the
+ * agent's own verdict that the peer's manifest is complete and every snapshot
+ * it names is held here; the rule added here is that the manifest names at
+ * least one.
  *
  * A complete manifest that names nothing is no such evidence. A peer that
  * holds none of the graph answers with one, and it must not stand for the
@@ -154,10 +155,7 @@ function gaveSharedMemory(contextGraphId: string, verdict: SelectedLaneCallVerdi
   const coverage = verdict.shared.swmCoverage;
   return verdict.scopeComplete
     && coverage?.contextGraphId === contextGraphId
-    && coverage.manifestComplete
-    && coverage.materializationFailures === 0
-    && coverage.snapshotsTotal > 0
-    && coverage.snapshotsResolved === coverage.snapshotsTotal;
+    && coverage.snapshotsTotal > 0;
 }
 
 /**
@@ -166,12 +164,14 @@ function gaveSharedMemory(contextGraphId: string, verdict: SelectedLaneCallVerdi
  *
  * The job's other selected calls ask this before each further pass of their
  * own peer (`coveredElsewhere`). A peer whose latest round stored nothing, and
- * whose manifest the transport interrupted or whose round failed after it, is
- * then not walked again: a relay that keeps resetting its streams no longer
- * holds the job for another full round. One peer's verdict speaks only for its
- * own manifest, so it ends no walk and replaces no union of peers: a peer that
- * stores data, one whose manifest only ran out of round time, and one whose
- * complete manifest names snapshots still missing here are still walked.
+ * whose manifest the transport interrupted or whose round failed after it,
+ * then gets its next pass within a short limit instead of a full round: a
+ * relay that keeps resetting its streams no longer holds the job for another
+ * whole round. One peer's verdict speaks only for its own manifest, so it
+ * takes no pass away and replaces no union of peers: a peer that holds
+ * snapshots no other peer gave still gets its retry, and a peer that stores
+ * data, one whose manifest only ran out of round time, and one whose complete
+ * manifest names snapshots still missing here keep passes of full length.
  *
  * A record lives exactly as long as a job for its graph runs: `begin` when the
  * job starts and `end` when it settles, done or failed. Jobs for one graph that

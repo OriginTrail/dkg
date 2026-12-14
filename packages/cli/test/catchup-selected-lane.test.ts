@@ -185,8 +185,6 @@ function verdict(
     readonly resolved: number;
     readonly total: number;
     readonly contextGraphId?: string;
-    readonly manifestComplete?: boolean;
-    readonly materializationFailures?: number;
   },
 ): SelectedLaneCallVerdict {
   const shared = manifest === undefined ? {} : {
@@ -195,10 +193,10 @@ function verdict(
       peerIdSuffix: 'peer',
       snapshotsResolved: manifest.resolved,
       snapshotsTotal: manifest.total,
-      manifestComplete: manifest.manifestComplete ?? true,
+      manifestComplete: true,
       missingCount: manifest.total - manifest.resolved,
       missingSample: [],
-      materializationFailures: manifest.materializationFailures ?? 0,
+      materializationFailures: 0,
     },
   };
   return { scopeComplete, shared: shared as SelectedLaneCallVerdict['shared'] };
@@ -231,15 +229,17 @@ describe('SelectedLaneCoverage', () => {
     expect(coverage.covered('cg')).toBe(false);
   });
 
-  it.each([
-    ['names snapshots still missing here', { resolved: 19, total: 20 }],
-    ['is unfinished', { resolved: 20, total: 20, manifestComplete: false }],
-    ['failed to materialize a snapshot', { resolved: 20, total: 20, materializationFailures: 1 }],
-    ['belongs to another graph', { resolved: 20, total: 20, contextGraphId: 'other-cg' }],
-  ] as const)('does not count a manifest that %s', (_case, manifest) => {
+  it('does not count a verdict whose coverage belongs to another graph', () => {
     const coverage = new SelectedLaneCoverage();
     coverage.begin('cg');
-    coverage.note('cg', verdict(true, manifest));
+    coverage.note('cg', verdict(true, { resolved: 20, total: 20, contextGraphId: 'other-cg' }));
+    expect(coverage.covered('cg')).toBe(false);
+  });
+
+  it('leaves completion to the agent\'s verdict: an unfinished call is no coverage, whatever it resolved', () => {
+    const coverage = new SelectedLaneCoverage();
+    coverage.begin('cg');
+    coverage.note('cg', verdict(false, { resolved: 20, total: 20 }));
     expect(coverage.covered('cg')).toBe(false);
   });
 

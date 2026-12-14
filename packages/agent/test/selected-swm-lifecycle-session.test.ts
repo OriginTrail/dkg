@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { contextGraphWorkspaceMetaGraphUri } from '@origintrail-official/dkg-core';
 import type { SharedMemorySyncResult } from '../src/dkg-agent-types.js';
 import { classifySharedMemoryFreshness } from '../src/sync/shared-memory-freshness.js';
+import { SELECTED_SWM_COVERED_RETRY_BUDGET_MS } from '../src/sync/selected-swm-continuation.js';
 import {
   DKG,
   PEER,
@@ -625,14 +626,15 @@ describe('selected RFC-64 SWM lifecycle retained sessions', () => {
     });
 
     it.each([
-      { covered: true, interrupted: true, metaFetches: 1, continuationPasses: 0, stored: 0 },
-      { covered: false, interrupted: true, metaFetches: 2, continuationPasses: 1, stored: 1 },
-      // A manifest that only ran out of round time is resumed whatever other peers gave.
-      { covered: true, interrupted: false, metaFetches: 2, continuationPasses: 1, stored: 1 },
+      // Covered and interrupted: the retry runs within the short limit.
+      { covered: true, interrupted: true, retryDeadline: 1_000 + SELECTED_SWM_COVERED_RETRY_BUDGET_MS },
+      { covered: false, interrupted: true, retryDeadline: 61_000 },
+      // A manifest that only ran out of round time gets a full round whatever other peers gave.
+      { covered: true, interrupted: false, retryDeadline: 61_000 },
     ])(
-      'resumes an unfinished manifest unless the transport interrupted it and the graph is covered '
+      'resumes an unfinished manifest, within a short limit when the transport interrupted it and the graph is covered '
       + '(covered: $covered, interrupted: $interrupted)',
-      async ({ covered, interrupted, metaFetches, continuationPasses, stored }) => {
+      async ({ covered, interrupted, retryDeadline }) => {
         const publicCg = `selected-unfinished-manifest-covered-${covered}-interrupted-${interrupted}`;
         const manifest = snapshotManifest(publicCg, 2);
         const prefix = manifest.meta.slice(0, 2);
@@ -671,17 +673,19 @@ describe('selected RFC-64 SWM lifecycle retained sessions', () => {
           // Only a manifest the transport interrupted asks whether the graph is covered.
           if (interrupted) expect(coveredElsewhere).toHaveBeenCalledWith(publicCg);
           else expect(coveredElsewhere).not.toHaveBeenCalled();
-          expect(harness.probes.metaFetches()).toBe(metaFetches);
-          expect(summary.continuationPasses).toBe(continuationPasses);
+          // The second round finishes the manifest in every case; only its time limit differs.
+          expect(harness.probes.metaFetches()).toBe(2);
+          expect(harness.probes.metaDeadlines).toEqual([61_000, retryDeadline]);
+          expect(summary.continuationPasses).toBe(1);
           expect(summary.metadataContinuationYields).toBe(1);
-          expect(harness.probes.processedMetaBatches).toHaveLength(stored);
+          expect(harness.probes.processedMetaBatches).toHaveLength(1);
         } finally {
           await harness.close();
         }
       },
     );
 
-    it('does not retry the aggregate data of a peer whose round failed after its manifest', async () => {
+    it('retries the aggregate data of a peer whose round failed after its manifest within the short limit', async () => {
       const publicCg = 'selected-covered-post-metadata-failure';
       const snapshots = snapshotManifest(publicCg, 3);
       // A legacy root makes the round fetch aggregate data after the manifest (#3421).
@@ -707,10 +711,13 @@ describe('selected RFC-64 SWM lifecycle retained sessions', () => {
           coveredElsewhere: () => true,
         });
 
-        expect(harness.probes.publicAdmissions()).toBe(1);
-        expect(harness.probes.dataFetches()).toBe(1);
-        expect(harness.probes.processedMetaBatches).toEqual([]);
-        expect(summary.continuationPasses).toBe(0);
+        expect(harness.probes.publicAdmissions()).toBe(2);
+        expect(harness.probes.dataFetches()).toBe(2);
+        expect(harness.probes.dataDeadlines).toEqual([
+          61_000,
+          1_000 + SELECTED_SWM_COVERED_RETRY_BUDGET_MS,
+        ]);
+        expect(summary.continuationPasses).toBe(1);
       } finally {
         await harness.close();
       }

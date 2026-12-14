@@ -11,6 +11,7 @@ import {
   type CatchupPassDecisionReason,
   type SwmCatchupProgressLedger,
 } from './catchup-pass-policy.js';
+import { SYNC_MIN_GRAPH_BUDGET_MS } from '../dkg-agent-constants.js';
 import { classifyDurableProgress } from './durable-progress.js';
 import {
   classifySelectedSwmRoundFreshness,
@@ -30,8 +31,28 @@ export interface SelectedSwmContinuationRound {
   readonly metadataContinuation: SelectedSwmMetaContinuation;
 }
 
+/**
+ * The time a covered provider's retry gets instead of a full round: twice the
+ * smallest budget any graph round is given. A stream that works again carries
+ * pages past the kept prefix in that time; one that keeps breaking ends the
+ * walk after it instead of holding the caller for a whole round.
+ */
+export const SELECTED_SWM_COVERED_RETRY_BUDGET_MS = 2 * SYNC_MIN_GRAPH_BUDGET_MS;
+
+/** What the runner asks of one continuation pass. */
+export interface SelectedSwmContinuationPass {
+  /** A time limit shorter than the round's share of the peer budget. */
+  readonly maxDurationMs: number;
+}
+
 export interface SelectedSwmContinuationUnit {
-  readonly work: ContextGraphSyncWork<SelectedSwmContinuationRound>;
+  readonly work: Omit<ContextGraphSyncWork<SelectedSwmContinuationRound>, 'run'> & {
+    /** Runs one round; `pass` is given only for a pass with a limit of its own. */
+    readonly run: (
+      remainingContextGraphs: number,
+      pass?: SelectedSwmContinuationPass,
+    ) => Promise<SelectedSwmContinuationRound>;
+  };
   readonly initialRound: SelectedSwmContinuationRound;
 }
 
@@ -75,10 +96,12 @@ export interface RunSelectedSwmContinuationsOptions {
   /**
    * Whether the caller already holds this graph's shared memory from another
    * peer, asked before each continuation pass. While it does, a provider whose
-   * latest round stored nothing gets no further pass on a manifest whose
-   * transfer the transport interrupted, or on a round that failed after its
-   * manifest. A manifest that only ran out of round time keeps its pass, and
-   * so does a complete manifest naming snapshots still missing here.
+   * latest round stored nothing, on a manifest whose transfer the transport
+   * interrupted or on a round that failed after its manifest, gets its next
+   * pass within `SELECTED_SWM_COVERED_RETRY_BUDGET_MS` instead of a full
+   * round. No pass is taken away: a manifest that only ran out of round time,
+   * and a complete manifest naming snapshots still missing here, keep theirs
+   * at full length.
    */
   readonly coveredElsewhere?: (contextGraphId: string) => boolean;
   readonly onDeferred?: (
@@ -235,38 +258,42 @@ class SelectedSwmContinuationLedger implements SwmCatchupProgressLedger {
     maxPasses: number;
     planeProven: boolean;
   }): CatchupPassDecision {
-    const leftToOtherPeers = this.leftToOtherPeers();
     return shouldRunAnotherCatchupPass({
       ...input,
-      planeProven: input.planeProven || leftToOtherPeers,
       passesRun: 1 + this.completedPasses,
       coverageHighWaterMark: this.progressBaseline,
       lastPassCoverage: this.progress(),
       progressBaselineEstablished: this.progressBaselineEstablished,
-      capablePeers: leftToOtherPeers ? [] : this.capablePeers(),
+      capablePeers: this.capablePeers(),
     });
   }
 
   /**
-   * Another peer already gave the caller this graph's shared memory, and this
-   * provider's latest round stored nothing and ended one of two ways: the
-   * transport interrupted its manifest before it was whole, or the round
+   * The limit of this provider's next pass, when it is a covered retry:
+   * another peer already gave the caller this graph's shared memory, and this
+   * provider's latest round stored nothing and ended one of two ways. Either
+   * the transport interrupted its manifest before it was whole, or the round
    * failed after the manifest. A relay that resets its streams looks like the
-   * first, and a further pass of it would hold the caller for a full round to
-   * add nothing. The plane counts as proven and the provider as no longer
-   * capable, so the walk ends `plane-proven`.
+   * first, and a full round of it would hold the caller to add nothing.
    *
-   * A manifest that only ran out of round time on a quiet transport is a
-   * provider with more to send than one round carries, and it keeps its pass
-   * whatever other peers gave. So does the `snapshot` domain: a complete
-   * manifest naming snapshots still missing here is evidence of more.
+   * The pass itself is the shared policy's to grant, as for any provider: a
+   * provider that holds snapshots no other peer gave still gets its retry. A
+   * retry that adds nothing ends the walk as stalled; one that carries the
+   * manifest further is followed by passes of full length.
+   *
+   * `undefined` is a full round. A manifest that only ran out of round time on
+   * a quiet transport is a provider with more to send than one round carries,
+   * and the `snapshot` domain is a complete manifest naming snapshots still
+   * missing here: neither is shortened, whatever other peers gave.
    */
-  private leftToOtherPeers(): boolean {
-    if (!this.latestRoundStoredNothing) return false;
-    const leftover = this.domain.startsWith('metadata:')
+  nextPassLimitMs(): number | undefined {
+    if (!this.latestRoundStoredNothing) return undefined;
+    const interruptedOrFailed = this.domain.startsWith('metadata:')
       ? this.latestManifestTransferInterrupted
       : this.domain.startsWith('post-metadata:');
-    return leftover && this.coveredElsewhere();
+    return interruptedOrFailed && this.coveredElsewhere()
+      ? SELECTED_SWM_COVERED_RETRY_BUDGET_MS
+      : undefined;
   }
 
   startContinuationPass(): number {
@@ -366,7 +393,11 @@ export async function runSelectedSwmContinuations(
             // the executor-owned wrapper atomically rechecks the absolute
             // deadline and starts/counts the pass before permitting I/O.
             const started = await candidate.runStarted(async (pass) => {
-              const round = await roundWork.run(remainingContextGraphs);
+              const maxDurationMs = state.ledger.nextPassLimitMs();
+              const round = await roundWork.run(
+                remainingContextGraphs,
+                maxDurationMs === undefined ? undefined : { maxDurationMs },
+              );
               const { result, metadataContinuation } = round;
               const progress = classifyDurableProgress(result);
               const freshness = classifySelectedSwmRoundFreshness(
