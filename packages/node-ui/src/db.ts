@@ -8,6 +8,7 @@ import {
   RoutineLogRetention,
   installRoutineLogRetentionSchema,
 } from './routine-log-retention.js';
+import { shouldVacuumNodeUiDb } from './db-vacuum-policy.js';
 // Protocol persistence (outbox, sync checkpoints, changelog cursors, KA
 // numbers, message idempotency, chain log and cursors) moved to
 // `@origintrail-official/dkg-node-store`. `DashboardDB` still opens
@@ -46,11 +47,6 @@ const LEGACY_IMPLICIT_RETENTION_DAYS = 90;
 const DEFAULT_ROUTINE_LOG_ROW_CAP = 1_000_000;
 const DEFAULT_LOG_VOLUME_PRUNE_BATCH_ROWS = 25_000;
 const LOGS_VACUUM_DELETE_THRESHOLD = 10_000;
-// SQLite reports reusable-but-not-yet-reclaimed pages via freelist_count.
-// With the default 4 KiB page size this is roughly 4 MiB, large enough
-// to avoid VACUUM churn on idle nodes but small enough to retry a failed
-// V15 FTS-drop reclamation immediately on the next prune.
-const VACUUM_FREE_PAGE_THRESHOLD = 1_000;
 
 /**
  * Rolling window for `assertion_activity` digest collapse (V16
@@ -1551,7 +1547,8 @@ export class DashboardDB {
     // the OS. A failed exclusive-lock/disk attempt remains pending for a later
     // background retry and never prevents the node from running.
     const freePages = Number(this.db.pragma('freelist_count', { simple: true }) ?? 0);
-    if (!force && freePages <= VACUUM_FREE_PAGE_THRESHOLD) {
+    const totalPages = Number(this.db.pragma('page_count', { simple: true }) ?? 0);
+    if (!shouldVacuumNodeUiDb(freePages, totalPages, force)) {
       return { compacted: false, reclaimPending: false };
     }
     try {

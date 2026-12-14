@@ -25,6 +25,13 @@ All notable changes to the DKG V10 node are documented here. The format is based
   syncable from peer … right now` and when it will ask again. The peer's
   other context graphs and the graph's other peers sync as usual, and the
   held graph is not reported as synced.
+- A node with a large `node-ui.db` no longer stops for about a minute every
+  six hours. The routine cleanup rewrote the whole database with a SQLite
+  `VACUUM` whenever about 4 MB of it was free, and the daemon could do
+  nothing else until the rewrite ended, so store requests made meanwhile
+  timed out. On Blazegraph, a read-graph rebuild then failed and started
+  again from the beginning. The cleanup now rewrites the database only when
+  at least a quarter of it is free; SQLite reuses the rest for new rows.
 
 ## [10.2.0] - 2026-12-13
 
