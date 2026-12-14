@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { contextGraphLayerUri, MemoryLayer, TrustLevel, readGraphIri, readScope } from '@origintrail-official/dkg-core';
-import { CURRENT_READ_GRAPH_VERSIONS, OxigraphStore, workingMemoryIdentityRule, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
+import {
+  CURRENT_READ_GRAPH_VERSIONS, OxigraphStore, readGraphStateReset, workingMemoryIdentityRule, type Quad, type TripleStore,
+} from '@origintrail-official/dkg-storage';
 import { prepareSparql } from '@origintrail-official/dkg-rdf-utils/sparql';
 import { DKGQueryEngine } from '../src/dkg-query-engine.js';
 import type { QueryOptions } from '../src/query-engine.js';
@@ -261,11 +263,14 @@ describe('the query engine', () => {
     const id = 'scope-meters-merged';
     const graph = layerGraph(id, MemoryLayer.VerifiableMemory, 1);
     const readGraph = readGraphIri({ scope: readScope(id), layer: MemoryLayer.VerifiableMemory });
+    const row = { readGraph, state: 'ready' as const, generation: 1, ...CURRENT_READ_GRAPH_VERSIONS };
     try {
       await local.insert([quad(graph, 1), quad(readGraph, 1)]);
+      // A merged answer is checked against the stored row, not only the mirror.
+      await local.update(readGraphStateReset(row));
       const merged = new DKGQueryEngine(local, { readGraphs: {
         keeps: () => true,
-        state: key => key === readGraph ? { readGraph, state: 'ready', generation: 1, ...CURRENT_READ_GRAPH_VERSIONS } : undefined,
+        state: key => key === readGraph ? row : undefined,
         identity: workingMemoryIdentityRule({ defaultAgentAddress: AGENT, peerId: 'scope-meters-peer' }),
       } });
       const query = hasNamed ? `SELECT ?g ?name WHERE { ?s <${NAME}> ?name GRAPH ?g {} }` : QUERY;
