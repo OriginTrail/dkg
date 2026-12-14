@@ -3,7 +3,8 @@
  * OT-RFC-76 (ContextGraphs 10.1.0), publish path: `DKGPublisher.publish` asks the chain's
  * author gate before it asks any core for an ACK. An unlisted author stops
  * there, with no ACK requested and no transaction attempted; a listed author
- * publishes as before.
+ * publishes as before. The gate reads the author who sealed the asset, never
+ * the wallet that pays for the publish.
  */
 import { describe, expect, it } from 'vitest';
 import { ethers } from 'ethers';
@@ -14,22 +15,29 @@ import { DKGPublisher } from '../src/dkg-publisher.js';
 import { AuthorNotContextGraphPublisherError } from '../src/author-publisher-preflight.js';
 import { mockSealCtx, withSeal } from './_helpers/seal.js';
 
+/** The publisher's own wallet: it pays for every publish here, and seals unless a test passes another author. */
 const PRODUCER = new ethers.Wallet('0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d');
+/** An author with a key of its own, so the author and the paying wallet differ. */
+const AUTHOR = new ethers.Wallet('0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a');
 const CG_ID = '42';
 
-/** A mock chain with the author gate, answering `listed` and recording what it was asked. */
+/**
+ * A mock chain with the author gate, recording what it was asked. `listed` is
+ * the answer for every author, or the addresses on the graph's publisher list.
+ */
 class AuthorGateChain extends MockChainAdapter {
   readonly asked: Array<[bigint, string]> = [];
   readonly submitted: V10PublishParams[] = [];
 
-  constructor(private readonly listed: boolean) {
+  constructor(private readonly listed: boolean | readonly string[]) {
     super('mock:31337', PRODUCER.address);
     this.minimumRequiredSignatures = 0;
   }
 
   async isAuthorizedAuthor(contextGraphId: bigint, author: string): Promise<boolean> {
     this.asked.push([contextGraphId, author]);
-    return this.listed;
+    if (typeof this.listed === 'boolean') return this.listed;
+    return this.listed.some((address) => address.toLowerCase() === author.toLowerCase());
   }
 
   override async createKnowledgeAssets(params: V10PublishParams): Promise<OnChainPublishResult> {
@@ -38,7 +46,7 @@ class AuthorGateChain extends MockChainAdapter {
   }
 }
 
-async function publishThrough(chain: AuthorGateChain) {
+async function publishThrough(chain: AuthorGateChain, author: ethers.Wallet = PRODUCER) {
   const acksRequested: unknown[] = [];
   const publisher = new DKGPublisher({
     store: new OxigraphStore(),
@@ -56,7 +64,7 @@ async function publishThrough(chain: AuthorGateChain) {
       acksRequested.push(request);
       return [{ peerId: 'peer-core-1', signatureR: new Uint8Array(32), signatureVS: new Uint8Array(32), nodeIdentityId: 1n }];
     },
-  }, PRODUCER, mockSealCtx());
+  }, author, mockSealCtx());
   return { publisher, args, acksRequested };
 }
 
@@ -85,5 +93,33 @@ describe('DKGPublisher author gate (OT-RFC-76)', () => {
     expect(acksRequested).toHaveLength(1);
     expect(chain.submitted).toHaveLength(1);
     expect(chain.submitted[0].author.address.toLowerCase()).toBe(PRODUCER.address.toLowerCase());
+  });
+});
+
+describe('DKGPublisher author gate when the author and the paying wallet are different keys (OT-RFC-76)', () => {
+  it('refuses an unlisted author even though the paying wallet is on the list', async () => {
+    const chain = new AuthorGateChain([PRODUCER.address]);
+    const { publisher, args, acksRequested } = await publishThrough(chain, AUTHOR);
+
+    const refusal = await publisher.publish(args).catch((err: unknown) => err);
+
+    expect(refusal).toBeInstanceOf(AuthorNotContextGraphPublisherError);
+    expect((refusal as AuthorNotContextGraphPublisherError).authorAddress).toBe(AUTHOR.address);
+    expect(chain.asked).toEqual([[42n, AUTHOR.address]]);
+    expect(acksRequested).toEqual([]);
+    expect(chain.submitted).toEqual([]);
+  });
+
+  it('publishes a listed author even though the paying wallet is not on the list', async () => {
+    const chain = new AuthorGateChain([AUTHOR.address]);
+    const { publisher, args, acksRequested } = await publishThrough(chain, AUTHOR);
+
+    const result = await publisher.publish(args);
+
+    expect(result.status).not.toBe('failed');
+    expect(chain.asked).toEqual([[42n, AUTHOR.address]]);
+    expect(acksRequested).toHaveLength(1);
+    expect(chain.submitted).toHaveLength(1);
+    expect(chain.submitted[0].author.address.toLowerCase()).toBe(AUTHOR.address.toLowerCase());
   });
 });
