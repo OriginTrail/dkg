@@ -9,7 +9,7 @@ import { sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { TripleStore, Quad, TripleStoreQueryOptions, QueryResult, UpdateOptions } from '../triple-store.js';
 import { registerTripleStoreAdapter } from '../triple-store.js';
-import { GraphWriteGenTracker, type GraphWriteLifecycle } from '../graph-write-gen.js';
+import { GraphWriteGenTracker, type GraphWriteLifecycle, type GraphWriteScope } from '../graph-write-gen.js';
 import {
   RFC64_EXACT_BINDINGS_RESULT_ERROR_CODE_V1,
   Rfc64ExactBindingsReadResultErrorV1,
@@ -724,6 +724,13 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
     });
   }
 
+  /** Keep the worker message's plan and its full tracked write scope in one dispatch. */
+  private runPlannedWrite<T = void>(scope: GraphWriteScope, options: TripleStoreQueryOptions | undefined,
+    method: string, ...args: unknown[]): Promise<T> {
+    return runTrackedStoreWrite(this.writeGen, withReadGraphs(scope, options),
+      () => this.call<T>(method, ...args, ...readGraphPlanArgs(options)));
+  }
+
   // A single atomic worker message: all quads commit together or the call
   // fails. The contract is "all-or-nothing" and every caller can rely on it
   // (e.g. FinalizationHandler packs both canonical copies into one insert so one
@@ -738,18 +745,12 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
     );
   }
   async delete(quads: Quad[], options?: TripleStoreQueryOptions): Promise<void> {
-    await runTrackedStoreWrite(this.writeGen,
-      withReadGraphs({ kind: 'graphs', graphs: [...new Set(quads.map((q) => q.graph || ''))] }, options),
-      () => this.call('delete', quads, ...readGraphPlanArgs(options)),
-    );
+    await this.runPlannedWrite({ kind: 'graphs', graphs: [...new Set(quads.map(q => q.graph || ''))] },
+      options, 'delete', quads);
   }
   async deleteByPattern(pattern: Partial<Quad>, options?: TripleStoreQueryOptions): Promise<number> {
-    return runTrackedStoreWrite(this.writeGen,
-      withReadGraphs(pattern.graph
-        ? { kind: 'graphs', graphs: [pattern.graph] }
-        : { kind: 'all' }, options),
-      () => this.call<number>('deleteByPattern', pattern, ...readGraphPlanArgs(options)),
-    );
+    return this.runPlannedWrite<number>(pattern.graph ? { kind: 'graphs', graphs: [pattern.graph] } : { kind: 'all' },
+      options, 'deleteByPattern', pattern);
   }
   async deleteByPatternWithoutCount(pattern: Partial<Quad>, options?: TripleStoreQueryOptions): Promise<void> {
     await this.deleteByPattern(pattern, options);
@@ -759,13 +760,10 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
   async update(sparql: string, options?: UpdateOptions): Promise<void> {
     // A raw UPDATE's write scope is not derivable at the call site
     // (`touchedGraphs` hints only membership changes) — unscoped lifecycle.
-    await runTrackedStoreWrite(this.writeGen, { kind: 'all' }, () => this.call('update', sparql, ...readGraphPlanArgs(options)));
+    await this.runPlannedWrite({ kind: 'all' }, options, 'update', sparql);
   }
   async replaceGraph(graphUri: string, quads: Quad[], options?: TripleStoreQueryOptions): Promise<void> {
-    await runTrackedStoreWrite(this.writeGen,
-      withReadGraphs({ kind: 'graphs', graphs: [graphUri] }, options),
-      () => this.call('replaceGraph', graphUri, quads, ...readGraphPlanArgs(options)),
-    );
+    await this.runPlannedWrite({ kind: 'graphs', graphs: [graphUri] }, options, 'replaceGraph', graphUri, quads);
   }
   async replaceGraphAndSubject(
     graphUri: string,
@@ -775,25 +773,14 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
     metadataQuads: Quad[],
     options?: TripleStoreQueryOptions,
   ): Promise<void> {
-    await runTrackedStoreWrite(this.writeGen,
-      withReadGraphs({ kind: 'graphs', graphs: [graphUri, metaGraphUri] }, options),
-      () => this.call(
-        'replaceGraphAndSubject',
-        graphUri,
-        graphQuads,
-        metaGraphUri,
-        metadataSubject,
-        metadataQuads,
-        ...readGraphPlanArgs(options),
-      ),
-    );
+    await this.runPlannedWrite({ kind: 'graphs', graphs: [graphUri, metaGraphUri] }, options,
+      'replaceGraphAndSubject', graphUri, graphQuads, metaGraphUri, metadataSubject, metadataQuads);
   }
   async replaceSubject(graphUri: string, subject: string, quads: Quad[], options?: TripleStoreQueryOptions): Promise<void> {
     // The worker dispatch is generic (`store[method](...args)`), so this routes
     // to the worker's embedded OxigraphStore.replaceSubject — one atomic
     // single-message commit, same contract as insert/replaceGraph.
-    await runTrackedStoreWrite(this.writeGen, withReadGraphs({ kind: 'graphs', graphs: [graphUri] }, options), () =>
-      this.call('replaceSubject', graphUri, subject, quads, ...readGraphPlanArgs(options)));
+    await this.runPlannedWrite({ kind: 'graphs', graphs: [graphUri] }, options, 'replaceSubject', graphUri, subject, quads);
   }
   async replaceSubjectAndInsert(
     graphUri: string, subject: string, replacementQuads: Quad[], insertQuads: Quad[],
@@ -801,8 +788,8 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
   ): Promise<void> {
     if (options?.signal?.aborted) throw asAbortError(options.signal.reason);
     assertSubjectAndInsertPayload(graphUri, subject, replacementQuads, insertQuads);
-    await runTrackedStoreWrite(this.writeGen, withReadGraphs({ kind: 'graphs', graphs: [graphUri] }, options), () =>
-      this.call('replaceSubjectAndInsert', graphUri, subject, replacementQuads, insertQuads, ...readGraphPlanArgs(options)));
+    await this.runPlannedWrite({ kind: 'graphs', graphs: [graphUri] }, options,
+      'replaceSubjectAndInsert', graphUri, subject, replacementQuads, insertQuads);
   }
   async rfc64AuthorCommitCasV1(
     input: Rfc64AuthorCommitCasInputV1,
@@ -810,14 +797,8 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
   ): Promise<Rfc64AuthorCommitCasResultV1> {
     if (options?.signal?.aborted) throw asAbortError(options.signal.reason);
     const manifest = normalizeRfc64AuthorCommitCasV1(input);
-    return runTrackedStoreWrite(this.writeGen,
-      withReadGraphs({ kind: 'graphs', graphs: [...manifest.touchedGraphs] }, options),
-      () => this.call<Rfc64AuthorCommitCasResultV1>(
-        'rfc64AuthorCommitCasNormalizedV1',
-        manifest,
-        ...readGraphPlanArgs(options),
-      ),
-    );
+    return this.runPlannedWrite<Rfc64AuthorCommitCasResultV1>({ kind: 'graphs', graphs: [...manifest.touchedGraphs] },
+      options, 'rfc64AuthorCommitCasNormalizedV1', manifest);
   }
   async query(sparql: string, options?: TripleStoreQueryOptions): Promise<QueryResult> {
     return this.callWithTimeout<QueryResult>(this.operationTimeoutMs, options?.signal, 'query', sparql, serializableQueryOptions(options));
@@ -827,17 +808,13 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
   }
   async createGraph(graphUri: string): Promise<void> { return this.call('createGraph', graphUri); }
   async dropGraph(graphUri: string, options?: TripleStoreQueryOptions): Promise<void> {
-    await runTrackedStoreWrite(this.writeGen,
-      withReadGraphs({ kind: 'graphs', graphs: [graphUri] }, options),
-      () => this.call('dropGraph', graphUri, ...readGraphPlanArgs(options)),
-    );
+    await this.runPlannedWrite({ kind: 'graphs', graphs: [graphUri] }, options, 'dropGraph', graphUri);
   }
   async listGraphs(options?: TripleStoreQueryOptions): Promise<string[]> {
     return this.callWithTimeout<string[]>(this.operationTimeoutMs, options?.signal, 'listGraphs', serializableQueryOptions(options));
   }
   async deleteBySubjectPrefix(graphUri: string, prefix: string, options?: TripleStoreQueryOptions): Promise<number> {
-    return runTrackedStoreWrite(this.writeGen, withReadGraphs({ kind: 'graphs', graphs: [graphUri] }, options), () =>
-      this.call<number>('deleteBySubjectPrefix', graphUri, prefix, ...readGraphPlanArgs(options)));
+    return this.runPlannedWrite<number>({ kind: 'graphs', graphs: [graphUri] }, options, 'deleteBySubjectPrefix', graphUri, prefix);
   }
 
   /** {@link GraphWriteGenSource} capability (#1609) — see graph-write-gen.ts. */

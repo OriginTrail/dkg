@@ -24,6 +24,7 @@ import type { GraphWriteScope } from '../graph-write-gen.js';
 import type { Rfc64AuthorCommitCasUpdateV1 } from '../rfc64-author-commit-cas.js';
 import type { Quad } from '../triple-store.js';
 import { renderBlankNodeSafeDelete } from './blank-node-safe-delete.js';
+import { assemblePatternDelete } from './pattern-delete-statement.js';
 import { reportInvalidSparqlTerm } from './sparql-term-observer.js';
 import {
   ADAPTER_SPARQL_TERM_POLICIES,
@@ -228,7 +229,7 @@ export function sparqlStatements(
         // rejects with HTTP 400.
         const graph = pattern.graph ? render.iri(pattern.graph, 'graph') : '?g_ctx';
         return {
-          update: `DELETE { GRAPH ${graph} { ${triple} } } WHERE { GRAPH ${graph} { ${triple} } }`,
+          update: assemblePatternDelete(graph, triple),
           scope: pattern.graph ? graphs(pattern.graph) : { kind: 'all' },
         };
       });
