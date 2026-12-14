@@ -4,6 +4,20 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ## [Unreleased]
 
+## [10.2.1] - 2026-12-14
+
+10.2.1 keeps a node that serves large context graphs responsive and gets
+the marketplace contracts ready for Conviction Accounts on mainnet. A node
+now serves a syncing peer the metadata of a large context graph page by
+page, from a plan it builds once per sync session, and waits before it runs
+again a request it could not serve in time. A request for one asset of a
+large context graph is answered quickly again, and a node with a large
+`node-ui.db` no longer stops for about a minute every six hours.
+`"autoUpdate": false` in `config.json` now turns automatic updates off. A
+Conviction Account that `PublishingConviction` 10.0.8 or 10.1.0 scheduled
+in full can pay for marketplace services from its base once the new
+contracts are deployed.
+
 ### Changed
 
 - A Conviction Account that `PublishingConviction` 10.0.8 or 10.1.0
@@ -47,6 +61,14 @@ All notable changes to the DKG V10 node are documented here. The format is based
   syncable from peer … right now` and when it will ask again. The peer's
   other context graphs and the graph's other peers sync as usual, and the
   held graph is not reported as synced.
+- A node answers a peer's request for one asset of a large context graph
+  quickly again. When such a request falls back to the older sync
+  transport, the node reads the asset's manifest in two passes, and both
+  now pick the requested assets before they join the assets' descriptors.
+  On a context graph with about 10,000 assets a one-asset read took 20 to
+  30 seconds or more, and on a managed store that ran past its 30 s query
+  deadline the node stopped its store server and started it again, several
+  times an hour while such requests kept coming.
 - A node with a large `node-ui.db` no longer stops for about a minute every
   six hours. The routine cleanup rewrote the whole database with a SQLite
   `VACUUM` whenever about 4 MB of it was free, and the daemon could do
@@ -54,6 +76,19 @@ All notable changes to the DKG V10 node are documented here. The format is based
   timed out. On Blazegraph, a read-graph rebuild then failed and started
   again from the beginning. The cleanup now rewrites the database only when
   at least a quarter of it is free; SQLite reuses the rest for new rows.
+- `"autoUpdate": false` in `config.json` now turns automatic updates off,
+  like `"autoUpdate": { "enabled": false }`, and `"autoUpdate": true` turns
+  them on. The daemon read the setting only as an object, so a plain
+  `false` was ignored: an npm install kept updating itself on mainnet and
+  testnet, where the network turns automatic updates on. `dkg doctor` now
+  reads a plain `true` or `false` the same way.
+
+### Tests and tooling
+
+- The marketplace contracts' deploy steps and the Base and Gnosis mainnet
+  records are ready for the mainnet deploy. The records name the
+  `PublishingConviction` 10.0.8 that runs there, and the deploy can
+  activate the query/inference pool in the current epoch.
 
 ## [10.2.0] - 2026-12-13
 
