@@ -25,6 +25,7 @@ import {
   type TripleStoreAsyncLiftPublisher,
 } from '../src/index.js';
 import { isKnowledgeAssetPublishPreconditionFailure, mapExecutionFailure } from '../src/async-lift-execution-failure.js';
+import { AuthorNotContextGraphPublisherError } from '../src/author-publisher-preflight.js';
 import { CONTROL_STATUS } from '../src/async-lift-control-plane.js';
 import { isHeldForChainProof } from '../src/async-lift-retry-disposition.js';
 import {
@@ -90,6 +91,8 @@ const withCode = (message: string, fields: Record<string, unknown>) => Object.as
 const authorityUnavailable = (reason?: string) => withCode('registered-CG authority gate refused', {
   code: 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE', ...(reason === undefined ? {} : { reason }),
 });
+// OT-RFC-76: the publisher's own refusal of an author missing from the graph's publisher list.
+const unlistedAuthor = () => new AuthorNotContextGraphPublisherError(42n, '0x1111111111111111111111111111111111111111');
 // Proposed publisher-local contract; no production export is needed to author the regression.
 const catalogProofUnavailable = (site = 'finalized-proof', cause: unknown = exhaustedWithoutKeywords()) =>
   withCode('Catalog floor verification could not complete', {
@@ -171,6 +174,8 @@ const MAPPING_ROWS: readonly MappingRow[] = [
     () => withCode('is not registered on-chain', { code: 'CG_NOT_REGISTERED' }), to('validated', 'canonicalization_failed')),
   row('structured: author is not custodial', 'validated', 'validated',
     () => withCode('no custodial key', { code: PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE }), to('validated', 'authority_forbidden')),
+  row('structured: author is not on the graph publisher list (OT-RFC-76)', 'validated', 'validated',
+    unlistedAuthor, to('validated', 'authority_forbidden')),
   row('structured: authority gate, transient reason', 'validated', 'validated',
     () => authorityUnavailable('authority-circuit-open'), to('validated', 'authority_unavailable')),
   row('structured: authority gate, terminal reason', 'validated', 'validated',
@@ -239,6 +244,8 @@ const MAPPING_ROWS: readonly MappingRow[] = [
   row('revert', 'broadcast', 'broadcast', () => new Error('execution reverted'), to('broadcast', 'tx_reverted')),
   row('a permanent author refusal beats the timeout wording, and its metadata is dropped', 'broadcast', 'broadcast',
     () => withCode('timeout while selecting the author', { code: PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE }), to('broadcast', 'authority_forbidden')),
+  row('an author missing from the graph publisher list is refused for good at broadcast too, not an RPC failure', 'broadcast', 'broadcast',
+    unlistedAuthor, to('broadcast', 'authority_forbidden')),
   row('a legacy typed store rejection is not special at broadcast', 'broadcast', 'broadcast',
     () => schedulerBusy(), to('broadcast', 'tx_submit_timeout', { timeout: true })),
 
@@ -524,6 +531,7 @@ describe('GH#2945 isKnowledgeAssetPublishPreconditionFailure: the pre-send routi
     expect(isKnowledgeAssetPublishPreconditionFailure(
       withCode('x', { code: 'RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS' }),
     )).toBe(true);
+    expect(isKnowledgeAssetPublishPreconditionFailure(unlistedAuthor())).toBe(true);
   });
 
   it('does not route a similar-looking code or the same words without the code', () => {
@@ -665,5 +673,34 @@ describe('GH#2945 mapExecutionFailure: the same decision as a pure function', ()
 
       expect(failure).toMatchObject({ failedFromState: 'broadcast', code: 'rpc_unavailable' });
     });
+  });
+});
+
+describe('OT-RFC-76: an author missing from the graph publisher list, at the real queued execution boundary', () => {
+  const h = createAsyncLift2270Harness();
+  const { stage, failsOnceThenPublishes } = createStoreRejectionFixtures(h);
+
+  beforeEach(() => h.reset());
+
+  it('fails the job for good from validated, with no transaction evidence', async () => {
+    const publisher = h.createPublisher({
+      ...RETRY_LANE,
+      knowledgeAssetVmPublishHandler: failsOnceThenPublishes(unlistedAuthor, { n: 0 }),
+    });
+    await stage();
+    const jobId = await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest());
+
+    const failed = expectFailed(await publisher.processNext('wallet-1'));
+
+    // Before OT-RFC-76 registered the code, this was recorded from broadcast as a retryable
+    // `rpc_unavailable`, a transport diagnosis for a job that no retry can publish.
+    expect(failed.failure).toMatchObject({
+      failedFromState: 'validated',
+      code: 'authority_forbidden',
+      retryable: false,
+      resolution: 'fail_job',
+    });
+    expect(failed.failure.message).toBe(unlistedAuthor().message);
+    expect((await publisher.getStatus(jobId))?.broadcast).toBeUndefined();
   });
 });

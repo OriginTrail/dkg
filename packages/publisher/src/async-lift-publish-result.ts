@@ -7,6 +7,7 @@ import {
 } from '@origintrail-official/dkg-core';
 import type { PublishResult } from './publisher.js';
 import { isQuorumUnmetError } from './ack-errors.js';
+import { AUTHOR_NOT_CONTEXT_GRAPH_PUBLISHER_CODE } from './author-publisher-preflight.js';
 import {
   isTimeoutLiftJobFailure,
   type LiftJobBroadcastMetadata,
@@ -154,13 +155,16 @@ export function readPublishErrorFacts(error: unknown): { code: unknown; message:
 }
 
 /**
- * GH#1786 — is this a PERMANENT author-capability refusal? The node cannot re-sign the
- * selected author's `UpdateAuthorAttestation` (no custodial key on file, and the author is
- * not the publisher EOA).
+ * Is this a PERMANENT refusal of the selected author? Two are, and neither ends on its own:
+ *   - GH#1786: the node cannot re-sign the author's `UpdateAuthorAttestation` (no custodial
+ *     key on file, and the author is not the publisher EOA);
+ *   - OT-RFC-76: the context graph's publisher list does not name the author
+ *     (`AuthorNotContextGraphPublisherError`). Only the graph's owner can change the list, so
+ *     the job fails and the author publishes again once listed. Recognized by its code only.
  *
  * One canonical predicate because THREE independent decisions key off it, and a copy that
  * drifted would silently change the outcome depending on where the error surfaced:
- *   1. the failed-from STATE (`isKnowledgeAssetPublishPreconditionFailure`) — this is raised
+ *   1. the failed-from STATE (`isKnowledgeAssetPublishPreconditionFailure`) — both are raised
  *      before any send, so the job must fail from 'validated', not 'broadcast';
  *   2. the failure CODE on that validated path (`mapExecutionFailure`), whose keyword
  *      chain would otherwise reach `canonicalization_failed`;
@@ -173,6 +177,7 @@ export function readPublishErrorFacts(error: unknown): { code: unknown; message:
 export function isPermanentAuthorCapabilityFailure(error: unknown): boolean {
   const { code, lowerMessage } = readPublishErrorFacts(error);
   return code === PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE
+    || code === AUTHOR_NOT_CONTEXT_GRAPH_PUBLISHER_CODE
     || messageIndicatesPublishAuthorNotCustodial(lowerMessage);
 }
 
@@ -188,8 +193,8 @@ type PublishFailureRule = (
 ) => LiftJobFailureMetadata['code'] | undefined;
 
 /**
- * GH#1786 — a permanent author-capability refusal raised mid-publish. Without this rule it
- * reaches the RETRYABLE `rpc_unavailable` default and the queue keeps resetting a job that
+ * GH#1786 / OT-RFC-76 — a permanent refusal of the author raised mid-publish. Without this rule
+ * it reaches the RETRYABLE `rpc_unavailable` default and the queue keeps resetting a job that
  * can never finalize. Asks the canonical predicate instead of repeating its checks, so this
  * path cannot drift from the validated-path decisions that share it.
  */

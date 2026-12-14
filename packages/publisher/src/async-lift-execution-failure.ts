@@ -83,7 +83,8 @@ function isPcaFundingReadUnavailable(error: unknown): boolean {
 // case is decided in `mapExecutionFailure`, where that proof and the persisted status are both in
 // hand.
 function classifyKnowledgeAssetVmPublishPreconditionCode(error: unknown): LiftJobFailureCode | null {
-  // GH#1786 — permanent author-capability refusal; no transaction was ever sent.
+  // GH#1786 / OT-RFC-76 — a permanent refusal of the author (no custodial key, or not on the
+  // graph's publisher list); no transaction was ever sent.
   if (isPermanentAuthorCapabilityFailure(error)) return 'authority_forbidden';
   let structuredCode: unknown;
   try {
