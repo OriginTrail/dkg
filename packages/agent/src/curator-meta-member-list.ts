@@ -87,25 +87,25 @@ export function snapshotNamesCurator(
   ));
 }
 
-/** The member-list rows of the graph's root this node holds, revocations aside (read separately). */
-export async function readLocalMemberListRootRows(
+/** A local revocation alone must not prevent a relayed member list from filling an empty one. */
+export async function hasLocalMemberList(
   store: TripleStore,
   metaGraph: string,
   contextGraphUri: string,
-): Promise<Quad[]> {
+): Promise<boolean> {
   const kept = MEMBER_LIST_ROOT_PREDICATES.filter((predicate) => predicate !== DKG_ONTOLOGY.DKG_REVOKED_AGENT);
   const result = await store.query(`
-    SELECT ?p ?o WHERE {
+    ASK WHERE {
       GRAPH <${assertSafeIri(metaGraph)}> {
         <${assertSafeIri(contextGraphUri)}> ?p ?o .
         VALUES ?p { ${kept.map((predicate) => `<${assertSafeIri(predicate)}>`).join(' ')} }
       }
     }
   `, { source: 'agent.metaRefresh.readLocalMemberList' });
-  if (result.type !== 'bindings') throw new Error('Curator metadata replacement requires control-plane bindings');
-  return result.bindings
-    .filter((row) => typeof row['p'] === 'string' && typeof row['o'] === 'string')
-    .map((row) => ({ subject: contextGraphUri, predicate: row['p']!, object: row['o']!, graph: metaGraph }));
+  if (result.type !== 'boolean' || typeof result.value !== 'boolean') {
+    throw new Error('Curator metadata replacement requires a boolean member-list result');
+  }
+  return result.value;
 }
 
 /**

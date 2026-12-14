@@ -31,7 +31,7 @@ import {
 import {
   isMemberListQuad,
   memberListOf,
-  readLocalMemberListRootRows,
+  hasLocalMemberList,
   snapshotNamesCurator,
   withoutMemberList,
 } from '../src/curator-meta-member-list.js';
@@ -405,8 +405,19 @@ describe('the member list rows of a graph', () => {
     expect(snapshotNamesCurator(contextGraphId, served(), OWNER)).toBe(false);
   });
 
-  it('are not read from a store that answers without bindings', async () => {
-    const store = { query: async () => ({ type: 'boolean', value: true }) } as unknown as TripleStore;
-    await expect(readLocalMemberListRootRows(store, metaGraph, root)).rejects.toThrow('control-plane bindings');
+  it('uses an existence check and ignores a lone local revocation', async () => {
+    const store = await holding([...HELD_DEFINITION, LOCAL_REVOCATION]);
+    const query = vi.spyOn(store, 'query');
+    expect(await hasLocalMemberList(store, metaGraph, root)).toBe(false);
+    expect(query.mock.calls[0][0].trim()).toMatch(/^ASK\b/);
+    await store.insert([...HELD_MEMBER_LIST]);
+    expect(await hasLocalMemberList(store, metaGraph, root)).toBe(true);
   });
+
+  it.each([{ type: 'bindings', bindings: [] }, { type: 'boolean', value: 'false' }])(
+    'rejects an unexpected member-list response before choosing a replacement', async response => {
+      const store = { query: async () => response } as unknown as TripleStore;
+      await expect(hasLocalMemberList(store, metaGraph, root)).rejects.toThrow('boolean member-list result');
+    },
+  );
 });

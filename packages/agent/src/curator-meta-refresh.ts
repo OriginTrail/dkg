@@ -46,7 +46,7 @@ import { isCanonicalAuthoritativeContextGraphId } from
 import { ensureCuratorConnected } from './curator-peer-connection.js';
 import {
   memberListOf,
-  readLocalMemberListRootRows,
+  hasLocalMemberList,
   prepareCuratorMetaReplacement,
   snapshotNamesCurator,
   withoutMemberList,
@@ -561,14 +561,12 @@ async function atomicallyReplaceCuratorMetaSnapshot(
   }
   // A relayed member list fills an empty one; one this node holds changes only
   // through the curator. Refreshes of one graph run one at a time.
-  const localMemberRows = authoritative.relayedMemberList === undefined
-    ? []
-    : await readLocalMemberListRootRows(
+  const keepsLocalMemberList = authoritative.relayedMemberList !== undefined
+    && await hasLocalMemberList(
       agent.store,
       contextGraphMetaGraphUri(contextGraphId),
       contextGraphDataGraphUri(contextGraphId),
     );
-  const keepsLocalMemberList = localMemberRows.length > 0;
   const snapshot = keepsLocalMemberList
     ? authoritative.quads
     : [...authoritative.quads, ...(authoritative.relayedMemberList ?? [])];

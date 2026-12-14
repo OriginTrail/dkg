@@ -125,21 +125,32 @@ it('keeps graph validation separate from projection data and rejects reserved de
   const reference = { subject: root, predicate: 'urn:link', object: reserved, graph };
   try {
     const replace = new PreparedSubjectProjection({ graph, root, keepPredicates: [] }, [reference]);
-    const indexed = new GraphSetIndexStore(log);
+    const indexed = new GraphSetIndexStore(log, { revalidateMs: 100_000 });
+    const scan = vi.spyOn(log, 'readGraphInventory');
+    expect(await indexed.listGraphs()).toEqual([]);
+    expect(scan).toHaveBeenCalledTimes(1);
     const options = { source: 'test.projection' };
     const opaque = vi.spyOn(log, 'update');
     expect(await tryReplaceSubjectProjection(indexed, replace, options)).toBe(true);
     expect(opaque).not.toHaveBeenCalled();
-    expect(await indexed.listGraphs()).toContain(graph);
+    expect(await indexed.listGraphs()).toEqual([graph]);
+    expect(scan).toHaveBeenCalledTimes(1);
     const row = await raw.query('ASK { GRAPH <urn:public> { <urn:root> <urn:link> <urn:dkg:changelog> } }');
     expect(row).toEqual({ type: 'boolean', value: true });
+    expect(await log.headSeq()).toBe(1);
+    const clear = new PreparedSubjectProjection({ graph, root, keepPredicates: [] }, []);
+    expect(await tryReplaceSubjectProjection(indexed, clear, options)).toBe(true);
+    expect(await raw.countQuads(graph)).toBe(0);
+    expect(await indexed.listGraphs()).toEqual([]);
+    expect(scan).toHaveBeenCalledTimes(1);
+    expect(opaque).not.toHaveBeenCalled();
     const update = vi.spyOn(raw, 'update');
     const bad = new PreparedSubjectProjection({ graph: reserved, root, keepPredicates: [] }, []);
     await expect(tryReplaceSubjectProjection(indexed, bad, options)).rejects.toThrow(/reserved/i);
     expect(() => new PreparedSubjectProjection({ graph, root, keepPredicates: [] },
       [{ ...reference, graph: reserved }])).toThrow(/multiple graphs/);
     expect(update).not.toHaveBeenCalled();
-    expect(await log.headSeq()).toBe(1);
+    expect(await log.headSeq()).toBe(2);
   } finally { vi.restoreAllMocks(); await raw.close(); }
 });
 
