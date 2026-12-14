@@ -48,6 +48,14 @@ Read graphs are off by default. This page switches the verifiable memory of one 
 
 - **Plan for the space.** A read graph holds one copy of each distinct triple of its layer. The store grows by up to the size of that layer.
 
+## Shared-memory snapshot catch-up
+
+Large snapshot imports temporarily take the affected shared working memory read graphs out of service. On embedded Oxigraph, its worker, and Blazegraph, the first 16 member-graph writes of a sync round use normal maintenance. Later writes atomically mark the affected read graphs dirty and skip their incremental union updates. Verified memory and unrelated context graphs keep their normal behavior.
+
+While the import is active, merged queries for those read graphs answer `view_not_ready`; per-asset queries remain available. The local builder waits until the import's writes have settled, then rebuilds and checks the union. A failed import still requests a builder pass. A process crash leaves the durable dirty state for startup recovery, so the unfinished union is not served as ready.
+
+The optimization requires serialized atomic write plans. Managed native Oxigraph and other snapshot-isolated HTTP endpoints keep normal incremental maintenance. All writers sharing a backend must use the read-graph layer; direct backend writes do not participate in these safeguards.
+
 ## Switch a context graph's verifiable memory
 
 The examples use the context graph `my-project`.
