@@ -69,6 +69,8 @@ interface SelectedSwmMetaContinuationState {
   retentionLease: SelectedSwmMetaRetentionLease;
   /** Consecutive shared-pool yields since this prefix last grew. */
   sharedPoolYields: number;
+  /** Retryable transport interruptions of the latest fetch for this manifest. */
+  transportInterruptions: number;
 }
 
 export interface SelectedSwmMetaFetcher {
@@ -249,6 +251,13 @@ export interface SelectedSwmMetaContinuation {
   readonly progress: number | undefined;
   readonly generation: number;
   readonly completed: boolean;
+  /**
+   * Retryable transport interruptions of the latest fetch for this manifest:
+   * its stream broke and a page was sent again, or the fetch ended on one.
+   * Omitted or zero for a fetch that ended complete or at its deadline on a
+   * quiet transport.
+   */
+  readonly transportInterruptions?: number;
 }
 
 interface SelectedMetaPageFetchRequest {
@@ -328,6 +337,7 @@ export function createSelectedSwmMetaFetcher(options: {
       metadataExpiresAtMs: 0,
       retentionLease: options.retentionBudget.lease(),
       sharedPoolYields: 0,
+      transportInterruptions: 0,
     };
     states.set(contextGraphId, state);
     return state;
@@ -498,6 +508,7 @@ export function createSelectedSwmMetaFetcher(options: {
         maxAcceptedQuads: reservation.maxRows,
         maxAcceptedHeapBytesEstimate: reservation.maxBytesEstimate,
       });
+      state.transportInterruptions += fetched.transportInterruptions ?? 0;
       const resumesPrefix = fetched.resumedFromOffset === state.nextOffset;
       const restartedFromZero = fetched.resumedFromOffset === 0;
       const previousGeneration = state.generation;
@@ -610,6 +621,9 @@ export function createSelectedSwmMetaFetcher(options: {
       pruneExpiredStates();
       const state = ensureState(request.contextGraphId);
       activeContextGraphs.add(request.contextGraphId);
+      // The count speaks for this fetch only, also when it replays a manifest
+      // that is already complete or yields before it asks the peer.
+      state.transportInterruptions = 0;
       try {
         if (state.completed) {
           state.replayedAt ??= {
@@ -670,6 +684,7 @@ export function createSelectedSwmMetaFetcher(options: {
         progress: state?.nextOffset,
         generation: state?.generation ?? 0,
         completed: completedContextGraphs.has(contextGraphId),
+        transportInterruptions: state?.transportInterruptions ?? 0,
       };
     },
   };

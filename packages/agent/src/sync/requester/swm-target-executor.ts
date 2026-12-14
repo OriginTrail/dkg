@@ -113,6 +113,11 @@ interface PublicSwmTargetBaseV1 {
   readonly remotePeerId: string;
   readonly contextGraphId: string;
   readonly remainingContextGraphs: number;
+  /**
+   * A time limit for this round that is shorter than its share of the peer
+   * budget. The round ends at whichever deadline comes first.
+   */
+  readonly maxRoundMs?: number;
   readonly stopOnBackoffWorthyFailure?: boolean;
   /** Include the catalog-owned root SWM scope as well as named subgraphs. */
   readonly includeRootScope?: boolean;
@@ -302,9 +307,12 @@ export class SwmTargetExecutorV1 {
       ctx: target.ctx,
       remotePeerId: target.remotePeerId,
       contextGraphIds: [target.contextGraphId],
-      createContextGraphSyncDeadline: () => (
-        this.#ports.createContextGraphSyncDeadline(target.remainingContextGraphs)
-      ),
+      createContextGraphSyncDeadline: () => {
+        const deadline = this.#ports.createContextGraphSyncDeadline(target.remainingContextGraphs);
+        return target.maxRoundMs === undefined
+          ? deadline
+          : Math.min(deadline, Date.now() + target.maxRoundMs);
+      },
       // Raw port: runSharedMemorySync owns all recovery-boundary checks and
       // attaches the selected lease signal at the deepest fetch call.
       fetchSyncPages: this.#ports.fetchSyncPages,

@@ -667,6 +667,8 @@ SharedMemorySyncFromPeerOptions,
   selectedSwmPriority: true;
   /** Exact scope whose terminal verdict generic retry accounting consumes. */
   requestedScope: SelectedSharedMemoryRequestedScope;
+  /** The caller already holds the graph's shared memory from another peer (`runSelectedSwmContinuations`). */
+  coveredElsewhere?: (contextGraphId: string) => boolean;
 }
 
 function sharedMemoryRecoveryTargetKey(
@@ -6265,6 +6267,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       const syncPublicContextGraph = async (
         contextGraphId: string,
         remainingContextGraphs: number,
+        maxRoundMs?: number,
       ): Promise<SharedMemorySyncResult> => {
         const mode = selectedSwmEnabled
           ? (() => {
@@ -6286,6 +6289,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
           remotePeerId,
           contextGraphId,
           remainingContextGraphs,
+          ...(maxRoundMs === undefined ? {} : { maxRoundMs }),
           includeRootScope: requestedScope !== null
             || this.rfc64LegacySwmGossipAllowedForContextGraph(contextGraphId),
           stopOnBackoffWorthyFailure,
@@ -6397,8 +6401,13 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             selectedContinuationUnits.push({
               work: {
                 ...item,
-                run: async (remainingContextGraphs) => {
-                  const nextResult = await item.run(remainingContextGraphs);
+                run: async (remainingContextGraphs, pass) => {
+                  // The same round as `item.run`, within the pass's own limit.
+                  const nextResult = await syncPublicContextGraph(
+                    item.contextGraphId,
+                    remainingContextGraphs,
+                    pass?.maxDurationMs,
+                  );
                   return {
                     result: nextResult,
                     metadataContinuation: selectedMetaFetcher!.continuation(
@@ -6472,6 +6481,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         isPeerTransportFailure: (part) => Boolean(
           stopOnBackoffWorthyFailure && part.failedPeers > 0,
         ),
+        coveredElsewhere: options?.selectedSwmPriority === true ? options.coveredElsewhere : undefined,
         onDeferred: (item, error) => this.log.info(
           ctx,
           `Deferring ${item.lane} at CG ${item.contextGraphId} due to local backpressure: ${error.message}`,

@@ -7,8 +7,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   SELECTED_LANE_ACTIVATION_WAIT_MS,
   SelectedLaneActivationWait,
+  SelectedLaneCoverage,
   legacySharedMemoryLaneAllowed,
   selectedSharedMemoryLaneActive,
+  type SelectedLaneCallVerdict,
 } from '../src/catchup-selected-lane.js';
 
 import type { SelectedLaneAuthorityPort } from '../src/catchup-selected-lane.js';
@@ -171,5 +173,104 @@ describe('selected lane predicates', () => {
       { canUseLegacySharedMemorySyncForContextGraphV1: async () => false },
       'cg',
     )).resolves.toBe(false);
+  });
+});
+
+/** One selected call's verdict, with the snapshot coverage of its peer's manifest. */
+function verdict(
+  scopeComplete: boolean,
+  manifest?: {
+    readonly resolved: number;
+    readonly total: number;
+    readonly contextGraphId?: string;
+  },
+): SelectedLaneCallVerdict {
+  const shared = manifest === undefined ? {} : {
+    swmCoverage: {
+      contextGraphId: manifest.contextGraphId ?? 'cg',
+      peerIdSuffix: 'peer',
+      snapshotsResolved: manifest.resolved,
+      snapshotsTotal: manifest.total,
+      manifestComplete: true,
+      missingCount: manifest.total - manifest.resolved,
+      missingSample: [],
+      materializationFailures: 0,
+    },
+  };
+  return { scopeComplete, shared: shared as SelectedLaneCallVerdict['shared'] };
+}
+
+describe('SelectedLaneCoverage', () => {
+  it('counts a graph as covered once one selected call of its job gave a manifest with snapshots, all held', () => {
+    const coverage = new SelectedLaneCoverage();
+    coverage.begin('cg');
+    expect(coverage.covered('cg')).toBe(false);
+
+    coverage.note('cg', verdict(false, { resolved: 3, total: 20 }));
+    expect(coverage.covered('cg')).toBe(false);
+    coverage.note('cg', verdict(true, { resolved: 20, total: 20 }));
+    expect(coverage.covered('cg')).toBe(true);
+    // A later peer that did not finish takes nothing back.
+    coverage.note('cg', verdict(false, { resolved: 3, total: 20 }));
+    expect(coverage.covered('cg')).toBe(true);
+    expect(coverage.covered('other-cg')).toBe(false);
+  });
+
+  it('does not count a complete manifest that names nothing', () => {
+    const coverage = new SelectedLaneCoverage();
+    coverage.begin('cg');
+    // A peer that holds none of the graph ends clean on an empty manifest.
+    coverage.note('cg', verdict(true, { resolved: 0, total: 0 }));
+    expect(coverage.covered('cg')).toBe(false);
+    // Nor a clean verdict that carries no coverage at all.
+    coverage.note('cg', verdict(true));
+    expect(coverage.covered('cg')).toBe(false);
+  });
+
+  it('does not count a verdict whose coverage belongs to another graph', () => {
+    const coverage = new SelectedLaneCoverage();
+    coverage.begin('cg');
+    coverage.note('cg', verdict(true, { resolved: 20, total: 20, contextGraphId: 'other-cg' }));
+    expect(coverage.covered('cg')).toBe(false);
+  });
+
+  it('leaves completion to the agent\'s verdict: an unfinished call is no coverage, whatever it resolved', () => {
+    const coverage = new SelectedLaneCoverage();
+    coverage.begin('cg');
+    coverage.note('cg', verdict(false, { resolved: 20, total: 20 }));
+    expect(coverage.covered('cg')).toBe(false);
+  });
+
+  it('keeps a record only while a job for the graph runs', () => {
+    const coverage = new SelectedLaneCoverage();
+    // No job runs: a verdict has nowhere to go.
+    coverage.note('cg', verdict(true, { resolved: 20, total: 20 }));
+    expect(coverage.covered('cg')).toBe(false);
+
+    coverage.begin('cg');
+    coverage.note('cg', verdict(true, { resolved: 20, total: 20 }));
+    expect(coverage.covered('cg')).toBe(true);
+    coverage.end('cg');
+    expect(coverage.covered('cg')).toBe(false);
+
+    // The next job of the graph starts uncovered.
+    coverage.begin('cg');
+    expect(coverage.covered('cg')).toBe(false);
+    coverage.end('cg');
+    // Settling a graph with no running job changes nothing.
+    coverage.end('cg');
+    expect(coverage.covered('cg')).toBe(false);
+  });
+
+  it('shares the record between overlapping jobs of a graph until the last one settles', () => {
+    const coverage = new SelectedLaneCoverage();
+    coverage.begin('cg');
+    coverage.begin('cg');
+    coverage.note('cg', verdict(true, { resolved: 20, total: 20 }));
+
+    coverage.end('cg');
+    expect(coverage.covered('cg')).toBe(true);
+    coverage.end('cg');
+    expect(coverage.covered('cg')).toBe(false);
   });
 });
