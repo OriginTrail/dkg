@@ -306,7 +306,7 @@ describe('minimal RFC-64 private roster authority', () => {
 });
 
 describe('runtime-accepted RFC-64 private query authorization', () => {
-  it.each([true, false])('redacts private query literals for allowed and denied reads: %s', async redactQuery => {
+  it.each([true, false, undefined])('redacts private query literals for allowed and denied reads: %s', async redactQuery => {
     const fixture = runtimePrivateQueryAgent();
     const info = vi.spyOn(fixture.agent.log, 'info');
     const literal = 'private-query-canary';
@@ -315,13 +315,13 @@ describe('runtime-accepted RFC-64 private query authorization', () => {
       info.mockClear();
       const pending = QueryMethods.prototype.query.call(fixture.agent as never, sparql, {
         contextGraphId: RUNTIME_PRIVATE_CG, view: 'verifiable-memory',
-        callerAgentAddress, redactQuery, accessDenied: 'error',
+        callerAgentAddress, accessDenied: 'error', ...(redactQuery === undefined ? {} : { redactQuery }),
       });
       if (callerAgentAddress === OUTSIDER) await expect(pending).rejects.toMatchObject({ code: 'QUERY_ACCESS_DENIED' });
       else await expect(pending).resolves.toMatchObject({ bindings: [{ value: 'visible' }] });
       expect(info).toHaveBeenCalled();
       const diagnostics = JSON.stringify(info.mock.calls);
-      if (redactQuery) {
+      if (redactQuery !== false) {
         expect(diagnostics).not.toContain(literal);
         expect(diagnostics).toContain('[redacted]');
       } else expect(diagnostics).toContain(literal);
