@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
-import { GraphSetIndexStore, OxigraphStore, type QueryOptions } from '../src/index.js';
+import { GraphSetIndexStore, OxigraphStore, readGraphInventory, type QueryOptions } from '../src/index.js';
 import { STORE_GRAPH_CATALOG_MAX_BYTES_ENV, isStoreInternalLimitError } from '../src/graph-catalog-internal-limit.js';
-import { BackgroundGraphSetRevalidation, graphSetRevalidationDelayMs, type CurrentGraphCatalogReadOptions } from '../src/graph-set-refresh.js';
+import { graphSetRevalidationDelayMs } from '../src/graph-set-refresh.js';
+import { RefreshCoordinator } from '../src/graph-set-refresh-coordinator.js';
 import { listStoredContextGraphOwnerCandidates } from '../src/stored-context-graph-owners.js';
 import { CountingStore, q } from './graph-set-index-store-harness.js';
 
@@ -40,6 +41,19 @@ async function warmIndex(options: ConstructorParameters<typeof GraphSetIndexStor
 }
 
 describe('a warm graph catalog that is due', () => {
+  it('preserves a current-catalog request through complete inventory acquisition', async () => {
+    const { clock, counting, store } = await warmIndex();
+    const scan = gate();
+    counting.listGraphsGate = scan.promise;
+    clock.now += 100;
+    const current = readGraphInventory(store, { currentCatalog: true, maxResponseBytes: 4096 });
+    try {
+      expect(await stillWaiting(current)).toBe(true);
+      await expect(store.listGraphs()).resolves.toEqual([CACHED]);
+    } finally { scan.open(); }
+    expect((await current).graphs).toEqual([CACHED, EXTERNAL]);
+  });
+
   it('answers every caller from the warm catalog while one background flight refreshes it', async () => {
     const { clock, counting, store } = await warmIndex();
     const scan = gate();
@@ -120,8 +134,8 @@ describe('a warm graph catalog that is due', () => {
 
       // Meanwhile a current read, at a higher priority, publishes a catalog that fits.
       await inner.insert([q(EXTERNAL)]);
-      const current: CurrentGraphCatalogReadOptions = { currentCatalog: true };
-      await expect(store.listGraphs(current as QueryOptions)).resolves.toEqual([CACHED, EXTERNAL]);
+      const current: QueryOptions = { currentCatalog: true };
+      await expect(store.listGraphs(current)).resolves.toEqual([CACHED, EXTERNAL]);
       const reads = listing.listGraphsCalls;
 
       // The store then grows past the internal limit, so the held flight fails there once released. Its failure
@@ -238,7 +252,7 @@ describe('the revalidation cadence', () => {
     }
     const counting = new SlowListing(new OxigraphStore());
     const store = new GraphSetIndexStore(counting, { revalidateMs: 100, revalidate: 'background', now: () => clock.now });
-    const current: QueryOptions & CurrentGraphCatalogReadOptions = { currentCatalog: true };
+    const current: QueryOptions = { currentCatalog: true };
     await store.listGraphs();
     // The seed published at 1,050: the cadence is due at 2,050, the interval at 1,150.
     clock.now = 1_149;
@@ -275,26 +289,24 @@ describe('the revalidation cadence', () => {
   });
 
   it('runs one background revalidation at a time and reports its failure to its owner', async () => {
-    const runner = new BackgroundGraphSetRevalidation();
+    const runner = new RefreshCoordinator<unknown>();
     const work = gate();
     const failures: unknown[] = [];
     let started = 0;
     const refresh = async () => { started++; await work.promise; throw new Error('scan failed'); };
-    runner.start(refresh, (error) => failures.push(error));
-    runner.start(refresh, (error) => failures.push(error));
-    expect(runner.active).toBe(true);
+    const first = runner.runInBackground(refresh, (error) => failures.push(error));
+    expect(runner.runInBackground(refresh, (error) => failures.push(error))).toBe(first);
     work.open();
-    await runner.idle();
+    await first;
     expect(started).toBe(1);
-    expect(runner.active).toBe(false);
     expect(failures).toEqual([new Error('scan failed')]);
 
     // A catalog published while a flight runs makes that flight's failure stale: it is not reported.
     const later = gate();
-    runner.start(async () => { await later.promise; throw new Error('stale scan failed'); }, (error) => failures.push(error));
-    runner.notePublished();
+    const stale = runner.runInBackground(async () => { await later.promise; throw new Error('stale scan failed'); }, (error) => failures.push(error));
+    await runner.run('ack', async flight => { runner.tryPublish(runner.beginScan(flight)); });
     later.open();
-    await runner.idle();
+    await stale;
     expect(failures).toEqual([new Error('scan failed')]);
   });
 });

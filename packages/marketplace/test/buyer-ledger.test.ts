@@ -292,13 +292,18 @@ describe('an accepted call', () => {
       expect(await ledger.reserve(KEY.keyId, 100n)).toBe(true);
       await ledger.recordSent(callOf(1, SUB(1), nonce));
     };
-    // Its record cannot be written: counted at its receipt's value, the key not charged, the reservation still held.
+    // Its record cannot be written: the call stays as sent, at its most value, the key not charged, the reservation
+    // still held; as a restart reads it.
     await send(0);
     vi.spyOn(Journal.prototype, 'append').mockRejectedValueOnce(new Error('disk full'));
     await expect(ledger.recordAccepted(keptOf(1, SUB(1), 0, 7n), 3)).rejects.toThrow('disk full');
-    expect(ledger.heldValue(`${SUB(1)}:0`)).toBe(7n);
+    expect(ledger.callsOf(1)).toEqual([callOf(1, SUB(1), 0)]);
+    expect(ledger.heldValue(`${SUB(1)}:0`)).toBe(100n);
     expect((await ledger.keyList())[0]).toMatchObject({ spent: '0', lastUsedAt: null });
     expect(ledger.reservedOf(KEY.keyId)).toBe(100n);
+    const restarted = new BuyerLedger(dir);
+    expect(await restarted.keyList()).toEqual(await ledger.keyList());
+    expect([restarted.callsOf(1), restarted.heldValue(`${SUB(1)}:0`), restarted.reservedOf(KEY.keyId)]).toEqual([ledger.callsOf(1), 100n, 100n]);
     // Written: charged the receipt's value at the time given, and its own reservation given back.
     await send(1);
     await ledger.recordAccepted(keptOf(1, SUB(1), 1, 9n), 4);

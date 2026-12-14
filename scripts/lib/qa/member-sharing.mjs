@@ -246,12 +246,14 @@ export function pairResult(pair, { boundMs, definitionSeen }) {
   }
   const { view, partitions } = pair.progress;
   const after = pair.fromWhat ?? 'share';
-  if (pairHeld(pair.progress)) return { check: 'held', outcome: 'pass', text: `${what}: held ${secs(Math.max(view, partitions))} s after the ${after}` };
+  // A share the node could not confirm in time was followed through its job (observation.mjs).
+  const followed = record.admission === 'indeterminate' ? '; the node could not confirm the share in time, so its job was followed' : '';
+  if (pairHeld(pair.progress)) return { check: 'held', outcome: 'pass', text: `${what}: held ${secs(Math.max(view, partitions))} s after the ${after}${followed}` };
   const missing = [];
   if (view === null) missing.push(`the shared-working-memory view${readDetail(pair.last.view)}`);
   if (partitions === null) missing.push(`the cross-partition read${readDetail(pair.last.partitions)}`);
   const found = [view !== null && `view after ${secs(view)} s`, partitions !== null && `partitions after ${secs(partitions)} s`].filter(Boolean);
-  return { check: 'held', outcome: 'fail', text: `${what}: NOT in ${missing.join(' nor in ')} ${secs(boundMs)} s after the ${after}${found.length ? ` (found in ${found.join(', ')})` : ''}` };
+  return { check: 'held', outcome: 'fail', text: `${what}: NOT in ${missing.join(' nor in ')} ${secs(boundMs)} s after the ${after}${found.length ? ` (found in ${found.join(', ')})` : ''}${followed}` };
 }
 function readDetail(read) {
   if (!read) return '';

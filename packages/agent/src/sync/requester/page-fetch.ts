@@ -17,6 +17,7 @@ import {
   isSyncBackoffWorthyError,
   isSyncTransportFailure,
   isSyncValidationRejection,
+  toSyncFailedAfterAnswerError,
   toSyncPeerRespondedError,
 } from '../error-tags.js';
 import { syncPlaneFor } from '../attempt-telemetry.js';
@@ -1260,6 +1261,12 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     // tag, by which a sub-graph lookup asks a peer again.
     if (includeSharedMemory && (responsePages > 0 || rawResumedFromOffset > 0) && isSyncTransportFailure(err)) {
       throw toSyncPeerRespondedError(err);
+    }
+    // A durable phase keeps that plain tag and only notes that the responder had
+    // answered a page of it, for exact recovery to tell an interrupted transfer
+    // from a peer it never reached.
+    if (!includeSharedMemory && responsePages > 0 && isSyncTransportFailure(err)) {
+      throw toSyncFailedAfterAnswerError(err);
     }
     throw err;
     }

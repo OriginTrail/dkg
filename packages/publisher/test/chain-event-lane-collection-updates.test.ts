@@ -4,6 +4,55 @@ import { ChainEventPoller, type ChainEventPollerLane, type LaneCursorPersistence
 import { makeChain, makeHandler } from './helpers/chain-event-lane-fixture.js';
 
 describe('ChainEventPoller collection updates', () => {
+  it.each([12_000, 90_000])('paces update scans at max(interval=%i, 60 seconds)', async (intervalMs) => {
+    let now = 0;
+    let head = 100;
+    let headReads = 0;
+    const events: ChainEvent[] = [];
+    const { adapter, filters } = makeChain({ head: () => head, events,
+      onHead: () => { headReads++; } });
+    const seen: bigint[] = [];
+    const poller = new ChainEventPoller({ chain: adapter, publishHandler: makeHandler(),
+      intervalMs, clock: () => now, onCollectionUpdated: async ({ batchId }) => { seen.push(batchId); } });
+    const poll = () => (poller as unknown as { poll(): Promise<void> }).poll();
+    await poll();
+    expect(headReads).toBe(1);
+    expect(filters).toHaveLength(1);
+    head = 110;
+    events.push({ type: 'KnowledgeAssetUpdated', blockNumber: 105,
+      data: { batchId: '42', merkleRoot: '0x' + '44'.repeat(32) } });
+    const cadence = Math.max(intervalMs, 60_000);
+    for (now = 1_000; now < cadence; now += 1_000) await poll();
+    expect(headReads).toBe(1);
+    expect(filters).toHaveLength(1);
+    expect(seen).toEqual([]);
+    now = cadence;
+    await poll();
+    expect(headReads).toBe(2);
+    expect(filters).toHaveLength(2);
+    expect(seen).toEqual([42n]);
+    expect(filters[1]).toMatchObject({ fromBlock: 37, toBlock: 110 });
+  });
+
+  it('keeps live discovery on its own faster cadence while update scans wait', async () => {
+    let now = 0;
+    let head = 100;
+    const { adapter, filters } = makeChain({ head: () => head });
+    const poller = new ChainEventPoller({ chain: adapter, publishHandler: makeHandler(),
+      intervalMs: 12_000, clock: () => now,
+      onCollectionUpdated: async () => {}, onContextGraphCreated: async () => {} });
+    const poll = () => (poller as unknown as { poll(): Promise<void> }).poll();
+    await poll();
+    now = 12_000; head = 110;
+    await poll();
+    expect(filters.map(({ eventTypes }) => eventTypes)).toEqual([
+      ['NameClaimed', 'ContextGraphCreated'], ['KnowledgeAssetUpdated'], ['NameClaimed', 'ContextGraphCreated'],
+    ]);
+    now = 60_000; head = 120;
+    await poll();
+    expect(filters.filter(({ eventTypes }) => eventTypes.includes('KnowledgeAssetUpdated'))).toHaveLength(2);
+  });
+
   it('dispatches collection update events and advances the collectionUpdates cursor', async () => {
     const event: ChainEvent = {
       type: 'KnowledgeAssetUpdated',
@@ -141,7 +190,7 @@ describe('ChainEventPoller collection updates', () => {
     expect(seen).toEqual(identities);
     expect(seen[0]).toBe(identities[0]);
     expect(seen[1]).toBe(identities[1]);
-    now = 12_000;
+    now = 60_000;
     head = 201;
     await poll();
     expect(seen).toEqual(identities);
@@ -165,19 +214,19 @@ describe('ChainEventPoller collection updates', () => {
     await poll();
     expect(seen).toHaveLength(1);
     expect(seen[0].eventIdentity).toBe(unpositioned);
-    now = 12_000;
+    now = 60_000;
     head = 201;
     await poll();
     expect(seen).toHaveLength(1);
     events[0] = { ...events[0], updateIdentity: positioned };
-    now = 24_000;
+    now = 120_000;
     head = 202;
     await poll();
     expect(seen).toHaveLength(2);
     expect(seen[0].eventIdentity).toBe(unpositioned);
     expect(seen[1].eventIdentity).toBe(positioned);
     expect(seen.map((info) => info.blockNumber)).toEqual([160, 160]);
-    now = 36_000;
+    now = 180_000;
     head = 203;
     await poll();
     expect(seen).toHaveLength(2);
@@ -202,17 +251,17 @@ describe('ChainEventPoller collection updates', () => {
     const poll = () => (poller as unknown as { poll(): Promise<void> }).poll();
     await poll();
     expect(seen).toEqual([oldIdentity]);
-    now = 12_000;
+    now = 60_000;
     head = 201;
     await poll();
     expect(seen).toEqual([oldIdentity]);
     events[0] = { ...events[0], updateIdentity: canonical };
-    now = 24_000;
+    now = 120_000;
     head = 202;
     await poll();
     expect(seen).toEqual([oldIdentity, canonical]);
     expect(seen[1]).toBe(canonical);
-    now = 36_000;
+    now = 180_000;
     head = 203;
     await poll();
     expect(seen).toEqual([oldIdentity, canonical]);
@@ -243,13 +292,13 @@ describe('ChainEventPoller collection updates', () => {
 
     await poll();
     expect(seen).toEqual(['0xold']);
-    now = 12_000;
+    now = 60_000;
     head = 201;
     await poll();
     expect(seen).toEqual(['0xold']);
 
     events.splice(0, 1, { ...oldFork, data: { ...oldFork.data, blockHash: '0xcanonical' } });
-    now = 24_000;
+    now = 120_000;
     head = 202;
     await poll();
     expect(seen).toEqual(['0xold', '0xcanonical']);
@@ -319,7 +368,7 @@ describe('ChainEventPoller collection updates', () => {
     expect(saveCalls).toEqual([]);
 
     // Still inside the lane's failure backoff: nothing is scanned.
-    now = 12_000;
+    now = 59_999;
     await poll();
     expect(calls).toBe(1);
 

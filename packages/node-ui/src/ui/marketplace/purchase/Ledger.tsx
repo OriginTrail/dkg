@@ -7,8 +7,9 @@ import React, { useState } from 'react';
 import { copy } from '../copy.generated.js';
 import { marketplaceApi, needsNodeAdmin } from '../api/client.js';
 import type { Call, CatalogAnswer, ReconciliationAnswer } from '../api/types.js';
-import { fmtCount, fmtHex, fmtTime, fmtTrac, modelName } from '../amounts.js';
+import { fmtCount, fmtHex, fmtTime, fmtTrac } from '../amounts.js';
 import { ErrorCard, sellerName, useLoad } from '../shared.js';
+import { nameIn } from '../parts/names.js';
 
 export function Reconciliation({ catalog, epoch }: { catalog: CatalogAnswer; epoch: number }): React.ReactElement {
   const [asked, setAsked] = useState(epoch);
@@ -33,7 +34,7 @@ export function Reconciliation({ catalog, epoch }: { catalog: CatalogAnswer; epo
 /** One epoch's reconciliation, loaded afresh for each epoch asked. */
 function ReconciledRows({ catalog, epoch }: { catalog: CatalogAnswer; epoch: number }): React.ReactElement {
   const r = useLoad<ReconciliationAnswer>(() => marketplaceApi.reconciliation(epoch));
-  const label = (id: string) => modelName(catalog.services.find((x) => x.serviceId === id)?.label ?? id);
+  const label = (id: string) => nameIn(catalog.services, id);
   const rows = r.data?.rows ?? [];
   const held = rows.reduce((s, x) => s + x.held.count, 0);
   const landed = rows.reduce((s, x) => s + x.landed.count, 0);
@@ -70,10 +71,11 @@ function ReconciledRows({ catalog, epoch }: { catalog: CatalogAnswer; epoch: num
 
 export function Activity({ catalog, calls, err }: { catalog: CatalogAnswer; calls: Call[] | null; err: unknown }): React.ReactElement {
   const [keyFilter, setKeyFilter] = useState<string | null>(null);
-  const label = (id: string) => modelName(catalog.services.find((x) => x.serviceId === id)?.label ?? id);
+  const label = (id: string) => nameIn(catalog.services, id);
   const all = calls ?? [];
   const keys = [...new Set(all.map((c) => c.keyId))];
   const shown = all.filter((c) => !keyFilter || c.keyId === keyFilter);
+  const isCall = (id: string) => catalog.services.find((x) => x.serviceId === id)?.serviceClass === 'query';
   return (
     <div className="ds-card mkt-card" data-testid="mkt-activity">
       <div className="mkt-mhead">
@@ -92,7 +94,7 @@ export function Activity({ catalog, calls, err }: { catalog: CatalogAnswer; call
               <td className="mkt-mono" data-copy="_data">{fmtTime(c.at)}</td>
               <td data-copy="_data">{label(c.serviceId)}</td>
               <td className="mkt-muted" data-copy="_data">{sellerName(c.seller)}</td>
-              <td data-copy="activity.units">{copy('activity.units', { n: c.units.toLocaleString('en-US'), trac: fmtTrac(c.value) })}</td>
+              <td data-copy="activity.units">{copy(isCall(c.serviceId) ? (c.units === 1 ? 'activity.units.call' : 'activity.units.calls') : 'activity.units', { n: c.units.toLocaleString('en-US'), trac: fmtTrac(c.value) })}</td>
               <td data-copy={`activity.state.${c.state}`}><Badge tone={c.state === 'missed' ? 'danger' : c.state === 'held' ? 'warning' : 'success'}>{copy(`activity.state.${c.state}`)}</Badge></td>
               <td className="mkt-muted mkt-mono" data-copy="_data">{c.keyId}</td>
             </tr>

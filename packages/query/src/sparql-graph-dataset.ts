@@ -21,6 +21,19 @@ import { isReadGraphPartitionGraph } from '@origintrail-official/dkg-storage';
 import { ScopedQueryViolationError } from './scoped-query-error.js';
 import { sparqlRewriteReady, sparqlRewriteUnsupported, type SparqlRewriteResult } from './sparql-rewrite-result.js';
 
+/** The distinct graphs actually placed by a successful dataset rewrite. */
+export interface GraphDatasetRewriteReady {
+  readonly kind: 'ready';
+  readonly value: PreparedSparqlQuery;
+  readonly routedGraphs: readonly string[];
+}
+export type GraphDatasetRewriteResult<Reason extends string> = GraphDatasetRewriteReady
+  | { readonly kind: 'unsupported'; readonly reason: Reason };
+
+export function graphDatasetRewriteReady(value: PreparedSparqlQuery, graphs: readonly string[]): GraphDatasetRewriteReady {
+  return { kind: 'ready', value, routedGraphs: [...new Set(graphs)] };
+}
+
 /** Complete policy for graph access, dataset scope, and ordered transformations. */
 export interface GraphDatasetPlan {
   readonly graphAccess: GraphAccessMode;
@@ -153,7 +166,7 @@ export function withDatasetClauses(
  * operands so OPTIONAL/UNION/NOT EXISTS retain their surrounding solutions;
  * graphless per-graph routes have no operand to evaluate, including pure VALUES.
  */
-export function applyEmptyGraphDataset(scope: PreparedSparqlQuery, absentGraph: string): SparqlRewriteResult<PreparedSparqlQuery, 'missing-where'> {
+export function applyEmptyGraphDataset(scope: PreparedSparqlQuery, absentGraph: string): GraphDatasetRewriteResult<'missing-where'> {
   let empty = scope.hasGraphClause ? emptyCallerGraphOperands(scope) : scope;
   if (!scope.hasGraphClause && scope.where) {
     const { openEnd, close } = scope.where;
@@ -162,7 +175,7 @@ export function applyEmptyGraphDataset(scope: PreparedSparqlQuery, absentGraph: 
     empty = transitionGraphScope(scope, `${scope.source.slice(0, openEnd)} { SELECT * WHERE { FILTER(false) { ${scope.source.slice(openEnd, close)} } } } ${scope.source.slice(close)}`);
   }
   const source = withDatasetClauses(empty, [absentGraph], 'FROM');
-  return source === null ? sparqlRewriteUnsupported('missing-where') : sparqlRewriteReady(transitionGraphScope(empty, source));
+  return source === null ? sparqlRewriteUnsupported('missing-where') : graphDatasetRewriteReady(transitionGraphScope(empty, source), []);
 }
 
 /**
@@ -175,7 +188,7 @@ export function applyGraphDataset<Reason extends string>(
   graphs: readonly string[],
   engine: SparqlEngineFamily | null,
   rewrite: (access: GraphAccessMode) => SparqlRewriteResult<PreparedSparqlQuery, Reason>,
-): SparqlRewriteResult<PreparedSparqlQuery, Reason | 'missing-where'> {
+): GraphDatasetRewriteResult<Reason | 'missing-where'> {
   // The last check before a caller's scoped read reaches the store: whatever built
   // these graphs, none of them is in a read-graph partition.
   if (graphs.some(isReadGraphPartitionGraph)) {
@@ -197,7 +210,7 @@ export function applyGraphDataset<Reason extends string>(
   }
   const source = withDatasetClauses(rewritten, graphs, plan.datasetClauses);
   if (source === null) return sparqlRewriteUnsupported('missing-where');
-  return sparqlRewriteReady(transitionGraphScope(rewritten, source));
+  return graphDatasetRewriteReady(transitionGraphScope(rewritten, source), graphs);
 }
 
 /** Isolate caller assignments without adding a triple requirement to GRAPH blocks. */

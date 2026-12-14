@@ -1,4 +1,5 @@
 import { PublicSnapshotSessionMethods } from '../src/public-snapshot-session.js';
+import { vmReconcilePausesFor } from '../src/internal/vm-reconcile-pauses.js';
 import { LifecycleSyncMethods } from '../src/dkg-agent-lifecycle.js';
 import { DKGAgentBase } from '../src/dkg-agent-base.js';
 import * as exactRecovery from '../src/exact-recovery-execution.js';
@@ -20,6 +21,7 @@ import { sealPublicGraphSnapshot, MockChainAdapter } from '@origintrail-official
 import { DKGAgent } from '../src/dkg-agent.js';
 import type { ContextGraphSubscriptionRecord } from '../src/dkg-agent-types.js';
 import { PublicSnapshotMethods } from '../src/dkg-agent-public-snapshot.js';
+import { SwmHostModeMethods } from '../src/dkg-agent-swm-host.js';
 
 const graph = 'snapshot-ownership';
 const request = { contextGraphId: graph, onChainId: '1', trustedCorePeerIds: ['core'] };
@@ -51,6 +53,70 @@ function fixture() {
 }
 const run = (a: any, mode: 'core-cache' | 'rpc-only') => PublicSnapshotMethods.prototype.syncPublicGraphSnapshot.call(a, {...request, mode});
 describe('public snapshot job ownership', () => {
+  it('waits for admitted VM recovery before reading, then resumes queued recovery', async () => {
+    const { a } = fixture(), pauses = vmReconcilePausesFor(a);
+    pauses.started(graph);
+    const job = run(a, 'rpc-only');
+    await new Promise(resolve => setImmediate(resolve));
+    expect(pauses.isPaused(graph)).toBe(true);
+    expect(a.chain.readPublicGraphSnapshot).not.toHaveBeenCalled();
+    pauses.finished(graph);
+    await expect(job).resolves.toMatchObject({ assets: 0, current: true });
+    expect(pauses.isPaused(graph)).toBe(false);
+  });
+
+  it('rejects a rebind during the drain wait before reading or importing', async () => {
+    const { a, invalidate } = fixture(), pauses = vmReconcilePausesFor(a);
+    pauses.started(graph);
+    const job = run(a, 'rpc-only'), rejected = expect(job).rejects.toThrow('ownership');
+    await new Promise(resolve => setImmediate(resolve));
+    invalidate(); pauses.finished(graph); await rejected;
+    expect(a.chain.readPublicGraphSnapshot).not.toHaveBeenCalled();
+    expect(a.store.insert).not.toHaveBeenCalled();
+    expect(pauses.isPaused(graph)).toBe(false);
+  });
+
+  it('holds the production VM scheduler for the job, then runs its queued pass', async () => {
+    const { a } = fixture(), order: string[] = [];
+    const tick = () => new Promise(resolve => setImmediate(resolve));
+    let finishPass = () => {}, openReads = () => {};
+    const reads = new Promise<void>(resolve => { openReads = resolve; });
+    a.vmReconcileRuntimeReady = true;
+    a.ensureVmReconcileScheduling = SwmHostModeMethods.prototype.ensureVmReconcileScheduling;
+    a.executeVmReconcileForCg = vi.fn(async (_id: string, source: string) => {
+      order.push(`${source} pass`);
+      if (source === 'live') await new Promise<void>(resolve => { finishPass = resolve; });
+      return source;
+    });
+    // The job reads the snapshot more than once; every read waits until the test opens them.
+    a.chain.readPublicGraphSnapshot.mockImplementation(async () => {
+      order.push('snapshot read');
+      await reads;
+      return snapshot();
+    });
+    const pass = (source: 'live' | 'manual') => SwmHostModeMethods.prototype.runVmReconcileForCg.call(a, graph, source);
+    try {
+      // An automatic pass is admitted, then the job starts and an operator asks for a fresh pass.
+      const admitted = pass('live');
+      await tick();
+      const job = run(a, 'rpc-only');
+      await tick();
+      const queued = pass('manual');
+      await tick();
+      expect(order).toEqual(['live pass']);
+      finishPass();
+      await expect(admitted).resolves.toBe('live');
+      await vi.waitFor(() => expect(order).toEqual(['live pass', 'snapshot read']));
+      await tick();
+      expect(order).not.toContain('manual pass');
+      openReads();
+      await expect(job).resolves.toMatchObject({ assets: 0, current: true });
+      await expect(queued).resolves.toBe('manual');
+      expect(order.filter(event => event !== 'snapshot read')).toEqual(['live pass', 'manual pass']);
+      expect(order.at(-1)).toBe('manual pass');
+    } finally { finishPass(); openReads(); await a.vmReconcileScheduling?.close(); }
+  });
+
   it.each(['clear', 'unsubscribe-resubscribe'] as const)('a same-tick %s retires an already-active snapshot owner', async action => {
     const chain = new MockChainAdapter();
     Object.defineProperties(chain, { chainId: { value: 'evm:31337' }, deploymentId: { value: 'test' } });

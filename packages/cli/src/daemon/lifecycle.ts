@@ -1,3 +1,4 @@
+import { migrateLegacyContextGraphReadiness } from '../context-graph-readiness-migration.js';
 import { getBoundListenMultiaddrs } from './bound-listen-addresses.js';
 import { PublicCheckpointStartup } from './public-checkpoint-startup.js';
 import { apiBindRefusal } from './api-bind-guard.js';
@@ -11,10 +12,7 @@ import { buildCoreChainCacheConfig } from './core-chain-cache-config.js';
 // imported here purely so `createServer` can wire it up.
 
 import { resolveDaemonPromoteQueueConfig } from './promote-queue-config.js';
-import {
-  createServer,
-  type IncomingMessage,
-} from "node:http";
+import { createServer, type IncomingMessage } from "node:http";
 import { createHash, randomUUID } from "node:crypto";
 import {
   buildContextGraphDeclarationsSparql,
@@ -181,6 +179,7 @@ import {
   exitAfterFatalLogDrain,
   startDaemonLogController,
   type DaemonLogExporterStartResult,
+  startupFailureCleanup,
 } from './log-lifecycle.js';
 import { startDaemonLogFileWriter } from './daemon-log-file-writer.js';
 import {
@@ -216,15 +215,16 @@ import { createContextGraphJoinPolicyStore } from './join-policy-store.js';
 
 import { createAdmissionRecoveryCapabilityProbe, createInitialPublisherState, createPublicSnapshotStore, createPublisherControlFromStore, startPublisherRuntimeWithOutcome, type PublisherState } from '../publisher-runner.js';
 import { backfillVmPublishIntentIndexOnBoot } from './vm-publish-intent-backfill.js';
+import { runPublisherStartupWithRetry } from './publisher-startup-retry.js';
 import { createCatchupRunner, type CatchupJobResult, type CatchupRunner } from '../catchup-runner.js';
 import {
-  migrateLegacyContextGraphReadiness,
   reconcileConfiguredContextGraphMetadata,
   registerProjectSyncedReadinessPersistence,
   writeContextGraphReadiness,
   type ContextGraphReadinessStore,
 } from '../context-graph-readiness.js';
 import { registerJoinMetadataEmptyVmSettlement } from '../context-graph-empty-vm-readiness.js';
+import { recoverApprovedMemberReadinessAtStartup } from '../context-graph-empty-vm-startup.js';
 import { startActivationCatchups } from './context-graph-activation-catchup.js';
 import { cancelContextGraphReadinessRepeats } from './context-graph-readiness-repeat.js';
 import { endContextGraphWriteReadinessWaits } from './context-graph-write-readiness.js';
@@ -234,7 +234,8 @@ import { startContextGraphCatchupProgress } from './context-graph-catchup-progre
 import { observeShareConnections } from './share-connection-timing.js';
 import { beginAsyncAdmissionTrace } from './async-admission-trace.js';
 import { authenticateHttpRequest, canAdministerNode, loadTokens } from '../auth.js';
-import { AGENT_HTTP_HEADERS, isKnownAgentKeySigner, normalizeOperatorAgentAddresses } from '../agent-http-auth.js';
+import { isKnownAgentKeySigner, normalizeOperatorAgentAddresses } from '../agent-http-auth.js';
+import { answerRequestOriginRules } from './request-origin-guard.js';
 import { SqliteAgentHttpNonceStore } from '../agent-http-nonce-store.js';
 import { ExtractionPipelineRegistry } from '@origintrail-official/dkg-core';
 import { MarkItDownConverter, isMarkItDownAvailable, extractFromMarkdown, extractWithLlm } from '../extraction/index.js';
@@ -1144,7 +1145,7 @@ export async function runDaemonInner(
   startedAt: number,
   shutdownPolicy: ShutdownPolicy,
 ): Promise<void> {
-  let cleanupOwnedStartupResources: (() => Promise<void>) | undefined;
+  let cleanupOwnedStartupResources: ((error: unknown) => Promise<void>) | undefined;
   try {
     await runDaemonInnerWithStartupOwnership(
       foreground,
@@ -1154,7 +1155,7 @@ export async function runDaemonInner(
       shutdownPolicy,
     );
   } catch (error) {
-    await cleanupOwnedStartupResources?.();
+    await cleanupOwnedStartupResources?.(error);
     throw error;
   }
 }
@@ -1163,7 +1164,7 @@ async function runDaemonInnerWithStartupOwnership(
   foreground: boolean,
   config: Awaited<ReturnType<typeof loadConfig>>,
   startedAt: number,
-  registerStartupFailureCleanup: (cleanup: () => Promise<void>) => void,
+  registerStartupFailureCleanup: (cleanup: (error: unknown) => Promise<void>) => void,
   shutdownPolicy: ShutdownPolicy,
 ): Promise<void> {
   // Snapshot peers supply authority-bearing state. Validate explicit operator
@@ -1257,7 +1258,7 @@ async function runDaemonInnerWithStartupOwnership(
     detachDaemonLogTee();
     await daemonLogFileWriter.shutdown();
   })();
-  registerStartupFailureCleanup(cleanupStartup);
+  registerStartupFailureCleanup(startupFailureCleanup(log, cleanupStartup));
 
   function log(msg: string) {
     const line = `[${new Date().toISOString()}] ${msg}`;
@@ -2267,25 +2268,22 @@ async function runDaemonInnerWithStartupOwnership(
     log(`CHAT IN  [${shortId(senderPeerId)}]${cgTag}: ${text}`);
   });
 
-  // Register before network startup. A queued join approval can arrive as
-  // soon as the messenger is live, before the later UI/SSE listeners are
-  // installed, and its automatic catch-up proof must survive restart.
+  // Register before network startup: approvals can arrive as soon as the messenger is live.
   registerProjectSyncedReadinessPersistence({
     agent,
     store: dashDb,
     log,
   });
-  // The same holds for the metadata a join approval fetches: it can arrive
-  // after the member's own subscribe call has finished its readiness attempts.
+  // Metadata may arrive after subscribe-time readiness attempts finish.
   registerJoinMetadataEmptyVmSettlement({ agent, dashboard: dashDb, log });
 
   await agent.start();
+  void recoverApprovedMemberReadinessAtStartup({ agent, dashboard: dashDb, log })
+    .catch((error) => log(`[warn] Startup approved-member readiness recovery failed: ${String(error)}`));
   if (checkpointStartup) {
     const coverage = await checkpointStartup.complete();
     log(`[bootstrap] Current public coverage: ${coverage.committed}/${coverage.assets}`);
   }
-
-
   const localLlm = createDaemonLocalLlmService({
     dkgHome: dkgDir(), cwd: process.cwd(),
     stderr: (line) => log(`[dkg-mcp] ${line}`),
@@ -2346,6 +2344,7 @@ async function runDaemonInnerWithStartupOwnership(
   // the seller. A part that fails to start is logged and stays off; the node boots on.
   const { marketplace, marketplaceGateway, marketplaceSeller } = await startMarketplace({
     config, network, agent, wallets: evmSigning.addresses.wallets.map((w) => w.address), dataDir: dkgDir(), dashDb, log,
+    graphComputer: { runtime: () => semanticRuntimeHost, config: () => config.semanticRuntime },
   });
 
   // Classify configured graphs before migrating legacy readiness. Explicit
@@ -2519,8 +2518,13 @@ async function runDaemonInnerWithStartupOwnership(
 
     publisherStartupTimer = setTimeout(() => {
       if (publisherStartupController.signal.aborted) return;
-      publisherStartup = (async () => {
-        const outcome = await startPublisherRuntimeWithOutcome({
+      // A chain-unavailable failure is retried with capped backoff (state stays `publisher_starting`);
+      // shutdown's abort ends the retries, and a runtime that starts after it is stopped.
+      publisherStartup = runPublisherStartupWithRetry({
+        signal: publisherStartupController.signal,
+        log,
+        setState: (outcome) => { publisherState = outcome; },
+        start: () => startPublisherRuntimeWithOutcome({
           dataDir: dkgDir(),
           config,
           store: agent.store,
@@ -2540,19 +2544,8 @@ async function runDaemonInnerWithStartupOwnership(
           publicSnapshotStore,
           log,
           startupSignal: publisherStartupController.signal,
-        });
-        if (publisherStartupController.signal.aborted) {
-          await outcome.runtime?.stop();
-          return;
-        }
-        publisherState = outcome;
-        if (!outcome.availability.available
-          && outcome.availability.reason === 'publisher_startup_failed'
-          && 'error' in outcome) {
-          const err = outcome.error as any;
-          log(`Async publisher startup failed: ${err?.message ?? String(err)}`);
-        }
-      })().catch((error) => {
+        }),
+      }).catch((error) => {
         log(`Publisher startup cleanup error: ${error instanceof Error ? error.message : String(error)}`);
       });
     }, 0);
@@ -3507,22 +3500,8 @@ async function runDaemonInnerWithStartupOwnership(
       // (admitRequest registers slot release on the response's `close` event —
       // covers streaming/plugin responses; nothing to release here.)
 
-      // CORS preflight
-      if (req.method === "OPTIONS") {
-        if (!reqCorsOrigin && corsAllowed !== "*") {
-          res.writeHead(403).end();
-          return;
-        }
-        res.writeHead(204, {
-          ...(reqCorsOrigin
-            ? { "Access-Control-Allow-Origin": reqCorsOrigin }
-            : {}),
-          "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-          "Access-Control-Allow-Headers": AGENT_HTTP_HEADERS,
-        });
-        res.end();
-        return;
-      }
+      // CORS preflight, and the Origin and Host rules (request-origin-guard.ts)
+      if (answerRequestOriginRules(req, res, { allowlist: corsAllowed, authEnabled, corsOrigin: reqCorsOrigin })) return;
 
       // Auth guard — rejects with 401 if token is invalid/missing
       const authentication = await authenticateHttpRequest({
@@ -3780,7 +3759,7 @@ async function runDaemonInnerWithStartupOwnership(
       state: daemonState, publisherControl: publisherState.runtime?.control,
       removeApiPort,
       log,
-      endShareAdmissionWaits: () => agent.endLegacySwmShareAdmissionWaits(),
+      beginAgentShutdown: () => agent.beginShutdown(),
       endWriteReadinessWaits: endContextGraphWriteReadinessWaits,
       stopCatchupTriggers,
       endCpuProfile: () => daemonCpuProfiles.end(),

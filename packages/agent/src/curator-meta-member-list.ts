@@ -42,6 +42,15 @@ export const ACCESS_ROW_ROOT_PREDICATES: ReadonlySet<string> = new Set([
   DKG_ONTOLOGY.DKG_PARTICIPANT_IDENTITY_ID,
 ]);
 
+/** Include delegations that retain only timestamps after an interrupted write. */
+export const DELEGATION_SUBJECT_PREDICATES: readonly string[] = Object.freeze([
+  DKG_ONTOLOGY.DKG_DELEGATION_AGENT,
+  DKG_ONTOLOGY.DKG_DELEGATION_ISSUED_AT,
+  DKG_ONTOLOGY.DKG_DELEGATION_EXPIRES_AT,
+  DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_PEER,
+  DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_KEY,
+]);
+
 /** The subject prefix of a graph's agent delegations. */
 export function memberDelegationPrefix(contextGraphId: string): string {
   return `did:dkg:agent-delegation:${contextGraphId}:`;
@@ -137,13 +146,7 @@ export function replaceCuratorMetaProjectionSparql(
   // of all KA lifecycle metadata. Even a damaged one-field delegation is found;
   // all its extension rows are removed with it. An unknown-only orphan cannot
   // grant access and is outside the authoritative delegation projection.
-  const anchors = [
-    DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_PEER,
-    DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_KEY,
-    DKG_ONTOLOGY.DKG_DELEGATION_ISSUED_AT,
-    DKG_ONTOLOGY.DKG_DELEGATION_EXPIRES_AT,
-    DKG_ONTOLOGY.DKG_DELEGATION_AGENT,
-  ].map(predicate => `<${assertSafeIri(predicate)}>`).join(' ');
+  const anchors = DELEGATION_SUBJECT_PREDICATES.map(predicate => `<${assertSafeIri(predicate)}>`).join(' ');
   // sparql-scan-allow: R4 -- subjects are bound to the CG root or indexed delegation-predicate matches; unrelated KA metadata is never enumerated.
   return selectiveReplacement(metaGraph, snapshot, `
       { SELECT DISTINCT ?staleSubject ?stalePredicate ?staleObject WHERE {
