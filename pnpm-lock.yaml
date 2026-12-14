@@ -1486,18 +1486,21 @@ importers:
       cross-env:
         specifier: ^10.1.0
         version: 10.1.0
-      esbuild:
-        specifier: 0.25.12
-        version: 0.25.12
       entities:
         specifier: ^7.0.1
         version: 7.0.1
+      esbuild:
+        specifier: 0.25.12
+        version: 0.25.12
       happy-dom:
         specifier: 20.8.9
         version: 20.8.9(bufferutil@4.1.0)(utf-8-validate@5.0.10)
       postcss:
         specifier: ^8.5.15
         version: 8.5.15
+      postcss-selector-parser:
+        specifier: ^7.2.1
+        version: 7.2.1
       react:
         specifier: ^19
         version: 19.2.4
@@ -7666,6 +7669,10 @@ packages:
         optional: true
       yaml:
         optional: true
+
+  postcss-selector-parser@7.2.1:
+    resolution: {integrity: sha512-GwxlMgTTXwIom+ebC7an3k6RaJDwklRQQnfiXsLPGicu8FYV/k/+1/9YY2OU2+r938H2t4X0TDxoif+HP2rjzQ==}
+    engines: {node: '>=4'}
 
   postcss@8.5.15:
     resolution: {integrity: sha512-FfR8sjd4em2T6fb3I2MwAJU7HWVMr9zba+enmQeeWFfCbm+UOC/0X4DS8XtpUTMwWMGbjKYP7xjfNekzyGmB3A==}
@@ -15597,6 +15604,10 @@ snapshots:
       postcss: 8.5.15
       tsx: 4.21.0
       yaml: 2.9.0
+
+  postcss-selector-parser@7.2.1:
+    dependencies:
+      util-deprecate: 1.0.2
 
   postcss@8.5.15:
     dependencies:

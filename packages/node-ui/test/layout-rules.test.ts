@@ -133,6 +133,20 @@ describe('layout rules catch the mistake they are for', () => {
     expect(ids(cardPadding(page('<div className="x"><div className="ds-card offer" /></div>', '.x :is(.row, .offer) { padding: var(--space-24); }')))).toHaveLength(1);
   });
 
+  it('keeps what a :not() rules out, even around :is() and :where()', () => {
+    const css = '.offer:not(:is(.flush, .compact)) { padding: var(--space-24); }';
+    expect(ids(cardPadding(page('<div className="ds-card offer flush" />', css)))).toEqual([]);
+    expect(ids(cardPadding(page('<div className="ds-card offer" />', css)))).toHaveLength(1);
+    expect(ids(cardPadding(page('<div className="ds-card offer compact" />', '.offer:where(:not(.compact)) { padding: var(--space-24); }')))).toEqual([]);
+    // A :not() that names no class, such as a state, doesn't rule the card out.
+    expect(ids(cardPadding(page('<div className="ds-card offer" />', '.offer:not(:hover) { padding: var(--space-24); }')))).toHaveLength(1);
+  });
+
+  it('a card in only one of a selector list', () => {
+    expect(ids(cardPadding(page('<div className="ds-card offer" />', '.row, .other .offer, .offer.big { padding: var(--space-24); }')))).toEqual([]);
+    expect(ids(cardPadding(page('<div className="ds-card offer" />', '.row, .offer { padding: var(--space-24); }')))).toHaveLength(1);
+  });
+
   it('a table without the shared look', () => {
     expect(ids(tables(page('<table className="rows" /><table className="data-table rows" />')))).toEqual(['page.tsx: <table rows>']);
   });

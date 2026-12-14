@@ -3,6 +3,7 @@
 // it doesn't, because a card's padding is --pad-card. test/layout-rules.test.ts runs these
 // over the UI and over deliberate mistakes.
 import postcss from 'postcss';
+import selectorParser from 'postcss-selector-parser';
 import ts from 'typescript';
 import { isSharedButton } from '../../scripts/design-core.mjs';
 import { classNames, parseTsx, tagName, walkJsx, type Jsx } from '../../scripts/jsx.mjs';
@@ -33,40 +34,59 @@ function cssRules(sources: Source[]): Rule[] {
   return out;
 }
 
-/** One element's part of a selector: the classes it must have, and those it must not. */
-interface Compound { has: string[]; not: string[] }
+/**
+ * A selector, read by postcss-selector-parser: its alternatives, each a list of compounds
+ * (one element's part of it), the styled element last. Combinators only separate them.
+ */
+const parseSelector = (text: string): Selector => {
+  try { return selectorParser().astSync(text); } catch { return selectorParser().astSync('*'); }
+};
+type Selector = ReturnType<ReturnType<typeof selectorParser>['astSync']>;
+type Complex = Selector['nodes'][number];
+type Part = Complex['nodes'][number];
 
-/** Splits at `at` outside brackets. */
-function splitTop(text: string, at: RegExp): string[] {
-  const parts = ['']; let depth = 0;
-  for (const ch of text) {
-    if (ch === ')' || ch === ']') depth--;
-    if (!depth && at.test(ch)) parts.push('');
-    else parts[parts.length - 1] += ch;
-    if (ch === '(' || ch === '[') depth++;
+/** A complex selector's compounds, each the nodes between two combinators. */
+function compoundsOf(complex: Complex): Part[][] {
+  const out: Part[][] = [[]];
+  for (const node of complex.nodes) {
+    if (node.type === 'combinator') out.push([]);
+    else out[out.length - 1]!.push(node);
   }
-  return parts;
+  return out.filter((c) => c.length);
 }
 
-/** A selector with each :is() and :where() written out, one selector per choice. */
-function choices(selector: string): string[] {
-  const open = /:(?:is|where)\(/.exec(selector);
-  if (!open) return [selector];
-  const start = open.index + open[0].length;
-  let end = start;
-  for (let depth = 1; end < selector.length; end++) {
-    if (selector[end] === '(') depth++;
-    else if (selector[end] === ')' && --depth === 0) break;
-  }
-  return splitTop(selector.slice(start, end), /,/).flatMap((c) => choices(selector.slice(0, open.index) + c.trim() + selector.slice(end + 1)));
+const pseudoName = (node: Part) => (node.type === 'pseudo' ? node.value.toLowerCase() : '');
+/** The selectors inside a :is(), :where() or :not(). */
+const inner = (node: Part) => (node.type === 'pseudo' ? (node.nodes as Complex[]) : []);
+
+/** Whether a compound names a class, itself or in a :is() or :where(), so it can only style elements that have it. */
+function namesClass(compound: Part[]): boolean {
+  return compound.some((n) => n.type === 'class'
+    || ([':is', ':where'].includes(pseudoName(n)) && inner(n).some((c) => compoundsOf(c).at(-1) && namesClass(compoundsOf(c).at(-1)!))));
 }
 
-/** A selector's parts, the styled element last. What's inside :has() is about other elements, so it's left out. */
-function compounds(selector: string): Compound[] {
-  return splitTop(selector, /[\s>+~]/).filter(Boolean).map((part) => {
-    const not = [...part.matchAll(/:not\(([^)]*)\)/g)].flatMap((m) => /^\.[\w-]+$/.test(m[1]!) ? [m[1]!.slice(1)] : []);
-    return { has: [...part.replace(/:[\w-]+\([^)]*\)/g, '').matchAll(/\.([\w-]+)/g)].map((m) => m[1]!), not };
+/**
+ * Whether a compound can style an element with these classes. A part counts by its classes:
+ * tags, states and attributes are ignored, and so is what's inside :has(), which is about
+ * other elements. :is() and :where() need one of their selectors; :not() rules out an element
+ * one of its selectors matches, when that selector names a class. Around the element (`isOwn`
+ * false), :not() is ignored, since the classes there come from every element around it.
+ */
+function compoundMatches(compound: Part[], classes: ReadonlySet<string>, around: ReadonlySet<string>, isOwn: boolean): boolean {
+  return compound.every((n) => {
+    if (n.type === 'class') return classes.has(n.value);
+    const name = pseudoName(n);
+    if (name === ':is' || name === ':where') return inner(n).some((c) => complexMatches(c, classes, around));
+    if (name === ':not') return !isOwn || !inner(n).some((c) => namesClass(compoundsOf(c).at(-1) ?? []) && complexMatches(c, classes, around));
+    return true;
   });
+}
+
+/** A complex selector: its last compound on the element, every compound before it on what's around it. */
+function complexMatches(complex: Complex, classes: ReadonlySet<string>, around: ReadonlySet<string>): boolean {
+  const parts = compoundsOf(complex);
+  const own = parts.pop();
+  return !!own && compoundMatches(own, classes, around, true) && parts.every((part) => compoundMatches(part, around, around, false));
 }
 
 /** What the app puts around every view, always in another file: the theme and the centre panel. */
@@ -75,16 +95,15 @@ const AROUND_EVERY_VIEW = ['light', 'v10-center-content'];
 /**
  * Whether a selector styles this element, from the selector and the element alone: its
  * last part by the classes on the element, and every part before it by the classes on the
- * elements around it in its file. A part counts by its classes: tags, states and
- * attributes are ignored, and so is whether it's a direct child. A place that only another
- * file names doesn't count, except what's around every view.
+ * elements around it in its file. A part counts by its classes (compoundMatches says how),
+ * and whether it's a direct child is ignored. A place that only another file names doesn't
+ * count, except what's around every view.
  */
 function styles(selector: string, e: Element): boolean {
-  return choices(selector).some((choice) => {
-    const parts = compounds(choice);
-    const own = parts.pop();
-    return !!own?.has.length && own.has.every((c) => e.classes.includes(c)) && !own.not.some((c) => e.classes.includes(c))
-      && parts.every((part) => part.has.every((c) => e.around.has(c)));
+  const classes = new Set(e.classes);
+  return parseSelector(selector).nodes.some((complex) => {
+    const own = compoundsOf(complex).at(-1);
+    return !!own && namesClass(own) && complexMatches(complex, classes, e.around);
   });
 }
 
