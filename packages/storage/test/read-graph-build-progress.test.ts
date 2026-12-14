@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -43,6 +43,11 @@ import {
 import { startReadGraphs } from '../src/read-graph/startup.js';
 import { StoreOperationTimeoutError } from '../src/store-operation-timeout.js';
 import type { TripleStore, UpdateOptions } from '../src/triple-store.js';
+import {
+  READ_GRAPH_WORKING_MEMORY_IDENTITY_FILE,
+  installWorkingMemoryIdentity,
+  type WorkingMemoryNodeIdentity,
+} from '../src/read-graph/working-memory-identity.js';
 import { copiedGraphs } from './helpers/read-graph-build-resume.js';
 import { AGENT, isLayerMember, layerFixture, q, readyRow, type LayerFixture } from './helpers/read-graph-layer-conformance.js';
 import { PlanningOxigraphStore } from './helpers/read-graph-planning-store.js';
@@ -545,5 +550,95 @@ describe('a start-up after a build an earlier process left', () => {
     await startReadGraphs(restart(adapter).store, { dataDir, maintains: ours(fixture), log: (line) => logs.push(line) });
     expect(logs).toContain('Read-graph builds could not go on from their progress (connection reset); they start over');
     expect(await storedRows(adapter)).toEqual({ [wholeVm]: `dirty@${stopped.generation + 1}` });
+  });
+});
+
+describe('a start-up after a working-memory build an earlier process left', () => {
+  const PEER = 'peer-1';
+  const OTHER = `0x${'cd'.repeat(20)}`;
+  const ours = (fixture: LayerFixture) => (key: ReadGraphKey) => key.scope.contextGraphId === fixture.contextGraphId;
+  const resumedLine = '1 read-graph build(s) an earlier process left go on where they stopped';
+
+  /**
+   * AGENT's working-memory read graph, built under `identity`, which the data directory records, and stopped at copy
+   * batch `failing`. It copies AGENT's own drafts `/5`, `/w10` … `/w12`, then, where the identity gives AGENT the peer
+   * ID's drafts, the peer's `/p0` and `/p1`.
+   */
+  async function stoppedWorkingMemoryBuild(identity: WorkingMemoryNodeIdentity, failing: number) {
+    const opened = await open();
+    const { adapter, fixture, context } = opened;
+    const own = ['5', 'w10', 'w11', 'w12'].map((name) => `${fixture.root}/_working_memory/${AGENT}/${name}`);
+    const peers = ['p0', 'p1'].map((name) => `${fixture.root}/_working_memory/${PEER}/${name}`);
+    await adapter.insert([...own.slice(1), ...peers].map((graph, i) => q(`urn:s:wm${i}`, `"wm${i}"`, graph)));
+    expect(await installWorkingMemoryIdentity(context, identity)).toEqual({ marked: [], recorded: true });
+    const wm = fixture.keys[3]!;
+    const agentWm = fixture.readGraphs.agentWm;
+    let copies = 0;
+    adapter.onUpdate = (sparql) => {
+      if (copiedGraphs(sparql) !== undefined && (copies += 1) === failing) throw new Error('connection reset');
+    };
+    await expect(buildReadGraph(context, wm)).rejects.toThrow('connection reset');
+    adapter.onUpdate = undefined;
+    const stopped = (await readStoredReadGraphRow(adapter, agentWm)).row!;
+    expect(stopped.state).toBe('building');
+    const members = identity.peerId === undefined ? own : [...own, ...peers];
+    expect(await readStoredReadGraphBuildProgress(adapter, agentWm)).toMatchObject({ generation: stopped.generation, constants: 0, after: members[failing - 2] });
+    return { ...opened, wm, agentWm, stopped, own, peers };
+  }
+
+  it('starts the build over without a readable identity record, even under the same membership', async () => {
+    // With no peer ID, AGENT owns only its own drafts, as under the rule a start-up without a record keeps.
+    const records: Record<string, (path: string) => void> = {
+      'no record': (path) => rmSync(path),
+      'an unreadable record': (path) => writeFileSync(path, '{'),
+    };
+    for (const [name, spoil] of Object.entries(records)) {
+      const { adapter, fixture, dataDir, wm, agentWm, stopped, own } = await stoppedWorkingMemoryBuild({ defaultAgentAddress: AGENT }, 3);
+      spoil(join(dataDir, READ_GRAPH_WORKING_MEMORY_IDENTITY_FILE));
+      const next = restart(adapter);
+      const logs: string[] = [];
+      await startReadGraphs(next.store, { dataDir, maintains: ours(fixture), log: (line) => logs.push(line) });
+      expect(logs, name).not.toContain(resumedLine);
+      expect(await storedRows(adapter), name).toEqual({ [agentWm]: `dirty@${stopped.generation + 1}` });
+      const sent = watchCopies(adapter);
+      const result = await buildReadGraph({ store: next.store, dataDir, batching: BATCHING }, wm);
+      expect(result, name).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+      expect(result.resumed, name).toBeUndefined();
+      expect(sent, name).toEqual(own);
+      await expectUnion(adapter, next.layer, next.store, fixture, wm);
+    }
+  });
+
+  it('lets the build go on under the identity the data directory records, which the agent then installs again', async () => {
+    const identity = { defaultAgentAddress: AGENT, peerId: PEER };
+    const { adapter, fixture, dataDir, wm, agentWm, stopped, peers } = await stoppedWorkingMemoryBuild(identity, 6);
+    const next = restart(adapter);
+    const logs: string[] = [];
+    await startReadGraphs(next.store, { dataDir, maintains: ours(fixture), log: (line) => logs.push(line) });
+    expect(logs).toContain(resumedLine);
+    expect(await storedRows(adapter)).toEqual({ [agentWm]: `rebuilding@${stopped.generation + 2}` });
+    expect(await installWorkingMemoryIdentity({ store: next.store, dataDir }, identity)).toEqual({ marked: [], recorded: true });
+    const sent = watchCopies(adapter);
+    const result = await buildReadGraph({ store: next.store, dataDir, batching: BATCHING }, wm);
+    expect(result).toMatchObject({ outcome: 'done', resumed: 5, row: { state: 'ready', generation: stopped.generation + 4 } });
+    expect(sent).toEqual([peers[1]]);
+    await expectUnion(adapter, next.layer, next.store, fixture, wm);
+  });
+
+  it('starts the build over once the agent installs an identity that gives the peer ID\'s drafts to another agent', async () => {
+    const { adapter, fixture, dataDir, wm, agentWm, stopped, own } = await stoppedWorkingMemoryBuild({ defaultAgentAddress: AGENT, peerId: PEER }, 6);
+    const next = restart(adapter);
+    await startReadGraphs(next.store, { dataDir, maintains: ours(fixture) });
+    expect(await storedRows(adapter)).toEqual({ [agentWm]: `rebuilding@${stopped.generation + 2}` });
+    // The read graph holds the peer's `/p0`, which is no longer AGENT's: the mark moves the row past its record.
+    expect(await installWorkingMemoryIdentity({ store: next.store, dataDir }, { defaultAgentAddress: OTHER, peerId: PEER }))
+      .toEqual({ marked: [agentWm], recorded: true });
+    expect(await storedRows(adapter)).toEqual({ [agentWm]: `dirty@${stopped.generation + 3}` });
+    const sent = watchCopies(adapter);
+    const result = await buildReadGraph({ store: next.store, dataDir, batching: BATCHING }, wm);
+    expect(result).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+    expect(result.resumed).toBeUndefined();
+    expect(sent).toEqual(own);
+    await expectUnion(adapter, next.layer, next.store, fixture, wm);
   });
 });
