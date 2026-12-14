@@ -15,6 +15,9 @@
 //   - the curve mirrors the 10.0.8 booking epoch by epoch: a spend of a
 //     window's whole base moves exactly what the schedule put in each of
 //     its epochs, in every window of the lock, the last with the dust;
+//   - the schedule books a treasury fee only while a treasury recipient is
+//     wired; with none, as on every chain, the whole base is the staker pool's,
+//     so spending it on services takes no epoch past its pool;
 //   - rounding: a window spent in awkward pieces moves no more than the
 //     booking put in its first and middle epochs, at most a few wei a spend
 //     more in its last, and exactly what was spent;
@@ -41,7 +44,7 @@ import { ContractTransactionReceipt } from 'ethers';
 import hre from 'hardhat';
 
 import { PublishingConvictionScheduleHarness, ServiceSpendingStorage } from '../typechain';
-import { eventsOf, poolCredits } from './helpers/account-stack';
+import { STAKER_SHARD_ID, TREASURY_SHARD_ID, eventsOf, poolCredits } from './helpers/account-stack';
 import { CLASS_INFERENCE, TRAC, Terms, budget, subscriptionIdOf } from './helpers/conviction-service';
 import { ServiceHelpers, ServiceStack, deployServiceStack, serviceHelpers } from './helpers/conviction-service-stack';
 import { deployScheduleHarness, spendCurve, registerServiceSpendingStorage } from './helpers/scheduled-accounts';
@@ -248,6 +251,39 @@ describe('@integration Accounts scheduled in full pay for services from their ba
     // Over the lock, the spends add up to every window's base: the commitment less its dust.
     const first = (await curve(createdAt, 0n, B)).firstEpoch;
     expect(sum(await spendsFrom(first, 2n * lock + 1n))).to.equal(SMALL - dust);
+  });
+
+  it('a schedule books a treasury fee only while a treasury recipient is wired: at 300 bps with none, the whole base is the staker pool\'s, so services spending every window\'s base take no epoch past its pool and leave the treasury nothing to collect', async () => {
+    // The fee as Base and Gnosis mainnet hold it, with the recipient unset, as on every chain.
+    await f.Params.setProtocolTreasuryFee(300);
+    expect(await f.Params.protocolTreasury()).to.equal(hre.ethers.ZeroAddress);
+    const { accountId, createdAt, booking } = await openScheduled();
+    const [schedule] = eventsOf(booking, Harness, 'EmissionScheduled');
+    expect([schedule.scheduled, schedule.treasuryFee]).to.deep.equal([SMALL, 0n]);
+    expect(poolCredits(f.ES, booking, TREASURY_SHARD_ID)).to.deep.equal([]);
+
+    const B = SMALL / lock;
+    await setCap(B);
+    for (let w = 0n; w < lock; w++) {
+      if (w > 0n) await time.increaseTo(createdAt + w * epLen + 60n);
+      await h.fund(await h.inference(accountId, B));
+    }
+    const first = (await curve(createdAt, 0n, B)).firstEpoch;
+    const last = first + 2n * lock;
+    for (let e = first; e <= last; e++) {
+      const spent = await Spending.epochServiceSpend(e);
+      const pool = await f.ES.getEpochPool(STAKER_SHARD_ID, e);
+      expect(spent <= pool, `epoch ${e}: spends ${spent} over its pool ${pool}`).to.equal(true);
+    }
+    expect(sum(await spendsFrom(first, last - first + 1n))).to.equal(B * lock);
+    expect(await f.ES.getEpochRangePool(TREASURY_SHARD_ID, first, last)).to.equal(0n);
+
+    // Only a wired recipient splits a fee off at schedule time: 3 % of each window, 360 TRAC in all, which the base
+    // spent on services would then not cover.
+    await f.Params.setProtocolTreasury(f.accounts[9].address);
+    const { accountId: withFee } = await h.createAccountFor(owner, SMALL);
+    const split = eventsOf((await (await Harness.scheduleInFull(withFee)).wait())!, Harness, 'EmissionScheduled');
+    expect([split[0].scheduled, split[0].treasuryFee]).to.deep.equal([SMALL - 360n * TRAC, 360n * TRAC]);
   });
 
   it('a window spent in awkward pieces moves no more than it booked in its first and middle epochs, a few wei a spend more at most in its last, and exactly what was spent', async () => {

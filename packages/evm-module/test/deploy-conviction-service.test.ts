@@ -920,6 +920,24 @@ describe("@unit deploy/000 — the builds service spending needs, checked ahead 
     for (const tag of reaching) expect(first(orderOf(all, [tag])), `--tags ${tag}`).to.equal(check);
   });
 
+  it("registers only in a run of every step, which reaches each build 000 reads as this checkout's: 998, which sends or prints the Hub transaction, has no tag, so a run by a tag registers nothing", () => {
+    const all = steps();
+    const hubTransaction = '998_initialize_contracts.ts';
+    expect(all.find((s) => s.file === hubTransaction)?.tags).to.deep.equal([]);
+    for (const tag of new Set(all.flatMap((s) => s.tags))) {
+      expect(orderOf(all, [tag]).map((s) => s.file), `--tags ${tag}`).to.not.include(hubTransaction);
+    }
+    // --tags v10 leaves out StakingKPI's step, and the Hub transaction with it: the Hub keeps every contract it names.
+    expect(orderOf(all, ['v10']).some((s) => s.file.startsWith('024_'))).to.equal(false);
+    // A run of every step deploys each build recorded deployed: false, then registers them all at once.
+    const everyStep = orderOf(all).map((s) => s.file);
+    const hubAt = everyStep.indexOf(hubTransaction);
+    for (const step of ['024_', '052b_', '052d_', '052g_', '055_']) {
+      const at = everyStep.findIndex((file) => file.startsWith(step));
+      expect(at >= 0 && at < hubAt, `${step} at ${at}, the Hub transaction at ${hubAt}`).to.equal(true);
+    }
+  });
+
   it('a development run goes past a leftover file, whose addresses hold no code on a new chain, and step 001 then clears its record', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'deploy-leftover-'));
     const LEFT = '0x3000000000000000000000000000000000000004';
