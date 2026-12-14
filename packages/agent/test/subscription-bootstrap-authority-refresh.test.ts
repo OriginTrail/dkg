@@ -18,6 +18,7 @@
  * would let a caller bind anyway, and must stay distinguishable from each
  * other so recovery can tell an empty finalized index from a failed read.
  */
+import { readRegisteredPublicMetadataAuthority } from '../src/registered-public-metadata-authority.js';
 import { ChainRpcTransportError } from '@origintrail-official/dkg-chain';
 import { StoreOperationTimeoutError } from '@origintrail-official/dkg-storage';
 import { describe, expect, it, vi } from 'vitest';
@@ -364,7 +365,9 @@ describe('subscription bootstrap finalized-generation refresh', () => {
       grantScope: 'public',
       metadataBootstrap: 'eligible',
       onChainId: ON_CHAIN_ID,
+      metadataAuthority: expect.any(Object),
     });
+    expect(readRegisteredPublicMetadataAuthority(decision.metadataAuthority)).toEqual({ contextGraphId: CG_ID, onChainId: ON_CHAIN_ID.toString() });
     expect(refresh).toHaveBeenCalledOnce();
     expect(refresh.mock.calls[0]?.[1]?.aborted).toBe(false);
     expect(reconcile).toHaveBeenCalledTimes(2);

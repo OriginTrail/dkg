@@ -399,6 +399,7 @@ export {
 } from './rootless-update-error.js';
 export type {
   ContextGraphReadAuthorityDecision,
+  ContextGraphSubscriptionAdmission,
   ContextGraphReadAuthorityDependency,
   ContextGraphReadAuthorityOutcome,
   ContextGraphReadAuthoritySource,

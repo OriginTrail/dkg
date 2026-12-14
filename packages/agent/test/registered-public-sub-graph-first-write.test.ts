@@ -1,3 +1,4 @@
+import { projectRegisteredPublicMetadataAuthority } from '../src/registered-public-metadata-authority.js';
 // SPDX-License-Identifier: Apache-2.0
 
 /**
@@ -78,7 +79,7 @@ const contextGraphId = `${OWNER}/one-graph` as ContextGraphIdV1;
 const SUB_GRAPH = 'reports';
 const metaGraph = contextGraphMetaGraphUri(contextGraphId);
 const contextGraphUri = contextGraphDataGraphUri(contextGraphId);
-const registeredProof = Object.freeze({ contextGraphId, onChainId: ON_CHAIN_ID });
+const registeredProof = projectRegisteredPublicMetadataAuthority(contextGraphId, { kind: 'public', onChainId: BigInt(ON_CHAIN_ID) });
 const NAME = 'http://schema.org/name';
 const CREATED_BY = 'http://dkg.io/ontology/createdBy';
 

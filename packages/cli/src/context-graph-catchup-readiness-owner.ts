@@ -2,7 +2,7 @@
 
 import {
   isRegisteredPrivateEmptyVmReadinessCandidateV1,
-  type ContextGraphReadAuthorityDecision,
+  type ContextGraphSubscriptionAdmission,
   type DKGAgent,
   type InspectedPrivateEmptyVmReadinessV1,
 } from '@origintrail-official/dkg-agent';
@@ -26,7 +26,7 @@ export async function classifyAndCommitContextGraphCatchup(input: CompletionInpu
   store: Partial<ContextGraphReadinessStore>;
   contextGraphId: string;
   callerAgentAddress?: string;
-  admissionAuthority: ContextGraphReadAuthorityDecision;
+  admissionAuthority: ContextGraphSubscriptionAdmission;
 }): Promise<ReturnType<typeof classifyContextGraphCatchupReadiness>> {
   const { agent, store, contextGraphId, result, callerAgentAddress } = input;
   const privateZeroVmCandidate = isRegisteredPrivateEmptyVmReadinessCandidateV1(

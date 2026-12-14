@@ -8991,6 +8991,7 @@ ordinaryNativeWiringDescribe('RFC-64 DKGAgent production native catalog wiring',
       },
     });
     providerPeerAddresses.set(authorizedCold.peerId, authorizedColdAgentAddress);
+    await connectBothWays(provider, authorizedCold);
     const bootstrapIdle = authorizedCold.whenRfc64PublicCatalogBootstrapIdleV1();
     let bootstrapIdleSettled = false;
     void bootstrapIdle.then(
@@ -9143,6 +9144,7 @@ ordinaryNativeWiringDescribe('RFC-64 DKGAgent production native catalog wiring',
       },
     });
     providerPeerAddresses.set(cold.peerId, coldAgentAddress);
+    await connectBothWays(provider, cold);
     await cold.whenRfc64PublicCatalogBootstrapIdleV1();
 
     expect(cold.readRfc64PublicCatalogBootstrapStatusV1()?.targets[0]).toMatchObject({
