@@ -439,6 +439,12 @@ body.light .ds-seg-item[aria-pressed="true"] {
 .ds-item-status { display: inline-flex; flex-wrap: wrap; gap: var(--space-8); align-items: center; }
 .ds-item-reason { font-size: var(--fs-label); }
 .ds-item-actions { display: flex; flex-wrap: wrap; gap: var(--space-8); justify-content: flex-end; }
+/* What an action opens (useItemRowBelow) takes the row's width, under what it's about; the
+   other buttons stay on one line above it. */
+.ds-item-below { grid-column: 2 / -1; min-width: 0; }
+.ds-item-below:empty, .ds-item-actions:empty { display: none; }
+.ds-item:has(> .ds-item-below:not(:empty)) { grid-template-columns: auto minmax(0, 1fr); }
+.ds-item:has(> .ds-item-below:not(:empty)) > .ds-item-actions { grid-column: 2; justify-content: flex-start; }
 .ds-text-success { color: var(--text-success); }
 .ds-text-warning { color: var(--text-warning); }
 .ds-text-danger { color: var(--text-danger); }

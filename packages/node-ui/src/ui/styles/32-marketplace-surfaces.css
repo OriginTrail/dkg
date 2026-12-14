@@ -117,11 +117,6 @@
 .mkt-big { display: flex; align-items: baseline; gap: var(--space-8); flex-wrap: wrap; }
 .mkt-big strong { font-size: var(--fs-display); font-weight: 600; line-height: var(--lh-tight); }
 .mkt-ov-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: var(--space-20); }
-/* A confirmation takes the row's width, under what it's about. */
-.ds-item:has(> .ds-item-actions > .mkt-consequence) { grid-template-columns: auto minmax(0, 1fr); }
-.ds-item-actions:has(> .mkt-consequence) { grid-column: 2; justify-content: flex-start; }
-/* The buttons beside it stay on one line, with the confirmation below them. */
-.ds-item-actions > .mkt-consequence { order: 1; flex-basis: 100%; }
 /* steps from served to reward, and share bars */
 .mkt-flowsteps { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: var(--space-2); list-style: none; margin: 0; padding: 0; border-radius: var(--radius-nested); overflow: hidden; }
 .mkt-flowstep { position: relative; display: grid; gap: var(--space-4); padding: var(--pad-nested); background: var(--bg-elevated); }

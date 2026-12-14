@@ -4,13 +4,16 @@
 // nothing now (chosen to begin with), or now as well, which names what it
 // pays, from where, and that it is not refunded.
 import React, { useState } from 'react';
+import { createPortal } from 'react-dom';
+import { useItemRowBelow } from '../../components/ds/ItemRow.js';
 import { copy, type CopyKey } from '../copy.generated.js';
 
 type Vars = Record<string, string | number>;
 
 /**
  * A destructive action in two steps: the button, then its consequence with the
- * button that does it and Cancel. Nothing happens on the first click.
+ * button that does it and Cancel. Nothing happens on the first click. In a row, the
+ * consequence goes in the row's full-width area, under what it's about.
  */
 export function DestructiveAction({ label, consequence, vars = {}, confirm, onConfirm, busy = false, testId, tone = 'danger' }: {
   label: CopyKey;
@@ -25,6 +28,7 @@ export function DestructiveAction({ label, consequence, vars = {}, confirm, onCo
   tone?: 'danger' | 'secondary';
 }): React.ReactElement {
   const [open, setOpen] = useState(false);
+  const below = useItemRowBelow();
   if (!open) {
     return (
       <button type="button" className={tone === 'danger' ? 'ds-btn ds-danger' : 'ds-btn'} data-testid={testId} data-copy={label} disabled={busy} onClick={() => setOpen(true)}>
@@ -32,7 +36,8 @@ export function DestructiveAction({ label, consequence, vars = {}, confirm, onCo
       </button>
     );
   }
-  return <Consequence {...{ label, consequence, vars, confirm, testId, tone }} onCancel={() => setOpen(false)} onConfirm={() => { setOpen(false); onConfirm(); }} />;
+  const asked = <Consequence {...{ label, consequence, vars, confirm, testId, tone }} onCancel={() => setOpen(false)} onConfirm={() => { setOpen(false); onConfirm(); }} />;
+  return below ? createPortal(asked, below) : asked;
 }
 
 /** The second step by itself: the consequence, Cancel and the button that does it. A table shows it under its rows, where it has the width. */

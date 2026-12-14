@@ -1,7 +1,8 @@
 // A row in a card: its status mark, its title and status, what it is, why it's in that
 // state, and the actions that change it. The row owns its spacing, its dividing line and
-// where its buttons go: beside the text, or under it when there's no room.
-import React from 'react';
+// where its buttons go: beside the text, or under it when there's no room. Under all of it
+// is a full-width area for something an action opens, such as a confirmation.
+import React, { createContext, useContext, useState } from 'react';
 import { Circle } from 'lucide-react';
 import { StatusGlyph } from './Badge.js';
 
@@ -16,6 +17,14 @@ export function ItemMark({ tone }: { tone: ItemTone }): React.ReactElement {
   );
 }
 
+const BelowSlot = createContext<HTMLElement | null>(null);
+
+/**
+ * The row's full-width area, for an action inside the row to show what it opens (put it there
+ * with createPortal). Null outside a row, where the action shows it in place.
+ */
+export const useItemRowBelow = (): HTMLElement | null => useContext(BelowSlot);
+
 export function ItemRow({ tone, title, status, children, reason, actions, testId, state }: {
   tone: ItemTone;
   title: React.ReactNode;
@@ -29,6 +38,7 @@ export function ItemRow({ tone, title, status, children, reason, actions, testId
   testId?: string;
   state?: string;
 }): React.ReactElement {
+  const [below, setBelow] = useState<HTMLElement | null>(null);
   return (
     <div className="ds-item" data-testid={testId} data-state={state}>
       <ItemMark tone={tone} />
@@ -37,7 +47,8 @@ export function ItemRow({ tone, title, status, children, reason, actions, testId
         {children}
         {reason ? <div className={`ds-item-reason ds-text-${tone}`}>{reason}</div> : null}
       </div>
-      {actions ? <div className="ds-item-actions">{actions}</div> : null}
+      {actions ? <div className="ds-item-actions"><BelowSlot.Provider value={below}>{actions}</BelowSlot.Provider></div> : null}
+      {actions ? <div className="ds-item-below" ref={setBelow} /> : null}
     </div>
   );
 }
