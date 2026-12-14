@@ -322,7 +322,12 @@ const PINNED_DIGESTS: Record<string, string> = {
   // draw split without the top-up emission ranges. `settle(uint256)`,
   // `coverPublishingCost`, and every event signature are unchanged
   // (`EmissionScheduled` now reports each booking of closed windows).
-  PublishingConviction:         'fba9333eb367239151010b93ac0572d37f12fc39e4cecd466cc4e904b8744b3a',
+  // Repinned (accounts scheduled in full pay for services from their base up
+  // to a cap per window, OT-RFC-27, 10.4.0): added the view
+  // `serviceBaseRemaining(uint256)`, the base the cap leaves for services in
+  // the current window. Every other entry, event and error is unchanged.
+  // Additive surface change → new digest.
+  PublishingConviction:         '5916ad9f4c9f13d6512fa700268a9e7cf7d89442e40fffd0a6d377ab98565644',
   // Updated OT-RFC-51: storage surface for the above — primaryNode field on the
   // widened Account tuple + the seeded per-epoch publishing allocation getters.
   PublishingConvictionStorage:  '7eeae71f0efd9183fce232ccc669227dfd70fe4f93b4663392a0a52c1ccba859',

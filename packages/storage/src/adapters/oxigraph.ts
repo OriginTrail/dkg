@@ -43,7 +43,7 @@ import {
 } from '../rfc64-author-commit-cas.js';
 import { quadsToNQuads } from '../bounded-rdf.js';
 import { sparqlStatements } from './sparql-statements.js';
-import { refuseReadGraphOperations, withReadGraphOperations, withReadGraphOperationsAroundCallerUpdate, withReadGraphs } from './read-graph-request.js';
+import { operationsOf, withReadGraphOperations, withReadGraphOperationsAroundCallerUpdate, withReadGraphs } from './read-graph-request.js';
 import { deleteMatching, deleteQuads, OXIGRAPH_READ_GRAPH_CAPABILITIES, quadsRemoved, type ReadGraphCapableAdapter } from './oxigraph-read-graph-writes.js';
 import {
   assertQuadLiteralsMutf8Safe,
@@ -181,7 +181,6 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
   }
 
   async insert(quads: DKGQuad[], options?: QueryOptions): Promise<void> {
-    refuseReadGraphOperations(options, 'OxigraphStore.insert');
     if (quads.length === 0) return;
     // Oversize parity with the Blazegraph adapter (OT-RFC-56 §4.6): Oxigraph
     // itself has no literal-size limit, which made oxigraph-backed nodes
@@ -205,13 +204,13 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
     // The N-Quads load bypasses the SPARQL builders: every term is checked
     // first, so a malformed one fails the whole batch before anything loads.
     statements.checkIris.insert(quads);
-    const nquads = `${quadsToNQuads(quads)}\n`;
-    this.writable.load(nquads, { format: 'application/n-quads' });
+    if (operationsOf(options)) this.writable.update(withReadGraphOperations(statements.insertData(quads).update!, options));
+    else this.writable.load(`${quadsToNQuads(quads)}\n`, { format: 'application/n-quads' });
     this.scheduleFlush();
-    this.writeGen.recordWrite({
+    this.writeGen.recordWrite(withReadGraphs({
       kind: 'graphs',
       graphs: [...new Set(quads.map((q) => q.graph || ''))],
-    });
+    }, options));
   }
 
   async delete(quads: DKGQuad[], options?: QueryOptions): Promise<void> {
@@ -287,13 +286,7 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
     if (first instanceof Map) {
       return mapBoundedSelectResult(
         result as Map<string, OxTerm>[],
-        (row) => {
-          const obj: Record<string, string> = {};
-          for (const [key, term] of row.entries()) {
-            obj[key] = termToString(term);
-          }
-          return obj;
-        },
+        (row) => Object.fromEntries(Array.from(row, ([key, term]) => [key, termToString(term)])),
         options?.maxResponseBytes,
       );
     }

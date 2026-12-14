@@ -31,8 +31,15 @@ export function contextGraphPlaneReadinessVerdict(input: {
   sharedMemoryVerified: boolean;
   includeSharedMemory: boolean;
   registration?: 'unregistered';
+  /**
+   * A catch-up job's VM plane is the graph's RFC-64 catalog's, not the job's
+   * (`deriveCatchupReadiness`). It only stops the plane counting as missing;
+   * `writeReady` and every persisted bit still need `durableVerified`.
+   */
+  durableLeftToCatalog?: boolean;
 }): ContextGraphPlaneReadinessVerdict {
-  const missingRequestedDurable = input.registration !== 'unregistered' && !input.durableVerified;
+  const missingRequestedDurable = input.registration !== 'unregistered' && !input.durableVerified
+    && input.durableLeftToCatalog !== true;
   const missingRequestedSharedMemory =
     input.includeSharedMemory && !input.sharedMemoryVerified;
   return {
@@ -151,6 +158,13 @@ export function deriveCatchupReadiness(input: {
     sharedMemoryVerified,
     includeSharedMemory,
     registration,
+    // The runner asked no peer for the VM: the graph's catalog owns it
+    // (`planesNotAttempted`). That leaves it out of this job's terminal status
+    // for a public graph whose job asked for shared memory, which must still
+    // be proven for the job to be done. A private graph, or a job without
+    // shared memory, keeps requiring the VM.
+    durableLeftToCatalog: result.planesNotAttempted?.durable === 'catalog-owned'
+      && !isPrivate && includeSharedMemory,
   });
   const durableReadyThisRun = durableThisRun.ready;
   const sharedMemoryReadyThisRun = sharedMemoryThisRun.ready;

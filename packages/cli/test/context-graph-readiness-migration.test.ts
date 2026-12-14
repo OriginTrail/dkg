@@ -1,3 +1,4 @@
+import { migrateLegacyContextGraphReadiness } from '../src/context-graph-readiness-migration.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -5,7 +6,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DKGAgent } from '@origintrail-official/dkg-agent';
 import { DashboardDB } from '@origintrail-official/dkg-node-ui';
 import {
-  migrateLegacyContextGraphReadiness,
   parseProjectSyncedReadinessPayload,
   persistProjectSyncedReadiness,
   persistCatalogReadiness,

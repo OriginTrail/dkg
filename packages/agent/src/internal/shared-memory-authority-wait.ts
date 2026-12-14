@@ -17,6 +17,7 @@
  * for; it is not called for a refusal or a "yes".
  */
 
+import type { Rfc64SharedMemoryAuthority } from '../swm-read-admission.js';
 import type { Logger, OperationContext } from '@origintrail-official/dkg-core';
 
 /** What a graph's shared-memory check waits for, as the node's log names it. */
@@ -30,29 +31,13 @@ export interface SharedMemoryAuthorityWait {
 /** The shared-memory check's `onAuthorityWait` option. */
 export type SharedMemoryAuthorityWaitSink = (wait: SharedMemoryAuthorityWait) => void;
 
-/** The node's reads of one graph's RFC-64 authority that tell a wait from a refusal. */
-export interface Rfc64SharedMemoryAuthorityReads {
-  /** Whether the node's RFC-64 authority governs the graph's transport now. */
-  isRfc64CatalogTransportAuthorityActiveV1(contextGraphId: string): boolean;
-  /** The policy the node has accepted for the graph, or null while it has none. */
-  readAcceptedRfc64CatalogAccessSnapshotV1(contextGraphId: string): unknown;
-  /** The reason the graph's last authority refresh recorded, or null. */
-  rfc64CatalogAuthorityRefreshFailureReasonV1(contextGraphId: string): string | null;
-}
-
-/**
- * What a "no" from the graph's RFC-64 authority waits for, or undefined when
- * a policy this node has accepted gave it: a refusal. Read it in the turn the
- * "no" was given, since the policy can be accepted at any await.
- */
+/** Render a pending canonical decision without re-reading authority state. */
 export function rfc64SharedMemoryAuthorityWaitV1(
-  reads: Rfc64SharedMemoryAuthorityReads,
+  authority: Rfc64SharedMemoryAuthority,
+  reads: { rfc64CatalogAuthorityRefreshFailureReasonV1(contextGraphId: string): string | null },
   contextGraphId: string,
 ): SharedMemoryAuthorityWait | undefined {
-  if (
-    reads.isRfc64CatalogTransportAuthorityActiveV1(contextGraphId)
-    && reads.readAcceptedRfc64CatalogAccessSnapshotV1(contextGraphId) !== null
-  ) return undefined;
+  if (authority !== 'pending') return undefined;
   const failure = reads.rfc64CatalogAuthorityRefreshFailureReasonV1(contextGraphId);
   return {
     waitingFor: 'the graph\'s RFC-64 authority',

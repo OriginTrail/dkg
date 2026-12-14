@@ -20,7 +20,7 @@ describe('private SWM curator recovery planning', () => {
     const authority = vi.spyOn(agent, 'resolveContextGraphReadAuthority').mockResolvedValue({
       outcome: 'allowed', grantScope: 'public', source: 'system', reason: 'fixture', metadataBootstrap: 'eligible',
     });
-    vi.spyOn(agent, 'resolveAcceptedRfc64SharedMemoryAuthorityV1').mockReturnValue(undefined);
+    vi.spyOn(agent, 'resolveAcceptedRfc64SharedMemoryAuthorityV1').mockReturnValue('legacy');
     vi.spyOn(agent, 'resolveMetadataConfirmation').mockImplementation(async id => id === unknown
       ? { outcome: 'unavailable', source: 'chain-proof', proof: { state: 'unknown', reason: 'rpc-failure' } }
       : { outcome: 'confirmed' });

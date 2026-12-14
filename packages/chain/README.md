@@ -48,3 +48,18 @@ not add multi-hash recovery, alter receipt deadlines, or retry unknown outcomes.
 
 - `@origintrail-official/dkg-core` — configuration types, logging
 - `@origintrail-official/dkg-evm-module` — contract ABIs for DKG smart contracts
+
+## Chain-event index coverage
+
+The shared event log tracks history coverage separately for each event family.
+Adding a family starts its own bounded backfill; changing one family's address
+or event filter restarts only that family's coverage. Other families keep their
+walked history and continue using it. Readers still fall back to live scans for
+ranges whose coverage is incomplete.
+
+Family filter versions are stored in the existing opaque cursor version field,
+so this does not change the SQLite schema. On upgrade from a global version,
+existing coverage is retained only when the old global scan filter included all
+addresses and topics required by that family. A missing or malformed version
+is treated conservatively. Downgrading to an older binary can restart global
+backfill because it does not recognize the new version representation.

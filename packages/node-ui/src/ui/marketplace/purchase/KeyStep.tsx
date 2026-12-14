@@ -3,15 +3,16 @@
 import React, { useState } from 'react';
 import { copy } from '../copy.generated.js';
 import { GATEWAY_BASE, marketplaceApi } from '../api/client.js';
-import type { MadeKey } from '../api/types.js';
+import type { KeyAgent, MadeKey } from '../api/types.js';
 import { weiOfTrac } from '../amounts.js';
 import { ErrorCard } from '../shared.js';
 
-/** The secret, once: the two lines an OpenAI client needs, then Done forgets it. */
-export function KeyOnce({ made, onDone }: { made: MadeKey; onDone: () => void }): React.ReactElement {
+/** The secret, once: the two lines an OpenAI client needs, for the agent it is made for when it is, then Done forgets it. */
+export function KeyOnce({ made, agent = null, onDone }: { made: MadeKey; agent?: KeyAgent | null; onDone: () => void }): React.ReactElement {
   return (
     <div className="ds-card mkt-card mkt-once" data-testid="mkt-key-once">
       <strong data-copy="access.minted">{copy('access.minted')}</strong>
+      {agent && <div className="mkt-sm" data-testid="mkt-key-paste" data-copy="access.paste.agent">{copy('access.paste.agent', { agent: agent.name })}</div>}
       <div className="mkt-snippet" data-testid="mkt-key-plaintext" data-copy="_data">base_url = "{window.location.origin}{GATEWAY_BASE}"<br />api_key&nbsp;&nbsp;= "{made.secret}"</div>
       <div className="mkt-warnonce" data-copy="onboard.key.once">{copy('onboard.key.once')}</div>
       <button type="button" className="ds-btn ds-primary" data-testid="mkt-key-done" data-copy="ctl.done" onClick={onDone}>{copy('ctl.done')}</button>

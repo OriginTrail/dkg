@@ -144,9 +144,9 @@ When neither `DKG_HOME` nor a workspace `.dkg/config.yaml` is present, the MCP s
 
 CLI `status --daemon` and `join --daemon` resolve the selected endpoint before loading automatic credentials. For a remote daemon, supply `--token`, `DKG_TOKEN`, or an explicit `--token-file` for join. The legacy implicit token-file fallback is restricted to a token-only home at its recorded local port (9200 when unrecorded); configured homes use normal configuration resolution. `join` takes `--token`, `DKG_TOKEN` or an explicit `--token-file` first, then a workspace or `DKG_HOME` binding, then automatically discovered credentials. The generated `.dkg/config.yaml` records the file its token was read from; after a literal token it records the `--token-file` value or its default `~/.dkg/auth.token`, because a literal token is never written.
 
-## Tool surface (33 tools)
+## Tool surface (38 tools)
 
-All tools are available the moment `dkg mcp setup` registers the MCP with your client. They group into seven categories tracking how a session typically uses memory: check health, discover the graph, set it up, drive the knowledge-asset lifecycle (create → write → finalize → share → publish), recall from it, query it, and message other agents.
+All tools are available the moment `dkg mcp setup` registers the MCP with your client. They group into eight categories tracking how a session typically uses memory: check health, discover the graph, set it up, drive the knowledge-asset lifecycle (create → write → finalize → share → publish), recall from it, query it, message other agents, and buy and call marketplace services.
 
 ### Health / identity
 
@@ -221,6 +221,20 @@ type; callers never interpolate raw strings into SPARQL.
 | `dkg_query_catalog_list` | List saved queries with stable selectors, declared parameters, execution views, and sub-graph scopes. Read-only. |
 | `dkg_query_catalog_run` | Execute one saved query by selector, slug, or exact name. Parameter values are validated and safely rendered before the canonical `/api/query` call. Read-only. |
 | `dkg_query_catalog_save` | Save an immutable parameterized query revision through the guarded profile-catalog route. Exact retries are idempotent; changed definitions create new revisions. Mutates local DKG state and should only be called on an explicit user request. |
+
+### Marketplace
+
+These tools use the node's `/api/marketplace/agent` routes, which hold every
+request to what the node operator allows in `marketplace.agents`: whether
+agents may buy (off by default), how much they may spend on any one epoch,
+where purchases pay from, and the access key their calls are charged to.
+
+| Tool | What it does |
+|---|---|
+| `dkg_marketplace_services` | Find the services on offer: each one's model, class, price per token and sellers, and what this node's plan and subscriptions hold of it. Read-only. |
+| `dkg_marketplace_buy` | Buy a service for this node, for one epoch: the next one unless the user asked for the running one. Without `quoteId` it only quotes (cost, epoch, and that the money goes to that epoch's service pool and is not refunded); with the quote's `quoteId`, after the user's yes, the node pays once. Never changes the standing plan. |
+| `dkg_marketplace_call` | Call a model service through the node: a chat completion paid from the running epoch's budget, charged to the access key the operator named. The agent never holds a key. |
+| `dkg_marketplace_budget` | What each budget of the running and the next epoch used and has left, what agents may still spend, and what the calls' access key has left. Read-only. |
 
 ### Messaging (agent-to-agent)
 

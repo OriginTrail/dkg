@@ -283,6 +283,15 @@ describe('TypeScript Program editor', () => {
     expect(uploaded.derivedFrom).toBe(oldIri);
   });
 
+  it('opens the stored execution in its layer', async () => {
+    const onExecution = vi.fn();
+    await render({ onExecution }); await fill('Operation IRI', operation.operationIri);
+    await click('Save new version'); await click('Check approval'); await click('Approve Program'); await click('Run Program');
+    const { invocationId } = programs.invoke.mock.calls[0][0];
+    await click('Open execution');
+    expect(onExecution).toHaveBeenCalledWith(`urn:sr:execution:${invocationId}`, 'wm');
+  });
+
   it('retains an uncertain invocation ID and refuses to retry it with different inputs', async () => {
     await ready(); programs.invoke.mockRejectedValueOnce(new Error('Network response lost'));
     await click('Run Program'); const id = programs.invoke.mock.calls[0][0].invocationId;
