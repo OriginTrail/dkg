@@ -86,6 +86,7 @@ const NODE5_API = nodeApiUrl(5); // edge
 const HUB_ABI = [
   'function getContractAddress(string) view returns (address)',
   'function getAssetStorageAddress(string) view returns (address)',
+  'function isContract(string) view returns (bool)',
 ];
 const NFT_ABI = [
   'function createConviction(uint72 identityId, uint96 stakeAmount, uint40 lockTier) returns (uint256 tokenId)',
@@ -158,6 +159,24 @@ interface SuiteState {
 }
 
 let state: SuiteState;
+
+/**
+ * The publishing pool of `epoch` as StakingV10 10.2.0 pays it: net of what
+ * accounts scheduled in full spent from it on services from their base, as the
+ * Hub's ServiceSpendingStorage records where it holds one, and 0 when that is
+ * the larger.
+ */
+async function publishingPoolOf(s: SuiteState, epoch: bigint): Promise<bigint> {
+  const pool = BigInt(await s.es.getEpochPool(1n, epoch));
+  if (!(await s.hub.isContract('ServiceSpendingStorage'))) return pool;
+  const spending = new ethers.Contract(
+    await s.hub.getContractAddress('ServiceSpendingStorage'),
+    ['function epochServiceSpend(uint256) view returns (uint96)'],
+    s.provider,
+  );
+  const spent = BigInt(await spending.epochServiceSpend(epoch));
+  return pool > spent ? pool - spent : 0n;
+}
 
 // ───────────────────────────── helpers ───────────────────────────────────
 function readDevnetToken(node: number): string {
@@ -722,8 +741,8 @@ describe('4. operator-fee accrual + withdrawal', () => {
     expect(scoreNow, `node1 must have non-zero RS score in epoch ${scoreEpoch}`).toBeGreaterThan(0n);
 
     const allScore = await state.rs.getAllNodesEpochScore(scoreEpoch);
-    const epochPool = await state.es.getEpochPool(1n, scoreEpoch);
-    const grossNode1 = (BigInt(epochPool) * scoreNow) / allScore;
+    const epochPool = await publishingPoolOf(state, scoreEpoch);
+    const grossNode1 = (epochPool * scoreNow) / allScore;
     const expectedFee = (grossNode1 * 1000n) / 10000n; // 10% of gross
 
     // Warp across at least one full epoch boundary so claim() can settle

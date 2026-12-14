@@ -681,14 +681,13 @@ export { READ_GRAPHS_UNSUPPORTED_CODE, ReadGraphsUnsupportedError } from './read
 /**
  * Put the read-graph layer directly above an adapter. Store objects whose
  * configurations name the same backend share one runtime. Settings that keep
- * read graphs are refused, and the adapter closed, unless the adapter sends
+ * read graphs are refused unless the adapter sends
  * read-graph operations with every planned write it implements.
  */
 export function wrapReadGraphLayer(adapter: TripleStore, config: TripleStoreConfig): ReadGraphStore {
   const { workingMemoryIdentity, modes, viewSemantics } = config.readGraphs ?? {};
   const missing = keepsAnyReadGraph(modes) ? missingReadGraphMethods(adapter, readGraphCapabilitiesOf(adapter)) : [];
   if (missing.length > 0) {
-    void adapter.close().catch(() => undefined);
     throw new ReadGraphsUnsupportedError(config.backend, missing);
   }
   const runtime = readGraphBackendRuntime(readGraphBackendIdentity(config));

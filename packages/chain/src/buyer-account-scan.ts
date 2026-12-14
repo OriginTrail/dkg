@@ -14,3 +14,18 @@ export function createBuyerAccountScan(): IncrementalEventScan<bigint> {
     tailBlocks: CG_REGISTRY_REORG_BUFFER_BLOCKS,
   });
 }
+
+/** A grant as its `BuyerAdded` tells it: the account, the account's grant nonce it consumed, and the digest of the terms signed. */
+export interface BuyerGrantAdded {
+  accountId: bigint;
+  nonce: bigint;
+  digest: string;
+}
+
+/** The `BuyerAdded` scan behind the marketplace's `grantDigest`, one per adapter, kept as `createBuyerAccountScan`'s is. */
+export function createBuyerGrantScan(): IncrementalEventScan<BuyerGrantAdded> {
+  return new IncrementalEventScan<BuyerGrantAdded>({
+    pageBlocks: BUYER_SCAN_PAGE_BLOCKS,
+    tailBlocks: CG_REGISTRY_REORG_BUFFER_BLOCKS,
+  });
+}

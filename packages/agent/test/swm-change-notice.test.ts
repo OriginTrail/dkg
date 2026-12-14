@@ -267,6 +267,7 @@ describe('the owner\'s notifier', () => {
     const { owner, deliveries } = notifier();
 
     owner.afterRemoteChange(change(MEMBER_1, 'op-1'));
+    await vi.advanceTimersByTimeAsync(0); // The first delivery has started before shutdown.
     owner.afterRemoteChange(change(MEMBER_1, 'op-2'));
     owner.stop();
     owner.afterRemoteChange(change(MEMBER_2, 'op-3', 'drafts'));
