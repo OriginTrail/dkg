@@ -1,6 +1,6 @@
 {
   "name": "@origintrail-official/dkg-node-ui",
-  "version": "10.1.4",
+  "version": "10.2.0",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -39,8 +39,8 @@
     "@origintrail-official/dkg-core": "workspace:*",
     "@origintrail-official/dkg-graph-computer": "workspace:*",
     "@origintrail-official/dkg-graph-viz": "workspace:*",
-    "@origintrail-official/dkg-node-store": "workspace:*",
     "@uiw/react-json-view": "2.0.0-alpha.43",
+    "@origintrail-official/dkg-node-store": "workspace:*",
     "better-sqlite3": "12.11.1",
     "lucide-react": "^1.14.0",
     "monaco-editor": "0.56.0",
@@ -52,7 +52,7 @@
     "shiki": "^4.0.2",
     "thinking-orbs": "^0.2.0",
     "viem": "^2.53.1",
-    "zod": "^3.25.76",
+    "zod": "^4.6.6",
     "zustand": "^5.0.12"
   },
   "devDependencies": {
@@ -64,10 +64,10 @@
     "@vitejs/plugin-react": "^4",
     "@vitest/coverage-v8": "^4.0.18",
     "cross-env": "^10.1.0",
-    "entities": "^7.0.1",
     "esbuild": "0.25.12",
-    "happy-dom": "20.8.9",
-    "postcss": "^8.5.15",
+    "entities": "^7.0.1",
+    "happy-dom": "21.0.4",
+    "postcss": "^8.5.23",
     "postcss-selector-parser": "^7.2.1",
     "react": "^19",
     "react-dom": "^19",
@@ -75,7 +75,7 @@
     "recharts": "^2",
     "three": "^0.184.0",
     "typescript": "^5.7",
-    "vite": "^6",
+    "vite": "^6.4.4",
     "vitest": "^4.0.18"
   },
   "publishConfig": {

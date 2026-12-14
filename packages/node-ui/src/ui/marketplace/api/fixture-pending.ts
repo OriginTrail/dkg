@@ -206,6 +206,8 @@ function schedule(c: Ctx): PaySchedule {
 function changePlan(c: Ctx): FixtureAnswer {
   const r = c.body as unknown as PlanChangeRequest;
   if (!r?.plan || !Number.isInteger(r.fromEpoch)) return refuse(400, 'InvalidRequest');
+  // As the node: an addition goes with a key, without which a retry could not tell it landed from a second one.
+  if (r.addNow && r.idempotencyKey === undefined) return refuse(400, 'IdempotencyKeyRequired');
   if (r.fromEpoch <= c.world.epoch) return refuse(409, 'PlanStartsInRunningEpoch', [String(r.fromEpoch)]);
   if (r.addNow && r.addNow.epoch !== c.world.epoch) return refuse(409, 'EpochStarted', [String(r.addNow.epoch)]);
   const plan = planOf(c.world, r.plan);

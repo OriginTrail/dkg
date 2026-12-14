@@ -343,6 +343,8 @@ export default defineConfig({
           'test/publisher-startup-admission.test.ts',
           'test/publisher-startup-lifecycle.test.ts',
           'test/daemon-publisher-startup-cancellation.test.ts',
+          // Deferred publisher startup retried after chain-unavailable failures, incl. real attempts against refused endpoints.
+          'test/publisher-startup-retry.test.ts',
           'test/daemon-checkpoint-startup.test.ts',
           'test/publisher-availability.test.ts',
           'test/log-sink.test.ts',
@@ -520,6 +522,7 @@ export default defineConfig({
           'test/store-control-path-config.test.ts',
           'test/daemon-store-control-path-wiring.test.ts',
           'test/daemon-api-bind-guard.test.ts',
+          'test/request-origin-guard.test.ts',
         ],
     testTimeout: runsDaemonHttpBehavior ? 120_000 : 60_000,
     globalSetup: runsDaemonHttpBehavior ? ['../chain/test/hardhat-global-setup.ts'] : [],

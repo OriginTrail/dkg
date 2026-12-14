@@ -583,6 +583,8 @@ export default defineConfig({
       "test/public-allowlist-peers.test.ts",
       "test/swm-share-holder-cores.test.ts",
       "test/swm-owed-public-share-wiring.test.ts",
+      "test/swm-pending-root-shares.test.ts",
+      "test/swm-pending-root-share-wiring.test.ts",
       // #2827 — SWM authority and plaintext decisions for a joined member of a
       // public, unregistered context graph.
       "test/public-unregistered-member-swm.test.ts",
