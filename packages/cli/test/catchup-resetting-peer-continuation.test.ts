@@ -187,6 +187,7 @@ function catchupNode(node: {
     createSharedMemoryCatchupSession: DKGAgent.prototype.createSharedMemoryCatchupSession,
     prepareContextGraphCatchupMetadata: async () => 'already-confirmed',
     canUseLegacySharedMemorySyncForContextGraphV1: async () => false,
+    canUseLegacyDurableSyncForContextGraphV1: async () => false,
     isPrivateContextGraph: async () => false,
     resolveSyncPeerWithProvenance: async () => ({ peerId: undefined, provenance: 'bootstrap-hint' }),
     resolveRfc64CompleteSwmProviderPeerIdsV1: () => [],
@@ -208,6 +209,9 @@ function catchupNode(node: {
     selectCatchupPeers: (peers: Array<{ toString(): string }>) => peers,
     waitForSyncProtocol: async () => true,
     syncDurableRecoveryContextGraph: async () => {
+      if (agent.isRfc64CatalogTransportAuthorityActiveV1()) {
+        return { kind: 'not-attempted', reason: 'catalog-authoritative', result: createIncompleteDurableSyncResult() };
+      }
       durableCalls += 1;
       return { kind: 'attempted', result: createIncompleteDurableSyncResult() };
     },
