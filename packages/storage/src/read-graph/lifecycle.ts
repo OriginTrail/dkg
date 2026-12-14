@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { QueryOptions, TripleStore } from '../triple-store.js';
-import { readStoredReadGraphSnapshot } from './stored-snapshot.js';
+import { readStoredReadGraphRow } from './stored-state.js';
 import { noteReadGraphBackendPartitions } from '../read-graph-partition-presence.js';
 import { noteReadGraphPartitionsOfRuntime } from './data-directories.js';
 import { syncReadGraphRuntimeWithRecovery } from './recovery.js';
 import { noteUnstoredReadGraphMark } from './mark-journal.js';
 import type { InMemoryReadGraphStateMirror, ReadGraphBackendRuntime } from './runtime.js';
 import { CURRENT_READ_GRAPH_VERSIONS, newReadGraphGeneration, nextReadGraphState,
-  readGraphLifecycleState, readGraphStateCompareAndSet, readGraphStateReset,
+  readGraphStateCompareAndSet, readGraphStateReset,
   type ReadGraphStateRow, type ReadGraphTransition, type ReadGraphVersions } from './state.js';
 
 /** Stored lifecycle primitives shared by registry recovery and background jobs. Caller owns the locks. */
@@ -27,19 +27,7 @@ export class ReadGraphJobError extends Error {
   }
 }
 
-/**
- * The stored lifecycle of one read graph, read below the layer. `damaged` when its
- * row is damaged or misplaced.
- */
-export async function readStoredReadGraphRow(
-  store: TripleStore,
-  readGraph: string,
-  options: QueryOptions = {},
-): Promise<{ readonly row: ReadGraphStateRow | undefined; readonly damaged: boolean }> {
-  const stored = await readStoredReadGraphSnapshot(readGraph, sparql => store.query(sparql, options));
-  if (!stored) throw new Error('A read-graph state read expected bindings');
-  return { row: stored.row && readGraphLifecycleState(stored.row), damaged: stored.damaged };
-}
+export { readStoredReadGraphRow };
 
 export class ReadGraphLifecycle {
   readonly runtime: ReadGraphBackendRuntime;

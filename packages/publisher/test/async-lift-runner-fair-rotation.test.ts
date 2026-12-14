@@ -73,6 +73,39 @@ function runnerFor(publisher: AsyncLiftPublisher, pollIntervalMs = 600_000): Asy
 }
 
 describe('AsyncLiftRunner fair wallet rotation (#3591)', () => {
+  it('uses one poll timer for all idle wallets and wakes them without rank delays', async () => {
+    vi.useFakeTimers();
+    const calls: string[] = [];
+    let available = false;
+    const publisher = createRunnerPublisher({ processNext: async (wallet) => {
+      calls.push(wallet);
+      if (available) { available = false; return { jobId: 'first' } as LiftJob; }
+      return null;
+    } });
+    const runner = runnerFor(publisher, 1_000);
+    try {
+      await runner.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(calls).toEqual(WALLETS);
+      // One wallet poll plus one recovery timer, independent of wallet count.
+      expect(vi.getTimerCount()).toBe(2);
+      available = true;
+      calls.length = 0;
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(calls.slice(0, 6)).toEqual(WALLETS);
+      expect(calls.at(-1)).toBe('w1'); // The winner immediately checks for more work.
+      calls.length = 0;
+      await vi.advanceTimersByTimeAsync(999);
+      expect(calls).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(calls).toEqual(['w2', 'w3', 'w4', 'w5', 'w6', 'w1']);
+      expect(vi.getTimerCount()).toBe(2);
+    } finally {
+      await runner.stop();
+    }
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('rotates one-at-a-time arrivals across every idle wallet', async () => {
     vi.useFakeTimers();
     const queue = syntheticQueue({ serviceMs: () => 100 });

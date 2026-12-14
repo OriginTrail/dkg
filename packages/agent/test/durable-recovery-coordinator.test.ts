@@ -65,6 +65,52 @@ describe('DurableRecoveryCoordinator', () => {
       runOwner: async () => 2,
     })).resolves.toBe(2);
   });
+
+  it('releases both owner indexes before an immediate retry and leaves that retry owned through the old finalizer', async () => {
+    const coordinator = new DurableRecoveryCoordinator<number>();
+    const held = deferred<number>();
+    let retry!: Promise<number>;
+    const settled = vi.fn(() => {
+      retry = coordinator.join({ contextGraphId: 'cg', manifestDigest: MANIFEST_A, runOwner: () => held.promise });
+    });
+    try {
+      const first = coordinator.join({
+        contextGraphId: 'cg',
+        runOwner: async owner => {
+          owner.bindManifest(MANIFEST_A);
+          owner.settle();
+          owner.settle();
+          expect(settled).toHaveBeenCalledTimes(1);
+          expect(() => owner.bindManifest(MANIFEST_B)).toThrow('after the durable recovery owner settled');
+          return 1;
+        },
+        onOwnerSettled: settled,
+      });
+      await expect(first).resolves.toBe(1);
+      const duplicate = vi.fn(async () => 3);
+      const joined = coordinator.join({ contextGraphId: 'cg', manifestDigest: MANIFEST_A, runOwner: duplicate });
+      expect(joined).toBe(retry);
+      held.resolve(2);
+      await expect(joined).resolves.toBe(2);
+      expect(duplicate).not.toHaveBeenCalled();
+      expect(settled).toHaveBeenCalledTimes(1);
+    } finally { held.resolve(2); await retry; }
+  });
+
+  it('settles an exceptional owner once and permits a retry from the settlement callback', async () => {
+    const coordinator = new DurableRecoveryCoordinator<number>();
+    const failure = new Error('slice failed');
+    let retry!: Promise<number>;
+    const settled = vi.fn(() => {
+      retry = coordinator.join({ contextGraphId: 'cg', manifestDigest: MANIFEST_A, runOwner: async () => 2 });
+    });
+    await expect(coordinator.join({
+      contextGraphId: 'cg', manifestDigest: MANIFEST_A,
+      runOwner: async () => { throw failure; }, onOwnerSettled: settled,
+    })).rejects.toBe(failure);
+    await expect(retry).resolves.toBe(2);
+    expect(settled).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('durable recovery slice outcomes', () => {

@@ -2695,7 +2695,7 @@ export class MockChainAdapter extends MockMarketplaceMethods implements ChainAda
     if (this.rsEpoch > context.endEpoch) throw new Error(`Mock: Knowledge Asset ${kaId} expired at epoch ${context.endEpoch}`);
     const tokenAmount = (context.byteSize * BigInt(epochs)) / 1024n || 1n;
     Object.assign(context, { endEpoch: context.endEpoch + BigInt(epochs), tokenAmount: context.tokenAmount + tokenAmount });
-    return { ...this.txResult(true), tokenAmount, endEpoch: Number(context.endEpoch) };
+    return { ...this.txResult(true), tokenAmount, endEpoch: Number(context.endEpoch), epoch: Number(this.rsEpoch) };
   }
 
   async getMerkleLeafCount(kaId: bigint): Promise<number> {
