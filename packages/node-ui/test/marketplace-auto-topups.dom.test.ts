@@ -224,6 +224,8 @@ describe('marketplace automatic top-ups', () => {
     // The limit the plan holds, and the cap a budget keeps for its epoch.
     expect((byTestId(c, 'mkt-topup-limit') as HTMLInputElement).value).toBe('1');
     expect(text(c, 'mkt-cap-note')).toContain('a cap you change here applies from the next epoch');
+    // The rest waits for the next renewal, but the top-up limit applies now.
+    expect(c.querySelector('[data-copy="composer.note.plan.topups"]')?.textContent).toContain('except the automatic top-up limit: that applies from now, this epoch included');
     const cont = () => byTestId(c, 'mkt-compose-continue') as HTMLButtonElement;
     for (const bad of ['11', '-1', 'x', '', '0.00005']) {
       await type(byTestId(c, 'mkt-topup-limit'), bad);

@@ -245,7 +245,11 @@ export function Composer({ catalog, funding, draft, onChange, fundsEpoch, endsAt
         </>
       )}
       {!fundsEpoch && <p className="mkt-muted mkt-xs" data-testid="mkt-cap-note" data-copy="composer.cap.note">{copy('composer.cap.note')}</p>}
-      <p className="mkt-muted mkt-xs" data-copy={fundsEpoch ? 'composer.note' : 'composer.note.plan'}>{copy(fundsEpoch ? 'composer.note' : 'composer.note.plan')}</p>
+      {/* A saved plan waits for its next renewal, but its top-up limit, shown only while it renews, applies at once (see ConfirmGate). */}
+      {(() => {
+        const note = fundsEpoch ? 'composer.note' : draft.renew ? 'composer.note.plan.topups' : 'composer.note.plan';
+        return <p className="mkt-muted mkt-xs" data-copy={note}>{copy(note)}</p>;
+      })()}
     </Card>
   );
 }

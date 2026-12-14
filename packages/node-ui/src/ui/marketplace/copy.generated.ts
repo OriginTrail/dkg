@@ -248,6 +248,7 @@ export const COPY = {
   "composer.cap.note": "A budget keeps the cap it was paid with until its epoch ends, and so do its top-ups: a cap you change here applies from the next epoch.",
   "composer.note": "One payment from this node's buyer wallet, or from the account you pick, covers the whole epoch. Sellers are paid from a shared pool for the calls they settle.",
   "composer.note.plan": "Your changes start with the next renewal. This epoch's plan stays as it is.",
+  "composer.note.plan.topups": "Your changes start with the next renewal, except the automatic top-up limit: that applies from now, this epoch included.",
   "composer.preview.admin": "Asking the node what this costs takes the node-admin token",
   "composer.cost": "Costs {cost} TRAC from {source} for epoch {epoch}",
   "composer.cost.discount": "Costs {cost} TRAC from {source} for epoch {epoch}: {value} TRAC of service, {pct}% off",
