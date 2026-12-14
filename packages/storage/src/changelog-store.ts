@@ -2,6 +2,7 @@ import { filterGraphInventory, readGraphInventory, readGraphInventoryByPrefix, t
 import { composeGraphEnumerationVisibility } from './graph-enumeration-visibility.js';
 import { parseIntTerm, stripIri, stripLiteral } from "./changelog-terms.js";
 import type { AtomicAssetReplacement } from './atomic-asset-group.js';
+import { subjectProjectionTarget } from './subject-projection.js';
 import { ChangelogReservedGraphs } from './changelog-reserved-graphs.js';
 import { assertSubjectAndInsertPayload } from './atomic-subject-insert.js';
 import { randomUUID } from 'node:crypto';
@@ -543,7 +544,9 @@ export class ChangelogStore implements TripleStoreDecorator, ChangelogReader, So
     }
     if (!this.enabled) return this.inner.update(sparql, options);
     // Reject BEFORE the mutation runs so it never touches the reserved plane.
-    this.reservedGuard.assertNoReservedRef(sparql, 'update');
+    const projectionGraph = subjectProjectionTarget(sparql, options);
+    if (projectionGraph === undefined) this.reservedGuard.assertNoReservedRef(sparql, 'update');
+    else this.reservedGuard.assertNotReserved(projectionGraph, 'update');
     await this.runExclusiveMutation('update', options, async scoped => {
       await this.inner.update!(sparql, { ...options, ...scoped });
       const hinted = (options?.touchedGraphs ?? []).filter((g) => !this.reservedGuard.isReservedGraph(g));

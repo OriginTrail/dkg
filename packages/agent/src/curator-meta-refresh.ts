@@ -11,7 +11,6 @@ import {
 } from '@origintrail-official/dkg-core';
 import {
   supportsAtomicSparqlModify,
-  tryUpdateWithTouchedGraphs,
   type Quad,
   type TripleStore,
 } from '@origintrail-official/dkg-storage';
@@ -47,8 +46,7 @@ import { ensureCuratorConnected } from './curator-peer-connection.js';
 import {
   memberListOf,
   readLocalMemberListRootRows,
-  replaceCuratorMetaDefinitionSparql,
-  replaceCuratorMetaProjectionSparql,
+  prepareCuratorMetaReplacement,
   snapshotNamesCurator,
   withoutMemberList,
 } from './curator-meta-member-list.js';
@@ -588,15 +586,12 @@ async function atomicallyReplaceCuratorMetaSnapshot(
     agent.oversizeTombstoneLog.record(filtered.dropped, 'curator-meta-refresh');
     throw new Error('Refusing partial curator metadata replacement: snapshot contains oversized literals');
   }
-  const update = keepsLocalMemberList
-    ? replaceCuratorMetaDefinitionSparql(contextGraphId, metaGraph, snapshot)
-    : replaceCuratorMetaProjectionSparql(contextGraphId, metaGraph, snapshot);
+  const replace = prepareCuratorMetaReplacement(contextGraphId, metaGraph, snapshot, keepsLocalMemberList);
   // Preparation performs no writes. Revalidate immediately before activation.
   if (!(await activationHolds())) return false;
   invalidateTargetProjections();
   try {
-    if (!(await tryUpdateWithTouchedGraphs(agent.store, update, [metaGraph],
-      { source: 'agent.metaRefresh.replace', writtenGraphs: [metaGraph] }))) {
+    if (!(await replace(agent.store, 'agent.metaRefresh.replace'))) {
       throw new Error('Triple store does not support atomic curator metadata replacement');
     }
     return true;

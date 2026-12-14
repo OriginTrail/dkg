@@ -17,13 +17,10 @@
 
 import {
   assertSafeIri,
-  formatSparqlTerm,
-  sparqlString,
-  unwrapIri,
   contextGraphDataGraphUri,
   DKG_ONTOLOGY,
 } from '@origintrail-official/dkg-core';
-import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
+import { prepareSubjectProjection, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 import { stripLiteral } from './dkg-agent-utils.js';
 
 /** The root `_meta` predicates of a graph's member list. */
@@ -112,111 +109,18 @@ export async function readLocalMemberListRootRows(
 }
 
 /**
- * Replace the definition in a graph's root `_meta` with the supplied VALUES and keep
- * the member list this node holds: the root's member-list rows and the
- * delegations are not touched. DELETE and INSERT execute in one atomic MODIFY.
+ * A definition-only refresh keeps the local member list. For an authoritative
+ * snapshot, also replace delegations with any protocol anchor (including
+ * timestamp-only remnants), retaining the node-local root revocation rows.
  */
-export function replaceCuratorMetaDefinitionSparql(
-  contextGraphId: string,
-  metaGraph: string,
-  snapshot: readonly Quad[],
-): string {
-  const root = assertSafeIri(contextGraphDataGraphUri(contextGraphId));
-  const memberList = MEMBER_LIST_ROOT_PREDICATES.map((predicate) => `<${assertSafeIri(predicate)}>`).join(', ');
-  return selectiveReplacement(metaGraph, snapshot, `
-    GRAPH <${assertSafeIri(metaGraph)}> {
-      <${root}> ?stalePredicate ?staleObject .
-      FILTER (?stalePredicate NOT IN (${memberList}))
-    }
-    BIND(<${root}> AS ?staleSubject)
-  `);
-}
-
-/**
- * Replace only the curator-replicated portion of a CG's root `_meta` graph.
- * `dkg:revokedAgent` is deliberately retained as a node-local tombstone.
- */
-export function replaceCuratorMetaProjectionSparql(
-  contextGraphId: string,
-  metaGraph: string,
-  snapshot: readonly Quad[],
-): string {
-  const contextGraphUri = assertSafeIri(contextGraphDataGraphUri(contextGraphId));
-  const delegationPrefix = `did:dkg:agent-delegation:${contextGraphId}:`;
-  assertSafeIri(metaGraph);
-  // Discover delegation subjects through their protocol predicates, not a scan
-  // of all KA lifecycle metadata. Even a damaged one-field delegation is found;
-  // all its extension rows are removed with it. An unknown-only orphan cannot
-  // grant access and is outside the authoritative delegation projection.
-  const anchors = DELEGATION_SUBJECT_PREDICATES.map(predicate => `<${assertSafeIri(predicate)}>`).join(' ');
-  // sparql-scan-allow: R4 -- subjects are bound to the CG root or indexed delegation-predicate matches; unrelated KA metadata is never enumerated.
-  return selectiveReplacement(metaGraph, snapshot, `
-      { SELECT DISTINCT ?staleSubject ?stalePredicate ?staleObject WHERE {
-        {
-          GRAPH <${metaGraph}> {
-            <${contextGraphUri}> ?stalePredicate ?staleObject .
-            FILTER (?stalePredicate != <${DKG_ONTOLOGY.DKG_REVOKED_AGENT}>)
-          }
-          BIND(<${contextGraphUri}> AS ?staleSubject)
-        }
-        UNION
-        {
-          GRAPH <${metaGraph}> {
-            VALUES ?anchor { ${anchors} }
-            ?staleSubject ?anchor ?authorityValue .
-            FILTER(STRSTARTS(STR(?staleSubject), ${JSON.stringify(delegationPrefix)}))
-            ?staleSubject ?stalePredicate ?staleObject .
-          }
-        }
-      } }
-  `);
-}
-
-/** One atomic replacement envelope; selection policies stay in their builders. */
-function selectiveReplacement(metaGraph: string, snapshot: readonly Quad[], staleRows: string): string {
-  const freshRows = replacementValues(snapshot);
-  assertSafeIri(metaGraph);
-  // Embedded Oxigraph currently loses overlapping delete/insert rows; keep
-  // exact overlap exclusion in one place until its regression passes without it.
-  return `DELETE {
-    GRAPH <${metaGraph}> { ?staleSubject ?stalePredicate ?staleObject . }
-  }
-  INSERT {
-    GRAPH <${metaGraph}> { ?freshSubject ?freshPredicate ?freshObject . }
-  }
-  WHERE {
-    {
-      ${staleRows}
-      FILTER NOT EXISTS {
-        ${freshRows}
-        FILTER(sameTerm(?freshSubject, ?staleSubject) && sameTerm(?freshPredicate, ?stalePredicate) && sameTerm(?freshObject, ?staleObject))
-      }
-    }
-    UNION
-    {
-      ${freshRows}
-    }
-  }`;
-}
-
-/**
- * Bind IRIs from data columns, separately from literal objects. This keeps
- * the changelog guard's scan of IRI references limited to the fixed update
- * template and its validated graph. No payload variable names a graph.
- * Validate each term in its RDF position before serializing the data row.
- */
-function replacementValues(snapshot: readonly Quad[]): string {
-  const rows = snapshot.map(quad => {
-    const subject = formatSparqlTerm(quad.subject, { position: 'subject' });
-    const predicate = formatSparqlTerm(quad.predicate, { position: 'predicate' });
-    const object = formatSparqlTerm(quad.object, { position: 'object' });
-    const objectColumns = object.startsWith('<')
-      ? `${sparqlString(unwrapIri(object))} true`
-      : `${object} false`;
-    return `(${sparqlString(unwrapIri(subject))} ${sparqlString(unwrapIri(predicate))} ${objectColumns})`;
-  });
-  return `VALUES (?subjectIri ?predicateIri ?objectTerm ?isIriObject) { ${rows.join('\n')} }
-    BIND(IRI(?subjectIri) AS ?freshSubject)
-    BIND(IRI(?predicateIri) AS ?freshPredicate)
-    BIND(IF(?isIriObject, IRI(?objectTerm), ?objectTerm) AS ?freshObject)`;
+export function prepareCuratorMetaReplacement(
+  contextGraphId: string, graph: string, snapshot: readonly Quad[], keepLocalMembers: boolean,
+) {
+  const root = contextGraphDataGraphUri(contextGraphId);
+  return prepareSubjectProjection(keepLocalMembers
+    ? { graph, root, keepPredicates: MEMBER_LIST_ROOT_PREDICATES }
+    : {
+      graph, root, keepPredicates: [DKG_ONTOLOGY.DKG_REVOKED_AGENT],
+      related: { subjectPrefix: memberDelegationPrefix(contextGraphId), anchors: DELEGATION_SUBJECT_PREDICATES },
+    }, snapshot);
 }

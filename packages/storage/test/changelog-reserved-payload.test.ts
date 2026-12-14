@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { expect, it, vi } from 'vitest';
-import { ChangelogStore, OxigraphStore } from '../src/index.js';
+import { ChangelogStore, OxigraphStore, prepareSubjectProjection } from '../src/index.js';
 
 it.each(['<urn:unused>', '42', 'true', '"unused"', 'UNDEF', '"unused"^^<urn:type>'])('rejects reserved targets after a VALUES column %s before either dispatch and preserves existing rows', async first => {
   const raw = new OxigraphStore(); const log = new ChangelogStore(raw);
@@ -116,4 +116,41 @@ it('rejects escaped reserved targets without any unescaped IRI trigger, through 
     expect(update).not.toHaveBeenCalled();
     expect(await log.headSeq()).toBe(0);
   } finally { vi.restoreAllMocks(); await raw.close(); }
+});
+
+it('keeps graph validation separate from projection data and rejects reserved destinations', async () => {
+  const raw = new OxigraphStore();
+  const log = new ChangelogStore(raw);
+  const graph = 'urn:public', root = 'urn:root', reserved = 'urn:dkg:changelog';
+  const reference = { subject: root, predicate: 'urn:link', object: reserved, graph };
+  try {
+    const replace = prepareSubjectProjection({ graph, root, keepPredicates: [] }, [reference]);
+    expect(await replace(log, 'test.projection')).toBe(true);
+    const row = await raw.query('ASK { GRAPH <urn:public> { <urn:root> <urn:link> <urn:dkg:changelog> } }');
+    expect(row).toEqual({ type: 'boolean', value: true });
+    const update = vi.spyOn(raw, 'update');
+    const bad = prepareSubjectProjection({ graph: reserved, root, keepPredicates: [] }, []);
+    await expect(bad(log, 'test.projection')).rejects.toThrow(/reserved/i);
+    expect(() => prepareSubjectProjection({ graph, root, keepPredicates: [] },
+      [{ ...reference, graph: reserved }])).toThrow(/multiple graphs/);
+    expect(update).not.toHaveBeenCalled();
+    expect(await log.headSeq()).toBe(1);
+  } finally { vi.restoreAllMocks(); await raw.close(); }
+});
+
+it('retains opaque update checks if a decorator changes a prepared projection', async () => {
+  const raw = new OxigraphStore();
+  const log = new ChangelogStore(raw);
+  const replace = prepareSubjectProjection({ graph: 'urn:public', root: 'urn:s', keepPredicates: [] }, []);
+  try {
+    const replaceTarget = new Proxy(log, {
+      get(target, field, receiver) {
+        if (field !== 'update') return Reflect.get(target, field, receiver);
+        return (query: string, options: Parameters<ChangelogStore['update']>[1]) =>
+          target.update(query.replaceAll('<urn:public>', '<urn:dkg:changelog>'), options);
+      },
+    });
+    await expect(replace(replaceTarget, 'test.projection')).rejects.toThrow(/reserved/i);
+    expect(await log.headSeq()).toBe(0);
+  } finally { await raw.close(); }
 });
