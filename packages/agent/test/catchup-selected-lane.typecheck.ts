@@ -8,9 +8,8 @@ const malformed: SelectedLaneAuthorityPort = { canUseLegacySharedMemorySyncForCo
 void valid; void malformed;
 
 type CatchupPort = Parameters<typeof createSharedMemoryCatchupSession>[0];
-declare const ordinary: CatchupPort['syncSharedMemoryFromPeerDetailed'];
-declare const selected: CatchupPort['syncSelectedSharedMemoryFromPeerDetailed'];
-const sync = { syncSharedMemoryFromPeerDetailed: ordinary, syncSelectedSharedMemoryFromPeerDetailed: selected };
+declare const syncSharedMemoryFromPeerDetailedExecution: CatchupPort['syncSharedMemoryFromPeerDetailedExecution'];
+const sync = { syncSharedMemoryFromPeerDetailedExecution };
 // @ts-expect-error Canonical sessions require both authority decisions.
 createSharedMemoryCatchupSession(sync);
 // @ts-expect-error A resolver alone cannot authorize ordinary fallback.

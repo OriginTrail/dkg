@@ -1,6 +1,7 @@
 // First: it mocks `node:worker_threads` for the bridge + worker round trip,
 // before `catchup-runner.ts` is loaded below.
 import { runCatchupThroughBridge } from './helpers/catchup-runner-worker-test-harness.js';
+import { sharedMemoryExecutionFromTestConvenienceMethods } from './_helpers/shared-memory-execution.js';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   emptySharedMemorySyncResult,
@@ -184,6 +185,7 @@ function catchupNode(node: {
     { kind: 'selected-shared-memory', shared, scopeComplete }
   );
   const agent = {
+    syncSharedMemoryFromPeerDetailedExecution: sharedMemoryExecutionFromTestConvenienceMethods,
     createSharedMemoryCatchupSession: DKGAgent.prototype.createSharedMemoryCatchupSession,
     prepareContextGraphCatchupMetadata: async () => 'already-confirmed',
     canUseLegacySharedMemorySyncForContextGraphV1: async () => false,

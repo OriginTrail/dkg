@@ -290,6 +290,7 @@ import {
 } from './sync/selected-swm-graph-sync-status.js';
 import {
   applySelectedSwmFreshnessResolution,
+  requireSelectedSharedMemoryExecution,
 } from './sync/shared-memory-freshness.js';
 import {
   classifyDurableProgress,
@@ -6085,10 +6086,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       contextGraphIds,
       options,
     );
-    if (execution.kind !== 'selected-shared-memory') {
-      throw new Error('Selected shared-memory execution returned an ordinary result');
-    }
-    return execution;
+    return requireSelectedSharedMemoryExecution(execution);
   }
 
   /** Internal producer shared by the ordinary and selected typed boundaries. */
