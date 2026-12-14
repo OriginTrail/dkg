@@ -4,6 +4,28 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ## [Unreleased]
 
+### Changed
+
+- A Conviction Account that `PublishingConviction` 10.0.8 or 10.1.0
+  scheduled in full can opt in and pay for marketplace services from its
+  current window's base, up to a cap per window, and then from its top-up
+  buffer, once `PublishingConviction` 10.4.0, `ServiceSubscriptions` 1.4.0,
+  `StakingV10` 10.2.0, `StakingKPI` 10.2.0 and the new
+  `ServiceSpendingStorage` 1.0.0 are deployed. The Hub owner sets the
+  cap (`setBaseServiceCapPerWindow`); it is 0 when the storage deploys, and
+  while it is 0 the buffer alone pays. The 10.0.8 schedule already booked the
+  base to the staker pool, so the storage records each base spend epoch by
+  epoch along the curve that schedule booked the window on, and `StakingV10`
+  and `StakingKPI` read each epoch's publishing pool net of it: the spend is
+  paid once, from the query/inference pool. The deploy refuses
+  `PublishingConviction` 10.4.0 without the other four, and once the Hub
+  names the storage it never leaves a `StakingV10` or `StakingKPI` older than
+  10.2.0 beside it.
+- An owner who opts such an account in lets a granted buyer spend its base
+  up to the cap each window, which leaves that much less of the window for
+  publishing, and the buffer that publishing overflow uses; a publish above
+  what is left then falls through to a direct spend at full price.
+
 ### Fixed
 
 - A node now serves the Verifiable Memory metadata of a large context
