@@ -12,18 +12,16 @@ import { transitionGraphScope } from './sparql-query-transition.js';
  */
 export function preserveExistsBindings(scope: PreparedSparqlQuery): PreparedSparqlQuery {
   const { tokens } = scope.prepared;
-  type Group = { end: number; opening: number; offset: number; directSelect: boolean;
+  type Group = { end: number; filterEnd: number; opening: number; offset: number; directSelect: boolean;
     variables: Set<string>; assigned: Set<string>; boundary: boolean };
   const groups: Group[] = [], active: Group[] = [];
-  const filters: Array<{ end: number; group: Group }> = [];
   const symbol = (index: number, value: string) => tokens[index]?.kind === 'symbol' && tokens[index].logicalValue === value;
   for (let index = 0; index < tokens.length; index++) {
     while (active.length && active.at(-1)!.end < index) active.pop();
-    while (filters.length && filters.at(-1)!.end < index) filters.pop();
     if (symbol(index, '{') && (active.length || isSparqlKeyword(tokens, index - 1, 'EXISTS'))) {
       const end = scope.structure.braces.matchingTokenIndexes[index];
       if (end !== undefined && end > index) {
-        const group: Group = { end, opening: index, offset: tokens[index].end,
+        const group: Group = { end, filterEnd: -1, opening: index, offset: tokens[index].end,
           directSelect: isSubqueryGroup(scope, index), variables: new Set(), assigned: new Set(),
           boundary: isSubqueryGroup(scope, index) || isSparqlKeyword(tokens, index - 1, 'EXISTS') || isSparqlKeyword(tokens, index - 1, 'MINUS') };
         groups.push(group); active.push(group);
@@ -37,9 +35,9 @@ export function preserveExistsBindings(scope: PreparedSparqlQuery): PreparedSpar
     }
     if (group.directSelect) continue;
     const end = readFilterExpressionEnd(scope, index);
-    if (end > index && end < group.end) filters.push({ end, group });
+    if (end > index && end < group.end) group.filterEnd = end;
     const token = tokens[index];
-    if (token.kind === 'variable' && filters.at(-1)?.group === group) group.variables.add(token.logicalValue.slice(1));
+    if (token.kind === 'variable' && index <= group.filterEnd) group.variables.add(token.logicalValue.slice(1));
   }
   let source = '', cursor = 0;
   const owners: Array<{ group: Group; counts: Map<string, number> }> = [];
