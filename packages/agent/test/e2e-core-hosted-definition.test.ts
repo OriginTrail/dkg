@@ -177,7 +177,7 @@ describe('E2E: a Core serves the owner\'s definition of a hosted registered publ
     const fetched = await member.bootstrapRfc64CatalogContextGraphMetadataFromPeersV1(
       contextGraphId,
       undefined,
-      { contextGraphId, onChainId },
+      admission.metadataAuthority,
     );
 
     // The definition came from a connected peer, the Core, not from the chain

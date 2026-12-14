@@ -58,6 +58,7 @@ function runner(peers: string[], slices: Record<string, Slice[]>, store = new Me
   const atSliceStart: Array<{ peerId: string; checkpoint?: SyncCheckpointEntry }> = [];
   const info: string[] = [];
   const dependencies: DurableRecoveryRunnerDependencies = {
+    authorize: async () => ({ kind: 'allowed' as const }),
     checkpointStore: store,
     isRunning: () => true,
     resolvePreferredPeerId: async () => undefined,

@@ -387,6 +387,7 @@ function oneSlotNode(steps: Record<string, Step[]>, options: { selected?: readon
   const deferredResult = () => ({ ...createIncompleteDurableSyncResult(), deferredBackpressure: 1 });
 
   const dependencies = (graph: string): DurableRecoveryRunnerDependencies => ({
+    authorize: async () => ({ kind: 'allowed' as const }),
     checkpointStore: store,
     isRunning: () => true,
     resolvePreferredPeerId: async () => undefined,
@@ -471,6 +472,7 @@ async function ownerWithExactRequest(exact: ExactRecoveryActionOutcome) {
   const warnings: string[] = [];
   let exactRequests = 0;
   const execution = await runner.run({ contextGraphId: 'g', dependencies: {
+      authorize: async () => ({ kind: 'allowed' as const }),
     checkpointStore: new MemorySyncCheckpointStore(), isRunning: () => true, resolvePreferredPeerId: async () => undefined,
     connectRequestedPeer: async () => {}, primeConnections: async () => {}, liveConnectionPeerIds: () => PEERS,
     admitPeer: async () => true, isPrivateContextGraph: async () => false, orderPeerIds: (peerIds) => [...peerIds],
@@ -488,6 +490,74 @@ async function ownerWithExactRequest(exact: ExactRecoveryActionOutcome) {
 }
 
 describe('durable recovery under local backpressure', () => {
+  it('keeps a retry that wakes after the cached deferral but before coordinator finalization', async () => {
+    const node = oneSlotNode({ a: ['done'], b: ['done'] });
+    const busy = node.run('b'); await settle(() => node.pending.length === 1);
+    expect((await node.run('a')).outcome).toBe('deferred');
+    const setRetry = node.turns.setRetry.bind(node.turns);
+    let woke = false;
+    node.turns.setRetry = (graph, retry) => {
+      setRetry(graph, retry);
+      if (graph === 'a' && !woke) {
+        woke = true;
+        // This queued handover lands after isDeferred succeeds, before the
+        // Promise.finally that normally releases the cached-result owner.
+        queueMicrotask(() => {
+          const busySlice = node.pending.shift()!;
+          expect(busySlice.graph).toBe('b');
+          busySlice.release(); node.freeSlot(); node.turns.roundEnded('b');
+        });
+      }
+    };
+    expect((await node.run('a')).outcome).toBe('deferred');
+    await node.release('a');
+    await busy;
+    await settle(() => node.ran.includes('a'));
+    expect(node.ran.filter(graph => graph === 'a')).toHaveLength(1);
+    node.advance(60_000); await macrotask();
+    expect(node.ran.filter(graph => graph === 'a')).toHaveLength(1);
+  });
+
+  it('uses a retry turn that wakes while the existing owner awaits authorization', async () => {
+    const { clock, advance } = manualClock();
+    const turns = new DurableRecoveryTurns(clock);
+    const runner = new DurableRecoveryRunner({ turns });
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let holdAuthorization = false;
+    let authorizationEntered = false;
+    let slices = 0;
+    const dependencies: DurableRecoveryRunnerDependencies = {
+      checkpointStore: new MemorySyncCheckpointStore(), isRunning: () => true,
+      resolvePreferredPeerId: async () => undefined, connectRequestedPeer: async () => {},
+      primeConnections: async () => {}, liveConnectionPeerIds: () => [PEERS[0]!],
+      admitPeer: async () => true, isPrivateContextGraph: async () => false,
+      orderPeerIds: peers => [...peers], isSyncCapable: async () => true,
+      authorize: async () => {
+        if (holdAuthorization) { authorizationEntered = true; await held; }
+        return { kind: 'allowed' };
+      },
+      executeSlice: async () => ++slices === 1
+        ? { result: { ...createIncompleteDurableSyncResult(), deferredBackpressure: 1 },
+          decision: { strategy: 'not-started' }, admission: 'local-admission-deferred' }
+        : inSlot({ result: { ...createIncompleteDurableSyncResult(), complete: true }, decision: { strategy: 'legacy' } }),
+      logDebug: () => {}, logInfo: () => {}, logWarn: () => {},
+    };
+    const run = () => runner.run({ contextGraphId: 'g', dependencies });
+    expect((await run()).outcome).toBe('deferred');
+    holdAuthorization = true;
+    const waiting = run();
+    await settle(() => authorizationEntered);
+    advance(1_000);
+    await macrotask(); // timer retry joins the owner waiting on authorization
+    expect(turns.isDeferred('g')).toBe(false);
+    holdAuthorization = false; release();
+    await expect(waiting).resolves.toMatchObject({ outcome: 'terminal', slices: 1 });
+    expect(slices).toBe(2);
+    advance(60_000); await macrotask();
+    expect(slices).toBe(2);
+  });
+
   it('skips ten thousand unsubscribed waiters without rejecting the completed owner or losing the next turn', async () => {
     const node = oneSlotNode({ healthy: ['done'], next: ['done'] });
     const healthy = node.run('healthy');
@@ -659,6 +729,7 @@ describe('durable recovery under local backpressure', () => {
     ];
     const peers: string[] = [];
     const execution = await runner.run({ contextGraphId: 'g', dependencies: {
+      authorize: async () => ({ kind: 'allowed' as const }),
       checkpointStore: new MemorySyncCheckpointStore(), isRunning: () => true, resolvePreferredPeerId: async () => undefined,
       connectRequestedPeer: async () => {}, primeConnections: async () => {}, liveConnectionPeerIds: () => PEERS,
       admitPeer: async () => true, isPrivateContextGraph: async () => false, orderPeerIds: (peerIds) => [...peerIds],
@@ -677,6 +748,7 @@ describe('durable recovery under local backpressure', () => {
     const runner = new DurableRecoveryRunner({ turns: new DurableRecoveryTurns(manualClock().clock) });
     const peers: string[] = [];
     const execution = await runner.run({ contextGraphId: 'g', dependencies: {
+      authorize: async () => ({ kind: 'allowed' as const }),
       checkpointStore: new MemorySyncCheckpointStore(), isRunning: () => true, resolvePreferredPeerId: async () => undefined,
       connectRequestedPeer: async () => {}, primeConnections: async () => {}, liveConnectionPeerIds: () => PEERS,
       admitPeer: async () => true, isPrivateContextGraph: async () => false, orderPeerIds: (peerIds) => [...peerIds],

@@ -2011,7 +2011,8 @@ describe('DKGAgent sync retry — periodic reconciler', () => {
         connectionKey: null,
       });
       expect(outcome).toBe('deferred-backpressure');
-      expect(connectPeer).toHaveBeenCalledWith(peerA, {});
+      // Admission pressure defers before dialing or dispatching private recovery.
+      expect(connectPeer).not.toHaveBeenCalled();
       expect(recoverContextGraphSwmFromPeer.calls).toEqual([]);
       expect(syncState(agent).snapshot(peerA).backoff !== undefined).toBe(false);
     } finally {

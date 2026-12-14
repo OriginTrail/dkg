@@ -122,6 +122,14 @@ export class DurableRecoveryTurns {
     return this.line.get(contextGraphId)?.state === 'deferred';
   }
 
+  /** The lane no longer owns this graph: discard its obsolete queued retry. */
+  retire(contextGraphId: string): void {
+    const waiter = this.line.get(contextGraphId);
+    this.leaveLine(contextGraphId);
+    if (waiter?.state === 'parked') waiter.resume(false);
+    this.roundEnded(contextGraphId);
+  }
+
   /** A later caller's inputs for the retry of a deferred graph. */
   setRetry(contextGraphId: string, retry: DurableRecoveryRetry): void {
     const waiter = this.line.get(contextGraphId);

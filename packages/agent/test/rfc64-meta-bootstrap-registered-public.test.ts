@@ -1,3 +1,4 @@
+import { projectRegisteredPublicMetadataAuthority } from '../src/registered-public-metadata-authority.js';
 // SPDX-License-Identifier: Apache-2.0
 
 /**
@@ -43,7 +44,7 @@ const ON_CHAIN_ID_PREDICATE = `${DKG_ONTOLOGY.DKG_CONTEXT_GRAPH}OnChainId`;
 const contextGraphId = `${OWNER}/registered-public` as ContextGraphIdV1;
 const metaGraph = contextGraphMetaGraphUri(contextGraphId);
 const contextGraphUri = contextGraphDataGraphUri(contextGraphId);
-const registeredProof = Object.freeze({ contextGraphId, onChainId: ON_CHAIN_ID });
+const registeredProof = projectRegisteredPublicMetadataAuthority(contextGraphId, { kind: 'public', onChainId: BigInt(ON_CHAIN_ID) });
 
 function metaQuad(predicate: string, object: string): Quad {
   return { subject: contextGraphUri, predicate, object, graph: metaGraph };
@@ -73,6 +74,7 @@ interface AcceptedPolicyShape {
 interface BootstrapAgentOptions {
   /** What the one connected peer serves for the graph's `_meta`. */
   readonly served?: readonly Quad[];
+  readonly alias?: (id: string) => string | undefined;
   /** The accepted RFC-64 policy snapshot, `null` until the catalog holds one. */
   readonly accepted?: AcceptedPolicyShape | null;
   /** The connected peers the bootstrap may ask; default the one serving peer. */
@@ -101,6 +103,7 @@ function createBootstrapAgent(store: OxigraphStore, options: BootstrapAgentOptio
     store,
     log,
     peerId: 'local-peer',
+    resolveContextGraphIdAlias: options.alias ?? (() => undefined),
     localContextGraphProvenance: { hasLocalCreate: () => false },
     subscribedContextGraphs: new Map([[contextGraphId, { subscribed: true }]]),
     readAcceptedRfc64CatalogAccessSnapshotV1: () => options.accepted ?? null,
@@ -170,6 +173,37 @@ async function rootMetaRows(store: OxigraphStore): Promise<Array<{ p: string; o:
 }
 
 describe('RFC-64 metadata bootstrap of a registered public graph (#3264)', () => {
+  it.each([
+    ['structural', { contextGraphId, onChainId: ON_CHAIN_ID }],
+    ['cloned', structuredClone(registeredProof)],
+  ])('refuses %s public proof without fetching or adding a background chain read', async (_kind, forged) => {
+    const store = new OxigraphStore();
+    try {
+      const harness = createBootstrapAgent(store);
+      await expect(bootstrap(harness.agent, forged as never)).resolves.toBe('no-accepted-public-policy');
+      expect(harness.fetchSyncPages).not.toHaveBeenCalled();
+      expect(harness.resolveActivePublicContextGraphChainProof).not.toHaveBeenCalled();
+    } finally { await store.close(); }
+  });
+
+  it.each([true, false])('accepts aliased public proof only for its resolved graph (matching=%s)', async matching => {
+    const store = new OxigraphStore();
+    try {
+      const hash = `0x${'ab'.repeat(32)}`;
+      const evidence = projectRegisteredPublicMetadataAuthority(hash, { kind: 'public', onChainId: 7n });
+      const alias = vi.fn((id: string) => id === hash ? (matching ? contextGraphId : `${OWNER}/unrelated-graph`) : undefined);
+      const harness = createBootstrapAgent(store, { accepted: null, alias });
+      const target = contextGraphId;
+      await expect(harness.agent.bootstrapRfc64CatalogContextGraphMetadataFromPeersV1(target, undefined, evidence))
+        .resolves.toBe(matching ? 'fetched' : 'no-accepted-public-policy');
+      expect(alias).toHaveBeenCalledWith(hash);
+      expect(harness.fetchSyncPages).toHaveBeenCalledTimes(matching ? 1 : 0);
+      expect(harness.resolveActivePublicContextGraphChainProof).not.toHaveBeenCalled();
+      if (matching) await expect(holdsAuthoritativePublicDefinitionV1(store, contextGraphId)).resolves.toBe(true);
+      else expect(await rootMetaRows(store)).toEqual([]);
+    } finally { await store.close(); }
+  });
+
   it('pulls the declaration from a connected peer although the chain proof already confirms the graph', async () => {
     const store = new OxigraphStore();
     try {

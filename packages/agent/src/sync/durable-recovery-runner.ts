@@ -1,3 +1,4 @@
+import type { DurableCatchupAttempt } from '../durable-recovery-types.js';
 import type { GraphOwnedRecoveryInput } from './requester/graph-owned-recovery.js';
 import { recoveryActionDiagnostics, exactRecoveryActionOutcome, type DurableRecoveryDiagnostics, type ExactRecoveryActionOutcome } from './durable-recovery-action.js';
 import { accountDurableRecoveryAction, type DurableRecoveryAccounting, type MutableDurableRecoveryPeerHealth } from './durable-recovery-peer-health.js';
@@ -37,7 +38,7 @@ import { DurableRecoveryTurns, type DurableRecoveryRetry } from './durable-recov
  */
 export type DurableRecoveryExecutionOutcome = DurableRecoveryContinuationOutcome | 'deferred';
 
-export interface DurableRecoveryExecution {
+export type DurableRecoveryExecution = DurableCatchupAttempt & {
   readonly outcome: DurableRecoveryExecutionOutcome;
   readonly result: DurableSyncResult;
   readonly peerResults: readonly DurableRecoveryPeerExecution[];
@@ -45,7 +46,7 @@ export interface DurableRecoveryExecution {
   readonly peerId?: string;
   readonly manifestDigest?: DurableManifestDigest;
   readonly safeOffset: number;
-}
+};
 
 export interface DurableRecoveryPeerExecution {
   readonly peerId: string;
@@ -58,7 +59,12 @@ export interface DurableRecoveryRunOptions {
   readonly candidatesAreSyncCapable?: boolean;
 }
 
+export type DurableRecoveryRunAdmission = { readonly kind: 'allowed' }
+  | { readonly kind: 'refused'; readonly reason: 'catalog-authoritative' };
+
 export interface DurableRecoveryRunnerDependencies {
+  /** Current lane authority, checked before a queued shortcut and each physical action. */
+  authorize(): Promise<DurableRecoveryRunAdmission>;
   readonly checkpointStore: SyncCheckpointStore;
   isRunning(): boolean;
   resolvePreferredPeerId(): Promise<string | undefined>;
@@ -148,7 +154,7 @@ type MutablePeerExecution = {
 function deferredExecution(options: DurableRecoveryRunOptions | undefined): DurableRecoveryExecution {
   const result = { ...createIncompleteDurableSyncResult(), deferredBackpressure: 1 };
   const peerId = options?.candidatePeerIds?.[0];
-  return { outcome: 'deferred', result, peerResults: peerId === undefined ? [] : [{ peerId, result }], slices: 0, safeOffset: 0 };
+  return { kind: 'attempted', outcome: 'deferred', result, peerResults: peerId === undefined ? [] : [{ peerId, result }], slices: 0, safeOffset: 0 };
 }
 
 /** Owns graph-level recovery single-flight, peer health, ranking, continuation and turns at the sync slots. */
@@ -188,14 +194,25 @@ export class DurableRecoveryRunner {
       }),
       admissible: () => dependencies.admissionAvailable?.() ?? true,
     };
-    if (this.turns.isDeferred(contextGraphId)) {
-      // The graph waits for a sync slot and the runner retries it: answer at once, without a round.
-      this.turns.setRetry(contextGraphId, retry);
-      return Promise.resolve(deferredExecution(input.options));
-    }
     return this.coordinator.join({
       contextGraphId,
-      runOwner: owner => this.runOwner(contextGraphId, input.options ?? {}, owner, dependencies, retry),
+      runOwner: async owner => {
+        // Admission belongs to the graph owner, before either a cached deferral
+        // or peer discovery. Physical actions check it again after async work.
+        const admission = await dependencies.authorize();
+        if (admission.kind === 'refused') {
+          this.turns.retire(contextGraphId);
+          owner.settle();
+          return { kind: 'not-attempted', reason: admission.reason, outcome: 'no-progress',
+            result: createIncompleteDurableSyncResult(), peerResults: [], slices: 0, safeOffset: 0 };
+        }
+        if (this.turns.isDeferred(contextGraphId)) {
+          this.turns.setRetry(contextGraphId, retry);
+          owner.settle(); // Release before a slot handover can retry this deferred graph.
+          return deferredExecution(input.options);
+        }
+        return this.runOwner(contextGraphId, input.options ?? {}, owner, dependencies, retry);
+      },
       onOwnerSettled: () => this.turns.roundEnded(contextGraphId),
     });
   }
@@ -260,9 +277,7 @@ export class DurableRecoveryRunner {
       accumulateProgress(execution.progressTotals, diagnostics);
     };
 
-    const finish = (
-      outcome: DurableRecoveryExecutionOutcome,
-    ): DurableRecoveryExecution => {
+    const finish = (outcome: DurableRecoveryExecutionOutcome): DurableRecoveryExecution => {
       owner.settle();
       for (const continuation of metaContinuations.values()) {
         if (continuation.state) {
@@ -293,6 +308,7 @@ export class DurableRecoveryRunner {
           result: { ...(outcome === 'deferred' && peerId === lastPeerId ? deferred(diagnostics) : diagnostics),
             complete: outcome === 'terminal' && peerId === lastPeerId } })),
         slices,
+        kind: 'attempted',
         ...(lastPeerId ? { peerId: lastPeerId } : {}),
         ...(owner.manifestDigest ? { manifestDigest: owner.manifestDigest } : {}),
         safeOffset,
@@ -513,6 +529,7 @@ export class DurableRecoveryRunner {
     for (;;) {
       if (!deps.isRunning()) return finish('no-progress');
 
+
       // Exact batches are actions of this same owner loop; their order is retained
       // across admission releases without a nested execution/bookkeeping loop.
       let action: DurableRecoveryAction | undefined = fetchPolicy.nextExact();
@@ -526,6 +543,12 @@ export class DurableRecoveryRunner {
         action = { kind: 'graph-round', peerId: candidate.peerId };
       }
 
+      const admission = await deps.authorize();
+      if (admission.kind === 'refused') {
+        this.turns.retire(contextGraphId);
+        const result = finish('no-progress');
+        return slices === 0 ? { ...result, kind: 'not-attempted', reason: admission.reason } : result;
+      }
       slices += 1;
       lastPeerId = action.peerId;
       this.turns.sliceStarting(contextGraphId);

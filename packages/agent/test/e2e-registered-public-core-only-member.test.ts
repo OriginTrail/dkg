@@ -1,3 +1,4 @@
+import { projectRegisteredPublicMetadataAuthority } from '../src/registered-public-metadata-authority.js';
 // SPDX-License-Identifier: Apache-2.0
 
 /**
@@ -246,7 +247,7 @@ describe('E2E: a member that reaches a registered public graph only through a Co
     const fetched = await member.bootstrapRfc64CatalogContextGraphMetadataFromPeersV1(
       contextGraphId,
       undefined,
-      { contextGraphId, onChainId },
+      projectRegisteredPublicMetadataAuthority(contextGraphId, { kind: 'public', onChainId: BigInt(onChainId) }),
     );
 
     // The definition comes from the chain registration: no peer the member

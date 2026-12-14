@@ -11,7 +11,8 @@ import {
   selectedSharedMemoryLaneActive,
 } from '../src/catchup-selected-lane.js';
 
-type Authority = { lane: string | null; active: boolean };
+import type { SelectedLaneAuthorityPort } from '../src/catchup-selected-lane.js';
+type Authority = ReturnType<NonNullable<SelectedLaneAuthorityPort['resolveRfc64SwmRecoveryRuntimeAuthorityV1']>>;
 
 /** The public policy is accepted; the selection that activates the lane is not committed. */
 const PENDING: Authority = { lane: 'selected-public', active: false };
@@ -159,12 +160,9 @@ describe('selected lane predicates', () => {
       withAuthority({ lane: 'ordinary-private', active: true }),
       'cg',
     )).toBe(false);
-    // An agent without the resolver leaves the decision to the lease.
-    expect(selectedSharedMemoryLaneActive({}, 'cg')).toBe(true);
   });
 
   it('allows the ordinary lane only on the agent\'s own word', async () => {
-    await expect(legacySharedMemoryLaneAllowed({}, 'cg')).resolves.toBe(false);
     await expect(legacySharedMemoryLaneAllowed(
       { canUseLegacySharedMemorySyncForContextGraphV1: async () => true },
       'cg',

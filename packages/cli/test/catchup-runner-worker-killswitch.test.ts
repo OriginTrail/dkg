@@ -175,7 +175,7 @@ describe('catch-up progressive walk kill-switch', () => {
           peak = Math.max(peak, inFlight);
           await delay(2);
           inFlight -= 1;
-          return sharedResult();
+          return { kind: 'selected-shared-memory', shared: sharedResult(), scopeComplete: true };
         }
         case 'finalizeCatchup':
           return null;
