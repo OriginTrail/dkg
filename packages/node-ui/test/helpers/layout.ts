@@ -20,20 +20,32 @@ export const report = (f: Finding): string => `${f.id} (line ${f.line})\n    →
 const isCss = (s: Source) => s.file.endsWith('.css');
 const isTsx = (s: Source) => s.file.endsWith('.tsx');
 
-interface Rule { file: string; selector: string; line: number; decls: { prop: string; value: string }[] }
+/**
+ * The rules read what's parsed here, once per set of sources: the CSS rules with their
+ * selectors already parsed, and the JSX elements. A rule only reads them; it never changes them.
+ */
+function once<T>(read: (sources: Source[]) => T): (sources: Source[]) => T {
+  const seen = new WeakMap<Source[], T>();
+  return (sources) => {
+    if (!seen.has(sources)) seen.set(sources, read(sources));
+    return seen.get(sources)!;
+  };
+}
+
+interface Rule { file: string; selector: string; /** The selector, parsed. */ parsed: Selector; line: number; decls: { prop: string; value: string }[] }
 
 /** Every style rule, outside @keyframes: its selectors one by one, and its declarations. */
-function cssRules(sources: Source[]): Rule[] {
+const cssRules = once((sources: Source[]): Rule[] => {
   const out: Rule[] = [];
   for (const { file, text } of sources.filter(isCss)) {
     postcss.parse(text).walkRules((rule) => {
       if (rule.parent?.type === 'atrule' && /keyframes$/i.test((rule.parent as postcss.AtRule).name)) return;
       const decls = rule.nodes.filter((n): n is postcss.Declaration => n.type === 'decl').map((d) => ({ prop: d.prop.toLowerCase(), value: d.value }));
-      for (const selector of rule.selectors) out.push({ file, selector: selector.replace(/\s+/g, ' '), line: rule.source?.start?.line ?? 0, decls });
+      for (const selector of rule.selectors) out.push({ file, selector: selector.replace(/\s+/g, ' '), parsed: parseSelector(selector), line: rule.source?.start?.line ?? 0, decls });
     });
   }
   return out;
-}
+});
 
 /**
  * A selector, read by postcss-selector-parser: its alternatives, each a list of compounds
@@ -100,9 +112,9 @@ const AROUND_EVERY_VIEW = ['light', 'v10-center-content'];
  * and whether it's a direct child is ignored. A place that only another file names doesn't
  * count, except what's around every view.
  */
-function styles(selector: string, e: Element): boolean {
+function styles(rule: Rule, e: Element): boolean {
   const classes = new Set(e.classes);
-  return parseSelector(selector).nodes.some((complex) => {
+  return rule.parsed.nodes.some((complex) => {
     const own = compoundsOf(complex).at(-1);
     return !!own && namesClass(own) && complexMatches(complex, classes, e.around);
   });
@@ -110,7 +122,7 @@ function styles(selector: string, e: Element): boolean {
 
 interface Element { file: string; line: number; node: Jsx; tag: string; classes: string[]; /** The classes on the elements around it in its file. */ around: ReadonlySet<string> }
 
-function elements(sources: Source[]): Element[] {
+const elements = once((sources: Source[]): Element[] => {
   const out: Element[] = [];
   for (const { file, text } of sources.filter(isTsx)) {
     const tree = parseTsx(text, file);
@@ -119,7 +131,7 @@ function elements(sources: Source[]): Element[] {
     });
   }
   return out;
-}
+});
 
 /** An element's name in a finding: its classes, or its tag when it has none. */
 const named = (e: Element) => `${e.file}: <${e.tag}${e.classes.length ? ` ${e.classes.join(' ')}` : ''}>`;
@@ -146,7 +158,7 @@ export function cardPadding(sources: Source[]): Finding[] {
   // A menu shares the nested corners, but pads its rows instead.
   const surfaces = all.filter((e) => isSurface(e.classes) && !e.classes.some((c) => /-(menu|popover)$/.test(c)));
   return cssRules(sources).filter((r) => !r.selector.includes('::') && r.decls.some((d) => /^padding(-|$)/.test(d.prop))).flatMap((r) => {
-    const styled = surfaces.filter((e) => styles(r.selector, e));
+    const styled = surfaces.filter((e) => styles(r, e));
     if (!styled.length) return [];
     const isNested = styled.some((e) => e.classes.includes('ds-card-nested'));
     const allowed = isNested ? /^(0|var\(--pad-nested(-sm)?\))$/ : /^(0|var\(--pad-(card|compact)\))$/;
@@ -175,7 +187,7 @@ const FIGURE = /^(fmtTrac\w*|fmtUsd\w*|fmtAt|fmtTime\w*|relAt|formatNumber|forma
 /** Mono is for identifiers, queries and code: a figure in it reads as one of those. */
 export function monoFigures(sources: Source[]): Finding[] {
   const mono = cssRules(sources).filter((r) => r.decls.some((d) => /^font(-family)?$/.test(d.prop) && d.value.includes('--font-mono')));
-  return elements(sources).filter((e) => mono.some((r) => styles(r.selector, e)) && ts.isJsxElement(e.node) && callsIn(e.node, true).some((c) => FIGURE.test(c.name)))
+  return elements(sources).filter((e) => mono.some((r) => styles(r, e)) && ts.isJsxElement(e.node) && callsIn(e.node, true).some((c) => FIGURE.test(c.name)))
     .map((e) => ({ id: named(e), line: e.line, use: 'figures use the interface type with tabular numbers (ds-num, mkt-figure); keep mono for the identifier beside them' }));
 }
 
