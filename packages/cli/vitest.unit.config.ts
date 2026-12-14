@@ -345,6 +345,8 @@ export default defineConfig({
           'test/publisher-startup-admission.test.ts',
           'test/publisher-startup-lifecycle.test.ts',
           'test/daemon-publisher-startup-cancellation.test.ts',
+          // Deferred publisher startup retried after chain-unavailable failures, incl. real attempts against refused endpoints.
+          'test/publisher-startup-retry.test.ts',
           'test/daemon-checkpoint-startup.test.ts',
           'test/publisher-availability.test.ts',
           'test/log-sink.test.ts',
@@ -423,6 +425,7 @@ export default defineConfig({
           'test/daemon-startup-wait.test.ts',
           'test/oxigraph-server.test.ts',
           'test/oxigraph-server-native.test.ts',
+          'test/merged-member-revision-native.test.ts',
           // A peer's write with a malformed term, on the pinned real server.
           'test/peer-write-term-validation-oxigraph-server.test.ts',
           'test/oxigraph-server-wal.test.ts',
@@ -438,6 +441,10 @@ export default defineConfig({
           'test/oxigraph-orphan-native.test.ts',
           'test/process-inventory.test.ts',
           'test/oxigraph-managed.test.ts',
+          // The sync responder against the real pinned executable, started as
+          // a node starts its managed store: page cost of a large metadata
+          // graph under the store's own client deadline.
+          'test/sync-large-graph-store-deadline-native.test.ts',
           // Opt-in via BLAZEGRAPH_INTEGRATION_TEST=1. Skips silently
           // (no fetch / no docker spawn) when the env-var is unset, so
           // keeping it in the fast unit lane costs nothing.
@@ -515,12 +522,14 @@ export default defineConfig({
           'test/daemon-context-graph-bootstrap.test.ts',
           'test/daemon-sync-agents-meta-wiring.test.ts',
           'test/daemon-storage-ack-timing-wiring.test.ts',
+          'test/daemon-wallet-rpc-wiring.test.ts',
           'test/daemon-managed-boot-wiring.test.ts',
           // OT-RFC-73 P14 — the store control path's default and its store.controlReservedSlots setting: the
           // config type and loader, and the daemon configuring the path before any store call. No hardhat.
           'test/store-control-path-config.test.ts',
           'test/daemon-store-control-path-wiring.test.ts',
           'test/daemon-api-bind-guard.test.ts',
+          'test/request-origin-guard.test.ts',
         ],
     testTimeout: runsDaemonHttpBehavior ? 120_000 : 60_000,
     globalSetup: runsDaemonHttpBehavior ? ['../chain/test/hardhat-global-setup.ts'] : [],

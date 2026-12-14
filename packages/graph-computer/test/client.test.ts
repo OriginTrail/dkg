@@ -88,14 +88,18 @@ describe('Program client', () => {
   });
   it('loads source through an agent-signed request and verifies the returned graph scope', async () => {
     const source = 'export function run() { return 42; }';
+    let lists: { requiredTools: unknown[]; permittedPrograms: unknown[] } = { requiredTools: ['urn:tool:read'], permittedPrograms: ['urn:program:2'] };
     const fetch = vi.fn<typeof globalThis.fetch>(async (url, init) => {
       verifyHttp(new URL(String(url)), init!);
       return json({ contextGraphId: program.graphId, programIri: program.programIri, layer: 'wm',
-        source, version: '1', language: 'typescript-v1', authorAgentAddress: wallet.address,
-        requiredTools: [], permittedPrograms: [] });
+        source, version: '1', language: 'typescript-v1', authorAgentAddress: wallet.address, ...lists });
     });
-    expect(await client(fetch).programs.getSource(program)).toMatchObject({ source, sourceHash: sha256(source) });
+    expect(await client(fetch).programs.getSource(program)).toMatchObject({ source, sourceHash: sha256(source), ...lists });
     await expect(client(fetch).programs.getSource({ ...program, graphId: 'other-graph' })).rejects.toMatchObject({ code: 'INVALID_RESPONSE' });
+    for (const bad of [{ requiredTools: [7], permittedPrograms: [] }, { requiredTools: [], permittedPrograms: [null] }]) {
+      lists = bad;
+      await expect(client(fetch).programs.getSource(program)).rejects.toMatchObject({ code: 'INVALID_RESPONSE' });
+    }
   });
   it('snapshots and signs canonical TypeScript inputs with the daemon v4 scope', async () => {
     const inputs = [{ z: 2, a: [1, 'é'] }];

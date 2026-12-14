@@ -29,8 +29,8 @@ const WORKER_CASES = OXIGRAPH_WRITE_CASES.filter((c) => c.worker !== false);
 
 /** An engine `update` call with the plan's operations around `own`. */
 const carrying = (own: string, plan: ReadGraphWritePlan = PLAN) => `update\n${[...plan.before, own, ...plan.after].join('\n;\n')}`;
-// insert refuses operations, and so does a delete of a quad with a blank node (below).
-const plannedCases = OXIGRAPH_WRITE_CASES.filter((c) => c.name !== 'insert' && c.name !== 'delete with a blank node');
+// A delete naming a stored blank node cannot carry a plan (below).
+const plannedCases = OXIGRAPH_WRITE_CASES.filter((c) => c.name !== 'delete with a blank node');
 const plannedMethods = (cases: readonly OxigraphWriteCase[]) => [...new Set(cases.map((c) => c.name.split(' ')[0]!))].sort();
 
 /**
@@ -39,6 +39,7 @@ const plannedMethods = (cases: readonly OxigraphWriteCase[]) => [...new Set(case
  * carries the operations.
  */
 const ONE_UPDATE: Readonly<Record<string, string>> = {
+  'insert': `INSERT DATA {\n  GRAPH <${G}> {\n    <${S}> <${P}> "one" .\n    <${S}> <${P}> "two" .\n  }\n}`,
   'delete': `DELETE DATA { GRAPH <${G}> { <${S}> <${P}> "one" . } }`,
   'deleteByPattern': `DELETE { GRAPH <${G}> { <${S}> ?p ?o } } WHERE { GRAPH <${G}> { <${S}> ?p ?o } }`,
   'deleteByPatternWithoutCount': `DELETE { GRAPH <${G}> { ?s <${P}> ?o } } WHERE { GRAPH <${G}> { ?s <${P}> ?o } }`,
@@ -77,7 +78,7 @@ describe('OxigraphStore engine calls with read-graph operations', () => {
 });
 
 describe('OxigraphWorkerStore worker messages with read-graph operations', () => {
-  const workerPlannedCases = WORKER_CASES.filter((c) => c.name !== 'insert' && c.name !== 'delete with a blank node');
+  const workerPlannedCases = WORKER_CASES.filter((c) => c.name !== 'delete with a blank node');
 
   it('a delete of a quad with a blank node posts its plan, and the worker refuses it before it changes anything', async () => {
     const blankNode = WORKER_CASES.find((c) => c.name === 'delete with a blank node')!;
@@ -131,16 +132,14 @@ registerWriteRequestContract({
     return oneUpdate !== undefined ? [carrying(oneUpdate, plan)]
       : baseline.map((call, index) => index === write.dataRequest ? carrying(call.slice('update\n'.length), plan) : call);
   },
-  insertError: /OxigraphStore\.insert cannot send read-graph operations in its request/,
 });
 registerWriteRequestContract({
   name: 'OxigraphWorkerStore common write contract', cases: WORKER_CASES,
-  plannedCases: WORKER_CASES.filter(c => c.name !== 'insert' && c.name !== 'delete with a blank node'),
+  plannedCases: WORKER_CASES.filter(c => c.name !== 'delete with a blank node'),
   fixture: TODAY.worker, record: recordOxigraphWorkerWrite,
   expectedPlan: (write, baseline, plan) => baseline.map((message, index) => {
     if (index !== write.dataRequest) return message;
     const [method, args] = [message.slice(0, message.indexOf('\n')), message.slice(message.indexOf('\n') + 1)];
     return `${method}\n${JSON.stringify([...JSON.parse(args) as unknown[], { readGraphPlan: plan }])}`;
   }),
-  insertError: /OxigraphWorkerStore\.insert cannot send read-graph operations in its request/,
 });
