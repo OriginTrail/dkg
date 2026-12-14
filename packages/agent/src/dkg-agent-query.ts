@@ -526,13 +526,13 @@ export class QueryMethods extends DKGAgentBase {
         // A-1 follow-up review: synthetic deny must match the SPARQL form
         // so ASK / CONSTRUCT / DESCRIBE clients get `false` / empty-quads
         // instead of a SELECT-shaped `{ bindings: [] }`.
-        return deniedResult(sparql, opts.accessDenied);
+        return deniedResult(sparql, opts);
       }
       // Semantics other than per asset, for a graph this node holds no graph of: a denied caller's answer, before any read-graph state.
       if (opts.semantics !== undefined && opts.semantics !== 'per-asset' && opts.accessDenied !== 'error'
         && validateContextGraphId(scopedContextGraphId).valid && !this.keepsContextGraphLocally(scopedContextGraphId)
         && !await this.contextGraphExists(scopedContextGraphId, { signal: opts.signal })
-        && !await holdsContextGraphGraphs(this.store, scopedContextGraphId, opts.signal)) return deniedResult(sparql, opts.accessDenied);
+        && !await holdsContextGraphGraphs(this.store, scopedContextGraphId, opts.signal)) return deniedResult(sparql, opts);
     }
 
     if (opts.contextGraphId && targetsSharedMemory) {
@@ -545,7 +545,7 @@ export class QueryMethods extends DKGAgentBase {
         && (!sharedMemoryAdmissionFailsClosed(admission) || opts.accessDenied === 'error')) throw sharedMemoryAdmissionError(opts.contextGraphId, admission);
       if (admission.outcome !== 'allowed') {
         this.log.info(ctx, `Shared memory query denied for unauthorized or unconfirmed context graph "${opts.contextGraphId}"`);
-        return deniedResult(sparql, opts.accessDenied);
+        return deniedResult(sparql, opts);
       }
     }
 
@@ -602,7 +602,7 @@ export class QueryMethods extends DKGAgentBase {
         `WM query denied: caller=${callerAgentAddressStr} cannot read agentAddress=${agentAddressStr} — A-1 isolation`,
       );
       // Legacy callers retain empty-per-form; strict callers receive a typed denial.
-      return deniedResult(sparql, opts.accessDenied);
+      return deniedResult(sparql, opts);
     }
 
     // #1106 (3): an UNAUTHENTICATED / admin caller omitting `agentAddress`
@@ -675,7 +675,7 @@ export class QueryMethods extends DKGAgentBase {
         execute,
         denied: () => {
           this.log.info(ctx, 'Unscoped query denied because the caller cannot read every possible context graph');
-          return deniedResult(sparql, opts.accessDenied);
+          return deniedResult(sparql, opts);
         },
     }));
     this.log.info(ctx, `Query returned ${result.bindings?.length ?? 0} bindings`);

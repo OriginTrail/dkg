@@ -12,7 +12,7 @@ import {
 import type { RuntimeAdapterOperation, SemanticQueryPin } from '@origintrail-official/dkg-semantic-runtime';
 
 import { readContextGraphQueryCatalogBindings } from './daemon/query-catalog-service.js';
-import { assertSemanticQueryDefinition, assertSemanticQueryOutput, validateSemanticQueryPins } from './semantic-runtime-query-pins.js';
+import { assertSemanticQueryDefinition, assertSemanticQueryOutput, semanticQueryResultForSchema, validateSemanticQueryPins } from './semantic-runtime-query-pins.js';
 
 const MAX_SELECTOR_BYTES = 512;
 const MAX_RESULT_ITEMS = 1_000;
@@ -85,7 +85,7 @@ export function createDkgQueryAdapter(
         const pin = pins === undefined ? undefined : assertSemanticQueryDefinition(pins, input.selector, item);
         await assertAuthorized?.();
         const execution = prepareQueryCatalogExecution(item, input.parameters);
-        const result = await agent.query(execution.sparql, {
+        const queried = await agent.query(execution.sparql, {
           contextGraphId,
           source: 'semantic-runtime-dkg-query',
           ...(execution.subGraphName ? { subGraphName: execution.subGraphName } : {}),
@@ -94,6 +94,7 @@ export function createDkgQueryAdapter(
           ...(semantics ? { semantics } : {}),
         });
         await assertAuthorized?.();
+        const result = pin ? semanticQueryResultForSchema(queried, pin.outputSchema) : queried;
         assertBoundedResult(result);
         const output = canonicalizeJson(
           { queryIri: item.queryIri, result } as unknown as CanonicalJsonValue,

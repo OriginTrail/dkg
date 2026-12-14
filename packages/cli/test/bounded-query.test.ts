@@ -408,7 +408,7 @@ it.each(['unavailable', 'nonmember'] as const)('distinguishes legacy shared-memo
   if (admission.outcome === 'unavailable' && admission.source === 'legacy-membership') expect(admission.error).toBe(unavailable);
   expect(await agent.query('SELECT ?s WHERE { ?s ?p ?o }', {
     contextGraphId: 'test', view: 'shared-working-memory', callerAgentAddress: member,
-  })).toEqual({ bindings: [] });
+  })).toEqual({ bindings: [], semantics: 'per-asset' });
   // Existing boolean callers retain their conservative unavailable-as-false contract.
   expect(await agent.rfc64PrivateRootSwmOnLegacyLaneV1('test')).toBe(false);
 });
@@ -581,7 +581,7 @@ it.each(['unknown', 'thrown', 'ontology'] as const)('preserves metadata chain-pr
     expect(execute).not.toHaveBeenCalled();
     await expect(agent.query('SELECT ?s WHERE { ?s ?p ?o }', {
       contextGraphId: 'test', view: 'shared-working-memory',
-    })).resolves.toEqual({ bindings: [] });
+    })).resolves.toEqual({ bindings: [], semantics: 'per-asset' });
     await expect(agent.canUseSharedMemoryForContextGraph('test'))
       .resolves.toBe(false);
     expect(execute).not.toHaveBeenCalled();

@@ -133,8 +133,8 @@ describe('the empty answer of a SELECT that only aggregates', () => {
     for (const sparql of [...AGGREGATE_ONLY, ...NO_ROWS]) {
       // No view: the engine runs the query against the (empty) data graph.
       const overNoData = await engine.query(sparql, { contextGraphId: CG });
-      expect(emptyResultForSparql(sparql), sparql).toEqual(overNoData);
-      expect(emptyQueryResultForKind(sparql), sparql).toEqual(overNoData);
+      expect(overNoData, sparql).toEqual({ ...emptyResultForSparql(sparql), semantics: 'per-asset' });
+      expect(overNoData, sparql).toEqual({ ...emptyQueryResultForKind(sparql), semantics: 'per-asset' });
     }
   });
 
@@ -247,7 +247,7 @@ describe('the empty answer of a SELECT that only aggregates', () => {
     // none, and the engine answers from the query text alone.
     const executed = vi.spyOn(store, 'query');
     const beforeAnyGraph = await engine.query(count, workingMemory);
-    expect(beforeAnyGraph).toEqual({ bindings: [{ cnt: ZERO }] });
+    expect(beforeAnyGraph).toEqual({ bindings: [{ cnt: ZERO }], semantics: 'per-asset' });
     expect(countsExecuted()).toBe(0);
 
     // The same view over one draft runs the query, and counts in the same shape.
@@ -263,7 +263,7 @@ describe('the empty answer of a SELECT that only aggregates', () => {
       graph: contextGraphDataUri(`${CG}-other`),
     }]);
     const afterOne = await engine.query(count, workingMemory);
-    expect(afterOne).toEqual({ bindings: [{ cnt: '"1"^^<http://www.w3.org/2001/XMLSchema#integer>' }] });
+    expect(afterOne).toEqual({ bindings: [{ cnt: '"1"^^<http://www.w3.org/2001/XMLSchema#integer>' }], semantics: 'per-asset' });
     expect(countsExecuted()).toBe(1);
     executed.mockRestore();
   });

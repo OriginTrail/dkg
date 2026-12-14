@@ -43,7 +43,7 @@ describe('agent-owned working-memory identity aliases', () => {
   });
   it.each([[B, A], [B, PEER], [A, B]] as const)('denies caller %s targeting %s', async (callerAgentAddress, agentAddress) => {
     const fixture = node();
-    expect(await fixture.agent.query(sparql, { contextGraphId: 'cg-1', view: 'working-memory', callerAgentAddress, agentAddress })).toEqual({ bindings: [] });
+    expect(await fixture.agent.query(sparql, { contextGraphId: 'cg-1', view: 'working-memory', callerAgentAddress, agentAddress })).toEqual({ bindings: [], semantics: 'per-asset' });
     expect(fixture.query).not.toHaveBeenCalled();
   });
   it('falls back to the peer when no default wallet exists', async () => {

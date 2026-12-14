@@ -860,14 +860,16 @@ describe('/api/query view semantics', () => {
     expect(JSON.parse(res.body).semantics).toBe('merged');
   });
 
-  it('reports a scoped answer without its own semantics as asked, or per asset, and none for an unscoped query', async () => {
+  it('forwards execution semantics without inferring a mode from the request', async () => {
     for (const [body, expected] of [
-      [{ ...scoped, semantics: 'merged' }, 'merged'],
+      [{ ...scoped, semantics: 'merged' }, 'per-asset'],
+      [scoped, 'merged'],
       [scoped, 'per-asset'],
+      [scoped, undefined],
       [{ sparql: scoped.sparql }, undefined],
     ] as const) {
       const res = new ResponseStub();
-      const agent = { query: vi.fn(async () => ({ bindings: [] })) };
+      const agent = { query: vi.fn(async () => ({ bindings: [], semantics: expected })) };
       await handleQueryRoutes(queryRouteContext(new RequestStub(body), res, agent, routeTracker()));
       expect(res.statusCode).toBe(200);
       expect(JSON.parse(res.body).semantics).toBe(expected);

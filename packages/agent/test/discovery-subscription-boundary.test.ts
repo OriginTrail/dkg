@@ -186,7 +186,7 @@ describe('Context Graph discovery/subscription boundary', () => {
           }
         }
       `, { contextGraphId: subscribedId })).toEqual({
-        bindings: [{ result: 'true' }],
+        bindings: [{ result: 'true' }], semantics: 'per-asset',
       });
     } finally {
       await agent.stop().catch(() => {});

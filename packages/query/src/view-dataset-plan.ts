@@ -6,15 +6,10 @@ import {
 } from '@origintrail-official/dkg-core';
 import {
   CURRENT_READ_GRAPH_VERSIONS, servingReadGraphGeneration,
-  type ReadGraphStateRow, type ReadGraphVersions, type WorkingMemoryIdentityRule, type SparqlEngineFamily,
+  type ReadGraphStateRow, type ReadGraphVersions, type WorkingMemoryIdentityRule,
 } from '@origintrail-official/dkg-storage';
 import type { QueryOptions } from './query-engine.js';
 import { ScopedQueryViolationError } from './scoped-query-error.js';
-import { withDatasetClauses, graphDatasetRewriteReady, type GraphDatasetRewriteReady, boundByGraphDataset, needsCallerGraphBinding, prepareCallerGraphAssignments } from './sparql-graph-dataset.js';
-import { bindCallerGraphsBeforeRead, callerGraphBranchesFit, emptyCallerGraphOperands } from './sparql-caller-graph-read.js';
-import { constrainGraphVariablesToAllowedSet, requireGraphScopeRewrite } from './sparql-graph-scope.js';
-import type { PreparedGraphScope } from './sparql-graph-scope.js';
-import { transitionGraphScope } from './sparql-query-transition.js';
 
 /** The read graphs a node keeps, as merged view queries see them. */
 export interface ViewReadGraphs {
@@ -167,35 +162,6 @@ export function mergedViewDatasetPlan(
 /** Whether a merged query's read graph is still ready at the generation it was planned with. */
 export function isViewDatasetPlanCurrent(plan: MergedViewDatasetPlan, readGraphs: ViewReadGraphs): boolean {
   return servingGeneration(readGraphs, plan.readGraph) === plan.generation;
-}
-
-/** Constrain only the named portions of a merged read, retaining its default-graph patterns. */
-export function prepareMergedNamedGraphs(
-  scope: PreparedGraphScope, graphs: readonly string[], engine: SparqlEngineFamily | null,
-): PreparedGraphScope {
-  if (graphs.length === 0) return emptyCallerGraphOperands(scope);
-  const constrained = prepareCallerGraphAssignments(engine, requireGraphScopeRewrite(constrainGraphVariablesToAllowedSet(scope, graphs,
-    { boundByDataset: boundByGraphDataset(engine, scope, graphs), allowDefaultGraphPatterns: true })));
-  const bound = needsCallerGraphBinding(constrained, engine)
-    && (engine !== 'oxigraph' || callerGraphBranchesFit(constrained, graphs))
-    ? bindCallerGraphsBeforeRead(constrained, graphs) : constrained;
-  return bound;
-}
-
-/**
- * A merged query with its dataset: the read graph as its default graph, and the given named
- * graphs, the authorized graphs of its GRAPH portions, as its named graphs.
- */
-export function withMergedViewDataset(
-  scope: PreparedGraphScope, readGraph: string, namedGraphs: readonly string[],
-): GraphDatasetRewriteReady {
-  const placed = (current: PreparedGraphScope, graphs: readonly string[], keyword: 'FROM' | 'FROM NAMED') => {
-    const source = withDatasetClauses(current, graphs, keyword);
-    if (source === null) throw new ScopedQueryViolationError('This query has no place for a dataset');
-    return transitionGraphScope(current, source);
-  };
-  const withDefault = placed(scope, [readGraph], 'FROM');
-  return graphDatasetRewriteReady(namedGraphs.length ? placed(withDefault, namedGraphs, 'FROM NAMED') : withDefault, [readGraph, ...namedGraphs]);
 }
 
 function servingGeneration(readGraphs: ViewReadGraphs, readGraph: string): number | undefined {

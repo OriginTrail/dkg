@@ -34,7 +34,7 @@ describe('opt-in Working Memory default dataset', () => {
   });
   afterEach(async () => { await store.close(); });
   it('joins KAs with DISTINCT and paginates only authorized WM content', async () => {
-    expect((await engine.query(join, options)).bindings).toEqual([{ name: '"A"' }, { name: '"B"' }]);
+    expect(await engine.query(join, options)).toEqual({ bindings: [{ name: '"A"' }, { name: '"B"' }], semantics: 'merged' });
     expect((await engine.query(join + ' LIMIT 1 OFFSET 1', options)).bindings).toEqual([{ name: '"B"' }]);
   });
   it('supports OPTIONAL and NOT EXISTS across partitions', async () => {
@@ -44,14 +44,14 @@ describe('opt-in Working Memory default dataset', () => {
     expect((await engine.query(query, options)).bindings).toEqual([{ order: 'urn:test:order:2' }]);
   });
   it('preserves ASK, CONSTRUCT and optional WHERE forms', async () => {
-    expect((await engine.query(`ASK { <urn:test:monitor> <${link}> ?o . ?o <${name}> "B" }`, options)).bindings)
-      .toEqual([{ result: 'true' }]);
+    expect(await engine.query(`ASK { <urn:test:monitor> <${link}> ?o . ?o <${name}> "B" }`, options))
+      .toEqual({ bindings: [{ result: 'true' }], semantics: 'merged' });
     const result = await engine.query(`CONSTRUCT { ?o <${name}> ?n } WHERE { <urn:test:monitor> <${link}> ?o . ?o <${name}> ?n }`, options);
     expect(result.quads).toHaveLength(2);
     expect((await engine.query(`SELECT DISTINCT ("WHERE in string" AS ?literal) ?name { <urn:test:monitor> <${link}> ?o . ?o <${name}> ?name }`, options)).bindings).toHaveLength(2);
   });
   it('keeps legacy per-KA behavior without the opt-in', async () => {
-    expect((await engine.query(join, { ...options, includeContextGraphPartitions: false })).bindings).toEqual([]);
+    expect(await engine.query(join, { ...options, includeContextGraphPartitions: false })).toEqual({ bindings: [], semantics: 'per-asset' });
   });
   it('rejects caller datasets and foreign explicit GRAPH targets', async () => {
     await expect(engine.query(`SELECT ?s FROM <${root}-foreign> WHERE { ?s ?p ?o }`, options)).rejects.toThrow('FROM');

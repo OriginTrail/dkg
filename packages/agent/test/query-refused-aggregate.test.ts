@@ -11,7 +11,7 @@ afterEach(async () => { await Promise.all(stores.splice(0).map(store => store.cl
 const OWNER = getAddress('0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
 const OTHER = '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 const COUNT = 'SELECT (COUNT(*) AS ?cnt) WHERE { ?s ?p ?o }';
-const NO_DATA_COUNT = { bindings: [{ cnt: '"0"^^<http://www.w3.org/2001/XMLSchema#integer>' }] };
+const NO_DATA_COUNT = { semantics: 'per-asset', bindings: [{ cnt: '"0"^^<http://www.w3.org/2001/XMLSchema#integer>' }] };
 
 /** A node whose engine would answer a count of 4, behind the query method's own read gates. */
 function node(overrides: Record<string, unknown> = {}) {

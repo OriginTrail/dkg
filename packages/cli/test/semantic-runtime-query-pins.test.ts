@@ -72,6 +72,27 @@ describe('pinned Program query pins and output contracts', () => {
     });
   });
 
+  it('keeps execution diagnostics outside an existing pinned data schema', async () => {
+    const { agent, pin } = setup({ bindings: [{ total: 3 }], semantics: 'per-asset' });
+    const adapter = createDkgQueryAdapter(agent, contextGraphId, caller, [pin]);
+    const outcome = await adapter.dispatch({} as any, { selector });
+    expect(JSON.parse(outcome.output as string).result).toEqual({ bindings: [{ total: 3 }] });
+  });
+
+  it('validates explicitly pinned semantics instead of stripping them', async () => {
+    const { agent, item } = setup({ bindings: [{ total: 3 }], semantics: 'merged' });
+    const schema = structuredClone(numericSchema);
+    if (schema.type !== 'object') throw new Error('fixture');
+    schema.properties.semantics = { type: 'string', maxLength: 9, enum: ['per-asset'] };
+    schema.required.push('semantics');
+    const pin = createSemanticQueryPin(selector, item, schema);
+    const adapter = createDkgQueryAdapter(agent, contextGraphId, caller, [pin]);
+    await expect(adapter.dispatch({} as any, { selector })).rejects.toThrow('SEMANTIC_QUERY_OUTPUT_SCHEMA_MISMATCH');
+    agent.query.mockResolvedValueOnce({ bindings: [{ total: 3 }], semantics: 'per-asset' });
+    const outcome = await adapter.dispatch({} as any, { selector });
+    expect(JSON.parse(outcome.output as string).result.semantics).toBe('per-asset');
+  });
+
   it('blocks a catalog semantic mutation under the same Program and query identity before querying data', async () => {
     const { agent, rows, pin } = setup();
     const adapter = createDkgQueryAdapter(agent, contextGraphId, caller, [pin]);
@@ -100,6 +121,7 @@ describe('pinned Program query pins and output contracts', () => {
     { bindings: [{ total: 'salary-secret' }] },
     { bindings: [{ total: { private: 'salary-secret' } }] },
     { bindings: [{ total: 3, private: 'salary-secret' }] },
+    { bindings: [{ total: 3 }], semantics: 'per-asset', private: 'salary-secret' },
     { bindings: [{}] },
     { bindings: [{ total: -1 }] },
     { bindings: [{ total: 3.5 }] },

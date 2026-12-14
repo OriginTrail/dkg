@@ -73,6 +73,17 @@ export function assertSemanticQueryDefinition(
   return pin;
 }
 
+/**
+ * Execution diagnostics are additive to QueryResult, not to a Program's pinned
+ * data payload. Preserve the existing payload unless its schema explicitly
+ * includes semantics; all other fields still undergo strict schema validation.
+ */
+export function semanticQueryResultForSchema(result: unknown, schema: SemanticQueryOutputSchema): unknown {
+  if (schema.type !== 'object' || Object.hasOwn(schema.properties, 'semantics') || !record(result)) return result;
+  const { semantics: _semantics, ...payload } = result;
+  return payload;
+}
+
 /** Validate the actual query result before it can become a Program output or leave the node. */
 export function assertSemanticQueryOutput(pin: Pick<SemanticQueryPin, 'outputSchema' | 'outputSchemaSha256'>, result: unknown): void {
   if (queryOutputSchemaSha256(pin.outputSchema) !== pin.outputSchemaSha256) {

@@ -21,8 +21,12 @@ export type PublicQueryResult<
  *   counts once; patterns inside `GRAPH` match inside one asset graph;
  * - `per-asset`: every pattern matches inside one asset graph at a time.
  */
-export type ViewQuerySemantics = 'merged' | 'per-asset';
-export const VIEW_QUERY_SEMANTICS: readonly ViewQuerySemantics[] = ['merged', 'per-asset'];
+export const VIEW_QUERY_SEMANTICS = ['merged', 'per-asset'] as const;
+export type ViewQuerySemantics = typeof VIEW_QUERY_SEMANTICS[number];
+
+export function isViewQuerySemantics(value: unknown): value is ViewQuerySemantics {
+  return (VIEW_QUERY_SEMANTICS as readonly unknown[]).includes(value);
+}
 
 /** A merged view query whose scope is not ready to serve it: answered 503 with `Retry-After`. */
 export const VIEW_NOT_READY_CODE = 'VIEW_NOT_READY';
