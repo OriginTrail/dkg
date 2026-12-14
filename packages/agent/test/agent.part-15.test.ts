@@ -1407,8 +1407,7 @@ describe('DKGAgent config — syncContextGraphs and queryAccess warning', () => 
       staleDuringRepair.agent.persistContextGraphSubscriptionStrict
         .mockImplementation(async (contextGraphId: string) => {
           await Promise.resolve();
-          staleDuringRepair.agent.contextGraphSubscriptionPersistRevisions
-            .set(contextGraphId, 1);
+          staleDuringRepair.agent.contextGraphSubscriptionPersistRevisions.set(contextGraphId, 1);
         });
       staleDuringRepair.agent.activatePersistedContextGraphSubscriptionRecord
         .mockImplementation(async (row: any, options: any) => {
@@ -1989,15 +1988,8 @@ describe('DKGAgent config — syncContextGraphs and queryAccess warning', () => 
           dormant: 0,
           dormantIds: [],
         });
-        for (const mapName of [
-          'contextGraphSubscriptionPersistRevisions',
-          'contextGraphSubscriptionPersistAppliedRevisions',
-          'contextGraphSubscriptionPersistCanceledRevisions',
-          'contextGraphSubscriptionPersistPendingRevisions',
-        ]) {
-          expect((agent as any)[mapName].has('clear-cg-0')).toBe(false);
-        }
-        expect((agent as any).contextGraphSubscriptionPersistence.hasLane('clear-cg-0')).toBe(false);
+        expect((agent as any).contextGraphPersistence.revisionIds()).not.toContain('clear-cg-0');
+        expect((agent as any).contextGraphPersistence.hasSubscriptionLane('clear-cg-0')).toBe(false);
       } finally {
         await agent.stop().catch(() => {});
       }
@@ -2084,15 +2076,8 @@ describe('DKGAgent config — syncContextGraphs and queryAccess warning', () => 
           dormant: 0,
           dormantIds: [],
         });
-        for (const mapName of [
-          'contextGraphSubscriptionPersistRevisions',
-          'contextGraphSubscriptionPersistAppliedRevisions',
-          'contextGraphSubscriptionPersistCanceledRevisions',
-          'contextGraphSubscriptionPersistPendingRevisions',
-        ]) {
-          expect((agent as any)[mapName].has('preclear-created')).toBe(false);
-        }
-        expect((agent as any).contextGraphSubscriptionPersistence.hasLane('preclear-created')).toBe(false);
+        expect((agent as any).contextGraphPersistence.revisionIds()).not.toContain('preclear-created');
+        expect((agent as any).contextGraphPersistence.hasSubscriptionLane('preclear-created')).toBe(false);
       } finally {
         for (const { resolve } of saveResolvers) resolve();
         await agent.stop().catch(() => {});
@@ -2124,15 +2109,8 @@ describe('DKGAgent config — syncContextGraphs and queryAccess warning', () => 
         });
         expect(await agent.clearContextGraphSubscriptions()).toBe(0);
 
-        for (const mapName of [
-          'contextGraphSubscriptionPersistRevisions',
-          'contextGraphSubscriptionPersistAppliedRevisions',
-          'contextGraphSubscriptionPersistCanceledRevisions',
-          'contextGraphSubscriptionPersistPendingRevisions',
-        ]) {
-          expect((agent as any)[mapName].has('storeless-transient')).toBe(false);
-        }
-        expect((agent as any).contextGraphSubscriptionPersistence.hasLane('storeless-transient')).toBe(false);
+        expect((agent as any).contextGraphPersistence.revisionIds()).not.toContain('storeless-transient');
+        expect((agent as any).contextGraphPersistence.hasSubscriptionLane('storeless-transient')).toBe(false);
       } finally {
         await agent.stop().catch(() => {});
       }

@@ -1,3 +1,4 @@
+import { ContextGraphPersistenceCoordinator } from '../src/context-graph-persistence-coordinator.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
@@ -22,6 +23,7 @@ const sources = ['event', 'storage', 'checkpoint'] as const;
 type ObservationSource = typeof sources[number];
 
 interface BindingInternals {
+  contextGraphPersistence: ContextGraphPersistenceCoordinator;
   setContextGraphSubscription(
     id: string,
     next: ContextGraphSubInput,
@@ -29,7 +31,6 @@ interface BindingInternals {
   ): ContextGraphSub;
   bindSubscriptionOnChainId(id: string, sub: ContextGraphSub, newId: string): void;
   persistContextGraphSubscription(id: string): Promise<void>;
-  enqueueContextGraphSubscriptionPersistWrite(id: string, write: () => Promise<void>): Promise<void>;
   scheduleRfc64CatalogResponsibilityReconciliationV1(id: string): boolean;
   reconcileSwmHostModeSubscription(...args: unknown[]): Promise<void>;
   recordCoreHostedPublicCg(id: string, localId: string, options?: { nudge?: boolean }): Promise<string>;
@@ -106,7 +107,7 @@ async function fixture(hostOnly = false) {
   const persist = vi.spyOn(internals, 'persistContextGraphSubscription');
   const reverse = vi.spyOn(chain, 'resolveContextGraphIdByNameHash');
   const query = vi.spyOn(agent.store, 'query');
-  const drainPersistence = () => internals.enqueueContextGraphSubscriptionPersistWrite(
+  const drainPersistence = () => internals.contextGraphPersistence.enqueueSubscription(
     LOCAL_ID, async () => undefined,
   );
   return {

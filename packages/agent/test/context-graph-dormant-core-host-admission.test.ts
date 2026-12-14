@@ -1,3 +1,4 @@
+import { ContextGraphPersistenceCoordinator } from '../src/context-graph-persistence-coordinator.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
@@ -22,6 +23,7 @@ const MODES = ['disabled', 'capped'] as const;
 type Mode = typeof MODES[number];
 
 interface State {
+  contextGraphPersistence: ContextGraphPersistenceCoordinator;
   node: unknown;
   store: TripleStore;
   subscribedContextGraphs: Map<string, ContextGraphSub>;
@@ -29,7 +31,6 @@ interface State {
   vmPromotionBackfillSettled: Set<string>;
   vmPromotionBackfillBackoff: Map<string, unknown>;
   setContextGraphSubscription(id: string, sub: ContextGraphSub, options: { persist: false }): ContextGraphSub;
-  enqueueContextGraphSubscriptionPersistWrite(id: string, write: () => Promise<void>): Promise<void>;
 }
 
 function saved(id = LOCAL, onChainId = ID, hash = HASH): ContextGraphSubscriptionRecord {
@@ -81,7 +82,7 @@ async function fixture(mode: Mode, restore = true) {
   if (restore) await agent.rehydrateContextGraphSubscriptions(null);
   const policy = vi.spyOn(chain, 'getContextGraphAccessPolicy');
   const nudge = vi.spyOn(agent, 'recordCoreHostedPublicCg');
-  const drain = () => state.enqueueContextGraphSubscriptionPersistWrite(LOCAL, async () => undefined);
+  const drain = () => state.contextGraphPersistence.enqueueSubscription(LOCAL, async () => undefined);
   save.mockClear(); remove.mockClear();
   return { agent, state, chain, original, save, remove, policy, nudge, drain, rows: () => rows };
 }

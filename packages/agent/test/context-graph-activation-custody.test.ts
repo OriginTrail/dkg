@@ -1,3 +1,4 @@
+import { ContextGraphPersistenceCoordinator } from '../src/context-graph-persistence-coordinator.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -16,6 +17,7 @@ const LOCAL = 'activation-custody';
 const HASH = ethers.keccak256(ethers.toUtf8Bytes(LOCAL)).toLowerCase();
 const SLOT = '582';
 interface Internals {
+  contextGraphPersistence: ContextGraphPersistenceCoordinator;
   subscribedContextGraphs: Map<string, ContextGraphSub>;
   wireIdToLocalCgId: Map<string, string>;
   reconcileCursors: Map<string, CursorState>;
@@ -23,8 +25,6 @@ interface Internals {
   swmHostModeHandlers: Map<string, GossipHandler>;
   swmHostModeSubscribed: Map<string, unknown>;
   setContextGraphSubscription(id: string, next: ContextGraphSubInput, options: { persist: false }): ContextGraphSub;
-  enqueueContextGraphSubscriptionPersistWrite(id: string, write: () => Promise<void>): Promise<void>;
-  enqueueContextGraphMembershipPersistWrite(key: string, write: () => Promise<void>): Promise<void>;
 }
 type GossipHandler = (topic: string, data: Uint8Array, from: string) => void | Promise<void>;
 class Gossip {
@@ -97,8 +97,8 @@ async function fixture(role: 'member' | 'host', options: { target?: 'member' | '
   }
   const drain = async () => {
     for (const id of [LOCAL, HASH]) {
-      await state.enqueueContextGraphSubscriptionPersistWrite(id, async () => undefined);
-      await state.enqueueContextGraphMembershipPersistWrite(key(id, 'node', agent.peerId), async () => undefined);
+      await state.contextGraphPersistence.enqueueSubscription(id, async () => undefined);
+      await state.contextGraphPersistence.enqueueMembership(key(id, 'node', agent.peerId), async () => undefined);
       if (core) await agent.awaitHostModePersistence(id);
     }
   };

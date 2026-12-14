@@ -1,3 +1,4 @@
+import { ContextGraphPersistenceCoordinator } from '../src/context-graph-persistence-coordinator.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
@@ -10,10 +11,10 @@ const HASH = ethers.keccak256(ethers.toUtf8Bytes(LOCAL)).toLowerCase();
 const SLOT = '582';
 const FOREIGN = '0x2222222222222222222222222222222222222222';
 interface Internals {
+  contextGraphPersistence: ContextGraphPersistenceCoordinator;
   subscribedContextGraphs: Map<string, ContextGraphSub>;
   wireIdToLocalCgId: Map<string, string>;
   setContextGraphSubscription(id: string, next: ContextGraphSubInput, options?: { persist?: boolean }): ContextGraphSub;
-  enqueueContextGraphSubscriptionPersistWrite(id: string, write: () => Promise<void>): Promise<void>;
   adoptVerifiedContextGraphCleartext(target: { nameHash: string; onChainId: string }, id: string, source: 'peer-ontology'): Promise<boolean>;
 }
 const agents: DKGAgent[] = [];
@@ -66,7 +67,7 @@ async function fixture(role: 'member' | 'host', gate: 'disabled' | 'denied' = 'd
   const original = state.subscribedContextGraphs.get(HASH)!;
   const snapshot = { ...original };
   const drain = async () => {
-    for (const id of [LOCAL, HASH]) await state.enqueueContextGraphSubscriptionPersistWrite(id, async () => undefined);
+    for (const id of [LOCAL, HASH]) await state.contextGraphPersistence.enqueueSubscription(id, async () => undefined);
   };
   await drain();
   save.mockClear(); remove.mockClear();

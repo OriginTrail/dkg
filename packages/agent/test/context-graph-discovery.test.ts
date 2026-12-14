@@ -3256,7 +3256,7 @@ describe('discoverContextGraphsFromChain', () => {
 
       let releaseQueue: (() => void) | undefined;
       const queueGate = new Promise<void>((resolve) => { releaseQueue = resolve; });
-      const blocker = (agent as any).enqueueContextGraphSubscriptionPersistWrite(
+      const blocker = (agent as any).contextGraphPersistence.enqueueSubscription(
         revealed.name,
         async () => queueGate,
       ) as Promise<void>;

@@ -63,7 +63,6 @@ import {
   type ContextGraphNameTarget,
 } from './context-graph-name-resolver.js';
 import {
-  isContextGraphSubscriptionPersistenceTargetCurrent,
   projectContextGraphSubscriptionPersistence,
   type ContextGraphSubscriptionPersistenceProjection,
 } from './context-graph-subscription-policy.js';
@@ -690,24 +689,14 @@ export class ContextGraphNameResolutionMethods extends DKGAgentBase {
   async retirePersistedContextGraphNamePredecessors(
     this: DKGAgent,
     input: Parameters<typeof projectContextGraphSubscriptionPersistence>[0],
-    captured: ContextGraphSub | undefined,
-    generation: number,
-    revision: number | undefined,
     persistence: ContextGraphSubscriptionPersistenceProjection,
+    destinationCurrent: () => boolean,
     retired?: Pick<ContextGraphSubscriptionRecord, 'id' | 'onChainId' | 'onChainHash' | 'coreHosted'>,
   ): Promise<void> {
     try {
       const store = this.config.contextGraphSubscriptionStore;
       const id = input.contextGraphId;
       if (!store || !input.subscription || persistence.action === 'skip') return;
-      const destinationCurrent = () => (
-        this.contextGraphBindingState.isGenerationCurrent(id, generation)
-        && isContextGraphSubscriptionPersistenceTargetCurrent(captured, input, this.subscribedContextGraphs.get(id), {
-          revision,
-          pendingRevisions: this.contextGraphSubscriptionPersistPendingRevisions.get(id),
-          syncScoped: (this.config.syncContextGraphs ?? []).includes(id),
-        })
-      );
       const destination = { ...input.subscription, id };
       await retireCommittedContextGraphNamePredecessors(destination,
         persistence.action === 'save' && persistence.record.coreHosted === true, retired, {
@@ -715,13 +704,13 @@ export class ContextGraphNameResolutionMethods extends DKGAgentBase {
           membershipStore: this.config.contextGraphMembershipStore,
           principalId: this.normalizeMembershipPrincipal('node', this.peerId),
           destinationCurrent,
-          queueSubscription: (sourceId, write) => this.enqueueContextGraphSubscriptionPersistWrite(sourceId, write),
-          queueMembership: (key, write) => this.enqueueContextGraphMembershipPersistWrite(key, write, { strict: true }).then(() => undefined),
+          queueSubscription: (sourceId, write) => this.contextGraphPersistence.enqueueSubscription(sourceId, write),
+          queueMembership: (key, write) => this.contextGraphPersistence.enqueueMembership(key, write, { strict: true }).then(() => undefined),
           captureSource: (row) => captureInactiveContextGraphNamePredecessor(row, destination, {
             current: (sourceId) => this.subscribedContextGraphs.get(sourceId),
             binding: this.contextGraphBindingState,
-            nextRevision: this.nextContextGraphSubscriptionPersistRevision.bind(this),
-            claimRevision: this.claimContextGraphSubscriptionPersistRevision.bind(this),
+            nextRevision: this.contextGraphPersistence.nextRevision.bind(this.contextGraphPersistence),
+            claimRevision: this.contextGraphPersistence.claimRevision.bind(this.contextGraphPersistence),
             retireRuntime: this.deleteContextGraphSubscription.bind(this),
             refreshMembership: (sourceId) => this.scheduleRfc64CatalogResponsibilityReconciliationV1(sourceId),
             clearStatus: (sourceId) => this.recordContextGraphSubscriptionClear([sourceId]),

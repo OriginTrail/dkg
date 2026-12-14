@@ -16,7 +16,7 @@ export function createTestSubscriptionActivations(host: any): ContextGraphSubscr
     getStatus: () => host.contextGraphSubscriptionRehydrationStatus ?? null,
     setStatus: status => { host.contextGraphSubscriptionRehydrationStatus = status; },
     slotReleased: () => host.contextGraphSubscriptionRehydrationPromotionRuntime?.request(),
-    clearPersistRevision: id => host.clearContextGraphSubscriptionPersistRevisionStateIfIdle?.(id),
+    clearPersistRevision: id => host.contextGraphPersistence?.clearRevisionIfIdle(id),
     publish: id => { host.eventBus?.emit(DKGEvent.CONTEXT_GRAPH_SUBSCRIPTION_ACTIVATED, { contextGraphId: id }); host.activated?.(id); },
   });
 }

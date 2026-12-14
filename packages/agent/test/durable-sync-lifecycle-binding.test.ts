@@ -1,3 +1,4 @@
+import { ContextGraphPersistenceCoordinator } from '../src/context-graph-persistence-coordinator.js';
 import { DurableRecoveryRunner, type DurableRecoveryRunnerDependencies } from '../src/sync/durable-recovery-runner.js';
 import { createIncompleteDurableSyncResult } from '../src/sync/durable-progress.js';
 import { DURABLE_RECOVERY_HARD_TIMEOUT_MS } from '../src/durable-recovery-scheduling.js';
@@ -1472,7 +1473,6 @@ describe('durable sync lifecycle chain binding', () => {
       subscribed: true,
       syncMode,
     };
-    let persistChain = Promise.resolve();
     const storeGraphScopedAsset = await captureGraphScopedStore(chain, vi.fn(), {
       onAgentLike: (agentLike) => {
         agentLike.config = {
@@ -1492,14 +1492,7 @@ describe('durable sync lifecycle chain binding', () => {
         ) => {
           sub.onChainId = onChainId;
         };
-        agentLike.enqueueContextGraphSubscriptionPersistWrite = (
-          _contextGraphId: string,
-          write: () => Promise<void>,
-        ) => {
-          const run = persistChain.then(write);
-          persistChain = run.catch(() => undefined);
-          return run;
-        };
+        agentLike.contextGraphPersistence = new ContextGraphPersistenceCoordinator(() => true);
         // The real strict writers, so the late bind meets the store itself.
         for (const method of [
           'persistContextGraphSubscriptionStrict',
@@ -1869,15 +1862,7 @@ describe('durable sync lifecycle chain binding', () => {
     let durableRecord: Record<string, unknown> | undefined;
     let releaseHostWrite!: () => void;
     const hostWriteGate = new Promise<void>((resolve) => { releaseHostWrite = resolve; });
-    let persistChain = Promise.resolve();
-    const enqueueContextGraphSubscriptionPersistWrite = (
-      _contextGraphId: string,
-      write: () => Promise<void>,
-    ) => {
-      const run = persistChain.then(write);
-      persistChain = run.catch(() => undefined);
-      return run;
-    };
+    const contextGraphPersistence = new ContextGraphPersistenceCoordinator(() => true);
     const agentLike: any = {
       store: {  },
       config: {
@@ -1889,14 +1874,14 @@ describe('durable sync lifecycle chain binding', () => {
       },
       subscribedContextGraphs: new Map([[contextGraphId, oldSubscription]]),
       contextGraphBindingState: new ContextGraphBindingState(),
-      enqueueContextGraphSubscriptionPersistWrite,
+      contextGraphPersistence,
       persistContextGraphSubscriptionProjectionStrict:
         LifecycleSyncMethods.prototype.persistContextGraphSubscriptionProjectionStrict,
     };
 
     const capturedSubscription = oldSubscription;
     agentLike.subscribedContextGraphs.set(contextGraphId, hostOnlySubscription);
-    const hostWrite = enqueueContextGraphSubscriptionPersistWrite(contextGraphId, async () => {
+    const hostWrite = contextGraphPersistence.enqueueSubscription(contextGraphId, async () => {
       await hostWriteGate;
       durableRecord = { id: contextGraphId, ...hostOnlySubscription };
     });

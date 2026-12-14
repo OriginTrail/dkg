@@ -1,3 +1,4 @@
+import { ContextGraphPersistenceCoordinator } from '../src/context-graph-persistence-coordinator.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
@@ -24,13 +25,12 @@ const PACKED_KA = (BigInt(OWNER) << 96n) | 4864n;
 const ROOT = `0x${'33'.repeat(32)}`;
 
 interface Internals {
+  contextGraphPersistence: ContextGraphPersistenceCoordinator;
   subscribedContextGraphs: Map<string, ContextGraphSub>;
   wireIdToLocalCgId: Map<string, string>;
   config: { syncContextGraphs?: string[] };
   gossipRegistered: Set<string>;
   setContextGraphSubscription(id: string, next: ContextGraphSubInput, options?: { persist?: boolean }): ContextGraphSub;
-  enqueueContextGraphSubscriptionPersistWrite(id: string, write: () => Promise<void>): Promise<void>;
-  enqueueContextGraphMembershipPersistWrite(key: string, write: () => Promise<void>): Promise<void>;
 }
 
 function durable(overrides: Partial<ContextGraphSubscriptionRecord> = {}): ContextGraphSubscriptionRecord {
@@ -97,8 +97,8 @@ async function cold(rows: ContextGraphSubscriptionRecord[] = [durable()], seedDo
   const reverse = vi.spyOn(chain, 'resolveContextGraphIdByNameHash');
   const policy = vi.spyOn(chain, 'getContextGraphAccessPolicy');
   const drain = async () => {
-    for (const id of [LOCAL, HASH]) await state.enqueueContextGraphSubscriptionPersistWrite(id, async () => undefined);
-    await state.enqueueContextGraphMembershipPersistWrite(
+    for (const id of [LOCAL, HASH]) await state.contextGraphPersistence.enqueueSubscription(id, async () => undefined);
+    await state.contextGraphPersistence.enqueueMembership(
       memberKey(LOCAL, 'node', agent.peerId), async () => undefined,
     );
   };

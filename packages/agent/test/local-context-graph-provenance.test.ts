@@ -1,3 +1,4 @@
+import { ContextGraphPersistenceCoordinator } from '../src/context-graph-persistence-coordinator.js';
 // SPDX-License-Identifier: Apache-2.0
 
 import { describe, expect, it, vi } from 'vitest';
@@ -217,9 +218,7 @@ describe('LocalContextGraphProvenance durable restoration', () => {
       config: { contextGraphMembershipStore: store },
       peerId: 'writer-peer',
       localContextGraphProvenance: new LocalContextGraphProvenance(),
-      enqueueContextGraphMembershipPersistWrite: vi.fn(
-        async (_key: string, write: () => Promise<void>) => write(),
-      ),
+      contextGraphPersistence: new ContextGraphPersistenceCoordinator(() => true),
       upsertContextGraphMember,
       log: { warn: vi.fn() },
     };
