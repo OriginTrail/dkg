@@ -2489,6 +2489,9 @@ function mergePersistedConfig(raw: unknown): DkgConfig {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ...DEFAULT_CONFIG };
   const config = { ...DEFAULT_CONFIG, ...(raw as Partial<DkgConfig>) };
   assertAuthorityIndexConfigPlacement(config);
+  // `"autoUpdate": false` (or true) is short for `{ "enabled": false }`; read as an object, it was ignored.
+  const autoUpdate: unknown = config.autoUpdate;
+  if (typeof autoUpdate === 'boolean') config.autoUpdate = { enabled: autoUpdate };
   return config;
 }
 
