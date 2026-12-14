@@ -32,6 +32,18 @@ All notable changes to the DKG V10 node are documented here. The format is based
   timed out. On Blazegraph, a read-graph rebuild then failed and started
   again from the beginning. The cleanup now rewrites the database only when
   at least a quarter of it is free; SQLite reuses the rest for new rows.
+- A read-graph build or rebuild that fails, or that a restart of the node
+  interrupts, now goes on where it stopped. It keeps the member graphs it
+  had copied and copies only the rest, instead of emptying the read graph
+  and copying them all again. Until the build is complete the read graph
+  is not served, and it ends equal to its member graphs, with the writes
+  and removals made while the build was stopped. The build records how
+  far it got at most every 10 seconds. After a restart it goes on only on
+  a node with a data directory. A copy or drop batch that times out at
+  the store is sent again, with fewer graphs or triples, up to four times
+  in all before the job fails. On a SPARQL endpoint that may still apply
+  a request after its deadline, only a batch it never received is sent
+  again.
 
 ## [10.2.0] - 2026-12-13
 
