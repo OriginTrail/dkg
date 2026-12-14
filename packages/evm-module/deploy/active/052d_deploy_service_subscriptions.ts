@@ -1,7 +1,12 @@
 import { HardhatRuntimeEnvironment } from 'hardhat/types';
 import { DeployFunction } from 'hardhat-deploy/types';
 
-import { publishingConvictionAfterRun, versionAtLeast } from '../../utils/conviction-service-deploy';
+import {
+  SERVICE_SPENDING_MAINNETS,
+  publishingConvictionAfterRun,
+  skipsServiceSpending,
+  versionAtLeast,
+} from '../../utils/conviction-service-deploy';
 
 /**
  * V10 — deploys the two stateless contracts that fund subscriptions of one
@@ -48,12 +53,16 @@ import { publishingConvictionAfterRun, versionAtLeast } from '../../utils/convic
  * both pools. A build older than 10.1.0 has no `coverServiceCost`, so account
  * fundings revert until 10.2.0 is registered, and the script deploys with a
  * note, so other deploys go on.
+ *
+ * It is skipped where 052c is: on a mainnet network other than Base and Gnosis
+ * (`skipsServiceSpending`).
  */
 const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
-  if (hre.network.config.environment === 'mainnet') {
+  if (skipsServiceSpending(hre)) {
     console.log(
       `[ServiceSubscriptions] ${hre.network.name}: Conviction Account service spending is not ` +
-        'deployed on mainnet yet, so this step, and ServiceSubscriptionsWallet with it, is skipped.',
+        `deployed on this mainnet network (only on ${SERVICE_SPENDING_MAINNETS.join(' and ')}), so this step, ` +
+        'and ServiceSubscriptionsWallet with it, is skipped.',
     );
     return;
   }
