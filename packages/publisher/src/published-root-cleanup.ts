@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: Apache-2.0
+import {
+  DKG_ENTITY, DKG_ROOT_ENTITY_LEGACY, WORKSPACE_OWNER_PREDICATE,
+  isSafeIri, sparqlIri, sparqlString,
+} from '@origintrail-official/dkg-core';
+import { tryUpdateWithTouchedGraphs, type TripleStore } from '@origintrail-official/dkg-storage';
+
+const GENID = '/.well-known/genid/';
+const MAX_ROOTS = 64;
+const MAX_ROOT_BYTES = 16 * 1024;
+
+/** Check the full plan before the first operation, even on a fallback backend. */
+export function validateCleanupTargets(roots: readonly string[], graphs: readonly string[]): void {
+  for (const values of [roots, graphs]) {
+    for (const iri of values) {
+      if (!isSafeIri(iri)) throw new Error('Invalid graph or root IRI in published SWM cleanup');
+    }
+  }
+}
+
+function* batches(roots: readonly string[]) {
+  let part: string[] = [];
+  let bytes = 0;
+  for (const root of new Set(roots)) {
+    const size = Buffer.byteLength(root, 'utf8') + 3;
+    if (part.length && (part.length === MAX_ROOTS || bytes + size > MAX_ROOT_BYTES)) {
+      yield part;
+      part = [];
+      bytes = 0;
+    }
+    part.push(root);
+    bytes += size;
+  }
+  if (part.length) yield part;
+}
+
+// Match exact subjects through VALUES. Join skolem descendants by their one
+// prefix before the genid separator, without a graph scan for every root.
+function dataUpdate(graph: string, roots: string[]): string {
+  const target = sparqlIri(graph);
+  return `DELETE { GRAPH ${target} { ?s ?p ?o } } WHERE {
+    { VALUES ?s { ${roots.map(sparqlIri).join(' ')} } GRAPH ${target} { ?s ?p ?o } }
+    UNION
+    {
+      { GRAPH ${target} { ?s ?p ?o }
+        FILTER(isIRI(?s) && CONTAINS(STR(?s), "${GENID}"))
+        BIND(STRBEFORE(STR(?s), "${GENID}") AS ?prefix)
+      }
+      VALUES ?prefix { ${roots.map(sparqlString).join(' ')} }
+    }
+  }`;
+}
+
+// Remove just the selected owner rows and membership links. An operation
+// loses its remaining metadata only with its last member. Distinct operation
+// subjects prevent multiplying each membership by every row of the operation.
+function metadataUpdate(graph: string, roots: string[]): string {
+  const target = sparqlIri(graph);
+  const members = roots.map(sparqlIri);
+  const selected = members.join(' ');
+  const links = `${sparqlIri(DKG_ENTITY)} ${sparqlIri(DKG_ROOT_ENTITY_LEGACY)}`;
+  return `DELETE { GRAPH ${target} { ?s ?p ?o } } WHERE {
+    { VALUES ?s { ${selected} } VALUES ?p { ${sparqlIri(WORKSPACE_OWNER_PREDICATE)} }
+      GRAPH ${target} { ?s ?p ?o } }
+    UNION
+    { VALUES ?o { ${selected} } VALUES ?p { ${links} }
+      GRAPH ${target} { ?s ?p ?o } }
+    UNION
+    {
+      { SELECT DISTINCT ?s WHERE {
+          VALUES ?member { ${selected} } VALUES ?link { ${links} }
+          GRAPH ${target} { ?s ?link ?member }
+      } }
+      MINUS {
+        VALUES ?otherLink { ${links} }
+        GRAPH ${target} { ?s ?otherLink ?remaining }
+        FILTER(!isIRI(?remaining) || ?remaining NOT IN (${members.join(', ')}))
+      }
+      GRAPH ${target} { ?s ?p ?o }
+    }
+  }`;
+}
+
+export async function deletePublishedRootBatches(
+  store: TripleStore,
+  graph: string,
+  roots: readonly string[],
+  kind: 'data' | 'metadata',
+  fallback: (root: string) => Promise<void>,
+  onRemoved?: (root: string) => void,
+): Promise<void> {
+  let supportsUpdate = true;
+  for (const part of batches(roots)) {
+    // Nested genid prefixes cannot be classified by the first separator.
+    const regular = part.every(root => (kind !== 'data' || !root.includes(GENID))
+      && Buffer.byteLength(root, 'utf8') + 3 <= MAX_ROOT_BYTES);
+    if (regular && supportsUpdate) {
+      const update = kind === 'data' ? dataUpdate : metadataUpdate;
+      supportsUpdate = await tryUpdateWithTouchedGraphs(store, update(graph, part), [graph], {
+        source: `publisher.clearPublishedSwmRoots.${kind}`, writtenGraphs: [graph],
+      });
+      if (supportsUpdate) {
+        if (onRemoved) for (const root of part) onRemoved(root);
+        continue;
+      }
+    }
+    for (const root of part) {
+      await fallback(root);
+      onRemoved?.(root);
+    }
+  }
+}

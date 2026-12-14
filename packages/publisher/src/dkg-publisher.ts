@@ -1,3 +1,4 @@
+import { deletePublishedRootBatches, validateCleanupTargets } from './published-root-cleanup.js';
 import { assertPromoteSeal } from './assertion-promote-seal.js';
 import { certifyPromoteNoEffectRejection } from './promote-no-effect-rejection.js';
 import { createPromoteOwnershipReader, type PromoteOwnershipReader } from './async-promote-ownership.js';
@@ -7218,6 +7219,9 @@ export class DKGPublisher implements Publisher {
     if (rootEntities.length === 0) return;
     const swmGraph = this.graphManager.sharedMemoryUri(contextGraphId, subGraphName);
     const plan = await this.resolvePublishedSwmCleanupPlan(swmGraph, scope);
+    validateCleanupTargets(rootEntities, [
+      ...plan.dataGraphs, this.graphManager.sharedMemoryMetaUri(contextGraphId, subGraphName),
+    ]);
     await this.deletePublishedSwmRootData(rootEntities, plan.dataGraphs);
 
     const rootsToClearMetadata = plan.kind === 'complete-family'
@@ -7371,14 +7375,11 @@ export class DKGPublisher implements Publisher {
     rootEntities: string[],
     swmGraphsForClear: string[],
   ): Promise<void> {
-    for (const rootEntity of rootEntities) {
-      for (const g of swmGraphsForClear) {
-        await this.deleteStoreByPatternWithoutCount({ graph: g, subject: rootEntity });
-        await this.store.deleteBySubjectPrefix(g, rootEntity + '/.well-known/genid/');
-        await this.deleteStoreByPatternWithoutCount({
-          graph: g, subject: rootEntity, predicate: WORKSPACE_OWNER_PREDICATE,
-        });
-      }
+    for (const graph of swmGraphsForClear) {
+      await deletePublishedRootBatches(this.store, graph, rootEntities, 'data', async subject => {
+        await this.deleteStoreByPatternWithoutCount({ graph, subject });
+        await this.store.deleteBySubjectPrefix(graph, subject + '/.well-known/genid/');
+      });
     }
   }
 
@@ -7419,17 +7420,14 @@ export class DKGPublisher implements Publisher {
   ): Promise<void> {
     const swmMetaGraph = this.graphManager.sharedMemoryMetaUri(contextGraphId, subGraphName);
     const swmOwnershipKey = subGraphName ? `${contextGraphId}\0${subGraphName}` : contextGraphId;
-    let ownerDeletedTotal = 0;
-    for (const rootEntity of rootEntities) {
-      ownerDeletedTotal += await this.store.deleteByPattern({
-        graph: swmMetaGraph, subject: rootEntity, predicate: WORKSPACE_OWNER_PREDICATE,
+    if (!rootEntities.length) return;
+    await deletePublishedRootBatches(this.store, swmMetaGraph, rootEntities, 'metadata', async subject => {
+      await this.deleteStoreByPatternWithoutCount({
+        graph: swmMetaGraph, subject, predicate: WORKSPACE_OWNER_PREDICATE,
       });
-      await this.deleteMetaForRoot(swmMetaGraph, rootEntity);
-      this.sharedMemoryOwnedEntities.get(swmOwnershipKey)?.delete(rootEntity);
-    }
-    if (ownerDeletedTotal > 0) {
-      this.log.info(ctx, `Cleared ${ownerDeletedTotal} published SWM triple(s) after confirmed publish`);
-    }
+      await this.deleteMetaForRoot(swmMetaGraph, subject);
+    }, root => this.sharedMemoryOwnedEntities.get(swmOwnershipKey)?.delete(root));
+    this.log.info(ctx, `Completed published SWM metadata cleanup for ${rootEntities.length} root(s)`);
   }
 
   async clearRemainingSharedMemory(
