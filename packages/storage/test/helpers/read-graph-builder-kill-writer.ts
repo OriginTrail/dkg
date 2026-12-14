@@ -6,7 +6,8 @@
  * copy batch DKG_KILL_BATCHES it stops and waits to be killed.
  *
  * DKG_KILL_BACKEND is `blazegraph` (with DKG_KILL_URL) or `oxigraph` (with DKG_KILL_PATH, a persistent
- * store, which dumps itself shortly after each write). DKG_KILL_CG names the context graph.
+ * store, which dumps itself shortly after each write). DKG_KILL_CG names the context graph. With
+ * DKG_KILL_CHECKPOINT_MS the build records its progress at most that often, 0 after every copy batch.
  */
 import { MemoryLayer, readScope } from '@origintrail-official/dkg-core';
 import { guardReadGraphPartition } from '../../src/read-graph-partition-store.js';
@@ -19,6 +20,8 @@ if (!contextGraphId) throw new Error('DKG_KILL_CG is required');
 const stopAfter = Number(process.env.DKG_KILL_BATCHES);
 if (!Number.isSafeInteger(stopAfter) || stopAfter < 1) throw new Error('DKG_KILL_BATCHES must name a copy batch by its number');
 const flushEach = process.env.DKG_KILL_FLUSH === '1';
+const checkpointMs = process.env.DKG_KILL_CHECKPOINT_MS === undefined ? undefined : Number(process.env.DKG_KILL_CHECKPOINT_MS);
+if (checkpointMs !== undefined && !(checkpointMs >= 0)) throw new Error('DKG_KILL_CHECKPOINT_MS must be a number of milliseconds');
 
 const { adapter, config } = openKillWriterStore();
 
@@ -46,7 +49,7 @@ adapter.update = async (sparql, options) => {
 const layer = wrapReadGraphLayer(adapter, config);
 const store = guardReadGraphPartition(layer);
 await buildReadGraph(
-  { store, batching: { graphsPerBatch: 1, maxGraphsPerBatch: 1, pauseRatio: 0 } },
+  { store, batching: { graphsPerBatch: 1, maxGraphsPerBatch: 1, pauseRatio: 0, ...(checkpointMs === undefined ? {} : { checkpointMs }) } },
   { scope: readScope(contextGraphId), layer: MemoryLayer.VerifiableMemory },
 );
 process.stdout.write('finished\n');

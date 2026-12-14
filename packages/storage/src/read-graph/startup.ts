@@ -21,7 +21,10 @@
  * whose agent owns other addresses (`installWorkingMemoryIdentity`). Without
  * a record it is marked dirty. The rows it does not
  * maintain take the rule of a release that does not maintain read graphs:
- * dirty, unless they already are.
+ * dirty, unless they already are. A build an earlier process left in the
+ * middle goes on from its record of progress (`./build-progress.ts`): with a
+ * data directory whose journal names no unstored mark of its row, start-up
+ * starts its rebuild after the mark and carries the record over.
  *
  * It then reads the rows back, makes the backend's mirror hold exactly the
  * maintained ones, reads the registry of each context graph that has one, so
@@ -43,6 +46,7 @@ import { noteReadGraphPartitionsOfRuntime } from './data-directories.js';
 import { clearUnstoredReadGraphMarks, readGraphMarksAtStart, unstoredReadGraphMarksText, useReadGraphMarkJournal } from './mark-journal.js';
 import { syncReadGraphRuntimeWithRecovery } from './recovery.js';
 import type { ReadGraphBackendRuntime } from './runtime.js';
+import { resumeReadGraphBuildsAtStart } from './build-progress.js';
 import { readGraphLayerOf, type ReadGraphStore } from './read-graph-store.js';
 import { readStoredReadGraphRow } from './rebuild.js';
 import { keepsAnyReadGraph, readGraphModeOf } from './settings.js';
@@ -54,7 +58,7 @@ import {
   readGraphRegistryRecordsQuery,
   recordReadGraphRegistry,
 } from './registry-record.js';
-import type { ReadGraphRegistrySnapshot } from './membership.js';
+import { readGraphMembership, type ReadGraphRegistrySnapshot } from './membership.js';
 import { installRecordedWorkingMemoryIdentity, noteWorkingMemoryIdentityDirectory } from './working-memory-identity.js';
 import {
   CURRENT_READ_GRAPH_VERSIONS,
@@ -205,6 +209,20 @@ async function loadReadGraphs(
     for (let at = 0; at < resets.length; at += perRequest) {
       await target.update(resets.slice(at, at + perRequest).join(';\n'), queryOptions);
     }
+  }
+  // Only where the journal kept every mark the store refused, and in working memory only under a recorded identity.
+  const markedNow = new Set(marked);
+  const resumable = options.dataDir === undefined ? [] : found.rows.filter((row) => markedNow.has(row.readGraph) && maintained(row.readGraph)
+    && journaled.get(row.readGraph)?.has(row.generation) !== true
+    && (recorded !== undefined || parseReadGraphIri(row.readGraph)?.layer !== MemoryLayer.WorkingMemory));
+  try {
+    const resumed = await resumeReadGraphBuildsAtStart(target, resumable, versions, async (key) =>
+      readGraphMembership(key, (await readRegistry(key.scope.contextGraphId)).snapshot, layer.runtime.workingMemoryIdentity), queryOptions);
+    if (resumed > 0) options.log?.(`${resumed} read-graph build(s) an earlier process left go on where they stopped`);
+  } catch (error) {
+    // Such a row stays dirty, or reads back as the request left it: its build starts over, as it would have.
+    options.signal?.throwIfAborted();
+    options.log?.(`Read-graph builds could not go on from their progress (${error instanceof Error ? error.message : String(error)}); they start over`);
   }
 
   // Every row the journal named is marked now, or moved on before.

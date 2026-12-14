@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/**
+ * How far a read-graph build got, recorded in the state graph of its context
+ * graph, so a build that fails, or a process that stops, leaves its copies to
+ * the next build instead of an emptied read graph and a full copy again.
+ *
+ * A build empties the read graph, then copies its member graphs in a fixed
+ * order (`./member-listing.ts`): the membership's constant names, then the
+ * listed graphs in code-point order. Once the read graph is empty, and then at
+ * most every `checkpointMs` while it copies, the build records how far it got:
+ * one literal on the read graph,
+ * `v1 {generation} {constants copied} {membership fingerprint}[ {last listed graph copied}]`,
+ * fenced by the row's state and generation, and sent only after the copies it
+ * counts have returned, so a record never counts more than its generation
+ * copied. A member graph's name is a safe IRI, with no space, quote or
+ * backslash, so the literal needs no escapes. State rows are found by their
+ * own predicates, so the record is never taken for one.
+ *
+ * A later build goes on from the record only while the row is still
+ * `building` or `rebuilding` at the recorded generation, under the current
+ * rule and builder, and the membership gives the recorded fingerprint. Every
+ * dirty mark moves the row on, so a write the layer could not maintain, a
+ * membership change, a failed check, or a mark the store refused (which the
+ * mirror keeps) leaves the record behind. Under the lock hold that read the
+ * row, the build marks it dirty and starts a rebuild, two generations on,
+ * which fences out whatever the earlier attempt left in flight. It keeps the
+ * read graph and skips the member graphs the record counts: every write since
+ * the row existed carried its read-graph operations, so those copies, and any
+ * member graph created since, are as current as the members.
+ *
+ * A start-up marks dirty every row it does not keep ready. For a build an
+ * earlier process left with a record at its generation, it then starts the
+ * rebuild itself and carries the record to the new generation in the same
+ * request, before anything writes ({@link resumeReadGraphBuildsAtStart}).
+ */
+
+import { createHash } from 'node:crypto';
+import { READ_GRAPH_SEGMENT, assertSafeIri, parseReadGraphIri, readGraphStateGraphIri, sparqlString, type ReadGraphKey } from '@origintrail-official/dkg-core';
+import { parseRdfLiteralTerm } from '@origintrail-official/dkg-rdf-utils';
+import type { QueryOptions, TripleStore } from '../triple-store.js';
+import type { GraphNameTest } from './membership.js';
+import {
+  MAX_READ_GRAPH_GENERATION,
+  nextReadGraphState,
+  readGraphStateCompareAndSet,
+  readGraphStateFencePattern,
+  type ReadGraphState,
+  type ReadGraphStateRow,
+  type ReadGraphVersions,
+} from './state.js';
+
+export const READ_GRAPH_BUILD_PROGRESS_PREDICATE = 'http://dkg.io/ontology/readGraphBuildProgress';
+
+const FORMAT = 'v1';
+const FINGERPRINT = /^[0-9a-f]{64}$/;
+const STATE_GRAPH_FILTER = 'FILTER(STRSTARTS(STR(?stateGraph), "did:dkg:context-graph:") && '
+  + `STRENDS(STR(?stateGraph), ${sparqlString(`/${READ_GRAPH_SEGMENT}/state`)}))`;
+/** Rows per start-up request; each takes two operations. */
+const ROWS_PER_REQUEST = 128;
+
+/** How far a build got. */
+export interface ReadGraphBuildProgress {
+  /** The generation of the row the copies were made under. */
+  readonly generation: number;
+  /** The membership they were made under, as {@link readGraphMembershipFingerprint} gives it. */
+  readonly membership: string;
+  /** How many of the membership's constant names were copied. */
+  readonly constants: number;
+  /** The last listed member graph copied, in code-point order; none before the first. */
+  readonly after?: string;
+}
+
+/** A fingerprint of a membership test: memberships with the same one hold the same graphs. */
+export function readGraphMembershipFingerprint(membership: GraphNameTest): string {
+  return createHash('sha256').update(JSON.stringify(membership)).digest('hex');
+}
+
+/** A row a build may go on from: one left in the middle of a build under the current rule and builder. */
+export function mayResumeReadGraphBuild(row: ReadGraphStateRow, versions: ReadGraphVersions): boolean {
+  return (row.state === 'building' || row.state === 'rebuilding')
+    && row.ruleVersion === versions.ruleVersion && row.builderVersion === versions.builderVersion
+    && row.generation <= MAX_READ_GRAPH_GENERATION - 2;
+}
+
+/**
+ * The progress a build goes on from: `recorded`, read under the lock hold in
+ * which the build moved the stored row `stored` on to `started`, when it was
+ * made under `stored`, `started` is the rebuild two generations on, and the
+ * build's membership gives the recorded fingerprint. It is carried to
+ * `started`'s generation.
+ */
+export function resumableReadGraphBuildProgress(
+  recorded: ReadGraphBuildProgress | undefined,
+  stored: ReadGraphStateRow | undefined,
+  started: ReadGraphStateRow,
+  membership: GraphNameTest,
+  versions: ReadGraphVersions,
+): ReadGraphBuildProgress | undefined {
+  if (recorded === undefined || stored === undefined || !mayResumeReadGraphBuild(stored, versions)) return undefined;
+  if (recorded.generation !== stored.generation || started.state !== 'rebuilding' || started.generation !== stored.generation + 2) return undefined;
+  return recorded.membership === readGraphMembershipFingerprint(membership) ? { ...recorded, generation: started.generation } : undefined;
+}
+
+/**
+ * Replace a read graph's record with `progress`, only while its row is
+ * `state` at `progress.generation`. Throws for progress the format cannot
+ * carry.
+ */
+export function readGraphBuildProgressUpdate(readGraph: string, state: ReadGraphState, progress: ReadGraphBuildProgress): string {
+  const stateGraph = stateGraphOf(readGraph);
+  const record = `"${encodeProgress(progress)}"`;
+  const triple = (object: string) => `GRAPH <${stateGraph}> { <${readGraph}> <${READ_GRAPH_BUILD_PROGRESS_PREDICATE}> ${object} }`;
+  return `DELETE { ${triple('?readGraphProgress')} }\nINSERT { ${triple(record)} }\nWHERE {\n`
+    + `${readGraphStateFencePattern(readGraph, state, progress.generation)}\n`
+    + `  OPTIONAL { ${triple('?readGraphProgress')} FILTER(!sameTerm(?readGraphProgress, ${record})) }\n}`;
+}
+
+/** Remove a read graph's record, whatever it holds. */
+export function readGraphBuildProgressDelete(readGraph: string): string {
+  return `DELETE WHERE { GRAPH <${stateGraphOf(readGraph)}> { <${readGraph}> <${READ_GRAPH_BUILD_PROGRESS_PREDICATE}> ?readGraphProgress } }`;
+}
+
+/** The record of one read graph. Read with {@link parseReadGraphBuildProgress}. */
+export function readGraphBuildProgressQuery(readGraph: string): string {
+  return `SELECT ?readGraph ?progress WHERE {\n  VALUES ?readGraph { <${readGraph}> }\n`
+    + `  GRAPH <${stateGraphOf(readGraph)}> { ?readGraph <${READ_GRAPH_BUILD_PROGRESS_PREDICATE}> ?progress }\n}`;
+}
+
+/** Every read graph's record, in any context graph's state graph. Read with {@link parseReadGraphBuildProgress}. */
+export function readGraphBuildProgressRecordsQuery(): string {
+  return `SELECT ?stateGraph ?readGraph ?progress WHERE {\n`
+    + `  GRAPH ?stateGraph { ?readGraph <${READ_GRAPH_BUILD_PROGRESS_PREDICATE}> ?progress }\n  ${STATE_GRAPH_FILTER}\n}`;
+}
+
+/**
+ * The records of a {@link readGraphBuildProgressQuery} or
+ * {@link readGraphBuildProgressRecordsQuery} answer, by read graph. A read
+ * graph with more than one record, one outside its own state graph, or one
+ * that does not parse, gets `undefined`: it has no record to go on from.
+ */
+export function parseReadGraphBuildProgress(
+  bindings: readonly Readonly<Record<string, string | undefined>>[],
+): Map<string, ReadGraphBuildProgress | undefined> {
+  const found = new Map<string, Array<ReadGraphBuildProgress | undefined>>();
+  for (const { stateGraph, readGraph, progress } of bindings) {
+    if (readGraph === undefined || progress === undefined || parseReadGraphIri(readGraph) === undefined) continue;
+    const placed = stateGraph === undefined || stateGraph === stateGraphOf(readGraph);
+    found.set(readGraph, [...(found.get(readGraph) ?? []), placed ? decodeProgress(progress) : undefined]);
+  }
+  return new Map([...found].map(([readGraph, records]) => [readGraph, records.length === 1 ? records[0] : undefined]));
+}
+
+/** The stored record of one read graph, read below the layer. */
+export async function readStoredReadGraphBuildProgress(
+  store: TripleStore,
+  readGraph: string,
+  options: QueryOptions = {},
+): Promise<ReadGraphBuildProgress | undefined> {
+  const result = await store.query(readGraphBuildProgressQuery(readGraph), options);
+  if (result.type !== 'bindings') throw new Error('A read-graph progress read expected bindings');
+  return parseReadGraphBuildProgress(result.bindings).get(readGraph);
+}
+
+/**
+ * The part of a start-up that lets builds an earlier process left go on. It
+ * runs after the start-up marks, which gave every candidate the next
+ * generation and the state `dirty`, and before anything writes. For each
+ * candidate, as found before the marks, whose record was made under that row
+ * and whose membership under the registry read at start (`membershipOf`)
+ * gives the record's fingerprint, one compare-and-set starts the rebuild at
+ * the generation after the mark, and the record follows it there, fenced by
+ * the new row, in the same request. The caller passes only rows it may let go
+ * on: maintained, with no unstored mark journaled at their generation.
+ * Returns how many rebuilds it sent; the rows read back show which landed.
+ */
+export async function resumeReadGraphBuildsAtStart(
+  store: TripleStore,
+  candidates: readonly ReadGraphStateRow[],
+  versions: ReadGraphVersions,
+  membershipOf: (key: ReadGraphKey) => Promise<GraphNameTest>,
+  options: QueryOptions,
+): Promise<number> {
+  const rows = candidates.filter((row) => mayResumeReadGraphBuild(row, versions));
+  if (rows.length === 0 || !store.update) return 0;
+  const result = await store.query(readGraphBuildProgressRecordsQuery(), options);
+  if (result.type !== 'bindings') throw new Error('Read-graph start-up expected progress bindings');
+  const records = parseReadGraphBuildProgress(result.bindings);
+  const operations: string[] = [];
+  for (const row of rows) {
+    const recorded = records.get(row.readGraph);
+    if (recorded?.generation !== row.generation) continue;
+    const marked: ReadGraphStateRow = { ...row, state: 'dirty', generation: row.generation + 1 };
+    const rebuilding = nextReadGraphState(marked, { kind: 'start-rebuild', versions })!;
+    const kept = resumableReadGraphBuildProgress(recorded, row, rebuilding, await membershipOf(parseReadGraphIri(row.readGraph)!), versions);
+    if (kept === undefined) continue;
+    operations.push(readGraphStateCompareAndSet(marked, rebuilding), readGraphBuildProgressUpdate(row.readGraph, 'rebuilding', kept));
+  }
+  for (let at = 0; at < operations.length; at += 2 * ROWS_PER_REQUEST) {
+    await store.update(operations.slice(at, at + 2 * ROWS_PER_REQUEST).join(';\n'), options);
+  }
+  return operations.length / 2;
+}
+
+function encodeProgress(progress: ReadGraphBuildProgress): string {
+  const { generation, constants, membership, after } = progress;
+  if (!Number.isSafeInteger(generation) || generation < 1) throw new Error(`Invalid read-graph progress generation: ${generation}`);
+  if (!Number.isSafeInteger(constants) || constants < 0) throw new Error(`Invalid read-graph progress count: ${constants}`);
+  if (!FINGERPRINT.test(membership)) throw new Error('Invalid read-graph membership fingerprint');
+  if (after !== undefined && !isPlainName(after)) throw new Error('A read-graph progress record cannot carry this member graph name');
+  return [FORMAT, String(generation), String(constants), membership, ...(after === undefined ? [] : [after])].join(' ');
+}
+
+function decodeProgress(term: string): ReadGraphBuildProgress | undefined {
+  let text = term;
+  if (term.startsWith('"')) {
+    const literal = parseRdfLiteralTerm(term, { combineSurrogatePairs: true });
+    if (!literal || literal.kind === 'language') return undefined;
+    text = literal.value;
+  }
+  const [format, generation, constants, membership, after, ...rest] = text.split(' ');
+  if (format !== FORMAT || rest.length > 0 || generation === undefined || constants === undefined || membership === undefined) return undefined;
+  if (!/^[1-9][0-9]*$/.test(generation) || !/^(?:0|[1-9][0-9]*)$/.test(constants) || !FINGERPRINT.test(membership)) return undefined;
+  const progress = { generation: Number(generation), constants: Number(constants), membership, ...(after === undefined ? {} : { after }) };
+  if (!Number.isSafeInteger(progress.generation) || !Number.isSafeInteger(progress.constants)) return undefined;
+  return after === undefined || isPlainName(after) ? progress : undefined;
+}
+
+/** A safe IRI with nothing a plain literal would need to escape. */
+function isPlainName(graph: string): boolean {
+  if (/[\s"\\]/.test(graph)) return false;
+  try {
+    assertSafeIri(graph);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function stateGraphOf(readGraph: string): string {
+  const key = parseReadGraphIri(readGraph);
+  if (!key) throw new Error(`Not a read-graph IRI: ${readGraph}`);
+  assertSafeIri(readGraph);
+  return assertSafeIri(readGraphStateGraphIri(key.scope.contextGraphId));
+}

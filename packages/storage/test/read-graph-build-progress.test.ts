@@ -1,0 +1,489 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { readGraphIri, readGraphStateGraphIri, type ReadGraphKey } from '@origintrail-official/dkg-core';
+import { missingReadGraphMethods } from '../src/read-graph/adapter-contract.js';
+import {
+  READ_GRAPH_BUILD_PROGRESS_PREDICATE,
+  mayResumeReadGraphBuild,
+  parseReadGraphBuildProgress,
+  readGraphBuildProgressDelete,
+  readGraphBuildProgressRecordsQuery,
+  readGraphBuildProgressUpdate,
+  readGraphMembershipFingerprint,
+  readStoredReadGraphBuildProgress,
+  resumableReadGraphBuildProgress,
+  resumeReadGraphBuildsAtStart,
+  type ReadGraphBuildProgress,
+} from '../src/read-graph/build-progress.js';
+import { ReadGraphBuilder } from '../src/read-graph/builder.js';
+import { checkReadGraph } from '../src/read-graph/check.js';
+import { noteUnstoredReadGraphMark, useReadGraphMarkJournal } from '../src/read-graph/mark-journal.js';
+import { readGraphMembership } from '../src/read-graph/membership.js';
+import { wrapReadGraphLayer, type ReadGraphStore } from '../src/read-graph/read-graph-store.js';
+import { guardReadGraphPartition } from '../src/read-graph-partition-store.js';
+import {
+  buildReadGraph,
+  markReadGraphDirty,
+  readStoredReadGraphRow,
+  removeReadGraph,
+  type ReadGraphBatching,
+  type ReadGraphJobContext,
+} from '../src/read-graph/rebuild.js';
+import {
+  CURRENT_READ_GRAPH_VERSIONS,
+  MAX_READ_GRAPH_GENERATION,
+  parseReadGraphStateRows,
+  readGraphStateCompareAndSet,
+  readGraphStateRowsQuery,
+  servingReadGraphGeneration,
+  type ReadGraphStateRow,
+} from '../src/read-graph/state.js';
+import { startReadGraphs } from '../src/read-graph/startup.js';
+import { StoreOperationTimeoutError } from '../src/store-operation-timeout.js';
+import type { TripleStore, UpdateOptions } from '../src/triple-store.js';
+import { copiedGraphs } from './helpers/read-graph-build-resume.js';
+import { AGENT, isLayerMember, layerFixture, q, readyRow, type LayerFixture } from './helpers/read-graph-layer-conformance.js';
+import { PlanningOxigraphStore } from './helpers/read-graph-planning-store.js';
+
+/** An adapter that offers only the methods it plans, and lets a test act on each update before it is sent. */
+class HookedStore extends PlanningOxigraphStore {
+  onUpdate: ((sparql: string) => Promise<void> | void) | undefined;
+  constructor() {
+    super();
+    for (const method of missingReadGraphMethods(this, this.readGraphCapabilities)) {
+      Object.defineProperty(this, method, { value: undefined, configurable: true, writable: true });
+    }
+  }
+  override async update(sparql: string, options?: UpdateOptions): Promise<void> {
+    await this.onUpdate?.(sparql);
+    return super.update(sparql, options);
+  }
+}
+
+/** One member graph per copy batch, and a record of progress after each. */
+const BATCHING: Partial<ReadGraphBatching> = { pauseRatio: 0, graphsPerBatch: 1, maxGraphsPerBatch: 1, checkpointMs: 0, retryDelayMs: 1 };
+const FINGERPRINT = 'a'.repeat(64);
+
+let sequence = 0;
+const dirs: string[] = [];
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+/**
+ * A fresh context graph with six more verifiable-memory graphs. Its whole verifiable-memory read graph copies, one
+ * per batch: the root and the `code` sub-graph, then `/1`, `/2`, `/r10` … `/r15` and the sub-graph's `/3`.
+ */
+async function open(adapter = new HookedStore()) {
+  const fixture = layerFixture(`progress-${sequence += 1}`);
+  const layer = wrapReadGraphLayer(adapter, { backend: 'oxigraph' });
+  const store = guardReadGraphPartition(layer);
+  const extra = Array.from({ length: 6 }, (_, i) => `${fixture.root}/_verifiable_memory/${AGENT}/r${10 + i}`);
+  await adapter.insert([
+    ...fixture.facts,
+    ...[...fixture.graphs, ...extra].flatMap((graph, i) => [q('urn:s:shared', '"both"', graph), q(`urn:s:${i}`, `"v${i}"`, graph)]),
+  ]);
+  const dataDir = mkdtempSync(join(tmpdir(), 'read-graph-progress-'));
+  dirs.push(dataDir);
+  const context: ReadGraphJobContext = { store, dataDir, batching: BATCHING };
+  const order = [
+    fixture.root, `${fixture.root}/code`, `${fixture.root}/_verifiable_memory/${AGENT}/1`, `${fixture.root}/_verifiable_memory/${AGENT}/2`,
+    ...extra, `${fixture.root}/code/_verifiable_memory/${AGENT}/3`,
+  ];
+  const [vm] = fixture.keys as [ReadGraphKey];
+  return { adapter, fixture, layer, store, context, dataDir, extra, order, vm, wholeVm: fixture.readGraphs.wholeVm };
+}
+type Opened = Awaited<ReturnType<typeof open>>;
+
+/** Fail copy batch `failing` of a build with an error that is not a timeout: the build stops, its row `building`. */
+async function stopAt(opened: Opened, failing: number): Promise<ReadGraphStateRow> {
+  let copies = 0;
+  opened.adapter.onUpdate = (sparql) => {
+    if (copiedGraphs(sparql) !== undefined && (copies += 1) === failing) throw new Error('connection reset');
+  };
+  await expect(buildReadGraph(opened.context, opened.vm)).rejects.toThrow('connection reset');
+  opened.adapter.onUpdate = undefined;
+  const stopped = (await readStoredReadGraphRow(opened.adapter, opened.wholeVm)).row!;
+  expect(stopped.state).toBe('building');
+  return stopped;
+}
+
+/** The member graphs of every copy batch the adapter is asked to send from now on. */
+function watchCopies(adapter: HookedStore): string[] {
+  const sent: string[] = [];
+  adapter.onUpdate = (sparql) => { sent.push(...(copiedGraphs(sparql) ?? [])); };
+  return sent;
+}
+
+/** A new process over the same store: a new layer and runtime. */
+function restart(adapter: HookedStore) {
+  const layer = wrapReadGraphLayer(adapter, { backend: 'oxigraph' });
+  return { layer, store: guardReadGraphPartition(layer) };
+}
+
+async function storedRows(adapter: TripleStore): Promise<Record<string, string>> {
+  const result = await adapter.query(readGraphStateRowsQuery());
+  const rows = parseReadGraphStateRows(result.type === 'bindings' ? result.bindings : []).rows;
+  return Object.fromEntries(rows.map((row) => [row.readGraph, `${row.state}@${row.generation}`]));
+}
+
+/** The read graph of `key` holds exactly the union of its member graphs, and the full check agrees. */
+async function expectUnion(adapter: TripleStore, layer: ReadGraphStore, store: TripleStore, fixture: LayerFixture, key: ReadGraphKey): Promise<void> {
+  const result = await adapter.query(`SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } FILTER(STRSTARTS(STR(?g), "${fixture.root}")) }`);
+  const quads = result.type === 'bindings' ? result.bindings : [];
+  const triple = (b: Record<string, string>) => `${b.s} ${b.p} ${b.o}`;
+  const readGraph = readGraphIri(key);
+  const expected = [...new Set(quads.filter((b) => isLayerMember(layer, fixture, key, b.g!)).map(triple))].sort();
+  expect([...new Set(quads.filter((b) => b.g === readGraph).map(triple))].sort()).toEqual(expected);
+  expect(await checkReadGraph(store, readGraph, 'full')).toMatchObject({ outcome: 'consistent' });
+}
+
+const row = (readGraph: string, state: ReadGraphStateRow['state'], generation: number): ReadGraphStateRow => ({ ...readyRow(readGraph, generation), state });
+const timeout = (outcome: 'not_started' | 'indeterminate') => new StoreOperationTimeoutError({ backend: 'oxigraph', operation: 'update', outcome });
+const records = async (adapter: TripleStore, readGraph: string) => {
+  const result = await adapter.query(`SELECT ?r WHERE { GRAPH ?g { <${readGraph}> <${READ_GRAPH_BUILD_PROGRESS_PREDICATE}> ?r } }`);
+  return result.type === 'bindings' ? result.bindings.length : -1;
+};
+
+describe('the record of a read-graph build\'s progress', () => {
+  it('is written only under its row, replaces the one before, and reads back as written', async () => {
+    const { adapter, wholeVm, order } = await open();
+    await adapter.update(readGraphStateCompareAndSet(undefined, row(wholeVm, 'building', 5)));
+    const progress: ReadGraphBuildProgress = { generation: 5, membership: FINGERPRINT, constants: 1 };
+    await adapter.update(readGraphBuildProgressUpdate(wholeVm, 'building', progress));
+    expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toEqual(progress);
+    const further = { ...progress, constants: 2, after: order[3]! };
+    await adapter.update(readGraphBuildProgressUpdate(wholeVm, 'building', further));
+    // The same record again changes nothing.
+    await adapter.update(readGraphBuildProgressUpdate(wholeVm, 'building', further));
+    expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toEqual(further);
+    expect(await records(adapter, wholeVm)).toBe(1);
+    // Another generation or state is not the row's: the record stays.
+    await adapter.update(readGraphBuildProgressUpdate(wholeVm, 'building', { ...further, generation: 6 }));
+    await adapter.update(readGraphBuildProgressUpdate(wholeVm, 'rebuilding', { ...further, constants: 0 }));
+    expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toEqual(further);
+    await adapter.update(readGraphBuildProgressDelete(wholeVm));
+    expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toBeUndefined();
+  });
+
+  it('refuses progress the record cannot carry, and a name that is not a read graph\'s', () => {
+    const { readGraphs } = layerFixture('progress-refused');
+    const progress: ReadGraphBuildProgress = { generation: 5, membership: FINGERPRINT, constants: 1 };
+    for (const bad of [
+      { ...progress, generation: 0 }, { ...progress, generation: 1.5 }, { ...progress, constants: -1 }, { ...progress, membership: 'abc' },
+      { ...progress, after: 'urn:a b' }, { ...progress, after: 'urn:a"b' }, { ...progress, after: 'urn:a\\b' }, { ...progress, after: 'urn:a<b' },
+    ]) expect(() => readGraphBuildProgressUpdate(readGraphs.wholeVm, 'building', bad), JSON.stringify(bad)).toThrow();
+    expect(() => readGraphBuildProgressUpdate('urn:not-a-read-graph', 'building', progress)).toThrow('Not a read-graph IRI');
+    expect(() => readGraphBuildProgressDelete('urn:not-a-read-graph')).toThrow('Not a read-graph IRI');
+  });
+
+  it('reads a read graph with no single sound record as having none', () => {
+    const { readGraphs, contextGraphId } = layerFixture('progress-parse');
+    const own = readGraphStateGraphIri(contextGraphId);
+    const { wholeVm, wholeSwm, codeVm, agentWm } = readGraphs;
+    const parse = (progress: string, readGraph = wholeVm, stateGraph: string | undefined = own) => parseReadGraphBuildProgress([{ stateGraph, readGraph, progress }]).get(readGraph);
+    expect(parse(`"v1 5 2 ${FINGERPRINT} urn:g:1"`)).toEqual({ generation: 5, constants: 2, membership: FINGERPRINT, after: 'urn:g:1' });
+    expect(parse(`"v1 5 0 ${FINGERPRINT}"^^<http://www.w3.org/2001/XMLSchema#string>`)).toEqual({ generation: 5, constants: 0, membership: FINGERPRINT });
+    // A plain form, as a store may hand a simple literal back.
+    expect(parse(`v1 5 2 ${FINGERPRINT}`, wholeVm, undefined)).toEqual({ generation: 5, constants: 2, membership: FINGERPRINT });
+    for (const bad of [
+      `"v1 5 2 ${FINGERPRINT}"@en`, `"v2 5 2 ${FINGERPRINT}"`, `"v1 5 2 ${FINGERPRINT} urn:g:1 urn:g:2"`, `"v1 05 2 ${FINGERPRINT}"`,
+      `"v1 0 2 ${FINGERPRINT}"`, `"v1 5 01 ${FINGERPRINT}"`, `"v1 5 -1 ${FINGERPRINT}"`, `"v1 99999999999999999999 2 ${FINGERPRINT}"`,
+      '"v1 5 2 abc"', '"v1 5"', `"v1 5 2 ${FINGERPRINT} urn:a<b"`, `"v1 5 2 ${FINGERPRINT} "`, '"unterminated',
+    ]) expect(parse(bad), bad).toBeUndefined();
+    // In another context graph's state graph, it is no record of this read graph.
+    expect(parse(`"v1 5 2 ${FINGERPRINT}"`, wholeVm, readGraphStateGraphIri('elsewhere'))).toBeUndefined();
+    const parsed = parseReadGraphBuildProgress([
+      { stateGraph: own, readGraph: wholeSwm, progress: `"v1 5 2 ${FINGERPRINT}"` },
+      { stateGraph: own, readGraph: wholeSwm, progress: `"v1 6 2 ${FINGERPRINT}"` },
+      { stateGraph: own, readGraph: codeVm, progress: `"v1 7 1 ${FINGERPRINT}"` },
+      { stateGraph: own, readGraph: 'urn:not-a-read-graph', progress: `"v1 7 1 ${FINGERPRINT}"` },
+      { stateGraph: own, readGraph: agentWm },
+    ]);
+    expect([...parsed]).toEqual([[wholeSwm, undefined], [codeVm, { generation: 7, constants: 1, membership: FINGERPRINT }]]);
+  });
+
+  it('is found in every context graph\'s state graph, and read only as bindings', async () => {
+    const first = await open();
+    const second = layerFixture(`progress-other-${sequence += 1}`);
+    const progress: ReadGraphBuildProgress = { generation: 3, membership: FINGERPRINT, constants: 1 };
+    for (const readGraph of [first.wholeVm, second.readGraphs.codeVm]) {
+      await first.adapter.update(readGraphStateCompareAndSet(undefined, row(readGraph, 'building', 3)));
+      await first.adapter.update(readGraphBuildProgressUpdate(readGraph, 'building', progress));
+    }
+    const result = await first.adapter.query(readGraphBuildProgressRecordsQuery());
+    const found = parseReadGraphBuildProgress(result.type === 'bindings' ? result.bindings : []);
+    expect(found.get(first.wholeVm)).toEqual(progress);
+    expect(found.get(second.readGraphs.codeVm)).toEqual(progress);
+    const quads = { query: async () => ({ type: 'quads' as const, quads: [] }) } as unknown as TripleStore;
+    await expect(readStoredReadGraphBuildProgress(quads, first.wholeVm)).rejects.toThrow('expected bindings');
+    await expect(resumeReadGraphBuildsAtStart(Object.assign(quads, { update: async () => {} }), [row(first.wholeVm, 'building', 3)], CURRENT_READ_GRAPH_VERSIONS, async () => { throw new Error('not asked'); }, {}))
+      .rejects.toThrow('expected progress bindings');
+    // A store that cannot update, or no row that may go on, sends nothing.
+    expect(await resumeReadGraphBuildsAtStart(first.adapter, [row(first.wholeVm, 'dirty', 3)], CURRENT_READ_GRAPH_VERSIONS, async () => { throw new Error('not asked'); }, {})).toBe(0);
+    expect(await resumeReadGraphBuildsAtStart({ query: first.adapter.query.bind(first.adapter) } as unknown as TripleStore, [row(first.wholeVm, 'building', 3)], CURRENT_READ_GRAPH_VERSIONS, async () => { throw new Error('not asked'); }, {})).toBe(0);
+  });
+});
+
+describe('which read-graph build may go on', () => {
+  const { readGraphs, keys, registry } = layerFixture('progress-which');
+  const versions = CURRENT_READ_GRAPH_VERSIONS;
+  const building = row(readGraphs.wholeVm, 'building', 7);
+
+  it('is a build under the current rule and builder, short of the last generations', () => {
+    expect(mayResumeReadGraphBuild(building, versions)).toBe(true);
+    expect(mayResumeReadGraphBuild({ ...building, state: 'rebuilding' }, versions)).toBe(true);
+    for (const state of ['ready', 'dirty', 'repairing'] as const) expect(mayResumeReadGraphBuild({ ...building, state }, versions)).toBe(false);
+    expect(mayResumeReadGraphBuild({ ...building, ruleVersion: versions.ruleVersion + 1 }, versions)).toBe(false);
+    expect(mayResumeReadGraphBuild({ ...building, builderVersion: versions.builderVersion + 1 }, versions)).toBe(false);
+    expect(mayResumeReadGraphBuild({ ...building, generation: MAX_READ_GRAPH_GENERATION - 2 }, versions)).toBe(true);
+    expect(mayResumeReadGraphBuild({ ...building, generation: MAX_READ_GRAPH_GENERATION - 1 }, versions)).toBe(false);
+  });
+
+  it('goes on from a record made under the stored row, into the rebuild two generations on, under the same membership', () => {
+    const membership = readGraphMembership(keys[0]!, registry, { addressesOf: () => [], ownerOf: () => undefined });
+    const recorded: ReadGraphBuildProgress = { generation: 7, membership: readGraphMembershipFingerprint(membership), constants: 2, after: 'urn:g:1' };
+    const started = row(readGraphs.wholeVm, 'rebuilding', 9);
+    expect(resumableReadGraphBuildProgress(recorded, building, started, membership, versions)).toEqual({ ...recorded, generation: 9 });
+    expect(resumableReadGraphBuildProgress(undefined, building, started, membership, versions)).toBeUndefined();
+    expect(resumableReadGraphBuildProgress(recorded, undefined, started, membership, versions)).toBeUndefined();
+    expect(resumableReadGraphBuildProgress(recorded, { ...building, state: 'dirty' }, started, membership, versions)).toBeUndefined();
+    expect(resumableReadGraphBuildProgress({ ...recorded, generation: 6 }, building, started, membership, versions)).toBeUndefined();
+    expect(resumableReadGraphBuildProgress(recorded, building, { ...started, state: 'building' }, membership, versions)).toBeUndefined();
+    expect(resumableReadGraphBuildProgress(recorded, building, { ...started, generation: 10 }, membership, versions)).toBeUndefined();
+    expect(resumableReadGraphBuildProgress({ ...recorded, membership: FINGERPRINT }, building, started, membership, versions)).toBeUndefined();
+  });
+});
+
+describe('a read-graph build that goes on', () => {
+  it('sends a timed-out batch again only where nothing of it can land later', async () => {
+    const adapter = new HookedStore();
+    // An engine that may still apply a request whose answer was lost.
+    Object.defineProperty(adapter, 'readGraphCapabilities', { value: Object.freeze({ ...adapter.readGraphCapabilities, serialUpdates: false }) });
+    const opened = await open(adapter);
+    const { context, vm, order } = opened;
+    const sent: string[] = [];
+    // The next send of the third member graph times out, once.
+    let failure: StoreOperationTimeoutError | undefined = timeout('indeterminate');
+    adapter.onUpdate = (sparql) => {
+      const graphs = copiedGraphs(sparql);
+      if (graphs === undefined) return;
+      sent.push(...graphs);
+      const thrown = graphs.includes(order[2]!) ? failure : undefined;
+      if (thrown === undefined) return;
+      failure = undefined;
+      throw thrown;
+    };
+    // An answer lost on such an engine: the batch is not sent again, and the build stops.
+    await expect(buildReadGraph(context, vm)).rejects.toMatchObject({ code: 'STORE_OPERATION_TIMEOUT', outcome: 'indeterminate' });
+    expect(sent).toEqual(order.slice(0, 3));
+    sent.length = 0;
+    failure = timeout('not_started');
+    expect(await buildReadGraph(context, vm)).toMatchObject({ outcome: 'done', resumed: 2 });
+    expect(sent).toEqual([order[2], ...order.slice(2)]);
+    await expectUnion(adapter, opened.layer, opened.store, opened.fixture, vm);
+  });
+
+  it('sends a drop batch the store timed out on again, with half as many triples', async () => {
+    const opened = await open();
+    const { adapter, layer, context, vm, wholeVm } = opened;
+    const dirty = row(wholeVm, 'dirty', 4);
+    await adapter.update(readGraphStateCompareAndSet(undefined, dirty));
+    layer.runtime.mirror.set(dirty);
+    await adapter.insert(Array.from({ length: 1_500 }, (_, i) => q(`urn:s:old${i}`, '"old"', wholeVm)));
+    const limits: number[] = [];
+    adapter.onUpdate = (sparql) => {
+      const limit = sparql.includes(`GRAPH <${wholeVm}> { ?s ?p ?o }`) ? /LIMIT (\d+) \}/.exec(sparql)?.[1] : undefined;
+      if (limit === undefined) return;
+      limits.push(Number(limit));
+      if (limits.length === 1) throw timeout('not_started');
+    };
+    expect(await buildReadGraph({ ...context, batching: { ...BATCHING, triplesPerDrop: 1_000 } }, vm)).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+    expect(limits.slice(0, 2)).toEqual([1_000, 500]);
+    await expectUnion(adapter, layer, opened.store, opened.fixture, vm);
+  });
+
+  it('ends at once when aborted while it waits to send a batch again, and goes on later', async () => {
+    const opened = await open();
+    const { adapter, layer, context, vm, wholeVm, order } = opened;
+    const controller = new AbortController();
+    let copies = 0;
+    adapter.onUpdate = (sparql) => {
+      if (copiedGraphs(sparql) === undefined || (copies += 1) !== 4) return;
+      setTimeout(() => controller.abort(new Error('closing')), 20);
+      throw timeout('not_started');
+    };
+    const began = performance.now();
+    await expect(buildReadGraph({ ...context, signal: controller.signal, batching: { ...BATCHING, retryDelayMs: 600_000 } }, vm)).rejects.toThrow();
+    expect(performance.now() - began).toBeLessThan(5_000);
+    expect(servingReadGraphGeneration(layer.runtime.mirror.get(wholeVm))).toBeUndefined();
+    const sent = watchCopies(adapter);
+    expect(await buildReadGraph(context, vm)).toMatchObject({ outcome: 'done', resumed: 3 });
+    expect(sent).toEqual(order.slice(3));
+  });
+
+  it('builds on when it cannot record its progress, and records it at most every checkpoint interval', async () => {
+    const opened = await open();
+    const { adapter, context, vm, wholeVm } = opened;
+    let written = 0;
+    adapter.onUpdate = (sparql) => {
+      if (!sparql.includes(READ_GRAPH_BUILD_PROGRESS_PREDICATE) || !sparql.includes('INSERT')) return;
+      written += 1;
+      throw new Error('the store refused the write');
+    };
+    expect(await buildReadGraph(context, vm)).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+    expect(written).toBe(opened.order.length + 1);
+    expect(await records(adapter, wholeVm)).toBe(0);
+    await expectUnion(adapter, opened.layer, opened.store, opened.fixture, vm);
+
+    // Once a minute at most: a new build records its empty read graph, one that goes on its new row, and none after.
+    const other = await open();
+    await stopAt(other, 4);
+    let counted = 0;
+    other.adapter.onUpdate = (sparql) => { if (sparql.includes(READ_GRAPH_BUILD_PROGRESS_PREDICATE) && sparql.includes('INSERT')) counted += 1; };
+    expect(await buildReadGraph({ ...other.context, batching: { ...BATCHING, checkpointMs: 60_000 } }, other.vm)).toMatchObject({ outcome: 'done', resumed: 3 });
+    expect(counted).toBe(1);
+    expect(await records(other.adapter, other.wholeVm)).toBe(0);
+  });
+
+  it('starts over when its record no longer matches its membership', async () => {
+    const opened = await open();
+    const { adapter, fixture, context, vm, order } = opened;
+    await stopAt(opened, 5);
+    // The sub-graph's registration goes: its graphs leave the membership, and a refresh marks the read graph dirty.
+    await adapter.delete(fixture.facts.filter((quad) => quad.subject === `${fixture.root}/code`));
+    const sent = watchCopies(adapter);
+    const result = await buildReadGraph(context, vm);
+    expect(result).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+    expect(result.resumed).toBeUndefined();
+    expect(sent).toEqual(order.filter((graph) => !graph.startsWith(`${fixture.root}/code`)));
+    await expectUnion(adapter, opened.layer, opened.store, { ...fixture, registry: { ...fixture.registry, subGraphNames: [] } }, vm);
+  });
+
+  it('publishes when it cannot remove its record, which no later build takes up', async () => {
+    const opened = await open();
+    const { adapter, context, vm, wholeVm, order } = opened;
+    adapter.onUpdate = (sparql) => {
+      if (sparql.startsWith('DELETE WHERE') && sparql.includes(READ_GRAPH_BUILD_PROGRESS_PREDICATE)) throw new Error('the store refused the write');
+    };
+    const built = await buildReadGraph(context, vm);
+    expect(built).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+    expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toMatchObject({ generation: built.row!.generation, constants: 2, after: order.at(-1) });
+    await markReadGraphDirty(context, wholeVm);
+    const sent = watchCopies(adapter);
+    const rebuilt = await buildReadGraph(context, vm);
+    expect(rebuilt).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+    expect(rebuilt.resumed).toBeUndefined();
+    expect(sent).toEqual(order);
+    expect(await records(adapter, wholeVm)).toBe(0);
+  });
+
+  it('forgets its record when the read graph is removed', async () => {
+    const opened = await open();
+    const { adapter, context, wholeVm } = opened;
+    await stopAt(opened, 4);
+    expect(await records(adapter, wholeVm)).toBe(1);
+    await removeReadGraph(context, wholeVm);
+    expect(await records(adapter, wholeVm)).toBe(0);
+    expect(await storedRows(adapter)).toEqual({});
+  });
+
+  it('is built by the builder\'s next attempt from where the failed one stopped, and logged so', async () => {
+    const opened = await open();
+    const { adapter, store, vm, wholeVm } = opened;
+    let failing = true;
+    let copies = 0;
+    adapter.onUpdate = (sparql) => {
+      if (failing && copiedGraphs(sparql) !== undefined && (copies += 1) === 4) throw new Error('store unavailable');
+    };
+    let now = 1_000_000;
+    const logs: string[] = [];
+    const builder = new ReadGraphBuilder({ store, wanted: () => [vm], batching: BATCHING, now: () => now, log: (line) => logs.push(line), warn: () => undefined });
+    builder.start();
+    await builder.whenIdle();
+    expect(builder.status().retrying).toHaveLength(1);
+    failing = false;
+    now += 1_000;
+    builder.request();
+    await builder.whenIdle();
+    expect(builder.status().retrying).toEqual([]);
+    expect(logs.find((line) => line.includes(wholeVm))).toMatch(/, going on past 3 member graph\(s\) an earlier attempt copied$/);
+    await builder.close();
+  });
+});
+
+describe('a start-up after a build an earlier process left', () => {
+  const ours = (fixture: LayerFixture) => (key: ReadGraphKey) => key.scope.contextGraphId === fixture.contextGraphId;
+
+  it('lets the build go on, with a data directory whose journal names no mark of its row', async () => {
+    const opened = await open();
+    const { adapter, fixture, dataDir, vm, wholeVm, extra, order } = opened;
+    const stopped = await stopAt(opened, 6);
+    const recorded = await readStoredReadGraphBuildProgress(adapter, wholeVm);
+    expect(recorded).toMatchObject({ generation: stopped.generation, constants: 2, after: extra[0] });
+    const next = restart(adapter);
+    const logs: string[] = [];
+    expect(await startReadGraphs(next.store, { dataDir, maintains: ours(fixture), log: (line) => logs.push(line) })).toEqual({ marked: 1, maintained: 1 });
+    expect(logs).toContain('1 read-graph build(s) an earlier process left go on where they stopped');
+    expect(await storedRows(adapter)).toEqual({ [wholeVm]: `rebuilding@${stopped.generation + 2}` });
+    expect(next.layer.runtime.mirror.get(wholeVm)).toMatchObject({ state: 'rebuilding', generation: stopped.generation + 2 });
+    expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toEqual({ ...recorded, generation: stopped.generation + 2 });
+    // A write while nothing builds: the layer maintains the read graph, which is not served.
+    await next.store.insert([q('urn:s:new', '"new"', order[2]!)]);
+    expect(servingReadGraphGeneration(next.layer.runtime.mirror.get(wholeVm))).toBeUndefined();
+    const sent = watchCopies(adapter);
+    const result = await buildReadGraph({ store: next.store, dataDir, batching: BATCHING }, vm);
+    expect(result).toMatchObject({ outcome: 'done', resumed: 5, row: { state: 'ready', generation: stopped.generation + 4 } });
+    expect(sent).toEqual(order.slice(5));
+    await expectUnion(adapter, next.layer, next.store, fixture, vm);
+  });
+
+  it('starts the build over without a data directory, with a mark journaled at its generation, under a moved membership, or from another generation\'s record', async () => {
+    const cases: Record<string, (opened: Opened, stopped: ReadGraphStateRow) => Promise<{ readonly dataDir?: string }>> = {
+      'no data directory': async () => ({}),
+      'a journaled mark': async (opened, stopped) => {
+        useReadGraphMarkJournal(opened.layer.runtime, opened.dataDir);
+        noteUnstoredReadGraphMark(opened.layer.runtime, opened.wholeVm, stopped.generation);
+        return { dataDir: opened.dataDir };
+      },
+      'a moved membership': async (opened) => {
+        await opened.adapter.delete(opened.fixture.facts.filter((quad) => quad.subject === `${opened.fixture.root}/code`));
+        return { dataDir: opened.dataDir };
+      },
+      'another generation': async (opened, stopped) => {
+        await opened.adapter.update(readGraphBuildProgressDelete(opened.wholeVm));
+        await opened.adapter.insert([{
+          subject: opened.wholeVm, predicate: READ_GRAPH_BUILD_PROGRESS_PREDICATE, graph: readGraphStateGraphIri(opened.fixture.contextGraphId),
+          object: `"v1 ${stopped.generation - 1} 2 ${FINGERPRINT}"`,
+        }]);
+        return { dataDir: opened.dataDir };
+      },
+    };
+    for (const [name, arrange] of Object.entries(cases)) {
+      const opened = await open();
+      const stopped = await stopAt(opened, 6);
+      const { dataDir } = await arrange(opened, stopped);
+      const next = restart(opened.adapter);
+      await startReadGraphs(next.store, { ...(dataDir === undefined ? {} : { dataDir }), maintains: ours(opened.fixture) });
+      expect(await storedRows(opened.adapter), name).toEqual({ [opened.wholeVm]: `dirty@${stopped.generation + 1}` });
+      const sent = watchCopies(opened.adapter);
+      const result = await buildReadGraph({ store: next.store, batching: BATCHING }, opened.vm);
+      expect(result, name).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+      expect(result.resumed, name).toBeUndefined();
+      expect(sent[0], name).toBe(opened.fixture.root);
+    }
+  });
+
+  it('leaves the row dirty, and says so, when the request that lets the build go on fails', async () => {
+    const opened = await open();
+    const { adapter, fixture, dataDir, wholeVm } = opened;
+    const stopped = await stopAt(opened, 6);
+    adapter.onUpdate = (sparql) => { if (sparql.includes(READ_GRAPH_BUILD_PROGRESS_PREDICATE)) throw new Error('connection reset'); };
+    const logs: string[] = [];
+    await startReadGraphs(restart(adapter).store, { dataDir, maintains: ours(fixture), log: (line) => logs.push(line) });
+    expect(logs).toContain('Read-graph builds could not go on from their progress (connection reset); they start over');
+    expect(await storedRows(adapter)).toEqual({ [wholeVm]: `dirty@${stopped.generation + 1}` });
+  });
+});

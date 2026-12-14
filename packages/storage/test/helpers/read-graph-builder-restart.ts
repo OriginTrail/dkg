@@ -13,12 +13,14 @@ import { OxigraphStore } from '../../src/adapters/oxigraph.js';
 import { BlazegraphNamespaceManager, blazegraphNamespaceApiUrlFromSparqlEndpoint } from '../../src/blazegraph-namespace-manager.js';
 import { guardReadGraphPartition } from '../../src/read-graph-partition-store.js';
 import { wrapReadGraphLayer } from '../../src/read-graph/read-graph-store.js';
+import { readStoredReadGraphBuildProgress } from '../../src/read-graph/build-progress.js';
 import { buildReadGraph, readStoredReadGraphRow } from '../../src/read-graph/rebuild.js';
 import { startReadGraphs } from '../../src/read-graph/startup.js';
 import { readGraphBackfillBatch, readGraphFencedDrop } from '../../src/read-graph/statements.js';
 import type { TripleStoreConfig } from '../../src/triple-store-composition.js';
 import type { TripleStore } from '../../src/triple-store.js';
 import { IDENTITY, expectEqualToMembers, expectSourcesKept, memberData, readGraphTriples } from './read-graph-builder-qualification.js';
+import { watchCopyBatches } from './read-graph-build-resume.js';
 import { killWriterOnLine } from './killed-writer-process.js';
 import { layerFixture } from './read-graph-layer-conformance.js';
 
@@ -130,6 +132,15 @@ export const BUILDER_KILL_POINTS: Readonly<Record<'oxigraph' | 'blazegraph', rea
 };
 
 /**
+ * Where a builder that records its progress after every copy batch dies, for a start that goes on from the record:
+ * once the store holds copy batch 4, the two constant names and the first listed member graph are recorded.
+ */
+export const BUILDER_RESUME_KILL_POINTS: Readonly<Record<'oxigraph' | 'blazegraph', readonly BuilderKillPoint[]>> = {
+  blazegraph: [{ batch: 4, after: 'return', delayMs: 0 }],
+  oxigraph: [{ batch: 4, after: 'flush', delayMs: 0 }],
+};
+
+/**
  * A build across a restart, on one engine through its production adapter: a builder process dies in
  * the middle of a build, a new process starts the read graphs of the same store, a copy batch of the
  * dead process arrives after that start, and the new process rebuilds. The read graph ends equal to its
@@ -225,6 +236,62 @@ export function readGraphBuilderRestartSuite(backend: 'oxigraph' | 'blazegraph')
       } finally {
         await proxy?.close();
         if (dir) await rm(dir, { recursive: true, force: true });
+      }
+    }, 180_000);
+
+    it.each(BUILDER_RESUME_KILL_POINTS[backend])('goes on from its record of progress after a builder killed at the $after of copy batch $batch', async (point) => {
+      const fixture = layerFixture(`${run}-${sequence += 1}`);
+      const url = backend === 'blazegraph' ? await freshNamespace() : undefined;
+      // The next process's data directory, whose journal names no mark the store refused; the embedded store's file is in it.
+      const dataDir = await mkdtemp(join(tmpdir(), 'read-graph-resume-'));
+      const path = backend === 'oxigraph' ? join(dataDir, 'store.nq') : undefined;
+      const openAdapter = (): TripleStore => (path ? new OxigraphStore(path) : new BlazegraphStore(url!, { timeout: 120_000 }));
+      const config: TripleStoreConfig = path ? { backend: 'oxigraph-persistent', options: { path } } : { backend: 'blazegraph', options: { url } };
+      try {
+        const seeded = [...fixture.facts, ...memberData(fixture)];
+        const seeding = openAdapter();
+        await seeding.insert(seeded);
+        await seeding.close();
+        const killed = await killBuilderAt({
+          ...(path ? { DKG_KILL_BACKEND: 'oxigraph', DKG_KILL_PATH: path } : { DKG_KILL_BACKEND: 'blazegraph', DKG_KILL_URL: url! }),
+          DKG_KILL_CG: fixture.contextGraphId, DKG_KILL_CHECKPOINT_MS: '0',
+        }, point);
+
+        const adapter = openAdapter();
+        const copies = watchCopyBatches(adapter);
+        const store = guardReadGraphPartition(wrapReadGraphLayer(adapter, { ...config, readGraphs: { workingMemoryIdentity: IDENTITY } }));
+        const opened = { adapter, store, fixture };
+        try {
+          const [vm] = fixture.keys as [ReadGraphKey];
+          const { wholeVm } = fixture.readGraphs;
+          const left = (await readStoredReadGraphRow(adapter, wholeVm)).row!;
+          expect(left, 'the row the dead builder left').toMatchObject({ state: 'building' });
+          // A record follows each copy batch once it returned, before the next one goes: the last batch is not counted.
+          const recorded = await readStoredReadGraphBuildProgress(adapter, wholeVm);
+          expect(recorded, 'the dead builder\'s record').toMatchObject({ generation: left.generation, constants: 2, after: killed.copied[point.batch - 2] });
+          const logs: string[] = [];
+          await startReadGraphs(store, { dataDir, maintains: (key) => key.scope.contextGraphId === fixture.contextGraphId, log: (line) => logs.push(line) });
+          expect(logs).toContain('1 read-graph build(s) an earlier process left go on where they stopped');
+          // The start moves the build on two generations, past the dead process's fence, and carries the record there.
+          expect((await readStoredReadGraphRow(adapter, wholeVm)).row).toMatchObject({ state: 'rebuilding', generation: left.generation + 2 });
+          expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toEqual({ ...recorded, generation: left.generation + 2 });
+          const before = await readGraphTriples(adapter, fixture, wholeVm);
+          await adapter.update!(readGraphBackfillBatch(wholeVm, left, [fixture.graphs[1]!, fixture.graphs[9]!]));
+          await adapter.update!(readGraphFencedDrop(wholeVm, left));
+          expect(await readGraphTriples(adapter, fixture, wholeVm), 'the late operations').toEqual(before);
+
+          copies.batches.length = 0;
+          const result = await buildReadGraph({ store, batching: { graphsPerBatch: 1, maxGraphsPerBatch: 1, pauseRatio: 0 } }, vm);
+          expect(result).toMatchObject({ outcome: 'done', row: { state: 'ready', generation: left.generation + 4 }, resumed: point.batch - 1 });
+          // None of the member graphs the record counts goes again; the one in flight at the kill does.
+          const sent = copies.batches.flat();
+          for (const graph of killed.copied.slice(0, -1)) expect(sent, 'a member graph the record counts').not.toContain(graph);
+          expect(sent).toContain(killed.copied.at(-1));
+          await expectEqualToMembers(opened, vm, fixture.registry, 'after the build went on from its record');
+          await expectSourcesKept(adapter, fixture, seeded, 'after the build went on');
+        } finally { await adapter.close(); }
+      } finally {
+        await rm(dataDir, { recursive: true, force: true });
       }
     }, 180_000);
   });

@@ -12,8 +12,9 @@
  * a changed membership marks its read graphs dirty. Jobs run one at a time per
  * backend (`withReadGraphBackgroundSlot`), on the store's background lane.
  * A job that fails is tried again after a delay that doubles up to ten
- * minutes; one that a newer change of its row overtook is tried again at the
- * next pass. `close()` aborts the job in progress and waits for it.
+ * minutes, and goes on from the progress the failed one recorded; one that a
+ * newer change of its row overtook is tried again at the next pass. `close()`
+ * aborts the job in progress and waits for it.
  */
 
 import { AsyncResource } from 'node:async_hooks';
@@ -179,7 +180,8 @@ export class ReadGraphBuilder {
     } catch {
       // The size is for the log only.
     }
-    this.#options.log(`Built read graph ${result.readGraph} in ${result.durationMs} ms, ${result.batches} batch(es)${triples}`);
+    const resumed = result.resumed === undefined ? '' : `, going on past ${result.resumed} member graph(s) an earlier attempt copied`;
+    this.#options.log(`Built read graph ${result.readGraph} in ${result.durationMs} ms, ${result.batches} batch(es)${triples}${resumed}`);
   }
 }
 
