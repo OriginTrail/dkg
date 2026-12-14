@@ -1,3 +1,5 @@
+import { readStoredReadGraphRow } from './stored-state.js';
+export { readStoredReadGraphRow } from './stored-state.js';
 // SPDX-License-Identifier: Apache-2.0
 
 /**
@@ -38,7 +40,6 @@ import {
   readGraphIri,
   type ReadGraphKey,
 } from '@origintrail-official/dkg-core';
-import { isReadGraphStateGraph } from '../graph-enumeration-visibility.js';
 import { readGraphInventoryByPrefix } from '../graph-inventory-materialization.js';
 import { assertGraphCatalogWithinInternalLimit, readCompleteGraphCatalog } from '../graph-catalog-internal-limit.js';
 import { noteReadGraphPartitionsOfRuntime } from './data-directories.js';
@@ -59,10 +60,8 @@ import {
   isReadGraphRowAccepted,
   newReadGraphGeneration,
   nextReadGraphState,
-  parseReadGraphStateRows,
   readGraphStateCompareAndSet,
   readGraphStateReset,
-  readGraphStateRowQuery,
   type ReadGraphStateRow,
   type ReadGraphTransition,
   type ReadGraphVersions,
@@ -385,23 +384,6 @@ function sameFacts(left: readonly ReadGraphRegistryFact[], right: readonly ReadG
   const keys = (facts: readonly ReadGraphRegistryFact[]) => new Set(facts.map((fact) => JSON.stringify([fact.graph, fact.subject, fact.predicate, fact.object])));
   const [a, b] = [keys(left), keys(right)];
   return a.size === b.size && [...b].every((key) => a.has(key));
-}
-
-/**
- * The stored row of one read graph, read below the layer. `damaged` when its
- * row is damaged or misplaced.
- */
-export async function readStoredReadGraphRow(
-  store: TripleStore,
-  readGraph: string,
-  options: QueryOptions = {},
-): Promise<{ readonly row: ReadGraphStateRow | undefined; readonly damaged: boolean }> {
-  const result = await store.query(readGraphStateRowQuery(readGraph), options);
-  if (result.type !== 'bindings') throw new Error('A read-graph state read expected bindings');
-  const bindings = result.bindings.filter((binding) => binding.readGraph === readGraph
-    && binding.stateGraph !== undefined && isReadGraphStateGraph(binding.stateGraph));
-  const { rows, damaged } = parseReadGraphStateRows(bindings);
-  return { row: rows[0], damaged: damaged.length > 0 };
 }
 
 /**
