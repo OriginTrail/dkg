@@ -1,3 +1,4 @@
+import { isPriorityAdmissionAged, reconcilePriorityAdmissionDebt, selectPriorityAdmissionTurn } from './priority-admission-fairness.js';
 import { performance } from 'node:perf_hooks';
 import {
   backpressureRegistry,
@@ -51,12 +52,11 @@ export interface PriorityAdmission<Payload> {
 
 export interface PriorityAdmissionQueueHooks<Payload> {
   canRun: (entry: PriorityAdmissionEntry<Payload>) => boolean;
-  onStart: (entry: PriorityAdmissionEntry<Payload>) => PriorityAdmissionRelease;
-  /** Undo capacity claimed by onStart when it throws before returning its release. */
-  onStartFailureRollback?: (
-    entry: PriorityAdmissionEntry<Payload>,
-    error: unknown,
-  ) => void;
+  /**
+   * Atomically acquire capacity and return its release. On failure the capacity
+   * owner must leave accounting unchanged; the queue never guesses an inverse.
+   */
+  claim: (entry: PriorityAdmissionEntry<Payload>) => PriorityAdmissionRelease;
   onDepthChange?: (depth: number) => void;
   /** Queue-wide elapsed-time source; production defaults to a monotonic clock. */
   now?: () => number;
@@ -404,8 +404,7 @@ export class PriorityAdmissionQueue<Payload> extends ObservableScheduler {
         continue;
       }
       entry.settled = true;
-      if (selected.servesDebt) this.agedTurnOwed = false;
-      else if (selected.createsDebt) this.agedTurnOwed = true;
+      this.agedTurnOwed = selected.afterStart;
       this.reconcileAgedTurnOwed();
       const waitMs = Math.max(0, this.now() - entry.enqueuedAt);
       getMetrics().syncSchedulerQueueWaitMs.record(waitMs, this.metricAttributes(entry));
@@ -415,58 +414,22 @@ export class PriorityAdmissionQueue<Payload> extends ObservableScheduler {
     }
   }
 
-  private selectNext(): {
-    index: number;
-    aged: boolean;
-    createsDebt: boolean;
-    servesDebt: boolean;
-  } | undefined {
-    this.reconcileAgedTurnOwed();
+  private selectNext() {
     const now = this.now();
-    const runnable = this.queue
-      .map((entry, index) => ({ entry, index }))
-      .filter(({ entry }) => !entry.settled && this.hooks.canRun(entry));
-    if (runnable.length === 0) return undefined;
-    const aged = runnable
-      .filter(({ entry }) => this.isAged(entry, now))
-      .sort((a, b) => a.entry.sequence - b.entry.sequence)[0];
-    if (this.agedTurnOwed && aged) {
-      return {
-        index: aged.index,
-        aged: true,
-        createsDebt: false,
-        servesDebt: true,
-      };
-    }
-    const highest = runnable.sort((a, b) => (
-      b.entry.priority - a.entry.priority
-      || a.entry.sequence - b.entry.sequence
-    ))[0];
-    if (!highest) return undefined;
-    const createsDebt = !this.agedTurnOwed && this.queue.some((entry) => (
-      !entry.settled
-      && entry !== highest.entry
-      && entry.priority < highest.entry.priority
-      && this.isAged(entry, now)
-    ));
-    return {
-      index: highest.index,
-      aged: this.isAged(highest.entry, now),
-      createsDebt,
-      servesDebt: false,
-    };
+    const decision = selectPriorityAdmissionTurn(this.queue.flatMap((entry, index) => entry.settled ? []
+      : [{ index, sequence: entry.sequence, priority: entry.priority, enqueuedAt: entry.enqueuedAt,
+        agingThresholdMs: entry.agingThresholdMs, runnable: this.hooks.canRun(entry) }]), this.agedTurnOwed, now);
+    this.agedTurnOwed = decision.debt;
+    return decision.selected;
   }
 
   private isAged(entry: PriorityAdmissionEntry<Payload>, now = this.now()): boolean {
-    return now - entry.enqueuedAt >= entry.agingThresholdMs;
+    return isPriorityAdmissionAged(entry, now);
   }
 
   private reconcileAgedTurnOwed(): void {
-    if (!this.agedTurnOwed) return;
-    const now = this.now();
-    if (!this.queue.some((entry) => !entry.settled && this.isAged(entry, now))) {
-      this.agedTurnOwed = false;
-    }
+    this.agedTurnOwed = reconcilePriorityAdmissionDebt(
+      this.queue.filter(entry => !entry.settled), this.agedTurnOwed, this.now());
   }
 
   private selectDisplacementVictim(
@@ -495,7 +458,7 @@ export class PriorityAdmissionQueue<Payload> extends ObservableScheduler {
   ): PriorityAdmissionRelease {
     let release: PriorityAdmissionRelease | undefined;
     try {
-      release = this.hooks.onStart(entry);
+      release = this.hooks.claim(entry);
       if (options.reserveForHandoff) {
         this.handoffReservations.set(entry.sequence, {
           sequence: entry.sequence,
@@ -510,7 +473,6 @@ export class PriorityAdmissionQueue<Payload> extends ObservableScheduler {
       this.handoffReservations.delete(entry.sequence);
       try {
         if (release) release();
-        else this.hooks.onStartFailureRollback?.(entry, error);
       } catch {
         // Preserve the admission failure; release is best-effort rollback here.
       }

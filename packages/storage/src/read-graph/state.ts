@@ -46,7 +46,7 @@ export type ReadGraphState = (typeof READ_GRAPH_STATES)[number];
  * read graphs built before it wrong; a running release rebuilds any read graph
  * whose builder it does not accept.
  */
-export const READ_GRAPH_BUILDER_VERSION = 1;
+export const READ_GRAPH_BUILDER_VERSION = 2;
 
 /** The versions a release builds with, and the builder versions it accepts from earlier builds. */
 export interface ReadGraphVersions {
@@ -61,7 +61,7 @@ export const CURRENT_READ_GRAPH_VERSIONS: ReadGraphVersions = Object.freeze({
   acceptedBuilderVersions: Object.freeze([READ_GRAPH_BUILDER_VERSION]),
 });
 
-/** One stored state row. `readGraph` is the read graph's IRI and the row's subject. */
+/** Lifecycle state owned by the local mirror and transition machinery. */
 export interface ReadGraphStateRow {
   readonly readGraph: string;
   readonly state: ReadGraphState;
@@ -70,18 +70,33 @@ export interface ReadGraphStateRow {
   readonly builderVersion: number;
 }
 
+/** A fresh stored snapshot, including evidence that lifecycle mirrors never own. */
+export interface ReadGraphStoredStateRow extends ReadGraphStateRow {
+  readonly memberRevision: readonly string[];
+}
+
+/** Keep storage-only membership evidence out of lifecycle mirrors and transition results. */
+export function readGraphLifecycleState(row: ReadGraphStateRow): ReadGraphStateRow {
+  const { readGraph, state, generation, ruleVersion, builderVersion } = row;
+  return { readGraph, state, generation, ruleVersion, builderVersion };
+}
+
 const ONTOLOGY = 'http://dkg.io/ontology/';
 
 /** The predicates of a state row. */
 export const READ_GRAPH_STATE_PREDICATES = Object.freeze({
   state: `${ONTOLOGY}readGraphState`,
   generation: `${ONTOLOGY}readGraphGeneration`,
+  memberRevision: `${ONTOLOGY}readGraphMemberRevision`,
   ruleVersion: `${ONTOLOGY}readGraphRuleVersion`,
   builderVersion: `${ONTOLOGY}readGraphBuilderVersion`,
 } as const);
 
 type RowField = keyof typeof READ_GRAPH_STATE_PREDICATES;
 const ROW_FIELDS = Object.keys(READ_GRAPH_STATE_PREDICATES) as RowField[];
+// A writer advances membership without changing lifecycle state. A mirror's revision is never a CAS precondition.
+type CasField = Exclude<RowField, 'memberRevision'>;
+const CAS_FIELDS = ROW_FIELDS.filter((field): field is CasField => field !== 'memberRevision');
 
 /** Restricts `?stateGraph` to the state graph of some context graph's read-graph partition (`readGraphStateGraphIri`). */
 const IN_STATE_GRAPH = 'FILTER(STRSTARTS(STR(?stateGraph), "did:dkg:context-graph:") && '
@@ -183,10 +198,10 @@ export function servingReadGraphGeneration(
 }
 
 /**
- * The process-wide copy of the state rows. The daemon holds the authoritative
- * copy while it runs, one for every store object of the process. It records a
- * row before it dispatches the write that commits it, so no new query picks a
- * read graph that the write will dirty.
+ * The process-wide lifecycle mirror, shared by the store objects of this process.
+ * It records a row before dispatching a lifecycle write, so local queries cannot
+ * select a read graph that write will dirty. Membership evidence is deliberately
+ * absent here; other processes can advance it independently in storage.
  */
 export interface ReadGraphStateMirror {
   get(readGraph: string): ReadGraphStateRow | undefined;
@@ -221,12 +236,14 @@ export function readGraphStateCompareAndSet(
     return `INSERT { GRAPH <${stateGraph}> { ${rowTriples(created, ROW_FIELDS)} } } WHERE {\n${absent.join('\n')}\n}`;
   }
   const before = checkedRow(from);
-  const fence = exactRowPattern(before, ROW_FIELDS);
+  const fence = exactRowPattern(before, CAS_FIELDS);
   if (to === undefined) {
-    return `DELETE { GRAPH <${stateGraph}> { ${rowTriples(before, ROW_FIELDS)} } } WHERE {\n${fence}\n}`;
+    return `DELETE { GRAPH <${stateGraph}> { <${before.readGraph}> ?field ?value } } WHERE {\n${fence}\n`
+      + `VALUES ?field { ${ROW_FIELDS.map(field => `<${READ_GRAPH_STATE_PREDICATES[field]}>`).join(' ')} }\n`
+      + `GRAPH <${stateGraph}> { <${before.readGraph}> ?field ?value }\n}`;
   }
   const after = checkedRow(to);
-  const changed = ROW_FIELDS.filter((field) => before[field] !== after[field]);
+  const changed = CAS_FIELDS.filter((field) => before[field] !== after[field]);
   if (changed.length === 0) throw new ReadGraphTransitionError('A compare-and-set must change the row');
   return `DELETE { GRAPH <${stateGraph}> { ${rowTriples(before, changed)} } }\n`
     + `INSERT { GRAPH <${stateGraph}> { ${rowTriples(after, changed)} } }\n`
@@ -297,11 +314,12 @@ export function readGraphStateMarkDirtyAtStart(readGraphs: readonly string[]): s
 function rowsQuery(selection: string): string {
   const p = READ_GRAPH_STATE_PREDICATES;
   const anyField = ROW_FIELDS.map((field) => `{ ?readGraph <${p[field]}> ?readGraphRowField }`).join(' UNION ');
-  return `SELECT DISTINCT ?stateGraph ?readGraph ?state ?generation ?ruleVersion ?builderVersion WHERE {
+  return `SELECT DISTINCT ?stateGraph ?readGraph ?state ?generation ?memberRevision ?ruleVersion ?builderVersion WHERE {
   ${selection}GRAPH ?stateGraph {
     ${anyField}
     OPTIONAL { ?readGraph <${p.state}> ?state }
     OPTIONAL { ?readGraph <${p.generation}> ?generation }
+    OPTIONAL { ?readGraph <${p.memberRevision}> ?memberRevision }
     OPTIONAL { ?readGraph <${p.ruleVersion}> ?ruleVersion }
     OPTIONAL { ?readGraph <${p.builderVersion}> ?builderVersion }
   }
@@ -316,7 +334,7 @@ function rowsQuery(selection: string): string {
  * instead; {@link readGraphStateReset} replaces such a row.
  */
 export function parseReadGraphStateRows(bindings: readonly Readonly<Record<string, string | undefined>>[]): {
-  rows: ReadGraphStateRow[];
+  rows: ReadGraphStoredStateRow[];
   damaged: string[];
 } {
   const byReadGraph = new Map<string, Readonly<Record<string, string | undefined>>[]>();
@@ -325,7 +343,7 @@ export function parseReadGraphStateRows(bindings: readonly Readonly<Record<strin
     if (readGraph === undefined) continue;
     byReadGraph.set(readGraph, [...(byReadGraph.get(readGraph) ?? []), binding]);
   }
-  const rows: ReadGraphStateRow[] = [];
+  const rows: ReadGraphStoredStateRow[] = [];
   const damaged: string[] = [];
   for (const [readGraph, found] of byReadGraph) {
     const row = parseRow(readGraph, found);
@@ -394,7 +412,7 @@ export function readGraphStateReset(row: ReadGraphStateRow): string {
     + `INSERT DATA { GRAPH <${stateGraph}> { ${rowTriples(checked, ROW_FIELDS)} } }`;
 }
 
-function parseRow(readGraph: string, found: readonly Readonly<Record<string, string | undefined>>[]): ReadGraphStateRow | undefined {
+function parseRow(readGraph: string, found: readonly Readonly<Record<string, string | undefined>>[]): ReadGraphStoredStateRow | undefined {
   if (!parseReadGraphIri(readGraph)) return undefined;
   const stateGraphs = distinct(found.map((binding) => binding.stateGraph));
   if (stateGraphs.length !== 1 || stateGraphs[0] !== stateGraphOf(readGraph)) return undefined;
@@ -403,16 +421,19 @@ function parseRow(readGraph: string, found: readonly Readonly<Record<string, str
     const list = values(name);
     return list.length === 1 && list[0] !== undefined ? list[0] : undefined;
   };
+  const witnesses = values('memberRevision').map(stateValue);
+  if (!witnesses.length || witnesses.some(value => value === undefined || !isWitness(value))) return undefined;
   const row = {
     readGraph,
     state: stateValue(one('state')),
     generation: integerValue(one('generation')),
+    memberRevision: distinct(witnesses as string[]).sort(),
     ruleVersion: integerValue(one('ruleVersion')),
     builderVersion: integerValue(one('builderVersion')),
   };
   if (!(READ_GRAPH_STATES as readonly (string | undefined)[]).includes(row.state)) return undefined;
   if (row.generation === undefined || row.ruleVersion === undefined || row.builderVersion === undefined) return undefined;
-  return row as ReadGraphStateRow;
+  return row as ReadGraphStoredStateRow;
 }
 
 /**
@@ -478,16 +499,21 @@ function stateGraphOf(readGraph: string): string {
   return assertSafeIri(readGraphStateGraphIri(key.scope.contextGraphId));
 }
 
+function isWitness(value: string): boolean {
+  return value === 'initial' || /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value);
+}
+
 function term(field: RowField, value: string | number): string {
-  return field === 'state' ? sparqlString(String(value)) : String(value);
+  return field === 'state' || field === 'memberRevision' ? sparqlString(String(value)) : String(value);
 }
 
 function rowTriples(row: ReadGraphStateRow, fields: readonly RowField[]): string {
-  return fields.map((field) => `<${row.readGraph}> <${READ_GRAPH_STATE_PREDICATES[field]}> ${term(field, row[field])} .`).join(' ');
+  return fields.flatMap(field => (field === 'memberRevision' ? ['initial'] : [row[field]])
+    .map(value => `<${row.readGraph}> <${READ_GRAPH_STATE_PREDICATES[field]}> ${term(field, value)} .`)).join(' ');
 }
 
 /** The stored row has exactly these values for every field of `fields`, and no other value for them. */
-function exactRowPattern(row: ReadGraphStateRow, fields: readonly RowField[]): string {
+function exactRowPattern(row: ReadGraphStateRow, fields: readonly CasField[]): string {
   return exactValuesPattern(row.readGraph, fields.map((field) => [field, row[field]]));
 }
 

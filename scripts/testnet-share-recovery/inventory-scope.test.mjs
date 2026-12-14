@@ -49,6 +49,21 @@ test('SQLite collector preserves both scopes; complete obsolete rows cannot conc
   assert.equal(verifyIdentityTuples(expected, catalogRows, capture.scopes[0].swm).exactInventoryIdentity, true);
 });
 
+test('authoritative inventory proof accepts a local inventory head above the 8 MiB wire limit', () => {
+  const rows = Array.from({ length: 13_000 }, (_, i) => ({ assertion_coordinate: `asset-${i}-`.padEnd(240, 'a') }));
+  const f = inventoryScopeFixture(campaign, rows, []);
+  const envelope = JSON.parse(Buffer.from(f.capture.scopes[0].head.signed_head_envelope.slice(2), 'hex'));
+  assert.equal(envelope.objectType, 'SwmAuthorInventoryHeadV2');
+  const proof = verify({ ...f, capture: collect(f.capture.scopes, f.capture.applied) });
+  assert.equal(proof.valid, true, proof.errors.join('; '));
+  assert.equal(proof.rows.length, rows.length);
+  // The local head still binds every row: one changed row is refused.
+  const changed = structuredClone(f.capture.scopes);
+  changed[0].swm[6_500].share_operation_id = 'changed-operation';
+  const refused = verify({ ...f, capture: collect(changed, f.capture.applied) });
+  assert.equal(refused.valid, false);
+});
+
 test('authoritative inventory proof accepts exact current rows and preserves intentional baseline gaps', () => {
   const f = inventoryScopeFixture(campaign, [row], catalogRows), proof = verify({ ...f, capture: collect(f.capture.scopes, f.capture.applied) });
   assert.equal(proof.valid, true); assert.equal(verifyIdentityTuples(expected, catalogRows, proof.rows).exactInventoryIdentity, true);

@@ -375,7 +375,8 @@ export class ChainEventPoller {
         enabled: () => !!this.onCollectionUpdated,
         eventTypes: () => ['KnowledgeAssetUpdated'],
         cursorStrategy: () => ({ kind: 'live-tail', legacyAggregateCursor: true }),
-        cadenceMs: this.intervalMs,
+        // VM refresh is background recovery; avoid a head/log read every 12 seconds.
+        cadenceMs: Math.max(this.intervalMs, 60_000),
         prepare: (incoming) => {
           const prepared = prepareCollectionUpdateEvent(incoming);
           return { ...prepared, dispatch: (ctx, signal) => this.handleCollectionUpdated(prepared.event, ctx, signal) };
