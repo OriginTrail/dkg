@@ -54,6 +54,16 @@ All notable changes to the DKG V10 node are documented here. The format is based
   timed out. On Blazegraph, a read-graph rebuild then failed and started
   again from the beginning. The cleanup now rewrites the database only when
   at least a quarter of it is free; SQLite reuses the rest for new rows.
+- A node with a large `node-ui.db` keeps answering while it cleans the
+  database up. The cleanup now works in short steps with pauses in between:
+  old rows go a hundred at a time, and free space goes back to the disk a
+  few hundred pages at a time. On a 2 GB database the six-hourly cleanup
+  held the daemon for about 5 seconds, and a shorter retention period for
+  over a minute; now a step takes a few milliseconds. Changing the
+  retention period answers at once, and the old rows go in the background.
+  A new database returns free space as it goes. An existing one switches
+  over the next time the node starts with at least a quarter of it free;
+  that start rewrites it once, about a minute per 2 GB.
 - A read-graph build or rebuild that fails, or that a restart of the node
   interrupts, now goes on where it stopped. It keeps the member graphs it
   had copied and copies only the rest, instead of emptying the read graph
