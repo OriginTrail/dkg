@@ -7,42 +7,28 @@ import {
   TypedEventBus,
   createOperationContext,
   encodeWorkspacePublishRequest,
-  generateEd25519Keypair,
   DKG_ENTITY,
   DKG_ROOT_ENTITY_LEGACY,
 } from '@origintrail-official/dkg-core';
-import { OxigraphStore, UnsupportedTripleStoreCapabilityError, type Quad } from '@origintrail-official/dkg-storage';
+import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import {
   DKGPublisher,
   SharedMemoryHandler,
   generatedPrivateCatalogFloorQuads,
   generatedPrivateCatalogTripleKeys,
 } from '../src/index.js';
+import {
+  CONTEXT_GRAPH, SWM_GRAPH, SWM_META_GRAPH, WORKSPACE_OWNER_PREDICATE,
+  makeRealPublisher, q, recorder,
+} from './_helpers/shared-memory-publish.js';
 import type { PublishResult } from '../src/publisher.js';
 
-const CONTEXT_GRAPH = 'publish-boundary';
 const CONTEXT_GRAPH_URI = `did:dkg:context-graph:${CONTEXT_GRAPH}`;
-const SWM_GRAPH = `did:dkg:context-graph:${CONTEXT_GRAPH}/_shared_memory`;
-const SWM_META_GRAPH = `did:dkg:context-graph:${CONTEXT_GRAPH}/_shared_memory_meta`;
 const PER_KA_SWM_GRAPH = `${SWM_GRAPH}/0x1111111111111111111111111111111111111111/1`;
 const SAME_AUTHOR_SIBLING_SWM_GRAPH = `${SWM_GRAPH}/0x1111111111111111111111111111111111111111/2`;
 const FOREIGN_PER_KA_SWM_GRAPH = `${SWM_GRAPH}/0x2222222222222222222222222222222222222222/9`;
 const ONTOLOGY_GRAPH = 'did:dkg:context-graph:ontology';
 const ON_CHAIN_ID_PREDICATE = 'https://dkg.network/ontology#ContextGraphOnChainId';
-const WORKSPACE_OWNER_PREDICATE = 'http://dkg.io/ontology/workspaceOwner';
-
-function recorder<A extends unknown[], R>(impl: (...args: A) => R) {
-  const calls: A[] = [];
-  const fn = (...args: A): R => {
-    calls.push(args);
-    return impl(...args);
-  };
-  return Object.assign(fn, { calls });
-}
-
-function q(subject: string, predicate = 'http://schema.org/name', object = '"value"', graph = SWM_GRAPH): Quad {
-  return { subject, predicate, object, graph };
-}
 
 function onChainIdQuad(id = '1'): Quad {
   return { subject: CONTEXT_GRAPH_URI, predicate: ON_CHAIN_ID_PREDICATE, object: `"${id}"`, graph: ONTOLOGY_GRAPH };
@@ -57,17 +43,6 @@ function privatePolicyChain(options: { nameHash?: string | null } = {}) {
     chain.getContextGraphNameHash = async () => options.nameHash ?? null;
   }
   return chain;
-}
-
-async function makeRealPublisher(chain = new NoChainAdapter()) {
-  const store = new OxigraphStore();
-  const publisher = new DKGPublisher({
-    store,
-    chain,
-    eventBus: new TypedEventBus(),
-    keypair: await generateEd25519Keypair(),
-  });
-  return { publisher, store };
 }
 
 async function makePublisher(chain = new NoChainAdapter(), status: PublishResult['status'] = 'tentative') {
@@ -925,89 +900,5 @@ describe('shared-memory metadata cleanup during predicate rename', () => {
     if (rootALegacyOps.type === 'bindings') {
       expect(rootALegacyOps.bindings).toHaveLength(1);
     }
-  });
-});
-
-describe('confirmed SWM cleanup (#1572)', () => {
-  it.each([51, 1000])('bounds store writes for %i roots across a shared operation', async count => {
-    const { publisher, store } = await makeRealPublisher();
-    const roots = Array.from({ length: count }, (_, i) => `urn:batch:${i}`);
-    const sibling = 'urn:batch:0-extra';
-    const op = 'urn:batch:shared-operation';
-    await store.insert([
-      ...roots.flatMap((root, i) => [
-        q(root), q(`${root}/.well-known/genid/1`),
-        q(root, WORKSPACE_OWNER_PREDICATE, '"me"', SWM_META_GRAPH),
-        q(op, i % 2 ? DKG_ENTITY : DKG_ROOT_ENTITY_LEGACY, root, SWM_META_GRAPH),
-      ]),
-      q(op, undefined, undefined, SWM_META_GRAPH),
-      q(sibling), q(`${sibling}/.well-known/genid/keep`),
-      q(sibling, WORKSPACE_OWNER_PREDICATE, '"you"', SWM_META_GRAPH),
-      q('urn:keep', DKG_ENTITY, roots[0], SWM_META_GRAPH),
-      q('urn:keep', DKG_ROOT_ENTITY_LEGACY, sibling, SWM_META_GRAPH),
-      q('urn:keep', undefined, undefined, SWM_META_GRAPH),
-    ]);
-    const update = recorder(store.update.bind(store));
-    store.update = update;
-    const remove = recorder(store.deleteByPattern.bind(store));
-    store.deleteByPattern = remove;
-    await publisher.clearPublishedSwmRoots(CONTEXT_GRAPH, roots, undefined, createOperationContext('test'));
-    expect(update.calls.length).toBe(2 * Math.ceil(count / 64));
-    expect(remove.calls).toHaveLength(0);
-    expect(await store.deleteByPattern({ graph: SWM_GRAPH, subject: sibling })).toBe(1);
-    expect(await store.deleteByPattern({ graph: SWM_GRAPH, subject: `${sibling}/.well-known/genid/keep` })).toBe(1);
-    expect(await store.deleteByPattern({ graph: SWM_GRAPH })).toBe(0);
-    expect(await store.deleteByPattern({ graph: SWM_META_GRAPH, subject: sibling })).toBe(1);
-    expect(await store.deleteByPattern({ graph: SWM_META_GRAPH, subject: 'urn:keep', predicate: DKG_ROOT_ENTITY_LEGACY })).toBe(1);
-    expect(await store.deleteByPattern({ graph: SWM_META_GRAPH, subject: 'urn:keep' })).toBe(1);
-    expect(await store.deleteByPattern({ graph: SWM_META_GRAPH })).toBe(0);
-  });
-
-  it('awaits per-root cleanup when a wrapper rejects the update capability', async () => {
-    const { publisher, store } = await makeRealPublisher();
-    const root = 'urn:root';
-    await store.insert([q(root), q(`${root}/.well-known/genid/x`),
-      q('urn:op', DKG_ENTITY, root, SWM_META_GRAPH),
-      q(root, WORKSPACE_OWNER_PREDICATE, '"me"', SWM_META_GRAPH)]);
-    store.update = async () => { throw new UnsupportedTripleStoreCapabilityError('update', 'wrapped'); };
-    await publisher.clearPublishedSwmRoots(CONTEXT_GRAPH, [root], undefined, createOperationContext('test'));
-    expect(await store.deleteByPattern({ graph: SWM_GRAPH })).toBe(0);
-    expect(await store.deleteByPattern({ graph: SWM_META_GRAPH })).toBe(0);
-  });
-
-  it('clears cached ownership only for committed batches when a later update fails', async () => {
-    const roots = Array.from({ length: 65 }, (_, i) => 'urn:r:' + i);
-    const owners = new Map(roots.map(root => [root, 'me']));
-    const store = new OxigraphStore();
-    const publisher = new DKGPublisher({
-      store, chain: new NoChainAdapter(), keypair: await generateEd25519Keypair(),
-      eventBus: new TypedEventBus(), sharedMemoryOwnedEntities: new Map([[CONTEXT_GRAPH, owners]]),
-    });
-    await store.insert(roots.map(root => q(root, WORKSPACE_OWNER_PREDICATE, '"me"', SWM_META_GRAPH)));
-    const update = store.update.bind(store);
-    let changes = 0;
-    store.update = async (sparql, options) => {
-      if (sparql.includes(SWM_META_GRAPH) && ++changes === 2) throw new Error('metadata offline');
-      return update(sparql, options);
-    };
-    await expect(publisher.clearPublishedSwmRoots(CONTEXT_GRAPH, roots, undefined, createOperationContext('test')))
-      .rejects.toThrow('metadata offline');
-    expect([...owners.keys()]).toEqual([roots[64]]);
-    expect(await store.deleteByPattern({ graph: SWM_META_GRAPH })).toBe(1);
-  });
-
-  it('validates the last batch before any write and propagates real update errors', async () => {
-    const { publisher, store } = await makeRealPublisher();
-    const roots = Array.from({ length: 65 }, (_, i) => `urn:r:${i}`);
-    await store.insert([q(roots[0])]);
-    const clear = (list: string[]) =>
-      publisher.clearPublishedSwmRoots(CONTEXT_GRAPH, list, undefined, createOperationContext('test'));
-    const update = recorder(async (): Promise<void> => { throw new Error('store offline'); });
-    store.update = update;
-    await expect(clear([...roots, 'urn:bad>'])).rejects.toThrow(/Invalid/);
-    expect(update.calls).toHaveLength(0);
-    await expect(clear(roots)).rejects.toThrow('store offline');
-    expect(update.calls).toHaveLength(1);
-    expect(await store.deleteByPattern({ graph: SWM_GRAPH })).toBe(1);
   });
 });
