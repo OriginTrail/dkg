@@ -4,7 +4,7 @@ import {
   DKG_ONTOLOGY, MemoryLayer, readGraphIri, readScope, type ViewQuerySemantics,
 } from '@origintrail-official/dkg-core';
 import {
-  CURRENT_READ_GRAPH_VERSIONS, OxigraphStore, workingMemoryIdentityRule, type ReadGraphState,
+  CURRENT_READ_GRAPH_VERSIONS, OxigraphStore, readGraphStateCompareAndSet, workingMemoryIdentityRule, type ReadGraphState,
 } from '@origintrail-official/dkg-storage';
 import { DKGQueryEngine, ViewNotReadyError, ViewSemanticsDeltaSampler, type ViewReadGraphs } from '@origintrail-official/dkg-query';
 import { DKGAgent, readableViewSemanticsDeltaReport } from '../src/index.js';
@@ -80,6 +80,10 @@ describe('view semantics for a caller who may not read the context graph', () =>
       identity: workingMemoryIdentityRule({ defaultAgentAddress: OWNER, peerId: PEER_ID }),
       defaultSemantics: vi.fn((): ViewQuerySemantics => defaultSemantics),
     } satisfies ViewReadGraphs;
+    for (const graph of [READ_GRAPH, UNDECLARED_READ_GRAPH]) {
+      await created.store.update!(readGraphStateCompareAndSet(undefined, readGraphs.state(graph)!));
+    }
+    readGraphs.state.mockClear(); // The assertions below observe the request, not fixture setup.
     const engine = new DKGQueryEngine(created.store, { readGraphs, viewSemanticsDelta });
     Object.defineProperty(created, 'queryEngine', { value: engine, configurable: true });
     return { agent: created, execution: vi.spyOn(engine, 'query'), readGraphs };

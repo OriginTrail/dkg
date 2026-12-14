@@ -264,9 +264,21 @@ export function fixtureWorld(nowMs = Date.now()) {
       marketplace: { callId: txHash(0x70), serviceId, seller: offers[serviceId][0].seller, units: 412, ...amount('value', price * 412n), ...amount('budgetLeft', left > 0n ? left : 0n) },
     };
   };
+  // The running epoch's automatic top-ups: none yet, each budget's limit its own value while the plan renews, and the
+  // budget at its soft ceiling due one now.
+  const topUps = (renew: boolean): Plan['topUps'] => ({
+    epoch,
+    services: current.budgets.map((b) => {
+      const due = BigInt(b.used) + BigInt(b.held) >= BigInt(b.softCeiling);
+      return {
+        serviceId: b.serviceId, ...amount('own', BigInt(b.value)), ...amount('toppedUp', 0n), ...amount('limit', renew ? BigInt(b.value) : 0n),
+        runsOutAt: due ? now : null, topUpAt: due && renew ? now : null,
+      };
+    }),
+  });
   const plan = (renew: boolean): Plan => ({
     services: current.budgets.map((b) => ({ serviceId: b.serviceId, serviceClass: 'inference', ...amount('value', BigInt(b.value)), ...amount('maxPricePerUnit', BigInt(b.maxPricePerUnit)) })),
-    source: wallet, renew, ...(renew ? { renewUntilEpoch: epoch + 6 } : {}),
+    source: wallet, renew, ...(renew ? { renewUntilEpoch: epoch + 6 } : {}), topUpLimit: 1, topUps: topUps(renew),
   });
   return {
     now, epoch, startsAt, endsAt, fx, offers, current, next, catalog, detail, storefront, accounts, funding, contracts,
@@ -314,6 +326,7 @@ function planOf(world: FixtureWorld, r: PlanRequest): Plan {
   return {
     services: r.services.map((s) => ({ serviceId: s.serviceId, serviceClass: s.serviceClass, ...amount('value', BigInt(s.value)), ...amount('maxPricePerUnit', BigInt(s.maxPricePerUnit)), ...(s.pinnedSeller !== undefined ? { pinnedSeller: s.pinnedSeller } : {}) })),
     source: sourceOf(world, r.source), renew: r.renew, ...(r.renewUntilEpoch !== undefined ? { renewUntilEpoch: r.renewUntilEpoch } : {}),
+    topUpLimit: r.topUpLimit ?? 1,
   };
 }
 

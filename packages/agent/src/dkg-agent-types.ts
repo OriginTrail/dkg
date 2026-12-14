@@ -945,12 +945,18 @@ export interface VmReconcileRotationRecord {
   curatorRosterConfirmed: boolean;
   /** Monotonic bound after which a partial clean-absence proof restarts. */
   collectionDeadlineAt: number;
-  /** Cursor only; every physical attempt advances it, regardless of outcome. */
+  /**
+   * Cursor only; every physical attempt advances it, regardless of outcome. A
+   * private graph's curator that keeps its turn clears it, so the rotation
+   * starts again at the curators.
+   */
   lastAttemptedPeerId?: string;
   /**
    * Peers whose last attempt for this target ended without a verdict on their
    * data and left the target its turn at them (a busy answer, a broken
-   * stream). Ordering only: never read as attempted, present or absent.
+   * stream, a private graph's curator interrupted mid-transfer). Never
+   * read as attempted, present or absent; it orders candidates and stops the
+   * curator from keeping its turn twice in a row.
    */
   streamSetbackPeerIds?: Set<string>;
   failures: number;
