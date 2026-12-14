@@ -1,17 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-
-/**
- * Bringing the runtime's registry of a context graph up to what is stored,
- * for the jobs that build read graphs (`./rebuild.ts`), which mark the read
- * graphs a changed registry leaves behind.
- */
-
 import { parseReadGraphIri } from '@origintrail-official/dkg-core';
-import { readGraphPartitionMaintenanceStore } from '../read-graph-partition-store.js';
-import type { QueryOptions } from '../triple-store.js';
-import { ReadGraphJobError } from './job-error.js';
-import { readGraphLayerOf } from './read-graph-store.js';
-import type { ReadGraphJobContext } from './rebuild.js';
+import { ReadGraphLifecycle, ReadGraphJobError, type ReadGraphLifecycleContext } from './lifecycle.js';
 import { readReadGraphRegistryFacts, registrySnapshotOfFacts, sameRegistry, type ReadGraphRegistryFact } from './registry-recognition.js';
 import { recordReadGraphRegistry } from './registry-record.js';
 import type { InMemoryReadGraphStateMirror } from './runtime.js';
@@ -24,25 +13,20 @@ import { nextReadGraphState } from './state.js';
  * graph with a row: the locks the layer takes for every write that may change
  * the registry. If the cache changed meanwhile, the facts read are older than
  * that change, and they are read again. When the cache held another snapshot,
- * every one of those read graphs is marked dirty, by `markHeld` under the
- * locks held, before the new one is installed: the layer maintained it under
- * the old membership, and nothing may be built or served from the two mixed.
- * Facts that changed under the same membership are installed the same way,
- * without marks: the layer predicts later writes from them. The registry it
- * ends with is recorded (`./registry-record.ts`) before it returns, so nothing
- * is built under a registry that a start-up would not find recorded. Returns
- * whether the cached snapshot changed.
+ * every one of those read graphs is marked dirty before the new one is
+ * installed: the layer maintained it under the old membership, and nothing
+ * may be built or served from the two mixed. A row created while the locks
+ * were awaited or the marks ran is not under them, and its build may have
+ * taken the old membership: the attempt is repeated with it, and the new
+ * snapshot installed only once every row is marked. Facts that changed under the
+ * same membership are installed the same way, without marks: the layer
+ * predicts later writes from them. The registry it ends with is
+ * recorded (`./registry-record.ts`) before it returns, so nothing is built
+ * under a registry that a start-up would not find recorded. Returns whether
+ * the cached snapshot changed.
  */
-export async function refreshReadGraphRegistryMarking(
-  context: ReadGraphJobContext,
-  contextGraphId: string,
-  options: QueryOptions,
-  markHeld: (readGraph: string) => Promise<unknown>,
-): Promise<boolean> {
-  const layer = readGraphLayerOf(context.store);
-  if (!layer) throw new ReadGraphJobError('This store has no read-graph layer');
-  const runtime = layer.runtime;
-  const target = readGraphPartitionMaintenanceStore(context.store);
+export async function reconcileReadGraphRegistry(context: ReadGraphLifecycleContext, contextGraphId: string): Promise<boolean> {
+  const { runtime, store: target, options = {} } = context;
   for (let attempt = 0; attempt < 8; attempt += 1) {
     const version = runtime.registries.version(contextGraphId);
     const facts = await readReadGraphRegistryFacts(target, contextGraphId, options);
@@ -55,11 +39,13 @@ export async function refreshReadGraphRegistryMarking(
       await recordReadGraphRegistry(target, runtime, fresh, options, context.dataDir);
       return false;
     }
-    const affected = runtime.mirror.rows().map((row) => row.readGraph)
-      .filter((readGraph) => parseReadGraphIri(readGraph)?.scope.contextGraphId === contextGraphId);
+    const affected = readGraphsWithRows(runtime.mirror, contextGraphId);
     const installed = await runtime.locks.withLocks(affected, async () => {
       if (runtime.registries.version(contextGraphId) !== version) return false;
-      if (changed) await markAllDirtyHeld(runtime.mirror, affected, markHeld);
+      if (changed) await markAllDirtyHeld(context, runtime.mirror, affected);
+      // No await from this check to the install: a row created after it takes its membership from the new snapshot.
+      const locked = new Set(affected);
+      if (changed && readGraphsWithRows(runtime.mirror, contextGraphId).some((readGraph) => !locked.has(readGraph))) return false;
       runtime.registries.set(fresh, facts);
       // After the marks: every ready row of the context graph follows this registry.
       await recordReadGraphRegistry(target, runtime, fresh, options, context.dataDir);
@@ -70,20 +56,22 @@ export async function refreshReadGraphRegistryMarking(
   throw new ReadGraphJobError(`The registry of ${contextGraphId} kept changing while it was read`);
 }
 
+/** The read graphs of a context graph with a row in the mirror. */
+function readGraphsWithRows(mirror: InMemoryReadGraphStateMirror, contextGraphId: string): string[] {
+  return mirror.rows().map((row) => row.readGraph)
+    .filter((readGraph) => parseReadGraphIri(readGraph)?.scope.contextGraphId === contextGraphId);
+}
+
 /**
  * Mark read graphs dirty under the locks the caller holds. Every ready one leaves service in the mirror before any
  * mark is sent, so one the store refuses leaves none serving. The first failure is thrown once all were tried.
  */
-async function markAllDirtyHeld(
-  mirror: InMemoryReadGraphStateMirror,
-  readGraphs: readonly string[],
-  markHeld: (readGraph: string) => Promise<unknown>,
-): Promise<void> {
+async function markAllDirtyHeld(context: ReadGraphLifecycleContext, mirror: InMemoryReadGraphStateMirror, readGraphs: readonly string[]): Promise<void> {
   for (const row of readGraphs.map((readGraph) => mirror.get(readGraph))) if (row?.state === 'ready') mirror.set(nextReadGraphState(row, { kind: 'mark-dirty' })!);
   let failure: { readonly error: unknown } | undefined;
   for (const readGraph of readGraphs) {
     try {
-      await markHeld(readGraph);
+      await new ReadGraphLifecycle(context, readGraph).markDirtyHeld();
     } catch (error) {
       failure ??= { error };
     }

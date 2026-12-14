@@ -33,11 +33,13 @@
  * nothing of the first send can land after the batches that follow it.
  */
 
+import { ReadGraphLifecycle, ReadGraphJobError, sameReadGraphRow } from './lifecycle.js';
+export { ReadGraphJobError, readStoredReadGraphRow } from './lifecycle.js';
+export { readGraphEnumerationRoots } from './member-listing.js';
+import { reconcileReadGraphRegistry } from './registry-reconciliation.js';
 import { setImmediate as nextTurn, setTimeout as sleep } from 'node:timers/promises';
 import { compareCodePoint, parseReadGraphIri, readGraphIri, type ReadGraphKey } from '@origintrail-official/dkg-core';
-import { isReadGraphStateGraph } from '../graph-enumeration-visibility.js';
-import { noteReadGraphPartitionsOfRuntime } from './data-directories.js';
-import { noteStoreMayHoldReadGraphPartitions, readGraphPartitionMaintenanceStore } from '../read-graph-partition-store.js';
+import { readGraphPartitionMaintenanceStore } from '../read-graph-partition-store.js';
 import { isStoreOperationNotStarted } from '../store-operation-outcome.js';
 import { isStoreOperationTimeoutError } from '../store-operation-timeout.js';
 import type { QueryOptions, TripleStore } from '../triple-store.js';
@@ -51,26 +53,18 @@ import {
   resumableReadGraphBuildProgress,
   type ReadGraphBuildProgress,
 } from './build-progress.js';
-import { ReadGraphJobError } from './job-error.js';
 import { listReadGraphMemberGraphs, type ReadGraphMemberGraphs } from './member-listing.js';
 import { matchesGraphNameTest, readGraphMembership, type GraphNameTest } from './membership.js';
 import { readGraphLayerOf } from './read-graph-store.js';
 import { noteUnstoredReadGraphMark } from './mark-journal.js';
 import { isHeldReadGraph } from './working-memory-hold.js';
+import { isReadGraphSnapshotImportHeld } from './snapshot-import-state.js';
 import { invalidateReadGraphRuntime, readGraphRecoveryGeneration, syncReadGraphRuntimeWithRecovery } from './recovery.js';
-import { refreshReadGraphRegistryMarking } from './registry-refresh.js';
-import { ReadGraphLocks, type InMemoryReadGraphStateMirror, type ReadGraphBackendRuntime } from './runtime.js';
+import { ReadGraphLocks, type ReadGraphBackendRuntime } from './runtime.js';
 import {
-  CURRENT_READ_GRAPH_VERSIONS,
   isReadGraphRowAccepted,
   newReadGraphGeneration,
-  nextReadGraphState,
-  parseReadGraphStateRows,
-  readGraphStateCompareAndSet,
-  readGraphStateReset,
-  readGraphStateRowQuery,
   type ReadGraphStateRow,
-  type ReadGraphTransition,
   type ReadGraphVersions,
 } from './state.js';
 import {
@@ -138,9 +132,10 @@ export interface ReadGraphJobResult {
   /**
    * `done`: the stored row reads back as the job left it. `current`: there was
    * nothing to do. `lost`: a newer change of the row overtook the job, which
-   * ended there; plan again from the stored row.
+   * ended there; plan again from the stored row. `deferred`: a temporary import
+   * hold prevented admission; its completion wake retries without backoff.
    */
-  readonly outcome: 'done' | 'current' | 'lost';
+  readonly outcome: 'done' | 'current' | 'lost' | 'deferred';
   /** The stored row when the job ended. */
   readonly row: ReadGraphStateRow | undefined;
   readonly batches: number;
@@ -162,10 +157,7 @@ export interface ReadGraphRepairInput {
 /** How a job's first step under the lock ended: the job goes on from `started`, or ends there. */
 type Begun<Extra = object> =
   | ({ readonly ended?: undefined; readonly started: ReadGraphStateRow } & Extra)
-  | { readonly ended: 'current' | 'lost'; readonly row: ReadGraphStateRow | undefined };
-
-export { ReadGraphJobError } from './job-error.js';
-export { readGraphEnumerationRoots } from './member-listing.js';
+  | { readonly ended: 'current' | 'lost' | 'deferred'; readonly row: ReadGraphStateRow | undefined };
 
 const SOURCE = 'storage.readGraphBuild';
 /** Drop batches between two reads of the stored row, which a drop under a stale fence would never end without. */
@@ -198,6 +190,7 @@ async function build(job: ReadGraphJob, key: ReadGraphKey): Promise<ReadGraphJob
   await job.refreshRegistry(key.scope.contextGraphId);
   type Copying = { readonly membership: GraphNameTest; readonly kept: ReadGraphBuildProgress | undefined };
   const begun = await job.locked(async (): Promise<Begun<Copying>> => {
+    if (isReadGraphSnapshotImportHeld(job.runtime, job.readGraph)) return { ended: 'deferred', row: job.runtime.mirror.get(job.readGraph) };
     const stored = await job.reconcile();
     if (stored?.state === 'ready' && isReadGraphRowAccepted(stored, job.versions)) return { ended: 'current', row: stored };
     // Read before the row moves on: a record counts only under the row it was made under.
@@ -252,6 +245,7 @@ export async function repairReadGraph(
 
 async function repair(job: ReadGraphJob, input: ReadGraphRepairInput): Promise<ReadGraphJobResult> {
   const begun = await job.locked(async (): Promise<Begun> => {
+    if (isReadGraphSnapshotImportHeld(job.runtime, job.readGraph)) return { ended: 'deferred', row: job.runtime.mirror.get(job.readGraph) };
     const stored = await job.reconcile();
     // A row that had to be replaced says nothing about the contents: they need a full build.
     if (job.replacedRow || stored?.state !== 'dirty' || !isReadGraphRowAccepted(stored, job.versions)) return { ended: 'lost', row: stored };
@@ -339,39 +333,17 @@ export function withReadGraphBackgroundSlot<T>(runtime: ReadGraphBackendRuntime,
   return slot.withLocks(['background'], work);
 }
 
-/**
- * Bring the runtime's registry of a context graph up to what is stored
- * (`./registry-refresh.ts`), holding no lock on entry. Returns whether the
- * cached snapshot changed.
- */
-export function refreshReadGraphRegistry(context: ReadGraphJobContext, contextGraphId: string): Promise<boolean> {
-  return refreshReadGraphRegistryMarking(context, contextGraphId, jobOptions(context), (readGraph) => new ReadGraphJob(context, readGraph, 'mark').markDirtyHeld());
-}
-
-/**
- * The stored row of one read graph, read below the layer. `damaged` when its
- * row is damaged or misplaced.
- */
-export async function readStoredReadGraphRow(
-  store: TripleStore,
-  readGraph: string,
-  options: QueryOptions = {},
-): Promise<{ readonly row: ReadGraphStateRow | undefined; readonly damaged: boolean }> {
-  const result = await store.query(readGraphStateRowQuery(readGraph), options);
-  if (result.type !== 'bindings') throw new Error('A read-graph state read expected bindings');
-  const bindings = result.bindings.filter((binding) => binding.readGraph === readGraph
-    && binding.stateGraph !== undefined && isReadGraphStateGraph(binding.stateGraph));
-  const { rows, damaged } = parseReadGraphStateRows(bindings);
-  return { row: rows[0], damaged: damaged.length > 0 };
+/** Reconcile registry facts before background work, using the shared lifecycle owner. */
+export async function refreshReadGraphRegistry(context: ReadGraphJobContext, contextGraphId: string): Promise<boolean> {
+  const layer = readGraphLayerOf(context.store);
+  if (!layer) throw new ReadGraphJobError('This store has no read-graph layer');
+  return reconcileReadGraphRegistry({ store: readGraphPartitionMaintenanceStore(context.store), runtime: layer.runtime,
+    options: jobOptions(context), dataDir: context.dataDir, versions: context.versions }, contextGraphId);
 }
 
 /** One job on one read graph. */
-class ReadGraphJob {
-  readonly runtime: ReadGraphBackendRuntime;
-  readonly maintenance: TripleStore;
-  readonly versions: ReadGraphVersions;
+class ReadGraphJob extends ReadGraphLifecycle {
   readonly batching: ReadGraphBatching;
-  private readonly options: QueryOptions;
   private readonly started = performance.now();
   private batches = 0;
   /** For a build that went on from an earlier attempt's progress: the member graphs it found copied. */
@@ -380,123 +352,26 @@ class ReadGraphJob {
   private recorded = false;
   /** Whether the engine runs updates one at a time: nothing of a timed-out send then lands after a later one. */
   private readonly serialUpdates: boolean;
-  /** Whether this job replaced a damaged row. */
-  replacedRow = false;
   /** The runtime's recovery generation when the job began (`./recovery.ts`). */
   private readonly recovery: number | undefined;
 
-  constructor(private readonly context: ReadGraphJobContext, readonly readGraph: string, private readonly kind: ReadGraphJobKind) {
+  constructor(private readonly context: ReadGraphJobContext, readGraph: string, private readonly kind: ReadGraphJobKind) {
     const layer = readGraphLayerOf(context.store);
     if (!layer) throw new ReadGraphJobError('This store has no read-graph layer');
     // A row in the mirror makes the layer maintain every write to its members: only where the adapter can.
     if (kind !== 'remove' && missingReadGraphMethods(layer.innerStore, layer.adapterCapabilities).length > 0) {
       throw new ReadGraphJobError('This store\'s adapter cannot maintain read graphs');
     }
-    this.runtime = layer.runtime;
+    super({ store: readGraphPartitionMaintenanceStore(context.store), runtime: layer.runtime,
+      versions: context.versions, options: jobOptions(context), dataDir: context.dataDir }, readGraph);
     this.serialUpdates = layer.adapterCapabilities?.serialUpdates === true;
-    syncReadGraphRuntimeWithRecovery(context.store, this.runtime);
     this.recovery = readGraphRecoveryGeneration(context.store, this.runtime);
-    this.maintenance = readGraphPartitionMaintenanceStore(context.store);
-    if (!this.maintenance.update) throw new ReadGraphJobError('This store cannot build read graphs: it has no update()');
-    this.versions = context.versions ?? CURRENT_READ_GRAPH_VERSIONS;
     this.batching = { ...DEFAULT_READ_GRAPH_BATCHING, ...context.batching };
-    this.options = jobOptions(context);
   }
 
   locked<T>(work: () => Promise<T>): Promise<T> {
     this.context.signal?.throwIfAborted();
     return this.runtime.locks.withLocks([this.readGraph], work);
-  }
-
-  async send(update: string): Promise<void> {
-    this.context.signal?.throwIfAborted();
-    await this.maintenance.update!(update, this.options);
-  }
-
-  stored() {
-    return readStoredReadGraphRow(this.maintenance, this.readGraph, this.options);
-  }
-
-  /**
-   * One checked change of the row, under the lock the caller holds, planned
-   * from the stored row `from`. Returns the stored row read back afterwards,
-   * which the mirror then holds. A request that failed but whose change reads
-   * back counts as done. One that failed and did not land throws; if it would
-   * have taken the read graph out of service, the mirror stays out of service
-   * even where the stored row still says ready: that row shows only that the
-   * change did not land, not that the contents are fit to serve.
-   */
-  async transition(from: ReadGraphStateRow | undefined, change: ReadGraphTransition): Promise<ReadGraphStateRow | undefined> {
-    const to = nextReadGraphState(from, change);
-    if (change.kind !== 'publish-ready') setMirror(this.runtime.mirror, this.readGraph, to);
-    let failure: { readonly error: unknown } | undefined;
-    try {
-      await this.send(readGraphStateCompareAndSet(from, to));
-    } catch (error) {
-      failure = { error };
-    }
-    let stored: Awaited<ReturnType<ReadGraphJob['stored']>>;
-    try {
-      stored = await this.stored();
-    } catch (error) {
-      // Neither the change nor its read landed: the store may still hold the row the change was planned from.
-      if (failure && to?.state !== 'ready' && from !== undefined) noteUnstoredReadGraphMark(this.runtime, this.readGraph, from.generation);
-      throw error;
-    }
-    if (stored.damaged) throw new ReadGraphJobError(`The state row of ${this.readGraph} is damaged`);
-    if (failure && !sameRow(stored.row, to)) {
-      if (to?.state === 'ready' || stored.row?.state !== 'ready') setMirror(this.runtime.mirror, this.readGraph, stored.row);
-      else noteUnstoredReadGraphMark(this.runtime, this.readGraph, stored.row!.generation);
-      throw failure.error;
-    }
-    setMirror(this.runtime.mirror, this.readGraph, stored.row);
-    return stored.row;
-  }
-
-  /**
-   * The stored row, made to agree with the mirror, under the lock the caller
-   * holds. A damaged row is replaced by a dirty one at a new generation. A
-   * stored row the mirror does not hold exactly is marked dirty from what is
-   * stored: a write of the row failed or lost, and only a new generation fences
-   * out what it may have left in flight. `follow` false leaves a mirror that
-   * holds no row as it is.
-   */
-  async reconcile(follow = true): Promise<ReadGraphStateRow | undefined> {
-    const stored = await this.stored();
-    if (stored.damaged) return this.reset();
-    const mirrored = this.runtime.mirror.get(this.readGraph);
-    if (stored.row === undefined || sameRow(stored.row, mirrored) || (!follow && mirrored === undefined)) return stored.row;
-    return this.transition(stored.row, { kind: 'mark-dirty' });
-  }
-
-  /** Replace whatever is stored with a dirty row at a new generation, under the lock the caller holds. */
-  async reset(): Promise<ReadGraphStateRow | undefined> {
-    const row: ReadGraphStateRow = {
-      readGraph: this.readGraph,
-      state: 'dirty',
-      generation: newReadGraphGeneration(),
-      ruleVersion: this.versions.ruleVersion,
-      builderVersion: this.versions.builderVersion,
-    };
-    this.noteMayHoldPartitions();
-    this.replacedRow = true;
-    this.runtime.mirror.set(row);
-    await this.send(readGraphStateReset(row));
-    const stored = await this.stored();
-    if (stored.damaged) throw new ReadGraphJobError(`The state row of ${this.readGraph} is damaged`);
-    setMirror(this.runtime.mirror, this.readGraph, stored.row);
-    return stored.row;
-  }
-
-  /** Mark the read graph dirty from its stored row, under the lock the caller holds. */
-  async markDirtyHeld(): Promise<ReadGraphStateRow | undefined> {
-    const stored = await this.stored();
-    if (stored.damaged) return this.reset();
-    if (stored.row === undefined) {
-      this.runtime.mirror.remove(this.readGraph);
-      return undefined;
-    }
-    return this.transition(stored.row, { kind: 'mark-dirty' });
   }
 
   /**
@@ -510,11 +385,6 @@ class ReadGraphJob {
     await refreshReadGraphRegistry(this.context, contextGraphId);
   }
 
-  noteMayHoldPartitions(): void {
-    noteReadGraphPartitionsOfRuntime(this.runtime, this.context.dataDir);
-    noteStoreMayHoldReadGraphPartitions(this.maintenance);
-  }
-
   /** The membership of the read graph under the registry snapshot the layer maintains with, read when there is none. */
   async membership(key: ReadGraphKey): Promise<GraphNameTest> {
     const contextGraphId = key.scope.contextGraphId;
@@ -525,7 +395,7 @@ class ReadGraphJob {
 
   /** Whether the mirror still holds the row a job started with. */
   mirrorHolds(row: ReadGraphStateRow): () => boolean {
-    return () => sameRow(this.runtime.mirror.get(this.readGraph), row);
+    return () => sameReadGraphRow(this.runtime.mirror.get(this.readGraph), row);
   }
 
   settled(): Promise<void> {
@@ -558,7 +428,7 @@ class ReadGraphJob {
     const least = Math.min(MIN_TRIPLES_PER_DROP, most);
     let limit = most;
     for (let drops = 0, attempt = 1; await this.holdsTriple(); drops += 1) {
-      if (drops > 0 && drops % DROPS_PER_ROW_CHECK === 0 && !sameRow((await this.stored()).row, row)) return false;
+      if (drops > 0 && drops % DROPS_PER_ROW_CHECK === 0 && !sameReadGraphRow((await this.stored()).row, row)) return false;
       const drop = readGraphFencedDrop(this.readGraph, fence, { limit });
       const began = performance.now();
       try {
@@ -767,17 +637,6 @@ function jobOptions(context: ReadGraphJobContext): QueryOptions {
 
 function fenceOf(row: ReadGraphStateRow): ReadGraphFence {
   return { state: row.state, generation: row.generation };
-}
-
-function setMirror(mirror: InMemoryReadGraphStateMirror, readGraph: string, row: ReadGraphStateRow | undefined): void {
-  if (row) mirror.set(row);
-  else mirror.remove(readGraph);
-}
-
-function sameRow(left: ReadGraphStateRow | undefined, right: ReadGraphStateRow | undefined): boolean {
-  if (left === undefined || right === undefined) return left === right;
-  return left.readGraph === right.readGraph && left.state === right.state && left.generation === right.generation
-    && left.ruleVersion === right.ruleVersion && left.builderVersion === right.builderVersion;
 }
 
 /** Halve a batch that took more than its target time; double one that took under a quarter of it. */

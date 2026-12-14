@@ -10,7 +10,7 @@ import { assertGraphCatalogWithinInternalLimit, readCompleteGraphCatalog } from 
 import { readGraphInventoryByPrefix } from '../graph-inventory-materialization.js';
 import type { QueryOptions, TripleStore } from '../triple-store.js';
 import { memberGraphListingQuery } from './check.js';
-import { ReadGraphJobError } from './job-error.js';
+import { ReadGraphJobError } from './lifecycle.js';
 import { matchesGraphNameTest, type GraphNameTest } from './membership.js';
 
 /** The member graphs of a read graph, in the order a build copies them. */
