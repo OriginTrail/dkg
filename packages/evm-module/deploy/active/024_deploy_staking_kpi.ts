@@ -27,6 +27,7 @@ func.dependencies = [
   // 10.1.0 — initialize() wires the query/inference pool's settlement
   // (OT-RFC-27) where the Hub holds it, so getNetNodeRewards adds a node's
   // gross from that pool as StakingV10 does; the settlement deploys first.
-  // On mainnet its step is skipped, and this contract wires 0.
+  // Where its step is skipped, on a mainnet network other than Base and
+  // Gnosis, this contract wires 0.
   'QueryInferenceSettlement',
 ];

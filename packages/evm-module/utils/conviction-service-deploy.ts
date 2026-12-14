@@ -4,7 +4,26 @@ import { HardhatRuntimeEnvironment } from 'hardhat/types';
 // (OT-RFC-27): 000 refuses a run that would keep a PublishingConviction or a
 // StakingV10 these contracts cannot run on, 052d (ServiceSubscriptions) reads the
 // PublishingConviction build a run leaves, and 052e (QueryInferenceStorage) the
-// StakingKPI build a run keeps.
+// StakingKPI build a run keeps. `skipsServiceSpending` says where 000, 052c to
+// 052f and 998b do nothing.
+
+/**
+ * The mainnet networks, by their Hardhat names, that run service spending and
+ * the query/inference pool: Base and Gnosis. Each has its deployments file,
+ * `deployments/<name>_contracts.json`.
+ */
+export const SERVICE_SPENDING_MAINNETS: readonly string[] = ['base_mainnet', 'gnosis_mainnet'];
+
+/**
+ * Whether this run leaves service spending and the query/inference pool out:
+ * on a mainnet network not in `SERVICE_SPENDING_MAINNETS`, NeuroWeb mainnet
+ * (`neuroweb_mainnet`) among them. There 052c to 052f deploy nothing, 000 reads
+ * nothing and 998b sets nothing, so a deploy never registers these contracts.
+ * Development networks, testnets, and Base and Gnosis mainnet run them all.
+ */
+export function skipsServiceSpending(hre: HardhatRuntimeEnvironment): boolean {
+  return hre.network.config.environment === 'mainnet' && !SERVICE_SPENDING_MAINNETS.includes(hre.network.name);
+}
 
 /** Whether a `major.minor.patch` version is at least `minimum`. */
 export function versionAtLeast(version: string, minimum: [number, number, number]): boolean {
@@ -60,14 +79,13 @@ export async function publishingConvictionAfterRun(
  *     from activation on each epoch's share of the pool would stay in the vault
  *     for good.
  * Set the entry's `deployed` to false, so the run redeploys it, and run the
- * deploy again. It reads nothing on a mainnet network, where 052c to 052f deploy
- * nothing, or on a development network, where a run reuses nothing: step 001
- * clears the record, which until then holds whatever file an earlier run left,
- * at addresses where a new chain has no code.
+ * deploy again. It reads nothing on a mainnet network that `skipsServiceSpending`
+ * names, where 052c to 052f deploy nothing, or on a development network, where a
+ * run reuses nothing: step 001 clears the record, which until then holds whatever
+ * file an earlier run left, at addresses where a new chain has no code.
  */
 export async function requireServiceSpendingBuilds(hre: HardhatRuntimeEnvironment): Promise<void> {
-  const { environment } = hre.network.config;
-  if (environment === 'mainnet' || environment === 'development') return;
+  if (skipsServiceSpending(hre) || hre.network.config.environment === 'development') return;
 
   const publishing = await reusedDeployment(hre, 'PublishingConviction');
   if (publishing && versionAtLeast(publishing.version, [10, 1, 0]) && !versionAtLeast(publishing.version, [10, 2, 0])) {
