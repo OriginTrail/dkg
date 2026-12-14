@@ -18,6 +18,8 @@
 import {
   assertSafeIri,
   formatSparqlTerm,
+  sparqlString,
+  unwrapIri,
   contextGraphDataGraphUri,
   DKG_ONTOLOGY,
 } from '@origintrail-official/dkg-core';
@@ -197,9 +199,24 @@ function selectiveReplacement(metaGraph: string, snapshot: readonly Quad[], stal
   }`;
 }
 
-/** Keep the VALUES columns and template variables under one owner. */
+/**
+ * Bind IRIs from data columns, separately from literal objects. This keeps
+ * the changelog guard's scan of IRI references limited to the fixed update
+ * template and its validated graph. No payload variable names a graph.
+ * Validate each term in its RDF position before serializing the data row.
+ */
 function replacementValues(snapshot: readonly Quad[]): string {
-  return `VALUES (?freshSubject ?freshPredicate ?freshObject) { ${snapshot.map(quad => (
-    `(${formatSparqlTerm(quad.subject, { position: 'subject' })} ${formatSparqlTerm(quad.predicate, { position: 'predicate' })} ${formatSparqlTerm(quad.object, { position: 'object' })})`
-  )).join('\n')} }`;
+  const rows = snapshot.map(quad => {
+    const subject = formatSparqlTerm(quad.subject, { position: 'subject' });
+    const predicate = formatSparqlTerm(quad.predicate, { position: 'predicate' });
+    const object = formatSparqlTerm(quad.object, { position: 'object' });
+    const objectColumns = object.startsWith('<')
+      ? `${sparqlString(unwrapIri(object))} true`
+      : `${object} false`;
+    return `(${sparqlString(unwrapIri(subject))} ${sparqlString(unwrapIri(predicate))} ${objectColumns})`;
+  });
+  return `VALUES (?subjectIri ?predicateIri ?objectTerm ?isIriObject) { ${rows.join('\n')} }
+    BIND(IRI(?subjectIri) AS ?freshSubject)
+    BIND(IRI(?predicateIri) AS ?freshPredicate)
+    BIND(IF(?isIriObject, IRI(?objectTerm), ?objectTerm) AS ?freshObject)`;
 }

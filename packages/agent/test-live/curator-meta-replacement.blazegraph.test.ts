@@ -46,7 +46,8 @@ it.each([false, true].flatMap(logged => [false, true].map(acceptMemberList => ({
     quad(delegation(oldMember), 'urn:delegation:extension', '"obsolete-extension"'),
   ];
   await raw.insert([...definition, ...local, ...oldMembers]);
-  const snapshot = [...definition,
+  const reference = quad(root, 'https://schema.org/relatedLink', 'urn:dkg:changelog');
+  const snapshot = [...definition, reference,
     quad(root, DKG_ONTOLOGY.DKG_ALLOWED_AGENT, JSON.stringify(newMember)),
     quad(delegation(newMember), DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_PEER, JSON.stringify(peer)),
     quad(root, 'https://schema.org/description', JSON.stringify('See <urn:dkg:changelog> — 日本語')),
@@ -69,7 +70,7 @@ it.each([false, true].flatMap(logged => [false, true].map(acceptMemberList => ({
   expect(result.type).toBe('bindings');
   if (result.type !== 'bindings') throw new Error('expected metadata bindings');
   const actual = result.bindings.map(row => JSON.stringify([row.s, row.p, row.o])).sort();
-  const expectedRows = acceptMemberList ? snapshot : [...definition, snapshot.at(-1)!, ...oldMembers];
+  const expectedRows = acceptMemberList ? snapshot : [...definition, reference, snapshot.at(-1)!, ...oldMembers];
   const expected = [...expectedRows, ...local].map(row => JSON.stringify([row.subject, row.predicate, row.object])).sort();
   expect(actual).toEqual(expected);
   if (store instanceof ChangelogStore) expect(await store.headSeq()).toBeGreaterThan(0);

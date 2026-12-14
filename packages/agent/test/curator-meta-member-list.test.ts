@@ -168,13 +168,16 @@ async function metaRows(store: TripleStore): Promise<Quad[]> {
   return result.bindings.map((row) => ({ subject: row['s']!, predicate: row['p']!, object: row['o']!, graph: metaGraph }));
 }
 
-it('refreshes literal descriptions naming reserved IRIs through an enabled changelog and records the mutation', async () => {
+it('refreshes IRI references and literal descriptions naming reserved graphs through an enabled changelog and records the mutation', async () => {
   const raw = await holding([...HELD_DEFINITION, ...HELD_MEMBER_LIST]);
   const store = new ChangelogStore(raw);
   const description = rootRow('https://schema.org/description', literal('See <urn:dkg:changelog> and <urn:dkg:graph-sync-index>; "quoted" 日本語'));
-  const agent = refreshAgent(store, [...served(OWNER), description]);
+  const link = rootRow('https://schema.org/relatedLink', 'urn:dkg:changelog');
+  const agent = refreshAgent(store, [...served(OWNER), description, link]);
   await expect(runCuratorMetaRefreshFromPeer(agent, contextGraphId, SERVING_PEER_ID, RELAYED)).resolves.toBe(true);
-  expect(await metaRows(raw)).toContainEqual(description);
+  const rows = await metaRows(raw);
+  expect(rows).toContainEqual(description);
+  expect(rows).toContainEqual(link);
   expect(await store.headSeq()).toBeGreaterThan(0);
   await expect(store.update('INSERT DATA { GRAPH <urn:dkg:changelog> { <urn:s> <urn:p> "bad" } }')).rejects.toThrow(/reserved/i);
 });
