@@ -1,14 +1,18 @@
+import { DKGQueryEngine } from '../../query/src/dkg-query-engine.js';
 import { EventEmitter } from 'node:events';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Logger, type CanonicalLogRecord, type OperationContext } from '@origintrail-official/dkg-core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   CclResourceNotFoundError,
+  DKGAgent,
   ContextGraphPolicyAuthorizationError,
   QueryResultTooLargeError,
 } from '@origintrail-official/dkg-agent';
 import {
   OxigraphStore,
+  GraphSetIndexStore,
+  STORE_GRAPH_CATALOG_MAX_BYTES_ENV,
   SparqlHttpResponseError,
   StoreOperationTimeoutError,
   StoreSchedulerBusyError,
@@ -903,5 +907,41 @@ describe('/api/query view semantics', () => {
     expect(res.statusCode).toBe(503);
     expect(res.headers['Retry-After']).toBe('1');
     expect(JSON.parse(res.body)).toEqual({ error: 'not ready', code: 'VIEW_NOT_READY', retryable: true });
+  });
+});
+
+
+describe('real graph inventory and caller limits at /api/query', () => {
+  it.each(['catalog', 'caller'] as const)('renders an actual %s bound through the query route', async kind => {
+    const backend = new OxigraphStore();
+    const store = new GraphSetIndexStore(backend);
+    const root = 'did:dkg:context-graph:catalog-limit';
+    const rowCount = kind === 'caller' ? Math.ceil(API_QUERY_MAX_STORE_RESPONSE_BYTES / 60_000) + 1 : 1;
+    await store.insert(Array.from({ length: rowCount }, (_, index) => ({
+      graph: root, subject: `urn:row:${index}`, predicate: 'urn:p',
+      object: `"${kind === 'caller' ? 'x'.repeat(60_000) : 'small'}"`,
+    })));
+    const agent = Object.create(DKGAgent.prototype) as DKGAgent;
+    Object.assign(agent, { config: {}, store, queryEngine: new DKGQueryEngine(store),
+      log: { info() {}, warn() {}, debug() {}, error() {} },
+      subscribedContextGraphs: new Map(), localApprovedAgentByCG: new Map(),
+      resolveContextGraphReadAuthority: async () => ({ outcome: 'allowed', grantScope: 'public', source: 'registered-chain', reason: 'public' }),
+    });
+    Object.defineProperty(agent, 'peerId', { value: 'fixture' });
+    if (kind === 'catalog') vi.stubEnv(STORE_GRAPH_CATALOG_MAX_BYTES_ENV, '8');
+    try {
+      const res = new ResponseStub();
+      await handleQueryRoutes(queryRouteContext(new RequestStub({
+        contextGraphId: 'catalog-limit', sparql: 'SELECT ?o WHERE { ?s <urn:p> ?o }',
+        includeContextGraphPartitions: true,
+      }), res, { query: agent.query.bind(agent) }, {
+        start() {}, startPhase() {}, completePhase() {}, complete() {}, fail() {}, cancel() {},
+      }));
+      expect(res.statusCode).toBe(kind === 'catalog' ? 503 : 413);
+      expect(JSON.parse(res.body)).toMatchObject(kind === 'catalog'
+        ? { code: 'STORE_INTERNAL_LIMIT', retryable: true, limitName: 'STORE_GRAPH_CATALOG_MAX_BYTES' }
+        : { code: 'QUERY_RESULT_TOO_LARGE' });
+      if (kind === 'catalog') expect(res.headers['Retry-After']).toBe('1');
+    } finally { vi.unstubAllEnvs(); await store.close(); }
   });
 });

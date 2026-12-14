@@ -1,3 +1,8 @@
+import { classifyAssertionError, respondAssertionError, respondAsyncVmPublishError } from '../src/daemon/routes/knowledge-assets-error-mapping.js';
+import { classifySynchronousShareFailure, partialDurableShareFailure } from '../src/daemon/routes/durable-share-response.js';
+import { DurableShareFailure } from '../src/daemon/routes/durable-share-failure.js';
+import { renderAssertionFailure } from '../src/daemon/routes/assertion-failure-response.js';
+import { Logger } from '@origintrail-official/dkg-core';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { handleContextGraphRoutes } from '../src/daemon/routes/context-graph.js';
@@ -12,6 +17,7 @@ import {
 } from '@origintrail-official/dkg-storage';
 import {
   classifyStoreUnavailable,
+  jsonResponse,
   respondIfStoreUnavailable,
   respondWithDaemonError,
 } from '../src/daemon/http-utils.js';
@@ -366,4 +372,65 @@ it('GET /api/context-graph/list returns 503 during a bounded scan and 200 on the
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
   }
+});
+
+
+it('classifies internal limits without logging and logs once when rendering a partial 503', () => {
+  const records: string[] = [];
+  Logger.setSink(record => { records.push(record.message); });
+  const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+  try {
+    const failure = { code: 'STORE_INTERNAL_LIMIT', limitName: 'TEST_CLASSIFIER_LIMIT', limitBytes: 1, actualBytes: 2 };
+    const classified = classifyStoreUnavailable(failure)!;
+    classifyStoreUnavailable(failure);
+    expect(records).toEqual([]);
+    jsonResponse(mockResponse(), 503, { ...classified.body, committed: true });
+    expect(records).toEqual([]); // Generic JSON has no store policy.
+    const res = mockResponse();
+    respondIfStoreUnavailable(res, failure, (response, body, headers) =>
+      jsonResponse(response, 503, { ...body, committed: true }, undefined, headers));
+    expect(JSON.parse(res.body ?? '{}')).toMatchObject({ committed: true, code: 'STORE_INTERNAL_LIMIT' });
+    expect(records.filter(message => message.includes('TEST_CLASSIFIER_LIMIT'))).toHaveLength(1);
+    respondIfStoreUnavailable(mockResponse(), failure);
+    expect(records.filter(message => message.includes('TEST_CLASSIFIER_LIMIT'))).toHaveLength(2);
+  } finally { Logger.setSink(null); stderr.mockRestore(); }
+});
+
+
+it('preserves one diagnostic through assertion, async publish and durable-share rendering', () => {
+  const records: string[] = [];
+  Logger.setSink(record => { records.push(record.message); });
+  const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+  const error = { code: 'STORE_INTERNAL_LIMIT', limitName: 'TEST_ASSERTION_LIMIT', limitBytes: 1, actualBytes: 2 };
+  const context = { contextGraphId: 'cg', name: 'asset', phase: 'swm-share' as const };
+  const count = () => records.filter(message => message.includes('TEST_ASSERTION_LIMIT')).length;
+  try {
+    classifyAssertionError(error);
+    expect(count()).toBe(0);
+    const ordinary = mockResponse();
+    respondAssertionError(ordinary, error);
+    expect(count()).toBe(1);
+    expect(ordinary.statusCode).toBe(503);
+    for (const phase of ['pre-enqueue', 'enqueue'] as const) {
+      const before = count(), res = mockResponse();
+      respondAsyncVmPublishError(res, error, phase);
+      expect(count()).toBe(before + 1);
+      expect(res.headers['Retry-After']).toBe('1');
+      expect(JSON.parse(res.body!).jobCreated).toBe(phase === 'pre-enqueue' ? false : undefined);
+    }
+    for (const state of ['pending', 'completed', 'inspection-required', 'unobserved'] as const) {
+      const before = count();
+      const failure = classifySynchronousShareFailure(new DurableShareFailure(error, { state, jobId: 'job' }), context);
+      expect(count()).toBe(before);
+      const res = mockResponse();
+      renderAssertionFailure(res, failure, partialDurableShareFailure({ status: 'sealed' }, failure.body, 'asset'));
+      expect(count()).toBe(before + 1);
+      expect(res.statusCode).toBe(503);
+      expect(res.headers['Retry-After']).toBe('1');
+      expect(JSON.parse(res.body!)).toMatchObject({ created: true, partial: true, status: 'sealed',
+        code: 'STORE_INTERNAL_LIMIT', recoveryJobId: 'job', recoveryState: state,
+        retryKnowledgeAssetName: 'asset', failedPhase: 'swm-share' });
+      expect(JSON.parse(res.body!)).not.toHaveProperty('storeDiagnostic');
+    }
+  } finally { Logger.setSink(null); stderr.mockRestore(); }
 });

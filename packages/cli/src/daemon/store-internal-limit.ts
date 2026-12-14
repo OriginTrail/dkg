@@ -64,13 +64,11 @@ export function createStoreInternalLimitDiagnostics(
 const recordStoreInternalLimit = createStoreInternalLimitDiagnostics();
 
 /**
- * The retryable 503 body for a node-side limit, and its log line. Every route
- * that renders a store-unavailable answer reaches this through
- * `classifyStoreUnavailable`, so one answered failure logs one line.
+ * Pure classification: the retryable body carries the diagnostic fields.
+ * The store-failure rendering boundary records them once, including partial answers.
  */
 export function storeInternalLimitResponseBody(err: StoreInternalLimitLike): Record<string, unknown> {
   const fields = readStoreInternalLimit(err) ?? { limitName: 'unknown' };
-  recordStoreInternalLimit(fields);
   return {
     error: 'The node reached one of its internal store limits; retry later',
     code: STORE_INTERNAL_LIMIT_CODE,
@@ -79,4 +77,9 @@ export function storeInternalLimitResponseBody(err: StoreInternalLimitLike): Rec
     ...fields,
     hint: 'A node-side condition, not the size of this request. The node operator can see it in the node log.',
   };
+}
+
+/** Called only after a 503 body was rendered, never while classifying a failure. */
+export function recordStoreInternalLimitDiagnostic(fields: StoreInternalLimitFields): void {
+  try { recordStoreInternalLimit(fields); } catch { /* diagnostics cannot alter an answer */ }
 }

@@ -1,5 +1,5 @@
-import { readGraphInventory, readGraphInventoryByPrefix } from '@origintrail-official/dkg-storage';
 // SPDX-License-Identifier: Apache-2.0
+import { readGraphInventory, readGraphInventoryByPrefix } from '@origintrail-official/dkg-storage';
 
 import { isSparqlUpdateOperation } from '@origintrail-official/dkg-core';
 import {
@@ -206,13 +206,14 @@ export function createMutationObservedStore(
     // This wrapper changes mutation-side cache state but not graph visibility,
     // so forwarding the direct inner capability preserves the same public
     // boundary while keeping the responder's identity-stable catalog path live.
+    acquireSortedGraphInventory: sortedSource?.acquireSortedGraphInventory
+      ? (options) => sortedSource.acquireSortedGraphInventory!(options)
+      : undefined,
     listGraphsSorted: sortedSource
       ? (options) => sortedSource.listGraphsSorted(options)
       : undefined,
     listGraphsByPrefix(prefix, options) {
-      return innerStore.listGraphsByPrefix
-        ? innerStore.listGraphsByPrefix(prefix, options)
-        : innerStore.listGraphs(options).then((graphs) => graphs.filter((graph) => graph.startsWith(prefix)));
+      return readGraphInventoryByPrefix(innerStore, prefix, options).then(inventory => [...inventory.graphs]);
     },
     deleteBySubjectPrefix(graphUri, prefix, options) {
       return invalidateAfterMutation(

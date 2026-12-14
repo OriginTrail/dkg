@@ -1,3 +1,4 @@
+import { readGraphInventoryByPrefix } from '@origintrail-official/dkg-storage';
 // SPDX-License-Identifier: Apache-2.0
 /**
  * Context-graph resolution subsystem extracted from dkg-agent.ts as a mixin
@@ -601,9 +602,7 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
     // declaration-only discoveries. Advisory + fail-safe: callers
     // (`probeContextGraphWritePreflight`) treat a failure as UNKNOWN, never a
     // hard deny.
-    const cgGraphs = this.store.listGraphsByPrefix
-      ? await this.store.listGraphsByPrefix(prefix, { signal: options.signal })
-      : (await this.store.listGraphs({ signal: options.signal })).filter((g) => g.startsWith(prefix));
+    const cgGraphs = (await readGraphInventoryByPrefix(this.store, prefix, { signal: options.signal })).graphs;
     return cgGraphs.some(
       (g) => !g.endsWith('/_meta') && !g.endsWith('/_shared_memory_meta'),
     );
@@ -2324,9 +2323,7 @@ export class ContextGraphResolveMethods extends DKGAgentBase {
 
     const storedRead = await withBudget(
       async (signal) => {
-        const graphs = this.store.listGraphsByPrefix
-          ? await this.store.listGraphsByPrefix(prefix, { signal })
-          : (await this.store.listGraphs({ signal })).filter((graph) => graph.startsWith(prefix));
+        const graphs = (await readGraphInventoryByPrefix(this.store, prefix, { signal })).graphs;
         const contextGraphs = new Set<string>();
         for (const graph of graphs) {
           const rest = graph.slice(prefix.length);

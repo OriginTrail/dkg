@@ -55,7 +55,7 @@ export function synchronousShareFailureDecision(error: unknown, context: Promote
     switch (state) {
       case 'pending': case 'admission-unconfirmed': case 'unobserved': case 'unavailable':
         partialDisposition = 'respond';
-        failure = { status: 503, headers: { ...failure.headers, 'Retry-After': '1' },
+        failure = { ...failure, status: 503, headers: { ...failure.headers, 'Retry-After': '1' },
           body: { ...body, code: body.code ?? (state === 'unavailable' ? 'SHARE_RECOVERY_UNAVAILABLE' : 'SHARE_RECOVERY_PENDING'),
             error: sanitizeRpcMessage(String(body.error ?? error.message)), retryable: true } };
         break;

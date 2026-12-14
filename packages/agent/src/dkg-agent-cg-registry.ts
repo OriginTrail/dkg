@@ -1,3 +1,4 @@
+import { readGraphInventoryByPrefix } from '@origintrail-official/dkg-storage';
 // SPDX-License-Identifier: Apache-2.0
 
 /**
@@ -2546,7 +2547,5 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
 }
 
 async function listGraphsByPrefix(store: TripleStore, prefix: string): Promise<string[]> {
-  return store.listGraphsByPrefix
-    ? store.listGraphsByPrefix(prefix)
-    : (await store.listGraphs()).filter((graph) => graph.startsWith(prefix));
+  return [...(await readGraphInventoryByPrefix(store, prefix)).graphs];
 }

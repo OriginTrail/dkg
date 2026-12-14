@@ -1,4 +1,5 @@
-import { filterGraphInventory, readGraphInventory, readGraphInventoryByPrefix, type MeasuredGraphInventory } from './graph-inventory-materialization.js';
+import { acquireSortedGraphInventory } from './sorted-graph-inventory.js';
+import { acquireGraphInventory, measureGraphInventory, filterGraphInventory, boundGraphInventory, type MeasuredGraphInventory } from './graph-inventory-materialization.js';
 import { composeGraphEnumerationVisibility } from './graph-enumeration-visibility.js';
 import { parseIntTerm, stripIri, stripLiteral } from "./changelog-terms.js";
 import type { AtomicAssetReplacement } from './atomic-asset-group.js';
@@ -583,8 +584,11 @@ export class ChangelogStore implements TripleStoreDecorator, ChangelogReader, So
   }
 
   async listGraphsSorted(options?: QueryOptions): Promise<SortedGraphCatalog> {
-    // Explicitly project here because this boundary owns reserved-graph visibility.
-    return this.visibleSortedGraphs.project(await loadSortedGraphCatalog(this.inner, options));
+    return loadSortedGraphCatalog(this, options);
+  }
+
+  async acquireSortedGraphInventory(options?: QueryOptions): Promise<MeasuredGraphInventory<SortedGraphCatalog>> {
+    return measureGraphInventory(this.visibleSortedGraphs.project((await acquireSortedGraphInventory(this.inner, options)).graphs));
   }
 
   async listGraphsByPrefix(prefix: string, options?: QueryOptions): Promise<string[]> {
@@ -592,18 +596,13 @@ export class ChangelogStore implements TripleStoreDecorator, ChangelogReader, So
   }
 
   async readGraphInventory(prefix: string | undefined, options?: QueryOptions): Promise<MeasuredGraphInventory> {
-    const inventory = prefix === undefined ? await readGraphInventory(this.inner, options) : await readGraphInventoryByPrefix(this.inner, prefix, options);
-    return filterGraphInventory(inventory, g => !this.reservedGuard.isReservedGraph(g));
+    const visible = filterGraphInventory(await acquireGraphInventory(this.inner, prefix, options), g => !this.reservedGuard.isReservedGraph(g));
+    return boundGraphInventory(visible, options);
   }
 
   async countQuads(graphUri?: string, options?: QueryOptions): Promise<number> {
-    // Deliberate passthrough: unlike listGraphs()/hasGraph(), counting is NOT
-    // masked, so countQuads() (no arg) and query() include marker quads. The
-    // reserved-plane-invisible contract covers enumeration only. No current
-    // caller counts for accounting that must exclude the reserved plane; the
-    // total-triples telemetry (metrics-queries.ts) will drift by the marker
-    // count when enabled — exclude urn:dkg:changelog there alongside the PR2
-    // enable-path wiring.
+    // Counts include the reserved plane; accounting callers exclude its graph
+    // explicitly. Enumeration visibility does not change this storage contract.
     return this.inner.countQuads(graphUri, options);
   }
 
