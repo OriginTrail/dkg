@@ -31,8 +31,8 @@ import type { ReadGraphStateMirror, ReadGraphStateRow } from './state.js';
  */
 export class ReadGraphLocks {
   private readonly tails = new Map<string, Promise<void>>();
-  /** How often each lock was asked for; never pruned, so it only grows. */
-  private readonly requests = new Map<string, number>();
+  /** Only active optimistic reads retain bookkeeping for a graph. */
+  private readonly observations = new Map<string, Set<{ overlapped: boolean }>>();
 
   async withLocks<T>(readGraphs: Iterable<string>, work: () => Promise<T>): Promise<T> {
     const order = [...new Set(readGraphs)].sort(compareCodePoint);
@@ -51,16 +51,29 @@ export class ReadGraphLocks {
   }
 
   /**
-   * How many times the lock of a read graph has been asked for in this
-   * process, counted when it is asked for. Work that ran while the lock was
-   * free at its start and its end, with the same count, overlapped no holder.
+   * Observe work without taking its lock. A held or queued lock skips work;
+   * any request during work invalidates its result, even if it finishes first.
+   * Each observation owns its bookkeeping until work settles, including throws.
    */
-  turns(readGraph: string): number {
-    return this.requests.get(readGraph) ?? 0;
+  async observe<T>(readGraph: string, work: () => Promise<T>): Promise<
+    { readonly overlapped: true } | { readonly overlapped: false; readonly value: T }
+  > {
+    if (this.isLocked(readGraph)) return { overlapped: true };
+    let active = this.observations.get(readGraph);
+    if (!active) this.observations.set(readGraph, active = new Set());
+    const observation = { overlapped: false };
+    active.add(observation);
+    try {
+      const value = await work();
+      return observation.overlapped ? { overlapped: true } : { overlapped: false, value };
+    } finally {
+      active.delete(observation);
+      if (active.size === 0) this.observations.delete(readGraph);
+    }
   }
 
   private async acquire(readGraph: string): Promise<() => void> {
-    this.requests.set(readGraph, this.turns(readGraph) + 1);
+    for (const observation of this.observations.get(readGraph) ?? []) observation.overlapped = true;
     const previous = this.tails.get(readGraph) ?? Promise.resolve();
     let release!: () => void;
     const held = new Promise<void>((done) => { release = done; });

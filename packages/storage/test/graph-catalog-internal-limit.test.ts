@@ -14,6 +14,7 @@ import {
   loadSortedGraphCatalog,
   readGraphInventory,
   readGraphInventoryByPrefix,
+  readStoreInternalLimit,
   resolveSharedMemoryReadGraphs,
   storeGraphCatalogMaxBytes,
   type QueryOptions,
@@ -45,6 +46,23 @@ function thrown(run: () => unknown): unknown {
 }
 
 describe('the internal graph catalog ceiling', () => {
+  it('normalizes complete and serialized partial limits without exposing unsafe diagnostic fields', () => {
+    expect(readStoreInternalLimit(new StoreInternalLimitError('CATALOG_LIMIT', 10, 20)))
+      .toEqual({ limitName: 'CATALOG_LIMIT', limitBytes: 10, actualBytes: 20 });
+    expect(readStoreInternalLimit({ code: 'STORE_INTERNAL_LIMIT' })).toEqual({ limitName: 'unknown' });
+    expect(readStoreInternalLimit({ code: 'STORE_INTERNAL_LIMIT', limitName: 'secret\nvalue', limitBytes: -1, actualBytes: Infinity }))
+      .toEqual({ limitName: 'unknown' });
+    expect(readStoreInternalLimit({ code: 'STORE_BUSY', limitName: 'CATALOG_LIMIT' })).toBeNull();
+    expect(readStoreInternalLimit(null)).toBeNull();
+  });
+
+  it('contains hostile error getters while preserving independently readable fields', () => {
+    expect(readStoreInternalLimit(new Proxy({}, { get: () => { throw new Error('unreadable'); } }))).toBeNull();
+    expect(readStoreInternalLimit({ code: 'STORE_INTERNAL_LIMIT',
+      get limitName() { throw new Error('private detail'); }, limitBytes: 123, actualBytes: 456,
+    })).toEqual({ limitName: 'unknown', limitBytes: 123, actualBytes: 456 });
+  });
+
   it('defaults to 256 MiB and takes a positive integer from the environment', () => {
     expect(storeGraphCatalogMaxBytes()).toBe(256 * 1024 * 1024);
     setCeiling(4096);
@@ -207,6 +225,32 @@ describe('a caller pays for, and is bounded by, what it receives', () => {
     vi.unstubAllEnvs();
     await expect(readGraphInventoryByPrefix(ignoring, `${CG}small/`))
       .resolves.toEqual({ graphs: [match], materializedBytes: bytes([match]) });
+  });
+
+  it.each([true, false])('classifies enforced complete-inventory limits before caller limits (measured adapter=%s)', async measured => {
+    setCeiling(64);
+    let graphs = ['urn:' + 'a'.repeat(100)];
+    const read = vi.fn(async (options?: QueryOptions) => {
+      const actual = bytes(graphs);
+      if (options?.maxResponseBytes !== undefined && actual > options.maxResponseBytes) {
+        throw new StoreResponseTooLargeError(options.maxResponseBytes, actual);
+      }
+      return { graphs, materializedBytes: actual };
+    });
+    const adapter = {
+      listGraphs: async (options?: QueryOptions) => (await read(options)).graphs,
+      ...(measured ? { readGraphInventory: async (_prefix: string | undefined, options?: QueryOptions) => read(options) } : {}),
+    } as unknown as TripleStore;
+    await expect(readGraphInventory(adapter, { maxResponseBytes: 16 })).rejects.toMatchObject({
+      code: 'STORE_INTERNAL_LIMIT', limitName: STORE_GRAPH_CATALOG_LIMIT_NAME, limitBytes: 64, actualBytes: bytes(graphs),
+    });
+    graphs = ['urn:' + 'a'.repeat(24)];
+    expect(bytes(graphs)).toBeGreaterThan(16);
+    expect(bytes(graphs)).toBeLessThan(64);
+    await expect(readGraphInventory(adapter, { maxResponseBytes: 16 })).rejects.toMatchObject({
+      code: 'STORE_RESPONSE_TOO_LARGE', maxBytes: 16,
+    });
+    expect(read.mock.calls.map(([options]) => options?.maxResponseBytes)).toEqual([64, 64]);
   });
 
   it("bounds what a store's own inventory and prefix reads return, whatever it did with byte options", async () => {

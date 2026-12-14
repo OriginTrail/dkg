@@ -36,6 +36,7 @@ import {
   '../src/rfc64/finalized-private-placement-repair-store-v1.js';
 import { authorSealV1 } from './support/rfc64-local-catalog-repair-fixture.js';
 import { openInventoryV1 } from '../src/rfc64/inventory-v1/index.js';
+import { INVENTORY_V1_DOWNGRADE_V7_TO_V6_SQL, INVENTORY_V1_USER_VERSION } from '../src/rfc64/inventory-v1/sql.js';
 
 const owners: Rfc64SwmCatalogProjectionOwnerV1[] = [];
 const roots: string[] = [];
@@ -268,11 +269,12 @@ it('upgrades the prior exact v5 schema while retaining canonical owed rows', asy
   const store = await openStore(dataDir); await store.put(repair); inventories.pop()!.close();
   const path = join(dataDir, 'rfc64-sync', 'inventory-v1.sqlite3');
   const old = new DatabaseSync(path);
+  old.exec(INVENTORY_V1_DOWNGRADE_V7_TO_V6_SQL);
   old.exec('DROP TABLE rfc64_private_placement_failures_v1; PRAGMA user_version = 5'); old.close();
   const upgraded = await openStore(dataDir);
   expect(upgraded.list()).toEqual([repair]); expect(upgraded.readFailure(repair)).toBeNull();
   upgraded.writeFailure(repair, failure); inventories.pop()!.close();
-  const read = new DatabaseSync(path); expect(read.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: 6 }); read.close();
+  const read = new DatabaseSync(path); expect(read.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: INVENTORY_V1_USER_VERSION }); read.close();
   const reopened = await openStore(dataDir); expect(reopened.readFailure(repair)).toEqual(failure);
 });
 

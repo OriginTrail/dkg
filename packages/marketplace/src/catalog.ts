@@ -31,15 +31,23 @@ interface Offers {
 
 const offerKey = (o: { seller: bigint; serviceId: string }) => `${o.seller}:${o.serviceId}`;
 
-/** This and the next epoch's offers of sellers in the sharding table: the router keeps one per seller, service and epoch, the newest. */
+/** The offers in `epochs` of sellers in the sharding table: the router keeps one per seller, service and epoch, the newest. */
+export async function liveOffers(gateway: Gateway, epochs: number[]): Promise<Offer[]> {
+  const members = new Map<bigint, boolean>();
+  const live: Offer[] = [];
+  for (const o of await gateway.router.offersOf(epochs)) {
+    if (!members.has(o.seller)) members.set(o.seller, await gateway.chain.isShardingTableMember(o.seller));
+    if (members.get(o.seller)) live.push(o);
+  }
+  return live;
+}
+
+/** This and the next epoch's offers of sellers in the sharding table. */
 async function offersNow(gateway: Gateway): Promise<Offers> {
   const { epoch } = await gateway.chain.getEpochTimes();
-  const members = new Map<bigint, boolean>();
   const current = new Map<string, Offer>();
   const next = new Map<string, Offer>();
-  for (const o of await gateway.router.offersOf([epoch, epoch + 1])) {
-    if (!members.has(o.seller)) members.set(o.seller, await gateway.chain.isShardingTableMember(o.seller));
-    if (!members.get(o.seller)) continue;
+  for (const o of await liveOffers(gateway, [epoch, epoch + 1])) {
     if (o.epoch === epoch) current.set(offerKey(o), o);
     else if (o.epoch === epoch + 1) next.set(offerKey(o), o);
   }

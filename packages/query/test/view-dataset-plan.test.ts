@@ -222,11 +222,11 @@ describe('the dataset of a merged query', () => {
   };
 
   it('sets the read graph as the default graph, and named graphs only when given', () => {
-    expect(withMergedViewDataset(scope('SELECT ?s WHERE { ?s ?p ?o }'), VM, []).source)
+    expect(withMergedViewDataset(scope('SELECT ?s WHERE { ?s ?p ?o }'), VM, []).value.source)
       .toBe(`SELECT ?s FROM <${VM}> WHERE { ?s ?p ?o }`);
     const withNamed = withMergedViewDataset(scope('SELECT ?g WHERE { ?s ?p ?o GRAPH ?g { ?s ?q ?x } }'), VM, ['urn:g:1', 'urn:g:2']);
-    expect(withNamed.source).toContain(`FROM <${VM}>`);
-    expect(withNamed.source).toContain('FROM NAMED <urn:g:1> FROM NAMED <urn:g:2>');
-    expect(withNamed.hasDatasetClause).toBe(true);
+    expect(withNamed.value.source).toContain(`FROM <${VM}>`);
+    expect(withNamed.value.source).toContain('FROM NAMED <urn:g:1> FROM NAMED <urn:g:2>');
+    expect(withNamed.value.hasDatasetClause).toBe(true);
   });
 });
