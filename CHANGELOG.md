@@ -75,7 +75,8 @@ All notable changes to the DKG V10 node are documented here. The format is based
   batch that times out at the store is sent again, with fewer graphs or
   triples, up to four times in all before the job fails. On a SPARQL
   endpoint that may still apply a request after its deadline, only a batch
-  it never received is sent again.
+  it never received is sent again, and a build whose copy it may still
+  apply starts over.
 
 ## [10.2.0] - 2026-12-13
 

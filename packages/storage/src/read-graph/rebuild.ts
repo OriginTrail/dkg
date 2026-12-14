@@ -30,7 +30,9 @@
  * A build records how far it copied, and a later build of the same row goes
  * on from there without emptying the read graph again (`./build-progress.ts`).
  * A batch the store times out on is sent again, halved, after a wait, where
- * nothing of the first send can land after the batches that follow it.
+ * nothing of the first send can land after the batches that follow it. A copy
+ * whose outcome is unknown where it can land later marks the row dirty, so the
+ * next build starts over.
  */
 
 import { ReadGraphLifecycle, ReadGraphJobError, sameReadGraphRow } from './lifecycle.js';
@@ -56,6 +58,7 @@ import {
 import { listReadGraphMemberGraphs, type ReadGraphMemberGraphs } from './member-listing.js';
 import { matchesGraphNameTest, readGraphMembership, type GraphNameTest } from './membership.js';
 import { readGraphLayerOf } from './read-graph-store.js';
+import { markReadGraphDirtyUnderLock } from './dirty-mark.js';
 import { noteUnstoredReadGraphMark, readGraphMarkJournalIds } from './mark-journal.js';
 import { isHeldReadGraph } from './working-memory-hold.js';
 import { isReadGraphSnapshotImportHeld } from './snapshot-import-state.js';
@@ -467,8 +470,14 @@ class ReadGraphJob extends ReadGraphLifecycle {
     for (let at = 0, attempt = 1; at < graphs.length;) {
       const chunk = graphs.slice(at, at + next);
       const began = performance.now();
+      const send = () => this.send(readGraphBackfillBatch(this.readGraph, fence, chunk)).catch(async (error: unknown) => {
+        // An engine that runs requests side by side may still apply a copy whose outcome is unknown, from the snapshot
+        // it read, after a later write took a triple out: what the build kept is then no base to go on from.
+        if (!this.serialUpdates && !isStoreOperationNotStarted(error, 'update')) await this.markUnknownCopyHeld(row);
+        throw error;
+      });
       try {
-        if (!(await this.batch(inService, () => this.send(readGraphBackfillBatch(this.readGraph, fence, chunk)), false))) return false;
+        if (!(await this.batch(inService, send, false))) return false;
       } catch (error) {
         if (!(await this.retries(error, attempt))) throw error;
         [attempt, next] = [attempt + 1, Math.max(1, Math.floor(chunk.length / 2))];
@@ -529,6 +538,16 @@ class ReadGraphJob extends ReadGraphLifecycle {
     } catch {
       this.context.signal?.throwIfAborted();
     }
+  }
+
+  /**
+   * After a copy whose outcome is unknown, mark the job's row dirty under the lock the caller holds, so no later build
+   * goes on from its progress: in the mirror first, then in the store, and in the journal when the store refuses
+   * (`./dirty-mark.ts`). Unlike a transition, a mark the store refuses leaves the mirror dirty.
+   */
+  private async markUnknownCopyHeld(row: ReadGraphStateRow): Promise<void> {
+    if (!sameReadGraphRow(this.runtime.mirror.get(this.readGraph), row)) return;
+    await markReadGraphDirtyUnderLock(this.runtime, this.maintenance, row, { source: 'storage.readGraphDirtyMark' });
   }
 
   /** Record a build's progress in a lock hold of its own, while the row is still the job's. */

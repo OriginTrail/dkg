@@ -318,26 +318,71 @@ describe('a read-graph build that goes on', () => {
     Object.defineProperty(adapter, 'readGraphCapabilities', { value: Object.freeze({ ...adapter.readGraphCapabilities, serialUpdates: false }) });
     const opened = await open(adapter);
     const { context, vm, order } = opened;
+    const batching = { ...BATCHING, batchAttempts: 3 };
     const sent: string[] = [];
-    // The next send of the third member graph times out, once.
-    let failure: StoreOperationTimeoutError | undefined = timeout('indeterminate');
+    // The sends of the third member graph time out, each with the next of these outcomes.
+    let failures = [timeout('not_started'), timeout('not_started'), timeout('not_started')];
     adapter.onUpdate = (sparql) => {
       const graphs = copiedGraphs(sparql);
       if (graphs === undefined) return;
       sent.push(...graphs);
-      const thrown = graphs.includes(order[2]!) ? failure : undefined;
-      if (thrown === undefined) return;
-      failure = undefined;
-      throw thrown;
+      if (graphs.includes(order[2]!) && failures.length > 0) throw failures.shift()!;
     };
-    // An answer lost on such an engine: the batch is not sent again, and the build stops.
-    await expect(buildReadGraph(context, vm)).rejects.toMatchObject({ code: 'STORE_OPERATION_TIMEOUT', outcome: 'indeterminate' });
-    expect(sent).toEqual(order.slice(0, 3));
+    // A request the store never started is sent again, up to the job's attempts; the build then stops, and the next
+    // goes on from its progress.
+    await expect(buildReadGraph({ ...context, batching }, vm)).rejects.toMatchObject({ code: 'STORE_OPERATION_TIMEOUT', outcome: 'not_started' });
+    expect(sent).toEqual([...order.slice(0, 2), order[2], order[2], order[2]]);
     sent.length = 0;
-    failure = timeout('not_started');
-    expect(await buildReadGraph(context, vm)).toMatchObject({ outcome: 'done', resumed: 2 });
-    expect(sent).toEqual([order[2], ...order.slice(2)]);
+    // An answer lost on such an engine: the batch is not sent again, and the build stops.
+    failures = [timeout('indeterminate')];
+    await expect(buildReadGraph({ ...context, batching }, vm)).rejects.toMatchObject({ code: 'STORE_OPERATION_TIMEOUT', outcome: 'indeterminate' });
+    expect(sent).toEqual([order[2]]);
+    sent.length = 0;
+    // That batch may still land, after any later write: the next build starts over.
+    const result = await buildReadGraph({ ...context, batching }, vm);
+    expect(result).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+    expect(result.resumed).toBeUndefined();
+    expect(sent).toEqual(order);
     await expectUnion(adapter, opened.layer, opened.store, opened.fixture, vm);
+  });
+
+  it('starts over after a copy whose outcome is unknown, which lands from an older snapshot past a later write', async () => {
+    for (const mark of ['stored', 'refused'] as const) {
+      const adapter = new HookedStore();
+      Object.defineProperty(adapter, 'readGraphCapabilities', { value: Object.freeze({ ...adapter.readGraphCapabilities, serialUpdates: false }) });
+      const opened = await open(adapter);
+      const { context, dataDir, fixture, vm, order, extra, wholeVm } = opened;
+      // A triple only the fourth member graph holds.
+      const at = [...fixture.graphs, ...extra].indexOf(order[3]!);
+      const only = q(`urn:s:${at}`, `"v${at}"`, order[3]!);
+      // The copy of the fourth member graph times out with its outcome unknown; the store refuses the dirty mark that
+      // follows when `mark` says so.
+      let copies = 0;
+      let refuse = false;
+      adapter.onUpdate = (sparql) => {
+        if (refuse) throw new Error('connection reset');
+        if (copiedGraphs(sparql) === undefined || (copies += 1) !== 4) return;
+        refuse = mark === 'refused';
+        throw timeout('indeterminate');
+      };
+      await expect(buildReadGraph(context, vm), mark).rejects.toMatchObject({ outcome: 'indeterminate' });
+      adapter.onUpdate = undefined;
+      // A write takes the triple out of its member graph; then the copy lands, with the triple it read before.
+      await opened.store.delete([only]);
+      await adapter.insert([{ ...only, graph: wholeVm }]);
+      // The next build in this process, or in the next one.
+      let next = { layer: opened.layer, store: opened.store };
+      if (mark === 'refused') {
+        next = restart(adapter);
+        await startReadGraphs(next.store, { dataDir, maintains: (key) => key.scope.contextGraphId === fixture.contextGraphId });
+      }
+      const sent = watchCopies(adapter);
+      const result = await buildReadGraph({ store: next.store, dataDir, batching: BATCHING }, vm);
+      expect(result, mark).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+      expect(result.resumed, mark).toBeUndefined();
+      expect(sent, mark).toEqual(order);
+      await expectUnion(adapter, next.layer, next.store, fixture, vm);
+    }
   });
 
   it('sends a drop batch the store timed out on again, with half as many triples', async () => {
