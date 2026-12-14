@@ -6,7 +6,10 @@
  */
 import { describe, expect, it } from 'vitest';
 import { AuthorNotContextGraphPublisherError } from '@origintrail-official/dkg-publisher';
-import { respondAuthorNotContextGraphPublisher } from '../src/daemon/routes/knowledge-assets-error-mapping.js';
+import {
+  respondAsyncVmPublishError,
+  respondAuthorNotContextGraphPublisher,
+} from '../src/daemon/routes/knowledge-assets-error-mapping.js';
 
 const AUTHOR = '0x8ba1f109551bD432803012645Ac136ddd64DBA72';
 
@@ -54,5 +57,14 @@ describe('respondAuthorNotContextGraphPublisher', () => {
     expect(respondAuthorNotContextGraphPublisher(res, new Error('boom'))).toBe(false);
     expect(respondAuthorNotContextGraphPublisher(res, undefined)).toBe(false);
     expect(record.status).toBe(0);
+  });
+
+  it('answers 403 from the async publish route, before and after enqueue', () => {
+    for (const phase of ['pre-enqueue', 'enqueue'] as const) {
+      const { record, res } = fakeResponse();
+      respondAsyncVmPublishError(res, new AuthorNotContextGraphPublisherError(42n, AUTHOR), phase);
+      expect(record.status).toBe(403);
+      expect(JSON.parse(record.body).code).toBe('AUTHOR_NOT_CONTEXT_GRAPH_PUBLISHER');
+    }
   });
 });
