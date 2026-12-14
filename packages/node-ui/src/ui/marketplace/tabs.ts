@@ -1,7 +1,10 @@
-// The marketplace section's centre tabs and their deep-link paths.
+// The marketplace section's centre tabs and their deep-link paths. Overview is
+// the section's own page, at its root; Plans and Operate hold sub-pages
+// (subpages.ts), which are tabs inside the page rather than centre tabs.
 
 export const MARKETPLACE_TABS = {
-  browse: { id: 'marketplace', label: 'NeuroSymbolic Marketplace', path: '/marketplace' },
+  overview: { id: 'marketplace', label: 'NS Marketplace', path: '/marketplace' },
+  browse: { id: 'marketplace-browse', label: 'Browse', path: '/marketplace/browse' },
   plans: { id: 'marketplace-plans', label: 'Plans', path: '/marketplace/plans' },
   access: { id: 'marketplace-access', label: 'Access', path: '/marketplace/access' },
   operate: { id: 'marketplace-operate', label: 'Operate', path: '/marketplace/operate' },

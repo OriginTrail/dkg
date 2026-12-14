@@ -49,6 +49,7 @@ import {
 import type { WorkspacePublicSnapshotStore } from './workspace-snapshot-store.js';
 import { workspacePublicQuadsDigest } from './workspace-snapshot-store.js';
 import { resolveWorkspaceEncryptionRequirement } from './workspace-encryption-policy.js';
+import { legacyApplyDeclineReason, type LegacyApplyDecision } from './legacy-apply-decision.js';
 import { AGENT_ENVELOPE_INVALID, admitAgentSigner, retryAgentEnvelopeWithRefreshedGate } from './swm-write-gate-refresh.js';
 import type { AdmissionMetadata, AgentEnvelopeVerdict, SwmAgentGateRefreshOracle } from './swm-write-gate-refresh.js';
 import { computeFlatKCRootV10 } from './merkle.js';
@@ -254,15 +255,15 @@ export class SharedMemoryHandler {
     contextGraphId: string,
   ) => Promise<boolean>;
   /**
-   * Authority gate for the legacy live SHARE materialization path. A caller
-   * that has handed one CG to an exact catalog must return false so ambient
-   * gossip/substrate delivery cannot race partial state ahead of that catalog.
-   * Omitted means legacy apply remains allowed for backward compatibility.
+   * Authority gate for the legacy live SHARE path: false for a CG handed to an
+   * exact catalog, so ambient delivery cannot race partial state ahead of it;
+   * `null` while the node cannot tell yet (`LegacyApplyDecision`). Omitted
+   * means legacy apply remains allowed for backward compatibility.
    */
   private readonly legacyApplyAllowedOracle?: (
     contextGraphId: string,
     subGraphName: string | null,
-  ) => boolean | Promise<boolean>;
+  ) => LegacyApplyDecision | Promise<LegacyApplyDecision>;
   private readonly resolveDurableRootAtomicCompanion?: DurableRootAtomicCompanionResolver;
   private readonly markContextGraphMetaDirtyFromQuads?: (quads: readonly Quad[]) => void;
   /**
@@ -406,13 +407,13 @@ export class SharedMemoryHandler {
         contextGraphId: string,
       ) => Promise<boolean>;
       /**
-       * Return false when another authoritative synchronization rail owns this
-       * CG. The validated wire is declined permanently and is not materialized.
+       * False when another authoritative rail owns this CG: the wire is declined
+       * for good. `null` declines it for now (`LegacyApplyDecision`).
        */
       legacyApplyAllowedOracle?: (
         contextGraphId: string,
         subGraphName: string | null,
-      ) => boolean | Promise<boolean>;
+      ) => LegacyApplyDecision | Promise<LegacyApplyDecision>;
       resolveDurableRootAtomicCompanion?: DurableRootAtomicCompanionResolver;
       markContextGraphMetaDirtyFromQuads?: (quads: readonly Quad[]) => void;
       /**
@@ -990,11 +991,11 @@ export class SharedMemoryHandler {
         ?? decoded.senderKeyMessage?.subGraphName
         ?? decoded.encryptedPayload?.subGraphName
         ?? null;
-      if (
-        this.legacyApplyAllowedOracle !== undefined
-        && !await this.legacyApplyAllowedOracle(contextGraphId, encodedSubGraphName)
-      ) {
-        return this.declineNonAuthoritativeLegacyApply(contextGraphId, encodedSubGraphName, ctx);
+      // Still undecrypted, a write the gate declines for now can be offered again.
+      const encodedScopeApply = this.legacyApplyAllowedOracle === undefined
+        || await this.legacyApplyAllowedOracle(contextGraphId, encodedSubGraphName);
+      if (encodedScopeApply !== true) {
+        return this.declineNonAuthoritativeLegacyApply(contextGraphId, encodedSubGraphName, ctx, encodedScopeApply === null);
       }
 
       // One inbound envelope must be judged from one projected metadata read.
@@ -1191,12 +1192,11 @@ export class SharedMemoryHandler {
   }
 
   private declineNonAuthoritativeLegacyApply(contextGraphId: string, subGraphName: string | null,
-    ctx: OperationContext,
+    ctx: OperationContext, pending = false,
   ): SharedMemoryApplyOutcome {
-    const scope = subGraphName === null ? 'root scope' : `subgraph "${subGraphName}"`;
-    const reason = `legacy SWM apply is not authoritative for ${scope} of context graph "${contextGraphId}"`;
+    const reason = legacyApplyDeclineReason(contextGraphId, subGraphName, pending);
     this.log.debug(ctx, `SWM write declined: ${reason}`);
-    return { applied: false, reason, retryable: false };
+    return { applied: false, reason, retryable: pending };
   }
 
   private failedWorkspaceApply(ctx: OperationContext, err: unknown,

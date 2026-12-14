@@ -59,6 +59,11 @@ export class SharedMemoryGossipAuthorityRead {
     return this.#read.run(check);
   }
 
+  /** The member intent this check started for has been withdrawn. */
+  subscriptionWithdrawn(): boolean {
+    return this.#subscribedAtCheck && !this.memberSubscribed();
+  }
+
   /**
    * Call with the check's result. True when the check said "no" because a
    * chain read got no answer: the graph is then queued to be asked again and
@@ -82,12 +87,11 @@ export class SharedMemoryGossipAuthorityRead {
       recheck.settle(this.contextGraphId);
       return false;
     }
-    const subscribed = this.#subscribedAtCheck;
     const unansweredChecks = recheck.defer(this.contextGraphId, () => {
       // The repeat stands in for this pass. A member subscription that was
       // withdrawn since the check began has nothing left to decide, so the
       // graph is settled: a later subscription starts counting from one.
-      if (subscribed && !this.memberSubscribed()) {
+      if (this.subscriptionWithdrawn()) {
         recheck.settle(this.contextGraphId);
         return;
       }
