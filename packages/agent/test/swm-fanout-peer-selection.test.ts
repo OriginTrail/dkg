@@ -205,6 +205,7 @@ function fakeTopUpAgent(input: {
       onAck: vi.fn(),
       dropPeer: vi.fn(),
       rearmWatchdog: input.rearmWatchdog ?? vi.fn(),
+      declinedForNowNoter: vi.fn(() => vi.fn()),
     },
     selectSwmFanoutPeersForActiveShare: (selectionInput: SelectSwmFanoutPeersInput) => (
       input.selector.select({ ...selectionInput, now: input.now })

@@ -31,6 +31,32 @@ describe('store response-size error contract', () => {
 });
 
 describe('OxigraphStore query result contract', () => {
+  it('preserves special variable names as own columns and includes them in the response limit', async () => {
+    const store = new OxigraphStore();
+    const sparql = 'SELECT ("prototype column" AS ?__proto__) (<urn:constructor> AS ?constructor) ("ordinary" AS ?value) WHERE {}';
+    const expected = { type: 'bindings', bindings: [{
+      ['__proto__']: '"prototype column"', constructor: 'urn:constructor', value: '"ordinary"',
+    }] };
+    const size = Buffer.byteLength(JSON.stringify(expected), 'utf8');
+    try {
+      const result = await store.query(sparql, { maxResponseBytes: size });
+      expect(result).toEqual(expected);
+      if (result.type !== 'bindings') throw new Error('Expected SELECT result');
+      const row = result.bindings[0];
+      expect(Object.getPrototypeOf(row)).toBe(Object.prototype);
+      expect(Object.hasOwn(row, '__proto__')).toBe(true);
+      expect(Object.getOwnPropertyDescriptor(row, '__proto__')).toMatchObject({
+        enumerable: true, writable: true, configurable: true,
+      });
+      expect(JSON.parse(JSON.stringify(result))).toEqual(expected);
+      await expect(store.query(sparql, { maxResponseBytes: size - 1 })).rejects.toMatchObject({
+        code: 'STORE_RESPONSE_TOO_LARGE', maxBytes: size - 1, actualBytes: size,
+      });
+    } finally {
+      await store.close();
+    }
+  });
+
   it('bounds native string results as an empty binding envelope', async () => {
     const store = new OxigraphStore();
     const native = (store as unknown as {

@@ -25,6 +25,22 @@ export type ExactDurableFetchDisposition = 'found' | 'clean-absent' | 'incomplet
  */
 export type ExactAssetResponderCapability = 'legacy-filter-unsupported';
 
+/**
+ * How an exact exchange stopped early once the responder had begun to answer
+ * it: a phase returned at its deadline, or with only the prefix it had accepted
+ * when its transport broke (`phase-timed-out`), or a phase's transport failed
+ * outright after the responder had answered it or an earlier phase
+ * (`transport-failed`). It describes how the transfer ended, not what it
+ * delivered. Cancellation (a superseded target included), a local budget
+ * yield, a denial and a responder that never answered are not interruptions.
+ */
+export type ExactExchangeInterruption = 'phase-timed-out' | 'transport-failed';
+
+/** Whether a returned phase shows the responder answering: rows, or a complete (possibly empty) answer. */
+export function exactPhaseAnswered(phase: SyncPageResult): boolean {
+  return phase.completed || phase.quads.length > 0 || phase.nextOffset > phase.resumedFromOffset;
+}
+
 export type ExactAssetFetchSessionPolicy =
   | Readonly<{
       kind: 'durable-materialization';
@@ -237,6 +253,13 @@ export function mergeExactAssetResponderCapability(
   current: ExactAssetResponderCapability | undefined,
   next: ExactAssetResponderCapability | undefined,
 ): ExactAssetResponderCapability | undefined {
+  return current ?? next;
+}
+
+export function mergeExactExchangeInterruption(
+  current: ExactExchangeInterruption | undefined,
+  next: ExactExchangeInterruption | undefined,
+): ExactExchangeInterruption | undefined {
   return current ?? next;
 }
 

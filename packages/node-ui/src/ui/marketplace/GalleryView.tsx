@@ -47,7 +47,7 @@ export function MarketplaceGalleryView(): React.ReactElement {
   const preview: Preview = { epoch: world.epoch, source: { kind: 'account', accountId: '7', discountBps: 1_000 }, value: world.current.value, valueTrac: world.current.valueTrac, cost: '4500000000000000000', costTrac: '4.5', discountBps: 1_000 };
   const source: SourceRequest = { kind: 'account', accountId: '7' };
   const confirming: Confirming = {
-    kind: 'fund', request: { epoch: world.epoch, source, services }, preview, plan: { services, source, renew: true, renewUntilEpoch: world.epoch + 6 },
+    kind: 'fund', request: { epoch: world.epoch, source, services }, preview, plan: { services, source, renew: true, renewUntilEpoch: world.epoch + 6 }, fromEpoch: world.epoch + 1,
   };
   const made: MadeKey = { ...world.keys[0], keyId: FIXTURE_SECRET.slice(0, 14), label: 'my-agent', spent: '0', reserved: '0', lastUsedAt: null, secret: FIXTURE_SECRET };
   const served = world.chat(world.labels[FIXTURE_IDS.qwen14b], FIXTURE_IDS.qwen14b).marketplace;

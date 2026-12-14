@@ -56,6 +56,7 @@ import {
   type InventoryV1QuarantineBoundary,
 } from '../src/rfc64/inventory-v1/lifecycle-adapter.js';
 import { createInventoryV1TestOpener } from '../src/rfc64/inventory-v1/open.js';
+import { runInventoryChildAtBoundary } from './_helpers/inventory-fault-child.js';
 
 const temporaryDirectories: string[] = [];
 const CHILD_FIXTURE = resolve(
@@ -549,40 +550,6 @@ async function collectChild(child: ChildProcessWithoutNullStreams): Promise<Chil
   });
 }
 
-async function waitForChildBoundary(
-  child: ChildProcessWithoutNullStreams,
-  boundary: InventoryV1QuarantineBoundary,
-): Promise<void> {
-  child.stdout.setEncoding('utf8');
-  child.stderr.setEncoding('utf8');
-  let stdout = '';
-  let stderr = '';
-  await new Promise<void>((resolveBoundary, rejectBoundary) => {
-    const timeout = setTimeout(() => {
-      rejectBoundary(new Error(
-        `child did not reach ${boundary}; stdout=${stdout} stderr=${stderr}`,
-      ));
-    }, 15_000);
-    child.stdout.on('data', (chunk: string) => {
-      stdout += chunk;
-      if (!stdout.includes(`BOUNDARY:${boundary}\n`)) return;
-      clearTimeout(timeout);
-      resolveBoundary();
-    });
-    child.stderr.on('data', (chunk: string) => { stderr += chunk; });
-    child.once('error', (error) => {
-      clearTimeout(timeout);
-      rejectBoundary(error);
-    });
-    child.once('exit', (code, signal) => {
-      clearTimeout(timeout);
-      rejectBoundary(new Error(
-        `child exited before ${boundary}: code=${code} signal=${signal} stderr=${stderr}`,
-      ));
-    });
-  });
-}
-
 async function killAtInventoryBoundary(
   dataDirectory: string,
   boundary: InventoryV1QuarantineBoundary,
@@ -594,15 +561,7 @@ async function killAtInventoryBoundary(
     DKG_RFC64_CHILD_TRACE: tracePath,
     ...extraEnvironment,
   });
-  await waitForChildBoundary(child, boundary);
-  const exitResult = new Promise<ChildResult>((resolveResult, rejectResult) => {
-    let stderr = '';
-    child.stderr.on('data', (chunk: Buffer | string) => { stderr += String(chunk); });
-    child.once('error', rejectResult);
-    child.once('exit', (code, signal) => resolveResult({ code, signal, stdout: '', stderr }));
-  });
-  child.kill('SIGKILL');
-  const result = await exitResult;
+  const result = await runInventoryChildAtBoundary(child, boundary);
   expect(result.code).toBeNull();
   expect(result.signal).toBe('SIGKILL');
   if (extraEnvironment.DKG_RFC64_CHILD_PROTECT_EVIDENCE === '1') {
@@ -2852,23 +2811,18 @@ describe.runIf(process.platform !== 'win32')('RFC-64 inventory v1 SQLite lifecyc
       DKG_RFC64_CHILD_BOUNDARY: 'target-exclusivity-proven',
       DKG_RFC64_CHILD_TRACE: tracePath,
     });
-    await waitForChildBoundary(holder, 'target-exclusivity-proven');
-    const targetBefore = fileOracle(path);
-    const namespaceBefore = readdirSync(dirname(path)).sort();
-    expect(await runContender(dataDirectory)).toEqual({
-      directLease: 'BUSY',
-      targetTransaction: 'FREE',
-      lease: 'BUSY',
+    const holderExit = await runInventoryChildAtBoundary(holder, 'target-exclusivity-proven', async () => {
+      const targetBefore = fileOracle(path);
+      const namespaceBefore = readdirSync(dirname(path)).sort();
+      expect(await runContender(dataDirectory)).toEqual({
+        directLease: 'BUSY',
+        targetTransaction: 'FREE',
+        lease: 'BUSY',
+      });
+      expect(fileOracle(path)).toEqual(targetBefore);
+      expect(readdirSync(dirname(path)).sort()).toEqual(namespaceBefore);
     });
-    expect(fileOracle(path)).toEqual(targetBefore);
-    expect(readdirSync(dirname(path)).sort()).toEqual(namespaceBefore);
-
-    const holderExitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
-      (resolveExit) => holder.once('exit', (code, signal) => resolveExit({ code, signal })),
-    );
-    holder.kill('SIGKILL');
-    const holderExit = await holderExitPromise;
-    expect(holderExit).toEqual({ code: null, signal: 'SIGKILL' });
+    expect(holderExit).toMatchObject({ code: null, signal: 'SIGKILL' });
     expect(await runContender(dataDirectory)).toEqual({
       directLease: 'OPEN',
       targetTransaction: 'FREE',
