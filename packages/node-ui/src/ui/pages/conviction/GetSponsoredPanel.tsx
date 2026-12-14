@@ -179,7 +179,7 @@ function presentCheck(
 }
 
 /**
- * S6 — Edge "get added to a PCA" panel. Share operational wallets with a PCA
+ * S6 — Edge Node "get added to a PCA" panel. Share operational wallets with a PCA
  * owner, fund their native gas (the PCA covers TRAC, never gas — faucet CTA
  * testnet-only), and track approval against the owner-provided PCA id. Ready =
  * ≥1 wallet approved AND gas-funded → publish.

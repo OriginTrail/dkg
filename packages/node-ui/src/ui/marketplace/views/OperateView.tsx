@@ -1,7 +1,7 @@
 // Operate: selling. First what selling needs (the start-selling checklist,
 // folded once the node sells), then the sub-pages: Services (with Add a
-// service), Earnings, Landing and Wallets. An Edge node is told it can buy but
-// not sell; a Core node that does not sell yet gets the checklist and the way
+// service), Earnings, Landing and Wallets. An Edge Node is told it can buy but
+// not sell; a Core Node that does not sell yet gets the checklist and the way
 // to add its first service. A node without the checklist route is told that
 // these need a newer node, unless it has no marketplace routes at all.
 import React, { useState } from 'react';

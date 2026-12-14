@@ -1,5 +1,5 @@
 // A seller's page: its own name and number, whether it answers, what makes
-// it a Core node (profile, sharding table, stake), its operator fee and stake
+// it a Core Node (profile, sharding table, stake), its operator fee and stake
 // factor, what it offers this epoch with where each price stands against the
 // other sellers' of that service, and the value it served by epoch.
 import React from 'react';

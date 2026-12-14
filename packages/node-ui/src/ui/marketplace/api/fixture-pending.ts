@@ -549,7 +549,7 @@ export function pendingAnswer(scenario: FixtureScenario, memory: FixtureMemory, 
       memory.seller.services.set(svc.serviceId, next);
       return ok(offeringOf(next));
     }
-    // A Core node that started selling from the UI: its seller status, with the services it added.
+    // A Core Node that started selling from the UI: its seller status, with the services it added.
     if (method === 'GET' && route === '/seller' && notSelling(scenario) && sellingOn(scenario, memory)) return ok(startedSeller(world, memory));
     return callOverlay({ scenario, memory, world, nowMs }, req, method, route) ?? buyerOverlay(scenario, memory, world, req, method, route, nowMs);
   }

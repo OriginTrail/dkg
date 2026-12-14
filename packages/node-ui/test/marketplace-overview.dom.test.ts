@@ -65,7 +65,7 @@ describe('marketplace Overview', () => {
     const node = useNode('active');
     let c = await render(overview());
     await waitForText(c, 'Neuro-Symbolic Marketplace on this node');
-    expect(text(c, 'mkt-ov-node-facts')).toContain('On: Core node, identity 12');
+    expect(text(c, 'mkt-ov-node-facts')).toContain('On: Core Node, identity 12');
     expect(text(c, 'mkt-ov-node-facts')).toContain('Base Sepolia. Marketplace graph testnet-marketplace: admitted');
     await click(byTestId(c, 'mkt-ov-settings'));
     await click(byTestId(c, 'mkt-settings-buying'));
@@ -89,7 +89,7 @@ describe('marketplace Overview', () => {
     expect(byTestId(c, 'mkt-restart-needed')).toBeNull();
   });
 
-  it('offers a node that never bought a start, and tells an Edge node it buys but cannot sell', async () => {
+  it('offers a node that never bought a start, and tells an Edge Node it buys but can’t sell', async () => {
     useNode('none');
     let c = await render(overview());
     await waitForText(c, 'Not buying yet');
@@ -98,9 +98,9 @@ describe('marketplace Overview', () => {
 
     useNode('edge');
     c = await render(overview());
-    await waitForText(c, 'This node runs as Edge: it can buy but not sell.');
+    await waitForText(c, 'This is an Edge Node: it can buy but not sell.');
     expect(byTestId(c, 'mkt-ov-selling')?.getAttribute('data-state')).toBe('edge');
-    expect(text(c, 'mkt-ov-node-facts')).toContain('Off: an Edge node buys but cannot sell');
+    expect(text(c, 'mkt-ov-node-facts')).toContain("Off: an Edge Node buys but can't sell");
     await click(byTestId(c, 'mkt-ov-settings'));
     expect((byTestId(c, 'mkt-settings-selling') as HTMLInputElement).disabled).toBe(true);
   });

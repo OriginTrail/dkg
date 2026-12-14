@@ -236,7 +236,7 @@ function ReplicationTab() {
         <StatTile label="Promotions" value={summary?.promotes ?? '—'} sub="Landed in Verifiable Memory this period" />
         <StatTile label="Success rate" value={successPct} sub="Promoted out of all attempts" />
         <StatTile label="Promotion latency" value={fmtMs(summary?.latencyP50Ms)} sub={<>Median. 95th percentile: {fmtMs(summary?.latencyP95Ms)}</>} />
-        <StatTile label="Active fetches" value={summary?.fetches ?? '—'} sub="Missing Knowledge Assets pulled from Core nodes first" />
+        <StatTile label="Active fetches" value={summary?.fetches ?? '—'} sub="Missing Knowledge Assets pulled from Core Nodes first" />
       </div>
 
       {/* Timeline */}
@@ -282,7 +282,7 @@ function ReplicationTab() {
                   <tr key={c.context_graph_id}>
                     <td className="mono">{c.context_graph_id}</td>
                     <td className="mono">{c.on_chain_id ?? '—'}</td>
-                    <td>{c.core_hosted ? <Badge size="sm" title="Core hosts this public context graph and fills its own gaps from the chain">Host</Badge> : <Badge size="sm">Member</Badge>}</td>
+                    <td>{c.core_hosted ? <Badge size="sm" title="This Core Node hosts this public context graph and fills its own gaps from the chain">Host</Badge> : <Badge size="sm">Member</Badge>}</td>
                     <td className="ds-num">{wm}</td>
                     <td className="ds-num">{head ?? '—'}</td>
                     <td className="ds-num">{lag == null ? '—' : <Badge tone={lag === 0 ? 'success' : 'warning'} size="sm">{lag}</Badge>}</td>

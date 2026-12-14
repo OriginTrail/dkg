@@ -1,5 +1,5 @@
 // What a node needs before it can sell, each with the node's real state and
-// the action for an open one: a Core node, stake at the minimum, a place in
+// the action for an open one: a Core Node, stake at the minimum, a place in
 // the sharding table, admission to the Marketplace graph, gas to land
 // receipts and TRAC to publish offers (both from the operational wallets,
 // each send from one that has what it needs), and a first service. The proof

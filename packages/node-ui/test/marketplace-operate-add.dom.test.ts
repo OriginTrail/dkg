@@ -128,7 +128,7 @@ describe('marketplace Operate › Add a service', () => {
     });
   });
 
-  it('starts selling on a Core node with its first service, once the node restarts', async () => {
+  it('starts selling on a Core Node with its first service, once the node restarts', async () => {
     const node = useNode('starting');
     const c = await render(operate());
     await waitForText(c, '2 steps left');

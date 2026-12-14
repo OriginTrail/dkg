@@ -59,7 +59,7 @@ Instrument Sans for the interface, JetBrains Mono for identifiers (DIDs, UALs, h
 
 Every font size is one of these tokens, in CSS and inline styles alike. Agent dots size their initials from the dot, and never below the 11px floor. Canvas renderers that take a number say so in a comment.
 
-Type sizes are whole pixels. Every size is one of these tokens; weights are 400, 500, 600 and 700. Uppercase text uses `--ls-caps`, and other text has no tracking. Large numbers use `--fs-display`. Sentence case everywhere, including buttons, tabs and badges. Names keep their capitals: Edge, Core (only the role: Core node, Edge node), Working Memory, Shared Working Memory, Verifiable Memory, Knowledge Asset, Publisher Conviction. Uppercase is for small section kickers and for card and chart titles.
+Type sizes are whole pixels. Every size is one of these tokens; weights are 400, 500, 600 and 700. Uppercase text uses `--ls-caps`, and other text has no tracking. Large numbers use `--fs-display`. Sentence case everywhere, including buttons, tabs and badges. Names keep their capitals: Core Node, Edge Node (both words; a role value after a label is just Core or Edge), Working Memory, Shared Working Memory, Verifiable Memory, Knowledge Asset, Publisher Conviction. Uppercase is for small section kickers and for card and chart titles.
 
 ## Writing
 
@@ -67,7 +67,7 @@ The same rules as nOS, so the two products read alike. Write for someone who run
 
 - Short sentences, active voice, and words people use. Say what the node does for them, not how it's built. Contractions are fine.
 - Full sentences end with a full stop.
-- Sentence case and capitals follow [Type](#type). Edge and Core are names too: write "Edge node" and "runs as Core", never "Core Node".
+- Sentence case and capitals follow [Type](#type). Core Node and Edge Node are names, so both words take a capital: "an Edge Node", "Core Nodes", never "Core node". Say which role a node has with "This is an Edge Node", not "runs as Edge". A role shown as a value, where the label already says node, is `Core` or `Edge` (`Node role: Core`, Settings Role `Core`). A node that isn't named by its role stays lowercase: "this node", "a node", "the primary node".
 - Labels, tags, modes and notes start with a capital. So does a status or a description shown as a value (`Stopped`, `No runs yet`). Raw values stay as they are (`15 min`), and so do names people typed.
 - A status followed by its reason, or an option followed by its description, takes a colon, not a dash (`Not observed: the node is stopped`, `Open: publicly discoverable`).
 - No spec notes on screen. A line that only states a rule for developers is removed.

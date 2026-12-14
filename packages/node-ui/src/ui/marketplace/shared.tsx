@@ -22,10 +22,10 @@ export function CheckMark({ ok }: { ok: boolean }): React.ReactElement {
   return ok ? <Check size={12} aria-label="yes" /> : <X size={12} aria-label="no" />;
 }
 
-/** One of a Core node's requirements: its words, and whether it is met (no mark when it isn't a check). */
+/** One of a Core Node's requirements: its words, and whether it is met (no mark when it isn't a check). */
 export interface CoreNodeCheck { label: React.ReactNode; ok?: boolean }
 
-/** The requirements every Core node line shows: a profile, a place in the sharding table, and the minimum stake. */
+/** The requirements every Core Node line shows: a profile, a place in the sharding table, and the minimum stake. */
 export function coreNodeBasics(g: { profile: boolean; shardingTable: boolean; stake: string; minimumStake: string }): CoreNodeCheck[] {
   return [
     { ok: g.profile, label: copy('gate.profile') },
@@ -35,7 +35,7 @@ export function coreNodeBasics(g: { profile: boolean; shardingTable: boolean; st
 }
 
 /**
- * A Core node's requirements as separate items, each with its own check before it. The gaps
+ * A Core Node's requirements as separate items, each with its own check before it. The gaps
  * between items separate them, so the line needs no dots, and it wraps on a narrow screen.
  */
 export function CoreNodeChecks({ items }: { items: CoreNodeCheck[] }): React.ReactElement {

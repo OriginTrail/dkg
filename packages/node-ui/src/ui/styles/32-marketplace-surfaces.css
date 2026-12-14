@@ -57,7 +57,7 @@
 /* ── purchase flow, degraded catalog, access form, operate ── */
 .mkt-flow { display: grid; gap: var(--space-16); }
 .mkt-wrap { flex-wrap: wrap; }
-/* A Core node line: separate requirements, each with its check; the gaps separate them. */
+/* A Core Node line: separate requirements, each with its check; the gaps separate them. */
 .mkt-corenode { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--space-8) var(--space-16); }
 .mkt-corenode-item { display: inline-flex; align-items: center; gap: var(--space-4); }
 .mkt-errline { color: var(--text-danger); }

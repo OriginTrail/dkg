@@ -139,7 +139,7 @@ describe('PrimaryNodePicker', () => {
     await click(container.querySelector('[data-testid="pca-primary-node-paste-use"]')!);
     expect(onChange).not.toHaveBeenCalled();
     expect(container.querySelector('[data-testid="pca-primary-node-paste-error"]')?.textContent)
-      .toContain('Not an active Core node');
+      .toContain('Not an active Core Node');
     await unmount();
   });
 
@@ -161,7 +161,7 @@ describe('PrimaryNodePicker', () => {
   it('loading / error(+retry) / empty states', async () => {
     const onRetry = vi.fn();
     let h = await render(base({ loading: true }));
-    expect(h.container.textContent).toContain('Loading Core nodes');
+    expect(h.container.textContent).toContain('Loading Core Nodes');
     expect(h.container.querySelector('[data-testid="pca-primary-node-search"]')).toBeNull();
     await h.unmount();
 
@@ -172,7 +172,7 @@ describe('PrimaryNodePicker', () => {
     await h.unmount();
 
     h = await render(base({ nodes: [] }));
-    expect(h.container.textContent).toContain('No Core nodes found');
+    expect(h.container.textContent).toContain('No Core Nodes found');
     await h.unmount();
   });
 

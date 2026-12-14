@@ -18,7 +18,7 @@ const text = (c: HTMLElement, id: string) => byTestId(c, id)?.textContent ?? '';
 describe('marketplace Operate: what selling needs', () => {
   afterEach(async () => { await unmountAll(); useSubpages.setState({ operate: 'services' }); });
 
-  it('lists what a Core node that does not sell yet still needs, each with its state and action', async () => {
+  it('lists what a Core Node that does not sell yet still needs, each with its state and action', async () => {
     useNode('starting');
     const c = await render(operate());
     await waitForText(c, 'Start selling');
@@ -38,10 +38,10 @@ describe('marketplace Operate: what selling needs', () => {
     expect(c.textContent).not.toContain(MISSING_COPY);
   });
 
-  it('tells an Edge node that it can buy but not sell', async () => {
+  it('tells an Edge Node that it can buy but not sell', async () => {
     useNode('edge');
     const c = await render(operate());
-    await waitForText(c, 'This node runs as Edge: it can buy, but not sell.');
+    await waitForText(c, 'This is an Edge Node: it can buy, but not sell.');
     expect(byTestId(c, 'mkt-operate')?.getAttribute('data-state')).toBe('edge');
     expect(byTestId(c, 'mkt-start-add')).toBeNull();
   });

@@ -1,4 +1,4 @@
-// The sellers this epoch: Core nodes with stake, each as its own name and
+// The sellers this epoch: Core Nodes with stake, each as its own name and
 // its number, with what now matters about it: whether it answers, how many
 // services it sells, its stake, its operator fee and what it landed in the
 // last ended epoch. A node that does not report those yet shows the sellers
