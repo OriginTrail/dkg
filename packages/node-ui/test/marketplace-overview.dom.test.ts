@@ -64,7 +64,7 @@ describe('marketplace Overview', () => {
   it('saves the node\'s settings, saying first what turning buying off stops, and that they apply when the node restarts', async () => {
     const node = useNode('active');
     let c = await render(overview());
-    await waitForText(c, 'Marketplace on this node');
+    await waitForText(c, 'Neuro-Symbolic Marketplace on this node');
     expect(text(c, 'mkt-ov-node-facts')).toContain('On: Core node, identity 12');
     expect(text(c, 'mkt-ov-node-facts')).toContain('Base Sepolia. Marketplace graph testnet-marketplace: admitted');
     await click(byTestId(c, 'mkt-ov-settings'));
@@ -83,7 +83,7 @@ describe('marketplace Overview', () => {
     node.restart();
     await reloadPage();
     c = await render(overview());
-    await waitForText(c, 'The NS Marketplace is off on this node');
+    await waitForText(c, 'The Neuro-Symbolic Marketplace is off on this node');
     expect(byTestId(c, 'mkt-overview')?.getAttribute('data-state')).toBe('off');
     expect(text(c, 'mkt-ov-node-facts')).toContain('1 TRAC ≈ $0.3');
     expect(byTestId(c, 'mkt-restart-needed')).toBeNull();

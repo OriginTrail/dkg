@@ -168,7 +168,7 @@ describe('writing rules', () => {
     // and the last from the Marketplace's text table.
     for (const known of [
       'Couldn’t load notifications', 'Copy UAL', 'Context graph', 'You don’t need to connect a wallet',
-      'out-of-date network setting', 'The NS Marketplace is off on this node',
+      'out-of-date network setting', 'The Neuro-Symbolic Marketplace is off on this node',
     ]) {
       expect([...allText].some((line) => line.includes(known)), known).toBe(true);
     }
@@ -185,6 +185,13 @@ describe('writing rules', () => {
 
   it('keeps UI text to the word list', () => {
     expect(problemsIn(allLines.filter((line) => !PENDING.has(line.text)))).toEqual([]);
+  });
+
+  // Ana, 11 Dec 2026: headings and text give the full name; the short one is for the tight spaces.
+  it('keeps "NS Marketplace" to the sidebar section and the centre tab', () => {
+    const short = allLines.filter(({ text }) => /\bNS Marketplace\b/.test(text));
+    expect(short.length).toBeGreaterThan(0);
+    expect(short.filter(({ where }) => !/(marketplace[\\/]tabs\.ts|Shell[\\/]PanelLeft\.tsx)/.test(where)).map(({ where, text }) => `${where}: ${text}`)).toEqual([]);
   });
 
   it('keeps the pending list short', () => {
