@@ -454,8 +454,6 @@ body.light .ds-seg-item[aria-pressed="true"] {
   .ds-item { grid-template-columns: auto minmax(0, 1fr); }
   .ds-item-actions { grid-column: 2; justify-content: flex-start; }
 }
-.v10-center-content[data-narrow] .ds-item { grid-template-columns: auto minmax(0, 1fr); }
-.v10-center-content[data-narrow] .ds-item-actions { grid-column: 2; justify-content: flex-start; }
 
 /* Label and value rows (<Facts>). */
 .ds-facts { display: grid; margin: 0; }
