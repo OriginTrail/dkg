@@ -7,6 +7,7 @@ import selectorParser from 'postcss-selector-parser';
 import ts from 'typescript';
 import { isSharedButton } from '../../scripts/design-core.mjs';
 import { classNames, parseTsx, tagName, walkJsx, type Jsx } from '../../scripts/jsx.mjs';
+import { literals } from './text-reader.js';
 
 /** A file as the rules read it: its place in src/ui, and its text. */
 export interface Source { file: string; text: string }
@@ -224,30 +225,18 @@ function callsIn(node: ts.JsxElement, own: boolean): { name: string; call: ts.Ca
   return out;
 }
 
-/** What a button can say: its text, the strings it picks between, and text-table entries named by key. */
+/** What a button can say, read as the writing checks read text (text-reader.ts), with text-table entries named by key. */
 function wordsIn(node: ts.JsxElement, copy: Readonly<Record<string, string>>): string[] {
   const out: string[] = [];
-  const shown = (n: ts.Expression): void => {
-    if (ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) out.push(n.text);
-    else if (ts.isParenthesizedExpression(n)) shown(n.expression);
-    else if (ts.isConditionalExpression(n)) { shown(n.whenTrue); shown(n.whenFalse); }
-    else if (ts.isBinaryExpression(n)) { shown(n.left); shown(n.right); }
-    else if (ts.isCallExpression(n) && n.expression.getText() === 'copy' && n.arguments[0]) {
-      const key = (k: ts.Expression): void => {
-        if (ts.isStringLiteral(k)) out.push(copy[k.text] ?? '');
-        else if (ts.isParenthesizedExpression(k)) key(k.expression);
-        else if (ts.isConditionalExpression(k)) { key(k.whenTrue); key(k.whenFalse); }
-      };
-      key(n.arguments[0]);
-    } else visitChildren(n);
+  const add = (text: string) => { out.push(text); };
+  const call = (c: ts.CallExpression) => {
+    if (c.expression.getText() !== 'copy') return false;
+    if (c.arguments[0]) literals(c.arguments[0], { add: (key) => add(copy[key] ?? '') });
+    return true;
   };
-  const visitChildren = (n: ts.Node): void => { if (ts.isJsxElement(n) || ts.isJsxFragment(n)) n.children.forEach(child); };
-  const child = (n: ts.JsxChild): void => {
-    if (ts.isJsxText(n)) out.push(n.text.replace(/\s+/g, ' '));
-    else if (ts.isJsxExpression(n)) { if (n.expression) shown(n.expression); } else visitChildren(n);
-  };
-  node.children.forEach(child);
-  return out.map((w) => w.trim()).filter(Boolean);
+  // A value in a template splits the words around it, as it does in JSX: `+${n} more` is "+" and "more".
+  literals(node, { add, call, hole: '\0' });
+  return out.flatMap((w) => w.split('\0')).map((w) => w.replace(/\s+/g, ' ').trim()).filter(Boolean);
 }
 
 function hasElement(node: Jsx, name: string): boolean {

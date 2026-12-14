@@ -184,6 +184,14 @@ describe('layout rules catch the mistake they are for', () => {
     expect(buttonIcons(page('<button>{n}{more ? "+" : ""} entities</button>'), {})).toEqual([]);
   });
 
+  it('reads a button\'s words as the writing checks read text: templates, constants and && too', () => {
+    const table = { 'load.retry': 'Retry' };
+    // A value in a template splits the words around it, as in JSX, so a plus beside a count is fine.
+    expect(buttonIcons(page('<button>{open ? \'Show less\' : `+${n - 3} more`}</button>'), table)).toEqual([]);
+    expect(ids(buttonIcons(page('<button>{`Retry ${name}`}</button>'), table))).toEqual(['page.tsx: "Retry" without the refresh icon']);
+    expect(ids(buttonIcons(page('<button>{failed && copy(\'load.retry\')}</button>'), table))).toHaveLength(1);
+  });
+
   it('a plus or an arrow typed on a button', () => {
     expect(ids(buttonIcons(page("<button>+ Add a buyer</button><button>{copy('next')}</button><button>A → B</button>"), { next: 'Continue →' }))).toEqual([
       'page.tsx: "+ Add a buyer" typed on a button', 'page.tsx: "Continue →" typed on a button',
