@@ -3,7 +3,7 @@
 // for one epoch while the plan renews for more leaves the agent refused once
 // that budget is spent, in epochs that are paid. Revoking says what it stops
 // before the click that does it.
-import React from 'react';
+import React, { useState } from 'react';
 import { Plus } from 'lucide-react';
 import { Badge } from '../../../components/ds/Badge.js';
 import { copy } from '../../copy.generated.js';
@@ -11,7 +11,7 @@ import type { Key, KeyAgent, Plan } from '../../api/types.js';
 import { fmtTrac, pctOf } from '../../amounts.js';
 import { ErrorCard, relAt } from '../../shared.js';
 import { ItemRow, type ItemTone as Tone } from '../../../components/ds/ItemRow.js';
-import { DestructiveAction } from '../../parts/Confirm.js';
+import { AskButton, AskConsequence, type Ask } from '../../parts/Confirm.js';
 
 /** What a key holds for calls not yet settled; a node from before reserved values answers without one. */
 export const reservedOf = (k: Key): bigint => BigInt(k.reserved ?? '0');
@@ -60,15 +60,16 @@ function stateOf(k: Key, nowS: number): 'revoked' | 'expired' | 'spent' | 'activ
   return 'active';
 }
 
-function Revoke({ k, agent, busy, onRevoke }: { k: Key; agent: KeyAgent | null; busy: string | null; onRevoke: (keyId: string) => void }): React.ReactElement {
-  return (
-    <DestructiveAction testId={`mkt-revoke-${k.keyId}`} label="access.revoke.btn" confirm="access.revoke.yes" busy={busy === k.keyId}
-      consequence={agent ? 'access.revoke.consequence.agent' : 'access.revoke.consequence'} vars={{ label: k.label, agent: agent?.name ?? '' }} onConfirm={() => onRevoke(k.keyId)} />
-  );
-}
+/** Revoking a key: the row asks first, and shows the consequence under itself. */
+const revokeAsk = (k: Key, agent: KeyAgent | null, onRevoke: (keyId: string) => void): Ask => ({
+  testId: `mkt-revoke-${k.keyId}`, label: 'access.revoke.btn', confirm: 'access.revoke.yes',
+  consequence: agent ? 'access.revoke.consequence.agent' : 'access.revoke.consequence', vars: { label: k.label, agent: agent?.name ?? '' }, run: () => onRevoke(k.keyId),
+});
 
 /** A key for an app or a script: its secret was shown once when it was made. */
 export function AppKeyRow({ k, mix, busy, revokeErr, onRevoke, onMake }: KeyRowProps & { onMake: () => void }): React.ReactElement {
+  const [asking, setAsking] = useState(false);
+  const revoke = revokeAsk(k, null, onRevoke);
   const state = stateOf(k, Math.floor(Date.now() / 1000));
   const tone: Tone = state === 'active' ? 'success' : state === 'revoked' ? 'neutral' : 'danger';
   return (
@@ -80,9 +81,10 @@ export function AppKeyRow({ k, mix, busy, revokeErr, onRevoke, onMake }: KeyRowP
         actions={state === 'revoked' ? undefined : (
           <>
             {(state === 'expired' || state === 'spent') && <button type="button" className="ds-btn" data-testid={`mkt-key-remake-${k.keyId}`} data-copy="access.fix.remake" onClick={onMake}>{copy('access.fix.remake')}</button>}
-            <Revoke k={k} agent={null} busy={busy} onRevoke={onRevoke} />
+            {asking ? null : <AskButton ask={revoke} busy={busy === k.keyId} onAsk={() => setAsking(true)} />}
           </>
-        )}>
+        )}
+        below={asking && !k.revoked ? <AskConsequence ask={revoke} onDone={() => setAsking(false)} /> : undefined}>
         <KeyLines k={k} mix={mix} />
         {revokeErr?.keyId === k.keyId ? <ErrorCard err={revokeErr.err} onRetry={() => onRevoke(k.keyId)}><span className="mkt-muted mkt-xs" data-copy="access.error.revoke">{copy('access.error.revoke')}</span></ErrorCard> : null}
       </ItemRow>
@@ -100,6 +102,7 @@ export function AgentRow({ agent, k, mix, plan, epoch, busy, revokeErr, onRevoke
   onRenew: (keyId: string) => void;
   renewErr: { keyId: string; err: unknown } | null;
 }): React.ReactElement {
+  const [asking, setAsking] = useState(false);
   const title = <strong data-copy="_data">{agent.name}</strong>;
   if (!k) {
     return (
@@ -135,9 +138,10 @@ export function AgentRow({ agent, k, mix, plan, epoch, busy, revokeErr, onRevoke
               <button type="button" className="ds-btn" data-testid={`mkt-renew-${k.keyId}`} data-copy="access.fix.renew"
                 disabled={busy === `renew-${k.keyId}`} onClick={() => onRenew(k.keyId)}>{busy === `renew-${k.keyId}` ? copy('state.working') : copy('access.fix.renew')}</button>
             )}
-            <Revoke k={k} agent={agent} busy={busy} onRevoke={onRevoke} />
+            {asking ? null : <AskButton ask={revokeAsk(k, agent, onRevoke)} busy={busy === k.keyId} onAsk={() => setAsking(true)} />}
           </>
-        )}>
+        )}
+        below={asking && !k.revoked ? <AskConsequence ask={revokeAsk(k, agent, onRevoke)} onDone={() => setAsking(false)} /> : undefined}>
         <KeyLines k={k} mix={mix} />
         {revokeErr?.keyId === k.keyId ? <ErrorCard err={revokeErr.err} onRetry={() => onRevoke(k.keyId)}><span className="mkt-muted mkt-xs" data-copy="access.error.revoke">{copy('access.error.revoke')}</span></ErrorCard> : null}
         {renewErr?.keyId === k.keyId ? <ErrorCard err={renewErr.err} onRetry={() => onRenew(k.keyId)} /> : null}

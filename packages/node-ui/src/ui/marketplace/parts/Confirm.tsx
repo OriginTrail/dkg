@@ -4,16 +4,37 @@
 // nothing now (chosen to begin with), or now as well, which names what it
 // pays, from where, and that it is not refunded.
 import React, { useState } from 'react';
-import { createPortal } from 'react-dom';
-import { useItemRowBelow } from '../../components/ds/ItemRow.js';
 import { copy, type CopyKey } from '../copy.generated.js';
 
 type Vars = Record<string, string | number>;
+type Tone = 'danger' | 'secondary';
+
+/**
+ * A destructive action a row asks about: its button goes in the row's actions, and while it's
+ * asking, the row shows its <Consequence> as `below` and leaves the button out.
+ */
+export interface Ask { testId: string; label: CopyKey; consequence: CopyKey; confirm: CopyKey; vars?: Vars; tone?: Tone; run: () => void }
+
+/** The first step on its own: the button that asks. Nothing happens on the click but the asking. */
+export function AskButton({ ask, busy = false, onAsk }: { ask: Ask; busy?: boolean; onAsk: () => void }): React.ReactElement {
+  const { testId, label, vars = {}, tone = 'danger' } = ask;
+  return (
+    <button type="button" className={tone === 'danger' ? 'ds-btn ds-danger' : 'ds-btn'} data-testid={testId} data-copy={label} disabled={busy} onClick={onAsk}>
+      {busy ? copy('state.working') : copy(label, vars)}
+    </button>
+  );
+}
+
+/** The second step for a row's `below`: the consequence of an Ask, with Cancel and the button that does it. */
+export function AskConsequence({ ask, onDone }: { ask: Ask; onDone: () => void }): React.ReactElement {
+  const { run, ...rest } = ask;
+  return <Consequence {...rest} onCancel={onDone} onConfirm={() => { onDone(); run(); }} />;
+}
 
 /**
  * A destructive action in two steps: the button, then its consequence with the
- * button that does it and Cancel. Nothing happens on the first click. In a row, the
- * consequence goes in the row's full-width area, under what it's about.
+ * button that does it and Cancel, in place. Nothing happens on the first click. A row
+ * uses AskButton and AskConsequence instead, so the consequence goes under the row.
  */
 export function DestructiveAction({ label, consequence, vars = {}, confirm, onConfirm, busy = false, testId, tone = 'danger' }: {
   label: CopyKey;
@@ -25,19 +46,11 @@ export function DestructiveAction({ label, consequence, vars = {}, confirm, onCo
   busy?: boolean;
   testId: string;
   /** `secondary` for an action that can be undone, such as a pause: its consequence is still said first. */
-  tone?: 'danger' | 'secondary';
+  tone?: Tone;
 }): React.ReactElement {
   const [open, setOpen] = useState(false);
-  const below = useItemRowBelow();
-  if (!open) {
-    return (
-      <button type="button" className={tone === 'danger' ? 'ds-btn ds-danger' : 'ds-btn'} data-testid={testId} data-copy={label} disabled={busy} onClick={() => setOpen(true)}>
-        {busy ? copy('state.working') : copy(label, vars)}
-      </button>
-    );
-  }
-  const asked = <Consequence {...{ label, consequence, vars, confirm, testId, tone }} onCancel={() => setOpen(false)} onConfirm={() => { setOpen(false); onConfirm(); }} />;
-  return below ? createPortal(asked, below) : asked;
+  const ask: Ask = { testId, label, consequence, confirm, vars, tone, run: onConfirm };
+  return open ? <AskConsequence ask={ask} onDone={() => setOpen(false)} /> : <AskButton ask={ask} busy={busy} onAsk={() => setOpen(true)} />;
 }
 
 /** The second step by itself: the consequence, Cancel and the button that does it. A table shows it under its rows, where it has the width. */
