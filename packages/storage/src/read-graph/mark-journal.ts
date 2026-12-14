@@ -34,7 +34,7 @@
 import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseReadGraphIri } from '@origintrail-official/dkg-core';
-import { addReadGraphDataDirectory, readGraphDataDirectories, readGraphDataDirectoryDigest } from './data-directories.js';
+import { addReadGraphDataDirectory, makeReadGraphDataDirectoryId, readGraphDataDirectories, readGraphDataDirectoryId } from './data-directories.js';
 import type { ReadGraphBackendRuntime } from './runtime.js';
 import type { ReadGraphStateRow } from './state.js';
 
@@ -44,8 +44,8 @@ export const READ_GRAPH_MARK_JOURNAL_INCOMPLETE = 'read-graph-unstored-marks-inc
 
 /** The marks noted for each runtime in this process, as journal lines. */
 const NOTED = new WeakMap<ReadGraphBackendRuntime, Set<string>>();
-/** The data directories whose journal took the marks noted before they joined. */
-const JOINED = new WeakMap<ReadGraphBackendRuntime, Set<string>>();
+/** The data directories whose journal took the marks noted before they joined, with the identity each had then. */
+const JOINED = new WeakMap<ReadGraphBackendRuntime, Map<string, string | undefined>>();
 /** The data directories whose journal could not take a mark in this process. */
 const UNJOURNALED = new Set<string>();
 
@@ -64,24 +64,28 @@ function incompleteNotePath(dataDir: string): string {
  */
 export function useReadGraphMarkJournal(runtime: ReadGraphBackendRuntime, dataDir: string): void {
   addReadGraphDataDirectory(runtime, dataDir);
-  const joined = JOINED.get(runtime) ?? new Set<string>();
+  const joined = JOINED.get(runtime) ?? new Map<string, string | undefined>();
   JOINED.set(runtime, joined);
   if (joined.has(dataDir)) return;
-  joined.add(dataDir);
+  joined.set(dataDir, makeReadGraphDataDirectoryId(dataDir));
   const noted = [...(NOTED.get(runtime) ?? [])];
   if (noted.length > 0) appendJournal(dataDir, noted.join(''));
 }
 
 /**
  * The data directories whose journal holds every mark noted for the runtime in
- * this process, as `readGraphDataDirectoryDigest` gives them, sorted: those
- * that joined, which took the marks noted before, less any whose journal could
- * not take one. A directory the runtime holds without having joined, as a
- * record of the working-memory identity adds one, may lack the earlier marks.
+ * this process, as `readGraphDataDirectoryId` gives them, sorted: those that
+ * joined, which took the marks noted before, less any whose journal could not
+ * take one or that no longer has the identity it joined with. A directory the
+ * runtime holds without having joined, as a record of the working-memory
+ * identity adds one, may lack the earlier marks.
  */
-export function readGraphMarkJournalDigests(runtime: ReadGraphBackendRuntime): string[] {
-  const complete = [...(JOINED.get(runtime) ?? [])].filter((dataDir) => !UNJOURNALED.has(dataDir));
-  return [...new Set(complete.map(readGraphDataDirectoryDigest))].sort();
+export function readGraphMarkJournalIds(runtime: ReadGraphBackendRuntime): string[] {
+  const ids: string[] = [];
+  for (const [dataDir, id] of JOINED.get(runtime) ?? []) {
+    if (id !== undefined && !UNJOURNALED.has(dataDir) && readGraphDataDirectoryId(dataDir) === id) ids.push(id);
+  }
+  return [...new Set(ids)].sort();
 }
 
 /**

@@ -42,9 +42,9 @@ import { markReadGraphsDirtyAtStart } from '../read-graph-partition-startup.js';
 import { noteStoreMayHoldReadGraphPartitions, readGraphPartitionMaintenanceStore } from '../read-graph-partition-store.js';
 import type { QueryOptions, TripleStore } from '../triple-store.js';
 import { missingReadGraphMethods } from './adapter-contract.js';
-import { noteReadGraphPartitionsOfRuntime, readGraphDataDirectoryDigest } from './data-directories.js';
+import { noteReadGraphPartitionsOfRuntime, readGraphDataDirectoryId } from './data-directories.js';
 import {
-  clearUnstoredReadGraphMarks, readGraphMarkJournalDigests, readGraphMarksAtStart, unstoredReadGraphMarksText, useReadGraphMarkJournal,
+  clearUnstoredReadGraphMarks, readGraphMarkJournalIds, readGraphMarksAtStart, unstoredReadGraphMarksText, useReadGraphMarkJournal,
 } from './mark-journal.js';
 import { syncReadGraphRuntimeWithRecovery } from './recovery.js';
 import type { ReadGraphBackendRuntime } from './runtime.js';
@@ -214,9 +214,9 @@ async function loadReadGraphs(
   }
   // Only where the journal kept every mark the store refused, and in working memory only under a recorded identity.
   const markedNow = new Set(marked);
-  const journals = options.dataDir === undefined
-    ? undefined
-    : { own: readGraphDataDirectoryDigest(options.dataDir), all: readGraphMarkJournalDigests(layer.runtime) };
+  const own = options.dataDir === undefined ? undefined : readGraphDataDirectoryId(options.dataDir);
+  const all = readGraphMarkJournalIds(layer.runtime);
+  const journals = own !== undefined && all.includes(own) ? { own, all } : undefined;
   const resumable = journals === undefined ? [] : found.rows.filter((row) => markedNow.has(row.readGraph) && maintained(row.readGraph)
     && journaled.get(row.readGraph)?.has(row.generation) !== true
     && (recorded !== undefined || parseReadGraphIri(row.readGraph)?.layer !== MemoryLayer.WorkingMemory));

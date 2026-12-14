@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -19,9 +19,12 @@ import {
 } from '../src/read-graph/build-progress.js';
 import { ReadGraphBuilder } from '../src/read-graph/builder.js';
 import { checkReadGraph } from '../src/read-graph/check.js';
-import { addReadGraphDataDirectory, readGraphDataDirectoryDigest } from '../src/read-graph/data-directories.js';
 import {
-  READ_GRAPH_MARK_JOURNAL, READ_GRAPH_MARK_JOURNAL_INCOMPLETE, noteUnstoredReadGraphMark, readUnstoredReadGraphMarks, useReadGraphMarkJournal,
+  READ_GRAPH_DATA_DIRECTORY_TOKEN_FILE, addReadGraphDataDirectory, makeReadGraphDataDirectoryId, readGraphDataDirectoryId,
+} from '../src/read-graph/data-directories.js';
+import {
+  READ_GRAPH_MARK_JOURNAL, READ_GRAPH_MARK_JOURNAL_INCOMPLETE, noteUnstoredReadGraphMark, readGraphMarkJournalIds, readUnstoredReadGraphMarks,
+  useReadGraphMarkJournal,
 } from '../src/read-graph/mark-journal.js';
 import { readGraphMembership } from '../src/read-graph/membership.js';
 import { wrapReadGraphLayer, type ReadGraphStore } from '../src/read-graph/read-graph-store.js';
@@ -73,7 +76,7 @@ class HookedStore extends PlanningOxigraphStore {
 /** One member graph per copy batch, and a record of progress after each. */
 const BATCHING: Partial<ReadGraphBatching> = { pauseRatio: 0, graphsPerBatch: 1, maxGraphsPerBatch: 1, checkpointMs: 0, retryDelayMs: 1 };
 const FINGERPRINT = 'a'.repeat(64);
-const [JOURNAL_A, JOURNAL_B] = [readGraphDataDirectoryDigest('/data/a'), readGraphDataDirectoryDigest('/data/b')].sort() as [string, string];
+const [JOURNAL_A, JOURNAL_B] = ['0123456789abcdef', 'fedcba9876543210'];
 
 let sequence = 0;
 const dirs: string[] = [];
@@ -223,6 +226,36 @@ describe('the record of a read-graph build\'s progress', () => {
       { stateGraph: own, readGraph: agentWm },
     ]);
     expect([...parsed]).toEqual([[wholeSwm, undefined], [codeVm, { generation: 7, constants: 1, membership: FINGERPRINT, journals: [] }]]);
+  });
+
+  it('identifies a data directory by its path and the token it keeps, and names a joined one only while it keeps it', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'read-graph-progress-'));
+    dirs.push(dir);
+    expect(readGraphDataDirectoryId(dir)).toBeUndefined();
+    const id = makeReadGraphDataDirectoryId(dir)!;
+    expect(id).toMatch(/^[0-9a-f]{16}$/);
+    expect([makeReadGraphDataDirectoryId(dir), readGraphDataDirectoryId(dir)]).toEqual([id, id]);
+    // A copy keeps the token at another path; the directory made again at its path keeps another token.
+    const copy = mkdtempSync(join(tmpdir(), 'read-graph-progress-'));
+    dirs.push(copy);
+    cpSync(dir, copy, { recursive: true });
+    expect(readGraphDataDirectoryId(copy)).not.toBe(id);
+    rmSync(dir, { recursive: true });
+    mkdirSync(dir);
+    expect(makeReadGraphDataDirectoryId(dir)).not.toBe(id);
+    // A token that is not one is replaced; a directory that takes no file has no identity.
+    writeFileSync(join(dir, READ_GRAPH_DATA_DIRECTORY_TOKEN_FILE), 'not a token\n');
+    expect(readGraphDataDirectoryId(dir)).toBeUndefined();
+    expect(makeReadGraphDataDirectoryId(dir)).toMatch(/^[0-9a-f]{16}$/);
+    expect(makeReadGraphDataDirectoryId(join(dir, 'missing', 'deeper'))).toBeUndefined();
+    // A joined data directory is named while it keeps the identity it joined with, and not once it lost it.
+    const { layer, dataDir } = await open();
+    const joined = readGraphDataDirectoryId(dataDir)!;
+    expect(readGraphMarkJournalIds(layer.runtime)).toEqual([joined]);
+    rmSync(join(dataDir, READ_GRAPH_DATA_DIRECTORY_TOKEN_FILE));
+    expect(readGraphMarkJournalIds(layer.runtime)).toEqual([]);
+    expect(makeReadGraphDataDirectoryId(dataDir)).not.toBe(joined);
+    expect(readGraphMarkJournalIds(layer.runtime)).toEqual([]);
   });
 
   it('is found in every context graph\'s state graph, and read only as bindings', async () => {
@@ -537,7 +570,7 @@ describe('a start-up after a build an earlier process left', () => {
         await opened.adapter.update(readGraphBuildProgressDelete(opened.wholeVm));
         await opened.adapter.insert([{
           subject: opened.wholeVm, predicate: READ_GRAPH_BUILD_PROGRESS_PREDICATE, graph: readGraphStateGraphIri(opened.fixture.contextGraphId),
-          object: `"v2 ${stopped.generation - 1} 2 ${FINGERPRINT} ${readGraphDataDirectoryDigest(opened.dataDir)}"`,
+          object: `"v2 ${stopped.generation - 1} 2 ${FINGERPRINT} ${readGraphDataDirectoryId(opened.dataDir)!}"`,
         }]);
         return { dataDir: opened.dataDir };
       },
@@ -623,7 +656,7 @@ describe('a start-up after a build an earlier process left', () => {
       await expect(buildReadGraph(opened.context, vm)).rejects.toThrow('connection reset');
       adapter.onUpdate = undefined;
       await adapter.insert([q('urn:s:late', '"late"', order[2]!)]);
-      expect((await readStoredReadGraphBuildProgress(adapter, wholeVm))?.journals, name).toEqual([readGraphDataDirectoryDigest(dataDir)]);
+      expect((await readStoredReadGraphBuildProgress(adapter, wholeVm))?.journals, name).toEqual([readGraphDataDirectoryId(dataDir)!]);
       // The next process starts the agent of the other data directory first, whose journal holds no mark.
       const next = restart(adapter);
       const logs: string[] = [];
@@ -658,7 +691,7 @@ describe('a start-up after a build an earlier process left', () => {
     adapter.onUpdate = undefined;
     await adapter.insert([q('urn:s:late', '"late"', order[2]!)]);
     expect((await readStoredReadGraphBuildProgress(adapter, wholeVm))?.journals)
-      .toEqual([readGraphDataDirectoryDigest(dataDir), readGraphDataDirectoryDigest(joined)].sort());
+      .toEqual([readGraphDataDirectoryId(dataDir)!, readGraphDataDirectoryId(joined)!].sort());
     // Its journal took the mark as it joined: a start-up in it starts the build over.
     const next = restart(adapter);
     await startReadGraphs(next.store, { dataDir: joined, maintains: ours(fixture) });
@@ -681,7 +714,7 @@ describe('a start-up after a build an earlier process left', () => {
     await startReadGraphs(opened.store, { dataDir: second, maintains: ours(fixture) });
     const stopped = await stopAt(opened, 4);
     expect((await readStoredReadGraphBuildProgress(adapter, wholeVm))?.journals)
-      .toEqual([readGraphDataDirectoryDigest(dataDir), readGraphDataDirectoryDigest(second)].sort());
+      .toEqual([readGraphDataDirectoryId(dataDir)!, readGraphDataDirectoryId(second)!].sort());
     await adapter.insert([q('urn:s:late', '"late"', order[2]!)]);
     noteUnstoredReadGraphMark(opened.layer.runtime, wholeVm, stopped.generation);
     await startReadGraphs(opened.store, { dataDir: second, maintains: ours(fixture) });
@@ -696,6 +729,37 @@ describe('a start-up after a build an earlier process left', () => {
     expect(result.resumed).toBeUndefined();
     expect(sent).toEqual(order);
     await expectUnion(adapter, next.layer, next.store, fixture, vm);
+  });
+
+  it('lets a build go on only in the data directory that recorded it, not in one made again at its path or a copy', async () => {
+    // Another volume mounted at the path, or the directory made again there, lost the journal and its mark of a write
+    // the layer did not maintain, in a member graph the build copied. A copy made before the mark never had it.
+    for (const way of ['made again at its path', 'copied to another path'] as const) {
+      const opened = await open();
+      const { adapter, fixture, dataDir, vm, order, wholeVm } = opened;
+      const stopped = await stopAt(opened, 4);
+      await adapter.insert([q('urn:s:late', '"late"', order[2]!)]);
+      let startIn = dataDir;
+      if (way === 'copied to another path') {
+        startIn = mkdtempSync(join(tmpdir(), 'read-graph-progress-'));
+        dirs.push(startIn);
+        cpSync(dataDir, startIn, { recursive: true });
+      }
+      noteUnstoredReadGraphMark(opened.layer.runtime, wholeVm, stopped.generation);
+      if (way === 'made again at its path') {
+        rmSync(dataDir, { recursive: true });
+        mkdirSync(dataDir);
+      }
+      const next = restart(adapter);
+      const logs: string[] = [];
+      await startReadGraphs(next.store, { dataDir: startIn, maintains: ours(fixture), log: (line) => logs.push(line) });
+      expect(logs, way).not.toContain('1 read-graph build(s) an earlier process left go on where they stopped');
+      const sent = watchCopies(adapter);
+      const result = await buildReadGraph({ store: next.store, dataDir: startIn, batching: BATCHING }, vm);
+      expect(result.resumed, way).toBeUndefined();
+      expect(sent, way).toEqual(order);
+      await expectUnion(adapter, next.layer, next.store, fixture, vm);
+    }
   });
 
   it('leaves the row dirty, and says so, when the request that lets the build go on fails', async () => {

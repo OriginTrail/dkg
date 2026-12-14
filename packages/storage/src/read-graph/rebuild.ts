@@ -56,7 +56,7 @@ import {
 import { listReadGraphMemberGraphs, type ReadGraphMemberGraphs } from './member-listing.js';
 import { matchesGraphNameTest, readGraphMembership, type GraphNameTest } from './membership.js';
 import { readGraphLayerOf } from './read-graph-store.js';
-import { noteUnstoredReadGraphMark, readGraphMarkJournalDigests } from './mark-journal.js';
+import { noteUnstoredReadGraphMark, readGraphMarkJournalIds } from './mark-journal.js';
 import { isHeldReadGraph } from './working-memory-hold.js';
 import { isReadGraphSnapshotImportHeld } from './snapshot-import-state.js';
 import { invalidateReadGraphRuntime, readGraphRecoveryGeneration, syncReadGraphRuntimeWithRecovery } from './recovery.js';
@@ -525,7 +525,7 @@ class ReadGraphJob extends ReadGraphLifecycle {
   async recordHeld(row: ReadGraphStateRow, progress: ReadGraphBuildProgress): Promise<void> {
     this.recorded = true;
     try {
-      await this.send(readGraphBuildProgressUpdate(this.readGraph, row.state, progress, readGraphMarkJournalDigests(this.runtime)));
+      await this.send(readGraphBuildProgressUpdate(this.readGraph, row.state, progress, readGraphMarkJournalIds(this.runtime)));
     } catch {
       this.context.signal?.throwIfAborted();
     }

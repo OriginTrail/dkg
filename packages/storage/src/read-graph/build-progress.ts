@@ -63,7 +63,7 @@ export const READ_GRAPH_BUILD_PROGRESS_PREDICATE = 'http://dkg.io/ontology/readG
 
 const FORMAT = 'v2';
 const FINGERPRINT = /^[0-9a-f]{64}$/;
-/** A data directory, as `readGraphDataDirectoryDigest` gives it. */
+/** A data directory, as `readGraphDataDirectoryId` gives it. */
 const DIRECTORY = /^[0-9a-f]{16}$/;
 const STATE_GRAPH_FILTER = 'FILTER(STRSTARTS(STR(?stateGraph), "did:dkg:context-graph:") && '
   + `STRENDS(STR(?stateGraph), ${sparqlString(`/${READ_GRAPH_SEGMENT}/state`)}))`;
@@ -87,11 +87,11 @@ export interface ReadGraphBuildProgress {
   readonly journals?: readonly string[];
 }
 
-/** A start-up's data directories, as `readGraphDataDirectoryDigest` gives them. */
+/** A start-up's data directories, as `readGraphDataDirectoryId` gives them. */
 export interface ReadGraphStartJournals {
   /** The one whose journal the start-up read: only a record that names it may go on. */
   readonly own: string;
-  /** The runtime's whose journals hold every mark (`readGraphMarkJournalDigests`): a record the start-up carries on names these. */
+  /** The runtime's whose journals hold every mark (`readGraphMarkJournalIds`): a record the start-up carries on names these. */
   readonly all: readonly string[];
 }
 
@@ -129,7 +129,7 @@ export function resumableReadGraphBuildProgress(
 /**
  * Replace a read graph's record with `progress`, only while its row is
  * `state` at `progress.generation`, naming the data directories `journals`
- * (`readGraphMarkJournalDigests`). Throws for progress the format cannot
+ * (`readGraphMarkJournalIds`). Throws for progress the format cannot
  * carry.
  */
 export function readGraphBuildProgressUpdate(
