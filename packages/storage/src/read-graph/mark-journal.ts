@@ -10,15 +10,15 @@
  * before a later mark lands would leave that row for the next start-up to
  * keep: a check's mismatch, or a write whose outcome is unknown, would be
  * forgotten. So such a mark is also written here, with the generation of the
- * row it marks, and start-up marks dirty every row still stored `ready` at
- * that generation. A row that moved on since was marked or rebuilt, and needs
- * nothing.
+ * row it marks, and start-up marks dirty every read graph the journal names
+ * that is not stored dirty, at whatever generation: a newer one does not show
+ * the contents were copied afresh, as a build that goes on from its record
+ * (`./build-progress.ts`) carries an earlier generation's copies to a newer
+ * one. No read graph the journal names goes on from a record.
  *
- * The file is a line per mark, `{generation} {read graph}`. Start-up removes it
- * once its own marks are stored; a later start-up of the same process
- * (`./startup.ts`) keeps it while a build is still stored at a marked
- * generation, which the next process must not let go on from its record
- * (`./build-progress.ts`). A journal that exists but cannot be read
+ * The file is a line per mark, `{generation} {read graph}`. Start-up
+ * (`./startup.ts`) removes it once its marks are stored. A journal that exists
+ * but cannot be read
  * fails the start-up: it is never taken for an empty one. A mark the journal
  * itself cannot take leaves a note beside it, and a start-up that finds the
  * note keeps no row ready.
@@ -26,9 +26,10 @@
  * Agents of one process over the same backend share its runtime, and any of
  * them may be the one a later process starts alone. So a mark goes to the
  * journal of each of the runtime's data directories (`./data-directories.ts`),
- * and a directory that joins later gets the marks noted before it too. Once
- * one start-up stores a mark, the row moves on to a newer generation, and the
- * same mark in another journal finds nothing to do.
+ * and a directory that joins later gets the marks noted before it too. The
+ * same mark in another journal marks the read graph again, unless it is stored
+ * dirty. Nor does a build go on from a record while this process holds a mark
+ * of its read graph that the store did not take (`hasUnstoredReadGraphMark`).
  */
 
 import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -99,6 +100,12 @@ export function noteUnstoredReadGraphMark(runtime: ReadGraphBackendRuntime, read
   const noted = NOTED.get(runtime) ?? new Set<string>();
   NOTED.set(runtime, noted.add(line));
   for (const dataDir of readGraphDataDirectories(runtime)) appendJournal(dataDir, line);
+}
+
+/** Whether this process noted a mark of `readGraph` at any generation: one the store did not take. */
+export function hasUnstoredReadGraphMark(runtime: ReadGraphBackendRuntime, readGraph: string): boolean {
+  for (const line of NOTED.get(runtime) ?? []) if (line.endsWith(` ${readGraph}\n`)) return true;
+  return false;
 }
 
 function appendJournal(dataDir: string, text: string): void {

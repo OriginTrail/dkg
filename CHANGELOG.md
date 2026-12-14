@@ -71,12 +71,15 @@ All notable changes to the DKG V10 node are documented here. The format is based
   is not served, and it ends equal to its member graphs, with the writes
   and removals made while the build was stopped. The build records how far
   it got at most every 10 seconds. After a restart it goes on only on a
-  node with the same data directory as when it stopped. A copy or drop
-  batch that times out at the store is sent again, with fewer graphs or
-  triples, up to four times in all before the job fails. On a SPARQL
-  endpoint that may still apply a request after its deadline, only a batch
-  it never received is sent again, and a build whose copy it may still
-  apply starts over.
+  node with the same data directory as when it stopped, and only on a
+  store that applies one update at a time, as the default store and
+  Blazegraph do. A copy or drop batch that times out at the store is sent
+  again, with fewer graphs or triples, up to four times in all before the
+  job fails. On a SPARQL endpoint that may still apply a request after its
+  deadline, only a batch it never received is sent again, and a build
+  whose copy it may still apply starts over. So does a build the node
+  marked out of date while the store refused the mark, after a restart
+  too.
 
 ## [10.2.0] - 2026-12-13
 

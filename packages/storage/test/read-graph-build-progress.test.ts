@@ -23,8 +23,8 @@ import {
   READ_GRAPH_DATA_DIRECTORY_TOKEN_FILE, addReadGraphDataDirectory, makeReadGraphDataDirectoryId, readGraphDataDirectoryId,
 } from '../src/read-graph/data-directories.js';
 import {
-  READ_GRAPH_MARK_JOURNAL, READ_GRAPH_MARK_JOURNAL_INCOMPLETE, noteUnstoredReadGraphMark, readGraphMarkJournalIds, readUnstoredReadGraphMarks,
-  useReadGraphMarkJournal,
+  READ_GRAPH_MARK_JOURNAL, READ_GRAPH_MARK_JOURNAL_INCOMPLETE, noteUnstoredReadGraphMark, readGraphMarkJournalIds, readGraphMarkJournalPath,
+  readUnstoredReadGraphMarks, useReadGraphMarkJournal,
 } from '../src/read-graph/mark-journal.js';
 import { readGraphMembership } from '../src/read-graph/membership.js';
 import { wrapReadGraphLayer, type ReadGraphStore } from '../src/read-graph/read-graph-store.js';
@@ -383,6 +383,70 @@ describe('a read-graph build that goes on', () => {
       expect(sent, mark).toEqual(order);
       await expectUnion(adapter, next.layer, next.store, fixture, vm);
     }
+  });
+
+  it('starts over after an unknown copy whose dirty mark the store refuses, and refuses again as the next build reconciles', async () => {
+    const adapter = new HookedStore();
+    Object.defineProperty(adapter, 'readGraphCapabilities', { value: Object.freeze({ ...adapter.readGraphCapabilities, serialUpdates: false }) });
+    const opened = await open(adapter);
+    const { context, fixture, vm, order, extra, wholeVm } = opened;
+    const at = [...fixture.graphs, ...extra].indexOf(order[3]!);
+    const only = q(`urn:s:${at}`, `"v${at}"`, order[3]!);
+    // The copy of the fourth member graph times out with its outcome unknown, and the store refuses every request after
+    // it: the dirty mark that follows, and the one the next build makes as it reconciles.
+    let copies = 0;
+    let refuse = false;
+    adapter.onUpdate = (sparql) => {
+      if (refuse) throw new Error('connection reset');
+      if (copiedGraphs(sparql) === undefined || (copies += 1) !== 4) return;
+      refuse = true;
+      throw timeout('indeterminate');
+    };
+    await expect(buildReadGraph(context, vm)).rejects.toMatchObject({ outcome: 'indeterminate' });
+    await expect(buildReadGraph(context, vm)).rejects.toThrow('connection reset');
+    // The stored build shows only that the marks did not land: this process keeps the read graph dirty.
+    expect((await readStoredReadGraphRow(adapter, wholeVm)).row?.state).toBe('building');
+    expect(opened.layer.runtime.mirror.get(wholeVm)?.state).toBe('dirty');
+    adapter.onUpdate = undefined;
+    // A write takes the triple out of its member graph; then the copy lands, with the triple it read before.
+    await opened.store.delete([only]);
+    await adapter.insert([{ ...only, graph: wholeVm }]);
+    const sent = watchCopies(adapter);
+    const result = await buildReadGraph(context, vm);
+    expect(result).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+    expect(result.resumed).toBeUndefined();
+    expect(sent).toEqual(order);
+    await expectUnion(adapter, opened.layer, opened.store, fixture, vm);
+  });
+
+  it('keeps a stopped build out of service, with its mark noted, when the store refuses to mark it dirty', async () => {
+    const opened = await open();
+    const { adapter, context, dataDir, vm, order, wholeVm } = opened;
+    const stopped = await stopAt(opened, 4);
+    adapter.onUpdate = () => { throw new Error('connection reset'); };
+    await expect(markReadGraphDirty(context, wholeVm)).rejects.toThrow('connection reset');
+    adapter.onUpdate = undefined;
+    // The stored build shows only that the mark did not land, not that its copies are fit to build on.
+    expect(opened.layer.runtime.mirror.get(wholeVm)).toMatchObject({ state: 'dirty', generation: stopped.generation + 1 });
+    expect(readUnstoredReadGraphMarks(dataDir).get(wholeVm)).toEqual(new Set([stopped.generation]));
+    const sent = watchCopies(adapter);
+    const result = await buildReadGraph(context, vm);
+    expect(result.resumed).toBeUndefined();
+    expect(sent).toEqual(order);
+  });
+
+  it('starts over from the record of a read graph whose dirty mark this process could not store', async () => {
+    const opened = await open();
+    const { adapter, context, vm, order, wholeVm } = opened;
+    const stopped = await stopAt(opened, 4);
+    // A mark of the stored build that the store refused, while the mirror holds the stored build again.
+    noteUnstoredReadGraphMark(opened.layer.runtime, wholeVm, stopped.generation);
+    expect(opened.layer.runtime.mirror.get(wholeVm)).toMatchObject({ state: 'building', generation: stopped.generation });
+    const sent = watchCopies(adapter);
+    const result = await buildReadGraph(context, vm);
+    expect(result.resumed).toBeUndefined();
+    expect(sent).toEqual(order);
+    await expectUnion(adapter, opened.layer, opened.store, opened.fixture, vm);
   });
 
   it('sends a drop batch the store timed out on again, with half as many triples', async () => {
@@ -747,10 +811,10 @@ describe('a start-up after a build an earlier process left', () => {
     await expectUnion(adapter, next.layer, next.store, fixture, vm);
   });
 
-  it('keeps in a journal the mark of a build stored at that generation, when the agent starts again in the same process', async () => {
+  it('marks dirty a build its journal names, when the agent starts again in the same process', async () => {
     // Two agents over one backend, both started, so the build's record names both data directories. A write the layer
     // did not maintain, in a member graph the build copied, leaves its mark in both journals; then the second agent
-    // starts again, and its start-up applies its journal, whose mark the stored build has not reached.
+    // starts again, and its start-up applies its journal to the stored build.
     const opened = await open();
     const { adapter, fixture, dataDir, vm, order, wholeVm } = opened;
     const second = mkdtempSync(join(tmpdir(), 'read-graph-progress-'));
@@ -762,8 +826,10 @@ describe('a start-up after a build an earlier process left', () => {
       .toEqual([readGraphDataDirectoryId(dataDir)!, readGraphDataDirectoryId(second)!].sort());
     await adapter.insert([q('urn:s:late', '"late"', order[2]!)]);
     noteUnstoredReadGraphMark(opened.layer.runtime, wholeVm, stopped.generation);
-    await startReadGraphs(opened.store, { dataDir: second, maintains: ours(fixture) });
-    expect(readUnstoredReadGraphMarks(second).get(wholeVm)).toEqual(new Set([stopped.generation]));
+    expect(await startReadGraphs(opened.store, { dataDir: second, maintains: ours(fixture) })).toEqual({ marked: 1, maintained: 1 });
+    expect(await storedRows(adapter)).toEqual({ [wholeVm]: `dirty@${stopped.generation + 1}` });
+    expect(opened.layer.runtime.mirror.get(wholeVm)).toMatchObject({ state: 'dirty', generation: stopped.generation + 1 });
+    expect(readUnstoredReadGraphMarks(second)).toEqual(new Map());
     // The next process starts the second agent first.
     const next = restart(adapter);
     const logs: string[] = [];
@@ -771,6 +837,119 @@ describe('a start-up after a build an earlier process left', () => {
     expect(logs).not.toContain('1 read-graph build(s) an earlier process left go on where they stopped');
     const sent = watchCopies(adapter);
     const result = await buildReadGraph({ store: next.store, dataDir: second, batching: BATCHING }, vm);
+    expect(result.resumed).toBeUndefined();
+    expect(sent).toEqual(order);
+    await expectUnion(adapter, next.layer, next.store, fixture, vm);
+  });
+
+  it('marks dirty a build that went on through one data directory, once another joins with evidence against the copies it kept', async () => {
+    // Two agents over one backend: the build's record names both data directories. Only the second's journal holds the
+    // evidence of a write the layer did not maintain, in a member graph the build had copied, as a process that ran it
+    // alone left it. The next process starts the first agent, whose journal is clean, and the build goes on; then the
+    // second joins. Going on moved the generation, but not the copies the evidence is against.
+    const evidence: Record<string, (opened: Opened, stopped: ReadGraphStateRow) => void> = {
+      'a note that the journal is incomplete': (opened) => writeFileSync(join(opened.dataDir, READ_GRAPH_MARK_JOURNAL_INCOMPLETE), 'incomplete\n'),
+      'a mark at the generation whose copies it kept': (opened, stopped) =>
+        writeFileSync(readGraphMarkJournalPath(opened.dataDir), `${stopped.generation} ${opened.wholeVm}\n`),
+    };
+    for (const [name, leave] of Object.entries(evidence)) {
+      const opened = await open();
+      const { adapter, fixture, dataDir, vm, order, wholeVm } = opened;
+      const first = mkdtempSync(join(tmpdir(), 'read-graph-progress-'));
+      dirs.push(first);
+      useReadGraphMarkJournal(opened.layer.runtime, first);
+      const stopped = await stopAt(opened, 4);
+      expect((await readStoredReadGraphBuildProgress(adapter, wholeVm))?.journals, name)
+        .toEqual([readGraphDataDirectoryId(dataDir)!, readGraphDataDirectoryId(first)!].sort());
+      await adapter.insert([q('urn:s:late', '"late"', order[2]!)]);
+      leave(opened, stopped);
+      const next = restart(adapter);
+      const logs: string[] = [];
+      await startReadGraphs(next.store, { dataDir: first, maintains: ours(fixture), log: (line) => logs.push(line) });
+      expect(logs, name).toContain('1 read-graph build(s) an earlier process left go on where they stopped');
+      await startReadGraphs(next.store, { dataDir, maintains: ours(fixture) });
+      expect(await storedRows(adapter), name).toEqual({ [wholeVm]: `dirty@${stopped.generation + 3}` });
+      expect(readUnstoredReadGraphMarks(dataDir), name).toEqual(new Map());
+      const sent = watchCopies(adapter);
+      const result = await buildReadGraph({ store: next.store, dataDir: first, batching: BATCHING }, vm);
+      expect(result, name).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+      expect(result.resumed, name).toBeUndefined();
+      expect(sent, name).toEqual(order);
+      await expectUnion(adapter, next.layer, next.store, fixture, vm);
+    }
+  });
+
+  it('starts the build over when its journal names the read graph at the generation whose copies the build kept', async () => {
+    // A build stopped, and went on at the next start, which stopped too. The data directory's journal names the read
+    // graph at the generation whose copies the build kept, with a write the layer did not maintain in a member graph it
+    // had copied: a newer generation is no newer copy.
+    const opened = await open();
+    const { adapter, fixture, dataDir, vm, order, wholeVm } = opened;
+    const stopped = await stopAt(opened, 4);
+    await adapter.insert([q('urn:s:late', '"late"', order[2]!)]);
+    await startReadGraphs(restart(adapter).store, { dataDir, maintains: ours(fixture) });
+    expect(await storedRows(adapter)).toEqual({ [wholeVm]: `rebuilding@${stopped.generation + 2}` });
+    writeFileSync(readGraphMarkJournalPath(dataDir), `${stopped.generation} ${wholeVm}\n`);
+    const next = restart(adapter);
+    const logs: string[] = [];
+    await startReadGraphs(next.store, { dataDir, maintains: ours(fixture), log: (line) => logs.push(line) });
+    expect(logs).not.toContain('1 read-graph build(s) an earlier process left go on where they stopped');
+    expect(await storedRows(adapter)).toEqual({ [wholeVm]: `dirty@${stopped.generation + 3}` });
+    const sent = watchCopies(adapter);
+    const result = await buildReadGraph({ store: next.store, dataDir, batching: BATCHING }, vm);
+    expect(result.resumed).toBeUndefined();
+    expect(sent).toEqual(order);
+    await expectUnion(adapter, next.layer, next.store, fixture, vm);
+  });
+
+  it('keeps out of service at start a read graph that a build which went on published, when its journal names the generation whose copies it kept', async () => {
+    const opened = await open();
+    const { adapter, fixture, dataDir, vm, order, wholeVm } = opened;
+    const stopped = await stopAt(opened, 4);
+    await adapter.insert([q('urn:s:late', '"late"', order[2]!)]);
+    const second = restart(adapter);
+    await startReadGraphs(second.store, { dataDir, maintains: ours(fixture) });
+    const published = await buildReadGraph({ store: second.store, dataDir, batching: BATCHING }, vm);
+    expect(published).toMatchObject({ outcome: 'done', resumed: 3, row: { state: 'ready' } });
+    writeFileSync(readGraphMarkJournalPath(dataDir), `${stopped.generation} ${wholeVm}\n`);
+    const next = restart(adapter);
+    expect(await startReadGraphs(next.store, { dataDir, maintains: ours(fixture) })).toEqual({ marked: 1, maintained: 1 });
+    expect(await storedRows(adapter)).toEqual({ [wholeVm]: `dirty@${published.row!.generation + 1}` });
+    expect(servingReadGraphGeneration(next.layer.runtime.mirror.get(wholeVm))).toBeUndefined();
+    const sent = watchCopies(adapter);
+    const result = await buildReadGraph({ store: next.store, dataDir, batching: BATCHING }, vm);
+    expect(result.resumed).toBeUndefined();
+    expect(sent).toEqual(order);
+    await expectUnion(adapter, next.layer, next.store, fixture, vm);
+  });
+
+  it('starts the build over at start on an engine that may still apply a copy a dead process sent', async () => {
+    // The process stops while a copy it sent is still running, as a killed one does, with a record of the copies before
+    // it. The next process starts; a write takes a triple out of the member graph the copy read; then the copy lands,
+    // with the triple from the snapshot it read.
+    const adapter = new HookedStore();
+    Object.defineProperty(adapter, 'readGraphCapabilities', { value: Object.freeze({ ...adapter.readGraphCapabilities, serialUpdates: false }) });
+    const opened = await open(adapter);
+    const { fixture, dataDir, vm, order, extra, wholeVm } = opened;
+    const at = [...fixture.graphs, ...extra].indexOf(order[3]!);
+    const only = q(`urn:s:${at}`, `"v${at}"`, order[3]!);
+    let copies = 0;
+    adapter.onUpdate = (sparql) => {
+      if (copiedGraphs(sparql) !== undefined && (copies += 1) === 4) throw timeout('not_started');
+    };
+    await expect(buildReadGraph({ ...opened.context, batching: { ...BATCHING, batchAttempts: 1 } }, vm)).rejects.toMatchObject({ outcome: 'not_started' });
+    adapter.onUpdate = undefined;
+    const stopped = (await readStoredReadGraphRow(adapter, wholeVm)).row!;
+    expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toMatchObject({ generation: stopped.generation, after: order[2] });
+    const next = restart(adapter);
+    const logs: string[] = [];
+    await startReadGraphs(next.store, { dataDir, maintains: ours(fixture), log: (line) => logs.push(line) });
+    expect(logs).not.toContain('1 read-graph build(s) an earlier process left go on where they stopped');
+    await next.store.delete([only]);
+    await adapter.insert([{ ...only, graph: wholeVm }]);
+    const sent = watchCopies(adapter);
+    const result = await buildReadGraph({ store: next.store, dataDir, batching: BATCHING }, vm);
+    expect(result).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
     expect(result.resumed).toBeUndefined();
     expect(sent).toEqual(order);
     await expectUnion(adapter, next.layer, next.store, fixture, vm);

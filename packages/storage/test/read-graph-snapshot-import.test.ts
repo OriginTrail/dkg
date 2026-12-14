@@ -3,9 +3,12 @@ import { randomUUID } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
 import { MemoryLayer, readGraphIri, readGraphStateGraphIri, readScope } from '@origintrail-official/dkg-core';
 import { BlazegraphStore, OxigraphStore, OxigraphWorkerStore, ReadGraphBuilder, repairReadGraph, readGraphMembership, ReadGraphStore, readGraphBackendRuntime, buildReadGraph, withReadGraphSnapshotImport } from '../src/index.js';
+import { readStoredReadGraphBuildProgress } from '../src/read-graph/build-progress.js';
+import { markReadGraphDirty } from '../src/read-graph/rebuild.js';
 import { isReadGraphSnapshotImportHeld } from '../src/read-graph/snapshot-import-state.js';
 import { parseReadGraphStateRows, readGraphStateRowQuery, readGraphStateReset } from '../src/read-graph/state.js';
 import { AGENT, layerFixture, layeredStore, q, readyRow, expectLayerUnions } from './helpers/read-graph-layer-conformance.js';
+import { copiedGraphs } from './helpers/read-graph-build-resume.js';
 
 const endpoint = process.env.BLAZEGRAPH_TEST_URL;
 if (process.env.DKG_REQUIRE_BLAZEGRAPH === '1' && !endpoint) throw new Error('Blazegraph endpoint required');
@@ -268,4 +271,46 @@ it('keeps background jobs and repair out of a held import, then builds immediate
     expect(builder.status()).toMatchObject({ pending: 0, retrying: [], lastJob: { outcome: 'done' } });
     await expectLayerUnions(f.raw, f.layer, f, 'one post-import background build');
   } finally { await builder.close(); await f.cleanup(); }
+});
+
+it('starts over a stopped build whose member graph a suppressed import write changed, whatever the build recorded', async () => {
+  const f = await fixture();
+  const key = { scope: readScope(f.contextGraphId), layer: MemoryLayer.SharedWorkingMemory };
+  const batching = { pauseRatio: 0, graphsPerBatch: 1, maxGraphsPerBatch: 1, checkpointMs: 0 };
+  const update = f.raw.update!.bind(f.raw);
+  try {
+    await f.fill(6);
+    await markReadGraphDirty({ store: f.layer }, f.readGraphs.wholeSwm);
+    // The build stops after it has copied a member graph of the import, with a record of its copies.
+    const copied: string[] = [];
+    vi.spyOn(f.raw, 'update').mockImplementation(async (sparql, options) => {
+      const graphs = copiedGraphs(sparql);
+      if (graphs !== undefined && copied.length >= 2 && copied.some((graph) => graph.startsWith(f.graph(0).replace(/100$/, '')))) {
+        throw new Error('connection reset');
+      }
+      await update(sparql, options);
+      copied.push(...(graphs ?? []));
+    });
+    await expect(buildReadGraph({ store: f.layer, batching }, key)).rejects.toThrow('connection reset');
+    vi.restoreAllMocks();
+    const stopped = await f.state();
+    expect((await readStoredReadGraphBuildProgress(f.raw, f.readGraphs.wholeSwm))?.generation).toBe(stopped!.generation);
+    // A large import: its seventeenth write changes a member graph the build copied, and is not maintained.
+    const member = copied.find((graph) => graph.startsWith(f.graph(0).replace(/100$/, '')))!;
+    await withReadGraphSnapshotImport(f.store, f.contextGraphId, async () => {
+      for (let n = 21; n <= 36; n++) await f.put(n);
+      await f.store.replaceGraph!(member, [q('urn:bulk:changed', '"changed"', member)]);
+    }, () => {});
+    expect(await f.state()).toMatchObject({ state: 'dirty', generation: stopped!.generation + 1 });
+    const sent: string[] = [];
+    vi.spyOn(f.raw, 'update').mockImplementation(async (sparql, options) => {
+      sent.push(...(copiedGraphs(sparql) ?? []));
+      return update(sparql, options);
+    });
+    const result = await buildReadGraph({ store: f.layer, batching }, key);
+    expect(result).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+    expect(result.resumed).toBeUndefined();
+    expect(sent).toEqual(expect.arrayContaining(copied));
+    await expectLayerUnions(f.raw, f.layer, f, 'a build after a suppressed import write');
+  } finally { await f.cleanup(); }
 });

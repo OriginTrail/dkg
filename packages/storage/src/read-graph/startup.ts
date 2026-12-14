@@ -22,9 +22,11 @@
  * a record it is marked dirty. The rows it does not
  * maintain take the rule of a release that does not maintain read graphs:
  * dirty, unless they already are. A build an earlier process left in the
- * middle goes on from its record of progress (`./build-progress.ts`): with a
- * data directory the record names, whose journal names no unstored mark of its
- * row, start-up starts its rebuild after the mark and carries the record over.
+ * middle goes on from its record of progress (`./build-progress.ts`) only on
+ * a store that applies one update at a time, where no copy that process sent
+ * can land past the fences start-up moves: with a data directory the record
+ * names, whose journal names its read graph at no generation, start-up starts
+ * its rebuild after the mark and carries the record over.
  *
  * It then reads the rows back, makes the backend's mirror hold exactly the
  * maintained ones, reads the registry of each context graph that has one, so
@@ -179,9 +181,10 @@ async function loadReadGraphs(
     return read;
   };
   // A maintained row that may stay ready, if its registry did not move. Without a data directory, no journal kept
-  // the dirty marks the store refused, so no ready row can be trusted across a start.
+  // the dirty marks the store refused, so no ready row can be trusted across a start. A mark at any generation counts:
+  // a build that went on from the copies of a marked generation publishes them under a newer one.
   const mayKeep = (row: ReadGraphStateRow) => options.dataDir !== undefined && maintained(row.readGraph) && keepsReady(row, versions, recorded !== undefined)
-    && journaled.get(row.readGraph)?.has(row.generation) !== true;
+    && !journaled.has(row.readGraph);
   for (const row of found.rows) if (mayKeep(row)) await readRegistry(parseReadGraphIri(row.readGraph)!.scope.contextGraphId);
   const followsRecord = (row: ReadGraphStateRow) => {
     const key = parseReadGraphIri(row.readGraph)!;
@@ -212,13 +215,15 @@ async function loadReadGraphs(
       await target.update(resets.slice(at, at + perRequest).join(';\n'), queryOptions);
     }
   }
-  // Only where the journal kept every mark the store refused, and in working memory only under a recorded identity.
+  // Only where the journal kept every mark the store refused and names none of the read graph, and in working memory
+  // only under a recorded identity. A store that runs updates side by side may still apply a copy the earlier process
+  // sent, from the snapshot it read, after the fences moved: there every build starts over.
   const markedNow = new Set(marked);
   const own = options.dataDir === undefined ? undefined : readGraphDataDirectoryId(options.dataDir);
   const all = readGraphMarkJournalIds(layer.runtime);
-  const journals = own !== undefined && all.includes(own) ? { own, all } : undefined;
+  const journals = own !== undefined && all.includes(own) && layer.adapterCapabilities?.serialUpdates === true ? { own, all } : undefined;
   const resumable = journals === undefined ? [] : found.rows.filter((row) => markedNow.has(row.readGraph) && maintained(row.readGraph)
-    && journaled.get(row.readGraph)?.has(row.generation) !== true
+    && !journaled.has(row.readGraph)
     && (recorded !== undefined || parseReadGraphIri(row.readGraph)?.layer !== MemoryLayer.WorkingMemory));
   try {
     const resumed = journals === undefined ? 0 : await resumeReadGraphBuildsAtStart(target, resumable, versions, async (key) =>
@@ -230,7 +235,7 @@ async function loadReadGraphs(
     options.log?.(`Read-graph builds could not go on from their progress (${error instanceof Error ? error.message : String(error)}); they start over`);
   }
 
-  // Every row the journal named is marked now, or moved on before.
+  // Every read graph the journal named is dirty now: none stays ready or goes on from a record.
   if (options.dataDir !== undefined && journaled.size > 0) clearUnstoredReadGraphMarks(options.dataDir);
   const after = await stateRows(target, queryOptions);
   for (const row of after.rows) if (maintained(row.readGraph)) mirror.set(row);
@@ -279,25 +284,22 @@ const LOADS = new WeakMap<ReadGraphBackendRuntime, Promise<boolean>>();
 
 /**
  * Apply a data directory's journal to a running mirror. Under each journaled
- * read graph's lock, a row stored ready at a journaled generation is marked
- * dirty, in the mirror and then in the store; one the store moved on from
- * needs nothing. A journal noted incomplete counts every read graph of the
- * mirror as journaled at its generation. The journal is removed once every
- * such mark is stored, and only if nothing was added to it meanwhile.
+ * read graph's lock, a row stored in any state but dirty is marked dirty, in
+ * the mirror and then in the store, at whatever generation the journal names
+ * it: a newer one does not show the contents were copied afresh, as a build
+ * that went on from its record carries an earlier generation's copies to it.
+ * A journal noted incomplete counts every read graph of the mirror. The
+ * journal is removed once every such mark is stored, and only if nothing was
+ * added to it meanwhile.
  */
 async function markJournaledRows(target: TripleStore, runtime: ReadGraphBackendRuntime, dataDir: string, options: QueryOptions): Promise<number> {
   const journal = unstoredReadGraphMarksText(dataDir);
   let marked = 0;
   let unstored = false;
-  // A build still stored at a marked generation has not moved on: its mark stays for the next process's start-up,
-  // which must not let that build go on from its record.
-  let building = false;
-  for (const [readGraph, generations] of readGraphMarksAtStart(dataDir, runtime.mirror.rows())) {
+  for (const readGraph of readGraphMarksAtStart(dataDir, runtime.mirror.rows()).keys()) {
     await runtime.locks.withLocks([readGraph], async () => {
       const stored = await readStoredReadGraphRow(target, readGraph, options);
-      if (stored.row !== undefined && generations.has(stored.row.generation)
-        && (stored.row.state === 'building' || stored.row.state === 'rebuilding')) building = true;
-      if (stored.row?.state !== 'ready' || !generations.has(stored.row.generation)) return;
+      if (stored.row === undefined || stored.row.state === 'dirty') return;
       const row = runtime.mirror.get(readGraph);
       if (row && row.state !== 'dirty') runtime.mirror.set(nextReadGraphState(row, { kind: 'mark-dirty' })!);
       try {
@@ -308,7 +310,7 @@ async function markJournaledRows(target: TripleStore, runtime: ReadGraphBackendR
       }
     });
   }
-  if (journal !== undefined && !unstored && !building) clearUnstoredReadGraphMarks(dataDir, journal);
+  if (journal !== undefined && !unstored) clearUnstoredReadGraphMarks(dataDir, journal);
   return marked;
 }
 

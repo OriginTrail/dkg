@@ -32,7 +32,8 @@
  * A batch the store times out on is sent again, halved, after a wait, where
  * nothing of the first send can land after the batches that follow it. A copy
  * whose outcome is unknown where it can land later marks the row dirty, so the
- * next build starts over.
+ * next build starts over; so does one while this process holds a dirty mark of
+ * the read graph that the store did not take (`./mark-journal.ts`).
  */
 
 import { ReadGraphLifecycle, ReadGraphJobError, sameReadGraphRow } from './lifecycle.js';
@@ -59,7 +60,7 @@ import { listReadGraphMemberGraphs, type ReadGraphMemberGraphs } from './member-
 import { matchesGraphNameTest, readGraphMembership, type GraphNameTest } from './membership.js';
 import { readGraphLayerOf } from './read-graph-store.js';
 import { markReadGraphDirtyUnderLock } from './dirty-mark.js';
-import { noteUnstoredReadGraphMark, readGraphMarkJournalIds } from './mark-journal.js';
+import { hasUnstoredReadGraphMark, noteUnstoredReadGraphMark, readGraphMarkJournalIds } from './mark-journal.js';
 import { isHeldReadGraph } from './working-memory-hold.js';
 import { isReadGraphSnapshotImportHeld } from './snapshot-import-state.js';
 import { invalidateReadGraphRuntime, readGraphRecoveryGeneration, syncReadGraphRuntimeWithRecovery } from './recovery.js';
@@ -196,8 +197,10 @@ async function build(job: ReadGraphJob, key: ReadGraphKey): Promise<ReadGraphJob
     if (isReadGraphSnapshotImportHeld(job.runtime, job.readGraph)) return { ended: 'deferred', row: job.runtime.mirror.get(job.readGraph) };
     const stored = await job.reconcile();
     if (stored?.state === 'ready' && isReadGraphRowAccepted(stored, job.versions)) return { ended: 'current', row: stored };
-    // Read before the row moves on: a record counts only under the row it was made under.
-    const recorded = stored !== undefined && mayResumeReadGraphBuild(stored, job.versions) ? await job.recordedProgress() : undefined;
+    // Read before the row moves on: a record counts only under the row it was made under, and not while this process
+    // holds a dirty mark of the read graph that the store did not take.
+    const recorded = stored !== undefined && mayResumeReadGraphBuild(stored, job.versions)
+      && !hasUnstoredReadGraphMark(job.runtime, job.readGraph) ? await job.recordedProgress() : undefined;
     let started: ReadGraphStateRow | undefined;
     if (stored === undefined) {
       job.noteMayHoldPartitions();
