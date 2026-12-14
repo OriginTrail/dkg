@@ -11,16 +11,11 @@
  * text is final, so the asset graphs and the read graphs change together or
  * not at all. The adapter keeps its own staging, cleanup and receipt handling.
  *
- * An `insert` never carries a plan: the layer adds the read-graph quads to the
- * same call, which is one request on every adapter. When the inserted quads
- * change membership (a registry fact in a `_meta` graph) and so need
- * operations, the layer sends that write as one `update` instead: the
- * `INSERT DATA` with its operations around it. Every other write that changes
- * triples carries a plan, and an adapter declares which of those methods it
- * can send in one request ({@link ReadGraphAdapterCapabilities}). The layer
- * never hands a plan to a method its adapter has not declared, and the daemon
- * refuses read graphs on a store whose adapter leaves any of them out
- * ({@link missingReadGraphMethods}).
+ * An insert adds the read-graph quads to the caller's quads and carries the
+ * membership-revision operations in the same request. Every data-changing
+ * method declares whether it can send such a plan atomically. The layer never
+ * hands a plan to an undeclared method; daemon startup refuses read graphs if
+ * the adapter leaves out any implemented write method.
  *
  * With no plan, or a plan with no operations, an adapter sends exactly the
  * request it sends today.
@@ -108,7 +103,7 @@ export const READ_GRAPH_METHOD_MAINTENANCE = Object.freeze({
 } as const satisfies Record<TripleStoreMethodName, ReadGraphMaintenance>);
 
 type MethodsCarryingPlans<T extends Record<string, ReadGraphMaintenance>> = {
-  [K in keyof T]: T[K] extends 'read' | 'none' | 'insert' ? never : K;
+  [K in keyof T]: T[K] extends 'read' | 'none' ? never : K;
 }[keyof T];
 
 /** The write methods whose adapter sends a {@link ReadGraphWritePlan} in the request that changes the data. */
@@ -117,7 +112,7 @@ export type ReadGraphPlannedMethod = MethodsCarryingPlans<typeof READ_GRAPH_METH
 /** Every method in {@link ReadGraphPlannedMethod}, in a fixed order. */
 export const READ_GRAPH_PLANNED_METHODS: readonly ReadGraphPlannedMethod[] = Object.freeze(
   (Object.keys(READ_GRAPH_METHOD_MAINTENANCE) as TripleStoreMethodName[])
-    .filter((method): method is ReadGraphPlannedMethod => !['read', 'none', 'insert'].includes(READ_GRAPH_METHOD_MAINTENANCE[method]))
+    .filter((method): method is ReadGraphPlannedMethod => !['read', 'none'].includes(READ_GRAPH_METHOD_MAINTENANCE[method]))
     .sort(),
 );
 

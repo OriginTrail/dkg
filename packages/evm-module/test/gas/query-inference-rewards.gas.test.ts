@@ -12,7 +12,13 @@
 //   - pool, no value: no receipt lands, so each epoch's money rolls forward and
 //     the node's gross reads 0 without walking the run;
 //   - pool: the node lands receipts in each epoch, and the claim reads its
-//     gross, with nothing to run first.
+//     gross, with nothing to run first;
+//   - pool, service spends: the same, and ServiceSpendingStorage records 50
+//     TRAC of each epoch's publishing pool as spent on services;
+//   - pool, no storage: the same as pool, with no ServiceSpendingStorage
+//     in the Hub, as StakingV10 10.1.0 claimed.
+// The development deploy registers the storage, so every case but the last reads
+// each epoch's service spend.
 // "per epoch" is the cost of each epoch past the first: (4 epochs − 1 epoch) / 3.
 // None has a target; each is held to succeeding within the test network's
 // per-transaction gas.
@@ -24,6 +30,7 @@ import { BaseContract } from 'ethers';
 import hre from 'hardhat';
 
 import {
+  ServiceSpendingStorage,
   ServiceSubscriptionsStorage,
   QueryInferenceSettlement,
   QueryInferenceStorage,
@@ -64,11 +71,12 @@ async function deployFixture() {
     SSS: await at<ServiceSubscriptionsStorage>('ServiceSubscriptionsStorage'),
     SSW: await at<ServiceSubscriptionsWallet>('ServiceSubscriptionsWallet'),
     QS: await at<QueryInferenceSettlement>('QueryInferenceSettlement'),
+    Spending: await at<ServiceSpendingStorage>('ServiceSpendingStorage'),
   };
 }
 
 type Fixture = Awaited<ReturnType<typeof deployFixture>>;
-type Mode = 'no pool' | 'pool not active' | 'pool, no value' | 'pool';
+type Mode = 'no pool' | 'pool not active' | 'pool, no value' | 'pool' | 'pool, service spends' | 'pool, no storage';
 
 describe('@gas StakingV10 claims with and without the query/inference pool', function () {
   before(function () {
@@ -124,8 +132,18 @@ describe('@gas StakingV10 claims with and without the query/inference pool', fun
       await forward(fresh, 'initialize');
       for (const c of [f.QS, f.StakingV10]) await forward(c, 'initialize');
       expect(await fresh.activationEpoch()).to.equal(0n);
+    } else if (mode === 'pool, no storage') {
+      await f.Hub.removeContractByName('ServiceSpendingStorage');
+      expect(await f.StakingV10.serviceSpendingStorage()).to.equal(hre.ethers.ZeroAddress);
     }
-    const withMoney = mode === 'pool, no value' || mode === 'pool';
+    const withMoney = mode !== 'no pool' && mode !== 'pool not active';
+    const withValue = mode === 'pool' || mode === 'pool, service spends' || mode === 'pool, no storage';
+    const withSpends = mode === 'pool, service spends';
+    const writer = await hre.ethers.getImpersonatedSigner(await f.Hub.getContractAddress('PublishingConviction'));
+    if (withSpends) {
+      await hre.network.provider.send('hardhat_setBalance', [writer.address, '0x1000000000000000000']);
+      await f.Spending.connect(await hre.ethers.getSigner(await f.Hub.owner())).setBaseServiceCapPerWindow((1n << 96n) - 1n);
+    }
 
     const [operational, admin, delegator, buyer] = [f.accounts[30], f.accounts[31], f.accounts[10], f.accounts[20]];
     const label = 'gas seller';
@@ -160,7 +178,8 @@ describe('@gas StakingV10 claims with and without the query/inference pool', fun
           walletRequestOf(e, { budgets: [budget(0, CLASS_INFERENCE, 40n * TRAC, UNIT_PRICE)], sessionKey: key.address }),
         );
       }
-      if (mode === 'pool') {
+      if (withSpends) await f.Spending.connect(writer).recordBaseServiceSpend(1n, e, 50n * TRAC, e, [50n * TRAC]);
+      if (withValue) {
         const p = subscriptionIdOf(buyer.address, e);
         const { items } = signedItems({
           domain,
@@ -182,18 +201,18 @@ describe('@gas StakingV10 claims with and without the query/inference pool', fun
     const gas = (await tx.wait())!.gasUsed;
     expect(gas).to.be.lessThan(TX_GAS_LIMIT);
     if (withMoney) {
-      expect(await f.QS.queryInferenceGross(last, node)).to.equal(mode === 'pool' ? 40n * TRAC : 0n);
-      expect(await f.QS.epochPool(last)).to.equal(mode === 'pool' ? 40n * TRAC : 0n);
+      expect(await f.QS.queryInferenceGross(last, node)).to.equal(withValue ? 40n * TRAC : 0n);
+      expect(await f.QS.epochPool(last)).to.equal(withValue ? 40n * TRAC : 0n);
     }
-    // What the claim split: the publishing pool, and the query/inference gross
-    // where the node has value, less the operator fee of 10 %.
-    const gross = 500n * TRAC + (mode === 'pool' ? 40n * TRAC : 0n);
+    // What the claim split: the publishing pool, net of any service spend, and the
+    // query/inference gross where the node has value, less the operator fee of 10 %.
+    const gross = 500n * TRAC - (withSpends ? 50n * TRAC : 0n) + (withValue ? 40n * TRAC : 0n);
     expect(await f.Vault.getNetNodeEpochRewards(node, last)).to.equal(gross - gross / 10n);
     expect((await f.Vault.getPosition(tokenId)).lastClaimedEpoch).to.equal(last);
     return gas;
   };
 
-  for (const mode of ['no pool', 'pool not active', 'pool, no value', 'pool'] as Mode[]) {
+  for (const mode of ['no pool', 'pool not active', 'pool, no value', 'pool', 'pool, service spends', 'pool, no storage'] as Mode[]) {
     it(`claims over 1 and 4 epochs: ${mode}`, async () => {
       const one = await claimGas(mode, 1n);
       f = await loadFixture(deployFixture);

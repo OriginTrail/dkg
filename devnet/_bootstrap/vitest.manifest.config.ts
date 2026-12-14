@@ -14,10 +14,12 @@ const selectResponseTest = resolve(import.meta.dirname, 'select-response.test.ts
 const queryNodeTest = resolve(import.meta.dirname, 'query-node.test.ts').replace(/\\/g, '/');
 const nodeLifecycleTests = ['ownership', 'readiness', 'shell'].map(suite =>
   resolve(import.meta.dirname, `node-lifecycle-${suite}.test.ts`).replace(/\\/g, '/'));
+// devnet.sh's kept Oxigraph binary, against temp node homes (no node started).
+const oxigraphCacheTest = resolve(import.meta.dirname, 'oxigraph-cache.test.ts').replace(/\\/g, '/');
 
 export default defineConfig({
   test: {
-    include: [suiteManifestTest, harnessJsonTest, harnessQueryTest, selectResponseTest, queryNodeTest, ...nodeLifecycleTests, resolve(import.meta.dirname, 'host-store-stats-evidence.test.ts')],
+    include: [suiteManifestTest, harnessJsonTest, harnessQueryTest, selectResponseTest, queryNodeTest, ...nodeLifecycleTests, resolve(import.meta.dirname, 'host-store-stats-evidence.test.ts'), oxigraphCacheTest],
     globals: false,
   },
   resolve: {
