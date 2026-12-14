@@ -11,6 +11,7 @@ import {
 } from '@origintrail-official/dkg-core';
 import {
   supportsAtomicSparqlModify,
+  tryReplaceSubjectProjection,
   type Quad,
   type TripleStore,
 } from '@origintrail-official/dkg-storage';
@@ -586,12 +587,12 @@ async function atomicallyReplaceCuratorMetaSnapshot(
     agent.oversizeTombstoneLog.record(filtered.dropped, 'curator-meta-refresh');
     throw new Error('Refusing partial curator metadata replacement: snapshot contains oversized literals');
   }
-  const replace = prepareCuratorMetaReplacement(contextGraphId, metaGraph, snapshot, keepsLocalMemberList);
+  const projection = prepareCuratorMetaReplacement(contextGraphId, metaGraph, snapshot, keepsLocalMemberList);
   // Preparation performs no writes. Revalidate immediately before activation.
   if (!(await activationHolds())) return false;
   invalidateTargetProjections();
   try {
-    if (!(await replace(agent.store, 'agent.metaRefresh.replace'))) {
+    if (!(await tryReplaceSubjectProjection(agent.store, projection, { source: 'agent.metaRefresh.replace' }))) {
       throw new Error('Triple store does not support atomic curator metadata replacement');
     }
     return true;

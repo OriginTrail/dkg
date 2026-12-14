@@ -6,6 +6,8 @@ import { contextGraphStorageOwnerCandidates, READ_GRAPH_SEGMENT, readGraphIri, r
 import {
   ATOMIC_GRAPH_REPLACE_STAGING_PREFIX,
   BlazegraphStore,
+  ChangelogStore,
+  PreparedSubjectProjection,
   GraphSetIndexStore,
   OxigraphStore,
   OxigraphWorkerStore,
@@ -387,6 +389,18 @@ describe('the read-graph partition guard', () => {
     // The adapter lists in its own order, which depends on what was inserted.
     expect((await readGraphPartitionMaintenanceStore(planted).listGraphs()).sort())
       .toEqual((await readGraphPartitionMaintenanceStore(plain).listGraphs()).sort());
+  });
+
+  it('refuses a prepared projection targeting a partition before the inner mutation', async () => {
+    const raw = new OxigraphStore();
+    opened.push(raw);
+    const log = new ChangelogStore(raw);
+    const commit = vi.spyOn(log, 'replaceSubjectProjection');
+    const guarded = new ReadGraphPartitionStore(log);
+    const projection = new PreparedSubjectProjection({ graph: STATE, root: 'urn:s', keepPredicates: [] }, []);
+    await expect(guarded.replaceSubjectProjection!(projection)).rejects.toBeInstanceOf(ReadGraphPartitionWriteError);
+    expect(commit).not.toHaveBeenCalled();
+    expect(await log.headSeq()).toBe(0);
   });
 
   it('exposes each optional capability exactly when the store below has it', () => {

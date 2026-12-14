@@ -20,7 +20,7 @@ import {
   contextGraphDataGraphUri,
   DKG_ONTOLOGY,
 } from '@origintrail-official/dkg-core';
-import { prepareSubjectProjection, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
+import { PreparedSubjectProjection, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 import { stripLiteral } from './dkg-agent-utils.js';
 
 /** The root `_meta` predicates of a graph's member list. */
@@ -117,7 +117,7 @@ export function prepareCuratorMetaReplacement(
   contextGraphId: string, graph: string, snapshot: readonly Quad[], keepLocalMembers: boolean,
 ) {
   const root = contextGraphDataGraphUri(contextGraphId);
-  return prepareSubjectProjection(keepLocalMembers
+  return new PreparedSubjectProjection(keepLocalMembers
     ? { graph, root, keepPredicates: MEMBER_LIST_ROOT_PREDICATES }
     : {
       graph, root, keepPredicates: [DKG_ONTOLOGY.DKG_REVOKED_AGENT],

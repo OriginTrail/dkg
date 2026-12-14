@@ -96,6 +96,7 @@ export const READ_GRAPH_METHOD_MAINTENANCE = Object.freeze({
   readGraphInventory: 'read',
   listGraphsByPrefix: 'read',
   deleteBySubjectPrefix: 'delete-matching',
+  replaceSubjectProjection: 'declared',
   update: 'declared',
   countQuads: 'read',
   flush: 'read',

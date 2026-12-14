@@ -2,7 +2,7 @@ import { filterGraphInventory, readGraphInventory, readGraphInventoryByPrefix, t
 import { composeGraphEnumerationVisibility } from './graph-enumeration-visibility.js';
 import { parseIntTerm, stripIri, stripLiteral } from "./changelog-terms.js";
 import type { AtomicAssetReplacement } from './atomic-asset-group.js';
-import { subjectProjectionTarget } from './subject-projection.js';
+import { dispatchSubjectProjection, PreparedSubjectProjection } from './subject-projection.js';
 import { ChangelogReservedGraphs } from './changelog-reserved-graphs.js';
 import { assertSubjectAndInsertPayload } from './atomic-subject-insert.js';
 import { randomUUID } from 'node:crypto';
@@ -460,6 +460,18 @@ export class ChangelogStore implements TripleStoreDecorator, ChangelogReader, So
     });
   }
 
+  async replaceSubjectProjection(projection: PreparedSubjectProjection, options?: QueryOptions): Promise<void> {
+    const { graph } = PreparedSubjectProjection.read(projection);
+    if (!this.enabled) return dispatchSubjectProjection(this.inner, projection, options);
+    this.reservedGuard.assertNotReserved(graph, 'replaceSubjectProjection');
+    await this.runAtomicMutation({
+      operation: 'update',
+      touchedGraphs: [graph],
+      options,
+      execute: scoped => dispatchSubjectProjection(this.inner, projection, scoped),
+    });
+  }
+
   async replaceSubject(
     graphUri: string,
     subject: string,
@@ -544,9 +556,7 @@ export class ChangelogStore implements TripleStoreDecorator, ChangelogReader, So
     }
     if (!this.enabled) return this.inner.update(sparql, options);
     // Reject BEFORE the mutation runs so it never touches the reserved plane.
-    const projectionGraph = subjectProjectionTarget(sparql, options);
-    if (projectionGraph === undefined) this.reservedGuard.assertNoReservedRef(sparql, 'update');
-    else this.reservedGuard.assertNotReserved(projectionGraph, 'update');
+    this.reservedGuard.assertNoReservedRef(sparql, 'update');
     await this.runExclusiveMutation('update', options, async scoped => {
       await this.inner.update!(sparql, { ...options, ...scoped });
       const hinted = (options?.touchedGraphs ?? []).filter((g) => !this.reservedGuard.isReservedGraph(g));

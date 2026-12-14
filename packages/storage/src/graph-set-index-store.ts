@@ -1,3 +1,4 @@
+import { dispatchSubjectProjection, PreparedSubjectProjection } from './subject-projection.js';
 import { boundGraphInventory, filterGraphInventory, measureGraphInventory, readCompleteGraphInventory, readGraphInventory, readGraphInventoryByPrefix, type MeasuredGraphInventory } from './graph-inventory-materialization.js';
 import { graphCatalogFlightKey } from './graph-catalog-flight-key.js';
 import { assertGraphCatalogWithinInternalLimit, internalCatalogReadOptions, isStoreInternalLimitError, readCompleteGraphCatalog } from './graph-catalog-internal-limit.js';
@@ -410,6 +411,13 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
     });
   }
 
+  async replaceSubjectProjection(projection: PreparedSubjectProjection, options?: QueryOptions): Promise<void> {
+    const { graph } = PreparedSubjectProjection.read(projection);
+    return runLogicalStoreMutation(this.inner, 'update', options, scoped =>
+      this.runReplacementMutation('update', [graph], scoped,
+        () => dispatchSubjectProjection(this.inner, projection, scoped)));
+  }
+
   async replaceSubject(
     graphUri: string,
     subject: string,
@@ -440,7 +448,7 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
   }
 
   private async runReplacementMutation(
-    operation: 'replaceGraph' | 'replaceSubject' | 'replaceSubjectAndInsert',
+    operation: 'replaceGraph' | 'replaceSubject' | 'replaceSubjectAndInsert' | 'update',
     touchedGraphs: string[],
     options: QueryOptions | undefined,
     execute: () => Promise<void>,

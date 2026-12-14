@@ -186,6 +186,22 @@ const key = (quad: Quad) => `${quad.subject} ${quad.predicate} ${quad.object}`;
 const keysOf = (rows: readonly Quad[]) => [...new Set(rows.map(key))].sort();
 const projectionOf = async (store: TripleStore) => keysOf(await metaRows(store));
 
+it.each(['"42"^^<integer>', '"42"^^<https://example.org/%zz>'])(
+  'rejects a public snapshot with invalid datatype %s before mutation', async object => {
+    const raw = await holding([...HELD_DEFINITION, ...HELD_MEMBER_LIST]);
+    const before = await projectionOf(raw);
+    const store = new ChangelogStore(raw);
+    const update = vi.spyOn(raw, 'update');
+    const replace = vi.spyOn(store, 'replaceSubjectProjection');
+    const agent = refreshAgent(store, [...served(OWNER), rootRow('urn:extension', object)]);
+    await expect(runCuratorMetaRefreshFromPeer(agent, contextGraphId, SERVING_PEER_ID, RELAYED)).resolves.toBe(false);
+    expect(replace).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+    expect(await projectionOf(raw)).toEqual(before);
+    expect(await store.headSeq()).toBe(0);
+  },
+);
+
 describe.each(['subject replacement', 'staged update'] as const)('a node\'s member list through the %s', (path) => {
   it.each([DKG_ONTOLOGY.DKG_DELEGATION_ISSUED_AT, DKG_ONTOLOGY.DKG_DELEGATION_EXPIRES_AT])('replaces timestamp-only remnants (%s) with a usable delegation', async predicate => {
     const subject = `did:dkg:agent-delegation:${contextGraphId}:${SERVED_MEMBER}`;

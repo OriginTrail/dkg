@@ -1,4 +1,4 @@
-export { prepareSubjectProjection, type SubjectProjection } from './subject-projection.js';
+export { PreparedSubjectProjection, tryReplaceSubjectProjection, type SubjectProjection } from './subject-projection.js';
 export { withReadGraphSnapshotImport } from './read-graph/snapshot-import.js';
 export { asQueryReadAdmissionCapability, type QueryReadAdmissionCapability } from './query-read-admission-capability.js';
 export {

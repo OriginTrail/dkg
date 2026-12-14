@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { expect, it, vi } from 'vitest';
-import { ChangelogStore, OxigraphStore, prepareSubjectProjection } from '../src/index.js';
+import { ChangelogStore, GraphSetIndexStore, OxigraphStore, PreparedSubjectProjection, tryReplaceSubjectProjection } from '../src/index.js';
 
 it.each(['<urn:unused>', '42', 'true', '"unused"', 'UNDEF', '"unused"^^<urn:type>'])('rejects reserved targets after a VALUES column %s before either dispatch and preserves existing rows', async first => {
   const raw = new OxigraphStore(); const log = new ChangelogStore(raw);
@@ -124,33 +124,62 @@ it('keeps graph validation separate from projection data and rejects reserved de
   const graph = 'urn:public', root = 'urn:root', reserved = 'urn:dkg:changelog';
   const reference = { subject: root, predicate: 'urn:link', object: reserved, graph };
   try {
-    const replace = prepareSubjectProjection({ graph, root, keepPredicates: [] }, [reference]);
-    expect(await replace(log, 'test.projection')).toBe(true);
+    const replace = new PreparedSubjectProjection({ graph, root, keepPredicates: [] }, [reference]);
+    const indexed = new GraphSetIndexStore(log);
+    const options = { source: 'test.projection' };
+    const opaque = vi.spyOn(log, 'update');
+    expect(await tryReplaceSubjectProjection(indexed, replace, options)).toBe(true);
+    expect(opaque).not.toHaveBeenCalled();
+    expect(await indexed.listGraphs()).toContain(graph);
     const row = await raw.query('ASK { GRAPH <urn:public> { <urn:root> <urn:link> <urn:dkg:changelog> } }');
     expect(row).toEqual({ type: 'boolean', value: true });
     const update = vi.spyOn(raw, 'update');
-    const bad = prepareSubjectProjection({ graph: reserved, root, keepPredicates: [] }, []);
-    await expect(bad(log, 'test.projection')).rejects.toThrow(/reserved/i);
-    expect(() => prepareSubjectProjection({ graph, root, keepPredicates: [] },
+    const bad = new PreparedSubjectProjection({ graph: reserved, root, keepPredicates: [] }, []);
+    await expect(tryReplaceSubjectProjection(indexed, bad, options)).rejects.toThrow(/reserved/i);
+    expect(() => new PreparedSubjectProjection({ graph, root, keepPredicates: [] },
       [{ ...reference, graph: reserved }])).toThrow(/multiple graphs/);
     expect(update).not.toHaveBeenCalled();
     expect(await log.headSeq()).toBe(1);
   } finally { vi.restoreAllMocks(); await raw.close(); }
 });
 
-it('retains opaque update checks if a decorator changes a prepared projection', async () => {
+it('binds the destination to the prepared rows and keeps raw text under the opaque update policy', async () => {
   const raw = new OxigraphStore();
   const log = new ChangelogStore(raw);
-  const replace = prepareSubjectProjection({ graph: 'urn:public', root: 'urn:s', keepPredicates: [] }, []);
+  const graph = 'urn:public', root = 'urn:s', reserved = 'urn:dkg:changelog';
+  const selection = { graph, root, keepPredicates: [] };
+  const row = { graph, subject: root, predicate: 'urn:link', object: reserved };
+  const projection = new PreparedSubjectProjection(selection, [row]);
+  const update = vi.spyOn(raw, 'update');
   try {
-    const replaceTarget = new Proxy(log, {
-      get(target, field, receiver) {
-        if (field !== 'update') return Reflect.get(target, field, receiver);
-        return (query: string, options: Parameters<ChangelogStore['update']>[1]) =>
-          target.update(query.replaceAll('<urn:public>', '<urn:dkg:changelog>'), options);
-      },
-    });
-    await expect(replace(replaceTarget, 'test.projection')).rejects.toThrow(/reserved/i);
-    expect(await log.headSeq()).toBe(0);
-  } finally { await raw.close(); }
+    selection.graph = reserved;
+    row.graph = reserved;
+    await log.replaceSubjectProjection(projection, { source: 'test.projection' });
+    expect(update).toHaveBeenCalledTimes(1);
+    const [statement, options] = update.mock.calls[0];
+    expect(options).toMatchObject({ writtenGraphs: [graph], touchedGraphs: [graph], source: 'test.projection' });
+    expect(await raw.countQuads(graph)).toBe(1);
+    await expect(log.update(statement, options)).rejects.toThrow(/reserved/i);
+    await expect(log.update(statement.replaceAll('<urn:public>', '<urn:dkg:changelog>'), options)).rejects.toThrow(/reserved/i);
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(await log.headSeq()).toBe(1);
+  } finally { vi.restoreAllMocks(); await raw.close(); }
+});
+
+it.each(['relative', 'https://example.org/%zz'])('applies the write policy to every projection IRI including %s', invalid => {
+  const graph = 'urn:public', root = 'urn:s';
+  const selection = { graph, root, keepPredicates: [] };
+  const row = { graph, subject: root, predicate: 'urn:link', object: '"ok"' };
+  const error = /relative-iri|rfc3987-iri/;
+  for (const invalidSelection of [
+    { graph: invalid }, { root: invalid }, { keepPredicates: [invalid] },
+    { related: { subjectPrefix: 'urn:member:', anchors: [invalid] } },
+  ]) {
+    expect(() => new PreparedSubjectProjection({ ...selection, ...invalidSelection }, [])).toThrow(error);
+  }
+  for (const term of [
+    { subject: invalid }, { predicate: invalid }, { object: invalid }, { object: `"42"^^<${invalid}>` },
+  ]) {
+    expect(() => new PreparedSubjectProjection(selection, [{ ...row, ...term }])).toThrow(error);
+  }
 });

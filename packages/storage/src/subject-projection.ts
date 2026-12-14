@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-import { assertSafeIri, formatSparqlTerm, sparqlIri, sparqlString } from '@origintrail-official/dkg-core';
-import { tryUpdateWithTouchedGraphs, type Quad, type TripleStore, type UpdateOptions } from './triple-store.js';
+import {
+  assertSafeIri, inspectWritableSparqlTerm, SparqlTermValidationError, sparqlString, type SparqlTermContext,
+} from '@origintrail-official/dkg-core';
+import type { Quad, TripleStore, QueryOptions } from './triple-store.js';
+import { UnsupportedTripleStoreCapabilityError } from './unsupported-capability-error.js';
 
 /** Replace a root's projection and optionally the subjects linked by a known predicate family. */
 export interface SubjectProjection {
@@ -10,27 +13,27 @@ export interface SubjectProjection {
   readonly related?: { readonly subjectPrefix: string; readonly anchors: readonly string[] };
 }
 
-// Bind the validated graph to exactly the generated MODIFY. Decorators spread
-// update options, so the inner token retains its identity. Losing that token
-// or changing the statement restores the normal opaque UPDATE checks.
-const projection = Symbol('subjectProjection');
-const targets = new WeakMap<object, { graph: string; statement: string }>();
-
-export function subjectProjectionTarget(statement: string, options?: UpdateOptions): string | undefined {
-  const token = (options as (UpdateOptions & { [projection]?: object }) | undefined)?.[projection];
-  const prepared = token && targets.get(token);
-  return prepared?.statement === statement ? prepared.graph : undefined;
+// Match the adapters' write policy for every IRI, including literal datatypes.
+// Preparation runs before the caller's final activation check and before I/O.
+function writeTerm(value: string, context: SparqlTermContext): string {
+  const { rendered, iriFailure } = inspectWritableSparqlTerm(value, context);
+  if (iriFailure) {
+    throw new SparqlTermValidationError(
+      `Invalid ${iriFailure.kind} in subject projection ${iriFailure.position}`, iriFailure.termKind,
+    );
+  }
+  return rendered;
 }
 
-/** Snapshot and validate before a caller performs its final activation check. */
-export function prepareSubjectProjection(
-  selection: SubjectProjection,
-  snapshot: readonly Quad[],
-): (store: TripleStore, source: string) => Promise<boolean> {
+function predicate(value: string): string {
+  return writeTerm(value, { position: 'predicate' });
+}
+
+function renderProjection(selection: SubjectProjection, snapshot: readonly Quad[]) {
   const graph = assertSafeIri(selection.graph);
-  const target = sparqlIri(graph);
-  const root = sparqlIri(selection.root);
-  const keep = selection.keepPredicates.map(sparqlIri);
+  const target = writeTerm(graph, { position: 'graph' });
+  const root = writeTerm(selection.root, { position: 'subject' });
+  const keep = selection.keepPredicates.map(predicate);
   const rootRows = `GRAPH ${target} {
     ${root} ?stalePredicate ?staleObject .
     ${keep.length ? `FILTER (?stalePredicate NOT IN (${keep.join(', ')}))` : ''}
@@ -47,7 +50,7 @@ export function prepareSubjectProjection(
       UNION
       {
         GRAPH ${target} {
-          VALUES ?anchor { ${anchors.map(sparqlIri).join(' ')} }
+          VALUES ?anchor { ${anchors.map(predicate).join(' ')} }
           ?staleSubject ?anchor ?authorityValue .
           FILTER(STRSTARTS(STR(?staleSubject), ${sparqlString(subjectPrefix)}))
           ?staleSubject ?stalePredicate ?staleObject .
@@ -57,9 +60,9 @@ export function prepareSubjectProjection(
   }
   const freshRows = `VALUES (?freshSubject ?freshPredicate ?freshObject) { ${snapshot.map(quad => {
     if (quad.graph !== graph) throw new Error('Subject projection spans multiple graphs');
-    const subject = formatSparqlTerm(quad.subject, { position: 'subject' });
-    const predicate = formatSparqlTerm(quad.predicate, { position: 'predicate' });
-    const object = formatSparqlTerm(quad.object, { position: 'object' });
+    const subject = writeTerm(quad.subject, { position: 'subject' });
+    const predicate = writeTerm(quad.predicate, { position: 'predicate' });
+    const object = writeTerm(quad.object, { position: 'object' });
     return `(${subject} ${predicate} ${object})`;
   }).join('\n')} }`;
 
@@ -78,14 +81,43 @@ export function prepareSubjectProjection(
       UNION { ${freshRows} }
     }`;
 
-  return async (store, source) => {
-    const token = {};
-    targets.set(token, { graph, statement });
-    try {
-      const options = { source, writtenGraphs: [graph], [projection]: token };
-      return await tryUpdateWithTouchedGraphs(store, statement, [graph], options);
-    } finally {
-      targets.delete(token);
-    }
-  };
+  return Object.freeze({ graph, statement });
+}
+
+/**
+ * An immutable, single-graph MODIFY. Only a validated selection and snapshot
+ * can construct one. Neither raw SPARQL nor an update hint can supply its target.
+ */
+export class PreparedSubjectProjection {
+  readonly #plan: ReturnType<typeof renderProjection>;
+
+  constructor(selection: SubjectProjection, snapshot: readonly Quad[]) {
+    this.#plan = renderProjection(selection, snapshot);
+  }
+
+  static read(projection: PreparedSubjectProjection) {
+    return projection.#plan;
+  }
+}
+
+/** Decorators receive the structured operation. An update backend receives one MODIFY. */
+export async function dispatchSubjectProjection(
+  store: TripleStore, projection: PreparedSubjectProjection, options?: QueryOptions,
+): Promise<void> {
+  if (store.replaceSubjectProjection) return store.replaceSubjectProjection(projection, options);
+  if (!store.update) throw new UnsupportedTripleStoreCapabilityError('update', 'SubjectProjection');
+  const { graph, statement } = PreparedSubjectProjection.read(projection);
+  await store.update(statement, { ...options, touchedGraphs: [graph], writtenGraphs: [graph] });
+}
+
+export async function tryReplaceSubjectProjection(
+  store: TripleStore, projection: PreparedSubjectProjection, options?: QueryOptions,
+): Promise<boolean> {
+  try {
+    await dispatchSubjectProjection(store, projection, options);
+    return true;
+  } catch (error) {
+    if (error instanceof UnsupportedTripleStoreCapabilityError && error.capability === 'update') return false;
+    throw error;
+  }
 }
