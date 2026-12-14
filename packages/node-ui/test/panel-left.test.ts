@@ -283,6 +283,8 @@ describe('PanelLeft — sidebar cleanup + collapsible sections', () => {
     const { container } = await renderPanel();
     const marketplaceHeader = sectionHeader(container, 'NS Marketplace');
     expect(marketplaceHeader.getAttribute('aria-expanded')).toBe('true');
+    // A screen reader hears the full name with the short one it sees.
+    expect(marketplaceHeader.getAttribute('aria-label')).toBe('Neuro-Symbolic Marketplace (NS Marketplace)');
 
     const items = container.querySelector('.v10-sidebar-marketplace-items');
     expect(items?.textContent).toContain('Browse');

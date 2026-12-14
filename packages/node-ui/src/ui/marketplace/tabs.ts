@@ -17,6 +17,12 @@ const PAGES = Object.keys(MARKETPLACE_PAGES) as MarketplacePage[];
 /** The one centre tab every marketplace page opens in. */
 export const MARKETPLACE_TAB = { id: 'marketplace', label: 'NS Marketplace' } as const;
 
+/**
+ * What a screen reader hears for the tab and the sidebar section. They show the short name where
+ * space is tight; this gives both, as Overview's first line does.
+ */
+export const MARKETPLACE_NAME = 'Neuro-Symbolic Marketplace (NS Marketplace)';
+
 /** The page a path stands for, or null when it isn't a marketplace path. */
 export function marketplacePageAt(pathname: string): MarketplacePage | null {
   const path = pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname;

@@ -437,7 +437,7 @@ export const COPY = {
   "flow.plan.failed": "The epoch is funded, but the plan was not saved: it won't renew until it is.",
   "flow.plan.unsaved": "The plan you confirmed was not saved: the node keeps the plan it had.",
   "page.overview.title": "Neuro-Symbolic Marketplace",
-  "page.overview.desc": "What this node buys and sells this epoch, and what needs attention",
+  "page.overview.desc": "What this node buys and sells on the Neuro-Symbolic Marketplace (NS Marketplace) this epoch, and what needs attention",
   "clock.loading": "Reading the epoch…",
   "clock.unknown": "This node does not report the epoch yet.",
   "clock.epoch": "Epoch {n}",

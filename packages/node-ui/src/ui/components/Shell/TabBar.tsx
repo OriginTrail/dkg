@@ -11,6 +11,7 @@ import { useProjectsStore } from '../../stores/projects.js';
 import { decodeTabId } from '../../lib/tab-target.js';
 import { chooseOpenTab } from '../../lib/shellNavigation.js';
 import { AgentDot } from '../AgentDot.js';
+import { MARKETPLACE_NAME, MARKETPLACE_TAB } from '../../marketplace/tabs.js';
 import { CHEVRON_DOWN, CLOSE_ICON, FILE_ICON, placeIcon } from './nav-icons.js';
 
 export function TabMark({ tab, label }: { tab: CenterTab; label?: string }) {
@@ -99,6 +100,7 @@ export function TabBar() {
               role="tab"
               aria-selected={active}
               aria-keyshortcuts={tab.closable ? 'Delete' : undefined}
+              aria-label={tab.id === MARKETPLACE_TAB.id ? MARKETPLACE_NAME : undefined}
               tabIndex={active ? 0 : -1}
               className={`v10-center-tab${active ? ' active' : ''}${pinned ? ' pinned' : ''}${drag?.id === tab.id ? ' dragging' : ''}${dropClass}`}
               title={labelOf(tab)}

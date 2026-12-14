@@ -26,7 +26,7 @@ import {
   type AgentSidebarIdentity,
 } from '../../lib/contextGraphSidebar.js';
 import { useLocation } from 'react-router-dom';
-import { marketplaceEnabled, marketplacePageShown, type MarketplacePage } from '../../marketplace/tabs.js';
+import { MARKETPLACE_NAME, MARKETPLACE_TAB, marketplaceEnabled, marketplacePageShown, type MarketplacePage } from '../../marketplace/tabs.js';
 import { SidebarSection } from './SidebarSection.js';
 import { DASHBOARD_ICON, placeIcon } from './nav-icons.js';
 import { NODE_PLACE_IDS, PLACES } from '../../lib/tab-target.js';
@@ -442,7 +442,8 @@ function MarketplaceSection({ activeTabId, open, onToggle, onOpen }: { activeTab
   const openMarketplacePage = useMarketplaceNav();
   return (
     <SidebarSection
-      label="NS Marketplace"
+      label={MARKETPLACE_TAB.label}
+      name={MARKETPLACE_NAME}
       active={activePage !== null}
       open={open}
       onToggle={onToggle}

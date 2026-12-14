@@ -189,7 +189,8 @@ describe('writing rules', () => {
 
   // Ana, 11 Dec 2026: headings and text give the full name; the short one is for the tight spaces.
   it('keeps "NS Marketplace" to the sidebar section and the centre tab', () => {
-    const short = allLines.filter(({ text }) => /\bNS Marketplace\b/.test(text));
+    // Where both names stand together, the short one is being introduced.
+    const short = allLines.filter(({ text }) => /\bNS Marketplace\b/.test(text) && !text.includes('Neuro-Symbolic Marketplace (NS Marketplace)'));
     expect(short.length).toBeGreaterThan(0);
     expect(short.filter(({ where }) => !/(marketplace[\\/]tabs\.ts|Shell[\\/]PanelLeft\.tsx)/.test(where)).map(({ where, text }) => `${where}: ${text}`)).toEqual([]);
   });

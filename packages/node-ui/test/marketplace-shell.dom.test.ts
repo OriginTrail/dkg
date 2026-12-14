@@ -95,6 +95,7 @@ function expectAt(shell: HTMLElement, at: { current: string }, v: (typeof VIEWS)
   // One marketplace tab, whichever page it shows.
   expect(useTabsStore.getState().tabs.map((t) => t.id)).toEqual(['dashboard', 'marketplace']);
   expect(shell.querySelector('.v10-center-tab.active')?.textContent).toBe('NS Marketplace');
+  expect(shell.querySelector('.v10-center-tab.active')?.getAttribute('aria-label')).toBe('Neuro-Symbolic Marketplace (NS Marketplace)');
   for (const other of VIEWS) expect(row(shell, other.row).getAttribute('aria-current')).toBe(other === v ? 'page' : null);
 }
 
