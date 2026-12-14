@@ -53,6 +53,25 @@ Both VM publish routes accept `options.publisherNodeIdentityIdOverride`. Use a n
 
 For exact request bodies, response shapes, and MCP tool names, use [Node Skill](node-skill.md).
 
+## A shared asset with a pending catalog handoff
+
+A synchronous `swm/share` can return HTTP 200 with `swmShared: true`, `sealed: true`, and `publishReady: true` while the committed share still owes its catalog handoff. The same result can appear in a one-shot create with `alsoShareSwm: true`. The response identifies the durable recovery job:
+
+```json
+{
+  "catalogHandoff": {
+    "state": "pending",
+    "reason": "authority-transition",
+    "recoveryJobId": "<job-id>",
+    "recoveryStatusUrl": "/api/knowledge-assets/swm/share-jobs/<job-id>"
+  }
+}
+```
+
+The data is already committed to SWM; the catalog handoff is still pending. Follow `recoveryStatusUrl`, or run `dkg ka share-job <job-id>`, until the job succeeds. If it stops retrying, inspect the job and use the documented [share recovery operations](../use-dkg/async-queue-operations.md). Do not create another asset or resend the share to complete this handoff.
+
+While that job owns unfinished recovery, attempts to write, discard, or reopen the sealed asset can return HTTP 409 with `code: "KA_PROMOTE_RECOVERY_REQUIRED"` and the recovery job details. Wait for the original job to release the asset before changing it. `publishReady: true` describes the committed sealed content; it does not mean catalog delivery has completed.
+
 ## Listing async jobs
 
 `GET /api/knowledge-assets/swm/share-jobs` (async share jobs) and `GET /api/publisher/jobs` (async publish jobs) answer with **every job that matches the filters** by default, as `{ "jobs": [...] }`. That is unchanged. On a node with a long job history that read takes long, so both routes can also page. Paging is opt-in: a request that sends neither `cursor` nor `pageSize` gets the complete list.

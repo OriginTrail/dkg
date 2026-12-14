@@ -23,10 +23,11 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { ethers } from 'ethers';
+import { handleSellerEarnings } from './marketplace-earnings.js';
 import {
   MarketplaceRefusal,
   PlanError,
-  accountsView,
+  accountsAccessView,
   addBuyer,
   buyerConsent,
   catalogView,
@@ -42,6 +43,7 @@ import {
   planView,
   refusalOf,
   removeBuyer,
+  savePlan,
   sellerStatusView,
   sellerView,
   serviceDetailView,
@@ -58,6 +60,8 @@ import {
   type Seller,
 } from '@origintrail-official/dkg-marketplace';
 import { isHubBindingNotFoundError, type BuyerLimits } from '@origintrail-official/dkg-chain';
+import { handleMarketplaceStatus } from './marketplace-status.js';
+import { planRouteAnswer } from './marketplace-plan.js';
 import { canAdministerNode } from '../../auth.js';
 import { statementsRouteAnswer } from './marketplace-statements.js';
 import { jsonResponse, readBody, respondIfChainRpcTransportError, sanitizeRpcMessage, SMALL_BODY_BYTES } from '../http-utils.js';
@@ -65,8 +69,12 @@ import { keysRouteAnswer } from './marketplace-keys.js';
 import type { RequestContext } from './context.js';
 import { handleMarketplaceAgentRoutes, isMarketplaceAgentRoute } from './marketplace-agent.js';
 import { handleMarketplaceGatewayRoutes } from './marketplace-gateway.js';
+import { accountAccessRouteAnswer } from './marketplace-account-access.js';
 import { isMarketplaceGatewayRoute } from './marketplace-gateway-paths.js';
+import { handleMarketplaceSellerActions } from './marketplace-seller-actions.js';
 import { handleMarketplaceSellerReads } from './marketplace-seller-reads.js';
+import { handleMarketplaceSettings } from './marketplace-settings.js';
+import { handleMarketplaceSellerAdd } from './marketplace-seller-add.js';
 
 const PREFIX = '/api/marketplace';
 
@@ -89,6 +97,7 @@ const REFUSAL_STATUS: Readonly<Record<string, number>> = {
   ZeroSessionKey: 400,
   ConsentMissing: 400,
   InvalidConsentSignature: 400,
+  IdempotencyKeyRequired: 400,
   NodeAdminRequired: 403,
   NotAccountOwner: 403,
   NotSubscriptionBuyer: 403,
@@ -103,6 +112,7 @@ const REFUSAL_STATUS: Readonly<Record<string, number>> = {
   QueryInferencePaused: 503,
   QueryInferenceNotActive: 503,
   MarketplaceOff: 503,
+  PlanNotSaved: 503,
   TopUpOutcomeUnknown: 503,
 };
 
@@ -162,7 +172,7 @@ function gatewayOf(ctx: RequestContext): Gateway {
 /** The gateway's held value of a budget, while the gateway runs. */
 function heldOf(ctx: RequestContext): HeldValue | undefined {
   const gateway = ctx.marketplaceGateway;
-  return gateway ? (subscriptionId, budgetIndex) => gateway.heldValue(subscriptionId, budgetIndex) : undefined;
+  return gateway ? (subscriptionId, budgetIndex) => gateway.budgetExposure(subscriptionId, budgetIndex) : undefined;
 }
 
 /** The subscription a funding or top-up just changed; `null` while the read lags the send, which succeeded. */
@@ -176,7 +186,11 @@ async function sellerAnswer(seller: Seller, method: string, route: string, req: 
   if (method === 'GET' && route === '/seller') return sellerStatusView(seller);
   if (method === 'POST' && route === '/seller/land') return landNowView(seller);
   const price = /^\/seller\/offerings\/(0x[0-9a-fA-F]{64})\/price$/.exec(route);
-  if (method === 'PUT' && price) return setNextPriceView(seller, price[1]!.toLowerCase(), parseWei((await bodyOf(req)).price, 'price'));
+  if (method === 'PUT' && price) {
+    const body = await bodyOf(req);
+    if (body.standing !== undefined && typeof body.standing !== 'boolean') throw new PlanError('standing must be a boolean');
+    return setNextPriceView(seller, price[1]!.toLowerCase(), parseWei(body.price, 'price'), body.standing !== false);
+  }
   return undefined;
 }
 
@@ -211,7 +225,8 @@ async function answer(buyer: Buyer, method: string, route: string, ctx: RequestC
   }
   if (route === '/plan' && method === 'PUT') {
     const plan = parsePlan(await bodyOf(req));
-    await buyer.store.writePlan(plan);
+    // One plan decision: after a change or a tick under way, so a change saves no plan over this one.
+    await savePlan(buyer, plan);
     return planView(buyer, plan);
   }
   if (route === '/plan' && method === 'GET') {
@@ -219,6 +234,8 @@ async function answer(buyer: Buyer, method: string, route: string, ctx: RequestC
     if (!plan) throw new MarketplaceRefusal('PlanNotFound');
     return planView(buyer, plan);
   }
+  const planned = await planRouteAnswer(buyer, method, route, () => bodyOf(req));
+  if (planned !== undefined) return planned;
   // The catalog, from the offers in the Marketplace Context Graph, and the gateway's calls.
   if (method === 'GET' && route === '/catalog') return catalogView(gatewayOf(ctx));
   const service = /^\/services\/(0x[0-9a-fA-F]{64})$/.exec(route);
@@ -240,8 +257,10 @@ async function answer(buyer: Buyer, method: string, route: string, ctx: RequestC
   const statements = await statementsRouteAnswer(buyer, method, route, ctx);
   if (statements !== undefined) return statements;
   if (method === 'GET' && route === '/funding') return withRedactedAccountsError(await fundingView(buyer));
-  if (method === 'GET' && route === '/accounts') return withRedactedAccountsError(await accountsView(buyer));
+  if (method === 'GET' && route === '/accounts') return withRedactedAccountsError(await accountsAccessView(buyer));
   if (method === 'GET' && route === '/accounts/contracts') return contractsView(buyer);
+  const access = await accountAccessRouteAnswer(buyer, method, route, () => bodyOf(req));
+  if (access !== undefined) return access;
 
   // GET, POST /keys, PUT /keys/{keyId} and POST /keys/{keyId}/revoke: the gateway's access keys, the node admin's alone.
   const keyed = await keysRouteAnswer(method, route, ctx, () => bodyOf(req));
@@ -286,11 +305,21 @@ async function answer(buyer: Buyer, method: string, route: string, ctx: RequestC
 
 export async function handleMarketplaceRoutes(ctx: RequestContext): Promise<void> {
   const { req, res, path } = ctx;
+  // The seller's earnings show money: the node admin's alone, while selling runs (marketplace-earnings.ts).
+  if (req.method === 'GET' && path === `${PREFIX}/seller/earnings`) return handleSellerEarnings(ctx);
   if (path !== PREFIX && !path.startsWith(`${PREFIX}/`)) return;
+  // The status answers while buying and selling are off: every page's epoch clock reads it.
+  if (req.method === 'GET' && path === `${PREFIX}/status`) return handleMarketplaceStatus(ctx);
   // The gateway checks its own callers, before anything else.
   if (isMarketplaceGatewayRoute(req.method, path)) return handleMarketplaceGatewayRoutes(ctx);
+  // The seller's actions on an offering: pause, resume, withdraw, publish and check (marketplace-seller-actions.ts).
+  if (await handleMarketplaceSellerActions(ctx)) return;
   // The seller's reads check what each needs themselves: what selling needs and the wallets answer with both off.
   if (await handleMarketplaceSellerReads(ctx)) return;
+  // The settings answer while buying and selling are off, since they turn them on (marketplace-settings.ts).
+  if (await handleMarketplaceSettings(ctx)) return;
+  // Adding a service: a test call to its backend, and the service saved (marketplace-seller-add.ts).
+  if (await handleMarketplaceSellerAdd(ctx)) return;
   const selling = path === `${PREFIX}/seller` || path.startsWith(`${PREFIX}/seller/`);
   const buyer = ctx.marketplace;
   const seller = ctx.marketplaceSeller;

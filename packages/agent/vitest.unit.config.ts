@@ -345,6 +345,7 @@ export default defineConfig({
       "test/sync-byte-budget-pages.test.ts",
       "test/sync-exact-serving-recovery.test.ts",
       "test/sync-exact-plan-session.test.ts",
+      "test/sync-plan-generation.test.ts",
       "test/sync-append-in-place.test.ts",
       "test/sync-memory-metrics.test.ts",
       "test/sync-responder-metrics.test.ts",
@@ -361,6 +362,11 @@ export default defineConfig({
       "test/sync-exact-asset-export-cache.test.ts",
       "test/sync-exact-gzip-export.test.ts",
       "test/sync-backpressure.test.ts",
+      "test/priority-admission-queue.test.ts",
+      "test/priority-admission-fairness.test.ts",
+      "test/sync-backpressure-policy.test.ts",
+      "test/sync-backpressure-selected-reservation.test.ts",
+      "test/sync-backpressure-partitions.test.ts",
       // #3251 — the reserved shared-memory slot and its own bounded queue.
       "test/sync-shared-memory-reserve.test.ts",
       // #3280 — the reserved control-plane slot and its own bounded queue.
@@ -435,6 +441,7 @@ export default defineConfig({
       "test/sync-on-connect-peer-scheduler.test.ts",
       "test/sync-on-connect-graph-scope.test.ts",
       "test/sync-on-connect-authority-catchup-scope.test.ts",
+      "test/simultaneous-startup-sync.test.ts",
       "test/system-context-graph-policy.test.ts",
       "test/on-demand-agents-phonebook.test.ts",
       "test/on-demand-agents-phonebook-agent.test.ts",
@@ -479,6 +486,7 @@ export default defineConfig({
       "test/vm-recovery-provider-policy.test.ts",
       "test/vm-recovery-core-transport-preference.test.ts",
       "test/vm-recovery-stream-setback-policy.test.ts",
+      "test/vm-recovery-private-curator-turn.test.ts",
       "test/vm-recovery-microbatch-host.test.ts",
       "test/vm-recovery-footprint-bridge.test.ts",
       "test/vm-recovery-footprint-bridge-adversarial.test.ts",
@@ -575,6 +583,8 @@ export default defineConfig({
       "test/public-allowlist-peers.test.ts",
       "test/swm-share-holder-cores.test.ts",
       "test/swm-owed-public-share-wiring.test.ts",
+      "test/swm-pending-root-shares.test.ts",
+      "test/swm-pending-root-share-wiring.test.ts",
       // #2827 — SWM authority and plaintext decisions for a joined member of a
       // public, unregistered context graph.
       "test/public-unregistered-member-swm.test.ts",

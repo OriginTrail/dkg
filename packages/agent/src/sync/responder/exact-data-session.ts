@@ -134,7 +134,7 @@ export async function readExactDataSessionPage(params: ExactDataPageParams): Pro
   const getSession = createSessionPlanGetter<ExactDataSession>(memo, key,
     params.exactGraphPlanCacheKey ? params.refreshRowList === true : cache?.refresh === true,
     signal => loadExactDataSession(params, cache, limits, Boolean(memo && key), signal),
-    'Sync session exact-graph plan expired before page completion');
+    'Sync session exact-graph plan expired before page completion', params.refreshGeneration);
   if (!cache) {
     return (await getSession(params.offset, params.signal)).read(
       params.offset, params.limit, params.maxPageBytes, params.signal,

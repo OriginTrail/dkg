@@ -194,6 +194,10 @@ const RPC_USAGE_SNAPSHOT_RAW_CONSUMERS = [
   'shardingTableStorage.getNode', 'randomSamplingStorage.getNodeEpochScore',
   'profileStorage.profileExists', 'convictionStakingStorage.getNodeStakeV10', 'parametersStorage.minimumStake',
   'parametersStorage.protocolTreasury', 'marketplace wallet balance', 'marketplace wallet nonce', 'marketplace base fee',
+  // The seller's earnings: an epoch's operator fee, and the split a claim made of the node's reward.
+  'profileStorage.getOperatorFeePercentageByTimestampReverse', 'parametersStorage.maxOperatorFee',
+  'convictionStakingStorage.isOperatorFeeClaimedForEpoch', 'convictionStakingStorage.getNetNodeEpochRewards',
+  'epochStorage.getEpochPool', 'randomSamplingStorage.getAllNodesEpochScore',
 
   // Background views coalesced into one request, and the bytecode check before it.
   'multicall3.aggregate3',
@@ -229,6 +233,7 @@ const RPC_USAGE_SNAPSHOT_HUB_CONTRACT_NAMES = [
   'ServiceSubscriptionsStorage',
   'QueryInferenceSettlement',
   'QueryInferenceStorage',
+  'EpochStorageV8',
 ] as const;
 
 const RPC_USAGE_SNAPSHOT_HUB_ASSET_NAMES = [
@@ -251,10 +256,13 @@ const RPC_USAGE_SNAPSHOT_HUB_ASSET_NAMES = [
  *
  * v4 adds the marketplace's Hub lookups and views (evm-adapter-marketplace.ts).
  *
- * v5 adds `serviceSubscriptions.version` and `publishingConviction.version`,
+ * v5 adds the seller earnings' reads: an epoch's operator fee, and the split a
+ * claim made of the node's reward, with the `EpochStorageV8` Hub lookup.
+ *
+ * v6 adds `serviceSubscriptions.version` and `publishingConviction.version`,
  * which the marketplace reads for an account scheduled in full.
  */
-export const RPC_USAGE_SNAPSHOT_CONSUMER_VOCABULARY_VERSION = 5 as const;
+export const RPC_USAGE_SNAPSHOT_CONSUMER_VOCABULARY_VERSION = 6 as const;
 
 /** Complete closed vocabulary that the cumulative diagnostic may serialize. */
 export const RPC_USAGE_SNAPSHOT_CONSUMERS: readonly string[] = Object.freeze(

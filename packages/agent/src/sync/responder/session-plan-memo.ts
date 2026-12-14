@@ -14,7 +14,7 @@ export interface SessionPlanMemo<T> {
   get(
     key: string,
     load: () => Promise<T>,
-    options?: { refresh?: boolean; requireExisting?: boolean; signal?: AbortSignal },
+    options?: { refresh?: boolean; refreshGeneration?: string; requireExisting?: boolean; signal?: AbortSignal },
   ): Promise<T | null>;
 }
 
@@ -31,8 +31,8 @@ export function createSessionPlanMemo<T>(
   maxEntries: number,
   accounting?: SessionPlanBudgetAccounting<T>,
 ): SessionPlanMemo<T> {
-  const cached = new Map<string, { value: T; cachedAt: number; budgetEntryId?: symbol }>();
-  const inflight = new Map<string, Promise<T>>();
+  const cached = new Map<string, { value: T; cachedAt: number; budgetEntryId?: symbol; refreshGeneration?: string }>();
+  const inflight = new Map<string, { promise: Promise<T>; refreshGeneration?: string }>();
   const deleteEntry = (key: string, reason: 'expired' | 'released' | 'replaced') => {
     const entry = cached.get(key);
     if (!entry) return;
@@ -49,21 +49,31 @@ export function createSessionPlanMemo<T>(
       throwIfAborted(options?.signal);
       const now = Date.now();
       prune(now);
-      const pending = inflight.get(key);
-      if (pending) {
-        if (!accounting?.drainOnAbort) return raceAgainstAbort(pending, options?.signal);
-        if (!options?.refresh) {
-          const value = await pending;
+      while (true) {
+        const pending = inflight.get(key);
+        if (!pending) break;
+        const supersedesPending = options?.refreshGeneration !== undefined
+          && options.refreshGeneration !== pending.refreshGeneration;
+        if (supersedesPending && options?.requireExisting) return null;
+        // A new session must not inherit an old discovery. Serialize its load
+        // after physical retirement, then recheck: another caller may already
+        // have started the same replacement generation while we waited.
+        const legacyReplacement = options?.refreshGeneration === undefined
+          && options?.refresh && accounting?.drainOnAbort;
+        if (!supersedesPending && !legacyReplacement) {
+          if (!accounting?.drainOnAbort) return raceAgainstAbort(pending.promise, options?.signal);
+          const value = await pending.promise;
           throwIfAborted(options?.signal);
           return value;
         }
-        // An explicit replacement waits for the prior physical load, then
-        // builds its own plan rather than inheriting the older generation.
-        try { await pending; } catch { throwIfAborted(options?.signal); }
+        try { await raceAgainstAbort(pending.promise, options?.signal); }
+        catch { throwIfAborted(options?.signal); }
         throwIfAborted(options?.signal);
       }
       const existing = cached.get(key);
-      if (!options?.refresh && existing) {
+      const matchesGeneration = options?.refreshGeneration === undefined
+        || existing?.refreshGeneration === options.refreshGeneration;
+      if (!options?.refresh && existing && matchesGeneration) {
         cached.delete(key);
         cached.set(key, { ...existing, cachedAt: now });
         if (existing.budgetEntryId) {
@@ -108,11 +118,11 @@ export function createSessionPlanMemo<T>(
           if (!cached.has(key)) {
             while (cached.size >= maxEntries) deleteEntry(cached.keys().next().value!, 'released');
           }
-          cached.set(key, { value, cachedAt: Date.now(), budgetEntryId });
+          cached.set(key, { value, cachedAt: Date.now(), budgetEntryId, refreshGeneration: options?.refreshGeneration });
           return value;
         })
-        .finally(() => inflight.delete(key));
-      inflight.set(key, pendingLoad);
+        .finally(() => { if (inflight.get(key)?.promise === pendingLoad) inflight.delete(key); });
+      inflight.set(key, { promise: pendingLoad, refreshGeneration: options?.refreshGeneration });
       if (!accounting?.drainOnAbort) return raceAgainstAbort(pendingLoad, options?.signal);
       const value = await pendingLoad;
       throwIfAborted(options?.signal);
@@ -148,7 +158,9 @@ export function createPageOnlySessionPlanMemo<T>(
       // Opaque request tokens need not have a small wire spelling. Retain a
       // fixed-size digest of the complete server-derived scope/generation.
       const boundedKey = bytesToHex(sha256(new TextEncoder().encode(key)));
-      return memo.get(boundedKey, load, options);
+      const refreshGeneration = options?.refreshGeneration === undefined ? undefined
+        : bytesToHex(sha256(new TextEncoder().encode(options.refreshGeneration)));
+      return memo.get(boundedKey, load, { ...options, refreshGeneration });
     },
   };
 }

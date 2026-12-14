@@ -215,11 +215,16 @@ describe('SKILL.md file', () => {
     // synchronous/async non-custodial failure modes; omitting it would make the
     // canonical skill inaccurate for the newly exposed API.
     //
-    // 1000 lines stays a realistic ceiling: well below the documented Agent Skills
+    // Pending share recovery (GH#3364) raised the cap 1000 → 1050. A committed
+    // share can report a pending catalog handoff with its recovery job, and edits
+    // return 409 KA_PROMOTE_RECOVERY_REQUIRED until that job releases the asset;
+    // agents need both to wait for recovery instead of resending the share.
+    //
+    // 1050 lines stays a realistic ceiling: well below the documented Agent Skills
     // "should be concise" guidance for very large skills, while still catching
     // unbounded growth (e.g. an accidental dump of full OpenAPI schema in-line).
     const lines = skillContent.split('\n').length;
-    expect(lines).toBeLessThan(1000);
+    expect(lines).toBeLessThan(1050);
   });
 });
 

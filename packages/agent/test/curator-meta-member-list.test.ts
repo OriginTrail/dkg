@@ -20,6 +20,8 @@ import {
 } from '@origintrail-official/dkg-core';
 import { OxigraphStore, type Quad, type TripleStore } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
+import { hasActiveApprovedMemberDelegation } from '../src/context-graph-member-proof.js';
+import { resolveApprovedMemberAcceptanceDecision } from '../src/internal/context-graph-authority/approved-member-acceptance.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -171,6 +173,133 @@ const keysOf = (rows: readonly Quad[]) => [...new Set(rows.map(key))].sort();
 const projectionOf = async (store: TripleStore) => keysOf(await metaRows(store));
 
 describe.each(['subject replacement', 'staged update'] as const)('a node\'s member list through the %s', (path) => {
+  it.each([DKG_ONTOLOGY.DKG_DELEGATION_ISSUED_AT, DKG_ONTOLOGY.DKG_DELEGATION_EXPIRES_AT])('replaces timestamp-only remnants (%s) with a usable delegation', async predicate => {
+    const subject = `did:dkg:agent-delegation:${contextGraphId}:${SERVED_MEMBER}`;
+    const remnant = { subject, predicate, object: literal('1'), graph: metaGraph };
+    const store = await holding([...HELD_DEFINITION, ...HELD_MEMBER_LIST, remnant]);
+    const snapshot = [...served(OWNER), { subject, predicate: DKG_ONTOLOGY.DKG_DELEGATION_ISSUED_AT,
+      object: literal('2'), graph: metaGraph }];
+    const agent = refreshAgent(asSeenThrough(store, path), snapshot);
+    expect(await runCuratorMetaRefreshFromPeer(agent, contextGraphId, SERVING_PEER_ID,
+      { ...RELAYED, acceptMemberList: true })).toBe(true);
+    const installed = await metaRows(store);
+    expect(keysOf(installed)).toEqual(keysOf([...snapshot, LOCAL_REVOCATION]));
+    expect(hasActiveApprovedMemberDelegation(contextGraphId, installed,
+      { approvedAgentAddress: SERVED_MEMBER, expectedDelegateePeerId: SERVING_PEER_ID })).toBe(true);
+  });
+
+  it.each([false, true])('isolates a public-only caller from a private definition (force=%s)', async force => {
+    const store = await holding([]);
+    const snapshot = [
+      ...servedDefinition(OWNER).map(q => q.predicate === DKG_ONTOLOGY.DKG_ACCESS_POLICY ? { ...q, object: literal('private') } : q),
+      rootRow(DKG_ONTOLOGY.DKG_CREATOR, `did:dkg:agent:${OWNER}`),
+    ];
+    const agent = refreshAgent(asSeenThrough(store, path), snapshot);
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const fetch = agent.fetchSyncPages;
+    let calls = 0;
+    agent.fetchSyncPages = async () => { if (++calls === 1) await held; return fetch(); };
+    const permissive = { ...RELAYED, force, requirePublicDefinition: false };
+    const requests = [runCuratorMetaRefreshFromPeer(agent, contextGraphId, SERVING_PEER_ID, permissive)];
+    try {
+      await vi.waitFor(() => expect(calls).toBe(1));
+      if (force) requests.push(runCuratorMetaRefreshFromPeer(agent, contextGraphId, SERVING_PEER_ID, permissive));
+      for (let i = 0; i < 2; i++) requests.push(runCuratorMetaRefreshFromPeer(agent, contextGraphId, SERVING_PEER_ID,
+        { ...permissive, requirePublicDefinition: true }));
+      release();
+      expect(await Promise.all(requests)).toEqual(force ? [true, true, false, false] : [true, false, false]);
+      expect(calls).toBe(force ? 3 : 2);
+      expect(await projectionOf(store)).toEqual(keysOf(snapshot));
+    } finally { release(); await Promise.allSettled(requests); }
+  });
+
+  it('revalidates distinct live acceptances with equal proofs while sharing followers of the same acceptance', async () => {
+    const store = await holding([...HELD_DEFINITION, ...HELD_MEMBER_LIST]);
+    const snapshot = [...served(OWNER), {
+      subject: `did:dkg:agent-delegation:${contextGraphId}:${SERVED_MEMBER}`,
+      predicate: DKG_ONTOLOGY.DKG_DELEGATION_ISSUED_AT,
+      object: literal(String(Date.now() - 60_000)), graph: metaGraph,
+    }];
+    const agent = refreshAgent(asSeenThrough(store, path), snapshot);
+    const proof = { approvedAgentAddress: SERVED_MEMBER, expectedDelegateePeerId: SERVING_PEER_ID };
+    let secondHolds = true;
+    const firstAuthority = vi.fn(async () => ({ kind: 'plaintext' as const }));
+    const secondAuthority = vi.fn(async () => secondHolds ? { kind: 'plaintext' as const }
+      : { kind: 'private-roster' as const, participantAgents: [SERVED_MEMBER] });
+    const first = await resolveApprovedMemberAcceptanceDecision(proof, firstAuthority);
+    const second = await resolveApprovedMemberAcceptanceDecision(proof, secondAuthority);
+    expect(first.proof).toEqual(second.proof);
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const fetch = agent.fetchSyncPages;
+    let calls = 0;
+    agent.fetchSyncPages = async () => { if (++calls === 1) await held; return fetch(); };
+    const requests = [runCuratorMetaRefreshFromPeer(agent, contextGraphId, SERVING_PEER_ID, RELAYED)];
+    try {
+      await vi.waitFor(() => expect(calls).toBe(1));
+      for (const approvedMember of [first, first, second, second]) {
+        requests.push(runCuratorMetaRefreshFromPeer(agent, contextGraphId, SERVING_PEER_ID,
+          { ...RELAYED, acceptMemberList: true, approvedMember }));
+      }
+      secondHolds = false;
+      release();
+      expect(await Promise.all(requests)).toEqual([true, true, true, false, false]);
+      expect(calls).toBe(3);
+      expect(firstAuthority.mock.calls.length).toBeGreaterThan(1);
+      expect(secondAuthority).toHaveBeenCalledTimes(2);
+      expect(await projectionOf(store)).toEqual(keysOf([...snapshot, LOCAL_REVOCATION]));
+    } finally { release(); await Promise.allSettled(requests); }
+  });
+
+  it.each([false, true])('does not share a definition-only queued refresh with an owner-tied member update (force=%s)', async force => {
+    const store = await holding([...HELD_DEFINITION, ...HELD_MEMBER_LIST]);
+    const agent = refreshAgent(asSeenThrough(store, path), served(OWNER));
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const fetch = agent.fetchSyncPages;
+    let calls = 0;
+    agent.fetchSyncPages = async () => { if (++calls === 1) await held; return fetch(); };
+    const initial = runCuratorMetaRefreshFromPeer(agent, contextGraphId, SERVING_PEER_ID, RELAYED);
+    const requests = [initial];
+    try {
+      await vi.waitFor(() => expect(calls).toBe(1));
+      requests.push(runCuratorMetaRefreshFromPeer(agent, contextGraphId, SERVING_PEER_ID, RELAYED));
+      requests.push(runCuratorMetaRefreshFromPeer(agent, contextGraphId, SERVING_PEER_ID,
+        { ...RELAYED, force, acceptMemberList: true }));
+      // Identical callers still share the one pending authoritative refresh.
+      requests.push(runCuratorMetaRefreshFromPeer(agent, contextGraphId, SERVING_PEER_ID,
+        { ...RELAYED, force, acceptMemberList: true }));
+      release();
+      expect(await Promise.all(requests)).toEqual([true, true, true, true]);
+      expect(calls).toBe(3);
+      expect(await projectionOf(store)).toEqual(keysOf([...served(OWNER), LOCAL_REVOCATION]));
+    } finally { release(); await Promise.allSettled(requests); }
+  });
+
+  it.each([
+    { expectedCuratorAddress: SERVED_MEMBER },
+    { memberProof: { approvedAgentAddress: SERVED_MEMBER, expectedDelegateePeerId: SERVING_PEER_ID } },
+  ])('runs the queued caller\'s own authority validation: %j', async validation => {
+    const store = await holding([...HELD_DEFINITION, ...HELD_MEMBER_LIST]);
+    const agent = refreshAgent(asSeenThrough(store, path), served(OWNER));
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const fetch = agent.fetchSyncPages;
+    let calls = 0;
+    agent.fetchSyncPages = async () => { if (++calls === 1) await held; return fetch(); };
+    const requests = [runCuratorMetaRefreshFromPeer(agent, contextGraphId, SERVING_PEER_ID, RELAYED)];
+    try {
+      await vi.waitFor(() => expect(calls).toBe(1));
+      requests.push(runCuratorMetaRefreshFromPeer(agent, contextGraphId, SERVING_PEER_ID, RELAYED));
+      requests.push(runCuratorMetaRefreshFromPeer(agent, contextGraphId, SERVING_PEER_ID, { ...RELAYED, ...validation }));
+      release();
+      expect(await Promise.all(requests)).toEqual([true, true, false]);
+      expect(calls).toBe(3);
+      expect(await projectionOf(store)).toEqual(keysOf([...servedDefinition(OWNER), ...HELD_MEMBER_LIST]));
+    } finally { release(); await Promise.allSettled(requests); }
+  });
+
   it('stays as it is when a peer the caller did not tie to the curator serves the definition', async () => {
     const store = await holding([...HELD_DEFINITION, ...HELD_MEMBER_LIST]);
     const agent = refreshAgent(asSeenThrough(store, path), served(OWNER));

@@ -81,7 +81,7 @@ describe('subscriptions and dry runs', () => {
       budgetIndex: 0, serviceId: A, serviceClass: 'inference',
       value: String(100n * TRAC), valueTrac: '100.0',
       maxPricePerUnit: String(10n ** 9n), maxPricePerUnitTrac: '0.000000001',
-      used: '0', usedTrac: '0.0', held: '0', heldTrac: '0.0',
+      used: '0', usedTrac: '0.0', held: '0', heldTrac: '0.0', heldReserved: '0', heldReservedTrac: '0.0',
       left: String(100n * TRAC), leftTrac: '100.0',
       softCeiling: String(95n * TRAC), softCeilingTrac: '95.0',
     }]);
@@ -296,12 +296,12 @@ describe('accounts and funding', () => {
   it('answers without waiting for an account list that takes long to read, and from the last list read', async () => {
     const owned = await mock.createPublishingConvictionAccount(120_000n * TRAC);
     const listBuyerAccounts = chain.listBuyerAccounts.bind(chain);
-    const listNodeAccounts = chain.listNodePublishingConvictionAccounts.bind(chain);
+    const listNodeAccounts = chain.listPublishingConvictionAccountsForWallets.bind(chain);
     let granted = 0;
     let owners = 0;
     const releases: Array<(ids: bigint[]) => void> = [];
     chain.listBuyerAccounts = () => { granted += 1; return new Promise<bigint[]>((resolve) => { releases.push(resolve); }); };
-    chain.listNodePublishingConvictionAccounts = () => { owners += 1; return listNodeAccounts(); };
+    chain.listPublishingConvictionAccountsForWallets = (wallets) => { owners += 1; return listNodeAccounts(wallets); };
     const settled = () => new Promise((resolve) => setTimeout(resolve, 0));
     try {
       // No list read yet: both views answer with the balances and no accounts, from one shared read.
@@ -324,7 +324,7 @@ describe('accounts and funding', () => {
       await settled();
     } finally {
       chain.listBuyerAccounts = listBuyerAccounts;
-      chain.listNodePublishingConvictionAccounts = listNodeAccounts;
+      chain.listPublishingConvictionAccountsForWallets = listNodeAccounts;
     }
     const third = await fundingView(buyer);
     expect(third.accountsPending).toBe(false);
