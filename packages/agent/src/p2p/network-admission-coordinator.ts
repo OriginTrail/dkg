@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import {
   PROTOCOL_NETWORK_IDENTITY,
+  createBoundedKeyedLimiter,
   createOperationContext,
   isTransportTimeoutError,
   type DkgNetworkIdentity,
@@ -168,7 +169,7 @@ class InFlightAdmissionAttempt {
 /**
  * A retryable identity-probe failure.
  *
- * Logging contract: the coordinator logs the failed probe itself, once, with
+ * Logging contract: the coordinator samples failed probes, with
  * its reason and the backoff it starts. A backed-off skip throws the subclass
  * {@link NetworkAdmissionProbeBackoffError}: no new probe ran, and it repeats
  * the reason of the probe that opened the backoff window. Callers handle
@@ -230,6 +231,11 @@ export class NetworkAdmissionCoordinator {
   private readonly cleanupRejectedPeerState?: (peerId: string) => void;
   private readonly onPeerRejected?: (peerId: string, quarantineMs: number) => void;
   private readonly onPeerVerified?: (peerId: string) => void;
+  // Fixed reason classes avoid retaining arbitrary transport error text.
+  // Cap the overall rate as well when churn presents many distinct peers.
+  private readonly retryWarnings = createBoundedKeyedLimiter({
+    now: () => Date.now(), intervalMs: 60_000, cacheMax: 1_024, maxEmitsPerWindow: 120,
+  });
   private readonly log?: NetworkAdmissionCoordinatorOptions['log'];
   private readonly probeTimeoutMs: number;
   private readonly probeRetryTimeoutMs: number;
@@ -439,19 +445,26 @@ export class NetworkAdmissionCoordinator {
     return backoff ? ` (automatic probes paused for ${backoff.retryAfterMs}ms)` : '';
   }
 
+  private warnRetryableProbe(
+    peer: CanonicalPeerId, ctx: OperationContext, reason: 'transport' | 'empty' | 'unreadable', detail: string,
+  ): void {
+    const suppressed = this.retryWarnings(`${reason}:${peer}`);
+    if (suppressed === undefined) return;
+    const summary = suppressed ? ` (suppressed=${suppressed})` : '';
+    this.log?.warn(ctx, `Network identity probe for ${peer.slice(-8)} ${detail}${summary}${this.describeProbeBackoff(peer)}`);
+  }
+
   private throwTransientProbeFailure(
     remotePeer: CanonicalPeerId,
     ctx: OperationContext,
     message: string,
+    reason: 'transport' | 'empty' = 'transport',
   ): never {
     // Connection liveness permits an earlier re-probe, never admission without
     // a signed identity. Disconnected peers retain exponential suppression.
     const connected = [...this.getConnections()].some(({ remotePeer: peer }) => peer.toString() === remotePeer);
     this.admission.rememberRetryableProbeFailure(remotePeer, message, 'transient', connected ? 3_000 : undefined);
-    this.log?.warn(
-      ctx,
-      `Network identity probe for ${remotePeer.slice(-8)} failed retryably: ${message}${this.describeProbeBackoff(remotePeer)}`,
-    );
+    this.warnRetryableProbe(remotePeer, ctx, reason, `failed retryably: ${message}`);
     throw new NetworkAdmissionProbeError(remotePeer, message);
   }
 
@@ -504,7 +517,7 @@ export class NetworkAdmissionCoordinator {
     // A stream can close before sending an identity document. This is retryable
     // transport interruption; only a nonempty malformed document is unreadable.
     if (response.byteLength === 0) {
-      this.throwTransientProbeFailure(remotePeer, ctx, 'identity probe ended without a response');
+      this.throwTransientProbeFailure(remotePeer, ctx, 'identity probe ended without a response', 'empty');
     }
 
     let claimed: unknown;
@@ -514,12 +527,9 @@ export class NetworkAdmissionCoordinator {
       const message = err instanceof Error ? err.message : String(err);
       // Store a fixed reason: the SyntaxError message echoes remote-controlled
       // bytes, and the backoff reason is re-interpolated into later thrown
-      // errors and logs. The raw message is still logged once, below.
+      // errors and logs. Only sampled warnings include the raw message.
       this.admission.rememberRetryableProbeFailure(remotePeer, 'unreadable response', 'unreadable-response');
-      this.log?.warn(
-        ctx,
-        `Network identity probe for ${remotePeer.slice(-8)} returned unreadable response: ${message}${this.describeProbeBackoff(remotePeer)}`,
-      );
+      this.warnRetryableProbe(remotePeer, ctx, 'unreadable', `returned unreadable response: ${message}`);
       throw new NetworkAdmissionProbeError(remotePeer, message);
     }
 

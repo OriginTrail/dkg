@@ -345,6 +345,35 @@ describe('runtime-accepted RFC-64 private query authorization', () => {
     expect(fixture.queryEngine.query).not.toHaveBeenCalled();
   });
 
+  it('bounds log bytes across 400 completed queries and preserves redaction on each sample', async () => {
+    const { agent, queryEngine } = runtimePrivateQueryAgent();
+    const info = vi.fn();
+    agent.log.info = info;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1_000);
+    try {
+      const run = (i: number) => QueryMethods.prototype.query.call(
+        agent as never, `SELECT ?s WHERE { ?s ?p "private-${i}" }`, {
+          contextGraphId: RUNTIME_PRIVATE_CG, view: 'verifiable-memory', callerAgentAddress: REMOTE_MEMBER,
+          redactQuery: i % 2 === 0,
+        },
+      );
+      for (let i = 0; i < 400; i++) {
+        expect((await run(i)).bindings).toEqual([{ value: 'visible' }]);
+      }
+      expect(queryEngine.query).toHaveBeenCalledTimes(400);
+      expect(info).toHaveBeenCalledTimes(1);
+      expect(Buffer.byteLength(info.mock.calls[0][1])).toBeLessThan(128);
+      clock.mockReturnValue(61_000);
+      await run(400);
+      expect(info).toHaveBeenCalledTimes(2);
+      expect(info.mock.calls[1][1]).toContain('suppressed=399');
+      expect(JSON.stringify(info.mock.calls)).not.toContain('private-');
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+
   it('uses a live private roster for scoped VM reads without bootstrap config', async () => {
     const fixture = runtimePrivateQueryAgent();
     expect(fixture.agent.config).not.toHaveProperty('rfc64CatalogBootstrap');
