@@ -460,7 +460,7 @@ describe('handleNodeUIRequest node-admin scope', () => {
       searchLogs: () => { calls.push('searchLogs'); return { total: 0, logs: [] }; },
       getRetentionDays: () => retentionDays,
       setRetentionDays: (days: number) => { calls.push(`setRetentionDays:${days}`); retentionDays = days; },
-      prune: () => { calls.push('prune'); },
+      prune: async () => { calls.push('prune'); },
     };
     return { db, calls };
   }

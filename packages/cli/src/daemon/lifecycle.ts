@@ -2950,7 +2950,8 @@ async function runDaemonInnerWithStartupOwnership(
   const PRUNE_INTERVAL_MS = 6 * 60 * 60_000; // 6 hours
   const pruneRuntimeState = async (): Promise<void> => {
     try {
-      dashDb.prune();
+      // In short slices between other work; it never rewrites node-ui.db.
+      await dashDb.prune();
     } catch {
       /* never crash the daemon */
     }
