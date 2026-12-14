@@ -9,11 +9,26 @@ import { copy, type CopyKey } from '../copy.generated.js';
 type Vars = Record<string, string | number>;
 type Tone = 'danger' | 'secondary';
 
-/**
- * A destructive action a row asks about: its button goes in the row's actions, and while it's
- * asking, the row shows its <Consequence> as `below` and leaves the button out.
- */
+/** A destructive action a row asks about before doing it. */
 export interface Ask { testId: string; label: CopyKey; consequence: CopyKey; confirm: CopyKey; vars?: Vars; tone?: Tone; run: () => void }
+
+/** What a row shows for an Ask: the button for its actions, or, while it asks, the consequence for its `below`. */
+export interface Asked { button: React.ReactNode; below: React.ReactNode }
+
+/**
+ * The asking for a set of rows, one open at a time. `ask(key, a)` gives a row both parts for
+ * the action named by `key` (such as the service and what's done to it): the button until it's
+ * pressed, then the consequence until Cancel or the confirm button, which runs the action once.
+ */
+export function useAsk(): (key: string, a: Ask | null, busy?: boolean) => Asked {
+  const [open, setOpen] = useState<string | null>(null);
+  return (key, a, busy = false) => {
+    if (!a) return { button: null, below: undefined };
+    return open === key
+      ? { button: null, below: <AskConsequence ask={a} onDone={() => setOpen(null)} /> }
+      : { button: <AskButton ask={a} busy={busy} onAsk={() => setOpen(key)} />, below: undefined };
+  };
+}
 
 /** The first step on its own: the button that asks. Nothing happens on the click but the asking. */
 export function AskButton({ ask, busy = false, onAsk }: { ask: Ask; busy?: boolean; onAsk: () => void }): React.ReactElement {
@@ -34,7 +49,7 @@ export function AskConsequence({ ask, onDone }: { ask: Ask; onDone: () => void }
 /**
  * A destructive action in two steps: the button, then its consequence with the
  * button that does it and Cancel, in place. Nothing happens on the first click. A row
- * uses AskButton and AskConsequence instead, so the consequence goes under the row.
+ * uses useAsk instead, so the consequence goes under the row.
  */
 export function DestructiveAction({ label, consequence, vars = {}, confirm, onConfirm, busy = false, testId, tone = 'danger' }: {
   label: CopyKey;

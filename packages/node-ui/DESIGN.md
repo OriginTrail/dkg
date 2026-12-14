@@ -126,7 +126,7 @@ Styles belong in a stylesheet. A `style` attribute is only for a value worked ou
 
 A card of headings, text, rows and forms is a `<Card>`: it sets the surface, `--pad-card` and the 16px between its parts, so a page adds neither. Its parts are:
 
-- **`<ItemRow tone title status reason actions />`**: a thing with a state, such as a service or a key. A status mark, the title and its badges, lines of detail, why it's in that state, and its buttons, which go under the text when there's no room beside it. What a button opens, such as a confirmation, goes in `below`, the row's width under the rest: a row with a destructive action shows its `AskButton` in `actions` and, while asking, its `AskConsequence` in `below`.
+- **`<ItemRow tone title status reason actions />`**: a thing with a state, such as a service or a key. A status mark, the title and its badges, lines of detail, why it's in that state, and its buttons, which go under the text when there's no room beside it. What a button opens, such as a confirmation, goes in `below`, the row's width under the rest: a row with a destructive action gets both from `useAsk()`: the button for `actions`, and while it asks, the consequence for `below`.
 - **`<Facts rows />`**: label and value rows, such as a node's stake and fee.
 - **`<Note tone stack>`** and **`<ErrorNote onRetry>`**: see [Feedback states](#feedback-states).
 

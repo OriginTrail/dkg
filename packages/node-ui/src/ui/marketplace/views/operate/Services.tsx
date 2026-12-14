@@ -17,7 +17,7 @@ import { ErrorCard, useLoad } from '../../shared.js';
 import { useMarketplaceNav } from '../../navigation.js';
 import { fmtAt } from '../../amounts.js';
 import { ItemRow, type ItemTone as Tone } from '../../../components/ds/ItemRow.js';
-import { AskButton, AskConsequence, type Ask } from '../../parts/Confirm.js';
+import { useAsk, type Ask, type Asked } from '../../parts/Confirm.js';
 import { priceText } from '../../parts/price.js';
 import { ServiceEditor, ViewOffer, type SavedLine } from './ServiceEditor.js';
 import { AddService } from './AddService.js';
@@ -77,8 +77,7 @@ export function ServicesPanel({ status, addOpen, setAddOpen }: { status: Marketp
   const go = useMarketplaceNav();
   const [panel, setPanel] = useState<Panel>(null);
   const [busy, setBusy] = useState<string | null>(null);
-  /** The ask whose consequence a row shows under itself, by its testId. */
-  const [asking, setAsking] = useState<string | null>(null);
+  const ask = useAsk();
   const [err, setErr] = useState<{ id: string; err: unknown } | null>(null);
   const [notice, setNotice] = useState<Notice[] | null>(null);
   const epoch = status?.epoch ?? list.data?.epoch ?? 0;
@@ -89,28 +88,22 @@ export function ServicesPanel({ status, addOpen, setAddOpen }: { status: Marketp
     run().then(() => { list.reload(); if (done) setNotice([done]); }).catch((e: unknown) => setErr({ id, err: e })).finally(() => setBusy(null));
   };
 
-  /** What a service's row can ask about in its state: withdrawing a paused one, pausing a listed one. */
-  const asksOf = (s: SellerService): { withdraw?: Ask; pause?: Ask } => {
+  /** The one thing a service's row asks about, in its state: withdrawing a paused one, pausing a listed one. */
+  const askOf = (s: SellerService): { key: string; ask: Ask | null } => {
     const st = stateOf(s);
     if (st === 'paused') {
-      return { withdraw: { testId: `mkt-svc-withdraw-${s.serviceId}`, label: 'services.withdraw', confirm: 'services.withdraw.yes', consequence: 'services.withdraw.consequence', vars: { name: s.name },
+      return { key: `${s.serviceId}:withdraw`, ask: { testId: `mkt-svc-withdraw-${s.serviceId}`, label: 'services.withdraw', confirm: 'services.withdraw.yes', consequence: 'services.withdraw.consequence', vars: { name: s.name },
         run: () => act(s.serviceId, () => pendingApi.withdrawService(s.serviceId), { key: 'services.withdrawn.done', vars: { name: s.name } }) } };
     }
-    if (st === 'withdrawn' || st === 'saved' || st === 'not-listed') return {};
-    return { pause: { tone: 'secondary', testId: `mkt-svc-pause-${s.serviceId}`, label: 'services.pause', confirm: 'services.pause.yes', consequence: 'services.pause.consequence',
+    if (st === 'withdrawn' || st === 'saved' || st === 'not-listed') return { key: s.serviceId, ask: null };
+    return { key: `${s.serviceId}:pause`, ask: { tone: 'secondary', testId: `mkt-svc-pause-${s.serviceId}`, label: 'services.pause', confirm: 'services.pause.yes', consequence: 'services.pause.consequence',
       vars: { name: s.name, n: s.listing?.validUntilEpoch ?? '—' }, run: () => act(s.serviceId, () => pendingApi.pauseService(s.serviceId)) } };
   };
-  /** An ask's button, left out while its consequence shows under the row. */
-  const askButton = (ask: Ask | undefined, b: boolean) => (ask && asking !== ask.testId ? <AskButton ask={ask} busy={b} onAsk={() => setAsking(ask.testId)} /> : null);
-  const belowOf = (s: SellerService): React.ReactNode => {
-    const ask = Object.values(asksOf(s)).find((a) => a.testId === asking);
-    return ask ? <AskConsequence ask={ask} onDone={() => setAsking(null)} /> : undefined;
-  };
 
-  const actionsOf = (s: SellerService): React.ReactNode => {
+  /** A row's buttons; `asked` is its ask's button, which is null while the consequence shows under the row. */
+  const actionsOf = (s: SellerService, asked: Asked): React.ReactNode => {
     const st = stateOf(s);
     const b = busy === s.serviceId;
-    const asks = asksOf(s);
     const edit = <button type="button" className="ds-btn" data-testid={`mkt-svc-edit-${s.serviceId}`} data-copy="services.edit" onClick={() => setPanel({ kind: 'edit', serviceId: s.serviceId })}>{copy('services.edit')}</button>;
     const check = <button type="button" className="ds-btn" data-testid={`mkt-svc-check-${s.serviceId}`} data-copy="ov.alert.check" disabled={b} onClick={() => act(s.serviceId, () => pendingApi.checkService(s.serviceId))}><RefreshCw size={14} aria-hidden="true" />{copy('ov.alert.check')}</button>;
     if (st === 'withdrawn' || st === 'saved') return null;
@@ -119,7 +112,7 @@ export function ServicesPanel({ status, addOpen, setAddOpen }: { status: Marketp
         <>
           {s.backend.state === 'down' && check}
           <button type="button" className="ds-btn" data-testid={`mkt-svc-resume-${s.serviceId}`} data-copy="services.resume" disabled={b} onClick={() => act(s.serviceId, () => pendingApi.resumeService(s.serviceId))}>{copy('services.resume')}</button>
-          {askButton(asks.withdraw, b)}
+          {asked.button}
         </>
       );
     }
@@ -136,7 +129,7 @@ export function ServicesPanel({ status, addOpen, setAddOpen }: { status: Marketp
       <>
         {s.backend.state === 'down' && check}
         {edit}
-        {askButton(asks.pause, b)}
+        {asked.button}
         <button type="button" className="ds-btn" data-testid={`mkt-svc-offer-${s.serviceId}`} data-copy="services.offer" onClick={() => setPanel(panel?.kind === 'offer' && panel.serviceId === s.serviceId ? null : { kind: 'offer', serviceId: s.serviceId })}>{copy('services.offer')}</button>
       </>
     );
@@ -178,6 +171,8 @@ export function ServicesPanel({ status, addOpen, setAddOpen }: { status: Marketp
         {list.data && list.data.services.length === 0 && <div className="mkt-muted mkt-sm" data-copy="services.none">{copy('services.none')}</div>}
         {list.data?.services.map((s) => {
           const st = stateOf(s);
+          const { key, ask: a } = askOf(s);
+          const asked = ask(key, a, busy === s.serviceId);
           return (
             <React.Fragment key={s.serviceId}>
               <ItemRow tone={toneOf(s)} testId={`mkt-svc-${s.serviceId}`} state={st}
@@ -196,8 +191,8 @@ export function ServicesPanel({ status, addOpen, setAddOpen }: { status: Marketp
                   </>
                 )}
                 reason={reasonOf(s)}
-                actions={actionsOf(s)}
-                below={belowOf(s)}>
+                actions={actionsOf(s, asked)}
+                below={asked.below}>
                 <span className="mkt-muted mkt-xs" data-copy="_data">{describe(s)}{s.backend.state === 'down' && s.backend.lastAnsweredAt ? `, ${copy('services.lastanswered', { t: fmtTime(s.backend.lastAnsweredAt) })}` : ''}</span>
                 <span className="mkt-figure mkt-sec" data-testid={`mkt-svc-price-${s.serviceId}`} data-copy="_data">{priceLine(s, next)}</span>
                 {s.listing?.message && st === 'not-listed' ? <span className="mkt-muted mkt-xs" data-copy="_data">{s.listing.message}</span> : null}
