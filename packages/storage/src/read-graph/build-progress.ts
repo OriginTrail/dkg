@@ -13,10 +13,10 @@
  * `v2 {generation} {constants copied} {membership fingerprint} {journals}[ {last listed graph copied}]`,
  * fenced by the row's state and generation, and sent only after the copies it
  * counts have returned, so a record never counts more than its generation
- * copied. `{journals}` names the runtime's data directories as the record is
- * written (`./data-directories.ts`), comma-separated, or `-` for none: the
- * journals that take every dirty mark the store refuses in that process
- * (`./mark-journal.ts`). A member graph's name is a safe IRI, with no space,
+ * copied. `{journals}` names, comma-separated or `-` for none, the data
+ * directories whose journals held every dirty mark the store had refused in
+ * that process as the record was written (`./mark-journal.ts`), and take the
+ * later ones. A member graph's name is a safe IRI, with no space,
  * quote or backslash, so the literal needs no escapes. State rows are found by
  * their own predicates, so the record is never taken for one.
  *
@@ -81,8 +81,8 @@ export interface ReadGraphBuildProgress {
   /** The last listed member graph copied, in code-point order; none before the first. */
   readonly after?: string;
   /**
-   * As read back: the data directories whose journals took the dirty marks the recording process could not store.
-   * A writer names the runtime's own instead.
+   * As read back: the data directories whose journals held every dirty mark the recording process could not store.
+   * A writer passes them apart.
    */
   readonly journals?: readonly string[];
 }
@@ -91,7 +91,7 @@ export interface ReadGraphBuildProgress {
 export interface ReadGraphStartJournals {
   /** The one whose journal the start-up read: only a record that names it may go on. */
   readonly own: string;
-  /** Every one of the runtime's: a record the start-up carries on names these. */
+  /** The runtime's whose journals hold every mark (`readGraphMarkJournalDigests`): a record the start-up carries on names these. */
   readonly all: readonly string[];
 }
 
@@ -129,7 +129,7 @@ export function resumableReadGraphBuildProgress(
 /**
  * Replace a read graph's record with `progress`, only while its row is
  * `state` at `progress.generation`, naming the data directories `journals`
- * (`readGraphDataDirectoryDigests`). Throws for progress the format cannot
+ * (`readGraphMarkJournalDigests`). Throws for progress the format cannot
  * carry.
  */
 export function readGraphBuildProgressUpdate(

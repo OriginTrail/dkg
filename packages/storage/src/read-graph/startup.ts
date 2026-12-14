@@ -42,8 +42,10 @@ import { markReadGraphsDirtyAtStart } from '../read-graph-partition-startup.js';
 import { noteStoreMayHoldReadGraphPartitions, readGraphPartitionMaintenanceStore } from '../read-graph-partition-store.js';
 import type { QueryOptions, TripleStore } from '../triple-store.js';
 import { missingReadGraphMethods } from './adapter-contract.js';
-import { noteReadGraphPartitionsOfRuntime, readGraphDataDirectoryDigest, readGraphDataDirectoryDigests } from './data-directories.js';
-import { clearUnstoredReadGraphMarks, readGraphMarksAtStart, unstoredReadGraphMarksText, useReadGraphMarkJournal } from './mark-journal.js';
+import { noteReadGraphPartitionsOfRuntime, readGraphDataDirectoryDigest } from './data-directories.js';
+import {
+  clearUnstoredReadGraphMarks, readGraphMarkJournalDigests, readGraphMarksAtStart, unstoredReadGraphMarksText, useReadGraphMarkJournal,
+} from './mark-journal.js';
 import { syncReadGraphRuntimeWithRecovery } from './recovery.js';
 import type { ReadGraphBackendRuntime } from './runtime.js';
 import { resumeReadGraphBuildsAtStart } from './build-progress.js';
@@ -214,7 +216,7 @@ async function loadReadGraphs(
   const markedNow = new Set(marked);
   const journals = options.dataDir === undefined
     ? undefined
-    : { own: readGraphDataDirectoryDigest(options.dataDir), all: readGraphDataDirectoryDigests(layer.runtime) };
+    : { own: readGraphDataDirectoryDigest(options.dataDir), all: readGraphMarkJournalDigests(layer.runtime) };
   const resumable = journals === undefined ? [] : found.rows.filter((row) => markedNow.has(row.readGraph) && maintained(row.readGraph)
     && journaled.get(row.readGraph)?.has(row.generation) !== true
     && (recorded !== undefined || parseReadGraphIri(row.readGraph)?.layer !== MemoryLayer.WorkingMemory));
@@ -287,9 +289,14 @@ async function markJournaledRows(target: TripleStore, runtime: ReadGraphBackendR
   const journal = unstoredReadGraphMarksText(dataDir);
   let marked = 0;
   let unstored = false;
+  // A build still stored at a marked generation has not moved on: its mark stays for the next process's start-up,
+  // which must not let that build go on from its record.
+  let building = false;
   for (const [readGraph, generations] of readGraphMarksAtStart(dataDir, runtime.mirror.rows())) {
     await runtime.locks.withLocks([readGraph], async () => {
       const stored = await readStoredReadGraphRow(target, readGraph, options);
+      if (stored.row !== undefined && generations.has(stored.row.generation)
+        && (stored.row.state === 'building' || stored.row.state === 'rebuilding')) building = true;
       if (stored.row?.state !== 'ready' || !generations.has(stored.row.generation)) return;
       const row = runtime.mirror.get(readGraph);
       if (row && row.state !== 'dirty') runtime.mirror.set(nextReadGraphState(row, { kind: 'mark-dirty' })!);
@@ -301,7 +308,7 @@ async function markJournaledRows(target: TripleStore, runtime: ReadGraphBackendR
       }
     });
   }
-  if (journal !== undefined && !unstored) clearUnstoredReadGraphMarks(dataDir, journal);
+  if (journal !== undefined && !unstored && !building) clearUnstoredReadGraphMarks(dataDir, journal);
   return marked;
 }
 

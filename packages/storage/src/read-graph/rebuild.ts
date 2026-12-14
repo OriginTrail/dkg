@@ -56,8 +56,7 @@ import {
 import { listReadGraphMemberGraphs, type ReadGraphMemberGraphs } from './member-listing.js';
 import { matchesGraphNameTest, readGraphMembership, type GraphNameTest } from './membership.js';
 import { readGraphLayerOf } from './read-graph-store.js';
-import { noteUnstoredReadGraphMark } from './mark-journal.js';
-import { readGraphDataDirectoryDigests } from './data-directories.js';
+import { noteUnstoredReadGraphMark, readGraphMarkJournalDigests } from './mark-journal.js';
 import { isHeldReadGraph } from './working-memory-hold.js';
 import { isReadGraphSnapshotImportHeld } from './snapshot-import-state.js';
 import { invalidateReadGraphRuntime, readGraphRecoveryGeneration, syncReadGraphRuntimeWithRecovery } from './recovery.js';
@@ -520,13 +519,13 @@ class ReadGraphJob extends ReadGraphLifecycle {
 
   /**
    * Record a build's progress, fenced by its row, under the lock the caller holds, naming the data directories whose
-   * journals take this process's unstored marks. Best effort: a record the store does not take only leaves a later
-   * build more to copy.
+   * journals hold every mark this process could not store. Best effort: a record the store does not take only leaves
+   * a later build more to copy.
    */
   async recordHeld(row: ReadGraphStateRow, progress: ReadGraphBuildProgress): Promise<void> {
     this.recorded = true;
     try {
-      await this.send(readGraphBuildProgressUpdate(this.readGraph, row.state, progress, readGraphDataDirectoryDigests(this.runtime)));
+      await this.send(readGraphBuildProgressUpdate(this.readGraph, row.state, progress, readGraphMarkJournalDigests(this.runtime)));
     } catch {
       this.context.signal?.throwIfAborted();
     }

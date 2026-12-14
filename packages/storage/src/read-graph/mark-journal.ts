@@ -15,7 +15,10 @@
  * nothing.
  *
  * The file is a line per mark, `{generation} {read graph}`. Start-up removes it
- * once its own marks are stored. A journal that exists but cannot be read
+ * once its own marks are stored; a later start-up of the same process
+ * (`./startup.ts`) keeps it while a build is still stored at a marked
+ * generation, which the next process must not let go on from its record
+ * (`./build-progress.ts`). A journal that exists but cannot be read
  * fails the start-up: it is never taken for an empty one. A mark the journal
  * itself cannot take leaves a note beside it, and a start-up that finds the
  * note keeps no row ready.
@@ -31,7 +34,7 @@
 import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseReadGraphIri } from '@origintrail-official/dkg-core';
-import { addReadGraphDataDirectory, readGraphDataDirectories } from './data-directories.js';
+import { addReadGraphDataDirectory, readGraphDataDirectories, readGraphDataDirectoryDigest } from './data-directories.js';
 import type { ReadGraphBackendRuntime } from './runtime.js';
 import type { ReadGraphStateRow } from './state.js';
 
@@ -67,6 +70,18 @@ export function useReadGraphMarkJournal(runtime: ReadGraphBackendRuntime, dataDi
   joined.add(dataDir);
   const noted = [...(NOTED.get(runtime) ?? [])];
   if (noted.length > 0) appendJournal(dataDir, noted.join(''));
+}
+
+/**
+ * The data directories whose journal holds every mark noted for the runtime in
+ * this process, as `readGraphDataDirectoryDigest` gives them, sorted: those
+ * that joined, which took the marks noted before, less any whose journal could
+ * not take one. A directory the runtime holds without having joined, as a
+ * record of the working-memory identity adds one, may lack the earlier marks.
+ */
+export function readGraphMarkJournalDigests(runtime: ReadGraphBackendRuntime): string[] {
+  const complete = [...(JOINED.get(runtime) ?? [])].filter((dataDir) => !UNJOURNALED.has(dataDir));
+  return [...new Set(complete.map(readGraphDataDirectoryDigest))].sort();
 }
 
 /**

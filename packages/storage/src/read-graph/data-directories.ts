@@ -39,11 +39,6 @@ export function readGraphDataDirectoryDigest(dataDir: string): string {
   return createHash('sha256').update(resolve(dataDir)).digest('hex').slice(0, 16);
 }
 
-/** The runtime's data directories, as {@link readGraphDataDirectoryDigest} gives them: sorted, each once. */
-export function readGraphDataDirectoryDigests(runtime: ReadGraphBackendRuntime): string[] {
-  return [...new Set(readGraphDataDirectories(runtime).map(readGraphDataDirectoryDigest))].sort();
-}
-
 /**
  * Note in `dataDir`, when there is one, and in each of the runtime's data
  * directories that the backend may hold read-graph partitions.
