@@ -74,3 +74,35 @@ it.each(['damaged', 'unsupported version', 'non-bindings'] as const)('does not a
     expect(f.reader.runtime.mirror.get(f.readGraph)).toMatchObject({ generation: 7, state: 'ready' });
   } finally { await f.close(); }
 });
+
+it('marks a read graph whose row was created while a registry refresh waited for its locks', async () => {
+  const f = await fixture();
+  try {
+    const id = 'external-catalog';
+    await f.reader.refreshReadyState(f.readGraph); // caches the registry, without sub-graphs
+    // Another process registers a sub-graph.
+    const meta = `did:dkg:context-graph:${id}/_meta`;
+    const docs = `did:dkg:context-graph:${id}/docs`;
+    await f.other.insert([
+      { graph: meta, subject: docs, predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type', object: 'http://dkg.io/ontology/SubGraph' },
+      { graph: meta, subject: docs, predicate: 'http://schema.org/name', object: '"docs"' },
+    ]);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const holding = f.reader.runtime.locks.withLocks([f.readGraph], () => gate);
+    const locks = vi.spyOn(f.reader.runtime.locks, 'withLocks');
+    const refreshing = f.reader.refreshReadyState(f.readGraph);
+    await vi.waitFor(() => expect(locks).toHaveBeenCalledWith([f.readGraph], expect.any(Function)), { timeout: 5_000 });
+    // Meanwhile a build that took its membership from the cached registry creates its row.
+    const swm = readGraphIri({ scope: readScope(id), layer: MemoryLayer.SharedWorkingMemory });
+    const building = { readGraph: swm, state: 'building' as const, generation: 1, ...CURRENT_READ_GRAPH_VERSIONS };
+    await f.raw.update(readGraphStateReset(building));
+    f.reader.runtime.mirror.set(building);
+    release();
+    await holding;
+    await refreshing;
+    expect(f.reader.runtime.registries.get(id)?.subGraphNames).toEqual(['docs']);
+    // Out of service, so the build cannot publish what the old membership gave it.
+    expect(f.reader.runtime.mirror.get(swm)?.state).toBe('dirty');
+  } finally { await f.close(); }
+});
