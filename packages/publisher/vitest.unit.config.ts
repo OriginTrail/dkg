@@ -3,7 +3,6 @@ import { defineConfig } from 'vitest/config';
 export default defineConfig({
   test: {
     include: [
-      'test/ordinary-swm-observation.test.ts',
       'test/workspace-operation-timestamp.test.ts',
       'test/read-graph-declared-updates.test.ts',
       'test/access-client-bounds.test.ts',
@@ -23,6 +22,7 @@ export default defineConfig({
       'test/trust-metadata.test.ts',
       'test/dkg-publisher-compat.test.ts',
       'test/shared-memory-publish-boundary.test.ts',
+      'test/ordinary-swm-observation.test.ts',
       'test/swm-public-gated-plaintext-accept.test.ts',
       'test/storage-ack-roster-and-verify-mofn-extra.test.ts',
       'test/verification-metadata.test.ts',
