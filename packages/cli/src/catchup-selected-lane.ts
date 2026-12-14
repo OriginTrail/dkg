@@ -4,6 +4,7 @@
 // the bounded wait of a job whose graph is about to get its RFC-64 authority.
 
 import { createOperationContext } from '@origintrail-official/dkg-core';
+import type { SelectedSharedMemorySyncResult } from '@origintrail-official/dkg-agent';
 
 /**
  * How long the shared-memory calls of one catch-up job wait, together, for the
@@ -137,33 +138,71 @@ export class SelectedLaneActivationWait {
   }
 }
 
+/** What one selected call of a job says about the graph it asked for. */
+export type SelectedLaneCallVerdict = Pick<SelectedSharedMemorySyncResult, 'scopeComplete' | 'shared'>;
+
+/**
+ * One selected call gave the graph's shared memory: it ended clean on its
+ * peer's complete manifest (`scopeComplete`), the manifest names at least one
+ * snapshot, and every snapshot it names is held here.
+ *
+ * A complete manifest that names nothing is no such evidence. A peer that
+ * holds none of the graph answers with one, and it must not stand for the
+ * peers that do hold it.
+ */
+function gaveSharedMemory(contextGraphId: string, verdict: SelectedLaneCallVerdict): boolean {
+  const coverage = verdict.shared.swmCoverage;
+  return verdict.scopeComplete
+    && coverage?.contextGraphId === contextGraphId
+    && coverage.manifestComplete
+    && coverage.materializationFailures === 0
+    && coverage.snapshotsTotal > 0
+    && coverage.snapshotsResolved === coverage.snapshotsTotal;
+}
+
 /**
  * The graphs of running catch-up jobs whose shared memory one peer has already
- * given whole: its selected round wrote every snapshot of its complete
- * manifest and ended clean (`scopeComplete`).
+ * given (`gaveSharedMemory`).
  *
  * The job's other selected calls ask this before each further pass of their
- * own peer (`coveredElsewhere`). A peer that stored nothing and left only an
- * unfinished manifest, or a round that failed after it, is then not walked
- * again: a relay that keeps resetting its streams no longer holds the job for
- * another full round. One peer's verdict speaks only for its own manifest, so
- * it ends no walk and replaces no union of peers: a peer that stores data, or
- * whose complete manifest names snapshots still missing here, is still walked.
+ * own peer (`coveredElsewhere`). A peer whose latest round stored nothing, and
+ * whose manifest the transport interrupted or whose round failed after it, is
+ * then not walked again: a relay that keeps resetting its streams no longer
+ * holds the job for another full round. One peer's verdict speaks only for its
+ * own manifest, so it ends no walk and replaces no union of peers: a peer that
+ * stores data, one whose manifest only ran out of round time, and one whose
+ * complete manifest names snapshots still missing here are still walked.
+ *
+ * A record lives exactly as long as a job for its graph runs: `begin` when the
+ * job starts and `end` when it settles, done or failed. Jobs for one graph that
+ * overlap share the record, and the last of them to settle removes it, so no
+ * job starts from the verdict of a job that is over.
  */
 export class SelectedLaneCoverage {
-  readonly #covered = new Set<string>();
+  readonly #jobs = new Map<string, { running: number; covered: boolean }>();
 
-  /** A job for this graph starts: no peer of it has given the graph yet. */
+  /** A job for this graph starts. */
   begin(contextGraphId: string): void {
-    this.#covered.delete(contextGraphId);
+    const record = this.#jobs.get(contextGraphId);
+    if (record) record.running += 1;
+    else this.#jobs.set(contextGraphId, { running: 1, covered: false });
   }
 
-  /** One selected call of the job returned. */
-  note(contextGraphId: string, result: { readonly scopeComplete?: unknown } | undefined): void {
-    if (result?.scopeComplete === true) this.#covered.add(contextGraphId);
+  /** A job for this graph settled. */
+  end(contextGraphId: string): void {
+    const record = this.#jobs.get(contextGraphId);
+    if (!record) return;
+    record.running -= 1;
+    if (record.running === 0) this.#jobs.delete(contextGraphId);
+  }
+
+  /** One selected call of a running job returned. */
+  note(contextGraphId: string, verdict: SelectedLaneCallVerdict): void {
+    const record = this.#jobs.get(contextGraphId);
+    if (record && gaveSharedMemory(contextGraphId, verdict)) record.covered = true;
   }
 
   covered(contextGraphId: string): boolean {
-    return this.#covered.has(contextGraphId);
+    return this.#jobs.get(contextGraphId)?.covered === true;
   }
 }

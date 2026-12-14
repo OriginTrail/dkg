@@ -75,9 +75,10 @@ export interface RunSelectedSwmContinuationsOptions {
   /**
    * Whether the caller already holds this graph's shared memory from another
    * peer, asked before each continuation pass. While it does, a provider whose
-   * latest round stored nothing gets no further pass on an unfinished manifest
-   * or on a round that failed after its manifest. Its own complete manifest
-   * naming snapshots still missing here keeps its pass.
+   * latest round stored nothing gets no further pass on a manifest whose
+   * transfer the transport interrupted, or on a round that failed after its
+   * manifest. A manifest that only ran out of round time keeps its pass, and
+   * so does a complete manifest naming snapshots still missing here.
    */
   readonly coveredElsewhere?: (contextGraphId: string) => boolean;
   readonly onDeferred?: (
@@ -131,6 +132,8 @@ class SelectedSwmContinuationLedger implements SwmCatchupProgressLedger {
 
   private latestRoundStoredNothing = false;
 
+  private latestManifestTransferInterrupted = false;
+
   constructor(
     private readonly providerPeerId: string,
     private readonly coveredElsewhere: () => boolean = () => false,
@@ -144,6 +147,8 @@ class SelectedSwmContinuationLedger implements SwmCatchupProgressLedger {
     metadataCompleted: boolean;
     /** Triples the round wrote to the store, metadata and data. */
     insertedTriples: number;
+    /** Retryable transport interruptions of the round's manifest transfer. */
+    metadataTransportInterruptions: number;
   }): void {
     this.snapshotTracker.recordPeerRound(
       this.providerPeerId,
@@ -151,6 +156,7 @@ class SelectedSwmContinuationLedger implements SwmCatchupProgressLedger {
       input.completedWithoutFailure,
     );
     this.latestRoundStoredNothing = input.insertedTriples === 0;
+    this.latestManifestTransferInterrupted = input.metadataTransportInterruptions > 0;
 
     if (!Number.isSafeInteger(input.metadataGeneration) || input.metadataGeneration < 0) {
       throw new Error(
@@ -242,19 +248,25 @@ class SelectedSwmContinuationLedger implements SwmCatchupProgressLedger {
   }
 
   /**
-   * Another peer already gave the caller this graph's shared memory, and all
-   * this provider has shown is a manifest it did not finish sending, or a
-   * round that failed after it, with nothing stored. A relay that resets its
-   * streams looks exactly like this, and a further pass of it would hold the
-   * caller for a full round to add nothing. The plane counts as proven and the
-   * provider as no longer capable, so the walk ends `plane-proven`. Its own
-   * complete manifest naming snapshots still missing here is evidence that it
-   * holds more, so the `snapshot` domain keeps its pass.
+   * Another peer already gave the caller this graph's shared memory, and this
+   * provider's latest round stored nothing and ended one of two ways: the
+   * transport interrupted its manifest before it was whole, or the round
+   * failed after the manifest. A relay that resets its streams looks like the
+   * first, and a further pass of it would hold the caller for a full round to
+   * add nothing. The plane counts as proven and the provider as no longer
+   * capable, so the walk ends `plane-proven`.
+   *
+   * A manifest that only ran out of round time on a quiet transport is a
+   * provider with more to send than one round carries, and it keeps its pass
+   * whatever other peers gave. So does the `snapshot` domain: a complete
+   * manifest naming snapshots still missing here is evidence of more.
    */
   private leftToOtherPeers(): boolean {
-    return this.latestRoundStoredNothing
-      && (this.domain.startsWith('metadata:') || this.domain.startsWith('post-metadata:'))
-      && this.coveredElsewhere();
+    if (!this.latestRoundStoredNothing) return false;
+    const leftover = this.domain.startsWith('metadata:')
+      ? this.latestManifestTransferInterrupted
+      : this.domain.startsWith('post-metadata:');
+    return leftover && this.coveredElsewhere();
   }
 
   startContinuationPass(): number {
@@ -311,6 +323,7 @@ export async function runSelectedSwmContinuations(
       metadataGeneration: metadataContinuation.generation,
       metadataCompleted,
       insertedTriples: initialResult.insertedTriples,
+      metadataTransportInterruptions: metadataContinuation.transportInterruptions ?? 0,
     });
     stateByContextGraph.set(contextGraphId, {
       unit,
@@ -371,6 +384,7 @@ export async function runSelectedSwmContinuations(
                 metadataGeneration: metadataContinuation.generation,
                 metadataCompleted: state.metadataCompleted,
                 insertedTriples: result.insertedTriples,
+                metadataTransportInterruptions: metadataContinuation.transportInterruptions ?? 0,
               });
               state.completed = freshness.snapshotPlaneComplete;
               state.planeProven = state.planeProven || (

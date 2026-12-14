@@ -17,6 +17,7 @@ import {
   type SelectedSwmContinuationRound,
   type SelectedSwmContinuationStop,
 } from '@origintrail-official/dkg-agent/dist/sync/selected-swm-continuation.js';
+import { applySelectedSwmFreshnessResolution } from '@origintrail-official/dkg-agent/dist/sync/shared-memory-freshness.js';
 import type { CatchupJobResult } from '../src/catchup-runner.js';
 import {
   catchupResultHasCleanResponse,
@@ -71,9 +72,23 @@ function wholeRound(peerId: string, insertedMetaTriples: number): SharedMemorySy
   };
 }
 
-/** The stream reset after some pages: a kept prefix of the manifest, nothing stored. */
-function interruptedManifestRound(): SharedMemorySyncResult {
+/**
+ * A kept prefix of the manifest and nothing stored. A stream that reset after
+ * some pages and a round that ran out of time leave these same counters; the
+ * round's metadata continuation says which it was.
+ */
+function unfinishedManifestRound(): SharedMemorySyncResult {
   return { ...emptySharedMemorySyncResult(), timedOutPhases: 1, metadataContinuationYields: 1 };
+}
+
+/** A peer that holds none of the graph: a complete manifest that names nothing. */
+function emptyManifestRound(peerId: string): SharedMemorySyncResult {
+  return {
+    ...emptySharedMemorySyncResult(),
+    emptyResponses: 1,
+    completedPhases: 2,
+    swmCoverage: { ...coverage(peerId, 0), snapshotsTotal: 0, missingCount: 0 },
+  };
 }
 
 /** A round that broke off on transport after `storedTriples` reached the store. */
@@ -94,15 +109,31 @@ interface RelayPasses {
   readonly second: SelectedSwmContinuationRound;
 }
 
-/** The relay kept part of its manifest and then failed to resume it. */
+/** The relay's stream reset six times; it kept part of its manifest and then failed to resume it. */
 const RESETTING_RELAY: RelayPasses = {
   first: {
-    result: interruptedManifestRound(),
-    metadataContinuation: { progress: 1_024, generation: 0, completed: false },
+    result: unfinishedManifestRound(),
+    metadataContinuation: { progress: 1_024, generation: 0, completed: false, transportInterruptions: 6 },
   },
   second: {
     result: failedRound(0),
+    metadataContinuation: { progress: 1_024, generation: 0, completed: false, transportInterruptions: 3 },
+  },
+};
+
+/**
+ * A provider on a quiet transport whose manifest is larger than one round
+ * carries: the first pass runs out of time on a kept prefix, the second one
+ * brings the rest and every snapshot.
+ */
+const SLOW_PROVIDER: RelayPasses = {
+  first: {
+    result: unfinishedManifestRound(),
     metadataContinuation: { progress: 1_024, generation: 0, completed: false },
+  },
+  second: {
+    result: wholeRound(RELAY, 40),
+    metadataContinuation: { progress: 2_048, generation: 0, completed: true },
   },
 };
 
@@ -118,7 +149,12 @@ const STORING_RELAY: RelayPasses = {
   },
 };
 
-function catchupNode(node: { publisherCovers: boolean; relay: RelayPasses }) {
+function catchupNode(node: {
+  publisherCovers: boolean;
+  relay: RelayPasses;
+  /** The quiet peers end clean on a manifest that names nothing. */
+  quietPeersSendEmptyManifest?: boolean;
+}) {
   const asked: string[] = [];
   const relaySecondPasses: number[] = [];
   const relayStops: SelectedSwmContinuationStop[] = [];
@@ -165,7 +201,9 @@ function catchupNode(node: { publisherCovers: boolean; relay: RelayPasses }) {
       }
       if (peerId !== RELAY) {
         await sleep(QUIET_ROUND_MS);
-        return selected({ ...emptySharedMemorySyncResult(), emptyResponses: 1, completedPhases: 2 }, false);
+        return node.quietPeersSendEmptyManifest
+          ? selected(emptyManifestRound(peerId), true)
+          : selected({ ...emptySharedMemorySyncResult(), emptyResponses: 1, completedPhases: 2 }, false);
       }
       await sleep(RELAY_FIRST_PASS_MS);
       const execution = await runSelectedSwmContinuations({
@@ -192,8 +230,13 @@ function catchupNode(node: { publisherCovers: boolean; relay: RelayPasses }) {
         coveredElsewhere: options.coveredElsewhere,
         onStop: (stop) => { relayStops.push(stop); },
       });
+      // As the agent's own selected call ends: a yield of an earlier round
+      // that a later round made good no longer counts against the peer.
       return selected(
-        mergeSamePeerSharedMemoryDiagnostics(node.relay.first.result, execution.summary),
+        applySelectedSwmFreshnessResolution(
+          mergeSamePeerSharedMemoryDiagnostics(node.relay.first.result, execution.summary),
+          execution.freshnessResolution,
+        ),
         execution.incompleteContextGraphIds.length === 0,
       );
     },
@@ -311,5 +354,50 @@ describe('a catch-up job past a relay that resets its streams', () => {
     expect(node.relaySecondPasses).toHaveLength(1);
     expect(node.relayStops).toEqual([{ contextGraphId: CG, continuationPasses: 1, reason: 'coverage-stalled' }]);
     expect(endedAfterMs).toBeGreaterThanOrEqual(RELAY_FIRST_PASS_MS + RELAY_SECOND_PASS_MS);
+  });
+
+  it('does not take a peer\'s empty manifest for the graph: the relay still gets its second pass', async () => {
+    const node = catchupNode({
+      publisherCovers: false,
+      relay: RESETTING_RELAY,
+      quietPeersSendEmptyManifest: true,
+    });
+
+    const { endedAfterMs } = await runJob(node);
+
+    expect(node.relaySecondPasses).toHaveLength(1);
+    expect(node.relayStops).toEqual([{ contextGraphId: CG, continuationPasses: 1, reason: 'coverage-stalled' }]);
+    expect(endedAfterMs).toBeGreaterThanOrEqual(RELAY_FIRST_PASS_MS + RELAY_SECOND_PASS_MS);
+  });
+
+  it('still walks a provider whose manifest ran out of round time, although the publisher gave the graph', async () => {
+    const node = catchupNode({ publisherCovers: true, relay: SLOW_PROVIDER });
+
+    const { result, endedAfterMs } = await runJob(node);
+
+    // Its second pass brings the rest of its manifest and the snapshots.
+    expect(node.relaySecondPasses).toHaveLength(1);
+    expect(node.relayStops).not.toContainEqual(expect.objectContaining({ continuationPasses: 0 }));
+    expect(endedAfterMs).toBeGreaterThanOrEqual(RELAY_FIRST_PASS_MS + RELAY_SECOND_PASS_MS);
+    expect(result).toMatchObject({ peersTried: 4, peersSucceeded: 4 });
+    expect(classify(result)).toMatchObject({ jobStatus: 'done' });
+  });
+
+  it('fetches from a provider that needs two rounds when the only other clean answers were empty manifests', async () => {
+    const node = catchupNode({
+      publisherCovers: false,
+      relay: SLOW_PROVIDER,
+      quietPeersSendEmptyManifest: true,
+    });
+
+    const { result, endedAfterMs } = await runJob(node);
+
+    expect(node.relaySecondPasses).toHaveLength(1);
+    expect(endedAfterMs).toBeGreaterThanOrEqual(RELAY_FIRST_PASS_MS + RELAY_SECOND_PASS_MS);
+    // The provider's second round stored the graph: the job ends with its shared memory verified.
+    expect(classify(result)).toMatchObject({
+      jobStatus: 'done',
+      readinessPatch: { sharedMemoryVerified: true },
+    });
   });
 });

@@ -417,15 +417,15 @@ describe('selected RFC-64 SWM continuation', () => {
       ...options,
     });
 
-    it('gives no further pass to a provider that stored nothing on an unfinished manifest', async () => {
-      const contextGraphId = 'selected-covered-unfinished-manifest';
+    it('gives no further pass to a provider that stored nothing on a manifest the transport interrupted', async () => {
+      const contextGraphId = 'selected-covered-interrupted-manifest';
       const run = vi.fn(async () => cleanDurableResult());
       const coveredElsewhere = vi.fn((id: string) => id === contextGraphId);
       const stop = vi.fn();
 
       const execution = await continueWalk(
         selectedUnit(contextGraphId, unfinishedManifestRound(), run, {
-          initial: { progress: 1_000, generation: 0, completed: false },
+          initial: { progress: 1_000, generation: 0, completed: false, transportInterruptions: 3 },
         }),
         { coveredElsewhere, onStop: stop },
       );
@@ -443,6 +443,37 @@ describe('selected RFC-64 SWM continuation', () => {
     });
 
     it.each([
+      ['reports no interruption', 0],
+      ['does not say', undefined],
+    ] as const)(
+      'keeps the pass of a covered provider whose manifest only ran out of round time, when the round %s',
+      async (_case, transportInterruptions) => {
+        const contextGraphId = 'selected-covered-manifest-out-of-round-time';
+        const run = vi.fn(async () => result(contextGraphId, 3, 3, { insertedDataTriples: 3 }));
+        const stop = vi.fn();
+
+        const execution = await continueWalk(
+          selectedUnit(contextGraphId, unfinishedManifestRound(), run, {
+            initial: {
+              progress: 1_000,
+              generation: 0,
+              completed: false,
+              ...(transportInterruptions === undefined ? {} : { transportInterruptions }),
+            },
+            afterRun: () => ({ progress: 2_000, generation: 0, completed: true }),
+          }),
+          { coveredElsewhere: () => true, onStop: stop },
+        );
+
+        // The second round carries the rest of the manifest and its snapshots.
+        expect(run).toHaveBeenCalledOnce();
+        expect(execution.summary.continuationPasses).toBe(1);
+        expect(execution.incompleteContextGraphIds).toEqual([]);
+        expect(stop).not.toHaveBeenCalledWith(expect.objectContaining({ reason: 'plane-proven', continuationPasses: 0 }));
+      },
+    );
+
+    it.each([
       ['no other peer covered it yet', () => false],
       ['the caller does not say', undefined],
     ] as const)('still continues that manifest when %s', async (_case, coveredElsewhere) => {
@@ -452,8 +483,8 @@ describe('selected RFC-64 SWM continuation', () => {
 
       const execution = await continueWalk(
         selectedUnit(contextGraphId, unfinishedManifestRound(), run, {
-          initial: { progress: 1_000, generation: 0, completed: false },
-          afterRun: () => ({ progress: 1_000, generation: 0, completed: false }),
+          initial: { progress: 1_000, generation: 0, completed: false, transportInterruptions: 3 },
+          afterRun: () => ({ progress: 1_000, generation: 0, completed: false, transportInterruptions: 3 }),
         }),
         { ...(coveredElsewhere ? { coveredElsewhere } : {}), onStop: stop },
       );
@@ -522,7 +553,7 @@ describe('selected RFC-64 SWM continuation', () => {
       expect(execution.incompleteContextGraphIds).toEqual([]);
     });
 
-    it('asks before every pass, so a graph covered mid-walk ends it after a pass that stored nothing', async () => {
+    it('asks before every pass, so a graph covered mid-walk ends it after an interrupted pass that stored nothing', async () => {
       const contextGraphId = 'selected-covered-mid-walk';
       let covered = false;
       let offset = 1_000;
@@ -536,7 +567,7 @@ describe('selected RFC-64 SWM continuation', () => {
       const execution = await continueWalk(
         selectedUnit(contextGraphId, unfinishedManifestRound(), run, {
           initial: { progress: offset, generation: 0, completed: false },
-          afterRun: () => ({ progress: offset, generation: 0, completed: false }),
+          afterRun: () => ({ progress: offset, generation: 0, completed: false, transportInterruptions: 2 }),
         }),
         { coveredElsewhere: () => covered, onStop: stop },
       );

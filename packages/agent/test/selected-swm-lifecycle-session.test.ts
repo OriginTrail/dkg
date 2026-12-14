@@ -625,12 +625,15 @@ describe('selected RFC-64 SWM lifecycle retained sessions', () => {
     });
 
     it.each([
-      { covered: true, metaFetches: 1, continuationPasses: 0, stored: 0 },
-      { covered: false, metaFetches: 2, continuationPasses: 1, stored: 1 },
+      { covered: true, interrupted: true, metaFetches: 1, continuationPasses: 0, stored: 0 },
+      { covered: false, interrupted: true, metaFetches: 2, continuationPasses: 1, stored: 1 },
+      // A manifest that only ran out of round time is resumed whatever other peers gave.
+      { covered: true, interrupted: false, metaFetches: 2, continuationPasses: 1, stored: 1 },
     ])(
-      'resumes a manifest the peer stopped sending only while uncovered (covered: $covered)',
-      async ({ covered, metaFetches, continuationPasses, stored }) => {
-        const publicCg = `selected-interrupted-manifest-covered-${covered}`;
+      'resumes an unfinished manifest unless the transport interrupted it and the graph is covered '
+      + '(covered: $covered, interrupted: $interrupted)',
+      async ({ covered, interrupted, metaFetches, continuationPasses, stored }) => {
+        const publicCg = `selected-unfinished-manifest-covered-${covered}-interrupted-${interrupted}`;
         const manifest = snapshotManifest(publicCg, 2);
         const prefix = manifest.meta.slice(0, 2);
         const coveredElsewhere = vi.fn(() => covered);
@@ -640,12 +643,14 @@ describe('selected RFC-64 SWM lifecycle retained sessions', () => {
           clock: { now: () => 1_000, deadline: () => 61_000 },
           metaPages: [
             {
-              // The stream reset after two rows: an accepted prefix, no EOF.
+              // An accepted prefix and no EOF: the stream reset after two
+              // rows, or the round ran out of time on a quiet transport.
               quads: prefix,
               resumedFromOffset: 0,
               nextOffset: prefix.length,
               completed: false,
               timedOut: true,
+              ...(interrupted ? { transportInterruptions: 1 } : {}),
             },
             {
               quads: manifest.meta.slice(prefix.length),
@@ -663,7 +668,9 @@ describe('selected RFC-64 SWM lifecycle retained sessions', () => {
             coveredElsewhere,
           });
 
-          expect(coveredElsewhere).toHaveBeenCalledWith(publicCg);
+          // Only a manifest the transport interrupted asks whether the graph is covered.
+          if (interrupted) expect(coveredElsewhere).toHaveBeenCalledWith(publicCg);
+          else expect(coveredElsewhere).not.toHaveBeenCalled();
           expect(harness.probes.metaFetches()).toBe(metaFetches);
           expect(summary.continuationPasses).toBe(continuationPasses);
           expect(summary.metadataContinuationYields).toBe(1);

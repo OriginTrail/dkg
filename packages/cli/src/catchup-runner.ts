@@ -758,7 +758,7 @@ class WorkerCatchupRunner implements CatchupRunner {
   run(request: CatchupRunRequest): Promise<CatchupJobResult> {
     if (this.workerFailure) return Promise.reject(this.workerFailure);
     const runId = this.nextRunId++;
-    return new Promise<CatchupJobResult>((resolve, reject) => {
+    const job = new Promise<CatchupJobResult>((resolve, reject) => {
       this.pendingRuns.set(runId, { resolve, reject });
       this.worker.postMessage({
         type: 'run',
@@ -770,6 +770,11 @@ class WorkerCatchupRunner implements CatchupRunner {
         },
       });
     });
+    if (!request.includeSharedMemory) return job;
+    // The job owns what its selected calls learn about the graph: the record
+    // exists from here until the job settles, done or failed.
+    this.selectedLaneCoverage.begin(request.contextGraphId);
+    return job.finally(() => this.selectedLaneCoverage.end(request.contextGraphId));
   }
 
   async close(): Promise<void> {
@@ -795,10 +800,7 @@ class WorkerCatchupRunner implements CatchupRunner {
     switch (method) {
       case 'prepareCatchup': {
         const [contextGraphId, includeSharedMemory = true] = args as [string, boolean?];
-        if (includeSharedMemory) {
-          this.selectedLaneWait.begin(contextGraphId);
-          this.selectedLaneCoverage.begin(contextGraphId);
-        }
+        if (includeSharedMemory) this.selectedLaneWait.begin(contextGraphId);
         const isPrivateContextGraph = await agent.isPrivateContextGraph(contextGraphId);
         // ONE resolution, two notions. Ranking uses whatever peer is available;
         // letting one peer's answer stand for the whole graph requires the
@@ -959,7 +961,7 @@ class WorkerCatchupRunner implements CatchupRunner {
             }
           }
           try {
-            const execution = await agent.syncSelectedSharedMemoryFromPeerDetailed(
+            const execution = await this.agent.syncSelectedSharedMemoryFromPeerDetailed(
               peerId,
               [contextGraphId],
               {
