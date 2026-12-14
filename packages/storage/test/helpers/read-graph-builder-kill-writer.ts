@@ -8,9 +8,12 @@
  * DKG_KILL_BACKEND is `blazegraph` (with DKG_KILL_URL) or `oxigraph` (with DKG_KILL_PATH, a persistent
  * store, which dumps itself shortly after each write). DKG_KILL_CG names the context graph. With
  * DKG_KILL_CHECKPOINT_MS the build records its progress at most that often, 0 after every copy batch.
+ * DKG_KILL_DATA_DIR is the data directory whose journal takes the marks the store refuses, as a start-up in
+ * it makes it: the records of progress name it.
  */
 import { MemoryLayer, readScope } from '@origintrail-official/dkg-core';
 import { guardReadGraphPartition } from '../../src/read-graph-partition-store.js';
+import { useReadGraphMarkJournal } from '../../src/read-graph/mark-journal.js';
 import { wrapReadGraphLayer } from '../../src/read-graph/read-graph-store.js';
 import { buildReadGraph } from '../../src/read-graph/rebuild.js';
 import { openKillWriterStore } from './kill-writer-store.js';
@@ -47,6 +50,7 @@ adapter.update = async (sparql, options) => {
 
 // A verifiable-memory read graph's membership does not depend on a working-memory identity, so the process needs none.
 const layer = wrapReadGraphLayer(adapter, config);
+if (process.env.DKG_KILL_DATA_DIR) useReadGraphMarkJournal(layer.runtime, process.env.DKG_KILL_DATA_DIR);
 const store = guardReadGraphPartition(layer);
 await buildReadGraph(
   { store, batching: { graphsPerBatch: 1, maxGraphsPerBatch: 1, pauseRatio: 0, ...(checkpointMs === undefined ? {} : { checkpointMs }) } },

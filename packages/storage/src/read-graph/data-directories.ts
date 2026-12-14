@@ -9,6 +9,8 @@
  * drop them (`../read-graph-partition-marker.ts`).
  */
 
+import { createHash } from 'node:crypto';
+import { resolve } from 'node:path';
 import { noteReadGraphPartitions } from '../read-graph-partition-marker.js';
 import type { ReadGraphBackendRuntime } from './runtime.js';
 
@@ -27,6 +29,19 @@ export function addReadGraphDataDirectory(runtime: ReadGraphBackendRuntime, data
 /** The runtime's data directories. */
 export function readGraphDataDirectories(runtime: ReadGraphBackendRuntime): readonly string[] {
   return [...(DIRECTORIES.get(runtime) ?? [])];
+}
+
+/**
+ * A data directory as a record of build progress names it (`./build-progress.ts`): the first 16 hex digits of the
+ * SHA-256 of its absolute path.
+ */
+export function readGraphDataDirectoryDigest(dataDir: string): string {
+  return createHash('sha256').update(resolve(dataDir)).digest('hex').slice(0, 16);
+}
+
+/** The runtime's data directories, as {@link readGraphDataDirectoryDigest} gives them: sorted, each once. */
+export function readGraphDataDirectoryDigests(runtime: ReadGraphBackendRuntime): string[] {
+  return [...new Set(readGraphDataDirectories(runtime).map(readGraphDataDirectoryDigest))].sort();
 }
 
 /**

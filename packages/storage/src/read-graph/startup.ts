@@ -23,8 +23,8 @@
  * maintain take the rule of a release that does not maintain read graphs:
  * dirty, unless they already are. A build an earlier process left in the
  * middle goes on from its record of progress (`./build-progress.ts`): with a
- * data directory whose journal names no unstored mark of its row, start-up
- * starts its rebuild after the mark and carries the record over.
+ * data directory the record names, whose journal names no unstored mark of its
+ * row, start-up starts its rebuild after the mark and carries the record over.
  *
  * It then reads the rows back, makes the backend's mirror hold exactly the
  * maintained ones, reads the registry of each context graph that has one, so
@@ -42,7 +42,7 @@ import { markReadGraphsDirtyAtStart } from '../read-graph-partition-startup.js';
 import { noteStoreMayHoldReadGraphPartitions, readGraphPartitionMaintenanceStore } from '../read-graph-partition-store.js';
 import type { QueryOptions, TripleStore } from '../triple-store.js';
 import { missingReadGraphMethods } from './adapter-contract.js';
-import { noteReadGraphPartitionsOfRuntime } from './data-directories.js';
+import { noteReadGraphPartitionsOfRuntime, readGraphDataDirectoryDigest, readGraphDataDirectoryDigests } from './data-directories.js';
 import { clearUnstoredReadGraphMarks, readGraphMarksAtStart, unstoredReadGraphMarksText, useReadGraphMarkJournal } from './mark-journal.js';
 import { syncReadGraphRuntimeWithRecovery } from './recovery.js';
 import type { ReadGraphBackendRuntime } from './runtime.js';
@@ -212,12 +212,15 @@ async function loadReadGraphs(
   }
   // Only where the journal kept every mark the store refused, and in working memory only under a recorded identity.
   const markedNow = new Set(marked);
-  const resumable = options.dataDir === undefined ? [] : found.rows.filter((row) => markedNow.has(row.readGraph) && maintained(row.readGraph)
+  const journals = options.dataDir === undefined
+    ? undefined
+    : { own: readGraphDataDirectoryDigest(options.dataDir), all: readGraphDataDirectoryDigests(layer.runtime) };
+  const resumable = journals === undefined ? [] : found.rows.filter((row) => markedNow.has(row.readGraph) && maintained(row.readGraph)
     && journaled.get(row.readGraph)?.has(row.generation) !== true
     && (recorded !== undefined || parseReadGraphIri(row.readGraph)?.layer !== MemoryLayer.WorkingMemory));
   try {
-    const resumed = await resumeReadGraphBuildsAtStart(target, resumable, versions, async (key) =>
-      readGraphMembership(key, (await readRegistry(key.scope.contextGraphId)).snapshot, layer.runtime.workingMemoryIdentity), queryOptions);
+    const resumed = journals === undefined ? 0 : await resumeReadGraphBuildsAtStart(target, resumable, versions, async (key) =>
+      readGraphMembership(key, (await readRegistry(key.scope.contextGraphId)).snapshot, layer.runtime.workingMemoryIdentity), queryOptions, journals);
     if (resumed > 0) options.log?.(`${resumed} read-graph build(s) an earlier process left go on where they stopped`);
   } catch (error) {
     // Such a row stays dirty, or reads back as the request left it: its build starts over, as it would have.

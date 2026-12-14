@@ -10,12 +10,15 @@
  * listed graphs in code-point order. Once the read graph is empty, and then at
  * most every `checkpointMs` while it copies, the build records how far it got:
  * one literal on the read graph,
- * `v1 {generation} {constants copied} {membership fingerprint}[ {last listed graph copied}]`,
+ * `v2 {generation} {constants copied} {membership fingerprint} {journals}[ {last listed graph copied}]`,
  * fenced by the row's state and generation, and sent only after the copies it
  * counts have returned, so a record never counts more than its generation
- * copied. A member graph's name is a safe IRI, with no space, quote or
- * backslash, so the literal needs no escapes. State rows are found by their
- * own predicates, so the record is never taken for one.
+ * copied. `{journals}` names the runtime's data directories as the record is
+ * written (`./data-directories.ts`), comma-separated, or `-` for none: the
+ * journals that take every dirty mark the store refuses in that process
+ * (`./mark-journal.ts`). A member graph's name is a safe IRI, with no space,
+ * quote or backslash, so the literal needs no escapes. State rows are found by
+ * their own predicates, so the record is never taken for one.
  *
  * A later build goes on from the record only while the row is still
  * `building` or `rebuilding` at the recorded generation, under the current
@@ -32,7 +35,13 @@
  * A start-up marks dirty every row it does not keep ready. For a build an
  * earlier process left with a record at its generation, it then starts the
  * rebuild itself and carries the record to the new generation in the same
- * request, before anything writes ({@link resumeReadGraphBuildsAtStart}).
+ * request, before anything writes ({@link resumeReadGraphBuildsAtStart}). It
+ * does so only in a data directory the record names, whose journal holds no
+ * mark of the row at that generation. Every mark the recording process could
+ * not store reached that journal, so a write the kept copies miss would have
+ * left one there. Another data directory took no journal in that process: a
+ * mark left there may sit only in the journal of an agent that starts later,
+ * or not at all, so its start-up starts the build over.
  */
 
 import { createHash } from 'node:crypto';
@@ -52,8 +61,10 @@ import {
 
 export const READ_GRAPH_BUILD_PROGRESS_PREDICATE = 'http://dkg.io/ontology/readGraphBuildProgress';
 
-const FORMAT = 'v1';
+const FORMAT = 'v2';
 const FINGERPRINT = /^[0-9a-f]{64}$/;
+/** A data directory, as `readGraphDataDirectoryDigest` gives it. */
+const DIRECTORY = /^[0-9a-f]{16}$/;
 const STATE_GRAPH_FILTER = 'FILTER(STRSTARTS(STR(?stateGraph), "did:dkg:context-graph:") && '
   + `STRENDS(STR(?stateGraph), ${sparqlString(`/${READ_GRAPH_SEGMENT}/state`)}))`;
 /** Rows per start-up request; each takes two operations. */
@@ -69,6 +80,19 @@ export interface ReadGraphBuildProgress {
   readonly constants: number;
   /** The last listed member graph copied, in code-point order; none before the first. */
   readonly after?: string;
+  /**
+   * As read back: the data directories whose journals took the dirty marks the recording process could not store.
+   * A writer names the runtime's own instead.
+   */
+  readonly journals?: readonly string[];
+}
+
+/** A start-up's data directories, as `readGraphDataDirectoryDigest` gives them. */
+export interface ReadGraphStartJournals {
+  /** The one whose journal the start-up read: only a record that names it may go on. */
+  readonly own: string;
+  /** Every one of the runtime's: a record the start-up carries on names these. */
+  readonly all: readonly string[];
 }
 
 /** A fingerprint of a membership test: memberships with the same one hold the same graphs. */
@@ -104,12 +128,18 @@ export function resumableReadGraphBuildProgress(
 
 /**
  * Replace a read graph's record with `progress`, only while its row is
- * `state` at `progress.generation`. Throws for progress the format cannot
+ * `state` at `progress.generation`, naming the data directories `journals`
+ * (`readGraphDataDirectoryDigests`). Throws for progress the format cannot
  * carry.
  */
-export function readGraphBuildProgressUpdate(readGraph: string, state: ReadGraphState, progress: ReadGraphBuildProgress): string {
+export function readGraphBuildProgressUpdate(
+  readGraph: string,
+  state: ReadGraphState,
+  progress: ReadGraphBuildProgress,
+  journals: readonly string[],
+): string {
   const stateGraph = stateGraphOf(readGraph);
-  const record = `"${encodeProgress(progress)}"`;
+  const record = `"${encodeProgress(progress, journals)}"`;
   const triple = (object: string) => `GRAPH <${stateGraph}> { <${readGraph}> <${READ_GRAPH_BUILD_PROGRESS_PREDICATE}> ${object} }`;
   return `DELETE { ${triple('?readGraphProgress')} }\nINSERT { ${triple(record)} }\nWHERE {\n`
     + `${readGraphStateFencePattern(readGraph, state, progress.generation)}\n`
@@ -170,9 +200,11 @@ export async function readStoredReadGraphBuildProgress(
  * and whose membership under the registry read at start (`membershipOf`)
  * gives the record's fingerprint, one compare-and-set starts the rebuild at
  * the generation after the mark, and the record follows it there, fenced by
- * the new row, in the same request. The caller passes only rows it may let go
- * on: maintained, with no unstored mark journaled at their generation.
- * Returns how many rebuilds it sent; the rows read back show which landed.
+ * the new row, in the same request. Only a record that names the start-up's
+ * own data directory goes on, and it then names all of the runtime's. The
+ * caller passes only rows it may let go on: maintained, with no unstored mark
+ * journaled at their generation in that directory. Returns how many rebuilds
+ * it sent; the rows read back show which landed.
  */
 export async function resumeReadGraphBuildsAtStart(
   store: TripleStore,
@@ -180,6 +212,7 @@ export async function resumeReadGraphBuildsAtStart(
   versions: ReadGraphVersions,
   membershipOf: (key: ReadGraphKey) => Promise<GraphNameTest>,
   options: QueryOptions,
+  journals: ReadGraphStartJournals,
 ): Promise<number> {
   const rows = candidates.filter((row) => mayResumeReadGraphBuild(row, versions));
   if (rows.length === 0 || !store.update) return 0;
@@ -189,12 +222,12 @@ export async function resumeReadGraphBuildsAtStart(
   const operations: string[] = [];
   for (const row of rows) {
     const recorded = records.get(row.readGraph);
-    if (recorded?.generation !== row.generation) continue;
+    if (recorded?.generation !== row.generation || recorded.journals?.includes(journals.own) !== true) continue;
     const marked: ReadGraphStateRow = { ...row, state: 'dirty', generation: row.generation + 1 };
     const rebuilding = nextReadGraphState(marked, { kind: 'start-rebuild', versions })!;
     const kept = resumableReadGraphBuildProgress(recorded, row, rebuilding, await membershipOf(parseReadGraphIri(row.readGraph)!), versions);
     if (kept === undefined) continue;
-    operations.push(readGraphStateCompareAndSet(marked, rebuilding), readGraphBuildProgressUpdate(row.readGraph, 'rebuilding', kept));
+    operations.push(readGraphStateCompareAndSet(marked, rebuilding), readGraphBuildProgressUpdate(row.readGraph, 'rebuilding', kept, journals.all));
   }
   for (let at = 0; at < operations.length; at += 2 * ROWS_PER_REQUEST) {
     await store.update(operations.slice(at, at + 2 * ROWS_PER_REQUEST).join(';\n'), options);
@@ -202,13 +235,15 @@ export async function resumeReadGraphBuildsAtStart(
   return operations.length / 2;
 }
 
-function encodeProgress(progress: ReadGraphBuildProgress): string {
+function encodeProgress(progress: ReadGraphBuildProgress, journals: readonly string[]): string {
   const { generation, constants, membership, after } = progress;
   if (!Number.isSafeInteger(generation) || generation < 1) throw new Error(`Invalid read-graph progress generation: ${generation}`);
   if (!Number.isSafeInteger(constants) || constants < 0) throw new Error(`Invalid read-graph progress count: ${constants}`);
   if (!FINGERPRINT.test(membership)) throw new Error('Invalid read-graph membership fingerprint');
   if (after !== undefined && !isPlainName(after)) throw new Error('A read-graph progress record cannot carry this member graph name');
-  return [FORMAT, String(generation), String(constants), membership, ...(after === undefined ? [] : [after])].join(' ');
+  if (!journals.every((journal) => DIRECTORY.test(journal))) throw new Error('Invalid read-graph data directory digest');
+  const named = [...new Set(journals)].sort().join(',') || '-';
+  return [FORMAT, String(generation), String(constants), membership, named, ...(after === undefined ? [] : [after])].join(' ');
 }
 
 function decodeProgress(term: string): ReadGraphBuildProgress | undefined {
@@ -218,10 +253,14 @@ function decodeProgress(term: string): ReadGraphBuildProgress | undefined {
     if (!literal || literal.kind === 'language') return undefined;
     text = literal.value;
   }
-  const [format, generation, constants, membership, after, ...rest] = text.split(' ');
-  if (format !== FORMAT || rest.length > 0 || generation === undefined || constants === undefined || membership === undefined) return undefined;
+  const [format, generation, constants, membership, named, after, ...rest] = text.split(' ');
+  if (format !== FORMAT || rest.length > 0 || generation === undefined || constants === undefined || membership === undefined || named === undefined) {
+    return undefined;
+  }
   if (!/^[1-9][0-9]*$/.test(generation) || !/^(?:0|[1-9][0-9]*)$/.test(constants) || !FINGERPRINT.test(membership)) return undefined;
-  const progress = { generation: Number(generation), constants: Number(constants), membership, ...(after === undefined ? {} : { after }) };
+  const journals = named === '-' ? [] : named.split(',');
+  if (!journals.every((journal) => DIRECTORY.test(journal))) return undefined;
+  const progress = { generation: Number(generation), constants: Number(constants), membership, journals, ...(after === undefined ? {} : { after }) };
   if (!Number.isSafeInteger(progress.generation) || !Number.isSafeInteger(progress.constants)) return undefined;
   return after === undefined || isPlainName(after) ? progress : undefined;
 }

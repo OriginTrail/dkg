@@ -19,7 +19,8 @@ import {
 } from '../src/read-graph/build-progress.js';
 import { ReadGraphBuilder } from '../src/read-graph/builder.js';
 import { checkReadGraph } from '../src/read-graph/check.js';
-import { noteUnstoredReadGraphMark, useReadGraphMarkJournal } from '../src/read-graph/mark-journal.js';
+import { readGraphDataDirectoryDigest } from '../src/read-graph/data-directories.js';
+import { READ_GRAPH_MARK_JOURNAL_INCOMPLETE, noteUnstoredReadGraphMark, useReadGraphMarkJournal } from '../src/read-graph/mark-journal.js';
 import { readGraphMembership } from '../src/read-graph/membership.js';
 import { wrapReadGraphLayer, type ReadGraphStore } from '../src/read-graph/read-graph-store.js';
 import { guardReadGraphPartition } from '../src/read-graph-partition-store.js';
@@ -70,6 +71,7 @@ class HookedStore extends PlanningOxigraphStore {
 /** One member graph per copy batch, and a record of progress after each. */
 const BATCHING: Partial<ReadGraphBatching> = { pauseRatio: 0, graphsPerBatch: 1, maxGraphsPerBatch: 1, checkpointMs: 0, retryDelayMs: 1 };
 const FINGERPRINT = 'a'.repeat(64);
+const [JOURNAL_A, JOURNAL_B] = [readGraphDataDirectoryDigest('/data/a'), readGraphDataDirectoryDigest('/data/b')].sort() as [string, string];
 
 let sequence = 0;
 const dirs: string[] = [];
@@ -92,6 +94,8 @@ async function open(adapter = new HookedStore()) {
   ]);
   const dataDir = mkdtempSync(join(tmpdir(), 'read-graph-progress-'));
   dirs.push(dataDir);
+  // Its journal takes the marks the store refuses, as a start-up in it makes it: the records of this process name it.
+  useReadGraphMarkJournal(layer.runtime, dataDir);
   const context: ReadGraphJobContext = { store, dataDir, batching: BATCHING };
   const order = [
     fixture.root, `${fixture.root}/code`, `${fixture.root}/_verifiable_memory/${AGENT}/1`, `${fixture.root}/_verifiable_memory/${AGENT}/2`,
@@ -157,18 +161,19 @@ describe('the record of a read-graph build\'s progress', () => {
     const { adapter, wholeVm, order } = await open();
     await adapter.update(readGraphStateCompareAndSet(undefined, row(wholeVm, 'building', 5)));
     const progress: ReadGraphBuildProgress = { generation: 5, membership: FINGERPRINT, constants: 1 };
-    await adapter.update(readGraphBuildProgressUpdate(wholeVm, 'building', progress));
-    expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toEqual(progress);
+    await adapter.update(readGraphBuildProgressUpdate(wholeVm, 'building', progress, []));
+    expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toEqual({ ...progress, journals: [] });
     const further = { ...progress, constants: 2, after: order[3]! };
-    await adapter.update(readGraphBuildProgressUpdate(wholeVm, 'building', further));
+    // The data directories go in sorted, each once.
+    await adapter.update(readGraphBuildProgressUpdate(wholeVm, 'building', further, [JOURNAL_B, JOURNAL_A, JOURNAL_B]));
     // The same record again changes nothing.
-    await adapter.update(readGraphBuildProgressUpdate(wholeVm, 'building', further));
-    expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toEqual(further);
+    await adapter.update(readGraphBuildProgressUpdate(wholeVm, 'building', further, [JOURNAL_A, JOURNAL_B]));
+    expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toEqual({ ...further, journals: [JOURNAL_A, JOURNAL_B] });
     expect(await records(adapter, wholeVm)).toBe(1);
     // Another generation or state is not the row's: the record stays.
-    await adapter.update(readGraphBuildProgressUpdate(wholeVm, 'building', { ...further, generation: 6 }));
-    await adapter.update(readGraphBuildProgressUpdate(wholeVm, 'rebuilding', { ...further, constants: 0 }));
-    expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toEqual(further);
+    await adapter.update(readGraphBuildProgressUpdate(wholeVm, 'building', { ...further, generation: 6 }, []));
+    await adapter.update(readGraphBuildProgressUpdate(wholeVm, 'rebuilding', { ...further, constants: 0 }, []));
+    expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toEqual({ ...further, journals: [JOURNAL_A, JOURNAL_B] });
     await adapter.update(readGraphBuildProgressDelete(wholeVm));
     expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toBeUndefined();
   });
@@ -179,8 +184,11 @@ describe('the record of a read-graph build\'s progress', () => {
     for (const bad of [
       { ...progress, generation: 0 }, { ...progress, generation: 1.5 }, { ...progress, constants: -1 }, { ...progress, membership: 'abc' },
       { ...progress, after: 'urn:a b' }, { ...progress, after: 'urn:a"b' }, { ...progress, after: 'urn:a\\b' }, { ...progress, after: 'urn:a<b' },
-    ]) expect(() => readGraphBuildProgressUpdate(readGraphs.wholeVm, 'building', bad), JSON.stringify(bad)).toThrow();
-    expect(() => readGraphBuildProgressUpdate('urn:not-a-read-graph', 'building', progress)).toThrow('Not a read-graph IRI');
+    ]) expect(() => readGraphBuildProgressUpdate(readGraphs.wholeVm, 'building', bad, []), JSON.stringify(bad)).toThrow();
+    for (const journals of [['abc'], [JOURNAL_A.toUpperCase()], [`${JOURNAL_A},${JOURNAL_B}`], ['-']]) {
+      expect(() => readGraphBuildProgressUpdate(readGraphs.wholeVm, 'building', progress, journals), journals.join()).toThrow('Invalid read-graph data directory digest');
+    }
+    expect(() => readGraphBuildProgressUpdate('urn:not-a-read-graph', 'building', progress, [])).toThrow('Not a read-graph IRI');
     expect(() => readGraphBuildProgressDelete('urn:not-a-read-graph')).toThrow('Not a read-graph IRI');
   });
 
@@ -189,46 +197,52 @@ describe('the record of a read-graph build\'s progress', () => {
     const own = readGraphStateGraphIri(contextGraphId);
     const { wholeVm, wholeSwm, codeVm, agentWm } = readGraphs;
     const parse = (progress: string, readGraph = wholeVm, stateGraph: string | undefined = own) => parseReadGraphBuildProgress([{ stateGraph, readGraph, progress }]).get(readGraph);
-    expect(parse(`"v1 5 2 ${FINGERPRINT} urn:g:1"`)).toEqual({ generation: 5, constants: 2, membership: FINGERPRINT, after: 'urn:g:1' });
-    expect(parse(`"v1 5 0 ${FINGERPRINT}"^^<http://www.w3.org/2001/XMLSchema#string>`)).toEqual({ generation: 5, constants: 0, membership: FINGERPRINT });
+    expect(parse(`"v2 5 2 ${FINGERPRINT} ${JOURNAL_A} urn:g:1"`)).toEqual({ generation: 5, constants: 2, membership: FINGERPRINT, journals: [JOURNAL_A], after: 'urn:g:1' });
+    expect(parse(`"v2 5 0 ${FINGERPRINT} -"^^<http://www.w3.org/2001/XMLSchema#string>`)).toEqual({ generation: 5, constants: 0, membership: FINGERPRINT, journals: [] });
     // A plain form, as a store may hand a simple literal back.
-    expect(parse(`v1 5 2 ${FINGERPRINT}`, wholeVm, undefined)).toEqual({ generation: 5, constants: 2, membership: FINGERPRINT });
+    expect(parse(`v2 5 2 ${FINGERPRINT} ${JOURNAL_A},${JOURNAL_B}`, wholeVm, undefined))
+      .toEqual({ generation: 5, constants: 2, membership: FINGERPRINT, journals: [JOURNAL_A, JOURNAL_B] });
     for (const bad of [
-      `"v1 5 2 ${FINGERPRINT}"@en`, `"v2 5 2 ${FINGERPRINT}"`, `"v1 5 2 ${FINGERPRINT} urn:g:1 urn:g:2"`, `"v1 05 2 ${FINGERPRINT}"`,
-      `"v1 0 2 ${FINGERPRINT}"`, `"v1 5 01 ${FINGERPRINT}"`, `"v1 5 -1 ${FINGERPRINT}"`, `"v1 99999999999999999999 2 ${FINGERPRINT}"`,
-      '"v1 5 2 abc"', '"v1 5"', `"v1 5 2 ${FINGERPRINT} urn:a<b"`, `"v1 5 2 ${FINGERPRINT} "`, '"unterminated',
+      `"v2 5 2 ${FINGERPRINT} -"@en`, `"v1 5 2 ${FINGERPRINT}"`, `"v1 5 2 ${FINGERPRINT} - urn:g:1"`, `"v2 5 2 ${FINGERPRINT}"`,
+      `"v2 5 2 ${FINGERPRINT} - urn:g:1 urn:g:2"`, `"v2 05 2 ${FINGERPRINT} -"`, `"v2 0 2 ${FINGERPRINT} -"`, `"v2 5 01 ${FINGERPRINT} -"`,
+      `"v2 5 -1 ${FINGERPRINT} -"`, `"v2 99999999999999999999 2 ${FINGERPRINT} -"`, '"v2 5 2 abc -"', '"v2 5"',
+      `"v2 5 2 ${FINGERPRINT} - urn:a<b"`, `"v2 5 2 ${FINGERPRINT} - "`, '"unterminated',
+      // Data directories: digests only, comma-separated, `-` alone for none.
+      `"v2 5 2 ${FINGERPRINT} urn:g:1"`, `"v2 5 2 ${FINGERPRINT} abc"`, `"v2 5 2 ${FINGERPRINT} ${JOURNAL_A},"`,
+      `"v2 5 2 ${FINGERPRINT} ,${JOURNAL_A}"`, `"v2 5 2 ${FINGERPRINT} ${JOURNAL_A.toUpperCase()}"`, `"v2 5 2 ${FINGERPRINT} -,${JOURNAL_A}"`,
     ]) expect(parse(bad), bad).toBeUndefined();
     // In another context graph's state graph, it is no record of this read graph.
-    expect(parse(`"v1 5 2 ${FINGERPRINT}"`, wholeVm, readGraphStateGraphIri('elsewhere'))).toBeUndefined();
+    expect(parse(`"v2 5 2 ${FINGERPRINT} -"`, wholeVm, readGraphStateGraphIri('elsewhere'))).toBeUndefined();
     const parsed = parseReadGraphBuildProgress([
-      { stateGraph: own, readGraph: wholeSwm, progress: `"v1 5 2 ${FINGERPRINT}"` },
-      { stateGraph: own, readGraph: wholeSwm, progress: `"v1 6 2 ${FINGERPRINT}"` },
-      { stateGraph: own, readGraph: codeVm, progress: `"v1 7 1 ${FINGERPRINT}"` },
-      { stateGraph: own, readGraph: 'urn:not-a-read-graph', progress: `"v1 7 1 ${FINGERPRINT}"` },
+      { stateGraph: own, readGraph: wholeSwm, progress: `"v2 5 2 ${FINGERPRINT} -"` },
+      { stateGraph: own, readGraph: wholeSwm, progress: `"v2 6 2 ${FINGERPRINT} -"` },
+      { stateGraph: own, readGraph: codeVm, progress: `"v2 7 1 ${FINGERPRINT} -"` },
+      { stateGraph: own, readGraph: 'urn:not-a-read-graph', progress: `"v2 7 1 ${FINGERPRINT} -"` },
       { stateGraph: own, readGraph: agentWm },
     ]);
-    expect([...parsed]).toEqual([[wholeSwm, undefined], [codeVm, { generation: 7, constants: 1, membership: FINGERPRINT }]]);
+    expect([...parsed]).toEqual([[wholeSwm, undefined], [codeVm, { generation: 7, constants: 1, membership: FINGERPRINT, journals: [] }]]);
   });
 
   it('is found in every context graph\'s state graph, and read only as bindings', async () => {
+    const START = { own: JOURNAL_A, all: [JOURNAL_A] };
     const first = await open();
     const second = layerFixture(`progress-other-${sequence += 1}`);
     const progress: ReadGraphBuildProgress = { generation: 3, membership: FINGERPRINT, constants: 1 };
     for (const readGraph of [first.wholeVm, second.readGraphs.codeVm]) {
       await first.adapter.update(readGraphStateCompareAndSet(undefined, row(readGraph, 'building', 3)));
-      await first.adapter.update(readGraphBuildProgressUpdate(readGraph, 'building', progress));
+      await first.adapter.update(readGraphBuildProgressUpdate(readGraph, 'building', progress, [JOURNAL_A]));
     }
     const result = await first.adapter.query(readGraphBuildProgressRecordsQuery());
     const found = parseReadGraphBuildProgress(result.type === 'bindings' ? result.bindings : []);
-    expect(found.get(first.wholeVm)).toEqual(progress);
-    expect(found.get(second.readGraphs.codeVm)).toEqual(progress);
+    expect(found.get(first.wholeVm)).toEqual({ ...progress, journals: [JOURNAL_A] });
+    expect(found.get(second.readGraphs.codeVm)).toEqual({ ...progress, journals: [JOURNAL_A] });
     const quads = { query: async () => ({ type: 'quads' as const, quads: [] }) } as unknown as TripleStore;
     await expect(readStoredReadGraphBuildProgress(quads, first.wholeVm)).rejects.toThrow('expected bindings');
-    await expect(resumeReadGraphBuildsAtStart(Object.assign(quads, { update: async () => {} }), [row(first.wholeVm, 'building', 3)], CURRENT_READ_GRAPH_VERSIONS, async () => { throw new Error('not asked'); }, {}))
+    await expect(resumeReadGraphBuildsAtStart(Object.assign(quads, { update: async () => {} }), [row(first.wholeVm, 'building', 3)], CURRENT_READ_GRAPH_VERSIONS, async () => { throw new Error('not asked'); }, {}, START))
       .rejects.toThrow('expected progress bindings');
     // A store that cannot update, or no row that may go on, sends nothing.
-    expect(await resumeReadGraphBuildsAtStart(first.adapter, [row(first.wholeVm, 'dirty', 3)], CURRENT_READ_GRAPH_VERSIONS, async () => { throw new Error('not asked'); }, {})).toBe(0);
-    expect(await resumeReadGraphBuildsAtStart({ query: first.adapter.query.bind(first.adapter) } as unknown as TripleStore, [row(first.wholeVm, 'building', 3)], CURRENT_READ_GRAPH_VERSIONS, async () => { throw new Error('not asked'); }, {})).toBe(0);
+    expect(await resumeReadGraphBuildsAtStart(first.adapter, [row(first.wholeVm, 'dirty', 3)], CURRENT_READ_GRAPH_VERSIONS, async () => { throw new Error('not asked'); }, {}, START)).toBe(0);
+    expect(await resumeReadGraphBuildsAtStart({ query: first.adapter.query.bind(first.adapter) } as unknown as TripleStore, [row(first.wholeVm, 'building', 3)], CURRENT_READ_GRAPH_VERSIONS, async () => { throw new Error('not asked'); }, {}, START)).toBe(0);
   });
 });
 
@@ -521,7 +535,7 @@ describe('a start-up after a build an earlier process left', () => {
         await opened.adapter.update(readGraphBuildProgressDelete(opened.wholeVm));
         await opened.adapter.insert([{
           subject: opened.wholeVm, predicate: READ_GRAPH_BUILD_PROGRESS_PREDICATE, graph: readGraphStateGraphIri(opened.fixture.contextGraphId),
-          object: `"v1 ${stopped.generation - 1} 2 ${FINGERPRINT}"`,
+          object: `"v2 ${stopped.generation - 1} 2 ${FINGERPRINT} ${readGraphDataDirectoryDigest(opened.dataDir)}"`,
         }]);
         return { dataDir: opened.dataDir };
       },
@@ -538,6 +552,36 @@ describe('a start-up after a build an earlier process left', () => {
       expect(result, name).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
       expect(result.resumed, name).toBeUndefined();
       expect(sent[0], name).toBe(opened.fixture.root);
+    }
+  });
+
+  it('starts the build over in a data directory that took no journal in the process that recorded it', async () => {
+    // Two agents over one backend. The earlier process ran only the second (`dataDir`, whose journal `open` set up): only
+    // its journal holds the evidence of a write the layer did not maintain, in a member graph the build had copied.
+    const evidence: Record<string, (opened: Opened, stopped: ReadGraphStateRow) => void> = {
+      'a journaled mark': (opened, stopped) => noteUnstoredReadGraphMark(opened.layer.runtime, opened.wholeVm, stopped.generation),
+      'a note that the journal is incomplete': (opened) => writeFileSync(join(opened.dataDir, READ_GRAPH_MARK_JOURNAL_INCOMPLETE), 'incomplete\n'),
+    };
+    for (const [name, leave] of Object.entries(evidence)) {
+      const opened = await open();
+      const { adapter, fixture, dataDir, vm, order } = opened;
+      const stopped = await stopAt(opened, 4);
+      await adapter.insert([q('urn:s:late', '"late"', order[2]!)]);
+      leave(opened, stopped);
+      // The next process starts the first agent, whose data directory took no journal then, and the second after it.
+      const first = mkdtempSync(join(tmpdir(), 'read-graph-progress-'));
+      dirs.push(first);
+      const next = restart(adapter);
+      const logs: string[] = [];
+      await startReadGraphs(next.store, { dataDir: first, maintains: ours(fixture), log: (line) => logs.push(line) });
+      await startReadGraphs(next.store, { dataDir, maintains: ours(fixture) });
+      expect(logs, name).not.toContain('1 read-graph build(s) an earlier process left go on where they stopped');
+      const sent = watchCopies(adapter);
+      const result = await buildReadGraph({ store: next.store, dataDir: first, batching: BATCHING }, vm);
+      expect(result, name).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+      expect(result.resumed, name).toBeUndefined();
+      expect(sent, name).toEqual(order);
+      await expectUnion(adapter, next.layer, next.store, fixture, vm);
     }
   });
 

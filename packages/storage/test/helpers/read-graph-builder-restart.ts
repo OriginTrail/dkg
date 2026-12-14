@@ -242,7 +242,7 @@ export function readGraphBuilderRestartSuite(backend: 'oxigraph' | 'blazegraph')
     it.each(BUILDER_RESUME_KILL_POINTS[backend])('goes on from its record of progress after a builder killed at the $after of copy batch $batch', async (point) => {
       const fixture = layerFixture(`${run}-${sequence += 1}`);
       const url = backend === 'blazegraph' ? await freshNamespace() : undefined;
-      // The next process's data directory, whose journal names no mark the store refused; the embedded store's file is in it.
+      // The data directory of both processes, whose journal names no mark the store refused; the embedded store's file is in it.
       const dataDir = await mkdtemp(join(tmpdir(), 'read-graph-resume-'));
       const path = backend === 'oxigraph' ? join(dataDir, 'store.nq') : undefined;
       const openAdapter = (): TripleStore => (path ? new OxigraphStore(path) : new BlazegraphStore(url!, { timeout: 120_000 }));
@@ -254,7 +254,7 @@ export function readGraphBuilderRestartSuite(backend: 'oxigraph' | 'blazegraph')
         await seeding.close();
         const killed = await killBuilderAt({
           ...(path ? { DKG_KILL_BACKEND: 'oxigraph', DKG_KILL_PATH: path } : { DKG_KILL_BACKEND: 'blazegraph', DKG_KILL_URL: url! }),
-          DKG_KILL_CG: fixture.contextGraphId, DKG_KILL_CHECKPOINT_MS: '0',
+          DKG_KILL_CG: fixture.contextGraphId, DKG_KILL_CHECKPOINT_MS: '0', DKG_KILL_DATA_DIR: dataDir,
         }, point);
 
         const adapter = openAdapter();
