@@ -79,6 +79,32 @@ describe('correlated EXISTS binding declarations', () => {
     } finally { await store.close(); }
   });
 
+  it.each([
+    '{ SELECT * WHERE { VALUES ?seed { 1 } FILTER(!BOUND(?v)) } } BIND(1 AS ?v)',
+    '{ SELECT DISTINCT * WHERE { VALUES ?seed { 1 } OPTIONAL { FILTER(!BOUND(?v)) } } } BIND(1 AS ?v)',
+    'SELECT (1 AS ?v) WHERE { { SELECT REDUCED * WHERE { VALUES ?seed { 1 } FILTER(!BOUND(?v)) } } }',
+  ])('does not export FILTER-only variables from a wildcard subquery: %s', async inner => {
+    const store = new OxigraphStore();
+    const source = `ASK WHERE { FILTER EXISTS { ${inner} } }`;
+    try {
+      const expected = { type: 'boolean', value: true };
+      expect(await store.query(source)).toEqual(expected);
+      const fixed = preserveExistsBindings(prepared(source));
+      expect(await store.query(materializePreparedSparql(fixed.prepared))).toEqual(expected);
+      expect(fixed.source).toBe(source);
+    } finally { await store.close(); }
+  });
+
+  it('resumes correlation inside a nested EXISTS under SELECT *', () => {
+    const query = prepared(`ASK WHERE { FILTER EXISTS {
+      { SELECT * WHERE { VALUES ?seed { 1 } FILTER(!BOUND(?v)) FILTER EXISTS { FILTER(?seed = 1) } } }
+      BIND(1 AS ?v)
+    } }`);
+    const fixed = preserveExistsBindings(query).source;
+    expect(fixed).not.toContain('VALUES (?v)');
+    expect(fixed).toContain('VALUES (?seed) { (UNDEF) }');
+  });
+
   it('keeps solution bags, unbound variables and nested scope unchanged on the reference engine', async () => {
     const store = new OxigraphStore();
     const graph = 'urn:exists:reference';

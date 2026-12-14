@@ -12,7 +12,7 @@ import { transitionGraphScope } from './sparql-query-transition.js';
  */
 export function preserveExistsBindings(scope: PreparedSparqlQuery): PreparedSparqlQuery {
   const { tokens } = scope.prepared;
-  type Group = { end: number; filterEnd: number; opening: number; offset: number; directSelect: boolean;
+  type Group = { end: number; filterEnd: number; opening: number; offset: number; directSelect: boolean; wildcardScope: boolean;
     variables: Set<string>; assigned: Set<string>; boundary: boolean };
   const groups: Group[] = [], active: Group[] = [];
   const symbol = (index: number, value: string) => tokens[index]?.kind === 'symbol' && tokens[index].logicalValue === value;
@@ -21,9 +21,17 @@ export function preserveExistsBindings(scope: PreparedSparqlQuery): PreparedSpar
     if (symbol(index, '{') && (active.length || isSparqlKeyword(tokens, index - 1, 'EXISTS'))) {
       const end = scope.structure.braces.matchingTokenIndexes[index];
       if (end !== undefined && end > index) {
+        const directSelect = isSubqueryGroup(scope, index);
+        const boundary = directSelect || isSparqlKeyword(tokens, index - 1, 'EXISTS') || isSparqlKeyword(tokens, index - 1, 'MINUS');
+        // A new VALUES variable under SELECT * becomes an exported binding
+        // even when its value is UNDEF. Ordinary child patterns contribute
+        // to that projection, while a nested EXISTS starts a private scope.
+        const wildcardScope = directSelect
+          ? symbol(index + (isSparqlKeyword(tokens, index + 2, 'DISTINCT')
+            || isSparqlKeyword(tokens, index + 2, 'REDUCED') ? 3 : 2), '*')
+          : !boundary && active.at(-1)?.wildcardScope === true;
         const group: Group = { end, filterEnd: -1, opening: index, offset: tokens[index].end,
-          directSelect: isSubqueryGroup(scope, index), variables: new Set(), assigned: new Set(),
-          boundary: isSubqueryGroup(scope, index) || isSparqlKeyword(tokens, index - 1, 'EXISTS') || isSparqlKeyword(tokens, index - 1, 'MINUS') };
+          directSelect, wildcardScope, variables: new Set(), assigned: new Set(), boundary };
         groups.push(group); active.push(group);
       }
     }
@@ -33,7 +41,7 @@ export function preserveExistsBindings(scope: PreparedSparqlQuery): PreparedSpar
       const assignment = group.directSelect ? readSparqlAssignment(scope, index) : readBindAssignment(scope, index);
       if (assignment && assignment.closing < group.end) group.assigned.add(assignment.name);
     }
-    if (group.directSelect) continue;
+    if (group.directSelect || group.wildcardScope) continue;
     const end = readFilterExpressionEnd(scope, index);
     if (end > index && end < group.end) group.filterEnd = end;
     const token = tokens[index];
