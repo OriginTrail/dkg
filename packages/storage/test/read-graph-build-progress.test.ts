@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readGraphIri, readGraphStateGraphIri, type ReadGraphKey } from '@origintrail-official/dkg-core';
 import { missingReadGraphMethods } from '../src/read-graph/adapter-contract.js';
 import {
@@ -305,6 +305,38 @@ describe('a read-graph build that goes on', () => {
     await expectUnion(adapter, layer, opened.store, opened.fixture, vm);
   });
 
+  it('sends a copy batch the store timed out on again as its first half, and goes on after the last half that landed', async () => {
+    const opened = await open();
+    const { adapter, context, vm, wholeVm, order } = opened;
+    const listed = order.slice(2);
+    // Five member graphs in the first batch, then twice the last batch's, up to five.
+    const batching = { ...BATCHING, graphsPerBatch: 5, maxGraphsPerBatch: 5, targetBatchMs: 1e9 };
+    // The store times out on every batch of more than two member graphs, four times in all, more than the sends one batch
+    // may take; the connection drops at the fourth listed batch it would take.
+    const batches: string[][] = [];
+    let taking = 0;
+    adapter.onUpdate = (sparql) => {
+      const graphs = copiedGraphs(sparql);
+      if (graphs === undefined) return;
+      batches.push(graphs);
+      if (graphs.length > 2) throw timeout('indeterminate');
+      if (listed.includes(graphs[0]!) && (taking += 1) === 4) throw new Error('connection reset');
+    };
+    await expect(buildReadGraph({ ...context, batching }, vm)).rejects.toThrow('connection reset');
+    expect(batches).toEqual([
+      [order[0]], [order[1]],
+      listed.slice(0, 5), listed.slice(0, 2),
+      listed.slice(2, 6), listed.slice(2, 4),
+      listed.slice(4, 8), listed.slice(4, 6),
+      listed.slice(6, 9), listed.slice(6, 7),
+    ]);
+    expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toMatchObject({ constants: 2, after: listed[5] });
+    const sent = watchCopies(adapter);
+    expect(await buildReadGraph({ ...context, batching }, vm)).toMatchObject({ outcome: 'done', resumed: 8 });
+    expect(sent).toEqual(listed.slice(6));
+    await expectUnion(adapter, opened.layer, opened.store, opened.fixture, vm);
+  });
+
   it('ends at once when aborted while it waits to send a batch again, and goes on later', async () => {
     const opened = await open();
     const { adapter, layer, context, vm, wholeVm, order } = opened;
@@ -346,6 +378,34 @@ describe('a read-graph build that goes on', () => {
     expect(await buildReadGraph({ ...other.context, batching: { ...BATCHING, checkpointMs: 60_000 } }, other.vm)).toMatchObject({ outcome: 'done', resumed: 3 });
     expect(counted).toBe(1);
     expect(await records(other.adapter, other.wholeVm)).toBe(0);
+  });
+
+  it('records its progress again each time the checkpoint interval passes, and goes on from the last record', async () => {
+    const opened = await open();
+    const { adapter, context, vm, wholeVm, order } = opened;
+    // Each copy batch takes 400 ms of a clock the test keeps, and a record is due 1 s after the one before.
+    let clock = 0;
+    const now = vi.spyOn(performance, 'now').mockImplementation(() => clock);
+    const recordedAt: number[] = [];
+    let copies = 0;
+    adapter.onUpdate = (sparql) => {
+      if (sparql.includes(READ_GRAPH_BUILD_PROGRESS_PREDICATE) && sparql.includes('INSERT')) recordedAt.push(clock);
+      if (copiedGraphs(sparql) === undefined) return;
+      clock += 400;
+      if ((copies += 1) === 7) throw new Error('connection reset');
+    };
+    try {
+      await expect(buildReadGraph({ ...context, batching: { ...BATCHING, checkpointMs: 1_000 } }, vm)).rejects.toThrow('connection reset');
+    } finally {
+      now.mockRestore();
+    }
+    // One record as the build begins, then one after the third and the sixth batch, the first to end 1 s after a record.
+    expect(recordedAt).toEqual([0, 1_200, 2_400]);
+    expect(await readStoredReadGraphBuildProgress(adapter, wholeVm)).toMatchObject({ constants: 2, after: order[5] });
+    const sent = watchCopies(adapter);
+    expect(await buildReadGraph(context, vm)).toMatchObject({ outcome: 'done', resumed: 6 });
+    expect(sent).toEqual(order.slice(6));
+    await expectUnion(adapter, opened.layer, opened.store, opened.fixture, vm);
   });
 
   it('starts over when its record no longer matches its membership', async () => {
