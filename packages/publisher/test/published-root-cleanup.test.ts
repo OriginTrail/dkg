@@ -68,6 +68,7 @@ describe('confirmed SWM cleanup (#1572)', () => {
     const root = 'urn:root';
     await store.insert([q(root), q(`${root}/.well-known/genid/x`),
       q('urn:op', DKG_ENTITY, root, SWM_META_GRAPH),
+      q('urn:op', 'urn:status', '"completed"', SWM_META_GRAPH),
       q(root, WORKSPACE_OWNER_PREDICATE, '"me"', SWM_META_GRAPH)]);
     store.update = async () => { throw new UnsupportedTripleStoreCapabilityError('update', 'wrapped'); };
     await publisher.clearPublishedSwmRoots(CONTEXT_GRAPH, [root], undefined, createOperationContext('test'));
@@ -75,7 +76,7 @@ describe('confirmed SWM cleanup (#1572)', () => {
     expect(await store.deleteByPattern({ graph: SWM_META_GRAPH })).toBe(0);
   });
 
-  it('clears cached ownership only for committed batches when a later update fails', async () => {
+  it('retains the last member and its ownership on batch failure, then removes both on retry', async () => {
     const roots = Array.from({ length: 65 }, (_, i) => 'urn:r:' + i);
     const owners = new Map(roots.map(root => [root, 'me']));
     const store = new OxigraphStore();
@@ -83,7 +84,11 @@ describe('confirmed SWM cleanup (#1572)', () => {
       store, chain: new NoChainAdapter(), keypair: await generateEd25519Keypair(),
       eventBus: new TypedEventBus(), sharedMemoryOwnedEntities: new Map([[CONTEXT_GRAPH, owners]]),
     });
-    await store.insert(roots.map(root => q(root, WORKSPACE_OWNER_PREDICATE, '"me"', SWM_META_GRAPH)));
+    await store.insert([
+      ...roots.map(root => q(root, WORKSPACE_OWNER_PREDICATE, '"me"', SWM_META_GRAPH)),
+      ...roots.map(root => q('urn:op', DKG_ENTITY, root, SWM_META_GRAPH)),
+      q('urn:op', 'urn:status', '"completed"', SWM_META_GRAPH),
+    ]);
     const update = store.update.bind(store);
     let changes = 0;
     store.update = async (sparql, options) => {
@@ -93,7 +98,20 @@ describe('confirmed SWM cleanup (#1572)', () => {
     await expect(publisher.clearPublishedSwmRoots(CONTEXT_GRAPH, roots, undefined, createOperationContext('test')))
       .rejects.toThrow('metadata offline');
     expect([...owners.keys()]).toEqual([roots[64]]);
-    expect(await store.deleteByPattern({ graph: SWM_META_GRAPH })).toBe(1);
+    const retained = await store.query(`SELECT ?s ?p ?o WHERE { GRAPH <${SWM_META_GRAPH}> { ?s ?p ?o } }`);
+    expect(retained).toMatchObject({
+      type: 'bindings',
+      bindings: expect.arrayContaining([
+        { s: roots[64], p: WORKSPACE_OWNER_PREDICATE, o: '"me"' },
+        { s: 'urn:op', p: DKG_ENTITY, o: roots[64] },
+        { s: 'urn:op', p: 'urn:status', o: '"completed"' },
+      ]),
+    });
+    expect(retained.type === 'bindings' && retained.bindings).toHaveLength(3);
+
+    await publisher.clearPublishedSwmRoots(CONTEXT_GRAPH, roots, undefined, createOperationContext('retry'));
+    expect(owners.size).toBe(0);
+    expect(await store.deleteByPattern({ graph: SWM_META_GRAPH })).toBe(0);
   });
 
   it('validates the last batch before any write and propagates real update errors', async () => {

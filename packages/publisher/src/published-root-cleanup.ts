@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 import {
-  DKG_ENTITY, DKG_ROOT_ENTITY_LEGACY, WORKSPACE_OWNER_PREDICATE,
+  DKG_ENTITY, DKG_ROOT_ENTITY_LEGACY, ENTITY_PRED_ALT, WORKSPACE_OWNER_PREDICATE,
   isSafeIri, sparqlIri, sparqlString,
 } from '@origintrail-official/dkg-core';
-import { tryUpdateWithTouchedGraphs, type TripleStore } from '@origintrail-official/dkg-storage';
+import { deleteByPatternWithoutCount, tryUpdateWithTouchedGraphs, type TripleStore } from '@origintrail-official/dkg-storage';
 
 const GENID = '/.well-known/genid/';
 const MAX_ROOTS = 64;
@@ -36,7 +36,9 @@ function* batches(roots: readonly string[]) {
 
 // Match exact subjects through VALUES. Join skolem descendants by their one
 // prefix before the genid separator, without a graph scan for every root.
-function dataUpdate(graph: string, roots: string[]): string {
+function dataUpdate(graph: string, roots: string[]): string | undefined {
+  // A nested genid prefix cannot be classified by the first separator.
+  if (roots.some(root => root.includes(GENID))) return undefined;
   const target = sparqlIri(graph);
   return `DELETE { GRAPH ${target} { ?s ?p ?o } } WHERE {
     { VALUES ?s { ${roots.map(sparqlIri).join(' ')} } GRAPH ${target} { ?s ?p ?o } }
@@ -81,23 +83,27 @@ function metadataUpdate(graph: string, roots: string[]): string {
   }`;
 }
 
-export async function deletePublishedRootBatches(
+interface CleanupOperation {
+  source: string;
+  build: (graph: string, roots: string[]) => string | undefined;
+  fallback: (root: string) => Promise<void>;
+}
+
+async function runBatches(
   store: TripleStore,
   graph: string,
   roots: readonly string[],
-  kind: 'data' | 'metadata',
-  fallback: (root: string) => Promise<void>,
+  operation: CleanupOperation,
   onRemoved?: (root: string) => void,
 ): Promise<void> {
   let supportsUpdate = true;
   for (const part of batches(roots)) {
-    // Nested genid prefixes cannot be classified by the first separator.
-    const regular = part.every(root => (kind !== 'data' || !root.includes(GENID))
-      && Buffer.byteLength(root, 'utf8') + 3 <= MAX_ROOT_BYTES);
-    if (regular && supportsUpdate) {
-      const update = kind === 'data' ? dataUpdate : metadataUpdate;
-      supportsUpdate = await tryUpdateWithTouchedGraphs(store, update(graph, part), [graph], {
-        source: `publisher.clearPublishedSwmRoots.${kind}`, writtenGraphs: [graph],
+    // An oversized root is always in a batch of its own.
+    const fits = part.length > 1 || Buffer.byteLength(part[0], 'utf8') + 3 <= MAX_ROOT_BYTES;
+    const update = supportsUpdate && fits ? operation.build(graph, part) : undefined;
+    if (update) {
+      supportsUpdate = await tryUpdateWithTouchedGraphs(store, update, [graph], {
+        source: operation.source, writtenGraphs: [graph],
       });
       if (supportsUpdate) {
         if (onRemoved) for (const root of part) onRemoved(root);
@@ -105,8 +111,59 @@ export async function deletePublishedRootBatches(
       }
     }
     for (const root of part) {
-      await fallback(root);
+      await operation.fallback(root);
       onRemoved?.(root);
     }
   }
+}
+
+export async function deletePublishedRootData(
+  store: TripleStore, graphs: readonly string[], roots: readonly string[],
+): Promise<void> {
+  for (const graph of graphs) {
+    await runBatches(store, graph, roots, {
+      source: 'publisher.clearPublishedSwmRoots.data',
+      build: dataUpdate,
+      async fallback(subject) {
+        await deleteByPatternWithoutCount(store, { graph, subject });
+        await store.deleteBySubjectPrefix(graph, subject + GENID);
+      },
+    });
+  }
+}
+
+/** Unlink one root without deleting metadata still shared by another root. */
+export async function deleteMetaForRoot(store: TripleStore, graph: string, root: string): Promise<void> {
+  const target = sparqlIri(graph);
+  const result = await store.query(
+    `SELECT DISTINCT ?op WHERE { GRAPH ${target} { ?op ${ENTITY_PRED_ALT} ${sparqlIri(root)} } }`,
+  );
+  if (result.type !== 'bindings') return;
+  for (const { op } of result.bindings) {
+    if (!op) continue;
+    const operation = sparqlIri(op);
+    await store.delete([
+      { subject: op, predicate: DKG_ROOT_ENTITY_LEGACY, object: root, graph },
+      { subject: op, predicate: DKG_ENTITY, object: root, graph },
+    ]);
+    const remaining = await store.query(
+      `SELECT ?r WHERE { GRAPH ${target} { ${operation} ${ENTITY_PRED_ALT} ?r } } LIMIT 1`,
+    );
+    if (remaining.type === 'bindings' && remaining.bindings.length === 0) {
+      await deleteByPatternWithoutCount(store, { graph, subject: op });
+    }
+  }
+}
+
+export async function deletePublishedRootMetadata(
+  store: TripleStore, graph: string, roots: readonly string[], onRemoved: (root: string) => void,
+): Promise<void> {
+  await runBatches(store, graph, roots, {
+    source: 'publisher.clearPublishedSwmRoots.metadata',
+    build: metadataUpdate,
+    async fallback(subject) {
+      await deleteByPatternWithoutCount(store, { graph, subject, predicate: WORKSPACE_OWNER_PREDICATE });
+      await deleteMetaForRoot(store, graph, subject);
+    },
+  }, onRemoved);
 }
